@@ -1439,7 +1439,7 @@ pub struct SupportCounts {
 
 /// The scripts' vehicles in play.
 #[derive(Default)]
-struct Fleet {
+pub(crate) struct Fleet {
     /// Those asked for (loaded or loading).
     requested: HashSet<u32>,
     /// The one the player is in, as last told the scripts.
@@ -1456,7 +1456,11 @@ struct Fleet {
     /// the vehicle, and which of its passengers they are (in the order
     /// seated). They get out at its exits
     /// ([`crate::flights::Flights::passenger_exit`]).
-    passengers: HashMap<u32, (u32, Seated)>,
+    pub(crate) passengers: HashMap<u32, (u32, Seated)>,
+    /// The people's orders ([`crate::orders`]).
+    orders: crate::orders::Orders,
+    /// Those given a goal nobody here can carry out: it fails.
+    refused: Vec<u32>,
     /// Set out of a delivery's helicopter at its exit: not placed afresh
     /// where `Ai.Deploy` moves them (round the helicopter).
     set_out: HashSet<u32>,
@@ -2990,12 +2994,24 @@ impl MissionLink {
         // People the scripts sent somewhere got there, and she got where
         // they sent her: their goals are done.
         for (spawn, at) in game.scene.people.take_route_ends() {
-            mission.arrived(spawn, at.to_array());
+            if !self.vehicles.orders.way_ended(spawn) {
+                mission.arrived(spawn, at.to_array());
+            }
         }
         // Vehicles the scripts sent along a path drove it to its end, or
         // gave up past the goal's `Timeout` ([`crate::paths`]).
         for (by, done) in game.paths.take_ended() {
             mission.goal_ended(by, done);
+        }
+        // The orders they have besides ([`crate::orders`]).
+        let mut orders = std::mem::take(&mut self.vehicles.orders);
+        let ended = orders.step(game, mission, &mut self.vehicles, dt);
+        self.vehicles.orders = orders;
+        for (who, done) in ended {
+            mission.goal_ended(who, done);
+        }
+        for who in std::mem::take(&mut self.vehicles.refused) {
+            mission.goal_ended(who, false);
         }
         // Those with a `Follow` role on her (0x822D12A8): they give it up
         // past its `MaxDistance` (or when she is gone), get into her
@@ -4786,8 +4802,10 @@ impl MissionLink {
                 }
             }
             mission.set_hostile_aware(aware);
+            mission.set_streaming(game.scene.updates, game.place_loading());
             homing_to_scripts(game, mission, &mut self.homing_rounds);
             crate::spans::time("scripts: lua", || mission.tick(f64::from(STEP)));
+            game.stopped = mission.world_stopped();
             for (phase, took) in m2_game::tick_phases::take() {
                 crate::spans::add(phase, took);
             }
@@ -6972,6 +6990,13 @@ fn radar_views(
 }
 
 impl Fleet {
+    /// `guid`'s goal cannot be carried out, for `why`: it fails, and the
+    /// next of theirs starts.
+    fn refuse(&mut self, guid: u32, why: &str) {
+        eprintln!("mission: {guid:#x}'s goal fails: {why}");
+        self.refused.push(guid);
+    }
+
     /// Keeps the scripts' vehicles and the island's in step: loads those
     /// near the player, places them where the scripts say, tells the
     /// scripts where they went, which one she is in, and which are wrecked.
@@ -8135,6 +8160,54 @@ fn set_out_at_exit(
         } + if falls { ": falls" } else { "" }
     );
     true
+}
+
+/// `guid` gets out of the vehicle they ride, at their seat's exit
+/// ([`set_out_at_exit`]), whether the scripts seated them or they were of
+/// its crew from the start; the scripts hear of it. A driver's path ends.
+pub(crate) fn bring_out(game: &mut Game, mission: &mut Mission, fleet: &mut Fleet, guid: u32) {
+    let (vehicle, seat, drove, name) = {
+        let w = mission.world().borrow();
+        let Some(v) = w.vehicle_of(guid) else { return };
+        let seat = w.seats.seat_of(guid).and_then(|s| w.seats.get(s));
+        let name = w.objects.get(&guid).map(|o| o.name.clone());
+        (v, seat.map(|s| s.name), w.driver_of(v) == Some(guid), name)
+    };
+    if drove {
+        game.paths.quit(vehicle);
+    }
+    let seated = seat.map_or(Seated::Driver, Seated::Seat);
+    fleet.passengers.entry(guid).or_insert((vehicle, seated));
+    game.scene.people.rides(guid);
+    let of = (
+        &game.scene.flights,
+        &game.scene.vehicles[..],
+        game.scene.world.as_ref(),
+    );
+    let out = set_out_at_exit(of, &mut game.scene.people, mission, fleet, guid);
+    fleet.set_out.remove(&guid);
+    if let Some(i) = crate::orders::vehicle_index(&game.scene.vehicles, vehicle) {
+        let crew = &mut game.scene.vehicles[i].crew;
+        let his = |c: &(String, String)| match seat {
+            Some(s) => name_hash(&c.0) == s,
+            None => drove && c.0.to_ascii_lowercase().contains("driver"),
+        };
+        if let Some(k) = crew.iter().position(his) {
+            crew.remove(k);
+        }
+    }
+    mission.unseat(guid);
+    let at = game.scene.people.put_at(guid).filter(|_| out);
+    let (Some(at), Some(world), Some(name)) = (at, &game.scene.world, name) else {
+        return;
+    };
+    if let Some(o) = mission.world().borrow_mut().objects.get_mut(&guid) {
+        *o.position = at.to_array();
+    }
+    if !is_spawn(world, guid) {
+        let model = world.index.template_db.get(&name).and_then(|t| t.model);
+        game.scene.people.bring_scripted(guid, &name, model, at);
+    }
 }
 
 /// Whether the scripts' object `vehicle` is a helicopter (its template's
@@ -9393,6 +9466,7 @@ fn fly(game: &mut Game, mission: &mut Mission, landed: &mut HashSet<u32>, c: &Co
                 }
                 None => {
                     eprintln!("mission: {guid:#x} sent to pick up {t:#x}, not in the world");
+                    mission.goal_ended(*guid, false);
                 }
             }
         }
@@ -9840,6 +9914,17 @@ fn layer_vehicles_gone(
 }
 
 fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> bool {
+    // A goal, or none, in place of an order being carried out
+    // ([`crate::orders`]).
+    if let Command::Goal { guid, .. }
+    | Command::Order { guid, .. }
+    | Command::ClearGoals { guid }
+    | Command::Remove(guid) = c
+        && fleet.orders.cancel(*guid)
+    {
+        game.scene.people.release(*guid);
+        game.gunships.hold(*guid);
+    }
     // A person the scripts make (`Pg.Spawn` of a person's template) stands
     // as a layer's spawn would; one they take away goes.
     match c {
@@ -10253,6 +10338,20 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
             }
             return false;
         }
+        // An order ([`crate::orders`]): the way or path they were on is
+        // left for it.
+        Command::Order { guid, order } => {
+            if *guid == PLAYER {
+                return false;
+            }
+            eprintln!("orders: {guid:#x} is told to {order:x?}");
+            game.scene.people.clear_goals(*guid);
+            if let Some(v) = mission.world().borrow().driven_by(*guid) {
+                game.paths.quit(v);
+            }
+            fleet.orders.give(*guid, *order);
+            return false;
+        }
         // A vehicle's door the scripts open or shut (`Vehicle.OpenDoor`:
         // PmcCon033's targets stand up on their `pivot`; a tank's hatch):
         // it swings as her boarding's do ([`crate::hijack::Hijacks`]).
@@ -10453,6 +10552,47 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
             }
             return false;
         }
+        // Sent to a place given as such, or at the wheel: a car, tank or
+        // boat is driven there as along a path of one point
+        // ([`crate::paths`]), and one on foot runs.
+        Command::Goal {
+            guid,
+            goal,
+            location,
+            target,
+            haste,
+            ..
+        } if goal == "MoveTo" && *guid != PLAYER && !game.scene.flights.flying(*guid) && {
+            let drives = mission.world().borrow().driven_by(*guid);
+            let copter = drives.is_some_and(|v| script_helicopter(game, mission, v));
+            !copter && (drives.is_some() || (target.is_none() && location.is_some()))
+        } =>
+        {
+            let (drives, at) = {
+                let w = mission.world().borrow();
+                let of = |g: &u32| w.objects.get(g).map(|o| *o.position);
+                let at = location.or_else(|| target.as_ref().and_then(of));
+                (w.driven_by(*guid), at.map(Vec3::from))
+            };
+            let Some(at) = at else {
+                fleet.refuse(*guid, "its place is not in the world");
+                return false;
+            };
+            match drives {
+                Some(v) => {
+                    eprintln!("mission: {guid:#x} drives {v:#x} to {at:.1}");
+                    let mode = m2_game::path_order::PathMode::Oneway;
+                    game.paths
+                        .start(v, *guid, vec![at], vec![at], mode, *haste, 0.0);
+                }
+                None if mission.world().borrow().vehicle_of(*guid).is_none() => {
+                    eprintln!("mission: {guid:#x} runs to {at:.1}");
+                    game.scene.people.walk(*guid, vec![at]);
+                }
+                None => fleet.refuse(*guid, "they ride and don't drive"),
+            }
+            return false;
+        }
         // A person on foot sent to a place (PmcCon001's beaten soldiers
         // running for `loc_EntourageFleePoint`, an outpost's rushers for its
         // flag, the scripts' own soldiers too): they run there.
@@ -10476,6 +10616,8 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
             if let Some(at) = at {
                 eprintln!("mission: {guid:#x} runs to {to:#x} at {at:.1}");
                 game.scene.people.walk(*guid, vec![at]);
+            } else {
+                fleet.refuse(*guid, "its place is not in the world");
             }
             return false;
         }
@@ -10514,6 +10656,10 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
                 None => lap.clone(),
             };
             match vehicle {
+                // Not ported: a helicopter along a path.
+                Some(v) if script_helicopter(game, mission, v) => {
+                    fleet.refuse(*guid, "its helicopter flies no path here");
+                }
                 Some(v) if !route.is_empty() => {
                     eprintln!(
                         "mission: {guid:#x} drives {v:#x} along path {path:#x} ({} points, haste \
@@ -10541,12 +10687,26 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
                     );
                     game.scene.people.walk(*guid, route);
                 }
-                _ => eprintln!(
-                    "mission: PathMove for {guid:#x} along {path:#x} not driven (vehicle \
-                     {vehicle:x?}, {} points)",
-                    route.len()
-                ),
+                _ => {
+                    eprintln!(
+                        "mission: PathMove for {guid:#x} along {path:#x} not driven (vehicle \
+                         {vehicle:x?}, {} points)",
+                        route.len()
+                    );
+                    fleet.refuse(*guid, "nobody here to go along it");
+                }
             }
+            return false;
+        }
+        // A goal nothing here carries out: it fails, or those queued
+        // behind it would wait for good (`m2_game::goal_queue`). An `Idle`
+        // is meant to last, and the flights have theirs ([`fly`]).
+        Command::Goal { guid, goal, .. }
+            if *guid != PLAYER
+                && !["Idle", "Deliver", "Pickup", m2_game::mission::LAND].contains(&&**goal)
+                && !game.scene.flights.flying(*guid) =>
+        {
+            fleet.refuse(*guid, &format!("no {goal} for them here"));
             return false;
         }
         // A node's damage (`ObjectState.SendDamage`, or its object's death
@@ -10869,8 +11029,29 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
             }
             return false;
         }
-        // Up until the place has loaded (the engine's to take down).
+        // Up until the scripts take it down ([`Game::arrival`]).
         Command::LoadingScreen(on) => {
+            match (on, game.arrival) {
+                (true, None) => eprintln!("arrival: the scripts put the loading screen up"),
+                (false, Some(t)) => {
+                    let at = game
+                        .scene
+                        .player
+                        .as_ref()
+                        .map_or(Vec3::ZERO, |p| p.character.position);
+                    eprintln!(
+                        "arrival: the scripts took the loading screen down at [{:.0}, {:.0}] after {t:.1} s ({})",
+                        at.x,
+                        at.z,
+                        if game.place_loading() {
+                            "still loading"
+                        } else {
+                            "nothing loading"
+                        }
+                    );
+                }
+                _ => {}
+            }
             game.arrival = on.then_some(0.0);
             return false;
         }
@@ -10966,8 +11147,8 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
         _ => None,
     };
     let Some(to) = to else { return false };
-    if let Some(from) = game.scene.player.as_ref().map(|p| p.character.position) {
-        game.teleported(from, Vec3::from(to));
+    if game.scene.player.is_some() {
+        game.teleported();
     }
     if let Some(p) = game.scene.player.as_mut() {
         // At the height they give: onto the floor or ground there, not a

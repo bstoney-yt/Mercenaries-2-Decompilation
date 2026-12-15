@@ -28,7 +28,7 @@ now given to these functions in the project's Ghidra database
   | `follow` | 2 | `Target` (object) | `GoalFromLua_Follow` 0x8230DDA8 |
   | `face` | 4 | `Target` (position or object), `Position` | `GoalFromLua_Face` 0x8230E3A0 |
   | `observe` | 0xE | `Target` (object) | `GoalFromLua_Observe` 0x8230E5D8 |
-  | (hash 0x65F8BE99) | 0x13 | `Target` (object or position) | `GoalFromLua_Kind13` 0x8230F400 |
+  | `speak` | 0x13 | `Target` (object or position) | `GoalFromLua_Kind13` 0x8230F400 |
   | `attack` | 0x15 | `Location` or `Target` | `GoalFromLua_Attack` 0x8230E848 |
   | `movewithinboundary` | 0x19 | `Target` (position), `Radius`, `Style` | `GoalFromLua_MoveWithinBoundary` 0x8230E1D8 |
   | `pickup` | 0x1B | `Target` (object) | `GoalFromLua_Pickup` 0x8230E0A8 |
@@ -39,10 +39,47 @@ now given to these functions in the project's Ghidra database
   | `movetopos` | 0x20 | `Target` (position) | `GoalFromLua_MoveToPos` 0x8230F2C0 |
   | (hash 0xD70A4682) | 0x21 | `Target` or `Location` | `GoalFromLua_Kind21` 0x8230EFA8 |
 
-  The names were matched by hashing (FNV-1a, lower case); three hashes
+  The names were matched by hashing (FNV-1a, lower case); two hashes
   stay Open. The builder also checks `pathmove`, `patrol`, `guard`,
   `idle`, `exit`, `stop` and `movetovehicle`, read by functions cited
   before.
+- Traced (2026-12-15): **what the orders do**, ported in
+  `m2_game::ai_order` (reading them) and `crates/m2-alpha/src/orders.rs`
+  (carrying them out):
+
+  | `Goal` | Task | Done | Fails |
+  |---|---|---|---|
+  | `enter` | `HumanUse` | in a seat its `Role` allows | no free seat, no way there, the vehicle wrecked or gone |
+  | `exit` | `HumanExit` 0x822B2CF8 | out | still in after 5.0 s |
+  | `stop` | `HumanStop`, `CarStop`, `TankStop`, `BoatStop` | under 1.45 m/s | in a helicopter (no such task) |
+  | `face` | `HumanTurn` | within 0.05 rad | seated |
+  | `speak` | `HumanConverse` | 30 s on (0x820BB1F8) | seated |
+  | `attack` | the attack tasks | the target dead (inferred) | |
+  | `helitakeoff` | `HeliTakeoff` 0x822AF2F8 | 10 m up | |
+  | `movewithinboundary` | none: the planner's switch 0x822DC468 has no case for kind 0x19 | never | at once |
+
+  A goal without its target is not built: the AI keeps the goals it had.
+  `movetopos` reads only `Target` as a position, so `MrxApcDrop`'s, which
+  gives a `Location`, is never built.
+- Traced (2026-12-15): **the goal queue** (`m2_game::goal_queue`). Each AI
+  holds up to 16 scripted goals and works on the front one. Entries are
+  0x48 bytes from mind+0x2A0: the id, the goal's 0x38 bytes at +4 and the
+  callback at +0x40; the count is at +0x480 and the last id at +0x484.
+
+  | Step | Code | What happens |
+  |---|---|---|
+  | Give | 0x822CEF18 | to the end, ids from 1; -1 with 16 there |
+  | Refuse | 0x822D0258 | kinds 2, 5, 7, 8, 0xB, 0xD, 0x12, 0x16, 0x19 and 0x20 while anchored within 0.0001 m (0x822D66A8): callback 0, id 0 |
+  | End | 0x822D05C8 → 0x822CF1A0 | done 1, else 0; the callback is put off, the goal leaves, the next is planned |
+  | No plan | 0x822D0860 | as a failure |
+  | `Force` | 0x822CEE48 | the queue is emptied unheard, ids from 1 again |
+  | `RemoveGoal` | 0x822F9188 → 0x822CF020 | 0 empties it; an id takes that one, unheard |
+
+  The front goal runs while its priority is no lower than that of the AI's
+  own (0x822B1780). `Idle` (kind 0x11) is never done, except a
+  helicopter's, once a deployment from it is over (0x822AF0E0); the scripts
+  take theirs back by its id. `HumanRun`, `HumanWalk` and `HumanUse` all
+  find their way through 0x822BF7A8.
 - Traced: **the script event manager's queue readers** (`EvMgr_Init`
   0x8234A020, `EvMgr_Shutdown` 0x8234A460). The manager reads 16 queues.
   Five of them have their reader functions here, each with a read, a
@@ -114,7 +151,7 @@ and check the soldier gets goal kind 0xE (360: `GoalFromLua_Observe`).
 
 ## Still open
 
-- The goal names for hashes 0x65F8BE99 (kind 0x13), 0x1148CC88 and
+- The goal names for hashes 0x1148CC88 and
   0xD70A4682 (kind 0x21).
 - The squad layout rule.
 - What queues 0x83207588, 0x8322CF20, 0x83232D10 and 0x832347E8 carry.

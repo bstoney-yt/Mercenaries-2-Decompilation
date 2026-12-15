@@ -9362,6 +9362,7 @@ impl Physics {
     /// point (+0x14 0x82181858, 0x8216DD38). Its first body is its
     /// chassis ([`crate::vehicle::CHASSIS`]).
     pub fn impulse_vehicle(&mut self, id: VehicleId, impulse: Vec3) {
+        self.let_go_vehicle(id);
         let Some(v) = self.vehicles.get(id.0).and_then(Option::as_ref) else {
             return;
         };
@@ -11199,6 +11200,10 @@ impl Physics {
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         );
         for (&h, m) in &pushes {
+            // Pushed awake, for good: held with the goods just loaded, a
+            // loaded truck ran one step a push and was stopped again, and
+            // sank as its goods were thrown about (PirCon002).
+            self.let_go(h);
             if let Some(b) = self.world.bodies.get_mut(h) {
                 b.apply_impulse_at_point(vector(m.impulse), vector(m.at), true);
             }
@@ -11227,6 +11232,7 @@ impl Physics {
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         );
         for (h, impulse, at) in weights {
+            self.let_go(h);
             if let Some(b) = self.world.bodies.get_mut(h) {
                 b.apply_impulse_at_point(vector(impulse), vector(at), true);
             }
@@ -13978,6 +13984,55 @@ mod tests {
         p.step(DT);
         p.step(DT);
         assert_eq!(p.debris_asleep(good), Some(false));
+    }
+
+    // She walks into a parked, loaded truck: her push wakes it and its
+    // goods for good, so they settle and stay (PirCon002's T300 sank
+    // 0.9 m and threw its jugs 4 m up, frozen again after every step).
+    #[test]
+    fn a_person_walking_into_a_loaded_truck_wakes_it_for_good() {
+        let mut p = ready();
+        let id = p.add_vehicle(&car(), Vec3::new(0.0, 0.1, 0.0), 0.0);
+        let parked = VehicleControls {
+            parked: true,
+            ..VehicleControls::default()
+        };
+        for _ in 0..120 {
+            p.drive(id, parked);
+            p.step(DT);
+        }
+        p.sleep_vehicle(id);
+        let tray = [
+            Vec3::new(-1.0, 1.0, -2.2),
+            Vec3::new(1.0, 1.0, -2.2),
+            Vec3::new(1.0, 1.0, 0.0),
+            Vec3::new(-1.0, 1.0, 0.0),
+        ];
+        let bed = CollisionShape::mesh(&tray, &[[0, 2, 1], [0, 3, 2]]).unwrap();
+        assert!(p.add_bed(id, &bed));
+        let place = p.vehicle_transform(id).unwrap();
+        // Authored 5 cm into the bed, as PirCon002's jugs are.
+        let piece = LoosePiece::block(None, Vec3::ZERO, Vec3::new(0.15, 0.2, 0.15), 6.0);
+        let good = p.add_cargo(
+            &piece,
+            place * Mat4::from_translation(Vec3::new(0.0, 1.15, -1.0)),
+        );
+        for _ in 0..30 {
+            p.drive(id, parked);
+            p.step(DT);
+        }
+        let start = p.vehicle_transform(id).unwrap().w_axis.y;
+        let mut c = Character::new(Vec3::new(3.0, 0.0, -0.5));
+        for _ in 0..120 {
+            p.move_character(&mut c, Vec3::NEG_X * 6.0, None, DT);
+            p.drive(id, parked);
+            p.step(DT);
+        }
+        assert!(!p.vehicle_asleep(id));
+        let place = p.vehicle_transform(id).unwrap();
+        assert!((place.w_axis.y - start).abs() < 0.05, "{}", place.w_axis.y);
+        let up = (place.inverse() * p.debris_place(good).unwrap()).w_axis.y;
+        assert!((up - 1.2).abs() < 0.05, "{up}");
     }
 
     // Woken (a push on the truck), the same goods are pushed apart by

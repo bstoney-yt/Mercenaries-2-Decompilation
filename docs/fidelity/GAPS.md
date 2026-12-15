@@ -1476,6 +1476,22 @@ disguise gauge (`m2_engine::vehicle_disguise`); the `STILL` standing
 test (0.1 m/s); her rounds fly rather than hitscan; the damage drop over
 range.
 
+**Replaced on 2026-12-15**: the loading screen raised by any scripted
+move over 300 m, its 1 s and 20 s limits, and the scripts'
+`WaitForStreaming` ending 1 s after it was asked for. A scripted move is
+only a move (`Object.SetPosition` 0x8232F2D8 -> 0x8232F1D8). The screen is
+the scripts' `Net.SetLoadingScreen`, up until `MrxState._GlobalExit` takes
+it down, and the streaming wait between them ends after more than 10
+updates with nothing loading, or past 30 s (0x8220F0D0, 0x82B7CBA4).
+`WaitForTether` (0x9B7AD367) also ended after 1 s; it ends past 30 s
+(0x8220FA90), or on a network flag the port doesn't have. `WaitForGame` is
+no game state: the scripts complete it themselves.
+Inferred: "nothing loading" is the port's props near her and world
+pieces, where the 360 counts its streamer's reads. Not verified: the 360's
+`Net.SetLoadingScreen` (0x8232DB28) does nothing unless two network flags
+(0x82DE698C, 0x82DE6990) are set, and who sets them in single player is
+not traced; the footage shows the screen on the move to the PMC HQ.
+
 **Replaced on 2026-12-14**: the HVT carry pose over her right shoulder.
 As the 360 does (`Carry_Start` 0x8225C248 -> `HumanPair_Attach`
 0x8225BCC8, key 0xCBC1EB51, no offset), the one carried is placed at her
@@ -1604,6 +1620,7 @@ only a player's character.
 - A pilot whose sweep box starts in the ground climbs at full lift (`heli_pilot.rs` `fly_round_to`), and its sweep casts the terrain cells it starts in again from just clear of them (`physics.rs` `pilot_sweep`, at most `PILOT_SWEEP_RISE` 40 m up). What the 360's cast does with a start inside the ground (0x822D3CB0 → 0x82166660 → 0x82166E90, no start collector) is VMX code Ghidra cannot follow.
 - For AI-flown helicopters only (the player's keep ordinary contact), a winch cable's links meet the ground one way (pushed up, never down: contacts whose normal's upward share is 0.0 or less are dropped), and the ground never pushes the helicopter's body down (dropped at -0.1 or less) (`physics.rs` `HavokFriction`). The 360 puts links on layer 27 (0x821962B8), whose filter row (0x22376BDB, 0x82164A58) meets layer 13; which layer the terrain cells take, and the helicopter's own collision shape, are not traced.
 - (The load stick scale, `carry_scale`, in the same PR is from the 360 code: 0x822BCDC8 +0xC4.)
+- **Not ported, a careful drop's steadiness (2026-12-15):** the 360 brings its winch over the point, not the load, and lets go only while the load hangs steady: under 4 m/s against the helicopter and within 2 m of the winch across (0x822AFA18, 0x822BCDC8's flag 0x04; `heli_pilot.rs` `Slung`). The port brings the load over the point and lets go whatever its swing. Tried headless with the UH1 and a Listening Post (2.3 m tall, 5 m of cable) at OilCon002's post B: by the 360's rule the post touches the ground first, drags behind the winch and was never let go in 7 to 10 runs of 12; by the port's, 12 of 12 let go and rest 1.0 to 1.3 m off. Why the 360's doesn't stick (its load's contact with the ground or its chain's solver) is open.
 
 **From the deep reads (rounds 56 to 77)**, ranked in the port queue above:
 - Passers-by at fixed points, coming in at the far ring's outer edge
@@ -1652,12 +1669,33 @@ only a player's character.
   goes to the one thing its line struck, world object, person or vehicle,
   by its row's `Rocket` cell, as the 360's projectile hit 0x82296940 does,
   2026-12-09.)
+- `Ai.Goal` orders (`orders.rs`, `goal_queue.rs`, 2026-12-15). Not ported:
+  the clips of getting into and out of a seat for an order; the search for a
+  way between a `PathMove`'s points, and for a boat's `MoveTo` (straight);
+  `Attack` by a helicopter at anything but her, and a helicopter's
+  `PathMove` (it fails at once, so JetCon001's attack helicopter goes for
+  her without flying its path first); the talking clips of `Speak`; an AI's own goals weighed against the scripts'
+  front one by priority (0x822B1780: the 360 keeps the scripted one waiting
+  while a weightier one of its own runs); the anchors the data gives an AI,
+  which refuse a goal to move as the scripts' own do. A goal nothing here
+  carries out fails at once, so those behind it get their turn. A landed
+  delivery's pilot told to `MoveTo` once out of the helicopter stays, and
+  that goal never ends. A refused goal's callback runs on the next tick (at
+  once in the 360). `Ai.Deploy` takes no time, so the `Idle` the 360 gives
+  the driver meanwhile is never queued. A
+  delivery's helicopter counts as taken off at once and goes up with the
+  `MoveTo` that follows. Invented: an order for someone not in play or a
+  vehicle not loaded waits for them; a crew fires at what it is ordered at,
+  1 m over its place, without looking for a clear line; a helicopter whose
+  `Attack` order is over holds where it is. Inferred: a goal's `Attack` is
+  over when its target is dead; `Exit` fails on foot, `Stop` for a
+  passenger, `Face` and `Speak` in a seat; an AI dead or gone has no goals,
+  and no callback of theirs runs.
 - Soldiers' fight loop (being replaced by the combat mover port, see
   [combat-mover.md](combat-mover.md)).
 - #758.
 
 **World, UI and tooling**
-- 300 m far-teleport arrival screen.
 - #762 3-tick settle; #775 pipeline warm-up; #777/#779 intro
   fade and first-frame wait; #816 30% bound.
 - Tone map: the local luminance `Lw` the compression divides by (the
