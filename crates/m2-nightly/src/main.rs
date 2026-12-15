@@ -6,6 +6,7 @@ use std::process::ExitCode;
 
 use anyhow::{Context, bail};
 
+use m2_nightly::batch;
 use m2_nightly::check;
 use m2_nightly::contracts;
 use m2_nightly::detect::{Exit, Killed, Thresholds, analyse, issue_kinds};
@@ -51,7 +52,8 @@ m2-nightly analyse <run.err> [--exit-code <n>] [--killed wall|hang|stuck|deadlin
 m2-nightly report <night.json>
     print the night's short report
 m2-nightly pr-check --body <pr-body.md> --exe <m2-alpha.exe> --out <dir> --head <sha> [options]
-    run the PR body's game-check blocks under the GPU lock; exit 0 pass, 1 fail, 3 not run
+    run the PR body's game-check blocks: the ones that draw one after another under a GPU
+    slot's lock, the `gpu: none` ones beside them with no GPU; exit 0 pass, 1 fail, 3 not run
     --install <dir>        the install (default %M2_INSTALL%, else the VM's)
     --report <file>        write the PR comment here (default <out>\report.md)
     --post <owner/name#n>  post or update the PR's game-check comment
@@ -60,8 +62,25 @@ m2-nightly pr-check --body <pr-body.md> --exe <m2-alpha.exe> --out <dir> --head 
     --quiet <HH:MM-HH:MM>  local hours no run may touch (default 01:00-07:00; none)
     --utc-offset-minutes <m>  the clock's offset (default: the machine's)
     --lock, --busy, --gpu-poll <s>, --gpus, --legacy-slot  as for run (gpu-poll default 30)
+    --headless-jobs <n>    `gpu: none` checks at once, across the machine (default 4)
+    --headless-exe <exe>   the exe for them (default: a copy of --exe named m2-headless,
+                           which must be built with m2-alpha's noop feature)
     With more than one GPU it takes any free GPU slot (not the legacy one when the
     run would reach the quiet window: the nightly holds that) and runs m2-alpha with --gpu <slot>
+m2-nightly pr-batch --repo <owner/name> --pr <n> --head <sha> --src <checkout> --target-dir <dir>
+        --out-root <dir> [options]
+    the runner's job: build the checkout (the PR's head, with the heads of the other waiting
+    game-check PRs that merge cleanly), run every PR's checks from that one build, and
+    post each PR's comment; a PR that passed in another's batch ends here at once.
+    Exit 0 pass, 1 fail, 3 not run (this PR's)
+    --body <pr-body.md>    this PR's body (default: read from GitHub)
+    --no-post              write the reports only
+    --plan                 gather the batch, say who is in it, and stop (nothing built or run)
+    --max-others <n>       other PRs in one build, at most (default 4; 0: this PR alone)
+    --batch-gpu-minutes <m>  the others' checks that draw, by their minutes:, at most (default 60)
+    --label <name>         the label a gathered PR carries (default game-check)
+    --install, --hide, --wait-minutes, --quiet, --utc-offset-minutes, --lock, --busy,
+    --gpu-poll, --gpus, --legacy-slot, --headless-jobs  as for pr-check
 m2-nightly issues --night <night.json> --repo <owner/name> [--known-bugs 698] [--dry-run] [--offline]
     open or update one issue per break, and the index comment on the known-bugs issue
 m2-nightly summary --night <night.json> [--night ..] --repo <owner/name> [--dry-run] [--offline]
@@ -130,6 +149,7 @@ fn run() -> anyhow::Result<ExitCode> {
         }
         "run" => run_cmd(a),
         "pr-check" => pr_check_cmd(a),
+        "pr-batch" => pr_batch_cmd(a),
         "analyse" | "analyze" => {
             let mut path = None;
             let mut exit = Exit::default();
@@ -390,54 +410,104 @@ fn run_cmd(mut a: Args) -> anyhow::Result<ExitCode> {
 /// The VM's install, where nothing says otherwise (as nightly.ps1).
 const DEFAULT_INSTALL: &str = r"C:\Games\Mercenaries 2 World in Flames";
 
-fn pr_check_cmd(mut a: Args) -> anyhow::Result<ExitCode> {
-    let (mut body, mut exe, mut out, mut report_to, mut post) = (None, None, None, None, None);
-    let mut install = std::env::var_os("M2_INSTALL")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(DEFAULT_INSTALL));
-    let mut head = "unknown".to_string();
-    let mut hide = Vec::new();
-    let mut wait = check::GpuWait {
-        lock: PathBuf::from(r"C:\Claude\scratch\gpu.lock"),
-        busy: BUSY_PREFIXES.iter().map(|s| s.to_string()).collect(),
-        quiet: check::parse_window("01:00-07:00"),
-        utc_offset_minutes: 0,
-        wait: std::time::Duration::from_secs(240 * 60),
-        poll: std::time::Duration::from_secs(30),
-        stale_seconds: 8 * 3600,
-        slots: gpu::Slots::detect(),
-    };
-    let mut offset = None;
-    while let Some(x) = a.0.next() {
-        match x.as_str() {
-            "--body" => body = Some(PathBuf::from(a.value(&x)?)),
-            "--exe" => exe = Some(PathBuf::from(a.value(&x)?)),
-            "--install" => install = PathBuf::from(a.value(&x)?),
-            "--out" => out = Some(PathBuf::from(a.value(&x)?)),
-            "--head" => head = a.value(&x)?,
-            "--report" => report_to = Some(PathBuf::from(a.value(&x)?)),
-            "--post" => post = Some(a.value(&x)?),
-            "--hide" => hide.push(PathBuf::from(a.value(&x)?)),
+/// The options `pr-check` and `pr-batch` share.
+struct CheckOptions {
+    install: PathBuf,
+    hide: Vec<PathBuf>,
+    wait: check::GpuWait,
+    offset: Option<i64>,
+    headless_jobs: usize,
+}
+
+impl CheckOptions {
+    fn new() -> Self {
+        Self {
+            install: std::env::var_os("M2_INSTALL")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(DEFAULT_INSTALL)),
+            hide: Vec::new(),
+            wait: check::GpuWait {
+                lock: PathBuf::from(r"C:\Claude\scratch\gpu.lock"),
+                busy: BUSY_PREFIXES.iter().map(|s| s.to_string()).collect(),
+                quiet: check::parse_window("01:00-07:00"),
+                utc_offset_minutes: 0,
+                wait: std::time::Duration::from_secs(240 * 60),
+                poll: std::time::Duration::from_secs(30),
+                stale_seconds: 8 * 3600,
+                slots: gpu::Slots::detect(),
+            },
+            offset: None,
+            headless_jobs: 4,
+        }
+    }
+
+    /// Takes `x` if it is one of the shared options.
+    fn take(&mut self, x: &str, a: &mut Args) -> anyhow::Result<bool> {
+        let wait = &mut self.wait;
+        match x {
+            "--install" => self.install = PathBuf::from(a.value(x)?),
+            "--hide" => self.hide.push(PathBuf::from(a.value(x)?)),
             "--wait-minutes" => {
-                wait.wait = std::time::Duration::from_secs(a.num::<u64>(&x)? * 60);
+                wait.wait = std::time::Duration::from_secs(a.num::<u64>(x)? * 60);
             }
             "--quiet" => {
-                let v = a.value(&x)?;
+                let v = a.value(x)?;
                 wait.quiet = if v == "none" {
                     None
                 } else {
                     Some(check::parse_window(&v).with_context(|| format!("--quiet: {v}"))?)
                 };
             }
-            "--utc-offset-minutes" => offset = Some(a.num::<i64>(&x)?),
-            "--lock" => wait.lock = PathBuf::from(a.value(&x)?),
+            "--utc-offset-minutes" => self.offset = Some(a.num::<i64>(x)?),
+            "--lock" => wait.lock = PathBuf::from(a.value(x)?),
             "--busy" => {
-                let v = a.value(&x)?;
+                let v = a.value(x)?;
                 wait.busy = if v == "none" { Vec::new() } else { list(&v) };
             }
-            "--gpu-poll" => wait.poll = std::time::Duration::from_secs(a.num(&x)?),
-            "--gpus" => wait.slots.count = a.num::<usize>(&x)?.max(1),
-            "--legacy-slot" => wait.slots.legacy = a.num(&x)?,
+            "--gpu-poll" => wait.poll = std::time::Duration::from_secs(a.num(x)?),
+            "--gpus" => wait.slots.count = a.num::<usize>(x)?.max(1),
+            "--legacy-slot" => wait.slots.legacy = a.num(x)?,
+            "--headless-jobs" => self.headless_jobs = a.num::<usize>(x)?.max(1),
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
+    /// The waits, once every option is read.
+    fn finish(mut self) -> (PathBuf, Vec<PathBuf>, check::GpuWait, check::Headless) {
+        self.wait.utc_offset_minutes = self.offset.unwrap_or_else(check::utc_offset_minutes);
+        let headless = check::Headless {
+            jobs: self.headless_jobs,
+            // Beside the GPU locks.
+            lock_dir: self
+                .wait
+                .lock
+                .parent()
+                .map(PathBuf::from)
+                .unwrap_or_default(),
+            wait: self.wait.wait,
+            poll: std::time::Duration::from_secs(10),
+            stale_seconds: self.wait.stale_seconds,
+        };
+        (self.install, self.hide, self.wait, headless)
+    }
+}
+
+fn pr_check_cmd(mut a: Args) -> anyhow::Result<ExitCode> {
+    let (mut body, mut exe, mut out, mut report_to, mut post) = (None, None, None, None, None);
+    let mut head = "unknown".to_string();
+    let mut headless_exe = None;
+    let mut o = CheckOptions::new();
+    while let Some(x) = a.0.next() {
+        match x.as_str() {
+            "--body" => body = Some(PathBuf::from(a.value(&x)?)),
+            "--exe" => exe = Some(PathBuf::from(a.value(&x)?)),
+            "--out" => out = Some(PathBuf::from(a.value(&x)?)),
+            "--head" => head = a.value(&x)?,
+            "--report" => report_to = Some(PathBuf::from(a.value(&x)?)),
+            "--post" => post = Some(a.value(&x)?),
+            "--headless-exe" => headless_exe = Some(PathBuf::from(a.value(&x)?)),
+            _ if o.take(&x, &mut a)? => {}
             _ => bail!("unknown option {x}\n{USAGE}"),
         }
     }
@@ -454,57 +524,77 @@ fn pr_check_cmd(mut a: Args) -> anyhow::Result<ExitCode> {
         }
         None => None,
     };
-    wait.utc_offset_minutes = offset.unwrap_or_else(check::utc_offset_minutes);
+    let (install, hide, wait, headless) = o.finish();
     std::fs::create_dir_all(&out)?;
     let report_to = report_to.unwrap_or_else(|| out.join("report.md"));
     let text = std::fs::read_to_string(&body).with_context(|| body.display().to_string())?;
     let logs = out.display().to_string();
 
-    let (outcomes, note, code) = match check::parse_specs(&text) {
+    let (rep, code) = match check::parse_specs(&text) {
         Err(e) => (
-            Vec::new(),
-            Some(format!("The `game-check` block is not valid: {e}.")),
+            check::report(
+                &head,
+                &[],
+                Some(&format!("The `game-check` block is not valid: {e}.")),
+                &logs,
+            ),
             1,
         ),
         Ok(specs) if specs.is_empty() => (
-            Vec::new(),
-            Some("No `game-check` block in the PR body; see docs/game-check.md.".to_string()),
+            check::report(
+                &head,
+                &[],
+                Some("No `game-check` block in the PR body; see docs/game-check.md."),
+                &logs,
+            ),
             1,
         ),
         Ok(specs) => {
-            let minutes: f64 = specs.iter().map(|s| s.minutes).sum();
+            let headless_exe = match headless_exe {
+                Some(h) => h,
+                None if specs.iter().any(|s| s.headless) => check::headless_copy(&exe)
+                    .with_context(|| format!("copying {}", exe.display()))?,
+                None => exe.clone(),
+            };
+            let env = check::Env {
+                exe,
+                install,
+                out: out.clone(),
+                hide,
+                poll: std::time::Duration::from_secs(1),
+                gpu_args: Vec::new(),
+                headless_exe,
+            };
+            let items: Vec<check::Item> = specs
+                .iter()
+                .map(|s| check::Item {
+                    env: env.clone(),
+                    spec: s.clone(),
+                    label: s.name.clone(),
+                })
+                .collect();
             let purpose = format!("pr-check {}", &head[..head.len().min(8)]);
-            match check::take_gpu(&wait, &purpose, minutes) {
-                Err(why) => (Vec::new(), Some(why), 3),
-                Ok((slot, lock)) => {
-                    eprintln!(
-                        "pr-check: GPU {slot} of {} taken ({})",
-                        wait.slots.count,
-                        wait.slots.lock_path(&wait.lock, slot).display()
-                    );
-                    let env = check::Env {
-                        exe,
-                        install,
-                        out: out.clone(),
-                        hide,
-                        poll: std::time::Duration::from_secs(2),
-                        gpu_args: wait.slots.alpha_args(slot),
-                    };
-                    let mut res = Vec::new();
-                    for s in &specs {
-                        eprintln!("pr-check: {}: starting", s.name);
-                        let o = check::run_check(&env, s);
-                        eprintln!("pr-check: {}: {:?}", s.name, o.verdict);
-                        res.push(o);
-                    }
-                    drop(lock);
-                    let code = if check::all_pass(&res) { 0 } else { 1 };
-                    (res, None, code)
-                }
-            }
+            let ran = check::run_many(&items, &wait, &headless, &purpose);
+            let outcomes: Vec<check::Outcome> = ran.outcomes.iter().flatten().cloned().collect();
+            let not_run: Vec<String> = specs
+                .iter()
+                .zip(&ran.outcomes)
+                .filter(|(_, o)| o.is_none())
+                .map(|(s, _)| s.name.clone())
+                .collect();
+            let mut notes: Vec<String> = check::contract_note(&specs).into_iter().collect();
+            notes.extend(ran.notes);
+            let code = match batch::sum(&ran.outcomes) {
+                batch::Sum::Pass => 0,
+                batch::Sum::Fail => 1,
+                batch::Sum::NotRun => 3,
+            };
+            (
+                check::report_full(&head, &outcomes, &not_run, &notes, &logs),
+                code,
+            )
         }
     };
-    let rep = check::report(&head, &outcomes, note.as_deref(), &logs);
     std::fs::write(&report_to, &rep)?;
     print!("{rep}");
     if let Some((repo, n)) = post {
@@ -514,4 +604,57 @@ fn pr_check_cmd(mut a: Args) -> anyhow::Result<ExitCode> {
         }
     }
     Ok(ExitCode::from(code))
+}
+
+fn pr_batch_cmd(mut a: Args) -> anyhow::Result<ExitCode> {
+    let (mut repo, mut pr, mut head, mut body) = (None, None, None, None);
+    let (mut src, mut target_dir, mut out_root) = (None, None, None);
+    let (mut post, mut plan_only) = (true, false);
+    let mut limits = batch::Limits {
+        label: "game-check".into(),
+        max_others: 4,
+        gpu_minutes: 60.0,
+    };
+    let mut o = CheckOptions::new();
+    while let Some(x) = a.0.next() {
+        match x.as_str() {
+            "--repo" => repo = Some(a.value(&x)?),
+            "--pr" => pr = Some(a.num::<u64>(&x)?),
+            "--head" => head = Some(a.value(&x)?),
+            "--body" => body = Some(PathBuf::from(a.value(&x)?)),
+            "--src" => src = Some(PathBuf::from(a.value(&x)?)),
+            "--target-dir" => target_dir = Some(PathBuf::from(a.value(&x)?)),
+            "--out-root" => out_root = Some(PathBuf::from(a.value(&x)?)),
+            "--no-post" => post = false,
+            "--plan" => plan_only = true,
+            "--max-others" => limits.max_others = a.num(&x)?,
+            "--batch-gpu-minutes" => limits.gpu_minutes = a.num(&x)?,
+            "--label" => limits.label = a.value(&x)?,
+            _ if o.take(&x, &mut a)? => {}
+            _ => bail!("unknown option {x}\n{USAGE}"),
+        }
+    }
+    let body = match body {
+        Some(p) => Some(std::fs::read_to_string(&p).with_context(|| p.display().to_string())?),
+        None => None,
+    };
+    let (install, hide, wait, headless) = o.finish();
+    let cfg = batch::Config {
+        repo: repo.context("--repo is needed")?,
+        pr: pr.context("--pr is needed")?,
+        head: head.context("--head is needed")?,
+        body,
+        src: src.context("--src is needed")?,
+        target_dir: target_dir.context("--target-dir is needed")?,
+        out_root: out_root.context("--out-root is needed")?,
+        install,
+        hide,
+        wait,
+        headless,
+        limits,
+        post,
+        claim_wait_seconds: 4 * 3600,
+        plan_only,
+    };
+    Ok(ExitCode::from(batch::run(&cfg)?))
 }
