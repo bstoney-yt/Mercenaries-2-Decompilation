@@ -134,6 +134,7 @@ mod startup;
 mod strikes;
 mod subtitles;
 mod support;
+mod support_press;
 mod touch;
 mod touch_break;
 mod traffic;
@@ -501,6 +502,9 @@ struct Options {
     /// With `--mission`: the keys pressed in a dialog box the scripts put
     /// up (`up`, `down`, `accept`, `back`, comma-separated), for testing.
     dialog_keys: Option<String>,
+    /// `--press-support-at`: where the support key is pressed
+    /// ([`support_press`]).
+    press_support_at: Vec<support_press::Place>,
     /// `--store-keys <code,...>`: with `--mission`, the pad keys pressed
     /// in turn while the shop's store screen is up (16 is its B).
     store_keys: Vec<i32>,
@@ -1109,6 +1113,9 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
             "--spawn-check" => o.spawn_check = true,
             "--context" => o.context = Some(value()?),
             "--dialog-keys" => o.dialog_keys = Some(value()?),
+            "--press-support-at" => {
+                o.press_support_at = support_press::Place::list(&value()?)?;
+            }
             "--store-keys" => {
                 o.store_keys = value()?
                     .split(',')
@@ -1679,6 +1686,7 @@ const SCREENSHOT_ONLY: &[&str] = &[
     "--pipelines-check",
     "--pipeline-warm-check",
     "--flicker-check",
+    "--press-support-at",
 ];
 
 /// Those of [`SCREENSHOT_ONLY`] given without `--screenshot`, in the order
@@ -6347,6 +6355,8 @@ fn mission_for_screenshot(
     let mut parked_sleep = options.parked_car_sleeps_check.then(ParkedSleep::default);
     let mut shop_check = options.shop_check.clone().map(shopcheck::ShopCheck::new);
     let mut cheat_check = options.cheat_check.then(cheats::Check::default);
+    let mut support_press = (!options.press_support_at.is_empty())
+        .then(|| support_press::SupportPress::new(options.press_support_at.clone()));
     let mut context = ContextCheck::default();
     let (mut dialog_up, mut dialog_pressed) = (0.0f32, 0usize);
     let (mut store_up, mut store_pressed) = (0.0f32, 0usize);
@@ -6899,8 +6909,19 @@ fn mission_for_screenshot(
                 _ => {}
             }
         }
+        // `--press-support-at`: her keys while it presses and watches.
+        if let Some(p) = &mut support_press
+            && let Some(hers) = p.before(support_press::Seen::of(game), tick)
+        {
+            intent = hers;
+        }
         lap.mark("loop: before the step");
         spans::time("game", || game.step(intent, tick));
+        if let Some(p) = &mut support_press {
+            for line in p.after(support_press::Seen::of(game), tick) {
+                eprintln!("{line}");
+            }
+        }
         spans::time("scripts", || link.tick(game, tick));
         // `--part-destroy-check`'s pictures of the fortress, from above
         // and off its side.
