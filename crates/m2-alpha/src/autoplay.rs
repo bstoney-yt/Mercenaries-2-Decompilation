@@ -262,6 +262,13 @@ const FLY_SIDES: [f32; 4] = [20.0, 30.0, 45.0, 60.0];
 const FLY_LEVEL: f32 = 3.0;
 /// With something this near over her hull (metres) she doesn't climb.
 const FLY_ROOF: f32 = 8.0;
+/// What stands in her way and is no more than this above her (metres) she
+/// climbs over; round anything taller, turning off her way by one of these
+/// (degrees). A way in from the side that something hides from her counts
+/// as this much farther off (metres).
+const FLY_LOW: f32 = 15.0;
+const FLY_TURNS: [f32; 5] = [20.0, 40.0, 60.0, 80.0, 100.0];
+const FLY_HIDDEN: f32 = 60.0;
 /// Seated in a helicopter this long with no race to fly, she gets out
 /// (seconds): the scripts post a race's objective a tick or so after
 /// seating her (AllCon008 on the 12-14 nightly).
@@ -1324,6 +1331,11 @@ pub struct Autoplay {
     way_logged: f32,
     /// When she last logged something solid ahead in a race.
     rock_logged: f32,
+    /// Flying, the side she last went round something on (1 or -1; 0 for
+    /// none yet), and the covered place she is going in to with the spot
+    /// beside it she goes in from.
+    fly_side: f32,
+    fly_entry: Option<(Vec3, Vec3)>,
     /// The island's roads as one graph, made the first time a place is
     /// far ([`Autoplay::by_road`]).
     roads: Option<RoadGraph>,
@@ -3697,7 +3709,16 @@ impl Autoplay {
             && !((pos.y - way_in.y).abs() < FLY_LEVEL
                 && !wide_line_meets(physics, id, pos, way_in, half))
         {
-            side_entry(physics, id, way_in, pos, half).unwrap_or(place)
+            // The same spot till she is in: picked afresh as she moves, it
+            // would change with what hides it from her.
+            match self.fly_entry {
+                Some((of, spot)) if of.distance(place) < 1.0 => spot,
+                _ => {
+                    let spot = side_entry(physics, id, way_in, pos, half).unwrap_or(place);
+                    self.fly_entry = Some((place, spot));
+                    spot
+                }
+            }
         } else {
             place
         };
@@ -3717,7 +3738,22 @@ impl Autoplay {
         let way = gap.normalize_or_zero();
         let meets = |to: Vec3| wide_line_meets(physics, id, pos, to, half);
         let look = (vel.with_y(0.0).length() * FLY_LOOK.0).max(FLY_LOOK.1);
-        let ahead_blocked = dist > arrive && meets(pos + way * look.min(dist));
+        // Round what is tall, over what is low (AllCon008's second check:
+        // into an office block at 25 m/s, 90 m up over it and down again,
+        // 19 s on a leg of 183 m).
+        let (way, wall) = if dist > arrive {
+            fly_way(physics, id, pos, way, look.min(dist), half, self.fly_side)
+        } else {
+            (way, None)
+        };
+        let turned = gap.cross(way).y;
+        let round = turned.abs() > 0.01 * dist;
+        if round {
+            self.fly_side = turned.signum();
+        } else if wall.is_none() {
+            self.fly_side = 0.0;
+        }
+        let ahead_blocked = wall.is_some();
         let clear = !meets(at.with_y(at.y + over_at));
         let climb = fly_climb(pos.y, over, at.y + over_at, dist, clear, ahead_blocked);
         let climb = if roofed { climb.min(0) } else { climb };
@@ -3729,16 +3765,25 @@ impl Autoplay {
         } else {
             way * fly_speed(dist, clear && self.racing())
         };
+        // Climbing over something, not into it meanwhile.
+        let want_v = wall.map_or(want_v, |t| {
+            want_v.clamp_length_max((t - half).max(0.0) * FLY_GAIN)
+        });
         let push = ((want_v - vel.with_y(0.0)) / FLY_STICK).clamp_length_max(1.0);
         let ahead = Vec3::new(p.yaw.sin(), 0.0, p.yaw.cos());
         let right = Vec3::new(-p.yaw.cos(), 0.0, p.yaw.sin());
         if self.clock - self.rock_logged > LOG_ROCK {
             self.rock_logged = self.clock;
             eprintln!(
-                "autoplay {:.1} s: flying the {} to {at:.0}: {dist:.0} m off, {over:.0} m over the ground, at {:.1} m/s{}",
+                "autoplay {:.1} s: flying the {} to {at:.0}: {dist:.0} m off, {over:.0} m over the ground, at {:.1} m/s{}{}",
                 self.clock,
                 game.scene.vehicles[i].spec.label,
                 vel.length(),
+                match wall {
+                    _ if round => ", going round something".to_owned(),
+                    Some(t) => format!(", climbing over something {t:.0} m ahead"),
+                    None => String::new(),
+                },
                 match cover {
                     Some(c) if entering => format!(", beside a place covered {c:.0} m up"),
                     Some(c) => format!(", in under a cover {c:.0} m up"),
@@ -7438,22 +7483,72 @@ fn under_cover(cover: f32, tall: f32) -> f32 {
     ((cover - tall) * 0.5).clamp(0.0, FLY_OVER)
 }
 
-/// Whether anything but vehicle `id` stands on the line from `from` to
-/// `to`, or `half` metres to either side of it.
-fn wide_line_meets(physics: &Physics, id: VehicleId, from: Vec3, to: Vec3, half: f32) -> bool {
+/// How far along the line from `from` to `to`, or `half` metres to either
+/// side of it, the first thing but vehicle `id` stands.
+fn wide_line_gap(physics: &Physics, id: VehicleId, from: Vec3, to: Vec3, half: f32) -> Option<f32> {
     let line = to - from;
     let way = line.with_y(0.0).normalize_or_zero();
     let side = Vec3::new(-way.z, 0.0, way.x) * half;
-    [Vec3::ZERO, side, -side].into_iter().any(|off| {
-        physics
-            .cast_ray_past(from + off, line.normalize_or_zero(), line.length(), id)
-            .is_some()
-    })
+    [Vec3::ZERO, side, -side]
+        .into_iter()
+        .filter_map(|off| {
+            physics
+                .cast_ray_past(from + off, line.normalize_or_zero(), line.length(), id)
+                .map(|(t, _)| t)
+        })
+        .min_by(f32::total_cmp)
+}
+
+/// Whether anything stands on that line ([`wide_line_gap`]).
+fn wide_line_meets(physics: &Physics, id: VehicleId, from: Vec3, to: Vec3, half: f32) -> bool {
+    wide_line_gap(physics, id, from, to, half).is_some()
+}
+
+/// The way she flies level from `pos`, wanting to go `way`, looking `look`
+/// metres ahead: that way with nothing on it; that way and how far off
+/// what stands there is, when she is to climb over it (no more than
+/// [`FLY_LOW`] over her, or no way round); else the least turn off it
+/// ([`FLY_TURNS`]) that is clear, on `side` first (1 or -1), the side she
+/// is going round on already.
+fn fly_way(
+    physics: &Physics,
+    id: VehicleId,
+    pos: Vec3,
+    way: Vec3,
+    look: f32,
+    half: f32,
+    side: f32,
+) -> (Vec3, Option<f32>) {
+    let Some(t) = wide_line_gap(physics, id, pos, pos + way * look, half) else {
+        return (way, None);
+    };
+    let up = pos + Vec3::Y * FLY_LOW;
+    if !wide_line_meets(physics, id, up, up + way * look, half) {
+        return (way, Some(t));
+    }
+    let first = if side < 0.0 { -1.0 } else { 1.0 };
+    let look = look.max(FLY_LOOK.1);
+    let sides: &[f32] = &[first, -first];
+    // On a side she has taken she keeps to it: a smaller turn back the
+    // other way would have her go to and fro before a wide wall.
+    let mut turns: Vec<f32> = FLY_TURNS
+        .iter()
+        .flat_map(|a| sides.iter().map(move |s| a * s))
+        .collect();
+    if side != 0.0 {
+        turns.sort_by_key(|a| a.signum() != first);
+    }
+    turns
+        .into_iter()
+        .map(|a| Quat::from_rotation_y(a.to_radians()) * way)
+        .find(|&d| !wide_line_meets(physics, id, pos, pos + d * look, half))
+        .map_or((way, Some(t)), |d| (d, None))
 }
 
 /// A spot level with `to`, a place something covers, that she can come
 /// down on from the open sky and go in level from: on rings round it
-/// ([`FLY_SIDES`]), the nearest her (`from`).
+/// ([`FLY_SIDES`]), the nearest her (`from`), one something hides from her
+/// at her height counted [`FLY_HIDDEN`] farther off.
 fn side_entry(physics: &Physics, id: VehicleId, to: Vec3, from: Vec3, half: f32) -> Option<Vec3> {
     let open = |p: Vec3| {
         [
@@ -7480,7 +7575,11 @@ fn side_entry(physics: &Physics, id: VehicleId, to: Vec3, from: Vec3, half: f32)
         })
         .filter(|&p| !wide_line_meets(physics, id, to, p, half) && open(p))
         .min_by(|a, b| {
-            let d = |p: &Vec3| (*p - from).with_y(0.0).length();
+            let d = |p: &Vec3| {
+                let over = p.with_y(from.y.max(p.y));
+                let hidden = wide_line_meets(physics, id, from.with_y(over.y), over, half);
+                (*p - from).with_y(0.0).length() + if hidden { FLY_HIDDEN } else { 0.0 }
+            };
             d(a).total_cmp(&d(b))
         })
 }
@@ -9401,6 +9500,47 @@ mod tests {
         // Out from under the deck, on her side of it, the way in open.
         assert!(side.z > 15.0 && side.x.abs() < 1.0, "{side}");
         assert!(!wide_line_meets(&p, id, side, place, 3.0));
+    }
+
+    /// AllCon008's second check: an office block between her and the spot
+    /// she goes in from. Round it, not up 90 m over it; over a low wall.
+    #[test]
+    fn she_flies_round_a_tall_block_and_over_a_low_one() {
+        use m2_engine::physics::CollisionShape;
+        // A wall across her way 30 m on, 24 m wide, up to `top`.
+        let world = |top: f32| {
+            let mut p = Physics::new();
+            let wall = CollisionShape::mesh(
+                &[
+                    Vec3::new(-12.0, -10.0, 30.0),
+                    Vec3::new(12.0, -10.0, 30.0),
+                    Vec3::new(12.0, top, 30.0),
+                    Vec3::new(-12.0, top, 30.0),
+                ],
+                &[[0, 2, 1], [0, 3, 2]],
+            )
+            .unwrap();
+            p.add_static(StaticKey::Cell(0), &wall, Vec3::ZERO, Quat::IDENTITY);
+            let her = Vec3::new(0.0, 0.0, -100.0);
+            let id = p.add_vehicle(&crate::flights::tests::box_spec(), her, 0.0);
+            p.step(1.0 / 60.0);
+            (p, id)
+        };
+        let at = |p: &Physics, id, pos: Vec3, side| fly_way(p, id, pos, Vec3::Z, 50.0, 4.0, side);
+        let (p, id) = world(60.0);
+        let (way, wall) = at(&p, id, Vec3::ZERO, 0.0);
+        assert!(wall.is_none() && way.x.abs() > 0.3, "{way} {wall:?}");
+        // The side she has taken is kept to, either one.
+        assert!(at(&p, id, Vec3::ZERO, 1.0).0.x > 0.3);
+        assert!(at(&p, id, Vec3::ZERO, -1.0).0.x < -0.3);
+        // Turned that way, the side is read back as the one taken.
+        assert!(Vec3::Z.cross(at(&p, id, Vec3::ZERO, 1.0).0).y > 0.0);
+        // Past its end, straight on.
+        assert_eq!(at(&p, id, Vec3::X * 20.0, 1.0), (Vec3::Z, None));
+        // A low one: straight on and up, 30 m short of it.
+        let (p, id) = world(8.0);
+        let (way, wall) = at(&p, id, Vec3::ZERO, 0.0);
+        assert!(way == Vec3::Z && (wall.unwrap() - 30.0).abs() < 0.1);
     }
 
     #[test]
