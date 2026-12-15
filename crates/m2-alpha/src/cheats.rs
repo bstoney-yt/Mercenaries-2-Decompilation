@@ -295,7 +295,7 @@ pub fn apply(
             };
             match to {
                 Some(to) if on_foot => {
-                    game.teleported(from, to);
+                    game.teleported();
                     if let Some(p) = game.scene.player.as_mut() {
                         p.drop_at(to);
                     }

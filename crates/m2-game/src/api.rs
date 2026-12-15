@@ -800,8 +800,9 @@ pub enum Command {
     /// eased in over `End`'s time ([`crate::atmosphere_natives`]).
     ScriptLight(m2_engine::atmosphere::ScriptAtmosphere),
     /// The loading screen up (true) or down (`Net.SetLoadingScreen`): the
-    /// teleport helpers and state changes put it up before a move; the
-    /// engine takes it down once the place has loaded.
+    /// teleport helpers and state changes put it up before a move, and
+    /// `MrxState._GlobalExit` takes it down once the states it waited for
+    /// are over.
     LoadingScreen(bool),
     /// A call the game only needs to hear about:
     /// `"Pg.ContractActivated"`, `"Pg.ContractCompleted"`, ...

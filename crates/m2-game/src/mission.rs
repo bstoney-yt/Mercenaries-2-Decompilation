@@ -785,6 +785,16 @@ fn place_points(points: &[[f32; 3]], placed: &Placement) -> Vec<[f32; 3]> {
 }
 
 /// The turn about the vertical axis of an (x, y, z, w) rotation.
+/// Whether the `WaitForStreaming` game state is over, `updates` updates
+/// and `seconds` after it was entered, with things near the player still
+/// loading or not (`busy`). From the 360 code: its update (0x8220F0D0)
+/// asks for the game back once it has counted more than 10 updates and
+/// none of the streamer's reads are waiting or under way, or past 30 s
+/// (`*0x82B7CBA4`) whatever.
+fn streamed_in(updates: u32, busy: bool, seconds: f64) -> bool {
+    (updates > 10 && !busy) || seconds > 30.0
+}
+
 fn yaw([x, y, z, w]: [f32; 4]) -> f32 {
     (2.0 * (w * y + x * z)).atan2(1.0 - 2.0 * (x * x + y * y))
 }
@@ -817,8 +827,13 @@ pub struct Mission {
     started: usize,
     /// Game time, seconds.
     now: f64,
-    /// When the current `WaitFor...` game state was asked for.
-    waiting_since: Option<f64>,
+    /// When the current `WaitFor...` game state was asked for, and the
+    /// game's streaming updates by then.
+    waiting_since: Option<(f64, u32)>,
+    /// The game's streaming updates so far and whether anything near the
+    /// player still loads ([`Self::set_streaming`]); `None` without a
+    /// world to stream, where each tick is an update with nothing loading.
+    streaming: Option<(u32, bool)>,
     log: Vec<String>,
     outbox: Vec<Command>,
     /// The game flies deliveries ([`fly_deliveries`](Self::fly_deliveries)).
@@ -1032,6 +1047,7 @@ impl Mission {
             started,
             now: 0.0,
             waiting_since: None,
+            streaming: None,
             log,
             outbox: Vec::new(),
             flown: false,
@@ -1470,13 +1486,25 @@ impl Mission {
         for guid in killed {
             self.object_hook(guid, ON_DEATH, death_args(guid));
         }
-        // Streaming is instant here: a waiting state ends a second after
-        // it was asked for, and the scripts hear that it did.
+        // `WaitForStreaming` ends as the 360's does ([`streamed_in`]); the
+        // other waits (`WaitForTether`, `WaitForGame`...), not traced, a
+        // second after they were asked for (invented). The scripts hear
+        // that they did.
         {
             let mut w = self.world.borrow_mut();
             if w.game_state.starts_with("WaitFor") {
-                let since = *self.waiting_since.get_or_insert(now);
-                if now - since >= 1.0 {
+                let first = self.streaming.map_or(0, |(u, _)| u);
+                let (since, first) = *self.waiting_since.get_or_insert((now, first));
+                let (updates, busy) = match self.streaming {
+                    Some((u, busy)) => (u.wrapping_sub(first), busy),
+                    None => (((now - since) * 60.0).round() as u32, false),
+                };
+                let done = if w.game_state.eq_ignore_ascii_case("WaitForStreaming") {
+                    streamed_in(updates, busy, now - since)
+                } else {
+                    now - since >= 1.0
+                };
+                if done {
                     self.log
                         .push(format!("t={now:.1} game state {} done", w.game_state));
                     w.game_state = "Game".into();
@@ -3183,6 +3211,13 @@ end
         self.world.borrow_mut().music.aware = counts;
     }
 
+    /// How many times the game has brought its streaming up to date so
+    /// far, and whether anything near the player still loads, for the
+    /// scripts' `WaitForStreaming` ([`streamed_in`]).
+    pub fn set_streaming(&mut self, updates: u32, busy: bool) {
+        self.streaming = Some((updates, busy));
+    }
+
     pub fn set_grappling(&mut self, on: bool) {
         self.world.borrow_mut().grappling = on;
     }
@@ -4096,6 +4131,31 @@ mod tests {
             names.into_iter().collect::<Vec<_>>(),
             ["Init", "TimerEvent"]
         );
+    }
+
+    // 0x8220F0D0: more than 10 updates and nothing loading, or 30 s.
+    #[test]
+    fn the_streaming_wait_lasts_until_the_place_is_in() {
+        assert!(!streamed_in(10, false, 0.2));
+        assert!(streamed_in(11, false, 0.2));
+        assert!(!streamed_in(5000, true, 29.0));
+        assert!(streamed_in(5000, true, 30.1));
+        // In play: the game's own updates count, not the ticks.
+        let mut m = Mission::new(GameData::default(), "Mattias", [0.0; 3]).unwrap();
+        m.set_streaming(7, true);
+        m.tick(1.0 / 60.0);
+        m.world.borrow_mut().game_state = "WaitForStreaming".into();
+        let waits = |m: &Mission| m.world.borrow().game_state == "WaitForStreaming";
+        for _ in 0..120 {
+            m.tick(1.0 / 60.0);
+        }
+        assert!(waits(&m), "still loading after 2 s");
+        m.set_streaming(17, false);
+        m.tick(1.0 / 60.0);
+        assert!(waits(&m), "10 updates");
+        m.set_streaming(18, false);
+        m.tick(1.0 / 60.0);
+        assert!(!waits(&m));
     }
 
     // The retry load hands the game its resets (0x8230C740) before the
