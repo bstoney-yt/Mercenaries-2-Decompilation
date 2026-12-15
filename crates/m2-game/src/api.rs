@@ -6949,36 +6949,62 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
     // `CueWithoutSubtitles` says the same with no subtitle; `Cue` puts
     // the line's text up as the game does, through `MrxSubtitle.Add`
     // (see [`crate::vo`]).
-    fn cue(w: &mut ScriptWorld, a: &[Value], subtitled: bool) -> mlua::Result<MultiValue> {
-        let Some(Value::String(cue)) = a.get(1) else {
-            return values([Value::Boolean(false)]);
-        };
-        let speaker = id(a.first()).filter(|&g| g != 0);
-        let callback = match a.get(2) {
-            Some(Value::Function(f)) => Some(f.clone()),
-            _ => None,
-        };
-        let subtitled = subtitled && !w.subtitles_off;
-        // The callback takes two places (the function and its values),
-        // so the priority is the fifth argument (0x82349000).
-        let priority = num(a.get(4)).map_or(crate::vo::DEFAULT_PRIORITY, |p| p as i32);
-        let sequences = std::mem::take(&mut w.vo_sequences);
-        let say = w.vo.cue(
-            speaker,
-            cue.to_string_lossy(),
-            callback,
-            subtitled,
-            priority,
-            &sequences,
-        );
-        w.vo_sequences = sequences;
-        let played = say.is_some();
-        w.commands.extend(say.into_iter().flatten());
-        values([Value::Boolean(played)])
+    //
+    // The callbacks of the lines it cuts off are called before the new
+    // line is added, and a refused line's before it answers, as on the
+    // 360 (0x82277B38), each with the world let go.
+    for (name, subtitled) in [("Cue", true), ("CueWithoutSubtitles", false)] {
+        let world = Rc::clone(world);
+        let f = safe_function(lua, move |lua, args| {
+            let a: Vec<Value> = args.into_iter().collect();
+            let Some(Value::String(cue)) = a.get(1) else {
+                return values([Value::Boolean(false)]);
+            };
+            let cue = cue.to_string_lossy();
+            let speaker = id(a.first()).filter(|&g| g != 0);
+            let callback = match a.get(2) {
+                Some(Value::Function(f)) => Some(f.clone()),
+                _ => None,
+            };
+            // The callback takes two places (the function and its
+            // values), so the priority is the fifth argument
+            // (0x82349000).
+            let priority = num(a.get(4)).map_or(crate::vo::DEFAULT_PRIORITY, |p| p as i32);
+            let way = {
+                let w = &mut *world.borrow_mut();
+                w.vo.make_way(speaker, priority, &w.vo_sequences)
+            };
+            let Some(hush) = way else {
+                world.borrow_mut().vo.refuse(cue, callback);
+                crate::vo::tell_owed(&world, lua);
+                return values([Value::Boolean(false)]);
+            };
+            world.borrow_mut().commands.extend(hush);
+            crate::vo::tell_owed(&world, lua);
+            let w = &mut *world.borrow_mut();
+            let subtitled = subtitled && !w.subtitles_off;
+            let say = w.vo.start(speaker, cue, callback, subtitled, priority);
+            w.commands.push(say);
+            values([Value::Boolean(true)])
+        })?;
+        vo.set(name, f)?;
     }
-    add(&vo, "Cue", |w, _, a| cue(w, a, true))?;
-    add(&vo, "CueWithoutSubtitles", |w, _, a| cue(w, a, false))?;
-    add(&vo, "Cancel", |w, _, a| {
+    // The natives that cancel, each telling the lines' callbacks before
+    // it answers (0x82278658).
+    let add_cancel = |name: &str,
+                      f: fn(&mut ScriptWorld, &Lua, &[Value]) -> mlua::Result<MultiValue>|
+     -> mlua::Result<()> {
+        let world = Rc::clone(world);
+        let f = safe_function(lua, move |lua, args| {
+            let args: Vec<Value> = args.into_iter().collect();
+            let answer = f(&mut world.borrow_mut(), lua, &args);
+            crate::vo::tell_owed(&world, lua);
+            answer
+        })?;
+        vo.set(name, f)
+    };
+    add_cancel("CancelAll", crate::script_sound::vo_cancel_all)?;
+    add_cancel("Cancel", |w, _, a| {
         let speaker = id(a.first()).filter(|&g| g != 0);
         let cue = match a.get(1) {
             Some(Value::String(s)) => Some(s.to_string_lossy()),
