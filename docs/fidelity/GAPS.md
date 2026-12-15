@@ -1635,6 +1635,15 @@ only a player's character.
   +0x244) other than the body's constructor and 0x82178110's clear, so
   the request is made through a pointer not yet found.
 
+- Points ahead of the camera (`Pg.FindPointFromCamera`, 0x823374C0, and
+  `Pg.SpawnFromCamera`, 0x82336E58; `ahead_of_camera` in m2-game
+  `api.rs`): the height is over her feet, where the 360 takes the
+  terrain's (0x82194E20) or the sea's (0x821D15A0) at that point,
+  whichever is higher. So a support plane 300 m off starts too low over a
+  hill. The scripts' world has no terrain or water to ask. The radius
+  (and `SpawnFromCamera`'s flags), by which the 360 lifts the point clear
+  of what stands there (0x82336528), is not used.
+
 **Vehicles**
 - `--gunner` puts her straight into the next armed seat (test shortcut, #716).
 - Run-over, still unexplained: in Xenia a 35 km/h car killed a soldier poked to 5000 health in one contact, which the damage table doesn't account for. Open question: did the poke hit the health field that damage actually reads?
