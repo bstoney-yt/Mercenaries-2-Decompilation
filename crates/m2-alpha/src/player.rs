@@ -678,6 +678,10 @@ pub struct Player {
     /// landing starts once she has for one 360 step
     /// ([`m2_engine::physics::HOLD_STEP`]).
     touchdown: f32,
+    /// The rise's clip and action, waiting for her body's first 360 step
+    /// off the ground to be over, and the seconds since the launch
+    /// ([`Self::rise_due`]).
+    rise: Option<(f32, usize, u32)>,
     /// A stagger picked for her, to start on her rig this step (its clip
     /// and action), and the seconds since her last began
     /// ([`m2_engine::stagger`]).
@@ -1006,6 +1010,7 @@ impl Player {
             jump_queued: false,
             human: m2_engine::human_state::HumanState::default(),
             air_looped: false,
+            rise: None,
             jump_moving: false,
             left_ground: false,
             touchdown: 0.0,
@@ -1588,6 +1593,7 @@ impl Player {
         self.ground = Vec2::ZERO;
         self.run_stop = RunStop::default();
         self.leap = Leap::Air(0.0);
+        self.rise = None;
         self.air_looped = true;
         self.left_ground = true;
         if let (Some((_, rig)), Some(air)) = (&mut self.model, self.clips.jump) {
@@ -2293,9 +2299,14 @@ impl Player {
                     Some(c) => Some((c, action::JUMP_TAKEOFF_STATIONARY)),
                     None => clips.jump.map(|c| (c, action::JUMP)),
                 };
+                self.rise = None;
                 if let Some((clip, act)) = played {
-                    // As the clip is authored, as for the wind-up above.
-                    rig.animator.play_action(clip, true, act);
+                    if risen {
+                        self.rise = Some((0.0, clip, act));
+                    } else {
+                        // As the clip is authored, as for the wind-up above.
+                        rig.animator.play_action(clip, true, act);
+                    }
                 }
             } else {
                 let states = self.moves.states.clone();
@@ -2356,6 +2367,11 @@ impl Player {
                         }
                     }
                     Leap::Air(t) => {
+                        let due = Self::rise_due(&mut self.rise, dt);
+                        if let Some((clip, act)) = due {
+                            // As the clip is authored, as the wind-up.
+                            rig.animator.play_action(clip, true, act);
+                        }
                         // The rise's clip over, `Complete` takes her to
                         // `InAir` `Jump`, the air's loop.
                         let over = rig
@@ -2363,6 +2379,7 @@ impl Player {
                             .current()
                             .is_some_and(|(c, at)| at + 1e-3 >= rig.clips[c].info.duration);
                         if !self.air_looped
+                            && self.rise.is_none()
                             && over
                             && self.human.is("Upright", "Jump")
                             && let Some(t) = states.as_deref()
@@ -2819,6 +2836,25 @@ impl Player {
             self.human.post(&t, human_state::message::JUMP_IN_AIR);
         }
         (windup_started, launch)
+    }
+
+    /// The rise's clip once it is time for it: the take-off's plays on for
+    /// her body's first 360 step off the ground.
+    ///
+    /// From the 360 code: the physics posts `JumpInAir` after the step that
+    /// lifted her (0x82178088 calls 0x8217C9F0), so the animation changes a
+    /// step after the body leaves, as it does on landing (measured in
+    /// Xenia; for the launch inferred). From samples: the rise's first
+    /// frame has a foot 0.17 m under her origin, and the first step lifts
+    /// her 0.18 m. Played on the launch, that foot went into the road.
+    fn rise_due(rise: &mut Option<(f32, usize, u32)>, dt: f32) -> Option<(usize, u32)> {
+        let (t, clip, act) = rise.as_mut()?;
+        *t += dt;
+        let due = (*t >= m2_engine::physics::HOLD_STEP - 1e-4).then_some((*clip, *act));
+        if due.is_some() {
+            *rise = None;
+        }
+        due
     }
 
     /// Whether she takes off now, jump `pressed` this tick. A jump is a
@@ -4442,6 +4478,14 @@ mod tests {
         }
         assert_eq!(p.jump_step(false, false, 1.0, 0.02), (None, true));
         assert!(p.human.is("Upright", "Jump"));
+    }
+
+    #[test]
+    fn the_rise_starts_a_360_step_after_the_launch() {
+        let mut rise = Some((0.0, 4, 5));
+        assert_eq!(Player::rise_due(&mut rise, 1.0 / 60.0), None);
+        assert_eq!(Player::rise_due(&mut rise, 1.0 / 60.0), Some((4, 5)));
+        assert_eq!(Player::rise_due(&mut rise, 1.0 / 60.0), None, "once");
     }
 
     #[test]
