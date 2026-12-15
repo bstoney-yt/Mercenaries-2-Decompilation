@@ -1476,6 +1476,13 @@ disguise gauge (`m2_engine::vehicle_disguise`); the `STILL` standing
 test (0.1 m/s); her rounds fly rather than hitscan; the damage drop over
 range.
 
+**Replaced on 2026-12-14**: the HVT carry pose over her right shoulder.
+As the 360 does (`Carry_Start` 0x8225C248 -> `HumanPair_Attach`
+0x8225BCC8, key 0xCBC1EB51, no offset), the one carried is placed at her
+root, facing as she does, and plays the `Carried` stance's clips:
+`Pickup`, then `Idle`, `Walk` or `Jog` by her carry gait. Inferred: her
+root is where she stands.
+
 **Replaced on 2026-12-14**: #776's batch re-sleep count (4 steps). Goods
 just loaded and the asleep vehicle under them now stay asleep as the
 360's inactive island does (activation 0, 0x82165A18; Xenia settle8),
@@ -1580,7 +1587,7 @@ and the `STILL` standing test, all on `main`.
 
 **From the deep reads (rounds 56 to 77)**, ranked in the port queue above:
 - Passers-by at fixed points, coming in at the far ring's outer edge; `MAX_SOLDIERS` 48 (`npc.rs`, queue 35). The 360's spawners keep no head count (0x82240918, 0x82240FC8, 0x822413A0, 0x822418A8; `Spawner_SpawnOne` 0x82243CA0 fails only on an empty list, a blocked spawn box or `Template_Spawn` finding no room): the 48 stands in for that pool, whose size is not found.
-- HVT carry pose over her right shoulder (`mission.rs`), and `SUBDUE_SECONDS` 1 s when her rig has no `SubdueAttacker` clip (`npc.rs`, queue 38). The 360 (`Carry_Start` 0x8225C248 → `HumanPair_Attach` 0x8225BCC8) links the carried person to her skeleton root (0xCBC1EB51) with no offset, in link store 0x83656008, so the paired carry clips place the body; the port plays no carried clip, which that needs.
+- `SUBDUE_SECONDS` 1 s when her rig has no `SubdueAttacker` clip (`npc.rs`, queue 38).
 
 **Ragdolls and falls**
 - Civilian casualty meter: the attacker passed to `ResolveCivCasualty` is
@@ -1621,9 +1628,11 @@ and the `STILL` standing test, all on `main`.
 - #680 crate lift onto a truck bed.
 
 **Weapons and combat**
-- Melee shove: which wrapper a standing person's body list (+0x4C) holds
-  (the path to it, 0x82181858 and 0x8216DD38, is decoded; its mass, the
-  proxy's `Mass` 100, is traced). (A soldier's rocket now leaves his
+- Melee shove: what the one wrapper in a standing person's body list
+  (+0x4C) holds. The path to it, 0x82181858 and 0x8216DD38, is decoded;
+  the wrapper is made by 0x82177D20 from the object at the person's
+  +0x2B4, whose filling store is not found. Its mass, the proxy's `Mass`
+  100, is traced. (A soldier's rocket now leaves his
   launcher's fire node, 0x8227F698. The TOW crew wire now runs along the
   mount's gun node, 0x82295400. A rocket's own damage now
   goes to the one thing its line struck, world object, person or vehicle,

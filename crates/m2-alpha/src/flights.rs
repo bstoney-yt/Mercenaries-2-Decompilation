@@ -96,11 +96,17 @@ const FLOOR_REACH: f32 = 1.0;
 /// inferred from the data: the prop's body code is not traced). Here the
 /// fall is kept straight down until it lands (invented: no tumble).
 const GRAVITY: f32 = m2_engine::physics::WORLD_GRAVITY;
-/// A delivered crate's health (the first contract's supply drop's
-/// template gives it 100): blows and rounds that take it to nothing break
-/// it open, as does a blast this near, metres.
-const CRATE_HP: f32 = 100.0;
+/// How near a blast breaks a delivered crate open, metres.
 const CRATE_BLAST: f32 = 6.0;
+
+/// A delivered load's health: its template's `Health` (from samples: the
+/// `Supply Drop (...)` crates' 100, OilCon002's `Listening Post` 10).
+/// Blows and rounds that take it to nothing break it open, as does a
+/// blast within [`CRATE_BLAST`]. One whose template has no `Health` takes
+/// no harm (inferred: with no health record there is nothing to wear down).
+fn load_health(health: Option<f32>) -> f32 {
+    health.unwrap_or(f32::INFINITY)
+}
 /// A crate with no `_PropPhysics` weight weighs this, kg (invented).
 const CRATE_KG: f32 = 200.0;
 /// A crate's body let go is down once under these speeds (m/s, rad/s)
@@ -154,6 +160,8 @@ pub struct Load {
     /// A crate's weight from its template's `_PropPhysics` (kilograms and
     /// gravity scale), if it has one.
     pub weight: Option<(f32, f32)>,
+    /// Its template's `Health`, if it has one ([`load_health`]).
+    pub health: Option<f32>,
 }
 
 /// A crate to hang on its helicopter's cable as a loose body
@@ -674,7 +682,7 @@ impl Flights {
                 .filter(|s| s.key == Some(key) || on_body(s))
                 .map(|s| s.damage)
                 .sum::<f32>();
-            if blasts.iter().any(|b| b.distance(c.at) < CRATE_BLAST) {
+            if c.hp.is_finite() && blasts.iter().any(|b| b.distance(c.at) < CRATE_BLAST) {
                 c.hp = 0.0;
             }
             if c.hp <= 0.0 {
@@ -984,6 +992,14 @@ impl Flights {
             });
         let half = (hi - lo) * 0.5;
         Some((c.at + c.turn * ((lo + hi) * 0.5), half.x.max(half.z)))
+    }
+
+    /// Whether crate `guid` leaves anything when broken open (its
+    /// template's `SpawnOnDeath` pickups: a supply drop's).
+    pub fn crate_leaves_any(&self, guid: u32) -> bool {
+        self.crates
+            .iter()
+            .any(|c| c.guid == guid && !c.leaves.is_empty())
     }
 
     /// The crates down and whole: each one's guid.
@@ -1480,7 +1496,7 @@ impl Flights {
                             body: held,
                             still: 0.0,
                             cabled: held.is_some(),
-                            hp: CRATE_HP,
+                            hp: load_health(l.health),
                             broken: false,
                             leaves: l.leaves,
                         });
@@ -1980,6 +1996,67 @@ fn floor_under(physics: &Physics, was: Vec3, fall: f32) -> Option<f32> {
 
 #[cfg(test)]
 mod tests {
+    /// The `Supply Drop (...)` templates' `Health` (from samples).
+    const SUPPLY_DROP_HP: f32 = 100.0;
+
+    #[test]
+    fn a_delivered_load_takes_its_templates_health() {
+        let blow = |damage: f32| Strike {
+            at: Vec3::ZERO,
+            damage,
+            key: Some(StaticKey::Entity(5)),
+            round: 0.0,
+            kind: 0,
+        };
+        let mut physics = Physics::new();
+        for (health, damage, broken) in [
+            // OilCon002's Listening Post: 10 (a bash of 20 breaks it).
+            (Some(10.0), 20.0, true),
+            // A supply drop's 100 holds it.
+            (Some(SUPPLY_DROP_HP), 20.0, false),
+            // No `Health`: no harm.
+            (None, 1000.0, false),
+        ] {
+            let mut flights = Flights::default();
+            flights.crates.push(Crate {
+                guid: 5,
+                model: 1,
+                at: Vec3::ZERO,
+                yaw: 0.0,
+                turn: Quat::IDENTITY,
+                falling: None,
+                body: None,
+                still: 0.0,
+                cabled: false,
+                hp: load_health(health),
+                broken: false,
+                leaves: Vec::new(),
+            });
+            let out = flights.strike(&mut physics, &[blow(damage)], &[]);
+            assert_eq!(!out.is_empty(), broken, "{health:?}");
+        }
+        // A blast breaks one with a health, not one without.
+        for (health, broken) in [(Some(SUPPLY_DROP_HP), true), (None, false)] {
+            let mut flights = Flights::default();
+            flights.crates.push(Crate {
+                guid: 5,
+                model: 1,
+                at: Vec3::ZERO,
+                yaw: 0.0,
+                turn: Quat::IDENTITY,
+                falling: None,
+                body: None,
+                still: 0.0,
+                cabled: false,
+                hp: load_health(health),
+                broken: false,
+                leaves: Vec::new(),
+            });
+            let out = flights.strike(&mut physics, &[], &[Vec3::X]);
+            assert_eq!(!out.is_empty(), broken, "{health:?}");
+        }
+    }
+
     use super::*;
 
     // With no exit entrance known, riders get out beside the vehicle:
@@ -2059,6 +2136,7 @@ mod tests {
             spring_wheels: None,
             material: None,
             path_unseen: Default::default(),
+            walk: Default::default(),
             turret_shapes: Default::default(),
             turret_mass: None,
             gun_body: None,
@@ -2080,6 +2158,7 @@ mod tests {
             model: None,
             leaves: Vec::new(),
             weight: None,
+            health: Some(SUPPLY_DROP_HP),
         };
         flights.start(COPTER, vec![load], Vec3::new(0.0, 60.0, 0.0), to);
         let body = physics.add_vehicle(&box_spec(), Vec3::new(0.0, 60.0, 0.0), 0.0);
@@ -2119,6 +2198,7 @@ mod tests {
             model: None,
             leaves: Vec::new(),
             weight: None,
+            health: Some(SUPPLY_DROP_HP),
         };
         flights.start(COPTER, vec![load], Vec3::new(0.0, 60.0, 0.0), to);
         assert!(flights.flying(2));
@@ -2220,6 +2300,7 @@ mod tests {
             model: Some(99),
             leaves: Vec::new(),
             weight: None,
+            health: Some(SUPPLY_DROP_HP),
         });
         flights.start(
             COPTER,
@@ -2274,13 +2355,13 @@ mod tests {
             body: Some(id),
             still: 0.0,
             cabled: true,
-            hp: CRATE_HP,
+            hp: SUPPLY_DROP_HP,
             broken: false,
             leaves: Vec::new(),
         });
         let blow = |at: Vec3| Strike {
             at,
-            damage: CRATE_HP,
+            damage: SUPPLY_DROP_HP,
             key: None,
             round: 0.0,
             kind: 0,
@@ -2310,6 +2391,7 @@ mod tests {
             model: Some(99),
             leaves: Vec::new(),
             weight: None,
+            health: Some(SUPPLY_DROP_HP),
         };
         flights.start(COPTER, vec![load], Vec3::new(0.0, 30.0, 0.0), to);
         let dt = 1.0 / 60.0;
@@ -2389,7 +2471,7 @@ mod tests {
             body: Some(id),
             still: 0.0,
             cabled: true,
-            hp: CRATE_HP,
+            hp: SUPPLY_DROP_HP,
             broken: false,
             leaves: Vec::new(),
         });
@@ -2616,6 +2698,7 @@ mod tests {
             model: Some(99),
             leaves: vec![launcher, rockets],
             weight: None,
+            health: Some(SUPPLY_DROP_HP),
         };
         flights.start(
             COPTER,
@@ -2805,6 +2888,7 @@ mod tests {
             model: None,
             leaves: Vec::new(),
             weight: None,
+            health: Some(SUPPLY_DROP_HP),
         };
         flights.start(
             COPTER,

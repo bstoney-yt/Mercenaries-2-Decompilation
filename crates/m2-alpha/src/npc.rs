@@ -813,6 +813,11 @@ pub struct FightClips {
     /// ([`FightClips::SUBDUE`], [`FightClips::SUBDUE_DEFENDER`]).
     pub subdue: Option<usize>,
     pub subdue_defender: Option<usize>,
+    /// Carried over someone's shoulder: the `Carried` stance's `Pickup`,
+    /// `Idle`, `Walk` and `Jog` ([`Self::CARRIED`]). The 360 links the one
+    /// carried to the carrier's skeleton root with no offset (0x8225BCC8),
+    /// so these clips put the body on the shoulder.
+    pub carried: [Option<usize>; 4],
     /// The combat mover's side-steps, left and right
     /// ([`m2_engine::ai_mover::Side`]): the clips of `Upright`
     /// `SidestepLeft` and `SidestepRight` for them, by both tables
@@ -1304,6 +1309,7 @@ impl FightClips {
             cower: Self::COWER.map(find),
             subdue: find(Self::SUBDUE),
             subdue_defender: find(Self::SUBDUE_DEFENDER),
+            carried: Self::CARRIED.map(|a| Self::by_action(rig, "Carried", a)),
             side_steps: [("Upright", "SidestepLeft"), ("Upright", "SidestepRight")]
                 .map(|(s, a)| Self::by_action(rig, s, a)),
             stances: [("Crouched", "Idle"), ("Prone", "Idle")]
@@ -1330,7 +1336,7 @@ impl FightClips {
     /// them; their hashes are [`m2_engine::ai_mover::Side::action`]) and
     /// the idles of the stances its `crouch` and `GoProne` messages lead to
     /// (the human state table: `Crouched`, `Prone`).
-    pub const ACTION_KEYS: [(&'static str, &'static str); 18] = [
+    pub const ACTION_KEYS: [(&'static str, &'static str); 22] = [
         ("Upright", "SidestepLeft"),
         ("Upright", "SidestepRight"),
         ("Crouched", "Idle"),
@@ -1349,7 +1355,17 @@ impl FightClips {
         ("UprightCoverLeft", "Idle"),
         ("UprightCoverRight", "Idle"),
         ("CrouchCover", "Idle"),
+        ("Carried", "Pickup"),
+        ("Carried", "Idle"),
+        ("Carried", "Walk"),
+        ("Carried", "Jog"),
     ];
+
+    /// The `Carried` stance's actions, by [`Self::carried`]: the human
+    /// state table takes `Pickup` to `Idle` on `Complete`, and the
+    /// carrier's `CarryMove*` messages between `Idle`, `Walk` and `Jog`
+    /// (its `Run` plays the jog's clip, as the carrier's own does).
+    pub const CARRIED: [&'static str; 4] = ["Pickup", "Idle", "Walk", "Jog"];
 
     /// The cover actions a spot gives ([`m2_engine::ai_mover::spot_clips`]),
     /// in [`Self::ACTION_KEYS`] from its fifth: `ExitCover` by the cover
@@ -1739,6 +1755,7 @@ impl FightClips {
         .chain(self.aim_shuffles)
         .chain(self.crouch_shuffles)
         .chain(self.cower)
+        .chain(self.carried)
         .flatten()
     }
 }
@@ -2001,6 +2018,11 @@ pub struct Npc {
     put_out: bool,
     /// Down on the ground, subdued or carried ([`Down`]): none stands.
     pub down: Option<Down>,
+    /// Carried: the carrier's gait (`CarryMove*`, set by whoever carries
+    /// them), the clip playing, and what is left of the pick-up's.
+    pub carried_gait: m2_engine::blend::LocoGait,
+    carried_clip: Option<usize>,
+    carried_pickup: f32,
     brain: Brain,
     /// The aim and fall clips in this person's rig.
     clips: FightClips,
@@ -2479,6 +2501,18 @@ pub fn down_to_idle(fall: f32, down: f32, settled: f32, getup: f32) -> f32 {
     fall + lying + getup
 }
 
+/// Which of [`FightClips::carried`] the one carried plays while their
+/// carrier moves at `gait`: `Idle` standing, `Walk`, and `Jog` from the jog
+/// up (the carrier's `CarryMove*`).
+pub fn carried_slot(gait: m2_engine::blend::LocoGait) -> usize {
+    use m2_engine::blend::LocoGait;
+    match gait {
+        LocoGait::Still => 1,
+        LocoGait::Walk => 2,
+        _ => 3,
+    }
+}
+
 impl Down {
     /// The human state (`Stance.Action`) it is.
     pub fn state(self) -> &'static str {
@@ -2662,6 +2696,9 @@ impl Npc {
             put_out: false,
             death_posted: false,
             down: None,
+            carried_gait: m2_engine::blend::LocoGait::Still,
+            carried_clip: None,
+            carried_pickup: 0.0,
             brain,
             spun: 0.0,
             route_near: f32::INFINITY,
@@ -3561,7 +3598,25 @@ impl Npc {
     /// Picked up (true) or put down again, if subdued (or carried).
     pub fn carry(&mut self, on: bool) -> bool {
         match (self.down, on) {
-            (Some(Down::Subdued), true) => self.down = Some(Down::Carried),
+            (Some(Down::Subdued), true) => {
+                self.down = Some(Down::Carried);
+                // `Carried` `Pickup`, once, then the gait's loop.
+                let pickup = self.clips.carried[0];
+                eprintln!(
+                    "carry: Carried clips {}",
+                    FightClips::CARRIED
+                        .iter()
+                        .zip(self.clips.carried)
+                        .map(|(a, c)| format!("{a} {}", if c.is_some() { "found" } else { "none" }))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+                self.carried_pickup = self.clip_seconds(pickup, 0.0);
+                self.carried_clip = pickup;
+                if let Some(c) = pickup {
+                    self.rig.animator.play_once(c);
+                }
+            }
             (Some(Down::Carried), false) => {
                 self.down = Some(Down::Subdued);
                 self.landed = false;
@@ -3569,6 +3624,15 @@ impl Npc {
             _ => return false,
         }
         true
+    }
+
+    /// Whether one of their `Carried` loops (`Idle`, `Walk`, `Jog`) is
+    /// playing (for `--carry-check`).
+    pub fn plays_carried_loop(&self) -> bool {
+        self.rig
+            .animator
+            .current()
+            .is_some_and(|(c, _)| self.clips.carried[1..].contains(&Some(c)))
     }
 
     /// Clip `clip`'s length in their rig, else `or`.
@@ -3628,6 +3692,20 @@ impl Npc {
                 Some(Down::Subdued)
             }
             Down::Subduing(t) => Some(Down::Subduing(t - dt)),
+            Down::Carried => {
+                self.carried_pickup -= dt;
+                if self.carried_pickup <= 0.0 {
+                    let k = carried_slot(self.carried_gait);
+                    let clip = clips.carried[k].or(clips.carried[1]);
+                    if clip.is_some() && clip != self.carried_clip {
+                        self.carried_clip = clip;
+                        if let Some(c) = clip {
+                            self.rig.animator.play(c);
+                        }
+                    }
+                }
+                Some(Down::Carried)
+            }
             other => Some(other),
         };
         self.rig.advance(dt);
@@ -5587,7 +5665,15 @@ impl Npc {
         // at the feet (the 360's post node on the root bone).
         // Drawn at their position, swimming too, as hers
         // ([`crate::player::Player::model_matrix`], from the 360 code).
-        let turned = Mat4::from_translation(self.character.position)
+        // Upright on the ground (dead too, falling by his clip), his
+        // stance's drop ([`crate::player::model_drop`]); lying, down,
+        // swimming or in the air, none.
+        let drop = if self.down.is_none() && self.swim.is_none() && self.landed {
+            crate::player::model_drop("Upright")
+        } else {
+            0.0
+        };
+        let turned = Mat4::from_translation(self.character.position - Vec3::Y * drop)
             * Mat4::from_rotation_y(self.feet() - forward.x.atan2(forward.y))
             * Mat4::from_rotation_z(self.lean.angle());
         if self.alive || self.clips.die.is_some() {
@@ -10705,6 +10791,48 @@ impl People {
     }
 
     /// The soldiers (by spawn entity) she killed herself.
+    /// A layer went out of the world (unloaded, or unloaded to be read
+    /// afresh, as a Retry does): the people of its spawns (`entities`)
+    /// go with it, the dead and those following her too, and every record
+    /// of them as killed, moved, following or aboard is forgotten, so the
+    /// layer loaded again brings them fresh. How many went from play.
+    ///
+    /// As its vehicles go ([`crate::mission`]'s `drop_layer_vehicles`):
+    /// from the 360 code, a layer's release (0x82422978) frees every
+    /// instance record it made, and a layer with a damaged object is read
+    /// afresh when reloaded (0x8230AD60 mode 2, the bit 0x823F8670 sets).
+    /// Kept as killed, a person was told to the scripts as dead again
+    /// each tick ([`all_killed`](Self::all_killed)), and the contract
+    /// restarted by a Retry, its watcher on him new, was cancelled at once
+    /// (the 12-14 nightly's OilCon003: `OilCon003_deliv` 0xc7374, killed
+    /// following her, cancelled it again after each of its Retries).
+    pub fn layer_gone(&mut self, physics: &mut Physics, entities: &HashSet<u32>) -> usize {
+        let before = self.npcs.len();
+        self.npcs.retain(|n| match n.spawn {
+            Some(e) if entities.contains(&e) => {
+                if let Some(doll) = n.ragdoll {
+                    physics.remove_ragdoll(doll);
+                }
+                false
+            }
+            _ => true,
+        });
+        for e in entities {
+            self.active.remove(e);
+            self.killed.remove(e);
+            self.moved.remove(e);
+            self.routes.remove(e);
+            self.drops.remove(e);
+            self.following.remove(e);
+            self.roles.remove(e);
+            self.aboard.remove(e);
+            self.seat_made.remove(e);
+            self.dead_in.remove(e);
+            self.gunners.remove(e);
+        }
+        before - self.npcs.len()
+    }
+
     pub fn her_kills(&self) -> HashSet<u32> {
         self.npcs
             .iter()
@@ -11888,6 +12016,51 @@ pub(crate) mod tests {
         assert!(corpses_to_trim(&s, 3).is_empty());
     }
 
+    /// A layer going out (a Retry's reload) takes its people, dead or
+    /// following her, and forgets them as killed: the scripts aren't told
+    /// of the dead again, and the layer back brings them fresh.
+    #[test]
+    fn a_layer_going_out_takes_its_people_and_forgets_their_deaths() {
+        let post = || Brain::Post { facing: 0.0 };
+        let person = |e: u32, alive: bool| {
+            let mut n = Npc::new(
+                0,
+                &rig(),
+                Vec3::new(e as f32, 0.0, 0.0),
+                0.0,
+                post(),
+                Some(e),
+            );
+            n.alive = alive;
+            n
+        };
+        let mut physics = Physics::new();
+        let mut people = People {
+            // 1: dead, following her (OilCon003's 0xc7374); 2: alive, of
+            // the layer; 3: of another layer, dead.
+            npcs: vec![person(1, false), person(2, true), person(3, false)],
+            ..Default::default()
+        };
+        people.follow(1, None, None);
+        people.killed.insert(1);
+        people.active.extend([1, 2, 3]);
+        assert!(people.all_killed().contains(&1));
+        let gone = people.layer_gone(&mut physics, &HashSet::from([1, 2]));
+        assert_eq!(gone, 2);
+        assert_eq!(
+            people
+                .npcs
+                .iter()
+                .filter_map(|n| n.spawn)
+                .collect::<Vec<_>>(),
+            vec![3]
+        );
+        assert_eq!(people.all_killed(), vec![3], "no longer told dead");
+        assert!(!people.following.contains_key(&1));
+        assert!(!people.active.contains(&1) && !people.active.contains(&2));
+        assert!(people.active.contains(&3));
+    }
+
     /// The dead bodies' list: trimmed to the limit, a full list emptied,
     /// and a body the scripts keep never listed.
     #[test]
@@ -12179,6 +12352,7 @@ pub(crate) mod tests {
             spring_wheels: None,
             material: None,
             path_unseen: Default::default(),
+            walk: Default::default(),
             turret_shapes: Default::default(),
             turret_mass: None,
             gun_body: None,
@@ -17201,7 +17375,15 @@ pub(crate) mod tests {
         assert_eq!(n.human_state(), "Subdued.Idle");
         step(&mut n, KNOCKED_SECONDS + 1.0, &mut rng);
         assert_eq!(n.human_state(), "Subdued.Idle");
-        // Carried, and put down again.
+        // Carried, and put down again. They play `Carried` `Idle` with
+        // her standing, `Walk` walking, and `Jog` from her jog up.
+        {
+            use m2_engine::blend::LocoGait;
+            assert_eq!(FightClips::CARRIED[carried_slot(LocoGait::Still)], "Idle");
+            assert_eq!(FightClips::CARRIED[carried_slot(LocoGait::Walk)], "Walk");
+            assert_eq!(FightClips::CARRIED[carried_slot(LocoGait::Jog)], "Jog");
+            assert_eq!(FightClips::CARRIED[carried_slot(LocoGait::Run)], "Jog");
+        }
         assert!(n.carry(true));
         assert_eq!(n.human_state(), "Carried.Idle");
         assert!(n.carry(false));

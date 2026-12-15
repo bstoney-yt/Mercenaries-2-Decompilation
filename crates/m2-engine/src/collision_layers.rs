@@ -133,6 +133,10 @@ pub fn meet(a: u32, b: u32) -> bool {
 /// `[-1, -1, 20, -1, -1, -1, -1, -1]`, and every one of its 12 shapes
 /// (`PHY2` flags 0x27, from samples) takes entry 2 of it (0x8216C308).
 pub const RAGDOLL_LAYER: u32 = 20;
+/// The layer of a person's character proxy: the one a ragdoll's row
+/// (0x28C5BB6F) leaves out as a person's own, and the gunners' sight
+/// lines see people on.
+pub const PERSON_LAYER: u32 = 21;
 
 /// Whether a ragdoll's bodies meet a body on `layer`
 /// ([`RAGDOLL_LAYER`]'s row, 0x28C5BB6F): the world, buildings' and
