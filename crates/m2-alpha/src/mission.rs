@@ -9291,14 +9291,19 @@ fn copter_of(
 }
 
 /// Object `g` as a winch's load. A vehicle of theirs is the scene's;
-/// anything else hangs as its template's model.
+/// anything else hangs as its template's model. A layer's object goes by
+/// the template it was placed as, not by its own name (JetCon001's bomb
+/// `JetCon001_BunkerBuster01` is a `Munitions (Bunker Buster)`).
 fn load_of(
     w: &m2_game::api::ScriptWorld,
     templates: &Templates,
     catalogue: &[CatalogueEntry],
     g: u32,
 ) -> Option<Load> {
-    let name = &w.objects.get(&g)?.name;
+    let own = w.objects.get(&g)?.name.as_str();
+    let name = (w.placed_as.get(&g).map(String::as_str))
+        .filter(|t| templates.get(t).is_some())
+        .unwrap_or(own);
     let vehicle = !template_models(name, templates, catalogue).is_empty();
     Some(Load {
         guid: g,
@@ -9371,6 +9376,9 @@ fn fly(game: &mut Game, mission: &mut Mission, landed: &mut HashSet<u32>, c: &Co
                     eprintln!(
                         "mission: {guid:#x} flies to pick up {t:#x} at {at:.1} from {from:.1}: {load:?}"
                     );
+                    if load.model.is_none() {
+                        eprintln!("mission: {t:#x} has no model for a magnet to take");
+                    }
                     game.scene.flights.pick_up(copter, load, from, at, turn);
                 }
                 None => {
@@ -13542,5 +13550,36 @@ mod tests {
         use super::PartDestroyCheck as C;
         const { assert!(C::FIND_BY + C::JUDGE_AFTER < 120.0) };
         const { assert!(C::DAMAGE_AFTER < C::JUDGE_AFTER) };
+    }
+
+    /// A thing a layer places under a name of its own is carried as the
+    /// template it was placed as: the magnet takes nothing without a
+    /// model (JetCon001's bombs).
+    #[test]
+    fn a_placed_load_goes_by_its_template() {
+        let bomb = "Munitions (Bunker Buster)";
+        let info = m2_engine::TemplateInfo {
+            model: Some(0xbbc0),
+            vehicle: None,
+            engine: None,
+            person: false,
+            human: false,
+        };
+        let db = Templates {
+            by_name: HashMap::from([(bomb.to_ascii_lowercase(), info)]),
+            ..Templates::default()
+        };
+        let mut w = m2_game::api::ScriptWorld::default();
+        for (g, name) in [(1, "JetCon001_BunkerBuster01"), (2, bomb), (3, "a_spot")] {
+            w.objects
+                .insert(g, m2_game::api::Object::new(name, [0.0; 3]));
+        }
+        w.placed_as.insert(1, bomb.to_owned());
+        w.placed_as.insert(3, "unknown".to_owned());
+        let model = |g| load_of(&w, &db, &[], g).expect("in the world").model;
+        assert_eq!(model(1), Some(0xbbc0));
+        assert_eq!(model(2), Some(0xbbc0));
+        assert_eq!(model(3), None);
+        assert!(load_of(&w, &db, &[], 4).is_none());
     }
 }
