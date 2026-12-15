@@ -1476,6 +1476,22 @@ disguise gauge (`m2_engine::vehicle_disguise`); the `STILL` standing
 test (0.1 m/s); her rounds fly rather than hitscan; the damage drop over
 range.
 
+**Replaced on 2026-12-15**: the loading screen raised by any scripted
+move over 300 m, its 1 s and 20 s limits, and the scripts'
+`WaitForStreaming` ending 1 s after it was asked for. A scripted move is
+only a move (`Object.SetPosition` 0x8232F2D8 -> 0x8232F1D8). The screen is
+the scripts' `Net.SetLoadingScreen`, up until `MrxState._GlobalExit` takes
+it down, and the streaming wait between them ends after more than 10
+updates with nothing loading, or past 30 s (0x8220F0D0, 0x82B7CBA4).
+`WaitForTether` (0x9B7AD367) also ended after 1 s; it ends past 30 s
+(0x8220FA90), or on a network flag the port doesn't have. `WaitForGame` is
+no game state: the scripts complete it themselves.
+Inferred: "nothing loading" is the port's props near her and world
+pieces, where the 360 counts its streamer's reads. Not verified: the 360's
+`Net.SetLoadingScreen` (0x8232DB28) does nothing unless two network flags
+(0x82DE698C, 0x82DE6990) are set, and who sets them in single player is
+not traced; the footage shows the screen on the move to the PMC HQ.
+
 **Replaced on 2026-12-14**: the HVT carry pose over her right shoulder.
 As the 360 does (`Carry_Start` 0x8225C248 -> `HumanPair_Attach`
 0x8225BCC8, key 0xCBC1EB51, no offset), the one carried is placed at her
@@ -1680,7 +1696,6 @@ only a player's character.
 - #758.
 
 **World, UI and tooling**
-- 300 m far-teleport arrival screen.
 - #762 3-tick settle; #775 pipeline warm-up; #777/#779 intro
   fade and first-frame wait; #816 30% bound.
 - Tone map: the local luminance `Lw` the compression divides by (the

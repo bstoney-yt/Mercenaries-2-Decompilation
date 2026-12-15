@@ -1522,7 +1522,10 @@ impl Autoplay {
             );
             self.locked_seen = game.input_locked;
         }
-        if game.input_locked {
+        // Nor behind the scripts' loading screen: the check of #1419 walked
+        // into the HQ while a contract's start was bringing its place in,
+        // and the two moves ran into each other.
+        if game.input_locked || game.stopped || game.arrival.is_some() {
             return Intent::default();
         }
         let Some(p) = &game.scene.player else {
