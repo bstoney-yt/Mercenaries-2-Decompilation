@@ -2547,14 +2547,18 @@ fn noise_table() -> &'static [f32; 256] {
     })
 }
 
-/// How an AI pilot's stick wobbles at `time` (the game's clock, s), as the
+/// How a helicopter's stick wobbles with nobody at it, at `time` (the game's clock, s), as the
 /// 360 code's 0x821A1DC0 works it each step from [`noise`]: added to the
 /// speed asked ahead, (n(t + 205.642) + 1) / 4; sideways,
 /// (n(t / 4 + 128.245) - 1/2) x 4; and to the climb asked,
 /// -(n(2t + 5.111) + 1) / 4; each held to -1..1. None once it has been on
-/// the ground over half a second (its `ground`, s), and none with the
-/// player at the stick (its object's 0x68, taken for that: inferred).
-fn ai_wobble(time: f32, ground: f32) -> [f32; 3] {
+/// the ground over half a second (its `ground`, s), and none with a pilot,
+/// player or AI: its object's 0x68, which every update sets to whether
+/// the helicopter has a driver (0x8218C370 and its set-up 0x821A3278, by
+/// 0x8229C958, `Vehicle.GetDriver`'s own). So an empty one in the air
+/// drifts off ahead and sinks. The port wobbled an AI's stick instead,
+/// which pulled each down by a quarter to a half of its stick.
+fn empty_wobble(time: f32, ground: f32) -> [f32; 3] {
     if ground > 0.5 {
         return [0.0; 3];
     }
@@ -2607,9 +2611,12 @@ struct Rotorcraft {
     /// its template gives one.
     flight_ai: Option<FlightTuning>,
     /// An AI flies it ([`Physics::set_ai_pilot`]): it flies by
-    /// [`flight_ai`](Self::flight_ai) and its stick wobbles
-    /// ([`ai_wobble`]).
+    /// [`flight_ai`](Self::flight_ai).
     ai: bool,
+    /// It has a driver, player or AI (the 360's +0x68,
+    /// [`Physics::set_driver`]): with none its stick wobbles
+    /// ([`empty_wobble`]).
+    driven: bool,
     controls: VehicleControls,
     /// Up (1) or down (-1), or [`KEEP_ROTOR_LIFT`].
     lift: f32,
@@ -2786,7 +2793,7 @@ impl Rotor {
         let ahead = z.with_y(0.0).normalize_or_zero();
         let right = (-x).with_y(0.0).normalize_or_zero();
         // Ahead and sideways.
-        // An AI's wobble ([`ai_wobble`]) on the speed asked, not on how
+        // An empty one's wobble ([`empty_wobble`]) on the speed asked, not on how
         // hard it pulls (0x821A28F8, 0x821A2990).
         let stick_ahead = (stick.ahead + shake[0]).clamp(-1.0, 1.0);
         let pull = f.forward_accel * (1.0 - (1.0 - stick.ahead * stick.ahead) * f.no_input_inertia);
@@ -5701,8 +5708,9 @@ impl Physics {
     /// asked. The stick: the throttle ahead, the steering (positive left,
     /// as the wheels) its turn, [`fly`](Self::fly) its climb; it has no
     /// sideways slide. Nobody flying it, its stick is let go (as the
-    /// game's message 0x6C5F1491 zeroes it): in the air it hovers, on
-    /// the ground its rotor winds down. Wrecked, its rotor winds down
+    /// game's message 0x6C5F1491 zeroes it) and wobbles
+    /// ([`empty_wobble`]): in the air it sinks and drifts, on the ground
+    /// its rotor winds down. Wrecked, its rotor winds down
     /// and it falls.
     fn fly_helicopters(&mut self, dt: f32) {
         for v in self.vehicles.iter_mut().flatten() {
@@ -5738,14 +5746,15 @@ impl Physics {
                 continue;
             };
             let p = b.position();
-            // An AI at the stick flies by its AI handling and wobbles.
+            // An AI at the stick flies by its AI handling; with nobody
+            // at it, the stick wobbles.
             let flight = if r.ai {
                 r.flight_ai.unwrap_or(r.flight)
             } else {
                 r.flight
             };
-            let shake = if r.ai && !v.wrecked {
-                ai_wobble(self.time, r.state.ground)
+            let shake = if !r.driven && !v.wrecked {
+                empty_wobble(self.time, r.state.ground)
             } else {
                 [0.0; 3]
             };
@@ -7302,6 +7311,8 @@ impl Physics {
                 flight,
                 flight_ai: spec.tuning.flight_ai,
                 ai: false,
+                // Until it is told nobody is in it.
+                driven: true,
                 controls: VehicleControls {
                     parked: true,
                     ..VehicleControls::default()
@@ -7968,6 +7979,7 @@ impl Physics {
         else {
             return;
         };
+        r.driven = true;
         r.lift = stick.lift;
         r.strafe = stick.right;
         r.controls = VehicleControls {
@@ -8047,11 +8059,16 @@ impl Physics {
     /// changes nothing, so a car an AI left stays on the AI handling until
     /// a player drives it. Cars and motorbikes (one physics class, vtable
     /// 0x820C8560, whose +0xD0 slot this is); boats, tanks and helicopters
-    /// have no `_CarPhysicsV2`. Returns whether it changed.
+    /// have no `_CarPhysicsV2`. A helicopter keeps whether it has a driver
+    /// at all (0x8218C370, its own every update): with none its stick
+    /// wobbles. Returns whether it changed.
     pub fn set_driver(&mut self, id: VehicleId, driver: Option<Driver>) -> bool {
         let Some(v) = self.vehicles.get_mut(id.0).and_then(Option::as_mut) else {
             return false;
         };
+        if let Some(r) = v.rotor.as_mut() {
+            r.driven = driver.is_some();
+        }
         let Some(own) = v.own_handling else {
             return false;
         };
@@ -8088,7 +8105,7 @@ impl Physics {
     /// Hands a helicopter's stick to an AI (`true`) or back to the
     /// player: with an AI it flies by its `_HelicopterPhysicsAi` record,
     /// as the 360 code picks it for one the player does not fly
-    /// (0x8218C1F0), and its stick wobbles ([`ai_wobble`]).
+    /// (0x8218C1F0).
     pub fn set_ai_pilot(&mut self, id: VehicleId, ai: bool) {
         if let Some(r) = self
             .vehicles
@@ -8097,6 +8114,7 @@ impl Physics {
             .and_then(|v| v.rotor.as_mut())
         {
             r.ai = ai;
+            r.driven |= ai;
         }
     }
 
@@ -11936,18 +11954,18 @@ mod tests {
     // (0x11C78A3C; 0x821A25E0): hovering, held right it slides to its
     // right (-x, facing +z) toward its `MaxRightSpeed` (banked into the
     // slide its `BankYawAmplification` turns it a little too).
-    // An AI's stick wobbles as the 360's 0x821A1DC0 has it: a push ahead
+    // An empty helicopter's stick wobbles as the 360's 0x821A1DC0 has it: a push ahead
     // of a quarter to a half, a slide of up to 2 either way held to 1, a
     // pull down of a quarter to a half; none on the ground past 1/2 s.
     #[test]
-    fn an_ai_s_stick_wobbles_in_the_air_only() {
+    fn an_empty_helicopters_stick_wobbles_in_the_air_only() {
         for i in 0..400 {
-            let [a, s, l] = ai_wobble(i as f32 * 0.37, 0.0);
+            let [a, s, l] = empty_wobble(i as f32 * 0.37, 0.0);
             assert!((0.25..=0.5).contains(&a), "{a}");
             assert!((-1.0..=1.0).contains(&s), "{s}");
             assert!((-0.5..=-0.25).contains(&l), "{l}");
         }
-        assert_eq!(ai_wobble(3.0, 0.6), [0.0; 3]);
+        assert_eq!(empty_wobble(3.0, 0.6), [0.0; 3]);
     }
 
     #[test]
@@ -11994,7 +12012,9 @@ mod tests {
     }
 
     // An AI pilot takes a helicopter up off the ground and holds it 30 m
-    // over it, its stick wobbling ([`crate::heli_pilot`]).
+    // over it ([`crate::heli_pilot`]): its stick doesn't wobble, so it
+    // hangs where it was asked to. With nobody at the stick it drifts
+    // ahead and sinks ([`empty_wobble`]).
     #[test]
     fn an_ai_pilot_hovers_a_helicopter_30_m_up() {
         let mut p = Physics::new();
@@ -12022,8 +12042,16 @@ mod tests {
             p.step(DT);
         }
         let y = p.vehicle_transform(id).unwrap().w_axis.y;
-        assert!((y - 30.0).abs() < 1.5, "at {y}");
+        assert!((y - 30.0).abs() < 0.1, "at {y}");
         assert!(p.vehicle_velocity(id).length() < 1.0);
+        p.fly(id, 0.0);
+        p.set_driver(id, None);
+        for _ in 0..(2.0 / DT) as usize {
+            p.drive(id, VehicleControls::default());
+            p.step(DT);
+        }
+        let v = p.vehicle_velocity(id);
+        assert!(v.y < -1.0 && v.with_y(0.0).length() > 1.0, "{v}");
     }
 
     #[test]
@@ -14875,18 +14903,22 @@ mod tests {
         let after = m.transform_vector3(Vec3::Z);
         assert!(before.cross(after).y > 0.0, "turned left");
         assert!(m.transform_vector3(Vec3::X).y < -0.05, "banked");
-        // Nobody flying it in the air: its stick let go, it hovers (within
-        // 20 s; its spin damped 0.8, the 360 body builder's least, it
-        // takes longer to level than with the invented 0.5).
-        for _ in 0..1200 {
+        // Nobody flying it in the air: its stick let go and wobbling
+        // ([`empty_wobble`]), it sinks and drifts.
+        p.set_driver(id, None);
+        for _ in 0..180 {
             p.drive(id, parked);
             p.step(DT);
         }
-        assert!(
-            p.vehicle_velocity(id).length() < 1.0,
-            "hovers unflown {}",
-            p.vehicle_velocity(id)
-        );
+        let v = p.vehicle_velocity(id);
+        assert!(v.y < -1.0 && v.with_y(0.0).length() > 1.0, "unflown {v}");
+        // Flown again, it stops sinking.
+        p.set_driver(id, Some(Driver::Player));
+        for _ in 0..300 {
+            p.drive(id, flown(0.0, 0.0));
+            p.step(DT);
+        }
+        assert!(p.vehicle_velocity(id).y.abs() < 0.5, "hovers again");
         // Wrecked, its rotor winds down and it falls.
         p.wreck_vehicle(id);
         for _ in 0..90 {
