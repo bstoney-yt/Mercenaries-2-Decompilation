@@ -2547,14 +2547,18 @@ fn noise_table() -> &'static [f32; 256] {
     })
 }
 
-/// How an AI pilot's stick wobbles at `time` (the game's clock, s), as the
+/// How a helicopter's stick wobbles with nobody at it, at `time` (the game's clock, s), as the
 /// 360 code's 0x821A1DC0 works it each step from [`noise`]: added to the
 /// speed asked ahead, (n(t + 205.642) + 1) / 4; sideways,
 /// (n(t / 4 + 128.245) - 1/2) x 4; and to the climb asked,
 /// -(n(2t + 5.111) + 1) / 4; each held to -1..1. None once it has been on
-/// the ground over half a second (its `ground`, s), and none with the
-/// player at the stick (its object's 0x68, taken for that: inferred).
-fn ai_wobble(time: f32, ground: f32) -> [f32; 3] {
+/// the ground over half a second (its `ground`, s), and none with a pilot,
+/// player or AI: its object's 0x68, which every update sets to whether
+/// the helicopter has a driver (0x8218C370 and its set-up 0x821A3278, by
+/// 0x8229C958, `Vehicle.GetDriver`'s own). So an empty one in the air
+/// drifts off ahead and sinks. The port wobbled an AI's stick instead,
+/// which pulled each down by a quarter to a half of its stick.
+fn empty_wobble(time: f32, ground: f32) -> [f32; 3] {
     if ground > 0.5 {
         return [0.0; 3];
     }
@@ -2607,9 +2611,12 @@ struct Rotorcraft {
     /// its template gives one.
     flight_ai: Option<FlightTuning>,
     /// An AI flies it ([`Physics::set_ai_pilot`]): it flies by
-    /// [`flight_ai`](Self::flight_ai) and its stick wobbles
-    /// ([`ai_wobble`]).
+    /// [`flight_ai`](Self::flight_ai).
     ai: bool,
+    /// It has a driver, player or AI (the 360's +0x68,
+    /// [`Physics::set_driver`]): with none its stick wobbles
+    /// ([`empty_wobble`]).
+    driven: bool,
     controls: VehicleControls,
     /// Up (1) or down (-1), or [`KEEP_ROTOR_LIFT`].
     lift: f32,
@@ -2786,7 +2793,7 @@ impl Rotor {
         let ahead = z.with_y(0.0).normalize_or_zero();
         let right = (-x).with_y(0.0).normalize_or_zero();
         // Ahead and sideways.
-        // An AI's wobble ([`ai_wobble`]) on the speed asked, not on how
+        // An empty one's wobble ([`empty_wobble`]) on the speed asked, not on how
         // hard it pulls (0x821A28F8, 0x821A2990).
         let stick_ahead = (stick.ahead + shake[0]).clamp(-1.0, 1.0);
         let pull = f.forward_accel * (1.0 - (1.0 - stick.ahead * stick.ahead) * f.no_input_inertia);
@@ -3103,6 +3110,10 @@ pub struct Character {
     /// its middle the ground was then ([`Physics::move_character`] keeps
     /// it where it is while that holds).
     pub rest: Option<f32>,
+    /// Its last walk was stopped short, or it is held between faces too
+    /// steep to stand on one by one: its next move looks for such faces
+    /// ([`Physics::move_character`]).
+    pub hemmed: bool,
 }
 
 /// How far over and under her feet [`Physics::stand_on`] looks for what
@@ -3171,6 +3182,7 @@ impl Character {
             strength: CHARACTER_STRENGTH,
             mass: 100.0,
             rest: None,
+            hemmed: false,
         }
     }
 
@@ -4804,7 +4816,7 @@ impl Physics {
             max_slope_climb_angle: MAX_SLOPE,
             min_slope_slide_angle: MAX_SLOPE,
             snap_to_ground: Some(CharacterLength::Absolute(0.3)),
-            offset: CharacterLength::Absolute(0.02),
+            offset: CharacterLength::Absolute(CONTROLLER_OFFSET),
             ..KinematicCharacterController::default()
         };
         Self {
@@ -5696,8 +5708,9 @@ impl Physics {
     /// asked. The stick: the throttle ahead, the steering (positive left,
     /// as the wheels) its turn, [`fly`](Self::fly) its climb; it has no
     /// sideways slide. Nobody flying it, its stick is let go (as the
-    /// game's message 0x6C5F1491 zeroes it): in the air it hovers, on
-    /// the ground its rotor winds down. Wrecked, its rotor winds down
+    /// game's message 0x6C5F1491 zeroes it) and wobbles
+    /// ([`empty_wobble`]): in the air it sinks and drifts, on the ground
+    /// its rotor winds down. Wrecked, its rotor winds down
     /// and it falls.
     fn fly_helicopters(&mut self, dt: f32) {
         for v in self.vehicles.iter_mut().flatten() {
@@ -5733,14 +5746,15 @@ impl Physics {
                 continue;
             };
             let p = b.position();
-            // An AI at the stick flies by its AI handling and wobbles.
+            // An AI at the stick flies by its AI handling; with nobody
+            // at it, the stick wobbles.
             let flight = if r.ai {
                 r.flight_ai.unwrap_or(r.flight)
             } else {
                 r.flight
             };
-            let shake = if r.ai && !v.wrecked {
-                ai_wobble(self.time, r.state.ground)
+            let shake = if !r.driven && !v.wrecked {
+                empty_wobble(self.time, r.state.ground)
             } else {
                 [0.0; 3]
             };
@@ -7297,6 +7311,8 @@ impl Physics {
                 flight,
                 flight_ai: spec.tuning.flight_ai,
                 ai: false,
+                // Until it is told nobody is in it.
+                driven: true,
                 controls: VehicleControls {
                     parked: true,
                     ..VehicleControls::default()
@@ -7963,6 +7979,7 @@ impl Physics {
         else {
             return;
         };
+        r.driven = true;
         r.lift = stick.lift;
         r.strafe = stick.right;
         r.controls = VehicleControls {
@@ -8042,11 +8059,16 @@ impl Physics {
     /// changes nothing, so a car an AI left stays on the AI handling until
     /// a player drives it. Cars and motorbikes (one physics class, vtable
     /// 0x820C8560, whose +0xD0 slot this is); boats, tanks and helicopters
-    /// have no `_CarPhysicsV2`. Returns whether it changed.
+    /// have no `_CarPhysicsV2`. A helicopter keeps whether it has a driver
+    /// at all (0x8218C370, its own every update): with none its stick
+    /// wobbles. Returns whether it changed.
     pub fn set_driver(&mut self, id: VehicleId, driver: Option<Driver>) -> bool {
         let Some(v) = self.vehicles.get_mut(id.0).and_then(Option::as_mut) else {
             return false;
         };
+        if let Some(r) = v.rotor.as_mut() {
+            r.driven = driver.is_some();
+        }
         let Some(own) = v.own_handling else {
             return false;
         };
@@ -8083,7 +8105,7 @@ impl Physics {
     /// Hands a helicopter's stick to an AI (`true`) or back to the
     /// player: with an AI it flies by its `_HelicopterPhysicsAi` record,
     /// as the 360 code picks it for one the player does not fly
-    /// (0x8218C1F0), and its stick wobbles ([`ai_wobble`]).
+    /// (0x8218C1F0).
     pub fn set_ai_pilot(&mut self, id: VehicleId, ai: bool) {
         if let Some(r) = self
             .vehicles
@@ -8092,6 +8114,7 @@ impl Physics {
             .and_then(|v| v.rotor.as_mut())
         {
             r.ai = ai;
+            r.driven |= ai;
         }
     }
 
@@ -11092,6 +11115,17 @@ impl Physics {
         let held = character.hold > 0.0;
         character.hold = (character.hold - dt).max(0.0);
         let walk = if held { character.velocity } else { walk };
+        // Held up between steep faces, it stands there as on the ground
+        // ([`held_between`]). Looked for only where its last walk was
+        // stopped, and to jump.
+        let (steep, lift) = if !held && vertical <= 0.0 && (character.hemmed || jump.is_some()) {
+            self.steep_faces(character)
+        } else {
+            (Vec::new(), 0.0)
+        };
+        let cradled = held_between(&steep, character.slope_limit);
+        character.hemmed = cradled;
+        character.grounded |= cradled;
         if held {
             character.grounded = false;
         } else {
@@ -11120,7 +11154,12 @@ impl Physics {
             return;
         }
         CHARACTER_MOVES.with(|c| c.set((c.get().0, c.get().1 + 1)));
-        let desired = Vec3::new(walk.x, 0.0, walk.z) * dt + Vec3::Y * (vertical * dt);
+        let between =
+            (cradled && jump.is_none()).then(|| walk_between(walk, &steep, character.slope_limit));
+        let desired = between.map_or(
+            Vec3::new(walk.x, 0.0, walk.z) * dt + Vec3::Y * (vertical * dt),
+            |v| v * dt,
+        );
         let shape = r::Capsule::new_y(character.half_height(), character.radius);
         let mut hits: Vec<(r::ColliderHandle, Vec3, Vec3)> = Vec::new();
         let controller = KinematicCharacterController {
@@ -11128,7 +11167,21 @@ impl Physics {
             min_slope_slide_angle: character.slope_limit,
             ..self.controller
         };
-        let movement = controller.move_shape(
+        // Held between faces it is first raised to where each is the
+        // controller's offset off: nearer, the controller's sweep meets
+        // both at once, whichever way it goes.
+        if cradled && lift > 0.0 {
+            let up = controller.move_shape(
+                dt,
+                &self.world.query_pipeline_with_filter(walkers()),
+                &shape,
+                &pose(character.centre(), Quat::IDENTITY),
+                vector(Vec3::Y * lift),
+                |_| {},
+            );
+            character.position += vec3(up.translation);
+        }
+        let mut movement = controller.move_shape(
             dt,
             &self.world.query_pipeline_with_filter(walkers()),
             &shape,
@@ -11141,6 +11194,13 @@ impl Physics {
                 }
             },
         );
+        // Going up freely it has not landed, however near a steep face
+        // beside it. The 360's in-air state lands once its support check
+        // finds something to bear it (its change 0x8268DAE0); that the
+        // check finds nothing while it rises is inferred.
+        if vertical > 0.0 && movement.translation.y >= desired.y * 0.5 {
+            movement.grounded = false;
+        }
         // Each upright face met, by its own normal (the contact's tilts
         // where the capsule meets a triangle's edge, and a step's edge is no
         // wall), turned to face the walk and laid flat.
@@ -11177,11 +11237,18 @@ impl Physics {
         }
         let moved = vec3(movement.translation);
         character.position += moved;
-        character.grounded = movement.grounded;
+        character.grounded = movement.grounded || between.is_some();
+        if let Some(v) = between {
+            character.velocity = Vec3::new(v.x, 0.0, v.z);
+            character.wall = None;
+            character.rest = None;
+            return;
+        }
         let flat = Vec3::new(walk.x, 0.0, walk.z);
         // A move that met no wall yet fell short of the walk is still at
         // the last one (the controller holds off it by its offset).
         let short = Vec3::new(moved.x, 0.0, moved.z).length() < flat.length() * dt * SHORT;
+        character.hemmed = short;
         match (walls.last(), character.wall) {
             (Some(&n), _) => character.wall = Some(n),
             (None, Some(n)) if short && flat.dot(n) < 0.0 => walls.push(n),
@@ -11212,6 +11279,69 @@ impl Physics {
             && character.velocity.length_squared() < REST_SPEED * REST_SPEED)
             .then(|| self.ground_below(character))
             .flatten();
+    }
+
+    /// The normals, towards `character`, of the faces steeper than its
+    /// slope limit within [`KEEP_DISTANCE`] of its capsule; none if it
+    /// also touches something it can stand on. With them, how far up it
+    /// must go to be clear of each by the controller's offset.
+    fn steep_faces(&self, character: &Character) -> (Vec<Vec3>, f32) {
+        use rapier3d::parry::bounding_volume::BoundingVolume;
+        use rapier3d::parry::query::{DefaultQueryDispatcher, PersistentQueryDispatcher};
+        let shape = r::Capsule::new_y(character.half_height(), character.radius);
+        let at = pose(character.centre(), Quat::IDENTITY);
+        let around = r::Shape::compute_aabb(&shape, &at).loosened(KEEP_DISTANCE);
+        let ground = character.slope_limit.cos();
+        let mut steep: Vec<Vec3> = Vec::new();
+        let mut lift = 0.0f32;
+        let mut manifolds: Vec<r::ContactManifold> = Vec::new();
+        for (_, c) in self
+            .world
+            .query_pipeline_with_filter(walkers())
+            .intersect_aabb_conservative(around)
+        {
+            if c.is_sensor() {
+                continue;
+            }
+            manifolds.clear();
+            // A pair of shapes it cannot tell apart has no faces to give.
+            let _ = DefaultQueryDispatcher.contact_manifolds(
+                &at.inv_mul(c.position()),
+                &shape,
+                c.shape(),
+                KEEP_DISTANCE,
+                &mut manifolds,
+                &mut None,
+            );
+            for m in &manifolds {
+                let gap = m.points.iter().map(|p| p.dist).fold(f32::MAX, f32::min);
+                if gap > KEEP_DISTANCE {
+                    continue;
+                }
+                // From the face to the capsule, which is not turned. Of a
+                // mesh, its triangle's own: the contact's tilts where the
+                // nearest point is on an edge.
+                let met = -vec3(m.local_n1);
+                let n = c
+                    .shape()
+                    .as_trimesh()
+                    .and_then(|t| t.triangle(m.subshape2).normal())
+                    .map_or(met, |n| {
+                        let n = vec3(c.position().rotation * n);
+                        if n.dot(met) < 0.0 { -n } else { n }
+                    });
+                if n.y >= ground {
+                    return (Vec::new(), 0.0);
+                }
+                if n.y > SUPPORT_NORMAL_Y {
+                    lift = lift.max((CONTROLLER_OFFSET + CLEAR - gap) / n.y);
+                }
+                if n.y > -SUPPORT_NORMAL_Y && !steep.iter().any(|o| o.dot(n) > SAME_FACE) {
+                    steep.push(n);
+                }
+            }
+        }
+        (steep, lift.min(KEEP_DISTANCE))
     }
 
     /// How far below a character's middle the ground under it is, if
@@ -11291,6 +11421,99 @@ pub fn top_up(change: Vec3, before: Vec3) -> Vec3 {
         axis(change.y, before.y),
         axis(change.z, before.z),
     )
+}
+
+/// How close a face must be to bear on a character, metres: the 360
+/// proxy's keep distance (`HumanPhys_Ctor` 0x82176F38).
+const KEEP_DISTANCE: f32 = 0.05;
+/// How far off what it meets Rapier's controller holds a character,
+/// metres, and a hair more to be clear of it. Port engineering.
+const CONTROLLER_OFFSET: f32 = 0.02;
+const CLEAR: f32 = 1e-3;
+/// A face holds a character up only if its normal's up part is over this:
+/// the 360's support check (0x82691450) sums the normals it touched whose
+/// part along the down it tried is under -0.08 (0x8205371C).
+const SUPPORT_NORMAL_Y: f32 = 0.08;
+/// Two normals this alike (their dot product) are one face's. Port
+/// engineering: it only spares work.
+const SAME_FACE: f32 = 0.9999;
+
+/// The way along the crease two faces make, rising or level, if they make
+/// one no steeper than `slope_limit`.
+fn crease(a: Vec3, b: Vec3, slope_limit: f32) -> Option<Vec3> {
+    let d = a.cross(b).try_normalize()?;
+    let d = if d.y < 0.0 { -d } else { d };
+    (d.y <= slope_limit.sin()).then_some(d)
+}
+
+/// Whether the faces with normals `steep`, each too steep to stand on,
+/// hold a character up together: pulled down, it would come to rest
+/// between them, or run down a crease it could stand on.
+///
+/// From the 360 code: the proxy's support check (0x82691450) tries a
+/// plain step down against every face touched. A face over the slope limit
+/// counts as it is and once more laid flat (0x8268E3B0), a wall beside it;
+/// what is left of the step says whether the faces bear it. The on-ground
+/// state (its change 0x8268D2C0) takes a jump, and lets go into the air
+/// only when nothing bears. So between two steep faces, where the step
+/// comes to nothing, a person stands, walks and jumps. One steep face
+/// alone bears there too, sliding (the check's second flag); the port lets
+/// go of it as before.
+fn held_between(steep: &[Vec3], slope_limit: f32) -> bool {
+    // No face lets it down by itself, so down is along a crease, if any
+    // way is left.
+    let free = |d: Vec3| steep.iter().all(|n| d.dot(*n) >= -1e-3);
+    if !steep.iter().any(|n| n.y > SUPPORT_NORMAL_Y) || steep.iter().any(|n| free(slide_down(*n))) {
+        return false;
+    }
+    let mut pairs = steep
+        .iter()
+        .enumerate()
+        .flat_map(|(i, a)| steep[i + 1..].iter().map(move |b| a.cross(*b)));
+    !pairs.any(|d| {
+        d.try_normalize().is_some_and(|d| {
+            let down = if d.y > 0.0 { -d } else { d };
+            down.y < -slope_limit.sin() && free(down)
+        })
+    })
+}
+
+/// Straight down the face with normal `n`.
+fn slide_down(n: Vec3) -> Vec3 {
+    Vec3::NEG_Y + n * n.y
+}
+
+/// What the walk `walk` comes to between the steep faces `steep`: along a
+/// crease they make, up or down it at its slope, or where they leave it
+/// free on the level, each face a wall ([`held_between`]).
+fn walk_between(walk: Vec3, steep: &[Vec3], slope_limit: f32) -> Vec3 {
+    let walk = Vec3::new(walk.x, 0.0, walk.z);
+    let walls: Vec<Vec3> = steep
+        .iter()
+        .filter_map(|n| Vec3::new(n.x, 0.0, n.z).try_normalize())
+        .collect();
+    let mut best = solved_walk(walk, &walls);
+    if walls.iter().any(|n| best.dot(*n) < -1e-3) {
+        best = Vec3::ZERO;
+    }
+    let mut most = best.length();
+    for (i, a) in steep.iter().enumerate() {
+        for b in &steep[i + 1..] {
+            let Some(d) = crease(*a, *b, slope_limit) else {
+                continue;
+            };
+            let Some(level) = Vec3::new(d.x, 0.0, d.z).try_normalize() else {
+                continue;
+            };
+            let along = walk.dot(level);
+            let v = d * along;
+            if along.abs() >= most - 1e-3 && steep.iter().all(|n| v.dot(*n) >= -1e-3) {
+                most = along.abs();
+                best = v;
+            }
+        }
+    }
+    best
 }
 
 /// Normals flatter than this (their up part, of 1) are walls a walk
@@ -11731,18 +11954,18 @@ mod tests {
     // (0x11C78A3C; 0x821A25E0): hovering, held right it slides to its
     // right (-x, facing +z) toward its `MaxRightSpeed` (banked into the
     // slide its `BankYawAmplification` turns it a little too).
-    // An AI's stick wobbles as the 360's 0x821A1DC0 has it: a push ahead
+    // An empty helicopter's stick wobbles as the 360's 0x821A1DC0 has it: a push ahead
     // of a quarter to a half, a slide of up to 2 either way held to 1, a
     // pull down of a quarter to a half; none on the ground past 1/2 s.
     #[test]
-    fn an_ai_s_stick_wobbles_in_the_air_only() {
+    fn an_empty_helicopters_stick_wobbles_in_the_air_only() {
         for i in 0..400 {
-            let [a, s, l] = ai_wobble(i as f32 * 0.37, 0.0);
+            let [a, s, l] = empty_wobble(i as f32 * 0.37, 0.0);
             assert!((0.25..=0.5).contains(&a), "{a}");
             assert!((-1.0..=1.0).contains(&s), "{s}");
             assert!((-0.5..=-0.25).contains(&l), "{l}");
         }
-        assert_eq!(ai_wobble(3.0, 0.6), [0.0; 3]);
+        assert_eq!(empty_wobble(3.0, 0.6), [0.0; 3]);
     }
 
     #[test]
@@ -11789,7 +12012,9 @@ mod tests {
     }
 
     // An AI pilot takes a helicopter up off the ground and holds it 30 m
-    // over it, its stick wobbling ([`crate::heli_pilot`]).
+    // over it ([`crate::heli_pilot`]): its stick doesn't wobble, so it
+    // hangs where it was asked to. With nobody at the stick it drifts
+    // ahead and sinks ([`empty_wobble`]).
     #[test]
     fn an_ai_pilot_hovers_a_helicopter_30_m_up() {
         let mut p = Physics::new();
@@ -11817,8 +12042,16 @@ mod tests {
             p.step(DT);
         }
         let y = p.vehicle_transform(id).unwrap().w_axis.y;
-        assert!((y - 30.0).abs() < 1.5, "at {y}");
+        assert!((y - 30.0).abs() < 0.1, "at {y}");
         assert!(p.vehicle_velocity(id).length() < 1.0);
+        p.fly(id, 0.0);
+        p.set_driver(id, None);
+        for _ in 0..(2.0 / DT) as usize {
+            p.drive(id, VehicleControls::default());
+            p.step(DT);
+        }
+        let v = p.vehicle_velocity(id);
+        assert!(v.y < -1.0 && v.with_y(0.0).length() > 1.0, "{v}");
     }
 
     #[test]
@@ -13861,6 +14094,86 @@ mod tests {
         assert!(c.position.z > 5.0, "held by the plank: {}", c.position);
     }
 
+    /// Two faces 3 m up either side, `deg` steep, off a line along z that
+    /// rises at `rise` degrees, and someone come to rest between them.
+    fn in_a_crevice(deg: f32, rise: f32) -> (Physics, Character) {
+        let mut p = ready();
+        let (s, c) = deg.to_radians().sin_cos();
+        let (w, h) = (3.0 * c, 3.0 * s);
+        let up = rise.to_radians().tan() * 20.0;
+        let v = [
+            Vec3::new(0.0, 25.0 - up, -20.0),
+            Vec3::new(0.0, 25.0 + up, 20.0),
+            Vec3::new(w, 25.0 + h + up, 20.0),
+            Vec3::new(w, 25.0 + h - up, -20.0),
+            Vec3::new(-w, 25.0 + h - up, -20.0),
+            Vec3::new(-w, 25.0 + h + up, 20.0),
+        ];
+        let tris = [[0, 1, 2], [0, 2, 3], [0, 4, 5], [0, 5, 1]];
+        let shape = CollisionShape::mesh(&v, &tris).unwrap();
+        p.add_static(StaticKey::Object(1), &shape, Vec3::ZERO, Quat::IDENTITY);
+        p.step(DT);
+        let mut c = Character::new(Vec3::new(0.0, 26.5, 0.0));
+        walk(&p, &mut c, Vec3::ZERO, 2.0);
+        (p, c)
+    }
+
+    // The 360's support check (0x82691450) finds a person held between two
+    // faces each over the slope limit borne by them, so she walks along
+    // the crevice and jumps in it (0x8268D2C0). Rapier's controller left
+    // her where she was: 0 m walked, and 0 to 0.13 m jumped.
+    #[test]
+    fn a_crevice_steeper_than_the_slope_limit_does_not_hold_her() {
+        for (deg, rise) in [(62.0, 0.0), (70.0, 0.0), (62.0, 20.0), (70.0, 20.0)] {
+            let (p, c) = in_a_crevice(deg, rise);
+            assert!(c.grounded, "{deg}/{rise}: not standing");
+            for way in [Vec3::Z, Vec3::NEG_Z, Vec3::new(0.7, 0.0, 0.7)] {
+                let mut d = c;
+                walk(&p, &mut d, way * 7.0, 2.0);
+                let gone = (d.position - c.position).with_y(0.0).length();
+                let least = 2.0 * 7.0 * way.z.abs() * 0.85;
+                assert!(gone > least, "{deg}/{rise} {way}: walked {gone:.2} m");
+                assert!(d.grounded, "{deg}/{rise} {way}: let go");
+            }
+            // Into a side she gets no higher.
+            let mut d = c;
+            walk(&p, &mut d, Vec3::X * 7.0, 2.0);
+            assert!(
+                d.position.y - c.position.y < 0.5,
+                "{deg}/{rise}: climbed the side to {}",
+                d.position
+            );
+        }
+    }
+
+    #[test]
+    fn a_jump_in_a_crevice_rises_as_one_on_the_flat() {
+        let height = |p: &Physics, c: &Character| {
+            let mut j = *c;
+            p.move_character(&mut j, Vec3::ZERO, Some(6.0), DT);
+            let mut top = 0.0f32;
+            for _ in 0..120 {
+                p.move_character(&mut j, Vec3::ZERO, None, DT);
+                top = top.max(j.position.y - c.position.y);
+            }
+            assert!(j.grounded, "never landed: {}", j.position);
+            top
+        };
+        let mut p = ready();
+        p.step(DT);
+        let mut flat = Character::new(Vec3::ZERO);
+        walk(&p, &mut flat, Vec3::ZERO, 1.0);
+        let flat = height(&p, &flat);
+        for deg in [62.0, 70.0] {
+            let (p, c) = in_a_crevice(deg, 0.0);
+            let up = height(&p, &c);
+            assert!(
+                (up - flat).abs() < 0.1,
+                "{deg}: {up:.2} m, flat {flat:.2} m"
+            );
+        }
+    }
+
     #[test]
     fn walks_up_gentle_slopes_only() {
         let ramp = |deg: f32| {
@@ -14590,18 +14903,22 @@ mod tests {
         let after = m.transform_vector3(Vec3::Z);
         assert!(before.cross(after).y > 0.0, "turned left");
         assert!(m.transform_vector3(Vec3::X).y < -0.05, "banked");
-        // Nobody flying it in the air: its stick let go, it hovers (within
-        // 20 s; its spin damped 0.8, the 360 body builder's least, it
-        // takes longer to level than with the invented 0.5).
-        for _ in 0..1200 {
+        // Nobody flying it in the air: its stick let go and wobbling
+        // ([`empty_wobble`]), it sinks and drifts.
+        p.set_driver(id, None);
+        for _ in 0..180 {
             p.drive(id, parked);
             p.step(DT);
         }
-        assert!(
-            p.vehicle_velocity(id).length() < 1.0,
-            "hovers unflown {}",
-            p.vehicle_velocity(id)
-        );
+        let v = p.vehicle_velocity(id);
+        assert!(v.y < -1.0 && v.with_y(0.0).length() > 1.0, "unflown {v}");
+        // Flown again, it stops sinking.
+        p.set_driver(id, Some(Driver::Player));
+        for _ in 0..300 {
+            p.drive(id, flown(0.0, 0.0));
+            p.step(DT);
+        }
+        assert!(p.vehicle_velocity(id).y.abs() < 0.5, "hovers again");
         // Wrecked, its rotor winds down and it falls.
         p.wreck_vehicle(id);
         for _ in 0..90 {

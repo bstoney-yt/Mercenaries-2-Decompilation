@@ -8,6 +8,7 @@ pub mod atmosphere_script;
 pub mod cash;
 pub mod character_binding;
 pub mod cheat;
+pub mod console_cheats;
 pub mod crusher;
 pub mod events;
 pub mod follow_role;

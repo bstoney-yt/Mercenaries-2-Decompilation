@@ -61,8 +61,15 @@ const BASE_LAYER: &str = "vz_base";
 /// system's one rescue, her inventory), which goes on once she is awake.
 const HERO_ACTIVATE: &str = "Hero.OnActivate(Player.GetCharacter(1))";
 /// The pending save's script data (`__m2_saved`, Lua text from
-/// [`crate::savedata::generate`]) read back into a table.
-const LOAD_SAVED: &str = "assert(loadstring('return ' .. __m2_saved, '=m2-saved'))()";
+/// [`crate::savedata::generate`]) read back into a table, the cheat
+/// codes' mark put back ([`crate::console_cheats`]); a game already
+/// marked stays so, whatever an earlier save (a retry's) says.
+const LOAD_SAVED: &str = "(function() \
+    local t = assert(loadstring('return ' .. __m2_saved, '=m2-saved'))() \
+    if type(t) == 'table' and not rawget(_G, '__m2_cheats') then \
+        rawset(_G, '__m2_cheats', t.tM2Cheats) \
+    end \
+    return t end)()";
 
 /// The scripts' free support items (`MrxSupportData.AddFreebie`, as the
 /// first contract gives its Satellite Guided Bomb) reach the game too:
@@ -1184,6 +1191,16 @@ impl Mission {
             .exec();
         self.settle(name);
         Ok(result?)
+    }
+
+    /// Does console cheat `cheat` (turns it `on` or off, if it stays):
+    /// [`crate::console_cheats::effect`].
+    pub fn console_cheat(
+        &mut self,
+        cheat: crate::console_cheats::Cheat,
+        on: bool,
+    ) -> Result<(), MissionError> {
+        self.run(&crate::console_cheats::effect(cheat, on), "console cheat")
     }
 
     /// Keeps the scripts' save data now as the retry save

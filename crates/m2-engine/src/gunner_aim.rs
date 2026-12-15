@@ -260,28 +260,16 @@ impl PersonBody {
         }
     }
 
-    /// A seated rider's: [`SEATED_CAPSULE`] in their phantom's `frame`.
-    pub fn seated(frame: m2_math::glam::Mat4) -> Self {
-        let (a, b, radius) = SEATED_CAPSULE;
+    /// A seated rider's `body` in their `frame`.
+    pub fn seated(frame: m2_math::glam::Mat4, body: crate::weapons::SeatedBody) -> Self {
+        let (a, seg, radius) = body.at(frame);
         Self {
-            a: frame.transform_point3(a),
-            b: frame.transform_point3(b),
+            a,
+            b: a + seg,
             radius,
         }
     }
 }
-
-/// A seated rider's body: the capsule their `HumanPhys` phantom takes
-/// while seated, in the phantom's own frame (end, end, radius). From a
-/// Xenia runtime read (the riders research, round 4: the on-foot capsule,
-/// radius 0.4 from (0, 1.4, 0) to (0, 0.4, 0), is swapped for this one
-/// once seated). Not read: exactly when the swap happens, and the
-/// phantom's turn (taken as the seat clip's).
-pub const SEATED_CAPSULE: (Vec3, Vec3, f32) = (
-    Vec3::new(0.0159, 1.5453, -0.2428),
-    Vec3::new(0.0159, 1.0744, -0.2428),
-    0.4,
-);
 
 /// The collision layer of a person's proxy (`HumanPhys`).
 pub const PERSON_LAYER: u32 = 21;
@@ -296,8 +284,7 @@ pub const PERSON_LAYER: u32 = 21;
 /// each body from the world), so only vulnerable seats' riders are in
 /// `people` (the caller's choice). Inferred: a person on foot is the
 /// alpha's person capsule (its template's radius and height). A seated
-/// rider is the seated phantom's capsule ([`SEATED_CAPSULE`], from a Xenia
-/// runtime read) in their seat clip's frame (the frame inferred).
+/// rider is the seated phantom's capsule ([`crate::weapons::SeatedBody`]) in their seat clip's frame (the frame inferred).
 pub fn people_block(a: Vec3, b: Vec3, people: &[PersonBody]) -> bool {
     people
         .iter()
@@ -531,9 +518,10 @@ mod tests {
         let far = PersonBody::standing(Vec3::new(0.0, 0.0, 25.0), 0.35, 1.8);
         assert!(!people_block(a, b, &[far]));
         // A seated rider: the Xenia-read capsule, 1.07 to 1.55 m up.
-        let rider = PersonBody::seated(m2_math::glam::Mat4::from_translation(Vec3::new(
-            0.0, 0.0, 10.0,
-        )));
+        let rider = PersonBody::seated(
+            m2_math::glam::Mat4::from_translation(Vec3::Z * 10.0),
+            crate::weapons::SeatedBody::READ,
+        );
         assert!(people_block(
             Vec3::new(0.0, 1.3, 0.0),
             Vec3::new(0.0, 1.3, 20.0),

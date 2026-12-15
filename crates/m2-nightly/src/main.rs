@@ -13,6 +13,7 @@ use m2_nightly::gpu::{self, BUSY_PREFIXES, now_unix};
 use m2_nightly::issues;
 use m2_nightly::night::{Night, report, utc_stamp};
 use m2_nightly::run::{NightConfig, read_state, run_night};
+use m2_nightly::summary;
 
 const USAGE: &str = "\
 m2-nightly contracts --install <dir> [--jobs]
@@ -62,7 +63,10 @@ m2-nightly pr-check --body <pr-body.md> --exe <m2-alpha.exe> --out <dir> --head 
     With more than one GPU it takes any free GPU slot (not the legacy one when the
     run would reach the quiet window: the nightly holds that) and runs m2-alpha with --gpu <slot>
 m2-nightly issues --night <night.json> --repo <owner/name> [--known-bugs 698] [--dry-run] [--offline]
-    open or update one issue per break, and the index comment on the known-bugs issue";
+    open or update one issue per break, and the index comment on the known-bugs issue
+m2-nightly summary --night <night.json> [--night ..] --repo <owner/name> [--dry-run] [--offline]
+    add the nights (one runner's or several, grouped by their stamp) to the public
+    results issue the progress site reads; --dry-run prints the new body instead";
 
 fn main() -> ExitCode {
     match run() {
@@ -226,6 +230,54 @@ fn run() -> anyhow::Result<ExitCode> {
             for l in log? {
                 println!("{l}");
             }
+            Ok(ExitCode::SUCCESS)
+        }
+        "summary" => {
+            let (mut paths, mut repo, mut dry, mut offline) = (Vec::new(), None, false, false);
+            while let Some(x) = a.0.next() {
+                match x.as_str() {
+                    "--night" => paths.push(a.value(&x)?),
+                    "--repo" => repo = Some(a.value(&x)?),
+                    "--dry-run" => dry = true,
+                    "--offline" => {
+                        offline = true;
+                        dry = true;
+                    }
+                    _ => bail!("unknown option {x}\n{USAGE}"),
+                }
+            }
+            if paths.is_empty() {
+                bail!("--night is needed");
+            }
+            let repo = repo.context("--repo is needed")?;
+            let mut nights = Vec::new();
+            for p in &paths {
+                let n: Night =
+                    serde_json::from_str(&std::fs::read_to_string(p).with_context(|| p.clone())?)
+                        .with_context(|| p.clone())?;
+                nights.push(n);
+            }
+            let existing = if offline {
+                None
+            } else {
+                summary::fetch(&repo)?
+            };
+            let mut h = existing
+                .as_ref()
+                .and_then(|(_, b)| summary::parse(b))
+                .unwrap_or_default();
+            h.add(summary::entries(&nights));
+            let body = summary::body(&h);
+            if dry {
+                print!("{body}");
+                println!("dry run: nothing posted");
+                return Ok(ExitCode::SUCCESS);
+            }
+            let tmp = std::env::temp_dir().join(format!("m2-nightly-{}", std::process::id()));
+            std::fs::create_dir_all(&tmp)?;
+            let done = summary::post(&repo, existing.map(|(n, _)| n), &body, &tmp);
+            let _ = std::fs::remove_dir_all(&tmp);
+            println!("{}", done?);
             Ok(ExitCode::SUCCESS)
         }
         _ => bail!("unknown command {cmd}\n{USAGE}"),

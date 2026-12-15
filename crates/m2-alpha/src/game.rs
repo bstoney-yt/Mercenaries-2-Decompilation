@@ -1067,7 +1067,14 @@ impl Game {
             let scoped = self.combat.scope().is_some();
             let zoom = i32::from(input.take_pressed(Action::ZoomIn))
                 - i32::from(input.take_pressed(Action::ZoomOut));
-            let switch = input.take_pressed(Action::SwitchWeapon);
+            let mut switch = input.take_pressed(Action::SwitchWeapon);
+            // With the PDA open the bumpers (throw and switch) are its own:
+            // the console cheats' codes are typed with them.
+            if self.support.pda {
+                switch = false;
+                intent.trigger.throw = false;
+                intent.trigger.throw_held = false;
+            }
             if self.binoculars(toggle && !scoped, zoom, switch, &mut intent, dt) {
                 self.step(intent, dt);
                 return;
@@ -2033,6 +2040,7 @@ impl Game {
                 if let Some((id, _)) = id
                     && gunner
                 {
+                    physics.set_driver(id, None);
                     physics.drive(id, driverless_controls());
                     physics.strafe(id, 0.0);
                     physics.fly(id, 0.0);
@@ -2574,6 +2582,7 @@ impl Game {
                 // it rolls on, slowed by its tyres, and a helicopter's lift
                 // is let go.
                 if driven != Some(i) {
+                    world.physics.set_driver(id, None);
                     world.physics.drive(id, driverless_controls());
                     world.physics.fly(id, 0.0);
                 }
@@ -4122,6 +4131,17 @@ impl Game {
             }
             if let (Some(reach), Some(push)) = (blasts.iter().map(|b| b.0).reduce(f32::max), push) {
                 blast_loose(world, &mut scene.props, &[push], reach >= combat::BOMB.0);
+            }
+            // They wear down what they reach here: the fight's own look at
+            // what went off ([`hit_world`]) is already over this step, and
+            // the next starts without them.
+            let (wears, later) = strike_blasts(&world.index.template_db, &ids, at);
+            for blast in wears {
+                self.destruction
+                    .blast(world, &mut scene.props, scene.install.as_ref(), blast);
+            }
+            for (after, blast) in later {
+                self.combat.set_off_after(at, after, blast);
             }
             world.destroyed.extend(
                 scene
@@ -5949,6 +5969,7 @@ impl Game {
             .filter_map(|(id, _, _)| Some((id, self.winches.length(id)?)))
             .collect();
         self.scene.flights.winch_lengths = lengths;
+        self.pickups_hook_on();
         let bodies: Vec<m2_engine::VehicleId> = self
             .scene
             .flights
@@ -6017,6 +6038,41 @@ impl Game {
             self.scene.flights.set_cable_places(&world.physics);
         }
     }
+
+    /// The helicopters sent to pick something up (the scripts' `Pickup`
+    /// goal): where each one's hook hangs is told to its pilot, and what
+    /// it came for is hooked once its magnet would take it (0x82197710).
+    /// Standing, it was fixed in the world; hooked, it is a loose body.
+    fn pickups_hook_on(&mut self) {
+        let Some(world) = self.scene.world.as_mut() else {
+            return;
+        };
+        let flights = &mut self.scene.flights;
+        flights.hooks = (flights.winch_bodies().into_iter())
+            .filter_map(|(id, _, _)| Some((id, self.winches.hook(&world.physics, id)?)))
+            .collect();
+        for r in flights.reaching() {
+            let top = r.place.transform_point3(r.hook);
+            if !self.winches.magnet_takes(&world.physics, r.body, top) {
+                continue;
+            }
+            let id = world.physics.add_prop_body(&r.piece, r.place, false);
+            if self
+                .winches
+                .attach_body(&mut world.physics, r.body, id, r.hook)
+            {
+                self.scene.props.hide(&mut world.physics, [r.guid]);
+                flights.took(r.body, r.guid, id);
+                eprintln!(
+                    "pickup: the magnet takes {:#x} at {top:.1}, {:.0} kg",
+                    r.guid, r.piece.mass
+                );
+            } else {
+                world.physics.remove_debris(id);
+            }
+        }
+    }
+
     pub fn winch_cargo(&mut self) -> Vec<crate::winches::Cargo> {
         let (Some(source), Some(world)) = (self.scene.source.as_mut(), self.scene.world.as_ref())
         else {
@@ -7146,6 +7202,29 @@ fn own_column_line(
             b.radius
         )
     })
+}
+
+/// What ordnance leaving the explosions `ids` at `at` does to what
+/// stands there: each one's blast, pushing with the strongest of them, and
+/// what their timers set off after (seconds, and the blast: the satellite
+/// bomb's and the cruise missile's final strike, 2 s on).
+fn strike_blasts(
+    db: &Templates,
+    ids: &[u32],
+    at: Vec3,
+) -> (Vec<Blast>, Vec<(f32, m2_engine::weapons::Blast)>) {
+    let wears = ids
+        .iter()
+        .filter_map(|id| Some(of_explosion(*db.explosions.get(id)?, at)))
+        .collect();
+    let later = ids
+        .iter()
+        .filter_map(|id| {
+            let timer = db.ordnance.timers.get(id)?;
+            Some((timer.seconds, crate::mines::blast_of(db, timer.spawns?)?))
+        })
+        .collect();
+    (crate::destruct::together(wears), later)
 }
 
 /// The air strike bomb's blasts going off at `at`: its explosion and its
@@ -10216,6 +10295,83 @@ mod tests {
         assert!(went_off_blasts(&db, at, Some(combat::Blasted::Named(combat::fx::BOMB))).is_none());
     }
 
+    // The satellite bomb: its explosion (150 to a `Building` row, which
+    // takes 1.5 of `ExplosionLarge`) and, 2 s on, its final strike (750 at
+    // the heart), so a tower of 4000 health falls to the fifth.
+    #[test]
+    fn a_strikes_bomb_wears_what_it_hits_and_strikes_again() {
+        let mut db = Templates::default();
+        let large = m2_assets::name_hash("ExplosionLarge");
+        let e = |radius, damage, least, kind| Explosion {
+            radius,
+            damage,
+            least,
+            force: 300.0,
+            kind,
+        };
+        let (bomb, frag, last) = (1, 2, 3);
+        db.explosions.insert(bomb, e(20.0, 100.0, 100.0, large));
+        db.explosions.insert(
+            frag,
+            e(50.0, 300.0, 40.0, m2_assets::name_hash("BulletLarge")),
+        );
+        db.explosions.insert(last, e(2.0, 500.0, 150.0, large));
+        db.ordnance.timers.insert(
+            bomb,
+            m2_engine::ordnance::TimerInfo {
+                seconds: 2.0,
+                spawns: Some(last),
+                removes: false,
+            },
+        );
+        let at = Vec3::new(-1033.3, 109.2, 977.0);
+        let (wears, later) = strike_blasts(&db, &[bomb, frag], at);
+        assert_eq!(wears.len(), 2);
+        assert!(wears.iter().all(|b| b.at == at));
+        let [(after, strike)] = later[..] else {
+            panic!("{} later", later.len())
+        };
+        assert_eq!((after, strike.template), (2.0, last));
+        let building = |kind| if kind == large { 1.5 } else { 0.0 };
+        let hit: f32 = wears
+            .iter()
+            .map(|b| b.at_distance(0.0) * building(b.kind))
+            .sum::<f32>()
+            + strike.damage_at(0.0) * building(strike.key.unwrap());
+        assert_eq!(hit, 900.0);
+        assert_eq!((4000.0 / hit).ceil(), 5.0);
+    }
+
+    // ChiCon001's apartment block (2000 health, a 64 m long box): a bunker
+    // buster that hit its end, 32 m from its place, set off its second
+    // stage there (10 of the `Building` row's `BunkerBuster`). It falls to
+    // that, and not to the aftershock's final strike alone (750).
+    #[test]
+    fn a_bunker_buster_on_a_buildings_end_brings_it_down() {
+        let place = Vec3::new(-2780.9, -0.65, 301.0);
+        let turned = Quat::from_xyzw(0.0, 0.250_683_43, 0.0, 0.968_069_14);
+        let (lo, hi) = (Vec3::new(-32.0, 0.0, -11.0), Vec3::new(32.0, 52.0, 15.0));
+        let hit = |at: Vec3, radius, damage, least, cell: f32| {
+            let e = Explosion {
+                radius,
+                damage,
+                least,
+                force: 300.0,
+                kind: 0,
+            };
+            let d = m2_engine::durability::blast_distance(at, place, turned, lo, hi);
+            of_explosion(e, at).at_distance(d) * cell
+        };
+        let end = Vec3::new(-2751.9, 0.4, 287.6);
+        assert!(end.distance(place) > 31.0);
+        let stages = hit(end, 8.0, 100.0, 0.0, 1.5) + hit(end, 8.0, 4095.0, 0.0, 10.0);
+        assert!((stages - 41_100.0).abs() < 1.0, "{stages}");
+        assert_eq!(hit(place, 2.0, 500.0, 150.0, 1.5), 750.0);
+        // Past the end by more than its reach, it does nothing.
+        let past = place + turned * Vec3::new(40.5, 1.0, 0.0);
+        assert_eq!(hit(past, 8.0, 4095.0, 0.0, 10.0), 0.0);
+    }
+
     #[test]
     fn an_rpg_blasts_with_its_explosion_frag_and_rocket_from_the_data() {
         let key = m2_assets::name_hash;
@@ -10811,11 +10967,9 @@ fn query_people(
             let v = vehicles.get(r.vehicle).filter(|_| r.prop.is_none())?;
             let seats = v.spec.seating.as_ref()?;
             let seat = &seats.seats[seats.seat(r.seat)?];
-            // The seated phantom's capsule (from a Xenia runtime
-            // read), in their seat clip's frame.
             seat.flags
                 .rider_vulnerable
-                .then(|| m2_engine::gunner_aim::PersonBody::seated(r.frame))
+                .then(|| m2_engine::gunner_aim::PersonBody::seated(r.frame, r.body))
         }))
         .collect()
 }
