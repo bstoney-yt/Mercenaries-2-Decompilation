@@ -2482,6 +2482,9 @@ pub struct Combat {
     /// The scripts keep her from dying (`Player.SetHealthClamp`): her
     /// health stops at [`CLAMP_FLOOR`] for their survival system.
     pub health_clamp: bool,
+    /// Put out of a sunk vehicle with no health left ([`Self::sank_out`]):
+    /// she dies at the next step.
+    sank_dead: bool,
     /// Her survival mode (`Player.SetSurvivalMode`, the player's +0x170 in
     /// the 360 code, 0x8243AED8): on when the clamp catches a hit that
     /// would have taken her under its floor, or when the scripts turn it
@@ -3169,6 +3172,7 @@ impl Default for Combat {
             run_overs: (0, 0.0),
             bumps_her: Vec::new(),
             health_clamp: false,
+            sank_dead: false,
             survival: false,
             survival_beat: true,
             coop: false,
@@ -4669,6 +4673,9 @@ impl Combat {
         self.collapse_step(f);
         self.knocked_step(f, dt);
         self.burn(f, dt);
+        if std::mem::take(&mut self.sank_dead) {
+            self.hurt_player_as(f, SANK_OUT, None, false);
+        }
         // Up again (revived, respawned, or put on her feet by a script):
         // her limp body goes. The state table's `Resurrect` leads from
         // `Die` and `Dead` straight to `Upright` `Idle`.
@@ -8078,9 +8085,9 @@ impl Combat {
     /// runs 100.1-100.5; what posts it in the 360 code is not traced),
     /// stopped by the scripts' health clamp as any hit is (Xenia, Jennifer
     /// at 100 of 100: 100 -> 3.00 in one sample, then she swam: the
-    /// clamp's floor, [`CLAMP_FLOOR`], 0x822889F8). With no clamp set,
-    /// never below 1 here (invented: she swam away in every run). The
-    /// vehicle itself is not wrecked: it stays whole at the bottom.
+    /// clamp's floor, [`CLAMP_FLOOR`], 0x822889F8). With no clamp set it
+    /// has no floor, as any hit's there, and she dies of it (on the next
+    /// step, [`Self::sank_dead`]). The vehicle itself is not wrecked: it stays whole at the bottom.
     ///
     /// A hit like any other: her quiet time, after which her health comes
     /// back ([`REGEN_AFTER`]), starts again from it. Before, it didn't:
@@ -8095,9 +8102,10 @@ impl Combat {
         let floor = if self.health_clamp {
             self.clamp_floor()
         } else {
-            1.0
+            0.0
         };
         self.hp = (self.hp - SANK_OUT).max(floor.min(self.hp));
+        self.sank_dead = self.hp < crate::death::DEATH_BELOW;
     }
 
     fn wreck(&mut self, physics: &mut Physics, v: &mut ParkedVehicle, i: usize) {
@@ -11727,7 +11735,8 @@ mod tests {
     }
 
     // Put out of a car sunk under her (Xenia: 120 -> 19.6): 100 of her
-    // health, never below 1, heard as a hurt with no direction.
+    // health, heard as a hurt with no direction; with no clamp on, no
+    // floor (0x822889F8).
     #[test]
     fn sinking_puts_her_out_100_down() {
         let mut c = Combat {
@@ -11738,8 +11747,10 @@ mod tests {
         assert_eq!(c.hp, 20.0);
         assert_eq!(c.take_hurts(), vec![(SANK_OUT, None)]);
         c.hp = 30.0;
+        assert!(!c.sank_dead);
         c.sank_out();
-        assert_eq!(c.hp, 1.0);
+        assert_eq!(c.hp, 0.0);
+        assert!(c.sank_dead);
         // The scripts' clamp on (as they set it): Jennifer, 100 of 100,
         // stops at its floor, 3, as Xenia's run did.
         let mut c = Combat {
