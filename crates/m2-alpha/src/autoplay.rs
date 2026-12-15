@@ -3172,7 +3172,12 @@ impl Autoplay {
         // while she is outside it): in by the nearest HQ door, as a player
         // goes back for a contract that failed (story run: 2,575 s stood
         // idle after OilCon020 failed, three doors offered).
-        if !places.iter().any(|m| for_a_contract(m))
+        // (Not in the first seconds, when one may be about to come on: the
+        // 12-15 nightly's AllCon053, started by the Allied HQ's door, pressed
+        // it at 4.4 s, was on her contract at 4.6 s, and began it in the
+        // interior, 6.5 km from its outpost.)
+        if self.clock > HQ_DOOR_FROM
+            && !places.iter().any(|m| for_a_contract(m))
             && let Some((target, at, reach)) = hq_door(
                 &self.on_offer,
                 self.starter.is_some(),
@@ -7782,6 +7787,12 @@ fn off_the_box(at: Vec3, lo: Vec3, hi: Vec3, here: Vec3) -> Vec3 {
     at + out * (reach + STEP_OFF)
 }
 
+/// Seconds from the start before she goes in by an HQ door for a contract:
+/// one begun at the start (`--skip-to`, a save) comes on about 5 s in.
+/// Invented.
+const HQ_DOOR_FROM: f32 = 10.0;
+
+/// The HQ door she goes in by for a contract on offer, if she is to.
 fn hq_door(
     on_offer: &[String],
     starter: bool,
