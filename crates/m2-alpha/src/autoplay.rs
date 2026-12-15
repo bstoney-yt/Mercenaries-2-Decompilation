@@ -248,6 +248,12 @@ const FLY_GAIN: f32 = 0.5;
 const FLY_STICK: f32 = 5.0;
 const FLY_BAND: f32 = 2.0;
 const FLY_CEILING: f32 = 150.0;
+/// And how far ahead she looks for what stands in her way, as seconds at
+/// the speed she has and at least so many metres; and, in a race, the
+/// least she eases off to before a checkpoint she can fly straight at
+/// (m/s), since she only has to pass through it.
+const FLY_LOOK: (f32, f32) = (2.0, 20.0);
+const FLY_THROUGH: f32 = 15.0;
 /// Seated in a helicopter this long with no race to fly, she gets out
 /// (seconds): the scripts post a race's objective a tick or so after
 /// seating her (AllCon008 on the 12-14 nightly).
@@ -3667,22 +3673,30 @@ impl Autoplay {
             .map_or(FLY_CEILING * 2.0, |(t, _)| t);
         let gap = (at - pos).with_y(0.0);
         let dist = gap.length();
-        let want_y = if dist < FLY_DESCEND {
-            at.y + FLY_OVER
-        } else {
-            (pos.y - over + FLY_CLEAR).max(at.y + FLY_OVER)
+        // What stands between: straight on at her own height, and on the
+        // line down to the place, each across her hull's width (AllCon008
+        // on the 12-15 nightly: down early to a checkpoint behind a city
+        // block, and 14 s against its wall, four tries out of four).
+        let way = gap.normalize_or_zero();
+        let (lo, hi) = game.scene.vehicles[i].spec.hull;
+        let half = (hi.x - lo.x).abs().max((hi.z - lo.z).abs()) * 0.5;
+        let side = Vec3::new(-way.z, 0.0, way.x) * half;
+        let meets = |to: Vec3| {
+            let line = to - pos;
+            [Vec3::ZERO, side, -side].into_iter().any(|off| {
+                physics
+                    .cast_ray_past(pos + off, line.normalize_or_zero(), line.length(), id)
+                    .is_some()
+            })
         };
-        let climb = if over > FLY_CEILING || pos.y > want_y + FLY_BAND {
-            -1
-        } else if pos.y < want_y - FLY_BAND {
-            1
-        } else {
-            0
-        };
+        let look = (vel.with_y(0.0).length() * FLY_LOOK.0).max(FLY_LOOK.1);
+        let ahead_blocked = dist > arrive && meets(pos + way * look.min(dist));
+        let clear = !meets(at.with_y(at.y + FLY_OVER));
+        let climb = fly_climb(pos.y, over, at.y, dist, clear, ahead_blocked);
         let want_v = if dist < arrive {
             Vec3::ZERO
         } else {
-            gap.normalize_or_zero() * (dist * FLY_GAIN).min(FLY_SPEED)
+            way * fly_speed(dist, clear && self.racing())
         };
         let push = ((want_v - vel.with_y(0.0)) / FLY_STICK).clamp_length_max(1.0);
         let ahead = Vec3::new(p.yaw.sin(), 0.0, p.yaw.cos());
@@ -7382,6 +7396,39 @@ fn ground_drop(physics: &m2_engine::physics::Physics, m: Mat4, ahead: f32) -> f3
     }
 }
 
+/// Flying at height `y`, `over` metres over what is under her, to a place
+/// at height `to` that is `dist` metres off (flat): up (1), down (-1) or
+/// level (0). `clear`: nothing stands on the line to it; `blocked`:
+/// something stands straight ahead.
+fn fly_climb(y: f32, over: f32, to: f32, dist: f32, clear: bool, blocked: bool) -> i32 {
+    if over > FLY_CEILING {
+        return -1;
+    }
+    if blocked {
+        return 1;
+    }
+    let want = if dist < FLY_DESCEND && clear {
+        to + FLY_OVER
+    } else {
+        (y - over + FLY_CLEAR).max(to + FLY_OVER)
+    };
+    if y > want + FLY_BAND {
+        -1
+    } else if y < want - FLY_BAND {
+        1
+    } else {
+        0
+    }
+}
+
+/// How fast she flies at a place `dist` metres off (m/s): easing off as
+/// she nears it, but `through` a checkpoint no slower than
+/// [`FLY_THROUGH`].
+fn fly_speed(dist: f32, through: bool) -> f32 {
+    let least = if through { FLY_THROUGH } else { 0.0 };
+    (dist * FLY_GAIN).clamp(least, FLY_SPEED)
+}
+
 /// Whether she comes off the throttle for a crest: the ground drops more
 /// than [`CREST_DROP`] ahead and she is faster than [`CREST_SPEED`].
 fn crest_ahead(drop: f32, speed: f32) -> bool {
@@ -9209,6 +9256,30 @@ mod tests {
 
     /// MecCon001: off the throttle over a drop at 25.5 m/s, not at a walk
     /// or on the level.
+    #[test]
+    fn she_flies_over_what_stands_in_the_way_and_down_once_past_it() {
+        // Level at the height she keeps, far from the place.
+        assert_eq!(fly_climb(0.0, FLY_CLEAR, -30.0, 200.0, true, false), 0);
+        // A block ahead: up, however near the place below is.
+        assert_eq!(fly_climb(10.0, 40.0, 5.0, 30.0, false, true), 1);
+        // Over its roof, the place behind it still hidden: not down yet.
+        assert_eq!(fly_climb(40.0, FLY_CLEAR, 5.0, 30.0, false, false), 0);
+        // Past it, the way down open: down.
+        assert_eq!(fly_climb(40.0, 60.0, 5.0, 12.0, true, false), -1);
+        // The climb guard comes first, block or no block.
+        assert_eq!(
+            fly_climb(500.0, FLY_CEILING + 1.0, 5.0, 30.0, false, true),
+            -1
+        );
+    }
+
+    #[test]
+    fn she_flies_through_a_checkpoint_and_stops_at_a_place() {
+        assert_eq!(fly_speed(500.0, true), FLY_SPEED);
+        assert_eq!(fly_speed(4.0, true), FLY_THROUGH);
+        assert_eq!(fly_speed(4.0, false), 4.0 * FLY_GAIN);
+    }
+
     #[test]
     fn she_slows_for_a_crest() {
         assert!(crest_ahead(3.0, 25.5));
