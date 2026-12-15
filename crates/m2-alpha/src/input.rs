@@ -792,6 +792,20 @@ mod tests {
     }
 
     #[test]
+    fn the_console_codes_keys_are_the_arrows_and_the_bumpers_own() {
+        use m2_game::console_cheats::Button;
+        let b = Bindings::default();
+        let key = |k| crate::cheats::console_key(&b, k);
+        assert_eq!(key(KeyCode::ArrowUp), Some(Button::Up));
+        assert_eq!(key(KeyCode::ArrowDown), Some(Button::Down));
+        assert_eq!(key(KeyCode::ArrowLeft), Some(Button::Left));
+        assert_eq!(key(KeyCode::ArrowRight), Some(Button::Right));
+        assert_eq!(key(KeyCode::KeyG), Some(Button::LeftBumper));
+        assert_eq!(key(KeyCode::Tab), Some(Button::RightBumper));
+        assert_eq!(key(KeyCode::KeyE), None);
+    }
+
+    #[test]
     fn f7_opens_the_cheat_menu_and_nothing_else() {
         let b = Bindings::default();
         let on: Vec<Action> = b.actions_for(KeyCode::F7).collect();

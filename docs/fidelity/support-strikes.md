@@ -52,6 +52,11 @@ in `MrxSupportData` and `MrxSupportManager`, which the port already runs.
   instead. Answers the designator's guid.
 - **Remove** (`Designator_Remove` 0x82290D18): drops the held usable when
   it is flagged as a designator.
+  Its callers: the laser as it goes off after its lock (0x823911F0), her
+  getting into a seat (0x822819D0), the scripts
+  (`Airstrike.RemoveDesignator`) and the co-op partner's kit being
+  matched (0x824A1130). A hit is none of them: only the satellite's view
+  is called off by one (its map mode, 0x82441DD8, damage over 0.5).
 - **Refill** (`Designator_Refill` 0x82285AF8): refills the designator and
   every object linked to it (link table 0x83656008).
 - **Whose call** (`Airstrike.FindDesignatorOwner` 0x82315C60): the owner

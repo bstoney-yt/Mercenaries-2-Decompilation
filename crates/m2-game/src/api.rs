@@ -1660,6 +1660,9 @@ pub struct ScriptWorld {
     fresh: Vec<u32>,
     /// Objects waiting to wake ([`m2_engine::hibernation::WakeQueue`]).
     pub wake_queue: m2_engine::hibernation::WakeQueue,
+    /// The `Distance`s the scripts gave (`Object.SetHibernationDistance`),
+    /// by object, for the game's people.
+    pub set_distances: HashMap<u32, u16>,
     /// Objects whose components are not ready to wake, as the game sets
     /// them each frame: their models still being read
     /// ([`Self::update_hibernation`]).
@@ -2450,15 +2453,35 @@ impl ScriptWorld {
         guid
     }
 
-    /// The point `distance` in front of an object (the player when `None`)
-    /// and `up` above it; the player is where the camera looks from.
-    fn ahead(&self, guid: Option<u32>, distance: f32, up: f32) -> Option<[f32; 3]> {
-        let o = self.objects.get(&guid.or(self.player)?)?;
-        let (s, c) = o.yaw.sin_cos();
+    /// The way the player's camera looks across the ground, radians about
+    /// y (0 is +z). From the 360 code: `Camera.GetYaw` (0x82316ad8),
+    /// `Pg.FindPointFromCamera` (0x823374c0) and `Pg.SpawnFromCamera`
+    /// (0x82336e58) read the player's view (its matrix at +0x38), not how
+    /// she stands. Before the game has fed a camera, her own yaw.
+    fn camera_yaw(&self) -> Option<f32> {
+        match self.camera {
+            // Straight up or down, the 360 takes +x (0x823374c0).
+            Some(c) if c.forward[0] == 0.0 && c.forward[2] == 0.0 => {
+                Some(std::f32::consts::FRAC_PI_2)
+            }
+            Some(c) => Some(c.forward[0].atan2(c.forward[2])),
+            None => self.objects.get(&self.player?).map(|o| o.yaw),
+        }
+    }
+
+    /// The point `distance` ahead of the player's camera across the
+    /// ground, turned by `turn` radians, and `up` over her feet: from the
+    /// camera's own place ([`Self::camera_yaw`]'s 360 code). INVENTED: the
+    /// height is over hers, where the 360 takes the terrain's or the
+    /// water's at that point, whichever is higher (0x82194e20, 0x821d15a0).
+    fn ahead_of_camera(&self, distance: f32, up: f32, turn: f32) -> Option<[f32; 3]> {
+        let her = self.objects.get(&self.player?)?;
+        let eye = self.camera.map_or(*her.position, |c| c.eye);
+        let (s, c) = (self.camera_yaw()? + turn).sin_cos();
         Some([
-            o.position[0] + s * distance,
-            o.position[1] + up,
-            o.position[2] + c * distance,
+            eye[0] + s * distance,
+            her.position[1] + up,
+            eye[2] + c * distance,
         ])
     }
 
@@ -4374,14 +4397,10 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
                 None => return values([Value::Nil]),
             },
         };
-        let by = a.get(4).and_then(|v| id(Some(v)));
-        let Some(at) = w.ahead(by, num(a.get(1)).unwrap_or(10.0), 0.0) else {
+        let Some(at) = w.ahead_of_camera(num(a.get(1)).unwrap_or(10.0), 0.0, 0.0) else {
             return values([Value::Nil]);
         };
-        let yaw = w
-            .objects
-            .get(&by.or(w.player).unwrap_or(0))
-            .map_or(0.0, |o| o.yaw);
+        let yaw = w.camera_yaw().unwrap_or(0.0);
         values([crate::events::guid_value(w.spawn(what, at, yaw))])
     })?;
     // Pg.FindPointFromCamera(distance, height, radius, player, degrees):
@@ -4391,21 +4410,14 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
     // 0x820baee8); the camera is the player's (the local one when left
     // out); the angle is degrees (x 0.01745, 0x820f8c74); the ground is
     // found by a ray (0x821d15a0) and, for a radius over 0, the point is
-    // moved to somewhere near within it (0x82336528). Here the camera is
-    // where she stands, facing her way. INVENTED: the ground is taken at
-    // her height, and the radius isn't used.
+    // moved to somewhere near within it (0x82336528). INVENTED: the ground
+    // is taken at her height, and the radius isn't used.
     add(&pg, "FindPointFromCamera", |w, _, a| {
-        let turn = num(a.get(4)).unwrap_or(0.0).to_radians();
-        let her = w.player.and_then(|p| w.objects.get(&p));
-        let at = her.map(|o| {
-            let (s, c) = (o.yaw + turn).sin_cos();
-            let distance = num(a.first()).unwrap_or(10.0);
-            [
-                o.position[0] + s * distance,
-                o.position[1] + num(a.get(1)).unwrap_or(1.0),
-                o.position[2] + c * distance,
-            ]
-        });
+        let at = w.ahead_of_camera(
+            num(a.first()).unwrap_or(10.0),
+            num(a.get(1)).unwrap_or(1.0),
+            num(a.get(4)).unwrap_or(0.0).to_radians(),
+        );
         values(match at {
             Some(p) => p.map(|c| Value::Number(f64::from(c))).to_vec(),
             None => vec![Value::Nil],
@@ -4567,7 +4579,9 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
         let set = match (id(a.first()), num(a.get(1))) {
             (Some(g), Some(d)) => match w.objects.get_mut(&g) {
                 Some(o) => {
-                    *o.hibernation_distance = Some(hibernation_metres(d));
+                    let metres = hibernation_metres(d);
+                    *o.hibernation_distance = Some(metres);
+                    w.set_distances.insert(g, metres);
                     true
                 }
                 None => false,
@@ -5345,8 +5359,7 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
         values([Value::Boolean(w.position_out_of_bounds(x, z))])
     })?;
     // A character's camera: the game's one camera looks over the player,
-    // so it is named by her guid, and its yaw is hers (`Camera.GetYaw`:
-    // the carpet bomb's heading).
+    // so it is named by her guid.
     add(&player, "GetCamera", |w, _, a| {
         let who = id(a.first()).or(w.player);
         values([guid_value(who)])
@@ -5354,16 +5367,14 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
     crate::ported_init::install(&lib, &add)?;
     crate::player_target::install(&lib, &add)?;
     let camera = lib("Camera")?;
-    // The camera looks the way she faces; a camera whose holder this
-    // world doesn't place (the HUD's own world) faces north. Always a
+    // Her view's yaw (the carpet bomb's heading,
+    // [`ScriptWorld::camera_yaw`]); in a world that has neither a camera
+    // nor her (the HUD's own) it faces north. Always a
     // number: the PDA's map turns by it (`math.rad`), and nil broke its
     // Open half-way, leaving the PDA marked open and the support menu shut.
     crate::script_camera::install(&lib, &add)?;
-    add(&camera, "GetYaw", |w, _, a| {
-        let yaw = id(a.first())
-            .or(w.player)
-            .and_then(|g| w.objects.get(&g))
-            .map_or(0.0, |o| o.yaw);
+    add(&camera, "GetYaw", |w, _, _| {
+        let yaw = w.camera_yaw().unwrap_or(0.0);
         values([Value::Number(f64::from(yaw.to_degrees()))])
     })?;
     // Camera.SetShot(camera, shot, base, target, ...): a named shot of the
@@ -11685,6 +11696,42 @@ mod tests {
             point("return Pg.FindPointFromCamera(20, 0, -1, nil, 90)"),
             ahead(20.0, 0.0, std::f32::consts::FRAC_PI_2)
         ));
+    }
+
+    #[test]
+    fn points_from_the_camera_follow_where_it_looks_not_how_she_stands() {
+        let (host, world) = setup();
+        let her = {
+            let mut w = world.borrow_mut();
+            w.objects.get_mut(&1).unwrap().yaw = 0.0;
+            // Behind her shoulder, looking along -x and down.
+            let her = *w.objects[&1].position;
+            w.camera = Some(Camera {
+                eye: [her[0] + 4.0, her[1] + 2.0, her[2] + 1.0],
+                forward: [-0.8, -0.6, 0.0],
+                fov_y: 1.0,
+                aspect: 16.0 / 9.0,
+                range: VISIBLE_RANGE,
+            });
+            her
+        };
+        // The laser guided bomb's jet (`MrxLaserGuidedBomb`): from 300 m
+        // behind the view, so it flies in over her.
+        let (x, y, z): (f32, f32, f32) = host
+            .lua()
+            .load("return Pg.FindPointFromCamera(-300, 100, -1, Player.GetLocalPlayer())")
+            .eval()
+            .unwrap();
+        let want = [her[0] + 304.0, her[1] + 100.0, her[2] + 1.0];
+        for (got, want) in [x, y, z].into_iter().zip(want) {
+            assert!((got - want).abs() < 1e-2, "{x} {y} {z}");
+        }
+        let yaw: f32 = host
+            .lua()
+            .load("return Camera.GetYaw(Player.GetCamera())")
+            .eval()
+            .unwrap();
+        assert!((yaw + 90.0).abs() < 1e-3, "{yaw}");
     }
 
     #[test]

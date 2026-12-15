@@ -452,6 +452,10 @@ m2-alpha [options]
                          strike, money, god mode, infinite ammo, a
                          teleport) and log what came of it (cheat-check
                          lines)
+  --console-cheat-check  with --mission --autoplay: once she is ashore, type
+                         the console cheat codes' unlock and every code,
+                         and log what came of it (console-cheat-check:
+                         PASS or FAIL)
   --seated               with --screenshot --drive: load the seats' clips
                          first and show her sitting in the vehicle
                          (also <stem>-seated.ppm before it moves)
