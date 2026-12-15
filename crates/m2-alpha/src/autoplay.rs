@@ -313,6 +313,11 @@ const SPOT_RISE: f32 = 2.5;
 const LANDING_RINGS: [f32; 6] = [6.0, 12.0, 24.0, 48.0, 96.0, 192.0];
 /// Ground this far (metres) over the water is out of it. Invented.
 const LANDING_DRY: f32 = 0.3;
+/// A way out of the water she chose is dropped once it is this far off
+/// (metres, past the farthest ring): it was for another swim (PmcCon004:
+/// fallen into a river, she made for the bank by the contract's start,
+/// 1.9 km back, and to and fro for 600 s).
+const LANDING_KEPT: f32 = 220.0;
 /// How far (metres) short of a way out, towards her, the water must be
 /// shallow enough to stand in. Invented.
 const LANDING_WADE: f32 = 2.0;
@@ -5086,6 +5091,7 @@ impl Autoplay {
         dt: f32,
     ) -> Option<Intent> {
         if swimming {
+            self.landing = landing_kept(self.landing, here);
             // One she swims at and can't climb out at: another.
             if let Some(l) = self.landing
                 && self.since_moved() > SPOT_GIVE_UP
@@ -6848,6 +6854,12 @@ fn strike_step(driving: bool, swimming: bool) -> StrikeStep {
     }
 }
 
+/// The way out of the water she chose, unless it is too far from `here` to
+/// be this swim's ([`LANDING_KEPT`]).
+fn landing_kept(landing: Option<Vec3>, here: Vec3) -> Option<Vec3> {
+    landing.filter(|l| l.distance(here) < LANDING_KEPT)
+}
+
 /// Where she can climb out of the water nearest `at`: ground on
 /// [`LANDING_RINGS`] round her, flat enough, no deeper than she can stand
 /// in and no more than [`SPOT_RISE`] over the water (round 27's AllCon002:
@@ -8254,6 +8266,16 @@ mod tests {
         assert!(!passes_again(Some(stuck), stuck + Vec3::new(0.3, 0.0, 0.2)));
         assert!(!passes_again(Some(stuck), stuck + Vec3::new(0.0, 4.0, 0.0)));
         assert!(passes_again(Some(stuck), stuck + Vec3::new(6.0, 0.0, 0.0)));
+    }
+
+    /// PmcCon004 run 2: the bank by the contract's start, 1.9 km back.
+    #[test]
+    fn a_way_out_of_another_water_is_not_swum_for() {
+        let start = Vec3::new(-794.1, -33.8, 1133.3);
+        let river = Vec3::new(-2471.0, -36.0, 317.0);
+        assert_eq!(landing_kept(Some(start), river), None);
+        let bank = river + Vec3::X * LANDING_RINGS[5];
+        assert_eq!(landing_kept(Some(bank), river), Some(bank));
     }
 
     // b3h: no road within reach gives a way of no points; it is not found
