@@ -274,6 +274,11 @@ const LASER_AGAIN: f32 = 20.0;
 /// After her laser marks a spot she waits this long for its bomb before she
 /// calls again, seconds (invented).
 const LASER_FLIGHT: f32 = 60.0;
+/// Her laser still on this long after its bomb was called, with what she
+/// lases still standing: the bomb has come and not felled it (ChiCon001
+/// on the 12-15 nightly: down 5 s after the lock, 30 m short, and the
+/// laser held on for 245 s more). Invented.
+const LASER_HELD: f32 = 20.0;
 /// How long she makes for one such spot before trying another (seconds).
 const LASER_WALK: f32 = 40.0;
 /// The laser counts as on its target within this of it (metres), and
@@ -5341,6 +5346,23 @@ impl Autoplay {
             }
             Phase::Timing { .. } => intent.trigger.fire = support.wheel_ready() && self.tap(),
             Phase::Confirmed { .. } => {}
+            // Held on past its bomb: let go (the designator is put away),
+            // to call it again from another spot.
+            Phase::Designating {
+                aim: Aim::Laser,
+                held,
+                ..
+            } if held > LASER_HELD => {
+                eprintln!(
+                    "autoplay {:.1} s: the laser's bomb has not felled {} in {held:.0} s: letting go, to try from elsewhere",
+                    self.clock, self.what
+                );
+                // [`LASER_FLIGHT`] from the lock, as below.
+                self.laser_called = Some(self.clock + LASER_FLIGHT - LASER_AGAIN - held);
+                self.laser_failed = 0;
+                self.laser_spot = None;
+                self.tried.push(here);
+            }
             // The laser held on the target.
             Phase::Designating {
                 aim: Aim::Laser, ..
