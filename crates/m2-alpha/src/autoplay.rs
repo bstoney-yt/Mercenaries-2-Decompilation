@@ -5970,7 +5970,9 @@ impl Autoplay {
         // (#814's 11-27 check: the mine's boulders, objects 42914 and
         // 42915, seen 23 m off at 15 m/s and run into all the same; she
         // stalled wedged on them, 2 of 4 wheels down, and lost the race).
+        // (Not the shore: her way keeps to the water by itself.)
         if let Some(o) = rock
+            && !o.ground
             && let Some((lo, hi)) = keep_off_box(&o, Vec2::new(at.x, at.z))
             && !avoided(&self.avoid, lo, hi)
         {
@@ -7306,8 +7308,8 @@ fn race_look(speed: f32) -> f32 {
     (speed.max(0.0) * RACE_LOOK).max(RACE_LOOK_LEAST)
 }
 
-/// Where something solid other than the ground (a boulder, a wall, a
-/// house, a parked vehicle) stands on the straight line from vehicle `v`
+/// Where something solid (a boulder, a wall, a house, a parked vehicle;
+/// the ground only for a boat) stands on the straight line from vehicle `v`
 /// toward `at` within `look` metres (never past `at`), if anything does.
 fn solid_ahead(
     world: &Option<m2_engine::World>,
@@ -7336,7 +7338,14 @@ fn solid_ahead(
     // under her line at 24 m/s).
     w.physics
         .sweep_obstacle(from, from + (at - pos) * (reach / d), half, Some(id))
-        .filter(|o| !o.ground)
+        .filter(|o| in_race_way(o.ground, v.spec.is_boat()))
+}
+
+/// Whether what stands ahead in a race is in her way: the ground only in a
+/// boat (the 12-15 nightly: GurCon003's Piranha ran up the shore at 37 m/s
+/// between two gates, and lost its race there).
+fn in_race_way(ground: bool, boat: bool) -> bool {
+    boat || !ground
 }
 
 /// The ground box ([`AVOID_ROOM`] round it) of what a sweep met, to be
@@ -9674,6 +9683,13 @@ mod tests {
         assert!(!worth_going_round(true, 829.0, 133.0));
         // One that ends short of the checkpoint.
         assert!(!worth_going_round(false, 18.0, 67.0));
+    }
+
+    #[test]
+    fn the_shore_is_in_a_racing_boats_way_only() {
+        assert!(in_race_way(true, true));
+        assert!(!in_race_way(true, false));
+        assert!(in_race_way(false, false));
     }
 
     #[test]
