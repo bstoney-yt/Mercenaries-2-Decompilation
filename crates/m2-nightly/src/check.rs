@@ -600,6 +600,315 @@ pub fn run_check(env: &Env, spec: &Spec) -> Outcome {
     }
 }
 
+// ---- several scenes in one launch ---------------------------------------------------
+
+/// How long a scene that has its verdict may keep the game before the
+/// launch is stopped (the scenes after it then get a launch of their own).
+const SCENE_GRACE: Duration = Duration::from_secs(20);
+/// How long the game may take between two scenes (putting her down at the
+/// next place and loading what is about it).
+const BETWEEN_SCENES: Duration = Duration::from_secs(600);
+
+/// Whether a check may be one scene of a shared launch (m2-alpha's
+/// `--scenes`: several scenes one after another in one loaded world): it
+/// draws, stops at its pass line, and is a spawned scene, not the mission
+/// scripts'. m2-alpha has the last word: a scene it can't share a world
+/// for it names in a `scene: skipped` line, and that one is run alone.
+pub fn sharable(spec: &Spec) -> bool {
+    !spec.headless
+        && spec.stop_on_pass
+        && !spec.is_contract()
+        && !spec
+            .args
+            .iter()
+            .any(|a| a.eq_ignore_ascii_case("--mission") || a.contains('"'))
+}
+
+/// A scene's line in the `--scenes` file: its name, then its arguments
+/// (quoted where they hold a space), `<out>` standing for its folder.
+pub fn scene_line(spec: &Spec, dir: &Path) -> String {
+    let d = dir.display().to_string();
+    let mut line = spec.name.clone();
+    for a in &spec.args {
+        let a = a.replace("<out>", &d);
+        line.push(' ');
+        if a.is_empty() || a.chars().any(char::is_whitespace) {
+            line.push_str(&format!("\"{a}\""));
+        } else {
+            line.push_str(&a);
+        }
+    }
+    line
+}
+
+/// What a shared launch made of one of its scenes.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Shared {
+    /// It ran. `first`: it was the launch's first scene, in a world no
+    /// other scene had touched.
+    Ran { outcome: Outcome, first: bool },
+    /// m2-alpha left it for a launch of its own.
+    Skipped,
+    /// The launch ended before it began.
+    NotBegun,
+}
+
+/// Runs `items` as the scenes of one launch of the game, pinned by
+/// `gpu_args`, with the launch's own log in `launch`. Each scene's lines
+/// (between its `scene: begin` and the next) are judged by its block and
+/// kept in its own folder. The launch is stopped when a scene fails,
+/// passes its time limit, or keeps the game past [`SCENE_GRACE`] after
+/// its pass line; the scenes not begun by then are [`Shared::NotBegun`].
+pub fn run_shared(items: &[&Item], gpu_args: &[String], launch: &Path) -> Vec<Shared> {
+    let n = items.len();
+    let mut out = vec![Shared::NotBegun; n];
+    let Some(lead) = items.first() else {
+        return out;
+    };
+    let dirs: Vec<PathBuf> = items.iter().map(|i| i.env.out.join(&i.spec.name)).collect();
+    let file = launch.join("scenes.txt");
+    let started = (|| -> anyhow::Result<Child> {
+        std::fs::create_dir_all(launch)?;
+        let mut text = String::new();
+        for (i, d) in items.iter().zip(&dirs) {
+            std::fs::create_dir_all(d)?;
+            text.push_str(&scene_line(&i.spec, d));
+            text.push('\n');
+        }
+        std::fs::write(&file, text)?;
+        let mut cmd = Command::new(&lead.env.exe);
+        cmd.args(gpu_args)
+            .arg("--install")
+            .arg(&lead.env.install)
+            .arg("--scenes")
+            .arg(&file)
+            .current_dir(launch)
+            .stdin(Stdio::null())
+            .stdout(File::create(launch.join("shared.log"))?)
+            .stderr(File::create(launch.join("shared.err"))?);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt as _;
+            // CREATE_NO_WINDOW, as the nightly runs.
+            cmd.creation_flags(0x0800_0000);
+        }
+        cmd.spawn()
+            .with_context(|| format!("starting {}", lead.env.exe.display()))
+    })();
+    let Ok(mut child) = started else {
+        return out;
+    };
+    let known: Vec<_> = items.iter().map(|i| i.env.known()).collect();
+    let mut seen: Vec<Seen> = items
+        .iter()
+        .map(|i| Seen {
+            pass_seen: vec![false; i.spec.pass.len()],
+            ..Seen::default()
+        })
+        .collect();
+    let mut began: Vec<Option<Instant>> = vec![None; n];
+    let mut minutes = vec![0.0f64; n];
+    let mut decided: Vec<Option<Instant>> = vec![None; n];
+    let mut skipped = vec![false; n];
+    let mut order: Vec<usize> = Vec::new();
+    let mut cur: Option<usize> = None;
+    let mut idle = Instant::now();
+    let by_name = |rest: &str| {
+        let name = rest.split([' ', ':']).next().unwrap_or("");
+        items.iter().position(|i| i.spec.name == name)
+    };
+    let mut tails = [
+        Tail::new(launch.join("shared.log")),
+        Tail::new(launch.join("shared.err")),
+    ];
+    let poll = lead.env.poll;
+    let mut exit: Option<Option<i32>> = None;
+    loop {
+        let done = child.try_wait().ok().flatten();
+        for t in &mut tails {
+            for l in t.lines(done.is_some()) {
+                let l = l.trim_start_matches('\u{feff}');
+                if let Some(rest) = l.strip_prefix("scene: begin ") {
+                    cur = by_name(rest);
+                    if let Some(i) = cur {
+                        began[i] = Some(Instant::now());
+                        order.push(i);
+                    }
+                } else if let Some(rest) = l.strip_prefix("scene: end ") {
+                    if let Some(i) = by_name(rest).filter(|i| Some(*i) == cur) {
+                        if minutes[i] == 0.0 {
+                            minutes[i] = began[i].map_or(0.0, |b| b.elapsed().as_secs_f64() / 60.0);
+                        }
+                        cur = None;
+                        idle = Instant::now();
+                    }
+                } else if let Some(rest) = l.strip_prefix("scene: skipped ") {
+                    if let Some(i) = by_name(rest) {
+                        skipped[i] = true;
+                    }
+                } else if let Some(i) = cur {
+                    scan(&items[i].spec, &mut seen[i], &[l.to_string()], &known[i]);
+                    if let Ok(mut f) = std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(dirs[i].join(format!("{}.err", items[i].spec.name)))
+                    {
+                        use std::io::Write as _;
+                        let _ = writeln!(f, "{l}");
+                    }
+                }
+            }
+        }
+        if let Some(status) = done {
+            exit = Some(status.code());
+            break;
+        }
+        let stop = match cur {
+            Some(i) => {
+                let all = seen[i].pass_seen.iter().all(|&b| b);
+                let since = began[i].map_or(Duration::ZERO, |b| b.elapsed());
+                if !seen[i].fail_lines.is_empty() {
+                    seen[i].stopped_on_fail = true;
+                    true
+                } else if since >= Duration::from_secs_f64(items[i].spec.minutes * 60.0) {
+                    seen[i].timed_out = true;
+                    true
+                } else if all {
+                    if decided[i].is_none() {
+                        decided[i] = Some(Instant::now());
+                        minutes[i] = since.as_secs_f64() / 60.0;
+                    }
+                    decided[i].is_some_and(|at| at.elapsed() >= SCENE_GRACE)
+                } else {
+                    false
+                }
+            }
+            // Loading, before the first scene or between two.
+            None if order.is_empty() => {
+                idle.elapsed() >= Duration::from_secs_f64(lead.spec.minutes * 60.0)
+            }
+            None => idle.elapsed() >= BETWEEN_SCENES,
+        };
+        if stop {
+            let _ = child.kill();
+            let _ = child.wait();
+            // What was written before the stop still counts for its scene.
+            for t in &mut tails {
+                for l in t.lines(true) {
+                    if let Some(i) = cur
+                        && !l.starts_with("scene: ")
+                    {
+                        scan(&items[i].spec, &mut seen[i], &[l], &known[i]);
+                    }
+                }
+            }
+            break;
+        }
+        std::thread::sleep(poll);
+    }
+    for i in 0..n {
+        let Some(b) = began[i] else {
+            if skipped[i] {
+                out[i] = Shared::Skipped;
+            }
+            continue;
+        };
+        let mut s = seen[i].clone();
+        if cur == Some(i) && !s.timed_out && !s.stopped_on_fail {
+            match exit {
+                // The game ended inside this scene: its exit code is the
+                // scene's.
+                Some(code) => s.exit_code = code,
+                // Stopped after its pass line.
+                None => s.stopped_on_pass = true,
+            }
+        } else if cur != Some(i) {
+            // It ended and the game went on: only its lines are judged.
+            s.stopped_on_pass = true;
+        }
+        if minutes[i] == 0.0 {
+            minutes[i] = b.elapsed().as_secs_f64() / 60.0;
+        }
+        let (verdict, reasons) = judge(&items[i].spec, &s);
+        out[i] = Shared::Ran {
+            outcome: Outcome {
+                name: items[i].spec.name.clone(),
+                verdict,
+                reasons,
+                lines: s.lines,
+                minutes: minutes[i],
+                headless: false,
+            },
+            first: order.first() == Some(&i),
+        };
+    }
+    out
+}
+
+/// Runs the checks that draw (`on_gpu`, indices into `items`) on the GPU
+/// held: those that can share a launch as its scenes, the rest (and what a
+/// shared launch left) each in a launch of its own. A scene that fails
+/// after another scene of its launch is run again alone, and that run is
+/// its verdict: the world it failed in was not a fresh one.
+fn run_on_gpu(
+    items: &[Item],
+    on_gpu: &[usize],
+    gpu_args: &[String],
+    mut put: impl FnMut(usize, Outcome),
+) {
+    let mut pending: Vec<usize> = on_gpu.to_vec();
+    let mut alone: Vec<usize> = Vec::new();
+    let mut launches = 0;
+    loop {
+        let group: Vec<usize> = pending
+            .iter()
+            .copied()
+            .filter(|&i| sharable(&items[i].spec))
+            .collect();
+        if group.len() < 2 {
+            break;
+        }
+        launches += 1;
+        let names: Vec<&str> = group.iter().map(|&i| items[i].label.as_str()).collect();
+        eprintln!("pr-check: one launch for {}", names.join(", "));
+        let scenes: Vec<&Item> = group.iter().map(|&i| &items[i]).collect();
+        let launch = items[group[0]].env.out.join(format!("shared-{launches}"));
+        let mut progressed = false;
+        for (&i, made) in group.iter().zip(run_shared(&scenes, gpu_args, &launch)) {
+            match made {
+                Shared::NotBegun => continue,
+                Shared::Skipped => alone.push(i),
+                Shared::Ran { outcome, first } => {
+                    if outcome.verdict == Verdict::Fail && !first {
+                        eprintln!(
+                            "pr-check: {}: failed after another scene: again alone",
+                            items[i].label
+                        );
+                        alone.push(i);
+                    } else {
+                        put(i, outcome);
+                    }
+                }
+            }
+            progressed = true;
+            pending.retain(|&p| p != i);
+        }
+        if !progressed {
+            // The game ran no scene (an m2-alpha from before `--scenes`,
+            // or it failed to start): each alone.
+            break;
+        }
+    }
+    for &i in on_gpu {
+        if pending.contains(&i) || alone.contains(&i) {
+            eprintln!("pr-check: {}: starting", items[i].label);
+            let mut env = items[i].env.clone();
+            env.gpu_args = gpu_args.to_vec();
+            put(i, run_check(&env, &items[i].spec));
+        }
+    }
+}
+
 // ---- several checks at once ------------------------------------------------------
 
 /// How `gpu: none` checks share the machine: at most `jobs` at once across
@@ -651,8 +960,9 @@ pub struct Ran {
 }
 
 /// Runs every item: the ones that draw one after another under one hold of
-/// a GPU slot (each pinned to it), and the `gpu: none` ones beside them,
-/// up to [`Headless::jobs`] at once, with no GPU lock.
+/// a GPU slot (each pinned to it; as scenes of one launch of the game
+/// where they can share its world, [`run_shared`]), and the `gpu: none`
+/// ones beside them, up to [`Headless::jobs`] at once, with no GPU lock.
 pub fn run_many(items: &[Item], wait: &GpuWait, headless: &Headless, purpose: &str) -> Ran {
     let outcomes: Mutex<Vec<Option<Outcome>>> = Mutex::new(vec![None; items.len()]);
     let notes: Mutex<Vec<String>> = Mutex::new(Vec::new());
@@ -694,12 +1004,7 @@ pub fn run_many(items: &[Item], wait: &GpuWait, headless: &Headless, purpose: &s
                             wait.slots.count,
                             wait.slots.lock_path(&wait.lock, slot).display()
                         );
-                        for &i in &on_gpu {
-                            eprintln!("pr-check: {}: starting on GPU {slot}", items[i].label);
-                            let mut env = items[i].env.clone();
-                            env.gpu_args = wait.slots.alpha_args(slot);
-                            put(i, run_check(&env, &items[i].spec));
-                        }
+                        run_on_gpu(items, &on_gpu, &wait.slots.alpha_args(slot), put);
                         drop(lock);
                     }
                 }

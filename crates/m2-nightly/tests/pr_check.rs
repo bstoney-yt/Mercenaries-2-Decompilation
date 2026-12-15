@@ -196,6 +196,104 @@ fn a_check_without_a_gpu_waits_for_a_free_place_and_says_so() {
     let _ = std::fs::remove_dir_all(&e.out);
 }
 
+fn block(name: &str, rest: &str) -> String {
+    format!("```game-check\nname: {name}\n{rest}\n```\n")
+}
+
+fn run_drawing(tag: &str, body: &str) -> (Env, Vec<m2_nightly::check::Outcome>) {
+    let e = env(tag);
+    std::fs::create_dir_all(&e.out).unwrap();
+    let ran = run_many(
+        &items(&e, body),
+        &gpu_wait(&e.out, gpu::Slots::ONE),
+        &headless(&e.out, 1),
+        "test",
+    );
+    assert!(ran.notes.is_empty(), "{ran:?}");
+    (e, ran.outcomes.into_iter().map(Option::unwrap).collect())
+}
+
+#[test]
+fn spawned_scenes_share_one_launch_and_the_rest_run_alone() {
+    let body = block("a", "args: --skip-to FakePass\npass: contract 1 completed")
+        + &block("scripts", "args: --skip-to FakeSkip\npass: objectives")
+        + &block(
+            "b",
+            "args: --skip-to FakePass --shot \"<out>\\b shot.ppm\"\npass: 0 hops",
+        )
+        + &block(
+            "waits",
+            "args: --skip-to FakePass\npass: 0 hops\nstop: exit",
+        );
+    let (e, o) = run_drawing("shared", &body);
+    assert!(o.iter().all(|o| o.verdict == Verdict::Pass), "{o:?}");
+    // One launch played a and b: its log has both, and each scene's own
+    // log only its own lines.
+    let launch = std::fs::read_to_string(e.out.join("shared-1").join("shared.err")).unwrap();
+    assert!(launch.contains("scene: begin a") && launch.contains("scene: end b"));
+    assert!(launch.contains("scene: skipped scripts"));
+    let scenes = std::fs::read_to_string(e.out.join("shared-1").join("scenes.txt")).unwrap();
+    assert!(
+        scenes
+            .lines()
+            .any(|l| l.starts_with("b --skip-to FakePass --shot \"")),
+        "{scenes}"
+    );
+    let a = std::fs::read_to_string(e.out.join("a").join("a.err")).unwrap();
+    assert_eq!(a.matches("contract 1 completed").count(), 1);
+    assert!(!a.contains("scene:"));
+    // The scene m2-alpha skipped and the one that waits for the exit each
+    // had a launch of their own (which starts with the stand-in's line).
+    for alone in ["scripts", "waits"] {
+        let log = std::fs::read_to_string(e.out.join(alone).join(format!("{alone}.err"))).unwrap();
+        assert!(log.starts_with("fake: backend"), "{alone}: {log}");
+    }
+    let _ = std::fs::remove_dir_all(&e.out);
+}
+
+#[test]
+fn a_scene_that_fails_after_another_is_run_again_alone() {
+    // b fails on a line the stand-in always logs, so it fails alone too;
+    // the launch is stopped at it, and c still gets its run.
+    let body = block("a", "args: --skip-to FakePass\npass: 0 hops")
+        + &block(
+            "b",
+            "args: --skip-to FakeStuck\npass: never\nfail: autoplay 50.0 s",
+        )
+        + &block("c", "args: --skip-to FakePass\npass: 0 hops");
+    let (e, o) = run_drawing("refail", &body);
+    assert_eq!(o[0].verdict, Verdict::Pass, "{o:?}");
+    assert_eq!(o[1].verdict, Verdict::Fail, "{o:?}");
+    assert_eq!(o[2].verdict, Verdict::Pass, "{o:?}");
+    // b's verdict is from a launch of its own.
+    let b = std::fs::read_to_string(e.out.join("b").join("b.err")).unwrap();
+    assert!(b.starts_with("fake: backend"), "{b}");
+    let _ = std::fs::remove_dir_all(&e.out);
+}
+
+#[test]
+fn a_game_from_before_scenes_runs_each_check_alone() {
+    let body = block("a", "args: --skip-to FakePass\npass: 0 hops")
+        + &block("old", "args: --skip-to FakeOld\npass: objectives");
+    let (e, o) = run_drawing("old", &body);
+    assert!(o.iter().all(|o| o.verdict == Verdict::Pass), "{o:?}");
+    let _ = std::fs::remove_dir_all(&e.out);
+}
+
+#[test]
+fn a_scene_whose_game_ends_inside_it_fails_and_the_next_still_runs() {
+    let body = block("a", "args: --skip-to FakePanic\npass: never")
+        + &block("b", "args: --skip-to FakePass\npass: 0 hops");
+    let (e, o) = run_drawing("dies", &body);
+    assert_eq!(o[0].verdict, Verdict::Fail, "{o:?}");
+    assert!(
+        o[0].reasons.iter().any(|r| r.contains("panicked at")),
+        "{o:?}"
+    );
+    assert_eq!(o[1].verdict, Verdict::Pass, "{o:?}");
+    let _ = std::fs::remove_dir_all(&e.out);
+}
+
 fn batch_config(tag: &str, body: &str) -> batch::Config {
     let e = env(tag);
     batch::Config {

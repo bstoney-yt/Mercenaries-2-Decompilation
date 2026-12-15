@@ -2,33 +2,20 @@
 //! autoplay log to stderr and behaves by the `--skip-to` contract id
 //! (`FakePass`, `FakePanic`, `FakeHang`, `FakeStuck`, `FakeCrash`). It
 //! reads no game data and draws nothing. Its first line says which wgpu
-//! backend it was told to use and whether it was pinned to a GPU.
+//! backend it was told to use and whether it was pinned to a GPU. With
+//! `--scenes <file>` it plays each line's run in turn, between m2-alpha's
+//! `scene:` lines.
 
 use std::io::Write as _;
 use std::time::Duration;
 
-fn main() {
-    let args: Vec<String> = std::env::args().collect();
-    let id = args
-        .iter()
-        .position(|a| a == "--skip-to")
-        .and_then(|i| args.get(i + 1))
-        .cloned()
-        .unwrap_or_else(|| "FakePass".into());
+/// Plays one stand-in run by its id; `Some(code)` when it ends the
+/// process.
+fn play(id: &str) -> Option<i32> {
     let mut e = std::io::stderr();
-    let _ = writeln!(
-        e,
-        "fake: backend {} noop {} gpu {}",
-        std::env::var("WGPU_BACKEND").unwrap_or_else(|_| "default".into()),
-        std::env::var("WGPU_NOOP_BACKEND").unwrap_or_else(|_| "0".into()),
-        args.iter()
-            .position(|a| a == "--gpu")
-            .and_then(|i| args.get(i + 1))
-            .map_or("unpinned", String::as_str)
-    );
     let _ = writeln!(e, "autoplay 1.0 s: objectives [\"Go\"]");
     let _ = writeln!(e, "autoplay 2.0 s: at [0.0, -30.0, 0.0], on foot");
-    match id.as_str() {
+    match id {
         "FakePass" => {
             let _ = writeln!(e, "autoplay 30.0 s: objectives []");
             let _ = writeln!(e, "autoplay: contract 1 completed after 30.0 s of play");
@@ -40,9 +27,9 @@ fn main() {
                 "thread 'main' panicked at crates/m2-alpha/src/fake.rs:10:5:"
             );
             let _ = writeln!(e, "boom");
-            std::process::exit(101);
+            return Some(101);
         }
-        "FakeCrash" => std::process::exit(0xC000_0005_u32 as i32),
+        "FakeCrash" => return Some(0xC000_0005_u32 as i32),
         "FakeHang" => std::thread::sleep(Duration::from_secs(600)),
         "FakeStuck" => {
             for t in (10..2000).step_by(10) {
@@ -53,5 +40,66 @@ fn main() {
             std::thread::sleep(Duration::from_secs(600));
         }
         _ => {}
+    }
+    None
+}
+
+fn id_of(args: &[String]) -> String {
+    args.iter()
+        .position(|a| a == "--skip-to")
+        .and_then(|i| args.get(i + 1))
+        .cloned()
+        .unwrap_or_else(|| "FakePass".into())
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let mut e = std::io::stderr();
+    let _ = writeln!(
+        e,
+        "fake: backend {} noop {} gpu {}",
+        std::env::var("WGPU_BACKEND").unwrap_or_else(|_| "default".into()),
+        std::env::var("WGPU_NOOP_BACKEND").unwrap_or_else(|_| "0".into()),
+        args.iter()
+            .position(|a| a == "--gpu")
+            .and_then(|i| args.get(i + 1))
+            .map_or("unpinned", String::as_str)
+    );
+    // `--scenes <file>`: each line a name and a run, one after another, as
+    // m2-alpha's own (`FakeSkip` is left for a launch of its own, and with a
+    // `FakeOld` among them it is an exe from before `--scenes`).
+    if let Some(file) = args
+        .iter()
+        .position(|a| a == "--scenes")
+        .and_then(|i| args.get(i + 1))
+    {
+        let text = std::fs::read_to_string(file).unwrap_or_default();
+        if text.contains("FakeOld") {
+            let _ = writeln!(e, "error: unknown argument --scenes");
+            std::process::exit(2);
+        }
+        let scenes: Vec<(String, String)> = text
+            .lines()
+            .filter_map(|l| {
+                let words: Vec<String> = l.split_whitespace().map(str::to_string).collect();
+                Some((words.first()?.clone(), id_of(&words)))
+            })
+            .collect();
+        for (name, id) in &scenes {
+            if id == "FakeSkip" {
+                let _ = writeln!(e, "scene: skipped {name}: it runs the mission scripts");
+            }
+        }
+        for (name, id) in scenes.iter().filter(|(_, id)| id != "FakeSkip") {
+            let _ = writeln!(e, "scene: begin {name}");
+            if let Some(code) = play(id) {
+                std::process::exit(code);
+            }
+            let _ = writeln!(e, "scene: end {name}");
+        }
+        return;
+    }
+    if let Some(code) = play(&id_of(&args)) {
+        std::process::exit(code);
     }
 }

@@ -9,6 +9,8 @@ name: Game check
 # autoplay's GPU in its window (01:00-07:00 VM time). A check marked
 # `gpu: none` runs on wgpu's no-GPU backend with no GPU lock, several at
 # once. Every run is stopped as soon as its pass or fail line shows.
+# Spawned scenes that draw share one launch of the game and its loaded
+# world (m2-alpha --scenes).
 #
 # One job checks several PRs: it merges the heads of the other PRs waiting
 # for a check into its own (those that merge cleanly), builds once, and

@@ -125,9 +125,8 @@ no one.
 
 A pass in a batch is a pass of the PR's head merged with the others
 (and with `main` as far as any of them had it), not of the head alone.
-Each scene is still its own start of the game: the checks are one-shot
-flows inside m2-alpha, so a batch shares the build and the hold of the
-GPU, not the loaded world.
+The scenes of a batch that can share a world also share one launch of
+the game (next section).
 
 The files are in `C:\Claude\scratch\bugfix\chk\batch\`:
 `claim-<pr>-<head>.lock` (held by the job checking that head; a job whose
@@ -139,6 +138,36 @@ m2-nightly pr-batch --repo <owner/name> --pr <n> --head <sha> --src <checkout at
 ```
 
 `--max-others 0` checks a PR alone.
+
+## Several scenes in one launch
+
+Loading the island is most of a small scene's time. So the checks that
+draw and are spawned scenes (no `--mission`, not `stop: exit`), of one PR
+or of a whole batch, are given to one launch of the game as its scenes
+(`m2-alpha --scenes <file>`, one line per scene: its name and its
+arguments). The game loads the world once and plays them in turn: before
+each after the first it puts her down at that scene's `--spawn` (as the
+cheat menu's teleport does) and waits for the island about her. It says
+`scene: begin <name>` and `scene: end <name>`, and the runner judges
+each scene by the lines between.
+
+- m2-alpha decides which scenes can share: an offscreen picture of the
+  free-roam island, with the same size, hero and world settings as the
+  first. Any other it names at the start (`scene: skipped <name>: why`),
+  and the runner gives that one a launch of its own. So does a scene
+  after one that left her in a vehicle or down.
+- What an earlier scene did to the world stays done. So a scene that
+  **fails after another scene** of its launch is run again in a launch of
+  its own, and that run is its verdict. A pass in a shared world stands.
+- A scene that fails, runs past its `minutes:`, or keeps the game more
+  than 20 s after its pass line stops the launch; the scenes not yet
+  begun get another.
+- A game built from a head that has no `--scenes` runs no scene, and
+  every check then gets its own launch, as before.
+
+The launch's own log is `gc-<PR>-<head>\shared-<n>\shared.err` (of the
+first scene's PR); each scene's lines are also in its own folder.
+`gpu: none` checks are not grouped: they already run at the same time.
 
 ## GPU slots
 
