@@ -18,7 +18,7 @@
 //! Clean-room. The step height and slope limit are the viewer's values,
 //! chosen to feel right, not read from the game.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
 
@@ -32,6 +32,7 @@ use rapier3d::control::{
 };
 
 use crate::collision_layers::{self, Preset, layer_of, seen_by};
+use crate::durability::FAKE_TO_REAL;
 use crate::tuning::{
     BikeTuning, BoatFloat, BoatTuning, EngineTuning, FlightTuning, Gearbox, Handling, PitTuning,
     Springs, TankTuning, Tyres,
@@ -3200,10 +3201,6 @@ const RAGDOLL: r::Group = r::Group::GROUP_2;
 /// tumbling, not asleep.
 const DEBRIS: r::Group = r::Group::GROUP_3;
 
-/// The dominance group of a fake physics prop's bodies
-/// ([`Physics::set_debris_fake`]): under every other body's 0.
-const FAKE_DOMINANCE: i8 = -1;
-
 /// The collision group of vehicles' hulls and turrets.
 const VEHICLE: r::Group = r::Group::GROUP_4;
 
@@ -4674,6 +4671,8 @@ pub struct Physics {
     /// The mass changer's factor on a loose body a car touches
     /// ([`CAR_MASS_CHANGE`]; 1.0 turns it off, for tests).
     car_mass_change: f32,
+    /// The bodies of fake physics props ([`Physics::set_debris_fake`]).
+    fakes: HashSet<r::RigidBodyHandle>,
     /// The wheels' easing, one for the whole game ([`ease_axles`]): unset
     /// until the first wheeled vehicle drives.
     wheel_ease: Option<f32>,
@@ -4819,6 +4818,7 @@ impl Physics {
             path_solid: HashMap::new(),
             off_ragdoll: HashMap::new(),
             car_mass_change: CAR_MASS_CHANGE,
+            fakes: HashSet::new(),
             ghosts: HashMap::new(),
             boxes: HashMap::new(),
             debris_groups: HashMap::new(),
@@ -5401,6 +5401,7 @@ impl Physics {
         let mark = std::time::Instant::now();
         self.soften_in_leaves();
         self.change_masses_at_cars();
+        self.change_masses_at_fakes(dt);
         self.cap_ragdoll_speeds();
         self.settle_debris();
         self.part("physics: leaves, masses, debris settle", mark);
@@ -5517,7 +5518,10 @@ impl Physics {
                     let Some(them) = w.colliders.get(other).and_then(|o| o.parent()) else {
                         continue;
                     };
-                    if them == car || cars.contains(&them) {
+                    // A fake prop's own changer stands instead: the car's
+                    // goes only on a contact with none (0x8219B1F8), the
+                    // fake's on every one (0x821620F0).
+                    if them == car || cars.contains(&them) || self.fakes.contains(&them) {
                         continue;
                     }
                     let Some(tb) = w.bodies.get(them).filter(|b| b.is_dynamic()) else {
@@ -5543,6 +5547,89 @@ impl Physics {
             if let Some(b) = self.world.bodies.get_mut(h) {
                 let v = b.linvel() + dv;
                 b.set_linvel(v, true);
+            }
+        }
+    }
+
+    /// A real body feels a fake prop it touches as at most
+    /// [`FAKE_TO_REAL`] of its own mass, and the prop takes the rest of
+    /// the push ([`set_debris_fake`](Self::set_debris_fake)).
+    ///
+    /// From the 360 code (0x82163308 -> 0x821620F0): the contact's mass
+    /// changer scales the real body's inverse mass by
+    /// `min(1, 0.02 x m_real / m_prop)` and leaves the prop's. So a prop
+    /// of at most a fiftieth of the body's mass changes nothing.
+    ///
+    /// As [`change_masses_at_cars`](Self::change_masses_at_cars), done
+    /// after the step's solve (invented: Rapier has no per-contact mass
+    /// scale), on the share of the push the prop moved by: one held by
+    /// something else (the floor under it, a wall behind it) passes the
+    /// push on, and the solve already stands.
+    fn change_masses_at_fakes(&mut self, dt: f32) {
+        let w = &self.world;
+        self.fakes.retain(|&h| w.bodies.get(h).is_some());
+        let mut kicks: Vec<(r::RigidBodyHandle, r::Vector)> = Vec::new();
+        for &fake in &self.fakes {
+            let Some(body) = w
+                .bodies
+                .get(fake)
+                .filter(|b| b.is_dynamic() && !b.is_sleeping())
+            else {
+                continue;
+            };
+            let Some(&before) = self.velocity_before.get(&fake) else {
+                continue;
+            };
+            let m_prop = body.mass().max(1e-3);
+            // What its contacts did to its velocity this step.
+            let pushed = vec3(body.linvel()) - before
+                + Vec3::Y * (WORLD_GRAVITY * body.gravity_scale() * dt);
+            for &c in body.colliders() {
+                for pair in w.narrow_phase.contact_pairs_with(c) {
+                    if !pair.has_any_active_contact() {
+                        continue;
+                    }
+                    let first = pair.collider1 == c;
+                    let other = if first {
+                        pair.collider2
+                    } else {
+                        pair.collider1
+                    };
+                    let Some(them) = w.colliders.get(other).and_then(|o| o.parent()) else {
+                        continue;
+                    };
+                    if self.fakes.contains(&them) {
+                        continue;
+                    }
+                    let Some(real) = w.bodies.get(them).filter(|b| b.is_dynamic()) else {
+                        continue;
+                    };
+                    let m_real = real.mass().max(1e-3);
+                    let scale = FAKE_TO_REAL * m_real / m_prop;
+                    if scale >= 1.0 {
+                        continue;
+                    }
+                    let (a, b) = (1.0 / m_real, 1.0 / m_prop);
+                    for m in pair.manifolds() {
+                        let j: f32 = m.points.iter().map(|p| p.data.impulse).sum();
+                        if j <= 0.0 {
+                            continue;
+                        }
+                        // From the real body into the prop.
+                        let n = if first { -m.data.normal } else { m.data.normal };
+                        let moved = (pushed.dot(vec3(n)) / (j * b)).clamp(0.0, 1.0);
+                        let j = j * moved;
+                        let (to_prop, to_real) = mass_changed(j, b, a, scale);
+                        kicks.push((fake, n * (to_prop - j * b)));
+                        kicks.push((them, -n * (to_real - j * a)));
+                    }
+                }
+            }
+        }
+        for (h, dv) in kicks {
+            if let Some(b) = self.world.bodies.get_mut(h) {
+                let v = b.linvel() + dv;
+                b.set_linvel(v, false);
             }
         }
     }
@@ -5976,29 +6063,30 @@ impl Physics {
     }
 
     /// Marks a loose piece or prop body as a "fake physics" prop's
-    /// ([`crate::durability::FakeMass`]): every other moving body meets it
-    /// as though it had no give (Rapier's dominance, one group down).
+    /// ([`crate::durability::FakeMass`]): a real body that moves into it
+    /// knocks it away and is hardly slowed itself.
     ///
     /// From the 360 code: where a fake prop's body meets a real one that
     /// moves, the contact gets Havok's mass changer (0x82163308 ->
     /// 0x821620F0), which has the real body feel the prop as
     /// `min(m_prop, FakeToRealMassRatio x m_real)`. Every fake template in
     /// the install has the ratio at its default, 0.02 (from samples, 249
-    /// records), so a real body feels at most a fiftieth of its own mass
-    /// and the prop takes nearly all of the push. Dominance gives it all
-    /// of it: the real body's loss is off by at most that fiftieth.
-    /// Inferred: two fake props meet at full mass (both in the group), and
-    /// a real body at rest is dominant too, where the 360 asks it to move.
+    /// records). Two fake props meet at full mass.
+    ///
+    /// Not Rapier's dominance: it solves the body on top as a fixed one,
+    /// with no velocity, so a moving one went through the prop and left it
+    /// where it was.
     pub fn set_debris_fake(&mut self, id: DebrisId) {
-        if let Some(b) = self
-            .debris
-            .get(id.0)
-            .copied()
-            .flatten()
-            .and_then(|h| self.world.bodies.get_mut(h))
-        {
-            b.set_dominance_group(FAKE_DOMINANCE);
+        if let Some(h) = self.debris.get(id.0).copied().flatten() {
+            self.fakes.insert(h);
         }
+    }
+
+    /// Whether `id` is a fake physics prop's body
+    /// ([`set_debris_fake`](Self::set_debris_fake)).
+    pub fn debris_fake(&self, id: DebrisId) -> bool {
+        let body = self.debris.get(id.0).copied().flatten();
+        body.is_some_and(|h| self.fakes.contains(&h))
     }
 
     /// As [`add_debris`](Self::add_debris), a piece a building broke
@@ -18064,6 +18152,80 @@ mod tests {
         let kept = run(true);
         assert!(kept > 0.98, "a fake one is felt as nothing much: {kept}");
     }
+
+    /// A 1500 kg body sent at `speed` into a floating prop of `kg`: the
+    /// speeds of the prop and of the body half a second on, and how far
+    /// the prop is past the body's leading face (under 0: gone through).
+    fn knock(kg: f32, speed: f32, fake: bool) -> (f32, f32, f32) {
+        let mut p = Physics::new();
+        let block = |kg, half| LoosePiece::block(None, Vec3::ZERO, Vec3::splat(half), kg);
+        let at = |x: f32| Mat4::from_translation(Vec3::new(x, 50.0, 0.0));
+        let real = p.add_debris(&block(1500.0, 1.0), at(-2.0), Vec3::X * speed, Vec3::ZERO);
+        let prop = p.add_prop_body(&block(kg, 0.3), at(0.0), false);
+        p.set_debris_gravity(real, 0.0);
+        p.set_debris_gravity(prop, 0.0);
+        if fake {
+            p.set_debris_fake(prop);
+        }
+        for _ in 0..((0.5 + 0.7 / speed) / DT) as usize {
+            p.step(DT);
+        }
+        let x = |d| p.debris_place(d).unwrap().w_axis.x;
+        let v = |d| p.debris_velocity(d).unwrap().0.x;
+        (v(prop), v(real), x(prop) - x(real) - 1.0)
+    }
+
+    // 0x821620F0: a 20 kg fake prop is under a fiftieth of 1500 kg, so it
+    // is knocked away as a real one is. Under Rapier's dominance the body
+    // went through it and left it standing.
+    #[test]
+    fn a_moving_body_knocks_a_light_fake_prop_away() {
+        for speed in [5.0, 10.0, 20.0] {
+            let (prop, body, ahead) = knock(20.0, speed, true);
+            assert!(prop > 0.95 * speed, "{speed}: prop at {prop}");
+            assert!(body > 0.97 * speed, "{speed}: body at {body}");
+            assert!(ahead > 0.0, "{speed}: prop {ahead} m ahead");
+        }
+    }
+
+    // A heavy one takes nearly all of the push: the body feels 500 kg as
+    // 30, a fiftieth of its own mass, and keeps 50/51 of its speed, where
+    // a real prop costs it a quarter.
+    #[test]
+    fn a_moving_body_feels_a_heavy_fake_prop_as_a_fiftieth_of_itself() {
+        for speed in [5.0, 10.0, 20.0] {
+            let (prop, body, ahead) = knock(500.0, speed, true);
+            assert!((body / speed - 50.0 / 51.0).abs() < 0.01, "{speed}: {body}");
+            assert!(
+                prop > 0.95 * speed && ahead > 0.0,
+                "{speed}: {prop}, {ahead}"
+            );
+            let (_, body, _) = knock(500.0, speed, false);
+            assert!((body / speed - 0.75).abs() < 0.02, "{speed}: real, {body}");
+        }
+    }
+
+    // A real body standing on a heavy fake prop on the floor: the prop
+    // holds it up, still, as a real one does.
+    #[test]
+    fn a_fake_prop_holds_up_what_stands_on_it() {
+        let mut p = Physics::new();
+        floor(&mut p, 1, 0.0, 0.0, 0.0, 100.0);
+        let block = |kg| LoosePiece::block(None, Vec3::ZERO, Vec3::splat(0.5), kg);
+        let at = |y: f32| Mat4::from_translation(Vec3::new(0.0, y, 0.0));
+        let prop = p.add_prop_body(&block(200.0), at(0.5), false);
+        p.set_debris_fake(prop);
+        let real = p.add_prop_body(&block(1500.0), at(1.6), false);
+        for k in 0..300 {
+            p.step(DT);
+            let v = p.debris_velocity(real).unwrap().0.length();
+            assert!(k < 60 || v < 0.05, "{v} m/s after {k} steps");
+        }
+        let y = |d| p.debris_place(d).unwrap().w_axis.y;
+        assert!((y(prop) - 0.5).abs() < 0.03, "{}", y(prop));
+        assert!((y(real) - 1.5).abs() < 0.05, "{}", y(real));
+    }
+
     // 0x82176F38: a person's proxy pushes moving bodies up to its
     // `CharacterStrength` (2500 N by default): a light box goes along
     // with her, a heavy crate doesn't budge, and with no strength

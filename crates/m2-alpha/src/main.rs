@@ -18581,7 +18581,10 @@ mod gravity_check_tests {
 /// awake after the rest, the physics step's median and worst
 /// milliseconds, and how far the prop moved and how fast the car went
 /// on. `prop-bodies-check: PASS` when there are some, none is awake at
-/// rest and the car moved the prop, else `FAIL`. The world is drawn as
+/// rest and the car moved the prop, else `FAIL`. A fake physics prop is
+/// taken before a real one, and `prop-bodies-check: knocked away: PASS`
+/// is logged when it left at half the car's top speed or more (a fake
+/// one was once driven through and left standing). The world is drawn as
 /// it goes (props stream in only so), and if she is at no wheel (the
 /// check runs before `--drive` seats her) she takes the nearest land
 /// vehicle standing, logged.
@@ -19352,9 +19355,13 @@ fn prop_bodies_check(
         }
     };
     near.sort_by(|a, b| {
-        placed(a.0, a.2)
-            .distance(here)
-            .total_cmp(&placed(b.0, b.2).distance(here))
+        (!physics.debris_fake(a.1))
+            .cmp(&!physics.debris_fake(b.1))
+            .then(
+                placed(a.0, a.2)
+                    .distance(here)
+                    .total_cmp(&placed(b.0, b.2).distance(here)),
+            )
             .then(a.0.cmp(&b.0))
     });
     let ground = |x: f32, z: f32, from: f32| {
@@ -19401,7 +19408,11 @@ fn prop_bodies_check(
         return Ok(());
     };
     let prop_entity = stable(e);
-    eprintln!("prop-bodies-check: the car is put at {start:.1}, 12 m short of {e:#x} at {at:.1}");
+    let fake = physics.debris_fake(id);
+    eprintln!(
+        "prop-bodies-check: the car is put at {start:.1}, 12 m short of {e:#x} (fake {fake}) at {at:.1}"
+    );
+    let (mut prop_top, mut car_top) = (0.0f32, 0.0f32);
     let yaw = way.x.atan2(way.z);
     if let Some(world) = game.scene.world.as_mut() {
         let v = &mut game.scene.vehicles[i];
@@ -19463,10 +19474,26 @@ fn prop_bodies_check(
         }
         game.step(intent, tick);
         render(backend, game, fov, aspect, None)?;
+        if let Some(w) = game.scene.world.as_ref() {
+            let gone = w
+                .physics
+                .debris_velocity(id)
+                .map_or(0.0, |(v, _)| v.dot(way));
+            prop_top = prop_top.max(gone);
+            car_top = car_top.max(w.physics.vehicle_speed(car));
+        }
     }
     let Some(world) = game.scene.world.as_ref() else {
         return Ok(());
     };
+    eprintln!(
+        "prop-bodies-check: knocked away: {} (fake {fake}; the prop's top speed {prop_top:.1} m/s, the car's {car_top:.1})",
+        if prop_top >= 0.5 * car_top && car_top > 3.0 {
+            "PASS"
+        } else {
+            "FAIL"
+        }
+    );
     let moved = world
         .physics
         .debris_place(id)
