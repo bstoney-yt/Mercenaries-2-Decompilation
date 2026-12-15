@@ -311,6 +311,10 @@ const SPOT_RISE: f32 = 2.5;
 /// Rings (metres) round her looked on for a way out of the water.
 /// Invented.
 const LANDING_RINGS: [f32; 6] = [6.0, 12.0, 24.0, 48.0, 96.0, 192.0];
+/// A way out she chose this far (metres) behind her by now is from another
+/// swim: a new one is looked for. Invented: past the widest ring, with room
+/// to drift.
+const LANDING_STALE: f32 = 250.0;
 /// Ground this far (metres) over the water is out of it. Invented.
 const LANDING_DRY: f32 = 0.3;
 /// How far (metres) short of a way out, towards her, the water must be
@@ -5086,6 +5090,14 @@ impl Autoplay {
         dt: f32,
     ) -> Option<Intent> {
         if swimming {
+            // One chosen on an earlier swim, long left behind (nightly
+            // 12-15: AllCon001 chose a bank at her start, came ashore, and
+            // in the sea 2.7 km on swam back for it, then on for her target
+            // in the shallows, to and fro every second for 300 s).
+            if self.landing.is_some_and(|l| landing_stale(l, here)) {
+                self.landing = None;
+                self.stranded = 0;
+            }
             // One she swims at and can't climb out at: another.
             if let Some(l) = self.landing
                 && self.since_moved() > SPOT_GIVE_UP
@@ -5167,8 +5179,10 @@ impl Autoplay {
         let here = p.character.position;
         // Out of the water first: swimming, the support menu is no use.
         let swimming = p.swimming();
+        // (Asked ashore too: there it forgets the bank she made for.)
+        let out = self.out_of_water(game, here, at, swimming, dt);
         if strike_step(false, swimming) == StrikeStep::OutOfWater
-            && let Some(intent) = self.out_of_water(game, here, at, swimming, dt)
+            && let Some(intent) = out
         {
             return intent;
         }
@@ -6846,6 +6860,12 @@ fn strike_step(driving: bool, swimming: bool) -> StrikeStep {
     } else {
         StrikeStep::Call
     }
+}
+
+/// Whether the way out of the water `l`, chosen before, is none for her
+/// `here` ([`LANDING_STALE`]).
+fn landing_stale(l: Vec3, here: Vec3) -> bool {
+    l.with_y(0.0).distance(here.with_y(0.0)) > LANDING_STALE
 }
 
 /// Where she can climb out of the water nearest `at`: ground on
@@ -8705,6 +8725,17 @@ mod tests {
         // One on its way or just called: she watches it come down.
         assert_eq!(strike_wait(914.0, true, false, false), StrikeWait::Watch);
         assert_eq!(strike_wait(914.0, false, true, true), StrikeWait::Watch);
+    }
+
+    // Nightly 12-15's AllCon001: the bank chosen by the Allied HQ was still
+    // the one she swam for off the plane's wreck, 2.7 km away. One on the
+    // widest ring stays hers while she swims for it.
+    #[test]
+    fn a_bank_from_an_earlier_swim_is_forgotten() {
+        let bank = Vec3::new(266.1, -34.4, 157.9);
+        assert!(landing_stale(bank, Vec3::new(-2113.0, -36.0, 1504.0)));
+        let widest = LANDING_RINGS.iter().copied().fold(0.0, f32::max);
+        assert!(!landing_stale(bank, bank + Vec3::X * widest));
     }
 
     #[test]
