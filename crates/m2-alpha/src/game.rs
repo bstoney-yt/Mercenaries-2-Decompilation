@@ -8283,12 +8283,21 @@ fn put_out(
     }
 }
 
-/// Whether a vehicle of catalogue kind `kind` has a seat to get into: not
-/// a trailer (ChiCon003's `civ_veh_trailer_flatbed`, kind `trailer`, was
-/// got into for the M2A3 it carries, and "driven" stuck for 3,200 s).
-/// Invented: the trailer's model has no seat the alpha reads.
-fn can_sit_in(kind: &str) -> bool {
-    kind != "trailer"
+/// Whether vehicle `spec` can be got into at all: not one whose template
+/// has seats but no `Entrance`.
+///
+/// From the 360 code (0x82440F30): the use key looks through the vehicles'
+/// entrances, so a vehicle without any is never offered. From samples: 11
+/// of the 959 vehicle templates have none: the trailers (Fuel, Box,
+/// Flatbed, Opentop, Civ Fueltrailer), two emplaced guns (manned by their
+/// own path), a table and a fence. A trailer's catalogue kind is refused
+/// without a template too (invented: that kind has no seat to read then).
+pub(crate) fn can_get_into(spec: &VehicleSpec) -> bool {
+    spec.kind != "trailer"
+        && !spec
+            .seating
+            .as_deref()
+            .is_some_and(|s| s.entrances.is_empty())
 }
 
 /// Where [`entrance_pick`] numbers the ladder ends it picks from.
@@ -8496,8 +8505,7 @@ fn usable<'a>(
     vehicles
         .iter()
         .enumerate()
-        .filter(|(_, v)| !v.wrecked && can_sit_in(&v.spec.kind))
-        .filter(|(_, v)| !v.wrecked && can_sit_in(&v.spec.kind))
+        .filter(|(_, v)| !v.wrecked && can_get_into(&v.spec))
         // Crewed, one with an action hijack is taken only by it (playtest
         // 5: the villa's tank, whose scripts make it usable by the hijack
         // alone, `Vehicle.Usable(tank, false)`, was got into at a press).
@@ -9794,10 +9802,25 @@ mod tests {
     }
 
     #[test]
-    fn a_trailer_is_not_got_into() {
-        assert!(!super::can_sit_in("trailer"));
-        assert!(super::can_sit_in("tank"));
-        assert!(super::can_sit_in("car"));
+    fn a_vehicle_without_entrances_is_not_got_into() {
+        use m2_engine::seats::VehicleSeats;
+        let mut spec = crate::npc::tests::tank(m2_engine::tuning::VehicleTuning::default());
+        assert!(spec.seating.is_none() && super::can_get_into(&spec));
+        // A trailer by its catalogue kind.
+        spec.kind = "trailer".into();
+        assert!(!super::can_get_into(&spec));
+        // OilCon001's Fuel Trailer: another kind, a seat, no entrance.
+        spec.kind = "truck".into();
+        let mut seats = VehicleSeats::default();
+        spec.seating = Some(std::sync::Arc::new(seats.clone()));
+        assert!(!super::can_get_into(&spec));
+        seats.entrances.push(m2_engine::seats::Entrance {
+            name: 1,
+            hardpoint: None,
+            params: m2_engine::seats::EntranceParams::default(),
+        });
+        spec.seating = Some(std::sync::Arc::new(seats));
+        assert!(super::can_get_into(&spec));
     }
 
     #[test]

@@ -3267,6 +3267,7 @@ impl Autoplay {
                         v.guid.is_some()
                             && !v.wrecked
                             && !v.spec.is_boat()
+                            && crate::game::can_get_into(&v.spec)
                             && !game.scene.props.carrying(i)
                     })
                     .filter_map(|(i, _)| {
@@ -3372,7 +3373,12 @@ impl Autoplay {
         let near = |i: usize, within: f32| {
             vehicles
                 .get(i)
-                .is_some_and(|v| !v.wrecked && !v.spec.is_boat() && !v.spec.is_helicopter())
+                .is_some_and(|v| {
+                    !v.wrecked
+                        && !v.spec.is_boat()
+                        && !v.spec.is_helicopter()
+                        && crate::game::can_get_into(&v.spec)
+                })
                 && !self.left_rides.contains(&i)
                 // Not one she is to destroy (PmcCon031's flung cars: she
                 // drove off in its targets, round 16).
