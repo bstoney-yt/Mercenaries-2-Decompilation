@@ -35,7 +35,7 @@
 //!   constraints the winch whose cargo (+0x170) it is: so the scripts
 //!   hear of what a magnet took ([`Winches::told`]).
 //! - The links' radius is 0.3 ([`m2_engine::physics::LINK_RADIUS`]) and
-//!   their mass 102 400 ([`m2_engine::physics::LINK_MASS`]).
+//!   their mass 320 kg ([`m2_engine::physics::LINK_MASS`]).
 //!
 //! Not here, for want of 360 evidence or of the pieces it needs:
 //! - The player's two buttons (actions 0xA4E4316F `WinchRetract` and
@@ -137,6 +137,37 @@ impl Winches {
     /// `id`'s winch's `Length` (its template's), m.
     pub fn length(&self, id: VehicleId) -> Option<f32> {
         self.by_vehicle.get(&id).map(|w| w.params.length)
+    }
+
+    /// Where the hook of `id`'s winch hangs, with links out.
+    pub fn hook(&self, physics: &Physics, id: VehicleId) -> Option<Vec3> {
+        physics.cable_hook(self.by_vehicle.get(&id)?.cable?)
+    }
+
+    /// Whether `id`'s magnet (0x82197710) would take now something that
+    /// hangs from `at`: for a thing that becomes a body only once hooked
+    /// (what a pickup is sent for).
+    pub fn magnet_takes(&self, physics: &Physics, id: VehicleId, at: Vec3) -> bool {
+        let Some(w) = self.by_vehicle.get(&id).filter(|w| ready(w)) else {
+            return false;
+        };
+        let (Some(hook), Some(t)) = (self.hook(physics, id), physics.vehicle_transform(id)) else {
+            return false;
+        };
+        let candidate = MagnetCandidate {
+            id: 0,
+            at,
+            eligible: true,
+        };
+        m2_engine::winch::magnet(
+            &w.winch,
+            w.empty,
+            w.params.magnet_radius,
+            hook,
+            t.transform_point3(w.at),
+            &[candidate],
+        )
+        .is_some()
     }
 
     /// `id`'s winch's state.

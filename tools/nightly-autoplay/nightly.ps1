@@ -106,6 +106,13 @@ try {
     $issues = & $build.Nightly @issueArgs
     $issues | Out-File (Join-Path (Split-Path $night) 'issues.txt') -Encoding utf8
     $issues | Write-Output
+    # The public results issue the progress site reads (a dry run without
+    # -PostIssues). Never fails the night.
+    try {
+        $sumArgs = @('summary', '--night', $night, '--repo', $Repo)
+        if (-not $PostIssues) { $sumArgs += '--dry-run' }
+        & $build.Nightly @sumArgs | Select-Object -Last 3 | Write-Output
+    } catch { Write-Warning "results summary not posted: $_" }
 } finally {
     Stop-Transcript | Out-Null
 }

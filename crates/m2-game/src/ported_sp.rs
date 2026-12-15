@@ -176,9 +176,12 @@ fn recruits_unlocked(w: &mut ScriptWorld, _: &Lua, a: &[Value]) -> mlua::Result<
 }
 
 /// `Net.GrantAchievement(name)` (0x8232b158): queues the achievement
-/// (message 0x29, the name cut to 127 bytes) and returns nothing.
-fn grant_achievement(w: &mut ScriptWorld, _: &Lua, a: &[Value]) -> mlua::Result<MultiValue> {
-    if let Some(name) = text(a.first()).filter(|n| !n.is_empty()) {
+/// (message 0x29, the name cut to 127 bytes) and returns nothing. None is
+/// granted once a cheat code was used ([`crate::console_cheats`]; not the
+/// 360's disc program's).
+fn grant_achievement(w: &mut ScriptWorld, lua: &Lua, a: &[Value]) -> mlua::Result<MultiValue> {
+    let off = crate::console_cheats::used(lua);
+    if let Some(name) = text(a.first()).filter(|n| !n.is_empty() && !off) {
         let mut cut = name;
         while cut.len() > 127 {
             cut.pop();

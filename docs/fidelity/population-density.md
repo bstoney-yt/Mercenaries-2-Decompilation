@@ -46,8 +46,7 @@ Related pages:
   50 m of the nearer viewer point. Beyond 100 m it is taken. Between the
   two it is taken only when no player can see a 2 m ball round it. Traced
   (that kind 0 is people is Inferred: vehicles are kinds 1 and 3).
-  **Gap:** the port's walkers stand at fixed points along the roads and
-  use 450 m and 500 m.
+  **Gap:** the port's walkers stand at fixed points along the roads.
 - **Caps.** 512 pedestrian brains (civilians.md). At most 10 new
   vehicles and 10 new people a frame. At most 2 taken per despawn pass,
   and a rotating 20 checked a frame on the second list. Traced.
@@ -191,8 +190,8 @@ port's `pursuers.rs` already follows it.
 | Vehicles wanted | Zone +0x24; 2 outside; doubled in a vehicle when dense and no pursuit | Same (`road_population::wanted`'s pursuit flag) |
 | People wanted | Zone +0x28; 2 outside; 0 during a pursuit | `walker_cap` = zone count (2 outside), 0 during a pursuit; at most 24 (invented) |
 | Where people come out | 62 to 70 m every 0.1 s, 8 m every 0.5 s | Fixed points every `WALKER_EVERY` m along roads (invented), in play within 70 m, beyond 50 m only in view (inferred) |
-| Where people go | Kept within 50 m, taken beyond 100 m, unseen between | Same for walkers (`population::person_goes`, two a pass); others 450 m and 500 m |
-| Soldiers out | Spawners and pursuit, no global cap found | `MAX_SOLDIERS` 48 (invented) |
+| Where people go | Kept within 50 m, taken beyond 100 m, unseen between | Same for walkers (`population::person_goes`, two a pass); others by their `HibernationControl` `Distance` (144 m, asleep past 151 m) |
+| Soldiers out | Spawners and pursuit, no global cap found | No cap |
 | Pursuit sends | One a type every 5 s, by her state | Ported (`pursuers.rs`; men not sent: no table asks) |
 | Pursuer leash | 200 m, 400 m air and sea | `VANISH` 900 m (invented) |
 

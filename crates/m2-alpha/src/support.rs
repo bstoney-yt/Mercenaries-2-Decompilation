@@ -96,6 +96,13 @@ pub const VIEW_REACH: f32 = 100.0;
 /// the cancel button does) on one whose amount is above 0.5; smaller
 /// ones leave the view up. Here the health lost in a tick stands for the
 /// event's amount.
+///
+/// Only the satellite's view: the laser is a gun in her hands, and its
+/// update (`0x823911F0`) looks at no damage. What takes a designator away
+/// (`0x82290D18`) is called as the laser goes off after its lock, as she
+/// gets into a seat (`0x822819D0`), by the scripts
+/// (`Airstrike.RemoveDesignator`) and to match a co-op partner's kit
+/// (`0x824A1130`), not on a hit.
 pub fn hit_cancels(before: f32, now: f32) -> bool {
     before - now > 0.5
 }
@@ -359,8 +366,8 @@ pub struct Call {
     pub steer: Vec2,
     /// A weapon taken up: the call is put away.
     pub select: bool,
-    /// She was hurt: the designation is called off (a tutorial line says
-    /// so: taking damage cancels it).
+    /// She was hurt: the satellite's view is called off (a tutorial line
+    /// says so: taking damage cancels it), a laser is not ([`hit_cancels`]).
     pub hurt: bool,
     /// The PDA key: the PDA opens, or closes.
     pub pda: bool,
@@ -777,7 +784,9 @@ impl Support {
                 };
                 Phase::Menu
             }
-            Phase::Designating { .. } if back || call.hurt => Phase::Idle,
+            Phase::Designating { aim, .. } if back || call.hurt && aim == Aim::Satellite => {
+                Phase::Idle
+            }
             Phase::Designating {
                 aim: Aim::Satellite,
                 at,
@@ -1693,6 +1702,38 @@ mod tests {
             s.designated,
             Some(("Laser Designator", Vec3::new(x, 0.0, 30.0 - x)))
         );
+    }
+
+    /// The 360's laser looks at no damage (0x823911F0); the satellite's
+    /// view is called off by a hit (0x82441DD8).
+    #[test]
+    fn a_hit_puts_away_the_satellites_view_and_not_the_laser() {
+        let lase = Call {
+            fire: true,
+            aim_at: Some(Vec3::new(0.0, 0.0, 30.0)),
+            hurt: true,
+            ..Call::default()
+        };
+        let mut s = Support::default();
+        assert!(s.equip("Laser Designator"));
+        for _ in 0..62 {
+            s.step(lase, Vec3::ZERO, 1.0 / 60.0);
+        }
+        assert!(s.designated.is_some(), "locked under fire");
+        let mut s = Support::default();
+        assert!(s.equip("Satellite Designator"));
+        s.phase = Phase::Designating {
+            aim: Aim::Satellite,
+            at: Vec2::ZERO,
+            open: 0.0,
+            held: 0.0,
+        };
+        let hurt = Call {
+            hurt: true,
+            ..Call::default()
+        };
+        s.step(hurt, Vec3::ZERO, 1.0 / 60.0);
+        assert_eq!(s.phase, Phase::Idle);
     }
 
     #[test]
