@@ -1,4 +1,4 @@
-//! `--winch-check` (with `--mission --autoplay --skip-to PmcCon013`): she
+//! `--winch-check` (with `--mission --skip-to PmcCon013`): she
 //! is put in the contract's helicopter once it stands with its winch and
 //! what it is to lift, and PmcCon013's toolbox is hooked, carried and
 //! stacked as a player would. Her winch button is pressed
@@ -32,6 +32,8 @@ const CONTAINER: u32 = 0xf9a28;
 const LIFTED: f32 = 3.0;
 const HELD: f32 = 10.0;
 const LIFT_LIMIT: f32 = 60.0;
+/// How far ahead she works the climb key with it on, seconds.
+const LEAD: f32 = 1.5;
 /// How high the block is, and half its sides, metres.
 const BLOCK: f32 = 6.0;
 const BLOCK_HALF: f32 = 2.5;
@@ -43,6 +45,10 @@ const SPEED: f32 = 2.0;
 const CROSS: f32 = 16.0;
 /// How long the magnet may take, and the toolbox must lie still, seconds.
 const HOOK_LIMIT: f32 = 40.0;
+/// How far over what it is to take the hook hangs, metres: inside the
+/// helicopter's `MagnetRadius` (1 m), which 0x82197710 wants it within. At a
+/// metre it was only drawn, on a cable with no slack to let it.
+const OVER: f32 = 0.5;
 const STILL: f32 = 2.5;
 /// How long all that may take, seconds.
 const WAIT_LIMIT: f32 = 240.0;
@@ -219,8 +225,11 @@ impl WinchCheck {
                 self.fail(&why);
                 return intent;
             }
-            // Up with it, then the key worked to keep it there.
-            intent.hold_jump = up < LIFTED + 2.0;
+            // Up with it, then the key worked to keep it there, as a
+            // player does: early, since the load answers late.
+            let climb = (up - self.last.0) / dt;
+            self.last = (up, t);
+            intent.hold_jump = up + climb * LEAD < LIFTED + 5.0;
             self.high = (up > LIFTED).then(|| self.high.unwrap_or(t));
             if self.high.is_some_and(|since| t - since >= HELD) {
                 eprintln!(
@@ -240,15 +249,16 @@ impl WinchCheck {
         }
         // Where the helicopter is for its winch's bone to be at `p`.
         let under = |p: Vec3| p - self.turn * bone;
-        let over_box = under(self.start + Vec3::Y * (self.top + length + 1.0));
+        let over_box = under(self.start + Vec3::Y * (self.top + length + OVER));
         let block = self.start + BLOCK_FROM + Vec3::Y * BLOCK;
         let (crate_at, crate_top) = self.container;
         let to = match self.phase {
             Phase::OverContainer | Phase::HookingContainer => {
-                under(crate_at + Vec3::Y * (crate_top + length + 1.0))
+                under(crate_at + Vec3::Y * (crate_top + length + OVER))
             }
             Phase::Over | Phase::Hooking => over_box,
-            Phase::Lifting => under(block + Vec3::Y * (self.top + length + 4.0)),
+            // Let go, up and away before the magnet looks again.
+            Phase::Lifting | Phase::Dropped => under(block + Vec3::Y * (self.top + length + 4.0)),
             _ => under(block + Vec3::Y * (self.top + length + 0.5)),
         };
         // Up, across, then down.
@@ -273,13 +283,15 @@ impl WinchCheck {
             }
             Phase::HookingContainer if held.contains(&(CONTAINER, id)) => {
                 eprintln!("winch-check: the magnet has the container after {waited:.1} s");
+                self.last = (0.0, t);
                 self.go(Phase::LiftingContainer, t);
             }
             Phase::HookingContainer if waited > HOOK_LIMIT => {
                 self.fail("the magnet never took the container");
             }
-            Phase::Over if there && waited > 1.0 => {
-                intent.trigger.next_explosive = true;
+            // The cable is still out from the container: the magnet may
+            // have the toolbox on the way down.
+            Phase::Over if (there && waited > 1.0) || on => {
                 self.go(Phase::Hooking, t);
             }
             Phase::Hooking if on => {
