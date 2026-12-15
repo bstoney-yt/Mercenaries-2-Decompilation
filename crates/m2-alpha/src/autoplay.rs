@@ -286,6 +286,13 @@ const LASER_WALK: f32 = 40.0;
 const LASER_NEAR: f32 = 12.0;
 const LASER_OFF: f32 = 3.0;
 const LASER_TRIES: u32 = 3;
+/// The contract's nuke (PmcCon004) is lased only where its beam ends
+/// within this of the target's own place across the ground (metres): the
+/// script wants the burst within 20 m of it, measured flat, and a miss
+/// cancels the contract. Less than the script's, for the bomb's own error
+/// (tuning, as are its rings: out of the burst's 50 m).
+const NUKE_NEAR: f32 = 14.0;
+const NUKE_RINGS: [f32; 5] = [58.0, 64.0, 70.0, 76.0, 84.0];
 /// Blowing something up, in range this long (seconds) without a shot
 /// (something in the way, or her aim never settling), she goes where she
 /// can fire from: on rings this far out (metres), inside the rockets' and
@@ -1384,6 +1391,12 @@ pub struct Autoplay {
     /// What the scripts score that her laser found no line to from within
     /// her bounds: not struck again ([`strike_knot`] passes it over).
     unlased: Vec<u32>,
+    /// The nuke's: where its beam is to end, the spot she makes for to
+    /// see it, how long she has made for it, and the spots given up.
+    nuke_mark: Option<Vec3>,
+    nuke_spot: Option<Vec3>,
+    nuke_walked: f32,
+    nuke_tried: Vec<Vec3>,
     /// Seconds one following her has been left behind.
     left_behind: f32,
     /// When a driven vehicle's fall was last logged, seconds ([`Self::watch_fall`]).
@@ -5150,6 +5163,123 @@ impl Autoplay {
         None
     }
 
+    /// The contract's nuke, from where its beam can end near enough to the
+    /// middle of what it is for ([`NUKE_NEAR`]): goes there, takes it out
+    /// and holds the laser on that point. `None` while there is none to
+    /// call, or she is still far off, or the menu is up (the strike's own
+    /// steps do).
+    fn nuke(&mut self, game: &mut Game, here: Vec3, dt: f32) -> Option<Intent> {
+        let Some(Goal::Blast { target, .. }) = self.goal else {
+            return None;
+        };
+        let middle = game.scene.props.get(target)?.0.position;
+        let flat = |a: Vec3| a.with_y(0.0).distance(middle.with_y(0.0));
+        let eye = here + Vec3::Y * 1.6;
+        match game.support.phase {
+            Phase::Idle => {
+                let i = game
+                    .support
+                    .entries()
+                    .iter()
+                    .position(|e| matches!(e, Entry::Stocked(s) if s.key.contains("Nuke")))?;
+                if flat(here) > CALL_FROM.1
+                    || self
+                        .laser_called
+                        .is_some_and(|t| self.clock - t < LASER_AGAIN)
+                {
+                    return None;
+                }
+                let physics = &game.scene.world.as_ref()?.physics;
+                let mark = nuke_mark(physics, eye, middle);
+                if let Some(mark) = mark.filter(|_| flat(here) > NUKE_RINGS[0] - ARRIVE) {
+                    eprintln!(
+                        "autoplay {:.1} s: the nuke's laser from {here:.1} onto {mark:.1}, {:.0} m from the middle",
+                        self.clock,
+                        flat(mark)
+                    );
+                    self.nuke_mark = Some(mark);
+                    self.nuke_spot = None;
+                    self.laser_off = 0.0;
+                    self.laser_called = Some(self.clock);
+                    game.support.selected = i;
+                    let mut intent = Intent::default();
+                    intent.trigger.support = true;
+                    return Some(intent);
+                }
+                // A spot she doesn't reach, or sees nothing from.
+                self.nuke_walked += dt;
+                if let Some(spot) = self.nuke_spot
+                    && (self.nuke_walked > LASER_WALK
+                        || spot.with_y(0.0).distance(here.with_y(0.0)) <= ARRIVE)
+                {
+                    self.nuke_tried.push(spot);
+                    self.nuke_spot = None;
+                }
+                if self.nuke_spot.is_none() {
+                    self.nuke_walked = 0.0;
+                    self.nuke_spot = nuke_spot(physics, middle, here, &self.nuke_tried);
+                    eprintln!(
+                        "autoplay {:.1} s: no line for the nuke's laser from {here:.1}: {} ({} given up)",
+                        self.clock,
+                        self.nuke_spot
+                            .map_or("nowhere has one".to_owned(), |s| format!("going to {s:.1}")),
+                        self.nuke_tried.len()
+                    );
+                    if self.nuke_spot.is_none() {
+                        self.nuke_tried.clear();
+                        // Not asked again every tick.
+                        self.laser_called = Some(self.clock);
+                    }
+                }
+                let spot = self.nuke_spot?;
+                Some(self.walk(game, spot, ARRIVE - 1.0, dt))
+            }
+            Phase::Designating {
+                aim: Aim::Laser,
+                held,
+                ..
+            } => {
+                let mark = self.nuke_mark?;
+                // A hit puts it away before the lock: soon again then.
+                let locked = held >= crate::support::LASE_TIME;
+                self.laser_called = Some(
+                    self.clock
+                        + if locked {
+                            LASER_FLIGHT - LASER_AGAIN
+                        } else {
+                            0.0
+                        },
+                );
+                let (world, p) = (game.scene.world.as_ref()?, game.scene.player.as_ref()?);
+                let end = Combat::aim_point(&world.physics, &game.scene.people, p, None);
+                let lands = flat(end) < NUKE_NEAR;
+                self.laser_off = if lands { 0.0 } else { self.laser_off + dt };
+                let mut intent = Intent {
+                    look: aim(p, mark, dt).0,
+                    ..Intent::default()
+                };
+                intent.trigger.fire = lands;
+                if self.laser_off > LASER_OFF {
+                    // Something stands in the beam: put away, from
+                    // another spot.
+                    eprintln!(
+                        "autoplay {:.1} s: the nuke's laser ends at {end:.1}, {:.0} m from the middle: another spot",
+                        self.clock,
+                        flat(end)
+                    );
+                    self.nuke_mark = None;
+                    self.nuke_tried.push(here);
+                    self.laser_called = None;
+                    self.laser_off = 0.0;
+                    intent.trigger.fire = false;
+                    intent.trigger.support = true;
+                }
+                Some(intent)
+            }
+            _ => None,
+        }
+    }
+
     fn strike(&mut self, game: &mut Game, at: Vec3, dt: f32) -> Intent {
         let flat = |a: Vec3| a.with_y(0.0).distance(at.with_y(0.0));
         if let Some(i) = game.scene.player.as_ref().and_then(|p| p.driving) {
@@ -5177,6 +5307,9 @@ impl Autoplay {
         };
         let here = p.character.position;
         let d = flat(here);
+        if let Some(intent) = self.nuke(game, here, dt) {
+            return intent;
+        }
         let support = &game.support;
         let step = match support.phase {
             Phase::Idle => "idle",
@@ -6724,6 +6857,65 @@ fn vantage(
         }
         if best.is_some_and(|(c, _)| c < 100.0) {
             break;
+        }
+    }
+    best.map(|(_, s)| s)
+}
+
+/// Where a laser from `eye` can end nearest the middle of what stands at
+/// `middle`, across the ground: within [`NUKE_NEAR`] of it, on the first
+/// thing the beam meets.
+fn nuke_mark(physics: &Physics, eye: Vec3, middle: Vec3) -> Option<Vec3> {
+    let flat = |a: Vec3| a.with_y(0.0).distance(middle.with_y(0.0));
+    let mut best: Option<Vec3> = None;
+    for up in 0..16 {
+        for across in -2..=2 {
+            let side = (middle - eye)
+                .with_y(0.0)
+                .normalize_or(Vec3::X)
+                .cross(Vec3::Y);
+            let to = middle + Vec3::Y * (4.0 * up as f32 + 1.0) + side * (4.0 * across as f32);
+            let dir = (to - eye).normalize_or_zero();
+            let Some((d, _)) = physics.cast_ray(eye, dir, to.distance(eye) + NUKE_NEAR) else {
+                continue;
+            };
+            let end = eye + dir * d;
+            if flat(end) < NUKE_NEAR - 1.0 && best.is_none_or(|b| flat(end) < flat(b)) {
+                best = Some(end);
+            }
+        }
+    }
+    best
+}
+
+/// The spot nearest `from` on [`NUKE_RINGS`] round `middle` with a
+/// [`nuke_mark`], on flat dry ground (her own level first), not near one
+/// `tried`.
+fn nuke_spot(physics: &Physics, middle: Vec3, from: Vec3, tried: &[Vec3]) -> Option<Vec3> {
+    let mut best: Option<(f32, Vec3)> = None;
+    for r in NUKE_RINGS {
+        for k in 0..36 {
+            let a = k as f32 * std::f32::consts::TAU / 36.0;
+            let top = Vec3::new(
+                middle.x + r * a.sin(),
+                middle.y.max(from.y) + 30.0,
+                middle.z + r * a.cos(),
+            );
+            let Some((d, n)) = physics.cast_ray(top, Vec3::NEG_Y, 120.0) else {
+                continue;
+            };
+            let spot = top - Vec3::Y * d;
+            if n.y < 0.7 || spot.y < WATERLINE + 0.3 || tried.iter().any(|t| t.distance(spot) < 4.0)
+            {
+                continue;
+            }
+            let climb = (spot.y - from.y).abs();
+            let cost = from.distance(spot) + if climb > VANTAGE_CLIMB { 100.0 } else { 0.0 };
+            if best.is_none_or(|(c, _)| cost < c)
+                && nuke_mark(physics, spot + Vec3::Y * 1.6, middle).is_some()
+            {
+                best = Some((cost, spot));
+            }
         }
     }
     best.map(|(_, s)| s)
@@ -8827,6 +9019,42 @@ mod tests {
             (BLAST_RANGE.0..BLAST_RANGE.1).contains(&d),
             "{spot} is {d:.1} m off"
         );
+    }
+
+    /// PmcCon004's bunker is deep: its front is over 20 m from its middle,
+    /// so a beam on the front is a miss for the script.
+    #[test]
+    fn the_nukes_laser_ends_near_the_middle_or_not_at_all() {
+        use m2_engine::{CollisionShape, StaticKey};
+        let mut p = Physics::new();
+        let quad = |a: Vec3, b: Vec3, c: Vec3, d: Vec3| {
+            CollisionShape::mesh(&[a, b, c, d], &[[0, 1, 2], [0, 2, 3]]).unwrap()
+        };
+        let (v, w) = (Vec3::new, 100.0);
+        let ground = quad(v(-w, 0.0, -w), v(w, 0.0, -w), v(w, 0.0, w), v(-w, 0.0, w));
+        p.add_static(StaticKey::Cell(1), &ground, Vec3::ZERO, Quat::IDENTITY);
+        // A wall 20 m high, 30 m in front of the middle to +z only, and
+        // a tower's face 5 m from it.
+        let wall = quad(
+            v(-w, 0.0, 30.0),
+            v(w, 0.0, 30.0),
+            v(w, 20.0, 30.0),
+            v(-w, 20.0, 30.0),
+        );
+        p.add_static(StaticKey::Cell(2), &wall, Vec3::ZERO, Quat::IDENTITY);
+        let face = quad(
+            v(-5.0, 0.0, -5.0),
+            v(5.0, 0.0, -5.0),
+            v(5.0, 9.0, -5.0),
+            v(-5.0, 9.0, -5.0),
+        );
+        p.add_static(StaticKey::Cell(3), &face, Vec3::ZERO, Quat::IDENTITY);
+        p.step(1.0 / 60.0);
+        assert_eq!(nuke_mark(&p, v(0.0, 1.6, 60.0), Vec3::ZERO), None);
+        let mark = nuke_mark(&p, v(0.0, 1.6, -60.0), Vec3::ZERO).expect("the open side");
+        assert!(mark.with_y(0.0).length() < NUKE_NEAR, "{mark}");
+        let spot = nuke_spot(&p, Vec3::ZERO, v(0.0, 0.0, 60.0), &[]).expect("round the wall");
+        assert!(spot.z < 30.0 && spot.with_y(0.0).length() > 50.0, "{spot}");
     }
 
     // Stalled at one spot again and again, she backs out the other way
