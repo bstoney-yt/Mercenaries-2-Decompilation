@@ -1381,6 +1381,9 @@ pub struct Autoplay {
     /// Spots for a clear line she gave up on; after [`LASER_TRIES`] she
     /// calls from where she is (the laser is held only while it lands).
     laser_failed: u32,
+    /// What the scripts score that her laser found no line to from within
+    /// her bounds: not struck again ([`strike_knot`] passes it over).
+    unlased: Vec<u32>,
     /// Seconds one following her has been left behind.
     left_behind: f32,
     /// When a driven vehicle's fall was last logged, seconds ([`Self::watch_fall`]).
@@ -2366,8 +2369,17 @@ impl Autoplay {
         // on PmcJob001's targets for 600 s instead of taking it again).
         if self.on_offer.is_empty()
             && self.strike_scored(game)
-            && let Some((target, at, n)) =
-                strike_knot(&self.death_watched, &self.keep, game.focus())
+            && let Some((target, at, n)) = strike_knot(
+                &self
+                    .death_watched
+                    .iter()
+                    .filter(|(g, _)| !self.unlased.contains(g))
+                    .copied()
+                    .collect::<Vec<_>>(),
+                &self.keep,
+                game.focus(),
+                call_reach(&game.support.entries()),
+            )
         {
             return Some((
                 Goal::Blast { target, at },
@@ -5193,6 +5205,7 @@ impl Autoplay {
             .is_some_and(|t| self.clock - t < STOCK_CALL_WAIT);
         let inbound = support.inbound().is_some();
         let has_line = strike_line(&support.entries()).is_some();
+        let far = call_reach(&support.entries());
         let waiting = support.phase == Phase::Idle && (inbound || calling || !has_line);
         if waiting || support.phase == Phase::Idle {
             if d < CALL_FROM.0 {
@@ -5217,8 +5230,8 @@ impl Autoplay {
                     ..Intent::default()
                 };
             }
-            if d > CALL_FROM.1 {
-                return self.walk(game, at, CALL_FROM.1 - 15.0, dt);
+            if d > far {
+                return self.walk(game, at, far - 15.0, dt);
             }
         }
         let mut intent = Intent::default();
@@ -5270,7 +5283,8 @@ impl Autoplay {
                                         LASER_SHORT,
                                     )
                                 })
-                            });
+                            })
+                            .filter(|&s| within(&self.keep, s));
                         if spot != self.laser_spot {
                             self.laser_since = self.clock;
                             eprintln!(
@@ -5390,9 +5404,19 @@ impl Autoplay {
                 if self.laser_off > LASER_OFF {
                     self.laser_off = 0.0;
                     self.tried.push(here);
-                    self.laser_spot = game.scene.world.as_ref().and_then(|w| {
-                        vantage(&w.physics, at, here, &self.tried, &LASER_RINGS, LASER_SHORT)
-                    });
+                    // Only a spot inside her bounds: one outside them she
+                    // is held short of where she stands, and each new one
+                    // started her tries over (main 1deb447d's PmcCon018:
+                    // kept on the HQ roof, she held her laser off its
+                    // second target from 36 s to 900 s and never fired).
+                    self.laser_spot = game
+                        .scene
+                        .world
+                        .as_ref()
+                        .and_then(|w| {
+                            vantage(&w.physics, at, here, &self.tried, &LASER_RINGS, LASER_SHORT)
+                        })
+                        .filter(|&s| within(&self.keep, s));
                     self.laser_since = self.clock;
                     // Nowhere left to see it from (the contract sweep's
                     // AllCon001 stood 1,000 s lasing beside a plane's
@@ -5404,6 +5428,28 @@ impl Autoplay {
                             self.clock, self.laser_failed
                         );
                     }
+                }
+                // Nowhere to see one of the scripts' scored things from
+                // (#1400's PmcCon018 check: lased as it stood, her laser
+                // marked the roof's own edge 5 m off, the strike counted
+                // and hurt her, and the points fell short): another of
+                // them instead, the tries begun again.
+                if !lands
+                    && self.laser_failed >= LASER_TRIES
+                    && let Some(Goal::Blast { target, .. }) = self.goal
+                    && self.death_watched.iter().any(|(g, _)| *g == target)
+                {
+                    eprintln!(
+                        "autoplay {:.1} s: no line for the laser to {target:#x} from within her bounds: another of what the scripts score",
+                        self.clock
+                    );
+                    self.unlased.push(target);
+                    self.laser_failed = 0;
+                    self.laser_off = 0.0;
+                    self.laser_spot = None;
+                    self.tried.clear();
+                    self.goal = None;
+                    return intent;
                 }
                 let lands = lands || self.laser_failed >= LASER_TRIES;
                 if !lands
@@ -7618,41 +7664,104 @@ fn lob_reach(gl: &crate::combat::Rifle) -> Option<f32> {
     Some(speed * speed / m2_engine::physics::GRAVITY + radius)
 }
 
-/// A strike's reach for counting what it takes with it (metres; invented:
-/// about a laser strike's blast).
-const KNOT_REACH: f32 = 15.0;
+/// A strike's reach for counting what it takes with it (metres): the
+/// practice bomb's wider blast, `Explosion (Grenade Frag)`, 12 m in the
+/// data.
+const KNOT_REACH: f32 = 12.0;
+/// What goes up takes what stands this near it along (metres; invented:
+/// of 5 to 12 the one that best gives what PmcCon018's first strike took,
+/// 24 of its 28 things).
+const CHAIN_REACH: f32 = 9.0;
+/// A laser is held on a target from as far as this (metres; invented: the
+/// laser itself goes as far as her sight, where the satellite's view, which
+/// [`CALL_FROM`] goes by, ends 100 m from her).
+const LASER_FROM: f32 = 130.0;
 
-/// Of `watched` (what the scripts wait to die, and where), the one with
-/// the most others within [`KNOT_REACH`] that she can call a strike on
-/// from within `keep` (all, if none is kept): inside it, or within
-/// [`CALL_FROM`]'s farthest of where she can stand nearest it inside
-/// ([`keep_goal`] from `here`). It, where, and how many it takes in;
-/// `None` for none.
+/// From how far off she calls the strike her menu has for her
+/// ([`strike_line`]), metres.
+fn call_reach(entries: &[Entry<'_>]) -> f32 {
+    match strike_line(entries).and_then(|i| entries.get(i)) {
+        Some(Entry::Stocked(s)) if s.key.to_ascii_lowercase().contains("laser") => LASER_FROM,
+        _ => CALL_FROM.1,
+    }
+}
+
+/// Of `watched` (what the scripts wait to die, and where), the one a
+/// strike on which takes the most with it, that she can call one on from
+/// within `keep` (all, if none is kept): inside it, or within `reach` of
+/// where she can stand nearest it inside ([`keep_goal`] from `here`). It,
+/// where, and how many it takes: what stands within [`KNOT_REACH`] of it,
+/// and of what the scripts spawned, each that stands within
+/// [`CHAIN_REACH`] of another that goes. `None` for none.
 ///
 /// PmcCon018's targets all stand 64 to 151 m outside its 27 x 17 m
 /// region on the PMC HQ roof, which the script keeps her in while she
 /// destroys them (the porting thread's reading of script 2a2114bc, line
 /// 809); kept to targets inside it, she had none to strike and walked to
-/// its marker instead.
-fn strike_knot(watched: &[(u32, Vec3)], keep: &[Keep], here: Vec3) -> Option<(u32, Vec3, usize)> {
+/// its marker instead. And its two strikes are all she gets, 15 s before
+/// the script counts up (line 550): of 60 points four checks of #1400 made
+/// 43 to 54, the first strike's fire going from barrel to barrel and the
+/// second put on what stood alone, the rest past [`CALL_FROM`].
+fn strike_knot(
+    watched: &[(u32, Vec3)],
+    keep: &[Keep],
+    here: Vec3,
+    reach: f32,
+) -> Option<(u32, Vec3, usize)> {
     let inside = |at: Vec3| {
         keep.is_empty()
             || keep.iter().any(|k| k.holds(at))
             || keep_goal(keep, here, at)
                 .with_y(0.0)
                 .distance(at.with_y(0.0))
-                <= CALL_FROM.1
+                <= reach
     };
-    let ours: Vec<&(u32, Vec3)> = watched.iter().filter(|(_, at)| inside(*at)).collect();
-    ours.iter()
-        .map(|(g, at)| {
-            let n = ours
+    // What the scripts spawned themselves ([`m2_game::api::FIRST_SPAWNED`]
+    // on) counts first: the contract's own targets, among the island's
+    // placed things every script waits on (#1400's PmcCon018 checks: of
+    // 1,562 watched, the knots she chose were the island's, and her
+    // second strike took 2 of the contract's barrels).
+    let theirs: Vec<Vec3> = watched
+        .iter()
+        .filter(|(g, _)| *g >= m2_game::api::FIRST_SPAWNED)
+        .map(|&(_, at)| at)
+        .collect();
+    watched
+        .iter()
+        .filter(|(_, at)| inside(*at))
+        .map(|&(g, at)| {
+            let near = watched
                 .iter()
-                .filter(|(_, b)| b.distance(*at) <= KNOT_REACH)
+                .filter(|(_, b)| b.distance(at) <= KNOT_REACH)
                 .count();
-            (*g, *at, n)
+            let direct = theirs
+                .iter()
+                .filter(|b| b.distance(at) <= KNOT_REACH)
+                .count();
+            let gone = chain(&theirs, at);
+            (g, at, near - direct + gone, gone)
         })
-        .max_by(|a, b| a.2.cmp(&b.2).then(b.0.cmp(&a.0)))
+        .max_by(|a, b| a.3.cmp(&b.3).then(a.2.cmp(&b.2)).then(b.0.cmp(&a.0)))
+        .map(|(g, at, n, _)| (g, at, n))
+}
+
+/// How many of `things` a strike at `at` takes: those within
+/// [`KNOT_REACH`], and on from each those within [`CHAIN_REACH`] of it.
+fn chain(things: &[Vec3], at: Vec3) -> usize {
+    let mut gone: Vec<bool> = things
+        .iter()
+        .map(|b| b.distance(at) <= KNOT_REACH)
+        .collect();
+    let mut next: Vec<usize> = (0..things.len()).filter(|&i| gone[i]).collect();
+    while let Some(i) = next.pop() {
+        for j in 0..things.len() {
+            if !gone[j] && things[j].distance(things[i]) <= CHAIN_REACH {
+                gone[j] = true;
+                next.push(j);
+            }
+        }
+    }
+    gone.into_iter().filter(|g| *g).count()
 }
 
 /// Seconds she leaves the menu shut after calling one of the scripts'
@@ -9162,7 +9271,10 @@ mod tests {
             (7, at(498.0, 3.0)),
             (8, at(502.0, -4.0)),
         ];
-        assert_eq!(strike_knot(&watched, &[], Vec3::ZERO).map(|k| k.2), Some(4));
+        assert_eq!(
+            strike_knot(&watched, &[], Vec3::ZERO, CALL_FROM.1).map(|k| k.2),
+            Some(4)
+        );
         // Bounds round the first two knots only: the three by 100 m.
         let keep = Keep {
             guid: 9,
@@ -9174,10 +9286,16 @@ mod tests {
             centre: [0.0, 0.0],
             yaw: 0.0,
         };
-        let (_, spot, n) = strike_knot(&watched, std::slice::from_ref(&keep), Vec3::ZERO).unwrap();
+        let (_, spot, n) = strike_knot(
+            &watched,
+            std::slice::from_ref(&keep),
+            Vec3::ZERO,
+            CALL_FROM.1,
+        )
+        .unwrap();
         assert_eq!(n, 3);
         assert!(spot.x > 90.0 && spot.x < 110.0);
-        assert_eq!(strike_knot(&[], &[], Vec3::ZERO), None);
+        assert_eq!(strike_knot(&[], &[], Vec3::ZERO, CALL_FROM.1), None);
         // PmcCon018: a small roof she is kept on, every target outside it.
         // Those in calling reach of its edge are struck from there; those
         // farther are not.
@@ -9189,10 +9307,63 @@ mod tests {
             ..keep
         };
         let out = [(1, at(0.0, 80.0)), (2, at(4.0, 84.0)), (3, at(0.0, 400.0))];
-        let (g, _, n) = strike_knot(&out, std::slice::from_ref(&roof), Vec3::ZERO).unwrap();
+        let (g, _, n) =
+            strike_knot(&out, std::slice::from_ref(&roof), Vec3::ZERO, CALL_FROM.1).unwrap();
         assert!(g == 1 || g == 2);
         assert_eq!(n, 2);
-        assert_eq!(strike_knot(&out[2..], &[roof], Vec3::ZERO), None);
+        assert_eq!(
+            strike_knot(&out[2..], &[roof], Vec3::ZERO, CALL_FROM.1),
+            None
+        );
+        // Of two knots, the one of what the scripts spawned, though
+        // smaller.
+        let s = m2_game::api::FIRST_SPAWNED;
+        let mixed = [
+            (1, at(0.0, 0.0)),
+            (2, at(1.0, 0.0)),
+            (3, at(2.0, 0.0)),
+            (s, at(300.0, 0.0)),
+            (s + 1, at(301.0, 0.0)),
+        ];
+        assert_eq!(
+            strike_knot(&mixed, &[], Vec3::ZERO, CALL_FROM.1).map(|k| k.2),
+            Some(2)
+        );
+    }
+
+    /// PmcCon018's two strikes: the one that sets off a row of barrels,
+    /// not the one with more beside it that go no further; and the laser
+    /// reaches past where the satellite's view does.
+    #[test]
+    fn a_strike_goes_where_it_spreads_furthest() {
+        let s = m2_game::api::FIRST_SPAWNED;
+        let at = |x: f32, z: f32| Vec3::new(x, 0.0, z);
+        let mut things = vec![
+            (s, at(0.0, 0.0)),
+            (s + 1, at(3.0, 0.0)),
+            (s + 2, at(0.0, 3.0)),
+            (s + 3, at(3.0, 3.0)),
+        ];
+        things.extend((0..8).map(|k| (s + 10 + k, at(200.0 + 8.0 * k as f32, 0.0))));
+        let (g, _, n) = strike_knot(&things, &[], Vec3::ZERO, CALL_FROM.1).unwrap();
+        assert!(g >= s + 10 && n == 8, "{g:#x} takes {n}");
+        // A gap wider than it spreads over ends it.
+        let spots: Vec<Vec3> = [0.0, 8.0, 16.0, 30.0].map(|x| at(x, 0.0)).to_vec();
+        assert_eq!(chain(&spots, at(0.0, 0.0)), 3);
+        let roof = Keep {
+            guid: 9,
+            region: m2_assets::region::Region {
+                flags: 0,
+                unk_0x04: 0,
+                corners: vec![[-14.0, -9.0], [14.0, -9.0], [14.0, 9.0], [-14.0, 9.0]],
+            },
+            centre: [0.0, 0.0],
+            yaw: 0.0,
+        };
+        let out = [(s, at(0.0, 120.0))];
+        let keep = std::slice::from_ref(&roof);
+        assert_eq!(strike_knot(&out, keep, Vec3::ZERO, CALL_FROM.1), None);
+        assert!(strike_knot(&out, keep, Vec3::ZERO, LASER_FROM).is_some());
     }
 
     /// PmcCon034's 11-27 check: 3 m from her spot, the statue in her
