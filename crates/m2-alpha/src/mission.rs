@@ -10777,7 +10777,21 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
             match (on, game.arrival) {
                 (true, None) => eprintln!("arrival: the scripts put the loading screen up"),
                 (false, Some(t)) => {
-                    eprintln!("arrival: the scripts took the loading screen down after {t:.1} s");
+                    let at = game
+                        .scene
+                        .player
+                        .as_ref()
+                        .map_or(Vec3::ZERO, |p| p.character.position);
+                    eprintln!(
+                        "arrival: the scripts took the loading screen down at [{:.0}, {:.0}] after {t:.1} s ({})",
+                        at.x,
+                        at.z,
+                        if game.place_loading() {
+                            "still loading"
+                        } else {
+                            "nothing loading"
+                        }
+                    );
                 }
                 _ => {}
             }
