@@ -91,6 +91,7 @@ mod hijack;
 mod homing;
 mod input;
 mod jobs;
+mod jump_check;
 mod keytable;
 mod ladders;
 mod loading;
@@ -537,6 +538,8 @@ struct Options {
     /// With `--screenshot` on foot and `--gait`: she goes on this long
     /// (seconds, default 3), logging where she is each second.
     walk_seconds: Option<f32>,
+    /// `--jump-check`: her feet at take-off ([`jump_check`]).
+    jump_check: bool,
     /// `--knock-nearest <s>` with `--screenshot` on foot: that many
     /// seconds in, she is put 1.2 m from the nearest person, facing
     /// them, and bashes them a fifth of a second after; then each second
@@ -1458,6 +1461,7 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
             }
             "--gates" => o.gates = true,
             "--marker-test" => o.marker_test = true,
+            "--jump-check" => o.jump_check = true,
             "--walk-seconds" => o.walk_seconds = Some(value()?.parse()?),
             "--part-destroy-check" => {
                 o.part_destroy_check = true;
@@ -3984,6 +3988,16 @@ fn screenshot(
         )?;
     } else if options.stagger_check && game.on_foot && game.scene.player.is_some() {
         stagger_check(&mut game);
+    } else if options.jump_check && game.on_foot && game.scene.player.is_some() {
+        let mut i = 0u32;
+        jump_check::run(&mut game, tick, |game, intent| {
+            game.step(intent, tick);
+            i += 1;
+            if i.is_multiple_of(30) {
+                render(&mut backend, game, fov, aspect, None)?;
+            }
+            Ok(())
+        })?;
     } else if options.disguise_check {
         disguise_check();
     } else if options.photo_check && game.on_foot && game.scene.player.is_some() {
