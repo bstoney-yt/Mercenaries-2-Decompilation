@@ -83,10 +83,8 @@ pub fn thrown_gravity(scale: f32) -> f32 {
 
 /// How near two bodies come before their contact points are made, m: the
 /// world's collision tolerance. A contact made this far out holds the
-/// bodies off before they meet, so a fast body is stopped at the surface
-/// rather than found 0.1-0.2 m inside it and pushed back out (Rapier's
-/// own 0.02 m let the El Grande at 10 m/s, under OilCon020's stilt house,
-/// sink into the house and its goods and be thrown back out).
+/// bodies off before they meet (Rapier's own is 0.02 m, in which a body
+/// at 10 m/s, 0.17 m a step, is first found inside what it meets).
 ///
 /// From the 360 code: the world's set-up (0x82164A58) fills its
 /// `hkpWorldCinfo` from the defaults (0x82630380), which store 0.1
@@ -13600,8 +13598,8 @@ mod tests {
     // Rapier's contact recovery from their 0.1-0.3 m overlaps. The 360
     // recovers penetration through Havok's solver (tau 0.9, damping 1.1,
     // four iterations, 0x82630228), which is not yet matched here (its
-    // 0.1 tolerance is: [`COLLISION_TOLERANCE`]; 1.9 m with it); Xenia settle3 had woken crates move 0.24-0.50 m
-    // and none come off.
+    // 0.1 tolerance is: [`COLLISION_TOLERANCE`]; 1.9 m with it); Xenia
+    // settle3 had woken crates move 0.24-0.50 m and none come off.
     #[test]
     #[ignore = "open: Havok's penetration recovery for woken overlapping goods is not yet matched"]
     fn overlapping_goods_on_a_woken_truck_stay_on_their_bed() {
