@@ -19348,10 +19348,11 @@ fn clear_run(
                 .cast_ray(from, (to - from).normalize_or(way), 14.0)
                 .is_some_and(|(d, _)| (10.5..=12.5).contains(&d));
             // And the lane itself free of any placed object or building,
-            // from where the car stands to 2 m short of the prop: a ray
-            // from inside a wall doesn't see it (q740d: the car was put
-            // inside a building's member and held at full throttle).
-            let lane = (0..=10).all(|k| {
+            // from behind the car to 2 m short of the prop: a ray from
+            // inside a wall doesn't see it (q740d: the car was put inside a
+            // building's member and held at full throttle; the 4d5de36e
+            // run: its tail in a bench, which turned it off its line).
+            let lane = (-3..=10).all(|k| {
                 let c = start + way * (k as f32);
                 physics.box_clear(
                     c + Vec3::new(-1.3, 0.4, -1.3),
@@ -19372,6 +19373,16 @@ fn clear_run(
         }
     }
     None
+}
+
+/// The steering (right positive) that keeps a car at `car` headed for
+/// `at`: full at 30 degrees off, none once it is nearly on it or past it.
+fn steer_at(car: m2_math::glam::Mat4, at: m2_math::glam::Vec3) -> f32 {
+    let to = car.inverse().transform_point3(at);
+    if to.z < 3.0 {
+        return 0.0;
+    }
+    (-to.x.atan2(to.z) / std::f32::consts::FRAC_PI_6).clamp(-1.0, 1.0)
 }
 
 /// What became of a prop a car was driven at.
@@ -19439,7 +19450,18 @@ impl Knock {
 
 #[cfg(test)]
 mod knock_tests {
-    use super::Knock;
+    use super::{Knock, steer_at};
+    use m2_math::glam::{Mat4, Vec3};
+
+    #[test]
+    fn the_check_steers_for_the_box_until_it_is_on_it() {
+        let car = Mat4::from_rotation_y(std::f32::consts::FRAC_PI_2);
+        // Facing +x: its right is +z.
+        assert_eq!(steer_at(car, Vec3::new(10.0, 0.0, 0.0)).abs(), 0.0);
+        assert!(steer_at(car, Vec3::new(10.0, 0.0, 2.0)) > 0.2);
+        assert!(steer_at(car, Vec3::new(10.0, 0.0, -2.0)) < -0.2);
+        assert_eq!(steer_at(car, Vec3::new(2.0, 0.0, 2.0)), 0.0, "on it");
+    }
 
     #[test]
     fn a_low_box_passes_only_when_it_is_shoved_and_the_car_stays_up() {
@@ -19741,8 +19763,11 @@ fn prop_bodies_check(
             .as_ref()
             .map_or(0.0, |w| w.physics.vehicle_speed(car));
         let throttle = if speed < 12.0 { 1.0 } else { 0.0 };
+        let steer = (game.scene.world.as_ref())
+            .and_then(|w| w.physics.vehicle_transform(car))
+            .map_or(0.0, |t| steer_at(t, at));
         let intent = Intent {
-            movement: Vec2::new(0.0, throttle),
+            movement: Vec2::new(steer, throttle),
             ..Intent::default()
         };
         // Each quarter second: where it is and what its body touches
