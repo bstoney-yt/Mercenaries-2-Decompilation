@@ -18583,7 +18583,8 @@ mod gravity_check_tests {
 /// on. `prop-bodies-check: PASS` when there are some, none is awake at
 /// rest and the car moved the prop, else `FAIL`. A fake physics prop is
 /// taken before a real one, and `prop-bodies-check: knocked away: PASS`
-/// is logged when it left at half the car's top speed or more (a fake
+/// is logged when it left at a quarter of the car's top speed or more and
+/// the car was not flung on by it (a fake
 /// one was once driven through and left standing). The world is drawn as
 /// it goes (props stream in only so), and if she is at no wheel (the
 /// check runs before `--drive` seats her) she takes the nearest land
@@ -19369,22 +19370,23 @@ fn prop_bodies_check(
             .cast_ray(Vec3::new(x, from + 20.0, z), Vec3::NEG_Y, 60.0)
             .map(|(d, _)| from + 20.0 - d)
     };
-    let run = near.iter().take(60).find_map(|&(e, id, at)| {
+    let run = near.iter().take(200).find_map(|&(e, id, at)| {
         (0..8).find_map(|k| {
             let a = k as f32 * std::f32::consts::FRAC_PI_4;
             let way = Vec3::new(a.sin(), 0.0, a.cos());
             let start = at - way * 12.0;
             let floor = ground(start.x, start.z, at.y)?;
-            // Level enough, and nothing in the way at bonnet height until
-            // the prop itself.
+            // Level enough, and at bonnet height nothing in the way until
+            // the prop itself, which stands that tall: the car's hull, 0.68 m
+            // up, passed over a 0.44 m box (the ff7b676e run).
             if (floor - at.y).abs() > 1.5 {
                 return None;
             }
             let from = Vec3::new(start.x, floor + 0.8, start.z);
             let to = Vec3::new(at.x, floor + 0.8, at.z);
-            let gap = physics
+            let met = physics
                 .cast_ray(from, (to - from).normalize_or(way), 14.0)
-                .map_or(f32::MAX, |(d, _)| d);
+                .is_some_and(|(d, _)| (10.5..=12.5).contains(&d));
             // And the lane itself free of any placed object or building,
             // from where the car stands to 2 m short of the prop: a ray
             // from inside a wall doesn't see it (q740d: the car was put
@@ -19397,13 +19399,13 @@ fn prop_bodies_check(
                     |key| !matches!(key, m2_engine::StaticKey::Cell(_)),
                 )
             });
-            (gap >= 10.5 && lane).then_some((e, id, at, way, Vec3::new(start.x, floor, start.z)))
+            (met && lane).then_some((e, id, at, way, Vec3::new(start.x, floor, start.z)))
         })
     });
     let Some((e, id, at, way, start)) = run else {
         eprintln!(
             "prop-bodies-check: FAIL no body here has 12 m of open ground before it ({} looked at)",
-            near.len().min(60)
+            near.len().min(200)
         );
         return Ok(());
     };
@@ -19413,6 +19415,7 @@ fn prop_bodies_check(
         "prop-bodies-check: the car is put at {start:.1}, 12 m short of {e:#x} (fake {fake}) at {at:.1}"
     );
     let (mut prop_top, mut car_top) = (0.0f32, 0.0f32);
+    let mut closest = f32::MAX;
     let yaw = way.x.atan2(way.z);
     if let Some(world) = game.scene.world.as_mut() {
         let v = &mut game.scene.vehicles[i];
@@ -19481,14 +19484,24 @@ fn prop_bodies_check(
                 .map_or(0.0, |(v, _)| v.dot(way));
             prop_top = prop_top.max(gone);
             car_top = car_top.max(w.physics.vehicle_speed(car));
+            if let (Some(a), Some(b)) =
+                (w.physics.debris_place(id), w.physics.vehicle_transform(car))
+            {
+                closest = closest.min((a.w_axis - b.w_axis).truncate().length());
+            }
         }
     }
     let Some(world) = game.scene.world.as_ref() else {
         return Ok(());
     };
     eprintln!(
-        "prop-bodies-check: knocked away: {} (fake {fake}; the prop's top speed {prop_top:.1} m/s, the car's {car_top:.1})",
-        if prop_top >= 0.5 * car_top && car_top > 3.0 {
+        "prop-bodies-check: knocked away: {} (fake {fake}; the prop's top speed {prop_top:.1} m/s, the car's {car_top:.1}; \
+         {closest:.1} m between them at the closest)",
+        // A quarter: one struck off its middle spins as well (a 0.93 m box
+        // met by the hull's lower edge, headless: 0.6 of the car's speed);
+        // what a car went through without a push had 0.3 m/s. And the car
+        // takes no speed from it.
+        if prop_top >= 0.25 * car_top && (3.0..20.0).contains(&car_top) {
             "PASS"
         } else {
             "FAIL"
