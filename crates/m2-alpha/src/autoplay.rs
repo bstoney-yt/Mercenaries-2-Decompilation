@@ -3145,16 +3145,7 @@ impl Autoplay {
             _ => None,
         };
         if driving.is_none()
-            && let Some(key) = calling.clone().or_else(|| {
-                game.support.entries().into_iter().find_map(|e| match e {
-                    Entry::Stocked(s)
-                        if s.key.ends_with("Delivery") && !s.key.starts_with("SoldierDelivery") =>
-                    {
-                        Some(s.key.clone())
-                    }
-                    _ => None,
-                })
-            })
+            && let Some(key) = calling.clone().or_else(|| held_delivery(game))
             && let Some(m) = nearest(
                 live.iter()
                     .copied()
@@ -3276,6 +3267,12 @@ impl Autoplay {
             // from the drop-off 3400 s, the executive wanted within 6 m).
             if let Some((_, since)) = self.waiting.filter(|w| w.0 == m.target)
                 && !(m.kind == "deliverable" && !followers.is_empty())
+                // Nor with the scripts' delivery for it held: what is
+                // wanted there is called in, not driven (#1453's OilCon002
+                // check: the listening post came to rest outside its place
+                // and she was given another, but got in and out of a truck
+                // 32 m off, out of reach to call it in, for 950 s).
+                && !(m.kind == "deliverable" && held_delivery(game).is_some())
                 && self.clock - since > TAKE_AFTER
                 && let Some(i) = vehicles
                     .iter()
@@ -7048,6 +7045,20 @@ fn may_strike(denied: &[u32], target: u32) -> bool {
     !denied.contains(&target)
 }
 
+/// The scripts' delivery she holds to call in at a place, if any.
+fn held_delivery(game: &Game) -> Option<String> {
+    game.support.entries().into_iter().find_map(|e| match e {
+        Entry::Stocked(s) if is_place_delivery(&s.key) => Some(s.key.clone()),
+        _ => None,
+    })
+}
+
+/// Whether the support item `key` is a load the scripts want at a place
+/// (OilCon002's "OilCon002_Delivery"), not soldiers for her.
+fn is_place_delivery(key: &str) -> bool {
+    key.ends_with("Delivery") && !key.starts_with("SoldierDelivery")
+}
+
 /// What she does first towards calling in a strike: driving, gets there
 /// in her vehicle; swimming, gets out of the water (she can't call support
 /// from it: AllCon003 on #631's check trod water 950 s by its third AA
@@ -8262,6 +8273,13 @@ impl Delivery {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_load_for_a_place_is_told_from_soldiers_and_strikes() {
+        assert!(is_place_delivery("OilCon002_Delivery"));
+        assert!(!is_place_delivery("SoldierDelivery"));
+        assert!(!is_place_delivery("OC_ClusterBomb"));
+    }
 
     // The Piranha's driver's seat (from samples, `vehicleseats`): got in
     // by `5a5610d8` (no entrance of the boat's) or `004fa930`, got out of
