@@ -286,6 +286,9 @@ const LASER_TRIES: u32 = 3;
 /// can fire from: on rings this far out (metres), inside the rockets' and
 /// the grenades' ranges. Invented.
 const BLAST_BLOCKED: f32 = 8.0;
+/// Within the scripts' bounds sooner: there the contract's clock runs and
+/// the next spot is a few steps off. Invented.
+const BLAST_BLOCKED_KEPT: f32 = 2.0;
 const BLAST_RINGS: [f32; 4] = [20.0, 26.0, 32.0, 38.0];
 const LOB_RINGS: [f32; 3] = [16.0, 22.0, 28.0];
 /// A shot meeting something within this of what she is blowing up meets
@@ -4765,7 +4768,13 @@ impl Autoplay {
             // Near enough once she gets no nearer (round 35's AllCon002:
             // stopped 3 m off, each such spot given up as unreached).
             let close = off < 2.0 * ARRIVE && self.since_moved() > SPOT_GIVE_UP;
-            if off >= ARRIVE && !close {
+            // Within the scripts' bounds the spots are a step or two apart.
+            let arrive = if self.keep.is_empty() {
+                ARRIVE
+            } else {
+                PERCH_ARRIVE
+            };
+            if off >= arrive && !close {
                 // One she gets no nearer to (round 28's AllCon002: 6 m short
                 // of it, 2000 s of hops on the spot): another.
                 if self.since_moved() > SPOT_GIVE_UP {
@@ -4779,7 +4788,7 @@ impl Autoplay {
                     self.fresh_headway();
                 } else {
                     self.arrived = None;
-                    return self.walk(game, spot, 1.0, dt);
+                    return self.walk(game, spot, arrive.min(1.0) * 0.5, dt);
                 }
             }
             // Under it or over it (round 6's AllCon002: a roof by the
@@ -4884,9 +4893,50 @@ impl Autoplay {
         } else {
             self.blocked += dt;
         }
-        if self.blocked > BLAST_BLOCKED {
+        if self.blocked > blast_patience(!self.keep.is_empty()) {
             if let Some((_, s)) = self.blast_spot {
                 self.tried.push(s);
+            }
+            // Within the scripts' bounds: from a spot on her own level
+            // inside them, else another target for now. The rings' spots
+            // lie outside, where she isn't let go (PmcCon032 on #1422's
+            // first check: on the guard tower, its rail between her and a
+            // statue 20 m off, a spot down on the range picked and 500 s
+            // stood where she was).
+            if !self.keep.is_empty() {
+                self.blocked = 0.0;
+                self.steady = 0.0;
+                self.fresh_headway();
+                self.blast_spot = game
+                    .scene
+                    .world
+                    .as_ref()
+                    .filter(|_| self.tried.len() < PERCH_TRIES)
+                    .and_then(|w| {
+                        perch(
+                            &w.physics,
+                            &target_points(game, target, at),
+                            here,
+                            &self.tried,
+                            &self.keep,
+                        )
+                    })
+                    .map(|s| (target, s));
+                match self.blast_spot {
+                    Some((_, s)) => eprintln!(
+                        "autoplay {:.1} s: no shot at {} from {here:.1}: to {s:.1}, within her bounds",
+                        self.clock, self.what
+                    ),
+                    None => {
+                        eprintln!(
+                            "autoplay {:.1} s: no shot at {} from within her bounds: another for {KEEP_PASS} s",
+                            self.clock, self.what
+                        );
+                        self.passed.push((target, self.clock + KEEP_PASS));
+                        self.tried.clear();
+                    }
+                }
+                return Intent::default();
             }
             self.blocked = 0.0;
             self.fresh_headway();
@@ -7384,6 +7434,16 @@ fn ground_drop(physics: &m2_engine::physics::Physics, m: Mat4, ahead: f32) -> f3
     match (ground(here), ground(here + flat * ahead)) {
         (Some(a), Some(b)) => a - b,
         _ => 0.0,
+    }
+}
+
+/// How long she aims with no shot before she looks for another spot to
+/// blow a target up from, seconds; `kept`: within the scripts' bounds.
+fn blast_patience(kept: bool) -> f32 {
+    if kept {
+        BLAST_BLOCKED_KEPT
+    } else {
+        BLAST_BLOCKED
     }
 }
 
