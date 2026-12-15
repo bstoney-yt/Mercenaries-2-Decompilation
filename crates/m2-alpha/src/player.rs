@@ -1523,6 +1523,11 @@ impl Player {
         )
     }
 
+    /// In a jump or a fall, its landing included.
+    pub fn leaping(&self) -> bool {
+        self.leap != Leap::No
+    }
+
     pub fn drop_at(&mut self, at: Vec3) {
         self.character.position = at;
         self.character.velocity = Vec3::ZERO;

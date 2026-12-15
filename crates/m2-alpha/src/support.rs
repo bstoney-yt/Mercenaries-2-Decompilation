@@ -366,6 +366,54 @@ pub struct Call {
     pub pda: bool,
     /// Where the crosshair is on (for the laser).
     pub aim_at: Option<Vec3>,
+    /// The support keys don't open the menu now ([`Gate::no_menu`]).
+    pub no_menu: bool,
+    /// What is open is put away ([`Gate::shut`]).
+    pub shut: bool,
+}
+
+/// What keeps her from the support menu, besides the script's input lock
+/// and dialog boxes, which take all her keys.
+///
+/// From the 360 code: her on-foot handler (0x824333E0) posts the menu's
+/// `Enter` on a fresh d-pad up or down, unless her action is one of a
+/// jump's (`JumpTakeoffMoving`, `JumpTakeoffStationary`, `Jump`,
+/// `JumpLandMoving`, `JumpLandStationary`, `Fall`), she carries someone
+/// (human record flag 0x10; it then posts the menu's `Exit`) or she is
+/// paired with whoever she subdues (flag 0x40). In cinematic mode its
+/// layer (vtable 0x820ECB50, priority 0x12, mask 0x7FFFFE) lies over the
+/// on-foot one (priority 0x0E) and leaves it no button.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Gate {
+    /// The scripts have her in cinematic mode: a cutscene, a briefing, a
+    /// talk with Fiona.
+    pub cinematic: bool,
+    /// Inside an HQ, the PMC's or a faction's. From the scripts:
+    /// `MrxHq.GlobalEnter` puts the HUD to sleep, the menu with it, until
+    /// `GlobalExit`. The engine still sends the `Enter` there; asleep the
+    /// menu is not drawn and never ends its opening, so it confirms
+    /// nothing. Here it just doesn't open.
+    pub hq: bool,
+    pub leaping: bool,
+    pub carrying: bool,
+    pub subduing: bool,
+}
+
+impl Gate {
+    /// Whether the support keys leave the menu shut.
+    pub fn no_menu(self) -> bool {
+        self.cinematic || self.hq || self.leaping || self.carrying || self.subduing
+    }
+
+    /// Whether what is open, in `phase`, is put away. Carrying someone
+    /// shuts the menu (the 360's `Exit`). **Invented:** a scene or an HQ
+    /// calls off the menu, the view and its wheel. The 360 posts nothing
+    /// then: their layers lie over the cinematic one and keep their
+    /// buttons. Here a scene takes every key, so a wheel left running
+    /// would beep through it with no way out.
+    pub fn shut(self, phase: Phase) -> bool {
+        self.cinematic || self.hq || (self.carrying && phase == Phase::Menu)
+    }
 }
 
 /// What came down this step, where (x, z).
@@ -754,8 +802,16 @@ impl Support {
             )
         };
         self.phase = match self.phase {
+            Phase::Viewing { .. } | Phase::Timing { .. } if call.shut => {
+                self.posts.push(TARGETTING_CANCELLED);
+                Phase::Idle
+            }
+            // Confirmed, the call is made: its check ends by itself.
+            Phase::Menu | Phase::Holding { .. } | Phase::Designating { .. } if call.shut => {
+                Phase::Idle
+            }
             _ if self.pda => self.phase,
-            Phase::Idle if support && !self.entries().is_empty() => Phase::Menu,
+            Phase::Idle if support && !call.no_menu && !self.entries().is_empty() => Phase::Menu,
             Phase::Idle => Phase::Idle,
             Phase::Menu if call.select => Phase::Idle,
             Phase::Menu if call.use_pressed => match self.chosen() {
@@ -1186,6 +1242,108 @@ mod tests {
             step(s, Call::default(), her, posts);
         }
         panic!("the needle never came round: {:?}", s.phase);
+    }
+
+    /// The support keys don't open the menu in a scene, in an HQ, in a
+    /// jump, or with someone carried or being subdued; else they do.
+    #[test]
+    fn the_menu_stays_shut_where_the_game_keeps_it_shut() {
+        let free = Gate::default();
+        let gates = [
+            Gate {
+                cinematic: true,
+                ..free
+            },
+            Gate { hq: true, ..free },
+            Gate {
+                leaping: true,
+                ..free
+            },
+            Gate {
+                carrying: true,
+                ..free
+            },
+            Gate {
+                subduing: true,
+                ..free
+            },
+        ];
+        let press = |gate: Gate, down: bool| {
+            let mut s = Support::default();
+            s.grant(Kind::SatelliteBomb, 1, None);
+            let call = Call {
+                menu: !down,
+                menu_down: down,
+                no_menu: gate.no_menu(),
+                shut: gate.shut(s.phase),
+                ..Call::default()
+            };
+            s.step(call, Vec3::ZERO, DT);
+            s.phase
+        };
+        for down in [false, true] {
+            assert_eq!(press(free, down), Phase::Menu);
+            for gate in gates {
+                assert_eq!(press(gate, down), Phase::Idle, "{gate:?}");
+            }
+        }
+    }
+
+    /// Carrying someone shuts an open menu only; a jump shuts nothing; a
+    /// scene or an HQ shuts all.
+    #[test]
+    fn what_puts_an_open_menu_away() {
+        let free = Gate::default();
+        let carrying = Gate {
+            carrying: true,
+            ..free
+        };
+        let leaping = Gate {
+            leaping: true,
+            ..free
+        };
+        let scene = Gate {
+            cinematic: true,
+            ..free
+        };
+        let hq = Gate { hq: true, ..free };
+        let held = Phase::Holding { left: 1.0 };
+        assert!(carrying.shut(Phase::Menu) && !carrying.shut(held));
+        assert!(!leaping.shut(Phase::Menu) && !free.shut(Phase::Menu));
+        for gate in [scene, hq] {
+            assert!(gate.shut(Phase::Menu) && gate.shut(held));
+        }
+    }
+
+    /// A scene starting with the timing wheel up calls it off: the view
+    /// goes, the scripts hear it cancelled, and no wedge beeps after.
+    #[test]
+    fn a_scene_silences_the_wheel() {
+        let her = Vec3::ZERO;
+        let mut s = Support::default();
+        s.grant(Kind::SatelliteBomb, 1, None);
+        let mut posts = Vec::new();
+        open_view(&mut s, her, &mut posts);
+        press_fire(&mut s, her, &mut posts);
+        assert!(matches!(s.phase, Phase::Timing { .. }));
+        let scene = Gate {
+            cinematic: true,
+            ..Gate::default()
+        };
+        let mut beeps = 0;
+        for _ in 0..400 {
+            let call = Call {
+                no_menu: scene.no_menu(),
+                shut: scene.shut(s.phase),
+                ..Call::default()
+            };
+            step(&mut s, call, her, &mut posts);
+            beeps += s.cues.len();
+        }
+        assert_eq!((s.phase, beeps), (Phase::Idle, 0));
+        assert_eq!(posts.last(), Some(&TARGETTING_CANCELLED));
+        // Nothing was dropped or spent: the bomb is still hers.
+        assert!(s.ready().is_some() && s.inbound().is_none());
     }
 
     #[test]

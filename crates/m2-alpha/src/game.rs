@@ -297,6 +297,9 @@ pub struct Game {
     /// is inferred: from it taking her camera and from the briefings in
     /// play, where she stands through them.
     pub cinematic: bool,
+    /// She is inside an HQ, the PMC's or a faction's
+    /// ([`m2_game::mission::Mission::in_hq`]).
+    pub in_hq: bool,
     /// The scripts turned her aiming off (`Player.SetAimMode`, the HQ):
     /// no reticle until they turn it on again.
     pub aim_off: bool,
@@ -716,6 +719,7 @@ impl Game {
             placed: crate::placed::Placed::default(),
             input_locked: false,
             dialog_up: false,
+            in_hq: false,
             cinematic: false,
             aim_off: false,
             countdown_tick: false,
@@ -3934,9 +3938,18 @@ impl Game {
         if intent.trigger.support || intent.trigger.support_down || intent.trigger.seat {
             self.combat.counters_shown += 1;
         }
+        let gate = support::Gate {
+            cinematic: self.cinematic,
+            hq: self.in_hq,
+            leaping: her.is_some_and(Player::leaping),
+            carrying: her.is_some_and(|p| p.carrying),
+            subduing: her.is_some_and(|p| p.subduing.is_some()),
+        };
         let call = match her {
             Some(_) => Call {
                 aim_at,
+                no_menu: gate.no_menu(),
+                shut: gate.shut(self.support.phase),
                 menu: intent.trigger.support,
                 menu_down: intent.trigger.support_down,
                 // At the menu or the view, the jump (the pad's A, which
