@@ -10256,6 +10256,36 @@ mod tests {
         assert_eq!((4000.0 / hit).ceil(), 5.0);
     }
 
+    // ChiCon001's apartment block (2000 health, a 64 m long box): a bunker
+    // buster that hit its end, 32 m from its place, set off its second
+    // stage there (10 of the `Building` row's `BunkerBuster`). It falls to
+    // that, and not to the aftershock's final strike alone (750).
+    #[test]
+    fn a_bunker_buster_on_a_buildings_end_brings_it_down() {
+        let place = Vec3::new(-2780.9, -0.65, 301.0);
+        let turned = Quat::from_xyzw(0.0, 0.250_683_43, 0.0, 0.968_069_14);
+        let (lo, hi) = (Vec3::new(-32.0, 0.0, -11.0), Vec3::new(32.0, 52.0, 15.0));
+        let hit = |at: Vec3, radius, damage, least, cell: f32| {
+            let e = Explosion {
+                radius,
+                damage,
+                least,
+                force: 300.0,
+                kind: 0,
+            };
+            let d = m2_engine::durability::blast_distance(at, place, turned, lo, hi);
+            of_explosion(e, at).at_distance(d) * cell
+        };
+        let end = Vec3::new(-2751.9, 0.4, 287.6);
+        assert!(end.distance(place) > 31.0);
+        let stages = hit(end, 8.0, 100.0, 0.0, 1.5) + hit(end, 8.0, 4095.0, 0.0, 10.0);
+        assert!((stages - 41_100.0).abs() < 1.0, "{stages}");
+        assert_eq!(hit(place, 2.0, 500.0, 150.0, 1.5), 750.0);
+        // Past the end by more than its reach, it does nothing.
+        let past = place + turned * Vec3::new(40.5, 1.0, 0.0);
+        assert_eq!(hit(past, 8.0, 4095.0, 0.0, 10.0), 0.0);
+    }
+
     #[test]
     fn an_rpg_blasts_with_its_explosion_frag_and_rocket_from_the_data() {
         let key = m2_assets::name_hash;
