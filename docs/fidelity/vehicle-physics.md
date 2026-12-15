@@ -258,8 +258,16 @@ Bikes run the same class (vtable 0x820C8560), so they switch too.
   the flip test (+0x9C, 0x82189A00) holds, the up axis points down, and
   the speed squared is under 0.04, it posts event 5 for the car to the
   queue at 0x8322DA60 (0x82161C80). Once the car is no longer flipped, it
-  posts event 6. It does nothing while the main body's +0x50 is over 0.1.
-  (Traced)
+  posts event 6. It does nothing while over a tenth of it is under water
+  (the main body's +0x50, kept by 0x821A7608). (Traced)
+  Event 5 gives the car a 5 s timer (0x82281FA8; event 6 takes it off);
+  run out, the car is damaged to half a point under its `TickDamage`
+  threshold (0x822807E8) and burns out. The queue's other readers
+  (0x82206128, 0x8235EFA0) only act on event 0. An AI mind in a flipped
+  vehicle counts the time (+0x3A4, 0x822BBAB8), but nothing was found
+  that reads it, so its riders stay until the wreck. (Traced) Ported:
+  `durability.rs` `OnRoof`, `combat.rs` `burn_upturned`, checked by
+  `--roof-check`.
 - `CarPhys_IsMovingBackward` (0x82189998, +0x13C): it has a simulation and
   its forward speed is under 0. (Traced)
 - `CarPhys_PickWheel` (0x8218ABE0, +0x70): scores each wheel 10 when its
@@ -432,8 +440,8 @@ The water action (0x820C95BC) holds a set of hull points (+0x2A8 of them,
   alpha calls it wherever an AI drives (traffic, road traffic, paths,
   pursuers) and at the player's driver's seat. The wheels' grip cap needs
   no port: it cancels out of the coefficients the port works out.
-- **Upside-down events 5 and 6.** Check what the port's flipped-car logic
-  posts (0x8322DA60 readers are Open).
+- **Upside-down events 5 and 6.** Ported (see `CarPhys_UpdateUpsideDown`
+  above).
 - **Car-on-car hit event 0x39D42118 (the PIT manoeuvre).** Ported
   (`m2-engine` `tuning.rs` `PitTuning`, `physics.rs`
   `Physics::strike_cars`):
@@ -474,8 +482,7 @@ The water action (0x820C95BC) holds a set of hull points (+0x2A8 of them,
 - The jet's four update parts and kind 15's class.
 - The car's +0xC4 (0x82189FB0) and the wheel steps 0x8219F2D0 and
   0x8219F7C0 (vector code).
-- The name of event 0x39D42118 and who reads events 5 and 6 from
-  0x8322DA60.
+- The name of event 0x39D42118.
 - The helicopter collision listener at 0x820C94A8 (0x821A10E8, 0x821A1548,
   0x821A1928, 0x821A1C40) posts sound hashes 0x22376F6E / 0x22176F6E; its
   owner is not confirmed.
