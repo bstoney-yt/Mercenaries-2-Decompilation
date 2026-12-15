@@ -2742,7 +2742,7 @@ impl Game {
             }
             split("vehicles: pursuits and gunships");
             self.paths
-                .drive(&mut world.physics, &self.scene.vehicles, driven, dt);
+                .drive(&mut world.physics, &self.scene.vehicles, driven, &hints, dt);
             let walking = self
                 .scene
                 .player

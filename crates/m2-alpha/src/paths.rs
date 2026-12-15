@@ -31,15 +31,19 @@
 //! at each point. From the 360 code: the move fails (4) once the
 //! follower has not got on for longer than the goal's `Timeout` (over 0)
 //! (0x822B4538), and the goal's script callback then gets 0; driven to its
-//! end, it gets 1 (0x822D94D8 → 0x822CF1A0). Not ported: the search for
-//! a way between the points (0x822BF7A8).
+//! end, it gets 1 (0x822D94D8 → 0x822CF1A0).
+//!
+//! Sent to a place rather than along a path (`MoveTo`), a car or a tank
+//! looks for a way there once and follows that ([`path_search`],
+//! 0x822BF7A8); with none to be found it heads straight for the place
+//! (ours). Not ported: the search between a path's points, and a boat's.
 
 use std::collections::HashMap;
 
 use m2_engine::car_driver::{CarDriver, CarInputs, CarState};
 use m2_engine::path_follower::{self, Follower};
 use m2_engine::path_move::Mover;
-use m2_engine::path_search::Way;
+use m2_engine::path_search::{self, Way};
 use m2_engine::{Physics, VehicleControls, boat_attack, tank_attack};
 use m2_game::path_order::PathMode;
 use m2_math::glam::{Vec2, Vec3};
@@ -73,6 +77,9 @@ struct PathMove {
     by: u32,
     timeout: f32,
     follower: Follower,
+    /// The way it looked for to the one place it goes to, if there is one;
+    /// `None` until it has looked.
+    sought: Option<Option<Way>>,
     /// Its goals were cleared: nobody hears of its end.
     quiet: bool,
     /// It only brakes to a stop ([`PathMoves::brake`]).
@@ -139,6 +146,8 @@ impl PathMoves {
         if route.is_empty() {
             return;
         }
+        // An end of their last one nobody heard of is not this one's.
+        self.ended.retain(|e| e.0 != by);
         self.moves.insert(
             vehicle,
             PathMove {
@@ -153,6 +162,7 @@ impl PathMoves {
                 by,
                 timeout,
                 follower: Follower::default(),
+                sought: None,
                 quiet: false,
                 brakes: false,
             },
@@ -209,6 +219,7 @@ impl PathMoves {
         physics: &mut Physics,
         vehicles: &[ParkedVehicle],
         driven: Option<usize>,
+        hints: crate::pursuers::Hints<'_>,
         dt: f32,
     ) {
         let afloat = crate::pursuers::afloat(physics, vehicles);
@@ -224,6 +235,9 @@ impl PathMoves {
                     "paths: {g:#x} leaves its path ({})",
                     if v.wrecked { "wrecked" } else { "she took it" }
                 );
+                if !m.quiet {
+                    ended.push((m.by, false));
+                }
                 return false;
             }
             let Some(at) = physics.vehicle_transform(id) else {
@@ -303,9 +317,19 @@ impl PathMoves {
                 let window =
                     path_follower::window((hi - lo).max_element(), car.velocity.length(), dt);
                 let reach = crate::pursuers::follow_reach(&v.spec, &car);
-                let way = Way {
+                if m.lap.len() == 1 && m.sought.is_none() {
+                    let size = path_search::Size {
+                        width: hi.x - lo.x,
+                        height: hi.y,
+                    };
+                    let goal = m.route[m.next];
+                    let way = crate::pursuers::way_for(physics, id, hints, size, here, goal);
+                    m.sought = Some(way);
+                }
+                let round = m.sought.as_ref().and_then(Option::as_ref);
+                let way = round.cloned().unwrap_or_else(|| Way {
                     points: m.route.clone(),
-                };
+                });
                 if let Some(p) = m.follower.update(&way, here, reach, window, dt) {
                     to = p;
                 }

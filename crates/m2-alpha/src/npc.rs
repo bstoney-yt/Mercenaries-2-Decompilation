@@ -2137,6 +2137,8 @@ pub struct Npc {
     /// been, metres, and the seconds since they last got nearer.
     route_near: f32,
     route_stall: f32,
+    /// [`route_near`](Self::route_near) is along a way round, not straight.
+    route_round: bool,
     /// Got to the end of a route the scripts gave (for checking).
     reached: bool,
     /// What an order has them do ([`crate::orders`]): face this point,
@@ -2716,6 +2718,7 @@ impl Npc {
             spun: 0.0,
             route_near: f32::INFINITY,
             route_stall: 0.0,
+            route_round: false,
             reached: false,
             follow_to: Vec3::ZERO,
             ended: false,
@@ -5995,6 +5998,8 @@ impl Npc {
         let scan = self.scan_facing(at);
         // The node a patrol walks to this tick, and at what speed.
         let mut leg: Option<(Vec3, f32)> = None;
+        // The place they are sent to, and their pace.
+        let mut sought: Option<(Vec3, f32)> = None;
         match &mut self.brain {
             _ if self.flee.is_some() => {}
             // Running to a vehicle to board (`HumanRun`, full speed).
@@ -6121,10 +6126,21 @@ impl Npc {
                         arrived = true;
                     }
                 } else {
-                    if flat.length() < self.route_near - 0.1 {
-                        self.route_near = flat.length();
+                    // Sent to a place, they look for a way there as any
+                    // move of the mind's does (`HumanRun`, `HumanWalk` and
+                    // `HumanUse` all go through 0x822BF7A8); along a path,
+                    // they keep to its points.
+                    let seeks = route.len() == 1;
+                    let round = self.route.way.as_ref().filter(|_| seeks);
+                    if round.is_some() != self.route_round {
+                        self.route_round = round.is_some();
+                        self.route_near = f32::INFINITY;
+                    }
+                    let left = round.map_or(flat.length(), |w| w.left_from(at));
+                    if left < self.route_near - 0.1 {
+                        self.route_near = left;
                         self.route_stall = 0.0;
-                    } else {
+                    } else if !(seeks && (self.route.asked || self.route.pending.is_some())) {
                         self.route_stall += dt;
                     }
                     // Getting no nearer the next point (a wall, a door, a
@@ -6141,7 +6157,12 @@ impl Npc {
                     } else {
                         // At a run, as the scripts' `Haste` 1 asks
                         // (the `HumanRun` push).
-                        wanted = flat.normalize() * self.pace.unwrap_or(run);
+                        let pace = self.pace.unwrap_or(run);
+                        if seeks {
+                            sought = Some((point, pace));
+                        } else {
+                            wanted = flat.normalize() * pace;
+                        }
                     }
                 }
             }
@@ -6152,6 +6173,9 @@ impl Npc {
             };
             self.reached = true;
             self.ended = true;
+        }
+        if let Some((place, pace)) = sought {
+            wanted = self.steer_to(place, pace, dt);
         }
         if let Some((node, speed)) = leg {
             wanted = self.walk_leg(physics, rng, node, speed, dt);
@@ -10707,6 +10731,8 @@ impl People {
                 route[0]
             );
             n.flee = None;
+            n.ended = false;
+            n.route = Route::default();
             n.route_near = f32::INFINITY;
             n.route_stall = 0.0;
             n.through = false;
@@ -10857,8 +10883,10 @@ impl People {
     pub fn clear_goals(&mut self, entity: u32) -> bool {
         let mut had = self.routes.remove(&entity).is_some();
         for n in self.npcs.iter_mut().filter(|n| n.spawn == Some(entity)) {
+            n.ended = false;
             if matches!(n.brain, Brain::Route { .. }) {
                 had = true;
+                n.route = Route::default();
                 n.brain = Brain::Post { facing: n.facing };
             }
         }
@@ -16522,6 +16550,44 @@ pub(crate) mod tests {
         let end = people.place_of(1).unwrap();
         assert!((end - door).with_y(0.0).length() < 1.5, "{end} for {door}");
         assert_eq!(people.take_route_ends().len(), 1);
+    }
+
+    // `HumanRun` and `HumanUse` look for a way (0x822BF7A8): sent to a
+    // place behind a wall, he goes round its end, not through it.
+    #[test]
+    fn one_sent_behind_a_wall_goes_round_it() {
+        let mut physics = ground();
+        physics.add_static(
+            StaticKey::Object(9),
+            &CollisionShape::cuboid(Vec3::new(5.0, 2.5, 0.25)),
+            Vec3::new(0.0, 1.5, 6.0),
+            Quat::IDENTITY,
+        );
+        physics.step(1.0 / 60.0);
+        let mut people = People::default();
+        people.kinds.push(kind("vz_hum_soldier", false));
+        let spawns = [spawn(1, "VZ Soldier 01", 0.0)];
+        for _ in 0..60 {
+            people.update(&mut physics, &spawns, Vec3::ZERO, None, 1.0 / 60.0);
+        }
+        let at = people.place_of(1).unwrap();
+        let to = Vec3::new(at.x, 0.0, 12.0);
+        people.walk(1, vec![to]);
+        let mut crossed = None;
+        let mut ended = false;
+        for _ in 0..60 * 20 {
+            people.update(&mut physics, &spawns, Vec3::ZERO, None, 1.0 / 60.0);
+            let p = people.place_of(1).unwrap();
+            if p.z > 6.0 {
+                crossed.get_or_insert(p.x);
+            }
+            ended |= !people.take_route_ends().is_empty();
+        }
+        let x = crossed.expect("he gets past the wall");
+        assert!(x.abs() > 5.0, "through the wall at x {x:.1}");
+        assert!(ended);
+        let end = people.place_of(1).unwrap();
+        assert!((end - to).with_y(0.0).length() < 1.0, "{end}");
     }
 
     // `Ai.RemoveGoal` with `Handle` 0 (OilCon001's executive, PmcCon003's

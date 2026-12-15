@@ -31,9 +31,9 @@
 //! - `MoveWithinBoundary` is never planned: it fails at once.
 //!
 //! Ours: an order for someone not in play, or a vehicle not loaded yet,
-//! waits for them. A new goal replaces the one before (the 360 queues up
-//! to 16); the settling of a rider into a seat and out of it takes no
-//! time.
+//! waits for them; the settling of a rider into a seat and out of it takes
+//! no time. The goals of one AI wait their turn in the scripts' world
+//! ([`m2_game::goal_queue`]), so one order at a time gets here.
 
 use std::collections::HashMap;
 

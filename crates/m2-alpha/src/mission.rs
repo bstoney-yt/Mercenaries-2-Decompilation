@@ -1459,6 +1459,8 @@ pub(crate) struct Fleet {
     pub(crate) passengers: HashMap<u32, (u32, Seated)>,
     /// The people's orders ([`crate::orders`]).
     orders: crate::orders::Orders,
+    /// Those given a goal nobody here can carry out: it fails.
+    refused: Vec<u32>,
     /// Set out of a delivery's helicopter at its exit: not placed afresh
     /// where `Ai.Deploy` moves them (round the helicopter).
     set_out: HashSet<u32>,
@@ -2963,6 +2965,9 @@ impl MissionLink {
         self.vehicles.orders = orders;
         for (who, done) in ended {
             mission.goal_ended(who, done);
+        }
+        for who in std::mem::take(&mut self.vehicles.refused) {
+            mission.goal_ended(who, false);
         }
         // Those with a `Follow` role on her (0x822D12A8): they give it up
         // past its `MaxDistance` (or when she is gone), get into her
@@ -6927,6 +6932,13 @@ fn radar_views(
 }
 
 impl Fleet {
+    /// `guid`'s goal cannot be carried out, for `why`: it fails, and the
+    /// next of theirs starts.
+    fn refuse(&mut self, guid: u32, why: &str) {
+        eprintln!("mission: {guid:#x}'s goal fails: {why}");
+        self.refused.push(guid);
+    }
+
     /// Keeps the scripts' vehicles and the island's in step: loads those
     /// near the player, places them where the scripts say, tells the
     /// scripts where they went, which one she is in, and which are wrecked.
@@ -9326,7 +9338,10 @@ fn fly(game: &mut Game, mission: &mut Mission, landed: &mut HashSet<u32>, c: &Co
                         },
                     );
                 }
-                None => eprintln!("mission: {guid:#x} sent to pick up {t:#x}, not in the world"),
+                None => {
+                    eprintln!("mission: {guid:#x} sent to pick up {t:#x}, not in the world");
+                    mission.goal_ended(*guid, false);
+                }
             }
         }
         Command::Goal {
@@ -10467,7 +10482,10 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
                 let at = location.or_else(|| target.as_ref().and_then(of));
                 (w.driven_by(*guid), at.map(Vec3::from))
             };
-            let Some(at) = at else { return false };
+            let Some(at) = at else {
+                fleet.refuse(*guid, "its place is not in the world");
+                return false;
+            };
             match drives {
                 Some(v) => {
                     eprintln!("mission: {guid:#x} drives {v:#x} to {at:.1}");
@@ -10479,7 +10497,7 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
                     eprintln!("mission: {guid:#x} runs to {at:.1}");
                     game.scene.people.walk(*guid, vec![at]);
                 }
-                None => {}
+                None => fleet.refuse(*guid, "they ride and don't drive"),
             }
             return false;
         }
@@ -10506,6 +10524,8 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
             if let Some(at) = at {
                 eprintln!("mission: {guid:#x} runs to {to:#x} at {at:.1}");
                 game.scene.people.walk(*guid, vec![at]);
+            } else {
+                fleet.refuse(*guid, "its place is not in the world");
             }
             return false;
         }
@@ -10544,6 +10564,10 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
                 None => lap.clone(),
             };
             match vehicle {
+                // Not ported: a helicopter along a path.
+                Some(v) if script_helicopter(game, mission, v) => {
+                    fleet.refuse(*guid, "its helicopter flies no path here");
+                }
                 Some(v) if !route.is_empty() => {
                     eprintln!(
                         "mission: {guid:#x} drives {v:#x} along path {path:#x} ({} points, haste \
@@ -10571,12 +10595,26 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
                     );
                     game.scene.people.walk(*guid, route);
                 }
-                _ => eprintln!(
-                    "mission: PathMove for {guid:#x} along {path:#x} not driven (vehicle \
-                     {vehicle:x?}, {} points)",
-                    route.len()
-                ),
+                _ => {
+                    eprintln!(
+                        "mission: PathMove for {guid:#x} along {path:#x} not driven (vehicle \
+                         {vehicle:x?}, {} points)",
+                        route.len()
+                    );
+                    fleet.refuse(*guid, "nobody here to go along it");
+                }
             }
+            return false;
+        }
+        // A goal nothing here carries out: it fails, or those queued
+        // behind it would wait for good (`m2_game::goal_queue`). An `Idle`
+        // is meant to last, and the flights have theirs ([`fly`]).
+        Command::Goal { guid, goal, .. }
+            if *guid != PLAYER
+                && !["Idle", "Deliver", "Pickup", m2_game::mission::LAND].contains(&&**goal)
+                && !game.scene.flights.flying(*guid) =>
+        {
+            fleet.refuse(*guid, &format!("no {goal} for them here"));
             return false;
         }
         // A node's damage (`ObjectState.SendDamage`, or its object's death
