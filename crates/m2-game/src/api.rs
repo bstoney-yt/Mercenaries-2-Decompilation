@@ -1660,6 +1660,9 @@ pub struct ScriptWorld {
     fresh: Vec<u32>,
     /// Objects waiting to wake ([`m2_engine::hibernation::WakeQueue`]).
     pub wake_queue: m2_engine::hibernation::WakeQueue,
+    /// The `Distance`s the scripts gave (`Object.SetHibernationDistance`),
+    /// by object, for the game's people.
+    pub set_distances: HashMap<u32, u16>,
     /// Objects whose components are not ready to wake, as the game sets
     /// them each frame: their models still being read
     /// ([`Self::update_hibernation`]).
@@ -4567,7 +4570,9 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
         let set = match (id(a.first()), num(a.get(1))) {
             (Some(g), Some(d)) => match w.objects.get_mut(&g) {
                 Some(o) => {
-                    *o.hibernation_distance = Some(hibernation_metres(d));
+                    let metres = hibernation_metres(d);
+                    *o.hibernation_distance = Some(metres);
+                    w.set_distances.insert(g, metres);
                     true
                 }
                 None => false,
