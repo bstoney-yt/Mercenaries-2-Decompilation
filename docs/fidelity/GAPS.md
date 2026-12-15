@@ -1717,6 +1717,10 @@ only a player's character.
 - Autoplay (test bot only): an outpost's delivery smoke goes to open
   ground on rings of 15 to 50 m, thrown from 8 m (#919); game-check
   defaults (#917).
+- Getting into a vehicle (`can_get_into`, `game.rs`, 2026-12-15): a trailer's
+  catalogue kind is refused when no vehicle template is loaded, because there
+  is then no seat table to read its entrances from; the 360 reads them from the
+  template (0x82440F30). Invented, and only for that case.
 
 ## Closed
 
