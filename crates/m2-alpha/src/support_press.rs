@@ -1,7 +1,10 @@
 //! `--press-support-at <places>` (with `--mission --screenshot`): presses
 //! the support key once at each place listed, when a player could, and
 //! logs whether the support menu opened (`support-gate:` lines, ending in
-//! `PASS` or `FAIL`). The key goes down in an [`Input`] of its own, by the
+//! `PASS` or `FAIL`; a place not reached fails by name, with what kept her
+//! from it). The HQ takes the scripts' skip mode off, which `--movies`
+//! does: with it on they skip her move to the villa and into its HQ. The
+//! key goes down in an [`Input`] of its own, by the
 //! default bindings, and reaches the game as a player's does, through
 //! [`Intent::from_input`]. A test driver: nothing in play depends on it.
 
@@ -19,6 +22,8 @@ const KEY: KeyCode = KeyCode::Digit1;
 const STEADY: f32 = 0.5;
 /// How long after the press the menu is watched for, seconds.
 const WATCH: f32 = 0.5;
+/// How long with no press made before it gives up, seconds.
+const GIVE_UP: f32 = 240.0;
 
 /// Where a press is made.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,10 +62,9 @@ impl Place {
 /// What the driver goes by this tick.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Seen {
-    /// A press could reach the menu but for what the place forbids: on
-    /// foot, landed, not in a jump, carrying or subduing nobody, her input
-    /// on, no PDA and no call under way.
-    pub free: bool,
+    /// What besides the place would keep a press from the menu, if
+    /// anything does.
+    pub held: Option<&'static str>,
     pub hq: bool,
     pub cinematic: bool,
     /// The lines the menu would show: with none it never opens.
@@ -71,20 +75,20 @@ pub struct Seen {
 
 impl Seen {
     pub fn of(game: &Game) -> Self {
-        let her = game.scene.player.as_ref().is_some_and(|p| {
-            p.landed
-                && p.driving.is_none()
-                && !p.down
-                && !p.leaping()
-                && !p.carrying
-                && p.subduing.is_none()
-        });
+        let held = match game.scene.player.as_ref() {
+            None => Some("she isn't there"),
+            Some(_) if game.input_locked => Some("her controls are off"),
+            Some(p) if !game.on_foot || p.driving.is_some() || game.boarding.is_some() => {
+                Some("she is not on foot")
+            }
+            Some(p) if p.down => Some("she is down"),
+            Some(p) if !p.landed || p.leaping() => Some("she is in the air"),
+            Some(p) if p.carrying || p.subduing.is_some() => Some("her hands are full"),
+            Some(_) if game.support.busy() => Some("a support call is under way"),
+            Some(_) => None,
+        };
         Self {
-            free: her
-                && game.on_foot
-                && game.boarding.is_none()
-                && !game.input_locked
-                && !game.support.busy(),
+            held,
             hq: game.in_hq,
             cinematic: game.cinematic,
             items: game.support.entries().len(),
@@ -119,8 +123,13 @@ pub struct SupportPress {
     watch: Option<Watch>,
     /// Each press judged: where, and whether the menu opened.
     judged: Vec<(Place, bool)>,
-    /// The place last logged as having nothing to call in.
-    empty: Option<Place>,
+    /// The last thing that kept her from pressing at each place she has
+    /// been at.
+    kept: Vec<(Place, &'static str)>,
+    /// Seconds since the last press, or the start.
+    idle: f32,
+    /// The verdict is in.
+    over: bool,
 }
 
 impl SupportPress {
@@ -144,17 +153,18 @@ impl SupportPress {
             }
             return Some(Intent::default());
         }
-        let place = seen
-            .place()
-            .filter(|p| seen.free && self.left.contains(p))?;
-        if seen.items == 0 {
-            if self.empty != Some(place) {
-                self.empty = Some(place);
-                eprintln!(
-                    "support-gate: {}: nothing to call in, so the menu can't open: not pressed yet",
-                    place.name()
-                );
-            }
+        if self.over {
+            return None;
+        }
+        let place = seen.place().filter(|p| self.left.contains(p))?;
+        let held = seen
+            .held
+            .or((seen.items == 0).then_some("she has nothing to call in"));
+        self.kept.retain(|k| k.0 != place);
+        self.kept
+            .push((place, held.unwrap_or("she was not free for long enough")));
+        if held.is_some() {
+            self.steady = None;
             return None;
         }
         let steady = match self.steady {
@@ -185,7 +195,12 @@ impl SupportPress {
     /// whole's with the last.
     pub fn after(&mut self, seen: Seen, dt: f32) -> Vec<String> {
         let Some(w) = &mut self.watch else {
-            return Vec::new();
+            self.idle += dt;
+            return if self.idle >= GIVE_UP {
+                self.finish().into_iter().collect()
+            } else {
+                Vec::new()
+            };
         };
         w.opened |= seen.menu;
         w.since += dt;
@@ -194,6 +209,7 @@ impl SupportPress {
         }
         let w = *w;
         self.watch = None;
+        self.idle = 0.0;
         self.judged.push((w.place, w.opened));
         let mut lines = vec![format!(
             "support-gate: {} press -> menu {} ({} to call in)",
@@ -202,9 +218,36 @@ impl SupportPress {
             seen.items
         )];
         if self.left.is_empty() {
+            self.over = true;
             lines.push(self.verdict());
         }
         lines
+    }
+
+    /// Given up on, or the run is over: the places not pressed at and why,
+    /// unless the verdict is in.
+    pub fn finish(&mut self) -> Option<String> {
+        if std::mem::replace(&mut self.over, true) {
+            return None;
+        }
+        if let Some(w) = self.watch.take() {
+            return Some(format!(
+                "support-gate: FAIL: the {} press was still being watched",
+                w.place.name()
+            ));
+        }
+        let missed: Vec<String> = self
+            .left
+            .iter()
+            .map(|&p| match self.kept.iter().find(|k| k.0 == p) {
+                Some((_, why)) => format!("{} (was there, but {why})", p.name()),
+                None => format!("{} (never got there)", p.name()),
+            })
+            .collect();
+        Some(format!(
+            "support-gate: FAIL: no press made at {}",
+            missed.join(", ")
+        ))
     }
 
     fn verdict(&self) -> String {
@@ -242,7 +285,7 @@ mod tests {
 
     fn at(hq: bool, cinematic: bool) -> Seen {
         Seen {
-            free: true,
+            held: None,
             hq,
             cinematic,
             items: 1,
@@ -333,12 +376,45 @@ mod tests {
             ..at(true, false)
         };
         let locked = Seen {
-            free: false,
+            held: Some("her controls are off"),
             ..at(true, false)
         };
         for seen in [none, locked, at(false, false), at(false, true)] {
             assert_eq!(run(&mut s, seen, false), (0, Vec::new()));
         }
         assert_eq!(run(&mut s, at(true, false), false).0, 1);
+    }
+
+    /// The run that never reached the HQ ended without a word: each place
+    /// missed is named, with what kept her from it, once.
+    #[test]
+    fn a_place_not_reached_fails_by_name() {
+        let mut s = SupportPress::new(Place::list("outside,hq,fiona").unwrap());
+        run(&mut s, at(false, false), true);
+        let locked = Seen {
+            held: Some("her controls are off"),
+            ..at(true, false)
+        };
+        run(&mut s, locked, false);
+        let failed = "support-gate: FAIL: no press made at \
+                      hq (was there, but her controls are off), fiona (never got there)";
+        let mut given_up = SupportPress {
+            left: s.left.clone(),
+            kept: s.kept.clone(),
+            ..SupportPress::default()
+        };
+        assert_eq!(s.finish().as_deref(), Some(failed));
+        assert_eq!(s.finish(), None);
+        assert_eq!(run(&mut s, at(true, false), false), (0, Vec::new()));
+        given_up.idle = GIVE_UP - 1.0;
+        assert_eq!(run(&mut given_up, at(false, false), true).1, [failed]);
+    }
+
+    /// One whose verdict is in has nothing to add at the run's end.
+    #[test]
+    fn a_verdict_is_given_once() {
+        let mut s = SupportPress::new(vec![Place::Hq]);
+        assert_eq!(run(&mut s, at(true, false), false).1.len(), 2);
+        assert_eq!(s.finish(), None);
     }
 }

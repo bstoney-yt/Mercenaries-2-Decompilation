@@ -8228,6 +8228,9 @@ fn mission_for_screenshot(
     if let Some(c) = &pickup_check {
         c.finish(game);
     }
+    if let Some(line) = support_press.as_mut().and_then(|p| p.finish()) {
+        eprintln!("{line}");
+    }
     if options.spawn_check {
         eprintln!("{} (run's end)", npc::spawn_check_line());
     }
