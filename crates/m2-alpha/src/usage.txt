@@ -377,9 +377,10 @@ m2-alpha [options]
                          with --mission --screenshot: the support key is
                          pressed once at each of these (comma-separated), as
                          a player would: outside (the menu must open), hq
-                         (inside an HQ) and fiona (in a talk there), where it
-                         must stay shut (support-gate lines, PASS or FAIL).
-                         Needs something in her support menu; the HQ needs
+                         (inside an HQ) and fiona (in a talk there, once with
+                         her controls on and once off), where it must stay
+                         shut (support-gate lines, PASS or FAIL). Needs
+                         something in her support menu; the HQ needs
                          --movies too (it ends the scripts' skip mode, which
                          skips her move there)
   --dialog-shots         with --mission --screenshot: the game's HUD runs

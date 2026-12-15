@@ -32,22 +32,26 @@ pub enum Place {
     Outside,
     /// Inside an HQ, no scene on: it must stay shut.
     Hq,
-    /// In cinematic mode inside an HQ, with her input on: a talk there.
+    /// In cinematic mode inside an HQ, with her controls on: a talk there.
     /// Fiona's, where she is the only starter (no recruit has joined).
     Fiona,
+    /// The same with her controls off, as the talk has them at times.
+    FionaLocked,
 }
 
 impl Place {
     /// The places of a comma-separated list.
     pub fn list(text: &str) -> anyhow::Result<Vec<Self>> {
-        text.split(',')
-            .map(|p| match p.trim() {
-                "outside" => Ok(Self::Outside),
-                "hq" => Ok(Self::Hq),
-                "fiona" => Ok(Self::Fiona),
+        let mut places = Vec::new();
+        for p in text.split(',') {
+            match p.trim() {
+                "outside" => places.push(Self::Outside),
+                "hq" => places.push(Self::Hq),
+                "fiona" => places.extend([Self::FionaLocked, Self::Fiona]),
                 p => bail!("--press-support-at expects outside, hq or fiona, not {p:?}"),
-            })
-            .collect()
+            }
+        }
+        Ok(places)
     }
 
     fn name(self) -> &'static str {
@@ -55,6 +59,17 @@ impl Place {
             Self::Outside => "outside",
             Self::Hq => "hq",
             Self::Fiona => "fiona",
+            Self::FionaLocked => "fiona (controls off)",
+        }
+    }
+
+    /// What its press's line calls it.
+    fn press(self) -> &'static str {
+        match self {
+            Self::Outside => "outside press",
+            Self::Hq => "hq press",
+            Self::Fiona => "fiona press",
+            Self::FionaLocked => "fiona press (controls off)",
         }
     }
 }
@@ -62,9 +77,11 @@ impl Place {
 /// What the driver goes by this tick.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Seen {
-    /// What besides the place would keep a press from the menu, if
-    /// anything does.
+    /// What besides the place and her controls would keep a press from
+    /// the menu, if anything does.
     pub held: Option<&'static str>,
+    /// The scripts have her controls off.
+    pub locked: bool,
     pub hq: bool,
     pub cinematic: bool,
     /// The lines the menu would show: with none it never opens.
@@ -77,7 +94,6 @@ impl Seen {
     pub fn of(game: &Game) -> Self {
         let held = match game.scene.player.as_ref() {
             None => Some("she isn't there"),
-            Some(_) if game.input_locked => Some("her controls are off"),
             Some(p) if !game.on_foot || p.driving.is_some() || game.boarding.is_some() => {
                 Some("she is not on foot")
             }
@@ -89,6 +105,7 @@ impl Seen {
         };
         Self {
             held,
+            locked: game.input_locked,
             hq: game.in_hq,
             cinematic: game.cinematic,
             items: game.support.entries().len(),
@@ -98,6 +115,7 @@ impl Seen {
 
     fn place(self) -> Option<Place> {
         match (self.hq, self.cinematic) {
+            (true, true) if self.locked => Some(Place::FionaLocked),
             (true, true) => Some(Place::Fiona),
             (true, false) => Some(Place::Hq),
             (false, false) => Some(Place::Outside),
@@ -123,8 +141,8 @@ pub struct SupportPress {
     watch: Option<Watch>,
     /// Each press judged: where, and whether the menu opened.
     judged: Vec<(Place, bool)>,
-    /// The last thing that kept her from pressing at each place she has
-    /// been at.
+    /// Each thing that kept her from pressing at each place she has been
+    /// at, as met.
     kept: Vec<(Place, &'static str)>,
     /// Seconds since the last press, or the start.
     idle: f32,
@@ -157,12 +175,15 @@ impl SupportPress {
             return None;
         }
         let place = seen.place().filter(|p| self.left.contains(p))?;
-        let held = seen
-            .held
+        let off = seen.locked && place != Place::FionaLocked;
+        let held = off
+            .then_some("her controls are off")
+            .or(seen.held)
             .or((seen.items == 0).then_some("she has nothing to call in"));
-        self.kept.retain(|k| k.0 != place);
-        self.kept
-            .push((place, held.unwrap_or("she was not free for long enough")));
+        let kept = (place, held.unwrap_or("she was not free for long enough"));
+        if !self.kept.contains(&kept) {
+            self.kept.push(kept);
+        }
         if held.is_some() {
             self.steady = None;
             return None;
@@ -212,8 +233,8 @@ impl SupportPress {
         self.idle = 0.0;
         self.judged.push((w.place, w.opened));
         let mut lines = vec![format!(
-            "support-gate: {} press -> menu {} ({} to call in)",
-            w.place.name(),
+            "support-gate: {} -> menu {} ({} to call in)",
+            w.place.press(),
             if w.opened { "opened" } else { "shut" },
             seen.items
         )];
@@ -239,14 +260,18 @@ impl SupportPress {
         let missed: Vec<String> = self
             .left
             .iter()
-            .map(|&p| match self.kept.iter().find(|k| k.0 == p) {
-                Some((_, why)) => format!("{} (was there, but {why})", p.name()),
-                None => format!("{} (never got there)", p.name()),
+            .map(|&p| {
+                let why: Vec<&str> = self.kept.iter().filter(|k| k.0 == p).map(|k| k.1).collect();
+                if why.is_empty() {
+                    format!("{}: never got there", p.name())
+                } else {
+                    format!("{}: was there, but {}", p.name(), why.join(", "))
+                }
             })
             .collect();
         Some(format!(
             "support-gate: FAIL: no press made at {}",
-            missed.join(", ")
+            missed.join("; ")
         ))
     }
 
@@ -286,6 +311,7 @@ mod tests {
     fn at(hq: bool, cinematic: bool) -> Seen {
         Seen {
             held: None,
+            locked: false,
             hq,
             cinematic,
             items: 1,
@@ -311,7 +337,7 @@ mod tests {
     fn places_are_read_from_a_list() {
         assert_eq!(
             Place::list("outside, hq,fiona").unwrap(),
-            [Place::Outside, Place::Hq, Place::Fiona]
+            [Place::Outside, Place::Hq, Place::FionaLocked, Place::Fiona]
         );
         assert!(Place::list("hq,shop").is_err());
         assert!(Place::list("").is_err());
@@ -333,6 +359,18 @@ mod tests {
         assert_eq!(
             lines,
             ["support-gate: hq press -> menu shut (1 to call in)"]
+        );
+        // The talk's press with her controls off is made all the same, and
+        // is one of its own.
+        let off = Seen {
+            locked: true,
+            ..at(true, true)
+        };
+        let (n, lines) = run(&mut s, off, false);
+        assert_eq!(n, 1);
+        assert_eq!(
+            lines,
+            ["support-gate: fiona press (controls off) -> menu shut (1 to call in)"]
         );
         let (n, lines) = run(&mut s, at(true, true), false);
         assert_eq!(n, 1);
@@ -376,7 +414,7 @@ mod tests {
             ..at(true, false)
         };
         let locked = Seen {
-            held: Some("her controls are off"),
+            locked: true,
             ..at(true, false)
         };
         for seen in [none, locked, at(false, false), at(false, true)] {
@@ -392,12 +430,18 @@ mod tests {
         let mut s = SupportPress::new(Place::list("outside,hq,fiona").unwrap());
         run(&mut s, at(false, false), true);
         let locked = Seen {
-            held: Some("her controls are off"),
+            locked: true,
             ..at(true, false)
         };
+        let falling = Seen {
+            held: Some("she is in the air"),
+            ..at(true, false)
+        };
+        run(&mut s, falling, false);
         run(&mut s, locked, false);
         let failed = "support-gate: FAIL: no press made at \
-                      hq (was there, but her controls are off), fiona (never got there)";
+                      hq: was there, but she is in the air, her controls are off; \
+                      fiona (controls off): never got there; fiona: never got there";
         let mut given_up = SupportPress {
             left: s.left.clone(),
             kept: s.kept.clone(),

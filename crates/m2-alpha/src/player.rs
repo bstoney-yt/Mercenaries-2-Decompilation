@@ -671,8 +671,8 @@ pub struct Player {
     /// quarters, [`m2_engine::human_state::jump_message`]): her take-off
     /// is the moving one.
     jump_moving: bool,
-    /// Off the ground since the jump's launch: only then does touching
-    /// down land her.
+    /// In the 360's in-air state since the jump's launch
+    /// ([`in_the_air`]): only then does touching down land her.
     left_ground: bool,
     /// Seconds she has touched the ground while in the air's `Leap`: the
     /// landing starts once she has for one 360 step
@@ -787,6 +787,16 @@ pub struct Swim {
     pub since: f32,
     /// Her standing capsule's height, for when she stands again.
     pub stand: f32,
+}
+
+/// Whether a jump `t` seconds after its launch has reached the 360's
+/// in-air state, the one touching down ends. From the 360 code: the
+/// jumping state (its step 0x82691CA8) sets the jump's velocity on its
+/// first step and goes to the in-air state on its second, whether or not
+/// the ground still holds her; the in-air state hands back to the ground as
+/// soon as it does (0x8268DAE0). Off the ground sooner, she is in it.
+fn in_the_air(grounded: bool, t: f32) -> bool {
+    !grounded || t >= m2_engine::physics::HOLD_STEP - 1e-4
 }
 
 impl Player {
@@ -2315,15 +2325,15 @@ impl Player {
                     0.0
                 };
                 let touched = self.touchdown >= m2_engine::physics::HOLD_STEP - 1e-4;
-                if matches!(self.leap, Leap::Air(_)) && !self.character.grounded {
-                    self.left_ground = true;
+                if let Leap::Air(t) = self.leap {
+                    self.left_ground |= in_the_air(self.character.grounded, t + dt);
                 }
                 self.leap = match self.leap {
                     Leap::Windup(..) => self.leap,
                     // The 360's jump reaches the ground state only from
                     // the in-air one (0x8217C9F0's `JumpInAir`, then
                     // `InAir`, then `OnGround`): she lands once she has
-                    // left the ground since the launch.
+                    // been in it since the launch ([`in_the_air`]).
                     Leap::Air(_) if self.left_ground && self.character.grounded && touched => {
                         // The physics' message on touching down picks the
                         // landing by the state table; without it, by her
@@ -4640,6 +4650,18 @@ mod tests {
         assert!(!p.left_ground);
         p.launch(Vec3::ZERO, Vec3::Y);
         assert!(p.left_ground);
+    }
+
+    /// A jump whose rise something over her stops at once never leaves the
+    /// ground: she is in the air state a step on all the same, and lands.
+    /// Before, the jump never ended: no more jumps, no landing, and no
+    /// support menu (VzaCon001, 1,400 s of it).
+    #[test]
+    fn a_jump_held_down_is_in_the_air_a_step_on() {
+        let step = m2_engine::physics::HOLD_STEP;
+        assert!(in_the_air(false, 0.0));
+        assert!(!in_the_air(true, step * 0.5));
+        assert!(in_the_air(true, step));
     }
 
     #[test]
