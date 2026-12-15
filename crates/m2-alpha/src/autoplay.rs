@@ -201,6 +201,10 @@ const GUN_BY: f32 = 8.0;
 /// (invented: PmcCon031's flung cars stand up to 150 m from its recoilless
 /// rifle, and she ran after them on foot, round 26 of its thread).
 const BLAST_GUN_REACH: f32 = 170.0;
+/// Rounds she fires at the rider standing out of a vehicle's hatch before
+/// she leaves that vehicle for another (invented: a rifle's magazine and
+/// some).
+const RIDER_ROUNDS: u32 = 40;
 /// With the grenade launcher, whose rounds reach about 40 m.
 const LOB_RANGE: (f32, f32) = (12.0, 32.0);
 /// What only a support strike brings down (the first contract's gates)
@@ -1263,6 +1267,9 @@ pub struct Autoplay {
     /// going for.
     boarding: Option<(usize, f32)>,
     left_rides: Vec<usize>,
+    /// The vehicle whose exposed rider she shoots at, and the rifle rounds
+    /// she had as she began ([`RIDER_ROUNDS`]).
+    rider_on: Option<(usize, u32)>,
     /// The helicopter she sits in and since when ([`FLY_SEATED_FOR`]).
     heli_seated: Option<(usize, f32)>,
     /// The vehicle at whose door she pressed the use key, and how many of
@@ -5622,7 +5629,31 @@ impl Autoplay {
             && Self::rifle_ready(game)
             && let Some(at) = exposed_rider(game, i)
             && at.distance(here) < SHOOT_RANGE
+            && game.combat.rifle_rounds.total() > 0
         {
+            let rounds = game.combat.rifle_rounds.total();
+            let began = match self.rider_on {
+                Some((j, began)) if j == i && began >= rounds => began,
+                _ => rounds,
+            };
+            self.rider_on = Some((i, began));
+            // Her rounds don't reach him from here (nightly 12-15: GurCon002
+            // put 233 into an M551's hull 37 m off and had none left for the
+            // soldiers round it): another vehicle.
+            if began - rounds >= RIDER_ROUNDS {
+                eprintln!(
+                    "autoplay {:.1} s: {} rounds at the {}'s rider and he stands: left",
+                    self.clock,
+                    began - rounds,
+                    v.spec.label
+                );
+                self.rider_on = None;
+                if !self.left_rides.contains(&i) {
+                    self.left_rides.push(i);
+                }
+                self.goal = None;
+                return Intent::default();
+            }
             let (look, error) = aim(p, at, dt);
             self.steady = if error < ON_TARGET {
                 self.steady + dt
