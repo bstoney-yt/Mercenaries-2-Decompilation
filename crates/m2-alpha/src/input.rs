@@ -12,7 +12,7 @@
 //! | primary switch   | Tab, mouse wheel      | [`Action::SwitchWeapon`]   |
 //! | reload           | R                     | [`Action::Reload`]         |
 //! | secondary attack | right click, G        | [`Action::Throw`]          |
-//! | secondary switch | V                     | [`Action::Explosive`]      |
+//! | secondary switch | V                     | [`Action::Explosive`], the winch in a helicopter |
 //! | melee            | F, middle click       | [`Action::Melee`]          |
 //! | use              | E                     | [`Action::Use`]            |
 //! | jump             | Space                 | [`Action::MoveUp`]         |
@@ -59,10 +59,11 @@ pub enum Action {
     ToggleMusic,
     /// Get in or out of a vehicle.
     Use,
-    /// Turn an overturned vehicle back up (driving).
+    /// Nothing now: it turned an overturned vehicle back up, which the
+    /// 360 has no button or script for. Its name stays so that settings
+    /// saved with it still load.
     Reset,
-    /// Change the rifle's clip (on foot; the same key as
-    /// [`Reset`](Self::Reset) by default).
+    /// Change the rifle's clip (on foot).
     Reload,
     /// Fire the weapon in hand (also the left mouse button).
     Fire,
@@ -73,6 +74,8 @@ pub enum Action {
     /// [`Explosive`](Self::Explosive)).
     Throw,
     /// Choose the next explosive to throw: grenades, C4, proximity mines.
+    /// Flying a helicopter, its winch's button
+    /// ([`crate::winches::Winches::press`]).
     Explosive,
     /// Set off the C4 she has placed.
     Detonate,
@@ -213,7 +216,6 @@ impl Default for Bindings {
             (ToggleFly, vec![k(F4)]),
             (ToggleMusic, vec![k(KeyM)]),
             (Use, vec![k(KeyE)]),
-            (Reset, vec![k(KeyR)]),
             (Reload, vec![k(KeyR)]),
             (Fire, vec![m(Mouse::Left)]),
             (Aim, vec![k(KeyC)]),
@@ -343,11 +345,13 @@ fn key_name(key: KeyCode) -> String {
 /// `[confirm]` the consoles' (here the use key), `[sprint]` sprint's
 /// (round 98 met it after the first gate), `[reload]` the reload's and
 /// `[jump]` the jump's, which is the brake when driving (`[jump]
-/// Handbrake`; the play test met both), and `[bash]` the melee's. Texts
+/// Handbrake`; the play test met both), `[bash]` the melee's, and
+/// `[sswitch]` the secondary weapon's switch (`[sswitch] Deploy/Retract
+/// winch`). Texts
 /// draw these as the fonts' button pictures where there is one
 /// ([`m2_game::gui_runtime::button_glyph`]); the keys are the fallback.
 /// `[pfire]` and `[move]` are named apart ([`token_keys`]).
-const TOKENS: [(&str, Action); 8] = [
+const TOKENS: [(&str, Action); 9] = [
     ("pda", Action::Pda),
     ("support", Action::Support),
     ("confirm", Action::Use),
@@ -356,6 +360,7 @@ const TOKENS: [(&str, Action); 8] = [
     ("jump", Action::MoveUp),
     ("bash", Action::Melee),
     ("zoom", Action::Binoculars),
+    ("sswitch", Action::Explosive),
 ];
 
 /// The key tokens of the game's texts named as the keys bound here
@@ -819,7 +824,6 @@ mod tests {
                         Action::Aim
                             | Action::ZoomIn
                             | Action::ZoomOut
-                            | Action::Reset
                             | Action::PadY
                             | Action::PadA
                             | Action::PadX

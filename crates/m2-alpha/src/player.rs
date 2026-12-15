@@ -327,7 +327,8 @@ pub struct Intent {
     pub reload_held: bool,
     /// Get in or out of a vehicle.
     pub use_pressed: bool,
-    /// Turn an overturned vehicle back up.
+    /// Turn an overturned vehicle back up: the autoplay's only, for no
+    /// button of the 360's does it.
     pub right_vehicle: bool,
     /// The horn held, driving: the melee's key, which the game's texts
     /// name `[honk]` as they name it `[bash]` (both the B button,
@@ -378,7 +379,7 @@ impl Intent {
             lower: input.held(Action::MoveDown),
             reload_held: input.held(Action::Reload),
             use_pressed: input.take_pressed(Action::Use),
-            right_vehicle: input.take_pressed(Action::Reset),
+            right_vehicle: false,
             honk: input.held(Action::Melee),
             look,
             // Invented: the mouse has no stick; moving, it counts as the

@@ -359,6 +359,29 @@ impl Physics {
     pub fn cargo_hang_point(&self, cargo: VehicleId, hook: Vec3) -> Option<Vec3> {
         let chassis = self.vehicles.get(cargo.0)?.as_ref()?.controller.chassis;
         let (pose, b) = self.vehicle_box(chassis)?;
+        self.hang_point_in(chassis, pose, b, hook)
+    }
+
+    /// As [`cargo_hang_point`](Self::cargo_hang_point), a loose body's, in
+    /// its own space.
+    pub fn debris_hang_point(&self, cargo: DebrisId, hook: Vec3) -> Option<Vec3> {
+        let body = self.debris.get(cargo.0).copied().flatten()?;
+        let b = self.world.bodies.get(body)?;
+        let pose = *b.position();
+        let bounds = (b.colliders().iter())
+            .filter_map(|&c| self.world.colliders.get(c))
+            .map(|c| c.shape().compute_aabb(&pose.inv_mul(c.position())))
+            .reduce(|a, b| rapier3d::geometry::BoundingVolume::merged(&a, &b))?;
+        self.hang_point_in(body, pose, bounds, hook)
+    }
+
+    fn hang_point_in(
+        &self,
+        hull: r::RigidBodyHandle,
+        pose: r::Pose,
+        b: r::Aabb,
+        hook: Vec3,
+    ) -> Option<Vec3> {
         let (lo, hi) = (vec3(b.mins), vec3(b.maxs));
         let mid = (lo + hi) * 0.5;
         let h = hi.y - lo.y;
@@ -367,7 +390,7 @@ impl Physics {
             let start = Vec3::new(mid.x, from, mid.z);
             let end = Vec3::new(mid.x, to, mid.z);
             let ray = r::Ray::new(vector(start), vector(end - start));
-            let body = self.world.bodies.get(chassis)?;
+            let body = self.world.bodies.get(hull)?;
             let hit = body
                 .colliders()
                 .iter()
@@ -387,6 +410,40 @@ impl Physics {
             }
         }
         Some(best.map_or(Vec3::new(mid.x, hi.y, mid.z), |(_, at)| at))
+    }
+
+    /// Whether a shape of `body` comes within `reach` of `at` (the
+    /// magnet's search, a sphere put in the world: 0x82153748).
+    fn body_within(&self, body: r::RigidBodyHandle, at: Vec3, reach: f32) -> bool {
+        (self.world.bodies.get(body).into_iter())
+            .flat_map(|b| b.colliders())
+            .filter_map(|&c| self.world.colliders.get(c))
+            .any(|c| {
+                c.shape()
+                    .distance_to_point(c.position(), vector(at), true)
+                    .abs()
+                    <= reach
+            })
+    }
+
+    /// Whether vehicle `id` comes within `reach` of `at`.
+    pub fn vehicle_within(&self, id: VehicleId, at: Vec3, reach: f32) -> bool {
+        (self.bodies_of(Some(id)).into_iter()).any(|b| self.body_within(b, at, reach))
+    }
+
+    /// Whether loose body `id` comes within `reach` of `at`.
+    pub fn debris_within(&self, id: DebrisId, at: Vec3, reach: f32) -> bool {
+        (self.debris.get(id.0).copied().flatten()).is_some_and(|b| self.body_within(b, at, reach))
+    }
+
+    /// Pushes the hook link with `force` (N) for `dt` (s): the magnet's
+    /// draw (0x821687C8, on link 0).
+    pub fn cable_pull_hook(&mut self, id: CableId, force: Vec3, dt: f32) {
+        if let Some(&hook) = self.cable(id).and_then(|c| c.links.first())
+            && let Some(b) = self.world.bodies.get_mut(hook)
+        {
+            b.apply_impulse(vector(force * dt), true);
+        }
     }
 
     /// Whether cargo is on it.

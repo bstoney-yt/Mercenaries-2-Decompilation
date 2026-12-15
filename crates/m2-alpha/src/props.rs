@@ -72,6 +72,17 @@ pub struct Prop {
     pub preset: m2_engine::collision_layers::Preset,
 }
 
+/// A prop a winch might take ([`Props::loads_near`]).
+#[derive(Clone, Copy, Debug)]
+pub struct LoadNear {
+    pub entity: u32,
+    pub body: DebrisId,
+    pub model: u32,
+    pub template: u32,
+    /// Its model's space into its body's.
+    pub from_model: Mat4,
+}
+
 /// A model's GPU copy and collision, once loaded, and how it breaks
 /// apart.
 #[derive(Debug)]
@@ -989,11 +1000,55 @@ impl Props {
         }
     }
 
-    /// How `entity`'s model comes loose, if it does.
+    /// How `entity`'s model comes loose, if it does: whole, once it is a
+    /// body of its own ([`as_body`](Self::as_bodies)).
     fn loose(&self, entity: u32) -> Option<&Loose> {
+        let loose = self.model_loose(entity)?;
+        match &loose.intact {
+            Some(whole) if self.as_body.contains(&entity) => Some(whole),
+            _ => Some(loose),
+        }
+    }
+
+    fn model_loose(&self, entity: u32) -> Option<&Loose> {
         let p = self.shown.get(&entity)?;
         let m = self.models.get(&p.model)?.as_ref()?;
         m.collision.as_ref()?.loose.as_deref()
+    }
+
+    /// Puts up as bodies of their own, asleep where they stand, the props
+    /// within `reach` of `at` that break apart but move whole first
+    /// ([`Loose::intact`]): what a winch's magnet looks over. The 360 has
+    /// every such prop so from the start; here the rest still stand fixed
+    /// until they break. Not those in `but`, nor the
+    /// [`sturdy`](Self::sturdy).
+    pub fn free_whole(&mut self, physics: &mut Physics, at: Vec3, reach: f32, but: &[u32]) {
+        let mut near: Vec<u32> = (self.shown.iter())
+            .filter(|&(e, p)| {
+                !p.wrecked
+                    && stands(*e)
+                    && !but.contains(e)
+                    && !self.sturdy.contains(e)
+                    && !self.knocked.contains_key(e)
+                    && !self.broken.contains_key(e)
+                    && !self.cargo.contains_key(e)
+                    && !self.held.contains(e)
+                    && self.model_loose(*e).is_some_and(|l| l.intact.is_some())
+                    && physics.has_static(StaticKey::Entity(*e))
+            })
+            .filter_map(|(&e, _)| Some((e, self.world_box(e)?)))
+            .filter(|(_, (lo, hi))| at.clamp(*lo, *hi).distance(at) <= reach)
+            .map(|(e, _)| e)
+            .collect();
+        near.sort_unstable();
+        for e in near {
+            if self.admit_loose(physics, e) {
+                physics.remove_static(StaticKey::Entity(e));
+                // First, for its bodies to be those it has whole.
+                self.as_body.insert(e);
+                self.make_body(physics, e);
+            }
+        }
     }
 
     /// The mass to shift (kg) to knock `entity` loose; `None` unless it
@@ -1357,6 +1412,31 @@ impl Props {
                 let at = physics.debris_place(*pieces.first()?)?;
                 let f = at.transform_vector3(Vec3::Z);
                 Some((*e, at.w_axis.truncate(), f.x.atan2(f.z)))
+            })
+            .collect()
+    }
+
+    /// What a winch's magnet might take of the props, within `reach` of
+    /// `at`: those lying loose as one body of their own (from the start,
+    /// knocked, or loaded on a vehicle), not standing fixed or broken
+    /// apart (a body with no mass is passed over, 0x82197710).
+    pub fn loads_near(&self, physics: &Physics, at: Vec3, reach: f32) -> Vec<LoadNear> {
+        let lying = (self.knocked.iter())
+            .filter(|(e, _)| self.loose(**e).is_some_and(|l| !l.breaks))
+            .filter_map(|(&e, ids)| Some((e, *ids.first()?)));
+        let riding = self.cargo.iter().map(|(&e, r)| (e, r.piece));
+        lying
+            .chain(riding)
+            .filter(|&(_, body)| physics.debris_within(body, at, reach))
+            .filter_map(|(entity, body)| {
+                let p = self.shown.get(&entity)?;
+                Some(LoadNear {
+                    entity,
+                    body,
+                    model: p.model,
+                    template: p.template,
+                    from_model: self.loose(entity)?.pieces.first()?.from_model,
+                })
             })
             .collect()
     }
@@ -2003,7 +2083,9 @@ impl Props {
     /// something touches it, and sleeps by the world's rule
     /// ([`Physics::add_prop_body`]). One that breaks apart keeps its fixed
     /// intact body until it breaks (its pieces' bodies are made for the
-    /// parts its broken state shows: 0x82182CE8 -> 0x82152780).
+    /// parts its broken state shows: 0x82182CE8 -> 0x82152780), unless its
+    /// intact body has mass and a winch looks it over
+    /// ([`free_whole`](Self::free_whole)).
     ///
     /// Only once the disposer has taken it in ([`admit_loose`](Self::admit_loose)).
     /// From the 360 code: the prop's component is asked whether it can

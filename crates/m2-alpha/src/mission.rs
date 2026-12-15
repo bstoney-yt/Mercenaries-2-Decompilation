@@ -4291,6 +4291,17 @@ impl MissionLink {
                     }
                 }
             }
+            // The props too: first those let go, then those hanging now.
+            for g in game.winches.take_freed() {
+                eprintln!("winch: the prop {g:#x} is let go");
+                hangs.push((g, None));
+            }
+            for (g, carrier) in game.winches.props_held() {
+                let by = (game.scene.vehicles.iter())
+                    .find(|o| o.id == Some(carrier))
+                    .and_then(|o| o.guid);
+                hangs.push((g, by));
+            }
             for (g, hung) in hangs {
                 if game.winches.told(g, hung.is_some()) || hung.is_some() {
                     mission.set_winched(g, hung);
@@ -10033,7 +10044,9 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
             match (carrier_id, cargo_id) {
                 (Some(heli), Some(load)) => {
                     let all = game.winch_cargo();
-                    if let Some(c) = all.iter().find(|c| c.id == load)
+                    if let Some(c) = all
+                        .iter()
+                        .find(|c| c.id == crate::winches::Load::Vehicle(load))
                         && let Some(world) = game.scene.world.as_mut()
                     {
                         let hooked = game.winches.attach(&mut world.physics, heli, c);
@@ -10044,6 +10057,14 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
                 }
                 (None, Some(load)) if carrier.is_none() => {
                     if let Some(heli) = game.winches.carrier_of(load)
+                        && let Some(world) = game.scene.world.as_mut()
+                    {
+                        game.winches.detach(&mut world.physics, heli);
+                    }
+                }
+                (None, None) if carrier.is_none() => {
+                    let held = game.winches.props_held();
+                    if let Some(&(_, heli)) = held.iter().find(|(g, _)| g == cargo)
                         && let Some(world) = game.scene.world.as_mut()
                     {
                         game.winches.detach(&mut world.physics, heli);

@@ -139,6 +139,7 @@ mod touch_break;
 mod traffic;
 mod ui;
 mod warmup;
+mod winch_check;
 mod winches;
 
 use crate::hero::Hero;
@@ -644,6 +645,9 @@ struct Options {
     /// and carry the nearest person, and check how they are carried
     /// ([`carry_check`]).
     carry_check: Option<f32>,
+    /// `--winch-check`: in PmcCon013, hook its toolbox with her winch's
+    /// button, carry it and stack it ([`winch_check`]).
+    winch_check: bool,
     /// `--call-extraction <s>`: that long after the contract, call in the
     /// extraction helicopter and go to it once it is down.
     call_extraction: Option<f32>,
@@ -1137,6 +1141,7 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
             "--visit-faction" => o.visit_faction = Some(value()?),
             "--call-extraction" => o.call_extraction = Some(value()?.parse()?),
             "--carry-check" => o.carry_check = Some(value()?.parse()?),
+            "--winch-check" => o.winch_check = true,
             "--bash-target" => {
                 let v = value()?;
                 o.knock_target = v.ends_with('k');
@@ -6244,6 +6249,7 @@ fn mission_for_screenshot(
     let mut delivery_key: Vec<(u32, usize, usize)> = Vec::new();
     let mut contract_done: Option<u32> = None;
     let mut carry_check = options.carry_check.map(carry_check::CarryCheck::new);
+    let mut winch_check = options.winch_check.then(winch_check::WinchCheck::new);
     let mut shop_pressed = 0u8;
     // The latest contract done: the tick and how many were then (for
     // `--late-shots`).
@@ -6783,6 +6789,12 @@ fn mission_for_screenshot(
             cc.step(game, i as f32 * tick);
             if cc.holding() {
                 intent = Intent::default();
+            }
+        }
+        if let Some(wc) = winch_check.as_mut() {
+            let hers = wc.step(game, i as f32 * tick, tick);
+            if wc.holding() {
+                intent = hers;
             }
         }
         // `--call-extraction <s>`: that long after the contract, the

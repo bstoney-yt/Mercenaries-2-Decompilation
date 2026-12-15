@@ -330,6 +330,10 @@ m2-alpha [options]
   --credits-check        debug, with --mission: the scripts' end credits are
                          started once the scripts run and followed to the
                          front end (log: credits-check: PASS / FAIL)
+  --winch-check          debug, with --mission --autoplay --skip-to PmcCon013:
+                         once she is in its helicopter, her winch's button
+                         hooks the toolbox, and it is carried to a block and
+                         let go there (log: winch-check: PASS / FAIL)
   --paradrop-check       debug, with --mission: the Allied paradrop plane is
                          put 100 m over her; its paratroopers fall, land and
                          become soldiers (log: paradrop-check: PASS / FAIL)

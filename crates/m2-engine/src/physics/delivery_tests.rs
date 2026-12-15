@@ -436,7 +436,7 @@ fn huey() -> VehicleSpec {
 /// done, and how far over the ground the crate was then.
 fn pick_up(start: Vec3, stands: Vec3) -> (Option<f32>, Option<(f32, f32)>) {
     use crate::heli_pilot::PickUp;
-    use crate::winch::{MagnetCandidate, Winch, WinchParams, WinchState, magnet};
+    use crate::winch::{Magnet, MagnetCandidate, Winch, WinchParams, WinchState, magnet};
     let mut p = Physics::new();
     p.add_static(
         StaticKey::Cell(1),
@@ -478,10 +478,12 @@ fn pick_up(start: Vec3, stands: Vec3) -> (Option<f32>, Option<(f32, f32)>) {
             let candidate = MagnetCandidate {
                 id: 0,
                 at: top,
+                near: top.distance(hook) <= params.magnet_radius * crate::winch::MAGNET_SEARCH,
                 eligible: true,
             };
             let radius = params.magnet_radius;
-            if magnet(&winch, t, radius, hook, at, &[candidate]).is_some() {
+            let found = magnet(&winch, t, radius, hook, at, &[candidate]);
+            if matches!(found, Some(Magnet::Takes(..))) {
                 let piece = LoosePiece::block(None, Vec3::ZERO, half, 2000.0);
                 let d = p.add_prop_body(&piece, Mat4::from_translation(middle), false);
                 assert!(p.cable_attach_debris(cable, d, Vec3::Y * half.y));

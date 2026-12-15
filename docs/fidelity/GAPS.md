@@ -1585,6 +1585,10 @@ and the `STILL` standing test, all on `main`.
 - For AI-flown helicopters only (the player's keep ordinary contact), a winch cable's links meet the ground one way (pushed up, never down: contacts whose normal's upward share is 0.0 or less are dropped), and the ground never pushes the helicopter's body down (dropped at -0.1 or less) (`physics.rs` `HavokFriction`). The 360 puts links on layer 27 (0x821962B8), whose filter row (0x22376BDB, 0x82164A58) meets layer 13; which layer the terrain cells take, and the helicopter's own collision shape, are not traced.
 - (The load stick scale, `carry_scale`, in the same PR is from the 360 code: 0x822BCDC8 +0xC4.)
 
+**The player's winch (2026-12-15)**:
+- A prop that breaks apart but whose intact body has mass (containers, barricades, PmcCon013's toolbox: 114 models, 5,188 placed in the state layers) stands fixed until it breaks, except near a helicopter's hook, where it becomes a sleeping body (`props.rs` `free_whole`). The 360 makes every such body a moving one from the start (0x8216A410), so cars and blasts still meet them as fixed here.
+- A car left upside down for 5 s burns out on the 360 (event 5 of 0x8218A560, read by 0x82281FA8, timer 0x6115D976, damage from 0x822807E8). Not ported. The 360 has no button or script that rights a vehicle: the port's old key for it is out of play (dev menu only).
+
 **From the deep reads (rounds 56 to 77)**, ranked in the port queue above:
 - Passers-by at fixed points, coming in at the far ring's outer edge; `MAX_SOLDIERS` 48 (`npc.rs`, queue 35). The 360's spawners keep no head count (0x82240918, 0x82240FC8, 0x822413A0, 0x822418A8; `Spawner_SpawnOne` 0x82243CA0 fails only on an empty list, a blocked spawn box or `Template_Spawn` finding no room): the 48 stands in for that pool, whose size is not found.
 - `SUBDUE_SECONDS` 1 s when her rig has no `SubdueAttacker` clip (`npc.rs`, queue 38).

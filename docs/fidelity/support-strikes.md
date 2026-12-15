@@ -376,7 +376,18 @@ gates the mark).
 **The magnet** (`Winch_Magnet` 0x82197710): deployed or deploying, no
 cargo, **more than 6 links**, and hung empty for **more than 2.0 s**
 (+0x168, which counts up only while not retracted and empty). Then a
-sphere search about the hook (VMX; the port has it).
+search (0x82153748) for any body with a shape inside a sphere of **2 x
+`MagnetRadius`** about the hook, vehicle or prop alike. One is passed
+over if its main body has no mass, it is the helicopter itself, it has
+the 0xD2111B26 hardpoint, or it is of kind 4; there is no mass limit.
+The nearest hang point within the radius, and on the side away from the
+winch, is hooked; else one within 50 x the radius draws the hook (link
+0) towards it with **4800 N** for the step. (Traced.)
+
+**The player's button.** `HeliInputCtl_Update` (0x824307C0) reads one
+button, the secondary weapon's switch (0xB422F25E): with cargo on it lets
+go, else it pays the cable out or reels it in. The game's own hint
+(`[Tutorial.Winch]`) names the same control. (Traced)
 
 **Each step** (`Winch_Update` 0x82195780) also does two things through
 VMX code. **Open:** when the helicopter's height is under **−5 m**, or
