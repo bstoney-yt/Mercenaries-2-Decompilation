@@ -3103,6 +3103,10 @@ pub struct Character {
     /// its middle the ground was then ([`Physics::move_character`] keeps
     /// it where it is while that holds).
     pub rest: Option<f32>,
+    /// Its last walk was stopped short, or it is held between faces too
+    /// steep to stand on one by one: its next move looks for such faces
+    /// ([`Physics::move_character`]).
+    pub hemmed: bool,
 }
 
 /// How far over and under her feet [`Physics::stand_on`] looks for what
@@ -3171,6 +3175,7 @@ impl Character {
             strength: CHARACTER_STRENGTH,
             mass: 100.0,
             rest: None,
+            hemmed: false,
         }
     }
 
@@ -4804,7 +4809,7 @@ impl Physics {
             max_slope_climb_angle: MAX_SLOPE,
             min_slope_slide_angle: MAX_SLOPE,
             snap_to_ground: Some(CharacterLength::Absolute(0.3)),
-            offset: CharacterLength::Absolute(0.02),
+            offset: CharacterLength::Absolute(CONTROLLER_OFFSET),
             ..KinematicCharacterController::default()
         };
         Self {
@@ -11092,6 +11097,17 @@ impl Physics {
         let held = character.hold > 0.0;
         character.hold = (character.hold - dt).max(0.0);
         let walk = if held { character.velocity } else { walk };
+        // Held up between steep faces, it stands there as on the ground
+        // ([`held_between`]). Looked for only where its last walk was
+        // stopped, and to jump.
+        let (steep, lift) = if !held && vertical <= 0.0 && (character.hemmed || jump.is_some()) {
+            self.steep_faces(character)
+        } else {
+            (Vec::new(), 0.0)
+        };
+        let cradled = held_between(&steep, character.slope_limit);
+        character.hemmed = cradled;
+        character.grounded |= cradled;
         if held {
             character.grounded = false;
         } else {
@@ -11120,7 +11136,12 @@ impl Physics {
             return;
         }
         CHARACTER_MOVES.with(|c| c.set((c.get().0, c.get().1 + 1)));
-        let desired = Vec3::new(walk.x, 0.0, walk.z) * dt + Vec3::Y * (vertical * dt);
+        let between =
+            (cradled && jump.is_none()).then(|| walk_between(walk, &steep, character.slope_limit));
+        let desired = between.map_or(
+            Vec3::new(walk.x, 0.0, walk.z) * dt + Vec3::Y * (vertical * dt),
+            |v| v * dt,
+        );
         let shape = r::Capsule::new_y(character.half_height(), character.radius);
         let mut hits: Vec<(r::ColliderHandle, Vec3, Vec3)> = Vec::new();
         let controller = KinematicCharacterController {
@@ -11128,7 +11149,21 @@ impl Physics {
             min_slope_slide_angle: character.slope_limit,
             ..self.controller
         };
-        let movement = controller.move_shape(
+        // Held between faces it is first raised to where each is the
+        // controller's offset off: nearer, the controller's sweep meets
+        // both at once, whichever way it goes.
+        if cradled && lift > 0.0 {
+            let up = controller.move_shape(
+                dt,
+                &self.world.query_pipeline_with_filter(walkers()),
+                &shape,
+                &pose(character.centre(), Quat::IDENTITY),
+                vector(Vec3::Y * lift),
+                |_| {},
+            );
+            character.position += vec3(up.translation);
+        }
+        let mut movement = controller.move_shape(
             dt,
             &self.world.query_pipeline_with_filter(walkers()),
             &shape,
@@ -11141,6 +11176,13 @@ impl Physics {
                 }
             },
         );
+        // Going up freely it has not landed, however near a steep face
+        // beside it. The 360's in-air state lands once its support check
+        // finds something to bear it (its change 0x8268DAE0); that the
+        // check finds nothing while it rises is inferred.
+        if vertical > 0.0 && movement.translation.y >= desired.y * 0.5 {
+            movement.grounded = false;
+        }
         // Each upright face met, by its own normal (the contact's tilts
         // where the capsule meets a triangle's edge, and a step's edge is no
         // wall), turned to face the walk and laid flat.
@@ -11177,11 +11219,18 @@ impl Physics {
         }
         let moved = vec3(movement.translation);
         character.position += moved;
-        character.grounded = movement.grounded;
+        character.grounded = movement.grounded || between.is_some();
+        if let Some(v) = between {
+            character.velocity = Vec3::new(v.x, 0.0, v.z);
+            character.wall = None;
+            character.rest = None;
+            return;
+        }
         let flat = Vec3::new(walk.x, 0.0, walk.z);
         // A move that met no wall yet fell short of the walk is still at
         // the last one (the controller holds off it by its offset).
         let short = Vec3::new(moved.x, 0.0, moved.z).length() < flat.length() * dt * SHORT;
+        character.hemmed = short;
         match (walls.last(), character.wall) {
             (Some(&n), _) => character.wall = Some(n),
             (None, Some(n)) if short && flat.dot(n) < 0.0 => walls.push(n),
@@ -11212,6 +11261,69 @@ impl Physics {
             && character.velocity.length_squared() < REST_SPEED * REST_SPEED)
             .then(|| self.ground_below(character))
             .flatten();
+    }
+
+    /// The normals, towards `character`, of the faces steeper than its
+    /// slope limit within [`KEEP_DISTANCE`] of its capsule; none if it
+    /// also touches something it can stand on. With them, how far up it
+    /// must go to be clear of each by the controller's offset.
+    fn steep_faces(&self, character: &Character) -> (Vec<Vec3>, f32) {
+        use rapier3d::parry::bounding_volume::BoundingVolume;
+        use rapier3d::parry::query::{DefaultQueryDispatcher, PersistentQueryDispatcher};
+        let shape = r::Capsule::new_y(character.half_height(), character.radius);
+        let at = pose(character.centre(), Quat::IDENTITY);
+        let around = r::Shape::compute_aabb(&shape, &at).loosened(KEEP_DISTANCE);
+        let ground = character.slope_limit.cos();
+        let mut steep: Vec<Vec3> = Vec::new();
+        let mut lift = 0.0f32;
+        let mut manifolds: Vec<r::ContactManifold> = Vec::new();
+        for (_, c) in self
+            .world
+            .query_pipeline_with_filter(walkers())
+            .intersect_aabb_conservative(around)
+        {
+            if c.is_sensor() {
+                continue;
+            }
+            manifolds.clear();
+            // A pair of shapes it cannot tell apart has no faces to give.
+            let _ = DefaultQueryDispatcher.contact_manifolds(
+                &at.inv_mul(c.position()),
+                &shape,
+                c.shape(),
+                KEEP_DISTANCE,
+                &mut manifolds,
+                &mut None,
+            );
+            for m in &manifolds {
+                let gap = m.points.iter().map(|p| p.dist).fold(f32::MAX, f32::min);
+                if gap > KEEP_DISTANCE {
+                    continue;
+                }
+                // From the face to the capsule, which is not turned. Of a
+                // mesh, its triangle's own: the contact's tilts where the
+                // nearest point is on an edge.
+                let met = -vec3(m.local_n1);
+                let n = c
+                    .shape()
+                    .as_trimesh()
+                    .and_then(|t| t.triangle(m.subshape2).normal())
+                    .map_or(met, |n| {
+                        let n = vec3(c.position().rotation * n);
+                        if n.dot(met) < 0.0 { -n } else { n }
+                    });
+                if n.y >= ground {
+                    return (Vec::new(), 0.0);
+                }
+                if n.y > SUPPORT_NORMAL_Y {
+                    lift = lift.max((CONTROLLER_OFFSET + CLEAR - gap) / n.y);
+                }
+                if n.y > -SUPPORT_NORMAL_Y && !steep.iter().any(|o| o.dot(n) > SAME_FACE) {
+                    steep.push(n);
+                }
+            }
+        }
+        (steep, lift.min(KEEP_DISTANCE))
     }
 
     /// How far below a character's middle the ground under it is, if
@@ -11291,6 +11403,99 @@ pub fn top_up(change: Vec3, before: Vec3) -> Vec3 {
         axis(change.y, before.y),
         axis(change.z, before.z),
     )
+}
+
+/// How close a face must be to bear on a character, metres: the 360
+/// proxy's keep distance (`HumanPhys_Ctor` 0x82176F38).
+const KEEP_DISTANCE: f32 = 0.05;
+/// How far off what it meets Rapier's controller holds a character,
+/// metres, and a hair more to be clear of it. Port engineering.
+const CONTROLLER_OFFSET: f32 = 0.02;
+const CLEAR: f32 = 1e-3;
+/// A face holds a character up only if its normal's up part is over this:
+/// the 360's support check (0x82691450) sums the normals it touched whose
+/// part along the down it tried is under -0.08 (0x8205371C).
+const SUPPORT_NORMAL_Y: f32 = 0.08;
+/// Two normals this alike (their dot product) are one face's. Port
+/// engineering: it only spares work.
+const SAME_FACE: f32 = 0.9999;
+
+/// The way along the crease two faces make, rising or level, if they make
+/// one no steeper than `slope_limit`.
+fn crease(a: Vec3, b: Vec3, slope_limit: f32) -> Option<Vec3> {
+    let d = a.cross(b).try_normalize()?;
+    let d = if d.y < 0.0 { -d } else { d };
+    (d.y <= slope_limit.sin()).then_some(d)
+}
+
+/// Whether the faces with normals `steep`, each too steep to stand on,
+/// hold a character up together: pulled down, it would come to rest
+/// between them, or run down a crease it could stand on.
+///
+/// From the 360 code: the proxy's support check (0x82691450) tries a
+/// plain step down against every face touched. A face over the slope limit
+/// counts as it is and once more laid flat (0x8268E3B0), a wall beside it;
+/// what is left of the step says whether the faces bear it. The on-ground
+/// state (its change 0x8268D2C0) takes a jump, and lets go into the air
+/// only when nothing bears. So between two steep faces, where the step
+/// comes to nothing, a person stands, walks and jumps. One steep face
+/// alone bears there too, sliding (the check's second flag); the port lets
+/// go of it as before.
+fn held_between(steep: &[Vec3], slope_limit: f32) -> bool {
+    // No face lets it down by itself, so down is along a crease, if any
+    // way is left.
+    let free = |d: Vec3| steep.iter().all(|n| d.dot(*n) >= -1e-3);
+    if !steep.iter().any(|n| n.y > SUPPORT_NORMAL_Y) || steep.iter().any(|n| free(slide_down(*n))) {
+        return false;
+    }
+    let mut pairs = steep
+        .iter()
+        .enumerate()
+        .flat_map(|(i, a)| steep[i + 1..].iter().map(move |b| a.cross(*b)));
+    !pairs.any(|d| {
+        d.try_normalize().is_some_and(|d| {
+            let down = if d.y > 0.0 { -d } else { d };
+            down.y < -slope_limit.sin() && free(down)
+        })
+    })
+}
+
+/// Straight down the face with normal `n`.
+fn slide_down(n: Vec3) -> Vec3 {
+    Vec3::NEG_Y + n * n.y
+}
+
+/// What the walk `walk` comes to between the steep faces `steep`: along a
+/// crease they make, up or down it at its slope, or where they leave it
+/// free on the level, each face a wall ([`held_between`]).
+fn walk_between(walk: Vec3, steep: &[Vec3], slope_limit: f32) -> Vec3 {
+    let walk = Vec3::new(walk.x, 0.0, walk.z);
+    let walls: Vec<Vec3> = steep
+        .iter()
+        .filter_map(|n| Vec3::new(n.x, 0.0, n.z).try_normalize())
+        .collect();
+    let mut best = solved_walk(walk, &walls);
+    if walls.iter().any(|n| best.dot(*n) < -1e-3) {
+        best = Vec3::ZERO;
+    }
+    let mut most = best.length();
+    for (i, a) in steep.iter().enumerate() {
+        for b in &steep[i + 1..] {
+            let Some(d) = crease(*a, *b, slope_limit) else {
+                continue;
+            };
+            let Some(level) = Vec3::new(d.x, 0.0, d.z).try_normalize() else {
+                continue;
+            };
+            let along = walk.dot(level);
+            let v = d * along;
+            if along.abs() >= most - 1e-3 && steep.iter().all(|n| v.dot(*n) >= -1e-3) {
+                most = along.abs();
+                best = v;
+            }
+        }
+    }
+    best
 }
 
 /// Normals flatter than this (their up part, of 1) are walls a walk
@@ -13859,6 +14064,86 @@ mod tests {
         let mut c = Character::new(Vec3::ZERO);
         walk(&p, &mut c, Vec3::new(0.0, 0.0, 4.0), 3.0);
         assert!(c.position.z > 5.0, "held by the plank: {}", c.position);
+    }
+
+    /// Two faces 3 m up either side, `deg` steep, off a line along z that
+    /// rises at `rise` degrees, and someone come to rest between them.
+    fn in_a_crevice(deg: f32, rise: f32) -> (Physics, Character) {
+        let mut p = ready();
+        let (s, c) = deg.to_radians().sin_cos();
+        let (w, h) = (3.0 * c, 3.0 * s);
+        let up = rise.to_radians().tan() * 20.0;
+        let v = [
+            Vec3::new(0.0, 25.0 - up, -20.0),
+            Vec3::new(0.0, 25.0 + up, 20.0),
+            Vec3::new(w, 25.0 + h + up, 20.0),
+            Vec3::new(w, 25.0 + h - up, -20.0),
+            Vec3::new(-w, 25.0 + h - up, -20.0),
+            Vec3::new(-w, 25.0 + h + up, 20.0),
+        ];
+        let tris = [[0, 1, 2], [0, 2, 3], [0, 4, 5], [0, 5, 1]];
+        let shape = CollisionShape::mesh(&v, &tris).unwrap();
+        p.add_static(StaticKey::Object(1), &shape, Vec3::ZERO, Quat::IDENTITY);
+        p.step(DT);
+        let mut c = Character::new(Vec3::new(0.0, 26.5, 0.0));
+        walk(&p, &mut c, Vec3::ZERO, 2.0);
+        (p, c)
+    }
+
+    // The 360's support check (0x82691450) finds a person held between two
+    // faces each over the slope limit borne by them, so she walks along
+    // the crevice and jumps in it (0x8268D2C0). Rapier's controller left
+    // her where she was: 0 m walked, and 0 to 0.13 m jumped.
+    #[test]
+    fn a_crevice_steeper_than_the_slope_limit_does_not_hold_her() {
+        for (deg, rise) in [(62.0, 0.0), (70.0, 0.0), (62.0, 20.0), (70.0, 20.0)] {
+            let (p, c) = in_a_crevice(deg, rise);
+            assert!(c.grounded, "{deg}/{rise}: not standing");
+            for way in [Vec3::Z, Vec3::NEG_Z, Vec3::new(0.7, 0.0, 0.7)] {
+                let mut d = c;
+                walk(&p, &mut d, way * 7.0, 2.0);
+                let gone = (d.position - c.position).with_y(0.0).length();
+                let least = 2.0 * 7.0 * way.z.abs() * 0.85;
+                assert!(gone > least, "{deg}/{rise} {way}: walked {gone:.2} m");
+                assert!(d.grounded, "{deg}/{rise} {way}: let go");
+            }
+            // Into a side she gets no higher.
+            let mut d = c;
+            walk(&p, &mut d, Vec3::X * 7.0, 2.0);
+            assert!(
+                d.position.y - c.position.y < 0.5,
+                "{deg}/{rise}: climbed the side to {}",
+                d.position
+            );
+        }
+    }
+
+    #[test]
+    fn a_jump_in_a_crevice_rises_as_one_on_the_flat() {
+        let height = |p: &Physics, c: &Character| {
+            let mut j = *c;
+            p.move_character(&mut j, Vec3::ZERO, Some(6.0), DT);
+            let mut top = 0.0f32;
+            for _ in 0..120 {
+                p.move_character(&mut j, Vec3::ZERO, None, DT);
+                top = top.max(j.position.y - c.position.y);
+            }
+            assert!(j.grounded, "never landed: {}", j.position);
+            top
+        };
+        let mut p = ready();
+        p.step(DT);
+        let mut flat = Character::new(Vec3::ZERO);
+        walk(&p, &mut flat, Vec3::ZERO, 1.0);
+        let flat = height(&p, &flat);
+        for deg in [62.0, 70.0] {
+            let (p, c) = in_a_crevice(deg, 0.0);
+            let up = height(&p, &c);
+            assert!(
+                (up - flat).abs() < 0.1,
+                "{deg}: {up:.2} m, flat {flat:.2} m"
+            );
+        }
     }
 
     #[test]
