@@ -403,6 +403,9 @@ const HOP_AFTER_BOAT: f32 = 8.0;
 /// checkpoint 5 of 28. Invented.
 const RACE_HOP_AFTER: f32 = 5.0;
 const RACE_STALL: f32 = 1.0;
+/// Standing still this soon (seconds) after she took the wheel is no
+/// stall (bot tuning).
+const PULL_AWAY: f32 = 3.0;
 /// On foot this near the place she is after (metres), she hops as soon as
 /// a boat does (invented).
 const HOP_NEAR: f32 = 40.0;
@@ -1429,6 +1432,9 @@ pub struct Autoplay {
     left_behind: f32,
     /// When a driven vehicle's fall was last logged, seconds ([`Self::watch_fall`]).
     fall_logged: f32,
+    /// The vehicle she drives, since when and when last, seconds
+    /// ([`at_the_wheel`]).
+    wheel: Option<(usize, f32, f32)>,
 }
 
 impl Autoplay {
@@ -3925,7 +3931,17 @@ impl Autoplay {
             }
         }
         // Stuck against something: back out, turning towards the way on.
-        if throttle > 0.5 && speed.abs() < 1.0 && self.reversing.is_none() {
+        // A vehicle she has just sat down in doesn't pull away at once:
+        // that is no stall (the 12-15 nightly: 16 times in 7 contracts she
+        // backed off from where it stood and kept out of the ground ahead
+        // of it from then on).
+        let wheel = at_the_wheel(self.wheel, i, self.clock);
+        self.wheel = Some(wheel);
+        if throttle > 0.5
+            && speed.abs() < 1.0
+            && self.reversing.is_none()
+            && self.clock - wheel.1 > PULL_AWAY
+        {
             self.stalled += dt;
         } else {
             self.stalled = 0.0;
@@ -7493,6 +7509,16 @@ fn worth_going_round(reaches: bool, left: f32, straight: f32) -> bool {
     reaches && left <= straight * ROUND_MOST
 }
 
+/// The vehicle she drives, since when and when last (seconds), now that she
+/// drives `i` at `now`: the same spell at the wheel as `was` unless it was
+/// another vehicle or longer ago than half a second.
+fn at_the_wheel(was: Option<(usize, f32, f32)>, i: usize, now: f32) -> (usize, f32, f32) {
+    match was {
+        Some((j, since, last)) if j == i && now - last < 0.5 => (i, since, now),
+        _ => (i, now, now),
+    }
+}
+
 /// How far ahead she looks at `speed` (m/s), racing.
 fn race_look(speed: f32) -> f32 {
     (speed.max(0.0) * RACE_LOOK).max(RACE_LOOK_LEAST)
@@ -9902,6 +9928,17 @@ mod tests {
         assert!(!worth_going_round(true, 829.0, 133.0));
         // One that ends short of the checkpoint.
         assert!(!worth_going_round(false, 18.0, 67.0));
+    }
+
+    #[test]
+    fn a_spell_at_the_wheel_starts_afresh_after_a_break() {
+        let first = at_the_wheel(None, 3, 14.9);
+        assert_eq!(first, (3, 14.9, 14.9));
+        let on = at_the_wheel(Some(first), 3, 15.0);
+        assert_eq!(on, (3, 14.9, 15.0));
+        // Out and in again, or in another vehicle.
+        assert_eq!(at_the_wheel(Some(on), 3, 20.0).1, 20.0);
+        assert_eq!(at_the_wheel(Some(on), 4, 15.1).1, 15.1);
     }
 
     #[test]
