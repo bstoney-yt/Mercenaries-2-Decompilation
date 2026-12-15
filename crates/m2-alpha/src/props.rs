@@ -1166,10 +1166,11 @@ impl Props {
         }
         // A fake physics prop riding as goods is as fake as one standing
         // (0x8218EFC8 runs for every object flagged fake, wherever it
-        // stands): it gives way to real bodies and slides at
-        // [`m2_engine::physics::FAKE_PROP_FRICTION`].
+        // stands): it slides at
+        // [`m2_engine::physics::FAKE_PROP_FRICTION`], at its own mass
+        // ([`Physics::set_cargo_fake`]).
         if self.fake_masses.get(&template).is_some_and(|f| f.fake) {
-            physics.set_debris_fake(piece);
+            physics.set_cargo_fake(piece);
         }
         let loaded = physics
             .vehicle_transform(id)

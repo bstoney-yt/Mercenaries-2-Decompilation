@@ -6003,15 +6003,33 @@ impl Physics {
         let Some(h) = self.debris.get(id.0).copied().flatten() else {
             return;
         };
-        let colliders = match self.world.bodies.get_mut(h) {
-            Some(b) => {
-                b.set_dominance_group(FAKE_DOMINANCE);
-                b.colliders().to_vec()
-            }
+        if let Some(b) = self.world.bodies.get_mut(h) {
+            b.set_dominance_group(FAKE_DOMINANCE);
+        }
+        self.set_cargo_fake(id);
+    }
+
+    /// Marks a fake physics prop riding a vehicle's bed as goods
+    /// ([`add_cargo`](Self::add_cargo)): it slides at
+    /// [`FAKE_PROP_FRICTION`], whatever its `PHY2` record gave, and meets
+    /// the bed at its own mass.
+    ///
+    /// Not a dominance group down as a standing one
+    /// ([`set_debris_fake`](Self::set_debris_fake)): the mass changer has
+    /// the truck feel it as `min(m_prop, 0.02 x m_truck)`, which is its
+    /// own mass for goods this light (PirCon002's crates: 6 kg on 2600 kg).
+    /// And Rapier solves a dominated body against the other as a fixed
+    /// one, with no velocity, so a moving truck's walls went past its
+    /// goods: all 25 crates off the T300 reversing to 7 m/s and pulling
+    /// away, where none is at their own mass.
+    pub fn set_cargo_fake(&mut self, id: DebrisId) {
+        let Some(h) = self.debris.get(id.0).copied().flatten() else {
+            return;
+        };
+        let colliders = match self.world.bodies.get(h) {
+            Some(b) => b.colliders().to_vec(),
             None => return,
         };
-        // Every body of it slides at the fake prop's friction, whatever
-        // its `PHY2` record gave ([`FAKE_PROP_FRICTION`]).
         for c in colliders {
             if let Some(c) = self.world.colliders.get_mut(c) {
                 c.set_friction(FAKE_PROP_FRICTION);
@@ -13696,7 +13714,7 @@ mod tests {
         piece.material.friction = 0.3;
         let at = |z: f32| place * Mat4::from_translation(Vec3::new(0.0, y(z) + 0.2, z));
         let jug = p.add_cargo(&piece, at(-1.0));
-        p.set_debris_fake(jug);
+        p.set_cargo_fake(jug);
         p.wake_debris(jug);
         for _ in 0..(15.0 / DT) as usize {
             p.drive(id, parked);
@@ -13707,6 +13725,72 @@ mod tests {
         // Rearward at least half a metre, held by the tailgate.
         assert!(on.z < -1.5, "{on}");
         assert!(on.z > -2.2 && on.y > y(on.z), "{on}");
+    }
+
+    // PirCon002's rum crates (gc-1409-e47f9be0): the truck reversed hard,
+    // then pulled away, and all 25 went out through the bed's ends. Fake
+    // props on its frictionless bed are pushed along by its walls.
+    #[test]
+    fn fake_goods_stay_in_a_bed_that_reverses_and_pulls_away() {
+        let mut p = ready();
+        let id = p.add_vehicle(&car(), Vec3::new(0.0, 0.1, 0.0), 0.0);
+        let parked = VehicleControls {
+            parked: true,
+            ..VehicleControls::default()
+        };
+        for _ in 0..120 {
+            p.drive(id, parked);
+            p.step(DT);
+        }
+        // A floor 2 m square with walls 0.8 m high all round.
+        let corners = [[-1.0, -2.2], [1.0, -2.2], [1.0, -0.2], [-1.0, -0.2]];
+        let v: Vec<Vec3> = [1.0, 1.8]
+            .iter()
+            .flat_map(|&y| corners.map(|[x, z]| Vec3::new(x, y, z)))
+            .collect();
+        let mut faces = vec![[0, 2, 1], [0, 3, 2]];
+        for i in 0..4u32 {
+            let j = (i + 1) % 4;
+            faces.extend([[i, j, j + 4], [i, j + 4, i + 4]]);
+        }
+        let bed = CollisionShape::mesh(&v, &faces).unwrap();
+        assert!(p.add_bed(id, &bed));
+        let place = p.vehicle_transform(id).unwrap();
+        let piece = LoosePiece::block(None, Vec3::ZERO, Vec3::new(0.14, 0.2, 0.14), 6.0);
+        let goods: Vec<DebrisId> = (0..9u8)
+            .map(|k| {
+                let (x, z) = (f32::from(k % 3) - 1.0, f32::from(k / 3) - 1.0);
+                let at = Vec3::new(x * 0.6, 1.22, z * 0.6 - 1.2);
+                let d = p.add_cargo(&piece, place * Mat4::from_translation(at));
+                p.set_cargo_fake(d);
+                p.wake_debris(d);
+                d
+            })
+            .collect();
+        let (mut back, mut on) = (0.0f32, 0.0f32);
+        for k in 0..(6.0 / DT) as usize {
+            let throttle = if (k as f32) * DT < 0.8 { -1.0 } else { 1.0 };
+            p.drive(
+                id,
+                VehicleControls {
+                    throttle,
+                    ..VehicleControls::default()
+                },
+            );
+            p.step(DT);
+            let m = p.vehicle_transform(id).unwrap();
+            let v = p.vehicle_velocity(id).dot(m.transform_vector3(Vec3::Z));
+            (back, on) = (back.min(v), on.max(v));
+            for &d in &goods {
+                let at = (m.inverse() * p.debris_place(d).unwrap()).w_axis;
+                assert!(
+                    at.x.abs() < 1.0 && at.z > -2.2 && at.z < -0.2 && at.y > 1.0,
+                    "{at} after {:.2} s at {v:.1} m/s",
+                    k as f32 * DT
+                );
+            }
+        }
+        assert!(back < -3.0 && on > 5.0, "driven {back} to {on}");
     }
 
     #[test]
@@ -18151,7 +18235,7 @@ mod tests {
         let jug = p.add_cargo(&piece, Mat4::IDENTITY);
         let real = p.add_cargo(&piece, Mat4::from_translation(Vec3::X * 2.0));
         assert_eq!(friction(&p, jug), vec![0.3]);
-        p.set_debris_fake(jug);
+        p.set_cargo_fake(jug);
         assert_eq!(friction(&p, jug), vec![FAKE_PROP_FRICTION]);
         assert_eq!(friction(&p, real), vec![0.3]);
     }
