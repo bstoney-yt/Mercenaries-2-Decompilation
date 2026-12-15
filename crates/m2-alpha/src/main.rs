@@ -6251,6 +6251,7 @@ fn mission_for_screenshot(
     // been up; and the contract picked in it, until the scripts make it
     // active.
     let mut on_offer: Vec<String> = Vec::new();
+    let mut been_on_contract = false;
     let mut box_up = 0.0f32;
     let mut accepting: Option<String> = None;
     let mut offered_actions: Vec<u32> = Vec::new();
@@ -6411,6 +6412,7 @@ fn mission_for_screenshot(
             Some(a) => {
                 let contract = spans::time("autoplay read: contract", || link.contract());
                 if contract != on_contract {
+                    been_on_contract |= contract.is_some();
                     eprintln!(
                         "autoplay {:.1} s: on contract {:?}",
                         i as f32 * tick,
@@ -6452,6 +6454,11 @@ fn mission_for_screenshot(
                     let offer = if spans::time("autoplay read: contract", || link.contract())
                         .is_none()
                         && spans::time("autoplay read: job", || link.job()).is_none()
+                        // `--skip-to` takes its own contract: none from the
+                        // offers before it has (or it has had a minute).
+                        && (options.skip_to.is_none()
+                            || been_on_contract
+                            || i as f32 * tick >= 60.0)
                     {
                         let mut offer = spans::time("autoplay read: contracts_on_offer", || {
                             link.contracts_on_offer()
