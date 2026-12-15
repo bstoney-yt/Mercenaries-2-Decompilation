@@ -3880,6 +3880,22 @@ impl Autoplay {
         if (!racing && d < SLOW_NEAR && speed > SLOW) || (angle.abs() > 0.8 && speed > SLOW) {
             throttle = throttle.min(0.2);
         }
+        // Racing on wheels along a way round: slow enough for its next
+        // turn, braking in time (the 12-15 nightly's OilCon005: its Veyron
+        // came to the corner after the first checkpoint at 23 m/s, ran past
+        // it into the house opposite and lost each of its nine races).
+        if racing
+            && !boat
+            && !game.scene.vehicles[i].spec.tracked
+            && let Some(way) = &self.way
+        {
+            let most = corner_speed(&way.route.turns(pos, CORNER_LOOK, CORNER_SPAN));
+            if speed > most + 2.0 {
+                throttle = -1.0;
+            } else if speed > most {
+                throttle = 0.0;
+            }
+        }
         // Goods riding on her truck (PirCon002's rum): no faster than a
         // careful driver goes, so a crash costs less of them.
         // So too in a frail vehicle (OilCon021's Devastator, a 50-health
@@ -7301,6 +7317,30 @@ fn worth_going_round(reaches: bool, left: f32, straight: f32) -> bool {
     reaches && left <= straight * ROUND_MOST
 }
 
+/// Racing along a way round, she looks this far (metres) along it for
+/// turns, each measured over this much of the way either side of it.
+const CORNER_LOOK: f32 = 80.0;
+const CORNER_SPAN: f32 = 8.0;
+/// She takes a turn holding this much sideways (m/s^2), cutting it by up
+/// to this much (metres), brakes for it at this rate (m/s^2), and never
+/// slows under this (m/s). Bot tuning, all five.
+const CORNER_GRIP: f32 = 7.0;
+const CORNER_CUT: f32 = 3.0;
+const CORNER_BRAKE: f32 = 6.0;
+const CORNER_LEAST: f32 = 6.0;
+
+/// The most speed (m/s) that still lets her slow in time for each of
+/// `turns` (how far off, metres, and how sharp, radians).
+fn corner_speed(turns: &[(f32, f32)]) -> f32 {
+    turns.iter().fold(f32::INFINITY, |most, &(d, turn)| {
+        // The widest arc that passes within the cut of the corner.
+        let half = (turn * 0.5).min(1.5).cos();
+        let radius = CORNER_CUT * half / (1.0 - half).max(1e-4);
+        let there = (CORNER_GRIP * radius).sqrt().max(CORNER_LEAST);
+        most.min((there * there + 2.0 * CORNER_BRAKE * d).sqrt())
+    })
+}
+
 /// How far ahead she looks at `speed` (m/s), racing.
 fn race_look(speed: f32) -> f32 {
     (speed.max(0.0) * RACE_LOOK).max(RACE_LOOK_LEAST)
@@ -9674,6 +9714,19 @@ mod tests {
         assert!(!worth_going_round(true, 829.0, 133.0));
         // One that ends short of the checkpoint.
         assert!(!worth_going_round(false, 18.0, 67.0));
+    }
+
+    #[test]
+    fn racing_she_slows_for_a_corner_in_time() {
+        let square = std::f32::consts::FRAC_PI_2;
+        // At a square corner, slow; 40 m before it, faster; a slight bend
+        // hardly matters.
+        assert!((6.0..9.0).contains(&corner_speed(&[(0.0, square)])));
+        assert!((20.0..25.0).contains(&corner_speed(&[(40.0, square)])));
+        assert!(corner_speed(&[(0.0, 0.2)]) > 50.0);
+        assert_eq!(corner_speed(&[]), f32::INFINITY);
+        // The one that needs the most slowing counts.
+        assert!(corner_speed(&[(5.0, 0.2), (10.0, square)]) < 15.0);
     }
 
     #[test]
