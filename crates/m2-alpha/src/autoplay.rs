@@ -1522,7 +1522,10 @@ impl Autoplay {
             );
             self.locked_seen = game.input_locked;
         }
-        if game.input_locked {
+        // Nor behind the scripts' loading screen: the check of #1419 walked
+        // into the HQ while a contract's start was bringing its place in,
+        // and the two moves ran into each other.
+        if game.input_locked || game.stopped || game.arrival.is_some() {
             return Intent::default();
         }
         let Some(p) = &game.scene.player else {
@@ -7281,18 +7284,16 @@ fn buried(physics: &Physics, at: Vec3) -> bool {
         .is_some_and(|(t, _)| at.y < top.y - t - UNDER)
 }
 
-/// The middle of vehicle `i`'s nearest living rider whose seat keeps
+/// The chest of vehicle `i`'s nearest living rider whose seat keeps
 /// their body in the world (`bIsRiderVulnerable`), where her rounds
-/// strike them ([`m2_engine::weapons::seated_capsule`]).
+/// strike them ([`m2_engine::weapons::SeatedBody`]): its upper end, the
+/// lower often being inside the hull.
 fn exposed_rider(game: &Game, i: usize) -> Option<Vec3> {
     game.combat
         .rider_spots
         .iter()
         .filter(|r| r.vehicle == i && r.exposed && r.hp > 0.0)
-        .map(|r| {
-            let (a, seg, _) = m2_engine::weapons::seated_capsule(r.frame);
-            a + seg * 0.5
-        })
+        .map(|r| r.body.at(r.frame).0)
         .next()
 }
 
