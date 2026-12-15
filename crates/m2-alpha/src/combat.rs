@@ -2404,6 +2404,8 @@ pub struct RiderSpot {
     /// Their seat clip's origin on the seat, with the vehicle's turn: taken
     /// as their phantom's frame (inferred).
     pub frame: Mat4,
+    /// Their body in that frame.
+    pub body: m2_engine::weapons::SeatedBody,
     pub hp: f32,
     /// Their seat is `bIsRiderVulnerable`: their body stays in the world,
     /// and a round meets it there as it meets a person on foot
@@ -2426,8 +2428,8 @@ pub struct RiderSpot {
 /// `0xb7b967d0` seat, `bIsRiderVulnerable`) is shot off his gun by a
 /// rifle, which the hijack waits on ("Kill gunner to hijack tank").
 /// The rider's body is the seated phantom's capsule
-/// ([`m2_engine::weapons::SEATED_CAPSULE`], from a Xenia runtime read) in
-/// their seat clip's frame (inferred as the phantom's).
+/// ([`m2_engine::weapons::SeatedBody`]) in their seat clip's frame
+/// (inferred as the phantom's).
 fn exposed_rider_hit(
     spots: &[RiderSpot],
     from: Vec3,
@@ -2439,7 +2441,7 @@ fn exposed_rider_hit(
         .enumerate()
         .filter(|(_, r)| r.exposed && r.hp > 0.0)
         .filter_map(|(k, r)| {
-            let (a, seg, radius) = m2_engine::weapons::seated_capsule(r.frame);
+            let (a, seg, radius) = r.body.at(r.frame);
             let s = ray_capsule(from, dir, a, seg, radius)?;
             (s <= reach).then_some((k, s))
         })
@@ -6011,7 +6013,7 @@ impl Combat {
     /// ([`m2_engine::weapons::goes_into_vehicle`]; a gun of no key fires a
     /// `Bullet`) is cast again from 2 m before the hit to 2 m after it, and
     /// who it meets there takes the same hit. Her body in the seat is the
-    /// seated phantom's capsule ([`m2_engine::weapons::SEATED_CAPSULE`],
+    /// seated phantom's capsule ([`m2_engine::weapons::SeatedBody::READ`],
     /// from a Xenia runtime read) at her place, turned as her vehicle is
     /// (inferred).
     fn round_into_her_car(
@@ -6042,7 +6044,7 @@ impl Combat {
             .physics
             .vehicle_transform(id)
             .map_or(Quat::IDENTITY, |m| m.to_scale_rotation_translation().1);
-        let (a, seg, r) = m2_engine::weapons::seated_capsule(Mat4::from_rotation_translation(
+        let (a, seg, r) = m2_engine::weapons::SeatedBody::READ.at(Mat4::from_rotation_translation(
             turn,
             f.player.character.position,
         ));
@@ -6059,7 +6061,7 @@ impl Combat {
     /// the distance, times her `HeroMultiplier`) times the damage table's
     /// `Human` cell for its key. A rider brought to 0 is killed and their
     /// seat empties. A rider's body is the seated phantom's capsule
-    /// ([`m2_engine::weapons::SEATED_CAPSULE`], from a Xenia runtime read)
+    /// ([`m2_engine::weapons::SeatedBody`])
     /// in their seat clip's frame (inferred as the phantom's). Inferred:
     /// their row is `Human` (their template's own `ModifierKey` isn't read
     /// here).
@@ -6094,7 +6096,7 @@ impl Combat {
             .enumerate()
             .filter(|(_, r)| r.vehicle == i && r.hp > 0.0)
             .filter_map(|(k, r)| {
-                let (a, seg, radius) = m2_engine::weapons::seated_capsule(r.frame);
+                let (a, seg, radius) = r.body.at(r.frame);
                 let s = ray_capsule(start, dir, a, seg, radius)?;
                 (s <= 2.0 * INTO_VEHICLE_REACH).then_some((k, s))
             })
@@ -14815,6 +14817,7 @@ mod tests {
             vehicle: 0,
             seat,
             frame: Mat4::from_translation(Vec3::new(8.0 - t - 1.0, 0.0, 0.0)),
+            body: m2_engine::weapons::SeatedBody::READ,
             hp: 100.0,
             exposed: false,
         });
@@ -14851,6 +14854,7 @@ mod tests {
             vehicle: 0,
             seat,
             frame: Mat4::from_translation(Vec3::new(x, 0.0, 0.0)),
+            body: m2_engine::weapons::SeatedBody::READ,
             hp,
             exposed,
         };
@@ -14896,6 +14900,7 @@ mod tests {
             vehicle: 0,
             seat,
             frame: Mat4::from_translation(Vec3::new(0.0, 2.0, 30.0)),
+            body: m2_engine::weapons::SeatedBody::READ,
             hp: 10.0,
             exposed: true,
         });
