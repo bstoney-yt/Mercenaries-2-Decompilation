@@ -1,5 +1,6 @@
 //! Gameplay logic: rules the original game ran, rebuilt for m2-alpha.
 
+pub mod ai_order;
 pub mod airstrike;
 pub mod alarm;
 pub mod api;
@@ -12,6 +13,7 @@ pub mod console_cheats;
 pub mod crusher;
 pub mod events;
 pub mod follow_role;
+pub mod goal_queue;
 pub mod gui;
 pub mod gui_anim;
 pub mod gui_location;
