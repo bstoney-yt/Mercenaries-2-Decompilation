@@ -1256,6 +1256,21 @@ impl World {
         out
     }
 
+    /// Placed objects loaded and standing that a blast at `at` reaching
+    /// `reach` metres hits, with how far each is from it
+    /// ([`crate::durability::blast_distance`]).
+    pub fn reached(&self, at: Vec3, reach: f32) -> Vec<(usize, f32)> {
+        self.near(at, reach)
+            .into_iter()
+            .filter_map(|(i, _)| {
+                let o = &self.index.objects[i];
+                let (lo, hi) = self.object_model(i)?.bounds;
+                let d = crate::durability::blast_distance(at, o.position, o.rotation, lo, hi);
+                (d <= reach).then_some((i, d))
+            })
+            .collect()
+    }
+
     /// How many loads (tiles, models, textures, scatter) are asked for
     /// and not yet taken in: 0 once streaming has settled here.
     pub fn loads_pending(&self) -> usize {

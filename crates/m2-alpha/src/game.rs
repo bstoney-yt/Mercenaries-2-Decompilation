@@ -4118,6 +4118,17 @@ impl Game {
             if let (Some(reach), Some(push)) = (blasts.iter().map(|b| b.0).reduce(f32::max), push) {
                 blast_loose(world, &mut scene.props, &[push], reach >= combat::BOMB.0);
             }
+            // They wear down what they reach here: the fight's own look at
+            // what went off ([`hit_world`]) is already over this step, and
+            // the next starts without them.
+            let (wears, later) = strike_blasts(&world.index.template_db, &ids, at);
+            for blast in wears {
+                self.destruction
+                    .blast(world, &mut scene.props, scene.install.as_ref(), blast);
+            }
+            for (after, blast) in later {
+                self.combat.set_off_after(at, after, blast);
+            }
             world.destroyed.extend(
                 scene
                     .explosives
@@ -7138,6 +7149,29 @@ fn own_column_line(
             b.radius
         )
     })
+}
+
+/// What ordnance leaving the explosions `ids` at `at` does to what
+/// stands there: each one's blast, pushing with the strongest of them, and
+/// what their timers set off after (seconds, and the blast: the satellite
+/// bomb's and the cruise missile's final strike, 2 s on).
+fn strike_blasts(
+    db: &Templates,
+    ids: &[u32],
+    at: Vec3,
+) -> (Vec<Blast>, Vec<(f32, m2_engine::weapons::Blast)>) {
+    let wears = ids
+        .iter()
+        .filter_map(|id| Some(of_explosion(*db.explosions.get(id)?, at)))
+        .collect();
+    let later = ids
+        .iter()
+        .filter_map(|id| {
+            let timer = db.ordnance.timers.get(id)?;
+            Some((timer.seconds, crate::mines::blast_of(db, timer.spawns?)?))
+        })
+        .collect();
+    (crate::destruct::together(wears), later)
 }
 
 /// The air strike bomb's blasts going off at `at`: its explosion and its
@@ -10173,6 +10207,53 @@ mod tests {
             assert_eq!(kinds(&b), kinds(&rpg), "{of:?}");
         }
         assert!(went_off_blasts(&db, at, Some(combat::Blasted::Named(combat::fx::BOMB))).is_none());
+    }
+
+    // The satellite bomb: its explosion (150 to a `Building` row, which
+    // takes 1.5 of `ExplosionLarge`) and, 2 s on, its final strike (750 at
+    // the heart), so a tower of 4000 health falls to the fifth.
+    #[test]
+    fn a_strikes_bomb_wears_what_it_hits_and_strikes_again() {
+        let mut db = Templates::default();
+        let large = m2_assets::name_hash("ExplosionLarge");
+        let e = |radius, damage, least, kind| Explosion {
+            radius,
+            damage,
+            least,
+            force: 300.0,
+            kind,
+        };
+        let (bomb, frag, last) = (1, 2, 3);
+        db.explosions.insert(bomb, e(20.0, 100.0, 100.0, large));
+        db.explosions.insert(
+            frag,
+            e(50.0, 300.0, 40.0, m2_assets::name_hash("BulletLarge")),
+        );
+        db.explosions.insert(last, e(2.0, 500.0, 150.0, large));
+        db.ordnance.timers.insert(
+            bomb,
+            m2_engine::ordnance::TimerInfo {
+                seconds: 2.0,
+                spawns: Some(last),
+                removes: false,
+            },
+        );
+        let at = Vec3::new(-1033.3, 109.2, 977.0);
+        let (wears, later) = strike_blasts(&db, &[bomb, frag], at);
+        assert_eq!(wears.len(), 2);
+        assert!(wears.iter().all(|b| b.at == at));
+        let [(after, strike)] = later[..] else {
+            panic!("{} later", later.len())
+        };
+        assert_eq!((after, strike.template), (2.0, last));
+        let building = |kind| if kind == large { 1.5 } else { 0.0 };
+        let hit: f32 = wears
+            .iter()
+            .map(|b| b.at_distance(0.0) * building(b.kind))
+            .sum::<f32>()
+            + strike.damage_at(0.0) * building(strike.key.unwrap());
+        assert_eq!(hit, 900.0);
+        assert_eq!((4000.0 / hit).ceil(), 5.0);
     }
 
     #[test]
