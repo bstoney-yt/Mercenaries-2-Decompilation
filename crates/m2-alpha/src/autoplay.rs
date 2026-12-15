@@ -355,6 +355,13 @@ const STALL: f32 = 2.0;
 /// Monster Truck sat high-centred on a strip-mine rock, 0 of 4 wheels
 /// down at full throttle, from 258 s till the race was lost at 267 s.
 const HIGH_CENTRED: f32 = 2.0;
+/// Its up axis's world height under this, a vehicle is on its side or its
+/// roof: what the 360's flipped test takes for a car (0x820D9EDC,
+/// [`Physics::vehicle_flipped`]). That test wants no wheel touching as
+/// well; she doesn't, as a wheel against the ground at its side drives
+/// nothing (ChiCon009 on the 12-15 nightly: the ambulance rolled 86
+/// degrees with 1 of 4 wheels down, never righted, and 570 s at its door).
+const ON_ITS_SIDE: f32 = 0.5;
 /// Least seconds between two rightings (invented).
 const RIGHT_GAP: f32 = 6.0;
 /// The ground this far below the vehicle 10 m on is a crest she slows for
@@ -4039,9 +4046,11 @@ impl Autoplay {
         if throttle > 0.0 && !game.scene.vehicles[i].spec.is_boat() && crest_ahead(drop, speed) {
             throttle = 0.0;
         }
-        // High-centred (no wheel down and no way on): what holds it is kept
-        // out of, and she rights it, as a player would with the reset key.
-        self.high_centred = if down == 0 && speed.abs() < 1.0 {
+        // High-centred (no wheel down and no way on) or lying on its side:
+        // what holds it is kept out of, and she rights it, as a player
+        // would with the reset key.
+        let up = m.transform_vector3(Vec3::Y).normalize_or_zero().y;
+        self.high_centred = if off_its_wheels(down, up) && speed.abs() < 1.0 {
             self.high_centred + dt
         } else {
             0.0
@@ -4075,8 +4084,14 @@ impl Autoplay {
             }
             self.way = None;
             eprintln!(
-                "autoplay {:.1} s: the {} is high-centred (no wheel down): righting it",
-                self.clock, game.scene.vehicles[i].spec.label
+                "autoplay {:.1} s: the {} is {}: righting it",
+                self.clock,
+                game.scene.vehicles[i].spec.label,
+                if up < ON_ITS_SIDE {
+                    "on its side"
+                } else {
+                    "high-centred (no wheel down)"
+                }
             );
         }
         Intent {
@@ -7382,6 +7397,13 @@ fn ground_drop(physics: &m2_engine::physics::Physics, m: Mat4, ahead: f32) -> f3
     }
 }
 
+/// Whether a vehicle with `down` wheels on the ground and its up axis's
+/// world height `up` can't drive on as it lies: no wheel down, or on its
+/// side or roof.
+fn off_its_wheels(down: usize, up: f32) -> bool {
+    down == 0 || up < ON_ITS_SIDE
+}
+
 /// Whether she comes off the throttle for a crest: the ground drops more
 /// than [`CREST_DROP`] ahead and she is faster than [`CREST_SPEED`].
 fn crest_ahead(drop: f32, speed: f32) -> bool {
@@ -9350,6 +9372,17 @@ mod tests {
             .map(|m| m.target)
             .collect();
         assert_eq!(got, [0x4000_0233]);
+    }
+
+    #[test]
+    fn a_vehicle_on_its_side_is_off_its_wheels() {
+        // ChiCon009's ambulance: rolled 86 degrees, 1 of 4 wheels down.
+        assert!(off_its_wheels(1, 86f32.to_radians().cos()));
+        assert!(off_its_wheels(4, -1.0));
+        // High-centred, level.
+        assert!(off_its_wheels(0, 1.0));
+        // Driving along a 35 degree bank.
+        assert!(!off_its_wheels(2, 35f32.to_radians().cos()));
     }
 
     /// The same check: 20 s aimed at the bonus statue, rounds 5000 to
