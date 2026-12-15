@@ -274,6 +274,11 @@ const LASER_AGAIN: f32 = 20.0;
 /// After her laser marks a spot she waits this long for its bomb before she
 /// calls again, seconds (invented).
 const LASER_FLIGHT: f32 = 60.0;
+/// Her laser still on this long after its bomb was called, with what she
+/// lases still standing: the bomb has come and not felled it (ChiCon001
+/// on the 12-15 nightly: down 5 s after the lock, 30 m short, and the
+/// laser held on for 245 s more). Invented.
+const LASER_HELD: f32 = 20.0;
 /// How long she makes for one such spot before trying another (seconds).
 const LASER_WALK: f32 = 40.0;
 /// The laser counts as on its target within this of it (metres), and
@@ -1317,6 +1322,8 @@ pub struct Autoplay {
     way_logged: f32,
     /// When she last logged something solid ahead in a race.
     rock_logged: f32,
+    /// When she last logged keeping to a way round in a race.
+    round_logged: f32,
     /// The island's roads as one graph, made the first time a place is
     /// far ([`Autoplay::by_road`]).
     roads: Option<RoadGraph>,
@@ -5354,6 +5361,23 @@ impl Autoplay {
             }
             Phase::Timing { .. } => intent.trigger.fire = support.wheel_ready() && self.tap(),
             Phase::Confirmed { .. } => {}
+            // Held on past its bomb: let go (the designator is put away),
+            // to call it again from another spot.
+            Phase::Designating {
+                aim: Aim::Laser,
+                held,
+                ..
+            } if held > LASER_HELD => {
+                eprintln!(
+                    "autoplay {:.1} s: the laser's bomb has not felled {} in {held:.0} s: letting go, to try from elsewhere",
+                    self.clock, self.what
+                );
+                // [`LASER_FLIGHT`] from the lock, as below.
+                self.laser_called = Some(self.clock + LASER_FLIGHT - LASER_AGAIN - held);
+                self.laser_failed = 0;
+                self.laser_spot = None;
+                self.tried.push(here);
+            }
             // The laser held on the target.
             Phase::Designating {
                 aim: Aim::Laser, ..
@@ -5864,7 +5888,7 @@ impl Autoplay {
         let rock = racing
             .then(|| driving.and_then(|i| game.scene.vehicles.get(i)))
             .flatten()
-            .and_then(|v| solid_ahead(&game.scene.world, v, pos, at, speed));
+            .and_then(|v| solid_ahead(&game.scene.world, v, pos, at, race_look(speed)));
         if let Some(o) = rock
             && self.clock - self.rock_logged > LOG_ROCK
         {
@@ -5893,7 +5917,31 @@ impl Autoplay {
             self.way = None;
         }
         let rock = rock.is_some();
-        if racing && !rock && self.clock - self.best.1 < RACE_STRAIGHT_FOR {
+        // On a way round already, she keeps to it until nothing solid
+        // stands on the straight line all the way to the checkpoint, not
+        // only within her look ahead: turned from the rock she no longer
+        // saw it, dropped her way, aimed at the checkpoint again and ran
+        // into the next (MecCon001 on the 12-15 nightly: 233 sightings,
+        // 19 ways planned and 36 hops, most in one rock field).
+        let flat = (at - pos).with_y(0.0).length();
+        let round = racing
+            && !rock
+            && self.way.as_ref().is_some_and(|w| {
+                // Not the last checkpoint's way.
+                w.route.goal.distance(at) <= REPLAN_MOVED
+                    && worth_going_round(w.route.reaches, w.route.remaining(pos), flat)
+            })
+            && driving
+                .and_then(|i| game.scene.vehicles.get(i))
+                .is_some_and(|v| solid_ahead(&game.scene.world, v, pos, at, flat).is_some());
+        if round && self.clock - self.round_logged > LOG_WAY {
+            self.round_logged = self.clock;
+            eprintln!(
+                "autoplay {:.1} s: racing, keeping to her way round what stands before the checkpoint ({flat:.0} m off)",
+                self.clock
+            );
+        }
+        if racing && !rock && !round && self.clock - self.best.1 < RACE_STRAIGHT_FOR {
             self.way = None;
             return at;
         }
@@ -7176,15 +7224,32 @@ const LOG_ROCK: f32 = 2.0;
 const RACE_LOOK_LEAST: f32 = 15.0;
 const RACE_LOOK_HEIGHT: f32 = 0.9;
 
+/// Racing, a way round no longer than this many times the straight line
+/// is kept to; a longer one is dropped as soon as she sees nothing ahead
+/// (bot tuning: OilCon005 round 35 lost its race on a long way round;
+/// MecCon001's ways round its rocks are 2 to 2.7 times the line).
+const ROUND_MOST: f32 = 3.0;
+
+/// Whether a way round that gets there (`reaches`) with `left` metres to
+/// go is worth keeping to, the checkpoint `straight` metres off.
+fn worth_going_round(reaches: bool, left: f32, straight: f32) -> bool {
+    reaches && left <= straight * ROUND_MOST
+}
+
+/// How far ahead she looks at `speed` (m/s), racing.
+fn race_look(speed: f32) -> f32 {
+    (speed.max(0.0) * RACE_LOOK).max(RACE_LOOK_LEAST)
+}
+
 /// Where something solid other than the ground (a boulder, a wall, a
 /// house, a parked vehicle) stands on the straight line from vehicle `v`
-/// toward `at` within the look ahead for `speed` (m/s), if anything does.
+/// toward `at` within `look` metres (never past `at`), if anything does.
 fn solid_ahead(
     world: &Option<m2_engine::World>,
     v: &crate::scene::ParkedVehicle,
     pos: Vec3,
     at: Vec3,
-    speed: f32,
+    look: f32,
 ) -> Option<m2_engine::path_search::Obstacle> {
     let (Some(w), Some(id)) = (world.as_ref(), v.id) else {
         return None;
@@ -7197,7 +7262,7 @@ fn solid_ahead(
     if d < 1.0 {
         return None;
     }
-    let reach = (speed.max(0.0) * RACE_LOOK).max(RACE_LOOK_LEAST).min(d);
+    let reach = look.min(d);
     let (lo, hi) = v.spec.hull;
     let from = pos + Vec3::Y * (lo.y + RACE_LOOK_HEIGHT);
     let half = Vec3::new(((hi.x - lo.x) * 0.5).max(0.5), 0.3, 0.5);
@@ -9383,6 +9448,23 @@ mod tests {
         assert!(off_its_wheels(0, 1.0));
         // Driving along a 35 degree bank.
         assert!(!off_its_wheels(2, 35f32.to_radians().cos()));
+    }
+
+    #[test]
+    fn a_way_round_is_kept_to_unless_far_longer_than_the_line() {
+        // MecCon001's rock field, 12-15: 298 m round for 109 m straight.
+        assert!(worth_going_round(true, 298.0, 109.0));
+        // 829 m for 133 m.
+        assert!(!worth_going_round(true, 829.0, 133.0));
+        // One that ends short of the checkpoint.
+        assert!(!worth_going_round(false, 18.0, 67.0));
+    }
+
+    #[test]
+    fn racing_she_looks_three_seconds_ahead() {
+        assert_eq!(race_look(25.0), 75.0);
+        assert_eq!(race_look(0.0), RACE_LOOK_LEAST);
+        assert_eq!(race_look(-5.0), RACE_LOOK_LEAST);
     }
 
     /// The same check: 20 s aimed at the bonus statue, rounds 5000 to
