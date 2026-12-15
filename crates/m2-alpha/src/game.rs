@@ -1075,7 +1075,14 @@ impl Game {
             let scoped = self.combat.scope().is_some();
             let zoom = i32::from(input.take_pressed(Action::ZoomIn))
                 - i32::from(input.take_pressed(Action::ZoomOut));
-            let switch = input.take_pressed(Action::SwitchWeapon);
+            let mut switch = input.take_pressed(Action::SwitchWeapon);
+            // With the PDA open the bumpers (throw and switch) are its own:
+            // the console cheats' codes are typed with them.
+            if self.support.pda {
+                switch = false;
+                intent.trigger.throw = false;
+                intent.trigger.throw_held = false;
+            }
             if self.binoculars(toggle && !scoped, zoom, switch, &mut intent, dt) {
                 self.step(intent, dt);
                 return;
