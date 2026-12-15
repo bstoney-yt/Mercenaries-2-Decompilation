@@ -8977,6 +8977,13 @@ impl Combat {
         self.fuses.push((at, 0.0, blast));
     }
 
+    /// [`set_off`](Self::set_off) `after` seconds: what a blast's timer
+    /// sets off where it went off (its `TriggerOnTimer` and
+    /// `TimerResponse`, 0x8227ED30: the satellite bomb's final strike).
+    pub fn set_off_after(&mut self, at: Vec3, after: f32, blast: Blast) {
+        self.fuses.push((at, after, Some(blast)));
+    }
+
     /// A round of her rifle's landing at `at` on `key`, as a shot of hers
     /// strikes the world (the props check's).
     pub fn rifle_strike(&self, at: Vec3, key: Option<StaticKey>) -> Strike {

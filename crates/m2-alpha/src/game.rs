@@ -353,6 +353,10 @@ pub struct Game {
     /// which she is put out of onto the deck once in
     /// ([`crate::ride::boards_onto_deck`]).
     pub onto_deck: Option<(usize, Option<u32>)>,
+    /// Stood up aboard by a boarding entrance: the vehicle and how long
+    /// since, watched for [`DECK_WATCH`] seconds to say in the log whether
+    /// she stayed on its deck ([`deck_verdict`]; log only, the game check's).
+    pub deck_watch: Option<(usize, f32)>,
     /// The field of view (degrees, bottom to top) and the screen's width
     /// over its height the last frame was drawn with: what the scripts'
     /// camera sees (`Event.ObjectIsVisible`).
@@ -730,6 +734,7 @@ impl Game {
             exit_confirm: Default::default(),
             seat_locks: [true; 3],
             onto_deck: None,
+            deck_watch: None,
             support_hp: 0.0,
             lens: (60.0, 16.0 / 9.0),
             context: None,
@@ -1544,20 +1549,50 @@ impl Game {
                         // she stands up where the seat is (the Piranha's
                         // boarding seats are on its deck, 0.9 m up; their
                         // exits are by the water), not at the exit
-                        // entrance ([`Player::stand_up_aboard`]). Its
-                        // `PHY2` hull's top over the seats is at 1.55: her
-                        // body comes up onto it.
+                        // entrance ([`Player::stand_up_aboard`]). She is
+                        // put down on the deck under that spot, which is
+                        // its `PHY2` deck mesh (1.06 m up), not the outer
+                        // hull over it (1.55 m, rounded), which a person
+                        // goes through on a boat ([`m2_engine::vehicle::Walk`]).
                         let place = seat_place(physics, v, seat);
                         eprintln!(
                             "boarding: aboard the {} by a boarding entrance: up out of the seat at {place:.2?}",
                             v.spec.label
                         );
                         match place {
-                            Some((at, facing)) => player.stand_up_aboard(at, facing),
+                            Some((at, facing)) => {
+                                player.stand_up_aboard(at, facing);
+                                self.deck_watch = Some((i, 0.0));
+                            }
                             None => get_out(physics, v, seat, player),
                         }
                         self.ride = None;
                     }
+                }
+                // Up out of the seat, whether she stays on the deck: said
+                // once, for the game check.
+                if let Some((i, t)) = self.deck_watch.as_mut()
+                    && let Some(v) = scene.vehicles.get(*i)
+                {
+                    *t += dt;
+                    let on =
+                        v.id.and_then(|id| physics.vehicle_transform(id))
+                            .map(|m| m.inverse().transform_point3(player.character.position).y);
+                    if let Some(verdict) = deck_verdict(
+                        *t,
+                        player.swimming(),
+                        player.character.grounded,
+                        on,
+                        player.driving.is_some(),
+                    ) {
+                        eprintln!(
+                            "boarding: {:.1} s after standing up aboard the {}: {verdict} (her feet {:.2?} m up on it)",
+                            *t, v.spec.label, on
+                        );
+                        self.deck_watch = None;
+                    }
+                } else {
+                    self.deck_watch = None;
                 }
                 // Out of the vehicle the use key seated her in, or in
                 // another one, her seat is forgotten.
@@ -4082,6 +4117,17 @@ impl Game {
             }
             if let (Some(reach), Some(push)) = (blasts.iter().map(|b| b.0).reduce(f32::max), push) {
                 blast_loose(world, &mut scene.props, &[push], reach >= combat::BOMB.0);
+            }
+            // They wear down what they reach here: the fight's own look at
+            // what went off ([`hit_world`]) is already over this step, and
+            // the next starts without them.
+            let (wears, later) = strike_blasts(&world.index.template_db, &ids, at);
+            for blast in wears {
+                self.destruction
+                    .blast(world, &mut scene.props, scene.install.as_ref(), blast);
+            }
+            for (after, blast) in later {
+                self.combat.set_off_after(at, after, blast);
             }
             world.destroyed.extend(
                 scene
@@ -7105,6 +7151,29 @@ fn own_column_line(
     })
 }
 
+/// What ordnance leaving the explosions `ids` at `at` does to what
+/// stands there: each one's blast, pushing with the strongest of them, and
+/// what their timers set off after (seconds, and the blast: the satellite
+/// bomb's and the cruise missile's final strike, 2 s on).
+fn strike_blasts(
+    db: &Templates,
+    ids: &[u32],
+    at: Vec3,
+) -> (Vec<Blast>, Vec<(f32, m2_engine::weapons::Blast)>) {
+    let wears = ids
+        .iter()
+        .filter_map(|id| Some(of_explosion(*db.explosions.get(id)?, at)))
+        .collect();
+    let later = ids
+        .iter()
+        .filter_map(|id| {
+            let timer = db.ordnance.timers.get(id)?;
+            Some((timer.seconds, crate::mines::blast_of(db, timer.spawns?)?))
+        })
+        .collect();
+    (crate::destruct::together(wears), later)
+}
+
 /// The air strike bomb's blasts going off at `at`: its explosion and its
 /// frag, as the data has them (combat's own where it hasn't).
 pub(crate) fn bomb_blasts(db: &Templates, at: Vec3) -> Vec<Blast> {
@@ -8849,6 +8918,43 @@ fn entrance_blocked(
 
 /// Where seat `seat` (`SeatLink` name) of `v` is, world space, and the
 /// way the vehicle faces (yaw): its `SeatLink` hardpoint node.
+/// How long after standing up aboard she is watched ([`deck_verdict`]).
+pub const DECK_WATCH: f32 = 5.0;
+
+/// Whether she stayed on the deck she was stood up on, `t` seconds after
+/// (log only): off it the moment she swims; on it at [`DECK_WATCH`]
+/// seconds, or when she takes a seat again after a second or more, if she
+/// stands on it then (her feet more than half a metre up on the boat:
+/// the Piranha's deck is 1.06 m, its waterline about 0); else still
+/// watched (`None`). A seat taken within the first second says nothing.
+pub fn deck_verdict(
+    t: f32,
+    swimming: bool,
+    grounded: bool,
+    feet_up_on_it: Option<f32>,
+    seated: bool,
+) -> Option<&'static str> {
+    if swimming {
+        return Some("off its deck: she swims");
+    }
+    let on_deck = feet_up_on_it.is_some_and(|y| y > 0.5);
+    if seated {
+        return Some(if t >= 1.0 {
+            "still on its deck, seated again"
+        } else {
+            "seated again at once"
+        });
+    }
+    if t < DECK_WATCH {
+        return None;
+    }
+    Some(if grounded && on_deck {
+        "still on its deck"
+    } else {
+        "off its deck"
+    })
+}
+
 fn seat_place(physics: &Physics, v: &ParkedVehicle, seat: Option<u32>) -> Option<(Vec3, f32)> {
     let s = v.spec.seating.as_deref()?;
     let hardpoint = s.seats[s.seat(seat?)?].hardpoint?;
@@ -9140,6 +9246,39 @@ pub fn scope_next(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_deck_watch_says_whether_she_stayed_on_the_deck() {
+        use super::{DECK_WATCH, deck_verdict};
+        // Standing on the Piranha's deck (1.06 m): watched, then on it.
+        assert_eq!(deck_verdict(1.0, false, true, Some(1.06), false), None);
+        assert_eq!(
+            deck_verdict(DECK_WATCH, false, true, Some(1.06), false),
+            Some("still on its deck")
+        );
+        // In the water: off it at once.
+        assert_eq!(
+            deck_verdict(0.5, true, false, Some(-0.4), false),
+            Some("off its deck: she swims")
+        );
+        // Fallen to the waterline or still falling at the end: off it.
+        assert_eq!(
+            deck_verdict(DECK_WATCH, false, true, Some(0.1), false),
+            Some("off its deck")
+        );
+        assert_eq!(
+            deck_verdict(DECK_WATCH, false, false, Some(1.06), false),
+            Some("off its deck")
+        );
+        // Walked to the wheel and sat: on it.
+        assert_eq!(
+            deck_verdict(2.0, false, true, Some(0.9), true),
+            Some("still on its deck, seated again")
+        );
+        assert_eq!(
+            deck_verdict(0.2, false, true, Some(0.9), true),
+            Some("seated again at once")
+        );
+    }
 
     /// #809's 11-27 PmcCon031: the flung R90 lay on the water and sank
     /// under her. A vehicle counting towards its sinking, or sunk, is in
@@ -10068,6 +10207,83 @@ mod tests {
             assert_eq!(kinds(&b), kinds(&rpg), "{of:?}");
         }
         assert!(went_off_blasts(&db, at, Some(combat::Blasted::Named(combat::fx::BOMB))).is_none());
+    }
+
+    // The satellite bomb: its explosion (150 to a `Building` row, which
+    // takes 1.5 of `ExplosionLarge`) and, 2 s on, its final strike (750 at
+    // the heart), so a tower of 4000 health falls to the fifth.
+    #[test]
+    fn a_strikes_bomb_wears_what_it_hits_and_strikes_again() {
+        let mut db = Templates::default();
+        let large = m2_assets::name_hash("ExplosionLarge");
+        let e = |radius, damage, least, kind| Explosion {
+            radius,
+            damage,
+            least,
+            force: 300.0,
+            kind,
+        };
+        let (bomb, frag, last) = (1, 2, 3);
+        db.explosions.insert(bomb, e(20.0, 100.0, 100.0, large));
+        db.explosions.insert(
+            frag,
+            e(50.0, 300.0, 40.0, m2_assets::name_hash("BulletLarge")),
+        );
+        db.explosions.insert(last, e(2.0, 500.0, 150.0, large));
+        db.ordnance.timers.insert(
+            bomb,
+            m2_engine::ordnance::TimerInfo {
+                seconds: 2.0,
+                spawns: Some(last),
+                removes: false,
+            },
+        );
+        let at = Vec3::new(-1033.3, 109.2, 977.0);
+        let (wears, later) = strike_blasts(&db, &[bomb, frag], at);
+        assert_eq!(wears.len(), 2);
+        assert!(wears.iter().all(|b| b.at == at));
+        let [(after, strike)] = later[..] else {
+            panic!("{} later", later.len())
+        };
+        assert_eq!((after, strike.template), (2.0, last));
+        let building = |kind| if kind == large { 1.5 } else { 0.0 };
+        let hit: f32 = wears
+            .iter()
+            .map(|b| b.at_distance(0.0) * building(b.kind))
+            .sum::<f32>()
+            + strike.damage_at(0.0) * building(strike.key.unwrap());
+        assert_eq!(hit, 900.0);
+        assert_eq!((4000.0 / hit).ceil(), 5.0);
+    }
+
+    // ChiCon001's apartment block (2000 health, a 64 m long box): a bunker
+    // buster that hit its end, 32 m from its place, set off its second
+    // stage there (10 of the `Building` row's `BunkerBuster`). It falls to
+    // that, and not to the aftershock's final strike alone (750).
+    #[test]
+    fn a_bunker_buster_on_a_buildings_end_brings_it_down() {
+        let place = Vec3::new(-2780.9, -0.65, 301.0);
+        let turned = Quat::from_xyzw(0.0, 0.250_683_43, 0.0, 0.968_069_14);
+        let (lo, hi) = (Vec3::new(-32.0, 0.0, -11.0), Vec3::new(32.0, 52.0, 15.0));
+        let hit = |at: Vec3, radius, damage, least, cell: f32| {
+            let e = Explosion {
+                radius,
+                damage,
+                least,
+                force: 300.0,
+                kind: 0,
+            };
+            let d = m2_engine::durability::blast_distance(at, place, turned, lo, hi);
+            of_explosion(e, at).at_distance(d) * cell
+        };
+        let end = Vec3::new(-2751.9, 0.4, 287.6);
+        assert!(end.distance(place) > 31.0);
+        let stages = hit(end, 8.0, 100.0, 0.0, 1.5) + hit(end, 8.0, 4095.0, 0.0, 10.0);
+        assert!((stages - 41_100.0).abs() < 1.0, "{stages}");
+        assert_eq!(hit(place, 2.0, 500.0, 150.0, 1.5), 750.0);
+        // Past the end by more than its reach, it does nothing.
+        let past = place + turned * Vec3::new(40.5, 1.0, 0.0);
+        assert_eq!(hit(past, 8.0, 4095.0, 0.0, 10.0), 0.0);
     }
 
     #[test]

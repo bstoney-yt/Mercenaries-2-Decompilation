@@ -13,7 +13,7 @@
 use std::collections::{HashMap, HashSet};
 
 use m2_assets::{Layer, name_hash};
-use m2_math::glam::Vec3;
+use m2_math::glam::{Quat, Vec3};
 
 use crate::tuning::Table;
 
@@ -76,6 +76,17 @@ pub fn blast_damage(damage: f32, least: f32, radius: f32, d: f32) -> f32 {
     }
     let falloff = (1.0 - d / radius.max(0.01)).clamp(0.0, 1.0);
     (damage * falloff).max(least)
+}
+
+/// How far a blast at `at` is from something standing at `position`,
+/// turned by `rotation`, whose model's box is `lo` to `hi`: to the
+/// nearest point of the box in its own frame, 0 inside it. From the 360
+/// code: 0x82291640 turns the blast's place into the object's frame
+/// (0x82856220) and measures to its model's box (0x82291578), whatever it
+/// is, a person apart.
+pub fn blast_distance(at: Vec3, position: Vec3, rotation: Quat, lo: Vec3, hi: Vec3) -> f32 {
+    let local = rotation.inverse() * (at - position);
+    local.distance(local.clamp(lo, hi))
 }
 
 /// How hard a blast pushes, by the size (m³) of what it pushes: up to
@@ -1027,6 +1038,24 @@ mod tests {
 
     // A blast falls off with the distance to none at its edge, but never
     // under its least within reach (`fx_Explosion_HugeOil`'s 400, 95, 8 m).
+    // ChiCon003's tower (nightly 2026-12-15): 162 m high, its box
+    // [-1051, -34, 975] to [-995, 128, 1031], hit by 21 satellite bombs at
+    // [-1033.3, 109.2, 977], 28.5 m flat from its middle.
+    #[test]
+    fn a_blast_measures_to_the_box_of_what_it_reaches() {
+        let (lo, hi) = (Vec3::new(-28.0, 0.0, -28.0), Vec3::new(28.0, 162.0, 28.0));
+        let tower = Vec3::new(-1023.0, -34.0, 1003.0);
+        let d = |at, turn| blast_distance(at, tower, turn, lo, hi);
+        assert_eq!(d(Vec3::new(-1033.3, 109.2, 977.0), Quat::IDENTITY), 0.0);
+        // Beside it, and over it.
+        let beside = Vec3::new(-1023.0, 50.0, 970.0);
+        assert!((d(beside, Quat::IDENTITY) - 5.0).abs() < 1e-3);
+        assert!((d(Vec3::new(-1023.0, 138.0, 1003.0), Quat::IDENTITY) - 10.0).abs() < 1e-3);
+        // In its own frame: turned 45 degrees, its corner is over there.
+        let turned = Quat::from_rotation_y(std::f32::consts::FRAC_PI_4);
+        assert_eq!(d(beside, turned), 0.0);
+    }
+
     #[test]
     fn a_blast_falls_off_to_its_least_within_reach() {
         assert_eq!(blast_damage(400.0, 95.0, 8.0, 0.0), 400.0);

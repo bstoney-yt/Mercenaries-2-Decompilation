@@ -1866,11 +1866,13 @@ impl Player {
             // what is under the spot she was put at, else on the top of
             // whatever is there.
             let p = self.character.position;
+            // What she stands on: a boat's deck, not its outer hull over
+            // it ([`Physics::cast_ray_footing`]).
             let near = |at: Vec3| {
                 let from = at + Vec3::Y * LAND_ABOVE;
                 physics
-                    .cast_ray(from, -Vec3::Y, LAND_REACH)
-                    .map(|(d, _)| from.y - d)
+                    .cast_ray_footing(from, -Vec3::Y, LAND_REACH)
+                    .map(|d| from.y - d)
             };
             // Nothing under the spot yet while the layers' models still
             // come: wait for them, a while (the PMC's interior, its floor
@@ -1886,8 +1888,8 @@ impl Player {
             };
             let top = || {
                 physics
-                    .cast_ray(Vec3::new(p.x, 3000.0, p.z), -Vec3::Y, 6000.0)
-                    .map(|(d, _)| 3000.0 - d)
+                    .cast_ray_footing(Vec3::new(p.x, 3000.0, p.z), -Vec3::Y, 6000.0)
+                    .map(|d| 3000.0 - d)
             };
             if self.settled >= SETTLED
                 && let Some(y) = self
@@ -3732,6 +3734,7 @@ mod tests {
             spring_wheels: None,
             material: None,
             path_unseen: Default::default(),
+            walk: Default::default(),
             turret_shapes: Default::default(),
             turret_mass: None,
             gun_body: None,

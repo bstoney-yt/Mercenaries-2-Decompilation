@@ -56,7 +56,7 @@ use crate::gamehud::{HudCall, Plain, RadarRegion};
 use crate::hero::Hero;
 use crate::ridehijack::{self, RideHijack};
 use crate::scene::NOT_DRIVABLE;
-use crate::support::{self, FALLBACK_AFTER, Impact, Kind};
+use crate::support::{self, FALLBACK_AFTER, Kind};
 
 /// The scripts run ten times a second.
 const STEP: f32 = 0.1;
@@ -96,11 +96,9 @@ const CARBINE: &str = "Carbine";
 /// boats and 4 air boats at exactly -36 m, docks at -36.0 to -36.4).
 pub(crate) const WATERLINE: f32 = -36.0;
 /// How close a blast destroys a target the scripts named, metres: from
-/// its model's box, or from its place when it shows no model; a support
-/// strike's bomb, its blast's reach.
+/// its model's box, or from its place when it shows no model.
 const BLAST_PAD: f32 = 4.0;
 const BLAST_REACH: f32 = 10.0;
-const BOMB_PAD: f32 = crate::combat::BOMB.0;
 /// A target is rammed by driving into its box (padded this much, metres,
 /// for the vehicle's front to its middle) at this speed or more (m/s), as
 /// fast as it went in the last half second or so.
@@ -1306,9 +1304,8 @@ pub struct MissionLink {
     hijack: Option<RideHijack>,
     /// The tutorial line up, with its key tokens.
     tutorial: Option<String>,
-    /// Blasts since the scripts last ran, and support strikes' bombs.
+    /// Blasts since the scripts last ran.
     blasts: Vec<Vec3>,
-    bombs: Vec<Vec3>,
     /// The contract's destroy objectives' targets, marked or not, and when
     /// they are next read again (seconds).
     unmarked: Vec<u32>,
@@ -1551,7 +1548,6 @@ impl MissionLink {
             hijack: None,
             blasts: Vec::new(),
             tutorial: None,
-            bombs: Vec::new(),
             unmarked: Vec::new(),
             unmarked_for: 0.0,
             vehicles: Fleet::default(),
@@ -3058,16 +3054,6 @@ impl MissionLink {
             }
         }
         self.blasts.extend(game.combat.explosions());
-        self.bombs.extend(
-            game.support
-                .landed
-                .iter()
-                .filter(|l| matches!(l, Impact::Bomb(_)))
-                .map(|l| {
-                    let at = l.at();
-                    Vec3::new(at.x, game.focus().y, at.y)
-                }),
-        );
         lap.mark("scripts: blasts");
         // The support's steps (the satellite's, the PDA's), posted as the
         // game's interface posts them, for the scripts waiting on them
@@ -4532,12 +4518,6 @@ impl MissionLink {
             let mut building_deeds = Vec::new();
             for (g, at) in &targets {
                 let props = &game.scene.props;
-                // A bomb's spot is on the ground under where it was
-                // called: measured flat.
-                let bombed = self.bombs.iter().any(|b| {
-                    let c = props.centre(*g).unwrap_or(*at);
-                    b.with_y(0.0).distance(c.with_y(0.0)) <= BOMB_PAD
-                });
                 let hit = |p: Vec3, pad: f32| {
                     props
                         .touches(*g, p, pad)
@@ -4546,11 +4526,13 @@ impl MissionLink {
                 let blasted = !sturdy.contains(g)
                     && (self.blasts.iter().any(|&b| hit(b, BLAST_PAD))
                         || ram.is_some_and(|r| props.touches(*g, r, RAM_PAD) == Some(true)));
-                // Broken to its wreck (by rounds or a blast's wear).
-                let wrecked = props.get(*g).is_some_and(|(p, _)| p.wrecked);
-                if bombed || blasted || wrecked {
-                    if bombed {
-                        eprintln!("mission: {g:#x} falls to the bomb");
+                // Worn through by rounds or blasts, a support strike's
+                // among them ([`crate::destruct::Destruction::blast`]).
+                let wrecked = game.destruction.brought_down.contains(g)
+                    || props.get(*g).is_some_and(|(p, _)| p.wrecked);
+                if blasted || wrecked {
+                    if sturdy.contains(g) {
+                        eprintln!("mission: target {g:#x} is brought down");
                     }
                     // Her blast, ram or the bomb she called in.
                     match hero {
@@ -4591,7 +4573,7 @@ impl MissionLink {
                 check.tick(game, mission, STEP);
             }
             self.blasts.clear();
-            self.bombs.clear();
+            game.destruction.brought_down.clear();
             // The scripts heal her and watch her health.
             game.combat.scripted_health = true;
             if std::mem::take(&mut game.combat.revived) {
@@ -4700,9 +4682,8 @@ impl MissionLink {
                 self.stock_look = STOCK_LOOK;
             }
             self.stock_look -= 1;
-            let (flown, burst) = crate::spans::time("scripts: strikes", || {
-                report_strikes(game, mission, &mut self.bombs)
-            });
+            let (flown, burst) =
+                crate::spans::time("scripts: strikes", || report_strikes(game, mission));
             report_charges(game, mission);
             self.counts.flown += flown;
             self.counts.burst += burst;
@@ -5166,16 +5147,8 @@ impl MissionLink {
                     );
                     mission.object_state_changed(g, machine, state);
                 }
-                // A bunker buster's blasts (`MrxBunkerBuster` spawns
-                // "Explosion (Bunker Buster Stage 1)" and "Stage 2" where
-                // it lands) bring down what only a bomb does, as the
-                // satellite's bomb does: JetCon001's bunker.
-                if let Command::Spawn { what, position, .. } = &c
-                    && what.starts_with("Explosion (Bunker Buster")
-                {
-                    self.bombs.push(Vec3::from(*position));
-                }
-                // An explosion the scripts spawn (a mine's) goes off there.
+                // An explosion the scripts spawn (a mine's, a bunker
+                // buster's two stages) goes off there.
                 if let Command::Spawn { what, position, .. } = &c
                     && let Some(blast) = game
                         .scene
@@ -6152,6 +6125,16 @@ impl MissionLink {
                     })
                     .collect();
                 let of_her = w.player.is_some_and(|her| targets.contains(&her));
+                let enter = region.filter(|_| of_her).and_then(|g| {
+                    let o = w.objects.get(&g)?;
+                    let keep = crate::autoplay::Keep {
+                        guid: g,
+                        region: w.regions.get(&g)?.clone(),
+                        centre: [o.position[0], o.position[2]],
+                        yaw: o.yaw,
+                    };
+                    Some(crate::autoplay::enter_point(&keep, at))
+                });
                 Some(crate::autoplay::Delivery {
                     dest: dest?,
                     at,
@@ -6160,6 +6143,7 @@ impl MissionLink {
                     quota,
                     targets: placed,
                     of_her,
+                    enter,
                 })
             })
             .collect()
@@ -8727,7 +8711,7 @@ fn report_charges(game: &mut Game, mission: &mut Mission) {
 /// Tells the scripts of her designators thrown and come to rest, the
 /// aircraft over their marks and the ordnance gone off; how many of the
 /// last two there were.
-fn report_strikes(game: &mut Game, mission: &mut Mission, bombs: &mut Vec<Vec3>) -> (u32, u32) {
+fn report_strikes(game: &mut Game, mission: &mut Mission) -> (u32, u32) {
     let settle = game
         .scene
         .world
@@ -8790,25 +8774,11 @@ fn report_strikes(game: &mut Game, mission: &mut Mission, bombs: &mut Vec<Vec3>)
     for (g, at) in strikes.arrived.drain(..) {
         mission.flyby_arrived(g, at.to_array());
     }
-    let bomb = game
-        .scene
-        .world
-        .as_ref()
-        .and_then(|w| w.index.template_db.id(SAT_BOMB));
-    for (g, template, at) in strikes.burst.drain(..) {
-        // The satellite guided bomb's (its script's `sBomb`): what brings
-        // the first contract's gates down.
-        if template.is_some() && template == bomb {
-            bombs.push(at);
-        }
+    for (g, _, at) in strikes.burst.drain(..) {
         mission.ordnance_burst(g, at.to_array());
     }
     counts
 }
-
-/// The satellite guided bomb's ordnance (`mrxsatelliteguidedbomb`'s
-/// `sBomb`).
-const SAT_BOMB: &str = "Smart Bomb Projectile";
 
 /// The scripts' free satellite guided bomb, given her by the fallback
 /// (`MrxSupportData.AddFreebie` as its own loop calls it: key, one, no
@@ -9357,6 +9327,7 @@ fn fly(game: &mut Game, mission: &mut Mission, landed: &mut HashSet<u32>, c: &Co
                                 weight: templates
                                     .id(name)
                                     .and_then(|t| crate::game::pickup_weight(templates, t)),
+                                health: templates.health(name),
                             })
                         })
                         .collect();
@@ -9637,20 +9608,56 @@ fn homing_to_scripts(
 fn spawned_explosives_gone(game: &mut Game, mission: &mut Mission) {
     let mut dead = Vec::new();
     let props = &game.scene.props;
+    let blew_up = &game.destruction.blew_up;
     game.scene.explosives.retain(|e| match e.entity {
-        Some(g) if e.gone => {
-            dead.push(g);
-            false
-        }
-        Some(g) => props.get(g).is_some(),
+        Some(g) => match explosive_end(e.gone, blew_up.contains(&g), props.get(g).is_some()) {
+            ExplosiveEnd::Dies { wreck } => {
+                dead.push((g, wreck));
+                false
+            }
+            ExplosiveEnd::Stands => true,
+            ExplosiveEnd::TakenAway => false,
+        },
         None => true,
     });
-    for g in dead {
+    for (g, wreck) in dead {
         eprintln!("mission: the scripts' explosive {g:#x} is destroyed");
-        if let Some(w) = game.scene.world.as_mut() {
+        if wreck && let Some(w) = game.scene.world.as_mut() {
             game.scene.props.wreck(&mut w.physics, g, None);
         }
         mission.kill(g);
+    }
+}
+
+/// What became of one of the scripts' explosives since the last look
+/// ([`explosive_end`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExplosiveEnd {
+    /// Destroyed: it dies to the scripts (`ObjectDeath`), showing its
+    /// wreck if it has one to show (`wreck`).
+    Dies { wreck: bool },
+    /// Still standing.
+    Stands,
+    /// The scripts took it away: let go, no death.
+    TakenAway,
+}
+
+/// What became of one of the scripts' explosives: destroyed by its own
+/// health (`gone`, the fight's count) or blown up by the wear its prop
+/// took (`blew_up`, [`crate::destruct::Destruction::blew_up`]: its blast
+/// already gone off, nothing left of it), it dies, once, whichever broke
+/// it. The 360 has one health for the object, so either is its death
+/// (0x822889F8); the port counts its wear twice, as an explosive and as
+/// a prop, and the run gc-1400-b7d5a315's fuel tank 0x40000289, broken
+/// by a barrel's blast as a prop, never told the scripts (PmcCon018's
+/// five points for it lost). Else, still there (`exists`) it stands;
+/// gone from the props, the scripts took it away.
+fn explosive_end(gone: bool, blew_up: bool, exists: bool) -> ExplosiveEnd {
+    match (gone, blew_up, exists) {
+        (_, true, _) => ExplosiveEnd::Dies { wreck: false },
+        (true, false, _) => ExplosiveEnd::Dies { wreck: true },
+        (false, false, true) => ExplosiveEnd::Stands,
+        (false, false, false) => ExplosiveEnd::TakenAway,
     }
 }
 
@@ -10790,6 +10797,14 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
                 if gone > 0 {
                     eprintln!("layer {name}: {gone} of its vehicles taken away with it");
                 }
+                // So do its people, the dead too ([`People::layer_gone`]).
+                if let Some(world) = game.scene.world.as_mut() {
+                    let set: HashSet<u32> = entities.iter().copied().collect();
+                    let gone = game.scene.people.layer_gone(&mut world.physics, &set);
+                    if gone > 0 {
+                        eprintln!("layer {name}: {gone} of its people taken away with it");
+                    }
+                }
             }
             let scene = &mut game.scene;
             if let Some(set) = &mut scene.people.state_layers {
@@ -11689,6 +11704,28 @@ fn send_pursuit_car(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_scripts_explosive_blown_up_as_a_prop_dies_to_them() {
+        use super::{ExplosiveEnd, explosive_end};
+        // PmcCon018's fuel tank broken by a barrel's blast as a prop: it
+        // dies (its blast went off with the prop; no wreck left).
+        assert_eq!(
+            explosive_end(false, true, true),
+            ExplosiveEnd::Dies { wreck: false }
+        );
+        assert_eq!(
+            explosive_end(false, true, false),
+            ExplosiveEnd::Dies { wreck: false }
+        );
+        // Destroyed by its own count: dies, its wreck shown.
+        assert_eq!(
+            explosive_end(true, false, true),
+            ExplosiveEnd::Dies { wreck: true }
+        );
+        assert_eq!(explosive_end(false, false, true), ExplosiveEnd::Stands);
+        assert_eq!(explosive_end(false, false, false), ExplosiveEnd::TakenAway);
+    }
+
     /// A Retry unloads the contract's layer and loads it again: its
     /// vehicles, the wreck too, lose their guid and spot so the reload
     /// brings fresh ones; others stay as they are.
