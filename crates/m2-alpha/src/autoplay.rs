@@ -201,6 +201,9 @@ const GUN_BY: f32 = 8.0;
 /// (invented: PmcCon031's flung cars stand up to 150 m from its recoilless
 /// rifle, and she ran after them on foot, round 26 of its thread).
 const BLAST_GUN_REACH: f32 = 170.0;
+/// Rounds that blow up, fired from an emplaced gun at one vehicle without
+/// wearing it, before she goes after it some other way (invented).
+const GUN_TRIES: u32 = 6;
 /// With the grenade launcher, whose rounds reach about 40 m.
 const LOB_RANGE: (f32, f32) = (12.0, 32.0);
 /// What only a support strike brings down (the first contract's gates)
@@ -1186,6 +1189,9 @@ pub struct Autoplay {
     dry_guns: Vec<Vec3>,
     /// The rounds left in the emplaced gun she mans, as last seen.
     manned_rounds: Option<u32>,
+    /// The vehicle she fires on from an emplaced gun, its health when a round
+    /// last wore it, and the rounds fired since ([`GUN_TRIES`]).
+    gun_tried: Option<(u32, f32, u32)>,
     /// Targets an emplaced gun she manned couldn't turn to.
     uncovered: std::collections::HashSet<u32>,
     /// When she got to the place she is after, if she has.
@@ -4533,8 +4539,38 @@ impl Autoplay {
             if self.manned_rounds.is_some_and(|r| m.rounds < r) && m.weapon.ammo.blast.is_some() {
                 let flight = at.distance(m.pivot) / m.weapon.ammo.velocity.max(1.0) * 1.5;
                 self.passed.push((target, self.clock + flight + LANDS));
+                let health = game
+                    .scene
+                    .vehicles
+                    .iter()
+                    .find(|v| v.guid == Some(target))
+                    .map(|v| v.health());
+                if let Some(health) = health {
+                    self.gun_tried = Some(gun_round(self.gun_tried, target, health));
+                }
             }
             self.manned_rounds = Some(m.rounds);
+            // None of them wore it (nightly 12-15: AllCon003 fired 15 rounds
+            // of a recoilless rifle, one each 4 s, and no harm done to
+            // her third AA gun 160 m off, then went to the next such gun
+            // and did it again till her time ran out): off the gun, and at
+            // it some other way.
+            if let Some((t, _, n)) = self.gun_tried
+                && t == target
+                && n > GUN_TRIES
+            {
+                eprintln!(
+                    "autoplay {:.1} s: {GUN_TRIES} rounds of the emplaced gun {:#x} haven't worn \
+                     {target:#x}: off it, for another way",
+                    self.clock, m.entity
+                );
+                self.gun_tried = None;
+                self.uncovered.insert(target);
+                return Intent {
+                    use_pressed: true,
+                    ..Intent::default()
+                };
+            }
         }
         // Not into what stands right by the gun: a round that blows up
         // there takes the gun with it (PmcCon031 round 32: a palm by its
@@ -6800,6 +6836,16 @@ fn perch(
     None
 }
 
+/// The tally of rounds on a vehicle ([`Autoplay::gun_tried`]) as she fires
+/// one more at `target`, its health `health` now: from 1 again for another
+/// vehicle, or one worn since.
+fn gun_round(tried: Option<(u32, f32, u32)>, target: u32, health: f32) -> (u32, f32, u32) {
+    match tried {
+        Some((t, was, n)) if t == target && health >= was => (t, was, n + 1),
+        _ => (target, health, 1),
+    }
+}
+
 /// Whether she may call support on `target`: not on one a call was
 /// turned down for (the scripts' anti-air test, [`Autoplay::support_denied`]).
 fn may_strike(denied: &[u32], target: u32) -> bool {
@@ -8705,6 +8751,20 @@ mod tests {
         // One on its way or just called: she watches it come down.
         assert_eq!(strike_wait(914.0, true, false, false), StrikeWait::Watch);
         assert_eq!(strike_wait(914.0, false, true, true), StrikeWait::Watch);
+    }
+
+    // Nightly 12-15's AllCon003: a gun whose rounds do nothing is given up
+    // after GUN_TRIES; one that wears the vehicle is kept to.
+    #[test]
+    fn rounds_that_dont_wear_a_vehicle_are_counted() {
+        let aa = 0xf9aa3;
+        let mut tried = None;
+        for _ in 0..=GUN_TRIES {
+            tried = Some(gun_round(tried, aa, 800.0));
+        }
+        assert_eq!(tried, Some((aa, 800.0, GUN_TRIES + 1)));
+        assert_eq!(gun_round(tried, aa, 600.0), (aa, 600.0, 1));
+        assert_eq!(gun_round(tried, 0xf9a92, 800.0), (0xf9a92, 800.0, 1));
     }
 
     #[test]
