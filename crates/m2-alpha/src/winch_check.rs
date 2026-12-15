@@ -1,6 +1,7 @@
-//! `--winch-check` (with `--mission --autoplay --skip-to PmcCon013`): once
-//! she sits in a helicopter with a winch, PmcCon013's toolbox is hooked,
-//! carried and stacked as a player would. Her winch button is pressed
+//! `--winch-check` (with `--mission --autoplay --skip-to PmcCon013`): she
+//! is put in the contract's helicopter once it stands with its winch and
+//! what it is to lift, and PmcCon013's toolbox is hooked, carried and
+//! stacked as a player would. Her winch button is pressed
 //! through her intent, as the keys and the pad press it; the magnet does
 //! the rest. The helicopter itself is moved along a set path, and a block
 //! of [`BLOCK`] m is put up for the toolbox to be stacked on, since the
@@ -18,9 +19,16 @@ use m2_math::glam::{Quat, Vec3};
 
 /// PmcCon013's toolbox, `PmcCon013_Target`.
 const TOOLBOX: u32 = 0xf9910;
-/// The container by it, `_port_containerb`, and how high and how long it
+/// The helicopter the contract sends her to, `PmcCon013_Copter01`.
+const COPTER: u32 = 0xf9a29;
+/// How long it stands ready before she is put in it, seconds: the
+/// contract's script first starts to listen for her boarding it.
+const READY: f32 = 5.0;
+/// The container by it, `_port_containerb` (of the layer with the
+/// helicopters, `vz_state_pmccon013_mp`, the one the contract loads: the
+/// check once waited for `_sp`'s, which never stands), and how high and how long it
 /// must hang (metres over where it stood, seconds), within how long.
-const CONTAINER: u32 = 0xf9920;
+const CONTAINER: u32 = 0xf9a28;
 const LIFTED: f32 = 3.0;
 const HELD: f32 = 10.0;
 const LIFT_LIMIT: f32 = 60.0;
@@ -36,7 +44,7 @@ const CROSS: f32 = 16.0;
 /// How long the magnet may take, and the toolbox must lie still, seconds.
 const HOOK_LIMIT: f32 = 40.0;
 const STILL: f32 = 2.5;
-/// How long she may take to get in, seconds.
+/// How long all that may take, seconds.
 const WAIT_LIMIT: f32 = 240.0;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -62,6 +70,8 @@ enum Phase {
 #[derive(Debug)]
 pub struct WinchCheck {
     phase: Phase,
+    /// Since when the helicopter and what it is to lift stand ready.
+    ready: Option<f32>,
     /// When this phase began, seconds into play.
     since: f32,
     /// The helicopter's place and turn.
@@ -82,6 +92,7 @@ impl WinchCheck {
     pub fn new() -> Self {
         Self {
             phase: Phase::Waiting,
+            ready: None,
             since: 0.0,
             at: Vec3::ZERO,
             turn: Quat::IDENTITY,
@@ -108,10 +119,52 @@ impl WinchCheck {
         self.phase = Phase::Done;
     }
 
+    /// Puts her at the helicopter's controls once it has stood [`READY`]
+    /// with its winch, the toolbox and the container up. `Ok`: she is in it
+    /// and all stands; else what is still missing.
+    fn seat(&mut self, game: &mut Game, t: f32) -> Result<(), &'static str> {
+        let copter = game.scene.vehicles.iter().position(|v| {
+            v.guid == Some(COPTER) && v.id.is_some_and(|id| game.winches.rig(id).is_some())
+        });
+        let up = |e| game.scene.props.model_box(e).is_some();
+        let missing = match copter {
+            None => Some("the helicopter isn't standing with a winch"),
+            _ if !up(TOOLBOX) => Some("the toolbox isn't up"),
+            _ if !up(CONTAINER) => Some("the container isn't up"),
+            _ => None,
+        };
+        let (Some(i), None) = (copter, missing) else {
+            self.ready = None;
+            return Err(missing.unwrap_or("no helicopter"));
+        };
+        if t - *self.ready.get_or_insert(t) < READY {
+            return Err("it has only just come up");
+        }
+        let Some(p) = game.scene.player.as_mut() else {
+            return Err("she isn't in play");
+        };
+        if p.driving != Some(i) {
+            p.driving = Some(i);
+            p.landed = true;
+            game.take_from_driver(i);
+            game.scripts_seated = true;
+            eprintln!("winch-check: she is put in {COPTER:#x} at {t:.1} s");
+        }
+        Ok(())
+    }
+
     /// A step of `dt`, `t` seconds into play: what she presses.
     pub fn step(&mut self, game: &mut Game, t: f32, dt: f32) -> Intent {
         let mut intent = Intent::default();
         if self.phase == Phase::Done {
+            return intent;
+        }
+        if self.phase == Phase::Waiting
+            && let Err(missing) = self.seat(game, t)
+        {
+            if t > WAIT_LIMIT {
+                self.fail(&format!("not in the helicopter: {missing}"));
+            }
             return intent;
         }
         let heli = (game.scene.player.as_ref())
@@ -128,11 +181,7 @@ impl WinchCheck {
         };
         let physics = &mut world.physics;
         let Some((id, (bone, length))) = heli else {
-            if self.phase != Phase::Waiting {
-                self.fail("she is out of the helicopter");
-            } else if t > WAIT_LIMIT {
-                self.fail("she never got into a helicopter with a winch");
-            }
+            self.fail("she is out of the helicopter");
             return intent;
         };
         if self.phase == Phase::Waiting {
