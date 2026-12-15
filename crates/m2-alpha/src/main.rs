@@ -6620,6 +6620,12 @@ fn mission_for_screenshot(
                     a.support_denied = true;
                 }
                 support_denials = denials;
+                // Asked only once a call is turned down.
+                a.anti_air = if a.wants_anti_air() {
+                    link.anti_air()
+                } else {
+                    Vec::new()
+                };
                 let deaths = spans::time("autoplay read: deaths_watched", || {
                     link.deaths_watched(game)
                 });

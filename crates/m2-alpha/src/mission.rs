@@ -6384,6 +6384,26 @@ impl MissionLink {
             .unwrap_or(0)
     }
 
+    /// The anti-air the scripts turn support calls down for now
+    /// (`MrxSupport.tAA`, which `AntiAir` fills with the hostile guns she
+    /// is in range of), each with where it is. The "medium" ones, which
+    /// stop the most, else the rest.
+    pub fn anti_air(&self) -> Vec<(u32, Vec3)> {
+        let State::Running(m) = &self.state else {
+            return Vec::new();
+        };
+        let up = m
+            .lua()
+            .load(ANTI_AIR)
+            .set_name("=anti-air up")
+            .eval::<Vec<u32>>()
+            .unwrap_or_default();
+        let w = m.world().borrow();
+        up.into_iter()
+            .filter_map(|g| Some((g, Vec3::from(w.objects.get(&g)?.position))))
+            .collect()
+    }
+
     /// The names of the events the scripts wait for the game to post
     /// (`"PDA Open"`).
     pub fn awaited(&self) -> Vec<String> {
@@ -7588,6 +7608,18 @@ if not rawget(s, "__m2_denials") then
     end
 end
 return rawget(s, "__m2_denials")
+"#;
+
+/// The anti-air up ([`MissionLink::anti_air`]).
+const ANTI_AIR: &str = r#"
+local s = rawget(_G, "MrxSupport")
+local t = type(s) == "table" and rawget(s, "tAA")
+if type(t) ~= "table" then return {} end
+local medium, rest = {}, {}
+for g, v in pairs(t) do
+    if type(v) == "table" then table.insert(v.level == "medium" and medium or rest, g) end
+end
+return #medium > 0 and medium or rest
 "#;
 
 const CONTRACT_DELIVERIES: &str = r#"
