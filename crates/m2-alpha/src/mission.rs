@@ -4813,8 +4813,10 @@ impl MissionLink {
                 }
             }
             mission.set_hostile_aware(aware);
+            mission.set_streaming(game.scene.updates, game.place_loading());
             homing_to_scripts(game, mission, &mut self.homing_rounds);
             crate::spans::time("scripts: lua", || mission.tick(f64::from(STEP)));
+            game.stopped = mission.world_stopped();
             for (phase, took) in m2_game::tick_phases::take() {
                 crate::spans::add(phase, took);
             }
@@ -7147,10 +7149,7 @@ impl Fleet {
             // On the ground and flipped, as the 360's physics kinds have
             // them (`ObjectIsGrounded`, `Vehicle.IsFlipped`): a car is
             // `_CarPhysicsV2`, kind 2 (no tank, boat, helicopter or jet).
-            let car = !v.spec.tracked
-                && !v.spec.is_boat()
-                && !v.spec.is_helicopter()
-                && !v.spec.wheels.is_empty();
+            let car = v.spec.is_car();
             let mut w = mission.world().borrow_mut();
             if physics.vehicle_grounded(id, car) == Some(false) {
                 w.airborne.insert(g);
@@ -11048,8 +11047,29 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
             }
             return false;
         }
-        // Up until the place has loaded (the engine's to take down).
+        // Up until the scripts take it down ([`Game::arrival`]).
         Command::LoadingScreen(on) => {
+            match (on, game.arrival) {
+                (true, None) => eprintln!("arrival: the scripts put the loading screen up"),
+                (false, Some(t)) => {
+                    let at = game
+                        .scene
+                        .player
+                        .as_ref()
+                        .map_or(Vec3::ZERO, |p| p.character.position);
+                    eprintln!(
+                        "arrival: the scripts took the loading screen down at [{:.0}, {:.0}] after {t:.1} s ({})",
+                        at.x,
+                        at.z,
+                        if game.place_loading() {
+                            "still loading"
+                        } else {
+                            "nothing loading"
+                        }
+                    );
+                }
+                _ => {}
+            }
             game.arrival = on.then_some(0.0);
             return false;
         }
@@ -11145,8 +11165,8 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
         _ => None,
     };
     let Some(to) = to else { return false };
-    if let Some(from) = game.scene.player.as_ref().map(|p| p.character.position) {
-        game.teleported(from, Vec3::from(to));
+    if game.scene.player.is_some() {
+        game.teleported();
     }
     if let Some(p) = game.scene.player.as_mut() {
         // At the height they give: onto the floor or ground there, not a
