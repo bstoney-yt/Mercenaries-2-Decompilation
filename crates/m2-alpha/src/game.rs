@@ -3772,12 +3772,18 @@ impl Game {
         let (Some(p), Some(world)) = (scene.particles.as_mut(), scene.world.as_ref()) else {
             return;
         };
+        let mut lit = spawned(&asked, &world.index.template_db);
         let created = p.take(asked, &world.index.template_db);
+        lit.extend(
+            created
+                .iter()
+                .flat_map(|&(id, _)| with_links(id, &world.index.template_db)),
+        );
         // An object whose script sets the light when it activates (a
         // blast's, an air strike's effect) sets it as the satellite bomb's
         // does: the game runs every spawned object's `OnActivate`. One
         // already waiting with the same light isn't doubled.
-        for &(template, _) in &created {
+        for template in lit {
             let light = self
                 .object_lights
                 .entry(template)
@@ -7077,6 +7083,29 @@ fn blast_light(db: &Templates, name: &str) -> Option<(f32, ScriptAtmosphere)> {
     template_light(db, db.id(name)?)
 }
 
+/// The templates the effects `asked` bring into being as blasts and shots
+/// ([`FxTemplate::Id`](combat::FxTemplate::Id)), each with what its links
+/// bring into being with it. One its source keeps asking for isn't counted.
+fn spawned(asked: &[combat::GameFx], db: &Templates) -> Vec<u32> {
+    asked
+        .iter()
+        .filter(|fx| fx.hold.is_none())
+        .filter_map(|fx| match fx.template {
+            combat::FxTemplate::Id(id) => Some(id),
+            _ => None,
+        })
+        .flat_map(|id| with_links(id, db))
+        .collect()
+}
+
+/// Template `id` and what its links bring into being with it.
+fn with_links(id: u32, db: &Templates) -> Vec<u32> {
+    crate::particles::link_tree(id, &db.links)
+        .into_iter()
+        .map(|(child, _)| child)
+        .collect()
+}
+
 /// What the script of template `id` does to the light when its object
 /// comes into being, if it does ([`m2_game::atmosphere_script`]): seconds
 /// until, and the light. A script the light's runner can't run (most
@@ -10135,6 +10164,32 @@ mod tests {
         db.sound_keys.insert(3, 0x68ec_ad2a);
         assert_eq!(her_sound_key(&db, "Mattias"), 0x68ec_ad2a);
         assert_eq!(her_sound_key(&db, "Jennifer"), 0);
+    }
+
+    /// The nuke's blast went off by its template's id and its script's
+    /// light was never set.
+    #[test]
+    fn a_blast_and_what_it_links_to_are_spawned_for_their_lights() {
+        let mut db = m2_engine::Templates::default();
+        let link = |child| m2_engine::lights::Link {
+            child,
+            offset: Vec3::ZERO,
+        };
+        db.links.insert(7, vec![link(8)]);
+        let fx = |template, hold| combat::GameFx {
+            template,
+            at: Vec3::ZERO,
+            hold,
+            turn: None,
+            owner: None,
+            surface: None,
+        };
+        let asked = [
+            fx(combat::FxTemplate::Id(7), None),
+            fx(combat::FxTemplate::Id(9), Some(1)),
+            fx(combat::FxTemplate::Name("x".into()), None),
+        ];
+        assert_eq!(spawned(&asked, &db), [7, 8]);
     }
 
     #[test]
