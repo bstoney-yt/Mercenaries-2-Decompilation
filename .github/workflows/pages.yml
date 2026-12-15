@@ -12,6 +12,11 @@ on:
   schedule:
     # Daily, so the week-by-week charts roll over even on quiet days.
     - cron: "17 9 * * *"
+  # The nightly runner rewrites its public results issue (label
+  # nightly-summary, `m2-nightly summary`) after each night: rebuild then,
+  # so the overview shows last night without anyone editing the repo.
+  issues:
+    types: [opened, edited]
   workflow_dispatch:
   pull_request:
     paths:
@@ -21,14 +26,17 @@ on:
 
 permissions:
   contents: read
+  issues: read
 
 concurrency:
-  group: progress-site-${{ github.ref }}
+  group: progress-site-${{ github.ref }}-${{ github.event_name == 'issues' && !contains(github.event.issue.labels.*.name, 'nightly-summary') && github.run_id || 'site' }}
   cancel-in-progress: true
 
 jobs:
   build:
     name: Build the site
+    # Of issue events, only the nightly results issue's.
+    if: github.event_name != 'issues' || contains(github.event.issue.labels.*.name, 'nightly-summary')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

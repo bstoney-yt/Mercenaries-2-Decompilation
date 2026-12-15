@@ -1303,3 +1303,105 @@ fn deliveries_let_go_out_of_the_360s_rule_are_hard_failures() {
     );
     assert_eq!(analyse(&log, &clean(), &th()).failures, vec![]);
 }
+
+// ---- the public results summary ----------------------------------------
+
+fn slot_night(run_id: &str, results: Vec<RunResult>) -> Night {
+    let mut n = night(results);
+    n.run_id = run_id.into();
+    n
+}
+
+#[test]
+fn a_nights_runners_are_summed_once_per_contract() {
+    use crate::summary::entries;
+    let a = slot_night(
+        "20261215-0602Z-gpu0",
+        vec![
+            result("PmcCon004", Outcome::Pass, &[]),
+            result("PirCon001", Outcome::Fail, &[Kind::Stuck]),
+            RunResult::skipped("GurCon001", "window"),
+        ],
+    );
+    let b = slot_night(
+        "20261215-0602Z-gpu1s",
+        vec![
+            result("GurCon001", Outcome::Fail, &[Kind::Timeout]),
+            result("ChiCon001", Outcome::Aborted, &[]),
+            RunResult::skipped("OilCon002", "window"),
+        ],
+    );
+    let other = slot_night(
+        "20261214-0607Z-gpu0",
+        vec![result("PirCon001", Outcome::Pass, &[])],
+    );
+    let es = entries(&[a, b, other]);
+    assert_eq!(es.len(), 2);
+    assert_eq!(es[0].date, "2026-12-14");
+    let e = &es[1];
+    assert_eq!(e.night, "20261215-0602Z");
+    assert_eq!(e.date, "2026-12-15");
+    assert_eq!((e.passed, e.failed, e.aborted, e.played), (1, 2, 1, 4));
+    assert_eq!(e.listed, 5);
+    assert_eq!(e.pass, vec!["PmcCon004".to_string()]);
+    assert_eq!(e.fail["GurCon001"], vec!["timeout".to_string()]);
+    assert_eq!(e.fail["PirCon001"], vec!["stuck".to_string()]);
+}
+
+#[test]
+fn the_summary_keeps_first_completions_and_round_trips() {
+    use crate::summary::{FULL_NIGHTS, History, body, entries, parse};
+    let mut h = History::default();
+    for d in 1..=(FULL_NIGHTS as u32 + 5) {
+        let id = if d == 2 { "PirCon001" } else { "VzaCon001" };
+        let n = slot_night(
+            &format!("202611{:02}-0600Z", d.min(30)),
+            vec![result(id, Outcome::Pass, &[])],
+        );
+        h.add(entries(&[n]));
+    }
+    // Night 30 was added six times: replaced, not repeated.
+    assert_eq!(h.nights.len(), 30);
+    assert_eq!(h.first_pass["PirCon001"], "2026-11-02");
+    assert_eq!(h.first_pass["VzaCon001"], "2026-11-01");
+    let b = body(&h);
+    assert!(b.contains("not playtests"), "{b}");
+    let back = parse(&b).expect("data block");
+    assert_eq!(back, h);
+    // A trimmed night's lists are gone but its first completion stays.
+    let mut more = back.clone();
+    for d in 1..=FULL_NIGHTS as u32 {
+        let n = slot_night(
+            &format!("202612{d:02}-0600Z"),
+            vec![result("VzaCon001", Outcome::Pass, &[])],
+        );
+        more.add(entries(&[n]));
+    }
+    assert!(more.nights[0].pass.is_empty());
+    assert_eq!(more.first_pass["PirCon001"], "2026-11-02");
+}
+
+#[test]
+fn the_summary_body_fits_an_issue() {
+    use crate::summary::{BODY_LIMIT, History, body, entries, parse};
+    let mut h = History::default();
+    for d in 1..=60u32 {
+        let rs = (0..52)
+            .map(|i| {
+                result(
+                    &format!("PirCon{i:03}"),
+                    Outcome::Fail,
+                    &[Kind::Stuck, Kind::FpsCliff, Kind::Timeout],
+                )
+            })
+            .collect();
+        let n = slot_night(
+            &format!("2026{:02}{:02}-0600Z", 10 + d / 28, 1 + d % 28),
+            rs,
+        );
+        h.add(entries(&[n]));
+    }
+    let b = body(&h);
+    assert!(b.len() <= BODY_LIMIT, "{} bytes", b.len());
+    assert_eq!(parse(&b).expect("data").nights.len(), 60);
+}
