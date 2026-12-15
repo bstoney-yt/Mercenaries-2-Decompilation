@@ -4704,6 +4704,18 @@ impl MissionLink {
                 report_strikes(game, mission, &mut self.bombs)
             });
             report_charges(game, mission);
+            // The `Distance`s the scripts gave the people they hold awake
+            // further off (those still in play).
+            game.scene.people.set_distances = {
+                let w = mission.world().borrow();
+                w.set_distances
+                    .keys()
+                    .filter_map(|g| {
+                        let set = *w.objects.get(g)?.hibernation_distance;
+                        Some((*g, f32::from(set?)))
+                    })
+                    .collect()
+            };
             self.counts.flown += flown;
             self.counts.burst += burst;
             mission.set_player_reserve("C4", game.combat.charges);
@@ -4749,18 +4761,6 @@ impl MissionLink {
                 }
             }
             mission.set_hostile_aware(aware);
-            // The `Distance`s the scripts gave the people they hold awake
-            // further off (those still in play).
-            game.scene.people.set_distances = {
-                let w = mission.world().borrow();
-                w.set_distances
-                    .keys()
-                    .filter_map(|g| {
-                        let set = *w.objects.get(g)?.hibernation_distance;
-                        Some((*g, f32::from(set?)))
-                    })
-                    .collect()
-            };
             homing_to_scripts(game, mission, &mut self.homing_rounds);
             crate::spans::time("scripts: lua", || mission.tick(f64::from(STEP)));
             for (phase, took) in m2_game::tick_phases::take() {

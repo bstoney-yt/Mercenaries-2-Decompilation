@@ -3606,7 +3606,8 @@ impl Npc {
     /// Subdued where they lie (the player's `Subdue`), over `seconds`
     /// (how long her `SubdueAttacker` clip lasts: from the 360 code,
     /// `Subdue_Finish` 0x8225C070 runs when it ends; with no clip to
-    /// play, as in a check without her model, it is over at once): false if they aren't lying down
+    /// play, as in a check without her model, it is over at once):
+    /// false if they aren't lying down
     /// (`Subdue_Start` 0x8225BE88 takes only `KnockedDown` `Idle`).
     pub fn subdue(&mut self, seconds: Option<f32>) -> bool {
         if !matches!(self.down, Some(Down::Knocked(_))) {
@@ -6812,6 +6813,8 @@ pub struct People {
     used_up: HashSet<u32>,
     /// Those asleep out of her reach, by spawn entity ([`Asleep`]).
     asleep: HashMap<u32, Asleep>,
+    /// How many have woken again where they slept, for the log.
+    woken: u32,
     /// The `Distance`s the scripts gave (`Object.SetHibernationDistance`),
     /// metres, by entity: the game fills it.
     pub set_distances: HashMap<u32, f32>,
@@ -11713,6 +11716,17 @@ impl People {
                 npc.facing = a.facing;
                 npc.post_at = a.post_at;
                 npc.down = a.subdued.then_some(Down::Subdued);
+                self.woken += 1;
+                if self.woken.is_power_of_two() {
+                    eprintln!(
+                        "people: {} woke where they slept (last {:08x}, health {:.0}); {} about, {} asleep",
+                        self.woken,
+                        s.entity,
+                        a.hp,
+                        self.npcs.len(),
+                        self.asleep.len()
+                    );
+                }
             }
             npc.soldier = fights;
             // An army's soldier (by their template's name, else their
@@ -16662,6 +16676,7 @@ pub(crate) mod tests {
         assert_eq!(people.npcs.len(), 1);
         let n = &people.npcs[0];
         assert_eq!(n.hp, 40.0);
+        assert_eq!(people.woken, 1);
         let off = (n.character.position - went).with_y(0.0).length();
         assert!(off < 0.5, "{off}");
         people.set_distances.insert(7, 300.0);

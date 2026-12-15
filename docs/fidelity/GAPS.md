@@ -1592,8 +1592,8 @@ and the `STILL` standing test, all on `main`.
   whom they were made. Spawners start and stop by their owner's own
   `Distance` (`Spawners_FrameStep` 0x82243BB0). Inferred: one subdued wakes
   subdued; a seated one starts afresh.
-- `SUBDUE_SECONDS` 1 s: the subdue lasts her clip, which every hero has
-  (2.34 s); without her model it is over at once.
+- `SUBDUE_SECONDS` 1 s: the subdue lasts her `SubdueAttacker` clip (2.34 s);
+  with no clip to play it is over at once (inferred).
 - Her floor of 1 health when a vehicle sinks under her with the scripts'
   clamp off: no floor, as any hit (0x822889F8). The scripts keep it on.
 - The civilian casualty's attacker, nil for anyone but her: the game's own
