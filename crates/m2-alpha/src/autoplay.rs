@@ -1107,6 +1107,10 @@ pub struct Autoplay {
     /// Every region she has been kept within this contract (by guid): an
     /// "enter" watch on one of these is a boundary to go back into.
     pub boundaries: std::collections::HashSet<u32>,
+    /// Regions the scripts first waited for her to come into: places where
+    /// something starts, which end it as she leaves, no bounds of hers
+    /// ([`Autoplay::sort_regions`]).
+    triggers: std::collections::HashSet<u32>,
     /// The objects the scripts wait to die, and where (what they score).
     pub death_watched: Vec<(u32, Vec3)>,
     /// Seconds high-centred (no wheel down, no way on), and when she last
@@ -2283,6 +2287,31 @@ impl Autoplay {
     }
 
     /// What to do next, and words for the log.
+    /// The regions she is to keep within, of those the scripts watch her
+    /// leave (`exits`) and come into (`entries`): the bounds of her contract
+    /// are watched on "exit" from the first (`MrxMissionBoundary`,
+    /// `MrxShootingGallery`), and on "enter" only once she has left them;
+    /// those are gone back into. One watched on "enter" first only starts
+    /// something: AllCon002's `Reg_AllCon002_Strikes` brings the Chinese
+    /// airstrikes down on her while she is in it and calls them off as she
+    /// leaves. Kept in it on the 12-15 nightly, she stood at its edge, short
+    /// of the launchers, till Caracas fell, twice.
+    pub fn sort_regions(&mut self, exits: Vec<Keep>, entries: Vec<Keep>) -> Vec<Keep> {
+        let mut keep: Vec<Keep> = exits
+            .into_iter()
+            .filter(|k| !self.triggers.contains(&k.guid))
+            .collect();
+        self.boundaries.extend(keep.iter().map(|k| k.guid));
+        for k in entries {
+            if !self.boundaries.contains(&k.guid) {
+                self.triggers.insert(k.guid);
+            } else if !keep.iter().any(|h| h.guid == k.guid) {
+                keep.push(k);
+            }
+        }
+        keep
+    }
+
     /// The goal chosen (`chosen`), by way of the HQ's exit when she is in
     /// an HQ and it is outside ([`hq_leg`]).
     fn by_hq_exit(&self, here: Vec3, chosen: (Goal, String)) -> (Goal, String) {
@@ -8242,6 +8271,38 @@ mod tests {
             matches!(use_step(3.0, 4.0, false, false), UseStep::CloseIn(a) if (a - USE_FROM * 0.6).abs() < 1e-6)
         );
         assert_eq!(use_step(3.5, 4.0, true, false), UseStep::Press);
+    }
+
+    // AllCon002's airstrike region is watched on "enter", then on "exit"
+    // while she is in it: she may leave it. PmcCon018's bounds are watched
+    // on "exit" first: kept, and gone back into once left.
+    #[test]
+    fn a_region_first_waited_for_is_no_boundary() {
+        let region = |guid| Keep {
+            guid,
+            region: m2_assets::region::Region {
+                flags: 0,
+                unk_0x04: 0,
+                corners: Vec::new(),
+            },
+            centre: [0.0, 0.0],
+            yaw: 0.0,
+        };
+        let guids = |k: Vec<Keep>| k.iter().map(|k| k.guid).collect::<Vec<_>>();
+        let (strikes, bounds) = (0x134dcb, 0x1400f3);
+        let mut auto = Autoplay::default();
+        assert_eq!(
+            guids(auto.sort_regions(vec![region(bounds)], vec![region(strikes)])),
+            [bounds]
+        );
+        assert_eq!(
+            guids(auto.sort_regions(vec![region(bounds), region(strikes)], vec![])),
+            [bounds]
+        );
+        assert_eq!(
+            guids(auto.sort_regions(vec![region(strikes)], vec![region(bounds)])),
+            [bounds]
+        );
     }
 
     // b3r: stuck driving against a building at the start, she passed 40
