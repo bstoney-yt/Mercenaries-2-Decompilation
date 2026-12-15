@@ -6153,6 +6153,16 @@ impl MissionLink {
                     })
                     .collect();
                 let of_her = w.player.is_some_and(|her| targets.contains(&her));
+                let enter = region.filter(|_| of_her).and_then(|g| {
+                    let o = w.objects.get(&g)?;
+                    let keep = crate::autoplay::Keep {
+                        guid: g,
+                        region: w.regions.get(&g)?.clone(),
+                        centre: [o.position[0], o.position[2]],
+                        yaw: o.yaw,
+                    };
+                    Some(crate::autoplay::enter_point(&keep, at))
+                });
                 Some(crate::autoplay::Delivery {
                     dest: dest?,
                     at,
@@ -6161,6 +6171,7 @@ impl MissionLink {
                     quota,
                     targets: placed,
                     of_her,
+                    enter,
                 })
             })
             .collect()
@@ -9639,20 +9650,56 @@ fn homing_to_scripts(
 fn spawned_explosives_gone(game: &mut Game, mission: &mut Mission) {
     let mut dead = Vec::new();
     let props = &game.scene.props;
+    let blew_up = &game.destruction.blew_up;
     game.scene.explosives.retain(|e| match e.entity {
-        Some(g) if e.gone => {
-            dead.push(g);
-            false
-        }
-        Some(g) => props.get(g).is_some(),
+        Some(g) => match explosive_end(e.gone, blew_up.contains(&g), props.get(g).is_some()) {
+            ExplosiveEnd::Dies { wreck } => {
+                dead.push((g, wreck));
+                false
+            }
+            ExplosiveEnd::Stands => true,
+            ExplosiveEnd::TakenAway => false,
+        },
         None => true,
     });
-    for g in dead {
+    for (g, wreck) in dead {
         eprintln!("mission: the scripts' explosive {g:#x} is destroyed");
-        if let Some(w) = game.scene.world.as_mut() {
+        if wreck && let Some(w) = game.scene.world.as_mut() {
             game.scene.props.wreck(&mut w.physics, g, None);
         }
         mission.kill(g);
+    }
+}
+
+/// What became of one of the scripts' explosives since the last look
+/// ([`explosive_end`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExplosiveEnd {
+    /// Destroyed: it dies to the scripts (`ObjectDeath`), showing its
+    /// wreck if it has one to show (`wreck`).
+    Dies { wreck: bool },
+    /// Still standing.
+    Stands,
+    /// The scripts took it away: let go, no death.
+    TakenAway,
+}
+
+/// What became of one of the scripts' explosives: destroyed by its own
+/// health (`gone`, the fight's count) or blown up by the wear its prop
+/// took (`blew_up`, [`crate::destruct::Destruction::blew_up`]: its blast
+/// already gone off, nothing left of it), it dies, once, whichever broke
+/// it. The 360 has one health for the object, so either is its death
+/// (0x822889F8); the port counts its wear twice, as an explosive and as
+/// a prop, and the run gc-1400-b7d5a315's fuel tank 0x40000289, broken
+/// by a barrel's blast as a prop, never told the scripts (PmcCon018's
+/// five points for it lost). Else, still there (`exists`) it stands;
+/// gone from the props, the scripts took it away.
+fn explosive_end(gone: bool, blew_up: bool, exists: bool) -> ExplosiveEnd {
+    match (gone, blew_up, exists) {
+        (_, true, _) => ExplosiveEnd::Dies { wreck: false },
+        (true, false, _) => ExplosiveEnd::Dies { wreck: true },
+        (false, false, true) => ExplosiveEnd::Stands,
+        (false, false, false) => ExplosiveEnd::TakenAway,
     }
 }
 
@@ -11720,6 +11767,28 @@ fn send_pursuit_car(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_scripts_explosive_blown_up_as_a_prop_dies_to_them() {
+        use super::{ExplosiveEnd, explosive_end};
+        // PmcCon018's fuel tank broken by a barrel's blast as a prop: it
+        // dies (its blast went off with the prop; no wreck left).
+        assert_eq!(
+            explosive_end(false, true, true),
+            ExplosiveEnd::Dies { wreck: false }
+        );
+        assert_eq!(
+            explosive_end(false, true, false),
+            ExplosiveEnd::Dies { wreck: false }
+        );
+        // Destroyed by its own count: dies, its wreck shown.
+        assert_eq!(
+            explosive_end(true, false, true),
+            ExplosiveEnd::Dies { wreck: true }
+        );
+        assert_eq!(explosive_end(false, false, true), ExplosiveEnd::Stands);
+        assert_eq!(explosive_end(false, false, false), ExplosiveEnd::TakenAway);
+    }
+
     /// A Retry unloads the contract's layer and loads it again: its
     /// vehicles, the wreck too, lose their guid and spot so the reload
     /// brings fresh ones; others stay as they are.
