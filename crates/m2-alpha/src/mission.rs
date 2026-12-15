@@ -46,7 +46,7 @@ use m2_game::hud::ObjectiveMessage;
 use m2_game::layers::LayerOp;
 use m2_game::mission::{GameData, Mission, PLAYER};
 use m2_game::vehicle_state::VehicleCommand;
-use m2_math::glam::Vec3;
+use m2_math::glam::{Quat, Vec3};
 
 use crate::combat::{self, Weapon};
 use crate::config::Config;
@@ -1667,6 +1667,34 @@ impl MissionLink {
         }
     }
 
+    /// Does a console cheat ([`m2_game::console_cheats`]). Whether the
+    /// scripts ran it.
+    pub fn console_cheat(&mut self, cheat: m2_game::console_cheats::Cheat, on: bool) -> bool {
+        let State::Running(m) = &mut self.state else {
+            return false;
+        };
+        let done = m.console_cheat(cheat, on);
+        match &done {
+            Ok(()) => eprintln!("console cheat: {}", cheat.said(on)),
+            Err(e) => eprintln!("console cheat: {cheat:?} failed: {e}"),
+        }
+        let lines = m.take_log();
+        self.write(lines);
+        self.stock_look = 0;
+        done.is_ok()
+    }
+
+    /// Says on the HUD that the console cheats are on.
+    pub fn console_cheats_enabled(&mut self) {
+        if let State::Running(m) = &mut self.state {
+            use m2_game::console_cheats::{ENABLED, message};
+            match m.run(&message(ENABLED), "console cheats") {
+                Ok(()) => eprintln!("console cheat: {ENABLED}"),
+                Err(e) => eprintln!("console cheat: no message: {e}"),
+            }
+        }
+    }
+
     /// Puts the game's own developer cheat menu up
     /// (`MrxCheatBootstrap.DisplayOptions`, [`m2_game::cheat`]): its pages
     /// are the scripts' dialog boxes, which the HUD shows and the pad
@@ -2890,6 +2918,16 @@ impl MissionLink {
             {
                 scene.flights.index = Some(world.index.clone());
             }
+            for g in scene.flights.sought() {
+                let place = mission
+                    .world()
+                    .borrow()
+                    .objects
+                    .get(&g)
+                    .filter(|o| o.alive)
+                    .map(|o| (Vec3::from(*o.position), object_turn(o)));
+                scene.flights.lies(g, place);
+            }
             let releases = scene
                 .flights
                 .step(dt, &mut world.physics, &mut scene.vehicles, focus);
@@ -2900,6 +2938,12 @@ impl MissionLink {
                 self.vehicles.dropped.extend(r.dropped);
                 mission.arrived(r.pilot, r.to.to_array());
                 self.counts.arrived += 1;
+            }
+            for (g, copter) in scene.flights.take_taken() {
+                mission.set_winched(g, Some(copter));
+            }
+            for (pilot, done) in scene.flights.take_picked() {
+                mission.goal_ended(pilot, done);
             }
             for (pilot, home) in scene.flights.take_home() {
                 eprintln!("delivery: {pilot} flies out of sight on its way home");
@@ -8856,10 +8900,6 @@ fn report_strikes(game: &mut Game, mission: &mut Mission) -> (u32, u32) {
 /// player, true; at most one).
 const SAT_BOMB_FALLBACK: &str = "MrxSupportData.AddFreebie(\"VzaCon01_SatBomb\", 1, nil, true, 1)";
 
-/// How high over a munition the munitions helicopter hovers to take it
-/// up, metres (invented).
-const PICKUP_HOVER: f32 = 15.0;
-
 /// The ground under `at` (a satellite's mark is on the ground she stands
 /// on); `at` itself where nothing is found.
 /// Where she is as the pursuit tables read it (from the 360 code,
@@ -9290,6 +9330,67 @@ fn break_props(game: &mut Game, mission: &Mission) {
     }
 }
 
+/// How object `o` is turned: as its layer authored it, else by its yaw.
+fn object_turn(o: &m2_game::api::Object) -> Quat {
+    o.rotation
+        .map_or_else(|| Quat::from_rotation_y(o.yaw), Quat::from_array)
+}
+
+/// The helicopter `pilot` flies (itself, if it is one), its template's
+/// name and where it is.
+fn copter_of(
+    w: &m2_game::api::ScriptWorld,
+    templates: &Templates,
+    pilot: u32,
+) -> Option<(Copter, String, Vec3)> {
+    let guid = w
+        .objects
+        .get(&pilot)
+        .and_then(|o| *o.vehicle)
+        .unwrap_or(pilot);
+    let o = w.objects.get(&guid)?;
+    let template = templates.get(&o.name);
+    let copter = Copter {
+        guid,
+        pilot,
+        model: template.and_then(|t| t.model),
+        bank: template.and_then(|t| t.engine),
+    };
+    Some((copter, o.name.clone(), Vec3::from(*o.position)))
+}
+
+/// Object `g` as a winch's load. A vehicle of theirs is the scene's;
+/// anything else hangs as its template's model. A layer's object goes by
+/// the template it was placed as, not by its own name (JetCon001's bomb
+/// `JetCon001_BunkerBuster01` is a `Munitions (Bunker Buster)`).
+fn load_of(
+    w: &m2_game::api::ScriptWorld,
+    templates: &Templates,
+    catalogue: &[CatalogueEntry],
+    g: u32,
+) -> Option<Load> {
+    let own = w.objects.get(&g)?.name.as_str();
+    let name = (w.placed_as.get(&g).map(String::as_str))
+        .filter(|t| templates.get(t).is_some())
+        .unwrap_or(own);
+    let vehicle = !template_models(name, templates, catalogue).is_empty();
+    Some(Load {
+        guid: g,
+        model: (!vehicle)
+            .then(|| templates.get(name).and_then(|t| t.model))
+            .flatten(),
+        leaves: if vehicle {
+            Vec::new()
+        } else {
+            leaves(templates, name)
+        },
+        weight: templates
+            .id(name)
+            .and_then(|t| crate::game::pickup_weight(templates, t)),
+        health: templates.health(name),
+    })
+}
+
 /// Starts the helicopter a delivery's pilot flies (an `Ai.Deliver` order)
 /// with what hangs from its winch, sends it home once it has let go (the
 /// scripts' `MoveTo`), and takes away crates the scripts remove. A
@@ -9307,11 +9408,11 @@ fn fly(game: &mut Game, mission: &mut Mission, landed: &mut HashSet<u32>, c: &Co
     match c {
         // The munitions helicopter's `Pickup` of what she tagged
         // (`MrxMunitionsPickup`: Ewan's UH1, its goal's target the
-        // munition): flown as a delivery with nothing on the winch, to
-        // over the munition; there its goal is done, and the scripts'
+        // munition): its hook brought down onto it, its winch's magnet
+        // takes it and it rises with it (the 360's `HeliPickup`,
+        // `HeliPilot::pick_up`); then its goal is done, and the scripts'
         // callback takes every tagged munition up (`Munitions.
-        // PickupAllMunitions`, which posts `MunitionsPickup`). How high
-        // it hovers is invented, and nothing hangs from its winch.
+        // PickupAllMunitions`, which posts `MunitionsPickup`).
         Command::Goal {
             guid,
             goal,
@@ -9319,24 +9420,35 @@ fn fly(game: &mut Game, mission: &mut Mission, landed: &mut HashSet<u32>, c: &Co
             target: Some(t),
             ..
         } if goal == "Pickup" => {
-            let at = mission.world().borrow().objects.get(t).map(|o| *o.position);
-            match at {
-                Some(p) => {
-                    eprintln!("mission: {guid:#x} flies to pick up {t:#x}");
-                    let to = [p[0], p[1] + PICKUP_HOVER, p[2]];
-                    fly(
-                        game,
-                        mission,
-                        landed,
-                        &Command::Goal {
-                            guid: *guid,
-                            goal: "Deliver".into(),
-                            location: Some(to),
-                            target: None,
-                            haste: None,
-                            path: None,
-                        },
+            let none = Templates::default();
+            let templates = game
+                .scene
+                .world
+                .as_ref()
+                .map_or(&none, |w| &w.index.template_db);
+            let catalogue = game
+                .scene
+                .catalogue
+                .as_ref()
+                .map_or(&[][..], |c| c.vehicles.as_slice());
+            let flight = {
+                let w = mission.world().borrow();
+                let copter = copter_of(&w, templates, *guid);
+                w.objects
+                    .get(t)
+                    .map(|o| (Vec3::from(*o.position), object_turn(o)))
+                    .zip(load_of(&w, templates, catalogue, *t))
+                    .zip(copter)
+            };
+            match flight {
+                Some((((at, turn), load), (copter, _, from))) => {
+                    eprintln!(
+                        "mission: {guid:#x} flies to pick up {t:#x} at {at:.1} from {from:.1}: {load:?}"
                     );
+                    if load.model.is_none() {
+                        eprintln!("mission: {t:#x} has no model for a magnet to take");
+                    }
+                    game.scene.flights.pick_up(copter, load, from, at, turn);
                 }
                 None => {
                     eprintln!("mission: {guid:#x} sent to pick up {t:#x}, not in the world");
@@ -9370,49 +9482,15 @@ fn fly(game: &mut Game, mission: &mut Mission, landed: &mut HashSet<u32>, c: &Co
                 .map_or(&[][..], |c| c.vehicles.as_slice());
             let flight = {
                 let w = mission.world().borrow();
-                let copter = w
-                    .objects
-                    .get(guid)
-                    .and_then(|o| *o.vehicle)
-                    .unwrap_or(*guid);
-                w.objects.get(&copter).map(|o| {
-                    let template = templates.get(&o.name);
-                    let model = template.and_then(|t| t.model);
-                    let bank = template.and_then(|t| t.engine);
+                copter_of(&w, templates, *guid).map(|(copter, name, from)| {
                     let mut loads: Vec<Load> = w
                         .winch
                         .iter()
-                        .filter(|(_, c)| **c == Some(copter))
-                        .filter_map(|(&g, _)| {
-                            let name = &w.objects.get(&g)?.name;
-                            // A vehicle of theirs is the scene's; anything
-                            // else hangs as its template's model.
-                            let vehicle = !template_models(name, templates, catalogue).is_empty();
-                            Some(Load {
-                                guid: g,
-                                model: (!vehicle)
-                                    .then(|| templates.get(name).and_then(|t| t.model))
-                                    .flatten(),
-                                leaves: if vehicle {
-                                    Vec::new()
-                                } else {
-                                    leaves(templates, name)
-                                },
-                                weight: templates
-                                    .id(name)
-                                    .and_then(|t| crate::game::pickup_weight(templates, t)),
-                                health: templates.health(name),
-                            })
-                        })
+                        .filter(|(_, c)| **c == Some(copter.guid))
+                        .filter_map(|(&g, _)| load_of(&w, templates, catalogue, g))
                         .collect();
                     loads.sort_by_key(|l| l.guid);
-                    let copter = Copter {
-                        guid: copter,
-                        pilot: *guid,
-                        model,
-                        bank,
-                    };
-                    (copter, o.name.clone(), Vec3::from(o.position), loads)
+                    (copter, name, from, loads)
                 })
             };
             match flight {
@@ -13628,5 +13706,36 @@ mod tests {
         use super::PartDestroyCheck as C;
         const { assert!(C::FIND_BY + C::JUDGE_AFTER < 120.0) };
         const { assert!(C::DAMAGE_AFTER < C::JUDGE_AFTER) };
+    }
+
+    /// A thing a layer places under a name of its own is carried as the
+    /// template it was placed as: the magnet takes nothing without a
+    /// model (JetCon001's bombs).
+    #[test]
+    fn a_placed_load_goes_by_its_template() {
+        let bomb = "Munitions (Bunker Buster)";
+        let info = m2_engine::TemplateInfo {
+            model: Some(0xbbc0),
+            vehicle: None,
+            engine: None,
+            person: false,
+            human: false,
+        };
+        let db = Templates {
+            by_name: HashMap::from([(bomb.to_ascii_lowercase(), info)]),
+            ..Templates::default()
+        };
+        let mut w = m2_game::api::ScriptWorld::default();
+        for (g, name) in [(1, "JetCon001_BunkerBuster01"), (2, bomb), (3, "a_spot")] {
+            w.objects
+                .insert(g, m2_game::api::Object::new(name, [0.0; 3]));
+        }
+        w.placed_as.insert(1, bomb.to_owned());
+        w.placed_as.insert(3, "unknown".to_owned());
+        let model = |g| load_of(&w, &db, &[], g).expect("in the world").model;
+        assert_eq!(model(1), Some(0xbbc0));
+        assert_eq!(model(2), Some(0xbbc0));
+        assert_eq!(model(3), None);
+        assert!(load_of(&w, &db, &[], 4).is_none());
     }
 }

@@ -1674,6 +1674,14 @@ and the `STILL` standing test, all on `main`.
   contrast by a term not fully traced; we blend toward the blurred image
   before). Metering, adaptation and the rest of the tone map are the
   360's (decoded from a capture of its shaders, 2026-12-12).
+- Console cheat codes (`m2_game::console_cheats`): the 360's disc program
+  and scripts and the PC's scripts have none (a later title update added
+  them, which we don't have). The sequences and what each gives are a
+  players' guide's. Ours: the typing's reset, the messages' words, that a
+  second typing turns invincibility or infinite ammo off, stocking up to
+  `nMaxStock` (as the developers' menu's "The Works!" does), keeping
+  rounds full for infinite ammo, the costume cheat also opening the
+  online code's outfit, and the mark in the save that stops achievements.
 - Launcher stats file and faction names; achievement descriptions; the
   release and update scheme.
 - Autoplay (test bot only): an outpost's delivery smoke goes to open

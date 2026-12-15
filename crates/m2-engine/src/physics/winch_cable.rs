@@ -27,8 +27,7 @@
 //! mass's unit (taken as kg); which two axes the 0.1 limits are on (taken
 //! as the cargo's tilt off the hook link, ±0.1 rad about x and z); the
 //! links' collision (the 360 puts them on layer 27; here they land on the
-//! world and meet nothing else); 0.99 at body +0x184/+0x188 and 320
-//! through 0x82629D80 (not named, not applied).
+//! world and meet nothing else).
 
 use super::*;
 
@@ -47,6 +46,12 @@ pub const HALF_LINK: f32 = 0.08;
 pub const LINK_MASS: f32 = 320.0;
 /// The mass a link's inertia is worked out for, kg (0x820F98C8).
 pub const LINK_INERTIA_MASS: f32 = 102_400.0;
+/// A link's damping, of its going and of its turning, per second.
+///
+/// From the 360 code: paying out puts 0.99 (0x82B7D824) in each link
+/// body's +0x184 and +0x188 (0x821968B4), where the rigid body keeps its
+/// linear and its angular damping (0x8262A168).
+pub const LINK_DAMPING: f32 = 0.99;
 /// A link's radius unless the hardpoint says otherwise.
 pub const LINK_RADIUS: f32 = 0.3;
 /// Links out before cargo may be taken (0x82195E58).
@@ -160,6 +165,8 @@ impl Physics {
             let body = self.world.insert_body(
                 r::RigidBodyBuilder::dynamic()
                     .translation(vector(at - Vec3::Y * HALF_LINK))
+                    .linear_damping(LINK_DAMPING)
+                    .angular_damping(LINK_DAMPING)
                     .additional_mass_properties(r::MassProperties::new(
                         vector(Vec3::ZERO),
                         mass,

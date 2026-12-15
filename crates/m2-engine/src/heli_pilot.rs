@@ -76,6 +76,11 @@ pub struct HeliPilot {
     pub airborne: bool,
     /// What it carries slung under it, if anything ([`Slung`]).
     pub load: Option<Slung>,
+    /// Its winch's cable hanging out with nothing on it: where its hook is
+    /// (+0xB0) and the winch's `Length`, m (+0xC0). Set for a pickup
+    /// ([`pick_up`](Self::pick_up)); its height is then the hook's
+    /// (+0x10, 0x822BCDC8 with flag 0x20).
+    pub cable: Option<(Vec3, f32)>,
     /// Its attack (the task `HeliAttack`, [`HeliPilot::attack`]): which
     /// part of it (+0x0: circling, a run over the target, turning back),
     /// where on its circle it is (+0x64, radians), how long to its next
@@ -94,6 +99,21 @@ pub struct HeliPilot {
     pub nudge_in: f32,
     thought: bool,
 }
+
+/// How a pickup stands ([`HeliPilot::pick_up`]): the task's results 2, 3
+/// and 4.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PickUp {
+    Flying,
+    Done,
+    Failed,
+}
+
+/// Holding what it came for, a pickup's helicopter rises to this many of
+/// its winch's lengths over the ground (0x820BB6AC), and is done past
+/// this many (0x820F8EB0).
+const PICKUP_RISE: f32 = 1.5;
+const PICKUP_DONE: f32 = 1.3;
 
 /// The parts of an idle AI helicopter's cycle (`TaskHeliIdle_Update`
 /// 0x822AEDB8, record +0x0).
@@ -378,6 +398,7 @@ impl HeliPilot {
             carry: 1.0,
             airborne: false,
             load: None,
+            cable: None,
             attack_part: 0,
             orbit: 0.0,
             cross_in: 0.0,
@@ -492,7 +513,13 @@ impl HeliPilot {
         self.turn = turn;
         self.heading = heading;
         // With a load its height is the load's underside's (+0x10).
-        self.height = at.y - self.load.map_or(0.0, |l| l.below);
+        // With its cable out and empty, the winch's length under it.
+        self.height = at.y
+            - match (self.load, self.cable) {
+                (Some(l), _) => l.below,
+                (None, Some((_, length))) => length,
+                (None, None) => 0.0,
+            };
         self.carry = self.load.map_or(1.0, |l| carry_scale(l.mass));
         self.along = Vec3::new(
             velocity.dot(turn * Vec3::X),
@@ -667,6 +694,50 @@ impl HeliPilot {
             return (stick, true);
         }
         (self.fly_to_from(target, 1.0, false, load.at), false)
+    }
+
+    /// Picks up what lies with its middle at `aim` (the task
+    /// `HeliPickup`, 0x822AFF88, for the scripts' `Pickup` goal), its
+    /// winch `length` m long. Over `half_wide` (+0x2C0) away across, by
+    /// its hook once its cable is out, it flies round things to it,
+    /// facing its way; within, it brings its hook down onto the middle,
+    /// holding its heading, for the winch's magnet to take it (0x82197710;
+    /// it never steers the hook itself). `holding`: whether what hangs on
+    /// the winch is the target, `None` with nothing on. Holding it, it
+    /// rises to 1.5 winch lengths over the ground and is done once what
+    /// hangs is over 1.3 of them up; holding anything else, it has failed.
+    #[allow(clippy::too_many_arguments)]
+    pub fn pick_up(
+        &mut self,
+        aim: Vec3,
+        length: f32,
+        holding: Option<bool>,
+        half_wide: f32,
+        size: (f32, f32),
+        world: &mut dyn PilotWorld,
+        dt: f32,
+    ) -> (PilotStick, PickUp) {
+        match holding {
+            Some(true) => {
+                let stick = self.hover(length * PICKUP_RISE, true);
+                let done = self.clearance > length * PICKUP_DONE;
+                return (stick, if done { PickUp::Done } else { PickUp::Flying });
+            }
+            Some(false) => return (self.stick, PickUp::Failed),
+            None => {}
+        }
+        let from = self.cable.map_or(self.at, |(hook, _)| hook);
+        let across = (aim - from).with_y(0.0).length();
+        if across > half_wide {
+            self.face = self.heading;
+            let stick = self.fly_round_to(aim, 1.0, true, false, size, world, dt);
+            return (stick, PickUp::Flying);
+        }
+        self.fly_to_from(aim, 1.0, false, from);
+        if across < half_wide {
+            self.hold_heading(self.heading);
+        }
+        (self.stick, PickUp::Flying)
     }
 
     /// A careless delivery (0x822AFA18 with the goal's +0x3C set): it

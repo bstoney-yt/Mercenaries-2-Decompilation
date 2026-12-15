@@ -469,6 +469,9 @@ struct Options {
     /// `--cheat-check`: with `--mission`, every cheat of the menu tried
     /// once she is ashore ([`cheats::Check`]), for testing.
     cheat_check: bool,
+    /// `--console-cheat-check`: the same for the console cheat codes
+    /// ([`cheats::ConsoleCheck`]).
+    console_cheat_check: bool,
     /// `--bombs`: with `--mission --autoplay`, whenever she drives a
     /// vehicle with a bomb bay, she drops a bomb every two seconds, for
     /// testing.
@@ -1266,6 +1269,7 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
             }
             "--support" => o.support.push(value()?),
             "--cheat-check" => o.cheat_check = true,
+            "--console-cheat-check" => o.console_cheat_check = true,
             "--bombs" => o.bombs = true,
             "--cheat-menu" => {
                 let v = value()?;
@@ -6348,6 +6352,9 @@ fn mission_for_screenshot(
     let mut parked_sleep = options.parked_car_sleeps_check.then(ParkedSleep::default);
     let mut shop_check = options.shop_check.clone().map(shopcheck::ShopCheck::new);
     let mut cheat_check = options.cheat_check.then(cheats::Check::default);
+    let mut console_check = options
+        .console_cheat_check
+        .then(cheats::ConsoleCheck::default);
     let mut context = ContextCheck::default();
     let (mut dialog_up, mut dialog_pressed) = (0.0f32, 0usize);
     let (mut store_up, mut store_pressed) = (0.0f32, 0usize);
@@ -6659,14 +6666,21 @@ fn mission_for_screenshot(
             }
         }
         // With --cheat-check, every cheat is tried once she is ashore.
-        if let Some(cc) = &mut cheat_check {
+        if cheat_check.is_some() || console_check.is_some() {
             let ashore = !link
                 .view()
                 .objectives
                 .iter()
                 .any(|o| o.contains("Land on the beach"))
                 && game.scene.player.as_ref().is_some_and(|p| p.landed);
-            if cc.step(game, &mut link, ashore, tick) {
+            if let Some(cc) = &mut cheat_check
+                && cc.step(game, &mut link, ashore, tick)
+            {
+                break;
+            }
+            if let Some(cc) = &mut console_check
+                && cc.step(game, &mut link, ashore, tick)
+            {
                 break;
             }
         }
@@ -14892,6 +14906,10 @@ struct Running {
     grapple: bool,
     /// The cheat menu's god mode and infinite ammo ([`cheats::keep_up`]).
     cheats: cheats::Toggles,
+    /// The console cheat codes as they are typed on the PDA, and the
+    /// presses the keys made for them since the last tick.
+    console_cheats: m2_game::console_cheats::Entry,
+    console_keys: Vec<m2_game::console_cheats::Button>,
     /// The letters typed in play, for the cheat menu's code ([`cheats::CODE`]).
     cheat_code: cheats::CodeWatch,
     /// The code was typed: the cheat menu comes up on the next frame.
@@ -15147,6 +15165,8 @@ impl App {
             dev: self.dev,
             grapple: self.grapple,
             cheats: cheats::Toggles::default(),
+            console_cheats: m2_game::console_cheats::Entry::default(),
+            console_keys: Vec::new(),
             cheat_code: cheats::CodeWatch::default(),
             cheat_typed: false,
             relaunch: None,
@@ -16291,6 +16311,30 @@ impl Running {
         }
     }
 
+    /// The console cheat codes typed on the PDA since the last tick, by
+    /// the keys or the pad ([`m2_game::console_cheats`]).
+    fn console_codes(&mut self) {
+        let mut typed = std::mem::take(&mut self.console_keys);
+        typed.append(&mut self.pad.pda_codes);
+        let closed = !self.game.support.pda;
+        if !closed {
+            self.console_cheats.pda(true);
+        }
+        let found: Vec<_> = typed
+            .into_iter()
+            .filter_map(|b| self.console_cheats.press(b))
+            .collect();
+        let enabled = closed && self.console_cheats.pda(false);
+        if let Some(m) = &mut self.mission {
+            if enabled {
+                m.console_cheats_enabled();
+            }
+            for cheat in found {
+                cheats::console(m, &mut self.cheats, cheat);
+            }
+        }
+    }
+
     /// Puts the cheat menu up ([`cheats`]), in the pause menu's place, its
     /// lists read from the game's data and the scripts' catalogue.
     fn show_cheats(&mut self) {
@@ -16591,6 +16635,7 @@ impl Running {
                 TICK.as_secs_f32(),
             );
         });
+        self.console_codes();
         cheats::keep_up(&mut self.game, self.cheats);
         if let Some(c) = &mut self.coop {
             c.tick(&mut self.game, &mut self.backend, TICK.as_secs_f32());
@@ -17001,6 +17046,15 @@ impl ApplicationHandler for App {
                     {
                         eprintln!("cheats: code typed");
                         state.cheat_typed = true;
+                    }
+                    if event.state == ElementState::Pressed
+                        && !event.repeat
+                        && state.game.support.pda
+                        && !state.hud.menu
+                    {
+                        state
+                            .console_keys
+                            .extend(cheats::console_key(&self.config.keys, code));
                     }
                     state.input.key(
                         &self.config.keys,
