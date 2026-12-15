@@ -1595,13 +1595,6 @@ and the `STILL` standing test, all on `main`.
   whether it is a player). +0xFF4 (the vehicle ridden), the two nil
   arguments and the knockdown's stream are now from the 360 code.
 
-**Support menu**
-- A scene (cinematic mode) or an HQ puts away an open menu, satellite view
-  or designator (`support.rs` `Gate::shut`). The 360 posts nothing then and
-  the open one keeps its buttons; here a scene takes every key, so the
-  timing wheel would beep through it. Its other gates are the 360's
-  ([player-slot.md](player-slot.md)).
-
 **Cameras**
 - Mouse look on the ragdoll, binocular and scope cameras: a π rad/s turn
   counts as a full stick push (#721, #724); a wheel notch is 0.25 s of

@@ -134,7 +134,9 @@ d-pad up or down. It does not when:
 - she is paired with whoever she subdues (flag 0x40).
 
 Nothing found posts `Exit` when a scene begins: an open menu or view is
-above the cinematic layer and keeps its buttons.
+above the cinematic layer and keeps its buttons. A dialog box takes the
+overlay from an open menu until it closes; an open view is above both. The
+port does the same (`Support::keeps_keys`).
 
 Inside the PMC, `Player.SetInPmc` (0x8233FE28, slot +0x453) takes A, X and
 B from the on-foot mask (0x82443A20) but leaves the d-pad, so `Enter` is

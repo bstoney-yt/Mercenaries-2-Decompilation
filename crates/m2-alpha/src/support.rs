@@ -368,7 +368,7 @@ pub struct Call {
     pub aim_at: Option<Vec3>,
     /// The support keys don't open the menu now ([`Gate::no_menu`]).
     pub no_menu: bool,
-    /// What is open is put away ([`Gate::shut`]).
+    /// An open menu is put away ([`Gate::shut`]).
     pub shut: bool,
 }
 
@@ -405,14 +405,11 @@ impl Gate {
         self.cinematic || self.hq || self.leaping || self.carrying || self.subduing
     }
 
-    /// Whether what is open, in `phase`, is put away. Carrying someone
-    /// shuts the menu (the 360's `Exit`). **Invented:** a scene or an HQ
-    /// calls off the menu, the view and its wheel. The 360 posts nothing
-    /// then: their layers lie over the cinematic one and keep their
-    /// buttons. Here a scene takes every key, so a wheel left running
-    /// would beep through it with no way out.
-    pub fn shut(self, phase: Phase) -> bool {
-        self.cinematic || self.hq || (self.carrying && phase == Phase::Menu)
+    /// Whether an open menu is put away: only carrying someone does it
+    /// (the 360's `Exit`). Nothing is posted as a scene starts, so what is
+    /// open then stays ([`Support::keeps_keys`]).
+    pub fn shut(self) -> bool {
+        self.carrying
     }
 }
 
@@ -718,6 +715,14 @@ impl Support {
         true
     }
 
+    /// Whether the open menu or view keeps its keys in cinematic mode.
+    /// From the 360 code: their layers (the GUI overlay's, priority 0x15,
+    /// and the satellite's, 0x17 and 0x18) lie over the cinematic one
+    /// (0x12). A designator in her hands is the on-foot layer's, below it.
+    pub fn keeps_keys(&self) -> bool {
+        self.phase == Phase::Menu || self.looking().is_some()
+    }
+
     /// She holds the designator, before the view opens.
     pub fn holding(&self) -> bool {
         matches!(self.phase, Phase::Holding { .. })
@@ -802,14 +807,7 @@ impl Support {
             )
         };
         self.phase = match self.phase {
-            Phase::Viewing { .. } | Phase::Timing { .. } if call.shut => {
-                self.posts.push(TARGETTING_CANCELLED);
-                Phase::Idle
-            }
-            // Confirmed, the call is made: its check ends by itself.
-            Phase::Menu | Phase::Holding { .. } | Phase::Designating { .. } if call.shut => {
-                Phase::Idle
-            }
+            Phase::Menu if call.shut => Phase::Idle,
             _ if self.pda => self.phase,
             Phase::Idle if support && !call.no_menu && !self.entries().is_empty() => Phase::Menu,
             Phase::Idle => Phase::Idle,
@@ -1275,7 +1273,7 @@ mod tests {
                 menu: !down,
                 menu_down: down,
                 no_menu: gate.no_menu(),
-                shut: gate.shut(s.phase),
+                shut: gate.shut(),
                 ..Call::default()
             };
             s.step(call, Vec3::ZERO, DT);
@@ -1289,61 +1287,75 @@ mod tests {
         }
     }
 
-    /// Carrying someone shuts an open menu only; a jump shuts nothing; a
-    /// scene or an HQ shuts all.
+    /// Carrying someone puts an open menu away; nothing else does, and no
+    /// gate touches an open view.
     #[test]
-    fn what_puts_an_open_menu_away() {
+    fn only_carrying_puts_an_open_menu_away() {
         let free = Gate::default();
         let carrying = Gate {
             carrying: true,
             ..free
         };
-        let leaping = Gate {
-            leaping: true,
-            ..free
-        };
         let scene = Gate {
             cinematic: true,
+            hq: true,
+            leaping: true,
+            subduing: true,
             ..free
         };
-        let hq = Gate { hq: true, ..free };
-        let held = Phase::Holding { left: 1.0 };
-        assert!(carrying.shut(Phase::Menu) && !carrying.shut(held));
-        assert!(!leaping.shut(Phase::Menu) && !free.shut(Phase::Menu));
-        for gate in [scene, hq] {
-            assert!(gate.shut(Phase::Menu) && gate.shut(held));
+        let held = |gate: Gate, phase: Phase| {
+            let mut s = Support {
+                phase,
+                ..Support::default()
+            };
+            s.grant(Kind::SatelliteBomb, 1, None);
+            let call = Call {
+                no_menu: gate.no_menu(),
+                shut: gate.shut(),
+                ..Call::default()
+            };
+            s.step(call, Vec3::ZERO, DT);
+            s.phase
+        };
+        assert_eq!(held(carrying, Phase::Menu), Phase::Idle);
+        assert_eq!(held(scene, Phase::Menu), Phase::Menu);
+        let view = Phase::Viewing {
+            at: Vec2::ZERO,
+            open: 0.0,
+        };
+        for gate in [carrying, scene] {
+            assert!(matches!(held(gate, view), Phase::Viewing { .. }));
         }
     }
 
-    /// A scene starting with the timing wheel up calls it off: the view
-    /// goes, the scripts hear it cancelled, and no wedge beeps after.
+    /// The wheel up as a scene starts stays up with its keys, and she can
+    /// back out of it; once out, the menu doesn't open.
     #[test]
-    fn a_scene_silences_the_wheel() {
+    fn a_scene_leaves_the_wheel_to_her() {
         let her = Vec3::ZERO;
         let mut s = Support::default();
+        assert!(!s.keeps_keys());
         s.grant(Kind::SatelliteBomb, 1, None);
         let mut posts = Vec::new();
         open_view(&mut s, her, &mut posts);
         press_fire(&mut s, her, &mut posts);
-        assert!(matches!(s.phase, Phase::Timing { .. }));
         let scene = Gate {
             cinematic: true,
             ..Gate::default()
         };
-        let mut beeps = 0;
-        for _ in 0..400 {
-            let call = Call {
-                no_menu: scene.no_menu(),
-                shut: scene.shut(s.phase),
-                ..Call::default()
-            };
-            step(&mut s, call, her, &mut posts);
-            beeps += s.cues.len();
-        }
-        assert_eq!((s.phase, beeps), (Phase::Idle, 0));
+        let call = |menu: bool| Call {
+            menu,
+            no_menu: scene.no_menu(),
+            shut: scene.shut(),
+            ..Call::default()
+        };
+        step(&mut s, call(false), her, &mut posts);
+        assert!(matches!(s.phase, Phase::Timing { .. }) && s.keeps_keys());
+        step(&mut s, call(true), her, &mut posts);
+        assert_eq!(s.phase, Phase::Idle);
         assert_eq!(posts.last(), Some(&TARGETTING_CANCELLED));
-        // Nothing was dropped or spent: the bomb is still hers.
-        assert!(s.ready().is_some() && s.inbound().is_none());
+        step(&mut s, call(true), her, &mut posts);
+        assert!(s.phase == Phase::Idle && !s.keeps_keys());
     }
 
     #[test]

@@ -1393,7 +1393,10 @@ impl Game {
             );
         }
         self.arrive(dt);
-        let intent = if self.input_locked || self.dialog_up || self.cinematic {
+        // In a scene an open support menu or view still has its keys
+        // ([`Support::keeps_keys`]); `call_support` leaves her none.
+        let scene = self.cinematic && !self.support.keeps_keys();
+        let intent = if self.input_locked || self.dialog_up || scene {
             Intent::default()
         } else {
             intent
@@ -3949,7 +3952,7 @@ impl Game {
             Some(_) => Call {
                 aim_at,
                 no_menu: gate.no_menu(),
-                shut: gate.shut(self.support.phase),
+                shut: gate.shut(),
                 menu: intent.trigger.support,
                 menu_down: intent.trigger.support_down,
                 // At the menu or the view, the jump (the pad's A, which

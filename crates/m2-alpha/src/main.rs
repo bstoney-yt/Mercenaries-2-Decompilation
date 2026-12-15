@@ -15713,7 +15713,10 @@ impl Running {
         // Fiona's contract menu the stick walked her about). So does the
         // shop's store screen, which takes the controls while it is up
         // (`MrxGuiSupportShop._RunShop`'s `GetControlFocus`): she stands.
+        // An open satellite view keeps the pad from either: its layer lies
+        // over the GUI's (0x17 and 0x18 to 0x15, from the 360 code).
         let dialog = !self.hud.menu
+            && self.game.support.looking().is_none()
             && self
                 .mission
                 .as_ref()
@@ -15869,6 +15872,7 @@ impl Running {
             // A dialog box the scripts put up takes the pad's d-pad, A
             // and B ([`dialog_button`]).
             if !self.hud.menu
+                && self.game.support.looking().is_none()
                 && self
                     .mission
                     .as_ref()
@@ -16972,6 +16976,7 @@ impl ApplicationHandler for App {
             // the menu keys, as the pad's buttons it reads; she stays put.
             WindowEvent::KeyboardInput { event, .. }
                 if state.focused
+                    && state.game.support.looking().is_none()
                     && state
                         .mission
                         .as_ref()
