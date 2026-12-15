@@ -450,7 +450,7 @@ def nightly_milestones(nightly: dict | None) -> list[dict]:
     out = []
     for d, ids in by_date.items():
         ids.sort()
-        names = ", ".join(ids)
+        names = ", ".join(ids[:-1]) + " and " + ids[-1] if len(ids) > 1 else ids[0]
         out.append(
             {
                 "date": d,
@@ -642,7 +642,7 @@ def read_history() -> dict:
 # charts (inline SVG, no scripts)
 
 
-def bar_chart(values: list[tuple[str, int]], title: str, *, height=180, hatch_last=False, unit="") -> str:
+def bar_chart(values: list[tuple[str, int]], title: str, *, height=180, hatch_last=False, unit="", max_labels=8) -> str:
     if not values:
         return ""
     W, H, padl, padb, padt = 640, height, 44, 26, 12
@@ -657,7 +657,7 @@ def bar_chart(values: list[tuple[str, int]], title: str, *, height=180, hatch_la
         y = padt + (H - padt - padb) * (1 - t / top)
         parts.append(f'<line x1="{padl}" x2="{W-4}" y1="{y:.1f}" y2="{y:.1f}" class="grid"/>')
         parts.append(f'<text x="{padl-6}" y="{y+4:.1f}" class="axis" text-anchor="end">{fmt(t)}</text>')
-    label_every = max(1, n // 8)
+    label_every = max(1, -(-n // max_labels))
     for i, (lab, v) in enumerate(values):
         x = padl + i * step + (step - bw) / 2
         h = (H - padt - padb) * (v / top)
@@ -972,9 +972,6 @@ def nightly_card(d: dict) -> str:
             + ", ".join(f"<code>{esc(c)}</code>" for c in sorted(firsts))
             + " for the first time.</p>"
         )
-    chart = bar_chart(
-        [(n["date"], n["passed"]) for n in ny["nights"]], "Contracts completed per night", height=150
-    )
     when = dt.date.fromisoformat(e["date"]).strftime("%B %-d, %Y")
     link = f' <a href="{esc(ny["issue_url"])}">Every night\'s results</a>.' if ny.get("issue_url") else ""
     return f"""
@@ -985,8 +982,6 @@ def nightly_card(d: dict) -> str:
   <h3 class="pass">Night of {esc(when)} <span>{fmt(e['passed'])} of {fmt(e['played'])} played contracts completed
   &middot; {fmt(e['listed'])} in the game &middot; build <code>{esc(e['head'][:8])}</code></span></h3>
   <div class="stack">{bar}</div><ul class="legend">{legend}</ul>{detail}
-  <h3 class="pass">Completed per night</h3>
-  {chart}
   <p class="note">{fmt(len(ny['first_pass']))} of {fmt(e['listed'])} contracts completed at least once. This card
   refreshes on its own after each night (the nightly runner rewrites its public results issue, and the site rebuilds
   from it).{link}</p>
@@ -1016,7 +1011,16 @@ def build_index(d: dict) -> str:
   and how many of the game's systems run on the original's rules.</p>
 </section>"""
 
-    stats = '<section class="stats">' + "".join(
+    news = ""
+    if d["milestones"]:
+        m = d["milestones"][0]
+        when = dt.date.fromisoformat(m["date"]).strftime("%b %-d")
+        news = (
+            f'<p class="news"><b>Latest, {esc(when)}:</b> {esc(m["title"])}.'
+            + (f' {esc(m["detail"])}' if m.get("detail") else "")
+            + ' <a href="timeline.html">Timeline</a></p>'
+        )
+    stats = news + '<section class="stats">' + "".join(
         [
             stat(
                 "Functions mapped",
@@ -1091,11 +1095,18 @@ def build_index(d: dict) -> str:
     )
 
     auto = d.get("autoplay")
-    if d.get("nightly"):
+    ny = d.get("nightly")
+    if ny:
         # The nightly card (full width, under the figures) replaces the
-        # hand-kept sweep file; this slot shows the hand-checked statuses.
+        # hand-kept sweep file; this slot shows the nights' trend.
         auto = None
-    if auto:
+    if ny:
+        con_card = f"""
+    <h2>Contracts completed per night</h2>
+    {bar_chart([(n["date"], n["passed"]) for n in ny["nights"]], "Contracts completed per night", max_labels=6)}
+    <p class="note">Story contracts the autoplayer (a test bot) completed in each nightly run, of the
+    {fmt(ny["nights"][-1]["listed"])} in the game. Early nights played only part of the list.</p>"""
+    elif auto:
         AUTO_LABEL = {"pass": "Completed", "fail": "Not completed", "pending": "Not run yet"}
         AUTO_SEG = {"pass": "playable", "fail": "not-yet", "pending": "unknown"}
         lines = []

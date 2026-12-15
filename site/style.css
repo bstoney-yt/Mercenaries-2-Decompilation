@@ -84,7 +84,7 @@ h1 { font-size: clamp(28px, 5vw, 42px); line-height: 1.12; margin: 0 0 14px; let
 h2 { font-size: 13px; letter-spacing: 0.14em; text-transform: uppercase; margin: 0 0 14px; color: var(--ink); }
 
 /* stats */
-.stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 12px; margin: 16px 0 24px; }
+.stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(132px, 1fr)); gap: 12px; margin: 16px 0 24px; }
 .stat { background: var(--panel); border: 1px solid var(--line); border-radius: 4px; padding: 14px 16px; }
 .stat-label { font-size: 11px; letter-spacing: 0.14em; text-transform: uppercase; color: var(--muted); font-weight: 700; }
 .stat-value { font: 700 30px/1.2 ui-monospace, "Cascadia Mono", Consolas, Menlo, monospace; margin: 6px 0 2px; font-variant-numeric: tabular-nums; }

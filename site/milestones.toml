@@ -110,4 +110,4 @@ pr = 1363
 [[milestone]]
 date = "2026-12-15"
 title = "The autoplayer completes PmcCon004, the final story contract, for the first time"
-detail = "15 of the 51 contracts it played that night were completed. A test bot's run, not a playtest."
+detail = "In a test run with pull requests #1447 to #1450 (not merged yet); the nightly run has not completed it yet, so it is not in the nightly figures. A test bot's run, not a playtest."
