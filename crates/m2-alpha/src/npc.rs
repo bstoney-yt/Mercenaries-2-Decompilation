@@ -139,6 +139,8 @@ pub struct UsableVehicle {
 pub const BOARD_REACH: f32 = 1.5;
 /// Under this speed he has stopped (`HumanStop`, 0x822B1AF8), m/s.
 pub const STOPPED_BELOW: f32 = 1.45;
+/// Someone sent along a way is at a point of it this near, metres (flat).
+pub const WAY_REACH: f32 = 0.8;
 
 /// A vehicle of an army, as those at war with it see it.
 #[derive(Clone, Copy, Debug)]
@@ -220,6 +222,8 @@ pub const VEHICLES: u32 = 0x4000_0000;
 /// ([`m2_engine::ai_target::Slot`]); the rest go by their
 /// [`Npc::shooter`] number.
 pub const HER: u32 = u32::MAX;
+/// What the scripts ordered them at ([`crate::orders`]), in that slot.
+pub const ORDERED: u32 = u32::MAX - 1;
 /// Her horn's sound in a mind's records: the world object the 360 makes
 /// while she holds the horn ([`People::horn`]).
 pub const HORN: u32 = u32::MAX - 1;
@@ -302,13 +306,10 @@ const SPOT_RADIUS: f32 = 25.0;
 pub const SIGHTING_CALL_SCALE: f32 = 0.8;
 pub const HORN_SEEN_FROM: f32 = 40.0;
 
-/// Soldiers come and go within these distances of the player, metres.
 /// Metres: one dropped from the air (a paratrooper) who falls below this
 /// height without meeting ground is taken as down where they are
 /// (invented: a catch for a drop over a hole in the collision).
 const LOWEST: f32 = -50.0;
-const ACTIVE: f32 = 450.0;
-const INACTIVE: f32 = 500.0;
 
 /// The live spawner pool's size (`Spawner_PoolInit` 0x82241D60: 256
 /// records of 0x94 bytes).
@@ -335,20 +336,45 @@ fn spawner_list(rules: &m2_engine::spawner_look::Rules, path_count: u8) -> usize
         2
     }
 }
-/// Most soldiers about at once, and most passers-by on the roads
-/// (invented: the frame rate's limits; the traffic zones ask for 20 at
-/// most, Maracaibo's centre).
-const MAX_SOLDIERS: usize = 48;
+
+/// The `HibernationControl` `Distance` of one who came from no spawn of
+/// the data's (put out of a seat), metres: 295 of the 297 human templates'
+/// (from samples).
+const PERSON_DISTANCE: f32 = 120.0;
+
+/// One asleep, out of her reach: what the 360 keeps of a person it
+/// hibernates (`Hib_HibernateObject` 0x82259B78 takes only the records of
+/// the runtime managers 0x82405920 registers: their place and their
+/// `RuntimeHealth` stay, and no human template has the delete flag). They
+/// wake there as they were, at their post's start.
+#[derive(Clone, Copy, Debug)]
+struct Asleep {
+    at: Vec3,
+    facing: f32,
+    hp: f32,
+    /// Whom they were made as ([`People::who`]).
+    kind: usize,
+    soldier: bool,
+    listed: bool,
+    post_at: Option<Vec3>,
+    /// Subdued where they lie: still so when they wake (inferred).
+    subdued: bool,
+}
 
 /// How near spawn `entity` comes into play, flat metres: a passer-by
 /// within the far timer's ring (70 m, `SpawnTimer_Far` 0x8226A968; the
 /// port's walkers stand at fixed points, so it comes in when within the
-/// ring's outer edge: inferred), anyone else within [`ACTIVE`].
-fn come_within(entity: u32) -> f32 {
+/// ring's outer edge: inferred), anyone else within 1.2 x their
+/// `HibernationControl` `distance` (144 m for nearly everyone), as any
+/// object wakes ([`m2_engine::population::hibernation_awake`]). The 360
+/// has no limit on how many are about: `Template_Spawn` (0x82409B38) makes
+/// nothing only where a template asks it and the place is asleep
+/// (`HibGrid_InsertObject`'s answer, 0x83134220).
+fn come_within(entity: u32, distance: f32) -> f32 {
     if is_walker(entity) {
         m2_engine::population::FAR_RING.1
     } else {
-        ACTIVE
+        distance * m2_engine::population::HIBERNATION_WAKE
     }
 }
 /// Whether a spawner sends anyone, by its record in the data (`slot`), the
@@ -1860,6 +1886,11 @@ pub struct Npc {
     /// to it ([`Npc::living_world`]).
     post_at: Option<Vec3>,
     returning: bool,
+    /// Their `HibernationControl` `Distance`, metres: how far off they go
+    /// to sleep ([`m2_engine::population::hibernation_awake`]).
+    distance: f32,
+    /// Sent from a spawner's list.
+    listed_spawn: bool,
     /// Their death was taken as an infraction already.
     pub reported_dead: bool,
     /// Hurt since the last look ([`People::pursue`]).
@@ -2133,8 +2164,16 @@ pub struct Npc {
     /// been, metres, and the seconds since they last got nearer.
     route_near: f32,
     route_stall: f32,
+    /// [`route_near`](Self::route_near) is along a way round, not straight.
+    route_round: bool,
     /// Got to the end of a route the scripts gave (for checking).
     reached: bool,
+    /// What an order has them do ([`crate::orders`]): face this point,
+    /// go for this one (and whether before a foe they see), and run their
+    /// way at this speed, m/s.
+    heed: Option<Vec3>,
+    sent_at: Option<(Vec3, bool)>,
+    pace: Option<f32>,
     /// Where the one they follow is ([`Brain::Follow`]).
     follow_to: Vec3,
     /// Got there, not yet told the scripts ([`People::take_route_ends`]).
@@ -2485,8 +2524,6 @@ const KNOCKED_SECONDS: f32 = m2_engine::melee::TOSS_GETUP_SECONDS;
 /// its length (from samples: 0xAEB6C9BD is 0.93 s; Xenia: the get-up
 /// action 0xA43386B8 held 0.94 to 0.98 s before `Upright` `Idle`).
 pub const GETUP_SECONDS: f32 = 0.93;
-/// Seconds being subdued takes (invented).
-const SUBDUE_SECONDS: f32 = 1.0;
 
 /// How long a person's knockdown lasts from going limp to standing in
 /// `Upright` `Idle`, as the 360's human states run it: the fall into
@@ -2606,6 +2643,9 @@ impl Npc {
             slot: m2_engine::ai_target::Slot::default(),
             heat: m2_engine::ai_target::Heat::default(),
             attitudes: Vec::new(),
+            heed: None,
+            sent_at: None,
+            pace: None,
             foe_at: None,
             foe_armour: None,
             foe_body: None,
@@ -2632,6 +2672,8 @@ impl Npc {
             living_world: true,
             post_at: None,
             returning: false,
+            distance: PERSON_DISTANCE,
+            listed_spawn: false,
             hurt_by_her: false,
             tally: m2_engine::infractions::Tally::default(),
             killed_by_her: false,
@@ -2703,6 +2745,7 @@ impl Npc {
             spun: 0.0,
             route_near: f32::INFINITY,
             route_stall: 0.0,
+            route_round: false,
             reached: false,
             follow_to: Vec3::ZERO,
             ended: false,
@@ -3578,14 +3621,15 @@ impl Npc {
 
     /// Subdued where they lie (the player's `Subdue`), over `seconds`
     /// (how long her `SubdueAttacker` clip lasts: from the 360 code,
-    /// `Subdue_Finish` 0x8225C070 runs when it ends; without it,
-    /// [`SUBDUE_SECONDS`], invented): false if they aren't lying down
+    /// `Subdue_Finish` 0x8225C070 runs when it ends; with no clip to
+    /// play, as in a check without her model, it is over at once):
+    /// false if they aren't lying down
     /// (`Subdue_Start` 0x8225BE88 takes only `KnockedDown` `Idle`).
     pub fn subdue(&mut self, seconds: Option<f32>) -> bool {
         if !matches!(self.down, Some(Down::Knocked(_))) {
             return false;
         }
-        self.down = Some(Down::Subduing(seconds.unwrap_or(SUBDUE_SECONDS)));
+        self.down = Some(Down::Subduing(seconds.unwrap_or(0.0)));
         // `KnockedDown` `SubdueDefender` is a clip's (mode `NONE`).
         if let Some(c) = self.clips.subdue_defender {
             self.rig.animator.play_once(c);
@@ -5982,6 +6026,8 @@ impl Npc {
         let scan = self.scan_facing(at);
         // The node a patrol walks to this tick, and at what speed.
         let mut leg: Option<(Vec3, f32)> = None;
+        // The place they are sent to, and their pace.
+        let mut sought: Option<(Vec3, f32)> = None;
         match &mut self.brain {
             _ if self.flee.is_some() => {}
             // Running to a vehicle to board (`HumanRun`, full speed).
@@ -5996,6 +6042,17 @@ impl Npc {
                 let to = self.alarm.as_ref().map_or(at, |r| r.to);
                 if !m2_engine::alarm_goal::reached(at.to_array(), to.to_array()) {
                     wanted = (to - at).with_y(0.0).normalize_or_zero() * run;
+                }
+            }
+            // Told to face something: they stand and turn to it.
+            _ if self.heed.is_some() => {
+                let d = self.heed.map_or(Vec3::ZERO, |to| to - at).with_y(0.0);
+                if d.length_squared() > 1e-4 {
+                    let yaw = d.x.atan2(d.z);
+                    face = Some(yaw);
+                    if let Brain::Post { facing } = &mut self.brain {
+                        *facing = yaw;
+                    }
                 }
             }
             // From the 360 code (0x822B1BD0): the spot is kept when they
@@ -6083,7 +6140,7 @@ impl Npc {
             Brain::Route { route, next } => {
                 let point = route[*next];
                 let flat = (point - at).with_y(0.0);
-                if flat.length() < 0.8 {
+                if flat.length() < WAY_REACH {
                     self.route_near = f32::INFINITY;
                     self.route_stall = 0.0;
                     // Over what stopped them: onto the floor under the
@@ -6097,10 +6154,21 @@ impl Npc {
                         arrived = true;
                     }
                 } else {
-                    if flat.length() < self.route_near - 0.1 {
-                        self.route_near = flat.length();
+                    // Sent to a place, they look for a way there as any
+                    // move of the mind's does (`HumanRun`, `HumanWalk` and
+                    // `HumanUse` all go through 0x822BF7A8); along a path,
+                    // they keep to its points.
+                    let seeks = route.len() == 1;
+                    let round = self.route.way.as_ref().filter(|_| seeks);
+                    if round.is_some() != self.route_round {
+                        self.route_round = round.is_some();
+                        self.route_near = f32::INFINITY;
+                    }
+                    let left = round.map_or(flat.length(), |w| w.left_from(at));
+                    if left < self.route_near - 0.1 {
+                        self.route_near = left;
                         self.route_stall = 0.0;
-                    } else {
+                    } else if !(seeks && (self.route.asked || self.route.pending.is_some())) {
                         self.route_stall += dt;
                     }
                     // Getting no nearer the next point (a wall, a door, a
@@ -6117,7 +6185,12 @@ impl Npc {
                     } else {
                         // At a run, as the scripts' `Haste` 1 asks
                         // (the `HumanRun` push).
-                        wanted = flat.normalize() * run;
+                        let pace = self.pace.unwrap_or(run);
+                        if seeks {
+                            sought = Some((point, pace));
+                        } else {
+                            wanted = flat.normalize() * pace;
+                        }
                     }
                 }
             }
@@ -6128,6 +6201,9 @@ impl Npc {
             };
             self.reached = true;
             self.ended = true;
+        }
+        if let Some((place, pace)) = sought {
+            wanted = self.steer_to(place, pace, dt);
         }
         if let Some((node, speed)) = leg {
             wanted = self.walk_leg(physics, rng, node, speed, dt);
@@ -6783,6 +6859,13 @@ pub struct People {
     ready: HashSet<u32>,
     /// Spawners done for good (off or used up).
     used_up: HashSet<u32>,
+    /// Those asleep out of her reach, by spawn entity ([`Asleep`]).
+    asleep: HashMap<u32, Asleep>,
+    /// How many have woken again where they slept, for the log.
+    woken: u32,
+    /// The `Distance`s the scripts gave (`Object.SetHibernationDistance`),
+    /// metres, by entity: the game fills it.
+    pub set_distances: HashMap<u32, f32>,
     /// Each spawner's draw from its list for its next send, kept while
     /// it waits for a model.
     picks: HashMap<u32, usize>,
@@ -8997,6 +9080,18 @@ impl People {
                     n.foe_body = None;
                 }
             }
+            // Ordered at something: before her or another he sees only if
+            // the order outranks them ([`crate::orders`]).
+            if let Some((to, first)) = n.sent_at
+                && (first || n.slot.who.is_none())
+            {
+                n.slot.clear();
+                n.foe_at = Some(to);
+                n.foe_reach = None;
+                n.foe_armour = None;
+                n.foe_body = None;
+                n.alert = true;
+            }
             // His sighting call (0x822D8890): with his target in sight,
             // timer 0 lets a kind-0x18 call go out naming it (0x822D71A0).
             // One only told of him by another's call does not pass it on
@@ -10208,6 +10303,9 @@ impl People {
     /// when they next come.
     pub fn put(&mut self, entity: u32, at: Vec3) {
         self.moved.insert(entity, at);
+        if let Some(a) = self.asleep.get_mut(&entity) {
+            a.at = at;
+        }
         for n in self
             .npcs
             .iter_mut()
@@ -10481,6 +10579,9 @@ impl People {
             self.seat_made.remove(&entity);
             self.gunners.remove(&entity);
             self.moved.insert(entity, at);
+            if let Some(a) = self.asleep.get_mut(&entity) {
+                a.at = at;
+            }
             true
         } else {
             false
@@ -10539,12 +10640,114 @@ impl People {
         self.seat_made.remove(&entity);
         self.gunners.remove(&entity);
         self.moved.insert(entity, at);
+        if let Some(a) = self.asleep.get_mut(&entity) {
+            a.at = at;
+        }
         if falls {
             self.drops.insert(entity, 1.0);
         } else {
             self.drops.remove(&entity);
         }
         true
+    }
+
+    /// The person of spawn `entity` in play and alive, among `npcs`.
+    pub fn index_of(&self, entity: u32) -> Option<usize> {
+        let it = |n: &Npc| n.spawn == Some(entity) && n.alive;
+        self.npcs.iter().position(it)
+    }
+
+    fn one(&self, entity: u32) -> Option<&Npc> {
+        Some(&self.npcs[self.index_of(entity)?])
+    }
+
+    fn one_mut(&mut self, entity: u32) -> Option<&mut Npc> {
+        let i = self.index_of(entity)?;
+        self.npcs.get_mut(i)
+    }
+
+    /// Where the person of spawn `entity` stands, in play.
+    pub fn place_of(&self, entity: u32) -> Option<Vec3> {
+        self.one(entity).map(|n| n.character.position)
+    }
+
+    /// How fast they go, m/s.
+    pub fn speed(&self, entity: u32) -> Option<f32> {
+        self.one(entity).map(|n| n.character.velocity.length())
+    }
+
+    /// An order ([`crate::orders`]) has them face `to`.
+    pub fn heed(&mut self, entity: u32, to: Vec3) {
+        if let Some(n) = self.one_mut(entity) {
+            n.heed = Some(to);
+        }
+    }
+
+    /// How far off facing `to` they are, radians.
+    pub fn off_heading(&self, entity: u32, to: Vec3) -> Option<f32> {
+        use std::f32::consts::{PI, TAU};
+        let n = self.one(entity)?;
+        let d = (to - n.character.position).with_y(0.0);
+        let off = d.x.atan2(d.z) - n.facing;
+        Some(((off + PI).rem_euclid(TAU) - PI).abs())
+    }
+
+    /// An order has them go for what is at `to`, `first` if before a foe
+    /// they see.
+    pub fn send_at(&mut self, entity: u32, to: Vec3, first: bool) {
+        if let Some(n) = self.one_mut(entity) {
+            n.sent_at = Some((to, first));
+        }
+    }
+
+    /// The speed they run to a vehicle at (`HumanUse`): their
+    /// `PursueSpeed`, or `SprintSpeed` when `faster` says it goes faster
+    /// than they can.
+    pub fn hurry(&self, entity: u32, faster: impl Fn(f32) -> bool) -> f32 {
+        self.one(entity).map_or(HUMAN_RUN, |n| {
+            let sprint = faster(n.motion.full_speed());
+            n.push(if sprint {
+                n.ai.sprint_speed
+            } else {
+                n.ai.pursue_speed
+            })
+        })
+    }
+
+    /// The end of the way they are on ([`People::walk`]) is now `to`, and
+    /// they take it at `pace`, m/s.
+    pub fn steer(&mut self, entity: u32, to: Vec3, pace: f32) {
+        if let Some(last) = self.routes.get_mut(&entity).and_then(|r| r.last_mut()) {
+            *last = to;
+        }
+        if let Some(n) = self.one_mut(entity) {
+            n.pace = Some(pace);
+            if let Brain::Route { route, .. } = &mut n.brain
+                && let Some(last) = route.last_mut()
+            {
+                *last = to;
+            }
+        }
+    }
+
+    /// They have no order any more: what it had them do is over.
+    pub fn release(&mut self, entity: u32) {
+        if let Some(n) = self.one_mut(entity) {
+            n.heed = None;
+            n.sent_at = None;
+            n.pace = None;
+        }
+    }
+
+    /// The person of spawn `entity` rides a vehicle, if they weren't known
+    /// to (one of its crew from the start).
+    pub fn rides(&mut self, entity: u32) {
+        self.aboard.insert(entity);
+    }
+
+    /// Where the person of spawn `entity` was last put.
+    pub fn put_at(&self, entity: u32) -> Option<Vec3> {
+        self.moved.get(&entity).copied()
     }
 
     /// The scripts send the person of spawn `entity` along `route`
@@ -10572,6 +10775,8 @@ impl People {
                 route[0]
             );
             n.flee = None;
+            n.ended = false;
+            n.route = Route::default();
             n.route_near = f32::INFINITY;
             n.route_stall = 0.0;
             n.through = false;
@@ -10722,8 +10927,10 @@ impl People {
     pub fn clear_goals(&mut self, entity: u32) -> bool {
         let mut had = self.routes.remove(&entity).is_some();
         for n in self.npcs.iter_mut().filter(|n| n.spawn == Some(entity)) {
+            n.ended = false;
             if matches!(n.brain, Brain::Route { .. }) {
                 had = true;
+                n.route = Route::default();
                 n.brain = Brain::Post { facing: n.facing };
             }
         }
@@ -10766,6 +10973,7 @@ impl People {
     /// don't come back.
     pub fn script_kill(&mut self, physics: &mut Physics, entity: u32, gone: bool) {
         self.killed.insert(entity);
+        self.asleep.remove(&entity);
         // Aboard a vehicle that died: they go down with it.
         self.aboard.remove(&entity);
         self.seat_made.remove(&entity);
@@ -10821,6 +11029,7 @@ impl People {
             self.active.remove(e);
             self.killed.remove(e);
             self.moved.remove(e);
+            self.asleep.remove(e);
             self.routes.remove(e);
             self.drops.remove(e);
             self.following.remove(e);
@@ -10962,12 +11171,12 @@ impl People {
                 continue;
             };
             let id = s.entity;
-            // Its owner streams out: it stops (`Spawner_StopOwner`
-            // 0x822457B8), to start afresh, from its record, when it comes
-            // back (inferred: the port's reach for people stands for the
-            // owner's streaming).
+            // Its owner goes to sleep: it stops (`Spawner_StopOwner`
+            // 0x822457B8 from `Spawners_FrameStep` 0x82243BB0), to start
+            // afresh, from its record, when it wakes.
             let far = Vec2::new(s.position.x - focus.x, s.position.z - focus.z).length();
-            if far > INACTIVE {
+            let owner_distance = self.owner_distance(s);
+            if !m2_engine::population::hibernation_awake(true, far, owner_distance) {
                 if let Some(k) = self.live_kind.get(&id) {
                     running[*k] -= 1;
                     self.stop_spawner(id);
@@ -10999,7 +11208,7 @@ impl People {
             // pool has room ([`SPAWNER_CAPS`]; `SpawnerA/B/C/D_Start`).
             if let std::collections::hash_map::Entry::Vacant(e) = self.live_kind.entry(id) {
                 let k = spawner_list(&rules, s.path_count);
-                if far > ACTIVE
+                if !m2_engine::population::hibernation_awake(false, far, owner_distance)
                     || running[k] >= SPAWNER_CAPS[k]
                     || running.iter().sum::<usize>() >= SPAWNER_POOL
                 {
@@ -11056,10 +11265,18 @@ impl People {
                 .or(hardpoint.flatten().map(|(p, _)| p))
                 .unwrap_or(s.position);
             let out = self.npcs.iter().position(|n| n.spawn == Some(id));
-            let occupant = out.map_or(Occupant::None, |j| Occupant::Out {
-                alive: self.npcs[j].alive,
-                distance: self.npcs[j].character.position.distance(place),
-            });
+            let occupant = match (out, self.asleep.get(&id)) {
+                (Some(j), _) => Occupant::Out {
+                    alive: self.npcs[j].alive,
+                    distance: self.npcs[j].character.position.distance(place),
+                },
+                // Asleep further off, still its one.
+                (None, Some(a)) => Occupant::Out {
+                    alive: true,
+                    distance: a.at.distance(place),
+                },
+                (None, None) => Occupant::None,
+            };
             let player = Vec2::new(place.x - focus.x, place.z - focus.z).length();
             let (looks, rng) = (&mut self.looks, &mut self.rng);
             let live = looks
@@ -11094,6 +11311,7 @@ impl People {
             }
             match look {
                 Look::Release | Look::Spawn => {
+                    self.asleep.remove(&id);
                     if let Some(j) = out {
                         if look == Look::Release {
                             eprintln!(
@@ -11212,6 +11430,19 @@ impl People {
         self.squad_picks.remove(&id);
     }
 
+    /// The `Distance` spawn `s`'s person wakes by: the scripts', else the
+    /// data's ([`SpawnPoint::distance`]).
+    fn distance_of(&self, s: &SpawnPoint) -> f32 {
+        let own = self.set_distances.get(&s.entity).copied();
+        own.filter(|_| s.list.is_empty()).unwrap_or(s.distance)
+    }
+
+    /// The `Distance` the owner of spawner `s` wakes by.
+    fn owner_distance(&self, s: &SpawnPoint) -> f32 {
+        let set = self.set_distances.get(&self.owner_of(s.entity));
+        set.copied().unwrap_or(s.owner_distance)
+    }
+
     /// The entity owning spawn `id`'s spawner record (`id` itself for an
     /// entity's own).
     fn owner_of(&self, id: u32) -> u32 {
@@ -11244,8 +11475,11 @@ impl People {
                     .is_some_and(|r| r.attached && r.looks.hardpoint != 0)
                     && !s.list.is_empty()
                     && !self.used_up.contains(&s.entity)
-                    && Vec2::new(s.position.x - focus.x, s.position.z - focus.z).length()
-                        <= INACTIVE
+                    && m2_engine::population::hibernation_awake(
+                        true,
+                        Vec2::new(s.position.x - focus.x, s.position.z - focus.z).length(),
+                        self.owner_distance(s),
+                    )
             })
             .filter_map(|s| Some((self.owner_of(s.entity), s.rules?.looks.hardpoint)))
             .collect();
@@ -11328,6 +11562,16 @@ impl People {
         let following = &self.following;
         let view = self.view.as_ref();
         let mut walkers_taken = 0;
+        // Going to sleep: past their wake radius and the margin.
+        let asleep = &mut self.asleep;
+        let sleeps = |n: &Npc| {
+            let p = n.character.position;
+            !m2_engine::population::hibernation_awake(
+                true,
+                Vec2::new(p.x - focus.x, p.z - focus.z).length(),
+                n.distance,
+            )
+        };
         self.npcs.retain(|n| match n.spawn {
             // Following her, they stay with her.
             Some(id) if following.contains_key(&id) => true,
@@ -11363,11 +11607,30 @@ impl People {
                 false
             }
             Some(id)
-                if far(n.character.position, INACTIVE)
+                if sleeps(n)
                     || n.layer
                         .zip(layers)
                         .is_some_and(|(l, set)| !set.contains(&l)) =>
             {
+                let layer_out = n
+                    .layer
+                    .zip(layers)
+                    .is_some_and(|(l, set)| !set.contains(&l));
+                if n.alive && !layer_out && !is_walker(id) && n.seat.is_none() {
+                    asleep.insert(
+                        id,
+                        Asleep {
+                            at: n.character.position,
+                            facing: n.facing,
+                            hp: n.hp,
+                            kind: n.kind,
+                            soldier: n.soldier,
+                            listed: n.listed_spawn,
+                            post_at: n.post_at,
+                            subdued: n.down == Some(Down::Subdued),
+                        },
+                    );
+                }
                 if let Some(doll) = n.ragdoll {
                     physics.remove_ragdoll(doll);
                 }
@@ -11378,7 +11641,7 @@ impl People {
                 false
             }
             // Put out of a seat, they go once out of range too.
-            None if n.put_out && far(n.character.position, INACTIVE) => {
+            None if n.put_out && sleeps(n) => {
                 if let Some(doll) = n.ragdoll {
                     physics.remove_ragdoll(doll);
                 }
@@ -11396,7 +11659,7 @@ impl People {
         {
             for s in spawns
                 .iter()
-                .filter(|s| s.static_layer && !far(s.position, ACTIVE))
+                .filter(|s| s.static_layer && !far(s.position, come_within(s.entity, s.distance)))
             {
                 if let Some(l) = s.layer
                     && !self.layer_in(s.layer)
@@ -11423,12 +11686,17 @@ impl People {
             }
         }
         // People who come into range: a mission's targets first, then the
-        // nearest. Where the scripts put someone, they stand.
-        let soldiers = self
-            .npcs
-            .iter()
-            .filter(|n| n.spawn.is_some_and(|e| !is_walker(e)))
-            .count();
+        // nearest. Where the scripts put someone, they stand. Those whose
+        // layer went out wake no more.
+        if let Some(set) = &self.state_layers
+            && !self.asleep.is_empty()
+        {
+            for s in spawns {
+                if s.layer.is_some_and(|l| !set.contains(&l)) {
+                    self.asleep.remove(&s.entity);
+                }
+            }
+        }
         let walkers = self
             .npcs
             .iter()
@@ -11438,7 +11706,10 @@ impl People {
         let held = self.spawners_held();
         let mut near: Vec<(f32, &SpawnPoint, Vec3)> = spawns
             .iter()
-            .map(|s| (s, self.moved.get(&s.entity).copied()))
+            .map(|s| {
+                let slept = self.asleep.get(&s.entity).map(|a| a.at);
+                (s, slept.or(self.moved.get(&s.entity).copied()))
+            })
             .filter(|&(s, moved)| {
                 !self.active.contains(&s.entity)
                     && !held.contains(&s.entity)
@@ -11447,7 +11718,10 @@ impl People {
                     && (!self.killed.contains(&s.entity)
                         || (s.rules.is_some() && !s.list.is_empty()))
                     && !self.aboard.contains(&s.entity)
-                    && !far(moved.unwrap_or(s.position), come_within(s.entity))
+                    && !far(
+                        moved.unwrap_or(s.position),
+                        come_within(s.entity, self.distance_of(s)),
+                    )
                     && self.walker_comes(s.entity, moved.unwrap_or(s.position), focus)
                     && self.layer_in(s.layer)
             })
@@ -11471,9 +11745,6 @@ impl People {
                 .cmp(&!wanted(&b.1.entity))
                 .then(a.0.total_cmp(&b.0))
         });
-        // And they come even when the island's soldiers fill the place up
-        // (playtest 8: with 48 about, the villa's waves never stood).
-        let mut room = MAX_SOLDIERS.saturating_sub(soldiers);
         // Passers-by: as many as the zone wants (the 360 holds 512 brains,
         // [`civilians`](m2_engine); no other cap).
         let mut walker_room = self.walker_cap.saturating_sub(walkers);
@@ -11488,24 +11759,24 @@ impl People {
             // A spawner sending from its list sends only when its look
             // says so ([`People::refill`]).
             let listed = s.rules.is_some() && !s.list.is_empty();
-            if listed && !target && !sent && !self.ready.contains(&s.entity) {
+            let slept = self.asleep.get(&s.entity).copied();
+            if listed && !target && !sent && slept.is_none() && !self.ready.contains(&s.entity) {
                 continue;
             }
-            let room = if is_walker(s.entity) {
-                &mut walker_room
-            } else {
-                &mut room
+            let walks = is_walker(s.entity);
+            if walks && walker_room == 0 && !target && !sent {
+                continue;
+            }
+            let who = match slept {
+                // As they were, though a mission's target by now fights.
+                Some(a) => Who::Kind {
+                    kind: a.kind,
+                    fights: a.soldier || target,
+                    listed: a.listed,
+                },
+                None => self.who(s, target),
             };
-            if *room == 0 && !target && !sent {
-                continue;
-            }
-            if *room == 0 && sent {
-                eprintln!(
-                    "people: {:08x} comes though {MAX_SOLDIERS} soldiers are about: the scripts sent them",
-                    s.entity
-                );
-            }
-            let (kind, fights, listed) = match self.who(s, target) {
+            let (kind, fights, listed) = match who {
                 Who::Kind {
                     kind,
                     fights,
@@ -11514,12 +11785,13 @@ impl People {
                 // One whose model is still loading keeps their place, so
                 // spawns further off don't take it meanwhile.
                 Who::Waiting => {
-                    *room = room.saturating_sub(1);
+                    walker_room = walker_room.saturating_sub(usize::from(walks));
                     continue;
                 }
                 Who::Nobody => continue,
             };
-            *room = room.saturating_sub(1);
+            walker_room = walker_room.saturating_sub(usize::from(walks));
+            self.asleep.remove(&s.entity);
             // A path spawner's person is made on its path, at a random
             // point along it, not at the spawner's own place (0x822413A0,
             // [`m2_engine::population::Spawner::path_count`]); they walk
@@ -11527,6 +11799,7 @@ impl People {
             let on_path = s.path_count > 0
                 && s.route.len() >= 2
                 && !self.moved.contains_key(&s.entity)
+                && slept.is_none()
                 && !sent;
             let (at, first) = if on_path {
                 let t = self.rng.range(0.0, 1.0);
@@ -11542,7 +11815,8 @@ impl People {
             };
             // A hardpoint or seat spawner's one comes at its owner's
             // hardpoint, facing as it does ([`Self::spawn_place`]).
-            let placed = if sent || on_path || self.moved.contains_key(&s.entity) {
+            let placed = if sent || on_path || slept.is_some() || self.moved.contains_key(&s.entity)
+            {
                 None
             } else {
                 self.spawn_place(s).flatten()
@@ -11590,6 +11864,8 @@ impl People {
                 Some(s.entity),
             );
             npc.layer = s.layer;
+            npc.distance = self.distance_of(s);
+            npc.listed_spawn = listed;
             if let Some(ai) = s.ai {
                 npc.ai = ai;
             }
@@ -11597,6 +11873,24 @@ impl People {
             // speaks for them).
             npc.hp = npc.ai.health;
             npc.most_hp = npc.ai.health;
+            // Awake again: as they went to sleep.
+            if let Some(a) = slept {
+                npc.hp = a.hp;
+                npc.facing = a.facing;
+                npc.post_at = a.post_at;
+                npc.down = a.subdued.then_some(Down::Subdued);
+                self.woken += 1;
+                if self.woken.is_power_of_two() {
+                    eprintln!(
+                        "people: {} woke where they slept (last {:08x}, health {:.0}); {} about, {} asleep",
+                        self.woken,
+                        s.entity,
+                        a.hp,
+                        self.npcs.len(),
+                        self.asleep.len()
+                    );
+                }
+            }
             npc.soldier = fights;
             // An army's soldier (by their template's name, else their
             // spawner's list's first): they fight as their faction does.
@@ -13081,7 +13375,7 @@ pub(crate) mod tests {
         let (stood, seat) = one(&people, 11).unwrap();
         assert!(seat.is_none() && stood.y < 1.0, "{stood}");
         // She goes far off: the spawners stop and ask their ones out.
-        let far = Vec3::new(40.0 + INACTIVE + 50.0, 0.0, 0.0);
+        let far = Vec3::new(40.0 + 400.0, 0.0, 0.0);
         people.update(&mut physics, &spawns, far, None, dt);
         for e in [9, 10] {
             assert!(one(&people, e).is_none_or(|(_, s)| s.is_none()), "{e}");
@@ -14157,6 +14451,8 @@ pub(crate) mod tests {
             cycle: None,
             path_count: 0,
             rules: None,
+            distance: 120.0,
+            owner_distance: 120.0,
         }
     }
 
@@ -16262,7 +16558,7 @@ pub(crate) mod tests {
         let p = people.npcs[0].character.position;
         assert!(p.x > door.x + 1.0, "ran from her: {p}");
         // No spawn keeps them: out of range, they go.
-        let far = her + Vec3::X * (INACTIVE + 50.0);
+        let far = her + Vec3::X * 400.0;
         people.update(&mut physics, &[], far, None, 1.0 / 60.0);
         assert!(people.npcs.is_empty());
     }
@@ -16352,6 +16648,80 @@ pub(crate) mod tests {
         );
         assert!(people.checks.arrived.contains(&1));
         assert!(people.checks.stuck.is_empty(), "{:?}", people.checks);
+    }
+
+    // `HumanTurn`: told to face something he turns to it within 0.05 rad
+    // and keeps facing it once the order is over; `HumanUse`: the end of
+    // his way goes with the vehicle's door, at his own pace.
+    #[test]
+    fn an_order_turns_someone_and_steers_his_way() {
+        let mut physics = ground();
+        let mut people = People::default();
+        people.kinds.push(kind("vz_hum_soldier", false));
+        let spawns = [spawn(1, "VZ Soldier 01", 0.0)];
+        let mut go = |people: &mut People, steps: usize| {
+            for _ in 0..steps {
+                people.update(&mut physics, &spawns, Vec3::ZERO, None, 1.0 / 60.0);
+            }
+        };
+        go(&mut people, 60);
+        let at = people.place_of(1).unwrap();
+        let side = at + Vec3::X * 10.0;
+        assert!(people.off_heading(1, side).unwrap() > 1.0);
+        people.heed(1, side);
+        go(&mut people, 120);
+        assert!(people.off_heading(1, side).unwrap() <= crate::orders::FACED);
+        people.release(1);
+        go(&mut people, 60);
+        assert!(people.off_heading(1, side).unwrap() <= crate::orders::FACED);
+
+        people.walk(1, vec![at + Vec3::Z * 10.0]);
+        let door = at + Vec3::new(6.0, 0.0, 6.0);
+        let pace = people.hurry(1, |_| false);
+        assert!(people.hurry(1, |_| true) > pace, "sprints after a fast one");
+        people.steer(1, door, pace);
+        go(&mut people, 60 * 12);
+        let end = people.place_of(1).unwrap();
+        assert!((end - door).with_y(0.0).length() < 1.5, "{end} for {door}");
+        assert_eq!(people.take_route_ends().len(), 1);
+    }
+
+    // `HumanRun` and `HumanUse` look for a way (0x822BF7A8): sent to a
+    // place behind a wall, he goes round its end, not through it.
+    #[test]
+    fn one_sent_behind_a_wall_goes_round_it() {
+        let mut physics = ground();
+        physics.add_static(
+            StaticKey::Object(9),
+            &CollisionShape::cuboid(Vec3::new(5.0, 2.5, 0.25)),
+            Vec3::new(0.0, 1.5, 6.0),
+            Quat::IDENTITY,
+        );
+        physics.step(1.0 / 60.0);
+        let mut people = People::default();
+        people.kinds.push(kind("vz_hum_soldier", false));
+        let spawns = [spawn(1, "VZ Soldier 01", 0.0)];
+        for _ in 0..60 {
+            people.update(&mut physics, &spawns, Vec3::ZERO, None, 1.0 / 60.0);
+        }
+        let at = people.place_of(1).unwrap();
+        let to = Vec3::new(at.x, 0.0, 12.0);
+        people.walk(1, vec![to]);
+        let mut crossed = None;
+        let mut ended = false;
+        for _ in 0..60 * 20 {
+            people.update(&mut physics, &spawns, Vec3::ZERO, None, 1.0 / 60.0);
+            let p = people.place_of(1).unwrap();
+            if p.z > 6.0 {
+                crossed.get_or_insert(p.x);
+            }
+            ended |= !people.take_route_ends().is_empty();
+        }
+        let x = crossed.expect("he gets past the wall");
+        assert!(x.abs() > 5.0, "through the wall at x {x:.1}");
+        assert!(ended);
+        let end = people.place_of(1).unwrap();
+        assert!((end - to).with_y(0.0).length() < 1.0, "{end}");
     }
 
     // `Ai.RemoveGoal` with `Handle` 0 (OilCon001's executive, PmcCon003's
@@ -16506,29 +16876,52 @@ pub(crate) mod tests {
         assert!(stays > 2.5, "stays: {stays}");
     }
 
-    // Playtest 8: with the island's soldiers at the most about, the
-    // villa's waves never stood. Those the scripts sent come anyway.
+    // No head count (0x82409B38): every soldier within 1.2 x 120 m of her
+    // stands, none beyond.
     #[test]
-    fn those_the_scripts_sent_come_though_the_soldiers_are_at_the_most() {
+    fn every_soldier_within_reach_stands_however_many() {
         let mut physics = ground();
         let mut people = People::default();
         people.kinds.push(kind("vz_hum_soldier", false));
-        let mut spawns: Vec<SpawnPoint> = (0..MAX_SOLDIERS as u32)
-            .map(|i| spawn(100 + i, "VZ Soldier", 5.0 + i as f32))
+        let spawns: Vec<SpawnPoint> = (0..160u32)
+            .map(|i| spawn(100 + i, "VZ Soldier", i as f32 + 0.5))
             .collect();
         people.update(&mut physics, &spawns, Vec3::ZERO, None, 1.0 / 60.0);
-        assert_eq!(people.npcs.len(), MAX_SOLDIERS);
-        spawns.push(spawn(1, "VZ Soldier wave", 60.0));
-        spawns.push(spawn(2, "VZ Soldier other", 61.0));
-        people.walk(1, vec![Vec3::new(0.0, 0.0, 10.0)]);
-        people.update(&mut physics, &spawns, Vec3::ZERO, None, 1.0 / 60.0);
-        let came: Vec<u32> = people
-            .npcs
-            .iter()
-            .filter_map(|n| n.spawn)
-            .filter(|&e| e < 100)
-            .collect();
-        assert_eq!(came, [1]);
+        assert_eq!(people.npcs.len(), 144);
+    }
+
+    // Asleep past 1.2 x 120 + 7 m, and back with the health and at the
+    // place they had (`RuntimeHealth` is no hibernation manager's). A
+    // `Distance` of the scripts' holds them longer.
+    #[test]
+    fn a_soldier_out_of_reach_wakes_where_and_as_hurt_as_they_were() {
+        let mut physics = ground();
+        let mut people = People::default();
+        people.kinds.push(kind("vz_hum_soldier", false));
+        let spawns = [spawn(7, "VZ Soldier", 10.0)];
+        let dt = 1.0 / 60.0;
+        people.update(&mut physics, &spawns, Vec3::ZERO, None, dt);
+        people.npcs[0].hp = 40.0;
+        people.npcs[0].character.position = Vec3::new(20.0, 0.0, 5.0);
+        let went = people.npcs[0].character.position;
+        people.update(&mut physics, &spawns, Vec3::X * 170.0, None, dt);
+        assert_eq!(people.npcs.len(), 1, "150 m: in the margin");
+        people.update(&mut physics, &spawns, Vec3::X * 175.0, None, dt);
+        assert!(people.npcs.is_empty(), "155 m");
+        people.update(&mut physics, &spawns, Vec3::X * 166.0, None, dt);
+        assert!(people.npcs.is_empty(), "146 m: not yet awake");
+        people.update(&mut physics, &spawns, Vec3::X * 160.0, None, dt);
+        assert_eq!(people.npcs.len(), 1);
+        let n = &people.npcs[0];
+        assert_eq!(n.hp, 40.0);
+        assert_eq!(people.woken, 1);
+        let off = (n.character.position - went).with_y(0.0).length();
+        assert!(off < 0.5, "{off}");
+        people.set_distances.insert(7, 300.0);
+        people.npcs.clear();
+        people.active.clear();
+        people.update(&mut physics, &spawns, Vec3::X * 360.0, None, dt);
+        assert_eq!(people.npcs.len(), 1, "the scripts' 300 m");
     }
 
     // A paratrooper (gravity x 0.2) made 20 m up falls from there, slower
@@ -16715,6 +17108,8 @@ pub(crate) mod tests {
             cycle: None,
             path_count: 0,
             rules: None,
+            distance: 120.0,
+            owner_distance: 120.0,
         };
         people.scripted_spawn(made(5), None);
         people.scripted_spawn(made(6), None);
@@ -16783,6 +17178,8 @@ pub(crate) mod tests {
                 cycle: None,
                 path_count: 0,
                 rules: None,
+                distance: 120.0,
+                owner_distance: 120.0,
             },
             Some(0.2),
         );

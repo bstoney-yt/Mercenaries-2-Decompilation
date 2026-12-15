@@ -1075,7 +1075,14 @@ impl Game {
             let scoped = self.combat.scope().is_some();
             let zoom = i32::from(input.take_pressed(Action::ZoomIn))
                 - i32::from(input.take_pressed(Action::ZoomOut));
-            let switch = input.take_pressed(Action::SwitchWeapon);
+            let mut switch = input.take_pressed(Action::SwitchWeapon);
+            // With the PDA open the bumpers (throw and switch) are its own:
+            // the console cheats' codes are typed with them.
+            if self.support.pda {
+                switch = false;
+                intent.trigger.throw = false;
+                intent.trigger.throw_held = false;
+            }
             if self.binoculars(toggle && !scoped, zoom, switch, &mut intent, dt) {
                 self.step(intent, dt);
                 return;
@@ -2028,6 +2035,7 @@ impl Game {
                 if let Some((id, _)) = id
                     && gunner
                 {
+                    physics.set_driver(id, None);
                     physics.drive(id, driverless_controls());
                     physics.strafe(id, 0.0);
                     physics.fly(id, 0.0);
@@ -2514,7 +2522,7 @@ impl Game {
                 let Some(id) = v.id else { continue };
                 // A gunship flies by its pilot ([`crate::gunships`]): not
                 // held, parked or still.
-                if v.spot.is_some_and(|(e, _, _)| self.gunships.owns(e)) {
+                if (v.guid.or(v.spot.map(|s| s.0))).is_some_and(|e| self.gunships.owns(e)) {
                     if let Some(spin) = world.physics.rotor_speed(id) {
                         v.rolled = m2_engine::vehicle::rotor_angle(v.rolled, spin, dt);
                     }
@@ -2569,13 +2577,14 @@ impl Game {
                 // it rolls on, slowed by its tyres, and a helicopter's lift
                 // is let go.
                 if driven != Some(i) {
+                    world.physics.set_driver(id, None);
                     world.physics.drive(id, driverless_controls());
                     world.physics.fly(id, 0.0);
                 }
             }
             // The armies' patrols with a foe leave their paths for it.
             split("vehicles: each one's hold and detail");
-            let foes: Vec<_> = self
+            let mut foes: Vec<_> = self
                 .combat
                 .crew_foes(driven.is_some())
                 .into_iter()
@@ -2586,6 +2595,20 @@ impl Game {
                         .is_some_and(|v| self.traffic.patrols(v))
                 })
                 .collect();
+            // And those whose driver the scripts ordered at something
+            // ([`crate::orders`]), before a foe if the order outranks it.
+            for (i, v) in self.scene.vehicles.iter().enumerate() {
+                let of = v.guid.or(v.spot.map(|s| s.0));
+                let told = of.and_then(|g| self.combat.ordered.get(&g));
+                let Some(t) = told.and_then(|o| o.iter().find(|t| t.driver)) else {
+                    continue;
+                };
+                if driven == Some(i) || (foes.iter().any(|f| f.0 == i) && !t.outranks_a_foe()) {
+                    continue;
+                }
+                foes.retain(|f| f.0 != i);
+                foes.push((i, t.at, false));
+            }
             let template_db = &world.index.template_db;
             if let Some(install) = &self.scene.install
                 && self.path_hints.load(install, template_db)
@@ -2656,6 +2679,11 @@ impl Game {
                     Some(id) => world.physics.vehicle_velocity(id),
                     None => p.character.velocity,
                 };
+                // One she took is hers to fly.
+                let taken = p.driving.and_then(|i| self.scene.vehicles.get(i));
+                if let Some(g) = taken.and_then(|v| v.guid.or(v.spot.map(|s| s.0))) {
+                    self.gunships.leave(g);
+                }
                 let mut seed = self.gunships.random();
                 let dropped = self.gunships.fly(
                     &mut world.physics,
@@ -2723,7 +2751,7 @@ impl Game {
             }
             split("vehicles: pursuits and gunships");
             self.paths
-                .drive(&mut world.physics, &self.scene.vehicles, driven, dt);
+                .drive(&mut world.physics, &self.scene.vehicles, driven, &hints, dt);
             let walking = self
                 .scene
                 .player
@@ -5952,6 +5980,7 @@ impl Game {
             .filter_map(|(id, _, _)| Some((id, self.winches.length(id)?)))
             .collect();
         self.scene.flights.winch_lengths = lengths;
+        self.pickups_hook_on();
         let bodies: Vec<m2_engine::VehicleId> = self
             .scene
             .flights
@@ -6020,6 +6049,41 @@ impl Game {
             self.scene.flights.set_cable_places(&world.physics);
         }
     }
+
+    /// The helicopters sent to pick something up (the scripts' `Pickup`
+    /// goal): where each one's hook hangs is told to its pilot, and what
+    /// it came for is hooked once its magnet would take it (0x82197710).
+    /// Standing, it was fixed in the world; hooked, it is a loose body.
+    fn pickups_hook_on(&mut self) {
+        let Some(world) = self.scene.world.as_mut() else {
+            return;
+        };
+        let flights = &mut self.scene.flights;
+        flights.hooks = (flights.winch_bodies().into_iter())
+            .filter_map(|(id, _, _)| Some((id, self.winches.hook(&world.physics, id)?)))
+            .collect();
+        for r in flights.reaching() {
+            let top = r.place.transform_point3(r.hook);
+            if !self.winches.magnet_takes(&world.physics, r.body, top) {
+                continue;
+            }
+            let id = world.physics.add_prop_body(&r.piece, r.place, false);
+            if self
+                .winches
+                .attach_body(&mut world.physics, r.body, id, r.hook)
+            {
+                self.scene.props.hide(&mut world.physics, [r.guid]);
+                flights.took(r.body, r.guid, id);
+                eprintln!(
+                    "pickup: the magnet takes {:#x} at {top:.1}, {:.0} kg",
+                    r.guid, r.piece.mass
+                );
+            } else {
+                world.physics.remove_debris(id);
+            }
+        }
+    }
+
     pub fn winch_cargo(&mut self) -> Vec<crate::winches::Cargo> {
         let (Some(source), Some(world)) = (self.scene.source.as_mut(), self.scene.world.as_ref())
         else {
@@ -10881,11 +10945,9 @@ fn query_people(
             let v = vehicles.get(r.vehicle).filter(|_| r.prop.is_none())?;
             let seats = v.spec.seating.as_ref()?;
             let seat = &seats.seats[seats.seat(r.seat)?];
-            // The seated phantom's capsule (from a Xenia runtime
-            // read), in their seat clip's frame.
             seat.flags
                 .rider_vulnerable
-                .then(|| m2_engine::gunner_aim::PersonBody::seated(r.frame))
+                .then(|| m2_engine::gunner_aim::PersonBody::seated(r.frame, r.body))
         }))
         .collect()
 }

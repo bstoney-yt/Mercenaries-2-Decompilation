@@ -101,6 +101,7 @@ mod movie;
 mod moving;
 mod multiply;
 mod npc;
+mod orders;
 mod pad;
 mod padtable;
 mod paradrop_check;
@@ -468,6 +469,9 @@ struct Options {
     /// `--cheat-check`: with `--mission`, every cheat of the menu tried
     /// once she is ashore ([`cheats::Check`]), for testing.
     cheat_check: bool,
+    /// `--console-cheat-check`: the same for the console cheat codes
+    /// ([`cheats::ConsoleCheck`]).
+    console_cheat_check: bool,
     /// `--bombs`: with `--mission --autoplay`, whenever she drives a
     /// vehicle with a bomb bay, she drops a bomb every two seconds, for
     /// testing.
@@ -1265,6 +1269,7 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
             }
             "--support" => o.support.push(value()?),
             "--cheat-check" => o.cheat_check = true,
+            "--console-cheat-check" => o.console_cheat_check = true,
             "--bombs" => o.bombs = true,
             "--cheat-menu" => {
                 let v = value()?;
@@ -6347,6 +6352,9 @@ fn mission_for_screenshot(
     let mut parked_sleep = options.parked_car_sleeps_check.then(ParkedSleep::default);
     let mut shop_check = options.shop_check.clone().map(shopcheck::ShopCheck::new);
     let mut cheat_check = options.cheat_check.then(cheats::Check::default);
+    let mut console_check = options
+        .console_cheat_check
+        .then(cheats::ConsoleCheck::default);
     let mut context = ContextCheck::default();
     let (mut dialog_up, mut dialog_pressed) = (0.0f32, 0usize);
     let (mut store_up, mut store_pressed) = (0.0f32, 0usize);
@@ -6658,14 +6666,21 @@ fn mission_for_screenshot(
             }
         }
         // With --cheat-check, every cheat is tried once she is ashore.
-        if let Some(cc) = &mut cheat_check {
+        if cheat_check.is_some() || console_check.is_some() {
             let ashore = !link
                 .view()
                 .objectives
                 .iter()
                 .any(|o| o.contains("Land on the beach"))
                 && game.scene.player.as_ref().is_some_and(|p| p.landed);
-            if cc.step(game, &mut link, ashore, tick) {
+            if let Some(cc) = &mut cheat_check
+                && cc.step(game, &mut link, ashore, tick)
+            {
+                break;
+            }
+            if let Some(cc) = &mut console_check
+                && cc.step(game, &mut link, ashore, tick)
+            {
                 break;
             }
         }
@@ -14891,6 +14906,10 @@ struct Running {
     grapple: bool,
     /// The cheat menu's god mode and infinite ammo ([`cheats::keep_up`]).
     cheats: cheats::Toggles,
+    /// The console cheat codes as they are typed on the PDA, and the
+    /// presses the keys made for them since the last tick.
+    console_cheats: m2_game::console_cheats::Entry,
+    console_keys: Vec<m2_game::console_cheats::Button>,
     /// The letters typed in play, for the cheat menu's code ([`cheats::CODE`]).
     cheat_code: cheats::CodeWatch,
     /// The code was typed: the cheat menu comes up on the next frame.
@@ -15146,6 +15165,8 @@ impl App {
             dev: self.dev,
             grapple: self.grapple,
             cheats: cheats::Toggles::default(),
+            console_cheats: m2_game::console_cheats::Entry::default(),
+            console_keys: Vec::new(),
             cheat_code: cheats::CodeWatch::default(),
             cheat_typed: false,
             relaunch: None,
@@ -16290,6 +16311,30 @@ impl Running {
         }
     }
 
+    /// The console cheat codes typed on the PDA since the last tick, by
+    /// the keys or the pad ([`m2_game::console_cheats`]).
+    fn console_codes(&mut self) {
+        let mut typed = std::mem::take(&mut self.console_keys);
+        typed.append(&mut self.pad.pda_codes);
+        let closed = !self.game.support.pda;
+        if !closed {
+            self.console_cheats.pda(true);
+        }
+        let found: Vec<_> = typed
+            .into_iter()
+            .filter_map(|b| self.console_cheats.press(b))
+            .collect();
+        let enabled = closed && self.console_cheats.pda(false);
+        if let Some(m) = &mut self.mission {
+            if enabled {
+                m.console_cheats_enabled();
+            }
+            for cheat in found {
+                cheats::console(m, &mut self.cheats, cheat);
+            }
+        }
+    }
+
     /// Puts the cheat menu up ([`cheats`]), in the pause menu's place, its
     /// lists read from the game's data and the scripts' catalogue.
     fn show_cheats(&mut self) {
@@ -16590,6 +16635,7 @@ impl Running {
                 TICK.as_secs_f32(),
             );
         });
+        self.console_codes();
         cheats::keep_up(&mut self.game, self.cheats);
         if let Some(c) = &mut self.coop {
             c.tick(&mut self.game, &mut self.backend, TICK.as_secs_f32());
@@ -17000,6 +17046,15 @@ impl ApplicationHandler for App {
                     {
                         eprintln!("cheats: code typed");
                         state.cheat_typed = true;
+                    }
+                    if event.state == ElementState::Pressed
+                        && !event.repeat
+                        && state.game.support.pda
+                        && !state.hud.menu
+                    {
+                        state
+                            .console_keys
+                            .extend(cheats::console_key(&self.config.keys, code));
                     }
                     state.input.key(
                         &self.config.keys,
@@ -18581,7 +18636,11 @@ mod gravity_check_tests {
 /// awake after the rest, the physics step's median and worst
 /// milliseconds, and how far the prop moved and how fast the car went
 /// on. `prop-bodies-check: PASS` when there are some, none is awake at
-/// rest and the car moved the prop, else `FAIL`. The world is drawn as
+/// rest and the car moved the prop, else `FAIL`. A fake physics prop is
+/// taken before a real one, and `prop-bodies-check: knocked away: PASS`
+/// is logged when it left at a quarter of the car's top speed or more and
+/// the car was not flung on by it (a fake
+/// one was once driven through and left standing). The world is drawn as
 /// it goes (props stream in only so), and if she is at no wheel (the
 /// check runs before `--drive` seats her) she takes the nearest land
 /// vehicle standing, logged.
@@ -19352,9 +19411,13 @@ fn prop_bodies_check(
         }
     };
     near.sort_by(|a, b| {
-        placed(a.0, a.2)
-            .distance(here)
-            .total_cmp(&placed(b.0, b.2).distance(here))
+        (!physics.debris_fake(a.1))
+            .cmp(&!physics.debris_fake(b.1))
+            .then(
+                placed(a.0, a.2)
+                    .distance(here)
+                    .total_cmp(&placed(b.0, b.2).distance(here)),
+            )
             .then(a.0.cmp(&b.0))
     });
     let ground = |x: f32, z: f32, from: f32| {
@@ -19362,22 +19425,23 @@ fn prop_bodies_check(
             .cast_ray(Vec3::new(x, from + 20.0, z), Vec3::NEG_Y, 60.0)
             .map(|(d, _)| from + 20.0 - d)
     };
-    let run = near.iter().take(60).find_map(|&(e, id, at)| {
+    let run = near.iter().take(200).find_map(|&(e, id, at)| {
         (0..8).find_map(|k| {
             let a = k as f32 * std::f32::consts::FRAC_PI_4;
             let way = Vec3::new(a.sin(), 0.0, a.cos());
             let start = at - way * 12.0;
             let floor = ground(start.x, start.z, at.y)?;
-            // Level enough, and nothing in the way at bonnet height until
-            // the prop itself.
+            // Level enough, and at bonnet height nothing in the way until
+            // the prop itself, which stands that tall: the car's hull, 0.68 m
+            // up, passed over a 0.44 m box (the ff7b676e run).
             if (floor - at.y).abs() > 1.5 {
                 return None;
             }
             let from = Vec3::new(start.x, floor + 0.8, start.z);
             let to = Vec3::new(at.x, floor + 0.8, at.z);
-            let gap = physics
+            let met = physics
                 .cast_ray(from, (to - from).normalize_or(way), 14.0)
-                .map_or(f32::MAX, |(d, _)| d);
+                .is_some_and(|(d, _)| (10.5..=12.5).contains(&d));
             // And the lane itself free of any placed object or building,
             // from where the car stands to 2 m short of the prop: a ray
             // from inside a wall doesn't see it (q740d: the car was put
@@ -19390,18 +19454,23 @@ fn prop_bodies_check(
                     |key| !matches!(key, m2_engine::StaticKey::Cell(_)),
                 )
             });
-            (gap >= 10.5 && lane).then_some((e, id, at, way, Vec3::new(start.x, floor, start.z)))
+            (met && lane).then_some((e, id, at, way, Vec3::new(start.x, floor, start.z)))
         })
     });
     let Some((e, id, at, way, start)) = run else {
         eprintln!(
             "prop-bodies-check: FAIL no body here has 12 m of open ground before it ({} looked at)",
-            near.len().min(60)
+            near.len().min(200)
         );
         return Ok(());
     };
     let prop_entity = stable(e);
-    eprintln!("prop-bodies-check: the car is put at {start:.1}, 12 m short of {e:#x} at {at:.1}");
+    let fake = physics.debris_fake(id);
+    eprintln!(
+        "prop-bodies-check: the car is put at {start:.1}, 12 m short of {e:#x} (fake {fake}) at {at:.1}"
+    );
+    let (mut prop_top, mut car_top) = (0.0f32, 0.0f32);
+    let mut closest = f32::MAX;
     let yaw = way.x.atan2(way.z);
     if let Some(world) = game.scene.world.as_mut() {
         let v = &mut game.scene.vehicles[i];
@@ -19463,10 +19532,36 @@ fn prop_bodies_check(
         }
         game.step(intent, tick);
         render(backend, game, fov, aspect, None)?;
+        if let Some(w) = game.scene.world.as_ref() {
+            let gone = w
+                .physics
+                .debris_velocity(id)
+                .map_or(0.0, |(v, _)| v.dot(way));
+            prop_top = prop_top.max(gone);
+            car_top = car_top.max(w.physics.vehicle_speed(car));
+            if let (Some(a), Some(b)) =
+                (w.physics.debris_place(id), w.physics.vehicle_transform(car))
+            {
+                closest = closest.min((a.w_axis - b.w_axis).truncate().length());
+            }
+        }
     }
     let Some(world) = game.scene.world.as_ref() else {
         return Ok(());
     };
+    eprintln!(
+        "prop-bodies-check: knocked away: {} (fake {fake}; the prop's top speed {prop_top:.1} m/s, the car's {car_top:.1}; \
+         {closest:.1} m between them at the closest)",
+        // A quarter: one struck off its middle spins as well (a 0.93 m box
+        // met by the hull's lower edge, headless: 0.6 of the car's speed);
+        // what a car went through without a push had 0.3 m/s. And the car
+        // takes no speed from it.
+        if prop_top >= 0.25 * car_top && (3.0..20.0).contains(&car_top) {
+            "PASS"
+        } else {
+            "FAIL"
+        }
+    );
     let moved = world
         .physics
         .debris_place(id)

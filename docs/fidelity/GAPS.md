@@ -1090,7 +1090,7 @@ reported there.
    - The disposer's blast pool is ported (#744), without the pools' other per-update rules and without the queue for objects still in view.
    - The crash rules read the real contact (`Physics::vehicle_prop_hits` -> `Destruction::crash_body`, #753).
    - Knocked pieces and body props meet each other (2026-12-09), except one object's own pieces: the world filter (0x824CD1A0) refuses a pair sharing a non-zero system group, each physics object takes fresh groups as it is set up (0x8216C428) and its bodies the one their record's word 6 bits 5..8 pick (0 on all but 11 bodies), and every object's sub-system id is 0 (vtable +0x104). Loose props' layer 18 meets itself and the prop layers 12, 13, 15, 16 (`physics.rs` `same_system`).
-   - The mass changer (2026-12-09): a fake physics prop's bodies give way to real moving bodies (`Physics::set_debris_fake`, Rapier dominance). The 360 has the real body feel `min(m_prop, 0.02 x m_real)` (every fake template keeps the 0.02 default), so dominance is off by at most a fiftieth of the real body's push. Inferred: a real body at rest is dominant too; goods riding a load bed are not marked.
+   - The mass changer (2026-12-15): a real moving body feels a fake physics prop as `min(m_prop, 0.02 x m_real)` (`Physics::set_debris_fake`; every fake template keeps the 0.02 default), and that stands over the car's own factor of 2 (0x8219B1F8 adds its changer only where the contact has none). `Physics::lighten_fakes` gives the prop that mass for the steps it may meet one, which leaves both at the speeds the 360's scaled contact would. Invented: the prop weighs that in all its contacts of the step (the lightest real body near it counts), from 0.05 m away besides the step's motion, and not while both are slower than 0.25 m/s. Rapier's dominance, used from 2026-12-09, let moving bodies through the prop. Goods riding a load bed are not marked.
    - The crash rules take the island's placed objects' bodies too (`game.rs`: a met body of `World::as_bodies` is `StaticKey::Object`; refreshed 2026-12-09).
    - A body prop that breaks gives up its bodies for its wreck where it lies, and goods that came in as bodies give them up to ride a load bed.
    - People push moving bodies (2026-12-09): a person's proxy (built by 0x82176F38) takes its `_HumanPhysics` `Mass` and `CharacterStrength` (default 2500) as its character mass and strength; here each moving body a person walks into is pushed to close the walk's speed at its mass, up to the strength for the step (`Physics::move_character` -> `push_met`). Hand-decoded VMX128: the contact callback 0x82176830 only reports the meeting (0x82178AD8, an impact event over 1 of 0.5 m v^2 with the point's velocity ω×r + v) and switches a fake prop whose `FakeToHumanMassRatio` is exactly 0 to its own way; no template has 0 (248 fake ones 4, one 7), so that ratio plays no part. Inferred: the proxy's own push rule (Havok library code, not decoded); a person's proxy meeting a loose prop posts the collision event (`Physics::take_person_bumps`, 0x82178AD8 through `run_over::Touch`: 0.5 sqrt(m) c^2 over 1; on a new contact, 0x82176830, and each push over 1e-4, 0x82176520; both sides' factor vfunc +0xBC is the shared 0x822FB8F0, 1.0) on the vehicles' queue (0x821639B8): every one is heard by the sound table's cue for the two `SoundKey`s (0x8235E3A8, three a frame), and the crash step (0x8228B5F0) hurts only when the prop moves at 1 m/s or more and closes at 6 m/s or more: the prop by its row's cell for the people's `DamageKey` (not a fake prop, property 0x2009 via 0x82155620), the person by `run_over::person_damage` (`game::person_bumps`); a still prop walked into is never hurt; a person's weight (the proxy's character mass, `_HumanPhysics` `Mass`, 100 on every template) presses on a moving body she stands on (`Physics::stand_on`; inferred: what Havok's proxy solver does with that mass, its weight under gravity at her feet); each person takes their template's `CharacterStrength` (1000 on 254 templates, 500 on 42; the registered 2500 only where none is read).
@@ -1580,20 +1580,35 @@ binocular zoom, lens and look (#724); the ragdoll motor gains of #737 (#738);
 healing (#1064), the vehicle disguise (#1063), the eight sea waves (#1062)
 and the `STILL` standing test, all on `main`.
 
+**Replaced on 2026-12-15** (round 12, removed from this list):
+The 48 soldiers at most (`MAX_SOLDIERS`) and the 450 m / 500 m at which
+people came and went. The 360 keeps no head count: `Template_Spawn`
+(0x82409B38) makes nothing only where a template asks it and the place is
+asleep (`HibGrid_InsertObject`'s answer, 0x83134220). People wake within
+1.2 x their own `HibernationControl` `Distance` and sleep 7 m past it
+(0x8285B030); from samples it is 120 m for 295 of the 297 human templates
+(144 m) and 200 m for the two paratroopers, or what the scripts set. They
+keep their place and health asleep (0x82259B78, 0x82405920), and wake as
+whom they were made. Spawners start and stop by their owner's own
+`Distance` (`Spawners_FrameStep` 0x82243BB0). Inferred: one subdued wakes
+subdued; a seated one starts afresh.
+`SUBDUE_SECONDS` 1 s: the subdue lasts her `SubdueAttacker` clip (2.34 s);
+with no clip to play it is over at once (inferred).
+Her floor of 1 health when a vehicle sinks under her with the scripts'
+clamp off: no floor, as any hit (0x822889F8). The scripts keep it on.
+The civilian casualty's attacker, nil for anyone but her: the game's own
+script does the same nothing for a soldier's guid as for nil, and charges
+only a player's character.
+
 **Helicopter delivery on the ground (#1363, 2026-12-13)**:
 - A pilot whose sweep box starts in the ground climbs at full lift (`heli_pilot.rs` `fly_round_to`), and its sweep casts the terrain cells it starts in again from just clear of them (`physics.rs` `pilot_sweep`, at most `PILOT_SWEEP_RISE` 40 m up). What the 360's cast does with a start inside the ground (0x822D3CB0 → 0x82166660 → 0x82166E90, no start collector) is VMX code Ghidra cannot follow.
 - For AI-flown helicopters only (the player's keep ordinary contact), a winch cable's links meet the ground one way (pushed up, never down: contacts whose normal's upward share is 0.0 or less are dropped), and the ground never pushes the helicopter's body down (dropped at -0.1 or less) (`physics.rs` `HavokFriction`). The 360 puts links on layer 27 (0x821962B8), whose filter row (0x22376BDB, 0x82164A58) meets layer 13; which layer the terrain cells take, and the helicopter's own collision shape, are not traced.
 - (The load stick scale, `carry_scale`, in the same PR is from the 360 code: 0x822BCDC8 +0xC4.)
+- **Not ported, a careful drop's steadiness (2026-12-15):** the 360 brings its winch over the point, not the load, and lets go only while the load hangs steady: under 4 m/s against the helicopter and within 2 m of the winch across (0x822AFA18, 0x822BCDC8's flag 0x04; `heli_pilot.rs` `Slung`). The port brings the load over the point and lets go whatever its swing. Tried headless with the UH1 and a Listening Post (2.3 m tall, 5 m of cable) at OilCon002's post B: by the 360's rule the post touches the ground first, drags behind the winch and was never let go in 7 to 10 runs of 12; by the port's, 12 of 12 let go and rest 1.0 to 1.3 m off. Why the 360's doesn't stick (its load's contact with the ground or its chain's solver) is open.
 
 **From the deep reads (rounds 56 to 77)**, ranked in the port queue above:
-- Passers-by at fixed points, coming in at the far ring's outer edge; `MAX_SOLDIERS` 48 (`npc.rs`, queue 35). The 360's spawners keep no head count (0x82240918, 0x82240FC8, 0x822413A0, 0x822418A8; `Spawner_SpawnOne` 0x82243CA0 fails only on an empty list, a blocked spawn box or `Template_Spawn` finding no room): the 48 stands in for that pool, whose size is not found.
-- `SUBDUE_SECONDS` 1 s when her rig has no `SubdueAttacker` clip (`npc.rs`, queue 38).
-
-**Ragdolls and falls**
-- Civilian casualty meter: the attacker passed to `ResolveCivCasualty` is
-  her or nil (the 360 passes whoever hurt them; the script only asks
-  whether it is a player). +0xFF4 (the vehicle ridden), the two nil
-  arguments and the knockdown's stream are now from the 360 code.
+- Passers-by at fixed points, coming in at the far ring's outer edge
+  (`npc.rs`, queue 35).
 
 **Cameras**
 - Mouse look on the ragdoll, binocular and scope cameras: a π rad/s turn
@@ -1638,13 +1653,35 @@ and the `STILL` standing test, all on `main`.
   goes to the one thing its line struck, world object, person or vehicle,
   by its row's `Rocket` cell, as the 360's projectile hit 0x82296940 does,
   2026-12-09.)
+- `Ai.Goal` orders (`orders.rs`, `goal_queue.rs`, 2026-12-15). Not ported:
+  the clips of getting into and out of a seat for an order; the search for a
+  way between a `PathMove`'s points, and for a boat's `MoveTo` (straight);
+  `Attack` by a helicopter at anything but her, and a helicopter's
+  `PathMove` (it fails at once, so JetCon001's attack helicopter goes for
+  her without flying its path first); the talking clips of `Speak`; an AI's own goals weighed against the scripts'
+  front one by priority (0x822B1780: the 360 keeps the scripted one waiting
+  while a weightier one of its own runs); the anchors the data gives an AI,
+  which refuse a goal to move as the scripts' own do. A goal nothing here
+  carries out fails at once, so those behind it get their turn. A landed
+  delivery's pilot told to `MoveTo` once out of the helicopter stays, and
+  that goal never ends. A refused goal's callback runs on the next tick (at
+  once in the 360). `Ai.Deploy` takes no time, so the `Idle` the 360 gives
+  the driver meanwhile is never queued. A
+  delivery's helicopter counts as taken off at once and goes up with the
+  `MoveTo` that follows. Invented: an order for someone not in play or a
+  vehicle not loaded waits for them; a crew fires at what it is ordered at,
+  1 m over its place, without looking for a clear line; a helicopter whose
+  `Attack` order is over holds where it is. Inferred: a goal's `Attack` is
+  over when its target is dead; `Exit` fails on foot, `Stop` for a
+  passenger, `Face` and `Speak` in a seat; an AI dead or gone has no goals,
+  and no callback of theirs runs.
 - Soldiers' fight loop (being replaced by the combat mover port, see
   [combat-mover.md](combat-mover.md)).
 - #758.
 
 **World, UI and tooling**
 - 300 m far-teleport arrival screen.
-- #760 floor 1; #762 3-tick settle; #775 pipeline warm-up; #777/#779 intro
+- #762 3-tick settle; #775 pipeline warm-up; #777/#779 intro
   fade and first-frame wait; #816 30% bound.
 - Tone map: the local luminance `Lw` the compression divides by (the
   360 samples it from a texture's alpha not yet identified; we take the
@@ -1652,6 +1689,14 @@ and the `STILL` standing test, all on `main`.
   contrast by a term not fully traced; we blend toward the blurred image
   before). Metering, adaptation and the rest of the tone map are the
   360's (decoded from a capture of its shaders, 2026-12-12).
+- Console cheat codes (`m2_game::console_cheats`): the 360's disc program
+  and scripts and the PC's scripts have none (a later title update added
+  them, which we don't have). The sequences and what each gives are a
+  players' guide's. Ours: the typing's reset, the messages' words, that a
+  second typing turns invincibility or infinite ammo off, stocking up to
+  `nMaxStock` (as the developers' menu's "The Works!" does), keeping
+  rounds full for infinite ammo, the costume cheat also opening the
+  online code's outfit, and the mark in the save that stops achievements.
 - Launcher stats file and faction names; achievement descriptions; the
   release and update scheme.
 - Autoplay (test bot only): an outpost's delivery smoke goes to open
