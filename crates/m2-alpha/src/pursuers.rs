@@ -128,6 +128,38 @@ struct Ground<'a> {
     body_hits: usize,
 }
 
+/// A way for `car`, of `size`, from `from` to `goal`, if its search finds
+/// one.
+pub fn way_for(
+    physics: &Physics,
+    car: m2_engine::physics::VehicleId,
+    hints: Hints<'_>,
+    size: path_search::Size,
+    from: Vec3,
+    goal: Vec3,
+) -> Option<path_search::Way> {
+    let mut world = Ground {
+        physics,
+        car,
+        hints,
+        sweeps: 0,
+        ground_hits: 0,
+        body_hits: 0,
+    };
+    let way = path_search::find(&mut world, size, from, goal);
+    eprintln!(
+        "pursuers: way to {:.0} from {:.0}: {} ({} sweeps, {} met the ground, {} a body)",
+        goal,
+        from,
+        way.as_ref()
+            .map_or("none".to_owned(), |w| format!("{} points", w.points.len())),
+        world.sweeps,
+        world.ground_hits,
+        world.body_hits
+    );
+    way
+}
+
 impl PathWorld for Ground<'_> {
     fn sweep(&mut self, from: Vec3, to: Vec3, half: Vec3) -> Option<path_search::Obstacle> {
         self.sweeps += 1;
@@ -271,25 +303,7 @@ impl AttackWorld for Look<'_> {
             .as_ref()
             .is_none_or(|(g, _)| g.distance(goal) > 0.01)
         {
-            let mut world = Ground {
-                physics: self.physics,
-                car: self.car,
-                hints: self.hints,
-                sweeps: 0,
-                ground_hits: 0,
-                body_hits: 0,
-            };
-            let way = path_search::find(&mut world, self.size, from, goal);
-            eprintln!(
-                "pursuers: way to {:.0} from {:.0}: {} ({} sweeps, {} met the ground, {} a body)",
-                goal,
-                from,
-                way.as_ref()
-                    .map_or("none".to_owned(), |w| format!("{} points", w.points.len())),
-                world.sweeps,
-                world.ground_hits,
-                world.body_hits
-            );
+            let way = way_for(self.physics, self.car, self.hints, self.size, from, goal);
             *self.route = Some((goal, way));
             self.follower.reset();
         }

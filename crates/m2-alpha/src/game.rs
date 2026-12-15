@@ -89,21 +89,10 @@ const TOPPLE: f32 = 0.3;
 /// (metres).
 const BOMB_DROP: f32 = 600.0;
 
-/// A move by the scripts longer than this, metres, is a load with the
-/// loading screen up (inferred: the footage shows it on the move to PMC
-/// HQ at 19:54; the length that makes one is not known).
-pub const FAR_TELEPORT: f32 = 300.0;
-/// Seconds an arrival's load lasts at least, and at most (invented; the
-/// footage's screen there is up about 4 s with its wipes).
-pub const ARRIVAL_MIN: f32 = 1.0;
-pub const ARRIVAL_CAP: f32 = 20.0;
-
-/// Whether an arrival's load `t` seconds in is over: its place `in_place`
-/// (nothing near still loading) after [`ARRIVAL_MIN`], or at
-/// [`ARRIVAL_CAP`] whatever.
-fn arrived(t: f32, in_place: bool) -> bool {
-    t >= ARRIVAL_CAP || (t >= ARRIVAL_MIN && in_place)
-}
+/// Seconds the scripts' loading screen is up before the log says so, for
+/// the game checks: past their streaming wait's own 30 s limit
+/// (0x82B7CBA4) with its fades. Only a log line; the screen stays theirs.
+const SCREEN_STUCK: f32 = 40.0;
 
 /// How many passers-by may be out: the density zone's people count, and
 /// none new while a pursuit is on (`pursuit`). From the 360 code:
@@ -217,11 +206,13 @@ pub struct Game {
     /// from; `None` places them from every static layer (`--mission`,
     /// where the scripts' own layers rule).
     pub startup: Option<Startup>,
-    /// Seconds since the scripts moved her far ([`teleported`]), while
-    /// the place she came to still loads: the loading screen is up.
-    ///
-    /// [`teleported`]: Self::teleported
+    /// Seconds since the scripts put the loading screen up
+    /// (`Net.SetLoadingScreen(true)`); `None` once they take it down
+    /// (`MrxState._GlobalExit`, after the streaming wait).
     pub arrival: Option<f32>,
+    /// The world stands still while the scripts wait for the streaming
+    /// ([`m2_game::mission::Mission::world_stopped`]).
+    pub stopped: bool,
     /// How many times the scripts (or the start) have put her somewhere,
     /// for the new game's cover ([`crate::cover`]).
     pub placements: u32,
@@ -715,6 +706,7 @@ impl Game {
             refused: std::collections::HashSet::new(),
             placed: crate::placed::Placed::default(),
             input_locked: false,
+            stopped: false,
             dialog_up: false,
             cinematic: false,
             aim_off: false,
@@ -1258,14 +1250,15 @@ impl Game {
         true
     }
 
-    /// The scripts moved her from `from` to `to`: past [`FAR_TELEPORT`]
-    /// that is a load (the second contract's end takes her to PMC HQ), and
-    /// the loading screen stays up while the place loads.
-    pub fn teleported(&mut self, from: Vec3, to: Vec3) {
+    /// The scripts moved her. From the 360 code, a move is only a move:
+    /// `Object.SetPosition` (0x8232F2D8 -> 0x8232F1D8) sets the object's
+    /// transform and its body's, with no test of how far it went and no
+    /// change of game state. The loading screen over a move is the
+    /// scripts' own `Net.SetLoadingScreen(true)` (0x8232DB28), which the
+    /// teleport helper and the HQ and briefing modules call before one
+    /// (`Command::LoadingScreen`).
+    pub fn teleported(&mut self) {
         self.placements = self.placements.wrapping_add(1);
-        if from.distance(to) > FAR_TELEPORT {
-            self.arrival = Some(0.0);
-        }
     }
 
     /// Whether anything near her is still loading: the island-wide tiles,
@@ -1288,21 +1281,26 @@ impl Game {
             .is_some_and(|p| p.landed || p.driving.is_some())
     }
 
-    /// The arrival's load, `dt` seconds on: over once her surroundings are
-    /// in (after [`ARRIVAL_MIN`]), or after [`ARRIVAL_CAP`] whatever.
-    fn arrive(&mut self, dt: f32) {
-        let Some(t) = &mut self.arrival else { return };
-        *t += dt;
+    /// Whether anything of the place she is in still loads: the props
+    /// near her, or the world's pieces. For the scripts' streaming wait.
+    pub fn place_loading(&self) -> bool {
         let counts = self.scene.props.counts();
-        let in_place = counts.loading + counts.waiting_near == 0
-            && self
+        counts.loading + counts.waiting_near > 0
+            || self
                 .scene
                 .world
                 .as_ref()
-                .is_none_or(|w| w.stats().pending == 0);
-        if arrived(*t, in_place) {
-            eprintln!("arrival: loaded after {t:.1} s");
-            self.arrival = None;
+                .is_some_and(|w| w.stats().pending > 0)
+    }
+
+    /// The scripts' loading screen, `dt` seconds on: theirs to take down,
+    /// and logged once past [`SCREEN_STUCK`].
+    fn arrive(&mut self, dt: f32) {
+        let Some(t) = &mut self.arrival else { return };
+        let before = *t;
+        *t += dt;
+        if before < SCREEN_STUCK && *t >= SCREEN_STUCK {
+            eprintln!("arrival: STUCK: the scripts' loading screen is still up after {t:.1} s");
         }
     }
 
@@ -1372,9 +1370,11 @@ impl Game {
             crate::spans::add(name, lap.elapsed());
             lap = std::time::Instant::now();
         };
-        self.update_sky(dt);
+        // No game time while the scripts wait for the streaming.
+        let game_dt = if self.stopped { 0.0 } else { dt };
+        self.update_sky(game_dt);
         let focus = self.focus();
-        self.moving.update(&mut self.scene, focus, dt);
+        self.moving.update(&mut self.scene, focus, game_dt);
         self.startup_props();
         split("game: moving");
         self.fetch_world_vehicles(dt);
@@ -1396,6 +1396,11 @@ impl Game {
             );
         }
         self.arrive(dt);
+        // The place she was put in streams in: no game time passes
+        // (0x83133EEB), for her or anyone.
+        if self.stopped {
+            return;
+        }
         let intent = if self.input_locked || self.dialog_up || self.cinematic {
             Intent::default()
         } else {
@@ -2522,7 +2527,7 @@ impl Game {
                 let Some(id) = v.id else { continue };
                 // A gunship flies by its pilot ([`crate::gunships`]): not
                 // held, parked or still.
-                if v.spot.is_some_and(|(e, _, _)| self.gunships.owns(e)) {
+                if (v.guid.or(v.spot.map(|s| s.0))).is_some_and(|e| self.gunships.owns(e)) {
                     if let Some(spin) = world.physics.rotor_speed(id) {
                         v.rolled = m2_engine::vehicle::rotor_angle(v.rolled, spin, dt);
                     }
@@ -2584,7 +2589,7 @@ impl Game {
             }
             // The armies' patrols with a foe leave their paths for it.
             split("vehicles: each one's hold and detail");
-            let foes: Vec<_> = self
+            let mut foes: Vec<_> = self
                 .combat
                 .crew_foes(driven.is_some())
                 .into_iter()
@@ -2595,6 +2600,20 @@ impl Game {
                         .is_some_and(|v| self.traffic.patrols(v))
                 })
                 .collect();
+            // And those whose driver the scripts ordered at something
+            // ([`crate::orders`]), before a foe if the order outranks it.
+            for (i, v) in self.scene.vehicles.iter().enumerate() {
+                let of = v.guid.or(v.spot.map(|s| s.0));
+                let told = of.and_then(|g| self.combat.ordered.get(&g));
+                let Some(t) = told.and_then(|o| o.iter().find(|t| t.driver)) else {
+                    continue;
+                };
+                if driven == Some(i) || (foes.iter().any(|f| f.0 == i) && !t.outranks_a_foe()) {
+                    continue;
+                }
+                foes.retain(|f| f.0 != i);
+                foes.push((i, t.at, false));
+            }
             let template_db = &world.index.template_db;
             if let Some(install) = &self.scene.install
                 && self.path_hints.load(install, template_db)
@@ -2665,6 +2684,11 @@ impl Game {
                     Some(id) => world.physics.vehicle_velocity(id),
                     None => p.character.velocity,
                 };
+                // One she took is hers to fly.
+                let taken = p.driving.and_then(|i| self.scene.vehicles.get(i));
+                if let Some(g) = taken.and_then(|v| v.guid.or(v.spot.map(|s| s.0))) {
+                    self.gunships.leave(g);
+                }
                 let mut seed = self.gunships.random();
                 let dropped = self.gunships.fly(
                     &mut world.physics,
@@ -2732,7 +2756,7 @@ impl Game {
             }
             split("vehicles: pursuits and gunships");
             self.paths
-                .drive(&mut world.physics, &self.scene.vehicles, driven, dt);
+                .drive(&mut world.physics, &self.scene.vehicles, driven, &hints, dt);
             let walking = self
                 .scene
                 .player
@@ -4187,6 +4211,9 @@ impl Game {
     /// Not ported: the hidden list's reset (0x8220A6E8; the alpha hides no
     /// dead objects that way). Logs what went.
     pub fn reset_for_load(&mut self) {
+        // The scripts that put it up are gone with the load.
+        self.arrival = None;
+        self.stopped = false;
         let chased = self.scene.people.pursuit.len();
         self.scene.people.pursuit.clear();
         self.support.shake.reset();
@@ -9354,6 +9381,35 @@ mod tests {
         );
     }
 
+    /// A scripted move, however far, raises no loading screen by itself
+    /// (0x8232F1D8); it counts as a placement.
+    #[test]
+    fn a_far_move_is_only_a_move() {
+        let mut backend = m2_render::NullBackend::new();
+        let scene = Scene::new(&mut backend).unwrap();
+        let mut game = Game::new(scene, FlyCamera::looking_at(Vec3::ZERO, Vec3::Z));
+        let before = game.placements;
+        game.teleported();
+        assert_eq!(game.arrival, None);
+        assert_eq!(game.placements, before + 1);
+    }
+
+    /// 0x83133EEB: while the scripts wait for the streaming no game time
+    /// passes; the loading screen's own time does.
+    #[test]
+    fn the_loading_screens_time_runs_while_the_world_stands() {
+        let mut backend = m2_render::NullBackend::new();
+        let scene = Scene::new(&mut backend).unwrap();
+        let mut game = Game::new(scene, FlyCamera::looking_at(Vec3::ZERO, Vec3::Z));
+        game.arrival = Some(0.0);
+        game.stopped = true;
+        game.step(Intent::default(), 0.5);
+        assert_eq!(game.arrival, Some(0.5));
+        game.stopped = false;
+        game.step(Intent::default(), 0.5);
+        assert_eq!(game.arrival, Some(1.0));
+    }
+
     /// #809's 11-27 PmcCon031: the flung R90 lay on the water and sank
     /// under her. A vehicle counting towards its sinking, or sunk, is in
     /// the water; one on land isn't.
@@ -10162,13 +10218,17 @@ mod tests {
     }
 
     #[test]
-    fn an_arrival_loads_until_its_place_is_in_or_its_time_is_up() {
-        // Not before the least time, even with everything in.
-        assert!(!arrived(ARRIVAL_MIN - 0.1, true));
-        assert!(arrived(ARRIVAL_MIN, true));
-        // Still loading: up until the cap.
-        assert!(!arrived(ARRIVAL_CAP - 0.1, false));
-        assert!(arrived(ARRIVAL_CAP, false));
+    fn the_scripts_screen_stays_till_they_take_it_down() {
+        let mut backend = m2_render::NullBackend::new();
+        let scene = Scene::new(&mut backend).unwrap();
+        let mut game = Game::new(scene, FlyCamera::looking_at(Vec3::ZERO, Vec3::Z));
+        game.arrival = Some(0.0);
+        // Through the fades before the move, with nothing loading.
+        game.arrive(5.0);
+        assert!(game.arrival.is_some());
+        // However long: no limit of the port's own.
+        game.arrive(SCREEN_STUCK);
+        assert!(game.arrival.is_some());
     }
 
     #[test]
