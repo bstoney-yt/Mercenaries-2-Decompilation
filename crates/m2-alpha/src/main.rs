@@ -707,6 +707,9 @@ struct Options {
     /// then a helicopter set down on the sea, each held past its
     /// `Buoyancy` delay; PASS when each sinks and she is put out.
     sink_check: bool,
+    /// `--roof-check`: a car is laid on its roof near her and left
+    /// ([`roof_check`]).
+    roof_check: bool,
     /// `--sink-jennifer`: `--sink-check` as Xenia's Jennifer run (100 of
     /// 100): the car's put-out must leave her at the health clamp's floor.
     sink_jennifer: bool,
@@ -1209,6 +1212,10 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
             }
             "--sink-check" => {
                 o.sink_check = true;
+                o.drive = true;
+            }
+            "--roof-check" => {
+                o.roof_check = true;
                 o.drive = true;
             }
             "--sink-jennifer" => {
@@ -9771,6 +9778,10 @@ fn drive_for_screenshot(
         sink_check(game, tick, options.sink_jennifer);
         return Ok(());
     }
+    if options.roof_check {
+        roof_check(game, tick);
+        return Ok(());
+    }
     if options.impact_check {
         impact_check(game, tick);
         return Ok(());
@@ -12273,6 +12284,76 @@ fn sink_check(game: &mut Game, tick: f32, jennifer: bool) {
             fails.join("; "),
             passed.join("; ")
         );
+    }
+}
+
+/// `--roof-check`: the first car loaded that burns is laid on its roof 20
+/// m from her, nobody in it, and left. It passes when it catches fire 5 s
+/// after it comes to lie still ([`m2_engine::durability::OnRoof`]) and is
+/// then wrecked by its burning alone. One line `roof-check: PASS` or
+/// `FAIL ...` at the end.
+fn roof_check(game: &mut Game, tick: f32) {
+    use m2_math::glam::{Quat, Vec3};
+    let here = game.focus();
+    let pick = game.scene.vehicles.iter().position(|v| {
+        !v.wrecked && v.spec.is_car() && v.spec.tuning.burns_below.is_some_and(|b| b > 0.0)
+    });
+    let (Some(i), Some(world)) = (pick, game.scene.world.as_mut()) else {
+        eprintln!("roof-check: FAIL no car loaded that burns");
+        return;
+    };
+    let v = &mut game.scene.vehicles[i];
+    let at = here + Vec3::X * 20.0;
+    let top = at.y + 50.0;
+    let Some((d, _)) = world.physics.cast_ray(at.with_y(top), Vec3::NEG_Y, 200.0) else {
+        eprintln!("roof-check: FAIL no ground at {at:.0}");
+        return;
+    };
+    let floor = at.with_y(top - d);
+    let label = v.spec.label.clone();
+    if let Some(id) = v.id.take() {
+        world.physics.remove_vehicle(id);
+    }
+    let id = world.physics.add_vehicle(&v.spec, floor, 0.0);
+    world.physics.place_vehicle(
+        id,
+        floor + Vec3::Y * (v.spec.bounds.1.y + 0.2),
+        Quat::from_rotation_z(std::f32::consts::PI),
+    );
+    v.id = Some(id);
+    v.damage = 0.0;
+    let below = v.spec.tuning.burns_below.unwrap_or_default();
+    eprintln!("roof-check: the {label} laid on its roof at {floor:.1}");
+    let (mut still, mut alight, mut gone) = (None, None, None);
+    // Its time, its burning at 2 a second, and 10 s to come to rest.
+    let ticks = ((10.0 + m2_engine::durability::ROOF_TIME + below * 0.5) / tick) as u32;
+    for t in 0..ticks {
+        game.step(Intent::default(), tick);
+        let now = t as f32 * tick;
+        let v = &game.scene.vehicles[i];
+        if game.combat.lies_on_roof(id) {
+            still.get_or_insert(now);
+        }
+        if v.damage > 0.0 && alight.is_none() {
+            alight = Some((now, v.most_health() - v.damage));
+        }
+        if v.wrecked {
+            gone = Some(now);
+            break;
+        }
+    }
+    match (still, alight, gone) {
+        (Some(s), Some((a, left)), Some(g))
+            if (a - s - m2_engine::durability::ROOF_TIME).abs() < 0.1
+                && (left - below).abs() < 0.6 =>
+        {
+            eprintln!(
+                "roof-check: PASS the {label} lay still at {s:.1} s, caught fire at {a:.1} s with {left:.1} health left (burns below {below:.0}), wrecked at {g:.1} s"
+            )
+        }
+        _ => eprintln!(
+            "roof-check: FAIL the {label}: still {still:?}, alight (s, health left) {alight:?}, wrecked {gone:?}"
+        ),
     }
 }
 

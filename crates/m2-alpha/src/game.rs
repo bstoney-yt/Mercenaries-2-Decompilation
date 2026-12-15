@@ -4728,13 +4728,13 @@ impl Game {
     /// boats float by their own hulls here ([`m2_engine::Physics`]'s
     /// boats) and are left to them.
     fn sink(&mut self, dt: f32) {
-        use m2_engine::durability::{SINK_SHARE, submerged_share};
+        use m2_engine::durability::SINK_SHARE;
         let Some(world) = &mut self.scene.world else {
             return;
         };
-        let Some(sea) = world.physics.water() else {
+        if world.physics.water().is_none() {
             return;
-        };
+        }
         let mut sinking = Vec::new();
         for (i, v) in self.scene.vehicles.iter().enumerate() {
             if v.spec.is_boat() {
@@ -4746,28 +4746,7 @@ impl Game {
             let Some(at) = world.physics.vehicle_transform(id) else {
                 continue;
             };
-            let (lo, hi) = v.spec.bounds;
-            let (mut bottom, mut top) = (f32::MAX, f32::MIN);
-            for x in [lo.x, hi.x] {
-                for y in [lo.y, hi.y] {
-                    for z in [lo.z, hi.z] {
-                        let y = at.transform_point3(Vec3::new(x, y, z)).y;
-                        bottom = bottom.min(y);
-                        top = top.max(y);
-                    }
-                }
-            }
-            // The 360 first asks whether its bottom is under the sea's
-            // first wave there at all ([`m2_engine::sea::below`],
-            // 0x821A7DD0); inferred: from its box's bottom under its
-            // middle.
-            let middle = at.transform_point3((lo + hi) * 0.5);
-            let clock = world.physics.time();
-            let share = if m2_engine::sea::below(sea, middle.x, bottom, middle.z, clock) {
-                submerged_share(bottom, top, sea)
-            } else {
-                0.0
-            };
+            let share = under_water(&world.physics, v, at);
             // A helicopter's rotor reads the same share (its water
             // action's, 0x821A2010: over a quarter, it is in the water).
             if v.spec.is_helicopter() {
@@ -7460,6 +7439,34 @@ fn exhaust_smoke(
                 surface: None,
             });
         }
+    }
+}
+
+/// How much of vehicle `v`'s box, standing at `at`, is under the sea, 0
+/// to 1 (none without a sea).
+pub(crate) fn under_water(physics: &Physics, v: &ParkedVehicle, at: Mat4) -> f32 {
+    let Some(sea) = physics.water() else {
+        return 0.0;
+    };
+    let (lo, hi) = v.spec.bounds;
+    let (mut bottom, mut top) = (f32::MAX, f32::MIN);
+    for x in [lo.x, hi.x] {
+        for y in [lo.y, hi.y] {
+            for z in [lo.z, hi.z] {
+                let y = at.transform_point3(Vec3::new(x, y, z)).y;
+                bottom = bottom.min(y);
+                top = top.max(y);
+            }
+        }
+    }
+    // The 360 first asks whether its bottom is under the sea's first wave
+    // there at all ([`m2_engine::sea::below`], 0x821A7DD0); inferred: from
+    // its box's bottom under its middle.
+    let middle = at.transform_point3((lo + hi) * 0.5);
+    if m2_engine::sea::below(sea, middle.x, bottom, middle.z, physics.time()) {
+        m2_engine::durability::submerged_share(bottom, top, sea)
+    } else {
+        0.0
     }
 }
 

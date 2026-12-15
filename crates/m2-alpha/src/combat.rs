@@ -2901,6 +2901,8 @@ pub struct Combat {
     pub hurt_by_her: std::collections::HashSet<VehicleId>,
     /// Whose the vehicle damage dealt now is ([`Blame`]).
     blame: Blame,
+    /// The cars lying on their roofs ([`Self::burn_upturned`]).
+    on_roof: std::collections::HashMap<VehicleId, m2_engine::durability::OnRoof>,
     /// The scene vehicle she drives, set by the game before the crashes.
     pub driven: Option<usize>,
     /// Vehicles meeting at a crash's size or more since last taken: (the
@@ -3327,6 +3329,7 @@ impl Default for Combat {
             hurts: Vec::new(),
             hurt_by_her: Default::default(),
             blame: Blame::Hers,
+            on_roof: Default::default(),
             driven: None,
             meetings: Vec::new(),
         }
@@ -5080,6 +5083,7 @@ impl Combat {
             }
         }
         self.fly(f, dt);
+        self.burn_upturned(f, dt);
         self.burn_vehicles(f, dt);
         self.smoke_wrecks(f, dt);
         // What this step's wrecks started goes off at the start of the
@@ -8053,6 +8057,67 @@ impl Combat {
             }
         }
         alarm(f.people, from);
+    }
+
+    /// Whether car `id` lies on its roof, its time running or run out.
+    pub fn lies_on_roof(&self, id: VehicleId) -> bool {
+        self.on_roof.get(&id).is_some_and(|r| r.over)
+    }
+
+    /// A car left on its roof for 5 s is taken to where it burns
+    /// ([`m2_engine::durability::OnRoof`]), and burns out from there as
+    /// any does. Inferred: the damage carries no kind, so no cell of the
+    /// damage table cuts it (its message names none), and it is no one's.
+    /// One already burning is let alone (the 360's sum comes to a little
+    /// under none then).
+    fn burn_upturned(&mut self, f: &mut Field<'_>, dt: f32) {
+        use m2_engine::durability::{OnRoof, roof_damage};
+        let mut on_roof = std::mem::take(&mut self.on_roof);
+        for (i, v) in f.vehicles.iter_mut().enumerate() {
+            let Some(id) = v.id else { continue };
+            if v.wrecked || !v.spec.is_car() {
+                on_roof.remove(&id);
+                continue;
+            }
+            let Some(at) = f.physics.vehicle_transform(id) else {
+                on_roof.remove(&id);
+                continue;
+            };
+            let flipped = f.physics.vehicle_flipped(id, true) == Some(true);
+            if !flipped && !on_roof.contains_key(&id) {
+                continue;
+            }
+            let r: &mut OnRoof = on_roof.entry(id).or_default();
+            let was = r.over;
+            let up = at.transform_vector3(Vec3::Y).normalize_or_zero().y;
+            let speed = f.physics.vehicle_velocity(id).length();
+            let under = crate::game::under_water(f.physics, v, at);
+            let out = r.step(flipped, up, speed, under, dt);
+            if r.over && !was {
+                eprintln!("roof: the {} lies on its roof", v.spec.label);
+            }
+            if !r.over {
+                on_roof.remove(&id);
+            }
+            let Some(below) = v.spec.tuning.burns_below.filter(|_| out) else {
+                continue;
+            };
+            let most = v.most_health();
+            let damage = roof_damage(most - v.damage, below);
+            if !damage.is_finite() || damage <= 0.0 {
+                continue;
+            }
+            eprintln!(
+                "roof: the {} catches fire on its roof: {:.1} of its {most:.0} health left, it burns below {below:.0}",
+                v.spec.label,
+                most - v.damage - damage,
+            );
+            self.blame = Blame::Keep;
+            self.hurt_vehicle(f.physics, v, i, damage);
+            self.blame = Blame::Hers;
+            v.hit -= damage / most;
+        }
+        self.on_roof = on_roof;
     }
 
     /// Vehicles hurt below their `TickDamage` health burn down until they
@@ -13326,6 +13391,93 @@ mod tests {
             .with_y(0.0)
             .distance(middle.with_y(0.0));
         assert!(away < 4.0, "{away} m from it");
+    }
+
+    /// A car left on its roof catches fire after 5 s and burns out, its
+    /// driver in it to the end; a tank on its roof does not.
+    #[test]
+    fn a_car_on_its_roof_burns_out() {
+        use m2_engine::tuning::VehicleTuning;
+        let dt = 1.0 / 60.0;
+        for tracked in [false, true] {
+            let mut physics = ground();
+            let spec = m2_engine::VehicleSpec {
+                kind: if tracked { "tank" } else { "car" }.into(),
+                tracked,
+                mass: 1500.0,
+                tuning: VehicleTuning {
+                    health: Some(300.0),
+                    burns_below: Some(20.0),
+                    ..VehicleTuning::default()
+                },
+                ..crate::npc::tests::tank(VehicleTuning::default())
+            };
+            let id = physics.add_vehicle(&spec, Vec3::new(0.0, 0.1, 0.0), 0.0);
+            physics.place_vehicle(
+                id,
+                Vec3::new(0.0, 2.1, 0.0),
+                Quat::from_rotation_z(std::f32::consts::PI),
+            );
+            let mut vehicles = vec![ParkedVehicle {
+                spec,
+                model: crate::npc::tests::empty_model(),
+                id: Some(id),
+                wrecked: false,
+                guid: None,
+                spot: None,
+                crew: Vec::new(),
+                turret: 0.0,
+                hijack_nodes: Vec::new(),
+                door_turns: Vec::new(),
+                gun: 0.0,
+                aims: Vec::new(),
+                rolled: 0.0,
+                fake_wheels: None,
+                fired: 0,
+                mg_fired: 0,
+                damage: 0.0,
+                hit: 0.0,
+                parts: None,
+                loose: Vec::new(),
+                debris_thrown: false,
+            }];
+            let mut player = Player::new(0.0, 0.0, 0.0, None);
+            player.driving = Some(0);
+            let mut people = People::default();
+            let arsenal = Arsenal::default();
+            let mut combat = Combat::default();
+            let (mut alight, mut wrecked) = (None, None);
+            for n in 0..60 * 30 {
+                physics.step(dt);
+                let mut field = Field {
+                    physics: &mut physics,
+                    player: &mut player,
+                    people: &mut people,
+                    vehicles: &mut vehicles,
+                    arsenal: &arsenal,
+                    explosives: &mut [],
+                };
+                combat.step(&mut field, Trigger::default(), dt);
+                let t = n as f32 * dt;
+                if vehicles[0].damage > 0.0 {
+                    alight.get_or_insert(t);
+                }
+                if vehicles[0].wrecked {
+                    wrecked.get_or_insert(t);
+                } else {
+                    assert_eq!(player.driving, Some(0), "in it until it goes");
+                }
+            }
+            if tracked {
+                assert_eq!((alight, wrecked), (None, None));
+                continue;
+            }
+            let (alight, wrecked) = (alight.expect("alight"), wrecked.expect("burnt out"));
+            assert!((5.0..7.0).contains(&alight), "alight at {alight}");
+            // 19.5 of health, at the burn's 2 a second.
+            assert!((wrecked - alight - 9.75).abs() < 0.1, "{alight} {wrecked}");
+            assert_eq!(player.driving, None);
+        }
     }
 
     #[test]
