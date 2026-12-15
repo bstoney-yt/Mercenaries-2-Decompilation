@@ -6319,6 +6319,13 @@ impl Autoplay {
         {
             to = from + (from - t).with_y(0.0).normalize_or(Vec3::X) * (-room).min(HOP);
         }
+        // The ride she is after, if she is a hop from it.
+        let by_ride = match self.goal {
+            Some(Goal::Board(i)) => vehicle_at(game, i)
+                .filter(|m| m.w_axis.truncate().distance(from) < HOP)
+                .map(|_| i),
+            _ => None,
+        };
         let (Some(world), Some(p)) = (&mut game.scene.world, &mut game.scene.player) else {
             return;
         };
@@ -6387,7 +6394,23 @@ impl Autoplay {
                     .find(|&t| clear(&world.physics, t));
                 match nearer {
                     Some(t) => to = t,
+                    // The ride she is after has its door there: another
+                    // ride (nightly 12-15: GurCon001 tried for 90 s at a gun
+                    // truck whose door she had no room to stand at, and ran
+                    // out of time 670 m short of her target).
                     None => {
+                        if let Some(i) = by_ride
+                            && !self.left_rides.contains(&i)
+                        {
+                            eprintln!(
+                                "autoplay {:.1} s: no room to stand at the {}'s door: left",
+                                self.clock, game.scene.vehicles[i].spec.label
+                            );
+                            self.left_rides.push(i);
+                            self.goal = None;
+                            self.fresh_headway();
+                            return;
+                        }
                         eprintln!(
                             "autoplay {:.1} s: no headway for {stuck:.0} s at {from:.1} ({}): no clear ground to hop to toward {to:.1}; the next road point instead",
                             self.clock, self.what
