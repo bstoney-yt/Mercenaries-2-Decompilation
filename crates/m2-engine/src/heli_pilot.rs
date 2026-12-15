@@ -136,16 +136,21 @@ pub const IDLE_ON_CIRCLE: f32 = 6.0;
 pub const IDLE_NUDGE: f32 = 0.5;
 
 /// A load slung under a helicopter, as its pilot's state keeps it
-/// (+0xB0 its place, +0xBC the load, flag 0x04 of +0xD0).
+/// (+0xB0 its winch's place, +0xBC the load, flag 0x04 of +0xD0).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Slung {
-    /// Where the load is.
+    /// Where the load is. The 360 brings its winch over the point, not the
+    /// load: +0xB0 is the winch's +0x1DC, its bone carried with the
+    /// helicopter (0x82198638). Not ported, see GAPS.
     pub at: Vec3,
     /// How far its underside hangs under the helicopter's origin as the
     /// pilot reckons it, m ([`slung_below`]).
     pub below: f32,
-    /// It hangs under the helicopter: within 2 m of it across, and the
-    /// hook within 4 m of where it should be (0x822BCDC8's flag 0x04).
+    /// It hangs steady under the winch: within 2 m of it across, and under
+    /// 4 m/s against the helicopter (0x822BCDC8's flag 0x04: its place
+    /// +0x3C off +0xB0, squared, under 0x820B7B6C's 4; its velocity +0x4C
+    /// less the pilot's +0x37C, squared, under 0x820BB2F0's 16). The alpha
+    /// always says it does, see GAPS.
     pub under: bool,
     /// How fast it goes, m/s (its object's velocity, 0x822AFA18 through
     /// the object's +0x4C).
@@ -594,8 +599,8 @@ impl HeliPilot {
     /// As [`fly_to`](Self::fly_to), with the level offset measured from
     /// `from` instead of its own middle: 0x822D39F0's last flag, set by
     /// the delivery so its load, not the helicopter, comes over the point
-    /// (the offset taken from the slung load's x and z, +0xB0 and +0xB8 of
-    /// the mind's record; its height is still its own).
+    /// (the 360 takes the offset from its winch's x and z, +0xB0 and +0xB8
+    /// of the mind's record; its height is still its own).
     pub fn fly_to_from(
         &mut self,
         target: Vec3,
