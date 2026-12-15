@@ -17,3 +17,4 @@
 /game/
 /local/
 _site/
+__pycache__/
