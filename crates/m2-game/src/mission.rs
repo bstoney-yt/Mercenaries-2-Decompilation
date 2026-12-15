@@ -1994,7 +1994,9 @@ impl Mission {
     /// Character `guid` gets out of whatever they ride (a follower out of
     /// her vehicle).
     pub fn unseat(&mut self, guid: u32) {
-        if let Some(o) = self.world.borrow_mut().objects.get_mut(&guid) {
+        let mut w = self.world.borrow_mut();
+        w.seats.leave(guid);
+        if let Some(o) = w.objects.get_mut(&guid) {
             *o.vehicle = None;
             o.seated_instantly = false;
         }
@@ -3235,6 +3237,8 @@ end
         );
         w.vo_sequences = sequences;
         w.commands.extend(say.into_iter().flatten());
+        drop(w);
+        crate::vo::tell_owed(&self.world, self.host.lua());
     }
 
     /// Everything the scripts asked the game to do since the last call.
@@ -4651,6 +4655,46 @@ mod tests {
             assert!(log.iter().any(|l| l.ends_with(line)), "{line}: {log:?}");
         }
         assert!(g.raw_get::<bool>("ordered").unwrap());
+    }
+
+    /// A conversation stopped for another (as `MrxVoSequence.Stop` does)
+    /// ignores its lines' ends only while it stops them: told a tick
+    /// later, the old line's callback would move the new one on.
+    #[test]
+    fn a_cut_off_line_is_told_inside_the_call_that_cuts_it_off() {
+        let mut m = Mission::new(GameData::default(), "Jennifer", [0.0; 3]).unwrap();
+        m.run(
+            r#"
+            told = {}
+            local function note(name)
+                return function(state) table.insert(told, name .. " " .. state) end
+            end
+            VO.Cue(0, "A", note("A"), {}, 2)
+            VO.Cancel(0, "A")
+            table.insert(told, "cancelled")
+            VO.Cue(0, "B", note("B"), {}, 2)
+            VO.Cue(0, "C", function(state)
+                note("C")(state)
+                -- The line that cuts this one off is not playing yet.
+                VO.Cue(0, "E", note("E"), {}, 3)
+            end, {}, 2)
+            table.insert(told, "cued")
+            VO.Cue(0, "D", note("D"), {}, 4)
+            table.insert(told, "refused")
+            VO.Cue(0, "F", note("F"), {}, 1)
+            VO.CancelAll()
+            table.insert(told, "all")
+            told = table.concat(told, ", ")
+            "#,
+            "test",
+        )
+        .unwrap();
+        let g = m.host.lua().globals();
+        assert_eq!(
+            g.raw_get::<String>("told").unwrap(),
+            "A cancel, cancelled, B cancel, cued, D failed, refused, C cancel, F cancel, \
+             E cancel, all"
+        );
     }
 
     #[test]
