@@ -1652,6 +1652,28 @@ only a player's character.
   goes to the one thing its line struck, world object, person or vehicle,
   by its row's `Rocket` cell, as the 360's projectile hit 0x82296940 does,
   2026-12-09.)
+- `Ai.Goal` orders (`orders.rs`, `goal_queue.rs`, 2026-12-15). Not ported:
+  the clips of getting into and out of a seat for an order; the search for a
+  way between a `PathMove`'s points, and for a boat's `MoveTo` (straight);
+  `Attack` by a helicopter at anything but her, and a helicopter's
+  `PathMove` (it fails at once, so JetCon001's attack helicopter goes for
+  her without flying its path first); the talking clips of `Speak`; an AI's own goals weighed against the scripts'
+  front one by priority (0x822B1780: the 360 keeps the scripted one waiting
+  while a weightier one of its own runs); the anchors the data gives an AI,
+  which refuse a goal to move as the scripts' own do. A goal nothing here
+  carries out fails at once, so those behind it get their turn. A landed
+  delivery's pilot told to `MoveTo` once out of the helicopter stays, and
+  that goal never ends. A refused goal's callback runs on the next tick (at
+  once in the 360). `Ai.Deploy` takes no time, so the `Idle` the 360 gives
+  the driver meanwhile is never queued. A
+  delivery's helicopter counts as taken off at once and goes up with the
+  `MoveTo` that follows. Invented: an order for someone not in play or a
+  vehicle not loaded waits for them; a crew fires at what it is ordered at,
+  1 m over its place, without looking for a clear line; a helicopter whose
+  `Attack` order is over holds where it is. Inferred: a goal's `Attack` is
+  over when its target is dead; `Exit` fails on foot, `Stop` for a
+  passenger, `Face` and `Speak` in a seat; an AI dead or gone has no goals,
+  and no callback of theirs runs.
 - Soldiers' fight loop (being replaced by the combat mover port, see
   [combat-mover.md](combat-mover.md)).
 - #758.

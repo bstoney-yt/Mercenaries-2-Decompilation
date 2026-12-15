@@ -2522,7 +2522,7 @@ impl Game {
                 let Some(id) = v.id else { continue };
                 // A gunship flies by its pilot ([`crate::gunships`]): not
                 // held, parked or still.
-                if v.spot.is_some_and(|(e, _, _)| self.gunships.owns(e)) {
+                if (v.guid.or(v.spot.map(|s| s.0))).is_some_and(|e| self.gunships.owns(e)) {
                     if let Some(spin) = world.physics.rotor_speed(id) {
                         v.rolled = m2_engine::vehicle::rotor_angle(v.rolled, spin, dt);
                     }
@@ -2584,7 +2584,7 @@ impl Game {
             }
             // The armies' patrols with a foe leave their paths for it.
             split("vehicles: each one's hold and detail");
-            let foes: Vec<_> = self
+            let mut foes: Vec<_> = self
                 .combat
                 .crew_foes(driven.is_some())
                 .into_iter()
@@ -2595,6 +2595,20 @@ impl Game {
                         .is_some_and(|v| self.traffic.patrols(v))
                 })
                 .collect();
+            // And those whose driver the scripts ordered at something
+            // ([`crate::orders`]), before a foe if the order outranks it.
+            for (i, v) in self.scene.vehicles.iter().enumerate() {
+                let of = v.guid.or(v.spot.map(|s| s.0));
+                let told = of.and_then(|g| self.combat.ordered.get(&g));
+                let Some(t) = told.and_then(|o| o.iter().find(|t| t.driver)) else {
+                    continue;
+                };
+                if driven == Some(i) || (foes.iter().any(|f| f.0 == i) && !t.outranks_a_foe()) {
+                    continue;
+                }
+                foes.retain(|f| f.0 != i);
+                foes.push((i, t.at, false));
+            }
             let template_db = &world.index.template_db;
             if let Some(install) = &self.scene.install
                 && self.path_hints.load(install, template_db)
@@ -2665,6 +2679,11 @@ impl Game {
                     Some(id) => world.physics.vehicle_velocity(id),
                     None => p.character.velocity,
                 };
+                // One she took is hers to fly.
+                let taken = p.driving.and_then(|i| self.scene.vehicles.get(i));
+                if let Some(g) = taken.and_then(|v| v.guid.or(v.spot.map(|s| s.0))) {
+                    self.gunships.leave(g);
+                }
                 let mut seed = self.gunships.random();
                 let dropped = self.gunships.fly(
                     &mut world.physics,
@@ -2732,7 +2751,7 @@ impl Game {
             }
             split("vehicles: pursuits and gunships");
             self.paths
-                .drive(&mut world.physics, &self.scene.vehicles, driven, dt);
+                .drive(&mut world.physics, &self.scene.vehicles, driven, &hints, dt);
             let walking = self
                 .scene
                 .player
