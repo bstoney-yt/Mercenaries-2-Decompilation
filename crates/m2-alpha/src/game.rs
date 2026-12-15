@@ -2028,6 +2028,7 @@ impl Game {
                 if let Some((id, _)) = id
                     && gunner
                 {
+                    physics.set_driver(id, None);
                     physics.drive(id, driverless_controls());
                     physics.strafe(id, 0.0);
                     physics.fly(id, 0.0);
@@ -2569,6 +2570,7 @@ impl Game {
                 // it rolls on, slowed by its tyres, and a helicopter's lift
                 // is let go.
                 if driven != Some(i) {
+                    world.physics.set_driver(id, None);
                     world.physics.drive(id, driverless_controls());
                     world.physics.fly(id, 0.0);
                 }
@@ -5941,6 +5943,7 @@ impl Game {
             .filter_map(|(id, _, _)| Some((id, self.winches.length(id)?)))
             .collect();
         self.scene.flights.winch_lengths = lengths;
+        self.pickups_hook_on();
         let bodies: Vec<m2_engine::VehicleId> = self
             .scene
             .flights
@@ -6009,6 +6012,41 @@ impl Game {
             self.scene.flights.set_cable_places(&world.physics);
         }
     }
+
+    /// The helicopters sent to pick something up (the scripts' `Pickup`
+    /// goal): where each one's hook hangs is told to its pilot, and what
+    /// it came for is hooked once its magnet would take it (0x82197710).
+    /// Standing, it was fixed in the world; hooked, it is a loose body.
+    fn pickups_hook_on(&mut self) {
+        let Some(world) = self.scene.world.as_mut() else {
+            return;
+        };
+        let flights = &mut self.scene.flights;
+        flights.hooks = (flights.winch_bodies().into_iter())
+            .filter_map(|(id, _, _)| Some((id, self.winches.hook(&world.physics, id)?)))
+            .collect();
+        for r in flights.reaching() {
+            let top = r.place.transform_point3(r.hook);
+            if !self.winches.magnet_takes(&world.physics, r.body, top) {
+                continue;
+            }
+            let id = world.physics.add_prop_body(&r.piece, r.place, false);
+            if self
+                .winches
+                .attach_body(&mut world.physics, r.body, id, r.hook)
+            {
+                self.scene.props.hide(&mut world.physics, [r.guid]);
+                flights.took(r.body, r.guid, id);
+                eprintln!(
+                    "pickup: the magnet takes {:#x} at {top:.1}, {:.0} kg",
+                    r.guid, r.piece.mass
+                );
+            } else {
+                world.physics.remove_debris(id);
+            }
+        }
+    }
+
     pub fn winch_cargo(&mut self) -> Vec<crate::winches::Cargo> {
         let (Some(source), Some(world)) = (self.scene.source.as_mut(), self.scene.world.as_ref())
         else {
