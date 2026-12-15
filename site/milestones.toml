@@ -85,3 +85,29 @@ pr = 917
 date = "2026-12-01"
 title = "First full measure of the program: 2,742 of 38,832 functions mapped"
 pr = 922
+
+[[milestone]]
+date = "2026-12-05"
+title = "Every single-player function of the program named"
+detail = "Gameplay, engine and audio code outside co-op and online is mapped; a ranked port queue follows from it."
+pr = 1076
+
+[[milestone]]
+date = "2026-12-10"
+title = "In-game checks and the nightly autoplay run on two GPUs at once"
+pr = 1260
+
+[[milestone]]
+date = "2026-12-11"
+title = "Camera system ported from the 360 program"
+pr = 1310
+
+[[milestone]]
+date = "2026-12-14"
+title = "Helicopter deliveries land their cargo again, pinned by headless tests"
+pr = 1363
+
+[[milestone]]
+date = "2026-12-15"
+title = "The autoplayer completes PmcCon004, the final story contract, for the first time"
+detail = "15 of the 51 contracts it played that night were completed. A test bot's run, not a playtest."

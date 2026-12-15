@@ -93,6 +93,8 @@ h2 { font-size: 13px; letter-spacing: 0.14em; text-transform: uppercase; margin:
 .stat.accent { border-color: var(--accent); box-shadow: inset 4px 0 0 var(--accent); }
 .stat.accent .stat-value { color: var(--accent); }
 .stat.warn { box-shadow: inset 4px 0 0 var(--part); }
+.stat.ok { box-shadow: inset 4px 0 0 var(--ok); }
+.news { margin: 0 0 12px; padding: 10px 12px; border-left: 3px solid var(--ok); background: var(--bg); font-size: 14.5px; }
 
 /* cards */
 .card { background: var(--panel); border: 1px solid var(--line); border-radius: 4px; padding: 18px 18px 14px; margin-bottom: 16px; min-width: 0; }

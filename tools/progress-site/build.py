@@ -6,7 +6,9 @@ Usage: python tools/progress-site/build.py [--out _site] [--repo-url URL]
 Figures only. Every number on the site comes from a file on `main` or from
 `git log`: docs/coverage.md, docs/fidelity/GAPS.md,
 docs/contracts-status.toml, docs/CONTRIBUTING-RE.md, site/milestones.toml,
-site/coverage-history.csv and the merge commits. The site never shows
+site/coverage-history.csv, the merge commits, and the nightly autoplay's
+public results issue (label `nightly-summary`, kept by `m2-nightly
+summary`; its edits rebuild the site). The site never shows
 addresses (except where the contributor page, rendered from
 docs/CONTRIBUTING-RE.md, already publishes them), names of people, game
 text, decompiler output or pictures of the game.
@@ -262,8 +264,10 @@ def apply_queue_to_systems(cov: dict, pq: dict, merged: set[int], branches: set[
     "Port queue" cell in docs/coverage.md lists the queue ranks and pull
     requests that stand between it and ported. When all of them are done
     or merged, a partial or missing system counts as ported; when some
-    are, a missing one counts as partial. A hand rating is never lowered,
-    and a system with an empty cell keeps its hand rating."""
+    are, a missing one counts as partial. A system rated ported by hand
+    whose cell still has open steps shows as partial (the site never says
+    ported with steps open); a system with an empty cell keeps its hand
+    rating."""
     for s in cov["systems"]:
         cell = s.pop("queue_cell", "")
         ranks = [int(n) for n in re.findall(r"(?<![#\d])(\d+)(?![\d])", re.sub(r"#\d+|claude/\S+", "", cell))]
@@ -278,6 +282,8 @@ def apply_queue_to_systems(cov: dict, pq: dict, merged: set[int], branches: set[
             continue
         if all(steps) and s["status"] in ("partial", "missing"):
             s["status"] = "ported"
+        elif not all(steps) and s["status"] == "ported":
+            s["status"] = "partial"
         elif any(steps) and s["status"] == "missing":
             s["status"] = "partial"
 
@@ -291,21 +297,30 @@ def read_gaps() -> dict:
             if len(r) >= 4 and re.fullmatch(r"P\d", r[3].strip()):
                 pri[r[3].strip()] += 1
     inv = section(text, "Still invented")
-    dated = re.search(r"## Still invented \((\d{4}-\d{2}-\d{2})\)", text)
+    head = re.search(r"^## Still invented\b(.*)$", text, re.M)
+    dates = re.findall(r"\d{4}-\d{2}-\d{2}", head.group(1)) if head else []
     groups: "OrderedDict[str, int]" = OrderedDict()
     current = "Other"
     for line in inv.splitlines():
-        h = re.fullmatch(r"\*\*(.+?)\*\*\s*", line.strip())
-        if h and not h.group(1).lower().startswith("replaced"):
-            current = h.group(1)
+        # A group starts at a bold lead-in (`**Cameras**`, `**Helicopter
+        # delivery (#1363, ...)**:`); "Replaced ..." paragraphs list what
+        # left the list and start none.
+        h = re.match(r"\*\*(.+?)\*\*", line.strip())
+        if h:
+            name = h.group(1).strip()
+            # Each dated lead-in ("Replaced on 2026-12-14") is a refresh.
+            dates += re.findall(r"\d{4}-\d{2}-\d{2}", name)
+            if not re.match(r"(found )?replaced\b", name, re.I):
+                current = re.sub(r"\s*\(.*?\)\s*", " ", name).strip(" :") or "Other"
             continue
-        if line.startswith("- "):
+        # A bullet in parentheses is a note, not a stand-in.
+        if line.startswith("- ") and not line[2:].lstrip().startswith("("):
             groups[current] = groups.get(current, 0) + 1
     return {
         "open_gaps": sum(pri.values()),
         "by_priority": dict(sorted(pri.items())),
         "still_invented": sum(groups.values()),
-        "still_invented_on": dated.group(1) if dated else None,
+        "still_invented_on": max(dates) if dates else None,
         "invented_groups": [{"group": g, "count": c} for g, c in groups.items()],
     }
 
@@ -360,6 +375,94 @@ def read_autoplay() -> dict | None:
     if not passes:
         return None
     return {"updated": data.get("updated"), "passes": passes}
+
+
+NIGHTLY_LABEL = "nightly-summary"
+NIGHTLY_OPEN = "<!-- nightly-summary-data"
+
+
+def parse_nightly(body: str) -> dict | None:
+    """The data block of the nightly results issue (written by
+    `m2-nightly summary`, crates/m2-nightly/src/summary.rs)."""
+    i = body.find(NIGHTLY_OPEN)
+    if i < 0:
+        return None
+    rest = body[i + len(NIGHTLY_OPEN):]
+    j = rest.find("-->")
+    if j < 0:
+        return None
+    try:
+        data = json.loads(rest[:j])
+    except ValueError:
+        return None
+    nights = sorted(data.get("nights", []), key=lambda n: n.get("night", ""))
+    if not nights:
+        return None
+    return {"nights": nights, "first_pass": data.get("first_pass", {})}
+
+
+def read_nightly(repo_url: str, local: str | None = None) -> dict | None:
+    """The nightly autoplay's results, from its public results issue (or a
+    saved copy of its body with --nightly-body). Best effort: without it
+    the overview falls back to docs/autoplay-results.toml."""
+    import os
+    import urllib.request
+
+    if local:
+        got = parse_nightly(Path(local).read_text(encoding="utf-8"))
+        if got:
+            got["issue_url"] = ""
+        return got
+    m = re.match(r"https://github\.com/([^/]+/[^/]+)", repo_url)
+    if not m:
+        return None
+    req = urllib.request.Request(
+        f"https://api.github.com/repos/{m.group(1)}/issues?labels={NIGHTLY_LABEL}&state=all&per_page=10",
+        headers={"Accept": "application/vnd.github+json", "User-Agent": "progress-site-build"},
+    )
+    tok = os.environ.get("GITHUB_TOKEN")
+    if tok:
+        req.add_header("Authorization", f"Bearer {tok}")
+    try:
+        with urllib.request.urlopen(req, timeout=20) as r:
+            issues = json.load(r)
+    except Exception as e:  # noqa: BLE001 - optional figure
+        print(f"nightly results skipped: {e}", file=sys.stderr)
+        return None
+    for issue in sorted(issues, key=lambda i: i.get("number", 0)):
+        got = parse_nightly(issue.get("body") or "")
+        if got:
+            got["issue_url"] = issue.get("html_url", "")
+            return got
+    return None
+
+
+def nightly_milestones(nightly: dict | None) -> list[dict]:
+    """A milestone for each night a story contract was first completed by
+    the autoplayer (the first recorded night is the baseline, not news)."""
+    if not nightly:
+        return []
+    first_night = nightly["nights"][0].get("date", "")
+    by_date: dict[str, list[str]] = {}
+    for cid, d in nightly["first_pass"].items():
+        if d and d > first_night:
+            by_date.setdefault(d, []).append(cid)
+    out = []
+    for d, ids in by_date.items():
+        ids.sort()
+        names = ", ".join(ids)
+        out.append(
+            {
+                "date": d,
+                "title": f"The autoplayer completes {names} for the first time"
+                if len(ids) < 4
+                else f"The autoplayer completes {len(ids)} contracts for the first time",
+                "detail": (names + ". " if len(ids) >= 4 else "")
+                + "From the nightly autoplay run (a test bot, not a playtest).",
+                "auto": True,
+            }
+        )
+    return out
 
 
 def read_milestones() -> list[dict]:
@@ -806,6 +909,90 @@ STATUS_LABEL = {
 }
 
 
+AUTOPLAY_DISCLAIMER = """<p class="disclaimer"><b>Automated testing, not playtests.</b> These results come from the
+    autoplayer, the project's test bot, playing every story contract by itself on the dev machine each night. A
+    contract it didn't complete may be the autoplayer's own limit (it can't do everything a player can), not a bug
+    in the game.</p>"""
+
+
+def nightly_stat(d: dict) -> str:
+    ny = d.get("nightly")
+    if not ny:
+        return ""
+    e = ny["nights"][-1]
+    ever = len(ny["first_pass"])
+    when = dt.date.fromisoformat(e["date"]).strftime("%b %-d")
+    return stat(
+        "Contracts completed",
+        f"{fmt(e['passed'])}<span class='of'> / {fmt(e['played'])}</span>",
+        f"by the autoplayer (a test bot) on the night of {esc(when)}; {fmt(ever)} of {fmt(e['listed'])} "
+        "completed at least once",
+        "ok",
+    )
+
+
+def nightly_card(d: dict) -> str:
+    ny = d.get("nightly")
+    if not ny:
+        return ""
+    e = ny["nights"][-1]
+    stopped = e.get("aborted", 0)
+    counts = [
+        ("playable", "Completed", e["passed"]),
+        ("not-yet", "Not completed", e["failed"]),
+        ("playable-with-gaps", "Stopped when the window closed", stopped),
+        ("unknown", "Not reached that night", max(0, e["listed"] - e["played"])),
+    ]
+    bar = "".join(
+        f'<span class="seg seg-{k}" style="flex:{v}" title="{esc(label)}: {v}"></span>' for k, label, v in counts if v
+    )
+    legend = "".join(f'<li><i class="sw seg-{k}"></i>{esc(label)} <b>{v}</b></li>' for k, label, v in counts if v)
+    firsts = {c for c, day in ny["first_pass"].items() if day == e["date"]}
+    rows = "".join(
+        f'<li><i class="sw seg-playable"></i><code>{esc(c)}</code> Completed'
+        + (" <b>(first time)</b>" if c in firsts else "")
+        + "</li>"
+        for c in e.get("pass", [])
+    ) + "".join(
+        f'<li><i class="sw seg-not-yet"></i><code>{esc(c)}</code> Not completed'
+        + (f": {esc(', '.join(k))}" if k else "")
+        + "</li>"
+        for c, k in sorted(e.get("fail", {}).items())
+    )
+    detail = (
+        f'<details class="runs"><summary>Each contract ({len(e.get("pass", [])) + len(e.get("fail", {}))})</summary>'
+        f"<ul>{rows}</ul></details>"
+        if rows
+        else ""
+    )
+    first_line = ""
+    if firsts:
+        first_line = (
+            '<p class="news"><b>New last night:</b> the autoplayer completed '
+            + ", ".join(f"<code>{esc(c)}</code>" for c in sorted(firsts))
+            + " for the first time.</p>"
+        )
+    chart = bar_chart(
+        [(n["date"], n["passed"]) for n in ny["nights"]], "Contracts completed per night", height=150
+    )
+    when = dt.date.fromisoformat(e["date"]).strftime("%B %-d, %Y")
+    link = f' <a href="{esc(ny["issue_url"])}">Every night\'s results</a>.' if ny.get("issue_url") else ""
+    return f"""
+<section class="card">
+  <h2>Story contracts: nightly autoplay</h2>
+  {AUTOPLAY_DISCLAIMER}
+  {first_line}
+  <h3 class="pass">Night of {esc(when)} <span>{fmt(e['passed'])} of {fmt(e['played'])} played contracts completed
+  &middot; {fmt(e['listed'])} in the game &middot; build <code>{esc(e['head'][:8])}</code></span></h3>
+  <div class="stack">{bar}</div><ul class="legend">{legend}</ul>{detail}
+  <h3 class="pass">Completed per night</h3>
+  {chart}
+  <p class="note">{fmt(len(ny['first_pass']))} of {fmt(e['listed'])} contracts completed at least once. This card
+  refreshes on its own after each night (the nightly runner rewrites its public results issue, and the site rebuilds
+  from it).{link}</p>
+</section>"""
+
+
 def build_index(d: dict) -> str:
     cov, hist, gaps, con = d["coverage"], d["history"], d["gaps"], d["contracts"]
     meas = cov["measured"]
@@ -862,7 +1049,7 @@ def build_index(d: dict) -> str:
                 "warn",
             ),
         ]
-    ) + "</section>"
+    ) + nightly_stat(d) + "</section>"
 
     # coverage trend
     ch = d["coverage_history"]
@@ -904,6 +1091,10 @@ def build_index(d: dict) -> str:
     )
 
     auto = d.get("autoplay")
+    if d.get("nightly"):
+        # The nightly card (full width, under the figures) replaces the
+        # hand-kept sweep file; this slot shows the hand-checked statuses.
+        auto = None
     if auto:
         AUTO_LABEL = {"pass": "Completed", "fail": "Not completed", "pending": "Not run yet"}
         AUTO_SEG = {"pass": "playable", "fail": "not-yet", "pending": "unknown"}
@@ -960,6 +1151,7 @@ def build_index(d: dict) -> str:
     body = (
         hero
         + stats
+        + nightly_card(d)
         + f"""
 <section class="grid2">
   <article class="card">
@@ -1344,6 +1536,7 @@ def main() -> int:
     ap.add_argument("--out", default=str(ROOT / "_site"))
     ap.add_argument("--repo-url", default=DEFAULT_REPO_URL)
     ap.add_argument("--site-url", default=DEFAULT_SITE_URL)
+    ap.add_argument("--nightly-body", help="a saved body of the nightly results issue (offline builds)")
     args = ap.parse_args()
     out = Path(args.out)
 
@@ -1361,10 +1554,19 @@ def main() -> int:
         "autoplay": read_autoplay(),
         "port_queue": read_port_queue(set(hist["merged_numbers"]), set(hist["merged_branches"])),
         "history": hist,
-        "milestones": read_milestones(),
+        "nightly": read_nightly(args.repo_url, args.nightly_body),
         "links": read_links(),
         "github": read_github(args.repo_url),
     }
+    hand = read_milestones()
+    # A night's news already written up by hand isn't repeated.
+    said = " ".join(f"{m['date']} {m['title']} {m.get('detail', '')}" for m in hand)
+    auto = [
+        m
+        for m in nightly_milestones(data["nightly"])
+        if not all(re.search(rf"{m['date']}.*\b{c}\b", said) for c in re.findall(r"\b[A-Z][a-z]+(?:Con|Job)\d+\b", m["title"] + m["detail"]))
+    ]
+    data["milestones"] = sorted(hand + auto, key=lambda m: m["date"], reverse=True)
     apply_queue_to_systems(coverage, data["port_queue"], set(hist["merged_numbers"]), set(hist["merged_branches"]))
 
     if not coverage["measured"].get("functions"):
