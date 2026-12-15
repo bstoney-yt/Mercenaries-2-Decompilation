@@ -6284,11 +6284,17 @@ impl Autoplay {
         let from = game.focus();
         // Not back where the last hop started from where it ended: the
         // way she heads for can't be got to from here, so the next road
-        // point is hers instead of a hop.
+        // point is hers instead of a hop. With no road point to go on to she
+        // does hop back: nightly 12-15's VzaCon001 was put down wedged in
+        // the rocks and, the hop back refused every 20 s, stood there 634 s.
+        let road_on = self
+            .road_way
+            .as_ref()
+            .is_some_and(|r| r.head.is_some_and(|i| i < r.points.len()));
         let flat_to = from
             + (at - from).with_y(0.0).normalize_or_zero()
                 * (at - from).with_y(0.0).length().min(HOP);
-        if let Some((a, b)) = oscillation(&self.hops, from, flat_to) {
+        if let Some((a, b)) = oscillation(&self.hops, from, flat_to, road_on) {
             eprintln!(
                 "autoplay {:.1} s: stalled: oscillating between {a:.1} and {b:.1} ({} hops): no hop back; the next road point instead",
                 self.clock,
@@ -7858,8 +7864,12 @@ fn next_head(way: &[Vec3], pos: Vec3, head: Option<usize>, skip: bool) -> usize 
 
 /// Whether a hop from `from` to `to` would undo the last one (`hops`:
 /// from, to): back within [`OSCILLATE_NEAR`] of where it started, from
-/// within that of where it ended. The two places, if so.
-fn oscillation(hops: &[(Vec3, Vec3)], from: Vec3, to: Vec3) -> Option<(Vec3, Vec3)> {
+/// within that of where it ended. The two places, if so; `None` without a
+/// road point to go on to instead (`road_on`).
+fn oscillation(hops: &[(Vec3, Vec3)], from: Vec3, to: Vec3, road_on: bool) -> Option<(Vec3, Vec3)> {
+    if !road_on {
+        return None;
+    }
     let flat = |a: Vec3, b: Vec3| (a - b).with_y(0.0).length();
     let &(a, b) = hops.last()?;
     (flat(to, a) < OSCILLATE_NEAR && flat(from, b) < OSCILLATE_NEAR).then_some((a, b))
@@ -8359,11 +8369,19 @@ mod tests {
         let a = Vec3::new(2872.4, 16.3, -1493.4);
         let b = Vec3::new(2851.3, 18.3, -1506.9);
         let hops = [(a, b)];
-        assert_eq!(oscillation(&hops, b, a), Some((a, b)));
-        assert_eq!(oscillation(&hops, b, b + Vec3::new(0.0, 0.0, 25.0)), None);
-        assert_eq!(oscillation(&[], b, a), None);
+        assert_eq!(oscillation(&hops, b, a, true), Some((a, b)));
+        assert_eq!(
+            oscillation(&hops, b, b + Vec3::new(0.0, 0.0, 25.0), true),
+            None
+        );
+        assert_eq!(oscillation(&[], b, a, true), None);
+        // Off the road there is nothing to do instead: back she hops.
+        assert_eq!(oscillation(&hops, b, a, false), None);
         // From somewhere else, back to A: not the same to and fro.
-        assert_eq!(oscillation(&hops, b + Vec3::new(30.0, 0.0, 0.0), a), None);
+        assert_eq!(
+            oscillation(&hops, b + Vec3::new(30.0, 0.0, 0.0), a, true),
+            None
+        );
     }
 
     // She takes to the road beyond ROAD_FROM and, once on it, keeps to it
