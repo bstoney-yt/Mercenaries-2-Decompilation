@@ -6152,6 +6152,16 @@ impl MissionLink {
                     })
                     .collect();
                 let of_her = w.player.is_some_and(|her| targets.contains(&her));
+                let enter = region.filter(|_| of_her).and_then(|g| {
+                    let o = w.objects.get(&g)?;
+                    let keep = crate::autoplay::Keep {
+                        guid: g,
+                        region: w.regions.get(&g)?.clone(),
+                        centre: [o.position[0], o.position[2]],
+                        yaw: o.yaw,
+                    };
+                    Some(crate::autoplay::enter_point(&keep, at))
+                });
                 Some(crate::autoplay::Delivery {
                     dest: dest?,
                     at,
@@ -6160,6 +6170,7 @@ impl MissionLink {
                     quota,
                     targets: placed,
                     of_her,
+                    enter,
                 })
             })
             .collect()

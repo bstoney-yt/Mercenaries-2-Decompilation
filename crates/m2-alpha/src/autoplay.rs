@@ -49,6 +49,9 @@ const ARRIVE: f32 = 2.5;
 /// while it is still offered.
 const ACTION_KIND: &str = "action";
 const ACTION_ARRIVE: f32 = 1.0;
+/// How far from a region's marker a spot inside the region is looked for,
+/// whole metres ([`enter_point`]).
+const ENTER_REACH: u8 = 20;
 const ACTION_AGAIN: f32 = 5.0;
 /// Driving, she gets out within this of an action's object (metres, flat;
 /// invented).
@@ -1011,6 +1014,31 @@ pub fn keep_goal(keep: &[Keep], here: Vec3, goal: Vec3) -> Vec3 {
     let back = (inside - KEEP_MARGIN).max(0.0);
     let out = here + dir * back;
     Vec3::new(out.x, goal.y, out.z)
+}
+
+/// Where to go to be in `region` when its marker stands at `at`: the
+/// nearest spot to it with [`ARRIVE`] and a metre round it all inside, as
+/// she stops that near where she is going. A marker may stand on the
+/// region's very edge (PmcCon001's `loc_PMC1a` on `reg_PMC001a`'s: the
+/// nightly of 12-15 held her 540 s a metre outside). `at` itself when none
+/// is found within [`ENTER_REACH`].
+pub fn enter_point(region: &Keep, at: Vec3) -> Vec3 {
+    const TURNS: u8 = 16;
+    let round = |middle: Vec3, r: f32| {
+        (0..TURNS).map(move |i| {
+            let a = f32::from(i) * std::f32::consts::TAU / f32::from(TURNS);
+            middle + Vec3::new(a.sin(), 0.0, a.cos()) * r
+        })
+    };
+    let well_in =
+        |p: Vec3| region.holds(p) && round(p, ARRIVE + 1.0).all(|edge| region.holds(edge));
+    if well_in(at) {
+        return at;
+    }
+    (1..=ENTER_REACH)
+        .flat_map(|r| round(at, f32::from(r)))
+        .find(|&p| well_in(p))
+        .unwrap_or(at)
 }
 
 /// Whether `at` lies inside the regions in `keep` (anywhere, with none kept).
@@ -3280,7 +3308,7 @@ impl Autoplay {
                     return Some((
                         Goal::Reach {
                             target: m.target,
-                            at: d.at,
+                            at: d.enter.unwrap_or(d.at),
                         },
                         format!(
                             "delivery: what she brings is {} from {}, outside it: driving on in",
@@ -3315,10 +3343,16 @@ impl Autoplay {
                 format!("getting out by {}, to take it on foot", m.name),
             ));
         }
+        // Into a delivery's region, not just to its marker.
+        let enter = self
+            .deliveries
+            .iter()
+            .find(|d| d.dest == m.target && m.kind == "deliverable")
+            .and_then(|d| d.enter);
         Some((
             Goal::Reach {
                 target: m.target,
-                at: m.at,
+                at: enter.unwrap_or(m.at),
             },
             format!(
                 "going to {} ({:#x}, {}), {:.0} m off",
@@ -7940,6 +7974,9 @@ pub struct Delivery {
     pub quota: usize,
     pub targets: Vec<(u32, Vec3, Option<bool>)>,
     pub of_her: bool,
+    /// Where she goes for a delivery of her into a region
+    /// ([`enter_point`]).
+    pub enter: Option<Vec3>,
 }
 
 impl Delivery {
@@ -8421,6 +8458,7 @@ mod tests {
             quota: 1,
             targets,
             of_her: false,
+            enter: None,
         };
         // Just outside, entering, inside.
         assert!(!d(vec![gun(15.6)]).arrived());
@@ -8447,6 +8485,45 @@ mod tests {
         assert!(!outside.arrived());
     }
 
+    // PmcCon001's "Go to Solano's Villa": the marker on the edge of the
+    // region, which lies to one side of it.
+    #[test]
+    fn she_goes_into_a_region_not_to_its_marker_on_the_edge() {
+        let at = Vec3::new(2719.7, -13.9, -1083.7);
+        let turned = std::f32::consts::FRAC_PI_4;
+        let region = |centre: [f32; 2]| Keep {
+            guid: 0xfab39,
+            region: m2_assets::region::Region {
+                flags: 0,
+                unk_0x04: 0,
+                corners: vec![
+                    [-100.0, -100.0],
+                    [100.0, -100.0],
+                    [100.0, 100.0],
+                    [-100.0, 100.0],
+                ],
+            },
+            centre,
+            yaw: turned,
+        };
+        // Its middle 99.9 m from the marker, across the edge.
+        let off = 99.9 * turned.sin();
+        let villa = region([at.x - off, at.z + off]);
+        assert!(villa.holds(at));
+        assert!(!villa.holds(at + Vec3::new(1.0, 0.0, 0.0)));
+        let to = enter_point(&villa, at);
+        assert!(to.distance(at) <= 5.0, "{to}");
+        // Stopping anywhere within reach of it is inside.
+        for i in 0..36u8 {
+            let a = f32::from(i) * 10f32.to_radians();
+            assert!(villa.holds(to + Vec3::new(a.sin(), 0.0, a.cos()) * ARRIVE));
+        }
+        // A marker well inside is gone to itself, and so is one with no
+        // region near.
+        assert_eq!(enter_point(&region([at.x, at.z]), at), at);
+        assert_eq!(enter_point(&region([at.x + 900.0, at.z]), at), at);
+    }
+
     // VzaCon001's "Rescue Carmona": her to `region_vza_youwin`, the hotel
     // courtyard (the run on cf197509 stalled the AMX30 23-34 m off, outside
     // it, and drove round it till the cap).
@@ -8461,6 +8538,7 @@ mod tests {
             quota: 1,
             targets: vec![(1, Vec3::new(-1447.3, 24.7, 3046.0), Some(inside))],
             of_her: true,
+            enter: None,
         };
         let outside = her(false);
         assert!(walk_in_from_stall(false, false, 27.0, Some(&outside)));
