@@ -1663,6 +1663,34 @@ impl MissionLink {
         }
     }
 
+    /// Does a console cheat ([`m2_game::console_cheats`]). Whether the
+    /// scripts ran it.
+    pub fn console_cheat(&mut self, cheat: m2_game::console_cheats::Cheat, on: bool) -> bool {
+        let State::Running(m) = &mut self.state else {
+            return false;
+        };
+        let done = m.console_cheat(cheat, on);
+        match &done {
+            Ok(()) => eprintln!("console cheat: {}", cheat.said(on)),
+            Err(e) => eprintln!("console cheat: {cheat:?} failed: {e}"),
+        }
+        let lines = m.take_log();
+        self.write(lines);
+        self.stock_look = 0;
+        done.is_ok()
+    }
+
+    /// Says on the HUD that the console cheats are on.
+    pub fn console_cheats_enabled(&mut self) {
+        if let State::Running(m) = &mut self.state {
+            use m2_game::console_cheats::{ENABLED, message};
+            match m.run(&message(ENABLED), "console cheats") {
+                Ok(()) => eprintln!("console cheat: {ENABLED}"),
+                Err(e) => eprintln!("console cheat: no message: {e}"),
+            }
+        }
+    }
+
     /// Puts the game's own developer cheat menu up
     /// (`MrxCheatBootstrap.DisplayOptions`, [`m2_game::cheat`]): its pages
     /// are the scripts' dialog boxes, which the HUD shows and the pad
