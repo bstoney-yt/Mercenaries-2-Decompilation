@@ -3340,6 +3340,11 @@ impl Autoplay {
                 .get(i)
                 .is_some_and(|v| !v.wrecked && !v.spec.is_boat() && !v.spec.is_helicopter())
                 && !self.left_rides.contains(&i)
+                // Nor a trailer: of the vehicles in play only they have no
+                // way in (nightly 12-15: OilCon001 went from Fuel Trailer to
+                // Fuel Trailer about the refinery, among its soldiers, till
+                // she was killed, five times).
+                && way_in(&vehicles[i].spec).is_some()
                 // Not one she is to destroy (PmcCon031's flung cars: she
                 // drove off in its targets, round 16).
                 && !vehicles[i].guid.is_some_and(|g| {
