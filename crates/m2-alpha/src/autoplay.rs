@@ -1095,6 +1095,17 @@ const PERCH_RINGS: [f32; 8] = [3.0, 6.0, 9.0, 12.0, 16.0, 20.0, 25.0, 30.0];
 const PERCH_LEVEL: f32 = 1.5;
 const PERCH_STRIDE: f32 = 1.0;
 const PERCH_ARRIVE: f32 = 1.0;
+/// To blow a target up from within the scripts' bounds she looks this far
+/// round her (metres: every step of PmcCon032's 2.65 m gallery border),
+/// in this many directions, at spots this far apart, is there within
+/// [`LAUNCH_ARRIVE`], and tries this many; a shot's line is clear with
+/// this much room round it. All invented.
+const LAUNCH_RINGS: [f32; 8] = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0];
+const LAUNCH_WAYS: usize = 24;
+const LAUNCH_APART: f32 = 0.8;
+const LAUNCH_ARRIVE: f32 = 0.5;
+const LAUNCH_TRIES: usize = 8;
+const LAUNCH_ROOM: f32 = 0.25;
 
 /// The player playing herself.
 #[derive(Debug, Default)]
@@ -4772,7 +4783,7 @@ impl Autoplay {
             let arrive = if self.keep.is_empty() {
                 ARRIVE
             } else {
-                PERCH_ARRIVE
+                LAUNCH_ARRIVE
             };
             if off >= arrive && !close {
                 // One she gets no nearer to (round 28's AllCon002: 6 m short
@@ -4907,20 +4918,17 @@ impl Autoplay {
                 self.blocked = 0.0;
                 self.steady = 0.0;
                 self.fresh_headway();
+                let over = game
+                    .scene
+                    .player
+                    .as_ref()
+                    .map_or(1.6, |p| p.pivot().y - here.y);
                 self.blast_spot = game
                     .scene
                     .world
                     .as_ref()
-                    .filter(|_| self.tried.len() < PERCH_TRIES)
-                    .and_then(|w| {
-                        perch(
-                            &w.physics,
-                            &target_points(game, target, at),
-                            here,
-                            &self.tried,
-                            &self.keep,
-                        )
-                    })
+                    .filter(|_| self.tried.len() < LAUNCH_TRIES)
+                    .and_then(|w| launch_spot(&w.physics, at, here, over, &self.tried, &self.keep))
                     .map(|s| (target, s));
                 match self.blast_spot {
                     Some((_, s)) => eprintln!(
@@ -6761,6 +6769,75 @@ fn perch(
     None
 }
 
+/// A spot within `keep` on her level, a few steps from `from`, to blow
+/// `target` up from: one the crosshair's line to it is clear from, with the
+/// most room round that line, the nearest of those. The line runs from
+/// `over` above her feet, the point her camera turns about
+/// ([`Player::pivot`]), as the shot's own test has it
+/// ([`Combat::aim_probe`]): from her eyes, 1.6 m up, the rail of
+/// PmcCon032's tower hid a statue 20 m off from all of it, though on the
+/// 11-29 and 12-08 nightlies she broke it from its far corner. `None` for
+/// none, or for none not near one `tried`.
+fn launch_spot(
+    physics: &Physics,
+    target: Vec3,
+    from: Vec3,
+    over: f32,
+    tried: &[Vec3],
+    keep: &[Keep],
+) -> Option<Vec3> {
+    let ground = |x: f32, z: f32| {
+        let top = Vec3::new(x, from.y + PERCH_LEVEL + 0.5, z);
+        physics
+            .cast_ray(top, Vec3::NEG_Y, 2.0 * PERCH_LEVEL + 0.5)
+            .filter(|&(_, n)| n.y >= 0.7)
+            .map(|(d, _)| Vec3::new(x, top.y - d, z))
+    };
+    let clear = |a: Vec3, b: Vec3, short: f32| {
+        let (dir, len) = ((b - a).normalize_or_zero(), b.distance(a) - short);
+        len <= 0.0 || physics.cast_ray(a, dir, len).is_none()
+    };
+    let mut best: Option<(usize, Vec3)> = None;
+    for &r in &LAUNCH_RINGS {
+        for k in 0..LAUNCH_WAYS {
+            let a = k as f32 * std::f32::consts::TAU / LAUNCH_WAYS as f32;
+            let Some(spot) = ground(from.x + r * a.sin(), from.z + r * a.cos()) else {
+                continue;
+            };
+            if tried.iter().any(|t| t.distance(spot) < LAUNCH_APART)
+                || !keep.iter().all(|k| k.holds(spot))
+            {
+                continue;
+            }
+            // The way there: ground at every stride, nothing at her middle.
+            let steps = (r / PERCH_STRIDE).ceil() as usize;
+            if !(1..steps).all(|i| {
+                let q = from.lerp(spot, i as f32 / steps as f32);
+                ground(q.x, q.z).is_some()
+            }) || !clear(from + Vec3::Y, spot + Vec3::Y, 0.0)
+            {
+                continue;
+            }
+            let eye = spot + Vec3::Y * over;
+            if !clear(eye, target, 1.5) {
+                continue;
+            }
+            let side = (target - eye).cross(Vec3::Y).normalize_or_zero();
+            let room = [side, -side, Vec3::NEG_Y]
+                .iter()
+                .filter(|&&d| {
+                    let off = d * LAUNCH_ROOM;
+                    clear(eye + off, target + off, 1.5)
+                })
+                .count();
+            if best.is_none_or(|(n, _)| room > n) {
+                best = Some((room, spot));
+            }
+        }
+    }
+    best.map(|(_, s)| s)
+}
+
 /// Whether she may call support on `target`: not on one a call was
 /// turned down for (the scripts' anti-air test, [`Autoplay::support_denied`]).
 fn may_strike(denied: &[u32], target: u32) -> bool {
@@ -8543,6 +8620,57 @@ mod tests {
         );
         let spot = perch(&p, &[foot, top], from, &[], &[]).expect("its top is seen");
         assert!((spot.y - 20.0).abs() < 0.1, "{spot}");
+    }
+
+    // PmcCon032's tower: a rail round it hides what stands below from her
+    // eyes wherever she is; over it the crosshair's line, from above her
+    // head, is clear from some way back, inside the border she is kept in.
+    #[test]
+    fn a_launcher_spot_is_judged_by_the_crosshairs_line() {
+        use m2_engine::physics::CollisionShape;
+        let quad = |a: Vec3, b: Vec3, c: Vec3, d: Vec3| {
+            CollisionShape::mesh(&[a, b, c, d], &[[0, 1, 2], [0, 2, 3]]).unwrap()
+        };
+        let mut p = Physics::new();
+        let (s, y) = (4.0, 5.0);
+        let floor = quad(
+            Vec3::new(-s, y, -s),
+            Vec3::new(s, y, -s),
+            Vec3::new(s, y, s),
+            Vec3::new(-s, y, s),
+        );
+        p.add_static(StaticKey::Cell(1), &floor, Vec3::ZERO, Quat::IDENTITY);
+        // The rail on the target's side, with a post up to a roof in it.
+        for (key, x0, x1, top) in [(2, -s, s, 1.3), (3, -0.4, 0.4, 4.0)] {
+            let rail = quad(
+                Vec3::new(x0, y, s),
+                Vec3::new(x1, y, s),
+                Vec3::new(x1, y + top, s),
+                Vec3::new(x0, y + top, s),
+            );
+            p.add_static(StaticKey::Cell(key), &rail, Vec3::ZERO, Quat::IDENTITY);
+        }
+        p.step(1.0 / 60.0);
+        let from = Vec3::new(0.0, y, 1.0);
+        let target = Vec3::new(0.0, 2.6, 22.0);
+        let border = Keep {
+            guid: 1,
+            region: m2_assets::region::Region {
+                flags: 0,
+                unk_0x04: 0,
+                corners: vec![[-2.6, -2.6], [2.6, -2.6], [2.6, 2.6], [-2.6, 2.6]],
+            },
+            centre: [0.0, 0.0],
+            yaw: 0.0,
+        };
+        let keep = [border];
+        let spot = launch_spot(&p, target, from, 2.1, &[], &keep).expect("beside the post");
+        assert!(keep[0].holds(spot) && (spot.y - y).abs() < 0.1, "{spot}");
+        assert!(spot.x.abs() > 0.4, "behind the post: {spot}");
+        // Another where that one was no good, and none from too low.
+        let other = launch_spot(&p, target, from, 2.1, &[spot], &keep).expect("another");
+        assert!(other.distance(spot) >= LAUNCH_APART, "{other} by {spot}");
+        assert_eq!(launch_spot(&p, target, from, 1.2, &[], &keep), None);
     }
 
     // Ground under the sea (round 6's riverbed): no spot to fire from.
