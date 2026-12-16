@@ -21,7 +21,7 @@ pub use m2_engine::heli_land::DropZone;
 use m2_math::glam::Vec3;
 use mlua::{Function, Lua, MultiValue, Table, Value};
 
-use crate::events::World;
+use crate::events::{Message, SeatMove, World};
 use crate::script::safe_function;
 use crate::watched::Watched;
 
@@ -1622,10 +1622,6 @@ pub struct ScriptWorld {
     /// Moved by [`ScriptWorld::labels_changed`]: the events keep their
     /// label index while it stays ([`crate::events::World::labels_generation`]).
     labels_generation: u64,
-    /// Bumped as an object dies, comes back, comes or goes
-    /// ([`life_changed`](Self::life_changed)): what [`World::death_epoch`]
-    /// answers, so the death events know when to look again.
-    life_changes: u64,
     /// The objects by name ([`ScriptWorld::by_name`]), read at a labels
     /// generation and object count.
     names: std::cell::RefCell<Option<NameIndex>>,
@@ -1955,14 +1951,12 @@ pub struct ScriptWorld {
     pub buttons: Vec<(f64, String)>,
     /// The context actions on offer, by object ([`ContextAction`]).
     pub context_actions: std::collections::BTreeMap<u32, ContextAction>,
-    /// The player's takings of a context action since the events'
-    /// last update, by object ([`crate::events::Message::Context`]).
-    pub context_presses: Vec<u32>,
+    /// What happened and the events have yet to be told, by channel.
+    pub queues: crate::events::Queues,
     /// Characters' human states (`Stance.Action`; `Upright.Idle` when
-    /// none is set), their changes for `HumanStateTransition` events, and
+    /// none is set), and
     /// who carries whom (`Human.IsCarrying`) ([`crate::mission::Mission::set_human_state`]).
     pub human_states: HashMap<u32, String>,
-    pub state_changes: Vec<crate::events::StateChange>,
     /// Objects a script killed (`Object.Kill` of a live one) whose own
     /// script has not heard of its death yet
     /// ([`crate::mission::Mission::tick`] tells it: `OnDeath`).
@@ -1974,18 +1968,10 @@ pub struct ScriptWorld {
     /// ([`crate::mission::Mission::set_speed`]); none for one at rest or
     /// never reported (`Object.GetVelocity`).
     pub speeds: HashMap<u32, f32>,
-    /// What characters did with their weapons, for `WeaponEvent` events
-    /// ([`crate::mission::Mission::weapon_event`]).
-    pub weapon_events: Vec<crate::events::WeaponChange>,
     /// The points of the layers' path entities in the world, by guid
     /// (`Pg.GetDistantSpawnPointOnPath` walks one).
     pub paths: HashMap<u32, Vec<[f32; 3]>>,
     pub carrying: HashMap<u32, u32>,
-    /// Events met in the clips the scripts play by name
-    /// (`Human.PlayRawAnimation`: the briefings' `CinematicStart` and
-    /// `CinematicEnd`), by who plays them
-    /// ([`crate::events::Message::Clip`]).
-    pub animation_events: Vec<(u32, String)>,
     /// The joined callback is running for the local player and has not
     /// made her character yet ([`crate::mission::Mission::set_script_join`]):
     /// its `Pg.Spawn` answers the character the game already made.
@@ -2052,13 +2038,8 @@ pub struct ScriptWorld {
     /// The friendly faction gates in play: objects the engine runs
     /// `friendlygate` on ([`crate::mission::OBJECT_SCRIPTS`]).
     pub gates: HashSet<u32>,
-    /// Gates the scripts shut (`Object.CloseGate`) and haven't opened
-    /// since: fully closed at once (inferred: the engine here plays no
-    /// closing, so the `"gateFullyClosed"` physics event holds as soon as
-    /// they are shut).
-    pub shut: HashSet<u32>,
     /// Vehicles that sank ([`crate::mission::Mission::vehicle_sinking`]):
-    /// their `"VehicleSinking"` physics event holds.
+    /// their `"VehicleSinking"` physics event is not sent again.
     pub sunk: HashSet<u32>,
     /// Objects the scripts removed (`Object.Remove`) while alive: gone,
     /// not dead, so an `ObjectDeath` on them never fires (inferred:
@@ -2187,9 +2168,94 @@ impl ScriptWorld {
         Some(answer)
     }
 
-    /// Says an object died or came back to life (its `alive` changed).
-    pub fn life_changed(&mut self) {
-        self.life_changes += 1;
+    /// Object `guid` is now aboard `vehicle`, or out of any, and the seat
+    /// events are told: out of the one it was in, then into the new one.
+    /// `instantly` when a script puts it there. The player gives up or
+    /// takes the controls of her character with it.
+    ///
+    /// From the 360 code: getting in posts a seat message of type 3 and
+    /// getting out one of type 7 (0x82174E58), and her controls change
+    /// hands with a message each (0x8243A398, 0x824385F8). The order of
+    /// those two is inferred: what she leaves, then what she takes.
+    pub fn set_aboard(&mut self, guid: u32, vehicle: Option<u32>, instantly: bool) {
+        let Some(o) = self.objects.get_mut(&guid) else {
+            return;
+        };
+        let was = std::mem::replace(&mut *o.vehicle, vehicle);
+        o.seated_instantly = instantly;
+        if was == vehicle {
+            return;
+        }
+        for (v, into) in [(was, false), (vehicle, true)] {
+            if let Some(v) = v {
+                self.queues.post(Message::Seat(SeatMove {
+                    rider: guid,
+                    vehicle: v,
+                    into,
+                    instantly,
+                }));
+            }
+        }
+        if Some(guid) == self.player && was.is_some() != vehicle.is_some() {
+            let (left, taken) = if vehicle.is_some() {
+                ("human", "vehicle")
+            } else {
+                ("vehicle", "human")
+            };
+            self.queues.post(Message::Controls(left, false));
+            self.queues.post(Message::Controls(taken, true));
+        }
+    }
+
+    /// Object `guid` dies, killed by `killer` if that is known, and the
+    /// events are told; false if it was dead already or isn't there. From
+    /// the 360 code: one death message a life (0x82232558, kept to one by
+    /// bit 0x80 of +0x1A of the object's hibernation record), after the
+    /// damage that did it.
+    pub fn dies(&mut self, guid: u32, killer: Option<u32>) -> bool {
+        let Some(o) = self.objects.get_mut(&guid) else {
+            return false;
+        };
+        o.health = 0.0;
+        if !std::mem::replace(&mut o.alive, false) {
+            return false;
+        }
+        if killer.is_some() {
+            o.killer = killer;
+        }
+        let killer = o.killer;
+        self.queues.post(Message::Hurt(guid));
+        self.queues.post(Message::Died(guid, killer));
+        true
+    }
+
+    /// `cargo` now hangs from `carrier`'s winch, or from nobody's, and the
+    /// events are told. From the 360 code: hooking on posts 1
+    /// (0x82195E58), letting go 2 (0x82195FF8).
+    pub fn set_winch(&mut self, cargo: u32, carrier: Option<u32>) {
+        let was = self.winch.insert(cargo, carrier).flatten();
+        if was == carrier {
+            return;
+        }
+        for (carrier, attached) in [(was, false), (carrier, true)] {
+            if let Some(carrier) = carrier {
+                self.queues.post(Message::Winch {
+                    carrier,
+                    cargo,
+                    attached,
+                });
+            }
+        }
+    }
+
+    /// The game goes into `state`, and the events are told of the one it
+    /// left (0x82217578) and this one (0x822174A0).
+    pub fn enter_state(&mut self, state: &str) {
+        let was = std::mem::replace(&mut self.game_state, state.to_owned());
+        if !was.eq_ignore_ascii_case(state) {
+            self.queues.post(Message::GameState(was, false));
+            self.queues.post(Message::GameState(state.to_owned(), true));
+        }
     }
 
     pub fn labels_changed(&mut self) {
@@ -2202,14 +2268,20 @@ impl ScriptWorld {
         let key = name_key(&object.name);
         let kept = self.names_in_step();
         self.labels_changed();
-        self.life_changed();
-        if object.vehicle.is_some() {
-            self.riders.push(guid);
-        }
+        let seated = (*object.vehicle, object.seated_instantly);
         if self.objects.insert(guid, object).is_some() {
             self.hib.forget(guid);
         }
         self.hib.came.push(guid);
+        if let (Some(vehicle), instantly) = seated {
+            self.riders.push(guid);
+            self.queues.post(Message::Seat(SeatMove {
+                rider: guid,
+                vehicle,
+                into: true,
+                instantly,
+            }));
+        }
         self.names_stepped(kept, |by| by.entry(key).or_default().push(guid));
     }
 
@@ -2218,9 +2290,9 @@ impl ScriptWorld {
     pub fn take_object(&mut self, guid: u32) -> Option<Object> {
         let kept = self.names_in_step();
         self.labels_changed();
-        self.life_changed();
         let gone = self.objects.remove(&guid);
         if let Some(o) = &gone {
+            self.queues.post(Message::Removed(guid));
             // Its own relations go with it (inferred: the 360 keeps them
             // by the object): loaded again, it is regarded as its army.
             let own = RelationSide::One(guid);
@@ -2290,9 +2362,8 @@ impl ScriptWorld {
         name: Option<u32>,
     ) {
         if let Some(o) = self.objects.get_mut(&guid) {
-            *o.vehicle = Some(vehicle);
-            o.seated_instantly = instant;
             o.not_driving = not_driving;
+            self.set_aboard(guid, Some(vehicle), instant);
             self.riders.push(guid);
             self.seats.sit(guid, vehicle, name, !not_driving);
         }
@@ -2884,16 +2955,6 @@ impl World for ScriptWorld {
             .map_or(*o.position, |v| *v.position);
         Some(!o.hidden && at[1] > HIDDEN_BELOW && camera.sees(at) && !self.unseen.contains(&guid))
     }
-    fn seated_instantly(&self, guid: u32) -> bool {
-        self.objects.get(&guid).is_some_and(|o| o.seated_instantly)
-    }
-    /// Those seated as of the last hibernation update (which lists them
-    /// all, [`ScriptWorld::update_hibernation`]) and since, through
-    /// [`ScriptWorld::seat_named`] and [`ScriptWorld::insert`]; and the
-    /// player, whose seat the game sets straight.
-    fn seated(&self) -> Option<Vec<u32>> {
-        Some(self.riders.iter().copied().chain(self.player).collect())
-    }
     fn labels(&self, guid: u32) -> Vec<u32> {
         self.objects
             .get(&guid)
@@ -2912,9 +2973,6 @@ impl World for ScriptWorld {
             .and_then(|v| self.objects.get(&v))
             .map_or(*o.position, |v| *v.position);
         Some(region.contains([at.position[0], at.position[2]], at.yaw, p[0], p[2]))
-    }
-    fn winch(&self, cargo: u32) -> Option<Option<u32>> {
-        self.winch.get(&cargo).copied()
     }
     fn labelled(&self, label: &str) -> Vec<u32> {
         let alternatives = crate::events::class_alternatives(label);
@@ -2957,38 +3015,8 @@ impl World for ScriptWorld {
         let at = std::ptr::from_ref(self) as u64;
         Some(self.labels_generation ^ ((self.objects.len() as u64) << 40) ^ at.rotate_left(20))
     }
-    fn death_epoch(&self) -> Option<u64> {
-        // A death, a revival, a removal or a newcomer moves it: counted as
-        // they happen ([`ScriptWorld::life_changed`]). Counting the dead
-        // went over every object each update (85,500 with ChiCon002's
-        // layers in: 0.45 ms a tick). The count and those that left play
-        // alive also move it, for a map changed straight.
-        let n = self.objects.len() as u64;
-        Some(
-            self.life_changes.wrapping_mul(0x9e37_79b9_7f4a_7c15)
-                ^ (n << 40)
-                ^ self.removed_alive.len() as u64,
-        )
-    }
-    fn physics_event(&self, object: u32, name: &str) -> Option<bool> {
-        match name {
-            "gatefullyclosed" => Some(self.shut.contains(&object)),
-            "gatestuck" => Some(false),
-            "vehiclesinking" => Some(self.sunk.contains(&object)),
-            _ => None,
-        }
-    }
-
-    fn game_state(&self) -> Option<String> {
-        Some(self.game_state.clone())
-    }
-
     fn named(&self, name: &str) -> Option<u32> {
         self.by_name(name)
-    }
-
-    fn action_done(&self, guid: u32) -> bool {
-        self.hijack.action_done(guid)
     }
 
     fn hijack_presses(&self) -> &[(f64, u32)] {
@@ -3000,16 +3028,7 @@ impl World for ScriptWorld {
     }
 
     fn take_messages(&mut self, channel: u8, most: usize) -> Vec<crate::events::Message> {
-        use crate::events::{Message, take};
-        match channel {
-            6 => take(&mut self.context_presses, most, Message::Context),
-            11 => take(&mut self.animation_events, most, |(g, e)| {
-                Message::Clip(g, e)
-            }),
-            14 => take(&mut self.state_changes, most, Message::State),
-            17 => take(&mut self.weapon_events, most, Message::Weapon),
-            _ => Vec::new(),
-        }
+        self.queues.take(channel, most)
     }
 
     fn hijack_held_since(&self, button: u32) -> Option<f64> {
@@ -3064,7 +3083,7 @@ pub fn arrived(world: &Shared, guid: u32, at: [f32; 3]) -> Vec<mlua::Error> {
             }
         }
         for g in cargo {
-            w.winch.insert(g, None);
+            w.set_winch(g, None);
             w.commands.push(Command::Move {
                 guid: g,
                 position: at,
@@ -3583,7 +3602,6 @@ fn install_ported(
         let health = (o.max_health * fraction).min(o.max_health).max(0.0);
         o.health = health;
         o.alive = true;
-        w.life_changed();
         // From the 360 code (0x8222C9B8, which the native calls): every
         // node's health back to its most.
         if let Some(t) = w.node_tables.get_mut(&guid) {
@@ -4828,7 +4846,12 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
             health
         };
         let health = capped.max(0.0);
-        o.health = health;
+        let hurt = health < std::mem::replace(&mut o.health, health);
+        if hurt {
+            // From the 360 code: health set lower goes as damage
+            // (0x824B34E0); set higher it is only set.
+            w.queues.post(Message::Hurt(guid));
+        }
         w.commands.push(Command::SetHealth { guid, health });
         values([Value::Boolean(true)])
     })?;
@@ -4857,14 +4880,7 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
     })?;
     add(&object, "Kill", |w, _, a| {
         if let Some(guid) = id(a.first()) {
-            let mut died = false;
-            if let Some(o) = w.objects.get_mut(&guid) {
-                died = o.alive;
-                o.alive = false;
-                o.health = 0.0;
-            }
-            w.life_changed();
-            if died {
+            if w.dies(guid, None) {
                 w.script_killed.push(guid);
             }
             w.commands.push(Command::Kill(guid));
@@ -4886,7 +4902,6 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
             _ => None,
         });
         if let Some(guid) = gate {
-            w.shut.remove(&guid);
             w.commands.push(Command::OpenGate(guid));
         }
         values([])
@@ -4899,7 +4914,10 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
             _ => None,
         });
         if let Some(guid) = gate {
-            w.shut.insert(guid);
+            // Fully closed at once (inferred: nothing here waits for the
+            // gate to have swung; the 360 sends this as it shuts,
+            // 0x82161460).
+            w.queues.post(Message::Physics(guid, "gatefullyclosed"));
             w.commands.push(Command::CloseGate(guid));
         }
         values([])
@@ -5295,7 +5313,7 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
     // Winches: cargo hangs under a helicopter until it is let go.
     add(&object, "AttachCargoToWinch", |w, _, a| {
         if let (Some(cargo), Some(carrier)) = (id(a.first()), id(a.get(1))) {
-            w.winch.insert(cargo, Some(carrier));
+            w.set_winch(cargo, Some(carrier));
             w.commands.push(Command::Winch {
                 cargo,
                 carrier: Some(carrier),
@@ -5307,7 +5325,7 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
         if let Some(cargo) = id(a.first())
             && w.winch.get(&cargo).is_some_and(Option::is_some)
         {
-            w.winch.insert(cargo, None);
+            w.set_winch(cargo, None);
             w.commands.push(Command::Winch {
                 cargo,
                 carrier: None,
@@ -5844,10 +5862,9 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
     add(&vehicle, "Exit", |w, _, a| {
         if let Some(guid) = id(a.get(1)).or_else(|| id(a.first())) {
             if let Some(o) = w.objects.get_mut(&guid) {
-                *o.vehicle = None;
-                o.seated_instantly = false;
                 o.not_driving = false;
             }
+            w.set_aboard(guid, None, false);
             w.seats.leave(guid);
             w.commands.push(Command::ExitVehicle(guid));
         }
@@ -6392,12 +6409,11 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
             let a = i as f32 * 0.7;
             let position = [at[0] + 4.0 * a.sin(), at[1], at[2] + 4.0 * a.cos()];
             if let Some(o) = w.objects.get_mut(&g) {
-                *o.vehicle = None;
-                o.seated_instantly = false;
                 o.not_driving = false;
                 *o.position = position;
                 o.rotation = None;
             }
+            w.set_aboard(g, None, false);
             w.commands.push(Command::ExitVehicle(g));
             w.commands.push(Command::Move { guid: g, position });
         }
@@ -7301,7 +7317,7 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
     add(&sys, "RequestGameState", |w, _, a| {
         if let Some(Value::String(s)) = a.first() {
             let state = s.to_string_lossy();
-            w.game_state = state.clone();
+            w.enter_state(&state);
             w.commands.push(Command::GameState(state));
         }
         // From the 360 code (0x82344710): true.
@@ -9471,33 +9487,10 @@ mod tests {
         );
         assert_eq!(seen(&host), ["in"]);
         // Out again, and the list made afresh by the next hibernation pass.
-        *world.borrow_mut().objects.get_mut(&250).unwrap().vehicle = None;
+        world.borrow_mut().set_aboard(250, None, false);
         world.borrow_mut().update_hibernation_by(STILL);
         events.update_shared(0.1, &world);
         assert_eq!(seen(&host), ["in", "out"]);
-    }
-
-    #[test]
-    fn the_death_epoch_moves_as_objects_die_revive_come_and_go_only() {
-        use crate::events::World as _;
-        let (host, world) = setup();
-        let epoch = || world.borrow().death_epoch();
-        let still = epoch();
-        *world.borrow_mut().objects.get_mut(&50).unwrap().position = [5.0; 3];
-        assert_eq!(epoch(), still, "a move is no death");
-        host.lua().load("Object.Kill(50)").exec().unwrap();
-        let killed = epoch();
-        assert_ne!(killed, still);
-        host.lua().load("Object.Revive(50)").exec().unwrap();
-        assert_ne!(epoch(), killed, "back to life");
-        let revived = epoch();
-        world
-            .borrow_mut()
-            .insert(77, Object::new("Crate", [0.0; 3]));
-        assert_ne!(epoch(), revived, "a newcomer");
-        let came = epoch();
-        world.borrow_mut().remove_object(77);
-        assert_ne!(epoch(), came, "gone");
     }
 
     #[test]
@@ -9810,7 +9803,7 @@ mod tests {
         events.update_shared(0.5, &world);
         let left: Option<String> = host.lua().globals().get("left").unwrap();
         assert_eq!(left, None);
-        world.borrow_mut().game_state = "Game".into();
+        world.borrow_mut().enter_state("Game");
         events.update_shared(0.5, &world);
         let left: String = host.lua().globals().get("left").unwrap();
         // Nothing of the engine's own follows the data (as the 360).
@@ -10657,7 +10650,6 @@ mod tests {
                 w.insert(g, Object::new(n, [0.0; 3]));
             }
             w.objects.get_mut(&0x1000_1d9e).unwrap().alive = false;
-            w.life_changed();
             w.squad_units = HashMap::from([
                 (0x1000_1d77, squad),
                 (0x1000_1d9b, squad),
@@ -10923,6 +10915,16 @@ mod tests {
                 heard = nil
                 local copter, post = Sys.StringToGuid("80"), Sys.StringToGuid("82")
                 Object.AttachCargoToWinch(post, copter)
+                "#,
+            )
+            .exec()
+            .unwrap();
+        // It was hooked on a while ago.
+        events.update_shared(0.1, &world);
+        host.lua()
+            .load(
+                r#"
+                local post = Sys.StringToGuid("82")
                 Event.Create(Event.ObjectWinched, {post, 0, "any"}, function(c)
                     heard = Object.IsWinched(c) == nil and "free" or "held"
                 end)
@@ -11147,72 +11149,45 @@ mod tests {
         assert_eq!((w.died(80), w.died(81)), (false, true));
     }
 
-    /// The death epoch `ObjectDeath` waits on moves with a death, a
-    /// removal and a newcomer, and not otherwise.
+    // From the 360 code: one death message a life, with the damage that
+    // did it; taken out of the world is told apart from that.
     #[test]
-    fn the_death_epoch_moves_when_something_dies_or_leaves() {
-        use crate::events::World as _;
+    fn a_death_and_a_removal_are_each_told_once() {
         let (host, world) = setup();
-        {
+        let told = || {
             let mut w = world.borrow_mut();
-            w.insert(80, Object::new("JetCon001_BunkerBuster03", [0.0; 3]));
-            w.insert(81, Object::new("VZ Soldier", [0.0; 3]));
-        }
-        let epoch = || world.borrow().death_epoch().unwrap();
-        let a = epoch();
-        assert_eq!(epoch(), a, "nothing happened");
+            [0, 1, 2].map(|c| w.queues.take(c, 9))
+        };
+        told();
         host.lua()
-            .load("Object.Kill(Pg.GetGuidByName('VZ Soldier'))")
+            .load("Object.SetHealth(50, 1) Object.Kill(50) Object.Kill(50)")
             .exec()
             .unwrap();
-        let b = epoch();
-        assert_ne!(b, a, "a death");
+        let hurt = Message::Hurt(50);
+        assert_eq!(
+            told(),
+            [
+                vec![hurt.clone(), hurt],
+                vec![],
+                vec![Message::Died(50, None)]
+            ]
+        );
         host.lua()
-            .load("Object.Remove(Pg.GetGuidByName('JetCon001_BunkerBuster03'))")
+            .load("Object.Remove(50) Object.Remove(50)")
             .exec()
             .unwrap();
-        let c = epoch();
-        assert_ne!(c, b, "a removal");
-        world
-            .borrow_mut()
-            .insert(82, Object::new("VZ Soldier", [0.0; 3]));
-        assert_ne!(epoch(), c, "a newcomer");
+        assert_eq!(told(), [vec![], vec![Message::Removed(50)], vec![]]);
     }
 
     #[test]
-    fn a_gate_the_scripts_shut_is_fully_closed_until_opened() {
+    fn a_gate_the_scripts_shut_is_told_fully_closed() {
         let (host, world) = setup();
-        let closed = |w: &Rc<RefCell<ScriptWorld>>| w.borrow().physics_event(7, "gatefullyclosed");
-        assert_eq!(closed(&world), Some(false));
         host.lua().load("Object.CloseGate(7)").exec().unwrap();
-        assert_eq!(closed(&world), Some(true));
-        assert_eq!(world.borrow().physics_event(7, "gatestuck"), Some(false));
         host.lua().load("Object.OpenGate(7)").exec().unwrap();
-        assert_eq!(closed(&world), Some(false));
         assert_eq!(
-            world.borrow().physics_event(7, "vehiclesinking"),
-            Some(false)
+            world.borrow_mut().queues.take(15, 9),
+            [Message::Physics(7, "gatefullyclosed")]
         );
-        world.borrow_mut().sunk.insert(7);
-        assert_eq!(
-            world.borrow().physics_event(7, "vehiclesinking"),
-            Some(true)
-        );
-    }
-
-    /// A vehicle that sank and went with its layer comes back afloat: its
-    /// `VehicleSinking` watcher doesn't go off at once (OilCon021's mail
-    /// truck after a Retry).
-    #[test]
-    fn a_sunk_vehicle_loaded_again_has_not_sunk() {
-        let (_host, world) = setup();
-        let mut w = world.borrow_mut();
-        w.insert(77, Object::new("MailTruck", [0.0; 3]));
-        w.sunk.insert(77);
-        assert_eq!(w.physics_event(77, "vehiclesinking"), Some(true));
-        w.take_object(77);
-        w.insert(77, Object::new("MailTruck", [0.0; 3]));
-        assert_eq!(w.physics_event(77, "vehiclesinking"), Some(false));
     }
 
     #[test]

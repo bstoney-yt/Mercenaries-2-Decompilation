@@ -486,11 +486,11 @@ Measured by reading `m2-game` `events.rs` (`check`) and `hijack.rs`
   - It passes a filter's matches as one list, not as separate values.
     The scripts read a list (see the comment there), so check how the
     script-side wrapper packs them before changing it.
-- **Boundary and state kinds:** `Boundary`, `GameStateChange` and
-  `Player` hold while a state is true. On the 360 they fire on a change.
+- **Boundary:** it holds while a state is true. On the 360 it fires on a
+  change.
 - **ObjectInSeat:**
-  - The port reads `i` and `o` as instant in and out. On the 360 they are
-    moves between seats.
+  - The port reads `i` and `o` as put in or out at once by a script. On
+    the 360 they are moves between seats.
   - It ignores the seat letters.
   - It passes two values, not five.
 - **Other kinds:**
@@ -514,8 +514,7 @@ Measured by reading `m2-game` `events.rs` (`check`) and `hijack.rs`
 2. Candidates for a non-list filter: props, cars, tanks, helicopters,
    boats and kind 12 in the radius box (256 at most); humans only on foot;
    a vehicle counts for itself and for each matching rider.
-3. `Boundary`, `GameStateChange` and `Player` fire on a change, not while
-   a state holds; `Boundary` passes target, region, "enter"/"exit", and
+3. `Boundary` fires on a change, not while a state holds; it passes target, region, "enter"/"exit", and
    with `still` waits until the target is still.
 4. `ObjectInSeat`: seat letters d/p/g/c/a by the seat record's flags;
    moves e/x and transfers i (into) / o (out of); the late "got in" for
