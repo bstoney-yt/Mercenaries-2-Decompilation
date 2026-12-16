@@ -1634,7 +1634,7 @@ only a player's character.
 - Passers-by at fixed points, coming in at the far ring's outer edge
   (`npc.rs`, queue 35).
 - **People on foot stop at water out of their depth** (`Npc::move_dry`,
-  `npc.rs`; PR #1479): nobody but the player takes a step whose ground is
+  `npc.rs`; kept by #1479): nobody but the player takes a step whose ground is
   more than half their height under the water, and one already in it goes
   no deeper; the water is looked for `SEA_LOOK` (8 m) down. Those in the
   air fall in.
