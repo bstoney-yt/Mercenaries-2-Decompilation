@@ -246,6 +246,7 @@ fn run(o: &Options) -> Result<()> {
     if o.start {
         println!();
         println!("start");
+        mission.retry_teleports();
         mission.start();
         print(&mut mission);
     }

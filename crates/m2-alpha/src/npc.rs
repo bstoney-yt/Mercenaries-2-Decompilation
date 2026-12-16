@@ -215,6 +215,16 @@ impl Arms {
 /// ([`crate::combat::Combat::carried_hints`]).
 pub const HER_ON_FOOT: Arms = Arms::Person([Some(STAND_IN), None]);
 
+/// One side of a relation the scripts set for one person
+/// ([`People::set_own_relations`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Regards {
+    /// An army, by the faction manager's abbreviation.
+    Army(&'static str),
+    /// One person, by their guid.
+    One(u32),
+}
+
 /// The first number in a mind's attack slot of a vehicle, the rest going
 /// by [`People::vehicle_subjects`]'s order.
 pub const VEHICLES: u32 = 0x4000_0000;
@@ -7052,6 +7062,8 @@ pub struct People {
     pub hostile: Option<HashSet<&'static str>>,
     /// How the factions regard each other ([`People::set_relations`]).
     relations: HashMap<(&'static str, &'static str), f32>,
+    /// Those set for one person ([`People::set_own_relations`]).
+    own_relations: HashMap<(Regards, Regards), f32>,
     /// The armies' vehicles about, for those at war with them to see;
     /// their order may change, so a soldier's hold on one lasts a look.
     pub vehicle_subjects: Vec<VehicleSubject>,
@@ -7982,6 +7994,45 @@ impl People {
             .map_or(0.0, |(_, r)| *r)
     }
 
+    /// What the scripts set between one person and an army or another
+    /// person (`Ai.SetRelation`), in order, by their guids.
+    pub fn set_own_relations(&mut self, own: HashMap<(Regards, Regards), f32>) {
+        if self.own_relations != own {
+            eprintln!("people: {} relations set for one person", own.len());
+            self.own_relations = own;
+        }
+    }
+
+    /// How the one of guid `from` (of army `side`) regards the one of guid
+    /// `to` (of army `f`), where the scripts set it for either of them
+    /// alone: each tried before their army, the one regarded first (from
+    /// the 360 code, 0x822F02C0).
+    fn own_relation(
+        &self,
+        (from, side): (Option<u32>, &'static str),
+        (to, f): (Option<u32>, &'static str),
+    ) -> Option<f32> {
+        if self.own_relations.is_empty() {
+            return None;
+        }
+        let sides = |g: Option<u32>, army| [g.map(Regards::One), Some(Regards::Army(army))];
+        let to = sides(to, f);
+        sides(from, side)
+            .into_iter()
+            .flatten()
+            .flat_map(|a| to.into_iter().flatten().map(move |b| (a, b)))
+            .find_map(|pair| self.own_relations.get(&pair).copied())
+    }
+
+    /// Whether person `i` may attack the one of guid `who`, of army `f`:
+    /// as the scripts set it for that person alone, else as any of `f`.
+    fn hostile_to(&self, i: usize, who: Option<u32>, f: &'static str) -> bool {
+        let n = &self.npcs[i];
+        n.faction
+            .and_then(|side| self.own_relation((n.spawn, side), (who, f)))
+            .map_or_else(|| self.hostile(i, f), m2_engine::ai_target::attacks)
+    }
+
     /// Whether person `i` may attack those of army `f` now: by their own
     /// attitude to it once they have perceived one of them, else by their
     /// army's relation.
@@ -8090,12 +8141,17 @@ impl People {
 
     /// Those army `side` is at war with near `at`: people and vehicles,
     /// each with their number, where they are and their `Visibility`.
-    pub fn foes_of(&self, side: &str, at: Vec3) -> Vec<(u32, Vec3, f32)> {
+    pub fn foes_of(&self, side: &'static str, at: Vec3) -> Vec<(u32, Vec3, f32)> {
         let mut foes: Vec<(u32, Vec3, f32)> = self
             .npcs
             .iter()
             .filter(|n| n.alive && n.landed)
-            .filter(|n| n.faction.is_some_and(|f| self.at_war(side, f)))
+            .filter(|n| {
+                n.faction.is_some_and(|f| {
+                    self.own_relation((None, side), (n.spawn, f))
+                        .map_or_else(|| self.at_war(side, f), m2_engine::ai_target::attacks)
+                })
+            })
             .map(|n| (n.shooter, n.chest(), n.ai.visibility))
             .chain(
                 self.vehicle_subjects
@@ -8265,7 +8321,7 @@ impl People {
             .collect();
         for j in near {
             self.perceive(j, side);
-            if self.hostile(j, side) {
+            if self.hostile_to(j, self.npcs[i].spawn, side) {
                 self.npcs[j].heard = Some(by);
             }
         }
@@ -8657,7 +8713,7 @@ impl People {
 
     pub fn enemies(&self, i: usize, j: usize) -> bool {
         match (self.npcs[i].faction, self.npcs[j].faction) {
-            (Some(a), Some(b)) => a != b && self.hostile(i, b),
+            (Some(a), Some(b)) => a != b && self.hostile_to(i, self.npcs[j].spawn, b),
             _ => false,
         }
     }
@@ -8735,7 +8791,7 @@ impl People {
     /// and goes for the one their attack slot settles on
     /// ([`m2_engine::ai_target`]).
     fn war(&mut self, physics: &Physics, threat: Option<Vec3>, dt: f32) {
-        type Subject = (u32, &'static str, Vec3, f32, Arms, usize);
+        type Subject = (u32, &'static str, Vec3, f32, Arms, usize, Option<u32>);
         use m2_engine::ai_target::{LOOKS_PER_FRAME, lane};
         // Each subject's perception lane, by its speed (0x822F1198; how
         // new it is and the record's flags are not kept: taken as old
@@ -8755,6 +8811,7 @@ impl People {
                     n.ai.visibility,
                     arms,
                     lane_of(speed),
+                    n.spawn,
                 ))
             })
             .chain(self.vehicle_subjects.iter().enumerate().map(|(i, v)| {
@@ -8769,6 +8826,7 @@ impl People {
                     v.visibility,
                     arms,
                     lane_of(v.speed),
+                    None,
                 )
             }))
             .collect();
@@ -8849,7 +8907,7 @@ impl People {
             let at = self.npcs[i].chest();
             let held = self.npcs[i].slot.who.filter(|&w| w != HER);
             let foe = held.and_then(|w| all.iter().find(|c| c.0 == w));
-            if held.is_some() && foe.is_none_or(|c| !self.hostile(i, c.1)) {
+            if held.is_some() && foe.is_none_or(|c| !self.hostile_to(i, c.6, c.1)) {
                 let n = &mut self.npcs[i];
                 n.slot.clear();
                 n.foe_at = None;
@@ -8899,6 +8957,7 @@ impl People {
                         c.4,
                         due[c.5],
                         c.3,
+                        c.6,
                     )
                 })
                 .filter(|c| c.0 <= c.4 || Some(c.1) == heard || Some(c.1) == shot)
@@ -8911,16 +8970,16 @@ impl People {
             // he is again (the records outlast the attitude).
             let calm: Vec<u32> = seen
                 .iter()
-                .filter(|c| !self.hostile(i, c.3) && known.contains(&c.1))
+                .filter(|c| !self.hostile_to(i, c.8, c.3) && known.contains(&c.1))
                 .map(|c| c.1)
                 .collect();
-            seen.retain(|c| self.hostile(i, c.3));
+            seen.retain(|c| self.hostile_to(i, c.8, c.3));
             let n = &mut self.npcs[i];
             keep.extend(calm);
             let current = n.foe_at.map(|f| f.distance(at));
             let alert = n.alert;
             let hot = n.heat.factor();
-            for (d, who, chest, _, far, arms, fresh, visibility) in seen {
+            for (d, who, chest, _, far, arms, fresh, visibility, _) in seen {
                 let in_slot = n.slot.who == Some(who);
                 n.foe_reach = Some(far);
                 let perceived = shot == Some(who) || heard == Some(who);
@@ -15109,6 +15168,43 @@ pub(crate) mod tests {
             }
             assert_eq!(people.npcs[0].foe_at.is_some(), gone_for, "{visibility}");
         }
+    }
+
+    /// OilCon002: the scripts set the Venezuelans at 0 to the hostage, who
+    /// is of an army they fight. They leave that one be, and still go for
+    /// the next of that army; set at -100, they go for them too.
+    #[test]
+    fn one_set_at_peace_by_the_scripts_is_left_be() {
+        let physics = ground();
+        let mut people = People::default();
+        for (k, z) in [0.0, 15.0, 30.0].into_iter().enumerate() {
+            let post = Brain::Post { facing: 0.0 };
+            let mut n = Npc::new(k, &rig(), Vec3::new(0.0, 1.0, z), 0.0, post, Some(1));
+            n.faction = Some(if k == 0 { "Vza" } else { "Oil" });
+            n.gun = (k == 0).then(rifle);
+            n.spawn = Some(100 + k as u32);
+            n.landed = true;
+            n.soldier = false;
+            n.character.position = Vec3::new(if k == 2 { 3.0 } else { 0.0 }, 0.0, z);
+            people.npcs.push(n);
+        }
+        people.set_relations([(("Vza", "Oil"), -80.0)].into_iter().collect());
+        let set = |r: f32| HashMap::from([((Regards::Army("Vza"), Regards::One(101)), r)]);
+        let settle = |p: &mut People| {
+            for _ in 0..40 {
+                p.war(&physics, None, 0.25);
+            }
+            p.npcs[0].slot.who
+        };
+        let (hostage, soldier) = (people.npcs[1].shooter, people.npcs[2].shooter);
+        assert_eq!(settle(&mut people), Some(hostage), "the nearest");
+        people.set_own_relations(set(0.0));
+        assert!(!people.enemies(0, 1) && people.enemies(0, 2));
+        assert_eq!(settle(&mut people), Some(soldier));
+        let foes = people.foes_of("Vza", Vec3::ZERO);
+        assert_eq!(foes.iter().map(|f| f.0).collect::<Vec<_>>(), [soldier]);
+        people.set_own_relations(set(-100.0));
+        assert!(people.enemies(0, 1));
     }
 
     #[test]
