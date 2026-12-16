@@ -752,7 +752,7 @@ sender) and `DieAnimatedRagdoll`.
 
 ### M4
 
-**Partly closed 2026-11-27.** From the 360 code, for the player and the people alike (`on_foot::swim`): out of their depth with the water half the standing capsule over the feet (0x82171330); standing once the ground holds the swim shape more than the capsule radius over the water (0x821715F8), and only where the standing capsule fits (`HumanPhys_ApplyStance` 0x82178110 tries it through `HumanPhys_SetShape` 0x8217C870 and leaves them swimming when anything is within 0.01 m, `Physics::room_to_stand`); each step's velocity half way to the stick times the full swimming speed, and half way to the gap to the surface (0x82171634..0x821716FC); the full speed is the larger of `SwimRunSpeed` and `SwimSprintSpeed` (0x82177830); and the turn in the water is the ground's, `MaxRotationSpeed` (0x8217BB60). The stroke is picked by the `Swim` locomotion node's own thresholds, halfway between the swimming paces (0x827F9920, `npc::swim_stroke`), and plays as a gait does (2026-12-10); the model is drawn at the proxy's position with no sink (`HumanPhys_GetTransform` 0x82178338), so the invented `SWIM_FLOAT` (0.35 m) is gone. Where people swim (2026-12-10): no AI code looks for a shore; the path planner lifts points under the water to its surface (0x822E4120), so a swimmer goes on to their task's goal (`Npc::swim_goal`). Still inferred: the straight way there (the planner's probes round obstacles are not ported). Who swims (2026-12-15): only a person without an `Ai` record (the heroes among them). The rest, 253 of the 297 person templates, get `Object.Kill`'s event each step they are in a swimming state (0x8217C4A8, `on_foot::swim::drowns`); seen in Xenia at OilCon020's dock, where three of three men put in deep water died as they began to swim, and Mattias beside them did not. Different still: a dead body in the water bobs at the surface there, and has no buoyancy of its own here; and here a walker is stopped at the edge of water out of his depth (invented), which the 360 leaves to its paths. The record below is the 2026-10-26 audit.
+**Partly closed 2026-11-27.** From the 360 code, for the player and the people alike (`on_foot::swim`): out of their depth with the water half the standing capsule over the feet (0x82171330); standing once the ground holds the swim shape more than the capsule radius over the water (0x821715F8), and only where the standing capsule fits (`HumanPhys_ApplyStance` 0x82178110 tries it through `HumanPhys_SetShape` 0x8217C870 and leaves them swimming when anything is within 0.01 m, `Physics::room_to_stand`); each step's velocity half way to the stick times the full swimming speed, and half way to the gap to the surface (0x82171634..0x821716FC); the full speed is the larger of `SwimRunSpeed` and `SwimSprintSpeed` (0x82177830); and the turn in the water is the ground's, `MaxRotationSpeed` (0x8217BB60). The stroke is picked by the `Swim` locomotion node's own thresholds, halfway between the swimming paces (0x827F9920, `npc::swim_stroke`), and plays as a gait does (2026-12-10); the model is drawn at the proxy's position with no sink (`HumanPhys_GetTransform` 0x82178338), so the invented `SWIM_FLOAT` (0.35 m) is gone. Where people swim (2026-12-10): no AI code looks for a shore; the path planner lifts points under the water to its surface (0x822E4120), so a swimmer goes on to their task's goal (`Npc::swim_goal`). Still inferred: the straight way there (the planner's probes round obstacles are not ported). Who swims (2026-12-15): only a person without an `Ai` record (the heroes among them). The rest, 253 of the 297 person templates, get `Object.Kill`'s event each step they are in a swimming state (0x8217C4A8, `on_foot::swim::drowns`); seen in Xenia at OilCon020's dock, where three of three men put in deep water died as they began to swim, and Mattias beside them did not. Different still: a dead body in the water bobs at the surface there, and has no buoyancy of its own here; and here a walker is stopped at the edge of water out of his depth (invented, see Still invented), where the 360's path code has no such rule. The record below is the 2026-10-26 audit.
 
 **Swimming** · Animation/movement · P3
 
@@ -1633,6 +1633,27 @@ only a player's character.
 **From the deep reads (rounds 56 to 77)**, ranked in the port queue above:
 - Passers-by at fixed points, coming in at the far ring's outer edge
   (`npc.rs`, queue 35).
+- **People on foot stop at water out of their depth** (`Npc::move_dry`,
+  `npc.rs`; kept by #1479): nobody but the player takes a step whose ground is
+  more than half their height under the water, and one already in it goes
+  no deeper; the water is looked for `SEA_LOOK` (8 m) down. Those in the
+  air fall in.
+  Why it can't be traced: the 360 was read for a rule that does this and
+  its path code has none. The search puts each of its points on the ground
+  and lifts one under the water to the surface (0x822E4120, marked as
+  water, kind 2); where corners are added the mark is only told apart from
+  "stands on a body" (0x822E6BC0), and the first points (0x822E6600), the
+  split of a long edge (0x822E6EA8) and the edge test (0x822E7688,
+  0x822E6FD8) don't look at it. So water is a floor to walk on. The
+  water-height lookup (0x821D28D8) has no other reader in the search or
+  the follower (0x822E2770); `AiWaterZone` (0x83653C00) is loaded and has
+  no reader found. Inferred: its people stay dry by where they are sent:
+  of the 1,399 authored paths none found crosses deep water on foot.
+  Why it is needed: people here are also moved by ways that aren't all the
+  360's (the passers-by above, for one), and since a person the
+  game runs dies as they start to swim, one wrong step would kill them.
+  Not checked: whether some shores have shapes of their own that stop
+  people in the 360, and how many would walk in here without this.
 
 **Cameras**
 - Mouse look on the ragdoll, binocular and scope cameras: a π rad/s turn
