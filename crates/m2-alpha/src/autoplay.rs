@@ -1031,6 +1031,16 @@ pub fn keep_goal(keep: &[Keep], here: Vec3, goal: Vec3) -> Vec3 {
     Vec3::new(out.x, goal.y, out.z)
 }
 
+/// Where she heads circling `at`, `a` radians round it, from `here`: not
+/// out of her bounds, which leave her less room than the circle takes
+/// ([`KEEP_MARGIN`]). `None` with no way on inside them: she stands till the
+/// circle comes round, as heading for her own spot is heading due north
+/// (the `region` scene's check on 2dbcd4da: out over the north edge).
+fn circle_spot(keep: &[Keep], here: Vec3, at: Vec3, a: f32) -> Option<Vec3> {
+    let spot = keep_goal(keep, here, at + Vec3::new(a.sin(), 0.0, a.cos()) * CIRCLE);
+    ((spot - here).with_y(0.0).length() > 0.1).then_some(spot)
+}
+
 /// Where to go to be in `region` when its marker stands at `at`: the
 /// nearest spot to it with [`ARRIVE`] and a metre round it all inside, as
 /// she stops that near where she is going. A marker may stand on the
@@ -3747,13 +3757,10 @@ impl Autoplay {
                 return Intent::default();
             }
             let a = (self.clock - since) * 0.6;
-            // Not out of her bounds: they leave her less room than the circle
-            // takes ([`KEEP_MARGIN`]).
-            target = keep_goal(
-                &self.keep,
-                here,
-                at + Vec3::new(a.sin(), 0.0, a.cos()) * CIRCLE,
-            );
+            match circle_spot(&self.keep, here, at, a) {
+                Some(spot) => target = spot,
+                None => return Intent::default(),
+            }
         }
         let Some(p) = game.scene.player.as_ref() else {
             return Intent::default();
@@ -8701,6 +8708,37 @@ mod tests {
             matches!(use_step(3.0, 4.0, false, false), UseStep::CloseIn(a) if (a - USE_FROM * 0.6).abs() < 1e-6)
         );
         assert_eq!(use_step(3.5, 4.0, true, false), UseStep::Press);
+    }
+
+    #[test]
+    fn circling_a_place_she_stays_inside_her_bounds() {
+        let h = 8.0;
+        let keep = [Keep {
+            guid: 1,
+            region: m2_assets::region::Region {
+                flags: 0,
+                unk_0x04: 0,
+                corners: vec![[-h, -h], [h, -h], [h, h], [-h, h]],
+            },
+            centre: [0.0, 0.0],
+            yaw: 0.0,
+        }];
+        // Her place by a corner, 3 m from both edges; a minute at a run,
+        // 6 m/s, as `walk` has her go round it.
+        let at = Vec3::new(-5.0, 0.0, 5.0);
+        let (mut here, mut stood) = (at, 0);
+        for k in 0..3600 {
+            let t = k as f32 / 60.0;
+            match circle_spot(&keep, here, at, t * 0.6) {
+                Some(to) => here += (to - here).normalize() * 0.1,
+                None => stood += 1,
+            }
+            assert!(keep[0].holds(here), "out at {here} after {t:.1} s");
+        }
+        assert!(stood > 0 && stood < 3600, "stood {stood} steps of 3600");
+        // Without bounds she circles as ever.
+        let free = circle_spot(&[], at, at, 0.0).unwrap();
+        assert!((free.distance(at) - CIRCLE).abs() < 1e-3);
     }
 
     // AllCon002's airstrike region is watched on "enter", then on "exit"
