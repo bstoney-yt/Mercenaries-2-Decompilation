@@ -209,6 +209,13 @@ pub fn meets_vehicles(layer: u32) -> bool {
     VEHICLE_LAYERS.iter().any(|&v| meet(v, layer))
 }
 
+/// The layer of a vehicle's bumper shape (`PHY2` flags 0x28, its body's
+/// lowest, a few hand-widths off the ground): [`VEHICLE`]'s seventh. From
+/// the 360 code: its row (0x0E3DBB01) has props, loose props, vehicles,
+/// people and ragdolls, and neither terrain nor buildings (1 to 7), so a
+/// car shoves a box lower than its body and still clears a kerb.
+pub const BUMPER_LAYER: u32 = 11;
+
 /// Whether a query of `mask` sees a body on `layer` (0x827F8550).
 pub fn seen_by(mask: u32, layer: u32) -> bool {
     layer == 0 || mask >> (layer & 31) & 1 != 0
