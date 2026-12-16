@@ -91,12 +91,12 @@ jobs:
       # The runner tool (m2-nightly) is built from the commit this workflow
       # file is from, not from the PR's head: the two always match, whatever
       # the PR's branch was cut from.
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           path: tool
       # The PR's head, with history: the other waiting PRs' heads are merged
       # into it for the shared build.
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           ref: ${{ env.HEAD_SHA }}
           path: src
