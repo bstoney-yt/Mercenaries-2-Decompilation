@@ -6492,9 +6492,11 @@ impl Physics {
 
     /// Body `h` is woken by the game (a push, a velocity set, a move or its
     /// driver), not by Rapier finding its contacts: it is no longer put
-    /// back to sleep with the goods just loaded (`cargo_sleep`).
+    /// back to sleep with the goods just loaded (`cargo_sleep`), nor, if it
+    /// was only just made, after its first step (`prop_sleep`).
     fn let_go(&mut self, h: r::RigidBodyHandle) {
         self.cargo_sleep.retain(|&e| e != h);
+        self.prop_sleep.retain(|&e| e != h);
     }
 
     /// [`let_go`](Self::let_go) for vehicle `id`'s chassis.

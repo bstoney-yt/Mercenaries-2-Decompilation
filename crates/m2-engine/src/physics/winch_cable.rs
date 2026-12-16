@@ -390,6 +390,13 @@ impl Physics {
         self.cable_attach_body(id, body, at)
     }
 
+    /// The cargo wakes, for good.
+    ///
+    /// From the 360 code: the joint goes into the world (0x82196BB8 ->
+    /// 0x821683F8 -> 0x826287C8 -> 0x8262E8F8), which merges its two
+    /// bodies' islands (0x824CF9B0 -> 0x824CFA18); with one awake and the
+    /// other not, the sleeping one is set to be woken (its +0x26 takes
+    /// 0x10, as the body wake 0x8261EEB0 sets it through 0x824D0D20).
     fn cable_attach_body(&mut self, id: CableId, body: r::RigidBodyHandle, at: Vec3) -> bool {
         self.cable_detach(id);
         let Some((hook, heli, winch, links)) = self
@@ -420,6 +427,10 @@ impl Physics {
         if let Some(c) = self.cables[id.0].as_mut() {
             c.cargo = Some([a, b]);
             c.rope = Some(rope);
+        }
+        self.let_go(body);
+        if let Some(b) = self.world.bodies.get_mut(body) {
+            b.wake_up(true);
         }
         true
     }
@@ -833,6 +844,31 @@ mod tests {
         }
         let at = p.debris_place(crate_).unwrap().w_axis.truncate();
         assert!(at.y < 1.0, "on the ground: {at}");
+    }
+
+    // PmcCon013's container (game check of 515023b9) was made a sleeping
+    // body in the step the magnet took it: put back to sleep after that
+    // step, it fell through the ground with neither the rope nor the
+    // ground holding it, until the cable was stretched for 0.2 s.
+    #[test]
+    fn cargo_hooked_the_step_it_is_made_wakes_and_hangs() {
+        let (mut p, heli) = heli_over_ground();
+        let piece = LoosePiece::block(None, Vec3::new(0.0, 0.5, 0.0), Vec3::splat(0.5), 100.0);
+        let c = p
+            .add_cable(heli, Vec3::new(0.0, -1.0, 0.0), LINK_RADIUS, LINK_MASS)
+            .unwrap();
+        p.cable_pay_out(c, 10);
+        let place = Mat4::from_translation(Vec3::new(0.0, 26.5, 0.0));
+        let load = p.add_prop_body(&piece, place, true);
+        assert!(p.cable_attach_debris(c, load, Vec3::Y));
+        for _ in 0..60 {
+            p.place_vehicle(heli, Vec3::Y * 30.0, Quat::IDENTITY);
+            p.step(1.0 / 60.0);
+            assert_eq!(p.debris_asleep(load), Some(false));
+            assert!(!p.cable_stretched(c));
+        }
+        let at = p.debris_place(load).unwrap().w_axis.y;
+        assert!((25.0..28.0).contains(&at), "{at}");
     }
 
     #[test]

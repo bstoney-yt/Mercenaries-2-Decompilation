@@ -484,8 +484,6 @@ fn hook_on(physics: &mut Physics, w: &mut HeliWinch, cargo: &Cargo) -> bool {
             if !physics.cable_attach_debris(cable, id, at) {
                 return false;
             }
-            // Lying at rest, it sleeps.
-            physics.wake_debris(id);
             w.held = Some(id);
             w.prop = Some(entity);
         }
