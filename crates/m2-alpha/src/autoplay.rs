@@ -3310,12 +3310,13 @@ impl Autoplay {
             // from the drop-off 3400 s, the executive wanted within 6 m).
             if let Some((_, since)) = self.waiting.filter(|w| w.0 == m.target)
                 && !(m.kind == "deliverable" && !followers.is_empty())
-                // Nor with the scripts' delivery for it held: what is
-                // wanted there is called in, not driven (#1453's OilCon002
-                // check: the listening post came to rest outside its place
-                // and she was given another, but got in and out of a truck
-                // 32 m off, out of reach to call it in, for 950 s).
-                && !(m.kind == "deliverable" && held_delivery(game).is_some())
+                // Nor where nothing is named to be brought yet: no vehicle
+                // counts there, and what is wanted is called in from close
+                // by (OilCon002's listening posts: #1453's check got in and
+                // out of a truck 32 m off for 950 s, and at post A, the
+                // call-in taken back as she drove out of its region, she did
+                // it again 28 m off for 600 s).
+                && !(m.kind == "deliverable" && nothing_to_bring(&self.deliveries, m.target))
                 && self.clock - since > TAKE_AFTER
                 && let Some(i) = vehicles
                     .iter()
@@ -7149,6 +7150,15 @@ fn may_strike(denied: &[u32], target: u32) -> bool {
     !denied.contains(&target)
 }
 
+/// Whether the delivery to place `dest` names nothing to bring there as
+/// yet. A place with no delivery read isn't known to.
+fn nothing_to_bring(deliveries: &[Delivery], dest: u32) -> bool {
+    deliveries
+        .iter()
+        .find(|d| d.dest == dest)
+        .is_some_and(|d| d.targets.is_empty())
+}
+
 /// The scripts' delivery she holds to call in at a place, if any.
 fn held_delivery(game: &Game) -> Option<String> {
     game.support.entries().into_iter().find_map(|e| match e {
@@ -8417,6 +8427,24 @@ impl Delivery {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn no_vehicle_is_for_a_place_with_nothing_named_to_bring() {
+        let to = |dest, targets| Delivery {
+            dest,
+            at: Vec3::ZERO,
+            radius: Some(10.0),
+            xz: false,
+            quota: 1,
+            targets,
+            of_her: false,
+            enter: None,
+        };
+        let found = [to(1, Vec::new()), to(2, vec![(7, Vec3::X, None)])];
+        assert!(nothing_to_bring(&found, 1), "a post still to be called in");
+        assert!(!nothing_to_bring(&found, 2), "a truck to be driven there");
+        assert!(!nothing_to_bring(&found, 3), "no delivery read");
+    }
 
     #[test]
     fn a_load_for_a_place_is_told_from_soldiers_and_strikes() {
