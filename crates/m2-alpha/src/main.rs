@@ -4992,10 +4992,11 @@ fn run_bench(
     let s = all.summary();
     let n = s.frames.max(1) as f64;
     eprintln!(
-        "bench summary: {} frames, {:.1} fps, 1% low {:.1} fps, p50 {:.1} p99 {:.1} slowest {:.1} ms;          cpu ms a frame {}; gpu {}; {} draws a frame",
+        "bench summary: {} frames, {:.1} fps, 1% low {:.1} fps, 0.1% low {:.1} fps, p50 {:.1} p99 {:.1} slowest {:.1} ms;          cpu ms a frame {}; gpu {}; {} draws a frame",
         s.frames,
         s.fps,
         s.low1,
+        s.low01,
         s.p50,
         s.p99,
         s.slowest,
@@ -15103,13 +15104,14 @@ impl Pace {
         let t = self.times.summary();
         let line = format!(
             "pace: {:.0} fps over {span:.0} s, slowest frame {:.0} ms, {} over 50 ms, {}x{}, \
-             1% low {:.0} fps, frame ms p50 {:.1} p99 {:.1}",
+             1% low {:.0} fps, 0.1% low {:.0} fps, frame ms p50 {:.1} p99 {:.1}",
             self.frames as f32 / span,
             self.slowest.as_secs_f32() * 1000.0,
             self.slow,
             size.0,
             size.1,
             t.low1,
+            t.low01,
             t.p50,
             t.p99
         );
