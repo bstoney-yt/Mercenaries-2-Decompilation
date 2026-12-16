@@ -1379,6 +1379,19 @@ fn vs_shadow(v: VertexIn, @builtin(instance_index) slot: u32) -> Varyings {{
     s
 }
 
+/// [`source`] for a GPU without non-uniform indexing of binding arrays:
+/// the material's record is a uniform, bound as the draw changes material,
+/// so the places of its maps are uniform over the draw.
+pub fn bound_material(source: &str) -> String {
+    source
+        .replace(
+            "var<storage, read> materials: array<Material>;",
+            "var<uniform> material: Material;",
+        )
+        .replace("materials[material_at].", "material.")
+        .replace("    material_at = v.material;\n", "")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1393,6 +1406,24 @@ mod tests {
             // The materials' texture and sampler arrays.
             naga::valid::Capabilities::TEXTURE_AND_SAMPLER_BINDING_ARRAY
                 | naga::valid::Capabilities::TEXTURE_AND_SAMPLER_BINDING_ARRAY_NON_UNIFORM_INDEXING,
+        )
+        .validate(&module)
+        .unwrap_or_else(|e| panic!("{e:?}\n{src}"));
+    }
+
+    /// The fallback's shader asks nothing of non-uniform indexing.
+    #[test]
+    fn bound_material_needs_no_non_uniform_indexing() {
+        let layout =
+            VertexLayout::packed(&[(VertexSemantic::Position, VertexFormat::Float3)]).unwrap();
+        let src = bound_material(&source(&layout));
+        assert!(!src.contains("materials["));
+        assert!(!src.contains("material_at = "));
+        let module = naga::front::wgsl::parse_str(&src)
+            .unwrap_or_else(|e| panic!("{}", e.emit_to_string(&src)));
+        naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::TEXTURE_AND_SAMPLER_BINDING_ARRAY,
         )
         .validate(&module)
         .unwrap_or_else(|e| panic!("{e:?}\n{src}"));
