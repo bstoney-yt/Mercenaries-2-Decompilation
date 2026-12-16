@@ -4202,7 +4202,7 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
     // each kind is inferred from the templates' labels ("Vehicle",
     // "helicopter"...), not read from the engine.
     add(&pg, "FastCollectBuildings", |w, lua, a| {
-        collect(w, lua, a, &["Building", "Structure"], &[])
+        collect(w, lua, a, &["Building", "Structure"], &[], false)
     })?;
     // Pg.GetAwakeObjects(x, y, z, radius, filter): the awake objects
     // within the radius of the point, as a list (the gunship looks for
@@ -4247,8 +4247,16 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
     add(&pg, "GetTetherDiameterStart", |_, _, _| {
         values([Value::Number(TETHER_DIAMETER_START)])
     })?;
+    // Pg.FastCollectHumans(x, y, z, radius, filter): the living people
+    // there. From the 360 code: it (0x82335210) walks the list of people's
+    // physics bodies in the world, and a ragdoll's start (0x82427828)
+    // takes the person's body out of the world (0x821819E8), so the dead
+    // aren't in it. An outpost counts on that: it sends for whoever this
+    // gives, waits 20 s for them and never asks whether they live
+    // (AllCon053). Not followed here: one knocked down alive is out of it
+    // too until they are up.
     add(&pg, "FastCollectHumans", |w, lua, a| {
-        collect(w, lua, a, &["Human", "Soldier", "Civilian"], &[])
+        collect(w, lua, a, &["Human", "Soldier", "Civilian"], &[], true)
     })?;
     // Pg.GetObjectsInArea(x, y, z, radius, name): the objects of that
     // name (a template's label: PirCon002's `"RumJug"`s on its truck's
@@ -4308,13 +4316,13 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
         values([Value::Table(list)])
     })?;
     add(&pg, "FastCollectTanks", |w, lua, a| {
-        collect(w, lua, a, &["Tank"], &[])
+        collect(w, lua, a, &["Tank"], &[], false)
     })?;
     add(&pg, "FastCollectHelicopters", |w, lua, a| {
-        collect(w, lua, a, &["helicopter"], &[])
+        collect(w, lua, a, &["helicopter"], &[], false)
     })?;
     add(&pg, "FastCollectFlying", |w, lua, a| {
-        collect(w, lua, a, &["helicopter", "Plane", "Aircraft"], &[])
+        collect(w, lua, a, &["helicopter", "Plane", "Aircraft"], &[], false)
     })?;
     add(&pg, "FastCollectGroundVehicles", |w, lua, a| {
         collect(
@@ -4323,6 +4331,7 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
             a,
             &["Vehicle"],
             &["helicopter", "Plane", "Aircraft"],
+            false,
         )
     })?;
     // A region's outline in the world: the corners' x and z as two lists
@@ -7625,7 +7634,7 @@ pub(crate) fn collect_labelled(
     with: &[&str],
     without: &[&str],
 ) -> mlua::Result<MultiValue> {
-    collect(w, lua, a, with, without)
+    collect(w, lua, a, with, without, false)
 }
 
 fn collect(
@@ -7634,6 +7643,7 @@ fn collect(
     a: &[Value],
     with: &[&str],
     without: &[&str],
+    living: bool,
 ) -> mlua::Result<MultiValue> {
     let (Some(x), Some(y), Some(z), Some(r)) =
         (num(a.first()), num(a.get(1)), num(a.get(2)), num(a.get(3)))
@@ -7668,7 +7678,7 @@ fn collect(
     let mut found: Vec<u32> = w
         .objects
         .iter()
-        .filter(|(_, o)| !o.hidden)
+        .filter(|(_, o)| !o.hidden && (o.alive || !living))
         .filter(|(_, o)| {
             factions.is_empty() || o.faction_name().is_some_and(|f| factions.contains(&f))
         })
@@ -11322,6 +11332,30 @@ mod tests {
             .eval()
             .unwrap();
         assert_eq!((china, all, same, other), (1, 2, true, false));
+    }
+
+    // AllCon053: the outpost sent for soldiers killed beside it, one after
+    // another, 20 s each, while the living stood by.
+    #[test]
+    fn the_dead_are_not_among_the_humans_collected() {
+        let (host, world) = setup();
+        {
+            let mut w = world.borrow_mut();
+            for g in [70, 71] {
+                let o = Object::new("Allied Airborne", [5.0, 0.0, 0.0]);
+                w.insert(g, o.with_labels(["Soldier"]));
+            }
+            w.objects.get_mut(&70).unwrap().alive = false;
+        }
+        let (n, living): (i64, bool) = host
+            .lua()
+            .load(
+                r#"local all = Pg.FastCollectHumans(0, 0, 0, 50, "Allied")
+                return #all, Object.IsAlive(all[1])"#,
+            )
+            .eval()
+            .unwrap();
+        assert_eq!((n, living), (1, true));
     }
 
     // From the 360 code (0x822D12A8): a follow role's callback hears its
