@@ -223,9 +223,9 @@ pub trait World {
 /// How many messages the four queues hold until the next update; one that
 /// comes while its queue is full is dropped. From the 360 code: the post
 /// for human states (0x824238D0) and for weapons (0x82287110) compare with
-/// 1,024; the clip events' and the context actions' are their buffers'
-/// sizes (0x83209A48 to 0x8320A648 of 12 bytes each, 0x832266F8 to
-/// 0x83226748 of 8).
+/// 1,024, the one for context actions (0x82436DD8) with 10. Inferred: the
+/// clip events' 256, from their buffer's size (0x83209A48 to 0x8320A648,
+/// 12 bytes each).
 pub const STATE_QUEUE: usize = 1024;
 pub const WEAPON_QUEUE: usize = 1024;
 pub const CLIP_QUEUE: usize = 256;

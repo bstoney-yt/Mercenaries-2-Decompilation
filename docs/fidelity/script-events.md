@@ -131,6 +131,12 @@ For each bus channel, while the bus has unread messages:
   persistent or not. So a persistent `ScriptEvent` hears at most one
   matching post per batch.
 
+A message that comes while its bus is full is dropped: the posts of human
+states (0x824238D0) and weapon events (0x82287110) compare the bus's count
+with 1,024, the post of context actions (0x82436DD8) with 10. The clip
+events' bus (0x83209A20) holds 256 by its buffer's size (inferred: its
+post's own comparison was not read).
+
 The polled channel (7) is last. Each event in it is tested once, with the
 frame time, and fires if its test passes.
 
@@ -217,10 +223,12 @@ Still different:
   `ShowSaveIcon`, `HideSaveIcon`) stay `Event` names. On the 360 they
   are the engine's own GUI event tables (`EventType`), which
   `Widget:SetEventHandler` files under `WidgetManager.WidgetEventIndex`.
-- The port checks each event against the world once an update before
-  any callback runs. The 360 tests each bus message, so a persistent
-  event fires once per message, and an event a callback makes on a
-  later channel is tested the same frame.
+- The port checks each event once an update before any callback runs.
+  On the 360 an event a callback makes on a later channel is tested the
+  same frame.
+- `HumanStateTransition`, `WeaponEvent`, `AnimationEvent` and
+  `ContextAction` are told message by message, as on the 360. The other
+  bus kinds still compare the world with the last update.
 - The port has no level load and no pause yet: nothing calls
   `drop_unkept`, and the mission passes one clock for both timers.
 
