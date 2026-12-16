@@ -3454,7 +3454,7 @@ impl Props {
                 Some(g) => g.gate.moved(s.at, to, dt),
                 None => m2_engine::gate::swing(s.at, to, std::f32::consts::FRAC_PI_2, dt),
             };
-            if was < 1.0 && s.at >= 1.0 {
+            if gate.is_some() && was < 1.0 && s.at >= 1.0 {
                 eprintln!("gate: {e:#x} stands open");
             }
         }
