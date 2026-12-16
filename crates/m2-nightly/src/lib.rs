@@ -13,6 +13,7 @@
 //! index (from samples); every detector threshold is a tooling heuristic
 //! (invented). Nothing here encodes a game rule.
 
+pub mod batch;
 pub mod check;
 pub mod contracts;
 pub mod detect;

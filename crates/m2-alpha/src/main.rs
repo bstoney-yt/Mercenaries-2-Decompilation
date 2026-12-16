@@ -127,6 +127,7 @@ mod roads;
 mod route;
 mod save;
 mod scene;
+mod scenes;
 mod shell;
 mod shopcheck;
 mod social;
@@ -2130,6 +2131,9 @@ fn run(
     event_loop: impl FnOnce() -> Result<EventLoop<()>, winit::error::EventLoopError>,
 ) -> anyhow::Result<()> {
     spans::start_profiler();
+    if let Some(file) = scenes::file_arg(args) {
+        return scenes::run(args, &file);
+    }
     let mut options = parse_args(args)?;
     if let Some(g) = &options.gpu {
         m2_render::gpu::pick::set_choice(g);
@@ -3719,6 +3723,18 @@ fn screenshot(
     options: &Options,
     out: &std::path::Path,
 ) -> anyhow::Result<()> {
+    let (mut backend, mut game) = screenshot_open(config, install, mode, options)?;
+    screenshot_scene(&mut backend, &mut game, config, install, mode, options, out)
+}
+
+/// The offscreen backend and the world for [`screenshot_scene`]: what
+/// several scenes of one launch share (`--scenes`, [`scenes`]).
+fn screenshot_open(
+    config: &Config,
+    install: Option<&Install>,
+    mode: &Mode,
+    options: &Options,
+) -> anyhow::Result<(WgpuBackend, Game)> {
     let (w, h) = (config.window.width, config.window.height);
     let mut backend = WgpuBackend::headless(w, h)?;
     eprintln!("adapter: {:?}", backend.adapter_summary());
@@ -3744,6 +3760,27 @@ fn screenshot(
     );
     game.scene.people.smarter = config.enhanced.smarter_ai;
     game.semi_gain = config.enhanced.semi_engine_gain;
+    Ok((backend, game))
+}
+
+/// One offscreen scene in a world [`screenshot_open`] made: waits for the
+/// island about her, then plays what `options` ask for and writes `out`.
+/// The body is the one `screenshot` had when it owned the backend and the
+/// game, left as it was (so its `&mut backend` and `&mut game` are borrows
+/// of borrows).
+#[allow(clippy::needless_borrow, clippy::too_many_arguments)]
+fn screenshot_scene(
+    backend: &mut WgpuBackend,
+    game: &mut Game,
+    config: &Config,
+    install: Option<&Install>,
+    mode: &Mode,
+    options: &Options,
+    out: &std::path::Path,
+) -> anyhow::Result<()> {
+    let (w, h) = (config.window.width, config.window.height);
+    // Under the names the body has always used for them.
+    let (mut backend, mut game) = (backend, game);
     give_guns(&mut game, &options.guns);
     if options.fly {
         game.on_foot = false;
@@ -3859,13 +3896,13 @@ fn screenshot(
         let mut view = game.view(fov, aspect);
         view.lighting.fog_density = 0.00025;
         let focus = game.focus();
-        game.scene.update(&mut backend, focus)?;
+        game.scene.update(&mut *backend, focus)?;
         split(1, &mut lap);
         let mut queue = DrawQueue::new();
         backend.begin_frame(&view)?;
         game.scene
-            .draw(&mut backend, &mut queue, &view, &game.combat)?;
-        queue.flush(&view, &mut backend)?;
+            .draw(&mut *backend, &mut queue, &view, &game.combat)?;
+        queue.flush(&view, &mut *backend)?;
         split(2, &mut lap);
         backend.end_frame()?;
         split(3, &mut lap);
