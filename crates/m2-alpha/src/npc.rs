@@ -3876,8 +3876,15 @@ impl Npc {
 
     /// Moves them at `wanted` (m/s) for `dt`, but not out into water (the
     /// sea, or the game's water heights: the villa's pool, rivers) out of
-    /// their depth: they stop at the water's edge, as at a wall (invented;
-    /// playtest 8). In the air they fall in.
+    /// their depth: they stop at the water's edge, as at a wall. In the
+    /// air they fall in.
+    ///
+    /// **Invented:** the stop (playtest 8). The 360's path search has no
+    /// rule against water: it lifts a point under the water to the surface
+    /// and goes on (0x822E4120). Kept because the ways people are moved
+    /// here aren't all the 360's, and to swim is to die
+    /// ([`m2_engine::on_foot::swim::drowns`]); docs/fidelity/GAPS.md,
+    /// "Still invented".
     ///
     /// As the 360's people move (a person with an `Ai` component,
     /// [`m2_engine::on_foot`]): the speed asked is taken to the nearest of
@@ -3972,8 +3979,8 @@ impl Npc {
         } else if let Some(d) = self.fall.step(!self.character.grounded, now.y) {
             self.land(d);
         }
-        // Out of their depth ([m2_engine::on_foot::swim::enters_water]),
-        // or over ground that is (stepping off a dock or a bank): back
+        // Invented (see above): out of their depth
+        // ([m2_engine::on_foot::swim::enters_water]), or over ground that is (stepping off a dock or a bank): back
         // where they were, unless they were in it already (then they may
         // walk out). Well above the water (no ground that deep below),
         // nothing to stop. Only a walk is held back: one in the air over
@@ -7196,7 +7203,8 @@ pub fn spawn_check_line() -> String {
     )
 }
 /// How high above the sea someone looks down for deep water under them
-/// before a step, metres.
+/// before a step, metres (invented, with the stop itself:
+/// [`Npc::move_dry`]).
 const SEA_LOOK: f32 = 8.0;
 /// How far from where they are sent a swimmer stops, metres: the combat
 /// mover's arrival (squared distance 0.1, 0x822CB340).
