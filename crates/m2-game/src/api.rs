@@ -1956,7 +1956,7 @@ pub struct ScriptWorld {
     /// The context actions on offer, by object ([`ContextAction`]).
     pub context_actions: std::collections::BTreeMap<u32, ContextAction>,
     /// The player's takings of a context action since the events'
-    /// last update, by object ([`crate::events::World::context_presses`]).
+    /// last update, by object ([`crate::events::Message::Context`]).
     pub context_presses: Vec<u32>,
     /// Characters' human states (`Stance.Action`; `Upright.Idle` when
     /// none is set), their changes for `HumanStateTransition` events, and
@@ -1984,7 +1984,7 @@ pub struct ScriptWorld {
     /// Events met in the clips the scripts play by name
     /// (`Human.PlayRawAnimation`: the briefings' `CinematicStart` and
     /// `CinematicEnd`), by who plays them
-    /// ([`crate::events::World::animation_events`]).
+    /// ([`crate::events::Message::Clip`]).
     pub animation_events: Vec<(u32, String)>,
     /// The joined callback is running for the local player and has not
     /// made her character yet ([`crate::mission::Mission::set_script_join`]):
@@ -2999,27 +2999,17 @@ impl World for ScriptWorld {
         &self.buttons
     }
 
-    fn context_presses(&self) -> &[u32] {
-        &self.context_presses
-    }
-
-    fn state_changes(&self) -> &[crate::events::StateChange] {
-        &self.state_changes
-    }
-
-    fn weapon_events(&self) -> &[crate::events::WeaponChange] {
-        &self.weapon_events
-    }
-
-    fn animation_events(&self) -> &[(u32, String)] {
-        &self.animation_events
-    }
-
-    fn messages_told(&mut self) {
-        self.context_presses.clear();
-        self.state_changes.clear();
-        self.weapon_events.clear();
-        self.animation_events.clear();
+    fn take_messages(&mut self, channel: u8, most: usize) -> Vec<crate::events::Message> {
+        use crate::events::{Message, take};
+        match channel {
+            6 => take(&mut self.context_presses, most, Message::Context),
+            11 => take(&mut self.animation_events, most, |(g, e)| {
+                Message::Clip(g, e)
+            }),
+            14 => take(&mut self.state_changes, most, Message::State),
+            17 => take(&mut self.weapon_events, most, Message::Weapon),
+            _ => Vec::new(),
+        }
     }
 
     fn hijack_held_since(&self, button: u32) -> Option<f64> {

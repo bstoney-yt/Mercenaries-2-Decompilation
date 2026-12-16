@@ -37,15 +37,15 @@
 //! until the GUI's own event tables are ported; the game's own posts
 //! share the 60 cap. Human states, weapons, clip events and context
 //! actions are told message by message, as on the 360 ([`Check::Told`]:
-//! two targets downed at once are both heard). **Not ported:** the other
-//! channels' message queues, and a callback's new event on a later channel
-//! is tested the same frame on the 360; here every event is checked once
-//! an update, before any callback runs. The port has no level load and no
+//! two targets downed at once are both heard), and each callback runs as
+//! its event is checked, so what it makes or posts for a later channel is
+//! heard the same frame ([`Events::dispatch`]). **Not ported:** the other
+//! channels' message queues. The port has no level load and no
 //! pause, so nothing calls [`Events::drop_unkept`] yet and the mission
 //! passes one clock for both.
 
 use std::cell::RefCell;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
 
 use mlua::{Function, Lua, MultiValue, Table, Value};
@@ -191,41 +191,54 @@ pub trait World {
     fn button_presses(&self) -> &[(f64, String)] {
         &[]
     }
-    /// The player's takings of context actions (`Pg.AddContextAction`),
-    /// by object, for `ContextAction` events. A queue of messages, as the
-    /// three below ([`World::messages_told`]).
-    fn context_presses(&self) -> &[u32] {
-        &[]
+    /// Takes the oldest messages waiting on `channel`'s queue, `most` at
+    /// most ([`Message`]): each is told to the events waiting as it is
+    /// taken, and never again. None for a channel without a queue here.
+    fn take_messages(&mut self, _channel: u8, _most: usize) -> Vec<Message> {
+        Vec::new()
     }
-    /// Characters' state changes (`Stance.Action`, as the human state
-    /// table names them: `Upright.Idle` to `KnockedDown.Idle`), for
-    /// `HumanStateTransition` events.
-    fn state_changes(&self) -> &[StateChange] {
-        &[]
-    }
-    /// Events met in clips the scripts played by name, by who played
-    /// them, for `AnimationEvent` events.
-    fn animation_events(&self) -> &[(u32, String)] {
-        &[]
-    }
-    /// What characters did with their weapons (`"Equip"`, `"Stow"`,
-    /// `"Drop"`), for `WeaponEvent` events.
-    fn weapon_events(&self) -> &[WeaponChange] {
-        &[]
-    }
-    /// The messages of the four queues above have been told to every event
-    /// waiting: they are let go, so none is told twice. Called after each
-    /// update's checks, before its callbacks (what those post waits for
-    /// the next update).
-    fn messages_told(&mut self) {}
 }
 
+/// Something that happened, waiting on its channel's queue to be told to
+/// the events.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Message {
+    /// The player took the context action offered at this object
+    /// (`Pg.AddContextAction`), for `ContextAction`.
+    Context(u32),
+    /// A clip the scripts played on this character by name met the named
+    /// event, for `AnimationEvent`.
+    Clip(u32, String),
+    /// A character's state changed (`Stance.Action`, as the human state
+    /// table names them), for `HumanStateTransition`.
+    State(StateChange),
+    /// A character did something with a weapon, for `WeaponEvent`.
+    Weapon(WeaponChange),
+}
+
+/// Takes the first `most` of `queue`, each made a [`Message`] by `as_message`.
+pub fn take<T>(
+    queue: &mut Vec<T>,
+    most: usize,
+    as_message: impl FnMut(T) -> Message,
+) -> Vec<Message> {
+    queue
+        .drain(..most.min(queue.len()))
+        .map(as_message)
+        .collect()
+}
+
+/// The channels whose messages are queued here, with how many the 360
+/// reads off each at a time (0x8234A7D0): every event hears one batch
+/// before any hears the next.
+const QUEUED: [(u8, usize); 4] = [(6, 256), (11, 170), (14, 85), (17, 128)];
+
 /// How many messages the four queues hold until the next update; one that
-/// comes while its queue is full is dropped. From the 360 code: the post
+/// comes while its queue is full is dropped. From the 360 code: the posts
 /// for human states (0x824238D0) and for weapons (0x82287110) compare with
-/// 1,024, the one for context actions (0x82436DD8) with 10. Inferred: the
-/// clip events' 256, from their buffer's size (0x83209A48 to 0x8320A648,
-/// 12 bytes each).
+/// 1,024, the one for clip events (0x824102A0, called with the queue by
+/// 0x8240F0E0 and 0x8280F398) with 256, the one for context actions
+/// (0x82436DD8) with 10.
 pub const STATE_QUEUE: usize = 1024;
 pub const WEAPON_QUEUE: usize = 1024;
 pub const CLIP_QUEUE: usize = 256;
@@ -368,15 +381,6 @@ fn kind_name(index: usize) -> Option<&'static str> {
     KINDS.get(index).map(|&(n, _)| n)
 }
 
-/// Where a kind's channel comes in the update: [`CHANNEL_ORDER`]'s place,
-/// and after them all for the names only the port fires
-/// ([`ENGINE_FIRED`]).
-fn channel_rank(name: &str) -> usize {
-    channel_of(name)
-        .and_then(|c| CHANNEL_ORDER.iter().position(|&o| o == c))
-        .unwrap_or(CHANNEL_ORDER.len())
-}
-
 /// Names the GUI's widgets wait on that are no `Event` kind on the 360:
 /// the engine sends them to the GUI as its own event tables (`EventType`
 /// "TogglePDA" at 0x8242E7A0, "ShowSaveIcon" at 0x8239BBD8), which
@@ -442,6 +446,9 @@ struct Pending {
     /// The parameters as read once at `Create`, for the kinds checked
     /// here without the scripts' table ([`Parsed`]).
     parsed: Option<Parsed>,
+    /// Used up or deleted during an update, which lets go of it at its end
+    /// (the 360's flag 0x20).
+    gone: bool,
     /// The scripts' state, to make tables to pass.
     lua: LuaHandle,
 }
@@ -540,9 +547,14 @@ struct Store {
     /// ([`Events::relay`]), and the copies not yet taken.
     relay: BTreeSet<String>,
     relayed: Vec<(String, Value)>,
-    /// Events deleted since the last check began: what fired with them
-    /// in that check doesn't run ([`fire`]).
+    /// Events deleted since the last update began: their ids are not
+    /// given again before the next.
     deleted: BTreeSet<u32>,
+    /// While the message channels' callbacks run: the frame's game and
+    /// real seconds. The polled channel is still to come, so an event a
+    /// callback makes there is tested this same frame and counts its time
+    /// (0x8234A7D0, 0x82355480).
+    before_polled: Option<(f64, f64)>,
     /// With `M2_STUB_ARGS`: events made and deleted, for diagnostics.
     trace: Vec<String>,
     /// Game time, seconds.
@@ -677,7 +689,8 @@ impl Events {
                     let id = s.new_id(channel_of(&kind).unwrap_or(0xFF));
                     s.made += 1;
                     let seq = s.made;
-                    let (now, real_now) = (s.now, s.real_now);
+                    let (step, real_step) = s.before_polled.unwrap_or_default();
+                    let (now, real_now) = (s.now - step, s.real_now - real_step);
                     if crate::script::stub_args() && !kind.starts_with("Gui") {
                         let shown: Vec<String> = params
                             .clone()
@@ -717,6 +730,7 @@ impl Events {
                         death_epoch: None,
                         wild,
                         parsed,
+                        gone: false,
                         lua: LuaHandle(lua.weak()),
                     });
                     Ok(MultiValue::from_vec(vec![Value::Number(f64::from(id))]))
@@ -742,7 +756,7 @@ impl Events {
                     }
                     // From the 360 code (0x823583d8): it answers whether
                     // there was such an event to delete.
-                    let found = s.pending.iter().any(|p| p.id == id);
+                    let found = s.pending.iter().any(|p| p.id == id && !p.gone);
                     s.deleted.insert(id);
                     s.pending.retain(|p| p.id != id);
                     s.forget(&[id]);
@@ -798,7 +812,7 @@ impl Events {
                         .pending
                         .iter()
                         .rev()
-                        .filter(|p| p.kind == kind)
+                        .filter(|p| p.kind == kind && !p.gone)
                         .filter_map(|p| s.live(p))
                         .map(|h| (h.callback, h.data))
                         .collect();
@@ -1035,20 +1049,16 @@ impl Events {
         self.store.borrow_mut().paused = paused;
     }
 
-    /// Advances game time by `dt` seconds and fires every event whose
-    /// condition holds. Callbacks run after the checks, so events they
-    /// create wait for the next update. Returns the callbacks that failed.
+    /// Advances game time by `dt` seconds and runs the callbacks of every
+    /// event whose condition holds. Returns the callbacks that failed.
     /// Real time passes as game time does.
     pub fn update(&self, dt: f64, world: &dyn World) -> Vec<EventError> {
-        let (accepted, mut errors) = self.filter_posts();
-        let fired = self.due(dt, dt, world, &accepted);
-        errors.extend(fire(&self.store, fired));
-        errors
+        self.dispatch(dt, dt, &Still(world))
     }
 
     /// [`Events::update`] for a world the scripts also change: it is
-    /// borrowed only while the conditions are checked, so callbacks can
-    /// move, spawn and kill.
+    /// borrowed only while a condition is checked, so callbacks can move,
+    /// spawn and kill.
     pub fn update_shared<W: World>(&self, dt: f64, world: &RefCell<W>) -> Vec<EventError> {
         self.update_shared_clocks(dt, dt, world)
     }
@@ -1062,382 +1072,564 @@ impl Events {
         real_dt: f64,
         world: &RefCell<W>,
     ) -> Vec<EventError> {
-        let (accepted, mut errors) = self.filter_posts();
-        let fired = self.due(dt, real_dt, &*world.borrow(), &accepted);
-        world.borrow_mut().messages_told();
-        errors.extend(fire(&self.store, fired));
-        errors
+        self.dispatch(dt, real_dt, world)
     }
 
-    /// Asks each waiting `ScriptEvent`'s filter about each post, before
-    /// anything is borrowed: filters are script functions and may call
-    /// the game (`Debug.Printf`). The (filter, post) pairs it says yes to,
-    /// and the filters that failed.
-    fn filter_posts(&self) -> (Accepted, Vec<EventError>) {
-        let (posted, filters) = {
-            let s = self.store.borrow();
-            let filters: Vec<(String, Function)> = s
-                .pending
-                .iter()
-                .filter(|p| p.kind == "ScriptEvent")
-                .filter_map(|p| {
-                    let h = s.live(p)?;
-                    let name = h.params.raw_get::<String>(1).ok()?;
-                    let f = h.params.raw_get::<Option<Function>>(2).ok().flatten()?;
-                    Some((name, f))
-                })
-                .collect();
-            if filters.is_empty() {
-                return (Accepted::new(), Vec::new());
-            }
-            (s.posted.clone(), filters)
-        };
-        let (mut accepted, mut errors) = (Accepted::new(), Vec::new());
-        for (name, f) in &filters {
-            for (i, (n, data)) in posted.iter().enumerate().filter(|(_, (n, _))| n == name) {
-                match f.call::<Value>(data.clone()) {
-                    Ok(Value::Nil | Value::Boolean(false)) => {}
-                    Ok(_) => {
-                        accepted.insert((f.to_pointer() as usize, i));
-                    }
-                    Err(error) => errors.push(EventError {
-                        kind: format!("ScriptEvent {n} filter"),
-                        error,
-                    }),
-                }
-            }
-        }
-        (accepted, errors)
-    }
-
-    fn due(&self, dt: f64, real_dt: f64, world: &dyn World, accepted: &Accepted) -> Vec<Fired> {
-        // The world is borrowed and unchanged while the events are checked.
-        let _memo = LabelMemo::start();
-        {
+    /// The frame's update, as the 360's (0x8234A7D0): channel by channel
+    /// in [`CHANNEL_ORDER`], the newest event first in each, every event
+    /// checked as its turn comes and its callback run at once. So what a
+    /// callback makes or posts for a channel still to come is heard this
+    /// same frame, and what it deletes is not.
+    ///
+    /// A new event goes at the head of its channel's list, which the walk
+    /// has passed: on the channel being walked it waits for that channel's
+    /// next batch of messages, if one is left or posted meanwhile, else
+    /// for the next frame. One made on an earlier channel, or on the
+    /// polled one by a polled callback, waits for the next frame.
+    fn dispatch(&self, dt: f64, real_dt: f64, world: &dyn Source) -> Vec<EventError> {
+        let mut errors = Vec::new();
+        // Each channel's events, oldest first, by their place in the
+        // making; and those made from here on.
+        let mut waiting: Vec<Vec<u64>> = vec![Vec::new(); CHANNELS];
+        let fresh = {
             let mut s = self.store.borrow_mut();
             s.now += dt;
             s.real_now += real_dt;
-            let (now, real_now) = (s.now, s.real_now);
-            // Each event's place in the order its callbacks run.
-            let mut seqs: HashMap<u32, u64> = HashMap::new();
-            let posted = std::mem::take(&mut s.posted);
+            s.before_polled = Some((dt, real_dt));
             s.deleted.clear();
-            let mut fired = Vec::new();
-            let mut keep = Vec::with_capacity(s.pending.len());
-            let before: Vec<u32> = s.pending.iter().map(|p| p.id).collect();
-            let counted = std::time::Instant::now();
-            let deaths = world.death_epoch();
-            crate::tick_phases::add("events: death count", counted.elapsed());
-            let seen_dead = std::mem::take(&mut s.seen_dead);
-            let mut found_dead: Vec<u32> = Vec::new();
-            // Each kind's checks, timed apart ([`crate::tick_phases`]).
-            let mut lap: (std::time::Instant, Option<&'static str>) =
-                (std::time::Instant::now(), None);
-            for mut p in std::mem::take(&mut s.pending) {
-                let now_at = std::time::Instant::now();
-                if let Some(k) = lap.1 {
-                    crate::tick_phases::add(k, now_at - lap.0);
-                }
-                lap = (now_at, KINDS.iter().find(|k| k.0 == p.kind).map(|k| k.0));
-                // Read at `Create`: checked as the general path below
-                // checks a condition (`Check::Holds` with nothing to
-                // pass), without reading the scripts' table.
-                if let Some(parsed) = p.parsed {
-                    seqs.insert(p.id, p.seq);
-                    let holds = parsed.holds(world);
-                    let rising = holds && !p.held;
-                    p.held = holds;
-                    if rising {
-                        fired.push((p.id, p.kind.clone(), Vec::new()));
-                        if p.persistent {
-                            p.last = now;
-                            keep.push(p);
-                        }
-                    } else {
-                        keep.push(p);
-                    }
-                    continue;
-                }
-                // An event whose values are gone can't be checked or run.
-                let Some(mut h) = s.live(&p) else {
-                    continue;
-                };
-                // From the 360 code: `ObjectDeath` listens on bus channel
-                // 2 and is tested only when a death message comes
-                // (`EvDeath_Test` 0x823516B8 matches the message's object
-                // against its filter); only channel 7's kinds are polled
-                // every frame. Here: checked again only once something
-                // may have died or left play since its last check.
-                if p.kind == "ObjectDeath" && p.checked && deaths.is_some() {
-                    if p.death_epoch == deaths {
-                        keep.push(p);
-                        continue;
-                    }
-                    p.death_epoch = deaths;
-                } else if p.kind == "ObjectDeath" {
-                    p.death_epoch = deaths;
-                }
-                // The wildcard characters stand for her ([`with_wildcards`]).
-                if p.wild {
-                    with_wildcards(&mut h, &p, world);
-                }
-                seqs.insert(p.id, p.seq);
-                let checked = check(&p, &h, (now, real_now, s.paused), &posted, accepted, world);
-                let extra = match checked {
-                    Check::Fire(extra) => Some(vec![extra]),
-                    // From the 360 code (0x8234A7D0): each message of the
-                    // channel's queue is tested against the event in turn.
-                    // A match runs the callback (0x8234B6B0); a persistent
-                    // event goes on to the next message, any other is done.
-                    Check::Told(mut each) => {
-                        if !p.persistent {
-                            each.truncate(1);
-                        }
-                        (!each.is_empty()).then_some(each)
-                    }
-                    Check::FireWords(mut extra, words) => {
-                        let lua = s.lua.0.as_ref().and_then(mlua::WeakLua::try_upgrade);
-                        extra.extend(words.iter().filter_map(|w| {
-                            lua.as_ref()?.create_string(w).ok().map(Value::String)
-                        }));
-                        Some(vec![extra])
-                    }
-                    // Fires as the condition starts to hold.
-                    Check::Holds(holds, extra) => {
-                        let rising = holds && !p.held;
-                        p.held = holds;
-                        rising.then_some(vec![extra])
-                    }
-                    Check::Health(holds, health, comparison) => {
-                        let rising = holds && !p.held;
-                        p.held = holds;
-                        let lua = s.lua.0.as_ref().and_then(mlua::WeakLua::try_upgrade);
-                        let text = lua.as_ref().and_then(|l| l.create_string(comparison).ok());
-                        rising.then(|| {
-                            let mut extra = vec![Value::Number(health)];
-                            extra.extend(text.map(Value::String));
-                            vec![extra]
-                        })
-                    }
-                    // `held_by` keeps who was seated at the last check
-                    // (none before the first).
-                    Check::Seats(riders) => {
-                        let mode = seat_mode(&h);
-                        let any = mode.contains('a');
-                        let mut fire = Vec::new();
-                        let mut seated = BTreeSet::new();
-                        for (r, (inside, instantly), mut extra) in riders {
-                            let was = p.held_by.contains(&r);
-                            if inside {
-                                seated.insert(r);
-                                if let Some(v) = extra.get(1) {
-                                    p.rode.insert(r, v.clone());
-                                }
-                            } else if let Some(v) = p.rode.remove(&r)
-                                && let Some(slot) = extra.get_mut(1)
-                            {
-                                *slot = v;
-                            }
-                            let (inn, out) = if instantly { ('i', 'o') } else { ('e', 'x') };
-                            let got_in = inside && !was;
-                            let got_out = !inside && was;
-                            if (got_in && (any || mode.contains(inn)))
-                                || (got_out && (any || mode.contains(out)))
-                            {
-                                fire.push(extra);
-                            }
-                        }
-                        p.held_by = seated;
-                        if !p.persistent {
-                            fire.truncate(1);
-                        }
-                        (!fire.is_empty()).then_some(fire)
-                    }
-                    // Fires for each object as the condition starts to
-                    // hold for it; once only, unless persistent.
-                    Check::Each(members) => {
-                        // A death counts from when the event was made: who
-                        // lay dead before then doesn't fire it. From the 360
-                        // code: `ObjectDeath` is tested only as a death
-                        // message comes (`EvDeath_Test` 0x823516B8), so one
-                        // dead before it was made never fires it. Here: the
-                        // dead at its first check of a label (playtest 5:
-                        // the villa's wave objective, 10 of label `VZ`, was
-                        // met at once by the VZ she had killed before), and
-                        // those named one by one that an earlier update
-                        // already found dead (ChiCon051: an outpost's
-                        // rusher dead of a fall was taken off by his death
-                        // event the moment he was sent again, every second,
-                        // so no live one ever was; the 360's waits out its
-                        // 20 s and blacklists him). Inferred: one named who
-                        // died after the last update, the event made
-                        // between, still fires (the port can't tell when).
-                        if !p.checked && p.kind == "ObjectDeath" {
-                            let labelled = by_label(&h.params, world);
-                            p.held_by = members
-                                .iter()
-                                .filter(|m| {
-                                    m.1 && (labelled.contains(&m.0) || seen_dead.contains(&m.0))
-                                })
-                                .map(|m| m.0)
-                                .collect();
-                        }
-                        if p.kind == "ObjectDeath" {
-                            found_dead.extend(members.iter().filter(|m| m.1).map(|m| m.0));
-                        }
-                        p.checked = true;
-                        let mut rising = Vec::new();
-                        let mut held_by = BTreeSet::new();
-                        for (g, holds, extra) in members {
-                            if holds {
-                                held_by.insert(g);
-                                if !p.held_by.contains(&g) {
-                                    rising.push(extra);
-                                }
-                            }
-                        }
-                        p.held_by = held_by;
-                        if !p.persistent {
-                            rising.truncate(1);
-                        }
-                        (!rising.is_empty()).then_some(rising)
-                    }
-                    // `held_by` keeps who was inside at the last check
-                    // (none before the first: one inside then enters).
-                    // The winch's changes since the last look, as the
-                    // 360's attach (1) and detach (2) occurrences.
-                    Check::Winch(cargo, now, carrier, mode) => {
-                        let before = p.winched.replace(now);
-                        let change = match (before, now) {
-                            (Some(was), now) if was != now => match (was, now) {
-                                (Some(c), None) => Some((c, 2u8)),
-                                (_, Some(c)) => Some((c, 1u8)),
-                                _ => None,
-                            },
-                            _ => None,
-                        };
-                        match change {
-                            Some((c, bit)) if bit & mode != 0 && (carrier == 0 || carrier == c) => {
-                                let lua = s.lua.0.as_ref().and_then(mlua::WeakLua::try_upgrade);
-                                let word = lua
-                                    .as_ref()
-                                    .and_then(|l| {
-                                        l.create_string(if bit == 1 { "attach" } else { "detach" })
-                                            .ok()
-                                    })
-                                    .map_or(Value::Nil, Value::String);
-                                Some(vec![vec![guid_value(cargo), guid_value(c), word]])
-                            }
-                            _ => None,
-                        }
-                    }
-                    Check::Crossings(members) => {
-                        let lua = s.lua.0.as_ref().and_then(mlua::WeakLua::try_upgrade);
-                        let mut crossed = Vec::new();
-                        let mut inside = BTreeSet::new();
-                        for (g, holds, mut extra) in members {
-                            if holds {
-                                inside.insert(g);
-                            }
-                            if holds != p.held_by.contains(&g)
-                                && let Some(word) = lua.as_ref().and_then(|l| {
-                                    l.create_string(if holds { "enter" } else { "exit" }).ok()
-                                })
-                            {
-                                extra.push(Value::String(word));
-                                crossed.push(extra);
-                            }
-                        }
-                        p.held_by = inside;
-                        if !p.persistent {
-                            crossed.truncate(1);
-                        }
-                        (!crossed.is_empty()).then_some(crossed)
-                    }
-                    // Never fires; its kind is reported once.
-                    Check::Unhandled => {
-                        if s.unhandled.insert(p.kind.clone()) {
-                            s.fresh_unhandled.push(p.kind.clone());
-                        }
-                        keep.push(p);
-                        continue;
-                    }
-                    Check::Minigame(m) => {
-                        p.read = Some(m.read);
-                        p.memo = m.last;
-                        p.updated = m.updated;
-                        let lua = s.lua.0.as_ref().and_then(mlua::WeakLua::try_upgrade);
-                        for (status, value) in m.fires {
-                            let Some(text) =
-                                lua.as_ref().and_then(|l| l.create_string(status).ok())
-                            else {
-                                continue;
-                            };
-                            let mut extra = vec![Value::String(text)];
-                            extra.extend(value.map(Value::Number));
-                            fired.push((p.id, p.kind.clone(), extra));
-                        }
-                        if !m.done {
-                            keep.push(p);
-                        }
-                        continue;
-                    }
-                };
-                match extra {
-                    Some(extras) => {
-                        for extra in extras {
-                            fired.push((p.id, p.kind.clone(), extra));
-                        }
-                        if p.persistent {
-                            // A repeating timer keeps what it overran by
-                            // (from the 360 code: 0x823554d0 takes the
-                            // delay off the time counted, 0x82355480
-                            // counts on from there), so it keeps its rate
-                            // whatever the frame length.
-                            match (p.kind.as_str(), number(&h.params, 1)) {
-                                ("TimerRelative", Some(delay)) if real_time(&h.params) => {
-                                    p.last_real += delay;
-                                }
-                                ("TimerRelative", Some(delay)) => p.last += delay,
-                                _ => p.last = now,
-                            }
-                            keep.push(p);
-                        }
-                    }
-                    None => keep.push(p),
+            for p in &s.pending {
+                if let Some(list) = waiting.get_mut(p.channel()) {
+                    list.push(p.seq);
                 }
             }
-            if let Some(k) = lap.1 {
-                crate::tick_phases::add(k, lap.0.elapsed());
-            }
-            s.pending = keep;
-            s.seen_dead = seen_dead;
-            s.seen_dead.extend(found_dead);
-            // Those that fired keep their values until they have run
-            // ([`fire`]).
-            let gone: Vec<u32> = if s.pending.len() == before.len() {
-                Vec::new()
+            s.made
+        };
+        let mut found_dead: Vec<u32> = Vec::new();
+        for channel in CHANNEL_ORDER {
+            let list = &waiting[usize::from(channel)];
+            let mut walk =
+                |told: &Told| self.walk(channel, (list, fresh), told, world, &mut found_dead);
+            if channel == POSTS {
+                loop {
+                    let posts = std::mem::take(&mut self.store.borrow_mut().posted);
+                    if posts.is_empty() {
+                        break;
+                    }
+                    errors.extend(walk(&Told::Posts(posts)));
+                }
+            } else if let Some(&(_, most)) = QUEUED.iter().find(|q| q.0 == channel) {
+                loop {
+                    let messages = world.take(channel, most);
+                    if messages.is_empty() {
+                        break;
+                    }
+                    errors.extend(walk(&Told::Messages(messages)));
+                }
             } else {
-                let stay: std::collections::HashSet<u32> = s
-                    .pending
-                    .iter()
-                    .map(|p| p.id)
-                    .chain(fired.iter().map(|f: &Fired| f.0))
-                    .collect();
-                before.into_iter().filter(|id| !stay.contains(id)).collect()
-            };
-            s.forget(&gone);
-            // The callbacks run channel by channel in the 360's order,
-            // newest first in each, the polled kinds last (from the 360
-            // code: 0x8234A7D0). Each event's own fires keep their order.
-            fired.sort_by_key(|f| {
-                (
-                    channel_rank(&f.1),
-                    std::cmp::Reverse(seqs.get(&f.0).copied().unwrap_or(0)),
-                )
-            });
-            fired
+                if channel == POLLED {
+                    self.store.borrow_mut().before_polled = None;
+                }
+                errors.extend(walk(&Told::Messages(Vec::new())));
+            }
         }
+        let mut s = self.store.borrow_mut();
+        s.seen_dead.extend(found_dead);
+        let gone: Vec<u32> = s.pending.iter().filter(|p| p.gone).map(|p| p.id).collect();
+        if !gone.is_empty() {
+            s.pending.retain(|p| !p.gone);
+            s.forget(&gone);
+        }
+        errors
+    }
+
+    /// One pass over `channel`'s events, newest first: those `waiting`
+    /// (their places in the making, oldest first) and those made since.
+    fn walk(
+        &self,
+        channel: u8,
+        (waiting, fresh): (&[u64], u64),
+        told: &Told,
+        world: &dyn Source,
+        found_dead: &mut Vec<u32>,
+    ) -> Vec<EventError> {
+        let mut errors = Vec::new();
+        let made: Vec<u64> = {
+            let s = self.store.borrow();
+            let first = s.pending.partition_point(|p| p.seq <= fresh);
+            s.pending[first..]
+                .iter()
+                .filter(|p| p.channel() == usize::from(channel))
+                .map(|p| p.seq)
+                .collect()
+        };
+        if waiting.is_empty() && made.is_empty() {
+            return errors;
+        }
+        // Kept for the whole pass: an object a callback labels or spawns
+        // is found by its label from the next channel on.
+        let memo = LabelMemo::start();
+        let mut lap = Lap::default();
+        let mut at = usize::MAX;
+        for &seq in made.iter().rev().chain(waiting.iter().rev()) {
+            let mut hit = None;
+            match told {
+                // A post's filter is a script function and may call the
+                // game: nothing is borrowed while it runs.
+                Told::Posts(posts) => hit = self.hear_post(seq, posts, &mut errors),
+                Told::Messages(messages) => world.look(&mut |w| {
+                    let s = &mut *self.store.borrow_mut();
+                    if let Some(i) = s.place(seq, at) {
+                        at = i;
+                        hit = s.test(i, messages, w, found_dead, &mut lap);
+                    }
+                }),
+            }
+            if let Some(hit) = hit {
+                lap.stop();
+                memo.aside(|| errors.extend(self.run(seq, hit)));
+            }
+        }
+        lap.stop();
+        errors
+    }
+
+    /// The post a `ScriptEvent` hears, if any: the first of its name its
+    /// filter, if it has one, says yes to.
+    fn hear_post(
+        &self,
+        seq: u64,
+        posts: &[(String, Value)],
+        errors: &mut Vec<EventError>,
+    ) -> Option<Hit> {
+        let (kind, once, params) = {
+            let s = self.store.borrow();
+            let p = &s.pending[s.place(seq, usize::MAX)?];
+            (p.kind.clone(), !p.persistent, s.live(p)?.params)
+        };
+        let name = params.raw_get::<String>(1).ok()?;
+        let filter = params.raw_get::<Option<Function>>(2).ok().flatten();
+        for (_, data) in posts.iter().filter(|(n, _)| *n == name) {
+            let wanted = match filter.as_ref().map(|f| f.call::<Value>(data.clone())) {
+                None => true,
+                Some(Ok(v)) => !matches!(v, Value::Nil | Value::Boolean(false)),
+                Some(Err(error)) => {
+                    errors.push(EventError {
+                        kind: format!("ScriptEvent {name} filter"),
+                        error,
+                    });
+                    false
+                }
+            };
+            if wanted {
+                return Some(Hit {
+                    kind,
+                    fires: vec![vec![data.clone()]],
+                    done: once,
+                });
+            }
+        }
+        None
+    }
+
+    /// Runs an event's callback for each of its fires, while the event is
+    /// still there (a callback may delete it: OilCon002's transit, the trip
+    /// cancelled at the teleport, whose arrival check then ran on the
+    /// cleaned-up objective). One that is done is let go after, as on the
+    /// 360 (0x8234B6B0).
+    fn run(&self, seq: u64, hit: Hit) -> Vec<EventError> {
+        let mut errors = Vec::new();
+        for extra in hit.fires {
+            let (id, live) = {
+                let s = self.store.borrow();
+                let Some(i) = s.place(seq, usize::MAX) else {
+                    break;
+                };
+                (s.pending[i].id, s.live(&s.pending[i]))
+            };
+            let Some(Live {
+                callback: Value::Function(f),
+                data,
+                params,
+            }) = live
+            else {
+                break;
+            };
+            let kind = &hit.kind;
+            let what = format!("Event.{kind} #{id} on {}", params_text(&params));
+            let before = FIRING.with(|c| c.replace(Some(what)));
+            let result = call(&f, data.as_ref(), extra);
+            FIRING.with(|c| c.replace(before));
+            if let Err(error) = result {
+                errors.push(EventError {
+                    kind: kind.clone(),
+                    error,
+                });
+            }
+        }
+        if hit.done {
+            let mut s = self.store.borrow_mut();
+            if let Some(i) = s.place(seq, usize::MAX) {
+                s.pending[i].gone = true;
+            }
+        }
+        errors
+    }
+}
+
+/// How many channels there are (0 to 17).
+const CHANNELS: usize = 18;
+
+/// Where [`Events::dispatch`] finds the world: lent for the whole update,
+/// or shared with the scripts and borrowed for one look at a time.
+trait Source {
+    fn look(&self, see: &mut dyn FnMut(&dyn World));
+    fn take(&self, channel: u8, most: usize) -> Vec<Message>;
+}
+
+struct Still<'a>(&'a dyn World);
+
+impl Source for Still<'_> {
+    fn look(&self, see: &mut dyn FnMut(&dyn World)) {
+        see(self.0);
+    }
+    fn take(&self, _: u8, _: usize) -> Vec<Message> {
+        Vec::new()
+    }
+}
+
+impl<W: World> Source for RefCell<W> {
+    fn look(&self, see: &mut dyn FnMut(&dyn World)) {
+        see(&*self.borrow());
+    }
+    fn take(&self, channel: u8, most: usize) -> Vec<Message> {
+        self.borrow_mut().take_messages(channel, most)
+    }
+}
+
+/// What one pass over a channel tells its events.
+enum Told {
+    Messages(Vec<Message>),
+    /// `Event.Post`s: name and data.
+    Posts(Vec<(String, Value)>),
+}
+
+/// An event that fires: the values each call of its callback gets after
+/// the event's own data, and whether it is then done with.
+struct Hit {
+    kind: String,
+    fires: Vec<Vec<Value>>,
+    done: bool,
+}
+
+/// Times each kind's checks apart ([`crate::tick_phases`]), without the
+/// callbacks.
+#[derive(Default)]
+struct Lap(Option<(std::time::Instant, &'static str)>);
+
+impl Lap {
+    fn kind(&mut self, kind: &str) {
+        let now = std::time::Instant::now();
+        if let Some((since, k)) = self.0 {
+            crate::tick_phases::add(k, now - since);
+        }
+        self.0 = KINDS.iter().find(|k| k.0 == kind).map(|k| (now, k.0));
+    }
+    fn stop(&mut self) {
+        if let Some((since, k)) = self.0.take() {
+            crate::tick_phases::add(k, since.elapsed());
+        }
+    }
+}
+
+impl Pending {
+    /// Its channel, the id's upper half.
+    fn channel(&self) -> usize {
+        (self.id >> 16) as usize
+    }
+}
+
+impl Store {
+    /// Where in `pending` the event made `seq`th is, unless it is gone.
+    /// `near`: where the one looked for before was, the next older one
+    /// being just before it.
+    fn place(&self, seq: u64, near: usize) -> Option<usize> {
+        let guess = near.wrapping_sub(1);
+        let i = if self.pending.get(guess).is_some_and(|p| p.seq == seq) {
+            guess
+        } else {
+            self.pending.binary_search_by_key(&seq, |p| p.seq).ok()?
+        };
+        (!self.pending[i].gone).then_some(i)
+    }
+
+    /// Checks pending event `i` against `messages` and the world: what it
+    /// fires, if it does.
+    fn test(
+        &mut self,
+        i: usize,
+        messages: &[Message],
+        world: &dyn World,
+        found_dead: &mut Vec<u32>,
+        lap: &mut Lap,
+    ) -> Option<Hit> {
+        let (now, real_now, paused) = (self.now, self.real_now, self.paused);
+        let seen_dead = &self.seen_dead;
+        let script = self.lua.0.as_ref().and_then(mlua::WeakLua::try_upgrade);
+        let p = &mut self.pending[i];
+        lap.kind(&p.kind);
+        // Read at `Create`: checked as the general path below checks a
+        // condition (`Check::Holds` with nothing to pass), without reading
+        // the scripts' table.
+        if let Some(parsed) = p.parsed {
+            let holds = parsed.holds(world);
+            let rising = holds && !p.held;
+            p.held = holds;
+            if rising {
+                p.last = now;
+            }
+            return rising.then(|| Hit {
+                kind: p.kind.clone(),
+                fires: vec![Vec::new()],
+                done: !p.persistent,
+            });
+        }
+        // An event whose values are gone can't be checked or run.
+        let Some(mut h) = self.kept.as_ref().and_then(|k| Live::of(k, p.id)) else {
+            p.gone = true;
+            return None;
+        };
+        // From the 360 code: `ObjectDeath` listens on bus channel 2 and is
+        // tested only when a death message comes (`EvDeath_Test` 0x823516B8
+        // matches the message's object against its filter); only channel
+        // 7's kinds are polled every frame. Here: checked again only once
+        // something may have died or left play since its last check.
+        if p.kind == "ObjectDeath" {
+            let deaths = world.death_epoch();
+            if p.checked && deaths.is_some() && p.death_epoch == deaths {
+                return None;
+            }
+            p.death_epoch = deaths;
+        }
+        // The wildcard characters stand for her ([`with_wildcards`]).
+        if p.wild {
+            with_wildcards(&mut h, p, world);
+        }
+        let mut done = !p.persistent;
+        let fires = match check(p, &h, (now, real_now, paused), messages, world) {
+            Check::Fire(extra) => Some(vec![extra]),
+            // From the 360 code (0x8234A7D0): each message of the
+            // channel's queue is tested against the event in turn.
+            // A match runs the callback (0x8234B6B0); a persistent
+            // event goes on to the next message, any other is done.
+            Check::Told(mut each) => {
+                if !p.persistent {
+                    each.truncate(1);
+                }
+                (!each.is_empty()).then_some(each)
+            }
+            Check::FireWords(mut extra, words) => {
+                let lua = script.as_ref();
+                extra.extend(
+                    words
+                        .iter()
+                        .filter_map(|w| lua?.create_string(w).ok().map(Value::String)),
+                );
+                Some(vec![extra])
+            }
+            // Fires as the condition starts to hold.
+            Check::Holds(holds, extra) => {
+                let rising = holds && !p.held;
+                p.held = holds;
+                rising.then_some(vec![extra])
+            }
+            Check::Health(holds, health, comparison) => {
+                let rising = holds && !p.held;
+                p.held = holds;
+                let lua = script.as_ref();
+                let text = lua.and_then(|l| l.create_string(comparison).ok());
+                rising.then(|| {
+                    let mut extra = vec![Value::Number(health)];
+                    extra.extend(text.map(Value::String));
+                    vec![extra]
+                })
+            }
+            // `held_by` keeps who was seated at the last check
+            // (none before the first).
+            Check::Seats(riders) => {
+                let mode = seat_mode(&h);
+                let any = mode.contains('a');
+                let mut fire = Vec::new();
+                let mut seated = BTreeSet::new();
+                for (r, (inside, instantly), mut extra) in riders {
+                    let was = p.held_by.contains(&r);
+                    if inside {
+                        seated.insert(r);
+                        if let Some(v) = extra.get(1) {
+                            p.rode.insert(r, v.clone());
+                        }
+                    } else if let Some(v) = p.rode.remove(&r)
+                        && let Some(slot) = extra.get_mut(1)
+                    {
+                        *slot = v;
+                    }
+                    let (inn, out) = if instantly { ('i', 'o') } else { ('e', 'x') };
+                    let got_in = inside && !was;
+                    let got_out = !inside && was;
+                    if (got_in && (any || mode.contains(inn)))
+                        || (got_out && (any || mode.contains(out)))
+                    {
+                        fire.push(extra);
+                    }
+                }
+                p.held_by = seated;
+                if !p.persistent {
+                    fire.truncate(1);
+                }
+                (!fire.is_empty()).then_some(fire)
+            }
+            // Fires for each object as the condition starts to
+            // hold for it; once only, unless persistent.
+            Check::Each(members) => {
+                // A death counts from when the event was made: who
+                // lay dead before then doesn't fire it. From the 360
+                // code: `ObjectDeath` is tested only as a death
+                // message comes (`EvDeath_Test` 0x823516B8), so one
+                // dead before it was made never fires it. Here: the
+                // dead at its first check of a label (playtest 5:
+                // the villa's wave objective, 10 of label `VZ`, was
+                // met at once by the VZ she had killed before), and
+                // those named one by one that an earlier update
+                // already found dead (ChiCon051: an outpost's
+                // rusher dead of a fall was taken off by his death
+                // event the moment he was sent again, every second,
+                // so no live one ever was; the 360's waits out its
+                // 20 s and blacklists him). Inferred: one named who
+                // died after the last update, the event made
+                // between, still fires (the port can't tell when).
+                if !p.checked && p.kind == "ObjectDeath" {
+                    let labelled = by_label(&h.params, world);
+                    p.held_by = members
+                        .iter()
+                        .filter(|m| m.1 && (labelled.contains(&m.0) || seen_dead.contains(&m.0)))
+                        .map(|m| m.0)
+                        .collect();
+                }
+                if p.kind == "ObjectDeath" {
+                    found_dead.extend(members.iter().filter(|m| m.1).map(|m| m.0));
+                }
+                p.checked = true;
+                let mut rising = Vec::new();
+                let mut held_by = BTreeSet::new();
+                for (g, holds, extra) in members {
+                    if holds {
+                        held_by.insert(g);
+                        if !p.held_by.contains(&g) {
+                            rising.push(extra);
+                        }
+                    }
+                }
+                p.held_by = held_by;
+                if !p.persistent {
+                    rising.truncate(1);
+                }
+                (!rising.is_empty()).then_some(rising)
+            }
+            // `held_by` keeps who was inside at the last check
+            // (none before the first: one inside then enters).
+            // The winch's changes since the last look, as the
+            // 360's attach (1) and detach (2) occurrences.
+            Check::Winch(cargo, now, carrier, mode) => {
+                let before = p.winched.replace(now);
+                let change = match (before, now) {
+                    (Some(was), now) if was != now => match (was, now) {
+                        (Some(c), None) => Some((c, 2u8)),
+                        (_, Some(c)) => Some((c, 1u8)),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                match change {
+                    Some((c, bit)) if bit & mode != 0 && (carrier == 0 || carrier == c) => {
+                        let lua = script.as_ref();
+                        let word = lua
+                            .and_then(|l| {
+                                l.create_string(if bit == 1 { "attach" } else { "detach" })
+                                    .ok()
+                            })
+                            .map_or(Value::Nil, Value::String);
+                        Some(vec![vec![guid_value(cargo), guid_value(c), word]])
+                    }
+                    _ => None,
+                }
+            }
+            Check::Crossings(members) => {
+                let lua = script.as_ref();
+                let mut crossed = Vec::new();
+                let mut inside = BTreeSet::new();
+                for (g, holds, mut extra) in members {
+                    if holds {
+                        inside.insert(g);
+                    }
+                    if holds != p.held_by.contains(&g)
+                        && let Some(word) = lua.and_then(|l| {
+                            l.create_string(if holds { "enter" } else { "exit" }).ok()
+                        })
+                    {
+                        extra.push(Value::String(word));
+                        crossed.push(extra);
+                    }
+                }
+                p.held_by = inside;
+                if !p.persistent {
+                    crossed.truncate(1);
+                }
+                (!crossed.is_empty()).then_some(crossed)
+            }
+            // Never fires; its kind is reported once.
+            Check::Unhandled => {
+                if self.unhandled.insert(p.kind.clone()) {
+                    self.fresh_unhandled.push(p.kind.clone());
+                }
+                None
+            }
+            Check::Minigame(m) => {
+                p.read = Some(m.read);
+                p.memo = m.last;
+                p.updated = m.updated;
+                let lua = script.as_ref();
+                done = m.done;
+                if done && m.fires.is_empty() {
+                    p.gone = true;
+                }
+                let fires: Vec<Vec<Value>> = m
+                    .fires
+                    .into_iter()
+                    .filter_map(|(status, value)| {
+                        let text = lua?.create_string(status).ok()?;
+                        let mut extra = vec![Value::String(text)];
+                        extra.extend(value.map(Value::Number));
+                        Some(extra)
+                    })
+                    .collect();
+                (!fires.is_empty()).then_some(fires)
+            }
+        }?;
+        if p.persistent && p.kind != "Minigame" {
+            // A repeating timer keeps what it overran by (from the 360
+            // code: 0x823554d0 takes the delay off the time counted,
+            // 0x82355480 counts on from there), so it keeps its rate
+            // whatever the frame length.
+            match (p.kind.as_str(), number(&h.params, 1)) {
+                ("TimerRelative", Some(delay)) if real_time(&h.params) => p.last_real += delay,
+                ("TimerRelative", Some(delay)) => p.last += delay,
+                _ => p.last = now,
+            }
+        }
+        Some(Hit {
+            kind: p.kind.clone(),
+            fires,
+            done,
+        })
     }
 }
 
@@ -1478,52 +1670,6 @@ fn params_text(params: &Table) -> String {
         })
         .collect();
     format!("{{{}}}", pairs.join(", "))
-}
-
-/// An event that fired: its id, kind, and the values to pass after its
-/// data. Its callback and data are read from the scripts' table as it
-/// runs, not held meanwhile.
-type Fired = (u32, String, Vec<Value>);
-
-/// Runs the callbacks of the events that fired, in turn: one deleted by
-/// an earlier callback of the same pass doesn't run (OilCon002's transit:
-/// the trip cancelled at the teleport, its arrival check then ran on the
-/// cleaned-up objective).
-fn fire(store: &RefCell<Store>, fired: Vec<Fired>) -> Vec<EventError> {
-    let mut errors = Vec::new();
-    let ids: Vec<u32> = fired.iter().map(|f| f.0).collect();
-    for (id, kind, extra) in fired {
-        let live = {
-            let s = store.borrow();
-            if s.deleted.contains(&id) {
-                continue;
-            }
-            s.kept.as_ref().and_then(|kept| Live::of(kept, id))
-        };
-        let Some(Live {
-            callback: Value::Function(f),
-            data,
-            params,
-        }) = live
-        else {
-            continue;
-        };
-        let what = format!("Event.{kind} #{id} on {}", params_text(&params));
-        let before = FIRING.with(|c| c.replace(Some(what)));
-        let result = call(&f, data.as_ref(), extra);
-        FIRING.with(|c| c.replace(before));
-        if let Err(error) = result {
-            errors.push(EventError { kind, error });
-        }
-    }
-    // The one-shots among them are used up: their values let go.
-    if !ids.is_empty() {
-        let s = store.borrow();
-        let pending: std::collections::HashSet<u32> = s.pending.iter().map(|p| p.id).collect();
-        let gone: Vec<u32> = ids.into_iter().filter(|id| !pending.contains(id)).collect();
-        s.forget(&gone);
-    }
-    errors
 }
 
 /// `Player.GetAnyCharacter()`'s answer: the wildcard for any player's
@@ -1818,8 +1964,8 @@ impl LabelIndex {
     }
 }
 
-/// Keeps a [`LabelIndex`] while it lives. Only for while the world is
-/// borrowed and cannot change.
+/// Keeps a [`LabelIndex`] while it lives. Only for while the world cannot
+/// change but for [`LabelMemo::aside`].
 /// One started while another lives leaves that one's index in place.
 struct LabelMemo {
     outer: bool,
@@ -1833,6 +1979,16 @@ impl LabelMemo {
             ABOARD.set(Some(None));
         }
         Self { outer: !inner }
+    }
+
+    /// Runs `f`, which may change the world, with nothing memoised; who
+    /// rides what is then read afresh, the labels as first read.
+    fn aside(&self, f: impl FnOnce()) {
+        let labels = LABELLED.replace(None);
+        ABOARD.set(None);
+        f();
+        ABOARD.set(labels.is_some().then_some(None));
+        LABELLED.set(labels);
     }
 }
 
@@ -2012,12 +2168,6 @@ fn text(t: &Table, i: i64) -> Option<String> {
     }
 }
 
-/// Checks `p` against the world. Readings of each kind's parameters come
-/// from the game's call sites.
-/// The (filter function's address, post's index) pairs a `ScriptEvent`'s
-/// filter said yes to.
-type Accepted = HashSet<(usize, usize)>;
-
 /// `ObjectHealth`'s comparison text as (equal, less, more), as the 360 reads
 /// it (0x8234c970): equal when either of the first two characters is `=`,
 /// then less or more by the first. Anything else compares as nothing
@@ -2030,12 +2180,13 @@ fn health_comparison(s: &str) -> Option<(bool, bool, bool)> {
     (equal || less || more).then_some((equal, less, more))
 }
 
+/// Checks `p` against the world and the `messages` its channel brought.
+/// Readings of each kind's parameters come from the game's call sites.
 fn check(
     p: &Pending,
     h: &Live,
     (now, real_now, paused): (f64, f64, bool),
-    posted: &[(String, Value)],
-    accepted: &Accepted,
+    messages: &[Message],
     world: &dyn World,
 ) -> Check {
     let no = Check::Holds(false, Vec::new());
@@ -2416,10 +2567,14 @@ fn check(
                 return no;
             };
             let who = objects(&h.params, 1, world);
-            let hits = world.state_changes().iter().filter(|(g, a, b)| {
-                who.contains(g) && state_matches(&from, a) && state_matches(&to, b)
+            let hits = messages.iter().filter_map(|m| match m {
+                Message::State((g, a, b)) => {
+                    (who.contains(g) && state_matches(&from, a) && state_matches(&to, b))
+                        .then(|| vec![id(*g)])
+                }
+                _ => None,
             });
-            Check::Told(hits.map(|(g, _, _)| vec![id(*g)]).collect())
+            Check::Told(hits.collect())
         }
         // { holder (or filter), what, weapon (or filter) }: as one of the
         // holders does `what` with a weapon, after the event was made
@@ -2438,12 +2593,14 @@ fn check(
                 return no;
             }
             let weapons = objects(&h.params, 3, world);
-            let hits = world.weapon_events().iter().filter(|(who, did, weapon)| {
-                holders.contains(who)
+            let hits = messages.iter().filter_map(|m| match m {
+                Message::Weapon((who, did, weapon)) => (holders.contains(who)
                     && (what.eq_ignore_ascii_case("Any") || what.eq_ignore_ascii_case(did))
-                    && (weapons.is_empty() || weapons.contains(weapon))
+                    && (weapons.is_empty() || weapons.contains(weapon)))
+                .then(|| vec![id(*who), id(*weapon)]),
+                _ => None,
             });
-            Check::Told(hits.map(|(who, _, w)| vec![id(*who), id(*w)]).collect())
+            Check::Told(hits.collect())
         }
         // { character }: when the action `Human.SetState` gave it has
         // played to its end.
@@ -2466,15 +2623,13 @@ fn check(
         // `{ 0, _uTgtObjFilter }`, a prisoner to release).
         "ContextAction" => {
             let targets = objects(&h.params, 2, world);
-            let taken = world
-                .context_presses()
-                .iter()
-                .filter(|o| targets.contains(o));
-            Check::Told(
-                taken
-                    .map(|g| world.player().map(id).into_iter().chain([id(*g)]).collect())
-                    .collect(),
-            )
+            let taken = messages.iter().filter_map(|m| match m {
+                Message::Context(g) if targets.contains(g) => {
+                    Some(world.player().map(id).into_iter().chain([id(*g)]).collect())
+                }
+                _ => None,
+            });
+            Check::Told(taken.collect())
         }
         // { who, event }: as a clip the scripts played on `who` by name
         // (`Human.PlayRawAnimation`) meets the named event; who 0 is
@@ -2484,11 +2639,13 @@ fn check(
         "AnimationEvent" => match text(&h.params, 2) {
             Some(event) => {
                 let who = guid(&h.params, 1).filter(|&g| g != 0);
-                let met = world
-                    .animation_events()
-                    .iter()
-                    .filter(|(g, e)| who.is_none_or(|w| w == *g) && e.eq_ignore_ascii_case(&event));
-                Check::Told(met.map(|_| Vec::new()).collect())
+                let met = messages.iter().filter_map(|m| match m {
+                    Message::Clip(g, e) => (who.is_none_or(|w| w == *g)
+                        && e.eq_ignore_ascii_case(&event))
+                    .then(Vec::new),
+                    _ => None,
+                });
+                Check::Told(met.collect())
             }
             None => no,
         },
@@ -2579,26 +2736,8 @@ fn check(
         // filter, if any, says yes to the posted data (the faction
         // manager's attitude watches compare it with what they want);
         // passes the posted data.
-        "ScriptEvent" => {
-            let Ok(name) = h.params.raw_get::<String>(1) else {
-                return no;
-            };
-            // Filters ran before the checks ([`Events::filter_posts`]).
-            let filter = h.params.raw_get::<Option<Function>>(2).ok().flatten();
-            let wanted = |i: usize| {
-                filter
-                    .as_ref()
-                    .is_none_or(|f| accepted.contains(&(f.to_pointer() as usize, i)))
-            };
-            match posted
-                .iter()
-                .enumerate()
-                .find(|(i, (n, _))| *n == name && wanted(*i))
-            {
-                Some((_, (_, data))) => Check::Fire(vec![data.clone()]),
-                None => no,
-            }
-        }
+        // Heard post by post ([`Events::hear_post`]).
+        "ScriptEvent" => no,
         // { }: every update, passing the seconds since it last fired
         // (`SupportTimer._EventCallback(self, dt)` adds them up). From the
         // 360 code: `GuiUpdate` (0x8234CCC8) and `GuiAnimateUpdate`
@@ -2694,19 +2833,13 @@ mod tests {
         fn is_awake(&self, guid: u32) -> bool {
             self.positions.contains_key(&guid)
         }
-        fn context_presses(&self) -> &[u32] {
-            &self.context
-        }
-        fn animation_events(&self) -> &[(u32, String)] {
-            &self.anims
-        }
-        fn state_changes(&self) -> &[StateChange] {
-            &self.states
-        }
-        fn messages_told(&mut self) {
-            self.context.clear();
-            self.anims.clear();
-            self.states.clear();
+        fn take_messages(&mut self, channel: u8, most: usize) -> Vec<Message> {
+            match channel {
+                6 => take(&mut self.context, most, Message::Context),
+                11 => take(&mut self.anims, most, |(g, e)| Message::Clip(g, e)),
+                14 => take(&mut self.states, most, Message::State),
+                _ => Vec::new(),
+            }
         }
         fn inside(&self, _: u32, _: u32) -> Option<bool> {
             None
@@ -3015,6 +3148,94 @@ mod tests {
         world.borrow_mut().states.push(down(4));
         events.update_shared(0.0, &world);
         assert_eq!(log(&host).len(), 4);
+    }
+
+    // From the 360 code (0x8234A7D0): the channels are walked in turn and
+    // each callback runs as its event is tested, so an event it makes on a
+    // later channel, or a post, is heard the same frame. One it makes at
+    // the head of the list being walked waits: with no more messages, for
+    // the next frame.
+    #[test]
+    fn what_a_callback_makes_for_a_later_channel_is_heard_the_same_frame() {
+        let (host, events) = setup();
+        host.lua()
+            .load(
+                "local function say(s) return function() table.insert(log, s) end end \
+                 Event.Create(Event.ScriptEvent, { 'Go' }, say('posted'), {}) \
+                 Event.Create(Event.ContextAction, { 0, 7 }, function() \
+                   table.insert(log, 'pressed') \
+                   Event.Create(Event.HumanStateTransition, { 4, '*', 'KnockedDown.Idle' }, say('down'), {}) \
+                   Event.Create(Event.ContextAction, { 0, 7 }, say('pressed again'), {}) \
+                   Event.Create(Event.TimerRelative, { 0.5 }, say('half'), {}) \
+                   Event.Create(Event.TimerRelative, { 0.6 }, say('more'), {}) \
+                   Event.Post('Go', 1) \
+                 end, {})",
+            )
+            .exec()
+            .unwrap();
+        let world = RefCell::new(TestWorld {
+            context: vec![7],
+            states: vec![(4, "Upright.KnockDown".into(), "KnockedDown.Idle".into())],
+            ..TestWorld::default()
+        });
+        events.update_shared(0.5, &world);
+        // The new timer counts this frame, the polled channel being last.
+        assert_eq!(log(&host), ["pressed", "down", "posted", "half"]);
+        events.update_shared(0.05, &world);
+        assert_eq!(log(&host).len(), 4);
+        events.update_shared(0.05, &world);
+        assert_eq!(log(&host)[4..], ["more"]);
+        world.borrow_mut().context.push(7);
+        events.update_shared(0.5, &world);
+        assert_eq!(log(&host)[5..], ["pressed again"]);
+    }
+
+    // As above: a polled callback's new timer, at the head of the list
+    // being walked, is tested from the next frame on, and its post is read
+    // then; a post made as a post is told is read in the same frame.
+    #[test]
+    fn what_a_timer_makes_or_posts_waits_for_the_next_frame() {
+        let (host, events) = setup();
+        host.lua()
+            .load(
+                "local function say(s) return function() table.insert(log, s) end end \
+                 Event.Create(Event.ScriptEvent, { 'A' }, function() \
+                   table.insert(log, 'a') Event.Post('B', 1) end, {}) \
+                 Event.Create(Event.ScriptEvent, { 'B' }, say('b'), {}) \
+                 Event.Create(Event.TimerRelative, { 0.5 }, function() \
+                   table.insert(log, 'timer') Event.Post('A', 1) \
+                   Event.Create(Event.TimerRelative, { 0 }, say('next'), {}) \
+                 end, {})",
+            )
+            .exec()
+            .unwrap();
+        let world = RefCell::new(TestWorld::default());
+        events.update_shared(0.5, &world);
+        assert_eq!(log(&host), ["timer"]);
+        events.update_shared(0.5, &world);
+        assert_eq!(log(&host), ["timer", "a", "b", "next"]);
+    }
+
+    // Flag 0x20 is tested before each event (0x8234A7D0): one deleted by
+    // an earlier callback of the frame is not.
+    #[test]
+    fn an_event_deleted_earlier_in_the_frame_does_not_fire() {
+        let (host, events) = setup();
+        host.lua()
+            .load(
+                "local t = Event.Create(Event.TimerRelative, { 0.5 }, function() \
+                 table.insert(log, 'late') end, {}) \
+                 Event.Create(Event.ContextAction, { 0, 7 }, function() \
+                 table.insert(log, tostring(Event.Delete(t))) end, {})",
+            )
+            .exec()
+            .unwrap();
+        let world = RefCell::new(TestWorld {
+            context: vec![7],
+            ..TestWorld::default()
+        });
+        events.update_shared(0.5, &world);
+        assert_eq!(log(&host), ["true"]);
     }
 
     #[test]
