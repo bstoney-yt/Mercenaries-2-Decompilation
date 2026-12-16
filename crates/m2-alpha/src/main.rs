@@ -15856,6 +15856,10 @@ impl Running {
                 config.save("pause");
             }
             Some(ui::MenuAction::Quit) => event_loop.exit(),
+            Some(ui::MenuAction::Cheats) => {
+                self.close_menu();
+                self.show_cheats();
+            }
             Some(ui::MenuAction::Cheat(a)) => self.cheat_action(a),
             None => {}
         }

@@ -124,6 +124,9 @@ pub enum MenuAction {
     /// Show the window another way (also kept in the settings).
     Display(crate::config::DisplayMode),
     Quit,
+    /// Open the test cheat menu in the pause menu's place (a touch screen
+    /// has no F7 and no keyboard for its code).
+    Cheats,
     /// Something done in the cheat menu.
     Cheat(crate::cheats::CheatAction),
 }
@@ -2001,6 +2004,12 @@ fn pause_menu(
         });
         if ui.button("Save settings").clicked() {
             action = Some(MenuAction::SaveSettings);
+        }
+        // The test cheat menu (and through it the game's own developer
+        // menu, with the mission skip) for a phone, which has neither F7
+        // nor a keyboard to type its code on (invented).
+        if cfg!(target_os = "android") && ui.button("Cheats (test)").clicked() {
+            action = Some(MenuAction::Cheats);
         }
         ui.separator();
         ui.collapsing("Controls", |ui| {
