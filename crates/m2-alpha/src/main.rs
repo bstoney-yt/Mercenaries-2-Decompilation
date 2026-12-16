@@ -74,6 +74,7 @@ mod disguise;
 mod display;
 mod drop_zones;
 mod drops;
+mod drown_check;
 mod entrance_marker;
 mod errlog;
 mod flicker;
@@ -554,6 +555,9 @@ struct Options {
     jump_check: bool,
     /// `--low-roof-check`: swum in under a quay ([`low_roof_check`]).
     low_roof_check: bool,
+    /// `--drown-check` with `--mission --skip-to OilCon020`: who dies in
+    /// deep water and who swims ([`drown_check`]).
+    drown_check: bool,
     /// `--walk-check`: steps lost with the stick held ([`walk_check`]).
     walk_check: bool,
     /// `--knock-nearest <s>` with `--screenshot` on foot: that many
@@ -1515,6 +1519,7 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
             "--marker-test" => o.marker_test = true,
             "--jump-check" => o.jump_check = true,
             "--low-roof-check" => o.low_roof_check = true,
+            "--drown-check" => o.drown_check = true,
             "--walk-check" => o.walk_check = true,
             "--walk-seconds" => o.walk_seconds = Some(value()?.parse()?),
             "--part-destroy-check" => {
@@ -6398,6 +6403,7 @@ fn mission_for_screenshot(
     let mut contract_done: Option<u32> = None;
     let mut carry_check = options.carry_check.map(carry_check::CarryCheck::new);
     let mut winch_check = options.winch_check.then(winch_check::WinchCheck::new);
+    let mut drown_check = options.drown_check.then(drown_check::DrownCheck::new);
     let mut shop_pressed = 0u8;
     // The latest contract done: the tick and how many were then (for
     // `--late-shots`).
@@ -6952,6 +6958,9 @@ fn mission_for_screenshot(
             if cc.holding() {
                 intent = Intent::default();
             }
+        }
+        if let Some(dc) = drown_check.as_mut() {
+            dc.step(game, i as f32 * tick);
         }
         if let Some(wc) = winch_check.as_mut() {
             let hers = wc.step(game, i as f32 * tick, tick);

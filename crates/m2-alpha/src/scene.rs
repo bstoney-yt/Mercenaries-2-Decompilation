@@ -4115,6 +4115,7 @@ impl Scene {
                         // Their template's paces and turn (the role's, a
                         // template too where it is one).
                         let motion = db.and_then(|db| db.human_motion(&p.role));
+                        let ai = db.is_some_and(|db| db.ai_run(&p.role));
                         self.people.add_kind(PersonKind {
                             role: p.role,
                             named,
@@ -4123,6 +4124,7 @@ impl Scene {
                             rig,
                             swim,
                             motion,
+                            ai,
                         });
                     }
                     None => {

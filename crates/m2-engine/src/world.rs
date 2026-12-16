@@ -870,6 +870,12 @@ impl Templates {
             .find_map(|id| self.human_motion.get(id).copied())
     }
 
+    /// Whether template `name` (whatever its case) has an `Ai` record: a
+    /// person the game runs ([`crate::on_foot::swim::drowns`]).
+    pub fn ai_run(&self, name: &str) -> bool {
+        self.ids(name).iter().any(|id| self.ai.contains_key(id))
+    }
+
     /// Template `name`'s walk, run and sprint speeds, whatever its case.
     pub fn speeds(&self, name: &str) -> Option<[f32; 3]> {
         self.ids(name)
