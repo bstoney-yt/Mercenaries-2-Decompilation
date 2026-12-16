@@ -4450,7 +4450,7 @@ impl MissionLink {
                 mission,
                 self.job.as_ref().map_or(&[][..], |j| j.bounty_quarry()),
             );
-            ride_along(game, mission, self.vehicles.riding, &mut self.out_for, STEP);
+            ride_along(game, mission, &mut self.vehicles, &mut self.out_for, STEP);
             // Those she killed die by her hand: a job's hero-only bounty
             // counts them.
             let hero = mission.world().borrow().player;
@@ -8338,6 +8338,73 @@ pub(crate) fn bring_out(game: &mut Game, mission: &mut Mission, fleet: &mut Flee
     }
 }
 
+/// `guid`, seated by the scripts, is leaving: their vehicle's crew forgets
+/// them, unless someone else has the seat by now.
+fn off_crew(game: &mut Game, fleet: &Fleet, guid: u32) {
+    let Some(&(vehicle, Seated::Seat(seat))) = fleet.passengers.get(&guid) else {
+        return;
+    };
+    let shared =
+        (fleet.passengers.iter()).any(|(&g, &at)| g != guid && at == (vehicle, Seated::Seat(seat)));
+    if !shared {
+        crate::orders::leave_crew(&mut game.scene.vehicles, vehicle, seat);
+    }
+}
+
+/// The scripts put `guid` in a seat of `vehicle`, one she isn't in
+/// (`Vehicle.Enter`, `Vehicle.EnterBySeatGuid`): out of play in that seat,
+/// drawn as one of its crew, in place of anyone there. Whether they were.
+///
+/// A vehicle made in the same breath isn't in yet and its seats aren't
+/// known: its driver is drawn once it is; others ride it unseen.
+fn seat_aboard(
+    game: &mut Game,
+    mission: &Mission,
+    fleet: &mut Fleet,
+    guid: u32,
+    vehicle: u32,
+) -> bool {
+    let (seat, drives, name, at) = {
+        let w = mission.world().borrow();
+        let seat = (w.seats.seat_of(guid).and_then(|s| w.seats.get(s)))
+            .filter(|s| s.vehicle == vehicle)
+            .map(|s| s.name);
+        let (Some(o), Some(v)) = (w.objects.get(&guid), w.objects.get(&vehicle)) else {
+            return false;
+        };
+        (
+            seat,
+            !o.not_driving,
+            o.name.clone(),
+            Vec3::from(*v.position),
+        )
+    };
+    let scene = &mut game.scene;
+    let Some(world) = &mut scene.world else {
+        return false;
+    };
+    scene.people.ride_elsewhere(&mut world.physics, guid, at);
+    let seated = match seat {
+        Some(seat) => {
+            crate::orders::join_crew(&mut scene.vehicles, vehicle, seat, name);
+            Seated::Seat(seat)
+        }
+        None if drives => {
+            let crew = scene.mission_crews.entry(vehicle).or_default();
+            crew.push(("seat_driver".into(), name));
+            Seated::Seat(name_hash("seat_driver"))
+        }
+        None => {
+            let before =
+                |&&(v, s): &&(u32, Seated)| v == vehicle && matches!(s, Seated::Passenger(_));
+            Seated::Passenger(fleet.passengers.values().filter(before).count())
+        }
+    };
+    fleet.passengers.insert(guid, (vehicle, seated));
+    eprintln!("people: {guid:08x} rides {vehicle:#x} ({seated:x?})");
+    true
+}
+
 /// Whether the scripts' object `vehicle` is a helicopter (its template's
 /// physics is `_HelicopterPhysics`).
 fn script_helicopter(game: &Game, mission: &Mission, vehicle: u32) -> bool {
@@ -8778,7 +8845,7 @@ fn report_speeds(mission: &mut Mission, moving: impl Iterator<Item = (u32, Vec3)
 fn ride_along(
     game: &mut Game,
     mission: &mut Mission,
-    riding: Option<u32>,
+    fleet: &mut Fleet,
     out_for: &mut f32,
     dt: f32,
 ) {
@@ -8792,17 +8859,22 @@ fn ride_along(
         return;
     };
     let people = &mut game.scene.people;
+    // Those the scripts seated and then had follow her (OilCon002's
+    // hostage, in the van she takes) get out once she has, as the rest.
+    let along: Vec<u32> = (fleet.passengers.keys().copied())
+        .filter(|&g| people.follows_her(g))
+        .collect();
     if driving {
         for g in people.followers_within(her, BOARD_REACH) {
             if people.board(&mut world.physics, g, true, her) {
-                if let Some(v) = riding {
+                if let Some(v) = fleet.riding {
                     mission.seat_in(g, v);
                 }
                 eprintln!("people: {g:08x} gets in her vehicle with her");
             }
         }
         *out_for = 0.0;
-    } else if !people.aboard().is_empty() {
+    } else if !people.aboard().is_empty() || !along.is_empty() {
         *out_for += dt;
         if *out_for >= OUT_AFTER {
             for g in people.aboard() {
@@ -8810,10 +8882,26 @@ fn ride_along(
                 mission.unseat(g);
                 eprintln!("people: {g:08x} gets out with her at {her:.1}");
             }
+            for g in along {
+                bring_out(game, mission, fleet, g);
+            }
         }
     }
-    for g in people.aboard() {
+    for g in game.scene.people.aboard() {
         mission.place(g, her.to_array(), 0.0);
+    }
+    // Those the scripts seated in a vehicle are where it is, for what waits
+    // on how near they are (OilCon002's hostage at his landing site).
+    for (&g, &(v, _)) in &fleet.passengers {
+        let at = mission
+            .world()
+            .borrow()
+            .objects
+            .get(&v)
+            .map(|o| (*o.position, o.yaw));
+        if let Some((at, yaw)) = at {
+            mission.place(g, at, yaw);
+        }
     }
 }
 
@@ -10179,11 +10267,8 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
         }
         _ => {}
     }
-    let index = |guid: &u32| {
-        game.scene
-            .vehicles
-            .iter()
-            .position(|v| v.guid == Some(*guid))
+    let index = |vehicles: &[crate::scene::ParkedVehicle], guid: &u32| {
+        vehicles.iter().position(|v| v.guid == Some(*guid))
     };
     match c {
         // The scripts push one of their vehicles (`Object.ApplyImpulse`,
@@ -10194,7 +10279,8 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
             impulse,
             local,
         } => {
-            if let Some(id) = index(guid).and_then(|i| game.scene.vehicles[i].id)
+            if let Some(id) =
+                index(&game.scene.vehicles, guid).and_then(|i| game.scene.vehicles[i].id)
                 && let Some(world) = game.scene.world.as_mut()
                 && let Some(t) = world.physics.vehicle_transform(id)
             {
@@ -10211,7 +10297,8 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
             point,
             local,
         } => {
-            if let Some(id) = index(guid).and_then(|i| game.scene.vehicles[i].id)
+            if let Some(id) =
+                index(&game.scene.vehicles, guid).and_then(|i| game.scene.vehicles[i].id)
                 && let Some(world) = game.scene.world.as_mut()
                 && let Some(t) = world.physics.vehicle_transform(id)
             {
@@ -10237,7 +10324,7 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
             angle,
             yaw,
         }) => {
-            if let Some(i) = index(vehicle) {
+            if let Some(i) = index(&game.scene.vehicles, vehicle) {
                 let physics = game.scene.world.as_mut().map(|w| &mut w.physics);
                 set_turret(&mut game.scene.vehicles[i], physics, *turret, *angle, *yaw);
             }
@@ -10249,7 +10336,9 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
                 WinchState::Deploying,
                 WinchState::Retracting,
             ][usize::from(state & 3)];
-            if let Some(id) = index(carrier).and_then(|i| game.scene.vehicles[i].id) {
+            if let Some(id) =
+                index(&game.scene.vehicles, carrier).and_then(|i| game.scene.vehicles[i].id)
+            {
                 game.winches.set_state(id, s);
             }
         }
@@ -10259,7 +10348,8 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
         // hang point, or let go. Others hang their cargo as
         // [`crate::flights`] carries it.
         Command::Winch { cargo, carrier } => {
-            let id = |g: &u32| index(g).and_then(|i| game.scene.vehicles[i].id);
+            let id =
+                |g: &u32| index(&game.scene.vehicles, g).and_then(|i| game.scene.vehicles[i].id);
             let (cargo_id, carrier_id) = (id(cargo), carrier.as_ref().and_then(id));
             match (carrier_id, cargo_id) {
                 (Some(heli), Some(load)) => {
@@ -10295,7 +10385,8 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
         }
         // Seated in one of the scripts' vehicles that is placed: drive it.
         Command::EnterVehicle { guid, vehicle, .. } if *guid == PLAYER => {
-            if let Some(i) = index(vehicle).filter(|&i| game.scene.vehicles[i].id.is_some())
+            if let Some(i) = index(&game.scene.vehicles, vehicle)
+                .filter(|&i| game.scene.vehicles[i].id.is_some())
                 && let Some(p) = game.scene.player.as_mut()
             {
                 p.driving = Some(i);
@@ -10528,6 +10619,7 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
         // ([`set_out_at_exit`]).
         Command::ExitVehicle(guid)
             if *guid != PLAYER && fleet.passengers.contains_key(guid) && {
+                off_crew(game, fleet, *guid);
                 let place = (
                     &game.scene.flights,
                     &game.scene.vehicles[..],
@@ -10569,6 +10661,19 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
             eprintln!("people: {guid:08x} made in their seat ({seated:?}) in {vehicle:#x}");
             return false;
         }
+        // Anyone else they seat in a vehicle that isn't hers rides in it.
+        // Before, they were taken for followers: gone from play and, 15 s
+        // on, set down at her side; one not in play yet stayed out of it
+        // and stood where they were made (OilCon002's hostage, 30 m from
+        // the van he is held in).
+        Command::EnterVehicle { guid, vehicle, .. }
+            if *guid != PLAYER
+                && fleet.riding != Some(*vehicle)
+                && !game.scene.people.follows_her(*guid)
+                && seat_aboard(game, mission, fleet, *guid, *vehicle) =>
+        {
+            return false;
+        }
         // A follower gets into her vehicle (`MrxFollow`: `Vehicle.Enter(v,
         // actor, "p")`) and rides it, out of play, or gets out beside her.
         Command::EnterVehicle { guid, .. } | Command::ExitVehicle(guid) if *guid != PLAYER => {
@@ -10604,7 +10709,12 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
         // say, with her back in it if she was driving it; a layer's model
         // or person just moves.
         Command::Move { guid, .. } | Command::Remove(guid) if *guid != PLAYER => {
-            if let (Some(i), Some(world)) = (index(guid), &mut game.scene.world)
+            if matches!(c, Command::Remove(_)) {
+                off_crew(game, fleet, *guid);
+                fleet.passengers.remove(guid);
+            }
+            if let (Some(i), Some(world)) =
+                (index(&game.scene.vehicles, guid), &mut game.scene.world)
                 && let Some(id) = game.scene.vehicles[i].id.take()
             {
                 world.physics.remove_vehicle(id);
@@ -10869,7 +10979,7 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
             object_health,
         } => {
             let mut to = "no part";
-            if let (Some(i), Some(msg)) = (index(guid), message) {
+            if let (Some(i), Some(msg)) = (index(&game.scene.vehicles, guid), message) {
                 let v = &mut game.scene.vehicles[i];
                 if let (Some(parts), Some(dm)) = (v.parts.as_mut(), v.spec.damage.as_deref())
                     && let Some(k) = dm.part_named(*node)
@@ -10924,7 +11034,7 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
             return false;
         }
         Command::Kill(guid) => {
-            if let Some(i) = index(guid) {
+            if let Some(i) = index(&game.scene.vehicles, guid) {
                 game.scene.vehicles[i].wrecked = true;
             }
             // A prop the scripts kill (PmcCon001's garage entrance, the
@@ -10953,6 +11063,7 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
             let out = *guid != PLAYER
                 && fleet.passengers.contains_key(guid)
                 && {
+                    off_crew(game, fleet, *guid);
                     let place = (
                         &game.scene.flights,
                         &game.scene.vehicles[..],
