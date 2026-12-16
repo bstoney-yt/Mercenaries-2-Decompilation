@@ -13,11 +13,12 @@ use crate::player::Intent;
 
 /// The scenes there are, and whether she is at the wheel in each (else on
 /// foot).
-pub const SCENES: [(&str, bool); 4] = [
+pub const SCENES: [(&str, bool); 5] = [
     ("crossing", true),
     ("region", false),
     ("hop", false),
     ("standing-by", false),
+    ("call-again", false),
 ];
 
 /// Whether she is at the wheel in `scene`; `None` for no such scene.
@@ -60,6 +61,7 @@ pub fn run(
         "region" => region(game, tick, step)?,
         "hop" => hop(game, tick, step)?,
         "standing-by" => standing_by(game, tick, step)?,
+        "call-again" => call_again(game, tick, step)?,
         _ => Err(format!("no scene {scene}")),
     };
     match ok {
@@ -291,6 +293,68 @@ fn standing_by(
         Ok(())
     } else {
         Err(why.join("; "))
+    })
+}
+
+/// How far off the outpost's point is, metres (she calls from where she
+/// starts), how many calls she is to make, and how long she has, seconds:
+/// the autoplayer's minute between calls, and the way back to her spot
+/// (going round it instead, she was hopped onto it after 86 s).
+const OUTPOST_OFF: f32 = 12.0;
+const CALLS: usize = 2;
+const CALLING_FOR: f32 = 75.0;
+
+/// An outpost one delivery of soldiers doesn't take (ChiCon050's: six have
+/// to get in, five come): having gone on to its point, she goes back to
+/// where she throws from and calls another in.
+fn call_again(
+    game: &mut Game,
+    tick: f32,
+    mut step: impl FnMut(&mut Game, Intent) -> anyhow::Result<()>,
+) -> anyhow::Result<Result<(), String>> {
+    let here = game.focus();
+    let mut point = mark(clear_way(game, here, OUTPOST_OFF));
+    point.kind = "outpost".into();
+    let marks = [point];
+    let mut auto = Autoplay::default();
+    let (mut calls, mut nearest) = (Vec::new(), f32::INFINITY);
+    for k in 0..(CALLING_FOR / tick).round() as u32 {
+        // Hers as long as the outpost stands, as the scripts leave it.
+        game.support.stock = vec![crate::support::Stocked {
+            key: "SoldierDelivery_CH".into(),
+            name: "SoldierDelivery_CH".into(),
+            method: "Smoke".into(),
+            count: 1,
+            free: true,
+        }];
+        let intent = auto.step(game, &marks, &[], &[], tick);
+        step(game, intent)?;
+        nearest = nearest.min((game.focus() - marks[0].at).with_y(0.0).length());
+        if game.support.call_in.take().is_some() {
+            let t = k as f32 * tick;
+            let off = (game.focus() - here).with_y(0.0).length();
+            eprintln!(
+                "autoplay-check: soldiers called in at {t:.1} s, {off:.1} m from where she started"
+            );
+            calls.push(t);
+            if calls.len() == CALLS {
+                break;
+            }
+        }
+    }
+    eprintln!(
+        "autoplay-check: {} of {CALLS} calls, {nearest:.1} m from the outpost's point at the nearest",
+        calls.len()
+    );
+    Ok(if calls.len() < CALLS {
+        Err(format!(
+            "soldiers called in {} times in {CALLING_FOR} s",
+            calls.len()
+        ))
+    } else if nearest > OUTPOST_OFF / 2.0 {
+        Err("she never went to the outpost's point".into())
+    } else {
+        Ok(())
     })
 }
 
