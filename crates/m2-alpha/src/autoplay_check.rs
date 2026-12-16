@@ -6,14 +6,19 @@
 
 use m2_math::glam::{Mat4, Quat, Vec3};
 
-use crate::autoplay::{Autoplay, Delivery};
+use crate::autoplay::{Autoplay, Delivery, Keep};
 use crate::game::Game;
 use crate::mission::Mark;
 use crate::player::Intent;
 
 /// The scenes there are, and whether she is at the wheel in each (else on
 /// foot).
-pub const SCENES: [(&str, bool); 3] = [("crossing", true), ("hop", false), ("standing-by", false)];
+pub const SCENES: [(&str, bool); 4] = [
+    ("crossing", true),
+    ("region", false),
+    ("hop", false),
+    ("standing-by", false),
+];
 
 /// Whether she is at the wheel in `scene`; `None` for no such scene.
 pub fn at_the_wheel(scene: &str) -> Option<bool> {
@@ -52,6 +57,7 @@ pub fn run(
 ) -> anyhow::Result<bool> {
     let ok = match scene {
         "crossing" => crossing(game, tick, step)?,
+        "region" => region(game, tick, step)?,
         "hop" => hop(game, tick, step)?,
         "standing-by" => standing_by(game, tick, step)?,
         _ => Err(format!("no scene {scene}")),
@@ -88,6 +94,72 @@ fn place(game: &Game, j: usize) -> Option<(m2_engine::physics::VehicleId, Mat4, 
         w.physics.vehicle_transform(id)?,
         w.physics.vehicle_velocity(id),
     ))
+}
+
+/// Half the side of the region she stands in, metres; how far off the mark
+/// outside it is; and how long she has to leave it, seconds.
+const REGION_HALF: f32 = 8.0;
+const REGION_MARK: f32 = 30.0;
+const REGION_FOR: f32 = 15.0;
+
+/// A mark outside the region she stands in: she leaves a region the
+/// scripts first waited for her to come into (AllCon002's airstrikes), and
+/// keeps in one they watched her leave from the first.
+fn region(
+    game: &mut Game,
+    tick: f32,
+    mut step: impl FnMut(&mut Game, Intent) -> anyhow::Result<()>,
+) -> anyhow::Result<Result<(), String>> {
+    let mut why = Vec::new();
+    for (what, entered, leaves) in [
+        ("one she is kept in", false, false),
+        ("one she came into", true, true),
+    ] {
+        let here = game.focus();
+        let h = REGION_HALF;
+        let about = || Keep {
+            guid: 0x7eee_0001,
+            region: m2_assets::region::Region {
+                flags: 0,
+                unk_0x04: 0,
+                corners: vec![[-h, -h], [h, -h], [h, h], [-h, h]],
+            },
+            centre: [here.x, here.z],
+            yaw: 0.0,
+        };
+        let to = clear_way(game, here, REGION_MARK);
+        let marks = [mark(to)];
+        let mut auto = Autoplay::default();
+        if entered {
+            auto.keep = auto.sort_regions(Vec::new(), vec![about()]);
+        }
+        let mut left = None;
+        for k in 0..(REGION_FOR / tick).round() as u32 {
+            auto.keep = auto.sort_regions(vec![about()], Vec::new());
+            let intent = auto.step(game, &marks, &[], &[], tick);
+            step(game, intent)?;
+            if !about().holds(game.focus()) {
+                left = Some(k as f32 * tick);
+                break;
+            }
+        }
+        let went = (game.focus() - here).with_y(0.0).length();
+        eprintln!(
+            "autoplay-check: in {what}, the mark {REGION_MARK} m off: {}, {went:.1} m gone",
+            left.map_or("still in it".to_owned(), |t| format!("out after {t:.1} s"))
+        );
+        if left.is_some() != leaves {
+            why.push(format!(
+                "she {} {what}",
+                if leaves { "stayed in" } else { "left" }
+            ));
+        }
+    }
+    Ok(if why.is_empty() {
+        Ok(())
+    } else {
+        Err(why.join("; "))
+    })
 }
 
 /// The spot `far` metres from `from` with the most room on the way to it,
