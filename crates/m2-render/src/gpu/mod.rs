@@ -927,9 +927,9 @@ pub struct WgpuBackend {
     /// depth it left ([`WgpuBackend::encode_world`]).
     depth_pipelines: FastMap<PipelineKey, wgpu::RenderPipeline>,
     equal_pipelines: FastMap<PipelineKey, wgpu::RenderPipeline>,
-    /// Opaque surfaces' depth is laid first, so each pixel is shaded
-    /// once (`M2_PREPASS=off` draws without).
-    prepass: bool,
+    /// Whether opaque surfaces' depth is laid first, so each pixel is shaded
+    /// once ([`Prepass`]).
+    prepass: Prepass,
     shadow_pipelines: FastMap<ShadowKey, wgpu::RenderPipeline>,
     /// The pipelines made on first use and the time that took
     /// ([`take_pipeline_work`](Self::take_pipeline_work)).
@@ -1569,7 +1569,7 @@ impl WgpuBackend {
             glow_pipelines: FastMap::default(),
             depth_pipelines: FastMap::default(),
             equal_pipelines: FastMap::default(),
-            prepass: !std::env::var("M2_PREPASS").is_ok_and(|v| v == "off"),
+            prepass: Prepass::new(),
             shadow_pipelines: FastMap::default(),
             pipeline_work: crate::PipelineWork::default(),
             pipeline_cache: None,
@@ -2717,7 +2717,7 @@ impl WgpuBackend {
         // the depth laid (the nearest, or the last drawn of those as near),
         // which is the surface the depth test kept before. Cut-out and
         // translucent ones draw as before, tested against it.
-        let prepass = clear && self.prepass;
+        let prepass = clear && self.prepass.now();
         if prepass {
             self.encode_depth(encoder, draws)?;
         }
@@ -2853,6 +2853,12 @@ impl WgpuBackend {
         target: &wgpu::TextureView,
     ) -> Result<wgpu::CommandBuffer, BackendError> {
         let l = &view.lighting;
+        self.prepass.decide(
+            std::time::Instant::now(),
+            self.timer
+                .as_ref()
+                .map_or(0.0, timer::GpuTimer::smoothed_ms),
+        );
         let mut cascades = shadow::Cascades::new(
             view,
             l.shadow_direction.unwrap_or(l.sun_direction),
@@ -4335,5 +4341,124 @@ mod pool_tests {
         assert_eq!(lcm(4, 4), 4);
         assert_eq!(index_bytes(IndexFormat::U16), 2);
         assert_eq!(index_bytes(IndexFormat::U32), 4);
+    }
+}
+
+/// Whether a frame lays the opaque surfaces' depth first (`encode_depth`).
+///
+/// The pre-pass shades each pixel once, which pays where the GPU is the
+/// limit (the P2000 at 1440p, 9 of 15 ms in fragment shading) and costs
+/// where the CPU is: every opaque draw is recorded and validated twice
+/// (the 4080 at 720p: 131 fps without, 117 with, the GPU's time lower
+/// too). The picture is the same either way (the world pass draws where
+/// its depth equals the depth laid, which is what the depth test kept),
+/// so by default the choice follows what the timer sees: the GPU's
+/// average frame time against the average time between frames. It
+/// switches off when the GPU is under 60% of it and back on over 85%,
+/// the band between keeping it from flapping. `M2_PREPASS=on` or `off`
+/// forces it.
+#[derive(Debug)]
+struct Prepass {
+    forced: Option<bool>,
+    on: std::cell::Cell<bool>,
+    /// When the last frame began encoding, and the running average of
+    /// the time between frames (ms).
+    last: std::cell::Cell<Option<std::time::Instant>>,
+    interval: std::cell::Cell<f32>,
+}
+
+impl Prepass {
+    fn new() -> Self {
+        Self {
+            forced: match std::env::var("M2_PREPASS").as_deref() {
+                Ok("off") => Some(false),
+                Ok("on") => Some(true),
+                _ => None,
+            },
+            on: std::cell::Cell::new(true),
+            last: std::cell::Cell::new(None),
+            interval: std::cell::Cell::new(0.0),
+        }
+    }
+
+    /// Whether this frame lays depth first; `gpu_ms` is the timer's
+    /// average GPU frame time (0 when there is none yet).
+    fn decide(&self, now: std::time::Instant, gpu_ms: f32) -> bool {
+        if let Some(forced) = self.forced {
+            return forced;
+        }
+        if let Some(last) = self.last.replace(Some(now)) {
+            // A pause (a menu, a loading screen) isn't a frame time.
+            let ms = ((now - last).as_secs_f32() * 1000.0).min(100.0);
+            let avg = self.interval.get();
+            self.interval.set(if avg > 0.0 {
+                avg * 0.95 + ms * 0.05
+            } else {
+                ms
+            });
+        }
+        let interval = self.interval.get();
+        if gpu_ms > 0.0 && interval > 0.0 {
+            let share = gpu_ms / interval;
+            if self.on.get() && share < 0.6 {
+                self.on.set(false);
+            } else if !self.on.get() && share > 0.85 {
+                self.on.set(true);
+            }
+        }
+        self.on.get()
+    }
+
+    /// The decision of the frame being encoded.
+    fn now(&self) -> bool {
+        self.forced.unwrap_or_else(|| self.on.get())
+    }
+}
+
+#[cfg(test)]
+mod prepass_tests {
+    use super::Prepass;
+    use std::time::{Duration, Instant};
+
+    /// Runs `frames` frames `ms` apart with the GPU taking `gpu_ms`.
+    fn run(p: &Prepass, start: Instant, frames: u32, ms: u64, gpu_ms: f32) -> bool {
+        let mut on = p.on.get();
+        for i in 0..frames {
+            on = p.decide(start + Duration::from_millis(ms * u64::from(i)), gpu_ms);
+        }
+        on
+    }
+
+    #[test]
+    fn follows_the_gpu_share_with_a_band() {
+        let p = Prepass::new();
+        if p.forced.is_some() {
+            return;
+        }
+        let t = Instant::now();
+        // Starts on, with no timer data it stays on.
+        assert!(run(&p, t, 10, 8, 0.0));
+        // The GPU idle most of a frame: off.
+        assert!(!run(&p, t, 200, 8, 1.0));
+        // In the band (70%): stays off.
+        assert!(!run(&p, t, 200, 8, 5.6));
+        // The GPU the limit (95%): back on.
+        assert!(run(&p, t, 200, 8, 7.6));
+        // In the band again: stays on.
+        assert!(run(&p, t, 200, 8, 5.6));
+    }
+
+    #[test]
+    fn a_pause_is_not_a_frame_time() {
+        let p = Prepass::new();
+        if p.forced.is_some() {
+            return;
+        }
+        let t = Instant::now();
+        run(&p, t, 50, 8, 7.0);
+        // One long stall (a loading screen) moves the average by 100 ms
+        // at most, a twentieth of it.
+        p.decide(t + Duration::from_secs(60), 7.0);
+        assert!(p.interval.get() < 15.0, "{}", p.interval.get());
     }
 }
