@@ -10755,6 +10755,20 @@ impl People {
         true
     }
 
+    /// The person of spawn `entity` gets into a vehicle that isn't hers: out
+    /// of play while they ride, in play before or not, and not set out at
+    /// her side as those riding with her are ([`People::aboard`]).
+    pub fn ride_elsewhere(&mut self, physics: &mut Physics, entity: u32, at: Vec3) {
+        self.board(physics, entity, true, at);
+        self.aboard.insert(entity);
+        self.seat_made.insert(entity);
+    }
+
+    /// Whether the scripts have the person of spawn `entity` follow her.
+    pub fn follows_her(&self, entity: u32) -> bool {
+        self.following.contains_key(&entity)
+    }
+
     /// The person of spawn `entity` in play and alive, among `npcs`.
     pub fn index_of(&self, entity: u32) -> Option<usize> {
         let it = |n: &Npc| n.spawn == Some(entity) && n.alive;
@@ -17323,6 +17337,33 @@ pub(crate) mod tests {
         assert!(people.killed_at_exit(11));
         assert!(people.dead_in.contains(&11));
         assert!(!people.killed.contains(&11), "they come in, as a body");
+    }
+
+    // OilCon002's hostage, told into the kidnappers' van as he is made and
+    // before he is in play; the nightly's officer, on foot by his
+    // helicopter: each was set down at her side 15 s later.
+    #[test]
+    fn those_in_a_vehicle_not_hers_are_not_set_down_with_her() {
+        let mut physics = ground();
+        let mut people = People::default();
+        people.npcs.push(Npc::new(
+            0,
+            &rig(),
+            Vec3::ZERO,
+            0.0,
+            Brain::Post { facing: 0.0 },
+            Some(4),
+        ));
+        people.active.insert(4);
+        for g in [4, 5] {
+            people.ride_elsewhere(&mut physics, g, Vec3::ZERO);
+        }
+        assert!(people.npcs.is_empty());
+        assert!(people.aboard().is_empty());
+        for g in [4, 5] {
+            assert!(people.set_out(g, Vec3::X, false));
+            assert_eq!(people.put_at(g), Some(Vec3::X));
+        }
     }
 
     // `Object.Remove` of a person the scripts made (the paratrooper

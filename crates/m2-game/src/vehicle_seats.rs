@@ -24,8 +24,10 @@
 //!   rider may move over to (the seat's `SeatToSeat` rows), keyed by
 //!   their `SeatLinkName` or, `keyed` false, as a list.
 //! - `Vehicle.TransferToSeat(rider, seat, instant)` (0x823474A0, through
-//!   0x822A6FF0) and `Vehicle.EnterBySeatGuid(character, vehicle, seat,
-//!   instant, ..)` (0x82347748): to that seat; false if they can't.
+//!   0x822A6FF0) and `Vehicle.EnterBySeatGuid(vehicle, character, seat,
+//!   instant, ..)` (0x82347748): to that seat; false if they can't. Into
+//!   a taken one the newcomer goes and its rider is put out, unless the
+//!   rider ranks higher ([`put_out_for`]).
 //! - `Vehicle.SetCanPlayerUse(vehicle, type, can)` (0x82346D10): sets
 //!   whether she may take each of its seats of that type (`a` all, the
 //!   default; `d`, `g`, `c`, `p` as above).
@@ -300,6 +302,40 @@ pub fn in_vehicle(w: &mut ScriptWorld, obj: u32) -> (Option<u32>, Option<u32>) {
     }
 }
 
+/// Whether `guid` may have `seat` of `vehicle`: whoever sits there is put
+/// out for them. From the 360 code (0x822A03F8): the rider and the newcomer
+/// are ranked by what controls them (0x8229F388), and only a higher ranked
+/// rider keeps the seat; else they are put out at their exit (0x822A1280).
+/// Inferred: the player is the one ranked above everyone else.
+fn put_out_for(w: &mut ScriptWorld, guid: u32, vehicle: u32, seat: u32) -> bool {
+    let mut aboard: Vec<u32> = (w.riders.iter().copied().chain(w.player))
+        .filter(|g| {
+            w.objects
+                .get(g)
+                .is_some_and(|o| *o.vehicle == Some(vehicle))
+        })
+        .collect();
+    aboard.sort_unstable();
+    aboard.dedup();
+    for g in aboard {
+        in_vehicle(w, g);
+    }
+    let Some(rider) = w.seats.rider_in(seat).filter(|&r| r != guid) else {
+        return true;
+    };
+    if w.player == Some(rider) {
+        return false;
+    }
+    if let Some(o) = w.objects.get_mut(&rider) {
+        *o.vehicle = None;
+        o.seated_instantly = false;
+        o.not_driving = false;
+    }
+    w.seats.leave(rider);
+    w.commands.push(crate::api::Command::ExitVehicle(rider));
+    true
+}
+
 fn params_table(lua: &Lua, p: &SeatParams) -> mlua::Result<Table> {
     let t = lua.create_table()?;
     for (k, v) in [
@@ -450,9 +486,10 @@ pub fn install(host: &ScriptHost, world: &Shared) -> mlua::Result<()> {
         Ok(MultiValue::from_iter([Value::Boolean(ok)]))
     })?;
     // 0x82347748: seats a character in the seat given by guid
-    // (`EnterBySeatGuid(character, vehicle, seat, instant, ..)`).
+    // (`EnterBySeatGuid(vehicle, character, seat, instant, ..)`, the order
+    // all three of the scripts' calls use).
     add(&vehicle, "EnterBySeatGuid", |w, _, a| {
-        let (Some(guid), Some(vehicle), Some(seat)) = (id(a.first()), id(a.get(1)), id(a.get(2)))
+        let (Some(vehicle), Some(guid), Some(seat)) = (id(a.first()), id(a.get(1)), id(a.get(2)))
         else {
             return Err(mlua::Error::runtime("Vehicle.EnterBySeatGuid: arguments"));
         };
@@ -464,6 +501,9 @@ pub fn install(host: &ScriptHost, world: &Shared) -> mlua::Result<()> {
         else {
             return Ok(MultiValue::from_iter([Value::Boolean(false)]));
         };
+        if !put_out_for(w, guid, vehicle, seat) {
+            return Ok(MultiValue::from_iter([Value::Boolean(false)]));
+        }
         let instant = !matches!(a.get(3), Some(Value::Boolean(false)));
         w.seat(guid, vehicle, instant, !driver);
         let moved = w.seats.move_to(guid, seat);
@@ -512,6 +552,58 @@ mod tests {
                 (3, p(false, false, false), true, vec![]),
             ],
         );
+    }
+
+    // OilCon002 puts its hostage in the kidnappers' gunner's seat with the
+    // gunner still in it, then takes the gunner away.
+    #[test]
+    fn a_newcomer_takes_a_seat_from_anyone_but_the_player() {
+        use crate::api::{Command, Object};
+        let host = ScriptHost::new().unwrap();
+        let world = Shared::default();
+        install(&host, &world).unwrap();
+        {
+            let mut w = world.borrow_mut();
+            w.insert(10, Object::new("Van", [0.0; 3]));
+            for g in [4, 5, 6] {
+                w.insert(g, Object::new("Someone", [0.0; 3]));
+            }
+            w.player = Some(6);
+            jeep(&mut w.seats);
+            w.seat(4, 10, true, true);
+        }
+        let gunner = world.borrow().seats.by_type(10, b'g', false).unwrap();
+        let enter = |who: u32| {
+            let g = host.lua().globals();
+            g.set("van", guid_value(10)).unwrap();
+            g.set("who", guid_value(who)).unwrap();
+            g.set("seat", guid_value(gunner)).unwrap();
+            let ok: bool = (host.lua())
+                .load("return Vehicle.EnterBySeatGuid(van, who, seat, true, false)")
+                .eval()
+                .unwrap();
+            ok
+        };
+        assert_eq!(world.borrow().seats.rider_in(gunner), Some(4));
+        assert!(enter(5));
+        let sent = std::mem::take(&mut world.borrow_mut().commands);
+        assert!(matches!(
+            sent[..],
+            [
+                Command::ExitVehicle(4),
+                Command::EnterVehicle {
+                    guid: 5,
+                    vehicle: 10,
+                    ..
+                }
+            ]
+        ));
+        assert_eq!(world.borrow().seats.rider_in(gunner), Some(5));
+        assert!(world.borrow().objects[&4].vehicle.is_none());
+        // She takes it in turn, and nobody takes it from her.
+        assert!(enter(6));
+        assert!(!enter(5));
+        assert_eq!(world.borrow().seats.rider_in(gunner), Some(6));
     }
 
     #[test]
@@ -576,7 +668,7 @@ mod tests {
                  local p = Vehicle.GetSeatByType(jeep, 'p')
                  local moved = Vehicle.TransferToSeat(rider, p, true)
                  local d = Vehicle.GetSeatByType(jeep, 'd')
-                 return keyed[1] == d, #list, moved, Vehicle.GetSeatFromRider(rider) == p,                    Vehicle.EnterBySeatGuid(rider, jeep, d) and Vehicle.GetSeatFromRider(rider) == d",
+                 return keyed[1] == d, #list, moved, Vehicle.GetSeatFromRider(rider) == p,                    Vehicle.EnterBySeatGuid(jeep, rider, d) and Vehicle.GetSeatFromRider(rider) == d",
             )
             .eval()
             .unwrap();
