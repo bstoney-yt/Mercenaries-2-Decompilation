@@ -1240,6 +1240,8 @@ pub struct MissionLink {
     pub part_destroy_check: Option<PartDestroyCheck>,
     /// `--sat-blip-check` ([`SatBlipCheck`]).
     pub sat_blip_check: Option<SatBlipCheck>,
+    /// `--spawn-height-check` ([`SpawnHeightCheck`]).
+    pub spawn_height_check: Option<SpawnHeightCheck>,
     /// `--credits-check` ([`CreditsCheck`]).
     pub credits_check: Option<CreditsCheck>,
     /// The face rigs and sets read, and the sets the scripts mounted
@@ -1525,6 +1527,7 @@ impl MissionLink {
             check_building_damage: None,
             part_destroy_check: None,
             sat_blip_check: None,
+            spawn_height_check: None,
             credits_check: None,
             prop_nodes: HashMap::new(),
             faces: Default::default(),
@@ -3976,6 +3979,9 @@ impl MissionLink {
             check.tick(game, mission, dt);
         }
         if let Some(check) = &mut self.sat_blip_check {
+            check.tick(game, mission, dt);
+        }
+        if let Some(check) = &mut self.spawn_height_check {
             check.tick(game, mission, dt);
         }
         if let Some(check) = &mut self.credits_check {
@@ -7997,6 +8003,94 @@ impl SatBlipCheck {
             } else {
                 eprintln!("sat-blip-check: PASS its square came off the radar as it went off");
             }
+        }
+    }
+
+    /// The run ended: one with no verdict fails.
+    pub fn finish(&mut self) {
+        if !self.done {
+            self.fail(&format!(
+                "the run ended at {:.1} s of play, before a verdict",
+                self.t
+            ));
+        }
+    }
+}
+
+/// `--spawn-height-check`: a pursuit helicopter asked for as PmcCon002's
+/// script asks (`Pg.SpawnFromCamera(<template>, 300, 100)`), and the
+/// height it is first seen at in the scene. Two seconds into play it is
+/// asked for; prints `spawn-height-check: PASS` when it comes up within
+/// [`SPAWN_HEIGHT_SLACK`] of 100 m over where she stood, else
+/// `spawn-height-check: FAIL <why>`. It waits [`SPAWN_HEIGHT_WAIT`] for
+/// the helicopter; a run that ends first fails.
+#[derive(Debug, Default)]
+pub struct SpawnHeightCheck {
+    t: f32,
+    /// The helicopter's guid, and the height it was asked for at.
+    asked: Option<(u32, f32)>,
+    done: bool,
+}
+
+/// The helicopter [`SpawnHeightCheck`] asks for, and how.
+const PURSUIT_HELI: &str = "Alouette3 Transport (VZ) (Pursuit)";
+const PURSUIT_HELI_UP: f32 = 100.0;
+/// How far off its height it may be first seen, metres (a test limit).
+const SPAWN_HEIGHT_SLACK: f32 = 5.0;
+/// How long it may take to come up, seconds of play (a test limit).
+const SPAWN_HEIGHT_WAIT: f32 = 120.0;
+
+impl SpawnHeightCheck {
+    fn fail(&mut self, why: &str) {
+        self.done = true;
+        eprintln!("spawn-height-check: FAIL {why}");
+    }
+
+    fn tick(&mut self, game: &Game, mission: &mut m2_game::mission::Mission, dt: f32) {
+        if self.done {
+            return;
+        }
+        self.t += dt;
+        let Some((guid, want)) = self.asked else {
+            if self.t <= 2.0 {
+                return;
+            }
+            let feet = (mission.world().borrow().objects.get(&PLAYER)).map(|o| o.position[1]);
+            let Some(feet) = feet else {
+                return;
+            };
+            let heli = mission
+                .lua()
+                .load("return Pg.SpawnFromCamera(...)")
+                .set_name("=spawn-height-check")
+                .call::<mlua::Value>((PURSUIT_HELI, 300, PURSUIT_HELI_UP));
+            match heli.map(|v| m2_game::events::as_guid(&v)) {
+                Ok(Some(g)) => {
+                    let want = feet + PURSUIT_HELI_UP;
+                    eprintln!(
+                        "spawn-height-check: {g:#x} asked for {PURSUIT_HELI_UP} m over her \
+                         {feet:.1}: {want:.1}"
+                    );
+                    self.asked = Some((g, want));
+                }
+                Ok(None) => self.fail("Pg.SpawnFromCamera gave no helicopter"),
+                Err(e) => self.fail(&format!("Pg.SpawnFromCamera: {e}")),
+            }
+            return;
+        };
+        let seen = game.scene.world.as_ref().and_then(|world| {
+            let v = (game.scene.vehicles.iter()).find(|v| v.guid == Some(guid))?;
+            world.physics.vehicle_transform(v.id?)
+        });
+        if let Some(y) = seen.map(|m| m.w_axis.y) {
+            if (y - want).abs() <= SPAWN_HEIGHT_SLACK {
+                self.done = true;
+                eprintln!("spawn-height-check: PASS it starts at {y:.1}, asked for {want:.1}");
+            } else {
+                self.fail(&format!("it starts at {y:.1}, asked for {want:.1}"));
+            }
+        } else if self.t > SPAWN_HEIGHT_WAIT {
+            self.fail("the helicopter never came up in the scene");
         }
     }
 
@@ -13734,6 +13828,13 @@ mod tests {
     #[test]
     fn a_sat_blip_check_without_a_verdict_fails_at_the_end() {
         let mut check = SatBlipCheck::default();
+        check.finish();
+        assert!(check.done, "a run with no verdict ends failed");
+    }
+
+    #[test]
+    fn a_spawn_height_check_without_a_verdict_fails_at_the_end() {
+        let mut check = SpawnHeightCheck::default();
         check.finish();
         assert!(check.done, "a run with no verdict ends failed");
     }
