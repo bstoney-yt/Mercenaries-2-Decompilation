@@ -52,6 +52,11 @@ in `MrxSupportData` and `MrxSupportManager`, which the port already runs.
   instead. Answers the designator's guid.
 - **Remove** (`Designator_Remove` 0x82290D18): drops the held usable when
   it is flagged as a designator.
+  Its callers: the laser as it goes off after its lock (0x823911F0), her
+  getting into a seat (0x822819D0), the scripts
+  (`Airstrike.RemoveDesignator`) and the co-op partner's kit being
+  matched (0x824A1130). A hit is none of them: only the satellite's view
+  is called off by one (its map mode, 0x82441DD8, damage over 0.5).
 - **Refill** (`Designator_Refill` 0x82285AF8): refills the designator and
   every object linked to it (link table 0x83656008).
 - **Whose call** (`Airstrike.FindDesignatorOwner` 0x82315C60): the owner
@@ -266,9 +271,14 @@ Traced:
   - else hover over the aim point (`Heli_HoverAt`, scale 1.0), and strictly
     inside the radius also turn to face it (0x82855A28 on its transform,
     then `Heli_SteerYaw` 0x822D3370).
-- **Open:** what the winch block's +0x04 and +0xC0 hold (they read as a
-  current and a wanted height) and which of results 3 and 4 the planner
-  counts as success.
+- **The heights** (the mind's sense 0x822BCDC8): +0xC0 is its winch's
+  `Length`; +0x10 is the helicopter's height less that, and with a load
+  less 0.75 × the load's largest side too; +0x04 is how far +0x10 is over
+  the ground. So it ends once its load is 1.3 cables up, climbing for 1.5.
+- **Ported** (`HeliPilot::pick_up`, `Flights::pick_up`): result 3 is
+  reported to the scripts as done, 4 as failed (inferred from the two
+  ways out). `MrxMunitionsPickup` goes home on either, and logs "Pickup
+  command failed" on the second.
 
 **Inferred:** the helicopter never steers the hook itself. It hovers over
 the target with the cable out, and the winch's own magnet (below) does
@@ -423,7 +433,7 @@ slowing curve (0x822D3CB0, 0x822D40E0).
 6. **Helicopter delivery.** Replace `flights.rs`'s invented flight with
    the hover drop and the drop on the move above, and fly away 1000 m
    once empty.
-7. **Helicopter pickup.** As above.
+7. **Helicopter pickup.** As above. **Ported.**
 8. **Laser.** Lock at 1.0 s of laser time (not the invented 1.5 s), hand
    the script a target object that follows the beam until release, and
    take the designator away on release after a lock. Sticky designators

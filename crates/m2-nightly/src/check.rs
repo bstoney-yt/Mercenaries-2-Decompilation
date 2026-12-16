@@ -1,8 +1,12 @@
 //! Unattended game checks for pull requests (`m2-nightly pr-check`): the
 //! `game-check` blocks of a PR's body name m2-alpha runs and the log
-//! lines that pass or fail them; each is run on the dev VM under the GPU
-//! lock, and a short PASS/FAIL report is written (and posted as one PR
-//! comment, updated in place, by `--post`).
+//! lines that pass or fail them; each is run on the dev VM, and a short
+//! PASS/FAIL report is written (and posted as one PR comment, updated in
+//! place, by `--post`). A check that draws runs under a GPU slot's lock,
+//! one after another; a check marked `gpu: none` runs on wgpu's no-GPU
+//! backend with no lock, several at once ([`run_many`]). A run is stopped
+//! as soon as its verdict is known: at a `fail:` line, or once every
+//! `pass:` line has been seen.
 //!
 //! What may leave the VM: the verdicts and the matched pass/fail lines
 //! only, with local paths redacted. Logs and pictures stay in `--out`.
@@ -19,12 +23,17 @@
 //! ```
 //! ````
 //!
+//! `pr-batch` ([`crate::batch`]) runs several waiting PRs' checks from one
+//! build of their heads merged.
+//!
 //! Provenance: tooling only (invented); nothing here encodes a game rule.
 
+use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
@@ -40,6 +49,12 @@ pub const ALWAYS_FAIL: &str = "panicked at";
 /// Wall-clock limit when a block gives none, and the most it may ask for.
 pub const DEFAULT_MINUTES: f64 = 30.0;
 pub const MAX_MINUTES: f64 = 120.0;
+/// The image name a `gpu: none` check runs under (a copy of m2-alpha): not
+/// one of [`gpu::BUSY_PREFIXES`], so no GPU slot counts it as a game on
+/// its card.
+pub const HEADLESS_EXE: &str = "m2-headless";
+/// The arguments that mark a whole contract played by autoplay.
+const CONTRACT_ARGS: [&str; 2] = ["--autoplay", "--contracts"];
 /// Matched lines kept per check, and their longest length in the report.
 const KEEP_LINES: usize = 8;
 const LINE_CHARS: usize = 200;
@@ -57,8 +72,23 @@ pub struct Spec {
     pub minutes: f64,
     /// A non-zero exit code fails the check (`exit: any` turns this off).
     pub exit_zero: bool,
-    /// Stop the game once every pass line has been seen (`stop: pass`).
+    /// Stop the game once every pass line has been seen (`stop: pass`,
+    /// the default; `stop: exit` waits for it to quit and judges its exit
+    /// code).
     pub stop_on_pass: bool,
+    /// `gpu: none`: nothing of the check needs a picture, so it runs on
+    /// wgpu's no-GPU backend, with no GPU lock, beside other checks.
+    pub headless: bool,
+}
+
+impl Spec {
+    /// Whether the check plays a whole contract by autoplay. Those belong
+    /// in the nightly: a fix's check is a small spawned scene.
+    pub fn is_contract(&self) -> bool {
+        self.args
+            .iter()
+            .any(|a| CONTRACT_ARGS.iter().any(|c| a.eq_ignore_ascii_case(c)))
+    }
 }
 
 /// Splits on whitespace; double quotes group (and are dropped).
@@ -136,7 +166,8 @@ fn parse_block(lines: &[&str], n: usize) -> Result<Spec, String> {
         fail: Vec::new(),
         minutes: DEFAULT_MINUTES,
         exit_zero: true,
-        stop_on_pass: false,
+        stop_on_pass: true,
+        headless: false,
     };
     let mut args_seen = false;
     for raw in lines {
@@ -190,6 +221,13 @@ fn parse_block(lines: &[&str], n: usize) -> Result<Spec, String> {
                     _ => return Err(format!("check {n}: stop is `pass` or `exit`, not `{v}`")),
                 }
             }
+            "gpu" => {
+                s.headless = match v.to_ascii_lowercase().as_str() {
+                    "none" | "no" | "off" => true,
+                    "yes" | "any" | "on" => false,
+                    _ => return Err(format!("check {n}: gpu is `none` or `yes`, not `{v}`")),
+                }
+            }
             other => return Err(format!("check {n}: unknown key `{other}`")),
         }
     }
@@ -204,6 +242,14 @@ fn parse_block(lines: &[&str], n: usize) -> Result<Spec, String> {
     if s.args.iter().any(|a| a.eq_ignore_ascii_case("--install")) {
         return Err(format!(
             "check {n}: leave `--install` out; the runner adds the VM's install"
+        ));
+    }
+    if s.args
+        .iter()
+        .any(|a| a.eq_ignore_ascii_case("--gpu") || a.to_ascii_lowercase().starts_with("--gpu="))
+    {
+        return Err(format!(
+            "check {n}: leave `--gpu` out; the runner picks the GPU (or `gpu: none` for no GPU)"
         ));
     }
     Ok(s)
@@ -226,6 +272,8 @@ pub struct Outcome {
     /// Matched pass/fail lines, already redacted and cut.
     pub lines: Vec<String>,
     pub minutes: f64,
+    /// Ran with no GPU (`gpu: none`).
+    pub headless: bool,
 }
 
 /// What a run saw, for [`judge`].
@@ -237,6 +285,8 @@ pub struct Seen {
     pub exit_code: Option<i32>,
     pub timed_out: bool,
     pub stopped_on_pass: bool,
+    /// Stopped at its first fail line (its exit code is then not judged).
+    pub stopped_on_fail: bool,
 }
 
 /// The verdict for one check from what its run saw.
@@ -252,7 +302,7 @@ pub fn judge(spec: &Spec, seen: &Seen) -> (Verdict, Vec<String>) {
     }
     if seen.timed_out {
         why.push(format!("stopped at its {} min limit", spec.minutes));
-    } else if !seen.stopped_on_pass && spec.exit_zero {
+    } else if !seen.stopped_on_pass && !seen.stopped_on_fail && spec.exit_zero {
         match seen.exit_code {
             Some(0) => {}
             Some(c) => why.push(format!("exit code {c} (0x{:08X})", c as u32)),
@@ -400,8 +450,12 @@ pub struct Env {
     pub hide: Vec<PathBuf>,
     pub poll: Duration,
     /// Put before m2-alpha's own arguments: `--gpu <slot>` with more than
-    /// one GPU ([`gpu::Slots::alpha_args`]).
+    /// one GPU ([`gpu::Slots::alpha_args`]). Not given to a `gpu: none`
+    /// check.
     pub gpu_args: Vec<String>,
+    /// The exe a `gpu: none` check runs: m2-alpha built with its `noop`
+    /// feature, under a name no GPU slot counts ([`headless_copy`]).
+    pub headless_exe: PathBuf,
 }
 
 impl Env {
@@ -431,9 +485,20 @@ pub fn alpha_args(spec: &Spec, install: &Path, dir: &Path) -> Vec<String> {
 fn spawn(env: &Env, spec: &Spec, dir: &Path) -> anyhow::Result<Child> {
     let log = File::create(dir.join(format!("{}.log", spec.name)))?;
     let err = File::create(dir.join(format!("{}.err", spec.name)))?;
-    let mut cmd = Command::new(&env.exe);
-    cmd.args(&env.gpu_args)
-        .args(alpha_args(spec, &env.install, dir))
+    let mut cmd = if spec.headless {
+        // wgpu's no-GPU backend (m2-render's `noop` feature): the game does
+        // all its CPU work and nothing reaches a GPU.
+        let mut c = Command::new(&env.headless_exe);
+        c.env("WGPU_BACKEND", "noop")
+            .env("WGPU_NOOP_BACKEND", "1")
+            .env_remove("M2_GPU");
+        c
+    } else {
+        let mut c = Command::new(&env.exe);
+        c.args(&env.gpu_args);
+        c
+    };
+    cmd.args(alpha_args(spec, &env.install, dir))
         .current_dir(dir)
         .stdin(Stdio::null())
         .stdout(log)
@@ -448,8 +513,20 @@ fn spawn(env: &Env, spec: &Spec, dir: &Path) -> anyhow::Result<Child> {
         .with_context(|| format!("starting {}", env.exe.display()))
 }
 
-/// Runs one check to its end, its time limit, or (with `stop: pass`) its
-/// last pass line.
+/// Copies m2-alpha beside itself as [`HEADLESS_EXE`], for `gpu: none`
+/// checks: the GPU slots count games by image name, and a run with no GPU
+/// must hold none of them (also for callers that only know `gpu.lock`).
+pub fn headless_copy(exe: &Path) -> std::io::Result<PathBuf> {
+    let mut to = exe.with_file_name(HEADLESS_EXE);
+    if let Some(ext) = exe.extension() {
+        to.set_extension(ext);
+    }
+    std::fs::copy(exe, &to)?;
+    Ok(to)
+}
+
+/// Runs one check until its verdict is known: its first fail line, its
+/// last pass line (unless `stop: exit`), its end, or its time limit.
 pub fn run_check(env: &Env, spec: &Spec) -> Outcome {
     let dir = env.out.join(&spec.name);
     let known = env.known();
@@ -473,6 +550,7 @@ pub fn run_check(env: &Env, spec: &Spec) -> Outcome {
                 )],
                 lines: Vec::new(),
                 minutes: 0.0,
+                headless: spec.headless,
             };
         }
     };
@@ -492,7 +570,10 @@ pub fn run_check(env: &Env, spec: &Spec) -> Outcome {
             break;
         }
         let all_passed = seen.pass_seen.iter().all(|&b| b);
-        if spec.stop_on_pass && all_passed && seen.fail_lines.is_empty() {
+        if !seen.fail_lines.is_empty() {
+            // The verdict is known: nothing later can turn it.
+            seen.stopped_on_fail = true;
+        } else if spec.stop_on_pass && all_passed {
             seen.stopped_on_pass = true;
         } else if t0.elapsed() >= limit {
             seen.timed_out = true;
@@ -515,6 +596,445 @@ pub fn run_check(env: &Env, spec: &Spec) -> Outcome {
         reasons,
         lines: seen.lines,
         minutes: t0.elapsed().as_secs_f64() / 60.0,
+        headless: spec.headless,
+    }
+}
+
+// ---- several scenes in one launch ---------------------------------------------------
+
+/// How long a scene that has its verdict may keep the game before the
+/// launch is stopped (the scenes after it then get a launch of their own).
+const SCENE_GRACE: Duration = Duration::from_secs(20);
+/// How long the game may take between two scenes (putting her down at the
+/// next place and loading what is about it).
+const BETWEEN_SCENES: Duration = Duration::from_secs(600);
+
+/// Whether a check may be one scene of a shared launch (m2-alpha's
+/// `--scenes`: several scenes one after another in one loaded world): it
+/// draws, stops at its pass line, and is a spawned scene, not the mission
+/// scripts'. m2-alpha has the last word: a scene it can't share a world
+/// for it names in a `scene: skipped` line, and that one is run alone.
+pub fn sharable(spec: &Spec) -> bool {
+    !spec.headless
+        && spec.stop_on_pass
+        && !spec.is_contract()
+        && !spec
+            .args
+            .iter()
+            .any(|a| a.eq_ignore_ascii_case("--mission") || a.contains('"'))
+}
+
+/// A scene's line in the `--scenes` file: its name, then its arguments
+/// (quoted where they hold a space), `<out>` standing for its folder.
+pub fn scene_line(spec: &Spec, dir: &Path) -> String {
+    let d = dir.display().to_string();
+    let mut line = spec.name.clone();
+    for a in &spec.args {
+        let a = a.replace("<out>", &d);
+        line.push(' ');
+        if a.is_empty() || a.chars().any(char::is_whitespace) {
+            line.push_str(&format!("\"{a}\""));
+        } else {
+            line.push_str(&a);
+        }
+    }
+    line
+}
+
+/// What a shared launch made of one of its scenes.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Shared {
+    /// It ran. `first`: it was the launch's first scene, in a world no
+    /// other scene had touched.
+    Ran { outcome: Outcome, first: bool },
+    /// m2-alpha left it for a launch of its own.
+    Skipped,
+    /// The launch ended before it began.
+    NotBegun,
+}
+
+/// Runs `items` as the scenes of one launch of the game, pinned by
+/// `gpu_args`, with the launch's own log in `launch`. Each scene's lines
+/// (between its `scene: begin` and the next) are judged by its block and
+/// kept in its own folder. The launch is stopped when a scene fails,
+/// passes its time limit, or keeps the game past [`SCENE_GRACE`] after
+/// its pass line; the scenes not begun by then are [`Shared::NotBegun`].
+pub fn run_shared(items: &[&Item], gpu_args: &[String], launch: &Path) -> Vec<Shared> {
+    let n = items.len();
+    let mut out = vec![Shared::NotBegun; n];
+    let Some(lead) = items.first() else {
+        return out;
+    };
+    let dirs: Vec<PathBuf> = items.iter().map(|i| i.env.out.join(&i.spec.name)).collect();
+    let file = launch.join("scenes.txt");
+    let started = (|| -> anyhow::Result<Child> {
+        std::fs::create_dir_all(launch)?;
+        let mut text = String::new();
+        for (i, d) in items.iter().zip(&dirs) {
+            std::fs::create_dir_all(d)?;
+            text.push_str(&scene_line(&i.spec, d));
+            text.push('\n');
+        }
+        std::fs::write(&file, text)?;
+        let mut cmd = Command::new(&lead.env.exe);
+        cmd.args(gpu_args)
+            .arg("--install")
+            .arg(&lead.env.install)
+            .arg("--scenes")
+            .arg(&file)
+            .current_dir(launch)
+            .stdin(Stdio::null())
+            .stdout(File::create(launch.join("shared.log"))?)
+            .stderr(File::create(launch.join("shared.err"))?);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt as _;
+            // CREATE_NO_WINDOW, as the nightly runs.
+            cmd.creation_flags(0x0800_0000);
+        }
+        cmd.spawn()
+            .with_context(|| format!("starting {}", lead.env.exe.display()))
+    })();
+    let Ok(mut child) = started else {
+        return out;
+    };
+    let known: Vec<_> = items.iter().map(|i| i.env.known()).collect();
+    let mut seen: Vec<Seen> = items
+        .iter()
+        .map(|i| Seen {
+            pass_seen: vec![false; i.spec.pass.len()],
+            ..Seen::default()
+        })
+        .collect();
+    let mut began: Vec<Option<Instant>> = vec![None; n];
+    let mut minutes = vec![0.0f64; n];
+    let mut decided: Vec<Option<Instant>> = vec![None; n];
+    let mut skipped = vec![false; n];
+    let mut order: Vec<usize> = Vec::new();
+    let mut cur: Option<usize> = None;
+    let mut idle = Instant::now();
+    let by_name = |rest: &str| {
+        let name = rest.split([' ', ':']).next().unwrap_or("");
+        items.iter().position(|i| i.spec.name == name)
+    };
+    let mut tails = [
+        Tail::new(launch.join("shared.log")),
+        Tail::new(launch.join("shared.err")),
+    ];
+    let poll = lead.env.poll;
+    let mut exit: Option<Option<i32>> = None;
+    loop {
+        let done = child.try_wait().ok().flatten();
+        for t in &mut tails {
+            for l in t.lines(done.is_some()) {
+                let l = l.trim_start_matches('\u{feff}');
+                if let Some(rest) = l.strip_prefix("scene: begin ") {
+                    cur = by_name(rest);
+                    if let Some(i) = cur {
+                        began[i] = Some(Instant::now());
+                        order.push(i);
+                    }
+                } else if let Some(rest) = l.strip_prefix("scene: end ") {
+                    if let Some(i) = by_name(rest).filter(|i| Some(*i) == cur) {
+                        if minutes[i] == 0.0 {
+                            minutes[i] = began[i].map_or(0.0, |b| b.elapsed().as_secs_f64() / 60.0);
+                        }
+                        cur = None;
+                        idle = Instant::now();
+                    }
+                } else if let Some(rest) = l.strip_prefix("scene: skipped ") {
+                    if let Some(i) = by_name(rest) {
+                        skipped[i] = true;
+                    }
+                } else if let Some(i) = cur {
+                    scan(&items[i].spec, &mut seen[i], &[l.to_string()], &known[i]);
+                    if let Ok(mut f) = std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(dirs[i].join(format!("{}.err", items[i].spec.name)))
+                    {
+                        use std::io::Write as _;
+                        let _ = writeln!(f, "{l}");
+                    }
+                }
+            }
+        }
+        if let Some(status) = done {
+            exit = Some(status.code());
+            break;
+        }
+        let stop = match cur {
+            Some(i) => {
+                let all = seen[i].pass_seen.iter().all(|&b| b);
+                let since = began[i].map_or(Duration::ZERO, |b| b.elapsed());
+                if !seen[i].fail_lines.is_empty() {
+                    seen[i].stopped_on_fail = true;
+                    true
+                } else if since >= Duration::from_secs_f64(items[i].spec.minutes * 60.0) {
+                    seen[i].timed_out = true;
+                    true
+                } else if all {
+                    if decided[i].is_none() {
+                        decided[i] = Some(Instant::now());
+                        minutes[i] = since.as_secs_f64() / 60.0;
+                    }
+                    decided[i].is_some_and(|at| at.elapsed() >= SCENE_GRACE)
+                } else {
+                    false
+                }
+            }
+            // Loading, before the first scene or between two.
+            None if order.is_empty() => {
+                idle.elapsed() >= Duration::from_secs_f64(lead.spec.minutes * 60.0)
+            }
+            None => idle.elapsed() >= BETWEEN_SCENES,
+        };
+        if stop {
+            let _ = child.kill();
+            let _ = child.wait();
+            // What was written before the stop still counts for its scene.
+            for t in &mut tails {
+                for l in t.lines(true) {
+                    if let Some(i) = cur
+                        && !l.starts_with("scene: ")
+                    {
+                        scan(&items[i].spec, &mut seen[i], &[l], &known[i]);
+                    }
+                }
+            }
+            break;
+        }
+        std::thread::sleep(poll);
+    }
+    for i in 0..n {
+        let Some(b) = began[i] else {
+            if skipped[i] {
+                out[i] = Shared::Skipped;
+            }
+            continue;
+        };
+        let mut s = seen[i].clone();
+        if cur == Some(i) && !s.timed_out && !s.stopped_on_fail {
+            match exit {
+                // The game ended inside this scene: its exit code is the
+                // scene's.
+                Some(code) => s.exit_code = code,
+                // Stopped after its pass line.
+                None => s.stopped_on_pass = true,
+            }
+        } else if cur != Some(i) {
+            // It ended and the game went on: only its lines are judged.
+            s.stopped_on_pass = true;
+        }
+        if minutes[i] == 0.0 {
+            minutes[i] = b.elapsed().as_secs_f64() / 60.0;
+        }
+        let (verdict, reasons) = judge(&items[i].spec, &s);
+        out[i] = Shared::Ran {
+            outcome: Outcome {
+                name: items[i].spec.name.clone(),
+                verdict,
+                reasons,
+                lines: s.lines,
+                minutes: minutes[i],
+                headless: false,
+            },
+            first: order.first() == Some(&i),
+        };
+    }
+    out
+}
+
+/// Runs the checks that draw (`on_gpu`, indices into `items`) on the GPU
+/// held: those that can share a launch as its scenes, the rest (and what a
+/// shared launch left) each in a launch of its own. A scene that fails
+/// after another scene of its launch is run again alone, and that run is
+/// its verdict: the world it failed in was not a fresh one.
+fn run_on_gpu(
+    items: &[Item],
+    on_gpu: &[usize],
+    gpu_args: &[String],
+    mut put: impl FnMut(usize, Outcome),
+) {
+    let mut pending: Vec<usize> = on_gpu.to_vec();
+    let mut alone: Vec<usize> = Vec::new();
+    let mut launches = 0;
+    loop {
+        let group: Vec<usize> = pending
+            .iter()
+            .copied()
+            .filter(|&i| sharable(&items[i].spec))
+            .collect();
+        if group.len() < 2 {
+            break;
+        }
+        launches += 1;
+        let names: Vec<&str> = group.iter().map(|&i| items[i].label.as_str()).collect();
+        eprintln!("pr-check: one launch for {}", names.join(", "));
+        let scenes: Vec<&Item> = group.iter().map(|&i| &items[i]).collect();
+        let launch = items[group[0]].env.out.join(format!("shared-{launches}"));
+        let mut progressed = false;
+        for (&i, made) in group.iter().zip(run_shared(&scenes, gpu_args, &launch)) {
+            match made {
+                Shared::NotBegun => continue,
+                Shared::Skipped => alone.push(i),
+                Shared::Ran { outcome, first } => {
+                    if outcome.verdict == Verdict::Fail && !first {
+                        eprintln!(
+                            "pr-check: {}: failed after another scene: again alone",
+                            items[i].label
+                        );
+                        alone.push(i);
+                    } else {
+                        put(i, outcome);
+                    }
+                }
+            }
+            progressed = true;
+            pending.retain(|&p| p != i);
+        }
+        if !progressed {
+            // The game ran no scene (an m2-alpha from before `--scenes`,
+            // or it failed to start): each alone.
+            break;
+        }
+    }
+    for &i in on_gpu {
+        if pending.contains(&i) || alone.contains(&i) {
+            eprintln!("pr-check: {}: starting", items[i].label);
+            let mut env = items[i].env.clone();
+            env.gpu_args = gpu_args.to_vec();
+            put(i, run_check(&env, &items[i].spec));
+        }
+    }
+}
+
+// ---- several checks at once ------------------------------------------------------
+
+/// How `gpu: none` checks share the machine: at most `jobs` at once across
+/// every runner, each holding one `headless<n>.lock` in `lock_dir` (they
+/// use no GPU, but each is a whole game in memory).
+#[derive(Debug, Clone)]
+pub struct Headless {
+    pub jobs: usize,
+    pub lock_dir: PathBuf,
+    /// Give up waiting for a free place after this long.
+    pub wait: Duration,
+    pub poll: Duration,
+    pub stale_seconds: u64,
+}
+
+impl Headless {
+    fn take(&self, purpose: &str) -> Option<gpu::Lock> {
+        let t0 = Instant::now();
+        loop {
+            for n in 0..self.jobs.max(1) {
+                let path = self.lock_dir.join(format!("headless{n}.lock"));
+                if let Ok(Ok(lock)) = gpu::try_lock(&path, purpose, self.stale_seconds) {
+                    return Some(lock);
+                }
+            }
+            if t0.elapsed() >= self.wait {
+                return None;
+            }
+            std::thread::sleep(self.poll);
+        }
+    }
+}
+
+/// One check to run, and where ([`Env::out`] is its PR's folder).
+#[derive(Debug, Clone)]
+pub struct Item {
+    pub env: Env,
+    pub spec: Spec,
+    /// Named in the log lines (`#12 name`).
+    pub label: String,
+}
+
+/// What [`run_many`] did: an outcome per item, in order (`None`: not run),
+/// and why any was not run.
+#[derive(Debug, Default)]
+pub struct Ran {
+    pub outcomes: Vec<Option<Outcome>>,
+    pub notes: Vec<String>,
+}
+
+/// Runs every item: the ones that draw one after another under one hold of
+/// a GPU slot (each pinned to it; as scenes of one launch of the game
+/// where they can share its world, [`run_shared`]), and the `gpu: none`
+/// ones beside them, up to [`Headless::jobs`] at once, with no GPU lock.
+pub fn run_many(items: &[Item], wait: &GpuWait, headless: &Headless, purpose: &str) -> Ran {
+    let outcomes: Mutex<Vec<Option<Outcome>>> = Mutex::new(vec![None; items.len()]);
+    let notes: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    let put = |i: usize, o: Outcome| {
+        eprintln!(
+            "pr-check: {}: {:?} ({:.1} min)",
+            items[i].label, o.verdict, o.minutes
+        );
+        if let Ok(mut all) = outcomes.lock() {
+            all[i] = Some(o);
+        }
+    };
+    let note = |n: String| {
+        if let Ok(mut all) = notes.lock() {
+            all.push(n);
+        }
+    };
+    let on_gpu: Vec<usize> = (0..items.len())
+        .filter(|&i| !items[i].spec.headless)
+        .collect();
+    let queue: Mutex<VecDeque<usize>> = Mutex::new(
+        (0..items.len())
+            .filter(|&i| items[i].spec.headless)
+            .collect(),
+    );
+    let workers = queue
+        .lock()
+        .map_or(0, |q| q.len())
+        .min(headless.jobs.max(1));
+    std::thread::scope(|s| {
+        if !on_gpu.is_empty() {
+            s.spawn(|| {
+                let minutes: f64 = on_gpu.iter().map(|&i| items[i].spec.minutes).sum();
+                match take_gpu(wait, purpose, minutes) {
+                    Err(why) => note(why),
+                    Ok((slot, lock)) => {
+                        eprintln!(
+                            "pr-check: GPU {slot} of {} taken ({})",
+                            wait.slots.count,
+                            wait.slots.lock_path(&wait.lock, slot).display()
+                        );
+                        run_on_gpu(items, &on_gpu, &wait.slots.alpha_args(slot), put);
+                        drop(lock);
+                    }
+                }
+            });
+        }
+        for _ in 0..workers {
+            s.spawn(|| {
+                let Some(lock) = headless.take(purpose) else {
+                    note(format!(
+                        "not run: after {} min, no place free for a check without a GPU",
+                        headless.wait.as_secs() / 60
+                    ));
+                    return;
+                };
+                loop {
+                    let next = queue.lock().ok().and_then(|mut q| q.pop_front());
+                    let Some(i) = next else { break };
+                    eprintln!("pr-check: {}: starting (no GPU)", items[i].label);
+                    put(i, run_check(&items[i].env, &items[i].spec));
+                }
+                drop(lock);
+            });
+        }
+    });
+    let mut notes = notes.into_inner().unwrap_or_default();
+    notes.sort();
+    notes.dedup();
+    Ran {
+        outcomes: outcomes.into_inner().unwrap_or_default(),
+        notes,
     }
 }
 
@@ -661,16 +1181,34 @@ pub fn take_gpu(
 /// The PR comment: a verdict line, one line per check, the matched lines.
 /// Nothing else from the logs is in it.
 pub fn report(head: &str, outcomes: &[Outcome], note: Option<&str>, logs: &str) -> String {
+    let notes: Vec<String> = note.iter().map(|n| n.to_string()).collect();
+    report_full(head, outcomes, &[], &notes, logs)
+}
+
+/// [`report`], with the names of checks that were not run (a GPU stayed
+/// busy) and any number of notes. The title is FAIL when a check failed,
+/// NOT RUN when none failed but one was not run, else PASS.
+pub fn report_full(
+    head: &str,
+    outcomes: &[Outcome],
+    not_run: &[String],
+    notes: &[String],
+    logs: &str,
+) -> String {
     let short = &head[..head.len().min(8)];
     let mut s = format!("{COMMENT_MARKER}\n");
-    let pass = !outcomes.is_empty() && outcomes.iter().all(|o| o.verdict == Verdict::Pass);
-    let title = match (note, pass) {
-        (Some(_), _) if outcomes.is_empty() => "⚪ NOT RUN",
-        (_, true) => "✅ PASS",
-        _ => "❌ FAIL",
+    let failed = outcomes.iter().any(|o| o.verdict == Verdict::Fail);
+    let title = if failed {
+        "❌ FAIL"
+    } else if !not_run.is_empty() || (outcomes.is_empty() && !notes.is_empty()) {
+        "⚪ NOT RUN"
+    } else if outcomes.is_empty() {
+        "❌ FAIL"
+    } else {
+        "✅ PASS"
     };
     s.push_str(&format!("### Game check: {title} at `{short}`\n\n"));
-    if let Some(n) = note {
+    for n in notes {
         s.push_str(&format!("{n}\n\n"));
     }
     for o in outcomes {
@@ -678,7 +1216,11 @@ pub fn report(head: &str, outcomes: &[Outcome], note: Option<&str>, logs: &str) 
             Verdict::Pass => "PASS",
             Verdict::Fail => "FAIL",
         };
-        s.push_str(&format!("- **{}**: {v} ({:.1} min)", o.name, o.minutes));
+        let how = if o.headless { ", no GPU" } else { "" };
+        s.push_str(&format!(
+            "- **{}**: {v} ({:.1} min{how})",
+            o.name, o.minutes
+        ));
         if !o.reasons.is_empty() {
             s.push_str(&format!(": {}", o.reasons.join("; ")));
         }
@@ -686,6 +1228,9 @@ pub fn report(head: &str, outcomes: &[Outcome], note: Option<&str>, logs: &str) 
         for l in &o.lines {
             s.push_str(&format!("  - `{l}`\n"));
         }
+    }
+    for n in not_run {
+        s.push_str(&format!("- **{n}**: not run\n"));
     }
     if !outcomes.is_empty() {
         s.push_str(&format!("\nFull logs stay on the VM: `{logs}`.\n"));
@@ -698,9 +1243,40 @@ pub fn all_pass(outcomes: &[Outcome]) -> bool {
     !outcomes.is_empty() && outcomes.iter().all(|o| o.verdict == Verdict::Pass)
 }
 
+/// The note for checks that play a whole contract, if `specs` has any.
+pub fn contract_note(specs: &[Spec]) -> Option<String> {
+    let names: Vec<&str> = specs
+        .iter()
+        .filter(|s| s.is_contract())
+        .map(|s| s.name.as_str())
+        .collect();
+    (!names.is_empty()).then(|| {
+        format!(
+            "Note: {} plays a whole contract. A fix's check should be a small spawned \
+             scene (docs/game-check.md); whole contracts are the nightly's.",
+            names
+                .iter()
+                .map(|n| format!("`{n}`"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    })
+}
+
+/// Whether a game-check comment reports on `head` (its title names the
+/// first 8 characters of the commit).
+pub fn comment_is_for(comment: &str, head: &str) -> bool {
+    let short = &head[..head.len().min(8)];
+    comment
+        .lines()
+        .find(|l| l.starts_with("### Game check:"))
+        .is_some_and(|l| l.contains(&format!("at `{short}`")))
+}
+
 // ---- posting -------------------------------------------------------------------
 
-fn gh(args: &[&str]) -> anyhow::Result<String> {
+/// Runs `gh` and returns what it printed.
+pub fn gh(args: &[&str]) -> anyhow::Result<String> {
     let o = Command::new("gh")
         .args(args)
         .output()
@@ -711,32 +1287,35 @@ fn gh(args: &[&str]) -> anyhow::Result<String> {
     Ok(String::from_utf8_lossy(&o.stdout).into_owned())
 }
 
+/// The PR's game-check comment, if it has one: its id and body.
+pub fn find_comment(repo: &str, pr: u64) -> anyhow::Result<Option<(u64, String)>> {
+    for page in 1..=20 {
+        let path = format!("repos/{repo}/issues/{pr}/comments?per_page=100&page={page}");
+        let list: Vec<serde_json::Value> = serde_json::from_str(&gh(&["api", &path])?)?;
+        let found = list.iter().find_map(|c| {
+            let body = c["body"].as_str()?;
+            if !body.starts_with(COMMENT_MARKER) {
+                return None;
+            }
+            Some((c["id"].as_u64()?, body.to_string()))
+        });
+        if found.is_some() || list.len() < 100 {
+            return Ok(found);
+        }
+    }
+    Ok(None)
+}
+
 /// Posts `body_file` as the PR's game-check comment, editing the earlier
 /// one if there is one.
 pub fn post(repo: &str, pr: u64, body_file: &Path) -> anyhow::Result<String> {
     let body_arg = format!("body=@{}", body_file.display());
-    for page in 1..=20 {
-        let path = format!("repos/{repo}/issues/{pr}/comments?per_page=100&page={page}");
-        let list: Vec<serde_json::Value> = serde_json::from_str(&gh(&["api", &path])?)?;
-        if let Some(id) = list
-            .iter()
-            .find(|c| {
-                c["body"]
-                    .as_str()
-                    .is_some_and(|b| b.starts_with(COMMENT_MARKER))
-            })
-            .and_then(|c| c["id"].as_u64())
-        {
-            let p = format!("repos/{repo}/issues/comments/{id}");
-            // Someone else's copy (posted by hand) can't be edited by the
-            // workflow's token: then a new comment is posted.
-            if gh(&["api", "-X", "PATCH", &p, "-F", &body_arg]).is_ok() {
-                return Ok(format!("updated comment {id}"));
-            }
-            break;
-        }
-        if list.len() < 100 {
-            break;
+    if let Some((id, _)) = find_comment(repo, pr)? {
+        let p = format!("repos/{repo}/issues/comments/{id}");
+        // Someone else's copy (posted by hand) can't be edited by the
+        // workflow's token: then a new comment is posted.
+        if gh(&["api", "-X", "PATCH", &p, "-F", &body_arg]).is_ok() {
+            return Ok(format!("updated comment {id}"));
         }
     }
     let p = format!("repos/{repo}/issues/{pr}/comments");

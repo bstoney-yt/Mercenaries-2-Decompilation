@@ -697,13 +697,10 @@ pub fn lookahead(largest_side: f32, speed: f32, dt: f32) -> f32 {
 }
 
 impl Way {
-    /// The point `ahead` metres on along the way from where it passes
-    /// nearest `at` (its end once past it).
-    pub fn ahead_of(&self, at: Vec3, ahead: f32) -> Vec3 {
+    /// Where the way passes nearest `at`, height left out: the stretch it
+    /// is on, and how far along that (0 to 1).
+    fn nearest(&self, at: Vec3) -> (usize, f32) {
         let p = &self.points;
-        if p.len() < 2 {
-            return p.first().copied().unwrap_or(at);
-        }
         let flat = |v: Vec3| v.with_y(0.0);
         let mut best = (f32::MAX, 0usize, 0.0f32);
         for i in 0..p.len() - 1 {
@@ -715,7 +712,37 @@ impl Way {
                 best = (d, i, t);
             }
         }
-        let (_, mut i, t) = best;
+        (best.1, best.2)
+    }
+
+    /// How far it is yet from `at` to the way's end, along it, height left
+    /// out.
+    pub fn left_from(&self, at: Vec3) -> f32 {
+        let p = &self.points;
+        let flat = |v: Vec3| v.with_y(0.0);
+        let Some(&end) = p.last().filter(|_| p.len() > 1) else {
+            return p.first().map_or(0.0, |&e| flat(e - at).length());
+        };
+        let (i, t) = self.nearest(at);
+        if i + 2 == p.len() {
+            return flat(end - at).length();
+        }
+        let on = p[i].lerp(p[i + 1], t);
+        let rest: f32 = p[i + 1..]
+            .windows(2)
+            .map(|w| flat(w[1] - w[0]).length())
+            .sum();
+        flat(on - at).length() + flat(p[i + 1] - on).length() + rest
+    }
+
+    /// The point `ahead` metres on along the way from where it passes
+    /// nearest `at` (its end once past it).
+    pub fn ahead_of(&self, at: Vec3, ahead: f32) -> Vec3 {
+        let p = &self.points;
+        if p.len() < 2 {
+            return p.first().copied().unwrap_or(at);
+        }
+        let (mut i, t) = self.nearest(at);
         let mut left = ahead + (p[i + 1] - p[i]).length() * t;
         loop {
             let seg = (p[i + 1] - p[i]).length();
@@ -785,6 +812,20 @@ mod tests {
     /// A person's search won't step off the body under him over more
     /// than 2 m of fall (0x822E4358, kind 6) where a vehicle's goes
     /// straight; a lower step he takes.
+    #[test]
+    fn what_is_left_of_a_way_is_measured_along_it() {
+        let way = Way {
+            points: vec![
+                Vec3::ZERO,
+                Vec3::new(10.0, 3.0, 0.0),
+                Vec3::new(10.0, 0.0, 10.0),
+            ],
+        };
+        assert!((way.left_from(Vec3::ZERO) - 20.0).abs() < 1e-4);
+        assert!((way.left_from(Vec3::new(4.0, 0.0, -2.0)) - 18.0).abs() < 1e-4);
+        assert!((way.left_from(Vec3::new(10.0, 0.0, 7.0)) - 3.0).abs() < 1e-4);
+    }
+
     #[test]
     fn a_persons_way_does_not_step_off_a_ledge() {
         let size = Size {

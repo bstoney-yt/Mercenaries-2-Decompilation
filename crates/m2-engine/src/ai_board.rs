@@ -22,7 +22,7 @@ use std::collections::HashMap;
 
 use m2_math::glam::{Mat4, Vec3};
 
-use crate::seats::{self, Entrance, SeatClaim, VehicleSeats};
+use crate::seats::{self, Entrance, Seat, SeatClaim, VehicleSeats};
 use crate::vehicle::VehicleSpec;
 
 /// The entrance (name hash), the seat it leads to (name hash) and the
@@ -78,6 +78,100 @@ pub fn pick_from(
     Some((e, seat_of(e)?, at))
 }
 
+/// A seat's type, as an `Enter` goal's `Role` mask picks them
+/// (0x8230CD20): 4 the driver's, 2 a gunner's, 1 a passenger's; a tank's
+/// driver, who fires too, is 6.
+pub fn seat_type(s: &Seat) -> i32 {
+    let bits = i32::from(s.driver) * 4 + i32::from(s.gunner) * 2;
+    if bits == 0 { 1 } else { bits }
+}
+
+/// The seat an `Enter` goal takes, and the entrance it is got into by.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Boarding {
+    /// The seat's and the entrance's name hashes.
+    pub seat: u32,
+    pub entrance: u32,
+    pub driver: bool,
+    /// The entrance's world point, and how near it (in three dimensions)
+    /// they get on: its `UseDistance`.
+    pub at: Vec3,
+    pub reach: f32,
+}
+
+/// The seat an AI at `person` sent into vehicle `spec`, placed at
+/// `vehicle_at`, goes for: of those `role` allows (a mask over
+/// [`seat_type`]) that are `free` (given its name and its entrance's
+/// distance squared: nobody in it, and no better claim on it), each by its
+/// best entrance ([`seats::ai_pick_entrance`]), the one with the highest
+/// worth + 1 / (d² + 1) of its entrance's distance. A seat is worth its
+/// type: 4 the driver's, 2 more when its rider fires, 1 a passenger's
+/// (0x8229D840).
+///
+/// Inferred: a seat's entrances are those its `CanEnter` rows name.
+pub fn pick_seat(
+    spec: &VehicleSpec,
+    vehicle_at: Mat4,
+    person: Vec3,
+    role: i32,
+    free: impl Fn(u32, f32) -> bool,
+) -> Option<Boarding> {
+    pick_seat_from(
+        &spec.entrances,
+        spec.seating.as_deref()?,
+        spec.bounds,
+        vehicle_at,
+        person,
+        role,
+        free,
+    )
+}
+
+/// [`pick_seat`] from its parts.
+pub fn pick_seat_from(
+    entrances: &[(Entrance, Vec3)],
+    seating: &VehicleSeats,
+    (lo, hi): (Vec3, Vec3),
+    vehicle_at: Mat4,
+    person: Vec3,
+    role: i32,
+    free: impl Fn(u32, f32) -> bool,
+) -> Option<Boarding> {
+    let width = (hi.x - lo.x).abs();
+    let width = if width > 0.0 {
+        width
+    } else {
+        seats::AI_DEFAULT_BOX_WIDTH
+    };
+    let middle = vehicle_at.w_axis.truncate();
+    let mut best: Option<(f32, Boarding)> = None;
+    for s in seating.seats.iter().filter(|s| seat_type(s) & role != 0) {
+        let places: Vec<_> = (entrances.iter().enumerate())
+            .filter(|(_, (e, _))| s.rows.iter().any(|r| r.can_enter && r.link_name == e.name))
+            .map(|(i, (e, local))| (i, vehicle_at.transform_point3(*local), e.params))
+            .collect();
+        let Some((k, d2)) = seats::ai_pick_entrance(person, middle, width, &places) else {
+            continue;
+        };
+        if !free(s.name, d2) {
+            continue;
+        }
+        let score = seat_type(s) as f32 + 1.0 / (d2 + 1.0);
+        if best.as_ref().is_none_or(|b| score > b.0) {
+            let (entrance, local) = &entrances[k];
+            let boarding = Boarding {
+                seat: s.name,
+                entrance: entrance.name,
+                driver: s.driver,
+                at: vehicle_at.transform_point3(*local),
+                reach: entrance.params.use_distance,
+            };
+            best = Some((score, boarding));
+        }
+    }
+    best.map(|b| b.1)
+}
+
 /// The seat claims (`RuntimeClaim`): by vehicle and seat.
 pub type Claims = HashMap<(u32, u32), SeatClaim>;
 
@@ -108,7 +202,7 @@ pub fn claim(claims: &mut Claims, vehicle: u32, seat: u32, claimant: u32, score:
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::seats::{EntranceParams, EntranceToSeatRow, Seat, SeatFlags};
+    use crate::seats::{EntranceParams, EntranceToSeatRow, SeatFlags};
 
     fn seat(name: u32, entrance: u32) -> Seat {
         Seat {
@@ -185,5 +279,55 @@ mod tests {
         assert!(may_claim(&c, 5, 2, 200, seats::claim_score(9.0)));
         assert!(claim(&mut c, 5, 1, 200, seats::claim_score(4.0)));
         assert_eq!(c[&(5, 1)].claimant, 200);
+    }
+
+    /// Sent into a car with no role he takes the wheel, whichever side he
+    /// stands on; a gunner's role takes the gun; with the wheel taken, the
+    /// gun; as a passenger, the passenger's seat (0x8229D840, 0x8230CD20).
+    #[test]
+    fn an_order_picks_the_seat_its_role_allows_and_is_worth_most() {
+        let e = |name, x: f32, z: f32| {
+            let params = EntranceParams {
+                use_distance: 2.0,
+                ..EntranceParams::default()
+            };
+            let hardpoint = None;
+            let e = Entrance {
+                name,
+                hardpoint,
+                params,
+            };
+            (e, Vec3::new(x, 0.0, z))
+        };
+        let entrances = [e(10, 1.0, 0.0), e(20, -1.0, 0.0), e(30, 0.0, -2.0)];
+        let gun = Seat {
+            gunner: true,
+            ..seat(3, 30)
+        };
+        let seating = VehicleSeats {
+            seats: vec![seat(2, 20), gun, seat(1, 10)],
+            ..VehicleSeats::default()
+        };
+        let bounds = (Vec3::new(-1.0, 0.0, -2.0), Vec3::new(1.0, 1.5, 2.0));
+        let right = Vec3::new(-3.0, 0.0, 0.0);
+        let pick = |role, taken: &[u32]| {
+            pick_seat_from(
+                &entrances,
+                &seating,
+                bounds,
+                Mat4::IDENTITY,
+                right,
+                role,
+                |s, _| !taken.contains(&s),
+            )
+            .map(|b| b.seat)
+        };
+        assert_eq!(pick(-1, &[]), Some(1));
+        assert_eq!(pick(-1, &[1]), Some(3));
+        assert_eq!(pick(2, &[]), Some(3));
+        assert_eq!(pick(1, &[]), Some(2));
+        assert_eq!(pick(4, &[1]), None);
+        // `nodriver`.
+        assert_eq!(pick(-5, &[]), Some(3));
     }
 }

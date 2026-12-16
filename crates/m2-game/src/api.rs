@@ -627,6 +627,12 @@ pub enum Command {
         /// for other goals.
         path: Option<crate::path_order::PathOrder>,
     },
+    /// An AI order of [`crate::ai_order`]: `guid` is to get into a seat or
+    /// out of it, stop, face, speak, attack, take off.
+    Order {
+        guid: u32,
+        order: crate::ai_order::Order,
+    },
     ExitVehicle(u32),
     /// Whether a helicopter idling on its goal keeps its rotor turning
     /// (`MaintainRotorSpeed` on `Ai.Goal` or `Ai.Deploy`; the 360's idle
@@ -800,8 +806,9 @@ pub enum Command {
     /// eased in over `End`'s time ([`crate::atmosphere_natives`]).
     ScriptLight(m2_engine::atmosphere::ScriptAtmosphere),
     /// The loading screen up (true) or down (`Net.SetLoadingScreen`): the
-    /// teleport helpers and state changes put it up before a move; the
-    /// engine takes it down once the place has loaded.
+    /// teleport helpers and state changes put it up before a move, and
+    /// `MrxState._GlobalExit` takes it down once the states it waited for
+    /// are over.
     LoadingScreen(bool),
     /// A call the game only needs to hear about:
     /// `"Pg.ContractActivated"`, `"Pg.ContractCompleted"`, ...
@@ -1660,6 +1667,9 @@ pub struct ScriptWorld {
     fresh: Vec<u32>,
     /// Objects waiting to wake ([`m2_engine::hibernation::WakeQueue`]).
     pub wake_queue: m2_engine::hibernation::WakeQueue,
+    /// The `Distance`s the scripts gave (`Object.SetHibernationDistance`),
+    /// by object, for the game's people.
+    pub set_distances: HashMap<u32, u16>,
     /// Objects whose components are not ready to wake, as the game sets
     /// them each frame: their models still being read
     /// ([`Self::update_hibernation`]).
@@ -1687,11 +1697,14 @@ pub struct ScriptWorld {
     pub fuel_capacity: Option<f32>,
     /// Layers the archives hold and which are loaded.
     pub layers: crate::layers::LayerState,
-    /// Goal callbacks waiting for the AI to finish: guid, callback, data.
-    goal_callbacks: Vec<(u32, Function, Option<Table>)>,
+    /// The goals the scripts gave each AI ([`crate::goal_queue`]).
+    pub(crate) goals: crate::goal_queue::GoalQueues,
+    /// Callbacks of goals over as soon as they were given, called on the
+    /// next tick: who had each, and whether it was done.
+    pub(crate) goal_calls: Vec<(u32, crate::goal_queue::Callback, bool)>,
     /// Those whose last goal asked to keep a helicopter's rotor turning
     /// ([`Command::KeepRotor`]).
-    rotor_kept: HashSet<u32>,
+    pub(crate) rotor_kept: HashSet<u32>,
     /// Each person's `Follow` role's callback, with its data.
     role_callbacks: Vec<(u32, Function, Option<Table>)>,
     /// Drop zone tests asked for (`Ai.TestDropZone`) and not yet
@@ -1760,8 +1773,6 @@ pub struct ScriptWorld {
     /// How each person regards another (`Ai.SetFeeling`), by (person,
     /// other).
     pub feelings: HashMap<(u32, u32), f32>,
-    /// The last goal handle `Ai.Goal` gave out.
-    pub goal_handles: u32,
     /// How many reasons the scripts gave for her scope to be off
     /// (`Player.SetScopeEnabled`); she may use it at 0.
     pub scope_off: u32,
@@ -2275,6 +2286,12 @@ impl ScriptWorld {
         }
     }
 
+    /// The vehicle `guid` drives.
+    pub fn driven_by(&self, guid: u32) -> Option<u32> {
+        let v = (*self.objects.get(&guid)?.vehicle)?;
+        (self.driver_of(v) == Some(guid)).then_some(v)
+    }
+
     /// Who drives `vehicle`, as `Vehicle.GetDriver` answers: the 360's
     /// (0x823467C8, through 0x8229C958) walks the vehicle's riders and
     /// returns the one in the driver's seat, never a passenger, and nil
@@ -2450,15 +2467,35 @@ impl ScriptWorld {
         guid
     }
 
-    /// The point `distance` in front of an object (the player when `None`)
-    /// and `up` above it; the player is where the camera looks from.
-    fn ahead(&self, guid: Option<u32>, distance: f32, up: f32) -> Option<[f32; 3]> {
-        let o = self.objects.get(&guid.or(self.player)?)?;
-        let (s, c) = o.yaw.sin_cos();
+    /// The way the player's camera looks across the ground, radians about
+    /// y (0 is +z). From the 360 code: `Camera.GetYaw` (0x82316ad8),
+    /// `Pg.FindPointFromCamera` (0x823374c0) and `Pg.SpawnFromCamera`
+    /// (0x82336e58) read the player's view (its matrix at +0x38), not how
+    /// she stands. Before the game has fed a camera, her own yaw.
+    fn camera_yaw(&self) -> Option<f32> {
+        match self.camera {
+            // Straight up or down, the 360 takes +x (0x823374c0).
+            Some(c) if c.forward[0] == 0.0 && c.forward[2] == 0.0 => {
+                Some(std::f32::consts::FRAC_PI_2)
+            }
+            Some(c) => Some(c.forward[0].atan2(c.forward[2])),
+            None => self.objects.get(&self.player?).map(|o| o.yaw),
+        }
+    }
+
+    /// The point `distance` ahead of the player's camera across the
+    /// ground, turned by `turn` radians, and `up` over her feet: from the
+    /// camera's own place ([`Self::camera_yaw`]'s 360 code). INVENTED: the
+    /// height is over hers, where the 360 takes the terrain's or the
+    /// water's at that point, whichever is higher (0x82194e20, 0x821d15a0).
+    fn ahead_of_camera(&self, distance: f32, up: f32, turn: f32) -> Option<[f32; 3]> {
+        let her = self.objects.get(&self.player?)?;
+        let eye = self.camera.map_or(*her.position, |c| c.eye);
+        let (s, c) = (self.camera_yaw()? + turn).sin_cos();
         Some([
-            o.position[0] + s * distance,
-            o.position[1] + up,
-            o.position[2] + c * distance,
+            eye[0] + s * distance,
+            her.position[1] + up,
+            eye[2] + c * distance,
         ])
     }
 
@@ -2562,6 +2599,7 @@ impl ScriptWorld {
         }
         self.inventory.drop(guid);
         self.fades.remove(&guid);
+        self.no_goals(guid);
         self.commands.push(Command::Remove(guid));
     }
 
@@ -3013,7 +3051,7 @@ impl ScriptWorld {
     /// ([`ScriptWorld::remove_transients`]).
     pub fn reset_for_load(&mut self) {
         self.heli_waves.stop();
-        self.goal_callbacks.clear();
+        self.reset_goals();
         self.remove_transients();
     }
 
@@ -3129,68 +3167,46 @@ pub fn answer_asset_loads(world: &Shared) -> Vec<mlua::Error> {
             errors.push(e);
         }
     }
+    let goals = std::mem::take(&mut world.borrow_mut().goal_calls);
+    for (guid, callback, done) in goals {
+        errors.extend(call_goal_back(guid, callback, done).err());
+    }
     errors
 }
 
-/// An AI order's `MaintainRotorSpeed` for `guid`: each new order sets it
-/// (a goal record's flag that the 360's idle helicopter task 0x822AF0E0
-/// reads; a later order without it lets the rotor spin down). Told to
-/// the game only when it is set or was.
-fn keep_rotor(w: &mut ScriptWorld, t: &Table, guid: u32) -> mlua::Result<()> {
-    let keep = matches!(
-        t.raw_get::<Value>("MaintainRotorSpeed")?,
-        Value::Boolean(true)
-    );
-    let was = if keep {
-        !w.rotor_kept.insert(guid)
-    } else {
-        w.rotor_kept.remove(&guid)
-    };
-    if keep || was {
-        w.commands.push(Command::KeepRotor { guid, keep });
-    }
-    Ok(())
-}
-
-/// Calls the goal callbacks of `guid`'s finished AI goals, with their data
-/// unpacked, then who had the goal and 1 for done. Those last two are
-/// inferred from the support helicopter's landing callback
-/// (`MrxSupportCopterDelivery._VehicleLanded(self, copter, pilot,
-/// result)`: it gets the pilot out of the helicopter, and takes a result
-/// of 0 for a landing that failed). Returns any errors.
+/// `guid`'s goal is done ([`goal_ended`]).
 pub fn goal_finished(world: &Shared, guid: u32) -> Vec<mlua::Error> {
     goal_ended(world, guid, true)
 }
 
-/// Calls the goal callbacks of `guid`'s ended AI goals as
-/// [`goal_finished`] does, with 1 when the goal was done and 0 when it
-/// failed. From the 360 code: a goal whose task ends calls its callback
-/// with its data, who had it, and 1 for a task done (3) or 0 for one
-/// failed (4) (0x822D94D8 → 0x822D95F0 → 0x822D05C8 → 0x822CF1A0).
-pub fn goal_ended(world: &Shared, guid: u32, done_ok: bool) -> Vec<mlua::Error> {
-    let done: Vec<_> = {
-        let mut w = world.borrow_mut();
-        let (done, keep) = std::mem::take(&mut w.goal_callbacks)
-            .into_iter()
-            .partition(|(g, _, _)| *g == guid);
-        w.goal_callbacks = keep;
-        done
+/// The goal `guid` was on ended: it leaves the queue, the next one starts
+/// ([`crate::goal_queue`]), and its callback is called with its data, who
+/// had it, and 1 when it was done or 0 when it failed. From the 360 code:
+/// a task done (3) gives 1, one failed (4) 0 (0x822D94D8 → 0x822D95F0 →
+/// 0x822D05C8 → 0x822CF1A0). Returns any errors.
+pub fn goal_ended(world: &Shared, guid: u32, done: bool) -> Vec<mlua::Error> {
+    let callback = world.borrow_mut().pop_goal(guid);
+    callback
+        .and_then(|c| call_goal_back(guid, c, done).err())
+        .into_iter()
+        .collect()
+}
+
+/// Calls a goal's callback.
+fn call_goal_back(
+    guid: u32,
+    (f, data): crate::goal_queue::Callback,
+    done: bool,
+) -> mlua::Result<()> {
+    let mut args: Vec<Value> = match data {
+        Some(t) => t.sequence_values().filter_map(Result::ok).collect(),
+        None => Vec::new(),
     };
-    let mut errors = Vec::new();
-    for (_, f, data) in done {
-        let mut args: Vec<Value> = match data {
-            Some(t) => t.sequence_values().filter_map(Result::ok).collect(),
-            None => Vec::new(),
-        };
-        args.extend([
-            guid_value(Some(guid)),
-            Value::Integer(mlua::Integer::from(u8::from(done_ok))),
-        ]);
-        if let Err(e) = f.call::<()>(MultiValue::from_vec(args)) {
-            errors.push(e);
-        }
-    }
-    errors
+    args.extend([
+        guid_value(Some(guid)),
+        Value::Integer(mlua::Integer::from(u8::from(done))),
+    ]);
+    f.call::<()>(MultiValue::from_vec(args))
 }
 
 /// `guid`'s `Follow` role ended for `reason` (`"targetdead"`,
@@ -3316,6 +3332,8 @@ mod squad_action {
     pub const ADD_UNITS: u32 = 0x71CF_B7D3;
     pub const REMOVE_UNIT: u32 = 0xD7AD_DDEF;
     pub const REMOVE_SQUAD: u32 = 0xB975_4669;
+    pub const ADD_COMMAND: u32 = 0x7481_E995;
+    pub const CLEAR_COMMANDS: u32 = 0xF9E6_FB73;
     pub const GET_UNITS: u32 = 0x784A_FFE8;
     pub const GET_ACTIVE_UNITS: u32 = 0xCB9C_0BCE;
     pub const GET_UNIT_COUNT: u32 = 0xBD2C_9DCA;
@@ -4374,14 +4392,10 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
                 None => return values([Value::Nil]),
             },
         };
-        let by = a.get(4).and_then(|v| id(Some(v)));
-        let Some(at) = w.ahead(by, num(a.get(1)).unwrap_or(10.0), 0.0) else {
+        let Some(at) = w.ahead_of_camera(num(a.get(1)).unwrap_or(10.0), 0.0, 0.0) else {
             return values([Value::Nil]);
         };
-        let yaw = w
-            .objects
-            .get(&by.or(w.player).unwrap_or(0))
-            .map_or(0.0, |o| o.yaw);
+        let yaw = w.camera_yaw().unwrap_or(0.0);
         values([crate::events::guid_value(w.spawn(what, at, yaw))])
     })?;
     // Pg.FindPointFromCamera(distance, height, radius, player, degrees):
@@ -4391,21 +4405,14 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
     // 0x820baee8); the camera is the player's (the local one when left
     // out); the angle is degrees (x 0.01745, 0x820f8c74); the ground is
     // found by a ray (0x821d15a0) and, for a radius over 0, the point is
-    // moved to somewhere near within it (0x82336528). Here the camera is
-    // where she stands, facing her way. INVENTED: the ground is taken at
-    // her height, and the radius isn't used.
+    // moved to somewhere near within it (0x82336528). INVENTED: the ground
+    // is taken at her height, and the radius isn't used.
     add(&pg, "FindPointFromCamera", |w, _, a| {
-        let turn = num(a.get(4)).unwrap_or(0.0).to_radians();
-        let her = w.player.and_then(|p| w.objects.get(&p));
-        let at = her.map(|o| {
-            let (s, c) = (o.yaw + turn).sin_cos();
-            let distance = num(a.first()).unwrap_or(10.0);
-            [
-                o.position[0] + s * distance,
-                o.position[1] + num(a.get(1)).unwrap_or(1.0),
-                o.position[2] + c * distance,
-            ]
-        });
+        let at = w.ahead_of_camera(
+            num(a.first()).unwrap_or(10.0),
+            num(a.get(1)).unwrap_or(1.0),
+            num(a.get(4)).unwrap_or(0.0).to_radians(),
+        );
         values(match at {
             Some(p) => p.map(|c| Value::Number(f64::from(c))).to_vec(),
             None => vec![Value::Nil],
@@ -4567,7 +4574,9 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
         let set = match (id(a.first()), num(a.get(1))) {
             (Some(g), Some(d)) => match w.objects.get_mut(&g) {
                 Some(o) => {
-                    *o.hibernation_distance = Some(hibernation_metres(d));
+                    let metres = hibernation_metres(d);
+                    *o.hibernation_distance = Some(metres);
+                    w.set_distances.insert(g, metres);
                     true
                 }
                 None => false,
@@ -5345,8 +5354,7 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
         values([Value::Boolean(w.position_out_of_bounds(x, z))])
     })?;
     // A character's camera: the game's one camera looks over the player,
-    // so it is named by her guid, and its yaw is hers (`Camera.GetYaw`:
-    // the carpet bomb's heading).
+    // so it is named by her guid.
     add(&player, "GetCamera", |w, _, a| {
         let who = id(a.first()).or(w.player);
         values([guid_value(who)])
@@ -5354,16 +5362,14 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
     crate::ported_init::install(&lib, &add)?;
     crate::player_target::install(&lib, &add)?;
     let camera = lib("Camera")?;
-    // The camera looks the way she faces; a camera whose holder this
-    // world doesn't place (the HUD's own world) faces north. Always a
+    // Her view's yaw (the carpet bomb's heading,
+    // [`ScriptWorld::camera_yaw`]); in a world that has neither a camera
+    // nor her (the HUD's own) it faces north. Always a
     // number: the PDA's map turns by it (`math.rad`), and nil broke its
     // Open half-way, leaving the PDA marked open and the support menu shut.
     crate::script_camera::install(&lib, &add)?;
-    add(&camera, "GetYaw", |w, _, a| {
-        let yaw = id(a.first())
-            .or(w.player)
-            .and_then(|g| w.objects.get(&g))
-            .map_or(0.0, |o| o.yaw);
+    add(&camera, "GetYaw", |w, _, _| {
+        let yaw = w.camera_yaw().unwrap_or(0.0);
         values([Value::Number(f64::from(yaw.to_degrees()))])
     })?;
     // Camera.SetShot(camera, shot, base, target, ...): a named shot of the
@@ -6140,9 +6146,13 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
     //   `GetUnitCount` / `GetActiveUnitCount`: how many.
     // OilCon001 waits on `oc001.obj1.vzsquad1`'s units to fall: its
     // links (`SquadUnitLink`) name the officer too, not only the people
-    // named `oc001.obj1.vz1`. Not ported: the squad's most members (hash
-    // 0x082BB08F, `Max`), the squad's move order (0x7481E995, with a
-    // place and `Force`) and 0xF9E6FB73, which reads the move.
+    // named `oc001.obj1.vz1`.
+    // - `AddCommand`: a goal (its table as `Ai.Goal`'s) for every member
+    //   (0x82313CF0), true; a goal that isn't built, nothing. The shipped
+    //   scripts give only `MoveWithinBoundary` so.
+    // - 0xF9E6FB73 clears every member's goals (0x82314228), as
+    //   `AddCommand` does first with `Force`; true.
+    // Not ported: the squad's most members (hash 0x082BB08F, `Max`).
     add(&ai, "Squad", |w, lua, a| {
         let Some(Value::Table(t)) = a.first() else {
             return values([]);
@@ -6217,6 +6227,32 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
                 w.squad_units.retain(|_, s| *s != squad);
                 values([])
             }
+            ADD_COMMAND => {
+                use crate::ai_order::{Order, Read};
+                use crate::goal_queue::{Goal, callback, flag};
+                let goal = t.raw_get::<Option<String>>("Goal")?.unwrap_or_default();
+                let target = id(t.raw_get::<Value>("Target").ok().as_ref());
+                let read = Read::goal(&goal, t, target, None, |g| w.place_of(g));
+                let Read::Built(order @ Order::MoveWithinBoundary) = read else {
+                    return values([]);
+                };
+                let force = flag(t, "Force")?;
+                for guid in w.squad_units_of(squad, false) {
+                    let goal = Goal {
+                        command: Command::Order { guid, order },
+                        callback: callback(t)?,
+                        keep_rotor: false,
+                    };
+                    w.post_goal(guid, goal, force);
+                }
+                values([Value::Boolean(true)])
+            }
+            CLEAR_COMMANDS => {
+                for guid in w.squad_units_of(squad, false) {
+                    w.clear_goals(guid);
+                }
+                values([Value::Boolean(true)])
+            }
             GET_UNITS => list(w.squad_units_of(squad, false)),
             GET_ACTIVE_UNITS => list(w.squad_units_of(squad, true)),
             GET_UNIT_COUNT => values([Value::Integer(
@@ -6264,7 +6300,14 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
             w.commands.push(Command::ExitVehicle(g));
             w.commands.push(Command::Move { guid: g, position });
         }
-        keep_rotor(w, t, vehicle)?;
+        let keep = crate::goal_queue::flag(t, "MaintainRotorSpeed")?;
+        w.rotor(vehicle, keep);
+        // From the 360 code: the driver gets an `Idle` to wait it out on
+        // (0x82311ED0), and a helicopter's idling is done once it is over
+        // (0x822AF0E0). It takes no time here, so only the end is left.
+        if let Some(driver) = w.driver_of(vehicle) {
+            w.deployed(driver);
+        }
         if let Value::Function(f) = t.raw_get::<Value>("Callback")? {
             let data = t.raw_get::<Value>("CallbackData")?;
             w.asset_loads.push((f, data));
@@ -6275,11 +6318,9 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
     })?;
     // From the 360 code (`Ai.RemoveGoal{ AIGuid, Handle }`, 0x82310308
     // and 0x822F9188): without an AI there it answers false; `Handle` 0
-    // clears all its goals and answers true; another handle removes that
-    // goal and answers whether it did. Goals here hand out no handles
-    // (`Ai.Goal` answers nothing), so another handle finds none
-    // (inferred). PmcCon003 clears its pursuit helicopters' goals before
-    // giving them new ones.
+    // clears all its goals and answers true; another handle, `Ai.Goal`'s
+    // answer, takes that goal back and answers whether it had it
+    // ([`crate::goal_queue`]).
     add(&ai, "RemoveGoal", |w, _, a| {
         let Some(Value::Table(t)) = a.first() else {
             return values([Value::Boolean(false)]);
@@ -6290,10 +6331,9 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
             return values([Value::Boolean(false)]);
         };
         if handle != 0.0 {
-            return values([Value::Boolean(false)]);
+            return values([Value::Boolean(w.take_back_goal(guid, handle as i32))]);
         }
-        w.goal_callbacks.retain(|(g, _, _)| *g != guid);
-        w.commands.push(Command::ClearGoals { guid });
+        w.clear_goals(guid);
         values([Value::Boolean(true)])
     })?;
     // From the 360 code (`Ai.SetState{ AIGuid, State, Value }`,
@@ -6362,6 +6402,7 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
         if target.is_none() && at.is_none() && w.place_of(guid).is_none() {
             return values([Value::Boolean(false)]);
         }
+        w.anchor_goals(guid, radius);
         w.commands.push(Command::Anchor {
             guid,
             radius,
@@ -6426,38 +6467,40 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
                 .flatten()
         });
         let haste = num(t.raw_get::<Value>("Haste").ok().as_ref());
-        // A new goal replaces the person's last (inferred): an outpost's
-        // rusher calls send the same soldiers again every 20 s, and each
-        // callback kept holds Lua references until the scripts' state runs
-        // out of them (found by the China contracts' thread: after about
-        // 400 s).
-        w.goal_callbacks.retain(|(g, _, _)| *g != guid);
-        if let Value::Function(f) = t.raw_get::<Value>("Callback")? {
-            let data = t.raw_get::<Option<Table>>("CallbackData")?;
-            w.goal_callbacks.push((guid, f, data));
+        // Without what it needs the goal is not built: the AI keeps those
+        // it had ([`crate::ai_order`]).
+        use crate::ai_order::Read;
+        let order = Read::goal(&goal, t, target, location, |g| w.place_of(g));
+        if order == Read::NotBuilt {
+            return values([Value::Nil]);
         }
         let path = (goal == "PathMove")
             .then(|| crate::path_order::PathOrder::read(t))
             .transpose()?;
-        keep_rotor(w, t, guid)?;
-        w.commands.push(Command::Goal {
-            guid,
-            goal,
-            location,
-            target,
-            haste,
-            path,
-        });
-        // From the 360 code (0x8230ffb8): the goal's handle, a number
-        // (`Ai.RemoveGoal{ AIGuid, Handle }` takes it back); nil when
-        // `AIGuid` is no AI. `Force = true` clears the AI's goals first,
-        // which a new goal here does anyway (above). Handles count up
-        // from 1 here; the 360's own numbering isn't traced.
+        let command = match order {
+            Read::Built(order) => Command::Order { guid, order },
+            _ => Command::Goal {
+                guid,
+                goal,
+                location,
+                target,
+                haste,
+                path,
+            },
+        };
+        use crate::goal_queue::{Goal, callback, flag};
+        let goal = Goal {
+            command,
+            callback: callback(t)?,
+            keep_rotor: flag(t, "MaintainRotorSpeed")?,
+        };
+        let id = w.post_goal(guid, goal, flag(t, "Force")?);
+        // From the 360 code (0x8230ffb8): the goal's handle, a number; nil
+        // when `AIGuid` is no AI.
         if !known {
             return values([Value::Nil]);
         }
-        w.goal_handles += 1;
-        values([Value::Number(f64::from(w.goal_handles))])
+        values([Value::Number(f64::from(id))])
     })?;
 
     // The armies go for `guid` before anything else: it gets the object
@@ -6483,21 +6526,26 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
             (Some(x), Some(y), Some(z)) => Some([x, y, z]),
             _ => None,
         };
-        w.commands.push(Command::Goal {
-            guid,
-            goal: "Deliver".into(),
-            location,
-            target: None,
-            haste: num(a.get(4)),
-            path: None,
-        });
-        if location.is_some() && matches!(a.get(5), Some(Value::Boolean(true))) {
-            w.commands.push(Command::CarelessDelivery(guid));
-        }
         // From the 360 code (0x82311c50): false, once it has a place to go;
         // nothing without one.
         if location.is_none() {
             return values([]);
+        }
+        let goal = crate::goal_queue::Goal {
+            command: Command::Goal {
+                guid,
+                goal: "Deliver".into(),
+                location,
+                target: None,
+                haste: num(a.get(4)),
+                path: None,
+            },
+            callback: None,
+            keep_rotor: false,
+        };
+        w.post_goal(guid, goal, false);
+        if matches!(a.get(5), Some(Value::Boolean(true))) {
+            w.commands.push(Command::CarelessDelivery(guid));
         }
         values([Value::Boolean(false)])
     })?;
@@ -6938,36 +6986,62 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
     // `CueWithoutSubtitles` says the same with no subtitle; `Cue` puts
     // the line's text up as the game does, through `MrxSubtitle.Add`
     // (see [`crate::vo`]).
-    fn cue(w: &mut ScriptWorld, a: &[Value], subtitled: bool) -> mlua::Result<MultiValue> {
-        let Some(Value::String(cue)) = a.get(1) else {
-            return values([Value::Boolean(false)]);
-        };
-        let speaker = id(a.first()).filter(|&g| g != 0);
-        let callback = match a.get(2) {
-            Some(Value::Function(f)) => Some(f.clone()),
-            _ => None,
-        };
-        let subtitled = subtitled && !w.subtitles_off;
-        // The callback takes two places (the function and its values),
-        // so the priority is the fifth argument (0x82349000).
-        let priority = num(a.get(4)).map_or(crate::vo::DEFAULT_PRIORITY, |p| p as i32);
-        let sequences = std::mem::take(&mut w.vo_sequences);
-        let say = w.vo.cue(
-            speaker,
-            cue.to_string_lossy(),
-            callback,
-            subtitled,
-            priority,
-            &sequences,
-        );
-        w.vo_sequences = sequences;
-        let played = say.is_some();
-        w.commands.extend(say.into_iter().flatten());
-        values([Value::Boolean(played)])
+    //
+    // The callbacks of the lines it cuts off are called before the new
+    // line is added, and a refused line's before it answers, as on the
+    // 360 (0x82277B38), each with the world let go.
+    for (name, subtitled) in [("Cue", true), ("CueWithoutSubtitles", false)] {
+        let world = Rc::clone(world);
+        let f = safe_function(lua, move |lua, args| {
+            let a: Vec<Value> = args.into_iter().collect();
+            let Some(Value::String(cue)) = a.get(1) else {
+                return values([Value::Boolean(false)]);
+            };
+            let cue = cue.to_string_lossy();
+            let speaker = id(a.first()).filter(|&g| g != 0);
+            let callback = match a.get(2) {
+                Some(Value::Function(f)) => Some(f.clone()),
+                _ => None,
+            };
+            // The callback takes two places (the function and its
+            // values), so the priority is the fifth argument
+            // (0x82349000).
+            let priority = num(a.get(4)).map_or(crate::vo::DEFAULT_PRIORITY, |p| p as i32);
+            let way = {
+                let w = &mut *world.borrow_mut();
+                w.vo.make_way(speaker, priority, &w.vo_sequences)
+            };
+            let Some(hush) = way else {
+                world.borrow_mut().vo.refuse(cue, callback);
+                crate::vo::tell_owed(&world, lua);
+                return values([Value::Boolean(false)]);
+            };
+            world.borrow_mut().commands.extend(hush);
+            crate::vo::tell_owed(&world, lua);
+            let w = &mut *world.borrow_mut();
+            let subtitled = subtitled && !w.subtitles_off;
+            let say = w.vo.start(speaker, cue, callback, subtitled, priority);
+            w.commands.push(say);
+            values([Value::Boolean(true)])
+        })?;
+        vo.set(name, f)?;
     }
-    add(&vo, "Cue", |w, _, a| cue(w, a, true))?;
-    add(&vo, "CueWithoutSubtitles", |w, _, a| cue(w, a, false))?;
-    add(&vo, "Cancel", |w, _, a| {
+    // The natives that cancel, each telling the lines' callbacks before
+    // it answers (0x82278658).
+    let add_cancel = |name: &str,
+                      f: fn(&mut ScriptWorld, &Lua, &[Value]) -> mlua::Result<MultiValue>|
+     -> mlua::Result<()> {
+        let world = Rc::clone(world);
+        let f = safe_function(lua, move |lua, args| {
+            let args: Vec<Value> = args.into_iter().collect();
+            let answer = f(&mut world.borrow_mut(), lua, &args);
+            crate::vo::tell_owed(&world, lua);
+            answer
+        })?;
+        vo.set(name, f)
+    };
+    add_cancel("CancelAll", crate::script_sound::vo_cancel_all)?;
+    add_cancel("Cancel", |w, _, a| {
         let speaker = id(a.first()).filter(|&g| g != 0);
         let cue = match a.get(1) {
             Some(Value::String(s)) => Some(s.to_string_lossy()),
@@ -10407,6 +10481,7 @@ mod tests {
             ("GetActiveUnits", GET_ACTIVE_UNITS),
             ("GetUnitCount", GET_UNIT_COUNT),
             ("GetActiveUnitCount", GET_ACTIVE_UNIT_COUNT),
+            ("AddCommand", ADD_COMMAND),
         ] {
             assert_eq!(m2_assets::name_hash(name), hash, "{name}");
         }
@@ -10464,6 +10539,219 @@ mod tests {
             .eval()
             .unwrap();
         assert!(none);
+    }
+
+    /// OilCon020's survivor sent to the jeep, and a goal without its
+    /// target, which is not built: nil, and the first one stands.
+    #[test]
+    fn an_enter_goal_is_an_order_and_one_without_a_target_is_none() {
+        let (host, world) = setup();
+        {
+            let mut w = world.borrow_mut();
+            w.insert(50, Object::new("survivor", [0.0; 3]));
+            w.insert(60, Object::new("jeep", [9.0, 0.0, 0.0]));
+            w.take_commands();
+        }
+        let (some, none): (bool, bool) = host
+            .lua()
+            .load(
+                r#"local a = Ai.Goal{ AIGuid = 50, Goal = 'Enter', Target = 60,
+                    Callback = function(_, ok) heard = ok end }
+                return a ~= nil, Ai.Goal{ AIGuid = 50, Goal = 'Enter', Role = 'driver' } == nil"#,
+            )
+            .eval()
+            .unwrap();
+        assert!(some && none);
+        let order = crate::ai_order::Order::Enter {
+            target: 60,
+            role: -1,
+        };
+        let given = world.borrow_mut().take_commands();
+        assert_eq!(given, [Command::Order { guid: 50, order }]);
+        assert!(goal_ended(&world, 50, true).is_empty());
+        assert_eq!(host.lua().globals().get::<i64>("heard").unwrap(), 1);
+    }
+
+    /// Runs `code` with `go(x, fields)` giving 50 a `MoveTo` to x whose
+    /// callback adds "x:result" to `heard`, and what came of it.
+    fn goals(host: &ScriptHost, code: &str) -> Value {
+        host.lua()
+            .load(format!(
+                r#"heard = heard or ""
+                function go(x, more)
+                    local t = {{ AIGuid = 50, Goal = "MoveTo", Location = {{ x, 0, 0 }},
+                        Callback = function(_, ok) heard = heard .. x .. ":" .. ok .. " " end }}
+                    for k, v in pairs(more or {{}}) do t[k] = v end
+                    return Ai.Goal(t)
+                end
+                {code}"#
+            ))
+            .eval()
+            .unwrap()
+    }
+
+    /// Where the `MoveTo`s among the commands waiting go, by x; a clear is
+    /// -1.
+    fn sent(world: &Shared) -> Vec<f32> {
+        let commands = world.borrow_mut().take_commands();
+        commands
+            .iter()
+            .filter_map(|c| match c {
+                Command::Goal { location, .. } => location.map(|l| l[0]),
+                Command::ClearGoals { .. } => Some(-1.0),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// 0x822CEF18, 0x822CF1A0: goals are carried out in the order given,
+    /// and one that fails doesn't take the next with it.
+    #[test]
+    fn goals_wait_their_turn_and_a_failure_starts_the_next() {
+        let (host, world) = setup();
+        world.borrow_mut().take_commands();
+        goals(&host, "go(1) go(2) go(3)");
+        assert_eq!(sent(&world), [1.0]);
+        assert!(goal_ended(&world, 50, false).is_empty());
+        assert_eq!(sent(&world), [2.0]);
+        assert!(goal_ended(&world, 50, true).is_empty());
+        assert_eq!(sent(&world), [3.0]);
+        assert!(goal_ended(&world, 50, true).is_empty());
+        assert!(goal_ended(&world, 50, true).is_empty());
+        assert!(sent(&world).is_empty());
+        let heard: String = host.lua().globals().get("heard").unwrap();
+        assert_eq!(heard, "1:0 2:1 3:1 ");
+    }
+
+    /// The 17th is not taken (0x822CEF18: more than 15 there already).
+    #[test]
+    fn a_queue_holds_16_goals() {
+        let (host, _) = setup();
+        let last = goals(
+            &host,
+            "for i = 1, 15 do go(i) end return go(16) * 100 + go(17)",
+        );
+        assert_eq!(num(Some(&last)), Some(1599.0));
+    }
+
+    /// `Force` empties the queue with nobody told, ids from 1 again
+    /// (0x822CEE48), also from the callback of the one that just ended.
+    #[test]
+    fn a_forced_goal_takes_the_place_of_all_of_them() {
+        let (host, world) = setup();
+        world.borrow_mut().take_commands();
+        let id = goals(
+            &host,
+            "go(1) go(2) return go(3, { Force = true, Callback = function()
+                heard = heard .. 'x' go(5, { Force = true }) end }) * 10 + go(4)",
+        );
+        assert_eq!(num(Some(&id)), Some(12.0));
+        assert_eq!(sent(&world), [1.0, -1.0, 3.0]);
+        assert!(goal_ended(&world, 50, true).is_empty());
+        assert_eq!(sent(&world), [4.0, -1.0, 5.0]);
+        let heard: String = host.lua().globals().get("heard").unwrap();
+        assert_eq!(heard, "x");
+    }
+
+    /// `MrxTransit` waits its helicopter on an `Idle` and takes that back
+    /// by its handle before the landing (0x822CF020).
+    #[test]
+    fn a_goal_is_taken_back_by_its_handle() {
+        let (host, world) = setup();
+        world.borrow_mut().take_commands();
+        let found = goals(
+            &host,
+            "local idle = Ai.Goal{ AIGuid = 50, Goal = 'Idle' }
+             go(1) local second = go(2)
+             assert(Ai.RemoveGoal{ AIGuid = 50, Handle = second })
+             assert(not Ai.RemoveGoal{ AIGuid = 50, Handle = second })
+             return Ai.RemoveGoal{ AIGuid = 50, Handle = idle }",
+        );
+        assert_eq!(found, Value::Boolean(true));
+        assert_eq!(sent(&world), [-1.0, 1.0]);
+        assert!(goal_ended(&world, 50, true).is_empty());
+        assert!(sent(&world).is_empty());
+        let heard: String = host.lua().globals().get("heard").unwrap();
+        assert_eq!(heard, "1:1 ");
+    }
+
+    /// 0x822D0258: anchored to its spot, it is sent nowhere.
+    #[test]
+    fn one_anchored_to_its_spot_takes_no_goal_to_move() {
+        let (host, world) = setup();
+        world.borrow_mut().take_commands();
+        let refused = goals(
+            &host,
+            "Ai.Anchor{ AIGuid = 50, AnchorRadius = 0 } return go(1)",
+        );
+        assert_eq!(num(Some(&refused)), Some(0.0));
+        assert!(sent(&world).is_empty());
+        assert!(answer_asset_loads(&world).is_empty());
+        let heard: String = host.lua().globals().get("heard").unwrap();
+        assert_eq!(heard, "1:0 ");
+        let taken = goals(
+            &host,
+            "Ai.Anchor{ AIGuid = 50, AnchorRadius = 30 } return go(2)",
+        );
+        assert_eq!(num(Some(&taken)), Some(1.0));
+        assert_eq!(sent(&world), [2.0]);
+    }
+
+    /// 0x822AF0E0: a helicopter's `Idle` is done once those aboard are
+    /// out, and what its driver was given meanwhile starts.
+    #[test]
+    fn an_idle_is_done_once_a_deployment_is_over() {
+        let (host, world) = setup();
+        {
+            let mut w = world.borrow_mut();
+            let mut pilot = Object::new("pilot", [0.0; 3]);
+            *pilot.vehicle = Some(50);
+            w.insert(51, pilot);
+            w.take_commands();
+        }
+        goals(
+            &host,
+            "Ai.Goal{ AIGuid = 51, Goal = 'Idle' }
+             go(7, { AIGuid = 51 })
+             Ai.Deploy{ Vehicle = 50, Role = 'Passenger' }",
+        );
+        assert_eq!(sent(&world), [7.0]);
+    }
+
+    /// OilCon001's squads are told to keep within a boundary: an order
+    /// for each member, each with the callback.
+    #[test]
+    fn a_squads_command_goes_to_each_member() {
+        let (host, world) = setup();
+        {
+            let mut w = world.borrow_mut();
+            for g in [50, 60, 70] {
+                w.insert(g, Object::new("vz", [0.0; 3]));
+            }
+            w.squad_units = HashMap::from([(50, 70), (60, 70)]);
+            w.take_commands();
+        }
+        host.lua()
+            .load(
+                r#"failed = 0
+                Ai.Squad{ SquadGuid = 70, Action = 'AddCommand', Goal = 'MoveWithinBoundary',
+                    Target = 70, Callback = function(_, ok)
+                        if ok == 0 then failed = failed + 1 end end }"#,
+            )
+            .exec()
+            .unwrap();
+        let order = crate::ai_order::Order::MoveWithinBoundary;
+        let given = world.borrow_mut().take_commands();
+        assert_eq!(
+            given,
+            [
+                Command::Order { guid: 50, order },
+                Command::Order { guid: 60, order }
+            ]
+        );
+        assert!(goal_ended(&world, 50, false).is_empty());
+        assert!(goal_ended(&world, 60, false).is_empty());
+        assert_eq!(host.lua().globals().get::<i64>("failed").unwrap(), 2);
     }
 
     #[test]
@@ -11373,8 +11661,8 @@ mod tests {
                 local soldier = Pg.Spawn("Veyron", 5, 2, 3, 0.5, false, true)
                 Ai.Goal({ AIGuid = soldier, Goal = "MoveTo", Location = { 4, 5, 6 } })
                 Ai.Goal({ AIGuid = pilot, Goal = "Idle", Priority = "hiPri", MaintainRotorSpeed = true })
-                Ai.Goal({ AIGuid = pilot, Goal = "Idle", MaintainRotorSpeed = true })
-                Ai.Goal({ AIGuid = pilot, Goal = "MoveTo", Location = { 4, 5, 6 } })
+                Ai.Goal({ AIGuid = pilot, Goal = "Idle", Force = true, MaintainRotorSpeed = true })
+                Ai.Goal({ AIGuid = pilot, Goal = "MoveTo", Force = true, Location = { 4, 5, 6 } })
                 Ai.Goal({ AIGuid = soldier, Goal = "MoveTo", Location = { 4, 5, 7 } })
                 spawned = pilot
                 "#,
@@ -11617,13 +11905,15 @@ mod tests {
         let lua = host.lua();
         let ask = |code: &str| -> Value { lua.load(code).eval().unwrap() };
         let handle = |v: Value| v.as_number().or(v.as_integer().map(|i| i as f64));
-        // Ai.Goal: a handle per goal; nil for no AI.
+        // Ai.Goal: a handle per goal, from 1 again once `Force` has cleared
+        // them; nil for no AI.
         let a = handle(ask("return Ai.Goal{ AIGuid = 50, Goal = 'MoveTo' }")).unwrap();
-        let b = handle(ask(
+        let b = handle(ask("return Ai.Goal{ AIGuid = 50, Goal = 'MoveTo' }")).unwrap();
+        let c = handle(ask(
             "return Ai.Goal{ AIGuid = 50, Goal = 'MoveTo', Force = true }",
         ))
         .unwrap();
-        assert!(b > a && a >= 1.0);
+        assert_eq!((a, b, c), (1.0, 2.0, 1.0));
         assert!(ask("return Ai.Goal{ AIGuid = 999, Goal = 'MoveTo' }").is_nil());
         // Sys.GuidToString: "0x%08X".
         let s: String = lua
@@ -11685,6 +11975,42 @@ mod tests {
             point("return Pg.FindPointFromCamera(20, 0, -1, nil, 90)"),
             ahead(20.0, 0.0, std::f32::consts::FRAC_PI_2)
         ));
+    }
+
+    #[test]
+    fn points_from_the_camera_follow_where_it_looks_not_how_she_stands() {
+        let (host, world) = setup();
+        let her = {
+            let mut w = world.borrow_mut();
+            w.objects.get_mut(&1).unwrap().yaw = 0.0;
+            // Behind her shoulder, looking along -x and down.
+            let her = *w.objects[&1].position;
+            w.camera = Some(Camera {
+                eye: [her[0] + 4.0, her[1] + 2.0, her[2] + 1.0],
+                forward: [-0.8, -0.6, 0.0],
+                fov_y: 1.0,
+                aspect: 16.0 / 9.0,
+                range: VISIBLE_RANGE,
+            });
+            her
+        };
+        // The laser guided bomb's jet (`MrxLaserGuidedBomb`): from 300 m
+        // behind the view, so it flies in over her.
+        let (x, y, z): (f32, f32, f32) = host
+            .lua()
+            .load("return Pg.FindPointFromCamera(-300, 100, -1, Player.GetLocalPlayer())")
+            .eval()
+            .unwrap();
+        let want = [her[0] + 304.0, her[1] + 100.0, her[2] + 1.0];
+        for (got, want) in [x, y, z].into_iter().zip(want) {
+            assert!((got - want).abs() < 1e-2, "{x} {y} {z}");
+        }
+        let yaw: f32 = host
+            .lua()
+            .load("return Camera.GetYaw(Player.GetCamera())")
+            .eval()
+            .unwrap();
+        assert!((yaw + 90.0).abs() < 1e-3, "{yaw}");
     }
 
     #[test]
