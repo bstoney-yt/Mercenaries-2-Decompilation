@@ -947,8 +947,8 @@ fn a_stamp_writes_white_digits_on_black() {
 
 mod pr_check {
     use crate::check::{
-        COMMENT_MARKER, Outcome, Seen, Verdict, judge, local_minute, parse_specs, parse_window,
-        redact, report, split_args, touches_quiet,
+        COMMENT_MARKER, Outcome, Seen, Verdict, comment_is_for, contract_note, judge, local_minute,
+        parse_specs, parse_window, redact, report, report_full, split_args, touches_quiet,
     };
 
     const BODY: &str = "Some prose.\r\n\r\n```\r\nnot a check\r\n```\r\n\r\n\
@@ -986,7 +986,8 @@ stop: pass\n\
         assert_eq!(s[0].pass, ["credits-check: PASS"]);
         assert_eq!(s[0].fail, ["credits-check: FAIL"]);
         assert_eq!(s[0].minutes, 25.0);
-        assert!(s[0].exit_zero && !s[0].stop_on_pass);
+        // A run stops at its last pass line unless the block says `stop: exit`.
+        assert!(s[0].exit_zero && s[0].stop_on_pass && !s[0].headless);
         assert_eq!(s[1].name, "check-2");
         assert_eq!(s[1].pass, ["one", "two"]);
         assert!(!s[1].exit_zero && s[1].stop_on_pass);
@@ -1007,6 +1008,28 @@ stop: pass\n\
         assert!(bad("args: --alpha\npass: x\nname: a b").contains("name"));
         let two = "```game-check\nname: a\nargs: x\npass: y\n```\n```game-check\nname: a\nargs: x\npass: y\n```";
         assert!(parse_specs(two).unwrap_err().contains("two checks"));
+        assert!(bad("args: --alpha\npass: x\ngpu: maybe").contains("gpu is"));
+        // The runner picks the GPU.
+        assert!(bad("args: --alpha --gpu 1\npass: x").contains("--gpu"));
+        assert!(bad("args: --alpha --GPU=A2000\npass: x").contains("--gpu"));
+    }
+
+    #[test]
+    fn a_block_says_when_it_needs_no_gpu_and_when_to_wait_for_the_exit() {
+        let one = |b: &str| parse_specs(&format!("```game-check\n{b}\n```")).unwrap()[0].clone();
+        let s = one("args: --prop-bodies-check\npass: x\ngpu: none\nstop: exit");
+        assert!(s.headless && !s.stop_on_pass);
+        assert!(!one("args: --roof-check\npass: x\ngpu: yes").headless);
+        // A whole contract by autoplay is the nightly's kind of check.
+        assert!(one("args: --mission --autoplay --contracts 1\npass: x").is_contract());
+        assert!(!one("args: --prop-bodies-check --spawn 1,2\npass: x").is_contract());
+        let specs = parse_specs(
+            "```game-check\nname: a\nargs: --autoplay\npass: x\n```\n```game-check\nname: b\nargs: --roof-check\npass: x\n```",
+        )
+        .unwrap();
+        let note = contract_note(&specs).unwrap();
+        assert!(note.contains("`a`") && !note.contains("`b`"), "{note}");
+        assert_eq!(contract_note(&specs[1..]), None);
     }
 
     #[test]
@@ -1041,6 +1064,14 @@ stop: pass\n\
         let mut s = seen([true, true], None);
         s.stopped_on_pass = true;
         assert_eq!(judge(&spec, &s).0, Verdict::Pass);
+        // Stopped at a fail line: the line is the reason, not the kill.
+        let mut s = seen([true, false], None);
+        s.stopped_on_fail = true;
+        s.fail_lines.push("x-check: FAIL".into());
+        assert_eq!(
+            judge(&spec, &s).1,
+            ["fail line: `x-check: FAIL`", "never saw `B`"]
+        );
     }
 
     #[test]
@@ -1099,6 +1130,7 @@ stop: pass\n\
             },
             lines: vec!["credits-check: PASS after 431 s".into()],
             minutes: 7.25,
+            headless: name == "h",
         };
         let r = report("0123456789ab", &[o("a", Verdict::Pass)], None, "<logs>");
         assert!(r.starts_with(COMMENT_MARKER));
@@ -1114,6 +1146,168 @@ stop: pass\n\
         assert!(r.contains("❌ FAIL") && r.contains("- **b**: FAIL (7.2 min): never saw `B`"));
         let r = report("0123", &[], Some("not run: busy"), "x");
         assert!(r.contains("NOT RUN") && r.contains("not run: busy"));
+        // A check without a GPU passed and the one that draws was not run:
+        // not a pass.
+        let r = report_full(
+            "0123456789",
+            &[o("h", Verdict::Pass)],
+            &["draws".to_string()],
+            &["not run: after 240 min, GPU 0: lock held (nightly)".to_string()],
+            "x",
+        );
+        assert!(r.contains("⚪ NOT RUN at `01234567`"), "{r}");
+        assert!(
+            r.contains("- **h**: PASS (7.2 min, no GPU)") && r.contains("- **draws**: not run")
+        );
+        // A failure wins over a check not run.
+        let r = report_full(
+            "0123",
+            &[o("b", Verdict::Fail)],
+            &["c".to_string()],
+            &[],
+            "x",
+        );
+        assert!(r.contains("❌ FAIL"));
+        // A comment is for the head its title names.
+        assert!(comment_is_for(&r, "0123"));
+        assert!(!comment_is_for(&r, "9999"));
+        assert!(!comment_is_for("at `0123`", "0123"));
+    }
+}
+
+// ---- several PRs from one build ---------------------------------------------------
+
+mod pr_batch {
+    use crate::batch::*;
+    use crate::check::{Outcome, Verdict};
+    use std::path::Path;
+
+    const REPO: &str = "o/r";
+
+    fn pr(number: u64, block: &str) -> Pr {
+        Pr {
+            number,
+            head: format!("{number:040x}"),
+            from: REPO.into(),
+            labels: vec!["game-check".into()],
+            body: format!("Text.\n```game-check\n{block}\n```\n"),
+        }
+    }
+
+    fn limits() -> Limits {
+        Limits {
+            label: "game-check".into(),
+            max_others: 4,
+            gpu_minutes: 60.0,
+        }
+    }
+
+    #[test]
+    fn githubs_pull_list_parses() {
+        let json = r#"[{"number":12,"body":null,"head":{"sha":"abc","repo":{"full_name":"o/r"}},
+            "labels":[{"name":"game-check"},{"name":"x"}]},
+            {"number":13,"body":"b","head":{"sha":"def","repo":null},"labels":[]},
+            {"title":"no number"}]"#;
+        let p = parse_prs(json);
+        assert_eq!(p.len(), 2);
+        assert_eq!(
+            (p[0].number, p[0].head.as_str(), p[0].from.as_str()),
+            (12, "abc", "o/r")
+        );
+        assert_eq!(p[0].labels, ["game-check", "x"]);
+        assert_eq!((p[1].body.as_str(), p[1].from.as_str()), ("b", ""));
+        assert!(parse_prs("not json").is_empty());
+    }
+
+    #[test]
+    fn only_labelled_prs_of_this_repository_with_short_checks_are_gathered() {
+        let ok = pr(5, "args: --roof-check\npass: x\nminutes: 10");
+        assert_eq!(gatherable(&ok, REPO, &limits()).unwrap().len(), 1);
+        let mut fork = ok.clone();
+        fork.from = "someone/r".into();
+        assert!(
+            gatherable(&fork, REPO, &limits())
+                .unwrap_err()
+                .contains("another repository")
+        );
+        let mut bare = ok.clone();
+        bare.labels.clear();
+        assert!(
+            gatherable(&bare, REPO, &limits())
+                .unwrap_err()
+                .contains("label")
+        );
+        let mut none = ok.clone();
+        none.body = "no block".into();
+        assert!(
+            gatherable(&none, REPO, &limits())
+                .unwrap_err()
+                .contains("no check block")
+        );
+        let bad = pr(6, "args: --roof-check");
+        assert!(
+            gatherable(&bad, REPO, &limits())
+                .unwrap_err()
+                .contains("pass")
+        );
+        let long = pr(7, "args: --mission --autoplay --contracts 1\npass: x");
+        assert!(
+            gatherable(&long, REPO, &limits())
+                .unwrap_err()
+                .contains("whole contract")
+        );
+    }
+
+    #[test]
+    fn the_longest_waiting_prs_are_tried_first_and_never_the_leader() {
+        let open = vec![
+            pr(9, "args: a\npass: x"),
+            pr(3, "args: a\npass: x\ngpu: none"),
+            pr(7, "args: --autoplay\npass: x"),
+            pr(4, "args: a\npass: x"),
+        ];
+        let c = candidates(4, &open, REPO, &limits());
+        let order: Vec<u64> = c.iter().map(|(p, _)| p.number).collect();
+        assert_eq!(order, [3, 9]);
+        // Only checks that draw hold the GPU.
+        assert_eq!(gpu_minutes(&c[0].1), 0.0);
+        assert_eq!(gpu_minutes(&c[1].1), 30.0);
+    }
+
+    #[test]
+    fn a_member_passes_only_when_every_check_ran_and_passed() {
+        let o = |v| {
+            Some(Outcome {
+                name: "a".into(),
+                verdict: v,
+                reasons: Vec::new(),
+                lines: Vec::new(),
+                minutes: 1.0,
+                headless: false,
+            })
+        };
+        assert_eq!(sum(&[o(Verdict::Pass), o(Verdict::Pass)]), Sum::Pass);
+        assert_eq!(sum(&[o(Verdict::Pass), None]), Sum::NotRun);
+        assert_eq!(sum(&[o(Verdict::Fail), None]), Sum::Fail);
+        assert_eq!(sum(&[]), Sum::NotRun);
+    }
+
+    #[test]
+    fn a_shared_builds_report_names_the_other_prs() {
+        assert_eq!(shared_note(5, &[5]), None);
+        assert_eq!(
+            shared_note(5, &[4, 5, 6]).unwrap(),
+            "Checked from one build of this PR's head merged with #4, #6."
+        );
+        let d = Path::new("b");
+        assert_eq!(
+            claim_path(d, 12, "0123456789abcdef"),
+            d.join("claim-12-01234567.lock")
+        );
+        assert_eq!(
+            done_path(d, 12, "0123456789abcdef"),
+            d.join("done-12-0123456789abcdef.md")
+        );
     }
 }
 
@@ -1302,4 +1496,106 @@ fn deliveries_let_go_out_of_the_360s_rule_are_hard_failures() {
         &format!("{}\nautoplay: contract 1", careless(12.0, 9.0)),
     );
     assert_eq!(analyse(&log, &clean(), &th()).failures, vec![]);
+}
+
+// ---- the public results summary ----------------------------------------
+
+fn slot_night(run_id: &str, results: Vec<RunResult>) -> Night {
+    let mut n = night(results);
+    n.run_id = run_id.into();
+    n
+}
+
+#[test]
+fn a_nights_runners_are_summed_once_per_contract() {
+    use crate::summary::entries;
+    let a = slot_night(
+        "20261215-0602Z-gpu0",
+        vec![
+            result("PmcCon004", Outcome::Pass, &[]),
+            result("PirCon001", Outcome::Fail, &[Kind::Stuck]),
+            RunResult::skipped("GurCon001", "window"),
+        ],
+    );
+    let b = slot_night(
+        "20261215-0602Z-gpu1s",
+        vec![
+            result("GurCon001", Outcome::Fail, &[Kind::Timeout]),
+            result("ChiCon001", Outcome::Aborted, &[]),
+            RunResult::skipped("OilCon002", "window"),
+        ],
+    );
+    let other = slot_night(
+        "20261214-0607Z-gpu0",
+        vec![result("PirCon001", Outcome::Pass, &[])],
+    );
+    let es = entries(&[a, b, other]);
+    assert_eq!(es.len(), 2);
+    assert_eq!(es[0].date, "2026-12-14");
+    let e = &es[1];
+    assert_eq!(e.night, "20261215-0602Z");
+    assert_eq!(e.date, "2026-12-15");
+    assert_eq!((e.passed, e.failed, e.aborted, e.played), (1, 2, 1, 4));
+    assert_eq!(e.listed, 5);
+    assert_eq!(e.pass, vec!["PmcCon004".to_string()]);
+    assert_eq!(e.fail["GurCon001"], vec!["timeout".to_string()]);
+    assert_eq!(e.fail["PirCon001"], vec!["stuck".to_string()]);
+}
+
+#[test]
+fn the_summary_keeps_first_completions_and_round_trips() {
+    use crate::summary::{FULL_NIGHTS, History, body, entries, parse};
+    let mut h = History::default();
+    for d in 1..=(FULL_NIGHTS as u32 + 5) {
+        let id = if d == 2 { "PirCon001" } else { "VzaCon001" };
+        let n = slot_night(
+            &format!("202611{:02}-0600Z", d.min(30)),
+            vec![result(id, Outcome::Pass, &[])],
+        );
+        h.add(entries(&[n]));
+    }
+    // Night 30 was added six times: replaced, not repeated.
+    assert_eq!(h.nights.len(), 30);
+    assert_eq!(h.first_pass["PirCon001"], "2026-11-02");
+    assert_eq!(h.first_pass["VzaCon001"], "2026-11-01");
+    let b = body(&h);
+    assert!(b.contains("not playtests"), "{b}");
+    let back = parse(&b).expect("data block");
+    assert_eq!(back, h);
+    // A trimmed night's lists are gone but its first completion stays.
+    let mut more = back.clone();
+    for d in 1..=FULL_NIGHTS as u32 {
+        let n = slot_night(
+            &format!("202612{d:02}-0600Z"),
+            vec![result("VzaCon001", Outcome::Pass, &[])],
+        );
+        more.add(entries(&[n]));
+    }
+    assert!(more.nights[0].pass.is_empty());
+    assert_eq!(more.first_pass["PirCon001"], "2026-11-02");
+}
+
+#[test]
+fn the_summary_body_fits_an_issue() {
+    use crate::summary::{BODY_LIMIT, History, body, entries, parse};
+    let mut h = History::default();
+    for d in 1..=60u32 {
+        let rs = (0..52)
+            .map(|i| {
+                result(
+                    &format!("PirCon{i:03}"),
+                    Outcome::Fail,
+                    &[Kind::Stuck, Kind::FpsCliff, Kind::Timeout],
+                )
+            })
+            .collect();
+        let n = slot_night(
+            &format!("2026{:02}{:02}-0600Z", 10 + d / 28, 1 + d % 28),
+            rs,
+        );
+        h.add(entries(&[n]));
+    }
+    let b = body(&h);
+    assert!(b.len() <= BODY_LIMIT, "{} bytes", b.len());
+    assert_eq!(parse(&b).expect("data").nights.len(), 60);
 }

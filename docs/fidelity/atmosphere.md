@@ -211,6 +211,12 @@ From the scripts (all call sites):
 | `mrxactionhijack` (`ChangeAtmosphere`) | mission library | Start of a hijack by the local player: only when `IsInterpolating()` is false; saves three values with `GetValue`, sets contrast limit 0.125 and multiplier 1.5, `End(0.45)`. At the end, puts the three back with `End(1.5)`. If a change is running it retries every 1 s |
 | `mrxbootstrap` (`SetDefaultAtmosphere`) | mission library | Only when the level is not `vz`, so never in the shipped game. Its `SetTime`, `SetLightIntensity` and scatter setters sit inside a block and do nothing there; `End(8)` then eases to an unchanged copy |
 
+An object's script runs as the object spawns, however it was made, so the
+port sets the light for a blast (by its template's id), for what its links
+bring into being, and for what a model's state starts (`Game::run_particles`).
+Until 2026-12-15 only the last did: the nuke's light (intensity 6, 0.15 s
+after the blast, restored over 5.5 s) and the strikes' never came.
+
 Eighteen `Graphics.Atmosphere` natives are called nowhere; see [lua-natives.md](lua-natives.md).
 
 ## Port checklist

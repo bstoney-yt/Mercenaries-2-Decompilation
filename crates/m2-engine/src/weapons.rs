@@ -936,28 +936,50 @@ pub fn gun_shots(left: &mut f32, gap: f32, rounds: u32, first: bool, auto: bool)
 /// hit to this far after it). From the 360 code.
 pub const INTO_VEHICLE_REACH: f32 = 2.0;
 
-/// A seated rider's body as a round into the vehicle meets it: the
-/// capsule their `HumanPhys` phantom takes while seated, in the phantom's
-/// own frame (end `A`, end `B`, radius). From a Xenia runtime read (the
-/// riders research, round 4: the on-foot capsule, radius 0.4 from
-/// (0, 1.4, 0) to (0, 0.4, 0), is swapped for this one from the moment she
-/// gets in); 0x8216E330 casts the round's segment against this shape
-/// (body+0x34, +0x10). Not read: exactly when the swap happens, and the
-/// phantom's turn (taken as the vehicle's).
-pub const SEATED_CAPSULE: (m2_math::glam::Vec3, m2_math::glam::Vec3, f32) = (
-    m2_math::glam::Vec3::new(0.0159, 1.5453, -0.2428),
-    m2_math::glam::Vec3::new(0.0159, 1.0744, -0.2428),
-    0.4,
-);
+/// A seated rider's body, as rounds, sight lines and looks meet it: the
+/// capsule their `HumanPhys` phantom takes while seated, in their own frame
+/// (its upper end `a`, its lower end `b`, [`SeatedBody::RADIUS`]).
+///
+/// From the 360 code (0x821796D8): it is made from the rider's own pose
+/// then, between two of its nodes, [`crate::death::UPPER_NODE`] and
+/// [`crate::death::PELVIS_NODE`]: over the middle of the two, from 0.2 m
+/// (0x820B8054) over the upper one down to 0.5 m (0x820D9EDC) under the
+/// pelvis, ends and all. So a gunner standing in his hatch is hit where he
+/// stands, however low his seat is in the hull. A Xenia runtime read of one
+/// agrees ([`SeatedBody::READ`]). It is asked for once, from the rider's
+/// record (+0x50, 0x8242BD40). Inferred: the pose now stands for the pose
+/// when it was asked for.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SeatedBody {
+    pub a: m2_math::glam::Vec3,
+    pub b: m2_math::glam::Vec3,
+}
 
-/// [`SEATED_CAPSULE`] in the world for a phantom at `frame` (its origin
-/// and turn): one end, the segment to the other, the radius.
-pub fn seated_capsule(
-    frame: m2_math::glam::Mat4,
-) -> (m2_math::glam::Vec3, m2_math::glam::Vec3, f32) {
-    let (a, b, r) = SEATED_CAPSULE;
-    let a = frame.transform_point3(a);
-    (a, frame.transform_point3(b) - a, r)
+impl SeatedBody {
+    /// The phantom's radius (+0x2AC), metres.
+    pub const RADIUS: f32 = 0.4;
+    /// The one a Xenia runtime read found (the riders research, round 4),
+    /// for a rider whose pose isn't at hand.
+    pub const READ: Self = Self {
+        a: m2_math::glam::Vec3::new(0.0159, 1.5453, -0.2428),
+        b: m2_math::glam::Vec3::new(0.0159, 1.0744, -0.2428),
+    };
+
+    /// From where the pose has its upper node and its pelvis.
+    pub fn of(upper: m2_math::glam::Vec3, pelvis: m2_math::glam::Vec3) -> Self {
+        let mid = (upper + pelvis) * 0.5;
+        Self {
+            a: mid.with_y(upper.y + 0.2 - Self::RADIUS),
+            b: mid.with_y(pelvis.y - 0.5 + Self::RADIUS),
+        }
+    }
+
+    /// In the world, for a rider at `frame`: one end, the segment to the
+    /// other, the radius.
+    pub fn at(self, frame: m2_math::glam::Mat4) -> (m2_math::glam::Vec3, m2_math::glam::Vec3, f32) {
+        let a = frame.transform_point3(self.a);
+        (a, frame.transform_point3(self.b) - a, Self::RADIUS)
+    }
 }
 
 /// Whether a round of `DamageKey` `round` striking a vehicle whose
@@ -1958,6 +1980,27 @@ mod tests {
 
     // A vehicle's homing signatures are its own template's, else the
     // lowest template's of its model; only kinds 1 and 2 lock.
+    // GurCon002: about 230 rounds at an M551's hatch gunner from 37 m all
+    // met the hull, his body being put 1.07 to 1.55 m over a seat 0.0 m up
+    // in a hull 2.2 m high. His clip has his upper node 2.78 m and his
+    // pelvis 2.24 m over it (from samples).
+    #[test]
+    fn a_hatch_gunners_body_is_where_he_stands() {
+        use m2_math::glam::{Mat4, Vec3};
+        // The read one is the one its pose gives.
+        let read = SeatedBody::of(
+            Vec3::new(0.0159, 1.7453, -0.2428),
+            Vec3::new(0.0159, 1.1744, -0.2428),
+        );
+        assert!((read.a - SeatedBody::READ.a).length() < 1e-4, "{read:?}");
+        assert!((read.b - SeatedBody::READ.b).length() < 1e-4, "{read:?}");
+        let gunner = SeatedBody::of(Vec3::new(-0.08, 2.78, 0.181), Vec3::new(0.0, 2.239, 0.0));
+        let (a, seg, r) = gunner.at(Mat4::IDENTITY);
+        let hull = 2.2;
+        assert!(a.y > hull && a.y + r > hull + 0.7, "{a}");
+        assert!((seg.y - (2.139 - 2.58)).abs() < 1e-3, "{seg}");
+    }
+
     #[test]
     fn homing_signatures_by_name_then_model() {
         let t = |template, name: &str, model, signature| HomingTarget {

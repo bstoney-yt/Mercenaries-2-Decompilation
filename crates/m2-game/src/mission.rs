@@ -61,8 +61,15 @@ const BASE_LAYER: &str = "vz_base";
 /// system's one rescue, her inventory), which goes on once she is awake.
 const HERO_ACTIVATE: &str = "Hero.OnActivate(Player.GetCharacter(1))";
 /// The pending save's script data (`__m2_saved`, Lua text from
-/// [`crate::savedata::generate`]) read back into a table.
-const LOAD_SAVED: &str = "assert(loadstring('return ' .. __m2_saved, '=m2-saved'))()";
+/// [`crate::savedata::generate`]) read back into a table, the cheat
+/// codes' mark put back ([`crate::console_cheats`]); a game already
+/// marked stays so, whatever an earlier save (a retry's) says.
+const LOAD_SAVED: &str = "(function() \
+    local t = assert(loadstring('return ' .. __m2_saved, '=m2-saved'))() \
+    if type(t) == 'table' and not rawget(_G, '__m2_cheats') then \
+        rawset(_G, '__m2_cheats', t.tM2Cheats) \
+    end \
+    return t end)()";
 
 /// The scripts' free support items (`MrxSupportData.AddFreebie`, as the
 /// first contract gives its Satellite Guided Bomb) reach the game too:
@@ -784,6 +791,24 @@ fn place_points(points: &[[f32; 3]], placed: &Placement) -> Vec<[f32; 3]> {
         .collect()
 }
 
+/// Whether the `WaitForStreaming` game state is over, `updates` updates
+/// and `seconds` after it was entered, with things near the player still
+/// loading or not (`busy`). From the 360 code: its update (0x8220F0D0)
+/// asks for the game back once it has counted more than 10 updates and
+/// none of the streamer's reads are waiting or under way, or past 30 s
+/// (`*0x82B7CBA4`) whatever.
+fn streamed_in(updates: u32, busy: bool, seconds: f64) -> bool {
+    (updates > 10 && !busy) || seconds > 30.0
+}
+
+/// Whether the `WaitForTether` game state (0x9B7AD367) is over, `seconds`
+/// after it was entered. From the 360 code: its update (0x8220FA90) asks
+/// for the game back past 30 s (`*0x82B7CBA4`), or at once when a network
+/// flag is up, which a game of one's own never has.
+fn tethered(seconds: f64) -> bool {
+    seconds > 30.0
+}
+
 /// The turn about the vertical axis of an (x, y, z, w) rotation.
 fn yaw([x, y, z, w]: [f32; 4]) -> f32 {
     (2.0 * (w * y + x * z)).atan2(1.0 - 2.0 * (x * x + y * y))
@@ -817,8 +842,13 @@ pub struct Mission {
     started: usize,
     /// Game time, seconds.
     now: f64,
-    /// When the current `WaitFor...` game state was asked for.
-    waiting_since: Option<f64>,
+    /// When the current `WaitFor...` game state was asked for, and the
+    /// game's streaming updates by then.
+    waiting_since: Option<(f64, u32)>,
+    /// The game's streaming updates so far and whether anything near the
+    /// player still loads ([`Self::set_streaming`]); `None` without a
+    /// world to stream, where each tick is an update with nothing loading.
+    streaming: Option<(u32, bool)>,
     log: Vec<String>,
     outbox: Vec<Command>,
     /// The game flies deliveries ([`fly_deliveries`](Self::fly_deliveries)).
@@ -1032,6 +1062,7 @@ impl Mission {
             started,
             now: 0.0,
             waiting_since: None,
+            streaming: None,
             log,
             outbox: Vec::new(),
             flown: false,
@@ -1160,6 +1191,16 @@ impl Mission {
             .exec();
         self.settle(name);
         Ok(result?)
+    }
+
+    /// Does console cheat `cheat` (turns it `on` or off, if it stays):
+    /// [`crate::console_cheats::effect`].
+    pub fn console_cheat(
+        &mut self,
+        cheat: crate::console_cheats::Cheat,
+        on: bool,
+    ) -> Result<(), MissionError> {
+        self.run(&crate::console_cheats::effect(cheat, on), "console cheat")
     }
 
     /// Keeps the scripts' save data now as the retry save
@@ -1441,13 +1482,15 @@ impl Mission {
         let mut lap = crate::tick_phases::Lap::start();
         self.now += dt;
         let now = self.now;
+        let game_dt = if self.world_stopped() { 0.0 } else { dt };
         self.join_player();
         {
             let mut w = self.world.borrow_mut();
             w.honk_heard = (w.honk_heard - dt as f32).max(0.0);
-            w.pursuit.clock.step(dt as f32);
-            // No time scale yet: game and real time run together.
-            w.clocks.step(dt as f32, dt as f32);
+            w.pursuit.clock.step(game_dt as f32);
+            // No time scale yet: game and real time run together, but for
+            // the streaming wait, when game time stands.
+            w.clocks.step(game_dt as f32, dt as f32);
             // The score moves by itself: by its states' lengths, and by
             // the action level from those the game says are hostile and
             // aware of her ([`Self::set_hostile_aware`]).
@@ -1470,13 +1513,27 @@ impl Mission {
         for guid in killed {
             self.object_hook(guid, ON_DEATH, death_args(guid));
         }
-        // Streaming is instant here: a waiting state ends a second after
-        // it was asked for, and the scripts hear that it did.
+        // The waits the scripts ask for, `WaitForStreaming` and
+        // `WaitForTether`, end as the 360's do ([`streamed_in`],
+        // [`tethered`]), and the scripts hear that they did. Their
+        // `STATE_WAITFORGAME` asks for no game state: `MrxState` completes
+        // it itself at once.
         {
             let mut w = self.world.borrow_mut();
-            if w.game_state.starts_with("WaitFor") {
-                let since = *self.waiting_since.get_or_insert(now);
-                if now - since >= 1.0 {
+            let streaming = w.game_state.eq_ignore_ascii_case("WaitForStreaming");
+            if streaming || w.game_state.eq_ignore_ascii_case("WaitForTether") {
+                let first = self.streaming.map_or(0, |(u, _)| u);
+                let (since, first) = *self.waiting_since.get_or_insert((now, first));
+                let (updates, busy) = match self.streaming {
+                    Some((u, busy)) => (u.wrapping_sub(first), busy),
+                    None => (((now - since) * 60.0).round() as u32, false),
+                };
+                let done = if streaming {
+                    streamed_in(updates, busy, now - since)
+                } else {
+                    tethered(now - since)
+                };
+                if done {
                     self.log
                         .push(format!("t={now:.1} game state {} done", w.game_state));
                     w.game_state = "Game".into();
@@ -1523,7 +1580,7 @@ impl Mission {
         for t in self.events.take_trace() {
             self.log.push(format!("  t={:.1} event {t}", self.now));
         }
-        let fired = self.events.update_shared(dt, &self.world);
+        let fired = self.events.update_shared_clocks(game_dt, dt, &self.world);
         lap.mark("lua: events");
         for e in fired {
             self.log.push(format!(
@@ -1977,7 +2034,9 @@ impl Mission {
     /// Character `guid` gets out of whatever they ride (a follower out of
     /// her vehicle).
     pub fn unseat(&mut self, guid: u32) {
-        if let Some(o) = self.world.borrow_mut().objects.get_mut(&guid) {
+        let mut w = self.world.borrow_mut();
+        w.seats.leave(guid);
+        if let Some(o) = w.objects.get_mut(&guid) {
             *o.vehicle = None;
             o.seated_instantly = false;
         }
@@ -3183,6 +3242,26 @@ end
         self.world.borrow_mut().music.aware = counts;
     }
 
+    /// How many times the game has brought its streaming up to date so
+    /// far, and whether anything near the player still loads, for the
+    /// scripts' `WaitForStreaming` ([`streamed_in`]).
+    pub fn set_streaming(&mut self, updates: u32, busy: bool) {
+        self.streaming = Some((updates, busy));
+    }
+
+    /// Whether the world stands still: in the scripts' `WaitForStreaming`.
+    /// From the 360 code: its enter (0x8220EE80) sets the flag the pause
+    /// menu and the PDA set (0x83133EEB) and its exit (0x8220EFD8) clears
+    /// it; while it is set the frame clock (`Frame_UpdateClock` 0x82217EB0)
+    /// gives the game no time and only the real clock runs. `WaitForTether`
+    /// (0x8220F948) does not set it.
+    pub fn world_stopped(&self) -> bool {
+        self.world
+            .borrow()
+            .game_state
+            .eq_ignore_ascii_case("WaitForStreaming")
+    }
+
     pub fn set_grappling(&mut self, on: bool) {
         self.world.borrow_mut().grappling = on;
     }
@@ -3218,6 +3297,8 @@ end
         );
         w.vo_sequences = sequences;
         w.commands.extend(say.into_iter().flatten());
+        drop(w);
+        crate::vo::tell_owed(&self.world, self.host.lua());
     }
 
     /// Everything the scripts asked the game to do since the last call.
@@ -4098,6 +4179,65 @@ mod tests {
         );
     }
 
+    // 0x8220F0D0: more than 10 updates and nothing loading, or 30 s.
+    #[test]
+    fn the_streaming_wait_lasts_until_the_place_is_in() {
+        assert!(!streamed_in(10, false, 0.2));
+        assert!(streamed_in(11, false, 0.2));
+        assert!(!streamed_in(5000, true, 29.0));
+        assert!(streamed_in(5000, true, 30.1));
+        // 0x8220FA90: the tether's wait, 30 s.
+        assert!(!tethered(30.0));
+        assert!(tethered(30.1));
+        // In play: the game's own updates count, not the ticks.
+        let mut m = Mission::new(GameData::default(), "Mattias", [0.0; 3]).unwrap();
+        m.set_streaming(7, true);
+        m.tick(1.0 / 60.0);
+        m.world.borrow_mut().game_state = "WaitForStreaming".into();
+        let waits = |m: &Mission| m.world.borrow().game_state == "WaitForStreaming";
+        for _ in 0..120 {
+            m.tick(1.0 / 60.0);
+        }
+        assert!(waits(&m), "still loading after 2 s");
+        assert!(m.world_stopped());
+        m.set_streaming(17, false);
+        m.tick(1.0 / 60.0);
+        assert!(waits(&m), "10 updates");
+        m.set_streaming(18, false);
+        m.tick(1.0 / 60.0);
+        assert!(!waits(&m));
+        assert!(!m.world_stopped());
+    }
+
+    // 0x83133EEB, set over the wait: game time stands, real time runs.
+    #[test]
+    fn game_time_stands_while_the_place_streams_in() {
+        let mut m = Mission::new(GameData::default(), "Mattias", [0.0; 3]).unwrap();
+        m.lua()
+            .load(
+                "game, real = 0, 0 \
+                 Event.Create(Event.TimerRelative, { 0.5 }, function() game = game + 1 end) \
+                 Event.Create(Event.TimerRelative, { 0.5, true }, function() real = real + 1 end)",
+            )
+            .exec()
+            .unwrap();
+        let fired = |m: &Mission| -> (i32, i32) {
+            let g = m.lua().globals();
+            (g.get("game").unwrap(), g.get("real").unwrap())
+        };
+        m.set_streaming(0, true);
+        m.world.borrow_mut().game_state = "WaitForStreaming".into();
+        for _ in 0..60 {
+            m.tick(1.0 / 60.0);
+        }
+        assert_eq!(fired(&m), (0, 1));
+        m.set_streaming(50, false);
+        for _ in 0..60 {
+            m.tick(1.0 / 60.0);
+        }
+        assert_eq!(fired(&m), (1, 1));
+    }
+
     // The retry load hands the game its resets (0x8230C740) before the
     // scripts' load, so they come first among the commands.
     #[test]
@@ -4634,6 +4774,46 @@ mod tests {
             assert!(log.iter().any(|l| l.ends_with(line)), "{line}: {log:?}");
         }
         assert!(g.raw_get::<bool>("ordered").unwrap());
+    }
+
+    /// A conversation stopped for another (as `MrxVoSequence.Stop` does)
+    /// ignores its lines' ends only while it stops them: told a tick
+    /// later, the old line's callback would move the new one on.
+    #[test]
+    fn a_cut_off_line_is_told_inside_the_call_that_cuts_it_off() {
+        let mut m = Mission::new(GameData::default(), "Jennifer", [0.0; 3]).unwrap();
+        m.run(
+            r#"
+            told = {}
+            local function note(name)
+                return function(state) table.insert(told, name .. " " .. state) end
+            end
+            VO.Cue(0, "A", note("A"), {}, 2)
+            VO.Cancel(0, "A")
+            table.insert(told, "cancelled")
+            VO.Cue(0, "B", note("B"), {}, 2)
+            VO.Cue(0, "C", function(state)
+                note("C")(state)
+                -- The line that cuts this one off is not playing yet.
+                VO.Cue(0, "E", note("E"), {}, 3)
+            end, {}, 2)
+            table.insert(told, "cued")
+            VO.Cue(0, "D", note("D"), {}, 4)
+            table.insert(told, "refused")
+            VO.Cue(0, "F", note("F"), {}, 1)
+            VO.CancelAll()
+            table.insert(told, "all")
+            told = table.concat(told, ", ")
+            "#,
+            "test",
+        )
+        .unwrap();
+        let g = m.host.lua().globals();
+        assert_eq!(
+            g.raw_get::<String>("told").unwrap(),
+            "A cancel, cancelled, B cancel, cued, D failed, refused, C cancel, F cancel, \
+             E cancel, all"
+        );
     }
 
     #[test]

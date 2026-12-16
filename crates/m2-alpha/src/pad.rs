@@ -496,6 +496,9 @@ pub struct Pad {
     /// not as menu keys.
     pub pda: bool,
     pub pda_keys: Vec<(i32, bool)>,
+    /// The d-pad and bumper presses while it is open, for the console
+    /// cheat codes ([`m2_game::console_cheats`]).
+    pub pda_codes: Vec<m2_game::console_cheats::Button>,
     /// The held arrows' and left stick letters' repeat for the PDA's
     /// movies ([`KeyRepeat`]).
     pub repeat: KeyRepeat,
@@ -601,6 +604,7 @@ impl Pad {
             let again = self.repeat.step(&pda, dt);
             self.pda_keys.extend(pda);
             self.pda_keys.extend(again);
+            self.pda_codes.extend(Self::pda_codes(&self.last, s));
             return Vec::new();
         }
         let mut keys = Self::menu_keys(&self.last, s);
@@ -854,6 +858,26 @@ impl Pad {
             }
         }
         out
+    }
+
+    /// The cheat codes' buttons pressed going from reading `before` to
+    /// `now`.
+    fn pda_codes(
+        before: &PadState,
+        now: &PadState,
+    ) -> impl Iterator<Item = m2_game::console_cheats::Button> {
+        use m2_game::console_cheats::Button as B;
+        [
+            (Button::DpadUp, B::Up),
+            (Button::DpadDown, B::Down),
+            (Button::DpadLeft, B::Left),
+            (Button::DpadRight, B::Right),
+            (Button::LeftBumper, B::LeftBumper),
+            (Button::RightBumper, B::RightBumper),
+        ]
+        .into_iter()
+        .filter(|(b, _)| b.held(now) && !b.held(before))
+        .map(|(_, code)| code)
     }
 
     /// The menu keys pressed going from reading `before` to `now`: what
@@ -1499,6 +1523,24 @@ mod tests {
         assert_eq!(pad.pda_keys, [(40, true)]);
         pad.keys(&down, 0.1);
         assert_eq!(pad.pda_keys, [(40, true), (40, false), (40, true)]);
+    }
+
+    /// With the PDA open, each d-pad and bumper press goes to the console
+    /// cheat codes once, held or not; with it shut, none does.
+    #[test]
+    fn with_the_pda_open_the_dpad_and_bumpers_type_codes() {
+        use m2_game::console_cheats::Button as B;
+        let mut pad = Pad::default();
+        pad.keys(&press(xb::DPAD_UP), 0.0);
+        assert!(pad.pda_codes.is_empty());
+        pad.pda = true;
+        for buttons in [xb::LEFT_SHOULDER, xb::RIGHT_SHOULDER, 0, xb::DPAD_LEFT] {
+            for _ in 0..4 {
+                pad.keys(&press(buttons), 0.1);
+                pad.last = press(buttons);
+            }
+        }
+        assert_eq!(pad.pda_codes, [B::LeftBumper, B::RightBumper, B::Left]);
     }
 
     /// With the PDA open, the pad's A and d-pad go to it as keys only,

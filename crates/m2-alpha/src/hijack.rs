@@ -375,6 +375,8 @@ pub struct Rider {
     /// Model to world: the clip's origin on the seat, with the vehicle's
     /// whole turn.
     pub frame: Mat4,
+    /// Their body in that frame ([`seated_body`]).
+    pub body: m2_engine::weapons::SeatedBody,
     /// On a seat idle seat whose clips all bound (their rig's clips then
     /// the seated one, the three aim clips and the two step clips): the
     /// 360's seat idle ([`rider_place`]).
@@ -420,6 +422,20 @@ fn rider_place(
             Mat4::from_translation(seat_at + seat_offset(rig, 0))
         }
     }
+}
+
+/// The body of a rider in the pose `rig` has now
+/// ([`m2_engine::weapons::SeatedBody`]); the read one for a skeleton
+/// without the nodes it goes by.
+fn seated_body(rig: &crate::scene::Rig) -> m2_engine::weapons::SeatedBody {
+    use m2_engine::death::{PELVIS_NODE, UPPER_NODE};
+    let find = |h: u32| rig.skeleton.name_hashes.iter().position(|&n| n == h);
+    let (Some(upper), Some(pelvis)) = (find(UPPER_NODE), find(PELVIS_NODE)) else {
+        return m2_engine::weapons::SeatedBody::READ;
+    };
+    let nodes = rig.posed().0;
+    let at = |i: usize| nodes[i].w_axis.truncate();
+    m2_engine::weapons::SeatedBody::of(at(upper), at(pelvis))
 }
 
 /// How the riders of the vehicles near her came out, for the log: seats
@@ -1421,6 +1437,7 @@ impl Hijacks {
                         rig,
                         outfit,
                         frame: Mat4::IDENTITY,
+                        body: m2_engine::weapons::SeatedBody::READ,
                         seat_idle: Some(Default::default()),
                     });
                     riders.len() - 1
@@ -1452,6 +1469,7 @@ impl Hijacks {
                     aim,
                     dt,
                 );
+            r.body = seated_body(&r.rig);
             tally.drawn += 1;
         }
         // A vehicle gone (or its index reused) takes its riders' looks.
@@ -1497,6 +1515,7 @@ impl Hijacks {
                 vehicle: r.vehicle,
                 seat: r.seat,
                 frame: r.frame,
+                body: r.body,
                 hp,
                 exposed,
             });
@@ -1630,6 +1649,7 @@ impl Hijacks {
                         rig,
                         outfit,
                         frame: Mat4::IDENTITY,
+                        body: m2_engine::weapons::SeatedBody::READ,
                         seat_idle: Some(Default::default()),
                     });
                     riders.len() - 1
@@ -2958,6 +2978,7 @@ fn draw_hijackee(a: &mut Active, game: &mut Game, dt: f32) {
         rig: h.rig.clone(),
         outfit: h.outfit.clone(),
         frame: at * Mat4::from_translation(off),
+        body: m2_engine::weapons::SeatedBody::READ,
         prop: None,
         guid: None,
         seat_idle: None,

@@ -23,7 +23,7 @@
 use std::collections::HashMap;
 
 use m2_assets::vehicle::Rotor;
-use m2_engine::heli_pilot::{HeliPilot, Landing, Sight, Slung};
+use m2_engine::heli_pilot::{HeliPilot, Landing, PickUp, Sight, Slung};
 use m2_engine::tuning::PilotTuning;
 use m2_engine::{
     CollisionShape, DebrisId, GpuModel, LoosePiece, Physics, StaticKey, VehicleId, VehicleSpec,
@@ -258,6 +258,8 @@ pub struct Hanging {
 pub enum Seated {
     Driver,
     Passenger(usize),
+    /// The seat of this name (hashed).
+    Seat(u32),
 }
 
 /// Where a rider of a vehicle placed by `place` (model to world) gets
@@ -274,12 +276,13 @@ pub fn exit_point(spec: Option<&VehicleSpec>, place: Mat4, seated: Seated) -> Ve
         let seat = match seated {
             Seated::Driver => seats.driver()?,
             Seated::Passenger(k) => seats.passenger_seat(k)?,
+            Seated::Seat(name) => seats.seat(name)?,
         };
         s.entrance_at(seats.exit_of(seat)?.name)
     });
     let local = hardpoint.unwrap_or_else(|| {
         let k = match seated {
-            Seated::Driver => 0,
+            Seated::Driver | Seated::Seat(_) => 0,
             Seated::Passenger(k) => k,
         };
         let side = if k % 2 == 0 { 3.0 } else { -3.0 };
@@ -296,6 +299,32 @@ pub struct Copter {
     pub pilot: u32,
     pub model: Option<u32>,
     pub bank: Option<u32>,
+}
+
+/// What a helicopter is sent to pick up (the scripts' `Pickup` goal).
+#[derive(Debug)]
+struct Taking {
+    /// What will hang on its winch, not there yet.
+    load: Load,
+    /// Where it lies (its origin) and how it is turned.
+    at: Vec3,
+    turn: Quat,
+    /// It is in the world, with health left.
+    there: bool,
+    /// The winch's magnet has it.
+    held: bool,
+}
+
+/// Something a helicopter waits over for its winch's magnet to take
+/// ([`Flights::reaching`]).
+#[derive(Clone)]
+pub struct Reaching {
+    pub body: VehicleId,
+    pub guid: u32,
+    pub piece: LoosePiece,
+    /// Where it lies, and where the hook takes it, in its own space.
+    pub place: Mat4,
+    pub hook: Vec3,
 }
 
 /// A helicopter on a delivery.
@@ -353,6 +382,9 @@ struct Flight {
     /// Its goal keeps the rotor turning while it idles
     /// (`MaintainRotorSpeed`, [`Flights::keep_rotor`]).
     keep_rotor: bool,
+    /// Sent to pick this up rather than to deliver
+    /// ([`Flights::pick_up`]).
+    taking: Option<Taking>,
 }
 
 /// A crate let go: falling, then lying where it landed, until broken
@@ -420,6 +452,12 @@ pub struct Flights {
     /// underside by ([`m2_engine::heli_pilot::slung_below`]). Set by the
     /// game each frame from its winches.
     pub winch_lengths: HashMap<VehicleId, f32>,
+    /// Where each flown helicopter's hook hangs, its cable out.
+    pub hooks: HashMap<VehicleId, Vec3>,
+    /// What pickups hooked, and the pickups ended
+    /// ([`take_taken`](Self::take_taken), [`take_picked`](Self::take_picked)).
+    taken: Vec<(u32, u32)>,
+    picked: Vec<(u32, bool)>,
     /// The world's index, for which of its objects are trees: a landing
     /// (`HeliLand`) passes through them in its spot's upper clearance
     /// check ([`m2_engine::heli_land`]). Set by the mission each frame.
@@ -529,7 +567,112 @@ impl Flights {
             search: None,
             up: false,
             keep_rotor: false,
+            taking: None,
         });
+    }
+
+    /// Sends the helicopter `copter` from `from` to pick up `load`, lying
+    /// at `at` turned `turn`: the 360's pickup ([`HeliPilot::pick_up`]).
+    /// One already sent for something else goes for this from where it
+    /// is (the scripts pick the next munition when one is gone).
+    pub fn pick_up(&mut self, copter: Copter, load: Load, from: Vec3, at: Vec3, turn: Quat) {
+        let under_way = self.flights.iter().any(|f| {
+            f.copter == copter.guid
+                && f.phase == Phase::Inbound
+                && f.taking.as_ref().is_some_and(|t| !t.held)
+        });
+        if under_way {
+            if let Some(m) = load.model
+                && let std::collections::hash_map::Entry::Vacant(e) = self.models.entry(m)
+            {
+                e.insert(None);
+                self.wanted.push(m);
+            }
+        } else {
+            self.start(copter, vec![load.clone()], from, at);
+        }
+        for f in self.flights.iter_mut().filter(|f| f.copter == copter.guid) {
+            f.loads.clear();
+            f.to = at;
+            f.clock = 0.0;
+            f.taking = Some(Taking {
+                load: load.clone(),
+                at,
+                turn,
+                there: true,
+                held: false,
+            });
+        }
+    }
+
+    /// What the helicopters are on their way to pick up.
+    pub fn sought(&self) -> Vec<u32> {
+        (self.flights.iter())
+            .filter(|f| f.phase == Phase::Inbound)
+            .filter_map(|f| f.taking.as_ref())
+            .filter(|t| !t.held)
+            .map(|t| t.load.guid)
+            .collect()
+    }
+
+    /// Where `guid`, on its way to be picked up, lies now; `None` once it
+    /// is gone or dead.
+    pub fn lies(&mut self, guid: u32, place: Option<(Vec3, Quat)>) {
+        for t in (self.flights.iter_mut())
+            .filter_map(|f| f.taking.as_mut())
+            .filter(|t| t.load.guid == guid && !t.held)
+        {
+            t.there = place.is_some();
+            if let Some((at, turn)) = place {
+                (t.at, t.turn) = (at, turn);
+            }
+        }
+    }
+
+    /// What a pilot flying a pickup waits for its magnet to take, with its
+    /// model loaded.
+    pub fn reaching(&self) -> Vec<Reaching> {
+        (self.flights.iter())
+            .filter(|f| f.phase == Phase::Inbound)
+            .filter_map(|f| {
+                let t = f.taking.as_ref().filter(|t| t.there && !t.held)?;
+                let (lo, hi) = self.models.get(&t.load.model?)?.as_ref()?.gpu.bounds;
+                Some(Reaching {
+                    body: f.body?,
+                    guid: t.load.guid,
+                    piece: crate_piece(lo, hi, t.load.weight),
+                    place: Mat4::from_rotation_translation(t.turn, t.at),
+                    hook: crate_hook(lo, hi),
+                })
+            })
+            .collect()
+    }
+
+    /// The magnet of the helicopter `body` took `guid`, now the loose body
+    /// `id` on its cable.
+    pub fn took(&mut self, body: VehicleId, guid: u32, id: DebrisId) {
+        let Some(f) = self.flights.iter_mut().find(|f| f.body == Some(body)) else {
+            return;
+        };
+        let Some(t) = f.taking.as_mut().filter(|t| t.load.guid == guid) else {
+            return;
+        };
+        t.held = true;
+        f.loads = vec![t.load.clone()];
+        self.cabled_crates.insert(guid, id);
+        self.taken.push((guid, f.copter));
+    }
+
+    /// What has been hooked by a pickup since the last call: each one's
+    /// guid and its helicopter's.
+    pub fn take_taken(&mut self) -> Vec<(u32, u32)> {
+        std::mem::take(&mut self.taken)
+    }
+
+    /// The pilots whose pickup has ended since the last call, and whether
+    /// it was done or failed.
+    pub fn take_picked(&mut self) -> Vec<(u32, bool)> {
+        std::mem::take(&mut self.picked)
     }
 
     /// How low pilot `pilot`'s load comes before it lets go, m (the
@@ -1018,6 +1161,13 @@ impl Flights {
         Some(exit_point(spec, self.body(f), seated))
     }
 
+    /// What the delivery's helicopter `copter` is and where it is, once
+    /// its model is in.
+    pub fn copter(&self, copter: u32) -> Option<(&VehicleSpec, Mat4)> {
+        let f = self.flights.iter().find(|f| f.copter == copter)?;
+        Some((self.specs.get(&f.model?)?, self.body(f)))
+    }
+
     /// Whether `pilot` is flying a delivery.
     pub fn flying(&self, pilot: u32) -> bool {
         self.flights.iter().any(|f| f.pilot == pilot)
@@ -1301,6 +1451,11 @@ impl Flights {
         // The load hangs fixed under it (invented, above): it goes as
         // the helicopter goes.
         pilot.load = slung.map(|s| Slung { velocity, ..s });
+        // A pickup's hook, its cable out and empty.
+        let length = self.winch_lengths.get(&id).copied();
+        pilot.cable = (f.taking.as_ref())
+            .filter(|t| !t.held)
+            .and_then(|_| Some((*self.hooks.get(&id)?, length?)));
         pilot.airborne = airborne;
         pilot.sense(at, turn, velocity, ground, dt);
         let mut sight = Sight {
@@ -1346,6 +1501,65 @@ impl Flights {
                 } else {
                     stick
                 }
+            }
+            // A pickup (`HeliPickup`): its hook down onto the middle of
+            // what it came for, until its magnet has it; then up.
+            _ if f.taking.is_some() => {
+                // Done or failed: it hovers until the scripts send it home.
+                let Some(t) = f.taking.as_ref().filter(|_| f.phase == Phase::Inbound) else {
+                    let up = pilot.tuning.min_altitude;
+                    physics.pilot_helicopter(id, pilot.hover(up, true));
+                    return true;
+                };
+                let aim = (t.load.model)
+                    .and_then(|m| self.models.get(&m)?.as_ref())
+                    .map_or(t.at, |m| {
+                        let (lo, hi) = m.gpu.bounds;
+                        t.at + t.turn * ((lo + hi) * 0.5)
+                    });
+                let (stick, how) = pilot.pick_up(
+                    aim,
+                    length.unwrap_or(0.0),
+                    t.held.then_some(true),
+                    half_wide,
+                    size,
+                    &mut sight,
+                    dt,
+                );
+                let gone = !t.held && !t.there;
+                let late = f.clock > INBOUND_LONGEST;
+                if how != PickUp::Flying || gone || late {
+                    let done = how == PickUp::Done && !gone;
+                    let guid = t.load.guid;
+                    eprintln!(
+                        "pickup {}: {} {guid:#x} at {:.1} after {:.1} s{}",
+                        if done { "done" } else { "failed" },
+                        f.pilot,
+                        f.at,
+                        f.clock,
+                        if gone {
+                            ", it being gone"
+                        } else if late && !done {
+                            ", out of time"
+                        } else {
+                            ""
+                        }
+                    );
+                    f.phase = Phase::Leaving;
+                    f.clock = 0.0;
+                    self.picked.push((f.pilot, done));
+                } else if (f.clock / 5.0).floor() != ((f.clock - dt) / 5.0).floor() {
+                    eprintln!(
+                        "pickup: {} at {:.1} {:.1} s in, hook {:.1?}, for {aim:.1}, clearance {:.1}, held {}",
+                        f.pilot,
+                        f.at,
+                        f.clock,
+                        pilot.cable.map(|c| c.0),
+                        pilot.clearance,
+                        t.held
+                    );
+                }
+                stick
             }
             _ => {
                 let (stick, gone) =
@@ -1542,7 +1756,7 @@ impl Flights {
         for i in 0..self.flights.len() {
             // The drop point on the ground as it has loaded (the scripts'
             // height may be a little off), not a roof or a tree over it.
-            if self.flights[i].phase == Phase::Inbound {
+            if self.flights[i].phase == Phase::Inbound && self.flights[i].taking.is_none() {
                 let to = self.flights[i].to;
                 // Past its own helicopter, flown in the physics over it.
                 let found = match self.flights[i].body {
@@ -1713,6 +1927,7 @@ impl Flights {
         }
         let home = &mut self.home;
         let gone = &mut self.gone_copters;
+        let mut carried_off = Vec::new();
         self.flights.retain(|f| {
             let stays = f.phase != Phase::Leaving
                 || (f.clock < LEAVE_TIME && f.at.with_y(0.0).distance(focus.with_y(0.0)) < VANISH);
@@ -1722,8 +1937,18 @@ impl Flights {
             if !stays && let Some(id) = f.body {
                 gone.push(id);
             }
+            if !stays && !f.released {
+                carried_off.extend(f.loads.iter().map(|l| l.guid));
+            }
             stays
         });
+        // What a pickup took goes with its helicopter.
+        for g in carried_off {
+            if let Some(id) = self.cabled_crates.remove(&g) {
+                physics.remove_debris(id);
+                self.cable_at.remove(&g);
+            }
+        }
         for id in self.gone_copters.drain(..) {
             physics.remove_vehicle(id);
         }
@@ -2136,6 +2361,7 @@ mod tests {
             spring_wheels: None,
             material: None,
             path_unseen: Default::default(),
+            bumpers: Default::default(),
             walk: Default::default(),
             turret_shapes: Default::default(),
             turret_mass: None,
