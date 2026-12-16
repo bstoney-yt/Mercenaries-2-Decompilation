@@ -233,7 +233,7 @@ struct Material {
 // The material's base map at `uv`, with the texture's own mip LOD bias as
 // the 360 puts it in the fetch constant (0x82203958).
 fn base_sample(uv: vec2<f32>) -> vec4<f32> {
-    return textureSampleBias(maps[material.tex.x], samplers[material.samp.x], uv, bitcast<f32>(material.samp.y));
+    return textureSampleBias(maps[materials[material_at].tex.x], samplers[materials[material_at].samp.x], uv, bitcast<f32>(materials[material_at].samp.y));
 }
 
 @group(0) @binding(0) var<uniform> frame: Frame;
@@ -252,10 +252,11 @@ var<private> draw: Draw;
 // samplers (bound once a pass: switching material sets only the record).
 @group(2) @binding(0) var maps: binding_array<texture_2d<f32>>;
 @group(2) @binding(1) var samplers: binding_array<sampler>;
-// The draw's material: its record in one buffer of them all, at an offset
-// set as the draw changes material. The last group, since wgpu applies a
-// changed group again with every group after it.
-@group(4) @binding(0) var<uniform> material: Material;
+// Every material's record. A draw names its own (`Draw::uv_v.w`), so no
+// bind group changes as the material does.
+@group(4) @binding(0) var<storage, read> materials: array<Material>;
+// The record of the fragment's draw (set by the entry points).
+var<private> material_at: u32;
 // Depth of what was drawn before the water (reversed: 0 is nothing).
 @group(3) @binding(0) var scene_depth: texture_depth_2d;
 @group(3) @binding(1) var scene_color: texture_2d<f32>;
@@ -284,6 +285,8 @@ struct Varyings {
     @location(10) @interpolate(flat) over_opacity: f32,
     @location(11) @interpolate(flat) over_ambient: vec4<f32>,
     @location(12) @interpolate(flat) over_emissive: vec4<f32>,
+    // Its place in `materials`
+    @location(13) @interpolate(flat) material: u32,
 };
 "#;
 
@@ -291,19 +294,19 @@ const FRAGMENT: &str = r#"
 // The material's direct light colour, highlight colour and opacity, or
 // the draw's in their place (a material animation's).
 fn surface_direct(v: Varyings) -> vec3<f32> {
-    return select(material.direct.rgb, v.over_direct.rgb, v.over_direct.w > 0.5);
+    return select(materials[material_at].direct.rgb, v.over_direct.rgb, v.over_direct.w > 0.5);
 }
 fn surface_specular(v: Varyings) -> vec3<f32> {
-    return select(material.specular.rgb, v.over_specular.rgb, v.over_specular.w > 0.5);
+    return select(materials[material_at].specular.rgb, v.over_specular.rgb, v.over_specular.w > 0.5);
 }
 fn surface_ambient(v: Varyings) -> vec3<f32> {
-    return select(material.ambient.rgb, v.over_ambient.rgb, v.over_ambient.w > 0.5);
+    return select(materials[material_at].ambient.rgb, v.over_ambient.rgb, v.over_ambient.w > 0.5);
 }
 fn surface_emissive(v: Varyings) -> vec3<f32> {
-    return select(material.emissive.rgb, v.over_emissive.rgb, v.over_emissive.w > 0.5);
+    return select(materials[material_at].emissive.rgb, v.over_emissive.rgb, v.over_emissive.w > 0.5);
 }
 fn surface_opacity(v: Varyings) -> f32 {
-    return select(material.color.a, v.over_opacity, v.over_opacity >= 0.0);
+    return select(materials[material_at].color.a, v.over_opacity, v.over_opacity >= 0.0);
 }
 // The game's ambient cube: each axis's face, picked by the normal's sign,
 // weighted by that component squared.
@@ -751,7 +754,7 @@ var<private> WAVES: array<vec2<f32>, 20> = array<vec2<f32>, 20>(
 // w t) as its `Water_SampleHeight` (0x821D1498) gives the first. Waves
 // too short for a pixel `footprint` metres wide fade out as the game's do
 // (its sat(2 - pixel length * OOWavelengthScale), PC round X), the scale
-// taken as material.water.w over the wavelength (inferred).
+// taken as materials[material_at].water.w over the wavelength (inferred).
 fn sea_normal(p: vec2<f32>, t: f32, footprint: f32) -> vec3<f32> {
     var slope = vec2<f32>(0.0);
     for (var i = 0u; i < 20u; i = i + 1u) {
@@ -760,34 +763,34 @@ fn sea_normal(p: vec2<f32>, t: f32, footprint: f32) -> vec3<f32> {
         let k = 6.2831853 / w.y;
         let amplitude = w.y * 0.01;
         let theta = k * dot(dir, p) - sqrt(9.18 * k) * t;
-        let fade = max(clamp(2.0 - material.water.w * footprint / w.y, 0.0, 1.0), frame.glint_fit.z);
+        let fade = max(clamp(2.0 - materials[material_at].water.w * footprint / w.y, 0.0, 1.0), frame.glint_fit.z);
         // d/dp of -A cos(theta) is A k sin(theta) along the wave.
-        slope = slope + dir * (amplitude * material.water.z * k * fade * sin(theta));
+        slope = slope + dir * (amplitude * materials[material_at].water.z * k * fade * sin(theta));
     }
     return normalize(vec3<f32>(-slope.x, 1.0, -slope.y));
 }
 
 fn layer_uv(i: u32, p: vec4<f32>) -> vec2<f32> {
-    return vec2<f32>(dot(material.layer_uv[i * 2u], p), dot(material.layer_uv[i * 2u + 1u], p));
+    return vec2<f32>(dot(materials[material_at].layer_uv[i * 2u], p), dot(materials[material_at].layer_uv[i * 2u + 1u], p));
 }
 
 // A surface's colour, light included, and its alpha, before the air it is
 // seen through.
 fn surface(v: Varyings, front: bool) -> vec4<f32> {
-    let ground = material.maps.w > 0.5;
-    let water = material.water.x > 0.5;
+    let ground = materials[material_at].maps.w > 0.5;
+    let water = materials[material_at].water.x > 0.5;
     // Water's map is its foam, drifting over world space.
     let drift = vec2<f32>(0.021, 0.013) * frame.view_dir.w;
     let base_uv = select(v.uv, v.world_pos.xz * 0.15 + drift, water);
     let base_texel = base_sample(base_uv);
-    var base = select(base_texel, vec4<f32>(1.0), water) * vec4<f32>(material.color.rgb, surface_opacity(v));
-    let ao = material.params.z > 0.5 && !ground;
+    var base = select(base_texel, vec4<f32>(1.0), water) * vec4<f32>(materials[material_at].color.rgb, surface_opacity(v));
+    let ao = materials[material_at].params.z > 0.5 && !ground;
     if ao {
         base.a = base.a * v.color.a;
     }
     // The 360's alpha test passes alpha above its reference only (func
     // GREATER); a cutoff of 0 tests nothing.
-    if material.params.x > 0.0 && base.a <= material.params.x {
+    if materials[material_at].params.x > 0.0 && base.a <= materials[material_at].params.x {
         discard;
     }
     var rgb = base.rgb;
@@ -805,25 +808,25 @@ fn surface(v: Varyings, front: bool) -> vec4<f32> {
     var t2 = vec3<f32>(0.0);
     var t3 = vec3<f32>(0.0);
     if ground {
-        t0 = textureSample(maps[material.layer_tex.x], samplers[0], layer_uv(0u, p)).rgb;
-        t1 = textureSample(maps[material.layer_tex.y], samplers[0], layer_uv(1u, p)).rgb;
-        t2 = textureSample(maps[material.layer_tex.z], samplers[0], layer_uv(2u, p)).rgb;
-        t3 = textureSample(maps[material.layer_tex.w], samplers[0], layer_uv(3u, p)).rgb;
+        t0 = textureSample(maps[materials[material_at].layer_tex.x], samplers[0], layer_uv(0u, p)).rgb;
+        t1 = textureSample(maps[materials[material_at].layer_tex.y], samplers[0], layer_uv(1u, p)).rgb;
+        t2 = textureSample(maps[materials[material_at].layer_tex.z], samplers[0], layer_uv(2u, p)).rgb;
+        t3 = textureSample(maps[materials[material_at].layer_tex.w], samplers[0], layer_uv(3u, p)).rgb;
     }
-    let detail_uv = v.world_pos.xz * material.detail.x;
+    let detail_uv = v.world_pos.xz * materials[material_at].detail.x;
     var detail_texel = vec3<f32>(0.0);
-    if material.detail.x > 0.0 {
-        detail_texel = textureSample(maps[material.tex.y], samplers[0], detail_uv).rgb;
+    if materials[material_at].detail.x > 0.0 {
+        detail_texel = textureSample(maps[materials[material_at].tex.y], samplers[0], detail_uv).rgb;
     }
     if ground {
         // As the game's terrain shaders: the vertex colour weights the
         // tiled layers (r the first), the colour map makes up any shortfall
         // and takes over with distance, and the detail map adds signed
         // grain up close.
-        let layers = material.detail.w;
+        let layers = materials[material_at].detail.w;
         let c = v.color * vec4<f32>(1.0, select(0.0, 1.0, layers > 1.5), select(0.0, 1.0, layers > 2.5), select(0.0, 1.0, layers > 3.5));
         let s = select(0.0, c.x + c.y + c.z + c.w, layers > 0.5);
-        let w_global = clamp(max((dist - material.ground.x) * material.ground.y, 1.0 - s), 0.0, 1.0);
+        let w_global = clamp(max((dist - materials[material_at].ground.x) * materials[material_at].ground.y, 1.0 - s), 0.0, 1.0);
         let w = c * clamp((1.0 - w_global) / (s + 1e-5), 0.0, 1.0);
         // The game sums these as sampled, display values; ours are
         // decoded to linear light, so the sum is made in display values
@@ -834,25 +837,25 @@ fn surface(v: Varyings, front: bool) -> vec4<f32> {
         let e = select(vec3<f32>(1.0), vec3<f32>(1.0 / 2.2), display);
         rgb = pow(max(base.rgb, vec3<f32>(0.0)), e) * w_global
             + pow(t0, e) * w.x + pow(t1, e) * w.y + pow(t2, e) * w.z + pow(t3, e) * w.w;
-        if material.detail.x > 0.0 {
-            let w_detail = clamp(1.0 - (dist - material.ground.z) * material.ground.w, 0.0, 1.0);
-            rgb = max(rgb + 2.0 * material.ambient.w * (detail_texel - 0.5) * w_detail, vec3<f32>(0.0));
+        if materials[material_at].detail.x > 0.0 {
+            let w_detail = clamp(1.0 - (dist - materials[material_at].ground.z) * materials[material_at].ground.w, 0.0, 1.0);
+            rgb = max(rgb + 2.0 * materials[material_at].ambient.w * (detail_texel - 0.5) * w_detail, vec3<f32>(0.0));
         }
         rgb = pow(rgb, 1.0 / e);
-    } else if material.detail.x > 0.0 {
+    } else if materials[material_at].detail.x > 0.0 {
         // Each texel against the map's average (its smallest mip), so the
         // base colour keeps its brightness.
-        let mean = textureSampleLevel(maps[material.tex.y], samplers[0], detail_uv, 16.0).rgb;
-        let fade = clamp(1.0 - dist / material.detail.y, 0.0, 1.0);
+        let mean = textureSampleLevel(maps[materials[material_at].tex.y], samplers[0], detail_uv, 16.0).rgb;
+        let fade = clamp(1.0 - dist / materials[material_at].detail.y, 0.0, 1.0);
         rgb = rgb * mix(vec3<f32>(1.0), detail_texel / max(mean, vec3<f32>(0.05)), fade);
     }
     var spec_texel = vec3<f32>(1.0);
-    if material.maps.x > 0.5 || material.emissive.w > 0.5 {
-        spec_texel = textureSample(maps[material.tex.z], samplers[material.samp.x], v.uv).rgb;
+    if materials[material_at].maps.x > 0.5 || materials[material_at].emissive.w > 0.5 {
+        spec_texel = textureSample(maps[materials[material_at].tex.z], samplers[materials[material_at].samp.x], v.uv).rgb;
     }
     var normal_texel = vec4<f32>(0.0);
-    if material.maps.y > 0.5 {
-        normal_texel = textureSample(maps[material.tex.w], samplers[material.samp.x], v.uv);
+    if materials[material_at].maps.y > 0.5 {
+        normal_texel = textureSample(maps[materials[material_at].tex.w], samplers[materials[material_at].samp.x], v.uv);
     }
     // Highlight and reflection, added after any ambient occlusion.
     var shine = vec3<f32>(0.0);
@@ -910,7 +913,7 @@ fn surface(v: Varyings, front: bool) -> vec4<f32> {
         // bright pixels, L159 against 144), while at night the material's
         // power keeps the near sea dark. The dusk power and the fade by
         // the night ramp (full at 0.3, as the beams) are inferred.
-        var power = mix(DUSK_GLINT_POWER, material.specular.a, clamp(frame.glint_fit.w / 0.3, 0.0, 1.0));
+        var power = mix(DUSK_GLINT_POWER, materials[material_at].specular.a, clamp(frame.glint_fit.w / 0.3, 0.0, 1.0));
         if frame.glint_fit.y > 0.0 {
             power = frame.glint_fit.y;
         }
@@ -921,9 +924,9 @@ fn surface(v: Varyings, front: bool) -> vec4<f32> {
         body = body + glint;
         // Schlick's Fresnel from the material's reflectance facing the
         // eye, times its reflection strength, mixes in the sky mirrored.
-        let r0 = max(material.reflection.y, 0.0);
+        let r0 = max(materials[material_at].reflection.y, 0.0);
         let f = r0 + (1.0 - r0) * pow(1.0 - max(dot(n, view), 0.0), 5.0);
-        let k = clamp(f * material.reflection.x, 0.0, 1.0);
+        let k = clamp(f * materials[material_at].reflection.x, 0.0, 1.0);
         // The game mixes the body over what is behind by its opacity, then
         // the reflection over that; blended here, the same sum is the
         // body and reflection over the reflection's and body's share.
@@ -936,7 +939,7 @@ fn surface(v: Varyings, front: bool) -> vec4<f32> {
         // lay along the waves (#1049).
         var r = reflect(-view, n);
         r = normalize(vec3<f32>(r.x, max(r.y, 0.0), r.z) + vec3<f32>(0.0, 1e-4, 0.0));
-        var mirror = environment(r) * material.water.y;
+        var mirror = environment(r) * materials[material_at].water.y;
         if frame.mirror.x > 0.5 {
             // The scene around it, where the ray finds some, over the sky.
             let seen = scene_mirror(v.world_pos, r);
@@ -951,18 +954,18 @@ fn surface(v: Varyings, front: bool) -> vec4<f32> {
         let foam = (1.0 - smoothstep(0.0, 3.0, depth)) * pattern * clamp(through * 2.0, 0.0, 1.0) * near;
         rgb = mix(rgb, lit + ambient_light(vec3<f32>(0.0, 1.0, 0.0)), foam);
         water_alpha = max(water_alpha, foam);
-    } else if material.params.y > 0.5 {
+    } else if materials[material_at].params.y > 0.5 {
         var n = v.normal;
         if !front {
             n = -n;
         }
-        if material.maps.y > 0.5 && dot(v.tangent.xyz, v.tangent.xyz) > 1e-6 {
+        if materials[material_at].maps.y > 0.5 && dot(v.tangent.xyz, v.tangent.xyz) > 1e-6 {
             // As the game decodes them: x in alpha, y in green, and z from
             // 1 - x² - 2y (linear in y, as its shaders have it).
             let t = v.tangent.xyz;
             let b = cross(n, t) * select(1.0, sign(v.tangent.w), abs(v.tangent.w) > 0.5);
             var xy = normal_texel.xy;
-            if material.maps.z > 0.5 {
+            if materials[material_at].maps.z > 0.5 {
                 xy = normal_texel.wy;
             }
             xy = xy * 2.0 - 1.0;
@@ -973,20 +976,20 @@ fn surface(v: Varyings, front: bool) -> vec4<f32> {
         let l = -normalize(frame.sun_dir.xyz);
         let n_dot_l = dot(n, l);
         let view = normalize(frame.eye.xyz - v.world_pos);
-        if material.reflection.w > 0.0 {
+        if materials[material_at].reflection.w > 0.0 {
             // The scene behind it, bent as the game's PgDiffRefractNormFP
             // bends it: by the world normal's x and y, times the facing,
             // times the strength, in fractions of the screen. Tinted by
             // the emissive colour; the shader's lit terms are left out
             // (all zero on the haze and the shockwaves).
-            let bend = n.xy * dot(view, n) * material.reflection.w;
+            let bend = n.xy * dot(view, n) * materials[material_at].reflection.w;
             let size = vec2<f32>(textureDimensions(scene_color));
             let at = clamp(
                 vec2<i32>(v.clip.xy + bend * size),
                 vec2<i32>(0),
                 vec2<i32>(size) - 1,
             );
-            return vec4<f32>(textureLoad(scene_color, at, 0).rgb * material.emissive.rgb, 1.0);
+            return vec4<f32>(textureLoad(scene_color, at, 0).rgb * materials[material_at].emissive.rgb, 1.0);
         }
         var surface_n = normalize(v.normal + vec3<f32>(0.0, 1e-6, 0.0));
         if !front {
@@ -1006,7 +1009,7 @@ fn surface(v: Varyings, front: bool) -> vec4<f32> {
             lit = rgb * light_from_display(sun + ambient_display(n));
         } else {
             var sun = light_to_display(surface_sun()) * max(n_dot_l, 0.0) * shade;
-            if material.reflection.z > 0.5 {
+            if materials[material_at].reflection.z > 0.5 {
                 // Rim light where the surface turns away from the eye, on
                 // the side the sun doesn't reach.
                 sun = sun + light_to_display(frame.rim.rgb) * max(frame.rim.a - dot(n, view), 0.0) * (1.0 - max(n_dot_l, 0.0));
@@ -1017,24 +1020,24 @@ fn surface(v: Varyings, front: bool) -> vec4<f32> {
             lit = rgb * light_from_display(direct * surface_direct(v) + ambient_display(n) * surface_ambient(v));
         }
         var tint = vec3<f32>(1.0);
-        if material.maps.x > 0.5 {
+        if materials[material_at].maps.x > 0.5 {
             tint = spec_texel;
         }
-        if dot(material.specular.rgb, material.specular.rgb) > 0.0 && n_dot_l > 0.0 {
+        if dot(materials[material_at].specular.rgb, materials[material_at].specular.rgb) > 0.0 && n_dot_l > 0.0 {
             // Blinn-Phong, never shadowed below a quarter.
             let h = normalize(l + view);
             let n_dot_h = dot(n, h);
             if n_dot_h > 0.0 {
-                spec_light = surface_sun() * surface_specular(v) * tint * pow(n_dot_h, material.specular.a) * max(shade, 0.25);
+                spec_light = surface_sun() * surface_specular(v) * tint * pow(n_dot_h, materials[material_at].specular.a) * max(shade, 0.25);
             }
         }
         shine = spec_light;
-        if material.reflection.x > 0.0 {
+        if materials[material_at].reflection.x > 0.0 {
             // The view mirrored in the surface, through the specular map;
             // metal weights it by Schlick's Fresnel.
-            var strength = material.reflection.x;
-            if material.reflection.y >= 0.0 {
-                let f0 = material.reflection.y;
+            var strength = materials[material_at].reflection.x;
+            if materials[material_at].reflection.y >= 0.0 {
+                let f0 = materials[material_at].reflection.y;
                 strength = strength * (f0 + (1.0 - f0) * pow(1.0 - max(dot(n, view), 0.0), 5.0));
             }
             shine = shine + environment(reflect(-view, n)) * tint * strength;
@@ -1047,7 +1050,7 @@ fn surface(v: Varyings, front: bool) -> vec4<f32> {
     rgb = rgb + shine;
     // Light the surface gives off, on top of what it reflects.
     var glow = surface_emissive(v);
-    if material.emissive.w > 0.5 {
+    if materials[material_at].emissive.w > 0.5 {
         glow = glow * spec_texel;
     }
     rgb = rgb + glow;
@@ -1056,11 +1059,11 @@ fn surface(v: Varyings, front: bool) -> vec4<f32> {
     if water {
         alpha = water_alpha;
     }
-    if material.detail.z > 0.5 {
+    if materials[material_at].detail.z > 0.5 {
         let facing = abs(dot(normalize(v.normal), normalize(frame.eye.xyz - v.world_pos)));
         alpha = alpha * facing * facing;
     }
-    if material.direct.w > 0.5 && v.beams_lit < 0.5 {
+    if materials[material_at].direct.w > 0.5 && v.beams_lit < 0.5 {
         alpha = alpha * frame.surface.y;
     }
     // The draw's tint over all of it, its own light too.
@@ -1069,12 +1072,13 @@ fn surface(v: Varyings, front: bool) -> vec4<f32> {
 
 @fragment
 fn fs_main(v: Varyings, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    material_at = v.material;
     let s = surface(v, front);
     var rgb = s.rgb;
-    if material.params.w > 0.5 {
+    if materials[material_at].params.w > 0.5 {
         // Per vertex as the game's, except over the sea's few huge
         // triangles.
-        if material.water.x > 0.5 {
+        if materials[material_at].water.x > 0.5 {
             rgb = haze(rgb, v.world_pos);
         } else {
             rgb = through_air(rgb, v.haze);
@@ -1091,13 +1095,14 @@ fn fs_main(v: Varyings, @builtin(front_facing) front: bool) -> @location(0) vec4
 // display value; any other is its colour turned to display values.
 @fragment
 fn fs_glow(v: Varyings, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    material_at = v.material;
     let s = surface(v, front);
     var rgb = pow(max(s.rgb, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.2));
-    if material.params.y < 0.5 && material.params.z > 0.5 {
+    if materials[material_at].params.y < 0.5 && materials[material_at].params.z > 0.5 {
         let t = base_sample(v.uv);
-        rgb = srgb_encode(t.rgb) * material.color.rgb * v.color.rgb * v.tint.rgb;
+        rgb = srgb_encode(t.rgb) * materials[material_at].color.rgb * v.color.rgb * v.tint.rgb;
     }
-    if material.params.w > 0.5 {
+    if materials[material_at].params.w > 0.5 {
         var keep = vec3<f32>(v.haze.a);
         if frame.deck.y >= 0.0 {
             keep = keep * frame.deck.yzw;
@@ -1111,6 +1116,7 @@ fn fs_glow(v: Varyings, @builtin(front_facing) front: bool) -> @location(0) vec4
 // by its alpha, as it does the frame.
 @fragment
 fn fs_cover(v: Varyings, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    material_at = v.material;
     return vec4<f32>(0.0, 0.0, 0.0, surface(v, front).a);
 }
 
@@ -1125,11 +1131,12 @@ fn srgb_encode(c: vec3<f32>) -> vec3<f32> {
 // out as they cut themselves.
 @fragment
 fn fs_shadow(v: Varyings) {
+    material_at = v.material;
     var a = base_sample(v.uv).a * surface_opacity(v);
-    if material.params.z > 0.5 && material.maps.w < 0.5 {
+    if materials[material_at].params.z > 0.5 && materials[material_at].maps.w < 0.5 {
         a = a * v.color.a;
     }
-    if material.params.x > 0.0 && a <= material.params.x {
+    if materials[material_at].params.x > 0.0 && a <= materials[material_at].params.x {
         discard;
     }
 }
@@ -1346,6 +1353,7 @@ fn place(v: VertexIn, instance: u32) -> Varyings {{
     out.over_opacity = draw.uv.w;
     out.over_ambient = draw.ambient;
     out.over_emissive = draw.emissive;
+    out.material = u32(draw.uv_v.w);
     return out;
 }}
 
@@ -1383,7 +1391,8 @@ mod tests {
         naga::valid::Validator::new(
             naga::valid::ValidationFlags::all(),
             // The materials' texture and sampler arrays.
-            naga::valid::Capabilities::TEXTURE_AND_SAMPLER_BINDING_ARRAY,
+            naga::valid::Capabilities::TEXTURE_AND_SAMPLER_BINDING_ARRAY
+                | naga::valid::Capabilities::TEXTURE_AND_SAMPLER_BINDING_ARRAY_NON_UNIFORM_INDEXING,
         )
         .validate(&module)
         .unwrap_or_else(|e| panic!("{e:?}\n{src}"));
@@ -1478,7 +1487,7 @@ mod tests {
         validate(&src);
         assert!(
             src.contains(
-                "rgb = srgb_encode(t.rgb) * material.color.rgb * v.color.rgb * v.tint.rgb;"
+                "rgb = srgb_encode(t.rgb) * materials[material_at].color.rgb * v.color.rgb * v.tint.rgb;"
             )
         );
         assert!(src.contains("var keep = vec3<f32>(v.haze.a);"));

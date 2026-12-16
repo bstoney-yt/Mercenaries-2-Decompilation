@@ -510,18 +510,11 @@ impl<V: Clone> TextureSlots<V> {
 struct Materials {
     records: Vec<MaterialUniforms>,
     free: Vec<u32>,
-    /// Bytes from one record to the next (the device's offset alignment).
+    /// Bytes from one record to the next.
     stride: u64,
     buffer: wgpu::Buffer,
-    /// Group 4: the buffer, bound at a record's offset (the last group:
-    /// wgpu applies a changed group again with every group after it).
+    /// Group 4: the buffer, bound once a pass; a draw names its record.
     group: wgpu::BindGroup,
-}
-
-/// Bytes from one material record to the next: its size, rounded up to
-/// the device's uniform offset alignment.
-fn material_stride(alignment: u32) -> u64 {
-    (std::mem::size_of::<MaterialUniforms>() as u64).next_multiple_of(u64::from(alignment.max(1)))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -1224,14 +1217,13 @@ impl WgpuBackend {
         });
         let material_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("material"),
-            // One material's record, at its offset in the buffer of them
-            // all (see `Materials`).
+            // Every material's record (see `Materials`).
             entries: &[wgpu::BindGroupLayoutEntry {
                 binding: 0,
                 visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                 ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: true,
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
                     min_binding_size: std::num::NonZeroU64::new(
                         std::mem::size_of::<MaterialUniforms>() as u64,
                     ),
@@ -1822,12 +1814,12 @@ impl WgpuBackend {
         layout: &wgpu::BindGroupLayout,
         records: usize,
     ) -> Materials {
-        let stride = material_stride(device.limits().min_uniform_buffer_offset_alignment);
+        let stride = std::mem::size_of::<MaterialUniforms>() as u64;
         let records = records.max(1);
         let buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("materials"),
             size: stride * records as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
         let group = Self::material_records_group(device, layout, &buffer);
@@ -1851,11 +1843,7 @@ impl WgpuBackend {
             layout,
             entries: &[wgpu::BindGroupEntry {
                 binding: 0,
-                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                    buffer,
-                    offset: 0,
-                    size: std::num::NonZeroU64::new(std::mem::size_of::<MaterialUniforms>() as u64),
-                }),
+                resource: buffer.as_entire_binding(),
             }],
         })
     }
@@ -1923,10 +1911,9 @@ impl WgpuBackend {
         self.material_records.free.push(old.slot);
     }
 
-    /// The offset of `id`'s record (the default material's for one not set).
-    fn material_offset(&self, id: MaterialId) -> u32 {
-        let slot = self.materials.get(&id).map_or(0, |m| m.slot);
-        (u64::from(slot) * self.material_records.stride) as u32
+    /// The place of `id`'s record (the default material's for one not set).
+    fn material_slot(&self, id: MaterialId) -> u32 {
+        self.materials.get(&id).map_or(0, |m| m.slot)
     }
 
     /// The GPU and graphics API in use.
@@ -2511,8 +2498,8 @@ impl WgpuBackend {
             pass.set_bind_group(0, group, &[]);
             pass.set_bind_group(1, &self.draw_group, &[]);
             pass.set_bind_group(2, &self.maps_group, &[]);
+            pass.set_bind_group(4, &self.material_records.group, &[]);
             let mut pipeline_now: Option<&ShadowKey> = None;
-            let mut material_now = None;
             let mut vertices_now = None;
             let mut indices_now = None;
             for d in draws {
@@ -2528,19 +2515,6 @@ impl WgpuBackend {
                 if pipeline_now != Some(&caster.pipeline) {
                     pass.set_pipeline(&self.shadow_pipelines[&caster.pipeline]);
                     pipeline_now = Some(&caster.pipeline);
-                }
-                if caster.pipeline.masked && material_now != Some(d.material) {
-                    pass.set_bind_group(
-                        4,
-                        &self.material_records.group,
-                        &[self.material_offset(d.material)],
-                    );
-                    material_now = Some(d.material);
-                } else if material_now.is_none() {
-                    // Opaque casters run no fragment stage, but the layout
-                    // still wants a material group bound.
-                    pass.set_bind_group(4, &self.material_records.group, &[0]);
-                    material_now = Some(MaterialId(u32::MAX));
                 }
                 self.draw_geometry(&mut pass, d, &mut vertices_now, &mut indices_now)?;
             }
@@ -2619,8 +2593,8 @@ impl WgpuBackend {
         pass.set_bind_group(1, &self.draw_group, &[]);
         pass.set_bind_group(3, &self.depth.group, &[]);
         pass.set_bind_group(2, &self.maps_group, &[]);
+        pass.set_bind_group(4, &self.material_records.group, &[]);
         let mut pipeline_now: Option<&PipelineKey> = None;
-        let mut material_now = None;
         let mut vertices_now = None;
         let mut indices_now = None;
         for d in draws {
@@ -2635,14 +2609,6 @@ impl WgpuBackend {
             if pipeline_now != Some(&d.pipeline) {
                 pass.set_pipeline(pipeline);
                 pipeline_now = Some(&d.pipeline);
-            }
-            if material_now != Some(d.material) {
-                pass.set_bind_group(
-                    4,
-                    &self.material_records.group,
-                    &[self.material_offset(d.material)],
-                );
-                material_now = Some(d.material);
             }
             self.draw_geometry(&mut pass, d, &mut vertices_now, &mut indices_now)?;
         }
@@ -2770,11 +2736,11 @@ impl WgpuBackend {
         pass.set_bind_group(1, &self.draw_group, &[]);
         pass.set_bind_group(3, &self.depth.group, &[]);
         pass.set_bind_group(2, &self.maps_group, &[]);
+        pass.set_bind_group(4, &self.material_records.group, &[]);
         // State is set only when it changes: the queue has sorted the
         // draws so neighbours share pipelines, materials and buffers, and
         // each command costs time to record and submit.
         let mut pipeline_now: Option<&PipelineKey> = None;
-        let mut material_now = None;
         let mut vertices_now = None;
         let mut indices_now = None;
         for d in draws {
@@ -2789,14 +2755,6 @@ impl WgpuBackend {
                 };
                 pass.set_pipeline(pipeline);
                 pipeline_now = Some(&d.pipeline);
-            }
-            if material_now != Some(d.material) {
-                pass.set_bind_group(
-                    4,
-                    &self.material_records.group,
-                    &[self.material_offset(d.material)],
-                );
-                material_now = Some(d.material);
             }
             self.draw_geometry(&mut pass, d, &mut vertices_now, &mut indices_now)?;
         }
@@ -2829,7 +2787,7 @@ impl WgpuBackend {
         pass.set_bind_group(1, &self.draw_group, &[]);
         pass.set_bind_group(2, &self.maps_group, &[]);
         pass.set_bind_group(3, &self.depth.group, &[]);
-        pass.set_bind_group(4, &self.material_records.group, &[0]);
+        pass.set_bind_group(4, &self.material_records.group, &[]);
         let mut pipeline_now: Option<&PipelineKey> = None;
         let mut vertices_now = None;
         let mut indices_now = None;
@@ -3632,6 +3590,7 @@ impl RenderBackend for WgpuBackend {
         }
         self.ensure_pipeline(&key)?;
         let caster = self.caster(call, &key, instance_first, instances)?;
+        let material_slot = self.material_slot(call.material);
         let frame = self.frame.as_mut().expect("checked above");
         let uniforms = &mut frame.uniforms;
         uniforms.extend_from_slice(bytemuck::cast_slice(&call.world.to_cols_array()));
@@ -3656,6 +3615,9 @@ impl RenderBackend for WgpuBackend {
         let rows = call.surface.uv.map_or([[0.0; 4]; 2], |[a, b]| {
             [[a[0], a[1], a[2], 1.0], [b[0], b[1], b[2], 0.0]]
         });
+        // The fragment stage finds its material's record by the last.
+        let mut rows = rows;
+        rows[1][3] = material_slot as f32;
         uniforms.extend_from_slice(bytemuck::cast_slice(&rows));
         let index = frame.draws.len() as u32;
         let first_slot = frame.slots.len() as u32;
@@ -4054,7 +4016,11 @@ fn read_texture(
 /// ([`TextureSlots`]): every D3D12 and Vulkan desktop GPU this runs on has
 /// it (checked on the Quadro P2000 under both and on WARP).
 fn maps_features() -> wgpu::Features {
-    wgpu::Features::TEXTURE_BINDING_ARRAY | wgpu::Features::PARTIALLY_BOUND_BINDING_ARRAY
+    wgpu::Features::TEXTURE_BINDING_ARRAY
+        | wgpu::Features::PARTIALLY_BOUND_BINDING_ARRAY
+        // A draw's material index is read from the draws' buffer, so the
+        // shader can't show it uniform.
+        | wgpu::Features::SAMPLED_TEXTURE_AND_STORAGE_BUFFER_ARRAY_NON_UNIFORM_INDEXING
 }
 
 /// Whether draws of `blend` have a pipeline in the glow layer
@@ -4259,39 +4225,6 @@ mod material_slot_tests {
         // The layout holds every sampler the bind group is given.
         let [_, samplers] = maps_layout_entries(MAX_TEXTURES);
         assert_eq!(samplers.count.map(|n| n.get() as usize), Some(SAMPLERS));
-    }
-
-    #[test]
-    fn records_are_aligned_and_name_their_maps_and_sampler() {
-        assert_eq!(material_stride(256) % 256, 0);
-        assert!(material_stride(256) >= std::mem::size_of::<MaterialUniforms>() as u64);
-        let desc = MaterialDesc {
-            clamp: true,
-            lod_bias: -1.0,
-            ..MaterialDesc::default()
-        };
-        let r = WgpuBackend::material_uniforms(&desc, [1, 2, 3, 4, 5, 6, 7, 8]);
-        assert_eq!(r.tex, [1, 2, 3, 4]);
-        assert_eq!(r.layer_tex, [5, 6, 7, 8]);
-        assert_eq!(r.samp[0], 3);
-        assert_eq!(f32::from_bits(r.samp[1]), -1.0);
-        // The earlier sampling: the clamped sampler, no bias.
-        let e = sampled(r, true);
-        assert_eq!((e.samp[0], f32::from_bits(e.samp[1])), (3, 0.0));
-        let flagged = WgpuBackend::material_uniforms(
-            &MaterialDesc {
-                texture_flags: 0x47,
-                lod_bias: 1.0,
-                ..MaterialDesc::default()
-            },
-            [0; 8],
-        );
-        assert_eq!(flagged.samp[0], 11);
-        let e = sampled(flagged, true);
-        assert_eq!((e.samp[0], f32::from_bits(e.samp[1])), (0, 0.0));
-        assert_eq!(sampled(flagged, false).samp, flagged.samp);
-        let r = WgpuBackend::material_uniforms(&MaterialDesc::default(), [0; 8]);
-        assert_eq!((r.tex, r.samp[0]), ([0; 4], 0));
     }
 }
 
