@@ -720,7 +720,7 @@ fn box_reach(b: &m2_engine::melee::BashBox) -> f32 {
 const OVERTURNED_UP: f32 = 0.5;
 
 /// Whether a vehicle whose up axis is `up` lies on its side or roof.
-fn overturned(up: Vec3) -> bool {
+pub(crate) fn overturned(up: Vec3) -> bool {
     up.y < OVERTURNED_UP
 }
 

@@ -365,13 +365,13 @@ const WALL: f32 = 0.8;
 const SLOW_NEAR: f32 = 30.0;
 const SLOW: f32 = 7.0;
 const STALL: f32 = 2.0;
-/// Seconds with no wheel on the ground and no way on before she rights
-/// her vehicle (the reset key, a player's) (invented). MecCon001's
-/// Monster Truck sat high-centred on a strip-mine rock, 0 of 4 wheels
-/// down at full throttle, from 258 s till the race was lost at 267 s.
-const HIGH_CENTRED: f32 = 2.0;
-/// Least seconds between two rightings (invented).
-const RIGHT_GAP: f32 = 6.0;
+/// Seconds standing still on its side or its roof before she gets out of
+/// her vehicle, to right it with a blow ([`crate::combat::overturned`]).
+/// There is no key for it: the 360 has none (bot tuning).
+const ON_ITS_SIDE: f32 = 2.0;
+/// She bashes an overturned vehicle from this near its middle, over half
+/// its length (metres, under a blow's 1.3 m reach; bot tuning).
+const BASH_FROM: f32 = 0.5;
 /// The ground this far below the vehicle 10 m on is a crest she slows for
 /// (metres; invented), above [`CREST_SPEED`] (m/s; invented): the Monster
 /// Truck took the strip mine's rock field at 25.5 m/s.
@@ -1152,10 +1152,8 @@ pub struct Autoplay {
     pub boundaries: std::collections::HashSet<u32>,
     /// The objects the scripts wait to die, and where (what they score).
     pub death_watched: Vec<(u32, Vec3)>,
-    /// Seconds high-centred (no wheel down, no way on), and when she last
-    /// righted her vehicle.
-    high_centred: f32,
-    righted: Option<f32>,
+    /// Seconds standing still at the wheel on its side or its roof.
+    on_its_side: f32,
     /// What the scripts wait for her to see (`Event.ObjectIsVisible`:
     /// PmcCon001's hall column, which brings the tank through the wall):
     /// where each is, set each tick ([`crate::mission::MissionLink::
@@ -3469,10 +3467,7 @@ impl Autoplay {
                 self.clock
             }
         };
-        let (Some(p), Some((at, half))) = (
-            game.scene.player.as_ref(),
-            game.scene.flights.crate_standing(target),
-        ) else {
+        let Some((at, half)) = game.scene.flights.crate_standing(target) else {
             return Intent::default();
         };
         if self.clock - since > OPEN_FOR {
@@ -3483,10 +3478,19 @@ impl Autoplay {
             self.left_shut.push(target);
             return Intent::default();
         }
+        self.bash_at(game, at, half + OPEN_FROM, dt)
+    }
+
+    /// Bashing what stands at `at`, from `from` metres off it: there, turned
+    /// to it, and a blow.
+    fn bash_at(&mut self, game: &mut Game, at: Vec3, from: f32, dt: f32) -> Intent {
+        let Some(p) = game.scene.player.as_ref() else {
+            return Intent::default();
+        };
         let here = p.character.position;
         let to = (at - here).with_y(0.0);
-        if to.length() > half + OPEN_FROM {
-            return self.walk(game, at, half + OPEN_FROM, dt);
+        if to.length() > from {
+            return self.walk(game, at, from, dt);
         }
         // Standing, she turns only to aim: so she aims round to it, and
         // bashes once she faces it.
@@ -4152,49 +4156,28 @@ impl Autoplay {
         if throttle > 0.0 && !game.scene.vehicles[i].spec.is_boat() && crest_ahead(drop, speed) {
             throttle = 0.0;
         }
-        // High-centred (no wheel down and no way on): what holds it is kept
-        // out of, and she rights it, as a player would with the reset key.
-        self.high_centred = if down == 0 && speed.abs() < 1.0 {
-            self.high_centred + dt
+        // On its side or its roof: nothing she does at the wheel helps, so
+        // out, and a blow from her turns it back up ([`Self::board`]).
+        let up = m.transform_vector3(Vec3::Y).normalize_or_zero();
+        self.on_its_side = if crate::combat::overturned(up) && speed.abs() < 1.0 {
+            self.on_its_side + dt
         } else {
             0.0
         };
-        let mut right = false;
-        if self.high_centred > HIGH_CENTRED
-            && self.righted.is_none_or(|t| self.clock - t > RIGHT_GAP)
-        {
-            self.high_centred = 0.0;
-            self.righted = Some(self.clock);
+        if self.on_its_side > ON_ITS_SIDE && !self.leave && self.may_get_out(game, i) {
+            self.on_its_side = 0.0;
             self.reversing = None;
-            right = true;
-            if let (Some(w), Some(id)) = (game.scene.world.as_ref(), game.scene.vehicles[i].id) {
-                for (key, _, (lo, hi)) in w.physics.vehicle_touching(id) {
-                    let (lo, hi) = (
-                        Vec2::new(lo.x, lo.z) - Vec2::splat(AVOID_ROOM),
-                        Vec2::new(hi.x, hi.z) + Vec2::splat(AVOID_ROOM),
-                    );
-                    if matches!(key, Some(k) if !matches!(k, StaticKey::Cell(_)))
-                        && (hi - lo).max_element() < AVOID_LARGEST
-                        && !avoided(&self.avoid, lo, hi)
-                    {
-                        eprintln!(
-                            "autoplay {:.1} s: keeping out of {} ({lo:.0} to {hi:.0}) from now on",
-                            self.clock,
-                            crate::static_name(w, key)
-                        );
-                        self.avoid.push((lo, hi));
-                    }
-                }
-            }
             self.way = None;
+            self.reboard = Some(i);
+            self.leave = true;
             eprintln!(
-                "autoplay {:.1} s: the {} is high-centred (no wheel down): righting it",
-                self.clock, game.scene.vehicles[i].spec.label
+                "autoplay {:.1} s: the {} is on its side (up {:.2}, {down} wheels down): getting out to right it",
+                self.clock, game.scene.vehicles[i].spec.label, up.y
             );
+            return self.press(speed);
         }
         Intent {
             movement: Vec2::new(steer, throttle),
-            right_vehicle: right,
             ..Intent::default()
         }
     }
@@ -5824,6 +5807,17 @@ impl Autoplay {
             |d| m.transform_point3(d),
         );
         let here = p.character.position;
+        // On its side or its roof the game offers no way in: a blow turns
+        // it back up first (ChiCon009 on the 12-15 nightly: 570 s at the
+        // door of an ambulance lying on its side).
+        let v = &game.scene.vehicles[i];
+        let up = m.transform_vector3(Vec3::Y).normalize_or_zero();
+        if v.crew.is_empty() && !v.spec.is_boat() && crate::combat::overturned(up) {
+            let (lo, hi) = v.model.bounds;
+            let middle = m.transform_point3((lo + hi) * 0.5);
+            let from = (hi - lo).max_element() * 0.5 + BASH_FROM;
+            return self.bash_at(game, middle, from, dt);
+        }
         // Crewed and taken only by its hijack (PmcCon001's villa tank):
         // the key anywhere close by starts it, door or not (round 4 stood
         // 3 m off its door for minutes, the way to it blocked). Before the
