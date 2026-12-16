@@ -1825,7 +1825,7 @@ impl Mission {
     /// The player pressed a pad button, or started or stopped holding it
     /// (`crate::hijack::BUTTONS` numbers).
     pub fn press(&mut self, button: u32) {
-        let now = self.now;
+        let now = self.events.now();
         self.world.borrow_mut().hijack.press(button, now);
     }
 
@@ -1947,7 +1947,7 @@ impl Mission {
     }
 
     pub fn hold(&mut self, button: u32, down: bool) {
-        let at = down.then_some(self.now);
+        let at = down.then(|| self.events.now());
         self.world.borrow_mut().hijack.hold(button, at);
     }
 
@@ -3072,8 +3072,9 @@ end
     /// The player pressed the GUI's button `name` (`"selection"`), for
     /// the scripts' `Button` events.
     pub fn press_button(&mut self, name: &str) {
+        let now = self.events.now();
         let mut w = self.world.borrow_mut();
-        w.buttons.push((self.now, name.to_ascii_lowercase()));
+        w.buttons.push((now, name.to_ascii_lowercase()));
         let extra = w.buttons.len().saturating_sub(16);
         w.buttons.drain(..extra);
     }
@@ -3259,8 +3260,9 @@ end
     /// The player took the context action offered beside `guid`, for the
     /// scripts' `ContextAction` events.
     pub fn take_context_action(&mut self, guid: u32) {
+        let now = self.events.now();
         let mut w = self.world.borrow_mut();
-        w.context_presses.push((self.now, guid));
+        w.context_presses.push((now, guid));
         let extra = w.context_presses.len().saturating_sub(16);
         w.context_presses.drain(..extra);
     }
@@ -3268,8 +3270,9 @@ end
     /// A clip the scripts played on `guid` by name met `event`, for the
     /// scripts' `AnimationEvent` events (the latest 32 are kept).
     pub fn animation_event(&mut self, guid: u32, event: &str) {
+        let now = self.events.now();
         let mut w = self.world.borrow_mut();
-        w.animation_events.push((self.now, guid, event.to_owned()));
+        w.animation_events.push((now, guid, event.to_owned()));
         let extra = w.animation_events.len().saturating_sub(32);
         w.animation_events.drain(..extra);
     }
@@ -4283,6 +4286,50 @@ mod tests {
             m.tick(1.0 / 60.0);
         }
         assert_eq!(fired(&m), (1, 1));
+    }
+
+    // Solano's hijack (PmcCon004): the button that answered one prompt is
+    // not a wrong button for the next, however long the world has waited
+    // for streaming before.
+    #[test]
+    fn a_press_before_a_prompt_is_not_its_after_a_streaming_wait() {
+        let mut m = Mission::new(GameData::default(), "Mattias", [0.0; 3]).unwrap();
+        m.world.borrow_mut().game_state = "WaitForStreaming".into();
+        m.set_streaming(0, true);
+        for _ in 0..300 {
+            m.tick(1.0 / 60.0);
+        }
+        m.set_streaming(50, false);
+        m.tick(1.0 / 60.0);
+        assert!(!m.world_stopped());
+        let prompt = |m: &Mission, button: u32| {
+            m.lua()
+                .load(format!(
+                    "status = nil \
+                     Event.Create(Event.Minigame, {{ Player.GetLocalPlayer(), 2.5, 'press', {button} }}, \
+                     function(s) status = s end)"
+                ))
+                .exec()
+                .unwrap();
+        };
+        let status = |m: &Mission| m.lua().globals().get::<Option<String>>("status").unwrap();
+        prompt(&m, 8);
+        m.press(8);
+        m.tick(1.0 / 60.0);
+        assert_eq!(status(&m).as_deref(), Some("success"));
+        for _ in 0..120 {
+            m.tick(1.0 / 60.0);
+        }
+        prompt(&m, 9);
+        m.tick(1.0 / 60.0);
+        assert_eq!(
+            status(&m),
+            None,
+            "the first prompt's button is not read again"
+        );
+        m.press(9);
+        m.tick(1.0 / 60.0);
+        assert_eq!(status(&m).as_deref(), Some("success"));
     }
 
     // The retry load hands the game its resets (0x8230C740) before the
