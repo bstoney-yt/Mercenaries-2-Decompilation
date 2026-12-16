@@ -584,6 +584,9 @@ struct Options {
     /// `--sat-blip-check`: the satellite bomb's radar square on and off by
     /// the game's own scripts ([`mission::SatBlipCheck`]).
     sat_blip_check: bool,
+    /// `--spawn-height-check`: the height the scripts' pursuit helicopters
+    /// start at ([`mission::SpawnHeightCheck`]).
+    spawn_height_check: bool,
     /// `--check-shots <s>,<s>...` with `--screenshot` on foot: the scene
     /// is pictured at those seconds in too (`<out>-at<s>.ppm`).
     check_shots: Vec<f32>,
@@ -1515,6 +1518,10 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
             }
             "--sat-blip-check" => {
                 o.sat_blip_check = true;
+                o.mission = true;
+            }
+            "--spawn-height-check" => {
+                o.spawn_height_check = true;
                 o.mission = true;
             }
             "--check-building-damage" => {
@@ -6295,6 +6302,9 @@ fn mission_for_screenshot(
     if options.sat_blip_check {
         link.sat_blip_check = Some(mission::SatBlipCheck::default());
     }
+    if options.spawn_height_check {
+        link.spawn_height_check = Some(mission::SpawnHeightCheck::default());
+    }
     if options.credits_check {
         link.credits_check = Some(mission::CreditsCheck::default());
     }
@@ -8392,6 +8402,9 @@ fn mission_for_screenshot(
         c.finish();
     }
     if let Some(c) = link.sat_blip_check.as_mut() {
+        c.finish();
+    }
+    if let Some(c) = link.spawn_height_check.as_mut() {
         c.finish();
     }
     if auto.is_some() {
