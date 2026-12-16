@@ -6663,10 +6663,14 @@ fn mission_for_screenshot(
                 // The boundaries she is kept within, and one she has left
                 // while the scripts wait for her to come back into it (an
                 // out-of-bounds timer running: PmcCon018 cancels 10 s on).
-                let exits = spans::time("autoplay read: kept_within", || link.kept_within());
-                let entries =
-                    spans::time("autoplay read: entries_watched", || link.entries_watched());
-                let keep = a.sort_regions(exits, entries);
+                let mut keep = spans::time("autoplay read: kept_within", || link.kept_within());
+                a.boundaries.extend(keep.iter().map(|k| k.guid));
+                let kept: Vec<u32> = keep.iter().map(|k| k.guid).collect();
+                keep.extend(
+                    spans::time("autoplay read: entries_watched", || link.entries_watched())
+                        .into_iter()
+                        .filter(|k| a.boundaries.contains(&k.guid) && !kept.contains(&k.guid)),
+                );
                 if keep.len() != a.keep.len() {
                     eprintln!(
                         "autoplay: kept within {} region(s) the scripts watch her leave: {:x?}",
