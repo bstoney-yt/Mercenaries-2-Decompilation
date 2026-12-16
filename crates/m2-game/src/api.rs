@@ -4830,7 +4830,8 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
     })?;
     // From the 360 code (0x8232e6a8): the health is kept between 0 and the
     // object's most; the answer is true, or nil for no object (or no
-    // health) or a bad argument.
+    // health) or a bad argument. It only writes the health: no damage is
+    // posted, so `ObjectHealthLessThan` waits for the next hit.
     add(&object, "SetHealth", |w, _, a| {
         let (Some(guid), Some(health)) = (id(a.first()), num(a.get(1))) else {
             return values([Value::Nil]);
@@ -4846,12 +4847,7 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
             health
         };
         let health = capped.max(0.0);
-        let hurt = health < std::mem::replace(&mut o.health, health);
-        if hurt {
-            // From the 360 code: health set lower goes as damage
-            // (0x824B34E0); set higher it is only set.
-            w.queues.post(Message::Hurt(guid));
-        }
+        o.health = health;
         w.commands.push(Command::SetHealth { guid, health });
         values([Value::Boolean(true)])
     })?;
@@ -11163,11 +11159,11 @@ mod tests {
             .load("Object.SetHealth(50, 1) Object.Kill(50) Object.Kill(50)")
             .exec()
             .unwrap();
-        let hurt = Message::Hurt(50);
+        // Setting the health is no damage.
         assert_eq!(
             told(),
             [
-                vec![hurt.clone(), hurt],
+                vec![Message::Hurt(50)],
                 vec![],
                 vec![Message::Died(50, None)]
             ]

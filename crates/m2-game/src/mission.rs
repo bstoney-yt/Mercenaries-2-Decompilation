@@ -6178,6 +6178,24 @@ mod tests {
         .unwrap();
         assert!(m.lua().globals().get::<bool>("__c").unwrap());
     }
+    // A vehicle that sank and went with its layer comes back afloat
+    // (OilCon021's mail truck after a Retry), and can sink again.
+    #[test]
+    fn a_vehicle_sinking_is_told_once_a_life() {
+        let mut m = Mission::new(GameData::default(), "Mattias", [0.0; 3]).unwrap();
+        let truck = || crate::api::Object::new("MailTruck", [0.0; 3]);
+        let told = |m: &Mission| m.world.borrow_mut().queues.take(15, 9).len();
+        m.world.borrow_mut().insert(77, truck());
+        m.vehicle_sinking(77);
+        m.vehicle_sinking(77);
+        assert_eq!(told(&m), 1);
+        m.world.borrow_mut().take_object(77);
+        m.world.borrow_mut().insert(77, truck());
+        assert_eq!(told(&m), 0);
+        m.vehicle_sinking(77);
+        assert_eq!(told(&m), 1);
+    }
+
     #[test]
     fn a_health_below_its_figure_fires_the_less_than_event() {
         let mut m = Mission::new(GameData::default(), "Mattias", [0.0; 3]).unwrap();

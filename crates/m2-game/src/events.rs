@@ -303,6 +303,7 @@ pub fn state_matches(pattern: &str, state: &str) -> bool {
         None => pattern.eq_ignore_ascii_case(state),
     }
 }
+
 /// What a `Button` event passes when `button` is pressed: the pad that
 /// pressed it, the button's name, and "press".
 ///
