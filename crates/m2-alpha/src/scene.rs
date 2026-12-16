@@ -2476,6 +2476,8 @@ const PROP_MARGIN: f32 = 100.0;
 /// level ([`MaterialCache::relevel_textures`]); at least one is read.
 /// **Invented**: the 360's reads run on its streaming thread.
 const TEXTURE_RELEVEL_BUDGET: std::time::Duration = std::time::Duration::from_millis(3);
+/// Decoded blocks the texture-reading thread keeps.
+const TEXTURE_READER_CACHE: usize = 64 << 20;
 
 /// Sleeping vehicles' models read again at once at most
 /// ([`Scene::hibernate_vehicles`]). Invented: the 360 wakes objects under a
@@ -2817,6 +2819,11 @@ impl Scene {
             .open_world()
             .with_context(|| format!("opening {}", install.world_archive().display()))?;
         self.source = Some(source);
+        // Textures read again as models' levels change are read on a
+        // thread with its own archive: up to 9 ms each on this one.
+        let mut levels = install.open_world()?;
+        levels.set_cache_budget(TEXTURE_READER_CACHE);
+        self.materials.read_on_thread(levels)?;
         Ok(())
     }
 
