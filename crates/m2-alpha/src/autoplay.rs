@@ -1031,6 +1031,16 @@ pub fn keep_goal(keep: &[Keep], here: Vec3, goal: Vec3) -> Vec3 {
     Vec3::new(out.x, goal.y, out.z)
 }
 
+/// Where she heads circling `at`, `a` radians round it, from `here`: not
+/// out of her bounds, which leave her less room than the circle takes
+/// ([`KEEP_MARGIN`]). `None` with no way on inside them: she stands till the
+/// circle comes round, as heading for her own spot is heading due north
+/// (the `region` scene's check on 2dbcd4da: out over the north edge).
+fn circle_spot(keep: &[Keep], here: Vec3, at: Vec3, a: f32) -> Option<Vec3> {
+    let spot = keep_goal(keep, here, at + Vec3::new(a.sin(), 0.0, a.cos()) * CIRCLE);
+    ((spot - here).with_y(0.0).length() > 0.1).then_some(spot)
+}
+
 /// Where to go to be in `region` when its marker stands at `at`: the
 /// nearest spot to it with [`ARRIVE`] and a metre round it all inside, as
 /// she stops that near where she is going. A marker may stand on the
@@ -1150,6 +1160,10 @@ pub struct Autoplay {
     /// Every region she has been kept within this contract (by guid): an
     /// "enter" watch on one of these is a boundary to go back into.
     pub boundaries: std::collections::HashSet<u32>,
+    /// Regions the scripts first waited for her to come into: places where
+    /// something starts, which end it as she leaves, no bounds of hers
+    /// ([`Autoplay::sort_regions`]).
+    triggers: std::collections::HashSet<u32>,
     /// The objects the scripts wait to die, and where (what they score).
     pub death_watched: Vec<(u32, Vec3)>,
     /// Seconds standing still at the wheel on its side or its roof.
@@ -2339,6 +2353,31 @@ impl Autoplay {
     }
 
     /// What to do next, and words for the log.
+    /// The regions she is to keep within, of those the scripts watch her
+    /// leave (`exits`) and come into (`entries`): the bounds of her contract
+    /// are watched on "exit" from the first (`MrxMissionBoundary`,
+    /// `MrxShootingGallery`), and on "enter" only once she has left them;
+    /// those are gone back into. One watched on "enter" first only starts
+    /// something: AllCon002's `Reg_AllCon002_Strikes` brings the Chinese
+    /// airstrikes down on her while she is in it and calls them off as she
+    /// leaves. Kept in it on the 12-15 nightly, she stood at its edge, short
+    /// of the launchers, till Caracas fell, twice.
+    pub fn sort_regions(&mut self, exits: Vec<Keep>, entries: Vec<Keep>) -> Vec<Keep> {
+        let mut keep: Vec<Keep> = exits
+            .into_iter()
+            .filter(|k| !self.triggers.contains(&k.guid))
+            .collect();
+        self.boundaries.extend(keep.iter().map(|k| k.guid));
+        for k in entries {
+            if !self.boundaries.contains(&k.guid) {
+                self.triggers.insert(k.guid);
+            } else if !keep.iter().any(|h| h.guid == k.guid) {
+                keep.push(k);
+            }
+        }
+        keep
+    }
+
     /// The goal chosen (`chosen`), by way of the HQ's exit when she is in
     /// an HQ and it is outside ([`hq_leg`]).
     fn by_hq_exit(&self, here: Vec3, chosen: (Goal, String)) -> (Goal, String) {
@@ -3718,7 +3757,10 @@ impl Autoplay {
                 return Intent::default();
             }
             let a = (self.clock - since) * 0.6;
-            target = at + Vec3::new(a.sin(), 0.0, a.cos()) * CIRCLE;
+            match circle_spot(&self.keep, here, at, a) {
+                Some(spot) => target = spot,
+                None => return Intent::default(),
+            }
         }
         let Some(p) = game.scene.player.as_ref() else {
             return Intent::default();
@@ -8626,6 +8668,69 @@ mod tests {
             matches!(use_step(3.0, 4.0, false, false), UseStep::CloseIn(a) if (a - USE_FROM * 0.6).abs() < 1e-6)
         );
         assert_eq!(use_step(3.5, 4.0, true, false), UseStep::Press);
+    }
+
+    #[test]
+    fn circling_a_place_she_stays_inside_her_bounds() {
+        let h = 8.0;
+        let keep = [Keep {
+            guid: 1,
+            region: m2_assets::region::Region {
+                flags: 0,
+                unk_0x04: 0,
+                corners: vec![[-h, -h], [h, -h], [h, h], [-h, h]],
+            },
+            centre: [0.0, 0.0],
+            yaw: 0.0,
+        }];
+        // Her place by a corner, 3 m from both edges; a minute at a run,
+        // 6 m/s, as `walk` has her go round it.
+        let at = Vec3::new(-5.0, 0.0, 5.0);
+        let (mut here, mut stood) = (at, 0);
+        for k in 0..3600 {
+            let t = k as f32 / 60.0;
+            match circle_spot(&keep, here, at, t * 0.6) {
+                Some(to) => here += (to - here).normalize() * 0.1,
+                None => stood += 1,
+            }
+            assert!(keep[0].holds(here), "out at {here} after {t:.1} s");
+        }
+        assert!(stood > 0 && stood < 3600, "stood {stood} steps of 3600");
+        // Without bounds she circles as ever.
+        let free = circle_spot(&[], at, at, 0.0).unwrap();
+        assert!((free.distance(at) - CIRCLE).abs() < 1e-3);
+    }
+
+    // AllCon002's airstrike region is watched on "enter", then on "exit"
+    // while she is in it: she may leave it. PmcCon018's bounds are watched
+    // on "exit" first: kept, and gone back into once left.
+    #[test]
+    fn a_region_first_waited_for_is_no_boundary() {
+        let region = |guid| Keep {
+            guid,
+            region: m2_assets::region::Region {
+                flags: 0,
+                unk_0x04: 0,
+                corners: Vec::new(),
+            },
+            centre: [0.0, 0.0],
+            yaw: 0.0,
+        };
+        let guids = |k: Vec<Keep>| k.iter().map(|k| k.guid).collect::<Vec<_>>();
+        let (strikes, bounds) = (0x134dcb, 0x1400f3);
+        let mut auto = Autoplay::default();
+        assert_eq!(
+            guids(auto.sort_regions(vec![region(bounds)], vec![region(strikes)])),
+            [bounds]
+        );
+        assert_eq!(
+            guids(auto.sort_regions(vec![region(bounds), region(strikes)], vec![])),
+            [bounds]
+        );
+        assert_eq!(
+            guids(auto.sort_regions(vec![region(strikes)], vec![region(bounds)])),
+            [bounds]
+        );
     }
 
     // b3r: stuck driving against a building at the start, she passed 40

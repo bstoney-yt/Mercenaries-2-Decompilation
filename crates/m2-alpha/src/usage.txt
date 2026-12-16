@@ -317,9 +317,10 @@ m2-alpha [options]
                          foot at 0/4/8/12 m/s; the 360 proxy contact damage; PASS/FAIL
   --autoplay-check <s>   check: one of the autoplayer's rules in a spawned
                          scene, no contract: crossing (she gives way to
-                         traffic, not to a crew that fights her), hop (back,
-                         off the road), standing-by (no vehicle for a place
-                         with nothing named to bring);
+                         traffic, not to a crew that fights her), region (out
+                         of one she came into, not her bounds), hop (back, off
+                         the road), standing-by (no vehicle for a place with
+                         nothing named to bring);
                          prints autoplay-check: PASS or FAIL
   --gravity-check        check: (turns on --drive) the physics world's gravity
                          against the 360's 9.0 m/s^2: a block dropped 20 m,
