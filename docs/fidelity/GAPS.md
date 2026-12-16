@@ -1469,6 +1469,17 @@ own bold and italic face, so the text needs no per-run style.
 
 Layer `Anchor` component (table 0x83653630, read by 0x823ED9D8 and applied by 0x822D7310 from AI setup 0x822BB608/0x822D7778). **Ported (2026-12-09):** `AnchorDist` anchors a placed person about their place (`population::anchor_dists`, `WorldIndex::anchors`, the entity's own record else its template's; 1,099 layer records in 196 layers, 553 template records; most 0, which holds the spot). The scripts' `Ai.Anchor` and a type-3 spawner's anchor come first. **`AnchorResetDist` ported (2026-12-09):** the anchor update (0x822D7498) moves an anchor with no anchor object to where its AI stands once the AI is that far from it (squared, three axes). Layer and template anchors carry it (`population::anchor_resets`, `Anchor::reset`); 0 means the anchor follows the AI. The same update sets the off bit 0x40 when `bCanScriptDisable` (0x20) and a script request (0x80) are both set, and re-anchors while 0x822B1780 holds (not traced). **Still open:** the six flags (bCanScriptDisable, bPercieveThreat, bThreatIsAware, bEnemyShouts, bExplosion, bThreatWithinRange) and `ThreatRange` are stored by 0x822D7310 at the anchor's +0x18..+0x20, but every reader of the flag byte found (+0x7C4: 0x822B1BD0, 0x822D0188, 0x822D7D50, 0x822D9C10, 0x82313CF0) tests only bit 0x40 (anchor off); their readers are not traced, so an anchored person is never released by a threat here. Every record in the install has the flags clear and `ThreatRange` 0, so no authored anchor asks for it.
 
+### I2
+
+Placed people's own `Ai` records aren't read (2026-12-16). 1,064 placed
+entities in `vz.wad` carry one; we give each its template's. They differ
+mostly in combat and pursue speed (about 1,000 each), accuracy (942),
+aggression (607) and offensiveness (335): many placed VZ, Allied and Chinese
+soldiers have combat and pursue speeds of 1.0 where their template has 0.3
+and 0.6. Two fields set to -1 on most of them (`4cdeb6a5`, `cf532e56`) are
+not decoded. Their own `AiBehavior`, `Perception` and `Stimulus` are read
+(`Own` in `crates/m2-engine/src/ai.rs`).
+
 ## Still invented (2026-12-01, refreshed 2026-12-08)
 
 One line per stand-in that is on `main` or in an open PR, with the PR that
