@@ -4435,6 +4435,11 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
         };
         values([guid_value(g)])
     })?;
+    // Scripts also call it bare. From the 360 code: the `Pg` library's line
+    // of Lua (0x820D7358) makes the global once its functions are in.
+    // `GetAllGuidsByName` gets one too there; we have no such native, and no
+    // script calls it.
+    globals.raw_set("GetGuidByName", pg.get::<Function>("GetGuidByName")?)?;
     // A copy of a template (a name or guid) in front of a character, as
     // supply drops make their cargo: template, distance, height, then
     // flags. From the 360 code (0x82336e58): distance 10 and height 1 when
@@ -7797,6 +7802,23 @@ fn lua_int(i: mlua::Integer) -> i64 {
 mod tests {
     use super::*;
     use crate::script::ScriptHost;
+
+    #[test]
+    fn get_guid_by_name_is_a_global_too() {
+        // OilCon002 tells the oil company to spare the van's driver this way.
+        let host = ScriptHost::new().unwrap();
+        let world = Shared::default();
+        install(host.lua(), &world).unwrap();
+        world
+            .borrow_mut()
+            .insert(0x40, Object::new("Van", [0.0; 3]));
+        let same: bool = host
+            .lua()
+            .load("return GetGuidByName('Van') ~= nil and GetGuidByName('Van') == Pg.GetGuidByName('Van')")
+            .eval()
+            .unwrap();
+        assert!(same);
+    }
 
     #[test]
     fn by_name_finds_what_a_scan_finds_as_objects_come_go_and_are_renamed() {
