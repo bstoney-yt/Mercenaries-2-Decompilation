@@ -64,7 +64,29 @@ pub fn from_install(install: &Path, jobs: bool) -> anyhow::Result<Vec<String>> {
     if jobs {
         ids.extend(ids_in(&scripts, "Job"));
     }
-    Ok(ids)
+    Ok(bot_tested(ids))
+}
+
+/// The contracts the night leaves out, played by hand instead: the timed
+/// races and the wagers, which autoplay can't be expected to manage.
+/// `run --only` still plays one by name.
+pub const NOT_BOT_TESTED: [&str; 11] = [
+    "AllCon008",
+    "ChiCon008",
+    "GurCon003",
+    "MecCon001",
+    "OilCon005",
+    "PirCon001",
+    "PmcCon015",
+    "PmcCon016",
+    "PmcCon031",
+    "PmcCon032",
+    "PmcCon033",
+];
+
+fn bot_tested(mut ids: Vec<String>) -> Vec<String> {
+    ids.retain(|id| !NOT_BOT_TESTED.contains(&id.as_str()));
+    ids
 }
 
 /// The night's order: contracts never played first (in story order), then
@@ -106,4 +128,16 @@ pub fn alpha_args(id: &str, install: &Path, picture: &Path, mission_seconds: u32
         a.push(id.into());
     }
     a
+}
+
+#[cfg(test)]
+mod not_bot_tested_tests {
+    use super::bot_tested;
+
+    #[test]
+    fn races_and_wagers_are_left_out_of_the_night() {
+        let ids = ["MecCon001", "ChiCon001", "PmcCon033", "PmcCon003"];
+        let left = bot_tested(ids.map(String::from).to_vec());
+        assert_eq!(left, ["ChiCon001", "PmcCon003"]);
+    }
 }
