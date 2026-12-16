@@ -3421,12 +3421,25 @@ fn render_frame(
     hud: Option<&mut ui::Hud>,
     world: bool,
 ) -> anyhow::Result<()> {
+    let focus = game.focus();
+    render_around(backend, game, focus, (fov, aspect), hud, world)
+}
+
+/// As [`render_frame`], the world streamed in round `focus` whatever the
+/// camera sees.
+fn render_around(
+    backend: &mut WgpuBackend,
+    game: &mut Game,
+    focus: m2_math::glam::Vec3,
+    (fov, aspect): (f32, f32),
+    hud: Option<&mut ui::Hud>,
+    world: bool,
+) -> anyhow::Result<()> {
     game.lens = (fov, aspect);
     let mut view = game.view(fov, aspect);
     if game.scene.world.is_some() {
         view.lighting.fog_density = 0.00025;
     }
-    let focus = game.focus();
     warmup::step(backend);
     spans::time("stream", || game.scene.update(backend, focus))?;
     log_gpu_memory(backend, game);
@@ -5465,7 +5478,10 @@ fn write_ppm(backend: &WgpuBackend, out: &std::path::Path) -> anyhow::Result<()>
 
 /// A picture of a delivery, from 30 m off its drop point `to` on her
 /// side and 6 m up (clear of the ground there), looking at `at`; written
-/// to `out`, the camera going back to her after.
+/// to `out`, the camera going back to her after. The world stays streamed
+/// in round her: round a delivery 3.4 km off, the ground went from under
+/// her and the soldiers by her, and they fell through (GurCon005 on the
+/// 12-16 nightly). One so far off shows little but itself.
 #[allow(clippy::too_many_arguments)]
 fn delivery_picture(
     backend: &mut WgpuBackend,
@@ -5493,9 +5509,10 @@ fn delivery_picture(
         eye
     });
     let (on_foot, camera) = (game.on_foot, game.camera);
+    let hers = game.focus();
     game.on_foot = false;
     game.camera = FlyCamera::looking_at(eye, at);
-    render(backend, game, fov, aspect, None)?;
+    render_around(backend, game, hers, (fov, aspect), None, true)?;
     let written = write_ppm(backend, out);
     game.on_foot = on_foot;
     game.camera = camera;
