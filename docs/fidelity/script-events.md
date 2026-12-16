@@ -133,9 +133,23 @@ For each bus channel, while the bus has unread messages:
 
 A message that comes while its bus is full is dropped: the posts of human
 states (0x824238D0) and weapon events (0x82287110) compare the bus's count
-with 1,024, the post of context actions (0x82436DD8) with 10. The clip
-events' bus (0x83209A20) holds 256 by its buffer's size (inferred: its
-post's own comparison was not read).
+with 1,024, the post of context actions (0x82436DD8) with 10, and the post
+of clip events (0x824102A0, which is handed its bus 0x83209A20 by its
+callers 0x8240F0E0 and 0x8280F398) with 256.
+
+A callback runs at once, inside the walk (0x8234B6B0), and a new event goes
+to the head of its channel's list (0x8234A610). So what a callback makes
+can be heard in the same frame:
+
+- An event on a later channel, the polled one included, is tested this
+  frame. A timer made by a bus or post callback counts this frame's time
+  (0x82355480).
+- A post made by a bus or post callback is heard this frame: the dispatch
+  reads channel 16 until it is empty.
+- An event on the channel being walked hears that channel's next batch, if
+  there is one this frame.
+- An event on an earlier channel, and anything a polled callback makes or
+  posts, waits for the next frame.
 
 The polled channel (7) is last. Each event in it is tested once, with the
 frame time, and fires if its test passes.
@@ -212,6 +226,8 @@ clock object at `*0x8313418C` holds them:
 - Callbacks run channel by channel in the order above, newest first in
   each channel, the posts then the polled kinds last.
 - `Event.Post` holds 60 a frame.
+- A callback runs as its event fires, inside the walk, so what it makes or
+  posts can be heard the same frame, by the rules above.
 - `TimerRelative`'s second parameter true counts real time.
 - Create's last argument true keeps the event through a level load
   (`Events::drop_unkept`).
@@ -223,9 +239,6 @@ Still different:
   `ShowSaveIcon`, `HideSaveIcon`) stay `Event` names. On the 360 they
   are the engine's own GUI event tables (`EventType`), which
   `Widget:SetEventHandler` files under `WidgetManager.WidgetEventIndex`.
-- The port checks each event once an update before any callback runs.
-  On the 360 an event a callback makes on a later channel is tested the
-  same frame.
 - `HumanStateTransition`, `WeaponEvent`, `AnimationEvent` and
   `ContextAction` are told message by message, as on the 360. The other
   bus kinds still compare the world with the last update.
