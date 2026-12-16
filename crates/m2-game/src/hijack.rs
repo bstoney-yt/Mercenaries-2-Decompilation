@@ -491,7 +491,7 @@ pub fn install(host: &ScriptHost, world: &Shared) -> mlua::Result<()> {
     })?;
     add(&human, "ForceExitSeatNoSnap", |w, _, a| {
         if let Some(guid) = id(a.first()) {
-            w.set_aboard(guid, None, false);
+            w.set_aboard(guid, None);
             w.commands.push(Command::ExitVehicle(guid));
         }
         Ok(MultiValue::new())
@@ -723,7 +723,7 @@ pub fn install(host: &ScriptHost, world: &Shared) -> mlua::Result<()> {
             && let Some(o) = w.objects.get_mut(&hero)
         {
             o.not_driving = false;
-            w.set_aboard(hero, Some(vehicle), false);
+            w.set_aboard(hero, Some(vehicle));
             w.riders.push(hero);
         }
         w.commands

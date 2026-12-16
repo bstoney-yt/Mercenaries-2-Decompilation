@@ -21,7 +21,7 @@ pub use m2_engine::heli_land::DropZone;
 use m2_math::glam::Vec3;
 use mlua::{Function, Lua, MultiValue, Table, Value};
 
-use crate::events::{Message, SeatMove, World};
+use crate::events::{Death, Message, SeatMove, SeatSpot, SeatStep, World};
 use crate::script::safe_function;
 use crate::watched::Watched;
 
@@ -330,9 +330,9 @@ pub struct Object {
     /// scripts' helicopter as a passenger. Never its driver
     /// ([`ScriptWorld::driver_of`]).
     pub not_driving: bool,
-    /// It got in (or out) at once, put there by a script, rather than
-    /// climbing in itself: seat events tell the two apart.
-    pub seated_instantly: bool,
+    /// The seat it comes into the world in, by its `SeatLink` `Name`
+    /// (hashed), when its vehicle's crew names one.
+    pub comes_in_seat: Option<u32>,
     pub player_controlled: bool,
     /// Simulated near the player rather than hibernating
     /// ([`ScriptWorld::update_hibernation`]).
@@ -1892,6 +1892,9 @@ pub struct ScriptWorld {
     /// Who else rides each template's vehicle (its other `Rider`
     /// records): a `(Full)` vehicle spawned comes with them too.
     pub template_passengers: HashMap<String, Vec<String>>,
+    /// Each vehicle template's seats, by name in lower case
+    /// ([`crate::vehicle_seats::template_seats`]).
+    pub template_seats: HashMap<String, Vec<crate::vehicle_seats::SeatRow>>,
     /// Every layer entity's place, loaded or not; and the layers' markers'
     /// guids by name in lower case ([`crate::mission::Entity::is_marker`]):
     /// `Pg.GetGuidByName` finds markers (landing zones) of layers that
@@ -2168,33 +2171,77 @@ impl ScriptWorld {
         Some(answer)
     }
 
-    /// Object `guid` is now aboard `vehicle`, or out of any, and the seat
-    /// events are told: out of the one it was in, then into the new one.
-    /// `instantly` when a script puts it there. The player gives up or
-    /// takes the controls of her character with it.
+    /// Object `guid` is now aboard `vehicle`, at its controls unless it is
+    /// [`Object::not_driving`], or out of any ([`Self::change_seat`]). One
+    /// already aboard keeps its seat.
+    pub fn set_aboard(&mut self, guid: u32, vehicle: Option<u32>) {
+        let Some(o) = self.objects.get(&guid) else {
+            return;
+        };
+        if o.vehicle == vehicle {
+            return;
+        }
+        let driving = !o.not_driving;
+        self.change_seat(guid, vehicle, |seats| {
+            if let Some(v) = vehicle {
+                seats.sit(guid, v, None, driving);
+            }
+        });
+    }
+
+    /// Object `guid` is now aboard `vehicle`, in the seat `sit` puts it
+    /// in, or out of any, and the seat events are told: out of the seat it
+    /// was in, then into the new one. The player gives up or takes the
+    /// controls of her character with it.
     ///
-    /// From the 360 code: getting in posts a seat message of type 3 and
-    /// getting out one of type 7 (0x82174E58), and her controls change
-    /// hands with a message each (0x8243A398, 0x824385F8). The order of
-    /// those two is inferred: what she leaves, then what she takes.
-    pub fn set_aboard(&mut self, guid: u32, vehicle: Option<u32>, instantly: bool) {
+    /// From the 360 code: getting in posts a seat message of type 3
+    /// (0x822A0958) and getting out one of type 7 (0x822A2648), each by
+    /// seat; put in another seat, even of the same vehicle, it is put out
+    /// of its own first (0x822A03F8). Her controls change hands with a
+    /// message each (0x8243A398, 0x824385F8); the order of those two is
+    /// inferred: what she leaves, then what she takes.
+    pub(crate) fn change_seat(
+        &mut self,
+        guid: u32,
+        vehicle: Option<u32>,
+        sit: impl FnOnce(&mut crate::vehicle_seats::Seats),
+    ) {
+        if !self.objects.contains_key(&guid) {
+            return;
+        }
+        crate::vehicle_seats::in_vehicle(self, guid);
+        let from = self.seats.spot(guid);
+        if let Some(v) = vehicle {
+            self.give_seats(v);
+            sit(&mut self.seats);
+        } else {
+            self.seats.leave(guid);
+        }
+        let to = self.seats.spot(guid);
         let Some(o) = self.objects.get_mut(&guid) else {
             return;
         };
         let was = std::mem::replace(&mut *o.vehicle, vehicle);
-        o.seated_instantly = instantly;
-        if was == vehicle {
+        if was == vehicle && from == to {
             return;
         }
-        for (v, into) in [(was, false), (vehicle, true)] {
-            if let Some(v) = v {
-                self.queues.post(Message::Seat(SeatMove {
-                    rider: guid,
-                    vehicle: v,
-                    into,
-                    instantly,
-                }));
-            }
+        if let Some(vehicle) = was {
+            self.queues.post(Message::Seat(SeatMove {
+                rider: guid,
+                vehicle,
+                step: SeatStep::Out,
+                to: from,
+                from,
+            }));
+        }
+        if let Some(vehicle) = vehicle {
+            self.queues.post(Message::Seat(SeatMove {
+                rider: guid,
+                vehicle,
+                step: SeatStep::In,
+                to,
+                from: SeatSpot::default(),
+            }));
         }
         if Some(guid) == self.player && was.is_some() != vehicle.is_some() {
             let (left, taken) = if vehicle.is_some() {
@@ -2204,6 +2251,49 @@ impl ScriptWorld {
             };
             self.queues.post(Message::Controls(left, false));
             self.queues.post(Message::Controls(taken, true));
+        }
+    }
+
+    /// `rider` moves over to `seat` of the vehicle it sits in, if `go`
+    /// lets it, and the seat events are told. From the 360 code: one
+    /// message of type 0xB, with the seat entered and the seat left
+    /// (0x822A7198).
+    pub(crate) fn move_over<E>(
+        &mut self,
+        rider: u32,
+        seat: u32,
+        go: impl FnOnce(&mut crate::vehicle_seats::Seats) -> Result<(), E>,
+    ) -> Result<(), E> {
+        crate::vehicle_seats::in_vehicle(self, rider);
+        let from = self.seats.spot(rider);
+        go(&mut self.seats)?;
+        let to = self.seats.spot(rider);
+        if let Some(s) = self.seats.get(seat) {
+            let (vehicle, driver) = (s.vehicle, s.params.driver);
+            if let Some(o) = self.objects.get_mut(&rider) {
+                o.not_driving = !driver;
+            }
+            self.queues.post(Message::Seat(SeatMove {
+                rider,
+                vehicle,
+                step: SeatStep::Over,
+                to,
+                from,
+            }));
+        }
+        Ok(())
+    }
+
+    /// Gives `vehicle` its template's seats, if it has none yet and its
+    /// template is known to have some.
+    pub(crate) fn give_seats(&mut self, vehicle: u32) {
+        if self.seats.has(vehicle) {
+            return;
+        }
+        let name =
+            (self.placed_as.get(&vehicle)).or_else(|| self.objects.get(&vehicle).map(|o| &o.name));
+        if let Some(rows) = name.and_then(|n| self.template_seats.get(&n.to_ascii_lowercase())) {
+            self.seats.add(vehicle, rows.iter().cloned());
         }
     }
 
@@ -2225,7 +2315,7 @@ impl ScriptWorld {
         }
         let killer = o.killer;
         self.queues.post(Message::Hurt(guid));
-        self.queues.post(Message::Died(guid, killer));
+        self.queues.post(Message::Died(Death::of(guid, killer)));
         true
     }
 
@@ -2268,18 +2358,29 @@ impl ScriptWorld {
         let key = name_key(&object.name);
         let kept = self.names_in_step();
         self.labels_changed();
-        let seated = (*object.vehicle, object.seated_instantly);
+        let seated = (*object.vehicle, object.comes_in_seat);
         if self.objects.insert(guid, object).is_some() {
             self.hib.forget(guid);
         }
         self.hib.came.push(guid);
-        if let (Some(vehicle), instantly) = seated {
+        if let (Some(vehicle), name) = seated {
             self.riders.push(guid);
+            self.give_seats(vehicle);
+            // With no seat named, the first aboard drives.
+            let drives = if self.seats.has(vehicle) {
+                self.seats.by_type(vehicle, b'd', true).is_some()
+            } else {
+                !self.riders.iter().any(|&r| {
+                    r != guid && (self.objects.get(&r)).is_some_and(|o| o.vehicle == Some(vehicle))
+                })
+            };
+            self.seats.sit(guid, vehicle, name, drives);
             self.queues.post(Message::Seat(SeatMove {
                 rider: guid,
                 vehicle,
-                into: true,
-                instantly,
+                step: SeatStep::In,
+                to: self.seats.spot(guid),
+                from: SeatSpot::default(),
             }));
         }
         self.names_stepped(kept, |by| by.entry(key).or_default().push(guid));
@@ -2293,6 +2394,7 @@ impl ScriptWorld {
         let gone = self.objects.remove(&guid);
         if let Some(o) = &gone {
             self.queues.post(Message::Removed(guid));
+            self.seats.leave(guid);
             // Its own relations go with it (inferred: the 360 keeps them
             // by the object): loaded again, it is regarded as its army.
             let own = RelationSide::One(guid);
@@ -2339,34 +2441,65 @@ impl ScriptWorld {
         }
     }
 
-    /// Puts `guid` aboard `vehicle` (`seated_instantly` as `instant`), if
-    /// it is an object.
-    pub fn put_aboard(&mut self, guid: u32, vehicle: u32, instant: bool) {
-        self.seat(guid, vehicle, instant, false);
+    /// Puts `guid` aboard `vehicle`: at its controls, or as a passenger when
+    /// somebody else drives it.
+    pub fn put_aboard(&mut self, guid: u32, vehicle: u32) {
+        let driven = self.driver_of(vehicle).is_some_and(|d| d != guid);
+        self.seat(guid, vehicle, driven);
     }
 
-    /// Puts `guid` aboard `vehicle` as [`Self::put_aboard`], `not_driving`
-    /// when it takes a seat other than the driver's ([`Object::not_driving`]).
-    pub fn seat(&mut self, guid: u32, vehicle: u32, instant: bool, not_driving: bool) {
-        self.seat_named(guid, vehicle, instant, not_driving, None);
+    /// Puts `guid` aboard `vehicle`, `not_driving` when it takes a seat
+    /// other than the driver's ([`Object::not_driving`]).
+    pub fn seat(&mut self, guid: u32, vehicle: u32, not_driving: bool) {
+        self.seat_named(guid, vehicle, not_driving, None);
     }
 
     /// [`Self::seat`] in the seat named `name` (its `SeatLink` `Name`,
-    /// hashed), when the vehicle has one so named.
-    pub fn seat_named(
-        &mut self,
-        guid: u32,
-        vehicle: u32,
-        instant: bool,
-        not_driving: bool,
-        name: Option<u32>,
-    ) {
-        if let Some(o) = self.objects.get_mut(&guid) {
-            o.not_driving = not_driving;
-            self.set_aboard(guid, Some(vehicle), instant);
-            self.riders.push(guid);
-            self.seats.sit(guid, vehicle, name, !not_driving);
+    /// hashed), when the vehicle has one so named. One already aboard, in
+    /// such a seat, keeps it.
+    pub fn seat_named(&mut self, guid: u32, vehicle: u32, not_driving: bool, name: Option<u32>) {
+        let Some(o) = self.objects.get_mut(&guid) else {
+            return;
+        };
+        let stays = name.is_none() && o.vehicle == Some(vehicle) && o.not_driving == not_driving;
+        o.not_driving = not_driving;
+        if stays {
+            return;
         }
+        self.riders.push(guid);
+        self.change_seat(guid, Some(vehicle), |seats| {
+            seats.sit(guid, vehicle, name, !not_driving);
+        });
+    }
+
+    /// Puts `guid` aboard `vehicle` in a seat of `kind` (`d`, `p`, `g`,
+    /// `c`), as `Vehicle.Enter` names it.
+    fn seat_by_type(&mut self, guid: u32, vehicle: u32, kind: u8) {
+        let Some(o) = self.objects.get_mut(&guid) else {
+            return;
+        };
+        o.not_driving = seat_not_driving(kind);
+        self.riders.push(guid);
+        self.change_seat(guid, Some(vehicle), |seats| {
+            seats.sit_by_type(guid, vehicle, kind);
+        });
+    }
+
+    /// Puts `guid` aboard `vehicle` in `seat`, its driver's if `driver`;
+    /// false if somebody else sits there.
+    pub(crate) fn seat_at(&mut self, guid: u32, vehicle: u32, seat: u32, driver: bool) -> bool {
+        let Some(o) = self.objects.get_mut(&guid) else {
+            return false;
+        };
+        if self.seats.rider_in(seat).is_some_and(|r| r != guid) {
+            return false;
+        }
+        o.not_driving = !driver;
+        self.riders.push(guid);
+        self.change_seat(guid, Some(vehicle), |seats| {
+            seats.move_to(guid, seat);
+        });
+        true
     }
 
     /// The vehicle `guid` drives.
@@ -2513,7 +2646,6 @@ impl ScriptWorld {
             let pilot = self.spawn_guid();
             let mut o = Object::new(&driver, position);
             *o.vehicle = Some(guid);
-            o.seated_instantly = true;
             self.insert(pilot, o);
             self.commands.push(Command::Spawn {
                 guid: pilot,
@@ -2544,7 +2676,6 @@ impl ScriptWorld {
                 let g = self.spawn_guid();
                 let mut o = Object::new(&rider, position);
                 *o.vehicle = Some(guid);
-                o.seated_instantly = true;
                 if let Some(l) = self.template_labels.get(&rider.to_ascii_lowercase()) {
                     o = o.with_label_hashes(l.iter().copied());
                 }
@@ -3044,11 +3175,8 @@ pub type Shared = Rc<RefCell<ScriptWorld>>;
 /// `Vehicle.GetRiders` (0x82346530) reads the same letters as roles:
 /// `d` driver, `g` gunner, `c` commander, `p` passenger. Anything else
 /// (no seat given) is left as it was: it may be the driver.
-fn seat_not_driving(seat: &str) -> bool {
-    matches!(
-        seat.as_bytes().first().map(u8::to_ascii_lowercase),
-        Some(b'p' | b'g' | b'c')
-    )
+fn seat_not_driving(kind: u8) -> bool {
+    matches!(kind.to_ascii_lowercase(), b'p' | b'g' | b'c')
 }
 
 /// Reports that `guid` reached `at` (its AI goal's location): it, its
@@ -5860,8 +5988,7 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
             if let Some(o) = w.objects.get_mut(&guid) {
                 o.not_driving = false;
             }
-            w.set_aboard(guid, None, false);
-            w.seats.leave(guid);
+            w.set_aboard(guid, None);
             w.commands.push(Command::ExitVehicle(guid));
         }
         values([])
@@ -5876,9 +6003,8 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
             _ => String::new(),
         };
         let instant = matches!(a.get(3), Some(Value::Boolean(true)));
-        // The seat is named by its type's letter (`d`, `p`, `g`, `c`): the
-        // first free seat of that type, else the first of it.
-        let kind = seat.as_bytes().first().copied().unwrap_or(b'd');
+        // The seat is named by its type's letter (`d`, `p`, `g`, `c`).
+        let kind = (seat.as_bytes().first()).map_or(b'd', u8::to_ascii_lowercase);
         // Its seat move is a getting in ("e"), instant or not. From the 360
         // code: `lua_Vehicle_Enter` (0x82347558) seats an instant rider by
         // 0x822A03F8, whose 0x822A0958 posts the seat message of kind 3,
@@ -5889,14 +6015,7 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
         // waits for `{hero, uCar, "d", "e"}` before its assets count as
         // loaded: read as "i", the wait never fired and a Retry after its
         // checkpoint left the contract unstarted (the 11-27 diagnostic run).
-        w.seat(guid, vehicle, false, seat_not_driving(&seat));
-        if let Some(s) = w
-            .seats
-            .by_type(vehicle, kind, true)
-            .or_else(|| w.seats.by_type(vehicle, kind, false))
-        {
-            w.seats.move_to(guid, s);
-        }
+        w.seat_by_type(guid, vehicle, kind);
         w.commands.push(Command::EnterVehicle {
             guid,
             vehicle,
@@ -6409,7 +6528,7 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
                 *o.position = position;
                 o.rotation = None;
             }
-            w.set_aboard(g, None, false);
+            w.set_aboard(g, None);
             w.commands.push(Command::ExitVehicle(g));
             w.commands.push(Command::Move { guid: g, position });
         }
@@ -9468,10 +9587,10 @@ mod tests {
         events.update_shared(0.1, &world);
         assert!(seen(&host).is_empty());
         // Not of the label: nothing.
-        world.borrow_mut().seat(90, 50, false, false);
+        world.borrow_mut().seat(90, 50, false);
         events.update_shared(0.1, &world);
         assert!(seen(&host).is_empty());
-        world.borrow_mut().seat(250, 50, false, false);
+        world.borrow_mut().seat(250, 50, false);
         let errors = events.update_shared(0.1, &world);
         assert!(
             errors.is_empty(),
@@ -9481,12 +9600,13 @@ mod tests {
                 .map(|e| e.error.to_string())
                 .collect::<Vec<_>>()
         );
-        assert_eq!(seen(&host), ["in"]);
+        // "exit" names `e` too, so it hears the getting in (0x82351A80).
+        assert_eq!(seen(&host), ["out", "in"]);
         // Out again, and the list made afresh by the next hibernation pass.
-        world.borrow_mut().set_aboard(250, None, false);
+        world.borrow_mut().set_aboard(250, None);
         world.borrow_mut().update_hibernation_by(STILL);
         events.update_shared(0.1, &world);
-        assert_eq!(seen(&host), ["in", "out"]);
+        assert_eq!(seen(&host), ["out", "in", "out"]);
     }
 
     #[test]
@@ -9522,7 +9642,7 @@ mod tests {
         };
         for (vehicle, want) in [(70, "car"), (71, "apc"), (72, "truck")] {
             host.lua().load("seen = {}").exec().unwrap();
-            world.borrow_mut().put_aboard(1, vehicle, false);
+            world.borrow_mut().put_aboard(1, vehicle);
             events.update_shared(0.1, &world);
             assert_eq!(seen(&host), [want], "in {vehicle}");
             *world.borrow_mut().objects.get_mut(&1).unwrap().vehicle = None;
@@ -11069,7 +11189,7 @@ mod tests {
             (id(Some(&v.0)).unwrap(), v.1)
         };
         assert_eq!(pilot, PILOT);
-        world.borrow_mut().seat(1, copter, false, true);
+        world.borrow_mut().seat(1, copter, true);
         let (driver, passengers, others): (String, i64, i64) = host
             .lua()
             .load(
@@ -11096,8 +11216,7 @@ mod tests {
             .unwrap();
         let j = id(Some(&jeep)).unwrap();
         assert_eq!(world.borrow().driver_of(j), Some(1));
-        assert!(seat_not_driving("p") && seat_not_driving("G") && !seat_not_driving("d"));
-        assert!(!seat_not_driving(""));
+        assert!(seat_not_driving(b'p') && seat_not_driving(b'G') && !seat_not_driving(b'd'));
     }
 
     #[test]
@@ -11165,7 +11284,7 @@ mod tests {
             [
                 vec![Message::Hurt(50)],
                 vec![],
-                vec![Message::Died(50, None)]
+                vec![Message::Died(Death::of(50, None))]
             ]
         );
         host.lua()

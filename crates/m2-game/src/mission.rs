@@ -466,6 +466,9 @@ pub struct GameData {
     /// name them (`"Ka29b (Full)"`: the soldiers a soldier delivery
     /// brings), by the template's name in lower case.
     pub template_passengers: HashMap<String, Vec<String>>,
+    /// Vehicle templates' seats, by name in lower case
+    /// ([`crate::vehicle_seats::template_seats`]).
+    pub template_seats: HashMap<String, Vec<crate::vehicle_seats::SeatRow>>,
     /// Weapon templates' `MaxAmmoReserve` and which are thrown, by name in
     /// lower case ([`crate::inventory::read`]).
     pub max_reserve: HashMap<String, u32>,
@@ -577,6 +580,7 @@ impl GameData {
                     data.template_ai_flags = crate::api::template_ai_flags(&db);
                     data.template_children = crate::links::template_children(&db);
                     data.template_nodes = crate::node_damage::template_nodes(&db);
+                    data.template_seats = crate::vehicle_seats::template_seats(&db);
                     template_scripts = db.hashes("ObjectScript");
                     template_script_data = script_data(&db);
                     template_alarms = carriers(&db, "Alarm");
@@ -917,6 +921,7 @@ impl Mission {
             template_names,
             template_drivers,
             template_passengers,
+            template_seats,
             max_reserve,
             thrown,
             relations,
@@ -955,6 +960,7 @@ impl Mission {
             w.template_names = template_names;
             w.template_drivers = template_drivers;
             w.template_passengers = template_passengers;
+            w.template_seats = template_seats;
             w.inventory.max_reserve = max_reserve;
             w.inventory.thrown = thrown;
             for e in layers.values().flatten() {
@@ -2023,15 +2029,48 @@ impl Mission {
         }
     }
 
-    /// Puts the player in a vehicle (or out of one, with `None`): seat
-    /// events fire on the next tick.
+    /// Puts the player at the controls of a vehicle (or out of one, with
+    /// `None`): seat events fire on the next tick.
     pub fn ride(&mut self, vehicle: Option<u32>) {
+        match vehicle {
+            Some(v) => self.ride_in(v, None, None),
+            None => {
+                let mut w = self.world.borrow_mut();
+                if let Some(o) = w.objects.get_mut(&PLAYER)
+                    && o.vehicle.is_some()
+                {
+                    o.not_driving = false;
+                    w.set_aboard(PLAYER, None);
+                }
+            }
+        }
+    }
+
+    /// Puts the player in `vehicle`, in the seat named `seat` (its
+    /// `SeatLink` `Name`, hashed; none: the driver's), unless she rides it
+    /// already. With `through`, she sat down in that seat first and moved
+    /// over to `seat` from it (hero.lua's `EnterPassengerCallback`), and
+    /// the events are told both, as the 360 posts them.
+    pub fn ride_in(&mut self, vehicle: u32, seat: Option<u32>, through: Option<u32>) {
         let mut w = self.world.borrow_mut();
-        if let Some(o) = w.objects.get_mut(&PLAYER)
-            && o.vehicle != vehicle
-        {
-            o.not_driving = false;
-            w.set_aboard(PLAYER, vehicle, false);
+        if (w.objects.get(&PLAYER)).is_none_or(|o| o.vehicle == Some(vehicle)) {
+            return;
+        }
+        w.give_seats(vehicle);
+        let named = |w: &ScriptWorld, name: Option<u32>| {
+            name.and_then(|n| w.seats.of(vehicle).find(|(_, s)| s.name == n))
+                .map(|(g, s)| (g, s.params.driver))
+        };
+        let to = named(&w, seat);
+        let through = through.filter(|_| to.is_some());
+        let first = named(&w, through).or(to);
+        let not_driving = first.is_some_and(|(_, driver)| !driver);
+        w.seat_named(PLAYER, vehicle, not_driving, through.or(seat));
+        if let (Some(_), Some((g, driver))) = (through, to) {
+            let _ = w.move_over(PLAYER, g, |seats| {
+                seats.sit(PLAYER, vehicle, seat, driver);
+                Ok::<(), ()>(())
+            });
         }
     }
 
@@ -2044,22 +2083,21 @@ impl Mission {
             && o.vehicle != Some(vehicle)
         {
             o.not_driving = true;
-            w.set_aboard(PLAYER, Some(vehicle), false);
+            w.set_aboard(PLAYER, Some(vehicle));
         }
     }
 
     /// Character `guid` is put in vehicle `vehicle` (a prisoner loaded
     /// into the extraction helicopter): seat events fire on the next tick.
     pub fn seat_in(&mut self, guid: u32, vehicle: u32) {
-        self.world.borrow_mut().put_aboard(guid, vehicle, false);
+        self.world.borrow_mut().put_aboard(guid, vehicle);
     }
 
     /// Character `guid` gets out of whatever they ride (a follower out of
     /// her vehicle).
     pub fn unseat(&mut self, guid: u32) {
         let mut w = self.world.borrow_mut();
-        w.seats.leave(guid);
-        w.set_aboard(guid, None, false);
+        w.set_aboard(guid, None);
     }
 
     /// The objects carrying label `label` (`ExtractionHelicopter`), and
@@ -2647,12 +2685,12 @@ impl Mission {
     fn riders_go_down(&mut self, vehicle: u32) {
         let riders: Vec<u32> = {
             let mut w = self.world.borrow_mut();
-            w.set_aboard(vehicle, None, false);
+            w.set_aboard(vehicle, None);
             if let Some(o) = w.objects.get_mut(&PLAYER)
                 && o.vehicle == Some(vehicle)
             {
                 o.not_driving = false;
-                w.set_aboard(PLAYER, None, false);
+                w.set_aboard(PLAYER, None);
                 w.wreck_damage.push((PLAYER, vehicle, api::WRECK_DAMAGE));
             }
             if let Some((hero, _, _)) = w.hijack.current.filter(|&(_, _, v)| v == vehicle) {
@@ -2678,7 +2716,7 @@ impl Mission {
                 if let Some(o) = w.objects.get_mut(g) {
                     o.not_driving = false;
                 }
-                w.set_aboard(*g, None, false);
+                w.set_aboard(*g, None);
                 w.commands.push(crate::api::Command::Kill(*g));
             }
             riders
@@ -3661,6 +3699,9 @@ fn place(world: &Shared, entities: &[Entity], load: bool) {
             if let Some(r) = &e.region {
                 w.regions.insert(e.guid, r.clone());
             }
+            if let Some(t) = &e.template {
+                w.placed_as.insert(e.guid, t.clone());
+            }
             for r in seat_crew(&mut w, e.guid, e.at, &e.crew) {
                 w.crew_riders.insert(r, e.guid);
             }
@@ -3668,7 +3709,6 @@ fn place(world: &Shared, entities: &[Entity], load: bool) {
                 w.crews.insert(e.guid, e.crew.clone());
             }
             if let Some(t) = &e.template {
-                w.placed_as.insert(e.guid, t.clone());
                 // Placed, an object with node health takes its template's
                 // `Health` (the 360's Health component, which placing
                 // fills: 0x8222D850), so the scripts and the checks read
@@ -3720,11 +3760,11 @@ fn seat_crew(
     let mut seats: Vec<&(String, String)> = crew.iter().collect();
     seats.sort_by_key(|(seat, _)| !seat.eq_ignore_ascii_case("seat_driver"));
     let mut out = Vec::new();
-    for (_, template) in seats {
+    for (seat, template) in seats {
         let guid = w.spawn_guid();
         let mut o = Object::new(template, at);
         *o.vehicle = Some(vehicle);
-        o.seated_instantly = true;
+        o.comes_in_seat = Some(name_hash(seat));
         if let Some(l) = w.template_labels.get(&template.to_ascii_lowercase()) {
             o = o.with_label_hashes(l.iter().copied());
         }
@@ -5237,6 +5277,67 @@ mod tests {
         );
     }
 
+    /// She sits down in the passenger's seat and slides over to drive: the
+    /// scripts hear the getting in of the first and the move to the second,
+    /// and hero.lua's `EnterPassengerCallback` gets all it reads.
+    #[test]
+    fn sliding_over_to_drive_is_told_as_a_move_between_seats() {
+        use crate::vehicle_seats::SeatParams;
+        let mut m = Mission::new(GameData::default(), "Mattias", [0.0; 3]).unwrap();
+        let driver = SeatParams {
+            driver: true,
+            ..SeatParams::default()
+        };
+        {
+            let mut w = m.world().borrow_mut();
+            w.insert(77, Object::new("Jeep", [0.0; 3]));
+            let seats = [
+                (1, driver, true, vec![2]),
+                (2, SeatParams::default(), true, vec![1]),
+            ];
+            w.seats.add(77, seats);
+        }
+        m.run(
+            r#"
+            heard = ""
+            local function on(seats, moves)
+                Event.CreatePersistent(Event.ObjectInSeat,
+                    { Player.GetLocalCharacter(), 0, seats, moves },
+                    function(_, _, kind, seat, step)
+                        assert(Vehicle.GetSeatParams(seat))
+                        heard = heard .. seats .. moves .. " " .. kind .. " " .. step .. ";"
+                    end, {})
+            end
+            on("d", "ei")
+            on("d", "e")
+            on("pg", "e")
+            "#,
+            "watch",
+        )
+        .unwrap();
+        m.ride_in(77, Some(1), Some(2));
+        assert_eq!(m.world().borrow().driver_of(77), Some(PLAYER));
+        m.tick(0.1);
+        m.run(
+            r#"assert(heard == "pge passenger enter;dei driver transfer;", heard)"#,
+            "slid over",
+        )
+        .unwrap();
+        // Told once: she rides it already.
+        m.ride_in(77, Some(1), None);
+        m.tick(0.1);
+        // In by the driver's own door, only that.
+        m.ride(None);
+        m.run("heard = ''", "again").unwrap();
+        m.ride_in(77, Some(1), None);
+        m.tick(0.1);
+        m.run(
+            r#"assert(heard == "de driver enter;dei driver enter;", heard)"#,
+            "by the driver's door",
+        )
+        .unwrap();
+    }
+
     #[test]
     fn the_scripts_fade_calls_back_once_black_and_clears_after_a_fade_back() {
         let mut m = Mission::new(GameData::default(), "Mattias", [0.0; 3]).unwrap();
@@ -5939,7 +6040,6 @@ mod tests {
             assert_eq!(riders.len(), 2);
             assert_eq!(riders[0].1, "VZ Tank Commander");
             assert_eq!(riders[1].1, "VZ Soldier");
-            assert!(w.objects[&riders[0].0].seated_instantly);
             assert_eq!(w.objects[&riders[0].0].position, [5.0, 0.0, 5.0]);
         }
         place(&world, std::slice::from_ref(&tank), false);

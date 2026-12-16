@@ -176,10 +176,10 @@ pub enum Message {
     Hurt(u32),
     /// An object was taken out of the world, for `ObjectDelete`.
     Removed(u32),
-    /// An object died, and who killed it when that is known, for
-    /// `ObjectDeath`.
-    Died(u32, Option<u32>),
-    /// A character got into or out of a vehicle, for `ObjectInSeat`.
+    /// An object died, for `ObjectDeath`.
+    Died(Death),
+    /// A character took a seat, left one or moved to another, for
+    /// `ObjectInSeat`.
     Seat(SeatMove),
     /// The game entered (true) or left a state, for `GameStateChange`.
     GameState(String, bool),
@@ -199,14 +199,128 @@ pub enum Message {
     Physics(u32, &'static str),
 }
 
-/// A character getting into `vehicle`, or out of it.
+/// A death. From the 360 code: the death message's three words (posted by
+/// 0x82232558 from the kill queue 0x831AD128, which the damage function
+/// 0x822889F8 fills).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Death {
+    /// Word 0: who or what died.
+    pub object: u32,
+    /// Word 1: what hurt it, the damage record's word 3 (the object whose
+    /// `DamageKey`, store 0x83654BB8, or else `Label`s the damage code
+    /// reads). 0 on the 360 when a script or a state killed it.
+    pub with: Option<u32>,
+    /// Word 2: who is held to have done it (0x822F1FB0). 0 on the 360 when
+    /// nobody is.
+    pub killer: Option<u32>,
+}
+
+impl Death {
+    /// `object`'s, by `killer` if that is known.
+    pub fn of(object: u32, killer: Option<u32>) -> Self {
+        Self {
+            object,
+            with: None,
+            killer,
+        }
+    }
+}
+
+/// A seat as `ObjectInSeat` sees it: which it is, when the vehicle's seats
+/// are known, and of what kinds ([`DRIVER`], [`PASSENGER`], [`GUNNER`],
+/// [`CARGO`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SeatSpot {
+    pub seat: Option<u32>,
+    pub kinds: u8,
+}
+
+/// A seat's kinds, as `ObjectInSeat`'s letters `d`, `p`, `g` and `c` name
+/// them (its parse, 0x82351A80). From the 360 code (0x82351978): a seat
+/// may be a driver's and a gunner's at once (a tank's); a passenger's is
+/// one that is none of the others.
+pub const DRIVER: u8 = 1;
+pub const PASSENGER: u8 = 2;
+pub const GUNNER: u8 = 4;
+pub const CARGO: u8 = 8;
+
+/// What a seat message tells of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SeatStep {
+    /// Type 3: got in.
+    In,
+    /// Type 7: got out.
+    Out,
+    /// Type 0xB: moved from one seat of the vehicle to another.
+    Over,
+}
+
+/// A seat message. From the 360 code (the bus 0x831C2498, posted through
+/// 0x82174E58): its type, its rider (word 4), the seat entered (word 6) and
+/// the seat left (word 7). Posted by 0x822A0958 as a rider gets in (word 7
+/// is 0), by 0x822A2648 as one gets out (both words the seat left), and by
+/// 0x822A7198 as one ends a move to another seat.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SeatMove {
     pub rider: u32,
     pub vehicle: u32,
-    pub into: bool,
-    /// Put there at once by a script, rather than climbing.
-    pub instantly: bool,
+    pub step: SeatStep,
+    pub to: SeatSpot,
+    pub from: SeatSpot,
+}
+
+impl SeatMove {
+    /// The seat an `ObjectInSeat` with these seat and move letters
+    /// ([`seat_letters`], [`move_letters`]) hears this of, if it does.
+    /// From the 360 code (test 0x82351C90): the moves must name this type,
+    /// in for `e`, out for `x`, over for `i` or `o`. Then `x` and `o` look
+    /// at the seat left and `e` and `i` at the seat entered; either may
+    /// match, and the last one looked at is passed on.
+    fn heard(&self, seats: u8, moves: u8) -> Option<SeatSpot> {
+        let told = match self.step {
+            SeatStep::In => 1,
+            SeatStep::Out => 2,
+            SeatStep::Over => 4 | 8,
+        };
+        if moves & told == 0 {
+            return None;
+        }
+        let mut heard = false;
+        let mut spot = SeatSpot::default();
+        for (looks, at) in [(2 | 8, self.from), (1 | 4, self.to)] {
+            if moves & looks != 0 {
+                spot = at;
+                heard |= at.kinds & seats != 0;
+            }
+        }
+        heard.then_some(spot)
+    }
+}
+
+/// `ObjectInSeat`'s seat letters as [`DRIVER`] and the rest. From the 360
+/// code (0x82351A80): every letter of the word counts, in either case, so
+/// `"pg"` is a passenger's or a gunner's; `a` is any, and letters that name
+/// nothing are passed over (`"Driver"` is `d`).
+fn seat_letters(word: &str) -> u8 {
+    letters(
+        word,
+        &[('d', DRIVER), ('p', PASSENGER), ('g', GUNNER), ('c', CARGO)],
+    )
+}
+
+/// Its move letters, read the same way: `e` in 1, `x` out 2, `i` over to
+/// the seat 4, `o` over from it 8. So `"enter"` is `e`, and `"exit"` is
+/// `e`, `x` and `i`: such an event hears getting in too, as on the 360.
+fn move_letters(word: &str) -> u8 {
+    letters(word, &[('e', 1), ('x', 2), ('i', 4), ('o', 8)])
+}
+
+fn letters(word: &str, bits: &[(char, u8)]) -> u8 {
+    word.chars().fold(0, |all, c| {
+        let c = c.to_ascii_lowercase();
+        let bit = bits.iter().find(|b| b.0 == c).map_or(0, |b| b.1);
+        all | if c == 'a' { 0xf } else { bit }
+    })
 }
 
 impl Message {
@@ -215,7 +329,7 @@ impl Message {
         match self {
             Self::Hurt(_) => 0,
             Self::Removed(_) => 1,
-            Self::Died(..) => 2,
+            Self::Died(_) => 2,
             Self::Seat(_) => 4,
             Self::GameState(..) | Self::Controls(..) => 5,
             Self::Context(_) => 6,
@@ -1464,6 +1578,39 @@ impl Store {
                 }
                 (!each.is_empty()).then_some(each)
             }
+            Check::Seats(mut each) => {
+                let lua = script.as_ref();
+                let word = |w: &str| {
+                    lua.and_then(|l| l.create_string(w).ok())
+                        .map_or(Value::Nil, Value::String)
+                };
+                if !p.persistent {
+                    each.truncate(1);
+                }
+                let fires: Vec<Vec<Value>> = (each.iter())
+                    .map(|(to, spot)| {
+                        let kind = match spot.kinds {
+                            k if k & DRIVER != 0 => "driver",
+                            k if k & PASSENGER != 0 => "passenger",
+                            k if k & GUNNER != 0 => "gunner",
+                            _ => "cargo",
+                        };
+                        let step = match to.step {
+                            SeatStep::In => "enter",
+                            SeatStep::Out => "exit",
+                            SeatStep::Over => "transfer",
+                        };
+                        vec![
+                            guid_value(to.rider),
+                            guid_value(to.vehicle),
+                            word(kind),
+                            spot.seat.map_or(Value::Nil, guid_value),
+                            word(step),
+                        ]
+                    })
+                    .collect();
+                (!fires.is_empty()).then_some(fires)
+            }
             // `held_by` keeps who was inside at the last check
             // (none before the first: one inside then enters).
             Check::Crossings(members) => {
@@ -1706,16 +1853,6 @@ pub(crate) fn class_terms(expr: &str) -> Vec<(u32, bool)> {
         .collect()
 }
 
-/// How a seat event's mode letters (`"E"`, `"xo"`, ...) read; the old
-/// words `"enter"` and `"exit"` as `"ei"` and `"xo"`.
-fn seat_mode(h: &Live) -> String {
-    match text(&h.params, 4).as_deref() {
-        Some("enter") | None => "ei".to_owned(),
-        Some("exit") => "xo".to_owned(),
-        Some(m) => m.to_owned(),
-    }
-}
-
 enum Check {
     /// Fire now with these values after the callback's data.
     Fire(Vec<Value>),
@@ -1740,6 +1877,9 @@ enum Check {
     /// `ObjectWinched`: for each message that matches, the guids to pass
     /// and whether it was an attach.
     Winches(Vec<(Vec<Value>, bool)>),
+    /// `ObjectInSeat`: each message that matches, and the seat it was
+    /// heard of.
+    Seats(Vec<(SeatMove, SeatSpot)>),
     /// A kind no check knows: it never fires.
     Unhandled,
 }
@@ -1986,6 +2126,42 @@ fn objects(t: &Table, i: i64, world: &dyn World) -> Vec<u32> {
     }
 }
 
+/// Whether parameter `i` is no filter: not given, or 0, which lets
+/// anything by (from the 360 code: a filter left out is 0, and 0 is not
+/// tested, 0x82359860).
+fn no_filter(t: &Table, i: i64) -> bool {
+    match t.raw_get::<Value>(i) {
+        Ok(Value::Nil) | Err(_) => true,
+        Ok(v) => as_id(&v) == Some(0),
+    }
+}
+
+/// Whether the filter in parameter `i` lets `guid` by: a guid, a label or
+/// name, or an object filter (as [`objects`] reads them); 0 lets anything
+/// by, and a filter that isn't there nothing. An object that isn't known
+/// passes only 0.
+///
+/// A label (or class) is asked of `guid` alone, not by listing all it names
+/// (ChiCon002's seat events grew from 1 to 5 ms a tick as its vehicles
+/// piled up). A name is what the label names when no object has the label.
+fn admits(t: &Table, i: i64, guid: Option<u32>, world: &dyn World) -> bool {
+    let filter = t.raw_get::<Value>(i);
+    if matches!(&filter, Ok(v) if as_id(v) == Some(0)) {
+        return true;
+    }
+    let Some(g) = guid else {
+        return false;
+    };
+    match &filter {
+        Ok(Value::String(s)) if !s.to_string_lossy().eq_ignore_ascii_case("hero") => {
+            let s = s.to_string_lossy();
+            class_matches(&s, &world.labels(g))
+                || (!any_labelled(world, &s) && world.named(&s) == Some(g))
+        }
+        _ => objects(t, i, world).contains(&g),
+    }
+}
+
 /// A `Boundary` event's region (its second parameter): a guid or the
 /// region's name.
 fn boundary_of(t: &Table, world: &dyn World) -> Option<u32> {
@@ -2047,19 +2223,25 @@ fn check(
         // is posted (test 0x823516B8 matches the message's object), so
         // one dead before the event was made never fires it, and one
         // taken out of play alive is no death.
-        // Passes the object, then (when the game knows who killed it) a
-        // nil and the killer: `MrxTaskObjectiveDestroy._TargetDestroyed(
-        // self, target, _, killer)` checks its fourth parameter against
-        // the players' characters for a hero-only bounty (from the
-        // scripts; what the second value is was not found).
+        // Up to two filters more: what it was hurt with, and who did it.
+        // From the 360 code (parse 0x823515B0, test 0x823516B8): each is
+        // tested only when given, against the message's words 1 and 2, and
+        // the event passes all three words (0x82351758).
+        // `MrxTaskObjectiveDestroy._TargetDestroyed(self, target, _,
+        // killer)` checks the last against the players' characters for a
+        // hero-only bounty. No script in vz.wad gives a second filter.
         "ObjectDeath" => {
-            let who = objects(&h.params, 1, world);
             let hits = messages.iter().filter_map(|m| match m {
-                Message::Died(g, killer) if who.contains(g) => {
-                    let mut pass = vec![id(*g)];
-                    if let Some(k) = killer {
-                        pass.extend([Value::Nil, id(*k)]);
+                Message::Died(d)
+                    if admits(&h.params, 1, Some(d.object), world)
+                        && (no_filter(&h.params, 2) || admits(&h.params, 2, d.with, world))
+                        && (no_filter(&h.params, 3) || admits(&h.params, 3, d.killer, world)) =>
+                {
+                    let mut pass = vec![id(d.object)];
+                    if d.with.is_some() || d.killer.is_some() {
+                        pass.push(d.with.map_or(Value::Nil, id));
                     }
+                    pass.extend(d.killer.map(id));
                     Some(pass)
                 }
                 _ => None,
@@ -2146,64 +2328,35 @@ fn check(
                 None => no,
             }
         }
-        // { rider, vehicle, seat, mode }: rider is a guid, "hero" or a
-        // label; vehicle a guid (0: any), a vehicle's name or a class
-        // expression of labels ("Boat", "Tank && !APC"); seat a seat code
-        // ("D" the driver's; not told apart yet); mode letters, each a
-        // way of getting in or out: e climbing in, i put in at once, x
-        // climbing out, o put out ("ei" and "xo" either; "a" any). A
-        // vehicle script waits for "E" and "I" alike and leaves the other
-        // pending, so the two never fire for the same move. Passes the
-        // rider and vehicle.
+        // { rider, vehicle, seats, moves }: rider and vehicle are filters
+        // (a guid, 0 for any, "hero", a label or a class expression such
+        // as "Tank && !APC", a name, an object filter); seats and moves
+        // are letters ([`seat_letters`], [`move_letters`]). From the 360
+        // code (parse 0x82351A80, test 0x82351C90): [`SeatMove::heard`].
+        // Passes the rider, the vehicle, the seat's kind ("driver",
+        // "passenger", "gunner" or "cargo", the first that holds), the
+        // seat, and "enter", "exit" or "transfer" (0x82351EA0): hero.lua's
+        // `EnterPassengerCallback` reads all of them but the last.
+        //
+        // Not here: the 360 tells one who waits for `e` while the rider is
+        // still climbing in only once they have sat down (type 0x11), and
+        // an event for any move ("a") also hears climbs begun and refused.
+        // Riders here take their seats at once.
         "ObjectInSeat" => {
-            // The vehicle wanted. A label (or class) is asked of the seat's
-            // vehicle alone, as the objects it names would answer: it was
-            // answered by listing every vehicle of the label and searching
-            // the list, for each seated rider (ChiCon002's seat events grew
-            // from 1 to 5 ms a tick as its vehicles piled up). A name is
-            // what the label names when no object has the label
-            // ([`objects`]).
-            let vehicle = h.params.raw_get::<Value>(2);
-            let wanted = |v: u32| match &vehicle {
-                Ok(Value::String(s)) => {
-                    let s = s.to_string_lossy();
-                    if s.eq_ignore_ascii_case("hero") {
-                        return world.player() == Some(v);
-                    }
-                    class_matches(&s, &world.labels(v))
-                        || (!any_labelled(world, &s) && world.named(&s) == Some(v))
-                }
-                Ok(other) => as_id(other).is_none_or(|want| want == 0 || want == v),
-                Err(_) => true,
-            };
-            // A rider named by a label (`"Human"`) is asked its labels too,
-            // not looked for among all the label's objects.
-            let rider = h.params.raw_get::<Value>(1);
-            let takes = |r: u32| match &rider {
-                Ok(Value::String(s)) if !s.to_string_lossy().eq_ignore_ascii_case("hero") => {
-                    let s = s.to_string_lossy();
-                    class_matches(&s, &world.labels(r))
-                        || (!any_labelled(world, &s) && world.named(&s) == Some(r))
-                }
-                _ => objects(&h.params, 1, world).contains(&r),
-            };
-            let mode = seat_mode(h);
+            let letters = |i, read: fn(&str) -> u8| text(&h.params, i).map_or(0, |w| read(&w));
+            let seats = letters(3, seat_letters);
+            let moves = letters(4, move_letters);
             let hits = messages.iter().filter_map(|m| match m {
-                Message::Seat(to) => {
-                    let letter = match (to.into, to.instantly) {
-                        (true, false) => 'e',
-                        (true, true) => 'i',
-                        (false, false) => 'x',
-                        (false, true) => 'o',
-                    };
-                    ((mode.contains('a') || mode.contains(letter))
-                        && wanted(to.vehicle)
-                        && takes(to.rider))
-                    .then(|| vec![id(to.rider), id(to.vehicle)])
-                }
+                Message::Seat(to) => to
+                    .heard(seats, moves)
+                    .filter(|_| {
+                        (no_filter(&h.params, 2) || admits(&h.params, 2, Some(to.vehicle), world))
+                            && admits(&h.params, 1, Some(to.rider), world)
+                    })
+                    .map(|spot| (*to, spot)),
                 _ => None,
             });
-            Check::Told(hits.collect())
+            Check::Seats(hits.collect())
         }
         // { player, "Human" or "Vehicle", "Enter" or "Exit" }: as the
         // player takes control of her character on foot (or of a vehicle),
@@ -2652,6 +2805,12 @@ mod tests {
         fn inside(&self, _: u32, _: u32) -> Option<bool> {
             None
         }
+        fn labels(&self, guid: u32) -> Vec<u32> {
+            let tank = matches!(guid, 4 | 5);
+            tank.then(|| m2_assets::name_hash("tank"))
+                .into_iter()
+                .collect()
+        }
         fn labelled(&self, label: &str) -> Vec<u32> {
             if label == "Prisoner" {
                 vec![2]
@@ -2677,12 +2836,22 @@ mod tests {
         events.update_shared(0.1, world);
     }
 
+    /// `rider` gets into `vehicle`'s driver's seat, or out of it.
     fn seat(rider: u32, vehicle: u32, into: bool) -> Message {
+        let driver = SeatSpot {
+            seat: Some(900),
+            kinds: DRIVER,
+        };
+        let (step, from) = match into {
+            true => (SeatStep::In, SeatSpot::default()),
+            false => (SeatStep::Out, driver),
+        };
         Message::Seat(SeatMove {
             rider,
             vehicle,
-            into,
-            instantly: false,
+            step,
+            to: driver,
+            from,
         })
     }
 
@@ -3220,7 +3389,7 @@ mod tests {
         events.update_shared(0.1, &world);
         assert!(log(&host).is_empty());
         let mut w = world.borrow_mut();
-        w.queues.post(Message::Died(7, None));
+        w.queues.post(Message::Died(Death::of(7, None)));
         w.positions.insert(2, [5.0, 0.0, 0.0]);
         w.positions.insert(3, [0.0, 0.0, 0.0]);
         w.queues.post(seat(1, 99, true));
@@ -3231,7 +3400,13 @@ mod tests {
         got.sort();
         assert_eq!(
             got,
-            ["awake 3", "dead 7,7", "near 1", "posted x,y", "seat 1,99"]
+            [
+                "awake 3",
+                "dead 7,7",
+                "near 1",
+                "posted x,y",
+                "seat 1,99,driver,900,enter"
+            ]
         );
         assert!(events.is_empty());
     }
@@ -3272,8 +3447,9 @@ mod tests {
         events.update_shared(0.1, &world);
         assert_eq!(
             log(&host),
-            // The newest event hears its batch first.
-            ["out", "in", "unpause", "pause", "let go", "hooked"]
+            // The newest event hears its batch first; "exit" hears getting
+            // in too, by its `e` ([`move_letters`]).
+            ["out", "out", "in", "unpause", "pause", "let go", "hooked"]
         );
     }
 
@@ -3345,7 +3521,10 @@ mod tests {
             )
             .exec()
             .unwrap();
-        let world = TestWorld::told([Message::Died(7, Some(1)), Message::Died(8, None)]);
+        let world = TestWorld::told([
+            Message::Died(Death::of(7, Some(1))),
+            Message::Died(Death::of(8, None)),
+        ]);
         events.update_shared(0.1, &world);
         let mut got = log(&host);
         got.sort();
@@ -3368,7 +3547,7 @@ mod tests {
             .unwrap();
         let world = TestWorld::told([]);
         world.borrow_mut().dead.push(4);
-        tell(&events, &world, Message::Died(4, None));
+        tell(&events, &world, Message::Died(Death::of(4, None)));
         assert_eq!(log(&host), ["first 4"]);
         host.lua()
             .load(
@@ -3380,6 +3559,125 @@ mod tests {
         events.update_shared(0.1, &world);
         events.update_shared(0.1, &world);
         assert_eq!(log(&host), ["first 4"]);
+    }
+
+    /// The letters of 0x82351A80, over the whole word and in either case.
+    #[test]
+    fn seat_and_move_letters_read_as_the_360_reads_them() {
+        let seats = ["d", "Driver", "pg", "Gunner", "c", "Any", "A", "seat"].map(seat_letters);
+        assert_eq!(seats, [1, 1, 6, 4, 8, 15, 15, 15]);
+        let moves = ["e", "Enter", "X", "ei", "xo", "exit", "a", ""].map(move_letters);
+        assert_eq!(moves, [1, 1, 2, 5, 10, 7, 15, 0]);
+    }
+
+    /// 0x82351C90 over the three kinds of message: which seat each letter
+    /// looks at.
+    #[test]
+    fn a_seat_message_is_heard_by_its_moves_and_the_seat_they_look_at() {
+        let spot = |seat, kinds| SeatSpot {
+            seat: Some(seat),
+            kinds,
+        };
+        let (driver, gunner) = (spot(1, DRIVER), spot(2, GUNNER));
+        let told = |step, to, from| SeatMove {
+            rider: 4,
+            vehicle: 99,
+            step,
+            to,
+            from,
+        };
+        let into = told(SeatStep::In, driver, SeatSpot::default());
+        let out = told(SeatStep::Out, driver, driver);
+        let over = told(SeatStep::Over, gunner, driver);
+        let heard = |m: SeatMove, seats, moves| {
+            m.heard(seat_letters(seats), move_letters(moves))
+                .map(|s| s.seat.unwrap())
+        };
+        assert_eq!(heard(into, "d", "e"), Some(1));
+        assert_eq!(heard(into, "g", "e"), None);
+        assert_eq!(heard(into, "d", "x"), None);
+        assert_eq!(heard(into, "d", "i"), None);
+        assert_eq!(heard(out, "d", "x"), Some(1));
+        assert_eq!(heard(out, "d", "xo"), Some(1));
+        assert_eq!(heard(out, "a", "ei"), None);
+        // Over: "i" at the seat entered, "o" at the seat left; not "e"
+        // nor "x".
+        assert_eq!(heard(over, "g", "i"), Some(2));
+        assert_eq!(heard(over, "d", "i"), None);
+        assert_eq!(heard(over, "d", "o"), Some(1));
+        assert_eq!(heard(over, "g", "o"), None);
+        assert_eq!(heard(over, "a", "e"), None);
+        assert_eq!(heard(over, "a", "x"), None);
+        // Any move looks at both, and passes on the seat entered.
+        assert_eq!(heard(over, "d", "a"), Some(2));
+        // A tank's driver's seat is a gunner's too.
+        let tank = told(SeatStep::In, spot(3, DRIVER | GUNNER), SeatSpot::default());
+        assert_eq!(heard(tank, "g", "e"), Some(3));
+        assert_eq!(heard(tank, "p", "e"), None);
+    }
+
+    /// `ObjectDeath`'s second and third filters (0x823516B8): what it was
+    /// hurt with and who did it, each tested only when given.
+    #[test]
+    fn a_death_passes_its_second_and_third_filters_only_on_a_match() {
+        let (host, events) = setup();
+        host.lua()
+            .load(
+                r#"
+                local function on(say, ...)
+                    Event.CreatePersistent(Event.ObjectDeath, {...}, function(g, with, by)
+                        table.insert(log, say .. " " .. tostring(gid(g)) .. "," ..
+                            tostring(gid(with)) .. "," .. tostring(gid(by))) end, {})
+                end
+                on("any", 7)
+                on("zeros", 7, 0, 0)
+                on("by 1", 7, 0, 1)
+                on("by 2", 7, 0, 2)
+                on("by hero", 0, 0, "hero")
+                on("with 30", 7, 30)
+                on("with 31", 7, 31)
+                on("with a tank", 7, "tank", 0)
+                on("both", 7, 30, 1)
+                on("half", 7, 31, 1)
+                "#,
+            )
+            .exec()
+            .unwrap();
+        let heard = |with, killer| {
+            let world = TestWorld::told([Message::Died(Death {
+                object: 7,
+                with,
+                killer,
+            })]);
+            events.update_shared(0.1, &world);
+            let mut said = log(&host);
+            host.lua().load("log = {}").exec().unwrap();
+            said.sort();
+            said
+        };
+        assert_eq!(
+            heard(Some(30), Some(1)),
+            [
+                "any 7,30,1",
+                "both 7,30,1",
+                "by 1 7,30,1",
+                "by hero 7,30,1",
+                "with 30 7,30,1",
+                "zeros 7,30,1"
+            ]
+        );
+        assert_eq!(
+            heard(Some(4), Some(2)),
+            [
+                "any 7,4,2",
+                "by 2 7,4,2",
+                "with a tank 7,4,2",
+                "zeros 7,4,2"
+            ]
+        );
+        // Nobody held to have done it: only a filter left out, or 0, lets
+        // it by.
+        assert_eq!(heard(None, None), ["any 7,nil,nil", "zeros 7,nil,nil"]);
     }
 
     #[test]
@@ -3405,7 +3703,7 @@ mod tests {
         world.borrow_mut().dead.push(4);
         events.update_shared(0.1, &world);
         assert!(log(&host).is_empty());
-        tell(&events, &world, Message::Died(5, None));
+        tell(&events, &world, Message::Died(Death::of(5, None)));
         let mut got = log(&host);
         got.sort();
         assert_eq!(got, ["dead 5", "filter 5"]);
@@ -3433,10 +3731,10 @@ mod tests {
             )
             .exec()
             .unwrap();
-        let world = TestWorld::told([Message::Died(5, None)]);
+        let world = TestWorld::told([Message::Died(Death::of(5, None))]);
         events.update_shared(0.1, &world);
         assert!(log(&host).is_empty(), "{:?}", log(&host));
-        tell(&events, &world, Message::Died(1, None));
+        tell(&events, &world, Message::Died(Death::of(1, None)));
         let mut got = log(&host);
         got.sort();
         assert_eq!(got, ["all 1", "any 1"]);
@@ -3853,7 +4151,7 @@ mod tests {
             )
             .exec()
             .unwrap();
-        let world = TestWorld::told([Message::Died(9, None)]);
+        let world = TestWorld::told([Message::Died(Death::of(9, None))]);
         events.post("Go");
         events.update_shared(0.1, &world);
         // Channel 2, then the posts (16), then the polled (7).
