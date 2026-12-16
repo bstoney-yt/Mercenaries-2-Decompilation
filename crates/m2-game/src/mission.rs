@@ -1964,9 +1964,9 @@ impl Mission {
     /// Character `holder` did `what` (`"Equip"`, `"Stow"`, `"Drop"`) with
     /// `weapon`, for the scripts' `WeaponEvent` events.
     pub fn weapon_event(&mut self, holder: u32, what: &str, weapon: u32) {
+        let now = self.events.now();
         let mut w = self.world.borrow_mut();
-        w.weapon_events
-            .push((self.now, holder, what.to_owned(), weapon));
+        w.weapon_events.push((now, holder, what.to_owned(), weapon));
         let extra = w.weapon_events.len().saturating_sub(32);
         w.weapon_events.drain(..extra);
     }
@@ -1979,14 +1979,14 @@ impl Mission {
     /// Character `guid` is now in human state `state` (`Stance.Action`:
     /// `KnockedDown.Idle`), for the scripts' `HumanStateTransition` events.
     pub fn set_human_state(&mut self, guid: u32, state: &str) {
+        let now = self.events.now();
         let mut w = self.world.borrow_mut();
         let from = w
             .human_states
             .insert(guid, state.to_owned())
             .unwrap_or_else(|| "Upright.Idle".to_owned());
         if from != state {
-            w.state_changes
-                .push((self.now, guid, from, state.to_owned()));
+            w.state_changes.push((now, guid, from, state.to_owned()));
             let extra = w.state_changes.len().saturating_sub(32);
             w.state_changes.drain(..extra);
         }
@@ -4330,6 +4330,89 @@ mod tests {
         m.press(9);
         m.tick(1.0 / 60.0);
         assert_eq!(status(&m).as_deref(), Some("success"));
+    }
+
+    /// A mission whose world has waited five seconds for streaming, so the
+    /// events' clock is that far behind the mission's own.
+    fn after_a_streaming_wait() -> Mission {
+        let mut m = Mission::new(GameData::default(), "Mattias", [0.0; 3]).unwrap();
+        m.world.borrow_mut().game_state = "WaitForStreaming".into();
+        m.set_streaming(0, true);
+        for _ in 0..300 {
+            m.tick(1.0 / 60.0);
+        }
+        m.set_streaming(50, false);
+        m.tick(1.0 / 60.0);
+        assert!(!m.world_stopped());
+        assert!(m.now - m.events.now() > 4.0, "the clocks are apart");
+        m
+    }
+
+    /// The Lua global `n` after a second more of play.
+    fn count_after_a_second(m: &mut Mission) -> u32 {
+        for _ in 0..60 {
+            m.tick(1.0 / 60.0);
+        }
+        m.lua().globals().get("n").unwrap()
+    }
+
+    // OilCon003's executive: each prompt's callback puts up the next one
+    // ("Follow", then "Stay": `MrxFollow._ToggleContextAction`), and the
+    // press that took the first is not read again for the next.
+    #[test]
+    fn one_press_takes_one_prompt_after_a_streaming_wait() {
+        let mut m = after_a_streaming_wait();
+        m.lua()
+            .load(
+                "n = 0 \
+                 function wait() Event.Create(Event.ContextAction, { 0, 7 }, \
+                 function() n = n + 1 wait() end) end wait()",
+            )
+            .exec()
+            .unwrap();
+        m.take_context_action(7);
+        assert_eq!(count_after_a_second(&mut m), 1);
+        m.take_context_action(7);
+        assert_eq!(count_after_a_second(&mut m), 2);
+    }
+
+    // The verify objective waits on its targets' knock-downs with a
+    // persistent event: one knock-down counts once.
+    #[test]
+    fn one_knock_down_is_told_once_after_a_streaming_wait() {
+        let mut m = after_a_streaming_wait();
+        m.lua()
+            .load(
+                "n = 0 Event.CreatePersistent(Event.HumanStateTransition, \
+                 { 7, '*', 'KnockedDown.Idle' }, function() n = n + 1 end)",
+            )
+            .exec()
+            .unwrap();
+        m.tick(1.0 / 60.0);
+        m.set_human_state(7, "KnockedDown.Idle");
+        assert_eq!(count_after_a_second(&mut m), 1);
+        m.set_human_state(7, "Upright.Idle");
+        m.set_human_state(7, "KnockedDown.Idle");
+        assert_eq!(count_after_a_second(&mut m), 2);
+    }
+
+    // `MrxStatsManager` times her weapons by persistent weapon events: one
+    // drawn is told once, and not to an event made after it.
+    #[test]
+    fn one_weapon_drawn_is_told_once_after_a_streaming_wait() {
+        let mut m = after_a_streaming_wait();
+        m.weapon_event(7, "Equip", 8);
+        m.tick(1.0 / 60.0);
+        m.lua()
+            .load(
+                "n = 0 Event.CreatePersistent(Event.WeaponEvent, \
+                 { 7, 'Equip' }, function() n = n + 1 end)",
+            )
+            .exec()
+            .unwrap();
+        assert_eq!(count_after_a_second(&mut m), 0);
+        m.weapon_event(7, "Equip", 8);
+        assert_eq!(count_after_a_second(&mut m), 1);
     }
 
     // The retry load hands the game its resets (0x8230C740) before the
