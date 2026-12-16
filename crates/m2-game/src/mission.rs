@@ -27,7 +27,7 @@ use m2_math::glam::{Quat, Vec3};
 use mlua::{Function, Table, Value};
 
 use crate::api::{self, Command, Object, ScriptWorld, Shared};
-use crate::events::Events;
+use crate::events::{CLIP_QUEUE, CONTEXT_QUEUE, Events, STATE_QUEUE, WEAPON_QUEUE, post};
 use crate::hud::render;
 use crate::layers::{LayerOp, LayerState, finished, layer_name};
 use crate::library::{KNOWN_MODULES, LOADERS, Library};
@@ -1964,11 +1964,9 @@ impl Mission {
     /// Character `holder` did `what` (`"Equip"`, `"Stow"`, `"Drop"`) with
     /// `weapon`, for the scripts' `WeaponEvent` events.
     pub fn weapon_event(&mut self, holder: u32, what: &str, weapon: u32) {
-        let now = self.events.now();
         let mut w = self.world.borrow_mut();
-        w.weapon_events.push((now, holder, what.to_owned(), weapon));
-        let extra = w.weapon_events.len().saturating_sub(32);
-        w.weapon_events.drain(..extra);
+        let did = (holder, what.to_owned(), weapon);
+        post(&mut w.weapon_events, WEAPON_QUEUE, did);
     }
 
     /// Object `guid` now moves at `speed` m/s, for `Object.GetVelocity`.
@@ -1979,16 +1977,14 @@ impl Mission {
     /// Character `guid` is now in human state `state` (`Stance.Action`:
     /// `KnockedDown.Idle`), for the scripts' `HumanStateTransition` events.
     pub fn set_human_state(&mut self, guid: u32, state: &str) {
-        let now = self.events.now();
         let mut w = self.world.borrow_mut();
         let from = w
             .human_states
             .insert(guid, state.to_owned())
             .unwrap_or_else(|| "Upright.Idle".to_owned());
         if from != state {
-            w.state_changes.push((now, guid, from, state.to_owned()));
-            let extra = w.state_changes.len().saturating_sub(32);
-            w.state_changes.drain(..extra);
+            let change = (guid, from, state.to_owned());
+            post(&mut w.state_changes, STATE_QUEUE, change);
         }
     }
 
@@ -3260,21 +3256,16 @@ end
     /// The player took the context action offered beside `guid`, for the
     /// scripts' `ContextAction` events.
     pub fn take_context_action(&mut self, guid: u32) {
-        let now = self.events.now();
         let mut w = self.world.borrow_mut();
-        w.context_presses.push((now, guid));
-        let extra = w.context_presses.len().saturating_sub(16);
-        w.context_presses.drain(..extra);
+        post(&mut w.context_presses, CONTEXT_QUEUE, guid);
     }
 
     /// A clip the scripts played on `guid` by name met `event`, for the
-    /// scripts' `AnimationEvent` events (the latest 32 are kept).
+    /// scripts' `AnimationEvent` events.
     pub fn animation_event(&mut self, guid: u32, event: &str) {
-        let now = self.events.now();
         let mut w = self.world.borrow_mut();
-        w.animation_events.push((now, guid, event.to_owned()));
-        let extra = w.animation_events.len().saturating_sub(32);
-        w.animation_events.drain(..extra);
+        let met = (guid, event.to_owned());
+        post(&mut w.animation_events, CLIP_QUEUE, met);
     }
 
     /// Whether the scripts let the player grapple

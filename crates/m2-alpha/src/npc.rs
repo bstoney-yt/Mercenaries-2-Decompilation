@@ -3729,7 +3729,7 @@ impl Npc {
     }
 
     /// A step of being down: the fall, lying, getting up, the subdue.
-    fn update_down(&mut self, dt: f32) {
+    pub(crate) fn update_down(&mut self, dt: f32) {
         let Some(d) = self.down else { return };
         let clips = self.clips;
         self.down = match d {

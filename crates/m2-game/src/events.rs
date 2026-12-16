@@ -35,11 +35,12 @@
 //! **Invented:** an index past the table answers nil; the GUI's four
 //! names the port fires itself ([`ENGINE_FIRED`]) stay `Event` names
 //! until the GUI's own event tables are ported; the game's own posts
-//! share the 60 cap. **Not ported:** the 360 tests each message on a bus
-//! against the channel's events, so a persistent event fires once per
-//! message, and a callback's new event on a later channel is tested the
-//! same frame; here every event is checked against the world once an
-//! update, before any callback runs. The port has no level load and no
+//! share the 60 cap. Human states, weapons, clip events and context
+//! actions are told message by message, as on the 360 ([`Check::Told`]:
+//! two targets downed at once are both heard). **Not ported:** the other
+//! channels' message queues, and a callback's new event on a later channel
+//! is tested the same frame on the 360; here every event is checked once
+//! an update, before any callback runs. The port has no level load and no
 //! pause, so nothing calls [`Events::drop_unkept`] yet and the mission
 //! passes one clock for both.
 
@@ -191,35 +192,59 @@ pub trait World {
         &[]
     }
     /// The player's takings of context actions (`Pg.AddContextAction`),
-    /// by object, each with its game time, for `ContextAction` events.
-    fn context_presses(&self) -> &[(f64, u32)] {
+    /// by object, for `ContextAction` events. A queue of messages, as the
+    /// three below ([`World::messages_told`]).
+    fn context_presses(&self) -> &[u32] {
         &[]
     }
     /// Characters' state changes (`Stance.Action`, as the human state
-    /// table names them: `Upright.Idle` to `KnockedDown.Idle`), each with
-    /// its game time, for `HumanStateTransition` events.
+    /// table names them: `Upright.Idle` to `KnockedDown.Idle`), for
+    /// `HumanStateTransition` events.
     fn state_changes(&self) -> &[StateChange] {
         &[]
     }
     /// Events met in clips the scripts played by name, by who played
-    /// them, each with its game time, for `AnimationEvent` events.
-    fn animation_events(&self) -> &[(f64, u32, String)] {
+    /// them, for `AnimationEvent` events.
+    fn animation_events(&self) -> &[(u32, String)] {
         &[]
     }
     /// What characters did with their weapons (`"Equip"`, `"Stow"`,
-    /// `"Drop"`), each with its game time, for `WeaponEvent` events.
+    /// `"Drop"`), for `WeaponEvent` events.
     fn weapon_events(&self) -> &[WeaponChange] {
         &[]
     }
+    /// The messages of the four queues above have been told to every event
+    /// waiting: they are let go, so none is told twice. Called after each
+    /// update's checks, before its callbacks (what those post waits for
+    /// the next update).
+    fn messages_told(&mut self) {}
 }
 
-/// Something a character did with a weapon: game time, the character,
+/// How many messages the four queues hold until the next update; one that
+/// comes while its queue is full is dropped. From the 360 code: the post
+/// for human states (0x824238D0) and for weapons (0x82287110) compare with
+/// 1,024, the one for context actions (0x82436DD8) with 10. Inferred: the
+/// clip events' 256, from their buffer's size (0x83209A48 to 0x8320A648,
+/// 12 bytes each).
+pub const STATE_QUEUE: usize = 1024;
+pub const WEAPON_QUEUE: usize = 1024;
+pub const CLIP_QUEUE: usize = 256;
+pub const CONTEXT_QUEUE: usize = 10;
+
+/// Posts `message` in a queue that holds `cap`, unless it is full.
+pub fn post<T>(queue: &mut Vec<T>, cap: usize, message: T) {
+    if queue.len() < cap {
+        queue.push(message);
+    }
+}
+
+/// Something a character did with a weapon: the character,
 /// what (`"Equip"`, `"Stow"`, `"Drop"`: the three the scripts wait for),
 /// the weapon.
-pub type WeaponChange = (f64, u32, String, u32);
+pub type WeaponChange = (u32, String, u32);
 
-/// A character's state change: game time, character, from, to.
-pub type StateChange = (f64, u32, String, String);
+/// A character's state change: character, from, to.
+pub type StateChange = (u32, String, String);
 
 /// Whether a state (`KnockedDown.Idle`) matches a `HumanStateTransition`
 /// pattern: `*` any, `KnockedDown.*` any of that stance, else the same
@@ -1039,6 +1064,7 @@ impl Events {
     ) -> Vec<EventError> {
         let (accepted, mut errors) = self.filter_posts();
         let fired = self.due(dt, real_dt, &*world.borrow(), &accepted);
+        world.borrow_mut().messages_told();
         errors.extend(fire(&self.store, fired));
         errors
     }
@@ -1159,6 +1185,16 @@ impl Events {
                 let checked = check(&p, &h, (now, real_now, s.paused), &posted, accepted, world);
                 let extra = match checked {
                     Check::Fire(extra) => Some(vec![extra]),
+                    // From the 360 code (0x8234A7D0): each message of the
+                    // channel's queue is tested against the event in turn.
+                    // A match runs the callback (0x8234B6B0); a persistent
+                    // event goes on to the next message, any other is done.
+                    Check::Told(mut each) => {
+                        if !p.persistent {
+                            each.truncate(1);
+                        }
+                        (!each.is_empty()).then_some(each)
+                    }
                     Check::FireWords(mut extra, words) => {
                         let lua = s.lua.0.as_ref().and_then(mlua::WeakLua::try_upgrade);
                         extra.extend(words.iter().filter_map(|w| {
@@ -1641,6 +1677,9 @@ enum Check {
     /// ObjectHealth's condition: whether it holds, the health that made
     /// it, and the comparison as text, which it passes (both, no guid).
     Health(bool, f64, &'static str),
+    /// The values to pass for each message that matches: fires for every
+    /// one, or only for the first unless persistent.
+    Told(Vec<Vec<Value>>),
     /// Riders and whether each is in a wanted seat, with the values to
     /// pass: fired by the event's mode as they get in or out.
     Seats(Vec<(u32, (bool, bool), Vec<Value>)>),
@@ -2377,17 +2416,10 @@ fn check(
                 return no;
             };
             let who = objects(&h.params, 1, world);
-            let hit = world.state_changes().iter().find(|(t, g, a, b)| {
-                *t >= p.last
-                    && (*t > p.last || !p.persistent)
-                    && who.contains(g)
-                    && state_matches(&from, a)
-                    && state_matches(&to, b)
+            let hits = world.state_changes().iter().filter(|(g, a, b)| {
+                who.contains(g) && state_matches(&from, a) && state_matches(&to, b)
             });
-            match hit {
-                Some((_, g, _, _)) => Check::Fire(vec![id(*g)]),
-                None => no,
-            }
+            Check::Told(hits.map(|(g, _, _)| vec![id(*g)]).collect())
         }
         // { holder (or filter), what, weapon (or filter) }: as one of the
         // holders does `what` with a weapon, after the event was made
@@ -2406,17 +2438,12 @@ fn check(
                 return no;
             }
             let weapons = objects(&h.params, 3, world);
-            let hit = world.weapon_events().iter().find(|(t, who, did, weapon)| {
-                *t >= p.last
-                    && (*t > p.last || !p.persistent)
-                    && holders.contains(who)
+            let hits = world.weapon_events().iter().filter(|(who, did, weapon)| {
+                holders.contains(who)
                     && (what.eq_ignore_ascii_case("Any") || what.eq_ignore_ascii_case(did))
                     && (weapons.is_empty() || weapons.contains(weapon))
             });
-            match hit {
-                Some((_, who, _, weapon)) => Check::Fire(vec![id(*who), id(*weapon)]),
-                None => no,
-            }
+            Check::Told(hits.map(|(who, _, w)| vec![id(*who), id(*w)]).collect())
         }
         // { character }: when the action `Human.SetState` gave it has
         // played to its end.
@@ -2439,14 +2466,15 @@ fn check(
         // `{ 0, _uTgtObjFilter }`, a prisoner to release).
         "ContextAction" => {
             let targets = objects(&h.params, 2, world);
-            let taken = world.context_presses().iter().find_map(|(t, o)| {
-                (targets.contains(o) && *t >= p.last && (*t > p.last || !p.persistent))
-                    .then_some(*o)
-            });
-            match taken {
-                Some(g) => Check::Fire(world.player().map(id).into_iter().chain([id(g)]).collect()),
-                None => no,
-            }
+            let taken = world
+                .context_presses()
+                .iter()
+                .filter(|o| targets.contains(o));
+            Check::Told(
+                taken
+                    .map(|g| world.player().map(id).into_iter().chain([id(*g)]).collect())
+                    .collect(),
+            )
         }
         // { who, event }: as a clip the scripts played on `who` by name
         // (`Human.PlayRawAnimation`) meets the named event; who 0 is
@@ -2456,13 +2484,11 @@ fn check(
         "AnimationEvent" => match text(&h.params, 2) {
             Some(event) => {
                 let who = guid(&h.params, 1).filter(|&g| g != 0);
-                let met = world.animation_events().iter().any(|(t, g, e)| {
-                    who.is_none_or(|w| w == *g)
-                        && e.eq_ignore_ascii_case(&event)
-                        && *t >= p.last
-                        && (*t > p.last || !p.persistent)
-                });
-                if met { Check::Fire(Vec::new()) } else { no }
+                let met = world
+                    .animation_events()
+                    .iter()
+                    .filter(|(g, e)| who.is_none_or(|w| w == *g) && e.eq_ignore_ascii_case(&event));
+                Check::Told(met.map(|_| Vec::new()).collect())
             }
             None => no,
         },
@@ -2626,10 +2652,12 @@ mod tests {
         /// Whether the camera is known, and what it sees.
         camera: bool,
         visible: Vec<u32>,
-        /// Context actions taken: (game time, object).
-        context: Vec<(f64, u32)>,
-        /// Clip events met: (game time, who, event).
-        anims: Vec<(f64, u32, String)>,
+        /// Context actions taken since the last update, by object.
+        context: Vec<u32>,
+        /// Clip events met since the last update: (who, event).
+        anims: Vec<(u32, String)>,
+        /// State changes since the last update.
+        states: Vec<StateChange>,
         /// Who killed whom.
         killers: HashMap<u32, u32>,
         /// Vehicles off the ground.
@@ -2666,11 +2694,19 @@ mod tests {
         fn is_awake(&self, guid: u32) -> bool {
             self.positions.contains_key(&guid)
         }
-        fn context_presses(&self) -> &[(f64, u32)] {
+        fn context_presses(&self) -> &[u32] {
             &self.context
         }
-        fn animation_events(&self) -> &[(f64, u32, String)] {
+        fn animation_events(&self) -> &[(u32, String)] {
             &self.anims
+        }
+        fn state_changes(&self) -> &[StateChange] {
+            &self.states
+        }
+        fn messages_told(&mut self) {
+            self.context.clear();
+            self.anims.clear();
+            self.states.clear();
         }
         fn inside(&self, _: u32, _: u32) -> Option<bool> {
             None
@@ -2904,20 +2940,20 @@ mod tests {
             )
             .exec()
             .unwrap();
-        let mut world = TestWorld {
-            // Taken before it was waited for, and at another object.
-            context: vec![(-1.0, 7), (0.25, 8)],
+        let world = RefCell::new(TestWorld {
+            // Taken at another object.
+            context: vec![8],
             ..TestWorld::default()
-        };
-        events.update(0.5, &world);
+        });
+        events.update_shared(0.5, &world);
         assert!(log(&host).is_empty());
-        world.context.push((0.75, 7));
-        events.update(0.5, &world);
-        events.update(0.5, &world);
+        world.borrow_mut().context.push(7);
+        events.update_shared(0.5, &world);
+        events.update_shared(0.5, &world);
         assert_eq!(log(&host), ["exit A"]);
         // Persistent: taken again, it fires again.
-        world.context.push((1.25, 7));
-        events.update(0.5, &world);
+        world.borrow_mut().context.push(7);
+        events.update_shared(0.5, &world);
         assert_eq!(log(&host), ["exit A", "exit A"]);
         assert!(events.take_unhandled().is_empty());
         // Made with no data (the wardrobe's `_SelectOutfit(who)`): its
@@ -2929,9 +2965,9 @@ mod tests {
             )
             .exec()
             .unwrap();
-        world.context.push((2.25, 9));
-        events.update(0.5, &world);
-        events.update(0.5, &world);
+        world.borrow_mut().context.push(9);
+        events.update_shared(0.5, &world);
+        events.update_shared(0.5, &world);
         assert_eq!(log(&host), ["exit A", "exit A", "outfit true"]);
         // On an object filter's object (a prisoner to release:
         // `MrxTaskObjectiveAction`'s `{ 0, _uTgtObjFilter }`).
@@ -2942,10 +2978,52 @@ mod tests {
             )
             .exec()
             .unwrap();
-        world.context.push((3.25, 12));
-        events.update(0.5, &world);
-        events.update(0.5, &world);
+        world.borrow_mut().context.push(12);
+        events.update_shared(0.5, &world);
+        events.update_shared(0.5, &world);
         assert_eq!(log(&host), ["exit A", "exit A", "outfit true", "release B"]);
+    }
+
+    // From the 360 code (0x8234A7D0, 0x8234B6B0): a persistent event is
+    // told of each message that matches, in the order they came; one made
+    // with `Create` of the first, once.
+    #[test]
+    fn two_downed_in_one_update_are_both_told_to_a_persistent_event() {
+        let (host, events) = setup();
+        host.lua()
+            .load(
+                "local who = { objs = { 4, 5 } } \
+                 local function tell(d, g) table.insert(log, d .. ' ' .. gid(g)) end \
+                 Event.CreatePersistent(Event.HumanStateTransition, \
+                 { who, '*', 'KnockedDown.Idle' }, tell, { 'each' }) \
+                 Event.Create(Event.HumanStateTransition, \
+                 { who, '*', 'KnockedDown.Idle' }, tell, { 'once' })",
+            )
+            .exec()
+            .unwrap();
+        let down = |g| (g, "Upright.KnockDown".into(), "KnockedDown.Idle".into());
+        let world = RefCell::new(TestWorld {
+            states: vec![down(5), down(6), down(4)],
+            ..TestWorld::default()
+        });
+        events.update_shared(0.5, &world);
+        assert_eq!(log(&host), ["once 5", "each 5", "each 4"]);
+        // None is told again, and one a moment later is, also with no
+        // time gone by (the world waiting for streaming).
+        events.update_shared(0.0, &world);
+        assert_eq!(log(&host).len(), 3);
+        world.borrow_mut().states.push(down(4));
+        events.update_shared(0.0, &world);
+        assert_eq!(log(&host).len(), 4);
+    }
+
+    #[test]
+    fn a_full_message_queue_drops_what_comes_after() {
+        let mut queue = Vec::new();
+        for i in 0..CONTEXT_QUEUE + 2 {
+            post(&mut queue, CONTEXT_QUEUE, i);
+        }
+        assert_eq!(queue, (0..10).collect::<Vec<_>>());
     }
 
     #[test]
@@ -2982,20 +3060,17 @@ mod tests {
             )
             .exec()
             .unwrap();
-        let mut world = TestWorld {
-            // Another actor's end, and one met before it was waited for.
-            anims: vec![
-                (-1.0, 1, "CinematicEnd".into()),
-                (0.25, 5, "CinematicEnd".into()),
-            ],
+        let world = RefCell::new(TestWorld {
+            // Another actor's end.
+            anims: vec![(5, "CinematicEnd".into())],
             ..TestWorld::default()
-        };
-        events.update(0.5, &world);
+        });
+        events.update_shared(0.5, &world);
         assert!(log(&host).is_empty());
-        world.anims.push((0.75, 5, "CinematicStart".into()));
-        world.anims.push((0.75, 1, "CinematicEnd".into()));
-        events.update(0.5, &world);
-        events.update(0.5, &world);
+        world.borrow_mut().anims.push((5, "CinematicStart".into()));
+        world.borrow_mut().anims.push((1, "CinematicEnd".into()));
+        events.update_shared(0.5, &world);
+        events.update_shared(0.5, &world);
         // Both in one update, on one channel: the newest first.
         assert_eq!(log(&host), ["end 1", "start fade"]);
         assert!(events.take_unhandled().is_empty());
@@ -3034,15 +3109,15 @@ mod tests {
             )
             .exec()
             .unwrap();
-        let mut world = TestWorld {
-            context: vec![(0.25, 13)],
+        let world = RefCell::new(TestWorld {
+            context: vec![13],
             ..TestWorld::default()
-        };
-        events.update(0.5, &world);
+        });
+        events.update_shared(0.5, &world);
         assert!(log(&host).is_empty());
-        world.context.push((0.75, 12));
-        events.update(0.5, &world);
-        events.update(0.5, &world);
+        world.borrow_mut().context.push(12);
+        events.update_shared(0.5, &world);
+        events.update_shared(0.5, &world);
         assert_eq!(log(&host), ["office true userdata 12"]);
     }
 
