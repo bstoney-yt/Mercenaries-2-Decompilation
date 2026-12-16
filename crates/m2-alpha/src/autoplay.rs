@@ -959,6 +959,17 @@ impl Goal {
             _ => false,
         }
     }
+
+    /// The same mark to reach as `old`, but at a place she may be there
+    /// for the one and not the other ([`ARRIVE`]).
+    fn elsewhere(&self, old: &Goal) -> bool {
+        match (self, old) {
+            (Goal::Reach { target: a, at }, Goal::Reach { target: b, at: was }) => {
+                a == b && at.distance(*was) > ARRIVE
+            }
+            _ => false,
+        }
+    }
 }
 
 /// The way she is going ([`Route`]): when it was planned, and whether
@@ -1740,6 +1751,16 @@ impl Autoplay {
             self.way = None;
             self.gunning = 0.0;
             self.drive_hops = 0;
+        }
+        // The same mark, but another place to stand for it (out from the
+        // outpost's point to where she throws the smoke): not there yet,
+        // or she goes round it without ever stepping on it (nightly 12-16:
+        // ChiCon050 went round her spot for 770 s, one man short, and
+        // never called the soldiers in again).
+        if let (Some((new, _)), Some(old)) = (&chosen, &self.goal)
+            && new.elsewhere(old)
+        {
+            self.arrived = None;
         }
         self.goal = chosen.map(|c| c.0);
         // Got out to deliver; back into a vehicle while the delivery still
@@ -8656,6 +8677,21 @@ mod tests {
         assert!(matches!(a.by_hq_exit(here, talk.clone()).0, Goal::Hold));
         a.in_hq = false;
         assert!(a.by_hq_exit(here, talk.clone()).0.same(&talk.0));
+    }
+    /// The outpost's point, then her throwing spot for it: the same goal,
+    /// but elsewhere; a mark that moved a step isn't.
+    #[test]
+    fn the_same_mark_at_another_place_is_elsewhere() {
+        let reach = |target, z| Goal::Reach {
+            target,
+            at: Vec3::new(-1995.1, -14.0, z),
+        };
+        let point = reach(0xf1154, 75.0);
+        let spot = reach(0xf1154, 94.7);
+        assert!(spot.same(&point) && spot.elsewhere(&point));
+        assert!(!reach(0xf1154, 75.5).elsewhere(&point));
+        assert!(!reach(0xf1155, 94.7).elsewhere(&point));
+        assert!(!Goal::Hold.elsewhere(&point));
     }
     // Ordinary actions are unchanged: a reach of USE_FROM or more is
     // waited on from 2.5 m, as before, and an offer far off (a person

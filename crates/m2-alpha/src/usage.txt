@@ -320,7 +320,8 @@ m2-alpha [options]
                          traffic, not to a crew that fights her), region (out
                          of one she came into, not her bounds), hop (back, off
                          the road), standing-by (no vehicle for a place with
-                         nothing named to bring);
+                         nothing named to bring), call-again (soldiers for an
+                         outpost called in a second time);
                          prints autoplay-check: PASS or FAIL
   --gravity-check        check: (turns on --drive) the physics world's gravity
                          against the 360's 9.0 m/s^2: a block dropped 20 m,
