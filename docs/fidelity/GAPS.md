@@ -483,6 +483,9 @@ skeleton without the partitions' bones.
    [animation-events.md](animation-events.md)), and no jump row is
    (`drivenrows` example). The port's old pinned pelvis lifted her feet
    up to 0.26 m off the ground in the take-off (`jumppose` example; #1054).
+   The rise's clip snaps in (blend 0 into `Jump`, 0x8241FCA8) a 360 step
+   after the launch, as the physics posts `JumpInAir` once its step has
+   lifted her (0x82178088; the step between is inferred from the landing's).
    A landing plays to its clip's end (`LAND_FADE` applies to bashes
    only). Still invented: `MIN_AIR` 0.15 s before touching the ground
    counts as landing, and the 1.0 / 1.5 m/s running take-off and landing
@@ -1722,6 +1725,10 @@ only a player's character.
 - Autoplay (test bot only): an outpost's delivery smoke goes to open
   ground on rings of 15 to 50 m, thrown from 8 m (#919); game-check
   defaults (#917).
+- Getting into a vehicle (`can_get_into`, `game.rs`, 2026-12-15): a trailer's
+  catalogue kind is refused when no vehicle template is loaded, because there
+  is then no seat table to read its entrances from; the 360 reads them from the
+  template (0x82440F30). Invented, and only for that case.
 
 ## Closed
 

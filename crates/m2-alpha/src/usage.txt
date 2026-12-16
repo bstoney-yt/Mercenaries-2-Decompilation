@@ -306,6 +306,9 @@ m2-alpha [options]
   --toss-check MODE      check: (turns on --drive) crash: her vehicle into a
                          wall at 20 m/s (a bike throws her, a car keeps her);
                          exit: out at a steady 17.5 m/s (no toss); PASS/FAIL
+  --jump-check           check: (on foot) three jumps standing and three on
+                         the run: her lowest bone over the road for the
+                         first steps off it, none in it; PASS/FAIL
   --ditch-check          check: (turns on --drive) her car set going at 18 m/s
                          and the use key pressed; what she plays on foot after,
                          against Xenia's Jump 0.41 s + JumpLandStationary 0.52 s;
@@ -323,6 +326,9 @@ m2-alpha [options]
                          clips: a blast behind her staggers her standing,
                          not aimed in, not while invincible; a bash aimed
                          in does; PASS/FAIL
+  --walk-check           check: (on foot) the stick held 10 s walking, running
+                         and sprinting in a slow circle: steps her speed was
+                         lost for, want none; PASS/FAIL
   --homing-check         debug: the vehicle she drives counts as ground and
                          air target (signatures 1, 1) for enemy homing
                          weapons, so any army SAM/AA/AT gun or homing

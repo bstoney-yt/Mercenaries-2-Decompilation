@@ -158,11 +158,17 @@ fn insert_collider(
 /// than being held there (invented, the same VzaCon001 helicopter set
 /// down against a slope, an edge 0.7 m under it, could not climb at full
 /// lift).
+///
+/// And a vehicle's bumper shapes ([`VehicleSpec::bumpers`]) meet no
+/// terrain and no building ([`collision_layers::BUMPER_LAYER`]), only the
+/// fixed models that are props.
 struct HavokFriction<'a> {
     off_ragdoll: &'a HashMap<r::ColliderHandle, Arc<[(u32, u32)]>>,
     keys: &'a HashMap<r::ColliderHandle, StaticKey>,
     links: &'a [r::ColliderHandle],
     rotors: &'a [r::ColliderHandle],
+    bumpers: &'a HashSet<r::ColliderHandle>,
+    fixed_props: &'a HashSet<r::ColliderHandle>,
 }
 
 impl r::PhysicsHooks for HavokFriction<'_> {
@@ -175,6 +181,15 @@ impl r::PhysicsHooks for HavokFriction<'_> {
         ) else {
             return Some(r::SolverFlags::COMPUTE_RIGID_IMPULSES);
         };
+        let (h1, h2) = (context.collider1, context.collider2);
+        let over = |bumper, other| {
+            self.bumpers.contains(&bumper)
+                && self.keys.contains_key(&other)
+                && !self.fixed_props.contains(&other)
+        };
+        if over(h1, h2) || over(h2, h1) {
+            return None;
+        }
         (!same_system(a.user_data, b.user_data)).then_some(r::SolverFlags::COMPUTE_RIGID_IMPULSES)
     }
 
@@ -1449,11 +1464,17 @@ impl SentOff {
 /// vehicles and people go through, nor a shape on a part the model
 /// doesn't show intact (its wreck's, the pieces it breaks into).
 fn standing(p: &Phy2, k: usize, hidden: &[bool]) -> bool {
+    p.shapes.get(k).is_some_and(|s| !s.is_foliage()) && shown(p, k, hidden)
+}
+
+/// [`standing`] for a vehicle's body, whose shape with the leaves' flag is
+/// its bumper ([`collision_layers::BUMPER_LAYER`]): only its part counts.
+fn shown(p: &Phy2, k: usize, hidden: &[bool]) -> bool {
     let Some(s) = p.shapes.get(k) else {
         return false;
     };
     let node = p.parts.get(s.part).map_or(0, |q| q.node as usize);
-    !s.is_foliage() && !hidden.get(node).copied().unwrap_or(false)
+    !hidden.get(node).copied().unwrap_or(false)
 }
 
 /// The shapes body `body` of `PHY2` `p` collides with as a vehicle's
@@ -1478,23 +1499,22 @@ pub(crate) fn body_shapes_showing(
     (shapes.into_iter().map(|(v, _)| v).collect(), hull)
 }
 
-/// [`body_shapes_showing`], each shape with whether a path search sees
-/// it: its layer as a vehicle's ([`collision_layers::VEHICLE`], by its
-/// flags, 0x8216C308) in [`PATH_MASK`](collision_layers::PATH_MASK). A
-/// car's flags 0x28 hull shape (layer 11) isn't.
+/// [`body_shapes_showing`], each shape with its layer as a vehicle's
+/// ([`collision_layers::VEHICLE`], by its flags, 0x8216C308): a car's
+/// flags 0x28 hull shape's is [`collision_layers::BUMPER_LAYER`].
 pub(crate) fn body_shapes_seen(
     model: &Model<'_>,
     p: &Phy2,
     body: usize,
     wrecked: bool,
-) -> (Vec<(Vec<Vec3>, bool)>, bool) {
+) -> (Vec<(Vec<Vec3>, u32)>, bool) {
     let hidden = model
         .states
         .as_ref()
         .map(|s| s.hidden(&model.nodes, wrecked))
         .unwrap_or_default();
     let mine: Vec<usize> = (0..p.shapes.len())
-        .filter(|&k| p.body_of(k) == Some(body) && standing(p, k, &hidden))
+        .filter(|&k| p.body_of(k) == Some(body) && shown(p, k, &hidden))
         .collect();
     let hull = mine.iter().any(|&k| p.shapes[k].is_vehicle_hull());
     let shapes = mine
@@ -1509,15 +1529,12 @@ pub(crate) fn body_shapes_seen(
                 .unwrap_or(Mat4::IDENTITY)
                 * p.shape_place(k).map_or(Mat4::IDENTITY, place);
             let (v, _) = s.geometry.triangles(s.radius);
-            let seen = seen_by(
-                collision_layers::PATH_MASK,
-                layer_of(&collision_layers::VEHICLE, s.flags(), s.kind()),
-            );
+            let layer = layer_of(&collision_layers::VEHICLE, s.flags(), s.kind());
             let points: Vec<Vec3> = v
                 .iter()
                 .map(|&x| to_model.transform_point3(Vec3::from(x)))
                 .collect();
-            (points, seen)
+            (points, layer)
         })
         .filter(|(v, _)| v.len() >= 4)
         .collect();
@@ -1536,7 +1553,7 @@ pub(crate) fn boat_walk(model: &Model<'_>, p: &Phy2, body: usize) -> crate::vehi
         .map(|s| s.hidden(&model.nodes, false))
         .unwrap_or_default();
     let mine: Vec<usize> = (0..p.shapes.len())
-        .filter(|&k| p.body_of(k) == Some(body) && standing(p, k, &hidden))
+        .filter(|&k| p.body_of(k) == Some(body) && shown(p, k, &hidden))
         .collect();
     let hull = mine.iter().any(|&k| p.shapes[k].is_vehicle_hull());
     let mut walk = crate::vehicle::Walk::default();
@@ -4787,6 +4804,11 @@ pub struct Physics {
     /// Fixed models' triangles a ragdoll passes through
     /// ([`CollisionShape::off_ragdoll`]), by collider.
     off_ragdoll: HashMap<r::ColliderHandle, Arc<[(u32, u32)]>>,
+    /// The vehicles' bumper shapes ([`VehicleSpec::bumpers`]).
+    bumpers: HashSet<r::ColliderHandle>,
+    /// The fixed models built as props ([`Physics::add_static_as`]): what
+    /// of the fixed world a bumper meets.
+    fixed_props: HashSet<r::ColliderHandle>,
     /// Each static's shapes no vehicle meets ([Ghost]).
     ghosts: HashMap<StaticKey, r::ColliderHandle>,
     /// Each static's box as a path search sizes it up ([CollisionShape::entity_box]).
@@ -4919,6 +4941,8 @@ impl Physics {
             surfaces: HashMap::new(),
             path_solid: HashMap::new(),
             off_ragdoll: HashMap::new(),
+            bumpers: HashSet::new(),
+            fixed_props: HashSet::new(),
             car_mass_change: CAR_MASS_CHANGE,
             fakes: HashSet::new(),
             ghosts: HashMap::new(),
@@ -5063,19 +5087,18 @@ impl Physics {
         rotation: Quat,
         preset: Preset,
     ) {
-        let Some(src) = shape.source.as_ref().filter(|_| preset != Preset::Building) else {
+        if preset == Preset::Building {
             return self.add_static(key, shape, position, rotation);
-        };
-        let id = (Arc::as_ptr(src) as usize, preset);
-        let made = self
-            .preset_shapes
-            .entry(id)
-            .or_insert_with(|| shape.as_preset(preset))
-            .clone();
-        match made {
-            Some(s) => self.add_static(key, &s, position, rotation),
-            None => self.add_static(key, shape, position, rotation),
         }
+        let made = shape.source.as_ref().and_then(|src| {
+            let id = (Arc::as_ptr(src) as usize, preset);
+            self.preset_shapes
+                .entry(id)
+                .or_insert_with(|| shape.as_preset(preset))
+                .clone()
+        });
+        self.add_static(key, made.as_ref().unwrap_or(shape), position, rotation);
+        self.fixed_props.extend(self.statics.get(&key));
     }
 
     pub fn remove_static(&mut self, key: StaticKey) {
@@ -5088,6 +5111,7 @@ impl Physics {
                 self.surfaces.remove(&h);
                 self.path_solid.remove(&h);
                 self.off_ragdoll.remove(&h);
+                self.fixed_props.remove(&h);
                 self.world.remove_collider(h);
             }
         }
@@ -5497,6 +5521,8 @@ impl Physics {
                 keys: &self.keys,
                 links: &links,
                 rotors: &rotors,
+                bumpers: &self.bumpers,
+                fixed_props: &self.fixed_props,
             },
             &(),
         );
@@ -7240,7 +7266,8 @@ impl Physics {
         // ([`VehicleSpec::path_unseen`]).
         // And for a boat, whether a person goes through it
         // ([`VehicleSpec::walk`]).
-        let shapes: Vec<(r::SharedShape, bool, bool)> = spec
+        // And whether it is its bumper ([`VehicleSpec::bumpers`]).
+        let shapes: Vec<(r::SharedShape, bool, bool, bool)> = spec
             .shapes
             .iter()
             .enumerate()
@@ -7251,6 +7278,7 @@ impl Physics {
                         s,
                         !spec.path_unseen.contains(&k),
                         spec.walk.through.contains(&k),
+                        spec.bumpers.contains(&k),
                     )
                 })
             })
@@ -7264,7 +7292,7 @@ impl Physics {
                 .collision_groups(hull);
             insert_collider(&mut self.world, collider, Some(body));
         }
-        for (i, (shape, seen, through)) in shapes.into_iter().enumerate() {
+        for (i, (shape, seen, through, bumper)) in shapes.into_iter().enumerate() {
             // A boat's shape a person goes through (its outer hull, and
             // its decks' meshes, met below as triangles): as the hull's
             // for all else.
@@ -7286,7 +7314,15 @@ impl Physics {
             } else {
                 collider.density(0.0)
             };
+            let collider = if bumper {
+                collider.active_hooks(r::ActiveHooks::FILTER_CONTACT_PAIRS)
+            } else {
+                collider
+            };
             let h = insert_collider(&mut self.world, collider, Some(body));
+            if bumper {
+                self.bumpers.insert(h);
+            }
             if !seen {
                 self.path_solid.insert(h, PathSolid::Nothing);
             }
@@ -7666,6 +7702,7 @@ impl Physics {
             if let Some(b) = self.world.bodies.get(v.controller.chassis) {
                 for h in b.colliders() {
                     self.path_solid.remove(h);
+                    self.bumpers.remove(h);
                 }
             }
             self.world
@@ -9118,6 +9155,7 @@ impl Physics {
                 .map(|c| c.collision_groups());
             let chassis = v.controller.chassis;
             for h in old {
+                self.bumpers.remove(&h);
                 self.world.remove_collider(h);
             }
             for (i, shape) in wreck
@@ -11442,6 +11480,8 @@ impl Physics {
             );
             character.position += vec3(up.translation);
         }
+        // The last floor met: how far it had gone there and had yet to go.
+        let mut floor: Option<(Vec3, Vec3)> = None;
         let mut movement = controller.move_shape(
             dt,
             &self.world.query_pipeline_with_filter(walkers()),
@@ -11453,8 +11493,38 @@ impl Physics {
                 if n.y.abs() < WALL_NORMAL_Y {
                     hits.push((hit.handle, vec3(hit.hit.witness1), n));
                 }
+                floor = (n.y >= character.slope_limit.cos()).then(|| {
+                    (
+                        vec3(hit.translation_applied),
+                        vec3(hit.translation_remaining).with_y(0.0),
+                    )
+                });
             },
         );
+        // On level ground the controller can take the rounding of gravity's
+        // push for slipping down a slope, and drops all of the move but its
+        // part across the slope, of which level ground has none: the rest
+        // of the step is lost ([`STEP_LOST`]). It is gone here instead.
+        if let Some((gone, rest)) = floor
+            && (vec3(movement.translation) - gone).with_y(0.0).length() < rest.length() * STEP_LOST
+        {
+            let so_far = vec3(movement.translation);
+            let more = controller.move_shape(
+                dt,
+                &self.world.query_pipeline_with_filter(walkers()),
+                &shape,
+                &pose(character.centre() + so_far, Quat::IDENTITY),
+                vector(rest),
+                |hit| {
+                    let n = vec3(hit.hit.normal1);
+                    if n.y.abs() < WALL_NORMAL_Y {
+                        hits.push((hit.handle, vec3(hit.hit.witness1), n));
+                    }
+                },
+            );
+            movement.translation += more.translation;
+            movement.grounded = more.grounded;
+        }
         // Going up freely it has not landed, however near a steep face
         // beside it. The 360's in-air state lands once its support check
         // finds something to bear it (its change 0x8268DAE0); that the
@@ -11630,6 +11700,11 @@ pub fn take_character_moves() -> (u64, u64) {
     CHARACTER_MOVES.with(|c| c.replace((0, 0)))
 }
 
+/// A character's step that, after a floor it can stand on, went on less than
+/// this part of what was left of it was lost by the controller
+/// ([`Physics::move_character`]): the steepest such floor leaves it far
+/// more. Port engineering, for a fault of the controller's.
+const STEP_LOST: f32 = 0.01;
 /// Slower than this, m/s, a character standing still is at rest
 /// ([`Character::rest`]). Invented.
 const REST_SPEED: f32 = 0.01;
@@ -12462,6 +12537,7 @@ mod tests {
         };
         VehicleSpec {
             path_unseen: Default::default(),
+            bumpers: Default::default(),
             walk: Default::default(),
             turret_shapes: vec![cube(Vec3::new(-1.0, 1.6, -1.0), Vec3::new(1.0, 2.4, 1.0))].into(),
             turret_mass: Some(crate::vehicle::Chassis {
@@ -12714,6 +12790,7 @@ mod tests {
         };
         let spec = VehicleSpec {
             path_unseen: Default::default(),
+            bumpers: Default::default(),
             walk: Default::default(),
             turret_shapes: vec![cube(Vec3::new(-1.0, 1.6, -1.0), Vec3::new(1.0, 2.4, 1.0))].into(),
             turret_mass: Some(crate::vehicle::Chassis {
@@ -12809,6 +12886,7 @@ mod tests {
         }
         let spec = VehicleSpec {
             path_unseen: Default::default(),
+            bumpers: Default::default(),
             walk: Default::default(),
             turret_shapes: vec![block].into(),
             turret_mass: Some(crate::vehicle::Chassis {
@@ -12919,6 +12997,7 @@ mod tests {
         }
         let spec = VehicleSpec {
             path_unseen: Default::default(),
+            bumpers: Default::default(),
             walk: Default::default(),
             turret_shapes: vec![block].into(),
             turret_mass: Some(crate::vehicle::Chassis {
@@ -12973,6 +13052,63 @@ mod tests {
         assert!((heading(&p) - before).abs() < 0.05, "hull turned");
     }
 
+    // A car's bumper (flags 0x28, layer 11) shoves a box lower than its
+    // body, stops at a fixed prop, and goes through a building's kerb
+    // (0x82164A58's row for 11).
+    #[test]
+    fn a_bumper_meets_props_and_neither_ground_nor_buildings() {
+        let block = |y: [f32; 2], z: [f32; 2]| -> Vec<Vec3> {
+            (0..8)
+                .map(|i| Vec3::new([-0.9, 0.9][i & 1], y[i >> 1 & 1], z[i >> 2 & 1]))
+                .collect()
+        };
+        // Its body from 0.9 m up, its bumper from 0.2, sunk into the ground
+        // or not.
+        let spec = |low: f32| VehicleSpec {
+            shapes: vec![
+                block([0.9, 1.4], [-2.0, 2.0]),
+                block([low, 0.7], [-2.2, 2.2]),
+            ]
+            .into(),
+            bumpers: vec![1].into(),
+            ..car()
+        };
+        // How far it rolls at 6 m/s for a second at a wall 0.4 m high
+        // 5 m on, as a body of `preset`.
+        let slab = CollisionShape::mesh(
+            &[
+                Vec3::new(-3.0, 0.0, 5.0),
+                Vec3::new(3.0, 0.0, 5.0),
+                Vec3::new(3.0, 0.4, 5.0),
+                Vec3::new(-3.0, 0.4, 5.0),
+            ],
+            &[[0, 1, 2], [0, 2, 3], [0, 2, 1], [0, 3, 2]],
+        )
+        .unwrap();
+        let goes = |preset| {
+            let mut p = Physics::new();
+            let id = p.add_vehicle(&spec(0.2), Vec3::Y * 0.02, 0.0);
+            p.add_static_as(
+                StaticKey::Object(7),
+                &slab,
+                Vec3::ZERO,
+                Quat::IDENTITY,
+                preset,
+            );
+            let h = p.vehicles[id.0].as_ref().unwrap().controller.chassis;
+            let b = p.world.bodies.get_mut(h).unwrap();
+            b.set_gravity_scale(0.0, true);
+            b.set_linvel(vector(Vec3::Z * 6.0), true);
+            for _ in 0..60 {
+                p.step(DT);
+            }
+            p.vehicle_transform(id).unwrap().w_axis.z
+        };
+        assert!(goes(Preset::Building) > 4.0, "a kerb goes under it");
+        assert!(goes(Preset::Prop) < 3.2, "a prop stops it");
+        assert!(goes(Preset::LooseProp) < 3.2, "a loose one's does too");
+    }
+
     // A vehicle's flags 0x28 hull shape (layer 11) is no path obstacle
     // (0x822E6FD8's mask), its others are; the car still bumps into both.
     #[test]
@@ -12991,6 +13127,7 @@ mod tests {
         let spec = VehicleSpec {
             shapes: vec![block(0.0), block(6.0)].into(),
             path_unseen: vec![1].into(),
+            bumpers: Default::default(),
             walk: Default::default(),
             ..car()
         };
@@ -13033,6 +13170,7 @@ mod tests {
         }
         let spec = VehicleSpec {
             path_unseen: Default::default(),
+            bumpers: Default::default(),
             walk: Default::default(),
             turret_shapes: vec![block].into(),
             pivot: Some(Vec3::new(0.0, 3.0, 0.0)),
@@ -13077,6 +13215,7 @@ mod tests {
         }
         let spec = VehicleSpec {
             path_unseen: Default::default(),
+            bumpers: Default::default(),
             walk: Default::default(),
             turret_shapes: vec![block].into(),
             pivot: Some(Vec3::new(0.0, 3.0, 0.0)),
@@ -13874,6 +14013,41 @@ mod tests {
         // Into a corner, nowhere.
         let corner = solved_walk(Vec3::new(4.0, 0.0, 4.0), &[wall, Vec3::NEG_Z]);
         assert!(corner.length() < 1e-6, "{corner}");
+    }
+
+    /// Recorded in the game: walking over level road she stood still for a
+    /// step every second or two.
+    #[test]
+    fn a_walk_over_level_ground_loses_no_step() {
+        let side = 41u32;
+        let points: Vec<Vec3> = (0..side * side)
+            .map(|i| Vec3::new((i / side) as f32 - 20.0, 0.0, (i % side) as f32 - 2.0) * 2.0)
+            .collect();
+        let faces: Vec<[u32; 3]> = (0..side - 1)
+            .flat_map(|x| (0..side - 1).map(move |z| x * side + z))
+            .flat_map(|a| [[a, a + 1, a + side], [a + side, a + 1, a + side + 1]])
+            .collect();
+        let mut physics = Physics::new();
+        physics.add_static(
+            StaticKey::Entity(1),
+            &CollisionShape::mesh(&points, &faces).unwrap(),
+            Vec3::ZERO,
+            Quat::IDENTITY,
+        );
+        physics.step(1.0 / 60.0);
+        let dir = Vec3::new(0.2, 0.0, 1.0).normalize();
+        for speed in [2.0, 5.0, 7.0] {
+            let mut who = Character::new(Vec3::new(0.3, 0.1, 0.0));
+            for _ in 0..30 {
+                physics.move_character(&mut who, Vec3::ZERO, None, 1.0 / 60.0);
+            }
+            for step in 0..480 {
+                physics.move_character(&mut who, dir * speed, None, 1.0 / 60.0);
+                let went = who.velocity.length();
+                assert!(went > 0.95 * speed, "step {step} at {speed}: {went} m/s");
+                assert!(who.grounded);
+            }
+        }
     }
 
     #[test]
@@ -14716,6 +14890,7 @@ mod tests {
             spring_wheels: None,
             material: None,
             path_unseen: Default::default(),
+            bumpers: Default::default(),
             walk: Default::default(),
             turret_shapes: Default::default(),
             turret_mass: None,
@@ -18063,6 +18238,17 @@ mod tests {
         // A model that shows everything: only the leaves go through.
         assert!(standing(&p, 2, &[]));
         assert!(!standing(&p, 1, &[]));
+        // On a vehicle that flag is its bumper's: it stays, unless its
+        // part is hidden.
+        let shows: Vec<bool> = (0..3).map(|k| shown(&p, k, &hidden)).collect();
+        assert_eq!(shows, [true, true, false]);
+        assert_eq!(
+            layer_of(&collision_layers::VEHICLE, 0x28, 3),
+            collision_layers::BUMPER_LAYER
+        );
+        let meets = |l| collision_layers::meet(collision_layers::BUMPER_LAYER, l);
+        assert!([8, 9, 11, 12, 13, 18, 20, 21].into_iter().all(meets));
+        assert!(!(1..=7).any(meets));
     }
 
     #[test]
