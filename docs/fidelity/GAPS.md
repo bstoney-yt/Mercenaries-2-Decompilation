@@ -492,14 +492,15 @@ skeleton without the partitions' bones.
    speeds (`RUNNING_JUMP`, `RUNNING_LAND`).
 3. **Difference:** Height and airtime follow the record: the jumping
    state's first step (0x82691CA8) gives `sqrt(2 |g| h)` up
-   (`HumanMotion::jump_speed`). Only the thresholds above may differ.
+   (`HumanMotion::jump_speed`), its second goes to the in-air state
+   whether or not the ground still holds her, and that hands back to the
+   ground as soon as it does (0x8268DAE0): ported (`player.rs`
+   `in_the_air`). Only the thresholds above may differ.
    Not rechecked against footage.
 4. **Likely cause:** The remaining invented thresholds above.
 5. **Evidence:** 360 code: the state switches that pick a running
-   take-off and landing, and when the in-air state hands back to the
-   ground. Footage: jump arcs against objects of known size.
-6. **Correction:** Read the running / standing picks and the landing
-   hand-back, and replace the three invented thresholds.
+   take-off and landing. Footage: jump arcs against objects of known size.
+6. **Correction:** Read the running / standing picks, and replace the three invented thresholds.
 7. **Verification:** Measure apex height and airtime for a standing and a
    running jump, before and after. Compare with footage measurements
    (Approximated) or with an emulator of the traced controller (Verified).

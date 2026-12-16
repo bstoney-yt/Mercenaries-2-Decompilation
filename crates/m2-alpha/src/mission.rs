@@ -2559,6 +2559,7 @@ impl MissionLink {
     /// player is and who died, and carries out what they ask of the
     /// player.
     pub fn tick(&mut self, game: &mut Game, dt: f32) {
+        game.in_hq = self.in_hq();
         // The markers drawn as models, as the scripts left them last tick.
         game.scene.marker_models = match &self.state {
             State::Running(m) => self.marker_models(&m.world().borrow()),
