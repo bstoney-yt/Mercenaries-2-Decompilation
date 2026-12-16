@@ -140,6 +140,26 @@ fn spawn(cfg: &NightConfig, id: &str, dir: &Path) -> anyhow::Result<Child> {
         .with_context(|| format!("starting {}", cfg.exe.display()))
 }
 
+/// The timed race contracts (those whose logs show autoplay racing): the
+/// bot drives them badly, so each gets one try. The run is stopped at the
+/// first cancel instead of taking Retry, which still catches crashes,
+/// script errors and broken objectives.
+const TIMED_RACES: [&str; 8] = [
+    "AllCon008",
+    "ChiCon008",
+    "GurCon003",
+    "MecCon001",
+    "OilCon005",
+    "PirCon001",
+    "PmcCon015",
+    "PmcCon016",
+];
+
+/// Whether `id` is a timed race whose one try the log `text` shows is over.
+fn one_try_spent(id: &str, text: &str) -> bool {
+    TIMED_RACES.contains(&id) && text.contains("mission: contract cancelled (")
+}
+
 /// Plays one contract and returns how it went.
 pub fn run_one(cfg: &NightConfig, id: &str) -> anyhow::Result<RunResult> {
     let dir = cfg.out.join(id);
@@ -161,7 +181,14 @@ pub fn run_one(cfg: &NightConfig, id: &str) -> anyhow::Result<RunResult> {
             last_len = len;
             grown = Instant::now();
         }
-        let why = if t0.elapsed().as_secs() >= cfg.wall_seconds {
+        let spent = TIMED_RACES.contains(&id)
+            && one_try_spent(
+                id,
+                &String::from_utf8_lossy(&std::fs::read(&err_path).unwrap_or_default()),
+            );
+        let why = if spent {
+            Some(Killed::OneTry)
+        } else if t0.elapsed().as_secs() >= cfg.wall_seconds {
             Some(Killed::Wall)
         } else if cfg.deadline_unix.is_some_and(|d| now() >= d) {
             Some(Killed::Deadline)
@@ -218,7 +245,8 @@ pub fn run_one(cfg: &NightConfig, id: &str) -> anyhow::Result<RunResult> {
         worst_tick_ms: a.worst_tick_ms,
         worst_fps: a.worst_fps,
         longest_gap_seconds: a.longest_gap.0,
-        note: None,
+        note: (killed == Some(Killed::OneTry))
+            .then(|| "timed race: one try, stopped at the first cancel".into()),
         folder: id.into(),
     };
     std::fs::write(
@@ -381,4 +409,17 @@ pub fn run_night(cfg: &NightConfig) -> anyhow::Result<Night> {
     night.finished_unix = now();
     write_night(cfg, &night)?;
     Ok(night)
+}
+
+#[cfg(test)]
+mod one_try_tests {
+    use super::one_try_spent;
+
+    #[test]
+    fn a_cancelled_race_has_had_its_one_try() {
+        let cancelled = "mission: contract cancelled (1 so far)\n";
+        assert!(one_try_spent("MecCon001", cancelled));
+        assert!(!one_try_spent("MecCon001", "autoplay 5.0 s: racing\n"));
+        assert!(!one_try_spent("ChiCon001", cancelled));
+    }
 }

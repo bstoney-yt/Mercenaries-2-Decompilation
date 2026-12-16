@@ -132,6 +132,8 @@ pub enum Killed {
     Hang,
     /// The live stuck check fired.
     Stuck,
+    /// A timed race was cancelled: it gets no Retry.
+    OneTry,
     /// The night's window closed: the run is aborted, not failed.
     Deadline,
 }
@@ -548,7 +550,8 @@ pub fn analyse(log: &str, exit: &Exit, th: &Thresholds) -> Analysis {
             .any(|e| e.what != "none" && e.t <= r + RETRY_GRACE);
         (!back && summary.last_time >= r + RETRY_GRACE).then_some((r, none))
     });
-    if let Some((r, none)) = failed_retry {
+    // A one-try run is stopped on purpose, maybe mid-Retry.
+    if let Some((r, none)) = failed_retry.filter(|_| killed != Some(Killed::OneTry)) {
         failures.push(Failure {
             kind: Kind::RetryFailed,
             at: Some(r),
