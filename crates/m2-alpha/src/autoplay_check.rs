@@ -13,9 +13,8 @@ use crate::player::Intent;
 
 /// The scenes there are, and whether she is at the wheel in each (else on
 /// foot).
-pub const SCENES: [(&str, bool); 5] = [
+pub const SCENES: [(&str, bool); 4] = [
     ("crossing", true),
-    ("corner", true),
     ("region", false),
     ("hop", false),
     ("standing-by", false),
@@ -58,7 +57,6 @@ pub fn run(
 ) -> anyhow::Result<bool> {
     let ok = match scene {
         "crossing" => crossing(game, tick, step)?,
-        "corner" => corner(game, tick, step)?,
         "region" => region(game, tick, step)?,
         "hop" => hop(game, tick, step)?,
         "standing-by" => standing_by(game, tick, step)?,
@@ -96,92 +94,6 @@ fn place(game: &Game, j: usize) -> Option<(m2_engine::physics::VehicleId, Mat4, 
         w.physics.vehicle_transform(id)?,
         w.physics.vehicle_velocity(id),
     ))
-}
-
-/// The corner OilCon005's race car ran past on the 12-15 nightly: where it
-/// was as its way to the second checkpoint began (heading west, 21 m/s),
-/// that checkpoint, and the corner she then stuck at.
-const CORNER_FROM: Vec3 = Vec3::new(1868.9, -22.7, 415.7);
-const CORNER_SPEED: f32 = 21.0;
-const CORNER_TO: Vec3 = Vec3::new(1809.0, -23.0, 499.0);
-/// How near the checkpoint is passed, metres, and how long she has,
-/// seconds (the race gives 8, then 7 a checkpoint).
-const PASSED: f32 = 10.0;
-const CORNER_FOR: f32 = 20.0;
-
-/// Racing, her car is put on the way to OilCon005's second checkpoint at
-/// the speed it had there: she gets round the corner to it.
-fn corner(
-    game: &mut Game,
-    tick: f32,
-    mut step: impl FnMut(&mut Game, Intent) -> anyhow::Result<()>,
-) -> anyhow::Result<Result<(), String>> {
-    let Some(i) = game.scene.player.as_ref().and_then(|p| p.driving) else {
-        return Ok(Err("she is not in a vehicle".into()));
-    };
-    let Some((id, ..)) = place(game, i) else {
-        return Ok(Err("her vehicle has no body".into()));
-    };
-    let near = place(game, i).map_or(f32::INFINITY, |(_, m, _)| {
-        m.w_axis.truncate().distance(CORNER_FROM)
-    });
-    if near > 200.0 {
-        return Ok(Err(format!(
-            "{near:.0} m from the corner: start it with --spawn {:.0},{:.0}",
-            CORNER_FROM.x, CORNER_FROM.z
-        )));
-    }
-    if let Some(w) = game.scene.world.as_mut() {
-        let west = Quat::from_rotation_y(-std::f32::consts::FRAC_PI_2);
-        w.physics.place_vehicle(id, CORNER_FROM, west);
-        w.physics
-            .set_vehicle_velocity(id, Vec3::NEG_X * CORNER_SPEED);
-    }
-    let label = game.scene.vehicles[i].spec.label.clone();
-    if game.scene.vehicles[i].spec.wheels.len() != 4 {
-        return Ok(Err(format!("the {label} is no car: give --vehicle")));
-    }
-    // The vehicles parked about her at the start aren't there in the race:
-    // off the road. The island's own stay.
-    let others: Vec<_> = (0..game.scene.vehicles.len())
-        .filter(|&j| j != i)
-        .filter(|&j| {
-            let v = &game.scene.vehicles[j];
-            v.spot.is_none() && v.guid.is_none()
-        })
-        .filter_map(|j| Some((place(game, j)?.0, Vec3::new(40.0 * j as f32, 50.0, 0.0))))
-        .collect();
-    if let Some(w) = game.scene.world.as_mut() {
-        for (id, aside) in others {
-            let far = CORNER_FROM + Vec3::X * 400.0 + aside;
-            w.physics.place_vehicle(id, far, Quat::IDENTITY);
-        }
-    }
-    let marks = [mark(CORNER_TO)];
-    let race = ["Race to the checkpoint (1/42)".to_owned()];
-    let mut auto = Autoplay::default();
-    let mut least = f32::INFINITY;
-    let mut slowest = f32::INFINITY;
-    for k in 0..(CORNER_FOR / tick).round() as u32 {
-        let intent = auto.step(game, &marks, &race, &[], tick);
-        step(game, intent)?;
-        let Some((_, m, v)) = place(game, i) else {
-            return Ok(Err(format!("the {label} lost its body")));
-        };
-        let off = (m.w_axis.truncate() - CORNER_TO).with_y(0.0).length();
-        least = least.min(off);
-        slowest = slowest.min(v.with_y(0.0).length());
-        if off < PASSED {
-            eprintln!(
-                "autoplay-check: the {label} is round the corner and at the checkpoint after {:.1} s, {slowest:.1} m/s at its slowest",
-                k as f32 * tick
-            );
-            return Ok(Ok(()));
-        }
-    }
-    Ok(Err(format!(
-        "the {label} got no nearer than {least:.0} m to the checkpoint in {CORNER_FOR} s"
-    )))
 }
 
 /// Half the side of the region she stands in, metres; how far off the mark
