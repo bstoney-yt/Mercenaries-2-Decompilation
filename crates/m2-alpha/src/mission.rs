@@ -7138,10 +7138,7 @@ impl Fleet {
             // On the ground and flipped, as the 360's physics kinds have
             // them (`ObjectIsGrounded`, `Vehicle.IsFlipped`): a car is
             // `_CarPhysicsV2`, kind 2 (no tank, boat, helicopter or jet).
-            let car = !v.spec.tracked
-                && !v.spec.is_boat()
-                && !v.spec.is_helicopter()
-                && !v.spec.wheels.is_empty();
+            let car = v.spec.is_car();
             let mut w = mission.world().borrow_mut();
             if physics.vehicle_grounded(id, car) == Some(false) {
                 w.airborne.insert(g);

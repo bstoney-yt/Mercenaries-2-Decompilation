@@ -326,6 +326,9 @@ m2-alpha [options]
                          clips: a blast behind her staggers her standing,
                          not aimed in, not while invincible; a bash aimed
                          in does; PASS/FAIL
+  --walk-check           check: (on foot) the stick held 10 s walking, running
+                         and sprinting in a slow circle: steps her speed was
+                         lost for, want none; PASS/FAIL
   --homing-check         debug: the vehicle she drives counts as ground and
                          air target (signatures 1, 1) for enemy homing
                          weapons, so any army SAM/AA/AT gun or homing

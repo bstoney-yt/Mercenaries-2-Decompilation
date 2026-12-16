@@ -53,6 +53,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .to_degrees(),
         bed.triangles
     );
+    println!(
+        "  bed material {:?}; loose bodies {:?}",
+        bed.material,
+        bed.loose.as_ref().map(|l| l
+            .pieces
+            .iter()
+            .map(|p| (p.mass, p.material.friction))
+            .collect::<Vec<_>>())
+    );
     let place = Mat4::from_rotation_translation(v.rotation, v.position);
     let mut p = Physics::new();
     p.add_static(StaticKey::Object(1), bed, Vec3::ZERO, Quat::IDENTITY);
@@ -84,6 +93,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             continue;
         };
         let (a, b) = c.bounds();
+        let tname = world
+            .template_db
+            .names
+            .get(&o.template)
+            .cloned()
+            .unwrap_or_default();
+        println!(
+            "goods {g:#x} template {tname:?} fake mass {:?} gravity scale {:?}, material {:?}, whole {:?}, loose {:?}",
+            world.template_db.fake_masses.get(&o.template),
+            world.template_db.gravity_scales.get(&o.template),
+            c.material,
+            c.whole.as_ref().map(|l| l
+                .pieces
+                .iter()
+                .map(|p| (p.mass, p.material))
+                .collect::<Vec<_>>()),
+            c.loose.as_ref().map(|l| l
+                .pieces
+                .iter()
+                .map(|p| (p.mass, p.material))
+                .collect::<Vec<_>>())
+        );
         let to_vehicle = place.inverse() * Mat4::from_rotation_translation(o.rotation, o.position);
         let centre = to_vehicle.transform_point3((a + b) * 0.5);
         let corners: Vec<String> = [(a.x, a.z), (a.x, b.z), (b.x, a.z), (b.x, b.z)]

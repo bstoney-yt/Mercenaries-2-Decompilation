@@ -1689,6 +1689,12 @@ impl VehicleSpec {
         self.kind == BOAT
     }
 
+    /// Whether it is a `_CarPhysicsV2`, the 360's physics kind 2 (bikes
+    /// too): on wheels, and no tank, boat, helicopter or jet.
+    pub fn is_car(&self) -> bool {
+        !self.tracked && !self.is_boat() && !self.is_helicopter() && !self.wheels.is_empty()
+    }
+
     /// Whether its turret's gun fires shells: a tank's, or one its
     /// template fires slower than [`CANNON_RATE`] (the Stryker's), not a
     /// machine gun.

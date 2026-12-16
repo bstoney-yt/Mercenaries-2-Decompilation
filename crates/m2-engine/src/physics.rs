@@ -82,6 +82,35 @@ pub fn thrown_gravity(scale: f32) -> f32 {
     WORLD_GRAVITY + 9.8 * (scale - 1.0)
 }
 
+/// How near two bodies come before their contact points are made, m: the
+/// world's collision tolerance. A contact made this far out holds the
+/// bodies off before they meet (Rapier's own is 0.02 m, in which a body
+/// at 10 m/s, 0.17 m a step, is first found inside what it meets).
+///
+/// From the 360 code: the world's set-up (0x82164A58) fills its
+/// `hkpWorldCinfo` from the defaults (0x82630380), which store 0.1
+/// (0x8200A984) at +0x50 beside the other stock defaults (200 m/s
+/// expected top speed at +0x5C, 1/30 s at +0x64, 0.02 m deactivation
+/// distance at +0xA8), and changes only other fields before building the
+/// world (0x82624898) from it. Its solver is the 4-iteration hard set
+/// (0x82630228 with 6: tau 0.9, damping 1.1, one microstep), not matched
+/// here: Rapier's soft contacts have no such pair.
+///
+/// Inferred: that +0x50 is the collision tolerance (it holds Havok's
+/// stock 0.1 among the stock defaults, and nothing else of that value is
+/// stored), and that Rapier's prediction distance does what it does.
+pub const COLLISION_TOLERANCE: f32 = 0.1;
+
+/// Whether a contact pair's shapes meet: a point of it the solver uses at
+/// no gap. A point made within [`COLLISION_TOLERANCE`] but still apart
+/// holds the bodies off without their touching (a helicopter hovering
+/// 0.05 m over the crate on its cable is not on the ground).
+fn shapes_meet(pair: &r::ContactPair) -> bool {
+    pair.solver_manifolds()
+        .iter()
+        .any(|m| m.data.solver_contacts.iter().any(|c| c.dist <= 0.0))
+}
+
 /// The gravity the 360 car code pulls with where it works its own, m/s²
 /// (the constant at 0x82DE8C30, -10, that the gravity factor's pull at
 /// 0x8219EE4C and 14 other physics routines read).
@@ -3213,6 +3242,16 @@ const RAGDOLL: r::Group = r::Group::GROUP_2;
 /// tumbling, not asleep.
 const DEBRIS: r::Group = r::Group::GROUP_3;
 
+/// The friction of every body of a fake physics prop
+/// ([`Physics::set_debris_fake`]). From the 360 code: an object flagged
+/// fake (+0x132, set by 0x821831B0) with a `_PropPhysics` record has
+/// 0x8218EFC8 call 0x82186498, which sets, on each body in its list,
+/// the record's two mass ratios as properties 0x2008 and 0x2009 and its
+/// friction to 1.0 (0x820BAEE8, through the setter 0x82629DB0), over the
+/// `PHY2` record's own (0.3 on PirCon002's jugs: Xenia cargo3 read 1.0 on
+/// every one).
+pub const FAKE_PROP_FRICTION: f32 = 1.0;
+
 /// The collision group of vehicles' hulls and turrets.
 const VEHICLE: r::Group = r::Group::GROUP_4;
 
@@ -4830,11 +4869,13 @@ impl Physics {
             offset: CharacterLength::Absolute(CONTROLLER_OFFSET),
             ..KinematicCharacterController::default()
         };
+        let mut world = r::PhysicsWorld {
+            gravity: r::Vector::new(0.0, -WORLD_GRAVITY, 0.0),
+            ..r::PhysicsWorld::default()
+        };
+        world.integration_parameters.normalized_prediction_distance = COLLISION_TOLERANCE;
         Self {
-            world: r::PhysicsWorld {
-                gravity: r::Vector::new(0.0, -WORLD_GRAVITY, 0.0),
-                ..r::PhysicsWorld::default()
-            },
+            world,
             statics: HashMap::new(),
             wheel_ease: None,
             keys: HashMap::new(),
@@ -5852,7 +5893,7 @@ impl Physics {
                 self.world
                     .narrow_phase
                     .contact_pairs_with(c)
-                    .any(|p| p.has_any_active_contact())
+                    .any(shapes_meet)
             });
             let c = r.controls;
             let stick = if v.wrecked || c.parked {
@@ -6134,6 +6175,31 @@ impl Physics {
     pub fn set_debris_fake(&mut self, id: DebrisId) {
         if let Some(h) = self.debris.get(id.0).copied().flatten() {
             self.fakes.insert(h);
+        }
+        self.set_cargo_fake(id);
+    }
+
+    /// Marks a fake physics prop riding a vehicle's bed as goods
+    /// ([`add_cargo`](Self::add_cargo)): it slides at
+    /// [`FAKE_PROP_FRICTION`], whatever its `PHY2` record gave, and meets
+    /// the bed at its own mass.
+    ///
+    /// Not one of the fakes a standing one is
+    /// ([`set_debris_fake`](Self::set_debris_fake)): the mass changer has
+    /// the truck feel it as `min(m_prop, 0.02 x m_truck)`, which is its
+    /// own mass for goods this light (PirCon002's crates: 6 kg on 2600 kg).
+    pub fn set_cargo_fake(&mut self, id: DebrisId) {
+        let Some(h) = self.debris.get(id.0).copied().flatten() else {
+            return;
+        };
+        let colliders = match self.world.bodies.get(h) {
+            Some(b) => b.colliders().to_vec(),
+            None => return,
+        };
+        for c in colliders {
+            if let Some(c) = self.world.colliders.get_mut(c) {
+                c.set_friction(FAKE_PROP_FRICTION);
+            }
         }
     }
 
@@ -6418,8 +6484,14 @@ impl Physics {
     /// Nothing but goods meets it, and it adds nothing to the mass. Once a
     /// vehicle; false if it isn't placed.
     ///
-    /// It holds them by the friction and bounce of the vehicle's own body
-    /// ([`CollisionShape::material`]; the commonest body's without one).
+    /// It holds them by the bounce of the vehicle's own body
+    /// ([`CollisionShape::material`]; the commonest body's without one)
+    /// and by its chassis's friction: a car's is its hull's
+    /// ([`car_hull_friction`]: none while upright), as the 360 truck's bed
+    /// is its chassis body's own collision (Xenia cargo4: the T300's one
+    /// body read friction 0.0 at every sample, parked and driven, and its
+    /// jugs crept rearward on it while it stood parked, pitched 0.7 deg).
+    /// Anything else's is its body's.
     pub fn add_bed(&mut self, id: VehicleId, shape: &CollisionShape) -> bool {
         let Some(v) = self.vehicles.get_mut(id.0).and_then(Option::as_mut) else {
             return false;
@@ -6427,9 +6499,23 @@ impl Physics {
         if !v.bed {
             v.bed = true;
             let bed = shape.material.unwrap_or(BodyMaterial::COMMON);
+            let up = self
+                .world
+                .bodies
+                .get(v.controller.chassis)
+                .map_or(Vec3::Y, |b| {
+                    Quat::from_array(b.position().rotation.to_array()) * Vec3::Y
+                });
+            // The hull's friction from the start; the car's step keeps
+            // every collider on its chassis at it from then on.
+            let friction = if v.car_hull {
+                car_hull_friction(up.y)
+            } else {
+                bed.friction
+            };
             let collider = r::ColliderBuilder::new(shape.shape.clone())
                 .density(0.0)
-                .friction(bed.friction)
+                .friction(friction)
                 .friction_combine_rule(r::CoefficientCombineRule::Min)
                 .restitution(bed.restitution)
                 .collision_groups(r::InteractionGroups::new(
@@ -11316,6 +11402,8 @@ impl Physics {
             );
             character.position += vec3(up.translation);
         }
+        // The last floor met: how far it had gone there and had yet to go.
+        let mut floor: Option<(Vec3, Vec3)> = None;
         let mut movement = controller.move_shape(
             dt,
             &self.world.query_pipeline_with_filter(walkers()),
@@ -11327,8 +11415,38 @@ impl Physics {
                 if n.y.abs() < WALL_NORMAL_Y {
                     hits.push((hit.handle, vec3(hit.hit.witness1), n));
                 }
+                floor = (n.y >= character.slope_limit.cos()).then(|| {
+                    (
+                        vec3(hit.translation_applied),
+                        vec3(hit.translation_remaining).with_y(0.0),
+                    )
+                });
             },
         );
+        // On level ground the controller can take the rounding of gravity's
+        // push for slipping down a slope, and drops all of the move but its
+        // part across the slope, of which level ground has none: the rest
+        // of the step is lost ([`STEP_LOST`]). It is gone here instead.
+        if let Some((gone, rest)) = floor
+            && (vec3(movement.translation) - gone).with_y(0.0).length() < rest.length() * STEP_LOST
+        {
+            let so_far = vec3(movement.translation);
+            let more = controller.move_shape(
+                dt,
+                &self.world.query_pipeline_with_filter(walkers()),
+                &shape,
+                &pose(character.centre() + so_far, Quat::IDENTITY),
+                vector(rest),
+                |hit| {
+                    let n = vec3(hit.hit.normal1);
+                    if n.y.abs() < WALL_NORMAL_Y {
+                        hits.push((hit.handle, vec3(hit.hit.witness1), n));
+                    }
+                },
+            );
+            movement.translation += more.translation;
+            movement.grounded = more.grounded;
+        }
         // Going up freely it has not landed, however near a steep face
         // beside it. The 360's in-air state lands once its support check
         // finds something to bear it (its change 0x8268DAE0); that the
@@ -11504,6 +11622,11 @@ pub fn take_character_moves() -> (u64, u64) {
     CHARACTER_MOVES.with(|c| c.replace((0, 0)))
 }
 
+/// A character's step that, after a floor it can stand on, went on less than
+/// this part of what was left of it was lost by the controller
+/// ([`Physics::move_character`]): the steepest such floor leaves it far
+/// more. Port engineering, for a fault of the controller's.
+const STEP_LOST: f32 = 0.01;
 /// Slower than this, m/s, a character standing still is at rest
 /// ([`Character::rest`]). Invented.
 const REST_SPEED: f32 = 0.01;
@@ -13750,6 +13873,41 @@ mod tests {
         assert!(corner.length() < 1e-6, "{corner}");
     }
 
+    /// Recorded in the game: walking over level road she stood still for a
+    /// step every second or two.
+    #[test]
+    fn a_walk_over_level_ground_loses_no_step() {
+        let side = 41u32;
+        let points: Vec<Vec3> = (0..side * side)
+            .map(|i| Vec3::new((i / side) as f32 - 20.0, 0.0, (i % side) as f32 - 2.0) * 2.0)
+            .collect();
+        let faces: Vec<[u32; 3]> = (0..side - 1)
+            .flat_map(|x| (0..side - 1).map(move |z| x * side + z))
+            .flat_map(|a| [[a, a + 1, a + side], [a + side, a + 1, a + side + 1]])
+            .collect();
+        let mut physics = Physics::new();
+        physics.add_static(
+            StaticKey::Entity(1),
+            &CollisionShape::mesh(&points, &faces).unwrap(),
+            Vec3::ZERO,
+            Quat::IDENTITY,
+        );
+        physics.step(1.0 / 60.0);
+        let dir = Vec3::new(0.2, 0.0, 1.0).normalize();
+        for speed in [2.0, 5.0, 7.0] {
+            let mut who = Character::new(Vec3::new(0.3, 0.1, 0.0));
+            for _ in 0..30 {
+                physics.move_character(&mut who, Vec3::ZERO, None, 1.0 / 60.0);
+            }
+            for step in 0..480 {
+                physics.move_character(&mut who, dir * speed, None, 1.0 / 60.0);
+                let went = who.velocity.length();
+                assert!(went > 0.95 * speed, "step {step} at {speed}: {went} m/s");
+                assert!(who.grounded);
+            }
+        }
+    }
+
     #[test]
     fn climbs_a_step_but_not_a_wall() {
         let mut p = ready();
@@ -13983,9 +14141,9 @@ mod tests {
     // Woken (a push on the truck), the same goods are pushed apart by
     // Rapier's contact recovery from their 0.1-0.3 m overlaps. The 360
     // recovers penetration through Havok's solver (tau 0.9, damping 1.1,
-    // four substeps; tolerance 0.1, read from the world dump), which is
-    // not yet matched here; Xenia settle3 had woken crates move 0.24-0.50 m
-    // and none come off.
+    // four iterations, 0x82630228), which is not yet matched here (its
+    // 0.1 tolerance is: [`COLLISION_TOLERANCE`]; 1.9 m with it); Xenia
+    // settle3 had woken crates move 0.24-0.50 m and none come off.
     #[test]
     #[ignore = "open: Havok's penetration recovery for woken overlapping goods is not yet matched"]
     fn overlapping_goods_on_a_woken_truck_stay_on_their_bed() {
@@ -14031,6 +14189,127 @@ mod tests {
         let place = p.vehicle_transform(id).unwrap();
         let on = place.inverse() * p.debris_place(c).unwrap();
         on.w_axis.z
+    }
+
+    // Xenia cargo4: PirCon002's T300 stood parked, pitched 0.7 deg nose
+    // up, its one body at friction 0.0; its jugs (fake props, friction
+    // 1.0) crept rearward on the bed, 0.6 m in about 15-18 s, and none
+    // left it. Here the bed is the chassis's at its hull's friction, the
+    // jug fake, so they meet at none and it slides to the tailgate.
+    #[test]
+    fn a_fake_prop_creeps_down_a_parked_trucks_frictionless_bed() {
+        let mut p = ready();
+        let id = p.add_vehicle(&car(), Vec3::new(0.0, 0.1, 0.0), 0.0);
+        let parked = VehicleControls {
+            parked: true,
+            ..VehicleControls::default()
+        };
+        for _ in 0..120 {
+            p.drive(id, parked);
+            p.step(DT);
+        }
+        // A floor 0.7 deg down to the rear (-z) and a tailgate across it.
+        let fall = 0.7f32.to_radians().tan();
+        let y = |z: f32| 1.0 + z * fall;
+        let v = [
+            Vec3::new(-1.0, y(-2.2), -2.2),
+            Vec3::new(1.0, y(-2.2), -2.2),
+            Vec3::new(1.0, y(0.0), 0.0),
+            Vec3::new(-1.0, y(0.0), 0.0),
+            Vec3::new(-1.0, 1.6, -2.2),
+            Vec3::new(1.0, 1.6, -2.2),
+        ];
+        let mut bed =
+            CollisionShape::mesh(&v, &[[0, 2, 1], [0, 3, 2], [0, 1, 5], [0, 5, 4]]).unwrap();
+        // Its body's record says 0.3: the chassis's 0 wins.
+        bed.material = Some(BodyMaterial::COMMON);
+        assert!(p.add_bed(id, &bed));
+        let chassis = p.vehicles[id.0].as_ref().unwrap().controller.chassis;
+        for &c in p.world.bodies[chassis].colliders() {
+            assert_eq!(p.world.colliders[c].friction(), 0.0);
+        }
+        let place = p.vehicle_transform(id).unwrap();
+        let mut piece = LoosePiece::block(None, Vec3::ZERO, Vec3::new(0.15, 0.2, 0.15), 20.0);
+        piece.material.friction = 0.3;
+        let at = |z: f32| place * Mat4::from_translation(Vec3::new(0.0, y(z) + 0.2, z));
+        let jug = p.add_cargo(&piece, at(-1.0));
+        p.set_cargo_fake(jug);
+        p.wake_debris(jug);
+        for _ in 0..(15.0 / DT) as usize {
+            p.drive(id, parked);
+            p.step(DT);
+        }
+        let place = p.vehicle_transform(id).unwrap();
+        let on = (place.inverse() * p.debris_place(jug).unwrap()).w_axis;
+        // Rearward at least half a metre, held by the tailgate.
+        assert!(on.z < -1.5, "{on}");
+        assert!(on.z > -2.2 && on.y > y(on.z), "{on}");
+    }
+
+    // PirCon002's rum crates (gc-1409-e47f9be0): the truck reversed hard,
+    // then pulled away, and all 25 went out through the bed's ends. Fake
+    // props on its frictionless bed are pushed along by its walls.
+    #[test]
+    fn fake_goods_stay_in_a_bed_that_reverses_and_pulls_away() {
+        let mut p = ready();
+        let id = p.add_vehicle(&car(), Vec3::new(0.0, 0.1, 0.0), 0.0);
+        let parked = VehicleControls {
+            parked: true,
+            ..VehicleControls::default()
+        };
+        for _ in 0..120 {
+            p.drive(id, parked);
+            p.step(DT);
+        }
+        // A floor 2 m square with walls 0.8 m high all round.
+        let corners = [[-1.0, -2.2], [1.0, -2.2], [1.0, -0.2], [-1.0, -0.2]];
+        let v: Vec<Vec3> = [1.0, 1.8]
+            .iter()
+            .flat_map(|&y| corners.map(|[x, z]| Vec3::new(x, y, z)))
+            .collect();
+        let mut faces = vec![[0, 2, 1], [0, 3, 2]];
+        for i in 0..4u32 {
+            let j = (i + 1) % 4;
+            faces.extend([[i, j, j + 4], [i, j + 4, i + 4]]);
+        }
+        let bed = CollisionShape::mesh(&v, &faces).unwrap();
+        assert!(p.add_bed(id, &bed));
+        let place = p.vehicle_transform(id).unwrap();
+        let piece = LoosePiece::block(None, Vec3::ZERO, Vec3::new(0.14, 0.2, 0.14), 6.0);
+        let goods: Vec<DebrisId> = (0..9u8)
+            .map(|k| {
+                let (x, z) = (f32::from(k % 3) - 1.0, f32::from(k / 3) - 1.0);
+                let at = Vec3::new(x * 0.6, 1.22, z * 0.6 - 1.2);
+                let d = p.add_cargo(&piece, place * Mat4::from_translation(at));
+                p.set_cargo_fake(d);
+                p.wake_debris(d);
+                d
+            })
+            .collect();
+        let (mut back, mut on) = (0.0f32, 0.0f32);
+        for k in 0..(6.0 / DT) as usize {
+            let throttle = if (k as f32) * DT < 0.8 { -1.0 } else { 1.0 };
+            p.drive(
+                id,
+                VehicleControls {
+                    throttle,
+                    ..VehicleControls::default()
+                },
+            );
+            p.step(DT);
+            let m = p.vehicle_transform(id).unwrap();
+            let v = p.vehicle_velocity(id).dot(m.transform_vector3(Vec3::Z));
+            (back, on) = (back.min(v), on.max(v));
+            for &d in &goods {
+                let at = (m.inverse() * p.debris_place(d).unwrap()).w_axis;
+                assert!(
+                    at.x.abs() < 1.0 && at.z > -2.2 && at.z < -0.2 && at.y > 1.0,
+                    "{at} after {:.2} s at {v:.1} m/s",
+                    k as f32 * DT
+                );
+            }
+        }
+        assert!(back < -3.0 && on > 5.0, "driven {back} to {on}");
     }
 
     #[test]
@@ -17999,8 +18278,8 @@ mod tests {
 
     /// A 4 m wide, 2 m tall box 12 m ahead, `ghost` (only its AI box, as a
     /// jungle rock cluster's flags 0x25 shape) or solid: how far a car
-    /// driving at it for 6 s gets, and whether a path sweep through it
-    /// meets it.
+    /// driving at it for 6 s gets in line with it, and whether a path
+    /// sweep through it meets it.
     fn drive_at_box(ghost: bool) -> (f32, bool) {
         let mut p = Physics::new();
         floor(&mut p, 1, 0.0, 0.0, 0.0, 200.0);
@@ -18036,6 +18315,9 @@ mod tests {
             )
             .is_some();
         let id = p.add_vehicle(&car(), Vec3::new(0.0, 0.1, 0.0), 0.0);
+        // The furthest it got while in line with the box: once stopped by
+        // it, the car may glance off and go round it.
+        let mut furthest = 0.0f32;
         for _ in 0..360 {
             p.drive(
                 id,
@@ -18045,8 +18327,12 @@ mod tests {
                 },
             );
             p.step(DT);
+            let at = p.vehicle_transform(id).unwrap().w_axis;
+            if at.x.abs() < 2.0 {
+                furthest = furthest.max(at.z);
+            }
         }
-        (p.vehicle_transform(id).unwrap().w_axis.z, met)
+        (furthest, met)
     }
 
     #[test]
@@ -18540,6 +18826,30 @@ mod tests {
     // fiftieth of its own mass, so it falls on through one a third of its
     // weight as fast as one that met nothing; through a real prop that
     // heavy it loses a quarter of its speed.
+    // 0x82186498: every body of a fake prop slides at 1.0, whatever its
+    // `PHY2` record said (0.3 on PirCon002's jugs, read 1.0 in Xenia); a
+    // real one keeps its record's.
+    #[test]
+    fn a_fake_props_bodies_slide_at_its_friction() {
+        let mut p = Physics::new();
+        let mut piece = LoosePiece::block(None, Vec3::ZERO, Vec3::splat(0.15), 2.0);
+        piece.material.friction = 0.3;
+        let friction = |p: &Physics, d: DebrisId| {
+            let h = p.debris[d.0].unwrap();
+            p.world.bodies[h]
+                .colliders()
+                .iter()
+                .map(|&c| p.world.colliders[c].friction())
+                .collect::<Vec<_>>()
+        };
+        let jug = p.add_cargo(&piece, Mat4::IDENTITY);
+        let real = p.add_cargo(&piece, Mat4::from_translation(Vec3::X * 2.0));
+        assert_eq!(friction(&p, jug), vec![0.3]);
+        p.set_cargo_fake(jug);
+        assert_eq!(friction(&p, jug), vec![FAKE_PROP_FRICTION]);
+        assert_eq!(friction(&p, real), vec![0.3]);
+    }
+
     #[test]
     fn a_fake_prop_gives_way_to_a_real_body() {
         let run = |fake: bool| {
