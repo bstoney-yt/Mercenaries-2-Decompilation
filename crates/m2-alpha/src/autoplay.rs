@@ -429,6 +429,11 @@ const HOP_LEAST: f32 = 8.0;
 const WANDER: f32 = 20.0;
 const WANDER_NEARER: f32 = 3.0;
 const WANDER_SAME: f32 = 5.0;
+/// Walking without coming nearer, she passes one road point over for the
+/// next; still within this (metres, flat) of where she did, she hops
+/// instead of passing another (invented: wider than an HQ's grounds' ways
+/// in, narrower than [`WANDER`] seconds on a road take her).
+const WANDER_LEFT: f32 = 60.0;
 /// A hop lands on the ground found from this far above the way's height
 /// there, down to this far below it, metres; else on the highest there.
 const HOP_ABOVE: f32 = 3.0;
@@ -1366,6 +1371,9 @@ pub struct Autoplay {
     /// Where she was when she last passed a road point over for want of
     /// headway (cleared by a hop).
     passed_at: Option<Vec3>,
+    /// Where she was when she last passed a road point over for coming no
+    /// nearer on foot (cleared by the hop, [`WANDER_LEFT`]).
+    wandered_at: Option<Vec3>,
     /// Hops: from, to.
     pub hops: Vec<(Vec3, Vec3)>,
     /// The objectives last logged.
@@ -3682,9 +3690,18 @@ impl Autoplay {
                 self.clock
             );
             self.wander = None;
-            if self.pass_road_point("the ground's way") {
+            // One road point passed over, then a hop if that got her nowhere:
+            // passed over every 20 s, they kept her from ever hopping
+            // (nightly 12-15: ChiCon002 went round the Chinese HQ's yard for
+            // 850 s, 39 points passed over and no hop, where ChiCon001 and
+            // ChiCon003 left it by one; PirCon052 440 s over 30 m).
+            if passes_again(self.wandered_at, here, WANDER_LEFT)
+                && self.pass_road_point("the ground's way")
+            {
+                self.wandered_at = Some(here);
                 return Intent::default();
             }
+            self.wandered_at = None;
             self.hop(game, to, WANDER);
             return Intent::default();
         }
@@ -6435,7 +6452,8 @@ impl Autoplay {
             // run b3r: the Valiant against the PMC HQ's building at the
             // B1 start, 40 points passed over in 1000 s without a hop).
             let here = game.focus();
-            if passes_again(self.passed_at, here) && self.pass_road_point("no headway") {
+            if passes_again(self.passed_at, here, PASS_MOVED) && self.pass_road_point("no headway")
+            {
                 self.passed_at = Some(here);
                 self.fresh_headway();
                 return true;
@@ -8141,9 +8159,9 @@ fn oscillation(hops: &[(Vec3, Vec3)], from: Vec3, to: Vec3) -> Option<(Vec3, Vec
 const PASS_MOVED: f32 = 5.0;
 
 /// Whether she may pass a road point over for want of headway, `here`,
-/// having last done so at `last` ([`PASS_MOVED`]).
-fn passes_again(last: Option<Vec3>, here: Vec3) -> bool {
-    last.is_none_or(|p| p.with_y(0.0).distance(here.with_y(0.0)) > PASS_MOVED)
+/// having last done so at `last`: more than `moved` metres from there.
+fn passes_again(last: Option<Vec3>, here: Vec3, moved: f32) -> bool {
+    last.is_none_or(|p| p.with_y(0.0).distance(here.with_y(0.0)) > moved)
 }
 
 /// Whether she goes by road to a place `off` metres away, flat, when she
@@ -8523,10 +8541,35 @@ mod tests {
     #[test]
     fn road_points_are_passed_over_only_after_moving() {
         let stuck = Vec3::new(2771.7, -32.5, -1.9);
-        assert!(passes_again(None, stuck));
-        assert!(!passes_again(Some(stuck), stuck + Vec3::new(0.3, 0.0, 0.2)));
-        assert!(!passes_again(Some(stuck), stuck + Vec3::new(0.0, 4.0, 0.0)));
-        assert!(passes_again(Some(stuck), stuck + Vec3::new(6.0, 0.0, 0.0)));
+        let again = |to: Vec3| passes_again(Some(stuck), stuck + to, PASS_MOVED);
+        assert!(passes_again(None, stuck, PASS_MOVED));
+        assert!(!again(Vec3::new(0.3, 0.0, 0.2)));
+        assert!(!again(Vec3::new(0.0, 4.0, 0.0)));
+        assert!(again(Vec3::new(6.0, 0.0, 0.0)));
+    }
+
+    // Nightly 12-15: ChiCon002 in the Chinese HQ's yard and PirCon052
+    // between two spots 30 m apart passed a road point over every 20 s and
+    // never hopped. Still about where she last passed one over, she hops;
+    // well on her way along the road, she may pass another.
+    #[test]
+    fn walking_round_and_round_passes_only_one_road_point_over() {
+        let yard = Vec3::new(-2367.0, 11.0, 1008.0);
+        assert!(passes_again(None, yard, WANDER_LEFT));
+        for p in [
+            Vec3::new(-2371.0, 11.0, 1006.0),
+            Vec3::new(-2378.0, 11.0, 1016.0),
+        ] {
+            assert!(!passes_again(Some(yard), p, WANDER_LEFT));
+        }
+        let pier = Vec3::new(2090.7, -29.4, 1561.9);
+        assert!(!passes_again(
+            Some(pier),
+            Vec3::new(2060.4, -29.4, 1559.7),
+            WANDER_LEFT
+        ));
+        let on = yard + Vec3::new(0.0, 0.0, -RUN * WANDER);
+        assert!(passes_again(Some(yard), on, WANDER_LEFT));
     }
 
     // b3h: no road within reach gives a way of no points; it is not found
