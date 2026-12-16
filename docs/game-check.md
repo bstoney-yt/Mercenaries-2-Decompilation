@@ -21,6 +21,13 @@ If nothing of the check needs a picture (physics, props, cargo, seats,
 scripts), mark it `gpu: none`: it then needs no GPU at all and runs
 beside other checks.
 
+A `gpu: none` run plays faster than the clock (measured 3 to 5 s of play
+a second, with no frame to draw), while loading still takes its real
+time. A check that waits for what it needs to load is at home there; one
+that gives loading a fixed number of seconds of play is not (the cargo
+check under `--mission` found no truck 60 s of play in: it had not
+loaded yet), and should stay on a GPU or wait on loading instead.
+
 ## Writing a check
 
 Put one or more fenced blocks tagged `game-check` in the PR body, written
