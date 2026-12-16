@@ -1226,15 +1226,11 @@ impl WgpuBackend {
                 binding: 0,
                 visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                 ty: wgpu::BindingType::Buffer {
-                    ty: if material_table {
-                        wgpu::BufferBindingType::Storage { read_only: true }
-                    } else {
-                        wgpu::BufferBindingType::Uniform
-                    },
-                    has_dynamic_offset: !material_table,
-                    min_binding_size: std::num::NonZeroU64::new(
-                        std::mem::size_of::<MaterialUniforms>() as u64,
-                    ),
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: true,
+                    min_binding_size: std::num::NonZeroU64::new(material_binding_size(
+                        material_table,
+                    )),
                 },
                 count: None,
             }],
@@ -1825,6 +1821,11 @@ impl WgpuBackend {
         table: bool,
     ) -> Materials {
         let size = std::mem::size_of::<MaterialUniforms>() as u64;
+        let records = if table {
+            records.next_multiple_of(MATERIAL_WINDOW as usize)
+        } else {
+            records
+        };
         let stride = if table {
             size
         } else {
@@ -1836,12 +1837,7 @@ impl WgpuBackend {
         let buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("materials"),
             size: stride * records as u64,
-            usage: wgpu::BufferUsages::COPY_DST
-                | if table {
-                    wgpu::BufferUsages::STORAGE
-                } else {
-                    wgpu::BufferUsages::UNIFORM
-                },
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
         let group = Self::material_records_group(device, layout, &buffer, table);
@@ -1869,9 +1865,7 @@ impl WgpuBackend {
                 resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
                     buffer,
                     offset: 0,
-                    size: (!table)
-                        .then_some(std::mem::size_of::<MaterialUniforms>() as u64)
-                        .and_then(std::num::NonZeroU64::new),
+                    size: std::num::NonZeroU64::new(material_binding_size(table)),
                 }),
             }],
         })
@@ -1939,22 +1933,27 @@ impl WgpuBackend {
 
     /// Binds group 4 as a pass begins.
     fn bind_materials(&self, pass: &mut wgpu::RenderPass<'_>) {
-        let offsets: &[u32] = if self.material_table { &[] } else { &[0] };
-        pass.set_bind_group(4, &self.material_records.group, offsets);
+        pass.set_bind_group(4, &self.material_records.group, &[0]);
     }
 
-    /// Binds `id`'s record for the draws after, where each has its own
-    /// binding; with the table there is nothing to set.
+    /// Binds `id`'s record (or, with the table, the window holding it) for
+    /// the draws after, if it isn't bound already.
     fn bind_material(
         &self,
         pass: &mut wgpu::RenderPass<'_>,
         id: MaterialId,
-        now: &mut Option<MaterialId>,
+        now: &mut Option<u64>,
     ) {
-        if !self.material_table && *now != Some(id) {
-            let offset = u64::from(self.material_slot(id)) * self.material_records.stride;
+        let slot = u64::from(self.material_slot(id));
+        let first = if self.material_table {
+            slot - slot % u64::from(MATERIAL_WINDOW)
+        } else {
+            slot
+        };
+        let offset = first * self.material_records.stride;
+        if *now != Some(offset) {
             pass.set_bind_group(4, &self.material_records.group, &[offset as u32]);
-            *now = Some(id);
+            *now = Some(offset);
         }
     }
 
@@ -3689,7 +3688,11 @@ impl RenderBackend for WgpuBackend {
         });
         // The fragment stage finds its material's record by the last.
         let mut rows = rows;
-        rows[1][3] = material_slot as f32;
+        rows[1][3] = if self.material_table {
+            (material_slot % MATERIAL_WINDOW) as f32
+        } else {
+            0.0
+        };
         uniforms.extend_from_slice(bytemuck::cast_slice(&rows));
         let index = frame.draws.len() as u32;
         let first_slot = frame.slots.len() as u32;
@@ -4091,7 +4094,22 @@ fn maps_features() -> wgpu::Features {
     wgpu::Features::TEXTURE_BINDING_ARRAY | wgpu::Features::PARTIALLY_BOUND_BINDING_ARRAY
 }
 
-/// What binding every material's record at once needs: a draw's place in
+/// The records a uniform binding of the material table holds: as many as
+/// fit the 64 KiB a binding may be, in a multiple of 8 so each window
+/// starts at a multiple of 256 bytes.
+const MATERIAL_WINDOW: u32 = 184;
+
+/// The bytes of group 4's binding.
+fn material_binding_size(table: bool) -> u64 {
+    let size = std::mem::size_of::<MaterialUniforms>() as u64;
+    if table {
+        size * u64::from(MATERIAL_WINDOW)
+    } else {
+        size
+    }
+}
+
+/// What binding a window of material records at once needs: a draw's place in
 /// the table is read from the draws' buffer, so the shader can't show it
 /// uniform when it indexes the maps.
 fn material_table_features() -> wgpu::Features {

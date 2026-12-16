@@ -252,9 +252,10 @@ var<private> draw: Draw;
 // samplers (bound once a pass: switching material sets only the record).
 @group(2) @binding(0) var maps: binding_array<texture_2d<f32>>;
 @group(2) @binding(1) var samplers: binding_array<sampler>;
-// Every material's record. A draw names its own (`Draw::uv_v.w`), so no
-// bind group changes as the material does.
-@group(4) @binding(0) var<storage, read> materials: array<Material>;
+// A window of the materials' records (`MATERIAL_WINDOW` of them, the most
+// a uniform binding holds). A draw names its own (`Draw::uv_v.w`), so the
+// group changes only as the draws move to another window.
+@group(4) @binding(0) var<uniform> materials: array<Material, 184>;
 // The record of the fragment's draw (set by the entry points).
 var<private> material_at: u32;
 // Depth of what was drawn before the water (reversed: 0 is nothing).
@@ -1385,7 +1386,7 @@ fn vs_shadow(v: VertexIn, @builtin(instance_index) slot: u32) -> Varyings {{
 pub fn bound_material(source: &str) -> String {
     source
         .replace(
-            "var<storage, read> materials: array<Material>;",
+            "var<uniform> materials: array<Material, 184>;",
             "var<uniform> material: Material;",
         )
         .replace("materials[material_at].", "material.")
