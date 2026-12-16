@@ -267,6 +267,31 @@ end)
 return true
 "#;
 
+/// For a run without the movies, where skip mode stays on ([`TELEPORTS`]
+/// is for one with them): the teleport of a Retry's load
+/// (`Pg.LoadIsRetry`) happens all the same, to the contract's retry
+/// places, as it does in play. Skipped, she stayed where she failed, and
+/// the load's `parkingLotStart` came after the contract's layers were
+/// loaded again instead of before: the scripts' parking lot took the
+/// contract's fresh truck away (nightly 2026-12-16: PirCon003, no
+/// objective after its Retry).
+const RETRY_TELEPORTS: &str = r#"
+local util = rawget(_G, "MrxUtil")
+local cheat = rawget(_G, "MrxCheatBootstrap")
+if type(util) ~= "table" or type(cheat) ~= "table" then return false end
+local tele = rawget(util, "TeleportHeroesToLocations")
+if type(tele) ~= "function" then return false end
+rawset(util, "TeleportHeroesToLocations", function(...)
+    if not Pg.LoadIsRetry() then return tele(...) end
+    local skip = cheat.IsSkipModeEnabled
+    cheat.IsSkipModeEnabled = function() return false end
+    local ok, err = pcall(tele, ...)
+    cheat.IsSkipModeEnabled = skip
+    if not ok then error(err, 0) end
+end)
+return true
+"#;
+
 /// Puts `MrxCheatBootstrap.IsSkipModeEnabled` back as the scripts had it
 /// before [`Mission::start`] turned skip mode on, if that answers no, or
 /// yes while a skip to a mission is under way
@@ -2859,6 +2884,28 @@ return true
         }
     }
 
+    /// Has a Retry take her back to the contract's retry places in a run
+    /// without the movies too ([`RETRY_TELEPORTS`]): call before
+    /// [`start`](Self::start), in place of
+    /// [`hold_movies`](Self::hold_movies).
+    pub fn retry_teleports(&mut self) {
+        let wrapped = self
+            .host
+            .lua()
+            .load(RETRY_TELEPORTS)
+            .set_name("=retry teleports")
+            .eval::<bool>();
+        match wrapped {
+            Ok(true) => {}
+            Ok(false) => self
+                .log
+                .push("retry teleports: no MrxUtil.TeleportHeroesToLocations".into()),
+            Err(e) => self
+                .log
+                .push(format!("retry teleports: {}", first_lines(&e.to_string()))),
+        }
+    }
+
     /// Has the flow's movies wait for the game ([`HOLD_MOVIES`]): call
     /// before [`start`](Self::start). Without it they end at once.
     pub fn hold_movies(&mut self) {
@@ -4657,6 +4704,47 @@ mod tests {
         .unwrap();
         m.end_skip_mode();
         assert!(!on(&m));
+    }
+
+    /// With skip mode on, only a Retry's load teleports her; skip mode
+    /// answers yes again afterwards.
+    #[test]
+    fn a_retry_teleports_her_in_skip_mode_too() {
+        let mut m = Mission::new(GameData::default(), "Mattias", [0.0; 3]).unwrap();
+        m.run(
+            r#"
+            MrxCheatBootstrap = { IsSkipModeEnabled = function() return true end }
+            moved = 0
+            MrxUtil = { TeleportHeroesToLocations = function(_, done)
+                if not MrxCheatBootstrap.IsSkipModeEnabled() then moved = moved + 1 end
+                done()
+            end }
+            called = 0
+            function go()
+                MrxUtil.TeleportHeroesToLocations({}, function() called = called + 1 end)
+            end
+            "#,
+            "util",
+        )
+        .unwrap();
+        m.retry_teleports();
+        let count = |m: &Mission, what: &str| {
+            m.lua()
+                .load(format!("return {what}"))
+                .eval::<u32>()
+                .unwrap()
+        };
+        m.run("go()", "first start").unwrap();
+        assert_eq!((count(&m, "moved"), count(&m, "called")), (0, 1));
+        m.world().borrow_mut().load_is_retry = true;
+        m.run("go()", "retry").unwrap();
+        assert_eq!((count(&m, "moved"), count(&m, "called")), (1, 2));
+        assert!(
+            m.lua()
+                .load("return MrxCheatBootstrap.IsSkipModeEnabled()")
+                .eval::<bool>()
+                .unwrap()
+        );
     }
 
     #[test]

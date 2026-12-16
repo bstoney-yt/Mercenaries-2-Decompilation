@@ -5340,6 +5340,8 @@ impl MissionLink {
                 }
                 if self.movies {
                     mission.hold_movies();
+                } else {
+                    mission.retry_teleports();
                 }
                 mission.set_subtitles(self.subtitles);
                 mission.set_tutorials(self.tutorials);
