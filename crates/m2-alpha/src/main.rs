@@ -52,6 +52,7 @@ mod action_prompt;
 #[cfg(target_os = "android")]
 mod android;
 mod autoplay;
+mod autoplay_check;
 mod bench;
 mod binoculars;
 mod blip;
@@ -406,6 +407,9 @@ struct Options {
     /// `--ditch-check`: (turns on --drive) out of her car at 18 m/s and
     /// what she plays on foot after ([`ditch_check`]).
     ditch_check: bool,
+    /// `--autoplay-check <scene>`: (turns on --drive) one of the
+    /// autoplayer's rules in a spawned scene ([`autoplay_check`]).
+    autoplay_check: Option<String>,
     /// `--stagger-check`: her stagger's exemptions ([`stagger_check`]).
     stagger_check: bool,
     /// `--disguise-check`: her vehicle disguise and a run-over
@@ -1444,6 +1448,16 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
             "--paradrop-check" => o.paradrop_check = true,
             "--ditch-check" => {
                 o.ditch_check = true;
+                o.drive = true;
+            }
+            "--autoplay-check" => {
+                let scene = value()?.to_ascii_lowercase();
+                anyhow::ensure!(
+                    autoplay_check::SCENES.contains(&scene.as_str()),
+                    "--autoplay-check expects one of {:?}",
+                    autoplay_check::SCENES
+                );
+                o.autoplay_check = Some(scene);
                 o.drive = true;
             }
             "--gravity-check" => {
@@ -9968,6 +9982,13 @@ fn drive_for_screenshot(
     if options.runover_check {
         let ok = runover_check(game, tick);
         errlog::exit(if ok { 0 } else { 1 });
+    }
+    if let Some(scene) = options.autoplay_check.as_deref() {
+        autoplay_check::run(game, scene, tick, |game, intent| {
+            game.step(intent, tick);
+            render(backend, game, fov, aspect, None)
+        })?;
+        return Ok(());
     }
     if options.ditch_check {
         ditch_check(game, tick);

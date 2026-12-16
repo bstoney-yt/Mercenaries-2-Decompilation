@@ -3950,6 +3950,10 @@ impl Autoplay {
         // (PirCon004 round 72: a car crossing her road at speed wrecked
         // the organ truck, 35.9 m/s closing); in a boat too (GurCon003
         // round 81: a pleasure boat wrecked her race boat, 34.8 m/s).
+        // Not to one whose crew fights her: it keeps crossing her way, and
+        // stopping for it is what it is after (nightly 12-15: OilCon020's
+        // gun truck braked 14 times in 30 s for the jeep shooting at it and
+        // was wrecked, OilCon003's 9 times).
         if (laden || boat)
             && let Some(j) = crossing(game, i, m)
         {
@@ -7280,8 +7284,15 @@ fn parked_near(game: &Game, i: usize, pos: Vec3) -> Vec<(Vec2, Vec2)> {
         .collect()
 }
 
-/// Whether a vehicle other than `i` (whose place is `m`) going faster
-/// than [`PARKED_SPEED`] comes within [`CROSS_CLOSE`] of it in the next
+/// Whether any of `crew` (each one's seat and human template) is of a
+/// faction that `fights` her.
+fn crew_fights(crew: &[(String, String)], fights: impl Fn(&str) -> bool) -> bool {
+    crew.iter()
+        .any(|(_, who)| crate::npc::faction_of(who).is_some_and(&fights))
+}
+
+/// Whether a vehicle other than `i` (whose place is `m`), its crew not
+/// fighting her, going faster than [`PARKED_SPEED`] comes within [`CROSS_CLOSE`] of it in the next
 /// [`CROSS_SECONDS`], each going on as it goes, where it would meet it
 /// ahead of it.
 fn crossing(game: &Game, i: usize, m: Mat4) -> Option<usize> {
@@ -7298,7 +7309,8 @@ fn crossing(game: &Game, i: usize, m: Mat4) -> Option<usize> {
             return false;
         };
         let theirs = physics.vehicle_velocity(id).with_y(0.0);
-        if theirs.length() < PARKED_SPEED {
+        let fights = |f: &str| game.scene.people.fights_for(f);
+        if theirs.length() < PARKED_SPEED || crew_fights(&v.crew, fights) {
             return false;
         }
         let d = t.w_axis.truncate().with_y(0.0) - here;
@@ -9097,6 +9109,18 @@ mod tests {
         // One on its way or just called: she watches it come down.
         assert_eq!(strike_wait(914.0, true, false, false), StrikeWait::Watch);
         assert_eq!(strike_wait(914.0, false, true, true), StrikeWait::Watch);
+    }
+
+    // Nightly 12-15's OilCon020: the Venezuelans' jeep after her truck isn't
+    // given way to; traffic and an empty vehicle rolling by are.
+    #[test]
+    fn a_crew_that_fights_her_is_told_from_traffic() {
+        let crew = |who: &str| vec![("seat_driver".to_owned(), who.to_owned())];
+        let vza = |f: &str| f == "Vza";
+        assert!(crew_fights(&crew("VZ Soldier"), vza));
+        assert!(!crew_fights(&crew("Chinese Tank Commander"), vza));
+        assert!(!crew_fights(&crew("Civilian"), vza));
+        assert!(!crew_fights(&[], vza));
     }
 
     #[test]
