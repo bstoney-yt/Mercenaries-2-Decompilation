@@ -27,7 +27,7 @@ use m2_math::glam::{Quat, Vec3};
 use mlua::{Function, Table, Value};
 
 use crate::api::{self, Command, Object, ScriptWorld, Shared};
-use crate::events::{CLIP_QUEUE, CONTEXT_QUEUE, Events, STATE_QUEUE, WEAPON_QUEUE, post};
+use crate::events::{Events, Message};
 use crate::hud::render;
 use crate::layers::{LayerOp, LayerState, finished, layer_name};
 use crate::library::{KNOWN_MODULES, LOADERS, Library};
@@ -1561,7 +1561,7 @@ impl Mission {
                 if done {
                     self.log
                         .push(format!("t={now:.1} game state {} done", w.game_state));
-                    w.game_state = "Game".into();
+                    w.enter_state("Game");
                     self.waiting_since = None;
                 }
             }
@@ -1932,7 +1932,7 @@ impl Mission {
     /// What `cargo` hangs on: the carrier whose winch has it
     /// (`Object.IsWinched`), or none.
     pub fn set_winched(&mut self, cargo: u32, carrier: Option<u32>) {
-        self.world.borrow_mut().winch.insert(cargo, carrier);
+        self.world.borrow_mut().set_winch(cargo, carrier);
     }
 
     /// `guid` (a helicopter) has a winch in this state (0 retracted, 1
@@ -1964,9 +1964,8 @@ impl Mission {
     /// Character `holder` did `what` (`"Equip"`, `"Stow"`, `"Drop"`) with
     /// `weapon`, for the scripts' `WeaponEvent` events.
     pub fn weapon_event(&mut self, holder: u32, what: &str, weapon: u32) {
-        let mut w = self.world.borrow_mut();
-        let did = (holder, what.to_owned(), weapon);
-        post(&mut w.weapon_events, WEAPON_QUEUE, did);
+        let did = Message::Weapon((holder, what.to_owned(), weapon));
+        self.world.borrow_mut().queues.post(did);
     }
 
     /// Object `guid` now moves at `speed` m/s, for `Object.GetVelocity`.
@@ -1983,8 +1982,8 @@ impl Mission {
             .insert(guid, state.to_owned())
             .unwrap_or_else(|| "Upright.Idle".to_owned());
         if from != state {
-            let change = (guid, from, state.to_owned());
-            post(&mut w.state_changes, STATE_QUEUE, change);
+            let change = Message::State((guid, from, state.to_owned()));
+            w.queues.post(change);
         }
     }
 
@@ -2001,7 +2000,10 @@ impl Mission {
     /// A character's action (a [`crate::hijack::HijackCommand::State`]
     /// key) played to its end.
     pub fn action_finished(&mut self, guid: u32) {
-        self.world.borrow_mut().hijack.action_finished(guid);
+        let mut w = self.world.borrow_mut();
+        if w.hijack.action_finished(guid) {
+            w.queues.post(Message::ActionDone(guid));
+        }
     }
 
     /// Game time so far.
@@ -2024,12 +2026,12 @@ impl Mission {
     /// Puts the player in a vehicle (or out of one, with `None`): seat
     /// events fire on the next tick.
     pub fn ride(&mut self, vehicle: Option<u32>) {
-        if let Some(o) = self.world.borrow_mut().objects.get_mut(&PLAYER)
+        let mut w = self.world.borrow_mut();
+        if let Some(o) = w.objects.get_mut(&PLAYER)
             && o.vehicle != vehicle
         {
-            *o.vehicle = vehicle;
-            o.seated_instantly = false;
             o.not_driving = false;
+            w.set_aboard(PLAYER, vehicle, false);
         }
     }
 
@@ -2037,12 +2039,12 @@ impl Mission {
     /// helicopter its own pilot flies): seat events fire on the next tick,
     /// and `Vehicle.GetDriver` still answers its pilot, not her.
     pub fn ride_as_passenger(&mut self, vehicle: u32) {
-        if let Some(o) = self.world.borrow_mut().objects.get_mut(&PLAYER)
+        let mut w = self.world.borrow_mut();
+        if let Some(o) = w.objects.get_mut(&PLAYER)
             && o.vehicle != Some(vehicle)
         {
-            *o.vehicle = Some(vehicle);
-            o.seated_instantly = false;
             o.not_driving = true;
+            w.set_aboard(PLAYER, Some(vehicle), false);
         }
     }
 
@@ -2057,10 +2059,7 @@ impl Mission {
     pub fn unseat(&mut self, guid: u32) {
         let mut w = self.world.borrow_mut();
         w.seats.leave(guid);
-        if let Some(o) = w.objects.get_mut(&guid) {
-            *o.vehicle = None;
-            o.seated_instantly = false;
-        }
+        w.set_aboard(guid, None, false);
     }
 
     /// The objects carrying label `label` (`ExtractionHelicopter`), and
@@ -2084,11 +2083,14 @@ impl Mission {
             .map_or(&[], |e| e.path.as_slice())
     }
 
-    /// Vehicle `guid` sank: its `VehicleSinking` physics event holds
-    /// (the scripts' `ObjectPhysicsEvent`; the 360 sends it once,
-    /// [`m2_engine::durability::Buoyancy`]).
+    /// Vehicle `guid` sank: its `VehicleSinking` physics event (the
+    /// scripts' `ObjectPhysicsEvent`), which the 360 sends once
+    /// (0x821A7608, [`m2_engine::durability::Buoyancy`]).
     pub fn vehicle_sinking(&mut self, guid: u32) {
-        self.world.borrow_mut().sunk.insert(guid);
+        let mut w = self.world.borrow_mut();
+        if w.sunk.insert(guid) {
+            w.queues.post(Message::Physics(guid, "vehiclesinking"));
+        }
     }
 
     /// She honked: the friendly faction gates hear it for
@@ -2579,6 +2581,9 @@ impl Mission {
             .objects
             .get_mut(&guid)
             .map(|o| std::mem::replace(&mut o.health, health));
+        if was.is_some_and(|w| health < w) {
+            self.world.borrow_mut().queues.post(Message::Hurt(guid));
+        }
         // A drop the game made (not the scripts' own healing): what the
         // scripts are watching for, while the health system is checked.
         if guid == PLAYER && was.is_some_and(|w| health < w - 5.0) && crate::script::stub_args() {
@@ -2603,28 +2608,18 @@ impl Mission {
 
     /// The object up again with `health`, as `Object.Revive` has it (from
     /// the 360 code: the native, 0x8222C9B8 under it, marks it alive with
-    /// its health): until then a death watch on it (`ObjectDeath`) finds
-    /// it dead at once, and its next death is no death to the scripts.
+    /// its health): until then its next death is no death to the scripts
+    /// (`ObjectDeath`).
     pub fn revive(&mut self, guid: u32, health: f32) {
         let mut w = self.world.borrow_mut();
         if let Some(o) = w.objects.get_mut(&guid) {
             o.alive = true;
             o.health = health;
-            w.life_changed();
         }
     }
 
     pub fn kill(&mut self, guid: u32) {
-        let mut died = false;
-        {
-            let mut w = self.world.borrow_mut();
-            if let Some(o) = w.objects.get_mut(&guid) {
-                died = o.alive;
-                o.alive = false;
-                o.health = 0.0;
-                w.life_changed();
-            }
-        }
+        let died = self.world.borrow_mut().dies(guid, None);
         if died {
             self.object_hook(guid, ON_DEATH, death_args(guid));
             self.riders_go_down(guid);
@@ -2652,15 +2647,12 @@ impl Mission {
     fn riders_go_down(&mut self, vehicle: u32) {
         let riders: Vec<u32> = {
             let mut w = self.world.borrow_mut();
-            if let Some(o) = w.objects.get_mut(&vehicle) {
-                *o.vehicle = None;
-            }
+            w.set_aboard(vehicle, None, false);
             if let Some(o) = w.objects.get_mut(&PLAYER)
                 && o.vehicle == Some(vehicle)
             {
-                *o.vehicle = None;
                 o.not_driving = false;
-                o.seated_instantly = false;
+                w.set_aboard(PLAYER, None, false);
                 w.wreck_damage.push((PLAYER, vehicle, api::WRECK_DAMAGE));
             }
             if let Some((hero, _, _)) = w.hijack.current.filter(|&(_, _, v)| v == vehicle) {
@@ -2684,10 +2676,9 @@ impl Mission {
             riders.sort_unstable();
             for g in &riders {
                 if let Some(o) = w.objects.get_mut(g) {
-                    *o.vehicle = None;
                     o.not_driving = false;
-                    o.seated_instantly = false;
                 }
+                w.set_aboard(*g, None, false);
                 w.commands.push(crate::api::Command::Kill(*g));
             }
             riders
@@ -2796,19 +2787,7 @@ impl Mission {
     /// shots, blasts and rams kill): the death event passes the killer
     /// to the scripts, which pay a hero-only bounty for it.
     pub fn kill_by(&mut self, guid: u32, killer: u32) {
-        let mut died = false;
-        {
-            let mut w = self.world.borrow_mut();
-            if let Some(o) = w.objects.get_mut(&guid) {
-                died = o.alive;
-                if o.alive {
-                    o.killer = Some(killer);
-                }
-                o.alive = false;
-                o.health = 0.0;
-                w.life_changed();
-            }
-        }
+        let died = self.world.borrow_mut().dies(guid, Some(killer));
         if died {
             self.object_hook(guid, ON_DEATH, death_args(guid));
             self.riders_go_down(guid);
@@ -3256,16 +3235,14 @@ end
     /// The player took the context action offered beside `guid`, for the
     /// scripts' `ContextAction` events.
     pub fn take_context_action(&mut self, guid: u32) {
-        let mut w = self.world.borrow_mut();
-        post(&mut w.context_presses, CONTEXT_QUEUE, guid);
+        self.world.borrow_mut().queues.post(Message::Context(guid));
     }
 
     /// A clip the scripts played on `guid` by name met `event`, for the
     /// scripts' `AnimationEvent` events.
     pub fn animation_event(&mut self, guid: u32, event: &str) {
-        let mut w = self.world.borrow_mut();
-        let met = (guid, event.to_owned());
-        post(&mut w.animation_events, CLIP_QUEUE, met);
+        let met = Message::Clip(guid, event.to_owned());
+        self.world.borrow_mut().queues.post(met);
     }
 
     /// Whether the scripts let the player grapple
@@ -6201,6 +6178,24 @@ mod tests {
         .unwrap();
         assert!(m.lua().globals().get::<bool>("__c").unwrap());
     }
+    // A vehicle that sank and went with its layer comes back afloat
+    // (OilCon021's mail truck after a Retry), and can sink again.
+    #[test]
+    fn a_vehicle_sinking_is_told_once_a_life() {
+        let mut m = Mission::new(GameData::default(), "Mattias", [0.0; 3]).unwrap();
+        let truck = || crate::api::Object::new("MailTruck", [0.0; 3]);
+        let told = |m: &Mission| m.world.borrow_mut().queues.take(15, 9).len();
+        m.world.borrow_mut().insert(77, truck());
+        m.vehicle_sinking(77);
+        m.vehicle_sinking(77);
+        assert_eq!(told(&m), 1);
+        m.world.borrow_mut().take_object(77);
+        m.world.borrow_mut().insert(77, truck());
+        assert_eq!(told(&m), 0);
+        m.vehicle_sinking(77);
+        assert_eq!(told(&m), 1);
+    }
+
     #[test]
     fn a_health_below_its_figure_fires_the_less_than_event() {
         let mut m = Mission::new(GameData::default(), "Mattias", [0.0; 3]).unwrap();
@@ -6217,11 +6212,11 @@ mod tests {
         let fired = |m: &Mission| m.lua().globals().get::<i64>("__n").unwrap();
         m.tick(0.1);
         assert_eq!(fired(&m), 0);
-        m.world.borrow_mut().objects.get_mut(&9).unwrap().health = 40.0;
+        m.set_health(9, 40.0);
         m.tick(0.1);
         // At the figure is not below it.
         assert_eq!(fired(&m), 0);
-        m.world.borrow_mut().objects.get_mut(&9).unwrap().health = 39.0;
+        m.set_health(9, 39.0);
         m.tick(0.1);
         // Once, and with nothing passed.
         assert_eq!(fired(&m), 1);

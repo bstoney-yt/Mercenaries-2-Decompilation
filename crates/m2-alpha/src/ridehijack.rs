@@ -92,10 +92,8 @@ impl RideHijack {
             // Seated in it by the scripts (`Vehicle.Enter(mi35, hero, "d")`,
             // which is how PmcCon004 starts it), she is not in it until the
             // hijack is done (inferred).
-            if let Some(her) = w.objects.get_mut(&PLAYER)
-                && her.vehicle == Some(g)
-            {
-                *her.vehicle = None;
+            if (w.objects.get(&PLAYER)).is_some_and(|her| her.vehicle == Some(g)) {
+                w.set_aboard(PLAYER, None, false);
             }
             let mut riders: Vec<u32> = w
                 .objects

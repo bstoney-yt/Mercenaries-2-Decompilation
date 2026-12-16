@@ -327,10 +327,9 @@ fn put_out_for(w: &mut ScriptWorld, guid: u32, vehicle: u32, seat: u32) -> bool 
         return false;
     }
     if let Some(o) = w.objects.get_mut(&rider) {
-        *o.vehicle = None;
-        o.seated_instantly = false;
         o.not_driving = false;
     }
+    w.set_aboard(rider, None, false);
     w.seats.leave(rider);
     w.commands.push(crate::api::Command::ExitVehicle(rider));
     true

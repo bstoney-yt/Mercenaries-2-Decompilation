@@ -103,12 +103,6 @@ pub trait World {
     fn labels_generation(&self) -> Option<u64> {
         None
     }
-    /// The game state the scripts last asked for with
-    /// `Sys.RequestGameState` and the game is in (`"WaitForStreaming"`
-    /// while the world streams in), if the world tracks it.
-    fn game_state(&self) -> Option<String> {
-        None
-    }
     /// The object with this name in its layer (`"VzaCon001_StartingBoat"`),
     /// for parameters that name one object by name.
     fn named(&self, _name: &str) -> Option<u32> {
@@ -120,11 +114,6 @@ pub trait World {
     fn grounded(&self, _guid: u32) -> bool {
         true
     }
-    /// Cargo on a winch: `None` if it never was, else what carries it now
-    /// (`None` once let go).
-    fn winch(&self, _cargo: u32) -> Option<Option<u32>> {
-        None
-    }
     /// Whether `gate`, a friendly faction gate (`friendlygate`), doesn't
     /// know `a` is there: the player, or the vehicle she rides, when she
     /// hasn't honked lately (the gates' tutorial: "The faction won't know
@@ -132,36 +121,10 @@ pub trait World {
     fn unheard_at_gate(&self, _a: u32, _gate: u32) -> bool {
         false
     }
-    /// Whether a physics event of `object` holds: `"gateFullyClosed"`
-    /// while a gate the scripts shut (`Object.CloseGate`) stays shut,
-    /// `"gateStuck"` never (gates shut at once here, so none sticks),
-    /// `"VehicleSinking"` once the vehicle has sunk; `None` for one not
-    /// known.
-    fn physics_event(&self, _object: u32, _name: &str) -> Option<bool> {
-        None
-    }
-    /// A number that moves whenever an object may have died or left
-    /// play, for `ObjectDeath` to be checked only then; `None` (a world
-    /// that can't say) checks it every update.
-    fn death_epoch(&self) -> Option<u64> {
-        None
-    }
     /// Whether it died: not alive, and not merely taken out of play
-    /// (`ObjectDeath` fires on this; see `ScriptWorld::removed_alive`).
+    /// (see `ScriptWorld::removed_alive`).
     fn died(&self, guid: u32) -> bool {
         !self.is_alive(guid)
-    }
-    /// Whether it got into (or out of) its seat at once, put there by a
-    /// script.
-    fn seated_instantly(&self, _guid: u32) -> bool {
-        false
-    }
-    /// Everything seated in a vehicle (possibly with some no longer
-    /// seated, never one left out), if the world keeps such a list: a
-    /// seat event over a label then looks only at those, not at every
-    /// object of the label.
-    fn seated(&self) -> Option<Vec<u32>> {
-        None
     }
     /// An object's labels (`"Boat"`, `"Tank"`) as name hashes, for class
     /// expressions.
@@ -171,11 +134,6 @@ pub trait World {
     /// An object's health, if the world tracks it.
     fn health(&self, _guid: u32) -> Option<f32> {
         None
-    }
-    /// Whether a character's action (`Human.SetState`'s animation key)
-    /// has played to its end.
-    fn action_done(&self, _guid: u32) -> bool {
-        false
     }
     /// Every pad button the player pressed, in order, for minigames
     /// ([`crate::hijack`]).
@@ -214,42 +172,113 @@ pub enum Message {
     State(StateChange),
     /// A character did something with a weapon, for `WeaponEvent`.
     Weapon(WeaponChange),
+    /// An object was hurt, for `ObjectHealthLessThan`.
+    Hurt(u32),
+    /// An object was taken out of the world, for `ObjectDelete`.
+    Removed(u32),
+    /// An object died, and who killed it when that is known, for
+    /// `ObjectDeath`.
+    Died(u32, Option<u32>),
+    /// A character got into or out of a vehicle, for `ObjectInSeat`.
+    Seat(SeatMove),
+    /// The game entered (true) or left a state, for `GameStateChange`.
+    GameState(String, bool),
+    /// The player took (true) or gave up the controls of her character on
+    /// foot (`"human"`) or of a vehicle (`"vehicle"`), for `Player`.
+    Controls(&'static str, bool),
+    /// A winch took cargo (true) or let it go, for `ObjectWinched`.
+    Winch {
+        carrier: u32,
+        cargo: u32,
+        attached: bool,
+    },
+    /// A character's action played to its end, for `HumanActionComplete`.
+    ActionDone(u32),
+    /// A physics event of an object, by its name in lower case, for
+    /// `ObjectPhysicsEvent`.
+    Physics(u32, &'static str),
 }
 
-/// Takes the first `most` of `queue`, each made a [`Message`] by `as_message`.
-pub fn take<T>(
-    queue: &mut Vec<T>,
-    most: usize,
-    as_message: impl FnMut(T) -> Message,
-) -> Vec<Message> {
-    queue
-        .drain(..most.min(queue.len()))
-        .map(as_message)
-        .collect()
+/// A character getting into `vehicle`, or out of it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SeatMove {
+    pub rider: u32,
+    pub vehicle: u32,
+    pub into: bool,
+    /// Put there at once by a script, rather than climbing.
+    pub instantly: bool,
 }
 
-/// The channels whose messages are queued here, with how many the 360
-/// reads off each at a time (0x8234A7D0): every event hears one batch
-/// before any hears the next.
-const QUEUED: [(u8, usize); 4] = [(6, 256), (11, 170), (14, 85), (17, 128)];
-
-/// How many messages the four queues hold until the next update; one that
-/// comes while its queue is full is dropped. From the 360 code: the posts
-/// for human states (0x824238D0) and for weapons (0x82287110) compare with
-/// 1,024, the one for clip events (0x824102A0, called with the queue by
-/// 0x8240F0E0 and 0x8280F398) with 256, the one for context actions
-/// (0x82436DD8) with 10.
-pub const STATE_QUEUE: usize = 1024;
-pub const WEAPON_QUEUE: usize = 1024;
-pub const CLIP_QUEUE: usize = 256;
-pub const CONTEXT_QUEUE: usize = 10;
-
-/// Posts `message` in a queue that holds `cap`, unless it is full.
-pub fn post<T>(queue: &mut Vec<T>, cap: usize, message: T) {
-    if queue.len() < cap {
-        queue.push(message);
+impl Message {
+    /// The channel this is told on.
+    fn channel(&self) -> u8 {
+        match self {
+            Self::Hurt(_) => 0,
+            Self::Removed(_) => 1,
+            Self::Died(..) => 2,
+            Self::Seat(_) => 4,
+            Self::GameState(..) | Self::Controls(..) => 5,
+            Self::Context(_) => 6,
+            Self::Winch { .. } => 9,
+            Self::Clip(..) => 11,
+            Self::ActionDone(_) => 13,
+            Self::State(_) => 14,
+            Self::Physics(..) => 15,
+            Self::Weapon(_) => 17,
+        }
     }
 }
+
+/// The messages posted and not yet told, by channel: one queue each, as
+/// the 360's.
+#[derive(Debug, Default)]
+pub struct Queues(std::collections::BTreeMap<u8, Vec<Message>>);
+
+impl Queues {
+    /// Puts `message` at its queue's end; dropped when the queue is full.
+    pub fn post(&mut self, message: Message) {
+        let channel = message.channel();
+        let holds = QUEUED.iter().find(|q| q.0 == channel).map_or(0, |q| q.1);
+        let queue = self.0.entry(channel).or_default();
+        if queue.len() < holds {
+            queue.push(message);
+        }
+    }
+
+    /// Takes the oldest `most` waiting on `channel`.
+    pub fn take(&mut self, channel: u8, most: usize) -> Vec<Message> {
+        self.0
+            .get_mut(&channel)
+            .map_or_else(Vec::new, |q| q.drain(..most.min(q.len())).collect())
+    }
+}
+
+/// The channels whose messages are queued here, with how many each queue
+/// holds and how many the frame's update reads off it at a time.
+///
+/// From the 360 code. The sizes are each post function's own comparison;
+/// what comes while its queue is full is dropped: damage (0x82155680),
+/// removals (0x82256200), deaths (0x82232558), seats (0x82174E58), game
+/// and player states (0x8221F3E8), context actions (0x82436DD8), winches
+/// (0x82198D20), clip events (0x824102A0, called with the queue by
+/// 0x8240F0E0 and 0x8280F398), finished actions (0x821752B8), human states
+/// (0x824238D0), physics events (0x82161C80), weapons (0x82287110). The
+/// batches are 0x8234A7D0's: every event hears one before any hears the
+/// next.
+const QUEUED: [(u8, usize, usize); 12] = [
+    (0, 1024, 32),
+    (1, 16384, 256),
+    (2, 1024, 170),
+    (4, 100, 56),
+    (5, 20, 170),
+    (6, 10, 256),
+    (9, 10, 170),
+    (11, 256, 170),
+    (13, 1024, 170),
+    (14, 1024, 85),
+    (15, 32, 170),
+    (17, 1024, 128),
+];
 
 /// Something a character did with a weapon: the character,
 /// what (`"Equip"`, `"Stow"`, `"Drop"`: the three the scripts wait for),
@@ -274,6 +303,7 @@ pub fn state_matches(pattern: &str, state: &str) -> bool {
         None => pattern.eq_ignore_ascii_case(state),
     }
 }
+
 /// What a `Button` event passes when `button` is pressed: the pad that
 /// pressed it, the button's name, and "press".
 ///
@@ -415,14 +445,6 @@ struct Pending {
     held: bool,
     /// For conditions on each of several objects: those it held for.
     held_by: BTreeSet<u32>,
-    /// For seat events: the vehicle each rider was last seen in, passed
-    /// as they get out (the scripts look it up: `MrxTaskObjectiveDeliver.
-    /// _OnPlayerInVehicle(self, rider, vehicle)` erred on the 0 a rider
-    /// out of every vehicle has).
-    rode: std::collections::BTreeMap<u32, Value>,
-    /// `ObjectWinched`: the cargo's winch as last seen (who held it), none
-    /// before the first look.
-    winched: Option<Option<u32>>,
     /// When it was made.
     made: f64,
     /// For minigames: how many of the player's presses it has read (none
@@ -432,11 +454,6 @@ struct Pending {
     memo: Option<u32>,
     /// When it last sent a tapping update ([`crate::hijack::MinigameCheck`]).
     updated: Option<f64>,
-    /// It has been checked against the world once.
-    checked: bool,
-    /// An `ObjectDeath`'s [`World::death_epoch`] at its last check: until
-    /// it moves, nothing died, and the event is not checked again.
-    death_epoch: Option<u64>,
     /// Its parameters name `ANY_CHARACTER` or `ALL_CHARACTERS`, which
     /// stand for her at each check ([`with_wildcards`]). Read once as it
     /// is made: the 360 parses an event's parameters at `Create` (each
@@ -533,10 +550,6 @@ struct Store {
     serial: u16,
     /// Events made so far, for their order.
     made: u64,
-    /// The objects an `ObjectDeath` check has found dead, at an update
-    /// before this one: dead before an event made since, which they never
-    /// fire.
-    seen_dead: BTreeSet<u32>,
     pending: Vec<Pending>,
     /// The pending events' values, by id ([`Live`]): a table of the
     /// scripts' state, made as the library is installed.
@@ -720,14 +733,10 @@ impl Events {
                         last_real: real_now,
                         held: false,
                         held_by: BTreeSet::new(),
-                        rode: std::collections::BTreeMap::new(),
-                        winched: None,
                         made: now,
                         read: None,
                         memo: None,
                         updated: None,
-                        checked: false,
-                        death_epoch: None,
                         wild,
                         parsed,
                         gone: false,
@@ -1104,11 +1113,9 @@ impl Events {
             }
             s.made
         };
-        let mut found_dead: Vec<u32> = Vec::new();
         for channel in CHANNEL_ORDER {
             let list = &waiting[usize::from(channel)];
-            let mut walk =
-                |told: &Told| self.walk(channel, (list, fresh), told, world, &mut found_dead);
+            let walk = |told: &Told| self.walk(channel, (list, fresh), told, world);
             if channel == POSTS {
                 loop {
                     let posts = std::mem::take(&mut self.store.borrow_mut().posted);
@@ -1117,7 +1124,7 @@ impl Events {
                     }
                     errors.extend(walk(&Told::Posts(posts)));
                 }
-            } else if let Some(&(_, most)) = QUEUED.iter().find(|q| q.0 == channel) {
+            } else if let Some(&(_, _, most)) = QUEUED.iter().find(|q| q.0 == channel) {
                 loop {
                     let messages = world.take(channel, most);
                     if messages.is_empty() {
@@ -1133,7 +1140,6 @@ impl Events {
             }
         }
         let mut s = self.store.borrow_mut();
-        s.seen_dead.extend(found_dead);
         let gone: Vec<u32> = s.pending.iter().filter(|p| p.gone).map(|p| p.id).collect();
         if !gone.is_empty() {
             s.pending.retain(|p| !p.gone);
@@ -1150,7 +1156,6 @@ impl Events {
         (waiting, fresh): (&[u64], u64),
         told: &Told,
         world: &dyn Source,
-        found_dead: &mut Vec<u32>,
     ) -> Vec<EventError> {
         let mut errors = Vec::new();
         let made: Vec<u64> = {
@@ -1180,7 +1185,7 @@ impl Events {
                     let s = &mut *self.store.borrow_mut();
                     if let Some(i) = s.place(seq, at) {
                         at = i;
-                        hit = s.test(i, messages, w, found_dead, &mut lap);
+                        hit = s.test(i, messages, w, &mut lap);
                     }
                 }),
             }
@@ -1369,11 +1374,9 @@ impl Store {
         i: usize,
         messages: &[Message],
         world: &dyn World,
-        found_dead: &mut Vec<u32>,
         lap: &mut Lap,
     ) -> Option<Hit> {
         let (now, real_now, paused) = (self.now, self.real_now, self.paused);
-        let seen_dead = &self.seen_dead;
         let script = self.lua.0.as_ref().and_then(mlua::WeakLua::try_upgrade);
         let p = &mut self.pending[i];
         lap.kind(&p.kind);
@@ -1398,18 +1401,6 @@ impl Store {
             p.gone = true;
             return None;
         };
-        // From the 360 code: `ObjectDeath` listens on bus channel 2 and is
-        // tested only when a death message comes (`EvDeath_Test` 0x823516B8
-        // matches the message's object against its filter); only channel
-        // 7's kinds are polled every frame. Here: checked again only once
-        // something may have died or left play since its last check.
-        if p.kind == "ObjectDeath" {
-            let deaths = world.death_epoch();
-            if p.checked && deaths.is_some() && p.death_epoch == deaths {
-                return None;
-            }
-            p.death_epoch = deaths;
-        }
         // The wildcard characters stand for her ([`with_wildcards`]).
         if p.wild {
             with_wildcards(&mut h, p, world);
@@ -1453,115 +1444,28 @@ impl Store {
                     vec![extra]
                 })
             }
-            // `held_by` keeps who was seated at the last check
-            // (none before the first).
-            Check::Seats(riders) => {
-                let mode = seat_mode(&h);
-                let any = mode.contains('a');
-                let mut fire = Vec::new();
-                let mut seated = BTreeSet::new();
-                for (r, (inside, instantly), mut extra) in riders {
-                    let was = p.held_by.contains(&r);
-                    if inside {
-                        seated.insert(r);
-                        if let Some(v) = extra.get(1) {
-                            p.rode.insert(r, v.clone());
-                        }
-                    } else if let Some(v) = p.rode.remove(&r)
-                        && let Some(slot) = extra.get_mut(1)
-                    {
-                        *slot = v;
-                    }
-                    let (inn, out) = if instantly { ('i', 'o') } else { ('e', 'x') };
-                    let got_in = inside && !was;
-                    let got_out = !inside && was;
-                    if (got_in && (any || mode.contains(inn)))
-                        || (got_out && (any || mode.contains(out)))
-                    {
-                        fire.push(extra);
-                    }
-                }
-                p.held_by = seated;
+            // Each with whether it was an attach, which goes after the
+            // guids as a word.
+            Check::Winches(each) => {
+                let lua = script.as_ref();
+                let mut each: Vec<Vec<Value>> = each
+                    .into_iter()
+                    .map(|(mut extra, attached)| {
+                        let word = if attached { "attach" } else { "detach" };
+                        extra.push(
+                            lua.and_then(|l| l.create_string(word).ok())
+                                .map_or(Value::Nil, Value::String),
+                        );
+                        extra
+                    })
+                    .collect();
                 if !p.persistent {
-                    fire.truncate(1);
+                    each.truncate(1);
                 }
-                (!fire.is_empty()).then_some(fire)
-            }
-            // Fires for each object as the condition starts to
-            // hold for it; once only, unless persistent.
-            Check::Each(members) => {
-                // A death counts from when the event was made: who
-                // lay dead before then doesn't fire it. From the 360
-                // code: `ObjectDeath` is tested only as a death
-                // message comes (`EvDeath_Test` 0x823516B8), so one
-                // dead before it was made never fires it. Here: the
-                // dead at its first check of a label (playtest 5:
-                // the villa's wave objective, 10 of label `VZ`, was
-                // met at once by the VZ she had killed before), and
-                // those named one by one that an earlier update
-                // already found dead (ChiCon051: an outpost's
-                // rusher dead of a fall was taken off by his death
-                // event the moment he was sent again, every second,
-                // so no live one ever was; the 360's waits out its
-                // 20 s and blacklists him). Inferred: one named who
-                // died after the last update, the event made
-                // between, still fires (the port can't tell when).
-                if !p.checked && p.kind == "ObjectDeath" {
-                    let labelled = by_label(&h.params, world);
-                    p.held_by = members
-                        .iter()
-                        .filter(|m| m.1 && (labelled.contains(&m.0) || seen_dead.contains(&m.0)))
-                        .map(|m| m.0)
-                        .collect();
-                }
-                if p.kind == "ObjectDeath" {
-                    found_dead.extend(members.iter().filter(|m| m.1).map(|m| m.0));
-                }
-                p.checked = true;
-                let mut rising = Vec::new();
-                let mut held_by = BTreeSet::new();
-                for (g, holds, extra) in members {
-                    if holds {
-                        held_by.insert(g);
-                        if !p.held_by.contains(&g) {
-                            rising.push(extra);
-                        }
-                    }
-                }
-                p.held_by = held_by;
-                if !p.persistent {
-                    rising.truncate(1);
-                }
-                (!rising.is_empty()).then_some(rising)
+                (!each.is_empty()).then_some(each)
             }
             // `held_by` keeps who was inside at the last check
             // (none before the first: one inside then enters).
-            // The winch's changes since the last look, as the
-            // 360's attach (1) and detach (2) occurrences.
-            Check::Winch(cargo, now, carrier, mode) => {
-                let before = p.winched.replace(now);
-                let change = match (before, now) {
-                    (Some(was), now) if was != now => match (was, now) {
-                        (Some(c), None) => Some((c, 2u8)),
-                        (_, Some(c)) => Some((c, 1u8)),
-                        _ => None,
-                    },
-                    _ => None,
-                };
-                match change {
-                    Some((c, bit)) if bit & mode != 0 && (carrier == 0 || carrier == c) => {
-                        let lua = script.as_ref();
-                        let word = lua
-                            .and_then(|l| {
-                                l.create_string(if bit == 1 { "attach" } else { "detach" })
-                                    .ok()
-                            })
-                            .map_or(Value::Nil, Value::String);
-                        Some(vec![vec![guid_value(cargo), guid_value(c), word]])
-                    }
-                    _ => None,
-                }
-            }
             Check::Crossings(members) => {
                 let lua = script.as_ref();
                 let mut crossed = Vec::new();
@@ -1826,12 +1730,6 @@ enum Check {
     /// The values to pass for each message that matches: fires for every
     /// one, or only for the first unless persistent.
     Told(Vec<Vec<Value>>),
-    /// Riders and whether each is in a wanted seat, with the values to
-    /// pass: fired by the event's mode as they get in or out.
-    Seats(Vec<(u32, (bool, bool), Vec<Value>)>),
-    /// A condition on each of several objects (an object filter's): per
-    /// object, whether it holds and the values to pass.
-    Each(Vec<(u32, bool, Vec<Value>)>),
     /// A minigame's answers, each a status and maybe a value; it stays
     /// (made with `Create` or not) until `done`.
     Minigame(crate::hijack::MinigameCheck),
@@ -1839,31 +1737,11 @@ enum Check {
     /// to pass: fired as each goes in or out, the values then followed by
     /// `"enter"` or `"exit"`.
     Crossings(Vec<(u32, bool, Vec<Value>)>),
-    /// `ObjectWinched`: the cargo, who holds it now (`None`: nobody),
-    /// the carrier filter (0: any) and the mode bits (1 attach, 2 detach).
-    Winch(u32, Option<u32>, u32, u8),
+    /// `ObjectWinched`: for each message that matches, the guids to pass
+    /// and whether it was an attach.
+    Winches(Vec<(Vec<Value>, bool)>),
     /// A kind no check knows: it never fires.
     Unhandled,
-}
-
-/// The objects parameter 1 names by a label, alone or an object filter's
-/// (as they come and go), not one by one.
-fn by_label(t: &Table, world: &dyn World) -> Vec<u32> {
-    match t.raw_get::<Value>(1) {
-        Ok(Value::Table(f)) => match f.raw_get::<Option<String>>("label") {
-            Ok(Some(label)) => world.labelled(&label),
-            _ => Vec::new(),
-        },
-        Ok(Value::String(s)) => {
-            let s = s.to_string_lossy();
-            if s.eq_ignore_ascii_case("hero") {
-                Vec::new()
-            } else {
-                world.labelled(&s)
-            }
-        }
-        _ => Vec::new(),
-    }
 }
 
 thread_local! {
@@ -1976,7 +1854,6 @@ impl LabelMemo {
         let inner = LABELLED.with_borrow(Option::is_some);
         if !inner {
             LABELLED.set(Some(None));
-            ABOARD.set(Some(None));
         }
         Self { outer: !inner }
     }
@@ -1985,9 +1862,7 @@ impl LabelMemo {
     /// rides what is then read afresh, the labels as first read.
     fn aside(&self, f: impl FnOnce()) {
         let labels = LABELLED.replace(None);
-        ABOARD.set(None);
         f();
-        ABOARD.set(labels.is_some().then_some(None));
         LABELLED.set(labels);
     }
 }
@@ -1997,7 +1872,6 @@ impl Drop for LabelMemo {
         if !self.outer {
             return;
         }
-        ABOARD.set(None);
         // An index read at a known generation is kept for the next update.
         if let Some(Some(index)) = LABELLED.take()
             && let Some(g) = index.generation
@@ -2005,46 +1879,6 @@ impl Drop for LabelMemo {
             KEPT.set(Some((g, index)));
         }
     }
-}
-
-/// Each vehicle's riders, by vehicle.
-type Aboard = HashMap<u32, Vec<u32>>;
-
-thread_local! {
-    /// Who rides each vehicle ([`World::seated`]), made at most once an
-    /// update while a [`LabelMemo`] lives: `Some(None)` until first asked.
-    static ABOARD: std::cell::RefCell<Option<Option<Aboard>>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-/// The riders of the vehicles `pick` keeps (all of them for `None`), from
-/// the update's list of who rides what; `None` when there is no such list
-/// (outside an update, or a world that doesn't keep one).
-fn aboard(world: &dyn World, pick: Option<u32>, keep: impl Fn(u32) -> bool) -> Option<Vec<u32>> {
-    ABOARD.with_borrow_mut(|memo| {
-        let memo = memo.as_mut()?;
-        if memo.is_none() {
-            let mut by_vehicle: HashMap<u32, Vec<u32>> = HashMap::new();
-            for r in world.seated()? {
-                if let Some(v) = world.vehicle_of(r) {
-                    let riders = by_vehicle.entry(v).or_default();
-                    if !riders.contains(&r) {
-                        riders.push(r);
-                    }
-                }
-            }
-            *memo = Some(by_vehicle);
-        }
-        let by_vehicle = memo.as_ref()?;
-        Some(match pick {
-            Some(v) => by_vehicle.get(&v).cloned().unwrap_or_default(),
-            None => by_vehicle
-                .iter()
-                .filter(|(v, _)| keep(**v))
-                .flat_map(|(_, r)| r.iter().copied())
-                .collect(),
-        })
-    })
 }
 
 /// The objects with `label` ([`World::labelled`]), from the index while
@@ -2207,53 +2041,56 @@ fn check(
                 _ => no,
             }
         }
-        // { object }: when it dies or is removed; passes the object. A
-        // filter or label names several, each firing as it dies (a
-        // Destroy objective counts its targets this way).
+        // { object }: as it dies; passes the object. A filter or label
+        // names several, each firing as it dies (a Destroy objective
+        // counts its targets this way). From the 360 code: told as a death
+        // is posted (test 0x823516B8 matches the message's object), so
+        // one dead before the event was made never fires it, and one
+        // taken out of play alive is no death.
         // Passes the object, then (when the game knows who killed it) a
         // nil and the killer: `MrxTaskObjectiveDestroy._TargetDestroyed(
         // self, target, _, killer)` checks its fourth parameter against
         // the players' characters for a hero-only bounty (from the
         // scripts; what the second value is was not found).
-        "ObjectDeath" => Check::Each(
-            objects(&h.params, 1, world)
-                .into_iter()
-                .map(|g| {
-                    let mut pass = vec![id(g)];
-                    if let Some(k) = world.killer(g) {
-                        pass.extend([Value::Nil, id(k)]);
+        "ObjectDeath" => {
+            let who = objects(&h.params, 1, world);
+            let hits = messages.iter().filter_map(|m| match m {
+                Message::Died(g, killer) if who.contains(g) => {
+                    let mut pass = vec![id(*g)];
+                    if let Some(k) = killer {
+                        pass.extend([Value::Nil, id(*k)]);
                     }
-                    (g, world.died(g), pass)
-                })
-                .collect(),
-        ),
-        // { object }: once it is gone from play (removed, or faded out):
-        // the support helicopter's pilot is free again once his
-        // helicopter is (`MakeRecruitAvailable("Copter")`). Passes the
-        // object.
-        // Passes nothing (from the 360 code: its arguments slot is the
-        // empty 0x8225e998; the support helicopter's callback takes only
-        // its data).
-        "ObjectDelete" => match guid(&h.params, 1) {
-            Some(g) => Check::Holds(world.position(g).is_none(), Vec::new()),
-            None => no,
-        },
-        // { object, health }: once the object's health is below the figure
-        // (4 scripts: ChiCon001's VIP and the like wait for half of
-        // `Object.GetHealth`). From the 360 code: parse 0x82350e28 takes a
-        // guid and a number, test 0x82350ee8 compares the object's health
-        // with it as its health changes (a health it can't read counts as
-        // below), and nothing is passed (0x8225e998). Here it is checked
-        // every update; an object this world doesn't hold is left waiting
-        // (inferred: the engine only tests on a health change).
+                    Some(pass)
+                }
+                _ => None,
+            });
+            Check::Told(hits.collect())
+        }
+        // { object }: as it is taken out of the world (removed, faded out,
+        // or gone with its layer): the support helicopter's pilot is free
+        // again once his helicopter is (`MakeRecruitAvailable("Copter")`).
+        // Passes nothing (from the 360 code: test 0x82355B70 compares the
+        // message's object; its arguments slot is the empty 0x8225e998).
+        "ObjectDelete" => {
+            let Some(object) = guid(&h.params, 1) else {
+                return no;
+            };
+            let hits = messages.iter().filter(|m| **m == Message::Removed(object));
+            Check::Told(hits.map(|_| Vec::new()).collect())
+        }
+        // { object, health }: as the object is hurt and its health is then
+        // below the figure (4 scripts: ChiCon001's VIP and the like wait
+        // for half of `Object.GetHealth`). From the 360 code: parse
+        // 0x82350e28 takes a guid and a number, test 0x82350ee8 compares
+        // the object's health as each damage message comes (a health it
+        // can't read counts as below), and nothing is passed (0x8225e998).
         "ObjectHealthLessThan" => {
             let (Some(g), Some(figure)) = (guid(&h.params, 1), number(&h.params, 2)) else {
                 return no;
             };
-            match world.health(g) {
-                Some(h) => Check::Holds(f64::from(h) < figure, Vec::new()),
-                None => no,
-            }
+            let below = world.health(g).is_none_or(|h| f64::from(h) < figure);
+            let hits = messages.iter().filter(|m| below && **m == Message::Hurt(g));
+            Check::Told(hits.map(|_| Vec::new()).collect())
         }
         // { a, b, op, metres, stopped, flat }: when some a is within
         // ("<", "<=") or beyond (">", ">=") the distance of some b,
@@ -2339,71 +2176,51 @@ fn check(
                 Ok(other) => as_id(other).is_none_or(|want| want == 0 || want == v),
                 Err(_) => true,
             };
-            // Riders named by a label (`"Human"`: every character, some
-            // thousands with a contract's layers in): only those seated, or
-            // seated at the last check, can get in or out. Going over the
-            // whole label for each vehicle's seat events grew to 5 ms a
-            // tick on ChiCon002 as its vehicles came in (each vehicle's
-            // script waits on `{ "Human", vehicle, "Driver", ... }`).
-            let one = match &vehicle {
-                Ok(Value::String(_)) | Err(_) => None,
-                Ok(other) => as_id(other).filter(|&v| v != 0),
+            // A rider named by a label (`"Human"`) is asked its labels too,
+            // not looked for among all the label's objects.
+            let rider = h.params.raw_get::<Value>(1);
+            let takes = |r: u32| match &rider {
+                Ok(Value::String(s)) if !s.to_string_lossy().eq_ignore_ascii_case("hero") => {
+                    let s = s.to_string_lossy();
+                    class_matches(&s, &world.labels(r))
+                        || (!any_labelled(world, &s) && world.named(&s) == Some(r))
+                }
+                _ => objects(&h.params, 1, world).contains(&r),
             };
-            let on_board = match h.params.raw_get::<Value>(1) {
-                Ok(Value::String(label))
-                    if !label.to_string_lossy().eq_ignore_ascii_case("hero") =>
-                {
-                    aboard(world, one, wanted).map(|seated| (label, seated))
+            let mode = seat_mode(h);
+            let hits = messages.iter().filter_map(|m| match m {
+                Message::Seat(to) => {
+                    let letter = match (to.into, to.instantly) {
+                        (true, false) => 'e',
+                        (true, true) => 'i',
+                        (false, false) => 'x',
+                        (false, true) => 'o',
+                    };
+                    ((mode.contains('a') || mode.contains(letter))
+                        && wanted(to.vehicle)
+                        && takes(to.rider))
+                    .then(|| vec![id(to.rider), id(to.vehicle)])
                 }
                 _ => None,
-            };
-            let riders = match on_board {
-                Some((label, seated)) => {
-                    let label = label.to_string_lossy();
-                    let named = (!any_labelled(world, &label))
-                        .then(|| world.named(&label))
-                        .flatten();
-                    seated
-                        .into_iter()
-                        .chain(p.held_by.iter().copied())
-                        .filter(|&r| class_matches(&label, &world.labels(r)) || named == Some(r))
-                        .collect::<BTreeSet<u32>>()
-                        .into_iter()
-                        .collect()
-                }
-                _ => objects(&h.params, 1, world),
-            };
-            Check::Seats(
-                riders
-                    .into_iter()
-                    .map(|r| {
-                        let seated = world.vehicle_of(r).filter(|&v| wanted(v));
-                        (
-                            r,
-                            (seated.is_some(), world.seated_instantly(r)),
-                            vec![id(r), id(seated.unwrap_or(0))],
-                        )
-                    })
-                    .collect(),
-            )
+            });
+            Check::Told(hits.collect())
         }
         // { player, "Human" or "Vehicle", "Enter" or "Exit" }: as the
         // player takes control of her character on foot (or of a vehicle),
         // or gives it up. The one call site (`MrxUtil._TeleportHeroes`)
         // takes her out of her vehicle and waits for "Human", "Enter"
         // before it moves her. Passes nothing of its own.
+        // From the 360 code (test 0x823557D8): told as the change is
+        // posted, so it never fires for what she already controls.
         "Player" => {
-            let Some(hero) = world.player() else {
+            let Some(what) = text(&h.params, 2) else {
                 return no;
             };
-            let riding = world.vehicle_of(hero).is_some();
-            let on_foot = match text(&h.params, 2).as_deref() {
-                Some("human") => true,
-                Some("vehicle") => false,
-                _ => return no,
-            };
-            let exit = text(&h.params, 3).as_deref() == Some("exit");
-            Check::Holds((riding != on_foot) != exit, Vec::new())
+            let enter = text(&h.params, 3).as_deref() != Some("exit");
+            let hits = messages.iter().filter(
+                |m| matches!(m, Message::Controls(w, into) if *w == what && *into == enter),
+            );
+            Check::Told(hits.map(|_| Vec::new()).collect())
         }
         // { object, want = true } (0x82354CB0; test 0x82354AA0): when the
         // object's being on the ground is `want`; passes both.
@@ -2421,11 +2238,15 @@ fn check(
         // test 0x82355628, and the empty arguments slot 0x8225e998; the
         // scripts' callbacks take only their data).
         "GameStateChange" => {
-            let (Some(state), Some(current)) = (text(&h.params, 1), world.game_state()) else {
+            let Some(state) = text(&h.params, 1) else {
                 return no;
             };
-            let exit = text(&h.params, 2).as_deref() == Some("exit");
-            Check::Holds(current.eq_ignore_ascii_case(&state) != exit, Vec::new())
+            let enter = text(&h.params, 2).as_deref() != Some("exit");
+            let hits = messages.iter().filter(|m| {
+                matches!(m, Message::GameState(s, into)
+                    if s.eq_ignore_ascii_case(&state) && *into == enter)
+            });
+            Check::Told(hits.map(|_| Vec::new()).collect())
         }
         // { object, boundary, "enter" or "exit" }.
         "Boundary" => {
@@ -2468,16 +2289,11 @@ fn check(
             let (Some(object), Some(name)) = (guid(&h.params, 1), text(&h.params, 2)) else {
                 return no;
             };
-            match world.physics_event(object, &name) {
-                Some(holds) => Check::Holds(
-                    holds,
-                    vec![
-                        id(object),
-                        h.params.raw_get::<Value>(2).unwrap_or(Value::Nil),
-                    ],
-                ),
-                None => Check::Unhandled,
-            }
+            let hits = messages.iter().filter(
+                |m| matches!(m, Message::Physics(g, what) if *g == object && *what == name),
+            );
+            let word = h.params.raw_get::<Value>(2).unwrap_or(Value::Nil);
+            Check::Told(hits.map(|_| vec![id(object), word.clone()]).collect())
         }
         // { cargo, carrier, mode }: as the cargo is hooked onto a winch or
         // let go from one. From the 360 code (parse 0x823520b8, test
@@ -2488,8 +2304,6 @@ fn check(
         //   holds when the cargo filter takes the cargo, the carrier filter
         //   (0: any) takes the carrier, and the mode has its bit.
         // - It passes the cargo, the carrier, and "attach" or "detach".
-        // Here the occurrences are the changes in the world's winch state
-        // ([`World::winch`]) between checks. The first look only records it.
         "ObjectWinched" => {
             let Some(cargo) = guid(&h.params, 1) else {
                 return no;
@@ -2506,8 +2320,19 @@ fn check(
                 }
                 None => return no,
             };
-            // Cargo the world has no winch record for hangs from nothing.
-            Check::Winch(cargo, world.winch(cargo).flatten(), carrier, mode)
+            let hits = messages.iter().filter_map(|m| match *m {
+                Message::Winch {
+                    carrier: c,
+                    cargo: g,
+                    attached,
+                } => {
+                    let bit = if attached { 1 } else { 2 };
+                    (g == cargo && (carrier == 0 || carrier == c) && mode & bit != 0)
+                        .then(|| (vec![id(g), id(c)], attached))
+                }
+                _ => None,
+            });
+            Check::Winches(hits.collect())
         }
         // { object, "<" or ">", health }: while its health is below (or
         // above) the figure; passes the object. The hero's survival
@@ -2604,10 +2429,13 @@ fn check(
         }
         // { character }: when the action `Human.SetState` gave it has
         // played to its end.
-        "HumanActionComplete" => match guid(&h.params, 1) {
-            Some(g) => Check::Holds(world.action_done(g), Vec::new()),
-            None => no,
-        },
+        "HumanActionComplete" => {
+            let Some(who) = guid(&h.params, 1) else {
+                return no;
+            };
+            let hits = messages.iter().filter(|m| **m == Message::ActionDone(who));
+            Check::Told(hits.map(|_| Vec::new()).collect())
+        }
         // { player, seconds, mode, button, ... }: see `crate::hijack`.
         // { player, button, "press", ... }: when the player presses the
         // named button (`"selection"`: the fanfare's skip), after the
@@ -2787,28 +2615,16 @@ mod tests {
     struct TestWorld {
         positions: HashMap<u32, [f32; 3]>,
         dead: Vec<u32>,
-        seats: HashMap<u32, u32>,
+        /// What happened and the events have yet to be told.
+        queues: Queues,
         /// Whether the camera is known, and what it sees.
         camera: bool,
         visible: Vec<u32>,
-        /// Context actions taken since the last update, by object.
-        context: Vec<u32>,
-        /// Clip events met since the last update: (who, event).
-        anims: Vec<(u32, String)>,
-        /// State changes since the last update.
-        states: Vec<StateChange>,
-        /// Who killed whom.
-        killers: HashMap<u32, u32>,
         /// Vehicles off the ground.
         airborne: Vec<u32>,
-        /// What [`World::death_epoch`] answers (none: unknown).
-        epoch: Option<u64>,
     }
 
     impl World for TestWorld {
-        fn death_epoch(&self) -> Option<u64> {
-            self.epoch
-        }
         fn is_visible(&self, guid: u32) -> Option<bool> {
             self.camera.then(|| self.visible.contains(&guid))
         }
@@ -2818,14 +2634,11 @@ mod tests {
         fn is_alive(&self, guid: u32) -> bool {
             !self.dead.contains(&guid)
         }
-        fn killer(&self, guid: u32) -> Option<u32> {
-            self.killers.get(&guid).copied()
-        }
         fn grounded(&self, guid: u32) -> bool {
             !self.airborne.contains(&guid)
         }
-        fn vehicle_of(&self, guid: u32) -> Option<u32> {
-            self.seats.get(&guid).copied()
+        fn vehicle_of(&self, _: u32) -> Option<u32> {
+            None
         }
         fn player(&self) -> Option<u32> {
             Some(1)
@@ -2834,12 +2647,7 @@ mod tests {
             self.positions.contains_key(&guid)
         }
         fn take_messages(&mut self, channel: u8, most: usize) -> Vec<Message> {
-            match channel {
-                6 => take(&mut self.context, most, Message::Context),
-                11 => take(&mut self.anims, most, |(g, e)| Message::Clip(g, e)),
-                14 => take(&mut self.states, most, Message::State),
-                _ => Vec::new(),
-            }
+            self.queues.take(channel, most)
         }
         fn inside(&self, _: u32, _: u32) -> Option<bool> {
             None
@@ -2853,6 +2661,29 @@ mod tests {
                 Vec::new()
             }
         }
+    }
+
+    impl TestWorld {
+        fn told(messages: impl IntoIterator<Item = Message>) -> RefCell<Self> {
+            let mut world = Self::default();
+            messages.into_iter().for_each(|m| world.queues.post(m));
+            RefCell::new(world)
+        }
+    }
+
+    /// `world` is told `message`, then `events` are updated.
+    fn tell(events: &Events, world: &RefCell<TestWorld>, message: Message) {
+        world.borrow_mut().queues.post(message);
+        events.update_shared(0.1, world);
+    }
+
+    fn seat(rider: u32, vehicle: u32, into: bool) -> Message {
+        Message::Seat(SeatMove {
+            rider,
+            vehicle,
+            into,
+            instantly: false,
+        })
     }
 
     fn setup() -> (ScriptHost, Events) {
@@ -3073,19 +2904,15 @@ mod tests {
             )
             .exec()
             .unwrap();
-        let world = RefCell::new(TestWorld {
-            // Taken at another object.
-            context: vec![8],
-            ..TestWorld::default()
-        });
+        let world = TestWorld::told([Message::Context(8)]);
         events.update_shared(0.5, &world);
         assert!(log(&host).is_empty());
-        world.borrow_mut().context.push(7);
+        world.borrow_mut().queues.post(Message::Context(7));
         events.update_shared(0.5, &world);
         events.update_shared(0.5, &world);
         assert_eq!(log(&host), ["exit A"]);
         // Persistent: taken again, it fires again.
-        world.borrow_mut().context.push(7);
+        world.borrow_mut().queues.post(Message::Context(7));
         events.update_shared(0.5, &world);
         assert_eq!(log(&host), ["exit A", "exit A"]);
         assert!(events.take_unhandled().is_empty());
@@ -3098,7 +2925,7 @@ mod tests {
             )
             .exec()
             .unwrap();
-        world.borrow_mut().context.push(9);
+        world.borrow_mut().queues.post(Message::Context(9));
         events.update_shared(0.5, &world);
         events.update_shared(0.5, &world);
         assert_eq!(log(&host), ["exit A", "exit A", "outfit true"]);
@@ -3111,7 +2938,7 @@ mod tests {
             )
             .exec()
             .unwrap();
-        world.borrow_mut().context.push(12);
+        world.borrow_mut().queues.post(Message::Context(12));
         events.update_shared(0.5, &world);
         events.update_shared(0.5, &world);
         assert_eq!(log(&host), ["exit A", "exit A", "outfit true", "release B"]);
@@ -3134,18 +2961,15 @@ mod tests {
             )
             .exec()
             .unwrap();
-        let down = |g| (g, "Upright.KnockDown".into(), "KnockedDown.Idle".into());
-        let world = RefCell::new(TestWorld {
-            states: vec![down(5), down(6), down(4)],
-            ..TestWorld::default()
-        });
+        let down = |g| Message::State((g, "Upright.KnockDown".into(), "KnockedDown.Idle".into()));
+        let world = TestWorld::told([down(5), down(6), down(4)]);
         events.update_shared(0.5, &world);
         assert_eq!(log(&host), ["once 5", "each 5", "each 4"]);
         // None is told again, and one a moment later is, also with no
         // time gone by (the world waiting for streaming).
         events.update_shared(0.0, &world);
         assert_eq!(log(&host).len(), 3);
-        world.borrow_mut().states.push(down(4));
+        world.borrow_mut().queues.post(down(4));
         events.update_shared(0.0, &world);
         assert_eq!(log(&host).len(), 4);
     }
@@ -3173,11 +2997,10 @@ mod tests {
             )
             .exec()
             .unwrap();
-        let world = RefCell::new(TestWorld {
-            context: vec![7],
-            states: vec![(4, "Upright.KnockDown".into(), "KnockedDown.Idle".into())],
-            ..TestWorld::default()
-        });
+        let world = TestWorld::told([
+            Message::Context(7),
+            Message::State((4, "Upright.KnockDown".into(), "KnockedDown.Idle".into())),
+        ]);
         events.update_shared(0.5, &world);
         // The new timer counts this frame, the polled channel being last.
         assert_eq!(log(&host), ["pressed", "down", "posted", "half"]);
@@ -3185,7 +3008,7 @@ mod tests {
         assert_eq!(log(&host).len(), 4);
         events.update_shared(0.05, &world);
         assert_eq!(log(&host)[4..], ["more"]);
-        world.borrow_mut().context.push(7);
+        world.borrow_mut().queues.post(Message::Context(7));
         events.update_shared(0.5, &world);
         assert_eq!(log(&host)[5..], ["pressed again"]);
     }
@@ -3230,21 +3053,22 @@ mod tests {
             )
             .exec()
             .unwrap();
-        let world = RefCell::new(TestWorld {
-            context: vec![7],
-            ..TestWorld::default()
-        });
+        let world = TestWorld::told([Message::Context(7)]);
         events.update_shared(0.5, &world);
         assert_eq!(log(&host), ["true"]);
     }
 
     #[test]
     fn a_full_message_queue_drops_what_comes_after() {
-        let mut queue = Vec::new();
-        for i in 0..CONTEXT_QUEUE + 2 {
-            post(&mut queue, CONTEXT_QUEUE, i);
-        }
-        assert_eq!(queue, (0..10).collect::<Vec<_>>());
+        let mut queues = Queues::default();
+        (0..12).for_each(|g| queues.post(Message::Context(g)));
+        let first: Vec<_> = (0..10).map(Message::Context).collect();
+        assert_eq!(queues.take(6, 256), first);
+        // Each channel has its own: the clips still have room, and are
+        // read off a batch at a time.
+        (0..300).for_each(|g| queues.post(Message::Clip(g, "End".into())));
+        assert_eq!(queues.take(11, 170).len(), 170);
+        assert_eq!(queues.take(11, 170).len(), 86);
     }
 
     #[test]
@@ -3281,15 +3105,17 @@ mod tests {
             )
             .exec()
             .unwrap();
-        let world = RefCell::new(TestWorld {
-            // Another actor's end.
-            anims: vec![(5, "CinematicEnd".into())],
-            ..TestWorld::default()
-        });
+        let world = TestWorld::told([Message::Clip(5, "CinematicEnd".into())]);
         events.update_shared(0.5, &world);
         assert!(log(&host).is_empty());
-        world.borrow_mut().anims.push((5, "CinematicStart".into()));
-        world.borrow_mut().anims.push((1, "CinematicEnd".into()));
+        world
+            .borrow_mut()
+            .queues
+            .post(Message::Clip(5, "CinematicStart".into()));
+        world
+            .borrow_mut()
+            .queues
+            .post(Message::Clip(1, "CinematicEnd".into()));
         events.update_shared(0.5, &world);
         events.update_shared(0.5, &world);
         // Both in one update, on one channel: the newest first.
@@ -3309,11 +3135,10 @@ mod tests {
             )
             .exec()
             .unwrap();
-        let mut world = TestWorld::default();
-        events.update(0.1, &world);
+        let world = TestWorld::told([seat(2, 99, true), seat(1, 98, true), seat(1, 99, false)]);
+        events.update_shared(0.1, &world);
         assert!(log(&host).is_empty());
-        world.seats.insert(1, 99);
-        events.update(0.1, &world);
+        tell(&events, &world, seat(1, 99, true));
         assert_eq!(log(&host), ["in lady"]);
     }
 
@@ -3330,13 +3155,10 @@ mod tests {
             )
             .exec()
             .unwrap();
-        let world = RefCell::new(TestWorld {
-            context: vec![13],
-            ..TestWorld::default()
-        });
+        let world = TestWorld::told([Message::Context(13)]);
         events.update_shared(0.5, &world);
         assert!(log(&host).is_empty());
-        world.borrow_mut().context.push(12);
+        world.borrow_mut().queues.post(Message::Context(12));
         events.update_shared(0.5, &world);
         events.update_shared(0.5, &world);
         assert_eq!(log(&host), ["office true userdata 12"]);
@@ -3354,16 +3176,16 @@ mod tests {
             )
             .exec()
             .unwrap();
-        // In her boat: neither holds.
-        let mut world = TestWorld::default();
-        world.seats.insert(1, 9);
-        events.update(0.5, &world);
+        // Getting into her boat: neither.
+        let controls = Message::Controls;
+        let world = TestWorld::told([controls("human", false), controls("vehicle", true)]);
+        events.update_shared(0.5, &world);
         assert!(log(&host).is_empty());
         // Out of it: both fire, once.
-        world.seats.clear();
-        events.update(0.5, &world);
-        events.update(0.5, &world);
-        // Both on channel 5: the newest first.
+        world.borrow_mut().queues.post(controls("vehicle", false));
+        tell(&events, &world, controls("human", true));
+        events.update_shared(0.5, &world);
+        // Both on channel 5, in one batch: the newest event first.
         assert_eq!(log(&host), ["out", "on foot teleport"]);
         assert!(events.take_unhandled().is_empty());
     }
@@ -3394,14 +3216,17 @@ mod tests {
         let mut world = TestWorld::default();
         world.positions.insert(1, [0.0, 0.0, 0.0]);
         world.positions.insert(2, [20.0, 0.0, 0.0]);
-        events.update(0.1, &world);
+        let world = RefCell::new(world);
+        events.update_shared(0.1, &world);
         assert!(log(&host).is_empty());
-        world.dead.push(7);
-        world.positions.insert(2, [5.0, 0.0, 0.0]);
-        world.positions.insert(3, [0.0, 0.0, 0.0]);
-        world.seats.insert(1, 99);
+        let mut w = world.borrow_mut();
+        w.queues.post(Message::Died(7, None));
+        w.positions.insert(2, [5.0, 0.0, 0.0]);
+        w.positions.insert(3, [0.0, 0.0, 0.0]);
+        w.queues.post(seat(1, 99, true));
+        drop(w);
         host.lua().load("Event.Post('Go', 'y')").exec().unwrap();
-        events.update(0.1, &world);
+        events.update_shared(0.1, &world);
         let mut got = log(&host);
         got.sort();
         assert_eq!(
@@ -3409,6 +3234,95 @@ mod tests {
             ["awake 3", "dead 7,7", "near 1", "posted x,y", "seat 1,99"]
         );
         assert!(events.is_empty());
+    }
+
+    // From the 360 code: each event hears its channel's messages as they
+    // were posted, so a change undone before the update is heard, both
+    // ways round, and what already holds when an event is made is not.
+    #[test]
+    fn a_change_undone_before_the_update_is_heard_both_ways() {
+        let (host, events) = setup();
+        host.lua()
+            .load(
+                "local function on(kind, say, ...) \
+                   Event.CreatePersistent(kind, {...}, function() table.insert(log, say) end, {}) end \
+                 on(Event.ObjectInSeat, 'in', 4, 99, 'Any', 'enter') \
+                 on(Event.ObjectInSeat, 'out', 4, 99, 'Any', 'exit') \
+                 on(Event.GameStateChange, 'pause', 'pause', 'Enter') \
+                 on(Event.GameStateChange, 'unpause', 'Pause', 'Exit') \
+                 on(Event.ObjectWinched, 'hooked', 8, 3, 'attach') \
+                 on(Event.ObjectWinched, 'let go', 8, 3, 'detach')",
+            )
+            .exec()
+            .unwrap();
+        let winch = |attached| Message::Winch {
+            carrier: 3,
+            cargo: 8,
+            attached,
+        };
+        let world = TestWorld::told([
+            seat(4, 99, true),
+            seat(4, 99, false),
+            Message::GameState("Pause".into(), true),
+            Message::GameState("Pause".into(), false),
+            winch(true),
+            winch(false),
+        ]);
+        events.update_shared(0.1, &world);
+        events.update_shared(0.1, &world);
+        assert_eq!(
+            log(&host),
+            // The newest event hears its batch first.
+            ["out", "in", "unpause", "pause", "let go", "hooked"]
+        );
+    }
+
+    // From the 360 code (0x82350EE8): the figure is compared as each
+    // damage message for the object comes, not as the event is made.
+    #[test]
+    fn a_health_event_waits_for_the_object_to_be_hurt() {
+        let (host, events) = setup();
+        host.lua()
+            .load(
+                "Event.Create(Event.ObjectHealthLessThan, { 6, 50 }, \
+                 function() table.insert(log, 'low') end, {})",
+            )
+            .exec()
+            .unwrap();
+        // The world can't say how well 6 is: that counts as below.
+        let world = TestWorld::told([Message::Hurt(5)]);
+        events.update_shared(0.1, &world);
+        assert!(log(&host).is_empty());
+        tell(&events, &world, Message::Hurt(6));
+        assert_eq!(log(&host), ["low"]);
+    }
+
+    #[test]
+    fn a_removal_a_gate_and_an_action_are_told_to_their_own_object() {
+        let (host, events) = setup();
+        host.lua()
+            .load(
+                "local function say(s) return function() table.insert(log, s) end end \
+                 Event.Create(Event.ObjectDelete, { 6 }, say('gone'), {}) \
+                 Event.Create(Event.HumanActionComplete, { 6 }, say('done'), {}) \
+                 Event.Create(Event.ObjectPhysicsEvent, { 6, 'GateFullyClosed' }, say('shut'), {}) \
+                 Event.Create(Event.ObjectPhysicsEvent, { 6, 'VehicleSinking' }, say('sunk'), {})",
+            )
+            .exec()
+            .unwrap();
+        let of = |g| {
+            [
+                Message::Removed(g),
+                Message::ActionDone(g),
+                Message::Physics(g, "gatefullyclosed"),
+            ]
+        };
+        let world = TestWorld::told(of(5));
+        events.update_shared(0.1, &world);
+        assert!(log(&host).is_empty());
+        (of(6).into_iter()).for_each(|m| world.borrow_mut().queues.post(m));
+        events.update_shared(0.1, &world);
+        assert_eq!(log(&host), ["gone", "done", "shut"]);
     }
 
     #[test]
@@ -3431,10 +3345,8 @@ mod tests {
             )
             .exec()
             .unwrap();
-        let mut world = TestWorld::default();
-        world.dead.extend([7, 8]);
-        world.killers.insert(7, 1);
-        events.update(0.1, &world);
+        let world = TestWorld::told([Message::Died(7, Some(1)), Message::Died(8, None)]);
+        events.update_shared(0.1, &world);
         let mut got = log(&host);
         got.sort();
         assert_eq!(got, ["dead 1 8 nil nil", "dead 3 7 nil 1"]);
@@ -3454,11 +3366,9 @@ mod tests {
             )
             .exec()
             .unwrap();
-        let world = TestWorld {
-            dead: vec![4],
-            ..TestWorld::default()
-        };
-        events.update(0.1, &world);
+        let world = TestWorld::told([]);
+        world.borrow_mut().dead.push(4);
+        tell(&events, &world, Message::Died(4, None));
         assert_eq!(log(&host), ["first 4"]);
         host.lua()
             .load(
@@ -3467,8 +3377,8 @@ mod tests {
             )
             .exec()
             .unwrap();
-        events.update(0.1, &world);
-        events.update(0.1, &world);
+        events.update_shared(0.1, &world);
+        events.update_shared(0.1, &world);
         assert_eq!(log(&host), ["first 4"]);
     }
 
@@ -3490,50 +3400,15 @@ mod tests {
             )
             .exec()
             .unwrap();
-        // 4 lay dead before: only the lone object's event fires for it.
-        let mut world = TestWorld {
-            dead: vec![4],
-            ..TestWorld::default()
-        };
-        events.update(0.1, &world);
-        assert_eq!(log(&host), ["one 4"]);
-        world.dead.push(5);
-        events.update(0.1, &world);
+        // 4 lay dead before: no event fires for it.
+        let world = TestWorld::told([]);
+        world.borrow_mut().dead.push(4);
+        events.update_shared(0.1, &world);
+        assert!(log(&host).is_empty());
+        tell(&events, &world, Message::Died(5, None));
         let mut got = log(&host);
         got.sort();
-        assert_eq!(got, ["dead 5", "filter 5", "one 4"]);
-    }
-
-    /// From the 360 code (`ObjectDeath` on bus channel 2, tested only on a
-    /// death message): once checked, it is not checked again until the
-    /// world's death epoch moves.
-    #[test]
-    fn a_death_is_looked_for_only_once_something_died() {
-        let (host, events) = setup();
-        host.lua()
-            .load(
-                r#"
-                Event.CreatePersistent(Event.ObjectDeath, { "tank" },
-                    function(g) table.insert(log, "dead " .. tostring(gid(g))) end)
-                "#,
-            )
-            .exec()
-            .unwrap();
-        let mut world = TestWorld {
-            epoch: Some(1),
-            ..TestWorld::default()
-        };
-        events.update(0.1, &world);
-        assert!(log(&host).is_empty());
-        // The world says nothing died: not looked at, so not seen.
-        world.dead.push(5);
-        events.update(0.1, &world);
-        assert!(log(&host).is_empty());
-        // The epoch moves: the death is found, once.
-        world.epoch = Some(2);
-        events.update(0.1, &world);
-        events.update(0.1, &world);
-        assert_eq!(log(&host), ["dead 5"]);
+        assert_eq!(got, ["dead 5", "filter 5"]);
     }
 
     // A filter holding a player wildcard (`ObjectFilter.UsePlayers`, or a
@@ -3558,13 +3433,10 @@ mod tests {
             )
             .exec()
             .unwrap();
-        let mut world = TestWorld::default();
-        events.update(0.1, &world);
-        world.dead.push(5);
-        events.update(0.1, &world);
+        let world = TestWorld::told([Message::Died(5, None)]);
+        events.update_shared(0.1, &world);
         assert!(log(&host).is_empty(), "{:?}", log(&host));
-        world.dead.push(1);
-        events.update(0.1, &world);
+        tell(&events, &world, Message::Died(1, None));
         let mut got = log(&host);
         got.sort();
         assert_eq!(got, ["all 1", "any 1"]);
@@ -3981,12 +3853,9 @@ mod tests {
             )
             .exec()
             .unwrap();
-        let world = TestWorld {
-            dead: vec![9],
-            ..TestWorld::default()
-        };
+        let world = TestWorld::told([Message::Died(9, None)]);
         events.post("Go");
-        events.update(0.1, &world);
+        events.update_shared(0.1, &world);
         // Channel 2, then the posts (16), then the polled (7).
         assert_eq!(
             log(&host),
