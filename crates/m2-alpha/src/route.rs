@@ -256,43 +256,6 @@ impl Route {
         off + flat(self.points[leg]).lerp(next, t).distance(next) + rest + beyond
     }
 
-    /// The turns of the way within `within` metres of `pos` along it: how
-    /// far on each is, metres, and how sharp, radians, between the way
-    /// `span` metres before it and `span` after (two half turns close
-    /// together are one).
-    pub fn turns(&self, pos: Vec3, within: f32, span: f32) -> Vec<(f32, f32)> {
-        let n = self.points.len();
-        if n < 3 {
-            return Vec::new();
-        }
-        // How far along the way each point is.
-        let mut along = vec![0.0f32];
-        for w in self.points.windows(2) {
-            along.push(along[along.len() - 1] + flat(w[0]).distance(flat(w[1])));
-        }
-        let place = |s: f32| {
-            let k = (1..n - 1).find(|&k| along[k] >= s).unwrap_or(n - 1);
-            let t = ((s - along[k - 1]) / (along[k] - along[k - 1]).max(1e-6)).clamp(0.0, 1.0);
-            flat(self.points[k - 1]).lerp(flat(self.points[k]), t)
-        };
-        let leg = self.leg.min(n - 2);
-        let here = along[leg] + self.near(leg, pos).1 * (along[leg + 1] - along[leg]);
-        (leg + 1..n - 1)
-            .map(|k| (k, along[k] - here))
-            .filter(|&(_, d)| (0.0..=within).contains(&d))
-            .map(|(k, d)| {
-                let at = flat(self.points[k]);
-                let (a, b) = (at - place(along[k] - span), place(along[k] + span) - at);
-                let turn = if a.length() < 0.1 || b.length() < 0.1 {
-                    0.0
-                } else {
-                    a.angle_to(b).abs()
-                };
-                (d, turn)
-            })
-            .collect()
-    }
-
     /// How far `pos` is from leg `leg`, metres, and how far along it its
     /// nearest point is (0 at its start, 1 at its end).
     fn near(&self, leg: usize, pos: Vec3) -> (f32, f32) {
@@ -734,34 +697,6 @@ mod tests {
         p.add_static(StaticKey::Cell(1), &ground, Vec3::ZERO, Quat::IDENTITY);
         p.step(1.0 / 60.0);
         p
-    }
-
-    #[test]
-    fn a_ways_turns_are_found_ahead_of_her() {
-        let way = Route {
-            goal: Vec3::new(40.0, 0.0, 50.0),
-            points: vec![
-                Vec3::ZERO,
-                Vec3::new(0.0, 0.0, 46.0),
-                Vec3::new(4.0, 0.0, 50.0),
-                Vec3::new(40.0, 0.0, 50.0),
-            ],
-            reaches: true,
-            leg: 0,
-        };
-        // Two half turns 6 m apart: each more than 45 degrees with the
-        // other within its span.
-        let t = way.turns(Vec3::new(0.0, 0.0, 10.0), 60.0, 8.0);
-        assert_eq!(t.len(), 2);
-        assert!((t[0].0 - 36.0).abs() < 0.01);
-        assert!(t[0].1 > 50f32.to_radians());
-        // Too far off yet, and none on a straight way.
-        assert!(way.turns(Vec3::ZERO, 30.0, 8.0).is_empty());
-        let straight = Route {
-            points: vec![Vec3::ZERO, Vec3::Z * 20.0, Vec3::Z * 60.0],
-            ..way
-        };
-        assert!(straight.turns(Vec3::ZERO, 60.0, 8.0)[0].1 < 0.01);
     }
 
     fn car(steepest: f32) -> Mover {
