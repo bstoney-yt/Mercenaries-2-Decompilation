@@ -4,15 +4,21 @@
 //! Prints a line a run and `autoplay-check: PASS` or `FAIL`. Its numbers
 //! set the scenes up; nothing in play uses them.
 
-use m2_math::glam::{Quat, Vec3};
+use m2_math::glam::{Mat4, Quat, Vec3};
 
-use crate::autoplay::Autoplay;
+use crate::autoplay::{Autoplay, Delivery};
 use crate::game::Game;
 use crate::mission::Mark;
 use crate::player::Intent;
 
-/// The scenes there are.
-pub const SCENES: [&str; 1] = ["crossing"];
+/// The scenes there are, and whether she is at the wheel in each (else on
+/// foot).
+pub const SCENES: [(&str, bool); 3] = [("crossing", true), ("hop", false), ("standing-by", false)];
+
+/// Whether she is at the wheel in `scene`; `None` for no such scene.
+pub fn at_the_wheel(scene: &str) -> Option<bool> {
+    SCENES.iter().find(|s| s.0 == scene).map(|s| s.1)
+}
 
 /// How far ahead the mark she drives to is, metres.
 const AHEAD: f32 = 150.0;
@@ -46,6 +52,8 @@ pub fn run(
 ) -> anyhow::Result<bool> {
     let ok = match scene {
         "crossing" => crossing(game, tick, step)?,
+        "hop" => hop(game, tick, step)?,
+        "standing-by" => standing_by(game, tick, step)?,
         _ => Err(format!("no scene {scene}")),
     };
     match ok {
@@ -53,6 +61,165 @@ pub fn run(
         Err(ref why) => eprintln!("autoplay-check: FAIL {scene}: {why}"),
     }
     Ok(ok.is_ok())
+}
+
+/// The made-up mark's target.
+const TARGET: u32 = u32::MAX;
+
+/// A place to get to, as the scripts would mark it.
+fn mark(at: Vec3) -> Mark {
+    Mark {
+        target: TARGET,
+        kind: "deliverable".into(),
+        name: "autoplay-check".into(),
+        at,
+        alive: true,
+        mission: None,
+        secondary: false,
+    }
+}
+
+/// Vehicle `j`'s body, place and velocity.
+fn place(game: &Game, j: usize) -> Option<(m2_engine::physics::VehicleId, Mat4, Vec3)> {
+    let w = game.scene.world.as_ref()?;
+    let id = game.scene.vehicles.get(j)?.id?;
+    Some((
+        id,
+        w.physics.vehicle_transform(id)?,
+        w.physics.vehicle_velocity(id),
+    ))
+}
+
+/// The spot `far` metres from `from` with the most room on the way to it,
+/// of eight ways round.
+fn clear_way(game: &Game, from: Vec3, far: f32) -> Vec3 {
+    let room = |dir: Vec3| {
+        game.scene.world.as_ref().map_or(0.0, |w| {
+            w.physics
+                .cast_ray(from + Vec3::Y, dir, far + 2.0)
+                .map_or(far + 2.0, |(t, _)| t)
+        })
+    };
+    (0..8)
+        .map(|k| {
+            let a = k as f32 * std::f32::consts::FRAC_PI_4;
+            Vec3::new(a.sin(), 0.0, a.cos())
+        })
+        .max_by(|a, b| room(*a).total_cmp(&room(*b)))
+        .map_or(from, |dir| from + dir * far)
+}
+
+/// How far the hop out is, metres, and how near its start the hop back
+/// must put her.
+const HOP_OUT: f32 = 20.0;
+const HOP_BACK: f32 = 5.0;
+
+/// Off the road, stuck where a hop put her down (VzaCon001's rocks): the
+/// next hop, back to where that one started, is made.
+fn hop(
+    game: &mut Game,
+    tick: f32,
+    mut step: impl FnMut(&mut Game, Intent) -> anyhow::Result<()>,
+) -> anyhow::Result<Result<(), String>> {
+    let start = game.focus();
+    let mut auto = Autoplay::default();
+    let to = clear_way(game, start, HOP_OUT);
+    let mut settle = |game: &mut Game| -> anyhow::Result<Vec3> {
+        for _ in 0..(1.0 / tick).round() as u32 {
+            step(game, Intent::default())?;
+        }
+        Ok(game.focus())
+    };
+    auto.hop(game, to, 20.0);
+    let there = settle(game)?;
+    let out = (there - start).with_y(0.0).length();
+    auto.hop(game, start, 20.0);
+    let back = (settle(game)? - start).with_y(0.0).length();
+    eprintln!("autoplay-check: hopped {out:.1} m out, then back to {back:.1} m from the start");
+    Ok(if out < 2.0 * HOP_BACK {
+        Err(format!("the hop out only took her {out:.1} m"))
+    } else if back > HOP_BACK {
+        Err(format!("not hopped back: {back:.1} m from the start"))
+    } else {
+        Ok(())
+    })
+}
+
+/// How far from the vehicle the place is, metres, and how long she is
+/// watched, seconds: to walk there, then well past the 8 s she waits
+/// before a vehicle standing by is hers.
+const STANDS_OFF: f32 = 15.0;
+const STANDING_FOR: f32 = 45.0;
+
+/// A place to deliver to with a vehicle standing by: with nothing named to
+/// bring (OilCon002's listening posts) she doesn't go for it; with
+/// something named she does.
+fn standing_by(
+    game: &mut Game,
+    tick: f32,
+    mut step: impl FnMut(&mut Game, Intent) -> anyhow::Result<()>,
+) -> anyhow::Result<Result<(), String>> {
+    let here = game.focus();
+    let Some((i, at)) = (0..game.scene.vehicles.len())
+        .filter(|&i| {
+            let v = &game.scene.vehicles[i];
+            !v.wrecked && !v.spec.is_boat() && crate::game::can_get_into(&v.spec)
+        })
+        .filter_map(|i| Some((i, place(game, i)?.1.w_axis.truncate())))
+        .min_by(|a, b| a.1.distance(here).total_cmp(&b.1.distance(here)))
+    else {
+        return Ok(Err("no vehicle about".into()));
+    };
+    // The scripts' vehicles are those with an object.
+    let guid = *game.scene.vehicles[i].guid.get_or_insert(0x7eee_0002);
+    let label = game.scene.vehicles[i].spec.label.clone();
+    // On her side of it, where she has the way open.
+    let side = (here - at).with_y(0.0).normalize_or(Vec3::Z);
+    let marks = [mark(at + side * STANDS_OFF)];
+    let mut why = Vec::new();
+    for (what, targets, takes) in [
+        ("nothing named", Vec::new(), false),
+        ("something named", vec![(guid, at, None)], true),
+    ] {
+        let mut auto = Autoplay::default();
+        auto.deliveries = vec![Delivery {
+            dest: TARGET,
+            at: marks[0].at,
+            radius: Some(5.0),
+            xz: false,
+            quota: 1,
+            targets,
+            of_her: false,
+            enter: None,
+        }];
+        let mut took = None;
+        for k in 0..(STANDING_FOR / tick).round() as u32 {
+            let intent = auto.step(game, &marks, &[], &[], tick);
+            if auto.going_for().is_some() {
+                took = Some(k as f32 * tick);
+                break;
+            }
+            step(game, intent)?;
+        }
+        let off = (game.focus() - marks[0].at).with_y(0.0).length();
+        eprintln!(
+            "autoplay-check: {what} to bring, the {label} {STANDS_OFF} m from the place, she {off:.1} m: {}",
+            took.map_or("left standing".to_owned(), |t| format!(
+                "she goes for it after {t:.1} s"
+            ))
+        );
+        if took.is_some() != takes {
+            why.push(format!(
+                "with {what} to bring she {} the {label}",
+                if takes { "never went for" } else { "went for" }
+            ));
+        }
+    }
+    Ok(if why.is_empty() {
+        Ok(())
+    } else {
+        Err(why.join("; "))
+    })
 }
 
 /// She drives a frail vehicle to a mark ahead, and another is kept on
@@ -66,15 +233,6 @@ fn crossing(
     let Some(i) = game.scene.player.as_ref().and_then(|p| p.driving) else {
         return Ok(Err("she is not in a vehicle".into()));
     };
-    let place = |game: &Game, j: usize| {
-        let w = game.scene.world.as_ref()?;
-        let id = game.scene.vehicles.get(j)?.id?;
-        Some((
-            id,
-            w.physics.vehicle_transform(id)?,
-            w.physics.vehicle_velocity(id),
-        ))
-    };
     let Some((_, start, _)) = place(game, i) else {
         return Ok(Err("her vehicle has no body".into()));
     };
@@ -84,7 +242,7 @@ fn crossing(
         .filter(|&j| !game.scene.vehicles[j].wrecked && !game.scene.vehicles[j].spec.is_boat())
         .filter_map(|j| Some((j, place(game, j)?.1)))
         .min_by(|a, b| {
-            let d = |m: &m2_math::glam::Mat4| m.w_axis.truncate().distance(from);
+            let d = |m: &Mat4| m.w_axis.truncate().distance(from);
             d(&a.1).total_cmp(&d(&b.1))
         });
     let Some((j, home)) = other else {
@@ -95,21 +253,11 @@ fn crossing(
         "autoplay-check: she drives the {}, the {} crosses",
         game.scene.vehicles[i].spec.label, game.scene.vehicles[j].spec.label
     );
-    let mark = Mark {
-        target: u32::MAX,
-        kind: "deliverable".into(),
-        name: "autoplay-check".into(),
-        at: from
-            + start
-                .transform_vector3(Vec3::Z)
-                .with_y(0.0)
-                .normalize_or(Vec3::Z)
-                * AHEAD,
-        alive: true,
-        mission: None,
-        secondary: false,
-    };
-    let marks = [mark];
+    let ahead = start
+        .transform_vector3(Vec3::Z)
+        .with_y(0.0)
+        .normalize_or(Vec3::Z);
+    let marks = [mark(from + ahead * AHEAD)];
     let mut auto = Autoplay::default();
     let mut why = Vec::new();
     for (who, gives_way) in [("Civilian", true), ("VZ Soldier", false)] {
