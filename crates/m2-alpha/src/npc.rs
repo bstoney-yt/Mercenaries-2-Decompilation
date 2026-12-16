@@ -147,6 +147,12 @@ pub const WAY_REACH: f32 = 0.8;
 pub struct VehicleSubject {
     /// Its army ([`faction_of`], by its crew).
     pub faction: &'static str,
+    /// Whose own relations ([`People::set_own_relations`]) it is judged
+    /// by, by guid: its driver's, or its own with nobody driving. From the
+    /// 360 code: a mind's record of a vehicle keeps the rider in its
+    /// driver's seat (0x822F4178, by 0x8229C958) and looks up the relation
+    /// to them in the vehicle's place (0x822D5948); a gunner isn't asked.
+    pub judged_by: Option<u32>,
     /// Where it is.
     pub at: Vec3,
     /// Its `Stimulus` `Visibility`, metres.
@@ -7064,6 +7070,9 @@ pub struct People {
     relations: HashMap<(&'static str, &'static str), f32>,
     /// Those set for one person ([`People::set_own_relations`]).
     own_relations: HashMap<(Regards, Regards), f32>,
+    /// Who drives each vehicle, both by guid, while any relation is set
+    /// for one person ([`People::set_own_relations`]).
+    pub vehicle_drivers: HashMap<u32, u32>,
     /// The armies' vehicles about, for those at war with them to see;
     /// their order may change, so a soldier's hold on one lasts a look.
     pub vehicle_subjects: Vec<VehicleSubject>,
@@ -8157,7 +8166,13 @@ impl People {
                 self.vehicle_subjects
                     .iter()
                     .enumerate()
-                    .filter(|(_, v)| self.at_war(side, v.faction))
+                    .filter(|(_, v)| {
+                        self.own_relation((None, side), (v.judged_by, v.faction))
+                            .map_or_else(
+                                || self.at_war(side, v.faction),
+                                m2_engine::ai_target::attacks,
+                            )
+                    })
                     .map(|(i, v)| (VEHICLES + i as u32, v.at, v.visibility)),
             )
             .collect();
@@ -8826,7 +8841,7 @@ impl People {
                     v.visibility,
                     arms,
                     lane_of(v.speed),
-                    None,
+                    v.judged_by,
                 )
             }))
             .collect();
@@ -15221,6 +15236,48 @@ pub(crate) mod tests {
         assert!(people.enemies(0, 1));
     }
 
+    // OilCon002's kidnappers: Oil is told to leave the van's driver be, so
+    // the van he drives is let alone too, and the next one isn't.
+    #[test]
+    fn a_vehicle_is_judged_by_its_driver() {
+        let physics = ground();
+        let mut people = People::default();
+        let post = Brain::Post { facing: 0.0 };
+        let mut n = Npc::new(0, &rig(), Vec3::Y, 0.0, post, Some(1));
+        n.faction = Some("Oil");
+        n.gun = Some(rifle());
+        n.landed = true;
+        n.soldier = false;
+        people.npcs.push(n);
+        people.set_relations([(("Oil", "Vza"), -80.0)].into_iter().collect());
+        let van = |driver: u32, z: f32| VehicleSubject {
+            faction: "Vza",
+            judged_by: Some(driver),
+            at: Vec3::new(0.0, 1.0, z),
+            visibility: 200.0,
+            armour: 2,
+            threat: m2_engine::ai_target::VEHICLE_THREAT,
+            priority: false,
+            vehicle: None,
+            hint: VEHICLE_HINT,
+            speed: 0.0,
+            row: None,
+        };
+        people.vehicle_subjects = vec![van(7, 30.0), van(8, 60.0)];
+        let settle = |p: &mut People| {
+            for _ in 0..40 {
+                p.war(&physics, None, 0.25);
+            }
+            p.npcs[0].slot.who
+        };
+        assert_eq!(settle(&mut people), Some(VEHICLES), "the nearest");
+        let spared = (Regards::Army("Oil"), Regards::One(7));
+        people.set_own_relations(HashMap::from([(spared, 0.0)]));
+        assert_eq!(settle(&mut people), Some(VEHICLES + 1));
+        let foes = people.foes_of("Oil", Vec3::ZERO);
+        assert_eq!(foes.iter().map(|f| f.0).collect::<Vec<_>>(), [VEHICLES + 1]);
+    }
+
     #[test]
     fn soldiers_see_an_armys_vehicle_from_as_far_as_its_visibility() {
         let physics = ground();
@@ -15235,6 +15292,7 @@ pub(crate) mod tests {
         people.set_relations([(("Vza", "All"), -80.0)].into_iter().collect());
         let truck = |z: f32, visibility: f32| VehicleSubject {
             faction: "All",
+            judged_by: None,
             at: Vec3::new(0.0, 1.0, z),
             visibility,
             armour: 2,
@@ -15281,6 +15339,7 @@ pub(crate) mod tests {
             people.set_relations([(("Vza", "All"), -80.0)].into_iter().collect());
             people.vehicle_subjects = vec![VehicleSubject {
                 faction: "All",
+                judged_by: None,
                 at: Vec3::new(0.0, 1.0, 120.0),
                 visibility: 300.0,
                 armour: 2,
@@ -15679,6 +15738,7 @@ pub(crate) mod tests {
         people.set_relations([(("Vza", "All"), -80.0)].into_iter().collect());
         people.vehicle_subjects = vec![VehicleSubject {
             faction: "All",
+            judged_by: None,
             at,
             visibility: 300.0,
             armour: 2,
@@ -15724,6 +15784,7 @@ pub(crate) mod tests {
         people.set_relations([(("Vza", "All"), -80.0)].into_iter().collect());
         people.vehicle_subjects = vec![VehicleSubject {
             faction: "All",
+            judged_by: None,
             at: Vec3::new(0.0, 1.0, 120.0),
             visibility: 300.0,
             armour: 2,

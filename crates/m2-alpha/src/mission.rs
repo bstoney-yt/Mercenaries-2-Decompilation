@@ -4020,7 +4020,13 @@ impl MissionLink {
             }
             if let Some(relations) = faction_relations(mission) {
                 game.scene.people.set_relations(relations);
-                let own = own_relations(&mission.world().borrow());
+                let w = mission.world().borrow();
+                let own = own_relations(&w);
+                game.scene.people.vehicle_drivers = if own.is_empty() {
+                    HashMap::new()
+                } else {
+                    w.drivers()
+                };
                 game.scene.people.set_own_relations(own);
             }
         }
