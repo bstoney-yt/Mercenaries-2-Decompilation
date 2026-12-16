@@ -3372,11 +3372,11 @@ impl Props {
     }
 
     /// Opens or shuts gate `entity` (`Object.OpenGate`, `CloseGate`): its
-    /// hinged leaves swing that way ([`m2_engine::gate`]). Swinging, it
+    /// leaves swing or slide that way ([`m2_engine::gate`]). Swinging, it
     /// stands in nobody's way; open, its collision is its leaves' open
     /// one; shut again, its own ([`update`](Self::update)). Whether it
     /// swings: `None` when it isn't shown, `Some(false)` when its model is
-    /// in and has no hinge (the 360's OpenGate then has no joint to drive
+    /// in and has no hinge or slide (the 360's OpenGate then has no joint to drive
     /// and does nothing), and when shutting one never opened. One whose
     /// model isn't in yet is taken to swing.
     pub fn open_gate(&mut self, physics: &mut Physics, entity: u32, open: bool) -> Option<bool> {
@@ -3445,12 +3445,18 @@ impl Props {
         // isn't in (invented).
         for (e, s) in self.swings.iter_mut() {
             let to = if s.open { 1.0 } else { 0.0 };
-            let open = self
+            let gate = self
                 .shown
                 .get(e)
-                .and_then(|p| self.models.get(&p.model)?.as_ref()?.gate.as_ref())
-                .map_or(std::f32::consts::FRAC_PI_2, |g| g.gate.widest());
-            s.at = m2_engine::gate::swing(s.at, to, open, dt);
+                .and_then(|p| self.models.get(&p.model)?.as_ref()?.gate.as_ref());
+            let was = s.at;
+            s.at = match gate {
+                Some(g) => g.gate.moved(s.at, to, dt),
+                None => m2_engine::gate::swing(s.at, to, std::f32::consts::FRAC_PI_2, dt),
+            };
+            if gate.is_some() && was < 1.0 && s.at >= 1.0 {
+                eprintln!("gate: {e:#x} stands open");
+            }
         }
         let shut: Vec<u32> = (self.swings.iter())
             .filter(|(_, s)| !s.open && s.at <= 0.0)
@@ -4325,7 +4331,7 @@ impl Loaders {
                                         cpu.collision = None;
                                         members = parsed.tiny_members();
                                     }
-                                    // Its hinged leaves, from its
+                                    // Its leaves, from its
                                     // `PHY2` constraints.
                                     let ucfx = m2_assets::Ucfx::parse(&data.base).ok();
                                     let phy2 = ucfx.as_ref().and_then(|u| u.top_level(*b"PHY2"));

@@ -4383,7 +4383,11 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
         values([guid_value(g)])
     })?;
     // A copy of a template (a name or guid) in front of a character, as
-    // supply drops make their cargo: template, distance, then flags.
+    // supply drops make their cargo: template, distance, height, then
+    // flags. From the 360 code (0x82336e58): distance 10 and height 1 when
+    // left out (0x820baeec, 0x820baee8), the height over the ground there.
+    // INVENTED: the ground is taken at her height, and the flags, the
+    // player and the lift clear of what stands there aren't used.
     add(&pg, "SpawnFromCamera", |w, _, a| {
         let what = match a.first() {
             Some(Value::String(s)) => s.to_string_lossy(),
@@ -4392,7 +4396,11 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
                 None => return values([Value::Nil]),
             },
         };
-        let Some(at) = w.ahead_of_camera(num(a.get(1)).unwrap_or(10.0), 0.0, 0.0) else {
+        let Some(at) = w.ahead_of_camera(
+            num(a.get(1)).unwrap_or(10.0),
+            num(a.get(2)).unwrap_or(1.0),
+            0.0,
+        ) else {
             return values([Value::Nil]);
         };
         let yaw = w.camera_yaw().unwrap_or(0.0);
@@ -4404,9 +4412,10 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
     // (0x823374c0): distance 10 and height 1 when left out (0x820baeec,
     // 0x820baee8); the camera is the player's (the local one when left
     // out); the angle is degrees (x 0.01745, 0x820f8c74); the ground is
-    // found by a ray (0x821d15a0) and, for a radius over 0, the point is
-    // moved to somewhere near within it (0x82336528). INVENTED: the ground
-    // is taken at her height, and the radius isn't used.
+    // the terrain (0x82194e20) or the sea over it (0x821d15a0) and, for a
+    // radius over 0, the point is lifted clear of what stands within it
+    // (0x82336528). INVENTED: the ground is taken at her height, and the
+    // radius isn't used.
     add(&pg, "FindPointFromCamera", |w, _, a| {
         let at = w.ahead_of_camera(
             num(a.first()).unwrap_or(10.0),
@@ -10405,7 +10414,7 @@ mod tests {
         assert!(matches!(
             &commands[..],
             [Command::Spawn { what, position, .. }]
-                if what == "Supply Drop (GL)" && *position == [10.0, 0.0, 9.0]
+                if what == "Supply Drop (GL)" && *position == [10.0, 1.0, 9.0]
         ));
     }
 
