@@ -1955,9 +1955,9 @@ pub struct ScriptWorld {
     pub buttons: Vec<(f64, String)>,
     /// The context actions on offer, by object ([`ContextAction`]).
     pub context_actions: std::collections::BTreeMap<u32, ContextAction>,
-    /// The player's latest takings of a context action, by object, with
-    /// their game time ([`crate::events::World::context_presses`]).
-    pub context_presses: Vec<(f64, u32)>,
+    /// The player's takings of a context action since the events'
+    /// last update, by object ([`crate::events::World::context_presses`]).
+    pub context_presses: Vec<u32>,
     /// Characters' human states (`Stance.Action`; `Upright.Idle` when
     /// none is set), their changes for `HumanStateTransition` events, and
     /// who carries whom (`Human.IsCarrying`) ([`crate::mission::Mission::set_human_state`]).
@@ -1983,9 +1983,9 @@ pub struct ScriptWorld {
     pub carrying: HashMap<u32, u32>,
     /// Events met in the clips the scripts play by name
     /// (`Human.PlayRawAnimation`: the briefings' `CinematicStart` and
-    /// `CinematicEnd`), by who plays them, with their game time
+    /// `CinematicEnd`), by who plays them
     /// ([`crate::events::World::animation_events`]).
-    pub animation_events: Vec<(f64, u32, String)>,
+    pub animation_events: Vec<(u32, String)>,
     /// The joined callback is running for the local player and has not
     /// made her character yet ([`crate::mission::Mission::set_script_join`]):
     /// its `Pg.Spawn` answers the character the game already made.
@@ -2990,7 +2990,7 @@ impl World for ScriptWorld {
         &self.buttons
     }
 
-    fn context_presses(&self) -> &[(f64, u32)] {
+    fn context_presses(&self) -> &[u32] {
         &self.context_presses
     }
 
@@ -3002,8 +3002,15 @@ impl World for ScriptWorld {
         &self.weapon_events
     }
 
-    fn animation_events(&self) -> &[(f64, u32, String)] {
+    fn animation_events(&self) -> &[(u32, String)] {
         &self.animation_events
+    }
+
+    fn messages_told(&mut self) {
+        self.context_presses.clear();
+        self.state_changes.clear();
+        self.weapon_events.clear();
+        self.animation_events.clear();
     }
 
     fn hijack_held_since(&self, button: u32) -> Option<f64> {
