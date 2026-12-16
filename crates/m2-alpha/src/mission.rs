@@ -10951,9 +10951,9 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
             }
             return false;
         }
-        // A gate or door opened (PmcCon001's villa gates): its hinged
-        // leaves swing open, as the 360's joints do ([`m2_engine::gate`]).
-        // One whose model has no hinge (the villa's front arch,
+        // A gate or door opened (PmcCon001's villa gates): its leaves
+        // swing or slide open, as the 360's joints do
+        // ([`m2_engine::gate`]). One whose model has neither (the villa's front arch,
         // `_pmcoutpost_gate_open`) has no joint for the 360's OpenGate
         // (0x82332DD8) to drive: it stands as it is.
         // A material animation the scripts play on an object (a burnt
@@ -10998,8 +10998,8 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
                 return false;
             };
             let said = match scene.props.open_gate(&mut world.physics, *guid, true) {
-                Some(true) => "its leaves swing open",
-                Some(false) => "no hinge in its model: it stands as it is",
+                Some(true) => "its leaves open",
+                Some(false) => "no joint in its model: it stands as it is",
                 None => "no model of it up to open",
             };
             eprintln!("mission: Object.OpenGate {name} ({guid:#x}): {said}");
@@ -11089,7 +11089,7 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
             if let Some(world) = &mut scene.world
                 && scene.props.open_gate(&mut world.physics, *guid, false) == Some(true)
             {
-                eprintln!("mission: Object.CloseGate {guid:#x}: its leaves swing shut");
+                eprintln!("mission: Object.CloseGate {guid:#x}: its leaves shut");
             }
             return false;
         }
