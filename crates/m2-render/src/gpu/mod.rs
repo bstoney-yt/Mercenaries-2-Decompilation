@@ -20,6 +20,7 @@ pub mod pick;
 mod post;
 mod shader;
 mod shadow;
+mod submit;
 pub mod timer;
 
 use std::collections::HashMap;
@@ -342,7 +343,8 @@ impl Pool {
         self.pages[i].2.give(range.offset, range.len);
         if self.pages[i].2.is_empty() && self.pages.len() > 1 {
             let (_, buffer, _) = self.pages.remove(i);
-            buffer.destroy();
+            // A frame on its way may use it still: dropped, not destroyed.
+            drop(buffer);
         }
     }
 
@@ -864,6 +866,9 @@ pub struct AdapterSummary {
 /// [`RenderBackend`] on wgpu.
 #[derive(Debug)]
 pub struct WgpuBackend {
+    /// Sends each frame's commands off, and holds the writes made
+    /// meanwhile. First, so that it is dropped before the surface.
+    submitter: submit::Submitter,
     /// A copy of the next window frame is asked for
     /// ([`request_capture`](Self::request_capture)), and the last one taken.
     capture_wanted: bool,
@@ -1537,6 +1542,7 @@ impl WgpuBackend {
             maps_layout,
             adapter,
             device,
+            submitter: submit::Submitter::new(queue.clone()),
             queue,
             target,
             width,
@@ -1921,9 +1927,9 @@ impl WgpuBackend {
                 bytes[at..at + std::mem::size_of::<MaterialUniforms>()]
                     .copy_from_slice(bytemuck::bytes_of(&sampled(*r, earlier)));
             }
-            self.queue.write_buffer(&m.buffer, 0, &bytes);
+            self.submitter.write_buffer(&m.buffer, 0, &bytes);
         } else {
-            self.queue.write_buffer(
+            self.submitter.write_buffer(
                 &m.buffer,
                 slot as u64 * m.stride,
                 bytemuck::bytes_of(&sampled(record, earlier)),
@@ -2003,6 +2009,7 @@ impl WgpuBackend {
         if width == 0 || height == 0 || (width, height) == (self.width, self.height) {
             return;
         }
+        self.land();
         self.width = width;
         self.height = height;
         self.size_world();
@@ -2022,6 +2029,7 @@ impl WgpuBackend {
     /// to the background: every texture, buffer and pipeline stays, and
     /// frames are skipped until [`resume`](Self::resume).
     pub fn suspend(&mut self) {
+        self.land();
         if let Target::Window { surface, .. } = &mut self.target {
             *surface = None;
         }
@@ -2042,6 +2050,7 @@ impl WgpuBackend {
         else {
             return Ok(());
         };
+        self.submitter.wait();
         let made = instance.create_surface(window).map_err(device_error)?;
         config.width = width.max(1);
         config.height = height.max(1);
@@ -2100,7 +2109,7 @@ impl WgpuBackend {
             bytes[at..at + std::mem::size_of::<MaterialUniforms>()]
                 .copy_from_slice(bytemuck::bytes_of(&sampled(*r, on)));
         }
-        self.queue.write_buffer(&m.buffer, 0, &bytes);
+        self.submitter.write_buffer(&m.buffer, 0, &bytes);
     }
 
     /// Whether textures are sampled the earlier way.
@@ -2139,6 +2148,7 @@ impl WgpuBackend {
 
     /// Switches vertical sync (window targets only).
     pub fn set_vsync(&mut self, vsync: bool) {
+        self.land();
         if let Target::Window {
             surface, config, ..
         } = &mut self.target
@@ -2159,6 +2169,7 @@ impl WgpuBackend {
         let Target::Offscreen { texture, .. } = &self.target else {
             return Err(BackendError::Unsupported("reading back a window"));
         };
+        self.submitter.wait();
         read_texture(&self.device, &self.queue, texture, self.width, self.height)
     }
 
@@ -2880,7 +2891,7 @@ impl WgpuBackend {
         view: &View,
         draws: &[RecordedDraw],
         target: &wgpu::TextureView,
-    ) -> Result<wgpu::CommandBuffer, BackendError> {
+    ) -> Result<wgpu::CommandEncoder, BackendError> {
         let l = &view.lighting;
         self.prepass.decide(
             std::time::Instant::now(),
@@ -3156,11 +3167,10 @@ impl WgpuBackend {
         if let Some(t) = timer {
             t.end(&mut encoder);
         }
-        let commands = encoder.finish();
         if let Some(t) = timer {
             t.finished();
         }
-        Ok(commands)
+        Ok(encoder)
     }
 }
 
@@ -3327,7 +3337,7 @@ impl RenderBackend for WgpuBackend {
             lcm(stride, 4),
         );
         let buffer = pool.buffer(range.page).expect("just taken");
-        self.queue.write_buffer(buffer, range.offset, &data);
+        self.submitter.write_buffer(buffer, range.offset, &data);
         let layout = self.layouts.id(&desc.layout);
         Ok(VertexBufferHandle(self.vertex_buffers.insert(
             VertexBuffer {
@@ -3365,7 +3375,7 @@ impl RenderBackend for WgpuBackend {
             .or_insert_with(|| Pool::new(wgpu::BufferUsages::INDEX));
         let range = pool.take(&self.device, &mut self.next_page, contents.len() as u64, 4);
         let buffer = pool.buffer(range.page).expect("just taken");
-        self.queue.write_buffer(buffer, range.offset, &contents);
+        self.submitter.write_buffer(buffer, range.offset, &contents);
         Ok(IndexBufferHandle(self.index_buffers.insert(IndexBuffer {
             desc: *desc,
             range,
@@ -3400,7 +3410,8 @@ impl RenderBackend for WgpuBackend {
             .get(&stride)
             .and_then(|p| p.buffer(range.page));
         let page = page.ok_or(BackendError::Unsupported("vertex page gone"))?;
-        self.queue.write_buffer(page, range.offset + offset, data);
+        self.submitter
+            .write_buffer(page, range.offset + offset, data);
         Ok(())
     }
 
@@ -3428,7 +3439,8 @@ impl RenderBackend for WgpuBackend {
             .get(&format)
             .and_then(|p| p.buffer(range.page));
         let page = page.ok_or(BackendError::Unsupported("index page gone"))?;
-        self.queue.write_buffer(page, range.offset + start, &upload);
+        self.submitter
+            .write_buffer(page, range.offset + start, &upload);
         Ok(())
     }
 
@@ -3481,13 +3493,9 @@ impl RenderBackend for WgpuBackend {
         });
         for (level, data) in mips.iter().enumerate() {
             let (w, h) = desc.mip_size(level as u32);
-            self.queue.write_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: &texture,
-                    mip_level: level as u32,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
+            self.submitter.write_texture(
+                &texture,
+                level as u32,
                 data,
                 wgpu::TexelCopyBufferLayout {
                     offset: 0,
@@ -3861,7 +3869,10 @@ impl WgpuBackend {
     /// keeps them: a headless run's frame time is then the CPU's or the
     /// GPU's, whichever is slower, and its frames don't pile up.
     pub fn wait_for_frame_before_last(&self) -> Result<(), BackendError> {
-        if let Some(index) = self.submitted[0].clone() {
+        // With the last frame still on its way, `submitted` is a frame
+        // behind.
+        let before = usize::from(self.submitter.pending());
+        if let Some(index) = self.submitted[before].clone() {
             self.device
                 .poll(wgpu::PollType::Wait {
                     submission_index: Some(index),
@@ -3887,6 +3898,18 @@ impl WgpuBackend {
         self.finish_frame(Some(overlay))
     }
 
+    /// Waits for the frame on its way, notes its submission and makes the
+    /// writes held while it went.
+    fn land(&mut self) {
+        if let Some(index) = self.submitter.take() {
+            self.submitted = [self.submitted[1].take(), Some(index)];
+            if let Some(t) = &self.timer {
+                t.after_submit(&self.device);
+            }
+        }
+        self.submitter.release();
+    }
+
     fn finish_frame(
         &mut self,
         mut overlay: Option<&mut dyn FnMut(OverlayTarget<'_>)>,
@@ -3901,6 +3924,7 @@ impl WgpuBackend {
             .frame
             .take()
             .ok_or(BackendError::NotInFrame("end_frame"))?;
+        self.land();
         // Counted even if the frame is skipped below, so palettes set for it
         // are never accepted by the next.
         self.frames += 1;
@@ -3929,12 +3953,12 @@ impl WgpuBackend {
             );
         }
         if !uniforms.is_empty() {
-            self.queue.write_buffer(&self.draw_buffer, 0, &uniforms);
-            self.queue
+            self.submitter.write_buffer(&self.draw_buffer, 0, &uniforms);
+            self.submitter
                 .write_buffer(&self.slot_buffer, 0, bytemuck::cast_slice(&slots));
         }
         if !palette.is_empty() {
-            self.queue
+            self.submitter
                 .write_buffer(&self.palette_buffer, 0, bytemuck::cast_slice(&palette));
         }
         if self.texture_slots.changed {
@@ -3973,11 +3997,7 @@ impl WgpuBackend {
                 let commands = self.encode(&view, &draws, &target)?;
                 let gamma = overlay_view(texture, format);
                 let overlay = over(&gamma, &mut overlay);
-                let index = self.queue.submit(std::iter::once(commands).chain(overlay));
-                self.submitted = [self.submitted[1].take(), Some(index)];
-                if let Some(t) = &self.timer {
-                    t.after_submit(&self.device);
-                }
+                self.submitter.send(commands, overlay, None);
             }
             // In the background: nothing to draw to.
             Target::Window { surface: None, .. } => {}
@@ -4002,9 +4022,13 @@ impl WgpuBackend {
                 let commands = self.encode(&view, &draws, &target)?;
                 let gamma = overlay_view(&frame.texture, format);
                 let overlay = over(&gamma, &mut overlay);
-                self.queue.submit(std::iter::once(commands).chain(overlay));
                 if self.capture_wanted {
+                    // Read back before it is presented, so all of it here.
                     self.capture_wanted = false;
+                    let index = self
+                        .queue
+                        .submit(std::iter::once(commands.finish()).chain(overlay));
+                    self.submitted = [self.submitted[1].take(), Some(index)];
                     let (w, h) = (frame.texture.width(), frame.texture.height());
                     let mut px = read_texture(&self.device, &self.queue, &frame.texture, w, h)?;
                     if matches!(
@@ -4014,10 +4038,12 @@ impl WgpuBackend {
                         px.chunks_exact_mut(4).for_each(|p| p.swap(0, 2));
                     }
                     self.captured = Some((w, h, px));
-                }
-                self.queue.present(frame);
-                if let Some(t) = &self.timer {
-                    t.after_submit(&self.device);
+                    self.queue.present(frame);
+                    if let Some(t) = &self.timer {
+                        t.after_submit(&self.device);
+                    }
+                } else {
+                    self.submitter.send(commands, overlay, Some(frame));
                 }
             }
         }

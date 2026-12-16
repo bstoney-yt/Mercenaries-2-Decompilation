@@ -1253,3 +1253,36 @@ fn post_cost_at_1440p() {
         }
     }
 }
+
+/// A frame may still be on its way to the GPU (finished on a thread of its
+/// own) while the next is being made ready: a mesh freed then, and its
+/// place taken by another, must not change what that frame draws.
+#[test]
+fn a_mesh_replaced_after_end_frame_leaves_that_frame_as_drawn() {
+    let Some(mut b) = backend() else { return };
+    let (vb, ib) = quad(&mut b);
+    b.set_material(
+        MaterialId(1),
+        &MaterialDesc {
+            lit: false,
+            ..MaterialDesc::default()
+        },
+    )
+    .unwrap();
+    for _ in 0..20 {
+        b.begin_frame(&view()).unwrap();
+        b.draw(&draw(vb, ib, 1, Mat4::IDENTITY)).unwrap();
+        b.end_frame().unwrap();
+    }
+    let before = b.read_pixels().unwrap();
+    assert_ne!(pixel(&before, 32, 32), [0, 0, 255, 255], "the quad");
+    b.begin_frame(&view()).unwrap();
+    b.draw(&draw(vb, ib, 1, Mat4::IDENTITY)).unwrap();
+    b.end_frame().unwrap();
+    // Its corners all moved to one point: a write that must wait for the
+    // frame on its way.
+    b.write_vertex_buffer(vb, 0, &[0; 128]).unwrap();
+    assert_eq!(b.read_pixels().unwrap(), before);
+    b.destroy_vertex_buffer(vb).unwrap();
+    b.destroy_index_buffer(ib).unwrap();
+}
