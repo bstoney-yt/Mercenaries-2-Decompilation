@@ -115,13 +115,7 @@ pub fn key_hint(prompt: &Minigame, keys: &crate::input::Bindings) -> Option<Stri
 }
 
 /// What the face buttons' keys do on foot, taken while a hijack runs.
-const SHARED: [Action; 5] = [
-    Action::Use,
-    Action::MoveUp,
-    Action::Reload,
-    Action::Reset,
-    Action::Melee,
-];
+const SHARED: [Action; 4] = [Action::Use, Action::MoveUp, Action::Reload, Action::Melee];
 
 /// The pad, as the scripts number its buttons
 /// ([`m2_game::hijack::BUTTONS`]).

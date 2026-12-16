@@ -1626,6 +1626,10 @@ only a player's character.
 - (The load stick scale, `carry_scale`, in the same PR is from the 360 code: 0x822BCDC8 +0xC4.)
 - **Not ported, a careful drop's steadiness (2026-12-15):** the 360 brings its winch over the point, not the load, and lets go only while the load hangs steady: under 4 m/s against the helicopter and within 2 m of the winch across (0x822AFA18, 0x822BCDC8's flag 0x04; `heli_pilot.rs` `Slung`). The port brings the load over the point and lets go whatever its swing. Tried headless with the UH1 and a Listening Post (2.3 m tall, 5 m of cable) at OilCon002's post B: by the 360's rule the post touches the ground first, drags behind the winch and was never let go in 7 to 10 runs of 12; by the port's, 12 of 12 let go and rest 1.0 to 1.3 m off. Why the 360's doesn't stick (its load's contact with the ground or its chain's solver) is open.
 
+**The player's winch (2026-12-15)**:
+- A prop that breaks apart but whose intact body has mass (containers, barricades, PmcCon013's toolbox: 114 models, 5,188 placed in the state layers) stands fixed until it breaks, except near a helicopter's hook, where it becomes a sleeping body (`props.rs` `free_whole`). The 360 makes every such body a moving one from the start (0x8216A410), so cars and blasts still meet them as fixed here.
+- Invented (`physics/winch_cable.rs`): a rope from the winch to the load's attach point, as long as the links out, carries the load, and after each step next links are put back within their spacing (`space_links`). Stand-ins for Havok's chain solver (0x82637760), which Rapier lacks; neither has a strength to tune. The stretch test (0x82198308) is the 360's, unchanged.
+
 **From the deep reads (rounds 56 to 77)**, ranked in the port queue above:
 - Passers-by at fixed points, coming in at the far ring's outer edge
   (`npc.rs`, queue 35).

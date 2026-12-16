@@ -653,11 +653,20 @@ pub type ShapeMesh = (u16, Vec<Vec3>, Vec<[u32; 3]>, bool);
 /// The `PHY2` constraints that would hold pieces together (a door on its
 /// hinge) are not read: each piece goes its own way. Nothing of a broken
 /// prop stands in the way afterwards (its base included).
+///
+/// Some of those that break have mass in the body they show intact too
+/// (containers, barricades, PmcCon013's toolbox: 114 of the state
+/// layers' models), so whole they move as one ([`intact`](Self::intact)).
 #[derive(Clone)]
 pub struct Loose {
     pub pieces: Vec<LoosePiece>,
     /// Breaks into its pieces, the rest of it drawn wrecked.
     pub breaks: bool,
+    /// One that [`breaks`](Self::breaks), moving whole before it does:
+    /// `None` where the bodies it shows intact are fixed. From the 360
+    /// code: the body builder (0x8216A410) makes any body with mass a
+    /// moving one.
+    pub intact: Option<Arc<Loose>>,
     /// The moving bodies' mass, kg: what a vehicle has to shift.
     pub mass: f32,
     /// Each node's place in the model at rest.
@@ -761,7 +770,7 @@ pub struct LoosePiece {
     /// How it slides and slows.
     pub material: BodyMaterial,
     /// Model space to the node's space, at rest.
-    from_model: Mat4,
+    pub from_model: Mat4,
 }
 
 impl LoosePiece {
@@ -834,6 +843,21 @@ const LOOSE_HALF: f32 = 0.02;
 /// when blown up, stands when a vehicle runs into it.
 const LOOSE_SIZE: f32 = 14.0;
 
+/// The bodies that a model which breaks apart moves by while it is whole:
+/// those with mass on the nodes it shows intact (`off`: a node it doesn't);
+/// none where one of them is fixed, which holds it.
+fn whole_bodies(p: &Phy2, off: impl Fn(usize) -> bool) -> Vec<usize> {
+    let shown: Vec<usize> = (p.parts.iter())
+        .filter(|q| !off(q.node as usize))
+        .filter_map(|q| q.body)
+        .filter(|&b| b < p.bodies.len())
+        .collect();
+    match shown.iter().any(|&b| p.bodies[b].is_fixed()) {
+        true => Vec::new(),
+        false => shown,
+    }
+}
+
 impl Loose {
     /// How `model` comes loose by its `PHY2` `p`; `None` unless a body of
     /// it moves.
@@ -871,6 +895,36 @@ impl Loose {
             .filter(|&(_, n)| off(0, usize::from(n)))
             .collect();
         let breaks = !broken.is_empty();
+        // What it weighs whole: the moving bodies it shows intact.
+        let whole = match breaks {
+            true => whole_bodies(p, |n| off(0, n)),
+            false => moving.clone(),
+        };
+        // As one: what stands in the way intact, in model space.
+        let as_one = || {
+            let boxes: Vec<_> = (0..p.shapes.len())
+                .filter(|&k| standing(p, k, &hidden[0]))
+                .filter_map(|k| {
+                    let node = p
+                        .shape_node(k)
+                        .and_then(|n| u16::try_from(n).ok())
+                        .and_then(|n| model.node_to_model(n))
+                        .unwrap_or(Mat4::IDENTITY);
+                    shape_box(p, k, node)
+                })
+                .collect();
+            (!boxes.is_empty() && !whole.is_empty()).then(|| LoosePiece {
+                node: None,
+                shape: r::SharedShape::compound(boxes),
+                mass: loose_mass(whole.iter().map(|&b| loose_mass(p.bodies[b].mass)).sum()),
+                material: BodyMaterial::of(&p.bodies[whole[0]]),
+                from_model: Mat4::IDENTITY,
+            })
+        };
+        let intact = match breaks {
+            true => as_one().and_then(|q| Self::with_pieces(model, vec![q], false, rest.clone())),
+            false => None,
+        };
         let mut pieces = Vec::new();
         if breaks {
             for (b, node) in broken {
@@ -890,29 +944,11 @@ impl Loose {
                 });
             }
         } else {
-            // As one: what stands in the way intact, in model space.
-            let boxes: Vec<_> = (0..p.shapes.len())
-                .filter(|&k| standing(p, k, &hidden[0]))
-                .filter_map(|k| {
-                    let node = p
-                        .shape_node(k)
-                        .and_then(|n| u16::try_from(n).ok())
-                        .and_then(|n| model.node_to_model(n))
-                        .unwrap_or(Mat4::IDENTITY);
-                    shape_box(p, k, node)
-                })
-                .collect();
-            if !boxes.is_empty() {
-                pieces.push(LoosePiece {
-                    node: None,
-                    shape: r::SharedShape::compound(boxes),
-                    mass: loose_mass(moving.iter().map(|&b| loose_mass(p.bodies[b].mass)).sum()),
-                    material: BodyMaterial::of(&p.bodies[moving[0]]),
-                    from_model: Mat4::IDENTITY,
-                });
-            }
+            pieces.extend(as_one());
         }
-        Self::with_pieces(model, pieces, breaks, rest)
+        let mut out = Self::with_pieces(model, pieces, breaks, rest)?;
+        out.intact = intact.map(Arc::new);
+        Some(out)
     }
 
     /// `model` coming loose as one, its collision's box `bounds` (model
@@ -976,6 +1012,7 @@ impl Loose {
             mass: pieces.iter().map(|q| q.mass).sum(),
             pieces,
             breaks,
+            intact: None,
             rest,
             owner,
             flying,
@@ -5490,6 +5527,7 @@ impl Physics {
             &(),
         );
         self.weigh_fakes_again(lightened);
+        self.space_cables();
         self.part("physics: rapier step", mark);
         let mark = std::time::Instant::now();
         self.soften_in_leaves();
@@ -6480,9 +6518,11 @@ impl Physics {
 
     /// Body `h` is woken by the game (a push, a velocity set, a move or its
     /// driver), not by Rapier finding its contacts: it is no longer put
-    /// back to sleep with the goods just loaded (`cargo_sleep`).
+    /// back to sleep with the goods just loaded (`cargo_sleep`), nor, if it
+    /// was only just made, after its first step (`prop_sleep`).
     fn let_go(&mut self, h: r::RigidBodyHandle) {
         self.cargo_sleep.retain(|&e| e != h);
+        self.prop_sleep.retain(|&e| e != h);
     }
 
     /// [`let_go`](Self::let_go) for vehicle `id`'s chassis.
@@ -14899,7 +14939,7 @@ mod tests {
         }
     }
 
-    fn helicopter() -> VehicleSpec {
+    pub(super) fn helicopter() -> VehicleSpec {
         let hull = (Vec3::new(-6.0, 0.0, -7.0), Vec3::new(6.0, 3.5, 7.0));
         VehicleSpec {
             kind: crate::vehicle::HELICOPTER.into(),
@@ -18253,6 +18293,46 @@ mod tests {
         assert!(chunk_body(&p, parent, 3).is_none());
     }
 
+    /// PmcCon013's toolbox (90C0E777) shows two bodies with mass intact
+    /// and breaks into two more: whole, it moves by the first two. A
+    /// traffic light's intact body is fixed and holds it until it breaks.
+    #[test]
+    fn a_prop_that_breaks_moves_whole_unless_a_fixed_body_holds_it() {
+        use m2_assets::physics::{Body, Part};
+        let part = |node: u32, body: usize| Part {
+            position: [0.0; 3],
+            rotation: [0.0, 0.0, 0.0, 1.0],
+            node_hash: 0,
+            node,
+            body: Some(body),
+            shape: None,
+            unk_link: 0,
+            parent: None,
+            first_child: None,
+            next_sibling: None,
+        };
+        let body = |mass: f32| Body {
+            inertia: [1.0; 9],
+            centre_of_mass: [0.0; 3],
+            mass,
+            unk: [0.3; 4],
+            unk_words: [0; 8],
+        };
+        let mut p = Phy2 {
+            version: 0x39,
+            model: 0,
+            unk_0x14: [0; 3],
+            constraints: Vec::new(),
+            parts: vec![part(0, 3), part(5, 0), part(3, 2), part(4, 1)],
+            bodies: vec![body(350.0), body(44.0), body(206.0), body(100.0)],
+            shapes: Vec::new(),
+        };
+        let off = |n: usize| n == 3 || n == 4;
+        assert_eq!(whole_bodies(&p, off), [3, 0]);
+        p.bodies[3].mass = 0.0;
+        assert!(whole_bodies(&p, off).is_empty());
+    }
+
     #[test]
     fn a_loose_piece_carries_the_nodes_under_it() {
         // A base, an arm 2 m up on it, and a lamp 1 m along the arm.
@@ -18270,6 +18350,7 @@ mod tests {
                 from_model: rest[1].inverse(),
             }],
             breaks: true,
+            intact: None,
             mass: 10.0,
             rest: rest.clone(),
             owner: vec![None, Some(0), Some(0)],

@@ -2089,6 +2089,14 @@ impl Game {
                     };
                     if heli.is_some() {
                         physics.strafe(id, across);
+                        // Her winch's one button (0x824307C0), the
+                        // secondary weapon's switch: `[Tutorial.Winch]`,
+                        // "[sswitch] Deploy/Retract winch".
+                        if intent.trigger.next_explosive
+                            && let Some(state) = self.winches.press(physics, id)
+                        {
+                            eprintln!("winch: she presses it: {}", state.name());
+                        }
                     }
                     // The horn, as long as it is held; each press counts.
                     self.honking = intent.honk;
@@ -2483,7 +2491,9 @@ impl Game {
         // vehicle with its `ConnectPoint`s' nodes.
         split("vehicles: first steps, beds, stream");
         let cargo = if self.winches.magnet_ready() {
-            self.winch_cargo()
+            let mut near = self.winch_cargo();
+            near.extend(self.winch_props());
+            near
         } else {
             Vec::new()
         };
@@ -2492,7 +2502,14 @@ impl Game {
             self.winches
                 .retain(|id| physics.vehicle_transform(id).is_some());
             for (carrier, taken) in self.winches.step(physics, dt, &cargo) {
-                eprintln!("winch: {carrier:?}'s magnet took {taken:?}");
+                match taken {
+                    crate::winches::Load::Prop(g, _) => {
+                        eprintln!("winch: {carrier:?}'s magnet took the prop {g:#x}");
+                    }
+                    crate::winches::Load::Vehicle(id) => {
+                        eprintln!("winch: {carrier:?}'s magnet took {id:?}");
+                    }
+                }
             }
         }
         // What a winch let go of (here or by the scripts) lands hard once.
@@ -6015,7 +6032,8 @@ impl Game {
                     .physics
                     .add_vehicle_turned(&self.scene.vehicles[i].spec, at, turn);
                 self.scene.vehicles[i].id = Some(id);
-                let cargo = self.winch_cargo().into_iter().find(|c| c.id == id);
+                let load = crate::winches::Load::Vehicle(id);
+                let cargo = self.winch_cargo().into_iter().find(|c| c.id == load);
                 let Some(world) = self.scene.world.as_mut() else {
                     return;
                 };
@@ -6093,6 +6111,50 @@ impl Game {
         }
     }
 
+    /// The props near the hooks whose magnets look now, with their
+    /// `ConnectPoint`s' nodes: but for what a flight was sent to pick up,
+    /// which it hooks itself ([`pickups_hook_on`](Self::pickups_hook_on)).
+    fn winch_props(&mut self) -> Vec<crate::winches::Cargo> {
+        let (Some(source), Some(world)) = (self.scene.source.as_mut(), self.scene.world.as_mut())
+        else {
+            return Vec::new();
+        };
+        let sought = self.scene.flights.sought();
+        let searches = self.winches.searches(&world.physics);
+        for &(at, reach) in &searches {
+            (self.scene.props).free_whole(&mut world.physics, at, reach, &sought);
+        }
+        let db = &world.index.template_db;
+        let mut near: Vec<crate::props::LoadNear> = (searches.iter())
+            .flat_map(|&(at, reach)| self.scene.props.loads_near(&world.physics, at, reach))
+            .filter(|l| !sought.contains(&l.entity))
+            .collect();
+        near.sort_unstable_by_key(|l| l.entity);
+        near.dedup_by_key(|l| l.entity);
+        near.into_iter()
+            .map(|l| {
+                let name = db.names.get(&l.template).map_or("", String::as_str);
+                let points = db.connect_points_for(name, l.model);
+                let nodes = if points.is_empty() {
+                    &[][..]
+                } else {
+                    self.winches
+                        .nodes(l.model, || crate::hijack::nodes(source, l.model))
+                };
+                let at = |bone| {
+                    let (_, at) = nodes.iter().find(|(n, _)| *n == bone)?;
+                    Some(l.from_model.transform_point3(*at))
+                };
+                crate::winches::Cargo {
+                    id: crate::winches::Load::Prop(l.entity, l.body),
+                    points: points.iter().map(|&p| (p, at(p.bone))).collect(),
+                    carriable: true,
+                }
+            })
+            .collect()
+    }
+
+    /// The vehicles in play as a winch might take them.
     pub fn winch_cargo(&mut self) -> Vec<crate::winches::Cargo> {
         let (Some(source), Some(world)) = (self.scene.source.as_mut(), self.scene.world.as_ref())
         else {
@@ -6112,7 +6174,7 @@ impl Game {
                         .nodes(v.spec.model, || crate::hijack::nodes(source, v.spec.model))
                 };
                 Some(crate::winches::Cargo {
-                    id,
+                    id: crate::winches::Load::Vehicle(id),
                     points: points
                         .iter()
                         .map(|&p| {

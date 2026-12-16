@@ -43,9 +43,8 @@
 //! R3 puts the binoculars up on foot (the layout's zoom: [`Action::Binoculars`]).
 //! In a vehicle it is the layout's camera reset (the same action; the
 //! game turns it into the reset, [`crate::player::ChaseDrive::reset`]).
-//! None of the layouts rights an overturned vehicle
-//! (playtest 2026-11-14: R3 flipped the car over, the alpha's own
-//! [`Action::Reset`], which stays on the keys).
+//! None of the layouts rights an overturned vehicle, and nothing else of
+//! the 360's does.
 //! Invented where the alpha has a thing the layout doesn't: LT raises the
 //! weapon as well on foot ([`Action::Aim`], as crouch does on the keys);
 //! the d-pad's right sets off C4 on foot ([`Action::Detonate`]); L3 latches sprint
@@ -253,6 +252,7 @@ pub const HELICOPTER: &[(Button, Action)] = &[
     (Button::RightBumper, Action::SwitchWeapon),
     (Button::DpadUp, Action::Seat),
     (Button::DpadDown, Action::Seat),
+    (Button::DpadLeft, Action::Explosive),
     (Button::RightStick, Action::Binoculars),
     (Button::Start, Action::Quit),
     (Button::Back, Action::Pda),
@@ -1133,7 +1133,7 @@ mod tests {
         all.extend(reached(DRIVING));
         all.extend(reached(TANK));
         all.extend(reached(HELICOPTER));
-        // Righting a vehicle is the keys' only (no layout has it).
+        // Nothing rights a vehicle.
         assert!(!all.contains(&Action::Reset));
         let missing: Vec<_> = play.iter().filter(|a| !all.contains(a)).collect();
         assert!(missing.is_empty(), "{missing:?}");
