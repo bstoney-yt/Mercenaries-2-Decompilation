@@ -18,7 +18,7 @@
 //! Clean-room. The step height and slope limit are the viewer's values,
 //! chosen to feel right, not read from the game.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
 
@@ -32,6 +32,7 @@ use rapier3d::control::{
 };
 
 use crate::collision_layers::{self, Preset, layer_of, seen_by};
+use crate::durability::FAKE_TO_REAL;
 use crate::tuning::{
     BikeTuning, BoatFloat, BoatTuning, EngineTuning, FlightTuning, Gearbox, Handling, PitTuning,
     Springs, TankTuning, Tyres,
@@ -81,6 +82,35 @@ pub fn thrown_gravity(scale: f32) -> f32 {
     WORLD_GRAVITY + 9.8 * (scale - 1.0)
 }
 
+/// How near two bodies come before their contact points are made, m: the
+/// world's collision tolerance. A contact made this far out holds the
+/// bodies off before they meet (Rapier's own is 0.02 m, in which a body
+/// at 10 m/s, 0.17 m a step, is first found inside what it meets).
+///
+/// From the 360 code: the world's set-up (0x82164A58) fills its
+/// `hkpWorldCinfo` from the defaults (0x82630380), which store 0.1
+/// (0x8200A984) at +0x50 beside the other stock defaults (200 m/s
+/// expected top speed at +0x5C, 1/30 s at +0x64, 0.02 m deactivation
+/// distance at +0xA8), and changes only other fields before building the
+/// world (0x82624898) from it. Its solver is the 4-iteration hard set
+/// (0x82630228 with 6: tau 0.9, damping 1.1, one microstep), not matched
+/// here: Rapier's soft contacts have no such pair.
+///
+/// Inferred: that +0x50 is the collision tolerance (it holds Havok's
+/// stock 0.1 among the stock defaults, and nothing else of that value is
+/// stored), and that Rapier's prediction distance does what it does.
+pub const COLLISION_TOLERANCE: f32 = 0.1;
+
+/// Whether a contact pair's shapes meet: a point of it the solver uses at
+/// no gap. A point made within [`COLLISION_TOLERANCE`] but still apart
+/// holds the bodies off without their touching (a helicopter hovering
+/// 0.05 m over the crate on its cable is not on the ground).
+fn shapes_meet(pair: &r::ContactPair) -> bool {
+    pair.solver_manifolds()
+        .iter()
+        .any(|m| m.data.solver_contacts.iter().any(|c| c.dist <= 0.0))
+}
+
 /// The gravity the 360 car code pulls with where it works its own, m/s²
 /// (the constant at 0x82DE8C30, -10, that the gravity factor's pull at
 /// 0x8219EE4C and 14 other physics routines read).
@@ -128,11 +158,17 @@ fn insert_collider(
 /// than being held there (invented, the same VzaCon001 helicopter set
 /// down against a slope, an edge 0.7 m under it, could not climb at full
 /// lift).
+///
+/// And a vehicle's bumper shapes ([`VehicleSpec::bumpers`]) meet no
+/// terrain and no building ([`collision_layers::BUMPER_LAYER`]), only the
+/// fixed models that are props.
 struct HavokFriction<'a> {
     off_ragdoll: &'a HashMap<r::ColliderHandle, Arc<[(u32, u32)]>>,
     keys: &'a HashMap<r::ColliderHandle, StaticKey>,
     links: &'a [r::ColliderHandle],
     rotors: &'a [r::ColliderHandle],
+    bumpers: &'a HashSet<r::ColliderHandle>,
+    fixed_props: &'a HashSet<r::ColliderHandle>,
 }
 
 impl r::PhysicsHooks for HavokFriction<'_> {
@@ -145,6 +181,15 @@ impl r::PhysicsHooks for HavokFriction<'_> {
         ) else {
             return Some(r::SolverFlags::COMPUTE_RIGID_IMPULSES);
         };
+        let (h1, h2) = (context.collider1, context.collider2);
+        let over = |bumper, other| {
+            self.bumpers.contains(&bumper)
+                && self.keys.contains_key(&other)
+                && !self.fixed_props.contains(&other)
+        };
+        if over(h1, h2) || over(h2, h1) {
+            return None;
+        }
         (!same_system(a.user_data, b.user_data)).then_some(r::SolverFlags::COMPUTE_RIGID_IMPULSES)
     }
 
@@ -608,11 +653,20 @@ pub type ShapeMesh = (u16, Vec<Vec3>, Vec<[u32; 3]>, bool);
 /// The `PHY2` constraints that would hold pieces together (a door on its
 /// hinge) are not read: each piece goes its own way. Nothing of a broken
 /// prop stands in the way afterwards (its base included).
+///
+/// Some of those that break have mass in the body they show intact too
+/// (containers, barricades, PmcCon013's toolbox: 114 of the state
+/// layers' models), so whole they move as one ([`intact`](Self::intact)).
 #[derive(Clone)]
 pub struct Loose {
     pub pieces: Vec<LoosePiece>,
     /// Breaks into its pieces, the rest of it drawn wrecked.
     pub breaks: bool,
+    /// One that [`breaks`](Self::breaks), moving whole before it does:
+    /// `None` where the bodies it shows intact are fixed. From the 360
+    /// code: the body builder (0x8216A410) makes any body with mass a
+    /// moving one.
+    pub intact: Option<Arc<Loose>>,
     /// The moving bodies' mass, kg: what a vehicle has to shift.
     pub mass: f32,
     /// Each node's place in the model at rest.
@@ -716,7 +770,7 @@ pub struct LoosePiece {
     /// How it slides and slows.
     pub material: BodyMaterial,
     /// Model space to the node's space, at rest.
-    from_model: Mat4,
+    pub from_model: Mat4,
 }
 
 impl LoosePiece {
@@ -789,6 +843,21 @@ const LOOSE_HALF: f32 = 0.02;
 /// when blown up, stands when a vehicle runs into it.
 const LOOSE_SIZE: f32 = 14.0;
 
+/// The bodies that a model which breaks apart moves by while it is whole:
+/// those with mass on the nodes it shows intact (`off`: a node it doesn't);
+/// none where one of them is fixed, which holds it.
+fn whole_bodies(p: &Phy2, off: impl Fn(usize) -> bool) -> Vec<usize> {
+    let shown: Vec<usize> = (p.parts.iter())
+        .filter(|q| !off(q.node as usize))
+        .filter_map(|q| q.body)
+        .filter(|&b| b < p.bodies.len())
+        .collect();
+    match shown.iter().any(|&b| p.bodies[b].is_fixed()) {
+        true => Vec::new(),
+        false => shown,
+    }
+}
+
 impl Loose {
     /// How `model` comes loose by its `PHY2` `p`; `None` unless a body of
     /// it moves.
@@ -826,6 +895,36 @@ impl Loose {
             .filter(|&(_, n)| off(0, usize::from(n)))
             .collect();
         let breaks = !broken.is_empty();
+        // What it weighs whole: the moving bodies it shows intact.
+        let whole = match breaks {
+            true => whole_bodies(p, |n| off(0, n)),
+            false => moving.clone(),
+        };
+        // As one: what stands in the way intact, in model space.
+        let as_one = || {
+            let boxes: Vec<_> = (0..p.shapes.len())
+                .filter(|&k| standing(p, k, &hidden[0]))
+                .filter_map(|k| {
+                    let node = p
+                        .shape_node(k)
+                        .and_then(|n| u16::try_from(n).ok())
+                        .and_then(|n| model.node_to_model(n))
+                        .unwrap_or(Mat4::IDENTITY);
+                    shape_box(p, k, node)
+                })
+                .collect();
+            (!boxes.is_empty() && !whole.is_empty()).then(|| LoosePiece {
+                node: None,
+                shape: r::SharedShape::compound(boxes),
+                mass: loose_mass(whole.iter().map(|&b| loose_mass(p.bodies[b].mass)).sum()),
+                material: BodyMaterial::of(&p.bodies[whole[0]]),
+                from_model: Mat4::IDENTITY,
+            })
+        };
+        let intact = match breaks {
+            true => as_one().and_then(|q| Self::with_pieces(model, vec![q], false, rest.clone())),
+            false => None,
+        };
         let mut pieces = Vec::new();
         if breaks {
             for (b, node) in broken {
@@ -845,29 +944,11 @@ impl Loose {
                 });
             }
         } else {
-            // As one: what stands in the way intact, in model space.
-            let boxes: Vec<_> = (0..p.shapes.len())
-                .filter(|&k| standing(p, k, &hidden[0]))
-                .filter_map(|k| {
-                    let node = p
-                        .shape_node(k)
-                        .and_then(|n| u16::try_from(n).ok())
-                        .and_then(|n| model.node_to_model(n))
-                        .unwrap_or(Mat4::IDENTITY);
-                    shape_box(p, k, node)
-                })
-                .collect();
-            if !boxes.is_empty() {
-                pieces.push(LoosePiece {
-                    node: None,
-                    shape: r::SharedShape::compound(boxes),
-                    mass: loose_mass(moving.iter().map(|&b| loose_mass(p.bodies[b].mass)).sum()),
-                    material: BodyMaterial::of(&p.bodies[moving[0]]),
-                    from_model: Mat4::IDENTITY,
-                });
-            }
+            pieces.extend(as_one());
         }
-        Self::with_pieces(model, pieces, breaks, rest)
+        let mut out = Self::with_pieces(model, pieces, breaks, rest)?;
+        out.intact = intact.map(Arc::new);
+        Some(out)
     }
 
     /// `model` coming loose as one, its collision's box `bounds` (model
@@ -931,6 +1012,7 @@ impl Loose {
             mass: pieces.iter().map(|q| q.mass).sum(),
             pieces,
             breaks,
+            intact: None,
             rest,
             owner,
             flying,
@@ -1382,11 +1464,17 @@ impl SentOff {
 /// vehicles and people go through, nor a shape on a part the model
 /// doesn't show intact (its wreck's, the pieces it breaks into).
 fn standing(p: &Phy2, k: usize, hidden: &[bool]) -> bool {
+    p.shapes.get(k).is_some_and(|s| !s.is_foliage()) && shown(p, k, hidden)
+}
+
+/// [`standing`] for a vehicle's body, whose shape with the leaves' flag is
+/// its bumper ([`collision_layers::BUMPER_LAYER`]): only its part counts.
+fn shown(p: &Phy2, k: usize, hidden: &[bool]) -> bool {
     let Some(s) = p.shapes.get(k) else {
         return false;
     };
     let node = p.parts.get(s.part).map_or(0, |q| q.node as usize);
-    !s.is_foliage() && !hidden.get(node).copied().unwrap_or(false)
+    !hidden.get(node).copied().unwrap_or(false)
 }
 
 /// The shapes body `body` of `PHY2` `p` collides with as a vehicle's
@@ -1411,23 +1499,22 @@ pub(crate) fn body_shapes_showing(
     (shapes.into_iter().map(|(v, _)| v).collect(), hull)
 }
 
-/// [`body_shapes_showing`], each shape with whether a path search sees
-/// it: its layer as a vehicle's ([`collision_layers::VEHICLE`], by its
-/// flags, 0x8216C308) in [`PATH_MASK`](collision_layers::PATH_MASK). A
-/// car's flags 0x28 hull shape (layer 11) isn't.
+/// [`body_shapes_showing`], each shape with its layer as a vehicle's
+/// ([`collision_layers::VEHICLE`], by its flags, 0x8216C308): a car's
+/// flags 0x28 hull shape's is [`collision_layers::BUMPER_LAYER`].
 pub(crate) fn body_shapes_seen(
     model: &Model<'_>,
     p: &Phy2,
     body: usize,
     wrecked: bool,
-) -> (Vec<(Vec<Vec3>, bool)>, bool) {
+) -> (Vec<(Vec<Vec3>, u32)>, bool) {
     let hidden = model
         .states
         .as_ref()
         .map(|s| s.hidden(&model.nodes, wrecked))
         .unwrap_or_default();
     let mine: Vec<usize> = (0..p.shapes.len())
-        .filter(|&k| p.body_of(k) == Some(body) && standing(p, k, &hidden))
+        .filter(|&k| p.body_of(k) == Some(body) && shown(p, k, &hidden))
         .collect();
     let hull = mine.iter().any(|&k| p.shapes[k].is_vehicle_hull());
     let shapes = mine
@@ -1442,15 +1529,12 @@ pub(crate) fn body_shapes_seen(
                 .unwrap_or(Mat4::IDENTITY)
                 * p.shape_place(k).map_or(Mat4::IDENTITY, place);
             let (v, _) = s.geometry.triangles(s.radius);
-            let seen = seen_by(
-                collision_layers::PATH_MASK,
-                layer_of(&collision_layers::VEHICLE, s.flags(), s.kind()),
-            );
+            let layer = layer_of(&collision_layers::VEHICLE, s.flags(), s.kind());
             let points: Vec<Vec3> = v
                 .iter()
                 .map(|&x| to_model.transform_point3(Vec3::from(x)))
                 .collect();
-            (points, seen)
+            (points, layer)
         })
         .filter(|(v, _)| v.len() >= 4)
         .collect();
@@ -1469,7 +1553,7 @@ pub(crate) fn boat_walk(model: &Model<'_>, p: &Phy2, body: usize) -> crate::vehi
         .map(|s| s.hidden(&model.nodes, false))
         .unwrap_or_default();
     let mine: Vec<usize> = (0..p.shapes.len())
-        .filter(|&k| p.body_of(k) == Some(body) && standing(p, k, &hidden))
+        .filter(|&k| p.body_of(k) == Some(body) && shown(p, k, &hidden))
         .collect();
     let hull = mine.iter().any(|&k| p.shapes[k].is_vehicle_hull());
     let mut walk = crate::vehicle::Walk::default();
@@ -3212,9 +3296,15 @@ const RAGDOLL: r::Group = r::Group::GROUP_2;
 /// tumbling, not asleep.
 const DEBRIS: r::Group = r::Group::GROUP_3;
 
-/// The dominance group of a fake physics prop's bodies
-/// ([`Physics::set_debris_fake`]): under every other body's 0.
-const FAKE_DOMINANCE: i8 = -1;
+/// The friction of every body of a fake physics prop
+/// ([`Physics::set_debris_fake`]). From the 360 code: an object flagged
+/// fake (+0x132, set by 0x821831B0) with a `_PropPhysics` record has
+/// 0x8218EFC8 call 0x82186498, which sets, on each body in its list,
+/// the record's two mass ratios as properties 0x2008 and 0x2009 and its
+/// friction to 1.0 (0x820BAEE8, through the setter 0x82629DB0), over the
+/// `PHY2` record's own (0.3 on PirCon002's jugs: Xenia cargo3 read 1.0 on
+/// every one).
+pub const FAKE_PROP_FRICTION: f32 = 1.0;
 
 /// The collision group of vehicles' hulls and turrets.
 const VEHICLE: r::Group = r::Group::GROUP_4;
@@ -3243,6 +3333,18 @@ const GHOST: r::Group = r::Group::GROUP_8;
 /// leaves, the share kept (the soft contact's first value, 0x820D9EE4,
 /// stored by 0x8262F030 and read by 0x826479A8). From the 360 code.
 pub const SOFT_KEEP: f32 = 0.003;
+
+/// How close (m), besides what they move in the step, a real body's box is
+/// to a fake prop's when the prop takes its mass for their contact
+/// ([`Physics::set_debris_fake`]). Invented: about what Rapier looks ahead
+/// for a contact.
+const FAKE_NEAR: f32 = 0.05;
+
+/// A fake prop and a real body both slower than this (m/s) meet at their own
+/// masses ([`Physics::lighten_fakes`]): one standing on the other is held up
+/// the same whatever the prop weighs, and Rapier wakes a body whose mass
+/// changes, so the two would never sleep. Invented.
+const FAKE_STILL: f32 = 0.25;
 
 /// The factor a car's contact puts on the inverse mass of a loose body it
 /// touches (0x820C77A4, stored by 0x8219B1F8; 1.0 on the car's side). From
@@ -4686,6 +4788,8 @@ pub struct Physics {
     /// The mass changer's factor on a loose body a car touches
     /// ([`CAR_MASS_CHANGE`]; 1.0 turns it off, for tests).
     car_mass_change: f32,
+    /// The bodies of fake physics props ([`Physics::set_debris_fake`]).
+    fakes: HashSet<r::RigidBodyHandle>,
     /// The wheels' easing, one for the whole game ([`ease_axles`]): unset
     /// until the first wheeled vehicle drives.
     wheel_ease: Option<f32>,
@@ -4700,6 +4804,11 @@ pub struct Physics {
     /// Fixed models' triangles a ragdoll passes through
     /// ([`CollisionShape::off_ragdoll`]), by collider.
     off_ragdoll: HashMap<r::ColliderHandle, Arc<[(u32, u32)]>>,
+    /// The vehicles' bumper shapes ([`VehicleSpec::bumpers`]).
+    bumpers: HashSet<r::ColliderHandle>,
+    /// The fixed models built as props ([`Physics::add_static_as`]): what
+    /// of the fixed world a bumper meets.
+    fixed_props: HashSet<r::ColliderHandle>,
     /// Each static's shapes no vehicle meets ([Ghost]).
     ghosts: HashMap<StaticKey, r::ColliderHandle>,
     /// Each static's box as a path search sizes it up ([CollisionShape::entity_box]).
@@ -4819,18 +4928,23 @@ impl Physics {
             offset: CharacterLength::Absolute(CONTROLLER_OFFSET),
             ..KinematicCharacterController::default()
         };
+        let mut world = r::PhysicsWorld {
+            gravity: r::Vector::new(0.0, -WORLD_GRAVITY, 0.0),
+            ..r::PhysicsWorld::default()
+        };
+        world.integration_parameters.normalized_prediction_distance = COLLISION_TOLERANCE;
         Self {
-            world: r::PhysicsWorld {
-                gravity: r::Vector::new(0.0, -WORLD_GRAVITY, 0.0),
-                ..r::PhysicsWorld::default()
-            },
+            world,
             statics: HashMap::new(),
             wheel_ease: None,
             keys: HashMap::new(),
             surfaces: HashMap::new(),
             path_solid: HashMap::new(),
             off_ragdoll: HashMap::new(),
+            bumpers: HashSet::new(),
+            fixed_props: HashSet::new(),
             car_mass_change: CAR_MASS_CHANGE,
+            fakes: HashSet::new(),
             ghosts: HashMap::new(),
             boxes: HashMap::new(),
             debris_groups: HashMap::new(),
@@ -4973,19 +5087,18 @@ impl Physics {
         rotation: Quat,
         preset: Preset,
     ) {
-        let Some(src) = shape.source.as_ref().filter(|_| preset != Preset::Building) else {
+        if preset == Preset::Building {
             return self.add_static(key, shape, position, rotation);
-        };
-        let id = (Arc::as_ptr(src) as usize, preset);
-        let made = self
-            .preset_shapes
-            .entry(id)
-            .or_insert_with(|| shape.as_preset(preset))
-            .clone();
-        match made {
-            Some(s) => self.add_static(key, &s, position, rotation),
-            None => self.add_static(key, shape, position, rotation),
         }
+        let made = shape.source.as_ref().and_then(|src| {
+            let id = (Arc::as_ptr(src) as usize, preset);
+            self.preset_shapes
+                .entry(id)
+                .or_insert_with(|| shape.as_preset(preset))
+                .clone()
+        });
+        self.add_static(key, made.as_ref().unwrap_or(shape), position, rotation);
+        self.fixed_props.extend(self.statics.get(&key));
     }
 
     pub fn remove_static(&mut self, key: StaticKey) {
@@ -4998,6 +5111,7 @@ impl Physics {
                 self.surfaces.remove(&h);
                 self.path_solid.remove(&h);
                 self.off_ragdoll.remove(&h);
+                self.fixed_props.remove(&h);
                 self.world.remove_collider(h);
             }
         }
@@ -5400,15 +5514,20 @@ impl Physics {
             .filter_map(|&h| self.world.bodies.get(h))
             .flat_map(|b| b.colliders().iter().copied())
             .collect();
+        let lightened = self.lighten_fakes(dt);
         self.world.step_with_events(
             &HavokFriction {
                 off_ragdoll: &self.off_ragdoll,
                 keys: &self.keys,
                 links: &links,
                 rotors: &rotors,
+                bumpers: &self.bumpers,
+                fixed_props: &self.fixed_props,
             },
             &(),
         );
+        self.weigh_fakes_again(lightened);
+        self.space_cables();
         self.part("physics: rapier step", mark);
         let mark = std::time::Instant::now();
         self.soften_in_leaves();
@@ -5529,7 +5648,10 @@ impl Physics {
                     let Some(them) = w.colliders.get(other).and_then(|o| o.parent()) else {
                         continue;
                     };
-                    if them == car || cars.contains(&them) {
+                    // A fake prop's own changer stands instead: the car's
+                    // goes only on a contact with none (0x8219B1F8), the
+                    // fake's on every one (0x821620F0).
+                    if them == car || cars.contains(&them) || self.fakes.contains(&them) {
                         continue;
                     }
                     let Some(tb) = w.bodies.get(them).filter(|b| b.is_dynamic()) else {
@@ -5555,6 +5677,117 @@ impl Physics {
             if let Some(b) = self.world.bodies.get_mut(h) {
                 let v = b.linvel() + dv;
                 b.set_linvel(v, true);
+            }
+        }
+    }
+
+    /// The fake props that may meet a real body this step weigh, for the
+    /// step, at most [`FAKE_TO_REAL`] of it
+    /// ([`set_debris_fake`](Self::set_debris_fake)): each collider changed
+    /// with its own mass, for [`weigh_fakes_again`](Self::weigh_fakes_again)
+    /// to put back.
+    ///
+    /// From the 360 code (0x82163308 -> 0x821620F0): the contact's mass
+    /// changer scales the real body's inverse mass by `s = min(1, 0.02 x
+    /// m_real / m_prop)` and leaves the prop's. Scaling the prop's mass by
+    /// `s` instead keeps the ratio of the two inverse masses, so the solve
+    /// gives both the same speeds. Invented, as Rapier has no per-contact
+    /// mass scale: the prop weighs that in all its contacts of the step (the
+    /// lightest real body near it counts), and it does so once their boxes
+    /// come within the step's motion, as the contact itself is only found
+    /// in Rapier's step.
+    fn lighten_fakes(&mut self, dt: f32) -> Vec<(r::ColliderHandle, r::MassProperties)> {
+        let bodies = &self.world.bodies;
+        self.fakes.retain(|&h| bodies.get(h).is_some());
+        if self.fakes.is_empty() {
+            return Vec::new();
+        }
+        let w = &self.world;
+        let moving = |h: r::RigidBodyHandle| {
+            (w.bodies.get(h)).filter(|b| b.is_dynamic() && b.is_enabled() && !b.is_sleeping())
+        };
+        let awake: Vec<(r::RigidBodyHandle, &r::RigidBody)> = (w.bodies.iter())
+            .filter_map(|(h, _)| Some((h, moving(h)?)))
+            .collect();
+        let top = |fake: bool| {
+            (awake.iter())
+                .filter(|(h, _)| self.fakes.contains(h) == fake)
+                .map(|(_, b)| b.linvel().length())
+                .fold(0.0f32, f32::max)
+        };
+        let (fastest_real, fastest_fake) = (top(false), top(true));
+        let mut lightest: HashMap<r::RigidBodyHandle, f32> = HashMap::new();
+        for &(h, body) in &awake {
+            let fake = self.fakes.contains(&h);
+            let other_side = if fake { fastest_real } else { fastest_fake };
+            let reach = FAKE_NEAR + (body.linvel().length() + other_side) * dt;
+            for &c in body.colliders() {
+                let Some(shape) = w.colliders.get(c).filter(|c| !c.is_sensor()) else {
+                    continue;
+                };
+                use rapier3d::parry::bounding_volume::BoundingVolume;
+                let near = shape.compute_aabb().loosened(reach);
+                let query = w.query_pipeline_with_filter(r::QueryFilter::only_dynamic());
+                for (_, other) in query.intersect_aabb_conservative(near) {
+                    let Some(them) = other.parent() else {
+                        continue;
+                    };
+                    if other.is_sensor() || self.fakes.contains(&them) == fake {
+                        continue;
+                    }
+                    let Some(met) = w.bodies.get(them) else {
+                        continue;
+                    };
+                    let still = |b: &r::RigidBody| b.linvel().length() < FAKE_STILL;
+                    if still(body) && still(met) {
+                        continue;
+                    }
+                    let (prop, m) = if fake {
+                        (h, met.mass())
+                    } else {
+                        (them, body.mass())
+                    };
+                    let least = lightest.entry(prop).or_insert(m);
+                    *least = least.min(m);
+                }
+            }
+        }
+        let mut changed = Vec::new();
+        for (prop, m_real) in lightest {
+            let Some(body) = self.world.bodies.get(prop) else {
+                continue;
+            };
+            let scale = FAKE_TO_REAL * m_real / body.mass().max(1e-3);
+            if scale >= 1.0 || m_real <= 0.0 {
+                continue;
+            }
+            for &c in body.colliders() {
+                let Some(shape) = self.world.colliders.get_mut(c) else {
+                    continue;
+                };
+                let own = shape.mass_properties();
+                let mut light = own;
+                light.set_mass(own.mass() * scale, true);
+                shape.set_mass_properties(light);
+                changed.push((c, own));
+            }
+        }
+        changed
+    }
+
+    /// The fake props [`lighten_fakes`](Self::lighten_fakes) changed weigh
+    /// their own again.
+    fn weigh_fakes_again(&mut self, changed: Vec<(r::ColliderHandle, r::MassProperties)>) {
+        for (c, own) in changed {
+            let Some(shape) = self.world.colliders.get_mut(c) else {
+                continue;
+            };
+            shape.set_mass_properties(own);
+            let Some(body) = shape.parent() else {
+                continue;
+            };
+            if let Some(b) = self.world.bodies.get_mut(body) {
+                b.recompute_mass_properties_from_colliders(&self.world.colliders);
             }
         }
     }
@@ -5724,7 +5957,7 @@ impl Physics {
                 self.world
                     .narrow_phase
                     .contact_pairs_with(c)
-                    .any(|p| p.has_any_active_contact())
+                    .any(shapes_meet)
             });
             let c = r.controls;
             let stick = if v.wrecked || c.parked {
@@ -5990,29 +6223,55 @@ impl Physics {
     }
 
     /// Marks a loose piece or prop body as a "fake physics" prop's
-    /// ([`crate::durability::FakeMass`]): every other moving body meets it
-    /// as though it had no give (Rapier's dominance, one group down).
+    /// ([`crate::durability::FakeMass`]): a real body that moves into it
+    /// knocks it away and is hardly slowed itself.
     ///
     /// From the 360 code: where a fake prop's body meets a real one that
     /// moves, the contact gets Havok's mass changer (0x82163308 ->
     /// 0x821620F0), which has the real body feel the prop as
     /// `min(m_prop, FakeToRealMassRatio x m_real)`. Every fake template in
     /// the install has the ratio at its default, 0.02 (from samples, 249
-    /// records), so a real body feels at most a fiftieth of its own mass
-    /// and the prop takes nearly all of the push. Dominance gives it all
-    /// of it: the real body's loss is off by at most that fiftieth.
-    /// Inferred: two fake props meet at full mass (both in the group), and
-    /// a real body at rest is dominant too, where the 360 asks it to move.
+    /// records). Two fake props meet at full mass.
+    ///
+    /// Not Rapier's dominance: it solves the body on top as a fixed one,
+    /// with no velocity, so a moving one went through the prop and left it
+    /// where it was.
     pub fn set_debris_fake(&mut self, id: DebrisId) {
-        if let Some(b) = self
-            .debris
-            .get(id.0)
-            .copied()
-            .flatten()
-            .and_then(|h| self.world.bodies.get_mut(h))
-        {
-            b.set_dominance_group(FAKE_DOMINANCE);
+        if let Some(h) = self.debris.get(id.0).copied().flatten() {
+            self.fakes.insert(h);
         }
+        self.set_cargo_fake(id);
+    }
+
+    /// Marks a fake physics prop riding a vehicle's bed as goods
+    /// ([`add_cargo`](Self::add_cargo)): it slides at
+    /// [`FAKE_PROP_FRICTION`], whatever its `PHY2` record gave, and meets
+    /// the bed at its own mass.
+    ///
+    /// Not one of the fakes a standing one is
+    /// ([`set_debris_fake`](Self::set_debris_fake)): the mass changer has
+    /// the truck feel it as `min(m_prop, 0.02 x m_truck)`, which is its
+    /// own mass for goods this light (PirCon002's crates: 6 kg on 2600 kg).
+    pub fn set_cargo_fake(&mut self, id: DebrisId) {
+        let Some(h) = self.debris.get(id.0).copied().flatten() else {
+            return;
+        };
+        let colliders = match self.world.bodies.get(h) {
+            Some(b) => b.colliders().to_vec(),
+            None => return,
+        };
+        for c in colliders {
+            if let Some(c) = self.world.colliders.get_mut(c) {
+                c.set_friction(FAKE_PROP_FRICTION);
+            }
+        }
+    }
+
+    /// Whether `id` is a fake physics prop's body
+    /// ([`set_debris_fake`](Self::set_debris_fake)).
+    pub fn debris_fake(&self, id: DebrisId) -> bool {
+        let body = self.debris.get(id.0).copied().flatten();
+        body.is_some_and(|h| self.fakes.contains(&h))
     }
 
     /// As [`add_debris`](Self::add_debris), a piece a building broke
@@ -6259,9 +6518,11 @@ impl Physics {
 
     /// Body `h` is woken by the game (a push, a velocity set, a move or its
     /// driver), not by Rapier finding its contacts: it is no longer put
-    /// back to sleep with the goods just loaded (`cargo_sleep`).
+    /// back to sleep with the goods just loaded (`cargo_sleep`), nor, if it
+    /// was only just made, after its first step (`prop_sleep`).
     fn let_go(&mut self, h: r::RigidBodyHandle) {
         self.cargo_sleep.retain(|&e| e != h);
+        self.prop_sleep.retain(|&e| e != h);
     }
 
     /// [`let_go`](Self::let_go) for vehicle `id`'s chassis.
@@ -6289,8 +6550,14 @@ impl Physics {
     /// Nothing but goods meets it, and it adds nothing to the mass. Once a
     /// vehicle; false if it isn't placed.
     ///
-    /// It holds them by the friction and bounce of the vehicle's own body
-    /// ([`CollisionShape::material`]; the commonest body's without one).
+    /// It holds them by the bounce of the vehicle's own body
+    /// ([`CollisionShape::material`]; the commonest body's without one)
+    /// and by its chassis's friction: a car's is its hull's
+    /// ([`car_hull_friction`]: none while upright), as the 360 truck's bed
+    /// is its chassis body's own collision (Xenia cargo4: the T300's one
+    /// body read friction 0.0 at every sample, parked and driven, and its
+    /// jugs crept rearward on it while it stood parked, pitched 0.7 deg).
+    /// Anything else's is its body's.
     pub fn add_bed(&mut self, id: VehicleId, shape: &CollisionShape) -> bool {
         let Some(v) = self.vehicles.get_mut(id.0).and_then(Option::as_mut) else {
             return false;
@@ -6298,9 +6565,23 @@ impl Physics {
         if !v.bed {
             v.bed = true;
             let bed = shape.material.unwrap_or(BodyMaterial::COMMON);
+            let up = self
+                .world
+                .bodies
+                .get(v.controller.chassis)
+                .map_or(Vec3::Y, |b| {
+                    Quat::from_array(b.position().rotation.to_array()) * Vec3::Y
+                });
+            // The hull's friction from the start; the car's step keeps
+            // every collider on its chassis at it from then on.
+            let friction = if v.car_hull {
+                car_hull_friction(up.y)
+            } else {
+                bed.friction
+            };
             let collider = r::ColliderBuilder::new(shape.shape.clone())
                 .density(0.0)
-                .friction(bed.friction)
+                .friction(friction)
                 .friction_combine_rule(r::CoefficientCombineRule::Min)
                 .restitution(bed.restitution)
                 .collision_groups(r::InteractionGroups::new(
@@ -6985,7 +7266,8 @@ impl Physics {
         // ([`VehicleSpec::path_unseen`]).
         // And for a boat, whether a person goes through it
         // ([`VehicleSpec::walk`]).
-        let shapes: Vec<(r::SharedShape, bool, bool)> = spec
+        // And whether it is its bumper ([`VehicleSpec::bumpers`]).
+        let shapes: Vec<(r::SharedShape, bool, bool, bool)> = spec
             .shapes
             .iter()
             .enumerate()
@@ -6996,6 +7278,7 @@ impl Physics {
                         s,
                         !spec.path_unseen.contains(&k),
                         spec.walk.through.contains(&k),
+                        spec.bumpers.contains(&k),
                     )
                 })
             })
@@ -7009,7 +7292,7 @@ impl Physics {
                 .collision_groups(hull);
             insert_collider(&mut self.world, collider, Some(body));
         }
-        for (i, (shape, seen, through)) in shapes.into_iter().enumerate() {
+        for (i, (shape, seen, through, bumper)) in shapes.into_iter().enumerate() {
             // A boat's shape a person goes through (its outer hull, and
             // its decks' meshes, met below as triangles): as the hull's
             // for all else.
@@ -7031,7 +7314,15 @@ impl Physics {
             } else {
                 collider.density(0.0)
             };
+            let collider = if bumper {
+                collider.active_hooks(r::ActiveHooks::FILTER_CONTACT_PAIRS)
+            } else {
+                collider
+            };
             let h = insert_collider(&mut self.world, collider, Some(body));
+            if bumper {
+                self.bumpers.insert(h);
+            }
             if !seen {
                 self.path_solid.insert(h, PathSolid::Nothing);
             }
@@ -7411,6 +7702,7 @@ impl Physics {
             if let Some(b) = self.world.bodies.get(v.controller.chassis) {
                 for h in b.colliders() {
                     self.path_solid.remove(h);
+                    self.bumpers.remove(h);
                 }
             }
             self.world
@@ -8863,6 +9155,7 @@ impl Physics {
                 .map(|c| c.collision_groups());
             let chassis = v.controller.chassis;
             for h in old {
+                self.bumpers.remove(&h);
                 self.world.remove_collider(h);
             }
             for (i, shape) in wreck
@@ -9178,6 +9471,7 @@ impl Physics {
     /// point (+0x14 0x82181858, 0x8216DD38). Its first body is its
     /// chassis ([`crate::vehicle::CHASSIS`]).
     pub fn impulse_vehicle(&mut self, id: VehicleId, impulse: Vec3) {
+        self.let_go_vehicle(id);
         let Some(v) = self.vehicles.get(id.0).and_then(Option::as_ref) else {
             return;
         };
@@ -11015,6 +11309,10 @@ impl Physics {
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         );
         for (&h, m) in &pushes {
+            // Pushed awake, for good: held with the goods just loaded, a
+            // loaded truck ran one step a push and was stopped again, and
+            // sank as its goods were thrown about (PirCon002).
+            self.let_go(h);
             if let Some(b) = self.world.bodies.get_mut(h) {
                 b.apply_impulse_at_point(vector(m.impulse), vector(m.at), true);
             }
@@ -11043,6 +11341,7 @@ impl Physics {
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         );
         for (h, impulse, at) in weights {
+            self.let_go(h);
             if let Some(b) = self.world.bodies.get_mut(h) {
                 b.apply_impulse_at_point(vector(impulse), vector(at), true);
             }
@@ -11181,6 +11480,8 @@ impl Physics {
             );
             character.position += vec3(up.translation);
         }
+        // The last floor met: how far it had gone there and had yet to go.
+        let mut floor: Option<(Vec3, Vec3)> = None;
         let mut movement = controller.move_shape(
             dt,
             &self.world.query_pipeline_with_filter(walkers()),
@@ -11192,8 +11493,38 @@ impl Physics {
                 if n.y.abs() < WALL_NORMAL_Y {
                     hits.push((hit.handle, vec3(hit.hit.witness1), n));
                 }
+                floor = (n.y >= character.slope_limit.cos()).then(|| {
+                    (
+                        vec3(hit.translation_applied),
+                        vec3(hit.translation_remaining).with_y(0.0),
+                    )
+                });
             },
         );
+        // On level ground the controller can take the rounding of gravity's
+        // push for slipping down a slope, and drops all of the move but its
+        // part across the slope, of which level ground has none: the rest
+        // of the step is lost ([`STEP_LOST`]). It is gone here instead.
+        if let Some((gone, rest)) = floor
+            && (vec3(movement.translation) - gone).with_y(0.0).length() < rest.length() * STEP_LOST
+        {
+            let so_far = vec3(movement.translation);
+            let more = controller.move_shape(
+                dt,
+                &self.world.query_pipeline_with_filter(walkers()),
+                &shape,
+                &pose(character.centre() + so_far, Quat::IDENTITY),
+                vector(rest),
+                |hit| {
+                    let n = vec3(hit.hit.normal1);
+                    if n.y.abs() < WALL_NORMAL_Y {
+                        hits.push((hit.handle, vec3(hit.hit.witness1), n));
+                    }
+                },
+            );
+            movement.translation += more.translation;
+            movement.grounded = more.grounded;
+        }
         // Going up freely it has not landed, however near a steep face
         // beside it. The 360's in-air state lands once its support check
         // finds something to bear it (its change 0x8268DAE0); that the
@@ -11369,6 +11700,11 @@ pub fn take_character_moves() -> (u64, u64) {
     CHARACTER_MOVES.with(|c| c.replace((0, 0)))
 }
 
+/// A character's step that, after a floor it can stand on, went on less than
+/// this part of what was left of it was lost by the controller
+/// ([`Physics::move_character`]): the steepest such floor leaves it far
+/// more. Port engineering, for a fault of the controller's.
+const STEP_LOST: f32 = 0.01;
 /// Slower than this, m/s, a character standing still is at rest
 /// ([`Character::rest`]). Invented.
 const REST_SPEED: f32 = 0.01;
@@ -12201,6 +12537,7 @@ mod tests {
         };
         VehicleSpec {
             path_unseen: Default::default(),
+            bumpers: Default::default(),
             walk: Default::default(),
             turret_shapes: vec![cube(Vec3::new(-1.0, 1.6, -1.0), Vec3::new(1.0, 2.4, 1.0))].into(),
             turret_mass: Some(crate::vehicle::Chassis {
@@ -12453,6 +12790,7 @@ mod tests {
         };
         let spec = VehicleSpec {
             path_unseen: Default::default(),
+            bumpers: Default::default(),
             walk: Default::default(),
             turret_shapes: vec![cube(Vec3::new(-1.0, 1.6, -1.0), Vec3::new(1.0, 2.4, 1.0))].into(),
             turret_mass: Some(crate::vehicle::Chassis {
@@ -12548,6 +12886,7 @@ mod tests {
         }
         let spec = VehicleSpec {
             path_unseen: Default::default(),
+            bumpers: Default::default(),
             walk: Default::default(),
             turret_shapes: vec![block].into(),
             turret_mass: Some(crate::vehicle::Chassis {
@@ -12658,6 +12997,7 @@ mod tests {
         }
         let spec = VehicleSpec {
             path_unseen: Default::default(),
+            bumpers: Default::default(),
             walk: Default::default(),
             turret_shapes: vec![block].into(),
             turret_mass: Some(crate::vehicle::Chassis {
@@ -12712,6 +13052,63 @@ mod tests {
         assert!((heading(&p) - before).abs() < 0.05, "hull turned");
     }
 
+    // A car's bumper (flags 0x28, layer 11) shoves a box lower than its
+    // body, stops at a fixed prop, and goes through a building's kerb
+    // (0x82164A58's row for 11).
+    #[test]
+    fn a_bumper_meets_props_and_neither_ground_nor_buildings() {
+        let block = |y: [f32; 2], z: [f32; 2]| -> Vec<Vec3> {
+            (0..8)
+                .map(|i| Vec3::new([-0.9, 0.9][i & 1], y[i >> 1 & 1], z[i >> 2 & 1]))
+                .collect()
+        };
+        // Its body from 0.9 m up, its bumper from 0.2, sunk into the ground
+        // or not.
+        let spec = |low: f32| VehicleSpec {
+            shapes: vec![
+                block([0.9, 1.4], [-2.0, 2.0]),
+                block([low, 0.7], [-2.2, 2.2]),
+            ]
+            .into(),
+            bumpers: vec![1].into(),
+            ..car()
+        };
+        // How far it rolls at 6 m/s for a second at a wall 0.4 m high
+        // 5 m on, as a body of `preset`.
+        let slab = CollisionShape::mesh(
+            &[
+                Vec3::new(-3.0, 0.0, 5.0),
+                Vec3::new(3.0, 0.0, 5.0),
+                Vec3::new(3.0, 0.4, 5.0),
+                Vec3::new(-3.0, 0.4, 5.0),
+            ],
+            &[[0, 1, 2], [0, 2, 3], [0, 2, 1], [0, 3, 2]],
+        )
+        .unwrap();
+        let goes = |preset| {
+            let mut p = Physics::new();
+            let id = p.add_vehicle(&spec(0.2), Vec3::Y * 0.02, 0.0);
+            p.add_static_as(
+                StaticKey::Object(7),
+                &slab,
+                Vec3::ZERO,
+                Quat::IDENTITY,
+                preset,
+            );
+            let h = p.vehicles[id.0].as_ref().unwrap().controller.chassis;
+            let b = p.world.bodies.get_mut(h).unwrap();
+            b.set_gravity_scale(0.0, true);
+            b.set_linvel(vector(Vec3::Z * 6.0), true);
+            for _ in 0..60 {
+                p.step(DT);
+            }
+            p.vehicle_transform(id).unwrap().w_axis.z
+        };
+        assert!(goes(Preset::Building) > 4.0, "a kerb goes under it");
+        assert!(goes(Preset::Prop) < 3.2, "a prop stops it");
+        assert!(goes(Preset::LooseProp) < 3.2, "a loose one's does too");
+    }
+
     // A vehicle's flags 0x28 hull shape (layer 11) is no path obstacle
     // (0x822E6FD8's mask), its others are; the car still bumps into both.
     #[test]
@@ -12730,6 +13127,7 @@ mod tests {
         let spec = VehicleSpec {
             shapes: vec![block(0.0), block(6.0)].into(),
             path_unseen: vec![1].into(),
+            bumpers: Default::default(),
             walk: Default::default(),
             ..car()
         };
@@ -12772,6 +13170,7 @@ mod tests {
         }
         let spec = VehicleSpec {
             path_unseen: Default::default(),
+            bumpers: Default::default(),
             walk: Default::default(),
             turret_shapes: vec![block].into(),
             pivot: Some(Vec3::new(0.0, 3.0, 0.0)),
@@ -12816,6 +13215,7 @@ mod tests {
         }
         let spec = VehicleSpec {
             path_unseen: Default::default(),
+            bumpers: Default::default(),
             walk: Default::default(),
             turret_shapes: vec![block].into(),
             pivot: Some(Vec3::new(0.0, 3.0, 0.0)),
@@ -13615,6 +14015,41 @@ mod tests {
         assert!(corner.length() < 1e-6, "{corner}");
     }
 
+    /// Recorded in the game: walking over level road she stood still for a
+    /// step every second or two.
+    #[test]
+    fn a_walk_over_level_ground_loses_no_step() {
+        let side = 41u32;
+        let points: Vec<Vec3> = (0..side * side)
+            .map(|i| Vec3::new((i / side) as f32 - 20.0, 0.0, (i % side) as f32 - 2.0) * 2.0)
+            .collect();
+        let faces: Vec<[u32; 3]> = (0..side - 1)
+            .flat_map(|x| (0..side - 1).map(move |z| x * side + z))
+            .flat_map(|a| [[a, a + 1, a + side], [a + side, a + 1, a + side + 1]])
+            .collect();
+        let mut physics = Physics::new();
+        physics.add_static(
+            StaticKey::Entity(1),
+            &CollisionShape::mesh(&points, &faces).unwrap(),
+            Vec3::ZERO,
+            Quat::IDENTITY,
+        );
+        physics.step(1.0 / 60.0);
+        let dir = Vec3::new(0.2, 0.0, 1.0).normalize();
+        for speed in [2.0, 5.0, 7.0] {
+            let mut who = Character::new(Vec3::new(0.3, 0.1, 0.0));
+            for _ in 0..30 {
+                physics.move_character(&mut who, Vec3::ZERO, None, 1.0 / 60.0);
+            }
+            for step in 0..480 {
+                physics.move_character(&mut who, dir * speed, None, 1.0 / 60.0);
+                let went = who.velocity.length();
+                assert!(went > 0.95 * speed, "step {step} at {speed}: {went} m/s");
+                assert!(who.grounded);
+            }
+        }
+    }
+
     #[test]
     fn climbs_a_step_but_not_a_wall() {
         let mut p = ready();
@@ -13796,12 +14231,61 @@ mod tests {
         assert_eq!(p.debris_asleep(good), Some(false));
     }
 
+    // She walks into a parked, loaded truck: her push wakes it and its
+    // goods for good, so they settle and stay (PirCon002's T300 sank
+    // 0.9 m and threw its jugs 4 m up, frozen again after every step).
+    #[test]
+    fn a_person_walking_into_a_loaded_truck_wakes_it_for_good() {
+        let mut p = ready();
+        let id = p.add_vehicle(&car(), Vec3::new(0.0, 0.1, 0.0), 0.0);
+        let parked = VehicleControls {
+            parked: true,
+            ..VehicleControls::default()
+        };
+        for _ in 0..120 {
+            p.drive(id, parked);
+            p.step(DT);
+        }
+        p.sleep_vehicle(id);
+        let tray = [
+            Vec3::new(-1.0, 1.0, -2.2),
+            Vec3::new(1.0, 1.0, -2.2),
+            Vec3::new(1.0, 1.0, 0.0),
+            Vec3::new(-1.0, 1.0, 0.0),
+        ];
+        let bed = CollisionShape::mesh(&tray, &[[0, 2, 1], [0, 3, 2]]).unwrap();
+        assert!(p.add_bed(id, &bed));
+        let place = p.vehicle_transform(id).unwrap();
+        // Authored 5 cm into the bed, as PirCon002's jugs are.
+        let piece = LoosePiece::block(None, Vec3::ZERO, Vec3::new(0.15, 0.2, 0.15), 6.0);
+        let good = p.add_cargo(
+            &piece,
+            place * Mat4::from_translation(Vec3::new(0.0, 1.15, -1.0)),
+        );
+        for _ in 0..30 {
+            p.drive(id, parked);
+            p.step(DT);
+        }
+        let start = p.vehicle_transform(id).unwrap().w_axis.y;
+        let mut c = Character::new(Vec3::new(3.0, 0.0, -0.5));
+        for _ in 0..120 {
+            p.move_character(&mut c, Vec3::NEG_X * 6.0, None, DT);
+            p.drive(id, parked);
+            p.step(DT);
+        }
+        assert!(!p.vehicle_asleep(id));
+        let place = p.vehicle_transform(id).unwrap();
+        assert!((place.w_axis.y - start).abs() < 0.05, "{}", place.w_axis.y);
+        let up = (place.inverse() * p.debris_place(good).unwrap()).w_axis.y;
+        assert!((up - 1.2).abs() < 0.05, "{up}");
+    }
+
     // Woken (a push on the truck), the same goods are pushed apart by
     // Rapier's contact recovery from their 0.1-0.3 m overlaps. The 360
     // recovers penetration through Havok's solver (tau 0.9, damping 1.1,
-    // four substeps; tolerance 0.1, read from the world dump), which is
-    // not yet matched here; Xenia settle3 had woken crates move 0.24-0.50 m
-    // and none come off.
+    // four iterations, 0x82630228), which is not yet matched here (its
+    // 0.1 tolerance is: [`COLLISION_TOLERANCE`]; 1.9 m with it); Xenia
+    // settle3 had woken crates move 0.24-0.50 m and none come off.
     #[test]
     #[ignore = "open: Havok's penetration recovery for woken overlapping goods is not yet matched"]
     fn overlapping_goods_on_a_woken_truck_stay_on_their_bed() {
@@ -13847,6 +14331,127 @@ mod tests {
         let place = p.vehicle_transform(id).unwrap();
         let on = place.inverse() * p.debris_place(c).unwrap();
         on.w_axis.z
+    }
+
+    // Xenia cargo4: PirCon002's T300 stood parked, pitched 0.7 deg nose
+    // up, its one body at friction 0.0; its jugs (fake props, friction
+    // 1.0) crept rearward on the bed, 0.6 m in about 15-18 s, and none
+    // left it. Here the bed is the chassis's at its hull's friction, the
+    // jug fake, so they meet at none and it slides to the tailgate.
+    #[test]
+    fn a_fake_prop_creeps_down_a_parked_trucks_frictionless_bed() {
+        let mut p = ready();
+        let id = p.add_vehicle(&car(), Vec3::new(0.0, 0.1, 0.0), 0.0);
+        let parked = VehicleControls {
+            parked: true,
+            ..VehicleControls::default()
+        };
+        for _ in 0..120 {
+            p.drive(id, parked);
+            p.step(DT);
+        }
+        // A floor 0.7 deg down to the rear (-z) and a tailgate across it.
+        let fall = 0.7f32.to_radians().tan();
+        let y = |z: f32| 1.0 + z * fall;
+        let v = [
+            Vec3::new(-1.0, y(-2.2), -2.2),
+            Vec3::new(1.0, y(-2.2), -2.2),
+            Vec3::new(1.0, y(0.0), 0.0),
+            Vec3::new(-1.0, y(0.0), 0.0),
+            Vec3::new(-1.0, 1.6, -2.2),
+            Vec3::new(1.0, 1.6, -2.2),
+        ];
+        let mut bed =
+            CollisionShape::mesh(&v, &[[0, 2, 1], [0, 3, 2], [0, 1, 5], [0, 5, 4]]).unwrap();
+        // Its body's record says 0.3: the chassis's 0 wins.
+        bed.material = Some(BodyMaterial::COMMON);
+        assert!(p.add_bed(id, &bed));
+        let chassis = p.vehicles[id.0].as_ref().unwrap().controller.chassis;
+        for &c in p.world.bodies[chassis].colliders() {
+            assert_eq!(p.world.colliders[c].friction(), 0.0);
+        }
+        let place = p.vehicle_transform(id).unwrap();
+        let mut piece = LoosePiece::block(None, Vec3::ZERO, Vec3::new(0.15, 0.2, 0.15), 20.0);
+        piece.material.friction = 0.3;
+        let at = |z: f32| place * Mat4::from_translation(Vec3::new(0.0, y(z) + 0.2, z));
+        let jug = p.add_cargo(&piece, at(-1.0));
+        p.set_cargo_fake(jug);
+        p.wake_debris(jug);
+        for _ in 0..(15.0 / DT) as usize {
+            p.drive(id, parked);
+            p.step(DT);
+        }
+        let place = p.vehicle_transform(id).unwrap();
+        let on = (place.inverse() * p.debris_place(jug).unwrap()).w_axis;
+        // Rearward at least half a metre, held by the tailgate.
+        assert!(on.z < -1.5, "{on}");
+        assert!(on.z > -2.2 && on.y > y(on.z), "{on}");
+    }
+
+    // PirCon002's rum crates (gc-1409-e47f9be0): the truck reversed hard,
+    // then pulled away, and all 25 went out through the bed's ends. Fake
+    // props on its frictionless bed are pushed along by its walls.
+    #[test]
+    fn fake_goods_stay_in_a_bed_that_reverses_and_pulls_away() {
+        let mut p = ready();
+        let id = p.add_vehicle(&car(), Vec3::new(0.0, 0.1, 0.0), 0.0);
+        let parked = VehicleControls {
+            parked: true,
+            ..VehicleControls::default()
+        };
+        for _ in 0..120 {
+            p.drive(id, parked);
+            p.step(DT);
+        }
+        // A floor 2 m square with walls 0.8 m high all round.
+        let corners = [[-1.0, -2.2], [1.0, -2.2], [1.0, -0.2], [-1.0, -0.2]];
+        let v: Vec<Vec3> = [1.0, 1.8]
+            .iter()
+            .flat_map(|&y| corners.map(|[x, z]| Vec3::new(x, y, z)))
+            .collect();
+        let mut faces = vec![[0, 2, 1], [0, 3, 2]];
+        for i in 0..4u32 {
+            let j = (i + 1) % 4;
+            faces.extend([[i, j, j + 4], [i, j + 4, i + 4]]);
+        }
+        let bed = CollisionShape::mesh(&v, &faces).unwrap();
+        assert!(p.add_bed(id, &bed));
+        let place = p.vehicle_transform(id).unwrap();
+        let piece = LoosePiece::block(None, Vec3::ZERO, Vec3::new(0.14, 0.2, 0.14), 6.0);
+        let goods: Vec<DebrisId> = (0..9u8)
+            .map(|k| {
+                let (x, z) = (f32::from(k % 3) - 1.0, f32::from(k / 3) - 1.0);
+                let at = Vec3::new(x * 0.6, 1.22, z * 0.6 - 1.2);
+                let d = p.add_cargo(&piece, place * Mat4::from_translation(at));
+                p.set_cargo_fake(d);
+                p.wake_debris(d);
+                d
+            })
+            .collect();
+        let (mut back, mut on) = (0.0f32, 0.0f32);
+        for k in 0..(6.0 / DT) as usize {
+            let throttle = if (k as f32) * DT < 0.8 { -1.0 } else { 1.0 };
+            p.drive(
+                id,
+                VehicleControls {
+                    throttle,
+                    ..VehicleControls::default()
+                },
+            );
+            p.step(DT);
+            let m = p.vehicle_transform(id).unwrap();
+            let v = p.vehicle_velocity(id).dot(m.transform_vector3(Vec3::Z));
+            (back, on) = (back.min(v), on.max(v));
+            for &d in &goods {
+                let at = (m.inverse() * p.debris_place(d).unwrap()).w_axis;
+                assert!(
+                    at.x.abs() < 1.0 && at.z > -2.2 && at.z < -0.2 && at.y > 1.0,
+                    "{at} after {:.2} s at {v:.1} m/s",
+                    k as f32 * DT
+                );
+            }
+        }
+        assert!(back < -3.0 && on > 5.0, "driven {back} to {on}");
     }
 
     #[test]
@@ -14285,6 +14890,7 @@ mod tests {
             spring_wheels: None,
             material: None,
             path_unseen: Default::default(),
+            bumpers: Default::default(),
             walk: Default::default(),
             turret_shapes: Default::default(),
             turret_mass: None,
@@ -14333,7 +14939,7 @@ mod tests {
         }
     }
 
-    fn helicopter() -> VehicleSpec {
+    pub(super) fn helicopter() -> VehicleSpec {
         let hull = (Vec3::new(-6.0, 0.0, -7.0), Vec3::new(6.0, 3.5, 7.0));
         VehicleSpec {
             kind: crate::vehicle::HELICOPTER.into(),
@@ -17632,6 +18238,17 @@ mod tests {
         // A model that shows everything: only the leaves go through.
         assert!(standing(&p, 2, &[]));
         assert!(!standing(&p, 1, &[]));
+        // On a vehicle that flag is its bumper's: it stays, unless its
+        // part is hidden.
+        let shows: Vec<bool> = (0..3).map(|k| shown(&p, k, &hidden)).collect();
+        assert_eq!(shows, [true, true, false]);
+        assert_eq!(
+            layer_of(&collision_layers::VEHICLE, 0x28, 3),
+            collision_layers::BUMPER_LAYER
+        );
+        let meets = |l| collision_layers::meet(collision_layers::BUMPER_LAYER, l);
+        assert!([8, 9, 11, 12, 13, 18, 20, 21].into_iter().all(meets));
+        assert!(!(1..=7).any(meets));
     }
 
     #[test]
@@ -17676,6 +18293,46 @@ mod tests {
         assert!(chunk_body(&p, parent, 3).is_none());
     }
 
+    /// PmcCon013's toolbox (90C0E777) shows two bodies with mass intact
+    /// and breaks into two more: whole, it moves by the first two. A
+    /// traffic light's intact body is fixed and holds it until it breaks.
+    #[test]
+    fn a_prop_that_breaks_moves_whole_unless_a_fixed_body_holds_it() {
+        use m2_assets::physics::{Body, Part};
+        let part = |node: u32, body: usize| Part {
+            position: [0.0; 3],
+            rotation: [0.0, 0.0, 0.0, 1.0],
+            node_hash: 0,
+            node,
+            body: Some(body),
+            shape: None,
+            unk_link: 0,
+            parent: None,
+            first_child: None,
+            next_sibling: None,
+        };
+        let body = |mass: f32| Body {
+            inertia: [1.0; 9],
+            centre_of_mass: [0.0; 3],
+            mass,
+            unk: [0.3; 4],
+            unk_words: [0; 8],
+        };
+        let mut p = Phy2 {
+            version: 0x39,
+            model: 0,
+            unk_0x14: [0; 3],
+            constraints: Vec::new(),
+            parts: vec![part(0, 3), part(5, 0), part(3, 2), part(4, 1)],
+            bodies: vec![body(350.0), body(44.0), body(206.0), body(100.0)],
+            shapes: Vec::new(),
+        };
+        let off = |n: usize| n == 3 || n == 4;
+        assert_eq!(whole_bodies(&p, off), [3, 0]);
+        p.bodies[3].mass = 0.0;
+        assert!(whole_bodies(&p, off).is_empty());
+    }
+
     #[test]
     fn a_loose_piece_carries_the_nodes_under_it() {
         // A base, an arm 2 m up on it, and a lamp 1 m along the arm.
@@ -17693,6 +18350,7 @@ mod tests {
                 from_model: rest[1].inverse(),
             }],
             breaks: true,
+            intact: None,
             mass: 10.0,
             rest: rest.clone(),
             owner: vec![None, Some(0), Some(0)],
@@ -17815,8 +18473,8 @@ mod tests {
 
     /// A 4 m wide, 2 m tall box 12 m ahead, `ghost` (only its AI box, as a
     /// jungle rock cluster's flags 0x25 shape) or solid: how far a car
-    /// driving at it for 6 s gets, and whether a path sweep through it
-    /// meets it.
+    /// driving at it for 6 s gets in line with it, and whether a path
+    /// sweep through it meets it.
     fn drive_at_box(ghost: bool) -> (f32, bool) {
         let mut p = Physics::new();
         floor(&mut p, 1, 0.0, 0.0, 0.0, 200.0);
@@ -17852,6 +18510,9 @@ mod tests {
             )
             .is_some();
         let id = p.add_vehicle(&car(), Vec3::new(0.0, 0.1, 0.0), 0.0);
+        // The furthest it got while in line with the box: once stopped by
+        // it, the car may glance off and go round it.
+        let mut furthest = 0.0f32;
         for _ in 0..360 {
             p.drive(
                 id,
@@ -17861,8 +18522,12 @@ mod tests {
                 },
             );
             p.step(DT);
+            let at = p.vehicle_transform(id).unwrap().w_axis;
+            if at.x.abs() < 2.0 {
+                furthest = furthest.max(at.z);
+            }
         }
-        (p.vehicle_transform(id).unwrap().w_axis.z, met)
+        (furthest, met)
     }
 
     #[test]
@@ -18356,6 +19021,30 @@ mod tests {
     // fiftieth of its own mass, so it falls on through one a third of its
     // weight as fast as one that met nothing; through a real prop that
     // heavy it loses a quarter of its speed.
+    // 0x82186498: every body of a fake prop slides at 1.0, whatever its
+    // `PHY2` record said (0.3 on PirCon002's jugs, read 1.0 in Xenia); a
+    // real one keeps its record's.
+    #[test]
+    fn a_fake_props_bodies_slide_at_its_friction() {
+        let mut p = Physics::new();
+        let mut piece = LoosePiece::block(None, Vec3::ZERO, Vec3::splat(0.15), 2.0);
+        piece.material.friction = 0.3;
+        let friction = |p: &Physics, d: DebrisId| {
+            let h = p.debris[d.0].unwrap();
+            p.world.bodies[h]
+                .colliders()
+                .iter()
+                .map(|&c| p.world.colliders[c].friction())
+                .collect::<Vec<_>>()
+        };
+        let jug = p.add_cargo(&piece, Mat4::IDENTITY);
+        let real = p.add_cargo(&piece, Mat4::from_translation(Vec3::X * 2.0));
+        assert_eq!(friction(&p, jug), vec![0.3]);
+        p.set_cargo_fake(jug);
+        assert_eq!(friction(&p, jug), vec![FAKE_PROP_FRICTION]);
+        assert_eq!(friction(&p, real), vec![0.3]);
+    }
+
     #[test]
     fn a_fake_prop_gives_way_to_a_real_body() {
         let run = |fake: bool| {
@@ -18381,6 +19070,129 @@ mod tests {
         let kept = run(true);
         assert!(kept > 0.98, "a fake one is felt as nothing much: {kept}");
     }
+
+    /// A 1500 kg body sent at `speed` into a floating prop of `kg`: the
+    /// speeds of the prop and of the body half a second on, and how far
+    /// the prop is past the body's leading face (under 0: gone through).
+    fn knock(kg: f32, speed: f32, fake: bool) -> (f32, f32, f32) {
+        let mut p = Physics::new();
+        let block = |kg, half| LoosePiece::block(None, Vec3::ZERO, Vec3::splat(half), kg);
+        let at = |x: f32| Mat4::from_translation(Vec3::new(x, 50.0, 0.0));
+        let real = p.add_debris(&block(1500.0, 1.0), at(-2.0), Vec3::X * speed, Vec3::ZERO);
+        let prop = p.add_prop_body(&block(kg, 0.3), at(0.0), false);
+        p.set_debris_gravity(real, 0.0);
+        p.set_debris_gravity(prop, 0.0);
+        if fake {
+            p.set_debris_fake(prop);
+        }
+        for _ in 0..((0.5 + 0.7 / speed) / DT) as usize {
+            p.step(DT);
+        }
+        let x = |d| p.debris_place(d).unwrap().w_axis.x;
+        let v = |d| p.debris_velocity(d).unwrap().0.x;
+        (v(prop), v(real), x(prop) - x(real) - 1.0)
+    }
+
+    // 0x821620F0: a 20 kg fake prop is under a fiftieth of 1500 kg, so it
+    // is knocked away as a real one is. Under Rapier's dominance the body
+    // went through it and left it standing.
+    #[test]
+    fn a_moving_body_knocks_a_light_fake_prop_away() {
+        for speed in [5.0, 10.0, 20.0] {
+            let (prop, body, ahead) = knock(20.0, speed, true);
+            assert!(prop > 0.95 * speed, "{speed}: prop at {prop}");
+            assert!(body > 0.97 * speed, "{speed}: body at {body}");
+            assert!(ahead > 0.0, "{speed}: prop {ahead} m ahead");
+        }
+    }
+
+    // A heavy one takes nearly all of the push: the body feels 500 kg as
+    // 30, a fiftieth of its own mass, and keeps 50/51 of its speed, where
+    // a real prop costs it a quarter.
+    #[test]
+    fn a_moving_body_feels_a_heavy_fake_prop_as_a_fiftieth_of_itself() {
+        for speed in [5.0, 10.0, 20.0] {
+            let (prop, body, ahead) = knock(500.0, speed, true);
+            assert!((body / speed - 50.0 / 51.0).abs() < 0.01, "{speed}: {body}");
+            assert!(
+                prop > 0.95 * speed && ahead > 0.0,
+                "{speed}: {prop}, {ahead}"
+            );
+            let (_, body, _) = knock(500.0, speed, false);
+            assert!((body / speed - 0.75).abs() < 0.02, "{speed}: real, {body}");
+        }
+    }
+
+    // A real body standing on a heavy fake prop on the floor: the prop
+    // holds it up, still, as a real one does.
+    #[test]
+    fn a_fake_prop_holds_up_what_stands_on_it() {
+        let mut p = Physics::new();
+        floor(&mut p, 1, 0.0, 0.0, 0.0, 100.0);
+        let block = |kg| LoosePiece::block(None, Vec3::ZERO, Vec3::splat(0.5), kg);
+        let at = |y: f32| Mat4::from_translation(Vec3::new(0.0, y, 0.0));
+        let prop = p.add_prop_body(&block(200.0), at(0.5), false);
+        p.set_debris_fake(prop);
+        let real = p.add_prop_body(&block(1500.0), at(1.6), false);
+        for k in 0..300 {
+            p.step(DT);
+            let v = p.debris_velocity(real).unwrap().0.length();
+            assert!(k < 60 || v < 0.05, "{v} m/s after {k} steps");
+        }
+        let y = |d| p.debris_place(d).unwrap().w_axis.y;
+        assert!((y(prop) - 0.5).abs() < 0.03, "{}", y(prop));
+        assert!((y(real) - 1.5).abs() < 0.05, "{}", y(real));
+    }
+
+    // The same push in a car's way: a 520 kg table (the `_global_tablea`'s
+    // size) goes ahead of it, and never gives it speed. Correcting the
+    // speeds after Rapier's solve did: wedged on the table, the car was at
+    // 137 m/s in half a second.
+    #[test]
+    fn a_car_driven_into_a_heavy_fake_prop_gains_no_speed() {
+        for (extent, kg) in [((2.53, 0.89, 1.41), 520.0), ((2.89, 1.2, 1.41), 252.0)] {
+            let mut p = Physics::new();
+            floor(&mut p, 1, 0.0, 0.0, 0.0, 200.0);
+            let half = Vec3::new(extent.0, extent.1, extent.2) * 0.5;
+            let prop = p.add_prop_body(
+                &LoosePiece::block(None, Vec3::ZERO, half, kg),
+                Mat4::from_translation(Vec3::Y * (half.y + 0.01)),
+                true,
+            );
+            p.set_debris_fake(prop);
+            let own = p
+                .world
+                .bodies
+                .get(p.debris[prop.0].unwrap())
+                .unwrap()
+                .mass();
+            let car = p.add_vehicle(&car(), Vec3::new(0.0, 0.5, -15.0), 0.0);
+            for _ in 0..360 {
+                let throttle = f32::from(p.vehicle_speed(car) < 12.0);
+                p.drive(
+                    car,
+                    VehicleControls {
+                        throttle,
+                        ..Default::default()
+                    },
+                );
+                p.step(DT);
+                let v = p.vehicle_speed(car);
+                assert!(v < 13.0, "{kg} kg: the car at {v}");
+                // Its own mass outside the step.
+                let m = p
+                    .world
+                    .bodies
+                    .get(p.debris[prop.0].unwrap())
+                    .unwrap()
+                    .mass();
+                assert!((m - own).abs() < 0.01, "{m} of {own}");
+            }
+            let z = p.debris_place(prop).unwrap().w_axis.z;
+            assert!(z > 1.0, "{kg} kg: knocked on, {z}");
+        }
+    }
+
     // 0x82176F38: a person's proxy pushes moving bodies up to its
     // `CharacterStrength` (2500 N by default): a light box goes along
     // with her, a heavy crate doesn't budge, and with no strength

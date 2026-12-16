@@ -258,6 +258,8 @@ pub struct Hanging {
 pub enum Seated {
     Driver,
     Passenger(usize),
+    /// The seat of this name (hashed).
+    Seat(u32),
 }
 
 /// Where a rider of a vehicle placed by `place` (model to world) gets
@@ -274,12 +276,13 @@ pub fn exit_point(spec: Option<&VehicleSpec>, place: Mat4, seated: Seated) -> Ve
         let seat = match seated {
             Seated::Driver => seats.driver()?,
             Seated::Passenger(k) => seats.passenger_seat(k)?,
+            Seated::Seat(name) => seats.seat(name)?,
         };
         s.entrance_at(seats.exit_of(seat)?.name)
     });
     let local = hardpoint.unwrap_or_else(|| {
         let k = match seated {
-            Seated::Driver => 0,
+            Seated::Driver | Seated::Seat(_) => 0,
             Seated::Passenger(k) => k,
         };
         let side = if k % 2 == 0 { 3.0 } else { -3.0 };
@@ -1156,6 +1159,13 @@ impl Flights {
         let f = self.flights.iter().find(|f| f.copter == copter)?;
         let spec = f.model.and_then(|m| self.specs.get(&m));
         Some(exit_point(spec, self.body(f), seated))
+    }
+
+    /// What the delivery's helicopter `copter` is and where it is, once
+    /// its model is in.
+    pub fn copter(&self, copter: u32) -> Option<(&VehicleSpec, Mat4)> {
+        let f = self.flights.iter().find(|f| f.copter == copter)?;
+        Some((self.specs.get(&f.model?)?, self.body(f)))
     }
 
     /// Whether `pilot` is flying a delivery.
@@ -2351,6 +2361,7 @@ mod tests {
             spring_wheels: None,
             material: None,
             path_unseen: Default::default(),
+            bumpers: Default::default(),
             walk: Default::default(),
             turret_shapes: Default::default(),
             turret_mass: None,

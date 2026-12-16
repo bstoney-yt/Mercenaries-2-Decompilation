@@ -277,6 +277,8 @@ pub enum CheatAction {
     Heal,
     TeleportAhead,
     TeleportObjective,
+    /// Turn the vehicle she drives back on its wheels.
+    RightVehicle,
     /// Close this menu and put up the game's own developer cheat menu
     /// (`MrxCheatBootstrap.DisplayOptions`, [`m2_game::cheat`]).
     GameMenu,
@@ -392,6 +394,19 @@ pub fn apply(
             }
             None => "No money until the mission scripts run.".to_owned(),
         }),
+        A::RightVehicle => {
+            let scene = &mut game.scene;
+            let driven = (scene.player.as_ref())
+                .and_then(|p| p.driving)
+                .and_then(|i| scene.vehicles.get(i)?.id);
+            match (driven, scene.world.as_mut()) {
+                (Some(id), Some(world)) => {
+                    world.physics.right_vehicle(id);
+                    Applied::say("Back on its wheels.".to_owned())
+                }
+                _ => Applied::say("She is driving nothing.".to_owned()),
+            }
+        }
         A::GameMenu => match mission.map(|m| m.game_cheat_menu()) {
             Some(Ok(())) => Applied {
                 said: "The game's own cheat menu is up.".to_owned(),
@@ -414,7 +429,7 @@ pub fn apply(
             };
             match to {
                 Some(to) if on_foot => {
-                    game.teleported(from, to);
+                    game.teleported();
                     if let Some(p) = game.scene.player.as_mut() {
                         p.drop_at(to);
                     }

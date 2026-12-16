@@ -296,6 +296,28 @@ impl Social {
         None
     }
 
+    /// Person `who` is ordered to sit at placed object `i`
+    /// ([`crate::orders`]): whether it has a seat for them.
+    pub fn send(
+        &mut self,
+        index: &WorldIndex,
+        source: Option<&mut AssetSource<BufReader<File>>>,
+        people: &mut People,
+        i: usize,
+        who: usize,
+    ) -> bool {
+        let use_of = &index.template_db.social_use;
+        let Some(record) = use_of.get(&index.objects[i].template) else {
+            return false;
+        };
+        let job = self.job(index, source, people, i, who, record.duration);
+        let found = job.is_some();
+        if let Some(job) = job {
+            people.npcs[who].start_use(job);
+        }
+        found
+    }
+
     /// The job of person `who` called over to placed object `i`: its
     /// first seat nobody uses, with a place and a seated clip on their
     /// rig.

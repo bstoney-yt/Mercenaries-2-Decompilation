@@ -37,24 +37,32 @@
 //! - The links' radius is 0.3 ([`m2_engine::physics::LINK_RADIUS`]) and
 //!   their mass 320 kg ([`m2_engine::physics::LINK_MASS`]).
 //!
+//! - What the magnet may take: anything whose main body has mass and is
+//!   no helicopter, whatever it weighs: vehicles, and the props that are
+//!   bodies of their own ([`crate::props::Props::loads_near`]). What it
+//!   finds but can't hook yet it draws the hook to
+//!   ([`m2_engine::winch::Magnet::Draws`]).
+//! - The player's button ([`Winches::press`]): her helicopter's input
+//!   (0x824307C0) sends 0xB422F25E on one press, the d-pad's left, and
+//!   never 0xA4E4316F `WinchRetract`. From the game's texts: the hint
+//!   `[Tutorial.Winch]` names that control `[sswitch]`, the secondary
+//!   weapon's switch (the d-pad's left on foot too), so it is
+//!   [`crate::input::Action::Explosive`] on the keys as on the pad.
+//!
 //! Not here, for want of 360 evidence or of the pieces it needs:
-//! - The player's two buttons (actions 0xA4E4316F `WinchRetract` and
-//!   0xB422F25E, 0x82198118): which key or pad button sends them on the
-//!   PC is not known, so they are not bound (the winch's own
-//!   `press_retract` and `press_deploy` are what they would call).
-//! - Cargo other than vehicles (props, crates, people): the cable hooks
-//!   vehicles' bodies only. The scripts' cargo on their AI flights still
-//!   hangs as [`crate::flights`] carries it.
+//! - People as cargo: whether their kind (1) says it may be carried
+//!   (its vtable +0xC0) has not been read.
 //! - A hardpoint record's own link radius (+0x1F4).
 
 use std::collections::HashMap;
 
 use m2_engine::physics::{CableId, LINK_MASS, LINK_RADIUS, frame_steps};
 use m2_engine::winch::{
-    Change, ConnectPoint, DEPLOY_RAY, MAGNET_WAIT, MagnetCandidate, Winch, WinchParams, WinchState,
+    Change, ConnectPoint, DEPLOY_RAY, MAGNET_PULL, MAGNET_SEARCH, MAGNET_WAIT, Magnet,
+    MagnetCandidate, Winch, WinchParams, WinchState,
 };
 use m2_engine::{DebrisId, Physics, VehicleId};
-use m2_math::glam::Vec3;
+use m2_math::glam::{Mat4, Vec3};
 
 /// One helicopter's winch.
 #[derive(Clone, Debug)]
@@ -67,22 +75,49 @@ pub struct HeliWinch {
     cable: Option<CableId>,
     /// What hangs on it.
     cargo: Option<VehicleId>,
-    /// A loose body hanging on it instead (a delivery's crate).
+    /// A loose body hanging on it instead (a delivery's crate, a prop).
     held: Option<DebrisId>,
+    /// That body's prop, when its magnet took one of the world's.
+    prop: Option<u32>,
     /// How long it has hung empty while out (+0x168), s.
     empty: f32,
     /// The cargo it has let go of since [`Winches::take_dropped`] last
     /// asked (0x82195FF8).
     dropped: Vec<VehicleId>,
+    /// The props it has let go of, likewise ([`Winches::take_freed`]).
+    freed: Vec<u32>,
 }
 
-/// Something a winch might take: a vehicle in play, its `ConnectPoint`s
+/// What hangs, or might: a vehicle, or a prop by its entity and body.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Load {
+    Vehicle(VehicleId),
+    Prop(u32, DebrisId),
+}
+
+impl Load {
+    fn place(self, physics: &Physics) -> Option<Mat4> {
+        match self {
+            Self::Vehicle(id) => physics.vehicle_transform(id),
+            Self::Prop(_, id) => physics.debris_place(id),
+        }
+    }
+
+    fn within(self, physics: &Physics, at: Vec3, reach: f32) -> bool {
+        match self {
+            Self::Vehicle(id) => physics.vehicle_within(id, at, reach),
+            Self::Prop(_, id) => physics.debris_within(id, at, reach),
+        }
+    }
+}
+
+/// Something a winch might take: what is in play, its `ConnectPoint`s
 /// with where each one's node is in its space (`None`: its model lacks
 /// it), and whether it may be carried at all (no helicopter, kind 4;
 /// every vehicle's vtable +0xC0, 0x822A2F80, answers yes).
 #[derive(Clone, Debug)]
 pub struct Cargo {
-    pub id: VehicleId,
+    pub id: Load,
     pub points: Vec<(ConnectPoint, Option<Vec3>)>,
     pub carriable: bool,
 }
@@ -97,6 +132,9 @@ pub struct Winches {
     nodes: HashMap<u32, Vec<(u32, Vec3)>>,
     /// The cargo (guids) the scripts were told hangs on a winch.
     told: std::collections::HashSet<u32>,
+    /// The props (entities) let go of since
+    /// [`take_freed`](Self::take_freed).
+    freed: Vec<u32>,
 }
 
 impl Winches {
@@ -110,8 +148,10 @@ impl Winches {
             cable: None,
             cargo: None,
             held: None,
+            prop: None,
             empty: 0.0,
             dropped: Vec::new(),
+            freed: Vec::new(),
         });
     }
 
@@ -121,6 +161,53 @@ impl Winches {
         self.by_vehicle
             .values_mut()
             .flat_map(|w| std::mem::take(&mut w.dropped))
+            .collect()
+    }
+
+    /// Her winch button (0xB422F25E, 0x82198118): pays out, or drops what
+    /// hangs on a cable reeled in short, or reels in. Answers the state it
+    /// goes to; `None`: the helicopter has no winch.
+    pub fn press(&mut self, physics: &mut Physics, id: VehicleId) -> Option<WinchState> {
+        let w = self.by_vehicle.get_mut(&id)?;
+        let c = w.winch.press_deploy();
+        apply(physics, id, w, c);
+        Some(w.winch.state)
+    }
+
+    /// `id`'s winch: its bone in the helicopter's space, and how long its
+    /// cable is paid out. `None`: it has none (yet).
+    pub fn rig(&self, id: VehicleId) -> Option<(Vec3, f32)> {
+        let w = self.by_vehicle.get(&id)?;
+        Some((w.at, w.params.length))
+    }
+
+    /// The props hanging on winches: each entity, and whose winch.
+    pub fn props_held(&self) -> Vec<(u32, VehicleId)> {
+        (self.by_vehicle.iter())
+            .filter_map(|(&id, w)| Some((w.prop?, id)))
+            .collect()
+    }
+
+    /// The props let go of since the last call.
+    pub fn take_freed(&mut self) -> Vec<u32> {
+        let now = self
+            .by_vehicle
+            .values_mut()
+            .flat_map(|w| std::mem::take(&mut w.freed));
+        let mut out: Vec<u32> = now.collect();
+        out.append(&mut self.freed);
+        out
+    }
+
+    /// Where each winch whose magnet could look now has its hook, and how
+    /// far it looks, m.
+    pub fn searches(&self, physics: &Physics) -> Vec<(Vec3, f32)> {
+        (self.by_vehicle.values())
+            .filter(|w| ready(w))
+            .filter_map(|w| {
+                let hook = physics.cable_hook(w.cable?)?;
+                Some((hook, w.params.magnet_radius * MAGNET_SEARCH))
+            })
             .collect()
     }
 
@@ -157,17 +244,18 @@ impl Winches {
         let candidate = MagnetCandidate {
             id: 0,
             at,
+            near: at.distance(hook) <= w.params.magnet_radius * MAGNET_SEARCH,
             eligible: true,
         };
-        m2_engine::winch::magnet(
+        let found = m2_engine::winch::magnet(
             &w.winch,
             w.empty,
             w.params.magnet_radius,
             hook,
             t.transform_point3(w.at),
             &[candidate],
-        )
-        .is_some()
+        );
+        matches!(found, Some(Magnet::Takes(..)))
     }
 
     /// `id`'s winch's state.
@@ -263,15 +351,22 @@ impl Winches {
         physics: &mut Physics,
         dt: f32,
         cargo: &[Cargo],
-    ) -> Vec<(VehicleId, VehicleId)> {
+    ) -> Vec<(VehicleId, Load)> {
         let mut took = Vec::new();
         let (n, each) = frame_steps(dt);
         for _ in 0..n {
             for (&id, w) in &mut self.by_vehicle {
+                // What hung on it is gone from play (broken, taken away).
+                if w.cargo
+                    .is_some_and(|c| physics.vehicle_transform(c).is_none())
+                    || w.held.is_some_and(|h| physics.debris_place(h).is_none())
+                {
+                    let_go(physics, w);
+                }
                 w.winch.ground_below = ground_below(physics, id, w);
                 let c = w.winch.step_state(each);
                 apply(physics, id, w, c);
-                if let Some(taken) = magnet(physics, id, w, cargo) {
+                if let Some(taken) = magnet(physics, id, w, cargo, each) {
                     took.push((id, taken));
                 }
                 if w.cargo.is_none() && w.held.is_none() && w.winch.state != WinchState::Retracted {
@@ -287,7 +382,15 @@ impl Winches {
 
     /// Lets the winches of vehicles gone from play go.
     pub fn retain(&mut self, live: impl Fn(VehicleId) -> bool) {
-        self.by_vehicle.retain(|&id, _| live(id));
+        let freed = &mut self.freed;
+        self.by_vehicle.retain(|&id, w| {
+            let stays = live(id);
+            if !stays {
+                freed.append(&mut w.freed);
+                freed.extend(w.prop.take());
+            }
+            stays
+        });
         self.seen.retain(|&id| live(id));
     }
 }
@@ -333,6 +436,7 @@ fn let_go(physics: &mut Physics, w: &mut HeliWinch) {
     if w.held.take().is_some() {
         w.empty = 0.0;
     }
+    w.freed.extend(w.prop.take());
     w.winch.cargo = false;
 }
 
@@ -343,10 +447,13 @@ fn hang_point(physics: &Physics, cargo: &Cargo, hook: Vec3) -> Option<Vec3> {
     if !cargo.carriable {
         return None;
     }
-    let t = physics.vehicle_transform(cargo.id)?;
+    let t = cargo.id.place(physics)?;
     match m2_engine::winch::hang_point(&cargo.points, hook, |p| t.transform_point3(p))? {
         Some(at) => Some(at),
-        None => physics.cargo_hang_point(cargo.id, hook),
+        None => match cargo.id {
+            Load::Vehicle(id) => physics.cargo_hang_point(id, hook),
+            Load::Prop(_, id) => physics.debris_hang_point(id, hook),
+        },
     }
 }
 
@@ -366,43 +473,60 @@ fn hook_on(physics: &mut Physics, w: &mut HeliWinch, cargo: &Cargo) -> bool {
         return false;
     };
     let_go(physics, w);
-    if !physics.cable_attach(cable, cargo.id, at) {
-        return false;
+    match cargo.id {
+        Load::Vehicle(id) => {
+            if !physics.cable_attach(cable, id, at) {
+                return false;
+            }
+            w.cargo = Some(id);
+        }
+        Load::Prop(entity, id) => {
+            if !physics.cable_attach_debris(cable, id, at) {
+                return false;
+            }
+            w.held = Some(id);
+            w.prop = Some(entity);
+        }
     }
-    w.cargo = Some(cargo.id);
     w.winch.cargo = true;
     true
 }
 
 /// 0x82197710: the magnet takes the nearest eligible thing under the
 /// hook ([`m2_engine::winch::magnet`]), its hang point as the hook
-/// would take it.
+/// would take it, or draws the hook to it through this step of `dt`.
 fn magnet(
     physics: &mut Physics,
     id: VehicleId,
     w: &mut HeliWinch,
     cargo: &[Cargo],
-) -> Option<VehicleId> {
+    dt: f32,
+) -> Option<Load> {
     if !ready(w) {
         return None;
     }
-    let hook = physics.cable_hook(w.cable?)?;
+    let cable = w.cable?;
+    let hook = physics.cable_hook(cable)?;
+    let reach = w.params.magnet_radius * MAGNET_SEARCH;
     let winch = physics.vehicle_transform(id)?.transform_point3(w.at);
-    let others: Vec<&Cargo> = cargo.iter().filter(|c| c.id != id).collect();
+    let others: Vec<&Cargo> = (cargo.iter())
+        .filter(|c| c.id != Load::Vehicle(id))
+        .collect();
     let candidates: Vec<MagnetCandidate> = others
         .iter()
         .enumerate()
         .filter_map(|(i, c)| {
-            let t = physics.vehicle_transform(c.id)?;
+            let t = c.id.place(physics)?;
             let at = hang_point(physics, c, hook);
             Some(MagnetCandidate {
                 id: i as u32,
                 at: at.map_or(t.w_axis.truncate(), |a| t.transform_point3(a)),
+                near: c.id.within(physics, hook, reach),
                 eligible: at.is_some(),
             })
         })
         .collect();
-    let (i, _) = m2_engine::winch::magnet(
+    let found = m2_engine::winch::magnet(
         &w.winch,
         w.empty,
         w.params.magnet_radius,
@@ -410,8 +534,16 @@ fn magnet(
         winch,
         &candidates,
     )?;
-    let c = others[i as usize];
-    hook_on(physics, w, c).then_some(c.id)
+    match found {
+        Magnet::Takes(i, _) => {
+            let c = others[i as usize];
+            hook_on(physics, w, c).then_some(c.id)
+        }
+        Magnet::Draws(way) => {
+            physics.cable_pull_hook(cable, way * MAGNET_PULL, dt);
+            None
+        }
+    }
 }
 
 /// Carries out what a step or a press asks of the cable.
@@ -555,7 +687,7 @@ mod tests {
         let load = p.add_vehicle(&spec, Vec3::new(50.0, 0.0, 0.0), 0.0);
         p.hold_vehicle(load, true);
         let cargo = [Cargo {
-            id: load,
+            id: Load::Vehicle(load),
             points: Vec::new(),
             carriable: true,
         }];
@@ -578,7 +710,7 @@ mod tests {
         let load2 = p.add_vehicle(&spec, hook - Vec3::Y * (top + 0.5), 0.0);
         p.hold_vehicle(load2, true);
         let cargo = [Cargo {
-            id: load2,
+            id: Load::Vehicle(load2),
             points: Vec::new(),
             carriable: true,
         }];
@@ -590,7 +722,7 @@ mod tests {
             }
             p.step_frame(1.0 / 60.0);
         }
-        assert_eq!(took, vec![(id, load2)]);
+        assert_eq!(took, vec![(id, Load::Vehicle(load2))]);
         // The scripts hear of it once, and once it goes.
         assert!(!ws.told(9, true));
         assert!(ws.told(9, true));
@@ -608,10 +740,106 @@ mod tests {
         assert!(ws.take_dropped().is_empty());
         // A helicopter is never taken.
         let cargo = [Cargo {
-            id: load2,
+            id: Load::Vehicle(load2),
             points: Vec::new(),
             carriable: false,
         }];
         assert!(!ws.attach(&mut p, id, &cargo[0]));
+    }
+
+    /// PmcCon013's task, flown: a prop asleep on the ground under a
+    /// hovering helicopter is drawn to, hooked by nothing but the button
+    /// and the magnet, carried onto a block `block` high, dropped there
+    /// with the button, and lies still. The prop's height over where it
+    /// lay for each quarter second of its last four.
+    fn stack(piece: &m2_engine::physics::LoosePiece, params: WinchParams, block: f32) -> Vec<f32> {
+        const DT: f32 = 1.0 / 60.0;
+        let mut p = Physics::new();
+        for (key, half, at) in [
+            (1, Vec3::new(40.0, 0.5, 40.0), Vec3::new(0.0, -0.5, 0.0)),
+            (
+                2,
+                Vec3::new(3.0, block * 0.5, 3.0),
+                Vec3::new(10.0, block * 0.5, 0.0),
+            ),
+        ] {
+            p.add_static(
+                m2_engine::StaticKey::Object(key),
+                &m2_engine::CollisionShape::cuboid(half),
+                at,
+                m2_math::glam::Quat::IDENTITY,
+            );
+        }
+        let heli = heli(&mut p);
+        let start = piece.from_model.inverse();
+        let body = p.add_prop_body(piece, start, true);
+        p.step_frame(DT);
+        let load = Load::Prop(0xf9910, body);
+        let cargo = [Cargo {
+            id: load,
+            points: Vec::new(),
+            carriable: true,
+        }];
+        let low = p.debris_place(body).unwrap().w_axis.y;
+        let top = (p.debris_hang_point(body, Vec3::Y * 50.0).unwrap()).y;
+        // The hook `length` under it comes down to a metre over the top,
+        // off to one side.
+        let over = params.length + 1.0;
+        let mut ws = Winches::default();
+        ws.add(heli, params, Vec3::ZERO);
+        let mut at = Vec3::new(0.8, top + over, 0.0);
+        let mut fly = |ws: &mut Winches, p: &mut Physics, to: Vec3, seconds: f32| {
+            let mut took = Vec::new();
+            for _ in 0..(seconds / DT) as usize {
+                at += (to - at).clamp_length_max(3.0 * DT);
+                p.place_vehicle(heli, at, m2_math::glam::Quat::IDENTITY);
+                took.extend(ws.step(p, DT, &cargo));
+                p.step_frame(DT);
+            }
+            took
+        };
+        fly(&mut ws, &mut p, Vec3::new(0.8, top + over, 0.0), 0.5);
+        assert_eq!(ws.press(&mut p, heli), Some(WinchState::Deploying));
+        let took = fly(&mut ws, &mut p, Vec3::new(0.8, top + over, 0.0), 8.0);
+        assert_eq!(took, vec![(heli, load)]);
+        assert_eq!(ws.props_held(), vec![(0xf9910, heli)]);
+        // It hangs still a while, then goes with the helicopter.
+        let high = block + 4.0 + over;
+        fly(&mut ws, &mut p, Vec3::new(0.0, high, 0.0), 12.0);
+        let hung = p.debris_place(body).unwrap().w_axis.y;
+        assert!(hung > block + 1.0, "carried up to {hung}");
+        fly(&mut ws, &mut p, Vec3::new(10.0, high, 0.0), 12.0);
+        let rest = block + top - low + params.length + 0.5;
+        fly(&mut ws, &mut p, Vec3::new(10.0, rest, 0.0), 12.0);
+        // The button lets it go, then reels the empty cable in.
+        ws.press(&mut p, heli);
+        assert!(ws.props_held().is_empty());
+        assert_eq!(ws.take_freed(), vec![0xf9910]);
+        assert_eq!(ws.press(&mut p, heli), Some(WinchState::Retracting));
+        fly(&mut ws, &mut p, Vec3::new(10.0, rest, 0.0), 6.0);
+        (0..16)
+            .map(|_| {
+                fly(&mut ws, &mut p, Vec3::new(10.0, high, 0.0), 0.25);
+                p.debris_place(body).unwrap().w_axis.y - low
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_crate_is_hooked_carried_and_stacked_with_the_one_button() {
+        let piece = m2_engine::physics::LoosePiece::block(
+            None,
+            Vec3::new(0.0, 0.5, 0.0),
+            Vec3::splat(0.5),
+            200.0,
+        );
+        let params = WinchParams {
+            magnet_radius: 2.0,
+            ..params()
+        };
+        let heights = stack(&piece, params, 6.0);
+        // Over 5 m up and not moving at all, as `PollHeight` asks.
+        assert!(heights.iter().all(|h| *h > 5.0), "{heights:?}");
+        assert!(heights.windows(2).all(|w| w[0] == w[1]), "{heights:?}");
     }
 }
