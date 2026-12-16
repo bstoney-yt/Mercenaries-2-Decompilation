@@ -2218,6 +2218,9 @@ impl ScriptWorld {
         let gone = self.objects.remove(&guid);
         if let Some(o) = &gone {
             self.hib.forget(guid);
+            // What held of it goes with it: its layer loaded again (a
+            // Retry's) brings a fresh one under the same guid.
+            self.sunk.remove(&guid);
             let key = name_key(&o.name);
             self.names_stepped(kept, |by| {
                 if let Some(at) = by.get_mut(&key) {
@@ -11059,6 +11062,21 @@ mod tests {
             world.borrow().physics_event(7, "vehiclesinking"),
             Some(true)
         );
+    }
+
+    /// A vehicle that sank and went with its layer comes back afloat: its
+    /// `VehicleSinking` watcher doesn't go off at once (OilCon021's mail
+    /// truck after a Retry).
+    #[test]
+    fn a_sunk_vehicle_loaded_again_has_not_sunk() {
+        let (_host, world) = setup();
+        let mut w = world.borrow_mut();
+        w.insert(77, Object::new("MailTruck", [0.0; 3]));
+        w.sunk.insert(77);
+        assert_eq!(w.physics_event(77, "vehiclesinking"), Some(true));
+        w.take_object(77);
+        w.insert(77, Object::new("MailTruck", [0.0; 3]));
+        assert_eq!(w.physics_event(77, "vehiclesinking"), Some(false));
     }
 
     #[test]
