@@ -2666,6 +2666,15 @@ impl ScriptWorld {
     ///
     /// The same pass finds who rides something, for [`Self::riders`].
     pub fn update_hibernation(&mut self) {
+        let since = std::time::Instant::now();
+        self.update_hibernation_by(|| since.elapsed().as_secs_f32() * 1.0e6);
+    }
+
+    /// [`Self::update_hibernation`] with the wakes' budget spent by
+    /// `clock`, which reads in microseconds: real time in play. How many
+    /// wake in one update then depends on how busy the machine is, so the
+    /// tests that count them give a clock of their own.
+    fn update_hibernation_by(&mut self, clock: impl Fn() -> f32) {
         let fresh = std::mem::take(&mut self.fresh);
         // Each object's template `Distance`, looked up once: the template
         // it was placed as, else the one it is named after. Only objects
@@ -2769,7 +2778,7 @@ impl ScriptWorld {
         // is resident), and its attached objects are. Here the game names
         // those still reading their model ([`Self::unready`]); the
         // watchdog forces the rest.
-        let start = std::time::Instant::now();
+        let start = clock();
         let unready = &self.unready;
         static HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         if let Some(g) = queue.pending().find(|g| unready.contains(g))
@@ -2779,7 +2788,7 @@ impl ScriptWorld {
         }
         let frame = queue.frame(
             |g, force| force || !unready.contains(&g),
-            || start.elapsed().as_secs_f32() * 1.0e6,
+            || clock() - start,
             false,
         );
         for g in frame.woken {
@@ -7933,24 +7942,29 @@ mod tests {
     fn objects_far_from_the_player_hibernate_and_wake_as_she_nears() {
         let (_host, world) = setup();
         let mut w = world.borrow_mut();
-        w.update_hibernation();
+        w.update_hibernation_by(STILL);
         assert!(w.is_awake(50));
         // Without hibernation data: 1.2 x 100 m (`Hib_RadiusFor`).
         let far = HIBERNATION_DISTANCE * HIBERNATION_SCALE + 5.0;
         assert!((far - 125.0).abs() < 1e-3);
         // Just past the distance: still awake (the margin), then asleep.
         *w.objects.get_mut(&1).unwrap().position = [far, 0.0, 0.0];
-        w.update_hibernation();
+        w.update_hibernation_by(STILL);
         assert!(w.is_awake(50));
         *w.objects.get_mut(&1).unwrap().position = [far + HIBERNATION_MARGIN, 0.0, 0.0];
-        w.update_hibernation();
+        w.update_hibernation_by(STILL);
         assert!(!w.is_awake(50));
         // She keeps hers.
         assert!(w.is_awake(1));
         *w.objects.get_mut(&1).unwrap().position = [far - 10.0, 0.0, 0.0];
-        w.update_hibernation();
+        w.update_hibernation_by(STILL);
         assert!(w.is_awake(50));
     }
+
+    /// A clock that stands still, for [`ScriptWorld::update_hibernation_by`]:
+    /// the wakes cost nothing, so all that are ready wake at once, however
+    /// busy the machine running the tests is.
+    const STILL: fn() -> f32 = || 0.0;
 
     /// The hibernation pass as it was before it tested the distance
     /// first, over a copy of the objects, kept to check the new one
@@ -8039,7 +8053,7 @@ mod tests {
             let mut before = w.objects.clone();
             let fresh = w.fresh.clone();
             let mut riders = hibernation_as_before(&w, &mut before, &fresh);
-            w.update_hibernation();
+            w.update_hibernation_by(STILL);
             riders.sort_unstable();
             assert_eq!(riders, w.riders, "step {step}");
             let changed = w
@@ -8051,6 +8065,30 @@ mod tests {
             // Move her for the next round.
             w.objects.get_mut(&1).unwrap().position[0] += 90.0;
         }
+    }
+
+    // The budget by a clock of the test's own, 400 us on at each look: two
+    // and no more of five near her wake in the first update, the rest in
+    // the next, and none is lost.
+    #[test]
+    fn wakes_over_the_budget_wait_for_the_next_update() {
+        let (_host, world) = setup();
+        let mut w = world.borrow_mut();
+        for g in 2000..2005 {
+            let mut o = Object::new("thing", [5.0, 0.0, 5.0]);
+            *o.awake = false;
+            w.insert(g, o);
+        }
+        let reads = std::cell::Cell::new(0u16);
+        let slow = || {
+            reads.set(reads.get() + 1);
+            f32::from(reads.get()) * 400.0
+        };
+        let awake = |w: &ScriptWorld| (2000..2005).filter(|&g| w.is_awake(g)).count();
+        w.update_hibernation_by(slow);
+        assert_eq!((awake(&w), w.wake_queue.len()), (2, 3));
+        w.update_hibernation_by(slow);
+        assert_eq!((awake(&w), w.wake_queue.len()), (5, 0));
     }
 
     // The compact list against the pass over every object while objects
@@ -8126,7 +8164,7 @@ mod tests {
             }
             let mut before = w.objects.clone();
             let mut riders = hibernation_as_before(&w, &mut before, &[]);
-            w.update_hibernation();
+            w.update_hibernation_by(STILL);
             riders.sort_unstable();
             assert_eq!(riders, w.riders, "step {step}");
             let differ: Vec<u32> = w
@@ -8148,17 +8186,17 @@ mod tests {
         let mut w = world.borrow_mut();
         let far = HIBERNATION_DISTANCE * HIBERNATION_SCALE + HIBERNATION_MARGIN + 5.0;
         *w.objects.get_mut(&1).unwrap().position = [far, 0.0, 0.0];
-        w.update_hibernation();
+        w.update_hibernation_by(STILL);
         assert!(!w.is_awake(50));
         w.unready.insert(50);
         *w.objects.get_mut(&1).unwrap().position = [10.0, 0.0, 0.0];
         for _ in 0..3 {
-            w.update_hibernation();
+            w.update_hibernation_by(STILL);
             assert!(!w.is_awake(50));
             assert!(w.wake_queue.is_pending(50));
         }
         w.unready.clear();
-        w.update_hibernation();
+        w.update_hibernation_by(STILL);
         assert!(w.is_awake(50));
     }
 
@@ -8171,13 +8209,13 @@ mod tests {
         let mut w = world.borrow_mut();
         w.template_hibernation.insert("tower".into(), 250);
         w.template_hibernation.insert("mill".into(), 40);
-        w.update_hibernation();
-        w.update_hibernation();
+        w.update_hibernation_by(STILL);
+        w.update_hibernation_by(STILL);
         w.insert(80, Object::new("Tower", [0.0; 3]));
-        w.update_hibernation();
+        w.update_hibernation_by(STILL);
         assert_eq!(w.objects[&80].hibernation_distance(), 250.0);
         w.objects.insert(81, Object::new("Mill", [0.0; 3]));
-        w.update_hibernation();
+        w.update_hibernation_by(STILL);
         assert_eq!(w.objects[&81].hibernation_distance(), 40.0);
     }
 
@@ -8190,7 +8228,7 @@ mod tests {
         let name = w.objects[&50].name.to_ascii_lowercase();
         w.template_hibernation.insert(name, 50);
         w.placed_hibernation.insert(50, 300);
-        w.update_hibernation();
+        w.update_hibernation_by(STILL);
         assert_eq!(w.objects[&50].hibernation_distance(), 300.0);
         assert!((w.objects[&50].wake_radius() - 360.0).abs() < 1e-3);
     }
@@ -8232,18 +8270,18 @@ mod tests {
         *w.objects.get_mut(&50).unwrap().hibernation_distance = Some(300);
         let gone = HIBERNATION_DISTANCE * HIBERNATION_SCALE + HIBERNATION_MARGIN + 20.0;
         *w.objects.get_mut(&1).unwrap().position = [gone, 0.0, 0.0];
-        w.update_hibernation();
+        w.update_hibernation_by(STILL);
         assert!(w.is_awake(50));
         // 1.2 x 300 = 360 m, flat: height doesn't count.
         *w.objects.get_mut(&1).unwrap().position = [359.0, 500.0, 0.0];
-        w.update_hibernation();
+        w.update_hibernation_by(STILL);
         assert!(w.is_awake(50));
         *w.objects.get_mut(&1).unwrap().position = [360.0 + HIBERNATION_MARGIN + 1.0, 0.0, 0.0];
-        w.update_hibernation();
+        w.update_hibernation_by(STILL);
         assert!(!w.is_awake(50));
         // It wakes at its own radius, not the usual one.
         *w.objects.get_mut(&1).unwrap().position = [355.0, 0.0, 0.0];
-        w.update_hibernation();
+        w.update_hibernation_by(STILL);
         assert!(w.is_awake(50));
     }
 
@@ -8260,12 +8298,12 @@ mod tests {
         // 1.2 x 50 = 60 m from her: the template's wakes, so does the
         // scripts' 240 m one.
         *w.objects.get_mut(&1).unwrap().position = [59.0, 0.0, 0.0];
-        w.update_hibernation();
+        w.update_hibernation_by(STILL);
         assert!(w.is_awake(7000) && w.is_awake(7001));
         assert_eq!(w.objects[&7000].hibernation_distance(), 50.0);
         // Past 60 + 7: the template's sleeps; the scripts' holds.
         *w.objects.get_mut(&1).unwrap().position = [68.0, 0.0, 0.0];
-        w.update_hibernation();
+        w.update_hibernation_by(STILL);
         assert!(!w.is_awake(7000) && w.is_awake(7001));
     }
 
@@ -8297,12 +8335,12 @@ mod tests {
         // She is far from the car: it sleeps, and so do its rider and his
         // gun, though she stands by them.
         *w.objects.get_mut(&1).unwrap().position = [900.0, 0.0, 0.0];
-        w.update_hibernation();
+        w.update_hibernation_by(STILL);
         assert!(!w.is_awake(7100) && !w.is_awake(7101) && !w.is_awake(7102));
         // She comes within 120 m of the car: it wakes through the queue,
         // and they with it.
         *w.objects.get_mut(&1).unwrap().position = [110.0, 0.0, 0.0];
-        w.update_hibernation();
+        w.update_hibernation_by(STILL);
         assert!(w.wake_queue.is_empty());
         assert!(w.is_awake(7100) && w.is_awake(7101) && w.is_awake(7102));
     }
@@ -8332,10 +8370,10 @@ mod tests {
         *w.objects.get_mut(&1).unwrap().position = [0.0; 3];
         let far = [0.0, 80.0, 175.0];
         let copter = w.spawn("Alouette3 Transport (VZA Intro) (Driver)".into(), far, 0.0);
-        w.update_hibernation();
+        w.update_hibernation_by(STILL);
         assert!(w.is_awake(copter));
         // After that look it sleeps as anything that far off does.
-        w.update_hibernation();
+        w.update_hibernation_by(STILL);
         assert!(!w.is_awake(copter));
     }
 
@@ -9399,7 +9437,7 @@ mod tests {
         assert_eq!(seen(&host), ["in"]);
         // Out again, and the list made afresh by the next hibernation pass.
         *world.borrow_mut().objects.get_mut(&250).unwrap().vehicle = None;
-        world.borrow_mut().update_hibernation();
+        world.borrow_mut().update_hibernation_by(STILL);
         events.update_shared(0.1, &world);
         assert_eq!(seen(&host), ["in", "out"]);
     }
