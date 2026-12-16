@@ -486,6 +486,10 @@ pub struct VehicleSpec {
     /// the 534 vehicle templates with a hull set have a flags 0x28 shape
     /// in it (layer 11), a HMMWV's or a motorbike's.
     pub path_unseen: std::sync::Arc<[usize]>,
+    /// Which of [`shapes`](Self::shapes) are its bumper's (their index):
+    /// those on [`crate::collision_layers::BUMPER_LAYER`], which meet
+    /// props, vehicles and people but no terrain and no building.
+    pub bumpers: std::sync::Arc<[usize]>,
     /// For a boat: which of its [`shapes`](Self::shapes) a person stands
     /// on and walks into, and how ([`Walk`]). Empty for any other vehicle.
     pub walk: std::sync::Arc<Walk>,
@@ -610,7 +614,7 @@ fn chassis_shapes(
     model: &Model<'_>,
     base: &[u8],
 ) -> (
-    Vec<(Vec<Vec3>, bool)>,
+    Vec<(Vec<Vec3>, u32)>,
     bool,
     Option<crate::physics::BodyMaterial>,
 ) {
@@ -1216,6 +1220,7 @@ impl VehicleSpec {
             spring_wheels: None,
             material: None,
             path_unseen: Default::default(),
+            bumpers: Default::default(),
             walk: Default::default(),
             turret_shapes: Default::default(),
             turret_mass: None,
@@ -1542,6 +1547,7 @@ impl VehicleSpec {
     /// With its model's intact chassis body ([`Chassis::of`] its resident
     /// asset `base`) and that body's shapes (`model`'s).
     pub fn with_chassis(mut self, model: &Model<'_>, base: &[u8]) -> Self {
+        use crate::collision_layers as layers;
         self.chassis = Chassis::of(base);
         let (shapes, hull, material) = chassis_shapes(model, base);
         self.material = material;
@@ -1576,12 +1582,14 @@ impl VehicleSpec {
         // all of them (a trailer's wheels' shapes too). No record field
         // changes that.
         let _ = hull;
-        self.path_unseen = shapes
-            .iter()
-            .enumerate()
-            .filter(|(_, (_, seen))| !seen)
-            .map(|(i, _)| i)
-            .collect();
+        let on = |pick: &dyn Fn(u32) -> bool| {
+            (shapes.iter().enumerate())
+                .filter(|(_, (_, layer))| pick(*layer))
+                .map(|(i, _)| i)
+                .collect()
+        };
+        self.path_unseen = on(&|l| !layers::seen_by(layers::PATH_MASK, l));
+        self.bumpers = on(&|l| l == layers::BUMPER_LAYER);
         self.shapes = shapes.into_iter().map(|(v, _)| v).collect();
         self.walk = std::sync::Arc::new(if self.is_boat() {
             chassis_walk(model, base)
@@ -2278,6 +2286,7 @@ mod tests {
             spring_wheels: None,
             material: None,
             path_unseen: Default::default(),
+            bumpers: Default::default(),
             walk: Default::default(),
             turret_shapes: Default::default(),
             turret_mass: None,

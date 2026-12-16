@@ -3770,6 +3770,7 @@ mod tests {
             spring_wheels: None,
             material: None,
             path_unseen: Default::default(),
+            bumpers: Default::default(),
             walk: Default::default(),
             turret_shapes: Default::default(),
             turret_mass: None,

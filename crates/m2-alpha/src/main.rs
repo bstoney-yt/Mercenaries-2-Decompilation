@@ -700,6 +700,9 @@ struct Options {
     /// `--prop-bodies-check`: props that come loose whole as bodies of
     /// their own from the start (gap P7, [`prop_bodies_check`]).
     prop_bodies_check: bool,
+    /// `--low-box`: `--prop-bodies-check` drives at a box too low for the
+    /// car's hull to meet ([`clear_run`]).
+    low_box: bool,
     /// `--parked-settle-check`: the layers' parked vehicles, placed as
     /// authored, keep to their authored pose ([`parked_settle_check`]).
     parked_settle_check: bool,
@@ -1203,6 +1206,11 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
                 o.mission = true;
             }
             "--prop-bodies-check" => {
+                o.prop_bodies_check = true;
+                o.drive = true;
+            }
+            "--low-box" => {
+                o.low_box = true;
                 o.prop_bodies_check = true;
                 o.drive = true;
             }
@@ -9794,7 +9802,7 @@ fn drive_for_screenshot(
         return board_for_check(game, options, tick);
     }
     if options.prop_bodies_check {
-        return prop_bodies_check(backend, game, fov, aspect, tick);
+        return prop_bodies_check(backend, game, fov, aspect, tick, options.low_box);
     }
     if options.parked_settle_check {
         return parked_settle_check(
@@ -18764,6 +18772,13 @@ mod gravity_check_tests {
 /// it goes (props stream in only so), and if she is at no wheel (the
 /// check runs before `--drive` seats her) she takes the nearest land
 /// vehicle standing, logged.
+///
+/// With `--low-box` the prop is one too low for the car's hull to meet
+/// (its top [`LOW_TOP`] off the ground: town boxes of 0.44 m, which cars
+/// went over untouched before they had their bumper shapes), the car the
+/// nearest Valiant or M151 that has a bumper shape, and the line
+/// `prop-bodies-check: low box: PASS`, which also wants the car to stay
+/// upright.
 /// How long `--parked-settle-check` watches, seconds, and how long after
 /// its placing each vehicle is judged.
 const SETTLE_WATCH: f32 = 45.0;
@@ -19302,12 +19317,204 @@ fn parked_settle_check(
     Ok(())
 }
 
+/// How far off the ground the top of `--low-box`'s prop may be, metres:
+/// under a Valiant's hull (from 0.68 m up), over its bumper's lower edge.
+const LOW_TOP: std::ops::RangeInclusive<f32> = 0.3..=0.6;
+
+/// A prop's body with 12 m of open ground before it.
+struct Run {
+    /// Its key among the bodies looked at.
+    key: u32,
+    id: m2_engine::DebrisId,
+    at: m2_math::glam::Vec3,
+    /// The way to drive at it, level.
+    way: m2_math::glam::Vec3,
+    /// The ground 12 m short of it.
+    start: m2_math::glam::Vec3,
+    /// How far off the ground its top is, m.
+    top: f32,
+}
+
+/// The first of `near` (key, body, place) with a clear run at it: 12 m of
+/// open ground short of it (the q740c run put the car among a town's walls
+/// and it never moved), from any of eight sides. `low`: one whose top is in
+/// [`LOW_TOP`], with nothing on it; else one that stands to bonnet height.
+fn clear_run(
+    physics: &m2_engine::Physics,
+    near: impl Iterator<Item = (u32, m2_engine::DebrisId, m2_math::glam::Vec3)>,
+    low: bool,
+) -> Option<Run> {
+    use m2_math::glam::Vec3;
+    let ground = |x: f32, z: f32, from: f32| {
+        physics
+            .cast_ray(Vec3::new(x, from + 20.0, z), Vec3::NEG_Y, 60.0)
+            .map(|(d, _)| from + 20.0 - d)
+    };
+    for (key, id, at) in near {
+        for k in 0..8 {
+            let a = k as f32 * std::f32::consts::FRAC_PI_4;
+            let way = Vec3::new(a.sin(), 0.0, a.cos());
+            let start = at - way * 12.0;
+            let Some(floor) = ground(start.x, start.z, at.y) else {
+                continue;
+            };
+            // Level enough, and at bonnet height nothing in the way until
+            // the prop itself, which stands that tall: the car's hull, 0.68 m
+            // up, passed over a 0.44 m box (the ff7b676e run).
+            if (floor - at.y).abs() > 1.5 {
+                continue;
+            }
+            let start = Vec3::new(start.x, floor, start.z);
+            let top = ground(at.x, at.z, at.y).map_or(0.0, |y| y - floor);
+            if low && !LOW_TOP.contains(&top) {
+                continue;
+            }
+            let eye = if low { 0.5 * top } else { 0.8 };
+            let from = start + Vec3::Y * eye;
+            let to = Vec3::new(at.x, floor + eye, at.z);
+            let met = physics
+                .cast_ray(from, (to - from).normalize_or(way), 14.0)
+                .is_some_and(|(d, _)| (10.5..=12.5).contains(&d));
+            // And the lane itself free of any placed object or building,
+            // from behind the car to 2 m short of the prop: a ray from
+            // inside a wall doesn't see it (q740d: the car was put inside a
+            // building's member and held at full throttle; the 4d5de36e
+            // run: its tail in a bench, which turned it off its line).
+            let lane = (-3..=10).all(|k| {
+                let c = start + way * (k as f32);
+                physics.box_clear(
+                    c + Vec3::new(-1.3, 0.4, -1.3),
+                    c + Vec3::new(1.3, 1.8, 1.3),
+                    |key| !matches!(key, m2_engine::StaticKey::Cell(_)),
+                )
+            });
+            if met && lane {
+                return Some(Run {
+                    key,
+                    id,
+                    at,
+                    way,
+                    start,
+                    top,
+                });
+            }
+        }
+    }
+    None
+}
+
+/// The steering (right positive) that keeps a car at `car` headed for
+/// `at`: full at 30 degrees off, none once it is nearly on it or past it.
+fn steer_at(car: m2_math::glam::Mat4, at: m2_math::glam::Vec3) -> f32 {
+    let to = car.inverse().transform_point3(at);
+    if to.z < 3.0 {
+        return 0.0;
+    }
+    (-to.x.atan2(to.z) / std::f32::consts::FRAC_PI_6).clamp(-1.0, 1.0)
+}
+
+/// What became of a prop a car was driven at.
+struct Knock {
+    /// The prop's top speed the way the car was driven, and the car's, m/s.
+    prop_top: f32,
+    car_top: f32,
+    /// The least distance between the two, m.
+    closest: f32,
+    /// The least upward share of the car's own up.
+    upright: f32,
+}
+
+impl Knock {
+    fn new() -> Self {
+        Self {
+            prop_top: 0.0,
+            car_top: 0.0,
+            closest: f32::MAX,
+            upright: 1.0,
+        }
+    }
+
+    /// Takes in one step.
+    fn watch(&mut self, physics: &m2_engine::Physics, run: &Run, car: m2_engine::VehicleId) {
+        let gone = physics
+            .debris_velocity(run.id)
+            .map_or(0.0, |(v, _)| v.dot(run.way));
+        self.prop_top = self.prop_top.max(gone);
+        self.car_top = self.car_top.max(physics.vehicle_speed(car));
+        if let Some(b) = physics.vehicle_transform(car) {
+            self.upright = self.upright.min(b.y_axis.y);
+            if let Some(a) = physics.debris_place(run.id) {
+                self.closest = self.closest.min((a.w_axis - b.w_axis).truncate().length());
+            }
+        }
+    }
+
+    /// A quarter of the car's top speed: one struck off its middle spins
+    /// as well (a 0.93 m box met by the hull's lower edge, headless: 0.6 of
+    /// the car's speed); what a car went through without a push had 0.3 m/s.
+    /// And the car takes no speed from it, nor, for a low one, goes over
+    /// more than 45 degrees.
+    fn passes(&self, low: bool) -> bool {
+        self.prop_top >= 0.25 * self.car_top
+            && (3.0..20.0).contains(&self.car_top)
+            && (!low || self.upright > std::f32::consts::FRAC_1_SQRT_2)
+    }
+
+    /// The check's line.
+    fn line(&self, run: &Run, fake: bool, low: bool) -> String {
+        format!(
+            "prop-bodies-check: {}: {} (fake {fake}; the prop's top speed {:.1} m/s, the car's {:.1}; \
+             {:.1} m between them at the closest; its top {:.2} m up; the car's least upright {:.2})",
+            if low { "low box" } else { "knocked away" },
+            if self.passes(low) { "PASS" } else { "FAIL" },
+            self.prop_top,
+            self.car_top,
+            self.closest,
+            run.top,
+            self.upright,
+        )
+    }
+}
+
+#[cfg(test)]
+mod knock_tests {
+    use super::{Knock, steer_at};
+    use m2_math::glam::{Mat4, Vec3};
+
+    #[test]
+    fn the_check_steers_for_the_box_until_it_is_on_it() {
+        let car = Mat4::from_rotation_y(std::f32::consts::FRAC_PI_2);
+        // Facing +x: its right is +z.
+        assert!(steer_at(car, Vec3::new(10.0, 0.0, 0.0)).abs() < 1e-3);
+        assert!(steer_at(car, Vec3::new(10.0, 0.0, 2.0)) > 0.2);
+        assert!(steer_at(car, Vec3::new(10.0, 0.0, -2.0)) < -0.2);
+        assert_eq!(steer_at(car, Vec3::new(2.0, 0.0, 2.0)), 0.0, "on it");
+    }
+
+    #[test]
+    fn a_low_box_passes_only_when_it_is_shoved_and_the_car_stays_up() {
+        let k = |prop_top, car_top, upright| Knock {
+            prop_top,
+            car_top,
+            closest: 2.0,
+            upright,
+        };
+        assert!(k(12.6, 12.1, 0.98).passes(true));
+        // Gone over untouched (the ff7b676e run), the car flung on, the car
+        // turned over.
+        assert!(!k(0.0, 12.2, 0.98).passes(true));
+        assert!(!k(12.6, 25.0, 0.98).passes(true));
+        assert!(!k(12.6, 12.1, 0.2).passes(true));
+    }
+}
+
 fn prop_bodies_check(
     backend: &mut WgpuBackend,
     game: &mut Game,
     fov: f32,
     aspect: f32,
     tick: f32,
+    low: bool,
 ) -> anyhow::Result<()> {
     use m2_math::glam::{Vec2, Vec3};
     let mut ms = Vec::new();
@@ -19385,6 +19592,11 @@ fn prop_bodies_check(
         let pick = game.scene.world.as_ref().and_then(|world| {
             (game.scene.vehicles.iter().enumerate())
                 .filter(|(_, v)| !v.wrecked && !v.spec.is_boat())
+                .filter(|(_, v)| {
+                    let label = v.spec.label.to_ascii_lowercase();
+                    !low || !v.spec.bumpers.is_empty()
+                        && (label.contains("valiant") || label.contains("m151"))
+                })
                 .filter_map(|(i, v)| {
                     let at = world.physics.vehicle_transform(v.id?)?.w_axis.truncate();
                     Some((i, at.distance(here)))
@@ -19506,9 +19718,7 @@ fn prop_bodies_check(
     let here = physics
         .vehicle_transform(car)
         .map_or(Vec3::ZERO, |m| m.w_axis.truncate());
-    // The nearest with a clear run at it: 12 m of open ground short of it
-    // (the q740c run put the car among a town's walls and it never moved),
-    // from any of eight sides.
+    // The nearest with a clear run at it ([`clear_run`]).
     let mut near: Vec<(u32, m2_engine::DebrisId, Vec3)> = bodies
         .iter()
         .filter_map(|(e, ids)| Some((*e, *ids.first()?)))
@@ -19540,57 +19750,23 @@ fn prop_bodies_check(
             )
             .then(a.0.cmp(&b.0))
     });
-    let ground = |x: f32, z: f32, from: f32| {
-        physics
-            .cast_ray(Vec3::new(x, from + 20.0, z), Vec3::NEG_Y, 60.0)
-            .map(|(d, _)| from + 20.0 - d)
-    };
-    let run = near.iter().take(200).find_map(|&(e, id, at)| {
-        (0..8).find_map(|k| {
-            let a = k as f32 * std::f32::consts::FRAC_PI_4;
-            let way = Vec3::new(a.sin(), 0.0, a.cos());
-            let start = at - way * 12.0;
-            let floor = ground(start.x, start.z, at.y)?;
-            // Level enough, and at bonnet height nothing in the way until
-            // the prop itself, which stands that tall: the car's hull, 0.68 m
-            // up, passed over a 0.44 m box (the ff7b676e run).
-            if (floor - at.y).abs() > 1.5 {
-                return None;
-            }
-            let from = Vec3::new(start.x, floor + 0.8, start.z);
-            let to = Vec3::new(at.x, floor + 0.8, at.z);
-            let met = physics
-                .cast_ray(from, (to - from).normalize_or(way), 14.0)
-                .is_some_and(|(d, _)| (10.5..=12.5).contains(&d));
-            // And the lane itself free of any placed object or building,
-            // from where the car stands to 2 m short of the prop: a ray
-            // from inside a wall doesn't see it (q740d: the car was put
-            // inside a building's member and held at full throttle).
-            let lane = (0..=10).all(|k| {
-                let c = Vec3::new(start.x, floor, start.z) + way * (k as f32);
-                physics.box_clear(
-                    c + Vec3::new(-1.3, 0.4, -1.3),
-                    c + Vec3::new(1.3, 1.8, 1.3),
-                    |key| !matches!(key, m2_engine::StaticKey::Cell(_)),
-                )
-            });
-            (met && lane).then_some((e, id, at, way, Vec3::new(start.x, floor, start.z)))
-        })
-    });
-    let Some((e, id, at, way, start)) = run else {
+    // A low one may be farther off.
+    let most = if low { near.len() } else { 200 };
+    let run = clear_run(physics, near.iter().copied().take(most), low);
+    let Some(run) = run else {
         eprintln!(
             "prop-bodies-check: FAIL no body here has 12 m of open ground before it ({} looked at)",
-            near.len().min(200)
+            near.len().min(most)
         );
         return Ok(());
     };
+    let (e, id, at, way, start) = (run.key, run.id, run.at, run.way, run.start);
     let prop_entity = stable(e);
     let fake = physics.debris_fake(id);
     eprintln!(
         "prop-bodies-check: the car is put at {start:.1}, 12 m short of {e:#x} (fake {fake}) at {at:.1}"
     );
-    let (mut prop_top, mut car_top) = (0.0f32, 0.0f32);
-    let mut closest = f32::MAX;
+    let mut knock = Knock::new();
     let yaw = way.x.atan2(way.z);
     if let Some(world) = game.scene.world.as_mut() {
         let v = &mut game.scene.vehicles[i];
@@ -19615,8 +19791,11 @@ fn prop_bodies_check(
             .as_ref()
             .map_or(0.0, |w| w.physics.vehicle_speed(car));
         let throttle = if speed < 12.0 { 1.0 } else { 0.0 };
+        let steer = (game.scene.world.as_ref())
+            .and_then(|w| w.physics.vehicle_transform(car))
+            .map_or(0.0, |t| steer_at(t, at));
         let intent = Intent {
-            movement: Vec2::new(0.0, throttle),
+            movement: Vec2::new(steer, throttle),
             ..Intent::default()
         };
         // Each quarter second: where it is and what its body touches
@@ -19653,35 +19832,13 @@ fn prop_bodies_check(
         game.step(intent, tick);
         render(backend, game, fov, aspect, None)?;
         if let Some(w) = game.scene.world.as_ref() {
-            let gone = w
-                .physics
-                .debris_velocity(id)
-                .map_or(0.0, |(v, _)| v.dot(way));
-            prop_top = prop_top.max(gone);
-            car_top = car_top.max(w.physics.vehicle_speed(car));
-            if let (Some(a), Some(b)) =
-                (w.physics.debris_place(id), w.physics.vehicle_transform(car))
-            {
-                closest = closest.min((a.w_axis - b.w_axis).truncate().length());
-            }
+            knock.watch(&w.physics, &run, car);
         }
     }
     let Some(world) = game.scene.world.as_ref() else {
         return Ok(());
     };
-    eprintln!(
-        "prop-bodies-check: knocked away: {} (fake {fake}; the prop's top speed {prop_top:.1} m/s, the car's {car_top:.1}; \
-         {closest:.1} m between them at the closest)",
-        // A quarter: one struck off its middle spins as well (a 0.93 m box
-        // met by the hull's lower edge, headless: 0.6 of the car's speed);
-        // what a car went through without a push had 0.3 m/s. And the car
-        // takes no speed from it.
-        if prop_top >= 0.25 * car_top && (3.0..20.0).contains(&car_top) {
-            "PASS"
-        } else {
-            "FAIL"
-        }
-    );
+    eprintln!("{}", knock.line(&run, fake, low));
     let moved = world
         .physics
         .debris_place(id)
