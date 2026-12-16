@@ -3217,8 +3217,10 @@ impl Game {
             .filter_map(|(_, v)| {
                 let faction = v.army()?;
                 let at = physics?.vehicle_transform(v.id?)?;
+                let drivers = &self.scene.people.vehicle_drivers;
                 Some(crate::npc::VehicleSubject {
                     faction,
+                    judged_by: v.guid.map(|g| drivers.get(&g).copied().unwrap_or(g)),
                     at: at.transform_point3(Vec3::Y),
                     visibility: v.spec.tuning.visibility.unwrap_or(200.0),
                     armour: v.spec.tuning.armour.unwrap_or(1),
