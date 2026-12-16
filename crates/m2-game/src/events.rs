@@ -814,6 +814,13 @@ impl Events {
         Ok(())
     }
 
+    /// The game time the events keep: it stands while the world waits for
+    /// streaming, so it falls behind the mission's own clock. What an event
+    /// compares with when it was made or last checked is timed by this.
+    pub fn now(&self) -> f64 {
+        self.store.borrow().now
+    }
+
     /// The minigames waiting on the player's pad, for the prompt.
     pub fn minigames(&self) -> Vec<crate::hijack::Minigame> {
         let s = self.store.borrow();

@@ -463,6 +463,10 @@ struct Options {
     look_pickup: Option<f32>,
     mission: bool,
     mission_drivers: Vec<(String, String)>,
+    /// `--answer-prompts`: with `--mission` and no `--autoplay`, the
+    /// prompts of a hijack the scripts play are answered at once, for a
+    /// test scene.
+    answer_prompts: bool,
     /// Every hijackable vehicle is crewed by this human template, to test
     /// hijacking ([`hijack`]) before the island's vehicles have crews.
     hijack_crew: Option<String>,
@@ -1315,6 +1319,9 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
                     std::fs::read_to_string(&path).with_context(|| format!("reading {path}"))?;
                 o.mission_drivers.push((path, code));
             }
+            // A hijack's prompts answered at once without --autoplay, for a
+            // test scene.
+            "--answer-prompts" => o.answer_prompts = true,
             "--support" => o.support.push(value()?),
             "--cheat-check" => o.cheat_check = true,
             "--console-cheat-check" => o.console_cheat_check = true,
@@ -7375,8 +7382,9 @@ fn mission_for_screenshot(
             }
         }
         // A hijack the scripts play on a vehicle of theirs (PmcCon004's
-        // Mi35): with --autoplay its prompts are answered at once.
-        if auto.is_some()
+        // Mi35): with --autoplay or --answer-prompts its prompts are
+        // answered at once.
+        if (auto.is_some() || options.answer_prompts)
             && let Some(prompts) = link.hijack_prompts()
         {
             ride_t += tick;
