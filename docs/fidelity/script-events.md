@@ -263,8 +263,11 @@ Still different:
   loose are not posted (no script in vz.wad waits for the first; the
   port's gates open and shut at once), and nothing was found that posts
   to the tow bus on the 360 itself.
-- Seat to seat moves are told as out of one vehicle and into the next, or
-  not at all within one ([script-event-kinds.md](script-event-kinds.md)).
+- A rider takes a seat at once, so the seat messages for a climb begun,
+  refused or finished (types 1, 2, 5, 6, 9, 10 and 0x11) are not posted
+  ([script-event-kinds.md](script-event-kinds.md)).
+- A death names who did it only when that is the player, and never what it
+  was hurt with: rounds and blasts are no objects of the scripts' here.
 - The port has no level load and no pause yet: nothing calls
   `drop_unkept`, and the mission passes one clock for both timers.
 

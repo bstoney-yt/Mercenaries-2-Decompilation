@@ -455,7 +455,7 @@ fn get_on(
     }
     let name = {
         let mut w = mission.world().borrow_mut();
-        w.seat_named(guid, target, false, !to.driver, Some(to.seat));
+        w.seat_named(guid, target, !to.driver, Some(to.seat));
         w.objects.get(&guid).map(|o| o.name.clone())
     };
     join_crew(

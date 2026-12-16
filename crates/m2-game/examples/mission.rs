@@ -297,7 +297,7 @@ fn run(o: &Options) -> Result<()> {
                 // With `M2_SEAT`: she drives the first of them, as
                 // autoplay has her drive.
                 if std::env::var_os("M2_SEAT").is_some() && churn.1 == 1 {
-                    w.seat(m2_game::mission::PLAYER, g, false, false);
+                    w.seat(m2_game::mission::PLAYER, g, false);
                 }
                 if churn.1 > 1 || std::env::var_os("M2_SEAT").is_none() {
                     churn.2.push(g);

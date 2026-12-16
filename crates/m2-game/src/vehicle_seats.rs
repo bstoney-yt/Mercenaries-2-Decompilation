@@ -58,7 +58,7 @@ use std::collections::{BTreeMap, HashMap};
 use mlua::{Lua, MultiValue, Table, Value};
 
 use crate::api::{ScriptWorld, Shared};
-use crate::events::guid_value;
+use crate::events::{self, SeatSpot, guid_value};
 use crate::script::{ScriptHost, safe_function};
 
 /// Guids handed to seats start here (seats are objects of their own on
@@ -94,6 +94,53 @@ impl SeatParams {
             _ => false,
         }
     }
+
+    /// Its kinds as `ObjectInSeat` tells them apart (0x82351978).
+    pub fn kinds(&self) -> u8 {
+        [
+            (b'd', events::DRIVER),
+            (b'p', events::PASSENGER),
+            (b'g', events::GUNNER),
+            (b'c', events::CARGO),
+        ]
+        .iter()
+        .filter(|(letter, _)| self.is(*letter))
+        .fold(0, |all, (_, kind)| all | kind)
+    }
+}
+
+/// A seat as [`Seats::add`] takes it: its `SeatLink` `Name` (hashed), its
+/// parameters, whether she may take it, and the seats its rider may move
+/// over to.
+pub type SeatRow = (u32, SeatParams, bool, Vec<u32>);
+
+/// A template's seat as the scripts read it.
+pub fn row(s: &m2_engine::seats::Seat) -> SeatRow {
+    let f = s.flags;
+    let params = SeatParams {
+        driver: s.driver,
+        gunner: s.gunner,
+        cargo: f.cargo,
+        hijackable: s.hijackable,
+        hijack_blocker: f.hijack_blocker,
+        rider_invisible: f.rider_invisible,
+        rider_vulnerable: f.rider_vulnerable,
+        rider_bashable: f.rider_bashable,
+        stowable: f.stowable,
+        ladder: f.ladder,
+    };
+    (s.name, params, s.player_use, s.links.clone())
+}
+
+/// Each vehicle template's seats, by the template's name in lower case.
+pub fn template_seats(db: &m2_assets::layer::Layer<'_>) -> HashMap<String, Vec<SeatRow>> {
+    let mut seats = m2_engine::seats::read_vehicles(db);
+    (db.names().into_iter())
+        .filter_map(|(id, name)| {
+            let rows: Vec<SeatRow> = seats.remove(&id)?.seats.iter().map(row).collect();
+            (!rows.is_empty()).then(|| (name.to_ascii_lowercase(), rows))
+        })
+        .collect()
 }
 
 /// One seat of a vehicle in play.
@@ -114,24 +161,26 @@ pub struct SeatInfo {
 #[derive(Clone, Debug, Default)]
 pub struct Seats {
     seats: BTreeMap<u32, SeatInfo>,
+    /// Each vehicle's seats, in order.
+    by_vehicle: HashMap<u32, Vec<u32>>,
     rider: HashMap<u32, u32>,
+    /// The kind of seat a rider has whose seat isn't known: its vehicle's
+    /// seats aren't, or none was free.
+    unplaced: HashMap<u32, u8>,
     next: u32,
 }
 
 impl Seats {
     /// Gives `vehicle` its seats, in `SeatLink` order (once: a vehicle
     /// that has them keeps them).
-    pub fn add(
-        &mut self,
-        vehicle: u32,
-        seats: impl IntoIterator<Item = (u32, SeatParams, bool, Vec<u32>)>,
-    ) {
-        if self.seats.values().any(|s| s.vehicle == vehicle) {
+    pub fn add(&mut self, vehicle: u32, seats: impl IntoIterator<Item = SeatRow>) {
+        if self.has(vehicle) {
             return;
         }
         for (name, params, player_use, links) in seats {
             let guid = FIRST_SEAT + self.next;
             self.next += 1;
+            self.by_vehicle.entry(vehicle).or_default().push(guid);
             self.seats.insert(
                 guid,
                 SeatInfo {
@@ -147,10 +196,13 @@ impl Seats {
 
     /// `vehicle`'s seats, in order.
     pub fn of(&self, vehicle: u32) -> impl Iterator<Item = (u32, &SeatInfo)> {
-        self.seats
-            .iter()
-            .filter(move |(_, s)| s.vehicle == vehicle)
-            .map(|(&g, s)| (g, s))
+        (self.by_vehicle.get(&vehicle).into_iter().flatten())
+            .filter_map(|&g| Some((g, self.seats.get(&g)?)))
+    }
+
+    /// Whether `vehicle`'s seats are known.
+    pub fn has(&self, vehicle: u32) -> bool {
+        self.by_vehicle.contains_key(&vehicle)
     }
 
     pub fn get(&self, seat: u32) -> Option<&SeatInfo> {
@@ -171,6 +223,23 @@ impl Seats {
         self.rider.get(&rider).copied()
     }
 
+    /// `rider`'s seat as `ObjectInSeat` sees it. From the 360 code
+    /// (0x82351978): its kinds are its seat record's, and a seat with no
+    /// record matches no letter. Inferred: a rider whose seat isn't known
+    /// here is taken to have the kind it was seated as.
+    pub fn spot(&self, rider: u32) -> SeatSpot {
+        match self.seat_of(rider).and_then(|s| Some((s, self.get(s)?))) {
+            Some((g, s)) => SeatSpot {
+                seat: Some(g),
+                kinds: s.params.kinds(),
+            },
+            None => SeatSpot {
+                seat: None,
+                kinds: self.unplaced.get(&rider).copied().unwrap_or(0),
+            },
+        }
+    }
+
     /// 0x823469A8's search: the first of `vehicle`'s seats of `kind`, and
     /// with `free` only one nobody sits in.
     pub fn by_type(&self, vehicle: u32, kind: u8, free: bool) -> Option<u32> {
@@ -183,7 +252,7 @@ impl Seats {
     /// it has one, else (inferred) the driver's when `driving`, else the
     /// first free seat that isn't the driver's.
     pub fn sit(&mut self, rider: u32, vehicle: u32, name: Option<u32>, driving: bool) {
-        self.rider.remove(&rider);
+        self.leave(rider);
         let named = name.and_then(|n| self.of(vehicle).find(|(_, s)| s.name == n).map(|(g, _)| g));
         let seat = named.or_else(|| {
             if driving {
@@ -194,8 +263,42 @@ impl Seats {
                     .map(|(g, _)| g)
             }
         });
+        self.put(rider, seat, if driving { b'd' } else { b'p' });
+    }
+
+    /// Seats `rider` in `vehicle` in a seat of `kind` (`d`, `p`, `g`,
+    /// `c`): its own if it is one, else the first free one, else as
+    /// [`Self::sit`] does.
+    pub fn sit_by_type(&mut self, rider: u32, vehicle: u32, kind: u8) {
+        let own = (self.seat_of(rider).and_then(|s| self.get(s)))
+            .is_some_and(|s| s.vehicle == vehicle && s.params.is(kind));
+        if own {
+            return;
+        }
+        match self.by_type(vehicle, kind, true) {
+            Some(s) => self.put(rider, Some(s), kind),
+            None => {
+                self.sit(rider, vehicle, None, !matches!(kind, b'p' | b'g' | b'c'));
+                if self.seat_of(rider).is_none() {
+                    self.put(rider, None, kind);
+                }
+            }
+        }
+    }
+
+    /// `rider` is in `seat`, or in one of `kind` that isn't known.
+    fn put(&mut self, rider: u32, seat: Option<u32>, kind: u8) {
+        self.leave(rider);
         if let Some(s) = seat {
             self.rider.insert(rider, s);
+        } else {
+            let params = SeatParams {
+                driver: !matches!(kind, b'p' | b'g' | b'c'),
+                gunner: kind == b'g',
+                cargo: kind == b'c',
+                ..SeatParams::default()
+            };
+            self.unplaced.insert(rider, params.kinds());
         }
     }
 
@@ -221,7 +324,7 @@ impl Seats {
         if self.get(seat).is_none() || self.rider_in(seat).is_some_and(|r| r != rider) {
             return false;
         }
-        self.rider.insert(rider, seat);
+        self.put(rider, Some(seat), b'd');
         true
     }
 
@@ -250,6 +353,7 @@ impl Seats {
     /// `rider` is out of its seat.
     pub fn leave(&mut self, rider: u32) {
         self.rider.remove(&rider);
+        self.unplaced.remove(&rider);
     }
 
     /// 0x82346D10: whether she may take `vehicle`'s seats of `kind`.
@@ -286,6 +390,9 @@ pub fn in_vehicle(w: &mut ScriptWorld, obj: u32) -> (Option<u32>, Option<u32>) {
         return (None, None);
     };
     let (riding, driving) = (*o.vehicle, !o.not_driving);
+    if let Some(v) = riding {
+        w.give_seats(v);
+    }
     let seated = w
         .seats
         .seat_of(obj)
@@ -293,6 +400,8 @@ pub fn in_vehicle(w: &mut ScriptWorld, obj: u32) -> (Option<u32>, Option<u32>) {
         .map(|s| s.vehicle);
     match riding {
         None => w.seats.leave(obj),
+        // Aboard a vehicle whose seats aren't known, as it was seated.
+        Some(v) if !w.seats.has(v) && w.seats.unplaced.contains_key(&obj) => {}
         Some(v) if seated != Some(v) => w.seats.sit(obj, v, None, driving),
         Some(_) => {}
     }
@@ -329,8 +438,7 @@ fn put_out_for(w: &mut ScriptWorld, guid: u32, vehicle: u32, seat: u32) -> bool 
     if let Some(o) = w.objects.get_mut(&rider) {
         o.not_driving = false;
     }
-    w.set_aboard(rider, None, false);
-    w.seats.leave(rider);
+    w.set_aboard(rider, None);
     w.commands.push(crate::api::Command::ExitVehicle(rider));
     true
 }
@@ -403,6 +511,7 @@ pub fn install(host: &ScriptHost, world: &Shared) -> mlua::Result<()> {
     })?;
     add(&vehicle, "GetSeatByType", |w, _, a| {
         let seat = id(a.first()).and_then(|v| {
+            w.give_seats(v);
             w.seats.by_type(
                 v,
                 kind(a.get(1), b'd'),
@@ -462,23 +571,16 @@ pub fn install(host: &ScriptHost, world: &Shared) -> mlua::Result<()> {
     add(&vehicle, "TransferToSeat", |w, _, a| {
         let ok = match (id(a.first()), id(a.get(1))) {
             (Some(r), Some(s)) => {
-                let v = w.seats.get(s).map(|s| (s.vehicle, s.params.driver));
-                match v {
-                    Some((vehicle, driver))
-                        if w.objects.get(&r).and_then(|o| *o.vehicle) == Some(vehicle) =>
-                    {
-                        let moved = w.seats.transfer(r, s);
-                        if let Err(why) = moved {
+                let v = w.seats.get(s).map(|s| s.vehicle);
+                v.is_some()
+                    && w.objects.get(&r).and_then(|o| *o.vehicle) == v
+                    && match w.move_over(r, s, |seats| seats.transfer(r, s)) {
+                        Ok(()) => true,
+                        Err(why) => {
                             eprintln!("vehicle: {r:#x}'s move to seat {s:#x} refused: {why:?}");
+                            false
                         }
-                        let moved = moved.is_ok();
-                        if moved && let Some(o) = w.objects.get_mut(&r) {
-                            o.not_driving = !driver;
-                        }
-                        moved
                     }
-                    _ => false,
-                }
             }
             _ => false,
         };
@@ -504,8 +606,7 @@ pub fn install(host: &ScriptHost, world: &Shared) -> mlua::Result<()> {
             return Ok(MultiValue::from_iter([Value::Boolean(false)]));
         }
         let instant = !matches!(a.get(3), Some(Value::Boolean(false)));
-        w.seat(guid, vehicle, instant, !driver);
-        let moved = w.seats.move_to(guid, seat);
+        let moved = w.seat_at(guid, vehicle, seat, driver);
         w.commands.push(crate::api::Command::EnterVehicle {
             guid,
             vehicle,
@@ -520,6 +621,7 @@ pub fn install(host: &ScriptHost, world: &Shared) -> mlua::Result<()> {
                 Some(Value::String(_)) => (kind(a.get(1), b'a'), a.get(2)),
                 _ => (b'a', a.get(1)),
             };
+            w.give_seats(v);
             w.seats
                 .set_player_use(v, k, !matches!(can, Some(Value::Boolean(false)) | None));
         }
@@ -569,7 +671,7 @@ mod tests {
             }
             w.player = Some(6);
             jeep(&mut w.seats);
-            w.seat(4, 10, true, true);
+            w.seat(4, 10, true);
         }
         let gunner = world.borrow().seats.by_type(10, b'g', false).unwrap();
         let enter = |who: u32| {
@@ -640,7 +742,7 @@ mod tests {
             let mut w = world.borrow_mut();
             jeep(&mut w.seats);
             w.insert(100, crate::api::Object::default());
-            w.seat(100, 10, false, true);
+            w.seat(100, 10, true);
         }
         install(&host, &world).unwrap();
         let lua = host.lua();
@@ -720,6 +822,85 @@ mod tests {
             .eval()
             .unwrap();
         assert!(!own && !unseated);
+    }
+
+    /// She drives, then moves to the gunner's seat, then gets out: each
+    /// watcher hears only the moves and seats its letters name, with the
+    /// seat's kind, the seat and the move passed on.
+    #[test]
+    fn seat_events_hear_the_seats_and_moves_they_name() {
+        use crate::api::Object;
+        let host = ScriptHost::new().unwrap();
+        let world = Shared::default();
+        crate::api::install(host.lua(), &world).unwrap();
+        install(&host, &world).unwrap();
+        let events = crate::events::Events::default();
+        events.install(host.lua()).unwrap();
+        {
+            let mut w = world.borrow_mut();
+            w.template_seats.insert(
+                "jeep".into(),
+                vec![
+                    (1, p(true, false, false), true, vec![2]),
+                    (2, p(false, true, false), true, vec![1]),
+                    (3, p(false, false, false), true, vec![]),
+                ],
+            );
+            w.insert(10, Object::new("Jeep", [0.0; 3]));
+            w.insert(4, Object::new("Someone", [0.0; 3]));
+        }
+        let lua = host.lua();
+        lua.globals().set("jeep", guid_value(10)).unwrap();
+        lua.globals().set("who", guid_value(4)).unwrap();
+        lua.load(
+            r#"
+            log = {}
+            local function on(say, ...)
+                Event.CreatePersistent(Event.ObjectInSeat, {...}, function(r, v, kind, seat, step)
+                    local right = r == who and v == jeep and seat ~= nil
+                    table.insert(log, say .. ": " .. tostring(right) .. " " .. kind .. " " .. step)
+                end, {})
+            end
+            on("d e", who, jeep, "d", "e")
+            on("g e", who, jeep, "g", "e")
+            on("g ei", who, 0, "g", "ei")
+            on("d o", 0, jeep, "D", "O")
+            on("d x", who, jeep, "d", "x")
+            on("pg x", who, jeep, "pg", "x")
+            on("p a", who, jeep, "p", "a")
+            "#,
+        )
+        .exec()
+        .unwrap();
+        let heard = |code: &str| -> Vec<String> {
+            lua.load(code).exec().unwrap();
+            let errors = events.update_shared(0.1, &*world);
+            assert!(errors.is_empty());
+            let t = lua.globals().get::<Table>("log").unwrap();
+            lua.load("log = {}").exec().unwrap();
+            t.sequence_values::<String>().map(Result::unwrap).collect()
+        };
+        assert_eq!(
+            heard("Vehicle.Enter(jeep, who, 'd', true)"),
+            ["d e: true driver enter"]
+        );
+        // Again in the seat it has: nothing happens.
+        assert!(heard("Vehicle.Enter(jeep, who, 'd', true)").is_empty());
+        assert_eq!(
+            heard("assert(Vehicle.TransferToSeat(who, Vehicle.GetSeatByType(jeep, 'g'), true))"),
+            ["d o: true driver transfer", "g ei: true gunner transfer"]
+        );
+        assert_eq!(
+            heard("Vehicle.Exit(jeep, who, true)"),
+            ["pg x: true gunner exit"]
+        );
+        // Put in another seat of the vehicle it rides, it gets out of its
+        // own first (0x822A03F8).
+        heard("Vehicle.Enter(jeep, who, 'g', true)");
+        assert_eq!(
+            heard("Vehicle.Enter(jeep, who, 'd', true)"),
+            ["pg x: true gunner exit", "d e: true driver enter"]
+        );
     }
 
     /// The seat-switch checks in order: seated, then the seat free.

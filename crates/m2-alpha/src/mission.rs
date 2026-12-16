@@ -7050,14 +7050,17 @@ impl Fleet {
             return;
         };
         let physics = &mut world.physics;
-        let riding = game
-            .scene
-            .player
-            .as_ref()
-            .and_then(|p| p.driving)
-            .and_then(|i| game.scene.vehicles.get(i)?.guid);
+        let driving = game.scene.player.as_ref().and_then(|p| p.driving);
+        let riding = driving.and_then(|i| game.scene.vehicles.get(i)?.guid);
         if riding != self.riding && self.reenter.is_none() {
-            mission.ride(riding);
+            // In the seat she took; from the one she sat down in first,
+            // when she slid over to drive ([`crate::ride`]).
+            let seat = (game.ride.filter(|r| Some(r.0) == driving)).map(|r| r.1);
+            let slid = game.slid_from.take().filter(|_| seat.is_some());
+            match riding {
+                Some(v) => mission.ride_in(v, seat, slid),
+                None => mission.ride(None),
+            }
             self.riding = riding;
         }
         let mut seated = false;
@@ -7144,7 +7147,8 @@ impl Fleet {
                 let (Some(g), Some(seating)) = (v.guid, v.spec.seating.as_mut()) else {
                     continue;
                 };
-                w.seats.add(g, seating.seats.iter().map(seat_of_template));
+                w.seats
+                    .add(g, seating.seats.iter().map(m2_game::vehicle_seats::row));
                 // `Vehicle.SetCanPlayerUse` (0x82346D10): the seats she may
                 // take, as the scripts last set them.
                 let barred: Vec<(u32, bool)> =
@@ -8361,8 +8365,8 @@ fn off_crew(game: &mut Game, fleet: &Fleet, guid: u32) {
 /// (`Vehicle.Enter`, `Vehicle.EnterBySeatGuid`): out of play in that seat,
 /// drawn as one of its crew, in place of anyone there. Whether they were.
 ///
-/// A vehicle made in the same breath isn't in yet and its seats aren't
-/// known: its driver is drawn once it is; others ride it unseen.
+/// A vehicle made in the same breath isn't in yet: its driver is drawn
+/// once it is; others ride it unseen.
 fn seat_aboard(
     game: &mut Game,
     mission: &Mission,
@@ -8390,6 +8394,8 @@ fn seat_aboard(
         return false;
     };
     scene.people.ride_elsewhere(&mut world.physics, guid, at);
+    // A vehicle not in play yet takes its crew from `mission_crews`.
+    let seat = seat.filter(|_| crate::orders::vehicle_index(&scene.vehicles, vehicle).is_some());
     let seated = match seat {
         Some(seat) => {
             crate::orders::join_crew(&mut scene.vehicles, vehicle, seat, name);
@@ -9193,26 +9199,6 @@ fn send_gunship(game: &mut Game, faction: &'static str, template: &str, her: Vec
     game.scene
         .load_world_vehicle(entity, at, toward.x.atan2(toward.z), crew, models);
     eprintln!("gunships: {faction} send their {template} from {at:.0}");
-}
-
-/// A seat as the scripts read it ([`m2_game::vehicle_seats::SeatParams`]).
-fn seat_of_template(
-    s: &m2_engine::seats::Seat,
-) -> (u32, m2_game::vehicle_seats::SeatParams, bool, Vec<u32>) {
-    let f = s.flags;
-    let params = m2_game::vehicle_seats::SeatParams {
-        driver: s.driver,
-        gunner: s.gunner,
-        cargo: f.cargo,
-        hijackable: s.hijackable,
-        hijack_blocker: f.hijack_blocker,
-        rider_invisible: f.rider_invisible,
-        rider_vulnerable: f.rider_vulnerable,
-        rider_bashable: f.rider_bashable,
-        stowable: f.stowable,
-        ladder: f.ladder,
-    };
-    (s.name, params, s.player_use, s.links.clone())
 }
 
 fn pursuit_standing(game: &Game, her: Vec3) -> crate::reinforce::Standing {
