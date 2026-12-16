@@ -96,6 +96,13 @@ pub const VIEW_REACH: f32 = 100.0;
 /// the cancel button does) on one whose amount is above 0.5; smaller
 /// ones leave the view up. Here the health lost in a tick stands for the
 /// event's amount.
+///
+/// Only the satellite's view: the laser is a gun in her hands, and its
+/// update (`0x823911F0`) looks at no damage. What takes a designator away
+/// (`0x82290D18`) is called as the laser goes off after its lock, as she
+/// gets into a seat (`0x822819D0`), by the scripts
+/// (`Airstrike.RemoveDesignator`) and to match a co-op partner's kit
+/// (`0x824A1130`), not on a hit.
 pub fn hit_cancels(before: f32, now: f32) -> bool {
     before - now > 0.5
 }
@@ -359,13 +366,58 @@ pub struct Call {
     pub steer: Vec2,
     /// A weapon taken up: the call is put away.
     pub select: bool,
-    /// She was hurt: the designation is called off (a tutorial line says
-    /// so: taking damage cancels it).
+    /// She was hurt: the satellite's view is called off (a tutorial line
+    /// says so: taking damage cancels it), a laser is not ([`hit_cancels`]).
     pub hurt: bool,
     /// The PDA key: the PDA opens, or closes.
     pub pda: bool,
     /// Where the crosshair is on (for the laser).
     pub aim_at: Option<Vec3>,
+    /// The support keys don't open the menu now ([`Gate::no_menu`]).
+    pub no_menu: bool,
+    /// An open menu is put away ([`Gate::shut`]).
+    pub shut: bool,
+}
+
+/// What keeps her from the support menu, besides the script's input lock
+/// and dialog boxes, which take all her keys.
+///
+/// From the 360 code: her on-foot handler (0x824333E0) posts the menu's
+/// `Enter` on a fresh d-pad up or down, unless her action is one of a
+/// jump's (`JumpTakeoffMoving`, `JumpTakeoffStationary`, `Jump`,
+/// `JumpLandMoving`, `JumpLandStationary`, `Fall`), she carries someone
+/// (human record flag 0x10; it then posts the menu's `Exit`) or she is
+/// paired with whoever she subdues (flag 0x40). In cinematic mode its
+/// layer (vtable 0x820ECB50, priority 0x12, mask 0x7FFFFE) lies over the
+/// on-foot one (priority 0x0E) and leaves it no button.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Gate {
+    /// The scripts have her in cinematic mode: a cutscene, a briefing, a
+    /// talk with Fiona.
+    pub cinematic: bool,
+    /// Inside an HQ, the PMC's or a faction's. From the scripts:
+    /// `MrxHq.GlobalEnter` puts the HUD to sleep, the menu with it, until
+    /// `GlobalExit`. The engine still sends the `Enter` there; asleep the
+    /// menu is not drawn and never ends its opening, so it confirms
+    /// nothing. Here it just doesn't open.
+    pub hq: bool,
+    pub leaping: bool,
+    pub carrying: bool,
+    pub subduing: bool,
+}
+
+impl Gate {
+    /// Whether the support keys leave the menu shut.
+    pub fn no_menu(self) -> bool {
+        self.cinematic || self.hq || self.leaping || self.carrying || self.subduing
+    }
+
+    /// Whether an open menu is put away: only carrying someone does it
+    /// (the 360's `Exit`). Nothing is posted as a scene starts, so what is
+    /// open then stays ([`Support::keeps_keys`]).
+    pub fn shut(self) -> bool {
+        self.carrying
+    }
 }
 
 /// What came down this step, where (x, z).
@@ -670,6 +722,14 @@ impl Support {
         true
     }
 
+    /// Whether the open menu or view keeps its keys in cinematic mode.
+    /// From the 360 code: their layers (the GUI overlay's, priority 0x15,
+    /// and the satellite's, 0x17 and 0x18) lie over the cinematic one
+    /// (0x12). A designator in her hands is the on-foot layer's, below it.
+    pub fn keeps_keys(&self) -> bool {
+        self.phase == Phase::Menu || self.looking().is_some()
+    }
+
     /// She holds the designator, before the view opens.
     pub fn holding(&self) -> bool {
         matches!(self.phase, Phase::Holding { .. })
@@ -754,8 +814,9 @@ impl Support {
             )
         };
         self.phase = match self.phase {
+            Phase::Menu if call.shut => Phase::Idle,
             _ if self.pda => self.phase,
-            Phase::Idle if support && !self.entries().is_empty() => Phase::Menu,
+            Phase::Idle if support && !call.no_menu && !self.entries().is_empty() => Phase::Menu,
             Phase::Idle => Phase::Idle,
             Phase::Menu if call.select => Phase::Idle,
             Phase::Menu if call.use_pressed => match self.chosen() {
@@ -777,7 +838,9 @@ impl Support {
                 };
                 Phase::Menu
             }
-            Phase::Designating { .. } if back || call.hurt => Phase::Idle,
+            Phase::Designating { aim, .. } if back || call.hurt && aim == Aim::Satellite => {
+                Phase::Idle
+            }
             Phase::Designating {
                 aim: Aim::Satellite,
                 at,
@@ -1186,6 +1249,122 @@ mod tests {
             step(s, Call::default(), her, posts);
         }
         panic!("the needle never came round: {:?}", s.phase);
+    }
+
+    /// The support keys don't open the menu in a scene, in an HQ, in a
+    /// jump, or with someone carried or being subdued; else they do.
+    #[test]
+    fn the_menu_stays_shut_where_the_game_keeps_it_shut() {
+        let free = Gate::default();
+        let gates = [
+            Gate {
+                cinematic: true,
+                ..free
+            },
+            Gate { hq: true, ..free },
+            Gate {
+                leaping: true,
+                ..free
+            },
+            Gate {
+                carrying: true,
+                ..free
+            },
+            Gate {
+                subduing: true,
+                ..free
+            },
+        ];
+        let press = |gate: Gate, down: bool| {
+            let mut s = Support::default();
+            s.grant(Kind::SatelliteBomb, 1, None);
+            let call = Call {
+                menu: !down,
+                menu_down: down,
+                no_menu: gate.no_menu(),
+                shut: gate.shut(),
+                ..Call::default()
+            };
+            s.step(call, Vec3::ZERO, DT);
+            s.phase
+        };
+        for down in [false, true] {
+            assert_eq!(press(free, down), Phase::Menu);
+            for gate in gates {
+                assert_eq!(press(gate, down), Phase::Idle, "{gate:?}");
+            }
+        }
+    }
+
+    /// Carrying someone puts an open menu away; nothing else does, and no
+    /// gate touches an open view.
+    #[test]
+    fn only_carrying_puts_an_open_menu_away() {
+        let free = Gate::default();
+        let carrying = Gate {
+            carrying: true,
+            ..free
+        };
+        let scene = Gate {
+            cinematic: true,
+            hq: true,
+            leaping: true,
+            subduing: true,
+            ..free
+        };
+        let held = |gate: Gate, phase: Phase| {
+            let mut s = Support {
+                phase,
+                ..Support::default()
+            };
+            s.grant(Kind::SatelliteBomb, 1, None);
+            let call = Call {
+                no_menu: gate.no_menu(),
+                shut: gate.shut(),
+                ..Call::default()
+            };
+            s.step(call, Vec3::ZERO, DT);
+            s.phase
+        };
+        assert_eq!(held(carrying, Phase::Menu), Phase::Idle);
+        assert_eq!(held(scene, Phase::Menu), Phase::Menu);
+        let view = Phase::Viewing {
+            at: Vec2::ZERO,
+            open: 0.0,
+        };
+        for gate in [carrying, scene] {
+            assert!(matches!(held(gate, view), Phase::Viewing { .. }));
+        }
+    }
+
+    /// The wheel up as a scene starts stays up with its keys, and she can
+    /// back out of it; once out, the menu doesn't open.
+    #[test]
+    fn a_scene_leaves_the_wheel_to_her() {
+        let her = Vec3::ZERO;
+        let mut s = Support::default();
+        assert!(!s.keeps_keys());
+        s.grant(Kind::SatelliteBomb, 1, None);
+        let mut posts = Vec::new();
+        open_view(&mut s, her, &mut posts);
+        press_fire(&mut s, her, &mut posts);
+        let scene = Gate {
+            cinematic: true,
+            ..Gate::default()
+        };
+        let call = |menu: bool| Call {
+            menu,
+            no_menu: scene.no_menu(),
+            shut: scene.shut(),
+            ..Call::default()
+        };
+        step(&mut s, call(false), her, &mut posts);
+        assert!(matches!(s.phase, Phase::Timing { .. }) && s.keeps_keys());
+        step(&mut s, call(true), her, &mut posts);
+        assert_eq!(s.phase, Phase::Idle);
+        assert_eq!(posts.last(), Some(&TARGETTING_CANCELLED));
+        step(&mut s, call(true), her, &mut posts);
+        assert!(s.phase == Phase::Idle && !s.keeps_keys());
     }
 
     #[test]
@@ -1693,6 +1872,38 @@ mod tests {
             s.designated,
             Some(("Laser Designator", Vec3::new(x, 0.0, 30.0 - x)))
         );
+    }
+
+    /// The 360's laser looks at no damage (0x823911F0); the satellite's
+    /// view is called off by a hit (0x82441DD8).
+    #[test]
+    fn a_hit_puts_away_the_satellites_view_and_not_the_laser() {
+        let lase = Call {
+            fire: true,
+            aim_at: Some(Vec3::new(0.0, 0.0, 30.0)),
+            hurt: true,
+            ..Call::default()
+        };
+        let mut s = Support::default();
+        assert!(s.equip("Laser Designator"));
+        for _ in 0..62 {
+            s.step(lase, Vec3::ZERO, 1.0 / 60.0);
+        }
+        assert!(s.designated.is_some(), "locked under fire");
+        let mut s = Support::default();
+        assert!(s.equip("Satellite Designator"));
+        s.phase = Phase::Designating {
+            aim: Aim::Satellite,
+            at: Vec2::ZERO,
+            open: 0.0,
+            held: 0.0,
+        };
+        let hurt = Call {
+            hurt: true,
+            ..Call::default()
+        };
+        s.step(hurt, Vec3::ZERO, 1.0 / 60.0);
+        assert_eq!(s.phase, Phase::Idle);
     }
 
     #[test]

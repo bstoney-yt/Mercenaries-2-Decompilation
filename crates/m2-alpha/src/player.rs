@@ -327,7 +327,8 @@ pub struct Intent {
     pub reload_held: bool,
     /// Get in or out of a vehicle.
     pub use_pressed: bool,
-    /// Turn an overturned vehicle back up.
+    /// Turn an overturned vehicle back up: the autoplay's only, for no
+    /// button of the 360's does it.
     pub right_vehicle: bool,
     /// The horn held, driving: the melee's key, which the game's texts
     /// name `[honk]` as they name it `[bash]` (both the B button,
@@ -378,7 +379,7 @@ impl Intent {
             lower: input.held(Action::MoveDown),
             reload_held: input.held(Action::Reload),
             use_pressed: input.take_pressed(Action::Use),
-            right_vehicle: input.take_pressed(Action::Reset),
+            right_vehicle: false,
             honk: input.held(Action::Melee),
             look,
             // Invented: the mouse has no stick; moving, it counts as the
@@ -671,13 +672,17 @@ pub struct Player {
     /// quarters, [`m2_engine::human_state::jump_message`]): her take-off
     /// is the moving one.
     jump_moving: bool,
-    /// Off the ground since the jump's launch: only then does touching
-    /// down land her.
+    /// In the 360's in-air state since the jump's launch
+    /// ([`in_the_air`]): only then does touching down land her.
     left_ground: bool,
     /// Seconds she has touched the ground while in the air's `Leap`: the
     /// landing starts once she has for one 360 step
     /// ([`m2_engine::physics::HOLD_STEP`]).
     touchdown: f32,
+    /// The rise's clip and action, waiting for her body's first 360 step
+    /// off the ground to be over, and the seconds since the launch
+    /// ([`Self::rise_due`]).
+    rise: Option<(f32, usize, u32)>,
     /// A stagger picked for her, to start on her rig this step (its clip
     /// and action), and the seconds since her last began
     /// ([`m2_engine::stagger`]).
@@ -787,6 +792,16 @@ pub struct Swim {
     pub since: f32,
     /// Her standing capsule's height, for when she stands again.
     pub stand: f32,
+}
+
+/// Whether a jump `t` seconds after its launch has reached the 360's
+/// in-air state, the one touching down ends. From the 360 code: the
+/// jumping state (its step 0x82691CA8) sets the jump's velocity on its
+/// first step and goes to the in-air state on its second, whether or not
+/// the ground still holds her; the in-air state hands back to the ground as
+/// soon as it does (0x8268DAE0). Off the ground sooner, she is in it.
+fn in_the_air(grounded: bool, t: f32) -> bool {
+    !grounded || t >= m2_engine::physics::HOLD_STEP - 1e-4
 }
 
 impl Player {
@@ -1006,6 +1021,7 @@ impl Player {
             jump_queued: false,
             human: m2_engine::human_state::HumanState::default(),
             air_looped: false,
+            rise: None,
             jump_moving: false,
             left_ground: false,
             touchdown: 0.0,
@@ -1523,6 +1539,11 @@ impl Player {
         )
     }
 
+    /// In a jump or a fall, its landing included.
+    pub fn leaping(&self) -> bool {
+        self.leap != Leap::No
+    }
+
     pub fn drop_at(&mut self, at: Vec3) {
         self.character.position = at;
         self.character.velocity = Vec3::ZERO;
@@ -1588,6 +1609,7 @@ impl Player {
         self.ground = Vec2::ZERO;
         self.run_stop = RunStop::default();
         self.leap = Leap::Air(0.0);
+        self.rise = None;
         self.air_looped = true;
         self.left_ground = true;
         if let (Some((_, rig)), Some(air)) = (&mut self.model, self.clips.jump) {
@@ -2293,9 +2315,14 @@ impl Player {
                     Some(c) => Some((c, action::JUMP_TAKEOFF_STATIONARY)),
                     None => clips.jump.map(|c| (c, action::JUMP)),
                 };
+                self.rise = None;
                 if let Some((clip, act)) = played {
-                    // As the clip is authored, as for the wind-up above.
-                    rig.animator.play_action(clip, true, act);
+                    if risen {
+                        self.rise = Some((0.0, clip, act));
+                    } else {
+                        // As the clip is authored, as for the wind-up above.
+                        rig.animator.play_action(clip, true, act);
+                    }
                 }
             } else {
                 let states = self.moves.states.clone();
@@ -2310,15 +2337,15 @@ impl Player {
                     0.0
                 };
                 let touched = self.touchdown >= m2_engine::physics::HOLD_STEP - 1e-4;
-                if matches!(self.leap, Leap::Air(_)) && !self.character.grounded {
-                    self.left_ground = true;
+                if let Leap::Air(t) = self.leap {
+                    self.left_ground |= in_the_air(self.character.grounded, t + dt);
                 }
                 self.leap = match self.leap {
                     Leap::Windup(..) => self.leap,
                     // The 360's jump reaches the ground state only from
                     // the in-air one (0x8217C9F0's `JumpInAir`, then
                     // `InAir`, then `OnGround`): she lands once she has
-                    // left the ground since the launch.
+                    // been in it since the launch ([`in_the_air`]).
                     Leap::Air(_) if self.left_ground && self.character.grounded && touched => {
                         // The physics' message on touching down picks the
                         // landing by the state table; without it, by her
@@ -2356,6 +2383,11 @@ impl Player {
                         }
                     }
                     Leap::Air(t) => {
+                        let due = Self::rise_due(&mut self.rise, dt);
+                        if let Some((clip, act)) = due {
+                            // As the clip is authored, as the wind-up.
+                            rig.animator.play_action(clip, true, act);
+                        }
                         // The rise's clip over, `Complete` takes her to
                         // `InAir` `Jump`, the air's loop.
                         let over = rig
@@ -2363,6 +2395,7 @@ impl Player {
                             .current()
                             .is_some_and(|(c, at)| at + 1e-3 >= rig.clips[c].info.duration);
                         if !self.air_looped
+                            && self.rise.is_none()
                             && over
                             && self.human.is("Upright", "Jump")
                             && let Some(t) = states.as_deref()
@@ -2819,6 +2852,25 @@ impl Player {
             self.human.post(&t, human_state::message::JUMP_IN_AIR);
         }
         (windup_started, launch)
+    }
+
+    /// The rise's clip once it is time for it: the take-off's plays on for
+    /// her body's first 360 step off the ground.
+    ///
+    /// From the 360 code: the physics posts `JumpInAir` after the step that
+    /// lifted her (0x82178088 calls 0x8217C9F0), so the animation changes a
+    /// step after the body leaves, as it does on landing (measured in
+    /// Xenia; for the launch inferred). From samples: the rise's first
+    /// frame has a foot 0.17 m under her origin, and the first step lifts
+    /// her 0.18 m. Played on the launch, that foot went into the road.
+    fn rise_due(rise: &mut Option<(f32, usize, u32)>, dt: f32) -> Option<(usize, u32)> {
+        let (t, clip, act) = rise.as_mut()?;
+        *t += dt;
+        let due = (*t >= m2_engine::physics::HOLD_STEP - 1e-4).then_some((*clip, *act));
+        if due.is_some() {
+            *rise = None;
+        }
+        due
     }
 
     /// Whether she takes off now, jump `pressed` this tick. A jump is a
@@ -3734,6 +3786,7 @@ mod tests {
             spring_wheels: None,
             material: None,
             path_unseen: Default::default(),
+            bumpers: Default::default(),
             walk: Default::default(),
             turret_shapes: Default::default(),
             turret_mass: None,
@@ -4445,6 +4498,14 @@ mod tests {
     }
 
     #[test]
+    fn the_rise_starts_a_360_step_after_the_launch() {
+        let mut rise = Some((0.0, 4, 5));
+        assert_eq!(Player::rise_due(&mut rise, 1.0 / 60.0), None);
+        assert_eq!(Player::rise_due(&mut rise, 1.0 / 60.0), Some((4, 5)));
+        assert_eq!(Player::rise_due(&mut rise, 1.0 / 60.0), None, "once");
+    }
+
+    #[test]
     fn a_standing_jump_takes_the_stationary_take_off() {
         let mut p = Player::new(0.0, 0.0, 0.0, None);
         p.character.grounded = true;
@@ -4635,6 +4696,18 @@ mod tests {
         assert!(!p.left_ground);
         p.launch(Vec3::ZERO, Vec3::Y);
         assert!(p.left_ground);
+    }
+
+    /// A jump whose rise something over her stops at once never leaves the
+    /// ground: she is in the air state a step on all the same, and lands.
+    /// Before, the jump never ended: no more jumps, no landing, and no
+    /// support menu (VzaCon001, 1,400 s of it).
+    #[test]
+    fn a_jump_held_down_is_in_the_air_a_step_on() {
+        let step = m2_engine::physics::HOLD_STEP;
+        assert!(in_the_air(false, 0.0));
+        assert!(!in_the_air(true, step * 0.5));
+        assert!(in_the_air(true, step));
     }
 
     #[test]

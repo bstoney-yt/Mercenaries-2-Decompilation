@@ -222,6 +222,8 @@ pub struct Shape {
 /// placed models with `PHY2`, 31 have it (record word 4 `0x28`), 19 of
 /// them on models named as plants or bushes and none on a tree, rock,
 /// wall or sign; 16,253 have class 7 (`0x27`), the rest 0, 3 or 5.
+/// On a vehicle's body the same flag is its bumper's, which is solid
+/// (layer 11, 0x8216C308).
 pub const FOLIAGE: u32 = 8;
 
 impl Shape {

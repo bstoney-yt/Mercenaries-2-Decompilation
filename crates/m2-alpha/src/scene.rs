@@ -1740,6 +1740,9 @@ const FACE_KEPT: u64 = 600;
 pub struct Scene {
     /// Photo mode hides her body ([`crate::photo`]); nothing else reads it.
     pub hide_player: bool,
+    /// How many times [`Self::update`] has brought the streaming up to
+    /// date (once a frame), for the scripts' `WaitForStreaming`.
+    pub updates: u32,
     /// People's faces on the GPU, by the person's own number, with the
     /// frame each was last drawn in: freed once they have not been drawn
     /// for a while ([`FACE_KEPT`]).
@@ -2751,6 +2754,7 @@ impl Scene {
         let effects = Effects::new(backend, &mut materials)?;
         Ok(Self {
             hide_player: false,
+            updates: 0,
             ruins: Default::default(),
             faces: HashMap::new(),
             hero_face: Default::default(),
@@ -3709,6 +3713,7 @@ impl Scene {
 
     /// Streams around `eye`.
     pub fn update(&mut self, backend: &mut dyn RenderBackend, eye: Vec3) -> anyhow::Result<()> {
+        self.updates = self.updates.wrapping_add(1);
         let mut lap = Instant::now();
         let mut split = |i: usize, streamed: &mut [Duration; 3]| {
             streamed[i] += lap.elapsed();

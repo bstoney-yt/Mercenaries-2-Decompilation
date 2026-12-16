@@ -43,9 +43,8 @@
 //! R3 puts the binoculars up on foot (the layout's zoom: [`Action::Binoculars`]).
 //! In a vehicle it is the layout's camera reset (the same action; the
 //! game turns it into the reset, [`crate::player::ChaseDrive::reset`]).
-//! None of the layouts rights an overturned vehicle
-//! (playtest 2026-11-14: R3 flipped the car over, the alpha's own
-//! [`Action::Reset`], which stays on the keys).
+//! None of the layouts rights an overturned vehicle, and nothing else of
+//! the 360's does.
 //! Invented where the alpha has a thing the layout doesn't: LT raises the
 //! weapon as well on foot ([`Action::Aim`], as crouch does on the keys);
 //! the d-pad's right sets off C4 on foot ([`Action::Detonate`]); L3 latches sprint
@@ -253,6 +252,7 @@ pub const HELICOPTER: &[(Button, Action)] = &[
     (Button::RightBumper, Action::SwitchWeapon),
     (Button::DpadUp, Action::Seat),
     (Button::DpadDown, Action::Seat),
+    (Button::DpadLeft, Action::Explosive),
     (Button::RightStick, Action::Binoculars),
     (Button::Start, Action::Quit),
     (Button::Back, Action::Pda),
@@ -496,6 +496,9 @@ pub struct Pad {
     /// not as menu keys.
     pub pda: bool,
     pub pda_keys: Vec<(i32, bool)>,
+    /// The d-pad and bumper presses while it is open, for the console
+    /// cheat codes ([`m2_game::console_cheats`]).
+    pub pda_codes: Vec<m2_game::console_cheats::Button>,
     /// The held arrows' and left stick letters' repeat for the PDA's
     /// movies ([`KeyRepeat`]).
     pub repeat: KeyRepeat,
@@ -601,6 +604,7 @@ impl Pad {
             let again = self.repeat.step(&pda, dt);
             self.pda_keys.extend(pda);
             self.pda_keys.extend(again);
+            self.pda_codes.extend(Self::pda_codes(&self.last, s));
             return Vec::new();
         }
         let mut keys = Self::menu_keys(&self.last, s);
@@ -856,6 +860,26 @@ impl Pad {
         out
     }
 
+    /// The cheat codes' buttons pressed going from reading `before` to
+    /// `now`.
+    fn pda_codes(
+        before: &PadState,
+        now: &PadState,
+    ) -> impl Iterator<Item = m2_game::console_cheats::Button> {
+        use m2_game::console_cheats::Button as B;
+        [
+            (Button::DpadUp, B::Up),
+            (Button::DpadDown, B::Down),
+            (Button::DpadLeft, B::Left),
+            (Button::DpadRight, B::Right),
+            (Button::LeftBumper, B::LeftBumper),
+            (Button::RightBumper, B::RightBumper),
+        ]
+        .into_iter()
+        .filter(|(b, _)| b.held(now) && !b.held(before))
+        .map(|(_, code)| code)
+    }
+
     /// The menu keys pressed going from reading `before` to `now`: what
     /// the front end and the menus take.
     pub fn menu_keys(before: &PadState, now: &PadState) -> Vec<MenuKey> {
@@ -1109,7 +1133,7 @@ mod tests {
         all.extend(reached(DRIVING));
         all.extend(reached(TANK));
         all.extend(reached(HELICOPTER));
-        // Righting a vehicle is the keys' only (no layout has it).
+        // Nothing rights a vehicle.
         assert!(!all.contains(&Action::Reset));
         let missing: Vec<_> = play.iter().filter(|a| !all.contains(a)).collect();
         assert!(missing.is_empty(), "{missing:?}");
@@ -1499,6 +1523,24 @@ mod tests {
         assert_eq!(pad.pda_keys, [(40, true)]);
         pad.keys(&down, 0.1);
         assert_eq!(pad.pda_keys, [(40, true), (40, false), (40, true)]);
+    }
+
+    /// With the PDA open, each d-pad and bumper press goes to the console
+    /// cheat codes once, held or not; with it shut, none does.
+    #[test]
+    fn with_the_pda_open_the_dpad_and_bumpers_type_codes() {
+        use m2_game::console_cheats::Button as B;
+        let mut pad = Pad::default();
+        pad.keys(&press(xb::DPAD_UP), 0.0);
+        assert!(pad.pda_codes.is_empty());
+        pad.pda = true;
+        for buttons in [xb::LEFT_SHOULDER, xb::RIGHT_SHOULDER, 0, xb::DPAD_LEFT] {
+            for _ in 0..4 {
+                pad.keys(&press(buttons), 0.1);
+                pad.last = press(buttons);
+            }
+        }
+        assert_eq!(pad.pda_codes, [B::LeftBumper, B::RightBumper, B::Left]);
     }
 
     /// With the PDA open, the pad's A and d-pad go to it as keys only,
