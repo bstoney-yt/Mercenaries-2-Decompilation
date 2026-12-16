@@ -858,6 +858,11 @@ mod tests {
             .add_cable(heli, Vec3::new(0.0, -1.0, 0.0), LINK_RADIUS, LINK_MASS)
             .unwrap();
         p.cable_pay_out(c, 10);
+        // The cable unrolls first.
+        for _ in 0..120 {
+            p.place_vehicle(heli, Vec3::Y * 30.0, Quat::IDENTITY);
+            p.step(1.0 / 60.0);
+        }
         let place = Mat4::from_translation(Vec3::new(0.0, 26.5, 0.0));
         let load = p.add_prop_body(&piece, place, true);
         assert!(p.cable_attach_debris(c, load, Vec3::Y));
