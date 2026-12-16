@@ -8078,8 +8078,12 @@ impl SpawnHeightCheck {
             }
             return;
         };
-        let seen = game.scene.world.as_ref().and_then(|world| {
+        // Its crew fly it off at once, so it is among the flights; one
+        // that only stands there is among the vehicles.
+        let flown = game.scene.flights.copter(guid).map(|(_, m)| m);
+        let seen = flown.or_else(|| {
             let v = (game.scene.vehicles.iter()).find(|v| v.guid == Some(guid))?;
+            let world = game.scene.world.as_ref()?;
             world.physics.vehicle_transform(v.id?)
         });
         if let Some(y) = seen.map(|m| m.w_axis.y) {
