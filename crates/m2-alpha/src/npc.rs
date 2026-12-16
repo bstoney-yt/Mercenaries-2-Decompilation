@@ -2895,7 +2895,7 @@ impl Npc {
                     at.y,
                     self.character.radius,
                     water,
-                ) =>
+                ) && physics.room_to_stand(&self.character, s.stand) =>
             {
                 eprintln!(
                     "people: {:08x} in their depth ({depth:.1} m) at {at:.1}: stands",

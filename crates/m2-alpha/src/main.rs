@@ -96,6 +96,7 @@ mod jump_check;
 mod keytable;
 mod ladders;
 mod loading;
+mod low_roof_check;
 mod marker_models;
 mod mines;
 mod mission;
@@ -551,6 +552,8 @@ struct Options {
     walk_seconds: Option<f32>,
     /// `--jump-check`: her feet at take-off ([`jump_check`]).
     jump_check: bool,
+    /// `--low-roof-check`: swum in under a quay ([`low_roof_check`]).
+    low_roof_check: bool,
     /// `--walk-check`: steps lost with the stick held ([`walk_check`]).
     walk_check: bool,
     /// `--knock-nearest <s>` with `--screenshot` on foot: that many
@@ -1511,6 +1514,7 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
             "--gates" => o.gates = true,
             "--marker-test" => o.marker_test = true,
             "--jump-check" => o.jump_check = true,
+            "--low-roof-check" => o.low_roof_check = true,
             "--walk-check" => o.walk_check = true,
             "--walk-seconds" => o.walk_seconds = Some(value()?.parse()?),
             "--part-destroy-check" => {
@@ -4082,6 +4086,16 @@ fn screenshot_scene(
     } else if options.jump_check && game.on_foot && game.scene.player.is_some() {
         let mut i = 0u32;
         jump_check::run(&mut game, tick, |game, intent| {
+            game.step(intent, tick);
+            i += 1;
+            if i.is_multiple_of(30) {
+                render(&mut backend, game, fov, aspect, None)?;
+            }
+            Ok(())
+        })?;
+    } else if options.low_roof_check && game.on_foot && game.scene.player.is_some() {
+        let mut i = 0u32;
+        low_roof_check::run(&mut game, tick, |game, intent| {
             game.step(intent, tick);
             i += 1;
             if i.is_multiple_of(30) {
