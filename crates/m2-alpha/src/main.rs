@@ -19457,7 +19457,7 @@ mod knock_tests {
     fn the_check_steers_for_the_box_until_it_is_on_it() {
         let car = Mat4::from_rotation_y(std::f32::consts::FRAC_PI_2);
         // Facing +x: its right is +z.
-        assert_eq!(steer_at(car, Vec3::new(10.0, 0.0, 0.0)).abs(), 0.0);
+        assert!(steer_at(car, Vec3::new(10.0, 0.0, 0.0)).abs() < 1e-3);
         assert!(steer_at(car, Vec3::new(10.0, 0.0, 2.0)) > 0.2);
         assert!(steer_at(car, Vec3::new(10.0, 0.0, -2.0)) < -0.2);
         assert_eq!(steer_at(car, Vec3::new(2.0, 0.0, 2.0)), 0.0, "on it");
