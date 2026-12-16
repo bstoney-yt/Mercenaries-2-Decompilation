@@ -72,10 +72,12 @@ tooling heuristic, changeable by option):
 | `not-completed` | ended without the contract completed, nothing above explaining it |
 
 The timed races (AllCon008, ChiCon008, GurCon003, MecCon001, OilCon005,
-PirCon001, PmcCon015, PmcCon016) get one try each: the run is stopped at the
-first cancel rather than taking Retry, because the bot drives races badly.
-Crashes, script errors and broken objectives still show, and the time saved
-goes to the contracts further down the night's order.
+PirCon001, PmcCon015, PmcCon016) and the wagers (PmcCon031, PmcCon032,
+PmcCon033) get one try each: the run is stopped at the first cancel rather
+than taking Retry. The bot drives races badly, and a failed wager has no
+Retry, so it would only sit until the stuck check. Crashes, script errors and
+broken objectives still show, and the time saved goes to the contracts further
+down the night's order.
 
 One cause stands for the others it explains: a `panic`, `hang`,
 `contract-cancelled`, `retry-failed` or `stuck` run files no

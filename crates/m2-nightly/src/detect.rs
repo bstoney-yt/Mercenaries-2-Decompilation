@@ -132,7 +132,7 @@ pub enum Killed {
     Hang,
     /// The live stuck check fired.
     Stuck,
-    /// A timed race was cancelled: it gets no Retry.
+    /// A one-try contract (timed race or wager) was cancelled.
     OneTry,
     /// The night's window closed: the run is aborted, not failed.
     Deadline,
