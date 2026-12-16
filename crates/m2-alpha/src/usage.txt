@@ -318,7 +318,7 @@ m2-alpha [options]
   --autoplay-check <s>   check: one of the autoplayer's rules in a spawned
                          scene, no contract: crossing (she gives way to
                          traffic, not to a crew that fights her), corner (with
-                         --spawn 1869,416: a race car round OilCon005's corner),
+                         --spawn 1869,416 --vehicle veyron: round OilCon005's corner),
                          region (out of one she came into, not her bounds), hop
                          (back, off the road), standing-by (no vehicle for a
                          place with nothing named to bring);

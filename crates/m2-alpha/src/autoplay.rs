@@ -3747,7 +3747,13 @@ impl Autoplay {
                 return Intent::default();
             }
             let a = (self.clock - since) * 0.6;
-            target = at + Vec3::new(a.sin(), 0.0, a.cos()) * CIRCLE;
+            // Not out of her bounds: they leave her less room than the circle
+            // takes ([`KEEP_MARGIN`]).
+            target = keep_goal(
+                &self.keep,
+                here,
+                at + Vec3::new(a.sin(), 0.0, a.cos()) * CIRCLE,
+            );
         }
         let Some(p) = game.scene.player.as_ref() else {
             return Intent::default();
