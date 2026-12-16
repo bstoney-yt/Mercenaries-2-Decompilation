@@ -15084,6 +15084,33 @@ pub(crate) mod tests {
         assert!(foe.z > 20.0, "the rifleman, not the unarmed one: {foe}");
     }
 
+    // ChiCon001's prisoner, placed with a `Visibility` of 0: the guards 15 m
+    // off leave him be, at war with his army or not.
+    #[test]
+    fn guards_never_go_for_a_prisoner_no_one_sees() {
+        let physics = ground();
+        for (visibility, gone_for) in [(90.0, true), (0.0, false)] {
+            let mut people = People::default();
+            for (k, (z, side)) in [(0.0, "All"), (15.0, "Chi")].into_iter().enumerate() {
+                let post = Brain::Post { facing: 0.0 };
+                let mut n = Npc::new(k, &rig(), Vec3::new(0.0, 1.0, z), 0.0, post, Some(1));
+                n.faction = Some(side);
+                n.gun = (k == 0).then(rifle);
+                n.landed = true;
+                n.soldier = false;
+                n.character.position = Vec3::new(0.0, 0.0, z);
+                people.npcs.push(n);
+            }
+            people.npcs[1].ai.visibility = visibility;
+            people.set_relations([(("All", "Chi"), -80.0)].into_iter().collect());
+            for _ in 0..40 {
+                people.war(&physics, None, 0.25);
+                assert!(gone_for || people.npcs[0].foe_at.is_none());
+            }
+            assert_eq!(people.npcs[0].foe_at.is_some(), gone_for, "{visibility}");
+        }
+    }
+
     #[test]
     fn soldiers_see_an_armys_vehicle_from_as_far_as_its_visibility() {
         let physics = ground();
