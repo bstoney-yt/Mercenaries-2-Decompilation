@@ -1944,6 +1944,10 @@ pub struct ScriptWorld {
     /// lower case, in order: the templates' own `Relationship` records,
     /// and what `Ai.SetRelation` wrote over them.
     pub relations: HashMap<(String, String), f32>,
+    /// What `Ai.SetRelation` set where a side is one object, not a
+    /// template: a guard's army to the prisoner they hold. Tried before
+    /// [`relations`](Self::relations).
+    pub own_relations: HashMap<(RelationSide, RelationSide), f32>,
     /// Actions playing and the pad, for hijacks.
     pub hijack: crate::hijack::HijackWorld,
     /// The player's latest presses of the GUI's named buttons, with
@@ -2217,6 +2221,11 @@ impl ScriptWorld {
         self.life_changed();
         let gone = self.objects.remove(&guid);
         if let Some(o) = &gone {
+            // Its own relations go with it (inferred: the 360 keeps them
+            // by the object): loaded again, it is regarded as its army.
+            let own = RelationSide::One(guid);
+            self.own_relations
+                .retain(|(x, y), _| *x != own && *y != own);
             self.hib.forget(guid);
             let key = name_key(&o.name);
             self.names_stepped(kept, |by| {
@@ -3246,23 +3255,64 @@ fn id(v: Option<&Value>) -> Option<u32> {
 /// at 0x820f8c3c and 0x820d9f18).
 const RELATION_LIMIT: f32 = 100.0;
 
-/// One side of a relation, as the relation table keys it: a template's
-/// name in lower case (`"oc"`). A name stands for itself; a template's
-/// guid (`Pg.GetGuidByName("OC")`) for its name; anyone else's for their
-/// faction's, the parent the 360 code walks up to (inferred: the parent
-/// chain itself isn't read, only the faction), else their own name.
-fn relation_side(w: &ScriptWorld, v: Option<&Value>) -> Option<String> {
+impl ScriptWorld {
+    /// Sets how `from` regards `to`, in that order only.
+    fn set_relation(&mut self, from: RelationSide, to: RelationSide, value: f32) {
+        use RelationSide::Template;
+        let value = value.clamp(-RELATION_LIMIT, RELATION_LIMIT);
+        match (from, to) {
+            (Template(a), Template(b)) => self.relations.insert((a, b), value),
+            pair => self.own_relations.insert(pair, value),
+        };
+    }
+
+    /// The record of exactly this pair, if there is one.
+    fn relation_record(&self, from: &RelationSide, to: &RelationSide) -> Option<f32> {
+        use RelationSide::Template;
+        match (from, to) {
+            (Template(a), Template(b)) => self.relations.get(&(a.clone(), b.clone())),
+            _ => self.own_relations.get(&(from.clone(), to.clone())),
+        }
+        .copied()
+    }
+}
+
+/// One side of a relation, as the relation table keys it.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum RelationSide {
+    /// A template's name in lower case (`"oc"`).
+    Template(String),
+    /// One object, by its guid.
+    One(u32),
+}
+
+/// A side of a relation as given, then the parent it falls back to while
+/// no record is found. A name stands for itself; a template's guid
+/// (`Pg.GetGuidByName("OC")`) for its name; anyone else for themselves,
+/// then their faction, the parent the 360 code walks up to (inferred: the
+/// parent chain itself isn't read, only the faction), else their own
+/// name. The player is her faction alone: the port keeps one relation to
+/// her.
+fn relation_sides(w: &ScriptWorld, v: Option<&Value>) -> Option<Vec<RelationSide>> {
+    use RelationSide::{One, Template};
     if let Some(Value::String(s)) = v {
-        return Some(s.to_string_lossy().to_ascii_lowercase());
+        return Some(vec![Template(s.to_string_lossy().to_ascii_lowercase())]);
     }
     let g = id(v)?;
     let o = w.objects.get(&g)?;
-    let name = if (FIRST_TEMPLATE..FIRST_SPAWNED).contains(&g) {
-        o.name.as_str()
+    if (FIRST_TEMPLATE..FIRST_SPAWNED).contains(&g) {
+        return Some(vec![Template(o.name.to_ascii_lowercase())]);
+    }
+    let parent = Template(
+        o.faction_name()
+            .unwrap_or(o.name.as_str())
+            .to_ascii_lowercase(),
+    );
+    Some(if w.player == Some(g) {
+        vec![parent]
     } else {
-        o.faction_name().unwrap_or(o.name.as_str())
-    };
-    Some(name.to_ascii_lowercase())
+        vec![One(g), parent]
+    })
 }
 
 /// A sound category argument (`non_ui`), as named.
@@ -5959,13 +6009,12 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
     // unless both sides come to the same template: then 100.
     add(&ai, "SetRelation", |w, _, a| {
         let set = match (
-            relation_side(w, a.first()),
-            relation_side(w, a.get(1)),
+            relation_sides(w, a.first()),
+            relation_sides(w, a.get(1)),
             num(a.get(2)),
         ) {
             (Some(from), Some(to), Some(value)) => {
-                w.relations
-                    .insert((from, to), value.clamp(-RELATION_LIMIT, RELATION_LIMIT));
+                w.set_relation(from[0].clone(), to[0].clone(), value);
                 true
             }
             _ => false,
@@ -5973,12 +6022,16 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
         values([Value::Boolean(set)])
     })?;
     add(&ai, "GetRelation", |w, _, a| {
-        let value = match (relation_side(w, a.first()), relation_side(w, a.get(1))) {
-            (Some(from), Some(to)) => match w.relations.get(&(from.clone(), to.clone())) {
-                Some(&r) => r,
-                None if from == to => RELATION_LIMIT,
-                None => 0.0,
-            },
+        let value = match (relation_sides(w, a.first()), relation_sides(w, a.get(1))) {
+            (Some(from), Some(to)) => from
+                .iter()
+                .flat_map(|x| to.iter().map(move |y| (x, y)))
+                .find_map(|(x, y)| w.relation_record(x, y))
+                .unwrap_or(if from.last() == to.last() {
+                    RELATION_LIMIT
+                } else {
+                    0.0
+                }),
             _ => 0.0,
         };
         values([Value::Number(f64::from(value))])
@@ -11557,6 +11610,37 @@ mod tests {
             .eval()
             .unwrap();
         assert_eq!(r, -100.0);
+    }
+
+    /// `MrxTaskObjectiveRelease` sets a guard's army at 0 to the prisoner
+    /// they hold, and OilCon002 the Venezuelans to their hostage: that
+    /// person alone, the armies' war going on (0x822F0600 keys the pair
+    /// as given, 0x822F02C0 looks for the person before their faction).
+    #[test]
+    fn a_relation_set_to_one_person_is_theirs_alone() {
+        let (host, world) = setup();
+        {
+            let mut w = world.borrow_mut();
+            w.relations.insert(("vz".into(), "oc".into()), -100.0);
+            w.insert(60, Object::new("OC Executive", [0.0; 3]));
+            w.insert(61, Object::new("OC Soldier", [0.0; 3]));
+            w.insert(62, Object::new("VZ Soldier (AK)", [0.0; 3]));
+        }
+        let ask = |code: &str| host.lua().load(code).eval::<f64>().unwrap();
+        host.lua()
+            .load("Ai.SetRelation('VZ', 60, 0)")
+            .exec()
+            .unwrap();
+        assert_eq!(ask("return Ai.GetRelation('VZ', 60)"), 0.0);
+        assert_eq!(ask("return Ai.GetRelation(62, 60)"), 0.0);
+        assert_eq!(ask("return Ai.GetRelation('VZ', 61)"), -100.0);
+        assert_eq!(ask("return Ai.GetRelation('VZ', 'OC')"), -100.0);
+        // It goes with them.
+        let mut w = world.borrow_mut();
+        w.take_object(60);
+        w.insert(60, Object::new("OC Executive", [0.0; 3]));
+        drop(w);
+        assert_eq!(ask("return Ai.GetRelation('VZ', 60)"), -100.0);
     }
 
     #[test]

@@ -875,6 +875,23 @@ fn faction_relations(m: &Mission) -> Option<HashMap<(&'static str, &'static str)
     Some(relations)
 }
 
+/// The relations the scripts set for one person, as the people keep them;
+/// a side that is neither an army nor one object is left out.
+fn own_relations(
+    w: &m2_game::api::ScriptWorld,
+) -> HashMap<(crate::npc::Regards, crate::npc::Regards), f32> {
+    use crate::npc::Regards;
+    use m2_game::api::RelationSide;
+    let side = |s: &RelationSide| match s {
+        RelationSide::One(g) => Some(Regards::One(*g)),
+        RelationSide::Template(t) => crate::npc::faction_by_label(t).map(Regards::Army),
+    };
+    w.own_relations
+        .iter()
+        .filter_map(|((a, b), r)| Some(((side(a)?, side(b)?), *r)))
+        .collect()
+}
+
 /// The factions whose attitude to the PMC the scripts have at `label`
 /// (`hostile`, `friendly`: `MrxFactionManager.GetAttitudeLabel(faction,
 /// "Pmc")`), by the manager's abbreviations; `None` before the manager
@@ -4003,6 +4020,8 @@ impl MissionLink {
             }
             if let Some(relations) = faction_relations(mission) {
                 game.scene.people.set_relations(relations);
+                let own = own_relations(&mission.world().borrow());
+                game.scene.people.set_own_relations(own);
             }
         }
         // Whether she swims, for `Human.IsSwimming`.
