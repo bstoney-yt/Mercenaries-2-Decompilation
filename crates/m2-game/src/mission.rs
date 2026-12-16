@@ -408,10 +408,80 @@ pub type CrewAboard = (u32, Vec<(String, u32, String)>);
 /// its yaw.
 pub type OnFoot = (u32, u32, String, [f32; 3], f32);
 
+/// What [`Mission::new`] needs from a walk of every script's code, worked
+/// out where the data is read, off the game's thread: 150 ms or so.
+#[derive(Debug, Default)]
+pub struct ScriptNames {
+    /// The globals the scripts define ([`script_defined`]).
+    defined: BTreeSet<String>,
+    /// The globals the contracts' and jobs' scripts assign.
+    contract_globals: BTreeSet<String>,
+    /// Every module a script loads, by lower-case name, as first spelled.
+    spelled: BTreeMap<String, String>,
+}
+
+impl ScriptNames {
+    /// Also pins the modules known by name to their scripts.
+    fn of(library: &mut Library) -> Self {
+        for (name, hash) in KNOWN_MODULES.into_iter().chain(OBJECT_SCRIPTS) {
+            library.pin(name, hash);
+        }
+        let defined = script_defined(
+            library
+                .scripts()
+                .iter()
+                .flat_map(|s| s.chunk.main.names(s.chunk.version)),
+        );
+        // The contracts' own globals read nil while unset, as in the game,
+        // not stubs: every global a contract's or job's script assigns.
+        let contracts: BTreeSet<&str> = library
+            .scripts()
+            .iter()
+            .flat_map(|s| s.chunk.main.strings())
+            .filter(|n| crate::script::is_contract_module(n))
+            .collect();
+        let contract_globals = contracts
+            .iter()
+            .filter_map(|&n| library.resolve(n).map(|(s, _, _)| s))
+            .flat_map(|s| s.chunk.main.names(s.chunk.version))
+            .filter(|(u, _)| *u == m2_assets::lua::NameUse::SetGlobal)
+            .map(|(_, n)| n)
+            .collect();
+        // Every module, by the name scripts spell it with, so code run
+        // later can use any module as a global.
+        let mut spelled: BTreeMap<String, String> = BTreeMap::new();
+        for script in library.scripts() {
+            for call in script.chunk.main.calls() {
+                if let Some(name) = call
+                    .first
+                    .filter(|_| LOADERS.contains(&call.callee.as_str()))
+                {
+                    spelled.entry(name.to_ascii_lowercase()).or_insert(name);
+                }
+            }
+        }
+        // The object scripts the port runs: no script imports them by name
+        // (the engine loads them for their objects), but the faction
+        // manager's `Init` calls `FactionZone.Init` as a global.
+        for (name, _) in OBJECT_SCRIPTS {
+            spelled
+                .entry(name.to_ascii_lowercase())
+                .or_insert_with(|| name.to_owned());
+        }
+        Self {
+            defined,
+            contract_globals,
+            spelled,
+        }
+    }
+}
+
 /// What a mission session needs from the archives.
 #[derive(Debug, Default)]
 pub struct GameData {
     pub library: Library,
+    /// From a walk of the library's code; `None`: [`Mission::new`] makes it.
+    pub names: Option<ScriptNames>,
     /// Named entities by layer (lower case).
     pub layers: BTreeMap<String, Vec<Entity>>,
     /// Region shapes read.
@@ -770,6 +840,7 @@ impl GameData {
             }
         }
         data.shapes = shapes.len();
+        data.names = Some(ScriptNames::of(&mut data.library));
         Ok(data)
     }
 
@@ -925,6 +996,7 @@ impl Mission {
             max_reserve,
             thrown,
             relations,
+            names,
         } = data;
         let regions = layers
             .values()
@@ -993,19 +1065,12 @@ impl Mission {
                 world.borrow_mut().layers.loaded.insert(name.clone());
             }
         }
-        for (name, hash) in KNOWN_MODULES.into_iter().chain(OBJECT_SCRIPTS) {
-            library.pin(name, hash);
-        }
+        let names = names.unwrap_or_else(|| ScriptNames::of(&mut library));
         let library = Rc::new(library);
 
         let host = ScriptHost::new()?;
         host.stub_missing_globals()?;
-        host.script_names(script_defined(
-            library
-                .scripts()
-                .iter()
-                .flat_map(|s| s.chunk.main.names(s.chunk.version)),
-        ))?;
+        host.script_names(names.defined)?;
         api::install(host.lua(), &world)?;
         host.complete_libraries(&api::LIBRARIES)?;
         let events = Events::default();
@@ -1014,48 +1079,12 @@ impl Mission {
         crate::vehicle_state::install(&host, &world)?;
         crate::vehicle_seats::install(&host, &world)?;
         host.install_library(Rc::clone(&library), true)?;
-        // The contracts' own globals read nil while unset, as in the game,
-        // not stubs: every global a contract's or job's script assigns.
-        let contracts: std::collections::BTreeSet<&str> = library
-            .scripts()
-            .iter()
-            .flat_map(|s| s.chunk.main.strings())
-            .filter(|n| crate::script::is_contract_module(n))
-            .collect();
-        let own: std::collections::BTreeSet<String> = contracts
-            .iter()
-            .filter_map(|&n| library.resolve(n).map(|(s, _, _)| s))
-            .flat_map(|s| s.chunk.main.names(s.chunk.version))
-            .filter(|(u, _)| *u == m2_assets::lua::NameUse::SetGlobal)
-            .map(|(_, n)| n)
-            .collect();
-        host.nil_globals(own.iter().map(String::as_str))?;
+        host.nil_globals(names.contract_globals.iter().map(String::as_str))?;
 
-        // Every module, by the name scripts spell it with, so code run
-        // later can use any module as a global.
-        let mut spelled: BTreeMap<String, String> = BTreeMap::new();
-        for script in library.scripts() {
-            for call in script.chunk.main.calls() {
-                if let Some(name) = call
-                    .first
-                    .filter(|_| LOADERS.contains(&call.callee.as_str()))
-                {
-                    spelled.entry(name.to_ascii_lowercase()).or_insert(name);
-                }
-            }
-        }
-        // The object scripts the port runs: no script imports them by name
-        // (the engine loads them for their objects), but the faction
-        // manager's `Init` calls `FactionZone.Init` as a global.
-        for (name, _) in OBJECT_SCRIPTS {
-            spelled
-                .entry(name.to_ascii_lowercase())
-                .or_insert_with(|| name.to_owned());
-        }
         let globals = host.lua().globals();
         let import: Function = globals.get("import")?;
         let mut failures = Vec::new();
-        for name in spelled.values() {
+        for name in names.spelled.values() {
             match import.call::<mlua::Value>(name.as_str()) {
                 Ok(module) => globals.raw_set(name.as_str(), module)?,
                 Err(e) => failures.push(format!("module {name}: {e}")),
@@ -3660,6 +3689,20 @@ pub const PLAYER: u32 = 1;
 /// name, or takes them out.
 fn place(world: &Shared, entities: &[Entity], load: bool) {
     let mut w = world.borrow_mut();
+    // Who rides each vehicle going, found in one pass: a pass over every
+    // object for each entity cost 60 ms for a contract's layer.
+    let mut crews: HashMap<u32, Vec<u32>> = HashMap::new();
+    if !load {
+        let going: HashSet<u32> = entities.iter().map(|e| e.guid).collect();
+        for (&g, o) in &w.objects {
+            if g >= api::FIRST_SPAWNED
+                && let Some(v) = *o.vehicle
+                && going.contains(&v)
+            {
+                crews.entry(v).or_default().push(g);
+            }
+        }
+    }
     for e in entities {
         if load {
             let mut o = Object::new(&e.name, e.at).with_label_hashes(e.labels.iter().copied());
@@ -3732,14 +3775,10 @@ fn place(world: &Shared, entities: &[Entity], load: bool) {
             w.take_object(e.guid);
             w.regions.remove(&e.guid);
             // Its crew goes with it.
-            let crew: Vec<u32> = w
-                .objects
-                .iter()
-                .filter(|&(&g, o)| g >= api::FIRST_SPAWNED && o.vehicle == Some(e.guid))
-                .map(|(&g, _)| g)
-                .collect();
-            for g in crew {
-                w.take_object(g);
+            for g in crews.remove(&e.guid).unwrap_or_default() {
+                if w.objects.contains_key(&g) {
+                    w.take_object(g);
+                }
             }
         }
     }
