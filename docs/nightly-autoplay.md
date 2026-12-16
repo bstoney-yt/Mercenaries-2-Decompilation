@@ -39,6 +39,7 @@ m2-nightly run --exe <m2-alpha.exe> --install <install dir> --out <root> [--only
 m2-nightly analyse <run.err> [--exit-code N] [--killed hang]
 m2-nightly report <night.json>
 m2-nightly issues --night <night.json> --repo <owner/name> [--known-bugs 698] [--dry-run]
+m2-nightly summary --night <night.json> [--night ..] --repo <owner/name> [--dry-run]
 ```
 
 **Contracts** are read at run time from the install's `data\vz.wad` index:
@@ -158,6 +159,18 @@ for output under `Z:\mercs2\scratch\nightly\` (about 1-2 MB of log per
 contract, so roughly 100 MB a full night; pictures of failures on top). No
 environment variables are needed. Nothing is deleted on the NAS: old nights
 are left for whoever prunes them.
+
+## Results summary (the progress site)
+
+`m2-nightly summary` adds the night to one public issue titled "Nightly
+autoplay results" (label `nightly-summary`): a readable table of every
+night and, in a hidden block, the data the progress site reads. Several
+`--night` files with the same stamp (`20261215-0602Z-gpu0`, `-gpu1s`, ..)
+are one night; a contract is counted once. The issue keeps the last 30
+nights in full, older ones as counts, and the date each contract was first
+completed. The night script runs it after `issues`; editing the issue
+starts the Pages workflow, so the site's overview shows the night within
+minutes. Text only: dates, commit ids, contract ids, failure kinds, counts.
 
 ## PR rules for the runner and the breaks it finds
 

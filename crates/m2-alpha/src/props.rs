@@ -1164,6 +1164,14 @@ impl Props {
         if let Some(&g) = self.gravity_scales.get(&template) {
             physics.set_debris_gravity(piece, g);
         }
+        // A fake physics prop riding as goods is as fake as one standing
+        // (0x8218EFC8 runs for every object flagged fake, wherever it
+        // stands): it slides at
+        // [`m2_engine::physics::FAKE_PROP_FRICTION`], at its own mass
+        // ([`Physics::set_cargo_fake`]).
+        if self.fake_masses.get(&template).is_some_and(|f| f.fake) {
+            physics.set_cargo_fake(piece);
+        }
         let loaded = physics
             .vehicle_transform(id)
             .map(|place| place.inverse() * at);
@@ -1442,6 +1450,26 @@ impl Props {
                     && !self.sturdy.contains(e)
                     && !self.knocked.contains_key(e)
                     && !self.broken.contains_key(e)
+            })
+            .collect()
+    }
+
+    /// Those standing whole with their models loaded that a blast at `at`
+    /// reaching `reach` metres hits, the [`sturdy`](Self::sturdy) too, with
+    /// how far each is from it ([`m2_engine::durability::blast_distance`]).
+    pub fn reached(&self, at: Vec3, reach: f32) -> Vec<(u32, f32)> {
+        self.shown
+            .iter()
+            .filter(|&(e, p)| {
+                !p.wrecked
+                    && (!crate::destruct::adopted(*e) || self.parts_down.contains_key(e))
+                    && !self.knocked.contains_key(e)
+                    && !self.broken.contains_key(e)
+            })
+            .filter_map(|(&e, p)| {
+                let (lo, hi) = self.models.get(&p.model)?.as_ref()?.gpu.bounds;
+                let d = m2_engine::durability::blast_distance(at, p.position, p.rotation, lo, hi);
+                (d <= reach).then_some((e, d))
             })
             .collect()
     }
@@ -4575,6 +4603,20 @@ mod tests {
     /// isn't shut.
     /// A blast pushes the points gone off now, and goes on pushing new
     /// pieces for a second (0x8215C560, +0x238 = 1.0).
+    #[test]
+    fn a_blast_reaches_a_contracts_target_as_it_does_the_rest() {
+        let mut props = Props::default();
+        props.show_for_test(1, Vec3::ZERO);
+        props.show_for_test(2, Vec3::new(5.0, 0.0, 0.0));
+        props.show_for_test(3, Vec3::new(30.0, 0.0, 0.0));
+        props.sturdy.insert(1);
+        let mut reached = props.reached(Vec3::ZERO, 20.0);
+        reached.sort_by_key(|r| r.0);
+        assert_eq!(reached, [(1, 0.0), (2, 5.0)]);
+        // A vehicle's crash still passes a sturdy one over.
+        assert_eq!(props.standing_near(Vec3::ZERO, 20.0), [2]);
+    }
+
     #[test]
     fn a_blast_pushes_points_and_lasts_a_second() {
         let mut props = Props::default();

@@ -101,6 +101,7 @@ mod movie;
 mod moving;
 mod multiply;
 mod npc;
+mod orders;
 mod pad;
 mod padtable;
 mod paradrop_check;
@@ -139,6 +140,7 @@ mod touch;
 mod touch_break;
 mod traffic;
 mod ui;
+mod walk_check;
 mod warmup;
 mod winches;
 
@@ -469,6 +471,9 @@ struct Options {
     /// `--cheat-check`: with `--mission`, every cheat of the menu tried
     /// once she is ashore ([`cheats::Check`]), for testing.
     cheat_check: bool,
+    /// `--console-cheat-check`: the same for the console cheat codes
+    /// ([`cheats::ConsoleCheck`]).
+    console_cheat_check: bool,
     /// `--bombs`: with `--mission --autoplay`, whenever she drives a
     /// vehicle with a bomb bay, she drops a bomb every two seconds, for
     /// testing.
@@ -537,6 +542,8 @@ struct Options {
     /// With `--screenshot` on foot and `--gait`: she goes on this long
     /// (seconds, default 3), logging where she is each second.
     walk_seconds: Option<f32>,
+    /// `--walk-check`: steps lost with the stick held ([`walk_check`]).
+    walk_check: bool,
     /// `--knock-nearest <s>` with `--screenshot` on foot: that many
     /// seconds in, she is put 1.2 m from the nearest person, facing
     /// them, and bashes them a fifth of a second after; then each second
@@ -711,6 +718,9 @@ struct Options {
     /// then a helicopter set down on the sea, each held past its
     /// `Buoyancy` delay; PASS when each sinks and she is put out.
     sink_check: bool,
+    /// `--roof-check`: a car is laid on its roof near her and left
+    /// ([`roof_check`]).
+    roof_check: bool,
     /// `--sink-jennifer`: `--sink-check` as Xenia's Jennifer run (100 of
     /// 100): the car's put-out must leave her at the health clamp's floor.
     sink_jennifer: bool,
@@ -1218,6 +1228,10 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
                 o.sink_check = true;
                 o.drive = true;
             }
+            "--roof-check" => {
+                o.roof_check = true;
+                o.drive = true;
+            }
             "--sink-jennifer" => {
                 o.sink_check = true;
                 o.sink_jennifer = true;
@@ -1272,6 +1286,7 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
             }
             "--support" => o.support.push(value()?),
             "--cheat-check" => o.cheat_check = true,
+            "--console-cheat-check" => o.console_cheat_check = true,
             "--bombs" => o.bombs = true,
             "--cheat-menu" => {
                 let v = value()?;
@@ -1460,6 +1475,7 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
             }
             "--gates" => o.gates = true,
             "--marker-test" => o.marker_test = true,
+            "--walk-check" => o.walk_check = true,
             "--walk-seconds" => o.walk_seconds = Some(value()?.parse()?),
             "--part-destroy-check" => {
                 o.part_destroy_check = true;
@@ -3987,6 +4003,16 @@ fn screenshot(
         )?;
     } else if options.stagger_check && game.on_foot && game.scene.player.is_some() {
         stagger_check(&mut game);
+    } else if options.walk_check && game.on_foot && game.scene.player.is_some() {
+        let mut i = 0u32;
+        walk_check::run(&mut game, tick, |game, intent| {
+            game.step(intent, tick);
+            i += 1;
+            if i.is_multiple_of(30) {
+                render(&mut backend, game, fov, aspect, None)?;
+            }
+            Ok(())
+        })?;
     } else if options.disguise_check {
         disguise_check();
     } else if options.photo_check && game.on_foot && game.scene.player.is_some() {
@@ -6246,6 +6272,7 @@ fn mission_for_screenshot(
     // been up; and the contract picked in it, until the scripts make it
     // active.
     let mut on_offer: Vec<String> = Vec::new();
+    let mut been_on_contract = false;
     let mut box_up = 0.0f32;
     let mut accepting: Option<String> = None;
     let mut offered_actions: Vec<u32> = Vec::new();
@@ -6357,6 +6384,9 @@ fn mission_for_screenshot(
     let mut cheat_check = options.cheat_check.then(cheats::Check::default);
     let mut support_press = (!options.press_support_at.is_empty())
         .then(|| support_press::SupportPress::new(options.press_support_at.clone()));
+    let mut console_check = options
+        .console_cheat_check
+        .then(cheats::ConsoleCheck::default);
     let mut context = ContextCheck::default();
     let (mut dialog_up, mut dialog_pressed) = (0.0f32, 0usize);
     let (mut store_up, mut store_pressed) = (0.0f32, 0usize);
@@ -6405,6 +6435,7 @@ fn mission_for_screenshot(
             Some(a) => {
                 let contract = spans::time("autoplay read: contract", || link.contract());
                 if contract != on_contract {
+                    been_on_contract |= contract.is_some();
                     eprintln!(
                         "autoplay {:.1} s: on contract {:?}",
                         i as f32 * tick,
@@ -6446,6 +6477,11 @@ fn mission_for_screenshot(
                     let offer = if spans::time("autoplay read: contract", || link.contract())
                         .is_none()
                         && spans::time("autoplay read: job", || link.job()).is_none()
+                        // `--skip-to` takes its own contract: none from the
+                        // offers before it has (or it has had a minute).
+                        && (options.skip_to.is_none()
+                            || been_on_contract
+                            || i as f32 * tick >= 60.0)
                     {
                         let mut offer = spans::time("autoplay read: contracts_on_offer", || {
                             link.contracts_on_offer()
@@ -6668,14 +6704,21 @@ fn mission_for_screenshot(
             }
         }
         // With --cheat-check, every cheat is tried once she is ashore.
-        if let Some(cc) = &mut cheat_check {
+        if cheat_check.is_some() || console_check.is_some() {
             let ashore = !link
                 .view()
                 .objectives
                 .iter()
                 .any(|o| o.contains("Land on the beach"))
                 && game.scene.player.as_ref().is_some_and(|p| p.landed);
-            if cc.step(game, &mut link, ashore, tick) {
+            if let Some(cc) = &mut cheat_check
+                && cc.step(game, &mut link, ashore, tick)
+            {
+                break;
+            }
+            if let Some(cc) = &mut console_check
+                && cc.step(game, &mut link, ashore, tick)
+            {
                 break;
             }
         }
@@ -9795,6 +9838,10 @@ fn drive_for_screenshot(
         sink_check(game, tick, options.sink_jennifer);
         return Ok(());
     }
+    if options.roof_check {
+        roof_check(game, tick);
+        return Ok(());
+    }
     if options.impact_check {
         impact_check(game, tick);
         return Ok(());
@@ -12297,6 +12344,80 @@ fn sink_check(game: &mut Game, tick: f32, jennifer: bool) {
             fails.join("; "),
             passed.join("; ")
         );
+    }
+}
+
+/// `--roof-check`: the first car loaded that burns is laid on its roof 20
+/// m from her, nobody in it, and left. It passes when it catches fire 5 s
+/// after it comes to lie still ([`m2_engine::durability::OnRoof`]) and is
+/// then wrecked by its burning alone (a knock as it settles doesn't count
+/// as burning). One line `roof-check: PASS` or
+/// `FAIL ...` at the end.
+fn roof_check(game: &mut Game, tick: f32) {
+    use m2_math::glam::{Quat, Vec3};
+    let here = game.focus();
+    let pick = game.scene.vehicles.iter().position(|v| {
+        !v.wrecked && v.spec.is_car() && v.spec.tuning.burns_below.is_some_and(|b| b > 0.0)
+    });
+    let (Some(i), Some(world)) = (pick, game.scene.world.as_mut()) else {
+        eprintln!("roof-check: FAIL no car loaded that burns");
+        return;
+    };
+    let v = &mut game.scene.vehicles[i];
+    let at = here + Vec3::X * 20.0;
+    let top = at.y + 50.0;
+    let Some((d, _)) = world.physics.cast_ray(at.with_y(top), Vec3::NEG_Y, 200.0) else {
+        eprintln!("roof-check: FAIL no ground at {at:.0}");
+        return;
+    };
+    let floor = at.with_y(top - d);
+    let label = v.spec.label.clone();
+    if let Some(id) = v.id.take() {
+        world.physics.remove_vehicle(id);
+    }
+    let id = world.physics.add_vehicle(&v.spec, floor, 0.0);
+    world.physics.place_vehicle(
+        id,
+        floor + Vec3::Y * (v.spec.bounds.1.y + 0.2),
+        Quat::from_rotation_z(std::f32::consts::PI),
+    );
+    v.id = Some(id);
+    v.damage = 0.0;
+    let below = v.spec.tuning.burns_below.unwrap_or_default();
+    eprintln!("roof-check: the {label} laid on its roof at {floor:.1}");
+    let (mut still, mut alight, mut gone) = (None, None, None);
+    // Its time, its burning at 2 a second, and 10 s to come to rest.
+    let ticks = ((10.0 + m2_engine::durability::ROOF_TIME + below * 0.5) / tick) as u32;
+    for t in 0..ticks {
+        game.step(Intent::default(), tick);
+        let now = t as f32 * tick;
+        let v = &game.scene.vehicles[i];
+        if game.combat.lies_on_roof(id) {
+            still.get_or_insert(now);
+        }
+        // Under its burning threshold, not merely hurt: settling on to its
+        // roof knocks a point or two off it.
+        let left = v.most_health() - v.damage;
+        if left < below {
+            alight.get_or_insert((now, left));
+        }
+        if v.wrecked {
+            gone = Some(now);
+            break;
+        }
+    }
+    match (still, alight, gone) {
+        (Some(s), Some((a, left)), Some(g))
+            if (a - s - m2_engine::durability::ROOF_TIME).abs() < 0.1
+                && (left - below).abs() < 0.6 =>
+        {
+            eprintln!(
+                "roof-check: PASS the {label} lay still at {s:.1} s, caught fire at {a:.1} s with {left:.1} health left (burns below {below:.0}), wrecked at {g:.1} s"
+            )
+        }
+        _ => eprintln!(
+            "roof-check: FAIL the {label}: on its roof at {still:?} s, burning (s, health left) {alight:?}, below {below:.0}, wrecked at {gone:?} s"
+        ),
     }
 }
 
@@ -14915,6 +15036,10 @@ struct Running {
     grapple: bool,
     /// The cheat menu's god mode and infinite ammo ([`cheats::keep_up`]).
     cheats: cheats::Toggles,
+    /// The console cheat codes as they are typed on the PDA, and the
+    /// presses the keys made for them since the last tick.
+    console_cheats: m2_game::console_cheats::Entry,
+    console_keys: Vec<m2_game::console_cheats::Button>,
     /// The letters typed in play, for the cheat menu's code ([`cheats::CODE`]).
     cheat_code: cheats::CodeWatch,
     /// The code was typed: the cheat menu comes up on the next frame.
@@ -15170,6 +15295,8 @@ impl App {
             dev: self.dev,
             grapple: self.grapple,
             cheats: cheats::Toggles::default(),
+            console_cheats: m2_game::console_cheats::Entry::default(),
+            console_keys: Vec::new(),
             cheat_code: cheats::CodeWatch::default(),
             cheat_typed: false,
             relaunch: None,
@@ -16318,6 +16445,30 @@ impl Running {
         }
     }
 
+    /// The console cheat codes typed on the PDA since the last tick, by
+    /// the keys or the pad ([`m2_game::console_cheats`]).
+    fn console_codes(&mut self) {
+        let mut typed = std::mem::take(&mut self.console_keys);
+        typed.append(&mut self.pad.pda_codes);
+        let closed = !self.game.support.pda;
+        if !closed {
+            self.console_cheats.pda(true);
+        }
+        let found: Vec<_> = typed
+            .into_iter()
+            .filter_map(|b| self.console_cheats.press(b))
+            .collect();
+        let enabled = closed && self.console_cheats.pda(false);
+        if let Some(m) = &mut self.mission {
+            if enabled {
+                m.console_cheats_enabled();
+            }
+            for cheat in found {
+                cheats::console(m, &mut self.cheats, cheat);
+            }
+        }
+    }
+
     /// Puts the cheat menu up ([`cheats`]), in the pause menu's place, its
     /// lists read from the game's data and the scripts' catalogue.
     fn show_cheats(&mut self) {
@@ -16618,6 +16769,7 @@ impl Running {
                 TICK.as_secs_f32(),
             );
         });
+        self.console_codes();
         cheats::keep_up(&mut self.game, self.cheats);
         if let Some(c) = &mut self.coop {
             c.tick(&mut self.game, &mut self.backend, TICK.as_secs_f32());
@@ -17029,6 +17181,15 @@ impl ApplicationHandler for App {
                     {
                         eprintln!("cheats: code typed");
                         state.cheat_typed = true;
+                    }
+                    if event.state == ElementState::Pressed
+                        && !event.repeat
+                        && state.game.support.pda
+                        && !state.hud.menu
+                    {
+                        state
+                            .console_keys
+                            .extend(cheats::console_key(&self.config.keys, code));
                     }
                     state.input.key(
                         &self.config.keys,
@@ -18610,7 +18771,11 @@ mod gravity_check_tests {
 /// awake after the rest, the physics step's median and worst
 /// milliseconds, and how far the prop moved and how fast the car went
 /// on. `prop-bodies-check: PASS` when there are some, none is awake at
-/// rest and the car moved the prop, else `FAIL`. The world is drawn as
+/// rest and the car moved the prop, else `FAIL`. A fake physics prop is
+/// taken before a real one, and `prop-bodies-check: knocked away: PASS`
+/// is logged when it left at a quarter of the car's top speed or more and
+/// the car was not flung on by it (a fake
+/// one was once driven through and left standing). The world is drawn as
 /// it goes (props stream in only so), and if she is at no wheel (the
 /// check runs before `--drive` seats her) she takes the nearest land
 /// vehicle standing, logged.
@@ -19381,9 +19546,13 @@ fn prop_bodies_check(
         }
     };
     near.sort_by(|a, b| {
-        placed(a.0, a.2)
-            .distance(here)
-            .total_cmp(&placed(b.0, b.2).distance(here))
+        (!physics.debris_fake(a.1))
+            .cmp(&!physics.debris_fake(b.1))
+            .then(
+                placed(a.0, a.2)
+                    .distance(here)
+                    .total_cmp(&placed(b.0, b.2).distance(here)),
+            )
             .then(a.0.cmp(&b.0))
     });
     let ground = |x: f32, z: f32, from: f32| {
@@ -19391,22 +19560,23 @@ fn prop_bodies_check(
             .cast_ray(Vec3::new(x, from + 20.0, z), Vec3::NEG_Y, 60.0)
             .map(|(d, _)| from + 20.0 - d)
     };
-    let run = near.iter().take(60).find_map(|&(e, id, at)| {
+    let run = near.iter().take(200).find_map(|&(e, id, at)| {
         (0..8).find_map(|k| {
             let a = k as f32 * std::f32::consts::FRAC_PI_4;
             let way = Vec3::new(a.sin(), 0.0, a.cos());
             let start = at - way * 12.0;
             let floor = ground(start.x, start.z, at.y)?;
-            // Level enough, and nothing in the way at bonnet height until
-            // the prop itself.
+            // Level enough, and at bonnet height nothing in the way until
+            // the prop itself, which stands that tall: the car's hull, 0.68 m
+            // up, passed over a 0.44 m box (the ff7b676e run).
             if (floor - at.y).abs() > 1.5 {
                 return None;
             }
             let from = Vec3::new(start.x, floor + 0.8, start.z);
             let to = Vec3::new(at.x, floor + 0.8, at.z);
-            let gap = physics
+            let met = physics
                 .cast_ray(from, (to - from).normalize_or(way), 14.0)
-                .map_or(f32::MAX, |(d, _)| d);
+                .is_some_and(|(d, _)| (10.5..=12.5).contains(&d));
             // And the lane itself free of any placed object or building,
             // from where the car stands to 2 m short of the prop: a ray
             // from inside a wall doesn't see it (q740d: the car was put
@@ -19419,18 +19589,23 @@ fn prop_bodies_check(
                     |key| !matches!(key, m2_engine::StaticKey::Cell(_)),
                 )
             });
-            (gap >= 10.5 && lane).then_some((e, id, at, way, Vec3::new(start.x, floor, start.z)))
+            (met && lane).then_some((e, id, at, way, Vec3::new(start.x, floor, start.z)))
         })
     });
     let Some((e, id, at, way, start)) = run else {
         eprintln!(
             "prop-bodies-check: FAIL no body here has 12 m of open ground before it ({} looked at)",
-            near.len().min(60)
+            near.len().min(200)
         );
         return Ok(());
     };
     let prop_entity = stable(e);
-    eprintln!("prop-bodies-check: the car is put at {start:.1}, 12 m short of {e:#x} at {at:.1}");
+    let fake = physics.debris_fake(id);
+    eprintln!(
+        "prop-bodies-check: the car is put at {start:.1}, 12 m short of {e:#x} (fake {fake}) at {at:.1}"
+    );
+    let (mut prop_top, mut car_top) = (0.0f32, 0.0f32);
+    let mut closest = f32::MAX;
     let yaw = way.x.atan2(way.z);
     if let Some(world) = game.scene.world.as_mut() {
         let v = &mut game.scene.vehicles[i];
@@ -19492,10 +19667,36 @@ fn prop_bodies_check(
         }
         game.step(intent, tick);
         render(backend, game, fov, aspect, None)?;
+        if let Some(w) = game.scene.world.as_ref() {
+            let gone = w
+                .physics
+                .debris_velocity(id)
+                .map_or(0.0, |(v, _)| v.dot(way));
+            prop_top = prop_top.max(gone);
+            car_top = car_top.max(w.physics.vehicle_speed(car));
+            if let (Some(a), Some(b)) =
+                (w.physics.debris_place(id), w.physics.vehicle_transform(car))
+            {
+                closest = closest.min((a.w_axis - b.w_axis).truncate().length());
+            }
+        }
     }
     let Some(world) = game.scene.world.as_ref() else {
         return Ok(());
     };
+    eprintln!(
+        "prop-bodies-check: knocked away: {} (fake {fake}; the prop's top speed {prop_top:.1} m/s, the car's {car_top:.1}; \
+         {closest:.1} m between them at the closest)",
+        // A quarter: one struck off its middle spins as well (a 0.93 m box
+        // met by the hull's lower edge, headless: 0.6 of the car's speed);
+        // what a car went through without a push had 0.3 m/s. And the car
+        // takes no speed from it.
+        if prop_top >= 0.25 * car_top && (3.0..20.0).contains(&car_top) {
+            "PASS"
+        } else {
+            "FAIL"
+        }
+    );
     let moved = world
         .physics
         .debris_place(id)

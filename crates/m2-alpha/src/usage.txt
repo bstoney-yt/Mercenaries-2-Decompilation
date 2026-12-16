@@ -323,6 +323,9 @@ m2-alpha [options]
                          clips: a blast behind her staggers her standing,
                          not aimed in, not while invincible; a bash aimed
                          in does; PASS/FAIL
+  --walk-check           check: (on foot) the stick held 10 s walking, running
+                         and sprinting in a slow circle: steps her speed was
+                         lost for, want none; PASS/FAIL
   --homing-check         debug: the vehicle she drives counts as ground and
                          air target (signatures 1, 1) for enemy homing
                          weapons, so any army SAM/AA/AT gun or homing
@@ -457,6 +460,10 @@ m2-alpha [options]
                          strike, money, god mode, infinite ammo, a
                          teleport) and log what came of it (cheat-check
                          lines)
+  --console-cheat-check  with --mission --autoplay: once she is ashore, type
+                         the console cheat codes' unlock and every code,
+                         and log what came of it (console-cheat-check:
+                         PASS or FAIL)
   --seated               with --screenshot --drive: load the seats' clips
                          first and show her sitting in the vehicle
                          (also <stem>-seated.ppm before it moves)
