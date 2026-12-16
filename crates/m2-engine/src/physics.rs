@@ -11440,6 +11440,8 @@ impl Physics {
             );
             character.position += vec3(up.translation);
         }
+        // The last floor met: how far it had gone there and had yet to go.
+        let mut floor: Option<(Vec3, Vec3)> = None;
         let mut movement = controller.move_shape(
             dt,
             &self.world.query_pipeline_with_filter(walkers()),
@@ -11451,8 +11453,38 @@ impl Physics {
                 if n.y.abs() < WALL_NORMAL_Y {
                     hits.push((hit.handle, vec3(hit.hit.witness1), n));
                 }
+                floor = (n.y >= character.slope_limit.cos()).then(|| {
+                    (
+                        vec3(hit.translation_applied),
+                        vec3(hit.translation_remaining).with_y(0.0),
+                    )
+                });
             },
         );
+        // On level ground the controller can take the rounding of gravity's
+        // push for slipping down a slope, and drops all of the move but its
+        // part across the slope, of which level ground has none: the rest
+        // of the step is lost ([`STEP_LOST`]). It is gone here instead.
+        if let Some((gone, rest)) = floor
+            && (vec3(movement.translation) - gone).with_y(0.0).length() < rest.length() * STEP_LOST
+        {
+            let so_far = vec3(movement.translation);
+            let more = controller.move_shape(
+                dt,
+                &self.world.query_pipeline_with_filter(walkers()),
+                &shape,
+                &pose(character.centre() + so_far, Quat::IDENTITY),
+                vector(rest),
+                |hit| {
+                    let n = vec3(hit.hit.normal1);
+                    if n.y.abs() < WALL_NORMAL_Y {
+                        hits.push((hit.handle, vec3(hit.hit.witness1), n));
+                    }
+                },
+            );
+            movement.translation += more.translation;
+            movement.grounded = more.grounded;
+        }
         // Going up freely it has not landed, however near a steep face
         // beside it. The 360's in-air state lands once its support check
         // finds something to bear it (its change 0x8268DAE0); that the
@@ -11628,6 +11660,11 @@ pub fn take_character_moves() -> (u64, u64) {
     CHARACTER_MOVES.with(|c| c.replace((0, 0)))
 }
 
+/// A character's step that, after a floor it can stand on, went on less than
+/// this part of what was left of it was lost by the controller
+/// ([`Physics::move_character`]): the steepest such floor leaves it far
+/// more. Port engineering, for a fault of the controller's.
+const STEP_LOST: f32 = 0.01;
 /// Slower than this, m/s, a character standing still is at rest
 /// ([`Character::rest`]). Invented.
 const REST_SPEED: f32 = 0.01;
@@ -13936,6 +13973,41 @@ mod tests {
         // Into a corner, nowhere.
         let corner = solved_walk(Vec3::new(4.0, 0.0, 4.0), &[wall, Vec3::NEG_Z]);
         assert!(corner.length() < 1e-6, "{corner}");
+    }
+
+    /// Recorded in the game: walking over level road she stood still for a
+    /// step every second or two.
+    #[test]
+    fn a_walk_over_level_ground_loses_no_step() {
+        let side = 41u32;
+        let points: Vec<Vec3> = (0..side * side)
+            .map(|i| Vec3::new((i / side) as f32 - 20.0, 0.0, (i % side) as f32 - 2.0) * 2.0)
+            .collect();
+        let faces: Vec<[u32; 3]> = (0..side - 1)
+            .flat_map(|x| (0..side - 1).map(move |z| x * side + z))
+            .flat_map(|a| [[a, a + 1, a + side], [a + side, a + 1, a + side + 1]])
+            .collect();
+        let mut physics = Physics::new();
+        physics.add_static(
+            StaticKey::Entity(1),
+            &CollisionShape::mesh(&points, &faces).unwrap(),
+            Vec3::ZERO,
+            Quat::IDENTITY,
+        );
+        physics.step(1.0 / 60.0);
+        let dir = Vec3::new(0.2, 0.0, 1.0).normalize();
+        for speed in [2.0, 5.0, 7.0] {
+            let mut who = Character::new(Vec3::new(0.3, 0.1, 0.0));
+            for _ in 0..30 {
+                physics.move_character(&mut who, Vec3::ZERO, None, 1.0 / 60.0);
+            }
+            for step in 0..480 {
+                physics.move_character(&mut who, dir * speed, None, 1.0 / 60.0);
+                let went = who.velocity.length();
+                assert!(went > 0.95 * speed, "step {step} at {speed}: {went} m/s");
+                assert!(who.grounded);
+            }
+        }
     }
 
     #[test]
