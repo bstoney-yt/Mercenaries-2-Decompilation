@@ -2318,6 +2318,22 @@ impl ScriptWorld {
             .min()
     }
 
+    /// Who drives each vehicle that is driven, by guid, as
+    /// [`Self::driver_of`] gives it, in one pass over those riding.
+    pub fn drivers(&self) -> HashMap<u32, u32> {
+        let mut out = HashMap::new();
+        for &g in &self.riders {
+            let Some(o) = self.objects.get(&g).filter(|o| !o.not_driving) else {
+                continue;
+            };
+            if let Some(v) = *o.vehicle {
+                let driver = out.entry(v).or_insert(g);
+                *driver = g.min(*driver);
+            }
+        }
+        out
+    }
+
     /// The object called `name` (layer entity names are unique enough;
     /// the first match wins).
     ///
