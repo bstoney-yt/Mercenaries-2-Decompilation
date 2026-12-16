@@ -694,6 +694,9 @@ pub struct PersonKind {
     /// ([`m2_engine::on_foot::HumanMotion`]); `None` keeps the program's
     /// defaults.
     pub motion: Option<m2_engine::on_foot::HumanMotion>,
+    /// Their template (or the role, where it is one) has an `Ai` record
+    /// ([`Npc::ai_run`]).
+    pub ai: bool,
 }
 
 /// A civilian's long flee (the 360's `Flee` and `RunInPanic`).
@@ -2183,6 +2186,11 @@ pub struct Npc {
     through: bool,
     /// In the water out of their depth: they swim ([`NpcSwim`]).
     pub swim: Option<NpcSwim>,
+    /// Their template has an `Ai` record: the game runs them, and water
+    /// out of their depth kills them
+    /// ([`m2_engine::on_foot::swim::drowns`]). Those without (a hero or
+    /// a story character made without one) swim.
+    pub ai_run: bool,
     /// How fast they swim, m/s (their kind's [`PersonKind::swim`] jog,
     /// else [`crate::player::SWIM_SPEED`]).
     pub swim_speed: f32,
@@ -2751,6 +2759,7 @@ impl Npc {
             ended: false,
             through: false,
             swim: None,
+            ai_run: false,
             swim_speed: crate::player::SWIM_SPEED,
             swim_full: default_swim_full(),
             swim_paces: crate::player::SWIM_SPEEDS,
@@ -2838,6 +2847,10 @@ impl Npc {
     /// the climb-out. True while they swim or climb out: the rest of the
     /// tick (the fight, the brain's walking) is left out.
     ///
+    /// Only those the game doesn't run ([`Npc::ai_run`]) get that far:
+    /// the rest die as they start to swim
+    /// ([`m2_engine::on_foot::swim::drowns`]).
+    ///
     /// From the 360 code ([`m2_engine::on_foot::swim`]): when they swim
     /// and stand, and how their velocity and float follow the stick each
     /// step, as the player's. From samples: the stroke and the climb-out
@@ -2915,6 +2928,18 @@ impl Npc {
                 return false;
             }
             _ => {}
+        }
+        if swim::drowns(self.swim.is_some(), self.ai_run) {
+            // The kill the scripts' `Object.Kill` posts, each step they
+            // are in the swimming state: nobody's doing.
+            self.last_hit = None;
+            if self.hurt_by_nobody(f32::INFINITY) {
+                eprintln!(
+                    "people: {:08x} dies in water out of their depth at {at:.1}",
+                    self.spawn.unwrap_or(u32::MAX)
+                );
+                return true;
+            }
         }
         let goal = self.swim_goal();
         let Some(swim) = &mut self.swim else {
@@ -3850,9 +3875,9 @@ impl Npc {
     }
 
     /// Moves them at `wanted` (m/s) for `dt`, but not out into water (the
-    /// sea, or the game's water heights: the villa's pool, rivers) deeper
-    /// than [`WET`]: they stop at the water's edge, as at a wall (invented:
-    /// nobody in the alpha swims; playtest 8).
+    /// sea, or the game's water heights: the villa's pool, rivers) out of
+    /// their depth: they stop at the water's edge, as at a wall (invented;
+    /// playtest 8). In the air they fall in.
     ///
     /// As the 360's people move (a person with an `Ai` component,
     /// [`m2_engine::on_foot`]): the speed asked is taken to the nearest of
@@ -3916,6 +3941,8 @@ impl Npc {
             None => Vec3::new(ground.x, 0.0, ground.y),
         };
         let before = self.character.position;
+        let stood = self.character.grounded;
+        let falling = self.fall.fallen(before.y) > self.character.radius;
         if let Some((_, t)) = &mut self.placed {
             *t += dt;
         }
@@ -3945,25 +3972,34 @@ impl Npc {
         } else if let Some(d) = self.fall.step(!self.character.grounded, now.y) {
             self.land(d);
         }
-        // In it deeper than a wade, or over ground that is (stepping off a
-        // dock or a bank): back where they were, unless they were in it
-        // already (then they may walk out). Well above the water (no ground
-        // that deep below), nothing to stop.
+        // Out of their depth ([m2_engine::on_foot::swim::enters_water]),
+        // or over ground that is (stepping off a dock or a bank): back
+        // where they were, unless they were in it already (then they may
+        // walk out). Well above the water (no ground that deep below),
+        // nothing to stop. Only a walk is held back: one in the air over
+        // it (thrown, dropped or moved there) falls in, where they swim
+        // or die.
+        let wade = 0.5 * self.character.height;
         let deep = |at: Vec3| {
             let Some(water) = physics.water_at(at.x, at.z) else {
                 return false;
             };
-            at.y < water - WET
+            at.y < water - wade
                 || (at.y < water + SEA_LOOK
                     && physics
-                        .cast_ray(at + Vec3::Y, -Vec3::Y, SEA_LOOK + WET + 1.0)
-                        .is_some_and(|(d, _)| at.y + 1.0 - d < water - WET))
+                        .cast_ray(at + Vec3::Y, -Vec3::Y, SEA_LOOK + wade + 1.0)
+                        .is_some_and(|(d, _)| at.y + 1.0 - d < water - wade))
         };
         // In it already, they walk out, not further in (stood up from a
         // swim, they went back out of their depth and swam again).
         let back = fight_time::time(fight_time::WALK_WATER, || {
-            let deeper = deep(before) && now.y < before.y - 0.01;
-            deep(now) && (!deep(before) || deeper)
+            deep(now)
+                && if deep(before) {
+                    stood && now.y < before.y - 0.01
+                } else {
+                    // Rounding an edge lowers them by their radius at most.
+                    !falling
+                }
         });
         if back {
             self.character.position = before;
@@ -9871,6 +9907,7 @@ impl People {
             npc.swim_speed = paces[1];
             npc.swim_full = m2_engine::on_foot::swim::swim_full(paces[2], paces[3]);
             npc.swim_paces = paces;
+            npc.ai_run |= self.kinds.get(npc.kind).is_some_and(|k| k.ai);
             npc.motion = self
                 .kinds
                 .get(npc.kind)
@@ -11868,6 +11905,7 @@ impl People {
             npc.listed_spawn = listed;
             if let Some(ai) = s.ai {
                 npc.ai = ai;
+                npc.ai_run = true;
             }
             // Their template's `Health` (a plain VZ soldier's 100 when none
             // speaks for them).
@@ -14429,6 +14467,7 @@ pub(crate) mod tests {
             rig: rig(),
             swim: None,
             motion: None,
+            ai: false,
         }
     }
 
@@ -17583,6 +17622,78 @@ pub(crate) mod tests {
         }
         let p = npc.character.position;
         assert!((p.z - 10.0).abs() < 0.5 && p.x.abs() < 0.1, "{p}");
+    }
+
+    // Moved over deep water, or falling into it from a height, they hung in
+    // the air over it: the hold that stops a walk at the water's edge took
+    // them back each step. They fall in, and one the game runs dies there.
+    #[test]
+    fn one_in_the_air_over_deep_water_falls_in() {
+        let mut physics = ground();
+        physics.set_water(4.0);
+        let mut rng = Rng::default();
+        for over in [0.1, 2.0, 20.0] {
+            for ai_run in [true, false] {
+                let mut npc = Npc::new(
+                    0,
+                    &rig(),
+                    Vec3::new(0.0, 4.0 + over, 0.0),
+                    0.0,
+                    Brain::Post { facing: 0.0 },
+                    Some(1),
+                );
+                npc.landed = true;
+                npc.ai_run = ai_run;
+                for _ in 0..60 * 5 {
+                    npc.update(&physics, &mut rng, None, 1.0 / 60.0);
+                }
+                assert_eq!(npc.swimming() && npc.alive, !ai_run, "{over} {ai_run}");
+                assert_eq!(npc.alive, !ai_run, "{over} {ai_run}");
+            }
+        }
+    }
+
+    // The 360's rule (0x8217C4A8; seen in Xenia at OilCon020's dock): one
+    // the game runs dies as they start to swim, at full health, and it is
+    // nobody's kill; one without an `Ai` record in the same water swims
+    // on. In water they can stand in, neither is hurt.
+    #[test]
+    fn one_the_game_runs_dies_out_of_their_depth_and_one_it_does_not_swims() {
+        let mut physics = ground();
+        let mut rng = Rng::default();
+        let mut run = |physics: &Physics, ai_run: bool| {
+            let mut npc = Npc::new(
+                0,
+                &rig(),
+                Vec3::new(0.0, 0.1, 0.0),
+                0.0,
+                Brain::Post { facing: 0.0 },
+                Some(1),
+            );
+            npc.landed = true;
+            npc.ai_run = ai_run;
+            for _ in 0..60 * 2 {
+                npc.update(physics, &mut rng, None, 1.0 / 60.0);
+            }
+            npc
+        };
+        physics.set_water(5.0);
+        let his = run(&physics, true);
+        assert!(!his.alive && his.hp <= 0.0 && his.died);
+        assert!(!his.killed_by_her && !his.hurt_by_her);
+        let other = run(&physics, false);
+        assert!(other.alive && other.swimming() && other.hp == other.most_hp);
+        physics.set_water(0.4);
+        for ai_run in [true, false] {
+            let wades = run(&physics, ai_run);
+            assert!(wades.alive && !wades.swimming(), "{ai_run}");
+        }
+        // Kept from dying by the scripts, the kill leaves them the floor.
+        physics.set_water(5.0);
+        let mut npc = run(&physics, false);
+        (npc.ai_run, npc.unkillable) = (true, true);
+        npc.update(&physics, &mut rng, None, 1.0 / 60.0);
+        assert!(npc.alive && npc.hp == UNKILLABLE_FLOOR);
     }
 
     #[test]
