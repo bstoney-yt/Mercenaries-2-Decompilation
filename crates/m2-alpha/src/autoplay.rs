@@ -6536,7 +6536,15 @@ impl Autoplay {
         true
     }
 
-    fn hop(&mut self, game: &mut Game, at: Vec3, stuck: f32) {
+    /// The vehicle she is going to get into, if she is.
+    pub fn going_for(&self) -> Option<usize> {
+        match self.goal {
+            Some(Goal::Board(i)) => Some(i),
+            _ => None,
+        }
+    }
+
+    pub fn hop(&mut self, game: &mut Game, at: Vec3, stuck: f32) {
         let from = game.focus();
         // Not back where the last hop started from where it ended: the
         // way she heads for can't be got to from here, so the next road

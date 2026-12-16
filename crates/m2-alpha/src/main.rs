@@ -407,7 +407,7 @@ struct Options {
     /// `--ditch-check`: (turns on --drive) out of her car at 18 m/s and
     /// what she plays on foot after ([`ditch_check`]).
     ditch_check: bool,
-    /// `--autoplay-check <scene>`: (turns on --drive) one of the
+    /// `--autoplay-check <scene>`: (some turn on --drive) one of the
     /// autoplayer's rules in a spawned scene ([`autoplay_check`]).
     autoplay_check: Option<String>,
     /// `--stagger-check`: her stagger's exemptions ([`stagger_check`]).
@@ -1452,13 +1452,14 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
             }
             "--autoplay-check" => {
                 let scene = value()?.to_ascii_lowercase();
-                anyhow::ensure!(
-                    autoplay_check::SCENES.contains(&scene.as_str()),
-                    "--autoplay-check expects one of {:?}",
-                    autoplay_check::SCENES
-                );
+                let Some(drives) = autoplay_check::at_the_wheel(&scene) else {
+                    anyhow::bail!(
+                        "--autoplay-check expects one of {:?}",
+                        autoplay_check::SCENES.map(|s| s.0)
+                    );
+                };
                 o.autoplay_check = Some(scene);
-                o.drive = true;
+                o.drive |= drives;
             }
             "--gravity-check" => {
                 o.gravity_check = true;
@@ -4084,6 +4085,21 @@ fn screenshot_scene(
     } else if options.walk_check && game.on_foot && game.scene.player.is_some() {
         let mut i = 0u32;
         walk_check::run(&mut game, tick, |game, intent| {
+            game.step(intent, tick);
+            i += 1;
+            if i.is_multiple_of(30) {
+                render(&mut backend, game, fov, aspect, None)?;
+            }
+            Ok(())
+        })?;
+    } else if let Some(scene) = options
+        .autoplay_check
+        .as_deref()
+        .filter(|s| autoplay_check::at_the_wheel(s) == Some(false))
+        .filter(|_| game.on_foot && game.scene.player.is_some())
+    {
+        let mut i = 0u32;
+        autoplay_check::run(&mut game, scene, tick, |game, intent| {
             game.step(intent, tick);
             i += 1;
             if i.is_multiple_of(30) {
