@@ -128,7 +128,7 @@ game's states in [game-flow.md](game-flow.md).
   runs on, then `_global`) and deletes it there. The contract fanfare ends
   its count-up this way, from inside a function; the port does the same
   (`crates/m2-assets/src/flash/avm1.rs`, `--fanfare-check`).
-- The port: its HUD and menus have no Flash player. It has the alarm
+- The port: it plays the movies itself (`crates/m2-assets/src/flash`). It has the alarm
   flow and the GPS destination events, the GPS road route and its line
   on the map (`gps_route.rs`, 2026-12-12) and the held-direction repeat
   (`pad.rs` `KeyRepeat`); no partner distance tag.
