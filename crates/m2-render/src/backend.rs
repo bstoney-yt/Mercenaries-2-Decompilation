@@ -658,6 +658,19 @@ pub trait RenderBackend {
 
     fn live_buffers(&self) -> LiveBuffers;
 
+    /// What shiny surfaces mirror from here on: a cube `size` texels wide,
+    /// its faces (+x, -x, +y, -y, +z, -z) each a mip chain of RGBA8 in
+    /// display values. Until one is set they mirror the sky. Nothing for a
+    /// backend that draws nothing.
+    fn set_reflection_map(
+        &mut self,
+        size: u32,
+        faces: &[Vec<Vec<u8>>; 6],
+    ) -> Result<(), BackendError> {
+        let _ = (size, faces);
+        Ok(())
+    }
+
     /// Opens a frame rendered from `view`. Draws are only valid inside a frame.
     fn begin_frame(&mut self, view: &View) -> Result<(), BackendError>;
 

@@ -49,6 +49,14 @@ Traced.
   `Prim_SortList` 0x8256B260, `Prim_Sort` 0x8256B410, `Prim_SubmitToGpu`
   0x8256BBA8): draws are keyed, sorted and then submitted.
   `Gpu_LoadDefaultCubemap` loads `global_defaultcubemap`.
+  `Prim_SubmitToGpu` binds it to sampler 13 (the shaders'
+  `reflectionMap`) at the start of every submission, so it is what every
+  reflective model mirrors, indoors and out. Ported 2026-12-17 (#1532):
+  `RenderBackend::set_reflection_map`, added to the lit colour in display
+  values as the shaders add it. A clear reflective layer blends as on the
+  game's display-value frame (`over_display`: exact over black and white,
+  approximate between, since our frame holds linear light). Other blended
+  surfaces (smoke, unshiny glass) still blend in linear light.
 - Traced: **file cache.** Reads go through a DVD cache (`DvdCache`)
   that can copy files to the `cache:` partition (`cache:\$cache$\spc`,
   `cache:\$cache$\dir`); `Install_CacheFile` 0x8257EA08 is called by
