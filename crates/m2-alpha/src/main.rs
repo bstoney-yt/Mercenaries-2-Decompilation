@@ -305,6 +305,9 @@ struct Options {
     /// `--menu-use-check`: the use key beside a hijackable vehicle with
     /// the support menu open, then shut ([`menu_use_check`]).
     menu_use_check: bool,
+    /// `--crawl-exit-check`: she crawls out of her car on its side and on
+    /// its roof to a clear spot and gets up ([`crawl_exit_check`]).
+    crawl_exit_check: bool,
     /// `--no-blast-check`: a chain cannon's round (no blast) fired at a
     /// soldier ([`no_blast_check`]).
     no_blast_check: bool,
@@ -1121,6 +1124,10 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
             }
             "--menu-use-check" => {
                 o.menu_use_check = true;
+                o.drive = true;
+            }
+            "--crawl-exit-check" => {
+                o.crawl_exit_check = true;
                 o.drive = true;
             }
             "--pipelines-check" => o.pipelines_check = true,
@@ -6727,6 +6734,7 @@ fn mission_for_screenshot(
                     if contract.as_ref().map(|c| &c.0) != back_since.as_ref().map(|b| &b.0) {
                         back_since = None;
                     }
+                    a.contract_changed(contract.is_some());
                     on_contract = contract;
                 }
                 if let Some((name, at)) = &back_since
@@ -10651,6 +10659,13 @@ fn drive_for_screenshot(
         menu_use_check(game, install, options, tick);
         return Ok(());
     }
+    if options.crawl_exit_check {
+        let Some(install) = &install else {
+            anyhow::bail!("--crawl-exit-check needs the game (--install)");
+        };
+        crawl_exit_check(game, install, tick);
+        return Ok(());
+    }
     if options.no_blast_check {
         no_blast_check(game, tick);
         return Ok(());
@@ -14196,6 +14211,114 @@ fn sunk_exit_check(game: &mut Game, tick: f32) {
         eprintln!("sunk-exit-check: PASS");
     } else {
         eprintln!("sunk-exit-check: FAIL {fails} of 15 cases");
+    }
+}
+
+/// `--crawl-exit-check` (it turns on `--drive`): the car she drives is
+/// put on its left side, its right side and its roof, left to lie for a
+/// second, and the use key pressed. `PASS` when each time she slides out
+/// at [`m2_engine::seats::CRAWL_SPEED`], is out where the slide ends with
+/// her capsule clear of everything and her feet on the ground, and is up
+/// with her controls back 3 s after; else `FAIL`. Before (2026-12-17) she
+/// was put by her door at once.
+fn crawl_exit_check(game: &mut Game, install: &Install, tick: f32) {
+    use m2_engine::seats::CRAWL_SPEED;
+    use m2_math::glam::{Quat, Vec3};
+    use std::f32::consts::{FRAC_PI_2, PI};
+    let start = game.scene.player.as_ref().and_then(|p| p.driving);
+    let start = start.and_then(|i| {
+        let id = game.scene.vehicles[i].id?;
+        let w = game.scene.world.as_ref()?;
+        Some((i, id, w.physics.vehicle_transform(id)?.w_axis.truncate()))
+    });
+    let Some((i, id, start)) = start else {
+        eprintln!("crawl-exit-check: FAIL she drives nothing");
+        return;
+    };
+    let mut h = hijack::Hijacks::start(install, None);
+    let mut input = Input::default();
+    let waited = Instant::now();
+    while h.loading() && waited.elapsed() < Duration::from_secs(120) {
+        h.tick(game, &mut input, tick);
+        game.step(Intent::default(), tick);
+    }
+    let mut fails = 0;
+    for (way, roll) in [
+        ("on its left side", FRAC_PI_2),
+        ("on its right side", -FRAC_PI_2),
+        ("on its roof", PI),
+    ] {
+        if let (Some(w), Some(p)) = (game.scene.world.as_mut(), game.scene.player.as_mut()) {
+            let ground = w.physics.terrain_height(start.x, start.z);
+            let at = start.with_y(ground.unwrap_or(start.y) + 1.2);
+            w.physics.place_vehicle(id, at, Quat::from_rotation_z(roll));
+            p.driving = Some(i);
+        }
+        game.on_foot = true;
+        let mut step = |game: &mut Game, intent: Intent| {
+            h.tick(game, &mut input, tick);
+            game.step(intent, tick);
+            h.seat(game, tick);
+        };
+        for _ in 0..(1.5 / tick) as u32 {
+            step(game, Intent::default());
+        }
+        let press = Intent {
+            use_pressed: true,
+            ..Intent::default()
+        };
+        step(game, press);
+        let slide = game.boarding.as_ref().and_then(|b| b.crawl);
+        let mut slid = 0.0;
+        while game.boarding.is_some() && slid < 10.0 {
+            step(game, Intent::default());
+            slid += tick;
+        }
+        let her = |game: &Game| {
+            let p = game.scene.player.as_ref()?;
+            Some((p.character.position, p.driving.is_none(), p.down))
+        };
+        let out = her(game);
+        let (r, low, high) = game::EXIT_CAPSULE;
+        let clear = out.zip(game.scene.world.as_ref()).is_some_and(|(o, w)| {
+            !w.physics
+                .capsule_blocked_past(o.0, o.0, r, (low, high), None)
+        });
+        let mut rose = 0.0;
+        for _ in 0..(3.0 / tick) as u32 {
+            step(game, Intent::default());
+            if her(game).is_some_and(|o| o.2) {
+                rose += tick;
+            }
+        }
+        let up = her(game);
+        let grounded = game
+            .scene
+            .player
+            .as_ref()
+            .is_some_and(|p| p.landed && p.character.grounded);
+        let length = slide.map_or(0.0, |s| s.from.distance(s.to));
+        let ok = slide.is_some()
+            && (slid - length / CRAWL_SPEED).abs() < 0.1
+            && out.zip(slide).is_some_and(|(o, s)| {
+                o.1 && (o.0 - s.to).with_y(0.0).length() < 0.3 && (o.0.y - s.to.y).abs() < 0.5
+            })
+            && clear
+            && grounded
+            && rose > 0.0
+            && up.is_some_and(|u| !u.2);
+        fails += usize::from(!ok);
+        let off = out.map_or(Vec3::ZERO, |o| o.0 - start);
+        eprintln!(
+            "crawl-exit-check: {way}: crawled {length:.2} m in {slid:.2} s, out {off:.1} from where it stood, clear {clear}, on her feet {grounded}, got up in {rose:.2} s, up 3 s after {}{}",
+            up.is_some_and(|u| !u.2),
+            if ok { "" } else { " (bad)" }
+        );
+    }
+    if fails == 0 {
+        eprintln!("crawl-exit-check: PASS");
+    } else {
+        eprintln!("crawl-exit-check: FAIL {fails} of 3 cases");
     }
 }
 

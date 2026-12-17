@@ -10612,9 +10612,23 @@ impl Physics {
         from: Vec3,
         to: Vec3,
         radius: f32,
-        (lo, hi): (f32, f32),
+        span: (f32, f32),
         skip: Option<VehicleId>,
     ) -> bool {
+        self.capsule_sweep(from, to, radius, span, skip).is_some()
+    }
+
+    /// [`capsule_blocked_past`](Self::capsule_blocked_past) with what it
+    /// meets first: how far along the way, 0 to 1, and which vehicle it
+    /// is, if one.
+    pub fn capsule_sweep(
+        &self,
+        from: Vec3,
+        to: Vec3,
+        radius: f32,
+        (lo, hi): (f32, f32),
+        skip: Option<VehicleId>,
+    ) -> Option<(f32, Option<VehicleId>)> {
         let half = ((hi - lo) * 0.5 - radius).max(0.0);
         let up = Vec3::Y * ((lo + hi) * 0.5);
         let d = to - from;
@@ -10629,15 +10643,20 @@ impl Physics {
         let not_own =
             |_: r::ColliderHandle, c: &r::Collider| c.parent().is_none_or(|b| !own.contains(&b));
         let way = if len > 1e-4 { d / len } else { Vec3::Y };
-        self.world
-            .cast_shape(
-                &pose(from + up, Quat::IDENTITY),
-                vector(way),
-                &shape,
-                options,
-                solid().predicate(&not_own),
-            )
-            .is_some()
+        let (handle, hit) = self.world.cast_shape(
+            &pose(from + up, Quat::IDENTITY),
+            vector(way),
+            &shape,
+            options,
+            solid().predicate(&not_own),
+        )?;
+        let body = self.world.colliders.get(handle).and_then(|c| c.parent());
+        let vehicle = body.and_then(|b| {
+            (0..self.vehicles.len())
+                .map(VehicleId)
+                .find(|&v| self.vehicle_bodies(v).contains(&b))
+        });
+        Some((hit.time_of_impact / options.max_time_of_impact, vehicle))
     }
 
     /// [`cast_ray`](Self::cast_ray) that meets only what stands fixed:

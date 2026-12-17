@@ -722,6 +722,9 @@ pub struct Player {
     pub launcher: bool,
     /// Down (out of health, or knocked down): she lies where she fell.
     pub down: bool,
+    /// Out of an overturned vehicle at the end of her crawl: to get up
+    /// (`Prone` `CrawlExitVehicleGetup`, [`crate::combat::Combat`]).
+    pub crawled_out: bool,
     /// Thrown off a vehicle (exit 3, 0x822A1B70): to be knocked down.
     pub tossed: bool,
     /// Put out of a vehicle that died under her (exit 4, 0x822A2178): to
@@ -1067,6 +1070,7 @@ impl Player {
             grabbing: None,
             launcher: false,
             down: false,
+            crawled_out: false,
             tossed: false,
             knock_for: None,
             launch: None,
