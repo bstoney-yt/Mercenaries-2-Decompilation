@@ -995,10 +995,14 @@ impl Screen {
     }
 
     /// The correction of the widget's nearest corrected ancestor (itself
-    /// included). A widget never corrected draws in the virtual screen
-    /// centred on the screen: as a centre-anchored one does, so a widget
-    /// the scripts make later and place where a corrected one is (the hit
-    /// arcs over the reticle) lands on it. A child of a full-screen
+    /// included). One the scripts never corrected is placed by its own
+    /// anchors and box, the left and top unless told otherwise: from the
+    /// 360 code, a widget corrects itself whenever its box is set
+    /// (0x8238F9F8, 0x8238F8C0, into 0x82390550), so the script's
+    /// `CorrectWidgetForResolution` is needed only as the screen changes.
+    /// With the correction turned off (`SetWidgetUseResolutionCorrection`)
+    /// it draws in the virtual screen centred on the screen (the 360
+    /// takes its box as screen pixels). A child of a full-screen
     /// container (the front end's, `SetFullscreen("pan and scan")`) is
     /// placed on the screen by its own anchors, as a top-level widget is:
     /// the container is the screen.
@@ -1022,6 +1026,9 @@ impl Screen {
                 .and_then(|p| self.widgets.get(&p))
                 .is_some_and(|p| p.fullscreen && p.kind == Kind::Widget)
             {
+                return Correction::new(self.rect(i), w.anchors, width, height);
+            }
+            if w.parent.is_none() && w.resolution_correction {
                 return Correction::new(self.rect(i), w.anchors, width, height);
             }
             at = w.parent;
@@ -2013,15 +2020,21 @@ pub fn fire(lua: &Lua, event: &str, args: impl IntoLuaMulti) -> mlua::Result<usi
     Ok(heard)
 }
 
+/// The screen's events the engine sends with their `EventType` alone, no
+/// player named (0x8239BBD8, the save manager's).
+const FOR_NO_PLAYER: [&str; 2] = ["ShowSaveIcon", "HideSaveIcon"];
+
 /// Sends the screen an event table of `EventType` `event` through the
 /// scripts' own `MrxGuiBase.ProcessEventImmediate`, which calls each
 /// widget filed under it in `WidgetManager.WidgetEventIndex` (by
 /// `Widget:SetEventHandler`, for a name `Event` has no kind of) with the
 /// widget and the table; `ControllerInput` goes to the widget that holds
 /// the controls alone. The player's guid goes with it (`uPlayerGuid`), as
-/// in the engine's own. Returns how many widgets are filed for it (0
-/// before the scripts are loaded).
+/// in the engine's own, but not with the save icon's ([`FOR_NO_PLAYER`]):
+/// a widget owned by no one is passed over when a player is named. Returns
+/// how many widgets are filed for it (0 before the scripts are loaded).
 fn send(lua: &Lua, event: &str, table: &Table) -> mlua::Result<usize> {
+    let names_player = !FOR_NO_PLAYER.contains(&event);
     let Some(base) = lua.globals().get::<Option<Table>>("MrxGuiBase")? else {
         return Ok(0);
     };
@@ -2029,7 +2042,7 @@ fn send(lua: &Lua, event: &str, table: &Table) -> mlua::Result<usize> {
         return Ok(0);
     };
     table.raw_set("EventType", event)?;
-    if !table.contains_key("uPlayerGuid")? {
+    if names_player && !table.contains_key("uPlayerGuid")? {
         table.raw_set("uPlayerGuid", crate::events::guid_value(PLAYER))?;
     }
     let filed = base
@@ -4236,7 +4249,7 @@ mod tests {
     }
 
     #[test]
-    fn anchors_come_as_numbers_and_uncorrected_widgets_centre() {
+    fn anchors_come_as_numbers_and_uncorrected_widgets_keep_to_theirs() {
         let (host, screen) = host();
         run(
             &host,
@@ -4252,9 +4265,15 @@ mod tests {
             G.SetWidgetLocation(img, 460, 40, 600, 110)
             G.AddWidgetChild(right, img)
             G.CorrectWidgetForResolution(right)
-            -- Made later, never corrected, over the screen's middle.
+            -- Made later, never corrected, over the screen's middle (the
+            -- hit arcs).
             late = G.CreateImageWidget()
             G.SetWidgetLocation(late, 300, 220, 340, 260)
+            G.SetWidgetAnchoring(late, 0, 0)
+            -- Never corrected nor anchored: the left and top, as "Saving"
+            -- at 128, 68 beside the objective box (#1548).
+            plain = G.CreateImageWidget()
+            G.SetWidgetLocation(plain, 128, 68, 168, 88)
             "#,
         );
         added(&screen);
@@ -4269,5 +4288,6 @@ mod tests {
             .collect();
         assert_eq!(rects[0], [1200.0 - 210.0, 60.0, 1200.0, 165.0]);
         assert_eq!(rects[1], [640.0 - 30.0, 330.0, 640.0 + 30.0, 390.0]);
+        assert_eq!(rects[2], [256.0, 102.0, 316.0, 132.0]);
     }
 }
