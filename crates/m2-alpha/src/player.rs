@@ -930,6 +930,7 @@ impl Player {
         let moved = Vec2::new(self.character.velocity.x, self.character.velocity.z).length();
         if let Some((_, rig)) = &mut self.model {
             rig.animator.set_upper(None);
+            rig.animator.stance(m2_engine::blend::stance::SWIM);
             rig.two_handed = false;
             let rate = match self.clips.swim_clip(rig, self.swim_speeds, moved, 0) {
                 Some((clip, rate)) => {
@@ -944,7 +945,7 @@ impl Player {
                 }
                 None => 1.0,
             };
-            rig.advance(dt * rate);
+            rig.advance_at(dt, rate);
         }
         true
     }
@@ -1172,8 +1173,8 @@ impl Player {
         };
         let hash = c.hash;
         rig.animator.set_upper(None);
-        rig.animator.play_once(clip);
-        rig.animator.seek(0.0);
+        rig.animator
+            .replay_action(clip, m2_engine::blend::action::UNNAMED);
         rig.two_handed = false;
         eprintln!(
             "driven: {hash:08x} starts ({:.2} s){}",
@@ -1241,8 +1242,8 @@ impl Player {
             return false;
         };
         rig.animator.set_upper(None);
-        rig.animator.play_once(clip);
-        rig.animator.seek(0.0);
+        rig.animator
+            .replay_action(clip, m2_engine::blend::action::UNNAMED);
         rig.two_handed = false;
         eprintln!("anim: pickup {:08x}", rig.clips[clip].hash);
         self.picking = Some((clip, 0.0));
@@ -1271,8 +1272,8 @@ impl Player {
         let clip = self.clips.subdue?;
         let (_, rig) = self.model.as_mut()?;
         rig.animator.set_upper(None);
-        rig.animator.play_once(clip);
-        rig.animator.seek(0.0);
+        rig.animator
+            .replay_action(clip, m2_engine::blend::action::UNNAMED);
         rig.two_handed = false;
         let length = rig.clips[clip].info.duration;
         self.subduing = Some((clip, 0.0));
@@ -1498,11 +1499,8 @@ impl Player {
         if !layered {
             rig.animator.set_upper(None);
             // From its start, even when it was the last thing played.
-            let again = rig.animator.current().is_some_and(|(c, _)| c == clip);
-            rig.animator.play_once(clip);
-            if again {
-                rig.animator.seek(0.0);
-            }
+            rig.animator
+                .replay_action(clip, m2_engine::blend::action::UNNAMED);
         }
         rig.two_handed = false;
         self.bashing = Some(Bash {
@@ -2477,6 +2475,7 @@ impl Player {
                     });
                 }
             }
+            use m2_engine::blend::stance;
             let leaping = self.leap != Leap::No;
             // The launcher rides on her shoulder, as when she aims it.
             let carry = if self.aiming || self.launcher {
@@ -2510,11 +2509,15 @@ impl Player {
             // The slide to a stop plays `RunStop` over the whole body,
             // until it ends or she sets off (or jumps) again.
             match stop {
+                // Jumping, the state table has no `StopMoving` to go to:
+                // the take-off plays on (measured in Xenia: the stick let
+                // go 0.1 s before the jump).
+                StopEvent::Began if self.leap != Leap::No => {}
                 StopEvent::Began => {
                     if let Some(c) = self.moves.run_stop {
                         rig.animator.set_upper(None);
-                        rig.animator.play_once(c);
-                        rig.animator.seek(0.0);
+                        rig.animator
+                            .replay_action(c, m2_engine::blend::action::RUN_STOP);
                         eprintln!(
                             "anim: run stop {:08x} from {slide:.1} m/s",
                             rig.clips[c].hash
@@ -2543,30 +2546,27 @@ impl Player {
                 // The shuffle round plays whole, the rifle aimed.
                 rig.animator.set_upper(None);
                 if fresh {
-                    rig.animator.play_once(c);
-                    rig.animator.seek(0.0);
+                    rig.animator.play_turn(c);
                     eprintln!("anim: aimed shuffle {:08x}", rig.clips[c].hash);
                 }
                 rig.two_handed = rig.barrel;
             } else if leaping {
-                // The legs jump; the arms keep the weapon as they were
-                // (the jump's own arms fly out).
-                let upper = if carry == Carry::Aim {
-                    clips.aim
-                } else {
-                    rig.gait_clip(Gait::Idle)
-                };
-                rig.two_handed = carry == Carry::Aim && upper.is_some();
-                rig.animator.set_upper(upper.zip(rig.layers.clone()));
+                // The jump's clips move her whole body, her arms too: the
+                // action table's `Upright` and `InAir` jump rows are all
+                // `FullBody` (measured in Xenia on every bone).
+                rig.two_handed = false;
+                rig.animator.set_upper(None);
             } else if let Some(c) = crouched {
                 // The crouched clip carries her legs and body; moving,
                 // the aim's arms ride over it, as upright.
+                rig.animator.stance(stance::CROUCHED);
                 rig.gait = gait;
                 rig.play_gait(c);
                 let upper = (gait != Gait::Idle).then_some(clips.aim).flatten();
                 rig.animator.set_upper(upper.zip(rig.layers.clone()));
                 rig.two_handed = rig.barrel;
             } else if let Some(c) = carried {
+                rig.animator.stance(stance::CARRYING);
                 rig.gait = gait;
                 rig.play_gait(c);
                 rig.animator.set_upper(None);
@@ -2579,6 +2579,7 @@ impl Player {
                 // again (inferred: the 360 leaves the standing mode, or
                 // the action, for those).
                 use m2_engine::stand_idle::{Person, StandIdle, Standing};
+                rig.animator.stance(stance::UPRIGHT);
                 let held = self.moves.of(self.shown.class);
                 let (settled, fidget) = held.map_or((None, None), |h| (h.settled, h.fidget));
                 let still = gait == Gait::Idle
@@ -2779,7 +2780,7 @@ impl Player {
                     None => rig.play_rate(gait, moved, 0),
                 }
             };
-            rig.advance(dt * rate);
+            rig.advance_at(dt, rate);
         }
         if let Some(to) = swap {
             self.hold_class(to);

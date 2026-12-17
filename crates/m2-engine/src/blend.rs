@@ -107,6 +107,14 @@ pub const INSTANT: f32 = 1e-4;
 /// moving, seconds: the program's floats at 0x8206F93C and 0x8206F940.
 pub const GAIT: f32 = 0.3;
 
+/// The locomotion node's fade into a turn round on the spot, seconds (the
+/// float at 0x8206F944; back out of one it is [`GAIT`]).
+pub const TURN: f32 = 0.1;
+
+/// The locomotion node's fade of its aimed layers in and out, seconds
+/// (the float at 0x8206F938: 0x8280AE60, 0x8280B4A0, 0x8280B530).
+pub const LAYER: f32 = 0.2;
+
 /// The locomotion node stands when its speed is at most this, m/s. The
 /// node's step (0x828071A8) compares the squared level speed with the
 /// float 0.01 at 0x82052394, so it stands at 0.1 m/s (first read as 0.01
@@ -304,6 +312,15 @@ pub fn carry_gait(paces: [f32; 2], speed: f32) -> LocoGait {
     }
 }
 
+/// Stance name hashes, each with a locomotion node of its own (the
+/// driver's switch at 0x8241F878).
+pub mod stance {
+    pub const UPRIGHT: u32 = 0x12c0_7b18;
+    pub const CROUCHED: u32 = 0xc888_6020;
+    pub const SWIM: u32 = 0x614d_b965;
+    pub const CARRYING: u32 = 0xe7b6_4876;
+}
+
 /// Action name hashes the blend times depend on.
 pub mod action {
     /// The upright action locomotion plays in (idle, walk, run).
@@ -311,6 +328,7 @@ pub mod action {
     /// An action with no special blend, for a clip the beta plays outside
     /// the human states (a pickup, a bash, a scripted clip).
     pub const UNNAMED: u32 = 0;
+    pub const RUN_STOP: u32 = 0x74c3_9348;
     pub const JUMP: u32 = 0x6fbe_1165;
     pub const JUMP_TAKEOFF_MOVING: u32 = 0x8a05_004d;
     pub const JUMP_TAKEOFF_STATIONARY: u32 = 0xfb4d_afb5;

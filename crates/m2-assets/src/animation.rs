@@ -437,6 +437,25 @@ pub struct Clip {
 }
 
 impl Clip {
+    /// A clip made of `frames`, each a transform for every node of
+    /// `track_nodes`, evenly spaced over `duration` seconds (for tests).
+    pub fn from_frames(duration: f32, track_nodes: Vec<u32>, frames: &[Vec<Transform>]) -> Self {
+        Self {
+            header: ClipHeader {
+                codec: Codec::Interleaved,
+                duration,
+                track_count: track_nodes.len() as u32,
+                unk_0x14: [0; 4],
+            },
+            frame_count: frames.len() as u32,
+            track_nodes,
+            root_track: None,
+            layout_signature: 0,
+            events: Vec::new(),
+            transforms: frames.concat(),
+        }
+    }
+
     /// Parses and decodes an animation asset.
     pub fn parse(asset: &[u8]) -> Result<Self, AnimationError> {
         let u = Ucfx::parse(asset)?;

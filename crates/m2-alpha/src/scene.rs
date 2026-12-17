@@ -1143,10 +1143,19 @@ impl Rig {
         }
     }
 
+    /// Plays on by `dt` seconds ([`advance_at`](Self::advance_at)).
     pub fn advance(&mut self, dt: f32) {
-        self.completed |= self.animator.completes_within(dt, &self.clips);
+        self.advance_at(dt, 1.0);
+    }
+
+    /// Plays on by `dt` seconds, the clips at `rate` times their speed
+    /// and the blends by the clock ([`Animator::advance_at`]).
+    pub fn advance_at(&mut self, dt: f32, rate: f32) {
+        let play = dt * rate;
+        self.completed |= self.animator.completes_within(play, &self.clips);
         let met = self.cues.len();
-        self.animator.events_ahead(dt, &self.clips, &mut self.cues);
+        self.animator
+            .events_ahead(play, &self.clips, &mut self.cues);
         for &(c, e) in &self.cues[met..] {
             if self.posted.len() < EVENTS_QUEUED
                 && let Some(ev) = self.clips.get(c).and_then(|c| c.clip.events.get(e))
@@ -1159,9 +1168,9 @@ impl Rig {
         }
         let over = self.cues.len().saturating_sub(CUES_KEPT);
         self.cues.drain(..over);
-        self.animator.advance(dt);
-        self.kick.step(dt);
-        self.aim_clock += dt;
+        self.animator.advance_at(dt, rate);
+        self.kick.step(play);
+        self.aim_clock += play;
     }
 
     /// A shot fired from the gun she holds: the firing sweeps kicked in
@@ -1179,8 +1188,12 @@ impl Rig {
 
     /// Plays `clip` as a gait of the locomotion node: blended over the
     /// 360's 0.3 s and kept in step with the gait before it
-    /// ([`Animator::play_gait`]).
+    /// ([`Animator::play_gait`]); standing ([`Gait::Idle`]), on its own
+    /// clock ([`Animator::play_standing`]).
     pub fn play_gait(&mut self, clip: usize) {
+        if self.gait == Gait::Idle {
+            return self.animator.play_standing(clip);
+        }
         let length = self.clips[clip].info.duration;
         self.animator.play_gait(clip, length);
     }
@@ -1201,8 +1214,7 @@ impl Rig {
         self.two_handed = true;
         self.animator.set_upper(None);
         if fresh || self.animator.current().is_none_or(|(c, _)| c != clip) {
-            self.animator.play_once(clip);
-            self.animator.seek(0.0);
+            self.animator.play_turn(clip);
         }
     }
 
