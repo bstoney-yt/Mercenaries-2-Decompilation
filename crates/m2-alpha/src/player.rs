@@ -1318,6 +1318,9 @@ impl Player {
         self.picking = None;
         self.subduing = None;
         self.reloading = None;
+        self.firing = false;
+        self.gun = Default::default();
+        self.gun_up = false;
         // A switch under way is over: she holds what the fight has up.
         if self.switching.take().is_some() {
             let now = self.in_hand;
@@ -4098,6 +4101,48 @@ mod tests {
         );
         p.step(1.0 / 60.0);
         p
+    }
+
+    /// The trigger raises her gun without crouching her (0x824333E0):
+    /// she runs on at her pace, aiming, and it comes down
+    /// `TimeForAimState` after she lets go. Aimed in she slows to the
+    /// crouched pace.
+    #[test]
+    fn firing_on_the_run_keeps_her_pace_and_lifts_the_gun_for_two_seconds() {
+        let physics = ground();
+        let dt = 1.0 / 60.0;
+        let mut p = Player::new(0.0, 0.0, 0.0, None);
+        let forward = Intent {
+            movement: Vec2::Y,
+            ..Intent::default()
+        };
+        for _ in 0..90 {
+            p.update(&physics, forward, dt);
+        }
+        let pace = |p: &Player| Vec2::new(p.character.velocity.x, p.character.velocity.z).length();
+        let run = p.motion.paces[2];
+        assert!((pace(&p) - run).abs() < 0.05 && !p.gun_up);
+        p.firing = true;
+        for _ in 0..60 {
+            p.update(&physics, forward, dt);
+            assert!(p.gun_up && (pace(&p) - run).abs() < 0.05, "{}", pace(&p));
+        }
+        p.firing = false;
+        let mut up = 0.0;
+        while p.gun_up {
+            p.update(&physics, forward, dt);
+            up += dt;
+        }
+        assert!((up - on_foot::TIME_FOR_AIM_STATE).abs() < 0.05, "{up}");
+        // Aimed in, she crouches.
+        p.aiming = true;
+        for _ in 0..60 {
+            p.update(&physics, forward, dt);
+        }
+        assert!(p.gun_up && pace(&p) < run * 0.5, "{}", pace(&p));
+        // Into a seat, it is down.
+        p.off_foot();
+        assert!(!p.gun_up);
     }
 
     #[test]

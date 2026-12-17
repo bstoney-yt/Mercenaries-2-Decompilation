@@ -321,7 +321,8 @@ vector code or a pointer.
 | Crouch | capsule top at `ProxyCapsuleCrouchHeight` (1.35 m); standing up waits for room | the same capsule; the pace changes only |
 | People off screen | step every third frame with the summed time | every frame |
 | Actions with `Driven` set | the clip's root moves the body through the proxy (30 m/s cap; `gravity` keeps falling) | root motion stripped always; code moves her (GAPS A7) |
-| Actions whose first word isn't `TRUE` or `MOVEONLY` | the move is zeroed | not applied |
+| Actions whose first word isn't `TRUE` or `MOVEONLY` | the move is zeroed | the same, for the player |
+| Run stop (0x8217CD20) | slides only with the gun down or crouched; with it up and upright she stops dead | the same, for the player; people always slide |
 | Push vector (+0x18C) | slows moves against it | none |
 | Turn, paces, start, run stop, fall, jump, air gain | as on the left | ported (`on_foot.rs`) |
 | Unused template fields | `MaxFallSpeed`, `JumpGraceSeconds`, stagger and toss fields | not read |

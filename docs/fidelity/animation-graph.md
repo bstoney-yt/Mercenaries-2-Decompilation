@@ -189,6 +189,38 @@ A track can limit itself to some bones:
 
 Each track keeps a per-bone weight array sized to the skeleton. Traced.
 
+### The aim (recovered code, 2026-12-16)
+
+The aim is a layer of sweep clips over the locomotion
+([`aim_sweep.rs`](../../crates/m2-engine/src/aim_sweep.rs)). It fades like
+everything else:
+
+- on and off over **0.2 s** (0x8280B6E8, 0x8280AE60);
+- between its standing and its moving sweeps over **0.3 s** (0x82808018,
+  0x82809188, 0x82809B98).
+
+**A raised gun is not a crouch.** The aiming record (0x82287330) holds the
+gun's state in the top two bits of +0x3C: 0 down, 2 up. The player control
+(0x824333E0) sends it to the mover as message 3. Only the aim button sends
+`Crouch` and `Stand`; the trigger raises the gun in whichever stance she is
+in. One function (0x828071A8) steps both locomotion nodes, so `Upright`
+aims with the same forward and backward legs and the same shuffles as
+`Crouched`, each from its own clips (`Upright_Aim_*`, `Crouch_Aim_*`).
+
+| The gun | When |
+|---|---|
+| goes up | the trigger is held and the gun can fire (0x822836A8) and is not being loaded |
+| goes up | the aim button goes down, or she moves while crouched |
+| goes down | `TimeForAimState` (`ControllerPlayer`, 2.0 s by default, 0x820C77A4) after it was last sent up, aimed in or not |
+| goes down | the sprint is pressed with neither trigger nor aim held |
+| goes down | the action's second word in the state table (+0x1D) is not `TRUE` |
+
+Measured in Xenia on Jennifer: 2.0 s after the last shot, and 2.0 s after
+the last crouched step with the aim button still held.
+
+Ported as `m2_engine::on_foot::GunUp` for the player. Not traced: the
+player controller's +0x154, which keeps the gun up while set.
+
 ## The special sub-graphs
 
 ### Seat idles (kind 0xE)

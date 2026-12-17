@@ -754,6 +754,24 @@ pub(crate) mod tests {
         }
     }
 
+    #[test]
+    fn a_raised_gun_moves_by_the_stance_she_is_in() {
+        let h = Held {
+            crouch: vec![(Gait::Idle, false, 1), (Gait::Walk, true, 2)],
+            upright: vec![(Gait::Idle, false, 3), (Gait::Walk, true, 4)],
+            crouch_idle: Some(5),
+            ..Held::default()
+        };
+        let of = |aimed, up, gait, back| h.aim_movement(aimed, up, gait, back);
+        assert_eq!(of(true, true, Gait::Idle, false), Some(1));
+        assert_eq!(of(true, true, Gait::Walk, true), Some(2));
+        assert_eq!(of(false, true, Gait::Idle, false), Some(3));
+        assert_eq!(of(false, true, Gait::Walk, true), Some(4));
+        // Lowered: the crouch's own idle, or whatever she does upright.
+        assert_eq!(of(true, false, Gait::Idle, false), Some(5));
+        assert_eq!(of(false, false, Gait::Idle, false), None);
+    }
+
     /// The `Carrying` node has one clip for the jog, run and sprint.
     #[test]
     fn carrying_runs_on_one_clip_above_a_walk() {
