@@ -268,6 +268,34 @@ fn glow_maps_add_up_in_display_values() {
     }
 }
 
+/// A blade of grass is as bright from behind as from in front: the game's
+/// pixel shaders light a back face by the same normal (#1602). Turned the
+/// other way for its back, its two sides differ, and grass flickers as
+/// the view moves past it.
+#[test]
+fn a_back_face_is_lit_as_its_front_is() {
+    let Some(mut b) = backend() else { return };
+    let (vb, ib) = quad(&mut b);
+    let grass = MaterialDesc {
+        double_sided: true,
+        ..MaterialDesc::default()
+    };
+    b.set_material(MaterialId(1), &grass).unwrap();
+    let mut shown = |z: f32| {
+        let (eye, ahead) = (Vec3::new(0.0, 0.0, z), Vec3::new(0.0, 0.0, -z));
+        let mut v = View::perspective(eye, ahead, 60f32.to_radians(), 1.0, 0.1, 100.0);
+        // The sun shines on the side its normal points to.
+        v.lighting.sun_direction = Vec3::Z;
+        b.begin_frame(&v).unwrap();
+        b.draw(&draw(vb, ib, 1, Mat4::IDENTITY)).unwrap();
+        b.end_frame().unwrap();
+        pixel(&b.read_pixels().unwrap(), 32, 32)
+    };
+    let (front, back) = (shown(-3.0), shown(3.0));
+    assert_eq!(front, back);
+    assert!(front[0] > 60, "the sun lights it: {front:?}");
+}
+
 #[test]
 fn culls_counter_clockwise_faces_unless_double_sided() {
     let Some(mut b) = backend() else { return };

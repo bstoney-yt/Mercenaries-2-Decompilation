@@ -497,6 +497,8 @@ struct ClumpGpu {
     count: u32,
     material: MaterialId,
     translucent: bool,
+    /// Its material is a cut-out: grass, a bush.
+    cut_out: bool,
     /// The mesh's fade distances (m): its instances are gone past the
     /// second.
     fade: [f32; 2],
@@ -675,6 +677,9 @@ pub struct WorldStats {
 /// The streamed island.
 #[derive(Debug)]
 pub struct World {
+    /// Leave the ground's cut-out clumps (grass, bushes) out of the
+    /// picture, for a check that compares it with and without them.
+    pub hide_grass: bool,
     /// Whether the island's placed objects that come loose whole are put
     /// up as sleeping bodies of their own (gap P7; on unless turned off),
     /// as the 360's props are
@@ -955,6 +960,7 @@ impl World {
             cloud_noise,
             sun_flare,
             screen_rain,
+            hide_grass: false,
             stats: WorldStats::default(),
             destroyed: HashSet::new(),
             loose: HashMap::new(),
@@ -1943,6 +1949,7 @@ impl World {
                                     count: m.indices.len() as u32,
                                     material,
                                     translucent: materials.is_translucent(material),
+                                    cut_out: m.material.flags & flags::CUT_OUT != 0,
                                     fade: m.fade,
                                     instances: m.instances,
                                 });
@@ -2415,6 +2422,23 @@ impl World {
         }
     }
 
+    /// The place of the loaded clump of grass (a cut-out mesh, not litter
+    /// or stones) nearest `eye` of those `from` to `to` metres off.
+    pub fn grass_near(&self, eye: Vec3, from: f32, to: f32) -> Option<Vec3> {
+        self.scatter
+            .values()
+            .filter_map(|s| match s {
+                Slot::Ready(clumps) => Some(clumps),
+                _ => None,
+            })
+            .flatten()
+            .filter(|c| c.cut_out)
+            .flat_map(|c| &c.instances)
+            .map(|m| m.w_axis.truncate())
+            .filter(|at| (from..=to).contains(&at.distance(eye)))
+            .min_by(|a, b| a.distance(eye).total_cmp(&b.distance(eye)))
+    }
+
     /// Queues each clump mesh once, instanced at its instances in range
     /// and in view. Returns the instances drawn.
     fn draw_scatter(
@@ -2429,6 +2453,9 @@ impl World {
         for slot in self.scatter.values() {
             let Slot::Ready(clumps) = slot else { continue };
             for c in clumps {
+                if self.hide_grass && c.cut_out {
+                    continue;
+                }
                 // Each mesh's instances stop at its own fade end (the
                 // scatter record's second fade distance: 70 m for most of
                 // the grass, 40-50 m for the rest), within the scatter
