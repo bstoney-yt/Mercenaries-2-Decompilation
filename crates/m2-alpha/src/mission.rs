@@ -291,11 +291,12 @@ pub struct Trespass {
 
 /// The radios ([`m2_engine::music_source`]): within a radio's reach (one
 /// whose layer is in and whose playlist the scripts filled) its playlist
-/// plays over the score, a song per visit; out of reach the score comes
+/// plays over the score, song after song; out of reach the score comes
 /// back. The song is a random one of the playlist, never the one just
-/// played (audio research, docs/fidelity/audio-system.md). Invented: how
-/// the draw skips the last song (here one draw over the others), the song
-/// per visit, and the cut from the score to it.
+/// played (audio research, docs/fidelity/audio-system.md), the next as
+/// one ends (0x82363230: after the wait its playlist gives, 0 on every
+/// one the scripts make). Invented: how the draw skips the last song (here
+/// one draw over the others), and the cut from the score to it.
 #[derive(Debug, Default)]
 struct Radio {
     /// The score's cue as the scripts last set it.
@@ -306,6 +307,8 @@ struct Radio {
     seed: u32,
     /// The song last started, which the next draw leaves out.
     last: Option<String>,
+    /// The song playing ran out.
+    ended: bool,
 }
 
 /// Song `k` of `len` drawn by `random`, never `last` (when there is
@@ -334,10 +337,21 @@ impl Radio {
                 .min_by(|a, b| a.1.total_cmp(&b.1))
                 .map(|(s, _)| *s)
         });
+        self.tune(near, |hash| mission.playlist(hash))
+    }
+
+    /// The music's change as the radio in reach is `near`, its songs by
+    /// its playlist's hash from `playlist`.
+    fn tune(
+        &mut self,
+        near: Option<m2_engine::music_source::MusicSource>,
+        playlist: impl Fn(u32) -> Vec<String>,
+    ) -> Option<Option<String>> {
         let playing = self.playing.as_ref().map(|r| r.0);
+        let ended = std::mem::take(&mut self.ended);
         match near {
-            Some(s) if playing != Some(s.entity) => {
-                let list = mission.playlist(s.playlist);
+            Some(s) if playing != Some(s.entity) || ended => {
+                let list = playlist(s.playlist);
                 if list.is_empty() {
                     return None;
                 }
@@ -5535,6 +5549,11 @@ impl MissionLink {
     /// The music cue to switch to, if the scripts changed it.
     pub fn take_music(&mut self) -> Option<Option<String>> {
         self.music.take()
+    }
+
+    /// The music ran out: a radio playing goes on to its next song.
+    pub fn music_ended(&mut self) {
+        self.radio.ended = true;
     }
 
     /// Where the music last switched to plays from, and how far it
@@ -12275,6 +12294,35 @@ mod tests {
         // Nothing of the layer's left to take a second time.
         let again = super::layer_vehicles_gone(&mut vehicles, None, &[0xfa056, 0xfa47a]);
         assert_eq!(again, super::LayerVehiclesGone::default());
+    }
+
+    #[test]
+    fn a_radio_goes_on_to_another_song_as_one_ends() {
+        let hq = m2_engine::music_source::MusicSource {
+            entity: 0xcc77f,
+            layer: 0,
+            at: Vec3::ZERO,
+            playlist: 1,
+            reach: 25.0,
+        };
+        let songs = |_| vec!["a".to_owned(), "b".to_owned(), "c".to_owned()];
+        let mut radio = super::Radio {
+            score: Some("score".into()),
+            ..Default::default()
+        };
+        let mut last = radio.tune(Some(hq), songs).flatten().expect("a song");
+        assert_eq!(radio.tune(Some(hq), songs), None, "it plays on");
+        for _ in 0..20 {
+            radio.ended = true;
+            let next = radio.tune(Some(hq), songs).flatten().expect("the next");
+            assert_ne!(next, last);
+            last = next;
+            assert_eq!(radio.tune(Some(hq), songs), None);
+        }
+        assert_eq!(radio.tune(None, songs), Some(Some("score".into())));
+        // The score running out starts no song.
+        radio.ended = true;
+        assert_eq!(radio.tune(None, songs), None);
     }
 
     #[test]

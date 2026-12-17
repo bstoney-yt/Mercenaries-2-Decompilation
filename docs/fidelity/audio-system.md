@@ -157,8 +157,11 @@ in the music.
 `MusicSource_PickRandomCue` (0x82363300), called by `MusicSource_Step`
 when a radio needs its next song, picks **at random** among the
 playlist's cues, leaving out the one that just played (when there are
-at least two). The port plays the playlist in order (`m2-alpha`
-`mission.rs`).
+at least two). `MusicSource_Step` (0x82363230) asks for it once the song
+before has ended and the playlist's wait has passed (0 on every playlist
+the scripts make). The port does the same (`m2-alpha` `mission.rs`).
+Several songs are mixed cues of one track over a record of another name
+(`MU_SRC_UP_OP_04_for_HQ`, `mu_src_civ`).
 
 ## The frame's hand-off to Pal (Traced)
 
