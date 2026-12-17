@@ -65,7 +65,9 @@ const HERO_ACTIVATE: &str = "Hero.OnActivate(Player.GetCharacter(1))";
 /// codes' mark put back ([`crate::console_cheats`]); a game already
 /// marked stays so, whatever an earlier save (a retry's) says.
 const LOAD_SAVED: &str = "(function() \
-    local t = assert(loadstring('return ' .. __m2_saved, '=m2-saved'))() \
+    local f, err = loadstring('return ' .. __m2_saved, '=m2-saved') \
+    if not f then error(err, 0) end \
+    local t = f() \
     if type(t) == 'table' and not rawget(_G, '__m2_cheats') then \
         rawset(_G, '__m2_cheats', t.tM2Cheats) \
     end \
@@ -588,6 +590,16 @@ type Riders = Vec<(u32, u32)>;
 /// it (as `m2_engine`'s crews read them).
 const TEMPLATE_BIT: u32 = 0x8000_0000;
 
+/// The kinds of asset [`GameData::read`] takes.
+const READ_TYPES: [u32; 6] = [
+    SCRIPT_TYPE,
+    PATH_TYPE,
+    REGION_TYPE,
+    STRINGS_TYPE,
+    TEMPLATE_DB_TYPE,
+    LAYER_TYPE,
+];
+
 /// The string table the HUD's texts come from.
 pub const LANGUAGE: &str = "english";
 
@@ -625,7 +637,21 @@ impl GameData {
         let mut template_riders: HashMap<u32, Vec<(u32, u32)>> = HashMap::new();
         let mut own_riders: Vec<(String, usize, Riders)> = Vec::new();
         let language = name_hash(LANGUAGE);
+        // Only the blocks the asset table lists one of those kinds in: 861 of
+        // vz.wad's 11,370, 53 MB of 3.9 GB decoded. Decoding them all took
+        // 14 s of the load.
+        let index = wad.index();
+        let wanted: HashSet<usize> = index
+            .assets()
+            .iter()
+            .filter(|a| READ_TYPES.contains(&index.type_hash(a)))
+            .flat_map(|a| std::iter::once(a.block).chain(a.alt_blocks()))
+            .map(usize::from)
+            .collect();
         for (block, path) in paths.iter().enumerate() {
+            if !wanted.contains(&block) {
+                continue;
+            }
             let decoded = wad.read_block(block)?;
             let Ok(contents) = BlockContents::parse(&decoded) else {
                 continue;
@@ -5321,6 +5347,24 @@ mod tests {
         m.tick(0.1);
         let dropped: i64 = m.lua().globals().raw_get("dropped").unwrap();
         assert_eq!(dropped, 1);
+    }
+
+    /// A save's data is read back in the game's own state, which has no
+    /// `assert` (the tests' state has one): with the call in it, no save's
+    /// data ever reached the scripts.
+    #[test]
+    fn a_saves_data_is_read_back_without_assert() {
+        let m = Mission::new(GameData::default(), "Mattias", [0.0; 3]).unwrap();
+        let lua = m.lua();
+        lua.globals().raw_set("assert", mlua::Value::Nil).unwrap();
+        lua.globals()
+            .set("__m2_saved", "{ tM2Cheats = 7 }")
+            .unwrap();
+        let cheats: i64 = lua
+            .load(format!("return ({LOAD_SAVED}).tM2Cheats"))
+            .eval()
+            .unwrap();
+        assert_eq!(cheats, 7);
     }
 
     #[test]
