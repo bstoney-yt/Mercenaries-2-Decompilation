@@ -17420,6 +17420,10 @@ fn world_sounds(
     audio.engine(engine, dt);
     audio.rotors(&game.scene.flights.sounding());
     audio.flybys(&game.scene.strikes.sounding());
+    audio.burning(
+        game.scene.particles.as_ref().map_or(&[], |p| p.sounding()),
+        game.scene.world.as_ref().map(|w| &w.index.template_db),
+    );
     let others = game.others_engines(ear);
     audio.others_engines(&others, ear);
     let driving = game.driving().is_some();

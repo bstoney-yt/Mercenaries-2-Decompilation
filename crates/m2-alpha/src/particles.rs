@@ -84,6 +84,13 @@ pub struct ParticleDraw {
     /// ([`fresh_hold`]).
     clock: f32,
     held_asks: HashMap<u64, f32>,
+    /// The effect objects there are, for their sounds
+    /// ([`Self::sounding`]), and how many there have been.
+    objects: Vec<EffectObject>,
+    made: u64,
+    /// Where the camera is, for the effects' stand-ins by distance
+    /// ([`m2_engine::particles::LodBand`]).
+    eye: Vec3,
     /// The three constants `Graphics.Effect.CameraFade` last set
     /// ([`m2_engine::particles::camera_fade`]): particles fade out close
     /// in front of the camera.
@@ -107,6 +114,52 @@ struct Flash {
     age: f32,
     key: Option<u64>,
     since_call: f32,
+}
+
+/// An object of an effect template as it lives: what its looping sound
+/// stays on.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EffectObject {
+    /// Its number, never used again.
+    pub id: u64,
+    pub template: u32,
+    pub at: Vec3,
+    age: f32,
+    end: EffectEnd,
+    /// What it rides on, and where on it.
+    owner: Option<(u64, Vec3)>,
+    /// The name hash it was asked for by, for [`ParticleDraw::stop`].
+    asked: u32,
+}
+
+/// When an effect object goes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum EffectEnd {
+    /// After this many seconds.
+    After(f32),
+    /// Once its source no longer asks for it.
+    Held(u64),
+    /// Not on its own.
+    Never,
+}
+
+/// When an object of template `id` goes, not held by a source, for `draw`
+/// evenly in 0 to 1. From the 360 code: an effect that deletes itself
+/// lives its `Duration` give or take `DurationVar` (0x821D7B10), any other
+/// stays; a template that shows nothing itself goes with its stand-in
+/// ([`m2_engine::particles::LodBand`]).
+fn effect_end(templates: &Templates, id: u32, draw: f32) -> EffectEnd {
+    let runs = |t: u32| templates.effect_runs.get(&t).and_then(|r| r.first());
+    let stand_in = templates
+        .lod_bands
+        .get(&id)
+        .and_then(|b| b.iter().find_map(|b| runs(b.template)));
+    match runs(id).or(stand_in) {
+        Some(r) if r.auto_delete => {
+            EffectEnd::After((r.duration + (0.5 - draw) * 2.0 * r.var).max(0.0))
+        }
+        _ => EffectEnd::Never,
+    }
 }
 
 impl ParticleDraw {
@@ -206,6 +259,9 @@ impl ParticleDraw {
             flashes: Vec::new(),
             clock: 0.0,
             held_asks: HashMap::new(),
+            objects: Vec::new(),
+            made: 0,
+            eye: Vec3::ZERO,
             camera_fade: m2_game::script_effects::FADE_ON,
             terrain_asks: Vec::new(),
             wash_asks: Vec::new(),
@@ -250,7 +306,7 @@ impl ParticleDraw {
                     (label, id)
                 }
             };
-            if let (FxTemplate::Hash(_), Some(id)) = (&fx.template, id) {
+            if let (&FxTemplate::Hash(asked), Some(id)) = (&fx.template, id) {
                 let fresh = match fx.hold {
                     Some(key) => fresh_hold(&mut self.held_asks, key, self.clock),
                     None => true,
@@ -260,10 +316,32 @@ impl ParticleDraw {
                         eprintln!("state effect: {label} ({id:08x}) comes into being");
                     }
                     created.push((id, fx.at));
+                    self.made += 1;
+                    self.objects.push(EffectObject {
+                        id: self.made,
+                        template: id,
+                        at: fx.at,
+                        age: 0.0,
+                        end: match fx.hold {
+                            Some(key) => EffectEnd::Held(key),
+                            None => effect_end(templates, id, spread_of(self.made)),
+                        },
+                        owner: fx.owner.map(|(owner, at, _)| (owner, at)),
+                        asked,
+                    });
                 }
             }
+            // One that shows nothing itself shows its stand-in for how far
+            // the camera is (chosen once, as it starts: the port's own).
+            let shown = id.map(|id| {
+                templates
+                    .lod_bands
+                    .get(&id)
+                    .and_then(|b| m2_engine::particles::stand_in(b, fx.at.distance(self.eye)))
+                    .unwrap_or(id)
+            });
             let effects: Vec<u32> =
-                id.map_or_else(Vec::new, |id| self.lib.of_template(id).to_vec());
+                shown.map_or_else(Vec::new, |id| self.lib.of_template(id).to_vec());
             let first = !self.resolved.contains_key(&label);
             let r = self.resolved.entry(label.clone()).or_default();
             r.asked += 1;
@@ -291,7 +369,7 @@ impl ParticleDraw {
             }
             for (k, h) in effects.into_iter().enumerate() {
                 // Each as long as its template says (`RedEffectComponent`).
-                let run = id.and_then(|id| self.lib.run(id, k));
+                let run = shown.and_then(|id| self.lib.run(id, k));
                 let before = self.sim.running();
                 // Over its object's surface, when its template says so and
                 // it was started on an object (0x8222FA68): placed with the
@@ -446,6 +524,7 @@ impl ParticleDraw {
 
     /// The camera the effects kept about it follow.
     pub fn set_camera(&mut self, eye: Vec3, right: Vec3, up: Vec3, forward: Vec3) {
+        self.eye = eye;
         self.sim.set_camera(eye, right, up, forward);
     }
 
@@ -555,6 +634,8 @@ impl ParticleDraw {
     /// Stops the effects of template `template` (name hash) started on
     /// `owner` (`ObjectState.StopEmitter`): how many were running.
     pub fn stop(&mut self, owner: u64, template: u32) -> usize {
+        self.objects
+            .retain(|o| o.asked != template || o.owner.is_none_or(|(w, _)| w != owner));
         let Some(effects) = self.owned.get(&(owner, template)) else {
             return 0;
         };
@@ -567,6 +648,7 @@ impl ParticleDraw {
         self.owned.clear();
         self.flashes.clear();
         self.held_asks.clear();
+        self.objects.clear();
         self.sim.clear()
     }
 
@@ -574,6 +656,18 @@ impl ParticleDraw {
     /// owners are now ([`Particles::follow`]).
     pub fn follow(&mut self, place: &dyn Fn(u64) -> Option<(Vec3, Quat)>) {
         self.sim.follow(place);
+        for o in &mut self.objects {
+            if let Some((owner, local)) = o.owner
+                && let Some((p, q)) = place(owner)
+            {
+                o.at = p + q * local;
+            }
+        }
+    }
+
+    /// The effect objects there are now, for their sounds.
+    pub fn sounding(&self) -> &[EffectObject] {
+        &self.objects
     }
 
     /// The plants' push sources for the next step
@@ -587,6 +681,15 @@ impl ParticleDraw {
         self.clock += dt;
         let now = self.clock;
         self.held_asks.retain(|_, at| now - *at <= HOLD);
+        let held = &self.held_asks;
+        self.objects.retain_mut(|o| {
+            o.age += dt;
+            match o.end {
+                EffectEnd::After(life) => o.age < life,
+                EffectEnd::Held(key) => held.contains_key(&key),
+                EffectEnd::Never => true,
+            }
+        });
         for f in &mut self.flashes {
             f.age += dt;
             f.since_call += dt;
@@ -874,6 +977,12 @@ fn quad(out: &mut Vec<f32>, s: &Sprite, right: Vec3, up: Vec3, light: Vec3) {
     }
 }
 
+/// A draw of 0 to 1 for the `n`th effect object: even over any run of
+/// them.
+fn spread_of(n: u64) -> f32 {
+    (n as f64 * 0.618_033_988_749_894_9).fract() as f32
+}
+
 /// Whether the held effect `key`, asked for at `now` (seconds), comes
 /// into being afresh: when it was not asked for in the last [`HOLD`]
 /// seconds, the time a held effect outlives its last ask. Records the
@@ -888,6 +997,47 @@ fn fresh_hold(asks: &mut HashMap<u64, f32>, key: u64, now: f32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A tree top's fire shows nothing itself and lives as long as its
+    /// stand-in (`GenericLOD`); one that deletes itself its `Duration` give
+    /// or take its `DurationVar`; any other stays.
+    #[test]
+    fn an_effect_goes_when_its_time_or_its_stand_ins_is_up() {
+        use m2_engine::particles::{EffectRun, LodBand, stand_in};
+        let run = |duration, var, auto_delete| {
+            vec![EffectRun {
+                duration,
+                var,
+                auto_delete,
+                per_metre: 0.0,
+                mesh: None,
+            }]
+        };
+        let band = |start, end, template| LodBand {
+            start,
+            end,
+            template,
+        };
+        let bands = vec![band(0.0, 50.0, 11), band(50.0, 1000.0, 12)];
+        let templates = Templates {
+            effect_runs: [
+                (1, run(15.0, 5.0, true)),
+                (2, run(10.0, 0.0, false)),
+                (11, run(7.5, 2.5, true)),
+                (12, run(7.5, 2.5, true)),
+            ]
+            .into(),
+            lod_bands: [(10, bands.clone())].into(),
+            ..Templates::default()
+        };
+        assert_eq!(effect_end(&templates, 1, 0.0), EffectEnd::After(20.0));
+        assert_eq!(effect_end(&templates, 1, 1.0), EffectEnd::After(10.0));
+        assert_eq!(effect_end(&templates, 2, 0.5), EffectEnd::Never);
+        assert_eq!(effect_end(&templates, 10, 0.5), EffectEnd::After(7.5));
+        assert_eq!(stand_in(&bands, 49.0), Some(11));
+        assert_eq!(stand_in(&bands, 50.0), Some(12));
+        assert_eq!(stand_in(&bands, 1000.0), None);
+    }
 
     #[test]
     fn a_held_effect_comes_into_being_once_while_asked_for() {

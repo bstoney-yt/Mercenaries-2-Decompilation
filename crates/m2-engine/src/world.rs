@@ -475,6 +475,8 @@ pub struct Templates {
     /// How long each of those runs, in the same order
     /// ([`crate::particles::template_runs`]).
     pub effect_runs: HashMap<u32, Vec<crate::particles::EffectRun>>,
+    /// Each template's stand-ins by distance ([`crate::particles::LodBand`]).
+    pub lod_bands: HashMap<u32, Vec<crate::particles::LodBand>>,
     /// How vehicles break each template's objects running into them.
     pub crashable: HashMap<u32, crate::durability::Crash>,
     /// The parts of a template's objects vehicles break one at a time
@@ -1629,6 +1631,7 @@ impl Templates {
             ordnance: crate::ordnance::read(&db),
             effects: crate::particles::template_effects(&db),
             effect_runs: crate::particles::template_runs(&db),
+            lod_bands: crate::particles::lod_bands(&db),
             crashable: crate::durability::crashable(&db),
             crash_parts: crate::durability::crash_parts(&db),
             sound_keys: crate::durability::sound_keys(&db),

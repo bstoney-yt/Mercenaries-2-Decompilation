@@ -993,6 +993,55 @@ pub fn template_effects(db: &Layer<'_>) -> HashMap<u32, Vec<u32>> {
         .collect()
 }
 
+/// An object put in a template's place while the camera is `start` metres
+/// or more and under `end` from it (a `GenericLOD` record).
+///
+/// From the 360 code (docs/fidelity/lod.md): each frame
+/// `GenericLOD_Update` (0x821DF2C8) spawns the template of the band the
+/// camera is in where its owner stands, and deletes it as the camera
+/// leaves; a stand-in that goes on its own (an effect whose time is up)
+/// takes its owner with it (its proxy record's going, 0x82405538).
+///
+/// From the data: the burning tree tops' templates
+/// (`global_particle_firetreecanopymedium`) show nothing themselves, only
+/// through two bands, under 50 m and beyond.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LodBand {
+    pub start: f32,
+    pub end: f32,
+    pub template: u32,
+}
+
+/// The stand-in of `bands` for a camera `away` metres off.
+pub fn stand_in(bands: &[LodBand], away: f32) -> Option<u32> {
+    bands
+        .iter()
+        .find(|b| (b.start..b.end).contains(&away))
+        .map(|b| b.template)
+}
+
+/// Each template's `GenericLOD` bands.
+pub fn lod_bands(db: &Layer<'_>) -> HashMap<u32, Vec<LodBand>> {
+    let t = Table::new(db, "GenericLOD");
+    let [start, end, template] = ["Start", "End", "Template"].map(name_hash);
+    t.templates()
+        .map(|id| {
+            let bands = t
+                .of_template(id)
+                .iter()
+                .filter_map(|r| {
+                    Some(LodBand {
+                        start: t.float(r, start)?,
+                        end: t.float(r, end)?,
+                        template: t.word(r, template)?,
+                    })
+                })
+                .collect();
+            (id, bands)
+        })
+        .collect()
+}
+
 /// How long one of a template's effects runs (its `RedEffectComponent`
 /// record's `Duration`, `DurationVar` and `AutoDelete`). From the 360
 /// code: an effect gives off particles while it is no older than its

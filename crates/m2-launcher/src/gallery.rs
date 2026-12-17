@@ -407,6 +407,8 @@ mod tests {
             positional: false,
             exponent: 1.0,
             envelope: None,
+            wait: (0.0, 0.0),
+            loops: false,
             variants: vec![(hash, stream, 1.0)],
             variation: m2_assets::voice::Variation::Single,
         };

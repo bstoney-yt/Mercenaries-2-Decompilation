@@ -302,6 +302,12 @@ pub struct GameAudio {
     /// nothing found for it); keys are read on a thread the first time one
     /// is heard ([`KeySounds::resolve`]).
     keys: HashMap<u32, Option<Arc<KeySounds>>>,
+    /// The voice on each effect object whose cue loops, by the object's
+    /// number ([`GameAudio::burning`]).
+    burning: HashMap<u64, VoiceId>,
+    /// Effects heard as they came into being whose cue was still being
+    /// read: the cue, where and when.
+    created_waiting: Vec<(u32, Vec3, Instant)>,
     /// Each voice group's memory between starts, by (voice set, cue)
     /// ([`GameAudio::voice_stream`]).
     voice_memory: HashMap<(u32, u32), m2_assets::voice::VariantMemory>,
@@ -1614,6 +1620,8 @@ impl GameAudio {
                 rx
             }),
             keys: HashMap::new(),
+            burning: HashMap::new(),
+            created_waiting: Vec::new(),
             voice_memory: HashMap::new(),
             on_objects: HashMap::new(),
             key_loads: channel(),
@@ -3154,7 +3162,15 @@ impl GameAudio {
         let draw = self.random();
         let n = match blast_heard(spawn.as_ref(), &self.gun_cues, draw) {
             BlastHeard::Cue(cue) => {
-                self.play_key(cue, at);
+                match self.keys.get(&cue) {
+                    // Started on its object, and let go with it.
+                    Some(Some(found)) if found.plays_on() => {}
+                    Some(_) => self.play_key(cue, at),
+                    None => {
+                        self.ask_key(cue);
+                        self.created_waiting.push((cue, at, Instant::now()));
+                    }
+                }
                 0
             }
             BlastHeard::Silent => 1,
@@ -3168,6 +3184,71 @@ impl GameAudio {
                  their template says, {c} silent for want of a Sounds row",
                 a + b + c
             );
+        }
+    }
+
+    /// Keeps the looping sounds of the effect `objects` there are now
+    /// going: each on its object from as it comes into being until the
+    /// object goes, as its template's `SoundEffect` says (a fire's crackle,
+    /// a rocket's motor).
+    ///
+    /// From the 360 code: an effect is an object, whose sound starts as it
+    /// comes into being (0x82403758), loops while its cue's record says to
+    /// ([`m2_assets::voice::Record::loops`]), moves with it (0x823667B8)
+    /// and is stopped as it goes (0x82403918), each start after its own
+    /// wait and over its ramps ([`Play::as_recorded`]).
+    pub fn burning(
+        &mut self,
+        objects: &[crate::particles::EffectObject],
+        db: Option<&m2_engine::world::Templates>,
+    ) {
+        let gone: Vec<VoiceId> = {
+            let there: HashSet<u64> = objects.iter().map(|o| o.id).collect();
+            let gone = self.burning.extract_if(|id, _| !there.contains(id));
+            gone.map(|(_, v)| v).collect()
+        };
+        if !gone.is_empty() {
+            self.out
+                .with(|m| gone.into_iter().for_each(|v| m.let_go(v)));
+        }
+        let Some(db) = db else { return };
+        for o in objects {
+            if let Some(&voice) = self.burning.get(&o.id) {
+                self.out.with(|m| m.set_position(voice, o.at));
+                continue;
+            }
+            let spawn = db.spawn_sounds.get(&o.template);
+            let BlastHeard::Cue(cue) = blast_heard(spawn, &self.gun_cues, 0.0) else {
+                continue;
+            };
+            let Some(found) = self.keys.get(&cue).cloned() else {
+                self.ask_key(cue);
+                continue;
+            };
+            let Some(found) = found.filter(|f| f.plays_on()) else {
+                continue;
+            };
+            let Some(buffer) = found.start(self.random()).cloned() else {
+                continue;
+            };
+            let (gain, pitch) = found.started(self.random(), self.random());
+            let mut play = Play {
+                pitch,
+                ..Play::at(buffer, o.at).gain(gain).looped()
+            };
+            if let Some(f) = found.falloff {
+                play = play.falloff(f);
+            }
+            if let Some(r) = found.record() {
+                play = play.as_recorded(r, self.random());
+            }
+            eprintln!(
+                "sound: effect {} ({:08x}) sounds at {:.1}: cue {cue:08x}, level {gain:.2}, \
+                 after {:.2} s, in over {:.1} s, out over {:.1} s",
+                o.id, o.template, o.at, play.wait, play.ramps.0, play.ramps.1
+            );
+            let voice = self.out.with(|m| m.play(play));
+            self.burning.insert(o.id, voice);
         }
     }
 
@@ -3290,6 +3371,10 @@ impl GameAudio {
                     };
                     let play = match found.falloff {
                         Some(f) => play.falloff(f),
+                        None => play,
+                    };
+                    let play = match found.record() {
+                        Some(r) => play.as_recorded(r, self.random()),
                         None => play,
                     };
                     return Some(self.out.with(|m| m.play(play)));
@@ -3597,6 +3682,14 @@ impl GameAudio {
             }
         }
         let now = Instant::now();
+        for (cue, at, when) in std::mem::take(&mut self.created_waiting) {
+            match self.keys.get(&cue) {
+                _ if now.duration_since(when) >= KEY_FRESH => {}
+                None => self.created_waiting.push((cue, at, when)),
+                Some(Some(found)) if !found.plays_on() => self.play_key(cue, at),
+                Some(_) => {}
+            }
+        }
         let waiting = std::mem::take(&mut self.key_waiting);
         for (key, at, water, when) in waiting {
             if !self.keys.contains_key(&key) {
@@ -4550,6 +4643,8 @@ mod tests {
             positional: false,
             exponent: 1.0,
             envelope: None,
+            wait: (0.0, 0.0),
+            loops: false,
             variants: vec![(table, stream, 1.0)],
             variation: m2_assets::voice::Variation::Single,
         };
