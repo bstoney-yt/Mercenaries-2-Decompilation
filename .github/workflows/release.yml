@@ -10,6 +10,10 @@ name: Play build release
 # Runs on a GitHub-hosted runner (nothing here needs the game, its data or a
 # GPU), so it never waits for, or holds up, the dev machine's runner.
 #
+# Both are 64-bit: the game's loading needs more memory than a 32-bit
+# program can address (docs/launcher.md), and --write-manifest refuses a
+# 32-bit one.
+#
 # Our code only: both programs read every game file (fonts, art, data)
 # from the player's own install at run time, and neither embeds an icon or
 # any other resource. The pack step refuses anything else.
@@ -52,15 +56,15 @@ jobs:
           del target-resources.txt
       - name: Build
         shell: cmd
-        run: cargo build --release --target i686-pc-windows-msvc -p m2-alpha -p m2-launcher --features m2-alpha/windowed,m2-launcher/windowed || exit /b 1
+        run: cargo build --release --target x86_64-pc-windows-msvc -p m2-alpha -p m2-launcher --features m2-alpha/windowed,m2-launcher/windowed || exit /b 1
       - name: Pack
         shell: cmd
         run: |
           set OUT=target\play-build
           if exist %OUT% rmdir /s /q %OUT% || exit /b 1
           mkdir %OUT% || exit /b 1
-          copy /y target\i686-pc-windows-msvc\release\m2-alpha.exe %OUT%\ || exit /b 1
-          copy /y target\i686-pc-windows-msvc\release\m2-launcher.exe %OUT%\ || exit /b 1
+          copy /y target\x86_64-pc-windows-msvc\release\m2-alpha.exe %OUT%\ || exit /b 1
+          copy /y target\x86_64-pc-windows-msvc\release\m2-launcher.exe %OUT%\ || exit /b 1
           for /f %%d in ('git log -1 --format^=%%cd --date^=format:%%Y%%m%%d') do set DAY=%%d
           for /f %%d in ('git log -1 --format^=%%cI') do set BUILT=%%d
           set TAG=build-%DAY%-%GITHUB_SHA:~0,7%
