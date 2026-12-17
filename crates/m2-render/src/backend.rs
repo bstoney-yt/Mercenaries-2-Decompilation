@@ -115,11 +115,20 @@ impl SurfaceOverride {
     };
 }
 
-/// How many [`PointLight`]s a frame draws (the game's shaders take 8).
-pub const POINT_LIGHTS: usize = 8;
+/// How many [`PointLight`]s a frame draws. The 360 keeps up to 1024 in
+/// view a frame (0x821F94B0) and lights each model by the first
+/// [`LIGHTS_REACHING`] whose boxes meet its own; at most 42 of the lamps
+/// its layers place burn about any of them.
+pub const POINT_LIGHTS: usize = 48;
+
+/// How many of the frame's point lights light one point: the first that
+/// reach it. From the 360 code a model takes the first 8 that touch it
+/// (0x821F9AB0); here each pixel does, as a batch may span a block.
+pub const LIGHTS_REACHING: usize = 8;
 
 /// A light at a point in the world: an explosion's flash, a fire, a lamp.
-/// Lit surfaces take `color` (linear RGB, brightness included) times the
+/// Lit surfaces take `color` (display values times brightness, summed with
+/// the sun's as they are: from the 360 code, 0x821F9CC8) times the
 /// light's reach, 1 within `inner` metres falling to 0 at `outer` (the
 /// game's shaders: `saturate(d * a + b)` per light), times N.L. `outer`
 /// 0 is no light.

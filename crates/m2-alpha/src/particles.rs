@@ -601,32 +601,17 @@ impl ParticleDraw {
         });
     }
 
-    /// The lights burning now, the nearest `eye` first, as many as a
-    /// frame draws ([`m2_render::POINT_LIGHTS`]).
-    pub fn point_lights(&self, eye: Vec3) -> [PointLight; m2_render::POINT_LIGHTS] {
-        let mut lit: Vec<PointLight> = self
-            .flashes
-            .iter()
-            .filter_map(|f| {
-                let level = f.spec.level(f.age);
-                (level > 0.0).then(|| PointLight {
-                    position: f.at,
-                    color: f.spec.color * level,
-                    inner: f.spec.inner,
-                    outer: f.spec.outer,
-                })
+    /// The lights burning now, in the order they came on.
+    pub fn point_lights(&self) -> impl Iterator<Item = PointLight> + '_ {
+        self.flashes.iter().filter_map(|f| {
+            let level = f.spec.level(f.age);
+            (level > 0.0).then(|| PointLight {
+                position: f.at,
+                color: f.spec.color * level,
+                inner: f.spec.inner,
+                outer: f.spec.outer,
             })
-            .collect();
-        lit.sort_by(|a, b| {
-            a.position
-                .distance_squared(eye)
-                .total_cmp(&b.position.distance_squared(eye))
-        });
-        let mut out = [PointLight::default(); m2_render::POINT_LIGHTS];
-        for (slot, light) in out.iter_mut().zip(lit) {
-            *slot = light;
-        }
-        out
+        })
     }
 
     /// How many lights burn now.
@@ -679,7 +664,7 @@ impl ParticleDraw {
         // lights its smoke white and orange, as Brendan's footage of a
         // satellite bomb shows), as a surface facing every way would:
         // each light's colour times its reach, no N.L (inferred).
-        let lights = self.point_lights(eye);
+        let lights: Vec<PointLight> = self.point_lights().collect();
         for s in &self.sprites {
             let light = if s.glow {
                 Vec3::ZERO

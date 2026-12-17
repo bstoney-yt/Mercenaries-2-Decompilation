@@ -30,6 +30,7 @@ use std::collections::HashMap;
 use m2_assets::{Layer, name_hash};
 use m2_math::glam::{Quat, Vec3};
 
+use crate::population::{HIBERNATION_DEFAULT, HIBERNATION_WAKE, hibernation};
 use crate::tuning::Table;
 
 /// How many lights the world holds at once. From the 360 code:
@@ -124,6 +125,82 @@ pub fn read(db: &Layer<'_>) -> HashMap<u32, LightSpec> {
     lights
 }
 
+/// A lamp standing in the world: an entity a layer places with a light.
+///
+/// From the 360 code: waking an object with a `LightObject`
+/// (`LightObject_Activate` 0x82402EE0) makes a light at its place, and
+/// putting it to sleep takes it away again; a light's level falls with the
+/// eye's distance ([`PlacedLight::level`]). 1,482 entities carry a record
+/// of their own, the others their template's.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlacedLight {
+    pub entity: u32,
+    /// The state layer it is placed by, which has to be in for it to
+    /// burn; none for a static layer's.
+    pub layer: Option<u32>,
+    pub at: Vec3,
+    /// Its light; its envelope is none: a lamp burns steadily.
+    pub spec: LightSpec,
+    /// Its `HibernationControl` `Distance`, metres.
+    pub distance: f32,
+}
+
+/// Where a lamp's light starts to fall with the eye's distance and where
+/// it is gone, as parts of its wake radius less its reach (0x82402EE0:
+/// 0x820D2F64 and 0x82DE8B2C).
+const FADE: [f32; 2] = [0.85, 0.98];
+
+impl PlacedLight {
+    /// How bright it burns, 0 to 1, `away` metres from the eye: full up to
+    /// 0.85 of its wake radius less its reach, gone at 0.98 of it, in a
+    /// line between (from the 360 code, 0x82402EE0 and 0x821F9CC8).
+    pub fn level(&self, away: f32) -> f32 {
+        let range = self.distance * HIBERNATION_WAKE - self.spec.outer;
+        let [start, end] = FADE.map(|f| f * range);
+        (1.0 - (away - start) / (end - start).max(1e-3)).clamp(0.0, 1.0)
+    }
+}
+
+/// The lamps `layer` (the state layer `hash`, if it is one) places: each entity with a
+/// `LightObject` of its own, else its template's in `templates`
+/// ([`read`]). `distances` are the templates' `HibernationControl`
+/// distances ([`hibernation`](crate::population::hibernation)).
+pub fn read_placed(
+    layer: &Layer<'_>,
+    hash: Option<u32>,
+    templates: &HashMap<u32, LightSpec>,
+    distances: &HashMap<u32, f32>,
+) -> Vec<PlacedLight> {
+    let own = read(layer);
+    let own_distances = layer
+        .component("HibernationControl")
+        .map(hibernation)
+        .unwrap_or_default();
+    let mut lamps: Vec<PlacedLight> = layer
+        .placements()
+        .iter()
+        .filter_map(|(&entity, p)| {
+            let spec = own.get(&entity).or_else(|| templates.get(&p.parent))?;
+            Some(PlacedLight {
+                entity,
+                layer: hash,
+                at: Vec3::from(p.position),
+                spec: LightSpec {
+                    envelope: None,
+                    ..spec.clone()
+                },
+                distance: own_distances
+                    .get(&entity)
+                    .or_else(|| distances.get(&p.parent))
+                    .copied()
+                    .unwrap_or(HIBERNATION_DEFAULT),
+            })
+        })
+        .collect();
+    lamps.sort_by_key(|l| l.entity);
+    lamps
+}
+
 /// One of a template's `PhysicalLink`s: the template it sets off with
 /// it (an effect, a light, a further explosion), where, metres from it, and
 /// how it is turned there.
@@ -216,5 +293,44 @@ mod tests {
         };
         assert_eq!(fire.level(100.0), 1.0);
         assert_eq!(fire.ends(), None);
+    }
+
+    #[test]
+    fn a_lamp_is_full_to_most_of_its_wake_radius_and_gone_before_it_sleeps() {
+        // Fiona's yellow lamp: 10 m of reach, woken inside 120 m.
+        let lamp = PlacedLight {
+            entity: 1,
+            layer: None,
+            at: Vec3::ZERO,
+            spec: LightSpec {
+                color: Vec3::ONE,
+                inner: 1.0,
+                outer: 10.0,
+                envelope: None,
+            },
+            distance: 100.0,
+        };
+        assert_eq!(lamp.level(0.0), 1.0);
+        assert_eq!(lamp.level(93.4), 1.0);
+        assert!((lamp.level(110.0 * 0.915) - 0.5).abs() < 1e-3);
+        assert_eq!(lamp.level(107.9), 0.0);
+    }
+
+    /// With `M2_INSTALL` set: the lamps over Fiona and by her screens, in
+    /// the PMC interior's state layer (#1546: none of the world's were lit).
+    #[test]
+    #[ignore = "needs the game's files (M2_INSTALL)"]
+    fn the_layers_place_their_lamps() {
+        let root = std::env::var_os("M2_INSTALL").expect("M2_INSTALL");
+        let install = crate::Install::find(std::path::Path::new(&root)).unwrap();
+        let world = crate::WorldIndex::build(&mut install.open_world().unwrap()).unwrap();
+        assert!(world.lamps.len() > 1400, "{}", world.lamps.len());
+        let fiona = Vec3::new(3795.6, 450.1, -3854.1);
+        let reaching: Vec<_> = (world.lamps.iter())
+            .filter(|l| l.at.distance(fiona) < l.spec.outer)
+            .collect();
+        assert_eq!(reaching.len(), 2, "{reaching:?}");
+        let interior = Some(name_hash("vz_state_pmcinterior"));
+        assert!(reaching.iter().all(|l| l.layer == interior));
     }
 }
