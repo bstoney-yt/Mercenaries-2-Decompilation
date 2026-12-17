@@ -1810,6 +1810,9 @@ pub struct Cue {
     /// The `Sounds` table parameter the category gives it
     /// ([`cue_param`]).
     pub param: u32,
+    /// How much of the person is under water, 0 to 1, for a surface sound
+    /// ([`m2_engine::audio::PARAM_WATER`]); 0 for the others.
+    pub water: f32,
 }
 
 /// The `Sounds` table parameter a clip's sound event of `category` asks
@@ -1823,8 +1826,8 @@ pub struct Cue {
 /// `SoundEffect` set; a missing set is the wildcard. Inferred: the
 /// port's surface word of the triangle under them stands for the
 /// material (the table's footstep parameters hash as those words:
-/// `TERRAIN_DIRT`, `ASPHALT`, ...). The material's own value (+0x50) the
-/// 360 sends with it is not read.
+/// `TERRAIN_DIRT`, `ASPHALT`, ...). The value the 360 sends with it is how
+/// much of the person is under water ([`Cue::water`]).
 pub fn cue_param(category: &str, ground: u32, weapon: Option<u32>) -> u32 {
     use m2_assets::animation_table::ANY;
     match category.to_ascii_lowercase().as_str() {
@@ -1871,6 +1874,9 @@ pub struct Scene {
     /// frame each was last drawn in: freed once they have not been drawn
     /// for a while ([`FACE_KEPT`]).
     faces: HashMap<u64, (m2_engine::MorphedFace, u64)>,
+    /// Where what moves was last frame: the motion blur leaves out what
+    /// changed place.
+    places: m2_render::Places,
     /// Her face on the GPU ([`crate::player::Player::face`]).
     hero_face: m2_engine::MorphedFace,
     /// Frames drawn.
@@ -2892,6 +2898,7 @@ impl Scene {
             updates: 0,
             ruins: Default::default(),
             faces: HashMap::new(),
+            places: Default::default(),
             hero_face: Default::default(),
             frame: 0,
             mission_crews: Default::default(),
@@ -4504,36 +4511,54 @@ impl Scene {
                 })
                 .map_or(0, |(.., surface)| surface)
         };
+        // How much of someone `tall` standing at `feet` is under water.
+        let water = |feet: Vec3, tall: f32| {
+            world
+                .and_then(|w| w.physics.water_at(feet.x, feet.z))
+                .map_or(0.0, |level| {
+                    m2_engine::durability::submerged_share(feet.y, feet.y + tall, level)
+                })
+        };
         let mut out = Vec::new();
-        let mut take =
-            |rig: &mut Rig, feet: Vec3, hers: bool, heard: bool, set: u32, weapon: Option<u32>| {
-                let at = feet + Vec3::Y;
-                for (c, e) in rig.cues.drain(..) {
-                    let Some(ev) = rig.clips.get(c).and_then(|c| c.clip.events.get(e)) else {
-                        continue;
-                    };
-                    if heard && ev.category.to_ascii_lowercase().starts_with("sound") {
-                        let surface = ev.category.eq_ignore_ascii_case("sound_surface");
-                        out.push(Cue {
-                            name: ev.name.clone(),
-                            category: ev.category.clone(),
-                            at,
-                            hers,
-                            set,
-                            param: cue_param(
-                                &ev.category,
-                                if surface { ground(feet) } else { 0 },
-                                weapon,
-                            ),
-                        });
-                    }
+        let mut take = |rig: &mut Rig,
+                        body: &m2_engine::physics::Character,
+                        hers: bool,
+                        heard: bool,
+                        set: u32,
+                        weapon: Option<u32>| {
+            let feet = body.position;
+            let at = feet + Vec3::Y;
+            for (c, e) in rig.cues.drain(..) {
+                let Some(ev) = rig.clips.get(c).and_then(|c| c.clip.events.get(e)) else {
+                    continue;
+                };
+                if heard && ev.category.to_ascii_lowercase().starts_with("sound") {
+                    let surface = ev.category.eq_ignore_ascii_case("sound_surface");
+                    out.push(Cue {
+                        name: ev.name.clone(),
+                        category: ev.category.clone(),
+                        at,
+                        hers,
+                        set,
+                        param: cue_param(
+                            &ev.category,
+                            if surface { ground(feet) } else { 0 },
+                            weapon,
+                        ),
+                        water: if surface {
+                            water(feet, body.height)
+                        } else {
+                            0.0
+                        },
+                    });
                 }
-            };
+            }
+        };
         let hero = self.hero.template();
         if let Some(p) = &mut self.player
             && let Some((_, rig)) = &mut p.model
         {
-            take(rig, p.character.position, true, true, set_of(hero), weapon);
+            take(rig, &p.character, true, true, set_of(hero), weapon);
         }
         for n in &mut self.people.npcs {
             let feet = n.character.position;
@@ -4544,7 +4569,7 @@ impl Scene {
                 .get(n.kind)
                 .map_or(ANY, |k| set_of(&k.role));
             let gun = n.gun.as_ref().and_then(|g| gun_set(g.template));
-            take(&mut n.rig, feet, false, heard, set, gun);
+            take(&mut n.rig, &n.character, false, heard, set, gun);
         }
         out
     }
@@ -4567,6 +4592,7 @@ impl Scene {
         fight: &combat::Combat,
     ) -> anyhow::Result<()> {
         let eye = view.eye();
+        queue.with_places(std::mem::take(&mut self.places));
         // Faces of people not drawn for a while are let go.
         self.frame += 1;
         if self.frame.is_multiple_of(FACE_KEPT) {
@@ -4610,6 +4636,7 @@ impl Scene {
                     (Some(p), Some(dm)) if !p.untouched() => Some(p.hidden(dm)),
                     _ => None,
                 };
+                queue.moved(true);
                 for l in &v.loose {
                     v.model.draw_hiding(queue, l.world(), &l.hidden);
                 }
@@ -4620,6 +4647,7 @@ impl Scene {
                 let Some(at) = world.physics.vehicle_transform(id) else {
                     continue;
                 };
+                queue.place("vehicle", i as u64, &[at]);
                 // Its lamps: brake lamps while its driver brakes, reversing
                 // lamps while it rolls backwards (inferred: the game's
                 // lamp nodes are named only by their place and colour;
@@ -4701,12 +4729,14 @@ impl Scene {
                 }
             }
         }
+        queue.moved(true);
         for c in &self.chunks {
             if let Some(Some(m)) = self.chunk_models.get(&c.model) {
                 m.draw(queue, c.place());
             }
         }
         let hanging = self.flights.draw(queue, &self.vehicles);
+        queue.moved(true);
         self.strikes.draw(queue, &self.flights);
         for (hook, load) in hanging.cables {
             self.effects.cable(queue, hook, load);
@@ -4716,6 +4746,7 @@ impl Scene {
             let nodes = v
                 .spec
                 .posed_nodes_aimed(&[], v.rolled, v.turret, v.gun, &v.aims);
+            queue.place("hung", i as u64, &[at]);
             v.model.draw_posed(backend, queue, at, &nodes, &[])?;
         }
         if let Some(player) = &self.player
@@ -4731,6 +4762,7 @@ impl Scene {
                 .ragdoll
                 .zip(self.world.as_ref())
                 .and_then(|(doll, world)| world.physics.ragdoll_nodes(doll));
+            let fallen = limp.is_some();
             let (nodes, skin, body) = match limp {
                 Some(nodes) => {
                     let skin: Vec<Mat4> = nodes
@@ -4745,6 +4777,11 @@ impl Scene {
                     (nodes, skin, player.model_matrix())
                 }
             };
+            if fallen {
+                queue.place("hero", 0, &nodes);
+            } else {
+                queue.place("hero", 0, &[body]);
+            }
             // Her face: her own copy of the head's vertices, once an
             // expression has moved it.
             let face = if model.has_blend_shapes()
@@ -4849,6 +4886,7 @@ impl Scene {
             && let Some((model, rig)) = &p.body
         {
             let (nodes, skin) = rig.posed();
+            queue.place("puppet", 0, &[p.model_matrix()]);
             model.draw_posed(backend, queue, p.model_matrix(), &nodes, &skin)?;
             p.drawn.set(p.drawn.get() + 1);
         }
@@ -4869,11 +4907,13 @@ impl Scene {
                     .zip(&n.rig.skeleton.inverse_bind)
                     .map(|(m, ib)| *m * *ib)
                     .collect();
+                queue.place("person", n.uid, &nodes);
                 model.draw_posed_as(backend, queue, Mat4::IDENTITY, &nodes, &skin, outfit)?;
                 continue;
             }
             let (nodes, skin) = n.rig.posed();
             let body = n.model_matrix();
+            queue.place("person", n.uid, &[body]);
             // Their face: their own copy of the head's vertices, once an
             // expression has moved it ([`m2_engine::face_expression`]).
             let mut face = None;
@@ -4897,7 +4937,7 @@ impl Scene {
                 w.model.draw(queue, at);
             }
         }
-        for r in &self.riders {
+        for (i, r) in self.riders.iter().enumerate() {
             let Some(k) = self.people.kinds.get(r.kind) else {
                 continue;
             };
@@ -4906,9 +4946,11 @@ impl Scene {
             }
             let outfit = Some(&r.outfit[..]).filter(|o| !o.is_empty());
             let (nodes, skin) = r.rig.posed();
+            queue.place("rider", i as u64, &[r.frame]);
             k.model
                 .draw_posed_as(backend, queue, r.frame, &nodes, &skin, outfit)?;
         }
+        queue.moved(true);
         for (what, at, velocity) in fight.projectiles() {
             let model = match what {
                 combat::Flying::Charge(m) => m.and_then(|m| self.arsenal.by_model.get(&m)),
@@ -4948,6 +4990,7 @@ impl Scene {
                     .draw(queue, Mat4::from_rotation_translation(spin, at));
             }
         }
+        queue.moved(false);
         for &(effect, left, life) in &fight.effects {
             // The game's own effects draw fire and smoke when they loaded.
             let standing_in = matches!(
@@ -4999,6 +5042,7 @@ impl Scene {
                 None => p.model.draw(queue, p.world),
             }
         }
+        self.places = queue.take_places();
         Ok(())
     }
 
@@ -5021,6 +5065,7 @@ impl Scene {
                 uv_offset: [0.0; 2],
                 tint: [1.0; 4],
                 beams_lit: false,
+                moved: false,
                 surface: m2_render::SurfaceOverride::NONE,
             },
             layer: Layer::WORLD,
@@ -5237,6 +5282,7 @@ impl Effects {
                 uv_offset: [0.0; 2],
                 tint: [1.0; 4],
                 beams_lit: false,
+                moved: false,
                 surface: m2_render::SurfaceOverride::NONE,
             },
             layer: Layer::WORLD,

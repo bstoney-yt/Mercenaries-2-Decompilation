@@ -48,7 +48,7 @@ pub use key::{Layer, MaterialId, SortKey};
 pub use null::{Command, NullBackend, RecordingBackend};
 pub use pipeline_spec::{PipelineBlend, PipelineSpec};
 pub use pipeline_work::PipelineWork;
-pub use queue::{DrawQueue, Primitive, QueueError, SubmitStats};
+pub use queue::{DrawQueue, Places, Primitive, QueueError, SubmitStats};
 pub use texture::{
     BlendMode, DetailMap, Emissive, MaterialDesc, NormalMap, Reflection, Specular, TerrainLayer,
     TextureDesc, TextureFormat, generate_mips,

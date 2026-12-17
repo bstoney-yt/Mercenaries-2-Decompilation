@@ -102,6 +102,7 @@ pub mod path_move;
 pub mod path_search;
 pub mod path_trail;
 pub mod ped_chat;
+pub mod people_solid;
 pub mod physics;
 pub mod pickup;
 pub mod population;

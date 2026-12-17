@@ -142,7 +142,8 @@ one.
 `Event` has only the 44 kinds of the script events' table. Anything else the
 engine tells the screen (`TogglePDA` 0x8242E7A0, `ShowSaveIcon` 0x8239BBD8)
 it sends as a table with its `EventType` and `uPlayerGuid` (0x82372980,
-0x8236EB60). The scripts' `MrxGuiBase.ProcessEventImmediate` hands it to the
+0x8236EB60); the save icon's two carry no player, since its widget has no
+owner and is passed over when one is named. The scripts' `MrxGuiBase.ProcessEventImmediate` hands it to the
 widgets filed under that name in `WidgetManager.WidgetEventIndex`;
 `ControllerInput` goes to the one that holds the controls. The port's
 `gui_runtime::fire` does the same.
