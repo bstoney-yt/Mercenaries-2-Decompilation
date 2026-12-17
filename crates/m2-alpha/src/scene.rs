@@ -4776,7 +4776,19 @@ impl Scene {
                     .round
                     .as_ref()
                     .or(self.arsenal.grenade.as_ref()),
+                combat::Flying::Shot(_) => None,
             };
+            if let combat::Flying::Shot(m) = what {
+                // Its model's streak along its flight. Its material is a
+                // beam's, lit by day too, as a marker's ring is.
+                if let Some(w) = self.arsenal.by_model.get_mut(&m) {
+                    w.model.beams_lit = true;
+                    let turn = Quat::from_rotation_arc(Vec3::Z, velocity.normalize_or(Vec3::Z));
+                    w.model
+                        .draw(queue, Mat4::from_rotation_translation(turn, at));
+                }
+                continue;
+            }
             if let Some(w) = model {
                 // A rocket's nose (its muzzle marker) along its flight, and
                 // a launched round's; a thrown grenade tumbles as it was.
@@ -4920,8 +4932,7 @@ struct Effects {
     mesh: (VertexBufferHandle, IndexBufferHandle),
     /// Indices in the mesh.
     count: u32,
-    /// Tracer, muzzle flash, fire, smoke, black smoke.
-    light: MaterialId,
+    /// Muzzle flash, fire, smoke, black smoke.
     flash: MaterialId,
     fire: MaterialId,
     smoke: MaterialId,
@@ -4982,7 +4993,6 @@ impl Effects {
         Ok(Self {
             mesh: (vb, ib),
             count: faces.len() as u32 * 3,
-            light: define([1.0, 0.85, 0.45, 1.0], false, BlendMode::Opaque)?,
             flash: define([1.0, 0.6, 0.18, 0.8], false, BlendMode::Translucent)?,
             fire: define([1.0, 0.5, 0.1, 0.85], false, BlendMode::Translucent)?,
             smoke: define([0.35, 0.35, 0.35, 0.4], true, BlendMode::Translucent)?,
@@ -5033,23 +5043,6 @@ impl Effects {
             return;
         }
         let (world, material, translucent) = match effect {
-            Effect::Tracer { from, to } => {
-                let along = to - from;
-                let len = along.length();
-                if len < 0.01 {
-                    return;
-                }
-                let turn = Quat::from_rotation_arc(Vec3::Z, along / len);
-                (
-                    Mat4::from_scale_rotation_translation(
-                        Vec3::new(0.02, 0.02, len * 0.5),
-                        turn,
-                        (from + to) * 0.5,
-                    ),
-                    self.light,
-                    false,
-                )
-            }
             Effect::Flash { .. } => return,
             Effect::Fire { at, size } => (
                 Mat4::from_scale_rotation_translation(

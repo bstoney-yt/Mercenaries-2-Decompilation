@@ -2135,6 +2135,9 @@ pub struct HandGun {
     pub speed: f32,
     /// Its round's `GravityScale` (0: it flies straight).
     pub fall: f32,
+    /// Its round's own model (`ModelName`), a glowing streak; none on the
+    /// shotguns' and sniper rifles' rounds.
+    pub round_model: Option<u32>,
 }
 
 impl HandGun {
@@ -2154,6 +2157,7 @@ impl HandGun {
             aim_ai: w.aim_ai,
             speed: crate::weapons::person_speed(w.ammo.velocity, w.ammo.human_boost),
             fall: w.ammo.gravity,
+            round_model: w.ammo.model,
         }
     }
 }
@@ -2207,6 +2211,7 @@ pub fn hand_guns(db: &Layer<'_>) -> HashMap<u32, HandGun> {
                         )
                     }),
                     fall: physics.get(ammo, "GravityScale").unwrap_or(0.0),
+                    round_model: models.get(&ammo).copied().filter(|&m| m != 0),
                 },
             ))
         })
