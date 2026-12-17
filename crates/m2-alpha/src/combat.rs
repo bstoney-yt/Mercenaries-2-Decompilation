@@ -9796,9 +9796,11 @@ impl Combat {
                 }
                 *at += dir * len;
                 *flown += len;
+                // By its whole step, which was cut short at the world's edge:
+                // it would lie there for good.
                 // Gone out of the world ([`in_world`]), or in the sea
                 // (0x82296940 strikes it).
-                in_world(*at) && !f.physics.water().is_some_and(|w| at.y < w)
+                in_world(next) && !f.physics.water().is_some_and(|w| at.y < w)
             }
             Projectile::Army {
                 at,
@@ -9837,10 +9839,12 @@ impl Combat {
                 }
                 *at += dir * len;
                 *flown += len;
+                // By its whole step, which was cut short at the world's edge:
+                // it would lie there for good.
                 // Gone out of the world ([`in_world`]), or in the sea, as
                 // hers: a soldier's round has no reach of its own either
                 // (0x82296660).
-                in_world(*at) && !f.physics.water().is_some_and(|w| at.y < w)
+                in_world(next) && !f.physics.water().is_some_and(|w| at.y < w)
             }
             Projectile::Round {
                 at,
@@ -15368,6 +15372,58 @@ mod tests {
         }
         assert_eq!(combat.rider_kills, vec![(0, seat)]);
         assert!(combat.rider_spots[0].hp <= 0.0);
+    }
+
+    // A round whose step takes it out of the world is gone with that step
+    // (0x82298CD0), hers and a soldier's: cut short at the world's edge,
+    // they lay there for good.
+    #[test]
+    fn rounds_end_at_the_worlds_edge() {
+        let mut physics = ground();
+        let mut player = Player::new(0.0, 0.0, 0.0, None);
+        let mut people = People::default();
+        let arsenal = Arsenal::default();
+        let mut combat = Combat::default();
+        let at = Vec3::new(0.0, 100.0, WORLD_HALF - 1.0);
+        let velocity = Vec3::Z * 30.0;
+        combat.projectiles.push(Projectile::Bullet {
+            at,
+            velocity,
+            flown: 0.0,
+            shot: Shot {
+                ammo: None,
+                damage: 1.0,
+                firing: 0,
+                round: Round::Bullet,
+            },
+        });
+        combat.projectiles.push(Projectile::Army {
+            at,
+            velocity,
+            flown: 0.0,
+            round: ArmyRound {
+                from: at,
+                spawn: None,
+                shooter: 0,
+                gun: None,
+                at_her: false,
+            },
+        });
+        let mut f = Field {
+            physics: &mut physics,
+            player: &mut player,
+            people: &mut people,
+            vehicles: &mut [],
+            arsenal: &arsenal,
+            explosives: &mut [],
+        };
+        // Half a metre a step: in the world after one, out of it by the third.
+        let mut left = Vec::new();
+        for _ in 0..3 {
+            combat.fly(&mut f, 1.0 / 60.0);
+            left.push(combat.projectiles.len());
+        }
+        assert_eq!((left[0], left[2]), (2, 0), "{left:?}");
     }
 
     // Her round flies (the 360 has no hitscan): the carbine's at 340 m/s
