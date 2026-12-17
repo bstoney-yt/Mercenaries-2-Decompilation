@@ -41,7 +41,11 @@ use crate::game::Game;
 /// The blast of explosion template `what` (`"Explosion (AT Mine)"`), if
 /// it is one.
 pub fn explosion_blast(db: &m2_engine::Templates, what: &str) -> Option<Blast> {
-    let id = db.id(what)?;
+    blast_of(db, db.id(what)?)
+}
+
+/// The blast of explosion template `id`, if it is one.
+pub fn blast_of(db: &m2_engine::Templates, id: u32) -> Option<Blast> {
     let e = db.explosions.get(&id)?;
     Some(Blast {
         template: id,

@@ -720,7 +720,7 @@ fn box_reach(b: &m2_engine::melee::BashBox) -> f32 {
 const OVERTURNED_UP: f32 = 0.5;
 
 /// Whether a vehicle whose up axis is `up` lies on its side or roof.
-fn overturned(up: Vec3) -> bool {
+pub(crate) fn overturned(up: Vec3) -> bool {
     up.y < OVERTURNED_UP
 }
 
@@ -2404,7 +2404,48 @@ pub struct RiderSpot {
     /// Their seat clip's origin on the seat, with the vehicle's turn: taken
     /// as their phantom's frame (inferred).
     pub frame: Mat4,
+    /// Their body in that frame.
+    pub body: m2_engine::weapons::SeatedBody,
     pub hp: f32,
+    /// Their seat is `bIsRiderVulnerable`: their body stays in the world,
+    /// and a round meets it there as it meets a person on foot
+    /// ([`exposed_rider_hit`]).
+    pub exposed: bool,
+}
+
+/// The nearest exposed rider's body (a `bIsRiderVulnerable` seat's) a
+/// round flying `dir` from `from` meets within `reach`: its index in
+/// `spots` and the distance.
+///
+/// From the 360 code: on sitting, a rider's bodies are taken out of the
+/// physics world (0x822A0958 deactivates them, 0x821819E8 removes each)
+/// unless the seat is `bIsRiderVulnerable` (its `SeatParameters` bit 23);
+/// left in, the rider's phantom is struck by a round's cast as any
+/// person's is, whatever the vehicle's armour, where a round that strikes
+/// the hull goes on into it only by `Hit_Apply`'s rule (0x8228BFA8:
+/// [`m2_engine::weapons::goes_into_vehicle`], a `Bullet` into a `Car`
+/// only). So a tank's exposed gunner (the ZTZ98's and M1A2's
+/// `0xb7b967d0` seat, `bIsRiderVulnerable`) is shot off his gun by a
+/// rifle, which the hijack waits on ("Kill gunner to hijack tank").
+/// The rider's body is the seated phantom's capsule
+/// ([`m2_engine::weapons::SeatedBody`]) in their seat clip's frame
+/// (inferred as the phantom's).
+fn exposed_rider_hit(
+    spots: &[RiderSpot],
+    from: Vec3,
+    dir: Vec3,
+    reach: f32,
+) -> Option<(usize, f32)> {
+    spots
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| r.exposed && r.hp > 0.0)
+        .filter_map(|(k, r)| {
+            let (a, seg, radius) = r.body.at(r.frame);
+            let s = ray_capsule(from, dir, a, seg, radius)?;
+            (s <= reach).then_some((k, s))
+        })
+        .min_by(|a, b| a.1.total_cmp(&b.1))
 }
 
 /// What `GuiReticleUpdate` multiplies the spread by (360 0x820F8C40).
@@ -2443,6 +2484,9 @@ pub struct Combat {
     /// The scripts keep her from dying (`Player.SetHealthClamp`): her
     /// health stops at [`CLAMP_FLOOR`] for their survival system.
     pub health_clamp: bool,
+    /// Put out of a sunk vehicle with no health left ([`Self::sank_out`]):
+    /// she dies at the next step.
+    sank_dead: bool,
     /// Her survival mode (`Player.SetSurvivalMode`, the player's +0x170 in
     /// the 360 code, 0x8243AED8): on when the clamp catches a hit that
     /// would have taken her under its floor, or when the scripts turn it
@@ -2779,6 +2823,10 @@ pub struct Combat {
     /// ([`crate::gunships`]), her camera's eye and heading then (for
     /// [`Combat::pilots_fire`]'s view check), and each such gun's timers.
     pub pilot_shots: Vec<crate::gunships::Shot>,
+    /// What the scripts' orders have the crews of vehicles attack, by the
+    /// vehicle's guid, one for each of its riders with such an order
+    /// ([`crate::orders`]).
+    pub ordered: std::collections::HashMap<u32, Vec<crate::orders::Target>>,
     pub pilot_view: Option<(Vec3, Vec3)>,
     pilot_guns: std::collections::HashMap<(usize, usize), PilotGun>,
     /// Each vehicle weapon's cone past its `ScatterMin` (by vehicle, seat
@@ -2862,6 +2910,8 @@ pub struct Combat {
     pub hurt_by_her: std::collections::HashSet<VehicleId>,
     /// Whose the vehicle damage dealt now is ([`Blame`]).
     blame: Blame,
+    /// The cars lying on their roofs ([`Self::burn_upturned`]).
+    on_roof: std::collections::HashMap<VehicleId, m2_engine::durability::OnRoof>,
     /// The scene vehicle she drives, set by the game before the crashes.
     pub driven: Option<usize>,
     /// Vehicles meeting at a crash's size or more since last taken: (the
@@ -3130,6 +3180,7 @@ impl Default for Combat {
             run_overs: (0, 0.0),
             bumps_her: Vec::new(),
             health_clamp: false,
+            sank_dead: false,
             survival: false,
             survival_beat: true,
             coop: false,
@@ -3257,6 +3308,7 @@ impl Default for Combat {
             gunner_pulled: Vec::new(),
             gunner_clips: Vec::new(),
             pilot_shots: Vec::new(),
+            ordered: std::collections::HashMap::new(),
             pilot_view: None,
             pilot_guns: std::collections::HashMap::new(),
             mount_blooms: std::collections::HashMap::new(),
@@ -3288,6 +3340,7 @@ impl Default for Combat {
             hurts: Vec::new(),
             hurt_by_her: Default::default(),
             blame: Blame::Hers,
+            on_roof: Default::default(),
             driven: None,
             meetings: Vec::new(),
         }
@@ -3320,8 +3373,12 @@ pub struct Field<'a> {
 /// down the explosives around it in turn.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Explosive {
-    /// Its index among the island's placed objects.
+    /// Its index among the island's placed objects ([`SPAWNED`] for one
+    /// the scripts made).
     pub object: usize,
+    /// The scripts' guid of one they made (`Pg.Spawn`), shown as a prop
+    /// keyed by it ([`StaticKey::Entity`]); None for the island's own.
+    pub entity: Option<u32>,
     /// Its middle.
     pub at: Vec3,
     /// About how far its sides are from its middle, metres.
@@ -3437,38 +3494,52 @@ pub fn explosives(index: &m2_engine::WorldIndex) -> Vec<Explosive> {
         .objects
         .iter()
         .enumerate()
-        .filter_map(|(object, o)| {
-            let t = o.template;
-            let durability = db
-                .durability
-                .get(&t)
-                .filter(|d| !d.invincible && d.health > 0.0)?;
-            let blast = left_blast(db, t)?;
-            let size = db
-                .names
-                .get(&t)
-                .filter(|n| n.to_ascii_lowercase().contains(FUEL_TANKS.0))
-                .map_or(EXPLOSIVE_SIZE, |_| FUEL_TANKS.1);
-            Some(Explosive {
-                object,
-                at: o.position + Vec3::Y * size.min(1.2),
-                size,
-                hp: durability.health,
-                gone: false,
-                row: db.modifiers.get(&t).copied(),
-                burn: durability.burn,
-                burning: None,
-                blast: Some(blast),
-                damaged_at: db
-                    .part_healths
-                    .get(&t)
-                    .and_then(|p| p.parts.first())
-                    .map(|p| p.damaged_at)
-                    .filter(|&h| h > 0.0),
-                damaged: false,
-            })
-        })
+        .filter_map(|(object, o)| explosive(db, o.template, o.position, object, None))
         .collect()
+}
+
+/// [`Explosive::object`] of one the scripts made.
+pub const SPAWNED: usize = usize::MAX;
+
+/// An object of template `t` standing at `position` as an explosive, if
+/// its template leaves a blast on dying and has a `Health` something can
+/// wear down: island object `object`, or the scripts' `entity`.
+pub fn explosive(
+    db: &m2_engine::Templates,
+    t: u32,
+    position: Vec3,
+    object: usize,
+    entity: Option<u32>,
+) -> Option<Explosive> {
+    let durability = db
+        .durability
+        .get(&t)
+        .filter(|d| !d.invincible && d.health > 0.0)?;
+    let blast = left_blast(db, t)?;
+    let size = db
+        .names
+        .get(&t)
+        .filter(|n| n.to_ascii_lowercase().contains(FUEL_TANKS.0))
+        .map_or(EXPLOSIVE_SIZE, |_| FUEL_TANKS.1);
+    Some(Explosive {
+        object,
+        entity,
+        at: position + Vec3::Y * size.min(1.2),
+        size,
+        hp: durability.health,
+        gone: false,
+        row: db.modifiers.get(&t).copied(),
+        burn: durability.burn,
+        burning: None,
+        blast: Some(blast),
+        damaged_at: db
+            .part_healths
+            .get(&t)
+            .and_then(|p| p.parts.first())
+            .map(|p| p.damaged_at)
+            .filter(|&h| h > 0.0),
+        damaged: false,
+    })
 }
 
 impl Combat {
@@ -3964,6 +4035,11 @@ impl Combat {
     }
 
     /// The scope of the weapon up in her hands, if it has one: its zoom.
+    /// Whether her clip is being changed (a reload under way).
+    pub fn reloading(&self) -> bool {
+        self.changing.is_some()
+    }
+
     pub fn scope(&self) -> Option<m2_engine::binocular_camera::ZoomParams> {
         if self.scope_off {
             return None;
@@ -4607,6 +4683,9 @@ impl Combat {
         self.collapse_step(f);
         self.knocked_step(f, dt);
         self.burn(f, dt);
+        if std::mem::take(&mut self.sank_dead) {
+            self.hurt_player_as(f, SANK_OUT, None, false);
+        }
         // Up again (revived, respawned, or put on her feet by a script):
         // her limp body goes. The state table's `Resurrect` leads from
         // `Die` and `Dead` straight to `Upright` `Idle`.
@@ -5018,6 +5097,7 @@ impl Combat {
             }
         }
         self.fly(f, dt);
+        self.burn_upturned(f, dt);
         self.burn_vehicles(f, dt);
         self.smoke_wrecks(f, dt);
         // What this step's wrecks started goes off at the start of the
@@ -5949,7 +6029,7 @@ impl Combat {
     /// ([`m2_engine::weapons::goes_into_vehicle`]; a gun of no key fires a
     /// `Bullet`) is cast again from 2 m before the hit to 2 m after it, and
     /// who it meets there takes the same hit. Her body in the seat is the
-    /// seated phantom's capsule ([`m2_engine::weapons::SEATED_CAPSULE`],
+    /// seated phantom's capsule ([`m2_engine::weapons::SeatedBody::READ`],
     /// from a Xenia runtime read) at her place, turned as her vehicle is
     /// (inferred).
     fn round_into_her_car(
@@ -5980,7 +6060,7 @@ impl Combat {
             .physics
             .vehicle_transform(id)
             .map_or(Quat::IDENTITY, |m| m.to_scale_rotation_translation().1);
-        let (a, seg, r) = m2_engine::weapons::seated_capsule(Mat4::from_rotation_translation(
+        let (a, seg, r) = m2_engine::weapons::SeatedBody::READ.at(Mat4::from_rotation_translation(
             turn,
             f.player.character.position,
         ));
@@ -5997,7 +6077,7 @@ impl Combat {
     /// the distance, times her `HeroMultiplier`) times the damage table's
     /// `Human` cell for its key. A rider brought to 0 is killed and their
     /// seat empties. A rider's body is the seated phantom's capsule
-    /// ([`m2_engine::weapons::SEATED_CAPSULE`], from a Xenia runtime read)
+    /// ([`m2_engine::weapons::SeatedBody`])
     /// in their seat clip's frame (inferred as the phantom's). Inferred:
     /// their row is `Human` (their template's own `ModifierKey` isn't read
     /// here).
@@ -6032,7 +6112,7 @@ impl Combat {
             .enumerate()
             .filter(|(_, r)| r.vehicle == i && r.hp > 0.0)
             .filter_map(|(k, r)| {
-                let (a, seg, radius) = m2_engine::weapons::seated_capsule(r.frame);
+                let (a, seg, radius) = r.body.at(r.frame);
                 let s = ray_capsule(start, dir, a, seg, radius)?;
                 (s <= 2.0 * INTO_VEHICLE_REACH).then_some((k, s))
             })
@@ -6040,16 +6120,25 @@ impl Combat {
         let Some((k, _)) = struck else {
             return;
         };
+        self.hurt_rider(k, damage, round, "goes on into vehicle");
+    }
+
+    /// Rider `rider_spots[k]` struck by her round of `DamageKey` `round`:
+    /// `damage` times the damage table's `Human` cell for it (inferred:
+    /// their row is `Human`); brought to 0, killed, and their seat
+    /// empties.
+    fn hurt_rider(&mut self, k: usize, damage: f32, round: u32, how: &str) {
         let cell = self
             .damage_table
             .as_ref()
             .and_then(|tb| tb.scale(m2_assets::name_hash("Human"), round))
             .unwrap_or(1.0);
         let r = &mut self.rider_spots[k];
+        let i = r.vehicle;
         r.hp -= damage * cell;
         self.hits += 1;
         eprintln!(
-            "combat: her round goes on into vehicle {i} and hits its {:08x} rider ({:.1} left)",
+            "combat: her round {how} {i} and hits its {:08x} rider ({:.1} left)",
             r.seat,
             r.hp.max(0.0)
         );
@@ -7383,7 +7472,7 @@ impl Combat {
                 let vehicle = if who == crate::npc::HER {
                     driving
                 } else {
-                    who >= crate::npc::VEHICLES
+                    who >= crate::npc::VEHICLES && who != crate::npc::ORDERED
                 };
                 Some((i, seat, gun.at?, vehicle))
             })
@@ -7459,6 +7548,9 @@ impl Combat {
                     let held_slot = gun.slot;
                     gun.at = None;
                     let mut best = gun.slot;
+                    if best.who == Some(crate::npc::ORDERED) {
+                        best.clear();
+                    }
                     let seen = f.people.foes_of(side, centre);
                     for (who, at, visibility) in seen.into_iter().chain(her) {
                         let d = at.distance(centre);
@@ -7500,6 +7592,24 @@ impl Combat {
                             best = held_slot;
                         }
                         _ => gun.unseen = 0.0,
+                    }
+                    // Ordered at something ([`crate::orders`]): before a foe
+                    // it sees only if the order outranks one. No look for a
+                    // clear line: what it is told to hit would stop it.
+                    let g = v.guid.or(v.spot.map(|s| s.0));
+                    let told = g.and_then(|g| self.ordered.get(&g)).and_then(|o| {
+                        let its = |t: &&crate::orders::Target| {
+                            t.seat.map_or(t.driver && seat == 0, |s| s == mount)
+                        };
+                        o.iter().find(its)
+                    });
+                    if let Some(t) = told
+                        && (gun.at.is_none() || t.outranks_a_foe())
+                        && (near..=far).contains(&t.at.distance(centre))
+                    {
+                        gun.at = Some(t.at);
+                        best.clear();
+                        best.offer(t.who, 1.0);
                     }
                     if gun.slot.who != best.who {
                         gun.watch = Default::default();
@@ -7984,6 +8094,67 @@ impl Combat {
         alarm(f.people, from);
     }
 
+    /// Whether car `id` lies on its roof, its time running or run out.
+    pub fn lies_on_roof(&self, id: VehicleId) -> bool {
+        self.on_roof.get(&id).is_some_and(|r| r.over)
+    }
+
+    /// A car left on its roof for 5 s is taken to where it burns
+    /// ([`m2_engine::durability::OnRoof`]), and burns out from there as
+    /// any does. Inferred: the damage carries no kind, so no cell of the
+    /// damage table cuts it (its message names none), and it is no one's.
+    /// One already burning is let alone (the 360's sum comes to a little
+    /// under none then).
+    fn burn_upturned(&mut self, f: &mut Field<'_>, dt: f32) {
+        use m2_engine::durability::{OnRoof, roof_damage};
+        let mut on_roof = std::mem::take(&mut self.on_roof);
+        for (i, v) in f.vehicles.iter_mut().enumerate() {
+            let Some(id) = v.id else { continue };
+            if v.wrecked || !v.spec.is_car() {
+                on_roof.remove(&id);
+                continue;
+            }
+            let Some(at) = f.physics.vehicle_transform(id) else {
+                on_roof.remove(&id);
+                continue;
+            };
+            let flipped = f.physics.vehicle_flipped(id, true) == Some(true);
+            if !flipped && !on_roof.contains_key(&id) {
+                continue;
+            }
+            let r: &mut OnRoof = on_roof.entry(id).or_default();
+            let was = r.over;
+            let up = at.transform_vector3(Vec3::Y).normalize_or_zero().y;
+            let speed = f.physics.vehicle_velocity(id).length();
+            let under = crate::game::under_water(f.physics, v, at);
+            let out = r.step(flipped, up, speed, under, dt);
+            if r.over && !was {
+                eprintln!("roof: the {} lies on its roof", v.spec.label);
+            }
+            if !r.over {
+                on_roof.remove(&id);
+            }
+            let Some(below) = v.spec.tuning.burns_below.filter(|_| out) else {
+                continue;
+            };
+            let most = v.most_health();
+            let damage = roof_damage(most - v.damage, below);
+            if !damage.is_finite() || damage <= 0.0 {
+                continue;
+            }
+            eprintln!(
+                "roof: the {} catches fire on its roof: {:.1} of its {most:.0} health left, it burns below {below:.0}",
+                v.spec.label,
+                most - v.damage - damage,
+            );
+            self.blame = Blame::Keep;
+            self.hurt_vehicle(f.physics, v, i, damage);
+            self.blame = Blame::Hers;
+            v.hit -= damage / most;
+        }
+        self.on_roof = on_roof;
+    }
+
     /// Vehicles hurt below their `TickDamage` health burn down until they
     /// are wrecked.
     fn burn_vehicles(&mut self, f: &mut Field<'_>, dt: f32) {
@@ -8007,9 +8178,9 @@ impl Combat {
     /// runs 100.1-100.5; what posts it in the 360 code is not traced),
     /// stopped by the scripts' health clamp as any hit is (Xenia, Jennifer
     /// at 100 of 100: 100 -> 3.00 in one sample, then she swam: the
-    /// clamp's floor, [`CLAMP_FLOOR`], 0x822889F8). With no clamp set,
-    /// never below 1 here (invented: she swam away in every run). The
-    /// vehicle itself is not wrecked: it stays whole at the bottom.
+    /// clamp's floor, [`CLAMP_FLOOR`], 0x822889F8). With no clamp set it
+    /// has no floor, as any hit's there, and she dies of it (on the next
+    /// step, [`Self::sank_dead`]). The vehicle itself is not wrecked: it stays whole at the bottom.
     ///
     /// A hit like any other: her quiet time, after which her health comes
     /// back ([`REGEN_AFTER`]), starts again from it. Before, it didn't:
@@ -8024,9 +8195,10 @@ impl Combat {
         let floor = if self.health_clamp {
             self.clamp_floor()
         } else {
-            1.0
+            0.0
         };
         self.hp = (self.hp - SANK_OUT).max(floor.min(self.hp));
+        self.sank_dead = self.hp < crate::death::DEATH_BELOW;
     }
 
     fn wreck(&mut self, physics: &mut Physics, v: &mut ParkedVehicle, i: usize) {
@@ -8670,7 +8842,9 @@ impl Combat {
             }
             let share = rays.map_or(1.0, |mode| {
                 let half = Vec3::splat(e.size.max(0.1));
-                let own = StaticKey::Object(e.object);
+                let own = e
+                    .entity
+                    .map_or(StaticKey::Object(e.object), StaticKey::Entity);
                 let clear: Vec<bool> =
                     m2_engine::blast_cover::box_rays(mode, at, e.at - half, e.at + half)
                         .into_iter()
@@ -8728,7 +8902,7 @@ impl Combat {
     /// Enters `e`'s model's `DamageState` if it has just come to its
     /// damaged health.
     fn damage_state(&mut self, e: &mut Explosive) {
-        if e.newly_damaged() {
+        if e.newly_damaged() && e.entity.is_none() {
             self.explosive_states.push((e.object, StateFx::DAMAGE));
         }
     }
@@ -8739,9 +8913,16 @@ impl Combat {
     /// its smoke, the collapse's bits), each for as long as its template
     /// says.
     fn go_off(&mut self, e: &Explosive) {
-        eprintln!("explosive {}: destroyed, its blast goes off", e.object);
+        match e.entity {
+            Some(g) => eprintln!("explosive {g:#x} (the scripts'): destroyed, its blast goes off"),
+            None => eprintln!("explosive {}: destroyed, its blast goes off", e.object),
+        }
         self.fuses.push((e.at, 0.0, e.blast));
-        self.explosive_states.push((e.object, StateFx::COLLAPSE));
+        // The island's own model's states; a scripts' prop shows its
+        // wreck as the scripts are told ([`crate::mission`]).
+        if e.entity.is_none() {
+            self.explosive_states.push((e.object, StateFx::COLLAPSE));
+        }
     }
 
     /// Her right hand's grip in the world as she is posed now (the hand's
@@ -8895,6 +9076,13 @@ impl Combat {
     /// (`SpawnOnDeath` has no delay), as the island's explosives do.
     pub fn set_off(&mut self, at: Vec3, blast: Option<Blast>) {
         self.fuses.push((at, 0.0, blast));
+    }
+
+    /// [`set_off`](Self::set_off) `after` seconds: what a blast's timer
+    /// sets off where it went off (its `TriggerOnTimer` and
+    /// `TimerResponse`, 0x8227ED30: the satellite bomb's final strike).
+    pub fn set_off_after(&mut self, at: Vec3, after: f32, blast: Blast) {
+        self.fuses.push((at, after, Some(blast)));
     }
 
     /// A round of her rifle's landing at `at` on `key`, as a shot of hers
@@ -9224,6 +9412,14 @@ impl Combat {
         let mut puffs = Vec::new();
         let mut streaks = Vec::new();
         let mut bullets = Vec::new();
+        // Her rounds that met an exposed rider first ([`exposed_rider_hit`]).
+        let mut rider_hits = Vec::new();
+        let exposed: Vec<RiderSpot> = self
+            .rider_spots
+            .iter()
+            .filter(|r| r.exposed && r.hp > 0.0)
+            .cloned()
+            .collect();
         // Rockets with a blast that struck something: their own `Damage`
         // goes to what they struck ([`Combat::rocket_strikes`]).
         let mut rocket_hits = Vec::new();
@@ -9424,7 +9620,15 @@ impl Combat {
                 *velocity = bent;
                 let dir = step.normalize_or_zero();
                 let len = step.length().min(round_reach(*at, dir)).max(0.0);
-                if let Some((d, who)) = cast_shot(f.physics, f.people, *at, dir, len, None, None) {
+                let cast = cast_shot(f.physics, f.people, *at, dir, len, None, None);
+                if let Some((rider, s)) =
+                    exposed_rider_hit(&exposed, *at, dir, cast.map_or(len, |(d, _)| d))
+                {
+                    let spot = &exposed[rider];
+                    rider_hits.push((spot.vehicle, spot.seat, *flown + s, *shot));
+                    return false;
+                }
+                if let Some((d, who)) = cast {
                     bullets.push((*at, dir, d, *flown + d, who, *shot));
                     return false;
                 }
@@ -9619,6 +9823,27 @@ impl Combat {
         }
         for hit in rocket_hits {
             self.rocket_strikes(f, hit);
+        }
+        for (vehicle, seat, flown, shot) in rider_hits {
+            let damage = shot.ammo.map_or(shot.damage, |a| a.damage_at(flown));
+            let hero = shot.ammo.map_or(1.0, |a| a.hero);
+            let round = shot
+                .ammo
+                .and_then(|a| a.key)
+                .unwrap_or_else(|| m2_assets::name_hash("Bullet"));
+            if let Some(k) = self
+                .rider_spots
+                .iter()
+                .position(|r| r.vehicle == vehicle && r.seat == seat && r.hp > 0.0)
+            {
+                self.firing = shot.firing;
+                self.hurt_rider(
+                    k,
+                    damage * hero,
+                    round,
+                    "strikes the exposed rider of vehicle",
+                );
+            }
         }
         for (from, dir, t, flown, who, shot) in bullets {
             self.bullet_hit(f, (from, dir, t), flown, who, shot);
@@ -11471,6 +11696,65 @@ mod tests {
         assert_eq!(lost(false), 0.0);
     }
 
+    /// One blast that wears two civilians down, killing neither, has both
+    /// lying (`KnockedDown.Idle`) in the same update: the scripts hear of
+    /// the two at once.
+    #[test]
+    fn one_blast_knocks_two_down_in_the_same_update() {
+        let mut physics = crate::npc::tests::ground();
+        let mut player = Player::new(40.0, 0.0, 0.0, None);
+        let mut people = People::default();
+        for (x, entity) in [(-0.8, 1), (0.8, 2)] {
+            let mut n = crate::npc::Npc::new(
+                0,
+                &crate::npc::tests::rig(),
+                Vec3::new(x, 0.0, 0.0),
+                0.0,
+                crate::npc::Brain::Post { facing: 0.0 },
+                Some(entity),
+            );
+            n.soldier = false;
+            n.unkillable = true;
+            people.npcs.push(n);
+        }
+        let mut vehicles: Vec<ParkedVehicle> = Vec::new();
+        let mut combat = Combat::default();
+        let mut field = Field {
+            physics: &mut physics,
+            player: &mut player,
+            people: &mut people,
+            vehicles: &mut vehicles,
+            arsenal: &Arsenal::default(),
+            explosives: &mut [],
+        };
+        // As `Explosion (Cluster Bomb)`'s reach and damage (from samples).
+        let b = Blast {
+            template: 1,
+            radius: 5.0,
+            damage: 300.0,
+            min_damage: 50.0,
+            max_force: 0.0,
+            key: None,
+            detail: 2,
+            arc: 0.0,
+        };
+        combat.explode_keyed(&mut field, Vec3::new(0.0, 0.1, 0.0), Some(b), None);
+        let mut lying = [None; 2];
+        for tick in 0..60 {
+            field
+                .people
+                .casualties_down(&mut m2_game::script_math::EngineRng::default());
+            for (n, at) in field.people.npcs.iter_mut().zip(&mut lying) {
+                assert!(n.alive);
+                n.update_down(1.0 / 60.0);
+                if at.is_none() && n.human_state() == "KnockedDown.Idle" {
+                    *at = Some(tick);
+                }
+            }
+        }
+        assert!(lying[0].is_some() && lying[0] == lying[1], "{lying:?}");
+    }
+
     /// A wall between a blast and her stops what its rays can't get
     /// past (0x82292778): with one ray (`Detail` 1) at her chest, all of
     /// it; with none (`Detail` 2), nothing.
@@ -11610,7 +11894,8 @@ mod tests {
     }
 
     // Put out of a car sunk under her (Xenia: 120 -> 19.6): 100 of her
-    // health, never below 1, heard as a hurt with no direction.
+    // health, heard as a hurt with no direction; with no clamp on, no
+    // floor (0x822889F8).
     #[test]
     fn sinking_puts_her_out_100_down() {
         let mut c = Combat {
@@ -11621,8 +11906,10 @@ mod tests {
         assert_eq!(c.hp, 20.0);
         assert_eq!(c.take_hurts(), vec![(SANK_OUT, None)]);
         c.hp = 30.0;
+        assert!(!c.sank_dead);
         c.sank_out();
-        assert_eq!(c.hp, 1.0);
+        assert_eq!(c.hp, 0.0);
+        assert!(c.sank_dead);
         // The scripts' clamp on (as they set it): Jennifer, 100 of 100,
         // stops at its floor, 3, as Xenia's run did.
         let mut c = Combat {
@@ -13204,6 +13491,93 @@ mod tests {
         assert!(away < 4.0, "{away} m from it");
     }
 
+    /// A car left on its roof catches fire after 5 s and burns out, its
+    /// driver in it to the end; a tank on its roof does not.
+    #[test]
+    fn a_car_on_its_roof_burns_out() {
+        use m2_engine::tuning::VehicleTuning;
+        let dt = 1.0 / 60.0;
+        for tracked in [false, true] {
+            let mut physics = ground();
+            let spec = m2_engine::VehicleSpec {
+                kind: if tracked { "tank" } else { "car" }.into(),
+                tracked,
+                mass: 1500.0,
+                tuning: VehicleTuning {
+                    health: Some(300.0),
+                    burns_below: Some(20.0),
+                    ..VehicleTuning::default()
+                },
+                ..crate::npc::tests::tank(VehicleTuning::default())
+            };
+            let id = physics.add_vehicle(&spec, Vec3::new(0.0, 0.1, 0.0), 0.0);
+            physics.place_vehicle(
+                id,
+                Vec3::new(0.0, 2.1, 0.0),
+                Quat::from_rotation_z(std::f32::consts::PI),
+            );
+            let mut vehicles = vec![ParkedVehicle {
+                spec,
+                model: crate::npc::tests::empty_model(),
+                id: Some(id),
+                wrecked: false,
+                guid: None,
+                spot: None,
+                crew: Vec::new(),
+                turret: 0.0,
+                hijack_nodes: Vec::new(),
+                door_turns: Vec::new(),
+                gun: 0.0,
+                aims: Vec::new(),
+                rolled: 0.0,
+                fake_wheels: None,
+                fired: 0,
+                mg_fired: 0,
+                damage: 0.0,
+                hit: 0.0,
+                parts: None,
+                loose: Vec::new(),
+                debris_thrown: false,
+            }];
+            let mut player = Player::new(0.0, 0.0, 0.0, None);
+            player.driving = Some(0);
+            let mut people = People::default();
+            let arsenal = Arsenal::default();
+            let mut combat = Combat::default();
+            let (mut alight, mut wrecked) = (None, None);
+            for n in 0..60 * 30 {
+                physics.step(dt);
+                let mut field = Field {
+                    physics: &mut physics,
+                    player: &mut player,
+                    people: &mut people,
+                    vehicles: &mut vehicles,
+                    arsenal: &arsenal,
+                    explosives: &mut [],
+                };
+                combat.step(&mut field, Trigger::default(), dt);
+                let t = n as f32 * dt;
+                if vehicles[0].damage > 0.0 {
+                    alight.get_or_insert(t);
+                }
+                if vehicles[0].wrecked {
+                    wrecked.get_or_insert(t);
+                } else {
+                    assert_eq!(player.driving, Some(0), "in it until it goes");
+                }
+            }
+            if tracked {
+                assert_eq!((alight, wrecked), (None, None));
+                continue;
+            }
+            let (alight, wrecked) = (alight.expect("alight"), wrecked.expect("burnt out"));
+            assert!((5.0..7.0).contains(&alight), "alight at {alight}");
+            // 19.5 of health, at the burn's 2 a second.
+            assert!((wrecked - alight - 9.75).abs() < 0.1, "{alight} {wrecked}");
+            assert_eq!(player.driving, None);
+        }
+    }
+
     #[test]
     fn a_tank_fires_no_more_shells_than_its_cannon_carries() {
         use m2_engine::tuning::{GunTuning, RoundScale, VehicleTuning};
@@ -14021,6 +14395,7 @@ mod tests {
         // each half second, leaving `fx_Explosion_HugeOil` (400 at its
         // heart, never under 95 within 8 m).
         let tank = |object, x| Explosive {
+            entity: None,
             object,
             at: Vec3::new(x, 1.2, 40.0),
             size: 0.5,
@@ -14096,12 +14471,79 @@ mod tests {
         assert_eq!(field.explosives[2].hp, 500.0);
     }
 
+    // PmcCon018: the 41 explosive barrels the scripts spawn stood
+    // through every strike, as only the island's placed objects were
+    // explosives. One the scripts made, as `_global_explosivebarrel_Long_
+    // Hibernation` (50 health, leaving a blast; 12 m here), is built from
+    // its template as the island's are, a blast beside it destroys it,
+    // and its own blast then reaches the next, out of the first's reach.
+    #[test]
+    fn an_explosive_the_scripts_spawned_is_blasted_and_goes_off() {
+        let mut db = m2_engine::Templates::default();
+        let (barrel, large) = (0x8000_ab67, 0x8000_0001);
+        db.durability.insert(
+            barrel,
+            m2_engine::durability::Durability {
+                health: 50.0,
+                invincible: false,
+                collapse: None,
+                burn: None,
+            },
+        );
+        db.leavings.spawns.insert(barrel, vec![large]);
+        db.explosions.insert(
+            large,
+            m2_engine::durability::Explosion {
+                radius: 12.0,
+                damage: 300.0,
+                least: 50.0,
+                force: 300.0,
+                kind: 0,
+            },
+        );
+        let spawned = |g: u32, x: f32| {
+            explosive(&db, barrel, Vec3::new(x, 0.0, 40.0), SPAWNED, Some(g)).unwrap()
+        };
+        let mut explosives = [spawned(0x4000_029d, 0.0), spawned(0x4000_029e, 10.0)];
+        assert_eq!(explosives[0].hp, 50.0);
+        assert!(explosive(&db, 0x1234, Vec3::ZERO, SPAWNED, Some(1)).is_none());
+        let mut physics = ground();
+        let mut player = Player::new(0.0, 0.0, 0.0, None);
+        let mut people = People::default();
+        let arsenal = Arsenal::default();
+        let mut vehicles = Vec::new();
+        let mut combat = Combat::default();
+        let mut field = Field {
+            physics: &mut physics,
+            player: &mut player,
+            people: &mut people,
+            vehicles: &mut vehicles,
+            arsenal: &arsenal,
+            explosives: &mut explosives,
+        };
+        // A practice bomb's blast half a metre off the first.
+        combat.explode_keyed(
+            &mut field,
+            Vec3::new(-0.5, 1.0, 40.0),
+            Some(test_blast()),
+            test_blast().key,
+        );
+        assert!(field.explosives[0].gone);
+        assert!(!field.explosives[1].gone);
+        // Its own blast goes off at the next step and takes the second.
+        combat.step(&mut field, Trigger::default(), 1.0 / 60.0);
+        assert!(field.explosives[1].gone);
+        // No island model's states for either.
+        assert!(combat.explosive_states.is_empty());
+    }
+
     // A round wears an explosive by its row's cell for a `Bullet`; taken
     // below its burning health it catches, and burns down by itself.
     #[test]
     fn an_explosive_worn_below_its_burning_health_burns_down() {
         let mut e = Explosive {
             object: 0,
+            entity: None,
             at: Vec3::ZERO,
             size: 1.0,
             hp: 105.0,
@@ -14623,7 +15065,9 @@ mod tests {
             vehicle: 0,
             seat,
             frame: Mat4::from_translation(Vec3::new(8.0 - t - 1.0, 0.0, 0.0)),
+            body: m2_engine::weapons::SeatedBody::READ,
             hp: 100.0,
+            exposed: false,
         });
         let mut field = Field {
             physics: &mut physics,
@@ -14646,6 +15090,103 @@ mod tests {
         combat.rider_spots[0].hp = 100.0;
         combat.round_into_riders(&mut field, (from, dir, t), 60.0, None);
         assert_eq!(combat.rider_spots[0].hp, 100.0);
+    }
+
+    // A `bIsRiderVulnerable` seat keeps its rider's body in the world (360
+    // 0x822A0958 removes the others' bodies): her round's way meets that
+    // rider's seated capsule like anyone's, nearest first, within its reach;
+    // a sheltered or dead rider isn't met.
+    #[test]
+    fn her_round_meets_an_exposed_rider_only() {
+        let spot = |seat: u32, x: f32, exposed: bool, hp: f32| RiderSpot {
+            vehicle: 0,
+            seat,
+            frame: Mat4::from_translation(Vec3::new(x, 0.0, 0.0)),
+            body: m2_engine::weapons::SeatedBody::READ,
+            hp,
+            exposed,
+        };
+        // The capsule runs about 1.07..1.55 m up the seat: aim at 1.3 m.
+        let from = Vec3::new(-10.0, 1.3, -0.2428);
+        let dir = Vec3::X;
+        let spots = [spot(1, 0.0, true, 100.0), spot(2, 3.0, true, 100.0)];
+        let (k, s) = exposed_rider_hit(&spots, from, dir, 50.0).expect("met");
+        assert_eq!(k, 0);
+        // Met where her way comes nearest the capsule's spine (as
+        // `ray_capsule` takes every capsule cast here).
+        assert!((s - 10.0159).abs() < 0.05, "{s}");
+        // Not within its reach (it struck something nearer).
+        assert!(exposed_rider_hit(&spots, from, dir, 5.0).is_none());
+        // Sheltered riders: their bodies left the world.
+        let sheltered = [spot(1, 0.0, false, 100.0)];
+        assert!(exposed_rider_hit(&sheltered, from, dir, 50.0).is_none());
+        // A dead rider is passed by; the one behind is met.
+        let spots = [spot(1, 0.0, true, 0.0), spot(2, 3.0, true, 100.0)];
+        assert_eq!(
+            exposed_rider_hit(&spots, from, dir, 50.0).map(|h| h.0),
+            Some(1)
+        );
+        // Above the capsule she misses.
+        let over = Vec3::new(-10.0, 2.5, -0.2428);
+        assert!(exposed_rider_hit(&spots, over, dir, 50.0).is_none());
+    }
+
+    // ChiCon001's ZTZ98 (`Armor`): a rifle `Bullet` never goes into it
+    // (0x8228BFA8), but its gunner's seat 0xb7b967d0 is rider-vulnerable,
+    // so her flying rounds strike him and kill him, which empties the seat.
+    #[test]
+    fn her_rounds_kill_a_tanks_exposed_gunner() {
+        let mut physics = crate::npc::tests::ground();
+        let dt = 1.0 / 60.0;
+        let mut player = Player::new(0.0, 0.0, 0.0, None);
+        let mut people = People::default();
+        let arsenal = Arsenal::default();
+        let mut vehicles = Vec::new();
+        let mut combat = Combat::default();
+        let seat = 0xb7b9_67d0;
+        combat.rider_spots.push(RiderSpot {
+            vehicle: 0,
+            seat,
+            frame: Mat4::from_translation(Vec3::new(0.0, 2.0, 30.0)),
+            body: m2_engine::weapons::SeatedBody::READ,
+            hp: 10.0,
+            exposed: true,
+        });
+        let target = Vec3::new(0.0159, 2.0 + 1.3, 30.0 - 0.2428);
+        let from = Vec3::new(0.0, 3.3, 0.0);
+        let mut steps = 0;
+        for _ in 0..2 {
+            combat.projectiles.push(Projectile::Bullet {
+                at: from,
+                velocity: (target - from).normalize() * 340.0,
+                flown: 0.0,
+                shot: Shot {
+                    ammo: None,
+                    damage: 6.0,
+                    firing: 1,
+                    round: Round::Bullet,
+                },
+            });
+            while combat
+                .projectiles
+                .iter()
+                .any(|p| matches!(p, Projectile::Bullet { .. }))
+            {
+                let mut field = Field {
+                    physics: &mut physics,
+                    player: &mut player,
+                    people: &mut people,
+                    vehicles: &mut vehicles,
+                    arsenal: &arsenal,
+                    explosives: &mut [],
+                };
+                combat.fly(&mut field, dt);
+                steps += 1;
+                assert!(steps < 120, "it never struck");
+            }
+        }
+        assert_eq!(combat.rider_kills, vec![(0, seat)]);
+        assert!(combat.rider_spots[0].hp <= 0.0);
     }
 
     // Her round flies (the 360 has no hitscan): the carbine's at 340 m/s

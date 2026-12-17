@@ -39,6 +39,7 @@ m2-nightly run --exe <m2-alpha.exe> --install <install dir> --out <root> [--only
 m2-nightly analyse <run.err> [--exit-code N] [--killed hang]
 m2-nightly report <night.json>
 m2-nightly issues --night <night.json> --repo <owner/name> [--known-bugs 698] [--dry-run]
+m2-nightly summary --night <night.json> [--night ..] --repo <owner/name> [--dry-run]
 ```
 
 **Contracts** are read at run time from the install's `data\vz.wad` index:
@@ -69,6 +70,12 @@ tooling heuristic, changeable by option):
 | `delivery-missed` | a helicopter delivery `lets go late`, or lets go out of the 360's release rule its `lets go` line prints (careful: load within 2 m across; careless: helicopter within 30 m, reckoned landing within 15 m) |
 | `timeout` | past the 2700 s wall limit: the process is stopped |
 | `not-completed` | ended without the contract completed, nothing above explaining it |
+
+**Not tested by the bot.** The timed races (AllCon008, ChiCon008, GurCon003,
+MecCon001, OilCon005, PirCon001, PmcCon015, PmcCon016) and the wagers
+(PmcCon031, PmcCon032, PmcCon033) are left out of the night's list: they are
+played by hand. The reports name them as not tested, not as failed.
+`m2-nightly run --only <id>` still plays one.
 
 One cause stands for the others it explains: a `panic`, `hang`,
 `contract-cancelled`, `retry-failed` or `stuck` run files no
@@ -158,6 +165,18 @@ for output under `Z:\mercs2\scratch\nightly\` (about 1-2 MB of log per
 contract, so roughly 100 MB a full night; pictures of failures on top). No
 environment variables are needed. Nothing is deleted on the NAS: old nights
 are left for whoever prunes them.
+
+## Results summary (the progress site)
+
+`m2-nightly summary` adds the night to one public issue titled "Nightly
+autoplay results" (label `nightly-summary`): a readable table of every
+night and, in a hidden block, the data the progress site reads. Several
+`--night` files with the same stamp (`20261215-0602Z-gpu0`, `-gpu1s`, ..)
+are one night; a contract is counted once. The issue keeps the last 30
+nights in full, older ones as counts, and the date each contract was first
+completed. The night script runs it after `issues`; editing the issue
+starts the Pages workflow, so the site's overview shows the night within
+minutes. Text only: dates, commit ids, contract ids, failure kinds, counts.
 
 ## PR rules for the runner and the breaks it finds
 

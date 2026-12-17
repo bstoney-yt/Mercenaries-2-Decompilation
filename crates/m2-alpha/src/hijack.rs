@@ -115,13 +115,7 @@ pub fn key_hint(prompt: &Minigame, keys: &crate::input::Bindings) -> Option<Stri
 }
 
 /// What the face buttons' keys do on foot, taken while a hijack runs.
-const SHARED: [Action; 5] = [
-    Action::Use,
-    Action::MoveUp,
-    Action::Reload,
-    Action::Reset,
-    Action::Melee,
-];
+const SHARED: [Action; 4] = [Action::Use, Action::MoveUp, Action::Reload, Action::Melee];
 
 /// The pad, as the scripts number its buttons
 /// ([`m2_game::hijack::BUTTONS`]).
@@ -375,6 +369,8 @@ pub struct Rider {
     /// Model to world: the clip's origin on the seat, with the vehicle's
     /// whole turn.
     pub frame: Mat4,
+    /// Their body in that frame ([`seated_body`]).
+    pub body: m2_engine::weapons::SeatedBody,
     /// On a seat idle seat whose clips all bound (their rig's clips then
     /// the seated one, the three aim clips and the two step clips): the
     /// 360's seat idle ([`rider_place`]).
@@ -420,6 +416,20 @@ fn rider_place(
             Mat4::from_translation(seat_at + seat_offset(rig, 0))
         }
     }
+}
+
+/// The body of a rider in the pose `rig` has now
+/// ([`m2_engine::weapons::SeatedBody`]); the read one for a skeleton
+/// without the nodes it goes by.
+fn seated_body(rig: &crate::scene::Rig) -> m2_engine::weapons::SeatedBody {
+    use m2_engine::death::{PELVIS_NODE, UPPER_NODE};
+    let find = |h: u32| rig.skeleton.name_hashes.iter().position(|&n| n == h);
+    let (Some(upper), Some(pelvis)) = (find(UPPER_NODE), find(PELVIS_NODE)) else {
+        return m2_engine::weapons::SeatedBody::READ;
+    };
+    let nodes = rig.posed().0;
+    let at = |i: usize| nodes[i].w_axis.truncate();
+    m2_engine::weapons::SeatedBody::of(at(upper), at(pelvis))
 }
 
 /// How the riders of the vehicles near her came out, for the log: seats
@@ -793,6 +803,7 @@ impl Hijacks {
                 Err(TryRecvError::Disconnected) => self.state = State::Failed,
             }
         }
+        game.hijack_near = None;
         if !matches!(self.state, State::Ready(_)) {
             drain(input);
             return;
@@ -810,6 +821,7 @@ impl Hijacks {
         } else {
             drain(input);
             self.near = self.find(game);
+            game.hijack_near = self.near.as_ref().map(|c| c.vehicle);
             // In reach, the crewman's model is asked for: it takes some
             // seconds to come in, and he is drawn once it has.
             if let Some(c) = &self.near {
@@ -1419,6 +1431,7 @@ impl Hijacks {
                         rig,
                         outfit,
                         frame: Mat4::IDENTITY,
+                        body: m2_engine::weapons::SeatedBody::READ,
                         seat_idle: Some(Default::default()),
                     });
                     riders.len() - 1
@@ -1450,6 +1463,7 @@ impl Hijacks {
                     aim,
                     dt,
                 );
+            r.body = seated_body(&r.rig);
             tally.drawn += 1;
         }
         // A vehicle gone (or its index reused) takes its riders' looks.
@@ -1482,11 +1496,22 @@ impl Hijacks {
                         })
                         .unwrap_or(m2_engine::AiProfile::default().health)
                 });
+            // Their seat keeps their body in the world
+            // (`bIsRiderVulnerable`): her rounds meet them there.
+            let exposed = game
+                .scene
+                .vehicles
+                .get(r.vehicle)
+                .and_then(|v| v.spec.seating.as_ref())
+                .and_then(|seats| Some(seats.seats[seats.seat(r.seat)?].flags.rider_vulnerable))
+                .unwrap_or(false);
             spots.push(crate::combat::RiderSpot {
                 vehicle: r.vehicle,
                 seat: r.seat,
                 frame: r.frame,
+                body: r.body,
                 hp,
+                exposed,
             });
         }
         game.combat.rider_spots = spots;
@@ -1618,6 +1643,7 @@ impl Hijacks {
                         rig,
                         outfit,
                         frame: Mat4::IDENTITY,
+                        body: m2_engine::weapons::SeatedBody::READ,
                         seat_idle: Some(Default::default()),
                     });
                     riders.len() - 1
@@ -2946,6 +2972,7 @@ fn draw_hijackee(a: &mut Active, game: &mut Game, dt: f32) {
         rig: h.rig.clone(),
         outfit: h.outfit.clone(),
         frame: at * Mat4::from_translation(off),
+        body: m2_engine::weapons::SeatedBody::READ,
         prop: None,
         guid: None,
         seat_idle: None,
@@ -3249,6 +3276,9 @@ fn find_seat(
     let v = scene.vehicles.get(i)?;
     let (model, marker) = (v.spec.model, v.spec.seat);
     let label = v.spec.label.to_ascii_lowercase();
+    // From the 360 code: an enclosed seat (`IsRiderInvisible`, an APC's)
+    // hides its rider ([`m2_engine::seats::VehicleSeats::hides_rider`]).
+    let invisible = (v.spec.seating.as_deref()).is_some_and(|s| s.hides_rider(wanted));
     let db = &scene.world.as_ref()?.index.template_db;
     // Its own template when its label names one (`M151 Softtop (GR)`),
     // else one with seats before one without (`M151 (Base)` has none).
@@ -3387,10 +3417,10 @@ fn find_seat(
             || "none".to_owned(),
             |(of, p)| format!("{p:08x?} (of {of})")
         ),
-        if hatch {
-            "a DriverHatch: inside, she is not drawn while seated"
-        } else {
-            "no DriverHatch: she is drawn there"
+        match (invisible, hatch) {
+            (true, _) => "IsRiderInvisible: the rider is not drawn while seated",
+            (false, true) => "a DriverHatch: inside, she is not drawn while seated",
+            (false, false) => "no DriverHatch: she is drawn there",
         }
     );
     let aims = seat_aims(clips, link.map(|l| l.0), set);
@@ -3400,7 +3430,7 @@ fn find_seat(
     Some(Seat {
         clip,
         at,
-        shown: !hatch,
+        shown: !(hatch || invisible),
         set,
         steer,
         sweep,

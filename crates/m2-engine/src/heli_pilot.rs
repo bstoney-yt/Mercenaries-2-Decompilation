@@ -76,6 +76,11 @@ pub struct HeliPilot {
     pub airborne: bool,
     /// What it carries slung under it, if anything ([`Slung`]).
     pub load: Option<Slung>,
+    /// Its winch's cable hanging out with nothing on it: where its hook is
+    /// (+0xB0) and the winch's `Length`, m (+0xC0). Set for a pickup
+    /// ([`pick_up`](Self::pick_up)); its height is then the hook's
+    /// (+0x10, 0x822BCDC8 with flag 0x20).
+    pub cable: Option<(Vec3, f32)>,
     /// Its attack (the task `HeliAttack`, [`HeliPilot::attack`]): which
     /// part of it (+0x0: circling, a run over the target, turning back),
     /// where on its circle it is (+0x64, radians), how long to its next
@@ -94,6 +99,21 @@ pub struct HeliPilot {
     pub nudge_in: f32,
     thought: bool,
 }
+
+/// How a pickup stands ([`HeliPilot::pick_up`]): the task's results 2, 3
+/// and 4.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PickUp {
+    Flying,
+    Done,
+    Failed,
+}
+
+/// Holding what it came for, a pickup's helicopter rises to this many of
+/// its winch's lengths over the ground (0x820BB6AC), and is done past
+/// this many (0x820F8EB0).
+const PICKUP_RISE: f32 = 1.5;
+const PICKUP_DONE: f32 = 1.3;
 
 /// The parts of an idle AI helicopter's cycle (`TaskHeliIdle_Update`
 /// 0x822AEDB8, record +0x0).
@@ -116,17 +136,21 @@ pub const IDLE_ON_CIRCLE: f32 = 6.0;
 pub const IDLE_NUDGE: f32 = 0.5;
 
 /// A load slung under a helicopter, as its pilot's state keeps it
-/// (+0xB0 its place, +0xBC the load, flag 0x04 of +0xD0).
+/// (+0xB0 its winch's place, +0xBC the load, flag 0x04 of +0xD0).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Slung {
-    /// Where the load is.
+    /// Where the load is. The 360 brings its winch over the point, not the
+    /// load: +0xB0 is the winch's +0x1DC, its bone carried with the
+    /// helicopter (0x82198638). Not ported, see GAPS.
     pub at: Vec3,
-    /// How far its underside hangs under the helicopter's origin, m (the
-    /// 360: its hook's offset plus 0.75 of the load's largest side,
-    /// 0x822BCDC8).
+    /// How far its underside hangs under the helicopter's origin as the
+    /// pilot reckons it, m ([`slung_below`]).
     pub below: f32,
-    /// It hangs under the helicopter: within 2 m of it across, and the
-    /// hook within 4 m of where it should be (0x822BCDC8's flag 0x04).
+    /// It hangs steady under the winch: within 2 m of it across, and under
+    /// 4 m/s against the helicopter (0x822BCDC8's flag 0x04: its place
+    /// +0x3C off +0xB0, squared, under 0x820B7B6C's 4; its velocity +0x4C
+    /// less the pilot's +0x37C, squared, under 0x820BB2F0's 16). The alpha
+    /// always says it does, see GAPS.
     pub under: bool,
     /// How fast it goes, m/s (its object's velocity, 0x822AFA18 through
     /// the object's +0x4C).
@@ -134,6 +158,23 @@ pub struct Slung {
     /// Its mass, kg (its physics' mass, the object's vtable +0x60 in
     /// 0x822BCDC8), for [`carry_scale`].
     pub mass: f32,
+}
+
+/// Of a slung load's largest side, the share the pilot reckons it hangs
+/// under its cable's end (0x822BCDC8 with 0x820CAF1C: 0.75).
+pub const LOAD_SPAN: f32 = 0.75;
+
+/// How far under the helicopter's origin its pilot reckons a slung load's
+/// underside hangs, m: its winch's whole `Length` (the winch's +0x15C,
+/// 0x821952E8 sets it from the template; not the cable paid out) plus
+/// [`LOAD_SPAN`] of the largest side of the load's bounds (`size`, the
+/// load's parts' bounds, 0x82182FF8). From the 360 code: 0x822BCDC8 sets
+/// the mind's +0x10, the height its delivery brings over the drop point
+/// (0x822D39F0) and its clearance is taken from, to the helicopter's
+/// height less this. A reckoning, not where the load is: a load hooked at
+/// its top comes over the point that much higher.
+pub fn slung_below(winch_length: f32, size: Vec3) -> f32 {
+    winch_length + LOAD_SPAN * size.max_element()
 }
 
 /// What a pilot's every stick but its turn is scaled by while it carries
@@ -362,6 +403,7 @@ impl HeliPilot {
             carry: 1.0,
             airborne: false,
             load: None,
+            cable: None,
             attack_part: 0,
             orbit: 0.0,
             cross_in: 0.0,
@@ -476,7 +518,13 @@ impl HeliPilot {
         self.turn = turn;
         self.heading = heading;
         // With a load its height is the load's underside's (+0x10).
-        self.height = at.y - self.load.map_or(0.0, |l| l.below);
+        // With its cable out and empty, the winch's length under it.
+        self.height = at.y
+            - match (self.load, self.cable) {
+                (Some(l), _) => l.below,
+                (None, Some((_, length))) => length,
+                (None, None) => 0.0,
+            };
         self.carry = self.load.map_or(1.0, |l| carry_scale(l.mass));
         self.along = Vec3::new(
             velocity.dot(turn * Vec3::X),
@@ -551,8 +599,8 @@ impl HeliPilot {
     /// As [`fly_to`](Self::fly_to), with the level offset measured from
     /// `from` instead of its own middle: 0x822D39F0's last flag, set by
     /// the delivery so its load, not the helicopter, comes over the point
-    /// (the offset taken from the slung load's x and z, +0xB0 and +0xB8 of
-    /// the mind's record; its height is still its own).
+    /// (the 360 takes the offset from its winch's x and z, +0xB0 and +0xB8
+    /// of the mind's record; its height is still its own).
     pub fn fly_to_from(
         &mut self,
         target: Vec3,
@@ -653,6 +701,50 @@ impl HeliPilot {
         (self.fly_to_from(target, 1.0, false, load.at), false)
     }
 
+    /// Picks up what lies with its middle at `aim` (the task
+    /// `HeliPickup`, 0x822AFF88, for the scripts' `Pickup` goal), its
+    /// winch `length` m long. Over `half_wide` (+0x2C0) away across, by
+    /// its hook once its cable is out, it flies round things to it,
+    /// facing its way; within, it brings its hook down onto the middle,
+    /// holding its heading, for the winch's magnet to take it (0x82197710;
+    /// it never steers the hook itself). `holding`: whether what hangs on
+    /// the winch is the target, `None` with nothing on. Holding it, it
+    /// rises to 1.5 winch lengths over the ground and is done once what
+    /// hangs is over 1.3 of them up; holding anything else, it has failed.
+    #[allow(clippy::too_many_arguments)]
+    pub fn pick_up(
+        &mut self,
+        aim: Vec3,
+        length: f32,
+        holding: Option<bool>,
+        half_wide: f32,
+        size: (f32, f32),
+        world: &mut dyn PilotWorld,
+        dt: f32,
+    ) -> (PilotStick, PickUp) {
+        match holding {
+            Some(true) => {
+                let stick = self.hover(length * PICKUP_RISE, true);
+                let done = self.clearance > length * PICKUP_DONE;
+                return (stick, if done { PickUp::Done } else { PickUp::Flying });
+            }
+            Some(false) => return (self.stick, PickUp::Failed),
+            None => {}
+        }
+        let from = self.cable.map_or(self.at, |(hook, _)| hook);
+        let across = (aim - from).with_y(0.0).length();
+        if across > half_wide {
+            self.face = self.heading;
+            let stick = self.fly_round_to(aim, 1.0, true, false, size, world, dt);
+            return (stick, PickUp::Flying);
+        }
+        self.fly_to_from(aim, 1.0, false, from);
+        if across < half_wide {
+            self.hold_heading(self.heading);
+        }
+        (self.stick, PickUp::Flying)
+    }
+
     /// A careless delivery (0x822AFA18 with the goal's +0x3C set): it
     /// flies at a point [`CARELESS_SHARE`] of the way left across ahead
     /// of it, at most [`CARELESS_AHEAD`] m, at the point's height, or
@@ -724,7 +816,7 @@ impl HeliPilot {
                 box_,
                 self.tuning.min_altitude,
                 self.tuning.landing_slope,
-                self.tuning.outer_height.max(1.5),
+                self.tuning.landing_outer(|_| None),
             ));
         }
         let Some(s) = search.as_mut() else {
@@ -1091,6 +1183,14 @@ impl HeliPilot {
 
 #[cfg(test)]
 mod tests {
+    // 0x822BCDC8: a 5 m winch and a car 4.4 m long, 1.6 m high: its
+    // underside reckoned 5 + 0.75 x 4.4 = 8.3 m under the helicopter.
+    #[test]
+    fn a_slung_load_is_reckoned_by_its_winch_and_largest_side() {
+        let below = slung_below(5.0, Vec3::new(1.9, 1.6, 4.4));
+        assert!((below - 8.3).abs() < 1e-5, "{below}");
+    }
+
     use super::*;
 
     // Idle (0x822AF0E0): nothing but a lift of -1, or 5.0 when the rotor

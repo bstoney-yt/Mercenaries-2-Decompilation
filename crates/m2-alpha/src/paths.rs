@@ -31,15 +31,19 @@
 //! at each point. From the 360 code: the move fails (4) once the
 //! follower has not got on for longer than the goal's `Timeout` (over 0)
 //! (0x822B4538), and the goal's script callback then gets 0; driven to its
-//! end, it gets 1 (0x822D94D8 → 0x822CF1A0). Not ported: the search for
-//! a way between the points (0x822BF7A8).
+//! end, it gets 1 (0x822D94D8 → 0x822CF1A0).
+//!
+//! Sent to a place rather than along a path (`MoveTo`), a car or a tank
+//! looks for a way there once and follows that ([`path_search`],
+//! 0x822BF7A8); with none to be found it heads straight for the place
+//! (ours). Not ported: the search between a path's points, and a boat's.
 
 use std::collections::HashMap;
 
 use m2_engine::car_driver::{CarDriver, CarInputs, CarState};
 use m2_engine::path_follower::{self, Follower};
 use m2_engine::path_move::Mover;
-use m2_engine::path_search::Way;
+use m2_engine::path_search::{self, Way};
 use m2_engine::{Physics, VehicleControls, boat_attack, tank_attack};
 use m2_game::path_order::PathMode;
 use m2_math::glam::{Vec2, Vec3};
@@ -73,6 +77,13 @@ struct PathMove {
     by: u32,
     timeout: f32,
     follower: Follower,
+    /// The way it looked for to the one place it goes to, if there is one;
+    /// `None` until it has looked.
+    sought: Option<Option<Way>>,
+    /// Its goals were cleared: nobody hears of its end.
+    quiet: bool,
+    /// It only brakes to a stop ([`PathMoves::brake`]).
+    brakes: bool,
 }
 
 impl PathMove {
@@ -135,6 +146,8 @@ impl PathMoves {
         if route.is_empty() {
             return;
         }
+        // An end of their last one nobody heard of is not this one's.
+        self.ended.retain(|e| e.0 != by);
         self.moves.insert(
             vehicle,
             PathMove {
@@ -149,8 +162,30 @@ impl PathMoves {
                 by,
                 timeout,
                 follower: Follower::default(),
+                sought: None,
+                quiet: false,
+                brakes: false,
             },
         );
+    }
+
+    /// `by`, at the wheel of `vehicle`, is to stop (an `Ai.Goal` `Stop`):
+    /// it leaves its path and brakes until it goes below
+    /// [`STOPPED_BELOW`](crate::npc::STOPPED_BELOW), and the goal is done
+    /// (`CarStop`, `TankStop`, `BoatStop` in the 360 code).
+    pub fn brake(&mut self, vehicle: u32, by: u32) {
+        let here = vec![Vec3::ZERO];
+        let lap = Vec::new();
+        self.start(vehicle, by, here, lap, PathMode::Oneway, None, 0.0);
+        if let Some(m) = self.moves.get_mut(&vehicle) {
+            m.brakes = true;
+        }
+    }
+
+    /// `vehicle` is off its path at once, nobody told: its driver has
+    /// something else to do, or is out of it.
+    pub fn quit(&mut self, vehicle: u32) {
+        self.moves.remove(&vehicle);
     }
 
     /// The scripts cleared the goals of `vehicle`'s driver (`Ai.RemoveGoal`
@@ -166,6 +201,8 @@ impl PathMoves {
         m.route.clear();
         m.lap.clear();
         m.next = 0;
+        m.quiet = true;
+        m.brakes = false;
         true
     }
 
@@ -182,6 +219,7 @@ impl PathMoves {
         physics: &mut Physics,
         vehicles: &[ParkedVehicle],
         driven: Option<usize>,
+        hints: crate::pursuers::Hints<'_>,
         dt: f32,
     ) {
         let afloat = crate::pursuers::afloat(physics, vehicles);
@@ -197,12 +235,28 @@ impl PathMoves {
                     "paths: {g:#x} leaves its path ({})",
                     if v.wrecked { "wrecked" } else { "she took it" }
                 );
+                if !m.quiet {
+                    ended.push((m.by, false));
+                }
                 return false;
             }
             let Some(at) = physics.vehicle_transform(id) else {
                 return true;
             };
             let here = at.w_axis.truncate();
+            if m.brakes {
+                let parked = VehicleControls {
+                    parked: true,
+                    ..VehicleControls::default()
+                };
+                crate::traffic::drive_ai(physics, id, parked);
+                let stopped = physics.vehicle_velocity(id).length() < crate::npc::STOPPED_BELOW;
+                if stopped {
+                    eprintln!("paths: {g:#x} has stopped, at {here:.1}");
+                    ended.push((m.by, true));
+                }
+                return !stopped;
+            }
             while m.next < m.route.len() && flat(m.route[m.next] - here).length() < ARRIVE {
                 m.next += 1;
                 eprintln!(
@@ -228,7 +282,9 @@ impl PathMoves {
                     },
                 );
                 eprintln!("paths: {g:#x} drove its path to the end, at {here:.1}");
-                ended.push((m.by, true));
+                if !m.quiet {
+                    ended.push((m.by, true));
+                }
                 return false;
             }
             let mover = if v.spec.tracked {
@@ -261,9 +317,19 @@ impl PathMoves {
                 let window =
                     path_follower::window((hi - lo).max_element(), car.velocity.length(), dt);
                 let reach = crate::pursuers::follow_reach(&v.spec, &car);
-                let way = Way {
+                if m.lap.len() == 1 && m.sought.is_none() {
+                    let size = path_search::Size {
+                        width: hi.x - lo.x,
+                        height: hi.y,
+                    };
+                    let goal = m.route[m.next];
+                    let way = crate::pursuers::way_for(physics, id, hints, size, here, goal);
+                    m.sought = Some(way);
+                }
+                let round = m.sought.as_ref().and_then(Option::as_ref);
+                let way = round.cloned().unwrap_or_else(|| Way {
                     points: m.route.clone(),
-                };
+                });
                 if let Some(p) = m.follower.update(&way, here, reach, window, dt) {
                     to = p;
                 }
@@ -394,6 +460,23 @@ mod tests {
             0.0,
         );
         assert!(p.moves.contains_key(&7));
+    }
+
+    /// A `Stop` takes the place of the path, a path that of the `Stop`;
+    /// cleared, nobody is told; out of the vehicle, nothing is left.
+    #[test]
+    fn a_driver_told_to_stop_brakes_until_told_otherwise() {
+        let lap = vec![Vec3::ZERO, Vec3::X * 50.0];
+        let mut p = PathMoves::default();
+        p.start(7, 1, lap.clone(), lap.clone(), PathMode::Loop, None, 0.0);
+        p.brake(7, 1);
+        assert!(p.moves[&7].brakes && !p.moves[&7].quiet);
+        p.start(7, 1, lap.clone(), lap, PathMode::Loop, None, 0.0);
+        assert!(!p.moves[&7].brakes);
+        assert!(p.stop(7));
+        assert!(p.moves[&7].quiet);
+        p.quit(7);
+        assert!(p.moves.is_empty() && p.take_ended().is_empty());
     }
 
     #[test]

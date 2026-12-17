@@ -173,6 +173,10 @@ pub fn report(n: &Night, limit: usize) -> String {
             .unwrap_or("");
         lines.push(format!("not run ({why}): {}\n", skipped.join(" ")));
     }
+    lines.push(format!(
+        "not tested by the bot (played by hand): {}\n",
+        crate::contracts::NOT_BOT_TESTED.join(" ")
+    ));
     let tail = "\nfull results: night.json; per contract: <id>/summary.txt\n";
     let mut dropped = 0;
     for l in &lines {

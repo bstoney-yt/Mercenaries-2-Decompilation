@@ -382,6 +382,12 @@ impl LimpFallWatch {
 }
 
 impl FallWatch {
+    /// How far under where they left the ground they are at `y`, metres:
+    /// 0 on the ground.
+    pub fn fallen(&self, y: f32) -> f32 {
+        if self.airborne { self.left_at - y } else { 0.0 }
+    }
+
     /// One step: `airborne` now, at height `y`. Returns the distance
     /// fallen on the step the person comes down.
     pub fn step(&mut self, airborne: bool, y: f32) -> Option<f32> {
@@ -907,6 +913,8 @@ impl RunStop {
 ///   every state, and the turn takes [`AIR_TURN`] only in Havok's
 ///   in-air state (2), the template's `MaxRotationSpeed` otherwise. See
 ///   [`swim_turn_max`].
+/// - A person the game runs doesn't swim: each step in a swimming state
+///   posts their kill (0x8217C4A8). See [`drowns`].
 pub mod swim {
     use m2_math::glam::{Vec2, Vec3};
 
@@ -915,6 +923,22 @@ pub mod swim {
     /// `water`.
     pub fn enters_water(feet: f32, height: f32, water: f32) -> bool {
         feet + 0.5 * height <= water
+    }
+
+    /// Whether a person dies of being in the water: `swimming`, and run by
+    /// the game (`ai_run`: their template has an `Ai` record).
+    ///
+    /// From the 360 code: 0x8217C4A8, which turns the proxy's state into
+    /// the person's (+0x170: 4 swimming, 5 underwater), posts the event
+    /// `Object.Kill` (0x8232FEC8) posts, to the death queue 0x831AD128,
+    /// each step a person with +0x418 set is in either. +0x418 is set
+    /// where the template has an `Ai` record (table 0x83653598, at
+    /// 0x821779C4): 253 of the 297 with `_HumanPhysics`; not the heroes.
+    /// Seen in the 360 game (Xenia, 2026-12-15, OilCon020's dock): three
+    /// of three men put in deep water went from full health to 0 as their
+    /// state turned 4, while Mattias swam 2.5 m off.
+    pub fn drowns(swimming: bool, ai_run: bool) -> bool {
+        swimming && ai_run
     }
 
     /// Whether a swimming person at `at` (the swim shape's bottom) with a
@@ -1399,6 +1423,11 @@ mod aim_tests {
 /// before she shuffles round, radians (60 degrees, the constants at
 /// 0x82070290 and 0x8205F1CC in the standing locomotion, 0x82809D60).
 pub const SHUFFLE_AT: f32 = std::f32::consts::FRAC_PI_3;
+/// Standing not aimed, how far the feet may get from the body's heading
+/// before a person who is not a player turns round on them, radians (5
+/// degrees: the float 5.0 at 0x82000A7C, scaled to radians into the
+/// static at 0x82E7508C by 0x82809D60 itself).
+pub const TURN_AT: f32 = 5.0 * std::f32::consts::PI / 180.0;
 /// How far a shuffle to the left and to the right turns her feet over
 /// its clip, radians (110 and 90 degrees: 0x82070298 and 0x820F8D08,
 /// scaled to radians by the static initialisers at 0x82A2A380 and
@@ -1431,6 +1460,10 @@ pub const SHUFFLE_BEHIND_RIGHT: f32 = 0.8 * std::f32::consts::FRAC_PI_2;
 pub struct Shuffle {
     pub left: bool,
     pub time: f32,
+    /// Whether it plays its clip out (aimed, the 360's +0x15EE set) or
+    /// ends as soon as the feet have come round past the body (not aimed:
+    /// [`begin_unaimed`](Self::begin_unaimed)).
+    pub hold: bool,
 }
 
 impl Shuffle {
@@ -1450,7 +1483,29 @@ impl Shuffle {
     pub fn begin(feet: f32, toward: f32) -> Option<Self> {
         let left = feet < -SHUFFLE_AT || toward > SHUFFLE_AT;
         let right = feet > SHUFFLE_AT || toward < -SHUFFLE_AT;
-        (left || right).then_some(Self { left, time: 0.0 })
+        (left || right).then_some(Self {
+            left,
+            time: 0.0,
+            hold: true,
+        })
+    }
+
+    /// The 360's test standing not aimed (0x82809D60, state 0, the node's
+    /// aim flag +0x15EC clear) for a person who is not a player (+0x15F1,
+    /// set from the table 0x83657FA8, clear): once the feet are more than
+    /// [`TURN_AT`] off the body's heading (`feet`, positive to the left)
+    /// a turn round starts, to the left when the feet are to the body's
+    /// right, on the same clips as the aimed shuffles (the node's
+    /// entries 27 and 28, init 0x82804AE8); it ends when its clip does or
+    /// once the feet have come round past the body (+0x15EE clear).
+    /// A player's feet instead follow the body at `MaxRotationSpeed`
+    /// with no clip (not ported here).
+    pub fn begin_unaimed(feet: f32) -> Option<Self> {
+        (feet.abs() > TURN_AT).then_some(Self {
+            left: feet < 0.0,
+            time: 0.0,
+            hold: false,
+        })
     }
 
     /// Steps on `dt` seconds of a clip `length` seconds long, the
@@ -1505,6 +1560,18 @@ impl Shuffle {
         };
         let play = rate / base;
         self.time += dt * play;
+        // Not held: the step that brings the feet round past the body is
+        // the last (states 1 and 2 go back to 0 on it).
+        let after = feet + rate * dt;
+        if !self.hold
+            && (if self.left {
+                after >= 0.0
+            } else {
+                after <= 0.0
+            })
+        {
+            self.time = length;
+        }
         Some((rate * dt, play))
     }
 }
@@ -1533,6 +1600,27 @@ mod shuffle_tests {
     }
 
     #[test]
+    fn not_aimed_the_feet_turn_round_past_five_degrees_and_stop_on_the_body() {
+        let r = f32::to_radians;
+        assert_eq!(Shuffle::begin_unaimed(r(4.0)), None);
+        assert_eq!(Shuffle::begin_unaimed(r(-4.0)), None);
+        // Feet 30 degrees to the body's right: round to the left, and the
+        // turn stops on the step that brings them past the body, short
+        // of the clip's 110 degrees.
+        let mut s = Shuffle::begin_unaimed(r(-30.0)).unwrap();
+        assert!(s.left && !s.hold);
+        assert!(!Shuffle::begin_unaimed(r(30.0)).unwrap().left);
+        let (dt, mut feet, mut steps) = (1.0 / 60.0, r(-30.0), 0);
+        while let Some((by, _)) = s.turn(1.0, 0.0, 0.0, feet, dt) {
+            feet += by;
+            steps += 1;
+        }
+        // 110 degrees a second: 30 degrees in about 0.27 s.
+        assert!((16..=18).contains(&steps), "{steps}");
+        assert!(feet >= 0.0 && feet < r(2.0), "{}", feet.to_degrees());
+    }
+
+    #[test]
     fn the_wanted_heading_past_sixty_degrees_starts_one_too() {
         let r = f32::to_radians;
         // Feet with the body, the wanted heading 70 degrees to its left.
@@ -1552,6 +1640,7 @@ mod shuffle_tests {
         let mut s = Shuffle {
             left: true,
             time: 0.0,
+            hold: true,
         };
         // Body and wanted heading both turning fast: 1.1 of the body's.
         let (by, play) = s.turn(1.0, fast, fast, 0.0, dt).unwrap();
@@ -1569,6 +1658,7 @@ mod shuffle_tests {
         let mut s = Shuffle {
             left: false,
             time: 0.0,
+            hold: true,
         };
         let (by, play) = s.turn(1.0, fast, fast, 0.0, dt).unwrap();
         assert!((by / dt + SHUFFLE_RIGHT).abs() < 1e-4);

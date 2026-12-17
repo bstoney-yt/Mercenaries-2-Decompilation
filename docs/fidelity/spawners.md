@@ -279,11 +279,11 @@ From samples (`population.rs`): mode 1 is on 1,368 of 1,411 records; 0,
   spawner's own place is gone. Inferred: the goal is a point within
   0.5 m of the squad's place; members are those alive it handed over.
 - The pool (2026-12-09): a list spawner is live only within the
-  people's reach (450 m, started; stopped past 500 m, then started afresh
-  from its record, its used-up state forgotten, as `Spawner_StopOwner`
+  its owner's hibernation reach (since 2026-12-15: started within 1.2 x
+  the owner's `Distance`, stopped 7 m past it, then started afresh from
+  its record, its used-up state forgotten, as `Spawner_StopOwner`
   and a new start do), at most 256 at once and 100 free-standing, 200
   rise-in, 200 seat and 64 path-group (0x82241D60 and the four starts).
-  Inferred: the people's reach stands for the owner's streaming.
 - Pick modes 5 to 8 by the owner's health x 100 (0x822499B0, 0x822493F0,
   0x82249508; `spawner_look::by_health`), with the owner's fraction for
   hardpoint and seat spawners and 1 for the rest.
@@ -309,7 +309,7 @@ From samples (`population.rs`): mode 1 is on 1,368 of 1,411 records; 0,
   reads a mind's +0xC34; spawners' hand-overs entering their link in the
   scripts' table (the alpha's `Npc::squad` counts them); the placed
   squads have no `SquadSource`, so no spawner room changes.
-- Caps of 48 soldiers and 24 walkers stay (invented).
+- No cap on soldiers (2026-12-15); they wake by their own `Distance`.
 - Path groups place `PathCount` people along the path (the 360's rule).
 - Traffic spawners still use field 56 as a reach (`Spawner::reach`).
 - Not done: the part's own health
