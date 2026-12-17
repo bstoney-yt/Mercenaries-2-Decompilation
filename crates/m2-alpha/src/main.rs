@@ -11242,7 +11242,12 @@ fn describe_vehicle_fire(game: &Game) {
                 .filter(|(what, ..)| *what == combat::Flying::Rocket)
                 .count()
         ),
-        (Some(m), _, None) => eprintln!("drive: fire: muzzle {m:.2}, but no flash"),
+        // The game's own flash leaves none of the alpha's to place.
+        (Some(m), _, None) => eprintln!(
+            "drive: fire: muzzle {m:.2} on the model; {} of the game's flashes; {} shells",
+            game.combat.flashes.0,
+            game.combat.shells()
+        ),
         (Some(m), None, _) => eprintln!("drive: fire: muzzle {m:.2}, vehicle not placed"),
     }
 }
