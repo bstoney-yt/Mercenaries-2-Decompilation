@@ -18548,17 +18548,45 @@ fn toss_check(game: &mut Game, tick: f32, mode: &str) {
         .transform_vector3(Vec3::Z)
         .with_y(0.0)
         .normalize_or(Vec3::Z);
+    // Run on a floor of the check's own, high over the island: from where
+    // she was parked the run-up can meet anything (a bus ahead of the
+    // nearest car launched it over the wall, into a lake it then sank in).
+    let origin = at.transform_point3(Vec3::ZERO) + Vec3::Y * 300.0;
+    let facing = Quat::from_rotation_y(ahead.x.atan2(ahead.z));
+    world.physics.add_static(
+        StaticKey::Cell(0xffff_fff1),
+        &CollisionShape::cuboid(Vec3::new(30.0, 1.0, 500.0)),
+        origin + ahead * 450.0 - Vec3::Y,
+        facing,
+    );
+    world
+        .physics
+        .place_vehicle(id, origin + Vec3::Y * 0.5, facing);
+    for _ in 0..(2.0 / tick) as u32 {
+        game.step(Intent::default(), tick);
+    }
+    let Some(world) = game.scene.world.as_mut() else {
+        println!("toss-check: FAIL no world");
+        return;
+    };
+    let Some(at) = world.physics.vehicle_transform(id) else {
+        println!("toss-check: FAIL the {label} has no place");
+        return;
+    };
     let origin = at.transform_point3(Vec3::ZERO);
     let hp = game.combat.hp;
     let has_toss = toss > 0.0;
+    // How far its nose is ahead of its middle: the wall stands that much
+    // further, or a long car meets it while still held at speed.
+    let nose = game.scene.vehicles[i].model.bounds.1.z.max(0.0);
+    let wall_at = 16.0 + nose;
     match mode {
         "crash" => {
             let wall = CollisionShape::cuboid(Vec3::new(15.0, 4.0, 1.0));
-            let facing = Quat::from_rotation_y(ahead.x.atan2(ahead.z));
             world.physics.add_static(
                 StaticKey::Cell(0xffff_fff0),
                 &wall,
-                origin + ahead * 16.0 + Vec3::Y * 3.0,
+                origin + ahead * wall_at + Vec3::Y * 3.0,
                 facing,
             );
             world.physics.set_vehicle_velocity(id, ahead * 20.0);
@@ -18598,7 +18626,7 @@ fn toss_check(game: &mut Game, tick: f32, mode: &str) {
                             .vehicle_transform(id)
                             .map_or(Vec3::ZERO, |m| m.transform_point3(Vec3::ZERO));
                         println!(
-                            "toss-check: before: {t:.2} s: the {label} {:.2} m along, {:.2} m/s, held {}, wall at 16",
+                            "toss-check: before: {t:.2} s: the {label} {:.2} m along, {:.2} m/s, held {}, wall at {wall_at:.1}",
                             (p - origin).dot(ahead),
                             w.physics.vehicle_velocity(id).length(),
                             w.physics.vehicle_held(id)
@@ -18714,7 +18742,12 @@ fn toss_check(game: &mut Game, tick: f32, mode: &str) {
                     verdict(thrown_far)
                 );
             }
-            let ok = if has_toss {
+            // A run that never met the wall says nothing of either rule.
+            let hit = most > 5.0;
+            let ok = if !hit {
+                println!("toss-check: the {label} never met the wall");
+                false
+            } else if has_toss {
                 thrown.is_some()
                     && knocked.is_some()
                     && thrown_far
