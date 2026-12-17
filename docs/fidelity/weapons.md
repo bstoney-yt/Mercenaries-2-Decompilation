@@ -33,7 +33,7 @@ The port's versions are `m2-engine` `weapons.rs`, `durability.rs` and
   far along as the time the shot overshot, and is tested for hits every
   step along the line it flew. The port flies her rounds (row 43) and
   soldiers' hand-gun rounds (`Projectile::Army`, the gun's round's
-  `Velocity` x `HumanBoost`); the late start by overshoot is not ported.
+  `Velocity` alone); the late start by overshoot is not ported.
 - **A round is seen as its own model.** Its template's `ModelName` is a
   glowing streak in its faction's colour, 2.1 m long on rifles' and
   machine guns' rounds, 9.3 m on miniguns' and chain cannons', none on
@@ -153,7 +153,9 @@ A gun has two records:
   from a vehicle's gun too. The test is the gun's +0x1C, its player: the
   same handle finds the camera in the player pool (0x83657FA8) for the
   re-aim below. A soldier's gun has none, so his rounds fly at `Velocity`
-  alone. Not ported: the port's soldiers' rounds still get the boost.
+  alone (32 to 60 m/s; an RPG's rocket 25). Ported
+  (`m2_engine::weapons::launch_speed`); her vehicles' shells and rockets
+  do not get the boost yet.
   `MaxVelocity` does not cap it here. `ControllerVelocity` also holds
   `MinVelocity`, `Accel` and `AccelTime`. Their reader is not traced.
 - **Late start:** the round is moved speed x overshoot along its
