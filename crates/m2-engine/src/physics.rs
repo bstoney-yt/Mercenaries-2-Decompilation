@@ -9259,6 +9259,14 @@ impl Physics {
             .map_or(Vec3::ZERO, |b| vec3(b.linvel()))
     }
 
+    /// How much of a boat is in the water, 0 to 1: eased toward 1 while
+    /// any of its floats is in it ([`float_hull`]; the 360's boat action
+    /// +0x154). None for anything that doesn't float on them.
+    pub fn boat_in_water(&self, id: VehicleId) -> Option<f32> {
+        let v = self.vehicles.get(id.0)?.as_ref()?;
+        Some(v.hull.as_ref()?.water_share)
+    }
+
     /// A vehicle's angular velocity, rad/s.
     pub fn vehicle_spin(&self, id: VehicleId) -> Vec3 {
         self.vehicles

@@ -4673,7 +4673,7 @@ impl Autoplay {
         // thread); waiting on each, 6 fell in 25 s (round 29).
         if let Some(m) = &game.combat.manned {
             if self.manned_rounds.is_some_and(|r| m.rounds < r) && m.weapon.ammo.blast.is_some() {
-                let flight = at.distance(m.pivot) / m.weapon.ammo.velocity.max(1.0) * 1.5;
+                let flight = at.distance(m.pivot) / m.weapon.ammo.human_speed().max(1.0) * 1.5;
                 self.passed.push((target, self.clock + flight + LANDS));
             }
             self.manned_rounds = Some(m.rounds);
@@ -7834,7 +7834,7 @@ fn launch_dir(m: &crate::combat::Manned, at: Vec3) -> Vec3 {
     if m.weapon.flight() != m2_engine::weapons::Flight::Lobbed {
         return d.normalize_or_zero();
     }
-    let speed = m.weapon.ammo.velocity.max(1.0);
+    let speed = m.weapon.ammo.human_speed().max(1.0);
     crate::combat::lob_round(m.pivot, at, speed, m.weapon.ammo.gravity).map_or_else(
         || (d.with_y(0.0).normalize_or(Vec3::Z) + Vec3::Y).normalize(),
         |v| v / speed,

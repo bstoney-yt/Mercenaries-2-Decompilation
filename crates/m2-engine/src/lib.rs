@@ -150,6 +150,7 @@ pub mod vehicle_damage;
 pub mod vehicle_disguise;
 pub mod vehicle_door;
 pub mod vehicle_parts;
+pub mod water_effects;
 pub mod weapons;
 pub mod winch;
 pub mod wind_sway;
