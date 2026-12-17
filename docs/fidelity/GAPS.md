@@ -1799,6 +1799,13 @@ only a player's character.
   contrast by a term not fully traced; we blend toward the blurred image
   before). Metering, adaptation and the rest of the tone map are the
   360's (decoded from a capture of its shaders, 2026-12-12).
+- Lamps (`m2_engine::lights::read_placed`, #1546): the 360 gives each
+  model the first 8 lights whose boxes meet its own (0x821F9AB0); ours
+  gives each pixel the first 8 that reach it, as a batch may span a block,
+  and draws the 48 nearest in view (the 360 keeps 1024). 51 of the PC's
+  192 shaders that take point lights clamp the sun and the lamps together to 1; ours
+  never clamps the lamps. Whether placed props hang lamps of their own by
+  their template's `PhysicalLink`s was not checked; ours lights none.
 - Console cheat codes (`m2_game::console_cheats`): the 360's disc program
   and scripts and the PC's scripts have none (a later title update added
   them, which we don't have). The sequences and what each gives are a
