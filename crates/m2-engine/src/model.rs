@@ -14,6 +14,7 @@
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek};
 use std::sync::OnceLock;
+use std::sync::mpsc::{Receiver, Sender, channel};
 
 use m2_assets::mixer::Mixer;
 use m2_assets::model::{GeometryKind, Material, ModelInfo, Node, TOPOLOGY};
@@ -106,6 +107,45 @@ pub struct MaterialCache {
     /// Textures whose held levels changed, to read again at the finest
     /// ([`relevel_textures`](Self::relevel_textures)).
     relevel: HashSet<u32>,
+    /// Reads those textures off this thread
+    /// ([`read_on_thread`](Self::read_on_thread)); `None`: read here.
+    reader: Option<TextureReader>,
+}
+
+/// A thread decoding textures to be read again at another level.
+#[derive(Debug)]
+struct TextureReader {
+    ask: Sender<Ask>,
+    read: Receiver<LevelRead>,
+    /// The textures asked for and not yet back.
+    asked: HashSet<u32>,
+}
+
+#[derive(Debug)]
+struct Ask {
+    hash: u32,
+    width: u32,
+    level: u8,
+    linear: bool,
+}
+
+#[derive(Debug)]
+struct LevelRead {
+    hash: u32,
+    level: u8,
+    texture: Option<DecodedTexture>,
+}
+
+/// Texture `ask.hash` decoded, its mips filtered; `None` when it can't be
+/// read.
+fn decode<R: Read + Seek>(source: &mut AssetSource<R>, ask: &Ask) -> Option<DecodedTexture> {
+    let mut t = source.texture_at(ask.hash, ask.width, ask.level).ok()?;
+    if t.mips.is_empty() {
+        return None;
+    }
+    t.linear = ask.linear;
+    complete_mips(&mut t);
+    Some(t)
 }
 
 impl Default for MaterialCache {
@@ -126,6 +166,7 @@ impl Default for MaterialCache {
             whole: HashSet::new(),
             level_refs: HashMap::new(),
             relevel: HashSet::new(),
+            reader: None,
         }
     }
 }
@@ -338,10 +379,48 @@ impl MaterialCache {
             .then(|| self.texture_levels.get(&hash).copied().unwrap_or(0))
     }
 
+    /// Has [`relevel_textures`](Self::relevel_textures) read its textures
+    /// on a thread of their own, from `source`; this thread only uploads
+    /// them.
+    pub fn read_on_thread<R: Read + Seek + Send + 'static>(
+        &mut self,
+        mut source: AssetSource<R>,
+    ) -> std::io::Result<()> {
+        let (ask, asks) = channel::<Ask>();
+        let (done, read) = channel();
+        std::thread::Builder::new()
+            .name("texture levels".into())
+            .spawn(move || {
+                // Ends when the cache drops its end of either channel.
+                for a in asks {
+                    let texture = decode(&mut source, &a);
+                    let (hash, level) = (a.hash, a.level);
+                    if done
+                        .send(LevelRead {
+                            hash,
+                            level,
+                            texture,
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })?;
+        self.reader = Some(TextureReader {
+            ask,
+            read,
+            asked: HashSet::new(),
+        });
+        Ok(())
+    }
+
     /// Reads again, at the level their holders now ask for, the textures
     /// whose holds changed, while `budget` lasts (at least one): uploaded
     /// anew, put in place in every material drawing with them, and the old
-    /// upload freed. Returns how many were read again.
+    /// upload freed. Returns how many were read again. With
+    /// [`read_on_thread`](Self::read_on_thread) they are read there, and
+    /// put in place by a later call.
     pub fn relevel_textures<R: Read + Seek>(
         &mut self,
         backend: &mut dyn RenderBackend,
@@ -352,24 +431,73 @@ impl MaterialCache {
         let mut done = 0;
         let pending: Vec<u32> = self.relevel.iter().copied().collect();
         for hash in pending {
-            if done > 0 && started.elapsed() > budget {
+            if self.reader.is_none() && done > 0 && started.elapsed() > budget {
                 break;
             }
             self.relevel.remove(&hash);
-            let (Some(want), Some(now)) = (self.wanted_level(hash), self.texture_level(hash))
-            else {
+            let Some(ask) = self.ask_for(hash) else {
                 continue;
             };
-            if want != now && self.read_again(backend, source, hash, want)? {
-                done += 1;
+            match &mut self.reader {
+                // One already on its way is checked again as it arrives.
+                Some(r) => {
+                    if r.asked.insert(hash) && r.ask.send(ask).is_err() {
+                        self.reader = None;
+                        self.relevel.insert(hash);
+                    }
+                }
+                None => {
+                    if let Some(t) = decode(source, &ask) {
+                        self.put_level(backend, hash, ask.level, &t)?;
+                        done += 1;
+                    }
+                }
+            }
+        }
+        while done == 0 || started.elapsed() <= budget {
+            let Some(r) = &mut self.reader else {
+                break;
+            };
+            let Ok(read) = r.read.try_recv() else {
+                break;
+            };
+            r.asked.remove(&read.hash);
+            let Some(t) = read.texture else {
+                continue;
+            };
+            // Its holders may have changed while it was read.
+            match self.ask_for(read.hash) {
+                Some(a) if a.level == read.level => {
+                    self.put_level(backend, read.hash, read.level, &t)?;
+                    done += 1;
+                }
+                Some(_) => {
+                    self.relevel.insert(read.hash);
+                }
+                None => {}
             }
         }
         Ok(done)
     }
 
-    /// Reads texture `hash` again at `level` and puts it in place of the
-    /// one uploaded. False, and nothing done, when it isn't uploaded or
-    /// can't be read.
+    /// What to read of texture `hash`, when it is uploaded at another
+    /// level than its holders ask for.
+    fn ask_for(&self, hash: u32) -> Option<Ask> {
+        let level = self.wanted_level(hash)?;
+        if level == self.texture_level(hash)? {
+            return None;
+        }
+        Some(Ask {
+            hash,
+            width: self.max_texture_width,
+            level,
+            linear: self.uploaded(hash)?.linear,
+        })
+    }
+
+    /// Reads texture `hash` again at `level`, here and now, and puts it in
+    /// place of the one uploaded. False, and nothing done, when it isn't
+    /// uploaded or can't be read.
     fn read_again<R: Read + Seek>(
         &mut self,
         backend: &mut dyn RenderBackend,
@@ -380,21 +508,39 @@ impl MaterialCache {
         let Some(old) = self.uploaded(hash) else {
             return Ok(false);
         };
-        let Ok(mut t) = source.texture_at(hash, self.max_texture_width, level) else {
+        let ask = Ask {
+            hash,
+            width: self.max_texture_width,
+            level,
+            linear: old.linear,
+        };
+        let Some(t) = decode(source, &ask) else {
             return Ok(false);
         };
-        if t.mips.is_empty() {
-            return Ok(false);
-        }
-        t.linear = old.linear;
-        let (handle, _) = upload_texture(backend, &t)?;
+        self.put_level(backend, hash, level, &t)?;
+        Ok(true)
+    }
+
+    /// Puts `t`, texture `hash` read at `level`, in place of the one
+    /// uploaded.
+    fn put_level(
+        &mut self,
+        backend: &mut dyn RenderBackend,
+        hash: u32,
+        level: u8,
+        t: &DecodedTexture,
+    ) -> Result<(), BackendError> {
+        let Some(old) = self.uploaded(hash) else {
+            return Ok(());
+        };
+        let (handle, _) = upload_texture(backend, t)?;
         self.replace_texture(backend, old.handle, handle)?;
         backend.destroy_texture(old.handle)?;
         // Its cut-out and swizzle stay as first read, so its materials
         // draw the same way.
         self.textures.insert(hash, Some(Uploaded { handle, ..old }));
         self.texture_levels.insert(hash, level);
-        Ok(true)
+        Ok(())
     }
 
     /// Puts texture `new` in place of `old` in every material defined.
@@ -3289,6 +3435,15 @@ mod tests {
         let desc = cache.defined.iter().find(|d| d.0 == id).unwrap().1;
         assert_eq!(desc.texture, Some(new));
         assert_eq!(desc.normal_map.map(|n| n.texture), Some(new));
+
+        // Read on a thread and put in place by a later call; one whose
+        // holders changed meanwhile is left.
+        assert!(cache.ask_for(7).is_none());
+        cache.hold_levels(&[7], 1);
+        assert_eq!(cache.ask_for(7).map(|a| a.level), Some(1));
+        cache.put_level(&mut backend, 7, 1, &t).unwrap();
+        assert_eq!(cache.texture_level(7), Some(1));
+        assert!(cache.ask_for(7).is_none());
     }
 
     // A part's DestroyMsg handler in its intact state sends it on: the

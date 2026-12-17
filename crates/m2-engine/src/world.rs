@@ -749,6 +749,8 @@ impl Templates {
             cycle: None,
             path_count: 0,
             rules: None,
+            distance: self.distance_of(id),
+            owner_distance: self.distance_of(id),
         })
     }
 
@@ -866,6 +868,12 @@ impl Templates {
         self.ids(name)
             .iter()
             .find_map(|id| self.human_motion.get(id).copied())
+    }
+
+    /// Whether template `name` (whatever its case) has an `Ai` record: a
+    /// person the game runs ([`crate::on_foot::swim::drowns`]).
+    pub fn ai_run(&self, name: &str) -> bool {
+        self.ids(name).iter().any(|id| self.ai.contains_key(id))
     }
 
     /// Template `name`'s walk, run and sprint speeds, whatever its case.
@@ -1054,6 +1062,22 @@ impl Templates {
             .iter()
             .find_map(|id| self.tuning.get(id).copied())
             .or_else(|| self.tuning_for_model(model))
+    }
+
+    /// The `HibernationControl` `Distance` of template `id`, else
+    /// [`crate::population::HIBERNATION_DEFAULT`].
+    pub fn distance_of(&self, id: u32) -> f32 {
+        self.hibernation
+            .get(&id)
+            .copied()
+            .unwrap_or(crate::population::HIBERNATION_DEFAULT)
+    }
+
+    /// The `Distance` of whom a spawner's `list` sends: its first's (a
+    /// list's people all have the same in the island's data).
+    pub fn list_distance(&self, list: &[(String, u32, f32)]) -> Option<f32> {
+        let (name, model, _) = list.first()?;
+        Some(self.hibernation_for(name, *model))
     }
 
     /// The `HibernationControl` `Distance` of template `name` (a vehicle's
@@ -1836,8 +1860,8 @@ pub struct SpawnPoint {
     /// For a spawner of people (`PathSpawner_GurHQ_Peds`): whom its list
     /// spawns, by template name, with each one's model and weight.
     pub list: Vec<(String, u32, f32)>,
-    /// How its template fights, with the entity's own `AiBehavior`
-    /// switches when it has them; `None` when the template has no `Ai`.
+    /// How its template fights, with what the entity carries of its
+    /// own (`AiBehavior`, `Perception`, `Stimulus`) in its place; `None` when the template has no `Ai`.
     pub ai: Option<AiProfile>,
     /// The rifle its template's `EquipmentLink`s hand it
     /// ([`Templates::rifle_of`]); `None` when they hand it none.
@@ -1855,6 +1879,15 @@ pub struct SpawnPoint {
     /// For a spawner: how it looks to send the next
     /// ([crate::spawner_look]).
     pub rules: Option<crate::spawner_look::Rules>,
+    /// The `HibernationControl` `Distance` of the person, metres: the
+    /// entity's own, else its template's; a spawner's, that of whom its
+    /// list sends ([`crate::population::hibernation_awake`]). From
+    /// samples: 120 for 295 of the 297 human templates, 200 for the two
+    /// paratroopers.
+    pub distance: f32,
+    /// The entity's own `Distance`: for a spawner, its owner's, by which
+    /// it starts and stops (`Spawners_FrameStep` 0x82243BB0).
+    pub owner_distance: f32,
 }
 
 /// Passers-by on the roads (`WorldIndex::walker_at`) have entities
@@ -2635,19 +2668,20 @@ impl WorldIndex {
                 })
                 .collect()
         };
-        // An entity's own `AiBehavior` stands in for its template's.
-        let behaviour = layer.component("AiBehavior").map(crate::tuning::Table::of);
+        let own_ai = crate::ai::Own::new(layer);
+        let own_distance = layer
+            .component("HibernationControl")
+            .map(crate::population::hibernation)
+            .unwrap_or_default();
         let spawn = |id: u32, p: &Placement| {
             let template = templates.by_id(p.parent);
-            let ai = templates.ai.get(&p.parent).map(|a| {
-                let own = behaviour
-                    .as_ref()
-                    .and_then(|t| t.of_template(id).first().map(|r| crate::ai::flags(t, r)));
-                AiProfile {
-                    flags: own.unwrap_or(a.flags),
-                    ..*a
-                }
-            });
+            let list = people_of(id, p);
+            let owner_distance = own_distance
+                .get(&id)
+                .copied()
+                .unwrap_or_else(|| templates.distance_of(p.parent));
+            let distance = templates.list_distance(&list).unwrap_or(owner_distance);
+            let ai = templates.ai.get(&p.parent).map(|a| own_ai.profile(id, a));
             SpawnPoint {
                 entity: id,
                 name: names.get(&id).copied().unwrap_or("").to_owned(),
@@ -2658,7 +2692,7 @@ impl WorldIndex {
                 layer: Some(layer_hash),
                 static_layer: is_static,
                 model: template.and_then(|(_, t)| t.model.filter(|_| t.human)),
-                list: people_of(id, p),
+                list,
                 ai,
                 gun: templates.rifle_of(p.parent).map(|(_, g)| g),
                 launcher: templates.launcher_of(p.parent),
@@ -2674,6 +2708,8 @@ impl WorldIndex {
                     .get(&id)
                     .or_else(|| templates.population.spawners.get(&p.parent))
                     .map(crate::population::Spawner::rules),
+                distance,
+                owner_distance,
             }
         };
         let own_anchors = layer
@@ -2736,13 +2772,14 @@ impl WorldIndex {
             self.spawner_slots.insert(entity, *slot);
             if entity != slot.owner {
                 let list = people_from(spawner);
-                if !list.is_empty() {
+                if let Some(distance) = templates.list_distance(&list) {
                     self.spawns.push(SpawnPoint {
                         entity,
                         list,
                         cycle: Some(spawner.seconds_per_cycle),
                         path_count: spawner.path_count,
                         rules: Some(spawner.rules()),
+                        distance,
                         ..spawn(slot.owner, p)
                     });
                 }
@@ -4747,6 +4784,9 @@ impl WorldIndex {
         // It comes out where it was placed, then walks its stretch.
         let mut route = vec![at(along)];
         route.extend((0..=6).map(|i| at(from + WALKER_STRETCH * i as f32 / 6.0)));
+        let distance = templates
+            .list_distance(&list)
+            .unwrap_or(crate::population::HIBERNATION_DEFAULT);
         Some(SpawnPoint {
             entity,
             name: format!("walker of {}", zone.name),
@@ -4764,6 +4804,8 @@ impl WorldIndex {
             cycle: None,
             path_count: 0,
             rules: None,
+            distance,
+            owner_distance: distance,
         })
     }
 }

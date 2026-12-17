@@ -100,8 +100,10 @@ pub const CAR_KEYS: [Key; 11] = [
 /// movies hear ([`crate::pad::PDA_BUTTON_KEYS`]: the d-pad steps, A picks,
 /// B goes back, Y the current contract, X, and the triggers turn the
 /// PDA's pages), named by the pad's letters as the game's own prompts
-/// show them, the d-pad large at the left; Back shuts the PDA.
-pub const MENU_KEYS: [Key; 12] = [
+/// show them, the d-pad large at the left; Back shuts the PDA. The
+/// bumpers stand beside the triggers: the console cheats' unlock is typed
+/// with them on the PDA ([`m2_game::console_cheats::UNLOCK`]).
+pub const MENU_KEYS: [Key; 14] = [
     key(Press::Button(xb::DPAD_UP), "▲", 0.11, 0.48, 0.065),
     key(Press::Button(xb::DPAD_DOWN), "▼", 0.11, 0.80, 0.065),
     key(Press::Button(xb::DPAD_LEFT), "◀", 0.04, 0.64, 0.065),
@@ -112,6 +114,8 @@ pub const MENU_KEYS: [Key; 12] = [
     key(Press::Button(xb::Y), "Y", 0.86, 0.46, 0.06),
     key(Press::LeftTrigger, "LT", 0.06, 0.22, 0.05),
     key(Press::RightTrigger, "RT", 0.94, 0.22, 0.05),
+    key(Press::Button(xb::LEFT_SHOULDER), "LB", 0.16, 0.22, 0.05),
+    key(Press::Button(xb::RIGHT_SHOULDER), "RB", 0.84, 0.22, 0.05),
     key(Press::Button(xb::BACK), "BACK", 0.44, 0.07, 0.04),
     key(Press::Button(xb::START), "START", 0.56, 0.07, 0.04),
 ];
@@ -539,6 +543,19 @@ mod tests {
         t.set_layout(true, false);
         assert!(!t.picture().menu && t.picture().driving);
         assert!(!t.state().held(xb::DPAD_DOWN));
+    }
+
+    /// The console cheats' unlock is typed with the bumpers on the PDA:
+    /// its layout has both, and each presses the pad's own.
+    #[test]
+    fn the_pda_has_the_bumpers_for_the_cheat_unlock() {
+        for (label, button) in [("LB", xb::LEFT_SHOULDER), ("RB", xb::RIGHT_SHOULDER)] {
+            let mut t = touch();
+            t.set_layout(false, true);
+            let k = MENU_KEYS.iter().find(|k| k.label == label).unwrap();
+            t.down(1, [k.at[0] * 2000.0, k.at[1] * 1000.0]);
+            assert!(t.state().held(button), "{label}");
+        }
     }
 
     #[test]

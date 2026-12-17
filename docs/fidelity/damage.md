@@ -218,6 +218,37 @@ the AI hears for a hit (see [stimuli.md](stimuli.md)). Traced:
 
 Open: which damage keys the five hashes are.
 
+## A blast on a building
+
+- **Who is reached.** The blast (0x82291B88) asks for everything that meets
+  the box its radius makes about it, and wears each in turn (0x82291640).
+- **How far.** The blast's place is turned into the object's frame
+  (0x82856220) and measured to its model's box (0x82291578), 0 inside it.
+  Where its middle is doesn't matter.
+- **How much.** `max(least, damage x clamp(1 - d / radius, 0, 1))` times
+  the table's cell (0x823987D0), off its `Health`. No rule for a support
+  strike or a contract's target was found there: a building takes as many
+  bombs as its health asks.
+- **Its timer.** The satellite bomb's and the cruise missile's explosions
+  set off `Explosion (Airstike Bomb Final Strike)` 2 s on (`TriggerOnTimer`
+  and `TimerResponse`, 0x8227ED30).
+
+From the data, on a `Building` row (1.5 of `ExplosionLarge`, 10 of
+`BunkerBuster`, none of bullets or a plain `Explosion`):
+
+| | on the spot |
+|---|---|
+| Satellite bomb, its explosion | 150, anywhere within 20 m |
+| Its final strike | 750 |
+| Bunker buster, stage 2 | 40950 |
+
+So a wall gate (100) falls to one bomb, and a tower of 4000
+(`_city_bld_skyscraper03`) to the fifth, or to one bunker buster.
+
+The port does this in `Destruction::blast`, `Game::strike_impacts` and
+`m2_engine::durability::blast_distance`. Buildings worn part by part on
+the 360 (the loop over an object's bodies in 0x82291640) take it whole.
+
 ## A blast on a person: stagger, never a knockdown
 
 Traced (2026-12-02), from the 360 code:

@@ -4,7 +4,8 @@
 //! hangs, stuck objectives, falls through the world, frame-time cliffs,
 //! contracts not completed). Each run writes `result.json` and
 //! `summary.txt`; the night writes `night.json` and a `report.md` under
-//! 3 KB; `issues` turns the breaks into one GitHub issue each.
+//! 3 KB; `issues` turns the breaks into one GitHub issue each, and
+//! `summary` keeps the public results issue the progress site reads.
 //!
 //! See `docs/nightly-autoplay.md` for how it is run and scheduled.
 //!
@@ -12,6 +13,7 @@
 //! index (from samples); every detector threshold is a tooling heuristic
 //! (invented). Nothing here encodes a game rule.
 
+pub mod batch;
 pub mod check;
 pub mod contracts;
 pub mod detect;
@@ -20,6 +22,7 @@ pub mod issues;
 pub mod night;
 pub mod run;
 pub mod sheets;
+pub mod summary;
 
 #[cfg(test)]
 mod tests;

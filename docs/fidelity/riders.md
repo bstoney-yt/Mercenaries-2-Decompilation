@@ -59,12 +59,16 @@ cover only the low values; **Open:** the names of states 5 to 15.
 
 ## Seat types (Traced, 0x8229D688)
 
-From the seat's `SeatParameters` word 0: bit 31 gives 4 (cargo), bit 30
+From the seat's `SeatParameters` word 0: bit 31 gives 4 (driver), bit 30
 adds 2 (gunner), and a seat with neither bit and without bit 29 counts as
-1 (driver); bit 29 alone gives 0. The function returns the type masked by
+1 (passenger); bit 29 (cargo) alone gives 0. (Until 2026-12-15 this page
+had 4 as cargo and 1 as driver; the scripts' `Role` masks, 0x8230CD20,
+name them: `driver` 4, `gunner` 2, `passenger` 1.) The function returns the type masked by
 its second argument, or 0 when nothing matches. 0x8229D760 picks, among a
 vehicle's seats with no rider, the one with the **highest** such value
-(with the mask all ones: cargo, then gunner, then driver).
+(with the mask all ones: driver, then gunner, then passenger). An `Enter`
+goal picks by 0x8229D840 instead, which adds 1 / (d² + 1) for the distance
+d to the seat's best entrance (`m2_engine::ai_board::pick_seat`).
 
 ## Choosing an entrance (Traced, 0x8229D388)
 
