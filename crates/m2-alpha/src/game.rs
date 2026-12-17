@@ -4679,7 +4679,7 @@ impl Game {
             .vehicles
             .iter()
             .enumerate()
-            .filter(|(i, v)| driven != Some(*i) && v.exhausting(false))
+            .filter(|&(i, v)| driven != Some(i) && self.engine_running(i, v))
             .filter_map(|(i, v)| {
                 let set = *self.scene.engine_sets.get(&v.spec.model)?;
                 let id = v.id?;
@@ -4708,6 +4708,16 @@ impl Game {
         near.sort_by(|a, b| a.0.total_cmp(&b.0));
         near.truncate(crate::sound::ENGINES_TRACKED);
         near.into_iter().map(|n| n.1).collect()
+    }
+
+    /// Whether vehicle `i` (`v`) runs its engine for others to hear: a
+    /// driver in its crew, or driven by the island's traffic (on a path or
+    /// on the roads) or after a foe. In the 360 every vehicle that drives has a driver in its seat
+    /// (0x822772B0 runs its engine while one is); the port's traffic
+    /// drives vehicles whose templates list no crew (the pirates' `Mark
+    /// (PR)` at their HQ), which were therefore silent.
+    pub fn engine_running(&self, i: usize, v: &crate::scene::ParkedVehicle) -> bool {
+        v.engine_on(self.traffic.patrols(v) || self.roads.owns(v) || self.assaults.holds(i))
     }
 
     /// The speed a vehicle's engine cue measures its speed against: its
