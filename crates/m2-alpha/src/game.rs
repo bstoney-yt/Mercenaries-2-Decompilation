@@ -1029,9 +1029,12 @@ impl Game {
         }
         if self.on_foot {
             // A context action she stands at takes the use key first.
+            // (not from under the support menu, whose key it is:
+            // [`Support::keeps_keys`](crate::support::Support::keeps_keys)).
             if let Some((g, _)) = &self.context
                 && !self.input_locked
                 && !self.cinematic
+                && !self.support.keeps_keys()
                 && input.take_pressed(Action::Use)
             {
                 eprintln!("context: she takes the action at {g:#x}");
