@@ -1121,6 +1121,7 @@ reported there.
    - Knocked pieces and body props meet each other (2026-12-09), except one object's own pieces: the world filter (0x824CD1A0) refuses a pair sharing a non-zero system group, each physics object takes fresh groups as it is set up (0x8216C428) and its bodies the one their record's word 6 bits 5..8 pick (0 on all but 11 bodies), and every object's sub-system id is 0 (vtable +0x104). Loose props' layer 18 meets itself and the prop layers 12, 13, 15, 16 (`physics.rs` `same_system`).
    - The mass changer (2026-12-15): a real moving body feels a fake physics prop as `min(m_prop, 0.02 x m_real)` (`Physics::set_debris_fake`; every fake template keeps the 0.02 default), and that stands over the car's own factor of 2 (0x8219B1F8 adds its changer only where the contact has none). `Physics::lighten_fakes` gives the prop that mass for the steps it may meet one, which leaves both at the speeds the 360's scaled contact would. Invented: the prop weighs that in all its contacts of the step (the lightest real body near it counts), from 0.05 m away besides the step's motion, and not while both are slower than 0.25 m/s. Rapier's dominance, used from 2026-12-09, let moving bodies through the prop. Goods riding a load bed are not marked.
    - The crash rules take the island's placed objects' bodies too (`game.rs`: a met body of `World::as_bodies` is `StaticKey::Object`; refreshed 2026-12-09).
+   - A wreck's own shapes stand in the way (2026-12-17, #1531): what breaks to a wreck takes the `PHY2` shapes on the parts its wreck shows (`CollisionShape::for_wreck`, 582 of the 2,498 placed models: a building's shell, floor and steps, a tree's stump, a fence's remains), as the 360's rebuild gives it. Until then a wreck had no collision at all. It comes at once, while the intact walls still sink; the 360's `CollapseState` shows, and so keeps solid, both until its collapse ends.
    - A body prop that breaks gives up its bodies for its wreck where it lies, and goods that came in as bodies give them up to ride a load bed.
    - People push moving bodies (2026-12-09): a person's proxy (built by 0x82176F38) takes its `_HumanPhysics` `Mass` and `CharacterStrength` (default 2500) as its character mass and strength; here each moving body a person walks into is pushed to close the walk's speed at its mass, up to the strength for the step (`Physics::move_character` -> `push_met`). Hand-decoded VMX128: the contact callback 0x82176830 only reports the meeting (0x82178AD8, an impact event over 1 of 0.5 m v^2 with the point's velocity ω×r + v) and switches a fake prop whose `FakeToHumanMassRatio` is exactly 0 to its own way; no template has 0 (248 fake ones 4, one 7), so that ratio plays no part. Inferred: the proxy's own push rule (Havok library code, not decoded); a person's proxy meeting a loose prop posts the collision event (`Physics::take_person_bumps`, 0x82178AD8 through `run_over::Touch`: 0.5 sqrt(m) c^2 over 1; on a new contact, 0x82176830, and each push over 1e-4, 0x82176520; both sides' factor vfunc +0xBC is the shared 0x822FB8F0, 1.0) on the vehicles' queue (0x821639B8): every one is heard by the sound table's cue for the two `SoundKey`s (0x8235E3A8, three a frame), and the crash step (0x8228B5F0) hurts only when the prop moves at 1 m/s or more and closes at 6 m/s or more: the prop by its row's cell for the people's `DamageKey` (not a fake prop, property 0x2009 via 0x82155620), the person by `run_over::person_damage` (`game::person_bumps`); a still prop walked into is never hurt; a person's weight (the proxy's character mass, `_HumanPhysics` `Mass`, 100 on every template) presses on a moving body she stands on (`Physics::stand_on`; inferred: what Havok's proxy solver does with that mass, its weight under gravity at her feet); each person takes their template's `CharacterStrength` (1000 on 254 templates, 500 on 42; the registered 2500 only where none is read).
    - Not ported:
@@ -1567,9 +1568,20 @@ The death exit's test at the seat now asks the vehicle's own collision
 shapes, not its hull box (#673).
 
 **Found replaced on 2026-12-14** (removed from this list): the mine
-crash gate. 0x821858C0 posts the crash (0x2003) on any contact with a
-body that takes it, at any speed. A `Flattened` mine goes down under any
-vehicle that meets it, which the port already does.
+crash gate. A `Flattened` mine goes down under any vehicle heavy or fast
+enough for 1,000 J (below).
+
+**Replaced on 2026-12-17 (what a vehicle breaks, #1542)**: any touch broke
+whatever the vehicle was heavy enough for, at any speed, and touching a
+prop in parts where no part was met broke its nearest one, each step,
+until none stood. On the 360 a contact breaks the body it is with, and
+only if half the vehicle's mass times its closing speed squared reaches
+the body's resistivity (0x821622E0: 20,000 J for a fence or gate, 30,000
+for a lamppost, 1,000 for a plant, set by 0x82183CC0) and it is heavier
+than `MinMassForCrashing`. Still inferred: the closing speed at what only
+the vehicle's box meets is its whole speed. A gate's leaf now takes its
+own collision with it as it breaks (its shapes were counted as the whole
+gate's).
 
 **Replaced on 2026-12-14 (camera, round 3)**: the turret camera's limits
 are held about the turret node's rest pose, now from the code (the node
@@ -1602,6 +1614,15 @@ and gives the aim assist its flagged stick strength (0.8)
 (`m2_engine::aim_assist`, `Player::auto_look`). The camera's +0x984,
 once taken for a target, is the left stick's across and goes unused
 (0x824C50BC overwrites it).
+
+**Replaced on 2026-12-17 (loose pieces, #1544)**: a loose prop or a
+piece broken off collided as the box round each of its `PHY2` shapes,
+balanced about the middle of them, so a curved leaf came to rest standing
+in the air. It now has the shapes themselves (hull, box, ball, capsule)
+and its bodies' own centre of mass (record +0x28, 0x8216A290). Still a
+stand-in: a box for a mesh on a moving body and for a hull under 4 cm
+thick, and the inertia, which is worked out from the shapes and not read
+from the record.
 
 **Replaced on 2026-12-14**: the run-over test's invented person padding
 (0.35 m by 0.9 m); a person is now in a vehicle's way when the box of

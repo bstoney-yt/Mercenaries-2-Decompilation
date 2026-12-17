@@ -2401,8 +2401,6 @@ pub mod fx {
     pub const FINAL: &str = "Explosion (Smart Bomb)";
     /// The launcher's back-blast and flash.
     pub const BACK_BLAST: &str = "global_particle_muzzleflash_rpg";
-    /// A tank's main gun.
-    pub const CANNON: &str = "Muzzle Flash (RR)";
     /// A rocket's trail.
     pub const ROCKET: &str = "RPG Rocket";
     /// A thrown marker's smoke.
@@ -4348,6 +4346,25 @@ impl Combat {
         self.effects.push((e, seconds, seconds));
     }
 
+    /// Sets off the muzzle flash a gun of `feel` names
+    /// (`MuzzleFlashTemplate`) at `at`, turned `turn` as its muzzle's node
+    /// is (0x82283A10). False if it names none, for the alpha's own.
+    fn flash_fx(&mut self, feel: Option<Feel>, at: Vec3, turn: Option<Quat>) -> bool {
+        let Some(flash) = feel.and_then(|f| f.flash) else {
+            return false;
+        };
+        self.flashes.0 += 1;
+        self.game_fx.push(GameFx {
+            template: FxTemplate::Id(flash),
+            at,
+            hold: None,
+            turn,
+            owner: None,
+            surface: None,
+        });
+        true
+    }
+
     /// Shows `e` for `seconds`, for what isn't the fight's (a boat's
     /// spray).
     pub fn show(&mut self, e: Effect, seconds: f32) {
@@ -4357,7 +4374,8 @@ impl Combat {
     /// A gun firing from `from` along `dir`, its template's `feel` if
     /// known: its muzzle flash (the game's effect its template names,
     /// else the alpha's own flash `size` metres long) and its shot.
-    /// A gun of `feel` fired from `from` along `dir`: its flash, its spent
+    /// A gun of `feel` fired from `from` along `dir`, its muzzle's node
+    /// turned `turn` in the world: its flash, its spent
     /// case thrown out at `case` (its `ShellEjectTemplate`'s effect, where
     /// its model's case node is known), and its shot's sound: the hero's
     /// (`shooter` `None`) or someone else's, by their number.
@@ -4365,7 +4383,7 @@ impl Combat {
         &mut self,
         feel: Option<Feel>,
         (from, case): (Vec3, Option<Case>),
-        dir: Vec3,
+        (dir, turn): (Vec3, Option<Quat>),
         size: f32,
         shooter: Option<u32>,
     ) {
@@ -4386,29 +4404,16 @@ impl Combat {
             self.muzzle_blasts
                 .push((b, from, m2_engine::blast_cover::heading(dir)));
         }
-        match feel.and_then(|f| f.flash) {
-            Some(flash) => {
-                self.flashes.0 += 1;
-                self.game_fx.push(GameFx {
-                    template: FxTemplate::Id(flash),
+        if !self.flash_fx(feel, from, turn) {
+            self.flashes.1 += 1;
+            self.effect(
+                Effect::Flash {
                     at: from,
-                    hold: None,
-                    turn: fx_turn(dir),
-                    owner: None,
-                    surface: None,
-                });
-            }
-            None => {
-                self.flashes.1 += 1;
-                self.effect(
-                    Effect::Flash {
-                        at: from,
-                        dir,
-                        size,
-                    },
-                    FLASH_TIME,
-                );
-            }
+                    dir,
+                    size,
+                },
+                FLASH_TIME,
+            );
         }
         let set = feel.and_then(|f| f.sound_set);
         let npc = shooter.is_some();
@@ -5409,6 +5414,7 @@ impl Combat {
                     gravity: Some(ammo.gravity),
                     blast: ammo.burst(),
                 });
+                self.flash_fx(Some(feel), from, fx_turn(aim));
                 self.sounds.push(Sound::Lob {
                     at: from,
                     set: feel.sound_set,
@@ -5435,14 +5441,16 @@ impl Combat {
                     noise: ammo.noise,
                     wobble: None,
                 });
-                self.effect(
-                    Effect::Flash {
-                        at: from,
-                        dir: aim,
-                        size: MG_FLASH,
-                    },
-                    FLASH_TIME,
-                );
+                if !self.flash_fx(Some(feel), from, fx_turn(aim)) {
+                    self.effect(
+                        Effect::Flash {
+                            at: from,
+                            dir: aim,
+                            size: MG_FLASH,
+                        },
+                        FLASH_TIME,
+                    );
+                }
                 self.sounds.push(Sound::Launch {
                     at: from,
                     set: feel.sound_set,
@@ -5492,7 +5500,13 @@ impl Combat {
         }
         self.fired.rifle += 1;
         self.round_seen(&ammo, (from, to), true);
-        self.gun_fired(Some(feel), (from, case), aim, MG_FLASH, None);
+        self.gun_fired(
+            Some(feel),
+            (from, case),
+            (aim, fx_turn(aim)),
+            MG_FLASH,
+            None,
+        );
         alarm(f.people, from);
     }
 
@@ -5548,10 +5562,11 @@ impl Combat {
         }
         let to = first.unwrap_or(eye + aim * round_reach(eye, aim));
         let feel = self.rifle.feel;
+        let way = (to - from).normalize_or(aim);
         self.gun_fired(
             Some(feel),
             (from, case),
-            (to - from).normalize_or(aim),
+            (way, fx_turn(way)),
             RIFLE_FLASH,
             None,
         );
@@ -5781,14 +5796,16 @@ impl Combat {
             noise: l.ammo.noise,
             wobble: None,
         });
-        self.effect(
-            Effect::Flash {
-                at: from,
-                dir,
-                size: RPG_FLASH,
-            },
-            FLASH_TIME * 1.6,
-        );
+        if !self.flash_fx(Some(l.feel), from, fx_turn(dir)) {
+            self.effect(
+                Effect::Flash {
+                    at: from,
+                    dir,
+                    size: RPG_FLASH,
+                },
+                FLASH_TIME * 1.6,
+            );
+        }
         self.sounds.push(Sound::Launch {
             at: from,
             set: l.feel.sound_set,
@@ -5961,7 +5978,13 @@ impl Combat {
                 f.people
                     .noise
                     .set(shooter, m2_engine::stimulus::NoiseClass::Bullet);
-                self.gun_fired(feel, (from, case), dir, RIFLE_FLASH, Some(shooter));
+                self.gun_fired(
+                    feel,
+                    (from, case),
+                    (dir, fx_turn(dir)),
+                    RIFLE_FLASH,
+                    Some(shooter),
+                );
                 f.people.npcs[i].rig.fired();
             }
         }
@@ -7024,33 +7047,36 @@ impl Combat {
             noise: self.launcher.ammo.and_then(|a| a.noise),
             wobble: None,
         });
-        self.effect(
-            Effect::Flash {
+        // Its flash, and the back-blast that links, in the barrel's frame:
+        // its emitter gives off along +Z, out of the muzzle. The alpha's
+        // stand-ins only where the data names none.
+        if !self.flash_fx(Some(self.launcher.feel), from, fx_turn(velocity)) {
+            self.effect(
+                Effect::Flash {
+                    at: from,
+                    dir: velocity.normalize_or(dir),
+                    size: RPG_FLASH,
+                },
+                FLASH_TIME * 1.6,
+            );
+            // The back-blast: a puff of smoke behind the launcher.
+            let back = from - velocity.normalize_or(dir) * 1.4;
+            self.effect(
+                Effect::Smoke {
+                    at: back,
+                    size: 0.7,
+                },
+                1.2,
+            );
+            self.game_fx.push(GameFx {
+                template: FxTemplate::Name(fx::BACK_BLAST.to_owned()),
                 at: from,
-                dir: velocity.normalize_or(dir),
-                size: RPG_FLASH,
-            },
-            FLASH_TIME * 1.6,
-        );
-        // The back-blast: a puff of smoke behind the launcher.
-        let back = from - velocity.normalize_or(dir) * 1.4;
-        self.effect(
-            Effect::Smoke {
-                at: back,
-                size: 0.7,
-            },
-            1.2,
-        );
-        // The launcher's flash and back-blast in the barrel's frame: its
-        // emitter gives off along +Z, out of the muzzle.
-        self.game_fx.push(GameFx {
-            template: FxTemplate::Name(fx::BACK_BLAST.to_owned()),
-            at: from,
-            hold: None,
-            turn: fx_turn(velocity),
-            owner: None,
-            surface: None,
-        });
+                hold: None,
+                turn: fx_turn(velocity),
+                owner: None,
+                surface: None,
+            });
+        }
         self.sounds.push(Sound::Launch {
             at: from,
             set: self.launcher.feel.sound_set,
@@ -7089,14 +7115,16 @@ impl Combat {
             gravity: Some(self.launcher.ammo.map_or(1.0, |a| a.gravity)),
             blast: self.launcher.blast(),
         });
-        self.effect(
-            Effect::Flash {
-                at: from,
-                dir: velocity.normalize_or(dir),
-                size: LOB_FLASH,
-            },
-            FLASH_TIME * 1.4,
-        );
+        if !self.flash_fx(Some(self.launcher.feel), from, fx_turn(velocity)) {
+            self.effect(
+                Effect::Flash {
+                    at: from,
+                    dir: velocity.normalize_or(dir),
+                    size: LOB_FLASH,
+                },
+                FLASH_TIME * 1.4,
+            );
+        }
         self.sounds.push(Sound::Lob {
             at: from,
             set: self.launcher.feel.sound_set,
@@ -7206,6 +7234,13 @@ impl Combat {
                 .map_or(Vec3::new(0.0, (lo.y + hi.y) * 0.5, hi.z), |(p, _)| p),
         };
         let from = body.transform_point3(local);
+        // Its flash is turned as the node its weapon names for it is
+        // (`MuzzleFlashHardpoint`, 0x82283A10): a SAM box's nodes lie on
+        // their backs, so that its back blast goes out behind.
+        let flash_turn = v
+            .spec
+            .flash_turn(m.weapon.feel.flash_hardpoint, node, v.turret, &v.aims)
+            .map(|q| body.to_scale_rotation_translation().1 * q);
         let hers = goal.is_none();
         let goal = goal.unwrap_or_else(|| Self::aim_point(f.physics, f.people, f.player, Some(id)));
         let forward = body.transform_vector3(Vec3::Z).normalize_or(Vec3::Z);
@@ -7221,6 +7256,7 @@ impl Combat {
             Some(b) if to_goal.angle_between(b) > LAID => b,
             _ => to_goal,
         };
+        let flash_turn = flash_turn.or_else(|| fx_turn(aim));
         let w = &m.weapon;
         if self.ripple == 1 {
             eprintln!(
@@ -7309,7 +7345,13 @@ impl Combat {
                     }
                 }
                 let case = case_behind(f.arsenal, w.model, from, aim);
-                self.gun_fired(Some(w.feel), (from, case), aim, MG_FLASH, None);
+                self.gun_fired(
+                    Some(w.feel),
+                    (from, case),
+                    (aim, flash_turn),
+                    MG_FLASH,
+                    None,
+                );
             }
             m2_engine::weapons::Flight::Lobbed => {
                 let speed = ammo.velocity.max(1.0);
@@ -7322,6 +7364,7 @@ impl Combat {
                     gravity: Some(ammo.gravity),
                     blast: ammo.burst(),
                 });
+                self.flash_fx(Some(w.feel), from, flash_turn);
                 self.sounds.push(Sound::Lob {
                     at: from,
                     set: w.feel.sound_set,
@@ -7362,14 +7405,16 @@ impl Combat {
                     noise: ammo.noise,
                     wobble: None,
                 });
-                self.effect(
-                    Effect::Flash {
-                        at: from,
-                        dir: aim,
-                        size: MG_FLASH,
-                    },
-                    FLASH_TIME,
-                );
+                if !self.flash_fx(Some(w.feel), from, flash_turn) {
+                    self.effect(
+                        Effect::Flash {
+                            at: from,
+                            dir: aim,
+                            size: MG_FLASH,
+                        },
+                        FLASH_TIME,
+                    );
+                }
                 self.sounds.push(Sound::Launch {
                     at: from,
                     set: w.feel.sound_set,
@@ -8110,29 +8155,33 @@ impl Combat {
             if let Some(v) = f.vehicles.get_mut(i) {
                 v.fired += 1;
             }
-            self.effect(
-                Effect::Flash {
-                    at: from,
-                    dir: aim,
-                    size: CANNON_FLASH,
-                },
-                burn,
-            );
-            self.effect(
-                Effect::Fire {
-                    at: from + aim * 0.8,
-                    size: CANNON_FIREBALL,
-                },
-                burn,
-            );
-            self.effect(
-                Effect::Smoke {
-                    at: from + aim * 1.5,
-                    size: 1.5,
-                },
-                1.5,
-            );
-            self.show_fx(fx::CANNON, from + aim * 0.8);
+            // Its own gun's flash, along the barrel; the alpha's stand-ins
+            // only where the data names none.
+            let feel = gun.and_then(|g| self.feels.get(&g.weapon).copied());
+            if !self.flash_fx(feel, from, fx_turn(barrel)) {
+                self.effect(
+                    Effect::Flash {
+                        at: from,
+                        dir: aim,
+                        size: CANNON_FLASH,
+                    },
+                    burn,
+                );
+                self.effect(
+                    Effect::Fire {
+                        at: from + aim * 0.8,
+                        size: CANNON_FIREBALL,
+                    },
+                    burn,
+                );
+                self.effect(
+                    Effect::Smoke {
+                        at: from + aim * 1.5,
+                        size: 1.5,
+                    },
+                    1.5,
+                );
+            }
             self.sounds.push(Sound::Cannon {
                 at: from,
                 set: gun
@@ -8199,7 +8248,13 @@ impl Combat {
                 );
             }
             let case = case_behind(f.arsenal, w.model, from, aim);
-            self.gun_fired(Some(w.feel), (from, case), aim, MG_FLASH, None);
+            self.gun_fired(
+                Some(w.feel),
+                (from, case),
+                (aim, fx_turn(barrel)),
+                MG_FLASH,
+                None,
+            );
         } else {
             if coax {
                 self.mg_reload = TANK_MG_GAP;
@@ -8210,7 +8265,7 @@ impl Combat {
             let hit = cast_shot(f.physics, f.people, from, aim, reach, None, Some(id));
             // A vehicle's machine gun with no template read: the alpha's
             // own flash and the rifle's shot.
-            self.gun_fired(None, (from, None), aim, MG_FLASH, None);
+            self.gun_fired(None, (from, None), (aim, None), MG_FLASH, None);
             if let Some((_, Some(j))) = hit {
                 let soldier = f.people.npcs[j].soldier;
                 if f.people.npcs[j].hurt(MG_DAMAGE, aim * SHOT_PUSH) && soldier {
@@ -13729,7 +13784,9 @@ mod tests {
             gun: Some(gun),
             ..VehicleTuning::default()
         });
-        let id = physics.add_vehicle(&spec, Vec3::new(0.0, 0.1, 0.0), 0.0);
+        // Facing a quarter round from the world's +Z.
+        let yaw = std::f32::consts::FRAC_PI_2;
+        let id = physics.add_vehicle(&spec, Vec3::new(0.0, 0.1, 0.0), yaw);
         physics.step(dt);
         let mut vehicles = vec![ParkedVehicle {
             spec,
@@ -13767,6 +13824,7 @@ mod tests {
             gun.weapon,
             Feel {
                 sound_set: Some(0x40b7_1f4e),
+                flash: Some(0x8000_8021),
                 ..Feel::default()
             },
         );
@@ -13774,6 +13832,7 @@ mod tests {
             fire: true,
             ..Trigger::default()
         };
+        let mut flashes = Vec::new();
         // Two seconds of holding the trigger: two shells, then none.
         let mut shots = 0;
         for _ in 0..120 {
@@ -13786,6 +13845,7 @@ mod tests {
                 explosives: &mut [],
             };
             combat.step(&mut field, fire, dt);
+            flashes.append(&mut combat.game_fx);
             let sounds = combat.take_sounds();
             shots += sounds
                 .iter()
@@ -13801,6 +13861,16 @@ mod tests {
                 .count();
         }
         assert_eq!(shots, 2);
+        // Each with its own gun's muzzle flash, blowing along the barrel
+        // (#1541: it showed the recoilless rifle's, turned as the world is).
+        flashes.retain(|fx| fx.template == FxTemplate::Id(0x8000_8021));
+        assert_eq!(flashes.len(), 2);
+        let body = physics.vehicle_transform(id).expect("the tank");
+        let barrel = body.transform_vector3(Vec3::Z);
+        for fx in &flashes {
+            let way = fx.turn.expect("turned") * Vec3::Z;
+            assert!(way.angle_between(barrel) < 0.1, "{way} {barrel}");
+        }
         assert_eq!(vehicles[0].rounds(), Some(0));
         // A tank's template: heavy armour, thrown a fifth as far by blasts
         // (no damage table here, so a blast does all its damage: five

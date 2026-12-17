@@ -2384,6 +2384,9 @@ struct Thread {
     /// The language archive: the HUD's localised textures (the fanfares'
     /// titles and borders are only there, as `<name>_english`).
     language: Option<AssetSource<BufReader<File>>>,
+    /// The loading screens' archive ([`crate::loading::WAD`]): the save
+    /// icon's skull is only there.
+    loading: Option<AssetSource<BufReader<File>>>,
     fonts: BTreeMap<String, Font>,
     /// Fonts the text widgets name, looked for (read, or found missing).
     fonts_tried: HashSet<String>,
@@ -2479,9 +2482,13 @@ impl Thread {
             .map_err(|e| e.to_string())
             .and_then(|mut w| GameData::read(&mut w).map_err(|e| e.to_string()))?;
         let mut assets = AssetSource::new(open()?).map_err(|e| e.to_string())?;
-        let language = File::open(data.join(LANGUAGE_WAD))
-            .ok()
-            .and_then(|f| AssetSource::new(BufReader::new(f)).ok());
+        let beside = |wad: &str| {
+            File::open(data.join(wad))
+                .ok()
+                .and_then(|f| AssetSource::new(BufReader::new(f)).ok())
+        };
+        let language = beside(LANGUAGE_WAD);
+        let loading = beside(crate::loading::WAD);
         let movies = Movies {
             assets: AssetSource::new(open()?).map_err(|e| e.to_string())?,
             libraries: HashMap::new(),
@@ -2519,7 +2526,14 @@ impl Thread {
         }
         if mode == Mode::Shell {
             crate::shell::open(&mut mission)?;
-            return Ok(Self::new(mission, assets, language, fonts, movies, mode));
+            return Ok(Self::new(
+                mission,
+                assets,
+                [language, loading],
+                fonts,
+                movies,
+                mode,
+            ));
         }
         // What `MrxGuiPda` posts for the contracts to hear ([`HUD_POSTS`]).
         mission.relay_posts(HUD_POSTS);
@@ -2571,7 +2585,7 @@ impl Thread {
         // movies' load callbacks (the PDA's closes it, `_FinishLoadAndClose`;
         // left open, the support menu won't open over it).
         gui_runtime::tick(mission.lua(), 0.0);
-        let mut thread = Self::new(mission, assets, language, fonts, movies, mode);
+        let mut thread = Self::new(mission, assets, [language, loading], fonts, movies, mode);
         thread.hero = hero.map(|(h, _)| h);
         Ok(thread)
     }
@@ -2579,7 +2593,7 @@ impl Thread {
     fn new(
         mission: Mission,
         assets: AssetSource<BufReader<File>>,
-        language: Option<AssetSource<BufReader<File>>>,
+        [language, loading]: [Option<AssetSource<BufReader<File>>>; 2],
         fonts: BTreeMap<String, Font>,
         movies: Movies,
         mode: Mode,
@@ -2592,6 +2606,7 @@ impl Thread {
             hero: None,
             assets,
             language,
+            loading,
             fonts,
             fonts_tried: HashSet::new(),
             tried: HashSet::new(),
@@ -3258,7 +3273,8 @@ impl Thread {
         }
     }
 
-    /// Texture `hash` from the archive (or the language archive).
+    /// Texture `hash` from the archive (or the language archive, or the
+    /// loading screens').
     fn decode(&mut self, hash: u32, log: &mut Vec<String>) -> Option<Image> {
         // A gradient's texture is made, not read.
         let made = MADE_GRADIENTS.with_borrow(|m| m.get(&hash).cloned());
@@ -3270,9 +3286,10 @@ impl Thread {
             });
         }
         let found = self.assets.texture(hash, MAX_TEXTURE).or_else(|e| {
-            self.language
-                .as_mut()
-                .and_then(|l| l.texture(hash, MAX_TEXTURE).ok())
+            [&mut self.language, &mut self.loading]
+                .into_iter()
+                .flatten()
+                .find_map(|l| l.texture(hash, MAX_TEXTURE).ok())
                 .ok_or(e)
         });
         match found {
@@ -7364,6 +7381,48 @@ mod tests {
         assert_eq!(stinger_place([1.0, -1.0], 4.0 / 3.0), [640.0, 480.0]);
         let [x, y] = stinger_place([1.0, -1.0], 16.0 / 9.0);
         assert!((x - 746.67).abs() < 0.01 && y == 480.0, "{x} {y}");
+    }
+
+    /// With `M2_INSTALL` set: the save icon's skull and "Saving" come up
+    /// left of the objective box and clear of it, and go again (#1548).
+    /// CPU only (`cargo test -p m2-alpha the_save_icon -- --ignored`).
+    #[test]
+    #[ignore = "needs the player's install"]
+    fn the_save_icon_shows_with_its_skull_clear_of_the_objective_box() {
+        use std::time::Duration;
+        let root = std::env::var_os("M2_INSTALL").expect("M2_INSTALL");
+        let install = Install::find(std::path::Path::new(&root)).unwrap();
+        let mut hud = GameHud::start(&install, crate::hero::Hero::Chris, 100.0);
+        let ctx = egui::Context::default();
+        let mut state = HudState {
+            size: [1280.0, 720.0],
+            dt: 1.0 / 30.0,
+            hp: 100.0,
+            ..HudState::default()
+        };
+        let mut run = |state: &HudState, n: u32| {
+            for _ in 0..n {
+                hud.update_and_wait(&ctx, state.clone(), Duration::from_secs(5));
+            }
+            let skull = name_hash("global_loading_skull");
+            let right = hud
+                .prims
+                .iter()
+                .filter(|p| p.texture == Some(skull))
+                .flat_map(|p| p.corners)
+                .map(|c| c[0])
+                .fold(None, |m: Option<f32>, x| Some(m.map_or(x, |m| m.max(x))));
+            let read = hud.textures.get(&skull).is_some_and(Option::is_some);
+            (right, read)
+        };
+        assert_eq!(run(&state, 60).0, None);
+        state.saving = true;
+        let (right, read) = run(&state, 2);
+        // The objective box starts at 396 of 1280.
+        assert!(right.is_some_and(|x| x < 230.0), "{right:?}");
+        assert!(read, "the skull's texture");
+        state.saving = false;
+        assert_eq!(run(&state, 2).0, None);
     }
 
     /// With `M2_INSTALL` set: the game's own HUD scripts, the satellite's

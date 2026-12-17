@@ -1530,6 +1530,10 @@ impl Game {
         if let Some(world) = &mut scene.world {
             let streaming = world.stats().pending > 0;
             let physics = &mut world.physics;
+            let her = scene.player.as_mut().filter(|_| self.on_foot);
+            scene
+                .people
+                .make_solid(physics, her.and_then(|p| solid_hero(p, &self.boarding)));
             let player = scene.player.as_mut().filter(|_| self.on_foot);
             if let Some(player) = player {
                 player.streaming = streaming;
@@ -1670,72 +1674,49 @@ impl Game {
                         && self.combat.manned.is_none()
                         && scene.flights.within(player.character.position).is_none())
                     .then(|| {
-                        self.placed.emplacement_near(
+                        self.placed.in_search(
                             &scene.props,
                             &world.index.template_db,
                             player.character.position,
+                            player.eye(),
+                            player.camera_forward(),
                         )
                     })
-                    .flatten()
-                    .map(|mut m| {
-                        m.barrel = crate::placed::barrel(scene.source.as_mut(), &scene.props, &m);
-                        m
-                    });
+                    .flatten();
                     // Its seat data: got on through its entrance as a
                     // vehicle is (gathered and picked with theirs, and the
                     // ladders'), manned from its seat's hardpoint, turned
                     // and tilted within its seat's `Turret`.
-                    let points = manning.as_ref().and_then(|m| {
-                        crate::placed::seat_points(
-                            scene.source.as_mut(),
-                            &scene.props,
-                            &world.index.template_db,
-                            m,
-                        )
-                    });
+                    let points = manning.as_ref().and_then(|m| m.1);
                     let her = player.character.position;
-                    let manning = match (manning, points) {
-                        (Some(mut m), Some(p)) => m2_engine::seats::in_search(
-                            her,
-                            player.eye(),
-                            player.camera_forward(),
-                            p.entrance,
-                            p.use_distance,
-                            m2_engine::seats::SEARCH_PAD,
-                        )
-                        .then(|| {
-                            if let Some(t) = p.turret {
-                                m.yaw = t.yaw;
-                                m.pitch = t.pitch;
-                                m.turret = crate::placed::turret(
-                                    scene.source.as_mut(),
-                                    &scene.props,
-                                    &m,
-                                    t,
+                    let manning = manning.map(|(mut m, _)| {
+                        m.barrel = crate::placed::barrel(scene.source.as_mut(), &scene.props, &m);
+                        let Some(p) = points else {
+                            return m;
+                        };
+                        if let Some(t) = p.turret {
+                            m.yaw = t.yaw;
+                            m.pitch = t.pitch;
+                            m.turret =
+                                crate::placed::turret(scene.source.as_mut(), &scene.props, &m, t);
+                            if m.turret.is_none() {
+                                eprintln!(
+                                    "placed: emplaced gun {:#x}: its turret's bones are not on its model: it doesn't turn",
+                                    m.entity
                                 );
-                                if m.turret.is_none() {
-                                    eprintln!(
-                                        "placed: emplaced gun {:#x}: its turret's bones are not on its model: it doesn't turn",
-                                        m.entity
-                                    );
-                                }
                             }
-                            m.seat = Some(p.seat);
-                            m.seat_link = Some(p.seat_link);
-                            m
-                        }),
-                        (m, _) => m,
-                    };
-                    let gun =
-                        points
-                            .filter(|_| manning.is_some())
-                            .map(|p| m2_engine::seats::Candidate {
-                                vehicle: EMPLACED,
-                                distance_sq: her.distance_squared(p.entrance),
-                                use_distance: p.use_distance,
-                                upright: true,
-                                offered: true,
-                            });
+                        }
+                        m.seat = Some(p.seat);
+                        m.seat_link = Some(p.seat_link);
+                        m
+                    });
+                    let gun = points.map(|p| m2_engine::seats::Candidate {
+                        vehicle: EMPLACED,
+                        distance_sq: her.distance_squared(p.entrance),
+                        use_distance: p.use_distance,
+                        upright: true,
+                        offered: true,
+                    });
                     let ends = if player.driving.is_none() {
                         self.ladders.gathered(
                             &world.index,
@@ -3368,6 +3349,11 @@ impl Game {
                     key.and_then(|k| self.destruction.health_of(world, &self.scene.props, k));
                 self.scene.people.owners.insert(owner, health);
             }
+            let her = self.scene.player.as_mut().filter(|_| self.on_foot);
+            self.scene.people.make_solid(
+                &mut world.physics,
+                her.and_then(|p| solid_hero(p, &self.boarding)),
+            );
             self.scene.people.update_with_hints(
                 &mut world.physics,
                 &world.index.spawns,
@@ -3724,6 +3710,7 @@ impl Game {
         self.drop_pickups();
         // What the state layers place, as they come and go.
         if let Some(world) = &self.scene.world {
+            self.placed.follow(&mut self.scene.props, &world.physics);
             let new = self.placed.sync(
                 &self.scene.props,
                 &mut self.scene.flights,
@@ -4458,8 +4445,14 @@ impl Game {
                     },
                     None if self.combat.manned.is_none() => self
                         .placed
-                        .emplacement_near(&self.scene.props, db, p.character.position)
-                        .map(|m| {
+                        .in_search(
+                            &self.scene.props,
+                            db,
+                            p.character.position,
+                            p.eye(),
+                            p.camera_forward(),
+                        )
+                        .map(|(m, _)| {
                             (
                                 word(USE, "Use %s")
                                     .replace("%s", &shown_name(db, strings, m.template, None)),
@@ -6216,14 +6209,23 @@ impl Game {
         let Some(world) = &mut scene.world else {
             return;
         };
-        let keys = world.physics.statics_in_box(crasher.place, crasher.bounds);
+        let touched = world
+            .physics
+            .statics_in_box(crasher.place, crasher.bounds)
+            .into_iter()
+            .map(|key| crate::destruct::Touch {
+                key,
+                at: None,
+                closing: crasher.velocity.length(),
+            })
+            .collect();
         run_into(
             world,
             &mut scene.props,
             &mut self.destruction,
             scene.install.as_ref(),
             crasher,
-            keys,
+            touched,
             (crasher.velocity.length(), "props check's vehicle", None),
         );
     }
@@ -6973,14 +6975,23 @@ fn knock_loose(
             mass,
             sound,
         };
-        let keys = world.physics.vehicle_statics(id);
+        let touched = world
+            .physics
+            .vehicle_static_touches(id)
+            .into_iter()
+            .map(|(key, at, closing)| crate::destruct::Touch {
+                key,
+                at: Some(at),
+                closing,
+            })
+            .collect();
         let (shifted, ploughed) = run_into(
             world,
             props,
             destruction,
             install,
             &crasher,
-            keys,
+            touched,
             (speed, &v.spec.label, bed.map(|b| ((index, id), b))),
         );
         if shifted > 0.0 || ploughed {
@@ -7013,7 +7024,7 @@ fn knock_loose(
 }
 
 /// What `vehicle` does to what it runs into: what its body touched in
-/// the step (`keys`) and what its box meets ([`Destruction::crash`]):
+/// the step (`touched`) and what its box meets ([`Destruction::crash`]):
 /// what its weight breaks comes down, and what comes loose it knocks
 /// loose with the weight and `speed` for it ([`KNOCK_RATIO`]: as fast as
 /// it pushes, pulling against what holds it). Returns the mass it
@@ -7026,16 +7037,20 @@ fn run_into(
     destruction: &mut Destruction,
     install: Option<&Install>,
     vehicle: &Crasher,
-    mut keys: Vec<StaticKey>,
+    mut touched: Vec<crate::destruct::Touch>,
     (speed, label, carrier): (f32, &str, Option<Carrier>),
 ) -> (f32, bool) {
     // A building of a merged batch touched is its own placed object (a
     // shanty town's shack), where it is placed by its own model too.
-    for k in &mut keys {
-        *k = world.as_object(*k);
+    for t in &mut touched {
+        t.key = world.as_object(t.key);
     }
     let mut seen = std::collections::HashSet::new();
-    keys.retain(|k| seen.insert(*k));
+    let mut keys: Vec<StaticKey> = touched
+        .iter()
+        .map(|t| t.key)
+        .filter(|k| seen.insert(*k))
+        .collect();
     let mass = vehicle.mass;
     let mut shifted = 0.0;
     let mut ploughed = false;
@@ -7043,7 +7058,7 @@ fn run_into(
     if let Some(install) = install {
         // What its body touched in the step counts as run into, as
         // what its box meets does.
-        for c in destruction.crash(world, props, install, vehicle, &keys) {
+        for c in destruction.crash(world, props, install, vehicle, &touched) {
             match c {
                 Crashed::Down(key) => {
                     ploughed |= keys.contains(&key);
@@ -11143,6 +11158,23 @@ fn step_fake_wheels(
 /// and hold, even on a hill).
 pub fn driverless_controls() -> VehicleControls {
     VehicleControls::default()
+}
+
+/// Her body, while others can't walk through it
+/// ([`crate::npc::People::make_solid`]): on her feet, riding nothing and
+/// getting into nothing.
+fn solid_hero<'a, B>(
+    player: &'a mut Player,
+    boarding: &Option<B>,
+) -> Option<&'a mut m2_engine::Character> {
+    let free = player.landed
+        && player.driving.is_none()
+        && boarding.is_none()
+        && !player.seated
+        && !player.down
+        && player.ragdoll.is_none();
+    player.character.person = None;
+    free.then_some(&mut player.character)
 }
 
 /// The people in the world's queries this frame: those on foot,
