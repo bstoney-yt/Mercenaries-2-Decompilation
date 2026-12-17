@@ -14684,19 +14684,18 @@ mod tests {
                 hint: None,
                 pellets,
                 aim_ai: 15f32.to_radians(),
-                // Slow enough to be still on their way a tick later.
-                speed: 60.0,
+                speed: 0.0,
                 fall: 0.0,
                 round_model: None,
             };
             let mut combat = Combat::default();
-            combat.npc_shoot_at_for_test(
+            combat.npc_shoot_from_for_test(
                 &mut physics,
                 &mut player,
                 &mut people,
-                &arsenal,
-                &mut vehicles,
+                (&arsenal, &mut vehicles),
                 Some(gun),
+                5.0,
             );
             assert_eq!(rounds(&combat), want);
         }
