@@ -261,6 +261,10 @@ m2-alpha [options]
                          end and log how it comes to rest
   --ragdoll-check        offscreen, no world: the ragdoll (limp body) camera
                          driven by a scripted look; ragdoll-check: PASS or
+  --sea-check            offscreen, no world: the sea over a flat bed, seen
+                         along the water; what lies under it is not white
+                         with foam and a shelf draws no line across it
+                         (sea-check: PASS/FAIL lines and a RESULT line)
   --knockdown-check      offscreen, no world: people knocked down out of 60 of
                          the game's clips; 5 s on, every joint within its
                          ragdoll's limits and nobody folded at the waist;
@@ -279,7 +283,7 @@ m2-alpha [options]
                          scripted right stick against the game's records,
                          camera-check: PASS/FAIL lines and a RESULT line
                          (exit 1 on a failure); kinds: tank, turret, heli,
-                         heli-follow, turret-limits, gunner
+                         heli-follow, turret-limits, gunner, onfoot, close
   --seat-check           with --screenshot (no --drive needed): park a
                          --vehicle (default M151) with a gunner's own
                          entrance near her if none is (trying its models one

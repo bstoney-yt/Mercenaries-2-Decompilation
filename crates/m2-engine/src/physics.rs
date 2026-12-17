@@ -3251,6 +3251,18 @@ pub const BUMP_PUSH: f32 = 1e-4;
 pub const CHARACTER_STRENGTH: f32 = 2500.0;
 
 impl Character {
+    /// The share (0..1) of the line `from` to `to` at which it first meets
+    /// this person's capsule: her camera's body distance
+    /// ([`crate::camera_clear::body_distance`]). That the 360's rays meet
+    /// her walking capsule is inferred.
+    pub fn struck_by(&self, from: Vec3, to: Vec3) -> Option<f32> {
+        use rapier3d::parry::query::RayCast;
+        let half = (self.height * 0.5 - self.radius).max(0.0);
+        let middle = self.position + Vec3::Y * (self.height * 0.5);
+        let ray = r::Ray::new(vector(from - middle), vector(to - from));
+        r::Capsule::new_y(half, self.radius).cast_local_ray(&ray, 1.0, true)
+    }
+
     /// A person-sized capsule standing at `position`.
     pub fn new(position: Vec3) -> Self {
         Self {
@@ -10299,6 +10311,20 @@ impl Physics {
             .query_pipeline_with_filter(paths().predicate(&not_own))
             .cast_ray(&ray, length, true)
             .map(|(_, t)| from + span * (t / length))
+    }
+
+    /// The share (0..1) of the line `from` to `to` at which it first meets
+    /// vehicle `id`'s own bodies: its camera's body distance
+    /// ([`crate::camera_clear::body_distance`]).
+    pub fn strike_vehicle(&self, from: Vec3, to: Vec3, id: VehicleId) -> Option<f32> {
+        let own = self.vehicle_bodies(id);
+        let is_own =
+            |_: r::ColliderHandle, c: &r::Collider| c.parent().is_some_and(|b| own.contains(&b));
+        let ray = r::Ray::new(vector(from), vector(to - from));
+        self.world
+            .query_pipeline_with_filter(r::QueryFilter::default().predicate(&is_own))
+            .cast_ray(&ray, 1.0, true)
+            .map(|(_, t)| t)
     }
 
     /// Vehicle `id`'s chassis body's centre of mass, world.

@@ -780,10 +780,8 @@ fn layer_uv(i: u32, p: vec4<f32>) -> vec2<f32> {
 fn surface(v: Varyings, front: bool) -> vec4<f32> {
     let ground = materials[material_at].maps.w > 0.5;
     let water = materials[material_at].water.x > 0.5;
-    // Water's map is its foam, drifting over world space.
-    let drift = vec2<f32>(0.021, 0.013) * frame.view_dir.w;
-    let base_uv = select(v.uv, v.world_pos.xz * 0.15 + drift, water);
-    let base_texel = base_sample(base_uv);
+    // Water's map is its foam, which it samples for itself below.
+    let base_texel = base_sample(v.uv);
     var base = select(base_texel, vec4<f32>(1.0), water) * vec4<f32>(materials[material_at].color.rgb, surface_opacity(v));
     let ao = materials[material_at].params.z > 0.5 && !ground;
     if ao {
@@ -875,21 +873,21 @@ fn surface(v: Varyings, front: bool) -> vec4<f32> {
             shade = sunlight(v.world_pos, vec3<f32>(0.0, 1.0, 0.0));
         }
         // What lies beneath: the seabed's point from the depth drawn
-        // before the water. Its depth below the surface sets the body
-        // colour (the game looks it up in a depth colour map); the length
-        // of water the eye looks through sets how much of the bed shows.
+        // before the water. How much farther into the view it lies than
+        // the surface is what the game's water shader goes by (its
+        // linear depths' difference), for the body's colour and opacity,
+        // the foam and the fade alike.
         var depth = 1000.0;
         var through = 1000.0;
+        let size = vec2<f32>(textureDimensions(scene_depth));
         let below = textureLoad(scene_depth, vec2<i32>(v.clip.xy), 0);
         if below > 0.0 {
-            let size = vec2<f32>(textureDimensions(scene_depth));
             let ndc = vec2<f32>(v.clip.x / size.x * 2.0 - 1.0, 1.0 - v.clip.y / size.y * 2.0);
             let q = frame.inv_view_proj * vec4<f32>(ndc, below, 1.0);
             let bed = q.xyz / q.w;
             depth = max(v.world_pos.y - bed.y, 0.0);
-            through = distance(v.world_pos, bed);
+            through = max(dot(bed - v.world_pos, frame.view_dir.xyz), 0.0);
         }
-        let lit = surface_sun() * max(dot(n, l), 0.0) * shade;
         // Sun and ambient summed as the game's water shader does (in
         // display values when surfaces are lit so), each scaled by the
         // material's diffuse and ambient colours.
@@ -947,14 +945,27 @@ fn surface(v: Varyings, front: bool) -> vec4<f32> {
             mirror = mix(mirror, seen.rgb * frame.mirror.y, seen.a);
         }
         rgb = (body * opacity * (1.0 - k) + mirror * k) / max(water_alpha, 1e-4);
-        // Foam along the shore, within about 3 m of it as the game's.
-        let pattern = base_texel.a * dot(base_texel.rgb, vec3<f32>(0.3333));
-        // Past a hundred metres or so surf is too fine to see; drawn there
-        // it would outline every shore.
-        let near = 1.0 - smoothstep(40.0, 150.0, dist);
-        let foam = (1.0 - smoothstep(0.0, 3.0, depth)) * pattern * clamp(through * 2.0, 0.0, 1.0) * near;
-        rgb = mix(rgb, lit + ambient_light(vec3<f32>(0.0, 1.0, 0.0)), foam);
-        water_alpha = max(water_alpha, foam);
+        // Foam where the water looked through is thin, gone at 3 m; then
+        // all of it, foam, body and mirror, fades to the scene behind
+        // over the last metre, so the water's edge is soft and what lies
+        // just under the surface shows as itself. From the game's water
+        // shader (`PgWaterFP`, the PC game's shader file): its foam map
+        // twice, over the screen's place bent by the wave plus the
+        // world's, in the light of sun and ambient.
+        let bent = v.clip.xy / size - n.xz * 0.1;
+        let foam_texel = 0.5 * (base_sample((bent + v.world_pos.xz) * 0.1)
+            + base_sample((v.world_pos.xz - bent + 0.5) * 0.15));
+        let foam = clamp(1.0 - 0.33 * through, 0.0, 1.0) * foam_texel.a * 0.85;
+        let foam_color = light_from_display(
+            light_to_display(foam_texel.rgb)
+                * (light_to_display(surface_sun()) * (max(dot(n, l), 0.0) * shade) + ambient_display(n)),
+        );
+        // Laid over what is there already, which lets `1 - water_alpha`
+        // of the scene through.
+        let under = water_alpha * (1.0 - foam);
+        water_alpha = under + foam;
+        rgb = (rgb * under + foam_color * foam) / max(water_alpha, 1e-4);
+        water_alpha = water_alpha * clamp(0.95 * through, 0.0, 1.0);
     } else if materials[material_at].params.y > 0.5 {
         var n = v.normal;
         if !front {

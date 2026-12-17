@@ -120,9 +120,13 @@ rays from 1.5 m over her feet to the eye and to the frustum's corners 1 m
 in front of it, and from those corners to the eye (0x824BCDE8). The
 camera is pulled toward that point by the blocked length, eased by
 sixtieths (0.875 kept pulling in, 0.95 letting out), never closer than
-0.2 m. Ported on foot: `crates/m2-engine/src/camera_clear.rs`, which lists
-what is not ported (the body's own rays, the hold on an obstacle struck
-before, and the value it sets from the clear length).
+0.2 m outside the one followed: nine more rays run in along the camera's
+line at their shape alone (0x82184C10) and the furthest out any of them
+strikes, plus 0.2 m, is the least clear length. It also sets the camera's
+near plane (+0x5D0, to the view's block by 0x824BE628): half the square of
+the clear length past that, from 0.2 m up to 1 m less the pull. Ported:
+`crates/m2-engine/src/camera_clear.rs`, which lists what is not (the hold
+on an obstacle struck before).
 
 Every camera class shares it (the base class's virtual, in all twelve
 camera vtables 0x820EC824..0x820F03CC). For a vehicle the point it sweeps
