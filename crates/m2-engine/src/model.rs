@@ -1581,6 +1581,10 @@ const MORPH_STEP: f32 = 1.0 / 256.0;
 /// at three locators and the collapse's bits.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct StateFx {
+    /// The part whose state it is, by its node's name hash, as
+    /// [`crate::part_runner::Change::machine`] names it (0 for a part with
+    /// no node).
+    pub part: u32,
     pub state: u32,
     pub effect: u32,
     pub at: Option<Vec3>,
@@ -1601,9 +1605,14 @@ impl StateFx {
         states
             .machines
             .iter()
-            .flat_map(|m| m.states.iter().zip(&m.acts))
-            .flat_map(|((state, _), acts)| {
-                acts.emitters.iter().map(|&(effect, at)| Self {
+            .flat_map(|m| {
+                let node = m.node.and_then(|n| model.nodes.get(usize::from(n)));
+                let part = node.map_or(0, |n| n.name_hash);
+                m.states.iter().zip(&m.acts).map(move |s| (part, s))
+            })
+            .flat_map(|(part, ((state, _), acts))| {
+                acts.emitters.iter().map(move |&(effect, at)| Self {
+                    part,
                     state: *state,
                     effect,
                     at: at

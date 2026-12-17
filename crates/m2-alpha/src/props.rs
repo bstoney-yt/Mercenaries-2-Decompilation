@@ -260,8 +260,8 @@ pub struct Props {
     /// (0x82182CE8), the state's commands run (0x82231520).
     due_states: Vec<(u32, u32)>,
     /// The states a message put parts in ([`send_part`](Self::send_part)),
-    /// whose effects start as they are applied: (entity, state, step).
-    due_fx: Vec<(u32, u32, u32)>,
+    /// whose effects start as they are applied: (entity, part, state, step).
+    due_fx: Vec<(u32, u32, u32, u32)>,
     /// Parts sent off as objects of their own, not yet made bodies:
     /// (entity, the part's node, the other node it is made at).
     due_sent: Vec<(u32, u16, Option<u16>, u32)>,
@@ -2319,7 +2319,30 @@ impl Props {
     /// name hash and where, in the world. From the 360 code: one on a
     /// hardpoint the model doesn't have starts nothing (0x8222FA68 returns
     /// when 0x8241E720 finds no node of that name).
+    ///
+    /// Of every part that has the state: for an object all of whose parts
+    /// enter it at once. One part's own are
+    /// [`part_effects`](Self::part_effects).
     pub fn state_effects(&self, entity: u32, state: u32) -> Vec<(u32, Vec3)> {
+        self.effects_of(entity, |fx| fx.state == state)
+    }
+
+    /// What part `part` of `entity`'s model (its node's name hash) starts
+    /// on entering `state`: its own state's commands alone, as the 360
+    /// runs them (0x82231520). Parts often share a state by name (a burning
+    /// tree's five to seven canopies): each starting all of theirs set off
+    /// the square of their number (#1522).
+    pub fn part_effects(&self, entity: u32, part: u32, state: u32) -> Vec<(u32, Vec3)> {
+        self.effects_of(entity, |fx| fx.part == part && fx.state == state)
+    }
+
+    /// Which of `entity`'s model's state effects `wanted` picks: each
+    /// effect template's name hash and where, in the world.
+    fn effects_of(
+        &self,
+        entity: u32,
+        wanted: impl Fn(&m2_engine::StateFx) -> bool,
+    ) -> Vec<(u32, Vec3)> {
         let Some((placed, _)) = self.placed_bounds(entity) else {
             return Vec::new();
         };
@@ -2333,7 +2356,7 @@ impl Props {
         m.gpu
             .state_fx
             .iter()
-            .filter(|fx| fx.state == state)
+            .filter(|fx| wanted(fx))
             .filter_map(|fx| Some((fx.effect, placed.transform_point3(fx.at?))))
             .collect()
     }
@@ -3576,8 +3599,11 @@ impl Props {
         let changes = r.take_changes();
         if !changes.is_empty() {
             self.due_states.push((entity, self.steps));
-            self.due_fx
-                .extend(changes.iter().map(|c| (entity, c.state, self.steps)));
+            self.due_fx.extend(
+                changes
+                    .iter()
+                    .map(|c| (entity, c.machine, c.state, self.steps)),
+            );
         }
         changes
     }
@@ -3606,7 +3632,7 @@ impl Props {
         self.due_states = wait;
         let (fx, wait): (Vec<_>, Vec<_>) = std::mem::take(&mut self.due_fx)
             .into_iter()
-            .partition(|&(_, _, step)| step < now);
+            .partition(|&(_, _, _, step)| step < now);
         self.due_fx = wait;
         let mut done = HashSet::new();
         for (e, sent) in ready {
@@ -3665,7 +3691,7 @@ impl Props {
         }
         self.send_off(physics);
         fx.into_iter()
-            .flat_map(|(e, state, _)| self.state_effects(e, state))
+            .flat_map(|(e, part, state, _)| self.part_effects(e, part, state))
             .collect()
     }
 
@@ -4392,6 +4418,57 @@ mod tests {
             focus,
             75.0
         ));
+    }
+
+    /// A burning tree's canopies share their state's name: one entering it
+    /// starts its own fire, not all of theirs (#1522: five canopies started
+    /// 25 fires, and their sound 25 times at one spot).
+    #[test]
+    fn a_part_entering_a_state_starts_its_own_effects_alone() {
+        const BURNS: u32 = 0x4c88_281b;
+        let mut gpu = crate::npc::tests::empty_model();
+        gpu.state_fx = Arc::new(
+            (1..=5)
+                .map(|part| m2_engine::StateFx {
+                    part,
+                    state: BURNS,
+                    effect: 0x100 + part,
+                    at: Some(Vec3::new(part as f32, 0.0, 0.0)),
+                })
+                .collect(),
+        );
+        let mut props = Props::default();
+        props.shown.insert(
+            1,
+            Prop {
+                model: 7,
+                position: Vec3::new(30.0, 0.0, 0.0),
+                rotation: Quat::IDENTITY,
+                wrecked: false,
+                template: 0,
+                named: false,
+                preset: Default::default(),
+            },
+        );
+        props.models.insert(
+            7,
+            Some(PropModel {
+                gpu,
+                collision: None,
+                breakup: None,
+                sent_off: None,
+                members: Vec::new(),
+                gate: None,
+                wind: None,
+            }),
+        );
+        assert_eq!(
+            props.part_effects(1, 3, BURNS),
+            [(0x103, Vec3::new(33.0, 0.0, 0.0))]
+        );
+        let all: usize = (1..=5).map(|p| props.part_effects(1, p, BURNS).len()).sum();
+        assert_eq!(all, 5);
+        assert_eq!(props.state_effects(1, BURNS).len(), 5);
     }
 
     /// A palm with wind parts shows its still set until a helicopter's

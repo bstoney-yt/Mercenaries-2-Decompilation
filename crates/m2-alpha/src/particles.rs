@@ -228,7 +228,6 @@ impl ParticleDraw {
         let mut created = Vec::new();
         for fx in asked {
             // The effects this one starts, to be turned to its frame.
-            let started_from = self.sim.running();
             let (label, id) = match &fx.template {
                 FxTemplate::Id(id) => (format!("{id:08x}"), Some(*id)),
                 FxTemplate::Name(n) => {
@@ -331,6 +330,12 @@ impl ParticleDraw {
                     (None, Some(run)) => self.sim.spawn_run(&self.lib, h, fx.at, run, 1.0),
                     (None, None) => self.sim.spawn(&self.lib, h, fx.at, 0.0, 1.0),
                 };
+                if let Some(turn) = fx.turn {
+                    self.sim.turn_from(before, turn);
+                    if let Some(key) = fx.hold {
+                        self.sim.turn_held(key, h, turn);
+                    }
+                }
                 if let Some((owner, at, turn)) = fx.owner {
                     if let FxTemplate::Hash(t) = fx.template {
                         let list = self.owned.entry((owner, t)).or_default();
@@ -356,7 +361,7 @@ impl ParticleDraw {
             if first && tree.len() > 1 {
                 let named: Vec<String> = tree[1..]
                     .iter()
-                    .map(|(c, at)| {
+                    .map(|(c, at, _)| {
                         let n = templates
                             .names
                             .get(c)
@@ -367,7 +372,7 @@ impl ParticleDraw {
                     .collect();
                 eprintln!("links: {label} sets off {}", named.join(", "));
             }
-            for (k, &(child, offset)) in tree.iter().enumerate() {
+            for (k, &(child, offset, link_turn)) in tree.iter().enumerate() {
                 let at = fx.at + fx.turn.map_or(offset, |t| t * offset);
                 if k > 0 {
                     for &h in self.lib.of_template(child) {
@@ -376,6 +381,12 @@ impl ParticleDraw {
                             Some(key) => self.sim.hold(&self.lib, key, h, at, 1.0),
                             None => self.sim.spawn(&self.lib, h, at, 0.0, 1.0),
                         };
+                        // Turned as its link has it, in its parent's frame.
+                        let turn = fx.turn.unwrap_or(Quat::IDENTITY) * link_turn;
+                        self.sim.turn_from(before, turn);
+                        if let Some(key) = fx.hold {
+                            self.sim.turn_held(key, h, turn);
+                        }
                         // A child rides at its offset from its parent.
                         if let Some((owner, local, turn)) = fx.owner {
                             if let FxTemplate::Hash(t) = fx.template {
@@ -384,8 +395,11 @@ impl ParticleDraw {
                                     list.push(h);
                                 }
                             }
-                            self.sim
-                                .attach(before, owner, (local + turn * offset, turn));
+                            self.sim.attach(
+                                before,
+                                owner,
+                                (local + turn * offset, turn * link_turn),
+                            );
                         }
                     }
                 }
@@ -424,12 +438,6 @@ impl ParticleDraw {
                         key,
                         since_call: 0.0,
                     }),
-                }
-            }
-            if let Some(turn) = fx.turn {
-                self.sim.turn_from(started_from, turn);
-                if let Some(key) = fx.hold {
-                    self.sim.turn_held(key, turn);
                 }
             }
         }
@@ -728,21 +736,90 @@ impl ParticleDraw {
 /// goes deeper than three on the explosions looked at.
 const LINK_DEPTH: usize = 3;
 
-/// Template `id` and everything its links set off, each with its offset
-/// from `id` (offsets add down the chain), `id` first, each template once.
+/// `--back-blast-check`: the RPG's shot effect
+/// (`global_particle_muzzleflash_rpg`) set off from the install's records
+/// as [`crate::combat`] does on a shot, offscreen and without a world,
+/// level along four ways and 45 degrees up. Its back blast
+/// (`global_particle_shellrpg`, which the flash links) must blow straight
+/// out of the back of the tube. Prints `back-blast-check: PASS ...` or
+/// `FAIL ...` lines and `back-blast-check: RESULT PASS` (or `FAIL`);
+/// whether all passed.
+pub fn back_blast_check(install: &m2_engine::Install) -> anyhow::Result<bool> {
+    use crate::combat::{fx, fx_turn};
+    let mut source = install.open_world()?;
+    let (templates, _) = Templates::read(&mut source, &Default::default());
+    let mut backend = m2_render::NullBackend::new();
+    let mut draw = ParticleDraw::load(
+        &mut backend,
+        &mut MaterialCache::default(),
+        &mut source,
+        &templates,
+    )?;
+    let blast = templates
+        .names
+        .iter()
+        .find(|(_, n)| n.eq_ignore_ascii_case("global_particle_shellrpg"))
+        .and_then(|(id, _)| draw.lib.of_template(*id).first().copied())
+        .context("the RPG's back blast")?;
+    let mut ok = true;
+    for dir in [
+        Vec3::Z,
+        Vec3::X,
+        Vec3::NEG_Z,
+        Vec3::NEG_X,
+        (Vec3::Z + Vec3::Y).normalize(),
+    ] {
+        draw.sim.clear();
+        draw.take(
+            vec![GameFx {
+                template: FxTemplate::Name(fx::BACK_BLAST.to_owned()),
+                at: Vec3::ZERO,
+                hold: None,
+                turn: fx_turn(dir),
+                owner: None,
+                surface: None,
+            }],
+            &templates,
+        );
+        // Two frames: the burst is out, and gravity has not bent it.
+        for _ in 0..2 {
+            draw.sim.step(&draw.lib, 1.0 / 60.0);
+        }
+        let (way, n) = draw.sim.drift(blast);
+        let off = way.angle_between(-dir).to_degrees();
+        let pass = n > 0 && off < 10.0;
+        ok &= pass;
+        eprintln!(
+            "back-blast-check: {} shot along {dir:.2?}: {n} particles at {:.1} m/s along {:.2?}, {off:.0} degrees off straight back (allowed 10)",
+            if pass { "PASS" } else { "FAIL" },
+            way.length(),
+            way.normalize_or_zero(),
+        );
+    }
+    eprintln!(
+        "back-blast-check: RESULT {}",
+        if ok { "PASS" } else { "FAIL" }
+    );
+    Ok(ok)
+}
+
+/// Template `id` and everything its links set off, each with its place and
+/// turn in `id`'s frame (each link's is in its parent's), `id` first, each
+/// template once.
 pub(crate) fn link_tree(
     id: u32,
     links: &HashMap<u32, Vec<m2_engine::lights::Link>>,
-) -> Vec<(u32, Vec3)> {
-    let mut out = vec![(id, Vec3::ZERO)];
-    let mut level = vec![(id, Vec3::ZERO)];
+) -> Vec<(u32, Vec3, Quat)> {
+    let mut out = vec![(id, Vec3::ZERO, Quat::IDENTITY)];
+    let mut level = out.clone();
     for _ in 0..LINK_DEPTH {
         let mut next = Vec::new();
-        for (t, at) in level {
+        for (t, at, turn) in level {
             for l in links.get(&t).map_or(&[][..], Vec::as_slice) {
-                if out.iter().all(|&(c, _)| c != l.child) {
-                    out.push((l.child, at + l.offset));
-                    next.push((l.child, at + l.offset));
+                if out.iter().all(|&(c, ..)| c != l.child) {
+                    let placed = (l.child, at + turn * l.offset, turn * l.turn);
+                    out.push(placed);
+                    next.push(placed);
                 }
             }
         }
@@ -879,7 +956,11 @@ mod tests {
     #[test]
     fn a_templates_links_set_off_a_tree_each_once() {
         use m2_engine::lights::Link;
-        let link = |child, offset| Link { child, offset };
+        let link = |child, offset| Link {
+            child,
+            offset,
+            turn: Quat::IDENTITY,
+        };
         let links = HashMap::from([
             (
                 1,
@@ -895,14 +976,40 @@ mod tests {
         assert_eq!(
             link_tree(1, &links),
             vec![
-                (1, Vec3::ZERO),
-                (2, Vec3::ZERO),
-                (3, Vec3::Y * 2.0),
-                (4, Vec3::ZERO),
-                (5, Vec3::X),
+                (1, Vec3::ZERO, Quat::IDENTITY),
+                (2, Vec3::ZERO, Quat::IDENTITY),
+                (3, Vec3::Y * 2.0, Quat::IDENTITY),
+                (4, Vec3::ZERO, Quat::IDENTITY),
+                (5, Vec3::X, Quat::IDENTITY),
             ]
         );
-        assert_eq!(link_tree(9, &links), vec![(9, Vec3::ZERO)]);
+        assert_eq!(link_tree(9, &links), vec![(9, Vec3::ZERO, Quat::IDENTITY)]);
+    }
+
+    /// The RPG's flash (1) links its back blast (2) 1 m behind it, turned a
+    /// quarter about x (from samples): the blast's +Y, the way its
+    /// particles go, points back out of the tube. What that one links is
+    /// placed in its turned frame.
+    #[test]
+    fn a_link_turns_what_it_sets_off() {
+        use m2_engine::lights::Link;
+        let h = std::f32::consts::FRAC_1_SQRT_2;
+        let back = Link {
+            child: 2,
+            offset: Vec3::NEG_Z,
+            turn: Quat::from_xyzw(h, 0.0, 0.0, -h),
+        };
+        let on = Link {
+            child: 3,
+            offset: Vec3::Y,
+            turn: Quat::IDENTITY,
+        };
+        let links = HashMap::from([(1, vec![back]), (2, vec![on])]);
+        let tree = link_tree(1, &links);
+        let (_, at, turn) = tree[1];
+        assert_eq!(at, Vec3::NEG_Z);
+        assert!((turn * Vec3::Y).distance(Vec3::NEG_Z) < 1e-5);
+        assert!(tree[2].1.distance(Vec3::NEG_Z * 2.0) < 1e-5);
     }
 
     /// A 12-times-white flash 6 m across lights smoke beside it fully,

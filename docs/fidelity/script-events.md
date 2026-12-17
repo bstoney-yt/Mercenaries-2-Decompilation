@@ -254,11 +254,8 @@ clock object at `*0x8313418C` holds them:
 
 Still different:
 
-- Invented: an index past the table answers nil, and the GUI's four
-  names the port fires itself (`TogglePDA`, `PlayerCashChanged`,
-  `ShowSaveIcon`, `HideSaveIcon`) stay `Event` names. On the 360 they
-  are the engine's own GUI event tables (`EventType`), which
-  `Widget:SetEventHandler` files under `WidgetManager.WidgetEventIndex`.
+- Invented: an index past the table answers nil. (The screen's own events,
+  such as `TogglePDA`, are no kinds: [hud.md](hud.md).)
 - `AirstrikeDeliveryReady` and the gates' opening, sticking and coming
   loose are not posted (no script in vz.wad waits for the first; the
   port's gates open and shut at once), and nothing was found that posts

@@ -1171,14 +1171,16 @@ impl Game {
                     .kick((self.scope_draw >> 8) as f32 / (1u32 << 24) as f32);
             }
             b.step([intent.look.x, intent.look.y], 0.0, zoom, dt);
-            // Her aim is the scope's line: the crosshair's lift taken off
-            // her pitch ([`crate::player::Player::aim_forward`]).
-            let (yaw, pitch) = b.camera.view_angles();
-            player.yaw = yaw;
-            player.pitch = pitch - crate::player::ON_FOOT_AIM_LIFT;
             intent.look = Default::default();
         }
         player.lens = lens_step(player.lens, feel, aiming, dt);
+        // Her aim is the scope's line: the reticle's lift, by the lens as
+        // it is now, taken off her pitch
+        // ([`crate::player::Player::aim_forward`]).
+        if let Some((yaw, pitch)) = player.scope.as_ref().map(|b| b.camera.view_angles()) {
+            player.yaw = yaw;
+            player.pitch = pitch - player.reticle_lift();
+        }
         if let Some(f) = feel.filter(|_| aiming) {
             intent.look.x *= f.aim_look[0];
             intent.look.y *= f.aim_look[1];
@@ -1584,7 +1586,7 @@ impl Game {
                         );
                         match place {
                             Some((at, facing)) => {
-                                player.stand_up_aboard(at, facing);
+                                player.stand_up_aboard(physics, at, facing);
                                 self.deck_watch = Some((i, 0.0));
                             }
                             None => get_out(physics, v, seat, player),
@@ -7187,7 +7189,7 @@ fn spawned(asked: &[combat::GameFx], db: &Templates) -> Vec<u32> {
 fn with_links(id: u32, db: &Templates) -> Vec<u32> {
     crate::particles::link_tree(id, &db.links)
         .into_iter()
-        .map(|(child, _)| child)
+        .map(|(child, ..)| child)
         .collect()
 }
 
@@ -8983,7 +8985,7 @@ pub(crate) fn death_exit(
     } else {
         at.transform_point3(v.spec.seat.unwrap_or(Vec3::ZERO))
     };
-    player.step_out_at(place);
+    player.step_out_at(physics, place);
     player.character.velocity = Vec3::ZERO;
     player.driving = None;
     player.chase_target = None;
@@ -9181,7 +9183,7 @@ pub(crate) fn get_out_at(
     facing: f32,
 ) {
     get_out(physics, v, seat, player);
-    player.step_out_at(place);
+    player.step_out_at(physics, place);
     player.facing = facing;
     eprintln!(
         "boarding: out of the {} where her clip ends, at {:.2?}",
@@ -9246,7 +9248,7 @@ pub(crate) fn get_out(
                 player.launch(place, Vec3::ZERO);
                 eprintln!("exit: {:.1} m up, she falls", over.unwrap_or(f32::INFINITY));
             } else {
-                player.step_out_at(place);
+                player.step_out_at(physics, place);
             }
         }
         let f = at.transform_vector3(Vec3::Z);
@@ -10280,6 +10282,7 @@ mod tests {
     fn a_blast_and_what_it_links_to_are_spawned_for_their_lights() {
         let mut db = m2_engine::Templates::default();
         let link = |child| m2_engine::lights::Link {
+            turn: m2_math::glam::Quat::IDENTITY,
             child,
             offset: Vec3::ZERO,
         };
