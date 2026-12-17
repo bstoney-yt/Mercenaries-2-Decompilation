@@ -5400,7 +5400,9 @@ impl Combat {
             m2_engine::weapons::Flight::Round => {}
             m2_engine::weapons::Flight::Lobbed => {
                 let goal = Self::aim_point(f.physics, f.people, f.player, None);
-                let speed = ammo.velocity.max(1.0);
+                // With the player's boost, as from her hands: the gun is
+                // marked hers while she has its seat (0x8242E380).
+                let speed = ammo.human_speed().max(1.0);
                 let velocity = lob_round(from, goal, speed, ammo.gravity).unwrap_or(aim * speed);
                 self.projectiles.push(Projectile::Round {
                     at: from,
@@ -5419,7 +5421,7 @@ impl Combat {
             _ => {
                 self.projectiles.push(Projectile::Rocket {
                     at: from,
-                    velocity: aim * ammo.velocity.max(1.0),
+                    velocity: aim * ammo.human_speed().max(1.0),
                     flown: 0.0,
                     shell: false,
                     model: None,
@@ -6087,6 +6089,40 @@ impl Combat {
         self.projectiles
             .iter()
             .any(|p| matches!(p, Projectile::Army { .. }))
+    }
+
+    /// One shot of vehicle `i`'s main weapon of armed seat `seat`
+    /// ([`armed_seats`]' index), for `--vehicle-round-check`: hers, or an
+    /// AI gunner's at `goal`. Where the shell or rocket it fires is, and
+    /// its velocity.
+    pub(crate) fn seat_shot(
+        &mut self,
+        f: &mut Field<'_>,
+        i: usize,
+        seat: usize,
+        goal: Option<Vec3>,
+    ) -> Option<(Vec3, Vec3)> {
+        self.projectiles.clear();
+        if goal.is_some() {
+            self.fire_mount(f, i, seat, 0, goal);
+        } else {
+            self.seat = seat;
+            if !self.mounted_fire(f, i, 0) {
+                self.vehicle_fire(f, i, false);
+            }
+        }
+        self.heavy_rounds().next()
+    }
+
+    /// The shells, rockets and lobbed rounds in flight: where, and their
+    /// velocity.
+    pub(crate) fn heavy_rounds(&self) -> impl Iterator<Item = (Vec3, Vec3)> + '_ {
+        self.projectiles.iter().filter_map(|p| match *p {
+            Projectile::Rocket { at, velocity, .. } | Projectile::Round { at, velocity, .. } => {
+                Some((at, velocity))
+            }
+            _ => None,
+        })
     }
 
     /// One pull of her gun `rifle`, for `--soldier-round-check`.
@@ -7235,6 +7271,12 @@ impl Combat {
         }
         let ammo = w.ammo;
         self.firing = ammo.template;
+        // From the 360 code: whoever takes a seat becomes its gun's holder
+        // (0x8242E380 for a player, 0x822EE8E8 for an AI gunner), and
+        // 0x82286078 marks the gun with the player that holder is, if any
+        // (its +0x1C, looked up in the pool 0x83657FA8). Only her rounds
+        // get `HumanBoost`, shells and rockets too (0x82298208).
+        let speed = m2_engine::weapons::launch_speed(ammo.velocity, ammo.human_boost, hers);
         // From the 360 code: a vehicle's gun fires through the same shot
         // loop as hers (0x82283A10), so each round strays from its aim
         // within the weapon's own cone as it stands, which the round then
@@ -7312,7 +7354,7 @@ impl Combat {
                 self.gun_fired(Some(w.feel), (from, case), aim, MG_FLASH, None);
             }
             m2_engine::weapons::Flight::Lobbed => {
-                let speed = ammo.velocity.max(1.0);
+                let speed = speed.max(1.0);
                 let velocity = lob_round(from, goal, speed, ammo.gravity).unwrap_or(aim * speed);
                 let velocity = Quat::from_rotation_arc(aim, one) * velocity;
                 self.projectiles.push(Projectile::Round {
@@ -7346,7 +7388,7 @@ impl Combat {
                 };
                 self.projectiles.push(Projectile::Rocket {
                     at: from,
-                    velocity: one * ammo.velocity.max(1.0),
+                    velocity: one * speed.max(1.0),
                     flown: 0.0,
                     shell: false,
                     model: None,
@@ -8042,7 +8084,7 @@ impl Combat {
         };
         if cannon && !coax {
             // Its template's rate of fire (45 a minute for the AMX-30's)
-            // and shell speed (72 m/s).
+            // and shell speed.
             self.reload = gun.map_or(CANNON_RELOAD, |g| 60.0 / g.rate_of_fire.max(1.0));
             // Its shell strays as every gun's round does, within its
             // weapon's own cone ([`Combat::mount_stray`]; 0x82283A10).
@@ -8062,7 +8104,12 @@ impl Combat {
                 aim,
                 None,
             );
-            let speed = gun.map_or(SHELL_SPEED, |g| g.velocity.max(1.0));
+            // As hers, with her boost ([`Combat::fire_mount`]): the
+            // AMX-30's 72 m/s twice over.
+            let speed = gun.map_or(SHELL_SPEED, |g| {
+                let boost = self.shells.get(&g.weapon).map_or(1.0, |a| a.human_boost);
+                m2_engine::weapons::launch_speed(g.velocity, boost, true).max(1.0)
+            });
             let burn = gun.and_then(|g| g.flash).unwrap_or(CANNON_FLASH_TIME);
             // Its muzzle flash's own blast (a tank gun's: 150 within 8 m,
             // ahead of the barrel), as the 360 spawns the flash.

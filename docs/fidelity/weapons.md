@@ -154,8 +154,15 @@ A gun has two records:
   same handle finds the camera in the player pool (0x83657FA8) for the
   re-aim below. A soldier's gun has none, so his rounds fly at `Velocity`
   alone (32 to 60 m/s; an RPG's rocket 25). Ported
-  (`m2_engine::weapons::launch_speed`); her vehicles' shells and rockets
-  do not get the boost yet.
+  (`m2_engine::weapons::launch_speed`), for her vehicles' and
+  emplacements' shells and rockets too.
+- **Who marks the gun:** 0x82286078(gun, holder) looks the holder up in
+  the player pool (0x83657FA8; 0 if none) and 0x82285FE0 writes the
+  holder to the gun's +0x18 and that player to its +0x1C, then does the
+  same for the guns linked to it (table 0x83656008). A player's seat
+  control calls it when she takes or changes a seat's gun (0x8242E380),
+  and with no holder when she leaves it (0x8242E268); an AI rider's
+  weapon choice calls it with the rider (0x822EE8E8), who is in no pool.
   `MaxVelocity` does not cap it here. `ControllerVelocity` also holds
   `MinVelocity`, `Accel` and `AccelTime`. Their reader is not traced.
 - **Late start:** the round is moved speed x overshoot along its
