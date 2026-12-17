@@ -50,7 +50,7 @@ pub fn run(install: &Install) -> anyhow::Result<bool> {
             continue;
         };
         let mut combat = Combat::default();
-        combat.round_seen(&spec.ammo, Vec3::ZERO, Vec3::X * RANGE);
+        combat.round_seen(&spec.ammo, (Vec3::ZERO, Vec3::X * RANGE), true);
         combat.fly_tracers(DT);
         // Where it is a tick after it leaves the gun.
         let flying: Vec<(u32, Vec3, Vec3)> = combat

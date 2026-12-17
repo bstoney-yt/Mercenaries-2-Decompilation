@@ -44,7 +44,7 @@ them up and adds the aim assist, which had not been read.
 
 Traced; full details in [weapons.md](weapons.md).
 
-- A round leaves at `Velocity` × `HumanBoost` when a person fires it,
+- A round leaves at `Velocity` × `HumanBoost` when the player fires it (a soldier's: `Velocity` alone),
   starts as far along as the time the shot overshot, and is tested for
   hits each step along the segment it flew (`Projectile_HitTest`
   0x82296940).

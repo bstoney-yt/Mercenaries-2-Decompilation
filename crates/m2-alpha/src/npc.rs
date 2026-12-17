@@ -2412,6 +2412,36 @@ fn driven_walk(start: Vec3, motion: Vec3, position: Vec3, dt: f32) -> Vec3 {
     m2_engine::on_foot::driven_velocity(start, motion, position, dt, false, 0.0, 0.0).with_y(0.0)
 }
 
+/// A model of nothing, for the tests and the scenes without a picture.
+pub(crate) fn empty_model() -> m2_engine::model::GpuModel {
+    let cpu = m2_engine::CpuModel {
+        hash: 0,
+        pieces: Vec::new(),
+        materials: Vec::new(),
+        bounds: (Vec3::ZERO, Vec3::ZERO),
+        skipped_groups: 0,
+        collision: None,
+        members: Vec::new(),
+        hidden: Default::default(),
+        textures: Vec::new(),
+        tiny_members: Vec::new(),
+        sinks: Vec::new(),
+        breakup: None,
+        wreck: None,
+        sent_off: None,
+        parts: None,
+        state_fx: Default::default(),
+        hardpoints: Default::default(),
+        part_states: None,
+        state_messages: Default::default(),
+        looks: None,
+        lamp_nodes: Default::default(),
+    };
+    let mut backend = m2_render::NullBackend::default();
+    let mut materials = m2_engine::MaterialCache::new();
+    m2_engine::model::GpuModel::upload(&mut backend, &mut materials, &cpu).unwrap()
+}
+
 pub fn empty_rig() -> Rig {
     Rig {
         skeleton: std::sync::Arc::new(m2_engine::Skeleton::from_nodes(&[])),
@@ -12847,9 +12877,7 @@ pub(crate) mod tests {
         p
     }
 
-    pub(crate) fn empty_model() -> GpuModel {
-        model_hiding(Default::default())
-    }
+    pub(crate) use super::empty_model;
 
     /// An [`empty_model`] hiding `hidden` of its nodes, intact and wrecked.
     pub(crate) fn model_hiding(hidden: [Vec<bool>; 2]) -> GpuModel {

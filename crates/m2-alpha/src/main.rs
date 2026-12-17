@@ -138,8 +138,10 @@ mod sea_check;
 mod shell;
 mod shopcheck;
 mod social;
+mod soldier_round_check;
 mod sound;
 mod spans;
+mod spray_check;
 mod startup;
 mod strikes;
 mod subtitles;
@@ -149,6 +151,7 @@ mod touch;
 mod touch_break;
 mod traffic;
 mod ui;
+mod vehicle_round_check;
 mod walk_check;
 mod warmup;
 mod winch_check;
@@ -326,6 +329,15 @@ struct Options {
     /// `--round-check`: what is seen of guns' rounds in flight, offscreen
     /// ([`round_check`]).
     round_check: bool,
+    /// `--spray-check`: boats' own spray as they go over open water
+    /// ([`spray_check`]).
+    spray_check: bool,
+    /// `--soldier-round-check`: how fast soldiers' rounds and hers fly
+    /// ([`soldier_round_check`]).
+    soldier_round_check: bool,
+    /// `--vehicle-round-check`: how fast her vehicles' shells and rockets
+    /// fly, and an AI gunner's ([`vehicle_round_check`]).
+    vehicle_round_check: bool,
     /// `--binocular-check`: the binoculars driven by a scripted look and
     /// zoom, offscreen, PASS/FAIL against the 360 ([`binoculars::check`]).
     binocular_check: bool,
@@ -1110,6 +1122,9 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
             "--knockdown-check" => o.knockdown_check = true,
             "--beam-check" => o.beam_check = true,
             "--round-check" => o.round_check = true,
+            "--spray-check" => o.spray_check = true,
+            "--soldier-round-check" => o.soldier_round_check = true,
+            "--vehicle-round-check" => o.vehicle_round_check = true,
             "--binocular-check" => o.binocular_check = true,
             "--back-blast-check" => o.back_blast_check = true,
             "--wreck-blast-check" => {
@@ -2311,11 +2326,32 @@ fn run(
         let pass = round_check::run(install)?;
         errlog::exit(if pass { 0 } else { 1 });
     }
+    if options.soldier_round_check {
+        let Some(install) = &install else {
+            anyhow::bail!("--soldier-round-check needs the game (--install)");
+        };
+        let pass = soldier_round_check::run(install)?;
+        errlog::exit(if pass { 0 } else { 1 });
+    }
+    if options.vehicle_round_check {
+        let Some(install) = &install else {
+            anyhow::bail!("--vehicle-round-check needs the game (--install)");
+        };
+        let pass = vehicle_round_check::run(install)?;
+        errlog::exit(if pass { 0 } else { 1 });
+    }
     if options.sea_check {
         let Some(install) = &install else {
             anyhow::bail!("--sea-check needs the game (--install)");
         };
         let pass = sea_check::run(install)?;
+        errlog::exit(if pass { 0 } else { 1 });
+    }
+    if options.spray_check {
+        let Some(install) = &install else {
+            anyhow::bail!("--spray-check needs the game (--install)");
+        };
+        let pass = spray_check::run(install)?;
         errlog::exit(if pass { 0 } else { 1 });
     }
     if options.knockdown_check {

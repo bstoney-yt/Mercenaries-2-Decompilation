@@ -1752,12 +1752,6 @@ pub enum Effect {
     Smoke { at: Vec3, size: f32 },
     /// A fireball, growing.
     Fire { at: Vec3, size: f32 },
-    /// Spray thrown off a boat's hull: a white puff flying `drift` metres
-    /// over its life, growing and then gone.
-    Spray { at: Vec3, drift: Vec3, size: f32 },
-    /// Churned water behind a boat: a flat white patch on the surface,
-    /// `size` across, spreading.
-    Wake { at: Vec3, size: f32 },
 }
 
 /// One of the game's own particle effects to set off: those a template
@@ -2203,8 +2197,8 @@ struct ArmyRound {
 }
 
 /// How fast a soldier's round flies, m/s: his gun's round's `Velocity`
-/// times `HumanBoost`, no `MaxVelocity` cap, as hers (the 360's launch,
-/// 0x82298208, [`m2_engine::weapons::person_speed`]). Invented: 3000 m/s
+/// alone, as `HumanBoost` is the player's only (the 360's launch,
+/// 0x82298208, [`m2_engine::weapons::launch_speed`]). Invented: 3000 m/s
 /// where his gun's round isn't read, as hers.
 fn army_speed(gun: Option<m2_engine::tuning::HandGun>) -> f32 {
     gun.map(|g| g.speed).filter(|v| *v > 1.0).unwrap_or(3000.0)
@@ -3682,14 +3676,20 @@ impl Combat {
     }
 
     /// Shows a round of `ammo` on its way from `from` to `to`
-    /// ([`Tracer`]).
-    pub fn round_seen(&mut self, ammo: &m2_engine::weapons::Ammo, from: Vec3, to: Vec3) {
+    /// ([`Tracer`]), `hers` or another's
+    /// ([`m2_engine::weapons::launch_speed`]).
+    pub fn round_seen(
+        &mut self,
+        ammo: &m2_engine::weapons::Ammo,
+        (from, to): (Vec3, Vec3),
+        hers: bool,
+    ) {
         let Some(model) = ammo.model else { return };
         let way = to - from;
         self.tracers.push(Tracer {
             at: from,
             dir: way.normalize_or(Vec3::Z),
-            speed: ammo.human_speed().max(1.0),
+            speed: m2_engine::weapons::launch_speed(ammo.velocity, ammo.human_boost, hers).max(1.0),
             left: way.length(),
             model,
         });
@@ -5399,7 +5399,9 @@ impl Combat {
             m2_engine::weapons::Flight::Round => {}
             m2_engine::weapons::Flight::Lobbed => {
                 let goal = Self::aim_point(f.physics, f.people, f.player, None);
-                let speed = ammo.velocity.max(1.0);
+                // With the player's boost, as from her hands: the gun is
+                // marked hers while she has its seat (0x8242E380).
+                let speed = ammo.human_speed().max(1.0);
                 let velocity = lob_round(from, goal, speed, ammo.gravity).unwrap_or(aim * speed);
                 self.projectiles.push(Projectile::Round {
                     at: from,
@@ -5419,7 +5421,7 @@ impl Combat {
             _ => {
                 self.projectiles.push(Projectile::Rocket {
                     at: from,
-                    velocity: aim * ammo.velocity.max(1.0),
+                    velocity: aim * ammo.human_speed().max(1.0),
                     flown: 0.0,
                     shell: false,
                     model: None,
@@ -5493,7 +5495,7 @@ impl Combat {
             self.remarks.push(Remark::Kill(f.people.victim_words(j)));
         }
         self.fired.rifle += 1;
-        self.round_seen(&ammo, from, to);
+        self.round_seen(&ammo, (from, to), true);
         self.gun_fired(
             Some(feel),
             (from, case),
@@ -5756,7 +5758,9 @@ impl Combat {
         // `--homing-check` run: without that, each soldier's rocket killed
         // him).
         let fired_by = n.spawn;
-        let speed = Some(l.ammo.human_speed())
+        // At its `Velocity` alone: a soldier's gun has no player, so no
+        // `HumanBoost` (0x82298208).
+        let speed = Some(l.ammo.velocity)
             .filter(|&v| v > 0.0)
             .unwrap_or(ROCKET_SPEED);
         eprintln!(
@@ -6079,7 +6083,7 @@ impl Combat {
         vehicles: &mut [ParkedVehicle],
         gun: Option<m2_engine::tuning::HandGun>,
     ) {
-        self.npc_shoot_from_for_test(physics, player, people, (arsenal, vehicles), gun, 5.0);
+        self.soldier_shoots_her(physics, player, people, (arsenal, vehicles), gun, 5.0);
         let dt = 1.0 / 60.0;
         for _ in 0..600 {
             if !self.army_rounds_flying() {
@@ -6104,10 +6108,60 @@ impl Combat {
             .any(|p| matches!(p, Projectile::Army { .. }))
     }
 
+    /// One shot of vehicle `i`'s main weapon of armed seat `seat`
+    /// ([`armed_seats`]' index), for `--vehicle-round-check`: hers, or an
+    /// AI gunner's at `goal`. Where the shell or rocket it fires is, and
+    /// its velocity.
+    pub(crate) fn seat_shot(
+        &mut self,
+        f: &mut Field<'_>,
+        i: usize,
+        seat: usize,
+        goal: Option<Vec3>,
+    ) -> Option<(Vec3, Vec3)> {
+        self.projectiles.clear();
+        if goal.is_some() {
+            self.fire_mount(f, i, seat, 0, goal);
+        } else {
+            self.seat = seat;
+            if !self.mounted_fire(f, i, 0) {
+                self.vehicle_fire(f, i, false);
+            }
+        }
+        self.heavy_rounds().next()
+    }
+
+    /// The shells, rockets and lobbed rounds in flight: where, and their
+    /// velocity.
+    pub(crate) fn heavy_rounds(&self) -> impl Iterator<Item = (Vec3, Vec3)> + '_ {
+        self.projectiles.iter().filter_map(|p| match *p {
+            Projectile::Rocket { at, velocity, .. } | Projectile::Round { at, velocity, .. } => {
+                Some((at, velocity))
+            }
+            _ => None,
+        })
+    }
+
+    /// One pull of her gun `rifle`, for `--soldier-round-check`.
+    pub(crate) fn her_shot(&mut self, f: &mut Field<'_>, rifle: Rifle) {
+        self.rifle_rounds.clip = rifle.clip.max(1);
+        self.rifle = rifle;
+        self.player_shoot(f);
+    }
+
+    /// The rounds of guns in hand in flight: whether hers, where, and
+    /// their velocity.
+    pub(crate) fn rounds_in_flight(&self) -> impl Iterator<Item = (bool, Vec3, Vec3)> + '_ {
+        self.projectiles.iter().filter_map(|p| match *p {
+            Projectile::Bullet { at, velocity, .. } => Some((true, at, velocity)),
+            Projectile::Army { at, velocity, .. } => Some((false, at, velocity)),
+            _ => None,
+        })
+    }
+
     /// A soldier `away` metres in front of her fires once at her; his
     /// rounds are left in flight.
-    #[cfg(test)]
-    fn npc_shoot_from_for_test(
+    pub(crate) fn soldier_shoots_her(
         &mut self,
         physics: &mut Physics,
         player: &mut Player,
@@ -6120,7 +6174,7 @@ impl Combat {
         people.npcs.clear();
         people.npcs.push(crate::npc::Npc::new(
             0,
-            &crate::npc::tests::rig(),
+            &crate::npc::empty_rig(),
             player.character.position + Vec3::new(0.0, 0.0, away),
             0.0,
             crate::npc::Brain::Post { facing: 0.0 },
@@ -7247,6 +7301,12 @@ impl Combat {
         }
         let ammo = w.ammo;
         self.firing = ammo.template;
+        // From the 360 code: whoever takes a seat becomes its gun's holder
+        // (0x8242E380 for a player, 0x822EE8E8 for an AI gunner), and
+        // 0x82286078 marks the gun with the player that holder is, if any
+        // (its +0x1C, looked up in the pool 0x83657FA8). Only her rounds
+        // get `HumanBoost`, shells and rockets too (0x82298208).
+        let speed = m2_engine::weapons::launch_speed(ammo.velocity, ammo.human_boost, hers);
         // From the 360 code: a vehicle's gun fires through the same shot
         // loop as hers (0x82283A10), so each round strays from its aim
         // within the weapon's own cone as it stands, which the round then
@@ -7273,7 +7333,7 @@ impl Combat {
                         aim,
                         hit.map(|_| to),
                     );
-                    self.round_seen(&ammo, from, to);
+                    self.round_seen(&ammo, (from, to), hers);
                     let damage = ammo.damage_at(hit.map_or(reach, |h| h.0));
                     let on_props = RIFLE_DAMAGE * damage / CARBINE_ROUND;
                     if let Some((d, Some(j))) = hit
@@ -7330,7 +7390,7 @@ impl Combat {
                 );
             }
             m2_engine::weapons::Flight::Lobbed => {
-                let speed = ammo.velocity.max(1.0);
+                let speed = speed.max(1.0);
                 let velocity = lob_round(from, goal, speed, ammo.gravity).unwrap_or(aim * speed);
                 let velocity = Quat::from_rotation_arc(aim, one) * velocity;
                 self.projectiles.push(Projectile::Round {
@@ -7365,7 +7425,7 @@ impl Combat {
                 };
                 self.projectiles.push(Projectile::Rocket {
                     at: from,
-                    velocity: one * ammo.velocity.max(1.0),
+                    velocity: one * speed.max(1.0),
                     flown: 0.0,
                     shell: false,
                     model: None,
@@ -8063,7 +8123,7 @@ impl Combat {
         };
         if cannon && !coax {
             // Its template's rate of fire (45 a minute for the AMX-30's)
-            // and shell speed (72 m/s).
+            // and shell speed.
             self.reload = gun.map_or(CANNON_RELOAD, |g| 60.0 / g.rate_of_fire.max(1.0));
             // Its shell strays as every gun's round does, within its
             // weapon's own cone ([`Combat::mount_stray`]; 0x82283A10).
@@ -8083,7 +8143,12 @@ impl Combat {
                 aim,
                 None,
             );
-            let speed = gun.map_or(SHELL_SPEED, |g| g.velocity.max(1.0));
+            // As hers, with her boost ([`Combat::fire_mount`]): the
+            // AMX-30's 72 m/s twice over.
+            let speed = gun.map_or(SHELL_SPEED, |g| {
+                let boost = self.shells.get(&g.weapon).map_or(1.0, |a| a.human_boost);
+                m2_engine::weapons::launch_speed(g.velocity, boost, true).max(1.0)
+            });
             let burn = gun.and_then(|g| g.flash).unwrap_or(CANNON_FLASH_TIME);
             // Its muzzle flash's own blast (a tank gun's: 150 within 8 m,
             // ahead of the barrel), as the 360 spawns the flash.
@@ -8197,7 +8262,7 @@ impl Combat {
                 aim,
                 hit.map(|_| to),
             );
-            self.round_seen(&ammo, from, to);
+            self.round_seen(&ammo, (from, to), true);
             let damage = ammo.damage_at(hit.map_or(reach, |h| h.0));
             if let Some((d, Some(j))) = hit
                 && self.round_on_person(
@@ -9518,7 +9583,7 @@ impl Combat {
         }
     }
 
-    fn fly(&mut self, f: &mut Field<'_>, dt: f32) {
+    pub(crate) fn fly(&mut self, f: &mut Field<'_>, dt: f32) {
         let mut blasts: Vec<(Vec3, Option<Blast>, Option<u32>)> = Vec::new();
         // Rounds with no blast that struck something: what they struck
         // takes their own `Damage` ([`Combat::round_strikes`]).
@@ -9796,9 +9861,11 @@ impl Combat {
                 }
                 *at += dir * len;
                 *flown += len;
+                // By its whole step, which was cut short at the world's edge:
+                // it would lie there for good.
                 // Gone out of the world ([`in_world`]), or in the sea
                 // (0x82296940 strikes it).
-                in_world(*at) && !f.physics.water().is_some_and(|w| at.y < w)
+                in_world(next) && !f.physics.water().is_some_and(|w| at.y < w)
             }
             Projectile::Army {
                 at,
@@ -9837,10 +9904,12 @@ impl Combat {
                 }
                 *at += dir * len;
                 *flown += len;
+                // By its whole step, which was cut short at the world's edge:
+                // it would lie there for good.
                 // Gone out of the world ([`in_world`]), or in the sea, as
                 // hers: a soldier's round has no reach of its own either
                 // (0x82296660).
-                in_world(*at) && !f.physics.water().is_some_and(|w| at.y < w)
+                in_world(next) && !f.physics.water().is_some_and(|w| at.y < w)
             }
             Projectile::Round {
                 at,
@@ -14780,7 +14849,7 @@ mod tests {
                 round_model: None,
             };
             let mut combat = Combat::default();
-            combat.npc_shoot_from_for_test(
+            combat.soldier_shoots_her(
                 &mut physics,
                 &mut player,
                 &mut people,
@@ -14810,10 +14879,9 @@ mod tests {
         }
     }
 
-    // A soldier's round flies at its gun's speed (`Velocity` x
-    // `HumanBoost`, 0x82298208): 50 m off, a 100 m/s round reaches her
-    // half a second after it is fired, and a 2400 m/s one (a rifle round's
-    // 300 x 8) on the second 60 Hz step, not the frame it is fired.
+    // A soldier's round flies at its gun's speed (0x82298208): 50 m off, a
+    // 100 m/s round reaches her half a second after it is fired, and a
+    // 2400 m/s one on the second 60 Hz step, not the frame it is fired.
     #[test]
     fn a_soldiers_round_reaches_her_after_its_flight() {
         let dt = 1.0 / 60.0;
@@ -14831,7 +14899,7 @@ mod tests {
             'shots: for _ in 0..200 {
                 let mut combat = Combat::default();
                 let gun = Some(test_rifle(speed));
-                combat.npc_shoot_from_for_test(
+                combat.soldier_shoots_her(
                     &mut physics,
                     &mut player,
                     &mut people,
@@ -14885,7 +14953,7 @@ mod tests {
         for _ in 0..shots {
             let mut people = People::default();
             combat.hp = 100.0;
-            combat.npc_shoot_from_for_test(
+            combat.soldier_shoots_her(
                 &mut physics,
                 &mut player,
                 &mut people,
@@ -15368,6 +15436,58 @@ mod tests {
         }
         assert_eq!(combat.rider_kills, vec![(0, seat)]);
         assert!(combat.rider_spots[0].hp <= 0.0);
+    }
+
+    // A round whose step takes it out of the world is gone with that step
+    // (0x82298CD0), hers and a soldier's: cut short at the world's edge,
+    // they lay there for good.
+    #[test]
+    fn rounds_end_at_the_worlds_edge() {
+        let mut physics = ground();
+        let mut player = Player::new(0.0, 0.0, 0.0, None);
+        let mut people = People::default();
+        let arsenal = Arsenal::default();
+        let mut combat = Combat::default();
+        let at = Vec3::new(0.0, 100.0, WORLD_HALF - 1.0);
+        let velocity = Vec3::Z * 30.0;
+        combat.projectiles.push(Projectile::Bullet {
+            at,
+            velocity,
+            flown: 0.0,
+            shot: Shot {
+                ammo: None,
+                damage: 1.0,
+                firing: 0,
+                round: Round::Bullet,
+            },
+        });
+        combat.projectiles.push(Projectile::Army {
+            at,
+            velocity,
+            flown: 0.0,
+            round: ArmyRound {
+                from: at,
+                spawn: None,
+                shooter: 0,
+                gun: None,
+                at_her: false,
+            },
+        });
+        let mut f = Field {
+            physics: &mut physics,
+            player: &mut player,
+            people: &mut people,
+            vehicles: &mut [],
+            arsenal: &arsenal,
+            explosives: &mut [],
+        };
+        // Half a metre a step: in the world after one, out of it by the third.
+        let mut left = Vec::new();
+        for _ in 0..3 {
+            combat.fly(&mut f, 1.0 / 60.0);
+            left.push(combat.projectiles.len());
+        }
+        assert_eq!((left[0], left[2]), (2, 0), "{left:?}");
     }
 
     // Her round flies (the 360 has no hitscan): the carbine's at 340 m/s

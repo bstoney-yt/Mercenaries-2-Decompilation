@@ -411,20 +411,27 @@ pub struct Ammo {
     pub noise: Option<crate::ordnance::FlightNoise>,
 }
 
-/// How fast a round leaves a person's gun, m/s: its `Velocity` times its
-/// `HumanBoost` (at least 1), with no `MaxVelocity` cap. From the 360
-/// code: `Projectile_Launch` 0x82298208 multiplies the launch speed by
-/// `HumanBoost` when a person fires it and caps it nowhere.
-pub fn person_speed(velocity: f32, human_boost: f32) -> f32 {
-    velocity * human_boost.max(1.0)
+/// How fast a round leaves a gun, m/s: its `Velocity`, times its
+/// `HumanBoost` (at least 1) when the gun is the player's, with no
+/// `MaxVelocity` cap. From the 360 code: `Projectile_Launch` 0x82298208
+/// takes the `ControllerVelocity` record's +8, and multiplies it by +0x14
+/// only where the shot's player (+0x14 of what 0x82283A10 hands it, the
+/// gun's +0x1C) is not 0; the same handle finds that player's camera in
+/// the player pool 0x83657FA8. A soldier's gun has none.
+pub fn launch_speed(velocity: f32, human_boost: f32, hers: bool) -> f32 {
+    if hers {
+        velocity * human_boost.max(1.0)
+    } else {
+        velocity
+    }
 }
 
 impl Ammo {
-    /// Its speed fired by a person: `Velocity` times `HumanBoost`
+    /// Its speed fired by the player: `Velocity` times `HumanBoost`
     /// (0x82297CF0 reads `ControllerVelocity` +8 and +0x14). From the 360
     /// code: `MaxVelocity` does not cap it there.
     pub fn human_speed(&self) -> f32 {
-        self.velocity * self.human_boost.max(1.0)
+        launch_speed(self.velocity, self.human_boost, true)
     }
 
     /// The explosion it becomes: where it strikes, else when its timer
@@ -2415,6 +2422,9 @@ mod tests {
         };
         assert_eq!(sniper.damage_at(100.0), 60.0);
         assert_eq!(a.human_speed(), 340.0);
+        // A soldier's: its `Velocity` alone.
+        assert_eq!(launch_speed(36.0, 8.0, true), 288.0);
+        assert_eq!(launch_speed(36.0, 8.0, false), 36.0);
     }
 
     // Hit_IsHeadshot (0x8228BB90): a line passing within about 0.16 m of

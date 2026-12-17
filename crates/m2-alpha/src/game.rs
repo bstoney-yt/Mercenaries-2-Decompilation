@@ -6,6 +6,7 @@ use std::collections::{HashMap, HashSet};
 use m2_engine::atmosphere::{AtmosphereMix, ScriptAtmosphere};
 use m2_engine::durability::{BlastPush, CrashHow, Explosion};
 use m2_engine::physics::float_depth;
+use m2_engine::water_effects::WaterEffect;
 use m2_engine::{
     CatalogueEntry, Install, Physics, StaticKey, Templates, VehicleControls, VehicleSpec, World,
 };
@@ -59,15 +60,9 @@ const HIDDEN_BELOW: f32 = -1000.0;
 const HOLD_SLACK: f32 = 100.0;
 const HOLD_GROUND: f32 = 30.0;
 
-/// Boats going faster than this throw spray off their sides and churn a
-/// wake, the most from the second speed (m/s), puffs every this many
-/// seconds, each lasting this long, the wake longer. Invented, from the
-/// playthroughs' speedboat: spray wider than the boat at full speed.
-const SPRAY_SPEED: f32 = 4.0;
-const SPRAY_FULL: f32 = 16.0;
-const SPRAY_GAP: f32 = 0.05;
-const SPRAY_LIFE: f32 = 0.7;
-const WAKE_LIFE: f32 = 1.2;
+/// The effects vehicles' parts keep going are asked for again this often,
+/// seconds.
+const HELD_FX_GAP: f32 = 0.05;
 
 /// A vehicle knocks loose what it hits that comes loose (traffic lights,
 /// plants, barricades, poles: their `PHY2` has bodies that move) at this
@@ -225,8 +220,8 @@ pub struct Game {
     pub steer: f32,
     /// What stops her vehicle dead, for the log ([`crate::halt`]).
     halts: crate::halt::Halts,
-    /// Seconds to the next puffs of spray off boats going fast.
-    spray_wait: f32,
+    /// Seconds until vehicles' held effects are next asked for.
+    held_fx_wait: f32,
     /// The light of the atmosphere region the player is in.
     pub sky: AtmosphereMix,
     /// How far the light's screen overlay has scrolled.
@@ -688,7 +683,7 @@ impl Game {
             throttle: 0.0,
             steer: 0.0,
             halts: crate::halt::Halts::default(),
-            spray_wait: 0.0,
+            held_fx_wait: 0.0,
             sky: AtmosphereMix::default(),
             screen_scroll: Default::default(),
             script_lights: Vec::new(),
@@ -3076,10 +3071,15 @@ impl Game {
                 eprintln!("collapse: {e:#x} ({template:08x}) is down; leaving sends {sent:08x?}");
                 self.combat.collapse_ended(at, template, &sent);
             }
-            self.spray_wait -= dt;
-            if self.spray_wait <= 0.0 {
-                self.spray_wait = SPRAY_GAP;
-                spray(world, &self.scene.vehicles, &mut self.combat);
+            self.held_fx_wait -= dt;
+            if self.held_fx_wait <= 0.0 {
+                self.held_fx_wait = HELD_FX_GAP;
+                water_effects(
+                    world,
+                    &self.scene.vehicles,
+                    &self.scene.splashes,
+                    &mut self.combat,
+                );
                 exhaust_smoke(
                     world,
                     &self.scene.vehicles,
@@ -4799,7 +4799,7 @@ impl Game {
     }
 
     /// Vehicles in the water `dt` seconds more: each but a boat with a
-    /// quarter or more of its box under the sea counts its time there,
+    /// quarter or more of its box under water counts its time there,
     /// and once that reaches its template's `Buoyancy` delay (5 s
     /// without one) it sinks: it stays whole (the 360's sinking only takes
     /// its lift; Xenia: 100/100 for 60 s on the bottom), she is put out
@@ -4813,9 +4813,6 @@ impl Game {
         let Some(world) = &mut self.scene.world else {
             return;
         };
-        if world.physics.water().is_none() {
-            return;
-        }
         let mut sinking = Vec::new();
         for (i, v) in self.scene.vehicles.iter().enumerate() {
             if v.spec.is_boat() {
@@ -7650,13 +7647,21 @@ fn exhaust_smoke(
     }
 }
 
-/// How much of vehicle `v`'s box, standing at `at`, is under the sea, 0
-/// to 1 (none without a sea).
+/// How much of vehicle `v`'s box, standing at `at`, is under water, 0 to 1
+/// ([`box_under_water`]).
 pub(crate) fn under_water(physics: &Physics, v: &ParkedVehicle, at: Mat4) -> f32 {
-    let Some(sea) = physics.water() else {
-        return 0.0;
-    };
-    let (lo, hi) = v.spec.bounds;
+    box_under_water(physics, v.spec.bounds, at)
+}
+
+/// How much of box `lo` to `hi`, standing at `at`, is under the water over
+/// its middle, 0 to 1 (none where there is none).
+///
+/// From the 360 code: both its queries (0x821D1498, 0x821D15A0) read the
+/// level at the point off the water heights (0x821D28D8, between the four
+/// grid points round it), so a river or a pool counts as the sea does. The
+/// port read the sea's level alone: the first contract's AMX30 crossed the
+/// villa's moat without a second of it counted (#1551).
+fn box_under_water(physics: &Physics, (lo, hi): (Vec3, Vec3), at: Mat4) -> f32 {
     let (mut bottom, mut top) = (f32::MAX, f32::MIN);
     for x in [lo.x, hi.x] {
         for y in [lo.y, hi.y] {
@@ -7671,8 +7676,11 @@ pub(crate) fn under_water(physics: &Physics, v: &ParkedVehicle, at: Mat4) -> f32
     // there at all ([`m2_engine::sea::below`], 0x821A7DD0); inferred: from
     // its box's bottom under its middle.
     let middle = at.transform_point3((lo + hi) * 0.5);
-    if m2_engine::sea::below(sea, middle.x, bottom, middle.z, physics.time()) {
-        m2_engine::durability::submerged_share(bottom, top, sea)
+    let Some(level) = physics.water_at(middle.x, middle.z) else {
+        return 0.0;
+    };
+    if m2_engine::sea::below(level, middle.x, bottom, middle.z, physics.time()) {
+        m2_engine::durability::submerged_share(bottom, top, level)
     } else {
         0.0
     }
@@ -7711,53 +7719,62 @@ pub(crate) fn deep_spot(
     None
 }
 
-/// Spray off both sides of each boat going fast on the water, a third of
-/// the way up from its stern, and churned water behind it.
-fn spray(world: &World, vehicles: &[ParkedVehicle], combat: &mut Combat) {
-    let Some(water) = world.physics.water() else {
+/// Keeps the spray and wakes of each vehicle moving through water going at
+/// their nodes, each between its own speeds ([`m2_engine::water_effects`]).
+fn water_effects(
+    world: &World,
+    vehicles: &[ParkedVehicle],
+    splashes: &HashMap<(u32, String), Vec<(Mat4, WaterEffect)>>,
+    combat: &mut Combat,
+) {
+    if world.physics.water().is_none() {
         return;
-    };
-    for v in vehicles.iter().filter(|v| v.spec.is_boat() && !v.wrecked) {
-        let Some(id) = v.id else { continue };
-        let Some(m) = world.physics.vehicle_transform(id) else {
+    }
+    for (i, v) in vehicles.iter().enumerate() {
+        let key = (v.spec.model, v.spec.label.clone());
+        let Some(effects) = splashes.get(&key).filter(|e| !e.is_empty()) else {
             continue;
         };
-        let speed = world.physics.vehicle_speed(id);
-        if speed < SPRAY_SPEED || (m.w_axis.y - water).abs() > 1.5 {
+        let Some((id, at)) =
+            v.id.and_then(|id| Some((id, world.physics.vehicle_transform(id)?)))
+        else {
             continue;
-        }
-        let k = ((speed - SPRAY_SPEED) / (SPRAY_FULL - SPRAY_SPEED)).clamp(0.0, 1.0);
-        let (lo, hi) = v.spec.hull;
-        let back = m
-            .transform_vector3(Vec3::NEG_Z)
-            .with_y(0.0)
-            .normalize_or_zero();
-        for x in [lo.x, hi.x] {
-            let out = m
-                .transform_vector3(Vec3::X * x.signum())
-                .with_y(0.0)
-                .normalize_or_zero();
-            let at = m.transform_point3(Vec3::new(x, 0.0, lo.z + (hi.z - lo.z) * 0.3));
-            combat.show(
-                Effect::Spray {
-                    at: at.with_y(water + 0.2),
-                    drift: out * (2.0 + 4.0 * k)
-                        + back * (1.0 + 2.0 * k)
-                        + Vec3::Y * (1.0 + 2.0 * k),
-                    size: 0.6 + k,
-                },
-                SPRAY_LIFE,
-            );
-        }
-        let stern = m.transform_point3(Vec3::new(0.0, 0.0, lo.z));
-        combat.show(
-            Effect::Wake {
-                at: stern.with_y(water + 0.03),
-                size: (hi.x - lo.x) * (0.6 + 0.6 * k),
-            },
-            WAKE_LIFE,
-        );
+        };
+        let speed = world.physics.vehicle_velocity(id).length();
+        let share = world
+            .physics
+            .boat_in_water(id)
+            .unwrap_or_else(|| under_water(&world.physics, v, at));
+        let shown = water_effects_of(i, effects, at, share, speed);
+        combat.game_fx.extend(shown);
     }
+}
+
+/// What [`water_effects`] keeps going on vehicle `i` at `at`, with `share` of it in the water at `speed`, m/s.
+pub(crate) fn water_effects_of<'a>(
+    i: usize,
+    effects: &'a [(Mat4, WaterEffect)],
+    at: Mat4,
+    share: f32,
+    speed: f32,
+) -> impl Iterator<Item = combat::GameFx> + 'a {
+    effects
+        .iter()
+        .enumerate()
+        .filter(move |(_, (_, e))| e.shows(share, speed))
+        .map(move |(k, (place, e))| {
+            let (_, turn, place) = place.to_scale_rotation_translation();
+            combat::GameFx {
+                template: combat::FxTemplate::Id(e.effect),
+                at: at.transform_point3(place),
+                hold: Some(0xd000_0000_0000_0000 | (i as u64) << 8 | k as u64),
+                turn: None,
+                // On its node (the link table, 0x83656008): it rides with
+                // the vehicle.
+                owner: Some((combat::vehicle_owner(i), place, turn)),
+                surface: None,
+            }
+        })
 }
 
 impl Game {
@@ -9471,6 +9488,32 @@ pub fn scope_next(
 
 #[cfg(test)]
 mod tests {
+    // #1551: the moat before the villa stands over the sea's level, and a
+    // tank under it is as deep in water as one in the sea.
+    #[test]
+    fn a_river_above_the_sea_counts_as_water_for_a_vehicle() {
+        use m2_engine::durability::SINK_SHARE;
+        use m2_math::glam::{Mat4, Vec3};
+        let mut p = m2_engine::Physics::new();
+        let tank = (Vec3::new(-1.8, 0.0, -3.5), Vec3::new(1.8, 2.5, 3.5));
+        let at = |x: f32, y: f32| Mat4::from_translation(Vec3::new(x, y, 0.0));
+        assert_eq!(super::box_under_water(&p, tank, at(0.0, 0.0)), 0.0);
+        p.set_water(-36.0);
+        // 4 m of water over the middle 64 m, none past it.
+        p.set_inland(std::sync::Arc::new(m2_assets::water::WaterHeights {
+            columns: 2,
+            rows: 2,
+            cell: 64.0,
+            origin: [-32.0, -32.0],
+            heights: vec![4.0; 4],
+            wet: Vec::new(),
+        }));
+        assert_eq!(super::box_under_water(&p, tank, at(0.0, 0.0)), 1.0);
+        assert!(super::box_under_water(&p, tank, at(0.0, 3.8)) < SINK_SHARE);
+        assert_eq!(super::box_under_water(&p, tank, at(100.0, 0.0)), 0.0);
+        assert_eq!(super::box_under_water(&p, tank, at(100.0, -40.0)), 1.0);
+    }
+
     #[test]
     fn the_deck_watch_says_whether_she_stayed_on_the_deck() {
         use super::{DECK_WATCH, deck_verdict};

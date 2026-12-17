@@ -64,11 +64,17 @@ ends.
   and recorded on the owner (0x836571BC). Traced. Inferred: lingering
   effects such as fires get a body once their object sleeps.
 
-**Range-gated effects** (`Effects_RangeGatedStep` 0x82257B70). A list of
-effects (0x836586B0) is on only while the camera's squared distance to
-the owner lies between two limits, and the owner is shown and has more
-than 0.1 at its +0x50. Inside, the effect is started if missing and its
-strength (+0xC) is set to 1. Outside, the strength is set to 0. Traced.
+**Speed-gated effects** (`Effects_RangeGatedStep` 0x82257B70). Vehicles'
+spray and wakes: the `EffectVelocityControl` records (table 0x83658698,
+count 0x836586B0). Each is on only while its owner's squared velocity
+(its physics' +0x4C) lies between the record's two squared speeds and
+more than 0.1 of the owner is in the water (its main body's +0x50, kept
+by the water action 0x821A7608, or for a boat copied from its action's
++0x154 by 0x82188560). Inside, the effect is started if missing and its
+strength (+0xC) is set to 1. Outside, the strength is set to 0.
+`ShowOnlyInWater` is not read here. Traced. Corrected (2026-12-17): these
+notes had the camera's distance for the velocity. Ported:
+`m2_engine::water_effects`.
 The same function starts the water splash effect (kind 0x5DA4C94E,
 `Water`) for objects posted to queue 0x83236258. Traced.
 
@@ -252,7 +258,7 @@ read by the body code (0x821831B0). Open: what it shakes.
 | 0x821DD5B0 | `Effects_InsertPendingSorted` | New effects into the live list by order |
 | 0x82404258 | `RedEffect_OnActivate` | Start the component's effect |
 | 0x823A4790 | `CompRead_RedEffectComponent` | Read the record |
-| 0x82257B70 | `Effects_RangeGatedStep` | Effects on by camera distance; water splashes |
+| 0x82257B70 | `Effects_RangeGatedStep` | Vehicles' spray by speed in water; water splashes |
 | 0x82396228 | `Effects_ImpactQueues` | Impact and collision effects, with budgets |
 | 0x82209E48 | `Effect_SpawnByKindIfFree` | One of three effects if a slot is free |
 | 0x821DA8A8 | `Effect_SpawnAmbientSides` | Ambient side effects |
