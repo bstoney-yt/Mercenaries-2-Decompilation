@@ -1342,7 +1342,7 @@ impl Templates {
 impl Templates {
     /// Reads the one template database asset, if the archive has it, and
     /// the outdoor atmosphere it holds.
-    fn read<R: Read + Seek>(
+    pub fn read<R: Read + Seek>(
         source: &mut AssetSource<R>,
         models: &HashSet<u32>,
     ) -> (Self, Option<Atmosphere>) {

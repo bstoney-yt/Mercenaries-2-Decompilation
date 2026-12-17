@@ -7187,7 +7187,7 @@ fn spawned(asked: &[combat::GameFx], db: &Templates) -> Vec<u32> {
 fn with_links(id: u32, db: &Templates) -> Vec<u32> {
     crate::particles::link_tree(id, &db.links)
         .into_iter()
-        .map(|(child, _)| child)
+        .map(|(child, ..)| child)
         .collect()
 }
 
@@ -10280,6 +10280,7 @@ mod tests {
     fn a_blast_and_what_it_links_to_are_spawned_for_their_lights() {
         let mut db = m2_engine::Templates::default();
         let link = |child| m2_engine::lights::Link {
+            turn: m2_math::glam::Quat::IDENTITY,
             child,
             offset: Vec3::ZERO,
         };
