@@ -1889,22 +1889,104 @@ impl ModelParts {
         self.boxes.get(k).copied().flatten()
     }
 
-    /// The part whose standing shows `node` or a node above it: what a
-    /// collision shape on `node` goes with.
-    fn part_holding(&self, node: u16) -> Option<usize> {
-        let mut at = Some(node);
-        let mut steps = 0;
-        while let Some(n) = at {
-            if let Some(k) = self.shows.iter().position(|s| s.contains(&n)) {
-                return Some(k);
-            }
-            at = self.nodes.get(usize::from(n)).and_then(|x| x.parent);
-            steps += 1;
-            if steps > self.nodes.len() {
-                break;
-            }
+    /// Whose collision shape is at `point` (model space), of those still
+    /// standing (not `down`): the nearest one's part, `None` for a shape on
+    /// no part. `None` if it has no shapes of its own (one cut from its
+    /// drawn triangles).
+    ///
+    /// The 360's parts are each a body of their own (0x82183CC0 goes
+    /// through them), so a contact is with one part; the port's stand in
+    /// one shape, and the contact's place tells them apart.
+    pub fn part_at(&self, point: Vec3, down: impl Fn(usize) -> bool) -> Option<Option<usize>> {
+        use rapier3d::parry::query::PointQuery;
+        let at = rapier3d::prelude::Vector::new(point.x, point.y, point.z);
+        self.meshes
+            .iter()
+            .filter(|(part, ..)| !part.is_some_and(|k| self.gone(k, &down)))
+            .filter_map(|(part, v, t, _)| {
+                let d = t
+                    .iter()
+                    .map(|t| {
+                        let [a, b, c] = t.map(|i| {
+                            let p = v[i as usize];
+                            rapier3d::prelude::Vector::new(p.x, p.y, p.z)
+                        });
+                        rapier3d::prelude::Triangle::new(a, b, c).distance_to_local_point(at, false)
+                    })
+                    .min_by(f32::total_cmp)?;
+                Some((d, *part))
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|(_, part)| part)
+    }
+
+    /// Parts made by hand, for other crates' tests: part `k` stands on the
+    /// `k`-th of `nodes` (name hashes) and shows `boxes[k]` intact.
+    #[doc(hidden)]
+    pub fn by_hand(nodes: &[u32], boxes: &[(Vec3, Vec3)], meshes: Vec<PartMesh>) -> Self {
+        use m2_assets::model::{Node, PartMachine, PartStates};
+        let machine = |node: u16| PartMachine {
+            node: Some(node),
+            states: Vec::new(),
+            starts: [None, None],
+            acts: Vec::new(),
+        };
+        let count = nodes.len() as u16;
+        Self {
+            states: PartStates {
+                machines: (1..=count).map(machine).collect(),
+                ..Default::default()
+            },
+            nodes: std::iter::once(Node::default())
+                .chain(nodes.iter().map(|&name_hash| Node {
+                    name_hash,
+                    parent: Some(0),
+                    ..Default::default()
+                }))
+                .collect(),
+            shows: (1..=count).map(|n| vec![n]).collect(),
+            boxes: boxes.iter().map(|&b| Some(b)).collect(),
+            meshes,
         }
-        None
+    }
+
+    /// The box part `k`'s own collision shapes fill (model space), if it
+    /// has any.
+    pub fn shape_box(&self, k: usize) -> Option<(Vec3, Vec3)> {
+        let mut points = self
+            .meshes
+            .iter()
+            .filter(|(part, ..)| *part == Some(k))
+            .flat_map(|(_, v, ..)| v.iter().copied());
+        let first = points.next()?;
+        Some(points.fold((first, first), |(lo, hi), p| (lo.min(p), hi.max(p))))
+    }
+
+    /// The part `node` goes with, what a collision shape on it stands on:
+    /// the nearest of it and the nodes above it that a part is of, or that
+    /// a part's standing shows. A gate's leaves hang on nodes their own
+    /// parts are of, under one the whole gate's part shows
+    /// (`_pmcoutpost_gate`).
+    fn part_holding(&self, node: u16) -> Option<usize> {
+        self.parts_holding(node).next()
+    }
+
+    /// Every part `node` goes with, the nearest first.
+    fn parts_holding(&self, node: u16) -> impl Iterator<Item = usize> + '_ {
+        let up = |&n: &u16| self.nodes.get(usize::from(n)).and_then(|x| x.parent);
+        std::iter::successors(Some(node), up)
+            .take(self.nodes.len() + 1)
+            .filter_map(|n| {
+                let of = |m: &m2_assets::model::PartMachine| m.node == Some(n);
+                let shown = || self.shows.iter().position(|s| s.contains(&n));
+                self.states.machines.iter().position(of).or_else(shown)
+            })
+    }
+
+    /// Whether part `k` is `down`, or one it stands on is.
+    fn gone(&self, k: usize, down: impl Fn(usize) -> bool) -> bool {
+        let node = self.states.machines.get(k).and_then(|m| m.node);
+        down(k) || node.is_some_and(|n| self.parts_holding(n).any(down))
     }
 
     /// Per node, whether it is hidden with the parts `wrecked` marks
@@ -2012,7 +2094,7 @@ impl ModelParts {
         let mut way = Vec::new();
         let mut clear = false;
         for (part, v, t, in_way) in &self.meshes {
-            if part.is_some_and(|k| wrecked.get(k).copied().unwrap_or(false)) {
+            if part.is_some_and(|k| self.gone(k, |k| wrecked.get(k).copied().unwrap_or(false))) {
                 continue;
             }
             let first = vertices.len() as u32;
@@ -3500,6 +3582,45 @@ mod tests {
         });
         assert_eq!(parts.hidden_by(0), [0xcf37_044a, 0x26c4_7dc0]);
         assert!(parts.hidden_by(1).is_empty());
+    }
+
+    // `_pmcoutpost_gate`'s leaves: their shapes are on the nodes their own
+    // parts are of, under a node the whole gate's part shows. One broken
+    // left its collision standing (#1542).
+    #[test]
+    fn a_gates_leaf_takes_its_own_collision_with_it() {
+        let leaf = |x: f32| -> PartMesh {
+            let v = vec![
+                Vec3::new(x, 0.0, 0.0),
+                Vec3::new(x + 5.0, 0.0, 0.0),
+                Vec3::new(x, 4.0, 0.0),
+            ];
+            (None, v, vec![[0, 1, 2]], true)
+        };
+        // Part 0 the gate (node 1), parts 1 and 2 its leaves under it.
+        let mut parts = ModelParts::by_hand(&[0x10, 0x11, 0x12], &[], Vec::new());
+        parts.nodes[2].parent = Some(1);
+        parts.nodes[3].parent = Some(1);
+        parts.shows = vec![vec![1, 2, 3], vec![], vec![]];
+        for (node, x) in [(2, -5.0), (3, 0.0)] {
+            let (_, v, t, way) = leaf(x);
+            parts.meshes.push((parts.part_holding(node), v, t, way));
+        }
+        assert_eq!(parts.meshes[0].0, Some(1));
+        assert_eq!(parts.meshes[1].0, Some(2));
+        let wide = |wrecked: [bool; 3]| {
+            parts
+                .collision(&wrecked)
+                .map(|c| c.bounds())
+                .map(|(lo, hi)| (lo.x.round(), hi.x.round()))
+        };
+        assert_eq!(wide([false; 3]), Some((-5.0, 5.0)));
+        assert_eq!(wide([false, true, false]), Some((0.0, 5.0)));
+        // The whole gate gone takes both.
+        assert_eq!(wide([true, false, false]), None);
+        let left = Vec3::new(-4.0, 1.0, 0.0);
+        assert_eq!(parts.part_at(left, |_| false), Some(Some(1)));
+        assert_eq!(parts.part_at(left, |k| k == 0), None);
     }
 
     // Two slices of a building, each its own part: the states they are

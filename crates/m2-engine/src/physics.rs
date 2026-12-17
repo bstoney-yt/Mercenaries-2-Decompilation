@@ -8951,6 +8951,56 @@ impl Physics {
         self.statics_touching(body.colliders())
     }
 
+    /// Where a vehicle's body is in contact with statics (its wheels'
+    /// contacts aside): whose, where (world space), and how fast the body
+    /// was closing on it there along the contact before the step (m/s,
+    /// with its spin: the 360's contact event's speed, +0x1C). One for each
+    /// face met, the deepest.
+    pub fn vehicle_static_touches(&self, id: VehicleId) -> Vec<(StaticKey, Vec3, f32)> {
+        let Some(v) = self.vehicles.get(id.0).and_then(Option::as_ref) else {
+            return Vec::new();
+        };
+        let Some(body) = self.world.bodies.get(v.controller.chassis) else {
+            return Vec::new();
+        };
+        let heart = vec3(body.center_of_mass());
+        let mut out = Vec::new();
+        for &c in body.colliders() {
+            let Some(mine) = self.world.colliders.get(c) else {
+                continue;
+            };
+            for pair in self.world.narrow_phase.contact_pairs_with(c) {
+                if !pair.has_any_active_contact() {
+                    continue;
+                }
+                let first = pair.collider1 == c;
+                let other = if first {
+                    pair.collider2
+                } else {
+                    pair.collider1
+                };
+                let Some(&key) = self.keys.get(&other) else {
+                    continue;
+                };
+                for m in pair.manifolds() {
+                    let Some(p) = m.points.iter().min_by(|a, b| a.dist.total_cmp(&b.dist)) else {
+                        continue;
+                    };
+                    // From the vehicle toward what it met.
+                    let (local, toward) = if first {
+                        (p.local_p1, vec3(m.data.normal))
+                    } else {
+                        (p.local_p2, -vec3(m.data.normal))
+                    };
+                    let at = vec3(mine.position().transform_point(local));
+                    let speed = v.before + v.spin_before.cross(at - heart);
+                    out.push((key, at, speed.dot(toward.normalize_or_zero())));
+                }
+            }
+        }
+        out
+    }
+
     /// The statics a loose piece is in contact with, each once: what holds
     /// one that hardly moved (the gate test asks).
     pub fn debris_statics(&self, id: DebrisId) -> Vec<StaticKey> {
@@ -17290,6 +17340,7 @@ mod tests {
             p.vehicle_static_hits(a).iter().all(|h| h.0 != wall),
             "apart, it doesn't touch the wall"
         );
+        assert!(p.vehicle_static_touches(a).iter().all(|h| h.0 != wall));
         let up = p.vehicle_velocity(a).y;
         p.set_vehicle_velocity(a, Vec3::new(0.0, up, 10.0));
         let mut met = None;
@@ -17301,6 +17352,14 @@ mod tests {
             }
         }
         let (_, at, normal, mass) = met.expect("it never met the wall");
+        // It closed on it at about its speed, wherever it touches.
+        let touches = p.vehicle_static_touches(a);
+        let hardest = touches
+            .iter()
+            .filter(|t| t.0 == wall)
+            .map(|t| t.2)
+            .fold(0.0, f32::max);
+        assert!((7.0..10.5).contains(&hardest), "closing at {hardest}");
         // Its front bumper on the wall's face, 9.5 m on; toward it; fixed.
         assert!((at.z - 9.5).abs() < 0.5, "met at {at:?}");
         assert!(normal.z > 0.9, "normal {normal:?}");
