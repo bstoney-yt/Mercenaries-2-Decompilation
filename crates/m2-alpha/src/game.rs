@@ -1815,10 +1815,21 @@ impl Game {
                                     self.boarding =
                                         Some(crate::boarding::Boarding::exit(i, seat, entrance));
                                 }
-                                None => {
-                                    get_out(physics, &scene.vehicles[i], seat, player);
-                                    self.ride = None;
-                                }
+                                None => match crawl_exit(physics, &scene.vehicles[i], seat) {
+                                    Some(way) => {
+                                        eprintln!(
+                                            "crawl: she crawls out of the {}, {:.1} m",
+                                            scene.vehicles[i].spec.label,
+                                            way.from.distance(way.to)
+                                        );
+                                        self.boarding =
+                                            Some(crate::boarding::Boarding::crawl(i, seat, way));
+                                    }
+                                    None => {
+                                        get_out(physics, &scene.vehicles[i], seat, player);
+                                        self.ride = None;
+                                    }
+                                },
                             }
                         }
                         // Off the emplaced gun she mans.
@@ -8957,6 +8968,12 @@ fn exit_plan(
         // fits (0x822A13D0 -> 0x8239F440); none, beside the hull by the
         // door (the alpha's own).
         (ExitKind::Snap, _) => clear_point(physics, v, at).unwrap_or_else(|| door_out(at, &v.spec)),
+        // Crawled out of, the search's place whatever her door
+        // (0x822A1A28).
+        (ExitKind::Crawl, door) => crawl_way(physics, v, at)
+            .map(|w| w.to)
+            .or(door)
+            .unwrap_or_else(|| door_out(at, &v.spec)),
         (_, None) => door_out(at, &v.spec),
         (_, Some(p)) => p,
     };
@@ -8969,6 +8986,83 @@ fn exit_plan(
         place
     };
     (kind, above_ground(physics, place))
+}
+
+/// Her way crawling out of `v`, standing at `at`: from the ground under
+/// its middle to the clear point search's place (0x822A1A28 ->
+/// 0x8239F440 -> 0x8239ECB0), `None` when the search finds none.
+///
+/// From the 360 code, the search as its instructions have it. Each of the
+/// eight places ([`m2_engine::seats::clear_points`]) is swept to with her
+/// capsule ([`EXIT_CAPSULE`]) past the vehicle and cut short where that
+/// meets something; then swept back from. The sweep back must meet the
+/// vehicle first, at least [`m2_engine::seats::CLEAR_GAP`] on, and she is
+/// left that far from its hull (meeting nothing, at its middle). The
+/// place goes up onto terrain over it and down onto the ground within
+/// [`m2_engine::seats::CLEAR_DROP`], and is refused when too steep
+/// ([`m2_engine::seats::too_steep`]). Not ported: a place that failed is
+/// passed over for 1.5 s (asked once, it makes no difference). Inferred:
+/// the vehicle's radius is half its box's diagonal, and the ground is
+/// what stands fixed.
+fn crawl_way(physics: &Physics, v: &ParkedVehicle, at: Mat4) -> Option<m2_engine::seats::Crawl> {
+    use m2_engine::seats::{self, CLEAR_DROP, CLEAR_GAP, Crawl, SPOT_RISE};
+    let id = v.id?;
+    let down = |p: Vec3| {
+        physics
+            .cast_ray_fixed(p, Vec3::NEG_Y, CLEAR_DROP)
+            .map_or(p, |(d, _)| p.with_y(p.y - d))
+    };
+    let (lo, hi) = v.spec.bounds;
+    let middle = down(at.transform_point3((lo + hi) * 0.5));
+    let ahead = at.transform_vector3(Vec3::Z);
+    let yaw = ahead.x.atan2(ahead.z);
+    let (r, low, high) = EXIT_CAPSULE;
+    seats::clear_points(middle, yaw, (hi - lo).length() * 0.5)
+        .into_iter()
+        .find_map(|q| {
+            let out = physics.capsule_sweep(middle, q, r, (low, high), Some(id));
+            let q = match out {
+                Some((f, _)) if f <= 1e-4 => return None,
+                Some((f, _)) => middle.lerp(q, f),
+                None => q,
+            };
+            let place = match physics.capsule_sweep(q, middle, r, (low, high), None) {
+                None => middle,
+                Some((f, hit)) => {
+                    let on = q.distance(middle) * f;
+                    if hit != Some(id) || on < CLEAR_GAP {
+                        return None;
+                    }
+                    q + (middle - q).normalize_or_zero() * (on - CLEAR_GAP)
+                }
+            };
+            let terrain = physics.terrain_height(place.x, place.z);
+            let y = seats::lifted(place.y, terrain);
+            // Lifted, she is on the terrain; else the ground from just
+            // over the place.
+            let place = if y == place.y {
+                down(place + Vec3::Y * SPOT_RISE)
+            } else {
+                place.with_y(y)
+            };
+            (!seats::too_steep(middle, place)).then(|| Crawl::new(middle, place))
+        })
+}
+
+/// Her way out of `v` when she crawls out of it (the exit kind `Crawl`,
+/// [`exit_plan`]).
+fn crawl_exit(
+    physics: &Physics,
+    v: &ParkedVehicle,
+    seat: Option<u32>,
+) -> Option<m2_engine::seats::Crawl> {
+    let at = physics
+        .vehicle_transform(v.id?)
+        .filter(|at| at.is_finite())?;
+    let (kind, _) = exit_plan(physics, v, seat, at, physics.vehicle_velocity(v.id?));
+    (kind == m2_engine::seats::ExitKind::Crawl)
+        .then(|| crawl_way(physics, v, at))
+        .flatten()
 }
 
 /// `place` lifted onto the terrain when it is under it

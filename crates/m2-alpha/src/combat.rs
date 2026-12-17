@@ -6512,6 +6512,30 @@ impl Combat {
                 m2_engine::melee::knockdown_seconds(self.toss_getup, HER_PLAYER_RECORD, r);
             self.knock_her_down(f, seconds);
         }
+        // Crawled out of an overturned vehicle: at the slide's end
+        // 0x8239EDA8 posts `Stand`, which the human state table leads from
+        // `Prone` `CrawlExitVehicle` to its `Getup`, and that one's
+        // `Complete` to `Upright` `Idle`. Her controls are held until then
+        // (inferred, as for any getting up).
+        if std::mem::take(&mut f.player.crawled_out) && self.knocked.is_none() {
+            let clip = f.player.moves.crawl_out[1];
+            let seconds = f.player.model.as_mut().and_then(|(_, rig)| {
+                let c = clip?;
+                let action = m2_assets::name_hash("CrawlExitVehicleGetup");
+                rig.animator.play_action(c, true, action);
+                Some(rig.clips[c].clip.header.duration)
+            });
+            eprintln!("crawl: she gets up ({:.2} s clip)", seconds.unwrap_or(0.0));
+            if let Some(s) = seconds.filter(|&s| s > 0.0) {
+                f.player.down = true;
+                f.player.aiming = false;
+                f.player.firing = false;
+                self.knocked = Some(KnockedHer {
+                    rising: Some(s),
+                    ..KnockedHer::default()
+                });
+            }
+        }
         let Some(k) = &mut self.knocked else {
             return;
         };

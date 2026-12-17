@@ -833,6 +833,59 @@ pub const CLEAR_TURNS: [f32; 8] = [
 /// looks, metres (0x82B7C10C).
 pub const CLEAR_PAD: f32 = 1.5;
 
+/// How far down the clear point search looks for the ground, from the
+/// vehicle's middle and from each place, metres (0x820B7FB8).
+pub const CLEAR_DROP: f32 = 50.0;
+/// How far from the vehicle's hull the search leaves her, metres
+/// (0x82B7C110): its sweep back from a place to the vehicle ends there.
+pub const CLEAR_GAP: f32 = 0.75;
+/// A place whose rise or drop from the vehicle is more than this share of
+/// the way there is refused (0x82B7C108).
+pub const CLEAR_STEEP: f32 = 0.5;
+
+/// Whether the way between two places is too steep for the clear point
+/// search ([`CLEAR_STEEP`]).
+pub fn too_steep(from: Vec3, to: Vec3) -> bool {
+    (to - from).normalize_or_zero().y.abs() > CLEAR_STEEP
+}
+
+/// How fast she crawls out of an overturned vehicle, m/s (0x82B7C0FC).
+pub const CRAWL_SPEED: f32 = 2.25;
+
+/// Her way out of an overturned vehicle (the exit slide: made by
+/// 0x822A1A28 -> 0x8239ECB0, stepped by 0x8239F010): from the ground under
+/// its middle straight to the clear point search's place, at
+/// [`CRAWL_SPEED`], facing along it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Crawl {
+    pub from: Vec3,
+    pub to: Vec3,
+    /// How far along she is, metres.
+    pub gone: f32,
+}
+
+impl Crawl {
+    pub fn new(from: Vec3, to: Vec3) -> Self {
+        Self {
+            from,
+            to,
+            gone: 0.0,
+        }
+    }
+
+    /// A step of `dt` seconds on; whether she is there.
+    pub fn step(&mut self, dt: f32) -> bool {
+        self.gone += CRAWL_SPEED * dt;
+        self.gone >= self.from.distance(self.to)
+    }
+
+    /// Where she is, and her heading (radians, 0 along +z).
+    pub fn at(&self) -> (Vec3, f32) {
+        let way = (self.to - self.from).normalize_or(Vec3::Z);
+        (self.from + way * self.gone, way.x.atan2(way.z))
+    }
+}
+
 /// The places the clear point search (0x8239F440, from 0x822A13D0) tries
 /// for her, in order, flat: out from the middle of the vehicle's box
 /// `centre` by its bounding `radius` plus [`CLEAR_PAD`], turned
@@ -1314,6 +1367,24 @@ mod tests {
     }
 
     use super::*;
+
+    /// The exit slide: 4.5 m at 2.25 m/s takes 2 s, heading along it, and
+    /// a place up or down by over half the way is refused.
+    #[test]
+    fn she_crawls_out_straight_at_the_slides_speed() {
+        let from = Vec3::new(1.0, 2.0, 3.0);
+        let mut c = Crawl::new(from, from + Vec3::X * 4.5);
+        let mut t = 0.0f32;
+        while !c.step(1.0 / 60.0) {
+            t += 1.0 / 60.0;
+        }
+        assert!((t - 2.0).abs() < 0.04, "{t}");
+        let (at, yaw) = c.at();
+        assert!(at.distance(c.to) < 0.05, "{at}");
+        assert!((yaw - std::f32::consts::FRAC_PI_2).abs() < 1e-5);
+        assert!(!too_steep(from, from + Vec3::new(2.0, 1.0, 0.0)));
+        assert!(too_steep(from, from + Vec3::new(1.0, -1.0, 0.0)));
+    }
 
     // 0x822569C0: past ±2,048 m it is taken away.
     #[test]
