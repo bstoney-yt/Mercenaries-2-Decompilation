@@ -380,6 +380,19 @@ pub enum Role {
     Passenger,
 }
 
+/// A `TurretCoupling` record (schema 0x823F14D8): turret `slave` follows
+/// turret `primary`. A tank's gunner aims a `Turret` that only tilts the
+/// gun; the ring it stands on is another, coupled to it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TurretCoupling {
+    pub primary: u32,
+    pub slave: u32,
+    /// `Type` not 0: the slave takes the primary's angles (0x82275AA0, a
+    /// helicopter's second pod). At 0 it is given the primary's aim point
+    /// and steps toward it itself (`Turret_Step` 0x82275608).
+    pub copies: bool,
+}
+
 /// A vehicle template's seats and entrances, in link order. An entrance
 /// name given twice keeps the last record (as [`choose`]).
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -388,6 +401,9 @@ pub struct VehicleSeats {
     pub entrances: Vec<Entrance>,
     /// The vehicle template's own `Turret` records, which its seats name.
     pub turrets: Vec<TurretRecord>,
+    /// The vehicle template's own `TurretCoupling` records: which of its
+    /// turrets follow another.
+    pub couplings: Vec<TurretCoupling>,
     /// The vehicle template's own `Door` records, which its entrances
     /// name.
     pub doors: Vec<crate::vehicle_door::Door>,
@@ -897,6 +913,7 @@ pub fn read_vehicles(db: &Layer<'_>) -> HashMap<u32, VehicleSeats> {
     let ladder = Table::new(db, "ControllerLadder");
     let turret = Table::new(db, "Turret");
     let camera_turret = Table::new(db, "CameraTurret");
+    let coupling = Table::new(db, "TurretCoupling");
     let h = name_hash;
     let (hardpoint, name) = (h("Hardpoint"), h("Name"));
     let nonzero = |v: Option<u32>| v.filter(|&v| v != 0);
@@ -1038,6 +1055,17 @@ pub fn read_vehicles(db: &Layer<'_>) -> HashMap<u32, VehicleSeats> {
                 seats,
                 entrances,
                 turrets,
+                couplings: coupling
+                    .of_template(vehicle)
+                    .iter()
+                    .filter_map(|r| {
+                        Some(TurretCoupling {
+                            primary: nonzero(coupling.word(r, h("PrimaryTurretName")))?,
+                            slave: nonzero(coupling.word(r, h("SlaveTurretName")))?,
+                            copies: coupling.word(r, h("Type")).is_some_and(|t| t != 0),
+                        })
+                    })
+                    .collect(),
                 doors: doors.remove(&vehicle).unwrap_or_default(),
             },
         );
@@ -1610,6 +1638,7 @@ mod tests {
             seats: vec![driver, seat("seat_gunner", false, &[])],
             entrances: Vec::new(),
             turrets: Vec::new(),
+            couplings: Vec::new(),
             doors: Vec::new(),
         };
         assert!(v.hides_rider(None));
@@ -1902,6 +1931,7 @@ mod tests {
                 },
             ],
             turrets: Vec::new(),
+            couplings: Vec::new(),
             doors: Vec::new(),
         };
         assert_eq!(v.driver(), Some(0));

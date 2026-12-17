@@ -58,6 +58,10 @@ fills in:
   is also set;
 - **Seat and Target**, from the vehicle the person is in and its seat
   (0x8217DA80, 0x8229F2F0, 0x8229F048);
+- **PrimaryEquipmentClass and PrimaryEquipmentName** (on-foot table), from
+  the weapon's `Equipment` record, +4 and +8 (0x828011C0). Only reload rows
+  name a weapon: the `bullpup rifle`, the `shotgun` and the `revolver`,
+  upright and crouched;
 - **ActionDirection and DamageDirection**, from the person's direction
   record (`*0x83656C38`), when set.
 
@@ -81,7 +85,13 @@ running graph, even if other columns differ.
 1. The crossfade time comes from 0x8241FCA8 (`blend.rs`). The direction
    record can override it once (its +0xC, when 0 or more, then reset to
    -1). Traced.
-2. The old graph is faded out over that time and freed. Traced.
+2. The old graph is not faded out itself. Its bones as they stand are
+   copied into a snapshot node (0x8280E548, made by 0x8280E408), whose
+   track fades from 1 to 0 while the new graph's fades from 0 to 1; the
+   old action's and the locomotion's own weights drop to 0 at once.
+   Earlier snapshots' tracks fade on at their own rates, all showing the
+   latest copy, at most three at once (0x827FC228). A new stance's
+   locomotion node comes in the same way over 0.2 s (0x8241F878). Traced.
 3. An `AnimationHandles` value of `None` (0x4FF9F863) builds no new
    graph; the person keeps fading what they had. Traced.
 4. Otherwise the graph is built by the handle:
@@ -157,9 +167,9 @@ plugs a child's output into one of a parent's inputs. Traced.
 | 0xE | `AnimSeatIdle_Create` 0x827FDBA0 | compound: seat idles |
 | 0xF | `AnimDriveBy_Create` 0x827FD0A8 | compound: drive-by |
 | 0x10 | `AnimGroundWater_Create` 0x827FFA70 | compound for handle 0xD6FE195E |
-| 0x12 | `AnimNode12_Create` 0x8280E408 | made by 0x82421C80 |
+| 0x12 | `AnimSnapshot_Create` 0x8280E408 | a pose copied and held, made by 0x82421C80 |
 
-Traced for the kinds and the connections. What kinds 6, 9, 0xC and 0x12
+Traced for the kinds and the connections. What kinds 6, 9 and 0xC
 compute is open. Compound nodes share a base (`AnimCompound_Init`,
 0x827FDA10).
 
@@ -182,6 +192,38 @@ A track can limit itself to some bones:
   bone.
 
 Each track keeps a per-bone weight array sized to the skeleton. Traced.
+
+### The aim (recovered code, 2026-12-16)
+
+The aim is a layer of sweep clips over the locomotion
+([`aim_sweep.rs`](../../crates/m2-engine/src/aim_sweep.rs)). It fades like
+everything else:
+
+- on and off over **0.2 s** (0x8280B6E8, 0x8280AE60);
+- between its standing and its moving sweeps over **0.3 s** (0x82808018,
+  0x82809188, 0x82809B98).
+
+**A raised gun is not a crouch.** The aiming record (0x82287330) holds the
+gun's state in the top two bits of +0x3C: 0 down, 2 up. The player control
+(0x824333E0) sends it to the mover as message 3. Only the aim button sends
+`Crouch` and `Stand`; the trigger raises the gun in whichever stance she is
+in. One function (0x828071A8) steps both locomotion nodes, so `Upright`
+aims with the same forward and backward legs and the same shuffles as
+`Crouched`, each from its own clips (`Upright_Aim_*`, `Crouch_Aim_*`).
+
+| The gun | When |
+|---|---|
+| goes up | the trigger is held and the gun can fire (0x822836A8) and is not being loaded |
+| goes up | the aim button goes down, or she moves while crouched |
+| goes down | `TimeForAimState` (`ControllerPlayer`, 2.0 s by default, 0x820C77A4) after it was last sent up, aimed in or not |
+| goes down | the sprint is pressed with neither trigger nor aim held |
+| goes down | the action's second word in the state table (+0x1D) is not `TRUE` |
+
+Measured in Xenia on Jennifer: 2.0 s after the last shot, and 2.0 s after
+the last crouched step with the aim button still held.
+
+Ported as `m2_engine::on_foot::GunUp` for the player. Not traced: the
+player controller's +0x154, which keeps the gun up while set.
 
 ## The special sub-graphs
 
@@ -254,7 +296,7 @@ port measures from her chest to the hook (Inferred). See
 |---|---|---|
 | Table lookup | 8-hash key, rebuild on row change | rows looked up (`animation_table.rs`) |
 | Crossfade time | 0x8241FCA8 | ported (`blend.rs`) |
-| Graph | nodes, blends, tracks, partitions | single clips crossfaded by speed (`anim.rs`) |
+| Graph | nodes, blends, tracks, partitions | each gait's own weight, and actions over a snapshot of the pose on screen (`anim.rs`) |
 | Upper/lower body layers | two tracks by `ActionMask` and `LocomotionMask`, summed per bone ([animation-events.md](animation-events.md)) | the per-bone sum (`m2_engine::partition`); `UpperBody` over `LowerBody` for the aim, switch, throw and reload; the bash by its row's masks (`action_masks`). Not yet read per row for the rest, nor the seven `UpperBody` over 0x7467CD6E rows (unnamed actions the port does not play) |
 | Special handles | five sub-graphs | the seat idle played for gunners (`seat_aim.rs`, `hijack.rs`): aim blend, steps on the legs, fidget and firing layers; the drive-by's math only (no clips in the data); the rest missing |
 | "Complete" message | posted when the graph finishes; heard by Lua, the ladder and vehicle entry | Lua `HumanActionComplete` in `m2-game` `events.rs` |
@@ -264,7 +306,8 @@ port measures from her chest to the hook (Inferred). See
 
 1. Build the key as above, and rebuild only when the stance, action or
    directions change (or a restart is asked).
-2. Fade the old graph out over the crossfade time; `None` keeps it.
+2. Fade a copy of the pose on screen out over the crossfade time (done);
+   `None` keeps the old graph.
 3. Layer non-full-body rows: action track (`ActionMask` bones) over
    locomotion track (`LocomotionMask` bones).
 4. Partitions: per-bone weights from the partition table.
@@ -291,7 +334,13 @@ port measures from her chest to the hook (Inferred). See
 | 0x828018B0 | `AnimSampler_Create` | Clip player |
 | 0x8280FD50 | `AnimPair_Create` | Kind 6 |
 | 0x82802780 | `AnimPost_Create` | Kind 10 |
-| 0x8280E408 | `AnimNode12_Create` | Kind 0x12 |
+| 0x8280E408 | `AnimSnapshot_Create` | Kind 0x12 |
+| 0x8280E548 | `AnimSnapshot_Capture` | Copies the person's bones into it |
+| 0x827FC228 | `AnimSnapshot_Full` | Whether three fades show it already |
+| 0x82421C80 | `AnimDriver_Transition` | The snapshot and its fade |
+| 0x827F9C28 | `AnimBlend_Evaluate` | Sums the tracks by weight, per bone |
+| 0x827FA620 | `AnimTrack_FadeIn` | Weight up from where it is |
+| 0x827FA6F0 | `AnimTrack_FadeOut` | Weight down from where it is |
 | 0x82810C10 | `AnimNode0C_Create` | Kind 0xC |
 | 0x828119B8 | `AnimNode09_Create` | Kind 9 |
 | 0x827FDBA0 | `AnimSeatIdle_Create` | Kind 0xE |
@@ -302,7 +351,7 @@ port measures from her chest to the hook (Inferred). See
 
 ## Still open
 
-- What node kinds 6, 9, 0xC and 0x12 compute, and the play modes.
+- What node kinds 6, 9 and 0xC compute, and the play modes.
 - The names behind the special handles, the Tandem hashes and the eight
   offset actions.
 - How the locomotion track's own graph is built (0x8241F878, 0x82802B10;

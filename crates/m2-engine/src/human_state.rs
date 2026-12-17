@@ -107,6 +107,22 @@ impl HumanState {
         name_hash(&self.stance) == name_hash(stance) && name_hash(&self.action) == name_hash(action)
     }
 
+    /// Whether the action allows moving: its flag +0x21, its first word
+    /// `TRUE` or `MOVEONLY`. From the 360 code: after every control message
+    /// (`HumanPhys_OnMessage` 0x82178630) the wanted move (+0x140) is set
+    /// back to zero unless the current action has it, so an action whose
+    /// first word is `FALSE` holds the person still whatever the stick
+    /// says. An action the table doesn't have allows it.
+    pub fn allows_move(&self, table: &HumanStates) -> bool {
+        let (sh, ah) = (name_hash(&self.stance), name_hash(&self.action));
+        table
+            .stances
+            .iter()
+            .find(|s| name_hash(&s.name) == sh)
+            .and_then(|s| s.actions.iter().find(|a| name_hash(&a.name) == ah))
+            .is_none_or(|a| a.flag_0x21)
+    }
+
     /// Posts `message`: moves to the stance and action `table` gives it
     /// from here. `false`, and no change, when the state has no
     /// transition for it.
@@ -187,6 +203,31 @@ mod tests {
                 },
             ],
         }
+    }
+
+    /// `TRUE` and `MOVEONLY` actions let the stick move her; `FALSE` holds
+    /// her (0x82178630); one the table lacks lets her.
+    #[test]
+    fn only_a_moving_action_takes_the_stick() {
+        let mut t = table();
+        let still = Action {
+            name: "Pickup".to_owned(),
+            flag_0x21: false,
+            ..Action::default()
+        };
+        t.stances[0].actions.push(still);
+        for a in &mut t.stances[0].actions {
+            if a.name == "Idle" {
+                a.flag_0x21 = true;
+            }
+        }
+        let at = |action: &str| HumanState {
+            stance: "Upright".to_owned(),
+            action: action.to_owned(),
+        };
+        assert!(at("Idle").allows_move(&t));
+        assert!(!at("pickup").allows_move(&t));
+        assert!(at("NoSuchAction").allows_move(&t));
     }
 
     #[test]

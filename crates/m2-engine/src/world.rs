@@ -4155,6 +4155,7 @@ mod tests {
             name: format!("gun {template}"),
             model: Some(template + 100),
             class: None,
+            clip_name: None,
             semi,
             rate_of_fire: 150.0,
             aim_ai: 15f32.to_radians(),

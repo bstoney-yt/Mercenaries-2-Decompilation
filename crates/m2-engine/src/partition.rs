@@ -177,45 +177,67 @@ impl Layering {
                     let (wl, wa) = (get(&self.locomotion), get(&self.action));
                     let r = reference.0.get(i).unwrap_or(&locomotion.0[i]);
                     let a = action.0.get(i).unwrap_or(&locomotion.0[i]);
-                    sum(&[(&locomotion.0[i], wl), (a, wa)], r)
+                    sum([(locomotion.0[i], wl), (*a, wa)].into_iter(), r)
                 })
                 .collect(),
         )
     }
 }
 
+/// Whole poses summed at their weights and divided by the total, bone by
+/// bone, as the 360's blend node does (0x827F9C28); the first when no
+/// weight is over 0.0001. Poses shorter than the first are the first's
+/// past their end.
+pub fn mix(parts: &[(&Pose, f32)]) -> Pose {
+    let Some((first, _)) = parts.first() else {
+        return Pose(Vec::new());
+    };
+    let bones = first.0.iter().enumerate();
+    Pose(
+        bones
+            .map(|(i, own)| {
+                let part = |(p, w): &(&Pose, f32)| (*p.0.get(i).unwrap_or(own), *w);
+                sum(parts.iter().map(part), own)
+            })
+            .collect(),
+    )
+}
+
 /// The 360's per-bone sum: each part at its weight (over 0.0001),
 /// divided by the total; `reference` when the total is 0.0001 or less.
-fn sum(parts: &[(&Local, f32)], reference: &Local) -> Local {
+fn sum(parts: impl Iterator<Item = (Local, f32)>, reference: &Local) -> Local {
+    use m2_math::glam::{Quat, Vec3, Vec4};
     const LEAST: f32 = 0.0001;
-    let used: Vec<(&Local, f32)> = parts.iter().copied().filter(|(_, w)| *w > LEAST).collect();
-    let total: f32 = used.iter().map(|(_, w)| w).sum();
-    if total <= LEAST {
+    let mut used = parts.filter(|(_, w)| *w > LEAST);
+    let Some((first, w)) = used.next() else {
         return *reference;
-    }
-    if let [(only, _)] = used[..] {
-        return *only;
-    }
-    let first = used[0].0.rotation;
-    let mut out = Local {
-        translation: Default::default(),
-        rotation: m2_math::glam::Quat::from_xyzw(0.0, 0.0, 0.0, 0.0),
-        scale: Default::default(),
     };
-    let mut q = m2_math::glam::Vec4::ZERO;
-    for (l, w) in &used {
-        let s = w / total;
-        out.translation += l.translation * s;
-        out.scale += l.scale * s;
-        let r = if first.dot(l.rotation) < 0.0 {
-            -l.rotation
+    let mut total = w;
+    let mut translation: Vec3 = first.translation * w;
+    let mut scale: Vec3 = first.scale * w;
+    let mut q = Vec4::from(first.rotation) * w;
+    let mut alone = true;
+    for (l, w) in used {
+        alone = false;
+        total += w;
+        translation += l.translation * w;
+        scale += l.scale * w;
+        // The same turn's nearer quaternion.
+        let near = if first.rotation.dot(l.rotation) < 0.0 {
+            -w
         } else {
-            l.rotation
+            w
         };
-        q += m2_math::glam::Vec4::from(r) * s;
+        q += Vec4::from(l.rotation) * near;
     }
-    out.rotation = m2_math::glam::Quat::from_vec4(q).normalize();
-    out
+    if alone {
+        return first;
+    }
+    Local {
+        translation: translation / total,
+        rotation: Quat::from_vec4(q).normalize(),
+        scale: scale / total,
+    }
 }
 
 #[cfg(test)]
