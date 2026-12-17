@@ -1171,14 +1171,16 @@ impl Game {
                     .kick((self.scope_draw >> 8) as f32 / (1u32 << 24) as f32);
             }
             b.step([intent.look.x, intent.look.y], 0.0, zoom, dt);
-            // Her aim is the scope's line: the crosshair's lift taken off
-            // her pitch ([`crate::player::Player::aim_forward`]).
-            let (yaw, pitch) = b.camera.view_angles();
-            player.yaw = yaw;
-            player.pitch = pitch - crate::player::ON_FOOT_AIM_LIFT;
             intent.look = Default::default();
         }
         player.lens = lens_step(player.lens, feel, aiming, dt);
+        // Her aim is the scope's line: the reticle's lift, by the lens as
+        // it is now, taken off her pitch
+        // ([`crate::player::Player::aim_forward`]).
+        if let Some((yaw, pitch)) = player.scope.as_ref().map(|b| b.camera.view_angles()) {
+            player.yaw = yaw;
+            player.pitch = pitch - player.reticle_lift();
+        }
         if let Some(f) = feel.filter(|_| aiming) {
             intent.look.x *= f.aim_look[0];
             intent.look.y *= f.aim_look[1];

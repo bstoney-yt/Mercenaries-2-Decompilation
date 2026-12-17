@@ -4098,8 +4098,6 @@ impl Thread {
             )?;
             fire(lua, "PlayerCashChanged", t)?;
             lua.load(FUEL).set_name("=m2-hud fuel").call::<()>(0)?;
-            let t = table(lua, [("nX", Value::Integer(0)), ("nY", Value::Integer(0))])?;
-            fire(lua, "GuiReticlePositionChange", t)?;
         }
         // Her cash, whenever the scripts' changes.
         let cash = s.cash.map(|c| c.round() as i64);
@@ -7457,17 +7455,15 @@ mod tests {
         lua.load(SATELLITE_DONE).exec().unwrap();
     }
 
-    /// A request to show every counter fires the event once, with no
-    /// arguments, and not again until the next request.
+    /// A request to show every counter fires the event once, and not again until the next request.
     #[test]
     fn all_counters_are_asked_up_once_a_request() {
         let lua = Lua::new();
         lua.load(
             r#"
             fired = {}
-            Event = { __m2_fire = function(...)
-                table.insert(fired, table.concat({ ... }, " "))
-                return 1
+            MrxGuiBase = { ProcessEventImmediate = function(t)
+                table.insert(fired, t.EventType)
             end }
             "#,
         )
