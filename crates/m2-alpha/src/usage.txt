@@ -53,6 +53,9 @@ m2-alpha [options]
   --launch-check         with --new-game or --load-slot: ends once play has
                          started from it, PASS if as asked (the save read and
                          its hero up; a new game as the --hero), else FAIL
+  --quit-check           the whole game: New Game, Quit to the front end and
+                         again, twice, then play, save and load that save;
+                         PASS if it all stays in one window, else FAIL
   --save-check <slot>    with --screenshot --mission: 20 s in, saves to that
                          slot in the 360's record layout, reads it back and
                          compares its fields; PASS or FAIL, and the run ends
@@ -261,6 +264,9 @@ m2-alpha [options]
                          end and log how it comes to rest
   --ragdoll-check        offscreen, no world: the ragdoll (limp body) camera
                          driven by a scripted look; ragdoll-check: PASS or
+  --fanfare-check        no world, no pictures: the contract-complete panel in
+                         the game's HUD scripts, counted up and closed with
+                         Enter (fanfare-check: PASS or FAIL)
   --sea-check            offscreen, no world: the sea over a flat bed, seen
                          along the water; what lies under it is not white
                          with foam and a shelf draws no line across it

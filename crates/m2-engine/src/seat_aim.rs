@@ -90,7 +90,7 @@ pub const SEAT_TURN_RATE: f32 = 82.5 * std::f32::consts::PI / 180.0;
 /// The step clips' fade in and out, seconds (0x8206E6AC, 0x8206E6B0).
 pub const STEP_FADE: (f32, f32) = (0.1, 0.3);
 
-use m2_math::glam::{Quat, Vec3};
+use m2_math::glam::{Mat4, Quat, Vec3};
 
 /// The drive-by's clips, in the blend's track order (+0x5C, +0x60,
 /// +0x64): the one weighted for a positive pitch, the middle, the one
@@ -378,9 +378,52 @@ pub fn seat_place(seat: Vec3, pivot: Vec3, heading: f32) -> Vec3 {
     Vec3::new(pivot.x + turned.x, seat.y, pivot.z + turned.z)
 }
 
+/// Where a model's hardpoint (its first node named `name`) is and how it is
+/// turned, model space.
+pub fn hardpoint_place(model: &m2_assets::model::Model<'_>, name: u32) -> Option<(Vec3, Quat)> {
+    let i = model.nodes.iter().position(|n| n.name_hash == name)?;
+    let (_, turn, at) = model
+        .node_to_model(u16::try_from(i).ok()?)?
+        .to_scale_rotation_translation();
+    Some((at, turn))
+}
+
+/// Where a seated clip's frame goes on its vehicle or prop (model space):
+/// on the seat at `at`, turned with it by `turn`, the clip's root `offset`
+/// from its origin.
+///
+/// From the 360 code: a rider is linked to the seat's hardpoint (link table
+/// 0x83656008) and each frame is given that node's whole transform on the
+/// parent, its turn as well as its place (`LinkPlace_Children` 0x8225D6E8).
+/// From samples: most seats' hardpoints aren't turned; the PMC HQ's Fiona's
+/// is, by -78.9 degrees, and so are the side and rear gunners' of the UH-1,
+/// the gun trucks and the patrol boats.
+pub fn seat_frame(at: Vec3, turn: Quat, offset: Vec3) -> Mat4 {
+    Mat4::from_rotation_translation(turn, at + turn * offset)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Playtest of build-20261217: Fiona sat in the PMC HQ facing along the
+    /// room, 79 degrees off her desk: only her seat's place was used.
+    #[test]
+    fn who_sits_is_turned_with_the_seat() {
+        let (at, turn) = (
+            Vec3::new(40.03, 0.0, -7.88),
+            Quat::from_rotation_y(f32::to_radians(-78.9)),
+        );
+        let frame = seat_frame(at, turn, Vec3::new(0.0, 0.0, 0.2));
+        let ahead = frame.transform_vector3(Vec3::Z);
+        assert!((ahead.x.atan2(ahead.z).to_degrees() + 78.9).abs() < 1e-3);
+        // The clip's root is off the seat the way the seat faces.
+        let root = frame.transform_point3(Vec3::ZERO);
+        assert!((root - (at + ahead * 0.2)).length() < 1e-5);
+        // A seat that isn't turned leaves its rider as the model stands.
+        let plain = seat_frame(at, Quat::IDENTITY, Vec3::X);
+        assert_eq!(plain, Mat4::from_translation(at + Vec3::X));
+    }
 
     #[test]
     fn the_seat_idle_scrubs_by_the_turn_from_the_gun_and_steps_for_the_clip_length() {

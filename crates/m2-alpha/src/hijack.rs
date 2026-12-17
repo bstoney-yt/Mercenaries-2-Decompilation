@@ -65,11 +65,12 @@ use m2_assets::animation::{ANIMATION_TYPE, Clip};
 use m2_assets::animation_table;
 use m2_engine::Install;
 use m2_engine::hijack::HijackEntrance;
+use m2_engine::seat_aim::{hardpoint_place, seat_frame};
 use m2_engine::vehicle_door::{Door, Step, Swing};
 use m2_game::api::Command;
 use m2_game::hijack::{ClipTimes, HijackCommand, Minigame};
 use m2_game::mission::{GameData, Mission};
-use m2_math::glam::{Mat4, Vec3};
+use m2_math::glam::{Mat4, Quat, Vec3};
 
 use crate::game::Game;
 use crate::gamehud::Plain;
@@ -296,7 +297,7 @@ pub struct Hijacks {
     /// first by name.
     by_model: Option<HashMap<u32, (String, Vec<HijackEntrance>)>>,
     /// Models' hardpoints (model, name hash), model space.
-    points: HashMap<(u32, u32), Option<Vec3>>,
+    points: HashMap<(u32, u32), Option<(Vec3, Quat)>>,
     near: Option<Candidate>,
     active: Option<Active>,
     /// Each vehicle's driver's seat, once looked up, by its model and
@@ -386,13 +387,12 @@ pub struct Rider {
 fn rider_place(
     rig: &mut crate::scene::Rig,
     idle: Option<&mut m2_engine::seat_aim::SeatIdle>,
-    aims: Option<SeatAims>,
-    seat_at: Vec3,
+    seat: Seat,
     aim: Option<(Vec3, (f32, f32))>,
     dt: f32,
 ) -> Mat4 {
     rig.seat_blend = None;
-    let clips = aims.filter(|_| rig.clips.len() >= 6).map(|a| {
+    let clips = seat.aims.filter(|_| rig.clips.len() >= 6).map(|a| {
         let find = |h: u32| {
             rig.clips
                 .iter()
@@ -408,12 +408,12 @@ fn rider_place(
     });
     match idle.zip(clips) {
         Some((idle, clips)) => {
-            let gun = aim.unwrap_or((seat_at, (0.0, 0.0)));
-            seat_idle_frame(rig, idle, clips, seat_at, gun, false, dt).0
+            let gun = aim.unwrap_or((seat.at, (0.0, 0.0)));
+            seat_idle_frame(rig, idle, clips, seat, gun, false, dt).0
         }
         None => {
             rig.advance(dt);
-            Mat4::from_translation(seat_at + seat_offset(rig, 0))
+            seat_frame(seat.at, seat.turn, seat_offset(rig, 0))
         }
     }
 }
@@ -451,6 +451,11 @@ struct Seat {
     clip: u32,
     /// The seat, model space: her clip's origin goes there.
     at: Vec3,
+    /// How the seat's hardpoint is turned in the model: her clip is turned
+    /// so too. From the 360 code: whoever sits is linked to the seat's
+    /// hardpoint and each frame takes that node's whole transform, its
+    /// turn with its place (`LinkPlace_Children` 0x8225D6E8).
+    turn: Quat,
     /// She can be seen there: not inside, under a hatch. The vehicle's
     /// entrance being a `DriverHatch` says so ([`find_seat`]); the hijack
     /// scripts' showing or hiding her goes over it
@@ -534,12 +539,12 @@ struct SeatIdleClips {
 /// (yaw, pitch), the step clip on the legs, the fidget and (while
 /// `firing`) the firing layer, and gives where the clip goes on the
 /// seat: turned by the gunner's heading about the yaw bone at `pivot`
-/// from his place `seat_at`. Also the step clip that starts now, if any.
+/// from how he sits at rest on `seat`. Also the step clip that starts now, if any.
 fn seat_idle_frame(
     rig: &mut crate::scene::Rig,
     state: &mut m2_engine::seat_aim::SeatIdle,
     clips: SeatIdleClips,
-    seat_at: Vec3,
+    seat: Seat,
     (pivot, (yaw, pitch)): (Vec3, (f32, f32)),
     firing: bool,
     dt: f32,
@@ -557,11 +562,13 @@ fn seat_idle_frame(
         step: pose.step.map(|l| (clips.steps[l.clip], l.time, l.weight)),
         layers: [0, 1].map(|k| clips.layers[k].zip(layers[k]).map(|(c, (t, w))| (c, t, w))),
     });
-    let at = m2_engine::seat_aim::seat_place(seat_at, pivot, pose.heading);
+    let at = m2_engine::seat_aim::seat_place(seat.at, pivot, pose.heading);
     (
-        Mat4::from_translation(at)
-            * Mat4::from_rotation_y(pose.heading)
-            * Mat4::from_translation(seat_offset(rig, middle)),
+        seat_frame(
+            at,
+            Quat::from_rotation_y(pose.heading) * seat.turn,
+            seat_offset(rig, middle),
+        ),
         started,
     )
 }
@@ -830,7 +837,10 @@ impl Hijacks {
             // The use key, or the grappling hook having pulled her to a
             // helicopter's entrance ([`crate::grapple`]).
             let handed = std::mem::take(&mut game.grapple_handoff);
-            if self.near.is_some() && (handed || input.take_pressed(Action::Use)) {
+            // With the support menu or view up the key is theirs, and
+            // she starts nothing.
+            let hers = !game.support.keeps_keys();
+            if self.near.is_some() && (handed || (hers && input.take_pressed(Action::Use))) {
                 self.begin(game);
             } else if handed {
                 eprintln!("grapple: no hijack in reach at the entrance");
@@ -927,6 +937,7 @@ impl Hijacks {
                             p,
                         )
                     })
+                    .map(|(at, _)| at)
                     .or(v.spec.door)
                     .unwrap_or(Vec3::ZERO);
                 let spot = at.transform_point3(local);
@@ -1454,15 +1465,7 @@ impl Hijacks {
                 ))
             });
             let r = &mut riders[index];
-            r.frame = at
-                * rider_place(
-                    &mut r.rig,
-                    r.seat_idle.as_mut(),
-                    seat.aims,
-                    seat.at,
-                    aim,
-                    dt,
-                );
+            r.frame = at * rider_place(&mut r.rig, r.seat_idle.as_mut(), seat, aim, dt);
             r.body = seated_body(&r.rig);
             tally.drawn += 1;
         }
@@ -1650,15 +1653,7 @@ impl Hijacks {
                 }
             };
             let r = &mut riders[index];
-            r.frame = at
-                * rider_place(
-                    &mut r.rig,
-                    r.seat_idle.as_mut(),
-                    seat.aims,
-                    seat.at,
-                    None,
-                    dt,
-                );
+            r.frame = at * rider_place(&mut r.rig, r.seat_idle.as_mut(), seat, None, dt);
             let ahead = r.frame.transform_vector3(Vec3::Z);
             spots.push((
                 rider,
@@ -1848,7 +1843,7 @@ impl Hijacks {
                     Some((_, st)) => st,
                     slot => &mut slot.insert((idle_key, Default::default())).1,
                 };
-                place = Some(seat_idle_frame(rig, state, clips, seat.at, gun, firing, dt).0);
+                place = Some(seat_idle_frame(rig, state, clips, seat, gun, firing, dt).0);
             } else {
                 rig.animator.advance(dt);
             }
@@ -1856,14 +1851,14 @@ impl Hijacks {
                 .locomotion
                 .as_ref()
                 .map_or(m2_math::glam::Vec2::Y, |l| l.forward);
-            let ahead = at.transform_vector3(Vec3::Z);
+            let ahead = at.transform_vector3(seat.turn * Vec3::Z);
             p.facing = ahead.x.atan2(ahead.z) + forward.x.atan2(forward.y);
-            // Her clip's space is the vehicle's, its origin on the seat
-            // (her model's axes the vehicle's, as the hijack clips'),
-            // with the vehicle's whole turn.
+            // Her clip's space is the seat's hardpoint's, its origin on
+            // the seat, with the vehicle's whole turn.
             let frame = at
                 * place.unwrap_or_else(|| {
-                    Mat4::from_translation(seat.at + seat_offset(rig, dying.unwrap_or(index)))
+                    let offset = seat_offset(rig, dying.unwrap_or(index));
+                    seat_frame(seat.at, seat.turn, offset)
                 });
             p.seat_frame = Some(frame);
             p.character.position = frame.transform_point3(Vec3::ZERO);
@@ -1953,7 +1948,7 @@ impl Hijacks {
                     Some((k, st)) if *k == key => st,
                     slot => &mut slot.insert((key, Default::default())).1,
                 };
-                let (place, started) = seat_idle_frame(rig, state, clips, seat.at, gun, firing, dt);
+                let (place, started) = seat_idle_frame(rig, state, clips, seat, gun, firing, dt);
                 if let Some(s) = started {
                     eprintln!(
                         "seat: she steps round after the gun (step clip {:08x})",
@@ -1965,7 +1960,7 @@ impl Hijacks {
             None => {
                 rig.animator.play(index);
                 rig.animator.advance(dt);
-                turn * Mat4::from_translation(seat.at + seat_offset(rig, index))
+                turn * seat_frame(seat.at, seat.turn, seat_offset(rig, index))
             }
         };
         let forward = rig
@@ -2272,15 +2267,17 @@ impl Hijacks {
             .locomotion
             .as_ref()
             .map_or(m2_math::glam::Vec2::Y, |l| l.forward);
-        let ahead = at.transform_vector3(Vec3::Z);
-        p.facing = ahead.x.atan2(ahead.z) + forward.x.atan2(forward.y);
-        // Getting in, her clips' origin is the seat; getting out, the
-        // entrance she leaves by (0x822A2298 puts her there for the exit
+        // Getting in, her clips' origin is the seat, turned as it is;
+        // getting out, the entrance she leaves by (0x822A2298 puts her there for the exit
         // clip). Measured on the Valiant: so placed, her first entry frame
         // stands 0.08 m from the entrance's hardpoint and her first exit
         // frame within 0.02 m of where her seated loop has her.
-        let origin = exit_point.filter(|_| s.exiting()).unwrap_or(seat.at);
-        let mut frame = at * Mat4::from_translation(origin + seat_offset(rig, index));
+        let (origin, turn) = exit_point
+            .filter(|_| s.exiting())
+            .map_or((seat.at, seat.turn), |e| (e, Quat::IDENTITY));
+        let ahead = at.transform_vector3(turn * Vec3::Z);
+        p.facing = ahead.x.atan2(ahead.z) + forward.x.atan2(forward.y);
+        let mut frame = at * seat_frame(origin, turn, seat_offset(rig, index));
         // After a dive her `EnterVehicle` plays on from the entrance she was
         // put at (0x8229FDE8 attaches her where she is, not at the seat),
         // her clip's root from where it starts. Measured on the speed boat:
@@ -3343,7 +3340,7 @@ fn dress(
 /// unless it is the driver's seat under a `DriverHatch`.
 fn find_seat(
     game: &mut Game,
-    points: &mut HashMap<(u32, u32), Option<Vec3>>,
+    points: &mut HashMap<(u32, u32), Option<(Vec3, Quat)>>,
     clips: &ClipTimes,
     i: usize,
     wanted: Option<u32>,
@@ -3449,7 +3446,7 @@ fn find_seat(
         cell("SeatName"),
         [set.0, set.1],
     );
-    let Some(at) = hardpoint.or(marker) else {
+    let Some((at, turn)) = hardpoint.or(marker.map(|m| (m, Quat::IDENTITY))) else {
         eprintln!("seat: {name}: no hardpoint or seat marker for the seat: not drawn");
         return None;
     };
@@ -3506,6 +3503,7 @@ fn find_seat(
     Some(Seat {
         clip,
         at,
+        turn,
         shown: !(hatch || invisible),
         set,
         steer,
@@ -3522,7 +3520,7 @@ fn find_seat(
 /// shown (no entrances to hide it).
 fn find_prop_seat(
     game: &mut Game,
-    points: &mut HashMap<(u32, u32), Option<Vec3>>,
+    points: &mut HashMap<(u32, u32), Option<(Vec3, Quat)>>,
     clips: &ClipTimes,
     model: u32,
     template: u32,
@@ -3561,9 +3559,11 @@ fn find_prop_seat(
     if let Some(a) = aims {
         eprintln!("seat: prop {name}: a seat idle sub-graph seat, clips {a:08x?}");
     }
+    let (at, turn) = at?;
     Some(Seat {
         clip: clip?,
-        at: at?,
+        at,
+        turn,
         shown: true,
         set,
         steer: [None; 4],
@@ -3732,20 +3732,21 @@ fn hijackable(db: &m2_engine::Templates) -> HashMap<u32, (String, Vec<HijackEntr
     out
 }
 
-/// A model's hardpoint (a node, by name hash), model space; read once.
+/// A model's hardpoint (a node, by name hash): where it is and how it is
+/// turned, model space; read once.
 fn point(
-    cache: &mut HashMap<(u32, u32), Option<Vec3>>,
+    cache: &mut HashMap<(u32, u32), Option<(Vec3, Quat)>>,
     source: Option<&mut m2_engine::AssetSource<BufReader<File>>>,
     model: u32,
     name: u32,
-) -> Option<Vec3> {
+) -> Option<(Vec3, Quat)> {
     if let Some(&p) = cache.get(&(model, name)) {
         return p;
     }
     let source = source?;
     let p = source.model(model).ok().and_then(|data| {
         let m = data.parse().ok()?;
-        m2_assets::vehicle::marker(&m, name).map(Vec3::from)
+        hardpoint_place(&m, name)
     });
     cache.insert((model, name), p);
     p

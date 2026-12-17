@@ -149,6 +149,51 @@ impl Case {
     }
 }
 
+/// The node of a launcher's model its loaded round hangs under: the RPG's
+/// rocket is a part of its own beneath it.
+///
+/// From the 360 code: a model state's `CreateObject` (0x82230030) makes
+/// an object at a bone and, when the bone is missing and is this one,
+/// starts nothing; in the data the RPG's model (`global_weapon_rpg`)
+/// carries its rocket on a node under it.
+pub const ROUND_HARDPOINT: u32 = 0x15c0_2da4;
+
+/// Per node of `model`, whether it is its loaded round: the nodes beneath
+/// [`ROUND_HARDPOINT`]. Empty when it has none.
+pub fn round_nodes(model: &m2_assets::model::Model) -> Vec<bool> {
+    let nodes: Vec<_> = model
+        .nodes
+        .iter()
+        .map(|n| (n.name_hash, n.parent.map(usize::from)))
+        .collect();
+    beneath(&nodes, ROUND_HARDPOINT)
+}
+
+/// Per node of `nodes` (name hash, parent), whether one above it is named
+/// `hash`; empty when none is.
+fn beneath(nodes: &[(u32, Option<usize>)], hash: u32) -> Vec<bool> {
+    let mut under = vec![false; nodes.len()];
+    for (i, u) in under.iter_mut().enumerate() {
+        let mut at = nodes[i].1;
+        // At most as many steps as there are nodes, whatever the parents.
+        for _ in 0..nodes.len() {
+            let Some(&(name, parent)) = at.and_then(|p| nodes.get(p)) else {
+                break;
+            };
+            if name == hash {
+                *u = true;
+                break;
+            }
+            at = parent;
+        }
+    }
+    if under.contains(&true) {
+        under
+    } else {
+        Vec::new()
+    }
+}
+
 /// A gun model's case node ([`EJECT`]), model space.
 pub fn eject_node(model: &m2_assets::model::Model) -> Option<Case> {
     let i = model.nodes.iter().position(|n| n.name_hash == EJECT)?;
@@ -1193,6 +1238,20 @@ pub struct WeaponModel {
     pub carry: Option<(Vec3, Quat)>,
     /// How it hangs when slung.
     pub hang: Hang,
+    /// Per node, whether it is its loaded round ([`round_nodes`]): not
+    /// drawn while its clip is empty.
+    pub round: Vec<bool>,
+}
+
+impl WeaponModel {
+    /// Queues it at `at`, its loaded round only if `loaded`.
+    pub fn draw(&self, queue: &mut m2_render::DrawQueue, at: Mat4, loaded: bool) {
+        if loaded || self.round.is_empty() {
+            self.model.draw(queue, at);
+        } else {
+            self.model.draw_hiding(queue, at, &self.round);
+        }
+    }
 }
 
 /// The weapon models, once loaded.
@@ -1264,6 +1323,20 @@ impl Arsenal {
 
     /// The model of gun `gun`: its own model, else the one of the alpha's
     /// it stands in for.
+    /// Sets the round's nodes ([`round_nodes`]) of the weapon added as
+    /// `name` ([`Self::add`]) or of model `hash` ([`Self::add_model`]).
+    pub fn set_round(&mut self, name: Option<&str>, hash: Option<u32>, round: Vec<bool>) {
+        let w = match (name, hash) {
+            (Some("rpg"), _) => self.rpg.as_mut(),
+            (Some("mgl"), _) => self.launcher.as_mut(),
+            (_, Some(h)) => self.by_model.get_mut(&h),
+            _ => None,
+        };
+        if let Some(w) = w {
+            w.round = round;
+        }
+    }
+
     pub fn of_gun(&self, gun: &Rifle) -> Option<&WeaponModel> {
         gun.model_hash
             .and_then(|h| self.by_model.get(&h))
@@ -1291,6 +1364,7 @@ impl Arsenal {
             grip_front: None,
             carry: None,
             hang: if launcher { HANG_LAUNCHER } else { HANG_DOWN },
+            round: Vec::new(),
         };
         if let Some(r) = rig {
             self.nodes_of(r);
@@ -13236,6 +13310,7 @@ mod tests {
                 grip_front: None,
                 carry: None,
                 hang: HANG_DOWN,
+                round: Vec::new(),
             }),
             ..Arsenal::default()
         };
@@ -13269,6 +13344,24 @@ mod tests {
     // Held in both hands, the barrel runs from the rear hand to the front
     // one as they are posed now, whatever the aim's grip was fitted to,
     // with the grip where it sits in the rear hand.
+    /// The RPG's model as the install has it: its rocket on a node under
+    /// the round's hardpoint, which is hidden while the clip is empty;
+    /// a gun with no such node keeps all of itself.
+    #[test]
+    fn a_launchers_round_is_the_nodes_under_its_hardpoint() {
+        let rpg = [
+            (0x076b_ed6b, None),
+            (ROUND_HARDPOINT, Some(0)),
+            (0x3df6_aa10, Some(1)),
+            (EJECT, Some(0)),
+        ];
+        assert_eq!(beneath(&rpg, ROUND_HARDPOINT), [false, false, true, false]);
+        let rifle = [(0xfcea_d398, None), (EJECT, Some(0))];
+        assert!(beneath(&rifle, ROUND_HARDPOINT).is_empty());
+        // A loop in the parents ends.
+        assert!(beneath(&[(1, Some(1))], ROUND_HARDPOINT).is_empty());
+    }
+
     #[test]
     fn both_hands_point_the_barrel_from_rear_to_front() {
         let w = WeaponModel {
@@ -13281,6 +13374,7 @@ mod tests {
             grip_front: Some((1, Vec3::new(0.0, -0.05, 0.0))),
             carry: None,
             hang: HANG_DOWN,
+            round: Vec::new(),
         };
         // Running: the front hand low and to her left of the rear one.
         let nodes = [

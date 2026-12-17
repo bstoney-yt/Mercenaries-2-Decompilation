@@ -140,7 +140,13 @@ game's states in [game-flow.md](game-flow.md).
   0x82396AE8, an LCG ×1664525 + 1013904223 seeded 0xC72F1243), turns it
   upward (|y|), and rotates it. `Object_BoxCentreWorld` 0x82396988 gives
   the world centre of an object's physics box.
-- The port: its HUD and menus have no Flash player. It has the alarm
+- Traced: the Flash movies' script interpreter is 0x8270E340. Its
+  `delete name` (action 0x3B) first finds the object that has the variable
+  (0x826FF440: the scopes from the inside out, then the timeline the script
+  runs on, then `_global`) and deletes it there. The contract fanfare ends
+  its count-up this way, from inside a function; the port does the same
+  (`crates/m2-assets/src/flash/avm1.rs`, `--fanfare-check`).
+- The port: it plays the movies itself (`crates/m2-assets/src/flash`). It has the alarm
   flow and the GPS destination events, the GPS road route and its line
   on the map (`gps_route.rs`, 2026-12-12) and the held-direction repeat
   (`pad.rs` `KeyRepeat`); no partner distance tag.

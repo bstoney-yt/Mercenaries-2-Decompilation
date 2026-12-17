@@ -2686,10 +2686,16 @@ pub enum Loaded {
     NoPerson(u32, String),
     /// A hand weapon: name, model, muzzle and the node spent cases fly
     /// from (model space).
-    Weapon(&'static str, CpuModel, Vec3, Option<crate::combat::Case>),
+    Weapon(
+        &'static str,
+        CpuModel,
+        Vec3,
+        Option<crate::combat::Case>,
+        Vec<bool>,
+    ),
     /// Any other hand weapon's model the templates name: its name's hash,
     /// model, muzzle, case node.
-    HandModel(u32, CpuModel, Vec3, Option<crate::combat::Case>),
+    HandModel(u32, CpuModel, Vec3, Option<crate::combat::Case>, Vec<bool>),
     /// A model for the helicopters' deliveries (a helicopter's, a supply
     /// crate's): its hash, each node's place at rest, its rotors, and (a
     /// helicopter's) what to fly it by.
@@ -2770,6 +2776,7 @@ fn load_cast(install: Install, hand: Vec<u32>, park: bool) -> Receiver<Loaded> {
                 let muzzle = m2_assets::vehicle::marker(&model, combat::MUZZLE)
                     .map_or(Vec3::new(0.0, 0.0, model.info.bounds.max[2]), Vec3::from);
                 let eject = combat::eject_node(&model);
+                let round = combat::round_nodes(&model);
                 let (lo, hi) = (model.info.bounds.min, model.info.bounds.max);
                 weapons.push(format!(
                     "{name} {hash:08x} ({:.2} x {:.2} x {:.2} m)",
@@ -2779,7 +2786,10 @@ fn load_cast(install: Install, hand: Vec<u32>, park: bool) -> Receiver<Loaded> {
                 ));
                 let mut cpu = CpuModel::build(hash, &model, 0);
                 cpu.decode_textures(&mut source, MODEL_TEXTURE_WIDTH);
-                if tx.send(Loaded::Weapon(name, cpu, muzzle, eject)).is_err() {
+                if tx
+                    .send(Loaded::Weapon(name, cpu, muzzle, eject, round))
+                    .is_err()
+                {
                     return Ok(());
                 }
             }
@@ -2798,9 +2808,10 @@ fn load_cast(install: Install, hand: Vec<u32>, park: bool) -> Receiver<Loaded> {
                 let muzzle = m2_assets::vehicle::marker(&model, combat::MUZZLE)
                     .map_or(Vec3::new(0.0, 0.0, model.info.bounds.max[2]), Vec3::from);
                 let eject = combat::eject_node(&model);
+                let round = combat::round_nodes(&model);
                 let cpu = CpuModel::build(hash, &model, 0);
                 if tx
-                    .send(Loaded::HandModel(hash, cpu, muzzle, eject))
+                    .send(Loaded::HandModel(hash, cpu, muzzle, eject, round))
                     .is_err()
                 {
                     return Ok(());
@@ -3972,8 +3983,8 @@ impl Scene {
             | Loaded::MissionVehicle(_, _, cpu)
             | Loaded::WorldVehicle(_, _, _, _, _, cpu)
             | Loaded::Person(_, cpu, _, _)
-            | Loaded::Weapon(_, cpu, _, _)
-            | Loaded::HandModel(_, cpu, _, _)
+            | Loaded::Weapon(_, cpu, ..)
+            | Loaded::HandModel(_, cpu, ..)
             | Loaded::Flight(_, cpu, _, _, _)
             | Loaded::Chunk(_, cpu)
             | Loaded::Marker(_, cpu, _) => cpu,
@@ -4189,21 +4200,23 @@ impl Scene {
                     spec.map(tune),
                 );
             }
-            Loaded::Weapon(name, _, muzzle, eject) => {
+            Loaded::Weapon(name, _, muzzle, eject, round) => {
                 let rig = self
                     .player
                     .as_ref()
                     .and_then(|pl| pl.model.as_ref())
                     .map(|(_, rig)| rig);
                 self.arsenal.add(name, model, (muzzle, eject), rig);
+                self.arsenal.set_round(Some(name), None, round);
             }
-            Loaded::HandModel(hash, _, muzzle, eject) => {
+            Loaded::HandModel(hash, _, muzzle, eject, round) => {
                 let rig = self
                     .player
                     .as_ref()
                     .and_then(|pl| pl.model.as_ref())
                     .map(|(_, rig)| rig);
                 self.arsenal.add_model(hash, model, (muzzle, eject), rig);
+                self.arsenal.set_round(None, Some(hash), round);
             }
             Loaded::Person(p, _, skeleton, named) => {
                 // The people's clips fit every human skeleton.
@@ -4826,7 +4839,9 @@ impl Scene {
                     rig.two_handed && !fight.designator,
                 )
             {
-                w.model.draw(queue, at);
+                // The RPG's rocket shows only while one is loaded.
+                let loaded = fight.weapon != Weapon::Rpg || fight.launcher.clip > 0;
+                w.draw(queue, at, loaded);
             }
             if !player.down
                 && let Some(item) = held
@@ -4877,7 +4892,8 @@ impl Scene {
                 if let Some(w) = model
                     && let Some(at) = self.arsenal.on_back(w, body, &nodes, slot)
                 {
-                    w.model.draw(queue, at);
+                    let loaded = slung != Some(Weapon::Rpg) || fight.launcher.clip > 0;
+                    w.draw(queue, at, loaded);
                 }
             }
         }
