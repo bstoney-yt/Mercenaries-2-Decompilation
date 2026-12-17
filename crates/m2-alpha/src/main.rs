@@ -15465,7 +15465,7 @@ enum Again {
 }
 
 /// `--quit-check`: play, Quit, the front end, play again and Quit once
-/// more, in the one window.
+/// more, then play, save and load that save, all in the one window.
 #[derive(Clone, Copy, Debug)]
 struct QuitCheck {
     /// Quits taken so far.
@@ -15474,6 +15474,8 @@ struct QuitCheck {
     since: Instant,
     /// The window it all has to stay in.
     window: Option<WindowId>,
+    /// The save it made is being loaded, or has been.
+    loading: bool,
 }
 
 impl Default for QuitCheck {
@@ -15482,6 +15484,7 @@ impl Default for QuitCheck {
             quits: 0,
             since: Instant::now(),
             window: None,
+            loading: false,
         }
     }
 }
@@ -15884,7 +15887,11 @@ impl Running {
         if check.since.elapsed() > QUIT_CHECK_LIMIT {
             fail(format!("stuck after {} quits", check.quits));
         }
-        if flow.at_front_end() && self.start.is_none() {
+        if flow.at_front_end()
+            && self.start.is_none()
+            && self.start_save.is_none()
+            && !check.loading
+        {
             eprintln!(
                 "quit-check: front end up {:.1} s after quit {}, window focused {}, minimized {:?}",
                 check.since.elapsed().as_secs_f32(),
@@ -15892,16 +15899,33 @@ impl Running {
                 self.window.has_focus(),
                 self.window.is_minimized()
             );
-            if check.quits >= QUIT_CHECK_QUITS {
-                eprintln!("quit-check: PASS {} quits in one window", check.quits);
-                errlog::exit(0);
-            }
             self.start = Some(flow::Start::NewGame);
         } else if !flow.holds() && !flow.cover.covered() && self.game.standing() {
-            check.quits += 1;
+            if check.loading {
+                eprintln!(
+                    "quit-check: PASS {} quits and a save loaded in one window, play {:.1} s \
+                     after the load",
+                    check.quits,
+                    check.since.elapsed().as_secs_f32()
+                );
+                errlog::exit(0);
+            }
             check.since = Instant::now();
-            eprintln!("quit-check: in play; Quit {}", check.quits);
-            self.again = Some(Again::FrontEnd);
+            if check.quits < QUIT_CHECK_QUITS {
+                check.quits += 1;
+                eprintln!("quit-check: in play; Quit {}", check.quits);
+                self.again = Some(Again::FrontEnd);
+                return;
+            }
+            check.loading = true;
+            let path = std::env::temp_dir().join("m2-alpha-quit-check.sav");
+            eprintln!("quit-check: in play; saves and loads it");
+            self.save_to(&path);
+            self.load_from(&path);
+            if self.again.is_none() {
+                eprintln!("quit-check: FAIL the save did not start the game again");
+                errlog::exit(1);
+            }
         }
     }
 
