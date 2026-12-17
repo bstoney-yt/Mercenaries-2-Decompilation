@@ -852,6 +852,17 @@ impl World {
             Ok(t) => materials.add_texture(backend, foam, Some(&t))?,
             Err(e) => eprintln!("sea foam texture {foam:08x}: {e}"),
         }
+        // What every shiny surface mirrors, wherever it is: the game binds
+        // this one cube for all its model draws (0x8256BBA8, sampler 13).
+        let cube = m2_assets::name_hash("global_defaultcubemap");
+        match source.cube(cube) {
+            Ok((size, faces)) => {
+                if let Err(e) = backend.set_reflection_map(size, &faces) {
+                    eprintln!("reflection cube {cube:08x}: {e}");
+                }
+            }
+            Err(e) => eprintln!("reflection cube {cube:08x}: {e}"),
+        }
         // The noise the game's cloud shaders build the sky's clouds from.
         let noise = m2_assets::name_hash("cloud_noise");
         match source.texture(noise, 512) {

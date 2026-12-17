@@ -239,6 +239,9 @@ fn base_sample(uv: vec2<f32>) -> vec4<f32> {
 @group(0) @binding(0) var<uniform> frame: Frame;
 @group(0) @binding(1) var shadow_map: texture_depth_2d_array;
 @group(0) @binding(2) var shadow_sampler: sampler_comparison;
+// What shiny surfaces mirror, in display values; one mip: none set.
+@group(0) @binding(3) var reflection_map: texture_cube<f32>;
+@group(0) @binding(4) var reflection_sampler: sampler;
 // Every draw's uniforms, one after another, and per instance drawn, the
 // draw it belongs to and which of its instances it is: a draw is drawn
 // with its first slot as its first instance, so the instance index finds
@@ -512,8 +515,8 @@ fn haze_terms(p: vec3<f32>) -> vec4<f32> {
     return vec4<f32>(sky(normalize(vec3<f32>(r.x, max(r.y, 0.0), r.z))) * (1.0 - e), keep);
 }
 
-// What a reflection sees along r, standing in for the game's environment
-// cube: the sky above, the ground's light below.
+// What a reflection sees along r where no cube is set (the game's is
+// `reflection_map`): the sky above, the ground's light below.
 fn environment(r: vec3<f32>) -> vec3<f32> {
     let horizon = select(mix(frame.sky.rgb, vec3<f32>(1.0), 0.35), sky(vec3<f32>(r.x, 0.0, r.z)), hazy());
     if r.y >= 0.0 {
@@ -859,6 +862,8 @@ fn surface(v: Varyings, front: bool) -> vec4<f32> {
     // Highlight and reflection, added after any ambient occlusion.
     var shine = vec3<f32>(0.0);
     var spec_light = vec3<f32>(0.0);
+    // The reflection, in display values.
+    var mirrored = vec3<f32>(0.0);
     if water {
         // As the game's water: the body colour lit by sun and sky, the sky
         // mirrored over it by Schlick's Fresnel (water reflects 2% facing
@@ -1052,7 +1057,15 @@ fn surface(v: Varyings, front: bool) -> vec4<f32> {
                 let f0 = materials[material_at].reflection.y;
                 strength = strength * (f0 + (1.0 - f0) * pow(1.0 - max(dot(n, view), 0.0), 5.0));
             }
-            shine = shine + environment(reflect(-view, n)) * tint * strength;
+            let r = reflect(-view, n);
+            if textureNumLevels(reflection_map) > 1u {
+                // As the game's shaders (PgDiffSpecReflNormFP): its one
+                // cube, as stored, through the map as stored, added to the
+                // lit colour in display values.
+                mirrored = textureSample(reflection_map, reflection_sampler, r).rgb * srgb_encode(tint) * strength;
+            } else {
+                shine = shine + environment(r) * tint * strength;
+            }
         }
         rgb = lit;
     }
@@ -1060,6 +1073,10 @@ fn surface(v: Varyings, front: bool) -> vec4<f32> {
         rgb = rgb * v.color.rgb;
     }
     rgb = rgb + shine;
+    if materials[material_at].reflection.x > 0.0 {
+        let display = pow(max(rgb, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.2));
+        rgb = pow(display + mirrored, vec3<f32>(2.2));
+    }
     // Light the surface gives off, on top of what it reflects. Through its
     // map it is as the game's shaders (051 and its kin) sum it: the map as
     // stored times its colour, on display values.
@@ -1106,7 +1123,25 @@ fn fs_main(v: Varyings, @builtin(front_facing) front: bool) -> @location(0) vec4
         // into the glow layer (`fs_cover`).
         return vec4<f32>(0.0, 0.0, 0.0, 1.0 - pow(1.0 - s.a, 2.2));
     }
+    if materials[material_at].reflection.x > 0.0 && materials[material_at].water.x < 0.5 && s.a < 1.0 {
+        return over_display(rgb, s.a);
+    }
     return vec4<f32>(rgb, s.a);
+}
+
+// A clear shiny layer (glass, the film over an eye) of linear colour `rgb`
+// and alpha `a`, blended as the game's frame blends it, on display values.
+// The frame here holds linear light, where a faint layer over something
+// dark came out far too bright (a pupil read as pale as the white, #1532).
+// What it adds and what it keeps are set so the blend gives the game's
+// answer over black and over white; between them it is within a few
+// hundredths (a blend can't raise what is behind it to a power).
+fn over_display(rgb: vec3<f32>, a: f32) -> vec4<f32> {
+    let own = pow(max(rgb, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.2)) * a;
+    let black = pow(own, vec3<f32>(2.2));
+    let white = pow(own + 1.0 - a, vec3<f32>(2.2));
+    let hides = clamp(1.0 - dot(white - black, vec3<f32>(0.2126, 0.7152, 0.0722)), 1e-3, 1.0);
+    return vec4<f32>(black / hides, hides);
 }
 
 // An additive surface (a glow) into the glow layer, in display values, as

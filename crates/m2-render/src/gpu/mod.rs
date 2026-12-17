@@ -896,6 +896,9 @@ pub struct WgpuBackend {
     pipeline_layout: wgpu::PipelineLayout,
     frame_buffer: wgpu::Buffer,
     frame_group: wgpu::BindGroup,
+    /// What the frame group binds besides its uniforms, to make it anew
+    /// with another reflection cube.
+    frame_binds: FrameBinds,
     shadow_pipeline_layout: wgpu::PipelineLayout,
     /// Per cascade: its layer of the shadow map, and its frame uniforms
     /// (the cascade's matrix as `view_proj`).
@@ -1181,6 +1184,22 @@ impl WgpuBackend {
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::Cube,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
             ],
         });
         // The shadow passes draw into the map, so their frame group can't
@@ -1414,29 +1433,25 @@ impl WgpuBackend {
             ..Default::default()
         });
         let frame_buffer = frame_uniforms("frame uniforms");
-        let frame_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("frame"),
-            layout: &frame_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: frame_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&shadow_map.create_view(
-                        &wgpu::TextureViewDescriptor {
-                            dimension: Some(wgpu::TextureViewDimension::D2Array),
-                            ..Default::default()
-                        },
-                    )),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&shadow_sampler),
-                },
-            ],
-        });
+        let frame_binds = FrameBinds {
+            layout: frame_layout,
+            shadow_map: shadow_map.create_view(&wgpu::TextureViewDescriptor {
+                dimension: Some(wgpu::TextureViewDimension::D2Array),
+                ..Default::default()
+            }),
+            shadow_sampler,
+            cube_sampler: device.create_sampler(&wgpu::SamplerDescriptor {
+                label: Some("reflection"),
+                mag_filter: wgpu::FilterMode::Linear,
+                min_filter: wgpu::FilterMode::Linear,
+                mipmap_filter: wgpu::MipmapFilterMode::Linear,
+                ..Default::default()
+            }),
+        };
+        // One texel a face: the shader takes a cube with a single mip for
+        // none set.
+        let no_cube = cube_texture(&device, 1, 1);
+        let frame_group = frame_binds.group(&device, &frame_buffer, &no_cube);
         let draw_buffer = Self::draw_uniforms(&device, 1024);
         let palette_buffer = Self::palette(&device, INITIAL_PALETTE);
         let slot_buffer = Self::slots(&device, 1024);
@@ -1558,6 +1573,7 @@ impl WgpuBackend {
             pipeline_layout,
             frame_buffer,
             frame_group,
+            frame_binds,
             shadow_pipeline_layout,
             shadow_layers,
             draw_buffer,
@@ -3269,7 +3285,124 @@ async fn open(
     Ok((adapter, device, queue))
 }
 
+/// What the frame's bind group binds besides its uniforms and the
+/// reflection cube.
+#[derive(Debug)]
+struct FrameBinds {
+    layout: wgpu::BindGroupLayout,
+    shadow_map: wgpu::TextureView,
+    shadow_sampler: wgpu::Sampler,
+    cube_sampler: wgpu::Sampler,
+}
+
+impl FrameBinds {
+    /// The frame group over `uniforms`, shiny surfaces mirroring `cube`.
+    fn group(
+        &self,
+        device: &wgpu::Device,
+        uniforms: &wgpu::Buffer,
+        cube: &wgpu::Texture,
+    ) -> wgpu::BindGroup {
+        let cube = cube.create_view(&wgpu::TextureViewDescriptor {
+            dimension: Some(wgpu::TextureViewDimension::Cube),
+            ..Default::default()
+        });
+        let entries = [
+            uniforms.as_entire_binding(),
+            wgpu::BindingResource::TextureView(&self.shadow_map),
+            wgpu::BindingResource::Sampler(&self.shadow_sampler),
+            wgpu::BindingResource::TextureView(&cube),
+            wgpu::BindingResource::Sampler(&self.cube_sampler),
+        ];
+        let entries: Vec<_> = (0..)
+            .zip(entries)
+            .map(|(binding, resource)| wgpu::BindGroupEntry { binding, resource })
+            .collect();
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("frame"),
+            layout: &self.layout,
+            entries: &entries,
+        })
+    }
+}
+
+/// An empty cube `size` texels wide with `mips` mips, its texels display
+/// values (sampled as stored).
+fn cube_texture(device: &wgpu::Device, size: u32, mips: u32) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("reflection cube"),
+        size: wgpu::Extent3d {
+            width: size,
+            height: size,
+            depth_or_array_layers: 6,
+        },
+        mip_level_count: mips,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    })
+}
+
 impl RenderBackend for WgpuBackend {
+    fn set_reflection_map(
+        &mut self,
+        size: u32,
+        faces: &[Vec<Vec<u8>>; 6],
+    ) -> Result<(), BackendError> {
+        let desc = TextureDesc {
+            width: size,
+            height: size,
+            format: TextureFormat::Rgba8Unorm,
+        };
+        let mips = faces[0].len();
+        for face in faces {
+            let chain: Vec<&[u8]> = face.iter().map(Vec::as_slice).collect();
+            desc.validate(&chain)?;
+            if face.len() != mips || mips < 2 {
+                return Err(BackendError::Texture(format!(
+                    "a reflection cube's faces need one count of mips, two or more: {} and {mips}",
+                    face.len()
+                )));
+            }
+        }
+        let cube = cube_texture(&self.device, size, mips as u32);
+        for (layer, face) in (0..).zip(faces) {
+            for (level, data) in (0..).zip(face) {
+                let (w, h) = desc.mip_size(level);
+                // Straight to the queue: set as the world opens, once.
+                self.queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &cube,
+                        mip_level: level,
+                        origin: wgpu::Origin3d {
+                            x: 0,
+                            y: 0,
+                            z: layer,
+                        },
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    data,
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(w * 4),
+                        rows_per_image: Some(h),
+                    },
+                    wgpu::Extent3d {
+                        width: w,
+                        height: h,
+                        depth_or_array_layers: 1,
+                    },
+                );
+            }
+        }
+        self.frame_group = self
+            .frame_binds
+            .group(&self.device, &self.frame_buffer, &cube);
+        Ok(())
+    }
+
     fn prepare_pipeline(&mut self, spec: &crate::PipelineSpec) -> Result<bool, BackendError> {
         let before = self.pipelines.len() + self.shadow_pipelines.len();
         match spec {
