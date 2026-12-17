@@ -306,6 +306,7 @@ mod tests {
             alarm: false,
             association: None,
             skirmish: None,
+            localized: None,
         };
         let snap = |n: &str| m2_assets::name_hash(n);
         let mut data = GameData::default();

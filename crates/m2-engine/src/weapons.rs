@@ -130,6 +130,9 @@ pub struct Feel {
     /// Its muzzle flash's template (`MuzzleFlashTemplate`:
     /// `global_particle_muzzleflash_blue` for the carbine).
     pub flash: Option<u32>,
+    /// The model node the flash is spawned at, place and turn
+    /// (`MuzzleFlashHardpoint`, a name hash).
+    pub flash_hardpoint: Option<u32>,
     /// That template's own `Explosive`, if it has one: the 360 spawns the
     /// flash as an object at the muzzle (Gun_ShotLoop 0x82283A10, flag
     /// 0x40, through 0x82409B38), so it goes off as a blast, in its `Arc`
@@ -1810,6 +1813,12 @@ pub fn read(db: &Layer<'_>) -> Arms {
                             .filter(|&s| s != 0),
                         flash: Parts::first(&effects, id, name_hash("MuzzleFlashTemplate"))
                             .filter(|&f| f != 0),
+                        flash_hardpoint: Parts::first(
+                            &effects,
+                            id,
+                            name_hash("MuzzleFlashHardpoint"),
+                        )
+                        .filter(|&h| h != 0),
                         flash_blast: Parts::first(&effects, id, name_hash("MuzzleFlashTemplate"))
                             .filter(|&f| f != 0)
                             .and_then(|f| parts.own_blast(f)),

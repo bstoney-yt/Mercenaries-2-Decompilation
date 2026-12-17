@@ -344,13 +344,40 @@ const CRASH_TAKES: u32 = 0x6b54_d7a7;
 /// (`PhysicsPropertyCrashable`, on 366 templates and 39,327 placed
 /// objects; shacks and other buildings have none and come down only to
 /// damage).
+///
+/// From the 360 code: the record (`CrashResistivity`, `Name`,
+/// `MinMassForCrashing`, schema 0x823EA438) puts two numbers on the body it
+/// names (0x82183CC0), and a contact breaks the body by them (0x821622E0,
+/// [`Crash::gives_to`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Crash {
+    /// Its `CrashResistivity`.
     pub how: CrashHow,
-    /// What it takes: read as the vehicle's mass (kg), as the values line
-    /// up with the vehicles' (a jeep's 1,000 and a Humvee's 3,400 pass a
-    /// fence's 950; only a tank's 32,000 passes 29,900). Inferred.
+    /// `MinMassForCrashing`: no vehicle of this mass (kg) or less breaks
+    /// it, however fast (a jeep's 1,000 and a Humvee's 3,400 pass a
+    /// fence's 950; only a tank's 32,000 passes 29,900).
     pub takes: f32,
+}
+
+impl Crash {
+    /// The energy, joules, a hit takes to break it: its resistivity's
+    /// (0x82183CC0: 1 is 30,000 at 0x820F9620, 2 is 1,000 at 0x82DE8C2C,
+    /// any other 20,000 at 0x820BB63C).
+    pub fn energy(&self) -> f32 {
+        match self.how {
+            CrashHow::Breaks => 20_000.0,
+            CrashHow::KnockedOver => 30_000.0,
+            CrashHow::Flattened => 1_000.0,
+        }
+    }
+
+    /// Whether a vehicle of `mass` kg closing on it at `closing` m/s along
+    /// the contact breaks it (0x821622E0): heavier than it takes, and half
+    /// its mass times that speed squared no less than [what
+    /// it takes](Self::energy).
+    pub fn gives_to(&self, mass: f32, closing: f32) -> bool {
+        closing > 0.0 && mass > self.takes && 0.5 * mass * closing * closing >= self.energy()
+    }
 }
 
 /// How [`Crash`] breaks it.

@@ -90,6 +90,7 @@ mod tests {
             alarm: false,
             association: None,
             skirmish: None,
+            localized: None,
         }
     }
 

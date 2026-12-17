@@ -117,7 +117,7 @@ By category. Traced:
 - **`sound`**: plays the event's name from the target's own sound set.
 - **`sound_surface`**: the target's sound set, and the material under
   it (from its body, or a ground probe 0x8235E600 when the body has
-  none); a value from the material's record (+0x50) goes with it.
+  none); how much of the person is under water goes with it.
   Footsteps, landings, scuffs and slides use this.
 - **`sound_weapon`**: the target's set and its primary weapon's set
   (reloads, stowing, exertions).
@@ -128,7 +128,12 @@ start) naming the target, its sound set (its `SoundEffect`, the
 wildcard for none), the event's name as the event handle, and a
 parameter: the wildcard for `sound`, the ground's material for
 `sound_surface`, the primary weapon's set for `sound_weapon`; the
-material's value (+0x50) goes with a surface one. The drain looks the
+a value goes with a surface one, under the name 0x4DFAB0F8 (the others
+send 0). It is read at +0x50 of the first body of the person's physics
+actor, where the water action (0x821A7608) keeps the share of the body
+under water: 0 on dry ground. The footstep cues' volume curves read it
+(41 mixed cues of bank b796ae64: dry tracks that fade out with the
+water and wet ones, silent at 0, that fade in). The drain looks the
 cue up in the `Sounds` table by those three keys (`SoundTable_FindCue`,
 [audio.md](audio.md)) and the cue's own record gives its level and
 reach. Traced.
@@ -141,7 +146,7 @@ footsteps. The rest have no row (a bare `sound` category on footsteps
 asks with no ground, `fol_handCLap`, `surface`,
 `wpn_covertpistol_fire_npc`) and are silent, as on the 360. Inferred:
 the triangle's surface word stands for the material (the footstep rows'
-parameters hash as those words); the material's value is not sent. A
+parameters hash as those words); that a person's box runs from the feet to their full height. A
 soldier's `sound_weapon` events ask with his gun template's set (a
 soldier handed no gun, whose stand-in rifle has no template here, asks
 with the wildcard).
