@@ -295,6 +295,15 @@ const LAND_WAIT: u16 = 600;
 const LAND_ABOVE: f32 = 2.0;
 const LAND_REACH: f32 = 60.0;
 
+/// The height of what she would stand on put down at `at`: a boat's deck,
+/// not its outer hull over it ([`Physics::cast_ray_footing`]).
+fn footing(physics: &Physics, at: Vec3) -> Option<f32> {
+    let from = at + Vec3::Y * LAND_ABOVE;
+    physics
+        .cast_ray_footing(from, -Vec3::Y, LAND_REACH)
+        .map(|d| from.y - d)
+}
+
 /// How a climb holds her on a ladder this tick ([`crate::ladders`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LadderPose {
@@ -1575,9 +1584,30 @@ impl Player {
     /// was riding over is in; waiting on streaming anywhere (`pending`
     /// counts the whole world's) left her hanging where she got out for
     /// as long as anything streamed (q728d, q673j: 6 s and more).
-    pub fn step_out_at(&mut self, at: Vec3) {
+    ///
+    /// From the 360 code: she is put on the ground within the exit's own
+    /// call (`Rider_SnapToGroundOrFall` 0x822A23F8 finds it and places her,
+    /// 0x823F8178), so no frame goes by without her. Not landed she is not
+    /// drawn ([`Player::landed`]), so landing some ticks later hid her for
+    /// 3 frames. With nothing under her yet she still waits for it.
+    pub fn step_out_at(&mut self, physics: &Physics, at: Vec3) {
         self.drop_at(at);
-        self.ground_known = true;
+        if let Some(y) = footing(physics, at) {
+            self.stand_on(y);
+        } else {
+            self.ground_known = true;
+        }
+    }
+
+    /// Put down on what is at height `y` under her: landed.
+    fn stand_on(&mut self, y: f32) {
+        self.character.position.y = y + 0.05;
+        self.landed = true;
+        self.land_from = None;
+        self.ground_known = false;
+        self.settled = 0;
+        self.waited = 0;
+        self.floor_gone = false;
     }
 
     /// Out of a vehicle she rode: whatever she was doing on foot before
@@ -1597,9 +1627,9 @@ impl Player {
     /// space), facing `facing`, as the 360 does once a boarding entrance
     /// has seated her (0x822A0C30 -> 0x822A1280 with its second argument
     /// 0: not put at the seat's exit entrance, 0x823F8370 -> 0x823F8178).
-    pub fn stand_up_aboard(&mut self, at: Vec3, facing: f32) {
+    pub fn stand_up_aboard(&mut self, physics: &Physics, at: Vec3, facing: f32) {
         self.out_of_the_vehicle();
-        self.step_out_at(at);
+        self.step_out_at(physics, at);
         self.facing = facing;
         self.tossed = false;
         self.driving = None;
@@ -1901,14 +1931,7 @@ impl Player {
             // what is under the spot she was put at, else on the top of
             // whatever is there.
             let p = self.character.position;
-            // What she stands on: a boat's deck, not its outer hull over
-            // it ([`Physics::cast_ray_footing`]).
-            let near = |at: Vec3| {
-                let from = at + Vec3::Y * LAND_ABOVE;
-                physics
-                    .cast_ray_footing(from, -Vec3::Y, LAND_REACH)
-                    .map(|d| from.y - d)
-            };
+            let near = |at: Vec3| footing(physics, at);
             // Nothing under the spot yet while the layers' models still
             // come: wait for them, a while (the PMC's interior, its floor
             // 100 m over the mountain).
@@ -1943,13 +1966,7 @@ impl Player {
                         top()
                     );
                 }
-                self.character.position.y = y + 0.05;
-                self.landed = true;
-                self.land_from = None;
-                self.ground_known = false;
-                self.settled = 0;
-                self.waited = 0;
-                self.floor_gone = false;
+                self.stand_on(y);
             }
             self.camera(physics, dt);
             return;
@@ -3935,9 +3952,11 @@ mod tests {
             let mut p = Player::new(0.0, 0.0, 0.0, None);
             p.streaming = true;
             p.models_coming = true;
-            let at = Vec3::new(2.0, 1.0, 3.0);
+            let at = Vec3::new(2.0, 11.0, 3.0);
             if out {
-                p.step_out_at(at);
+                p.step_out_at(&physics, at);
+                assert!(p.landed, "drawn from the first frame out");
+                assert!((p.character.position.y - 10.05).abs() < 1e-3);
             } else {
                 p.drop_at(at);
             }
@@ -4265,7 +4284,7 @@ mod tests {
         // seat, 0.65 m down in the hull (the Piranha's hardpoint is at
         // 0.90, its hull top over it at 1.55).
         p.driving = Some(0);
-        p.stand_up_aboard(Vec3::new(0.0, 12.75, 6.0), 0.0);
+        p.stand_up_aboard(&physics, Vec3::new(0.0, 12.75, 6.0), 0.0);
         for k in 0..300 {
             p.update(&physics, Intent::default(), dt);
             assert!(!p.swimming(), "swims {k} steps after standing up");

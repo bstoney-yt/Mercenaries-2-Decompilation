@@ -1584,7 +1584,7 @@ impl Game {
                         );
                         match place {
                             Some((at, facing)) => {
-                                player.stand_up_aboard(at, facing);
+                                player.stand_up_aboard(physics, at, facing);
                                 self.deck_watch = Some((i, 0.0));
                             }
                             None => get_out(physics, v, seat, player),
@@ -8983,7 +8983,7 @@ pub(crate) fn death_exit(
     } else {
         at.transform_point3(v.spec.seat.unwrap_or(Vec3::ZERO))
     };
-    player.step_out_at(place);
+    player.step_out_at(physics, place);
     player.character.velocity = Vec3::ZERO;
     player.driving = None;
     player.chase_target = None;
@@ -9181,7 +9181,7 @@ pub(crate) fn get_out_at(
     facing: f32,
 ) {
     get_out(physics, v, seat, player);
-    player.step_out_at(place);
+    player.step_out_at(physics, place);
     player.facing = facing;
     eprintln!(
         "boarding: out of the {} where her clip ends, at {:.2?}",
@@ -9246,7 +9246,7 @@ pub(crate) fn get_out(
                 player.launch(place, Vec3::ZERO);
                 eprintln!("exit: {:.1} m up, she falls", over.unwrap_or(f32::INFINITY));
             } else {
-                player.step_out_at(place);
+                player.step_out_at(physics, place);
             }
         }
         let f = at.transform_vector3(Vec3::Z);
