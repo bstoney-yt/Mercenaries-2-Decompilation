@@ -6216,14 +6216,23 @@ impl Game {
         let Some(world) = &mut scene.world else {
             return;
         };
-        let keys = world.physics.statics_in_box(crasher.place, crasher.bounds);
+        let touched = world
+            .physics
+            .statics_in_box(crasher.place, crasher.bounds)
+            .into_iter()
+            .map(|key| crate::destruct::Touch {
+                key,
+                at: None,
+                closing: crasher.velocity.length(),
+            })
+            .collect();
         run_into(
             world,
             &mut scene.props,
             &mut self.destruction,
             scene.install.as_ref(),
             crasher,
-            keys,
+            touched,
             (crasher.velocity.length(), "props check's vehicle", None),
         );
     }
@@ -6973,14 +6982,23 @@ fn knock_loose(
             mass,
             sound,
         };
-        let keys = world.physics.vehicle_statics(id);
+        let touched = world
+            .physics
+            .vehicle_static_touches(id)
+            .into_iter()
+            .map(|(key, at, closing)| crate::destruct::Touch {
+                key,
+                at: Some(at),
+                closing,
+            })
+            .collect();
         let (shifted, ploughed) = run_into(
             world,
             props,
             destruction,
             install,
             &crasher,
-            keys,
+            touched,
             (speed, &v.spec.label, bed.map(|b| ((index, id), b))),
         );
         if shifted > 0.0 || ploughed {
@@ -7013,7 +7031,7 @@ fn knock_loose(
 }
 
 /// What `vehicle` does to what it runs into: what its body touched in
-/// the step (`keys`) and what its box meets ([`Destruction::crash`]):
+/// the step (`touched`) and what its box meets ([`Destruction::crash`]):
 /// what its weight breaks comes down, and what comes loose it knocks
 /// loose with the weight and `speed` for it ([`KNOCK_RATIO`]: as fast as
 /// it pushes, pulling against what holds it). Returns the mass it
@@ -7026,16 +7044,20 @@ fn run_into(
     destruction: &mut Destruction,
     install: Option<&Install>,
     vehicle: &Crasher,
-    mut keys: Vec<StaticKey>,
+    mut touched: Vec<crate::destruct::Touch>,
     (speed, label, carrier): (f32, &str, Option<Carrier>),
 ) -> (f32, bool) {
     // A building of a merged batch touched is its own placed object (a
     // shanty town's shack), where it is placed by its own model too.
-    for k in &mut keys {
-        *k = world.as_object(*k);
+    for t in &mut touched {
+        t.key = world.as_object(t.key);
     }
     let mut seen = std::collections::HashSet::new();
-    keys.retain(|k| seen.insert(*k));
+    let mut keys: Vec<StaticKey> = touched
+        .iter()
+        .map(|t| t.key)
+        .filter(|k| seen.insert(*k))
+        .collect();
     let mass = vehicle.mass;
     let mut shifted = 0.0;
     let mut ploughed = false;
@@ -7043,7 +7065,7 @@ fn run_into(
     if let Some(install) = install {
         // What its body touched in the step counts as run into, as
         // what its box meets does.
-        for c in destruction.crash(world, props, install, vehicle, &keys) {
+        for c in destruction.crash(world, props, install, vehicle, &touched) {
             match c {
                 Crashed::Down(key) => {
                     ploughed |= keys.contains(&key);

@@ -1567,9 +1567,20 @@ The death exit's test at the seat now asks the vehicle's own collision
 shapes, not its hull box (#673).
 
 **Found replaced on 2026-12-14** (removed from this list): the mine
-crash gate. 0x821858C0 posts the crash (0x2003) on any contact with a
-body that takes it, at any speed. A `Flattened` mine goes down under any
-vehicle that meets it, which the port already does.
+crash gate. A `Flattened` mine goes down under any vehicle heavy or fast
+enough for 1,000 J (below).
+
+**Replaced on 2026-12-17 (what a vehicle breaks, #1542)**: any touch broke
+whatever the vehicle was heavy enough for, at any speed, and touching a
+prop in parts where no part was met broke its nearest one, each step,
+until none stood. On the 360 a contact breaks the body it is with, and
+only if half the vehicle's mass times its closing speed squared reaches
+the body's resistivity (0x821622E0: 20,000 J for a fence or gate, 30,000
+for a lamppost, 1,000 for a plant, set by 0x82183CC0) and it is heavier
+than `MinMassForCrashing`. Still inferred: the closing speed at what only
+the vehicle's box meets is its whole speed. A gate's leaf now takes its
+own collision with it as it breaks (its shapes were counted as the whole
+gate's).
 
 **Replaced on 2026-12-14 (camera, round 3)**: the turret camera's limits
 are held about the turret node's rest pose, now from the code (the node

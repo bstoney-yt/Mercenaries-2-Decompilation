@@ -112,6 +112,22 @@ pub struct Crasher {
     pub sound: u32,
 }
 
+/// One place a vehicle's body touched something in the step just taken.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Touch {
+    pub key: StaticKey,
+    /// Where, world space; `None` if only that it did is known.
+    pub at: Option<Vec3>,
+    /// How fast the vehicle was closing on it there, along the contact
+    /// (m/s).
+    pub closing: f32,
+}
+
+/// Whether the vehicle touched what is under `key`.
+fn touches(touched: &[Touch], key: StaticKey) -> bool {
+    touched.iter().any(|t| t.key == key)
+}
+
 /// The `ParticleKey` every vehicle's template names (`Vehicle`): the
 /// particle table's column for what a vehicle runs into. From samples
 /// (the M151, the AMX30 and the rest checked name it).
@@ -123,12 +139,12 @@ const VEHICLE_PARTICLES: &str = "Vehicle";
 fn runs_into(
     world: &World,
     boxed: &[StaticKey],
-    touched: &[StaticKey],
+    touched: &[Touch],
     key: StaticKey,
     drawn_meets: impl FnOnce() -> bool,
 ) -> bool {
     met(
-        touched.contains(&key),
+        touches(touched, key),
         world.physics.has_static(key).then(|| boxed.contains(&key)),
         drawn_meets,
     )
@@ -159,18 +175,35 @@ impl Crasher {
             && boxes_meet((self.place, self.bounds), (at, (olo, ohi)))
     }
 
+    /// How fast it closes on what is under `key`, m/s: the hardest of the
+    /// places it `touched` it; its whole speed at what only its box meets
+    /// (inferred: a bush with no collision has no contact).
+    fn closing(&self, touched: &[Touch], key: StaticKey) -> f32 {
+        touched
+            .iter()
+            .filter(|t| t.key == key)
+            .map(|t| t.closing)
+            .max_by(f32::total_cmp)
+            .unwrap_or(self.velocity.length())
+    }
+
     /// What it does to what it runs into (under `key`), whose template
     /// has `crash` (if any), that comes `loose` or not: plants and bushes
-    /// flatten under any vehicle, lampposts go over (knocked loose if they
-    /// come loose), fences and the like break apart under one as heavy as
-    /// they take, loose or not (round D10's tank shoved a whole fence
-    /// section aside instead); a loose one with no such property (a
-    /// crate) is shoved.
-    fn does(&self, key: StaticKey, crash: Option<Crash>, loose: bool) -> Option<Crashed> {
-        let down = crash.is_some_and(|c| match c.how {
-            CrashHow::Flattened => true,
-            CrashHow::KnockedOver => !loose,
-            CrashHow::Breaks => self.mass >= c.takes,
+    /// flatten, lampposts go over (knocked loose if they come loose),
+    /// fences and the like break apart, loose or not (round D10's tank
+    /// shoved a whole fence section aside instead), each under a hit hard
+    /// enough for it ([`Crash::gives_to`], the vehicle `closing` at that
+    /// many m/s); a loose one with no such property (a crate), or hit too
+    /// gently, is shoved.
+    fn does(
+        &self,
+        key: StaticKey,
+        crash: Option<Crash>,
+        loose: bool,
+        closing: f32,
+    ) -> Option<Crashed> {
+        let down = crash.is_some_and(|c| {
+            c.gives_to(self.mass, closing) && !(c.how == CrashHow::KnockedOver && loose)
         });
         if down {
             Some(Crashed::Down(key))
@@ -186,19 +219,25 @@ impl Crasher {
 /// `vehicle` breaks running into it, for a template whose
 /// `PhysicsPropertyCrashable` records name nodes (`named`,
 /// [`m2_engine::Templates::crash_parts`]): each standing part (not
-/// `down`) whose intact box the vehicle's box meets, if its record says
-/// the vehicle breaks it (a jeep flattens a hedge's section, breaks a
-/// gate's leaf); one its body `touched` but whose parts' boxes it meets
-/// none of, its nearest part (invented: the footage shows the parts hit
-/// broken, not how the game picks them). `None` if no record names one of
-/// the model's parts.
+/// `down`) it ran into, if the hit is hard enough for its record
+/// ([`Crash::gives_to`]). `None` if no record names one of the model's
+/// parts.
+///
+/// From the 360 code: each part is a body of its own with its own
+/// record's numbers (0x82183CC0), and a contact breaks the body it is with
+/// (0x821622E0). So the places the vehicle touched it (`touched`) each
+/// tell a part ([`m2_engine::ModelParts::part_at`]); one on a shape with
+/// no record (a terrace's ground, its planters and rails on it) breaks
+/// nothing. A part with no shapes of its own, or any part where only that
+/// the vehicle touched it is known (the props check's), goes by its box
+/// meeting the vehicle's, at the vehicle's whole speed (inferred).
 fn parts_hit(
     vehicle: &Crasher,
     at: Mat4,
     parts: &m2_engine::ModelParts,
     named: &[(u32, Crash)],
     down: impl Fn(usize) -> bool,
-    touched: bool,
+    touched: &[Touch],
 ) -> Option<Vec<usize>> {
     let mine: Vec<(usize, Crash)> = named
         .iter()
@@ -207,31 +246,34 @@ fn parts_hit(
     if mine.is_empty() {
         return None;
     }
-    let standing: Vec<(usize, Crash, (Vec3, Vec3))> = mine
+    let speed = vehicle.velocity.length();
+    let back = at.inverse();
+    // Each part met, and how fast.
+    let mut met: Vec<(usize, f32)> = touched
         .iter()
-        .filter(|(k, _)| !down(*k))
-        .filter_map(|&(k, c)| Some((k, c, parts.part_box(k)?)))
+        .filter_map(|t| {
+            let part = parts.part_at(back.transform_point3(t.at?), &down)??;
+            Some((part, t.closing))
+        })
         .collect();
-    let mut met: Vec<(usize, Crash)> = standing
+    let placeless = touched.iter().any(|t| t.at.is_none());
+    let by_box: Vec<(usize, f32)> = mine
         .iter()
-        .filter(|(_, _, b)| vehicle.meets(at, *b))
-        .map(|&(k, c, _)| (k, c))
+        .filter(|(k, _)| !down(*k) && !met.iter().any(|m| m.0 == *k))
+        .filter_map(|&(k, _)| match parts.shape_box(k) {
+            Some(b) => placeless.then_some((k, b)),
+            None => Some((k, parts.part_box(k)?)),
+        })
+        .filter(|(_, b)| vehicle.meets(at, *b))
+        .map(|(k, _)| (k, speed))
         .collect();
-    if met.is_empty() && touched {
-        let (lo, hi) = vehicle.bounds;
-        let middle = vehicle.place.transform_point3((lo + hi) * 0.5);
-        let gap = |(lo, hi): (Vec3, Vec3)| at.transform_point3((lo + hi) * 0.5).distance(middle);
-        met.extend(
-            standing
-                .iter()
-                .min_by(|a, b| gap(a.2).total_cmp(&gap(b.2)))
-                .map(|&(k, c, _)| (k, c)),
-        );
-    }
-    let key = StaticKey::Entity(0);
+    met.extend(by_box);
     let mut out: Vec<usize> = met
         .into_iter()
-        .filter(|&(_, c)| vehicle.does(key, Some(c), false) == Some(Crashed::Down(key)))
+        .filter(|&(k, closing)| {
+            mine.iter()
+                .any(|(j, c)| *j == k && c.gives_to(vehicle.mass, closing))
+        })
         .map(|(k, _)| k)
         .collect();
     out.sort_unstable();
@@ -961,7 +1003,7 @@ impl Destruction {
         props: &mut Props,
         install: &Install,
         vehicle: &Crasher,
-        touched: &[StaticKey],
+        touched: &[Touch],
     ) -> Vec<Crashed> {
         self.in_crash = true;
         self.crashing = vehicle.sound;
@@ -977,7 +1019,7 @@ impl Destruction {
         props: &mut Props,
         install: &Install,
         vehicle: &Crasher,
-        touched: &[StaticKey],
+        touched: &[Touch],
     ) -> Vec<Crashed> {
         let (lo, hi) = vehicle.bounds;
         let middle = vehicle.place.transform_point3((lo + hi) * 0.5);
@@ -1011,7 +1053,7 @@ impl Destruction {
             }
             let crash = world.index.template_db.crashable.get(&o.template).copied();
             let loose = world.loose_mass(i).is_some();
-            match vehicle.does(key, crash, loose) {
+            match vehicle.does(key, crash, loose, vehicle.closing(touched, key)) {
                 Some(Crashed::Down(_)) => {
                     eprintln!(
                         "destruct: object {i} ({:08x}) at {:.1} run into ({:?}) by a {:.0} kg \
@@ -1032,12 +1074,12 @@ impl Destruction {
                     out.push(Crashed::Down(key));
                 }
                 Some(c) => out.push(c),
-                None if touched.contains(&key)
+                None if touches(touched, key)
                     && self.rammed(world, props, install, key, vehicle) =>
                 {
                     out.push(Crashed::Down(key));
                 }
-                None if touched.contains(&key) && self.held.insert(key) => {
+                None if touches(touched, key) && self.held.insert(key) => {
                     eprintln!("{}", held(world, key, o.model, o.template, crash, vehicle));
                 }
                 None => {}
@@ -1066,7 +1108,7 @@ impl Destruction {
             }
             let crash = world.index.template_db.crashable.get(&template).copied();
             let loose = props.loose_mass(&world.physics, e).is_some();
-            match vehicle.does(key, crash, loose) {
+            match vehicle.does(key, crash, loose, vehicle.closing(touched, key)) {
                 Some(Crashed::Down(_)) => {
                     // One the disposer has no place for stays up and holds
                     // the vehicle as a wall does. Told as down, it gave the
@@ -1077,7 +1119,7 @@ impl Destruction {
                     if !props.wreck_crashed(&mut world.physics, e, |shifted| {
                         crate::game::flung(vehicle.velocity, vehicle.mass, shifted)
                     }) {
-                        if touched.contains(&key) && self.held.insert(key) {
+                        if touches(touched, key) && self.held.insert(key) {
                             eprintln!("{}", held(world, key, model, template, crash, vehicle));
                         }
                         continue;
@@ -1099,12 +1141,12 @@ impl Destruction {
                     out.push(Crashed::Down(key));
                 }
                 Some(c) => out.push(c),
-                None if touched.contains(&key)
+                None if touches(touched, key)
                     && self.rammed(world, props, install, key, vehicle) =>
                 {
                     out.push(Crashed::Down(key));
                 }
-                None if touched.contains(&key) && self.held.insert(key) => {
+                None if touches(touched, key) && self.held.insert(key) => {
                     eprintln!("{}", held(world, key, model, template, crash, vehicle));
                 }
                 None => {}
@@ -1125,19 +1167,20 @@ impl Destruction {
         e: u32,
         at: Mat4,
         vehicle: &Crasher,
-        touched: &[StaticKey],
+        touched: &[Touch],
     ) -> Option<Vec<Crashed>> {
         let template = props.get(e)?.0.template;
         let named = world.index.template_db.crash_parts.get(&template)?.clone();
         let parts = props.model_parts(e)?.clone();
         let key = StaticKey::Entity(e);
+        let mine: Vec<Touch> = touched.iter().filter(|t| t.key == key).copied().collect();
         let hit = parts_hit(
             vehicle,
             at,
             &parts,
             &named,
             |k| props.part_down(e, k),
-            touched.contains(&key),
+            &mine,
         )?;
         let mut out = Vec::new();
         for k in hit {
@@ -1174,14 +1217,15 @@ impl Destruction {
         install: &Install,
         i: usize,
         vehicle: &Crasher,
-        touched: &[StaticKey],
+        touched: &[Touch],
     ) -> Option<Vec<Crashed>> {
         let o = world.index.objects[i];
         let at = Mat4::from_rotation_translation(o.rotation, o.position);
         let named = world.index.template_db.crash_parts.get(&o.template)?;
         let parts = world.object_model(i)?.parts.as_ref()?;
         let key = StaticKey::Object(i);
-        let hit = parts_hit(vehicle, at, parts, named, |_| false, touched.contains(&key))?;
+        let mine: Vec<Touch> = touched.iter().filter(|t| t.key == key).copied().collect();
+        let hit = parts_hit(vehicle, at, parts, named, |_| false, &mine)?;
         if hit.is_empty() {
             return Some(Vec::new());
         }
@@ -1702,17 +1746,107 @@ mod tests {
         // A fence breaks under a vehicle as heavy as it takes, loose or
         // not; a lighter one leaves it standing.
         let fence = crash(CrashHow::Breaks, 950.0);
-        assert_eq!(car.does(key, fence, false), Some(Crashed::Down(key)));
-        assert_eq!(car.does(key, fence, true), Some(Crashed::Down(key)));
+        assert_eq!(car.does(key, fence, false, 8.0), Some(Crashed::Down(key)));
+        assert_eq!(car.does(key, fence, true, 8.0), Some(Crashed::Down(key)));
         let light = Crasher { mass: 900.0, ..car };
-        assert_eq!(light.does(key, fence, false), None);
+        assert_eq!(light.does(key, fence, false, 30.0), None);
+        // Nudged, it holds: 20,000 J is 6.3 m/s at a jeep's 1,000 kg,
+        // 1.1 m/s at a tank's 32,000 (0x821622E0).
+        assert_eq!(car.does(key, fence, false, 6.3), None);
+        assert_eq!(car.does(key, fence, false, 6.4), Some(Crashed::Down(key)));
+        let tank = Crasher {
+            mass: 32_000.0,
+            ..car
+        };
+        assert_eq!(tank.does(key, fence, false, 1.1), None);
+        assert_eq!(tank.does(key, fence, false, 1.2), Some(Crashed::Down(key)));
         // A lamppost that comes loose is knocked loose, else it goes over.
         let lamp = crash(CrashHow::KnockedOver, 0.0);
-        assert_eq!(car.does(key, lamp, true), Some(Crashed::Loose(key)));
-        assert_eq!(car.does(key, lamp, false), Some(Crashed::Down(key)));
+        assert_eq!(car.does(key, lamp, true, 8.0), Some(Crashed::Loose(key)));
+        assert_eq!(car.does(key, lamp, false, 8.0), Some(Crashed::Down(key)));
         // A crate (no such property) is shoved; a rock stands.
-        assert_eq!(car.does(key, None, true), Some(Crashed::Loose(key)));
-        assert_eq!(car.does(key, None, false), None);
+        assert_eq!(car.does(key, None, true, 8.0), Some(Crashed::Loose(key)));
+        assert_eq!(car.does(key, None, false, 8.0), None);
+    }
+
+    /// A terrace as `_pmcoutpost_planter01` is built: a base 20 m long and
+    /// 1 m high with no record, and on its front edge three planters, each
+    /// its own part breaking under 950 kg.
+    fn terrace() -> (m2_engine::ModelParts, Vec<(u32, Crash)>) {
+        let slab = |part, lo: Vec3, hi: Vec3| -> m2_engine::model::PartMesh {
+            // Its front face (toward -z).
+            let v = vec![
+                lo,
+                Vec3::new(hi.x, lo.y, lo.z),
+                Vec3::new(hi.x, hi.y, lo.z),
+                Vec3::new(lo.x, hi.y, lo.z),
+            ];
+            (part, v, vec![[0, 1, 2], [0, 2, 3]], true)
+        };
+        let planter = |k: usize| {
+            let x = -8.0 + 8.0 * k as f32;
+            (Vec3::new(x - 1.0, 1.0, 0.0), Vec3::new(x + 1.0, 2.0, 1.0))
+        };
+        let meshes = std::iter::once(slab(
+            None,
+            Vec3::new(-10.0, 0.0, 0.0),
+            Vec3::new(10.0, 1.0, 1.0),
+        ))
+        .chain((0..3).map(|k| slab(Some(k), planter(k).0, planter(k).1)))
+        .collect();
+        let parts = m2_engine::ModelParts::by_hand(
+            &[0x101, 0x102, 0x103],
+            &[planter(0), planter(1), planter(2)],
+            meshes,
+        );
+        let takes = Crash {
+            how: CrashHow::Breaks,
+            takes: 950.0,
+        };
+        (parts, (1..=3).map(|n| (0x100 + n, takes)).collect())
+    }
+
+    // #1542: a car resting against the terrace's base broke the nearest
+    // planter each step until all 18 were gone, up to 20 m off.
+    #[test]
+    fn only_the_part_a_vehicle_runs_into_breaks() {
+        let (parts, named) = terrace();
+        // The terrace 100 m out, turned about: places come in world space.
+        let at = Mat4::from_rotation_translation(
+            Quat::from_rotation_y(1.0),
+            Vec3::new(100.0, 5.0, -40.0),
+        );
+        let car = Crasher {
+            place: at * Mat4::from_translation(Vec3::new(0.0, 0.0, -2.2)),
+            ..jeep(Vec3::ZERO)
+        };
+        let touch = |p: Vec3, closing: f32| Touch {
+            key: StaticKey::Entity(1),
+            at: Some(at.transform_point3(p)),
+            closing,
+        };
+        let hit = |down: &[usize], t: &[Touch]| {
+            parts_hit(&car, at, &parts, &named, |k| down.contains(&k), t)
+        };
+        // Its base, however hard, right under a planter: nothing.
+        assert_eq!(
+            hit(&[], &[touch(Vec3::new(0.0, 0.5, 0.0), 30.0)]),
+            Some(vec![])
+        );
+        // The middle planter: it alone, if hit hard enough.
+        let middle = Vec3::new(0.3, 1.5, 0.0);
+        assert_eq!(hit(&[], &[touch(middle, 8.0)]), Some(vec![1]));
+        assert_eq!(hit(&[], &[touch(middle, 6.0)]), Some(vec![]));
+        // Two at once; one down already isn't hit again.
+        let last = Vec3::new(8.0, 1.5, 0.0);
+        let both = [touch(middle, 8.0), touch(last, 8.0)];
+        assert_eq!(hit(&[], &both), Some(vec![1, 2]));
+        assert_eq!(hit(&[2], &[touch(last, 8.0)]), Some(vec![]));
+        // No record names a part of it: left to the whole-prop rule.
+        assert_eq!(
+            parts_hit(&car, at, &parts, &[(0x999, named[0].1)], |_| false, &both),
+            None
+        );
     }
 
     #[test]
@@ -1727,8 +1861,8 @@ mod tests {
             mass: 150.0,
             ..jeep(Vec3::ZERO)
         };
-        assert_eq!(bike.does(key, mine, true), Some(Crashed::Down(key)));
-        assert_eq!(bike.does(key, mine, false), Some(Crashed::Down(key)));
+        assert_eq!(bike.does(key, mine, true, 8.0), Some(Crashed::Down(key)));
+        assert_eq!(bike.does(key, mine, false, 8.0), Some(Crashed::Down(key)));
         // A 40 cm mine, 10 cm high: under the nose it is met; 1.5 m to
         // the jeep's side, or under a helicopter 10 m up, it is not.
         let disc = (Vec3::new(-0.2, 0.0, -0.2), Vec3::new(0.2, 0.1, 0.2));

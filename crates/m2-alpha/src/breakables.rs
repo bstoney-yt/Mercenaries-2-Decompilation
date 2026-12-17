@@ -174,10 +174,12 @@ pub fn expected(m: &Makeup, hit: HitKind, hits: &Hits<'_>) -> &'static [Reaction
                 HitKind::Tank => hits.tank,
                 _ => hits.vehicle,
             };
-            match m.crash.map(|c| (c.how, c.takes)) {
-                Some((CrashHow::Breaks, takes)) if mass >= takes => &[Break],
-                Some((CrashHow::Breaks, _)) => &[Block],
-                Some((CrashHow::KnockedOver | CrashHow::Flattened, _)) => &[Break, Move],
+            match m.crash.map(|c| (c.how, c.gives_to(mass, speed))) {
+                Some((CrashHow::Breaks, true)) => &[Break],
+                Some((CrashHow::KnockedOver | CrashHow::Flattened, true)) => &[Break, Move],
+                // Not hard enough: it holds, or a loose one is shoved.
+                Some((_, false)) if m.physics.is_some() => &[Block, Move],
+                Some((_, false)) => &[Block],
                 // One the table's `Car` column wears down may break (as
                 // the crash's damage, which the data doesn't give, says).
                 None if heavy(mass) && m.crash_damage > 0.0 && m.health.is_some() => {
