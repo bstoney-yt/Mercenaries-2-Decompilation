@@ -251,6 +251,8 @@ mod tests {
             positional: true,
             exponent: 1.0,
             envelope: None,
+            wait: (0.0, 0.0),
+            loops: false,
             variants,
             variation: m2_assets::voice::Variation::Random,
         }

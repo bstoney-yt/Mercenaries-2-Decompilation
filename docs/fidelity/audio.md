@@ -251,3 +251,25 @@ doubled when a flag is set, held to 0 to 2. Traced.
   the contact loop's events.
 - The extra 0.001 in the start delay.
 - What the second `Sounds` table is, and its kinds 2 and 4.
+
+## Effect sounds: loops, waits and ramps
+
+Traced in the 360 code (2026-12-17):
+
+- An effect is an object. Its `SoundEffect` cue starts as it comes into
+  being (0x82403758), moves with it and is stopped as it goes (0x82403918).
+  An effect with `AutoDelete` goes after `Duration` give or take
+  `DurationVar`; one without stays.
+- A long record's block at 0x2C: its first byte is the wave's repeat count,
+  255 for ever (0x82837D90). Every fire cue loops.
+- Its envelope (flag +3, floats +4 and +8): the level rises in a line over
+  the first as it starts and falls over the second once stopped
+  (0x82838558, 0x828378E8).
+- Its wait (floats +0x10 middle and +0x14 either side, not under 0) is drawn
+  as a sound starts (0x82842ED8); the wave is only let play once that long
+  has passed. The box flame waits 0, the canopy fires 0 to 0.25 s.
+- A tree top's fire templates show nothing themselves: a `GenericLOD`
+  spawns a near (under 50 m) or a far stand-in, each living 7.5 +- 2.5 s.
+  When a stand-in goes on its own its owner is deleted (0x82405538), so the
+  fire and its sound end with it.
+

@@ -410,6 +410,12 @@ pub struct Play {
     pub falloff: Falloff,
     /// Its category, which [`Mixer::fade`] and [`Mixer::pitch`] work on.
     pub category: Category,
+    /// Seconds it waits, silent, before it plays
+    /// ([`m2_assets::voice::Record::wait`]).
+    pub wait: f32,
+    /// Seconds it ramps in over as it starts, and out over once let go
+    /// ([`Mixer::let_go`]; [`m2_assets::voice::Record::envelope`]).
+    pub ramps: (f32, f32),
 }
 
 impl Play {
@@ -422,6 +428,8 @@ impl Play {
             position: None,
             falloff: Falloff::default(),
             category: Category::World,
+            wait: 0.0,
+            ramps: (0.0, 0.0),
         }
     }
 
@@ -445,6 +453,17 @@ impl Play {
 
     pub fn falloff(self, falloff: Falloff) -> Self {
         Self { falloff, ..self }
+    }
+
+    /// Starts it as its cue's `record` has it: after its wait, drawn by
+    /// `draw` (0 to 1), and over its ramp in.
+    pub fn as_recorded(self, record: &m2_assets::voice::Record, draw: f32) -> Self {
+        let (least, most) = record.wait;
+        Self {
+            wait: least + (most - least) * draw.clamp(0.0, 1.0),
+            ramps: record.envelope.unwrap_or_default(),
+            ..self
+        }
     }
 
     /// Marks it an interface sound, which no script fades.
@@ -595,6 +614,22 @@ struct Voice {
     /// A loop without a wave ([`WAVES`]): silent, at its start, until it
     /// gets one.
     waiting: bool,
+    /// Seconds since it was started, its wait included.
+    age: f32,
+    /// Seconds since it was let go ([`Mixer::let_go`]).
+    let_go: Option<f32>,
+}
+
+impl Voice {
+    /// What its ramps leave of its level, 0 to 1. From the 360 code
+    /// (0x82838558): up in a line over the first float of its record's
+    /// envelope, and once stopped down in a line over the second.
+    fn ramp(&self) -> f32 {
+        let (up, down) = self.play.ramps;
+        let part = |t: f32, over: f32| if over > 0.0 { (t / over).min(1.0) } else { 1.0 };
+        let rise = part((self.age - self.play.wait).max(0.0), up);
+        rise * self.let_go.map_or(1.0, |t| 1.0 - part(t, down))
+    }
 }
 
 /// How many waves the 360's sound engine has, and so how many sounds it
@@ -758,6 +793,8 @@ impl Mixer {
             held,
             eased: None,
             waiting,
+            age: 0.0,
+            let_go: None,
         });
         id
     }
@@ -855,6 +892,17 @@ impl Mixer {
 
     pub fn stop(&mut self, id: VoiceId) {
         self.voices.retain(|v| v.id != id);
+    }
+
+    /// Lets voice `id` go: it ramps out as its record says
+    /// ([`Play::ramps`]) and ends; one with no ramp out, or not yet heard,
+    /// ends at once (0x828378E8, the 360's state 3).
+    pub fn let_go(&mut self, id: VoiceId) {
+        self.voices
+            .retain(|v| v.id != id || (v.play.ramps.1 > 0.0 && !v.waiting && v.age >= v.play.wait));
+        if let Some(v) = self.voice_mut(id) {
+            v.let_go.get_or_insert(0.0);
+        }
     }
 
     pub fn is_playing(&self, id: VoiceId) -> bool {
@@ -964,12 +1012,31 @@ impl Mixer {
         self.script_master.step(seconds);
         self.waves();
         let pitches = self.pitches.map(|g| g.now);
-        let gains: Vec<(f32, f32)> = self.voices.iter().map(|v| self.gains(&v.play)).collect();
+        for v in self.voices.iter_mut().filter(|v| !v.held && !v.waiting) {
+            v.age += seconds;
+            if let Some(t) = &mut v.let_go {
+                *t += seconds;
+            }
+        }
+        self.voices
+            .retain(|v| v.let_go.is_none_or(|t| t < v.play.ramps.1));
+        let gains: Vec<(f32, f32)> = self
+            .voices
+            .iter()
+            .map(|v| {
+                let (l, r) = self.gains(&v.play);
+                let ramp = v.ramp();
+                (l * ramp, r * ramp)
+            })
+            .collect();
         let reverb = self.reverb.is_some();
         self.send.clear();
         self.send.resize(if reverb { frames } else { 0 }, 0.0);
         for (v, target) in self.voices.iter_mut().zip(gains) {
             if v.waiting {
+                continue;
+            }
+            if v.age < v.play.wait {
                 continue;
             }
             if v.held {
@@ -1420,6 +1487,16 @@ impl KeySounds {
         let k = ((draw * takes as f32) as usize).min(takes.saturating_sub(1));
         let hash = self.sounds.first()?.0.hash;
         mix_layers(hash, &take_of(tracks, k, water))
+    }
+
+    /// Its cue's record, where it has one.
+    pub fn record(&self) -> Option<&m2_assets::voice::Record> {
+        self.variants.as_ref().map(|v| &v.record)
+    }
+
+    /// Whether it plays until it is stopped, as its record says.
+    pub fn plays_on(&self) -> bool {
+        self.record().is_some_and(|r| r.loops)
     }
 
     /// What a start plays at, for draws of 0 to 1: its gain and its rate.
@@ -2640,6 +2717,8 @@ mod tests {
             variants: vec![(0, 0, 0.2), (0, 1, 0.3), (0, 2, 0.5)],
             variation: Variation::InOrder,
             envelope: None,
+            wait: (0.0, 0.0),
+            loops: false,
         };
         let key = KeySounds {
             sounds: vec![(sound(10), 0.2), (sound(30), 0.5)],
@@ -2997,6 +3076,39 @@ mod tests {
         let louder = m.play(Play::flat(tone(100, 100)).gain(0.6));
         assert!(!m.is_playing(quiet));
         assert!(m.is_playing(loud) && m.is_playing(louder));
+    }
+
+    /// 0x82838558: a start waits its time, ramps in over its record's
+    /// first float and, let go, out over its second.
+    #[test]
+    fn a_fire_waits_ramps_in_and_once_let_go_out() {
+        let mut m = Mixer::new(1000);
+        let fire = Play {
+            wait: 0.2,
+            ramps: (1.0, 2.0),
+            ..Play::flat(tone(1000, 1000)).looped()
+        };
+        let id = m.play(fire.clone());
+        let mut out = vec![0.0; 2 * 100];
+        let mut loudest = |m: &mut Mixer, tenths: usize| {
+            for _ in 0..tenths {
+                m.mix(&mut out);
+            }
+            out.iter().fold(0.0f32, |a, s| a.max(s.abs()))
+        };
+        assert_eq!(loudest(&mut m, 1), 0.0, "waiting");
+        let half = loudest(&mut m, 6);
+        let full = loudest(&mut m, 10);
+        assert!((half / full - 0.5).abs() < 0.11, "{half} of {full}");
+        m.let_go(id);
+        let falling = loudest(&mut m, 10);
+        assert!((falling / full - 0.5).abs() < 0.11, "{falling} of {full}");
+        loudest(&mut m, 11);
+        assert!(!m.is_playing(id));
+        // Let go before it was heard: gone at once.
+        let id = m.play(fire);
+        m.let_go(id);
+        assert!(!m.is_playing(id));
     }
 
     /// A loop that loses its wave waits silent and starts again once one
