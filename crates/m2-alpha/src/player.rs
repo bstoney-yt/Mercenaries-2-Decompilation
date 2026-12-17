@@ -657,7 +657,7 @@ pub struct Player {
     /// Her body's heading left where her aim was when she stopped aiming
     /// standing, which her feet come round to ([`feet_follow`]).
     body: Option<f32>,
-    /// Playing the slide to a stop's clip ([`crate::held::Moves::run_stop`]).
+    /// Playing the slide to a stop's clip ([`crate::held::Held::run_stop`]).
     stopping: Option<usize>,
     /// In a jump, until she has landed.
     leap: Leap,
@@ -792,6 +792,18 @@ pub struct Swim {
     pub since: f32,
     /// Her standing capsule's height, for when she stands again.
     pub stand: f32,
+}
+
+/// The class whose stance and gaits she takes holding `class`. The
+/// launchers keep the rifle's: the weapons' grip and the aim's turn are
+/// worked out on the rifle's aim, and with the rocket class's own (round
+/// 13) the RPG lay across her chest.
+fn posed_class(class: u32) -> u32 {
+    if class == m2_assets::name_hash("rocket") {
+        m2_assets::animation_table::RIFLE
+    } else {
+        class
+    }
 }
 
 /// Whether a jump `t` seconds after its launch has reached the 360's
@@ -1130,17 +1142,13 @@ impl Player {
     fn hold_class(&mut self, held: InHand) {
         self.shown = held;
         if let Some((_, rig)) = &mut self.model {
-            rig.barrel = held.class != m2_assets::name_hash("pistol");
+            rig.barrel = ![
+                m2_assets::name_hash("pistol"),
+                m2_assets::animation_table::UNARMED,
+            ]
+            .contains(&held.class);
         }
-        // The launchers keep the rifle's stance: the weapons' grip and the
-        // aim's turn are worked out on the rifle's aim, and with the
-        // rocket class's own (round 13) the RPG lay across her chest.
-        let class = if held.class == m2_assets::name_hash("rocket") {
-            m2_assets::animation_table::RIFLE
-        } else {
-            held.class
-        };
-        let Some(set) = self.moves.of(class) else {
+        let Some(set) = self.moves.of(posed_class(held.class)) else {
             return;
         };
         self.clips = set.clips;
@@ -2482,9 +2490,16 @@ impl Player {
                 }
             }
             use m2_engine::blend::stance;
+            // The clips over her upper body are set to where they stood
+            // before this step, which the rig's advance then plays: from
+            // their very start, for the events at it (a grab's
+            // `createexplosiveprop`, 0.01 s in, puts the grenade in her
+            // hand).
+            let before = |t: f32| (t - dt).max(0.0);
             let leaping = self.leap != Leap::No;
             // The launcher rides on her shoulder, as when she aims it.
-            let carry = if self.aiming || self.launcher {
+            let launcher = self.launcher && !self.holstered;
+            let carry = if self.aiming || launcher {
                 Carry::Aim
             } else {
                 Carry::Low
@@ -2520,7 +2535,9 @@ impl Player {
                 // go 0.1 s before the jump).
                 StopEvent::Began if self.leap != Leap::No => {}
                 StopEvent::Began => {
-                    if let Some(c) = self.moves.run_stop {
+                    // For what she holds, as her gaits are.
+                    let class = posed_class(self.shown.class);
+                    if let Some(c) = self.moves.of(class).and_then(|h| h.run_stop) {
                         rig.animator.set_upper(None);
                         rig.animator
                             .replay_action(c, m2_engine::blend::action::RUN_STOP);
@@ -2660,6 +2677,24 @@ impl Player {
                 && self.picking.is_none()
                 && self.subduing.is_none()
                 && self.throwing.is_none();
+            // Her weapons put away or given back by the scripts change at
+            // once, with no stow or take-up played: the 360's call
+            // (0x823252E0) runs what the clips' stow and equip events do
+            // (0x8228E250, 0x8228E438) itself. Her stance fades.
+            let bare = crate::held::InHand::NOTHING;
+            if self.in_hand != self.shown && (self.in_hand == bare || self.shown == bare) {
+                eprintln!(
+                    "anim: {}",
+                    if self.in_hand == bare {
+                        "weapons put away, her unarmed moves"
+                    } else {
+                        "weapons given back, her armed moves"
+                    }
+                );
+                switched = true;
+                swap = Some(self.in_hand);
+                self.switching = None;
+            }
             if self.switching.is_none() && self.in_hand != self.shown && free && swap.is_none() {
                 let s = Switch::new(&self.moves, self.shown, self.in_hand, gait != Gait::Idle)
                     .timed(|c| rig.clips[c].info.duration);
@@ -2698,7 +2733,7 @@ impl Player {
                 }
                 match (s.at(s.time), rig.layers.clone()) {
                     (Phase::Stow(c, t) | Phase::Equip(c, t), Some(mask)) => {
-                        rig.animator.upper_at(c, mask, t);
+                        rig.animator.upper_at(c, mask, before(t));
                         rig.two_handed = false;
                     }
                     (Phase::Done, _) | (_, None) => switched = true,
@@ -2709,7 +2744,7 @@ impl Player {
             if let Some(b) = self.bashing.filter(|b| b.layered)
                 && let Some(mask) = self.moves.bash_layers.clone()
             {
-                rig.animator.upper_at(b.clip, mask, b.time);
+                rig.animator.upper_at(b.clip, mask, before(b.time));
                 rig.two_handed = false;
             }
             // A grenade in hand: the grab, then the hold looped.
@@ -2721,9 +2756,10 @@ impl Player {
                         let grab_len = rig.clips[grab].info.duration;
                         let hold_len = rig.clips[hold].info.duration.max(1e-3);
                         if t < grab_len {
-                            rig.animator.upper_at(grab, mask, t);
+                            rig.animator.upper_at(grab, mask, before(t));
                         } else {
-                            rig.animator.upper_at(hold, mask, (t - grab_len) % hold_len);
+                            let at = before(t - grab_len);
+                            rig.animator.upper_at(hold, mask, at % hold_len);
                         }
                         rig.two_handed = false;
                     }
@@ -2735,7 +2771,7 @@ impl Player {
                 *t += dt;
                 match self.moves.detonate_layers.clone() {
                     Some(mask) if *t < rig.clips[*clip].info.duration => {
-                        rig.animator.upper_at(*clip, mask, *t);
+                        rig.animator.upper_at(*clip, mask, before(*t));
                         rig.two_handed = false;
                     }
                     _ => self.detonating = None,
@@ -2744,7 +2780,7 @@ impl Player {
             // A throw plays over the upper body, whatever the legs do.
             match (self.throwing, self.throw_clip, rig.layers.clone()) {
                 (Some(t), Some((clip, _)), Some(mask)) if t < rig.clips[clip].info.duration => {
-                    rig.animator.upper_at(clip, mask, t);
+                    rig.animator.upper_at(clip, mask, before(t));
                     rig.two_handed = false;
                 }
                 (Some(_), ..) => self.throwing = None,
@@ -2758,7 +2794,7 @@ impl Player {
                 let busy = self.switching.is_some() || self.throwing.is_some() || !free;
                 match rig.layers.clone() {
                     Some(mask) if *t < rig.clips[*clip].info.duration && !busy => {
-                        rig.animator.upper_at(*clip, mask, *t);
+                        rig.animator.upper_at(*clip, mask, before(*t));
                         rig.two_handed = false;
                     }
                     _ => self.reloading = None,
@@ -2767,7 +2803,7 @@ impl Player {
             // Aimed, the weapon points where the crosshair does; the
             // launcher at rest points level the way she faces.
             let (sf, cf) = self.facing.sin_cos();
-            let rest = (self.launcher && self.throwing.is_none()).then_some(Vec3::new(sf, 0.0, cf));
+            let rest = (launcher && self.throwing.is_none()).then_some(Vec3::new(sf, 0.0, cf));
             rig.aim_along(self.facing, self.aiming.then_some(look).or(rest));
             // Play the clip at the speed she actually moves, so feet don't
             // slide (within reason: against a wall the legs keep going).
@@ -4915,6 +4951,87 @@ mod tests {
         p.detonating = None;
         p.throwing = Some(0.1);
         assert!(!p.start_detonate());
+    }
+
+    /// A grab's `createexplosiveprop` is 0.01 s in, before the first step
+    /// ends: met on that step, it puts the grenade in her hand.
+    #[test]
+    fn a_grabs_first_event_is_met_on_its_first_step() {
+        use m2_assets::animation::{Clip, Event};
+        let mut rig = crate::npc::tests::rig();
+        let skeleton = m2_engine::Skeleton {
+            name_hashes: vec![10],
+            parents: vec![None],
+            rest: vec![m2_engine::anim::Local {
+                translation: Vec3::ZERO,
+                rotation: Quat::IDENTITY,
+                scale: Vec3::ONE,
+            }],
+            inverse_bind: vec![m2_math::glam::Mat4::IDENTITY],
+        };
+        let clip = |hash, event: &str, time| {
+            let frame = vec![m2_assets::Transform::default()];
+            let mut c = Clip::from_frames(0.5, vec![10], &[frame.clone(), frame]);
+            c.events.push(Event {
+                time,
+                name: event.to_owned(),
+                category: String::new(),
+            });
+            m2_engine::BoundClip::bind(hash, c, &skeleton).expect("binds")
+        };
+        rig.clips = std::sync::Arc::new(vec![
+            clip(1, "idle", 0.4),
+            clip(2, "createexplosiveprop", 0.01),
+            clip(3, "hold", 0.4),
+        ]);
+        rig.skeleton = std::sync::Arc::new(skeleton);
+        let physics = ground();
+        let dt = 1.0 / 60.0;
+        let mut p = Player::new(0.0, 0.0, 0.0, None);
+        p.model = Some((crate::npc::tests::empty_model(), rig));
+        p.moves = crate::held::tests::moves();
+        p.moves.grab_layers = Some(std::sync::Arc::new(
+            m2_engine::partition::Layering::from_mask(&[true]),
+        ));
+        p.moves.held[0].grab = [Some(1), None];
+        p.moves.held[0].hold = [Some(2), None];
+        for _ in 0..usize::from(SETTLED) + 1 {
+            p.update(&physics, Intent::default(), dt);
+        }
+        let heard = |p: &Player| {
+            let (_, rig) = p.model.as_ref().unwrap();
+            rig.posted.iter().any(|e| e == "createexplosiveprop")
+        };
+        assert!(!heard(&p));
+        assert!(p.start_grab());
+        p.update(&physics, Intent::default(), dt);
+        assert!(heard(&p));
+    }
+
+    #[test]
+    fn with_her_weapons_away_she_takes_her_unarmed_moves() {
+        use m2_assets::animation_table::{RIFLE, UNARMED};
+        let mut p = Player::new(0.0, 0.0, 0.0, None);
+        p.model = Some((crate::npc::tests::empty_model(), crate::npc::tests::rig()));
+        p.moves = crate::held::tests::moves();
+        p.moves.held.push(crate::held::Held {
+            class: UNARMED,
+            run_stop: Some(8),
+            ..Default::default()
+        });
+        p.hold_class(InHand::NOTHING);
+        assert_eq!(p.shown.class, UNARMED);
+        // No gun to point, so no grip on a barrel.
+        assert!(!p.model.as_ref().unwrap().1.barrel);
+        let stop = |p: &Player| p.moves.of(posed_class(p.shown.class)).unwrap().run_stop;
+        assert_eq!(stop(&p), Some(8));
+        p.hold_class(InHand::default());
+        assert_eq!(p.shown.class, RIFLE);
+        assert!(p.model.as_ref().unwrap().1.barrel);
+        assert_eq!(stop(&p), None);
+        // A launcher poses as the rifle, nothing as itself.
+        assert_eq!(posed_class(m2_assets::name_hash("rocket")), RIFLE);
+        assert_eq!(posed_class(UNARMED), UNARMED);
     }
 
     #[test]

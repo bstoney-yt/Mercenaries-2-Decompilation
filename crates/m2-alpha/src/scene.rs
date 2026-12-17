@@ -625,7 +625,7 @@ fn hero_moves(
     }
     let h =
         |i: Option<usize>| i.map_or("none".to_owned(), |i| format!("{:08x}", rig.clips[i].hash));
-    for (held, name) in moves.held.iter().zip(held::CLASSES) {
+    for (held, (name, _)) in moves.held.iter().zip(held::classes()) {
         let gaits: Vec<String> = held
             .gaits
             .iter()
@@ -668,7 +668,12 @@ fn hero_moves(
     eprintln!(
         "hero moves: {hero}: pickup {}, run stop {}",
         h(moves.pickup),
-        h(moves.run_stop)
+        moves
+            .held
+            .iter()
+            .map(|m| h(m.run_stop))
+            .collect::<Vec<_>>()
+            .join(" ")
     );
     if let Some(r) = moves.of(table::RIFLE) {
         let crouch: Vec<String> = r
@@ -1155,7 +1160,7 @@ impl Rig {
         self.completed |= self.animator.completes_within(play, &self.clips);
         let met = self.cues.len();
         self.animator
-            .events_ahead(play, &self.clips, &mut self.cues);
+            .events_ahead_at(dt, rate, &self.clips, &mut self.cues);
         for &(c, e) in &self.cues[met..] {
             if self.posted.len() < EVENTS_QUEUED
                 && let Some(ev) = self.clips.get(c).and_then(|c| c.clip.events.get(e))
@@ -1169,8 +1174,8 @@ impl Rig {
         let over = self.cues.len().saturating_sub(CUES_KEPT);
         self.cues.drain(..over);
         self.animator.advance_at(dt, rate);
-        self.kick.step(play);
-        self.aim_clock += play;
+        self.kick.step(dt);
+        self.aim_clock += dt;
     }
 
     /// A shot fired from the gun she holds: the firing sweeps kicked in

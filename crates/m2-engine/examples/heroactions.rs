@@ -21,6 +21,16 @@ use m2_engine::hero_action::{
     CARRY_GAITS, CROUCH_FIDGET, CROUCH_GAITS, SLOT_ACTIONS, SWIM_GAITS, ThrowWay, throw_action,
 };
 
+/// The upright locomotion node's standing clip and gaits, by name.
+const UPRIGHT_GAITS: [&str; 6] = [
+    "Upright_Idle",
+    "Upright_Fidget",
+    "Upright_Walk_Forward",
+    "Upright_Jog_Forward",
+    "Upright_Run_Forward",
+    "Upright_Sprint_Forward",
+];
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let root = std::env::args()
         .nth(1)
@@ -68,9 +78,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let hero = name_hash("Hero");
     println!("who\tclass\tstance\taction\thandle\tclip");
     for who in ["mattias", "Jennifer", "Chris"] {
-        for class in ["rifle", "pistol", "rocket"] {
+        for class in ["rifle", "pistol", "rocket", "unarmed"] {
             let key = (hero, name_hash(who));
-            let class_hash = name_hash(class);
+            let class_hash = match class {
+                "unarmed" => table::UNARMED,
+                _ => name_hash(class),
+            };
             let mut named: Vec<(&str, &str)> =
                 SLOT_ACTIONS.iter().map(|a| (a.stance, a.action)).collect();
             named.extend([
@@ -81,6 +94,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 ("Upright", "Die"),
                 ("Upright", "ReloadIdle"),
                 ("Upright", "ReloadRun"),
+                ("Upright", "RunStop"),
+                ("Upright", "StowRightIdle"),
+                ("Upright", "EquipRightIdle"),
             ]);
             for (stance, action) in named {
                 let h = table::action_handle(&actions, stance, action);
@@ -93,7 +109,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             // The locomotion nodes' gait handles, by stance.
             let crouch = CROUCH_GAITS.map(name_hash);
-            let nodes: [(&str, &[u32]); 4] = [
+            let upright = UPRIGHT_GAITS.map(name_hash);
+            let nodes: [(&str, &[u32]); 5] = [
+                ("Upright", &upright),
                 ("Swim", &SWIM_GAITS),
                 ("Carrying", &CARRY_GAITS),
                 ("Crouched", &crouch),
@@ -103,6 +121,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 for (i, &h) in handles.iter().enumerate() {
                     let p = table::handle_clip(&foot, h, key, class_hash, fits);
                     println!("{who}	{class}	{stance}	gait {i}	{h:08x}	{}", describe(p));
+                }
+            }
+            // Taking a grenade in hand and holding it, with one in use.
+            for (action, hash) in [
+                ("GrabGrenade", table::GRAB_GRENADE),
+                ("HoldGrenade", table::HOLD_GRENADE),
+            ] {
+                for stance in ["Upright", "Crouched"] {
+                    let h = table::action_handle(&actions, stance, action);
+                    let p = h.and_then(|h| {
+                        table::handle_clip_using(&foot, h, key, class_hash, table::GRENADE, fits)
+                    });
+                    println!(
+                        "{who}\t{class}\t{stance}\t{action}\t{}\t{} masks {:08x?}",
+                        h.map_or("none".to_owned(), |h| format!("{h:08x}")),
+                        describe(p),
+                        table::action_masks_of(&actions, name_hash(stance), hash)
+                    );
                 }
             }
             for moving in [false, true] {

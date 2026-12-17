@@ -1256,7 +1256,19 @@ impl Animator {
     /// a clip played once over the upper body (a throw). A clip faded
     /// from is no longer heard.
     pub fn events_ahead(&self, dt: f32, clips: &[BoundClip], out: &mut Vec<(usize, usize)>) {
-        let mut take = |clip: usize, time: f32, looped: bool| {
+        self.events_ahead_at(dt, 1.0, clips, out);
+    }
+
+    /// [`events_ahead`](Self::events_ahead) of an
+    /// [`advance_at`](Self::advance_at) with the same `dt` and `rate`.
+    pub fn events_ahead_at(
+        &self,
+        dt: f32,
+        rate: f32,
+        clips: &[BoundClip],
+        out: &mut Vec<(usize, usize)>,
+    ) {
+        let mut take = |clip: usize, time: f32, dt: f32, looped: bool| {
             let Some(c) = clips.get(clip) else {
                 return;
             };
@@ -1266,10 +1278,10 @@ impl Animator {
             }
         };
         if let Some(c) = self.live.current {
-            take(c.clip, c.time, !c.once);
+            take(c.clip, c.time, dt * rate, !c.once);
         }
         if let Some(u) = self.live.upper.as_ref().filter(|u| u.once) {
-            take(u.clip, u.time, false);
+            take(u.clip, u.time, dt, false);
         }
     }
 
@@ -1291,14 +1303,15 @@ impl Animator {
     }
 
     /// Moves everything on by `dt` seconds, the clips at `rate` times
-    /// their speed: the fades keep to the clock (the 360 scales a gait's
-    /// own step alone, 0x82808468).
+    /// their speed: the fades, and a clip played once over the upper
+    /// body, keep to the clock (the 360 scales a gait's own step alone,
+    /// 0x82808468).
     pub fn advance_at(&mut self, dt: f32, rate: f32) {
         self.settle_upper();
         (self.shown, self.began) = (None, false);
         let (play, live) = (dt * rate, &mut self.live);
         for u in live.upper.iter_mut().chain(&mut live.uppers_leaving) {
-            u.time += play;
+            u.time += if u.once { dt } else { play };
         }
         if let Some(c) = &mut live.current {
             c.time += play;

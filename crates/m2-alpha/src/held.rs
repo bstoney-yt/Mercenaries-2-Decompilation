@@ -44,8 +44,16 @@ use crate::scene::Rig;
 /// The equipment classes a hero's clips are worked out for: what the
 /// heroes' guns' `Equipment` classes hold (the carbine and rifles
 /// `Rifle`, the pistols and machine pistols `Pistol`, the RPG and
-/// grenade launcher `Rocket`).
-pub const CLASSES: [&str; 3] = ["rifle", "pistol", "rocket"];
+/// grenade launcher `Rocket`), and nothing, her weapons put away
+/// ([`table::UNARMED`]). Each its name and its hash.
+pub fn classes() -> [(&'static str, u32); 4] {
+    [
+        ("rifle", table::RIFLE),
+        ("pistol", m2_assets::name_hash("pistol")),
+        ("rocket", m2_assets::name_hash("rocket")),
+        ("unarmed", table::UNARMED),
+    ]
+}
 
 /// Which side of her back a weapon hangs on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -107,6 +115,10 @@ pub struct Held {
     /// entries 12 ([`SETTLED_HANDLE`]) and 13 (`Upright_Fidget`).
     pub settled: Option<usize>,
     pub fidget: Option<usize>,
+    /// `RunStop`: the slide to a stop after a run, the whole body
+    /// ([`m2_engine::on_foot::RunStop`]). Every hero has one of their own
+    /// for each class.
+    pub run_stop: Option<usize>,
     /// The jump's take-off, standing and on the move (`Upright`
     /// `JumpTakeoffStationary` and `JumpTakeoffMoving`): the clip and
     /// when in it its `jump` event launches her
@@ -169,9 +181,6 @@ pub struct Moves {
     pub fall_impacts: [Option<usize>; 2],
     /// `PickupWeapon`: the whole body, once.
     pub pickup: Option<usize>,
-    /// `RunStop`: the slide to a stop after a run, the whole body
-    /// ([`m2_engine::on_foot::RunStop`]).
-    pub run_stop: Option<usize>,
     /// `KnockDown`: the fall into a knockdown, whose end leads to
     /// `KnockedDown` `Idle` ([`crate::combat::KnockedHer::entering`]).
     pub knockdown: Option<usize>,
@@ -229,6 +238,15 @@ impl Moves {
 pub struct InHand {
     pub class: u32,
     pub side: Side,
+}
+
+impl InHand {
+    /// Nothing, her weapons put away (`Human.DisableWeapons`): the class
+    /// the 360's query gives a person holding nothing (0x828011C0).
+    pub const NOTHING: Self = Self {
+        class: table::UNARMED,
+        side: Side::Right,
+    };
 }
 
 impl Default for InHand {
@@ -360,7 +378,7 @@ pub fn throw_clip(
 }
 
 /// Works out [`Moves`] for a hero (`who`: the template's gender and
-/// character name) on `rig`: for each of [`CLASSES`], the fight clips and
+/// character name) on `rig`: for each of [`classes`], the fight clips and
 /// gaits the on-foot table `t` gives the class by `keys` (each slot's or
 /// gait's key clip, [`FightClips::TABLE_KEYS`] and the gait keys), over
 /// `base` (the rifle's as already picked: kept for a slot the table
@@ -406,8 +424,7 @@ pub fn resolve(
     };
     let forward = slot_handles(actions);
     let mut held = Vec::new();
-    for name in CLASSES {
-        let class = m2_assets::name_hash(name);
+    for (_, class) in classes() {
         let (clips, gaits) = if class == table::RIFLE {
             (base, base_gaits.to_vec())
         } else {
@@ -429,6 +446,10 @@ pub fn resolve(
             }
         }
         for side in [Side::Right, Side::Left] {
+            // Nothing in her hands: nothing to put away or take up.
+            if class == table::UNARMED {
+                break;
+            }
             for running in [false, true] {
                 let gait = if running { "Run" } else { "Idle" };
                 let w = side.word();
@@ -551,6 +572,7 @@ pub fn resolve(
             staggers_driven,
             settled: by_handle(SETTLED_HANDLE),
             fidget: by_handle(m2_assets::name_hash(FIDGET_HANDLE)),
+            run_stop: by_action(m2_engine::on_foot::RUN_STOP_ACTION, class),
             sweeps,
             crouch,
             shuffle,
@@ -569,7 +591,6 @@ pub fn resolve(
         fall_impacts: [on_foot::FallImpact::Light, on_foot::FallImpact::Heavy]
             .map(|i| by_action(i.name(), table::RIFLE)),
         pickup: by_action("PickupWeapon", table::RIFLE),
-        run_stop: by_action(m2_engine::on_foot::RUN_STOP_ACTION, table::RIFLE),
         // `KnockDown` has no row of its own: it plays the stand-in
         // (0.3 s), whose end completes it (82801650, 82420A00).
         knockdown: table::action_handle(actions, "Upright", "KnockDown")
@@ -664,7 +685,6 @@ pub(crate) mod tests {
             held: vec![rifle, pistol, rocket],
             fall_impacts: [None, None],
             pickup: Some(9),
-            run_stop: None,
             knockdown: None,
             carrying: [Some(20), Some(21), Some(22)],
             grapple: [None, None],
@@ -691,7 +711,7 @@ pub(crate) mod tests {
 
     #[test]
     fn the_classes_are_the_tables_words() {
-        assert_eq!(m2_assets::name_hash(CLASSES[0]), table::RIFLE);
+        assert_eq!(m2_assets::name_hash(classes()[0].0), table::RIFLE);
         assert_eq!(m2_assets::name_hash("Rifle"), table::RIFLE);
     }
 
@@ -730,6 +750,21 @@ pub(crate) mod tests {
         let none = Switch::new(&m, to_rocket, to_rocket, false);
         assert_eq!(none.at(0.0), Phase::Done);
         assert!(none.swapped());
+    }
+
+    #[test]
+    fn holding_nothing_is_the_unarmed_class_and_its_own_moves() {
+        assert_eq!(InHand::NOTHING.class, table::UNARMED);
+        assert!(classes().iter().any(|c| c.1 == table::UNARMED));
+        let mut m = moves();
+        m.held.push(Held {
+            class: table::UNARMED,
+            ..Held::default()
+        });
+        assert_eq!(
+            m.of(InHand::NOTHING.class).map(|h| h.class),
+            Some(table::UNARMED)
+        );
     }
 
     #[test]

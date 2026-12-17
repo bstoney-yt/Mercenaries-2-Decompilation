@@ -4761,7 +4761,13 @@ impl Combat {
             _ => {}
         }
         f.player.launcher = self.weapon == Weapon::Rpg;
-        f.player.in_hand = self.in_hand();
+        // Her weapons put away she holds nothing: the pose, the gaits and
+        // the jump are the table's unarmed rows for her.
+        f.player.in_hand = if f.player.holstered {
+            crate::held::InHand::NOTHING
+        } else {
+            self.in_hand()
+        };
         // A clip changed starts her reload clip over her upper body, and
         // the rifle's change lasts as long as it (playtest 8: only the
         // reload's sound was heard).
