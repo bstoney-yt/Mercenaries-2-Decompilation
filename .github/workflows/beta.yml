@@ -29,7 +29,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - run: rustup show
-      - run: cargo build --release -p m2-alpha --target i686-pc-windows-msvc
+      - run: cargo build --release -p m2-alpha --target x86_64-pc-windows-msvc
       # The runner's service account may not run PowerShell scripts (its
       # execution policy), so these steps run in cmd. cmd carries on past a
       # failed line, so each one exits on failure. The zip is made by the
@@ -39,7 +39,7 @@ jobs:
         run: |
           if exist target\beta rmdir /s /q target\beta || exit /b 1
           mkdir target\beta || exit /b 1
-          copy /y target\i686-pc-windows-msvc\release\m2-alpha.exe target\beta\m2-beta.exe || exit /b 1
+          copy /y target\x86_64-pc-windows-msvc\release\m2-alpha.exe target\beta\m2-beta.exe || exit /b 1
           > target\beta\README.txt echo Mercenaries 2 beta (%TAG%)|| exit /b 1
           type .github\beta\README.txt >> target\beta\README.txt || exit /b 1
           if exist target\m2-beta-windows.zip del target\m2-beta-windows.zip || exit /b 1

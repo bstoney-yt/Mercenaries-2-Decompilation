@@ -160,6 +160,7 @@ fn write_manifest(rest: &[String]) -> anyhow::Result<()> {
         bail!("--write-manifest <folder> <tag> <commit> <built>");
     };
     let folder = Path::new(folder);
+    update::check_x64(folder).map_err(anyhow::Error::msg)?;
     let m = update::manifest_for(folder, tag, sha, built).map_err(anyhow::Error::msg)?;
     std::fs::write(folder.join(update::MANIFEST), m.to_text())?;
     std::fs::write(folder.join("SHA256SUMS"), update::sums_text(&m))?;

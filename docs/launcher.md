@@ -62,6 +62,11 @@ files from the install, and the workflow refuses an embedded icon or any
 other file. Pre-releases leave the beta's `releases/latest` link alone,
 and old ones stay up.
 
+Both programs are 64-bit (`x86_64-pc-windows-msvc`), and the workflow
+refuses to publish one that is not. Up to build-20261216-3fd136e they were
+32-bit, which can address 4 GB at most, and that build ran out of it on the
+loading screen.
+
 A launcher built by that workflow knows its commit and the repository.
 On open it asks the public GitHub API for the releases (one request, no
 sign-in, a 10 s limit; offline it just says so) and shows **Update

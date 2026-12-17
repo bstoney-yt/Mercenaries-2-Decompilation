@@ -151,6 +151,34 @@ pub fn manifest_for(dir: &Path, tag: &str, sha: &str, built: &str) -> Result<Man
     })
 }
 
+/// Whether `bytes` are a 64-bit (x86-64) Windows program: the PE header's
+/// machine type, `0x8664`.
+fn is_x64(bytes: &[u8]) -> bool {
+    let Some(at) = bytes.get(0x3c..0x40) else {
+        return false;
+    };
+    let at = u32::from_le_bytes([at[0], at[1], at[2], at[3]]) as usize;
+    bytes.starts_with(b"MZ")
+        && at
+            .checked_add(6)
+            .and_then(|end| bytes.get(at..end))
+            .is_some_and(|h| h == b"PE\0\0\x64\x86")
+}
+
+/// Refuses a build to publish that lacks one of [`FILES`] or has one that
+/// is not 64-bit: a 32-bit game can address 4 GB at most, and loading the
+/// game has run out of that (docs/launcher.md, "Updates").
+pub fn check_x64(dir: &Path) -> Result<(), String> {
+    for name in FILES {
+        let path = dir.join(name);
+        let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        if !is_x64(&bytes) {
+            return Err(format!("{name} is not a 64-bit Windows program"));
+        }
+    }
+    Ok(())
+}
+
 /// `SHA256SUMS`: `<hex>  <name>` per file, as `sha256sum` writes it.
 pub fn sums_text(m: &Manifest) -> String {
     m.files
@@ -474,6 +502,37 @@ mod tests {
                 })
                 .collect(),
         }
+    }
+
+    /// The start of a Windows program for `machine`.
+    fn program(machine: u16) -> Vec<u8> {
+        let mut b = vec![0; 0x80];
+        b[..2].copy_from_slice(b"MZ");
+        b[0x3c] = 0x80;
+        b.extend_from_slice(b"PE\0\0");
+        b.extend_from_slice(&machine.to_le_bytes());
+        b
+    }
+
+    /// A 32-bit play build ran out of address space on its loading screen
+    /// (build-20261216-3fd136e): none is published again.
+    #[test]
+    fn a_32_bit_build_is_refused() {
+        let d = dir("x64");
+        assert!(check_x64(&d).is_err(), "no files");
+        for name in FILES {
+            std::fs::write(d.join(name), program(0x8664)).unwrap();
+        }
+        assert_eq!(check_x64(&d), Ok(()));
+        for name in FILES {
+            std::fs::write(d.join(name), program(0x014c)).unwrap();
+            let e = check_x64(&d).unwrap_err();
+            assert!(e.contains(name), "{e}");
+            std::fs::write(d.join(name), program(0x8664)).unwrap();
+        }
+        std::fs::write(d.join(FILES[0]), b"MZ").unwrap();
+        assert!(check_x64(&d).is_err(), "cut short");
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     /// A releases list as the API returns one (only the fields read, and
