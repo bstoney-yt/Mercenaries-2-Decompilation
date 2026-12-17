@@ -276,6 +276,10 @@ m2-alpha [options]
                          rounds on their way, no longer than the rounds' own
                          models (round-check: PASS/FAIL lines and a RESULT
                          line)
+  --spray-check          no world, no picture: four boats on open water, each
+                         showing its template's own spray between its own
+                         speeds and none lying still (spray-check: PASS/FAIL
+                         lines and a RESULT line)
   --soldier-round-check  no window, no world: how fast a soldier's rounds and
                          hers fly from five guns, against their data
                          (soldier-round-check: PASS/FAIL lines and a RESULT

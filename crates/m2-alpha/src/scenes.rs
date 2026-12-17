@@ -133,6 +133,7 @@ fn own_launch(o: &Options) -> Option<&'static str> {
                 || o.knockdown_check
                 || o.beam_check
                 || o.round_check
+                || o.spray_check
                 || o.soldier_round_check
                 || o.vehicle_round_check
                 || o.binocular_check
