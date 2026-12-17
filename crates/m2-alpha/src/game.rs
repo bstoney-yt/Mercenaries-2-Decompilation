@@ -1530,6 +1530,10 @@ impl Game {
         if let Some(world) = &mut scene.world {
             let streaming = world.stats().pending > 0;
             let physics = &mut world.physics;
+            let her = scene.player.as_mut().filter(|_| self.on_foot);
+            scene
+                .people
+                .make_solid(physics, her.and_then(|p| solid_hero(p, &self.boarding)));
             let player = scene.player.as_mut().filter(|_| self.on_foot);
             if let Some(player) = player {
                 player.streaming = streaming;
@@ -3368,6 +3372,11 @@ impl Game {
                     key.and_then(|k| self.destruction.health_of(world, &self.scene.props, k));
                 self.scene.people.owners.insert(owner, health);
             }
+            let her = self.scene.player.as_mut().filter(|_| self.on_foot);
+            self.scene.people.make_solid(
+                &mut world.physics,
+                her.and_then(|p| solid_hero(p, &self.boarding)),
+            );
             self.scene.people.update_with_hints(
                 &mut world.physics,
                 &world.index.spawns,
@@ -11143,6 +11152,23 @@ fn step_fake_wheels(
 /// and hold, even on a hill).
 pub fn driverless_controls() -> VehicleControls {
     VehicleControls::default()
+}
+
+/// Her body, while others can't walk through it
+/// ([`crate::npc::People::make_solid`]): on her feet, riding nothing and
+/// getting into nothing.
+fn solid_hero<'a, B>(
+    player: &'a mut Player,
+    boarding: &Option<B>,
+) -> Option<&'a mut m2_engine::Character> {
+    let free = player.landed
+        && player.driving.is_none()
+        && boarding.is_none()
+        && !player.seated
+        && !player.down
+        && player.ragdoll.is_none();
+    player.character.person = None;
+    free.then_some(&mut player.character)
 }
 
 /// The people in the world's queries this frame: those on foot,

@@ -9797,6 +9797,36 @@ impl People {
         }
     }
 
+    /// Makes the people on foot, and `her` where she is, solid to each
+    /// other's walks as they stand now ([`m2_engine::people_solid`]). Not
+    /// solid, as the 360's: the limp, who have no proxy, and those riding,
+    /// held in a seat or carried (its skip flag, +0x224). Inferred: one
+    /// lying knocked down or subdued by clip alone counts as limp.
+    pub fn make_solid(&mut self, physics: &mut Physics, her: Option<&mut Character>) {
+        use m2_engine::people_solid::SolidPerson;
+        let solid = |c: &mut Character, id: u32| {
+            c.person = Some(id);
+            SolidPerson {
+                id,
+                at: c.position,
+                radius: c.radius,
+                height: c.height,
+            }
+        };
+        let mut people: Vec<SolidPerson> = her.map(|c| solid(c, 0)).into_iter().collect();
+        for (i, n) in self.npcs.iter_mut().enumerate() {
+            let riding = n.seat.is_some()
+                || n.using
+                    .as_ref()
+                    .is_some_and(|(_, phase)| !matches!(phase, UsePhase::Walk(_)));
+            n.character.person = None;
+            if n.alive && n.landed && n.ragdoll.is_none() && n.down.is_none() && !riding {
+                people.push(solid(&mut n.character, i as u32 + 1));
+            }
+        }
+        physics.set_people(people);
+    }
+
     /// [`update`](Self::update), their path searches meeting the
     /// `AiHintNode` points `hints` gives ([`crate::path_hints`]).
     pub fn update_with_hints(
@@ -14719,6 +14749,50 @@ pub(crate) mod tests {
         physics.add_static(StaticKey::Cell(9), &shape, Vec3::ZERO, Quat::IDENTITY);
         physics.step(1.0 / 60.0);
         assert!(!n.sees(&physics, her, false), "the hedge stops it");
+    }
+
+    // The 2026-12-16 playtest: soldiers walked into her and stood inside
+    // her and each other. A person's proxy is on layer 21, which meets
+    // itself (0x82176830): three within reach of her stop at her and at each
+    // other, as she does running at one, and they strike her from there.
+    #[test]
+    fn soldiers_closing_in_stop_at_her_and_each_other_and_strike() {
+        let mut physics = ground();
+        let dt = 1.0 / 60.0;
+        let mut rng = Rng::default();
+        let mut people = People::default();
+        for (i, x) in [-0.5f32, 0.0, 0.5].into_iter().enumerate() {
+            let post = Brain::Post { facing: 0.0 };
+            let at = Vec3::new(x * 3.0, 1.0, -1.3);
+            let mut n = Npc::new(0, &rig(), at, 0.0, post, Some(i as u32 + 1));
+            n.update(&physics, &mut rng, None, dt);
+            n.alert = true;
+            people.npcs.push(n);
+        }
+        let mut her = Character::new(Vec3::ZERO);
+        physics.move_character(&mut her, Vec3::ZERO, None, dt);
+        let (mut blows, mut nearest) = (0, f32::INFINITY);
+        for _ in 0..60 * 20 {
+            people.make_solid(&mut physics, Some(&mut her));
+            // She runs at the middle one.
+            let run = people.npcs[1].character.position - her.position;
+            let run = run.with_y(0.0).normalize_or_zero() * 5.0;
+            physics.move_character(&mut her, run, None, dt);
+            let chest = her.position + Vec3::Y * CHEST;
+            for n in &mut people.npcs {
+                n.update(&physics, &mut rng, Some(chest), dt);
+                blows += u32::from(std::mem::take(&mut n.melee));
+            }
+            let mut at: Vec<Vec3> = people.npcs.iter().map(|n| n.character.position).collect();
+            at.push(her.position);
+            for (i, a) in at.iter().enumerate() {
+                for b in &at[i + 1..] {
+                    nearest = nearest.min((*a - *b).with_y(0.0).length());
+                }
+            }
+        }
+        assert!(nearest > 0.6, "never inside each other: {nearest}");
+        assert!(blows >= 3, "they strike her: {blows}");
     }
 
     #[test]
