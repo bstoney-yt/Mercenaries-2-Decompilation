@@ -65,7 +65,9 @@ const HERO_ACTIVATE: &str = "Hero.OnActivate(Player.GetCharacter(1))";
 /// codes' mark put back ([`crate::console_cheats`]); a game already
 /// marked stays so, whatever an earlier save (a retry's) says.
 const LOAD_SAVED: &str = "(function() \
-    local t = assert(loadstring('return ' .. __m2_saved, '=m2-saved'))() \
+    local f, err = loadstring('return ' .. __m2_saved, '=m2-saved') \
+    if not f then error(err, 0) end \
+    local t = f() \
     if type(t) == 'table' and not rawget(_G, '__m2_cheats') then \
         rawset(_G, '__m2_cheats', t.tM2Cheats) \
     end \
@@ -5321,6 +5323,24 @@ mod tests {
         m.tick(0.1);
         let dropped: i64 = m.lua().globals().raw_get("dropped").unwrap();
         assert_eq!(dropped, 1);
+    }
+
+    /// A save's data is read back in the game's own state, which has no
+    /// `assert` (the tests' state has one): with the call in it, no save's
+    /// data ever reached the scripts.
+    #[test]
+    fn a_saves_data_is_read_back_without_assert() {
+        let m = Mission::new(GameData::default(), "Mattias", [0.0; 3]).unwrap();
+        let lua = m.lua();
+        lua.globals().raw_set("assert", mlua::Value::Nil).unwrap();
+        lua.globals()
+            .set("__m2_saved", "{ tM2Cheats = 7 }")
+            .unwrap();
+        let cheats: i64 = lua
+            .load(format!("return ({LOAD_SAVED}).tM2Cheats"))
+            .eval()
+            .unwrap();
+        assert_eq!(cheats, 7);
     }
 
     #[test]
