@@ -590,6 +590,16 @@ type Riders = Vec<(u32, u32)>;
 /// it (as `m2_engine`'s crews read them).
 const TEMPLATE_BIT: u32 = 0x8000_0000;
 
+/// The kinds of asset [`GameData::read`] takes.
+const READ_TYPES: [u32; 6] = [
+    SCRIPT_TYPE,
+    PATH_TYPE,
+    REGION_TYPE,
+    STRINGS_TYPE,
+    TEMPLATE_DB_TYPE,
+    LAYER_TYPE,
+];
+
 /// The string table the HUD's texts come from.
 pub const LANGUAGE: &str = "english";
 
@@ -627,7 +637,21 @@ impl GameData {
         let mut template_riders: HashMap<u32, Vec<(u32, u32)>> = HashMap::new();
         let mut own_riders: Vec<(String, usize, Riders)> = Vec::new();
         let language = name_hash(LANGUAGE);
+        // Only the blocks the asset table lists one of those kinds in: 861 of
+        // vz.wad's 11,370, 53 MB of 3.9 GB decoded. Decoding them all took
+        // 14 s of the load.
+        let index = wad.index();
+        let wanted: HashSet<usize> = index
+            .assets()
+            .iter()
+            .filter(|a| READ_TYPES.contains(&index.type_hash(a)))
+            .flat_map(|a| std::iter::once(a.block).chain(a.alt_blocks()))
+            .map(usize::from)
+            .collect();
         for (block, path) in paths.iter().enumerate() {
+            if !wanted.contains(&block) {
+                continue;
+            }
             let decoded = wad.read_block(block)?;
             let Ok(contents) = BlockContents::parse(&decoded) else {
                 continue;
