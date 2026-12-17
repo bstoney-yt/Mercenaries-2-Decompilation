@@ -720,7 +720,7 @@ fn box_reach(b: &m2_engine::melee::BashBox) -> f32 {
 const OVERTURNED_UP: f32 = 0.5;
 
 /// Whether a vehicle whose up axis is `up` lies on its side or roof.
-fn overturned(up: Vec3) -> bool {
+pub(crate) fn overturned(up: Vec3) -> bool {
     up.y < OVERTURNED_UP
 }
 
@@ -11694,6 +11694,65 @@ mod tests {
         };
         assert!(lost(true) > 0.0);
         assert_eq!(lost(false), 0.0);
+    }
+
+    /// One blast that wears two civilians down, killing neither, has both
+    /// lying (`KnockedDown.Idle`) in the same update: the scripts hear of
+    /// the two at once.
+    #[test]
+    fn one_blast_knocks_two_down_in_the_same_update() {
+        let mut physics = crate::npc::tests::ground();
+        let mut player = Player::new(40.0, 0.0, 0.0, None);
+        let mut people = People::default();
+        for (x, entity) in [(-0.8, 1), (0.8, 2)] {
+            let mut n = crate::npc::Npc::new(
+                0,
+                &crate::npc::tests::rig(),
+                Vec3::new(x, 0.0, 0.0),
+                0.0,
+                crate::npc::Brain::Post { facing: 0.0 },
+                Some(entity),
+            );
+            n.soldier = false;
+            n.unkillable = true;
+            people.npcs.push(n);
+        }
+        let mut vehicles: Vec<ParkedVehicle> = Vec::new();
+        let mut combat = Combat::default();
+        let mut field = Field {
+            physics: &mut physics,
+            player: &mut player,
+            people: &mut people,
+            vehicles: &mut vehicles,
+            arsenal: &Arsenal::default(),
+            explosives: &mut [],
+        };
+        // As `Explosion (Cluster Bomb)`'s reach and damage (from samples).
+        let b = Blast {
+            template: 1,
+            radius: 5.0,
+            damage: 300.0,
+            min_damage: 50.0,
+            max_force: 0.0,
+            key: None,
+            detail: 2,
+            arc: 0.0,
+        };
+        combat.explode_keyed(&mut field, Vec3::new(0.0, 0.1, 0.0), Some(b), None);
+        let mut lying = [None; 2];
+        for tick in 0..60 {
+            field
+                .people
+                .casualties_down(&mut m2_game::script_math::EngineRng::default());
+            for (n, at) in field.people.npcs.iter_mut().zip(&mut lying) {
+                assert!(n.alive);
+                n.update_down(1.0 / 60.0);
+                if at.is_none() && n.human_state() == "KnockedDown.Idle" {
+                    *at = Some(tick);
+                }
+            }
+        }
+        assert!(lying[0].is_some() && lying[0] == lying[1], "{lying:?}");
     }
 
     /// A wall between a blast and her stops what its rays can't get

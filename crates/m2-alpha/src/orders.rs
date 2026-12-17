@@ -451,20 +451,42 @@ fn get_on(
     if let Some(world) = &mut game.scene.world {
         game.scene
             .people
-            .board(&mut world.physics, guid, true, to.at);
+            .ride_elsewhere(&mut world.physics, guid, to.at);
     }
     let name = {
         let mut w = mission.world().borrow_mut();
-        w.seat_named(guid, target, false, !to.driver, Some(to.seat));
+        w.seat_named(guid, target, !to.driver, Some(to.seat));
         w.objects.get(&guid).map(|o| o.name.clone())
     };
-    if let Some(i) = vehicle_index(&game.scene.vehicles, target) {
-        let crew = &mut game.scene.vehicles[i].crew;
-        crew.push((seat, name.unwrap_or_default()));
-    }
+    join_crew(
+        &mut game.scene.vehicles,
+        target,
+        to.seat,
+        name.unwrap_or_default(),
+    );
     fleet
         .passengers
         .insert(guid, (target, Seated::Seat(to.seat)));
+}
+
+/// `who` (a template's name) is one of the crew of the scripts' vehicle `g`,
+/// in its seat named `seat` (hashed), in place of anyone there.
+pub fn join_crew(vehicles: &mut [ParkedVehicle], g: u32, seat: u32, who: String) {
+    if let Some(i) = vehicle_index(vehicles, g) {
+        leave_crew(vehicles, g, seat);
+        let seat = m2_engine::population::seat_name(seat);
+        vehicles[i].crew.push((seat, who));
+    }
+}
+
+/// Nobody of the crew of the scripts' vehicle `g` is in its seat named
+/// `seat` (hashed) any more.
+pub fn leave_crew(vehicles: &mut [ParkedVehicle], g: u32, seat: u32) {
+    if let Some(i) = vehicle_index(vehicles, g) {
+        vehicles[i]
+            .crew
+            .retain(|c| m2_assets::name_hash(&c.0) != seat);
+    }
 }
 
 /// The placed object `g` is, if it is a thing people sit at.

@@ -19,7 +19,9 @@
 //! (`HealthChange` -1 each): AllCon052's takes 6, so `--count 8` there.
 //! With `--falls n` the first `n` soldiers sent die on the way (as one of
 //! ChiCon051's second delivery fell from the roof it landed on): the
-//! outpost must then send the others.
+//! outpost must then send the others. With `--dead n` the first `n` made
+//! are killed where they stand before any is sent (AllCon053's earlier
+//! deliveries): the outpost must not wait for them.
 //!
 //! One line per order and goal done, then `RESULT PASS` once the outpost
 //! is captured (`Outpost.Captured` deletes it, and the objective's
@@ -55,6 +57,7 @@ fn run(args: &[String]) -> Result<bool> {
     let (mut soldier, mut count, mut seconds, mut walk, mut off) =
         ("OC Soldier".to_owned(), 4usize, 300.0f64, 4.0f64, 20.0f64);
     let mut falls = 0usize;
+    let mut dead = 0usize;
     let mut it = rest.iter();
     while let Some(a) = it.next() {
         let mut value = || it.next().ok_or_else(|| format!("{a} needs a value"));
@@ -65,6 +68,7 @@ fn run(args: &[String]) -> Result<bool> {
             "--walk" => walk = value()?.parse()?,
             "--off" => off = value()?.parse()?,
             "--falls" => falls = value()?.parse()?,
+            "--dead" => dead = value()?.parse()?,
             _ => return Err(format!("unknown option {a}").into()),
         }
     }
@@ -124,6 +128,10 @@ fn run(args: &[String]) -> Result<bool> {
             );
             if made.is_empty() {
                 return Err(format!("no template {soldier}").into());
+            }
+            for &g in made.iter().take(dead) {
+                mission.kill(g);
+                println!("t={now:.1} {g:#x} lies dead by the outpost");
             }
             soldiers = made;
         }

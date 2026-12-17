@@ -11675,6 +11675,34 @@ impl Physics {
         (steep, lift.min(KEEP_DISTANCE))
     }
 
+    /// Whether `character` has room over it to stand `height` tall where
+    /// it is.
+    ///
+    /// From the 360 code: `HumanPhys_SetShape` (0x8217C870) puts the
+    /// wanted capsule on the person, and puts the old one back when
+    /// anything is nearer it than 0.01 m ([`SHAPE_CLEAR`]). Here only what
+    /// the taller capsule adds is tried, its round top raised from the
+    /// height of its round bottom: Rapier's controller holds a person
+    /// nearer the ground than the 360's proxy does, and the ground itself
+    /// would refuse them.
+    pub fn room_to_stand(&self, character: &Character, height: f32) -> bool {
+        let r = character.radius;
+        let options = rapier3d::parry::query::ShapeCastOptions {
+            max_time_of_impact: (height - 2.0 * r).max(0.0) + SHAPE_CLEAR,
+            stop_at_penetration: false,
+            ..Default::default()
+        };
+        self.world
+            .cast_shape(
+                &pose(character.position + Vec3::Y * r, Quat::IDENTITY),
+                vector(Vec3::Y),
+                &r::Ball::new(r),
+                options,
+                walkers(),
+            )
+            .is_none()
+    }
+
     /// How far below a character's middle the ground under it is, if
     /// there is ground (not a wall) within its height and a half.
     fn ground_below(&self, character: &Character) -> Option<f32> {
@@ -11700,6 +11728,9 @@ pub fn take_character_moves() -> (u64, u64) {
     CHARACTER_MOVES.with(|c| c.replace((0, 0)))
 }
 
+/// How near a person's new capsule anything may be, metres, for them to
+/// take it ([`Physics::room_to_stand`]): 0x820B7AE0.
+const SHAPE_CLEAR: f32 = 0.01;
 /// A character's step that, after a floor it can stand on, went on less than
 /// this part of what was left of it was lost by the controller
 /// ([`Physics::move_character`]): the steepest such floor leaves it far

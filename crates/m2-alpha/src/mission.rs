@@ -875,6 +875,23 @@ fn faction_relations(m: &Mission) -> Option<HashMap<(&'static str, &'static str)
     Some(relations)
 }
 
+/// The relations the scripts set for one person, as the people keep them;
+/// a side that is neither an army nor one object is left out.
+fn own_relations(
+    w: &m2_game::api::ScriptWorld,
+) -> HashMap<(crate::npc::Regards, crate::npc::Regards), f32> {
+    use crate::npc::Regards;
+    use m2_game::api::RelationSide;
+    let side = |s: &RelationSide| match s {
+        RelationSide::One(g) => Some(Regards::One(*g)),
+        RelationSide::Template(t) => crate::npc::faction_by_label(t).map(Regards::Army),
+    };
+    w.own_relations
+        .iter()
+        .filter_map(|((a, b), r)| Some(((side(a)?, side(b)?), *r)))
+        .collect()
+}
+
 /// The factions whose attitude to the PMC the scripts have at `label`
 /// (`hostile`, `friendly`: `MrxFactionManager.GetAttitudeLabel(faction,
 /// "Pmc")`), by the manager's abbreviations; `None` before the manager
@@ -1240,6 +1257,8 @@ pub struct MissionLink {
     pub part_destroy_check: Option<PartDestroyCheck>,
     /// `--sat-blip-check` ([`SatBlipCheck`]).
     pub sat_blip_check: Option<SatBlipCheck>,
+    /// `--spawn-height-check` ([`SpawnHeightCheck`]).
+    pub spawn_height_check: Option<SpawnHeightCheck>,
     /// `--credits-check` ([`CreditsCheck`]).
     pub credits_check: Option<CreditsCheck>,
     /// The face rigs and sets read, and the sets the scripts mounted
@@ -1525,6 +1544,7 @@ impl MissionLink {
             check_building_damage: None,
             part_destroy_check: None,
             sat_blip_check: None,
+            spawn_height_check: None,
             credits_check: None,
             prop_nodes: HashMap::new(),
             faces: Default::default(),
@@ -3978,6 +3998,9 @@ impl MissionLink {
         if let Some(check) = &mut self.sat_blip_check {
             check.tick(game, mission, dt);
         }
+        if let Some(check) = &mut self.spawn_height_check {
+            check.tick(game, mission, dt);
+        }
         if let Some(check) = &mut self.credits_check {
             check.tick(mission, dt);
         }
@@ -3997,6 +4020,14 @@ impl MissionLink {
             }
             if let Some(relations) = faction_relations(mission) {
                 game.scene.people.set_relations(relations);
+                let w = mission.world().borrow();
+                let own = own_relations(&w);
+                game.scene.people.vehicle_drivers = if own.is_empty() {
+                    HashMap::new()
+                } else {
+                    w.drivers()
+                };
+                game.scene.people.set_own_relations(own);
             }
         }
         // Whether she swims, for `Human.IsSwimming`.
@@ -4425,7 +4456,7 @@ impl MissionLink {
                 mission,
                 self.job.as_ref().map_or(&[][..], |j| j.bounty_quarry()),
             );
-            ride_along(game, mission, self.vehicles.riding, &mut self.out_for, STEP);
+            ride_along(game, mission, &mut self.vehicles, &mut self.out_for, STEP);
             // Those she killed die by her hand: a job's hero-only bounty
             // counts them.
             let hero = mission.world().borrow().player;
@@ -5334,6 +5365,8 @@ impl MissionLink {
                 }
                 if self.movies {
                     mission.hold_movies();
+                } else {
+                    mission.retry_teleports();
                 }
                 mission.set_subtitles(self.subtitles);
                 mission.set_tutorials(self.tutorials);
@@ -7017,14 +7050,17 @@ impl Fleet {
             return;
         };
         let physics = &mut world.physics;
-        let riding = game
-            .scene
-            .player
-            .as_ref()
-            .and_then(|p| p.driving)
-            .and_then(|i| game.scene.vehicles.get(i)?.guid);
+        let driving = game.scene.player.as_ref().and_then(|p| p.driving);
+        let riding = driving.and_then(|i| game.scene.vehicles.get(i)?.guid);
         if riding != self.riding && self.reenter.is_none() {
-            mission.ride(riding);
+            // In the seat she took; from the one she sat down in first,
+            // when she slid over to drive ([`crate::ride`]).
+            let seat = (game.ride.filter(|r| Some(r.0) == driving)).map(|r| r.1);
+            let slid = game.slid_from.take().filter(|_| seat.is_some());
+            match riding {
+                Some(v) => mission.ride_in(v, seat, slid),
+                None => mission.ride(None),
+            }
             self.riding = riding;
         }
         let mut seated = false;
@@ -7111,7 +7147,8 @@ impl Fleet {
                 let (Some(g), Some(seating)) = (v.guid, v.spec.seating.as_mut()) else {
                     continue;
                 };
-                w.seats.add(g, seating.seats.iter().map(seat_of_template));
+                w.seats
+                    .add(g, seating.seats.iter().map(m2_game::vehicle_seats::row));
                 // `Vehicle.SetCanPlayerUse` (0x82346D10): the seats she may
                 // take, as the scripts last set them.
                 let barred: Vec<(u32, bool)> =
@@ -8011,6 +8048,98 @@ impl SatBlipCheck {
     }
 }
 
+/// `--spawn-height-check`: a pursuit helicopter asked for as PmcCon002's
+/// script asks (`Pg.SpawnFromCamera(<template>, 300, 100)`), and the
+/// height it is first seen at in the scene. Two seconds into play it is
+/// asked for; prints `spawn-height-check: PASS` when it comes up within
+/// [`SPAWN_HEIGHT_SLACK`] of 100 m over where she stood, else
+/// `spawn-height-check: FAIL <why>`. It waits [`SPAWN_HEIGHT_WAIT`] for
+/// the helicopter; a run that ends first fails.
+#[derive(Debug, Default)]
+pub struct SpawnHeightCheck {
+    t: f32,
+    /// The helicopter's guid, and the height it was asked for at.
+    asked: Option<(u32, f32)>,
+    done: bool,
+}
+
+/// The helicopter [`SpawnHeightCheck`] asks for, and how.
+const PURSUIT_HELI: &str = "Alouette3 Transport (VZ) (Pursuit)";
+const PURSUIT_HELI_UP: f32 = 100.0;
+/// How far off its height it may be first seen, metres (a test limit).
+const SPAWN_HEIGHT_SLACK: f32 = 5.0;
+/// How long it may take to come up, seconds of play (a test limit).
+const SPAWN_HEIGHT_WAIT: f32 = 120.0;
+
+impl SpawnHeightCheck {
+    fn fail(&mut self, why: &str) {
+        self.done = true;
+        eprintln!("spawn-height-check: FAIL {why}");
+    }
+
+    fn tick(&mut self, game: &Game, mission: &mut m2_game::mission::Mission, dt: f32) {
+        if self.done {
+            return;
+        }
+        self.t += dt;
+        let Some((guid, want)) = self.asked else {
+            if self.t <= 2.0 {
+                return;
+            }
+            let feet = (mission.world().borrow().objects.get(&PLAYER)).map(|o| o.position[1]);
+            let Some(feet) = feet else {
+                return;
+            };
+            let heli = mission
+                .lua()
+                .load("return Pg.SpawnFromCamera(...)")
+                .set_name("=spawn-height-check")
+                .call::<mlua::Value>((PURSUIT_HELI, 300, PURSUIT_HELI_UP));
+            match heli.map(|v| m2_game::events::as_guid(&v)) {
+                Ok(Some(g)) => {
+                    let want = feet + PURSUIT_HELI_UP;
+                    eprintln!(
+                        "spawn-height-check: {g:#x} asked for {PURSUIT_HELI_UP} m over her \
+                         {feet:.1}: {want:.1}"
+                    );
+                    self.asked = Some((g, want));
+                }
+                Ok(None) => self.fail("Pg.SpawnFromCamera gave no helicopter"),
+                Err(e) => self.fail(&format!("Pg.SpawnFromCamera: {e}")),
+            }
+            return;
+        };
+        // Its crew fly it off at once, so it is among the flights; one
+        // that only stands there is among the vehicles.
+        let flown = game.scene.flights.copter(guid).map(|(_, m)| m);
+        let seen = flown.or_else(|| {
+            let v = (game.scene.vehicles.iter()).find(|v| v.guid == Some(guid))?;
+            let world = game.scene.world.as_ref()?;
+            world.physics.vehicle_transform(v.id?)
+        });
+        if let Some(y) = seen.map(|m| m.w_axis.y) {
+            if (y - want).abs() <= SPAWN_HEIGHT_SLACK {
+                self.done = true;
+                eprintln!("spawn-height-check: PASS it starts at {y:.1}, asked for {want:.1}");
+            } else {
+                self.fail(&format!("it starts at {y:.1}, asked for {want:.1}"));
+            }
+        } else if self.t > SPAWN_HEIGHT_WAIT {
+            self.fail("the helicopter never came up in the scene");
+        }
+    }
+
+    /// The run ended: one with no verdict fails.
+    pub fn finish(&mut self) {
+        if !self.done {
+            self.fail(&format!(
+                "the run ended at {:.1} s of play, before a verdict",
+                self.t
+            ));
+        }
+    }
+}
+
 fn go_ashore(game: &mut Game, avoid: &[Vec3]) -> Option<Vec3> {
     let (Some(world), Some(player)) = (&game.scene.world, &mut game.scene.player) else {
         return None;
@@ -8217,6 +8346,75 @@ pub(crate) fn bring_out(game: &mut Game, mission: &mut Mission, fleet: &mut Flee
         let model = world.index.template_db.get(&name).and_then(|t| t.model);
         game.scene.people.bring_scripted(guid, &name, model, at);
     }
+}
+
+/// `guid`, seated by the scripts, is leaving: their vehicle's crew forgets
+/// them, unless someone else has the seat by now.
+fn off_crew(game: &mut Game, fleet: &Fleet, guid: u32) {
+    let Some(&(vehicle, Seated::Seat(seat))) = fleet.passengers.get(&guid) else {
+        return;
+    };
+    let shared =
+        (fleet.passengers.iter()).any(|(&g, &at)| g != guid && at == (vehicle, Seated::Seat(seat)));
+    if !shared {
+        crate::orders::leave_crew(&mut game.scene.vehicles, vehicle, seat);
+    }
+}
+
+/// The scripts put `guid` in a seat of `vehicle`, one she isn't in
+/// (`Vehicle.Enter`, `Vehicle.EnterBySeatGuid`): out of play in that seat,
+/// drawn as one of its crew, in place of anyone there. Whether they were.
+///
+/// A vehicle made in the same breath isn't in yet: its driver is drawn
+/// once it is; others ride it unseen.
+fn seat_aboard(
+    game: &mut Game,
+    mission: &Mission,
+    fleet: &mut Fleet,
+    guid: u32,
+    vehicle: u32,
+) -> bool {
+    let (seat, drives, name, at) = {
+        let w = mission.world().borrow();
+        let seat = (w.seats.seat_of(guid).and_then(|s| w.seats.get(s)))
+            .filter(|s| s.vehicle == vehicle)
+            .map(|s| s.name);
+        let (Some(o), Some(v)) = (w.objects.get(&guid), w.objects.get(&vehicle)) else {
+            return false;
+        };
+        (
+            seat,
+            !o.not_driving,
+            o.name.clone(),
+            Vec3::from(*v.position),
+        )
+    };
+    let scene = &mut game.scene;
+    let Some(world) = &mut scene.world else {
+        return false;
+    };
+    scene.people.ride_elsewhere(&mut world.physics, guid, at);
+    // A vehicle not in play yet takes its crew from `mission_crews`.
+    let seat = seat.filter(|_| crate::orders::vehicle_index(&scene.vehicles, vehicle).is_some());
+    let seated = match seat {
+        Some(seat) => {
+            crate::orders::join_crew(&mut scene.vehicles, vehicle, seat, name);
+            Seated::Seat(seat)
+        }
+        None if drives => {
+            let crew = scene.mission_crews.entry(vehicle).or_default();
+            crew.push(("seat_driver".into(), name));
+            Seated::Seat(name_hash("seat_driver"))
+        }
+        None => {
+            let before =
+                |&&(v, s): &&(u32, Seated)| v == vehicle && matches!(s, Seated::Passenger(_));
+            Seated::Passenger(fleet.passengers.values().filter(before).count())
+        }
+    };
+    fleet.passengers.insert(guid, (vehicle, seated));
+    eprintln!("people: {guid:08x} rides {vehicle:#x} ({seated:x?})");
+    true
 }
 
 /// Whether the scripts' object `vehicle` is a helicopter (its template's
@@ -8659,7 +8857,7 @@ fn report_speeds(mission: &mut Mission, moving: impl Iterator<Item = (u32, Vec3)
 fn ride_along(
     game: &mut Game,
     mission: &mut Mission,
-    riding: Option<u32>,
+    fleet: &mut Fleet,
     out_for: &mut f32,
     dt: f32,
 ) {
@@ -8673,17 +8871,22 @@ fn ride_along(
         return;
     };
     let people = &mut game.scene.people;
+    // Those the scripts seated and then had follow her (OilCon002's
+    // hostage, in the van she takes) get out once she has, as the rest.
+    let along: Vec<u32> = (fleet.passengers.keys().copied())
+        .filter(|&g| people.follows_her(g))
+        .collect();
     if driving {
         for g in people.followers_within(her, BOARD_REACH) {
             if people.board(&mut world.physics, g, true, her) {
-                if let Some(v) = riding {
+                if let Some(v) = fleet.riding {
                     mission.seat_in(g, v);
                 }
                 eprintln!("people: {g:08x} gets in her vehicle with her");
             }
         }
         *out_for = 0.0;
-    } else if !people.aboard().is_empty() {
+    } else if !people.aboard().is_empty() || !along.is_empty() {
         *out_for += dt;
         if *out_for >= OUT_AFTER {
             for g in people.aboard() {
@@ -8691,10 +8894,26 @@ fn ride_along(
                 mission.unseat(g);
                 eprintln!("people: {g:08x} gets out with her at {her:.1}");
             }
+            for g in along {
+                bring_out(game, mission, fleet, g);
+            }
         }
     }
-    for g in people.aboard() {
+    for g in game.scene.people.aboard() {
         mission.place(g, her.to_array(), 0.0);
+    }
+    // Those the scripts seated in a vehicle are where it is, for what waits
+    // on how near they are (OilCon002's hostage at his landing site).
+    for (&g, &(v, _)) in &fleet.passengers {
+        let at = mission
+            .world()
+            .borrow()
+            .objects
+            .get(&v)
+            .map(|o| (*o.position, o.yaw));
+        if let Some((at, yaw)) = at {
+            mission.place(g, at, yaw);
+        }
     }
 }
 
@@ -8980,26 +9199,6 @@ fn send_gunship(game: &mut Game, faction: &'static str, template: &str, her: Vec
     game.scene
         .load_world_vehicle(entity, at, toward.x.atan2(toward.z), crew, models);
     eprintln!("gunships: {faction} send their {template} from {at:.0}");
-}
-
-/// A seat as the scripts read it ([`m2_game::vehicle_seats::SeatParams`]).
-fn seat_of_template(
-    s: &m2_engine::seats::Seat,
-) -> (u32, m2_game::vehicle_seats::SeatParams, bool, Vec<u32>) {
-    let f = s.flags;
-    let params = m2_game::vehicle_seats::SeatParams {
-        driver: s.driver,
-        gunner: s.gunner,
-        cargo: f.cargo,
-        hijackable: s.hijackable,
-        hijack_blocker: f.hijack_blocker,
-        rider_invisible: f.rider_invisible,
-        rider_vulnerable: f.rider_vulnerable,
-        rider_bashable: f.rider_bashable,
-        stowable: f.stowable,
-        ladder: f.ladder,
-    };
-    (s.name, params, s.player_use, s.links.clone())
 }
 
 fn pursuit_standing(game: &Game, her: Vec3) -> crate::reinforce::Standing {
@@ -10060,11 +10259,8 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
         }
         _ => {}
     }
-    let index = |guid: &u32| {
-        game.scene
-            .vehicles
-            .iter()
-            .position(|v| v.guid == Some(*guid))
+    let index = |vehicles: &[crate::scene::ParkedVehicle], guid: &u32| {
+        vehicles.iter().position(|v| v.guid == Some(*guid))
     };
     match c {
         // The scripts push one of their vehicles (`Object.ApplyImpulse`,
@@ -10075,7 +10271,8 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
             impulse,
             local,
         } => {
-            if let Some(id) = index(guid).and_then(|i| game.scene.vehicles[i].id)
+            if let Some(id) =
+                index(&game.scene.vehicles, guid).and_then(|i| game.scene.vehicles[i].id)
                 && let Some(world) = game.scene.world.as_mut()
                 && let Some(t) = world.physics.vehicle_transform(id)
             {
@@ -10092,7 +10289,8 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
             point,
             local,
         } => {
-            if let Some(id) = index(guid).and_then(|i| game.scene.vehicles[i].id)
+            if let Some(id) =
+                index(&game.scene.vehicles, guid).and_then(|i| game.scene.vehicles[i].id)
                 && let Some(world) = game.scene.world.as_mut()
                 && let Some(t) = world.physics.vehicle_transform(id)
             {
@@ -10118,7 +10316,7 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
             angle,
             yaw,
         }) => {
-            if let Some(i) = index(vehicle) {
+            if let Some(i) = index(&game.scene.vehicles, vehicle) {
                 let physics = game.scene.world.as_mut().map(|w| &mut w.physics);
                 set_turret(&mut game.scene.vehicles[i], physics, *turret, *angle, *yaw);
             }
@@ -10130,7 +10328,9 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
                 WinchState::Deploying,
                 WinchState::Retracting,
             ][usize::from(state & 3)];
-            if let Some(id) = index(carrier).and_then(|i| game.scene.vehicles[i].id) {
+            if let Some(id) =
+                index(&game.scene.vehicles, carrier).and_then(|i| game.scene.vehicles[i].id)
+            {
                 game.winches.set_state(id, s);
             }
         }
@@ -10140,7 +10340,8 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
         // hang point, or let go. Others hang their cargo as
         // [`crate::flights`] carries it.
         Command::Winch { cargo, carrier } => {
-            let id = |g: &u32| index(g).and_then(|i| game.scene.vehicles[i].id);
+            let id =
+                |g: &u32| index(&game.scene.vehicles, g).and_then(|i| game.scene.vehicles[i].id);
             let (cargo_id, carrier_id) = (id(cargo), carrier.as_ref().and_then(id));
             match (carrier_id, cargo_id) {
                 (Some(heli), Some(load)) => {
@@ -10176,7 +10377,8 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
         }
         // Seated in one of the scripts' vehicles that is placed: drive it.
         Command::EnterVehicle { guid, vehicle, .. } if *guid == PLAYER => {
-            if let Some(i) = index(vehicle).filter(|&i| game.scene.vehicles[i].id.is_some())
+            if let Some(i) = index(&game.scene.vehicles, vehicle)
+                .filter(|&i| game.scene.vehicles[i].id.is_some())
                 && let Some(p) = game.scene.player.as_mut()
             {
                 p.driving = Some(i);
@@ -10409,6 +10611,7 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
         // ([`set_out_at_exit`]).
         Command::ExitVehicle(guid)
             if *guid != PLAYER && fleet.passengers.contains_key(guid) && {
+                off_crew(game, fleet, *guid);
                 let place = (
                     &game.scene.flights,
                     &game.scene.vehicles[..],
@@ -10450,6 +10653,19 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
             eprintln!("people: {guid:08x} made in their seat ({seated:?}) in {vehicle:#x}");
             return false;
         }
+        // Anyone else they seat in a vehicle that isn't hers rides in it.
+        // Before, they were taken for followers: gone from play and, 15 s
+        // on, set down at her side; one not in play yet stayed out of it
+        // and stood where they were made (OilCon002's hostage, 30 m from
+        // the van he is held in).
+        Command::EnterVehicle { guid, vehicle, .. }
+            if *guid != PLAYER
+                && fleet.riding != Some(*vehicle)
+                && !game.scene.people.follows_her(*guid)
+                && seat_aboard(game, mission, fleet, *guid, *vehicle) =>
+        {
+            return false;
+        }
         // A follower gets into her vehicle (`MrxFollow`: `Vehicle.Enter(v,
         // actor, "p")`) and rides it, out of play, or gets out beside her.
         Command::EnterVehicle { guid, .. } | Command::ExitVehicle(guid) if *guid != PLAYER => {
@@ -10485,7 +10701,12 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
         // say, with her back in it if she was driving it; a layer's model
         // or person just moves.
         Command::Move { guid, .. } | Command::Remove(guid) if *guid != PLAYER => {
-            if let (Some(i), Some(world)) = (index(guid), &mut game.scene.world)
+            if matches!(c, Command::Remove(_)) {
+                off_crew(game, fleet, *guid);
+                fleet.passengers.remove(guid);
+            }
+            if let (Some(i), Some(world)) =
+                (index(&game.scene.vehicles, guid), &mut game.scene.world)
                 && let Some(id) = game.scene.vehicles[i].id.take()
             {
                 world.physics.remove_vehicle(id);
@@ -10750,7 +10971,7 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
             object_health,
         } => {
             let mut to = "no part";
-            if let (Some(i), Some(msg)) = (index(guid), message) {
+            if let (Some(i), Some(msg)) = (index(&game.scene.vehicles, guid), message) {
                 let v = &mut game.scene.vehicles[i];
                 if let (Some(parts), Some(dm)) = (v.parts.as_mut(), v.spec.damage.as_deref())
                     && let Some(k) = dm.part_named(*node)
@@ -10805,7 +11026,7 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
             return false;
         }
         Command::Kill(guid) => {
-            if let Some(i) = index(guid) {
+            if let Some(i) = index(&game.scene.vehicles, guid) {
                 game.scene.vehicles[i].wrecked = true;
             }
             // A prop the scripts kill (PmcCon001's garage entrance, the
@@ -10834,6 +11055,7 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
             let out = *guid != PLAYER
                 && fleet.passengers.contains_key(guid)
                 && {
+                    off_crew(game, fleet, *guid);
                     let place = (
                         &game.scene.flights,
                         &game.scene.vehicles[..],
@@ -10853,9 +11075,9 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
             }
             return false;
         }
-        // A gate or door opened (PmcCon001's villa gates): its hinged
-        // leaves swing open, as the 360's joints do ([`m2_engine::gate`]).
-        // One whose model has no hinge (the villa's front arch,
+        // A gate or door opened (PmcCon001's villa gates): its leaves
+        // swing or slide open, as the 360's joints do
+        // ([`m2_engine::gate`]). One whose model has neither (the villa's front arch,
         // `_pmcoutpost_gate_open`) has no joint for the 360's OpenGate
         // (0x82332DD8) to drive: it stands as it is.
         // A material animation the scripts play on an object (a burnt
@@ -10900,8 +11122,8 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
                 return false;
             };
             let said = match scene.props.open_gate(&mut world.physics, *guid, true) {
-                Some(true) => "its leaves swing open",
-                Some(false) => "no hinge in its model: it stands as it is",
+                Some(true) => "its leaves open",
+                Some(false) => "no joint in its model: it stands as it is",
                 None => "no model of it up to open",
             };
             eprintln!("mission: Object.OpenGate {name} ({guid:#x}): {said}");
@@ -10991,7 +11213,7 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
             if let Some(world) = &mut scene.world
                 && scene.props.open_gate(&mut world.physics, *guid, false) == Some(true)
             {
-                eprintln!("mission: Object.CloseGate {guid:#x}: its leaves swing shut");
+                eprintln!("mission: Object.CloseGate {guid:#x}: its leaves shut");
             }
             return false;
         }
@@ -13734,6 +13956,13 @@ mod tests {
     #[test]
     fn a_sat_blip_check_without_a_verdict_fails_at_the_end() {
         let mut check = SatBlipCheck::default();
+        check.finish();
+        assert!(check.done, "a run with no verdict ends failed");
+    }
+
+    #[test]
+    fn a_spawn_height_check_without_a_verdict_fails_at_the_end() {
+        let mut check = SpawnHeightCheck::default();
         check.finish();
         assert!(check.done, "a run with no verdict ends failed");
     }

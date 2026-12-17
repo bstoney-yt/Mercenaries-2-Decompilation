@@ -382,6 +382,12 @@ impl LimpFallWatch {
 }
 
 impl FallWatch {
+    /// How far under where they left the ground they are at `y`, metres:
+    /// 0 on the ground.
+    pub fn fallen(&self, y: f32) -> f32 {
+        if self.airborne { self.left_at - y } else { 0.0 }
+    }
+
     /// One step: `airborne` now, at height `y`. Returns the distance
     /// fallen on the step the person comes down.
     pub fn step(&mut self, airborne: bool, y: f32) -> Option<f32> {
@@ -907,6 +913,8 @@ impl RunStop {
 ///   every state, and the turn takes [`AIR_TURN`] only in Havok's
 ///   in-air state (2), the template's `MaxRotationSpeed` otherwise. See
 ///   [`swim_turn_max`].
+/// - A person the game runs doesn't swim: each step in a swimming state
+///   posts their kill (0x8217C4A8). See [`drowns`].
 pub mod swim {
     use m2_math::glam::{Vec2, Vec3};
 
@@ -915,6 +923,22 @@ pub mod swim {
     /// `water`.
     pub fn enters_water(feet: f32, height: f32, water: f32) -> bool {
         feet + 0.5 * height <= water
+    }
+
+    /// Whether a person dies of being in the water: `swimming`, and run by
+    /// the game (`ai_run`: their template has an `Ai` record).
+    ///
+    /// From the 360 code: 0x8217C4A8, which turns the proxy's state into
+    /// the person's (+0x170: 4 swimming, 5 underwater), posts the event
+    /// `Object.Kill` (0x8232FEC8) posts, to the death queue 0x831AD128,
+    /// each step a person with +0x418 set is in either. +0x418 is set
+    /// where the template has an `Ai` record (table 0x83653598, at
+    /// 0x821779C4): 253 of the 297 with `_HumanPhysics`; not the heroes.
+    /// Seen in the 360 game (Xenia, 2026-12-15, OilCon020's dock): three
+    /// of three men put in deep water went from full health to 0 as their
+    /// state turned 4, while Mattias swam 2.5 m off.
+    pub fn drowns(swimming: bool, ai_run: bool) -> bool {
+        swimming && ai_run
     }
 
     /// Whether a swimming person at `at` (the swim shape's bottom) with a
