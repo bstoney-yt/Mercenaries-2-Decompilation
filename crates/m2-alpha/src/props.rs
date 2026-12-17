@@ -3221,8 +3221,9 @@ impl Props {
 
     /// Whether prop `e` is in play beyond standing (knocked loose,
     /// breaking, sinking, carried, swinging, posed, animated or with parts
-    /// down): its model's pieces are held, so the model is neither freed
-    /// nor read again at another level.
+    /// down): its model's pieces are held, so the model isn't freed, and
+    /// read again at another level it keeps its collision and breaking
+    /// ([`swap_level`](Self::swap_level)).
     fn in_play(&self, e: &u32) -> bool {
         self.knocked.contains_key(e)
             || self.broken.contains_key(e)
@@ -3308,7 +3309,9 @@ impl Props {
 
     /// Asks the loaders again for loaded models whose props now ask for
     /// another level, nearest first, within the loaders' room
-    /// ([`IN_FLIGHT`]). A model a prop has in play keeps its level.
+    /// ([`IN_FLIGHT`]), in play or not: the 360 sets a model's level by its
+    /// object's band alone (the frame update 0x8221E340, `ObjModel_SetLevelTree`
+    /// 0x8226D6B0), whatever the object is doing.
     fn ask_levels(&mut self, focus: Vec3) {
         let stale = self
             .wanted
@@ -3336,11 +3339,6 @@ impl Props {
         if next.is_empty() {
             return;
         }
-        let in_play: HashSet<u32> = (self.shown.iter())
-            .filter(|(e, _)| self.in_play(e))
-            .map(|(_, p)| p.model)
-            .collect();
-        next.retain(|(h, _, _)| !in_play.contains(h));
         next.sort_by(|a, b| a.2.total_cmp(&b.2));
         let mut asked = Vec::new();
         for (hash, level, _) in next.into_iter().take(room) {
@@ -3356,8 +3354,9 @@ impl Props {
     /// loaded: its geometry swapped in ([`GpuModel::swap`], the new level's
     /// textures held before the old let go, as `ResReq_SetLevel`
     /// 0x82847968 does), its collision and breaking taken from the new
-    /// read, and its props' collision put up again. Not while a prop has
-    /// it in play: it keeps its level then.
+    /// read, and its props' collision put up again. While a prop has it in
+    /// play only what is drawn changes: the pieces in play go by the
+    /// collision and breaking they came from.
     #[allow(clippy::too_many_arguments)]
     fn swap_level(
         &mut self,
@@ -3380,9 +3379,7 @@ impl Props {
             .filter(|(_, p)| p.model == hash)
             .map(|(&e, _)| e)
             .collect();
-        if users.iter().any(|e| self.in_play(e)) {
-            return Ok(());
-        }
+        let in_play = users.iter().any(|e| self.in_play(e));
         self.weigh(hash, &mut cpu);
         materials.load_model_textures_at(backend, source, &cpu, level)?;
         let Some(Some(m)) = self.models.get_mut(&hash) else {
@@ -3393,10 +3390,13 @@ impl Props {
         }
         // Its textures follow its level (`ResParts_SetLevel` 0x8256E970).
         m.gpu.hold_texture_level(materials, level);
+        self.levels.insert(hash, level);
+        if in_play {
+            return Ok(());
+        }
         m.collision = cpu.collision;
         m.wreck = cpu.wreck;
         m.breakup = cpu.breakup;
-        self.levels.insert(hash, level);
         for e in users {
             if physics.has_static(StaticKey::Entity(e)) {
                 physics.remove_static(StaticKey::Entity(e));
@@ -4923,7 +4923,9 @@ mod tests {
         props.set_quality_holds([]);
         assert_eq!(props.band_levels(Vec3::ZERO)[&8].0, 3);
 
-        // Loaded at other levels: 7 read whole, 8 whole but in play.
+        // Loaded at other levels: 7 read whole, 8 whole and in play (the
+        // PMC HQ's room, always animated, stayed as coarse as it was first
+        // read: playtest of build-20261217).
         let (ask, asked) = std::sync::mpsc::channel();
         let (_tx, done) = std::sync::mpsc::channel();
         props.loaders = Some(Loaders { ask, done });
@@ -4947,8 +4949,8 @@ mod tests {
         props.knocked.insert(3, Vec::new());
         props.ask_levels(Vec3::ZERO);
         let sent: Vec<(u32, u8)> = asked.try_iter().collect();
-        assert_eq!(sent, vec![(7, 1)]);
-        assert!(props.releveling.contains(&7) && props.in_flight() == 1);
+        assert_eq!(sent, vec![(7, 1), (8, 3)]);
+        assert!(props.releveling.contains(&7) && props.in_flight() == 2);
         // Not asked twice while it is being read.
         props.wanted = None;
         props.ask_levels(Vec3::ZERO);
