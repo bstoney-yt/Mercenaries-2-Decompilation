@@ -1974,6 +1974,7 @@ impl Flights {
         let mut hung = Vec::new();
         for f in &self.flights {
             let body = self.body(f);
+            queue.place("flight", u64::from(f.copter), &[body]);
             if let Some(m) = f.model.and_then(|m| self.models.get(&m)?.as_ref()) {
                 let mut nodes = m.rest.clone();
                 // As the world's helicopters: one angle for every rotor,
@@ -2001,6 +2002,7 @@ impl Flights {
             for l in &f.loads {
                 let (at, turn) = self.hanging(f, l, vehicles);
                 let place = Mat4::from_rotation_translation(turn, at);
+                queue.place("load", u64::from(l.guid), &[place]);
                 let top = match l.model {
                     Some(model) => {
                         let Some(m) = self.models.get(&model).and_then(Option::as_ref) else {
@@ -2028,11 +2030,9 @@ impl Flights {
             if let Some(m) = self.models.get(&c.model).and_then(Option::as_ref)
                 && (!c.broken || m.gpu.has_wreck())
             {
-                m.gpu.draw_as(
-                    queue,
-                    Mat4::from_rotation_translation(c.turn, c.at),
-                    c.broken,
-                );
+                let at = Mat4::from_rotation_translation(c.turn, c.at);
+                queue.place("crate", u64::from(c.guid), &[at]);
+                m.gpu.draw_as(queue, at, c.broken);
             }
         }
         // Pickups rest on the ground by their lowest point.
@@ -2046,6 +2046,12 @@ impl Flights {
                     Some(&(_, place)) => place,
                     None => lying(m.gpu.bounds, p.yaw, p.at),
                 };
+                let (from, template) = p.key();
+                queue.place(
+                    "pickup",
+                    u64::from(from) << 32 | u64::from(template),
+                    &[place],
+                );
                 m.gpu.draw(queue, place);
             }
         }
