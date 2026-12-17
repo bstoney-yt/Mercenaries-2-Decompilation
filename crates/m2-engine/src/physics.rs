@@ -33,6 +33,7 @@ use rapier3d::control::{
 
 use crate::collision_layers::{self, Preset, layer_of, seen_by};
 use crate::durability::FAKE_TO_REAL;
+use crate::people_solid::{SolidPerson, walk_among};
 use crate::tuning::{
     BikeTuning, BoatFloat, BoatTuning, EngineTuning, FlightTuning, Gearbox, Handling, PitTuning,
     Springs, TankTuning, Tyres,
@@ -3198,6 +3199,9 @@ pub struct Character {
     /// steep to stand on one by one: its next move looks for such faces
     /// ([`Physics::move_character`]).
     pub hemmed: bool,
+    /// Whose body it is among the solid people
+    /// ([`Physics::set_people`]), which it does not meet itself.
+    pub person: Option<u32>,
 }
 
 /// How far over and under her feet [`Physics::stand_on`] looks for what
@@ -3279,6 +3283,7 @@ impl Character {
             mass: 100.0,
             rest: None,
             hemmed: false,
+            person: None,
         }
     }
 
@@ -4908,6 +4913,8 @@ pub struct Physics {
     waves: bool,
     /// Winches' cables ([`winch_cable`]).
     cables: Vec<Option<winch_cable::Cable>>,
+    /// The people others can't walk through ([`Physics::set_people`]).
+    people: Vec<SolidPerson>,
 }
 
 /// A loose prop's piece in the physics world ([`Physics::add_debris`]).
@@ -4952,6 +4959,7 @@ impl Physics {
             keys: HashMap::new(),
             surfaces: HashMap::new(),
             path_solid: HashMap::new(),
+            people: Vec::new(),
             off_ragdoll: HashMap::new(),
             bumpers: HashSet::new(),
             fixed_props: HashSet::new(),
@@ -11460,6 +11468,12 @@ impl Physics {
             .push((h, Vec3::NEG_Y * mass * gravity * dt, at));
     }
 
+    /// The people on foot as they stand now, solid to each other's walks
+    /// ([`crate::people_solid`]) until the next call.
+    pub fn set_people(&mut self, people: Vec<SolidPerson>) {
+        self.people = people;
+    }
+
     /// People's first meetings with loose props since the last call
     /// ([`PersonBump`]).
     pub fn take_person_bumps(&mut self) -> Vec<PersonBump> {
@@ -11490,6 +11504,15 @@ impl Physics {
         let held = character.hold > 0.0;
         character.hold = (character.hold - dt).max(0.0);
         let walk = if held { character.velocity } else { walk };
+        // What the people about leave of it, and the push that puts one
+        // standing inside another out of them.
+        let (walk, push) = walk_among(
+            character.person,
+            (character.position, character.radius, character.height),
+            walk,
+            &self.people,
+            dt,
+        );
         // Held up between steep faces, it stands there as on the ground
         // ([`held_between`]). Looked for only where its last walk was
         // stopped, and to jump.
@@ -11514,7 +11537,7 @@ impl Physics {
         // ground's snap holds it), so it is kept there without one. Port
         // engineering, not the 360's: the move's casts were half of a
         // crowd's people update (perf round 5).
-        let still = !held && jump.is_none() && walk.x == 0.0 && walk.z == 0.0;
+        let still = !held && jump.is_none() && walk.x == 0.0 && walk.z == 0.0 && push == Vec3::ZERO;
         if still
             && character.grounded
             && character.velocity.length_squared() < REST_SPEED * REST_SPEED
@@ -11532,7 +11555,7 @@ impl Physics {
         let between =
             (cradled && jump.is_none()).then(|| walk_between(walk, &steep, character.slope_limit));
         let desired = between.map_or(
-            Vec3::new(walk.x, 0.0, walk.z) * dt + Vec3::Y * (vertical * dt),
+            (Vec3::new(walk.x, 0.0, walk.z) + push) * dt + Vec3::Y * (vertical * dt),
             |v| v * dt,
         );
         let shape = r::Capsule::new_y(character.half_height(), character.radius);
@@ -11668,7 +11691,8 @@ impl Physics {
             && moved.y > CLIMBED
             && (walls.is_empty() || moved.y > CLIMBED_PAST_WALL);
         let along = if climbed || walls.is_empty() {
-            Vec3::new(moved.x / dt, 0.0, moved.z / dt)
+            // Put out of someone, they do not walk.
+            Vec3::new(moved.x / dt, 0.0, moved.z / dt) - push
         } else {
             solved_walk(flat, &walls)
         };
