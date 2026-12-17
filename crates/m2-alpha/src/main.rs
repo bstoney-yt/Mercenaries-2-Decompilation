@@ -8972,7 +8972,13 @@ fn people_watch(game: &Game, second: usize) {
 /// then the same with it shut. `PASS` when the first press takes the
 /// menu's item and starts no hijack and the second starts it; else
 /// `FAIL`. Before (2026-12-17) the first started the hijack.
-fn menu_use_check(game: &mut Game, install: &Install, options: &Options, tick: f32) {
+fn menu_use_check(
+    backend: &mut WgpuBackend,
+    game: &mut Game,
+    install: &Install,
+    options: &Options,
+    tick: f32,
+) -> anyhow::Result<()> {
     let mut hijacks = hijack::Hijacks::start(install, options.hijack_crew.clone());
     let mut input = Input::default();
     let config = Config::default();
@@ -8992,10 +8998,31 @@ fn menu_use_check(game: &mut Game, install: &Install, options: &Options, tick: f
             game.tick(&mut input, &config.camera, false, tick);
         }
     };
-    steps(game, &mut hijacks, &[], 60);
+    // Put there, she is held until the world round her has streamed in,
+    // which takes as long as the loads do (and only goes on while the
+    // scene is updated); until she lands her menu doesn't open. So:
+    // landed, with the hijack's prompt up.
+    let landed = |game: &Game| game.scene.player.as_ref().is_some_and(|p| p.landed);
+    let (waited, mut held) = (Instant::now(), 0);
+    while !(landed(game) && hijacks.view().is_some()) && waited.elapsed() < Duration::from_secs(60)
+    {
+        let focus = game.focus();
+        game.scene.update(backend, focus)?;
+        steps(game, &mut hijacks, &[], 1);
+        held += 1;
+    }
+    eprintln!("menu-use-check: landed beside it after {held} ticks");
+    if !landed(game) {
+        let state = game.scene.player.as_ref().map(|p| p.landing_state());
+        eprintln!(
+            "menu-use-check: FAIL she never landed: {}",
+            state.unwrap_or_default()
+        );
+        return Ok(());
+    }
     let (Some(i), Some(_)) = (beside, hijacks.view()) else {
         eprintln!("menu-use-check: FAIL no hijack in her reach");
-        return;
+        return Ok(());
     };
     game.support.grant(support::Kind::SatelliteBomb, 1, None);
     let menu = Intent {
@@ -9023,6 +9050,7 @@ fn menu_use_check(game: &mut Game, install: &Install, options: &Options, tick: f
         game.scene.vehicles[i].spec.label
     );
     eprintln!("menu-use-check: {}", if ok { "PASS" } else { "FAIL" });
+    Ok(())
 }
 
 /// With `--screenshot --drive --hijack`: puts her beside the nearest
@@ -10656,8 +10684,7 @@ fn drive_for_screenshot(
         let Some(install) = &install else {
             anyhow::bail!("--menu-use-check needs the game (--install)");
         };
-        menu_use_check(game, install, options, tick);
-        return Ok(());
+        return menu_use_check(backend, game, install, options, tick);
     }
     if options.crawl_exit_check {
         let Some(install) = &install else {
