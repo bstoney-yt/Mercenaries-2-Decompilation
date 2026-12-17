@@ -2415,6 +2415,22 @@ impl World {
         }
     }
 
+    /// The place of the loaded ground clump nearest `eye` of those `from`
+    /// to `to` metres off.
+    pub fn clump_near(&self, eye: Vec3, from: f32, to: f32) -> Option<Vec3> {
+        self.scatter
+            .values()
+            .filter_map(|s| match s {
+                Slot::Ready(clumps) => Some(clumps),
+                _ => None,
+            })
+            .flatten()
+            .flat_map(|c| &c.instances)
+            .map(|m| m.w_axis.truncate())
+            .filter(|at| (from..=to).contains(&at.distance(eye)))
+            .min_by(|a, b| a.distance(eye).total_cmp(&b.distance(eye)))
+    }
+
     /// Queues each clump mesh once, instanced at its instances in range
     /// and in view. Returns the instances drawn.
     fn draw_scatter(

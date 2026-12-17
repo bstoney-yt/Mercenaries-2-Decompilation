@@ -390,6 +390,9 @@ struct Options {
     /// nearest tree and measure flicker ([`flicker::check`]); exits 0 on a
     /// PASS, 1 on a FAIL.
     flicker_check: bool,
+    /// `--flicker-grass`: the same, looking down at the nearest ground
+    /// clump.
+    flicker_grass: bool,
     /// With `--screenshot` on foot: give her this weapon in the
     /// launcher's place without taking it up (`--slung gl`: the crate's
     /// grenade launcher on her back while the carbine is up).
@@ -1424,6 +1427,7 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
             "--pickup" => o.pickup = true,
             "--closeup" => o.closeup = true,
             "--flicker-check" => o.flicker_check = true,
+            "--flicker-grass" => o.flicker_grass = true,
             "--pda" => o.pda = true,
             "--pda-zoom" => {
                 o.pda_zoom = value()?.parse().context("--pda-zoom expects a number")?;
@@ -1782,6 +1786,7 @@ const SCREENSHOT_ONLY: &[&str] = &[
     "--pipelines-check",
     "--pipeline-warm-check",
     "--flicker-check",
+    "--flicker-grass",
     "--press-support-at",
 ];
 
@@ -4695,8 +4700,9 @@ fn screenshot_scene(
             eprintln!("behind: {line}");
         }
     }
-    if options.flicker_check {
-        let ok = flicker::check(&mut backend, &mut game, fov, aspect, out)?;
+    if options.flicker_check || options.flicker_grass {
+        let grass = options.flicker_grass;
+        let ok = flicker::check(&mut backend, &mut game, fov, aspect, out, grass)?;
         errlog::exit(if ok { 0 } else { 1 });
     }
     if let (Some(reach), Some(link)) = (options.mission_look, &link) {

@@ -143,6 +143,18 @@ fn aim(game: &Game) -> Option<(Vec3, Vec3, Option<f32>)> {
     })
 }
 
+/// Where to look from and at: from her eye to the nearest ground clump
+/// (grass, a small bush) 3 to 10 m off.
+fn aim_at_grass(game: &Game) -> Option<(Vec3, Vec3, Option<f32>)> {
+    let eye = game.scene.player.as_ref()?.character.position + Vec3::Y * 1.7;
+    let at = (game.scene.world.as_ref()).and_then(|w| w.clump_near(eye, 3.0, 10.0));
+    Some((
+        eye,
+        at.unwrap_or(eye + Vec3::X),
+        at.map(|a| a.distance(eye)),
+    ))
+}
+
 /// How much more than with the earlier sampling the game's picture may
 /// flicker (this check's choice, invented).
 const EARLIER_MARGIN: f64 = 1.1;
@@ -156,21 +168,27 @@ const SIGHT_SLACK: f32 = 3.0;
 /// slow pan at it, the game's picture flickers no more than a tenth over
 /// the same picture with the renderer's earlier texture sampling (8x
 /// anisotropic, no LOD bias), drawn from the same view in the same run.
+/// With `grass` it looks down at the nearest ground clump instead.
 pub fn check(
     backend: &mut WgpuBackend,
     game: &mut Game,
     fov: f32,
     aspect: f32,
     out: &Path,
+    grass: bool,
 ) -> anyhow::Result<bool> {
-    let Some((eye, at, tree)) = aim(game) else {
+    let (aimed, what) = match grass {
+        true => (aim_at_grass(game), "clump"),
+        false => (aim(game), "tree"),
+    };
+    let Some((eye, at, tree)) = aimed else {
         eprintln!("flicker-check: FAIL: no player to look from");
         return Ok(false);
     };
     match tree {
-        Some(d) => eprintln!("flicker-check: from {eye:.1} at a tree {d:.1} m off ({at:.1})"),
+        Some(d) => eprintln!("flicker-check: from {eye:.1} at a {what} {d:.1} m off ({at:.1})"),
         None => {
-            eprintln!("flicker-check: no tree in sight 8-60 m off; looking ahead from {eye:.1}")
+            eprintln!("flicker-check: no {what} in sight; looking ahead from {eye:.1}")
         }
     }
     let (on_foot, camera, shadows, schedule, antialias, earlier) = (
