@@ -712,6 +712,40 @@ fn fscommands_enter_frame_and_intervals_reach_the_host() {
 }
 
 #[test]
+fn delete_in_a_function_ends_the_timelines_enter_frame() {
+    // As the contract fanfare's count-up ends:
+    // count = 0; onEnterFrame = function() { count = count + 1; stop_it() };
+    // function stop_it() { delete onEnterFrame };
+    let function = |a: &mut Asm, name: &str, body: &Asm| {
+        let mut f = name.as_bytes().to_vec();
+        f.push(0);
+        f.extend(0u16.to_le_bytes());
+        f.extend((body.0.len() as u16).to_le_bytes());
+        a.act(0x9B, &f);
+        a.0.extend(&body.0);
+    };
+    let mut a = Asm::default();
+    a.set("count", |a| {
+        a.int(0);
+    });
+    let mut stop_it = Asm::default();
+    stop_it.str("onEnterFrame").op(0x3B).op(0x17);
+    function(&mut a, "stop_it", &stop_it);
+    let mut body = Asm::default();
+    body.set("count", |b| {
+        b.str("count").op(0x1C).int(1).op(0x47);
+    });
+    body.int(0).str("stop_it").op(0x3D).op(0x17);
+    a.str("onEnterFrame");
+    function(&mut a, "", &body);
+    a.op(0x1D);
+    a.op(0x07);
+    let mut rt = run(&a, Vec::new());
+    rt.step(0.35);
+    assert_eq!(number(&var(&mut rt, "count")), 1.0);
+}
+
+#[test]
 fn drawing_api_fills_a_rectangle() {
     // this.beginFill(0x00ff00, 50); moveTo(0,0); lineTo(10,0); lineTo(10,10);
     // lineTo(0,10); endFill();

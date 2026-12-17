@@ -261,6 +261,9 @@ m2-alpha [options]
                          end and log how it comes to rest
   --ragdoll-check        offscreen, no world: the ragdoll (limp body) camera
                          driven by a scripted look; ragdoll-check: PASS or
+  --fanfare-check        no world, no pictures: the contract-complete panel in
+                         the game's HUD scripts, counted up and closed with
+                         Enter (fanfare-check: PASS or FAIL)
   --sea-check            offscreen, no world: the sea over a flat bed, seen
                          along the water; what lies under it is not white
                          with foam and a shelf draws no line across it
