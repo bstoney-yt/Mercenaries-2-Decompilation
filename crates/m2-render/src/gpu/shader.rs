@@ -1060,16 +1060,13 @@ fn surface(v: Varyings, front: bool) -> vec4<f32> {
         rgb = rgb * v.color.rgb;
     }
     rgb = rgb + shine;
-    // Light the surface gives off, on top of what it reflects.
-    var glow = surface_emissive(v);
+    // Light the surface gives off, on top of what it reflects. Through its
+    // map it is as the game's shaders (051 and its kin) sum it: the map as
+    // stored times its colour, on display values.
+    let glow = surface_emissive(v);
     if materials[material_at].emissive.w > 0.5 {
-        glow = glow * spec_texel;
-    }
-    if materials[material_at].direct.w > 0.5 {
-        // A beam's as the game's shader (051) sums it: the texture as
-        // stored times its glow, on display values.
-        let shown = surface_emissive(v) * srgb_encode(spec_texel);
-        rgb = light_from_display(light_to_display(rgb) + shown);
+        let map = select(spec_texel, srgb_encode(spec_texel), frame.sun_color.a >= 0.5);
+        rgb = light_from_display(light_to_display(rgb) + glow * map);
     } else {
         rgb = rgb + glow;
     }
