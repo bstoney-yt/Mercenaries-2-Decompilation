@@ -788,7 +788,7 @@ fn layer_uv(i: u32, p: vec4<f32>) -> vec2<f32> {
 
 // A surface's colour, light included, and its alpha, before the air it is
 // seen through.
-fn surface(v: Varyings, front: bool) -> vec4<f32> {
+fn surface(v: Varyings) -> vec4<f32> {
     let ground = materials[material_at].maps.w > 0.5;
     let water = materials[material_at].water.x > 0.5;
     // Water's map is its foam, which it samples for itself below.
@@ -984,10 +984,11 @@ fn surface(v: Varyings, front: bool) -> vec4<f32> {
         rgb = (rgb * under + foam_color * foam) / max(water_alpha, 1e-4);
         water_alpha = water_alpha * clamp(0.95 * through, 0.0, 1.0);
     } else if materials[material_at].params.y > 0.5 {
+        // A back face is lit by its own normal, as its front is: none of
+        // the game's model, grass or ground pixel shaders asks which side
+        // it draws (only its refraction and composite ones read where
+        // they are on the screen, and the side comes with that).
         var n = v.normal;
-        if !front {
-            n = -n;
-        }
         if materials[material_at].maps.y > 0.5 && dot(v.tangent.xyz, v.tangent.xyz) > 1e-6 {
             // As the game decodes them: x in alpha, y in green, and z from
             // 1 - x² - 2y (linear in y, as its shaders have it).
@@ -1020,10 +1021,7 @@ fn surface(v: Varyings, front: bool) -> vec4<f32> {
             );
             return vec4<f32>(textureLoad(scene_color, at, 0).rgb * materials[material_at].emissive.rgb, 1.0);
         }
-        var surface_n = normalize(v.normal + vec3<f32>(0.0, 1e-6, 0.0));
-        if !front {
-            surface_n = -surface_n;
-        }
+        let surface_n = normalize(v.normal + vec3<f32>(0.0, 1e-6, 0.0));
         // The shadow maps (nine taps) are read only where the sun can
         // light the surface: everything shade scales is zero where it
         // can't (the sun term by N.L, the highlight only with N.L > 0).
@@ -1116,8 +1114,8 @@ fn surface(v: Varyings, front: bool) -> vec4<f32> {
 }
 
 @fragment
-fn fs_main(v: Varyings, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
-    return shaded(v, front);
+fn fs_main(v: Varyings) -> @location(0) vec4<f32> {
+    return shaded(v);
 }
 
 // An opaque or cut-out surface: the frame's alpha says where the motion
@@ -1125,14 +1123,14 @@ fn fs_main(v: Varyings, @builtin(front_facing) front: bool) -> @location(0) vec4
 // code, 0x821BFF70 and 0x821C4498: such a model is drawn with stencil 2,
 // which its blur leaves out).
 @fragment
-fn fs_solid(v: Varyings, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+fn fs_solid(v: Varyings) -> @location(0) vec4<f32> {
     let blurs = select(0.0, 1.0, (u32(v.flags) & 2u) == 0u);
-    return vec4<f32>(shaded(v, front).rgb, blurs);
+    return vec4<f32>(shaded(v).rgb, blurs);
 }
 
-fn shaded(v: Varyings, front: bool) -> vec4<f32> {
+fn shaded(v: Varyings) -> vec4<f32> {
     material_at = v.material;
-    let s = surface(v, front);
+    let s = surface(v);
     var rgb = s.rgb;
     if materials[material_at].params.w > 0.5 {
         // Per vertex as the game's, except over the sea's few huge
@@ -1177,9 +1175,9 @@ fn over_display(rgb: vec3<f32>, a: f32) -> vec4<f32> {
 // (a particle) takes its texture as stored and its vertex colour as a
 // display value; any other is its colour turned to display values.
 @fragment
-fn fs_glow(v: Varyings, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+fn fs_glow(v: Varyings) -> @location(0) vec4<f32> {
     material_at = v.material;
-    let s = surface(v, front);
+    let s = surface(v);
     var rgb = pow(max(s.rgb, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.2));
     if materials[material_at].params.y < 0.5 && materials[material_at].params.z > 0.5 {
         let t = base_sample(v.uv);
@@ -1199,9 +1197,9 @@ fn fs_glow(v: Varyings, @builtin(front_facing) front: bool) -> @location(0) vec4
 // by its alpha, as it does the frame. A beam adds its own light to it, by
 // its alpha, in display values.
 @fragment
-fn fs_cover(v: Varyings, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+fn fs_cover(v: Varyings) -> @location(0) vec4<f32> {
     material_at = v.material;
-    let s = surface(v, front);
+    let s = surface(v);
     var rgb = vec3<f32>(0.0);
     if materials[material_at].direct.w > 0.5 {
         rgb = s.rgb;
