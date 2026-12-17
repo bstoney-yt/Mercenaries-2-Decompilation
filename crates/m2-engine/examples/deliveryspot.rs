@@ -21,7 +21,7 @@ use std::path::Path;
 use m2_assets::layer::{Layer, TEMPLATE_DB_TYPE};
 use m2_assets::{model::Model, ucfx::Ucfx};
 use m2_engine::heli_pilot::{HeliPilot, Sight, Slung};
-use m2_engine::physics::{LINK_MASS, LINK_RADIUS, MIN_LINKS_TO_HOOK};
+use m2_engine::physics::{LINK_RADIUS, MIN_LINKS_TO_HOOK};
 use m2_engine::tuning::{DAMAGE_TABLE, DAMAGE_TABLE_TYPE, DamageTable, PilotTuning};
 use m2_engine::world::{WorldIndex, square_distance, terrain_cell};
 use m2_engine::{CatalogueEntry, CollisionShape, Install, Physics, StaticKey, VehicleSpec};
@@ -195,7 +195,7 @@ fn fly(
     let (lo, hi) = spec.hull;
     let size = (hi.y - lo.y, (hi.x - lo.x).max(hi.z - lo.z));
     let cable = p
-        .add_cable(heli, Vec3::new(0.0, lo.y, 0.0), LINK_RADIUS, LINK_MASS)
+        .add_cable(heli, Vec3::new(0.0, lo.y, 0.0), LINK_RADIUS)
         .expect("cable");
     p.cable_pay_out(cable, MIN_LINKS_TO_HOOK);
     let hook = p.cable_hook(cable).expect("hook");

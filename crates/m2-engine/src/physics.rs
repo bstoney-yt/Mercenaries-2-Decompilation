@@ -41,7 +41,7 @@ use crate::vehicle::VehicleSpec;
 use rapier3d::prelude as r;
 
 mod winch_cable;
-pub use winch_cable::{CARGO_TILT, CableId, HALF_LINK, LINK_MASS, LINK_RADIUS, MIN_LINKS_TO_HOOK};
+pub use winch_cable::{CARGO_TILT, CableId, HALF_LINK, LINK_RADIUS, MIN_LINKS_TO_HOOK};
 
 /// Steepest slope a character walks up, radians, when its template gives
 /// none: `ImpassableSlopeAngle`'s registered 60 degrees (0x823EAE98),
