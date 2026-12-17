@@ -725,8 +725,9 @@ sender) and `DieAnimatedRagdoll`.
 > **Status 2026-12-11: done.** The on-foot camera's place, look-at,
 > stance offsets and their 0.85 easing are the 360's (0x824C5520,
 > 0x824C3158; `Player::foot_rig`, #920, [camera.md](camera.md)); its
-> clearance is the 360's nine-ray sweep with the 0.2 m floor in place of
-> the invented 0.6 m (`camera_clear`, from #1056), and the aim assist is
+> clearance is the 360's nine-ray sweep in place of
+> the invented 0.6 m (`camera_clear`, from #1056), kept off her body by
+> the 360's own rays at it (2026-12-16, #1519), and the aim assist is
 > on main (#1066). The text below is the original finding.
 
 1. **Original:** *Unknown.* Vehicles read `CameraOffset` from their
