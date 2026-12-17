@@ -1674,6 +1674,14 @@ impl Props {
         true
     }
 
+    /// Whether `entity` stands fixed for good because the disposer had no
+    /// place for it and it has no wreck to show
+    /// ([`admit_loose`](Self::admit_loose)): running into it doesn't bring
+    /// it down.
+    pub fn stands_refused(&self, entity: u32) -> bool {
+        self.refused.contains(&entity) && !self.has_wreck(entity)
+    }
+
     /// A blast threw the island's placed object `i` (a body of its own):
     /// the disposer holds it as it holds props (`first` its first body,
     /// `half` half its box's diagonal).
@@ -5019,6 +5027,24 @@ mod tests {
         assert!(!props.admit_loose(&mut physics, 17), "refused for good");
         assert!(props.admit_loose(&mut physics, 18), "a new one is taken");
         assert!(props.admit_loose(&mut physics, 1), "one held stays held");
+    }
+
+    // A vehicle running into a refused prop is told it stands, every time
+    // (#1528: told it broke, the jeep kept 23 m/s for 23 ticks into two more
+    // barricades and went up at 8 m/s).
+    #[test]
+    fn a_refused_prop_run_into_stands() {
+        let mut physics = crate::npc::tests::ground();
+        let mut props = Props::default();
+        for e in 1..=17 {
+            props.admit_loose(&mut physics, e);
+        }
+        assert!(props.stands_refused(17) && !props.stands_refused(1));
+        for _ in 0..3 {
+            let broke = props.wreck_crashed(&mut physics, 17, |_| (Vec3::Z * 23.0, Vec3::ZERO));
+            assert!(!broke);
+            assert!(!props.fallen.contains(&17));
+        }
     }
 
     #[test]

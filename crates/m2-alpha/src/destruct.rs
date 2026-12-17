@@ -642,6 +642,12 @@ impl Destruction {
         let health = durability.health;
         let scale = Self::cell(world, template, kind, unrowed);
         let hit = damage * scale;
+        // One the disposer refused stands fixed whatever runs into it.
+        if let (StaticKey::Entity(e), Cause::Crash { .. }) = (key, cause)
+            && props.stands_refused(e)
+        {
+            return false;
+        }
         // A crash counts only past 1 once the cell has scaled it (the 360's
         // 0x82287CF8, as [`m2_engine::durability::crash_damage`]).
         let least = match cause {
@@ -726,18 +732,19 @@ impl Destruction {
                         if broke {
                             props.destroy_parts(e, route::destroy_message(1, kind));
                         }
-                        broke
                     }
                     Cause::Crash { velocity, mass, .. } => {
                         let broke = props.wreck_crashed(&mut world.physics, e, |shifted| {
                             crate::game::flung(velocity, mass, shifted)
                         });
-                        if broke {
-                            props.destroy_parts(e, route::DESTROY_MSG);
+                        if !broke {
+                            // The disposer had no place for it: it stands.
+                            self.brought_down.remove(&e);
+                            return false;
                         }
-                        broke
+                        props.destroy_parts(e, route::DESTROY_MSG);
                     }
-                };
+                }
                 if let (Some(k), Some(c)) = (sound, props.centre(e)) {
                     let k = cause.heard(world.index.template_db.sound_table.as_ref(), k);
                     self.heard.push((c, k));
@@ -1061,10 +1068,24 @@ impl Destruction {
             let loose = props.loose_mass(&world.physics, e).is_some();
             match vehicle.does(key, crash, loose) {
                 Some(Crashed::Down(_)) => {
+                    // One the disposer has no place for stays up and holds
+                    // the vehicle as a wall does. Told as down, it gave the
+                    // vehicle its speed back every tick it was touched, into
+                    // whatever stood behind it, until the overlap threw it
+                    // (#1528).
+                    let layer = props.layer(e).unwrap_or("a layer not noted").to_owned();
+                    if !props.wreck_crashed(&mut world.physics, e, |shifted| {
+                        crate::game::flung(vehicle.velocity, vehicle.mass, shifted)
+                    }) {
+                        if touched.contains(&key) && self.held.insert(key) {
+                            eprintln!("{}", held(world, key, model, template, crash, vehicle));
+                        }
+                        continue;
+                    }
                     eprintln!(
                         "destruct: prop {e:#x} ({model:08x}, of {}) at {position:.1} run into \
                          ({:?}) by a {:.0} kg vehicle at {:.1} m/s; {}",
-                        props.layer(e).unwrap_or("a layer not noted"),
+                        layer,
                         crash.map(|c| c.how),
                         vehicle.mass,
                         vehicle.velocity.length(),
@@ -1075,9 +1096,6 @@ impl Destruction {
                         self.heard.push((position, k));
                     }
                     self.throws_up(world, template, position);
-                    props.wreck_crashed(&mut world.physics, e, |shifted| {
-                        crate::game::flung(vehicle.velocity, vehicle.mass, shifted)
-                    });
                     out.push(Crashed::Down(key));
                 }
                 Some(c) => out.push(c),
@@ -1134,10 +1152,10 @@ impl Destruction {
                 vehicle.velocity.length(),
                 break_sound(world, template, self.in_crash.then_some(self.crashing))
             );
-            props.wreck_part(&mut world.physics, e, k, |shifted| {
+            let broke = props.wreck_part(&mut world.physics, e, k, |shifted| {
                 crate::game::flung(vehicle.velocity, vehicle.mass, shifted)
             });
-            if !out.contains(&Crashed::Down(key)) {
+            if broke && !out.contains(&Crashed::Down(key)) {
                 out.push(Crashed::Down(key));
             }
         }
