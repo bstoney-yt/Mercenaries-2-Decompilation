@@ -7608,7 +7608,8 @@ fn mission_for_screenshot(
         lap.mark("loop: late hud");
         // After the contract (--after-contract) the game's HUD runs too:
         // the flow waits on its fanfare closing.
-        let boxed_now = options.dialog_shots && (late_hud.is_some() || link.dialog_open());
+        let boxed_now = (options.dialog_shots || options.dialog_keys.is_some())
+            && (late_hud.is_some() || link.dialog_open());
         if options.hud_play || contract_done.is_some() || boxed_now {
             let (hud, settings) = late_hud.get_or_insert_with(|| {
                 let mut hud = ui::Hud::new();
@@ -7625,6 +7626,7 @@ fn mission_for_screenshot(
             // She presses Enter every four seconds, as a player would to
             // close the contract's fanfare.
             if i % (4.0 / tick).round() as u32 == 0
+                && (options.dialog_keys.is_none() || !link.dialog_open())
                 && (options.store_keys.is_empty() || store_up == 0.0)
                 && (contract_done.is_some() || !options.hud_play)
             {
