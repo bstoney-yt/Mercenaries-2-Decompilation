@@ -1691,7 +1691,7 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
     }
     // Launched plainly (only where the game is, the window and settings
     // named): the whole game, as `--alpha`.
-    const PLAIN: [&str; 24] = [
+    const PLAIN: [&str; 25] = [
         "--install",
         "--config",
         "--gpu",
