@@ -228,7 +228,8 @@ pub struct Reflection {
 /// Light a surface gives off.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Emissive {
-    /// Linear RGB scale.
+    /// RGB scale: of the map as stored, on display values, where the
+    /// frame's light is summed in them; else linear.
     pub color: [f32; 3],
     /// Per-texel colour, sampled with the base map's coordinates; takes
     /// the specular map's place, so a material has one or the other.

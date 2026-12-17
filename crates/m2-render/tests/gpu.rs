@@ -225,6 +225,47 @@ fn draws_a_textured_unlit_quad() {
     assert_eq!(pixel(&rgba, 40, 24), [0, 255, 0, 255], "scrolled u 0, top");
 }
 
+/// The game's shaders (051 and its kin) add a glow map's texels as stored
+/// times the glow's colour: 0x33 doubled shows 0x66, not the 0x49 that
+/// doubling its light would.
+#[test]
+fn glow_maps_add_up_in_display_values() {
+    let Some(mut b) = backend() else { return };
+    let (vb, ib) = quad(&mut b);
+    let mut solid = |c: u8| {
+        let desc = TextureDesc {
+            width: 1,
+            height: 1,
+            format: TextureFormat::Rgba8Srgb,
+        };
+        b.create_texture(&desc, &[&[c, c, c, 255]]).unwrap()
+    };
+    let (base, map) = (solid(0), solid(0x33));
+    b.set_material(
+        MaterialId(1),
+        &MaterialDesc {
+            texture: Some(base),
+            emissive: Some(m2_render::Emissive {
+                color: [2.0, 1.0, 10.0],
+                map: Some(map),
+            }),
+            ..MaterialDesc::default()
+        },
+    )
+    .unwrap();
+    let mut v = view();
+    v.lighting.gamma_light = true;
+    b.begin_frame(&v).unwrap();
+    b.draw(&draw(vb, ib, 1, Mat4::IDENTITY)).unwrap();
+    b.end_frame().unwrap();
+    let p = pixel(&b.read_pixels().unwrap(), 32, 32);
+    for (shown, want) in p.into_iter().zip([0x66u8, 0x33, 255]) {
+        // The frame keeps light as a 2.2 power and shows it through the sRGB
+        // curve: up to 4 apart in the darks.
+        assert!(shown.abs_diff(want) <= 4, "{p:x?}");
+    }
+}
+
 #[test]
 fn culls_counter_clockwise_faces_unless_double_sided() {
     let Some(mut b) = backend() else { return };
