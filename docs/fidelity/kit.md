@@ -63,6 +63,14 @@ weapons' models are shown again too (`RuntimeInventory_Create`).
 0x823252E0): disabling clears the thrown choice, sets flag 0x10 and puts
 the guns away; enabling clears the flag and brings the secondary back if
 there is no primary. In a networked game it also sends a message.
+It stows by calling what the clips' stow event does (0x8228E250) itself,
+so no stow or take-up clip plays. With the weapons away a person holds
+the table's unarmed class (0xD20EC345, the class the query 0x828011C0
+gives someone holding nothing), and its rows pose them: each hero has
+idle, walk, jog, run and sprint rows of their own in it, and the jumps
+and the run stop resolve too. Ported: `held::InHand::NOTHING`, taken
+while the player is `holstered`; `examples/heroactions.rs` lists the
+rows.
 
 ### Reloading (`Weapon_CanReload`, 0x82284FA0)
 

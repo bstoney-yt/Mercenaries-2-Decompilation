@@ -162,7 +162,7 @@ the handlers are Traced.
 | — / `releasegrenade` | 42 | weapon handler | Fires (throws) the held weapon. |
 | — / `destroyexplosiveprop` | 42 | none | Does nothing: its hash (0xA22FBEA5) is built nowhere in the 360 program (the same search finds `createexplosiveprop`'s one use in the weapon handler) and no script in `vz.wad` names it. The item in hand goes with the throw instead. |
 | — / `reloadweapon` | 34 | weapon handler | The reload finishes (0x822853F8). |
-| — / `createexplosiveprop` | 23 | weapon handler | `Thrown_SpawnInHand`: the thrown weapon's template appears on her hand's attach point (left 0xFA761573 when its `bCook` bit 0x40 is set, else right 0xF450ED0D) and is the object the throw lets go. Ported: drawn there until thrown (`combat::HeldItem`). |
+| — / `createexplosiveprop` | 23 | weapon handler | `Thrown_SpawnInHand`: the thrown weapon's template appears on her hand's attach point (left 0xFA761573 when its `bCook` bit 0x40 is set, else right 0xF450ED0D) and is the object the throw lets go. Ported: drawn there until thrown (`combat::HeldItem`). The grab clips have it 0.01 s in, so a clip laid over the upper body plays from its very start. |
 | — / `weaponcreatemag`, `weapondestroymag` | 18 each | weapon handler → `Weapon_OnAnimEvent` | The weapon moves to the left hand and back ([kit.md](kit.md)). |
 | — / `stowweaponright`, `stowweaponleft` | 14 each | weapon handler | Stow (0x8228E250). |
 | — / `equipweaponright`, `equipweaponleft` | 14 each | weapon handler | `Inventory_ResetPrimary`. |
