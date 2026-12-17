@@ -8494,6 +8494,7 @@ mod tests {
             seats: vec![driver],
             entrances: vec![entrance(0xbb76_35ae), entrance(0x004f_a930)],
             turrets: Vec::new(),
+            couplings: Vec::new(),
             doors: Vec::new(),
         };
         let (out, into) = (Vec3::new(-0.92, 0.9, -3.45), Vec3::new(1.2, 0.9, -2.0));

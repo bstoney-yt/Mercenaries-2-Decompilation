@@ -2307,10 +2307,10 @@ impl Game {
                 {
                     let goal = Combat::aim_point(physics, &scene.people, player, v.id);
                     v.aims.resize(v.spec.aimers.len(), (0.0, 0.0));
-                    let want = v.spec.aim_toward(k, at, v.turret, goal);
                     let m = self.combat.turret_motion.entry(i).or_default();
                     m.aim_rates.resize(v.spec.aimers.len(), 0.0);
-                    v.aims[k] = v.spec.aimers[k].step(v.aims[k], &mut m.aim_rates[k], want, dt);
+                    v.spec
+                        .lay_aimer(k, &mut v.aims, &mut m.aim_rates, at, v.turret, goal, dt);
                 }
                 let aimed = player.driving.and_then(|i| {
                     let v = scene.vehicles.get(i).filter(|v| !v.wrecked)?;
@@ -2408,6 +2408,22 @@ impl Game {
                             physics.aim_gun(id, v.gun);
                             v.gun = physics.gun_pitch(id).unwrap_or(v.gun);
                         }
+                    }
+                    // What is coupled to it (an M2A3's launcher) follows.
+                    if let Some(name) = v.spec.main_turret_name() {
+                        let goal = Combat::aim_point(physics, &scene.people, player, v.id);
+                        let m = self.combat.turret_motion.entry(i).or_default();
+                        v.aims.resize(v.spec.aimers.len(), (0.0, 0.0));
+                        m.aim_rates.resize(v.spec.aimers.len(), 0.0);
+                        v.spec.follow_turret(
+                            name,
+                            &mut v.aims,
+                            &mut m.aim_rates,
+                            at,
+                            v.turret,
+                            goal,
+                            dt,
+                        );
                     }
                 }
             } else {

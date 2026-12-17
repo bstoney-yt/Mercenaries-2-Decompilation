@@ -7433,13 +7433,19 @@ impl Combat {
             let laid = match v.spec.aimer_of_seat(seats[seat]) {
                 Some(a) => {
                     v.aims.resize(v.spec.aimers.len(), (0.0, 0.0));
-                    let want = v.spec.aim_toward(a, body, v.turret, at);
                     let tm = self.turret_motion.entry(i).or_default();
                     tm.aim_rates.resize(v.spec.aimers.len(), 0.0);
                     tm.centring.resize(v.spec.aimers.len(), false);
                     tm.centring[a] = false;
-                    let now = v.spec.aimers[a].step(v.aims[a], &mut tm.aim_rates[a], want, dt);
-                    v.aims[a] = now;
+                    let want = (v.spec).lay_aimer(
+                        a,
+                        &mut v.aims,
+                        &mut tm.aim_rates,
+                        body,
+                        v.turret,
+                        at,
+                        dt,
+                    );
                     let margin = m2_engine::weapons::ai_turret_margin(m.weapon.aim_ai);
                     v.spec.aimers[a].record.reaches(want, margin)
                 }
@@ -7705,13 +7711,19 @@ impl Combat {
                 let laid = match aimer {
                     Some(a) => {
                         v.aims.resize(v.spec.aimers.len(), (0.0, 0.0));
-                        let want = v.spec.aim_toward(a, body, v.turret, at);
                         let tm = self.turret_motion.entry(i).or_default();
                         tm.aim_rates.resize(v.spec.aimers.len(), 0.0);
                         tm.centring.resize(v.spec.aimers.len(), false);
                         tm.centring[a] = false;
-                        let now = v.spec.aimers[a].step(v.aims[a], &mut tm.aim_rates[a], want, dt);
-                        v.aims[a] = now;
+                        let want = (v.spec).lay_aimer(
+                            a,
+                            &mut v.aims,
+                            &mut tm.aim_rates,
+                            body,
+                            v.turret,
+                            at,
+                            dt,
+                        );
                         let margin = m2_engine::weapons::ai_turret_margin(aim_ai);
                         v.spec.aimers[a].record.reaches(want, margin)
                     }
