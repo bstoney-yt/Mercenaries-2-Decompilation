@@ -1082,6 +1082,20 @@ fn within(keep: &[Keep], at: Vec3) -> bool {
     keep.is_empty() || keep.iter().any(|k| k.holds(at))
 }
 
+/// How long a contract takes to watch its bounds, seconds. From the
+/// logs: PmcCon018's region came under watch 10 s after its start, each
+/// time; the rest is slack (invented).
+const BOUNDS_COME: f32 = 12.0;
+
+/// Whether a contract begun `since` seconds ago may still put her within
+/// bounds (`keep`: those watched now). PmcCon018 hands her two strikes to
+/// call from a roof and watches its edge 10 s on: gone for its marker at
+/// once (the 12-17 nightly), she was off the roof by then and the contract
+/// was cancelled; kept in, her goal is held at the edge and she strikes.
+fn bounds_to_come(since: Option<f32>, keep: &[Keep]) -> bool {
+    keep.is_empty() && since.is_some_and(|t| t < BOUNDS_COME)
+}
+
 /// Where she steps to: outside every region in `keep`, the nearest one's
 /// middle (at her height); with her fire locked by the scripts
 /// (`locked`), the nearest kept region she is outside of, though others
@@ -1308,6 +1322,8 @@ pub struct Autoplay {
     /// (she is held at their edge): other actions may take over meanwhile
     /// (PmcCon018: its marker 106 m out, she stood at the edge 540 s).
     pub(crate) held_since: Option<f32>,
+    /// When the contract she is on began, by [`clock`](Self::clock).
+    contract_since: Option<f32>,
     /// When she last said she was stepping into a kept region.
     step_in_said: Option<f32>,
     /// Where she is swimming to climb out of the water (see [`landing`]).
@@ -1716,7 +1732,8 @@ impl Autoplay {
         }
         let chosen = self
             .choose(game, marks)
-            .map(|c| self.by_hq_exit(game.focus(), c));
+            .map(|c| self.by_hq_exit(game.focus(), c))
+            .map(|c| self.once_bounded(game, c));
         let changed = match (&chosen, &self.goal) {
             // A hold for another reason (out of the HQ, then its own
             // starter) is a new goal for the log (b3s logged the first
@@ -2397,6 +2414,30 @@ impl Autoplay {
             }
         }
         keep
+    }
+
+    /// The contract she is on changed: to another (`on`), or to none.
+    pub fn contract_changed(&mut self, on: bool) {
+        self.contract_since = on.then_some(self.clock);
+    }
+
+    /// The goal chosen (`chosen`), put off while [`bounds_to_come`].
+    fn once_bounded(&self, game: &Game, chosen: (Goal, String)) -> (Goal, String) {
+        let on_foot = (game.scene.player.as_ref()).is_some_and(|p| p.driving.is_none());
+        if matches!(chosen.0, Goal::Reach { .. })
+            && on_foot
+            && strike_line(&game.support.entries()).is_some()
+            && bounds_to_come(self.contract_since.map(|t| self.clock - t), &self.keep)
+        {
+            return (
+                Goal::Hold,
+                format!(
+                    "a strike in hand and no bounds watched yet, waiting for them before {}",
+                    chosen.1
+                ),
+            );
+        }
+        chosen
     }
 
     /// The goal chosen (`chosen`), by way of the HQ's exit when she is in
@@ -9875,6 +9916,17 @@ mod tests {
         );
         // Inside both, locked or not: nowhere.
         assert_eq!(step_in_point(&both, inside, true), None);
+    }
+
+    /// A contract just begun may still put her within bounds (PmcCon018's
+    /// come under watch 10 s in); with them watched, some time on, or off
+    /// a contract, nothing is waited for.
+    #[test]
+    fn a_new_contracts_bounds_are_waited_for() {
+        assert!(bounds_to_come(Some(0.0), &[]) && bounds_to_come(Some(10.0), &[]));
+        assert!(!bounds_to_come(Some(10.0), &[square(50.0)]));
+        assert!(!bounds_to_come(Some(BOUNDS_COME), &[]));
+        assert!(!bounds_to_come(None, &[]));
     }
 
     /// PmcCon018: kept within its boundary, a goal beyond it is brought
