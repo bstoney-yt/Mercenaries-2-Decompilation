@@ -799,8 +799,10 @@ fn surface(v: Varyings) -> vec4<f32> {
         base.a = base.a * v.color.a;
     }
     if !ground && materials[material_at].ground.y > 0.0 {
-        // `clip.w` is 1 / the view depth here.
-        base.a = base.a * clamp((materials[material_at].ground.x - 1.0 / v.clip.w) * materials[material_at].ground.y, 0.0, 1.0);
+        // Not from `clip.w`: WGSL has 1 / the view depth there, but
+        // Direct3D gives the depth itself.
+        let depth = dot(v.world_pos - frame.eye.xyz, frame.view_dir.xyz);
+        base.a = base.a * clamp((materials[material_at].ground.x - depth) * materials[material_at].ground.y, 0.0, 1.0);
     }
     // The 360's alpha test passes alpha above its reference only (func
     // GREATER); a cutoff of 0 tests nothing.
