@@ -179,13 +179,21 @@ pub struct PilotTuning {
     pub search_radius: f32,
     pub search_height: f32,
     pub search_time: f32,
-    /// `LandingSlopeTolerance` (1), `OuterHeightTolerance` (-1: taken
-    /// from the template's other records, at least 1.5, 0x822BCC08).
+    /// `LandingSlopeTolerance` (1), `OuterHeightTolerance` (-1: under 0,
+    /// the height of its highest rotor, at least 1.5:
+    /// [`landing_outer`](Self::landing_outer)).
     pub landing_slope: f32,
     pub outer_height: f32,
     /// `FlyoverAttackRate` (20).
     pub flyover_rate: f32,
+    /// Its template's `Rotor` records' hardpoints (field 0), by name hash;
+    /// 0 past the last.
+    pub rotors: [u32; 4],
 }
+
+/// The least outer height tolerance a helicopter without its own is
+/// given ([`PilotTuning::landing_outer`], 0x820BB6AC).
+pub const LANDING_OUTER_LEAST: f32 = 1.5;
 
 impl PilotTuning {
     /// The schema's defaults (0x823EF200).
@@ -199,7 +207,27 @@ impl PilotTuning {
         landing_slope: 1.0,
         outer_height: -1.0,
         flyover_rate: 20.0,
+        rotors: [0; 4],
     };
+
+    /// The outer height tolerance its landing search is given. From the
+    /// 360 code: the pilot's set-up (0x822BCC08) keeps its
+    /// `OuterHeightTolerance` unless it is under 0; then it takes 1.5
+    /// (0x820BB6AC), raised to the height in its model of each hardpoint
+    /// its `Rotor` records name (store 0x83651464, each looked up by
+    /// 0x8241E478; the hardpoint's place +0x34). `height_of` gives a
+    /// hardpoint's height by name hash. `Ai.HeliDropZoneInfo`
+    /// (0x823127A8) reports the same, as its outer height tolerance.
+    pub fn landing_outer(&self, height_of: impl Fn(u32) -> Option<f32>) -> f32 {
+        if self.outer_height >= 0.0 {
+            return self.outer_height;
+        }
+        self.rotors
+            .iter()
+            .filter(|&&h| h != 0)
+            .filter_map(|&h| height_of(h))
+            .fold(LANDING_OUTER_LEAST, f32::max)
+    }
 }
 
 /// A helicopter's handling from its record in `table`
@@ -2221,6 +2249,7 @@ pub fn read(db: &Layer<'_>, damage: Option<&DamageTable>) -> HashMap<u32, Vehicl
     let heli = Table::new(db, "_HelicopterPhysics");
     let heli_ai = Table::new(db, "_HelicopterPhysicsAi");
     let pilot = Table::new(db, "AiHelicopter");
+    let rotor = Table::new(db, "Rotor");
     let heli_camera = Table::new(db, "CameraHelicopter");
     let car_link = Table::new(db, "CameraCarPresetLink");
     let car_preset = Table::new(db, "CameraCarPreset");
@@ -2496,6 +2525,15 @@ pub fn read(db: &Layer<'_>, damage: Option<&DamageTable>) -> HashMap<u32, Vehicl
                         landing_slope: f("LandingSlopeTolerance", d.landing_slope),
                         outer_height: f("OuterHeightTolerance", d.outer_height),
                         flyover_rate: f("FlyoverAttackRate", d.flyover_rate),
+                        rotors: {
+                            let mut out = [0; 4];
+                            for (o, r) in out.iter_mut().zip(rotor.of_template(id)) {
+                                *o = r
+                                    .get(..4)
+                                    .map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+                            }
+                            out
+                        },
                     })
                 })(),
                 boat: (|| {
@@ -2821,6 +2859,35 @@ mod tests {
     }
 
     use super::*;
+
+    // 0x822BCC08: a helicopter whose template sets no outer height
+    // tolerance (under 0) lands with its highest rotor's height, at least
+    // 1.5; one that sets one keeps it. The Ka29b's rotors stand 4.90 and
+    // 3.75 m up its model, so its search allows 4.90 (the port took 1.5,
+    // and failed every ChiCon051 delivery by the outpost's buildings).
+    #[test]
+    fn a_helicopters_landing_tolerance_is_its_highest_rotor() {
+        let ka29 = PilotTuning {
+            rotors: [0xb366_b8c7, 0x5974_8439, 0, 0],
+            ..PilotTuning::DEFAULT
+        };
+        let heights = |h| match h {
+            0xb366_b8c7 => Some(4.898),
+            0x5974_8439 => Some(3.748),
+            _ => None,
+        };
+        assert!((ka29.landing_outer(heights) - 4.898).abs() < 1e-6);
+        // Low rotors, or none found in its model: 1.5.
+        assert_eq!(ka29.landing_outer(|_| Some(1.0)), LANDING_OUTER_LEAST);
+        assert_eq!(ka29.landing_outer(|_| None), LANDING_OUTER_LEAST);
+        assert_eq!(PilotTuning::DEFAULT.landing_outer(heights), 1.5);
+        // Its own, even under 1.5, as authored.
+        let own = PilotTuning {
+            outer_height: 0.5,
+            ..ka29
+        };
+        assert_eq!(own.landing_outer(heights), 0.5);
+    }
 
     // The PIT manoeuvre's grip (0x8219BDC8): just after a strike the far
     // axle's friction is its gain (0 by default), after 0.5 s

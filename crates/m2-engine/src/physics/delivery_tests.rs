@@ -82,6 +82,7 @@ fn alouette() -> VehicleSpec {
                 landing_slope: 4.0,
                 outer_height: -1.0,
                 flyover_rate: 20.0,
+                rotors: [0; 4],
             }),
             ..Default::default()
         },
@@ -393,4 +394,155 @@ fn an_ai_helicopters_cable_link_under_the_ground_rises_through_it() {
 fn the_players_helicopter_keeps_ordinary_ground_contact() {
     let (y, hook) = lift_from_under(false);
     assert!(hook.y < 0.0, "rose to {y}, hook {hook}");
+}
+
+/// The Huey a pickup comes in, `UH1 Transport (PMC)`: its template's mass
+/// and its AI's handling. The [`alouette`] here is too light for it: 32
+/// links of cable weigh 10 t.
+fn huey() -> VehicleSpec {
+    let mut spec = alouette();
+    spec.hull = (Vec3::new(-8.8, 0.0, -8.9), Vec3::new(8.7, 5.76, 8.4));
+    spec.bounds = spec.hull;
+    spec.mass = 8000.0;
+    spec.tuning.mass = Some(8000.0);
+    spec.tuning.flight_ai = Some(FlightTuning {
+        climb: 20.0,
+        forward: 30.0,
+        sideways: 10.0,
+        forward_accel: 0.5,
+        sideways_accel: 1.0,
+        yaw: 2.0,
+        yaw_accel: 20.0,
+        yaw_damp: 15.0,
+        pitch: 0.5,
+        pitch_accel: 1.5,
+        roll_forward: 0.0,
+        roll_side: 0.0,
+        roll_accel: 1.0,
+        low_speed_yaw: 1.5,
+        low_speed: 0.0,
+        high_speed_yaw_loss: 0.0,
+        bank_speed: 0.0,
+        roll_bank: 0.0,
+        bank_yaw: 0.0,
+        no_input_inertia: 0.0,
+    });
+    spec
+}
+
+/// Flies a pickup (`HeliPickup`, 0x822AFF88) of a 900 kg crate standing
+/// 150 m off, its winch paid out as it goes and its magnet looking by
+/// [`crate::winch::magnet`]: when the magnet took it, when the pilot was
+/// done, and how far over the ground the crate was then.
+fn pick_up(start: Vec3, stands: Vec3) -> (Option<f32>, Option<(f32, f32)>) {
+    use crate::heli_pilot::PickUp;
+    use crate::winch::{Magnet, MagnetCandidate, Winch, WinchParams, WinchState, magnet};
+    let mut p = Physics::new();
+    p.add_static(
+        StaticKey::Cell(1),
+        &CollisionShape::cuboid(Vec3::new(500.0, 5.0, 500.0)),
+        Vec3::new(0.0, -5.0, 0.0),
+        Quat::IDENTITY,
+    );
+    let half = Vec3::new(0.6, 0.5, 0.6);
+    let middle = stands + Vec3::Y * half.y;
+    let key = StaticKey::Entity(7);
+    p.add_static(key, &CollisionShape::cuboid(half), middle, Quat::IDENTITY);
+    p.step(DT);
+    let spec = huey();
+    let heli = p.add_vehicle_turned(&spec, start, Quat::IDENTITY);
+    p.set_ai_pilot(heli, true);
+    p.start_rotor(heli);
+    let mut pilot = HeliPilot::new(spec.tuning.pilot.unwrap(), &spec.tuning.flight_ai.unwrap());
+    let (lo, hi) = spec.hull;
+    let size = (hi.y - lo.y, (hi.x - lo.x).max(hi.z - lo.z));
+    let params = WinchParams::default();
+    let mut winch = Winch::new(&params);
+    winch.state = WinchState::Deployed;
+    let cable = p
+        .add_cable(heli, Vec3::ZERO, LINK_RADIUS, LINK_MASS)
+        .unwrap();
+    let mut held: Option<(f32, DebrisId)> = None;
+    for i in 0..(LONGEST / DT) as usize {
+        let t = i as f32 * DT;
+        let out = winch.step_state(DT).add;
+        if out > 0 {
+            p.cable_pay_out(cable, out);
+        }
+        let m = p.vehicle_transform(heli).unwrap();
+        let (_, turn, at) = m.to_scale_rotation_translation();
+        let v = p.vehicle_velocity(heli);
+        let hook = p.cable_hook(cable);
+        if let (None, Some(hook)) = (held, hook) {
+            let top = middle + Vec3::Y * half.y;
+            let candidate = MagnetCandidate {
+                id: 0,
+                at: top,
+                near: top.distance(hook) <= params.magnet_radius * crate::winch::MAGNET_SEARCH,
+                eligible: true,
+            };
+            let radius = params.magnet_radius;
+            let found = magnet(&winch, t, radius, hook, at, &[candidate]);
+            if matches!(found, Some(Magnet::Takes(..))) {
+                let piece = LoosePiece::block(None, Vec3::ZERO, half, 2000.0);
+                let d = p.add_prop_body(&piece, Mat4::from_translation(middle), false);
+                assert!(p.cable_attach_debris(cable, d, Vec3::Y * half.y));
+                p.remove_static(key);
+                winch.cargo = true;
+                held = Some((t, d));
+            }
+        }
+        let load_at = held.map(|(_, d)| p.debris_place(d).unwrap().w_axis.truncate());
+        pilot.load = load_at.map(|at| Slung {
+            at,
+            below: crate::heli_pilot::slung_below(params.length, half * 2.0),
+            under: true,
+            velocity: v,
+            mass: 2000.0,
+        });
+        pilot.cable = hook.filter(|_| held.is_none()).map(|h| (h, params.length));
+        pilot.airborne = p.helicopter_airborne(heli).unwrap_or(true);
+        let ground = p.ground_under(heli, at);
+        pilot.sense(at, turn, v, ground, DT);
+        let (stick, how) = {
+            let mut sight = Sight {
+                physics: &p,
+                own: heli,
+                trees: None,
+            };
+            let holding = held.map(|_| true);
+            let half_wide = size.1 * 0.5;
+            pilot.pick_up(
+                middle,
+                params.length,
+                holding,
+                half_wide,
+                size,
+                &mut sight,
+                DT,
+            )
+        };
+        if how == PickUp::Done {
+            return (held.map(|h| h.0), load_at.map(|at| (t, at.y - half.y)));
+        }
+        p.pilot_helicopter(heli, stick);
+        p.step(DT);
+    }
+    (held.map(|h| h.0), None)
+}
+
+// Sent for a crate, it brings its hook down on it, the magnet takes it
+// and it climbs off with it. With nothing on its winch a delivery flies
+// on past (JetCon001's bunker busters, 2026-12-15).
+#[test]
+fn a_pickup_takes_what_it_came_for_up() {
+    for (start, stands) in [
+        (Vec3::new(0.0, 60.0, 0.0), Vec3::new(0.0, 0.0, 150.0)),
+        (Vec3::new(0.0, 60.0, 0.0), Vec3::new(-100.0, 0.0, -60.0)),
+        (Vec3::new(0.0, 12.0, 0.0), Vec3::new(20.0, 0.0, 30.0)),
+    ] {
+        let (held, done) = pick_up(start, stands);
+        let (t, up) = done.unwrap_or_else(|| panic!("to {stands}: held {held:?}, never done"));
+        assert!(t < 60.0 && up > 3.0, "to {stands}: {t} s, {up} m up");
+    }
 }

@@ -64,8 +64,10 @@ pub(crate) fn install(
     add(&net, "IsOnlineConnected", |_, _, _| {
         one(Value::Boolean(false))
     })?;
-    add(&net, "HasPlayerUnlockedCode", |_, _, _| {
-        one(Value::Boolean(false))
+    // The online code for the second outfit (0x8232DE30): never redeemed
+    // here, but the costume cheat stands in for it.
+    add(&net, "HasPlayerUnlockedCode", |_, lua, _| {
+        one(Value::Boolean(crate::console_cheats::costume_code(lua)))
     })?;
     let player = lib("Player")?;
     add(&player, "SetInPmc", set_in_pmc)?;
@@ -180,14 +182,16 @@ fn get_local_player_id(_: &mut ScriptWorld, _: &Lua, a: &[Value]) -> mlua::Resul
 /// `add` (0 unless given) to counter `counter` (0 to 49) and grants the
 /// achievement `name` as the count reaches `at` (0 unless given): when
 /// `at <= count < at + add`. Needs a name and a counter of 0 or more;
-/// always returns false.
-fn achievement_add_count(w: &mut ScriptWorld, _: &Lua, a: &[Value]) -> mlua::Result<MultiValue> {
+/// always returns false. Nothing is counted once a cheat code was used
+/// ([`crate::console_cheats`]; not the 360's disc program's).
+fn achievement_add_count(w: &mut ScriptWorld, lua: &Lua, a: &[Value]) -> mlua::Result<MultiValue> {
     let name = text(a.first()).filter(|n| !n.is_empty());
     let counter = integer(a.get(1)).unwrap_or(-1);
     let add = integer(a.get(2)).unwrap_or(0);
     let at = integer(a.get(3)).unwrap_or(0);
     if let (Some(name), Ok(i)) = (name, usize::try_from(counter))
         && i < ACHIEVEMENT_COUNTERS
+        && !crate::console_cheats::used(lua)
     {
         let count = w.sys.achievement_counts[i].wrapping_add(add);
         w.sys.achievement_counts[i] = count;

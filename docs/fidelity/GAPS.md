@@ -36,7 +36,7 @@ available, (6) Correction, (7) Verification and (8) Risk.
 | [A4](#a4) | Partitions ported (`partition.rs`); layered clips and soldiers' moving aim take `UpperBody` over `LowerBody`; no twist bone in the 360 (sweeps); the waist twist is only the no-sweep fallback | Animation/movement | P2 | Data, Ghidra |
 | [A5](#a5) | Jump and landing: invented take-off speed | Animation/movement | P2 | Data, footage |
 | [A6](#a6) | Ragdolls built from bone lengths with invented sizes | Animation/movement | P2 | Data, Ghidra |
-| [A7](#a7) | Root motion always stripped; whether any state is animation-driven is unknown | Unknown | P2 | Ghidra, footage |
+| [A7](#a7) | `Driven` rows traced; soldiers' staggers and prone drop now move by their clip's root (2026-12-10); the hero's driven rows and dives still stripped | Unknown | P2 | Ghidra, footage |
 | [P3](#p3) | Simulation rate and step order not established from the original | Unknown | P2 | Ghidra |
 | [P4](#p4) | Helicopter, boat and motorbike motion: invented easing over template fields | Behavioral | P2 | Ghidra, footage |
 | [U3](#u3) | Movie fit is the 360's "exact fit" for every movie, loading screen included (2026-12-10); left: a play check at other ratios | Visual | P3 | Footage |
@@ -483,20 +483,24 @@ skeleton without the partitions' bones.
    [animation-events.md](animation-events.md)), and no jump row is
    (`drivenrows` example). The port's old pinned pelvis lifted her feet
    up to 0.26 m off the ground in the take-off (`jumppose` example; #1054).
+   The rise's clip snaps in (blend 0 into `Jump`, 0x8241FCA8) a 360 step
+   after the launch, as the physics posts `JumpInAir` once its step has
+   lifted her (0x82178088; the step between is inferred from the landing's).
    A landing plays to its clip's end (`LAND_FADE` applies to bashes
    only). Still invented: `MIN_AIR` 0.15 s before touching the ground
    counts as landing, and the 1.0 / 1.5 m/s running take-off and landing
    speeds (`RUNNING_JUMP`, `RUNNING_LAND`).
 3. **Difference:** Height and airtime follow the record: the jumping
    state's first step (0x82691CA8) gives `sqrt(2 |g| h)` up
-   (`HumanMotion::jump_speed`). Only the thresholds above may differ.
+   (`HumanMotion::jump_speed`), its second goes to the in-air state
+   whether or not the ground still holds her, and that hands back to the
+   ground as soon as it does (0x8268DAE0): ported (`player.rs`
+   `in_the_air`). Only the thresholds above may differ.
    Not rechecked against footage.
 4. **Likely cause:** The remaining invented thresholds above.
 5. **Evidence:** 360 code: the state switches that pick a running
-   take-off and landing, and when the in-air state hands back to the
-   ground. Footage: jump arcs against objects of known size.
-6. **Correction:** Read the running / standing picks and the landing
-   hand-back, and replace the three invented thresholds.
+   take-off and landing. Footage: jump arcs against objects of known size.
+6. **Correction:** Read the running / standing picks, and replace the three invented thresholds.
 7. **Verification:** Measure apex height and airtime for a standing and a
    running jump, before and after. Compare with footage measurements
    (Approximated) or with an emulator of the traced controller (Verified).
@@ -601,6 +605,16 @@ P2
    the error in cm.
 8. **Risk:** High if changed broadly. Limit changes to the states the
    code shows, and re-run the hijack set.
+
+**Update 2026-12-10.** A soldier's short and long staggers (rows
+`gravity`) move the body by the clip's root through the capsule
+(`npc.rs` `driven_walk`, on `on_foot::driven_velocity`). Before they
+stood still for the clip; the soldier's moving stagger clips carry the
+root 0.8 to 2.2 m (`examples/clips.rs`). Going down to lie
+(`ProneTransition`, clip 479c4a51) is driven the same way; its root ends
+where it began (0 m net), so it shows little. Getting up (`Prone`
+`UprightTransition`) is not a driven row. Still stripped: the hero's driven rows, the dives (no
+sender) and `DieAnimatedRagdoll`.
 
 ### A8
 
@@ -738,7 +752,7 @@ P2
 
 ### M4
 
-**Partly closed 2026-11-27.** From the 360 code, for the player and the people alike (`on_foot::swim`): out of their depth with the water half the standing capsule over the feet (0x82171330); standing once the ground holds the swim shape more than the capsule radius over the water (0x821715F8); each step's velocity half way to the stick times the full swimming speed, and half way to the gap to the surface (0x82171634..0x821716FC); the full speed is the larger of `SwimRunSpeed` and `SwimSprintSpeed` (0x82177830); and the turn in the water is the ground's, `MaxRotationSpeed` (0x8217BB60). The stroke is picked by the `Swim` locomotion node's own thresholds, halfway between the swimming paces (0x827F9920, `npc::swim_stroke`), and plays as a gait does (2026-12-10); the model is drawn at the proxy's position with no sink (`HumanPhys_GetTransform` 0x82178338), so the invented `SWIM_FLOAT` (0.35 m) is gone. Where people swim (2026-12-10): no AI code looks for a shore; the path planner lifts points under the water to its surface (0x822E4120), so a swimmer goes on to their task's goal (`Npc::swim_goal`). Still inferred: the straight way there (the planner's probes round obstacles are not ported). The record below is the 2026-10-26 audit.
+**Partly closed 2026-11-27.** From the 360 code, for the player and the people alike (`on_foot::swim`): out of their depth with the water half the standing capsule over the feet (0x82171330); standing once the ground holds the swim shape more than the capsule radius over the water (0x821715F8), and only where the standing capsule fits (`HumanPhys_ApplyStance` 0x82178110 tries it through `HumanPhys_SetShape` 0x8217C870 and leaves them swimming when anything is within 0.01 m, `Physics::room_to_stand`); each step's velocity half way to the stick times the full swimming speed, and half way to the gap to the surface (0x82171634..0x821716FC); the full speed is the larger of `SwimRunSpeed` and `SwimSprintSpeed` (0x82177830); and the turn in the water is the ground's, `MaxRotationSpeed` (0x8217BB60). The stroke is picked by the `Swim` locomotion node's own thresholds, halfway between the swimming paces (0x827F9920, `npc::swim_stroke`), and plays as a gait does (2026-12-10); the model is drawn at the proxy's position with no sink (`HumanPhys_GetTransform` 0x82178338), so the invented `SWIM_FLOAT` (0.35 m) is gone. Where people swim (2026-12-10): no AI code looks for a shore; the path planner lifts points under the water to its surface (0x822E4120), so a swimmer goes on to their task's goal (`Npc::swim_goal`). Still inferred: the straight way there (the planner's probes round obstacles are not ported). Who swims (2026-12-15): only a person without an `Ai` record (the heroes among them). The rest, 253 of the 297 person templates, get `Object.Kill`'s event each step they are in a swimming state (0x8217C4A8, `on_foot::swim::drowns`); seen in Xenia at OilCon020's dock, where three of three men put in deep water died as they began to swim, and Mattias beside them did not. Different still: a dead body in the water bobs at the surface there, and has no buoyancy of its own here; and here a walker is stopped at the edge of water out of his depth (invented, see Still invented), where the 360's path code has no such rule. The record below is the 2026-10-26 audit.
 
 **Swimming** · Animation/movement · P3
 
@@ -1080,7 +1094,7 @@ reported there.
    - The disposer's blast pool is ported (#744), without the pools' other per-update rules and without the queue for objects still in view.
    - The crash rules read the real contact (`Physics::vehicle_prop_hits` -> `Destruction::crash_body`, #753).
    - Knocked pieces and body props meet each other (2026-12-09), except one object's own pieces: the world filter (0x824CD1A0) refuses a pair sharing a non-zero system group, each physics object takes fresh groups as it is set up (0x8216C428) and its bodies the one their record's word 6 bits 5..8 pick (0 on all but 11 bodies), and every object's sub-system id is 0 (vtable +0x104). Loose props' layer 18 meets itself and the prop layers 12, 13, 15, 16 (`physics.rs` `same_system`).
-   - The mass changer (2026-12-09): a fake physics prop's bodies give way to real moving bodies (`Physics::set_debris_fake`, Rapier dominance). The 360 has the real body feel `min(m_prop, 0.02 x m_real)` (every fake template keeps the 0.02 default), so dominance is off by at most a fiftieth of the real body's push. Inferred: a real body at rest is dominant too; goods riding a load bed are not marked.
+   - The mass changer (2026-12-15): a real moving body feels a fake physics prop as `min(m_prop, 0.02 x m_real)` (`Physics::set_debris_fake`; every fake template keeps the 0.02 default), and that stands over the car's own factor of 2 (0x8219B1F8 adds its changer only where the contact has none). `Physics::lighten_fakes` gives the prop that mass for the steps it may meet one, which leaves both at the speeds the 360's scaled contact would. Invented: the prop weighs that in all its contacts of the step (the lightest real body near it counts), from 0.05 m away besides the step's motion, and not while both are slower than 0.25 m/s. Rapier's dominance, used from 2026-12-09, let moving bodies through the prop. Goods riding a load bed are not marked.
    - The crash rules take the island's placed objects' bodies too (`game.rs`: a met body of `World::as_bodies` is `StaticKey::Object`; refreshed 2026-12-09).
    - A body prop that breaks gives up its bodies for its wreck where it lies, and goods that came in as bodies give them up to ride a load bed.
    - People push moving bodies (2026-12-09): a person's proxy (built by 0x82176F38) takes its `_HumanPhysics` `Mass` and `CharacterStrength` (default 2500) as its character mass and strength; here each moving body a person walks into is pushed to close the walk's speed at its mass, up to the strength for the step (`Physics::move_character` -> `push_met`). Hand-decoded VMX128: the contact callback 0x82176830 only reports the meeting (0x82178AD8, an impact event over 1 of 0.5 m v^2 with the point's velocity ω×r + v) and switches a fake prop whose `FakeToHumanMassRatio` is exactly 0 to its own way; no template has 0 (248 fake ones 4, one 7), so that ratio plays no part. Inferred: the proxy's own push rule (Havok library code, not decoded); a person's proxy meeting a loose prop posts the collision event (`Physics::take_person_bumps`, 0x82178AD8 through `run_over::Touch`: 0.5 sqrt(m) c^2 over 1; on a new contact, 0x82176830, and each push over 1e-4, 0x82176520; both sides' factor vfunc +0xBC is the shared 0x822FB8F0, 1.0) on the vehicles' queue (0x821639B8): every one is heard by the sound table's cue for the two `SoundKey`s (0x8235E3A8, three a frame), and the crash step (0x8228B5F0) hurts only when the prop moves at 1 m/s or more and closes at 6 m/s or more: the prop by its row's cell for the people's `DamageKey` (not a fake prop, property 0x2009 via 0x82155620), the person by `run_over::person_damage` (`game::person_bumps`); a still prop walked into is never hurt; a person's weight (the proxy's character mass, `_HumanPhysics` `Mass`, 100 on every template) presses on a moving body she stands on (`Physics::stand_on`; inferred: what Havok's proxy solver does with that mass, its weight under gravity at her feet); each person takes their template's `CharacterStrength` (1000 on 254 templates, 500 on 42; the registered 2500 only where none is read).
@@ -1455,6 +1469,17 @@ own bold and italic face, so the text needs no per-run style.
 
 Layer `Anchor` component (table 0x83653630, read by 0x823ED9D8 and applied by 0x822D7310 from AI setup 0x822BB608/0x822D7778). **Ported (2026-12-09):** `AnchorDist` anchors a placed person about their place (`population::anchor_dists`, `WorldIndex::anchors`, the entity's own record else its template's; 1,099 layer records in 196 layers, 553 template records; most 0, which holds the spot). The scripts' `Ai.Anchor` and a type-3 spawner's anchor come first. **`AnchorResetDist` ported (2026-12-09):** the anchor update (0x822D7498) moves an anchor with no anchor object to where its AI stands once the AI is that far from it (squared, three axes). Layer and template anchors carry it (`population::anchor_resets`, `Anchor::reset`); 0 means the anchor follows the AI. The same update sets the off bit 0x40 when `bCanScriptDisable` (0x20) and a script request (0x80) are both set, and re-anchors while 0x822B1780 holds (not traced). **Still open:** the six flags (bCanScriptDisable, bPercieveThreat, bThreatIsAware, bEnemyShouts, bExplosion, bThreatWithinRange) and `ThreatRange` are stored by 0x822D7310 at the anchor's +0x18..+0x20, but every reader of the flag byte found (+0x7C4: 0x822B1BD0, 0x822D0188, 0x822D7D50, 0x822D9C10, 0x82313CF0) tests only bit 0x40 (anchor off); their readers are not traced, so an anchored person is never released by a threat here. Every record in the install has the flags clear and `ThreatRange` 0, so no authored anchor asks for it.
 
+### I2
+
+Placed people's own `Ai` records aren't read (2026-12-16). 1,064 placed
+entities in `vz.wad` carry one; we give each its template's. They differ
+mostly in combat and pursue speed (about 1,000 each), accuracy (942),
+aggression (607) and offensiveness (335): many placed VZ, Allied and Chinese
+soldiers have combat and pursue speeds of 1.0 where their template has 0.3
+and 0.6. Two fields set to -1 on most of them (`4cdeb6a5`, `cf532e56`) are
+not decoded. Their own `AiBehavior`, `Perception` and `Stimulus` are read
+(`Own` in `crates/m2-engine/src/ai.rs`).
+
 ## Still invented (2026-12-01, refreshed 2026-12-08)
 
 One line per stand-in that is on `main` or in an open PR, with the PR that
@@ -1465,6 +1490,93 @@ her healing (7.5 s, 3% of the missing health a tick); the vehicle
 disguise gauge (`m2_engine::vehicle_disguise`); the `STILL` standing
 test (0.1 m/s); her rounds fly rather than hitscan; the damage drop over
 range.
+
+**Replaced on 2026-12-15**: the loading screen raised by any scripted
+move over 300 m, its 1 s and 20 s limits, and the scripts'
+`WaitForStreaming` ending 1 s after it was asked for. A scripted move is
+only a move (`Object.SetPosition` 0x8232F2D8 -> 0x8232F1D8). The screen is
+the scripts' `Net.SetLoadingScreen`, up until `MrxState._GlobalExit` takes
+it down, and the streaming wait between them ends after more than 10
+updates with nothing loading, or past 30 s (0x8220F0D0, 0x82B7CBA4).
+`WaitForTether` (0x9B7AD367) also ended after 1 s; it ends past 30 s
+(0x8220FA90), or on a network flag the port doesn't have. `WaitForGame` is
+no game state: the scripts complete it themselves.
+Inferred: "nothing loading" is the port's props near her and world
+pieces, where the 360 counts its streamer's reads. Not verified: the 360's
+`Net.SetLoadingScreen` (0x8232DB28) does nothing unless two network flags
+(0x82DE698C, 0x82DE6990) are set, and who sets them in single player is
+not traced; the footage shows the screen on the move to the PMC HQ.
+
+**Replaced on 2026-12-14**: the HVT carry pose over her right shoulder.
+As the 360 does (`Carry_Start` 0x8225C248 -> `HumanPair_Attach`
+0x8225BCC8, key 0xCBC1EB51, no offset), the one carried is placed at her
+root, facing as she does, and plays the `Carried` stance's clips:
+`Pickup`, then `Idle`, `Walk` or `Jog` by her carry gait. Inferred: her
+root is where she stands.
+
+**Replaced on 2026-12-14**: #776's batch re-sleep count (4 steps). Goods
+just loaded and the asleep vehicle under them now stay asleep as the
+360's inactive island does (activation 0, 0x82165A18; Xenia settle8),
+until something awake outside them touches them or the game wakes them,
+with no count. One woken that way wakes those it touches.
+
+**Replaced on 2026-12-14**: the helicopter's height for the bail-out
+prompt (a 50 m ray). The prompt (0x8242FA70) reads the lesser of two
+heights the helicopter keeps: its height over the ground or water under
+it, whichever is higher (+0x158, 0x82194CC0), and a 20 m ray down
+(+0x160, 0x8218C7A0; nothing met is no limit). Inferred: the ground is
+the first fixed thing under it (the 360 asks the terrain).
+
+**Replaced on 2026-12-14**: the soldiers' search cap (#754's 8 nodes a
+tick shared by all searches). The 360's manager (0x822E7CE0) gives each
+search, in turn, the milliseconds of its 1.5 ms left times 8, shared by
+the searches still to go, rounded down, and 2 more steps; it stops once
+1.5 ms is spent. Inferred: the order (the 360 sorts by a value not
+traced).
+
+**Replaced on 2026-12-14**: a rider's way out of a vehicle (0x8229AC90)
+sweeps her capsule, 0.4 m round and 0.6 to 1.8 m up (0x82B7C0E8 to
+0x82B7C0F0), from her seat through 0x82166A38. It passes through her own
+vehicle and meets everything else. Before, one ray at 1.2 m was used.
+The death exit's test at the seat now asks the vehicle's own collision
+shapes, not its hull box (#673).
+
+**Found replaced on 2026-12-14** (removed from this list): the mine
+crash gate. 0x821858C0 posts the crash (0x2003) on any contact with a
+body that takes it, at any speed. A `Flattened` mine goes down under any
+vehicle that meets it, which the port already does.
+
+**Replaced on 2026-12-14 (camera, round 3)**: the turret camera's limits
+are held about the turret node's rest pose, now from the code (the node
+table 0x824296C0 reads is the shared skeleton definition's,
+`*(skeleton + 4) + 0x14`; the instance pose goes to its second block,
+0x82426EE0), not inferred. The camera clearance's rider rule is traced:
+a vehicle with no car drive (+0x158, built only by the car class,
+0x821897F8) or fewer than three wheels in it (+0x208, counted from the
+`_CarWheel` nodes, 0x8219B5A0) follows the rider whose +0x30 flag
+(0x8217DC30, set by 0x82185408 from a rider link to a player's character,
+0x824675F0) is set: her. So a car's body is followed, and in a tank, boat
+or helicopter she is; the alpha had it the other way round.
+
+**Replaced on 2026-12-14 (camera, scope)**: the scope raised as she
+aims. It now comes up and goes down on the binoculars' key with a scoped
+gun in hand, as the 360's right stick press does (pad action 22; the
+on-foot input 0x824333E0 calls 0x8243AC38 with the primary gun's scope
+record; the layer's own input 0x82442D00 ends it on the same press), and
+a reload starting lowers it (`Weapon_StartReload` 0x822857B0 posts
+0xE8B72721, which `Binoculars_Update` 0x824432E0 takes as the end)
+(`game::scope_next`). Still inferred: when she may raise it (the 360's
+gate reads flags not mapped to the port's; the binoculars' rule is used).
+
+**Replaced on 2026-12-14 (camera)**: the auto-look's and aim assist's
+never-set flag. The camera's one-frame flag +0x98C is fire held: the
+on-foot input (0x824333E0) sends message 0x7DC67A95 every frame pad
+action 20 is held, and 0x8285A0E8 fills action 20 from XInput's right
+trigger past half its travel. It now lets the auto-look's yaw pull go
+and gives the aim assist its flagged stick strength (0.8)
+(`m2_engine::aim_assist`, `Player::auto_look`). The camera's +0x984,
+once taken for a target, is the left stick's across and goes unused
+(0x824C50BC overwrites it).
 
 **Replaced on 2026-12-14**: the run-over test's invented person padding
 (0.35 m by 0.9 m); a person is now in a vehicle's way when the box of
@@ -1499,67 +1611,141 @@ binocular zoom, lens and look (#724); the ragdoll motor gains of #737 (#738);
 healing (#1064), the vehicle disguise (#1063), the eight sea waves (#1062)
 and the `STILL` standing test, all on `main`.
 
+**Replaced on 2026-12-15** (round 12, removed from this list):
+The 48 soldiers at most (`MAX_SOLDIERS`) and the 450 m / 500 m at which
+people came and went. The 360 keeps no head count: `Template_Spawn`
+(0x82409B38) makes nothing only where a template asks it and the place is
+asleep (`HibGrid_InsertObject`'s answer, 0x83134220). People wake within
+1.2 x their own `HibernationControl` `Distance` and sleep 7 m past it
+(0x8285B030); from samples it is 120 m for 295 of the 297 human templates
+(144 m) and 200 m for the two paratroopers, or what the scripts set. They
+keep their place and health asleep (0x82259B78, 0x82405920), and wake as
+whom they were made. Spawners start and stop by their owner's own
+`Distance` (`Spawners_FrameStep` 0x82243BB0). Inferred: one subdued wakes
+subdued; a seated one starts afresh.
+`SUBDUE_SECONDS` 1 s: the subdue lasts her `SubdueAttacker` clip (2.34 s);
+with no clip to play it is over at once (inferred).
+Her floor of 1 health when a vehicle sinks under her with the scripts'
+clamp off: no floor, as any hit (0x822889F8). The scripts keep it on.
+The civilian casualty's attacker, nil for anyone but her: the game's own
+script does the same nothing for a soldier's guid as for nil, and charges
+only a player's character.
+
 **Helicopter delivery on the ground (#1363, 2026-12-13)**:
 - A pilot whose sweep box starts in the ground climbs at full lift (`heli_pilot.rs` `fly_round_to`), and its sweep casts the terrain cells it starts in again from just clear of them (`physics.rs` `pilot_sweep`, at most `PILOT_SWEEP_RISE` 40 m up). What the 360's cast does with a start inside the ground (0x822D3CB0 → 0x82166660 → 0x82166E90, no start collector) is VMX code Ghidra cannot follow.
 - For AI-flown helicopters only (the player's keep ordinary contact), a winch cable's links meet the ground one way (pushed up, never down: contacts whose normal's upward share is 0.0 or less are dropped), and the ground never pushes the helicopter's body down (dropped at -0.1 or less) (`physics.rs` `HavokFriction`). The 360 puts links on layer 27 (0x821962B8), whose filter row (0x22376BDB, 0x82164A58) meets layer 13; which layer the terrain cells take, and the helicopter's own collision shape, are not traced.
 - (The load stick scale, `carry_scale`, in the same PR is from the 360 code: 0x822BCDC8 +0xC4.)
+- **Not ported, a careful drop's steadiness (2026-12-15):** the 360 brings its winch over the point, not the load, and lets go only while the load hangs steady: under 4 m/s against the helicopter and within 2 m of the winch across (0x822AFA18, 0x822BCDC8's flag 0x04; `heli_pilot.rs` `Slung`). The port brings the load over the point and lets go whatever its swing. Tried headless with the UH1 and a Listening Post (2.3 m tall, 5 m of cable) at OilCon002's post B: by the 360's rule the post touches the ground first, drags behind the winch and was never let go in 7 to 10 runs of 12; by the port's, 12 of 12 let go and rest 1.0 to 1.3 m off. Why the 360's doesn't stick (its load's contact with the ground or its chain's solver) is open.
+
+**The player's winch (2026-12-15)**:
+- A prop that breaks apart but whose intact body has mass (containers, barricades, PmcCon013's toolbox: 114 models, 5,188 placed in the state layers) stands fixed until it breaks, except near a helicopter's hook, where it becomes a sleeping body (`props.rs` `free_whole`). The 360 makes every such body a moving one from the start (0x8216A410), so cars and blasts still meet them as fixed here.
+- Invented (`physics/winch_cable.rs`): a rope from the winch to the load's attach point, as long as the links out, carries the load, and after each step next links are put back within their spacing (`space_links`). Stand-ins for Havok's chain solver (0x82637760), which Rapier lacks; neither has a strength to tune. The stretch test (0x82198308) is the 360's, unchanged.
 
 **From the deep reads (rounds 56 to 77)**, ranked in the port queue above:
-- Passers-by at fixed points, coming in at the far ring's outer edge; `MAX_SOLDIERS` 48 (`npc.rs`, queue 35). The 360's spawners keep no head count (0x82240918, 0x82240FC8, 0x822413A0, 0x822418A8; `Spawner_SpawnOne` 0x82243CA0 fails only on an empty list, a blocked spawn box or `Template_Spawn` finding no room): the 48 stands in for that pool, whose size is not found.
-- HVT carry pose over her right shoulder (`mission.rs`), and `SUBDUE_SECONDS` 1 s when her rig has no `SubdueAttacker` clip (`npc.rs`, queue 38). The 360 (`Carry_Start` 0x8225C248 → `HumanPair_Attach` 0x8225BCC8) links the carried person to her skeleton root (0xCBC1EB51) with no offset, in link store 0x83656008, so the paired carry clips place the body; the port plays no carried clip, which that needs.
-
-**Ragdolls and falls**
-- Civilian casualty meter: the attacker passed to `ResolveCivCasualty` is
-  her or nil (the 360 passes whoever hurt them; the script only asks
-  whether it is a player). +0xFF4 (the vehicle ridden), the two nil
-  arguments and the knockdown's stream are now from the 360 code.
+- Passers-by at fixed points, coming in at the far ring's outer edge
+  (`npc.rs`, queue 35).
+- **People on foot stop at water out of their depth** (`Npc::move_dry`,
+  `npc.rs`; kept by #1479): nobody but the player takes a step whose ground is
+  more than half their height under the water, and one already in it goes
+  no deeper; the water is looked for `SEA_LOOK` (8 m) down. Those in the
+  air fall in.
+  Why it can't be traced: the 360 was read for a rule that does this and
+  its path code has none. The search puts each of its points on the ground
+  and lifts one under the water to the surface (0x822E4120, marked as
+  water, kind 2); where corners are added the mark is only told apart from
+  "stands on a body" (0x822E6BC0), and the first points (0x822E6600), the
+  split of a long edge (0x822E6EA8) and the edge test (0x822E7688,
+  0x822E6FD8) don't look at it. So water is a floor to walk on. The
+  water-height lookup (0x821D28D8) has no other reader in the search or
+  the follower (0x822E2770); `AiWaterZone` (0x83653C00) is loaded and has
+  no reader found. Inferred: its people stay dry by where they are sent:
+  of the 1,399 authored paths none found crosses deep water on foot.
+  Why it is needed: people here are also moved by ways that aren't all the
+  360's (the passers-by above, for one), and since a person the
+  game runs dies as they start to swim, one wrong step would kill them.
+  Not checked: whether some shores have shapes of their own that stop
+  people in the 360, and how many would walk in here without this.
 
 **Cameras**
 - Mouse look on the ragdoll, binocular and scope cameras: a π rad/s turn
   counts as a full stick push (#721, #724); a wheel notch is 0.25 s of
   continuous zoom, or one zoom-in/out press on a stepped scope (#724).
   The PC has no stick; these stand in for it.
-- The scope comes up as she aims (the 360 raises it on R3 with a scoped
-  gun in hand).
-- Turret camera limits: whether the turret's own aim is in the node pose
-  they are held about is inferred not to be (0x824C9198, 0x824296C0).
 - Scope aim offsets: the writer of her `RTHuman` +0x28/+0x2C, which the
   scope camera adds to its view (0x82442D00), is not found; 0 is passed.
-  The gun's update (0x8227F958) reads them as sine-table phases; none of
-  the 84 functions that find the record (store 0x83657304) writes them.
-- Camera clearance: which vehicles' riders are followed (0x824BDD50's
-  +0x208 count and +0x30 test) is inferred from who is drawn in a seat.
-- Auto-look and aim assist: the camera's one-frame flag +0x98C (message
-  0x7DC67A95 from the on-foot input on input action 20, bit 0x00100000:
-  `PadInput_Update` 0x8225D188 sets `1 << action`; its button is not
-  identified) is never
-  set, so the yaw pull is never zeroed by it and the flagged stick
-  strength (0.8) is never used.
+  The gun's update (0x8227F958) reads them as sine-table phases, turning
+  her aim by them while her record's +0x3C bit 2 (scoped) is clear. None
+  of the 70 functions that refer to the store (0x83657304) stores to them
+  or forms a pointer to them. In Xenia (2026-12-14, VzaCon001, 9 minutes
+  polled at 10 Hz while she aimed and fired in bursts, her flag 0x80
+  going on and off with them) both stayed 0; the store held only her
+  record. Not yet seen: the scoped case (no scoped gun in that run).
+- Camera clearance: the 360 tells a car from a tank, boat or helicopter
+  by its physics class (only the car builds the drive whose wheels are
+  counted, 0x821897F8); the alpha tells them by its tracked flag and the
+  boat and helicopter kinds, so a wheeled APC counts as a car. When she
+  is not drawn in her seat there is no point over her, and the vehicle's
+  body is followed.
 - Three parked on-foot rig sets (camera.md, "Parked") are left out: what
-  picks them (the body's shape 3, the record's +0x314) is not traced.
+  picks them (the body's shape 3, the record's +0x314) is not traced. No
+  store with an immediate offset writes the shape request (+0x240,
+  +0x244) other than the body's constructor and 0x82178110's clear, so
+  the request is made through a pointer not yet found.
+
+- Points ahead of the camera (`Pg.FindPointFromCamera`, 0x823374C0, and
+  `Pg.SpawnFromCamera`, 0x82336E58; `ahead_of_camera` in m2-game
+  `api.rs`): the height is over her feet, where the 360 takes the
+  terrain's (0x82194E20) or the sea's (0x821D15A0) at that point,
+  whichever is higher. So a support plane 300 m off starts too low over a
+  hill. The scripts' world has no terrain or water to ask. The radius
+  (and `SpawnFromCamera`'s flags), by which the 360 lifts the point clear
+  of what stands there (0x82336528), is not used.
 
 **Vehicles**
 - `--gunner` puts her straight into the next armed seat (test shortcut, #716).
-- #673 hull box for being thrown clear; mine crash gate.
-- #769 kick bands; #776 batch re-sleep; #813 held for 5 s.
+- Run-over, still unexplained: in Xenia a 35 km/h car killed a soldier poked to 5000 health in one contact, which the damage table doesn't account for. Open question: did the poke hit the health field that damage actually reads?
+- #769 kick bands; #813 held for 5 s.
 - #680 crate lift onto a truck bed.
 
 **Weapons and combat**
-- Melee shove: which wrapper a standing person's body list (+0x4C) holds
-  (the path to it, 0x82181858 and 0x8216DD38, is decoded; its mass, the
-  proxy's `Mass` 100, is traced). (A soldier's rocket now leaves his
+- Melee shove: what the one wrapper in a standing person's body list
+  (+0x4C) holds. The path to it, 0x82181858 and 0x8216DD38, is decoded;
+  the wrapper is made by 0x82177D20 from the object at the person's
+  +0x2B4, whose filling store is not found. Its mass, the proxy's `Mass`
+  100, is traced. (A soldier's rocket now leaves his
   launcher's fire node, 0x8227F698. The TOW crew wire now runs along the
   mount's gun node, 0x82295400. A rocket's own damage now
   goes to the one thing its line struck, world object, person or vehicle,
   by its row's `Rocket` cell, as the 360's projectile hit 0x82296940 does,
   2026-12-09.)
+- `Ai.Goal` orders (`orders.rs`, `goal_queue.rs`, 2026-12-15). Not ported:
+  the clips of getting into and out of a seat for an order; the search for a
+  way between a `PathMove`'s points, and for a boat's `MoveTo` (straight);
+  `Attack` by a helicopter at anything but her, and a helicopter's
+  `PathMove` (it fails at once, so JetCon001's attack helicopter goes for
+  her without flying its path first); the talking clips of `Speak`; an AI's own goals weighed against the scripts'
+  front one by priority (0x822B1780: the 360 keeps the scripted one waiting
+  while a weightier one of its own runs); the anchors the data gives an AI,
+  which refuse a goal to move as the scripts' own do. A goal nothing here
+  carries out fails at once, so those behind it get their turn. A landed
+  delivery's pilot told to `MoveTo` once out of the helicopter stays, and
+  that goal never ends. A refused goal's callback runs on the next tick (at
+  once in the 360). `Ai.Deploy` takes no time, so the `Idle` the 360 gives
+  the driver meanwhile is never queued. A
+  delivery's helicopter counts as taken off at once and goes up with the
+  `MoveTo` that follows. Invented: an order for someone not in play or a
+  vehicle not loaded waits for them; a crew fires at what it is ordered at,
+  1 m over its place, without looking for a clear line; a helicopter whose
+  `Attack` order is over holds where it is. Inferred: a goal's `Attack` is
+  over when its target is dead; `Exit` fails on foot, `Stop` for a
+  passenger, `Face` and `Speak` in a seat; an AI dead or gone has no goals,
+  and no callback of theirs runs.
 - Soldiers' fight loop (being replaced by the combat mover port, see
   [combat-mover.md](combat-mover.md)).
-- #754 search cap; #758.
+- #758.
 
 **World, UI and tooling**
-- Heli exit height ray; 300 m far-teleport arrival screen.
-- #760 floor 1; #762 3-tick settle; #775 pipeline warm-up; #777/#779 intro
+- #762 3-tick settle; #775 pipeline warm-up; #777/#779 intro
   fade and first-frame wait; #816 30% bound.
 - Tone map: the local luminance `Lw` the compression divides by (the
   360 samples it from a texture's alpha not yet identified; we take the
@@ -1567,11 +1753,23 @@ and the `STILL` standing test, all on `main`.
   contrast by a term not fully traced; we blend toward the blurred image
   before). Metering, adaptation and the rest of the tone map are the
   360's (decoded from a capture of its shaders, 2026-12-12).
+- Console cheat codes (`m2_game::console_cheats`): the 360's disc program
+  and scripts and the PC's scripts have none (a later title update added
+  them, which we don't have). The sequences and what each gives are a
+  players' guide's. Ours: the typing's reset, the messages' words, that a
+  second typing turns invincibility or infinite ammo off, stocking up to
+  `nMaxStock` (as the developers' menu's "The Works!" does), keeping
+  rounds full for infinite ammo, the costume cheat also opening the
+  online code's outfit, and the mark in the save that stops achievements.
 - Launcher stats file and faction names; achievement descriptions; the
   release and update scheme.
 - Autoplay (test bot only): an outpost's delivery smoke goes to open
   ground on rings of 15 to 50 m, thrown from 8 m (#919); game-check
   defaults (#917).
+- Getting into a vehicle (`can_get_into`, `game.rs`, 2026-12-15): a trailer's
+  catalogue kind is refused when no vehicle template is loaded, because there
+  is then no seat table to read its entrances from; the 360 reads them from the
+  template (0x82440F30). Invented, and only for that case.
 
 ## Closed
 

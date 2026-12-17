@@ -181,6 +181,9 @@ Ranked by call sites, then by scripts.
 | 40 | `_GuiInternal.MinimapAnimateObjectiveSonar` | 0x82321638 | stub | 1 | 1 |
 | 41 | `_GuiInternal.MinimapUnanimateObjective` | 0x823219D8 | stub | 1 | 1 |
 
+A native the port doesn't have says so when a script first calls it, once:
+`script: unported native Net.Foo called from MrxUtil:506` (stderr).
+
 What the ranking says:
 
 1. **`Graphics.Atmosphere`: ported** (2026-12-11, from the 360 code;

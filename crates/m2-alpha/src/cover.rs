@@ -5,7 +5,7 @@
 //! (the scripts' intro movie, `01_AOA_J`) show. Before this the world was
 //! drawn from the first frame after New Game, with her where the scene
 //! was built, until the scripts' far move raised the arrival screen
-//! ([`crate::game::FAR_TELEPORT`]), whose wipe in let the world show
+//! (a far move no longer does: [`crate::game::Game::teleported`]), whose wipe in let the world show
 //! through for another 2 s.
 //!
 //! [`Cover`] is the state machine ([`State`]: covered, fading out, clear),

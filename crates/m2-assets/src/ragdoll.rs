@@ -369,6 +369,7 @@ mod tests {
             limit: 110.0,
             axis: [0.0, 0.0, -1.0],
             slide: (0.0, -0.0),
+            slide_axis: [0.0; 3],
             limited: true,
             friction: 0.0,
             ragdoll_axes: [[0.0, 1.0, 0.0], [1.0, 0.0, 0.0]],
