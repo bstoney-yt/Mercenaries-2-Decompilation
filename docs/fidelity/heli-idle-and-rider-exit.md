@@ -52,12 +52,29 @@ now given to these functions in the project's Ghidra database
     ([gravity-scale-and-seat-helpers.md](gravity-scale-and-seat-helpers.md)).
 - Traced: **after leaving an entrance** (`Rider_LeaveEntrance`
   0x822A25A0, `Rider_SnapToGroundOrFall` 0x822A23F8).
-  - The ground is found under the person (0x822ED5D8, from 1,000 m
-    down), giving their height above it, d.
+  - The ground is found under the person (0x822ED5D8: a ray from their
+    own place down to a height of -1,000 m; with nothing met the ground
+    is taken as 0), giving their height above it, d. With the water's
+    surface (0x821D28D8) over that ground, it counts as no ground.
   - d of **3 m** or more, or no ground found: the event 0x9E33AD21 is
     posted on the animation bus. Inferred: a fall begins.
   - 0.1 ≤ d < 3, or d below 0: the person is put on the ground.
   - 0 ≤ d < 0.1: the person is left where they are.
+- Traced: **no exit under the terrain**, from the exit search's
+  instructions (`Vehicle_FindExitPoint` 0x8239F440, past where the
+  decompiler stops at 0x8239F7AC).
+  - The search starts from the vehicle's box centre, dropped onto the
+    ground found within 50 m under it (0x820B7FB8).
+  - Each place it finds is tested from 0.6 m over it (0x82B7C0E8). If
+    the terrain there (0x82194E20) is over that point by less than 30 m
+    (0x820BB1F8), the place goes up onto the terrain.
+  - Then a ray 50 m down from there gives the place's height, and a
+    place whose way up or down is over 0.5 of its distance (0x82B7C108)
+    is refused.
+  - Every way out but the crawl and the slide's end checks the rider's
+    spot as they leave (0x822A2648 -> 0x8229A8D8), which fails more than
+    0.6 m under the terrain, and then takes the search's place. The
+    crawl (0x822A1A28) takes the search's place at once.
 - Traced: `AiAct_FullBrake` 0x822ADDB8 posts brake (0x55B8E0A1) = 1.0
   to the vehicle control queue ([ai-driving.md](ai-driving.md)).
 - Traced: `Rider_ParentIsHelicopterOnly` 0x822A6A00: the object a rider
@@ -96,6 +113,7 @@ now given to these functions in the project's Ghidra database
 |---|---|---|
 | AI helicopter idling | move, circle within 6 m of a radius, hover with random inputs every 0.5 s | `heli_pilot::HeliPilot::idle` (2026-12-09); a pursuit gunship that has not seen her for 30 s (her record gone, no target, so `HeliIdle` in place of `HeliAttack`) flies to where it last saw her and hovers (`gunships::lost_her`); no circle yet (it has no target then) |
 | Leaving an entrance | fall from 3 m up; snap to ground from 0.1 m | her exit (2026-12-09): `seats::leave_entrance`; people put out still stand by the door |
+| Exit under the terrain | not clear more than 0.6 m under it; the search's place, lifted onto the terrain | her exits and people's (2026-12-17): `seats::under_terrain`, `seats::lifted`. Not ported: the crawl always taking the search's place, the search's own drop onto the ground and its steepness test, the water test |
 
 ## Port checklist
 

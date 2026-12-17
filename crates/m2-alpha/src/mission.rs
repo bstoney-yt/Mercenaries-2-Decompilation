@@ -8349,6 +8349,8 @@ fn set_out_at_exit(
     let (Some(exit), Some(world)) = (exit, world) else {
         return false;
     };
+    // Not under the terrain (a car sunk on its side: 0x8229A8D8).
+    let exit = crate::game::above_ground(&world.physics, exit);
     let from = exit + Vec3::Y * 2.0;
     let ground = world
         .physics

@@ -195,7 +195,9 @@ the controller back on unless the seat has flag 0x800000. Seat flag
 
 **Is the spot clear, 0x8229A8D8.** A standing capsule (radius 0.4,
 from 0.4 up to 1.8 m) is tested at the spot, ignoring the rider and
-the vehicle; any other hit means not clear. When asked, it also casts
+the vehicle; any other hit means not clear. Before that, a spot whose
+feet are more than the given height (0.6 m, 0x82B7C0E8) under the
+terrain at that x and z (0x82194E20) is not clear, whatever is there. When asked, it also casts
 down for the ground. If that ground is a vehicle (body type 6), eight
 level rays 1,000 m out at 45° steps check what surrounds it, and a
 spot hemmed in all round counts as not clear (Inferred: the rider is

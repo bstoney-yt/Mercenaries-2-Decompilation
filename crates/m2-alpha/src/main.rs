@@ -299,6 +299,9 @@ struct Options {
     /// `--exit-land-check`: she gets out of the car she drives and must
     /// land at once, whatever streams ([`exit_land_check`]).
     exit_land_check: bool,
+    /// `--sunk-exit-check`: she gets out of cars partly or wholly under
+    /// the ground and must not end up under it ([`sunk_exit_check`]).
+    sunk_exit_check: bool,
     /// `--no-blast-check`: a chain cannon's round (no blast) fired at a
     /// soldier ([`no_blast_check`]).
     no_blast_check: bool,
@@ -1107,6 +1110,10 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
             }
             "--exit-land-check" => {
                 o.exit_land_check = true;
+                o.drive = true;
+            }
+            "--sunk-exit-check" => {
+                o.sunk_exit_check = true;
                 o.drive = true;
             }
             "--pipelines-check" => o.pipelines_check = true,
@@ -10567,6 +10574,10 @@ fn drive_for_screenshot(
         exit_land_check(game, tick);
         return Ok(());
     }
+    if options.sunk_exit_check {
+        sunk_exit_check(game, tick);
+        return Ok(());
+    }
     if options.no_blast_check {
         no_blast_check(game, tick);
         return Ok(());
@@ -14040,6 +14051,78 @@ fn exit_land_check(game: &mut Game, tick: f32) {
                 .as_ref()
                 .map_or("no player".to_owned(), |p| p.landing_state())
         ),
+    }
+}
+
+/// `--sunk-exit-check` (it turns on `--drive`): the car she drives is put
+/// upright, on its side and on its roof with its middle 0.5 m over, level
+/// with and 0.5, 1.5 and 3 m under the terrain where it stands; she gets
+/// out of each as the game gets her out ([`game::get_out`]) and is played
+/// for 2 s. `PASS` when she is never more than 0.6 m under the terrain
+/// ([`m2_engine::seats::SPOT_RISE`]) and ends landed; else `FAIL` with the
+/// cases (JetCon001, 2026-12-17: out of a jeep sunk on its side, the exit
+/// 0.5 m under the sea bed, she fell under the world).
+fn sunk_exit_check(game: &mut Game, tick: f32) {
+    use m2_math::glam::{Quat, Vec3};
+    let Some(i) = game.scene.player.as_ref().and_then(|p| p.driving) else {
+        eprintln!("sunk-exit-check: FAIL she drives nothing");
+        return;
+    };
+    let spot = game.scene.vehicles[i].id.zip(game.scene.world.as_ref());
+    let Some((id, start)) =
+        spot.and_then(|(id, w)| Some((id, w.physics.vehicle_transform(id)?.w_axis.truncate())))
+    else {
+        eprintln!("sunk-exit-check: FAIL her vehicle has no body");
+        return;
+    };
+    let mut fails = 0;
+    for (way, roll) in [
+        ("upright", 0.0),
+        ("on its side", std::f32::consts::FRAC_PI_2),
+        ("on its roof", std::f32::consts::PI),
+    ] {
+        for depth in [-0.5f32, 0.0, 0.5, 1.5, 3.0] {
+            if let Some(w) = game.scene.world.as_mut() {
+                let ground = w.physics.terrain_height(start.x, start.z);
+                let at = start.with_y(ground.unwrap_or(start.y) - depth);
+                w.physics.place_vehicle(id, at, Quat::from_rotation_z(roll));
+            }
+            if let (Some(world), Some(p)) = (game.scene.world.as_ref(), game.scene.player.as_mut())
+            {
+                p.driving = Some(i);
+                game::get_out(&world.physics, &game.scene.vehicles[i], None, p);
+            }
+            game.ride = None;
+            game.on_foot = true;
+            let (mut under, mut landed) = (f32::NEG_INFINITY, false);
+            for _ in 0..(2.0 / tick) as u32 {
+                // The car is held where it is, not thrown up out of the
+                // ground at her.
+                if let Some(w) = game.scene.world.as_mut() {
+                    w.physics.set_vehicle_velocity(id, Vec3::ZERO);
+                }
+                game.step(Intent::default(), tick);
+                let (Some(w), Some(p)) = (&game.scene.world, &game.scene.player) else {
+                    continue;
+                };
+                let at = p.character.position;
+                if let Some(t) = w.physics.terrain_height(at.x, at.z) {
+                    under = under.max(t - at.y);
+                }
+                landed = p.landed && p.character.grounded;
+            }
+            let bad = under > m2_engine::seats::SPOT_RISE || !landed;
+            fails += usize::from(bad);
+            eprintln!(
+                "sunk-exit-check: {way}, {depth:.1} m under: she was at most {under:.2} m under the ground, landed {landed}{}",
+                if bad { " (bad)" } else { "" }
+            );
+        }
+    }
+    if fails == 0 {
+        eprintln!("sunk-exit-check: PASS");
+    } else {
+        eprintln!("sunk-exit-check: FAIL {fails} of 15 cases");
     }
 }
 
