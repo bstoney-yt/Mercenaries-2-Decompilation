@@ -1995,6 +1995,15 @@ impl Particles {
                     }
                     continue;
                 }
+                // One off its emitter's shape (kind 0) starts back along the
+                // way the effect came since the last step, by a random part
+                // of it: 0x821D98B8 takes `random x` the move its caller
+                // (0x821D7E50) kept before turning it into the velocity.
+                // Without it a moving fire leaves a clump a frame.
+                let moved = match inst.placement {
+                    Placement::AboutCamera { .. } => Vec3::ZERO,
+                    _ => inst.velocity * dt,
+                };
                 let mut given = 0;
                 while inst.owed[k] >= 1.0 {
                     inst.owed[k] -= 1.0;
@@ -2010,6 +2019,9 @@ impl Particles {
                         frame,
                         inst.placement,
                     );
+                    if moved != Vec3::ZERO {
+                        p.at -= moved * self.random();
+                    }
                     self.inherit(&mut p, e, frame, inst.velocity);
                     inst.particles.push(p);
                     total += 1;
@@ -3266,6 +3278,50 @@ mod tests {
                 .all(|v| (v.x - 5.0).abs() < 1e-3 && v.y.abs() < 1e-3),
             "{v:?}"
         );
+    }
+
+    // A wreck's fire thrown at 30 m/s, drawn at 20 frames a second (#1552):
+    // the particles of one frame start all along the 1.5 m it moved, not
+    // in one place; standing still they start at the emitter.
+    #[test]
+    fn a_frames_particles_start_along_the_way_the_effect_moved() {
+        let mut e = burst();
+        e.rate = plain(2000.0);
+        e.life = plain(5.0);
+        let lib = library(e);
+        let run = EffectRun {
+            duration: 10.0,
+            var: 0.0,
+            auto_delete: false,
+            per_metre: 0.0,
+            mesh: None,
+        };
+        let dt = 1.0 / 20.0;
+        let starts = |step: f32| {
+            let mut p = Particles::default();
+            assert!(p.spawn_run(&lib, 7, Vec3::ZERO, run, 1.0));
+            p.attach(0, 1, (Vec3::ZERO, Quat::IDENTITY));
+            p.follow(&|_| Some((Vec3::ZERO, Quat::IDENTITY)));
+            p.step(&lib, dt);
+            let before = p.live();
+            p.follow(&|_| Some((Vec3::X * step, Quat::IDENTITY)));
+            p.step(&lib, dt);
+            let new = p.instances[0].particles.iter().skip(before);
+            let mut x: Vec<f32> = new.map(|q| q.at.x).collect();
+            x.sort_by(f32::total_cmp);
+            x
+        };
+        let still = starts(0.0);
+        let moved = starts(1.5);
+        assert!(still.len() > 50 && moved.len() == still.len());
+        assert!(still.iter().all(|x| x.abs() < 1e-3), "{still:?}");
+        let (lo, hi) = (moved[0], moved[moved.len() - 1]);
+        assert!(
+            (-1e-3..0.15).contains(&lo) && (1.35..1.501).contains(&hi),
+            "{lo} {hi}"
+        );
+        let gap = moved.windows(2).map(|w| w[1] - w[0]).fold(0.0, f32::max);
+        assert!(gap < 0.2, "{gap}");
     }
 
     // An attached effect takes its owner's whole transform each frame:
