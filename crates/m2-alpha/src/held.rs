@@ -84,8 +84,10 @@ pub struct Held {
     /// Putting it away and taking it up, by side and standing or running.
     pub stow: HashMap<(Side, bool), usize>,
     pub equip: HashMap<(Side, bool), usize>,
-    /// Changing its clip, running (true) or standing.
-    pub reload: HashMap<bool, usize>,
+    /// Changing its clip: for a gun with a reload of its own
+    /// ([`table::held_names`]) or the class's, crouched (true) or upright,
+    /// running (true) or standing ([`Held::reload_clip`]).
+    pub reload: HashMap<(Option<u32>, bool, bool), usize>,
     /// Throwing a grenade with it held, on the move (true) or standing,
     /// each way from her facing: the clip and when in it the grenade
     /// leaves her hand ([`throw_clip`]).
@@ -211,13 +213,21 @@ impl Held {
         }
     }
 
-    /// The reload to play, running or standing as `running` says (the
-    /// other where the table gives only one).
-    pub fn reload_clip(&self, running: bool) -> Option<usize> {
-        self.reload
-            .get(&running)
-            .or_else(|| self.reload.get(&!running))
-            .copied()
+    /// The reload to play for the gun `name`d in the clip tables, crouched
+    /// or upright, running or standing: its own rows, else its class's
+    /// (the other pace's, then the upright ones, where the table gives
+    /// only those).
+    pub fn reload_clip(&self, name: Option<u32>, crouched: bool, running: bool) -> Option<usize> {
+        [
+            (name, crouched),
+            (None, crouched),
+            (name, false),
+            (None, false),
+        ]
+        .into_iter()
+        .flat_map(|(n, c)| [(n, c, running), (n, c, !running)])
+        .find_map(|key| self.reload.get(&key))
+        .copied()
     }
 }
 
@@ -369,6 +379,14 @@ impl Switch {
         }
     }
 
+    /// The stow clip's event put the weapon away (0x8228E250): her hands
+    /// are empty, and the take-up starts at once, the rest of the stow's
+    /// clip unplayed (measured in Xenia: a 0.50 s stow with its event at
+    /// 0.33 s lasts 0.33 s).
+    pub fn put_away(&mut self) {
+        self.time = self.time.max(self.stow.map_or(0.0, |s| s.1));
+    }
+
     /// Whether the class taken up holds by now (the stow is over).
     pub fn swapped(&self) -> bool {
         !matches!(self.at(self.time), Phase::Stow(..))
@@ -491,8 +509,18 @@ pub fn resolve(
         let mut equip = HashMap::new();
         let mut reload = HashMap::new();
         for (running, action) in [(false, "ReloadIdle"), (true, "ReloadRun")] {
-            if let Some(c) = by_action(action, class) {
-                reload.insert(running, c);
+            for (stance, crouched) in [("Upright", false), ("Crouched", true)] {
+                let Some(h) = table::action_handle(actions, stance, action) else {
+                    continue;
+                };
+                let names = table::held_names(t, class).into_iter().map(Some);
+                for name in names.chain([None]) {
+                    let held = (class, name.unwrap_or(table::ANY));
+                    let p = table::handle_clip_held(t, h, who, held, fits);
+                    if let Some(c) = p.and_then(|p| index(p.clip)) {
+                        reload.insert((name, crouched, running), c);
+                    }
+                }
             }
         }
         for side in [Side::Right, Side::Left] {
@@ -806,6 +834,16 @@ pub(crate) mod tests {
         assert_eq!(s.at(0.75), Phase::Equip(6, 0.25));
         assert_eq!(s.at(1.25), Phase::Done);
         assert!(!s.swapped());
+        // Put away at the stow's event: the take-up starts there.
+        let mut early = s;
+        early.time = 0.3;
+        early.put_away();
+        assert_eq!(early.at(early.time), Phase::Equip(6, 0.0));
+        assert!(early.swapped());
+        // Once taking up, nothing changes.
+        early.time = 0.7;
+        early.put_away();
+        assert_eq!(early.time, 0.7);
         // Standing back to the rifle: the pistol's standing stow, and the
         // rifle's standing take-up.
         let back = Switch::new(&m, to, from, false).timed(|_| 0.5);
@@ -845,18 +883,30 @@ pub(crate) mod tests {
     #[test]
     fn a_reload_plays_running_or_standing_as_the_table_has_it() {
         let both = Held {
-            reload: [(false, 11), (true, 12)].into(),
+            reload: [
+                ((None, false, false), 11),
+                ((None, false, true), 12),
+                ((None, true, false), 13),
+                ((Some(7), false, false), 14),
+            ]
+            .into(),
             ..Held::default()
         };
-        assert_eq!(both.reload_clip(false), Some(11));
-        assert_eq!(both.reload_clip(true), Some(12));
+        assert_eq!(both.reload_clip(None, false, false), Some(11));
+        assert_eq!(both.reload_clip(None, false, true), Some(12));
+        // Crouched, its own; and a gun with rows of its own plays them.
+        assert_eq!(both.reload_clip(None, true, false), Some(13));
+        assert_eq!(both.reload_clip(Some(7), false, false), Some(14));
+        // Another gun of the class plays the class's.
+        assert_eq!(both.reload_clip(Some(8), false, true), Some(12));
         // Only standing: running plays that too.
         let standing = Held {
-            reload: [(false, 11)].into(),
+            reload: [((None, false, false), 11)].into(),
             ..Held::default()
         };
-        assert_eq!(standing.reload_clip(true), Some(11));
-        assert_eq!(Held::default().reload_clip(false), None);
+        assert_eq!(standing.reload_clip(None, false, true), Some(11));
+        assert_eq!(standing.reload_clip(Some(7), true, true), Some(11));
+        assert_eq!(Held::default().reload_clip(None, false, false), None);
     }
 
     #[test]

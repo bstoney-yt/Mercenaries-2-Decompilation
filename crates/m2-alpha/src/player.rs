@@ -1463,13 +1463,15 @@ impl Player {
         true
     }
 
-    /// Starts changing the clip of what she holds: its class's
-    /// `ReloadRun` on the move, else its `ReloadIdle` ([`crate::held`]),
-    /// over her upper body. The clip's seconds, or `None` without one or
-    /// without her body (nothing plays).
-    pub fn start_reload(&mut self) -> Option<f32> {
+    /// Starts changing the clip of what she holds: `ReloadRun` on the
+    /// move, else `ReloadIdle`, in her stance, the gun's own (`name`, its
+    /// name in the clip tables) or its class's ([`crate::held`]), over her
+    /// upper body. The clip's seconds, or `None` without one or without
+    /// her body (nothing plays).
+    pub fn start_reload(&mut self, name: Option<u32>) -> Option<f32> {
         let running = self.character.velocity.with_y(0.0).length() > SET_OFF;
-        let clip = self.moves.of(self.shown.class)?.reload_clip(running)?;
+        let held = self.moves.of(self.shown.class)?;
+        let clip = held.reload_clip(name, self.aiming, running)?;
         let (_, rig) = self.model.as_ref()?;
         let length = rig.clips.get(clip)?.info.duration;
         eprintln!(
@@ -2773,6 +2775,7 @@ impl Player {
                 // event hands over at its end.
                 if std::mem::take(&mut rig.stowed) && self.shown != s.to {
                     eprintln!("event: stowweapon, {:?} put away", s.from.side);
+                    s.put_away();
                     swap = Some(s.to);
                 }
                 if std::mem::take(&mut rig.equipped) {

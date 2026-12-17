@@ -58,6 +58,10 @@ fills in:
   is also set;
 - **Seat and Target**, from the vehicle the person is in and its seat
   (0x8217DA80, 0x8229F2F0, 0x8229F048);
+- **PrimaryEquipmentClass and PrimaryEquipmentName** (on-foot table), from
+  the weapon's `Equipment` record, +4 and +8 (0x828011C0). Only reload rows
+  name a weapon: the `bullpup rifle`, the `shotgun` and the `revolver`,
+  upright and crouched;
 - **ActionDirection and DamageDirection**, from the person's direction
   record (`*0x83656C38`), when set.
 

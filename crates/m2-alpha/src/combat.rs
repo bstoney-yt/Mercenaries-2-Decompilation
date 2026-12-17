@@ -213,6 +213,9 @@ pub struct Rifle {
     /// `Rocket`), which picks the clips she holds it with; `None` read as
     /// a rifle's in the rifle's place and a rocket's in the launcher's.
     pub class: Option<u32>,
+    /// Its own name in the clip tables
+    /// ([`m2_engine::weapons::WeaponSpec::clip_name`]).
+    pub clip_name: Option<u32>,
     /// Its shots' sound set, muzzle flash and scatter, as its template
     /// gives them.
     pub feel: Feel,
@@ -244,6 +247,7 @@ impl Default for Rifle {
             flight: Flight::Round,
             lock_on: None,
             class: None,
+            clip_name: None,
             feel: Feel::default(),
             ui: None,
             camera: None,
@@ -299,6 +303,7 @@ impl Rifle {
             flight: spec.flight(),
             lock_on: spec.lock_on,
             class: spec.class,
+            clip_name: spec.clip_name,
             feel: spec.feel,
             ui: spec.ui,
             camera: spec.camera,
@@ -4834,7 +4839,7 @@ impl Combat {
             self.held_back = held_back;
         }
         if self.change_clip(trigger, on_foot && !f.player.holstered, dt)
-            && let Some(length) = f.player.start_reload()
+            && let Some(length) = f.player.start_reload(self.rifle.clip_name)
             && self.changing.is_some()
         {
             self.changing = Some(length);
