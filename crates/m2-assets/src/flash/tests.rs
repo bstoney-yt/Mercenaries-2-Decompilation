@@ -712,6 +712,34 @@ fn fscommands_enter_frame_and_intervals_reach_the_host() {
 }
 
 #[test]
+fn on_load_runs_once_after_the_first_frame_that_sets_it() {
+    // loaded = 0; this.onLoad = function() { loaded = loaded + 1 };
+    // as the PDA's map movie sets its own on its first frame.
+    let mut a = Asm::default();
+    a.set("loaded", |a| {
+        a.int(0);
+    });
+    let mut body = Asm::default();
+    body.set("loaded", |b| {
+        b.str("loaded").op(0x1C).int(1).op(0x47);
+    });
+    let mut f = Vec::new();
+    f.extend(b"\0");
+    f.extend(0u16.to_le_bytes());
+    f.extend((body.0.len() as u16).to_le_bytes());
+    a.str("this").op(0x1C).str("onLoad");
+    a.act(0x9B, &f);
+    a.0.extend(&body.0);
+    a.op(0x4F);
+    a.op(0x07);
+    let mut rt = run(&a, Vec::new());
+    assert_eq!(number(&var(&mut rt, "loaded")), 1.0);
+    // Never again as it plays.
+    rt.step(0.35);
+    assert_eq!(number(&var(&mut rt, "loaded")), 1.0);
+}
+
+#[test]
 fn drawing_api_fills_a_rectangle() {
     // this.beginFill(0x00ff00, 50); moveTo(0,0); lineTo(10,0); lineTo(10,10);
     // lineTo(0,10); endFill();

@@ -115,6 +115,8 @@ mod particles;
 mod path_hints;
 mod paths;
 mod pause;
+mod pda_check;
+mod pda_map;
 mod ped_panic;
 mod photo;
 mod pickup_marker;
@@ -326,6 +328,9 @@ struct Options {
     /// `--sea-check`: the sea's foam over a flat bed, offscreen
     /// ([`sea_check`]).
     sea_check: bool,
+    /// `--pda-check`: the PDA's map opened, panned and zoomed with
+    /// objectives on it ([`pda_check`]).
+    pda_check: bool,
     /// `--knockdown-check`: people knocked down out of the game's clips,
     /// offscreen, against their ragdoll's limits ([`knockdown_check`]).
     knockdown_check: bool,
@@ -1133,6 +1138,7 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
             "--fuel-check" => o.fuel_check = true,
             "--ragdoll-check" => o.ragdoll_check = true,
             "--sea-check" => o.sea_check = true,
+            "--pda-check" => o.pda_check = true,
             "--knockdown-check" => o.knockdown_check = true,
             "--beam-check" => o.beam_check = true,
             "--round-check" => o.round_check = true,
@@ -2360,6 +2366,12 @@ fn run(
         };
         let pass = sea_check::run(install)?;
         errlog::exit(if pass { 0 } else { 1 });
+    }
+    if options.pda_check {
+        let Some(install) = &install else {
+            anyhow::bail!("--pda-check needs the game (--install)");
+        };
+        errlog::exit(if pda_check::run(install) { 0 } else { 1 });
     }
     if options.spray_check {
         let Some(install) = &install else {
