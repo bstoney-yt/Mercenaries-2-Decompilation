@@ -11094,10 +11094,23 @@ fn board_pressed(
         .zip(start)
         .map(|(a, b)| a.distance(b));
     eprintln!("board: 4 s on the pedal moved it {moved:.2?} m");
-    game.step(use_key, tick);
-    for _ in 0..120 {
-        game.step(Intent::default(), tick);
+    // Out, she is drawn from the first frame on (not landed she is not).
+    let (mut out, mut unseen) = (0, 0);
+    for k in 0..240 {
+        game.step(if k == 0 { use_key } else { Intent::default() }, tick);
+        if let Some(p) = game.scene.player.as_ref().filter(|p| p.driving.is_none()) {
+            out += 1;
+            unseen += u32::from(!p.landed);
+        }
     }
+    eprintln!(
+        "board: out-check: {} {unseen} of {out} frames out of the vehicle without her",
+        if out > 0 && unseen == 0 {
+            "PASS"
+        } else {
+            "FAIL"
+        }
+    );
     if let (Some(p), Some(w)) = (&game.scene.player, &game.scene.world)
         && let Some(at) = game.scene.vehicles[i]
             .id
@@ -13546,8 +13559,8 @@ fn wreck_blast_check(game: &mut Game, tick: f32, at: Option<f32>) {
         // once ([`crate::player::Player::step_out_at`]; q728d: put down by
         // `drop_at`, she waited on the whole world's streaming, which
         // never stopped).
-        if let Some(p) = game.scene.player.as_mut() {
-            p.step_out_at(start + way * at.unwrap_or(5.9));
+        if let (Some(w), Some(p)) = (game.scene.world.as_ref(), game.scene.player.as_mut()) {
+            p.step_out_at(&w.physics, start + way * at.unwrap_or(5.9));
         }
         for _ in 0..(6.0 / tick) as u32 {
             if game.scene.player.as_ref().is_some_and(|p| p.landed) {
