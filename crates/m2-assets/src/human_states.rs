@@ -51,15 +51,19 @@
 //! transitions (0x824239C8) and each stance's actions (0x82423B20); a
 //! lookup here is by name, which finds the same one.
 //!
-//! **Not traced**: what the settings do. They are named by their offsets.
-//! Read from which actions set them (inferred, not from code): +0x1c and
-//! +0x21 go with actions she can move in (`Idle`, `Jump`,
-//! `JumpTakeoffMoving`, the reloads; not `JumpTakeoffStationary`), +0x1d
-//! with ones she can use a weapon in, +0x1e and +0x1f are off for the
-//! moves that take the whole body over (dives, vaults, staggers, fall
-//! impacts), +0x20 is on for a few she is held in (grapples, knockdowns,
-//! melee counters), and the mode is `FULL` for the deaths and knockdowns
-//! and `ON_END` for `DieAnimatedRagdoll`, so it reads as when the ragdoll
+//! **Traced**: +0x21 is whether she may move (0x82178630 zeroes her wanted
+//! move otherwise), and +0x1d whether a raised gun may stay up (0x824333E0
+//! lowers it otherwise).
+//!
+//! **Not traced**: what the other settings do. They are named by their
+//! offsets. Read from which actions set them (inferred, not from code):
+//! +0x1c goes with actions she can move in (`Idle`, `Jump`,
+//! `JumpTakeoffMoving`, the reloads; not `JumpTakeoffStationary`), +0x1e
+//! and +0x1f are off for the moves that take the whole body over (dives,
+//! vaults, staggers, fall impacts), +0x20 is on for a few she is held in
+//! (grapples, knockdowns, melee counters), and the mode is `FULL` for the
+//! deaths and knockdowns and `ON_END` for `DieAnimatedRagdoll`, so it reads
+//! as when the ragdoll
 //! takes over. The animation driver (0x82420A00) compares the mode with
 //! `ON_END`'s hash.
 

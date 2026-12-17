@@ -213,6 +213,9 @@ pub struct Rifle {
     /// `Rocket`), which picks the clips she holds it with; `None` read as
     /// a rifle's in the rifle's place and a rocket's in the launcher's.
     pub class: Option<u32>,
+    /// Its own name in the clip tables
+    /// ([`m2_engine::weapons::WeaponSpec::clip_name`]).
+    pub clip_name: Option<u32>,
     /// Its shots' sound set, muzzle flash and scatter, as its template
     /// gives them.
     pub feel: Feel,
@@ -244,6 +247,7 @@ impl Default for Rifle {
             flight: Flight::Round,
             lock_on: None,
             class: None,
+            clip_name: None,
             feel: Feel::default(),
             ui: None,
             camera: None,
@@ -299,6 +303,7 @@ impl Rifle {
             flight: spec.flight(),
             lock_on: spec.lock_on,
             class: spec.class,
+            clip_name: spec.clip_name,
             feel: spec.feel,
             ui: spec.ui,
             camera: spec.camera,
@@ -513,8 +518,6 @@ pub fn in_world(at: Vec3) -> bool {
 const RIFLE_DAMAGE: f32 = 34.0;
 /// The carbine round's `Damage`, which [`RIFLE_DAMAGE`] stands for.
 const CARBINE_ROUND: f32 = 6.0;
-/// How long she keeps the rifle up after a shot, seconds.
-const AIM_AFTER_SHOT: f32 = 0.6;
 /// Muzzle flashes: how long they last (a few frames) and how far they
 /// reach from the muzzle, metres. Invented, to look like the game's.
 const FLASH_TIME: f32 = 0.05;
@@ -2580,7 +2583,6 @@ pub struct Combat {
     bomb_reload: f32,
     /// Bombs dropped from a bomb bay, for the log.
     pub bombs_dropped: u32,
-    aim_left: f32,
     /// What her shots have added to her gun's cone
     /// ([`m2_engine::weapons::Bloom`]).
     bloom: m2_engine::weapons::Bloom,
@@ -3235,7 +3237,6 @@ impl Default for Combat {
             bomb_reload: 0.0,
             bombs_dropped: 0,
             manned: None,
-            aim_left: 0.0,
             bloom: m2_engine::weapons::Bloom::default(),
             throw_in: None,
             bash_in: None,
@@ -4734,7 +4735,6 @@ impl Combat {
         self.reload = m2_engine::weapons::gun_cool(self.reload, dt, trigger.fire);
         self.mg_reload -= dt;
         self.bomb_reload -= dt;
-        self.aim_left -= dt;
         let feel = self.rifle.feel;
         self.bloom
             .settle(&feel, dt, self.rifle.gap, trigger.fire, f.player.aiming);
@@ -4769,6 +4769,7 @@ impl Combat {
                 }
                 f.player.down = false;
                 f.player.aiming = false;
+                f.player.firing = false;
             }
         } else if !self.scripted_health {
             self.heal(f.player.driving.is_some(), dt);
@@ -4792,7 +4793,13 @@ impl Combat {
             _ => {}
         }
         f.player.launcher = self.weapon == Weapon::Rpg;
-        f.player.in_hand = self.in_hand();
+        // Her weapons put away she holds nothing: the pose, the gaits and
+        // the jump are the table's unarmed rows for her.
+        f.player.in_hand = if f.player.holstered {
+            crate::held::InHand::NOTHING
+        } else {
+            self.in_hand()
+        };
         // A clip changed starts her reload clip over her upper body, and
         // the rifle's change lasts as long as it (playtest 8: only the
         // reload's sound was heard).
@@ -4832,7 +4839,7 @@ impl Combat {
             self.held_back = held_back;
         }
         if self.change_clip(trigger, on_foot && !f.player.holstered, dt)
-            && let Some(length) = f.player.start_reload()
+            && let Some(length) = f.player.start_reload(self.rifle.clip_name)
             && self.changing.is_some()
         {
             self.changing = Some(length);
@@ -5093,9 +5100,12 @@ impl Combat {
         self.clock += dt;
         self.track_lock(f, dt);
         self.wire_hers(f);
-        // Changing the clip, she lowers the rifle.
-        let holding = on_foot && (trigger.aim || self.aim_left > 0.0) && self.changing.is_none();
-        f.player.aiming = holding;
+        // The aim button crouches her; the trigger only raises the gun
+        // ([`m2_engine::on_foot::GunUp`]), not while it is being loaded.
+        // Changing the clip she stays crouched, as the 360's state table
+        // has her (`Crouched` `ReloadIdle` and `ReloadRun`).
+        f.player.aiming = on_foot && trigger.aim;
+        f.player.firing = on_foot && trigger.fire && self.changing.is_none();
 
         // Soldiers' shots and grenades.
         let target = self.target(f.player, true);
@@ -5422,7 +5432,6 @@ impl Combat {
         }
         self.rifle_rounds.clip -= 1;
         self.fired.rifle += 1;
-        self.aim_left = AIM_AFTER_SHOT;
         let (eye, aim) = Self::aim_ray(f.player);
         let (from, case) = Self::muzzle_and_case(f, f.arsenal.of_gun(&self.rifle));
         let ammo = self.rifle.ammo;
@@ -6343,6 +6352,7 @@ impl Combat {
         f.player.ragdoll = Some(id);
         f.player.down = true;
         f.player.aiming = false;
+        f.player.firing = false;
         let entering = KNOCKDOWN_ENTER;
         eprintln!("knockdown: she is down for {seconds:.1} s, after a {entering:.2} s KnockDown");
         self.knocked = Some(KnockedHer {
@@ -6790,6 +6800,7 @@ impl Combat {
             self.died = self.scripted_health;
             f.player.down = true;
             f.player.aiming = false;
+            f.player.firing = false;
             // On foot the 360 posts her `Die` (0x82287F98, when no hit's
             // direction is picked), whose action has no clip and the mode
             // `FULL`: she goes limp where she stands. The beta does not
@@ -6899,7 +6910,6 @@ impl Combat {
             return;
         }
         self.fired.rockets += 1;
-        self.aim_left = AIM_AFTER_SHOT * 2.0;
         let (eye, dir) = Self::aim_ray(f.player);
         let from = Self::muzzle(f, f.arsenal.of_gun(&self.launcher));
         // Aim the rocket from the launcher at what the crosshair is on.
@@ -6974,7 +6984,6 @@ impl Combat {
             return;
         }
         self.fired.lobbed += 1;
-        self.aim_left = AIM_AFTER_SHOT * 2.0;
         let (eye, dir) = Self::aim_ray(f.player);
         let from = Self::muzzle(
             f,

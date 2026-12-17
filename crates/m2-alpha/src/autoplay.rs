@@ -9747,6 +9747,7 @@ mod tests {
                 name: "Mounted Grenade Launcher".into(),
                 model: None,
                 class: None,
+                clip_name: None,
                 semi: false,
                 rate_of_fire: 200.0,
                 aim_ai: 15f32.to_radians(),

@@ -75,7 +75,7 @@ impl Puppet {
         // The hero's name hash stands in for the game's entity handle
         // (invented).
         let rate = rig.play_rate(gait, moved, m2_assets::name_hash(self.hero.name()));
-        rig.advance(dt * rate);
+        rig.advance_at(dt, rate);
     }
 
     /// Where its model goes, as `Player::model_matrix` places the player.
