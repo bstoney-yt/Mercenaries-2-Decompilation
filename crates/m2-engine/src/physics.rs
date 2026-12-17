@@ -10657,6 +10657,21 @@ impl Physics {
             .map(|(_, hit)| (hit.time_of_impact, vec3(hit.normal)))
     }
 
+    /// The terrain's height at `x`, `z`, whatever stands on it or lies
+    /// under it (the 360's ground query by x and z alone, 0x82194E20):
+    /// the highest of its cells there. `None` where none is loaded.
+    pub fn terrain_height(&self, x: f32, z: f32) -> Option<f32> {
+        let top = crate::seats::WORLD_HEIGHT;
+        let ray = r::Ray::new(vector(Vec3::new(x, top, z)), vector(Vec3::NEG_Y));
+        let cell = |h: r::ColliderHandle, _: &r::Collider| {
+            matches!(self.keys.get(&h), Some(StaticKey::Cell(_)))
+        };
+        self.world
+            .query_pipeline_with_filter(solid().predicate(&cell))
+            .cast_ray(&ray, top * 2.0, true)
+            .map(|(_, t)| top - t)
+    }
+
     /// The bodies vehicle `id` is made of: its chassis, and its turret's
     /// and gun's where they hinge on it as bodies of their own.
     fn vehicle_bodies(&self, id: VehicleId) -> Vec<r::RigidBodyHandle> {

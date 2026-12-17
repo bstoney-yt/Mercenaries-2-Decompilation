@@ -900,6 +900,31 @@ pub fn leave_entrance(over: Option<f32>) -> Leave {
     }
 }
 
+/// How far over the feet a spot is tested from, metres (0x82B7C0E8): a
+/// spot deeper than this under the terrain is not clear (0x8229A8D8).
+pub const SPOT_RISE: f32 = 0.6;
+/// The clear point search lifts a spot onto the terrain over it only when
+/// that is nearer than this over the point it tests, metres (0x820BB1F8).
+pub const SPOT_LIFT: f32 = 30.0;
+
+/// Whether a spot with the feet at `y` is under the `terrain` there
+/// ([`crate::Physics::terrain_height`]): `Rider_IsSpotClear` 0x8229A8D8,
+/// asked as a rider leaves a seat (0x822A2648), is false there, whatever
+/// else is about, and the rider goes to the clear point search's place.
+pub fn under_terrain(y: f32, terrain: Option<f32>) -> bool {
+    terrain.is_some_and(|t| y + SPOT_RISE < t)
+}
+
+/// The height a spot at `y` is put at by the clear point search
+/// (0x8239F440): onto the `terrain` when that is over the point it tests,
+/// [`SPOT_RISE`] over `y`, by less than [`SPOT_LIFT`].
+pub fn lifted(y: f32, terrain: Option<f32>) -> f32 {
+    match terrain {
+        Some(t) if under_terrain(y, terrain) && t - (y + SPOT_RISE) < SPOT_LIFT => t,
+        _ => y,
+    }
+}
+
 /// Every vehicle template's seats and entrances, by template id.
 pub fn read_vehicles(db: &Layer<'_>) -> HashMap<u32, VehicleSeats> {
     let mut doors = crate::vehicle_door::read(db);
@@ -1261,6 +1286,21 @@ pub fn may_switch(seated: bool, taken: bool, busy: bool) -> Result<(), SwitchRef
 mod tests {
     // A `Turret` record without its speeds turns at 20 degrees a second
     // (90 in 4.5 s), within +-90 degrees, as on the 360 (0x823EC738).
+    /// A spot under the terrain is not clear and goes up onto it; one
+    /// within the test's rise of it, over it, or far down under it (a cave)
+    /// stays (0x8229A8D8, 0x8239F440).
+    #[test]
+    fn a_spot_under_the_terrain_is_lifted_onto_it() {
+        assert!(under_terrain(-47.0, Some(-46.2)));
+        assert_eq!(lifted(-47.0, Some(-46.2)), -46.2);
+        for (y, t) in [(-46.7, Some(-46.2)), (3.0, Some(1.0)), (3.0, None)] {
+            assert!(!under_terrain(y, t));
+            assert_eq!(lifted(y, t), y);
+        }
+        assert!(under_terrain(-40.0, Some(0.0)));
+        assert_eq!(lifted(-40.0, Some(0.0)), -40.0);
+    }
+
     #[test]
     fn a_turret_record_without_speeds_or_limits_takes_the_360s_defaults() {
         let r = |d: f32| d.to_radians();

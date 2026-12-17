@@ -8960,7 +8960,39 @@ fn exit_plan(
         (_, None) => door_out(at, &v.spec),
         (_, Some(p)) => p,
     };
-    (kind, place)
+    // A place under the terrain (a car sunk on its side) is not clear
+    // (0x8229A8D8 from 0x822A2648): the clear point search's instead.
+    let under = m2_engine::seats::under_terrain(place.y, physics.terrain_height(place.x, place.z));
+    let place = if under {
+        clear_point(physics, v, at).unwrap_or(place)
+    } else {
+        place
+    };
+    (kind, above_ground(physics, place))
+}
+
+/// `place` lifted onto the terrain when it is under it
+/// ([`m2_engine::seats::lifted`], the clear point search 0x8239F440).
+pub(crate) fn above_ground(physics: &Physics, place: Vec3) -> Vec3 {
+    place.with_y(m2_engine::seats::lifted(
+        place.y,
+        physics.terrain_height(place.x, place.z),
+    ))
+}
+
+/// How far over the ground under it an exit's `place` is (below 0: the
+/// ground is over it), looked for from [`m2_engine::seats::SPOT_RISE`]
+/// over it, as the clear point search (0x8239F440) casts down from there:
+/// from the place itself, the ground just over it was never met.
+fn over_ground(physics: &Physics, place: Vec3) -> Option<f32> {
+    use m2_engine::seats::{GROUND_REACH, SPOT_RISE};
+    physics
+        .cast_ray_fixed(
+            place + Vec3::Y * SPOT_RISE,
+            Vec3::NEG_Y,
+            GROUND_REACH + SPOT_RISE,
+        )
+        .map(|(d, _)| d - SPOT_RISE)
 }
 
 /// The clear point search (0x8239F440, from 0x822A13D0): the first of
@@ -8968,6 +9000,7 @@ fn exit_plan(
 /// she fits, at the hull's height. From the 360 code but for the fit:
 /// here a clear ray from the vehicle's middle at 1.2 m to the place
 /// (inferred; the 360 tests her capsule there). The index it took with it.
+/// A place under the terrain goes up onto it ([`above_ground`]).
 pub(crate) fn clear_point_indexed(
     physics: &Physics,
     v: &ParkedVehicle,
@@ -8987,7 +9020,7 @@ pub(crate) fn clear_point_indexed(
             let way = q.with_y(from.y) - from;
             physics.cast_ray_past(from, way, way.length(), id).is_none()
         })
-        .map(|(k, q)| (k, q.with_y(base)))
+        .map(|(k, q)| (k, above_ground(physics, q.with_y(base))))
 }
 
 fn clear_point(physics: &Physics, v: &ParkedVehicle, at: Mat4) -> Option<Vec3> {
@@ -9063,6 +9096,7 @@ pub(crate) fn death_exit(
     } else {
         at.transform_point3(v.spec.seat.unwrap_or(Vec3::ZERO))
     };
+    let place = above_ground(physics, place);
     player.step_out_at(physics, place);
     player.character.velocity = Vec3::ZERO;
     player.driving = None;
@@ -9261,6 +9295,7 @@ pub(crate) fn get_out_at(
     facing: f32,
 ) {
     get_out(physics, v, seat, player);
+    let place = above_ground(physics, place);
     player.step_out_at(physics, place);
     player.facing = facing;
     eprintln!(
@@ -9312,16 +9347,14 @@ pub(crate) fn get_out(
             );
         } else {
             // By her height over the ground under the door
-            // (`Rider_SnapToGroundOrFall` 0x822A23F8, from 1,000 m down,
+            // (`Rider_SnapToGroundOrFall` 0x822A23F8, [`over_ground`],
             // [`m2_engine::seats::leave_entrance`]): 3 m or more (out of
             // a hovering helicopter), she falls from there; else onto the
             // ground by the door, not onto a boulder or roof over it; at
             // once (the ground is in). Inferred: the ground is the
             // world's fixed bodies, not the vehicle she leaves.
-            use m2_engine::seats::{GROUND_REACH, Leave, leave_entrance};
-            let over = physics
-                .cast_ray_fixed(place, Vec3::NEG_Y, GROUND_REACH)
-                .map(|(d, _)| d);
+            use m2_engine::seats::{Leave, leave_entrance};
+            let over = over_ground(physics, place);
             if leave_entrance(over) == Leave::Fall {
                 player.launch(place, Vec3::ZERO);
                 eprintln!("exit: {:.1} m up, she falls", over.unwrap_or(f32::INFINITY));
@@ -10085,6 +10118,39 @@ mod tests {
         assert_eq!(heli_height(Some(-10.0), Some(0.0), 8.0, None), 8.0);
         // Nothing under it within 20 m: its height over the ground.
         assert_eq!(heli_height(Some(5.0), None, 45.0, None), 40.0);
+    }
+
+    // JetCon001's sunk jeep (2026-12-17): its exit at y -46.7 with the sea
+    // bed at -46.2 is 0.5 m under the ground, not over nothing. An exit
+    // further under is put up on the terrain, not on a roof over it.
+    #[test]
+    fn an_exit_under_the_sea_bed_finds_it() {
+        use super::{Physics, Vec3, above_ground, over_ground};
+        use m2_engine::seats::{Leave, leave_entrance};
+        use m2_engine::{CollisionShape, StaticKey};
+        use m2_math::glam::Quat;
+        let level = CollisionShape::mesh(
+            &[
+                Vec3::new(-50.0, 0.0, -50.0),
+                Vec3::new(50.0, 0.0, -50.0),
+                Vec3::new(50.0, 0.0, 50.0),
+                Vec3::new(-50.0, 0.0, 50.0),
+            ],
+            &[[0, 1, 2], [0, 2, 3]],
+        )
+        .unwrap();
+        let mut p = Physics::new();
+        for (key, y) in [(StaticKey::Cell(1), -46.2), (StaticKey::Object(1), -30.0)] {
+            p.add_static(key, &level, Vec3::Y * y, Quat::IDENTITY);
+        }
+        p.step(1.0 / 60.0);
+        let sunk = Vec3::Y * -46.7;
+        assert_eq!(above_ground(&p, sunk), sunk);
+        let over = over_ground(&p, sunk);
+        assert!(over.is_some_and(|d| (d + 0.5).abs() < 1e-3), "{over:?}");
+        assert!(matches!(leave_entrance(over), Leave::Ground(_)));
+        let deeper = above_ground(&p, Vec3::Y * -50.0);
+        assert!((deeper.y + 46.2).abs() < 1e-3, "{deeper}");
     }
 
     // A rider sat inside a cab is blocked as the 360's capsule cast finds
