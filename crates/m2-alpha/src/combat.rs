@@ -14684,7 +14684,8 @@ mod tests {
                 hint: None,
                 pellets,
                 aim_ai: 15f32.to_radians(),
-                speed: 0.0,
+                // Slow enough to be still on their way a tick later.
+                speed: 60.0,
                 fall: 0.0,
                 round_model: None,
             };
