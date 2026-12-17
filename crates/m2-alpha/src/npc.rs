@@ -12818,6 +12818,11 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn empty_model() -> GpuModel {
+        model_hiding(Default::default())
+    }
+
+    /// An [`empty_model`] hiding `hidden` of its nodes, intact and wrecked.
+    pub(crate) fn model_hiding(hidden: [Vec<bool>; 2]) -> GpuModel {
         let cpu = m2_engine::CpuModel {
             hash: 0,
             pieces: Vec::new(),
@@ -12826,11 +12831,12 @@ pub(crate) mod tests {
             skipped_groups: 0,
             collision: None,
             members: Vec::new(),
-            hidden: Default::default(),
+            hidden,
             textures: Vec::new(),
             tiny_members: Vec::new(),
             sinks: Vec::new(),
             breakup: None,
+            wreck: None,
             sent_off: None,
             parts: None,
             state_fx: Default::default(),
