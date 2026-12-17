@@ -1374,7 +1374,7 @@ mod tests {
     fn she_crawls_out_straight_at_the_slides_speed() {
         let from = Vec3::new(1.0, 2.0, 3.0);
         let mut c = Crawl::new(from, from + Vec3::X * 4.5);
-        let mut t = 0.0;
+        let mut t = 0.0f32;
         while !c.step(1.0 / 60.0) {
             t += 1.0 / 60.0;
         }
