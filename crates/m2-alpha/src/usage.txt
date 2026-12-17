@@ -269,6 +269,9 @@ m2-alpha [options]
                          the game's clips; 5 s on, every joint within its
                          ragdoll's limits and nobody folded at the waist;
                          knockdown-check: PASS or FAIL and a RESULT line
+  --beam-check           offscreen, no world: a searchlight's beam against
+                         the night sky, as bright as in footage
+                         (beam-check: RESULT PASS or FAIL)
   --round-check          offscreen, no world: what is seen of four guns'
                          rounds on their way, no longer than the rounds' own
                          models (round-check: PASS/FAIL lines and a RESULT

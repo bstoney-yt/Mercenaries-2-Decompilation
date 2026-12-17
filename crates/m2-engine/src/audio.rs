@@ -1224,6 +1224,14 @@ pub const PARAM_REVS: u32 = 0x8834_a6b4;
 pub const PARAM_SLIDE: u32 = 0x79a9_e4cc;
 pub const PARAM_BRAKE: u32 = 0xa922_b8ee;
 pub const PARAM_SURFACE: u32 = 0xb2ba_fff9;
+/// How much of a person is under water, 0 (dry) to 1, which crossfades
+/// their footsteps' dry and wet tracks.
+///
+/// From the 360 code: a clip's surface sound sends it (0x8235DBA0) from
+/// the first body of the person's physics actor (+0x50), where the water
+/// action keeps the share of the body under water (0x821A7608); every
+/// other clip sound sends 0.
+pub const PARAM_WATER: u32 = 0x4dfa_b0f8;
 
 /// A looping mixed cue played track by track, each moved by its curves
 /// (an engine: idle, low and high loops crossfaded as the data says).
@@ -1343,6 +1351,51 @@ pub struct KeySounds {
     /// For a cue record's sounds: how its starts pick among them
     /// ([`KeySounds::start`]).
     pub variants: Option<Variants>,
+    /// The tracks of a mixed cue that [`PARAM_WATER`] moves, to mix again
+    /// for someone in the water ([`KeySounds::wet`]); `sounds` has them
+    /// mixed dry.
+    pub tracks: Option<Arc<Vec<MixTrack>>>,
+}
+
+/// A mixed cue's track as [`KeySounds`] mixes it.
+#[derive(Clone, Debug)]
+pub struct MixTrack {
+    /// Its record's variants.
+    pub sounds: Vec<SoundBuffer>,
+    /// Seconds from the cue's start.
+    pub start: f32,
+    /// Its record's level times its own.
+    pub gain: f32,
+    pub curves: Vec<m2_assets::voice::Curve>,
+}
+
+impl MixTrack {
+    /// Its gain with `water` of the person under water: its volume curves
+    /// of [`PARAM_WATER`] multiplied in, the product held to 0 to 1 (as
+    /// [`EngineCue::mix`] has them). Curves of other parameters are passed
+    /// over.
+    fn gain_at(&self, water: f32) -> f32 {
+        use m2_assets::voice::CURVE_VOLUME;
+        let mut moved = self
+            .curves
+            .iter()
+            .filter(|c| c.param == PARAM_WATER && c.kind == CURVE_VOLUME)
+            .map(|c| c.at(water))
+            .peekable();
+        if moved.peek().is_none() {
+            return self.gain;
+        }
+        (self.gain * moved.product::<f32>()).clamp(0.0, 1.0)
+    }
+}
+
+/// Take `k` of a mixed cue with `water` of the person under water: each
+/// track's `k`th variant (round its variants), its start and its gain.
+fn take_of(tracks: &[MixTrack], k: usize, water: f32) -> Vec<(&SoundBuffer, f32, f32)> {
+    tracks
+        .iter()
+        .map(|t| (&t.sounds[k % t.sounds.len()], t.start, t.gain_at(water)))
+        .collect()
 }
 
 /// A cue record's variants as [`KeySounds`] holds them: the record (its
@@ -1357,6 +1410,18 @@ pub struct Variants {
 }
 
 impl KeySounds {
+    /// What a start plays for someone with `water` of them under water
+    /// (0 to 1), for `draw` evenly in 0 to 1: one of its takes with its
+    /// tracks at that water's levels. `None` on dry ground and for a cue
+    /// the water doesn't move: what [`pick`](Self::pick) gives is right.
+    pub fn wet(&self, water: f32, draw: f32) -> Option<SoundBuffer> {
+        let tracks = self.tracks.as_ref().filter(|_| water > 0.0)?;
+        let takes = self.sounds.len();
+        let k = ((draw * takes as f32) as usize).min(takes.saturating_sub(1));
+        let hash = self.sounds.first()?.0.hash;
+        mix_layers(hash, &take_of(tracks, k, water))
+    }
+
     /// What a start plays at, for draws of 0 to 1: its gain and its rate.
     pub fn started(&self, level_draw: f32, pitch_draw: f32) -> (f32, f32) {
         match &self.start {
@@ -1433,6 +1498,7 @@ impl KeySounds {
                     sound,
                     memory: Default::default(),
                 }),
+                tracks: None,
             });
         }
         if let Some(found) = tables
@@ -1451,6 +1517,7 @@ impl KeySounds {
             (!sounds.is_empty()).then(|| Self {
                 start: None,
                 variants: None,
+                tracks: None,
                 how: format!(
                     "{how}: {} sounds ({}), each alike",
                     sounds.len(),
@@ -1486,12 +1553,14 @@ impl KeySounds {
         tables: &[CueTable],
         mix: &m2_assets::MixedCue,
     ) -> Option<Self> {
-        let records: Vec<(&m2_assets::voice::Record, f32, f32)> = mix
+        let records: Vec<(&m2_assets::voice::Record, &m2_assets::voice::Track, &[_])> = mix
             .tracks
             .iter()
-            .filter_map(|t| {
+            .enumerate()
+            .filter_map(|(i, t)| {
                 let table = tables.iter().find(|c| c.hash == t.table)?;
-                Some((table.records.get(t.record as usize)?, t.start, t.level))
+                let curves = mix.curves.get(i).map_or(&[][..], Vec::as_slice);
+                Some((table.records.get(t.record as usize)?, t, curves))
             })
             .collect();
         let mut banks: Vec<u32> = records
@@ -1506,9 +1575,9 @@ impl KeySounds {
             .iter()
             .filter_map(|(r, _, _)| Falloff::of(r))
             .reduce(|a, b| if b.far > a.far { b } else { a });
-        let layers: Vec<(Vec<SoundBuffer>, f32, f32)> = records
+        let mut layers: Vec<MixTrack> = records
             .iter()
-            .map(|(r, start, level)| {
+            .map(|(r, track, curves)| {
                 let sounds: Vec<SoundBuffer> = r
                     .variants
                     .iter()
@@ -1516,34 +1585,38 @@ impl KeySounds {
                     .filter(|s| s.frames() > 0)
                     .collect();
                 let volume = if r.volume > 0.0 { r.volume } else { 1.0 };
-                (sounds, *start, volume * level)
+                MixTrack {
+                    sounds,
+                    start: track.start,
+                    gain: volume * track.level,
+                    curves: curves.to_vec(),
+                }
             })
-            .filter(|(s, _, _)| !s.is_empty())
+            .filter(|t| !t.sounds.is_empty())
             .collect();
         // A loop (-1 s) starts at its first track: no silence ahead of it
         // each time round (inferred; the minigun's starts 0.033 s in).
         let lead = if mix.seconds < 0.0 {
-            layers.iter().map(|l| l.1).fold(f32::INFINITY, f32::min)
+            layers.iter().map(|l| l.start).fold(f32::INFINITY, f32::min)
         } else {
             0.0
         };
-        let layers: Vec<(Vec<SoundBuffer>, f32, f32)> = layers
-            .into_iter()
-            .map(|(s, start, gain)| (s, (start - lead).max(0.0), gain))
-            .collect();
-        let most = layers.iter().map(|l| l.0.len()).max()?;
+        for t in &mut layers {
+            t.start = (t.start - lead).max(0.0);
+        }
+        let most = layers.iter().map(|t| t.sounds.len()).max()?;
         let takes = most.clamp(1, MIXES);
         let mut peak = 0.0_f32;
         let sounds: Vec<(SoundBuffer, f32)> = (0..takes)
             .filter_map(|k| {
-                let picked: Vec<(&SoundBuffer, f32, f32)> = layers
-                    .iter()
-                    .map(|(s, start, gain)| (&s[k % s.len()], *start, *gain))
-                    .collect();
+                let picked = take_of(&layers, k, 0.0);
                 peak = peak.max(layers_peak(&picked).unwrap_or(0.0));
                 Some((mix_layers(mix.cue, &picked)?, 1.0))
             })
             .collect();
+        let watered = layers
+            .iter()
+            .any(|t| t.curves.iter().any(|c| c.param == PARAM_WATER));
         (!sounds.is_empty()).then(|| Self {
             start: None,
             looped: None,
@@ -1554,10 +1627,12 @@ impl KeySounds {
                 mix.tracks.len(),
                 layers
                     .iter()
-                    .map(|(s, start, gain)| format!(
-                        "{} at {start:.2} s x{gain:.2} ({} Hz)",
-                        s.len(),
-                        s[0].rate
+                    .map(|t| format!(
+                        "{} at {:.2} s x{:.2} ({} Hz)",
+                        t.sounds.len(),
+                        t.start,
+                        t.gain_at(0.0),
+                        t.sounds[0].rate
                     ))
                     .collect::<Vec<_>>()
                     .join(", "),
@@ -1567,6 +1642,7 @@ impl KeySounds {
             sounds,
             volume: 1.0,
             falloff,
+            tracks: watered.then(|| Arc::new(layers)),
         })
     }
 
@@ -2425,6 +2501,7 @@ mod tests {
             how: String::new(),
             looped: None,
             variants: None,
+            tracks: None,
         };
         assert_eq!(key.pick(0.0).map(|s| s.hash), Some(1));
         assert_eq!(key.pick(0.2).map(|s| s.hash), Some(1));
@@ -2438,6 +2515,52 @@ mod tests {
         assert_eq!(alike.pick(0.1).map(|s| s.hash), Some(1));
         assert_eq!(alike.pick(0.9).map(|s| s.hash), Some(2));
         assert!(KeySounds::default().pick(0.5).is_none());
+    }
+
+    #[test]
+    fn a_step_on_dry_ground_is_mixed_without_its_wet_tracks() {
+        use m2_assets::voice::{CURVE_VOLUME, Curve};
+        let flat = |level: i16| SoundBuffer {
+            hash: 1,
+            channels: 1,
+            rate: 22050,
+            samples: vec![level; 8].into(),
+        };
+        let track = |level, points: &[(f32, f32)]| MixTrack {
+            sounds: vec![flat(level)],
+            start: 0.0,
+            gain: 1.0,
+            curves: vec![Curve {
+                kind: CURVE_VOLUME,
+                param: PARAM_WATER,
+                points: points.to_vec(),
+            }],
+        };
+        // A dry track fading out with the water and a wet one fading in.
+        let tracks = vec![
+            track(100, &[(0.0, 1.0), (0.5, 0.0), (1.0, 0.0)]),
+            track(1000, &[(0.0, 0.0), (0.5, 1.0), (1.0, 1.0)]),
+        ];
+        let dry = mix_layers(7, &take_of(&tracks, 0, 0.0)).unwrap();
+        assert_eq!(dry.samples[0], 100);
+        let key = KeySounds {
+            sounds: vec![(dry, 1.0)],
+            volume: 1.0,
+            tracks: Some(Arc::new(tracks)),
+            ..Default::default()
+        };
+        assert!(key.wet(0.0, 0.5).is_none(), "dry: the mix it has");
+        assert_eq!(key.wet(0.25, 0.5).unwrap().samples[0], 550);
+        assert_eq!(key.wet(1.0, 1.0).unwrap().samples[0], 1000);
+        // A cue the water doesn't move.
+        assert!(
+            KeySounds {
+                tracks: None,
+                ..key
+            }
+            .wet(1.0, 0.5)
+            .is_none()
+        );
     }
 
     #[test]
