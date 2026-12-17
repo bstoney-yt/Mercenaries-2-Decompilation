@@ -1830,8 +1830,17 @@ impl CollisionShape {
             runs.clear();
         }
         let count = kept.len();
-        let shape =
-            r::SharedShape::trimesh(vertices.iter().map(|&v| vector(v)).collect(), kept).ok()?;
+        // Without the edge fix, what slides over a flat face meets the seam
+        // between its triangles as a wall: a car at 32 m/s up the PMC's
+        // bridge lost half its speed in a step and flipped on the ramp's
+        // diagonal (playtest 2026-12-17). Both sides stay solid, as they
+        // were.
+        let shape = r::SharedShape::trimesh_with_flags(
+            vertices.iter().map(|&v| vector(v)).collect(),
+            kept,
+            r::TriMeshFlags::FIX_INTERNAL_EDGES_TWO_SIDED,
+        )
+        .ok()?;
         Some(Self {
             shape,
             triangles: count,
@@ -13448,6 +13457,71 @@ mod tests {
         assert!(fastest > 0.45, "turned at {fastest}");
         assert!((last - 1.0).abs() < 0.02, "at {last}");
         assert!((heading(&p) - before).abs() < 0.05, "hull turned");
+    }
+
+    // The seam between a flat ramp face's two triangles is no wall: a low
+    // car over it at speed lost half of it in one step and flipped (the
+    // PMC's bridge, playtest 2026-12-17). A fixed wall still stops it from
+    // either side.
+    #[test]
+    fn a_ramps_seams_do_not_stop_a_car() {
+        // A road, then a ramp up in three flat faces, each two triangles.
+        let mut v = Vec::new();
+        let mut t = Vec::new();
+        for (z, y) in [
+            (-60.0, 0.0),
+            (0.0, 0.0),
+            (2.3, 0.4),
+            (5.4, 1.4),
+            (8.9, 2.2),
+            (12.0, 2.5),
+            (80.0, 2.5),
+        ] {
+            let n = v.len() as u32;
+            v.extend([Vec3::new(-7.5, y, z), Vec3::new(7.5, y, z)]);
+            if n > 0 {
+                t.extend([[n - 2, n, n + 1], [n - 2, n + 1, n - 1]]);
+            }
+        }
+        let ramp = CollisionShape::mesh(&v, &t).unwrap();
+        let body: Vec<Vec3> = (0..8)
+            .map(|i| {
+                Vec3::new(
+                    [-1.05, 1.05][i & 1],
+                    [0.3, 0.87][i >> 1 & 1],
+                    [-2.34, 2.39][i >> 2 & 1],
+                )
+            })
+            .collect();
+        let spec = VehicleSpec {
+            shapes: vec![body].into(),
+            ..car()
+        };
+        let mut worst = (0.0f32, 0.0, 0.0);
+        for speed in [26.0, 29.0, 32.0, 35.0] {
+            for lane in -5..=5 {
+                let mut p = Physics::new();
+                p.add_static(StaticKey::Object(1), &ramp, Vec3::ZERO, Quat::IDENTITY);
+                let x = lane as f32;
+                let id = p.add_vehicle(&spec, Vec3::new(x, 0.1, -20.0), 0.0);
+                for _ in 0..60 {
+                    p.drive(id, VehicleControls::default());
+                    p.step(DT);
+                }
+                p.set_vehicle_velocity(id, Vec3::Z * speed);
+                let mut last = speed;
+                for _ in 0..60 {
+                    p.drive(id, VehicleControls::default());
+                    p.step(DT);
+                    let now = p.vehicle_velocity(id).length();
+                    if last - now > worst.0 {
+                        worst = (last - now, speed, x);
+                    }
+                    last = now;
+                }
+            }
+        }
+        assert!(worst.0 < 4.0, "lost, at speed, in lane: {worst:?}");
     }
 
     // A car's bumper (flags 0x28, layer 11) shoves a box lower than its
