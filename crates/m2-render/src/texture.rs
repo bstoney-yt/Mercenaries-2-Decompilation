@@ -213,6 +213,18 @@ pub struct MaterialDesc {
     /// Water: waves fade where a pixel spans more than 2 / this of their
     /// wavelength (fully at 1 / this).
     pub water_fade: f32,
+    /// Fades alpha out with view depth ([`DepthFade`]).
+    pub depth_fade: Option<DepthFade>,
+}
+
+/// Alpha scaled by view depth (metres along the view, not the distance):
+/// whole as far as `whole`, gone at `gone`. A [`BlendMode::Masked`]
+/// surface thins out, as its alpha falls below the cutoff; an opaque one
+/// is not changed.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DepthFade {
+    pub whole: f32,
+    pub gone: f32,
 }
 
 /// A reflection of the surroundings, along the view mirrored in the
@@ -304,6 +316,7 @@ impl Default for MaterialDesc {
             water_sky: 1.0,
             water_waves: 1.0,
             water_fade: 8.0,
+            depth_fade: None,
         }
     }
 }

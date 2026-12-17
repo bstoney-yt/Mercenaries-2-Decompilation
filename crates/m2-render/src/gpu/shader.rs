@@ -211,6 +211,8 @@ struct Material {
     ambient: vec4<f32>,
     // Ground: x, y: distance the colour map starts taking over and 1 / the
     // distance it takes; z, w: the same for the detail map fading out.
+    // Anything else: x, y: the view depth its alpha is gone at and 1 / the
+    // depth it goes over (0: it doesn't fade).
     ground: vec4<f32>,
     // Per ground layer, u then v as rows over world-space (x, y, z, 1).
     layer_uv: array<vec4<f32>, 8>,
@@ -795,6 +797,12 @@ fn surface(v: Varyings) -> vec4<f32> {
     let ao = materials[material_at].params.z > 0.5 && !ground;
     if ao {
         base.a = base.a * v.color.a;
+    }
+    if !ground && materials[material_at].ground.y > 0.0 {
+        // Not from `clip.w`: WGSL has 1 / the view depth there, but
+        // Direct3D gives the depth itself.
+        let depth = dot(v.world_pos - frame.eye.xyz, frame.view_dir.xyz);
+        base.a = base.a * clamp((materials[material_at].ground.x - depth) * materials[material_at].ground.y, 0.0, 1.0);
     }
     // The 360's alpha test passes alpha above its reference only (func
     // GREATER); a cutoff of 0 tests nothing.

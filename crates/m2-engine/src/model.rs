@@ -22,7 +22,7 @@ use m2_assets::vertex::{DeclType, DeclUsage};
 use m2_assets::{Model, Ucfx};
 use m2_math::glam::{Mat4, Quat, Vec3};
 use m2_render::{
-    BackendError, BlendMode, DrawCall, DrawQueue, Emissive, Geometry, IndexBufferDesc,
+    BackendError, BlendMode, DepthFade, DrawCall, DrawQueue, Emissive, Geometry, IndexBufferDesc,
     IndexBufferHandle, IndexFormat, Layer, MaterialDesc, MaterialId, NormalMap, Primitive,
     Reflection, RenderBackend, SkinHandle, Specular, TextureDesc, TextureFormat, TextureHandle,
     Topology, VertexBufferDesc, VertexBufferHandle, VertexElement, VertexFormat, VertexSemantic,
@@ -58,6 +58,8 @@ struct MaterialKey {
     flags: u16,
     constants: [u32; m2_assets::model::MATERIAL_CONSTANTS],
     depth_bias: bool,
+    /// Its depth fade (f32 bits), and whether it is blended for it.
+    fade: Option<([u32; 2], bool)>,
 }
 
 /// A model material in use ([`MaterialCache::release`]).
@@ -574,7 +576,20 @@ impl MaterialCache {
         backend: &mut dyn RenderBackend,
         material: &Material,
     ) -> Result<MaterialId, BackendError> {
-        self.material_biased(backend, material, false)
+        self.material_biased(backend, material, false, None)
+    }
+
+    /// As [`material`](Self::material), its alpha going with view depth by
+    /// `fade`: a cut-out thins out, anything else is `blended` with what is
+    /// behind it, or drawn whole.
+    pub fn fading_material(
+        &mut self,
+        backend: &mut dyn RenderBackend,
+        material: &Material,
+        fade: DepthFade,
+        blended: bool,
+    ) -> Result<MaterialId, BackendError> {
+        self.material_biased(backend, material, false, Some((fade, blended)))
     }
 
     /// As [`material`](Self::material), for a surface laid over another
@@ -584,7 +599,7 @@ impl MaterialCache {
         backend: &mut dyn RenderBackend,
         material: &Material,
     ) -> Result<MaterialId, BackendError> {
-        self.material_biased(backend, material, true)
+        self.material_biased(backend, material, true, None)
     }
 
     fn material_biased(
@@ -592,6 +607,7 @@ impl MaterialCache {
         backend: &mut dyn RenderBackend,
         material: &Material,
         depth_bias: bool,
+        fade: Option<(DepthFade, bool)>,
     ) -> Result<MaterialId, BackendError> {
         let texture_hash = base_texture(material);
         let key = MaterialKey {
@@ -601,6 +617,7 @@ impl MaterialCache {
             flags: material.flags,
             constants: material.constants.map(f32::to_bits),
             depth_bias,
+            fade: fade.map(|(f, b)| ([f.whole.to_bits(), f.gone.to_bits()], b)),
         };
         if let Some(&id) = self.materials.get(&key) {
             if let Some(h) = self.held.get_mut(&id) {
@@ -688,6 +705,8 @@ impl MaterialCache {
             BlendMode::Translucent
         } else if alpha || has(flags::CUT_OUT) {
             BlendMode::Masked { cutoff: ALPHA_REF }
+        } else if fade.is_some_and(|f| f.1) {
+            BlendMode::Translucent
         } else {
             BlendMode::Opaque
         };
@@ -741,6 +760,7 @@ impl MaterialCache {
             texture_flags: texture_hash
                 .and_then(|t| self.uploaded(t))
                 .map_or(0, |t| t.flags),
+            depth_fade: fade.map(|f| f.0),
             ..MaterialDesc::default()
         };
         let tinted = debug_tint(material, desc.texture.is_some());
@@ -951,6 +971,15 @@ impl MaterialCache {
     /// the opaque world, farthest first).
     pub fn is_translucent(&self, id: MaterialId) -> bool {
         self.translucent.contains(&id)
+    }
+
+    /// Whether `id` is neither blended nor cut out.
+    pub fn is_opaque(&self, id: MaterialId) -> bool {
+        self.defined
+            .iter()
+            .rev()
+            .find(|d| d.0 == id)
+            .is_some_and(|d| d.1.blend == BlendMode::Opaque)
     }
 
     /// Redefines every material, and defines later ones, drawing both faces

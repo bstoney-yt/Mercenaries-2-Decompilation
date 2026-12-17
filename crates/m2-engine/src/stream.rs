@@ -27,7 +27,7 @@ use std::thread::JoinHandle;
 
 use m2_math::glam::{Mat4, Quat, Vec3, Vec4, Vec4Swizzles};
 use m2_render::{
-    BackendError, BlendMode, BufferUsage, DetailMap, DrawCall, DrawQueue, Geometry,
+    BackendError, BlendMode, BufferUsage, DepthFade, DetailMap, DrawCall, DrawQueue, Geometry,
     IndexBufferDesc, IndexBufferHandle, IndexFormat, Layer, MaterialDesc, MaterialId, Primitive,
     Reflection, RenderBackend, Specular, TerrainLayer, Topology, VertexBufferDesc,
     VertexBufferHandle,
@@ -499,9 +499,11 @@ struct ClumpGpu {
     translucent: bool,
     /// Its material is a cut-out: grass, a bush.
     cut_out: bool,
-    /// The mesh's fade distances (m): its instances are gone past the
-    /// second.
-    fade: [f32; 2],
+    /// How it goes with view depth ([`scatter::ClumpMesh::depth_fade`]).
+    fade: Option<DepthFade>,
+    /// What an opaque mesh's instances are drawn with where they fade:
+    /// blended. A cut-out's `material` thins out by itself.
+    fading: Option<MaterialId>,
     instances: Vec<Mat4>,
 }
 
@@ -1585,7 +1587,10 @@ impl World {
         materials: &mut MaterialCache,
         clumps: Vec<ClumpGpu>,
     ) -> Result<(), BackendError> {
-        let held = clumps.iter().map(|c| c.material).collect();
+        let held = clumps
+            .iter()
+            .flat_map(|c| std::iter::once(c.material).chain(c.fading))
+            .collect();
         destroy_clumps(backend, clumps)?;
         self.give_back(backend, materials, held)
     }
@@ -1936,7 +1941,32 @@ impl World {
                                 if m.material.flags & flags::HIDDEN != 0 {
                                     continue;
                                 }
-                                let material = materials.material(backend, &m.material)?;
+                                let fade = m.depth_fade();
+                                // A cut-out thins out; anything else is
+                                // blended where it fades and whole before
+                                // (the 360's draw states 0x821F8878 picks).
+                                let (material, fading) = match fade {
+                                    Some(f) => {
+                                        let near = materials.fading_material(
+                                            backend,
+                                            &m.material,
+                                            f,
+                                            false,
+                                        )?;
+                                        let fading = if materials.is_opaque(near) {
+                                            Some(materials.fading_material(
+                                                backend,
+                                                &m.material,
+                                                f,
+                                                true,
+                                            )?)
+                                        } else {
+                                            None
+                                        };
+                                        (near, fading)
+                                    }
+                                    None => (materials.material(backend, &m.material)?, None),
+                                };
                                 clumps.push(ClumpGpu {
                                     vertex_buffer: backend.create_vertex_buffer(
                                         &m.vertex_desc(),
@@ -1950,7 +1980,8 @@ impl World {
                                     material,
                                     translucent: materials.is_translucent(material),
                                     cut_out: m.material.flags & flags::CUT_OUT != 0,
-                                    fade: m.fade,
+                                    fade,
+                                    fading,
                                     instances: m.instances,
                                 });
                             }
@@ -2456,56 +2487,59 @@ impl World {
                 if self.hide_grass && c.cut_out {
                     continue;
                 }
-                // Each mesh's instances stop at its own fade end (the
-                // scatter record's second fade distance: 70 m for most of
-                // the grass, 40-50 m for the rest), within the scatter
-                // reach. Playtest (a phone at the villa, 13-27 fps, held
-                // by the GPU): out to the reach, 150 m, 4,115 clumps drew
-                // there; to their fade ends 647, the ground near her as
-                // grassed as before. (An earlier try on a device left the
-                // ground bare; that wasn't reproduced on the PC's render.)
-                // The fade in between isn't drawn: they stop at its end.
-                let reach = if c.fade[1] > 0.0 {
-                    c.fade[1].min(self.settings.scatter_distance)
-                } else {
-                    self.settings.scatter_distance
-                };
+                // Each mesh's instances stop where it has faded away (50 m
+                // of depth for most of the grass, 30-40 m for the rest),
+                // within the scatter reach.
+                let reach = self.settings.scatter_distance;
                 let reach2 = reach * reach;
-                near.clear();
-                near.extend(c.instances.iter().filter(|m| {
+                let in_view = |m: &&Mat4| {
                     let at = m.w_axis.truncate();
                     at.distance_squared(eye) <= reach2 && frustum.sees(at, CLUMP_RADIUS)
-                }));
-                if near.is_empty() {
-                    continue;
-                }
-                drawn += near.len();
-                let instances = backend.set_skin(&near)?;
-                queue.push(Primitive {
-                    call: DrawCall {
-                        material: c.material,
-                        topology: Topology::TriangleList,
-                        vertex_buffer: c.vertex_buffer,
-                        geometry: Geometry::Indexed {
-                            buffer: c.index_buffer,
-                            first: 0,
-                            count: c.count,
-                            base_vertex: 0,
+                };
+                // Whole, then where an opaque mesh is blended away.
+                let turns = [
+                    Some((c.material, c.translucent)),
+                    c.fading.map(|m| (m, true)),
+                ];
+                for (turn, (material, translucent)) in turns.into_iter().flatten().enumerate() {
+                    near.clear();
+                    near.extend(c.instances.iter().filter(in_view).filter(|m| {
+                        match clump_fades(frustum.depth(m.w_axis.truncate()), c.fade) {
+                            Some(fades) => c.fading.is_none() || fades == (turn == 1),
+                            None => false,
+                        }
+                    }));
+                    if near.is_empty() {
+                        continue;
+                    }
+                    drawn += near.len();
+                    let instances = backend.set_skin(&near)?;
+                    queue.push(Primitive {
+                        call: DrawCall {
+                            material,
+                            topology: Topology::TriangleList,
+                            vertex_buffer: c.vertex_buffer,
+                            geometry: Geometry::Indexed {
+                                buffer: c.index_buffer,
+                                first: 0,
+                                count: c.count,
+                                base_vertex: 0,
+                            },
+                            world: Mat4::IDENTITY,
+                            skin: None,
+                            instances: Some(instances),
+                            uv_offset: [0.0; 2],
+                            tint: [1.0; 4],
+                            beams_lit: false,
+                            moved: false,
+                            surface: m2_render::SurfaceOverride::NONE,
                         },
-                        world: Mat4::IDENTITY,
-                        skin: None,
-                        instances: Some(instances),
-                        uv_offset: [0.0; 2],
-                        tint: [1.0; 4],
-                        beams_lit: false,
-                        moved: false,
-                        surface: m2_render::SurfaceOverride::NONE,
-                    },
-                    layer: Layer::WORLD,
-                    translucent: c.translucent,
-                    sort_origin: near[0].w_axis.truncate(),
-                    user: 0,
-                });
+                        layer: Layer::WORLD,
+                        translucent,
+                        sort_origin: near[0].w_axis.truncate(),
+                        user: 0,
+                    });
+                }
             }
         }
         Ok(drawn)
@@ -2583,6 +2617,13 @@ impl World {
 /// How far a scatter clump reaches from its origin, metres, for culling
 /// (grass and bushes; generous so nothing pops at the screen's edge).
 const CLUMP_RADIUS: f32 = 4.0;
+
+/// Whether a clump `depth` ahead of the eye is fading by any of it; `None`
+/// once all of it is gone.
+fn clump_fades(depth: f32, fade: Option<DepthFade>) -> Option<bool> {
+    let Some(f) = fade else { return Some(false) };
+    (depth - CLUMP_RADIUS < f.gone).then_some(depth + CLUMP_RADIUS > f.whole)
+}
 
 fn destroy_clumps(
     backend: &mut dyn RenderBackend,
@@ -3076,6 +3117,18 @@ impl Frustum {
     pub fn sees(&self, centre: Vec3, radius: f32) -> bool {
         self.0.iter().all(|p| p.xyz().dot(centre) + p.w >= -radius)
     }
+
+    /// How far in front of the eye `p` is along the view (0 for
+    /// [`everything`](Self::everything)).
+    pub fn depth(&self, p: Vec3) -> f32 {
+        // The left and right planes lean alike either side of the view.
+        let ahead = self.0[0] + self.0[1];
+        let length = ahead.xyz().length();
+        if length < 1e-4 {
+            return 0.0;
+        }
+        (ahead.xyz().dot(p) + ahead.w) / length
+    }
 }
 
 /// The placed objects of models `models` (by `by_model`), in object
@@ -3120,6 +3173,33 @@ mod tests {
         assert_eq!(first, second);
         assert!(first.windows(2).all(|w| w[0] < w[1]));
         assert_eq!(first.len(), 400);
+    }
+
+    /// Depth is along the view, not the distance, as the 360's fade is.
+    #[test]
+    fn a_clump_goes_by_its_depth() {
+        let eye = Vec3::new(100.0, 5.0, -40.0);
+        let view = Mat4::look_to_rh(eye, Vec3::X, Vec3::Y);
+        let proj = Mat4::perspective_rh(1.0, 16.0 / 9.0, 0.1, 1000.0);
+        let f = Frustum::from_view_proj(proj * view);
+        for p in [Vec3::new(30.0, 0.0, 0.0), Vec3::new(30.0, 4.0, 15.0)] {
+            assert!(
+                (f.depth(eye + p) - 30.0).abs() < 0.01,
+                "{}",
+                f.depth(eye + p)
+            );
+        }
+        assert_eq!(Frustum::everything().depth(eye), 0.0);
+
+        let fade = Some(DepthFade {
+            whole: 30.0,
+            gone: 50.0,
+        });
+        assert_eq!(clump_fades(20.0, fade), Some(false));
+        assert_eq!(clump_fades(30.0, fade), Some(true));
+        assert_eq!(clump_fades(50.0 + CLUMP_RADIUS * 0.9, fade), Some(true));
+        assert_eq!(clump_fades(50.0 + CLUMP_RADIUS, fade), None);
+        assert_eq!(clump_fades(500.0, None), Some(false));
     }
 
     #[test]
