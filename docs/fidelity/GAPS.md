@@ -294,11 +294,16 @@ the frame-stepped footage comparison (item 7); moved to P3.
 **Update 2026-12-16:** compared joint by joint with the 360 game in Xenia
 (walk, run, sprint, pivot, jump, aim, fire, reload, switch, bash), and
 ported what differed: a weight for each gait, actions over a snapshot of
-the pose on screen, the aim's own fades, and a raised gun that does not
-crouch her ([animation-graph.md](animation-graph.md)). The invented 0.6 s
-of aim after a shot is gone. Left:
+the pose on screen, the aim's own fades, a raised gun that does not crouch
+her ([animation-graph.md](animation-graph.md)), the take-up at the stow's
+event, and the reloads three guns have of their own. The invented 0.6 s of
+aim after a shot is gone. Her joints are now 1.9 to 3.9 degrees off the
+360's on average, by move (2.3 to 5.8 before). Left:
 - the launcher at rest: ours rides in the rifle's pose, the 360 plays the
-  `rocket` class's own idle (about 15 degrees off on average);
+  `rocket` class's own idle (about 6 degrees off on average);
+- aiming in from a sprint: her arms are about 14 degrees off for the 0.7 s
+  she slides;
+- a jump's first steps after landing (up to 12 degrees for 0.3 s);
 - soldiers' run stop does not look at their gun's state;
 - swimming was not captured, so it is not compared.
 
