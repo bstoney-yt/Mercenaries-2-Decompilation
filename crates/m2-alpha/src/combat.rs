@@ -213,6 +213,9 @@ pub struct Rifle {
     /// `Rocket`), which picks the clips she holds it with; `None` read as
     /// a rifle's in the rifle's place and a rocket's in the launcher's.
     pub class: Option<u32>,
+    /// Its own name in the clip tables
+    /// ([`m2_engine::weapons::WeaponSpec::clip_name`]).
+    pub clip_name: Option<u32>,
     /// Its shots' sound set, muzzle flash and scatter, as its template
     /// gives them.
     pub feel: Feel,
@@ -244,6 +247,7 @@ impl Default for Rifle {
             flight: Flight::Round,
             lock_on: None,
             class: None,
+            clip_name: None,
             feel: Feel::default(),
             ui: None,
             camera: None,
@@ -299,6 +303,7 @@ impl Rifle {
             flight: spec.flight(),
             lock_on: spec.lock_on,
             class: spec.class,
+            clip_name: spec.clip_name,
             feel: spec.feel,
             ui: spec.ui,
             camera: spec.camera,
@@ -513,8 +518,6 @@ pub fn in_world(at: Vec3) -> bool {
 const RIFLE_DAMAGE: f32 = 34.0;
 /// The carbine round's `Damage`, which [`RIFLE_DAMAGE`] stands for.
 const CARBINE_ROUND: f32 = 6.0;
-/// How long she keeps the rifle up after a shot, seconds.
-const AIM_AFTER_SHOT: f32 = 0.6;
 /// Muzzle flashes: how long they last (a few frames) and how far they
 /// reach from the muzzle, metres. Invented, to look like the game's.
 const FLASH_TIME: f32 = 0.05;
@@ -1742,8 +1745,6 @@ fn topped_up(r: Rounds, size: u32) -> Option<Rounds> {
 /// Something brief to draw.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Effect {
-    /// A shot's line.
-    Tracer { from: Vec3, to: Vec3 },
     /// A muzzle flash at the muzzle, `dir` the way the barrel points,
     /// `size` its length in metres.
     Flash { at: Vec3, dir: Vec3, size: f32 },
@@ -2123,6 +2124,32 @@ pub enum Flying {
     Round,
     /// C4 or a mine: its model's name hash.
     Charge(Option<u32>),
+    /// A gun's round: its own model's name hash ([`Tracer`]).
+    Shot(u32),
+}
+
+/// A round drawn on its way from a gun whose hit the alpha settles as it
+/// fires (a vehicle's or an emplaced gun's): its template's model, flying
+/// `dir` from `at` at the round's own speed until it has gone `left`
+/// metres. Hers and the soldiers' fly as rounds of their own
+/// ([`Projectile::Bullet`], [`Projectile::Army`]).
+///
+/// From samples: every round's template names a model (`ModelName`), a
+/// glowing streak along +Z in its faction's colour, 2.1 m long and 7 cm
+/// across on the rifles' and machine guns' rounds and 9.3 m on the
+/// miniguns' and chain cannons'; the shotguns', sniper rifles' and
+/// anti-material rifle's name none. From the 360 code: a round is an
+/// object that flies (0x82298208, 0x82297230), at `Velocity` times
+/// `HumanBoost` from any gun of the player's (the gun's +0x1C, looked up
+/// in the player pool 0x83657FA8), so what is seen of a shot is that model
+/// on its way.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Tracer {
+    at: Vec3,
+    dir: Vec3,
+    speed: f32,
+    left: f32,
+    model: u32,
 }
 
 /// Something that happened to her worth a word from her.
@@ -2197,7 +2224,7 @@ fn passes_her(at: Vec3, dir: Vec3, len: f32, hit: Option<f32>, her: Vec3) -> Opt
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Projectile {
-    /// A rocket, or a tank's shell (no smoke trail, drawn as a streak),
+    /// A rocket, or a tank's shell (no smoke trail, its own model),
     /// passing through the vehicle that fired it; a homing one turns after
     /// the vehicle it was locked on, at its turn rate (radians a second).
     Rocket {
@@ -2205,6 +2232,8 @@ enum Projectile {
         velocity: Vec3,
         flown: f32,
         shell: bool,
+        /// A shell's own model's name hash (its round's `ModelName`).
+        model: Option<u32>,
         owner: Option<VehicleId>,
         /// The person who fired it (their spawn), whom it passes through
         /// as the 360's projectile skips its owner.
@@ -2580,7 +2609,6 @@ pub struct Combat {
     bomb_reload: f32,
     /// Bombs dropped from a bomb bay, for the log.
     pub bombs_dropped: u32,
-    aim_left: f32,
     /// What her shots have added to her gun's cone
     /// ([`m2_engine::weapons::Bloom`]).
     bloom: m2_engine::weapons::Bloom,
@@ -2589,6 +2617,8 @@ pub struct Combat {
     /// Seconds until the blow she is bashing with lands, and whether low.
     bash_in: Option<(f32, bool)>,
     projectiles: Vec<Projectile>,
+    /// Rounds drawn on their way ([`Tracer`]).
+    tracers: Vec<Tracer>,
     /// Effects with their seconds left and lifetime.
     pub effects: Vec<(Effect, f32, f32)>,
     /// The game's own effects set off since the scene last took them
@@ -2602,9 +2632,9 @@ pub struct Combat {
     /// Every gun's shots' sound set and muzzle flash, by template (for
     /// the guns people carry, [`arm`](Self::arm)).
     feels: std::collections::HashMap<u32, Feel>,
-    /// Every gun's round's blast, `DamageKey`, `Damage` and `GravityScale`,
-    /// by template (a tank gun's shell, [`arm`](Self::arm)).
-    shells: std::collections::HashMap<u32, (Option<Blast>, Option<u32>, f32, f32)>,
+    /// Every gun's round, by its template (a tank gun's shell,
+    /// [`arm`](Self::arm)).
+    shells: std::collections::HashMap<u32, m2_engine::weapons::Ammo>,
     /// Sounds made since the last call to [`take_sounds`](Self::take_sounds).
     sounds: Vec<Sound>,
     /// Wrecks smoke: (vehicle index, seconds to the next puff).
@@ -3235,11 +3265,11 @@ impl Default for Combat {
             bomb_reload: 0.0,
             bombs_dropped: 0,
             manned: None,
-            aim_left: 0.0,
             bloom: m2_engine::weapons::Bloom::default(),
             throw_in: None,
             bash_in: None,
             projectiles: Vec::new(),
+            tracers: Vec::new(),
             effects: Vec::new(),
             game_fx: Vec::new(),
             feels: std::collections::HashMap::new(),
@@ -3580,6 +3610,7 @@ impl Combat {
     pub fn drop_rounds(&mut self) -> usize {
         let n = self.projectiles.len();
         self.projectiles.clear();
+        self.tracers.clear();
         n
     }
 
@@ -3609,10 +3640,27 @@ impl Combat {
 
     /// Rockets, grenades and rounds in flight: what, where, velocity.
     pub fn projectiles(&self) -> impl Iterator<Item = (Flying, Vec3, Vec3)> + '_ {
-        self.projectiles.iter().filter_map(|p| match *p {
-            Projectile::Rocket { shell: true, .. }
-            | Projectile::Bullet { .. }
-            | Projectile::Army { .. } => None,
+        let tracers = self
+            .tracers
+            .iter()
+            .map(|t| (Flying::Shot(t.model), t.at, t.dir * t.speed));
+        let flying = self.projectiles.iter().filter_map(|p| match *p {
+            Projectile::Rocket {
+                shell: true,
+                at,
+                velocity,
+                model,
+                ..
+            } => Some((Flying::Shot(model?), at, velocity)),
+            Projectile::Bullet {
+                at, velocity, shot, ..
+            } => Some((Flying::Shot(shot.ammo?.model?), at, velocity)),
+            Projectile::Army {
+                at,
+                velocity,
+                round,
+                ..
+            } => Some((Flying::Shot(round.gun?.round_model?), at, velocity)),
             Projectile::Rocket { at, velocity, .. } => Some((Flying::Rocket, at, velocity)),
             Projectile::Grenade { at, velocity, .. } => Some((Flying::Grenade, at, velocity)),
             Projectile::Round { at, velocity, .. } => Some((Flying::Round, at, velocity)),
@@ -3622,7 +3670,31 @@ impl Combat {
                 model,
                 ..
             } => Some((Flying::Charge(model), at, velocity)),
-        })
+        });
+        flying.chain(tracers)
+    }
+
+    /// Flies the rounds drawn on their way ([`Tracer`]) for `dt` seconds.
+    pub fn fly_tracers(&mut self, dt: f32) {
+        self.tracers.retain_mut(|t| {
+            t.at += t.dir * (t.speed * dt);
+            t.left -= t.speed * dt;
+            t.left > 0.0
+        });
+    }
+
+    /// Shows a round of `ammo` on its way from `from` to `to`
+    /// ([`Tracer`]).
+    pub fn round_seen(&mut self, ammo: &m2_engine::weapons::Ammo, from: Vec3, to: Vec3) {
+        let Some(model) = ammo.model else { return };
+        let way = to - from;
+        self.tracers.push(Tracer {
+            at: from,
+            dir: way.normalize_or(Vec3::Z),
+            speed: ammo.human_speed().max(1.0),
+            left: way.length(),
+            model,
+        });
     }
 
     /// Her C4 out in the world (thrown, not yet gone off): its number,
@@ -3723,16 +3795,7 @@ impl Combat {
         self.damage_table = table;
         self.homing_targets = arms.homing_targets.clone();
         self.feels = arms.weapons.iter().map(|(&id, w)| (id, w.feel)).collect();
-        self.shells = arms
-            .weapons
-            .iter()
-            .map(|(&id, w)| {
-                (
-                    id,
-                    (w.ammo.burst(), w.ammo.key, w.ammo.damage, w.ammo.gravity),
-                )
-            })
-            .collect();
+        self.shells = arms.weapons.iter().map(|(&id, w)| (id, w.ammo)).collect();
         if let Some(c) = arms.named("Carbine") {
             self.carbine = Rifle::from_spec(c);
             if !self.own_rifle {
@@ -4091,7 +4154,7 @@ impl Combat {
         }
     }
 
-    /// Tank shells in flight (drawn as streaks, not models).
+    /// Tank shells in flight.
     pub fn shells(&self) -> usize {
         self.projectiles
             .iter()
@@ -4729,12 +4792,12 @@ impl Combat {
             e.1 -= dt;
         }
         self.effects.retain(|e| e.1 > 0.0);
+        self.fly_tracers(dt);
         // The gun's cooldown carries while the trigger is held and stops at
         // 0 while it is up (the 360's gun update, 0x8227F958).
         self.reload = m2_engine::weapons::gun_cool(self.reload, dt, trigger.fire);
         self.mg_reload -= dt;
         self.bomb_reload -= dt;
-        self.aim_left -= dt;
         let feel = self.rifle.feel;
         self.bloom
             .settle(&feel, dt, self.rifle.gap, trigger.fire, f.player.aiming);
@@ -4769,6 +4832,7 @@ impl Combat {
                 }
                 f.player.down = false;
                 f.player.aiming = false;
+                f.player.firing = false;
             }
         } else if !self.scripted_health {
             self.heal(f.player.driving.is_some(), dt);
@@ -4792,7 +4856,13 @@ impl Combat {
             _ => {}
         }
         f.player.launcher = self.weapon == Weapon::Rpg;
-        f.player.in_hand = self.in_hand();
+        // Her weapons put away she holds nothing: the pose, the gaits and
+        // the jump are the table's unarmed rows for her.
+        f.player.in_hand = if f.player.holstered {
+            crate::held::InHand::NOTHING
+        } else {
+            self.in_hand()
+        };
         // A clip changed starts her reload clip over her upper body, and
         // the rifle's change lasts as long as it (playtest 8: only the
         // reload's sound was heard).
@@ -4832,7 +4902,7 @@ impl Combat {
             self.held_back = held_back;
         }
         if self.change_clip(trigger, on_foot && !f.player.holstered, dt)
-            && let Some(length) = f.player.start_reload()
+            && let Some(length) = f.player.start_reload(self.rifle.clip_name)
             && self.changing.is_some()
         {
             self.changing = Some(length);
@@ -5093,9 +5163,12 @@ impl Combat {
         self.clock += dt;
         self.track_lock(f, dt);
         self.wire_hers(f);
-        // Changing the clip, she lowers the rifle.
-        let holding = on_foot && (trigger.aim || self.aim_left > 0.0) && self.changing.is_none();
-        f.player.aiming = holding;
+        // The aim button crouches her; the trigger only raises the gun
+        // ([`m2_engine::on_foot::GunUp`]), not while it is being loaded.
+        // Changing the clip she stays crouched, as the 360's state table
+        // has her (`Crouched` `ReloadIdle` and `ReloadRun`).
+        f.player.aiming = on_foot && trigger.aim;
+        f.player.firing = on_foot && trigger.fire && self.changing.is_none();
 
         // Soldiers' shots and grenades.
         let target = self.target(f.player, true);
@@ -5343,6 +5416,7 @@ impl Combat {
                     velocity: aim * ammo.velocity.max(1.0),
                     flown: 0.0,
                     shell: false,
+                    model: None,
                     owner: None,
                     fired_by: None,
                     blast: ammo.burst(),
@@ -5411,7 +5485,7 @@ impl Combat {
             self.remarks.push(Remark::Kill(f.people.victim_words(j)));
         }
         self.fired.rifle += 1;
-        self.effect(Effect::Tracer { from, to }, 0.07);
+        self.round_seen(&ammo, from, to);
         self.gun_fired(Some(feel), (from, case), aim, MG_FLASH, None);
         alarm(f.people, from);
     }
@@ -5422,7 +5496,6 @@ impl Combat {
         }
         self.rifle_rounds.clip -= 1;
         self.fired.rifle += 1;
-        self.aim_left = AIM_AFTER_SHOT;
         let (eye, aim) = Self::aim_ray(f.player);
         let (from, case) = Self::muzzle_and_case(f, f.arsenal.of_gun(&self.rifle));
         let ammo = self.rifle.ammo;
@@ -5466,14 +5539,8 @@ impl Combat {
                     round,
                 },
             });
-            if self.rifle.pellets > 1 {
-                self.effect(Effect::Tracer { from, to }, 0.05);
-            }
         }
         let to = first.unwrap_or(eye + aim * round_reach(eye, aim));
-        if self.rifle.pellets <= 1 {
-            self.effect(Effect::Tracer { from, to }, 0.07);
-        }
         let feel = self.rifle.feel;
         self.gun_fired(
             Some(feel),
@@ -5693,6 +5760,7 @@ impl Combat {
             velocity: dir * speed,
             flown: 0.0,
             shell: false,
+            model: None,
             owner: None,
             fired_by,
             blast: l.ammo.burst(),
@@ -6343,6 +6411,7 @@ impl Combat {
         f.player.ragdoll = Some(id);
         f.player.down = true;
         f.player.aiming = false;
+        f.player.firing = false;
         let entering = KNOCKDOWN_ENTER;
         eprintln!("knockdown: she is down for {seconds:.1} s, after a {entering:.2} s KnockDown");
         self.knocked = Some(KnockedHer {
@@ -6790,6 +6859,7 @@ impl Combat {
             self.died = self.scripted_health;
             f.player.down = true;
             f.player.aiming = false;
+            f.player.firing = false;
             // On foot the 360 posts her `Die` (0x82287F98, when no hit's
             // direction is picked), whose action has no clip and the mode
             // `FULL`: she goes limp where she stands. The beta does not
@@ -6899,7 +6969,6 @@ impl Combat {
             return;
         }
         self.fired.rockets += 1;
-        self.aim_left = AIM_AFTER_SHOT * 2.0;
         let (eye, dir) = Self::aim_ray(f.player);
         let from = Self::muzzle(f, f.arsenal.of_gun(&self.launcher));
         // Aim the rocket from the launcher at what the crosshair is on.
@@ -6918,6 +6987,7 @@ impl Combat {
             velocity,
             flown: 0.0,
             shell: false,
+            model: None,
             owner: None,
             fired_by: None,
             blast: self.launcher.blast(),
@@ -6974,7 +7044,6 @@ impl Combat {
             return;
         }
         self.fired.lobbed += 1;
-        self.aim_left = AIM_AFTER_SHOT * 2.0;
         let (eye, dir) = Self::aim_ray(f.player);
         let from = Self::muzzle(
             f,
@@ -7168,7 +7237,7 @@ impl Combat {
                         aim,
                         hit.map(|_| to),
                     );
-                    self.effect(Effect::Tracer { from, to }, 0.07);
+                    self.round_seen(&ammo, from, to);
                     let damage = ammo.damage_at(hit.map_or(reach, |h| h.0));
                     let on_props = RIFLE_DAMAGE * damage / CARBINE_ROUND;
                     if let Some((d, Some(j))) = hit
@@ -7256,6 +7325,7 @@ impl Combat {
                     velocity: one * ammo.velocity.max(1.0),
                     flown: 0.0,
                     shell: false,
+                    model: None,
                     owner: Some(id),
                     fired_by: None,
                     blast: ammo.burst(),
@@ -7433,13 +7503,19 @@ impl Combat {
             let laid = match v.spec.aimer_of_seat(seats[seat]) {
                 Some(a) => {
                     v.aims.resize(v.spec.aimers.len(), (0.0, 0.0));
-                    let want = v.spec.aim_toward(a, body, v.turret, at);
                     let tm = self.turret_motion.entry(i).or_default();
                     tm.aim_rates.resize(v.spec.aimers.len(), 0.0);
                     tm.centring.resize(v.spec.aimers.len(), false);
                     tm.centring[a] = false;
-                    let now = v.spec.aimers[a].step(v.aims[a], &mut tm.aim_rates[a], want, dt);
-                    v.aims[a] = now;
+                    let want = (v.spec).lay_aimer(
+                        a,
+                        &mut v.aims,
+                        &mut tm.aim_rates,
+                        body,
+                        v.turret,
+                        at,
+                        dt,
+                    );
                     let margin = m2_engine::weapons::ai_turret_margin(m.weapon.aim_ai);
                     v.spec.aimers[a].record.reaches(want, margin)
                 }
@@ -7705,13 +7781,19 @@ impl Combat {
                 let laid = match aimer {
                     Some(a) => {
                         v.aims.resize(v.spec.aimers.len(), (0.0, 0.0));
-                        let want = v.spec.aim_toward(a, body, v.turret, at);
                         let tm = self.turret_motion.entry(i).or_default();
                         tm.aim_rates.resize(v.spec.aimers.len(), 0.0);
                         tm.centring.resize(v.spec.aimers.len(), false);
                         tm.centring[a] = false;
-                        let now = v.spec.aimers[a].step(v.aims[a], &mut tm.aim_rates[a], want, dt);
-                        v.aims[a] = now;
+                        let want = (v.spec).lay_aimer(
+                            a,
+                            &mut v.aims,
+                            &mut tm.aim_rates,
+                            body,
+                            v.turret,
+                            at,
+                            dt,
+                        );
                         let margin = m2_engine::weapons::ai_turret_margin(aim_ai);
                         v.spec.aimers[a].record.reaches(want, margin)
                     }
@@ -7971,9 +8053,11 @@ impl Combat {
             // explosion); without one, the alpha's own blast.
             // Its shell's `GravityScale` too (0 on the AMX-30's and the
             // other cannon shells; 1 on the Blast Cannon's).
-            let (blast, key, direct, gravity) = gun
-                .and_then(|g| self.shells.get(&g.weapon).copied())
-                .unwrap_or((None, None, 0.0, 0.0));
+            let shell = gun.and_then(|g| self.shells.get(&g.weapon));
+            let model = shell.and_then(|a| a.model);
+            let (blast, key, direct, gravity) = shell.map_or((None, None, 0.0, 0.0), |a| {
+                (a.burst(), a.key, a.damage, a.gravity)
+            });
             // A main gun that is a TOW (the M2A3's) flies on its wire.
             let homing = tow_of(v, self.seat)
                 .and_then(|(_, h)| h)
@@ -7986,6 +8070,7 @@ impl Combat {
                 velocity: aim * speed,
                 flown: 0.0,
                 shell: homing.is_none(),
+                model,
                 owner: Some(id),
                 fired_by: None,
                 blast,
@@ -8063,7 +8148,7 @@ impl Combat {
                 aim,
                 hit.map(|_| to),
             );
-            self.effect(Effect::Tracer { from, to }, 0.07);
+            self.round_seen(&ammo, from, to);
             let damage = ammo.damage_at(hit.map_or(reach, |h| h.0));
             if let Some((d, Some(j))) = hit
                 && self.round_on_person(
@@ -8099,8 +8184,6 @@ impl Combat {
             }
             let reach = round_reach(from, aim);
             let hit = cast_shot(f.physics, f.people, from, aim, reach, None, Some(id));
-            let to = hit.map_or(from + aim * reach, |h| from + aim * h.0);
-            self.effect(Effect::Tracer { from, to }, 0.07);
             // A vehicle's machine gun with no template read: the alpha's
             // own flash and the rifle's shot.
             self.gun_fired(None, (from, None), aim, MG_FLASH, None);
@@ -8654,6 +8737,7 @@ impl Combat {
             velocity: aim * ammo.velocity.max(1.0),
             flown: 0.0,
             shell: true,
+            model: ammo.model,
             owner: None,
             fired_by: None,
             blast: ammo.burst(),
@@ -9435,7 +9519,6 @@ impl Combat {
             self.hold_fx(fx::MARKER, at, place_key(1, at));
         }
         let mut puffs = Vec::new();
-        let mut streaks = Vec::new();
         let mut bullets = Vec::new();
         // Her rounds that met an exposed rider first ([`exposed_rider_hit`]).
         let mut rider_hits = Vec::new();
@@ -9491,6 +9574,7 @@ impl Combat {
                 gravity,
                 noise,
                 wobble,
+                model: _,
             } => {
                 // Turning after the vehicle it locked on, no faster than its
                 // turn rate; one gone, or too far off its nose, is lost and
@@ -9613,9 +9697,7 @@ impl Combat {
                     blasts.push((burst, *blast, *key));
                     return false;
                 }
-                if *shell {
-                    streaks.push((*at, *at + step));
-                } else {
+                if !*shell {
                     puffs.push((*at, *velocity));
                 }
                 *at += step;
@@ -9657,7 +9739,6 @@ impl Combat {
                     bullets.push((*at, dir, d, *flown + d, who, *shot));
                     return false;
                 }
-                streaks.push((*at, *at + dir * len));
                 *at += dir * len;
                 *flown += len;
                 // Gone out of the world ([`in_world`]), or in the sea
@@ -9696,12 +9777,9 @@ impl Combat {
                     // Struck beyond her, it counts within 2 m of her, as
                     // the hitscan round's line ran 2 m past its aim.
                     let hit = hit.filter(|h| passed.is_none_or(|(s, _)| h.0 < s + 2.0));
-                    let end = passed.map_or(0.0, |p| p.0).max(hit.map_or(0.0, |h| h.0));
-                    streaks.push((*at, *at + dir * end));
                     landed.push((*at, dir, hit, passed.map(|p| p.1), *round));
                     return false;
                 }
-                streaks.push((*at, *at + dir * len));
                 *at += dir * len;
                 *flown += len;
                 // Gone out of the world ([`in_world`]), or in the sea, as
@@ -9839,9 +9917,6 @@ impl Combat {
                 owner: None,
                 surface: None,
             });
-        }
-        for (from, to) in streaks {
-            self.effect(Effect::Tracer { from, to }, dt * 1.5);
         }
         for hit in strikes {
             self.round_strikes(f, hit);
@@ -14603,7 +14678,7 @@ mod tests {
         assert!(e.gone);
     }
 
-    // The shotgun's 10 rounds a shot: ten rounds go out, as many tracers.
+    // The shotgun's 10 rounds a shot: ten rounds go out.
     #[test]
     fn a_soldiers_shotgun_fires_its_rounds_a_shot() {
         let mut physics = ground();
@@ -14614,11 +14689,9 @@ mod tests {
         let mut people = People::default();
         let arsenal = Arsenal::default();
         let mut vehicles = Vec::new();
-        let tracers = |c: &Combat| {
-            c.effects
-                .iter()
-                .filter(|e| matches!(e.0, Effect::Tracer { .. }))
-                .count()
+        let rounds = |c: &Combat| {
+            let army = |p: &&Projectile| matches!(p, Projectile::Army { .. });
+            c.projectiles.iter().filter(army).count()
         };
         for (pellets, want) in [(1, 1), (10, 10)] {
             let gun = m2_engine::tuning::HandGun {
@@ -14634,17 +14707,18 @@ mod tests {
                 aim_ai: 15f32.to_radians(),
                 speed: 0.0,
                 fall: 0.0,
+                round_model: None,
             };
             let mut combat = Combat::default();
-            combat.npc_shoot_at_for_test(
+            combat.npc_shoot_from_for_test(
                 &mut physics,
                 &mut player,
                 &mut people,
-                &arsenal,
-                &mut vehicles,
+                (&arsenal, &mut vehicles),
                 Some(gun),
+                5.0,
             );
-            assert_eq!(tracers(&combat), want);
+            assert_eq!(rounds(&combat), want);
         }
     }
 
@@ -14662,6 +14736,7 @@ mod tests {
             aim_ai: 15f32.to_radians(),
             speed,
             fall: 0.0,
+            round_model: None,
         }
     }
 
@@ -14927,6 +15002,7 @@ mod tests {
             aim_ai: 15f32.to_radians(),
             speed: 0.0,
             fall: 0.0,
+            round_model: None,
         };
         assert_eq!(combat.npc_round(Some(gun)), 3.0);
         assert_eq!(combat.npc_round(None), NPC_DAMAGE);
@@ -14999,6 +15075,7 @@ mod tests {
             aim_ai: 15f32.to_radians(),
             speed: 0.0,
             fall: 0.0,
+            round_model: None,
         };
         let rifle = Rifle::of("Bullpup Rifle", &bullpup);
         assert_eq!((rifle.model, rifle.clip, rifle.spare), ("bullpup", 30, 210));

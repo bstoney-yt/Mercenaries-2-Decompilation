@@ -330,6 +330,7 @@ mod tests {
             seats,
             entrances,
             turrets: Vec::new(),
+            couplings: Vec::new(),
             doors: Vec::new(),
         }
     }
@@ -497,6 +498,7 @@ mod tests {
             ],
             entrances: Vec::new(),
             turrets: Vec::new(),
+            couplings: Vec::new(),
             doors: Vec::new(),
         };
         let ride = Ride {

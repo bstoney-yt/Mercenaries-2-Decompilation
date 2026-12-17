@@ -23,7 +23,7 @@ available, (6) Correction, (7) Verification and (8) Risk.
 
 | Id | Gap | Class | Pri | PC check |
 |---|---|---|---|---|
-| [A1](#a1) | Done: action blends are the 360's blend-time table (`m2_engine::blend`, 0x8241FCA8) and gaits fade over its 0.3 s; left: a footage check | Animation/movement | P3 | Footage |
+| [A1](#a1) | Done: action blends are the 360's blend-time table (`m2_engine::blend`, 0x8241FCA8) and gaits fade over its 0.3 s; compared with the 360 in Xenia; left: the launcher at rest, swimming not compared | Animation/movement | P3 | Xenia |
 | [A2](#a2) | Done: clip rate is the 360's (`moved / clip speed`, no clamp; standing rows' time-scale limits); left: the foot-slide metric | Animation/movement | P3 | Metric |
 | [M1](#m1) | On-foot movement: the 360's states ported; Havok's proxy solver stood in for by Rapier | Animation/movement | P2 | Footage, Xenia |
 | [M2](#m2) | Done: paces read from the template's `_HumanPhysics` (`Upright*Speed`); left: a footage pace check | Behavioral | P3 | Footage |
@@ -290,6 +290,22 @@ exits, get-ups and the hijacks, 1/15 s into staggers and from a landing
 to `Idle`), and the locomotion node fades between gaits over 0.3 s. The
 `transitions` table (`ab8fe34b`) has no reader in the 360 program. Left:
 the frame-stepped footage comparison (item 7); moved to P3.
+
+**Update 2026-12-16:** compared joint by joint with the 360 game in Xenia
+(walk, run, sprint, pivot, jump, aim, fire, reload, switch, bash), and
+ported what differed: a weight for each gait, actions over a snapshot of
+the pose on screen, the aim's own fades, a raised gun that does not crouch
+her ([animation-graph.md](animation-graph.md)), the take-up at the stow's
+event, and the reloads three guns have of their own. The invented 0.6 s of
+aim after a shot is gone. Her joints are now 1.9 to 3.9 degrees off the
+360's on average, by move (2.3 to 5.8 before). Left:
+- the launcher at rest: ours rides in the rifle's pose, the 360 plays the
+  `rocket` class's own idle (about 6 degrees off on average);
+- aiming in from a sprint: her arms are about 14 degrees off for the 0.7 s
+  she slides;
+- a jump's first steps after landing (up to 12 degrees for 0.3 s);
+- soldiers' run stop does not look at their gun's state;
+- swimming was not captured, so it is not compared.
 
 ### A2
 
@@ -733,8 +749,9 @@ sender) and `DieAnimatedRagdoll`.
 > **Status 2026-12-11: done.** The on-foot camera's place, look-at,
 > stance offsets and their 0.85 easing are the 360's (0x824C5520,
 > 0x824C3158; `Player::foot_rig`, #920, [camera.md](camera.md)); its
-> clearance is the 360's nine-ray sweep with the 0.2 m floor in place of
-> the invented 0.6 m (`camera_clear`, from #1056), and the aim assist is
+> clearance is the 360's nine-ray sweep in place of
+> the invented 0.6 m (`camera_clear`, from #1056), kept off her body by
+> the 360's own rays at it (2026-12-16, #1519), and the aim assist is
 > on main (#1066). The text below is the original finding.
 
 1. **Original:** *Unknown.* Vehicles read `CameraOffset` from their

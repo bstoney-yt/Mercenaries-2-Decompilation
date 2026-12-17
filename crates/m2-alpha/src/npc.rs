@@ -2435,6 +2435,7 @@ pub fn empty_rig() -> Rig {
         lip: None,
         shuffling: false,
         aim_clock: 0.0,
+        aiming: Default::default(),
         cues: Vec::new(),
         posted: Vec::new(),
         stowed: false,
@@ -3004,7 +3005,7 @@ impl Npc {
             }
             None => 1.0,
         };
-        self.rig.advance(dt * rate);
+        self.rig.advance_at(dt, rate);
         true
     }
 
@@ -3936,9 +3937,13 @@ impl Npc {
         if self.ground.length_squared() > 1e-8 {
             self.way = self.ground.normalize();
         }
-        let (slide, stop) =
-            self.run_stop
-                .step(&self.motion, self.ground.length(), false, false, dt);
+        let (slide, stop) = self.run_stop.step(
+            &self.motion,
+            self.ground.length(),
+            false,
+            (false, false),
+            dt,
+        );
         let ground = if self.run_stop.sliding.is_some() || stop == on_foot::StopEvent::Began {
             self.way * slide
         } else {
@@ -5056,8 +5061,9 @@ impl Npc {
                 };
                 if let Some(clip) = change {
                     self.rig.animator.set_upper(None);
-                    self.rig.animator.play_once(clip);
-                    self.rig.animator.seek(0.0);
+                    self.rig
+                        .animator
+                        .replay_action(clip, m2_engine::blend::action::UNNAMED);
                     self.striking = self.rig.clips[clip].info.duration;
                     self.rig.aim = None;
                     // Going down is driven (`Upright` `ProneTransition`,
@@ -5104,8 +5110,9 @@ impl Npc {
                 };
                 let played = clips.cover_clip(action, self.cover_stance).map(|c| {
                     self.rig.animator.set_upper(None);
-                    self.rig.animator.play_once(c);
-                    self.rig.animator.seek(0.0);
+                    self.rig
+                        .animator
+                        .replay_action(c, m2_engine::blend::action::UNNAMED);
                     self.rig.clips[c].info.duration
                 });
                 eprintln!(
@@ -5139,8 +5146,9 @@ impl Npc {
                 };
                 let clip = clips.side_steps[index].map(|c| {
                     self.rig.animator.set_upper(None);
-                    self.rig.animator.play_once(c);
-                    self.rig.animator.seek(0.0);
+                    self.rig
+                        .animator
+                        .replay_action(c, m2_engine::blend::action::UNNAMED);
                     self.rig.clips[c].info.duration
                 });
                 eprintln!(
@@ -5199,8 +5207,9 @@ impl Npc {
                     match clips.bash {
                         Some((clip, _)) => {
                             self.rig.animator.set_upper(None);
-                            self.rig.animator.play_once(clip);
-                            self.rig.animator.seek(0.0);
+                            self.rig
+                                .animator
+                                .replay_action(clip, m2_engine::blend::action::UNNAMED);
                             self.striking = self.rig.clips[clip].info.duration;
                             self.bash_pending = true;
                             self.rig.posted.clear();
@@ -5404,6 +5413,7 @@ impl Npc {
                 .prone_fire
                 .filter(|_| self.fire_cycle.burst > 0.0)
                 .unwrap_or(clip);
+            self.rig.gait = Gait::Idle;
             self.rig.play_gait(clip);
             self.rig.aim = None;
         } else {
@@ -5412,6 +5422,7 @@ impl Npc {
                 // the upper body while a burst is on.
                 _ if crouched && crouch_base.is_some() => {
                     if let Some(c) = crouch_base {
+                        self.rig.gait = gait;
                         self.rig.play_gait(c);
                     }
                     let fire = clips.crouch[2].filter(|_| self.fire_cycle.burst > 0.0);
@@ -5420,6 +5431,7 @@ impl Npc {
                 }
                 (_, Some(c)) => {
                     self.rig.animator.set_upper(None);
+                    self.rig.gait = gait;
                     self.rig.play_gait(c);
                 }
                 (Some((c, fresh, _)), None) => self.rig.shuffle_legs(c, fresh, &clips),
@@ -5518,7 +5530,7 @@ impl Npc {
         } else {
             self.rig.play_rate(gait, moved, self.shooter)
         };
-        self.rig.advance(dt * rate);
+        self.rig.advance_at(dt, rate);
         true
     }
 
@@ -6409,7 +6421,7 @@ impl Npc {
             self.rig.play_rate(gait, moved, self.shooter)
         };
         lap.mark("person: steer and gait");
-        self.rig.advance(dt * rate);
+        self.rig.advance_at(dt, rate);
         lap.mark("person: animation");
     }
 }
@@ -14183,6 +14195,7 @@ pub(crate) mod tests {
             aim_ai: 15f32.to_radians(),
             speed: 0.0,
             fall: 0.0,
+            round_model: None,
         };
         people.add_kind(kind("Carmona", true));
         people.add_kind(PersonKind {
@@ -14549,6 +14562,7 @@ pub(crate) mod tests {
             aim_ai: 15f32.to_radians(),
             speed: 0.0,
             fall: 0.0,
+            round_model: None,
         }
     }
 

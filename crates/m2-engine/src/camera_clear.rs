@@ -51,9 +51,24 @@
 //!   inferred: the binocular camera's own sweep (0x824BC9C0) sets its
 //!   corners 1 m out along the forward axis too.
 //! - **Not into the body** (0x824BCDE8, its last part). The clear length
-//!   is never under a body distance that starts at 0.2 m (0x820B8054);
-//!   when it would be, the camera is flagged as pressed against the body
-//!   ([`Sweep::pressed`]).
+//!   is never under the body distance ([`body_distance`]); when it would
+//!   be, the camera is flagged as pressed against the body
+//!   ([`Sweep::pressed`]). The distance starts at 0.2 m (0x820B8054). Nine
+//!   rays at the one followed alone (0x82184C10, each of its bodies'
+//!   shapes) can raise it: they run back along the camera's line, from
+//!   its box's longest side out, to the point the sweep starts from and
+//!   eight round it, at a share of the frustum's width and height at 1 m
+//!   along the camera's right and up. Each that strikes asks for the
+//!   length from its point out to where it struck, plus 0.2 m (the hit's
+//!   share of the ray is its +0x1C, stored by 0x8216E330). The share is
+//!   0.5 (0x820D9EDC); for a person it runs from 0.02 (0x820D9F1C), the
+//!   eye 0.66 radians or more under the point (0x82DE8C1C), to 0.5, the
+//!   eye 0.25 over it (the slope 1.098901 at 0x820F9804).
+//! - **The near plane** (0x824BDE40, +0x5D0 of the camera, copied into
+//!   the view's block at +0x40 by 0x824BE628). Half the square of the
+//!   clear length past the body distance, at most 1 m less the pull (the
+//!   pull counted to 0.8, 0x820B8034) and at least 0.2 m ([`near`]): what
+//!   is within a metre of a camera standing clear is not drawn.
 //! - **The pull** (0x824BDE40, +0x4CC). The camera is moved from where its
 //!   rig put it toward the point by the length the sweep found blocked.
 //!   The pull eases there by sixtieths of a second (0.016666668,
@@ -65,15 +80,9 @@
 //!   at once; a step over 16.666668 s (0x820F8BB4) jumps there unless the
 //!   keep is over 0.9999 (0x820F8BB0).
 //!
-//! Not ported: the body distance's own rays against the one followed
-//! (nine points round the sweep's start, against its shape alone, 0.5 m
-//! apart looking down at it and 0.02 m looking up, 0x82184C10; what they
-//! add is scaled by a value not identified), so the body distance here is
-//! its starting 0.2 m; the hold on a fixed obstacle struck before
+//! Not ported: the hold on a fixed obstacle struck before
 //! (+0x4D0..+0x4DC, kept while it stays within the frustum's corners'
-//! headings); and the value it sets from the clear length (+0x5D0 of the
-//! camera: `(clear - body)² / 2` held to 0.2..`1 - min(pull, 0.8)`), whose
-//! reader was not found.
+//! headings).
 
 use m2_math::glam::Vec3;
 
@@ -152,8 +161,20 @@ pub const POINT_STANDING: f32 = 1.5;
 pub const POINT_CROUCHED: f32 = 1.1;
 /// How far in front of the eye the frustum's corners are taken, metres.
 pub const CORNER_DEPTH: f32 = 1.0;
-/// The least clear length: the body distance's start, metres.
+/// The body distance's start, and how far it stays off the body's
+/// surface, metres.
 pub const BODY: f32 = 0.2;
+/// The body's rays' spread, a share of the frustum at 1 m: the most, and
+/// the least, for a person seen from below.
+pub const SPREAD: f32 = 0.5;
+pub const SPREAD_UNDER: f32 = 0.02;
+/// The eye's pitch over a person's point where the spread starts to grow,
+/// radians, and its growth a radian.
+const SPREAD_FROM: f32 = -0.66;
+const SPREAD_SLOPE: f32 = 1.098_901;
+/// The near plane's least distance, and the most pull it counts, metres.
+const NEAR_LEAST: f32 = 0.2;
+const NEAR_PULL: f32 = 0.8;
 /// The pull's keep a sixtieth: pulling in, letting out.
 pub const KEEP_IN: f32 = 0.875;
 pub const KEEP_OUT: f32 = 0.95;
@@ -219,8 +240,10 @@ pub struct Sweep {
     pub clear: f32,
     /// The whole length from the point to the eye.
     pub length: f32,
-    /// Held off the body: the clear length was under [`BODY`].
+    /// Held off the body: the clear length was under the body distance.
     pub pressed: bool,
+    /// The body distance it kept.
+    pub body: f32,
 }
 
 impl Sweep {
@@ -230,13 +253,59 @@ impl Sweep {
     }
 }
 
+/// How near the one followed the camera may come along the line from
+/// `point` to `eye` (0x824BCDE8). `reach` is the one followed's box's
+/// longest side, `person` whether it is a person, and `strike(from, to)`
+/// the share of a ray (0..1) at which it first meets the one followed.
+pub fn body_distance(
+    point: Vec3,
+    eye: Vec3,
+    axes: Axes,
+    frustum: (f32, f32),
+    reach: f32,
+    person: bool,
+    mut strike: impl FnMut(Vec3, Vec3) -> Option<f32>,
+) -> f32 {
+    let along = (eye - point).normalize_or_zero();
+    let spread = if person {
+        let pitch = along.y.clamp(-1.0, 1.0).asin();
+        let t = ((pitch - SPREAD_FROM) * SPREAD_SLOPE).clamp(0.0, 1.0);
+        (1.0 - t) * SPREAD_UNDER + t * SPREAD
+    } else {
+        SPREAD
+    };
+    let right = axes.right * (frustum.0 * spread);
+    let up = axes.up * (frustum.1 * spread);
+    let mut body = BODY;
+    for a in [-1.0, 0.0, 1.0] {
+        for b in [-1.0, 0.0, 1.0] {
+            let to = point + right * a + up * b;
+            if let Some(f) = strike(to + along * reach, to) {
+                body = body.max(reach * (1.0 - f) + BODY);
+            }
+        }
+    }
+    body
+}
+
+/// The near plane's distance for a sweep's result and the pull in force
+/// (0x824BDE40), metres.
+pub fn near(s: &Sweep, pull: f32) -> f32 {
+    let free = s.clear - s.body;
+    (free * free * 0.5)
+        .min(1.0 - pull.min(NEAR_PULL))
+        .max(NEAR_LEAST)
+}
+
 /// Sweeps from `point` to `eye` (0x824BCDE8): `strike(from, to)` gives
-/// where a ray first meets something, if it does.
+/// where a ray first meets something, if it does, and `body` is the
+/// least clear length ([`body_distance`]).
 pub fn sweep(
     point: Vec3,
     eye: Vec3,
     axes: Axes,
     frustum: (f32, f32),
+    body: f32,
     mut strike: impl FnMut(Vec3, Vec3) -> Option<Vec3>,
 ) -> Sweep {
     let length = (eye - point).length();
@@ -248,11 +317,11 @@ pub fn sweep(
             clear = clear.min(d);
         }
     }
-    let pressed = clear < BODY;
     Sweep {
-        clear: clear.max(BODY),
+        clear: clear.max(body),
         length,
-        pressed,
+        pressed: clear < body,
+        body,
     }
 }
 
@@ -321,12 +390,12 @@ mod tests {
             let (a, b) = (from.z + 1.0, to.z + 1.0);
             (a * b < 0.0).then(|| from + (to - from) * (a / (a - b)))
         };
-        let s = sweep(point, eye, axes, (1.2, 0.7), wall);
+        let s = sweep(point, eye, axes, (1.2, 0.7), BODY, wall);
         assert!((s.clear - 1.0).abs() < 1e-4, "{s:?}");
         assert!((s.blocked() - 3.0).abs() < 1e-4);
         assert!(!s.pressed);
         // Nothing in the way: all clear.
-        let s = sweep(point, eye, axes, (1.2, 0.7), |_, _| None);
+        let s = sweep(point, eye, axes, (1.2, 0.7), BODY, |_, _| None);
         assert_eq!(s.clear, 4.0);
         assert_eq!(s.blocked(), 0.0);
     }
@@ -346,7 +415,7 @@ mod tests {
             (-3.5..=-2.5).contains(&at.z).then_some(at)
         };
         assert!(post(point, eye).is_none());
-        let s = sweep(point, eye, axes, (1.2, 0.7), post);
+        let s = sweep(point, eye, axes, (1.2, 0.7), BODY, post);
         assert!(s.clear < 4.0 && s.clear > 2.0, "{s:?}");
     }
 
@@ -354,9 +423,55 @@ mod tests {
     #[test]
     fn the_camera_keeps_the_body_distance() {
         let (point, eye, axes) = behind(4.0);
-        let s = sweep(point, eye, axes, (1.2, 0.7), |from, _| Some(from));
-        assert_eq!(s.clear, BODY);
+        let s = sweep(point, eye, axes, (1.2, 0.7), 0.6, |from, _| Some(from));
+        assert_eq!(s.clear, 0.6);
         assert!(s.pressed);
+    }
+
+    // The body distance: out to where the one followed is met, and 0.2 m.
+    #[test]
+    fn the_body_distance_reaches_out_of_the_one_followed() {
+        let (point, eye, axes) = behind(4.0);
+        // A ball of 0.4 m round the point, met from outside.
+        let ball = |from: Vec3, to: Vec3| {
+            let (a, d) = (from - point, to - from);
+            let (qa, qb, qc) = (d.dot(d), a.dot(d), a.dot(a) - 0.16);
+            let disc = qb * qb - qa * qc;
+            (disc >= 0.0).then(|| (-qb - disc.sqrt()) / qa)
+        };
+        let d = body_distance(point, eye, axes, (1.5, 0.8), 1.8, true, ball);
+        assert!((d - 0.6).abs() < 1e-3, "{d}");
+        // Nothing met: 0.2 m.
+        let d = body_distance(point, eye, axes, (1.5, 0.8), 1.8, true, |_, _| None);
+        assert_eq!(d, BODY);
+        // A person seen from well under: the rays close up to 0.02.
+        let mut widest = 0.0f32;
+        let under = point - Vec3::Y * 4.0;
+        let axes = Axes {
+            forward: Vec3::Y,
+            right: Vec3::X,
+            up: Vec3::Z,
+        };
+        body_distance(point, under, axes, (1.5, 0.8), 1.8, true, |_, to| {
+            widest = widest.max((to - point).x.abs());
+            None
+        });
+        assert!((widest - 0.03).abs() < 1e-4, "{widest}");
+    }
+
+    // 0x824BDE40: a metre standing clear, 0.2 m against the body.
+    #[test]
+    fn the_near_plane_goes_out_with_the_clear_length() {
+        let s = |clear| Sweep {
+            clear,
+            length: 4.0,
+            pressed: false,
+            body: 0.6,
+        };
+        assert_eq!(near(&s(4.0), 0.0), 1.0);
+        assert_eq!(near(&s(0.6), 3.4), 0.2);
+        assert!((near(&s(1.6), 0.0) - 0.5).abs() < 1e-6);
+        assert!((near(&s(4.0), 0.3) - 0.7).abs() < 1e-6);
     }
 
     // 0x824BDE40: 0.875 kept a sixtieth pulling in, 0.95 letting out; at

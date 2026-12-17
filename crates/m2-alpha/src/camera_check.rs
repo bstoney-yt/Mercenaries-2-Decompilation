@@ -17,7 +17,9 @@
 //! dropped at a limit, and the M113 AA driver's turret camera), `gunner`
 //! (a gunner's seat's own turret camera: the M151's), `onfoot` (her
 //! on-foot camera's eye and focus at set pitches, against the 360 rig's
-//! own table numbers, [`crate::player::Player::foot_rig`]).
+//! own table numbers, [`crate::player::Player::foot_rig`]), `close` (her
+//! on-foot camera as she stands in a bush, at a wall and in the open: it
+//! must stay outside her).
 
 use std::collections::HashMap;
 
@@ -187,8 +189,9 @@ pub fn run(install: &Install, kind: &str) -> anyhow::Result<bool> {
             onfoot(&mut t);
             onfoot_ease(&mut t);
         }
+        "close" => close(&mut t),
         other => anyhow::bail!(
-            "--camera-check: no kind {other:?} (tank, turret, heli, heli-follow, turret-limits, gunner, onfoot)"
+            "--camera-check: no kind {other:?} (tank, turret, heli, heli-follow, turret-limits, gunner, onfoot, close)"
         ),
     }
     Ok(t.finish())
@@ -253,6 +256,88 @@ fn onfoot(t: &mut Tally) {
             near_abs(t, &what("eye back"), back(eye), place.1);
             near_abs(t, &what("focus up"), up(focus), look.0);
             near_abs(t, &what("focus back"), back(focus), look.1);
+        }
+    }
+}
+
+/// How far outside her capsule `at` is, metres (under 0: inside her).
+fn outside(c: &m2_engine::physics::Character, at: m2_math::glam::Vec3) -> f32 {
+    let r = c.radius;
+    let up = (at.y - c.position.y).clamp(r, (c.height - r).max(r));
+    (at - c.position - m2_math::glam::Vec3::Y * up).length() - r
+}
+
+/// Her camera for a second and a half at each of five pitches, with leaves
+/// 0.15 m behind her middle (she stands in a bush), with a wall at her
+/// back, and in the open. It must stay outside her, its near plane drawn
+/// in to 0.2 m when it is held against her and a metre out in the open
+/// (0x824BDE40).
+fn close(t: &mut Tally) {
+    use m2_engine::pad_camera::{STANDING, pitch_at};
+    use m2_engine::physics::{CollisionShape, Physics, StaticKey};
+    use m2_math::glam::{Quat, Vec3};
+    let sheet = |z: f32| {
+        let v = [
+            Vec3::new(-2.0, 0.0, z),
+            Vec3::new(2.0, 0.0, z),
+            Vec3::new(2.0, 4.0, z),
+            Vec3::new(-2.0, 4.0, z),
+        ];
+        CollisionShape::mesh(&v, &[[0, 1, 2], [0, 2, 3]])
+    };
+    // The ground's top, and her feet once down.
+    let floor = 10.0;
+    for (what, held) in [("in leaves", true), ("at a wall", true), ("open", false)] {
+        for share in [0.0, 0.25, 0.5, 0.75, 1.0] {
+            let mut physics = Physics::new();
+            let ground = CollisionShape::cuboid(Vec3::new(50.0, 1.0, 50.0));
+            let put = |physics: &mut Physics, key, shape: &CollisionShape, at| {
+                physics.add_static(StaticKey::Cell(key), shape, at, Quat::IDENTITY);
+                physics.step(DT as f32);
+            };
+            put(&mut physics, 1, &ground, Vec3::Y * (floor - 1.0));
+            let mut p = crate::player::Player::new(0.0, 0.0, 0.0, None);
+            p.pitch = pitch_at(share, &STANDING);
+            let mut least = f32::MAX;
+            for tick in 0..150 {
+                // Once she is down, what stands behind her.
+                if tick == 30 {
+                    match (what, sheet(-0.15)) {
+                        ("in leaves", Some(leaves)) => {
+                            // Their own standing shape is out of the way.
+                            let bush = CollisionShape::cuboid(Vec3::splat(0.05));
+                            let at = Vec3::Y * floor;
+                            put(&mut physics, 2, &bush.with_leaves(&leaves), at);
+                        }
+                        ("at a wall", _) => {
+                            let wall = CollisionShape::cuboid(Vec3::new(50.0, 5.0, 0.5));
+                            let at = Vec3::new(0.0, floor + 5.0, -1.0);
+                            put(&mut physics, 2, &wall, at);
+                        }
+                        _ => {}
+                    }
+                }
+                p.update(&physics, crate::player::Intent::default(), DT as f32);
+                // The first second and a half lands her and eases it in.
+                if tick >= 90 {
+                    least = least.min(outside(&p.character, p.eye()));
+                }
+            }
+            let near = p.view(55.0, 16.0 / 9.0).near;
+            t.line(
+                p.landed && least >= 0.15,
+                &format!("close, {what}, at {share}: the eye {least:.2} m outside her"),
+            );
+            // Low down in the open the rig itself sits close to her, and
+            // the near plane is between the two.
+            if held || share <= 0.5 {
+                t.near(
+                    &format!("close, {what}, at {share}: near plane"),
+                    f64::from(near),
+                    if held { 0.2 } else { 1.0 },
+                    0.05,
+                );
+            }
         }
     }
 }
@@ -605,5 +690,13 @@ mod tests {
         onfoot_ease(&mut t);
         assert_eq!(t.failed, 0);
         assert_eq!(t.passed, 42);
+    }
+
+    // `--camera-check close`: her camera never goes inside her.
+    #[test]
+    fn the_close_check_passes() {
+        let mut t = Tally::default();
+        close(&mut t);
+        assert_eq!((t.passed, t.failed), (28, 0));
     }
 }
