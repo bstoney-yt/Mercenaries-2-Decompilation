@@ -680,6 +680,8 @@ struct Options {
     /// save read and its hero up, or a new game as the `--hero`), FAIL on
     /// anything else or after [`LAUNCH_CHECK_LIMIT`].
     launch_check: bool,
+    /// `--quit-check`.
+    quit_check: bool,
     /// `--save-check <slot>`: with `--screenshot --mission`, once the
     /// scripts have run [`SAVE_CHECK_AFTER`] seconds the game is saved to
     /// that pause-menu slot in the 360's record layout, read back and its
@@ -1655,6 +1657,7 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
             "--pause-at" => o.pause_at = Some(value()?.parse()?),
             "--new-game" => o.start = Some(flow::Start::NewGame),
             "--launch-check" => o.launch_check = true,
+            "--quit-check" => o.quit_check = true,
             "--load-check" | "--save-check-no-world" => o.load_check = true,
             "--save-check-move" => o.save_check_move = true,
             "--save-check" => {
@@ -1707,7 +1710,7 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
     }
     // Launched plainly (only where the game is, the window and settings
     // named): the whole game, as `--alpha`.
-    const PLAIN: [&str; 24] = [
+    const PLAIN: [&str; 25] = [
         "--install",
         "--config",
         "--gpu",
@@ -1729,6 +1732,7 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
         "--load-slot",
         "--hero",
         "--launch-check",
+        "--quit-check",
         // Co-op plays the whole game too.
         "--host",
         "--join",
@@ -2484,43 +2488,30 @@ fn run(
         support: options.support.clone(),
         alpha: options.alpha,
         no_boot: options.no_boot,
-        to_front_end: options.to_front_end,
         skip_mode_off: options.skip_mode_off,
         script_join: options.script_join,
         skip_to: options.skip_to.clone(),
         guns: options.guns.clone(),
-        load: options.load.clone(),
-        load_at: options.load_at,
-        pause_at: options.pause_at,
+        once: Once {
+            load: options.load.clone(),
+            start: options.start,
+            start_save: None,
+            load_at: options.load_at,
+            pause_at: options.pause_at,
+            to_front_end: options.to_front_end,
+        },
         newgame_cover_check: options.newgame_cover_check,
-        start: options.start,
         launch_check: options.launch_check,
-        successor: None,
+        quit_check: options.quit_check.then(QuitCheck::default),
         state: None,
         error: None,
     };
     event_loop.run_app(&mut app)?;
-    let successor = app.successor.take();
     let error = app.error.take();
-    // The window, the world and the GPU go before waiting.
     drop(app);
-    if let Some(child) = successor {
-        wait_for_successor(child);
-    }
     match error {
         Some(e) => Err(e),
         None => Ok(()),
-    }
-}
-
-/// Waits for the alpha started again in this one's place. Started from a
-/// console (the launcher's), it shares that console, which closes, taking
-/// it with it, once the process the console was opened for (this one)
-/// ends: so this one stays, windowless, until it is done.
-fn wait_for_successor(mut child: std::process::Child) {
-    match child.wait() {
-        Ok(status) => eprintln!("quit: the beta started again ended ({status})"),
-        Err(e) => eprintln!("quit: could not wait for the beta started again: {e}"),
     }
 }
 
@@ -3280,80 +3271,6 @@ fn save_check(game: &Game, link: &mission::MissionLink, slot: u32) -> bool {
     );
     eprintln!("save-check: {}", if ok { "PASS" } else { "FAIL" });
     ok
-}
-
-/// The launch's arguments `args` with `--load save` in place of any
-/// `--load` they had, and without `--load-at` (which would load again).
-fn args_loading(args: impl IntoIterator<Item = String>, save: &std::path::Path) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut args = args.into_iter();
-    while let Some(a) = args.next() {
-        if a == "--load" || a == "--load-at" || a == "--load-slot" {
-            args.next();
-        } else if a == "--new-game" {
-        } else {
-            out.push(a);
-        }
-    }
-    out.extend(["--load".to_owned(), save.display().to_string()]);
-    out
-}
-
-/// The launch's arguments `args` to start again at the front end: without
-/// any `--load`, with `--to-front-end`.
-fn args_front_end(args: impl IntoIterator<Item = String>) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut args = args.into_iter();
-    while let Some(a) = args.next() {
-        match a.as_str() {
-            "--load" | "--load-slot" => {
-                args.next();
-            }
-            "--to-front-end" | "--new-game" => {}
-            _ => out.push(a),
-        }
-    }
-    out.push("--to-front-end".to_owned());
-    out
-}
-
-/// Starts the alpha again at its front end, as the game goes back to its
-/// main menu (the pause menu's Quit). The caller then closes and waits for
-/// it ([`wait_for_successor`]).
-fn relaunch_front_end() -> Option<std::process::Child> {
-    let args = args_front_end(std::env::args().skip(1));
-    match std::env::current_exe()
-        .and_then(|exe| std::process::Command::new(exe).args(&args).spawn())
-    {
-        Ok(child) => {
-            eprintln!("quit: started again at the front end");
-            Some(child)
-        }
-        Err(e) => {
-            eprintln!("quit: could not start again: {e}");
-            None
-        }
-    }
-}
-
-/// Starts the alpha again as it was launched, from the save at `save`
-/// (`--load`): loading a save with the scripts' data starts the world
-/// and the scripts afresh, as the game does. The caller then closes and
-/// waits for it ([`wait_for_successor`]).
-fn relaunch(save: &std::path::Path) -> Option<std::process::Child> {
-    let args = args_loading(std::env::args().skip(1), save);
-    match std::env::current_exe()
-        .and_then(|exe| std::process::Command::new(exe).args(&args).spawn())
-    {
-        Ok(child) => {
-            eprintln!("load: started again with --load {}", save.display());
-            Some(child)
-        }
-        Err(e) => {
-            eprintln!("load: could not start again: {e}");
-            None
-        }
-    }
 }
 
 fn hud_info(
@@ -4898,10 +4815,7 @@ fn screenshot_scene(
                 );
             }
             if news.quit {
-                eprintln!(
-                    "pause: Quit: the beta would start again with {:?}",
-                    args_front_end(std::env::args().skip(1))
-                );
+                eprintln!("pause: Quit: play would go back to the front end");
             }
             if news != pause::News::default() {
                 eprintln!("pause news: {news:?}");
@@ -15649,12 +15563,14 @@ struct Running {
     cheat_code: cheats::CodeWatch,
     /// The code was typed: the cheat menu comes up on the next frame.
     cheat_typed: bool,
-    /// A load asked to start the scripts again from this save: the alpha
-    /// starts afresh with it ([`relaunch`]).
-    relaunch: Option<std::path::PathBuf>,
-    /// The pause menu's Quit: the alpha starts again at its front end
-    /// ([`relaunch_front_end`]).
-    to_front_end: bool,
+    /// Play is to start again ([`App::start_again`]): the pause menu's
+    /// Quit, or a load that starts the scripts again.
+    again: Option<Again>,
+    /// The save play starts from once the front end is up
+    /// ([`Once::start_save`]).
+    start_save: Option<PathBuf>,
+    /// `--quit-check`, as far as it is ([`QuitCheck`]).
+    quit_check: Option<QuitCheck>,
     /// A menu is up and the world's sounds are held ([`m2_engine::Mixer::hold`]).
     sound_held: bool,
     /// When to load the player's own save as the pause menu does (`--load-at`):
@@ -15714,8 +15630,6 @@ struct App {
     /// `no_boot`), front end, the scripts' movies.
     alpha: bool,
     no_boot: bool,
-    /// Start at the front end, without the boot movies (`--to-front-end`).
-    to_front_end: bool,
     /// End the scripts' skip mode after their start (unless
     /// `--skip-mode-on`).
     skip_mode_off: bool,
@@ -15726,26 +15640,100 @@ struct App {
     skip_to: Option<(String, bool)>,
     /// Weapons to start with (`--gun`).
     guns: Vec<String>,
-    /// A save to start from (`--load`).
-    load: Option<save::SaveGame>,
-    /// Seconds into play to load the player's own save (`--load-at`).
-    load_at: Option<f32>,
-    pause_at: Option<f32>,
+    once: Once,
     /// `--newgame-cover-check`.
     newgame_cover_check: bool,
-    /// `--new-game` or `--load-slot`.
-    start: Option<flow::Start>,
     /// `--launch-check`.
     launch_check: bool,
-    /// The alpha started again (the pause menu's Quit, loading a save),
-    /// which this one waits for once its window is closed.
-    successor: Option<std::process::Child>,
+    /// `--quit-check`.
+    quit_check: Option<QuitCheck>,
     state: Option<Running>,
     error: Option<anyhow::Error>,
 }
 
+/// What the launch asked for that is done once: play started again in the
+/// same window ([`App::start_again`]) doesn't do it again.
+#[derive(Clone, Debug, Default)]
+struct Once {
+    /// A save to start from (`--load`).
+    load: Option<save::SaveGame>,
+    /// `--new-game` or `--load-slot`.
+    start: Option<flow::Start>,
+    /// A save loaded in play, which play starts from once the front end is
+    /// up, as from its Load Game.
+    start_save: Option<PathBuf>,
+    /// Seconds into play to load the player's own save (`--load-at`).
+    load_at: Option<f32>,
+    pause_at: Option<f32>,
+    /// Start at the front end, without the boot movies (`--to-front-end`).
+    to_front_end: bool,
+}
+
+impl Once {
+    /// What is asked of the next start for `what`, `menus` if the game has
+    /// its front end.
+    fn again(&mut self, what: &Again, menus: bool) {
+        *self = Self {
+            to_front_end: menus,
+            ..Self::default()
+        };
+        match what {
+            Again::Save(path) if menus => self.start_save = Some(path.clone()),
+            Again::Save(path) => match save::SaveGame::read(path) {
+                Ok(s) => self.load = Some(s),
+                Err(e) => eprintln!("load: could not load: {e:#}"),
+            },
+            Again::FrontEnd => {}
+        }
+    }
+}
+
+/// Why play starts again ([`App::start_again`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Again {
+    /// The pause menu's Quit: the game goes back to its main menu.
+    FrontEnd,
+    /// Loading a save with the scripts' data starts the world and the
+    /// scripts afresh, as the game does.
+    Save(PathBuf),
+}
+
+/// `--quit-check`: play, Quit, the front end, play again and Quit once
+/// more, then play, save and load that save, all in the one window.
+#[derive(Clone, Copy, Debug)]
+struct QuitCheck {
+    /// Quits taken so far.
+    quits: u32,
+    /// When the last one was taken (the start, before any).
+    since: Instant,
+    /// The window it all has to stay in.
+    window: Option<WindowId>,
+    /// The save it made is being loaded, or has been.
+    loading: bool,
+}
+
+impl Default for QuitCheck {
+    fn default() -> Self {
+        Self {
+            quits: 0,
+            since: Instant::now(),
+            window: None,
+            loading: false,
+        }
+    }
+}
+
+/// `--quit-check`'s Quits, and how long each step may take (both invented:
+/// a check's).
+const QUIT_CHECK_QUITS: u32 = 2;
+const QUIT_CHECK_LIMIT: Duration = Duration::from_secs(240);
+
 impl App {
-    fn start(&mut self, event_loop: &ActiveEventLoop) -> anyhow::Result<Running> {
+    /// Opens the window.
+    fn open_window(
+        &self,
+        event_loop: &ActiveEventLoop,
+    ) -> anyhow::Result<(Arc<Window>, display::Display)> {
         let w = &self.config.window;
         let monitor = event_loop.primary_monitor();
         // Windowed, no larger than the monitor; fullscreen as the
@@ -15770,6 +15758,46 @@ impl App {
         let window = Arc::new(event_loop.create_window(attributes)?);
         let display = display::Display::new(w);
         eprintln!("display: start {how}: {}", display::describe(&window));
+        Ok((window, display))
+    }
+
+    /// Ends play and starts it again in the same window, as the game goes
+    /// back to its main menu or loads a save: a second copy of the program
+    /// was started for it before, whose window came up behind this one's
+    /// while this one was still closing (playtest 2026-12-17).
+    fn start_again(&mut self, event_loop: &ActiveEventLoop, what: &Again) {
+        let Some(mut old) = self.state.take() else {
+            return;
+        };
+        let began = Instant::now();
+        old.set_mouse_look(false);
+        self.quit_check = old.quit_check;
+        let menus = old.flow.is_some();
+        let window = (Arc::clone(&old.window), old.display);
+        // The world and the GPU go first: a window has one swap chain.
+        drop(old);
+        let dropped = began.elapsed();
+        self.once.again(what, menus);
+        match self.start(window) {
+            Ok(state) => {
+                eprintln!(
+                    "start again: {what:?}: the old world gone in {dropped:.1?}, the new one \
+                     up in {:.1?}",
+                    began.elapsed()
+                );
+                state.window.request_redraw();
+                self.state = Some(state);
+            }
+            Err(e) => self.fail(event_loop, e),
+        }
+    }
+
+    /// Starts the game in `window`.
+    fn start(
+        &mut self,
+        (window, display): (Arc<Window>, display::Display),
+    ) -> anyhow::Result<Running> {
+        let w = &self.config.window;
         let size = window.inner_size();
         let mut backend =
             WgpuBackend::for_window(window.clone(), size.width, size.height, w.vsync)?;
@@ -15799,7 +15827,7 @@ impl App {
             self.install.as_ref(),
             &self.mode,
             self.mission,
-            self.load.as_ref(),
+            self.once.load.as_ref(),
         );
         game.scene.people.smarter = self.config.enhanced.smarter_ai;
         game.semi_gain = self.config.enhanced.semi_engine_gain;
@@ -15868,7 +15896,7 @@ impl App {
             mission: match (&self.install, &self.mode) {
                 (Some(install), Mode::Island(_)) if self.mission => Some(
                     mission::MissionLink::start(install, self.mission_drivers.clone())
-                        .with_save(self.load.take())
+                        .with_save(self.once.load.take())
                         .with_keys(self.config.keys.clone())
                         .with_support(self.support.clone())
                         .with_movies(self.alpha)
@@ -15888,8 +15916,8 @@ impl App {
             flow: match &self.install {
                 Some(install) if self.alpha => Some(flow::Flow::new(
                     install.clone(),
-                    !self.no_boot || self.to_front_end,
-                    !self.to_front_end,
+                    !self.no_boot || self.once.to_front_end,
+                    !self.once.to_front_end,
                     self.config.hero,
                     self.config.options.subtitles,
                 )),
@@ -15904,13 +15932,16 @@ impl App {
             console_keys: Vec::new(),
             cheat_code: cheats::CodeWatch::default(),
             cheat_typed: false,
-            relaunch: None,
-            to_front_end: false,
+            again: None,
+            start_save: self.once.start_save.take(),
+            quit_check: self.quit_check,
             sound_held: false,
             load_at: self
+                .once
                 .load_at
                 .map(|s| Instant::now() + Duration::from_secs_f32(s)),
             pause_at: self
+                .once
                 .pause_at
                 .map(|s| Instant::now() + Duration::from_secs_f32(s)),
             cover_check: self.newgame_cover_check.then(|| {
@@ -15935,7 +15966,7 @@ impl App {
                 )
             }),
             cover_check_started: false,
-            launch_check: match (self.launch_check, self.start) {
+            launch_check: match (self.launch_check, self.once.start) {
                 (true, Some(start)) => {
                     eprintln!(
                         "launch-check: {start:?} once the front end is up; PASS needs play started from it as the hero asked"
@@ -15952,7 +15983,7 @@ impl App {
                 }
                 _ => None,
             },
-            start: self.start.take(),
+            start: self.once.start.take(),
         };
         running.apply_options(&self.config);
         Ok(running)
@@ -16073,6 +16104,65 @@ impl Running {
         self.egui.handle_platform_output(&self.window, output);
     }
 
+    /// `--quit-check`: Quit once she stands in play, New Game from the
+    /// front end it leads to, and the verdict after the last.
+    fn step_quit_check(&mut self) {
+        let (Some(check), Some(flow)) = (&mut self.quit_check, &mut self.flow) else {
+            return;
+        };
+        let fail = |why: String| -> ! {
+            eprintln!("quit-check: FAIL {why}");
+            errlog::exit(1);
+        };
+        let first = *check.window.get_or_insert(self.window.id());
+        if first != self.window.id() {
+            fail(format!("after {} quits another window is up", check.quits));
+        }
+        if check.since.elapsed() > QUIT_CHECK_LIMIT {
+            fail(format!("stuck after {} quits", check.quits));
+        }
+        if flow.at_front_end()
+            && self.start.is_none()
+            && self.start_save.is_none()
+            && !check.loading
+        {
+            eprintln!(
+                "quit-check: front end up {:.1} s after quit {}, window focused {}, minimized {:?}",
+                check.since.elapsed().as_secs_f32(),
+                check.quits,
+                self.window.has_focus(),
+                self.window.is_minimized()
+            );
+            self.start = Some(flow::Start::NewGame);
+        } else if !flow.holds() && !flow.cover.covered() && self.game.standing() {
+            if check.loading {
+                eprintln!(
+                    "quit-check: PASS {} quits and a save loaded in one window, play {:.1} s \
+                     after the load",
+                    check.quits,
+                    check.since.elapsed().as_secs_f32()
+                );
+                errlog::exit(0);
+            }
+            check.since = Instant::now();
+            if check.quits < QUIT_CHECK_QUITS {
+                check.quits += 1;
+                eprintln!("quit-check: in play; Quit {}", check.quits);
+                self.again = Some(Again::FrontEnd);
+                return;
+            }
+            check.loading = true;
+            let path = std::env::temp_dir().join("m2-alpha-quit-check.sav");
+            eprintln!("quit-check: in play; saves and loads it");
+            self.save_to(&path);
+            self.load_from(&path);
+            if self.again.is_none() {
+                eprintln!("quit-check: FAIL the save did not start the game again");
+                errlog::exit(1);
+            }
+        }
+    }
+
     /// Advances the simulation by whole ticks (none while the menu is
     /// open) and draws a frame with the HUD.
     fn frame(&mut self, config: &mut Config, event_loop: &ActiveEventLoop) -> anyhow::Result<()> {
@@ -16142,6 +16232,7 @@ impl Running {
                 _ => {}
             }
         }
+        self.step_quit_check();
         if let Some((check, limit)) = &self.cover_check
             && (check.done() || now >= *limit)
         {
@@ -16843,7 +16934,7 @@ impl Running {
             // it; without, it closes.
             if self.flow.is_some() {
                 eprintln!("pause: Quit: back to the front end");
-                self.to_front_end = true;
+                self.again = Some(Again::FrontEnd);
             } else {
                 eprintln!("pause: Quit: the beta closes (it has no front end up)");
                 event_loop.exit();
@@ -17040,7 +17131,7 @@ impl Running {
                     "load: {} has the scripts' data: the game starts again from it",
                     path.display()
                 );
-                self.relaunch = Some(path);
+                self.again = Some(Again::Save(path));
             }
             Ok(mut s) => {
                 let pmc = s.pmc.take();
@@ -17180,6 +17271,18 @@ impl Running {
             {
                 flow.start(start, &mut mixer);
             }
+            // A save loaded in play goes on from here as from the front
+            // end's Load Game.
+            let start_save = if flow.at_front_end() {
+                self.start_save.take()
+            } else {
+                None
+            };
+            if start_save.is_some()
+                && let Ok(mut mixer) = self.audio.out.mixer.lock()
+            {
+                flow.leave_for_save(&mut mixer);
+            }
             if let Some(how) = flow.take_intro_started()
                 && let Some((check, _)) = &mut self.cover_check
             {
@@ -17196,6 +17299,9 @@ impl Running {
             let picked = flow.take_pick();
             let holds = flow.holds();
             self.shell_news(news, config, event_loop);
+            if let Some(path) = start_save {
+                self.start_from(&path, config);
+            }
             if let Some(hero) = picked {
                 config.hero = hero;
                 if hero != self.game.scene.hero {
@@ -17403,7 +17509,7 @@ impl Running {
         {
             if self.flow.is_some() {
                 eprintln!("mission: the scripts leave play: back to the front end");
-                self.to_front_end = true;
+                self.again = Some(Again::FrontEnd);
             } else {
                 eprintln!("mission: the scripts leave play (no front end up: play goes on)");
             }
@@ -17596,7 +17702,8 @@ impl ApplicationHandler for App {
             }
             return;
         }
-        match self.start(event_loop) {
+        let started = self.open_window(event_loop).and_then(|w| self.start(w));
+        match started {
             Ok(state) => self.state = Some(state),
             Err(e) => self.fail(event_loop, e),
         }
@@ -17606,14 +17713,8 @@ impl ApplicationHandler for App {
         let Some(state) = self.state.as_mut() else {
             return;
         };
-        if let Some(path) = state.relaunch.take() {
-            self.successor = relaunch(&path);
-            event_loop.exit();
-            return;
-        }
-        if std::mem::take(&mut state.to_front_end) {
-            self.successor = relaunch_front_end();
-            event_loop.exit();
+        if let Some(what) = state.again.take() {
+            self.start_again(event_loop, &what);
             return;
         }
         // A game controller's buttons: Android reports them as keys of its
@@ -18456,25 +18557,6 @@ mod tests {
     }
 
     #[test]
-    fn starting_again_from_a_save_keeps_the_launch_but_its_load() {
-        let args = [
-            "--alpha",
-            "--load",
-            "old.toml",
-            "--mission",
-            "--load",
-            "older.toml",
-            "--load-at",
-            "30",
-        ]
-        .map(String::from);
-        assert_eq!(
-            args_loading(args, std::path::Path::new("new.toml")),
-            ["--alpha", "--mission", "--load", "new.toml"]
-        );
-    }
-
-    #[test]
     fn four_by_three_keeps_its_shape_on_any_window() {
         let mut w = config::WindowConfig::default();
         assert_eq!(view_aspect(&w, 1920, 1080), 1920.0 / 1080.0);
@@ -18483,24 +18565,32 @@ mod tests {
     }
 
     #[test]
-    fn quitting_to_the_front_end_keeps_the_launch_but_its_load() {
-        let args = ["--load", "old.toml", "--size", "1280x720", "--to-front-end"].map(String::from);
-        assert_eq!(
-            args_front_end(args),
-            ["--size", "1280x720", "--to-front-end"]
-        );
-        // The launcher's Play is done once: Quit doesn't load it again.
-        let args = ["--load-slot", "3", "--new-game", "--size", "1280x720"].map(String::from);
-        assert_eq!(
-            args_front_end(args),
-            ["--size", "1280x720", "--to-front-end"]
-        );
-        let args = ["--alpha", "--load-slot", "3", "--new-game"].map(String::from);
-        assert_eq!(
-            args_loading(args, std::path::Path::new("new.toml")),
-            ["--alpha", "--load", "new.toml"]
-        );
-        assert_eq!(args_front_end(Vec::new()), ["--to-front-end"]);
+    fn starting_again_drops_what_the_launch_asked_once() {
+        let launch = Once {
+            load: Some(save::SaveGame::of(Hero::Chris)),
+            start: Some(flow::Start::NewGame),
+            start_save: None,
+            load_at: Some(30.0),
+            pause_at: Some(5.0),
+            to_front_end: false,
+        };
+        // Quit: the front end without the boot movies, nothing loaded.
+        let mut once = launch.clone();
+        once.again(&Again::FrontEnd, true);
+        assert!(once.to_front_end);
+        assert!(once.load.is_none() && once.start.is_none() && once.start_save.is_none());
+        assert!(once.load_at.is_none() && once.pause_at.is_none());
+        // A save loaded in play: through the front end, as its Load Game.
+        let path = std::path::PathBuf::from("no such save.toml");
+        let mut once = launch.clone();
+        once.again(&Again::Save(path.clone()), true);
+        assert!(once.to_front_end && once.load.is_none());
+        assert_eq!(once.start_save, Some(path.clone()));
+        // Without the front end the scripts start with the save itself;
+        // one that can't be read starts play afresh.
+        let mut once = launch;
+        once.again(&Again::Save(path), false);
+        assert!(!once.to_front_end && once.start_save.is_none() && once.load.is_none());
     }
 
     #[test]
