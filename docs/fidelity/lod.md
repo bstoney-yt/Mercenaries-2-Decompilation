@@ -156,8 +156,19 @@ or from defaults when it has none. **Traced:**
 | `Detail Tiling Distance` | 2 | 1 / tiling |
 
 They reach the terrain shaders as `FadeDistances` (0x821F4540). The four
-`TerrainFade` records in `vz.wad` override these per object; their values
-are **From samples** to be read. It also makes the terrain's physics actor
+`TerrainFade` records in `vz.wad` override these per object. **Read from
+the data (2026-12-17):** they are all template records. Three hold 200,
+400, 15, 20 and 2. The fourth, template 0x80006911, holds -75, 300, 15,
+20 and 2, and it is the template of all 400 `TerrainObject`s. So on the
+island a cell's colour map is already a fifth of the ground's colour at
+the camera and all of it at 300 m, and its detail grain fades between 15
+and 20 m and repeats every 2 m. The terrain vertex shader (shader bank
+entry 521, `FadeDistances` at c240-c241) makes the colour map's share
+max(1 - the vertex colour's layer weights, (d - global start) / (end -
+start)), the grain's 1 - (d - detail start) / (end - start), both
+clamped, with d the 3D distance to the camera, and the grain's
+coordinates world x and z over the tiling. The port's ground shader has
+that shape. It also makes the terrain's physics actor
 and its bounds record.
 
 ### Low-resolution terrain
@@ -209,7 +220,7 @@ follow a draw distance.
 | Draw distance of objects | none by size; LOD, frustum and fade | 2,000 m for objects, 80 × size up to 800 m for props (invented, `stream.rs`) |
 | `GenericLOD` stand-ins | spawn and delete by band | none |
 | Full terrain vs low-res | full terrain where its `TerrainObject` exists (hibernation), low-res elsewhere | full terrain within 1,000 m (invented `detail_radius`), low-res elsewhere |
-| Terrain fade | 100 → 150 m, detail 15 → 20 m, tiling 2 (defaults) | colour map 80 m + 170 m, detail 15 m + 35 m (guesses in `m2-render` `gpu/mod.rs`) |
+| Terrain fade | each object's `TerrainFade` (the cells': -75 → 300 m, detail 15 → 20 m, tiling 2), else 100 → 150, 15 → 20, 2 | cells: their object's `TerrainFade` (`m2-engine` `world::TerrainFade`, `terrain_fades`, `WorldIndex::cell_fades`; 2026-12-17). Low-resolution tiles keep the guesses in `m2-render` `gpu/mod.rs` and a 6 m tiling |
 | Damage while asleep | kept | the port keeps its own records; no hibernation removal to check |
 
 ## Port checklist
@@ -231,9 +242,10 @@ follow a draw distance.
 6. Terrain: replace `detail_radius` with "full terrain where its
    `TerrainObject` is awake, low-res where not", using the
    `HighResTerrainPatchObjectID` map.
-7. Terrain fade: read `TerrainFade` (defaults 100/150, 15/20, 2) and use
+7. ~~Terrain fade: read `TerrainFade` (defaults 100/150, 15/20, 2) and use
    them for the patch fade and the detail fade and tiling, in place of the
-   guesses in `gpu/mod.rs`.
+   guesses in `gpu/mod.rs`.~~ Done for cells (2026-12-17). Open: what the
+   low-resolution tiles' shader fades by.
 8. Keep health and the dead flag through hibernation and object
    re-streaming (a test that damages, hibernates, wakes and checks it).
 

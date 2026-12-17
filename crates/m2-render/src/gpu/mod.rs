@@ -1800,13 +1800,19 @@ impl WgpuBackend {
                 desc.ambient[2],
                 ground_fit()[4],
             ],
-            ground: match desc.depth_fade {
-                _ if desc.ground => {
+            ground: match (desc.ground, desc.ground_fade, desc.depth_fade) {
+                (true, Some(f), _) => [
+                    f.global_start,
+                    1.0 / (f.global_end - f.global_start).max(1e-3),
+                    f.detail_start,
+                    1.0 / (f.detail_end - f.detail_start).max(1e-3),
+                ],
+                (true, None, _) => {
                     let fit = ground_fit();
                     [fit[0], 1.0 / fit[1], fit[2], 1.0 / fit[3]]
                 }
-                Some(f) => [f.gone, 1.0 / (f.gone - f.whole).max(1e-3), 0.0, 0.0],
-                None => [0.0; 4],
+                (false, _, Some(f)) => [f.gone, 1.0 / (f.gone - f.whole).max(1e-3), 0.0, 0.0],
+                (false, _, None) => [0.0; 4],
             },
             layer_uv: {
                 let mut rows = [[0.0; 4]; 8];
