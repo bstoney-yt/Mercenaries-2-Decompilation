@@ -28,7 +28,7 @@
 use std::collections::HashMap;
 
 use m2_assets::{Layer, name_hash};
-use m2_math::glam::Vec3;
+use m2_math::glam::{Quat, Vec3};
 
 use crate::tuning::Table;
 
@@ -125,21 +125,38 @@ pub fn read(db: &Layer<'_>) -> HashMap<u32, LightSpec> {
 }
 
 /// One of a template's `PhysicalLink`s: the template it sets off with
-/// it (an effect, a light, a further explosion) and where, metres from it.
+/// it (an effect, a light, a further explosion), where, metres from it, and
+/// how it is turned there.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Link {
     pub child: u32,
     pub offset: Vec3,
+    pub turn: Quat,
+}
+
+/// `q` made a unit turn; none, if its record was all zeros.
+fn unit(q: Quat) -> Quat {
+    if q.length_squared() > 1e-6 {
+        q.normalize()
+    } else {
+        Quat::IDENTITY
+    }
 }
 
 /// Every template's `PhysicalLink`s, by its id. A 44-byte record: the
 /// child template at 0, a `Hardpoint` (node name hash) at 4, a `Name` at
-/// 8, a `Position` at 12: x, y, z, then a turn as a quaternion (x, y, z,
-/// w; 0, 0, 0, 1 on the explosions). From samples: `Explosion
+/// 8, a `Position` at 12: x, y, z and a spare word, then at 28 a turn as a
+/// quaternion (x, y, z, w; 0, 0, 0, 1 on the explosions). From the 360
+/// code: as a template is spawned (0x82408C30) each link's place and turn
+/// are copied whole (0x82855E08) into the link table 0x83656008, which
+/// the child then follows its parent by. From samples: the RPG's flash
+/// (`global_particle_muzzleflash_rpg`) links `global_particle_shellrpg`,
+/// its back blast, 1 m behind it and turned a quarter about x, so that
+/// the effect's +Y points out of the back of the tube. `Explosion
 /// (Grenade)` links its flash and dirt effects, its frag explosion and
 /// `Light_grenade` 2 m up; `Explosion (C4 Primary)` its light 4 m up;
-/// `Explosion (Carpet bomb)` its light 7 m along -z. The turn and the
-/// hardpoint are not used here.
+/// `Explosion (Carpet bomb)` its light 7 m along -z. The hardpoint is not
+/// used here.
 pub fn links(db: &Layer<'_>) -> HashMap<u32, Vec<Link>> {
     let t = Table::new(db, "PhysicalLink");
     let f = |r: &[u8], at: usize| -> f32 {
@@ -158,6 +175,7 @@ pub fn links(db: &Layer<'_>) -> HashMap<u32, Vec<Link>> {
                     (child != 0).then(|| Link {
                         child,
                         offset: Vec3::new(f(r, 12), f(r, 16), f(r, 20)),
+                        turn: unit(Quat::from_xyzw(f(r, 28), f(r, 32), f(r, 36), f(r, 40))),
                     })
                 })
                 .collect();

@@ -1351,7 +1351,7 @@ impl Destruction {
         // (made the scripts' objects first).
         for (k, c) in props.take_part_changes() {
             if c.state != route::COLLAPSE {
-                let shows = props.state_effects(k, c.state);
+                let shows = props.part_effects(k, c.machine, c.state);
                 if !shows.is_empty() {
                     combat.state_shows(shows);
                 }

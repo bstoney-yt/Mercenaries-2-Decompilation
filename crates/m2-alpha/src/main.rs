@@ -317,6 +317,9 @@ struct Options {
     /// `--binocular-check`: the binoculars driven by a scripted look and
     /// zoom, offscreen, PASS/FAIL against the 360 ([`binoculars::check`]).
     binocular_check: bool,
+    /// `--back-blast-check`: which way the RPG's back blast goes
+    /// ([`particles::back_blast_check`]).
+    back_blast_check: bool,
     /// `--camera-check <kind>`: the pad's cameras driven by a scripted
     /// stick, offscreen, PASS/FAIL against the 360 ([`camera_check`]).
     camera_check: Option<String>,
@@ -1090,6 +1093,7 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
             "--ragdoll-check" => o.ragdoll_check = true,
             "--sea-check" => o.sea_check = true,
             "--binocular-check" => o.binocular_check = true,
+            "--back-blast-check" => o.back_blast_check = true,
             "--wreck-blast-check" => {
                 o.wreck_blast_check = true;
                 o.drive = true;
@@ -2278,6 +2282,13 @@ fn run(
             anyhow::bail!("--sea-check needs the game (--install)");
         };
         let pass = sea_check::run(install)?;
+        errlog::exit(if pass { 0 } else { 1 });
+    }
+    if options.back_blast_check {
+        let Some(install) = &install else {
+            anyhow::bail!("--back-blast-check needs the game (--install)");
+        };
+        let pass = particles::back_blast_check(install)?;
         errlog::exit(if pass { 0 } else { 1 });
     }
     // No models named: the island (or, without an install, Jennifer's
@@ -7609,7 +7620,8 @@ fn mission_for_screenshot(
         lap.mark("loop: late hud");
         // After the contract (--after-contract) the game's HUD runs too:
         // the flow waits on its fanfare closing.
-        let boxed_now = options.dialog_shots && (late_hud.is_some() || link.dialog_open());
+        let boxed_now = (options.dialog_shots || options.dialog_keys.is_some())
+            && (late_hud.is_some() || link.dialog_open());
         if options.hud_play || contract_done.is_some() || boxed_now {
             let (hud, settings) = late_hud.get_or_insert_with(|| {
                 let mut hud = ui::Hud::new();
@@ -7626,6 +7638,7 @@ fn mission_for_screenshot(
             // She presses Enter every four seconds, as a player would to
             // close the contract's fanfare.
             if i % (4.0 / tick).round() as u32 == 0
+                && (options.dialog_keys.is_none() || !link.dialog_open())
                 && (options.store_keys.is_empty() || store_up == 0.0)
                 && (contract_done.is_some() || !options.hud_play)
             {
@@ -11106,10 +11119,23 @@ fn board_pressed(
         .zip(start)
         .map(|(a, b)| a.distance(b));
     eprintln!("board: 4 s on the pedal moved it {moved:.2?} m");
-    game.step(use_key, tick);
-    for _ in 0..120 {
-        game.step(Intent::default(), tick);
+    // Out, she is drawn from the first frame on (not landed she is not).
+    let (mut out, mut unseen) = (0, 0);
+    for k in 0..240 {
+        game.step(if k == 0 { use_key } else { Intent::default() }, tick);
+        if let Some(p) = game.scene.player.as_ref().filter(|p| p.driving.is_none()) {
+            out += 1;
+            unseen += u32::from(!p.landed);
+        }
     }
+    eprintln!(
+        "board: out-check: {} {unseen} of {out} frames out of the vehicle without her",
+        if out > 0 && unseen == 0 {
+            "PASS"
+        } else {
+            "FAIL"
+        }
+    );
     if let (Some(p), Some(w)) = (&game.scene.player, &game.scene.world)
         && let Some(at) = game.scene.vehicles[i]
             .id
@@ -13558,8 +13584,8 @@ fn wreck_blast_check(game: &mut Game, tick: f32, at: Option<f32>) {
         // once ([`crate::player::Player::step_out_at`]; q728d: put down by
         // `drop_at`, she waited on the whole world's streaming, which
         // never stopped).
-        if let Some(p) = game.scene.player.as_mut() {
-            p.step_out_at(start + way * at.unwrap_or(5.9));
+        if let (Some(w), Some(p)) = (game.scene.world.as_ref(), game.scene.player.as_mut()) {
+            p.step_out_at(&w.physics, start + way * at.unwrap_or(5.9));
         }
         for _ in 0..(6.0 / tick) as u32 {
             if game.scene.player.as_ref().is_some_and(|p| p.landed) {

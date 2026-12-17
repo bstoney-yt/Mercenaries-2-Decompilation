@@ -137,6 +137,20 @@ one.
 | `GuiSeatMenuEnter` | states | `SeatMenu` + `Enter` for the player | nothing |
 | `GuiGameStateChange` | states | for the player (or for no one in particular), one of `SupportMenu`, `SeatMenu`, `Shell`, `Loading`, `Pause`, `Attract` with `Enter`, `Exit`, `Enter_up` or `Enter_down` | the state's name, the transition's name |
 
+### The screen's other events
+
+`Event` has only the 44 kinds of the script events' table. Anything else the
+engine tells the screen (`TogglePDA` 0x8242E7A0, `ShowSaveIcon` 0x8239BBD8)
+it sends as a table with its `EventType` and `uPlayerGuid` (0x82372980,
+0x8236EB60). The scripts' `MrxGuiBase.ProcessEventImmediate` hands it to the
+widgets filed under that name in `WidgetManager.WidgetEventIndex`;
+`ControllerInput` goes to the one that holds the controls. The port's
+`gui_runtime::fire` does the same.
+
+`Gui.GetReticlePosition` (0x8231AAB8) always answers (0, 0.25): the reticle
+stands a quarter of the way up from the screen's middle, whatever the lens,
+and that is where the player aims (`Player::reticle_lift`).
+
 ## Order in the frame (recovered code)
 
 The HUD's handlers run inside `Script_Tick` (0x8230A1E8), from the frame

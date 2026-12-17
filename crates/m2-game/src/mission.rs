@@ -4423,6 +4423,24 @@ mod tests {
         assert_eq!(count_after_a_second(&mut m), 2);
     }
 
+    // The HQ's starters wait on their talk with a persistent event that
+    // queues the briefing (`WifPmcInterior._EnableStarter`): one press read
+    // again each frame started Fiona's some 47 times over (#1555).
+    #[test]
+    fn one_press_starts_one_talk_after_a_streaming_wait() {
+        let mut m = after_a_streaming_wait();
+        m.lua()
+            .load(
+                "n = 0 Event.CreatePersistent(Event.ContextAction, { 0, 7 }, \
+                 function() n = n + 1 end)",
+            )
+            .exec()
+            .unwrap();
+        m.tick(1.0 / 60.0);
+        m.take_context_action(7);
+        assert_eq!(count_after_a_second(&mut m), 1);
+    }
+
     // The verify objective waits on its targets' knock-downs with a
     // persistent event: one knock-down counts once.
     #[test]
