@@ -1517,10 +1517,11 @@ impl Particles {
         }
     }
 
-    /// Turns held effect `key` (as [`hold`](Self::hold) keeps it) to
-    /// `turn`, as its source turns.
-    pub fn turn_held(&mut self, key: u64, turn: Quat) {
-        for i in self.instances.iter_mut().filter(|i| i.key == Some(key)) {
+    /// Turns held effect `key` of kind `effect` (as [`hold`](Self::hold)
+    /// keeps it) to `turn`, as its source turns.
+    pub fn turn_held(&mut self, key: u64, effect: u32, turn: Quat) {
+        let held = |i: &&mut Instance| i.key == Some(key) && i.effect == effect;
+        for i in self.instances.iter_mut().filter(held) {
             i.turn = turn;
         }
     }
@@ -1761,6 +1762,18 @@ impl Particles {
     /// Particles alive.
     pub fn live(&self) -> usize {
         self.instances.iter().map(|i| i.particles.len()).sum()
+    }
+
+    /// The mean velocity of effect `effect`'s live particles, m/s, and how
+    /// many there are (for checks).
+    pub fn drift(&self, effect: u32) -> (Vec3, usize) {
+        let (sum, n) = self
+            .instances
+            .iter()
+            .filter(|i| i.effect == effect)
+            .flat_map(|i| &i.particles)
+            .fold((Vec3::ZERO, 0), |(v, n), p| (v + p.velocity, n + 1));
+        (sum / n.max(1) as f32, n)
     }
 
     /// Effects still running.
@@ -3126,7 +3139,7 @@ mod tests {
         // Held, turned as its source turns.
         let mut p = Particles::default();
         assert!(p.hold(&lib, 3, 7, Vec3::ZERO, 1.0));
-        p.turn_held(3, quarter);
+        p.turn_held(3, 7, quarter);
         p.step(&lib, 0.01);
         assert!(ways(&p).iter().all(|(_, w)| w.distance(Vec3::Z) < 1e-3));
     }

@@ -264,6 +264,10 @@ m2-alpha [options]
   --binocular-check      offscreen, no world: the binoculars' camera driven by
                          a scripted look and zoom; binocular-check: PASS or
                          FAIL lines and a RESULT line (exit 1 on a failure)
+  --back-blast-check     offscreen, no world: the RPG's shot effects set off
+                         five ways; its back blast must leave straight out
+                         of the tube's back (back-blast-check: PASS/FAIL
+                         lines and a RESULT line, exit 1 on a failure)
   --camera-check <kind>  offscreen, no world: the pad's cameras driven by a
                          scripted right stick against the game's records,
                          camera-check: PASS/FAIL lines and a RESULT line

@@ -313,6 +313,9 @@ struct Options {
     /// `--binocular-check`: the binoculars driven by a scripted look and
     /// zoom, offscreen, PASS/FAIL against the 360 ([`binoculars::check`]).
     binocular_check: bool,
+    /// `--back-blast-check`: which way the RPG's back blast goes
+    /// ([`particles::back_blast_check`]).
+    back_blast_check: bool,
     /// `--camera-check <kind>`: the pad's cameras driven by a scripted
     /// stick, offscreen, PASS/FAIL against the 360 ([`camera_check`]).
     camera_check: Option<String>,
@@ -1085,6 +1088,7 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
             "--fuel-check" => o.fuel_check = true,
             "--ragdoll-check" => o.ragdoll_check = true,
             "--binocular-check" => o.binocular_check = true,
+            "--back-blast-check" => o.back_blast_check = true,
             "--wreck-blast-check" => {
                 o.wreck_blast_check = true;
                 o.drive = true;
@@ -2266,6 +2270,13 @@ fn run(
             anyhow::bail!("--camera-check needs the game (--install)");
         };
         let pass = camera_check::run(install, kind)?;
+        errlog::exit(if pass { 0 } else { 1 });
+    }
+    if options.back_blast_check {
+        let Some(install) = &install else {
+            anyhow::bail!("--back-blast-check needs the game (--install)");
+        };
+        let pass = particles::back_blast_check(install)?;
         errlog::exit(if pass { 0 } else { 1 });
     }
     // No models named: the island (or, without an install, Jennifer's
