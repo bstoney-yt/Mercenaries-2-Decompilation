@@ -4799,7 +4799,7 @@ impl Game {
     }
 
     /// Vehicles in the water `dt` seconds more: each but a boat with a
-    /// quarter or more of its box under the sea counts its time there,
+    /// quarter or more of its box under water counts its time there,
     /// and once that reaches its template's `Buoyancy` delay (5 s
     /// without one) it sinks: it stays whole (the 360's sinking only takes
     /// its lift; Xenia: 100/100 for 60 s on the bottom), she is put out
@@ -4813,9 +4813,6 @@ impl Game {
         let Some(world) = &mut self.scene.world else {
             return;
         };
-        if world.physics.water().is_none() {
-            return;
-        }
         let mut sinking = Vec::new();
         for (i, v) in self.scene.vehicles.iter().enumerate() {
             if v.spec.is_boat() {
@@ -7650,13 +7647,21 @@ fn exhaust_smoke(
     }
 }
 
-/// How much of vehicle `v`'s box, standing at `at`, is under the sea, 0
-/// to 1 (none without a sea).
+/// How much of vehicle `v`'s box, standing at `at`, is under water, 0 to 1
+/// ([`box_under_water`]).
 pub(crate) fn under_water(physics: &Physics, v: &ParkedVehicle, at: Mat4) -> f32 {
-    let Some(sea) = physics.water() else {
-        return 0.0;
-    };
-    let (lo, hi) = v.spec.bounds;
+    box_under_water(physics, v.spec.bounds, at)
+}
+
+/// How much of box `lo` to `hi`, standing at `at`, is under the water over
+/// its middle, 0 to 1 (none where there is none).
+///
+/// From the 360 code: both its queries (0x821D1498, 0x821D15A0) read the
+/// level at the point off the water heights (0x821D28D8, between the four
+/// grid points round it), so a river or a pool counts as the sea does. The
+/// port read the sea's level alone: the first contract's AMX30 crossed the
+/// villa's moat without a second of it counted (#1551).
+fn box_under_water(physics: &Physics, (lo, hi): (Vec3, Vec3), at: Mat4) -> f32 {
     let (mut bottom, mut top) = (f32::MAX, f32::MIN);
     for x in [lo.x, hi.x] {
         for y in [lo.y, hi.y] {
@@ -7671,8 +7676,11 @@ pub(crate) fn under_water(physics: &Physics, v: &ParkedVehicle, at: Mat4) -> f32
     // there at all ([`m2_engine::sea::below`], 0x821A7DD0); inferred: from
     // its box's bottom under its middle.
     let middle = at.transform_point3((lo + hi) * 0.5);
-    if m2_engine::sea::below(sea, middle.x, bottom, middle.z, physics.time()) {
-        m2_engine::durability::submerged_share(bottom, top, sea)
+    let Some(level) = physics.water_at(middle.x, middle.z) else {
+        return 0.0;
+    };
+    if m2_engine::sea::below(level, middle.x, bottom, middle.z, physics.time()) {
+        m2_engine::durability::submerged_share(bottom, top, level)
     } else {
         0.0
     }
@@ -9471,6 +9479,32 @@ pub fn scope_next(
 
 #[cfg(test)]
 mod tests {
+    // #1551: the moat before the villa stands over the sea's level, and a
+    // tank under it is as deep in water as one in the sea.
+    #[test]
+    fn a_river_above_the_sea_counts_as_water_for_a_vehicle() {
+        use m2_engine::durability::SINK_SHARE;
+        use m2_math::glam::{Mat4, Vec3};
+        let mut p = m2_engine::Physics::new();
+        let tank = (Vec3::new(-1.8, 0.0, -3.5), Vec3::new(1.8, 2.5, 3.5));
+        let at = |x: f32, y: f32| Mat4::from_translation(Vec3::new(x, y, 0.0));
+        assert_eq!(super::box_under_water(&p, tank, at(0.0, 0.0)), 0.0);
+        p.set_water(-36.0);
+        // 4 m of water over the middle 64 m, none past it.
+        p.set_inland(std::sync::Arc::new(m2_assets::water::WaterHeights {
+            columns: 2,
+            rows: 2,
+            cell: 64.0,
+            origin: [-32.0, -32.0],
+            heights: vec![4.0; 4],
+            wet: Vec::new(),
+        }));
+        assert_eq!(super::box_under_water(&p, tank, at(0.0, 0.0)), 1.0);
+        assert!(super::box_under_water(&p, tank, at(0.0, 3.8)) < SINK_SHARE);
+        assert_eq!(super::box_under_water(&p, tank, at(100.0, 0.0)), 0.0);
+        assert_eq!(super::box_under_water(&p, tank, at(100.0, -40.0)), 1.0);
+    }
+
     #[test]
     fn the_deck_watch_says_whether_she_stayed_on_the_deck() {
         use super::{DECK_WATCH, deck_verdict};
