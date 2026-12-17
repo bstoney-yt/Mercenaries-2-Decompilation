@@ -1152,6 +1152,23 @@ impl Props {
         );
     }
 
+    /// Tests: `entity` shown at `at` as a box 1 m across of 100 kg that
+    /// comes loose as one.
+    #[cfg(test)]
+    pub(crate) fn show_loose_for_test(&mut self, physics: &mut Physics, entity: u32, at: Vec3) {
+        let half = Vec3::splat(0.5);
+        let mut shape = CollisionShape::cuboid(half);
+        let piece = m2_engine::LoosePiece::block(None, Vec3::ZERO, half, 100.0);
+        shape.loose = Some(Arc::new(Loose::single(piece)));
+        physics.add_static(StaticKey::Entity(entity), &shape, at, Quat::IDENTITY);
+        self.show_for_test(entity, at);
+        let model = self.shown[&entity].model;
+        let Some(Some(m)) = self.models.get_mut(&model) else {
+            unreachable!()
+        };
+        m.collision = Some(shape);
+    }
+
     /// Holds `entity`, standing on a scripts' vehicle's load bed, without
     /// collision of its own until it is loaded ([`load`](Self::load)): the
     /// vehicle settles and sleeps under it rather than against it. From
@@ -1700,6 +1717,14 @@ impl Props {
             return false;
         }
         true
+    }
+
+    /// Whether `entity` stands fixed for good because the disposer had no
+    /// place for it and it has no wreck to show
+    /// ([`admit_loose`](Self::admit_loose)): running into it doesn't bring
+    /// it down.
+    pub fn stands_refused(&self, entity: u32) -> bool {
+        self.refused.contains(&entity) && !self.has_wreck(entity)
     }
 
     /// A blast threw the island's placed object `i` (a body of its own):
@@ -3984,6 +4009,7 @@ impl Props {
             // Its parts gone off as objects of their own: drawn where their
             // bodies are, and not on it.
             let gone = self.draw_sent(queue, physics, (*e, p, m), (eye, limit));
+            queue.moved(false);
             if let Some((loose, pieces)) = moved {
                 let Some(loose) = loose else {
                     continue;
@@ -4006,6 +4032,7 @@ impl Props {
                     let flying = loose.flying();
                     self.draw_sinking(queue, *e, m, placed);
                     let wrecked = loose.breaks || p.wrecked;
+                    queue.place("prop", u64::from(*e), &places);
                     match self.parts {
                         Parts::All => m.gpu.draw_moved(queue, placed, &nodes, wrecked, flying),
                         Parts::Rest => m.gpu.draw_moved(queue, placed, &nodes, wrecked, &[]),
@@ -4022,6 +4049,7 @@ impl Props {
                 continue;
             }
             let at = Mat4::from_rotation_translation(p.rotation, p.position);
+            queue.place("prop", u64::from(*e), &[at]);
             // A gate the scripts opened or shut, as far open as it is.
             let swung = (self.swings.get(e).zip(m.gate.as_ref()))
                 .filter(|_| !p.wrecked)
@@ -4078,6 +4106,7 @@ impl Props {
             }
             self.draw_sinking(queue, *e, m, at);
         }
+        queue.moved(false);
         Ok(())
     }
 
@@ -4100,6 +4129,7 @@ impl Props {
         for (i, now) in bodies.chain(points) {
             let (nodes, flying) = so.posed(i, at, now);
             if now.w_axis.truncate().distance(eye) <= limit {
+                queue.place("prop part", u64::from(entity) << 32 | i as u64, &[now]);
                 m.gpu.draw_flying(queue, at, &nodes, &flying);
             }
             let g = gone.get_or_insert_with(|| vec![false; flying.len()]);
@@ -5236,6 +5266,24 @@ mod tests {
         assert!(!props.admit_loose(&mut physics, 17), "refused for good");
         assert!(props.admit_loose(&mut physics, 18), "a new one is taken");
         assert!(props.admit_loose(&mut physics, 1), "one held stays held");
+    }
+
+    // A vehicle running into a refused prop is told it stands, every time
+    // (#1528: told it broke, the jeep kept 23 m/s for 23 ticks into two more
+    // barricades and went up at 8 m/s).
+    #[test]
+    fn a_refused_prop_run_into_stands() {
+        let mut physics = crate::npc::tests::ground();
+        let mut props = Props::default();
+        for e in 1..=17 {
+            props.admit_loose(&mut physics, e);
+        }
+        assert!(props.stands_refused(17) && !props.stands_refused(1));
+        for _ in 0..3 {
+            let broke = props.wreck_crashed(&mut physics, 17, |_| (Vec3::Z * 23.0, Vec3::ZERO));
+            assert!(!broke);
+            assert!(!props.fallen.contains(&17));
+        }
     }
 
     #[test]

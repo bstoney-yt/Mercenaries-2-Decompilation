@@ -50,8 +50,11 @@
 //! along each pixel's movement since the last frame, from its depth and
 //! the two frames' view and projection ([`motion_blur_constants`], from
 //! the 360 code), scaled by `MotionBlurVelocityScale`
-//! ([`Lighting::motion_blur`]). Not done: the composite's depth map's
-//! second channel, which also scales the movement (taken as 1), and the
+//! ([`Lighting::motion_blur`]). What changed place since the last frame
+//! is left sharp ([`DrawCall::moved`](crate::DrawCall::moved)), by the
+//! frame's alpha, which the world's opaque and cut-out surfaces write (the
+//! PC's composite reads its depth map's second channel for it, the 360's
+//! blur a stencil). Not done: the
 //! rain shader's use of the same constants. No atmosphere field names
 //! the blur (none of `AtmosphereBase`'s 185 fields hashes to a motion
 //! name, gap-list renderer round): the program keeps it at 0.25 and
@@ -580,9 +583,10 @@ fn motion_blurred(v: Screen) -> vec3<f32> {
     let px = vec2<i32>(clamp(v.uv * size, vec2<f32>(0.0), size - 1.0));
     let p = vec4<f32>(v.uv, textureLoad(depth_map, px, 0), 1.0);
     let w = dot(post.mb_w.xyz, p.xyz);
-    // The game scales it by its depth map's second channel as well,
-    // which is not known; taken as 1.
-    let d = (vec2<f32>(dot(post.mb_x, p), dot(post.mb_y, p)) - v.uv * w) * post.mb_scale.x;
+    // Not on what changed place since the last frame (the world shader's
+    // `fs_solid`): the camera's move isn't how that moved on the screen.
+    let blurs = textureSampleLevel(source, linear, v.uv, 0.0).a;
+    let d = (vec2<f32>(dot(post.mb_x, p), dot(post.mb_y, p)) - v.uv * w) * post.mb_scale.x * blurs;
     let at = floor(v.position.xy);
     let dither = fract(at.y * at.y * 0.381966025 + at.x * 0.618034005);
     var t = v.uv + d * (dither * 0.25 - 0.5);

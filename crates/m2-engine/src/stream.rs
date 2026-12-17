@@ -2081,6 +2081,7 @@ impl World {
                         uv_offset: [0.0; 2],
                         tint: [1.0; 4],
                         beams_lit: false,
+                        moved: false,
                         surface: m2_render::SurfaceOverride::NONE,
                     },
                     layer: Layer::WORLD,
@@ -2207,6 +2208,7 @@ impl World {
                 continue;
             }
             let placed = Mat4::from_rotation_translation(o.rotation, o.position);
+            queue.place("object", i as u64, &places);
             m.draw_moved(
                 queue,
                 placed,
@@ -2216,6 +2218,7 @@ impl World {
             );
             drawn += 1;
         }
+        queue.moved(false);
         self.stats.objects_drawn = drawn;
         self.stats.far_trees_drawn = self.draw_far_trees(backend, queue, eye, frustum, &far)?;
         self.stats.scatter_drawn = self.draw_scatter(backend, queue, eye, frustum)?;
@@ -2240,6 +2243,7 @@ impl World {
                 uv_offset: [0.0; 2],
                 tint: [1.0; 4],
                 beams_lit: false,
+                moved: false,
                 surface: m2_render::SurfaceOverride::NONE,
             },
             layer: Layer::WORLD,
@@ -2265,6 +2269,7 @@ impl World {
                     uv_offset: [0.0; 2],
                     tint: [1.0; 4],
                     beams_lit: false,
+                    moved: false,
                     surface: m2_render::SurfaceOverride::NONE,
                 },
                 layer: Layer::WORLD,
@@ -2466,6 +2471,7 @@ impl World {
                         uv_offset: [0.0; 2],
                         tint: [1.0; 4],
                         beams_lit: false,
+                        moved: false,
                         surface: m2_render::SurfaceOverride::NONE,
                     },
                     layer: Layer::WORLD,
@@ -2533,6 +2539,7 @@ impl World {
                         uv_offset: [0.0; 2],
                         tint: [1.0; 4],
                         beams_lit: false,
+                        moved: false,
                         surface: m2_render::SurfaceOverride::NONE,
                     },
                     layer: Layer::WORLD,

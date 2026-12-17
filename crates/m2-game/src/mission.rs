@@ -378,6 +378,10 @@ pub struct Entity {
     /// code, 0x823FFEC0 passes the record to 0x8223C778, which looks the
     /// formation up by it). [`crate::skirmish`].
     pub skirmish: Option<u32>,
+    /// The string table key of the name the game shows for it, its own
+    /// (`LocalizedName`): the places' (`poi_Caracas`). Its template's is
+    /// looked up by template ([`GameData::template_localized`]).
+    pub localized: Option<u32>,
 }
 
 impl Entity {
@@ -525,6 +529,9 @@ pub struct GameData {
     /// Templates' `NodeHealth` records by name in lower case
     /// ([`crate::node_damage::template_nodes`]).
     pub template_nodes: HashMap<String, crate::node_damage::TemplateNodes>,
+    /// Templates' `LocalizedName` keys (the string table's) by name in
+    /// lower case.
+    pub template_localized: HashMap<String, u32>,
     /// Every template's name in the template database, in lower case:
     /// the names scripts look templates up by (`Pg.GetGuidByName("OC")`).
     pub template_names: std::collections::HashSet<String>,
@@ -656,6 +663,11 @@ impl GameData {
                     template_alarms = carriers(&db, "Alarm");
                     template_associations = db.hashes("Association");
                     template_skirmish = skirmish_points(&db);
+                    let names = db.names();
+                    data.template_localized = localized_names(&db)
+                        .into_iter()
+                        .filter_map(|(id, k)| Some((names.get(&id)?.to_ascii_lowercase(), k)))
+                        .collect();
                     template_riders = db.component("Rider").map(|c| riders(c)).unwrap_or_default();
                     (data.max_reserve, data.thrown) = crate::inventory::read(&db);
                     data.relations = m2_engine::ai::relations(&db);
@@ -691,6 +703,7 @@ impl GameData {
                     let alarms = carriers(&layer, "Alarm");
                     let zones = layer.hashes("FactionZone");
                     let skirmish = skirmish_points(&layer);
+                    let localized = localized_names(&layer);
                     let path_of = layer.hashes("Path");
                     let mut rides = layer
                         .component("Rider")
@@ -741,6 +754,7 @@ impl GameData {
                             alarm: alarms.contains(&guid),
                             association: None,
                             skirmish: skirmish.get(&guid).copied(),
+                            localized: localized.get(&guid).copied(),
                         });
                         if let Some(r) = rides.remove(&guid) {
                             own_riders.push((name.clone(), list.len() - 1, r));
@@ -989,6 +1003,7 @@ impl Mission {
             template_ai_flags,
             placed_hibernation,
             template_nodes,
+            template_localized,
             template_names,
             template_drivers,
             template_passengers,
@@ -1029,6 +1044,7 @@ impl Mission {
             w.template_ai_flags = template_ai_flags;
             w.placed_hibernation = placed_hibernation;
             w.template_nodes = template_nodes;
+            w.template_localized = template_localized;
             w.template_names = template_names;
             w.template_drivers = template_drivers;
             w.template_passengers = template_passengers;
@@ -3745,6 +3761,9 @@ fn place(world: &Shared, entities: &[Entity], load: bool) {
             if let Some(t) = &e.template {
                 w.placed_as.insert(e.guid, t.clone());
             }
+            if let Some(k) = e.localized {
+                w.localized.insert(e.guid, k);
+            }
             for r in seat_crew(&mut w, e.guid, e.at, &e.crew) {
                 w.crew_riders.insert(r, e.guid);
             }
@@ -3769,6 +3788,7 @@ fn place(world: &Shared, entities: &[Entity], load: bool) {
             w.crews.remove(&e.guid);
             w.links.remove(e.guid);
             w.placed_as.remove(&e.guid);
+            w.localized.remove(&e.guid);
             w.gates.remove(&e.guid);
             w.alarms.remove(e.guid);
             w.crew_riders.retain(|_, v| *v != e.guid);
@@ -4033,6 +4053,13 @@ fn skirmish_points(layer: &Layer) -> HashMap<u32, u32> {
         .filter(|(_, r)| r.len() >= 8)
         .map(|(e, r)| (e, u32::from_le_bytes([r[4], r[5], r[6], r[7]])))
         .collect()
+}
+
+/// `LocalizedName` records' string table keys, by entity or template.
+fn localized_names(layer: &Layer) -> HashMap<u32, u32> {
+    let mut keys = layer.hashes("LocalizedName");
+    keys.retain(|_, k| *k != 0);
+    keys
 }
 
 fn carriers(layer: &Layer, component: &str) -> HashSet<u32> {
@@ -6008,6 +6035,7 @@ mod tests {
             alarm: false,
             association: None,
             skirmish: None,
+            localized: None,
         }
     }
 

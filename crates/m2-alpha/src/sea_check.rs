@@ -53,6 +53,7 @@ impl Scene {
             uv_offset: [0.0; 2],
             tint: [1.0; 4],
             beams_lit: false,
+            moved: false,
             surface: SurfaceOverride::NONE,
         };
         b.begin_frame(&v)?;

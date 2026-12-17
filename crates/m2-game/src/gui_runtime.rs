@@ -912,7 +912,7 @@ impl Screen {
                     colour,
                     ..TextSpan::default()
                 });
-            } else if let Some(template) = self.lookup(id).filter(|_| depth < 8) {
+            } else if let Some(template) = self.tip_for_hands(id).filter(|_| depth < 8) {
                 let args: Vec<String> = parts[1..]
                     .iter()
                     .map(|a| {
@@ -928,6 +928,30 @@ impl Screen {
             }
         }
         push(out, rest);
+    }
+
+    /// Text `id`, or for a tutorial written twice, once for the pad
+    /// (`Tutorial.Boat`) and once for the PC's keys
+    /// (`SHELL.PCShell.Tutorial_Boat_PC`), the one for what is played with
+    /// now. The scripts choose between the two by `Gui.ControllerInUse` as
+    /// a tip starts and never again, so taking up the pad with a tip on
+    /// screen drew the keys' text with the pad's pictures: a thumbstick to
+    /// accelerate where the pad's button is A (playtest 2026-12-16).
+    /// Following it while the tip shows is the port's own (the 360 has only
+    /// the pad).
+    fn tip_for_hands(&self, id: &str) -> Option<String> {
+        const KEYS: (&str, &str) = ("SHELL.PCShell.Tutorial_", "_PC");
+        let other = if self.pad {
+            id.strip_prefix(KEYS.0)
+                .and_then(|t| t.strip_suffix(KEYS.1))
+                .map(|t| format!("Tutorial.{t}"))
+        } else {
+            id.strip_prefix("Tutorial.")
+                .map(|t| format!("{}{t}{}", KEYS.0, KEYS.1))
+        };
+        other
+            .and_then(|o| self.lookup(&o))
+            .or_else(|| self.lookup(id))
     }
 
     fn lookup(&self, id: &str) -> Option<String> {
@@ -995,10 +1019,14 @@ impl Screen {
     }
 
     /// The correction of the widget's nearest corrected ancestor (itself
-    /// included). A widget never corrected draws in the virtual screen
-    /// centred on the screen: as a centre-anchored one does, so a widget
-    /// the scripts make later and place where a corrected one is (the hit
-    /// arcs over the reticle) lands on it. A child of a full-screen
+    /// included). One the scripts never corrected is placed by its own
+    /// anchors and box, the left and top unless told otherwise: from the
+    /// 360 code, a widget corrects itself whenever its box is set
+    /// (0x8238F9F8, 0x8238F8C0, into 0x82390550), so the script's
+    /// `CorrectWidgetForResolution` is needed only as the screen changes.
+    /// With the correction turned off (`SetWidgetUseResolutionCorrection`)
+    /// it draws in the virtual screen centred on the screen (the 360
+    /// takes its box as screen pixels). A child of a full-screen
     /// container (the front end's, `SetFullscreen("pan and scan")`) is
     /// placed on the screen by its own anchors, as a top-level widget is:
     /// the container is the screen.
@@ -1022,6 +1050,9 @@ impl Screen {
                 .and_then(|p| self.widgets.get(&p))
                 .is_some_and(|p| p.fullscreen && p.kind == Kind::Widget)
             {
+                return Correction::new(self.rect(i), w.anchors, width, height);
+            }
+            if w.parent.is_none() && w.resolution_correction {
                 return Correction::new(self.rect(i), w.anchors, width, height);
             }
             at = w.parent;
@@ -2013,15 +2044,21 @@ pub fn fire(lua: &Lua, event: &str, args: impl IntoLuaMulti) -> mlua::Result<usi
     Ok(heard)
 }
 
+/// The screen's events the engine sends with their `EventType` alone, no
+/// player named (0x8239BBD8, the save manager's).
+const FOR_NO_PLAYER: [&str; 2] = ["ShowSaveIcon", "HideSaveIcon"];
+
 /// Sends the screen an event table of `EventType` `event` through the
 /// scripts' own `MrxGuiBase.ProcessEventImmediate`, which calls each
 /// widget filed under it in `WidgetManager.WidgetEventIndex` (by
 /// `Widget:SetEventHandler`, for a name `Event` has no kind of) with the
 /// widget and the table; `ControllerInput` goes to the widget that holds
 /// the controls alone. The player's guid goes with it (`uPlayerGuid`), as
-/// in the engine's own. Returns how many widgets are filed for it (0
-/// before the scripts are loaded).
+/// in the engine's own, but not with the save icon's ([`FOR_NO_PLAYER`]):
+/// a widget owned by no one is passed over when a player is named. Returns
+/// how many widgets are filed for it (0 before the scripts are loaded).
 fn send(lua: &Lua, event: &str, table: &Table) -> mlua::Result<usize> {
+    let names_player = !FOR_NO_PLAYER.contains(&event);
     let Some(base) = lua.globals().get::<Option<Table>>("MrxGuiBase")? else {
         return Ok(0);
     };
@@ -2029,7 +2066,7 @@ fn send(lua: &Lua, event: &str, table: &Table) -> mlua::Result<usize> {
         return Ok(0);
     };
     table.raw_set("EventType", event)?;
-    if !table.contains_key("uPlayerGuid")? {
+    if names_player && !table.contains_key("uPlayerGuid")? {
         table.raw_set("uPlayerGuid", crate::events::guid_value(PLAYER))?;
     }
     let filed = base
@@ -3874,6 +3911,39 @@ mod tests {
         assert_eq!(t, "[Tutorial.Boat]");
     }
 
+    /// A tip already on screen follows the hands: the pad taken up shows
+    /// the pad's text, the keys again theirs; a tip with one text keeps it.
+    #[test]
+    fn a_vehicle_tip_follows_a_change_to_the_pad_and_back() {
+        let mut s = Screen::default();
+        let mut strings = StringTable::default();
+        for (id, text) in [
+            ("Tutorial.Boat", "[jump] Accelerate"),
+            (
+                "SHELL.PCShell.Tutorial_Boat_PC",
+                "[left stick up] Accelerate",
+            ),
+            ("Tutorial.OpenPDA", "[pda] Open PDA"),
+        ] {
+            strings
+                .strings
+                .insert(m2_assets::name_hash(id), text.to_owned());
+        }
+        s.set_strings(strings);
+        let icons = |s: &Screen, t: &str| -> Vec<String> {
+            s.spans(t).iter().filter_map(|s| s.icon.clone()).collect()
+        };
+        let keys = "\u{e012} Accelerate";
+        for id in ["[Tutorial.Boat]", "[SHELL.PCShell.Tutorial_Boat_PC]"] {
+            s.set_pad(false);
+            assert_eq!(s.display_text(id), keys, "{id}");
+            s.set_pad(true);
+            assert_eq!(icons(&s, id), ["button_a"], "{id}");
+        }
+        s.set_pad(false);
+        assert!(s.display_text("[Tutorial.OpenPDA]").ends_with("Open PDA"));
+    }
+
     #[test]
     fn control_words_without_a_picture_name_their_keys() {
         let mut s = Screen::default();
@@ -4236,7 +4306,7 @@ mod tests {
     }
 
     #[test]
-    fn anchors_come_as_numbers_and_uncorrected_widgets_centre() {
+    fn anchors_come_as_numbers_and_uncorrected_widgets_keep_to_theirs() {
         let (host, screen) = host();
         run(
             &host,
@@ -4252,9 +4322,15 @@ mod tests {
             G.SetWidgetLocation(img, 460, 40, 600, 110)
             G.AddWidgetChild(right, img)
             G.CorrectWidgetForResolution(right)
-            -- Made later, never corrected, over the screen's middle.
+            -- Made later, never corrected, over the screen's middle (the
+            -- hit arcs).
             late = G.CreateImageWidget()
             G.SetWidgetLocation(late, 300, 220, 340, 260)
+            G.SetWidgetAnchoring(late, 0, 0)
+            -- Never corrected nor anchored: the left and top, as "Saving"
+            -- at 128, 68 beside the objective box (#1548).
+            plain = G.CreateImageWidget()
+            G.SetWidgetLocation(plain, 128, 68, 168, 88)
             "#,
         );
         added(&screen);
@@ -4269,5 +4345,6 @@ mod tests {
             .collect();
         assert_eq!(rects[0], [1200.0 - 210.0, 60.0, 1200.0, 165.0]);
         assert_eq!(rects[1], [640.0 - 30.0, 330.0, 640.0 + 30.0, 390.0]);
+        assert_eq!(rects[2], [256.0, 102.0, 316.0, 132.0]);
     }
 }
