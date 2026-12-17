@@ -197,6 +197,13 @@ impl Flow {
         }
     }
 
+    /// Leaves the front end for a save loaded in play (the caller starts
+    /// play from it).
+    pub fn leave_for_save(&mut self, mixer: &mut Mixer) {
+        self.enter_game(mixer);
+        eprintln!("flow: play goes on from the save loaded");
+    }
+
     /// How the scripts' movie that took the cover down went (once): its
     /// first frame presented, or skipped and why.
     pub fn take_intro_started(&mut self) -> Option<crate::cover::Intro> {
