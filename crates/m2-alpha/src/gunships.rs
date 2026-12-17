@@ -189,6 +189,24 @@ struct Gunship {
     watch: Watch,
     /// Where it last saw her: its idle goal once it has lost her.
     last_seen: Option<Vec3>,
+    /// One of the scripts' own, flown for an order ([`crate::orders`]):
+    /// by whom, and what they do.
+    ordered: Option<(u32, Duty)>,
+    /// It has taken off.
+    up: bool,
+}
+
+/// What an ordered pilot does.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Duty {
+    /// Goes at her, as a pursuit's does.
+    AtHer,
+    /// Goes up to take off.
+    Up,
+    /// Holds where it is.
+    Hold,
+    /// Holds this height, metres in the world.
+    At(f32),
 }
 
 /// How long a pilot has gone without sensing her: her record's +0x8C,
@@ -258,6 +276,8 @@ pub struct Gunships {
     /// Sent so far, for the log's tally.
     pub sent: usize,
     gone: HashSet<u32>,
+    /// Those [`leave`](Self::leave) let go, their AI flying still on.
+    left: Vec<u32>,
     rng: u32,
 }
 
@@ -298,9 +318,73 @@ impl Gunships {
             leaving: false,
             watch: Watch::default(),
             last_seen: None,
+            ordered: None,
+            up: true,
         });
         self.sent += 1;
         entity
+    }
+
+    /// The scripts' helicopter `guid` is flown by its `pilot` from now on:
+    /// `at_her`, or up off the ground to take off. Whether it has taken off.
+    pub fn order(&mut self, guid: u32, pilot: u32, label: &str, at_her: bool) -> bool {
+        let duty = if at_her { Duty::AtHer } else { Duty::Up };
+        if let Some(g) = self.out.iter_mut().find(|g| g.entity == guid) {
+            let set_out = matches!((at_her, g.ordered), (false, Some((_, Duty::At(_)))));
+            if g.ordered.is_some() && !set_out {
+                g.ordered = Some((pilot, duty));
+            }
+            return g.up;
+        }
+        eprintln!("gunships: {guid:#x} ({label}) is flown for its pilot's order");
+        self.gone.remove(&guid);
+        self.out.push(Gunship {
+            entity: guid,
+            faction: "",
+            template: label.to_owned(),
+            pilot: None,
+            at: Vec3::ZERO,
+            velocity: Vec3::ZERO,
+            leaving: false,
+            watch: Watch::default(),
+            last_seen: None,
+            ordered: Some((pilot, duty)),
+            up: false,
+        });
+        false
+    }
+
+    /// The order of `pilot` is over: their helicopter holds where it is.
+    pub fn hold(&mut self, pilot: u32) {
+        for g in &mut self.out {
+            if let Some((p, duty)) = &mut g.ordered
+                && *p == pilot
+                && *duty == Duty::AtHer
+            {
+                *duty = Duty::Hold;
+            }
+        }
+    }
+
+    /// `guid` is no longer flown for an order.
+    pub fn leave(&mut self, guid: u32) {
+        let its = |g: &Gunship| g.ordered.is_some() && g.entity == guid;
+        if self.out.iter().any(its) {
+            self.left.push(guid);
+            self.out.retain(|g| !its(g));
+        }
+    }
+
+    /// Those flown for an order whose pilot isn't at the controls any
+    /// more (`flies`: pilot, helicopter) fly no further.
+    pub fn check_pilots(&mut self, flies: impl Fn(u32, u32) -> bool) {
+        let out: Vec<u32> = (self.out.iter())
+            .filter(|g| g.ordered.is_some_and(|(p, _)| !flies(p, g.entity)))
+            .map(|g| g.entity)
+            .collect();
+        for g in out {
+            self.leave(g);
+        }
     }
 
     /// The pursuit of `faction` is over (or there is none): its gunships
@@ -333,11 +417,14 @@ impl Gunships {
     ) -> Vec<usize> {
         self.shots.clear();
         let mut drop = Vec::new();
+        for g in std::mem::take(&mut self.left) {
+            let v = crate::orders::vehicle_index(vehicles, g);
+            if let Some(id) = v.and_then(|i| vehicles[i].id) {
+                physics.set_ai_pilot(id, false);
+            }
+        }
         for g in &mut self.out {
-            let Some(i) = vehicles
-                .iter()
-                .position(|v| v.spot.is_some_and(|(e, _, _)| e == g.entity))
-            else {
+            let Some(i) = crate::orders::vehicle_index(vehicles, g.entity) else {
                 continue;
             };
             let v = &mut vehicles[i];
@@ -346,7 +433,15 @@ impl Gunships {
                 continue;
             }
             let id = match v.id {
-                Some(id) => id,
+                Some(id) => {
+                    if g.pilot.is_none() && g.ordered.is_some() {
+                        physics.set_ai_pilot(id, true);
+                        physics.start_rotor(id);
+                        g.pilot = Some(pilot_of(&v.spec));
+                    }
+                    id
+                }
+                None if g.ordered.is_some() => continue,
                 None => {
                     let toward = (her - g.at).with_y(0.0);
                     let yaw = toward.x.atan2(toward.z);
@@ -355,14 +450,7 @@ impl Gunships {
                     physics.start_rotor(id);
                     physics.set_vehicle_velocity(id, g.velocity);
                     v.id = Some(id);
-                    let flight = v
-                        .spec
-                        .tuning
-                        .flight_ai
-                        .or(v.spec.tuning.flight)
-                        .unwrap_or(FlightTuning::DEFAULT);
-                    let tuning = v.spec.tuning.pilot.unwrap_or(PilotTuning::DEFAULT);
-                    g.pilot = Some(HeliPilot::new(tuning, &flight));
+                    g.pilot = Some(pilot_of(&v.spec));
                     eprintln!(
                         "gunships: {}'s {} in at {:.0}, {:.0} m from her",
                         g.faction,
@@ -381,7 +469,9 @@ impl Gunships {
             };
             let (_, turn, at) = m.to_scale_rotation_translation();
             let d = at.distance(her);
-            if m2_engine::pursuit_units::off_leash(m2_engine::pursuit_units::Kind::Heli, d) {
+            if g.ordered.is_none()
+                && m2_engine::pursuit_units::off_leash(m2_engine::pursuit_units::Kind::Heli, d)
+            {
                 eprintln!(
                     "gunships: {} {d:.0} m from her, past the helicopter leash: removed",
                     g.template
@@ -393,6 +483,27 @@ impl Gunships {
             let ground = physics.ground_under(id, at);
             pilot.airborne = physics.helicopter_airborne(id).unwrap_or(true);
             pilot.sense(at, turn, velocity, ground, dt);
+            if let Some((_, duty)) = &mut g.ordered
+                && *duty != Duty::AtHer
+            {
+                let stick = match *duty {
+                    Duty::Up => {
+                        let (stick, up) = pilot.take_off();
+                        g.up = up;
+                        if up {
+                            *duty = Duty::At(at.y);
+                        }
+                        stick
+                    }
+                    Duty::At(height) => pilot.hover(height, false),
+                    _ => {
+                        *duty = Duty::At(at.y);
+                        pilot.hover(at.y, false)
+                    }
+                };
+                physics.pilot_helicopter(id, stick);
+                continue;
+            }
             let size = {
                 let (lo, hi) = v.spec.hull;
                 (hi.y - lo.y, (hi.x - lo.x).max(hi.z - lo.z))
@@ -470,6 +581,13 @@ impl Gunships {
     }
 }
 
+/// A pilot for `spec`, by its own tuning.
+fn pilot_of(spec: &m2_engine::VehicleSpec) -> HeliPilot {
+    let t = &spec.tuning;
+    let flight = t.flight_ai.or(t.flight).unwrap_or(FlightTuning::DEFAULT);
+    HeliPilot::new(t.pilot.unwrap_or(PilotTuning::DEFAULT), &flight)
+}
+
 /// Whether a pilot has lost her: her record, unrefreshed for its lifetime
 /// ([`m2_engine::ai_sense::RECORD_LIFETIME`], 30 s), is gone, so its mind
 /// has no target and `HeliAttack` (which needs one, condition 44) gives
@@ -482,6 +600,31 @@ pub fn lost_her(unseen: f32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// JetCon001's attack helicopter: the scripts' own, flown at her for
+    /// its pilot's order, holding once that is over, and nobody's once he
+    /// is out of it. It counts as none of a faction's gunships.
+    #[test]
+    fn the_scripts_helicopter_is_flown_for_its_pilots_order() {
+        let mut g = Gunships::default();
+        assert!(!g.order(9, 1, "Mi-35", true));
+        assert!(g.owns(9));
+        assert_eq!(g.out[0].ordered, Some((1, Duty::AtHer)));
+        assert_eq!((g.out.len(), g.sent), (1, 0));
+        g.hold(1);
+        assert_eq!(g.out[0].ordered, Some((1, Duty::Hold)));
+        g.check_pilots(|pilot, copter| (pilot, copter) == (1, 9));
+        assert!(g.owns(9));
+        g.check_pilots(|_, _| false);
+        assert!(!g.owns(9));
+        assert_eq!(g.left, [9]);
+        // Up once for a take-off, then held: told again, it stays up.
+        g.order(9, 1, "Mi-35", false);
+        assert_eq!(g.out[0].ordered, Some((1, Duty::Up)));
+        g.out[0].ordered = Some((1, Duty::At(30.0)));
+        g.order(9, 1, "Mi-35", false);
+        assert_eq!(g.out[0].ordered, Some((1, Duty::At(30.0))));
+    }
 
     #[test]
     fn a_pilot_that_has_not_seen_her_for_30_s_idles() {

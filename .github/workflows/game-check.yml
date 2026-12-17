@@ -3,13 +3,22 @@ name: Game check
 # Runs a pull request's in-game checks on the dev VM (the self-hosted
 # runner labelled mercs2-dev), unattended: each fenced `game-check` block
 # in the PR body names an m2-alpha run and the log lines that pass or fail
-# it (docs/game-check.md). The run waits for a free GPU slot (one per GPU:
-# C:\Claude\scratch\gpu.lock and gpu<n>.lock, see docs/game-check.md) and
-# runs the game pinned to that GPU (--gpu), keeps off the nightly
-# autoplay's GPU in its window (01:00-07:00 VM time), and posts one PR
-# comment, updated in place, with PASS/FAIL and the matched lines only.
-# Logs and pictures stay on the VM. Two runner instances (mercs2-dev and
-# mercs2-dev-2) take two PRs' checks at once, each with its own build.
+# it (docs/game-check.md). A check that draws waits for a free GPU slot
+# (one per GPU: C:\Claude\scratch\gpu.lock and gpu<n>.lock, see
+# docs/game-check.md) and runs pinned to that GPU (--gpu), off the nightly
+# autoplay's GPU in its window (01:00-07:00 VM time). A check marked
+# `gpu: none` runs on wgpu's no-GPU backend with no GPU lock, several at
+# once. Every run is stopped as soon as its pass or fail line shows.
+# Spawned scenes that draw share one launch of the game and its loaded
+# world (m2-alpha --scenes).
+#
+# One job checks several PRs: it merges the heads of the other PRs waiting
+# for a check into its own (those that merge cleanly), builds once, and
+# runs all their checks; a PR that passed that way ends its own job at
+# once, with no build (`m2-nightly pr-batch`). Each PR gets one comment,
+# updated in place, with PASS/FAIL and the matched lines only. Logs and
+# pictures stay on the VM. Two runner instances (mercs2-dev and
+# mercs2-dev-2) take two jobs at once, each with its own build.
 #
 # Starts when the `game-check` label is put on a PR, again on each push
 # while the label is on, or by hand (Actions tab, PR number). Only
@@ -79,29 +88,43 @@ jobs:
           if /i not "%FROM%"=="%REPO%" (echo PR %PR% is from %FROM%: only this repository's branches run here & exit /b 1)
           echo PR %PR% at %HEAD_SHA%
           >> %GITHUB_ENV% echo HEAD_SHA=%HEAD_SHA%
-      - uses: actions/checkout@v4
+      # The runner tool (m2-nightly) is built from the commit this workflow
+      # file is from, not from the PR's head: the two always match, whatever
+      # the PR's branch was cut from.
+      - uses: actions/checkout@v5
+        with:
+          path: tool
+      # The PR's head, with history: the other waiting PRs' heads are merged
+      # into it for the shared build.
+      - uses: actions/checkout@v5
         with:
           ref: ${{ env.HEAD_SHA }}
+          path: src
+          fetch-depth: 0
       - run: rustup show
         shell: cmd
-      - name: Build
+        working-directory: src
+      - name: Build the runner tool
         shell: cmd
-        run: cargo build --release -p m2-alpha -p m2-nightly || exit /b 1
-      # Exit 0: every check passed. 1: one failed, or the block is missing
-      # or wrong. 3: not run (the GPU stayed busy, or the night window).
-      - name: Run the checks
+        working-directory: tool
+        run: cargo build --release -p m2-nightly --target-dir "%CARGO_TARGET_DIR%-tool" || exit /b 1
+      # Gathers the waiting PRs, builds m2-alpha once (cargo's output is in
+      # this step's log) and runs the checks. Exit 0: every check of this PR
+      # passed. 1: one failed, the build failed, or the block is missing or
+      # wrong. 3: not run (the GPU stayed busy, or the night window).
+      - name: Build and run the checks
         shell: cmd
         run: |
-          set OUT=%CHK%\gc-%PR%-%HEAD_SHA:~0,8%
-          "%CARGO_TARGET_DIR%\release\m2-nightly.exe" pr-check --body "%RUNNER_TEMP%\pr-body.md" --exe "%CARGO_TARGET_DIR%\release\m2-alpha.exe" --out "%OUT%" --head %HEAD_SHA% --hide "%GITHUB_WORKSPACE%" --hide "%CARGO_TARGET_DIR%" --post %REPO%#%PR%
+          "%CARGO_TARGET_DIR%-tool\release\m2-nightly.exe" pr-batch --repo %REPO% --pr %PR% --head %HEAD_SHA% --body "%RUNNER_TEMP%\pr-body.md" --src "%GITHUB_WORKSPACE%\src" --target-dir "%CARGO_TARGET_DIR%" --out-root "%CHK%" --hide "%GITHUB_WORKSPACE%" --hide "%CARGO_TARGET_DIR%"
           set CODE=%ERRORLEVEL%
           if "%CODE%"=="3" echo ::warning::Not run: the GPU stayed busy. Re-run this job later.
           exit /b %CODE%
       # A cancelled or timed-out run can leave its game running: stop
-      # m2-alpha processes started from this workflow's build only (never
-      # the nightly's, Xenia's or a hand-run one). Finding none is not an
-      # error (Get-Process would leave the exit code at 1).
+      # games started from this workflow's build only (m2-alpha, and its
+      # no-GPU copy m2-headless; never the nightly's, Xenia's or a hand-run
+      # one). Finding none is not an error (Get-Process would leave the
+      # exit code at 1).
       - name: Stop a leftover game
         if: always()
         shell: cmd
-        run: powershell -NoProfile -Command "Get-Process m2-alpha -ErrorAction SilentlyContinue | Where-Object { $_.Path -like ($env:CARGO_TARGET_DIR + '\*') } | ForEach-Object { 'stopping m2-alpha ' + $_.Id; Stop-Process -Id $_.Id -Force }; exit 0"
+        run: powershell -NoProfile -Command "Get-Process m2-alpha, m2-headless -ErrorAction SilentlyContinue | Where-Object { $_.Path -like ($env:CARGO_TARGET_DIR + '\*') } | ForEach-Object { 'stopping ' + $_.Name + ' ' + $_.Id; Stop-Process -Id $_.Id -Force }; exit 0"

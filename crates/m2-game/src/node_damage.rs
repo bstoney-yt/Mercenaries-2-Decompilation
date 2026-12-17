@@ -136,7 +136,11 @@ impl ScriptWorld {
         };
         match h.take(damage) {
             ObjectHit::Left(left) => {
+                let hurt = left < o.health;
                 o.health = left;
+                if hurt {
+                    self.queues.post(crate::events::Message::Hurt(guid));
+                }
                 left
             }
             ObjectHit::Untouched => o.health,
@@ -151,15 +155,9 @@ impl ScriptWorld {
     /// 0, every node with health left takes `DestroyMsg` and goes to none,
     /// and it is killed as `Object.Kill` kills.
     fn die(&mut self, guid: u32) {
-        let Some(o) = self.objects.get_mut(&guid) else {
-            return;
-        };
-        if !o.alive {
+        if !self.dies(guid, None) {
             return;
         }
-        o.alive = false;
-        o.health = 0.0;
-        self.life_changed();
         let gone = self
             .node_tables
             .get_mut(&guid)

@@ -222,6 +222,8 @@ pub struct Shape {
 /// placed models with `PHY2`, 31 have it (record word 4 `0x28`), 19 of
 /// them on models named as plants or bushes and none on a tree, rock,
 /// wall or sign; 16,253 have class 7 (`0x27`), the rest 0, 3 or 5.
+/// On a vehicle's body the same flag is its bumper's, which is solid
+/// (layer 11, 0x8216C308).
 pub const FOLIAGE: u32 = 8;
 
 impl Shape {
@@ -310,6 +312,11 @@ pub struct Constraint {
     pub axis: [f32; 3],
     /// A slide's shut and open places (+0x98, minus +0x9C).
     pub slide: (f32, f32),
+    /// A slide's axis, model space (+0xA0). From samples: its leaf goes
+    /// along it as its place goes down (the places are the owner's seen
+    /// from the leaf): the double doors `_mountain_bld_bunkerdestroyed`
+    /// and 78C1A4E0 have each leaf's axis pointing away from the middle.
+    pub slide_axis: [f32; 3],
     /// A hinge is limited (+0x5C non-zero): it turns from `open - limit`
     /// to `open` degrees (the 360's hinge builder 0x8216A5D8, which makes
     /// a plain hinge when the word is 0).
@@ -451,6 +458,7 @@ fn constraints(
             open: float(o + 0x64)?,
             axis: v3(o + 0x68)?,
             slide: (float(o + 0x98)?, -float(o + 0x9C)?),
+            slide_axis: v3(o + 0xA0)?,
             limited: word(o + 0x5C)? != 0,
             friction: float(o + 0x58)?,
             ragdoll_axes: [v3(o + 0x40)?, v3(o + 0x4C)?],
@@ -1056,6 +1064,9 @@ mod tests {
         put(&mut b, at + 0x60, 180f32.to_bits());
         put(&mut b, at + 0x64, 90f32.to_bits());
         put(&mut b, at + 0x6C, (-1f32).to_bits());
+        // A slide's, as `_vzoutpost_wallgate` has them.
+        put(&mut b, at + 0x9C, 7f32.to_bits());
+        put(&mut b, at + 0xA4, 1f32.to_bits());
         put(&mut b, at + 0x10C, NONE);
         put(&mut b, at + CONSTRAINT_LEN - 4, CONSTRAINT_END);
         let parts = [part(at as u32), part(NONE), part(NONE)];
@@ -1070,7 +1081,8 @@ mod tests {
                 open: 90.0,
                 limit: 180.0,
                 axis: [0.0, -1.0, 0.0],
-                slide: (0.0, -0.0),
+                slide: (0.0, -7.0),
+                slide_axis: [0.0, 1.0, 0.0],
                 limited: false,
                 friction: 0.0,
                 ragdoll_axes: [[0.0; 3]; 2],
