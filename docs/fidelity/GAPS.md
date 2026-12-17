@@ -1603,6 +1603,15 @@ and gives the aim assist its flagged stick strength (0.8)
 once taken for a target, is the left stick's across and goes unused
 (0x824C50BC overwrites it).
 
+**Replaced on 2026-12-17 (loose pieces, #1544)**: a loose prop or a
+piece broken off collided as the box round each of its `PHY2` shapes,
+balanced about the middle of them, so a curved leaf came to rest standing
+in the air. It now has the shapes themselves (hull, box, ball, capsule)
+and its bodies' own centre of mass (record +0x28, 0x8216A290). Still a
+stand-in: a box for a mesh on a moving body and for a hull under 4 cm
+thick, and the inertia, which is worked out from the shapes and not read
+from the record.
+
 **Replaced on 2026-12-14**: the run-over test's invented person padding
 (0.35 m by 0.9 m); a person is now in a vehicle's way when the box of
 their own proxy capsule (their template's `_HumanPhysics` radius and
