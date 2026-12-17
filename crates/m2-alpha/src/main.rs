@@ -95,6 +95,7 @@ mod input;
 mod jobs;
 mod jump_check;
 mod keytable;
+mod knockdown_check;
 mod ladders;
 mod loading;
 mod low_roof_check;
@@ -314,6 +315,9 @@ struct Options {
     /// `--sea-check`: the sea's foam over a flat bed, offscreen
     /// ([`sea_check`]).
     sea_check: bool,
+    /// `--knockdown-check`: people knocked down out of the game's clips,
+    /// offscreen, against their ragdoll's limits ([`knockdown_check`]).
+    knockdown_check: bool,
     /// `--binocular-check`: the binoculars driven by a scripted look and
     /// zoom, offscreen, PASS/FAIL against the 360 ([`binoculars::check`]).
     binocular_check: bool,
@@ -1092,6 +1096,7 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
             "--fuel-check" => o.fuel_check = true,
             "--ragdoll-check" => o.ragdoll_check = true,
             "--sea-check" => o.sea_check = true,
+            "--knockdown-check" => o.knockdown_check = true,
             "--binocular-check" => o.binocular_check = true,
             "--back-blast-check" => o.back_blast_check = true,
             "--wreck-blast-check" => {
@@ -2282,6 +2287,13 @@ fn run(
             anyhow::bail!("--sea-check needs the game (--install)");
         };
         let pass = sea_check::run(install)?;
+        errlog::exit(if pass { 0 } else { 1 });
+    }
+    if options.knockdown_check {
+        let Some(install) = &install else {
+            anyhow::bail!("--knockdown-check needs the game (--install)");
+        };
+        let pass = knockdown_check::run(install)?;
         errlog::exit(if pass { 0 } else { 1 });
     }
     if options.back_blast_check {

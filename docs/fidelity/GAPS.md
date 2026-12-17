@@ -572,6 +572,14 @@ as hers did: 0.3 s into lying (the stand-in clip, was 1.0 s), up as the
 knockdown names no time (`TossGetupSeconds`, was 10 s). The A6 row is
 closed; what stays open is listed in the coverage row.
 
+**Update 2026-12-16.** Bodies no longer fold up (#1516). Two causes. The
+joints' cone and plane limits were on each other's axes, so a thigh went
+60 degrees sideways. And the builder's last pass was missing: 0x8268B068
+raises each body's inertia to what hangs from it (factor 1.5,
+0x820BB6AC), without which the 2 cm spine link held neither the hips nor
+the chest (`m2_engine::ragdoll_inertia`). `--knockdown-check` measures it.
+Inferred: Havok's cone and plane as angles about the joint's axes.
+
 ### A7
 
 **Root motion vs. code-driven movement** · Unknown pending investigation ·

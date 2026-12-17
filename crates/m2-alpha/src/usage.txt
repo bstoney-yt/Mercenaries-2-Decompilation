@@ -265,6 +265,10 @@ m2-alpha [options]
                          along the water; what lies under it is not white
                          with foam and a shelf draws no line across it
                          (sea-check: PASS/FAIL lines and a RESULT line)
+  --knockdown-check      offscreen, no world: people knocked down out of 60 of
+                         the game's clips; 5 s on, every joint within its
+                         ragdoll's limits and nobody folded at the waist;
+                         knockdown-check: PASS or FAIL and a RESULT line
   --binocular-check      offscreen, no world: the binoculars' camera driven by
                          a scripted look and zoom; binocular-check: PASS or
                          FAIL lines and a RESULT line (exit 1 on a failure)
