@@ -2117,6 +2117,8 @@ pub struct ParkedVehicle {
     /// Whether its wreck has thrown its chunks ([`Chunk`]); a vehicle
     /// loaded wrecked never does.
     pub debris_thrown: bool,
+    /// Taken away with its layer: an empty slot, never put up again.
+    pub gone: bool,
 }
 
 impl ParkedVehicle {
@@ -4048,6 +4050,7 @@ impl Scene {
                 parts: None,
                 loose: Vec::new(),
                 debris_thrown: false,
+                gone: false,
             }),
             Loaded::MissionVehicle(guid, spec, _) => {
                 eprintln!("mission vehicle {guid:#x}: {}", spec.label);
@@ -4084,6 +4087,7 @@ impl Scene {
                     parts: None,
                     loose: Vec::new(),
                     debris_thrown: self.ruins.contains(&guid),
+                    gone: false,
                 });
             }
             Loaded::WorldVehicle(entity, at, yaw, crew, spec, _) => {
@@ -4115,6 +4119,7 @@ impl Scene {
                     parts: None,
                     loose: Vec::new(),
                     debris_thrown: self.ruins.contains(&entity),
+                    gone: false,
                 };
                 let mut vehicle = vehicle;
                 // The scripts asked for it while it loaded: theirs now, not
@@ -5438,6 +5443,7 @@ pub(crate) mod tests {
             parts: None,
             loose: Vec::new(),
             debris_thrown: false,
+            gone: false,
         }
     }
 

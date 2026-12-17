@@ -10097,8 +10097,9 @@ struct LayerVehiclesGone {
 
 /// Detaches the vehicles of the layer whose guids are `entities`: the
 /// scripts' (by guid) and the layers' own (by spot). Each keeps its slot
-/// (the scene's vehicles are kept by index) but loses its body, guid and
-/// spot, so nothing finds, places or reports it again.
+/// (the scene's vehicles are kept by index) but loses its body, guid,
+/// spot and crew and is marked [`gone`](crate::scene::ParkedVehicle::gone),
+/// so nothing finds, places or reports it again.
 fn layer_vehicles_gone(
     vehicles: &mut [crate::scene::ParkedVehicle],
     driving: Option<usize>,
@@ -10116,6 +10117,9 @@ fn layer_vehicles_gone(
         gone.hers |= driving == Some(i);
         gone.guids.extend(v.guid.take());
         gone.guids.extend(v.spot.take().map(|s| s.0));
+        v.gone = true;
+        v.crew.clear();
+        v.loose.clear();
         gone.count += 1;
     }
     gone
@@ -12265,6 +12269,9 @@ mod tests {
         assert_eq!(vehicles[0].guid, Some(0x1234));
         assert_eq!(vehicles[3].guid, Some(0x40000100));
         assert!(vehicles[3].spot.is_some());
+        // Nor are they parked ahead of her as a vehicle of ours would be.
+        assert!(!vehicles.iter().any(crate::game::parkable));
+        assert!(crate::game::parkable(&parked(None, None)));
         // Nothing of the layer's left to take a second time.
         let again = super::layer_vehicles_gone(&mut vehicles, None, &[0xfa056, 0xfa47a]);
         assert_eq!(again, super::LayerVehiclesGone::default());
@@ -12394,6 +12401,7 @@ mod tests {
             parts: None,
             loose: Vec::new(),
             debris_thrown: false,
+            gone: false,
         };
         let main = m2_assets::name_hash("main_turret");
         set_turret(&mut v, Some(&mut physics), main, 1.2, true);

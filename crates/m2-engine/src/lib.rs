@@ -108,6 +108,7 @@ pub mod population;
 pub mod projection;
 pub mod pursuit_units;
 pub mod ragdoll_camera;
+pub mod ragdoll_inertia;
 pub mod ragdoll_launch;
 pub mod read_order;
 pub mod reporters;

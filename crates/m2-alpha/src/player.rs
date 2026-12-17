@@ -507,6 +507,8 @@ pub struct Player {
     /// the point its clearance sweeps from, metres
     /// ([`m2_engine::camera_clear`]; the 360's +0x4CC).
     camera_pull: f32,
+    /// Her camera's near plane, metres ([`m2_engine::camera_clear::near`]).
+    camera_near: f32,
     /// A vehicle camera's clearance: its pull and the point it pulls
     /// toward ([`Player::keep_chase_clear`]).
     chase_pull: f32,
@@ -983,6 +985,7 @@ impl Player {
             yaw,
             pitch: -0.2,
             camera_pull: 0.0,
+            camera_near: m2_engine::projection::NEAR,
             chase_pull: 0.0,
             chase_point: Vec3::ZERO,
             frustum: (0.0, 0.0),
@@ -3259,27 +3262,44 @@ impl Player {
         self.character.position + Vec3::Y * m2_engine::camera_clear::POINT_STANDING
     }
 
+    /// How near `point` over her the camera may come
+    /// ([`m2_engine::camera_clear::body_distance`]): off her capsule.
+    fn body_distance(&self, point: Vec3, eye: Vec3, axes: m2_engine::camera_clear::Axes) -> f32 {
+        let c = &self.character;
+        let reach = c.height.max(2.0 * c.radius);
+        m2_engine::camera_clear::body_distance(
+            point,
+            eye,
+            axes,
+            self.frustum,
+            reach,
+            true,
+            |from, to| c.struck_by(from, to),
+        )
+    }
+
     /// Pulls the camera in toward her in front of anything between it and
     /// her, as the 360's camera clearance does
     /// ([`m2_engine::camera_clear`], 0x824BDE40): nine rays from 1.5 m over
     /// her feet to the eye and to the frustum's corners a metre in front
-    /// of it, leaves included, eased by sixtieths.
+    /// of it, leaves included, eased by sixtieths. Never into her: it
+    /// keeps off her capsule
+    /// ([`m2_engine::camera_clear::body_distance`]).
     fn camera(&mut self, physics: &Physics, dt: f32) {
-        use m2_engine::camera_clear::{Axes, ease, sweep};
+        use m2_engine::camera_clear::{Axes, ease, near, sweep};
         if self.frustum == (0.0, 0.0) {
             self.keep_lens(m2_engine::projection::FOV.to_degrees(), 16.0 / 9.0);
         }
         let point = self.clearance_point();
         let eye = self.rig_eye();
-        let s = sweep(
-            point,
-            eye,
-            Axes::looking(self.camera_forward()),
-            self.frustum,
-            |from, to| physics.strike_camera(from, to),
-        );
+        let axes = Axes::looking(self.camera_forward());
+        let body = self.body_distance(point, eye, axes);
+        let s = sweep(point, eye, axes, self.frustum, body, |from, to| {
+            physics.strike_camera(from, to)
+        });
         let was = self.camera_pull;
         self.camera_pull = ease(self.camera_pull, s.blocked(), s.pressed, dt);
+        self.camera_near = near(&s, self.camera_pull);
         // Each time it first pulls in half a metre, for the logs (at most
         // twenty times a run).
         static TOLD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -3502,7 +3522,9 @@ impl Player {
         follow_her: bool,
         dt: f32,
     ) {
-        use m2_engine::camera_clear::{Axes, body_point, ease, enters_box, sweep};
+        use m2_engine::camera_clear::{
+            Axes, body_distance, body_point, ease, enters_box, near, sweep,
+        };
         let Some((at, distance)) = self.chase_target else {
             return;
         };
@@ -3511,8 +3533,17 @@ impl Player {
         }
         let forward = self.camera_forward();
         let eye = at - forward * distance;
-        let point = if follow_her && self.seated {
-            self.clearance_point()
+        // The in-car view is inside the car: no clearance (inferred: the
+        // 360 skips it where the camera's byte +0x4E9 is set, 0x824BDE40).
+        if self.car_first_person {
+            self.chase_pull = 0.0;
+            self.camera_near = m2_engine::projection::NEAR;
+            return;
+        }
+        let axes = Axes::looking(forward);
+        let (point, body) = if follow_her && self.seated {
+            let point = self.clearance_point();
+            (point, self.body_distance(point, eye, axes))
         } else {
             let Some(m) = physics.vehicle_transform(vehicle) else {
                 return;
@@ -3521,14 +3552,20 @@ impl Player {
             let middle = m.transform_point3((lo + hi) * 0.5);
             let centre = physics.vehicle_centre(vehicle).unwrap_or(middle);
             let into = m.inverse();
-            body_point(eye, forward, centre, middle, |a, b| {
+            let point = body_point(eye, forward, centre, middle, |a, b| {
                 enters_box(a, b, into, lo, hi)
-            })
+            });
+            let reach = (hi - lo).max_element();
+            let body = body_distance(point, eye, axes, self.frustum, reach, false, |a, b| {
+                physics.strike_vehicle(a, b, vehicle)
+            });
+            (point, body)
         };
-        let s = sweep(point, eye, Axes::looking(forward), self.frustum, |a, b| {
+        let s = sweep(point, eye, axes, self.frustum, body, |a, b| {
             physics.strike_camera_past(a, b, vehicle)
         });
         self.chase_pull = ease(self.chase_pull, s.blocked(), s.pressed, dt);
+        self.camera_near = near(&s, self.chase_pull);
         self.chase_point = point;
     }
 
@@ -3596,7 +3633,7 @@ impl Player {
                 aspect,
             ),
             aspect,
-            NEAR,
+            self.camera_near,
             FAR,
         );
         // A helicopter's lean ([`m2_engine::pad_camera::HeliFollow`]).
