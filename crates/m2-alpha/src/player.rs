@@ -43,6 +43,37 @@ pub const JENNIFER: HumanMotion = HumanMotion {
     mass: 100.0,
     strength: m2_engine::physics::CHARACTER_STRENGTH,
 };
+/// How far the body's heading `body` is from the feet's `feet`, the
+/// short way round (radians, -pi..pi).
+fn feet_off(feet: f32, body: f32) -> f32 {
+    let d = (body - feet).rem_euclid(std::f32::consts::TAU);
+    if d > std::f32::consts::PI {
+        d - std::f32::consts::TAU
+    } else {
+        d
+    }
+}
+
+/// A player's feet standing unaimed: from `feet` toward the body's
+/// heading `body` by at most `rate` × `dt` (radians), the short way round,
+/// landing on it.
+///
+/// From the 360 code: the standing locomotion (`LocoNode_StepStanding`
+/// 0x82809D60, state 0, aim flag +0x15EC clear) for a player (+0x15F1,
+/// set at init 0x82804AE8 from the players' table 0x83657FA8) moves the
+/// feet's heading (+0x1584) toward the body's at +0x15A4, the template's
+/// `_HumanPhysics` +0x54 (`MaxRotationSpeed`) in radians (init), with no
+/// turn clip; other people turn round on their feet
+/// ([`on_foot::Shuffle::begin_unaimed`]).
+fn feet_follow(feet: f32, body: f32, rate: f32, dt: f32) -> f32 {
+    let d = feet_off(feet, body);
+    let step = rate * dt;
+    if d.abs() <= step {
+        body
+    } else {
+        feet + step.copysign(d)
+    }
+}
 /// An action clip that doesn't loop hands back to her gait when it ends,
 /// as a landing does: from the 360 code, the human animation driver posts
 /// `Complete` (0xB6741F78) when the graph reports a non-looping action
@@ -80,6 +111,23 @@ pub const SWIM_START: f32 = 0.9;
 /// `SwimSprintSpeed` (0x823EAE98: 1, 2, 3 and 5; Jennifer's own are the
 /// same, and every soldier template read gives 2 to jog).
 pub const SWIM_SPEEDS: [f32; 4] = [1.0, 2.0, 3.0, 5.0];
+
+/// How far over the ground the alpha's character controller holds a
+/// person, m (`physics.rs`'s controller offset).
+pub const CONTROLLER_GAP: f32 = 0.02;
+
+/// How far a person's model is lowered in stance `stance`, m: the 360's
+/// drop ([`m2_engine::blend::stance_drop`]) less what its proxy holds them
+/// up by over the alpha's controller ([`m2_engine::blend::PROXY_KEEP`],
+/// [`CONTROLLER_GAP`]), so their feet sit as deep as on the 360.
+pub fn model_drop(stance: &str) -> f32 {
+    let drop = m2_engine::blend::stance_drop(stance);
+    if drop > 0.0 {
+        (drop - (m2_engine::blend::PROXY_KEEP - CONTROLLER_GAP)).max(0.0)
+    } else {
+        0.0
+    }
+}
 
 /// Her `CarryWalkSpeed` and `CarryJogSpeed` when her template gives
 /// none: `_HumanPhysics`'s registered defaults (0x823EAE98: 1.5 and 2.9).
@@ -279,7 +327,8 @@ pub struct Intent {
     pub reload_held: bool,
     /// Get in or out of a vehicle.
     pub use_pressed: bool,
-    /// Turn an overturned vehicle back up.
+    /// Turn an overturned vehicle back up: the autoplay's only, for no
+    /// button of the 360's does it.
     pub right_vehicle: bool,
     /// The horn held, driving: the melee's key, which the game's texts
     /// name `[honk]` as they name it `[bash]` (both the B button,
@@ -330,7 +379,7 @@ impl Intent {
             lower: input.held(Action::MoveDown),
             reload_held: input.held(Action::Reload),
             use_pressed: input.take_pressed(Action::Use),
-            right_vehicle: input.take_pressed(Action::Reset),
+            right_vehicle: false,
             honk: input.held(Action::Melee),
             look,
             // Invented: the mouse has no stick; moving, it counts as the
@@ -600,7 +649,14 @@ pub struct Player {
     /// Standing aimed: a shuffle round under way, and the camera's yaw
     /// last step (how fast the aim turns).
     shuffle: Option<on_foot::Shuffle>,
+    /// Her lean into a turn on the run, and her facing last step
+    /// ([`m2_engine::blend::RunLean`]).
+    lean: m2_engine::blend::RunLean,
+    lean_facing: f32,
     last_yaw: f32,
+    /// Her body's heading left where her aim was when she stopped aiming
+    /// standing, which her feet come round to ([`feet_follow`]).
+    body: Option<f32>,
     /// Playing the slide to a stop's clip ([`crate::held::Moves::run_stop`]).
     stopping: Option<usize>,
     /// In a jump, until she has landed.
@@ -616,13 +672,17 @@ pub struct Player {
     /// quarters, [`m2_engine::human_state::jump_message`]): her take-off
     /// is the moving one.
     jump_moving: bool,
-    /// Off the ground since the jump's launch: only then does touching
-    /// down land her.
+    /// In the 360's in-air state since the jump's launch
+    /// ([`in_the_air`]): only then does touching down land her.
     left_ground: bool,
     /// Seconds she has touched the ground while in the air's `Leap`: the
     /// landing starts once she has for one 360 step
     /// ([`m2_engine::physics::HOLD_STEP`]).
     touchdown: f32,
+    /// The rise's clip and action, waiting for her body's first 360 step
+    /// off the ground to be over, and the seconds since the launch
+    /// ([`Self::rise_due`]).
+    rise: Option<(f32, usize, u32)>,
     /// A stagger picked for her, to start on her rig this step (its clip
     /// and action), and the seconds since her last began
     /// ([`m2_engine::stagger`]).
@@ -734,6 +794,16 @@ pub struct Swim {
     pub stand: f32,
 }
 
+/// Whether a jump `t` seconds after its launch has reached the 360's
+/// in-air state, the one touching down ends. From the 360 code: the
+/// jumping state (its step 0x82691CA8) sets the jump's velocity on its
+/// first step and goes to the in-air state on its second, whether or not
+/// the ground still holds her; the in-air state hands back to the ground as
+/// soon as it does (0x8268DAE0). Off the ground sooner, she is in it.
+fn in_the_air(grounded: bool, t: f32) -> bool {
+    !grounded || t >= m2_engine::physics::HOLD_STEP - 1e-4
+}
+
 impl Player {
     /// Whether she swims.
     pub fn swimming(&self) -> bool {
@@ -797,14 +867,16 @@ impl Player {
                 self.leap = Leap::No;
             }
             // Out when the ground holds the swim shape more than its
-            // radius above the water (0x821715F8).
+            // radius above the water (0x821715F8), and only where her
+            // standing capsule fits: 0x82178110 tries it first (0x8217C870)
+            // and leaves her swimming when it doesn't.
             Some(s)
                 if on_foot::swim::leaves_water(
                     self.character.grounded,
                     at.y,
                     self.character.radius,
                     water,
-                ) =>
+                ) && physics.room_to_stand(&self.character, s.stand) =>
             {
                 eprintln!("player: in her depth ({depth:.1} m) at {at:.1}: she stands");
                 self.character.height = s.stand;
@@ -943,11 +1015,15 @@ impl Player {
             was_aiming: false,
             aim_legs: AimLegs::Still,
             shuffle: None,
+            lean: Default::default(),
+            lean_facing: yaw,
             last_yaw: yaw,
+            body: None,
             leap: Leap::No,
             jump_queued: false,
             human: m2_engine::human_state::HumanState::default(),
             air_looped: false,
+            rise: None,
             jump_moving: false,
             left_ground: false,
             touchdown: 0.0,
@@ -1465,6 +1541,22 @@ impl Player {
         )
     }
 
+    /// In a jump or a fall, its landing included.
+    pub fn leaping(&self) -> bool {
+        self.leap != Leap::No
+    }
+
+    /// Put in the water at `at`, swimming: where a check starts her
+    /// ([`crate::low_roof_check`]).
+    pub fn swim_at(&mut self, at: Vec3) {
+        self.character.position = at;
+        self.character.velocity = Vec3::ZERO;
+        let stand = self.swim.map_or(self.character.height, |s| s.stand);
+        self.character.height = 2.0 * self.character.radius + 0.1;
+        self.swim = Some(Swim { since: 0.0, stand });
+        self.leap = Leap::No;
+    }
+
     pub fn drop_at(&mut self, at: Vec3) {
         self.character.position = at;
         self.character.velocity = Vec3::ZERO;
@@ -1488,6 +1580,32 @@ impl Player {
         self.ground_known = true;
     }
 
+    /// Out of a vehicle she rode: whatever she was doing on foot before
+    /// she got in is over. A swim she climbed in from (a boat boarded out
+    /// of the water, GurCon003's Piranha) ends, her standing capsule back:
+    /// on foot again she swims only if the water where she is now is out
+    /// of her depth ([`update_swim`](Self::update_swim)). Inferred: the
+    /// 360's seated rider has no on-foot state to carry (its swim lives in
+    /// the on-foot controller, 0x82171330), not traced through the exit.
+    pub fn out_of_the_vehicle(&mut self) {
+        if let Some(s) = self.swim.take() {
+            self.character.height = s.stand;
+        }
+    }
+
+    /// Stood up out of a boarding seat onto the deck at `at` (world
+    /// space), facing `facing`, as the 360 does once a boarding entrance
+    /// has seated her (0x822A0C30 -> 0x822A1280 with its second argument
+    /// 0: not put at the seat's exit entrance, 0x823F8370 -> 0x823F8178).
+    pub fn stand_up_aboard(&mut self, at: Vec3, facing: f32) {
+        self.out_of_the_vehicle();
+        self.step_out_at(at);
+        self.facing = facing;
+        self.tossed = false;
+        self.driving = None;
+        self.chase_target = None;
+    }
+
     /// Out of a vehicle into the air (a ditch or toss, 0x822A1B70): at
     /// `at` (0.5 m over her exit's place, [`m2_engine::seats::DITCH_RISE`])
     /// going at `velocity` ([`m2_engine::seats::ditch_velocity`]), off the
@@ -1504,6 +1622,7 @@ impl Player {
         self.ground = Vec2::ZERO;
         self.run_stop = RunStop::default();
         self.leap = Leap::Air(0.0);
+        self.rise = None;
         self.air_looped = true;
         self.left_ground = true;
         if let (Some((_, rig)), Some(air)) = (&mut self.model, self.clips.jump) {
@@ -1628,8 +1747,10 @@ impl Player {
     ///   the orientation's X) under 0.5 m/s (squared under 0.25,
     ///   0x820DABDC); else 0. A target without a body gets 0, so do the
     ///   frames she stays aimed in. The camera's one-frame flag +0x98C
-    ///   (message 0x7DC67A95 from the on-foot input 0x824333E0 on an
-    ///   input bit not identified) also sets it to 0: not ported.
+    ///   (message 0x7DC67A95, sent by the on-foot input 0x824333E0 every
+    ///   frame the right trigger, fire, is held past half its travel: pad
+    ///   action 20, 0x8285A0E8) also sets it to 0, for the rest of the
+    ///   lock (`fire`).
     ///
     /// Inferred: the side axis as the yaw's own (the camera's roll is
     /// none on foot); any stick on an axis lets that axis go
@@ -1637,7 +1758,7 @@ impl Player {
     /// the view's middle by its angle off the view (not by its place on
     /// screen); the pitch set through the view's own angle (not the
     /// share's bisection).
-    pub fn auto_look(&mut self, look: Vec2, dt: f32) {
+    pub fn auto_look(&mut self, look: Vec2, fire: bool, dt: f32) {
         let aiming = self.aiming && self.driving.is_none();
         if aiming && !self.look_was_aiming {
             let eye = self.eye();
@@ -1670,7 +1791,7 @@ impl Player {
         let Some((at, mut yaw_k, mut pitch_k)) = self.look_lock else {
             return;
         };
-        if look.x != 0.0 {
+        if look.x != 0.0 || fire {
             yaw_k = 0.0;
         }
         if look.y != 0.0 {
@@ -1704,11 +1825,13 @@ impl Player {
     /// ([`m2_engine::aim_assist::AimAssist::step`]). Not driving, on a
     /// ladder or manning a gun (the on-foot camera's only).
     ///
-    /// Inferred: the camera's target (+0x984, read by 0x824C5200) is the
-    /// person the auto-look's scan picks (0x824C42E0, the people in
+    /// Inferred: the pull's target (the point 0x824C5200 passes in r7) is
+    /// the person the auto-look's scan picks (0x824C42E0, the people in
     /// [`Player::look_targets`]), here the one nearest the view's middle
     /// by angle, as [`Player::auto_look`] takes it; each frame afresh.
-    fn sticky_yaw(&mut self, turn: f32, stick: f32, dt: f32) -> f32 {
+    /// (The camera's +0x984, passed beside it, is the left stick's across
+    /// and goes unused: see [`m2_engine::aim_assist`].)
+    fn sticky_yaw(&mut self, turn: f32, stick: f32, fire: bool, dt: f32) -> f32 {
         if self.driving.is_some() || self.ladder.is_some() || dt <= 0.0 {
             self.aim_assist = Default::default();
             return 0.0;
@@ -1729,6 +1852,7 @@ impl Player {
             turn,
             stick,
             self.aiming,
+            fire,
             dt,
         )
     }
@@ -1759,11 +1883,12 @@ impl Player {
                 rig.step_lip(dt);
             }
         }
-        let pull = self.sticky_yaw(intent.look.x, intent.look_stick, dt);
+        let fire = intent.trigger.fire;
+        let pull = self.sticky_yaw(intent.look.x, intent.look_stick, fire, dt);
         self.yaw += intent.look.x + pull;
         self.pitch =
             (self.pitch + intent.look.y).clamp(self.pitch_limits()[0], self.pitch_limits()[1]);
-        self.auto_look(intent.look, dt);
+        self.auto_look(intent.look, fire, dt);
 
         if let Some(l) = self.ladder {
             self.hang(l, dt);
@@ -1776,11 +1901,13 @@ impl Player {
             // what is under the spot she was put at, else on the top of
             // whatever is there.
             let p = self.character.position;
+            // What she stands on: a boat's deck, not its outer hull over
+            // it ([`Physics::cast_ray_footing`]).
             let near = |at: Vec3| {
                 let from = at + Vec3::Y * LAND_ABOVE;
                 physics
-                    .cast_ray(from, -Vec3::Y, LAND_REACH)
-                    .map(|(d, _)| from.y - d)
+                    .cast_ray_footing(from, -Vec3::Y, LAND_REACH)
+                    .map(|d| from.y - d)
             };
             // Nothing under the spot yet while the layers' models still
             // come: wait for them, a while (the PMC's interior, its floor
@@ -1796,8 +1923,8 @@ impl Player {
             };
             let top = || {
                 physics
-                    .cast_ray(Vec3::new(p.x, 3000.0, p.z), -Vec3::Y, 6000.0)
-                    .map(|(d, _)| 3000.0 - d)
+                    .cast_ray_footing(Vec3::new(p.x, 3000.0, p.z), -Vec3::Y, 6000.0)
+                    .map(|d| 3000.0 - d)
             };
             if self.settled >= SETTLED
                 && let Some(y) = self
@@ -2035,6 +2162,7 @@ impl Player {
             self.facing += d.clamp(-step, step);
             self.turn = Turn::default();
             self.shuffle = None;
+            self.body = None;
             None
         } else if self.aiming
             && self.throwing.is_none()
@@ -2043,7 +2171,8 @@ impl Player {
         {
             // Standing aimed, her feet stay put while her upper body takes
             // the aim, until it is past 60 degrees from them: then she
-            // shuffles round ([`on_foot::Shuffle`]).
+            // shuffles round ([`on_foot::Shuffle`]). Her body is the aim's.
+            self.body = Some(self.yaw);
             if self.shuffle.is_none() {
                 self.shuffle = on_foot::Shuffle::start(self.facing, self.yaw)
                     .filter(|s| shuffles[usize::from(!s.left)].is_some());
@@ -2072,10 +2201,24 @@ impl Player {
             None
         } else if aimed {
             self.shuffle = None;
+            self.body = Some(self.yaw);
             Some(self.yaw)
         } else {
             self.shuffle = None;
-            (direction.length_squared() > 0.01).then(|| direction.x.atan2(direction.z))
+            let going = (direction.length_squared() > 0.01).then(|| direction.x.atan2(direction.z));
+            if going.is_some() || !self.character.grounded {
+                self.body = None;
+            } else if let Some(body) = self.body {
+                // Standing unaimed, her feet come round to her body's heading
+                // at her `MaxRotationSpeed`, with no turn clip: she is a
+                // player (the 360's +0x15F1).
+                self.facing =
+                    feet_follow(self.facing, body, self.motion.max_rotation.to_radians(), dt);
+                if self.facing == body {
+                    self.body = None;
+                }
+            }
+            going
         };
         if let Some(target) = heading {
             let accel = if aimed {
@@ -2096,6 +2239,13 @@ impl Player {
         }
 
         let moved = Vec2::new(self.character.velocity.x, self.character.velocity.z).length();
+        // Turning on the run she leans into the turn, as the 360's
+        // locomotion node ([`m2_engine::blend::RunLean`]).
+        let turned = (self.facing - self.lean_facing + std::f32::consts::PI)
+            .rem_euclid(std::f32::consts::TAU)
+            - std::f32::consts::PI;
+        self.lean_facing = self.facing;
+        self.lean.step(dt, moved, turned, aimed);
         let look = self.aim_forward();
         if let Some(t) = &mut self.throwing {
             *t += dt;
@@ -2178,9 +2328,14 @@ impl Player {
                     Some(c) => Some((c, action::JUMP_TAKEOFF_STATIONARY)),
                     None => clips.jump.map(|c| (c, action::JUMP)),
                 };
+                self.rise = None;
                 if let Some((clip, act)) = played {
-                    // As the clip is authored, as for the wind-up above.
-                    rig.animator.play_action(clip, true, act);
+                    if risen {
+                        self.rise = Some((0.0, clip, act));
+                    } else {
+                        // As the clip is authored, as for the wind-up above.
+                        rig.animator.play_action(clip, true, act);
+                    }
                 }
             } else {
                 let states = self.moves.states.clone();
@@ -2195,15 +2350,15 @@ impl Player {
                     0.0
                 };
                 let touched = self.touchdown >= m2_engine::physics::HOLD_STEP - 1e-4;
-                if matches!(self.leap, Leap::Air(_)) && !self.character.grounded {
-                    self.left_ground = true;
+                if let Leap::Air(t) = self.leap {
+                    self.left_ground |= in_the_air(self.character.grounded, t + dt);
                 }
                 self.leap = match self.leap {
                     Leap::Windup(..) => self.leap,
                     // The 360's jump reaches the ground state only from
                     // the in-air one (0x8217C9F0's `JumpInAir`, then
                     // `InAir`, then `OnGround`): she lands once she has
-                    // left the ground since the launch.
+                    // been in it since the launch ([`in_the_air`]).
                     Leap::Air(_) if self.left_ground && self.character.grounded && touched => {
                         // The physics' message on touching down picks the
                         // landing by the state table; without it, by her
@@ -2241,6 +2396,11 @@ impl Player {
                         }
                     }
                     Leap::Air(t) => {
+                        let due = Self::rise_due(&mut self.rise, dt);
+                        if let Some((clip, act)) = due {
+                            // As the clip is authored, as the wind-up.
+                            rig.animator.play_action(clip, true, act);
+                        }
                         // The rise's clip over, `Complete` takes her to
                         // `InAir` `Jump`, the air's loop.
                         let over = rig
@@ -2248,6 +2408,7 @@ impl Player {
                             .current()
                             .is_some_and(|(c, at)| at + 1e-3 >= rig.clips[c].info.duration);
                         if !self.air_looped
+                            && self.rise.is_none()
                             && over
                             && self.human.is("Upright", "Jump")
                             && let Some(t) = states.as_deref()
@@ -2441,8 +2602,10 @@ impl Player {
                         aiming: false,
                         held: false,
                         has_settled: settled.is_some(),
-                        // Not aiming, her aim rests ahead of her (inferred).
-                        aim_yaw: 0.0,
+                        // The 360's +0x1580, her feet's heading off her
+                        // body's: while they come round to it after aiming
+                        // ([`feet_follow`]) she is out of the second idle.
+                        aim_yaw: self.body.map_or(0.0, |b| feet_off(self.facing, b)),
                         fidget_done: fidget.is_none() || self.fidgeted >= fidget_length,
                     };
                     if let Some(to) = self.stand.step(dt, person, roll) {
@@ -2702,6 +2865,25 @@ impl Player {
             self.human.post(&t, human_state::message::JUMP_IN_AIR);
         }
         (windup_started, launch)
+    }
+
+    /// The rise's clip once it is time for it: the take-off's plays on for
+    /// her body's first 360 step off the ground.
+    ///
+    /// From the 360 code: the physics posts `JumpInAir` after the step that
+    /// lifted her (0x82178088 calls 0x8217C9F0), so the animation changes a
+    /// step after the body leaves, as it does on landing (measured in
+    /// Xenia; for the launch inferred). From samples: the rise's first
+    /// frame has a foot 0.17 m under her origin, and the first step lifts
+    /// her 0.18 m. Played on the launch, that foot went into the road.
+    fn rise_due(rise: &mut Option<(f32, usize, u32)>, dt: f32) -> Option<(usize, u32)> {
+        let (t, clip, act) = rise.as_mut()?;
+        *t += dt;
+        let due = (*t >= m2_engine::physics::HOLD_STEP - 1e-4).then_some((*clip, *act));
+        if due.is_some() {
+            *rise = None;
+        }
+        due
     }
 
     /// Whether she takes off now, jump `pressed` this tick. A jump is a
@@ -3194,14 +3376,17 @@ impl Player {
     /// rays pass through, its box `bounds` in its own frame) in toward the
     /// point it sweeps from, as the 360's camera clearance does for every
     /// camera ([`m2_engine::camera_clear`], 0x824BDE40): from 1.5 m over
-    /// her when she is drawn in her seat, else from where the camera's
-    /// line meets the vehicle's box (0x824BDB00), nine rays, leaves
-    /// included, eased by sixtieths.
+    /// her when the clearance follows her (`follow_her`, a vehicle with no
+    /// car drive or fewer than three wheels,
+    /// [`m2_engine::camera_clear::follows_rider`]) and she is drawn in her
+    /// seat, else from where the camera's line meets the vehicle's box
+    /// (0x824BDB00), nine rays, leaves included, eased by sixtieths.
     pub fn keep_chase_clear(
         &mut self,
         physics: &Physics,
         vehicle: VehicleId,
         bounds: (Vec3, Vec3),
+        follow_her: bool,
         dt: f32,
     ) {
         use m2_engine::camera_clear::{Axes, body_point, ease, enters_box, sweep};
@@ -3213,7 +3398,7 @@ impl Player {
         }
         let forward = self.camera_forward();
         let eye = at - forward * distance;
-        let point = if self.seated {
+        let point = if follow_her && self.seated {
             self.clearance_point()
         } else {
             let Some(m) = physics.vehicle_transform(vehicle) else {
@@ -3349,8 +3534,22 @@ impl Player {
         // the swim strokes are authored with the pelvis at the origin
         // (the still stroke's feet 1.34 m under it), so the waterline is
         // at her hips.
-        Mat4::from_translation(self.character.position)
+        // Her lean on the run rolls the model about its z axis, at her
+        // feet (the 360's post node on the root bone), on foot only.
+        let lean = if self.swimming() || self.down {
+            0.0
+        } else {
+            self.lean.angle()
+        };
+        // Her stance's drop ([`model_drop`]), on foot.
+        let drop = if self.swimming() || self.down {
+            0.0
+        } else {
+            model_drop(&self.human.stance)
+        };
+        Mat4::from_translation(self.character.position - Vec3::Y * drop)
             * Mat4::from_rotation_y(self.facing - model_yaw)
+            * Mat4::from_rotation_z(lean)
     }
 }
 
@@ -3375,6 +3574,37 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn standing_unaimed_her_feet_come_round_at_her_max_rotation() {
+        let r = f32::to_radians;
+        // 700 degrees a second (hers): 90 degrees takes 8 frames at 60 Hz.
+        let rate = r(700.0);
+        let (mut feet, body, mut frames) = (0.0, r(90.0), 0);
+        while feet != body {
+            feet = feet_follow(feet, body, rate, 1.0 / 60.0);
+            frames += 1;
+        }
+        assert_eq!(frames, 8);
+        // More than 2 degrees apart takes her out of her second idle (the
+        // 360's state 3 exit, 0x82003CF4).
+        let mut stand = m2_engine::stand_idle::StandIdle::new(0.5);
+        stand.state = m2_engine::stand_idle::Standing::Settled;
+        stand.settle_in = 0.0;
+        let person = |off: f32| m2_engine::stand_idle::Person {
+            has_settled: true,
+            aim_yaw: off,
+            ..Default::default()
+        };
+        assert_eq!(stand.step(0.01, person(feet_off(0.0, r(1.0))), 0.5), None);
+        assert_eq!(
+            stand.step(0.01, person(feet_off(0.0, r(30.0))), 0.5),
+            Some(m2_engine::stand_idle::Standing::Idle)
+        );
+        // The short way round: from 170 to -170 degrees goes up through 180.
+        let f = feet_follow(r(170.0), r(-170.0), r(60.0), 0.1);
+        assert!((f - r(176.0)).abs() < 1e-4, "{}", f.to_degrees());
+    }
 
     // 0x824C3158: aiming in, the camera's offsets ease to the aiming rig,
     // keeping 0.85 of the gap each sixtieth, not at once.
@@ -3433,20 +3663,40 @@ mod tests {
         let far_off = eye + Vec3::new(1.0, 0.0, 0.3) * 20.0;
         p.look_targets = vec![(1, far_off, Vec3::ZERO), (2, target, Vec3::ZERO)];
         p.aiming = true;
-        p.auto_look(Vec2::ZERO, 1.0 / 60.0);
+        p.auto_look(Vec2::ZERO, false, 1.0 / 60.0);
         assert!((p.yaw - off).abs() < 0.02, "{}", p.yaw);
         let to = target - p.eye();
         let want = to.y.atan2(Vec2::new(to.x, to.z).length());
         assert!((p.pitch - want).abs() < 0.05, "{} {want}", p.pitch);
         // The stick on yaw lets the yaw go.
         p.yaw = 0.2;
-        p.auto_look(Vec2::new(0.01, 0.0), 1.0 / 60.0);
-        p.auto_look(Vec2::ZERO, 1.0 / 60.0);
+        p.auto_look(Vec2::new(0.01, 0.0), false, 1.0 / 60.0);
+        p.auto_look(Vec2::ZERO, false, 1.0 / 60.0);
         assert!((p.yaw - 0.2).abs() < 1e-6);
         // Not aimed in: no lock.
         p.aiming = false;
-        p.auto_look(Vec2::ZERO, 1.0 / 60.0);
+        p.auto_look(Vec2::ZERO, false, 1.0 / 60.0);
         assert!(p.look_lock.is_none());
+    }
+
+    // 0x824C4B70 with the camera's flag +0x98C (fire held, the right
+    // trigger, pad action 20): the yaw's pull is let go for the rest of
+    // the lock; the pitch still comes on.
+    #[test]
+    fn firing_lets_the_auto_look_yaw_go() {
+        let off = 3f32.to_radians();
+        let mut p = Player::new(0.0, 0.0, 0.0, None);
+        p.yaw = 0.0;
+        p.pitch = 0.0;
+        let target = p.eye() + Vec3::new(off.sin(), 0.0, off.cos()) * 20.0;
+        p.look_targets = vec![(1, target, Vec3::ZERO)];
+        p.aiming = true;
+        p.auto_look(Vec2::ZERO, true, 1.0 / 60.0);
+        assert_eq!(p.yaw, 0.0);
+        assert_eq!(p.look_lock.map(|l| l.1), Some(0.0));
+        // Fire let go: the lock's yaw pull stays let go.
+        p.auto_look(Vec2::ZERO, false, 1.0 / 60.0);
+        assert_eq!(p.yaw, 0.0);
     }
 
     // 0x824C4B70: the yaw's pull is taken only for a target not drifting
@@ -3466,7 +3716,7 @@ mod tests {
             let target = p.eye() + Vec3::new(off.sin(), 0.0, off.cos()) * 20.0;
             p.look_targets = vec![(1, target, velocity)];
             p.aiming = true;
-            p.auto_look(Vec2::ZERO, 1.0 / 60.0);
+            p.auto_look(Vec2::ZERO, false, 1.0 / 60.0);
             assert_eq!((p.yaw - off).abs() < 0.02, turns, "{velocity}: {}", p.yaw);
             if !turns {
                 assert_eq!(p.yaw, 0.0);
@@ -3494,7 +3744,7 @@ mod tests {
                 let after = (x - eye.x).atan2(60.0 - eye.z);
                 p.look_targets = vec![(5, Vec3::new(x, eye.y, 60.0), Vec3::new(6.0, 0.0, 0.0))];
                 let yaw = p.yaw;
-                let pull = p.sticky_yaw(0.0, stick, dt);
+                let pull = p.sticky_yaw(0.0, stick, false, dt);
                 p.yaw += pull;
                 (turned, drift) = (p.yaw - yaw, after - before);
             }
@@ -3505,7 +3755,7 @@ mod tests {
         let mut p = Player::new(0.0, 0.0, 0.0, None);
         p.driving = Some(0);
         p.look_targets = vec![(5, Vec3::new(1.0, 1.5, 10.0), Vec3::ZERO)];
-        assert_eq!(p.sticky_yaw(0.0, 0.0, 1.0 / 60.0), 0.0);
+        assert_eq!(p.sticky_yaw(0.0, 0.0, false, 1.0 / 60.0), 0.0);
     }
 
     #[test]
@@ -3549,6 +3799,8 @@ mod tests {
             spring_wheels: None,
             material: None,
             path_unseen: Default::default(),
+            bumpers: Default::default(),
+            walk: Default::default(),
             turret_shapes: Default::default(),
             turret_mass: None,
             gun_body: None,
@@ -3985,6 +4237,45 @@ mod tests {
     }
 
     #[test]
+    fn stood_up_on_a_boats_deck_out_of_the_water_she_stands_and_does_not_swim() {
+        // The sea floor at y 10, the sea at 12: out of her depth. A deck
+        // (a boat's hull top, the Piranha's 1.55 m up its model, about
+        // 1.4 m over the water) at 13.4.
+        let mut physics = ground();
+        physics.set_water(12.0);
+        let deck = CollisionShape::cuboid(Vec3::new(1.4, 0.5, 3.0));
+        physics.add_static(
+            StaticKey::Cell(7),
+            &deck,
+            Vec3::new(0.0, 12.9, 6.0),
+            Quat::IDENTITY,
+        );
+        physics.step(1.0 / 60.0);
+        let mut p = Player::new(0.0, 0.0, std::f32::consts::FRAC_PI_2, None);
+        p.swim_speeds = [1.0, 2.0, 3.0, 5.0];
+        let dt = 1.0 / 60.0;
+        for _ in 0..usize::from(SETTLED) {
+            p.update(&physics, Intent::default(), dt);
+        }
+        for _ in 0..120 {
+            p.update(&physics, Intent::default(), dt);
+        }
+        assert!(p.swimming(), "swims before she boards");
+        // She climbs in by a boarding entrance, and is stood up at the
+        // seat, 0.65 m down in the hull (the Piranha's hardpoint is at
+        // 0.90, its hull top over it at 1.55).
+        p.driving = Some(0);
+        p.stand_up_aboard(Vec3::new(0.0, 12.75, 6.0), 0.0);
+        for k in 0..300 {
+            p.update(&physics, Intent::default(), dt);
+            assert!(!p.swimming(), "swims {k} steps after standing up");
+        }
+        let at = p.character.position;
+        assert!((at.y - 13.4).abs() < 0.1, "on the deck: {at}");
+        assert!(p.driving.is_none());
+    }
+
+    #[test]
     fn she_swims_in_a_river_or_pool_the_water_heights_give() {
         // No sea; a pool over the ground's middle (x, z -16..16), its
         // surface 2 m over the ground at y 10.
@@ -4012,6 +4303,43 @@ mod tests {
             p.update(&physics, Intent::default(), dt);
         }
         assert!((p.character.position.y - 12.0).abs() < 0.05);
+    }
+
+    // Out of the water onto a ledge under a quay too low to stand under
+    // (GurCon005: stood up there, her head in the quay, and never moved
+    // again): she swims on until she is out from under it, then stands.
+    #[test]
+    fn under_a_low_roof_she_stays_swimming_until_she_can_stand() {
+        let mut physics = ground();
+        physics.set_water(9.5);
+        // The quay's underside 1.5 m over the ledge, to 3 m before her.
+        physics.add_static(
+            StaticKey::Cell(2),
+            &CollisionShape::cuboid(Vec3::new(3.0, 0.5, 3.0)),
+            Vec3::new(0.0, 12.0, 0.0),
+            Quat::IDENTITY,
+        );
+        physics.step(1.0 / 60.0);
+        let dt = 1.0 / 60.0;
+        let mut p = Player::new(0.0, 0.0, 0.0, None);
+        for _ in 0..usize::from(SETTLED) + 1 {
+            p.update(&physics, Intent::default(), dt);
+        }
+        let tall = p.character.height;
+        p.swim_at(Vec3::new(0.0, 10.05, 0.0));
+        let forward = Intent {
+            movement: Vec2::Y,
+            ..Intent::default()
+        };
+        for _ in 0..60 * 5 {
+            p.update(&physics, forward, dt);
+            if p.character.position.z < 2.9 {
+                assert!(p.swimming(), "{}", p.character.position);
+            }
+        }
+        assert!(!p.swimming(), "{}", p.character.position);
+        assert_eq!(p.character.height, tall);
+        assert!(p.character.position.z > 4.0, "{}", p.character.position);
     }
 
     // A pillar 2 m behind her, its side 0.1 m off the line from her head
@@ -4220,6 +4548,14 @@ mod tests {
     }
 
     #[test]
+    fn the_rise_starts_a_360_step_after_the_launch() {
+        let mut rise = Some((0.0, 4, 5));
+        assert_eq!(Player::rise_due(&mut rise, 1.0 / 60.0), None);
+        assert_eq!(Player::rise_due(&mut rise, 1.0 / 60.0), Some((4, 5)));
+        assert_eq!(Player::rise_due(&mut rise, 1.0 / 60.0), None, "once");
+    }
+
+    #[test]
     fn a_standing_jump_takes_the_stationary_take_off() {
         let mut p = Player::new(0.0, 0.0, 0.0, None);
         p.character.grounded = true;
@@ -4410,6 +4746,18 @@ mod tests {
         assert!(!p.left_ground);
         p.launch(Vec3::ZERO, Vec3::Y);
         assert!(p.left_ground);
+    }
+
+    /// A jump whose rise something over her stops at once never leaves the
+    /// ground: she is in the air state a step on all the same, and lands.
+    /// Before, the jump never ended: no more jumps, no landing, and no
+    /// support menu (VzaCon001, 1,400 s of it).
+    #[test]
+    fn a_jump_held_down_is_in_the_air_a_step_on() {
+        let step = m2_engine::physics::HOLD_STEP;
+        assert!(in_the_air(false, 0.0));
+        assert!(!in_the_air(true, step * 0.5));
+        assert!(in_the_air(true, step));
     }
 
     #[test]

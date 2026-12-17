@@ -8,6 +8,7 @@
 //! calls it makes are recorded instead of failing.
 
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use m2_assets::lua::Chunk;
@@ -30,6 +31,9 @@ pub struct ScriptHost {
     lua: Lua,
     /// Calls made on stubs, in order: `"Event.Create"`, `"m:SetTimer"`.
     log: Rc<RefCell<Vec<String>>>,
+    /// Natives not written yet that the scripts called, each with the line
+    /// it was told by ([`tell_unported`]).
+    unported: Unported,
     /// The metatable shared by every stub.
     stub_meta: Table,
     /// Modules loaded so far, in order, with the script each resolved to.
@@ -45,6 +49,40 @@ pub type LoadedModule = (String, Option<u32>);
 thread_local! {
     /// Whether stub calls are logged with their arguments.
     static STUB_ARGS: bool = std::env::var_os("M2_STUB_ARGS").is_some();
+}
+
+/// Natives not written yet that were called, with the line for each.
+type Unported = Rc<RefCell<BTreeMap<String, String>>>;
+
+/// Says on stderr that the scripts called native `name`, which the port
+/// doesn't have, and from where: `script: unported native Net.Foo called
+/// from MrxUtil:506`. Once for each name.
+fn tell_unported(lua: &Lua, told: &Unported, name: &str) {
+    if told.borrow().contains_key(name) {
+        return;
+    }
+    // The innermost frame with a line of a script's: not a native's, nor
+    // one of the port's own chunks (`=m2-wrap`).
+    let mut from = None;
+    for level in 0..32 {
+        let frame = lua.inspect_stack(level, |d| {
+            let source = d.source();
+            let src = source.short_src.as_deref().unwrap_or("?").to_owned();
+            (src, d.current_line())
+        });
+        match frame {
+            None => break,
+            Some((src, Some(line))) if !src.starts_with("m2-") => {
+                from = Some(format!("{src}:{line}"));
+                break;
+            }
+            Some(_) => {}
+        }
+    }
+    let from = from.as_deref().unwrap_or("?");
+    let line = format!("script: unported native {name} called from {from}");
+    eprintln!("{line}");
+    told.borrow_mut().insert(name.to_owned(), line);
 }
 
 /// Whether stub calls are logged with their arguments (`M2_STUB_ARGS`).
@@ -232,6 +270,8 @@ impl ScriptHost {
             })?,
         )?;
         let call_log = Rc::clone(&log);
+        let unported = Unported::default();
+        let told = Rc::clone(&unported);
         stub_meta.set(
             "__call",
             safe_function(&lua, move |lua, args| {
@@ -255,6 +295,7 @@ impl ScriptHost {
                     Some(r) if method => format!("{r}:{}", &name[r.len() + 1..]),
                     _ => name.clone(),
                 };
+                tell_unported(lua, &told, &shown);
                 // With `M2_STUB_ARGS` set, the arguments too (to learn what
                 // the scripts ask of a call before it is written).
                 if STUB_ARGS.with(|on| *on) {
@@ -304,6 +345,7 @@ impl ScriptHost {
         Ok(Self {
             lua,
             log,
+            unported,
             stub_meta,
             modules: Rc::default(),
             finished: Rc::default(),
@@ -457,6 +499,7 @@ impl ScriptHost {
         }
         let meta = self.lua.create_table()?;
         let log = Rc::clone(&self.log);
+        let told = Rc::clone(&self.unported);
         let library = library.to_owned();
         meta.set(
             "__index",
@@ -470,7 +513,9 @@ impl ScriptHost {
                 // scripts walk with `ipairs` straight away; empty.
                 let list = k.to_string_lossy().starts_with("GetAll");
                 let log = Rc::clone(&log);
+                let told = Rc::clone(&told);
                 let f = safe_function(lua, move |lua, args| {
+                    tell_unported(lua, &told, &name);
                     let mut shown = name.clone();
                     if STUB_ARGS.with(|on| *on) {
                         let args: Vec<String> = args.iter().map(show_arg).collect();
@@ -507,6 +552,12 @@ impl ScriptHost {
     /// Takes the calls recorded on stubs so far.
     pub fn take_calls(&self) -> Vec<String> {
         std::mem::take(&mut self.log.borrow_mut())
+    }
+
+    /// The natives not written yet that were called so far, each by the
+    /// line that told of it.
+    pub fn unported(&self) -> Vec<String> {
+        self.unported.borrow().values().cloned().collect()
     }
 
     pub fn is_stub(&self, value: &Value) -> bool {
@@ -1281,6 +1332,26 @@ mod tests {
             .unwrap();
         assert_eq!((known, missing), (1, None));
         assert_eq!(host.take_calls(), ["Pg.LoadSomething"]);
+        // Told of once, by where it was first called from.
+        host.lua()
+            .load("local a = 1\nPg.LoadSomething()\nNet.Foo.Bar()")
+            .set_name("=MrxTest")
+            .exec()
+            .unwrap_err();
+        host.stub_missing_globals().unwrap();
+        host.lua()
+            .load("local a = 1\nPg.LoadSomething()\nNet.Foo.Bar()")
+            .set_name("=MrxTest")
+            .exec()
+            .unwrap();
+        let told = host.unported();
+        assert_eq!(told.len(), 2, "{told:?}");
+        assert_eq!(
+            told[0],
+            "script: unported native Net.Foo.Bar called from MrxTest:3"
+        );
+        assert!(told[1].starts_with("script: unported native Pg.LoadSomething called from "));
+        host.take_calls();
         let empty: bool = host
             .lua()
             .load("return #Pg.GetAllMarkers() == 0")

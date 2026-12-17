@@ -210,11 +210,10 @@ impl HijackWorld {
         self.actions.insert(guid, (action.to_owned(), false));
     }
 
-    /// The game finished `guid`'s action (its clip ended).
-    pub fn action_finished(&mut self, guid: u32) {
-        if let Some(a) = self.actions.get_mut(&guid) {
-            a.1 = true;
-        }
+    /// The game finished `guid`'s action (its clip ended); false if it
+    /// had none, or that had ended already.
+    pub fn action_finished(&mut self, guid: u32) -> bool {
+        (self.actions.get_mut(&guid)).is_some_and(|a| !std::mem::replace(&mut a.1, true))
     }
 
     /// The action `guid` plays, if it hasn't ended.
@@ -263,10 +262,6 @@ impl HijackWorld {
                 self.held.remove(&button);
             }
         }
-    }
-
-    pub(crate) fn action_done(&self, guid: u32) -> bool {
-        self.actions.get(&guid).is_some_and(|a| a.1)
     }
 
     pub(crate) fn presses(&self) -> &[(f64, u32)] {
@@ -496,9 +491,7 @@ pub fn install(host: &ScriptHost, world: &Shared) -> mlua::Result<()> {
     })?;
     add(&human, "ForceExitSeatNoSnap", |w, _, a| {
         if let Some(guid) = id(a.first()) {
-            if let Some(o) = w.objects.get_mut(&guid) {
-                *o.vehicle = None;
-            }
+            w.set_aboard(guid, None);
             w.commands.push(Command::ExitVehicle(guid));
         }
         Ok(MultiValue::new())
@@ -729,8 +722,8 @@ pub fn install(host: &ScriptHost, world: &Shared) -> mlua::Result<()> {
         if let Some((_, _, vehicle)) = w.hijack.current.take()
             && let Some(o) = w.objects.get_mut(&hero)
         {
-            *o.vehicle = Some(vehicle);
             o.not_driving = false;
+            w.set_aboard(hero, Some(vehicle));
             w.riders.push(hero);
         }
         w.commands
@@ -980,7 +973,7 @@ mod tests {
     use super::*;
 
     #[derive(Default)]
-    struct Pad(HijackWorld);
+    struct Pad(HijackWorld, crate::events::Queues);
 
     impl World for Pad {
         fn position(&self, _: u32) -> Option<[f32; 3]> {
@@ -1010,8 +1003,8 @@ mod tests {
         fn hijack_held_since(&self, b: u32) -> Option<f64> {
             self.0.held_since(b)
         }
-        fn action_done(&self, g: u32) -> bool {
-            self.0.action_done(g)
+        fn take_messages(&mut self, channel: u8, most: usize) -> Vec<crate::events::Message> {
+            self.1.take(channel, most)
         }
     }
 
@@ -1171,17 +1164,20 @@ mod tests {
         )
         .exec()
         .unwrap();
-        let mut pad = Pad::default();
-        events.update(0.1, &pad);
-        pad.0.press(8, 0.0);
-        pad.0.press(8, 0.0);
-        events.update(0.1, &pad);
-        pad.0
-            .actions
-            .insert(2, ("ActionHijackHijackerA".into(), false));
-        pad.0.action_finished(2);
-        events.update(0.1, &pad);
-        events.update(0.1, &pad);
+        let pad = std::cell::RefCell::new(Pad::default());
+        events.update_shared(0.1, &pad);
+        pad.borrow_mut().0.press(8, 0.0);
+        pad.borrow_mut().0.press(8, 0.0);
+        events.update_shared(0.1, &pad);
+        {
+            let mut pad = pad.borrow_mut();
+            let action = ("ActionHijackHijackerA".into(), false);
+            pad.0.actions.insert(2, action);
+            assert!(pad.0.action_finished(2) && !pad.0.action_finished(2));
+            pad.1.post(crate::events::Message::ActionDone(2));
+        }
+        events.update_shared(0.1, &pad);
+        events.update_shared(0.1, &pad);
         let heard: Vec<String> = lua.load("return heard").eval().unwrap();
         assert_eq!(heard, ["update:0", "update:0", "done"]);
         // The tapping stays until the script deletes it or time runs out.

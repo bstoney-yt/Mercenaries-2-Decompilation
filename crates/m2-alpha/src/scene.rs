@@ -1740,6 +1740,9 @@ const FACE_KEPT: u64 = 600;
 pub struct Scene {
     /// Photo mode hides her body ([`crate::photo`]); nothing else reads it.
     pub hide_player: bool,
+    /// How many times [`Self::update`] has brought the streaming up to
+    /// date (once a frame), for the scripts' `WaitForStreaming`.
+    pub updates: u32,
     /// People's faces on the GPU, by the person's own number, with the
     /// frame each was last drawn in: freed once they have not been drawn
     /// for a while ([`FACE_KEPT`]).
@@ -2473,6 +2476,8 @@ const PROP_MARGIN: f32 = 100.0;
 /// level ([`MaterialCache::relevel_textures`]); at least one is read.
 /// **Invented**: the 360's reads run on its streaming thread.
 const TEXTURE_RELEVEL_BUDGET: std::time::Duration = std::time::Duration::from_millis(3);
+/// Decoded blocks the texture-reading thread keeps.
+const TEXTURE_READER_CACHE: usize = 64 << 20;
 
 /// Sleeping vehicles' models read again at once at most
 /// ([`Scene::hibernate_vehicles`]). Invented: the 360 wakes objects under a
@@ -2751,6 +2756,7 @@ impl Scene {
         let effects = Effects::new(backend, &mut materials)?;
         Ok(Self {
             hide_player: false,
+            updates: 0,
             ruins: Default::default(),
             faces: HashMap::new(),
             hero_face: Default::default(),
@@ -2813,6 +2819,11 @@ impl Scene {
             .open_world()
             .with_context(|| format!("opening {}", install.world_archive().display()))?;
         self.source = Some(source);
+        // Textures read again as models' levels change are read on a
+        // thread with its own archive: up to 9 ms each on this one.
+        let mut levels = install.open_world()?;
+        levels.set_cache_budget(TEXTURE_READER_CACHE);
+        self.materials.read_on_thread(levels)?;
         Ok(())
     }
 
@@ -3709,6 +3720,7 @@ impl Scene {
 
     /// Streams around `eye`.
     pub fn update(&mut self, backend: &mut dyn RenderBackend, eye: Vec3) -> anyhow::Result<()> {
+        self.updates = self.updates.wrapping_add(1);
         let mut lap = Instant::now();
         let mut split = |i: usize, streamed: &mut [Duration; 3]| {
             streamed[i] += lap.elapsed();
@@ -4110,6 +4122,7 @@ impl Scene {
                         // Their template's paces and turn (the role's, a
                         // template too where it is one).
                         let motion = db.and_then(|db| db.human_motion(&p.role));
+                        let ai = db.is_some_and(|db| db.ai_run(&p.role));
                         self.people.add_kind(PersonKind {
                             role: p.role,
                             named,
@@ -4118,6 +4131,7 @@ impl Scene {
                             rig,
                             swim,
                             motion,
+                            ai,
                         });
                     }
                     None => {

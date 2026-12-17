@@ -1,4 +1,4 @@
-//! Gates and doors that swing open: a model's hinged leaves, from its
+//! Gates and doors that swing or slide open: a model's leaves, from its
 //! `PHY2` constraints ([`m2_assets::physics::Constraint`]), posed as far
 //! open as asked.
 //!
@@ -28,13 +28,18 @@
 //!   recovery velocity, `1 * error + 0.1` radians a second: a quarter
 //!   turn takes about 2.8 s, slowing as it closes in.
 //!
+//! - A slide's motor is the same but for tau 1 and a constant recovery
+//!   velocity of 1 m/s ([`SLIDE_CONSTANT`]): `_vzoutpost_wallgate`'s
+//!   leaf rises its 7 m in 2.1 s. The way it goes is from samples
+//!   ([`m2_assets::physics::Constraint::slide_axis`]).
+//!
 //! **Inferred**: that the motor holds the leaf to its recovery velocity
 //! (the library's behaviour, its force limit not reached by a gate's
 //! leaf, and tau's softening left out), stepped at 60 a second; and one
 //! pace for all of a gate's leaves, its widest one's, where each of the
-//! 360's has its own. Slides (7 of the 1,564 models) are not moved.
+//! 360's has its own.
 
-use m2_assets::physics::{Constraint, HINGE, Physics};
+use m2_assets::physics::{Constraint, HINGE, Physics, SLIDE};
 use m2_math::glam::{Mat4, Quat, Vec3};
 
 use crate::anim::Skeleton;
@@ -45,6 +50,9 @@ pub const RECOVERY: f32 = 1.0;
 /// Its constant recovery velocity, radians a second (0.1 at +0x20,
 /// 0x820BB468).
 pub const RECOVERY_CONSTANT: f32 = 0.1;
+/// A slide's motor's constant recovery velocity, m/s (1.0 at +0x20,
+/// 0x820BAEE8).
+pub const SLIDE_CONSTANT: f32 = 1.0;
 /// The physics steps the motor's speed is taken over, seconds.
 const STEP: f32 = 1.0 / 60.0;
 
@@ -52,6 +60,12 @@ const STEP: f32 = 1.0 / 60.0;
 /// `at` (0 shut, 1 open) going to `to`: at the motor's recovery velocity,
 /// `RECOVERY * error + RECOVERY_CONSTANT`, step by step, not past it.
 pub fn swing(at: f32, to: f32, open: f32, dt: f32) -> f32 {
+    recover(at, to, open, RECOVERY_CONSTANT, dt)
+}
+
+/// [`swing`] for a leaf that opens by `open` (radians or metres) and
+/// whose motor's constant recovery velocity is `constant`.
+fn recover(at: f32, to: f32, open: f32, constant: f32, dt: f32) -> f32 {
     let open = open.abs().max(1e-3);
     let mut at = at;
     let mut left = dt;
@@ -59,7 +73,7 @@ pub fn swing(at: f32, to: f32, open: f32, dt: f32) -> f32 {
         let h = left.min(STEP);
         left -= h;
         let error = (to - at).abs() * open;
-        let step = ((RECOVERY * error + RECOVERY_CONSTANT) * h).min(error) / open;
+        let step = ((RECOVERY * error + constant) * h).min(error) / open;
         at = if at < to {
             (at + step).min(to)
         } else {
@@ -69,18 +83,20 @@ pub fn swing(at: f32, to: f32, open: f32, dt: f32) -> f32 {
     at
 }
 
-/// One hinged leaf.
+/// One leaf, hinged or sliding.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Leaf {
     /// The nodes that turn with it: its part's node and those under it.
     pub nodes: Vec<usize>,
     pub pivot: Vec3,
     pub axis: Vec3,
-    /// Its open angle, radians.
+    /// How far it opens: an angle about the axis, radians, or for one
+    /// that slides, metres along it.
     pub open: f32,
+    pub slides: bool,
 }
 
-/// A model's hinged leaves and its nodes at rest.
+/// A model's leaves and its nodes at rest.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Gate {
     pub leaves: Vec<Leaf>,
@@ -88,13 +104,13 @@ pub struct Gate {
 }
 
 impl Gate {
-    /// The hinged leaves of a model of nodes `skeleton` and collision
-    /// `phy2`; `None` without a hinge whose leaf is one of its nodes.
+    /// The leaves of a model of nodes `skeleton` and collision `phy2`;
+    /// `None` without a hinge or slide whose leaf is one of its nodes.
     pub fn of(skeleton: &Skeleton, phy2: &Physics) -> Option<Self> {
         let leaves: Vec<Leaf> = phy2
             .constraints
             .iter()
-            .filter(|c| c.kind == HINGE)
+            .filter(|c| c.kind == HINGE || c.kind == SLIDE)
             .filter_map(|c| leaf(skeleton, phy2, c))
             .collect();
         (!leaves.is_empty()).then(|| Self {
@@ -109,19 +125,29 @@ impl Gate {
         self.posed(open)
     }
 
-    /// Its widest leaf's open angle, radians: the gate's pace
-    /// ([`swing`]).
-    pub fn widest(&self) -> f32 {
-        self.leaves.iter().map(|l| l.open.abs()).fold(0.0, f32::max)
+    /// How far open it is `dt` seconds on from `at` (0 shut, 1 open),
+    /// going to `to`, at its widest leaf's pace ([`swing`]).
+    pub fn moved(&self, at: f32, to: f32, dt: f32) -> f32 {
+        let widest = (self.leaves.iter()).max_by(|a, b| a.open.abs().total_cmp(&b.open.abs()));
+        let Some(l) = widest else { return to };
+        let constant = match l.slides {
+            true => SLIDE_CONSTANT,
+            false => RECOVERY_CONSTANT,
+        };
+        recover(at, to, l.open, constant, dt)
     }
 
     fn posed(&self, open: f32) -> Vec<Mat4> {
         let mut out = self.rest.clone();
         let open = open.clamp(0.0, 1.0);
         for l in &self.leaves {
-            let turn = Mat4::from_translation(l.pivot)
-                * Mat4::from_quat(Quat::from_axis_angle(l.axis, l.open * open))
-                * Mat4::from_translation(-l.pivot);
+            let turn = if l.slides {
+                Mat4::from_translation(l.axis * (l.open * open))
+            } else {
+                Mat4::from_translation(l.pivot)
+                    * Mat4::from_quat(Quat::from_axis_angle(l.axis, l.open * open))
+                    * Mat4::from_translation(-l.pivot)
+            };
             for &n in &l.nodes {
                 if let Some(m) = out.get_mut(n) {
                     *m = turn * *m;
@@ -139,7 +165,8 @@ fn leaf(skeleton: &Skeleton, phy2: &Physics, c: &Constraint) -> Option<Leaf> {
     let top = usize::try_from(part.node)
         .ok()
         .filter(|&n| skeleton.name_hashes.get(n) == Some(&part.node_hash))?;
-    let axis = Vec3::from(c.axis).try_normalize()?;
+    let slides = c.kind == SLIDE;
+    let axis = Vec3::from(if slides { c.slide_axis } else { c.axis }).try_normalize()?;
     let under = |mut n: usize| loop {
         if n == top {
             return true;
@@ -155,7 +182,11 @@ fn leaf(skeleton: &Skeleton, phy2: &Physics, c: &Constraint) -> Option<Leaf> {
             .collect(),
         pivot: Vec3::from(c.pivot),
         axis,
-        open: c.open.to_radians(),
+        open: match slides {
+            true => c.slide.0 - c.slide.1,
+            false => c.open.to_radians(),
+        },
+        slides,
     })
 }
 
@@ -229,7 +260,8 @@ mod tests {
                 open: 90.0,
                 limit: 180.0,
                 axis,
-                slide: (0.0, 0.0),
+                slide: (0.0, -7.0),
+                slide_axis: [0.0, 1.0, 0.0],
                 limited: false,
                 friction: 0.0,
                 ragdoll_axes: [[0.0; 3]; 2],
@@ -260,9 +292,26 @@ mod tests {
         assert!(at(1.0, 1).distance(Vec3::new(-6.0, 0.0, 0.0)) < 1e-5);
         // Its mirror on the other post (axis up) also swings to +z.
         assert!(Gate::of(&skeleton(), &physics([0.0, 1.0, 0.0])).is_some());
-        // No hinge, no gate.
+        // No hinge or slide, no gate.
         let mut none = physics([0.0, 1.0, 0.0]);
-        none.constraints[0].kind = 7;
+        none.constraints[0].kind = 5;
         assert!(Gate::of(&skeleton(), &none).is_none());
+    }
+
+    /// `_vzoutpost_wallgate` (OilCon002's, 0x13C268) has one leaf on a
+    /// slide, 0 to 7 m along the up axis: it rises clear of its 4.6 m
+    /// opening, in ln(8) = 2.1 s.
+    #[test]
+    fn a_leaf_on_a_slide_rises() {
+        let mut p = physics([0.0; 3]);
+        p.constraints[0].kind = SLIDE;
+        let g = Gate::of(&skeleton(), &p).expect("a slide");
+        let at = |open: f32, n: usize| g.nodes(open)[n].w_axis.truncate();
+        assert!(at(1.0, 2).distance(Vec3::new(-3.0, 8.0, 0.0)) < 1e-5);
+        assert!(at(0.5, 1).distance(Vec3::new(-6.0, 3.5, 0.0)) < 1e-5);
+        assert!(at(1.0, 0).length() < 1e-6);
+        assert!(g.moved(0.0, 1.0, 2.0) < 1.0);
+        assert_eq!(g.moved(0.0, 1.0, 2.2), 1.0);
+        assert_eq!(g.moved(1.0, 0.0, 2.2), 0.0);
     }
 }

@@ -39,7 +39,7 @@ jobs:
       M2_BUILD_SHA: ${{ github.sha }}
       M2_RELEASE_REPO: ${{ github.repository }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - run: rustup show
       # As in beta.yml, the steps run in cmd (the runner's account may not
       # run PowerShell scripts), and each line exits on failure.

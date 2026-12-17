@@ -293,7 +293,7 @@ pub fn open_after(
 
 // ---- GitHub, through the gh CLI -------------------------------------------
 
-fn gh(args: &[&str]) -> anyhow::Result<String> {
+pub(crate) fn gh(args: &[&str]) -> anyhow::Result<String> {
     let o = Command::new("gh")
         .args(args)
         .output()

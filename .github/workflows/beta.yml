@@ -27,7 +27,7 @@ jobs:
       CARGO_TERM_COLOR: always
       TAG: ${{ github.event.inputs.tag || github.ref_name }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - run: rustup show
       - run: cargo build --release -p m2-alpha --target i686-pc-windows-msvc
       # The runner's service account may not run PowerShell scripts (its

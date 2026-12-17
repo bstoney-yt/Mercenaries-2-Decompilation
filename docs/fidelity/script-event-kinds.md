@@ -73,9 +73,20 @@ given, counted from 0.
 - It fires when message word 0 passes filter 1, and word 1 and word 2
   pass filters 2 and 3 when those are given.
 - Passes message words 0, 1 and 2 as guids.
-- Open: what words 1 and 2 are. The port passes the object, a nil and the
-  killer, so the scripts' fourth parameter is the killer. Inferred: word
-  2 is the killer on the 360.
+- The words come from the kill queue (0x831AD128, filled by 0x8217D8A0 and
+  read by 0x82289F40, which posts the message), in the order {who died,
+  word 1, word 2}. The damage function 0x822889F8 fills them for a killing
+  hit:
+  - word 1 is the damage record's word 3, what it was hurt with: the
+    object whose `DamageKey` (store 0x83654BB8) or, without one, `Label`s
+    the damage code reads;
+  - word 2 is who is held to have done it, chosen by 0x822F1FB0 from the
+    hit. 0x82289F40 compares it with the local player's character.
+- Both are 0 for a script's `Object.Kill` (0x8232FEC8) and for a death by a
+  state machine (0x8222DF18).
+- No script in vz.wad gives a second or third filter.
+- The port tests all three and passes what it knows: who did it when that
+  is the player, and never word 1.
 
 **ObjectDelete** (channel 1; `EvDelete_Parse` 0x82351870, test at
 0x82355B70). Traced: `{ guid }`. It fires when message word 0 is that
@@ -195,15 +206,31 @@ uses 1.42 × the depth as its scale).
   - Seats are letters: d driver 1, p passenger 2, g gunner 4, c cargo 8,
     a all.
   - Moves are letters: e 1, x 2, i 4, o 8, a all.
-- **Messages:**
-  - type 3 is getting in (bit e);
-  - type 7 is getting out (bit x);
-  - type 0xB is a move between seats (bits i and o);
-  - type 0x11 is a late "got in", used below.
+  - Every letter of the word counts, in either case. So "pg" is a
+    passenger's or a gunner's seat, "enter" is e, and "exit" is e, x and
+    i: an "exit" event hears getting in too.
+- **Messages** (bus 0x831C2498, posted through 0x82174E58: word 3 the
+  type, 4 the rider, 6 the seat entered, 7 the seat left):
+  - type 3 is getting in (bit e), posted by 0x822A0958, at once or not;
+    word 7 is 0;
+  - type 7 is getting out (bit x), posted by 0x822A2648 with the seat left
+    in both words, but not when the vehicle is being deleted;
+  - type 0xB is a move between seats (bits i and o), posted by 0x822A7198
+    as the move ends. `Vehicle.TransferToSeat` (0x823474A0) starts one
+    through 0x822A6FF0, which refuses a rider in no seat or a seat that is
+    taken;
+  - type 0x11 is a late "got in" (0x822A5990, as the climb-in ends), used
+    below;
+  - the rest are a climb or a move asked for, begun or refused. Only an
+    event for all four moves hears those.
+- Put in another seat by `Vehicle.Enter` or `EnterBySeatGuid`, a rider is
+  put out of its own first (0x822A03F8 calls 0x822A1280): 7, then 3.
 - **Which seat is tested:**
   - e and i test the seat moved into (word 6);
   - x and o test the seat left (word 7).
   - So i is "moved into this seat" and o is "moved out of it".
+  - With letters of both sorts either seat may match, and the one entered
+    is passed on.
 - **Seat class** (`EvInSeat_SeatMatches` 0x82351978): from the seat
   record's flags:
   - top bit: driver;
@@ -222,6 +249,13 @@ uses 1.42 × the depth as its scale).
   3. the seat class name ("driver", "passenger", "gunner" or "cargo");
   4. the seat;
   5. "enter", "exit" or "transfer".
+- **Who uses it:** hero.lua's `EnterPassengerCallback` (`{ her, 0, "pg",
+  "e" }`) reads the class name and the seat to slide her over to drive.
+- **In the port:** all of this but the late entry and the messages of a
+  climb under way, since a rider takes a seat at once. Vehicles get their
+  template's seats as they are first boarded or asked for. Inferred: a
+  rider whose vehicle has no known seats, or no free one, counts as of the
+  class it was seated as.
 
 **ObjectWinched** (channel 9; `EvWinched_Parse` 0x823520B8, `_Test`
 0x82352190, `_Fire` 0x82352218). Traced; the port already follows it:
@@ -486,15 +520,9 @@ Measured by reading `m2-game` `events.rs` (`check`) and `hijack.rs`
   - It passes a filter's matches as one list, not as separate values.
     The scripts read a list (see the comment there), so check how the
     script-side wrapper packs them before changing it.
-- **Boundary and state kinds:** `Boundary`, `GameStateChange` and
-  `Player` hold while a state is true. On the 360 they fire on a change.
-- **ObjectInSeat:**
-  - The port reads `i` and `o` as instant in and out. On the 360 they are
-    moves between seats.
-  - It ignores the seat letters.
-  - It passes two values, not five.
+- **Boundary:** it holds while a state is true. On the 360 it fires on a
+  change.
 - **Other kinds:**
-  - `ObjectDeath` doesn't take filters 2 and 3.
   - `HumanStateTransition` doesn't take the fourth hash.
   - `ObjectIsReady` and `ObjectIsVisible` stand in with "awake" and the
     world's own visibility.
@@ -514,13 +542,10 @@ Measured by reading `m2-game` `events.rs` (`check`) and `hijack.rs`
 2. Candidates for a non-list filter: props, cars, tanks, helicopters,
    boats and kind 12 in the radius box (256 at most); humans only on foot;
    a vehicle counts for itself and for each matching rider.
-3. `Boundary`, `GameStateChange` and `Player` fire on a change, not while
-   a state holds; `Boundary` passes target, region, "enter"/"exit", and
+3. `Boundary` fires on a change, not while a state holds; it passes target, region, "enter"/"exit", and
    with `still` waits until the target is still.
-4. `ObjectInSeat`: seat letters d/p/g/c/a by the seat record's flags;
-   moves e/x and transfers i (into) / o (out of); the late "got in" for
-   kind-7 riders; pass rider, vehicle, seat name, seat, move name.
-5. `ObjectDeath` filters 2 and 3 on message words 1 and 2;
+4. `ObjectInSeat`: done, but for the late "got in" for kind-7 riders.
+5. `ObjectDeath` filters 2 and 3: done;
    `HumanStateTransition`'s optional fourth hash; `WeaponEvent` and
    `ObjectHealth`'s wildcard hash 0x27DE7135.
 6. Add `ObjectTowed` (as `ObjectWinched`, hashes 0x3FAB092A /

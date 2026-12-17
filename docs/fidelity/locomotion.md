@@ -137,6 +137,37 @@ controller does with too-steep faces; the remaining difference lies in
 the proxy's solver (keep distance 0.05 m, simplex over the planes), which
 is VMX code not read further. Not ported.
 
+In the proxy's own move (0x8217E9D8, its `HkCharProxy_AddSlopePlane` copy
+0x8217E0B8) the laid-flat plane is added only once a timer of the proxy's
+(+0xC4, or +0xC0 while already on) passes 0.3 (0x820BAF0C). What runs
+the timers is not traced.
+
+**What bears a person** (the support check 0x82691450, from the 360 code,
+read from the disassembly; its vector steps are partly inferred). It tries
+a plain step down against every touched face, the laid-flat planes too.
+
+- The faces bear the person if less than 0.99 (0x82053240) of the step is
+  left, and one of those touched has its up part over 0.08 (0x8205371C).
+- A second flag says the person slides, if what is left along the faces is
+  over 0.01 squared (0x8200A72C).
+- The on-ground state (its change, 0x8268D2C0) takes a wanted jump first,
+  and goes into the air only when nothing bears. The in-air state lands
+  as soon as something does (0x8268DAE0).
+
+So between two faces each over the slope limit the step down comes to
+nothing: a person there is on the ground, walks along between them and
+jumps. The port does this in `Physics::move_character` (`held_between`,
+`walk_between`). Rapier's controller alone left a person in a 62 or 70
+degree crevice: 0 m walked in 2 s at 7 m/s, jumps of 0 to 0.13 m. A crease
+rising or falling counts as ground up to the slope limit (inferred).
+
+**A lost step (port only).** On exactly level ground Rapier's controller
+could take the rounding of gravity's push for slipping down a slope and drop
+the rest of the step: 15 steps of 1,440 at 2, 5 and 7 m/s over a level mesh,
+none on a 1% or 5% slope. The locomotion node then read her as standing and
+put the idle clip in for a frame. `Physics::move_character` goes the rest of
+such a step itself.
+
 **States.** A state manager holds five states. The character context
 (`HkCharContext_Ctor` 0x8268D6C8, +0x2D8) switches them
 (`HkCharContext_SetState` 0x8268D7C0):

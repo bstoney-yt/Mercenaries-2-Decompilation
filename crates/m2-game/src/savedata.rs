@@ -77,11 +77,15 @@ end
 "#;
 
 /// The scripts' save data now (`Scripts[bootstrap].GenerateSaveData()`),
-/// as Lua text: `return` it to have it back.
+/// as Lua text: `return` it to have it back. The cheat codes' mark goes
+/// with it, under a key of ours ([`crate::console_cheats::SAVE_KEY`]).
 pub fn generate(lua: &Lua, bootstrap: u32) -> mlua::Result<String> {
     lua.load(WRITER).set_name("=m2-save writer").exec()?;
     lua.load(format!(
-        "return __m2_save_text(Scripts[\"{bootstrap:08x}\"].GenerateSaveData())"
+        "local t = Scripts[\"{bootstrap:08x}\"].GenerateSaveData() \
+         if type(t) == 'table' then t.{} = rawget(_G, '__m2_cheats') end \
+         return __m2_save_text(t)",
+        crate::console_cheats::SAVE_KEY
     ))
     .set_name("=m2-save")
     .eval()
@@ -231,6 +235,54 @@ mod tests {
         .exec()
         .unwrap();
         generate(lua, 1).unwrap()
+    }
+
+    #[test]
+    fn the_cheats_mark_is_saved_once_there_is_one() {
+        let lua = Lua::new();
+        lua.load(
+            "Scripts = { ['00000001'] = { GenerateSaveData = function() return { n = 1 } end } }",
+        )
+        .exec()
+        .unwrap();
+        assert_eq!(generate(&lua, 1).unwrap(), "{\n[\"n\"] = 1.000000,\n}\n");
+        lua.load("__m2_cheats = { bUsed = true }").exec().unwrap();
+        let text = generate(&lua, 1).unwrap();
+        assert!(
+            text.contains("[\"tM2Cheats\"] = {\n[\"bUsed\"] = true,\n},"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn save_data_written_reads_back_the_same() {
+        let lua = Lua::new();
+        lua.load(
+            r#"
+            Sys = { StringToGuid = function(s) return "guid " .. tonumber(s) end }
+            Scripts = { ["00000001"] = { GenerateSaveData = function()
+                local t = { nCash = 25000, sName = "Line one",
+                    tList = { 1, 2.5, true }, fCallback = print, [7] = -0.125 }
+                t.tSelf = t
+                return t
+            end } }
+            "#,
+        )
+        .exec()
+        .unwrap();
+        let text = generate(&lua, 1).unwrap();
+        lua.globals().set("__text", text).unwrap();
+        let (cash, name, second, seven, self_, f): (i64, String, f64, f64, bool, bool) = lua
+            .load(
+                "local t = loadstring('return ' .. __text)() \
+                 return t.nCash, t.sName, t.tList[2], t[7], t.tSelf == nil, t.fCallback == nil",
+            )
+            .eval()
+            .unwrap();
+        assert_eq!(
+            (cash, name.as_str(), second, seven, self_, f),
+            (25000, "Line one", 2.5, -0.125, true, true)
+        );
     }
 
     #[test]

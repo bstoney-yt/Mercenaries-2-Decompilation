@@ -255,7 +255,7 @@ clears the mind's +0x7CC byte, sends the action `Subdue`, and sets flag
 |---|---|---|
 | Contract start, fee, bonuses, fail, retry | Scripts | Scripts run as they are |
 | Kill vs capture pay | Kill half `nCash` (script halving) | From the scripts |
-| Subdue | Prompt hash → `Subdue_Start`; paired `Subdue` action; ends with the attacker's clip | Matches: only from `KnockedDown` `Idle`, she faces them 1 m clear (`Player::start_subdue`), both clips play (`SubdueAttacker` 450c1354, 2.34 s; `SubdueDefender` 8a673369, 2.47 s), it ends with hers; `SUBDUE_SECONDS` only without the clip |
+| Subdue | Prompt hash → `Subdue_Start`; paired `Subdue` action; ends with the attacker's clip | Matches: only from `KnockedDown` `Idle`, she faces them 1 m clear (`Player::start_subdue`), both clips play (`SubdueAttacker` 450c1354, 2.34 s; `SubdueDefender` 8a673369, 2.47 s), it ends with hers |
 | Carry | `Carry_Start`; pair attached with key 0xCBC1EB51; `PickUp` on both | `n.carry(true)`; **invented** pose over the right shoulder |
 | Load | `StowHvt` prompt (kind 18) at a free seat flagged 0x200000 | `StowHvt` at an entrance with a seat no one holds (`ride.rs` `stow_seat`); the press seats the prisoner, not her. The 0x200000 slotless-seat rule is not read |
 | Getting up before the subdue | Time down; prompt taken away | Matches (`knock_down_for`) |
@@ -265,8 +265,7 @@ clears the mind's +0x7CC byte, sends the action `Subdue`, and sets flag
 
 1. Subdue and carry as the 360 does them (GAPS row 38):
    - the engine starts them from the prompt's text hash;
-   - the subdue ends when the attacker's `SubdueAttacker` clip ends
-     (drop `SUBDUE_SECONDS`);
+   - the subdue ends when the attacker's `SubdueAttacker` clip ends;
    - set the subdued flag;
    - carry with the paired `PickUp` action and the attachment, not the
      invented shoulder pose.

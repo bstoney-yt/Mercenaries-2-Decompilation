@@ -131,6 +131,41 @@ For each bus channel, while the bus has unread messages:
   persistent or not. So a persistent `ScriptEvent` hears at most one
   matching post per batch.
 
+A message that comes while its bus is full is dropped. Each bus has its own
+post function, which compares the bus's count with the bus's size:
+
+| Channel | Holds | Read at a time | Post function | Who posts (found so far) |
+|---|---|---|---|---|
+| 0 damage | 1,024 | 32 | 0x82155680 | every damage dealt |
+| 1 deletes | 16,384 | 256 | 0x82256200 | 0x82255FF0, as an object is taken out (`Object.Remove` 0x8232FCA8 and four more) |
+| 2 deaths | 1,024 | 170 | 0x82232558 | 0x82289F40 (killed by damage), 0x8222DF18, 0x824AF290, 0x824B2F10; once a life |
+| 4 seats | 100 | 56 | 0x82174E58 | 33 callers: getting in (type 3), out (7), seat to seat (0xB) |
+| 5 states | 20 | 170 | 0x8221F3E8 | state entered 0x822174A0, left 0x82217578; a player's controls taken 0x824385F8, given up 0x8243A398 |
+| 6 context actions | 10 | 256 | 0x82436DD8 | the action taken |
+| 8 air strikes | 100 | 102 | inside 0x82394890 | a strike ready |
+| 9 winches | 10 | 170 | 0x82198D20 | hooked on 0x82195E58, let go 0x82195FF8 |
+| 10 tows | | 170 | none found | |
+| 11 clip events | 256 | 170 | 0x824102A0 | its callers 0x8240F0E0 and 0x8280F398 hand it bus 0x83209A20 |
+| 13 human commands | 1,024 | 170 | 0x821752B8 | about 65 callers; `HumanActionComplete` hears word 1 = 0xB6741F78 |
+| 14 human states | 1,024 | 85 | 0x824238D0 | a state changed |
+| 15 physics events | 32 | 170 | 0x82161C80 | gates 0x82161460 (fully open, fully closed, stuck, unstuck, only as a moving gate gets there), a vehicle sinking 0x821A7608 (once) |
+| 16 posts | 60 | 256 | 0x823584F8 | `Event.Post` |
+| 17 weapons | 1,024 | 128 | 0x82287110 | taken out, put away, dropped |
+
+A callback runs at once, inside the walk (0x8234B6B0), and a new event goes
+to the head of its channel's list (0x8234A610). So what a callback makes
+can be heard in the same frame:
+
+- An event on a later channel, the polled one included, is tested this
+  frame. A timer made by a bus or post callback counts this frame's time
+  (0x82355480).
+- A post made by a bus or post callback is heard this frame: the dispatch
+  reads channel 16 until it is empty.
+- An event on the channel being walked hears that channel's next batch, if
+  there is one this frame.
+- An event on an earlier channel, and anything a polled callback makes or
+  posts, waits for the next frame.
+
 The polled channel (7) is last. Each event in it is tested once, with the
 frame time, and fires if its test passes.
 
@@ -206,6 +241,13 @@ clock object at `*0x8313418C` holds them:
 - Callbacks run channel by channel in the order above, newest first in
   each channel, the posts then the polled kinds last.
 - `Event.Post` holds 60 a frame.
+- A callback runs as its event fires, inside the walk, so what it makes or
+  posts can be heard the same frame, by the rules above.
+- Every bus kind the port has is told message by message, from a queue of
+  its channel's size, read in its channel's batches (the table above). A
+  message is posted where the thing happens, so what is undone before the
+  next update is heard both ways, and what already holds when an event is
+  made does not fire it.
 - `TimerRelative`'s second parameter true counts real time.
 - Create's last argument true keeps the event through a level load
   (`Events::drop_unkept`).
@@ -217,17 +259,21 @@ Still different:
   `ShowSaveIcon`, `HideSaveIcon`) stay `Event` names. On the 360 they
   are the engine's own GUI event tables (`EventType`), which
   `Widget:SetEventHandler` files under `WidgetManager.WidgetEventIndex`.
-- The port checks each event against the world once an update before
-  any callback runs. The 360 tests each bus message, so a persistent
-  event fires once per message, and an event a callback makes on a
-  later channel is tested the same frame.
+- `AirstrikeDeliveryReady` and the gates' opening, sticking and coming
+  loose are not posted (no script in vz.wad waits for the first; the
+  port's gates open and shut at once), and nothing was found that posts
+  to the tow bus on the 360 itself.
+- A rider takes a seat at once, so the seat messages for a climb begun,
+  refused or finished (types 1, 2, 5, 6, 9, 10 and 0x11) are not posted
+  ([script-event-kinds.md](script-event-kinds.md)).
+- A death names who did it only when that is the player, and never what it
+  was hurt with: rounds and blasts are no objects of the scripts' here.
 - The port has no level load and no pause yet: nothing calls
   `drop_unkept`, and the mission passes one clock for both timers.
 
 ## Still open
 
-- What each bus is (only the event bus 0x835A7A10 is known), and the
-  message layouts the tests read.
+- What posts to the tow bus, and the buses' message words no test reads.
 - The test and argument slots of the kinds the port does not yet cite.
 - What 0x8230B2E0 runs before the events each frame (likely the script
   coroutines).
