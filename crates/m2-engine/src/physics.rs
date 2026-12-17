@@ -888,6 +888,19 @@ fn whole_bodies(p: &Phy2, off: impl Fn(usize) -> bool) -> Vec<usize> {
 }
 
 impl Loose {
+    /// One that comes loose as `piece` alone, which moves no nodes.
+    pub fn single(piece: LoosePiece) -> Self {
+        Self {
+            mass: piece.mass,
+            pieces: vec![piece],
+            breaks: false,
+            intact: None,
+            rest: Vec::new(),
+            owner: Vec::new(),
+            flying: Vec::new(),
+        }
+    }
+
     /// How `model` comes loose by its `PHY2` `p`; `None` unless a body of
     /// it moves.
     fn of(model: &Model<'_>, p: &Phy2) -> Option<Self> {

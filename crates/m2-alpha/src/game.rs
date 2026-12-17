@@ -1674,72 +1674,49 @@ impl Game {
                         && self.combat.manned.is_none()
                         && scene.flights.within(player.character.position).is_none())
                     .then(|| {
-                        self.placed.emplacement_near(
+                        self.placed.in_search(
                             &scene.props,
                             &world.index.template_db,
                             player.character.position,
+                            player.eye(),
+                            player.camera_forward(),
                         )
                     })
-                    .flatten()
-                    .map(|mut m| {
-                        m.barrel = crate::placed::barrel(scene.source.as_mut(), &scene.props, &m);
-                        m
-                    });
+                    .flatten();
                     // Its seat data: got on through its entrance as a
                     // vehicle is (gathered and picked with theirs, and the
                     // ladders'), manned from its seat's hardpoint, turned
                     // and tilted within its seat's `Turret`.
-                    let points = manning.as_ref().and_then(|m| {
-                        crate::placed::seat_points(
-                            scene.source.as_mut(),
-                            &scene.props,
-                            &world.index.template_db,
-                            m,
-                        )
-                    });
+                    let points = manning.as_ref().and_then(|m| m.1);
                     let her = player.character.position;
-                    let manning = match (manning, points) {
-                        (Some(mut m), Some(p)) => m2_engine::seats::in_search(
-                            her,
-                            player.eye(),
-                            player.camera_forward(),
-                            p.entrance,
-                            p.use_distance,
-                            m2_engine::seats::SEARCH_PAD,
-                        )
-                        .then(|| {
-                            if let Some(t) = p.turret {
-                                m.yaw = t.yaw;
-                                m.pitch = t.pitch;
-                                m.turret = crate::placed::turret(
-                                    scene.source.as_mut(),
-                                    &scene.props,
-                                    &m,
-                                    t,
+                    let manning = manning.map(|(mut m, _)| {
+                        m.barrel = crate::placed::barrel(scene.source.as_mut(), &scene.props, &m);
+                        let Some(p) = points else {
+                            return m;
+                        };
+                        if let Some(t) = p.turret {
+                            m.yaw = t.yaw;
+                            m.pitch = t.pitch;
+                            m.turret =
+                                crate::placed::turret(scene.source.as_mut(), &scene.props, &m, t);
+                            if m.turret.is_none() {
+                                eprintln!(
+                                    "placed: emplaced gun {:#x}: its turret's bones are not on its model: it doesn't turn",
+                                    m.entity
                                 );
-                                if m.turret.is_none() {
-                                    eprintln!(
-                                        "placed: emplaced gun {:#x}: its turret's bones are not on its model: it doesn't turn",
-                                        m.entity
-                                    );
-                                }
                             }
-                            m.seat = Some(p.seat);
-                            m.seat_link = Some(p.seat_link);
-                            m
-                        }),
-                        (m, _) => m,
-                    };
-                    let gun =
-                        points
-                            .filter(|_| manning.is_some())
-                            .map(|p| m2_engine::seats::Candidate {
-                                vehicle: EMPLACED,
-                                distance_sq: her.distance_squared(p.entrance),
-                                use_distance: p.use_distance,
-                                upright: true,
-                                offered: true,
-                            });
+                        }
+                        m.seat = Some(p.seat);
+                        m.seat_link = Some(p.seat_link);
+                        m
+                    });
+                    let gun = points.map(|p| m2_engine::seats::Candidate {
+                        vehicle: EMPLACED,
+                        distance_sq: her.distance_squared(p.entrance),
+                        use_distance: p.use_distance,
+                        upright: true,
+                        offered: true,
+                    });
                     let ends = if player.driving.is_none() {
                         self.ladders.gathered(
                             &world.index,
@@ -3733,6 +3710,7 @@ impl Game {
         self.drop_pickups();
         // What the state layers place, as they come and go.
         if let Some(world) = &self.scene.world {
+            self.placed.follow(&mut self.scene.props, &world.physics);
             let new = self.placed.sync(
                 &self.scene.props,
                 &mut self.scene.flights,
@@ -4467,8 +4445,14 @@ impl Game {
                     },
                     None if self.combat.manned.is_none() => self
                         .placed
-                        .emplacement_near(&self.scene.props, db, p.character.position)
-                        .map(|m| {
+                        .in_search(
+                            &self.scene.props,
+                            db,
+                            p.character.position,
+                            p.eye(),
+                            p.camera_forward(),
+                        )
+                        .map(|(m, _)| {
                             (
                                 word(USE, "Use %s")
                                     .replace("%s", &shown_name(db, strings, m.template, None)),
