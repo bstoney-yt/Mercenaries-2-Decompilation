@@ -1124,6 +1124,23 @@ impl Props {
         );
     }
 
+    /// Tests: `entity` shown at `at` as a box 1 m across of 100 kg that
+    /// comes loose as one.
+    #[cfg(test)]
+    pub(crate) fn show_loose_for_test(&mut self, physics: &mut Physics, entity: u32, at: Vec3) {
+        let half = Vec3::splat(0.5);
+        let mut shape = CollisionShape::cuboid(half);
+        let piece = m2_engine::LoosePiece::block(None, Vec3::ZERO, half, 100.0);
+        shape.loose = Some(Arc::new(Loose::single(piece)));
+        physics.add_static(StaticKey::Entity(entity), &shape, at, Quat::IDENTITY);
+        self.show_for_test(entity, at);
+        let model = self.shown[&entity].model;
+        let Some(Some(m)) = self.models.get_mut(&model) else {
+            unreachable!()
+        };
+        m.collision = Some(shape);
+    }
+
     /// Holds `entity`, standing on a scripts' vehicle's load bed, without
     /// collision of its own until it is loaded ([`load`](Self::load)): the
     /// vehicle settles and sleeps under it rather than against it. From
