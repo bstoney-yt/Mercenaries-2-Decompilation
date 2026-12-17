@@ -6478,9 +6478,9 @@ impl Physics {
     /// own, so the pieces of one break-up meet each other too; light ones
     /// of two break-ups don't ([`rubble_sub_system`]).
     ///
-    /// Stand-in: the weight that makes a piece light is `piece`'s here,
-    /// its template's where that gives one; the 360 takes its `PHY2`
-    /// body's.
+    /// `tonnes` is what its `PHY2` body weighs (0x8220A760 asks the physics
+    /// resource), which decides whether it is light, whatever its template
+    /// says it weighs (`piece`'s mass).
     ///
     /// A piece under [`SMALL_PIECE`] across has no body at all
     /// ([`add_small_piece`](Self::add_small_piece)).
@@ -6491,6 +6491,7 @@ impl Physics {
         velocity: Vec3,
         spin: Vec3,
         parent: u32,
+        tonnes: f32,
     ) -> DebrisId {
         if piece.is_small() {
             // It starts at its parent's velocity: a building's or a
@@ -6500,7 +6501,7 @@ impl Physics {
             return self.add_small_piece(piece, at, Vec3::ZERO);
         }
         let id = self.add_debris(piece, at, velocity, spin);
-        let sub = rubble_sub_system(parent, piece.mass / 1000.0);
+        let sub = rubble_sub_system(parent, tonnes);
         let colliders = self.debris[id.0]
             .and_then(|h| self.world.bodies.get(h))
             .map(|b| b.colliders().to_vec())
@@ -19847,6 +19848,7 @@ mod tests {
             Vec3::X * 7.0,
             Vec3::Y * 5.0,
             1,
+            0.1,
         );
         // Started moving (a parent that moved): it keeps that across.
         let d = p.add_small_piece(&chip(0.12), Mat4::from_translation(Vec3::Y * 2.0), Vec3::X);
@@ -19895,6 +19897,7 @@ mod tests {
             Vec3::Y * 3.0,
             Vec3::X * 0.5,
             1,
+            9.6,
         );
         for _ in 0..240 {
             p.step(DT);
