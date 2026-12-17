@@ -726,6 +726,10 @@ impl Support {
     /// From the 360 code: their layers (the GUI overlay's, priority 0x15,
     /// and the satellite's, 0x17 and 0x18) lie over the cinematic one
     /// (0x12). A designator in her hands is the on-foot layer's, below it.
+    /// The on-foot layer (0x0E) lies below them too and gets only the
+    /// buttons they leave (0x824386F0), and the menu claims the face
+    /// buttons (mask 0x101FFE, 0x82374E98): so with one open the use key
+    /// starts no hijack and takes no context action.
     pub fn keeps_keys(&self) -> bool {
         self.phase == Phase::Menu || self.looking().is_some()
     }

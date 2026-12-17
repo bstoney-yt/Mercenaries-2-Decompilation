@@ -302,6 +302,9 @@ struct Options {
     /// `--sunk-exit-check`: she gets out of cars partly or wholly under
     /// the ground and must not end up under it ([`sunk_exit_check`]).
     sunk_exit_check: bool,
+    /// `--menu-use-check`: the use key beside a hijackable vehicle with
+    /// the support menu open, then shut ([`menu_use_check`]).
+    menu_use_check: bool,
     /// `--no-blast-check`: a chain cannon's round (no blast) fired at a
     /// soldier ([`no_blast_check`]).
     no_blast_check: bool,
@@ -1114,6 +1117,10 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
             }
             "--sunk-exit-check" => {
                 o.sunk_exit_check = true;
+                o.drive = true;
+            }
+            "--menu-use-check" => {
+                o.menu_use_check = true;
                 o.drive = true;
             }
             "--pipelines-check" => o.pipelines_check = true,
@@ -7581,6 +7588,7 @@ fn mission_for_screenshot(
                 if !h.loading()
                     && on_foot
                     && intent.use_pressed
+                    && !game.support.keeps_keys()
                     && hijack_use.is_none_or(|u| i > u + (3.0 / tick) as u32)
                     && let Some((label, d)) = near(&*game)
                 {
@@ -8949,6 +8957,64 @@ fn people_watch(game: &Game, second: usize) {
         counts.join(", "),
         near.join("; ")
     );
+}
+
+/// `--menu-use-check` (it turns on `--drive`): beside a hijackable vehicle
+/// with her support menu open she presses the use key, as a player does;
+/// then the same with it shut. `PASS` when the first press takes the
+/// menu's item and starts no hijack and the second starts it; else
+/// `FAIL`. Before (2026-12-17) the first started the hijack.
+fn menu_use_check(game: &mut Game, install: &Install, options: &Options, tick: f32) {
+    let mut hijacks = hijack::Hijacks::start(install, options.hijack_crew.clone());
+    let mut input = Input::default();
+    let config = Config::default();
+    let waited = Instant::now();
+    while hijacks.loading() && waited.elapsed() < Duration::from_secs(120) {
+        hijacks.tick(game, &mut input, tick);
+        game.step(Intent::default(), tick);
+    }
+    let beside = hijack::beside(game, &mut hijacks, options.vehicle.as_deref());
+    let mut steps = |game: &mut Game, hijacks: &mut hijack::Hijacks, keys: &[Action], n: u32| {
+        for &k in keys {
+            input.button(k, true);
+            input.button(k, false);
+        }
+        for _ in 0..n {
+            hijacks.tick(game, &mut input, tick);
+            game.tick(&mut input, &config.camera, false, tick);
+        }
+    };
+    steps(game, &mut hijacks, &[], 60);
+    let (Some(i), Some(_)) = (beside, hijacks.view()) else {
+        eprintln!("menu-use-check: FAIL no hijack in her reach");
+        return;
+    };
+    game.support.grant(support::Kind::SatelliteBomb, 1, None);
+    let menu = Intent {
+        trigger: combat::Trigger {
+            support: true,
+            ..Default::default()
+        },
+        ..Intent::default()
+    };
+    game.step(menu, tick);
+    steps(game, &mut hijacks, &[], 5);
+    let opened = game.support.phase == support::Phase::Menu;
+    steps(game, &mut hijacks, &[Action::Use], 5);
+    let (early, taken) = (
+        hijacks.running(),
+        game.support.phase != support::Phase::Menu,
+    );
+    steps(game, &mut hijacks, &[Action::Rifle], 30);
+    let shut = game.support.phase == support::Phase::Idle;
+    steps(game, &mut hijacks, &[Action::Use], 5);
+    let started = hijacks.running();
+    let ok = opened && !early && taken && shut && started;
+    eprintln!(
+        "menu-use-check: beside the {}: menu open {opened}; use with it open: item taken {taken}, hijack started {early}; menu shut {shut}; use with it shut: hijack started {started}",
+        game.scene.vehicles[i].spec.label
+    );
+    eprintln!("menu-use-check: {}", if ok { "PASS" } else { "FAIL" });
 }
 
 /// With `--screenshot --drive --hijack`: puts her beside the nearest
@@ -10576,6 +10642,13 @@ fn drive_for_screenshot(
     }
     if options.sunk_exit_check {
         sunk_exit_check(game, tick);
+        return Ok(());
+    }
+    if options.menu_use_check {
+        let Some(install) = &install else {
+            anyhow::bail!("--menu-use-check needs the game (--install)");
+        };
+        menu_use_check(game, install, options, tick);
         return Ok(());
     }
     if options.no_blast_check {

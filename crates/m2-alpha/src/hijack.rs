@@ -830,7 +830,10 @@ impl Hijacks {
             // The use key, or the grappling hook having pulled her to a
             // helicopter's entrance ([`crate::grapple`]).
             let handed = std::mem::take(&mut game.grapple_handoff);
-            if self.near.is_some() && (handed || input.take_pressed(Action::Use)) {
+            // With the support menu or view up the key is theirs, and
+            // she starts nothing.
+            let hers = !game.support.keeps_keys();
+            if self.near.is_some() && (handed || (hers && input.take_pressed(Action::Use))) {
                 self.begin(game);
             } else if handed {
                 eprintln!("grapple: no hijack in reach at the entrance");
