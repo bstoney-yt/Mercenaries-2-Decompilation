@@ -6055,7 +6055,7 @@ impl Game {
                     return;
                 };
                 let hooked =
-                    cargo.is_some_and(|c| self.winches.attach(&mut world.physics, heli, &c));
+                    cargo.is_some_and(|c| self.winches.attach_under(&mut world.physics, heli, &c));
                 if hooked {
                     eprintln!("winch: the delivery's {guid:#x} hangs on its cable at {at:.1}");
                     self.scene.flights.cabled(guid, id);

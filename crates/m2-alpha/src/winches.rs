@@ -308,6 +308,38 @@ impl Winches {
         hook_on(physics, w, cargo)
     }
 
+    /// [`attach`](Self::attach) for a vehicle made for the cable (a
+    /// delivery's): first put with the point it hangs from at the hook and
+    /// going as `carrier` goes. A cable carrying a load further off than it
+    /// is long counts as stretched and lets go after 0.2 s (0x82198308): the
+    /// AMX30, put by the top of its box, hung 7.0 m down 5.1 m of cable and
+    /// fell as soon as it was there (#1525).
+    pub fn attach_under(
+        &mut self,
+        physics: &mut Physics,
+        carrier: VehicleId,
+        cargo: &Cargo,
+    ) -> bool {
+        // Found before it is moved: its shapes follow its body only at the
+        // next step.
+        let moved = match (cargo.id, self.hook(physics, carrier)) {
+            (Load::Vehicle(id), Some(hook)) => hang_point(physics, cargo, hook)
+                .zip(physics.vehicle_transform(id))
+                .map(|(at, t)| (id, t, hook - t.transform_point3(at))),
+            _ => None,
+        };
+        if !self.attach(physics, carrier, cargo) {
+            return false;
+        }
+        if let Some((id, t, by)) = moved {
+            let (_, turn, place) = t.to_scale_rotation_translation();
+            let going = physics.vehicle_velocity(carrier);
+            physics.place_vehicle(id, place + by, turn);
+            physics.set_vehicle_velocity(id, going);
+        }
+        true
+    }
+
     /// As [`attach`](Self::attach), a loose body (a delivery's crate) hooked
     /// at `at` in its own space: 0x82195C30 takes any object with a
     /// physics body. Out and with seven links or more, it lets go of what
@@ -754,6 +786,22 @@ mod tests {
         assert_eq!(ws.carrier_of(load2), None);
         assert_eq!(ws.by_vehicle[&id].empty, 0.0);
         assert_eq!(ws.take_dropped(), vec![(id, load2)]);
+        assert!(ws.take_dropped().is_empty());
+        // A load made for the cable is brought to the hook, wherever it was
+        // put (#1525: hung 2 m past the cable's end, it came off it).
+        p.remove_vehicle(load2);
+        let far = p.add_vehicle(&spec, hook - Vec3::Y * (top + 2.5) + Vec3::X, 0.0);
+        let cargo = Cargo {
+            id: Load::Vehicle(far),
+            points: Vec::new(),
+            carriable: true,
+        };
+        assert!(ws.attach_under(&mut p, id, &cargo));
+        for _ in 0..60 {
+            ws.step(&mut p, 1.0 / 60.0, &[]);
+            p.step_frame(1.0 / 60.0);
+        }
+        assert_eq!(ws.carrier_of(far), Some(id));
         assert!(ws.take_dropped().is_empty());
         // Only from a helicopter the player is in does it land hard.
         assert!(lands_hard(id, Some(id)));
