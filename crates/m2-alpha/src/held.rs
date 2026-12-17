@@ -244,6 +244,9 @@ pub struct Moves {
     /// `KnockDown`: the fall into a knockdown, whose end leads to
     /// `KnockedDown` `Idle` ([`crate::combat::KnockedHer::entering`]).
     pub knockdown: Option<usize>,
+    /// Out of an overturned vehicle: `Prone` `CrawlExitVehicle`, looped
+    /// as she slides, and `CrawlExitVehicleGetup`, once, where she ends.
+    pub crawl_out: [Option<usize>; 2],
     /// Carrying someone: standing, walking and running, the `Carrying`
     /// locomotion node's gaits ([`hero_action::CARRY_GAITS`]).
     pub carrying: [Option<usize>; 3],
@@ -681,6 +684,11 @@ pub fn resolve(
         knockdown: table::action_handle(actions, "Upright", "KnockDown")
             .and_then(|h| table::handle_clip_or_stand_in(t, h, who, table::RIFLE, fits))
             .and_then(|p| index(p.clip)),
+        crawl_out: ["CrawlExitVehicle", "CrawlExitVehicleGetup"].map(|a| {
+            let h = table::action_handle(actions, "Prone", a)?;
+            let p = table::handle_clip(t, h, who, table::RIFLE, fits)?;
+            index(p.clip)
+        }),
         // The carry's rows name no class and no one.
         carrying: hero_action::CARRY_GAITS.map(|h| {
             let p = table::handle_clip(t, h, who, table::RIFLE, fits)?;
@@ -771,6 +779,7 @@ pub(crate) mod tests {
             fall_impacts: [None, None],
             pickup: Some(9),
             knockdown: None,
+            crawl_out: [None, None],
             carrying: [Some(20), Some(21), Some(22)],
             grapple: [None, None],
             bash_layers: None,

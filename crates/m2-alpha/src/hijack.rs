@@ -1755,7 +1755,9 @@ impl Hijacks {
             None => self.seats[&key],
         };
         // Getting in or out by the clips.
-        if game.boarding.as_ref().is_some_and(|b| b.vehicle == i) && self.board(game, i, dt) {
+        if game.boarding.as_ref().is_some_and(|b| b.vehicle == i)
+            && (crawl_step(game, dt) || self.board(game, i, dt))
+        {
             return;
         }
         // What she did on foot stops (Player::update, which would end it,
@@ -2789,6 +2791,80 @@ fn load(game: &mut Game, hash: u32) -> Option<Clip> {
         .asset(hash, ANIMATION_TYPE)
         .ok()?;
     Clip::parse(&bytes).ok()
+}
+
+/// A step of her crawl out of an overturned vehicle
+/// ([`crate::boarding::Boarding::crawl`]): slid along her way with
+/// `Prone` `CrawlExitVehicle` looping (0x8239F010), facing along it; at
+/// its end she is out and gets up ([`crate::combat::Combat`]). False when
+/// she isn't crawling, or has no clip for it (left to run out).
+fn crawl_step(game: &mut Game, dt: f32) -> bool {
+    let Some(mut b) = game.boarding.clone() else {
+        return false;
+    };
+    let Some(way) = &mut b.crawl else {
+        return false;
+    };
+    let first = way.gone == 0.0;
+    let there = way.step(dt);
+    let (at, yaw) = way.at();
+    let end = way.to;
+    let scene = &mut game.scene;
+    let (Some(p), Some(world)) = (scene.player.as_mut(), scene.world.as_ref()) else {
+        return false;
+    };
+    p.off_foot();
+    let (Some((_, rig)), Some(clip)) = (p.model.as_mut(), p.moves.crawl_out[0]) else {
+        return false;
+    };
+    let forward = rig
+        .locomotion
+        .as_ref()
+        .map_or(m2_math::glam::Vec2::Y, |l| l.forward);
+    let facing = yaw + forward.x.atan2(forward.y);
+    if there {
+        crate::game::get_out_at(
+            &world.physics,
+            &scene.vehicles[b.vehicle],
+            b.seat,
+            p,
+            end,
+            facing,
+        );
+        p.seated = false;
+        p.seat_frame = None;
+        p.crawled_out = true;
+        game.boarding = None;
+        game.ride = None;
+        return true;
+    }
+    if first {
+        let action = m2_engine::blend::action::CRAWL_EXIT_VEHICLE;
+        rig.animator.play_action(clip, false, action);
+        let pose = rig.animator.pose(&rig.skeleton, &rig.clips);
+        let pelvis = rig
+            .skeleton
+            .pelvis()
+            .map(|n| rig.skeleton.model_matrices(&pose)[n].w_axis.y);
+        eprintln!(
+            "crawl: clip {:08x}, pelvis {pelvis:.2?} m up, at {:?} times its speed",
+            rig.clips[clip].hash,
+            rig.time_scales.get(&rig.clips[clip].hash)
+        );
+    }
+    // The clip's row plays it at its own rate (1.5).
+    let rate = rig.time_scales.get(&rig.clips[clip].hash);
+    rig.animator
+        .advance(dt * rate.map_or(1.0, |r| r.0).max(0.0));
+    let turn = m2_math::glam::Quat::from_rotation_y(yaw);
+    p.facing = facing;
+    p.seat_frame = Some(Mat4::from_rotation_translation(turn, at));
+    p.character.position = at;
+    p.character.velocity = Vec3::ZERO;
+    p.seated = true;
+    b.unplayed = 0.0;
+    game.boarding = Some(b);
+    true
 }
 
 /// Her right hand's height below the pistol, metres, in her first clip

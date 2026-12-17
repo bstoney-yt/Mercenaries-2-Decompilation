@@ -75,6 +75,20 @@ now given to these functions in the project's Ghidra database
     spot as they leave (0x822A2648 -> 0x8229A8D8), which fails more than
     0.6 m under the terrain, and then takes the search's place. The
     crawl (0x822A1A28) takes the search's place at once.
+- Traced: **the crawl out of an overturned vehicle** (kind 1, picked when
+  the vehicle's up.y is under 0.5, 0x822A2B60). `Rider_BeginExit`
+  0x822A1A28 takes the rider out of the seat, stops the character
+  controller and runs the search; nothing found, the rider is placed at
+  once (0x822A13D0).
+  - `ExitSlide_Make` 0x8239ECB0 keeps the search's start (the box centre
+    on the ground), the way and its length.
+  - `ExitSlide_Step` 0x8239F010 plays stance `Prone` action
+    `CrawlExitVehicle` on its first frame, then moves the rider along at
+    2.25 m/s (0x82B7C0FC), facing along the way.
+  - `ExitSlide_Finish` 0x8239EDA8 stands them there, the controller on.
+    From samples (the human state table): `Stand` leads to `Prone`
+    `CrawlExitVehicleGetup`, whose `Complete` leads to `Upright` `Idle`.
+  - From samples: the crawl's row in the on-foot table plays at 1.5.
 - Traced: `AiAct_FullBrake` 0x822ADDB8 posts brake (0x55B8E0A1) = 1.0
   to the vehicle control queue ([ai-driving.md](ai-driving.md)).
 - Traced: `Rider_ParentIsHelicopterOnly` 0x822A6A00: the object a rider
@@ -113,7 +127,8 @@ now given to these functions in the project's Ghidra database
 |---|---|---|
 | AI helicopter idling | move, circle within 6 m of a radius, hover with random inputs every 0.5 s | `heli_pilot::HeliPilot::idle` (2026-12-09); a pursuit gunship that has not seen her for 30 s (her record gone, no target, so `HeliIdle` in place of `HeliAttack`) flies to where it last saw her and hovers (`gunships::lost_her`); no circle yet (it has no target then) |
 | Leaving an entrance | fall from 3 m up; snap to ground from 0.1 m | her exit (2026-12-09): `seats::leave_entrance`; people put out still stand by the door |
-| Exit under the terrain | not clear more than 0.6 m under it; the search's place, lifted onto the terrain | her exits and people's (2026-12-17): `seats::under_terrain`, `seats::lifted`. Not ported: the crawl always taking the search's place, the search's own drop onto the ground and its steepness test, the water test |
+| Exit under the terrain | not clear more than 0.6 m under it; the search's place, lifted onto the terrain | her exits and people's (2026-12-17): `seats::under_terrain`, `seats::lifted`. The search's own drop onto the ground and its steepness test are ported for the crawl only (next row). Not ported: the water test |
+| Out of an overturned vehicle (kind 1, Crawl) | slides from under the vehicle's middle to the search's place at 2.25 m/s, crawling, then gets up there | hers (2026-12-17): `game::crawl_way` (the search, with its sweeps, drop and steepness test), `seats::Crawl`, `Boarding::crawl`, `--crawl-exit-check`; people put out stand at the search's place at once. No place found: out as from any exit. Not ported: the clear test again at the slide's end |
 
 ## Port checklist
 
