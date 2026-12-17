@@ -117,12 +117,19 @@ struct Drop {
     /// The least height of its underside over the ground before it let
     /// go, m.
     least: f32,
+    /// How far it had come after 5 s, m.
+    after_5_s: f32,
 }
 
 /// Ground at 0 up to `z` 100, then `lower` m under it; the helicopter at
 /// `start` over the origin facing +z, `cargo` on 7 links of cable; the
 /// point 150 m ahead on the low ground.
 fn fly(cargo: Cargo, careless: bool, lower: f32, start: f32) -> Drop {
+    fly_on(MIN_LINKS_TO_HOOK, cargo, careless, lower, start)
+}
+
+/// [`fly`] with `links` of cable out.
+fn fly_on(links: usize, cargo: Cargo, careless: bool, lower: f32, start: f32) -> Drop {
     let mut p = Physics::new();
     for (key, top, z0, z1) in [(1, 0.0, -500.0, 100.0), (2, -lower, 100.0, 800.0)] {
         p.add_static(
@@ -141,10 +148,8 @@ fn fly(cargo: Cargo, careless: bool, lower: f32, start: f32) -> Drop {
     let mut pilot = HeliPilot::new(spec.tuning.pilot.unwrap(), &spec.tuning.flight_ai.unwrap());
     let (lo, hi) = spec.hull;
     let size = (hi.y - lo.y, (hi.x - lo.x).max(hi.z - lo.z));
-    let cable = p
-        .add_cable(heli, Vec3::ZERO, LINK_RADIUS, LINK_MASS)
-        .unwrap();
-    p.cable_pay_out(cable, MIN_LINKS_TO_HOOK);
+    let cable = p.add_cable(heli, Vec3::ZERO, LINK_RADIUS).unwrap();
+    p.cable_pay_out(cable, links);
     let hook = p.cable_hook(cable).unwrap();
     let crate_half = Vec3::new(0.6, 0.5, 0.6);
     // The load's body and how far its underside is under its origin.
@@ -177,6 +182,7 @@ fn fly(cargo: Cargo, careless: bool, lower: f32, start: f32) -> Drop {
         let_go: None,
         lands: None,
         least: f32::INFINITY,
+        after_5_s: 0.0,
     };
     for i in 0..(LONGEST / DT) as usize {
         let m = p.vehicle_transform(heli).unwrap();
@@ -197,6 +203,9 @@ fn fly(cargo: Cargo, careless: bool, lower: f32, start: f32) -> Drop {
         pilot.airborne = p.helicopter_airborne(heli).unwrap_or(true);
         let ground = p.ground_under(heli, at);
         pilot.sense(at, turn, v, ground, DT);
+        if i as f32 * DT <= 5.0 {
+            drop.after_5_s = at.z;
+        }
         if i > 120 {
             drop.least = drop.least.min(at.y + lo.y - ground_at(at.z));
         }
@@ -253,6 +262,30 @@ fn a_careless_crate_drop_10_m_down_keeps_off_the_ground() {
     assert!(d.least > 1.0, "{d:?}");
 }
 
+// VzaCon001's crate (#1524, #1525: "it's flying so slow"): on the 360 its
+// Alouette comes 149 m and 83 m down, is 56 m on after 5 s, within 5 m of
+// the point after 11.6 s and its crate rests at 12.7 s (Xenia, read every
+// 0.25 s). With all of the cable's 31 links at the hook's 320 kg ours flew
+// at 1.6 m/s.
+#[test]
+fn a_delivery_on_its_whole_cable_takes_as_long_as_the_360_s() {
+    let links = crate::winch::Winch::new(&Default::default()).max_links;
+    for cargo in [Cargo::Crate, Cargo::Vehicle] {
+        let d = fly_on(links, cargo, false, 22.6, 60.0);
+        eprintln!("{links} links: {d:?}");
+        careful_kept(&d);
+        if matches!(cargo, Cargo::Crate) {
+            let (t, _) = d.let_go.unwrap();
+            assert!((11.5..14.0).contains(&t), "{t} s, {d:?}");
+            assert!((50.0..60.0).contains(&d.after_5_s), "{d:?}");
+        } else {
+            // The 1,000 kg jeep: no 360 figure; the pilot's stick is less
+            // (0x822BCDC8).
+            assert!(d.let_go.unwrap().0 < 25.0, "{d:?}");
+        }
+    }
+}
+
 #[test]
 fn a_careful_crate_drop_lets_go_within_2_m() {
     let d = fly(Cargo::Crate, false, 10.0, 60.0);
@@ -287,9 +320,7 @@ fn a_hung_vehicle_with_a_turret_is_passed_whole() {
     let mut p = Physics::new();
     let spec = alouette();
     let heli = p.add_vehicle_turned(&spec, Vec3::new(0.0, 60.0, 0.0), Quat::IDENTITY);
-    let cable = p
-        .add_cable(heli, Vec3::ZERO, LINK_RADIUS, LINK_MASS)
-        .unwrap();
+    let cable = p.add_cable(heli, Vec3::ZERO, LINK_RADIUS).unwrap();
     p.cable_pay_out(cable, MIN_LINKS_TO_HOOK);
     let hook = p.cable_hook(cable).unwrap();
     let tank = super::tests::gun_tank();
@@ -346,7 +377,7 @@ fn a_pilots_sweep_passes_what_it_starts_inside() {
     );
 }
 
-/// A helicopter (`ai` flying it or the player) at full lift for 4 s with
+/// A helicopter (`ai` flying it or the player) climbing for 4 s with
 /// its winch half a metre under its belly, its cable starting in a thin
 /// slab of ground: its height and its hook's.
 fn lift_from_under(ai: bool) -> (f32, Vec3) {
@@ -362,14 +393,14 @@ fn lift_from_under(ai: bool) -> (f32, Vec3) {
     p.set_ai_pilot(heli, ai);
     p.start_rotor(heli);
     let cable = p
-        .add_cable(heli, Vec3::new(0.0, -0.55, 0.0), LINK_RADIUS, LINK_MASS)
+        .add_cable(heli, Vec3::new(0.0, -0.55, 0.0), LINK_RADIUS)
         .unwrap();
     p.cable_pay_out(cable, MIN_LINKS_TO_HOOK);
     for _ in 0..240 {
         p.pilot_helicopter(
             heli,
             PilotStick {
-                lift: 1.0,
+                lift: 0.3,
                 ..PilotStick::default()
             },
         );
@@ -459,9 +490,7 @@ fn pick_up(start: Vec3, stands: Vec3) -> (Option<f32>, Option<(f32, f32)>) {
     let params = WinchParams::default();
     let mut winch = Winch::new(&params);
     winch.state = WinchState::Deployed;
-    let cable = p
-        .add_cable(heli, Vec3::ZERO, LINK_RADIUS, LINK_MASS)
-        .unwrap();
+    let cable = p.add_cable(heli, Vec3::ZERO, LINK_RADIUS).unwrap();
     let mut held: Option<(f32, DebrisId)> = None;
     for i in 0..(LONGEST / DT) as usize {
         let t = i as f32 * DT;

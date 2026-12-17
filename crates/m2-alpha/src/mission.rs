@@ -13452,6 +13452,7 @@ mod tests {
             name: "Assault Rifle".into(),
             model: Some(model),
             class: Some(name_hash("Rifle")),
+            clip_name: None,
             semi: false,
             rate_of_fire: 600.0,
             aim_ai: 15f32.to_radians(),

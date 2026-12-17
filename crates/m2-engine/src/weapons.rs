@@ -58,6 +58,10 @@ const FALLOFF_FAR: u32 = 0x1d98_7340;
 const SPAWNS: u32 = 0x7461_c0cd;
 /// `Equipment`'s carry class (`Rifle`, `Pistol`, `Rocket`, `Grenade`).
 const CLASS: u32 = 0xd641_1a49;
+/// `Equipment`'s own name for its clips (@8, the field's name not
+/// recovered): what the 360's query fills the on-foot table's
+/// `PrimaryEquipmentName` with (828011C0).
+const CLIP_NAME: u32 = 0xf287_50ba;
 /// `HomingProjectile`'s turn rate (degrees a second) and the widest angle
 /// off its nose it keeps a target in (degrees).
 const TURN_SPEED: u32 = 0xcefb_c415;
@@ -523,6 +527,10 @@ pub struct WeaponSpec {
     pub model: Option<u32>,
     /// `Equipment`'s carry class: `Rifle`, `Pistol`, `Rocket` (name hash).
     pub class: Option<u32>,
+    /// `Equipment`'s name for its clips (name hash): the `bullpup rifle`,
+    /// `shotgun` and `revolver` have reloads of their own in the on-foot
+    /// table.
+    pub clip_name: Option<u32>,
     /// One shot a pull (`FireType` 1).
     pub semi: bool,
     pub rate_of_fire: f32,
@@ -1536,13 +1544,14 @@ impl Arms {
     }
 
     /// Every hand weapon's model (guns with an `Equipment`, and thrown
-    /// weapons), each once, lowest first.
+    /// weapons), and every gun's round's, each once, lowest first.
     pub fn hand_models(&self) -> Vec<u32> {
         let mut m: Vec<u32> = self
             .weapons
             .values()
             .filter(|w| w.class.is_some())
             .filter_map(|w| w.model)
+            .chain(self.weapons.values().filter_map(|w| w.ammo.model))
             .chain(self.throwables.values().filter_map(|t| t.model))
             .chain(self.throwables.values().filter_map(|t| t.ammo.model))
             .chain(self.throwables.values().filter_map(|t| t.detonator_model))
@@ -1740,6 +1749,7 @@ pub fn read(db: &Layer<'_>) -> Arms {
     let name_of = |id: u32| names.get(&id).map_or(String::new(), |n| (*n).to_owned());
     let model_of = |id: u32| parts.models.get(&id).copied().filter(|&m| m != 0);
     let class_of = |id: u32| Parts::first(&equipment, id, CLASS).filter(|&c| c != 0);
+    let clip_name_of = |id: u32| Parts::first(&equipment, id, CLIP_NAME).filter(|&c| c != 0);
     // An ammunition pickup's amount: its `Pickup` of type 1 refilling
     // `ammo`.
     let refill = |id: u32, ammo: u32| {
@@ -1771,6 +1781,7 @@ pub fn read(db: &Layer<'_>) -> Arms {
                     name: name_of(id),
                     model: model_of(id),
                     class: class_of(id),
+                    clip_name: clip_name_of(id),
                     semi: w("FireType") == Some(1),
                     rate_of_fire: base.float(r, name_hash("RateOfFire")).unwrap_or(60.0),
                     aim_ai: base
@@ -2305,6 +2316,7 @@ mod tests {
                 name: format!("gun {template}"),
                 model: None,
                 class: None,
+                clip_name: None,
                 semi: false,
                 rate_of_fire: 400.0,
                 aim_ai: 15f32.to_radians(),
@@ -2595,6 +2607,7 @@ mod tests {
             name: "Rocket Pod".into(),
             model: None,
             class: None,
+            clip_name: None,
             semi: false,
             rate_of_fire: 120.0,
             aim_ai: 15f32.to_radians(),

@@ -19,7 +19,7 @@ use std::path::Path;
 use m2_assets::layer::{Layer, TEMPLATE_DB_TYPE};
 use m2_engine::heli_pilot::{HeliPilot, Sight, Slung};
 use m2_engine::physics::LoosePiece;
-use m2_engine::physics::{LINK_MASS, LINK_RADIUS, MIN_LINKS_TO_HOOK};
+use m2_engine::physics::{LINK_RADIUS, MIN_LINKS_TO_HOOK};
 use m2_engine::tuning::{DAMAGE_TABLE, DAMAGE_TABLE_TYPE, DamageTable, PilotTuning};
 use m2_engine::{CatalogueEntry, CollisionShape, Install, Physics, StaticKey, VehicleSpec};
 use m2_math::glam::{Mat4, Quat, Vec3};
@@ -149,9 +149,7 @@ fn fly(spec: &VehicleSpec, load: Load, careless: bool, lower: f32) {
     let winch = Vec3::new(0.0, lo.y, 0.0);
     let crate_half = Vec3::new(0.6, 0.5, 0.6);
     let cable = (!matches!(load, Load::Drawn)).then(|| {
-        let c = p
-            .add_cable(vid, winch, LINK_RADIUS, LINK_MASS)
-            .expect("cable");
+        let c = p.add_cable(vid, winch, LINK_RADIUS).expect("cable");
         p.cable_pay_out(c, MIN_LINKS_TO_HOOK);
         c
     });

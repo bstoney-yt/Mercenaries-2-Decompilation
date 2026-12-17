@@ -129,6 +129,7 @@ mod reinforce;
 mod ride;
 mod ridehijack;
 mod roads;
+mod round_check;
 mod route;
 mod save;
 mod scene;
@@ -322,6 +323,9 @@ struct Options {
     /// `--beam-check`: a searchlight's beam by night and day, offscreen
     /// ([`beam_check`]).
     beam_check: bool,
+    /// `--round-check`: what is seen of guns' rounds in flight, offscreen
+    /// ([`round_check`]).
+    round_check: bool,
     /// `--binocular-check`: the binoculars driven by a scripted look and
     /// zoom, offscreen, PASS/FAIL against the 360 ([`binoculars::check`]).
     binocular_check: bool,
@@ -1102,6 +1106,7 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
             "--sea-check" => o.sea_check = true,
             "--knockdown-check" => o.knockdown_check = true,
             "--beam-check" => o.beam_check = true,
+            "--round-check" => o.round_check = true,
             "--binocular-check" => o.binocular_check = true,
             "--back-blast-check" => o.back_blast_check = true,
             "--wreck-blast-check" => {
@@ -2292,6 +2297,13 @@ fn run(
             anyhow::bail!("--beam-check needs the game (--install)");
         };
         let pass = beam_check::run(install)?;
+        errlog::exit(if pass { 0 } else { 1 });
+    }
+    if options.round_check {
+        let Some(install) = &install else {
+            anyhow::bail!("--round-check needs the game (--install)");
+        };
+        let pass = round_check::run(install)?;
         errlog::exit(if pass { 0 } else { 1 });
     }
     if options.sea_check {

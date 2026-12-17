@@ -23,7 +23,7 @@ available, (6) Correction, (7) Verification and (8) Risk.
 
 | Id | Gap | Class | Pri | PC check |
 |---|---|---|---|---|
-| [A1](#a1) | Done: action blends are the 360's blend-time table (`m2_engine::blend`, 0x8241FCA8) and gaits fade over its 0.3 s; left: a footage check | Animation/movement | P3 | Footage |
+| [A1](#a1) | Done: action blends are the 360's blend-time table (`m2_engine::blend`, 0x8241FCA8) and gaits fade over its 0.3 s; compared with the 360 in Xenia; left: the launcher at rest, swimming not compared | Animation/movement | P3 | Xenia |
 | [A2](#a2) | Done: clip rate is the 360's (`moved / clip speed`, no clamp; standing rows' time-scale limits); left: the foot-slide metric | Animation/movement | P3 | Metric |
 | [M1](#m1) | On-foot movement: the 360's states ported; Havok's proxy solver stood in for by Rapier | Animation/movement | P2 | Footage, Xenia |
 | [M2](#m2) | Done: paces read from the template's `_HumanPhysics` (`Upright*Speed`); left: a footage pace check | Behavioral | P3 | Footage |
@@ -290,6 +290,22 @@ exits, get-ups and the hijacks, 1/15 s into staggers and from a landing
 to `Idle`), and the locomotion node fades between gaits over 0.3 s. The
 `transitions` table (`ab8fe34b`) has no reader in the 360 program. Left:
 the frame-stepped footage comparison (item 7); moved to P3.
+
+**Update 2026-12-16:** compared joint by joint with the 360 game in Xenia
+(walk, run, sprint, pivot, jump, aim, fire, reload, switch, bash), and
+ported what differed: a weight for each gait, actions over a snapshot of
+the pose on screen, the aim's own fades, a raised gun that does not crouch
+her ([animation-graph.md](animation-graph.md)), the take-up at the stow's
+event, and the reloads three guns have of their own. The invented 0.6 s of
+aim after a shot is gone. Her joints are now 1.9 to 3.9 degrees off the
+360's on average, by move (2.3 to 5.8 before). Left:
+- the launcher at rest: ours rides in the rifle's pose, the 360 plays the
+  `rocket` class's own idle (about 6 degrees off on average);
+- aiming in from a sprint: her arms are about 14 degrees off for the 0.7 s
+  she slides;
+- a jump's first steps after landing (up to 12 degrees for 0.3 s);
+- soldiers' run stop does not look at their gun's state;
+- swimming was not captured, so it is not compared.
 
 ### A2
 
