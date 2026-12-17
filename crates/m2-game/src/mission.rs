@@ -1933,6 +1933,26 @@ impl Mission {
         self.world.borrow_mut().reports.take_ended()
     }
 
+    /// Whether the score is in a state a radio may take over from: the
+    /// radios' own (`Sound.SetSourceMusic`) or one the scripts named
+    /// (`AddSourceMusicEntryState`: `none`, `silence` and `explore`).
+    /// 0x82362E30. No state asked for yet counts as `none`.
+    pub fn radio_may_play(&self) -> bool {
+        let w = self.world.borrow();
+        let state = match w.music.state() {
+            "" => "none",
+            s => s,
+        };
+        let state = m2_assets::name_hash(state);
+        w.misc.source_music == Some(state) || w.init.music_entry_states.contains(&state)
+    }
+
+    /// How many states the scripts asked the score for
+    /// ([`crate::music::Music::asks`]).
+    pub fn music_asks(&self) -> u32 {
+        self.world.borrow().music.asks()
+    }
+
     /// The cues of the radio playlist with name hash `hash`, as the
     /// scripts filled it ([`crate::music::Music::playlist`]).
     pub fn playlist(&self, hash: u32) -> Vec<String> {

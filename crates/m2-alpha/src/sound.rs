@@ -189,6 +189,8 @@ pub struct GameAudio {
     deck_buffers: [Option<SoundBuffer>; 2],
     deck_start: [Option<f32>; 2],
     deck_looped: [bool; 2],
+    /// The music ran out ([`Self::take_music_ended`]).
+    music_ended: bool,
     /// When the decks were last stepped.
     decks_at: Option<Instant>,
     /// The music stream asked for (by hash) and whether it loops: a
@@ -484,7 +486,7 @@ impl UiSounds {
     /// silence would be odd).
     fn music(&self, cue: &str) -> Option<(usize, bool)> {
         let table = self.music.as_ref()?;
-        let (record, looped) = cue_record(table, cue)?;
+        let (record, looped) = one_track(table, cue).or_else(|| cue_record(table, cue))?;
         let &(_, index, _) = record.variants.iter().find(|v| v.0 == table.hash)?;
         Some((index as usize, looped.unwrap_or(true)))
     }
@@ -508,6 +510,24 @@ impl UiSounds {
             Some((sounds.get(index as usize)?.clone(), record.volume, looped))
         })
     }
+}
+
+/// The record a mixed cue of one track plays, and whether it loops
+/// (negative seconds). 35 of the music's cues are kept so, some of the
+/// radios' songs among them (`MU_SRC_UP_OP_04_for_HQ`, `mu_src_civ`),
+/// whose names their records don't have.
+fn one_track<'t>(
+    table: &'t m2_assets::CueTable,
+    cue: &str,
+) -> Option<(&'t m2_assets::voice::Record, Option<bool>)> {
+    let mix = table.mix(m2_assets::name_hash(cue))?;
+    let [track] = mix.tracks.as_slice() else {
+        return None;
+    };
+    (track.table == table.hash)
+        .then(|| table.records.get(track.record as usize))
+        .flatten()
+        .map(|r| (r, Some(mix.seconds < 0.0)))
 }
 
 /// The record cue `cue` plays in `table`, and whether it loops: through
@@ -1473,6 +1493,7 @@ impl GameAudio {
             deck_buffers: [None, None],
             deck_start: [None; 2],
             deck_looped: [false; 2],
+            music_ended: false,
             decks_at: None,
             music_wanted: None,
             music_place: None,
@@ -1739,8 +1760,7 @@ impl GameAudio {
     pub fn music_cue_at(&mut self, cue: Option<&str>, at: Option<(Vec3, f32)>) {
         self.ui_loaded();
         self.music_place = at;
-        // A cue the music's table doesn't have (some radio songs, kept in
-        // no table this reads) leaves what plays playing.
+        // A cue the music's table doesn't have leaves what plays playing.
         let found = cue.map(|c| (c, self.ui.as_ref().and_then(|u| u.music(c))));
         if let Some((cue, None)) = found {
             eprintln!("music: {cue} not found, what plays goes on");
@@ -1884,8 +1904,16 @@ impl GameAudio {
                 None => pending[k].is_some() || waiting[k],
             };
         }
+        let on = self.decks.decks.iter().any(|d| d.stream.is_some());
         let actions = self.decks.update(dt, positions, playing);
         self.apply_music(actions);
+        self.music_ended |= on && self.decks.decks.iter().all(|d| d.stream.is_none());
+    }
+
+    /// Whether the music ran out since last asked: the last cue on the
+    /// decks played to its end.
+    pub fn take_music_ended(&mut self) -> bool {
+        std::mem::take(&mut self.music_ended)
     }
 
     /// Plays the interface's sound cue `cue` (`ui_HUD_Objective_New`),
@@ -4511,7 +4539,7 @@ mod tests {
     /// plain cue (looped, seconds -1) over record 1; `mu_shell_01` is only a
     /// group over record 2 (stream 89).
     fn music_table() -> m2_assets::CueTable {
-        use m2_assets::voice::{Group, PlainCue, Record};
+        use m2_assets::voice::{Group, MixedCue, PlainCue, Record, Track, TrackLoop};
         let table = m2_assets::name_hash("music");
         let record = |cue: &str, stream: u32| Record {
             cue: m2_assets::name_hash(cue),
@@ -4542,6 +4570,7 @@ mod tests {
                 record("mu_fac_pmc_explore_01", 32),
                 record("mu_shell_01", 89),
                 record("ui_SatDes_BG_Loop", 54),
+                record("mu_src_up_op_04", 144),
             ],
             cues: vec![PlainCue {
                 cue: m2_assets::name_hash("mu_fac_pmc_explore_01"),
@@ -4549,7 +4578,23 @@ mod tests {
                 a: 0.5,
                 seconds: -1.0,
             }],
-            mixes: Vec::new(),
+            mixes: vec![MixedCue {
+                cue: m2_assets::name_hash("MU_SRC_UP_OP_04_for_HQ"),
+                seconds: 103.4,
+                tracks: vec![Track {
+                    table,
+                    record: 4,
+                    start: 0.0,
+                    weight: 1.0,
+                    level: 1.0,
+                    looping: TrackLoop {
+                        passes: 0,
+                        start: -1.0,
+                        end: -1.0,
+                    },
+                }],
+                curves: vec![Vec::new()],
+            }],
         }
     }
 
@@ -4563,7 +4608,11 @@ mod tests {
         // The pause menu's piece: a group, no plain cue (playtest 12: not
         // found, 16 times).
         assert_eq!(ui.music("mu_shell_01"), Some((89, true)));
-        assert_eq!(ui.music("mu_src_civ"), None);
+        // A radio's song: a mixed cue of one track, over a record of
+        // another name. It plays once (issue 1537: not found, so the PMC's
+        // interior was silent).
+        assert_eq!(ui.music("MU_SRC_UP_OP_04_for_HQ"), Some((144, false)));
+        assert_eq!(ui.music("mu_src_radio"), None);
     }
 
     #[test]

@@ -1118,6 +1118,7 @@ reported there.
    - Props that come loose whole are sleeping bodies from stream-in (#740) and meet vehicles' hulls (#744).
    - The disposer's blast pool is ported (#744), without the pools' other per-update rules and without the queue for objects still in view.
    - The crash rules read the real contact (`Physics::vehicle_prop_hits` -> `Destruction::crash_body`, #753).
+   - A broken prop's pieces are each one body, drawn where it is (2026-12-17, #1601): the part its state's `CreateObject` (0x82230030) sends off is the piece it broke into, not a second body beside it. Open: those pieces don't yet stop people or vehicles, where the 360's do (#1545).
    - Knocked pieces and body props meet each other (2026-12-09), except one object's own pieces: the world filter (0x824CD1A0) refuses a pair sharing a non-zero system group, each physics object takes fresh groups as it is set up (0x8216C428) and its bodies the one their record's word 6 bits 5..8 pick (0 on all but 11 bodies), and every object's sub-system id is 0 (vtable +0x104). Loose props' layer 18 meets itself and the prop layers 12, 13, 15, 16 (`physics.rs` `same_system`).
    - The mass changer (2026-12-15): a real moving body feels a fake physics prop as `min(m_prop, 0.02 x m_real)` (`Physics::set_debris_fake`; every fake template keeps the 0.02 default), and that stands over the car's own factor of 2 (0x8219B1F8 adds its changer only where the contact has none). `Physics::lighten_fakes` gives the prop that mass for the steps it may meet one, which leaves both at the speeds the 360's scaled contact would. Invented: the prop weighs that in all its contacts of the step (the lightest real body near it counts), from 0.05 m away besides the step's motion, and not while both are slower than 0.25 m/s. Rapier's dominance, used from 2026-12-09, let moving bodies through the prop. Goods riding a load bed are not marked.
    - The crash rules take the island's placed objects' bodies too (`game.rs`: a met body of `World::as_bodies` is `StaticKey::Object`; refreshed 2026-12-09).
@@ -1799,6 +1800,13 @@ only a player's character.
   contrast by a term not fully traced; we blend toward the blurred image
   before). Metering, adaptation and the rest of the tone map are the
   360's (decoded from a capture of its shaders, 2026-12-12).
+- Lamps (`m2_engine::lights::read_placed`, #1546): the 360 gives each
+  model the first 8 lights whose boxes meet its own (0x821F9AB0); ours
+  gives each pixel the first 8 that reach it, as a batch may span a block,
+  and draws the 48 nearest in view (the 360 keeps 1024). 51 of the PC's
+  192 shaders that take point lights clamp the sun and the lamps together to 1; ours
+  never clamps the lamps. Whether placed props hang lamps of their own by
+  their template's `PhysicalLink`s was not checked; ours lights none.
 - Console cheat codes (`m2_game::console_cheats`): the 360's disc program
   and scripts and the PC's scripts have none (a later title update added
   them, which we don't have). The sequences and what each gives are a
@@ -1816,6 +1824,22 @@ only a player's character.
   catalogue kind is refused when no vehicle template is loaded, because there
   is then no seat table to read its entrances from; the 360 reads them from the
   template (0x82440F30). Invented, and only for that case.
+
+**Radios (#1537, 2026-12-17)**. From the 360 code (`MusicSources_Update`
+0x82362E30, `MusicSource_Step` 0x82363230, `MusicSource_PickRandomCue`
+0x82363300): the draw (one random number over the songs other than the
+last), the 1.5 s that being in or out of reach must stand, the states a
+radio may take over from, and the next song as one ends. Not as the 360's:
+
+- **The switch.** The song plays on the score's two decks, so the score
+  gives way to it and comes back by the decks' own change of cue (next
+  exit marker, 0.5 s crossfade). The 360 moves the score to the radios'
+  own state (`source`) and plays the song as a sound of the radio's,
+  through the cue queue (0x83224D60).
+- **Two radios in reach.** The nearest is taken; the 360 takes the last in
+  its list of 8, whose order is not known here.
+- **Coming back.** The score returns in the state it is in by then; the
+  360 asks for the state it was in as the radio began.
 
 ## Closed
 

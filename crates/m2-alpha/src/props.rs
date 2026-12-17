@@ -2100,6 +2100,27 @@ impl Props {
                             velocity.length()
                         ),
                     }
+                    // A part sent off before it broke apart is the piece:
+                    // it stays the one body, where it has got to.
+                    let mut pieces = pieces;
+                    if let (Some(sent), Some(off)) =
+                        (self.sent.get_mut(&entity), m.sent_off.as_deref())
+                    {
+                        sent.retain(|&(node, i, id)| {
+                            let same = (breakup.pieces.pieces.iter())
+                                .position(|q| q.node == Some(node))
+                                .and_then(|k| pieces.get_mut(k));
+                            if let Some(piece) = same {
+                                physics.remove_debris(std::mem::replace(piece, id));
+                                return false;
+                            }
+                            let held = off.in_pieces_of(i, &breakup.pieces);
+                            if held {
+                                physics.remove_debris(id);
+                            }
+                            !held
+                        });
+                    }
                     self.broken.insert(entity, pieces);
                 }
             }
@@ -3789,6 +3810,17 @@ impl Props {
             {
                 continue;
             }
+            // Broken apart, it has sent this part off already: one
+            // `CreateObject` makes one object (0x82230030).
+            let breakup = (self.models.get(&p.model))
+                .and_then(|m| m.as_ref()?.breakup.as_deref())
+                .filter(|_| self.broken.contains_key(&e));
+            if let Some(breakup) = breakup
+                && let Some((i, ..)) = sent.piece(node, None, Mat4::IDENTITY, None)
+                && sent.in_pieces_of(i, &breakup.pieces)
+            {
+                continue;
+            }
             let placed = Mat4::from_rotation_translation(p.rotation, p.position);
             // At the bone's place as the object is drawn now, if posed.
             let posed = self
@@ -3974,6 +4006,9 @@ impl Props {
                 (None, Some(pieces)) => Some((self.loose(*e), pieces)),
                 (None, None) => None,
             };
+            // Its parts gone off as objects of their own: drawn where their
+            // bodies are, and not on it.
+            let gone = self.draw_sent(queue, physics, (*e, p, m), (eye, limit));
             queue.moved(false);
             if let Some((loose, pieces)) = moved {
                 let Some(loose) = loose else {
@@ -4014,27 +4049,6 @@ impl Props {
                 continue;
             }
             let at = Mat4::from_rotation_translation(p.rotation, p.position);
-            // Its parts gone off as objects of their own: drawn where their
-            // bodies are, and not on it.
-            let sent = self.sent.get(e).zip(m.sent_off.as_deref());
-            let mut gone: Option<Vec<bool>> = None;
-            let points = self.points.get(e).map(Vec::as_slice).unwrap_or(&[]);
-            if let Some(so) = m.sent_off.as_deref() {
-                let bodies = sent.map(|s| s.0.as_slice()).unwrap_or(&[]);
-                let places = bodies
-                    .iter()
-                    .filter_map(|&(_, i, id)| Some((i, physics.debris_place(id)?)))
-                    .chain(points.iter().map(|&(_, i, at, _)| (i, at)));
-                for (i, now) in places {
-                    let (nodes, flying) = so.posed(i, at, now);
-                    queue.place("prop part", u64::from(*e) << 32 | i as u64, &[now]);
-                    m.gpu.draw_flying(queue, at, &nodes, &flying);
-                    let g = gone.get_or_insert_with(|| vec![false; flying.len()]);
-                    for (g, f) in g.iter_mut().zip(flying) {
-                        *g |= f;
-                    }
-                }
-            }
             queue.place("prop", u64::from(*e), &[at]);
             // A gate the scripts opened or shut, as far open as it is.
             let swung = (self.swings.get(e).zip(m.gate.as_ref()))
@@ -4094,6 +4108,36 @@ impl Props {
         }
         queue.moved(false);
         Ok(())
+    }
+
+    /// Draws the parts of `entity` gone off as objects of their own where
+    /// their bodies are, those within `limit` of `eye`; gives which nodes
+    /// they are drawn with, `None` without any.
+    fn draw_sent(
+        &self,
+        queue: &mut DrawQueue,
+        physics: &Physics,
+        (entity, p, m): (u32, &Prop, &PropModel),
+        (eye, limit): (Vec3, f32),
+    ) -> Option<Vec<bool>> {
+        let so = m.sent_off.as_deref()?;
+        let at = Mat4::from_rotation_translation(p.rotation, p.position);
+        let mut gone: Option<Vec<bool>> = None;
+        let bodies = (self.sent.get(&entity).into_iter().flatten())
+            .filter_map(|&(_, i, id)| Some((i, physics.debris_place(id)?)));
+        let points = (self.points.get(&entity).into_iter().flatten()).map(|&(_, i, at, _)| (i, at));
+        for (i, now) in bodies.chain(points) {
+            let (nodes, flying) = so.posed(i, at, now);
+            if now.w_axis.truncate().distance(eye) <= limit {
+                queue.place("prop part", u64::from(entity) << 32 | i as u64, &[now]);
+                m.gpu.draw_flying(queue, at, &nodes, &flying);
+            }
+            let g = gone.get_or_insert_with(|| vec![false; flying.len()]);
+            for (g, f) in g.iter_mut().zip(flying) {
+                *g |= f;
+            }
+        }
+        gone
     }
 
     /// Draws `entity`'s intact walls going down, if they are on their way.
@@ -4976,6 +5020,77 @@ mod tests {
             // Gone with its layer.
             props.hide(&mut physics, [1]);
             assert_eq!(top(&mut physics), None);
+        }
+    }
+
+    /// A broken prop's piece is one object, the one its state's
+    /// `CreateObject` makes (0x82230030), not a drawn piece and an unseen
+    /// body of it as well (#1601): whether its state sends it off after
+    /// the prop breaks apart or did so before, and one the breaking has
+    /// no piece for goes off on its own.
+    #[test]
+    fn a_broken_props_piece_is_one_body() {
+        use m2_engine::{Breakup, Loose, SentOff};
+        for before in [false, true] {
+            let mut physics = Physics::new();
+            let mut props = Props::default();
+            props.show_for_test(1, Vec3::ZERO);
+            props.shown.get_mut(&1).unwrap().model = 7;
+            // Two nodes it breaks into, and one only its state sends off.
+            let block = |n: u16| {
+                let at = Vec3::new(f32::from(n) * 5.0, 2.0, 0.0);
+                LoosePiece::block(Some(n), at, Vec3::splat(0.5), 100.0)
+            };
+            let parents = [None, Some(0), Some(0), Some(0)];
+            let on = |nodes: &[u16]| {
+                let pieces = nodes.iter().map(|&n| block(n)).collect();
+                Loose::on_nodes(&parents, pieces, true, vec![Mat4::IDENTITY; 4]).unwrap()
+            };
+            props.models.insert(
+                7,
+                Some(PropModel {
+                    gpu: crate::npc::tests::model_hiding([
+                        vec![false, true, true, true],
+                        vec![true; 4],
+                    ]),
+                    collision: None,
+                    wreck: None,
+                    breakup: Some(Arc::new(Breakup {
+                        pieces: on(&[1, 2]),
+                        points: Vec::new(),
+                    })),
+                    sent_off: Some(Arc::new(SentOff::of_pieces(on(&[1, 2, 3])))),
+                    members: Vec::new(),
+                    gate: None,
+                    wind: None,
+                }),
+            );
+            let push = BlastPush {
+                at: Vec3::new(5.0, 0.0, 4.0),
+                radius: 50.0,
+                force: 500.0,
+            };
+            let due: Vec<_> = (1..4).map(|n| (1, n, None, 0xdeb)).collect();
+            let mut first = None;
+            if before {
+                props.due_sent = due[..1].to_vec();
+                props.send_off(&mut physics);
+                first = Some(props.sent[&1][0].2);
+            }
+            assert!(props.wreck(&mut physics, 1, Some(push)));
+            props.due_sent = due;
+            props.send_off(&mut physics);
+            physics.step(1.0 / 60.0);
+            let pieces = &props.broken[&1];
+            assert_eq!(pieces.len(), 2);
+            if let Some(first) = first {
+                assert_eq!(pieces[0], first, "the one sent off is the piece");
+            }
+            let sent: Vec<u16> = (props.sent.get(&1).into_iter().flatten())
+                .map(|s| s.0)
+                .collect();
+            assert_eq!(sent, [3], "only what it has no piece of");
+            assert_eq!(physics.debris_awake(), 3, "a body for each part");
         }
     }
 

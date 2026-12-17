@@ -1551,3 +1551,46 @@ fn a_mesh_replaced_after_end_frame_leaves_that_frame_as_drawn() {
     b.destroy_vertex_buffer(vb).unwrap();
     b.destroy_index_buffer(ib).unwrap();
 }
+
+/// What a white wall shows lit by `lights` alone.
+fn lamp_lit(b: &mut WgpuBackend, lights: &[PointLight]) -> [u8; 4] {
+    let (vb, ib) = quad(b);
+    b.set_material(MaterialId(1), &MaterialDesc::default())
+        .unwrap();
+    let mut v = view();
+    v.lighting.sun_color = Vec3::ZERO;
+    v.lighting.ambient_cube = [Vec3::ZERO; 6];
+    v.lighting.rim_color = Vec3::ZERO;
+    v.lighting.gamma_light = true;
+    v.lighting.point_lights[..lights.len()].copy_from_slice(lights);
+    b.begin_frame(&v).unwrap();
+    b.draw(&draw(vb, ib, 1, Mat4::IDENTITY)).unwrap();
+    b.end_frame().unwrap();
+    pixel(&b.read_pixels().unwrap(), 32, 32)
+}
+
+/// A lamp's colour is summed as the display value it is stored as, falls
+/// from its inner reach to its outer, and the first eight that reach a
+/// point light it, however many the frame holds before and after them.
+#[test]
+fn lamps_light_a_wall_by_their_reach_and_eight_at_most() {
+    let Some(mut b) = backend() else { return };
+    let lamp = |away: f32, color: f32| PointLight {
+        position: Vec3::new(0.0, 0.0, -away),
+        color: Vec3::splat(color),
+        inner: 2.0,
+        outer: 4.0,
+    };
+    let near = |got: [u8; 4], want: f32| {
+        let off = (f32::from(got[0]) - want * 255.0).abs();
+        assert!(off < 4.0, "{got:?}, not {want}");
+    };
+    near(lamp_lit(&mut b, &[]), 0.0);
+    near(lamp_lit(&mut b, &[lamp(1.0, 0.5)]), 0.5);
+    // Half-way from one reach to the other.
+    near(lamp_lit(&mut b, &[lamp(3.0, 0.5)]), 0.25);
+    near(lamp_lit(&mut b, &[lamp(4.5, 0.5)]), 0.0);
+    let mut many = vec![lamp(9.0, 1.0); 20];
+    many.extend([lamp(1.0, 0.05); 12]);
+    near(lamp_lit(&mut b, &many), 0.4);
+}

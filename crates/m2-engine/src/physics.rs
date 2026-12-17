@@ -1034,14 +1034,26 @@ impl Loose {
         breaks: bool,
         rest: Vec<Mat4>,
     ) -> Option<Self> {
+        let parents: Vec<_> = model.nodes.iter().map(|n| n.parent).collect();
+        Self::on_nodes(&parents, pieces, breaks, rest)
+    }
+
+    /// [`with_pieces`](Self::with_pieces) for a model whose nodes hang on
+    /// `parents`.
+    pub fn on_nodes(
+        parents: &[Option<u16>],
+        pieces: Vec<LoosePiece>,
+        breaks: bool,
+        rest: Vec<Mat4>,
+    ) -> Option<Self> {
         if pieces.is_empty() {
             return None;
         }
         // Each node goes with the nearest piece at or above it.
-        let owner: Vec<Option<usize>> = (0..model.nodes.len())
+        let owner: Vec<Option<usize>> = (0..parents.len())
             .map(|n| {
                 let mut at = Some(n as u16);
-                for _ in 0..=model.nodes.len() {
+                for _ in 0..=parents.len() {
                     let here = at?;
                     if let Some(i) = pieces.iter().position(|q| match q.node {
                         Some(m) => m == here,
@@ -1049,7 +1061,7 @@ impl Loose {
                     }) {
                         return Some(i);
                     }
-                    at = model.nodes.get(usize::from(here))?.parent;
+                    at = *parents.get(usize::from(here))?;
                 }
                 None
             })
@@ -1438,10 +1450,31 @@ impl SentOff {
         })
     }
 
+    /// The parts sent off as `pieces`, each a body by its own shape.
+    pub fn of_pieces(pieces: Loose) -> Self {
+        Self {
+            small: vec![false; pieces.pieces.len()],
+            bodied: vec![true; pieces.pieces.len()],
+            pieces,
+        }
+    }
+
     /// Whether piece `i` is a falling point (smaller than
     /// [`DEBRIS_BODY_MIN`] across), not a body.
     pub fn is_point(&self, i: usize) -> bool {
         self.small.get(i).copied().unwrap_or(false)
+    }
+
+    /// Whether any of what part `i` is drawn with goes with a piece of
+    /// `broken` too: the two are the same part of the model. From samples:
+    /// 11,136 of the 11,182 parts sent off by the 1,075 models that also
+    /// break into pieces are (11,086 of them the piece's own node).
+    pub fn in_pieces_of(&self, i: usize, broken: &Loose) -> bool {
+        self.pieces
+            .owner
+            .iter()
+            .zip(&broken.owner)
+            .any(|(sent, piece)| *sent == Some(i) && piece.is_some())
     }
 
     /// Piece `i`'s box sides along its node's axes, metres.

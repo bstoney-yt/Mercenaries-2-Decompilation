@@ -11,7 +11,7 @@ use m2_engine::{
     CatalogueEntry, Install, Physics, StaticKey, Templates, VehicleControls, VehicleSpec, World,
 };
 use m2_math::glam::{Mat4, Quat, Vec2, Vec3, Vec4, Vec4Swizzles};
-use m2_render::View;
+use m2_render::{POINT_LIGHTS, PointLight, View};
 
 use crate::binoculars::Binoculars;
 use crate::camera::FlyCamera;
@@ -5288,13 +5288,52 @@ impl Game {
         self.picture.apply(&mut view.lighting);
         // The game's motion blur, beating in her survival mode.
         view.lighting.motion_blur = self.combat.motion_blur;
-        // The effects' lights (a blast's flash, a fire), the nearest first.
-        if let Some(p) = &self.scene.particles {
-            let eye = view.view.inverse().w_axis.truncate();
-            view.lighting.point_lights = p.point_lights(eye);
+        // The lamps the layers place, then the effects' lights (a blast's
+        // flash, a fire).
+        let eye = view.view.inverse().w_axis.truncate();
+        let mut lights = Vec::new();
+        if let Some(w) = &self.scene.world {
+            let people = &self.scene.people;
+            lights.extend(w.index.lamps.iter().filter_map(|l| {
+                let level = l.level(l.at.distance(eye));
+                (level > 0.0 && people.layer_in(l.layer)).then(|| PointLight {
+                    position: l.at,
+                    color: l.spec.color * level,
+                    inner: l.spec.inner,
+                    outer: l.spec.outer,
+                })
+            }));
         }
+        if let Some(p) = &self.scene.particles {
+            lights.extend(p.point_lights());
+        }
+        view.lighting.point_lights = lights_in_view(&view, eye, lights);
         view
     }
+}
+
+/// The lights of `lights` a frame from `eye` draws: those whose reach is in
+/// view (the 360 tests each one's box against the camera's, 0x821F94B0),
+/// in the order they came, and where there are more than
+/// [`POINT_LIGHTS`] the nearest of them.
+fn lights_in_view(
+    view: &View,
+    eye: Vec3,
+    mut lights: Vec<PointLight>,
+) -> [PointLight; POINT_LIGHTS] {
+    let frustum = m2_engine::Frustum::from_view_proj(view.projection * view.view);
+    lights.retain(|l| l.outer > 0.0 && frustum.sees(l.position, l.outer));
+    if lights.len() > POINT_LIGHTS {
+        let mut away: Vec<f32> = lights.iter().map(|l| l.position.distance(eye)).collect();
+        away.sort_by(f32::total_cmp);
+        let farthest = away[POINT_LIGHTS - 1];
+        lights.retain(|l| l.position.distance(eye) <= farthest);
+    }
+    let mut out = [PointLight::default(); POINT_LIGHTS];
+    for (slot, light) in out.iter_mut().zip(lights) {
+        *slot = light;
+    }
+    out
 }
 
 /// How far the world is drawn for the menus' View Distance (10 to 100, as
@@ -10834,6 +10873,32 @@ mod lens_tests {
 #[cfg(test)]
 mod picture_tests {
     use super::Picture;
+
+    #[test]
+    fn a_frame_draws_the_lights_in_view_in_their_order_and_the_nearest_of_too_many() {
+        use m2_math::glam::Vec3;
+        use m2_render::{POINT_LIGHTS, PointLight, View};
+        let view = View::perspective(Vec3::ZERO, Vec3::Z, 1.0, 1.0, 0.1, 1000.0);
+        let lamp = |z: f32| PointLight {
+            position: Vec3::new(0.0, 0.0, z),
+            color: Vec3::ONE,
+            inner: 0.0,
+            outer: 3.0,
+        };
+        let at = |lights: Vec<PointLight>| {
+            super::lights_in_view(&view, Vec3::ZERO, lights).map(|l| l.position.z)
+        };
+        // One behind the camera is left out, one whose reach comes into
+        // view is not.
+        assert_eq!(
+            at(vec![lamp(50.0), lamp(-50.0), lamp(20.0), lamp(-1.0)])[..4],
+            [50.0, 20.0, -1.0, 0.0]
+        );
+        let many: Vec<_> = (0..60).rev().map(|i| lamp(10.0 + i as f32)).collect();
+        let drawn = at(many);
+        assert_eq!(drawn[0], 10.0 + (POINT_LIGHTS - 1) as f32);
+        assert_eq!(drawn[POINT_LIGHTS - 1], 10.0);
+    }
 
     #[test]
     fn view_distance_draws_a_quarter_to_all_of_the_usual_reach() {
