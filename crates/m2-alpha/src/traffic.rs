@@ -929,6 +929,7 @@ mod tests {
             parts: None,
             loose: Vec::new(),
             debris_thrown: false,
+            gone: false,
         }];
         let dt = 1.0 / 60.0;
         let mut passed = 0;

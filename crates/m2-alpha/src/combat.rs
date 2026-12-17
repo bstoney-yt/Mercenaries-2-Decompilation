@@ -11450,6 +11450,7 @@ mod tests {
             parts: None,
             loose: Vec::new(),
             debris_thrown: false,
+            gone: false,
         };
         // Facing +x, 10 m along z.
         let body = Mat4::from_rotation_translation(
@@ -12707,6 +12708,7 @@ mod tests {
             parts: None,
             loose: Vec::new(),
             debris_thrown: false,
+            gone: false,
         };
         let most = v.most_health();
         let mut combat = Combat::default();
@@ -12763,6 +12765,7 @@ mod tests {
             parts: None,
             loose: Vec::new(),
             debris_thrown: false,
+            gone: false,
         }];
         let mut player = Player::new(500.0, 0.0, 0.0, None);
         let mut people = People::default();
@@ -13252,6 +13255,7 @@ mod tests {
             parts: None,
             loose: Vec::new(),
             debris_thrown: false,
+            gone: false,
         }];
         let mut combat = Combat {
             // The car's row: 1 of `Terrain`.
@@ -13338,6 +13342,7 @@ mod tests {
             parts: None,
             loose: Vec::new(),
             debris_thrown: false,
+            gone: false,
         }];
         let mut combat = Combat {
             // The car's row: nothing of `Any`, 2 of `Terrain`, 3 of a
@@ -13467,6 +13472,7 @@ mod tests {
             parts: None,
             loose: Vec::new(),
             debris_thrown: false,
+            gone: false,
         }];
         let mut player = Player::new(0.0, 0.0, 0.0, None);
         player.driving = Some(0);
@@ -13563,6 +13569,7 @@ mod tests {
                 parts: None,
                 loose: Vec::new(),
                 debris_thrown: false,
+                gone: false,
             }];
             let mut player = Player::new(0.0, 0.0, 0.0, None);
             player.driving = Some(0);
@@ -13647,6 +13654,7 @@ mod tests {
             parts: None,
             loose: Vec::new(),
             debris_thrown: false,
+            gone: false,
         }];
         assert_eq!(vehicles[0].rounds(), Some(2));
         let mut player = Player::new(0.0, 0.0, 0.0, None);
@@ -15072,6 +15080,7 @@ mod tests {
             parts: None,
             loose: Vec::new(),
             debris_thrown: false,
+            gone: false,
             fake_wheels: None,
         }];
         let mut player = Player::new(0.0, 0.0, 30.0, None);
