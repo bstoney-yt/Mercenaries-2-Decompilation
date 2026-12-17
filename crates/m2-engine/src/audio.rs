@@ -592,7 +592,19 @@ struct Voice {
     /// Its level as eased up towards its target ([`ease_source`]), from
     /// its first mix on.
     eased: Option<f32>,
+    /// A loop without a wave ([`WAVES`]): silent, at its start, until it
+    /// gets one.
+    waiting: bool,
 }
+
+/// How many waves the 360's sound engine has, and so how many sounds it
+/// plays at once: the pool `PalInstance_StartWave` (0x82837D90) takes one
+/// from holds 0x40, by the settings 0x8236B3A0 starts the engine with.
+pub const WAVES: usize = 0x40;
+
+/// A placed sound faded by its distance to under this isn't started
+/// (0x82076454): a one-shot is dropped, a loop waits.
+const FAINTEST_START: f32 = 0.01;
 
 /// A sound source's level eased towards `target` over `dt` seconds, as
 /// Pal's `PalSoundSource_Update` (0x8283CAB0) eases it: a rise of 0.1 or
@@ -632,7 +644,9 @@ pub struct Mixer {
     /// Each category's volume as the player set it (the options' sliders),
     /// under the scripts' levels.
     volumes: [f32; Category::ALL],
-    /// Most voices played at once; the quietest are dropped past it.
+    /// Most voices played at once ([`WAVES`]): past it a new sound takes
+    /// the quietest one's place, or isn't started if it is no louder
+    /// (0x82837BE0). A movie's sound is outside it.
     pub max_voices: usize,
     /// The environmental reverb the sounds placed in the world go
     /// through ([`crate::reverb`]), and its send.
@@ -656,9 +670,7 @@ impl Mixer {
             levels: [Glide::ONE; Category::ALL],
             pitches: [Glide::ONE; Category::ALL],
             volumes: [1.0; Category::ALL],
-            // The 360 sound system's pool of playing sounds (0x8236A528;
-            // that it is what limits voices is inferred).
-            max_voices: 256,
+            max_voices: WAVES,
             reverb: None,
             send: Vec::new(),
             holding: [false; Category::ALL],
@@ -733,16 +745,9 @@ impl Mixer {
     pub fn play(&mut self, play: Play) -> VoiceId {
         let id = VoiceId(self.next);
         self.next += 1;
-        if self.voices.len() >= self.max_voices
-            && let Some(quietest) = self
-                .voices
-                .iter()
-                .enumerate()
-                .filter(|(_, v)| !v.play.looping)
-                .min_by(|a, b| self.loudness(a.1).total_cmp(&self.loudness(b.1)))
-                .map(|(i, _)| i)
-        {
-            self.voices.swap_remove(quietest);
+        let waiting = !self.takes_wave(&play);
+        if waiting && !play.looping {
+            return id;
         }
         let held = self.holding[play.category.index()];
         self.voices.push(Voice {
@@ -752,8 +757,100 @@ impl Mixer {
             current: (0.0, 0.0),
             held,
             eased: None,
+            waiting,
         });
         id
+    }
+
+    /// Whether `play` gets a wave to start on (0x82837D90): not when its
+    /// distance leaves it under [`FAINTEST_START`]; a free one, else the
+    /// quietest playing sound's if `play` is louder, which then ends, or
+    /// waits if it loops.
+    fn takes_wave(&mut self, play: &Play) -> bool {
+        if play.category == Category::Movie {
+            return true;
+        }
+        if play.position.is_some() && self.distance_fade(play) < FAINTEST_START {
+            return false;
+        }
+        let on = |v: &&Voice| !v.waiting && v.play.category != Category::Movie;
+        if self.voices.iter().filter(on).count() < self.max_voices {
+            return true;
+        }
+        let quietest = self
+            .voices
+            .iter()
+            .filter(on)
+            .map(|v| (v.id, self.level_of(&v.play)))
+            .min_by(|a, b| a.1.total_cmp(&b.1));
+        let Some((quietest, level)) = quietest else {
+            return false;
+        };
+        if self.level_of(play) <= level {
+            return false;
+        }
+        self.gives_up_wave(quietest);
+        true
+    }
+
+    /// Voice `id` gives up its wave (0x82837BE0): a one-shot is over, a
+    /// loop waits to start again.
+    fn gives_up_wave(&mut self, id: VoiceId) {
+        self.voices.retain(|v| v.id != id || v.play.looping);
+        if let Some(v) = self.voice_mut(id) {
+            v.waiting = true;
+            v.cursor = 0.0;
+            v.current = (0.0, 0.0);
+            v.eased = None;
+        }
+    }
+
+    /// The waves' frame (0x82838558): a sound of the world whose distance
+    /// has faded it out gives up its wave, and the loops waiting for one
+    /// try again. The radios' songs keep playing unheard: the port's own,
+    /// as it times a station by its voice.
+    fn waves(&mut self) {
+        let faded: Vec<VoiceId> = self
+            .voices
+            .iter()
+            .filter(|v| {
+                !v.waiting
+                    && v.play.position.is_some()
+                    && matches!(v.play.category, Category::World | Category::Chatter)
+                    && self.distance_fade(&v.play) <= 0.0
+            })
+            .map(|v| v.id)
+            .collect();
+        for id in faded {
+            self.gives_up_wave(id);
+        }
+        let waiting: Vec<(VoiceId, Play)> = self
+            .voices
+            .iter()
+            .filter(|v| v.waiting)
+            .map(|v| (v.id, v.play.clone()))
+            .collect();
+        for (id, play) in waiting {
+            if self.takes_wave(&play)
+                && let Some(v) = self.voice_mut(id)
+            {
+                v.waiting = false;
+            }
+        }
+    }
+
+    /// How much of `play` its distance from the listener leaves, 0 to 1
+    /// (all of one that isn't placed).
+    fn distance_fade(&self, play: &Play) -> f32 {
+        play.position
+            .map_or(1.0, |at| play.falloff.gain(at.distance(self.listener)))
+    }
+
+    /// The level sounds are ranked by for a wave: the sound's own by its
+    /// distance fade (`PalInstance_Level`, 0x828379C0), not its category's
+    /// or the master's.
+    fn level_of(&self, play: &Play) -> f32 {
+        play.gain * self.distance_fade(play)
     }
 
     pub fn stop(&mut self, id: VoiceId) {
@@ -852,11 +949,6 @@ impl Mixer {
         )
     }
 
-    fn loudness(&self, v: &Voice) -> f32 {
-        let (l, r) = self.gains(&v.play);
-        l.max(r)
-    }
-
     /// Adds every voice into `out` (interleaved stereo, cleared first) and
     /// drops voices that finished.
     pub fn mix(&mut self, out: &mut [f32]) {
@@ -870,12 +962,16 @@ impl Mixer {
             g.step(seconds);
         }
         self.script_master.step(seconds);
+        self.waves();
         let pitches = self.pitches.map(|g| g.now);
         let gains: Vec<(f32, f32)> = self.voices.iter().map(|v| self.gains(&v.play)).collect();
         let reverb = self.reverb.is_some();
         self.send.clear();
         self.send.resize(if reverb { frames } else { 0 }, 0.0);
         for (v, target) in self.voices.iter_mut().zip(gains) {
+            if v.waiting {
+                continue;
+            }
             if v.held {
                 // Silent where it is; it comes back in from silence.
                 v.current = (0.0, 0.0);
@@ -2771,9 +2867,55 @@ mod tests {
         m.max_voices = 2;
         let quiet = m.play(Play::flat(tone(100, 100)).gain(0.1));
         let loud = m.play(Play::flat(tone(100, 100)));
-        let third = m.play(Play::flat(tone(100, 100)));
+        let third = m.play(Play::flat(tone(100, 100)).gain(0.1));
+        // As loud as the quietest is not louder: not started.
+        assert!(m.is_playing(quiet) && m.is_playing(loud));
+        assert!(!m.is_playing(third));
+        let louder = m.play(Play::flat(tone(100, 100)).gain(0.6));
         assert!(!m.is_playing(quiet));
-        assert!(m.is_playing(loud) && m.is_playing(third));
+        assert!(m.is_playing(loud) && m.is_playing(louder));
+    }
+
+    /// A loop that loses its wave waits silent and starts again once one
+    /// is free; a placed one gives its wave up out of reach, where a
+    /// one-shot isn't started at all (0x82838558, 0x82837BE0).
+    #[test]
+    fn a_loop_without_a_wave_waits_for_one() {
+        let mut m = Mixer::new(100);
+        m.max_voices = 1;
+        let mut looped = Play::flat(tone(100, 100)).gain(0.1);
+        looped.looping = true;
+        let hum = m.play(looped);
+        let bang = m.play(Play::flat(tone(100, 10)));
+        assert!(m.is_playing(hum) && m.is_playing(bang));
+        assert!(m.voices.iter().find(|v| v.id == hum).unwrap().waiting);
+        let mut out = [0.0; 40];
+        m.mix(&mut out);
+        assert!(!m.is_playing(bang));
+        m.mix(&mut out);
+        assert!(!m.voices[0].waiting);
+
+        let mut m = Mixer::new(100);
+        let far = Vec3::new(1.0e6, 0.0, 0.0);
+        let gone = m.play(Play::at(tone(100, 100), far));
+        assert!(!m.is_playing(gone));
+        let mut looped = Play::at(tone(100, 100), Vec3::ZERO);
+        looped.looping = true;
+        let hum = m.play(looped);
+        assert!(!m.voices[0].waiting);
+        m.set_position(hum, far);
+        m.mix(&mut out);
+        assert!(m.is_playing(hum) && m.voices[0].waiting);
+    }
+
+    /// The 360's engine is started with 64 waves.
+    #[test]
+    fn at_most_sixty_four_sounds_play_at_once() {
+        let mut m = Mixer::new(100);
+        for _ in 0..200 {
+            m.play(Play::flat(tone(100, 100)));
+        }
+        assert_eq!(m.voice_count(), 64);
     }
 
     /// An engine-like sound: a pulse every `1 / hz` seconds, decaying,

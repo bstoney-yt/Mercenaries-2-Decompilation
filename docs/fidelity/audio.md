@@ -184,7 +184,18 @@ should match them.
 - Otherwise the quietest instance gives up its wave to the new cue. A
   looping one keeps its place and can start again later.
 
-Traced. The pool's size is open.
+- A playing 3D sound whose distance fade reaches 0 gives up its wave the
+  same way (`PalInstance_Update` 0x82838558): a one-shot ends, a loop
+  waits and tries again every frame.
+- The pool holds **64** waves. `PalEngine_Init` (0x82830B28) reads the
+  pool sizes from the settings 0x8236B3A0 gives it; `PalEngine_CreatePools`
+  (0x82833678) makes the pool at +0x4C with the one at +0x06, 0x40.
+
+Traced. Ported: `Mixer` in `m2-engine` `audio.rs` (`WAVES`).
+
+The master voice 0x8283D5C8 makes carries one effect with 48 bytes of
+settings (the reverb's size; which effect is inferred). No limiter or
+compressor was found: the 64 waves and the levels are what bound the mix.
 
 ### Mix level (`PalSoundWave_UpdateMixVolumes`, 0x828439E8)
 
@@ -224,6 +235,7 @@ doubled when a flag is set, held to 0 to 2. Traced.
 | 0x82837D90 | `PalInstance_StartWave` | Level, wave, steal |
 | 0x82837BE0 | `PalInstance_StealWave` | Give up a wave |
 | 0x82837858 | `PalInstance_ReleaseWave` | Free a wave |
+| 0x82838558 | `PalInstance_Update` | An instance's frame: start, level, give up |
 | 0x82837B20 | `PalInstance_Stop` | Stop a cue |
 | 0x828379C0 | `PalInstance_Level` | Volume × fade |
 | 0x82831278 | `PalEngine_QuietestInstance` | Steal candidate |
@@ -237,5 +249,5 @@ doubled when a flag is set, held to 0 to 2. Traced.
 
 - The names of the contact handles, the wheeled and helicopter event, and
   the contact loop's events.
-- The wave pool's size; the extra 0.001 in the start delay.
+- The extra 0.001 in the start delay.
 - What the second `Sounds` table is, and its kinds 2 and 4.

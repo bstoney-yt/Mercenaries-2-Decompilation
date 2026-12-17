@@ -2671,10 +2671,10 @@ pub enum Loaded {
     NoPerson(u32, String),
     /// A hand weapon: name, model, muzzle and the node spent cases fly
     /// from (model space).
-    Weapon(&'static str, CpuModel, Vec3, Option<Vec3>),
+    Weapon(&'static str, CpuModel, Vec3, Option<crate::combat::Case>),
     /// Any other hand weapon's model the templates name: its name's hash,
     /// model, muzzle, case node.
-    HandModel(u32, CpuModel, Vec3, Option<Vec3>),
+    HandModel(u32, CpuModel, Vec3, Option<crate::combat::Case>),
     /// A model for the helicopters' deliveries (a helicopter's, a supply
     /// crate's): its hash, each node's place at rest, its rotors, and (a
     /// helicopter's) what to fly it by.

@@ -438,6 +438,8 @@ reach.
 | 0x8241E3D0, 0x8241E720 | `Hardpoint_Find`, `Hardpoint_WorldTransform` | Hardpoint lookups |
 | 0x8241E538 | `Hardpoint_FindInModel` | Model hardpoint, else bone chain |
 | 0x8222FA68 | `Effect_StartOnHardpoint` | Linked effect, mesh set-up |
+| 0x82408C30 | Template spawn, its `PhysicalLink`s | Each child linked with its record's place and turn (0x82855E08, table 0x83656008): the RPG flash's back blast is turned a quarter about x, out of the tube's back |
+| 0x82283A10 | Gun shot's effects | `MuzzleFlashTemplate` and `ShellEjectTemplate` spawned at their nodes' whole world transform, turn included |
 | 0x8222FD78 | `Effect_StopOnObject` | Remove an object's effects of a template |
 | 0x8222FF58 | `Link_MovePendingChildren` | Move waiting link records to a new object |
 | 0x82230030 | `StateOp_CreateObject` | A model state's `CreateObject` verb: an object at a bone (once labelled `AnimEvent_SpawnEffect`) |

@@ -114,15 +114,46 @@ pub const EJECT: u32 = 0x3d10_6439;
 /// Where a mounted gun of model `model` firing from `from` along `dir`
 /// throws its cases: as far behind its muzzle as its model's case node
 /// lies from its muzzle node, where the arsenal holds that model (the
-/// side and height of the node are not kept); else none.
-fn case_behind(arsenal: &Arsenal, model: Option<u32>, from: Vec3, dir: Vec3) -> Option<Vec3> {
+/// side and height of the node are not kept), turned as that node is with
+/// the gun laid along `dir`; else none.
+fn case_behind(arsenal: &Arsenal, model: Option<u32>, from: Vec3, dir: Vec3) -> Option<Case> {
     let w = arsenal.by_model.get(&model?)?;
-    Some(from - dir * w.muzzle.distance(w.eject?))
+    let eject = w.eject?;
+    Some(Case {
+        at: from - dir * w.muzzle.distance(eject.at),
+        turn: fx_turn(dir)? * eject.turn,
+    })
+}
+
+/// Where a gun throws its spent cases, and the turn of the node it throws
+/// them from ([`EJECT`]): the case effects fly along its +Y (from samples).
+///
+/// From the 360 code: a shot (0x82283A10) reads the node's whole place in
+/// the world (0x8241E538) and spawns the weapon's `ShellEjectTemplate` with
+/// it, turn and all (0x82409B38); the `MuzzleFlashTemplate` at the muzzle
+/// the same way.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Case {
+    pub at: Vec3,
+    pub turn: Quat,
+}
+
+impl Case {
+    /// This one, in the model's space, with the model placed by `m`.
+    fn placed(self, m: Mat4) -> Self {
+        let (_, turn, _) = m.to_scale_rotation_translation();
+        Self {
+            at: m.transform_point3(self.at),
+            turn: turn * self.turn,
+        }
+    }
 }
 
 /// A gun model's case node ([`EJECT`]), model space.
-pub fn eject_node(model: &m2_assets::model::Model) -> Option<Vec3> {
-    m2_assets::vehicle::marker(model, EJECT).map(Vec3::from)
+pub fn eject_node(model: &m2_assets::model::Model) -> Option<Case> {
+    let i = model.nodes.iter().position(|n| n.name_hash == EJECT)?;
+    let (_, turn, at) = (model.node_to_model(i as u16)?).to_scale_rotation_translation();
+    Some(Case { at, turn })
 }
 
 /// The grenade launcher (its template, `Grenade Launcher`): 75 rounds a
@@ -1138,7 +1169,7 @@ pub struct WeaponModel {
     pub muzzle: Vec3,
     /// Where its spent cases fly from: its model's `ShellEjectHardpoint`
     /// node ([`EJECT`]), if it has one.
-    pub eject: Option<Vec3>,
+    pub eject: Option<Case>,
     /// Weapon to right-hand transform held in both hands (aiming, or at
     /// the ready).
     pub grip: Mat4,
@@ -1195,7 +1226,7 @@ impl Arsenal {
         &mut self,
         name: &str,
         model: GpuModel,
-        points: (Vec3, Option<Vec3>),
+        points: (Vec3, Option<Case>),
         rig: Option<&Rig>,
     ) {
         let w = Some(self.hold(name == "mgl", model, points, rig));
@@ -1218,7 +1249,7 @@ impl Arsenal {
         &mut self,
         hash: u32,
         model: GpuModel,
-        points: (Vec3, Option<Vec3>),
+        points: (Vec3, Option<Case>),
         rig: Option<&Rig>,
     ) {
         let launcher = hash == m2_assets::name_hash("global_weapon_mgl");
@@ -1243,7 +1274,7 @@ impl Arsenal {
         &mut self,
         launcher: bool,
         model: GpuModel,
-        (muzzle, eject): (Vec3, Option<Vec3>),
+        (muzzle, eject): (Vec3, Option<Case>),
         rig: Option<&Rig>,
     ) -> WeaponModel {
         let mut w = WeaponModel {
@@ -4122,7 +4153,7 @@ impl Combat {
                     .copied(),
             };
             let Some(id) = id else { continue };
-            for (child, offset) in crate::particles::link_tree(id, &t.links) {
+            for (child, offset, _) in crate::particles::link_tree(id, &t.links) {
                 let Some(fire) = t.fires.get(&child) else {
                     continue;
                 };
@@ -4260,18 +4291,18 @@ impl Combat {
     fn gun_fired(
         &mut self,
         feel: Option<Feel>,
-        (from, case): (Vec3, Option<Vec3>),
+        (from, case): (Vec3, Option<Case>),
         dir: Vec3,
         size: f32,
         shooter: Option<u32>,
     ) {
-        if let (Some(shell), Some(at)) = (feel.and_then(|f| f.shell), case) {
+        if let (Some(shell), Some(case)) = (feel.and_then(|f| f.shell), case) {
             self.cases += 1;
             self.game_fx.push(GameFx {
                 template: FxTemplate::Id(shell),
-                at,
+                at: case.at,
                 hold: None,
-                turn: None,
+                turn: Some(case.turn),
                 owner: None,
                 surface: None,
             });
@@ -4289,7 +4320,7 @@ impl Combat {
                     template: FxTemplate::Id(flash),
                     at: from,
                     hold: None,
-                    turn: None,
+                    turn: fx_turn(dir),
                     owner: None,
                     surface: None,
                 });
@@ -5162,7 +5193,7 @@ impl Combat {
 
     /// A weapon's muzzle in her hands (or her chest), and where its spent
     /// cases leave it (its model's [`EJECT`] node), if it has one.
-    fn muzzle_and_case(f: &Field<'_>, weapon: Option<&WeaponModel>) -> (Vec3, Option<Vec3>) {
+    fn muzzle_and_case(f: &Field<'_>, weapon: Option<&WeaponModel>) -> (Vec3, Option<Case>) {
         let chest = f.player.character.position + Vec3::Y * 1.4;
         let (Some(w), Some((_, rig))) = (weapon, &f.player.model) else {
             return (chest, None);
@@ -5177,10 +5208,7 @@ impl Combat {
                 rig.two_handed,
             )
             .map_or((chest, None), |m| {
-                (
-                    m.transform_point3(w.muzzle),
-                    w.eject.map(|e| m.transform_point3(e)),
-                )
+                (m.transform_point3(w.muzzle), w.eject.map(|e| e.placed(m)))
             })
     }
 
@@ -5798,10 +5826,7 @@ impl Combat {
                         n.rig.two_handed,
                     )
                     .map_or((n.chest(), None), |m| {
-                        (
-                            m.transform_point3(w.muzzle),
-                            w.eject.map(|e| m.transform_point3(e)),
-                        )
+                        (m.transform_point3(w.muzzle), w.eject.map(|e| e.placed(m)))
                     })
             }
             _ => (n.chest(), None),

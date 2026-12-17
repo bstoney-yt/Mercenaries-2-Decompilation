@@ -32,9 +32,7 @@
 //! - `TimerRelative { seconds, realTime }` counts real time with
 //!   `realTime` true, else game time (0x82355480).
 //!
-//! **Invented:** an index past the table answers nil; the GUI's four
-//! names the port fires itself ([`ENGINE_FIRED`]) stay `Event` names
-//! until the GUI's own event tables are ported; the game's own posts
+//! **Invented:** an index past the table answers nil; the game's own posts
 //! share the 60 cap. Human states, weapons, clip events and context
 //! actions are told message by message, as on the 360 ([`Check::Told`]:
 //! two targets downed at once are both heard), and each callback runs as
@@ -525,20 +523,6 @@ fn kind_name(index: usize) -> Option<&'static str> {
     KINDS.get(index).map(|&(n, _)| n)
 }
 
-/// Names the GUI's widgets wait on that are no `Event` kind on the 360:
-/// the engine sends them to the GUI as its own event tables (`EventType`
-/// "TogglePDA" at 0x8242E7A0, "ShowSaveIcon" at 0x8239BBD8), which
-/// `Widget:SetEventHandler` files under `WidgetManager.WidgetEventIndex`
-/// when `Event[name]` is nil. Invented: until that path is ported,
-/// `Event.<name>` is the name for these four, so the handlers are made
-/// as events and the game fires them through `Event.__m2_fire`.
-const ENGINE_FIRED: [&str; 4] = [
-    "TogglePDA",
-    "PlayerCashChanged",
-    "ShowSaveIcon",
-    "HideSaveIcon",
-];
-
 #[derive(Debug)]
 struct Pending {
     /// Channel << 16 | serial, as the 360's ids.
@@ -781,12 +765,6 @@ impl Events {
                         Some(Value::Number(n)) if n.fract() == 0.0 && n >= 0.0 => {
                             Some(kind_name(n as usize))
                         }
-                        Some(Value::String(s))
-                            if let Some(&n) =
-                                ENGINE_FIRED.iter().find(|n| **n == s.to_string_lossy()) =>
-                        {
-                            Some(Some(n))
-                        }
                         other => {
                             return Err(mlua::Error::runtime(format!(
                                 "Event.{name}: kind must be a number, not {other:?}"
@@ -959,19 +937,8 @@ impl Events {
                 Ok(MultiValue::from_vec(vec![Value::Integer(ran)]))
             })?,
         )?;
-        // Any other name is nil, as on the 360, but for the names only
-        // the port fires ([`ENGINE_FIRED`]), which read as themselves.
-        let meta = lua.create_table()?;
-        meta.set(
-            "__index",
-            lua.create_function(|_, (_, k): (Value, Value)| {
-                Ok(match &k {
-                    Value::String(s) if ENGINE_FIRED.iter().any(|n| *n == s.to_string_lossy()) => k,
-                    _ => Value::Nil,
-                })
-            })?,
-        )?;
-        event.set_metatable(Some(meta))?;
+        // Any other name is nil, as on the 360: the screen's other events
+        // are its own tables ([`crate::gui_runtime::fire`]).
         lua.globals().set("Event", event)?;
         Ok(())
     }
@@ -2734,7 +2701,7 @@ fn check(
             Check::Fire(vec![Value::Number(step)])
         }
         // The game's own (the GUI's): fired by `Event.__m2_fire`.
-        kind if kind.starts_with("Gui") || ENGINE_FIRED.contains(&kind) => no,
+        kind if kind.starts_with("Gui") => no,
         // Not simulated yet: never fires, and is reported.
         _ => Check::Unhandled,
     }
@@ -4105,8 +4072,9 @@ mod tests {
         // The 360 has neither.
         assert_eq!(get("TimerAbsolute"), Value::Nil);
         assert_eq!(get("ObjectDamage"), Value::Nil);
-        // The GUI's own names, fired by the port, read as themselves.
-        assert!(matches!(get("TogglePDA"), Value::String(s) if s == "TogglePDA"));
+        // Nor the screen's own events, which are sent as tables.
+        assert_eq!(get("TogglePDA"), Value::Nil);
+        assert_eq!(get("GuiReticlePositionChange"), Value::Nil);
     }
 
     #[test]

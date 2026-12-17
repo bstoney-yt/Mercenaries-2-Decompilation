@@ -383,6 +383,15 @@ pub enum DrawItem {
     },
 }
 
+/// Where the 360's `Gui.GetReticlePosition` (0x8231AAB8) has the reticle,
+/// for every player and at all times: in the middle, a quarter of the way
+/// from the screen's middle to its top (0 at 0x820BAF14, 0.25 at
+/// 0x820DABDC). -1..=1 across and up.
+pub const RETICLE: [f32; 2] = [0.0, 0.25];
+
+/// The player's guid (`Sys.StringToGuid("0x1")`).
+const PLAYER: u32 = 1;
+
 /// The widget store.
 #[derive(Debug, Default)]
 pub struct Screen {
@@ -1785,7 +1794,10 @@ type Native = fn(&mut Screen, &Lua, &Args) -> mlua::Result<MultiValue>;
 /// Installs `_GuiInternal` over a new [`Screen`] (kept as the Lua state's
 /// app data, see [`screen`]) and returns it.
 pub fn install(lua: &Lua) -> mlua::Result<ScreenRef> {
-    let screen: ScreenRef = Rc::new(RefCell::new(Screen::default()));
+    let screen: ScreenRef = Rc::new(RefCell::new(Screen {
+        reticle: RETICLE,
+        ..Screen::default()
+    }));
     lua.set_named_registry_value(CALLBACKS, lua.create_table()?)?;
     let g = lua.create_table()?;
     for (name, f) in NATIVES {
@@ -1968,8 +1980,25 @@ pub fn flash_command(lua: &Lua, widget: u32, command: &str, argument: &str) -> m
 ///
 /// Don't fire `GuiInitialization`: the game's own loading initialises
 /// every widget, and handlers run twice record wrong animation points.
+///
+/// From the 360 code: only the kinds of the script events' table
+/// ([`crate::events::KINDS`]) come through `Event`. Anything else the
+/// engine tells the screen it sends as a table with its `EventType`
+/// (0x82372980, 0x8236EB60: `TogglePDA`, `ShowSaveIcon`), and the scripts
+/// hand that to the widgets filed for it
+/// (`MrxGuiBase.ProcessEventImmediate`): [`send`].
 pub fn fire(lua: &Lua, event: &str, args: impl IntoLuaMulti) -> mlua::Result<usize> {
     let args = args.into_lua_multi(lua)?;
+    if crate::events::kind_index(event).is_none() {
+        let shown = show_args(&args);
+        let table = match args.into_iter().next() {
+            Some(Value::Table(t)) => t,
+            _ => lua.create_table()?,
+        };
+        let heard = send(lua, event, &table)?;
+        note_fired(event, shown, heard);
+        return Ok(heard);
+    }
     let event_lib: Option<Table> = lua.globals().get("Event")?;
     let Some(fire) =
         event_lib.and_then(|e| e.raw_get::<Option<Function>>("__m2_fire").ok().flatten())
@@ -1982,6 +2011,34 @@ pub fn fire(lua: &Lua, event: &str, args: impl IntoLuaMulti) -> mlua::Result<usi
     let heard = fire.call::<usize>(MultiValue::from_vec(call))?;
     note_fired(event, shown, heard);
     Ok(heard)
+}
+
+/// Sends the screen an event table of `EventType` `event` through the
+/// scripts' own `MrxGuiBase.ProcessEventImmediate`, which calls each
+/// widget filed under it in `WidgetManager.WidgetEventIndex` (by
+/// `Widget:SetEventHandler`, for a name `Event` has no kind of) with the
+/// widget and the table; `ControllerInput` goes to the widget that holds
+/// the controls alone. The player's guid goes with it (`uPlayerGuid`), as
+/// in the engine's own. Returns how many widgets are filed for it (0
+/// before the scripts are loaded).
+fn send(lua: &Lua, event: &str, table: &Table) -> mlua::Result<usize> {
+    let Some(base) = lua.globals().get::<Option<Table>>("MrxGuiBase")? else {
+        return Ok(0);
+    };
+    let Some(process) = base.get::<Option<Function>>("ProcessEventImmediate")? else {
+        return Ok(0);
+    };
+    table.raw_set("EventType", event)?;
+    if !table.contains_key("uPlayerGuid")? {
+        table.raw_set("uPlayerGuid", crate::events::guid_value(PLAYER))?;
+    }
+    let filed = base
+        .get::<Option<Table>>("WidgetManager")?
+        .and_then(|m| m.get::<Option<Table>>("WidgetEventIndex").ok().flatten())
+        .and_then(|i| i.get::<Option<Table>>(event).ok().flatten())
+        .map_or(0, |w| w.pairs::<Value, Value>().count());
+    process.call::<()>(table)?;
+    Ok(filed)
 }
 
 /// How often an engine event went to the scripts, how many handlers heard
@@ -2951,6 +3008,48 @@ mod tests {
                 first: "1.50, {a=true b=2}".into(),
                 last: "nil".into(),
             }
+        );
+    }
+
+    /// An event the script events' table has no kind of reaches the widgets
+    /// filed for it through the scripts' own `ProcessEventImmediate`, with
+    /// its name and the player's guid; one it has a kind of does not. The
+    /// satellite view, the reticle's circle and the HQ's menu heard nothing
+    /// while these went through `Event` alone (#1521, #1533, #1539).
+    #[test]
+    fn an_event_of_no_kind_reaches_the_widgets_filed_for_it() {
+        let (host, _) = host();
+        let lua = host.lua();
+        // Before the scripts are loaded: nobody.
+        assert_eq!(fire(lua, "SatelliteStateChange", ()).unwrap(), 0);
+        run(
+            &host,
+            r#"
+            heard = {}
+            MrxGuiBase = { WidgetManager = { WidgetEventIndex = {
+                SatelliteStateChange = { one = true, two = true },
+            } } }
+            function MrxGuiBase.ProcessEventImmediate(t) heard[#heard + 1] = t end
+            "#,
+        );
+        let t = lua.create_table().unwrap();
+        t.raw_set("bActivate", true).unwrap();
+        assert_eq!(fire(lua, "SatelliteStateChange", t).unwrap(), 2);
+        assert_eq!(fire(lua, "ControllerInput", ()).unwrap(), 0);
+        fire(lua, "GuiHealthUpdate", (50, 100, false)).unwrap();
+        lua.globals()
+            .set("HER", crate::events::guid_value(PLAYER))
+            .unwrap();
+        run(
+            &host,
+            r#"
+            assert(#heard == 2, #heard)
+            assert(heard[1].EventType == "SatelliteStateChange" and heard[1].bActivate)
+            assert(heard[2].EventType == "ControllerInput")
+            for _, t in ipairs(heard) do
+                assert(t.uPlayerGuid == HER)
+            end
+            "#,
         );
     }
 
