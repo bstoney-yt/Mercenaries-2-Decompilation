@@ -2519,10 +2519,18 @@ impl Game {
                 }
             }
         }
-        // What a winch let go of (here or by the scripts) lands hard once.
-        for dropped in self.winches.take_dropped() {
-            eprintln!("winch: let go of {dropped:?}; its next crash is x120");
-            self.combat.mark_dropped(dropped);
+        // What her own helicopter's winch let go of (here or by the
+        // scripts) lands hard once; a delivery's does not.
+        let hers = (self.scene.player.as_ref())
+            .and_then(|p| p.driving)
+            .and_then(|i| self.scene.vehicles.get(i)?.id);
+        for (by, dropped) in self.winches.take_dropped() {
+            if crate::winches::lands_hard(by, hers) {
+                eprintln!("winch: let go of {dropped:?}; its next crash is x120");
+                self.combat.mark_dropped(dropped);
+            } else {
+                eprintln!("winch: {by:?} let go of {dropped:?}");
+            }
         }
         self.hang_deliveries_on_cables();
         // Each one's own collision goes on it for the goods on its bed.
@@ -6048,7 +6056,7 @@ impl Game {
                     return;
                 };
                 let hooked =
-                    cargo.is_some_and(|c| self.winches.attach(&mut world.physics, heli, &c));
+                    cargo.is_some_and(|c| self.winches.attach_under(&mut world.physics, heli, &c));
                 if hooked {
                     eprintln!("winch: the delivery's {guid:#x} hangs on its cable at {at:.1}");
                     self.scene.flights.cabled(guid, id);

@@ -345,8 +345,8 @@ Each step:
 
 - `Winch_PlayerHook` kind 0 and event 2 to 0x83232C58;
 - the cargo's +0xC4 flag back to 0, and its vtable +0x24 is called;
-- **if the cargo is a kind-2 body and the helicopter's vtable +0x30
-  check is true**, each of its parts gets Havok property **0x2006 = 120.0**
+- **if the cargo is a kind-2 body and a player sits in the helicopter**
+  (its vtable +0x30, 0x8217DC30, the byte +0x40: below), each of its parts gets Havok property **0x2006 = 120.0**
   (`HkProps_Set` 0x8262BC50 or `HkProps_Add` 0x8262BB10). Property
   0x2006 is a **one-shot collision-size multiplier** (round 67; see below);
 - cargo and part key cleared; the end link goes back to its own group
@@ -375,8 +375,10 @@ So a car the winch lets go of has its first contact after the release
 (normally its landing) count **120 ×** as big, for both the effects and
 the crash damage. Then it is back to normal. **Inferred:** this is how
 a car dropped from the winch lands hard enough to wreck itself or what
-it lands on. **Open:** what the helicopter's vtable +0x30 check is (it
-gates the mark).
+it lands on. The gate is the helicopter actor's byte +0x40: 0x82185408, which
+hears people get in and out, sets it (vtable +0x2C, 0x8217DC38) to whether
+anyone in its seats is in the player pool (0x824675F0). So only what a
+player's own helicopter drops is marked; a delivery the AI flies is not.
 
 **The magnet** (`Winch_Magnet` 0x82197710): deployed or deploying, no
 cargo, **more than 6 links**, and hung empty for **more than 2.0 s**

@@ -6,9 +6,11 @@
 //! Ghidra stops on):
 //! - Each link is a body of its own with a sphere shape (0x825F7E60) of
 //!   radius `+0x1F4` (0.3 unless the winch's hardpoint says otherwise),
-//!   given mass 102 400 (0x820F98C8) through the mass helper 0x8268C748
-//!   (0x8268C5C8 scales the shape's unit-density properties by the mass
-//!   asked over their own).
+//!   the hook one 320 kg and the rest 5 kg ([`HOOK_LINK`], [`CABLE_LINK`]),
+//!   with inertias worked out by 0x8268C748 (0x8268C5C8 scales the shape's
+//!   unit-density properties by the mass asked over their own). The shape
+//!   of the rest is another (+0x1E8); its radius is not read, the hook's
+//!   stands in.
 //! - Next links are joined at pivots half a link along the cable either
 //!   way, (0, ±0.08, 0) (0x826378D0's pivot pairs); the chain's tau is 0.6
 //!   and its damping 1.0.
@@ -25,14 +27,13 @@
 //! with those anchors stand in for Havok's chain solver, and its default
 //! solver for tau 0.6 and damping 1.0. Havok's solves the whole chain at
 //! once, so its links keep their spacing under any load; Rapier's joints
-//! are solved one after another, and a load many times a link's 320 kg
+//! are solved one after another, and a load many times a link's weight
 //! pulled them apart (48 t counted as stretched at once and was let go).
 //! **Invented** for that: a rope from the winch to the cargo's attach
 //! point, as long as the links out ([`rope_length`]), which carries the
 //! load; the links then carry only themselves. And after each step the
 //! links are put back within their spacing between its two ends
-//! ([`space_links`]), or a hard pull from a slack cable still parted them
-//! by their own 10 t. Neither has a strength to set: both are the chain's
+//! ([`space_links`]), or a hard pull from a slack cable still parted them. Neither has a strength to set: both are the chain's
 //! own length. Readings not confirmed: the link
 //! mass's unit (taken as kg); which two axes the 0.1 limits are on (taken
 //! as the cargo's tilt off the hook link, ±0.1 rad about x and z); the
@@ -43,25 +44,42 @@ use super::*;
 
 /// Half a link (+0x150).
 pub const HALF_LINK: f32 = 0.08;
-/// A link's mass, kg.
+/// What a link's body is made of.
+struct LinkBody {
+    /// Its mass, kg.
+    mass: f32,
+    /// The mass its inertia is worked out for, kg: far more, which makes a
+    /// link hard to turn, not heavy.
+    inertia_mass: f32,
+    /// Its damping, of its going and of its turning, per second.
+    damping: f32,
+}
+
+/// The hook link, the first out (link 0).
 ///
-/// From the 360 code: paying out (0x821962B8) builds each link's mass
-/// properties from 102,400 (0x820F98C8) by the inertia computer
-/// (0x8268C748), sets that inertia on its motion (+0x1C, 0x82629DC0),
-/// then sets its mass to 320 (0x82B7D818, the motion's +0x0C setter
-/// through 0x82629D80); the hook link's body info takes 320 too. The
-/// 102,400 makes a link hard to turn, not heavy. The port weighed each
-/// link 102,400 kg: seven links out dragged any helicopter down (a
-/// delivery sank to the ground where it started, VzaCon001).
-pub const LINK_MASS: f32 = 320.0;
-/// The mass a link's inertia is worked out for, kg (0x820F98C8).
-pub const LINK_INERTIA_MASS: f32 = 102_400.0;
-/// A link's damping, of its going and of its turning, per second.
+/// From the 360 code: paying out (0x821962B8) makes the first link in a
+/// branch of its own (0x82196908): its inertia from 102,400 (0x820F98C8)
+/// by the inertia computer (0x8268C748), its mass 320 (0x82B7D818, the
+/// body info's +0x90) and both dampings 0.99 (0x82B7D824, +0x94 and
+/// +0x98, which the body keeps at +0x184 and +0x188, 0x8262A168).
+const HOOK_LINK: LinkBody = LinkBody {
+    mass: 320.0,
+    inertia_mass: 102_400.0,
+    damping: 0.99,
+};
+
+/// Every other link: the same body info filled at 0x8219699C with an
+/// inertia from 2,500 (0x820F8C98), a mass of 5 (0x820BAF84) and dampings
+/// of 0.3 (0x820BAF0C).
 ///
-/// From the 360 code: paying out puts 0.99 (0x82B7D824) in each link
-/// body's +0x184 and +0x188 (0x821968B4), where the rigid body keeps its
-/// linear and its angular damping (0x8262A168).
-pub const LINK_DAMPING: f32 = 0.99;
+/// The port gave all of them the hook's: a delivery's 5 m of cable, 31
+/// links, weighed 9.9 t and braked its 1.5 t helicopter to 1.6 m/s
+/// (VzaCon001, #1524, #1525), where the 360's flies at 13 to 17.
+const CABLE_LINK: LinkBody = LinkBody {
+    mass: 5.0,
+    inertia_mass: 2_500.0,
+    damping: 0.3,
+};
 /// A link's radius unless the hardpoint says otherwise.
 pub const LINK_RADIUS: f32 = 0.3;
 /// Links out before cargo may be taken (0x82195E58).
@@ -81,7 +99,6 @@ pub(super) struct Cable {
     /// The winch's point on the helicopter, in its space.
     winch: Vec3,
     radius: f32,
-    mass: f32,
     /// Hook end first.
     links: Vec<r::RigidBodyHandle>,
     /// The top link's joint to the helicopter.
@@ -154,20 +171,13 @@ fn to_heli(winch: Vec3) -> r::SphericalJointBuilder {
 
 impl Physics {
     /// A cable for `heli`'s winch at `winch` (its space), with links of
-    /// `radius` and `mass`, none out.
-    pub fn add_cable(
-        &mut self,
-        heli: VehicleId,
-        winch: Vec3,
-        radius: f32,
-        mass: f32,
-    ) -> Option<CableId> {
+    /// `radius`, none out.
+    pub fn add_cable(&mut self, heli: VehicleId, winch: Vec3, radius: f32) -> Option<CableId> {
         let heli = self.vehicles.get(heli.0)?.as_ref()?.controller.chassis;
         self.cables.push(Some(Cable {
             heli,
             winch,
             radius,
-            mass,
             links: Vec::new(),
             top: None,
             cargo: None,
@@ -227,19 +237,22 @@ impl Physics {
             };
             let turn = Quat::from_array(b.position().rotation.to_array());
             let at = vec3(b.position().translation) + turn * c.winch;
-            let (radius, mass, heli, winch) = (c.radius, c.mass, c.heli, c.winch);
+            let (radius, heli, winch) = (c.radius, c.heli, c.winch);
             let (below, old_top) = (c.links.last().copied(), c.top);
-            // Its mass, and the inertia of a ball of the mass its inertia
-            // is worked out for (0x821962B8: 102,400 to 320).
-            let turning = 0.4 * mass * (LINK_INERTIA_MASS / LINK_MASS) * radius * radius;
+            let link = if below.is_none() {
+                &HOOK_LINK
+            } else {
+                &CABLE_LINK
+            };
+            let turning = 0.4 * link.inertia_mass * radius * radius;
             let body = self.world.insert_body(
                 r::RigidBodyBuilder::dynamic()
                     .translation(vector(at - Vec3::Y * HALF_LINK))
-                    .linear_damping(LINK_DAMPING)
-                    .angular_damping(LINK_DAMPING)
+                    .linear_damping(link.damping)
+                    .angular_damping(link.damping)
                     .additional_mass_properties(r::MassProperties::new(
                         vector(Vec3::ZERO),
-                        mass,
+                        link.mass,
                         vector(Vec3::splat(turning)),
                     )),
             );
@@ -620,9 +633,7 @@ mod tests {
         let load = p.add_prop_body(&block, Mat4::from_translation(Vec3::X * 60.0), false);
         let over = Vec3::new(60.0, 8.2, 0.0);
         let heli = p.add_vehicle(&crate::physics::tests::helicopter(), over, 0.0);
-        let c = p
-            .add_cable(heli, Vec3::ZERO, LINK_RADIUS, LINK_MASS)
-            .unwrap();
+        let c = p.add_cable(heli, Vec3::ZERO, LINK_RADIUS).unwrap();
         p.cable_pay_out(c, 32);
         // Kept there while its rotor spins up and its cable unrolls.
         p.fly(heli, 1.0);
@@ -671,7 +682,7 @@ mod tests {
     fn links_pay_out_and_reel_in_at_the_winch() {
         let (mut p, heli) = heli_over_ground();
         let c = p
-            .add_cable(heli, Vec3::new(0.0, -1.0, 0.0), LINK_RADIUS, 1.0)
+            .add_cable(heli, Vec3::new(0.0, -1.0, 0.0), LINK_RADIUS)
             .unwrap();
         assert_eq!(p.cable_hook(c), None);
         p.cable_pay_out(c, 10);
@@ -715,12 +726,12 @@ mod tests {
         assert_eq!(p.cargo_hang_point(VehicleId(5), Vec3::ZERO), None);
     }
 
-    // Seven links out weigh 7 x 320 kg, not 7 x 102,400 (0x821962B8).
+    // The hook link is the heavy one: 320 kg, the rest 5 (0x821962B8).
     #[test]
-    fn a_cable_weighs_its_links_320_kg_each() {
+    fn a_cable_weighs_its_hook_s_320_kg_and_5_a_link() {
         let (mut p, heli) = heli_over_ground();
         let c = p
-            .add_cable(heli, Vec3::new(0.0, -1.0, 0.0), LINK_RADIUS, LINK_MASS)
+            .add_cable(heli, Vec3::new(0.0, -1.0, 0.0), LINK_RADIUS)
             .unwrap();
         p.cable_pay_out(c, MIN_LINKS_TO_HOOK);
         p.step(1.0 / 60.0);
@@ -730,7 +741,7 @@ mod tests {
             .iter()
             .map(|&b| p.world.bodies.get(b).unwrap().mass())
             .sum();
-        assert!((kg - 7.0 * 320.0).abs() < 1.0, "{kg}");
+        assert!((kg - (320.0 + 6.0 * 5.0)).abs() < 1.0, "{kg}");
     }
 
     // The pilot's sweep meets the ground (the path mask, 0x822D3CB0);
@@ -757,7 +768,7 @@ mod tests {
         let (mut p, heli) = heli_over_ground();
         let crate_ = p.add_vehicle(&crate::physics::tests::car(), Vec3::new(0.0, 1.0, 0.0), 0.0);
         let c = p
-            .add_cable(heli, Vec3::new(0.0, -1.0, 0.0), LINK_RADIUS, 1.0)
+            .add_cable(heli, Vec3::new(0.0, -1.0, 0.0), LINK_RADIUS)
             .unwrap();
         p.cable_pay_out(c, 6);
         assert!(!p.cable_attach(c, crate_, Vec3::ZERO));
@@ -786,7 +797,7 @@ mod tests {
         let place = Mat4::from_translation(Vec3::new(0.0, 18.0, 0.0));
         let crate_ = p.add_prop_body(&piece, place, false);
         let c = p
-            .add_cable(heli, Vec3::new(0.0, -1.0, 0.0), LINK_RADIUS, 1.0)
+            .add_cable(heli, Vec3::new(0.0, -1.0, 0.0), LINK_RADIUS)
             .unwrap();
         p.cable_pay_out(c, 10);
         assert!(p.cable_attach_debris(c, crate_, Vec3::new(0.0, 1.0, 0.0)));
@@ -824,7 +835,7 @@ mod tests {
         let place = Mat4::from_translation(Vec3::new(0.0, 18.0, 0.0));
         let crate_ = p.add_prop_body(&piece, place, false);
         let c = p
-            .add_cable(heli, Vec3::new(0.0, -1.0, 0.0), LINK_RADIUS, 1.0)
+            .add_cable(heli, Vec3::new(0.0, -1.0, 0.0), LINK_RADIUS)
             .unwrap();
         p.cable_pay_out(c, 10);
         assert!(p.cable_attach_debris(c, crate_, Vec3::new(0.0, 1.0, 0.0)));
@@ -855,7 +866,7 @@ mod tests {
         let (mut p, heli) = heli_over_ground();
         let piece = LoosePiece::block(None, Vec3::new(0.0, 0.5, 0.0), Vec3::splat(0.5), 100.0);
         let c = p
-            .add_cable(heli, Vec3::new(0.0, -1.0, 0.0), LINK_RADIUS, LINK_MASS)
+            .add_cable(heli, Vec3::new(0.0, -1.0, 0.0), LINK_RADIUS)
             .unwrap();
         p.cable_pay_out(c, 10);
         // The cable unrolls first.
@@ -880,7 +891,7 @@ mod tests {
     fn a_cable_pulled_apart_is_stretched() {
         let (mut p, heli) = heli_over_ground();
         let c = p
-            .add_cable(heli, Vec3::new(0.0, -1.0, 0.0), LINK_RADIUS, 1.0)
+            .add_cable(heli, Vec3::new(0.0, -1.0, 0.0), LINK_RADIUS)
             .unwrap();
         p.cable_pay_out(c, 3);
         assert!(!p.cable_stretched(c));
