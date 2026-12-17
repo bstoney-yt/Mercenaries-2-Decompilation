@@ -505,6 +505,9 @@ struct ClumpGpu {
     /// blended. A cut-out's `material` thins out by itself.
     fading: Option<MaterialId>,
     instances: Vec<Mat4>,
+    /// A sphere round the places of each [`CLUMP_RUN`] instances in turn:
+    /// centre, radius.
+    bounds: Vec<(Vec3, f32)>,
 }
 
 /// A species' far stand-in on the GPU ([`world::FarTree`]): its parts,
@@ -1982,6 +1985,11 @@ impl World {
                                     cut_out: m.material.flags & flags::CUT_OUT != 0,
                                     fade,
                                     fading,
+                                    bounds: m
+                                        .instances
+                                        .chunks(CLUMP_RUN)
+                                        .map(places_bounds)
+                                        .collect(),
                                     instances: m.instances,
                                 });
                             }
@@ -2503,12 +2511,20 @@ impl World {
                 ];
                 for (turn, (material, translucent)) in turns.into_iter().flatten().enumerate() {
                     near.clear();
-                    near.extend(c.instances.iter().filter(in_view).filter(|m| {
-                        match clump_fades(frustum.depth(m.w_axis.truncate()), c.fade) {
-                            Some(fades) => c.fading.is_none() || fades == (turn == 1),
-                            None => false,
+                    // Most runs of instances have none to draw: they are
+                    // left without looking at each one.
+                    let runs = c.instances.chunks(CLUMP_RUN).zip(&c.bounds);
+                    for (run, &bounds) in runs {
+                        if clumps_out(bounds, eye, reach, frustum, c.fade) {
+                            continue;
                         }
-                    }));
+                        near.extend(run.iter().filter(in_view).filter(|m| {
+                            match clump_fades(frustum.depth(m.w_axis.truncate()), c.fade) {
+                                Some(fades) => c.fading.is_none() || fades == (turn == 1),
+                                None => false,
+                            }
+                        }));
+                    }
                     if near.is_empty() {
                         continue;
                     }
@@ -2612,6 +2628,36 @@ impl World {
         }
         Ok(drawn)
     }
+}
+
+/// How many of a clump mesh's instances are culled together.
+const CLUMP_RUN: usize = 32;
+
+/// The sphere round the middle of the box of `instances`' places.
+fn places_bounds(instances: &[Mat4]) -> (Vec3, f32) {
+    let places = || instances.iter().map(|m| m.w_axis.truncate());
+    let lo = places().fold(Vec3::INFINITY, Vec3::min);
+    let hi = places().fold(Vec3::NEG_INFINITY, Vec3::max);
+    let centre = (lo + hi) * 0.5;
+    let radius = places().fold(0.0, |r: f32, p| r.max(p.distance(centre)));
+    (centre, radius)
+}
+
+/// Whether no instance within `bounds` can be drawn: all past `reach`, all
+/// out of view, or all faded away.
+fn clumps_out(
+    bounds: (Vec3, f32),
+    eye: Vec3,
+    reach: f32,
+    frustum: &Frustum,
+    fade: Option<DepthFade>,
+) -> bool {
+    let (centre, radius) = bounds;
+    // A metre over, against rounding.
+    let radius = radius + 1.0;
+    centre.distance(eye) - radius > reach
+        || !frustum.sees(centre, radius + CLUMP_RADIUS)
+        || clump_fades(frustum.depth(centre) - radius, fade).is_none()
 }
 
 /// How far a scatter clump reaches from its origin, metres, for culling
@@ -3213,6 +3259,46 @@ mod tests {
         // Big enough to reach into view from just outside it.
         assert!(f.sees(Vec3::new(60.0, 0.0, -50.0), 40.0));
         assert!(Frustum::everything().sees(Vec3::new(0.0, 0.0, 50.0), 0.0));
+    }
+
+    /// A clump is only left whole when none of its instances would have
+    /// drawn by itself.
+    #[test]
+    fn a_clump_left_out_has_nothing_to_draw() {
+        let eye = Vec3::new(3.0, 8.0, -5.0);
+        let frustum = Frustum::from_view_proj(
+            Mat4::perspective_rh(1.0, 1.6, 0.1, 5000.0)
+                * Mat4::look_to_rh(eye, Vec3::new(0.3, -0.1, -1.0), Vec3::Y),
+        );
+        let (reach, fade) = (
+            120.0,
+            Some(DepthFade {
+                whole: 30.0,
+                gone: 50.0,
+            }),
+        );
+        let (mut left, mut kept) = (0, 0);
+        for x in -30..30 {
+            for z in -30..30 {
+                let at = Vec3::new(x as f32 * 9.0, 2.0, z as f32 * 9.0);
+                let places = [at, at + Vec3::new(14.0, 1.0, -11.0)];
+                let bounds = places_bounds(&places.map(Mat4::from_translation));
+                for fade in [fade, None] {
+                    let drawn = places.iter().any(|&p| {
+                        p.distance(eye) <= reach
+                            && frustum.sees(p, CLUMP_RADIUS)
+                            && clump_fades(frustum.depth(p), fade).is_some()
+                    });
+                    if clumps_out(bounds, eye, reach, &frustum, fade) {
+                        assert!(!drawn, "{at}");
+                        left += 1;
+                    } else {
+                        kept += 1;
+                    }
+                }
+            }
+        }
+        assert!(left > 6000 && kept > 0, "{left} left, {kept} kept");
     }
 
     #[test]
