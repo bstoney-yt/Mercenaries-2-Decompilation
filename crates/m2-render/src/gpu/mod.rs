@@ -703,7 +703,8 @@ struct MaterialUniforms {
     direct: [f32; 4],
     ambient: [f32; 4],
     /// Colour map takeover start and 1 / length, detail fade start and
-    /// 1 / length.
+    /// 1 / length; on anything but ground, the depth its alpha is gone at
+    /// and 1 / the depth it goes over (0: it doesn't).
     ground: [f32; 4],
     /// Per ground layer, the u row then the v row (world space).
     layer_uv: [[f32; 4]; 8],
@@ -1792,9 +1793,13 @@ impl WgpuBackend {
                 desc.ambient[2],
                 ground_fit()[4],
             ],
-            ground: {
-                let fit = ground_fit();
-                [fit[0], 1.0 / fit[1], fit[2], 1.0 / fit[3]]
+            ground: match desc.depth_fade {
+                _ if desc.ground => {
+                    let fit = ground_fit();
+                    [fit[0], 1.0 / fit[1], fit[2], 1.0 / fit[3]]
+                }
+                Some(f) => [f.gone, 1.0 / (f.gone - f.whole).max(1e-3), 0.0, 0.0],
+                None => [0.0; 4],
             },
             layer_uv: {
                 let mut rows = [[0.0; 4]; 8];

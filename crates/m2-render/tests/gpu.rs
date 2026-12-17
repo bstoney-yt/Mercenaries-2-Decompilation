@@ -297,6 +297,56 @@ fn culls_counter_clockwise_faces_unless_double_sided() {
     }
 }
 
+/// Grass goes with view depth: a blended surface by its alpha, a cut-out
+/// once its alpha falls to the cutoff.
+#[test]
+fn alpha_fades_with_view_depth() {
+    let Some(mut b) = backend() else { return };
+    let (vb, ib) = quad(&mut b);
+    let white = MaterialDesc {
+        lit: false,
+        fog: false,
+        depth_fade: Some(DepthFade {
+            whole: 30.0,
+            gone: 50.0,
+        }),
+        ..MaterialDesc::default()
+    };
+    let blended = MaterialDesc {
+        blend: BlendMode::Translucent,
+        ..white
+    };
+    let cut = MaterialDesc {
+        blend: BlendMode::Masked { cutoff: 0.3 },
+        ..white
+    };
+    b.set_material(MaterialId(1), &blended).unwrap();
+    b.set_material(MaterialId(2), &cut).unwrap();
+    let mut red = |material: u32, depth: f32| {
+        let eye = Vec3::new(0.0, 0.0, -depth);
+        let v = View::perspective(eye, Vec3::Z, 60f32.to_radians(), 1.0, 0.1, 200.0);
+        b.begin_frame(&v).unwrap();
+        b.draw(&draw(
+            vb,
+            ib,
+            material,
+            Mat4::from_scale(Vec3::new(100.0, 100.0, 1.0)),
+        ))
+        .unwrap();
+        b.end_frame().unwrap();
+        pixel(&b.read_pixels().unwrap(), 32, 32)[0]
+    };
+    let near = red(1, 29.0);
+    let gone = red(1, 51.0);
+    let half = red(1, 40.0);
+    assert!(gone < half && half < near, "{gone} {half} {near}");
+    assert_eq!(near, red(1, 10.0));
+    // 0.35 of it left at 43 m, 0.25 at 45 m.
+    assert_eq!(red(2, 10.0), near);
+    assert_eq!(red(2, 43.0), near);
+    assert_eq!(red(2, 45.0), gone);
+}
+
 #[test]
 fn nearer_draws_hide_farther_ones() {
     let Some(mut b) = backend() else { return };
