@@ -6727,6 +6727,7 @@ fn mission_for_screenshot(
                     if contract.as_ref().map(|c| &c.0) != back_since.as_ref().map(|b| &b.0) {
                         back_since = None;
                     }
+                    a.contract_changed(contract.is_some());
                     on_contract = contract;
                 }
                 if let Some((name, at)) = &back_since
