@@ -121,6 +121,19 @@ impl Cascades {
         self.texels[i] = old.texels[i];
     }
 
+    /// Whether a caster bounded by `sphere` (world space; `None`: no
+    /// bounds) is drawn into cascade `i`: whenever its sphere reaches the
+    /// cascade, however small it is there. From the 360 code: the frame's
+    /// shadow pass (0x821B6A98) gives each caster a cascade mask from its
+    /// bounding sphere against the shadow volume and each cascade's planes
+    /// alone (0x82568EA0), and draws it into every cascade left in the mask
+    /// (0x821B8140). Leaving out casters under two texels of a cascade, as
+    /// this renderer did, made small things' shadows go as they moved into
+    /// a coarser cascade.
+    pub fn casts_into(&self, i: usize, sphere: Option<(Vec3, f32)>) -> bool {
+        sphere.is_none_or(|(centre, radius)| self.touches(i, centre, radius))
+    }
+
     /// Whether a world-space sphere can cast into cascade `i`.
     pub fn touches(&self, i: usize, centre: Vec3, radius: f32) -> bool {
         let c = self.light.transform_point3(centre);
@@ -255,6 +268,25 @@ mod tests {
             assert!(far <= 1, "frame {f}");
             assert!(refreshes_lightly(0, f));
         }
+    }
+
+    // A pebble 300 m off in the farthest cascade, a fraction of a texel
+    // there, still casts into it; one beyond every cascade does not.
+    #[test]
+    fn a_caster_casts_into_every_cascade_it_reaches_however_small() {
+        let view = View {
+            view: Mat4::look_at_rh(Vec3::new(0.0, 2.0, 0.0), Vec3::new(0.0, 2.0, -1.0), Vec3::Y),
+            projection: Mat4::perspective_rh(1.0, 16.0 / 9.0, 0.5, 2000.0),
+            near: 0.5,
+            ..View::default()
+        };
+        let c = Cascades::new(&view, Vec3::new(0.3, -1.0, 0.2), 400.0).expect("sun up");
+        let pebble = (Vec3::new(0.0, 0.0, -300.0), 0.05);
+        let far = CASCADES - 1;
+        assert!(pebble.1 < c.texels[far], "under a texel there");
+        assert!(c.casts_into(far, Some(pebble)));
+        assert!(c.casts_into(far, None));
+        assert!(!c.casts_into(far, Some((Vec3::new(0.0, 0.0, 3000.0), 0.05))));
     }
 
     #[test]
