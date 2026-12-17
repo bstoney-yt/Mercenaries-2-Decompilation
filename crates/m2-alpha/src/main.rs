@@ -150,6 +150,7 @@ mod touch;
 mod touch_break;
 mod traffic;
 mod ui;
+mod vehicle_round_check;
 mod walk_check;
 mod warmup;
 mod winch_check;
@@ -330,6 +331,9 @@ struct Options {
     /// `--soldier-round-check`: how fast soldiers' rounds and hers fly
     /// ([`soldier_round_check`]).
     soldier_round_check: bool,
+    /// `--vehicle-round-check`: how fast her vehicles' shells and rockets
+    /// fly, and an AI gunner's ([`vehicle_round_check`]).
+    vehicle_round_check: bool,
     /// `--binocular-check`: the binoculars driven by a scripted look and
     /// zoom, offscreen, PASS/FAIL against the 360 ([`binoculars::check`]).
     binocular_check: bool,
@@ -1112,6 +1116,7 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
             "--beam-check" => o.beam_check = true,
             "--round-check" => o.round_check = true,
             "--soldier-round-check" => o.soldier_round_check = true,
+            "--vehicle-round-check" => o.vehicle_round_check = true,
             "--binocular-check" => o.binocular_check = true,
             "--back-blast-check" => o.back_blast_check = true,
             "--wreck-blast-check" => {
@@ -2316,6 +2321,13 @@ fn run(
             anyhow::bail!("--soldier-round-check needs the game (--install)");
         };
         let pass = soldier_round_check::run(install)?;
+        errlog::exit(if pass { 0 } else { 1 });
+    }
+    if options.vehicle_round_check {
+        let Some(install) = &install else {
+            anyhow::bail!("--vehicle-round-check needs the game (--install)");
+        };
+        let pass = vehicle_round_check::run(install)?;
         errlog::exit(if pass { 0 } else { 1 });
     }
     if options.sea_check {
