@@ -389,7 +389,7 @@ m2-alpha [options]
                          comma-separated list for each in turn), put her at
                          it and take it with the use key, logging where she
                          is after (context-check lines)
-  --dialog-keys <keys>   with --mission --after-contract: the keys pressed in a
+  --dialog-keys <keys>   with --mission --screenshot: the keys pressed in a
                          dialog box the scripts put up (up, down, left,
                          right, accept,
                          back; comma-separated), the first 3 s after it
