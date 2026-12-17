@@ -1009,6 +1009,31 @@ impl Avm {
         self.set(player, &t, name, value);
     }
 
+    /// `delete name` (action 0x3B): the variable goes from the object that
+    /// has it, not only from the function's own locals.
+    ///
+    /// From the 360 code: the interpreter (0x8270E340, case 0x3B) finds the
+    /// owner with 0x826FF440, which goes through the scopes from the inside
+    /// out, then the timeline the script runs on (+0x74), then `_global`
+    /// (+0x254), and deletes the name there. The contract fanfare ends its
+    /// count-up with `delete onEnterFrame` inside a function: the handler is
+    /// on the timeline.
+    fn delete_variable(&mut self, frame: &Frame, name: &str) -> bool {
+        let mut s = Some(Rc::clone(&frame.scope));
+        while let Some(scope) = s {
+            if Rc::ptr_eq(&scope.obj, &self.global) {
+                break;
+            }
+            if scope.obj.borrow_mut().delete(name) {
+                return true;
+            }
+            s = scope.parent.clone();
+        }
+        let timeline = self.clip_object(frame.target);
+        let gone = timeline.borrow_mut().delete(name);
+        gone || self.global.borrow_mut().delete(name)
+    }
+
     /// `a.b.c`, `/a/b:c`, `_root.a`, `_parent._parent.b`: from the frame's
     /// timeline.
     fn eval_path(&mut self, player: &mut Player, frame: &Frame, path: &str) -> Value {
@@ -1339,7 +1364,7 @@ impl Avm {
                 0x3B => {
                     let name = pop(&mut stack);
                     let name = self.to_str(player, &name);
-                    let done = frame.scope.obj.borrow_mut().delete(&name);
+                    let done = self.delete_variable(frame, &name);
                     stack.push(Value::Bool(done));
                 }
                 0x3C | 0x41 => {

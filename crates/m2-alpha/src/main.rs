@@ -78,6 +78,7 @@ mod drops;
 mod drown_check;
 mod entrance_marker;
 mod errlog;
+mod fanfare_check;
 mod flicker;
 mod flights;
 mod flow;
@@ -320,6 +321,9 @@ struct Options {
     /// `--ragdoll-check`: the ragdoll camera driven by a scripted look,
     /// offscreen, PASS/FAIL against the 360 ([`game::ragdoll_check`]).
     ragdoll_check: bool,
+    /// `--fanfare-check`: the contract-complete panel closed with Enter
+    /// ([`fanfare_check`]).
+    fanfare_check: bool,
     /// `--sea-check`: the sea's foam over a flat bed, offscreen
     /// ([`sea_check`]).
     sea_check: bool,
@@ -1125,6 +1129,7 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
             }
             "--fuel-check" => o.fuel_check = true,
             "--ragdoll-check" => o.ragdoll_check = true,
+            "--fanfare-check" => o.fanfare_check = true,
             "--sea-check" => o.sea_check = true,
             "--knockdown-check" => o.knockdown_check = true,
             "--beam-check" => o.beam_check = true,
@@ -2346,6 +2351,12 @@ fn run(
         };
         let pass = vehicle_round_check::run(install)?;
         errlog::exit(if pass { 0 } else { 1 });
+    }
+    if options.fanfare_check {
+        let Some(install) = &install else {
+            anyhow::bail!("--fanfare-check needs the game (--install)");
+        };
+        errlog::exit(if fanfare_check::run(install) { 0 } else { 1 });
     }
     if options.sea_check {
         let Some(install) = &install else {

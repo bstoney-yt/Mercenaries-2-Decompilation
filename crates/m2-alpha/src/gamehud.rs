@@ -1428,6 +1428,7 @@ struct PauseOut {
     news: crate::pause::News,
     available: bool,
     store: bool,
+    fanfare: bool,
 }
 
 /// What the front end ([`GameHud::start_shell`]) asks of the game.
@@ -1516,6 +1517,7 @@ pub struct GameHud {
     pause_available: bool,
     /// The shop's store screen is up, as last drawn.
     store_up: bool,
+    fanfare_up: bool,
     log: Option<BufWriter<File>>,
 }
 
@@ -1583,6 +1585,7 @@ impl GameHud {
             pause_news: crate::pause::News::default(),
             pause_available: false,
             store_up: false,
+            fanfare_up: false,
             log,
         }
     }
@@ -1597,6 +1600,16 @@ impl GameHud {
     /// go to it, [`HudState::pad_keys`]).
     pub fn store_up(&self) -> bool {
         self.ready() && self.store_up
+    }
+
+    /// A fanfare's panel is up (for `--fanfare-check`).
+    pub fn fanfare_up(&self) -> bool {
+        self.ready() && self.fanfare_up
+    }
+
+    /// How many pieces the HUD last drew (for `--fanfare-check`).
+    pub fn drawn(&self) -> usize {
+        self.prims.len()
     }
 
     /// What the game's pause menu asked of play since the last time.
@@ -1792,6 +1805,7 @@ impl GameHud {
                 self.pause_news.merge(pause.news);
                 self.pause_available = pause.available;
                 self.store_up = pause.store;
+                self.fanfare_up = pause.fanfare;
                 // Handed over already (a frame queued before it in this
                 // drain broke): a later frame does not take it back.
                 if self.failed() {
@@ -3229,6 +3243,7 @@ impl Thread {
                 news: self.pause_native.take_news(),
                 available: names.values().any(|n| n == PAUSE_LAYOUT),
                 store: self.store_up(),
+                fanfare: self.fanfare_up(),
             }),
         }
     }
@@ -7968,6 +7983,7 @@ mod paint_tests {
             pause_news: crate::pause::News::default(),
             pause_available: false,
             store_up: false,
+            fanfare_up: false,
             log: None,
         }
     }
