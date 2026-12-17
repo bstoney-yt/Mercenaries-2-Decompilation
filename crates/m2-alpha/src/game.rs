@@ -193,6 +193,9 @@ pub struct Game {
     pub paths: crate::paths::PathMoves,
     /// Traffic on the road network (`crate::roads`).
     pub roads: crate::roads::RoadTraffic,
+    /// How many of the island's objects had died when the roads last
+    /// heard ([`crate::roads::RoadTraffic::objects_gone`]).
+    died_seen: usize,
     /// The road graph the GPS route is searched on
     /// ([`m2_engine::gps_route`]), made the first time it is asked for.
     road_graph: Option<std::sync::Arc<m2_engine::gps_route::RoadGraph>>,
@@ -675,6 +678,7 @@ impl Game {
             path_hints: crate::path_hints::PathHints::default(),
             paths: crate::paths::PathMoves::default(),
             roads: crate::roads::RoadTraffic::default(),
+            died_seen: 0,
             road_graph: None,
             census: std::env::var("M2_LIFE_CENSUS")
                 .ok()
@@ -2798,6 +2802,27 @@ impl Game {
                 .as_ref()
                 .filter(|p| p.driving.is_none())
                 .map(|p| p.character.position);
+            // The island's objects that died, and the props wrecked: the
+            // bridges among them close their roads (the 360's object
+            // events, 0x831B21C0, read by the road manager, 0x82263058).
+            let died = self.destruction.destroyed.len() + world.destroyed.len();
+            if died != self.died_seen {
+                self.died_seen = died;
+                let gone: Vec<u32> = self
+                    .destruction
+                    .destroyed
+                    .iter()
+                    .chain(world.destroyed.iter())
+                    .filter_map(|&i| world.index.objects.get(i).map(|o| o.entity))
+                    .collect();
+                self.roads.objects_gone(gone);
+            }
+            let wrecked: Vec<u32> = self
+                .roads
+                .dynamic_pieces()
+                .filter(|&e| self.scene.props.get(e).is_some_and(|(p, _)| p.wrecked))
+                .collect();
+            self.roads.objects_gone(wrecked);
             self.roads.drive(
                 &mut world.physics,
                 &self.scene.vehicles,
