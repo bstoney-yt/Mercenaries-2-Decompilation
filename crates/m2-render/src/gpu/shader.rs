@@ -1543,7 +1543,8 @@ mod tests {
 
     /// Glows draw in display values: a particle's texture as stored times
     /// its vertex colour, what the air keeps and nothing scattered in; a
-    /// translucent surface covers them by its alpha alone.
+    /// translucent surface covers them by its alpha, and a beam adds its
+    /// light to them.
     #[test]
     fn glows_draw_in_display_values() {
         let layout =
@@ -1557,7 +1558,11 @@ mod tests {
             )
         );
         assert!(src.contains("var keep = vec3<f32>(v.haze.a);"));
-        assert!(src.contains("return vec4<f32>(0.0, 0.0, 0.0, surface(v, front).a);"));
+        // It adds no light of its own, unless it is a beam.
+        let cover = src.split("fn fs_cover").nth(1).unwrap();
+        let (cover, _) = cover.split_once("\n}").unwrap();
+        assert!(cover.contains("var rgb = vec3<f32>(0.0);"));
+        assert!(cover.contains("if materials[material_at].direct.w > 0.5 {"));
         let glow = src.split("fn fs_glow").nth(1).unwrap();
         let glow = glow.split("fn fs_cover").next().unwrap();
         assert!(!glow.contains("through_air"));
