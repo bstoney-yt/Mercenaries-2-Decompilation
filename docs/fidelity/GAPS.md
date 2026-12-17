@@ -1817,6 +1817,22 @@ only a player's character.
   is then no seat table to read its entrances from; the 360 reads them from the
   template (0x82440F30). Invented, and only for that case.
 
+**Radios (#1537, 2026-12-17)**. From the 360 code (`MusicSources_Update`
+0x82362E30, `MusicSource_Step` 0x82363230, `MusicSource_PickRandomCue`
+0x82363300): the draw (one random number over the songs other than the
+last), the 1.5 s that being in or out of reach must stand, the states a
+radio may take over from, and the next song as one ends. Not as the 360's:
+
+- **The switch.** The song plays on the score's two decks, so the score
+  gives way to it and comes back by the decks' own change of cue (next
+  exit marker, 0.5 s crossfade). The 360 moves the score to the radios'
+  own state (`source`) and plays the song as a sound of the radio's,
+  through the cue queue (0x83224D60).
+- **Two radios in reach.** The nearest is taken; the 360 takes the last in
+  its list of 8, whose order is not known here.
+- **Coming back.** The score returns in the state it is in by then; the
+  360 asks for the state it was in as the radio began.
+
 ## Closed
 
 None yet.
