@@ -320,7 +320,7 @@ fn hero_state(game: &Game, now: f64) -> Option<HeroState> {
     if !p.character.grounded {
         flags |= HeroState::AIRBORNE;
     }
-    if p.aiming {
+    if p.gun_up {
         flags |= HeroState::AIMING;
     }
     if p.driving.is_some() || !game.on_foot {

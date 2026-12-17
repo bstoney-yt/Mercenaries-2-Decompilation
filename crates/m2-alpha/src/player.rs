@@ -591,7 +591,7 @@ pub struct Player {
     /// without crouching her, and whether it is up.
     pub firing: bool,
     gun: on_foot::GunUp,
-    gun_up: bool,
+    pub gun_up: bool,
     /// Where the camera may look as she aims in: the aim points (0.875 m
     /// up) of the people in her view with a clear line to them, with
     /// their velocities, which the game gathers each step
