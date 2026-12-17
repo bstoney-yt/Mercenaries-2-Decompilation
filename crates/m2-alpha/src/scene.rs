@@ -1810,6 +1810,9 @@ pub struct Cue {
     /// The `Sounds` table parameter the category gives it
     /// ([`cue_param`]).
     pub param: u32,
+    /// How much of the person is under water, 0 to 1, for a surface sound
+    /// ([`m2_engine::audio::PARAM_WATER`]); 0 for the others.
+    pub water: f32,
 }
 
 /// The `Sounds` table parameter a clip's sound event of `category` asks
@@ -1823,8 +1826,8 @@ pub struct Cue {
 /// `SoundEffect` set; a missing set is the wildcard. Inferred: the
 /// port's surface word of the triangle under them stands for the
 /// material (the table's footstep parameters hash as those words:
-/// `TERRAIN_DIRT`, `ASPHALT`, ...). The material's own value (+0x50) the
-/// 360 sends with it is not read.
+/// `TERRAIN_DIRT`, `ASPHALT`, ...). The value the 360 sends with it is how
+/// much of the person is under water ([`Cue::water`]).
 pub fn cue_param(category: &str, ground: u32, weapon: Option<u32>) -> u32 {
     use m2_assets::animation_table::ANY;
     match category.to_ascii_lowercase().as_str() {
@@ -4488,36 +4491,54 @@ impl Scene {
                 })
                 .map_or(0, |(.., surface)| surface)
         };
+        // How much of someone `tall` standing at `feet` is under water.
+        let water = |feet: Vec3, tall: f32| {
+            world
+                .and_then(|w| w.physics.water_at(feet.x, feet.z))
+                .map_or(0.0, |level| {
+                    m2_engine::durability::submerged_share(feet.y, feet.y + tall, level)
+                })
+        };
         let mut out = Vec::new();
-        let mut take =
-            |rig: &mut Rig, feet: Vec3, hers: bool, heard: bool, set: u32, weapon: Option<u32>| {
-                let at = feet + Vec3::Y;
-                for (c, e) in rig.cues.drain(..) {
-                    let Some(ev) = rig.clips.get(c).and_then(|c| c.clip.events.get(e)) else {
-                        continue;
-                    };
-                    if heard && ev.category.to_ascii_lowercase().starts_with("sound") {
-                        let surface = ev.category.eq_ignore_ascii_case("sound_surface");
-                        out.push(Cue {
-                            name: ev.name.clone(),
-                            category: ev.category.clone(),
-                            at,
-                            hers,
-                            set,
-                            param: cue_param(
-                                &ev.category,
-                                if surface { ground(feet) } else { 0 },
-                                weapon,
-                            ),
-                        });
-                    }
+        let mut take = |rig: &mut Rig,
+                        body: &m2_engine::physics::Character,
+                        hers: bool,
+                        heard: bool,
+                        set: u32,
+                        weapon: Option<u32>| {
+            let feet = body.position;
+            let at = feet + Vec3::Y;
+            for (c, e) in rig.cues.drain(..) {
+                let Some(ev) = rig.clips.get(c).and_then(|c| c.clip.events.get(e)) else {
+                    continue;
+                };
+                if heard && ev.category.to_ascii_lowercase().starts_with("sound") {
+                    let surface = ev.category.eq_ignore_ascii_case("sound_surface");
+                    out.push(Cue {
+                        name: ev.name.clone(),
+                        category: ev.category.clone(),
+                        at,
+                        hers,
+                        set,
+                        param: cue_param(
+                            &ev.category,
+                            if surface { ground(feet) } else { 0 },
+                            weapon,
+                        ),
+                        water: if surface {
+                            water(feet, body.height)
+                        } else {
+                            0.0
+                        },
+                    });
                 }
-            };
+            }
+        };
         let hero = self.hero.template();
         if let Some(p) = &mut self.player
             && let Some((_, rig)) = &mut p.model
         {
-            take(rig, p.character.position, true, true, set_of(hero), weapon);
+            take(rig, &p.character, true, true, set_of(hero), weapon);
         }
         for n in &mut self.people.npcs {
             let feet = n.character.position;
@@ -4528,7 +4549,7 @@ impl Scene {
                 .get(n.kind)
                 .map_or(ANY, |k| set_of(&k.role));
             let gun = n.gun.as_ref().and_then(|g| gun_set(g.template));
-            take(&mut n.rig, feet, false, heard, set, gun);
+            take(&mut n.rig, &n.character, false, heard, set, gun);
         }
         out
     }

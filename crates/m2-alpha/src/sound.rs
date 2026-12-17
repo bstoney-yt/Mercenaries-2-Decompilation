@@ -315,7 +315,7 @@ pub struct GameAudio {
     key_tables: Arc<Mutex<Option<Arc<Vec<m2_assets::CueTable>>>>>,
     /// Breaks heard before their key's sounds were read: the key, where,
     /// and when (played once read, if still fresh).
-    key_waiting: Vec<(u32, Vec3, Instant)>,
+    key_waiting: Vec<(u32, Vec3, f32, Instant)>,
     /// Flat cues the interface's tables don't have, waiting for the
     /// world's cue tables to be read for them (the survival mode's
     /// `sfx_survival_lp`, a mixed cue of the world's): the cue and its
@@ -2111,7 +2111,9 @@ impl GameAudio {
             for cue in cues.iter().take(CUES_AT_ONCE) {
                 let handle = name_hash(&cue.name);
                 match self.sound_table.find(cue.set, handle, cue.param) {
-                    Some(key) => self.play_key(key, cue.at),
+                    Some(key) => {
+                        let _ = self.play_key_in(key, cue.at, 1.0, cue.water);
+                    }
                     None => eprintln!(
                         "sound: clip {} {} (set {:08x}, param {:08x}): no row, silent",
                         cue.category, cue.name, cue.set, cue.param
@@ -3231,13 +3233,19 @@ impl GameAudio {
     }
 
     fn play_key_at(&mut self, key: u32, at: Vec3, level: f32) -> Option<VoiceId> {
+        self.play_key_in(key, at, level, 0.0)
+    }
+
+    /// [`play_key_at`](Self::play_key_at) for someone with `water` of them
+    /// under water ([`KeySounds::wet`]).
+    fn play_key_in(&mut self, key: u32, at: Vec3, level: f32, water: f32) -> Option<VoiceId> {
         match self.keys.get(&key) {
             Some(Some(found)) => {
                 let found = found.clone();
                 let pick = self.random();
-                if let Some(buffer) = found.pick(pick).cloned() {
+                if let Some(buffer) = found.wet(water, pick).or_else(|| found.pick(pick).cloned()) {
                     eprintln!(
-                        "sound: key {key:08x}, sound {:08x} ({:.2} s) at {at:.1}",
+                        "sound: key {key:08x}, sound {:08x} ({:.2} s) at {at:.1}, {water:.2} under water",
                         buffer.hash,
                         buffer.seconds()
                     );
@@ -3269,7 +3277,7 @@ impl GameAudio {
                     self.keys.insert(key, None);
                     return None;
                 }
-                self.key_waiting.push((key, at, Instant::now()));
+                self.key_waiting.push((key, at, water, Instant::now()));
                 self.ask_key(key);
                 None
             }
@@ -3562,15 +3570,15 @@ impl GameAudio {
         }
         let now = Instant::now();
         let waiting = std::mem::take(&mut self.key_waiting);
-        for (key, at, when) in waiting {
+        for (key, at, water, when) in waiting {
             if !self.keys.contains_key(&key) {
                 if now.duration_since(when) < KEY_FRESH {
-                    self.key_waiting.push((key, at, when));
+                    self.key_waiting.push((key, at, water, when));
                 }
                 continue;
             }
             if now.duration_since(when) < KEY_FRESH {
-                self.play_key(key, at);
+                let _ = self.play_key_in(key, at, 1.0, water);
             }
         }
     }
