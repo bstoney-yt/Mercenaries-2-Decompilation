@@ -40,7 +40,7 @@ by `Turret_Create` (see [usables.md](usables.md)).
   its own step a turret gives its slave its aim point and steps it, by the
   slave's own limits (`Turret_Step` 0x82275608); a tank's cupola gun is a
   turret that only tilts, coupled to its ring. Any other type copies the
-  angles (next but two).
+  angles.
 - Traced: the back's reach is measured once, the diagonal of the
   turret body's box x **0.55** (+0x4C). The barrel's length
   (`Turret_BarrelLength` 0x82274858, +0x48) is VMX code when not set.
