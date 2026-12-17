@@ -55,6 +55,8 @@ pub struct Music {
     /// out on, as the 360's factions do (`0x8235B2D0`).
     pub fixed: bool,
     state: String,
+    /// How many times the scripts asked for a state ([`Self::asks`]).
+    asks: u32,
     /// The cue playing, if any.
     playing: Option<String>,
     /// Picks among a state's cues.
@@ -125,7 +127,8 @@ impl Music {
             return None;
         }
         let state = self.state.clone();
-        self.transition(&state)
+        self.machine().ask(&state);
+        self.go(&state)
     }
 
     /// Unlocks or locks the faction; unlocked, the region's faction takes
@@ -243,7 +246,14 @@ impl Music {
         // The machine takes it up at its next run (`0x82341570`); what
         // plays changes at once here.
         self.machine().ask(state);
+        self.asks = self.asks.wrapping_add(1);
         self.go(state)
+    }
+
+    /// Counts the states the scripts asked for (`TransitionMusic`): one
+    /// asked for while a radio plays ends the radio (0x82362E30).
+    pub fn asks(&self) -> u32 {
+        self.asks
     }
 
     fn go(&mut self, state: &str) -> Option<Command> {

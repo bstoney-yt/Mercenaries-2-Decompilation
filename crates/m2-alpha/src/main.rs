@@ -17125,6 +17125,9 @@ fn mission_sounds(audio: &mut sound::GameAudio, m: &mut mission::MissionLink) {
         audio.object_sound(guid, &cue, at, stop);
     }
     audio.follow_objects(|g| m.object_at(g));
+    if audio.take_music_ended() {
+        m.music_ended();
+    }
     if let Some(cue) = m.take_music() {
         audio.music_cue_at(cue.as_deref(), m.music_at());
     }
