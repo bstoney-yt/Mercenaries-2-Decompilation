@@ -131,6 +131,7 @@ mod route;
 mod save;
 mod scene;
 mod scenes;
+mod sea_check;
 mod shell;
 mod shopcheck;
 mod social;
@@ -310,6 +311,9 @@ struct Options {
     /// `--ragdoll-check`: the ragdoll camera driven by a scripted look,
     /// offscreen, PASS/FAIL against the 360 ([`game::ragdoll_check`]).
     ragdoll_check: bool,
+    /// `--sea-check`: the sea's foam over a flat bed, offscreen
+    /// ([`sea_check`]).
+    sea_check: bool,
     /// `--binocular-check`: the binoculars driven by a scripted look and
     /// zoom, offscreen, PASS/FAIL against the 360 ([`binoculars::check`]).
     binocular_check: bool,
@@ -1084,6 +1088,7 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
             }
             "--fuel-check" => o.fuel_check = true,
             "--ragdoll-check" => o.ragdoll_check = true,
+            "--sea-check" => o.sea_check = true,
             "--binocular-check" => o.binocular_check = true,
             "--wreck-blast-check" => {
                 o.wreck_blast_check = true;
@@ -2266,6 +2271,13 @@ fn run(
             anyhow::bail!("--camera-check needs the game (--install)");
         };
         let pass = camera_check::run(install, kind)?;
+        errlog::exit(if pass { 0 } else { 1 });
+    }
+    if options.sea_check {
+        let Some(install) = &install else {
+            anyhow::bail!("--sea-check needs the game (--install)");
+        };
+        let pass = sea_check::run(install)?;
         errlog::exit(if pass { 0 } else { 1 });
     }
     // No models named: the island (or, without an install, Jennifer's

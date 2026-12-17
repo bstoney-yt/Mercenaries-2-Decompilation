@@ -2947,7 +2947,7 @@ fn water_cell(
     indices.extend([first, first + 1, first + 2, first, first + 2, first + 3]);
 }
 
-fn sea_plane(
+pub fn sea_plane(
     backend: &mut dyn RenderBackend,
     materials: &mut MaterialCache,
     level: f32,

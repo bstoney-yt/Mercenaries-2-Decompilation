@@ -129,6 +129,7 @@ fn own_launch(o: &Options) -> Option<&'static str> {
             o.log_check
                 || o.survival_check
                 || o.ragdoll_check
+                || o.sea_check
                 || o.binocular_check
                 || o.camera_check.is_some()
                 || o.write_config,
