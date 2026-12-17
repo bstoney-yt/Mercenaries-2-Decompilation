@@ -53,6 +53,7 @@ mod action_prompt;
 mod android;
 mod autoplay;
 mod autoplay_check;
+mod beam_check;
 mod bench;
 mod binoculars;
 mod blip;
@@ -314,6 +315,9 @@ struct Options {
     /// `--knockdown-check`: people knocked down out of the game's clips,
     /// offscreen, against their ragdoll's limits ([`knockdown_check`]).
     knockdown_check: bool,
+    /// `--beam-check`: a searchlight's beam by night and day, offscreen
+    /// ([`beam_check`]).
+    beam_check: bool,
     /// `--binocular-check`: the binoculars driven by a scripted look and
     /// zoom, offscreen, PASS/FAIL against the 360 ([`binoculars::check`]).
     binocular_check: bool,
@@ -1092,6 +1096,7 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
             "--fuel-check" => o.fuel_check = true,
             "--ragdoll-check" => o.ragdoll_check = true,
             "--knockdown-check" => o.knockdown_check = true,
+            "--beam-check" => o.beam_check = true,
             "--binocular-check" => o.binocular_check = true,
             "--back-blast-check" => o.back_blast_check = true,
             "--wreck-blast-check" => {
@@ -2275,6 +2280,13 @@ fn run(
             anyhow::bail!("--camera-check needs the game (--install)");
         };
         let pass = camera_check::run(install, kind)?;
+        errlog::exit(if pass { 0 } else { 1 });
+    }
+    if options.beam_check {
+        let Some(install) = &install else {
+            anyhow::bail!("--beam-check needs the game (--install)");
+        };
+        let pass = beam_check::run(install)?;
         errlog::exit(if pass { 0 } else { 1 });
     }
     if options.knockdown_check {

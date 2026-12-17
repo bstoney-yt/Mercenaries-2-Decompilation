@@ -1054,7 +1054,14 @@ fn surface(v: Varyings, front: bool) -> vec4<f32> {
     if materials[material_at].emissive.w > 0.5 {
         glow = glow * spec_texel;
     }
-    rgb = rgb + glow;
+    if materials[material_at].direct.w > 0.5 {
+        // A beam's as the game's shader (051) sums it: the texture as
+        // stored times its glow, on display values.
+        let shown = surface_emissive(v) * srgb_encode(spec_texel);
+        rgb = light_from_display(light_to_display(rgb) + shown);
+    } else {
+        rgb = rgb + glow;
+    }
     // Bright highlights make glass more opaque, as the game's shaders have it.
     var alpha = clamp(max(base.a, dot(spec_light, vec3<f32>(0.299, 0.587, 0.114))), 0.0, 1.0);
     if water {
@@ -1085,6 +1092,12 @@ fn fs_main(v: Varyings, @builtin(front_facing) front: bool) -> @location(0) vec4
             rgb = through_air(rgb, v.haze);
         }
     }
+    if materials[material_at].direct.w > 0.5 {
+        // A beam blends as the game's frame does, on display values: here
+        // it dims what is behind it by its alpha, and its own light goes
+        // into the glow layer (`fs_cover`).
+        return vec4<f32>(0.0, 0.0, 0.0, 1.0 - pow(1.0 - s.a, 2.2));
+    }
     return vec4<f32>(rgb, s.a);
 }
 
@@ -1114,11 +1127,21 @@ fn fs_glow(v: Varyings, @builtin(front_facing) front: bool) -> @location(0) vec4
 }
 
 // A translucent surface over the glow layer: it hides what lies behind it
-// by its alpha, as it does the frame.
+// by its alpha, as it does the frame. A beam adds its own light to it, by
+// its alpha, in display values.
 @fragment
 fn fs_cover(v: Varyings, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     material_at = v.material;
-    return vec4<f32>(0.0, 0.0, 0.0, surface(v, front).a);
+    let s = surface(v, front);
+    var rgb = vec3<f32>(0.0);
+    if materials[material_at].direct.w > 0.5 {
+        rgb = s.rgb;
+        if materials[material_at].params.w > 0.5 {
+            rgb = through_air(rgb, v.haze);
+        }
+        rgb = pow(max(rgb, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.2)) * s.a;
+    }
+    return vec4<f32>(rgb, s.a);
 }
 
 // Light's stored (sRGB) value: undoes the decode a texture is sampled

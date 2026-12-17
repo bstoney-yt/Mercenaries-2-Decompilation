@@ -154,9 +154,11 @@ pub struct MaterialDesc {
     /// Fades alpha towards the silhouette, where the surface turns away
     /// from the camera (smoke and other soft volumes).
     pub soft_edge: bool,
-    /// A searchlight's beam: its alpha is scaled by the frame's
+    /// A beam of light (a searchlight's cone, a bullet's streak): blended
+    /// on display values, as the game's frame is, its glow times its
+    /// texture as stored. Its alpha is scaled by the frame's
     /// [`beam_gain`](crate::Lighting::beam_gain), so the lit-up night shows
-    /// them and the day does not.
+    /// the searchlights' and the day does not.
     pub beam: bool,
     /// Specular highlights: colour, strength map and sharpness. `None` is
     /// a matte surface.
