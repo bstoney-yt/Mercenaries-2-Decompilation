@@ -184,6 +184,8 @@ pub struct MaterialDesc {
     /// (upload it [`TextureFormat::Rgba8Unorm`]). Unclamped sun plus
     /// ambient light.
     pub ground: bool,
+    /// Ground's fade distances; `None` keeps the renderer's own.
+    pub ground_fade: Option<GroundFade>,
     /// Linear RGB scale of the sunlight a lit surface takes.
     pub direct: [f32; 3],
     /// Linear RGB scale of the ambient light a lit surface takes.
@@ -285,6 +287,20 @@ pub struct DetailMap {
     pub tile: f32,
 }
 
+/// Where ground's colour map takes over from its tiled layers and where
+/// its detail grain fades out, metres from the camera: the 360's
+/// `FadeDistances`, which each terrain patch keeps as starts and
+/// 1 / (end − start) (`TerrainMeshRenderable_Init` 0x821F4F08).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GroundFade {
+    /// The colour map starts to take over here and has by `global_end`.
+    pub global_start: f32,
+    pub global_end: f32,
+    /// The detail grain starts to fade here and is gone by `detail_end`.
+    pub detail_start: f32,
+    pub detail_end: f32,
+}
+
 impl Default for MaterialDesc {
     fn default() -> Self {
         Self {
@@ -306,6 +322,7 @@ impl Default for MaterialDesc {
             layers: [None; 4],
             depth_bias: false,
             ground: false,
+            ground_fade: None,
             direct: [1.0; 3],
             ambient: [1.0; 3],
             emissive: None,

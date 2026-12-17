@@ -182,7 +182,12 @@ impl Loader {
                             .copied()
                             .unwrap_or_default();
                             let mesh = match request {
-                                Request::Cell(_) => world::terrain_cell(&mut source, h, centre),
+                                Request::Cell(_) => world::terrain_cell(&mut source, h, centre)
+                                    .map(|mut m| {
+                                        let fade = index.cell_fades.get(&h).copied();
+                                        m.fade = Some(fade.unwrap_or_default());
+                                        m
+                                    }),
                                 _ => world::low_res_tile(&mut source, h, centre),
                             };
                             if let Ok(m) = &mesh {
@@ -652,8 +657,9 @@ enum Slot<T> {
     Failed,
 }
 
-/// Metres per repeat of the terrain detail texture. Invented: the game's
-/// own scale for it has not been found.
+/// Metres per repeat of the detail texture on low-resolution tiles, which
+/// have no `TerrainFade`. Invented; cells take their own
+/// ([`world::TerrainFade::tiling`]).
 const DETAIL_TILE: f32 = 6.0;
 
 /// Grid cell size for finding placed models near the camera.
@@ -2051,7 +2057,7 @@ impl World {
                     detail_map,
                     layers,
                 } => {
-                    let key = ground_key(*colour_map, *detail_map, layers);
+                    let key = ground_key(*colour_map, *detail_map, layers, mesh.fade);
                     match self.terrain_materials.get(&key) {
                         Some(&m) if materials.hold(m) => m,
                         _ => {
@@ -2060,7 +2066,13 @@ impl World {
                                 surface.textures().iter().map(|&(t, _, _)| t).collect();
                             let m = materials.define_held(
                                 backend,
-                                &ground_material(materials, *colour_map, *detail_map, layers),
+                                &ground_material(
+                                    materials,
+                                    *colour_map,
+                                    *detail_map,
+                                    layers,
+                                    mesh.fade,
+                                ),
                                 &textures,
                             )?;
                             // Kept only once every texture is known.
@@ -2688,23 +2700,40 @@ fn ground_key(
     colour_map: Option<u32>,
     detail_map: Option<u32>,
     layers: &[(u32, [[f32; 4]; 2])],
+    fade: Option<world::TerrainFade>,
 ) -> Vec<u32> {
     let mut key = vec![colour_map.unwrap_or(0), detail_map.unwrap_or(0)];
     for (t, rows) in layers {
         key.push(*t);
         key.extend(rows.iter().flatten().map(|f| f.to_bits()));
     }
+    if let Some(f) = fade {
+        key.extend(
+            [
+                f.global_start,
+                f.global_end,
+                f.detail_start,
+                f.detail_end,
+                f.tiling,
+            ]
+            .map(f32::to_bits),
+        );
+    }
     key
 }
 
 /// How ground is drawn (see [`MaterialDesc::ground`]): the cell's colour
 /// map clamped over the cell, the detail map tiled up close, and the tiled
-/// layers. Textures not yet loaded are left out.
+/// layers. Textures not yet loaded are left out. A cell's `fade` sets
+/// where the map takes over, where the grain fades and how often it
+/// repeats; without one (low-resolution tiles) the renderer's own and
+/// [`DETAIL_TILE`] are used.
 fn ground_material(
     materials: &MaterialCache,
     colour_map: Option<u32>,
     detail_map: Option<u32>,
     layers: &[(u32, [[f32; 4]; 2])],
+    fade: Option<world::TerrainFade>,
 ) -> MaterialDesc {
     // `M2_GROUND=map` draws the colour map alone, `=nodetail` leaves the
     // detail grain out, `=nolayers` leaves the tiled layers out (to see
@@ -2747,10 +2776,11 @@ fn ground_material(
             tile: std::env::var("M2_DETAIL_TILE")
                 .ok()
                 .and_then(|v| v.parse().ok())
-                .unwrap_or(DETAIL_TILE),
+                .unwrap_or(fade.map_or(DETAIL_TILE, |f| f.tiling)),
         }),
         layers: out,
         ground: true,
+        ground_fade: fade.map(|f| f.ground()),
         ..MaterialDesc::default()
     }
 }
@@ -3200,6 +3230,31 @@ mod tests {
     // The standing objects are made bodies in the same order from two maps
     // seeded differently (as two runs' are), so their physics handles are
     // too.
+    #[test]
+    fn a_cells_ground_takes_its_fade_and_grain_repeat() {
+        let materials = crate::model::MaterialCache::new();
+        let fade = crate::world::TerrainFade {
+            global_start: -75.0,
+            global_end: 300.0,
+            ..crate::world::TerrainFade::default()
+        };
+        let cell = ground_material(&materials, None, None, &[], Some(fade));
+        assert_eq!(cell.ground_fade, Some(fade.ground()));
+        // Low-resolution tiles keep the renderer's own.
+        let tile = ground_material(&materials, None, None, &[], None);
+        assert_eq!(tile.ground_fade, None);
+        // A different fade is a different material.
+        assert_ne!(
+            ground_key(Some(1), Some(2), &[], Some(fade)),
+            ground_key(
+                Some(1),
+                Some(2),
+                &[],
+                Some(crate::world::TerrainFade::default())
+            )
+        );
+    }
+
     #[test]
     fn standing_objects_become_bodies_in_object_order_whatever_the_seed() {
         use std::collections::hash_map::RandomState;
