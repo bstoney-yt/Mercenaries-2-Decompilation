@@ -1000,6 +1000,93 @@ fn shallow_water_shows_the_bed_beneath() {
     assert!(s[0] > s[1] && s[0] > d[0] + 40, "shallow {s:?}, deep {d:?}");
 }
 
+/// What the sea looks like over a dark bed `down` metres under it, seen
+/// from `eye` looking at the spot below the origin; and the bed alone.
+fn sea_over_a_bed(b: &mut WgpuBackend, eye: Vec3, down: f32) -> ([u8; 4], [u8; 4]) {
+    let (vb, ib) = quad(b);
+    b.set_material(
+        MaterialId(1),
+        &MaterialDesc {
+            color: [0.2, 0.02, 0.02, 1.0],
+            lit: false,
+            double_sided: true,
+            ..MaterialDesc::default()
+        },
+    )
+    .unwrap();
+    // No foam map: foam all over, as strong as it gets.
+    b.set_material(
+        MaterialId(2),
+        &MaterialDesc {
+            color: [0.05, 0.20, 0.30, 1.0],
+            blend: BlendMode::Translucent,
+            double_sided: true,
+            water: true,
+            ..MaterialDesc::default()
+        },
+    )
+    .unwrap();
+    let v = View::perspective(
+        eye,
+        (Vec3::Z * 1e-3 - eye).normalize(),
+        0.5,
+        1.0,
+        0.1,
+        500.0,
+    );
+    let up = Mat4::from_rotation_x(std::f32::consts::FRAC_PI_2);
+    let mut shoot = |sea: bool| {
+        b.begin_frame(&v).unwrap();
+        b.draw(&draw(
+            vb,
+            ib,
+            1,
+            Mat4::from_translation(Vec3::NEG_Y * down) * Mat4::from_scale(Vec3::splat(200.0)) * up,
+        ))
+        .unwrap();
+        if sea {
+            b.draw(&draw(vb, ib, 2, Mat4::from_scale(Vec3::splat(200.0)) * up))
+                .unwrap();
+        }
+        b.end_frame().unwrap();
+        pixel(&b.read_pixels().unwrap(), SIZE / 2, SIZE / 2)
+    };
+    (shoot(true), shoot(false))
+}
+
+fn apart(a: [u8; 4], b: [u8; 4]) -> i32 {
+    (0..3)
+        .map(|i| (i32::from(a[i]) - i32::from(b[i])).abs())
+        .max()
+        .unwrap()
+}
+
+/// Where a swim's camera looks from: 3 m up, 30 m off.
+const LOW: Vec3 = Vec3::new(0.0, 3.0, -30.0);
+
+/// #1517: a swimmer's body, a rock just under the surface, seen along the
+/// water: 40 cm down it is seen through the sea's colour, not white with
+/// the shore's foam.
+#[test]
+fn what_lies_under_the_sea_is_not_white_with_foam() {
+    let Some(mut b) = backend() else { return };
+    let (sea, bed) = sea_over_a_bed(&mut b, LOW, 0.4);
+    eprintln!("40 cm down {sea:?}, bare {bed:?}");
+    assert!(apart(sea, bed) < 130, "{sea:?} over {bed:?}");
+}
+
+/// #1518: looked at along the surface, the water looked through is what
+/// counts: a bed 2 m down and one 5 m down look much alike, where foam by
+/// the depth straight down drew the edge of a shelf across the sea.
+#[test]
+fn a_shelf_under_the_sea_draws_no_line_across_it_at_a_low_angle() {
+    let Some(mut b) = backend() else { return };
+    let (shelf, _) = sea_over_a_bed(&mut b, LOW, 2.0);
+    let (deep, _) = sea_over_a_bed(&mut b, LOW, 5.0);
+    eprintln!("2 m down {shelf:?}, 5 m down {deep:?}");
+    assert!(apart(shelf, deep) < 20, "{shelf:?} beside {deep:?}");
+}
+
 // The overlay draws in gamma: its view is the frame's non-sRGB twin, so a
 // grey of 0.5 lands as 128, not as the 188 an sRGB view would store, and
 // see-through overlay colours blend in gamma as the game's interface does.

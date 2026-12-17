@@ -2767,7 +2767,7 @@ impl SeaConstants {
 /// The game's human ragdoll ([`m2_assets::ragdoll`]): its model asset's
 /// bones and joints, as the 360 builds every person's from it
 /// (0x8218F980); `None`, logged, where it does not read.
-fn human_ragdoll<R: std::io::Read + std::io::Seek>(
+pub fn human_ragdoll<R: std::io::Read + std::io::Seek>(
     source: &mut crate::assets::AssetSource<R>,
 ) -> Option<m2_assets::ragdoll::HumanRagdoll> {
     use m2_assets::ragdoll::{HumanRagdoll, RAGDOLL};
@@ -2947,7 +2947,7 @@ fn water_cell(
     indices.extend([first, first + 1, first + 2, first, first + 2, first + 3]);
 }
 
-fn sea_plane(
+pub fn sea_plane(
     backend: &mut dyn RenderBackend,
     materials: &mut MaterialCache,
     level: f32,

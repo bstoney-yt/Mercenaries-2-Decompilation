@@ -3251,6 +3251,18 @@ pub const BUMP_PUSH: f32 = 1e-4;
 pub const CHARACTER_STRENGTH: f32 = 2500.0;
 
 impl Character {
+    /// The share (0..1) of the line `from` to `to` at which it first meets
+    /// this person's capsule: her camera's body distance
+    /// ([`crate::camera_clear::body_distance`]). That the 360's rays meet
+    /// her walking capsule is inferred.
+    pub fn struck_by(&self, from: Vec3, to: Vec3) -> Option<f32> {
+        use rapier3d::parry::query::RayCast;
+        let half = (self.height * 0.5 - self.radius).max(0.0);
+        let middle = self.position + Vec3::Y * (self.height * 0.5);
+        let ray = r::Ray::new(vector(from - middle), vector(to - from));
+        r::Capsule::new_y(half, self.radius).cast_local_ray(&ray, 1.0, true)
+    }
+
     /// A person-sized capsule standing at `position`.
     pub fn new(position: Vec3) -> Self {
         Self {
@@ -9580,10 +9592,11 @@ impl Physics {
     /// origin; the thighs' and the spine's first axes run along their
     /// bones), and the other bone's side is placed by the two bones' bind
     /// (inferred: Havok sets a joint in both bodies' spaces when it is
-    /// built). Inferred too: the limits put on the joint's axes as twist
-    /// about the first axis, plane about the second and cone about the
-    /// third (Havok's ragdoll joint limits a cone and a plane rather than
-    /// angles about axes); no linear damping (the record's +0x38 is not
+    /// built). The limits are put on the joint's axes as twist about the
+    /// first axis, cone about the second and plane about the third
+    /// ([`m2_assets::ragdoll::JointLimits::Ragdoll`]; inferred: Havok's
+    /// ragdoll joint limits a cone and a plane rather than angles about
+    /// axes). Inferred too: no linear damping (the record's +0x38 is not
     /// read by the 360's body builder).
     ///
     /// Each body is set on its bone's bind as its node stands: the node's
@@ -9674,6 +9687,7 @@ impl Physics {
             bodies[node] = Some(body);
             handles.push(body);
         }
+        self.balance_ragdoll(doll, &handles);
         let bind = |b: usize| Mat4::from_cols_array(&doll.bones[b].bind);
         let mut joint_handles = Vec::new();
         for j in &doll.joints {
@@ -9707,8 +9721,11 @@ impl Physics {
                     twist, cone, plane, ..
                 } => r::GenericJointBuilder::new(r::JointAxesMask::LOCKED_SPHERICAL_AXES)
                     .limits(r::JointAxis::AngX, [rad(twist.0), rad(twist.1)])
-                    .limits(r::JointAxis::AngY, [rad(plane.0), rad(plane.1)])
-                    .limits(r::JointAxis::AngZ, [rad(cone.0), rad(cone.1)]),
+                    // The cone swings the limb about the joint's second
+                    // axis, the plane pair tilts it towards that axis
+                    // ([`m2_assets::ragdoll::JointLimits::Ragdoll`]).
+                    .limits(r::JointAxis::AngY, [rad(cone.0), rad(cone.1)])
+                    .limits(r::JointAxis::AngZ, [rad(plane.0), rad(plane.1)]),
             }
             .local_frame1(pose(anchor, (rel_q * frame).normalize()))
             .local_frame2(pose(pivot, frame))
@@ -9758,6 +9775,51 @@ impl Physics {
             offsets,
         }));
         Some(RagdollId(self.ragdolls.len() - 1))
+    }
+
+    /// Makes the bodies `handles` of ragdoll `doll` as hard to turn as what
+    /// hangs from them ([`crate::ragdoll_inertia`]; from the 360 code,
+    /// 0x8268B068): each raised about its own axes, their centres and
+    /// masses as they were.
+    fn balance_ragdoll(
+        &mut self,
+        doll: &m2_assets::ragdoll::HumanRagdoll,
+        handles: &[r::RigidBodyHandle],
+    ) {
+        let own: Vec<_> = handles
+            .iter()
+            .map(|h| {
+                let b = &mut self.world.bodies[*h];
+                b.recompute_mass_properties_from_colliders(&self.world.colliders);
+                let m = b.mass_properties().local_mprops;
+                (m.local_com, m.mass(), m.reconstruct_inertia_matrix())
+            })
+            .collect();
+        let largest: Vec<f32> = own
+            .iter()
+            .map(|(_, _, i)| i.x_axis.x.max(i.y_axis.y).max(i.z_axis.z))
+            .collect();
+        let joints: Vec<(usize, usize)> = doll.joints.iter().map(|j| (j.other, j.bone)).collect();
+        let root = doll.bones.iter().position(|b| b.parent.is_none());
+        let floors = crate::ragdoll_inertia::balance(&joints, root.unwrap_or(0), &largest);
+        for ((&h, (centre, mass, mut i)), floor) in handles.iter().zip(own).zip(floors) {
+            let Some(floor) = floor else { continue };
+            i.x_axis.x = i.x_axis.x.max(floor);
+            i.y_axis.y = i.y_axis.y.max(floor);
+            i.z_axis.z = i.z_axis.z.max(floor);
+            let shapes: Vec<_> = self.world.bodies[h].colliders().to_vec();
+            for c in shapes {
+                if let Some(c) = self.world.colliders.get_mut(c) {
+                    c.set_mass(0.0);
+                }
+            }
+            let b = &mut self.world.bodies[h];
+            b.set_additional_mass_properties(
+                r::MassProperties::with_inertia_matrix(centre, mass, i),
+                true,
+            );
+            b.recompute_mass_properties_from_colliders(&self.world.colliders);
+        }
     }
 
     /// How far apart the two ends of ragdoll `id`'s most separated joint
@@ -10249,6 +10311,20 @@ impl Physics {
             .query_pipeline_with_filter(paths().predicate(&not_own))
             .cast_ray(&ray, length, true)
             .map(|(_, t)| from + span * (t / length))
+    }
+
+    /// The share (0..1) of the line `from` to `to` at which it first meets
+    /// vehicle `id`'s own bodies: its camera's body distance
+    /// ([`crate::camera_clear::body_distance`]).
+    pub fn strike_vehicle(&self, from: Vec3, to: Vec3, id: VehicleId) -> Option<f32> {
+        let own = self.vehicle_bodies(id);
+        let is_own =
+            |_: r::ColliderHandle, c: &r::Collider| c.parent().is_some_and(|b| own.contains(&b));
+        let ray = r::Ray::new(vector(from), vector(to - from));
+        self.world
+            .query_pipeline_with_filter(r::QueryFilter::default().predicate(&is_own))
+            .cast_ray(&ray, 1.0, true)
+            .map(|(_, t)| t)
     }
 
     /// Vehicle `id`'s chassis body's centre of mass, world.
@@ -13624,6 +13700,18 @@ mod tests {
         let total: f32 = masses.iter().map(|m| m.1).sum();
         assert!((total - doll.built_mass()).abs() < 1e-3, "{total}");
         assert!((masses[2].1 - 17.4).abs() < 1e-3);
+        // The thigh, between the hips and a heavier shin, turns as hard as
+        // the shin ([`crate::ragdoll_inertia`]).
+        let turns = |i: usize| {
+            let h = p.ragdolls[id.0].as_ref().unwrap().bodies[i].unwrap();
+            let m = p.world.bodies[h].mass_properties().local_mprops;
+            m.reconstruct_inertia_matrix()
+        };
+        let (thigh, shin) = (turns(2), turns(3));
+        assert!(
+            (thigh.y_axis.y - shin.x_axis.x).abs() < 1e-4,
+            "{thigh} {shin}"
+        );
         // Every body damped as the 360's ragdoll builder sets it.
         for h in p.ragdolls[id.0].as_ref().unwrap().bodies.iter().flatten() {
             let b = &p.world.bodies[*h];
@@ -13636,8 +13724,8 @@ mod tests {
             a.is_some_and(|a| (a[0] - b[0]).abs() < 1e-5 && (a[1] - b[1]).abs() < 1e-5)
         };
         assert!(near(limits[0][0], [r(-15.0), r(15.0)]), "{limits:?}");
-        assert!(near(limits[0][1], [r(-30.0), r(15.0)]), "{limits:?}");
-        assert!(near(limits[0][2], [r(-60.0), r(60.0)]), "{limits:?}");
+        assert!(near(limits[0][1], [r(-60.0), r(60.0)]), "{limits:?}");
+        assert!(near(limits[0][2], [r(-30.0), r(15.0)]), "{limits:?}");
         assert!(near(limits[1][0], [r(-110.0), 0.0]), "{limits:?}");
         assert_eq!((limits[1][1], limits[1][2]), (None, None));
         for _ in 0..240 {
