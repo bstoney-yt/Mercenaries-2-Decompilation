@@ -277,6 +277,58 @@ fn falls(entity: u32, other: u32, way: u32) -> Vec<(u32, u32)> {
     }
 }
 
+/// [`Templates::names`]' ids by lower-case name ([`Templates::ids`]),
+/// each list lowest first; with the count of names it was built from.
+#[derive(Default)]
+pub struct NameIndex(std::sync::RwLock<Option<NamesByKey>>);
+
+/// The count of names an index was built from, and their ids by
+/// lower-case name ([`NameIndex`]).
+type NamesByKey = (usize, HashMap<String, Vec<u32>>);
+
+impl NameIndex {
+    /// The ids named `key` (lower case) in `names`, lowest first; built
+    /// afresh if `names` has a different count than it was built from.
+    fn get(&self, names: &HashMap<u32, String>, key: &str) -> Vec<u32> {
+        let read = self
+            .0
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((count, index)) = read.as_ref()
+            && *count == names.len()
+        {
+            return index.get(key).cloned().unwrap_or_default();
+        }
+        drop(read);
+        let mut index: HashMap<String, Vec<u32>> = HashMap::new();
+        for (&id, n) in names {
+            index.entry(n.to_ascii_lowercase()).or_default().push(id);
+        }
+        for ids in index.values_mut() {
+            ids.sort_unstable();
+        }
+        let out = index.get(key).cloned().unwrap_or_default();
+        *self
+            .0
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((names.len(), index));
+        out
+    }
+}
+
+/// A copy starts without an index (it builds its own at first use).
+impl Clone for NameIndex {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl std::fmt::Debug for NameIndex {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("NameIndex")
+    }
+}
+
 /// The template database: what it says of each template by name (lower
 /// case), and the names by template id.
 #[derive(Clone, Debug, Default)]
@@ -289,6 +341,10 @@ pub struct Templates {
     /// set): the id an entity's [`parent`](m2_assets::layer::Placement::parent)
     /// gives.
     pub names: HashMap<u32, String>,
+    /// [`names`](Self::names) by lower-case name, for
+    /// [`ids`](Self::ids): built at its first use, and again whenever
+    /// `names` has grown or shrunk since.
+    pub name_index: NameIndex,
     /// How the templates that say so handle and fight, by id.
     pub tuning: HashMap<u32, VehicleTuning>,
     /// The light templates (an explosion's flash, a fire's glow),
@@ -431,6 +487,10 @@ pub struct Templates {
     /// What each piece of a template's objects weighs once broken off,
     /// kg, by id ([`crate::durability::piece_masses`]).
     pub piece_masses: HashMap<u32, f32>,
+    /// Templates a character's touch breaks, and those it never does
+    /// ([`crate::touch_break`]), by id.
+    pub touch_breakers: HashSet<u32>,
+    pub uncrushable: HashSet<u32>,
     /// How hard blasts push each template's objects, of their push
     /// (`ExplosionFudge`), by id, where it says
     /// ([`crate::durability::explosion_fudges`]).
@@ -588,16 +648,23 @@ impl Templates {
 
     /// The ids of every template an entity or template name names,
     /// lowest first.
+    ///
+    /// Looked up in [`name_index`](Self::name_index) (port engineering:
+    /// a scan of the 6,130 names took 8.5 us, and the game asks it for
+    /// every vehicle every tick). Each id it gives is checked against
+    /// `names`, so one renamed since gives none.
     pub fn ids(&self, name: &str) -> Vec<u32> {
         let stem = member_stem(name);
-        let mut ids: Vec<u32> = self
-            .names
-            .iter()
-            .filter(|(_, n)| n.eq_ignore_ascii_case(stem))
-            .map(|(&id, _)| id)
-            .collect();
-        ids.sort_unstable();
-        ids
+        let key = stem.to_ascii_lowercase();
+        let found = self.name_index.get(&self.names, &key);
+        found
+            .into_iter()
+            .filter(|id| {
+                self.names
+                    .get(id)
+                    .is_some_and(|n| n.eq_ignore_ascii_case(stem))
+            })
+            .collect()
     }
 
     /// Who rides in vehicle template `name` (`M151 (MG) (GR)
@@ -685,6 +752,8 @@ impl Templates {
             cycle: None,
             path_count: 0,
             rules: None,
+            distance: self.distance_of(id),
+            owner_distance: self.distance_of(id),
         })
     }
 
@@ -802,6 +871,12 @@ impl Templates {
         self.ids(name)
             .iter()
             .find_map(|id| self.human_motion.get(id).copied())
+    }
+
+    /// Whether template `name` (whatever its case) has an `Ai` record: a
+    /// person the game runs ([`crate::on_foot::swim::drowns`]).
+    pub fn ai_run(&self, name: &str) -> bool {
+        self.ids(name).iter().any(|id| self.ai.contains_key(id))
     }
 
     /// Template `name`'s walk, run and sprint speeds, whatever its case.
@@ -990,6 +1065,22 @@ impl Templates {
             .iter()
             .find_map(|id| self.tuning.get(id).copied())
             .or_else(|| self.tuning_for_model(model))
+    }
+
+    /// The `HibernationControl` `Distance` of template `id`, else
+    /// [`crate::population::HIBERNATION_DEFAULT`].
+    pub fn distance_of(&self, id: u32) -> f32 {
+        self.hibernation
+            .get(&id)
+            .copied()
+            .unwrap_or(crate::population::HIBERNATION_DEFAULT)
+    }
+
+    /// The `Distance` of whom a spawner's `list` sends: its first's (a
+    /// list's people all have the same in the island's data).
+    pub fn list_distance(&self, list: &[(String, u32, f32)]) -> Option<f32> {
+        let (name, model, _) = list.first()?;
+        Some(self.hibernation_for(name, *model))
     }
 
     /// The `HibernationControl` `Distance` of template `name` (a vehicle's
@@ -1406,6 +1497,8 @@ impl Templates {
                 .collect(),
             infos,
             piece_masses: crate::durability::piece_masses(&db, &names),
+            touch_breakers: crate::touch_break::touch_breakers(&db),
+            uncrushable: crate::touch_break::uncrushable(&db),
             create_keys: crate::part_runner::create_keys(&db),
             debris_masses: {
                 let t = crate::tuning::Table::new(&db, "_DebrisPhysics");
@@ -1438,6 +1531,7 @@ impl Templates {
                 .into_iter()
                 .map(|(id, name)| (id, name.to_owned()))
                 .collect(),
+            name_index: NameIndex::default(),
             tuning: crate::tuning::read(&db, damage.as_ref()),
             lights: crate::lights::read(&db),
             links: crate::lights::links(&db),
@@ -1770,8 +1864,8 @@ pub struct SpawnPoint {
     /// For a spawner of people (`PathSpawner_GurHQ_Peds`): whom its list
     /// spawns, by template name, with each one's model and weight.
     pub list: Vec<(String, u32, f32)>,
-    /// How its template fights, with the entity's own `AiBehavior`
-    /// switches when it has them; `None` when the template has no `Ai`.
+    /// How its template fights, with what the entity carries of its
+    /// own (`AiBehavior`, `Perception`, `Stimulus`) in its place; `None` when the template has no `Ai`.
     pub ai: Option<AiProfile>,
     /// The rifle its template's `EquipmentLink`s hand it
     /// ([`Templates::rifle_of`]); `None` when they hand it none.
@@ -1789,6 +1883,15 @@ pub struct SpawnPoint {
     /// For a spawner: how it looks to send the next
     /// ([crate::spawner_look]).
     pub rules: Option<crate::spawner_look::Rules>,
+    /// The `HibernationControl` `Distance` of the person, metres: the
+    /// entity's own, else its template's; a spawner's, that of whom its
+    /// list sends ([`crate::population::hibernation_awake`]). From
+    /// samples: 120 for 295 of the 297 human templates, 200 for the two
+    /// paratroopers.
+    pub distance: f32,
+    /// The entity's own `Distance`: for a spawner, its owner's, by which
+    /// it starts and stops (`Spawners_FrameStep` 0x82243BB0).
+    pub owner_distance: f32,
 }
 
 /// Passers-by on the roads (`WorldIndex::walker_at`) have entities
@@ -2576,19 +2679,20 @@ impl WorldIndex {
                 })
                 .collect()
         };
-        // An entity's own `AiBehavior` stands in for its template's.
-        let behaviour = layer.component("AiBehavior").map(crate::tuning::Table::of);
+        let own_ai = crate::ai::Own::new(layer);
+        let own_distance = layer
+            .component("HibernationControl")
+            .map(crate::population::hibernation)
+            .unwrap_or_default();
         let spawn = |id: u32, p: &Placement| {
             let template = templates.by_id(p.parent);
-            let ai = templates.ai.get(&p.parent).map(|a| {
-                let own = behaviour
-                    .as_ref()
-                    .and_then(|t| t.of_template(id).first().map(|r| crate::ai::flags(t, r)));
-                AiProfile {
-                    flags: own.unwrap_or(a.flags),
-                    ..*a
-                }
-            });
+            let list = people_of(id, p);
+            let owner_distance = own_distance
+                .get(&id)
+                .copied()
+                .unwrap_or_else(|| templates.distance_of(p.parent));
+            let distance = templates.list_distance(&list).unwrap_or(owner_distance);
+            let ai = templates.ai.get(&p.parent).map(|a| own_ai.profile(id, a));
             SpawnPoint {
                 entity: id,
                 name: names.get(&id).copied().unwrap_or("").to_owned(),
@@ -2599,7 +2703,7 @@ impl WorldIndex {
                 layer: Some(layer_hash),
                 static_layer: is_static,
                 model: template.and_then(|(_, t)| t.model.filter(|_| t.human)),
-                list: people_of(id, p),
+                list,
                 ai,
                 gun: templates.rifle_of(p.parent).map(|(_, g)| g),
                 launcher: templates.launcher_of(p.parent),
@@ -2615,6 +2719,8 @@ impl WorldIndex {
                     .get(&id)
                     .or_else(|| templates.population.spawners.get(&p.parent))
                     .map(crate::population::Spawner::rules),
+                distance,
+                owner_distance,
             }
         };
         let own_anchors = layer
@@ -2677,13 +2783,14 @@ impl WorldIndex {
             self.spawner_slots.insert(entity, *slot);
             if entity != slot.owner {
                 let list = people_from(spawner);
-                if !list.is_empty() {
+                if let Some(distance) = templates.list_distance(&list) {
                     self.spawns.push(SpawnPoint {
                         entity,
                         list,
                         cycle: Some(spawner.seconds_per_cycle),
                         path_count: spawner.path_count,
                         rules: Some(spawner.rules()),
+                        distance,
                         ..spawn(slot.owner, p)
                     });
                 }
@@ -3919,6 +4026,25 @@ pub fn low_res_tile<R: Read + Seek>(
 
 #[cfg(test)]
 mod tests {
+    // `ids` by its index gives what the scan of `names` gave: every id of
+    // that name in any case, lowest first, through a member's own id
+    // suffix; it sees names added since, and none renamed away.
+    #[test]
+    fn template_ids_by_name_index_match_the_names() {
+        let mut db = super::Templates::default();
+        db.names.insert(0x8000_0009, "UH1 Transport".to_owned());
+        db.names.insert(0x8000_0003, "uh1 transport".to_owned());
+        db.names.insert(0x8000_0005, "Ka29b".to_owned());
+        assert_eq!(db.ids("UH1 TRANSPORT"), vec![0x8000_0003, 0x8000_0009]);
+        assert_eq!(db.id("_Ka29b 0x001384eb"), Some(0x8000_0005));
+        assert!(db.ids("Mi26").is_empty());
+        db.names.insert(0x8000_0001, "Mi26".to_owned());
+        assert_eq!(db.id("mi26"), Some(0x8000_0001), "a name added since");
+        db.names.insert(0x8000_0005, "Ka29b (old)".to_owned());
+        assert!(db.ids("Ka29b").is_empty(), "renamed away");
+        assert_eq!(db.clone().id("uh1 Transport"), Some(0x8000_0003));
+    }
+
     // An entity named by its model (q769's `_oc_veh_semi_fueltrailer
     // 0x00094b0f`), an instance of a vehicle template, resolves to that
     // template, so the props pass it by; one named by a template resolves to
@@ -4669,6 +4795,9 @@ impl WorldIndex {
         // It comes out where it was placed, then walks its stretch.
         let mut route = vec![at(along)];
         route.extend((0..=6).map(|i| at(from + WALKER_STRETCH * i as f32 / 6.0)));
+        let distance = templates
+            .list_distance(&list)
+            .unwrap_or(crate::population::HIBERNATION_DEFAULT);
         Some(SpawnPoint {
             entity,
             name: format!("walker of {}", zone.name),
@@ -4686,6 +4815,8 @@ impl WorldIndex {
             cycle: None,
             path_count: 0,
             rules: None,
+            distance,
+            owner_distance: distance,
         })
     }
 }

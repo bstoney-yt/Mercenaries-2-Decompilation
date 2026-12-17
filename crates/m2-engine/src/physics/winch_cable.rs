@@ -23,12 +23,21 @@
 //!
 //! Stand-ins (the alpha runs Rapier, not Havok): Rapier's spherical joints
 //! with those anchors stand in for Havok's chain solver, and its default
-//! solver for tau 0.6 and damping 1.0. Readings not confirmed: the link
+//! solver for tau 0.6 and damping 1.0. Havok's solves the whole chain at
+//! once, so its links keep their spacing under any load; Rapier's joints
+//! are solved one after another, and a load many times a link's 320 kg
+//! pulled them apart (48 t counted as stretched at once and was let go).
+//! **Invented** for that: a rope from the winch to the cargo's attach
+//! point, as long as the links out ([`rope_length`]), which carries the
+//! load; the links then carry only themselves. And after each step the
+//! links are put back within their spacing between its two ends
+//! ([`space_links`]), or a hard pull from a slack cable still parted them
+//! by their own 10 t. Neither has a strength to set: both are the chain's
+//! own length. Readings not confirmed: the link
 //! mass's unit (taken as kg); which two axes the 0.1 limits are on (taken
 //! as the cargo's tilt off the hook link, ±0.1 rad about x and z); the
 //! links' collision (the 360 puts them on layer 27; here they land on the
-//! world and meet nothing else); 0.99 at body +0x184/+0x188 and 320
-//! through 0x82629D80 (not named, not applied).
+//! world and meet nothing else).
 
 use super::*;
 
@@ -47,10 +56,19 @@ pub const HALF_LINK: f32 = 0.08;
 pub const LINK_MASS: f32 = 320.0;
 /// The mass a link's inertia is worked out for, kg (0x820F98C8).
 pub const LINK_INERTIA_MASS: f32 = 102_400.0;
+/// A link's damping, of its going and of its turning, per second.
+///
+/// From the 360 code: paying out puts 0.99 (0x82B7D824) in each link
+/// body's +0x184 and +0x188 (0x821968B4), where the rigid body keeps its
+/// linear and its angular damping (0x8262A168).
+pub const LINK_DAMPING: f32 = 0.99;
 /// A link's radius unless the hardpoint says otherwise.
 pub const LINK_RADIUS: f32 = 0.3;
 /// Links out before cargo may be taken (0x82195E58).
 pub const MIN_LINKS_TO_HOOK: usize = 7;
+/// How far under the hook link's end the cargo's pivot is, metres
+/// (0x82195E58's pivot pair).
+const HOOK_GAP: f32 = 0.005;
 /// The cargo's tilt off the hook link, rad (0x820BB468).
 pub const CARGO_TILT: f32 = 0.1;
 
@@ -69,6 +87,62 @@ pub(super) struct Cable {
     /// The top link's joint to the helicopter.
     top: Option<r::ImpulseJointHandle>,
     cargo: Option<[r::ImpulseJointHandle; 2]>,
+    /// The rope that carries the cargo's weight ([`rope_length`]).
+    rope: Option<r::ImpulseJointHandle>,
+}
+
+/// How far `links` links let the cargo's attach point be from the winch,
+/// metres: the links end to end and the hook link's own pivot, 0.005 m
+/// under its end.
+fn rope_length(links: usize) -> f32 {
+    links as f32 * 2.0 * HALF_LINK + HOOK_GAP
+}
+
+/// Moves a cable's links (their middles, hook end first) so that next ones
+/// are no further apart than their spacing, the top one within half a link
+/// of the `winch` and the hook one within its pivot of the `cargo`'s attach
+/// point: from each end in turn, each link drawn to the one before it,
+/// until no gap is too long. With the ends further apart than the cable is
+/// long, every gap may be as much longer as they are: a cable really
+/// pulled apart still shows as stretched.
+fn space_links(at: &mut [Vec3], winch: Vec3, cargo: Option<Vec3>) {
+    /// Near enough, metres, and the most rounds: a bound on the work, met
+    /// only by a cable almost straight.
+    const NEAR: f32 = 1e-3;
+    const ROUNDS: usize = 64;
+    let over = cargo.map_or(1.0, |c| {
+        (c.distance(winch) / rope_length(at.len())).max(1.0)
+    });
+    let (end, gap) = (HALF_LINK * over, 2.0 * HALF_LINK * over);
+    let hook = (HALF_LINK + HOOK_GAP) * over;
+    // Draws `p` within `reach` of `to`; how far out it was.
+    let draw = |p: &mut Vec3, to: Vec3, reach: f32| {
+        let out = p.distance(to) - reach;
+        if out > 0.0 {
+            *p = to + (*p - to).clamp_length_max(reach);
+        }
+        out
+    };
+    for _ in 0..ROUNDS {
+        let mut worst = 0.0f32;
+        let (mut to, mut reach) = (winch, end);
+        for p in at.iter_mut().rev() {
+            worst = worst.max(draw(p, to, reach));
+            (to, reach) = (*p, gap);
+        }
+        // With no cargo its hook end is free: one pass does it.
+        let Some(cargo) = cargo else {
+            break;
+        };
+        (to, reach) = (cargo, hook);
+        for p in at.iter_mut() {
+            worst = worst.max(draw(p, to, reach));
+            (to, reach) = (*p, gap);
+        }
+        if worst <= NEAR {
+            break;
+        }
+    }
 }
 
 fn to_heli(winch: Vec3) -> r::SphericalJointBuilder {
@@ -97,6 +171,7 @@ impl Physics {
             links: Vec::new(),
             top: None,
             cargo: None,
+            rope: None,
         }));
         Some(CableId(self.cables.len() - 1))
     }
@@ -160,6 +235,8 @@ impl Physics {
             let body = self.world.insert_body(
                 r::RigidBodyBuilder::dynamic()
                     .translation(vector(at - Vec3::Y * HALF_LINK))
+                    .linear_damping(LINK_DAMPING)
+                    .angular_damping(LINK_DAMPING)
                     .additional_mass_properties(r::MassProperties::new(
                         vector(Vec3::ZERO),
                         mass,
@@ -200,11 +277,27 @@ impl Physics {
                 c.top = Some(top);
             }
         }
+        self.set_rope(id);
+    }
+
+    /// Makes the cargo's rope as long as the links now out.
+    fn set_rope(&mut self, id: CableId) {
+        let Some((rope, links)) = self.cable(id).and_then(|c| Some((c.rope?, c.links.len())))
+        else {
+            return;
+        };
+        if let Some(j) = self.world.impulse_joints.get_mut(rope, true) {
+            j.data
+                .set_limits(r::JointAxis::LinX, [0.0, rope_length(links)]);
+        }
     }
 
     /// Reels in `n` links at the winch (0x82197360); with the last, any
     /// cargo goes.
     pub fn cable_reel_in(&mut self, id: CableId, n: usize) {
+        if n >= self.cable_links(id) {
+            self.cable_detach(id);
+        }
         for _ in 0..n {
             let Some(c) = self.cables.get_mut(id.0).and_then(Option::as_mut) else {
                 return;
@@ -214,10 +307,6 @@ impl Physics {
             };
             c.top = None;
             let (next, heli, winch) = (c.links.last().copied(), c.heli, c.winch);
-            if c.links.is_empty() {
-                // Its joints go with the hook link.
-                c.cargo = None;
-            }
             self.world.remove_body(top);
             if let Some(below) = next {
                 let j = self.world.insert_impulse_joint(below, heli, to_heli(winch));
@@ -226,6 +315,7 @@ impl Physics {
                 }
             }
         }
+        self.set_rope(id);
     }
 
     /// Links out.
@@ -300,16 +390,23 @@ impl Physics {
         self.cable_attach_body(id, body, at)
     }
 
+    /// The cargo wakes, for good.
+    ///
+    /// From the 360 code: the joint goes into the world (0x82196BB8 ->
+    /// 0x821683F8 -> 0x826287C8 -> 0x8262E8F8), which merges its two
+    /// bodies' islands (0x824CF9B0 -> 0x824CFA18); with one awake and the
+    /// other not, the sleeping one is set to be woken (its +0x26 takes
+    /// 0x10, as the body wake 0x8261EEB0 sets it through 0x824D0D20).
     fn cable_attach_body(&mut self, id: CableId, body: r::RigidBodyHandle, at: Vec3) -> bool {
         self.cable_detach(id);
-        let Some(&hook) = self
+        let Some((hook, heli, winch, links)) = self
             .cable(id)
             .filter(|c| c.links.len() >= MIN_LINKS_TO_HOOK)
-            .and_then(|c| c.links.first())
+            .and_then(|c| Some((*c.links.first()?, c.heli, c.winch, c.links.len())))
         else {
             return false;
         };
-        let on_link = vector(Vec3::Y * -(HALF_LINK + 0.005));
+        let on_link = vector(Vec3::Y * -(HALF_LINK + HOOK_GAP));
         let ball = r::SphericalJointBuilder::new()
             .local_anchor1(vector(at))
             .local_anchor2(on_link)
@@ -322,23 +419,64 @@ impl Physics {
             .limits(r::JointAxis::AngZ, [-CARGO_TILT, CARGO_TILT])
             .contacts_enabled(false);
         let b = self.world.insert_impulse_joint(body, hook, tilt);
+        let rope = r::RopeJointBuilder::new(rope_length(links))
+            .local_anchor1(vector(at))
+            .local_anchor2(vector(winch))
+            .contacts_enabled(false);
+        let rope = self.world.insert_impulse_joint(body, heli, rope);
         if let Some(c) = self.cables[id.0].as_mut() {
             c.cargo = Some([a, b]);
+            c.rope = Some(rope);
+        }
+        self.let_go(body);
+        if let Some(b) = self.world.bodies.get_mut(body) {
+            b.wake_up(true);
         }
         true
     }
 
+    /// Puts every cable's links back within their spacing after a step
+    /// ([`space_links`]; invented, as the module says). Their places only:
+    /// their velocities stay the joints', which pass the cable's weight on
+    /// to the helicopter.
+    pub(super) fn space_cables(&mut self) {
+        for c in self.cables.iter().flatten().filter(|c| !c.links.is_empty()) {
+            let w = &mut self.world;
+            let point = |h: r::RigidBodyHandle, at: Vec3| {
+                let b = w.bodies.get(h)?;
+                Some(vec3(b.position().transform_point(vector(at))))
+            };
+            let Some(winch) = point(c.heli, c.winch) else {
+                continue;
+            };
+            let cargo = (c.rope.and_then(|j| w.impulse_joints.get(j)))
+                .and_then(|j| point(j.body1(), vec3(j.data.local_anchor1())));
+            let was: Vec<Vec3> = (c.links.iter())
+                .filter_map(|&h| w.bodies.get(h))
+                .map(|b| vec3(b.position().translation))
+                .collect();
+            if was.len() != c.links.len() {
+                continue;
+            }
+            let mut at = was.clone();
+            space_links(&mut at, winch, cargo);
+            for ((&h, was), at) in c.links.iter().zip(was).zip(at) {
+                if at != was
+                    && let Some(b) = w.bodies.get_mut(h)
+                {
+                    b.set_translation(vector(at), false);
+                }
+            }
+        }
+    }
+
     /// Lets the cargo go (0x82195FF8).
     pub fn cable_detach(&mut self, id: CableId) {
-        let Some(joints) = self
-            .cables
-            .get_mut(id.0)
-            .and_then(Option::as_mut)
-            .and_then(|c| c.cargo.take())
-        else {
+        let Some(c) = self.cables.get_mut(id.0).and_then(Option::as_mut) else {
             return;
         };
-        for j in joints {
+        let rope = c.rope.take();
+        for j in c.cargo.take().into_iter().flatten().chain(rope) {
             self.world.remove_impulse_joint(j);
         }
     }
@@ -352,6 +490,29 @@ impl Physics {
     pub fn cargo_hang_point(&self, cargo: VehicleId, hook: Vec3) -> Option<Vec3> {
         let chassis = self.vehicles.get(cargo.0)?.as_ref()?.controller.chassis;
         let (pose, b) = self.vehicle_box(chassis)?;
+        self.hang_point_in(chassis, pose, b, hook)
+    }
+
+    /// As [`cargo_hang_point`](Self::cargo_hang_point), a loose body's, in
+    /// its own space.
+    pub fn debris_hang_point(&self, cargo: DebrisId, hook: Vec3) -> Option<Vec3> {
+        let body = self.debris.get(cargo.0).copied().flatten()?;
+        let b = self.world.bodies.get(body)?;
+        let pose = *b.position();
+        let bounds = (b.colliders().iter())
+            .filter_map(|&c| self.world.colliders.get(c))
+            .map(|c| c.shape().compute_aabb(&pose.inv_mul(c.position())))
+            .reduce(|a, b| rapier3d::geometry::BoundingVolume::merged(&a, &b))?;
+        self.hang_point_in(body, pose, bounds, hook)
+    }
+
+    fn hang_point_in(
+        &self,
+        hull: r::RigidBodyHandle,
+        pose: r::Pose,
+        b: r::Aabb,
+        hook: Vec3,
+    ) -> Option<Vec3> {
         let (lo, hi) = (vec3(b.mins), vec3(b.maxs));
         let mid = (lo + hi) * 0.5;
         let h = hi.y - lo.y;
@@ -360,7 +521,7 @@ impl Physics {
             let start = Vec3::new(mid.x, from, mid.z);
             let end = Vec3::new(mid.x, to, mid.z);
             let ray = r::Ray::new(vector(start), vector(end - start));
-            let body = self.world.bodies.get(chassis)?;
+            let body = self.world.bodies.get(hull)?;
             let hit = body
                 .colliders()
                 .iter()
@@ -380,6 +541,40 @@ impl Physics {
             }
         }
         Some(best.map_or(Vec3::new(mid.x, hi.y, mid.z), |(_, at)| at))
+    }
+
+    /// Whether a shape of `body` comes within `reach` of `at` (the
+    /// magnet's search, a sphere put in the world: 0x82153748).
+    fn body_within(&self, body: r::RigidBodyHandle, at: Vec3, reach: f32) -> bool {
+        (self.world.bodies.get(body).into_iter())
+            .flat_map(|b| b.colliders())
+            .filter_map(|&c| self.world.colliders.get(c))
+            .any(|c| {
+                c.shape()
+                    .distance_to_point(c.position(), vector(at), true)
+                    .abs()
+                    <= reach
+            })
+    }
+
+    /// Whether vehicle `id` comes within `reach` of `at`.
+    pub fn vehicle_within(&self, id: VehicleId, at: Vec3, reach: f32) -> bool {
+        (self.bodies_of(Some(id)).into_iter()).any(|b| self.body_within(b, at, reach))
+    }
+
+    /// Whether loose body `id` comes within `reach` of `at`.
+    pub fn debris_within(&self, id: DebrisId, at: Vec3, reach: f32) -> bool {
+        (self.debris.get(id.0).copied().flatten()).is_some_and(|b| self.body_within(b, at, reach))
+    }
+
+    /// Pushes the hook link with `force` (N) for `dt` (s): the magnet's
+    /// draw (0x821687C8, on link 0).
+    pub fn cable_pull_hook(&mut self, id: CableId, force: Vec3, dt: f32) {
+        if let Some(&hook) = self.cable(id).and_then(|c| c.links.first())
+            && let Some(b) = self.world.bodies.get_mut(hook)
+        {
+            b.apply_impulse(vector(force * dt), true);
+        }
     }
 
     /// Whether cargo is on it.
@@ -407,6 +602,69 @@ mod tests {
             0.0,
         );
         (p, heli)
+    }
+
+    /// A block of `mass` is hooked on the ground by a helicopter (the
+    /// AH-1Z's mass and lift), which pulls up at full lift until the load
+    /// is 5 m up and then hovers, 15 s in all. The longest run of
+    /// stretched steps, the links' spacing at the end (of their own, on
+    /// average), and how high the load then is.
+    fn lifted(mass: f32) -> (u32, f32, f32) {
+        let (mut p, _) = heli_over_ground();
+        let block = LoosePiece::block(
+            None,
+            Vec3::new(0.0, 1.5, 0.0),
+            Vec3::new(1.2, 1.5, 3.0),
+            mass,
+        );
+        let load = p.add_prop_body(&block, Mat4::from_translation(Vec3::X * 60.0), false);
+        let over = Vec3::new(60.0, 8.2, 0.0);
+        let heli = p.add_vehicle(&crate::physics::tests::helicopter(), over, 0.0);
+        let c = p
+            .add_cable(heli, Vec3::ZERO, LINK_RADIUS, LINK_MASS)
+            .unwrap();
+        p.cable_pay_out(c, 32);
+        // Kept there while its rotor spins up and its cable unrolls.
+        p.fly(heli, 1.0);
+        for _ in 0..300 {
+            p.drive(heli, VehicleControls::default());
+            p.place_vehicle(heli, over, Quat::IDENTITY);
+            p.step(1.0 / 60.0);
+        }
+        assert!(p.cable_attach_debris(c, load, Vec3::Y * 3.0));
+        let up = |p: &Physics| p.debris_place(load).unwrap().w_axis.y;
+        let (mut run, mut longest, mut lifting) = (0, 0, true);
+        for _ in 0..900 {
+            lifting &= up(&p) < 5.0;
+            // What keeps its climb at the weight it carries.
+            p.fly(heli, if lifting { 1.0 } else { mass / 8300.0 / 25.0 });
+            p.drive(heli, VehicleControls::default());
+            p.step(1.0 / 60.0);
+            run = if p.cable_stretched(c) { run + 1 } else { 0 };
+            longest = longest.max(run);
+        }
+        let links = &p.cable(c).unwrap().links;
+        let at = |h| vec3(p.world.bodies.get(h).unwrap().position().translation);
+        let sum: f32 = links.windows(2).map(|w| at(w[0]).distance(at(w[1]))).sum();
+        (longest, sum / (31.0 * 2.0 * HALF_LINK), up(&p))
+    }
+
+    // PmcCon013's container (47,960 kg) and VzaCon001's AMX30 (32 t) were
+    // let go within a second: Rapier's link joints gave under them, which
+    // the stretch test (0x82198308, 0.2 s) took for a pulled cable.
+    #[test]
+    fn a_heavy_load_does_not_stretch_its_cable() {
+        for mass in [451.0, 7_000.0, 12_000.0, 24_000.0, 32_000.0, 47_960.0] {
+            let (longest, spacing, up) = lifted(mass);
+            eprintln!("{mass} kg: {longest} steps stretched, links {spacing:.3}, {up:.2} m up");
+            // 0.2 s is 12 steps.
+            assert!(longest < 12, "{mass} kg: {longest} steps stretched");
+            assert!(
+                spacing < 1.05,
+                "{mass} kg: links {spacing} of their spacing"
+            );
+            assert!(up > 3.0, "{mass} kg: {up} m up");
+        }
     }
 
     #[test]
@@ -586,6 +844,36 @@ mod tests {
         }
         let at = p.debris_place(crate_).unwrap().w_axis.truncate();
         assert!(at.y < 1.0, "on the ground: {at}");
+    }
+
+    // PmcCon013's container (game check of 515023b9) was made a sleeping
+    // body in the step the magnet took it: put back to sleep after that
+    // step, it fell through the ground with neither the rope nor the
+    // ground holding it, until the cable was stretched for 0.2 s.
+    #[test]
+    fn cargo_hooked_the_step_it_is_made_wakes_and_hangs() {
+        let (mut p, heli) = heli_over_ground();
+        let piece = LoosePiece::block(None, Vec3::new(0.0, 0.5, 0.0), Vec3::splat(0.5), 100.0);
+        let c = p
+            .add_cable(heli, Vec3::new(0.0, -1.0, 0.0), LINK_RADIUS, LINK_MASS)
+            .unwrap();
+        p.cable_pay_out(c, 10);
+        // The cable unrolls first.
+        for _ in 0..120 {
+            p.place_vehicle(heli, Vec3::Y * 30.0, Quat::IDENTITY);
+            p.step(1.0 / 60.0);
+        }
+        let place = Mat4::from_translation(Vec3::new(0.0, 26.5, 0.0));
+        let load = p.add_prop_body(&piece, place, true);
+        assert!(p.cable_attach_debris(c, load, Vec3::Y));
+        for _ in 0..60 {
+            p.place_vehicle(heli, Vec3::Y * 30.0, Quat::IDENTITY);
+            p.step(1.0 / 60.0);
+            assert_eq!(p.debris_asleep(load), Some(false));
+            assert!(!p.cable_stretched(c));
+        }
+        let at = p.debris_place(load).unwrap().w_axis.y;
+        assert!((25.0..28.0).contains(&at), "{at}");
     }
 
     #[test]

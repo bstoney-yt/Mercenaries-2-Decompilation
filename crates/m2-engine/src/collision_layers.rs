@@ -133,6 +133,10 @@ pub fn meet(a: u32, b: u32) -> bool {
 /// `[-1, -1, 20, -1, -1, -1, -1, -1]`, and every one of its 12 shapes
 /// (`PHY2` flags 0x27, from samples) takes entry 2 of it (0x8216C308).
 pub const RAGDOLL_LAYER: u32 = 20;
+/// The layer of a person's character proxy: the one a ragdoll's row
+/// (0x28C5BB6F) leaves out as a person's own, and the gunners' sight
+/// lines see people on.
+pub const PERSON_LAYER: u32 = 21;
 
 /// Whether a ragdoll's bodies meet a body on `layer`
 /// ([`RAGDOLL_LAYER`]'s row, 0x28C5BB6F): the world, buildings' and
@@ -204,6 +208,13 @@ pub const VEHICLE_LAYERS: [u32; 2] = [8, 9];
 pub fn meets_vehicles(layer: u32) -> bool {
     VEHICLE_LAYERS.iter().any(|&v| meet(v, layer))
 }
+
+/// The layer of a vehicle's bumper shape (`PHY2` flags 0x28, its body's
+/// lowest, a few hand-widths off the ground): [`VEHICLE`]'s seventh. From
+/// the 360 code: its row (0x0E3DBB01) has props, loose props, vehicles,
+/// people and ragdolls, and neither terrain nor buildings (1 to 7), so a
+/// car shoves a box lower than its body and still clears a kerb.
+pub const BUMPER_LAYER: u32 = 11;
 
 /// Whether a query of `mask` sees a body on `layer` (0x827F8550).
 pub fn seen_by(mask: u32, layer: u32) -> bool {

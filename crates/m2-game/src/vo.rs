@@ -35,10 +35,15 @@
 //!   duration, the cue's longest length, or 5 s when that is not known
 //!   ([`UNHEARD_SECONDS`]).
 //!
-//! Here the callbacks of refused and cancelled lines are called on the
-//! next [`update`], not inside the script's own call as on the 360
-//! (they are Lua functions, and the script world is held while a native
-//! runs).
+//! - Those callbacks are called inside the script's own call: a cut-off
+//!   line's before `VO.Cancel` answers and before the line that cut it
+//!   off is added, a refused line's before `VO.Cue` answers false. The
+//!   scripts count on it: `MrxVoSequence.Stop` ignores its lines' ends
+//!   only while it is stopping them, so a callback told later would move
+//!   on the conversation started after it.
+//!
+//! The natives let go of the script world first and then call them
+//! ([`tell_owed`]).
 //!
 //! A line cued with `Cue` (not `CueWithoutSubtitles`) also has its text put
 //! up, when the player has subtitles on: the game hands it to the scripts'
@@ -123,6 +128,10 @@ pub struct Speaking {
     pub seconds: Option<f64>,
 }
 
+/// A line whose end was told: the cue, the state and any error of its
+/// callback's.
+pub type Told = (String, &'static str, Option<mlua::Error>);
+
 /// The lines playing.
 #[derive(Debug, Default)]
 pub struct Lines {
@@ -135,8 +144,10 @@ pub struct Lines {
     /// `VO.SetCinematicMode`: only lines of priority 0 may play.
     pub cinematic: bool,
     /// Callbacks owed to lines refused or cancelled, with the state to
-    /// tell each ([`update`] calls them).
+    /// tell each ([`tell_owed`] calls them).
     owed: Vec<(String, Function, &'static str)>,
+    /// The callbacks called since the last [`update`], for its account.
+    told: Vec<Told>,
 }
 
 impl Lines {
@@ -156,6 +167,23 @@ impl Lines {
         priority: i32,
         sequences: &[(u32, i32)],
     ) -> Option<Vec<Command>> {
+        let Some(mut commands) = self.make_way(speaker, priority, sequences) else {
+            self.refuse(cue, callback);
+            return None;
+        };
+        commands.push(self.start(speaker, cue, callback, subtitled, priority));
+        Some(commands)
+    }
+
+    /// Whether `speaker` may say a line of `priority` (see the module's
+    /// notes): the commands that hush the lines of theirs it cuts off,
+    /// or `None` when it may not play.
+    pub fn make_way(
+        &mut self,
+        speaker: Option<u32>,
+        priority: i32,
+        sequences: &[(u32, i32)],
+    ) -> Option<Vec<Command>> {
         let outranked = sequences
             .iter()
             .any(|&(s, p)| s == speaker.unwrap_or(0) && p < priority)
@@ -164,12 +192,28 @@ impl Lines {
                 .iter()
                 .any(|l| l.speaker == speaker && l.priority < priority);
         if self.playing.len() >= MAX_LINES || (self.cinematic && priority != 0) || outranked {
-            if let Some(f) = callback {
-                self.owed.push((cue, f, "failed"));
-            }
             return None;
         }
-        let mut commands = self.take_out(|l| l.speaker == speaker && priority <= l.priority);
+        Some(self.take_out(|l| l.speaker == speaker && priority <= l.priority))
+    }
+
+    /// A line that may not play: its callback is owed `"failed"`.
+    pub fn refuse(&mut self, cue: String, callback: Option<Function>) {
+        if let Some(f) = callback {
+            self.owed.push((cue, f, "failed"));
+        }
+    }
+
+    /// Adds a line way was made for ([`Lines::make_way`]); returns the
+    /// command that says it.
+    pub fn start(
+        &mut self,
+        speaker: Option<u32>,
+        cue: String,
+        callback: Option<Function>,
+        subtitled: bool,
+        priority: i32,
+    ) -> Command {
         self.next += 1;
         let id = self.next;
         if subtitled {
@@ -184,8 +228,7 @@ impl Lines {
             started: None,
             seconds: None,
         });
-        commands.push(Command::Say { id, speaker, cue });
-        Some(commands)
+        Command::Say { id, speaker, cue }
     }
 
     /// Takes out the lines `which` picks as cancelled: each is hushed
@@ -244,6 +287,8 @@ impl Lines {
     /// Stops every line (`VO.CancelAll`); each one's callback is owed
     /// `"cancel"`.
     pub fn cancel_all(&mut self) -> Vec<Command> {
+        // From the last one down (`0x82277D30`).
+        self.playing.reverse();
         self.take_out(|_| true)
     }
 
@@ -352,33 +397,33 @@ return true
         .collect()
 }
 
+fn tell(lua: &Lua, f: Function, state: &str) -> Option<mlua::Error> {
+    let state = lua.create_string(state).ok()?;
+    f.call::<()>(state).err()
+}
+
 /// Calls the callbacks owed to lines refused or cancelled (`"failed"`,
-/// `"cancel"`), then ends the lines that are over at `now` and calls
-/// theirs (`"complete"`). Returns each such cue, the state it was told
-/// and any callback error.
-pub fn update(
-    world: &Shared,
-    lua: &Lua,
-    now: f64,
-) -> Vec<(String, &'static str, Option<mlua::Error>)> {
-    let tell = |f: Function, state: &str| {
-        let state = lua.create_string(state).ok()?;
-        f.call::<()>(state).err()
-    };
+/// `"cancel"`). The natives that refuse or cancel call this before they
+/// answer, with the world let go: a callback may cue or cancel too.
+pub fn tell_owed(world: &Shared, lua: &Lua) {
     let owed = std::mem::take(&mut world.borrow_mut().vo.owed);
-    let mut out: Vec<_> = owed
-        .into_iter()
-        .map(|(cue, f, state)| (cue, state, tell(f, state)))
-        .collect();
+    for (cue, f, state) in owed {
+        let error = tell(lua, f, state);
+        world.borrow_mut().vo.told.push((cue, state, error));
+    }
+}
+
+/// Ends the lines that are over at `now` and calls their callbacks
+/// (`"complete"`). Returns each cue whose callback was called since the
+/// last update, the state it was told and any callback error.
+pub fn update(world: &Shared, lua: &Lua, now: f64) -> Vec<Told> {
+    tell_owed(world, lua);
     let done = world.borrow_mut().vo.ended(now);
-    out.extend(done.into_iter().map(|l| {
-        (
-            l.cue,
-            "complete",
-            l.callback.and_then(|f| tell(f, "complete")),
-        )
-    }));
-    out
+    for l in done {
+        let error = l.callback.and_then(|f| tell(lua, f, "complete"));
+        world.borrow_mut().vo.told.push((l.cue, "complete", error));
+    }
+    std::mem::take(&mut world.borrow_mut().vo.told)
 }
 
 #[cfg(test)]

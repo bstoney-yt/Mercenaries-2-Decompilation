@@ -23,6 +23,7 @@
 
 use m2_engine::world::{Templates, VehicleKind, member_stem};
 use m2_engine::{CatalogueEntry, weapons::Arms};
+use m2_game::console_cheats::{Button, Cheat};
 use m2_math::glam::Vec3;
 
 use crate::game::Game;
@@ -116,6 +117,122 @@ impl CodeWatch {
     }
 }
 
+/// The console codes' button ([`m2_game::console_cheats`]) `key` stands
+/// for on the PDA: the arrows are the d-pad, as its movies hear it
+/// ([`crate::pad::PDA_BUTTON_KEYS`]), and the bumpers the keys of what
+/// they do on foot (left throws, right switches weapon).
+pub fn console_key(keys: &crate::input::Bindings, key: winit::keyboard::KeyCode) -> Option<Button> {
+    use crate::input::Action;
+    use winit::keyboard::KeyCode;
+    match key {
+        KeyCode::ArrowUp => Some(Button::Up),
+        KeyCode::ArrowDown => Some(Button::Down),
+        KeyCode::ArrowLeft => Some(Button::Left),
+        KeyCode::ArrowRight => Some(Button::Right),
+        _ => keys.actions_for(key).find_map(|a| match a {
+            Action::Throw => Some(Button::LeftBumper),
+            Action::SwitchWeapon => Some(Button::RightBumper),
+            _ => None,
+        }),
+    }
+}
+
+/// Does the cheat whose code was typed, or turns it off if it is one that
+/// stays and is on.
+pub fn console(mission: &mut MissionLink, toggles: &mut Toggles, cheat: Cheat) {
+    let on = match cheat {
+        Cheat::Invincible => !toggles.invincible,
+        Cheat::InfiniteAmmo => !toggles.ammo,
+        _ => true,
+    };
+    if !mission.console_cheat(cheat, on) {
+        return;
+    }
+    match cheat {
+        Cheat::Invincible => toggles.invincible = on,
+        Cheat::InfiniteAmmo => toggles.ammo = on,
+        _ => {}
+    }
+}
+
+/// `--console-cheat-check`: once she is ashore and settled, the unlock and
+/// every console code typed as on the PDA, then what came of them looked
+/// at two seconds on (`console-cheat-check:` lines, PASS or FAIL).
+#[derive(Debug, Default)]
+pub struct ConsoleCheck {
+    ashore_for: f32,
+    toggles: Toggles,
+    /// Her fuel before the codes (a new game starts under its capacity).
+    fuel: f64,
+}
+
+impl ConsoleCheck {
+    /// One tick. Whether it is over.
+    pub fn step(&mut self, game: &mut Game, link: &mut MissionLink, ashore: bool, dt: f32) -> bool {
+        use m2_game::console_cheats::{CODES, Entry, UNLOCK};
+        keep_up(game, self.toggles);
+        if !ashore || !link.running() {
+            self.ashore_for = 0.0;
+            return false;
+        }
+        let was = self.ashore_for;
+        self.ashore_for += dt;
+        if was < CHECK_SETTLE && self.ashore_for >= CHECK_SETTLE {
+            self.fuel = link.resources().map_or(0.0, |r| r.1);
+            let mut entry = Entry::default();
+            entry.pda(true);
+            for b in UNLOCK {
+                entry.press(b);
+            }
+            if entry.pda(false) {
+                link.console_cheats_enabled();
+            }
+            entry.pda(true);
+            for b in CODES.iter().flat_map(|(_, code)| *code) {
+                if let Some(cheat) = entry.press(*b) {
+                    console(link, &mut self.toggles, cheat);
+                }
+            }
+        }
+        if self.ashore_for < CHECK_SETTLE + 2.0 {
+            return false;
+        }
+        let fuel = link.resources().map_or(0.0, |r| r.1);
+        let stock = link.pmc_save().map_or(Vec::new(), |p| p.stock);
+        let kinds = link.cheat_support();
+        let held = |pick: &dyn Fn(&SupportLine) -> bool| {
+            kinds
+                .iter()
+                .filter(|s| pick(s) && stock.iter().any(|(k, n)| *k == s.key && *n > 0))
+                .count()
+        };
+        game.combat.rifle_rounds.clip = 0;
+        keep_up(game, self.toggles);
+        let parts = [
+            ("invincible", game.combat.invincible),
+            (
+                "ammo",
+                game.combat.rifle_rounds.clip == game.combat.rifle.clip,
+            ),
+            ("fuel", fuel > self.fuel),
+            ("vehicles", held(&|s| s.kind == "Heavy") > 0),
+            ("supplies", held(&|s| s.kind == "Supply") > 0),
+            ("airstrikes", held(&|s| s.kind == "Airstrike") > 1),
+            ("nuke", held(&|s| s.key == "nuke") == 1),
+            ("grapple", link.grapple_enabled()),
+        ];
+        for (name, ok) in parts {
+            eprintln!(
+                "console-cheat-check: {name}: {}",
+                if ok { "ok" } else { "missing" }
+            );
+        }
+        let all = parts.iter().all(|p| p.1);
+        eprintln!("console-cheat-check: {}", if all { "PASS" } else { "FAIL" });
+        true
+    }
+}
+
 /// What stays on while the menu is shut.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Toggles {
@@ -123,6 +240,8 @@ pub struct Toggles {
     pub god: bool,
     /// Her clips, reserves and explosives kept full.
     pub ammo: bool,
+    /// The scripts hold her invincible for the console code.
+    pub invincible: bool,
 }
 
 /// The menu up: its lists and what the last action said.
@@ -158,6 +277,8 @@ pub enum CheatAction {
     Heal,
     TeleportAhead,
     TeleportObjective,
+    /// Turn the vehicle she drives back on its wheels.
+    RightVehicle,
     /// Close this menu and put up the game's own developer cheat menu
     /// (`MrxCheatBootstrap.DisplayOptions`, [`m2_game::cheat`]).
     GameMenu,
@@ -273,6 +394,19 @@ pub fn apply(
             }
             None => "No money until the mission scripts run.".to_owned(),
         }),
+        A::RightVehicle => {
+            let scene = &mut game.scene;
+            let driven = (scene.player.as_ref())
+                .and_then(|p| p.driving)
+                .and_then(|i| scene.vehicles.get(i)?.id);
+            match (driven, scene.world.as_mut()) {
+                (Some(id), Some(world)) => {
+                    world.physics.right_vehicle(id);
+                    Applied::say("Back on its wheels.".to_owned())
+                }
+                _ => Applied::say("She is driving nothing.".to_owned()),
+            }
+        }
         A::GameMenu => match mission.map(|m| m.game_cheat_menu()) {
             Some(Ok(())) => Applied {
                 said: "The game's own cheat menu is up.".to_owned(),
@@ -295,7 +429,7 @@ pub fn apply(
             };
             match to {
                 Some(to) if on_foot => {
-                    game.teleported(from, to);
+                    game.teleported();
                     if let Some(p) = game.scene.player.as_mut() {
                         p.drop_at(to);
                     }

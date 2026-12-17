@@ -407,6 +407,10 @@ pub struct Destruction {
     /// template's blast and were taken away (a placed water mine: its
     /// script hears of its death, [`crate::mines::report`]).
     pub blew_up: HashSet<u32>,
+    /// The state layers' props worn through, for the scripts whose target
+    /// one is, whether it left a wreck or not (emptied each step of
+    /// theirs, [`crate::mission::MissionLink`]).
+    pub brought_down: HashSet<u32>,
     /// Part states the props destroyed went to, for the scripts'
     /// `OnStateChange` ([`take_state_changes`](Self::take_state_changes)):
     /// (entity, machine, state), in order.
@@ -557,12 +561,7 @@ impl Destruction {
                 world.index.objects[i].template
             }
             StaticKey::Entity(e) => match props.get(e) {
-                Some((p, _))
-                    if !p.wrecked
-                        && !adopted(e)
-                        && !props.sturdy.contains(&e)
-                        && props.knocked_loose(e).is_none() =>
-                {
+                Some((p, _)) if !p.wrecked && !adopted(e) && props.knocked_loose(e).is_none() => {
                     p.template
                 }
                 _ => return None,
@@ -684,6 +683,9 @@ impl Destruction {
             return false;
         }
         self.burning.remove(&key);
+        if let StaticKey::Entity(e) = key {
+            self.brought_down.insert(e);
+        }
         let name = db.names.get(&template).map_or("?", String::as_str);
         eprintln!(
             "destruct: {key:?} ({name}) broken at {at:.1}: {taken:.0} of {health:.0} health, last \
@@ -863,9 +865,10 @@ impl Destruction {
     }
 
     /// Wears down what `blast` reaches ([`wear`](Self::wear)), the
-    /// island's placed objects and the state layers' props, by its damage
-    /// where it reaches each (as far as its box's middle less half its
-    /// size), of its kind; those it breaks come down.
+    /// island's placed objects and the state layers' props (the contracts'
+    /// buildings among them), by its damage where it reaches each (as far
+    /// as its model's box, [`m2_engine::durability::blast_distance`]), of
+    /// its kind; those it breaks come down.
     pub fn blast(
         &mut self,
         world: &mut World,
@@ -874,17 +877,16 @@ impl Destruction {
         blast: Blast,
     ) {
         let mut reached: Vec<(StaticKey, f32)> = world
-            .near(blast.at, blast.radius)
+            .reached(blast.at, blast.radius)
             .into_iter()
             .map(|(i, d)| (StaticKey::Object(i), d))
             .collect();
-        for e in props.standing_near(blast.at, blast.radius) {
-            if let Some((at, (lo, hi))) = props.placed_bounds(e) {
-                let centre = at.transform_point3((lo + hi) * 0.5);
-                let d = (centre.distance(blast.at) - (hi - lo).length() * 0.5).max(0.0);
-                reached.push((StaticKey::Entity(e), d));
-            }
-        }
+        reached.extend(
+            props
+                .reached(blast.at, blast.radius)
+                .into_iter()
+                .map(|(e, d)| (StaticKey::Entity(e), d)),
+        );
         for (key, d) in reached {
             let damage = blast.at_distance(d);
             let hit = (damage, blast.kind, 1.0);

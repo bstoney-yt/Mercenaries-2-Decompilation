@@ -4,7 +4,11 @@
 //!
 //! ```text
 //! cargo run --release -p m2-engine --example propbench -- "<install dir>" [props]
+//! cargo run --release -p m2-engine --example propbench -- "<install dir>" crowd [people]
 //! ```
+//!
+//! `crowd` times people's moves instead, in the busiest town square with
+//! its terrain ([`crowd_run`]).
 //!
 //! 3,000 crates (1 m, 50 kg) by default, on a 600 m square, with a row of
 //! 40 across the car's way. Each mode runs three phases: still (5 s), the
@@ -36,10 +40,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let root = args
         .first()
         .ok_or("usage: propbench <install dir> [props]")?;
+    if args.get(1).is_some_and(|a| a == "crowd") {
+        let n: usize = args.get(2).map_or(Ok(150), |s| s.parse())?;
+        return town(root, false, false, Some(n));
+    }
     if args.get(1).is_some_and(|a| a == "town") {
         let dedup = args.iter().any(|a| a == "one-variant");
         let slabs = args.iter().any(|a| a == "slabs");
-        return town(root, dedup, slabs);
+        return town(root, dedup, slabs, None);
     }
     let count: usize = args.get(1).map_or(Ok(3000), |s| s.parse())?;
     let spec = phoenix(root)?;
@@ -236,7 +244,12 @@ struct Placed {
 /// object's physics for the parts its state shows: 0x82182CE8 ->
 /// 0x82152780 -> 0x821831B0). Then it settles, stands still and takes a
 /// 20 m blast where the loose bodies are thickest.
-fn town(root: &str, dedup: bool, slabs: bool) -> Result<(), Box<dyn std::error::Error>> {
+fn town(
+    root: &str,
+    dedup: bool,
+    slabs: bool,
+    crowd: Option<usize>,
+) -> Result<(), Box<dyn std::error::Error>> {
     use m2_assets::Ucfx;
     use m2_assets::model::Model;
     use m2_engine::world::WorldIndex;
@@ -319,10 +332,131 @@ fn town(root: &str, dedup: bool, slabs: bool) -> Result<(), Box<dyn std::error::
         placed.len(),
         shapes.len()
     );
+    if let Some(n) = crowd {
+        // The square's terrain cells (and a ring round it), as the game
+        // puts them up.
+        let mut cells = Vec::new();
+        for (&h, &c) in &index.cells {
+            let near = c.x > lo.x - 100.0
+                && c.x < lo.x + 700.0
+                && c.z > lo.z - 100.0
+                && c.z < lo.z + 700.0;
+            if near
+                && let Ok(mesh) = m2_engine::world::terrain_cell(&mut source, h, c)
+                && let Some(col) = mesh.collision
+            {
+                cells.push((h, col, mesh.origin));
+            }
+        }
+        println!("crowd: {} terrain cells", cells.len());
+        crowd_run(&placed, &cells, lo, n);
+        return Ok(());
+    }
     town_run(&placed, lo, false, false, slabs);
     town_run(&placed, lo, true, false, slabs);
     town_run(&placed, lo, true, true, slabs);
     Ok(())
+}
+
+/// `crowd <n>`: `n` people in the town square (its props fixed, as the
+/// port keeps them), a third standing at posts and the rest walking at
+/// 1.5 m/s, each turning to a new heading every 3 s. Times their moves
+/// ([`Physics::move_character`]) over 20 s: per tick and per call, and
+/// prints where they all ended (a sum, to compare one build's moves with
+/// another's).
+fn crowd_run(placed: &[Placed], cells: &[(u32, CollisionShape, Vec3)], lo: Vec3, n: usize) {
+    use m2_engine::physics::{Character, take_character_moves};
+    let mut p = Physics::new();
+    for (k, o) in placed.iter().enumerate() {
+        let (_, rotation, translation) = o.at.to_scale_rotation_translation();
+        p.add_static(StaticKey::Object(k), &o.shape, translation, rotation);
+    }
+    let c = lo + Vec3::new(300.0, 0.0, 300.0);
+    let floor = placed
+        .iter()
+        .map(|o| o.at.w_axis.y)
+        .fold(f32::MAX, f32::min);
+    let half = 1000.0;
+    let v = [
+        Vec3::new(c.x - half, floor, c.z - half),
+        Vec3::new(c.x + half, floor, c.z - half),
+        Vec3::new(c.x + half, floor, c.z + half),
+        Vec3::new(c.x - half, floor, c.z + half),
+    ];
+    if cells.is_empty() {
+        let ground = CollisionShape::mesh(&v, &[[0, 1, 2], [0, 2, 3]]).expect("plane");
+        p.add_static(StaticKey::Cell(1), &ground, Vec3::ZERO, Quat::IDENTITY);
+    }
+    for (h, col, origin) in cells {
+        p.add_static(StaticKey::Cell(*h), col, *origin, Quat::IDENTITY);
+    }
+    p.step(DT);
+    // The people among the props, on a grid round the square's middle,
+    // each dropped from 1 m over what is under it.
+    let side = (n as f32).sqrt().ceil() as usize;
+    let mut people: Vec<Character> = (0..n)
+        .map(|i| {
+            let at = c + Vec3::new(
+                (i % side) as f32 * 6.0 - side as f32 * 3.0,
+                0.0,
+                (i / side) as f32 * 6.0 - side as f32 * 3.0,
+            );
+            let top = Vec3::new(at.x, 1000.0, at.z);
+            let y = p
+                .cast_ray(top, Vec3::NEG_Y, 2000.0)
+                .map_or(floor, |(d, _)| top.y - d);
+            Character::new(Vec3::new(at.x, y + 1.0, at.z))
+        })
+        .collect();
+    let mut seed = 0x1234_5678u32;
+    let mut next = move || {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        seed as f32 / u32::MAX as f32
+    };
+    let mut heading: Vec<Vec3> = vec![Vec3::ZERO; n];
+    // Settle on the ground first.
+    for _ in 0..60 {
+        for ch in &mut people {
+            p.move_character(ch, Vec3::ZERO, None, DT);
+        }
+    }
+    take_character_moves();
+    let mut ms = Vec::new();
+    let ticks = (20.0 / DT) as usize;
+    for k in 0..ticks {
+        if k % 180 == 0 {
+            for (i, h) in heading.iter_mut().enumerate() {
+                let a = next() * std::f32::consts::TAU;
+                *h = if i % 3 == 0 {
+                    Vec3::ZERO
+                } else {
+                    Vec3::new(a.cos(), 0.0, a.sin()) * 1.5
+                };
+            }
+        }
+        let t = Instant::now();
+        for (ch, h) in people.iter_mut().zip(&heading) {
+            p.move_character(ch, *h, None, DT);
+        }
+        ms.push(t.elapsed().as_secs_f64() * 1000.0);
+    }
+    let (rest, moved) = take_character_moves();
+    let total: f64 = ms.iter().sum();
+    ms.sort_by(f64::total_cmp);
+    let sum = people.iter().fold(m2_math::glam::DVec3::ZERO, |a, ch| {
+        a + ch.position.as_dvec3()
+    });
+    println!(
+        "crowd {n}: moves median {:.3} ms a tick, worst {:.3}, mean {:.3}; {:.2} us a call; \
+         {rest} kept at rest, {moved} moved; ends sum to [{:.4}, {:.4}, {:.4}]",
+        ms[ms.len() / 2],
+        ms[ms.len() - 1],
+        total / ticks as f64,
+        total * 1000.0 / (ticks * n) as f64,
+        sum.x,
+        sum.y,
+        sum.z
+    );
 }
 
 /// Steps `p` for `seconds`, its step times into `ms`: the most loose

@@ -486,6 +486,13 @@ pub struct VehicleSpec {
     /// the 534 vehicle templates with a hull set have a flags 0x28 shape
     /// in it (layer 11), a HMMWV's or a motorbike's.
     pub path_unseen: std::sync::Arc<[usize]>,
+    /// Which of [`shapes`](Self::shapes) are its bumper's (their index):
+    /// those on [`crate::collision_layers::BUMPER_LAYER`], which meet
+    /// props, vehicles and people but no terrain and no building.
+    pub bumpers: std::sync::Arc<[usize]>,
+    /// For a boat: which of its [`shapes`](Self::shapes) a person stands
+    /// on and walks into, and how ([`Walk`]). Empty for any other vehicle.
+    pub walk: std::sync::Arc<Walk>,
     /// What the game makes of its intact chassis body's record
     /// ([`VehicleSpec::with_chassis`]): its friction and damping (the 360
     /// body builder's, [`crate::physics::BodyMaterial::of`]). `None`
@@ -512,6 +519,27 @@ pub struct VehicleSpec {
     /// Its wrecked chassis body ([`WRECKED_CHASSIS`]), which the 360 builds
     /// once the wreck's parts show instead of the intact ones.
     pub wreck: Option<WreckBody>,
+}
+
+/// How a person's proxy meets a boat's chassis shapes. From the 360 code:
+/// a `_BoatPhysics` body is built with layer preset 4 (0x82188000,
+/// [`crate::collision_layers::BOAT`]), which puts a shape by its flags
+/// (0x8216C308) on layer 28 or 29 where a car's go on 8 or 9; a person's
+/// proxy (layer 21) meets 29 but not 28 ([`crate::collision_layers::meet`]).
+/// The Piranha's chassis has a convex shape on layer 28 (its outer hull,
+/// rounded over its stern well) and a mesh on layer 29 (the deck inside
+/// it, flat at 1.06 m over the boarding seats), so she stands in the well,
+/// not on the rounded top. The hull still floats and collides by both.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Walk {
+    /// Which of the shapes a person goes through as the vehicle has them
+    /// (their index): those a person's proxy doesn't meet, and the meshes,
+    /// which she meets as their triangles ([`decks`](Self::decks)) rather
+    /// than as the hull round their points.
+    pub through: Vec<usize>,
+    /// The mesh shapes a person meets, model space: their points (convex
+    /// radius included) and triangles.
+    pub decks: Vec<(Vec<Vec3>, Vec<[u32; 3]>)>,
 }
 
 /// The body of a vehicle's wreck: the `PHY2` body on its wrecked chassis
@@ -586,7 +614,7 @@ fn chassis_shapes(
     model: &Model<'_>,
     base: &[u8],
 ) -> (
-    Vec<(Vec<Vec3>, bool)>,
+    Vec<(Vec<Vec3>, u32)>,
     bool,
     Option<crate::physics::BodyMaterial>,
 ) {
@@ -609,6 +637,24 @@ fn chassis_shapes(
                 (shapes, hull, material)
             },
         )
+}
+
+/// How a person meets `model`'s chassis body's shapes built as a boat's
+/// ([`Walk`]), in [`chassis_shapes`]' order.
+fn chassis_walk(model: &Model<'_>, base: &[u8]) -> Walk {
+    let Some(p) = Ucfx::parse(base)
+        .ok()
+        .and_then(|u| u.top_level(*b"PHY2").map(<[u8]>::to_vec))
+        .and_then(|d| m2_assets::physics::Physics::parse(&d).ok())
+    else {
+        return Walk::default();
+    };
+    p.parts
+        .iter()
+        .find(|q| q.node_hash == CHASSIS && q.body.is_some())
+        .and_then(|q| q.body)
+        .map(|body| crate::physics::boat_walk(model, &p, body))
+        .unwrap_or_default()
 }
 
 /// `model`'s wrecked chassis body ([`WreckBody`]), if it has one with
@@ -1174,6 +1220,8 @@ impl VehicleSpec {
             spring_wheels: None,
             material: None,
             path_unseen: Default::default(),
+            bumpers: Default::default(),
+            walk: Default::default(),
             turret_shapes: Default::default(),
             turret_mass: None,
             gun_body: None,
@@ -1477,6 +1525,16 @@ impl VehicleSpec {
             return self;
         };
         self.tuning = t;
+        // Its landing search's outer height tolerance, from its rotors'
+        // hardpoints where its template gives none
+        // ([`crate::tuning::PilotTuning::landing_outer`]).
+        if let Some(p) = self.tuning.pilot.as_mut() {
+            let (names, rest) = (&self.node_names, &self.rest);
+            p.outer_height = p.landing_outer(|h| {
+                let i = names.iter().position(|&n| n == h)?;
+                rest.get(i).map(|m| m.w_axis.y)
+            });
+        }
         if let Some(m) = t.mass {
             self.mass = m;
         }
@@ -1489,6 +1547,7 @@ impl VehicleSpec {
     /// With its model's intact chassis body ([`Chassis::of`] its resident
     /// asset `base`) and that body's shapes (`model`'s).
     pub fn with_chassis(mut self, model: &Model<'_>, base: &[u8]) -> Self {
+        use crate::collision_layers as layers;
         self.chassis = Chassis::of(base);
         let (shapes, hull, material) = chassis_shapes(model, base);
         self.material = material;
@@ -1523,13 +1582,20 @@ impl VehicleSpec {
         // all of them (a trailer's wheels' shapes too). No record field
         // changes that.
         let _ = hull;
-        self.path_unseen = shapes
-            .iter()
-            .enumerate()
-            .filter(|(_, (_, seen))| !seen)
-            .map(|(i, _)| i)
-            .collect();
+        let on = |pick: &dyn Fn(u32) -> bool| {
+            (shapes.iter().enumerate())
+                .filter(|(_, (_, layer))| pick(*layer))
+                .map(|(i, _)| i)
+                .collect()
+        };
+        self.path_unseen = on(&|l| !layers::seen_by(layers::PATH_MASK, l));
+        self.bumpers = on(&|l| l == layers::BUMPER_LAYER);
         self.shapes = shapes.into_iter().map(|(v, _)| v).collect();
+        self.walk = std::sync::Arc::new(if self.is_boat() {
+            chassis_walk(model, base)
+        } else {
+            Walk::default()
+        });
         self
     }
 
@@ -1631,6 +1697,12 @@ impl VehicleSpec {
         self.kind == BOAT
     }
 
+    /// Whether it is a `_CarPhysicsV2`, the 360's physics kind 2 (bikes
+    /// too): on wheels, and no tank, boat, helicopter or jet.
+    pub fn is_car(&self) -> bool {
+        !self.tracked && !self.is_boat() && !self.is_helicopter() && !self.wheels.is_empty()
+    }
+
     /// Whether its turret's gun fires shells: a tank's, or one its
     /// template fires slower than [`CANNON_RATE`] (the Stryker's), not a
     /// machine gun.
@@ -1655,9 +1727,12 @@ impl VehicleSpec {
     /// (0x824296C0: `{position, rotation, scale}`, 0x30 bytes a node),
     /// made a matrix (0x82424E60) and put on the vehicle's world matrix.
     /// The limits (0x824C95F0) are about that frame's yaw and pitch.
-    /// Inferred: the table is the skeleton's rest pose (it is reached
-    /// through the object that holds the node names, not the posed
-    /// instance's matrices), so the turret's own turn is not in it.
+    /// The table is the skeleton's rest pose: 0x824296C0 reads it at
+    /// `*(skeleton + 4) + 0x14` (0x30 bytes a node), through the shared
+    /// skeleton definition that holds the node names, while the instance's
+    /// pose is written elsewhere (`Pose_SetBoneByName` 0x82426EE0, into the
+    /// instance's second block at 0x20 bytes a node). So the turret's own
+    /// turn is not in it.
     pub fn camera_base(&self, turret: u32) -> Option<Mat4> {
         let record = self
             .seating
@@ -2211,6 +2286,8 @@ mod tests {
             spring_wheels: None,
             material: None,
             path_unseen: Default::default(),
+            bumpers: Default::default(),
+            walk: Default::default(),
             turret_shapes: Default::default(),
             turret_mass: None,
             gun_body: None,

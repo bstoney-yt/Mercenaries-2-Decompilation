@@ -27,7 +27,7 @@ use m2_math::glam::{Quat, Vec3};
 use mlua::{Function, Table, Value};
 
 use crate::api::{self, Command, Object, ScriptWorld, Shared};
-use crate::events::Events;
+use crate::events::{Events, Message};
 use crate::hud::render;
 use crate::layers::{LayerOp, LayerState, finished, layer_name};
 use crate::library::{KNOWN_MODULES, LOADERS, Library};
@@ -61,8 +61,15 @@ const BASE_LAYER: &str = "vz_base";
 /// system's one rescue, her inventory), which goes on once she is awake.
 const HERO_ACTIVATE: &str = "Hero.OnActivate(Player.GetCharacter(1))";
 /// The pending save's script data (`__m2_saved`, Lua text from
-/// [`crate::savedata::generate`]) read back into a table.
-const LOAD_SAVED: &str = "assert(loadstring('return ' .. __m2_saved, '=m2-saved'))()";
+/// [`crate::savedata::generate`]) read back into a table, the cheat
+/// codes' mark put back ([`crate::console_cheats`]); a game already
+/// marked stays so, whatever an earlier save (a retry's) says.
+const LOAD_SAVED: &str = "(function() \
+    local t = assert(loadstring('return ' .. __m2_saved, '=m2-saved'))() \
+    if type(t) == 'table' and not rawget(_G, '__m2_cheats') then \
+        rawset(_G, '__m2_cheats', t.tM2Cheats) \
+    end \
+    return t end)()";
 
 /// The scripts' free support items (`MrxSupportData.AddFreebie`, as the
 /// first contract gives its Satellite Guided Bomb) reach the game too:
@@ -217,6 +224,28 @@ return 0
 /// `Loading.wad`).
 const FADE_WIPE: f64 = 2.0;
 
+/// `Pg.SaveGame("retry")` keeps the scripts' save data before it returns:
+/// from the 360 code, `lua_Pg_SaveGame` (0x823387C8) hands the slot to
+/// 0x8230C200, which for "retry" (0x820D3A34) records the players'
+/// places and writes the save there and then (0x8230C4A8), into a buffer
+/// of the game's own. Kept at the end of the scripts' tick instead (the
+/// port's earlier way), a contract that cancels in the same tick (or
+/// moves on) is saved as it stands then: a cancel a moment after
+/// `MrxTaskContract`'s `_Checkpoint` saved MecCon001 cancelled, and its
+/// Retry brought back only its briefing. The native is wrapped: after it
+/// returns, `__m2_keep_retry` writes the save at once.
+const RETRY_AT_CALL: &str = r#"
+local pg = rawget(_G, "Pg")
+if type(pg) ~= "table" or type(pg.SaveGame) ~= "function" then return false end
+local native = pg.SaveGame
+pg.SaveGame = function(slot, ...)
+    local r = native(slot, ...)
+    if slot == "retry" then __m2_keep_retry() end
+    return r
+end
+return true
+"#;
+
 /// Skip mode (which [`Mission::start`] turns on so the intro movies end
 /// at once) also has `MrxUtil.TeleportHeroesToLocations` skip the
 /// teleport and only call back: with the movies held for the game, the
@@ -229,6 +258,31 @@ if type(util) ~= "table" or type(cheat) ~= "table" then return false end
 local tele = rawget(util, "TeleportHeroesToLocations")
 if type(tele) ~= "function" then return false end
 rawset(util, "TeleportHeroesToLocations", function(...)
+    local skip = cheat.IsSkipModeEnabled
+    cheat.IsSkipModeEnabled = function() return false end
+    local ok, err = pcall(tele, ...)
+    cheat.IsSkipModeEnabled = skip
+    if not ok then error(err, 0) end
+end)
+return true
+"#;
+
+/// For a run without the movies, where skip mode stays on ([`TELEPORTS`]
+/// is for one with them): the teleport of a Retry's load
+/// (`Pg.LoadIsRetry`) happens all the same, to the contract's retry
+/// places, as it does in play. Skipped, she stayed where she failed, and
+/// the load's `parkingLotStart` came after the contract's layers were
+/// loaded again instead of before: the scripts' parking lot took the
+/// contract's fresh truck away (nightly 2026-12-16: PirCon003, no
+/// objective after its Retry).
+const RETRY_TELEPORTS: &str = r#"
+local util = rawget(_G, "MrxUtil")
+local cheat = rawget(_G, "MrxCheatBootstrap")
+if type(util) ~= "table" or type(cheat) ~= "table" then return false end
+local tele = rawget(util, "TeleportHeroesToLocations")
+if type(tele) ~= "function" then return false end
+rawset(util, "TeleportHeroesToLocations", function(...)
+    if not Pg.LoadIsRetry() then return tele(...) end
     local skip = cheat.IsSkipModeEnabled
     cheat.IsSkipModeEnabled = function() return false end
     local ok, err = pcall(tele, ...)
@@ -354,10 +408,80 @@ pub type CrewAboard = (u32, Vec<(String, u32, String)>);
 /// its yaw.
 pub type OnFoot = (u32, u32, String, [f32; 3], f32);
 
+/// What [`Mission::new`] needs from a walk of every script's code, worked
+/// out where the data is read, off the game's thread: 150 ms or so.
+#[derive(Debug, Default)]
+pub struct ScriptNames {
+    /// The globals the scripts define ([`script_defined`]).
+    defined: BTreeSet<String>,
+    /// The globals the contracts' and jobs' scripts assign.
+    contract_globals: BTreeSet<String>,
+    /// Every module a script loads, by lower-case name, as first spelled.
+    spelled: BTreeMap<String, String>,
+}
+
+impl ScriptNames {
+    /// Also pins the modules known by name to their scripts.
+    fn of(library: &mut Library) -> Self {
+        for (name, hash) in KNOWN_MODULES.into_iter().chain(OBJECT_SCRIPTS) {
+            library.pin(name, hash);
+        }
+        let defined = script_defined(
+            library
+                .scripts()
+                .iter()
+                .flat_map(|s| s.chunk.main.names(s.chunk.version)),
+        );
+        // The contracts' own globals read nil while unset, as in the game,
+        // not stubs: every global a contract's or job's script assigns.
+        let contracts: BTreeSet<&str> = library
+            .scripts()
+            .iter()
+            .flat_map(|s| s.chunk.main.strings())
+            .filter(|n| crate::script::is_contract_module(n))
+            .collect();
+        let contract_globals = contracts
+            .iter()
+            .filter_map(|&n| library.resolve(n).map(|(s, _, _)| s))
+            .flat_map(|s| s.chunk.main.names(s.chunk.version))
+            .filter(|(u, _)| *u == m2_assets::lua::NameUse::SetGlobal)
+            .map(|(_, n)| n)
+            .collect();
+        // Every module, by the name scripts spell it with, so code run
+        // later can use any module as a global.
+        let mut spelled: BTreeMap<String, String> = BTreeMap::new();
+        for script in library.scripts() {
+            for call in script.chunk.main.calls() {
+                if let Some(name) = call
+                    .first
+                    .filter(|_| LOADERS.contains(&call.callee.as_str()))
+                {
+                    spelled.entry(name.to_ascii_lowercase()).or_insert(name);
+                }
+            }
+        }
+        // The object scripts the port runs: no script imports them by name
+        // (the engine loads them for their objects), but the faction
+        // manager's `Init` calls `FactionZone.Init` as a global.
+        for (name, _) in OBJECT_SCRIPTS {
+            spelled
+                .entry(name.to_ascii_lowercase())
+                .or_insert_with(|| name.to_owned());
+        }
+        Self {
+            defined,
+            contract_globals,
+            spelled,
+        }
+    }
+}
+
 /// What a mission session needs from the archives.
 #[derive(Debug, Default)]
 pub struct GameData {
     pub library: Library,
+    /// From a walk of the library's code; `None`: [`Mission::new`] makes it.
+    pub names: Option<ScriptNames>,
     /// Named entities by layer (lower case).
     pub layers: BTreeMap<String, Vec<Entity>>,
     /// Region shapes read.
@@ -412,6 +536,9 @@ pub struct GameData {
     /// name them (`"Ka29b (Full)"`: the soldiers a soldier delivery
     /// brings), by the template's name in lower case.
     pub template_passengers: HashMap<String, Vec<String>>,
+    /// Vehicle templates' seats, by name in lower case
+    /// ([`crate::vehicle_seats::template_seats`]).
+    pub template_seats: HashMap<String, Vec<crate::vehicle_seats::SeatRow>>,
     /// Weapon templates' `MaxAmmoReserve` and which are thrown, by name in
     /// lower case ([`crate::inventory::read`]).
     pub max_reserve: HashMap<String, u32>,
@@ -523,6 +650,7 @@ impl GameData {
                     data.template_ai_flags = crate::api::template_ai_flags(&db);
                     data.template_children = crate::links::template_children(&db);
                     data.template_nodes = crate::node_damage::template_nodes(&db);
+                    data.template_seats = crate::vehicle_seats::template_seats(&db);
                     template_scripts = db.hashes("ObjectScript");
                     template_script_data = script_data(&db);
                     template_alarms = carriers(&db, "Alarm");
@@ -712,6 +840,7 @@ impl GameData {
             }
         }
         data.shapes = shapes.len();
+        data.names = Some(ScriptNames::of(&mut data.library));
         Ok(data)
     }
 
@@ -762,6 +891,24 @@ fn place_points(points: &[[f32; 3]], placed: &Placement) -> Vec<[f32; 3]> {
         .collect()
 }
 
+/// Whether the `WaitForStreaming` game state is over, `updates` updates
+/// and `seconds` after it was entered, with things near the player still
+/// loading or not (`busy`). From the 360 code: its update (0x8220F0D0)
+/// asks for the game back once it has counted more than 10 updates and
+/// none of the streamer's reads are waiting or under way, or past 30 s
+/// (`*0x82B7CBA4`) whatever.
+fn streamed_in(updates: u32, busy: bool, seconds: f64) -> bool {
+    (updates > 10 && !busy) || seconds > 30.0
+}
+
+/// Whether the `WaitForTether` game state (0x9B7AD367) is over, `seconds`
+/// after it was entered. From the 360 code: its update (0x8220FA90) asks
+/// for the game back past 30 s (`*0x82B7CBA4`), or at once when a network
+/// flag is up, which a game of one's own never has.
+fn tethered(seconds: f64) -> bool {
+    seconds > 30.0
+}
+
 /// The turn about the vertical axis of an (x, y, z, w) rotation.
 fn yaw([x, y, z, w]: [f32; 4]) -> f32 {
     (2.0 * (w * y + x * z)).atan2(1.0 - 2.0 * (x * x + y * y))
@@ -795,8 +942,13 @@ pub struct Mission {
     started: usize,
     /// Game time, seconds.
     now: f64,
-    /// When the current `WaitFor...` game state was asked for.
-    waiting_since: Option<f64>,
+    /// When the current `WaitFor...` game state was asked for, and the
+    /// game's streaming updates by then.
+    waiting_since: Option<(f64, u32)>,
+    /// The game's streaming updates so far and whether anything near the
+    /// player still loads ([`Self::set_streaming`]); `None` without a
+    /// world to stream, where each tick is an update with nothing loading.
+    streaming: Option<(u32, bool)>,
     log: Vec<String>,
     outbox: Vec<Command>,
     /// The game flies deliveries ([`fly_deliveries`](Self::fly_deliveries)).
@@ -840,9 +992,11 @@ impl Mission {
             template_names,
             template_drivers,
             template_passengers,
+            template_seats,
             max_reserve,
             thrown,
             relations,
+            names,
         } = data;
         let regions = layers
             .values()
@@ -878,6 +1032,7 @@ impl Mission {
             w.template_names = template_names;
             w.template_drivers = template_drivers;
             w.template_passengers = template_passengers;
+            w.template_seats = template_seats;
             w.inventory.max_reserve = max_reserve;
             w.inventory.thrown = thrown;
             for e in layers.values().flatten() {
@@ -910,19 +1065,12 @@ impl Mission {
                 world.borrow_mut().layers.loaded.insert(name.clone());
             }
         }
-        for (name, hash) in KNOWN_MODULES.into_iter().chain(OBJECT_SCRIPTS) {
-            library.pin(name, hash);
-        }
+        let names = names.unwrap_or_else(|| ScriptNames::of(&mut library));
         let library = Rc::new(library);
 
         let host = ScriptHost::new()?;
         host.stub_missing_globals()?;
-        host.script_names(script_defined(
-            library
-                .scripts()
-                .iter()
-                .flat_map(|s| s.chunk.main.names(s.chunk.version)),
-        ))?;
+        host.script_names(names.defined)?;
         api::install(host.lua(), &world)?;
         host.complete_libraries(&api::LIBRARIES)?;
         let events = Events::default();
@@ -931,48 +1079,12 @@ impl Mission {
         crate::vehicle_state::install(&host, &world)?;
         crate::vehicle_seats::install(&host, &world)?;
         host.install_library(Rc::clone(&library), true)?;
-        // The contracts' own globals read nil while unset, as in the game,
-        // not stubs: every global a contract's or job's script assigns.
-        let contracts: std::collections::BTreeSet<&str> = library
-            .scripts()
-            .iter()
-            .flat_map(|s| s.chunk.main.strings())
-            .filter(|n| crate::script::is_contract_module(n))
-            .collect();
-        let own: std::collections::BTreeSet<String> = contracts
-            .iter()
-            .filter_map(|&n| library.resolve(n).map(|(s, _, _)| s))
-            .flat_map(|s| s.chunk.main.names(s.chunk.version))
-            .filter(|(u, _)| *u == m2_assets::lua::NameUse::SetGlobal)
-            .map(|(_, n)| n)
-            .collect();
-        host.nil_globals(own.iter().map(String::as_str))?;
+        host.nil_globals(names.contract_globals.iter().map(String::as_str))?;
 
-        // Every module, by the name scripts spell it with, so code run
-        // later can use any module as a global.
-        let mut spelled: BTreeMap<String, String> = BTreeMap::new();
-        for script in library.scripts() {
-            for call in script.chunk.main.calls() {
-                if let Some(name) = call
-                    .first
-                    .filter(|_| LOADERS.contains(&call.callee.as_str()))
-                {
-                    spelled.entry(name.to_ascii_lowercase()).or_insert(name);
-                }
-            }
-        }
-        // The object scripts the port runs: no script imports them by name
-        // (the engine loads them for their objects), but the faction
-        // manager's `Init` calls `FactionZone.Init` as a global.
-        for (name, _) in OBJECT_SCRIPTS {
-            spelled
-                .entry(name.to_ascii_lowercase())
-                .or_insert_with(|| name.to_owned());
-        }
         let globals = host.lua().globals();
         let import: Function = globals.get("import")?;
         let mut failures = Vec::new();
-        for name in spelled.values() {
+        for name in names.spelled.values() {
             match import.call::<mlua::Value>(name.as_str()) {
                 Ok(module) => globals.raw_set(name.as_str(), module)?,
                 Err(e) => failures.push(format!("module {name}: {e}")),
@@ -1010,6 +1122,7 @@ impl Mission {
             started,
             now: 0.0,
             waiting_since: None,
+            streaming: None,
             log,
             outbox: Vec::new(),
             flown: false,
@@ -1019,8 +1132,38 @@ impl Mission {
             script_join: false,
             joined: false,
         };
+        mission.keep_retry_at_call();
         mission.settle("set-up");
         Ok(mission)
+    }
+
+    /// Has `Pg.SaveGame("retry")` keep the retry save during the call, as
+    /// the 360's does ([`RETRY_AT_CALL`]).
+    fn keep_retry_at_call(&mut self) {
+        let world = self.world.clone();
+        let lua = self.host.lua();
+        let installed = lua
+            .create_function(move |lua, ()| {
+                let text = crate::savedata::generate(lua, BOOTSTRAP)?;
+                let n = text.len();
+                let mut w = world.borrow_mut();
+                w.retry_save = Some(text);
+                w.retry_kept = true;
+                Ok(n)
+            })
+            .and_then(|keep| lua.globals().set("__m2_keep_retry", keep))
+            .and_then(|()| {
+                lua.load(RETRY_AT_CALL)
+                    .set_name("=retry at call")
+                    .eval::<bool>()
+            });
+        match installed {
+            Ok(true) => {}
+            Ok(false) => self.log.push("retry at call: no Pg.SaveGame".into()),
+            Err(e) => self
+                .log
+                .push(format!("retry at call: {}", first_lines(&e.to_string()))),
+        }
     }
 
     /// Whether region `guid` belongs to the static world
@@ -1108,6 +1251,16 @@ impl Mission {
             .exec();
         self.settle(name);
         Ok(result?)
+    }
+
+    /// Does console cheat `cheat` (turns it `on` or off, if it stays):
+    /// [`crate::console_cheats::effect`].
+    pub fn console_cheat(
+        &mut self,
+        cheat: crate::console_cheats::Cheat,
+        on: bool,
+    ) -> Result<(), MissionError> {
+        self.run(&crate::console_cheats::effect(cheat, on), "console cheat")
     }
 
     /// Keeps the scripts' save data now as the retry save
@@ -1389,13 +1542,15 @@ impl Mission {
         let mut lap = crate::tick_phases::Lap::start();
         self.now += dt;
         let now = self.now;
+        let game_dt = if self.world_stopped() { 0.0 } else { dt };
         self.join_player();
         {
             let mut w = self.world.borrow_mut();
             w.honk_heard = (w.honk_heard - dt as f32).max(0.0);
-            w.pursuit.clock.step(dt as f32);
-            // No time scale yet: game and real time run together.
-            w.clocks.step(dt as f32, dt as f32);
+            w.pursuit.clock.step(game_dt as f32);
+            // No time scale yet: game and real time run together, but for
+            // the streaming wait, when game time stands.
+            w.clocks.step(game_dt as f32, dt as f32);
             // The score moves by itself: by its states' lengths, and by
             // the action level from those the game says are hostile and
             // aware of her ([`Self::set_hostile_aware`]).
@@ -1418,16 +1573,30 @@ impl Mission {
         for guid in killed {
             self.object_hook(guid, ON_DEATH, death_args(guid));
         }
-        // Streaming is instant here: a waiting state ends a second after
-        // it was asked for, and the scripts hear that it did.
+        // The waits the scripts ask for, `WaitForStreaming` and
+        // `WaitForTether`, end as the 360's do ([`streamed_in`],
+        // [`tethered`]), and the scripts hear that they did. Their
+        // `STATE_WAITFORGAME` asks for no game state: `MrxState` completes
+        // it itself at once.
         {
             let mut w = self.world.borrow_mut();
-            if w.game_state.starts_with("WaitFor") {
-                let since = *self.waiting_since.get_or_insert(now);
-                if now - since >= 1.0 {
+            let streaming = w.game_state.eq_ignore_ascii_case("WaitForStreaming");
+            if streaming || w.game_state.eq_ignore_ascii_case("WaitForTether") {
+                let first = self.streaming.map_or(0, |(u, _)| u);
+                let (since, first) = *self.waiting_since.get_or_insert((now, first));
+                let (updates, busy) = match self.streaming {
+                    Some((u, busy)) => (u.wrapping_sub(first), busy),
+                    None => (((now - since) * 60.0).round() as u32, false),
+                };
+                let done = if streaming {
+                    streamed_in(updates, busy, now - since)
+                } else {
+                    tethered(now - since)
+                };
+                if done {
                     self.log
                         .push(format!("t={now:.1} game state {} done", w.game_state));
-                    w.game_state = "Game".into();
+                    w.enter_state("Game");
                     self.waiting_since = None;
                 }
             }
@@ -1471,7 +1640,7 @@ impl Mission {
         for t in self.events.take_trace() {
             self.log.push(format!("  t={:.1} event {t}", self.now));
         }
-        let fired = self.events.update_shared(dt, &self.world);
+        let fired = self.events.update_shared_clocks(game_dt, dt, &self.world);
         lap.mark("lua: events");
         for e in fired {
             self.log.push(format!(
@@ -1691,7 +1860,7 @@ impl Mission {
     /// The player pressed a pad button, or started or stopped holding it
     /// (`crate::hijack::BUTTONS` numbers).
     pub fn press(&mut self, button: u32) {
-        let now = self.now;
+        let now = self.events.now();
         self.world.borrow_mut().hijack.press(button, now);
     }
 
@@ -1798,7 +1967,7 @@ impl Mission {
     /// What `cargo` hangs on: the carrier whose winch has it
     /// (`Object.IsWinched`), or none.
     pub fn set_winched(&mut self, cargo: u32, carrier: Option<u32>) {
-        self.world.borrow_mut().winch.insert(cargo, carrier);
+        self.world.borrow_mut().set_winch(cargo, carrier);
     }
 
     /// `guid` (a helicopter) has a winch in this state (0 retracted, 1
@@ -1813,7 +1982,7 @@ impl Mission {
     }
 
     pub fn hold(&mut self, button: u32, down: bool) {
-        let at = down.then_some(self.now);
+        let at = down.then(|| self.events.now());
         self.world.borrow_mut().hijack.hold(button, at);
     }
 
@@ -1830,11 +1999,8 @@ impl Mission {
     /// Character `holder` did `what` (`"Equip"`, `"Stow"`, `"Drop"`) with
     /// `weapon`, for the scripts' `WeaponEvent` events.
     pub fn weapon_event(&mut self, holder: u32, what: &str, weapon: u32) {
-        let mut w = self.world.borrow_mut();
-        w.weapon_events
-            .push((self.now, holder, what.to_owned(), weapon));
-        let extra = w.weapon_events.len().saturating_sub(32);
-        w.weapon_events.drain(..extra);
+        let did = Message::Weapon((holder, what.to_owned(), weapon));
+        self.world.borrow_mut().queues.post(did);
     }
 
     /// Object `guid` now moves at `speed` m/s, for `Object.GetVelocity`.
@@ -1851,10 +2017,8 @@ impl Mission {
             .insert(guid, state.to_owned())
             .unwrap_or_else(|| "Upright.Idle".to_owned());
         if from != state {
-            w.state_changes
-                .push((self.now, guid, from, state.to_owned()));
-            let extra = w.state_changes.len().saturating_sub(32);
-            w.state_changes.drain(..extra);
+            let change = Message::State((guid, from, state.to_owned()));
+            w.queues.post(change);
         }
     }
 
@@ -1871,7 +2035,10 @@ impl Mission {
     /// A character's action (a [`crate::hijack::HijackCommand::State`]
     /// key) played to its end.
     pub fn action_finished(&mut self, guid: u32) {
-        self.world.borrow_mut().hijack.action_finished(guid);
+        let mut w = self.world.borrow_mut();
+        if w.hijack.action_finished(guid) {
+            w.queues.post(Message::ActionDone(guid));
+        }
     }
 
     /// Game time so far.
@@ -1891,15 +2058,48 @@ impl Mission {
         }
     }
 
-    /// Puts the player in a vehicle (or out of one, with `None`): seat
-    /// events fire on the next tick.
+    /// Puts the player at the controls of a vehicle (or out of one, with
+    /// `None`): seat events fire on the next tick.
     pub fn ride(&mut self, vehicle: Option<u32>) {
-        if let Some(o) = self.world.borrow_mut().objects.get_mut(&PLAYER)
-            && o.vehicle != vehicle
-        {
-            *o.vehicle = vehicle;
-            o.seated_instantly = false;
-            o.not_driving = false;
+        match vehicle {
+            Some(v) => self.ride_in(v, None, None),
+            None => {
+                let mut w = self.world.borrow_mut();
+                if let Some(o) = w.objects.get_mut(&PLAYER)
+                    && o.vehicle.is_some()
+                {
+                    o.not_driving = false;
+                    w.set_aboard(PLAYER, None);
+                }
+            }
+        }
+    }
+
+    /// Puts the player in `vehicle`, in the seat named `seat` (its
+    /// `SeatLink` `Name`, hashed; none: the driver's), unless she rides it
+    /// already. With `through`, she sat down in that seat first and moved
+    /// over to `seat` from it (hero.lua's `EnterPassengerCallback`), and
+    /// the events are told both, as the 360 posts them.
+    pub fn ride_in(&mut self, vehicle: u32, seat: Option<u32>, through: Option<u32>) {
+        let mut w = self.world.borrow_mut();
+        if (w.objects.get(&PLAYER)).is_none_or(|o| o.vehicle == Some(vehicle)) {
+            return;
+        }
+        w.give_seats(vehicle);
+        let named = |w: &ScriptWorld, name: Option<u32>| {
+            name.and_then(|n| w.seats.of(vehicle).find(|(_, s)| s.name == n))
+                .map(|(g, s)| (g, s.params.driver))
+        };
+        let to = named(&w, seat);
+        let through = through.filter(|_| to.is_some());
+        let first = named(&w, through).or(to);
+        let not_driving = first.is_some_and(|(_, driver)| !driver);
+        w.seat_named(PLAYER, vehicle, not_driving, through.or(seat));
+        if let (Some(_), Some((g, driver))) = (through, to) {
+            let _ = w.move_over(PLAYER, g, |seats| {
+                seats.sit(PLAYER, vehicle, seat, driver);
+                Ok::<(), ()>(())
+            });
         }
     }
 
@@ -1907,28 +2107,26 @@ impl Mission {
     /// helicopter its own pilot flies): seat events fire on the next tick,
     /// and `Vehicle.GetDriver` still answers its pilot, not her.
     pub fn ride_as_passenger(&mut self, vehicle: u32) {
-        if let Some(o) = self.world.borrow_mut().objects.get_mut(&PLAYER)
+        let mut w = self.world.borrow_mut();
+        if let Some(o) = w.objects.get_mut(&PLAYER)
             && o.vehicle != Some(vehicle)
         {
-            *o.vehicle = Some(vehicle);
-            o.seated_instantly = false;
             o.not_driving = true;
+            w.set_aboard(PLAYER, Some(vehicle));
         }
     }
 
     /// Character `guid` is put in vehicle `vehicle` (a prisoner loaded
     /// into the extraction helicopter): seat events fire on the next tick.
     pub fn seat_in(&mut self, guid: u32, vehicle: u32) {
-        self.world.borrow_mut().put_aboard(guid, vehicle, false);
+        self.world.borrow_mut().put_aboard(guid, vehicle);
     }
 
     /// Character `guid` gets out of whatever they ride (a follower out of
     /// her vehicle).
     pub fn unseat(&mut self, guid: u32) {
-        if let Some(o) = self.world.borrow_mut().objects.get_mut(&guid) {
-            *o.vehicle = None;
-            o.seated_instantly = false;
-        }
+        let mut w = self.world.borrow_mut();
+        w.set_aboard(guid, None);
     }
 
     /// The objects carrying label `label` (`ExtractionHelicopter`), and
@@ -1952,11 +2150,14 @@ impl Mission {
             .map_or(&[], |e| e.path.as_slice())
     }
 
-    /// Vehicle `guid` sank: its `VehicleSinking` physics event holds
-    /// (the scripts' `ObjectPhysicsEvent`; the 360 sends it once,
-    /// [`m2_engine::durability::Buoyancy`]).
+    /// Vehicle `guid` sank: its `VehicleSinking` physics event (the
+    /// scripts' `ObjectPhysicsEvent`), which the 360 sends once
+    /// (0x821A7608, [`m2_engine::durability::Buoyancy`]).
     pub fn vehicle_sinking(&mut self, guid: u32) {
-        self.world.borrow_mut().sunk.insert(guid);
+        let mut w = self.world.borrow_mut();
+        if w.sunk.insert(guid) {
+            w.queues.post(Message::Physics(guid, "vehiclesinking"));
+        }
     }
 
     /// She honked: the friendly faction gates hear it for
@@ -2447,6 +2648,9 @@ impl Mission {
             .objects
             .get_mut(&guid)
             .map(|o| std::mem::replace(&mut o.health, health));
+        if was.is_some_and(|w| health < w) {
+            self.world.borrow_mut().queues.post(Message::Hurt(guid));
+        }
         // A drop the game made (not the scripts' own healing): what the
         // scripts are watching for, while the health system is checked.
         if guid == PLAYER && was.is_some_and(|w| health < w - 5.0) && crate::script::stub_args() {
@@ -2471,28 +2675,18 @@ impl Mission {
 
     /// The object up again with `health`, as `Object.Revive` has it (from
     /// the 360 code: the native, 0x8222C9B8 under it, marks it alive with
-    /// its health): until then a death watch on it (`ObjectDeath`) finds
-    /// it dead at once, and its next death is no death to the scripts.
+    /// its health): until then its next death is no death to the scripts
+    /// (`ObjectDeath`).
     pub fn revive(&mut self, guid: u32, health: f32) {
         let mut w = self.world.borrow_mut();
         if let Some(o) = w.objects.get_mut(&guid) {
             o.alive = true;
             o.health = health;
-            w.life_changed();
         }
     }
 
     pub fn kill(&mut self, guid: u32) {
-        let mut died = false;
-        {
-            let mut w = self.world.borrow_mut();
-            if let Some(o) = w.objects.get_mut(&guid) {
-                died = o.alive;
-                o.alive = false;
-                o.health = 0.0;
-                w.life_changed();
-            }
-        }
+        let died = self.world.borrow_mut().dies(guid, None);
         if died {
             self.object_hook(guid, ON_DEATH, death_args(guid));
             self.riders_go_down(guid);
@@ -2505,15 +2699,40 @@ impl Mission {
     /// out of their seat (0x822A1280: at the seat's exit, then set down or
     /// falling) and, unless it is the character the player controls, sent
     /// to the kill queue (0x831AD128, the queue `Object.Kill`'s state
-    /// machine op takes: 0x82231AD0), with no killer. The player is dealt
-    /// a damage event instead (0x82155680 on 0x8318C480; not ported here).
-    /// A dead rider (the object itself seated) is pulled out too. The game
-    /// is told of each death ([`Command::Kill`]).
+    /// machine op takes: 0x82231AD0), with no killer. The player is pulled
+    /// out too, but not killed: the handler posts her a damage message of
+    /// [`api::WRECK_DAMAGE`] from the vehicle, with no damage key and up
+    /// (0x820D9F18 on 0x8318C480), which is not dealt: she is still the
+    /// rider when it is read (0x822889F8 passes over riders in seats that
+    /// don't take hits), and Xenia's six wrecks lost her no health. It is
+    /// kept as [`api::ScriptWorld::wreck_damage`]. A rider in the middle
+    /// of a hijack of the vehicle (link state 1) has the hijack aborted
+    /// (`Rider_AbortHijack` 0x822A3758, which `Vehicle.HijackAbort` also
+    /// calls: the hijacker is unlinked, rider event 1). A dead rider (the
+    /// object itself seated) is pulled out too. The game is told of each
+    /// death ([`Command::Kill`]).
     fn riders_go_down(&mut self, vehicle: u32) {
         let riders: Vec<u32> = {
             let mut w = self.world.borrow_mut();
-            if let Some(o) = w.objects.get_mut(&vehicle) {
-                *o.vehicle = None;
+            w.set_aboard(vehicle, None);
+            if let Some(o) = w.objects.get_mut(&PLAYER)
+                && o.vehicle == Some(vehicle)
+            {
+                o.not_driving = false;
+                w.set_aboard(PLAYER, None);
+                w.wreck_damage.push((PLAYER, vehicle, api::WRECK_DAMAGE));
+            }
+            if let Some((hero, _, _)) = w.hijack.current.filter(|&(_, _, v)| v == vehicle) {
+                // Inferred: with its vehicle dead nothing finishes the
+                // abort's script side, so it is done at once (the game's
+                // hijack ends on `AbortDone`).
+                w.hijack.current = None;
+                for c in [
+                    crate::hijack::HijackCommand::Aborted { hero },
+                    crate::hijack::HijackCommand::AbortDone { hero },
+                ] {
+                    w.commands.push(crate::api::Command::Hijack(c));
+                }
             }
             let mut riders: Vec<u32> = w
                 .objects
@@ -2524,10 +2743,9 @@ impl Mission {
             riders.sort_unstable();
             for g in &riders {
                 if let Some(o) = w.objects.get_mut(g) {
-                    *o.vehicle = None;
                     o.not_driving = false;
-                    o.seated_instantly = false;
                 }
+                w.set_aboard(*g, None);
                 w.commands.push(crate::api::Command::Kill(*g));
             }
             riders
@@ -2636,19 +2854,7 @@ impl Mission {
     /// shots, blasts and rams kill): the death event passes the killer
     /// to the scripts, which pay a hero-only bounty for it.
     pub fn kill_by(&mut self, guid: u32, killer: u32) {
-        let mut died = false;
-        {
-            let mut w = self.world.borrow_mut();
-            if let Some(o) = w.objects.get_mut(&guid) {
-                died = o.alive;
-                if o.alive {
-                    o.killer = Some(killer);
-                }
-                o.alive = false;
-                o.health = 0.0;
-                w.life_changed();
-            }
-        }
+        let died = self.world.borrow_mut().dies(guid, Some(killer));
         if died {
             self.object_hook(guid, ON_DEATH, death_args(guid));
             self.riders_go_down(guid);
@@ -2717,6 +2923,28 @@ return true
         let mut w = self.world.borrow_mut();
         if let Some(who) = w.player {
             w.set_reserve(who, weapon, rounds);
+        }
+    }
+
+    /// Has a Retry take her back to the contract's retry places in a run
+    /// without the movies too ([`RETRY_TELEPORTS`]): call before
+    /// [`start`](Self::start), in place of
+    /// [`hold_movies`](Self::hold_movies).
+    pub fn retry_teleports(&mut self) {
+        let wrapped = self
+            .host
+            .lua()
+            .load(RETRY_TELEPORTS)
+            .set_name("=retry teleports")
+            .eval::<bool>();
+        match wrapped {
+            Ok(true) => {}
+            Ok(false) => self
+                .log
+                .push("retry teleports: no MrxUtil.TeleportHeroesToLocations".into()),
+            Err(e) => self
+                .log
+                .push(format!("retry teleports: {}", first_lines(&e.to_string()))),
         }
     }
 
@@ -2886,8 +3114,9 @@ end
     /// The player pressed the GUI's button `name` (`"selection"`), for
     /// the scripts' `Button` events.
     pub fn press_button(&mut self, name: &str) {
+        let now = self.events.now();
         let mut w = self.world.borrow_mut();
-        w.buttons.push((self.now, name.to_ascii_lowercase()));
+        w.buttons.push((now, name.to_ascii_lowercase()));
         let extra = w.buttons.len().saturating_sub(16);
         w.buttons.drain(..extra);
     }
@@ -3073,19 +3302,14 @@ end
     /// The player took the context action offered beside `guid`, for the
     /// scripts' `ContextAction` events.
     pub fn take_context_action(&mut self, guid: u32) {
-        let mut w = self.world.borrow_mut();
-        w.context_presses.push((self.now, guid));
-        let extra = w.context_presses.len().saturating_sub(16);
-        w.context_presses.drain(..extra);
+        self.world.borrow_mut().queues.post(Message::Context(guid));
     }
 
     /// A clip the scripts played on `guid` by name met `event`, for the
-    /// scripts' `AnimationEvent` events (the latest 32 are kept).
+    /// scripts' `AnimationEvent` events.
     pub fn animation_event(&mut self, guid: u32, event: &str) {
-        let mut w = self.world.borrow_mut();
-        w.animation_events.push((self.now, guid, event.to_owned()));
-        let extra = w.animation_events.len().saturating_sub(32);
-        w.animation_events.drain(..extra);
+        let met = Message::Clip(guid, event.to_owned());
+        self.world.borrow_mut().queues.post(met);
     }
 
     /// Whether the scripts let the player grapple
@@ -3101,6 +3325,26 @@ end
     /// score's action level is worked out from.
     pub fn set_hostile_aware(&mut self, counts: [u32; 4]) {
         self.world.borrow_mut().music.aware = counts;
+    }
+
+    /// How many times the game has brought its streaming up to date so
+    /// far, and whether anything near the player still loads, for the
+    /// scripts' `WaitForStreaming` ([`streamed_in`]).
+    pub fn set_streaming(&mut self, updates: u32, busy: bool) {
+        self.streaming = Some((updates, busy));
+    }
+
+    /// Whether the world stands still: in the scripts' `WaitForStreaming`.
+    /// From the 360 code: its enter (0x8220EE80) sets the flag the pause
+    /// menu and the PDA set (0x83133EEB) and its exit (0x8220EFD8) clears
+    /// it; while it is set the frame clock (`Frame_UpdateClock` 0x82217EB0)
+    /// gives the game no time and only the real clock runs. `WaitForTether`
+    /// (0x8220F948) does not set it.
+    pub fn world_stopped(&self) -> bool {
+        self.world
+            .borrow()
+            .game_state
+            .eq_ignore_ascii_case("WaitForStreaming")
     }
 
     pub fn set_grappling(&mut self, on: bool) {
@@ -3138,6 +3382,8 @@ end
         );
         w.vo_sequences = sequences;
         w.commands.extend(say.into_iter().flatten());
+        drop(w);
+        crate::vo::tell_owed(&self.world, self.host.lua());
     }
 
     /// Everything the scripts asked the game to do since the last call.
@@ -3294,14 +3540,26 @@ end
                 commands.extend(self.report(&format!("{when}, {ran} modules loaded")));
             }
             let mut delivered = 0;
-            // The retry save the scripts take as a contract starts is kept
-            // now, as the 360's `Pg.SaveGame("retry")` keeps it before it
-            // returns ([`keep_retry`](Self::keep_retry)).
+            // The retry save the scripts take as a contract starts was kept
+            // during their call ([`RETRY_AT_CALL`]), as the 360's
+            // `Pg.SaveGame("retry")` keeps it before it returns; if not
+            // (the wrapper missing), now ([`keep_retry`](Self::keep_retry)).
+            let kept_at_call = std::mem::take(&mut self.world.borrow_mut().retry_kept);
             if commands
                 .iter()
                 .any(|c| matches!(c, Command::Save { slot } if slot == api::RETRY))
             {
-                match self.keep_retry() {
+                let kept = if kept_at_call {
+                    Ok(self
+                        .world
+                        .borrow()
+                        .retry_save
+                        .as_ref()
+                        .map_or(0, String::len))
+                } else {
+                    self.keep_retry()
+                };
+                match kept {
                     Ok(n) => self
                         .log
                         .push(format!("  save: the retry save kept, {n} bytes")),
@@ -3431,6 +3689,20 @@ pub const PLAYER: u32 = 1;
 /// name, or takes them out.
 fn place(world: &Shared, entities: &[Entity], load: bool) {
     let mut w = world.borrow_mut();
+    // Who rides each vehicle going, found in one pass: a pass over every
+    // object for each entity cost 60 ms for a contract's layer.
+    let mut crews: HashMap<u32, Vec<u32>> = HashMap::new();
+    if !load {
+        let going: HashSet<u32> = entities.iter().map(|e| e.guid).collect();
+        for (&g, o) in &w.objects {
+            if g >= api::FIRST_SPAWNED
+                && let Some(v) = *o.vehicle
+                && going.contains(&v)
+            {
+                crews.entry(v).or_default().push(g);
+            }
+        }
+    }
     for e in entities {
         if load {
             let mut o = Object::new(&e.name, e.at).with_label_hashes(e.labels.iter().copied());
@@ -3470,6 +3742,9 @@ fn place(world: &Shared, entities: &[Entity], load: bool) {
             if let Some(r) = &e.region {
                 w.regions.insert(e.guid, r.clone());
             }
+            if let Some(t) = &e.template {
+                w.placed_as.insert(e.guid, t.clone());
+            }
             for r in seat_crew(&mut w, e.guid, e.at, &e.crew) {
                 w.crew_riders.insert(r, e.guid);
             }
@@ -3477,7 +3752,6 @@ fn place(world: &Shared, entities: &[Entity], load: bool) {
                 w.crews.insert(e.guid, e.crew.clone());
             }
             if let Some(t) = &e.template {
-                w.placed_as.insert(e.guid, t.clone());
                 // Placed, an object with node health takes its template's
                 // `Health` (the 360's Health component, which placing
                 // fills: 0x8222D850), so the scripts and the checks read
@@ -3501,14 +3775,10 @@ fn place(world: &Shared, entities: &[Entity], load: bool) {
             w.take_object(e.guid);
             w.regions.remove(&e.guid);
             // Its crew goes with it.
-            let crew: Vec<u32> = w
-                .objects
-                .iter()
-                .filter(|&(&g, o)| g >= api::FIRST_SPAWNED && o.vehicle == Some(e.guid))
-                .map(|(&g, _)| g)
-                .collect();
-            for g in crew {
-                w.take_object(g);
+            for g in crews.remove(&e.guid).unwrap_or_default() {
+                if w.objects.contains_key(&g) {
+                    w.take_object(g);
+                }
             }
         }
     }
@@ -3529,11 +3799,11 @@ fn seat_crew(
     let mut seats: Vec<&(String, String)> = crew.iter().collect();
     seats.sort_by_key(|(seat, _)| !seat.eq_ignore_ascii_case("seat_driver"));
     let mut out = Vec::new();
-    for (_, template) in seats {
+    for (seat, template) in seats {
         let guid = w.spawn_guid();
         let mut o = Object::new(template, at);
         *o.vehicle = Some(vehicle);
-        o.seated_instantly = true;
+        o.comes_in_seat = Some(name_hash(seat));
         if let Some(l) = w.template_labels.get(&template.to_ascii_lowercase()) {
             o = o.with_label_hashes(l.iter().copied());
         }
@@ -3641,7 +3911,7 @@ fn seat_crew(
 ///
 /// `mine` and `proximitymine` are the placed mines' and her planted
 /// mine's ([`Mission::placed_mines`]).
-pub const OBJECT_SCRIPTS: [(&str, u32); 31] = [
+pub const OBJECT_SCRIPTS: [(&str, u32); 33] = [
     ("FactionZone", 0x6726_7cc1),
     ("friendlygate", FRIENDLY_GATE),
     ("Munitions", MUNITIONS),
@@ -3673,6 +3943,8 @@ pub const OBJECT_SCRIPTS: [(&str, u32); 31] = [
     ("tree_bb6fc961", TREE_SCRIPTS[4]),
     ("Laptop", LAPTOP),
     ("islandfortress", ISLAND_FORTRESS),
+    ("dropoff", DROPOFF),
+    ("Goal", GOAL),
 ];
 
 /// The trees' object scripts, unnamed in the archives (so named here
@@ -3716,6 +3988,21 @@ pub const LAPTOP: u32 = 0x4068_2f05;
 /// `ObjectState.SendDamage` of 1 and a timer for the slices next to it,
 /// [`crate::node_damage`]).
 pub const ISLAND_FORTRESS: u32 = 0x37b3_668c;
+
+/// `dropoff`'s module hash: the script of the `DropPoint (..)` templates
+/// (13 placed). Its name is from the hash. Awake, it waits 30 to 60 s
+/// (`math.randf`) and has its faction's helicopter bring one of its
+/// faction's cargoes there (`MrxCopterDrop.Create`): containers or a
+/// vehicle (`M151 .50Cal (VZ)`, `M151 (MG) (GR)`, `NGLV (MG)`, `EXT`,
+/// `HMMWV (Armored) (50Cal)`, `T300 (M60)`), once each time it wakes.
+pub const DROPOFF: u32 = 0x8fc9_ade1;
+/// `Goal`'s module hash (`name_hash("Goal")`): the soccer ball whose goal
+/// pays cash. From samples (its script, block `resident`): once awake it
+/// waits for itself to enter the boundary `LR_Goal`; then, with the
+/// `_global_soccergoal 0x000b0982` object about, Fiona's `va3fio12`, $100 000
+/// (`MrxPmc.AddCashQty`) and the boundary removed. One placed in the
+/// layers.
+pub const GOAL: u32 = 0xad61_48d4;
 
 /// `pursuitcopter`'s module hash.
 pub const PURSUIT_COPTER: u32 = 0x3e29_6216;
@@ -3918,6 +4205,45 @@ pub(crate) fn is_exclusion(name: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    /// From the 360 code: `Pg.SaveGame("retry")` writes the save during
+    /// the call. The wrapped native keeps it before it returns, for the
+    /// retry slot only, so what the scripts do next in the same tick (a
+    /// cancel) is not in it.
+    #[test]
+    fn the_retry_save_is_kept_during_the_call() {
+        let lua = mlua::Lua::new();
+        lua.load(
+            r#"
+            got = {}
+            Pg = { SaveGame = function(slot) got[#got + 1] = "native " .. slot return true end }
+            state = "active"
+            function __m2_keep_retry() got[#got + 1] = "kept " .. state end
+            "#,
+        )
+        .exec()
+        .unwrap();
+        assert!(lua.load(RETRY_AT_CALL).eval::<bool>().unwrap());
+        lua.load(r#"assert(Pg.SaveGame("retry")) state = "cancelled" Pg.SaveGame("autosave")"#)
+            .exec()
+            .unwrap();
+        let got: Vec<String> = lua.load("return got").eval().unwrap();
+        assert_eq!(got, ["native retry", "kept active", "native autosave"]);
+        // Without Pg.SaveGame, nothing is wrapped.
+        let bare = mlua::Lua::new();
+        assert!(!bare.load(RETRY_AT_CALL).eval::<bool>().unwrap());
+    }
+
+    // `dropoff` is run under the name its hash is of.
+    #[test]
+    fn the_drop_points_are_run_by_their_name() {
+        assert_eq!(m2_assets::name_hash("dropoff"), super::DROPOFF);
+        assert!(
+            super::OBJECT_SCRIPTS
+                .iter()
+                .any(|&(n, h)| n == "dropoff" && h == super::DROPOFF)
+        );
+    }
+
     // `autogunship` is run, under the name its hash is of: the scripts'
     // globals are the module's name.
     #[test]
@@ -3948,6 +4274,192 @@ mod tests {
             names.into_iter().collect::<Vec<_>>(),
             ["Init", "TimerEvent"]
         );
+    }
+
+    // 0x8220F0D0: more than 10 updates and nothing loading, or 30 s.
+    #[test]
+    fn the_streaming_wait_lasts_until_the_place_is_in() {
+        assert!(!streamed_in(10, false, 0.2));
+        assert!(streamed_in(11, false, 0.2));
+        assert!(!streamed_in(5000, true, 29.0));
+        assert!(streamed_in(5000, true, 30.1));
+        // 0x8220FA90: the tether's wait, 30 s.
+        assert!(!tethered(30.0));
+        assert!(tethered(30.1));
+        // In play: the game's own updates count, not the ticks.
+        let mut m = Mission::new(GameData::default(), "Mattias", [0.0; 3]).unwrap();
+        m.set_streaming(7, true);
+        m.tick(1.0 / 60.0);
+        m.world.borrow_mut().game_state = "WaitForStreaming".into();
+        let waits = |m: &Mission| m.world.borrow().game_state == "WaitForStreaming";
+        for _ in 0..120 {
+            m.tick(1.0 / 60.0);
+        }
+        assert!(waits(&m), "still loading after 2 s");
+        assert!(m.world_stopped());
+        m.set_streaming(17, false);
+        m.tick(1.0 / 60.0);
+        assert!(waits(&m), "10 updates");
+        m.set_streaming(18, false);
+        m.tick(1.0 / 60.0);
+        assert!(!waits(&m));
+        assert!(!m.world_stopped());
+    }
+
+    // 0x83133EEB, set over the wait: game time stands, real time runs.
+    #[test]
+    fn game_time_stands_while_the_place_streams_in() {
+        let mut m = Mission::new(GameData::default(), "Mattias", [0.0; 3]).unwrap();
+        m.lua()
+            .load(
+                "game, real = 0, 0 \
+                 Event.Create(Event.TimerRelative, { 0.5 }, function() game = game + 1 end) \
+                 Event.Create(Event.TimerRelative, { 0.5, true }, function() real = real + 1 end)",
+            )
+            .exec()
+            .unwrap();
+        let fired = |m: &Mission| -> (i32, i32) {
+            let g = m.lua().globals();
+            (g.get("game").unwrap(), g.get("real").unwrap())
+        };
+        m.set_streaming(0, true);
+        m.world.borrow_mut().game_state = "WaitForStreaming".into();
+        for _ in 0..60 {
+            m.tick(1.0 / 60.0);
+        }
+        assert_eq!(fired(&m), (0, 1));
+        m.set_streaming(50, false);
+        for _ in 0..60 {
+            m.tick(1.0 / 60.0);
+        }
+        assert_eq!(fired(&m), (1, 1));
+    }
+
+    // Solano's hijack (PmcCon004): the button that answered one prompt is
+    // not a wrong button for the next, however long the world has waited
+    // for streaming before.
+    #[test]
+    fn a_press_before_a_prompt_is_not_its_after_a_streaming_wait() {
+        let mut m = Mission::new(GameData::default(), "Mattias", [0.0; 3]).unwrap();
+        m.world.borrow_mut().game_state = "WaitForStreaming".into();
+        m.set_streaming(0, true);
+        for _ in 0..300 {
+            m.tick(1.0 / 60.0);
+        }
+        m.set_streaming(50, false);
+        m.tick(1.0 / 60.0);
+        assert!(!m.world_stopped());
+        let prompt = |m: &Mission, button: u32| {
+            m.lua()
+                .load(format!(
+                    "status = nil \
+                     Event.Create(Event.Minigame, {{ Player.GetLocalPlayer(), 2.5, 'press', {button} }}, \
+                     function(s) status = s end)"
+                ))
+                .exec()
+                .unwrap();
+        };
+        let status = |m: &Mission| m.lua().globals().get::<Option<String>>("status").unwrap();
+        prompt(&m, 8);
+        m.press(8);
+        m.tick(1.0 / 60.0);
+        assert_eq!(status(&m).as_deref(), Some("success"));
+        for _ in 0..120 {
+            m.tick(1.0 / 60.0);
+        }
+        prompt(&m, 9);
+        m.tick(1.0 / 60.0);
+        assert_eq!(
+            status(&m),
+            None,
+            "the first prompt's button is not read again"
+        );
+        m.press(9);
+        m.tick(1.0 / 60.0);
+        assert_eq!(status(&m).as_deref(), Some("success"));
+    }
+
+    /// A mission whose world has waited five seconds for streaming, so the
+    /// events' clock is that far behind the mission's own.
+    fn after_a_streaming_wait() -> Mission {
+        let mut m = Mission::new(GameData::default(), "Mattias", [0.0; 3]).unwrap();
+        m.world.borrow_mut().game_state = "WaitForStreaming".into();
+        m.set_streaming(0, true);
+        for _ in 0..300 {
+            m.tick(1.0 / 60.0);
+        }
+        m.set_streaming(50, false);
+        m.tick(1.0 / 60.0);
+        assert!(!m.world_stopped());
+        assert!(m.now - m.events.now() > 4.0, "the clocks are apart");
+        m
+    }
+
+    /// The Lua global `n` after a second more of play.
+    fn count_after_a_second(m: &mut Mission) -> u32 {
+        for _ in 0..60 {
+            m.tick(1.0 / 60.0);
+        }
+        m.lua().globals().get("n").unwrap()
+    }
+
+    // OilCon003's executive: each prompt's callback puts up the next one
+    // ("Follow", then "Stay": `MrxFollow._ToggleContextAction`), and the
+    // press that took the first is not read again for the next.
+    #[test]
+    fn one_press_takes_one_prompt_after_a_streaming_wait() {
+        let mut m = after_a_streaming_wait();
+        m.lua()
+            .load(
+                "n = 0 \
+                 function wait() Event.Create(Event.ContextAction, { 0, 7 }, \
+                 function() n = n + 1 wait() end) end wait()",
+            )
+            .exec()
+            .unwrap();
+        m.take_context_action(7);
+        assert_eq!(count_after_a_second(&mut m), 1);
+        m.take_context_action(7);
+        assert_eq!(count_after_a_second(&mut m), 2);
+    }
+
+    // The verify objective waits on its targets' knock-downs with a
+    // persistent event: one knock-down counts once.
+    #[test]
+    fn one_knock_down_is_told_once_after_a_streaming_wait() {
+        let mut m = after_a_streaming_wait();
+        m.lua()
+            .load(
+                "n = 0 Event.CreatePersistent(Event.HumanStateTransition, \
+                 { 7, '*', 'KnockedDown.Idle' }, function() n = n + 1 end)",
+            )
+            .exec()
+            .unwrap();
+        m.tick(1.0 / 60.0);
+        m.set_human_state(7, "KnockedDown.Idle");
+        assert_eq!(count_after_a_second(&mut m), 1);
+        m.set_human_state(7, "Upright.Idle");
+        m.set_human_state(7, "KnockedDown.Idle");
+        assert_eq!(count_after_a_second(&mut m), 2);
+    }
+
+    // `MrxStatsManager` times her weapons by persistent weapon events: one
+    // drawn is told once, and not to an event made after it.
+    #[test]
+    fn one_weapon_drawn_is_told_once_after_a_streaming_wait() {
+        let mut m = after_a_streaming_wait();
+        m.weapon_event(7, "Equip", 8);
+        m.tick(1.0 / 60.0);
+        m.lua()
+            .load(
+                "n = 0 Event.CreatePersistent(Event.WeaponEvent, \
+                 { 7, 'Equip' }, function() n = n + 1 end)",
+            )
+            .exec()
+            .unwrap();
+        assert_eq!(count_after_a_second(&mut m), 0);
+        m.weapon_event(7, "Equip", 8);
+        assert_eq!(count_after_a_second(&mut m), 1);
     }
 
     // The retry load hands the game its resets (0x8230C740) before the
@@ -4371,6 +4883,47 @@ mod tests {
         assert!(!on(&m));
     }
 
+    /// With skip mode on, only a Retry's load teleports her; skip mode
+    /// answers yes again afterwards.
+    #[test]
+    fn a_retry_teleports_her_in_skip_mode_too() {
+        let mut m = Mission::new(GameData::default(), "Mattias", [0.0; 3]).unwrap();
+        m.run(
+            r#"
+            MrxCheatBootstrap = { IsSkipModeEnabled = function() return true end }
+            moved = 0
+            MrxUtil = { TeleportHeroesToLocations = function(_, done)
+                if not MrxCheatBootstrap.IsSkipModeEnabled() then moved = moved + 1 end
+                done()
+            end }
+            called = 0
+            function go()
+                MrxUtil.TeleportHeroesToLocations({}, function() called = called + 1 end)
+            end
+            "#,
+            "util",
+        )
+        .unwrap();
+        m.retry_teleports();
+        let count = |m: &Mission, what: &str| {
+            m.lua()
+                .load(format!("return {what}"))
+                .eval::<u32>()
+                .unwrap()
+        };
+        m.run("go()", "first start").unwrap();
+        assert_eq!((count(&m, "moved"), count(&m, "called")), (0, 1));
+        m.world().borrow_mut().load_is_retry = true;
+        m.run("go()", "retry").unwrap();
+        assert_eq!((count(&m, "moved"), count(&m, "called")), (1, 2));
+        assert!(
+            m.lua()
+                .load("return MrxCheatBootstrap.IsSkipModeEnabled()")
+                .eval::<bool>()
+                .unwrap()
+        );
+    }
+
     #[test]
     fn the_scripts_free_support_items_reach_the_game() {
         let mut m = Mission::new(GameData::default(), "Mattias", [0.0; 3]).unwrap();
@@ -4486,6 +5039,46 @@ mod tests {
             assert!(log.iter().any(|l| l.ends_with(line)), "{line}: {log:?}");
         }
         assert!(g.raw_get::<bool>("ordered").unwrap());
+    }
+
+    /// A conversation stopped for another (as `MrxVoSequence.Stop` does)
+    /// ignores its lines' ends only while it stops them: told a tick
+    /// later, the old line's callback would move the new one on.
+    #[test]
+    fn a_cut_off_line_is_told_inside_the_call_that_cuts_it_off() {
+        let mut m = Mission::new(GameData::default(), "Jennifer", [0.0; 3]).unwrap();
+        m.run(
+            r#"
+            told = {}
+            local function note(name)
+                return function(state) table.insert(told, name .. " " .. state) end
+            end
+            VO.Cue(0, "A", note("A"), {}, 2)
+            VO.Cancel(0, "A")
+            table.insert(told, "cancelled")
+            VO.Cue(0, "B", note("B"), {}, 2)
+            VO.Cue(0, "C", function(state)
+                note("C")(state)
+                -- The line that cuts this one off is not playing yet.
+                VO.Cue(0, "E", note("E"), {}, 3)
+            end, {}, 2)
+            table.insert(told, "cued")
+            VO.Cue(0, "D", note("D"), {}, 4)
+            table.insert(told, "refused")
+            VO.Cue(0, "F", note("F"), {}, 1)
+            VO.CancelAll()
+            table.insert(told, "all")
+            told = table.concat(told, ", ")
+            "#,
+            "test",
+        )
+        .unwrap();
+        let g = m.host.lua().globals();
+        assert_eq!(
+            g.raw_get::<String>("told").unwrap(),
+            "A cancel, cancelled, B cancel, cued, D failed, refused, C cancel, F cancel, \
+             E cancel, all"
+        );
     }
 
     #[test]
@@ -4723,6 +5316,67 @@ mod tests {
         );
     }
 
+    /// She sits down in the passenger's seat and slides over to drive: the
+    /// scripts hear the getting in of the first and the move to the second,
+    /// and hero.lua's `EnterPassengerCallback` gets all it reads.
+    #[test]
+    fn sliding_over_to_drive_is_told_as_a_move_between_seats() {
+        use crate::vehicle_seats::SeatParams;
+        let mut m = Mission::new(GameData::default(), "Mattias", [0.0; 3]).unwrap();
+        let driver = SeatParams {
+            driver: true,
+            ..SeatParams::default()
+        };
+        {
+            let mut w = m.world().borrow_mut();
+            w.insert(77, Object::new("Jeep", [0.0; 3]));
+            let seats = [
+                (1, driver, true, vec![2]),
+                (2, SeatParams::default(), true, vec![1]),
+            ];
+            w.seats.add(77, seats);
+        }
+        m.run(
+            r#"
+            heard = ""
+            local function on(seats, moves)
+                Event.CreatePersistent(Event.ObjectInSeat,
+                    { Player.GetLocalCharacter(), 0, seats, moves },
+                    function(_, _, kind, seat, step)
+                        assert(Vehicle.GetSeatParams(seat))
+                        heard = heard .. seats .. moves .. " " .. kind .. " " .. step .. ";"
+                    end, {})
+            end
+            on("d", "ei")
+            on("d", "e")
+            on("pg", "e")
+            "#,
+            "watch",
+        )
+        .unwrap();
+        m.ride_in(77, Some(1), Some(2));
+        assert_eq!(m.world().borrow().driver_of(77), Some(PLAYER));
+        m.tick(0.1);
+        m.run(
+            r#"assert(heard == "pge passenger enter;dei driver transfer;", heard)"#,
+            "slid over",
+        )
+        .unwrap();
+        // Told once: she rides it already.
+        m.ride_in(77, Some(1), None);
+        m.tick(0.1);
+        // In by the driver's own door, only that.
+        m.ride(None);
+        m.run("heard = ''", "again").unwrap();
+        m.ride_in(77, Some(1), None);
+        m.tick(0.1);
+        m.run(
+            r#"assert(heard == "de driver enter;dei driver enter;", heard)"#,
+            "by the driver's door",
+        )
+        .unwrap();
+    }
+
     #[test]
     fn the_scripts_fade_calls_back_once_black_and_clears_after_a_fade_back() {
         let mut m = Mission::new(GameData::default(), "Mattias", [0.0; 3]).unwrap();
@@ -4916,6 +5570,40 @@ mod tests {
             })
             .collect();
         assert_eq!(kills, [pilot, soldier]);
+        // She is pulled out, alive, and the 100 posted to her is kept,
+        // not dealt.
+        if let Some(her) = w.objects.get(&PLAYER) {
+            assert_eq!(her.vehicle, None, "she is pulled out of it");
+            assert_eq!(w.wreck_damage, [(PLAYER, heli, crate::api::WRECK_DAMAGE)]);
+        }
+    }
+
+    // `Rider_AbortHijack` (0x822A3758) from the rider death handler: a
+    // hijack of the vehicle that died is given up.
+    #[test]
+    fn a_hijack_of_a_vehicle_that_dies_is_aborted() {
+        let mut m = Mission::new(GameData::default(), "Mattias", [0.0; 3]).unwrap();
+        let (tank, other) = {
+            let mut w = m.world.borrow_mut();
+            let tank = w.spawn("M1A2".into(), [0.0; 3], 0.0);
+            let other = w.spawn("M1A2".into(), [0.0; 3], 0.0);
+            let crew = w.spawn("Soldier".into(), [0.0; 3], 0.0);
+            w.hijack.current = Some((PLAYER, crew, tank));
+            w.take_commands();
+            (tank, other)
+        };
+        // Another vehicle's death leaves it be.
+        m.kill(other);
+        assert!(m.world.borrow().hijack.current.is_some());
+        m.kill(tank);
+        let w = m.world.borrow();
+        assert_eq!(w.hijack.current, None);
+        assert!(w.commands.contains(&crate::api::Command::Hijack(
+            crate::hijack::HijackCommand::Aborted { hero: PLAYER }
+        )));
+        assert!(w.commands.contains(&crate::api::Command::Hijack(
+            crate::hijack::HijackCommand::AbortDone { hero: PLAYER }
+        )));
     }
     #[test]
     fn a_death_and_a_state_change_reach_the_objects_script_once() {
@@ -5391,7 +6079,6 @@ mod tests {
             assert_eq!(riders.len(), 2);
             assert_eq!(riders[0].1, "VZ Tank Commander");
             assert_eq!(riders[1].1, "VZ Soldier");
-            assert!(w.objects[&riders[0].0].seated_instantly);
             assert_eq!(w.objects[&riders[0].0].position, [5.0, 0.0, 5.0]);
         }
         place(&world, std::slice::from_ref(&tank), false);
@@ -5630,6 +6317,24 @@ mod tests {
         .unwrap();
         assert!(m.lua().globals().get::<bool>("__c").unwrap());
     }
+    // A vehicle that sank and went with its layer comes back afloat
+    // (OilCon021's mail truck after a Retry), and can sink again.
+    #[test]
+    fn a_vehicle_sinking_is_told_once_a_life() {
+        let mut m = Mission::new(GameData::default(), "Mattias", [0.0; 3]).unwrap();
+        let truck = || crate::api::Object::new("MailTruck", [0.0; 3]);
+        let told = |m: &Mission| m.world.borrow_mut().queues.take(15, 9).len();
+        m.world.borrow_mut().insert(77, truck());
+        m.vehicle_sinking(77);
+        m.vehicle_sinking(77);
+        assert_eq!(told(&m), 1);
+        m.world.borrow_mut().take_object(77);
+        m.world.borrow_mut().insert(77, truck());
+        assert_eq!(told(&m), 0);
+        m.vehicle_sinking(77);
+        assert_eq!(told(&m), 1);
+    }
+
     #[test]
     fn a_health_below_its_figure_fires_the_less_than_event() {
         let mut m = Mission::new(GameData::default(), "Mattias", [0.0; 3]).unwrap();
@@ -5646,11 +6351,11 @@ mod tests {
         let fired = |m: &Mission| m.lua().globals().get::<i64>("__n").unwrap();
         m.tick(0.1);
         assert_eq!(fired(&m), 0);
-        m.world.borrow_mut().objects.get_mut(&9).unwrap().health = 40.0;
+        m.set_health(9, 40.0);
         m.tick(0.1);
         // At the figure is not below it.
         assert_eq!(fired(&m), 0);
-        m.world.borrow_mut().objects.get_mut(&9).unwrap().health = 39.0;
+        m.set_health(9, 39.0);
         m.tick(0.1);
         // Once, and with nothing passed.
         assert_eq!(fired(&m), 1);

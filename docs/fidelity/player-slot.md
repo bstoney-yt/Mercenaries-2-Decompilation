@@ -107,6 +107,45 @@ A slot holds a list of mode layers sorted by priority (virtual +0x38):
   point (mask 0x222F6FDA) and flags it blocked when the hit is short of
   95 %.
 
+### Who gets the pad, and the support menu
+
+The slot's step 0x824386F0 goes down the layers by priority. Each claims
+buttons by its mask (+0x3C) and a lower one gets only what is left:
+
+| Layer (vtable) | Priority | Mask |
+|---|---|---|
+| Satellite and PDA map 0x820ECAF8 | 0x18 | not read in full |
+| GUI overlay 0x820ECAA0 (`PlayerSlot_SetOverlayLayer` 0x8243AD38) | 0x15 | support menu 0x101FFE (0x82374E98), dialog box 0x7FFFFE (0x82374DC8) |
+| Cinematic 0x820ECB50 (`Player.SetCinematicMode` 0x8233CCC0) | 0x12 | 0x7FFFFE |
+| On foot 0x820ECC00 | 0x0E | 0x7FFFFE |
+
+`Player.SetInputEnabled(false)` (0x8233CF68, slot +0x234) makes every
+mask 0.
+
+The on-foot handler 0x824333E0 posts `SupportMenu` `Enter` on a fresh
+d-pad up or down. It does not when:
+
+- a layer above has the button: cinematic mode (cutscenes, briefings,
+  talking to Fiona), a dialog box;
+- her action is `JumpTakeoffMoving`, `JumpTakeoffStationary`, `Jump`,
+  `JumpLandMoving`, `JumpLandStationary` or `Fall`;
+- she carries someone (human record +0x3C flag 0x10): it posts `Exit`
+  instead, and nearly any button puts them down (0x8225C728);
+- she is paired with whoever she subdues (flag 0x40).
+
+Nothing found posts `Exit` when a scene begins: an open menu or view is
+above the cinematic layer and keeps its buttons. A dialog box takes the
+overlay from an open menu until it closes; an open view is above both. The
+port does the same (`Support::keeps_keys`).
+
+Inside the PMC, `Player.SetInPmc` (0x8233FE28, slot +0x453) takes A, X and
+B from the on-foot mask (0x82443A20) but leaves the d-pad, so `Enter` is
+still posted. From the scripts: `MrxHq.GlobalEnter` (every HQ) puts the
+HUD to sleep, the menu with it, until `GlobalExit`. A sleeping widget's
+update is not called (`GuiWidget_Update` 0x8238F7D0), so a menu told to
+open there is not drawn, never ends its opening and confirms nothing. The
+port does not open it (`support.rs` `Gate`).
+
 ## Binoculars and satellite (recovered code)
 
 - `Binoculars_Update` 0x824432E0 sends `BinocularsUpdate` with the
@@ -166,6 +205,8 @@ steering input (360: 0.25; port today: 0.5).
 
 ## Still open
 
+- Whether anything stops a d-pad press inside an HQ from giving the
+  sleeping support menu the stick on the 360 (not checked in Xenia).
 - Which mode classes 0x820EC8D8, 0x820EC928 and 0x820EC978 are beyond
   binoculars (0x820EC8D8 is the binocular camera's class in the port).
 - The satellite mode's limits (±3,000, 40).

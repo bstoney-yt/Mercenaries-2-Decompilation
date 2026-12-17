@@ -52,6 +52,7 @@ mod action_prompt;
 #[cfg(target_os = "android")]
 mod android;
 mod autoplay;
+mod autoplay_check;
 mod bench;
 mod binoculars;
 mod blip;
@@ -60,6 +61,7 @@ mod breakables;
 mod cache;
 mod camera;
 mod camera_check;
+mod carry_check;
 mod cheats;
 mod combat;
 mod config;
@@ -72,6 +74,7 @@ mod disguise;
 mod display;
 mod drop_zones;
 mod drops;
+mod drown_check;
 mod entrance_marker;
 mod errlog;
 mod flicker;
@@ -90,9 +93,11 @@ mod hijack;
 mod homing;
 mod input;
 mod jobs;
+mod jump_check;
 mod keytable;
 mod ladders;
 mod loading;
+mod low_roof_check;
 mod marker_models;
 mod mines;
 mod mission;
@@ -100,6 +105,7 @@ mod movie;
 mod moving;
 mod multiply;
 mod npc;
+mod orders;
 mod pad;
 mod padtable;
 mod paradrop_check;
@@ -124,6 +130,7 @@ mod roads;
 mod route;
 mod save;
 mod scene;
+mod scenes;
 mod shell;
 mod shopcheck;
 mod social;
@@ -133,10 +140,14 @@ mod startup;
 mod strikes;
 mod subtitles;
 mod support;
+mod support_press;
 mod touch;
+mod touch_break;
 mod traffic;
 mod ui;
+mod walk_check;
 mod warmup;
+mod winch_check;
 mod winches;
 
 use crate::hero::Hero;
@@ -398,6 +409,9 @@ struct Options {
     /// `--ditch-check`: (turns on --drive) out of her car at 18 m/s and
     /// what she plays on foot after ([`ditch_check`]).
     ditch_check: bool,
+    /// `--autoplay-check <scene>`: (some turn on --drive) one of the
+    /// autoplayer's rules in a spawned scene ([`autoplay_check`]).
+    autoplay_check: Option<String>,
     /// `--stagger-check`: her stagger's exemptions ([`stagger_check`]).
     stagger_check: bool,
     /// `--disguise-check`: her vehicle disguise and a run-over
@@ -449,6 +463,10 @@ struct Options {
     look_pickup: Option<f32>,
     mission: bool,
     mission_drivers: Vec<(String, String)>,
+    /// `--answer-prompts`: with `--mission` and no `--autoplay`, the
+    /// prompts of a hijack the scripts play are answered at once, for a
+    /// test scene.
+    answer_prompts: bool,
     /// Every hijackable vehicle is crewed by this human template, to test
     /// hijacking ([`hijack`]) before the island's vehicles have crews.
     hijack_crew: Option<String>,
@@ -466,6 +484,9 @@ struct Options {
     /// `--cheat-check`: with `--mission`, every cheat of the menu tried
     /// once she is ashore ([`cheats::Check`]), for testing.
     cheat_check: bool,
+    /// `--console-cheat-check`: the same for the console cheat codes
+    /// ([`cheats::ConsoleCheck`]).
+    console_cheat_check: bool,
     /// `--bombs`: with `--mission --autoplay`, whenever she drives a
     /// vehicle with a bomb bay, she drops a bomb every two seconds, for
     /// testing.
@@ -499,6 +520,9 @@ struct Options {
     /// With `--mission`: the keys pressed in a dialog box the scripts put
     /// up (`up`, `down`, `accept`, `back`, comma-separated), for testing.
     dialog_keys: Option<String>,
+    /// `--press-support-at`: where the support key is pressed
+    /// ([`support_press`]).
+    press_support_at: Vec<support_press::Place>,
     /// `--store-keys <code,...>`: with `--mission`, the pad keys pressed
     /// in turn while the shop's store screen is up (16 is its B).
     store_keys: Vec<i32>,
@@ -531,6 +555,15 @@ struct Options {
     /// With `--screenshot` on foot and `--gait`: she goes on this long
     /// (seconds, default 3), logging where she is each second.
     walk_seconds: Option<f32>,
+    /// `--jump-check`: her feet at take-off ([`jump_check`]).
+    jump_check: bool,
+    /// `--low-roof-check`: swum in under a quay ([`low_roof_check`]).
+    low_roof_check: bool,
+    /// `--drown-check` with `--mission --skip-to OilCon020`: who dies in
+    /// deep water and who swims ([`drown_check`]).
+    drown_check: bool,
+    /// `--walk-check`: steps lost with the stick held ([`walk_check`]).
+    walk_check: bool,
     /// `--knock-nearest <s>` with `--screenshot` on foot: that many
     /// seconds in, she is put 1.2 m from the nearest person, facing
     /// them, and bashes them a fifth of a second after; then each second
@@ -562,6 +595,9 @@ struct Options {
     /// `--sat-blip-check`: the satellite bomb's radar square on and off by
     /// the game's own scripts ([`mission::SatBlipCheck`]).
     sat_blip_check: bool,
+    /// `--spawn-height-check`: the height the scripts' pursuit helicopters
+    /// start at ([`mission::SpawnHeightCheck`]).
+    spawn_height_check: bool,
     /// `--check-shots <s>,<s>...` with `--screenshot` on foot: the scene
     /// is pictured at those seconds in too (`<out>-at<s>.ppm`).
     check_shots: Vec<f32>,
@@ -638,6 +674,13 @@ struct Options {
     knock_target: bool,
     /// `--bash-target <s>d`: kill them instead, to try the photo verify.
     kill_target: bool,
+    /// `--carry-check <s>`: from that long into play, knock down, subdue
+    /// and carry the nearest person, and check how they are carried
+    /// ([`carry_check`]).
+    carry_check: Option<f32>,
+    /// `--winch-check`: in PmcCon013, hook its toolbox with her winch's
+    /// button, carry it and stack it ([`winch_check`]).
+    winch_check: bool,
     /// `--call-extraction <s>`: that long after the contract, call in the
     /// extraction helicopter and go to it once it is down.
     call_extraction: Option<f32>,
@@ -668,6 +711,9 @@ struct Options {
     /// swim her forward walking, at her pace and sprinting, logging how
     /// fast she goes (`swim-check:` lines).
     swim_check: bool,
+    /// `--touch-check`: (turns on --drive) the break-on-touch piles'
+    /// templates and the touch rule ([`touch_break::check`]), offscreen; then exit.
+    touch_check: bool,
     /// `--cargo-check`: Xenia's El Grande drive with its crates aboard
     /// ([`cargo_check`]): each crate's shift, phase by phase.
     cargo_check: bool,
@@ -681,6 +727,9 @@ struct Options {
     /// `--prop-bodies-check`: props that come loose whole as bodies of
     /// their own from the start (gap P7, [`prop_bodies_check`]).
     prop_bodies_check: bool,
+    /// `--low-box`: `--prop-bodies-check` drives at a box too low for the
+    /// car's hull to meet ([`clear_run`]).
+    low_box: bool,
     /// `--parked-settle-check`: the layers' parked vehicles, placed as
     /// authored, keep to their authored pose ([`parked_settle_check`]).
     parked_settle_check: bool,
@@ -698,6 +747,9 @@ struct Options {
     /// then a helicopter set down on the sea, each held past its
     /// `Buoyancy` delay; PASS when each sinks and she is put out.
     sink_check: bool,
+    /// `--roof-check`: a car is laid on its roof near her and left
+    /// ([`roof_check`]).
+    roof_check: bool,
     /// `--sink-jennifer`: `--sink-check` as Xenia's Jennifer run (100 of
     /// 100): the car's put-out must leave her at the health clamp's floor.
     sink_jennifer: bool,
@@ -1100,6 +1152,9 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
             "--spawn-check" => o.spawn_check = true,
             "--context" => o.context = Some(value()?),
             "--dialog-keys" => o.dialog_keys = Some(value()?),
+            "--press-support-at" => {
+                o.press_support_at = support_press::Place::list(&value()?)?;
+            }
             "--store-keys" => {
                 o.store_keys = value()?
                     .split(',')
@@ -1127,6 +1182,8 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
             "--medevac" => o.medevac = Some(value()?.parse()?),
             "--visit-faction" => o.visit_faction = Some(value()?),
             "--call-extraction" => o.call_extraction = Some(value()?.parse()?),
+            "--carry-check" => o.carry_check = Some(value()?.parse()?),
+            "--winch-check" => o.winch_check = true,
             "--bash-target" => {
                 let v = value()?;
                 o.knock_target = v.ends_with('k');
@@ -1163,6 +1220,10 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
                 o.vehicle.get_or_insert_with(|| "m151".to_owned());
             }
             "--swim-check" => o.swim_check = true,
+            "--touch-check" => {
+                o.touch_check = true;
+                o.drive = true;
+            }
             "--cargo-check" => {
                 o.cargo_check = true;
                 o.mission = true;
@@ -1176,6 +1237,11 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
                 o.mission = true;
             }
             "--prop-bodies-check" => {
+                o.prop_bodies_check = true;
+                o.drive = true;
+            }
+            "--low-box" => {
+                o.low_box = true;
                 o.prop_bodies_check = true;
                 o.drive = true;
             }
@@ -1195,6 +1261,10 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
             }
             "--sink-check" => {
                 o.sink_check = true;
+                o.drive = true;
+            }
+            "--roof-check" => {
+                o.roof_check = true;
                 o.drive = true;
             }
             "--sink-jennifer" => {
@@ -1240,14 +1310,21 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
             }
             "--save-to" => o.save_to = Some(value()?.into()),
             "--load-at" => o.load_at = Some(value()?.parse().context("--load-at expects seconds")?),
+            // The same, its Lua given inline: a game check's driver (the
+            // check runs in its own folder, away from the checkout).
+            "--mission-run" => o.mission_drivers.push(("--mission-run".into(), value()?)),
             "--mission-driver" => {
                 let path = value()?;
                 let code =
                     std::fs::read_to_string(&path).with_context(|| format!("reading {path}"))?;
                 o.mission_drivers.push((path, code));
             }
+            // A hijack's prompts answered at once without --autoplay, for a
+            // test scene.
+            "--answer-prompts" => o.answer_prompts = true,
             "--support" => o.support.push(value()?),
             "--cheat-check" => o.cheat_check = true,
+            "--console-cheat-check" => o.console_cheat_check = true,
             "--bombs" => o.bombs = true,
             "--cheat-menu" => {
                 let v = value()?;
@@ -1390,6 +1467,17 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
                 o.ditch_check = true;
                 o.drive = true;
             }
+            "--autoplay-check" => {
+                let scene = value()?.to_ascii_lowercase();
+                let Some(drives) = autoplay_check::at_the_wheel(&scene) else {
+                    anyhow::bail!(
+                        "--autoplay-check expects one of {:?}",
+                        autoplay_check::SCENES.map(|s| s.0)
+                    );
+                };
+                o.autoplay_check = Some(scene);
+                o.drive |= drives;
+            }
             "--gravity-check" => {
                 o.gravity_check = true;
                 o.drive = true;
@@ -1436,6 +1524,10 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
             }
             "--gates" => o.gates = true,
             "--marker-test" => o.marker_test = true,
+            "--jump-check" => o.jump_check = true,
+            "--low-roof-check" => o.low_roof_check = true,
+            "--drown-check" => o.drown_check = true,
+            "--walk-check" => o.walk_check = true,
             "--walk-seconds" => o.walk_seconds = Some(value()?.parse()?),
             "--part-destroy-check" => {
                 o.part_destroy_check = true;
@@ -1443,6 +1535,10 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
             }
             "--sat-blip-check" => {
                 o.sat_blip_check = true;
+                o.mission = true;
+            }
+            "--spawn-height-check" => {
+                o.spawn_height_check = true;
                 o.mission = true;
             }
             "--check-building-damage" => {
@@ -1662,6 +1758,7 @@ const SCREENSHOT_ONLY: &[&str] = &[
     "--pipelines-check",
     "--pipeline-warm-check",
     "--flicker-check",
+    "--press-support-at",
 ];
 
 /// Those of [`SCREENSHOT_ONLY`] given without `--screenshot`, in the order
@@ -2077,6 +2174,9 @@ fn run(
     event_loop: impl FnOnce() -> Result<EventLoop<()>, winit::error::EventLoopError>,
 ) -> anyhow::Result<()> {
     spans::start_profiler();
+    if let Some(file) = scenes::file_arg(args) {
+        return scenes::run(args, &file);
+    }
     let mut options = parse_args(args)?;
     if let Some(g) = &options.gpu {
         m2_render::gpu::pick::set_choice(g);
@@ -2372,6 +2472,14 @@ fn build_scene(
 /// the race scripts give more time from the 4th and 7th attempt, so this
 /// reaches the longest).
 const AUTOPLAY_RETRIES: u32 = 8;
+
+/// How soon after her Retry the failed contract must be on again to count
+/// as the retry's doing (the nightly's `retry-failed` rule), seconds.
+const RETRY_BACK_SECONDS: f32 = 30.0;
+/// Play after a retried contract is back on that shows the retry held:
+/// the bug it checks came back 0.1 s after the Retry (OilCon020), so a
+/// check passes on this much with no second cancel. Autoplayer tuning.
+const RETRY_HOLD_SECONDS: f32 = 120.0;
 
 /// Whether autoplay takes Retry on a failed contract's fanfare: when a
 /// retry save is kept for it, the fanfare lets a Retry retry (`allowed`,
@@ -3320,12 +3428,25 @@ fn render_frame(
     hud: Option<&mut ui::Hud>,
     world: bool,
 ) -> anyhow::Result<()> {
+    let focus = game.focus();
+    render_around(backend, game, focus, (fov, aspect), hud, world)
+}
+
+/// As [`render_frame`], the world streamed in round `focus` whatever the
+/// camera sees.
+fn render_around(
+    backend: &mut WgpuBackend,
+    game: &mut Game,
+    focus: m2_math::glam::Vec3,
+    (fov, aspect): (f32, f32),
+    hud: Option<&mut ui::Hud>,
+    world: bool,
+) -> anyhow::Result<()> {
     game.lens = (fov, aspect);
     let mut view = game.view(fov, aspect);
     if game.scene.world.is_some() {
         view.lighting.fog_density = 0.00025;
     }
-    let focus = game.focus();
     warmup::step(backend);
     spans::time("stream", || game.scene.update(backend, focus))?;
     log_gpu_memory(backend, game);
@@ -3658,6 +3779,18 @@ fn screenshot(
     options: &Options,
     out: &std::path::Path,
 ) -> anyhow::Result<()> {
+    let (mut backend, mut game) = screenshot_open(config, install, mode, options)?;
+    screenshot_scene(&mut backend, &mut game, config, install, mode, options, out)
+}
+
+/// The offscreen backend and the world for [`screenshot_scene`]: what
+/// several scenes of one launch share (`--scenes`, [`scenes`]).
+fn screenshot_open(
+    config: &Config,
+    install: Option<&Install>,
+    mode: &Mode,
+    options: &Options,
+) -> anyhow::Result<(WgpuBackend, Game)> {
     let (w, h) = (config.window.width, config.window.height);
     let mut backend = WgpuBackend::headless(w, h)?;
     eprintln!("adapter: {:?}", backend.adapter_summary());
@@ -3683,6 +3816,27 @@ fn screenshot(
     );
     game.scene.people.smarter = config.enhanced.smarter_ai;
     game.semi_gain = config.enhanced.semi_engine_gain;
+    Ok((backend, game))
+}
+
+/// One offscreen scene in a world [`screenshot_open`] made: waits for the
+/// island about her, then plays what `options` ask for and writes `out`.
+/// The body is the one `screenshot` had when it owned the backend and the
+/// game, left as it was (so its `&mut backend` and `&mut game` are borrows
+/// of borrows).
+#[allow(clippy::needless_borrow, clippy::too_many_arguments)]
+fn screenshot_scene(
+    backend: &mut WgpuBackend,
+    game: &mut Game,
+    config: &Config,
+    install: Option<&Install>,
+    mode: &Mode,
+    options: &Options,
+    out: &std::path::Path,
+) -> anyhow::Result<()> {
+    let (w, h) = (config.window.width, config.window.height);
+    // Under the names the body has always used for them.
+    let (mut backend, mut game) = (backend, game);
     give_guns(&mut game, &options.guns);
     if options.fly {
         game.on_foot = false;
@@ -3798,13 +3952,13 @@ fn screenshot(
         let mut view = game.view(fov, aspect);
         view.lighting.fog_density = 0.00025;
         let focus = game.focus();
-        game.scene.update(&mut backend, focus)?;
+        game.scene.update(&mut *backend, focus)?;
         split(1, &mut lap);
         let mut queue = DrawQueue::new();
         backend.begin_frame(&view)?;
         game.scene
-            .draw(&mut backend, &mut queue, &view, &game.combat)?;
-        queue.flush(&view, &mut backend)?;
+            .draw(&mut *backend, &mut queue, &view, &game.combat)?;
+        queue.flush(&view, &mut *backend)?;
         split(2, &mut lap);
         backend.end_frame()?;
         split(3, &mut lap);
@@ -3954,6 +4108,51 @@ fn screenshot(
         )?;
     } else if options.stagger_check && game.on_foot && game.scene.player.is_some() {
         stagger_check(&mut game);
+    } else if options.jump_check && game.on_foot && game.scene.player.is_some() {
+        let mut i = 0u32;
+        jump_check::run(&mut game, tick, |game, intent| {
+            game.step(intent, tick);
+            i += 1;
+            if i.is_multiple_of(30) {
+                render(&mut backend, game, fov, aspect, None)?;
+            }
+            Ok(())
+        })?;
+    } else if options.low_roof_check && game.on_foot && game.scene.player.is_some() {
+        let mut i = 0u32;
+        low_roof_check::run(&mut game, tick, |game, intent| {
+            game.step(intent, tick);
+            i += 1;
+            if i.is_multiple_of(30) {
+                render(&mut backend, game, fov, aspect, None)?;
+            }
+            Ok(())
+        })?;
+    } else if options.walk_check && game.on_foot && game.scene.player.is_some() {
+        let mut i = 0u32;
+        walk_check::run(&mut game, tick, |game, intent| {
+            game.step(intent, tick);
+            i += 1;
+            if i.is_multiple_of(30) {
+                render(&mut backend, game, fov, aspect, None)?;
+            }
+            Ok(())
+        })?;
+    } else if let Some(scene) = options
+        .autoplay_check
+        .as_deref()
+        .filter(|s| autoplay_check::at_the_wheel(s) == Some(false))
+        .filter(|_| game.on_foot && game.scene.player.is_some())
+    {
+        let mut i = 0u32;
+        autoplay_check::run(&mut game, scene, tick, |game, intent| {
+            game.step(intent, tick);
+            i += 1;
+            if i.is_multiple_of(30) {
+                render(&mut backend, game, fov, aspect, None)?;
+            }
+            Ok(())
+        })?;
     } else if options.disguise_check {
         disguise_check();
     } else if options.photo_check && game.on_foot && game.scene.player.is_some() {
@@ -4256,8 +4455,8 @@ fn screenshot(
                 trigger,
                 ..intent
             };
-            // Her gun's lens and scope as she aims (as play does).
-            game.aim_lens(&mut intent, 0, tick);
+            // Her gun's lens as she aims (as play does; no scope press).
+            game.aim_lens(&mut intent, false, 0, tick);
             game.step(intent, tick);
             // `--swim-ashore`: her heading each frame of that first turn,
             // to time it (`swim-turn:` lines), until within a degree.
@@ -4793,10 +4992,11 @@ fn run_bench(
     let s = all.summary();
     let n = s.frames.max(1) as f64;
     eprintln!(
-        "bench summary: {} frames, {:.1} fps, 1% low {:.1} fps, p50 {:.1} p99 {:.1} slowest {:.1} ms;          cpu ms a frame {}; gpu {}; {} draws a frame",
+        "bench summary: {} frames, {:.1} fps, 1% low {:.1} fps, 0.1% low {:.1} fps, p50 {:.1} p99 {:.1} slowest {:.1} ms;          cpu ms a frame {}; gpu {}; {} draws a frame",
         s.frames,
         s.fps,
         s.low1,
+        s.low01,
         s.p50,
         s.p99,
         s.slowest,
@@ -5286,7 +5486,10 @@ fn write_ppm(backend: &WgpuBackend, out: &std::path::Path) -> anyhow::Result<()>
 
 /// A picture of a delivery, from 30 m off its drop point `to` on her
 /// side and 6 m up (clear of the ground there), looking at `at`; written
-/// to `out`, the camera going back to her after.
+/// to `out`, the camera going back to her after. The world stays streamed
+/// in round her: round a delivery 3.4 km off, the ground went from under
+/// her and the soldiers by her, and they fell through (GurCon005 on the
+/// 12-16 nightly). One so far off shows little but itself.
 #[allow(clippy::too_many_arguments)]
 fn delivery_picture(
     backend: &mut WgpuBackend,
@@ -5314,9 +5517,10 @@ fn delivery_picture(
         eye
     });
     let (on_foot, camera) = (game.on_foot, game.camera);
+    let hers = game.focus();
     game.on_foot = false;
     game.camera = FlyCamera::looking_at(eye, at);
-    render(backend, game, fov, aspect, None)?;
+    render_around(backend, game, hers, (fov, aspect), None, true)?;
     let written = write_ppm(backend, out);
     game.on_foot = on_foot;
     game.camera = camera;
@@ -6158,6 +6362,9 @@ fn mission_for_screenshot(
     if options.sat_blip_check {
         link.sat_blip_check = Some(mission::SatBlipCheck::default());
     }
+    if options.spawn_height_check {
+        link.spawn_height_check = Some(mission::SpawnHeightCheck::default());
+    }
     if options.credits_check {
         link.credits_check = Some(mission::CreditsCheck::default());
     }
@@ -6213,11 +6420,15 @@ fn mission_for_screenshot(
     // been up; and the contract picked in it, until the scripts make it
     // active.
     let mut on_offer: Vec<String> = Vec::new();
+    let mut been_on_contract = false;
     let mut box_up = 0.0f32;
     let mut accepting: Option<String> = None;
     let mut offered_actions: Vec<u32> = Vec::new();
     let mut delivery_key: Vec<(u32, usize, usize)> = Vec::new();
     let mut contract_done: Option<u32> = None;
+    let mut carry_check = options.carry_check.map(carry_check::CarryCheck::new);
+    let mut winch_check = options.winch_check.then(winch_check::WinchCheck::new);
+    let mut drown_check = options.drown_check.then(drown_check::DrownCheck::new);
     let mut shop_pressed = 0u8;
     // The latest contract done: the tick and how many were then (for
     // `--late-shots`).
@@ -6321,6 +6532,11 @@ fn mission_for_screenshot(
     let mut parked_sleep = options.parked_car_sleeps_check.then(ParkedSleep::default);
     let mut shop_check = options.shop_check.clone().map(shopcheck::ShopCheck::new);
     let mut cheat_check = options.cheat_check.then(cheats::Check::default);
+    let mut support_press = (!options.press_support_at.is_empty())
+        .then(|| support_press::SupportPress::new(options.press_support_at.clone()));
+    let mut console_check = options
+        .console_cheat_check
+        .then(cheats::ConsoleCheck::default);
     let mut context = ContextCheck::default();
     let (mut dialog_up, mut dialog_pressed) = (0.0f32, 0usize);
     let (mut store_up, mut store_pressed) = (0.0f32, 0usize);
@@ -6334,6 +6550,9 @@ fn mission_for_screenshot(
     // The contract she last failed, until she is on one again: its giver's
     // HQ door is the way in she takes to take it again.
     let mut failed_contract: Option<String> = None;
+    // The tick she last took Retry at: the contract back within
+    // [`RETRY_BACK_SECONDS`] is the retry's doing, not a new accept.
+    let mut retried_at: Option<u32> = None;
     // Message box calls with a callback, while the game's HUD isn't
     // running: when each is due back, by call number; the last seen.
     let (mut boxed, mut boxed_seen): (Vec<(f32, u64)>, u64) = (Vec::new(), 0);
@@ -6355,6 +6574,9 @@ fn mission_for_screenshot(
             .with_context(|| format!("--record: {}", record_dir.display()))?;
     }
     let mut support_denials = 0u32;
+    // A retried contract back on, and the step it came back at, until
+    // [`RETRY_HOLD_SECONDS`] pass or it ends.
+    let mut back_since: Option<(String, u32)> = None;
     let mut move_prep = MoveCheck::default();
     let mut own_start: Option<[f32; 3]> = None;
     for i in 0..(seconds / tick).round() as u32 {
@@ -6363,21 +6585,53 @@ fn mission_for_screenshot(
             Some(a) => {
                 let contract = spans::time("autoplay read: contract", || link.contract());
                 if contract != on_contract {
+                    been_on_contract |= contract.is_some();
                     eprintln!(
                         "autoplay {:.1} s: on contract {:?}",
                         i as f32 * tick,
                         contract
                     );
-                    if contract.is_some() {
+                    if let Some((name, _)) = &contract {
+                        if let Some(at) = retried_at.take()
+                            && failed_contract.as_deref() == Some(name.as_str())
+                        {
+                            let after = (i - at) as f32 * tick;
+                            if after <= RETRY_BACK_SECONDS {
+                                eprintln!(
+                                    "autoplay: {name} is back on {after:.1} s after Retry {retries}"
+                                );
+                                back_since = Some((name.clone(), i));
+                            } else {
+                                eprintln!(
+                                    "autoplay: {name} came back only {after:.1} s after Retry {retries}: taken again from the offer"
+                                );
+                            }
+                        }
                         failed_contract = None;
                     }
+                    if contract.as_ref().map(|c| &c.0) != back_since.as_ref().map(|b| &b.0) {
+                        back_since = None;
+                    }
                     on_contract = contract;
+                }
+                if let Some((name, at)) = &back_since
+                    && (i - at) as f32 * tick >= RETRY_HOLD_SECONDS
+                {
+                    eprintln!(
+                        "autoplay: {name} held {RETRY_HOLD_SECONDS:.0} s after Retry {retries} with no cancel"
+                    );
+                    back_since = None;
                 }
                 a.sights = spans::time("autoplay read: sight_targets", || link.sight_targets(game));
                 if i % (1.0 / tick).round().max(1.0) as u32 == 0 {
                     let offer = if spans::time("autoplay read: contract", || link.contract())
                         .is_none()
                         && spans::time("autoplay read: job", || link.job()).is_none()
+                        // `--skip-to` takes its own contract: none from the
+                        // offers before it has (or it has had a minute).
+                        && (options.skip_to.is_none()
+                            || been_on_contract
+                            || i as f32 * tick >= 60.0)
                     {
                         let mut offer = spans::time("autoplay read: contracts_on_offer", || {
                             link.contracts_on_offer()
@@ -6442,6 +6696,7 @@ fn mission_for_screenshot(
                     delivery_key = key;
                 }
                 a.deliveries = deliveries;
+                a.race_next = link.race_next();
                 // A support call the scripts turned down since the last
                 // tick: the autoplay keeps off that call for its target.
                 let denials =
@@ -6463,14 +6718,10 @@ fn mission_for_screenshot(
                 // The boundaries she is kept within, and one she has left
                 // while the scripts wait for her to come back into it (an
                 // out-of-bounds timer running: PmcCon018 cancels 10 s on).
-                let mut keep = spans::time("autoplay read: kept_within", || link.kept_within());
-                a.boundaries.extend(keep.iter().map(|k| k.guid));
-                let kept: Vec<u32> = keep.iter().map(|k| k.guid).collect();
-                keep.extend(
-                    spans::time("autoplay read: entries_watched", || link.entries_watched())
-                        .into_iter()
-                        .filter(|k| a.boundaries.contains(&k.guid) && !kept.contains(&k.guid)),
-                );
+                let exits = spans::time("autoplay read: kept_within", || link.kept_within());
+                let entries =
+                    spans::time("autoplay read: entries_watched", || link.entries_watched());
+                let keep = a.sort_regions(exits, entries);
                 if keep.len() != a.keep.len() {
                     eprintln!(
                         "autoplay: kept within {} region(s) the scripts watch her leave: {:x?}",
@@ -6599,14 +6850,21 @@ fn mission_for_screenshot(
             }
         }
         // With --cheat-check, every cheat is tried once she is ashore.
-        if let Some(cc) = &mut cheat_check {
+        if cheat_check.is_some() || console_check.is_some() {
             let ashore = !link
                 .view()
                 .objectives
                 .iter()
                 .any(|o| o.contains("Land on the beach"))
                 && game.scene.player.as_ref().is_some_and(|p| p.landed);
-            if cc.step(game, &mut link, ashore, tick) {
+            if let Some(cc) = &mut cheat_check
+                && cc.step(game, &mut link, ashore, tick)
+            {
+                break;
+            }
+            if let Some(cc) = &mut console_check
+                && cc.step(game, &mut link, ashore, tick)
+            {
                 break;
             }
         }
@@ -6718,6 +6976,21 @@ fn mission_for_screenshot(
                     }
                     intent.trigger.melee = true;
                 }
+            }
+        }
+        if let Some(cc) = carry_check.as_mut() {
+            cc.step(game, i as f32 * tick);
+            if cc.holding() {
+                intent = Intent::default();
+            }
+        }
+        if let Some(dc) = drown_check.as_mut() {
+            dc.step(game, i as f32 * tick);
+        }
+        if let Some(wc) = winch_check.as_mut() {
+            let hers = wc.step(game, i as f32 * tick, tick);
+            if wc.holding() {
+                intent = hers;
             }
         }
         // `--call-extraction <s>`: that long after the contract, the
@@ -6834,8 +7107,19 @@ fn mission_for_screenshot(
                 _ => {}
             }
         }
+        // `--press-support-at`: her keys while it presses and watches.
+        if let Some(p) = &mut support_press
+            && let Some(hers) = p.before(support_press::Seen::of(game), tick)
+        {
+            intent = hers;
+        }
         lap.mark("loop: before the step");
         spans::time("game", || game.step(intent, tick));
+        if let Some(p) = &mut support_press {
+            for line in p.after(support_press::Seen::of(game), tick) {
+                eprintln!("{line}");
+            }
+        }
         spans::time("scripts", || link.tick(game, tick));
         // `--part-destroy-check`'s pictures of the fortress, from above
         // and off its side.
@@ -7099,8 +7383,9 @@ fn mission_for_screenshot(
             }
         }
         // A hijack the scripts play on a vehicle of theirs (PmcCon004's
-        // Mi35): with --autoplay its prompts are answered at once.
-        if auto.is_some()
+        // Mi35): with --autoplay or --answer-prompts its prompts are
+        // answered at once.
+        if (auto.is_some() || options.answer_prompts)
             && let Some(prompts) = link.hijack_prompts()
         {
             ride_t += tick;
@@ -7171,6 +7456,19 @@ fn mission_for_screenshot(
                             (d < HIJACK_REACH).then(|| (v.spec.label.clone(), d))
                         })
                         .next()
+                        // Or any crewed vehicle whose hijack is in her reach
+                        // by the game's own rule ([`Game::hijack_near`]): a
+                        // tank with no action marker (ChiCon001's ZTZ98,
+                        // "Kill gunner to hijack tank"; #1387's check: her
+                        // presses there never reached the hijack).
+                        .or_else(|| {
+                            let v = g.scene.vehicles.get(g.hijack_near?)?;
+                            let at = world.physics.vehicle_transform(v.id?)?;
+                            let d = at
+                                .transform_point3(m2_math::glam::Vec3::ZERO)
+                                .distance(here);
+                            Some((v.spec.label.clone(), d))
+                        })
                 };
                 if !h.loading()
                     && on_foot
@@ -7388,7 +7686,15 @@ fn mission_for_screenshot(
                     modifiers: egui::Modifiers::NONE,
                 });
             }
-            let _ = hud.build(input, &info, settings);
+            // At the HUD movies' own rate, not each tick (its clock is the
+            // play time given, so nothing runs slow): a build each tick
+            // after the first contract was the largest cost of a long
+            // story run (qstory: "loop: dialog and done" 13-14 ms of a
+            // 40 ms tick). Each tick still while keys are pressed.
+            let keyed = i % every <= 1 || dialog_up > 0.0 || store_up > 0.0 || boxed_now;
+            if late_hud_due(i, keyed) {
+                let _ = hud.build(input, &info, settings);
+            }
             // `--late-shots`: the scene and the HUD at those seconds after
             // each contract was done (its fanfare, the screens after).
             if let Some((done, n)) = last_done {
@@ -7711,12 +8017,17 @@ fn mission_for_screenshot(
                 / ticks_a_minute as f32;
             let tick_ms = wall * 1000.0 / ticks_a_minute as f32;
             eprintln!(
-                "pace: autoplay {:.0} s of play: {:.2} s of play a second, {:.1} ms a tick, {} people, {} vehicles, game alone {:.1} ms a tick, autoplay {:.1} ms a tick; ms a tick: {}",
+                "pace: autoplay {:.0} s of play: {:.2} s of play a second, {:.1} ms a tick, {} people, {} vehicles ({} placed), game alone {:.1} ms a tick, autoplay {:.1} ms a tick; ms a tick: {}",
                 i as f32 * tick,
                 60.0 / wall.max(1e-3),
                 tick_ms,
                 game.scene.people.npcs.len(),
                 game.scene.vehicles.len(),
+                game.scene
+                    .vehicles
+                    .iter()
+                    .filter(|v| v.id.is_some())
+                    .count(),
                 (tick_ms - autoplay_ms).max(0.0),
                 autoplay_ms,
                 spans::describe(&spent, ticks_a_minute as f32, 40)
@@ -8059,6 +8370,7 @@ fn mission_for_screenshot(
                     "autoplay: she takes Retry on the failed contract's fanfare (HUD call {seq}, retry {retries})"
                 );
                 link.answer_fanfare(seq, true);
+                retried_at = Some(i);
             } else {
                 eprintln!(
                     "autoplay: she takes Continue on the failed contract's fanfare (HUD call {seq}){}",
@@ -8115,6 +8427,9 @@ fn mission_for_screenshot(
     if let Some(c) = &pickup_check {
         c.finish(game);
     }
+    if let Some(line) = support_press.as_mut().and_then(|p| p.finish()) {
+        eprintln!("{line}");
+    }
     if options.spawn_check {
         eprintln!("{} (run's end)", npc::spawn_check_line());
     }
@@ -8148,6 +8463,9 @@ fn mission_for_screenshot(
         c.finish();
     }
     if let Some(c) = link.sat_blip_check.as_mut() {
+        c.finish();
+    }
+    if let Some(c) = link.spawn_height_check.as_mut() {
         c.finish();
     }
     if auto.is_some() {
@@ -8805,6 +9123,19 @@ fn grapple_keys(game: &mut Game, input: &mut Input, allowed: bool) {
 
 /// How long the message box shows a message (its call's `nDuration`,
 /// seconds; 5 when not given, as the objectives' messages ask).
+/// Ticks between builds of the game's HUD after a contract: 30 builds a
+/// second against the game's 60 ticks (invented; the HUD steps by the
+/// play time it is given, [`gamehud::GameHud::frame_time`], so a gap of
+/// two ticks only coarsens it).
+const LATE_HUD_EVERY: u32 = 2;
+
+/// Whether the HUD after a contract is built on tick `i`: at its movies'
+/// rate, and each tick a key goes to it (`keyed`: Enter's down and up,
+/// a dialog's or the store's keys), so no press is missed.
+fn late_hud_due(i: u32, keyed: bool) -> bool {
+    keyed || i.is_multiple_of(LATE_HUD_EVERY)
+}
+
 fn message_seconds(data: &gamehud::Plain) -> f32 {
     use gamehud::Plain;
     let Plain::Table(t) = data else {
@@ -9632,7 +9963,7 @@ fn drive_for_screenshot(
         return board_for_check(game, options, tick);
     }
     if options.prop_bodies_check {
-        return prop_bodies_check(backend, game, fov, aspect, tick);
+        return prop_bodies_check(backend, game, fov, aspect, tick, options.low_box);
     }
     if options.parked_settle_check {
         return parked_settle_check(
@@ -9652,8 +9983,22 @@ fn drive_for_screenshot(
         swim_check(game, tick);
         return Ok(());
     }
+    if options.touch_check {
+        match game.scene.world.as_ref() {
+            Some(w) => {
+                let db = &w.index.template_db;
+                touch_break::check(&db.touch_breakers, &db.uncrushable, &db.names);
+            }
+            None => println!("touch-check: FAIL no world"),
+        }
+        return Ok(());
+    }
     if options.sink_check {
         sink_check(game, tick, options.sink_jennifer);
+        return Ok(());
+    }
+    if options.roof_check {
+        roof_check(game, tick);
         return Ok(());
     }
     if options.impact_check {
@@ -9711,6 +10056,13 @@ fn drive_for_screenshot(
     if options.runover_check {
         let ok = runover_check(game, tick);
         errlog::exit(if ok { 0 } else { 1 });
+    }
+    if let Some(scene) = options.autoplay_check.as_deref() {
+        autoplay_check::run(game, scene, tick, |game, intent| {
+            game.step(intent, tick);
+            render(backend, game, fov, aspect, None)
+        })?;
+        return Ok(());
     }
     if options.ditch_check {
         ditch_check(game, tick);
@@ -12158,6 +12510,80 @@ fn sink_check(game: &mut Game, tick: f32, jennifer: bool) {
             fails.join("; "),
             passed.join("; ")
         );
+    }
+}
+
+/// `--roof-check`: the first car loaded that burns is laid on its roof 20
+/// m from her, nobody in it, and left. It passes when it catches fire 5 s
+/// after it comes to lie still ([`m2_engine::durability::OnRoof`]) and is
+/// then wrecked by its burning alone (a knock as it settles doesn't count
+/// as burning). One line `roof-check: PASS` or
+/// `FAIL ...` at the end.
+fn roof_check(game: &mut Game, tick: f32) {
+    use m2_math::glam::{Quat, Vec3};
+    let here = game.focus();
+    let pick = game.scene.vehicles.iter().position(|v| {
+        !v.wrecked && v.spec.is_car() && v.spec.tuning.burns_below.is_some_and(|b| b > 0.0)
+    });
+    let (Some(i), Some(world)) = (pick, game.scene.world.as_mut()) else {
+        eprintln!("roof-check: FAIL no car loaded that burns");
+        return;
+    };
+    let v = &mut game.scene.vehicles[i];
+    let at = here + Vec3::X * 20.0;
+    let top = at.y + 50.0;
+    let Some((d, _)) = world.physics.cast_ray(at.with_y(top), Vec3::NEG_Y, 200.0) else {
+        eprintln!("roof-check: FAIL no ground at {at:.0}");
+        return;
+    };
+    let floor = at.with_y(top - d);
+    let label = v.spec.label.clone();
+    if let Some(id) = v.id.take() {
+        world.physics.remove_vehicle(id);
+    }
+    let id = world.physics.add_vehicle(&v.spec, floor, 0.0);
+    world.physics.place_vehicle(
+        id,
+        floor + Vec3::Y * (v.spec.bounds.1.y + 0.2),
+        Quat::from_rotation_z(std::f32::consts::PI),
+    );
+    v.id = Some(id);
+    v.damage = 0.0;
+    let below = v.spec.tuning.burns_below.unwrap_or_default();
+    eprintln!("roof-check: the {label} laid on its roof at {floor:.1}");
+    let (mut still, mut alight, mut gone) = (None, None, None);
+    // Its time, its burning at 2 a second, and 10 s to come to rest.
+    let ticks = ((10.0 + m2_engine::durability::ROOF_TIME + below * 0.5) / tick) as u32;
+    for t in 0..ticks {
+        game.step(Intent::default(), tick);
+        let now = t as f32 * tick;
+        let v = &game.scene.vehicles[i];
+        if game.combat.lies_on_roof(id) {
+            still.get_or_insert(now);
+        }
+        // Under its burning threshold, not merely hurt: settling on to its
+        // roof knocks a point or two off it.
+        let left = v.most_health() - v.damage;
+        if left < below {
+            alight.get_or_insert((now, left));
+        }
+        if v.wrecked {
+            gone = Some(now);
+            break;
+        }
+    }
+    match (still, alight, gone) {
+        (Some(s), Some((a, left)), Some(g))
+            if (a - s - m2_engine::durability::ROOF_TIME).abs() < 0.1
+                && (left - below).abs() < 0.6 =>
+        {
+            eprintln!(
+                "roof-check: PASS the {label} lay still at {s:.1} s, caught fire at {a:.1} s with {left:.1} health left (burns below {below:.0}), wrecked at {g:.1} s"
+            )
+        }
+        _ => eprintln!(
+            "roof-check: FAIL the {label}: on its roof at {still:?} s, burning (s, health left) {alight:?}, below {below:.0}, wrecked at {gone:?} s"
+        ),
     }
 }
 
@@ -14678,13 +15104,14 @@ impl Pace {
         let t = self.times.summary();
         let line = format!(
             "pace: {:.0} fps over {span:.0} s, slowest frame {:.0} ms, {} over 50 ms, {}x{}, \
-             1% low {:.0} fps, frame ms p50 {:.1} p99 {:.1}",
+             1% low {:.0} fps, 0.1% low {:.0} fps, frame ms p50 {:.1} p99 {:.1}",
             self.frames as f32 / span,
             self.slowest.as_secs_f32() * 1000.0,
             self.slow,
             size.0,
             size.1,
             t.low1,
+            t.low01,
             t.p50,
             t.p99
         );
@@ -14776,6 +15203,10 @@ struct Running {
     grapple: bool,
     /// The cheat menu's god mode and infinite ammo ([`cheats::keep_up`]).
     cheats: cheats::Toggles,
+    /// The console cheat codes as they are typed on the PDA, and the
+    /// presses the keys made for them since the last tick.
+    console_cheats: m2_game::console_cheats::Entry,
+    console_keys: Vec<m2_game::console_cheats::Button>,
     /// The letters typed in play, for the cheat menu's code ([`cheats::CODE`]).
     cheat_code: cheats::CodeWatch,
     /// The code was typed: the cheat menu comes up on the next frame.
@@ -14832,7 +15263,7 @@ struct App {
     grapple: bool,
     /// Run the mission scripts.
     mission: bool,
-    /// Lua to run before they start (`--mission-driver`).
+    /// Lua to run before they start (`--mission-driver`, `--mission-run`).
     mission_drivers: Vec<(String, String)>,
     /// Online co-op to host or join (`--host`, `--join`).
     coop: Option<coop::Setup>,
@@ -15031,6 +15462,8 @@ impl App {
             dev: self.dev,
             grapple: self.grapple,
             cheats: cheats::Toggles::default(),
+            console_cheats: m2_game::console_cheats::Entry::default(),
+            console_keys: Vec::new(),
             cheat_code: cheats::CodeWatch::default(),
             cheat_typed: false,
             relaunch: None,
@@ -15485,6 +15918,10 @@ impl Running {
                 config.save("pause");
             }
             Some(ui::MenuAction::Quit) => event_loop.exit(),
+            Some(ui::MenuAction::Cheats) => {
+                self.close_menu();
+                self.show_cheats();
+            }
             Some(ui::MenuAction::Cheat(a)) => self.cheat_action(a),
             None => {}
         }
@@ -15598,7 +16035,10 @@ impl Running {
         // Fiona's contract menu the stick walked her about). So does the
         // shop's store screen, which takes the controls while it is up
         // (`MrxGuiSupportShop._RunShop`'s `GetControlFocus`): she stands.
+        // An open satellite view keeps the pad from either: its layer lies
+        // over the GUI's (0x17 and 0x18 to 0x15, from the 360 code).
         let dialog = !self.hud.menu
+            && self.game.support.looking().is_none()
             && self
                 .mission
                 .as_ref()
@@ -15754,6 +16194,7 @@ impl Running {
             // A dialog box the scripts put up takes the pad's d-pad, A
             // and B ([`dialog_button`]).
             if !self.hud.menu
+                && self.game.support.looking().is_none()
                 && self
                     .mission
                     .as_ref()
@@ -16175,6 +16616,30 @@ impl Running {
         }
     }
 
+    /// The console cheat codes typed on the PDA since the last tick, by
+    /// the keys or the pad ([`m2_game::console_cheats`]).
+    fn console_codes(&mut self) {
+        let mut typed = std::mem::take(&mut self.console_keys);
+        typed.append(&mut self.pad.pda_codes);
+        let closed = !self.game.support.pda;
+        if !closed {
+            self.console_cheats.pda(true);
+        }
+        let found: Vec<_> = typed
+            .into_iter()
+            .filter_map(|b| self.console_cheats.press(b))
+            .collect();
+        let enabled = closed && self.console_cheats.pda(false);
+        if let Some(m) = &mut self.mission {
+            if enabled {
+                m.console_cheats_enabled();
+            }
+            for cheat in found {
+                cheats::console(m, &mut self.cheats, cheat);
+            }
+        }
+    }
+
     /// Puts the cheat menu up ([`cheats`]), in the pause menu's place, its
     /// lists read from the game's data and the scripts' catalogue.
     fn show_cheats(&mut self) {
@@ -16475,6 +16940,7 @@ impl Running {
                 TICK.as_secs_f32(),
             );
         });
+        self.console_codes();
         cheats::keep_up(&mut self.game, self.cheats);
         if let Some(c) = &mut self.coop {
             c.tick(&mut self.game, &mut self.backend, TICK.as_secs_f32());
@@ -16857,6 +17323,7 @@ impl ApplicationHandler for App {
             // the menu keys, as the pad's buttons it reads; she stays put.
             WindowEvent::KeyboardInput { event, .. }
                 if state.focused
+                    && state.game.support.looking().is_none()
                     && state
                         .mission
                         .as_ref()
@@ -16885,6 +17352,15 @@ impl ApplicationHandler for App {
                     {
                         eprintln!("cheats: code typed");
                         state.cheat_typed = true;
+                    }
+                    if event.state == ElementState::Pressed
+                        && !event.repeat
+                        && state.game.support.pda
+                        && !state.hud.menu
+                    {
+                        state
+                            .console_keys
+                            .extend(cheats::console_key(&self.config.keys, code));
                     }
                     state.input.key(
                         &self.config.keys,
@@ -17053,6 +17529,16 @@ mod tests {
     }
 
     use super::*;
+
+    // The HUD after a contract: every other tick, and each tick a key
+    // goes to it (qstory spent 13-14 ms a tick building it every tick).
+    #[test]
+    fn the_late_hud_is_built_at_half_the_tick_rate_unless_keyed() {
+        let built = (0..60).filter(|&i| late_hud_due(i, false)).count();
+        assert_eq!(built, 30);
+        assert!(!late_hud_due(1, false));
+        assert!(late_hud_due(1, true));
+    }
 
     /// `--save-check-no-world`'s verdict: the saved place first, then
     /// any start.
@@ -18456,10 +18942,21 @@ mod gravity_check_tests {
 /// awake after the rest, the physics step's median and worst
 /// milliseconds, and how far the prop moved and how fast the car went
 /// on. `prop-bodies-check: PASS` when there are some, none is awake at
-/// rest and the car moved the prop, else `FAIL`. The world is drawn as
+/// rest and the car moved the prop, else `FAIL`. A fake physics prop is
+/// taken before a real one, and `prop-bodies-check: knocked away: PASS`
+/// is logged when it left at a quarter of the car's top speed or more and
+/// the car was not flung on by it (a fake
+/// one was once driven through and left standing). The world is drawn as
 /// it goes (props stream in only so), and if she is at no wheel (the
 /// check runs before `--drive` seats her) she takes the nearest land
 /// vehicle standing, logged.
+///
+/// With `--low-box` the prop is one too low for the car's hull to meet
+/// (its top [`LOW_TOP`] off the ground: town boxes of 0.44 m, which cars
+/// went over untouched before they had their bumper shapes), the car the
+/// nearest Valiant or M151 that has a bumper shape, and the line
+/// `prop-bodies-check: low box: PASS`, which also wants the car to stay
+/// upright.
 /// How long `--parked-settle-check` watches, seconds, and how long after
 /// its placing each vehicle is judged.
 const SETTLE_WATCH: f32 = 45.0;
@@ -18998,12 +19495,204 @@ fn parked_settle_check(
     Ok(())
 }
 
+/// How far off the ground the top of `--low-box`'s prop may be, metres:
+/// under a Valiant's hull (from 0.68 m up), over its bumper's lower edge.
+const LOW_TOP: std::ops::RangeInclusive<f32> = 0.3..=0.6;
+
+/// A prop's body with 12 m of open ground before it.
+struct Run {
+    /// Its key among the bodies looked at.
+    key: u32,
+    id: m2_engine::DebrisId,
+    at: m2_math::glam::Vec3,
+    /// The way to drive at it, level.
+    way: m2_math::glam::Vec3,
+    /// The ground 12 m short of it.
+    start: m2_math::glam::Vec3,
+    /// How far off the ground its top is, m.
+    top: f32,
+}
+
+/// The first of `near` (key, body, place) with a clear run at it: 12 m of
+/// open ground short of it (the q740c run put the car among a town's walls
+/// and it never moved), from any of eight sides. `low`: one whose top is in
+/// [`LOW_TOP`], with nothing on it; else one that stands to bonnet height.
+fn clear_run(
+    physics: &m2_engine::Physics,
+    near: impl Iterator<Item = (u32, m2_engine::DebrisId, m2_math::glam::Vec3)>,
+    low: bool,
+) -> Option<Run> {
+    use m2_math::glam::Vec3;
+    let ground = |x: f32, z: f32, from: f32| {
+        physics
+            .cast_ray(Vec3::new(x, from + 20.0, z), Vec3::NEG_Y, 60.0)
+            .map(|(d, _)| from + 20.0 - d)
+    };
+    for (key, id, at) in near {
+        for k in 0..8 {
+            let a = k as f32 * std::f32::consts::FRAC_PI_4;
+            let way = Vec3::new(a.sin(), 0.0, a.cos());
+            let start = at - way * 12.0;
+            let Some(floor) = ground(start.x, start.z, at.y) else {
+                continue;
+            };
+            // Level enough, and at bonnet height nothing in the way until
+            // the prop itself, which stands that tall: the car's hull, 0.68 m
+            // up, passed over a 0.44 m box (the ff7b676e run).
+            if (floor - at.y).abs() > 1.5 {
+                continue;
+            }
+            let start = Vec3::new(start.x, floor, start.z);
+            let top = ground(at.x, at.z, at.y).map_or(0.0, |y| y - floor);
+            if low && !LOW_TOP.contains(&top) {
+                continue;
+            }
+            let eye = if low { 0.5 * top } else { 0.8 };
+            let from = start + Vec3::Y * eye;
+            let to = Vec3::new(at.x, floor + eye, at.z);
+            let met = physics
+                .cast_ray(from, (to - from).normalize_or(way), 14.0)
+                .is_some_and(|(d, _)| (10.5..=12.5).contains(&d));
+            // And the lane itself free of any placed object or building,
+            // from behind the car to 2 m short of the prop: a ray from
+            // inside a wall doesn't see it (q740d: the car was put inside a
+            // building's member and held at full throttle; the 4d5de36e
+            // run: its tail in a bench, which turned it off its line).
+            let lane = (-3..=10).all(|k| {
+                let c = start + way * (k as f32);
+                physics.box_clear(
+                    c + Vec3::new(-1.3, 0.4, -1.3),
+                    c + Vec3::new(1.3, 1.8, 1.3),
+                    |key| !matches!(key, m2_engine::StaticKey::Cell(_)),
+                )
+            });
+            if met && lane {
+                return Some(Run {
+                    key,
+                    id,
+                    at,
+                    way,
+                    start,
+                    top,
+                });
+            }
+        }
+    }
+    None
+}
+
+/// The steering (right positive) that keeps a car at `car` headed for
+/// `at`: full at 30 degrees off, none once it is nearly on it or past it.
+fn steer_at(car: m2_math::glam::Mat4, at: m2_math::glam::Vec3) -> f32 {
+    let to = car.inverse().transform_point3(at);
+    if to.z < 3.0 {
+        return 0.0;
+    }
+    (-to.x.atan2(to.z) / std::f32::consts::FRAC_PI_6).clamp(-1.0, 1.0)
+}
+
+/// What became of a prop a car was driven at.
+struct Knock {
+    /// The prop's top speed the way the car was driven, and the car's, m/s.
+    prop_top: f32,
+    car_top: f32,
+    /// The least distance between the two, m.
+    closest: f32,
+    /// The least upward share of the car's own up.
+    upright: f32,
+}
+
+impl Knock {
+    fn new() -> Self {
+        Self {
+            prop_top: 0.0,
+            car_top: 0.0,
+            closest: f32::MAX,
+            upright: 1.0,
+        }
+    }
+
+    /// Takes in one step.
+    fn watch(&mut self, physics: &m2_engine::Physics, run: &Run, car: m2_engine::VehicleId) {
+        let gone = physics
+            .debris_velocity(run.id)
+            .map_or(0.0, |(v, _)| v.dot(run.way));
+        self.prop_top = self.prop_top.max(gone);
+        self.car_top = self.car_top.max(physics.vehicle_speed(car));
+        if let Some(b) = physics.vehicle_transform(car) {
+            self.upright = self.upright.min(b.y_axis.y);
+            if let Some(a) = physics.debris_place(run.id) {
+                self.closest = self.closest.min((a.w_axis - b.w_axis).truncate().length());
+            }
+        }
+    }
+
+    /// A quarter of the car's top speed: one struck off its middle spins
+    /// as well (a 0.93 m box met by the hull's lower edge, headless: 0.6 of
+    /// the car's speed); what a car went through without a push had 0.3 m/s.
+    /// And the car takes no speed from it, nor, for a low one, goes over
+    /// more than 45 degrees.
+    fn passes(&self, low: bool) -> bool {
+        self.prop_top >= 0.25 * self.car_top
+            && (3.0..20.0).contains(&self.car_top)
+            && (!low || self.upright > std::f32::consts::FRAC_1_SQRT_2)
+    }
+
+    /// The check's line.
+    fn line(&self, run: &Run, fake: bool, low: bool) -> String {
+        format!(
+            "prop-bodies-check: {}: {} (fake {fake}; the prop's top speed {:.1} m/s, the car's {:.1}; \
+             {:.1} m between them at the closest; its top {:.2} m up; the car's least upright {:.2})",
+            if low { "low box" } else { "knocked away" },
+            if self.passes(low) { "PASS" } else { "FAIL" },
+            self.prop_top,
+            self.car_top,
+            self.closest,
+            run.top,
+            self.upright,
+        )
+    }
+}
+
+#[cfg(test)]
+mod knock_tests {
+    use super::{Knock, steer_at};
+    use m2_math::glam::{Mat4, Vec3};
+
+    #[test]
+    fn the_check_steers_for_the_box_until_it_is_on_it() {
+        let car = Mat4::from_rotation_y(std::f32::consts::FRAC_PI_2);
+        // Facing +x: its right is +z.
+        assert!(steer_at(car, Vec3::new(10.0, 0.0, 0.0)).abs() < 1e-3);
+        assert!(steer_at(car, Vec3::new(10.0, 0.0, 2.0)) > 0.2);
+        assert!(steer_at(car, Vec3::new(10.0, 0.0, -2.0)) < -0.2);
+        assert_eq!(steer_at(car, Vec3::new(2.0, 0.0, 2.0)), 0.0, "on it");
+    }
+
+    #[test]
+    fn a_low_box_passes_only_when_it_is_shoved_and_the_car_stays_up() {
+        let k = |prop_top, car_top, upright| Knock {
+            prop_top,
+            car_top,
+            closest: 2.0,
+            upright,
+        };
+        assert!(k(12.6, 12.1, 0.98).passes(true));
+        // Gone over untouched (the ff7b676e run), the car flung on, the car
+        // turned over.
+        assert!(!k(0.0, 12.2, 0.98).passes(true));
+        assert!(!k(12.6, 25.0, 0.98).passes(true));
+        assert!(!k(12.6, 12.1, 0.2).passes(true));
+    }
+}
+
 fn prop_bodies_check(
     backend: &mut WgpuBackend,
     game: &mut Game,
     fov: f32,
     aspect: f32,
     tick: f32,
+    low: bool,
 ) -> anyhow::Result<()> {
     use m2_math::glam::{Vec2, Vec3};
     let mut ms = Vec::new();
@@ -19081,6 +19770,11 @@ fn prop_bodies_check(
         let pick = game.scene.world.as_ref().and_then(|world| {
             (game.scene.vehicles.iter().enumerate())
                 .filter(|(_, v)| !v.wrecked && !v.spec.is_boat())
+                .filter(|(_, v)| {
+                    let label = v.spec.label.to_ascii_lowercase();
+                    !low || !v.spec.bumpers.is_empty()
+                        && (label.contains("valiant") || label.contains("m151"))
+                })
                 .filter_map(|(i, v)| {
                     let at = world.physics.vehicle_transform(v.id?)?.w_axis.truncate();
                     Some((i, at.distance(here)))
@@ -19202,9 +19896,7 @@ fn prop_bodies_check(
     let here = physics
         .vehicle_transform(car)
         .map_or(Vec3::ZERO, |m| m.w_axis.truncate());
-    // The nearest with a clear run at it: 12 m of open ground short of it
-    // (the q740c run put the car among a town's walls and it never moved),
-    // from any of eight sides.
+    // The nearest with a clear run at it ([`clear_run`]).
     let mut near: Vec<(u32, m2_engine::DebrisId, Vec3)> = bodies
         .iter()
         .filter_map(|(e, ids)| Some((*e, *ids.first()?)))
@@ -19227,56 +19919,32 @@ fn prop_bodies_check(
         }
     };
     near.sort_by(|a, b| {
-        placed(a.0, a.2)
-            .distance(here)
-            .total_cmp(&placed(b.0, b.2).distance(here))
+        (!physics.debris_fake(a.1))
+            .cmp(&!physics.debris_fake(b.1))
+            .then(
+                placed(a.0, a.2)
+                    .distance(here)
+                    .total_cmp(&placed(b.0, b.2).distance(here)),
+            )
             .then(a.0.cmp(&b.0))
     });
-    let ground = |x: f32, z: f32, from: f32| {
-        physics
-            .cast_ray(Vec3::new(x, from + 20.0, z), Vec3::NEG_Y, 60.0)
-            .map(|(d, _)| from + 20.0 - d)
-    };
-    let run = near.iter().take(60).find_map(|&(e, id, at)| {
-        (0..8).find_map(|k| {
-            let a = k as f32 * std::f32::consts::FRAC_PI_4;
-            let way = Vec3::new(a.sin(), 0.0, a.cos());
-            let start = at - way * 12.0;
-            let floor = ground(start.x, start.z, at.y)?;
-            // Level enough, and nothing in the way at bonnet height until
-            // the prop itself.
-            if (floor - at.y).abs() > 1.5 {
-                return None;
-            }
-            let from = Vec3::new(start.x, floor + 0.8, start.z);
-            let to = Vec3::new(at.x, floor + 0.8, at.z);
-            let gap = physics
-                .cast_ray(from, (to - from).normalize_or(way), 14.0)
-                .map_or(f32::MAX, |(d, _)| d);
-            // And the lane itself free of any placed object or building,
-            // from where the car stands to 2 m short of the prop: a ray
-            // from inside a wall doesn't see it (q740d: the car was put
-            // inside a building's member and held at full throttle).
-            let lane = (0..=10).all(|k| {
-                let c = Vec3::new(start.x, floor, start.z) + way * (k as f32);
-                physics.box_clear(
-                    c + Vec3::new(-1.3, 0.4, -1.3),
-                    c + Vec3::new(1.3, 1.8, 1.3),
-                    |key| !matches!(key, m2_engine::StaticKey::Cell(_)),
-                )
-            });
-            (gap >= 10.5 && lane).then_some((e, id, at, way, Vec3::new(start.x, floor, start.z)))
-        })
-    });
-    let Some((e, id, at, way, start)) = run else {
+    // A low one may be farther off.
+    let most = if low { near.len() } else { 200 };
+    let run = clear_run(physics, near.iter().copied().take(most), low);
+    let Some(run) = run else {
         eprintln!(
             "prop-bodies-check: FAIL no body here has 12 m of open ground before it ({} looked at)",
-            near.len().min(60)
+            near.len().min(most)
         );
         return Ok(());
     };
+    let (e, id, at, way, start) = (run.key, run.id, run.at, run.way, run.start);
     let prop_entity = stable(e);
-    eprintln!("prop-bodies-check: the car is put at {start:.1}, 12 m short of {e:#x} at {at:.1}");
+    let fake = physics.debris_fake(id);
+    eprintln!(
+        "prop-bodies-check: the car is put at {start:.1}, 12 m short of {e:#x} (fake {fake}) at {at:.1}"
+    );
+    let mut knock = Knock::new();
     let yaw = way.x.atan2(way.z);
     if let Some(world) = game.scene.world.as_mut() {
         let v = &mut game.scene.vehicles[i];
@@ -19301,8 +19969,11 @@ fn prop_bodies_check(
             .as_ref()
             .map_or(0.0, |w| w.physics.vehicle_speed(car));
         let throttle = if speed < 12.0 { 1.0 } else { 0.0 };
+        let steer = (game.scene.world.as_ref())
+            .and_then(|w| w.physics.vehicle_transform(car))
+            .map_or(0.0, |t| steer_at(t, at));
         let intent = Intent {
-            movement: Vec2::new(0.0, throttle),
+            movement: Vec2::new(steer, throttle),
             ..Intent::default()
         };
         // Each quarter second: where it is and what its body touches
@@ -19338,10 +20009,14 @@ fn prop_bodies_check(
         }
         game.step(intent, tick);
         render(backend, game, fov, aspect, None)?;
+        if let Some(w) = game.scene.world.as_ref() {
+            knock.watch(&w.physics, &run, car);
+        }
     }
     let Some(world) = game.scene.world.as_ref() else {
         return Ok(());
     };
+    eprintln!("{}", knock.line(&run, fake, low));
     let moved = world
         .physics
         .debris_place(id)

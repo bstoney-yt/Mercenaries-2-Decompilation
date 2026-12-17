@@ -89,21 +89,10 @@ const TOPPLE: f32 = 0.3;
 /// (metres).
 const BOMB_DROP: f32 = 600.0;
 
-/// A move by the scripts longer than this, metres, is a load with the
-/// loading screen up (inferred: the footage shows it on the move to PMC
-/// HQ at 19:54; the length that makes one is not known).
-pub const FAR_TELEPORT: f32 = 300.0;
-/// Seconds an arrival's load lasts at least, and at most (invented; the
-/// footage's screen there is up about 4 s with its wipes).
-pub const ARRIVAL_MIN: f32 = 1.0;
-pub const ARRIVAL_CAP: f32 = 20.0;
-
-/// Whether an arrival's load `t` seconds in is over: its place `in_place`
-/// (nothing near still loading) after [`ARRIVAL_MIN`], or at
-/// [`ARRIVAL_CAP`] whatever.
-fn arrived(t: f32, in_place: bool) -> bool {
-    t >= ARRIVAL_CAP || (t >= ARRIVAL_MIN && in_place)
-}
+/// Seconds the scripts' loading screen is up before the log says so, for
+/// the game checks: past their streaming wait's own 30 s limit
+/// (0x82B7CBA4) with its fades. Only a log line; the screen stays theirs.
+const SCREEN_STUCK: f32 = 40.0;
 
 /// How many passers-by may be out: the density zone's people count, and
 /// none new while a pursuit is on (`pursuit`). From the 360 code:
@@ -217,11 +206,13 @@ pub struct Game {
     /// from; `None` places them from every static layer (`--mission`,
     /// where the scripts' own layers rule).
     pub startup: Option<Startup>,
-    /// Seconds since the scripts moved her far ([`teleported`]), while
-    /// the place she came to still loads: the loading screen is up.
-    ///
-    /// [`teleported`]: Self::teleported
+    /// Seconds since the scripts put the loading screen up
+    /// (`Net.SetLoadingScreen(true)`); `None` once they take it down
+    /// (`MrxState._GlobalExit`, after the streaming wait).
     pub arrival: Option<f32>,
+    /// The world stands still while the scripts wait for the streaming
+    /// ([`m2_game::mission::Mission::world_stopped`]).
+    pub stopped: bool,
     /// How many times the scripts (or the start) have put her somewhere,
     /// for the new game's cover ([`crate::cover`]).
     pub placements: u32,
@@ -297,6 +288,9 @@ pub struct Game {
     /// is inferred: from it taking her camera and from the briefings in
     /// play, where she stands through them.
     pub cinematic: bool,
+    /// She is inside an HQ, the PMC's or a faction's
+    /// ([`m2_game::mission::Mission::in_hq`]).
+    pub in_hq: bool,
     /// The scripts turned her aiming off (`Player.SetAimMode`, the HQ):
     /// no reticle until they turn it on again.
     pub aim_off: bool,
@@ -306,6 +300,14 @@ pub struct Game {
     /// Models taken only by their action hijack while crewed (an entrance
     /// in the data, [`crate::hijack`]): the use key doesn't get her in.
     pub hijack_only: HashSet<u32>,
+    /// The vehicle whose hijack the use key would start now (her in
+    /// reach of one of its hijack entrances, [`crate::hijack`]), set each
+    /// frame the hijack system looks.
+    pub hijack_near: Option<usize>,
+    /// What her last press of the use key on foot picked to get into:
+    /// the vehicle, or `Some(None)` for none (refused, blocked, locked or
+    /// out of reach). Taken by the autoplayer.
+    pub use_picked: Option<Option<usize>>,
     /// Vehicles (by guid) the scripts keep for themselves
     /// (`Vehicle.Usable(vehicle, false)`): the use key doesn't get her in.
     pub unusable: HashSet<u32>,
@@ -323,6 +325,9 @@ pub struct Game {
     /// name ([`crate::ride`]); while she rides any other, or none is
     /// given, she sits at the wheel.
     pub ride: Option<(usize, u32)>,
+    /// The seat (its `SeatLink` name) she sat down in before she slid over
+    /// to the one she has, until the scripts are told of it.
+    pub slid_from: Option<u32>,
     /// The vehicle and turret ([`m2_engine::vehicle::VehicleSpec::aimers`])
     /// her seat aimed last frame; let go, it turns back to centre.
     pub aimed: Option<(usize, usize)>,
@@ -345,6 +350,10 @@ pub struct Game {
     /// which she is put out of onto the deck once in
     /// ([`crate::ride::boards_onto_deck`]).
     pub onto_deck: Option<(usize, Option<u32>)>,
+    /// Stood up aboard by a boarding entrance: the vehicle and how long
+    /// since, watched for [`DECK_WATCH`] seconds to say in the log whether
+    /// she stayed on its deck ([`deck_verdict`]; log only, the game check's).
+    pub deck_watch: Option<(usize, f32)>,
     /// The field of view (degrees, bottom to top) and the screen's width
     /// over its height the last frame was drawn with: what the scripts'
     /// camera sees (`Event.ObjectIsVisible`).
@@ -703,23 +712,29 @@ impl Game {
             refused: std::collections::HashSet::new(),
             placed: crate::placed::Placed::default(),
             input_locked: false,
+            stopped: false,
             dialog_up: false,
+            in_hq: false,
             cinematic: false,
             aim_off: false,
             countdown_tick: false,
             hijack_only: HashSet::new(),
+            hijack_near: None,
+            use_picked: None,
             unusable: HashSet::new(),
             last_vehicle: None,
             ladders: Default::default(),
             social: Default::default(),
             climb: None,
             ride: None,
+            slid_from: None,
             aimed: None,
             stow: None,
             boarding: None,
             exit_confirm: Default::default(),
             seat_locks: [true; 3],
             onto_deck: None,
+            deck_watch: None,
             support_hp: 0.0,
             lens: (60.0, 16.0 / 9.0),
             context: None,
@@ -1054,14 +1069,25 @@ impl Game {
             intent.look_back = driving && input.held(Action::Binoculars);
             intent.view_switch = driving && input.take_pressed(Action::ViewSwitch);
             let toggle = toggle && !driving;
+            // With a scoped gun in hand the binoculars' key (the pad's right
+            // stick press) raises and lowers the scope instead (0x824333E0
+            // → 0x8243AC38 with the gun's scope record).
+            let scoped = self.combat.scope().is_some();
             let zoom = i32::from(input.take_pressed(Action::ZoomIn))
                 - i32::from(input.take_pressed(Action::ZoomOut));
-            let switch = input.take_pressed(Action::SwitchWeapon);
-            if self.binoculars(toggle, zoom, switch, &mut intent, dt) {
+            let mut switch = input.take_pressed(Action::SwitchWeapon);
+            // With the PDA open the bumpers (throw and switch) are its own:
+            // the console cheats' codes are typed with them.
+            if self.support.pda {
+                switch = false;
+                intent.trigger.throw = false;
+                intent.trigger.throw_held = false;
+            }
+            if self.binoculars(toggle && !scoped, zoom, switch, &mut intent, dt) {
                 self.step(intent, dt);
                 return;
             }
-            self.aim_lens(&mut intent, zoom, dt);
+            self.aim_lens(&mut intent, toggle && scoped, zoom, dt);
             let driving = self
                 .scene
                 .player
@@ -1100,20 +1126,30 @@ impl Game {
     /// the wheel a zoom-in or zoom-out press, each round she fires kicking
     /// it ([`m2_engine::binocular_camera::BinocularCamera::kick`]), with the
     /// game's scope screen up (the binocular screen with `bSniper`).
-    /// Raising it on aim is the port's (the 360 raises it on R3, the
-    /// binoculars' button, with a scoped gun in hand).
-    pub fn aim_lens(&mut self, intent: &mut Intent, zoom: i32, dt: f32) {
+    /// `press` (the binoculars' key with a scoped gun in hand) raises and
+    /// lowers it, as the 360's right stick press does ([`scope_next`]).
+    pub fn aim_lens(&mut self, intent: &mut Intent, press: bool, zoom: i32, dt: f32) {
         let feel = self.combat.camera_feel();
         let scope = self.combat.scope();
+        let reloading = self.combat.reloading();
+        let busy = self.support.busy() || self.support.pda;
         let fired = self.combat.fired.total();
         let shots = fired.saturating_sub(std::mem::replace(&mut self.scope_fired, fired));
         let Some(player) = self.scene.player.as_mut() else {
             return;
         };
         let aiming = player.aiming && player.driving.is_none();
-        player.scope = match (scope.filter(|_| aiming), player.scope) {
-            (Some(params), Some(b)) if b.camera.params == params => Some(b),
-            (Some(params), _) => {
+        let free = player.driving.is_none() && !player.down && player.landed && !busy;
+        let up = player.scope.map(|b| b.camera.params);
+        player.scope = match scope_next(scope, up, press, free, reloading) {
+            ScopeNext::Keep => player.scope,
+            ScopeNext::Down => {
+                if up.is_some() {
+                    eprintln!("scope: down");
+                }
+                None
+            }
+            ScopeNext::Up(params) => {
                 eprintln!(
                     "scope: up at {}x ({}x..{}x, x{} a step, continuous {})",
                     params.start, params.min, params.max, params.rate, params.continuous
@@ -1124,7 +1160,6 @@ impl Game {
                     player.aim_forward().y.clamp(-1.0, 1.0).asin(),
                 ))
             }
-            (None, _) => None,
         };
         if let Some(b) = &mut player.scope {
             for _ in 0..shots {
@@ -1223,14 +1258,15 @@ impl Game {
         true
     }
 
-    /// The scripts moved her from `from` to `to`: past [`FAR_TELEPORT`]
-    /// that is a load (the second contract's end takes her to PMC HQ), and
-    /// the loading screen stays up while the place loads.
-    pub fn teleported(&mut self, from: Vec3, to: Vec3) {
+    /// The scripts moved her. From the 360 code, a move is only a move:
+    /// `Object.SetPosition` (0x8232F2D8 -> 0x8232F1D8) sets the object's
+    /// transform and its body's, with no test of how far it went and no
+    /// change of game state. The loading screen over a move is the
+    /// scripts' own `Net.SetLoadingScreen(true)` (0x8232DB28), which the
+    /// teleport helper and the HQ and briefing modules call before one
+    /// (`Command::LoadingScreen`).
+    pub fn teleported(&mut self) {
         self.placements = self.placements.wrapping_add(1);
-        if from.distance(to) > FAR_TELEPORT {
-            self.arrival = Some(0.0);
-        }
     }
 
     /// Whether anything near her is still loading: the island-wide tiles,
@@ -1253,21 +1289,26 @@ impl Game {
             .is_some_and(|p| p.landed || p.driving.is_some())
     }
 
-    /// The arrival's load, `dt` seconds on: over once her surroundings are
-    /// in (after [`ARRIVAL_MIN`]), or after [`ARRIVAL_CAP`] whatever.
-    fn arrive(&mut self, dt: f32) {
-        let Some(t) = &mut self.arrival else { return };
-        *t += dt;
+    /// Whether anything of the place she is in still loads: the props
+    /// near her, or the world's pieces. For the scripts' streaming wait.
+    pub fn place_loading(&self) -> bool {
         let counts = self.scene.props.counts();
-        let in_place = counts.loading + counts.waiting_near == 0
-            && self
+        counts.loading + counts.waiting_near > 0
+            || self
                 .scene
                 .world
                 .as_ref()
-                .is_none_or(|w| w.stats().pending == 0);
-        if arrived(*t, in_place) {
-            eprintln!("arrival: loaded after {t:.1} s");
-            self.arrival = None;
+                .is_some_and(|w| w.stats().pending > 0)
+    }
+
+    /// The scripts' loading screen, `dt` seconds on: theirs to take down,
+    /// and logged once past [`SCREEN_STUCK`].
+    fn arrive(&mut self, dt: f32) {
+        let Some(t) = &mut self.arrival else { return };
+        let before = *t;
+        *t += dt;
+        if before < SCREEN_STUCK && *t >= SCREEN_STUCK {
+            eprintln!("arrival: STUCK: the scripts' loading screen is still up after {t:.1} s");
         }
     }
 
@@ -1337,9 +1378,11 @@ impl Game {
             crate::spans::add(name, lap.elapsed());
             lap = std::time::Instant::now();
         };
-        self.update_sky(dt);
+        // No game time while the scripts wait for the streaming.
+        let game_dt = if self.stopped { 0.0 } else { dt };
+        self.update_sky(game_dt);
         let focus = self.focus();
-        self.moving.update(&mut self.scene, focus, dt);
+        self.moving.update(&mut self.scene, focus, game_dt);
         self.startup_props();
         split("game: moving");
         self.fetch_world_vehicles(dt);
@@ -1361,7 +1404,15 @@ impl Game {
             );
         }
         self.arrive(dt);
-        let intent = if self.input_locked || self.dialog_up || self.cinematic {
+        // The place she was put in streams in: no game time passes
+        // (0x83133EEB), for her or anyone.
+        if self.stopped {
+            return;
+        }
+        // In a scene an open support menu or view still has its keys
+        // ([`Support::keeps_keys`]); `call_support` leaves her none.
+        let scene = self.cinematic && !self.support.keeps_keys();
+        let intent = if self.input_locked || self.dialog_up || scene {
             Intent::default()
         } else {
             intent
@@ -1520,7 +1571,12 @@ impl Game {
                         // the exit entrance (0x823F8370 -> 0x823F8178), so
                         // she stands up where the seat is (the Piranha's
                         // boarding seats are on its deck, 0.9 m up; their
-                        // exits are by the water).
+                        // exits are by the water), not at the exit
+                        // entrance ([`Player::stand_up_aboard`]). She is
+                        // put down on the deck under that spot, which is
+                        // its `PHY2` deck mesh (1.06 m up), not the outer
+                        // hull over it (1.55 m, rounded), which a person
+                        // goes through on a boat ([`m2_engine::vehicle::Walk`]).
                         let place = seat_place(physics, v, seat);
                         eprintln!(
                             "boarding: aboard the {} by a boarding entrance: up out of the seat at {place:.2?}",
@@ -1528,12 +1584,38 @@ impl Game {
                         );
                         match place {
                             Some((at, facing)) => {
-                                get_out_at(physics, v, seat, player, at, facing);
+                                player.stand_up_aboard(at, facing);
+                                self.deck_watch = Some((i, 0.0));
                             }
                             None => get_out(physics, v, seat, player),
                         }
                         self.ride = None;
                     }
+                }
+                // Up out of the seat, whether she stays on the deck: said
+                // once, for the game check.
+                if let Some((i, t)) = self.deck_watch.as_mut()
+                    && let Some(v) = scene.vehicles.get(*i)
+                {
+                    *t += dt;
+                    let on =
+                        v.id.and_then(|id| physics.vehicle_transform(id))
+                            .map(|m| m.inverse().transform_point3(player.character.position).y);
+                    if let Some(verdict) = deck_verdict(
+                        *t,
+                        player.swimming(),
+                        player.character.grounded,
+                        on,
+                        player.driving.is_some(),
+                    ) {
+                        eprintln!(
+                            "boarding: {:.1} s after standing up aboard the {}: {verdict} (her feet {:.2?} m up on it)",
+                            *t, v.spec.label, on
+                        );
+                        self.deck_watch = None;
+                    }
+                } else {
+                    self.deck_watch = None;
                 }
                 // Out of the vehicle the use key seated her in, or in
                 // another one, her seat is forgotten.
@@ -1696,6 +1778,7 @@ impl Game {
                         }
                         !blocked
                     });
+                    self.use_picked = Some(picked.map(|(i, _)| i));
                     // Of a gun lying there (or else an emplaced gun) and a
                     // vehicle's entrance, the one she faces
                     // ([`crate::action_prompt::faced`], 0x82432CF0).
@@ -1908,6 +1991,7 @@ impl Game {
                                     self.boarding = Some(boarding);
                                 }
                                 self.ride = b.seat.map(|s| (*i, s));
+                                self.slid_from = b.slid_from;
                                 let v = &scene.vehicles[*i];
                                 self.onto_deck = crate::ride::boards_onto_deck(
                                     crate::ride::Ride::of(v),
@@ -1968,6 +2052,7 @@ impl Game {
                 if let Some((id, _)) = id
                     && gunner
                 {
+                    physics.set_driver(id, None);
                     physics.drive(id, driverless_controls());
                     physics.strafe(id, 0.0);
                     physics.fly(id, 0.0);
@@ -2009,6 +2094,14 @@ impl Game {
                     };
                     if heli.is_some() {
                         physics.strafe(id, across);
+                        // Her winch's one button (0x824307C0), the
+                        // secondary weapon's switch: `[Tutorial.Winch]`,
+                        // "[sswitch] Deploy/Retract winch".
+                        if intent.trigger.next_explosive
+                            && let Some(state) = self.winches.press(physics, id)
+                        {
+                            eprintln!("winch: she presses it: {}", state.name());
+                        }
                     }
                     // The horn, as long as it is held; each press counts.
                     self.honking = intent.honk;
@@ -2091,7 +2184,14 @@ impl Game {
                             player.yaw =
                                 m2_engine::pad_camera::turret_clamp(player.yaw, base_yaw, t.yaw).0;
                         }
-                        player.keep_chase_clear(physics, id, v.spec.bounds, dt);
+                        // A car's drive counts its wheels; tanks, boats
+                        // and helicopters have none (0x824BDD50).
+                        let car = !v.spec.tracked
+                            && v.spec.kind != m2_engine::vehicle::BOAT
+                            && v.spec.kind != m2_engine::vehicle::HELICOPTER;
+                        let wheels = car.then_some(v.spec.wheels.len());
+                        let follow_her = m2_engine::camera_clear::follows_rider(wheels);
+                        player.keep_chase_clear(physics, id, v.spec.bounds, follow_her, dt);
                     }
                     None => {
                         self.halts.clear();
@@ -2396,7 +2496,9 @@ impl Game {
         // vehicle with its `ConnectPoint`s' nodes.
         split("vehicles: first steps, beds, stream");
         let cargo = if self.winches.magnet_ready() {
-            self.winch_cargo()
+            let mut near = self.winch_cargo();
+            near.extend(self.winch_props());
+            near
         } else {
             Vec::new()
         };
@@ -2405,7 +2507,14 @@ impl Game {
             self.winches
                 .retain(|id| physics.vehicle_transform(id).is_some());
             for (carrier, taken) in self.winches.step(physics, dt, &cargo) {
-                eprintln!("winch: {carrier:?}'s magnet took {taken:?}");
+                match taken {
+                    crate::winches::Load::Prop(g, _) => {
+                        eprintln!("winch: {carrier:?}'s magnet took the prop {g:#x}");
+                    }
+                    crate::winches::Load::Vehicle(id) => {
+                        eprintln!("winch: {carrier:?}'s magnet took {id:?}");
+                    }
+                }
             }
         }
         // What a winch let go of (here or by the scripts) lands hard once.
@@ -2447,7 +2556,7 @@ impl Game {
                 let Some(id) = v.id else { continue };
                 // A gunship flies by its pilot ([`crate::gunships`]): not
                 // held, parked or still.
-                if v.spot.is_some_and(|(e, _, _)| self.gunships.owns(e)) {
+                if (v.guid.or(v.spot.map(|s| s.0))).is_some_and(|e| self.gunships.owns(e)) {
                     if let Some(spin) = world.physics.rotor_speed(id) {
                         v.rolled = m2_engine::vehicle::rotor_angle(v.rolled, spin, dt);
                     }
@@ -2502,13 +2611,14 @@ impl Game {
                 // it rolls on, slowed by its tyres, and a helicopter's lift
                 // is let go.
                 if driven != Some(i) {
+                    world.physics.set_driver(id, None);
                     world.physics.drive(id, driverless_controls());
                     world.physics.fly(id, 0.0);
                 }
             }
             // The armies' patrols with a foe leave their paths for it.
             split("vehicles: each one's hold and detail");
-            let foes: Vec<_> = self
+            let mut foes: Vec<_> = self
                 .combat
                 .crew_foes(driven.is_some())
                 .into_iter()
@@ -2519,6 +2629,20 @@ impl Game {
                         .is_some_and(|v| self.traffic.patrols(v))
                 })
                 .collect();
+            // And those whose driver the scripts ordered at something
+            // ([`crate::orders`]), before a foe if the order outranks it.
+            for (i, v) in self.scene.vehicles.iter().enumerate() {
+                let of = v.guid.or(v.spot.map(|s| s.0));
+                let told = of.and_then(|g| self.combat.ordered.get(&g));
+                let Some(t) = told.and_then(|o| o.iter().find(|t| t.driver)) else {
+                    continue;
+                };
+                if driven == Some(i) || (foes.iter().any(|f| f.0 == i) && !t.outranks_a_foe()) {
+                    continue;
+                }
+                foes.retain(|f| f.0 != i);
+                foes.push((i, t.at, false));
+            }
             let template_db = &world.index.template_db;
             if let Some(install) = &self.scene.install
                 && self.path_hints.load(install, template_db)
@@ -2589,6 +2713,11 @@ impl Game {
                     Some(id) => world.physics.vehicle_velocity(id),
                     None => p.character.velocity,
                 };
+                // One she took is hers to fly.
+                let taken = p.driving.and_then(|i| self.scene.vehicles.get(i));
+                if let Some(g) = taken.and_then(|v| v.guid.or(v.spot.map(|s| s.0))) {
+                    self.gunships.leave(g);
+                }
                 let mut seed = self.gunships.random();
                 let dropped = self.gunships.fly(
                     &mut world.physics,
@@ -2656,7 +2785,7 @@ impl Game {
             }
             split("vehicles: pursuits and gunships");
             self.paths
-                .drive(&mut world.physics, &self.scene.vehicles, driven, dt);
+                .drive(&mut world.physics, &self.scene.vehicles, driven, &hints, dt);
             let walking = self
                 .scene
                 .player
@@ -3093,8 +3222,10 @@ impl Game {
             .filter_map(|(_, v)| {
                 let faction = v.army()?;
                 let at = physics?.vehicle_transform(v.id?)?;
+                let drivers = &self.scene.people.vehicle_drivers;
                 Some(crate::npc::VehicleSubject {
                     faction,
+                    judged_by: v.guid.map(|g| drivers.get(&g).copied().unwrap_or(g)),
                     at: at.transform_point3(Vec3::Y),
                     visibility: v.spec.tuning.visibility.unwrap_or(200.0),
                     armour: v.spec.tuning.armour.unwrap_or(1),
@@ -3367,9 +3498,13 @@ impl Game {
             crate::spans::time("on foot: vehicles hit her", || {
                 self.combat.vehicles_hit_her(&mut field, dt);
             });
-            world
-                .destroyed
-                .extend(scene.explosives.iter().filter(|e| e.gone).map(|e| e.object));
+            world.destroyed.extend(
+                scene
+                    .explosives
+                    .iter()
+                    .filter(|e| e.gone && e.entity.is_none())
+                    .map(|e| e.object),
+            );
             // The cover service: one spot for each soldier who asked
             // ([`m2_engine::ai_cover`]).
             crate::spans::time("on foot: cover", || {
@@ -3668,12 +3803,18 @@ impl Game {
         let (Some(p), Some(world)) = (scene.particles.as_mut(), scene.world.as_ref()) else {
             return;
         };
+        let mut lit = spawned(&asked, &world.index.template_db);
         let created = p.take(asked, &world.index.template_db);
+        lit.extend(
+            created
+                .iter()
+                .flat_map(|&(id, _)| with_links(id, &world.index.template_db)),
+        );
         // An object whose script sets the light when it activates (a
         // blast's, an air strike's effect) sets it as the satellite bomb's
         // does: the game runs every spawned object's `OnActivate`. One
         // already waiting with the same light isn't doubled.
-        for &(template, _) in &created {
+        for template in lit {
             let light = self
                 .object_lights
                 .entry(template)
@@ -3863,9 +4004,18 @@ impl Game {
         if intent.trigger.support || intent.trigger.support_down || intent.trigger.seat {
             self.combat.counters_shown += 1;
         }
+        let gate = support::Gate {
+            cinematic: self.cinematic,
+            hq: self.in_hq,
+            leaping: her.is_some_and(Player::leaping),
+            carrying: her.is_some_and(|p| p.carrying),
+            subduing: her.is_some_and(|p| p.subduing.is_some()),
+        };
         let call = match her {
             Some(_) => Call {
                 aim_at,
+                no_menu: gate.no_menu(),
+                shut: gate.shut(),
                 menu: intent.trigger.support,
                 menu_down: intent.trigger.support_down,
                 // At the menu or the view, the jump (the pad's A, which
@@ -3974,9 +4124,13 @@ impl Game {
                     self.combat.final_strike(&mut field, at, push);
                 }
             }
-            world
-                .destroyed
-                .extend(scene.explosives.iter().filter(|e| e.gone).map(|e| e.object));
+            world.destroyed.extend(
+                scene
+                    .explosives
+                    .iter()
+                    .filter(|e| e.gone && e.entity.is_none())
+                    .map(|e| e.object),
+            );
         }
     }
 
@@ -4043,9 +4197,24 @@ impl Game {
             if let (Some(reach), Some(push)) = (blasts.iter().map(|b| b.0).reduce(f32::max), push) {
                 blast_loose(world, &mut scene.props, &[push], reach >= combat::BOMB.0);
             }
-            world
-                .destroyed
-                .extend(scene.explosives.iter().filter(|e| e.gone).map(|e| e.object));
+            // They wear down what they reach here: the fight's own look at
+            // what went off ([`hit_world`]) is already over this step, and
+            // the next starts without them.
+            let (wears, later) = strike_blasts(&world.index.template_db, &ids, at);
+            for blast in wears {
+                self.destruction
+                    .blast(world, &mut scene.props, scene.install.as_ref(), blast);
+            }
+            for (after, blast) in later {
+                self.combat.set_off_after(at, after, blast);
+            }
+            world.destroyed.extend(
+                scene
+                    .explosives
+                    .iter()
+                    .filter(|e| e.gone && e.entity.is_none())
+                    .map(|e| e.object),
+            );
         }
     }
 
@@ -4082,6 +4251,9 @@ impl Game {
     /// Not ported: the hidden list's reset (0x8220A6E8; the alpha hides no
     /// dead objects that way). Logs what went.
     pub fn reset_for_load(&mut self) {
+        // The scripts that put it up are gone with the load.
+        self.arrival = None;
+        self.stopped = false;
         let chased = self.scene.people.pursuit.len();
         self.scene.people.pursuit.clear();
         self.support.shake.reset();
@@ -4638,13 +4810,13 @@ impl Game {
     /// boats float by their own hulls here ([`m2_engine::Physics`]'s
     /// boats) and are left to them.
     fn sink(&mut self, dt: f32) {
-        use m2_engine::durability::{SINK_SHARE, submerged_share};
+        use m2_engine::durability::SINK_SHARE;
         let Some(world) = &mut self.scene.world else {
             return;
         };
-        let Some(sea) = world.physics.water() else {
+        if world.physics.water().is_none() {
             return;
-        };
+        }
         let mut sinking = Vec::new();
         for (i, v) in self.scene.vehicles.iter().enumerate() {
             if v.spec.is_boat() {
@@ -4656,28 +4828,7 @@ impl Game {
             let Some(at) = world.physics.vehicle_transform(id) else {
                 continue;
             };
-            let (lo, hi) = v.spec.bounds;
-            let (mut bottom, mut top) = (f32::MAX, f32::MIN);
-            for x in [lo.x, hi.x] {
-                for y in [lo.y, hi.y] {
-                    for z in [lo.z, hi.z] {
-                        let y = at.transform_point3(Vec3::new(x, y, z)).y;
-                        bottom = bottom.min(y);
-                        top = top.max(y);
-                    }
-                }
-            }
-            // The 360 first asks whether its bottom is under the sea's
-            // first wave there at all ([`m2_engine::sea::below`],
-            // 0x821A7DD0); inferred: from its box's bottom under its
-            // middle.
-            let middle = at.transform_point3((lo + hi) * 0.5);
-            let clock = world.physics.time();
-            let share = if m2_engine::sea::below(sea, middle.x, bottom, middle.z, clock) {
-                submerged_share(bottom, top, sea)
-            } else {
-                0.0
-            };
+            let share = under_water(&world.physics, v, at);
             // A helicopter's rotor reads the same share (its water
             // action's, 0x821A2010: over a quarter, it is in the water).
             if v.spec.is_helicopter() {
@@ -4907,6 +5058,12 @@ impl Game {
     }
 
     /// Where the world streams around.
+    /// Whether vehicle `i` stands in the water: a quarter or more of its
+    /// box under it, counting towards its sinking, or sunk ([`Game::sink`]).
+    pub fn vehicle_in_water(&self, i: usize) -> bool {
+        self.in_water.contains_key(&i) || self.sunk.contains(&i)
+    }
+
     /// Steps the foliage-push sources ([`m2_engine::foliage_push`]): her
     /// and the people on foot (`PersonPush`, 5 m), each helicopter by its
     /// rotor over its ground point (`HeliPush`, 40 m), then each prop with
@@ -5848,6 +6005,15 @@ impl Game {
             self.winches.detach(&mut world.physics, body);
             eprintln!("winch: the delivery's {body:?} lets its cargo go");
         }
+        let lengths: std::collections::HashMap<_, _> = self
+            .scene
+            .flights
+            .winch_bodies()
+            .into_iter()
+            .filter_map(|(id, _, _)| Some((id, self.winches.length(id)?)))
+            .collect();
+        self.scene.flights.winch_lengths = lengths;
+        self.pickups_hook_on();
         let bodies: Vec<m2_engine::VehicleId> = self
             .scene
             .flights
@@ -5873,7 +6039,8 @@ impl Game {
                     .physics
                     .add_vehicle_turned(&self.scene.vehicles[i].spec, at, turn);
                 self.scene.vehicles[i].id = Some(id);
-                let cargo = self.winch_cargo().into_iter().find(|c| c.id == id);
+                let load = crate::winches::Load::Vehicle(id);
+                let cargo = self.winch_cargo().into_iter().find(|c| c.id == load);
                 let Some(world) = self.scene.world.as_mut() else {
                     return;
                 };
@@ -5916,6 +6083,85 @@ impl Game {
             self.scene.flights.set_cable_places(&world.physics);
         }
     }
+
+    /// The helicopters sent to pick something up (the scripts' `Pickup`
+    /// goal): where each one's hook hangs is told to its pilot, and what
+    /// it came for is hooked once its magnet would take it (0x82197710).
+    /// Standing, it was fixed in the world; hooked, it is a loose body.
+    fn pickups_hook_on(&mut self) {
+        let Some(world) = self.scene.world.as_mut() else {
+            return;
+        };
+        let flights = &mut self.scene.flights;
+        flights.hooks = (flights.winch_bodies().into_iter())
+            .filter_map(|(id, _, _)| Some((id, self.winches.hook(&world.physics, id)?)))
+            .collect();
+        for r in flights.reaching() {
+            let top = r.place.transform_point3(r.hook);
+            if !self.winches.magnet_takes(&world.physics, r.body, top) {
+                continue;
+            }
+            let id = world.physics.add_prop_body(&r.piece, r.place, false);
+            if self
+                .winches
+                .attach_body(&mut world.physics, r.body, id, r.hook)
+            {
+                self.scene.props.hide(&mut world.physics, [r.guid]);
+                flights.took(r.body, r.guid, id);
+                eprintln!(
+                    "pickup: the magnet takes {:#x} at {top:.1}, {:.0} kg",
+                    r.guid, r.piece.mass
+                );
+            } else {
+                world.physics.remove_debris(id);
+            }
+        }
+    }
+
+    /// The props near the hooks whose magnets look now, with their
+    /// `ConnectPoint`s' nodes: but for what a flight was sent to pick up,
+    /// which it hooks itself ([`pickups_hook_on`](Self::pickups_hook_on)).
+    fn winch_props(&mut self) -> Vec<crate::winches::Cargo> {
+        let (Some(source), Some(world)) = (self.scene.source.as_mut(), self.scene.world.as_mut())
+        else {
+            return Vec::new();
+        };
+        let sought = self.scene.flights.sought();
+        let searches = self.winches.searches(&world.physics);
+        for &(at, reach) in &searches {
+            (self.scene.props).free_whole(&mut world.physics, at, reach, &sought);
+        }
+        let db = &world.index.template_db;
+        let mut near: Vec<crate::props::LoadNear> = (searches.iter())
+            .flat_map(|&(at, reach)| self.scene.props.loads_near(&world.physics, at, reach))
+            .filter(|l| !sought.contains(&l.entity))
+            .collect();
+        near.sort_unstable_by_key(|l| l.entity);
+        near.dedup_by_key(|l| l.entity);
+        near.into_iter()
+            .map(|l| {
+                let name = db.names.get(&l.template).map_or("", String::as_str);
+                let points = db.connect_points_for(name, l.model);
+                let nodes = if points.is_empty() {
+                    &[][..]
+                } else {
+                    self.winches
+                        .nodes(l.model, || crate::hijack::nodes(source, l.model))
+                };
+                let at = |bone| {
+                    let (_, at) = nodes.iter().find(|(n, _)| *n == bone)?;
+                    Some(l.from_model.transform_point3(*at))
+                };
+                crate::winches::Cargo {
+                    id: crate::winches::Load::Prop(l.entity, l.body),
+                    points: points.iter().map(|&p| (p, at(p.bone))).collect(),
+                    carriable: true,
+                }
+            })
+            .collect()
+    }
+
+    /// The vehicles in play as a winch might take them.
     pub fn winch_cargo(&mut self) -> Vec<crate::winches::Cargo> {
         let (Some(source), Some(world)) = (self.scene.source.as_mut(), self.scene.world.as_ref())
         else {
@@ -5935,7 +6181,7 @@ impl Game {
                         .nodes(v.spec.model, || crate::hijack::nodes(source, v.spec.model))
                 };
                 Some(crate::winches::Cargo {
-                    id,
+                    id: crate::winches::Load::Vehicle(id),
                     points: points
                         .iter()
                         .map(|&p| {
@@ -6922,6 +7168,29 @@ fn blast_light(db: &Templates, name: &str) -> Option<(f32, ScriptAtmosphere)> {
     template_light(db, db.id(name)?)
 }
 
+/// The templates the effects `asked` bring into being as blasts and shots
+/// ([`FxTemplate::Id`](combat::FxTemplate::Id)), each with what its links
+/// bring into being with it. One its source keeps asking for isn't counted.
+fn spawned(asked: &[combat::GameFx], db: &Templates) -> Vec<u32> {
+    asked
+        .iter()
+        .filter(|fx| fx.hold.is_none())
+        .filter_map(|fx| match fx.template {
+            combat::FxTemplate::Id(id) => Some(id),
+            _ => None,
+        })
+        .flat_map(|id| with_links(id, db))
+        .collect()
+}
+
+/// Template `id` and what its links bring into being with it.
+fn with_links(id: u32, db: &Templates) -> Vec<u32> {
+    crate::particles::link_tree(id, &db.links)
+        .into_iter()
+        .map(|(child, _)| child)
+        .collect()
+}
+
 /// What the script of template `id` does to the light when its object
 /// comes into being, if it does ([`m2_game::atmosphere_script`]): seconds
 /// until, and the light. A script the light's runner can't run (most
@@ -7045,6 +7314,29 @@ fn own_column_line(
             b.radius
         )
     })
+}
+
+/// What ordnance leaving the explosions `ids` at `at` does to what
+/// stands there: each one's blast, pushing with the strongest of them, and
+/// what their timers set off after (seconds, and the blast: the satellite
+/// bomb's and the cruise missile's final strike, 2 s on).
+fn strike_blasts(
+    db: &Templates,
+    ids: &[u32],
+    at: Vec3,
+) -> (Vec<Blast>, Vec<(f32, m2_engine::weapons::Blast)>) {
+    let wears = ids
+        .iter()
+        .filter_map(|id| Some(of_explosion(*db.explosions.get(id)?, at)))
+        .collect();
+    let later = ids
+        .iter()
+        .filter_map(|id| {
+            let timer = db.ordnance.timers.get(id)?;
+            Some((timer.seconds, crate::mines::blast_of(db, timer.spawns?)?))
+        })
+        .collect();
+    (crate::destruct::together(wears), later)
 }
 
 /// The air strike bomb's blasts going off at `at`: its explosion and its
@@ -7333,6 +7625,34 @@ fn exhaust_smoke(
                 surface: None,
             });
         }
+    }
+}
+
+/// How much of vehicle `v`'s box, standing at `at`, is under the sea, 0
+/// to 1 (none without a sea).
+pub(crate) fn under_water(physics: &Physics, v: &ParkedVehicle, at: Mat4) -> f32 {
+    let Some(sea) = physics.water() else {
+        return 0.0;
+    };
+    let (lo, hi) = v.spec.bounds;
+    let (mut bottom, mut top) = (f32::MAX, f32::MIN);
+    for x in [lo.x, hi.x] {
+        for y in [lo.y, hi.y] {
+            for z in [lo.z, hi.z] {
+                let y = at.transform_point3(Vec3::new(x, y, z)).y;
+                bottom = bottom.min(y);
+                top = top.max(y);
+            }
+        }
+    }
+    // The 360 first asks whether its bottom is under the sea's first wave
+    // there at all ([`m2_engine::sea::below`], 0x821A7DD0); inferred: from
+    // its box's bottom under its middle.
+    let middle = at.transform_point3((lo + hi) * 0.5);
+    if m2_engine::sea::below(sea, middle.x, bottom, middle.z, physics.time()) {
+        m2_engine::durability::submerged_share(bottom, top, sea)
+    } else {
+        0.0
     }
 }
 
@@ -8156,12 +8476,21 @@ fn put_out(
     }
 }
 
-/// Whether a vehicle of catalogue kind `kind` has a seat to get into: not
-/// a trailer (ChiCon003's `civ_veh_trailer_flatbed`, kind `trailer`, was
-/// got into for the M2A3 it carries, and "driven" stuck for 3,200 s).
-/// Invented: the trailer's model has no seat the alpha reads.
-fn can_sit_in(kind: &str) -> bool {
-    kind != "trailer"
+/// Whether vehicle `spec` can be got into at all: not one whose template
+/// has seats but no `Entrance`.
+///
+/// From the 360 code (0x82440F30): the use key looks through the vehicles'
+/// entrances, so a vehicle without any is never offered. From samples: 11
+/// of the 959 vehicle templates have none: the trailers (Fuel, Box,
+/// Flatbed, Opentop, Civ Fueltrailer), two emplaced guns (manned by their
+/// own path), a table and a fence. A trailer's catalogue kind is refused
+/// without a template too (invented: that kind has no seat to read then).
+pub(crate) fn can_get_into(spec: &VehicleSpec) -> bool {
+    spec.kind != "trailer"
+        && !spec
+            .seating
+            .as_deref()
+            .is_some_and(|s| s.entrances.is_empty())
 }
 
 /// Where [`entrance_pick`] numbers the ladder ends it picks from.
@@ -8369,8 +8698,7 @@ fn usable<'a>(
     vehicles
         .iter()
         .enumerate()
-        .filter(|(_, v)| !v.wrecked && can_sit_in(&v.spec.kind))
-        .filter(|(_, v)| !v.wrecked && can_sit_in(&v.spec.kind))
+        .filter(|(_, v)| !v.wrecked && can_get_into(&v.spec))
         // Crewed, one with an action hijack is taken only by it (playtest
         // 5: the villa's tank, whose scripts make it usable by the hijack
         // alone, `Vehicle.Usable(tank, false)`, was got into at a press).
@@ -8423,21 +8751,47 @@ fn door_out(at: Mat4, spec: &VehicleSpec) -> Vec3 {
 /// over water
 /// deeper than she can stand in ([`WADE`]); the autoplay waits for it
 /// (the player may get out anywhere, and swims).
-/// How far down from `v` the first thing under it lies, metres; `None`
-/// past [`HEIGHT_REACH`] or with `v` not in the world. Stands in for the
-/// two heights the 360's helicopter physics keeps (`+0x158`, `+0x160`),
-/// which were not traced (inferred).
+/// How high `v` is, as the 360's helicopter physics keeps it and the
+/// bail-out prompt reads it (0x8242FA70: the lesser of its +0x158 and
+/// +0x160): its height over the ground or the water under it, whichever
+/// is higher (+0x158, 0x82194CC0), or the way down to the first thing
+/// under it within [`HEIGHT_RAY`] if less (+0x160, 0x8218C7A0; nothing
+/// in reach counts as no limit). `None` with `v` not in the world.
+/// Inferred: the ground under it is the first fixed thing (the 360 asks
+/// the terrain).
 fn height_above(physics: &Physics, v: &ParkedVehicle) -> Option<f32> {
     let id = v.id?;
     let at = physics.vehicle_transform(id)?.w_axis.truncate();
-    physics
-        .cast_ray_past(at, Vec3::NEG_Y, HEIGHT_REACH, id)
-        .map(|(d, _)| d)
+    Some(heli_height(
+        physics
+            .cast_ray_fixed(at, Vec3::NEG_Y, GROUND_PROBE)
+            .map(|(d, _)| at.y - d),
+        physics.water(),
+        at.y,
+        physics
+            .cast_ray_past(at, Vec3::NEG_Y, HEIGHT_RAY, id)
+            .map(|(d, _)| d),
+    ))
 }
 
-/// How far down [`height_above`] looks, metres (Invented: well past the
-/// 5 m the bail-out prompt asks at).
-const HEIGHT_REACH: f32 = 50.0;
+/// The helicopter's height from what lies under it at `y`: the `ground`
+/// and `water` heights there (if any) and the `ray`'s way down (if it met
+/// something): the lesser of `y` over the higher of the two surfaces and
+/// the ray's.
+fn heli_height(ground: Option<f32>, water: Option<f32>, y: f32, ray: Option<f32>) -> f32 {
+    let surface = match (ground, water) {
+        (Some(g), Some(w)) => g.max(w),
+        (g, w) => g.or(w).unwrap_or(-GROUND_PROBE),
+    };
+    (y - surface).min(ray.unwrap_or(f32::MAX))
+}
+
+/// How far down the helicopter's ray looks, metres (0x8218C7A0:
+/// 0x820BB204).
+const HEIGHT_RAY: f32 = 20.0;
+/// How far down the ground is looked for; nothing found, it is taken
+/// this far down (the 360's ground probe, 0x82194CC0: 0x820F8D18).
+const GROUND_PROBE: f32 = 4096.0;
 
 /// Where vehicle `v`'s entrance `entrance` is, world space (its middle
 /// without one); `None` with `v` not in the world.
@@ -8562,9 +8916,9 @@ fn clear_point(physics: &Physics, v: &ParkedVehicle, at: Mat4) -> Option<Vec3> {
 
 /// Her way out of `v` (standing at `at`) from `her_seat` (else the
 /// driver's): the exit point by its entrance, if it lies outside the hull,
-/// and whether the way there is blocked. The 360 sweeps her capsule (0.4
-/// m, 0.6 to 1.8 m up) from her seat to the hardpoint (0x8229AC90); here
-/// one ray at 1.2 m.
+/// and whether the way there is blocked: her capsule (0.4 m round, 0.6 to
+/// 1.8 m up) swept from her seat to it meets something other than the
+/// vehicle (0x8229AC90).
 fn exit_way(
     physics: &Physics,
     v: &ParkedVehicle,
@@ -8581,9 +8935,9 @@ fn exit_way(
     let local = local.filter(|p| !(lo.x..=hi.x).contains(&p.x) || !(lo.z..=hi.z).contains(&p.z));
     let place = local.map(|p| at.transform_point3(p));
     let blocked = place.zip(v.id).is_some_and(|(to, id)| {
-        let from = at.transform_point3(v.spec.seat.unwrap_or(Vec3::ZERO)) + Vec3::Y * 1.2;
-        let way = to + Vec3::Y * 1.2 - from;
-        physics.cast_ray_past(from, way, way.length(), id).is_some()
+        let from = at.transform_point3(v.spec.seat.unwrap_or(Vec3::ZERO));
+        let (r, low, high) = EXIT_CAPSULE;
+        physics.capsule_blocked_past(from, to, r, (low, high), Some(id))
     });
     (place, blocked)
 }
@@ -8623,7 +8977,7 @@ pub(crate) fn death_exit(
     // counted (its query passes no body to skip), so a seat inside a cab
     // always is; then she goes out by her exit path (0x822A13D0), else
     // stays where she is. The way to her door as before besides.
-    let blocked = seat_in_hull(&v.spec) || exit_way(physics, v, None, at).1;
+    let blocked = seat_in_hull(physics, Some(id), at, &v.spec) || exit_way(physics, v, None, at).1;
     let place = if blocked {
         door_out(at, &v.spec)
     } else {
@@ -8650,15 +9004,24 @@ pub(crate) fn death_exit(
 /// The character capsule the 360's death exit casts where a rider sits
 /// (0x8229AC90): radius 0.4 m (0x82B7C0F0), from 0.6 m (0x82B7C0E8) to
 /// 1.8 m (0x82B7C0EC) up from her feet.
-const EXIT_CAPSULE: (f32, f32, f32) = (0.4, 0.6, 1.8);
+pub(crate) const EXIT_CAPSULE: (f32, f32, f32) = (0.4, 0.6, 1.8);
 
-/// Whether a rider's capsule at the vehicle's seat ([`EXIT_CAPSULE`],
-/// model space, her feet at the seat) meets its hull box: as the 360's
-/// cast meets the cab she sits in. Inferred: the hull box stands for the
-/// vehicle's collision shapes.
-pub(crate) fn seat_in_hull(spec: &VehicleSpec) -> bool {
+/// Whether a rider's capsule at vehicle `id`'s seat ([`EXIT_CAPSULE`],
+/// her feet at the seat, the vehicle standing at `at`) meets anything,
+/// its own collision shapes included, as the 360's cast meets the cab
+/// she sits in. Without a body, its hull box (model space) is asked.
+pub(crate) fn seat_in_hull(
+    physics: &Physics,
+    id: Option<m2_engine::VehicleId>,
+    at: Mat4,
+    spec: &VehicleSpec,
+) -> bool {
     let (r, low, high) = EXIT_CAPSULE;
     let seat = spec.seat.unwrap_or(Vec3::ZERO);
+    if id.is_some_and(|id| physics.vehicle_transform(id).is_some()) {
+        let feet = at.transform_point3(seat);
+        return physics.capsule_blocked_past(feet, feet, r, (low, high), None);
+    }
     let (lo, hi) = spec.hull;
     // The capsule's axis, from (low + r) to (high - r) up, sampled.
     (0..=8).any(|k| {
@@ -8756,6 +9119,43 @@ fn entrance_blocked(
 
 /// Where seat `seat` (`SeatLink` name) of `v` is, world space, and the
 /// way the vehicle faces (yaw): its `SeatLink` hardpoint node.
+/// How long after standing up aboard she is watched ([`deck_verdict`]).
+pub const DECK_WATCH: f32 = 5.0;
+
+/// Whether she stayed on the deck she was stood up on, `t` seconds after
+/// (log only): off it the moment she swims; on it at [`DECK_WATCH`]
+/// seconds, or when she takes a seat again after a second or more, if she
+/// stands on it then (her feet more than half a metre up on the boat:
+/// the Piranha's deck is 1.06 m, its waterline about 0); else still
+/// watched (`None`). A seat taken within the first second says nothing.
+pub fn deck_verdict(
+    t: f32,
+    swimming: bool,
+    grounded: bool,
+    feet_up_on_it: Option<f32>,
+    seated: bool,
+) -> Option<&'static str> {
+    if swimming {
+        return Some("off its deck: she swims");
+    }
+    let on_deck = feet_up_on_it.is_some_and(|y| y > 0.5);
+    if seated {
+        return Some(if t >= 1.0 {
+            "still on its deck, seated again"
+        } else {
+            "seated again at once"
+        });
+    }
+    if t < DECK_WATCH {
+        return None;
+    }
+    Some(if grounded && on_deck {
+        "still on its deck"
+    } else {
+        "off its deck"
+    })
+}
+
 fn seat_place(physics: &Physics, v: &ParkedVehicle, seat: Option<u32>) -> Option<(Vec3, f32)> {
     let s = v.spec.seating.as_deref()?;
     let hardpoint = s.seats[s.seat(seat?)?].hardpoint?;
@@ -8859,6 +9259,7 @@ pub(crate) fn get_out(
             local.to_array()
         );
     }
+    player.out_of_the_vehicle();
     player.driving = None;
     player.chase_target = None;
 }
@@ -9010,8 +9411,121 @@ fn release_turrets(
     }
 }
 
+/// What her gun's scope does this frame ([`Game::aim_lens`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ScopeNext {
+    Keep,
+    Up(m2_engine::binocular_camera::ZoomParams),
+    Down,
+}
+
+/// Her scope's next state, from the 360 code: a press of the right stick
+/// (pad action 22, the on-foot input 0x824333E0) raises the scope with
+/// the primary gun's scope record (0x8243AC38, the binocular mode layer
+/// 0x820ECBA8 flagged as a sniper's); in that layer the same press lowers
+/// it (0x82442D00), and so does her reload starting (`Weapon_StartReload`
+/// 0x822857B0 posts message 0xE8B72721, which `Binoculars_Update`
+/// 0x824432E0 takes as the end). `scope`: the gun in hand's scope record;
+/// `up`: the one up now. `free`: on foot, standing, landed and not in a
+/// support call or the PDA, as for the binoculars (inferred: the 360's
+/// gate reads other flags, 0x824333E0's +0x4E9, +0x18C and store
+/// 0x83656558's +4, not mapped to the port's). A gun changed lowers it.
+pub fn scope_next(
+    scope: Option<m2_engine::binocular_camera::ZoomParams>,
+    up: Option<m2_engine::binocular_camera::ZoomParams>,
+    press: bool,
+    free: bool,
+    reloading: bool,
+) -> ScopeNext {
+    match (scope, up) {
+        (Some(s), Some(u)) if s == u && !press && free && !reloading => ScopeNext::Keep,
+        (Some(s), None) if press && free && !reloading => ScopeNext::Up(s),
+        (_, None) => ScopeNext::Keep,
+        _ => ScopeNext::Down,
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_deck_watch_says_whether_she_stayed_on_the_deck() {
+        use super::{DECK_WATCH, deck_verdict};
+        // Standing on the Piranha's deck (1.06 m): watched, then on it.
+        assert_eq!(deck_verdict(1.0, false, true, Some(1.06), false), None);
+        assert_eq!(
+            deck_verdict(DECK_WATCH, false, true, Some(1.06), false),
+            Some("still on its deck")
+        );
+        // In the water: off it at once.
+        assert_eq!(
+            deck_verdict(0.5, true, false, Some(-0.4), false),
+            Some("off its deck: she swims")
+        );
+        // Fallen to the waterline or still falling at the end: off it.
+        assert_eq!(
+            deck_verdict(DECK_WATCH, false, true, Some(0.1), false),
+            Some("off its deck")
+        );
+        assert_eq!(
+            deck_verdict(DECK_WATCH, false, false, Some(1.06), false),
+            Some("off its deck")
+        );
+        // Walked to the wheel and sat: on it.
+        assert_eq!(
+            deck_verdict(2.0, false, true, Some(0.9), true),
+            Some("still on its deck, seated again")
+        );
+        assert_eq!(
+            deck_verdict(0.2, false, true, Some(0.9), true),
+            Some("seated again at once")
+        );
+    }
+
+    /// A scripted move, however far, raises no loading screen by itself
+    /// (0x8232F1D8); it counts as a placement.
+    #[test]
+    fn a_far_move_is_only_a_move() {
+        let mut backend = m2_render::NullBackend::new();
+        let scene = Scene::new(&mut backend).unwrap();
+        let mut game = Game::new(scene, FlyCamera::looking_at(Vec3::ZERO, Vec3::Z));
+        let before = game.placements;
+        game.teleported();
+        assert_eq!(game.arrival, None);
+        assert_eq!(game.placements, before + 1);
+    }
+
+    /// 0x83133EEB: while the scripts wait for the streaming no game time
+    /// passes; the loading screen's own time does.
+    #[test]
+    fn the_loading_screens_time_runs_while_the_world_stands() {
+        let mut backend = m2_render::NullBackend::new();
+        let scene = Scene::new(&mut backend).unwrap();
+        let mut game = Game::new(scene, FlyCamera::looking_at(Vec3::ZERO, Vec3::Z));
+        game.arrival = Some(0.0);
+        game.stopped = true;
+        game.step(Intent::default(), 0.5);
+        assert_eq!(game.arrival, Some(0.5));
+        game.stopped = false;
+        game.step(Intent::default(), 0.5);
+        assert_eq!(game.arrival, Some(1.0));
+    }
+
+    /// #809's 11-27 PmcCon031: the flung R90 lay on the water and sank
+    /// under her. A vehicle counting towards its sinking, or sunk, is in
+    /// the water; one on land isn't.
+    #[test]
+    fn a_vehicle_in_the_water_says_so() {
+        let mut backend = m2_render::NullBackend::new();
+        let scene = Scene::new(&mut backend).unwrap();
+        let mut game = Game::new(scene, FlyCamera::looking_at(Vec3::ZERO, Vec3::Z));
+        assert!(!game.vehicle_in_water(3));
+        game.in_water.insert(3, 1.0);
+        assert!(game.vehicle_in_water(3));
+        game.in_water.remove(&3);
+        game.sunk.insert(3);
+        assert!(game.vehicle_in_water(3));
+        assert!(!game.vehicle_in_water(4));
+    }
 
     #[test]
     fn vehicles_are_not_parked_against_a_rock() {
@@ -9059,6 +9573,59 @@ mod tests {
             Vec3::new(-1.0, 0.0, 0.0),
             turned
         ));
+    }
+
+    // 0x824333E0, 0x82442D00, 0x824432E0: the right stick's press raises
+    // her scope and lowers it; a reload starting, or the gun changed,
+    // lowers it; aiming alone does not raise it.
+    #[test]
+    fn the_scope_comes_up_and_down_on_its_press() {
+        use m2_engine::binocular_camera::ZoomParams;
+        let a = ZoomParams {
+            start: 4.0,
+            min: 2.0,
+            max: 8.0,
+            rate: 2.0,
+            continuous: false,
+        };
+        let b = ZoomParams { start: 2.0, ..a };
+        assert_eq!(
+            scope_next(Some(a), None, false, true, false),
+            ScopeNext::Keep
+        );
+        assert_eq!(
+            scope_next(Some(a), None, true, true, false),
+            ScopeNext::Up(a)
+        );
+        assert_eq!(
+            scope_next(Some(a), None, true, false, false),
+            ScopeNext::Keep
+        );
+        assert_eq!(scope_next(None, None, true, true, false), ScopeNext::Keep);
+        assert_eq!(
+            scope_next(Some(a), Some(a), false, true, false),
+            ScopeNext::Keep
+        );
+        assert_eq!(
+            scope_next(Some(a), Some(a), true, true, false),
+            ScopeNext::Down
+        );
+        assert_eq!(
+            scope_next(Some(a), Some(a), false, true, true),
+            ScopeNext::Down
+        );
+        assert_eq!(
+            scope_next(Some(b), Some(a), false, true, false),
+            ScopeNext::Down
+        );
+        assert_eq!(
+            scope_next(None, Some(a), false, true, false),
+            ScopeNext::Down
+        );
+        assert_eq!(
+            scope_next(Some(a), Some(a), false, false, false),
+            ScopeNext::Down
+        );
     }
 
     // A retry load takes the wrecks' chunks with the rest of the
@@ -9398,6 +9965,19 @@ mod tests {
         ));
     }
 
+    // The bail-out prompt's height (0x8242FA70): the lesser of the height
+    // over the ground or water and the 20 m ray's.
+    #[test]
+    fn a_helicopter_s_height_is_the_lesser_of_its_two() {
+        use super::heli_height;
+        // 30 m over the ground, over a roof 12 m down.
+        assert_eq!(heli_height(Some(0.0), None, 30.0, Some(12.0)), 12.0);
+        // Over the sea, deeper than the ground.
+        assert_eq!(heli_height(Some(-10.0), Some(0.0), 8.0, None), 8.0);
+        // Nothing under it within 20 m: its height over the ground.
+        assert_eq!(heli_height(Some(5.0), None, 45.0, None), 40.0);
+    }
+
     // A rider sat inside a cab is blocked as the 360's capsule cast finds
     // her (0x8229AC90 meets the cab) and goes out at her door, outside the
     // vehicle's box; one sat over an open bed's edge is not.
@@ -9409,7 +9989,8 @@ mod tests {
         spec.bounds = spec.hull;
         spec.seat = Some(Vec3::new(0.4, 0.3, 0.5));
         spec.door = Some(Vec3::new(1.0, 0.0, 0.3));
-        assert!(super::seat_in_hull(&spec));
+        let none = m2_engine::Physics::new();
+        assert!(super::seat_in_hull(&none, None, Mat4::IDENTITY, &spec));
         let out = super::door_out(Mat4::IDENTITY, &spec);
         let (lo, hi) = spec.bounds;
         let inside = (lo.x..=hi.x).contains(&out.x) && (lo.z..=hi.z).contains(&out.z);
@@ -9417,7 +9998,7 @@ mod tests {
         assert!(out.x > hi.x + 0.5, "{out}");
         // A seat well clear of the box (a bike's, out over its side).
         spec.seat = Some(Vec3::new(2.0, 2.5, 0.0));
-        assert!(!super::seat_in_hull(&spec));
+        assert!(!super::seat_in_hull(&none, None, Mat4::IDENTITY, &spec));
     }
 
     #[test]
@@ -9443,10 +10024,25 @@ mod tests {
     }
 
     #[test]
-    fn a_trailer_is_not_got_into() {
-        assert!(!super::can_sit_in("trailer"));
-        assert!(super::can_sit_in("tank"));
-        assert!(super::can_sit_in("car"));
+    fn a_vehicle_without_entrances_is_not_got_into() {
+        use m2_engine::seats::VehicleSeats;
+        let mut spec = crate::npc::tests::tank(m2_engine::tuning::VehicleTuning::default());
+        assert!(spec.seating.is_none() && super::can_get_into(&spec));
+        // A trailer by its catalogue kind.
+        spec.kind = "trailer".into();
+        assert!(!super::can_get_into(&spec));
+        // OilCon001's Fuel Trailer: another kind, a seat, no entrance.
+        spec.kind = "truck".into();
+        let mut seats = VehicleSeats::default();
+        spec.seating = Some(std::sync::Arc::new(seats.clone()));
+        assert!(!super::can_get_into(&spec));
+        seats.entrances.push(m2_engine::seats::Entrance {
+            name: 1,
+            hardpoint: None,
+            params: m2_engine::seats::EntranceParams::default(),
+        });
+        spec.seating = Some(std::sync::Arc::new(seats));
+        assert!(super::can_get_into(&spec));
     }
 
     #[test]
@@ -9678,6 +10274,32 @@ mod tests {
         assert_eq!(her_sound_key(&db, "Jennifer"), 0);
     }
 
+    /// The nuke's blast went off by its template's id and its script's
+    /// light was never set.
+    #[test]
+    fn a_blast_and_what_it_links_to_are_spawned_for_their_lights() {
+        let mut db = m2_engine::Templates::default();
+        let link = |child| m2_engine::lights::Link {
+            child,
+            offset: Vec3::ZERO,
+        };
+        db.links.insert(7, vec![link(8)]);
+        let fx = |template, hold| combat::GameFx {
+            template,
+            at: Vec3::ZERO,
+            hold,
+            turn: None,
+            owner: None,
+            surface: None,
+        };
+        let asked = [
+            fx(combat::FxTemplate::Id(7), None),
+            fx(combat::FxTemplate::Id(9), Some(1)),
+            fx(combat::FxTemplate::Name("x".into()), None),
+        ];
+        assert_eq!(spawned(&asked, &db), [7, 8]);
+    }
+
     #[test]
     fn a_round_is_heard_by_its_own_sound_key_else_its_ammunitions() {
         let mut db = m2_engine::Templates::default();
@@ -9711,13 +10333,17 @@ mod tests {
     }
 
     #[test]
-    fn an_arrival_loads_until_its_place_is_in_or_its_time_is_up() {
-        // Not before the least time, even with everything in.
-        assert!(!arrived(ARRIVAL_MIN - 0.1, true));
-        assert!(arrived(ARRIVAL_MIN, true));
-        // Still loading: up until the cap.
-        assert!(!arrived(ARRIVAL_CAP - 0.1, false));
-        assert!(arrived(ARRIVAL_CAP, false));
+    fn the_scripts_screen_stays_till_they_take_it_down() {
+        let mut backend = m2_render::NullBackend::new();
+        let scene = Scene::new(&mut backend).unwrap();
+        let mut game = Game::new(scene, FlyCamera::looking_at(Vec3::ZERO, Vec3::Z));
+        game.arrival = Some(0.0);
+        // Through the fades before the move, with nothing loading.
+        game.arrive(5.0);
+        assert!(game.arrival.is_some());
+        // However long: no limit of the port's own.
+        game.arrive(SCREEN_STUCK);
+        assert!(game.arrival.is_some());
     }
 
     #[test]
@@ -9856,6 +10482,83 @@ mod tests {
             assert_eq!(kinds(&b), kinds(&rpg), "{of:?}");
         }
         assert!(went_off_blasts(&db, at, Some(combat::Blasted::Named(combat::fx::BOMB))).is_none());
+    }
+
+    // The satellite bomb: its explosion (150 to a `Building` row, which
+    // takes 1.5 of `ExplosionLarge`) and, 2 s on, its final strike (750 at
+    // the heart), so a tower of 4000 health falls to the fifth.
+    #[test]
+    fn a_strikes_bomb_wears_what_it_hits_and_strikes_again() {
+        let mut db = Templates::default();
+        let large = m2_assets::name_hash("ExplosionLarge");
+        let e = |radius, damage, least, kind| Explosion {
+            radius,
+            damage,
+            least,
+            force: 300.0,
+            kind,
+        };
+        let (bomb, frag, last) = (1, 2, 3);
+        db.explosions.insert(bomb, e(20.0, 100.0, 100.0, large));
+        db.explosions.insert(
+            frag,
+            e(50.0, 300.0, 40.0, m2_assets::name_hash("BulletLarge")),
+        );
+        db.explosions.insert(last, e(2.0, 500.0, 150.0, large));
+        db.ordnance.timers.insert(
+            bomb,
+            m2_engine::ordnance::TimerInfo {
+                seconds: 2.0,
+                spawns: Some(last),
+                removes: false,
+            },
+        );
+        let at = Vec3::new(-1033.3, 109.2, 977.0);
+        let (wears, later) = strike_blasts(&db, &[bomb, frag], at);
+        assert_eq!(wears.len(), 2);
+        assert!(wears.iter().all(|b| b.at == at));
+        let [(after, strike)] = later[..] else {
+            panic!("{} later", later.len())
+        };
+        assert_eq!((after, strike.template), (2.0, last));
+        let building = |kind| if kind == large { 1.5 } else { 0.0 };
+        let hit: f32 = wears
+            .iter()
+            .map(|b| b.at_distance(0.0) * building(b.kind))
+            .sum::<f32>()
+            + strike.damage_at(0.0) * building(strike.key.unwrap());
+        assert_eq!(hit, 900.0);
+        assert_eq!((4000.0 / hit).ceil(), 5.0);
+    }
+
+    // ChiCon001's apartment block (2000 health, a 64 m long box): a bunker
+    // buster that hit its end, 32 m from its place, set off its second
+    // stage there (10 of the `Building` row's `BunkerBuster`). It falls to
+    // that, and not to the aftershock's final strike alone (750).
+    #[test]
+    fn a_bunker_buster_on_a_buildings_end_brings_it_down() {
+        let place = Vec3::new(-2780.9, -0.65, 301.0);
+        let turned = Quat::from_xyzw(0.0, 0.250_683_43, 0.0, 0.968_069_14);
+        let (lo, hi) = (Vec3::new(-32.0, 0.0, -11.0), Vec3::new(32.0, 52.0, 15.0));
+        let hit = |at: Vec3, radius, damage, least, cell: f32| {
+            let e = Explosion {
+                radius,
+                damage,
+                least,
+                force: 300.0,
+                kind: 0,
+            };
+            let d = m2_engine::durability::blast_distance(at, place, turned, lo, hi);
+            of_explosion(e, at).at_distance(d) * cell
+        };
+        let end = Vec3::new(-2751.9, 0.4, 287.6);
+        assert!(end.distance(place) > 31.0);
+        let stages = hit(end, 8.0, 100.0, 0.0, 1.5) + hit(end, 8.0, 4095.0, 0.0, 10.0);
+        assert!((stages - 41_100.0).abs() < 1.0, "{stages}");
+        assert_eq!(hit(place, 2.0, 500.0, 150.0, 1.5), 750.0);
+        // Past the end by more than its reach, it does nothing.
+        let past = place + turned * Vec3::new(40.5, 1.0, 0.0);
+        assert_eq!(hit(past, 8.0, 4095.0, 0.0, 10.0), 0.0);
     }
 
     #[test]
@@ -10453,11 +11156,9 @@ fn query_people(
             let v = vehicles.get(r.vehicle).filter(|_| r.prop.is_none())?;
             let seats = v.spec.seating.as_ref()?;
             let seat = &seats.seats[seats.seat(r.seat)?];
-            // The seated phantom's capsule (from a Xenia runtime
-            // read), in their seat clip's frame.
             seat.flags
                 .rider_vulnerable
-                .then(|| m2_engine::gunner_aim::PersonBody::seated(r.frame))
+                .then(|| m2_engine::gunner_aim::PersonBody::seated(r.frame, r.body))
         }))
         .collect()
 }

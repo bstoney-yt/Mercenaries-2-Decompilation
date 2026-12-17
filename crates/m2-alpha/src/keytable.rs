@@ -56,7 +56,7 @@ pub const ROWS: [Row; 24] = {
         row("[SHELL.PCShell.StrafeRight]", &[MoveRight]),
         row("[SHELL.PCShell.PrimaryAttack2]", &[Fire]),
         row("[SHELL.PCShell.PrimarySwitch2]", &[SwitchWeapon]),
-        row("[SHELL.PCShell.Reload2]", &[Reload, Reset]),
+        row("[SHELL.PCShell.Reload2]", &[Reload]),
         row("[SHELL.PCShell.SecondaryAttack2]", &[Throw]),
         row("[SHELL.PCShell.SecondarySwitch2]", &[Explosive]),
         row("[SHELL.PCShell.MeleeAttack2]", &[Melee]),
