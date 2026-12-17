@@ -6,7 +6,7 @@
 //! once the camera is known, sorted, and submitted to a backend in key order.
 //! The implementation is a clean-room design.
 
-use m2_math::glam::Vec3;
+use m2_math::glam::{Mat4, Vec3};
 
 use crate::backend::{BackendError, DrawCall, RenderBackend, View};
 use crate::key::{KeyFields, Layer, MaterialId, SortKey};
@@ -51,6 +51,38 @@ pub struct SubmitStats {
     pub material_changes: usize,
 }
 
+/// Where each thing was when it was last drawn, to tell what changed place
+/// since the last frame ([`DrawQueue::place`]). The 360 stamps a placement
+/// each time it is set and compares the stamps (0x821BFF70); this compares
+/// the placements themselves, so one set again to the same place counts
+/// as still.
+#[derive(Debug, Default)]
+pub struct Places {
+    frame: u64,
+    /// Each thing's place and the frame it was given in.
+    last: crate::fasthash::FastMap<(&'static str, u64), (u64, u64)>,
+}
+
+impl Places {
+    /// Opens a frame, forgetting what was not drawn in the last one.
+    fn next_frame(&mut self) {
+        let frame = self.frame;
+        self.last.retain(|_, p| p.1 == frame);
+        self.frame += 1;
+    }
+
+    fn changed(&mut self, what: (&'static str, u64), at: &[Mat4]) -> bool {
+        use std::hash::Hasher;
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        for v in at.iter().flat_map(|m| m.to_cols_array()) {
+            h.write_u32(v.to_bits());
+        }
+        let now = h.finish();
+        let before = self.last.insert(what, (now, self.frame));
+        before.is_none_or(|b| b.0 != now)
+    }
+}
+
 /// Collects one frame's primitives and submits them in sort order.
 type Lists = (Vec<(SortKey, Primitive)>, Vec<(SortKey, u32)>);
 
@@ -68,6 +100,9 @@ pub struct DrawQueue {
     /// more than sorting these pairs.
     order: Vec<(SortKey, u32)>,
     stage: Stage,
+    /// Given to the draws pushed ([`DrawQueue::moved`]).
+    moved: bool,
+    places: Places,
 }
 
 impl Drop for DrawQueue {
@@ -92,7 +127,32 @@ impl DrawQueue {
             entries,
             order,
             stage: Stage::Collecting,
+            moved: false,
+            places: Places::default(),
         }
+    }
+
+    /// Takes the last frame's places for this one ([`place`](Self::place));
+    /// [`take_places`](Self::take_places) gives them back for the next.
+    pub fn with_places(&mut self, mut places: Places) {
+        places.next_frame();
+        self.places = places;
+    }
+
+    pub fn take_places(&mut self) -> Places {
+        std::mem::take(&mut self.places)
+    }
+
+    /// What is pushed from here on is thing `id` of `kind`, standing `at`:
+    /// marks it as moved if it was elsewhere, or not drawn, last frame.
+    pub fn place(&mut self, kind: &'static str, id: u64, at: &[Mat4]) {
+        self.moved = self.places.changed((kind, id), at);
+    }
+
+    /// Whether what is pushed from here on changed place since the last
+    /// frame ([`DrawCall::moved`]).
+    pub fn moved(&mut self, moved: bool) {
+        self.moved = moved;
     }
 
     pub fn len(&self) -> usize {
@@ -105,7 +165,8 @@ impl DrawQueue {
 
     /// Adds a primitive. Any keys already assigned are invalidated, so
     /// [`assign_keys`](Self::assign_keys) must run again before submitting.
-    pub fn push(&mut self, primitive: Primitive) {
+    pub fn push(&mut self, mut primitive: Primitive) {
+        primitive.call.moved |= self.moved;
         self.entries.push((SortKey::default(), primitive));
         self.stage = Stage::Collecting;
     }
@@ -190,5 +251,30 @@ impl DrawQueue {
         self.assign_keys(view);
         self.sort()?;
         self.submit(backend)
+    }
+}
+
+#[cfg(test)]
+mod place_tests {
+    use super::*;
+
+    /// From one frame to the next, what stayed where it was is still and
+    /// what went elsewhere, or is new, has moved.
+    #[test]
+    fn what_changed_place_is_marked_as_moved() {
+        let here = Mat4::IDENTITY;
+        let there = Mat4::from_translation(Vec3::X);
+        let mut places = Places::default();
+        let mut seen = Vec::new();
+        for (car, crate_) in [(here, here), (there, here), (there, here)] {
+            let mut q = DrawQueue::new();
+            q.with_places(places);
+            q.place("car", 1, &[car]);
+            let a = q.moved;
+            q.place("crate", 1, &[crate_]);
+            seen.push((a, q.moved));
+            places = q.take_places();
+        }
+        assert_eq!(seen, [(true, true), (true, false), (false, false)]);
     }
 }

@@ -159,6 +159,9 @@ pub struct DecodedTexture {
     pub flags: u16,
 }
 
+/// A cube texture's faces, each a mip chain of RGBA8 images.
+pub type CubeFaces = [Vec<Vec<u8>>; 6];
+
 /// The tier (`_Q<n>`) a streamed block belongs to.
 fn block_tier(path: &str) -> Option<usize> {
     let at = path.rfind("_Q")?;
@@ -376,6 +379,37 @@ impl<R: Read + Seek> AssetSource<R> {
     ) -> Result<DecodedTexture, AssetError> {
         let blocks = self.blocks_at(hash, level);
         self.texture_from(hash, max_width, blocks, Some(level))
+    }
+
+    /// Cube texture `hash` whole: its width, and each face's (+x, -x, +y,
+    /// -y, +z, -z) mip chain as RGBA8.
+    pub fn cube(&mut self, hash: u32) -> Result<(u32, CubeFaces), AssetError> {
+        let missing = AssetError::Missing {
+            kind: "cube texture",
+            hash,
+        };
+        let err = |source| AssetError::Texture { hash, source };
+        for b in self.blocks_of(hash) {
+            let decoded = self.block(b)?;
+            for (e, data) in BlockContents::parse(&decoded)?.iter() {
+                if e.type_hash != TEXTURE_TYPE || e.name_hash != hash {
+                    continue;
+                }
+                let Ok(tex) = Texture::parse(data) else {
+                    continue;
+                };
+                if tex.info.faces() != 6 {
+                    return Err(missing);
+                }
+                let mut faces = CubeFaces::default();
+                for m in tex.resident_mips() {
+                    let rgba = m.to_rgba8(tex.info.format).map_err(err)?;
+                    faces[m.face as usize].push(rgba);
+                }
+                return Ok((u32::from(tex.info.width), faces));
+            }
+        }
+        Err(missing)
     }
 
     fn texture_from(

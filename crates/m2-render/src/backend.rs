@@ -79,6 +79,14 @@ pub struct DrawCall {
     /// beams follow the night ([`Lighting::beam_gain`]), and a race's ring,
     /// drawn with the same kind of material, must not.
     pub beams_lit: bool,
+    /// What it draws changed place since the last frame: the motion blur
+    /// leaves its pixels sharp ([`Lighting::motion_blur`]). From the 360
+    /// code: 0x821BFF70 marks a model whose placement was set since it
+    /// last looked (flag 0x10), 0x821C4498 draws a marked one with stencil
+    /// 2, and the blur runs only where the stencil is at most 1.
+    /// [`DrawQueue::moved`](crate::DrawQueue::moved) sets it for the draws
+    /// that follow.
+    pub moved: bool,
 }
 
 /// A draw's material values in place of its material's own (see
@@ -657,6 +665,19 @@ pub trait RenderBackend {
     fn remove_material(&mut self, id: MaterialId) -> Result<(), BackendError>;
 
     fn live_buffers(&self) -> LiveBuffers;
+
+    /// What shiny surfaces mirror from here on: a cube `size` texels wide,
+    /// its faces (+x, -x, +y, -y, +z, -z) each a mip chain of RGBA8 in
+    /// display values. Until one is set they mirror the sky. Nothing for a
+    /// backend that draws nothing.
+    fn set_reflection_map(
+        &mut self,
+        size: u32,
+        faces: &[Vec<Vec<u8>>; 6],
+    ) -> Result<(), BackendError> {
+        let _ = (size, faces);
+        Ok(())
+    }
 
     /// Opens a frame rendered from `view`. Draws are only valid inside a frame.
     fn begin_frame(&mut self, view: &View) -> Result<(), BackendError>;

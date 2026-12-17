@@ -140,6 +140,7 @@ fn draw(vb: VertexBufferHandle, ib: IndexBufferHandle, material: u32, world: Mat
         uv_offset: [0.0; 2],
         tint: [1.0; 4],
         beams_lit: false,
+        moved: false,
         surface: m2_render::SurfaceOverride::NONE,
     }
 }
@@ -217,6 +218,7 @@ fn draws_a_textured_unlit_quad() {
         uv_offset: [0.5, 0.0],
         tint: [1.0; 4],
         beams_lit: false,
+        moved: false,
         ..draw(vb, ib, 1, Mat4::IDENTITY)
     })
     .unwrap();
@@ -509,6 +511,7 @@ fn instanced_draws_repeat_the_geometry() {
         uv_offset: [0.0; 2],
         tint: [1.0; 4],
         beams_lit: false,
+        moved: false,
         ..draw(vb, ib, 1, Mat4::IDENTITY)
     })
     .unwrap();
@@ -588,6 +591,80 @@ fn blended_strips_without_normals_draw() {
     );
 }
 
+/// A clear film mirroring the reflection cube (an eye's: alpha 26, three
+/// quarters of a cube of 100) lies over what is behind it as the game's
+/// frame, which holds display values, has it: a dark pupil stays dark
+/// (8, where a blend in linear light gives 27), and the white of the
+/// eye white.
+#[test]
+fn a_faint_shiny_film_keeps_what_is_dark_behind_it_dark() {
+    let Some(mut b) = backend() else { return };
+    let faces: [Vec<Vec<u8>>; 6] = std::array::from_fn(|_| {
+        [4usize, 2, 1]
+            .map(|w| [100, 100, 100, 255].repeat(w * w))
+            .to_vec()
+    });
+    b.set_reflection_map(4, &faces).unwrap();
+    let (vb, ib) = quad(&mut b);
+    let mut texture = |rgba: [u8; 4]| {
+        let desc = TextureDesc {
+            width: 1,
+            height: 1,
+            format: TextureFormat::Rgba8Srgb,
+        };
+        b.create_texture(&desc, &[&rgba]).unwrap()
+    };
+    let film = texture([0, 0, 0, 26]);
+    let behind = [texture([0, 0, 0, 255]), texture([255; 4])];
+    b.set_material(
+        MaterialId(1),
+        &MaterialDesc {
+            texture: Some(film),
+            blend: BlendMode::Translucent,
+            reflection: Some(Reflection {
+                strength: 0.75,
+                fresnel: None,
+            }),
+            lit: true,
+            fog: false,
+            ..MaterialDesc::default()
+        },
+    )
+    .unwrap();
+    for (texture, want) in behind.into_iter().zip([8.0, 237.0]) {
+        b.set_material(
+            MaterialId(2),
+            &MaterialDesc {
+                texture: Some(texture),
+                lit: false,
+                fog: false,
+                ..MaterialDesc::default()
+            },
+        )
+        .unwrap();
+        let mut v = view();
+        v.lighting.gamma_light = true;
+        b.begin_frame(&v).unwrap();
+        let back = Mat4::from_translation(Vec3::new(0.0, 0.0, 0.5));
+        b.draw(&draw(vb, ib, 2, back)).unwrap();
+        b.draw(&draw(vb, ib, 1, Mat4::IDENTITY)).unwrap();
+        b.end_frame().unwrap();
+        let got = pixel(&b.read_pixels().unwrap(), 32, 32);
+        for c in &got[..3] {
+            // The target holds sRGB bytes; the frame's display values are
+            // its light to the 1/2.2 (the post pass's).
+            let s = f32::from(*c) / 255.0;
+            let light = if s <= 0.04045 {
+                s / 12.92
+            } else {
+                ((s + 0.055) / 1.055).powf(2.4)
+            };
+            let shown = light.powf(1.0 / 2.2) * 255.0;
+            assert!((shown - want).abs() <= 4.0, "{got:?}: {shown}, not {want}");
+        }
+    }
+}
+
 /// A draw's tint multiplies its surface's colour.
 #[test]
 fn a_tint_colours_the_draw() {
@@ -640,6 +717,7 @@ fn draws_after_instanced_ones_keep_their_own_uniforms() {
         uv_offset: [0.0; 2],
         tint: [1.0; 4],
         beams_lit: false,
+        moved: false,
         ..draw(vb, ib, 1, Mat4::IDENTITY)
     })
     .unwrap();
@@ -1276,7 +1354,7 @@ fn game_tone() -> ToneMap {
 
 /// How many pixels of the middle row are neither near the darkest nor
 /// near the brightest: the width of the white quad's blurred edge.
-fn soft_edge(b: &mut WgpuBackend, last: &View, now: &View, motion_blur: f32) -> usize {
+fn soft_edge(b: &mut WgpuBackend, last: &View, now: &View, motion_blur: f32, moved: bool) -> usize {
     let (vb, ib) = quad(b);
     b.set_material(
         MaterialId(1),
@@ -1297,7 +1375,12 @@ fn soft_edge(b: &mut WgpuBackend, last: &View, now: &View, motion_blur: f32) -> 
         v.lighting.sky_color = Vec3::ZERO;
         v.lighting.motion_blur = motion_blur;
         b.begin_frame(&v).unwrap();
-        b.draw(&draw(vb, ib, 1, world)).unwrap();
+        // Behind it the sky, which has nothing to show a blur by.
+        let call = DrawCall {
+            moved,
+            ..draw(vb, ib, 1, world)
+        };
+        b.draw(&call).unwrap();
         b.end_frame().unwrap();
         let rgba = b.read_pixels().unwrap();
         row = (0..SIZE).map(|x| pixel(&rgba, x, SIZE / 2)[0]).collect();
@@ -1325,14 +1408,18 @@ fn a_turning_camera_blurs_the_frame() {
             100.0,
         )
     };
-    let still = soft_edge(&mut b, &look(0.0), &look(0.0), 0.25);
-    let off = soft_edge(&mut b, &look(0.0), &look(0.3), 0.0);
-    let turning = soft_edge(&mut b, &look(0.0), &look(0.3), 2.5);
+    let still = soft_edge(&mut b, &look(0.0), &look(0.0), 0.25, false);
+    let off = soft_edge(&mut b, &look(0.0), &look(0.3), 0.0, false);
+    let turning = soft_edge(&mut b, &look(0.0), &look(0.3), 2.5, false);
+    let mover = soft_edge(&mut b, &look(0.0), &look(0.3), 2.5, true);
     eprintln!(
-        "soft edge pixels: still {still}, turning unblurred {off}, turning blurred {turning}"
+        "soft edge pixels: still {still}, turning unblurred {off}, turning blurred {turning}, a mover {mover}"
     );
     assert!(still <= 2 && off <= 2, "{still} {off}");
     assert!(turning >= still + 3, "{turning}");
+    // Playtest 2026-12-16: the car she drove smeared at any steering. What
+    // moved keeps its own pixels; only the sky's beside it still blur.
+    assert!(mover < turning, "{mover} of {turning}");
 }
 
 /// The post pass's GPU time at 2560 x 1440 with the game's tone map, its

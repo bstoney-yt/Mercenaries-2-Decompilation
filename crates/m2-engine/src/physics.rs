@@ -33,6 +33,7 @@ use rapier3d::control::{
 
 use crate::collision_layers::{self, Preset, layer_of, seen_by};
 use crate::durability::FAKE_TO_REAL;
+use crate::people_solid::{SolidPerson, walk_among};
 use crate::tuning::{
     BikeTuning, BoatFloat, BoatTuning, EngineTuning, FlightTuning, Gearbox, Handling, PitTuning,
     Springs, TankTuning, Tyres,
@@ -913,6 +914,19 @@ fn whole_bodies(p: &Phy2, off: impl Fn(usize) -> bool) -> Vec<usize> {
 }
 
 impl Loose {
+    /// One that comes loose as `piece` alone, which moves no nodes.
+    pub fn single(piece: LoosePiece) -> Self {
+        Self {
+            mass: piece.mass,
+            pieces: vec![piece],
+            breaks: false,
+            intact: None,
+            rest: Vec::new(),
+            owner: Vec::new(),
+            flying: Vec::new(),
+        }
+    }
+
     /// How `model` comes loose by its `PHY2` `p`; `None` unless a body of
     /// it moves.
     fn of(model: &Model<'_>, p: &Phy2) -> Option<Self> {
@@ -1046,14 +1060,26 @@ impl Loose {
         breaks: bool,
         rest: Vec<Mat4>,
     ) -> Option<Self> {
+        let parents: Vec<_> = model.nodes.iter().map(|n| n.parent).collect();
+        Self::on_nodes(&parents, pieces, breaks, rest)
+    }
+
+    /// [`with_pieces`](Self::with_pieces) for a model whose nodes hang on
+    /// `parents`.
+    pub fn on_nodes(
+        parents: &[Option<u16>],
+        pieces: Vec<LoosePiece>,
+        breaks: bool,
+        rest: Vec<Mat4>,
+    ) -> Option<Self> {
         if pieces.is_empty() {
             return None;
         }
         // Each node goes with the nearest piece at or above it.
-        let owner: Vec<Option<usize>> = (0..model.nodes.len())
+        let owner: Vec<Option<usize>> = (0..parents.len())
             .map(|n| {
                 let mut at = Some(n as u16);
-                for _ in 0..=model.nodes.len() {
+                for _ in 0..=parents.len() {
                     let here = at?;
                     if let Some(i) = pieces.iter().position(|q| match q.node {
                         Some(m) => m == here,
@@ -1061,7 +1087,7 @@ impl Loose {
                     }) {
                         return Some(i);
                     }
-                    at = model.nodes.get(usize::from(here))?.parent;
+                    at = *parents.get(usize::from(here))?;
                 }
                 None
             })
@@ -1450,10 +1476,31 @@ impl SentOff {
         })
     }
 
+    /// The parts sent off as `pieces`, each a body by its own shape.
+    pub fn of_pieces(pieces: Loose) -> Self {
+        Self {
+            small: vec![false; pieces.pieces.len()],
+            bodied: vec![true; pieces.pieces.len()],
+            pieces,
+        }
+    }
+
     /// Whether piece `i` is a falling point (smaller than
     /// [`DEBRIS_BODY_MIN`] across), not a body.
     pub fn is_point(&self, i: usize) -> bool {
         self.small.get(i).copied().unwrap_or(false)
+    }
+
+    /// Whether any of what part `i` is drawn with goes with a piece of
+    /// `broken` too: the two are the same part of the model. From samples:
+    /// 11,136 of the 11,182 parts sent off by the 1,075 models that also
+    /// break into pieces are (11,086 of them the piece's own node).
+    pub fn in_pieces_of(&self, i: usize, broken: &Loose) -> bool {
+        self.pieces
+            .owner
+            .iter()
+            .zip(&broken.owner)
+            .any(|(sent, piece)| *sent == Some(i) && piece.is_some())
     }
 
     /// Piece `i`'s box sides along its node's axes, metres.
@@ -3326,6 +3373,9 @@ pub struct Character {
     /// steep to stand on one by one: its next move looks for such faces
     /// ([`Physics::move_character`]).
     pub hemmed: bool,
+    /// Whose body it is among the solid people
+    /// ([`Physics::set_people`]), which it does not meet itself.
+    pub person: Option<u32>,
 }
 
 /// How far over and under her feet [`Physics::stand_on`] looks for what
@@ -3407,6 +3457,7 @@ impl Character {
             mass: 100.0,
             rest: None,
             hemmed: false,
+            person: None,
         }
     }
 
@@ -5034,6 +5085,8 @@ pub struct Physics {
     waves: bool,
     /// Winches' cables ([`winch_cable`]).
     cables: Vec<Option<winch_cable::Cable>>,
+    /// The people others can't walk through ([`Physics::set_people`]).
+    people: Vec<SolidPerson>,
 }
 
 /// A loose prop's piece in the physics world ([`Physics::add_debris`]).
@@ -5078,6 +5131,7 @@ impl Physics {
             keys: HashMap::new(),
             surfaces: HashMap::new(),
             path_solid: HashMap::new(),
+            people: Vec::new(),
             off_ragdoll: HashMap::new(),
             bumpers: HashSet::new(),
             fixed_props: HashSet::new(),
@@ -9050,6 +9104,56 @@ impl Physics {
         self.statics_touching(body.colliders())
     }
 
+    /// Where a vehicle's body is in contact with statics (its wheels'
+    /// contacts aside): whose, where (world space), and how fast the body
+    /// was closing on it there along the contact before the step (m/s,
+    /// with its spin: the 360's contact event's speed, +0x1C). One for each
+    /// face met, the deepest.
+    pub fn vehicle_static_touches(&self, id: VehicleId) -> Vec<(StaticKey, Vec3, f32)> {
+        let Some(v) = self.vehicles.get(id.0).and_then(Option::as_ref) else {
+            return Vec::new();
+        };
+        let Some(body) = self.world.bodies.get(v.controller.chassis) else {
+            return Vec::new();
+        };
+        let heart = vec3(body.center_of_mass());
+        let mut out = Vec::new();
+        for &c in body.colliders() {
+            let Some(mine) = self.world.colliders.get(c) else {
+                continue;
+            };
+            for pair in self.world.narrow_phase.contact_pairs_with(c) {
+                if !pair.has_any_active_contact() {
+                    continue;
+                }
+                let first = pair.collider1 == c;
+                let other = if first {
+                    pair.collider2
+                } else {
+                    pair.collider1
+                };
+                let Some(&key) = self.keys.get(&other) else {
+                    continue;
+                };
+                for m in pair.manifolds() {
+                    let Some(p) = m.points.iter().min_by(|a, b| a.dist.total_cmp(&b.dist)) else {
+                        continue;
+                    };
+                    // From the vehicle toward what it met.
+                    let (local, toward) = if first {
+                        (p.local_p1, vec3(m.data.normal))
+                    } else {
+                        (p.local_p2, -vec3(m.data.normal))
+                    };
+                    let at = vec3(mine.position().transform_point(local));
+                    let speed = v.before + v.spin_before.cross(at - heart);
+                    out.push((key, at, speed.dot(toward.normalize_or_zero())));
+                }
+            }
+        }
+        out
+    }
+
     /// The statics a loose piece is in contact with, each once: what holds
     /// one that hardly moved (the gate test asks).
     pub fn debris_statics(&self, id: DebrisId) -> Vec<StaticKey> {
@@ -11588,6 +11692,12 @@ impl Physics {
             .push((h, Vec3::NEG_Y * mass * gravity * dt, at));
     }
 
+    /// The people on foot as they stand now, solid to each other's walks
+    /// ([`crate::people_solid`]) until the next call.
+    pub fn set_people(&mut self, people: Vec<SolidPerson>) {
+        self.people = people;
+    }
+
     /// People's first meetings with loose props since the last call
     /// ([`PersonBump`]).
     pub fn take_person_bumps(&mut self) -> Vec<PersonBump> {
@@ -11618,6 +11728,15 @@ impl Physics {
         let held = character.hold > 0.0;
         character.hold = (character.hold - dt).max(0.0);
         let walk = if held { character.velocity } else { walk };
+        // What the people about leave of it, and the push that puts one
+        // standing inside another out of them.
+        let (walk, push) = walk_among(
+            character.person,
+            (character.position, character.radius, character.height),
+            walk,
+            &self.people,
+            dt,
+        );
         // Held up between steep faces, it stands there as on the ground
         // ([`held_between`]). Looked for only where its last walk was
         // stopped, and to jump.
@@ -11642,7 +11761,7 @@ impl Physics {
         // ground's snap holds it), so it is kept there without one. Port
         // engineering, not the 360's: the move's casts were half of a
         // crowd's people update (perf round 5).
-        let still = !held && jump.is_none() && walk.x == 0.0 && walk.z == 0.0;
+        let still = !held && jump.is_none() && walk.x == 0.0 && walk.z == 0.0 && push == Vec3::ZERO;
         if still
             && character.grounded
             && character.velocity.length_squared() < REST_SPEED * REST_SPEED
@@ -11660,7 +11779,7 @@ impl Physics {
         let between =
             (cradled && jump.is_none()).then(|| walk_between(walk, &steep, character.slope_limit));
         let desired = between.map_or(
-            Vec3::new(walk.x, 0.0, walk.z) * dt + Vec3::Y * (vertical * dt),
+            (Vec3::new(walk.x, 0.0, walk.z) + push) * dt + Vec3::Y * (vertical * dt),
             |v| v * dt,
         );
         let shape = r::Capsule::new_y(character.half_height(), character.radius);
@@ -11796,7 +11915,8 @@ impl Physics {
             && moved.y > CLIMBED
             && (walls.is_empty() || moved.y > CLIMBED_PAST_WALL);
         let along = if climbed || walls.is_empty() {
-            Vec3::new(moved.x / dt, 0.0, moved.z / dt)
+            // Put out of someone, they do not walk.
+            Vec3::new(moved.x / dt, 0.0, moved.z / dt) - push
         } else {
             solved_walk(flat, &walls)
         };
@@ -17433,6 +17553,7 @@ mod tests {
             p.vehicle_static_hits(a).iter().all(|h| h.0 != wall),
             "apart, it doesn't touch the wall"
         );
+        assert!(p.vehicle_static_touches(a).iter().all(|h| h.0 != wall));
         let up = p.vehicle_velocity(a).y;
         p.set_vehicle_velocity(a, Vec3::new(0.0, up, 10.0));
         let mut met = None;
@@ -17444,6 +17565,14 @@ mod tests {
             }
         }
         let (_, at, normal, mass) = met.expect("it never met the wall");
+        // It closed on it at about its speed, wherever it touches.
+        let touches = p.vehicle_static_touches(a);
+        let hardest = touches
+            .iter()
+            .filter(|t| t.0 == wall)
+            .map(|t| t.2)
+            .fold(0.0, f32::max);
+        assert!((7.0..10.5).contains(&hardest), "closing at {hardest}");
         // Its front bumper on the wall's face, 9.5 m on; toward it; fixed.
         assert!((at.z - 9.5).abs() < 0.5, "met at {at:?}");
         assert!(normal.z > 0.9, "normal {normal:?}");

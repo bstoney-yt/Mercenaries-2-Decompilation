@@ -1118,6 +1118,7 @@ reported there.
    - Props that come loose whole are sleeping bodies from stream-in (#740) and meet vehicles' hulls (#744).
    - The disposer's blast pool is ported (#744), without the pools' other per-update rules and without the queue for objects still in view.
    - The crash rules read the real contact (`Physics::vehicle_prop_hits` -> `Destruction::crash_body`, #753).
+   - A broken prop's pieces are each one body, drawn where it is (2026-12-17, #1601): the part its state's `CreateObject` (0x82230030) sends off is the piece it broke into, not a second body beside it. Open: those pieces don't yet stop people or vehicles, where the 360's do (#1545).
    - Knocked pieces and body props meet each other (2026-12-09), except one object's own pieces: the world filter (0x824CD1A0) refuses a pair sharing a non-zero system group, each physics object takes fresh groups as it is set up (0x8216C428) and its bodies the one their record's word 6 bits 5..8 pick (0 on all but 11 bodies), and every object's sub-system id is 0 (vtable +0x104). Loose props' layer 18 meets itself and the prop layers 12, 13, 15, 16 (`physics.rs` `same_system`).
    - The mass changer (2026-12-15): a real moving body feels a fake physics prop as `min(m_prop, 0.02 x m_real)` (`Physics::set_debris_fake`; every fake template keeps the 0.02 default), and that stands over the car's own factor of 2 (0x8219B1F8 adds its changer only where the contact has none). `Physics::lighten_fakes` gives the prop that mass for the steps it may meet one, which leaves both at the speeds the 360's scaled contact would. Invented: the prop weighs that in all its contacts of the step (the lightest real body near it counts), from 0.05 m away besides the step's motion, and not while both are slower than 0.25 m/s. Rapier's dominance, used from 2026-12-09, let moving bodies through the prop. Goods riding a load bed are not marked.
    - The crash rules take the island's placed objects' bodies too (`game.rs`: a met body of `World::as_bodies` is `StaticKey::Object`; refreshed 2026-12-09).
@@ -1568,9 +1569,20 @@ The death exit's test at the seat now asks the vehicle's own collision
 shapes, not its hull box (#673).
 
 **Found replaced on 2026-12-14** (removed from this list): the mine
-crash gate. 0x821858C0 posts the crash (0x2003) on any contact with a
-body that takes it, at any speed. A `Flattened` mine goes down under any
-vehicle that meets it, which the port already does.
+crash gate. A `Flattened` mine goes down under any vehicle heavy or fast
+enough for 1,000 J (below).
+
+**Replaced on 2026-12-17 (what a vehicle breaks, #1542)**: any touch broke
+whatever the vehicle was heavy enough for, at any speed, and touching a
+prop in parts where no part was met broke its nearest one, each step,
+until none stood. On the 360 a contact breaks the body it is with, and
+only if half the vehicle's mass times its closing speed squared reaches
+the body's resistivity (0x821622E0: 20,000 J for a fence or gate, 30,000
+for a lamppost, 1,000 for a plant, set by 0x82183CC0) and it is heavier
+than `MinMassForCrashing`. Still inferred: the closing speed at what only
+the vehicle's box meets is its whole speed. A gate's leaf now takes its
+own collision with it as it breaks (its shapes were counted as the whole
+gate's).
 
 **Replaced on 2026-12-14 (camera, round 3)**: the turret camera's limits
 are held about the turret node's rest pose, now from the code (the node
