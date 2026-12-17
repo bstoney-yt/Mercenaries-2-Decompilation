@@ -118,6 +118,7 @@ pub mod road_population;
 pub mod road_ring;
 pub mod run_over;
 pub mod scatter;
+pub mod screen_fade;
 pub mod sea;
 pub mod seat_aim;
 pub mod seats;

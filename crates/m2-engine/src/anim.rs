@@ -906,6 +906,8 @@ pub struct Animator {
     /// An action began since the last [`advance`](Self::advance).
     began: bool,
     fade_time: f32,
+    /// [`holds`](Self::holds).
+    holds: u32,
     /// The action (its name hash) the playing clip stands for, which the
     /// next blend time depends on ([`blend::time`]).
     action: Option<u32>,
@@ -937,6 +939,7 @@ impl Default for Animator {
             shown: None,
             began: false,
             fade_time: blend::DEFAULT,
+            holds: 0,
             action: None,
             next_blend: None,
             stance: 0,
@@ -1160,6 +1163,7 @@ impl Animator {
     /// the pose last shown.
     fn hold(&mut self, seconds: f32) {
         let Some(shown) = &self.shown else { return };
+        self.holds = self.holds.wrapping_add(1);
         if shown.live.current.is_none() {
             (self.into, self.snapshot) = (1.0, None);
             self.held.clear();
@@ -1180,6 +1184,13 @@ impl Animator {
         } else {
             (0.0, 1.0 / seconds)
         };
+    }
+
+    /// A count that goes up with each fade over a snapshot (an action's, a
+    /// new node's), and each such change that snaps: whoever lays more
+    /// over the pose asks whether one began ([`crate::screen_fade`]).
+    pub fn holds(&self) -> u32 {
+        self.holds
     }
 
     /// The clip playing and how far in it is, seconds.
@@ -1400,6 +1411,23 @@ impl Animator {
     /// movement's nodes and only the two shuffles' references).
     pub fn gait_pose(&self, skeleton: &Skeleton, clips: &[BoundClip], from_start: bool) -> Pose {
         self.mixed(skeleton, clips, from_start, false)
+    }
+
+    /// As [`pose`](Self::pose) and [`gait_pose`](Self::gait_pose), the
+    /// snapshots it is fading from left out: for a fade from the drawn
+    /// pose, which has them in it ([`crate::screen_fade`]).
+    pub fn live_pose(&self, skeleton: &Skeleton, clips: &[BoundClip]) -> Pose {
+        self.live.pose(skeleton, clips, false, true)
+    }
+
+    /// See [`live_pose`](Self::live_pose).
+    pub fn live_gait_pose(
+        &self,
+        skeleton: &Skeleton,
+        clips: &[BoundClip],
+        from_start: bool,
+    ) -> Pose {
+        self.live.pose(skeleton, clips, from_start, false)
     }
 
     fn mixed(

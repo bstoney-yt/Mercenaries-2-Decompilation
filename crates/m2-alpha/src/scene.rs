@@ -95,6 +95,20 @@ pub struct SeatBlend {
 
 /// A skinned model's skeleton, the clips that fit it, and what it plays.
 /// Clones share the skeleton and clips, each with its own animator.
+/// A rig's aim as it comes on and goes off ([`Rig::step_aim`]).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Aiming {
+    /// Whether it was aiming at the last step (none yet).
+    was: Option<bool>,
+    /// The share of the moving aim sweeps, the standing ones having the
+    /// rest (set as it starts to aim).
+    moving: Option<f32>,
+    /// The animator's fades already answered ([`Animator::holds`]).
+    holds: u32,
+    /// The fade from the pose on screen.
+    fade: m2_engine::screen_fade::ScreenFade,
+}
+
 #[derive(Clone, Debug)]
 pub struct Rig {
     pub skeleton: Arc<Skeleton>,
@@ -153,6 +167,8 @@ pub struct Rig {
     /// noise of the crouched gait's weight over the aim
     /// ([`m2_engine::aim_sweep::layer_weight`]).
     pub aim_clock: f32,
+    /// The aim coming on and going off ([`Rig::step_aim`]).
+    pub(crate) aiming: Aiming,
     /// The clips' events met and not yet taken: (clip, event).
     pub cues: Vec<(usize, usize)>,
     /// The names of the clips' events met and not yet read by the weapon
@@ -902,6 +918,7 @@ impl Rig {
             lip: None,
             shuffling: false,
             aim_clock: 0.0,
+            aiming: Default::default(),
             skeleton: Arc::new(skeleton),
             clips: Arc::new(clips),
             locomotion: Some(Locomotion {
@@ -1072,6 +1089,7 @@ impl Rig {
             lip: None,
             shuffling: false,
             aim_clock: 0.0,
+            aiming: Default::default(),
             skeleton: Arc::new(skeleton),
             clips: Arc::new(clips),
             locomotion,
@@ -1123,6 +1141,7 @@ impl Rig {
             lip: None,
             shuffling: false,
             aim_clock: 0.0,
+            aiming: Default::default(),
             animator: Animator::default(),
             cues: Vec::new(),
             posted: Vec::new(),
@@ -1176,6 +1195,75 @@ impl Rig {
         self.animator.advance_at(dt, rate);
         self.kick.step(dt);
         self.aim_clock += dt;
+        self.step_aim(dt);
+    }
+
+    /// Where the aim points, while the pose takes it.
+    fn aims(&self) -> Option<Vec3> {
+        self.aim.filter(|_| self.two_handed && self.barrel)
+    }
+
+    /// The aim sweeps for moving play, not the standing ones.
+    fn aims_moving(&self) -> bool {
+        if self.aim_legs {
+            self.gait != Gait::Idle
+        } else {
+            self.animator.upper().is_some()
+        }
+    }
+
+    /// Fades the aim in and out with `dt` seconds of play, after the
+    /// animator's own step.
+    ///
+    /// From the 360 code: the aim's inputs fade in and out over 0.2 s
+    /// (0x8280B6E8, 0x8280AE60), the moving and the standing sweeps
+    /// between each other over 0.3 s (0x82808018, 0x82809188 and
+    /// 0x82809B98), and an action or a new stance fades in over the pose
+    /// on screen with the aim in it ([`m2_engine::screen_fade`]).
+    fn step_aim(&mut self, dt: f32) {
+        use m2_engine::blend;
+        let aiming = self.aims().is_some();
+        let moving = f32::from(u8::from(self.aims_moving()));
+        let a = &mut self.aiming;
+        let began = std::mem::replace(&mut a.holds, self.animator.holds()) != self.animator.holds();
+        let turned = a.was.replace(aiming).is_some_and(|was| was != aiming);
+        // What the animator fades by itself, it is left to.
+        let begin = (turned || (began && (aiming || a.fade.fading()))).then(|| {
+            if began {
+                self.animator.fade_time()
+            } else {
+                blend::LAYER
+            }
+        });
+        a.fade.step(dt, begin);
+        a.moving = aiming.then(|| match a.moving {
+            Some(m) => {
+                let step = dt / blend::GAIT;
+                m + (moving - m).clamp(-step, step)
+            }
+            None => moving,
+        });
+    }
+
+    /// The animator's pose, less the snapshots a fade from the pose on
+    /// screen has in it already.
+    fn clips_pose(&self) -> Pose {
+        if self.aiming.fade.fading() {
+            self.animator.live_pose(&self.skeleton, &self.clips)
+        } else {
+            self.animator.pose(&self.skeleton, &self.clips)
+        }
+    }
+
+    /// [`Self::clips_pose`] of the gait alone ([`Animator::gait_pose`]).
+    fn gait_pose(&self, from_start: bool) -> Pose {
+        if self.aiming.fade.fading() {
+            self.animator
+                .live_gait_pose(&self.skeleton, &self.clips, from_start)
+        } else {
+            self.animator
+                .gait_pose(&self.skeleton, &self.clips, from_start)
+        }
     }
 
     /// A shot fired from the gun she holds: the firing sweeps kicked in
@@ -1365,8 +1453,8 @@ impl Rig {
 
     /// The pose turned to aim along [`Rig::aim`], when aiming.
     pub fn aimed_pose(&self) -> Option<Pose> {
-        let want = self.aim.filter(|_| self.two_handed && self.barrel)?;
-        let mut pose = self.animator.pose(&self.skeleton, &self.clips);
+        let want = self.aims()?;
+        let mut pose = self.clips_pose();
         if !self.sweep(&mut pose, want) {
             self.point(&mut pose, want);
         }
@@ -1462,16 +1550,15 @@ impl Rig {
         // A hero aims in crouched (`Crouched` stance), standing too: the
         // 360's bone tables split her body below.
         let hero = self.sweep_upper || self.aim_legs;
-        let moving = if self.aim_legs {
-            self.gait != Gait::Idle
-        } else {
-            self.animator.upper().is_some()
-        };
-        let set = sets.aim[usize::from(moving)];
+        let moving = self.aims_moving();
+        // How much of the moving sweeps, the standing ones the rest.
+        let share = self
+            .aiming
+            .moving
+            .unwrap_or_else(|| f32::from(u8::from(moving)));
         // Each group's firing clip, by the shots' kick.
         let fire = sets
             .fire
-            .map(|f| f[usize::from(moving)])
             .zip(Some(aim_sweep::fire_share(self.kick.weight())))
             .filter(|&(_, share)| share > 0.0);
         let at = aim_sweep::phase(yaw);
@@ -1482,11 +1569,22 @@ impl Rig {
             p.strip_root_motion(root, c.info.pin);
             p
         };
-        let group = |g: usize| {
-            let mut p = sample(set[g]);
+        let side = |m: usize, g: usize| {
+            let mut p = sample(sets.aim[m][g]);
             if let Some((f, share)) = fire {
-                p.blend(&sample(f[g]), share);
+                p.blend(&sample(f[m][g]), share);
             }
+            p
+        };
+        let group = |g: usize| {
+            if share <= 0.0 {
+                return side(0, g);
+            }
+            if share >= 1.0 {
+                return side(1, g);
+            }
+            let mut p = side(0, g);
+            p.blend(&side(1, g), share);
             p
         };
         let [low, mid, high] = aim_sweep::weights(pitch);
@@ -1502,10 +1600,8 @@ impl Rig {
             // start laid over it, and the rest (the face, the hips'
             // helpers) the reference pose. The root stays the gait's, as
             // it carries her place.
-            let gait = self.animator.gait_pose(&self.skeleton, &self.clips, false);
-            let start = self
-                .animator
-                .gait_pose(&self.skeleton, &self.clips, !self.shuffling);
+            let gait = self.gait_pose(false);
+            let start = self.gait_pose(!self.shuffling);
             let w = aim_sweep::layer_weight(self.aim_clock, false);
             let rest = self.skeleton.rest_pose();
             let parts = self
@@ -1671,8 +1767,10 @@ impl Rig {
             None => self
                 .seat_blend_pose()
                 .or_else(|| self.blend_pose(self.grapple_blend?))
-                .or_else(|| self.aimed_pose())
-                .unwrap_or_else(|| self.animator.pose(&self.skeleton, &self.clips)),
+                .unwrap_or_else(|| {
+                    let live = self.aimed_pose().unwrap_or_else(|| self.clips_pose());
+                    self.aiming.fade.draw(live)
+                }),
         };
         let mut pose = pose;
         if let Some(lip) = &self.lip {
@@ -5547,6 +5645,81 @@ pub(crate) mod tests {
         // Its pieces go with it: its middle is where it flew to.
         let at = l.world().transform_point3(l.centre);
         assert!(at.distance(l.centre + l.offset) < 1e-4);
+    }
+
+    /// Taking aim, walking aimed, standing again and letting go: her arm
+    /// goes on from where it was drawn each time, at the 360's fades.
+    #[test]
+    fn the_aim_fades_in_and_out_and_between_standing_and_moving() {
+        use m2_assets::{Transform, animation::Clip};
+        // The root and a bone of the aim's (her spine).
+        let local = m2_engine::anim::Local {
+            translation: Vec3::ZERO,
+            rotation: Quat::IDENTITY,
+            scale: Vec3::ONE,
+        };
+        let spine = m2_engine::aim_sweep::UPPER_BODY[0];
+        let skeleton = m2_engine::Skeleton {
+            name_hashes: vec![10, spine],
+            parents: vec![None, Some(0)],
+            rest: vec![local; 2],
+            inverse_bind: vec![Mat4::IDENTITY; 2],
+        };
+        // Held still with the spine turned: loose, aimed, aimed walking.
+        let clip = |(i, by): (usize, &f32)| {
+            let mut t = Transform::default();
+            (t.rotation.x, t.rotation.w) = (by * 0.5).sin_cos();
+            let c = Clip::from_frames(1.0, vec![spine], &[vec![t], vec![t]]);
+            BoundClip::bind(i as u32, c, &skeleton).expect("binds")
+        };
+        let clips: Vec<BoundClip> = [0.0, 1.2, -0.6].iter().enumerate().map(clip).collect();
+        let mut rig = crate::npc::tests::rig();
+        rig.skeleton = Arc::new(skeleton);
+        rig.clips = Arc::new(clips);
+        rig.set_sweeps(Some(Sweeps {
+            aim: [[1; 3], [2; 3]],
+            fire: None,
+        }));
+        rig.animator.play(0);
+        let dt = 1.0 / 60.0;
+        let step = |rig: &mut Rig| {
+            rig.advance(dt);
+            let (nodes, _) = rig.posed();
+            let q = nodes[1].to_scale_rotation_translation().1;
+            2.0 * q.x.atan2(q.w)
+        };
+        let mut last = step(&mut rig);
+        assert_eq!(last, 0.0);
+        let walk = Some((
+            0,
+            Arc::new(m2_engine::partition::Layering::from_mask(&[false, true])),
+        ));
+        // (aiming, walking, for how many steps, where the spine ends)
+        for (aims, walks, steps, end) in [
+            (true, false, 13, 1.2),
+            (true, true, 19, -0.6),
+            (true, false, 19, 1.2),
+            (false, false, 13, 0.0),
+            // Let go half way in.
+            (true, false, 6, 0.6),
+            (false, false, 13, 0.0),
+        ] {
+            (rig.aim, rig.two_handed) = (aims.then_some(Vec3::Z), aims);
+            rig.animator.set_upper(walk.clone().filter(|_| walks));
+            for _ in 0..steps {
+                let now = step(&mut rig);
+                assert!((now - last).abs() < 0.125, "{last} to {now}");
+                last = now;
+            }
+            assert!((last - end).abs() < 0.02, "{last}, not {end}");
+        }
+        // Someone first posed aiming is aimed at once.
+        let mut new = crate::npc::tests::rig();
+        (new.skeleton, new.clips) = (rig.skeleton.clone(), rig.clips.clone());
+        new.set_sweeps(rig.sweep_clips());
+        new.animator.play(0);
+        (new.aim, new.two_handed) = (Some(Vec3::Z), true);
+        assert!((step(&mut new) - 1.2).abs() < 1e-3);
     }
 
     #[test]

@@ -2435,6 +2435,7 @@ pub fn empty_rig() -> Rig {
         lip: None,
         shuffling: false,
         aim_clock: 0.0,
+        aiming: Default::default(),
         cues: Vec::new(),
         posted: Vec::new(),
         stowed: false,
