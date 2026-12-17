@@ -406,6 +406,9 @@ pub struct Templates {
     pub vehicle_classes: HashMap<u32, u8>,
     /// Each template's exhausts, by id ([`crate::vehicle_parts`]).
     pub exhausts: HashMap<u32, Vec<crate::vehicle_parts::Exhaust>>,
+    /// Each template's effects shown as it moves through water, by id
+    /// ([`crate::water_effects`]).
+    pub water_effects: HashMap<u32, Vec<crate::water_effects::WaterEffect>>,
     /// Each template's `Winch`, by id ([`crate::winch`]).
     pub winches: HashMap<u32, crate::winch::WinchParams>,
     /// Each template's `ConnectPoint`s, by id ([`crate::winch`]).
@@ -1116,6 +1119,27 @@ impl Templates {
             })
             .unwrap_or_default()
     }
+    /// The water effects of template `name` (a vehicle's own), else of the
+    /// lowest id of `model`'s templates that have them.
+    pub fn water_effects_for(
+        &self,
+        name: &str,
+        model: u32,
+    ) -> &[crate::water_effects::WaterEffect] {
+        self.ids(name)
+            .iter()
+            .find_map(|id| self.water_effects.get(id))
+            .or_else(|| {
+                self.infos
+                    .iter()
+                    .filter(|(id, t)| t.model == Some(model) && self.water_effects.contains_key(id))
+                    .map(|(&id, _)| id)
+                    .min()
+                    .and_then(|id| self.water_effects.get(&id))
+            })
+            .map_or(&[], Vec::as_slice)
+    }
+
     /// The exhausts of template `name` (a vehicle's own), else of the
     /// lowest id of `model`'s templates that have them.
     pub fn exhausts_for(&self, name: &str, model: u32) -> &[crate::vehicle_parts::Exhaust] {
@@ -1557,6 +1581,7 @@ impl Templates {
             sound_gears,
             vehicle_classes: crate::vehicle_class::read(&db),
             exhausts: crate::vehicle_parts::read(&db),
+            water_effects: crate::water_effects::read(&db),
             winches: crate::winch::read(&db),
             connect_points: crate::winch::connect_points(&db),
             car_wheels: crate::tuning::car_wheels(&db),

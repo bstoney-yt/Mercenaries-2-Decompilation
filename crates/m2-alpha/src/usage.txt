@@ -276,6 +276,18 @@ m2-alpha [options]
                          rounds on their way, no longer than the rounds' own
                          models (round-check: PASS/FAIL lines and a RESULT
                          line)
+  --spray-check          no world, no picture: four boats on open water, each
+                         showing its template's own spray between its own
+                         speeds and none lying still (spray-check: PASS/FAIL
+                         lines and a RESULT line)
+  --soldier-round-check  no window, no world: how fast a soldier's rounds and
+                         hers fly from five guns, against their data
+                         (soldier-round-check: PASS/FAIL lines and a RESULT
+                         line)
+  --vehicle-round-check  no window, no world: how fast several vehicles' shells
+                         and rockets fly, fired by her and by an AI gunner
+                         (vehicle-round-check: PASS/FAIL lines and a RESULT
+                         line)
   --binocular-check      offscreen, no world: the binoculars' camera driven by
                          a scripted look and zoom; binocular-check: PASS or
                          FAIL lines and a RESULT line (exit 1 on a failure)

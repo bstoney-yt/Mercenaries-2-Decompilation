@@ -1876,6 +1876,11 @@ pub struct ScriptWorld {
     /// node tables built from them, by object ([`crate::node_damage`]).
     pub template_nodes: HashMap<String, crate::node_damage::TemplateNodes>,
     pub node_tables: HashMap<u32, m2_engine::node_health::NodeTable>,
+    /// The string table keys of the names the game shows
+    /// (`LocalizedName`): templates' by name in lower case, and the placed
+    /// objects' own.
+    pub template_localized: HashMap<String, u32>,
+    pub localized: HashMap<u32, u32>,
     /// The nodes of objects' models the game has hidden (a building's
     /// broken part and what hangs under it), by object, as name hashes: a
     /// node there no longer keeps its object alive
@@ -2078,7 +2083,37 @@ pub struct ScriptWorld {
     pub seats: crate::vehicle_seats::Seats,
 }
 
+/// What the game calls an object ([`ScriptWorld::localized_name`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Localized<'a> {
+    /// The string table's key of its name.
+    Key(u32),
+    /// The port's own objects, of no template the database has: the name
+    /// they were made with.
+    Own(&'a str),
+}
+
 impl ScriptWorld {
+    /// What the game calls `guid`: by its own `LocalizedName` record, else
+    /// its template's (0x823DAF68); `None` when neither has one (the game
+    /// shows nothing then).
+    pub fn localized_name(&self, guid: u32) -> Option<Localized<'_>> {
+        if let Some(&k) = self.localized.get(&guid) {
+            return Some(Localized::Key(k));
+        }
+        let o = self.objects.get(&guid)?;
+        let template = self
+            .placed_as
+            .get(&guid)
+            .unwrap_or(&o.name)
+            .to_ascii_lowercase();
+        if let Some(&k) = self.template_localized.get(&template) {
+            return Some(Localized::Key(k));
+        }
+        ((guid == 1 || guid >= FIRST_SPAWNED) && !self.template_names.contains(&template))
+            .then_some(Localized::Own(&o.name))
+    }
+
     /// The hibernation list's size for a census line: objects listed,
     /// movers, riders, and since last asked the objects looked at again
     /// and the full rebuilds.
@@ -5527,13 +5562,24 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
             None => Err(mlua::Error::runtime("Object.IsWinching: no winch")),
         }
     })?;
-    // No string tables yet: an object's own name.
+    // From the 360 code (0x8232E990): the object's `LocalizedName` key,
+    // its own or its template's, as the text mark-up `[0x%08x]`, which
+    // whatever shows it looks up; with a true second argument the key
+    // itself; nothing without one.
     add(&object, "GetLocalizedName", |w, lua, a| {
-        let o = id(a.first()).and_then(|g| w.objects.get(&g));
-        values([match o {
-            Some(o) => Value::String(lua.create_string(&o.name)?),
-            None => Value::Nil,
-        }])
+        let Some(g) = id(a.first()) else {
+            return values([Value::Nil]);
+        };
+        match w.localized_name(g) {
+            Some(Localized::Key(k)) if matches!(a.get(1), Some(Value::Boolean(true))) => {
+                values([Value::Number(f64::from(k))])
+            }
+            Some(Localized::Key(k)) => {
+                values([Value::String(lua.create_string(format!("[{k:#010x}]"))?)])
+            }
+            Some(Localized::Own(name)) => values([Value::String(lua.create_string(name)?)]),
+            None => values([]),
+        }
     })?;
     add(&object, "InSeat", |w, _, a| {
         values([Value::Boolean(
@@ -10285,6 +10331,52 @@ mod tests {
         };
         assert!(check("2785,-385"));
         assert!(!check("3600,-385"));
+    }
+
+    /// What the game calls a thing is its `LocalizedName`, its own ahead
+    /// of its template's, as mark-up the HUD looks up; a placed thing
+    /// without one has no name to show, never the data's internal one
+    /// (issue 1535: `poi_PMCHQ` over the radar).
+    #[test]
+    fn a_things_shown_name_is_never_its_internal_one() {
+        let (host, world) = setup();
+        {
+            let mut w = world.borrow_mut();
+            w.template_names.extend(["carbine".into(), "crate".into()]);
+            w.template_localized.insert("carbine".into(), 0x0000_beef);
+            for (g, name) in [
+                (70, "poi_PMCHQ"),
+                (71, "poi_unnamed"),
+                (72, "some carbine"),
+                (FIRST_SPAWNED + 0x100, "Carbine"),
+                (FIRST_SPAWNED + 0x101, "Crate"),
+                (FIRST_SPAWNED + 0x102, "Port's Own Gun"),
+            ] {
+                w.insert(g, Object::new(name, [0.0; 3]));
+            }
+            w.localized.insert(70, 0x9f57_f5e4);
+            w.placed_as.insert(72, "Carbine".into());
+        }
+        let shown = |g: u32| -> Option<String> {
+            host.lua()
+                .load(format!(
+                    r#"return (Object.GetLocalizedName(Sys.StringToGuid("{g:#x}")))"#
+                ))
+                .eval()
+                .unwrap()
+        };
+        assert_eq!(shown(70).as_deref(), Some("[0x9f57f5e4]"));
+        assert_eq!(shown(71), None);
+        assert_eq!(shown(72).as_deref(), Some("[0x0000beef]"));
+        assert_eq!(
+            shown(FIRST_SPAWNED + 0x100).as_deref(),
+            Some("[0x0000beef]")
+        );
+        assert_eq!(shown(FIRST_SPAWNED + 0x101), None);
+        assert_eq!(
+            shown(FIRST_SPAWNED + 0x102).as_deref(),
+            Some("Port's Own Gun")
+        );
     }
 
     #[test]

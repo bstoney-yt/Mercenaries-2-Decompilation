@@ -58,8 +58,8 @@ pub enum Request {
 /// What the loader sends back.
 #[derive(Debug)]
 pub enum Loaded {
-    Terrain(Request, Result<TerrainMesh, AssetError>),
-    Model(u32, Result<CpuModel, AssetError>),
+    Terrain(Request, Result<Box<TerrainMesh>, AssetError>),
+    Model(u32, Result<Box<CpuModel>, AssetError>),
     Scatter(u32, Result<CellScatter, AssetError>),
     /// Sent before the terrain or model that first uses it.
     Texture(u32, Option<DecodedTexture>),
@@ -195,7 +195,7 @@ impl Loader {
                                     }
                                 }
                             }
-                            Loaded::Terrain(request, mesh)
+                            Loaded::Terrain(request, mesh.map(Box::new))
                         }
                         Request::Model(h) => {
                             let model = source.model(h).and_then(|d| {
@@ -219,7 +219,7 @@ impl Loader {
                                     }
                                 }
                             }
-                            Loaded::Model(h, model)
+                            Loaded::Model(h, model.map(Box::new))
                         }
                         Request::Scatter(h) => {
                             let centre = index.cells.get(&h).copied().unwrap_or_default();
@@ -851,6 +851,17 @@ impl World {
         match source.texture(foam, 512) {
             Ok(t) => materials.add_texture(backend, foam, Some(&t))?,
             Err(e) => eprintln!("sea foam texture {foam:08x}: {e}"),
+        }
+        // What every shiny surface mirrors, wherever it is: the game binds
+        // this one cube for all its model draws (0x8256BBA8, sampler 13).
+        let cube = m2_assets::name_hash("global_defaultcubemap");
+        match source.cube(cube) {
+            Ok((size, faces)) => {
+                if let Err(e) = backend.set_reflection_map(size, &faces) {
+                    eprintln!("reflection cube {cube:08x}: {e}");
+                }
+            }
+            Err(e) => eprintln!("reflection cube {cube:08x}: {e}"),
         }
         // The noise the game's cloud shaders build the sky's clouds from.
         let noise = m2_assets::name_hash("cloud_noise");
@@ -2070,6 +2081,7 @@ impl World {
                         uv_offset: [0.0; 2],
                         tint: [1.0; 4],
                         beams_lit: false,
+                        moved: false,
                         surface: m2_render::SurfaceOverride::NONE,
                     },
                     layer: Layer::WORLD,
@@ -2196,6 +2208,7 @@ impl World {
                 continue;
             }
             let placed = Mat4::from_rotation_translation(o.rotation, o.position);
+            queue.place("object", i as u64, &places);
             m.draw_moved(
                 queue,
                 placed,
@@ -2205,6 +2218,7 @@ impl World {
             );
             drawn += 1;
         }
+        queue.moved(false);
         self.stats.objects_drawn = drawn;
         self.stats.far_trees_drawn = self.draw_far_trees(backend, queue, eye, frustum, &far)?;
         self.stats.scatter_drawn = self.draw_scatter(backend, queue, eye, frustum)?;
@@ -2229,6 +2243,7 @@ impl World {
                 uv_offset: [0.0; 2],
                 tint: [1.0; 4],
                 beams_lit: false,
+                moved: false,
                 surface: m2_render::SurfaceOverride::NONE,
             },
             layer: Layer::WORLD,
@@ -2254,6 +2269,7 @@ impl World {
                     uv_offset: [0.0; 2],
                     tint: [1.0; 4],
                     beams_lit: false,
+                    moved: false,
                     surface: m2_render::SurfaceOverride::NONE,
                 },
                 layer: Layer::WORLD,
@@ -2455,6 +2471,7 @@ impl World {
                         uv_offset: [0.0; 2],
                         tint: [1.0; 4],
                         beams_lit: false,
+                        moved: false,
                         surface: m2_render::SurfaceOverride::NONE,
                     },
                     layer: Layer::WORLD,
@@ -2522,6 +2539,7 @@ impl World {
                         uv_offset: [0.0; 2],
                         tint: [1.0; 4],
                         beams_lit: false,
+                        moved: false,
                         surface: m2_render::SurfaceOverride::NONE,
                     },
                     layer: Layer::WORLD,

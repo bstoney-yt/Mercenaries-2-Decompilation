@@ -11653,12 +11653,14 @@ pub(crate) fn offer(templates: &Templates, combat: &combat::Combat, what: &Leave
         let is = |t: Option<u32>| t.is_some() && (t == what.gun || t == Some(what.template));
         // From the 360 code (0x8228FC30): a weapon lying there is offered
         // only while no weapon she carries uses any of its ammunition
-        // records; else it gives her that ammunition.
+        // records; else it gives her that ammunition. Its own record
+        // is none: every weapon's names the one `Equipment` (8000436c, PC
+        // data), so all of them looked carried (#1534).
         let records: Vec<u32> = templates
             .leavings
             .pickups
             .get(&what.template)
-            .map(|p| p.gives.iter().map(|g| g.0).collect())
+            .map(|p| p.walked.iter().map(|g| g.0).collect())
             .unwrap_or_default();
         let uses = |r: &combat::Rifle| {
             let fires = r.ammo.map(|a| a.template);
@@ -13483,6 +13485,20 @@ mod tests {
         combat.rifle.template = Some(0x8000_af91);
         assert_eq!(offer(&db, &combat, &ak), Offer::Equip);
         combat.rifle.template = Some(0x8000_436f);
+        assert_eq!(offer(&db, &combat, &ak), Offer::TakeAmmo);
+        // #1534: every weapon's own record names the same `Equipment`, so
+        // it is no sign that she carries one; the grenade launcher is
+        // "Equip" over her rifle, with her second slot empty.
+        let (launcher, rifle, equipment) = (0x8000_6ea4, 0x8000_436f, 0x8000_436c);
+        let gun = |ammo| PickupInfo {
+            gives: vec![(equipment, 0), (ammo, 8)],
+            walked: vec![(ammo, 8)],
+            ..info(m2_engine::pickup::EQUIPMENT, 0, Vec::new())
+        };
+        let mut db = db;
+        (db.leavings.pickups).extend([(launcher, gun(0x8000_6ea6)), (rifle, gun(0x8000_4375))]);
+        let mgl = lying(launcher, Some(Weapon::GrenadeLauncher));
+        assert_eq!(offer(&db, &combat, &mgl), Offer::Equip);
         assert_eq!(offer(&db, &combat, &ak), Offer::TakeAmmo);
     }
 

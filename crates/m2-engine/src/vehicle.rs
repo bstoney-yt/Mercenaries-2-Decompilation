@@ -1408,6 +1408,26 @@ impl VehicleSpec {
         Some(m)
     }
 
+    /// How the node a weapon's muzzle flash is spawned at lies, model
+    /// space, aimed as [`node_place`](Self::node_place) takes it:
+    /// `hardpoint`'s (a name hash), else node `fallback`.
+    pub fn flash_turn(
+        &self,
+        hardpoint: Option<u32>,
+        fallback: Option<usize>,
+        turret: f32,
+        aims: &[(f32, f32)],
+    ) -> Option<Quat> {
+        let i = hardpoint
+            .and_then(|h| self.node_names.iter().position(|&n| n == h))
+            .or(fallback)?;
+        Some(
+            self.node_place(i, turret, aims)?
+                .to_scale_rotation_translation()
+                .1,
+        )
+    }
+
     /// Whether aimer `k` sits on the main turret (a tank's cupola gun),
     /// so turns with it too.
     fn aimer_on_turret(&self, k: usize) -> bool {
@@ -2184,6 +2204,25 @@ mod tests {
         assert_eq!(close_aim(0.4, 0.1, 80.0), 0.4);
         assert_eq!(close_aim(-0.3, 0.1, -1.0), 0.1, "behind: stays");
     }
+
+    // A SAM box's muzzle nodes lie on their backs (the LAV III AD's
+    // `hp_barreltip`s: +Y to the rear), so its back blast, along the
+    // effect's +Y, leaves behind it, not upwards.
+    #[test]
+    fn a_flash_lies_as_the_node_its_weapon_names() {
+        let mut s = m151();
+        s.node_names = vec![1, 0x6a0f_405b];
+        s.aimers.clear();
+        s.rest = vec![Mat4::IDENTITY; 2];
+        s.rest[1] = Mat4::from_rotation_x(-std::f32::consts::FRAC_PI_2);
+        let turn = s.flash_turn(Some(0x6a0f_405b), Some(0), 0.0, &[]).unwrap();
+        assert!((turn * Vec3::Y).distance(Vec3::NEG_Z) < 1e-5);
+        // A node the model lacks: the one the round left from; else none.
+        let rest = s.flash_turn(Some(7), Some(0), 0.0, &[]).unwrap();
+        assert!((rest * Vec3::Y).distance(Vec3::Y) < 1e-5);
+        assert!(s.flash_turn(Some(7), None, 0.0, &[]).is_none());
+    }
+
     // A released turret goes back to straight ahead at its yaw speed and
     // pitch spring, then rests (Turret_Step 0x82275608, flag 0x20).
     #[test]
