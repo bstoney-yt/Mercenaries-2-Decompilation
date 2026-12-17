@@ -2403,6 +2403,13 @@ impl ParkedVehicle {
 
     /// Whether its exhausts are going: it has a driver (`driven`: her) and
     /// is no wreck (from the 360 code, 0x822772B0).
+    /// Whether its engine runs for others to hear: a driver in its crew,
+    /// or `ai_driven` (traffic, or after a foe) while not wrecked
+    /// ([`crate::game::Game::engine_running`]).
+    pub fn engine_on(&self, ai_driven: bool) -> bool {
+        self.exhausting(false) || (ai_driven && !self.wrecked)
+    }
+
     pub fn exhausting(&self, driven: bool) -> bool {
         !self.wrecked
             && (driven
@@ -5450,6 +5457,21 @@ pub(crate) mod tests {
             [None, Some(38)]
         );
         assert_eq!(super::rebound_standing([None, None], &moved), [None, None]);
+    }
+
+    /// A vehicle the traffic drives runs its engine though its template
+    /// lists no crew (the pirates' `Mark (PR)`); one left standing without
+    /// a driver, or wrecked, does not.
+    #[test]
+    fn a_driven_vehicle_without_a_crew_runs_its_engine() {
+        let mut v = parked(Some(1), None);
+        v.crew.clear();
+        assert!(!v.engine_on(false));
+        assert!(v.engine_on(true));
+        v.wrecked = true;
+        assert!(!v.engine_on(true));
+        let crewed = parked(Some(1), None);
+        assert!(crewed.engine_on(false));
     }
 
     pub(crate) fn parked(spot: Option<u32>, guid: Option<u32>) -> super::ParkedVehicle {
