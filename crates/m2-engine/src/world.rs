@@ -2022,6 +2022,8 @@ pub struct WorldIndex {
     pub junction_links: Vec<JunctionLink>,
     /// The areas' traffic and passers-by (`PopulationDensity`).
     pub zones: Vec<crate::population::DensityZone>,
+    /// The lamps the layers place ([`crate::lights::read_placed`]).
+    pub lamps: Vec<crate::lights::PlacedLight>,
 }
 
 /// A road a layer places: the line its path draws in the world (its
@@ -2340,6 +2342,12 @@ impl WorldIndex {
                     }
                 }
                 world.add_junctions(&layer);
+                world.lamps.extend(crate::lights::read_placed(
+                    &layer,
+                    (!is_static).then_some(e.name_hash),
+                    &assets.templates.lights,
+                    &assets.templates.hibernation,
+                ));
                 world.zones.extend(crate::population::read_zones(
                     &layer,
                     e.name_hash,

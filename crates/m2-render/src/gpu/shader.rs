@@ -90,7 +90,7 @@ struct Frame {
     mirror: vec4<f32>,
     // Point lights, two rows each: xyz position, w inner reach; rgb
     // colour (brightness included), a outer reach (0: none)
-    lights: array<vec4<f32>, 16>,
+    lights: array<vec4<f32>, 96>,
     // x: how many of them
     light_info: vec4<f32>,
     // The sun's disc: rgb its colour (display values, 0 for none), w the
@@ -100,25 +100,29 @@ struct Frame {
 
 // The point lights' light on a surface at `p` facing `n`, summed as the
 // game's shaders do: each light's colour times saturate(d * a + b) (1
-// within its inner reach, 0 at its outer) times N.L, in display values
-// when light is summed in them.
+// within its inner reach, 0 at its outer) times N.L. The colour is a
+// display value, handed to the shaders as it is (0x821F9CC8).
 fn point_lights(p: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
     var sum = vec3<f32>(0.0);
+    var reaching = 0;
     let count = i32(frame.light_info.x);
     for (var i = 0; i < count; i = i + 1) {
         let a = frame.lights[i * 2];
         let b = frame.lights[i * 2 + 1];
-        if b.a <= 0.0 {
-            continue;
-        }
         let to = a.xyz - p;
-        let d = length(to);
-        let reach = clamp((b.a - d) / max(b.a - a.w, 1e-3), 0.0, 1.0);
-        if reach <= 0.0 {
+        let away = dot(to, to);
+        if away >= b.a * b.a {
             continue;
         }
+        let d = sqrt(away);
+        let reach = clamp((b.a - d) / max(b.a - a.w, 1e-3), 0.0, 1.0);
         let n_dot_l = max(dot(n, to / max(d, 1e-3)), 0.0);
-        sum = sum + light_to_display(b.rgb) * reach * n_dot_l;
+        sum = sum + b.rgb * reach * n_dot_l;
+        // As many as the game gives a model.
+        reaching = reaching + 1;
+        if reaching == 8 {
+            break;
+        }
     }
     return sum;
 }
