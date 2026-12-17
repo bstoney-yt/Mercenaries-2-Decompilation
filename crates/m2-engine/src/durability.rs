@@ -13,7 +13,7 @@
 use std::collections::{HashMap, HashSet};
 
 use m2_assets::{Layer, name_hash};
-use m2_math::glam::Vec3;
+use m2_math::glam::{Quat, Vec3};
 
 use crate::tuning::Table;
 
@@ -76,6 +76,17 @@ pub fn blast_damage(damage: f32, least: f32, radius: f32, d: f32) -> f32 {
     }
     let falloff = (1.0 - d / radius.max(0.01)).clamp(0.0, 1.0);
     (damage * falloff).max(least)
+}
+
+/// How far a blast at `at` is from something standing at `position`,
+/// turned by `rotation`, whose model's box is `lo` to `hi`: to the
+/// nearest point of the box in its own frame, 0 inside it. From the 360
+/// code: 0x82291640 turns the blast's place into the object's frame
+/// (0x82856220) and measures to its model's box (0x82291578), whatever it
+/// is, a person apart.
+pub fn blast_distance(at: Vec3, position: Vec3, rotation: Quat, lo: Vec3, hi: Vec3) -> f32 {
+    let local = rotation.inverse() * (at - position);
+    local.distance(local.clamp(lo, hi))
 }
 
 /// How hard a blast pushes, by the size (m³) of what it pushes: up to
@@ -752,6 +763,69 @@ pub fn submerged_share(bottom: f32, top: f32, water: f32) -> f32 {
     ((water - bottom) / (top - bottom)).clamp(0.0, 1.0)
 }
 
+/// A car left on its roof, which burns out.
+///
+/// From the 360 code: after each physics step a car (0x8218A560, its
+/// vtable's +0xC8) that is flipped (its up axis under 0.5 high, no wheel
+/// touching: [`crate::Physics::vehicle_flipped`]), its up axis pointing
+/// down, slower than 0.2 m/s (0.04 squared, 0x820F9600), posts physics
+/// event 5 once, and event 6 once it is flipped no more; neither while
+/// over a tenth of it is under water (0x820BB468, the share 0x821A7608
+/// keeps). Event 5 sets the car a 5 s timer (0x82281FA8, 0x820BAF84) and
+/// event 6 takes it off. The timer run out, the car takes
+/// [`roof_damage`] (0x822807E8). Its riders get nothing of it: the
+/// event's other readers (0x82206128, 0x8235EFA0) only take event 0, the
+/// sinking. They are in it until it goes.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct OnRoof {
+    /// Event 5 is posted, and event 6 not since.
+    pub over: bool,
+    /// What is left of its time, seconds.
+    pub left: Option<f32>,
+}
+
+/// How long a car lies on its roof before it catches fire, seconds.
+pub const ROOF_TIME: f32 = 5.0;
+/// Slower than this a car on its roof lies still, m/s.
+pub const ROOF_STILL: f32 = 0.2;
+/// The share under water over which a car's roof test is not made.
+pub const ROOF_WATER: f32 = 0.1;
+
+impl OnRoof {
+    /// `dt` seconds on, the car `flipped`, its up axis `up` high, going
+    /// `speed` m/s with `under` of it under water: whether its time just
+    /// ran out.
+    pub fn step(&mut self, flipped: bool, up: f32, speed: f32, under: f32, dt: f32) -> bool {
+        if under <= ROOF_WATER {
+            if self.over && !flipped {
+                *self = Self::default();
+            } else if !self.over && flipped && up < 0.0 && speed < ROOF_STILL {
+                *self = Self {
+                    over: true,
+                    left: Some(ROOF_TIME),
+                };
+                return false;
+            }
+        }
+        let Some(left) = self.left.as_mut() else {
+            return false;
+        };
+        *left -= dt;
+        if *left > 0.0 {
+            return false;
+        }
+        self.left = None;
+        true
+    }
+}
+
+/// What a car whose time on its roof ran out takes, its health `health`:
+/// down to half a point under its `TickDamage` threshold `below`, so that
+/// it catches fire and burns out (0x822807E8, 0x820D9EDC).
+pub fn roof_damage(health: f32, below: f32) -> f32 {
+    health - below + 0.5
+}
+
 /// Each template's `Buoyancy` record, by id.
 pub fn buoyancy(db: &Layer<'_>) -> HashMap<u32, Buoyancy> {
     let t = Table::new(db, "Buoyancy");
@@ -772,16 +846,6 @@ pub fn buoyancy(db: &Layer<'_>) -> HashMap<u32, Buoyancy> {
             ))
         })
         .collect()
-}
-
-/// How hard a vehicle of `mass` (kg) running into something at `speed`
-/// (m/s) hits it, before the damage table scales it by what it hits (its
-/// `ModifierKey` row) and the vehicle's kind of damage ([`RAM_KIND`]): a
-/// tonne at a metre a second does 1, so a 2,000 kg Valiant at 10 m/s does
-/// 20 and a 32,000 kg tank at 8 m/s 256. Invented: the data gives the kind
-/// of a ram's damage and what each thing takes of it, not its size.
-pub fn ram(mass: f32, speed: f32) -> f32 {
-    mass * speed / 1000.0
 }
 
 /// How hard two bodies of `mass_a` and `mass_b` (kg) meet when they close
@@ -852,34 +916,6 @@ pub const RAM_KIND: &str = "Car";
 /// for.
 pub const KNOCKDOWN_DAMAGE: f32 = 2.0;
 pub const KNOCKDOWN_SECONDS: f32 = 5.0;
-
-/// What a vehicle of `mass` (kg) whose ram is of kind `key` (a name hash:
-/// `Car`, `Tank`) does to a person whose `ModifierKey` row is `row`
-/// (`Human`, `HumanArmor`, `Hero`), running into them at `speed` (m/s):
-/// its [`ram`] times the damage table's cell. A `Human` takes three times a
-/// `Car`'s and twice a `Tank`'s, a `HumanArmor` once either, the `Hero`
-/// a fifth. A row or column the table lacks takes the `Human` row's, then
-/// the ram itself. People take [`PERSON_RAM`] times the ram.
-pub fn run_over(
-    table: &crate::tuning::DamageTable,
-    row: u32,
-    key: u32,
-    mass: f32,
-    speed: f32,
-) -> f32 {
-    let scale = table
-        .scale(row, key)
-        .or_else(|| table.scale(name_hash("Human"), key))
-        .unwrap_or(1.0);
-    ram(mass, speed) * PERSON_RAM * scale
-}
-
-/// How much harder a ram hits a person than a prop. Invented (playtest
-/// 6): at 1, a 1,000 kg car at 15 m/s did a `Human` 45 of their 100
-/// health, and the playtest's soldiers got up from cars driven through
-/// them (4 killed by vehicles in 25 minutes); at 5, one at 7 m/s
-/// (25 km/h) kills.
-pub const PERSON_RAM: f32 = 5.0;
 
 /// A blast's reach and damage (`Explosive`).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -993,6 +1029,33 @@ mod tests {
     /// A point beside a blast is pushed out and up by `MaxForce` times
     /// the falloff, held to 10 m/s across the ground (0x8215C840).
     #[test]
+    fn a_car_on_its_roof_has_five_seconds() {
+        let dt = 1.0 / 60.0;
+        let mut r = OnRoof::default();
+        // Sliding on its roof, or on its side: not yet.
+        assert!(!r.step(true, -1.0, 0.3, 0.0, dt));
+        assert!(!r.step(true, 0.1, 0.0, 0.0, dt));
+        assert_eq!(r, OnRoof::default());
+        // Still, it has 5 s, once.
+        let after = |r: &mut OnRoof| (0..600).position(|_| r.step(true, -1.0, 0.0, 0.0, dt));
+        let n = after(&mut r).expect("its time runs out");
+        assert!((300..=302).contains(&n), "{n} steps");
+        assert_eq!(after(&mut r), None);
+        // Pushed on to its side its time runs on; on its wheels it stops.
+        let mut r = OnRoof::default();
+        r.step(true, -1.0, 0.0, 0.0, dt);
+        r.step(true, 0.2, 1.0, 0.0, dt);
+        assert!(r.left.is_some_and(|l| l < ROOF_TIME));
+        r.step(false, 1.0, 1.0, 0.0, dt);
+        assert_eq!(r, OnRoof::default());
+        // In the water the test is not made.
+        assert!(!r.step(true, -1.0, 0.0, 0.2, dt));
+        assert_eq!(r, OnRoof::default());
+        // A car of 500 that burns below 100 is left 99.5.
+        assert_eq!(500.0 - roof_damage(500.0, 100.0), 99.5);
+    }
+
+    #[test]
     fn a_blast_pushes_a_debris_point_out_and_up_capped() {
         let push = BlastPush {
             at: Vec3::ZERO,
@@ -1065,6 +1128,24 @@ mod tests {
 
     // A blast falls off with the distance to none at its edge, but never
     // under its least within reach (`fx_Explosion_HugeOil`'s 400, 95, 8 m).
+    // ChiCon003's tower (nightly 2026-12-15): 162 m high, its box
+    // [-1051, -34, 975] to [-995, 128, 1031], hit by 21 satellite bombs at
+    // [-1033.3, 109.2, 977], 28.5 m flat from its middle.
+    #[test]
+    fn a_blast_measures_to_the_box_of_what_it_reaches() {
+        let (lo, hi) = (Vec3::new(-28.0, 0.0, -28.0), Vec3::new(28.0, 162.0, 28.0));
+        let tower = Vec3::new(-1023.0, -34.0, 1003.0);
+        let d = |at, turn| blast_distance(at, tower, turn, lo, hi);
+        assert_eq!(d(Vec3::new(-1033.3, 109.2, 977.0), Quat::IDENTITY), 0.0);
+        // Beside it, and over it.
+        let beside = Vec3::new(-1023.0, 50.0, 970.0);
+        assert!((d(beside, Quat::IDENTITY) - 5.0).abs() < 1e-3);
+        assert!((d(Vec3::new(-1023.0, 138.0, 1003.0), Quat::IDENTITY) - 10.0).abs() < 1e-3);
+        // In its own frame: turned 45 degrees, its corner is over there.
+        let turned = Quat::from_rotation_y(std::f32::consts::FRAC_PI_4);
+        assert_eq!(d(beside, turned), 0.0);
+    }
+
     #[test]
     fn a_blast_falls_off_to_its_least_within_reach() {
         assert_eq!(blast_damage(400.0, 95.0, 8.0, 0.0), 400.0);
@@ -1143,29 +1224,6 @@ mod tests {
         assert_eq!(crash_damage(300.0, 0.0), 0.0, "a cell of nothing");
         assert_eq!(crash_base(4.9), 0.0);
         assert!((crash_base(60.0) - 0.6).abs() < 1e-6);
-    }
-
-    // A ram is a tonne a metre a second, times the table's cell for the
-    // person's row and the vehicle's kind; a row the table lacks takes the
-    // `Human` row's.
-    #[test]
-    fn a_run_over_is_the_ram_times_the_tables_cell() {
-        let (human, hero, car) = (name_hash("Human"), name_hash("Hero"), name_hash(RAM_KIND));
-        let mut data = vec![0u8; 0x48];
-        let mut put = |v: u32| data.extend_from_slice(&v.to_le_bytes());
-        put(2);
-        put(1);
-        put(human);
-        put(hero);
-        put(car);
-        put(3.0f32.to_bits());
-        put(0.2f32.to_bits());
-        let table = crate::tuning::DamageTable::parse(&data).expect("table");
-        assert_eq!(ram(2000.0, 10.0), 20.0);
-        assert_eq!(run_over(&table, human, car, 2000.0, 10.0), 300.0);
-        assert!((run_over(&table, hero, car, 2000.0, 10.0) - 20.0).abs() < 1e-5);
-        assert_eq!(run_over(&table, 0x1234, car, 2000.0, 10.0), 300.0);
-        assert_eq!(run_over(&table, human, 0x1234, 2000.0, 10.0), 100.0);
     }
 
     #[test]

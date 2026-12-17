@@ -13,12 +13,17 @@
 //!   clearance (it is the base class's, in all twelve camera vtables from
 //!   0x820EC824 to 0x820F03CC): the car, helicopter, tank and turret
 //!   cameras too. The one followed is the camera's owner, except a
-//!   vehicle (kind 2) with fewer than three of something in its record
-//!   (+0x158's +0x208, not identified) and a rider of kind 1 that answers
-//!   its +0x30 test: then that rider (0x824BDD50). Inferred: the rider
-//!   is the one drawn in her seat (the +0x30 test), so in a car she is
-//!   followed, 1.5 m over her seat, and in a closed tank or helicopter
-//!   the vehicle's body.
+//!   vehicle (kind 2) whose drive (+0x158) is missing or has fewer than
+//!   three wheels (its +0x208): then the first rider of kind 1 that
+//!   answers its +0x30 test (0x824BDD50) ([`follows_rider`]). Only the
+//!   car class builds that drive (0x821897F8, the only store to a vehicle
+//!   body's +0x158: a 0x284-byte car action, once the car is awake), and
+//!   its set-up counts one wheel per `_CarWheel` node into +0x208
+//!   (0x8219B5A0). The rider's +0x30 (0x8217DC30) is its byte +0x40, set
+//!   through +0x2C (0x8217DC38) by 0x82185408 when one of its rider links
+//!   (0x836540FC) is to a player's character (0x824675F0, the player pool
+//!   0x83657FA8): her. So in a car with wheels the car's body is followed;
+//!   in a tank, boat or helicopter, she is, 1.5 m over her seat.
 //! - **The point on a body** (0x824BDB00). From the camera toward the
 //!   body's centre of mass (+0x130 of its rigid body; without one, the
 //!   middle of its box, 0x8216F9C0): a point 1.5 x the distance along the
@@ -71,6 +76,14 @@
 //! reader was not found.
 
 use m2_math::glam::Vec3;
+
+/// Whether the clearance follows her rather than the vehicle she rides
+/// (0x824BDD50): `car_wheels` is the wheel count of a car's drive, `None`
+/// for a vehicle with none (tank, boat, helicopter). Fewer than three
+/// wheels, or no drive: her.
+pub fn follows_rider(car_wheels: Option<usize>) -> bool {
+    car_wheels.is_none_or(|n| n < 3)
+}
 
 /// How far past the body's centre the walk starts, a share of the
 /// camera's distance to it (0x820BB6AC), and the walk's step (0x820BB468).
@@ -363,6 +376,14 @@ mod tests {
         assert!((half - 0.5 * (1.0 - KEEP_IN)).abs() < 1e-3, "{half}");
         // A second gets nearly there.
         assert!((ease(0.0, 1.0, false, 1.0) - 1.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn a_car_is_followed_and_a_tank_rider_is() {
+        assert!(!follows_rider(Some(4)));
+        assert!(!follows_rider(Some(3)));
+        assert!(follows_rider(Some(2)));
+        assert!(follows_rider(None));
     }
 
     #[test]

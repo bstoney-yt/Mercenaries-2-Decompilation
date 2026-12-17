@@ -342,7 +342,7 @@ fn ready_callback(w: &mut ScriptWorld, _: &Lua, a: &[Value]) -> mlua::Result<Mul
 
 /// `VO.CancelAll()` (`0x82349398`): every line stops (`0x82277D30`
 /// cancels from the last one down), and it answers true.
-fn vo_cancel_all(w: &mut ScriptWorld, _: &Lua, _: &[Value]) -> mlua::Result<MultiValue> {
+pub(crate) fn vo_cancel_all(w: &mut ScriptWorld, _: &Lua, _: &[Value]) -> mlua::Result<MultiValue> {
     let hush = w.vo.cancel_all();
     w.commands.extend(hush);
     Ok(yes_no(true))
@@ -432,7 +432,6 @@ pub(crate) fn install(
         add(&sound, name, f)?;
     }
     let vo = lib("VO")?;
-    add(&vo, "CancelAll", vo_cancel_all)?;
     // Pause and Unpause share one native (`0x82349400`), as PauseAll and
     // UnpauseAll do (`0x82349550`): each sends the same message (kind 2)
     // for the lines it finds and answers true. Not passed to the game.

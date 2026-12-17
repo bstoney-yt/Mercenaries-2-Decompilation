@@ -48,8 +48,10 @@
 //! people count, the two the Beta can name, and a soldier without a
 //! template of his own shows his faction's badge and no name.
 //!
-//! Aiming a gun with a scope (`WeaponScope`: the sniper rifles', the
-//! anti-material rifle's) shows the same screen with `bSniper` set, its
+//! With a gun with a scope in hand (`WeaponScope`: the sniper rifles', the
+//! anti-material rifle's), the same key raises and lowers the scope
+//! instead ([`crate::game::scope_next`]; a reload starting lowers it).
+//! It shows the same screen with `bSniper` set, its
 //! "Sniper Scope" tree, and looks through the same camera with the
 //! scope's zoom in place of the binoculars' ([`Binoculars::with`]; the
 //! 360's `Binoculars` state with the scope's record, 0x824366CC): from

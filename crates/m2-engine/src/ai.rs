@@ -3,8 +3,8 @@
 //! in a fight), `AiSkill`, `Perception` (how well they see and hear, and
 //! how wide they look), `Health`, and the `AiBehavior` switches that turn
 //! things off (no crouching, no grenades, no vehicles, ...). A layer's
-//! entity may carry its own `AiBehavior`, which stands in for its
-//! template's.
+//! entity may carry its own `AiBehavior`, `Perception` or `Stimulus`, which
+//! stands in for its template's ([`Own`]).
 //!
 //! The database keys fields by [`name_hash`] alone. The names here hash to
 //! the fields' keys (found by trying words, as in [`tuning`](crate::tuning));
@@ -298,6 +298,51 @@ pub(crate) fn flags(table: &Table<'_>, record: &[u8]) -> AiFlags {
     flags
 }
 
+/// What a layer's entities carry of their own in place of their
+/// template's: `AiBehavior`, `Perception` and `Stimulus`. Prisoners and the
+/// jailed are placed with a `Visibility` of 0 (ChiCon001's
+/// `PartyOfficial`, whose template `Chinese VIP` has 90): no one looking
+/// for a target sees them, their guards least of all.
+///
+/// Their own `Ai` records are not read yet.
+pub(crate) struct Own<'a> {
+    behaviour: Table<'a>,
+    perception: Table<'a>,
+    stimulus: Table<'a>,
+}
+
+impl<'a> Own<'a> {
+    pub(crate) fn new(layer: &Layer<'a>) -> Self {
+        Self {
+            behaviour: Table::new(layer, "AiBehavior"),
+            perception: Table::new(layer, "Perception"),
+            stimulus: Table::new(layer, "Stimulus"),
+        }
+    }
+
+    /// `entity`'s profile, its template's being `template`.
+    pub(crate) fn profile(&self, entity: u32, template: &AiProfile) -> AiProfile {
+        let get = |t: &Table<'_>, name: &str, or: f32| {
+            t.of_template(entity)
+                .first()
+                .and_then(|r| t.float(r, name_hash(name)))
+                .unwrap_or(or)
+        };
+        AiProfile {
+            vision: get(&self.perception, "Vision", template.vision),
+            hearing: get(&self.perception, "Hearing", template.hearing),
+            vision_fov: get(&self.perception, "VisionFOV", template.vision_fov),
+            visibility: get(&self.stimulus, "Visibility", template.visibility),
+            flags: self
+                .behaviour
+                .of_template(entity)
+                .first()
+                .map_or(template.flags, |r| flags(&self.behaviour, r)),
+            ..*template
+        }
+    }
+}
+
 /// Every template's `AiBehavior` switches, by template id: those
 /// with the component only.
 pub fn behaviour(db: &Layer<'_>) -> HashMap<u32, AiFlags> {
@@ -403,6 +448,50 @@ mod tests {
     }
 
     use super::*;
+
+    // ChiCon001's `PartyOfficial` is placed with a `Visibility` of 0; his
+    // template has 90.
+    #[test]
+    fn an_entitys_own_records_stand_in_for_its_templates() {
+        let data: Vec<u8> = [0xb52ee, 0f32.to_bits()]
+            .iter()
+            .flat_map(|w: &u32| w.to_le_bytes())
+            .collect();
+        let stimulus = m2_assets::layer::Component {
+            name: "Stimulus",
+            hash: 0,
+            version: 1,
+            count: 1,
+            flags: 0,
+            record_size: 4,
+            fields: vec![m2_assets::layer::Field {
+                ty: 0,
+                name_hash: name_hash("Visibility"),
+                unk_0x08: 0,
+                offset: 0,
+                bit_shift: 0,
+                bit_width: 0,
+            }],
+            data: &data,
+            grouped: false,
+        };
+        let own = Own::new(&Layer {
+            header: [0; 2],
+            enums: &[],
+            components: vec![stimulus],
+            flgt: 0,
+            flags: &[],
+            uniq: &[],
+        });
+        let template = AiProfile {
+            visibility: 90.0,
+            vision: 1.25,
+            ..AiProfile::default()
+        };
+        let placed = own.profile(0xb52ee, &template);
+        assert_eq!((placed.visibility, placed.vision), (0.0, 1.25));
+        assert_eq!(own.profile(0x12d5a7, &template), template);
+    }
 
     #[test]
     fn the_guessed_names_hash_to_the_fields() {

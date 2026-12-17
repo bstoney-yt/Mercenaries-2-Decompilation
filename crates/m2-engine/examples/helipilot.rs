@@ -83,6 +83,40 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             continue;
         };
         let pilot_tuning = spec.tuning.pilot.unwrap_or(PilotTuning::DEFAULT);
+        // `HP_LAND=1`: only what a landing search is made of (`LZ_HELI`
+        // for lzprobe), per template.
+        if std::env::var_os("HP_LAND").is_some() {
+            // Its `Rotor` records' hardpoints (field 0) and their height
+            // in its model, as 0x822BCC08 reads them.
+            let rotor = db.component("Rotor");
+            let hps = source
+                .model(*model)
+                .ok()
+                .and_then(|d| d.parse().ok().map(|m| m2_engine::model::hardpoints(&m)))
+                .unwrap_or_default();
+            for (rid, r) in rotor.and_then(|c| c.records()).unwrap_or_default() {
+                if rid != id || r.len() < 4 {
+                    continue;
+                }
+                let hp = u32::from_le_bytes([r[0], r[1], r[2], r[3]]);
+                let y = m2_engine::model::hardpoint(&hps, hp).map(|m| m.w_axis.y);
+                println!("{name}: rotor hardpoint {hp:08x} height {y:?}");
+            }
+            let (lo, hi) = spec.hull;
+            println!(
+                "{name}: LZ_HELI={},{},{},{},{},{},{},{},{}",
+                lo.x,
+                lo.y,
+                lo.z,
+                hi.x,
+                hi.y,
+                hi.z,
+                pilot_tuning.min_altitude,
+                pilot_tuning.landing_slope,
+                pilot_tuning.outer_height.max(1.5)
+            );
+            continue;
+        }
         let (mut p, vid) = start(&spec);
         let mut pilot = HeliPilot::new(pilot_tuning, &flight);
         // Up to 30 m and held there for 30 s.
