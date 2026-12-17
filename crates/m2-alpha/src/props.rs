@@ -402,6 +402,10 @@ pub struct Props {
     /// too (keys with the top bit set: [`ISLAND`]): each one's first body
     /// and half its box, for how big it looks.
     island_thrown: HashMap<u32, (DebrisId, f32)>,
+    /// The broken-off pieces the disposer holds ([`piece_key`]), each with
+    /// half its box's diagonal; and how many it was ever asked to.
+    held_pieces: HashMap<u32, (DebrisId, f32)>,
+    asked_pieces: u32,
     /// The island's placed objects the disposer took away, for the world
     /// to remove ([`take_disposed_island`](Self::take_disposed_island)).
     disposed_island: Vec<usize>,
@@ -432,6 +436,12 @@ pub type BodyNear = (u32, u32, Vec<DebrisId>, (Vec3, Vec3));
 /// a key is goes by [`Props`]'s island entries, not by the bit (q744e: a
 /// thrown prop was taken for an island object and dropped as gone).
 pub const ISLAND: u32 = 0x8000_0000;
+
+/// The key the disposer holds the `n`th broken-off piece by: the top two
+/// bits set, over every entity's ([`Props::admit_pieces`]).
+fn piece_key(n: u32) -> u32 {
+    0xc000_0000 | n & 0x3fff_ffff
+}
 
 /// Which parts of a prop are broken ([`m2_engine::ModelParts`]), and the
 /// nodes hidden for it.
@@ -1675,8 +1685,13 @@ impl Props {
 
     fn wreck_by(&mut self, physics: &mut Physics, entity: u32, hit: Hit) -> bool {
         let broke = self.wreck_hit(physics, entity, hit);
+        // What broke apart asked for its pieces ([`admit_pieces`](Self::admit_pieces)).
         if broke && matches!(hit, Hit::Blast(..)) {
-            self.blast_thrown(physics, entity);
+            if self.broken.contains_key(&entity) {
+                self.thrown += 1;
+            } else {
+                self.blast_thrown(physics, entity);
+            }
         }
         broke
     }
@@ -1719,6 +1734,39 @@ impl Props {
         true
     }
 
+    /// The pieces something broke into, each an object of its own, ask
+    /// the disposer for a place in turn, by their tonnes ([`pool_for`]):
+    /// `pieces` gives each with its tonnes and half its box's diagonal. One
+    /// refused is gone at once, and so is what one taken in displaces.
+    ///
+    /// From the 360 code (0x8220A9A8 -> 0x822099B8, as an object's physics
+    /// is made), and seen in Xenia (2026-12-17, issue #1545): the jungle
+    /// gate's 42 pieces are made in the order of their nodes; the first 16
+    /// light ones and every heavy one appeared, the 11 light ones after them
+    /// were gone before the first look.
+    fn admit_pieces(&mut self, physics: &mut Physics, pieces: &[(DebrisId, f32, f32)]) {
+        let mut refused = 0;
+        for &(id, tonnes, half) in pieces {
+            let Some(at) = physics.debris_place(id) else {
+                continue;
+            };
+            let key = piece_key(self.asked_pieces);
+            self.asked_pieces = self.asked_pieces.wrapping_add(1);
+            let away = at.w_axis.truncate().distance(self.eye);
+            let seen = m2_engine::disposer::seen_size(half, away);
+            let pool = pool_for(false, false, tonnes);
+            self.held_pieces.insert(key, (id, half));
+            if self.dispose_for(physics, pool, key, seen) == Admit::Refused {
+                self.held_pieces.remove(&key);
+                physics.remove_debris(id);
+                refused += 1;
+            }
+        }
+        if refused > 0 {
+            eprintln!("props: the disposer has no place for {refused} of the pieces: gone");
+        }
+    }
+
     /// Whether `entity` stands fixed for good because the disposer had no
     /// place for it and it has no wreck to show
     /// ([`admit_loose`](Self::admit_loose)): running into it doesn't bring
@@ -1745,7 +1793,9 @@ impl Props {
                 "props: the disposer takes {old:#x} away for {key:#x} ({} held)",
                 self.disposer.len()
             );
-            if self.island_thrown.contains_key(&old) {
+            if let Some((id, _)) = self.held_pieces.remove(&old) {
+                physics.remove_debris(id);
+            } else if self.island_thrown.contains_key(&old) {
                 self.island_thrown.remove(&old);
                 self.disposed_island.push((old & !ISLAND) as usize);
                 self.disposed.push(old);
@@ -1776,7 +1826,8 @@ impl Props {
     /// its first loose piece's place (where it was, if none) and half its
     /// model's box. `None` once it is gone.
     fn seen(&self, physics: &Physics, entity: u32) -> Option<f32> {
-        if let Some(&(first, half)) = self.island_thrown.get(&entity) {
+        let alone = self.held_pieces.get(&entity);
+        if let Some(&(first, half)) = alone.or_else(|| self.island_thrown.get(&entity)) {
             let at = physics.debris_place(first)?.w_axis.truncate();
             return Some(m2_engine::disposer::seen_size(half, at.distance(self.eye)));
         }
@@ -2067,14 +2118,19 @@ impl Props {
             if let Some(breakup) = m.breakup.as_deref()
                 && !self.knocked.contains_key(&entity)
             {
+                // What their own bodies weigh, and half their boxes' diagonals.
+                let sizes: Vec<PieceSize> = (breakup.pieces.pieces.iter())
+                    .map(|p| (p.mass / 1000.0, p.extent().length() * 0.5, p.is_small()))
+                    .collect();
                 let breakup = &weighed(breakup, self.piece_mass.get(&entity).copied());
                 let pieces = match hit {
                     Hit::Blast(blast, scale) => {
-                        throw(physics, breakup, placed, blast, scale * fudge)
+                        let scale = scale * fudge;
+                        throw(physics, entity, breakup, &sizes, placed, blast, scale)
                     }
-                    Hit::Crash(velocity, spin) => {
-                        Some(knock_on(physics, breakup, placed, velocity, spin))
-                    }
+                    Hit::Crash(velocity, spin) => Some(knock_on(
+                        physics, entity, breakup, &sizes, placed, velocity, spin,
+                    )),
                 };
                 if let Some(pieces) = pieces {
                     match hit {
@@ -2121,7 +2177,12 @@ impl Props {
                             !held
                         });
                     }
+                    let asking: Vec<_> = (pieces.iter().zip(&sizes))
+                        .filter(|(_, s)| !s.2)
+                        .map(|(&id, s)| (id, s.0, s.1))
+                        .collect();
                     self.broken.insert(entity, pieces);
+                    self.admit_pieces(physics, &asking);
                 }
             }
             self.wall_wreck(physics, entity);
@@ -2894,7 +2955,7 @@ impl Props {
         for e in self.disposer.keys().filter(|e| !seen.contains_key(e)) {
             eprintln!(
                 "props: the disposer drops {e:#x}: gone ({})",
-                if self.island_thrown.contains_key(&e) {
+                if self.island_thrown.contains_key(&e) || self.held_pieces.contains_key(&e) {
                     "its body is gone"
                 } else if self.shown.contains_key(&e) {
                     "its model is not in"
@@ -2904,6 +2965,8 @@ impl Props {
             );
         }
         self.disposer.update(self.clock, |e| seen.get(&e).copied());
+        let disposer = &self.disposer;
+        self.held_pieces.retain(|&k, _| disposer.holds(k));
         // A placed object put up as sleeping bodies of its own comes loose
         // when something first wakes it: it asks the disposer for a place
         // then; refused, it gives its bodies up and stands where they took
@@ -4294,13 +4357,19 @@ impl Sinking {
 /// one left in it sticks there.
 const UNBURY_MOST: f32 = 4.0;
 
+/// A piece's own body's tonnes, half its box's diagonal (metres), and
+/// whether it is too small for a body.
+type PieceSize = (f32, f32, bool);
+
 /// Throws `breakup`'s pieces, the model placed at `placed`, as `blast`
 /// pushes each ([`BlastPush::throw`], by its own box, the 360 code's),
 /// `scale` times as fast, each lifted out of the ground it starts in.
 /// `None` (nothing thrown) without a blast.
 fn throw(
     physics: &mut Physics,
+    entity: u32,
     breakup: &Breakup,
+    sizes: &[PieceSize],
     placed: Mat4,
     blast: Option<BlastPush>,
     scale: f32,
@@ -4311,11 +4380,12 @@ fn throw(
         .pieces
         .iter()
         .zip(loose.starts(placed))
-        .map(|(piece, at)| {
+        .zip(sizes)
+        .map(|((piece, at), &(tonnes, ..))| {
             let corners = corners(at, piece);
             let lift = Mat4::from_translation(Vec3::Y * buried(physics, &corners));
             let (velocity, spin) = launch(&corners, push, scale);
-            physics.add_rubble(piece, lift * at, velocity, spin)
+            physics.add_rubble(piece, lift * at, velocity, spin, entity, tonnes)
         })
         .collect();
     Some(pieces)
@@ -4344,7 +4414,9 @@ fn weighed(breakup: &Breakup, kg: Option<f32>) -> std::borrow::Cow<'_, Breakup> 
 
 fn knock_on(
     physics: &mut Physics,
+    entity: u32,
     breakup: &Breakup,
+    sizes: &[PieceSize],
     placed: Mat4,
     velocity: Vec3,
     spin: Vec3,
@@ -4354,9 +4426,10 @@ fn knock_on(
         .pieces
         .iter()
         .zip(loose.starts(placed))
-        .map(|(piece, at)| {
+        .zip(sizes)
+        .map(|((piece, at), &(tonnes, ..))| {
             let lift = Mat4::from_translation(Vec3::Y * buried(physics, &corners(at, piece)));
-            physics.add_rubble(piece, lift * at, velocity, spin)
+            physics.add_rubble(piece, lift * at, velocity, spin, entity, tonnes)
         })
         .collect()
 }
@@ -5094,6 +5167,33 @@ mod tests {
         }
     }
 
+    /// What the jungle gate leaves in the 360 game (Xenia, 2026-12-17): of
+    /// the pieces something breaks into, the first 16 light ones and every
+    /// heavy one find a place at the disposer; the other light ones go.
+    #[test]
+    fn a_break_up_keeps_sixteen_light_pieces_and_every_heavy_one() {
+        let mut physics = Physics::new();
+        let mut props = Props::default();
+        let piece = LoosePiece::block(None, Vec3::ZERO, Vec3::splat(0.5), 40.0);
+        // Every third is heavy, the rest light: 14 and 28.
+        let pieces: Vec<_> = (0..42)
+            .map(|k| {
+                let tonnes = if k % 3 == 0 { 4.0 } else { 3.9 };
+                let at = Mat4::from_translation(Vec3::new(k as f32 * 3.0, 5.0, 0.0));
+                let id = physics.add_rubble(&piece, at, Vec3::ZERO, Vec3::ZERO, 1, tonnes);
+                (id, tonnes, 1.0)
+            })
+            .collect();
+        props.admit_pieces(&mut physics, &pieces);
+        let stays: Vec<usize> = (pieces.iter().enumerate())
+            .filter(|(_, p)| physics.debris_place(p.0).is_some())
+            .map(|(k, _)| k)
+            .collect();
+        let expected: Vec<usize> = (0..42).filter(|k| k % 3 == 0 || *k < 24).collect();
+        assert_eq!(stays, expected);
+        assert_eq!(props.disposer_pools().0, [16, 14, 0, 0, 0]);
+    }
+
     /// A placed object coming loose asks the disposer for a place by the
     /// 360's choice (0x822099B8): trees the fifth pool, those labelled
     /// 0x4AD655B0 the fourth, the rest (with no model to weigh, 1 t) the
@@ -5670,6 +5770,8 @@ mod tests {
             Mat4::from_translation(Vec3::Y * lift),
             velocity,
             spin,
+            1,
+            1.0,
         );
         for _ in 0..240 {
             physics.step(1.0 / 60.0);

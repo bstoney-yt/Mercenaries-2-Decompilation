@@ -174,7 +174,7 @@ struct HavokFriction<'a> {
 
 impl r::PhysicsHooks for HavokFriction<'_> {
     /// Loose pieces of one object never meet each other; any others meet
-    /// by their groups ([`same_system`]).
+    /// by their groups ([`filtered_apart`]).
     fn filter_contact_pair(&self, context: &r::PairFilterContext) -> Option<r::SolverFlags> {
         let (Some(a), Some(b)) = (
             context.colliders.get(context.collider1),
@@ -191,7 +191,8 @@ impl r::PhysicsHooks for HavokFriction<'_> {
         if over(h1, h2) || over(h2, h1) {
             return None;
         }
-        (!same_system(a.user_data, b.user_data)).then_some(r::SolverFlags::COMPUTE_RIGID_IMPULSES)
+        (!filtered_apart(a.user_data, b.user_data))
+            .then_some(r::SolverFlags::COMPUTE_RIGID_IMPULSES)
     }
 
     fn modify_solver_contacts(&self, context: &mut r::ContactModificationContext) {
@@ -280,11 +281,36 @@ fn max_speed_fade(top: f32, speed: f32) -> f32 {
 /// 0xFFFE) and keeps them through rebuilds, its bodies taking the one
 /// their record's bits 5..8 of word 6 pick (0x8216BC08 -> 0x8216C090;
 /// 0 on 16,077 of the install's 16,088 bodies, from samples). The
-/// sub-system test after it (bits 5..9) never refuses here: every
-/// physics object's sub-system id is 0 (vtable +0x104, 0x828280B0).
-/// Here a collider's `user_data` holds its group, 0 for none.
-fn same_system(a: u128, b: u128) -> bool {
-    a != 0 && a == b
+/// sub-system test after it (bits 5..9) refuses a pair whose ids differ
+/// and are both other than 0: only light rubble has one
+/// ([`rubble_sub_system`]; every other object's is 0, vtable +0x104,
+/// 0x828280B0). Here a collider's `user_data` holds its group (the low 16
+/// bits, 0 for none) and over it its sub-system id.
+fn filtered_apart(a: u128, b: u128) -> bool {
+    let (group_a, group_b) = (a & 0xFFFF, b & 0xFFFF);
+    let (sub_a, sub_b) = (a >> SUB_SYSTEM_SHIFT, b >> SUB_SYSTEM_SHIFT);
+    (group_a != 0 && group_a == group_b) || (sub_a != 0 && sub_b != 0 && sub_a != sub_b)
+}
+
+/// Where a collider's `user_data` holds its sub-system id.
+const SUB_SYSTEM_SHIFT: u32 = 16;
+
+/// The sub-system id of a piece weighing `tonnes` that `parent` broke
+/// into: 1 to 30 by its parent for a light one, 0 for a heavy one.
+///
+/// From the 360 code: a debris body's (vtable +0x104, 0x8218B818) is its
+/// parent's id modulo 30, plus 1, when the piece is light
+/// ([`LIGHT_BELOW_TONNES`](crate::disposer::LIGHT_BELOW_TONNES): its spawn
+/// record's bit 0x10, set by 0x8220A9A8) and its template's
+/// `_DebrisPhysics` has `UseLimitedCollision` (the default, and on every
+/// debris template read). So light pieces of two break-ups pass through
+/// each other, and meet everything else.
+fn rubble_sub_system(parent: u32, tonnes: f32) -> u128 {
+    if tonnes < crate::disposer::LIGHT_BELOW_TONNES {
+        u128::from(parent % 30 + 1)
+    } else {
+        0
+    }
 }
 
 fn vector(v: Vec3) -> r::Vector {
@@ -3455,7 +3481,7 @@ const RAGDOLL: r::Group = r::Group::GROUP_2;
 /// world, people, vehicles' hulls and each other (the 360's loose props'
 /// layer, 18, meets itself and the prop layers 12, 13, 15 and 16 in its
 /// filter, [`collision_layers::FILTER`]), except that the pieces of one
-/// object never meet each other ([`same_system`]: they start touching,
+/// object never meet each other ([`filtered_apart`]: they start touching,
 /// boxes round them overlap). Round 90's tank once sat lifted on three
 /// pieces of what it had knocked down; that was with the pieces kept
 /// tumbling, not asleep.
@@ -3474,10 +3500,8 @@ pub const FAKE_PROP_FRICTION: f32 = 1.0;
 /// The collision group of vehicles' hulls and turrets.
 const VEHICLE: r::Group = r::Group::GROUP_4;
 
-/// The collision group of what a building broke into
-/// ([`Physics::add_rubble`]): it lands on the world, and nothing else
-/// meets it (people walk and vehicles drive through it, as she goes
-/// through a gate's rubble in the videos; shots pass).
+/// The collision group of broken-off pieces too small for a body
+/// ([`Physics::add_small_piece`]): nothing meets them.
 const RUBBLE: r::Group = r::Group::GROUP_5;
 
 /// The collision group of goods riding loose on a vehicle's load bed
@@ -6442,16 +6466,21 @@ impl Physics {
         body.is_some_and(|h| self.fakes.contains(&h))
     }
 
-    /// As [`add_debris`](Self::add_debris), a piece a building broke
-    /// into: [`RUBBLE`], which lands on the world and nothing else.
+    /// As [`add_debris`](Self::add_debris), a piece `parent` (an entity)
+    /// broke into: solid to people, limp bodies, vehicles and other
+    /// pieces, as any loose piece is.
     ///
-    /// From the 360 code: pieces of one break-up don't meet each other
-    /// either. The debris body's collision group (vtable slot +0x104,
-    /// 0x8218B818) is set from its physics record, 1 to 30, when its
-    /// template's `_DebrisPhysics` `UseLimitedCollision` is set (the
-    /// default, and every debris template read), and Havok's group filter
-    /// keeps bodies of one group apart (inferred: the group is the same
-    /// for the pieces of one model).
+    /// From the 360 code: a debris body takes a prop's layers (0x8218B728),
+    /// a light one a loose prop's ([`collision_layers::LOOSE_PROP`], as
+    /// 0x82155328 reads its spawn record's bit 0x10). The world's filter
+    /// has those meet people (21), ragdolls (20) and vehicles (8, 9). Each
+    /// piece is a physics object of its own, with a system group of its
+    /// own, so the pieces of one break-up meet each other too; light ones
+    /// of two break-ups don't ([`rubble_sub_system`]).
+    ///
+    /// `tonnes` is what its `PHY2` body weighs (0x8220A760 asks the physics
+    /// resource), which decides whether it is light, whatever its template
+    /// says it weighs (`piece`'s mass).
     ///
     /// A piece under [`SMALL_PIECE`] across has no body at all
     /// ([`add_small_piece`](Self::add_small_piece)).
@@ -6461,6 +6490,8 @@ impl Physics {
         at: Mat4,
         velocity: Vec3,
         spin: Vec3,
+        parent: u32,
+        tonnes: f32,
     ) -> DebrisId {
         if piece.is_small() {
             // It starts at its parent's velocity: a building's or a
@@ -6469,22 +6500,18 @@ impl Physics {
             // goes unused: it drops where it broke off.
             return self.add_small_piece(piece, at, Vec3::ZERO);
         }
-        self.add_piece(
-            piece,
-            at,
-            velocity,
-            spin,
-            r::InteractionGroups::new(
-                RUBBLE,
-                r::Group::ALL
-                    .difference(RUBBLE)
-                    .difference(DEBRIS)
-                    .difference(VEHICLE)
-                    .difference(BOAT_HULL)
-                    .difference(RAGDOLL),
-                r::InteractionTestMode::And,
-            ),
-        )
+        let id = self.add_debris(piece, at, velocity, spin);
+        let sub = rubble_sub_system(parent, tonnes);
+        let colliders = self.debris[id.0]
+            .and_then(|h| self.world.bodies.get(h))
+            .map(|b| b.colliders().to_vec())
+            .unwrap_or_default();
+        for h in colliders {
+            if let Some(c) = self.world.colliders.get_mut(h) {
+                c.user_data |= sub << SUB_SYSTEM_SHIFT;
+            }
+        }
+        id
     }
 
     /// A broken-off piece too small for a body ([`LoosePiece::is_small`]).
@@ -6811,7 +6838,7 @@ impl Physics {
         DebrisId(self.debris.len() - 1)
     }
 
-    /// A fresh system group ([`same_system`]): the next of the world's
+    /// A fresh system group ([`filtered_apart`]): the next of the world's
     /// counter, 1 to 0xFFFE, as 0x8216C428 counts them.
     fn new_system(&mut self) -> u128 {
         self.next_system = if self.next_system >= 0xFFFE {
@@ -6872,7 +6899,7 @@ impl Physics {
             .filter_map(|d| self.debris.get(d.0).copied().flatten())
             .collect();
         // One object: one system group, so its pieces never meet each
-        // other ([`same_system`]).
+        // other ([`filtered_apart`]).
         let system = self.new_system();
         for &b in bodies.iter() {
             self.debris_groups.insert(b, (place, bodies.clone()));
@@ -19820,6 +19847,8 @@ mod tests {
             Mat4::from_translation(Vec3::new(5.0, 2.0, 0.0)),
             Vec3::X * 7.0,
             Vec3::Y * 5.0,
+            1,
+            0.1,
         );
         // Started moving (a parent that moved): it keeps that across.
         let d = p.add_small_piece(&chip(0.12), Mat4::from_translation(Vec3::Y * 2.0), Vec3::X);
@@ -19844,7 +19873,7 @@ mod tests {
     }
 
     #[test]
-    fn rubble_lands_and_she_walks_through_it() {
+    fn rubble_lands_and_stops_her() {
         let mut p = ready();
         p.step(DT);
         // A slab 4 m long, 2 m high and 1 m thick, thrown up across her
@@ -19867,6 +19896,8 @@ mod tests {
             Mat4::from_translation(Vec3::new(0.0, 2.0, 5.0)),
             Vec3::Y * 3.0,
             Vec3::X * 0.5,
+            1,
+            9.6,
         );
         for _ in 0..240 {
             p.step(DT);
@@ -19880,12 +19911,41 @@ mod tests {
         assert_eq!(p.statics_in_box(place, around), [StaticKey::Cell(1)]);
         let above = Mat4::from_translation(lies + Vec3::Y * 10.0);
         assert!(p.statics_in_box(above, around).is_empty());
-        // Rays and she pass it.
+        // Rays meet it, as any loose piece: half a metre thick, so short
+        // of its middle.
         let down = p.cast_ray(lies + Vec3::Y * 5.0, Vec3::NEG_Y, 20.0).unwrap();
-        assert!((down.0 - (lies.y + 5.0)).abs() < 0.05, "{down:?}");
+        assert!((down.0 - 4.5).abs() < 0.05, "{down:?}");
+        // She is stopped by it, as Mattias is by the pieces of the jungle
+        // gate in the 360 game (issue #1545: running in from the beach he
+        // stood against one, jumped it, and stood against the next).
         let mut c = Character::new(Vec3::ZERO);
         walk(&p, &mut c, Vec3::new(0.0, 0.0, 4.0), 3.0);
-        assert!(c.position.z > 10.0, "stopped at {}", c.position);
+        assert!(
+            c.position.z < lies.z,
+            "went to {} past the slab at {lies}",
+            c.position
+        );
+    }
+
+    /// Light pieces of two break-ups pass through each other; a heavy one,
+    /// or two of the same break-up, meet.
+    #[test]
+    fn light_rubble_of_two_parents_passes_through() {
+        let apart = |a: u128, b: u128| filtered_apart(a, b);
+        let light = crate::disposer::LIGHT_BELOW_TONNES * 0.5;
+        let heavy = crate::disposer::LIGHT_BELOW_TONNES * 2.0;
+        let body = |group: u128, parent: u32, tonnes: f32| {
+            group | rubble_sub_system(parent, tonnes) << SUB_SYSTEM_SHIFT
+        };
+        assert!(apart(body(1, 7, light), body(2, 8, light)));
+        assert!(!apart(body(1, 7, light), body(2, 7, light)));
+        assert!(!apart(body(1, 7, light), body(2, 8, heavy)));
+        assert!(!apart(body(1, 7, heavy), body(2, 8, heavy)));
+        // One object's own bodies never meet, whatever it weighs.
+        assert!(apart(body(3, 7, heavy), body(3, 7, heavy)));
+        // Ids wrap at 30 and are never 0 for a light piece.
+        assert_eq!(rubble_sub_system(30, light), 1);
+        assert_eq!(rubble_sub_system(29, light), 30);
     }
 
     #[test]
