@@ -628,7 +628,7 @@ fn a_faint_shiny_film_keeps_what_is_dark_behind_it_dark() {
         },
     )
     .unwrap();
-    for (texture, want) in behind.into_iter().zip([8, 237]) {
+    for (texture, want) in behind.into_iter().zip([8.0, 237.0]) {
         b.set_material(
             MaterialId(2),
             &MaterialDesc {
@@ -648,7 +648,16 @@ fn a_faint_shiny_film_keeps_what_is_dark_behind_it_dark() {
         b.end_frame().unwrap();
         let got = pixel(&b.read_pixels().unwrap(), 32, 32);
         for c in &got[..3] {
-            assert!((i32::from(*c) - want).abs() <= 4, "{got:?}, not {want}");
+            // The target holds sRGB bytes; the frame's display values are
+            // its light to the 1/2.2 (the post pass's).
+            let s = f32::from(*c) / 255.0;
+            let light = if s <= 0.04045 {
+                s / 12.92
+            } else {
+                ((s + 0.055) / 1.055).powf(2.4)
+            };
+            let shown = light.powf(1.0 / 2.2) * 255.0;
+            assert!((shown - want).abs() <= 4.0, "{got:?}: {shown}, not {want}");
         }
     }
 }
