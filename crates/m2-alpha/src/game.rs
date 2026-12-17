@@ -2329,45 +2329,25 @@ impl Game {
                     && v.spec.turns_main_turret(her_seat)
                     && let Some(at) = v.id.and_then(|id| physics.vehicle_transform(id))
                 {
-                    let f = at.transform_vector3(Vec3::Z);
+                    let goal = Combat::aim_point(physics, &scene.people, player, v.id);
                     // Turned on from where it was last asked to (on its own
                     // body it lags that, [`m2_engine::Physics::turret_target`]).
-                    let target =
-                        v.id.and_then(|id| physics.turret_target(id))
-                            .unwrap_or(v.turret);
-                    // Which way round (`Turret_PickTurnWay`,
-                    // [`m2_engine::turret_way`]): its barrel and back swept
-                    // along the short way, else the long way, against the
-                    // world's fixed bodies; both blocked, it stays.
-                    let hull = f.x.atan2(f.z);
-                    let mut goal = player.yaw;
-                    if let (Some(mount), Some(muzzle)) = (v.spec.turret_mount(), v.spec.muzzle) {
-                        use m2_engine::turret_way as tw;
-                        let back = v
-                            .spec
-                            .turret_box
-                            .map_or(0.0, |(lo, hi)| (hi - lo).length() * tw::BACK_SHARE);
-                        let sweep = tw::Sweep {
-                            pivot: at.transform_point3(mount),
-                            barrel: (muzzle - mount).length() - tw::BARREL_SLACK,
-                            back,
-                            pitch: (v.gun, v.gun),
-                        };
-                        let clear = |a: Vec3, b: Vec3| {
-                            let d = b - a;
-                            physics.cast_ray_fixed(a, d, d.length()).is_none()
-                        };
-                        goal = tw::pick(hull + target, player.yaw, &sweep, &clear).1;
+                    let motion = self.combat.turret_motion.entry(i).or_default();
+                    let target = (motion.yaw_wanted.take())
+                        .or_else(|| v.id.and_then(|id| physics.turret_target(id)))
+                        .unwrap_or(v.turret);
+                    let now = v.id.and_then(|id| physics.turret_yaw(id)).unwrap_or(target);
+                    let rate = v.spec.tuning.turret.map_or(TURRET_RATE, |t| t.yaw_speed);
+                    let clear = |a: Vec3, b: Vec3| {
+                        let (a, b) = (at.transform_point3(a), at.transform_point3(b));
+                        let d = b - a;
+                        physics.cast_ray_fixed(a, d, d.length()).is_none()
+                    };
+                    let (wanted, asked) =
+                        (v.spec).turn_main_turret(at, goal, now, target, v.gun, rate * dt, &clear);
+                    if asked != wanted {
+                        motion.yaw_wanted = Some(wanted);
                     }
-                    let mut turn = (goal - hull - target).rem_euclid(std::f32::consts::TAU);
-                    if turn > std::f32::consts::PI {
-                        turn -= std::f32::consts::TAU;
-                    }
-                    let turret = v.spec.tuning.turret;
-                    let rate = turret.map_or(TURRET_RATE, |t| t.yaw_speed);
-                    // Asked at its turn rate; drawn where its own body has got
-                    // to, if it has one ([`m2_engine::Physics::turret_yaw`]).
-                    let asked = target + turn.clamp(-rate * dt, rate * dt);
                     v.turret = asked;
                     if let Some(id) = v.id {
                         physics.turn_turret(id, asked);

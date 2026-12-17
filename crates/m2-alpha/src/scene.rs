@@ -1928,6 +1928,9 @@ pub struct TurretMotion {
     /// 360's pitch spring's state ([`m2_engine::vehicle::pitch_spring`]).
     pub aim_rates: Vec<f32>,
     pub gun_rate: f32,
+    /// The yaw its main turret wants (the 360's turret +0xC) while it is
+    /// asked another, the long way round ([`m2_engine::turret_way`]).
+    pub yaw_wanted: Option<f32>,
     /// Which of its turrets ([`m2_engine::VehicleSpec::aimers`]) were let
     /// go and are turning back to centre
     /// ([`m2_engine::vehicle::Aimer::centre`]).

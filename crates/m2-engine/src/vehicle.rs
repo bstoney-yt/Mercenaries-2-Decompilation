@@ -1544,6 +1544,49 @@ impl VehicleSpec {
         }
     }
 
+    /// The main turret's turn this update, its yaws on the hull: the yaw it
+    /// wants, moved from `wanted` toward `goal` (world space) by at most
+    /// `most`, and the yaw to ask its body for, which points along `now`
+    /// with the gun at pitch `gun` ([`crate::turret_way`], whose `clear`
+    /// takes points in the hull's space).
+    ///
+    /// From the 360 code (0x82274530 in `Turret_Step` 0x82275608): the aim
+    /// point seen from the turret in the hull's frame, the nearer way round.
+    #[allow(clippy::too_many_arguments)]
+    pub fn turn_main_turret(
+        &self,
+        body: Mat4,
+        goal: Vec3,
+        now: f32,
+        wanted: f32,
+        gun: f32,
+        most: f32,
+        clear: &dyn Fn(Vec3, Vec3) -> bool,
+    ) -> (f32, f32) {
+        use crate::turret_way as tw;
+        let Some(mount) = self.turret_mount() else {
+            return (wanted, wanted);
+        };
+        let d = body.inverse().transform_point3(goal) - mount;
+        let mut turn = (d.x.atan2(d.z) - wanted).rem_euclid(std::f32::consts::TAU);
+        if turn > std::f32::consts::PI {
+            turn -= std::f32::consts::TAU;
+        }
+        let wanted = wanted + turn.clamp(-most, most);
+        let Some(muzzle) = self.muzzle else {
+            return (wanted, wanted);
+        };
+        let sweep = tw::Sweep {
+            pivot: mount,
+            barrel: (muzzle - mount).length() - tw::BARREL_SLACK,
+            back: self
+                .turret_box
+                .map_or(0.0, |(lo, hi)| (hi - lo).length() * tw::BACK_SHARE),
+            pitch: (gun, gun),
+        };
+        (wanted, tw::pick(now, wanted, &sweep, clear).1)
+    }
+
     /// The main turret's `Turret` record's name.
     pub fn main_turret_name(&self) -> Option<u32> {
         (self.seating.as_deref()?.turrets.iter())
@@ -2521,6 +2564,33 @@ mod tests {
             doors: Vec::new(),
         };
         s.with_seating(Some(std::sync::Arc::new(seating)))
+    }
+
+    // #1526: the tank's turret stayed by the hull's heading on a slope. Only
+    // a turret held back looks for a way round, and never stops for it.
+    #[test]
+    fn the_main_turret_turns_to_the_aim_point_whatever_stands_round_it() {
+        let mut s = m151();
+        s.pivot = Some(Vec3::new(0.0, 1.5, 0.0));
+        s.muzzle = Some(Vec3::new(0.0, 1.5, 4.0));
+        // Nose up 20 degrees, the aim point to the hull's left.
+        let body = Mat4::from_rotation_x(-20f32.to_radians());
+        let goal = body.transform_point3(Vec3::new(30.0, 1.5, 0.0));
+        let blocked = |_: Vec3, _: Vec3| false;
+        let (mut yaw, step) = (0.0, 1.0f32.to_radians());
+        for _ in 0..100 {
+            let (wanted, asked) = s.turn_main_turret(body, goal, yaw, yaw, 0.0, step, &blocked);
+            assert_eq!(wanted, asked);
+            assert!((wanted - yaw).abs() <= step + 1e-5);
+            yaw = asked;
+        }
+        assert!((yaw.to_degrees() - 90.0).abs() < 0.1, "{yaw}");
+        // Held 60 degrees short of it by something in between.
+        let left = |a: Vec3, b: Vec3| ((a + b) * 0.5).x < 2.0 || ((a + b) * 0.5).z < 0.5;
+        let now = 30f32.to_radians();
+        let (wanted, asked) = s.turn_main_turret(body, goal, now, yaw, 0.0, step, &left);
+        assert!((wanted - yaw).abs() < 1e-3);
+        assert!((asked - (now - crate::turret_way::LONG_STEP)).abs() < 1e-4);
     }
 
     /// The M151 with its gun's yaw given to a second `Turret` record, as a
