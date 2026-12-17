@@ -824,6 +824,8 @@ struct RecordedDraw {
     /// it is drawn with.
     first_slot: u32,
     caster: Option<Caster>,
+    /// Its material is a beam ([`MaterialDesc::beam`]).
+    beam: bool,
 }
 
 /// The depth buffer and its copy for water, with a copy of the colour
@@ -2369,14 +2371,14 @@ impl WgpuBackend {
         });
         // The glow layer's (see `encode_glows`): a glow adds itself, by its
         // alpha, in display values; a translucent surface hides what lies
-        // behind it by its alpha.
+        // behind it by its alpha, and a beam adds its light already scaled.
         let glow = match key.blend {
             BlendKind::Additive => Some(make("fs_glow", blend)),
             BlendKind::Translucent => Some(make(
                 "fs_cover",
                 Some(wgpu::BlendState {
                     color: wgpu::BlendComponent {
-                        src_factor: wgpu::BlendFactor::Zero,
+                        src_factor: wgpu::BlendFactor::One,
                         dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
                         operation: wgpu::BlendOperation::Add,
                     },
@@ -2663,7 +2665,7 @@ impl WgpuBackend {
         // Nothing to add when the frame has no glow.
         if !draws
             .iter()
-            .any(|d| d.pipeline.blend == BlendKind::Additive)
+            .any(|d| d.pipeline.blend == BlendKind::Additive || d.beam)
         {
             return Ok(());
         }
@@ -3676,6 +3678,10 @@ impl RenderBackend for WgpuBackend {
         self.ensure_pipeline(&key)?;
         let caster = self.caster(call, &key, instance_first, instances)?;
         let material_slot = self.material_slot(call.material);
+        let beam = self
+            .materials
+            .get(&call.material)
+            .is_some_and(|m| m.desc.beam);
         let frame = self.frame.as_mut().expect("checked above");
         let uniforms = &mut frame.uniforms;
         uniforms.extend_from_slice(bytemuck::cast_slice(&call.world.to_cols_array()));
@@ -3721,6 +3727,7 @@ impl RenderBackend for WgpuBackend {
             instances: instances.max(1),
             first_slot,
             caster,
+            beam,
         });
         Ok(())
     }
