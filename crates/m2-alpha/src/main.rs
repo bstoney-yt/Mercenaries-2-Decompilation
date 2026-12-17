@@ -138,6 +138,7 @@ mod sea_check;
 mod shell;
 mod shopcheck;
 mod social;
+mod soldier_round_check;
 mod sound;
 mod spans;
 mod startup;
@@ -326,6 +327,9 @@ struct Options {
     /// `--round-check`: what is seen of guns' rounds in flight, offscreen
     /// ([`round_check`]).
     round_check: bool,
+    /// `--soldier-round-check`: how fast soldiers' rounds and hers fly
+    /// ([`soldier_round_check`]).
+    soldier_round_check: bool,
     /// `--binocular-check`: the binoculars driven by a scripted look and
     /// zoom, offscreen, PASS/FAIL against the 360 ([`binoculars::check`]).
     binocular_check: bool,
@@ -1107,6 +1111,7 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
             "--knockdown-check" => o.knockdown_check = true,
             "--beam-check" => o.beam_check = true,
             "--round-check" => o.round_check = true,
+            "--soldier-round-check" => o.soldier_round_check = true,
             "--binocular-check" => o.binocular_check = true,
             "--back-blast-check" => o.back_blast_check = true,
             "--wreck-blast-check" => {
@@ -2304,6 +2309,13 @@ fn run(
             anyhow::bail!("--round-check needs the game (--install)");
         };
         let pass = round_check::run(install)?;
+        errlog::exit(if pass { 0 } else { 1 });
+    }
+    if options.soldier_round_check {
+        let Some(install) = &install else {
+            anyhow::bail!("--soldier-round-check needs the game (--install)");
+        };
+        let pass = soldier_round_check::run(install)?;
         errlog::exit(if pass { 0 } else { 1 });
     }
     if options.sea_check {
