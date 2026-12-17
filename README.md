@@ -144,8 +144,9 @@ settings file (install path, window, keys).
 ## Build it
 
 A Cargo workspace using the toolchain pinned in [`rust-toolchain.toml`](rust-toolchain.toml).
-The shipping target is `i686-pc-windows-msvc`; everything that doesn't touch Windows
-also builds and tests on a 64-bit host.
+The game and the launcher ship as 64-bit programs (`x86_64-pc-windows-msvc`): loading
+needs more memory than a 32-bit program can address. The code also builds and is tested
+for `i686-pc-windows-msvc`.
 
 ```sh
 cargo run --release -p m2-alpha                                    # the whole game
