@@ -2045,10 +2045,10 @@ impl Props {
                 let breakup = &weighed(breakup, self.piece_mass.get(&entity).copied());
                 let pieces = match hit {
                     Hit::Blast(blast, scale) => {
-                        throw(physics, breakup, placed, blast, scale * fudge)
+                        throw(physics, entity, breakup, placed, blast, scale * fudge)
                     }
                     Hit::Crash(velocity, spin) => {
-                        Some(knock_on(physics, breakup, placed, velocity, spin))
+                        Some(knock_on(physics, entity, breakup, placed, velocity, spin))
                     }
                 };
                 if let Some(pieces) = pieces {
@@ -4226,6 +4226,7 @@ const UNBURY_MOST: f32 = 4.0;
 /// `None` (nothing thrown) without a blast.
 fn throw(
     physics: &mut Physics,
+    entity: u32,
     breakup: &Breakup,
     placed: Mat4,
     blast: Option<BlastPush>,
@@ -4241,7 +4242,7 @@ fn throw(
             let corners = corners(at, piece);
             let lift = Mat4::from_translation(Vec3::Y * buried(physics, &corners));
             let (velocity, spin) = launch(&corners, push, scale);
-            physics.add_rubble(piece, lift * at, velocity, spin)
+            physics.add_rubble(piece, lift * at, velocity, spin, entity)
         })
         .collect();
     Some(pieces)
@@ -4270,6 +4271,7 @@ fn weighed(breakup: &Breakup, kg: Option<f32>) -> std::borrow::Cow<'_, Breakup> 
 
 fn knock_on(
     physics: &mut Physics,
+    entity: u32,
     breakup: &Breakup,
     placed: Mat4,
     velocity: Vec3,
@@ -4282,7 +4284,7 @@ fn knock_on(
         .zip(loose.starts(placed))
         .map(|(piece, at)| {
             let lift = Mat4::from_translation(Vec3::Y * buried(physics, &corners(at, piece)));
-            physics.add_rubble(piece, lift * at, velocity, spin)
+            physics.add_rubble(piece, lift * at, velocity, spin, entity)
         })
         .collect()
 }
@@ -5507,6 +5509,7 @@ mod tests {
             Mat4::from_translation(Vec3::Y * lift),
             velocity,
             spin,
+            1,
         );
         for _ in 0..240 {
             physics.step(1.0 / 60.0);
