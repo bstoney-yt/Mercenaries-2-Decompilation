@@ -7,6 +7,11 @@
 //! seconds, a linear fade whose weight rises at `1 / time` per second; a
 //! time under [`INSTANT`] snaps.
 //!
+//! What it fades from is a copy of the pose on screen as the action
+//! changed, held still, whatever made that pose (other fades, a clip over
+//! the upper body, the locomotion node). [`Animator`](crate::Animator)
+//! plays it so.
+//!
 //! | Into | Blend |
 //! |---|---|
 //! | the first action (none before it) | 0 |
@@ -28,6 +33,15 @@
 //! constants are the program's floats: 0.2 (`0x820B8054`), 0.0
 //! (`0x820BAF14`) and 0.06667 (`0x820F8C00`). The action hashes match
 //! their names (tested below).
+//!
+//! The transition (`0x82421C80`) copies the person's bones as they stand
+//! (`0x8280E548`) into one snapshot node (`0x8280E408`), adds a track for
+//! it that fades from 1 to 0, and the new action's (or the locomotion
+//! node's) track fades from 0 to 1. The tracks of earlier changes fade on,
+//! all showing the latest copy, at most three at once (`0x827FC228`); a
+//! change past that copies nothing. The blend node (`0x827F9C28`) sums the
+//! tracks by weight, bone by bone, and divides by the total. An action
+//! over the upper body alone comes and goes by the same transition.
 //!
 //! The driver also lets a script override the time for one change: a
 //! component (`0x83656C38`) holds a time, -1 for none; when the action
@@ -53,8 +67,7 @@
 //!   bound);
 //! - the staggers, `DieAnimatedRagdoll` and the vehicle exits (the beta
 //!   has no clips for them yet);
-//! - the script override (nothing calls it yet);
-//! - how any of it looks (no frame-stepped comparison with PC footage).
+//! - the script override (nothing calls it yet).
 //!
 //! # Locomotion
 //!
@@ -70,14 +83,18 @@
 //! Moving, it picks a gait from its speed (0x82807F70, [`gait`]) between
 //! thresholds set halfway between the template's `_HumanPhysics` paces
 //! (0x828070D0). On a change it fades the old gait's weights out and the
-//! new one's in over [`GAIT`] seconds, linearly (0x827FA6F0 and
-//! 0x827FA620, the same fade as the actions'); going between standing and
-//! moving fades over the same 0.3 s (the float at 0x8206F940). Every gait
+//! new one's in, each from the weight it has, over [`GAIT`] seconds,
+//! linearly (0x827FA6F0 and 0x827FA620, the same fade as the actions');
+//! going between standing and moving fades over the same 0.3 s (the float
+//! at 0x8206F940). So from standing to a sprint four clips can be
+//! part-weighted at once, and none starts or ends in a frame. Every gait
 //! clip plays at the same point of its stride: the gait playing is moved
 //! on by `dt * speed / clip speed` and the others are set to the same
 //! fraction of their length (the tail of 0x82808468), so the feet stay in
 //! step through a blend. A clip of no measurable speed counts as 1, 2.5,
-//! 5 and 5 m/s for the four gaits.
+//! 5 and 5 m/s for the four gaits. Standing, the moving gaits wait where
+//! they were (the stride is kept at the node's +0x15C4) and the standing
+//! clips keep a clock of their own.
 //!
 //! The four gaits' handles are the node's list at 0x82B4DA98:
 //! `Upright_Walk_Forward`, `Upright_Jog_Forward`, `Upright_Run_Forward`
