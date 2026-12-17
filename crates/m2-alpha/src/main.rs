@@ -18576,13 +18576,17 @@ fn toss_check(game: &mut Game, tick: f32, mode: &str) {
     let origin = at.transform_point3(Vec3::ZERO);
     let hp = game.combat.hp;
     let has_toss = toss > 0.0;
+    // How far its nose is ahead of its middle: the wall stands that much
+    // further, or a long car meets it while still held at speed.
+    let nose = game.scene.vehicles[i].model.bounds.1.z.max(0.0);
+    let wall_at = 16.0 + nose;
     match mode {
         "crash" => {
             let wall = CollisionShape::cuboid(Vec3::new(15.0, 4.0, 1.0));
             world.physics.add_static(
                 StaticKey::Cell(0xffff_fff0),
                 &wall,
-                origin + ahead * 16.0 + Vec3::Y * 3.0,
+                origin + ahead * wall_at + Vec3::Y * 3.0,
                 facing,
             );
             world.physics.set_vehicle_velocity(id, ahead * 20.0);
@@ -18622,7 +18626,7 @@ fn toss_check(game: &mut Game, tick: f32, mode: &str) {
                             .vehicle_transform(id)
                             .map_or(Vec3::ZERO, |m| m.transform_point3(Vec3::ZERO));
                         println!(
-                            "toss-check: before: {t:.2} s: the {label} {:.2} m along, {:.2} m/s, held {}, wall at 16",
+                            "toss-check: before: {t:.2} s: the {label} {:.2} m along, {:.2} m/s, held {}, wall at {wall_at:.1}",
                             (p - origin).dot(ahead),
                             w.physics.vehicle_velocity(id).length(),
                             w.physics.vehicle_held(id)
