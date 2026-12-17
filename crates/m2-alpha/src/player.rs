@@ -176,9 +176,10 @@ pub struct ChaseRig {
     /// It stays where the player aims, as a turret does, rather than
     /// swinging back behind the vehicle once it moves.
     pub follows_aim: bool,
-    /// How far above the camera's line the crosshair (and the gun's aim)
-    /// sits, radians.
-    pub aim_lift: f32,
+    /// The crosshair (and the gun's aim) sits at the game's reticle, above
+    /// the screen's middle ([`Player::reticle_lift`]), not on the camera's
+    /// line.
+    pub aims_high: bool,
     /// A car's or a boat's 360 camera preset: its drift back behind it and
     /// its pitch, as the 360's ([`m2_engine::pad_camera::CarFollow`]).
     pub car: Option<m2_engine::pad_camera::CarPreset>,
@@ -208,15 +209,6 @@ pub struct ChaseDrive {
     pub look_back: bool,
 }
 
-/// How far above the middle of the screen a tank's crosshair sits,
-/// radians: in the Xbox 360 playthrough it is 0.38 of the way down the
-/// screen, 8 degrees above the camera's line with the 60 degree camera,
-/// so with the camera looking a little down at the tank, the gun aims at
-/// the horizon.
-const TANK_AIM_LIFT: f32 = 0.138;
-/// And on foot: 0.37 of the way down in the playthrough.
-pub(crate) const ON_FOOT_AIM_LIFT: f32 = 0.149;
-
 impl ChaseRig {
     /// `spec`'s: its template's tank camera (above the turret ring, as
     /// far back as the template says, looking a little down, staying
@@ -237,7 +229,7 @@ impl ChaseRig {
                     .heli_camera
                     .map_or((-1.2, 0.9), |h| h.pitch_up()),
                 follows_aim: false,
-                aim_lift: 0.0,
+                aims_high: false,
                 car: None,
                 heli: spec.tuning.heli_camera,
                 tank: false,
@@ -250,7 +242,7 @@ impl ChaseRig {
                 pitch: Some(c.pitch),
                 pitch_range: c.pitch_range,
                 follows_aim: true,
-                aim_lift: TANK_AIM_LIFT,
+                aims_high: true,
                 car: None,
                 heli: None,
                 tank: true,
@@ -271,7 +263,7 @@ impl ChaseRig {
                         (-1.2, 0.9)
                     },
                     follows_aim: spec.tracked,
-                    aim_lift: 0.0,
+                    aims_high: false,
                     car,
                     heli: None,
                     tank: false,
@@ -515,6 +507,8 @@ pub struct Player {
     /// the point its clearance sweeps from, metres
     /// ([`m2_engine::camera_clear`]; the 360's +0x4CC).
     camera_pull: f32,
+    /// Her camera's near plane, metres ([`m2_engine::camera_clear::near`]).
+    camera_near: f32,
     /// A vehicle camera's clearance: its pull and the point it pulls
     /// toward ([`Player::keep_chase_clear`]).
     chase_pull: f32,
@@ -522,6 +516,9 @@ pub struct Player {
     /// The largest frustum width and height at 1 m the camera has had
     /// (the 360's +0x4C4, +0x4C8): [`Self::keep_lens`].
     frustum: (f32, f32),
+    /// The game's field of view, degrees, and the screen's shape, as last
+    /// told ([`Self::keep_lens`]).
+    picture: (f32, f32),
     /// The on-foot camera's offsets as they ease to her stance's
     /// ([`Player::ease_camera`]), heights lowered as she aims; `None`
     /// before the first step.
@@ -546,8 +543,8 @@ pub struct Player {
     /// behind it the camera sits ([`ChaseRig`]).
     pub chase_target: Option<(Vec3, f32)>,
     /// While driving: how far above the camera's line the crosshair sits
-    /// ([`ChaseRig::aim_lift`]).
-    aim_lift: f32,
+    /// ([`ChaseRig::aims_high`]).
+    aims_high: bool,
     /// False until there is ground under the spawn point to land on.
     pub landed: bool,
     /// Riding a seat with `bIsRiderVulnerable` (its `SeatParameters` bit
@@ -969,12 +966,14 @@ impl Player {
             yaw,
             pitch: -0.2,
             camera_pull: 0.0,
+            camera_near: m2_engine::projection::NEAR,
             chase_pull: 0.0,
             chase_point: Vec3::ZERO,
             frustum: (0.0, 0.0),
+            picture: (m2_engine::projection::FOV.to_degrees(), 16.0 / 9.0),
             cam_rig: None,
             chase_target: None,
-            aim_lift: 0.0,
+            aims_high: false,
             look_still: 0.0,
             car_follow: Default::default(),
             heli_follow: Default::default(),
@@ -3117,14 +3116,27 @@ impl Player {
     /// foot and in a vehicle whose crosshair sits above the middle of the
     /// screen, as the game's reticle does.
     pub fn aim_forward(&self) -> Vec3 {
-        let lift = if self.chase_target.is_some() {
-            self.aim_lift
+        let lift = if self.chase_target.is_some() && !self.aims_high {
+            0.0
         } else {
-            ON_FOOT_AIM_LIFT
+            self.reticle_lift()
         };
         let (sy, cy) = self.yaw.sin_cos();
         let (sp, cp) = (self.pitch + lift).sin_cos();
         Vec3::new(sy * cp, sp, cy * cp)
+    }
+
+    /// How far above the camera's line the reticle points, radians. From
+    /// the 360 code the reticle stands at one place on the screen, 0.25 of
+    /// the way up from its middle (`Gui.GetReticlePosition` 0x8231AAB8,
+    /// [`m2_game::gui_runtime::RETICLE`]; the aim's target is picked about
+    /// the same point, 0x8243B890), so the angle narrows with the lens: a
+    /// fixed angle put her aim far up the screen as she zoomed in. Tanks
+    /// take it too: the playthrough has theirs 0.38 of the way down.
+    pub fn reticle_lift(&self) -> f32 {
+        let (fov, aspect) = self.picture;
+        let fov = (fov * self.lens.clamp(0.1, 2.0)).to_radians();
+        (m2_game::gui_runtime::RETICLE[1] * m2_engine::projection::half_height(fov, aspect)).atan()
     }
 
     /// Turns the camera so the crosshair is on `target`. The eye (and on
@@ -3144,6 +3156,7 @@ impl Player {
     /// screen `aspect` wide for its height ([`m2_engine::projection`]).
     pub fn keep_lens(&mut self, fov_degrees: f32, aspect: f32) {
         use m2_engine::projection::{half_height, half_width};
+        self.picture = (fov_degrees, aspect);
         let fov = fov_degrees.to_radians();
         self.frustum = (
             self.frustum.0.max(2.0 * half_width(fov, aspect)),
@@ -3163,27 +3176,44 @@ impl Player {
         self.character.position + Vec3::Y * m2_engine::camera_clear::POINT_STANDING
     }
 
+    /// How near `point` over her the camera may come
+    /// ([`m2_engine::camera_clear::body_distance`]): off her capsule.
+    fn body_distance(&self, point: Vec3, eye: Vec3, axes: m2_engine::camera_clear::Axes) -> f32 {
+        let c = &self.character;
+        let reach = c.height.max(2.0 * c.radius);
+        m2_engine::camera_clear::body_distance(
+            point,
+            eye,
+            axes,
+            self.frustum,
+            reach,
+            true,
+            |from, to| c.struck_by(from, to),
+        )
+    }
+
     /// Pulls the camera in toward her in front of anything between it and
     /// her, as the 360's camera clearance does
     /// ([`m2_engine::camera_clear`], 0x824BDE40): nine rays from 1.5 m over
     /// her feet to the eye and to the frustum's corners a metre in front
-    /// of it, leaves included, eased by sixtieths.
+    /// of it, leaves included, eased by sixtieths. Never into her: it
+    /// keeps off her capsule
+    /// ([`m2_engine::camera_clear::body_distance`]).
     fn camera(&mut self, physics: &Physics, dt: f32) {
-        use m2_engine::camera_clear::{Axes, ease, sweep};
+        use m2_engine::camera_clear::{Axes, ease, near, sweep};
         if self.frustum == (0.0, 0.0) {
             self.keep_lens(m2_engine::projection::FOV.to_degrees(), 16.0 / 9.0);
         }
         let point = self.clearance_point();
         let eye = self.rig_eye();
-        let s = sweep(
-            point,
-            eye,
-            Axes::looking(self.camera_forward()),
-            self.frustum,
-            |from, to| physics.strike_camera(from, to),
-        );
+        let axes = Axes::looking(self.camera_forward());
+        let body = self.body_distance(point, eye, axes);
+        let s = sweep(point, eye, axes, self.frustum, body, |from, to| {
+            physics.strike_camera(from, to)
+        });
         let was = self.camera_pull;
         self.camera_pull = ease(self.camera_pull, s.blocked(), s.pressed, dt);
+        self.camera_near = near(&s, self.camera_pull);
         // Each time it first pulls in half a metre, for the logs (at most
         // twenty times a run).
         static TOLD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -3239,7 +3269,7 @@ impl Player {
             }
         }
         self.chase_target = Some((transform.transform_point3(rig.pivot), rig.distance));
-        self.aim_lift = rig.aim_lift;
+        self.aims_high = rig.aims_high;
         if rig.tank {
             self.tank_camera(transform, &rig, look, heading, tank, dt);
         } else {
@@ -3406,7 +3436,9 @@ impl Player {
         follow_her: bool,
         dt: f32,
     ) {
-        use m2_engine::camera_clear::{Axes, body_point, ease, enters_box, sweep};
+        use m2_engine::camera_clear::{
+            Axes, body_distance, body_point, ease, enters_box, near, sweep,
+        };
         let Some((at, distance)) = self.chase_target else {
             return;
         };
@@ -3415,8 +3447,17 @@ impl Player {
         }
         let forward = self.camera_forward();
         let eye = at - forward * distance;
-        let point = if follow_her && self.seated {
-            self.clearance_point()
+        // The in-car view is inside the car: no clearance (inferred: the
+        // 360 skips it where the camera's byte +0x4E9 is set, 0x824BDE40).
+        if self.car_first_person {
+            self.chase_pull = 0.0;
+            self.camera_near = m2_engine::projection::NEAR;
+            return;
+        }
+        let axes = Axes::looking(forward);
+        let (point, body) = if follow_her && self.seated {
+            let point = self.clearance_point();
+            (point, self.body_distance(point, eye, axes))
         } else {
             let Some(m) = physics.vehicle_transform(vehicle) else {
                 return;
@@ -3425,14 +3466,20 @@ impl Player {
             let middle = m.transform_point3((lo + hi) * 0.5);
             let centre = physics.vehicle_centre(vehicle).unwrap_or(middle);
             let into = m.inverse();
-            body_point(eye, forward, centre, middle, |a, b| {
+            let point = body_point(eye, forward, centre, middle, |a, b| {
                 enters_box(a, b, into, lo, hi)
-            })
+            });
+            let reach = (hi - lo).max_element();
+            let body = body_distance(point, eye, axes, self.frustum, reach, false, |a, b| {
+                physics.strike_vehicle(a, b, vehicle)
+            });
+            (point, body)
         };
-        let s = sweep(point, eye, Axes::looking(forward), self.frustum, |a, b| {
+        let s = sweep(point, eye, axes, self.frustum, body, |a, b| {
             physics.strike_camera_past(a, b, vehicle)
         });
         self.chase_pull = ease(self.chase_pull, s.blocked(), s.pressed, dt);
+        self.camera_near = near(&s, self.chase_pull);
         self.chase_point = point;
     }
 
@@ -3500,7 +3547,7 @@ impl Player {
                 aspect,
             ),
             aspect,
-            NEAR,
+            self.camera_near,
             FAR,
         );
         // A helicopter's lean ([`m2_engine::pad_camera::HeliFollow`]).
@@ -3840,7 +3887,7 @@ mod tests {
             "{rig:?}"
         );
         assert_eq!((rig.distance, rig.pitch), (11.5, Some(-0.15)));
-        assert!(rig.follows_aim && rig.aim_lift > 0.0);
+        assert!(rig.follows_aim && rig.aims_high);
         // Getting in: she looks the way it faces, a little down, and the
         // crosshair sits above the camera's line.
         let mut p = Player::new(0.0, 0.0, 0.0, None);
@@ -3935,10 +3982,30 @@ mod tests {
             p.chase(turned, rig, Vec2::ZERO, Vec3::ZERO, calm, 1.0 / 60.0);
         }
         assert!((p.yaw - 2.0).abs() < 0.02, "{}", p.yaw);
-        // On foot again, the crosshair sits a little higher still.
+        // On foot again, at the same place on the screen.
         p.chase_target = None;
         let lift = p.aim_forward().y.asin() - p.camera_forward().y.asin();
-        assert!((lift - ON_FOOT_AIM_LIFT).abs() < 1e-4, "{lift}");
+        assert!((lift - p.reticle_lift()).abs() < 1e-4, "{lift}");
+    }
+
+    /// Where she aims is at the game's reticle, 0.25 of the way up from
+    /// the screen's middle, whatever the lens or the screen's shape.
+    #[test]
+    fn she_aims_at_the_reticle_through_any_lens() {
+        let mut p = Player::new(0.0, 0.0, 0.0, None);
+        p.pitch = -0.3;
+        for aspect in [4.0 / 3.0, 16.0 / 9.0, 21.0 / 9.0] {
+            let fov = m2_engine::projection::FOV.to_degrees();
+            p.keep_lens(fov, aspect);
+            for lens in [1.0, 0.5] {
+                p.lens = lens;
+                let view = p.view(fov, aspect);
+                let at = p.eye() + p.aim_forward() * 50.0;
+                let clip = view.projection * view.view * at.extend(1.0);
+                let (x, y) = (clip.x / clip.w, clip.y / clip.w);
+                assert!(x.abs() < 1e-3 && (y - 0.25).abs() < 1e-3, "{lens}: {x} {y}");
+            }
+        }
     }
     use m2_engine::{CollisionShape, StaticKey};
     use m2_math::glam::Quat;

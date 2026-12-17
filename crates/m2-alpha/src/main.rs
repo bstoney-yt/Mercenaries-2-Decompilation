@@ -95,6 +95,7 @@ mod input;
 mod jobs;
 mod jump_check;
 mod keytable;
+mod knockdown_check;
 mod ladders;
 mod loading;
 mod low_roof_check;
@@ -131,6 +132,7 @@ mod route;
 mod save;
 mod scene;
 mod scenes;
+mod sea_check;
 mod shell;
 mod shopcheck;
 mod social;
@@ -310,6 +312,12 @@ struct Options {
     /// `--ragdoll-check`: the ragdoll camera driven by a scripted look,
     /// offscreen, PASS/FAIL against the 360 ([`game::ragdoll_check`]).
     ragdoll_check: bool,
+    /// `--sea-check`: the sea's foam over a flat bed, offscreen
+    /// ([`sea_check`]).
+    sea_check: bool,
+    /// `--knockdown-check`: people knocked down out of the game's clips,
+    /// offscreen, against their ragdoll's limits ([`knockdown_check`]).
+    knockdown_check: bool,
     /// `--binocular-check`: the binoculars driven by a scripted look and
     /// zoom, offscreen, PASS/FAIL against the 360 ([`binoculars::check`]).
     binocular_check: bool,
@@ -1087,6 +1095,8 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
             }
             "--fuel-check" => o.fuel_check = true,
             "--ragdoll-check" => o.ragdoll_check = true,
+            "--sea-check" => o.sea_check = true,
+            "--knockdown-check" => o.knockdown_check = true,
             "--binocular-check" => o.binocular_check = true,
             "--back-blast-check" => o.back_blast_check = true,
             "--wreck-blast-check" => {
@@ -2270,6 +2280,20 @@ fn run(
             anyhow::bail!("--camera-check needs the game (--install)");
         };
         let pass = camera_check::run(install, kind)?;
+        errlog::exit(if pass { 0 } else { 1 });
+    }
+    if options.sea_check {
+        let Some(install) = &install else {
+            anyhow::bail!("--sea-check needs the game (--install)");
+        };
+        let pass = sea_check::run(install)?;
+        errlog::exit(if pass { 0 } else { 1 });
+    }
+    if options.knockdown_check {
+        let Some(install) = &install else {
+            anyhow::bail!("--knockdown-check needs the game (--install)");
+        };
+        let pass = knockdown_check::run(install)?;
         errlog::exit(if pass { 0 } else { 1 });
     }
     if options.back_blast_check {
@@ -7608,7 +7632,8 @@ fn mission_for_screenshot(
         lap.mark("loop: late hud");
         // After the contract (--after-contract) the game's HUD runs too:
         // the flow waits on its fanfare closing.
-        let boxed_now = options.dialog_shots && (late_hud.is_some() || link.dialog_open());
+        let boxed_now = (options.dialog_shots || options.dialog_keys.is_some())
+            && (late_hud.is_some() || link.dialog_open());
         if options.hud_play || contract_done.is_some() || boxed_now {
             let (hud, settings) = late_hud.get_or_insert_with(|| {
                 let mut hud = ui::Hud::new();
@@ -7625,6 +7650,7 @@ fn mission_for_screenshot(
             // She presses Enter every four seconds, as a player would to
             // close the contract's fanfare.
             if i % (4.0 / tick).round() as u32 == 0
+                && (options.dialog_keys.is_none() || !link.dialog_open())
                 && (options.store_keys.is_empty() || store_up == 0.0)
                 && (contract_done.is_some() || !options.hud_play)
             {

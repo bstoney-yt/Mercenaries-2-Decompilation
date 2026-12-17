@@ -142,6 +142,18 @@ how the vertex shader combines the rows is not read here. In particular,
 what row 3 (3/wavelength) is used for, whether the sum is plain
 (Gerstner or sine) and the sign convention all remain open.
 
+### Foam and the water's edge (2026-12-16, #1517, #1518)
+
+From the PC game's shader file (`PgWaterFP`), in our own words. The water
+looked through is the scene's linear depth less the surface's, along the
+view. Foam is laid at `0.85 x foam alpha x (1 - 0.33 x metres)`, its map
+sampled twice (scales 0.1 and 0.15) over the world's place plus the
+screen's bent by the wave (0.1 of the normal), lit by sun and ambient.
+After it the whole surface fades to the scene behind it by
+`1 - 0.95 x metres`. The port does the same. Not ported: the scene behind
+bent by the wave (its refraction), the wakes' foam mask. Not checked: that
+the Xbox 360's shader is the same.
+
 ## Port checklist
 
 1. Replace the invented sea waves with the 20 waves above and g = 9.18,

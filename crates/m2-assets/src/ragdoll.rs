@@ -150,7 +150,16 @@ pub enum JointLimits {
         limited: bool,
     },
     /// A ragdoll joint: its two axes and its twist, cone and plane
-    /// limits, degrees ([`Constraint::twist`]...).
+    /// limits, degrees ([`Constraint::twist`]...). The first axis runs
+    /// along the limb; the second is the plane's.
+    ///
+    /// - The cone pair swings the limb about the second axis. From the 360
+    ///   code: the builder (0x8216AD30) gives it to 0x8262FDF0, which turns
+    ///   the held body's frame about its second axis (+0x70) by the pair's
+    ///   middle and keeps half its width as the cone (+0x11C).
+    /// - The plane pair tilts it towards the second axis. From samples: so
+    ///   read both thighs go 30 degrees out and 15 in and both arms 30 out
+    ///   and 10 in (their records are mirrored, their axes are not).
     Ragdoll {
         axes: [[f32; 3]; 2],
         twist: (f32, f32),

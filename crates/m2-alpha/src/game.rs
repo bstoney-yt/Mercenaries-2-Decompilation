@@ -1171,14 +1171,16 @@ impl Game {
                     .kick((self.scope_draw >> 8) as f32 / (1u32 << 24) as f32);
             }
             b.step([intent.look.x, intent.look.y], 0.0, zoom, dt);
-            // Her aim is the scope's line: the crosshair's lift taken off
-            // her pitch ([`crate::player::Player::aim_forward`]).
-            let (yaw, pitch) = b.camera.view_angles();
-            player.yaw = yaw;
-            player.pitch = pitch - crate::player::ON_FOOT_AIM_LIFT;
             intent.look = Default::default();
         }
         player.lens = lens_step(player.lens, feel, aiming, dt);
+        // Her aim is the scope's line: the reticle's lift, by the lens as
+        // it is now, taken off her pitch
+        // ([`crate::player::Player::aim_forward`]).
+        if let Some((yaw, pitch)) = player.scope.as_ref().map(|b| b.camera.view_angles()) {
+            player.yaw = yaw;
+            player.pitch = pitch - player.reticle_lift();
+        }
         if let Some(f) = feel.filter(|_| aiming) {
             intent.look.x *= f.aim_look[0];
             intent.look.y *= f.aim_look[1];
@@ -5761,6 +5763,7 @@ fn park(physics: &mut Physics, vehicles: &mut [ParkedVehicle], player: &Player, 
         let Some((centre, rest)) = spot else { continue };
         let at = rest.position + Vec3::Y * DROP;
         v.id = Some(physics.add_vehicle_turned(&v.spec, at, rest.rotation));
+        eprintln!("park: the {} is put down ahead of her", v.spec.label);
         taken.push((centre, radius));
     }
 }
@@ -7653,8 +7656,10 @@ pub(crate) fn under_water(physics: &Physics, v: &ParkedVehicle, at: Mat4) -> f32
 }
 
 /// A vehicle of ours (not the mission's or the island's) still to park.
-fn parkable(v: &ParkedVehicle) -> bool {
-    v.id.is_none() && v.guid.is_none() && v.spot.is_none()
+/// One that went with its layer has no guid or spot either, but is gone
+/// (#1530: a retry's old jeeps were parked again ahead of her).
+pub(crate) fn parkable(v: &ParkedVehicle) -> bool {
+    !v.gone && v.id.is_none() && v.guid.is_none() && v.spot.is_none()
 }
 
 /// The nearest spot to `from` where the water (`water`: its height at
@@ -9755,6 +9760,7 @@ mod tests {
                 parts: None,
                 loose: Vec::new(),
                 debris_thrown: false,
+                gone: false,
             };
             assert!(super::place(
                 &mut physics,
@@ -9835,6 +9841,7 @@ mod tests {
             parts: None,
             loose: Vec::new(),
             debris_thrown: false,
+            gone: false,
         }];
         let dt = 1.0 / 60.0;
         let mut last = None;
@@ -9893,6 +9900,7 @@ mod tests {
             parts: None,
             loose: Vec::new(),
             debris_thrown: false,
+            gone: false,
         };
         let turn = Quat::from_rotation_y(0.7) * Quat::from_rotation_x(0.03);
         let at = Vec3::new(3.0, 0.05, -2.0);
