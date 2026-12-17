@@ -1995,6 +1995,10 @@ pub struct Scene {
     /// from its exhausts while it has a driver: (node, effect template's
     /// name hash), read once.
     pub smokes: HashMap<(u32, String), Vec<(usize, u32)>>,
+    /// The effects each vehicle (by model and label) shows as it moves
+    /// through water, with where each sits on it
+    /// ([`m2_engine::water_effects`]), read once.
+    pub splashes: HashMap<(u32, String), Vec<(Mat4, m2_engine::water_effects::WaterEffect)>>,
     /// Each vehicle model's engine sound set, read once.
     pub engine_sets: HashMap<u32, u32>,
     /// When the scene began: the clock those run by.
@@ -2936,6 +2940,7 @@ impl Scene {
             marker_meshes: HashMap::new(),
             hazes: HashMap::new(),
             smokes: HashMap::new(),
+            splashes: HashMap::new(),
             engine_sets: HashMap::new(),
             began: std::time::Instant::now(),
             streamed: [Duration::ZERO; 3],
@@ -4412,6 +4417,17 @@ impl Scene {
                             })
                             .collect()
                     });
+                self.splashes
+                    .entry((v.spec.model, v.spec.label.clone()))
+                    .or_insert_with(|| {
+                        db.water_effects_for(&v.spec.label, v.spec.model)
+                            .iter()
+                            .filter_map(|e| {
+                                let place = e.place(&v.spec.node_names, &v.spec.rest)?;
+                                Some((place, *e))
+                            })
+                            .collect()
+                    });
                 self.hazes
                     .entry((v.spec.model, v.spec.label.clone()))
                     .or_insert_with(|| {
@@ -5064,9 +5080,6 @@ struct Effects {
     fire: MaterialId,
     smoke: MaterialId,
     soot: MaterialId,
-    /// A boat's spray and wake.
-    spray: MaterialId,
-    wake: MaterialId,
     /// A helicopter's winch cable.
     cable: MaterialId,
 }
@@ -5124,8 +5137,6 @@ impl Effects {
             fire: define([1.0, 0.5, 0.1, 0.85], false, BlendMode::Translucent)?,
             smoke: define([0.35, 0.35, 0.35, 0.4], true, BlendMode::Translucent)?,
             soot: define([0.05, 0.05, 0.05, 0.6], true, BlendMode::Translucent)?,
-            spray: define([0.93, 0.95, 0.97, 0.45], true, BlendMode::Translucent)?,
-            wake: define([0.9, 0.93, 0.95, 0.35], true, BlendMode::Translucent)?,
             cable: define([0.06, 0.06, 0.06, 1.0], true, BlendMode::Opaque)?,
         })
     }
@@ -5189,31 +5200,10 @@ impl Effects {
                 self.smoke,
                 true,
             ),
-            // Out and up, falling back as it goes, gone at the end.
-            Effect::Spray { at, drift, size } => (
-                Mat4::from_scale_rotation_translation(
-                    Vec3::new(1.0, 0.6, 1.0) * (size * (0.4 + age) * (1.0 - age * age)),
-                    Quat::IDENTITY,
-                    at + drift * age - Vec3::Y * (2.0 * age * age),
-                ),
-                self.spray,
-                true,
-            ),
-            Effect::Wake { at, size } => (
-                Mat4::from_scale_rotation_translation(
-                    Vec3::new(1.0, 0.04, 1.0) * (size * (0.5 + age) * (1.0 - age.powi(3))),
-                    Quat::IDENTITY,
-                    at,
-                ),
-                self.wake,
-                true,
-            ),
         };
         // Smoke as nested shells, fainter outwards, for a softer edge.
         let shells: &[f32] = if material == self.smoke || material == self.soot {
             &[0.55, 0.8, 1.0]
-        } else if material == self.spray {
-            &[0.6, 1.0]
         } else {
             &[1.0]
         };

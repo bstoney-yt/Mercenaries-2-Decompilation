@@ -139,6 +139,7 @@ mod shopcheck;
 mod social;
 mod sound;
 mod spans;
+mod spray_check;
 mod startup;
 mod strikes;
 mod subtitles;
@@ -322,6 +323,9 @@ struct Options {
     /// `--round-check`: what is seen of guns' rounds in flight, offscreen
     /// ([`round_check`]).
     round_check: bool,
+    /// `--spray-check`: boats' own spray as they go over open water
+    /// ([`spray_check`]).
+    spray_check: bool,
     /// `--binocular-check`: the binoculars driven by a scripted look and
     /// zoom, offscreen, PASS/FAIL against the 360 ([`binoculars::check`]).
     binocular_check: bool,
@@ -1102,6 +1106,7 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
             "--sea-check" => o.sea_check = true,
             "--knockdown-check" => o.knockdown_check = true,
             "--round-check" => o.round_check = true,
+            "--spray-check" => o.spray_check = true,
             "--binocular-check" => o.binocular_check = true,
             "--back-blast-check" => o.back_blast_check = true,
             "--wreck-blast-check" => {
@@ -2299,6 +2304,13 @@ fn run(
             anyhow::bail!("--sea-check needs the game (--install)");
         };
         let pass = sea_check::run(install)?;
+        errlog::exit(if pass { 0 } else { 1 });
+    }
+    if options.spray_check {
+        let Some(install) = &install else {
+            anyhow::bail!("--spray-check needs the game (--install)");
+        };
+        let pass = spray_check::run(install)?;
         errlog::exit(if pass { 0 } else { 1 });
     }
     if options.knockdown_check {

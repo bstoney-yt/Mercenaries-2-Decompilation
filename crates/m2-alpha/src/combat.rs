@@ -1752,12 +1752,6 @@ pub enum Effect {
     Smoke { at: Vec3, size: f32 },
     /// A fireball, growing.
     Fire { at: Vec3, size: f32 },
-    /// Spray thrown off a boat's hull: a white puff flying `drift` metres
-    /// over its life, growing and then gone.
-    Spray { at: Vec3, drift: Vec3, size: f32 },
-    /// Churned water behind a boat: a flat white patch on the surface,
-    /// `size` across, spreading.
-    Wake { at: Vec3, size: f32 },
 }
 
 /// One of the game's own particle effects to set off: those a template

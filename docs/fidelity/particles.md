@@ -90,8 +90,10 @@ Related components. Traced (readers), consumers as stated:
 - `EffectVelocityControl` (`EffectName`, `HardPointName`, `MinVelocity` 1,
   `MaxVelocity` 10, `ShowOnlyInWater`; table 0x83655BE8). On activation
   (0x82404D80) each record is copied to table 0x83658698 with both
-  speeds squared. Open: the reader (a function near 0x82404EA8).
-  Inferred: wakes and spray shown only between the two speeds.
+  speeds squared. The reader is 0x82257B70 (see [vfx.md](vfx.md)): wakes
+  and spray, shown only in water and between the two speeds. Traced. The
+  effect template's id is the word at +0 (`43ac6115`, name unknown), the
+  record's `Name` at +8.
 - `OSMParameter` (table 0x83655494) can swap the effect name an object
   asks for. Traced (0x8222FA68, 0x82230030).
 
@@ -460,7 +462,6 @@ reach.
 
 ## Still open
 
-- Who reads `EffectVelocityControl` (table 0x83658698).
 - What sets the keep byte; inferred live particles.
 - The movement vector the kind 0 start point is pulled back along.
 - The helicopter's vtable +100 value and the byte that picks the wash.
