@@ -912,7 +912,7 @@ impl Screen {
                     colour,
                     ..TextSpan::default()
                 });
-            } else if let Some(template) = self.lookup(id).filter(|_| depth < 8) {
+            } else if let Some(template) = self.tip_for_hands(id).filter(|_| depth < 8) {
                 let args: Vec<String> = parts[1..]
                     .iter()
                     .map(|a| {
@@ -928,6 +928,30 @@ impl Screen {
             }
         }
         push(out, rest);
+    }
+
+    /// Text `id`, or for a tutorial written twice, once for the pad
+    /// (`Tutorial.Boat`) and once for the PC's keys
+    /// (`SHELL.PCShell.Tutorial_Boat_PC`), the one for what is played with
+    /// now. The scripts choose between the two by `Gui.ControllerInUse` as
+    /// a tip starts and never again, so taking up the pad with a tip on
+    /// screen drew the keys' text with the pad's pictures: a thumbstick to
+    /// accelerate where the pad's button is A (playtest 2026-12-16).
+    /// Following it while the tip shows is the port's own (the 360 has only
+    /// the pad).
+    fn tip_for_hands(&self, id: &str) -> Option<String> {
+        const KEYS: (&str, &str) = ("SHELL.PCShell.Tutorial_", "_PC");
+        let other = if self.pad {
+            id.strip_prefix(KEYS.0)
+                .and_then(|t| t.strip_suffix(KEYS.1))
+                .map(|t| format!("Tutorial.{t}"))
+        } else {
+            id.strip_prefix("Tutorial.")
+                .map(|t| format!("{}{t}{}", KEYS.0, KEYS.1))
+        };
+        other
+            .and_then(|o| self.lookup(&o))
+            .or_else(|| self.lookup(id))
     }
 
     fn lookup(&self, id: &str) -> Option<String> {
@@ -3872,6 +3896,39 @@ mod tests {
         run(&host, pick);
         let t: String = host.lua().globals().get("t").unwrap();
         assert_eq!(t, "[Tutorial.Boat]");
+    }
+
+    /// A tip already on screen follows the hands: the pad taken up shows
+    /// the pad's text, the keys again theirs; a tip with one text keeps it.
+    #[test]
+    fn a_vehicle_tip_follows_a_change_to_the_pad_and_back() {
+        let mut s = Screen::default();
+        let mut strings = StringTable::default();
+        for (id, text) in [
+            ("Tutorial.Boat", "[jump] Accelerate"),
+            (
+                "SHELL.PCShell.Tutorial_Boat_PC",
+                "[left stick up] Accelerate",
+            ),
+            ("Tutorial.OpenPDA", "[pda] Open PDA"),
+        ] {
+            strings
+                .strings
+                .insert(m2_assets::name_hash(id), text.to_owned());
+        }
+        s.set_strings(strings);
+        let icons = |s: &Screen, t: &str| -> Vec<String> {
+            s.spans(t).iter().filter_map(|s| s.icon.clone()).collect()
+        };
+        let keys = "\u{e012} Accelerate";
+        for id in ["[Tutorial.Boat]", "[SHELL.PCShell.Tutorial_Boat_PC]"] {
+            s.set_pad(false);
+            assert_eq!(s.display_text(id), keys, "{id}");
+            s.set_pad(true);
+            assert_eq!(icons(&s, id), ["button_a"], "{id}");
+        }
+        s.set_pad(false);
+        assert!(s.display_text("[Tutorial.OpenPDA]").ends_with("Open PDA"));
     }
 
     #[test]
