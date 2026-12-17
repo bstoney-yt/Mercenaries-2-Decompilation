@@ -19871,7 +19871,7 @@ mod tests {
     }
 
     #[test]
-    fn rubble_lands_and_she_walks_through_it() {
+    fn rubble_lands_and_stops_her() {
         let mut p = ready();
         p.step(DT);
         // A slab 4 m long, 2 m high and 1 m thick, thrown up across her
@@ -19908,12 +19908,41 @@ mod tests {
         assert_eq!(p.statics_in_box(place, around), [StaticKey::Cell(1)]);
         let above = Mat4::from_translation(lies + Vec3::Y * 10.0);
         assert!(p.statics_in_box(above, around).is_empty());
-        // Rays and she pass it.
+        // Rays meet it, as any loose piece: half a metre thick, so short
+        // of its middle.
         let down = p.cast_ray(lies + Vec3::Y * 5.0, Vec3::NEG_Y, 20.0).unwrap();
-        assert!((down.0 - (lies.y + 5.0)).abs() < 0.05, "{down:?}");
+        assert!((down.0 - 4.5).abs() < 0.05, "{down:?}");
+        // She is stopped by it, as Mattias is by the pieces of the jungle
+        // gate in the 360 game (issue #1545: running in from the beach he
+        // stood against one, jumped it, and stood against the next).
         let mut c = Character::new(Vec3::ZERO);
         walk(&p, &mut c, Vec3::new(0.0, 0.0, 4.0), 3.0);
-        assert!(c.position.z > 10.0, "stopped at {}", c.position);
+        assert!(
+            c.position.z < lies.z,
+            "went to {} past the slab at {lies}",
+            c.position
+        );
+    }
+
+    /// Light pieces of two break-ups pass through each other; a heavy one,
+    /// or two of the same break-up, meet.
+    #[test]
+    fn light_rubble_of_two_parents_passes_through() {
+        let apart = |a: u128, b: u128| filtered_apart(a, b);
+        let light = crate::disposer::LIGHT_BELOW_TONNES * 0.5;
+        let heavy = crate::disposer::LIGHT_BELOW_TONNES * 2.0;
+        let body = |group: u128, parent: u32, tonnes: f32| {
+            group | rubble_sub_system(parent, tonnes) << SUB_SYSTEM_SHIFT
+        };
+        assert!(apart(body(1, 7, light), body(2, 8, light)));
+        assert!(!apart(body(1, 7, light), body(2, 7, light)));
+        assert!(!apart(body(1, 7, light), body(2, 8, heavy)));
+        assert!(!apart(body(1, 7, heavy), body(2, 8, heavy)));
+        // One object's own bodies never meet, whatever it weighs.
+        assert!(apart(body(3, 7, heavy), body(3, 7, heavy)));
+        // Ids wrap at 30 and are never 0 for a light piece.
+        assert_eq!(rubble_sub_system(30, light), 1);
+        assert_eq!(rubble_sub_system(29, light), 30);
     }
 
     #[test]
