@@ -399,7 +399,7 @@ fn array(
     elem: usize,
 ) -> Result<(u32, usize, usize), PhysicsError> {
     let data = p.section(section)?.data;
-    let n = Reader::at(data, field as usize + 4).u32()? as usize;
+    let n = Reader::at(data, (field as usize).saturating_add(4)).u32()? as usize;
     if n == 0 {
         return Ok((section, 0, 0));
     }
@@ -438,7 +438,7 @@ fn constraints(
         let mut steps = 0;
         while next != NONE && steps <= count {
             owner.insert(next as usize, i);
-            next = word(next as usize + 0x10C)?;
+            next = word((next as usize).checked_add(0x10C)?)?;
             steps += 1;
         }
     }
@@ -492,17 +492,23 @@ impl Physics {
         let p = Packfile::parse(pack)?;
 
         // Records, in order, after the packfile.
+        // Counts from a bad header can pass the address space (a 32-bit
+        // build's): too long for the file, as any length past its end.
         let parts_at = HEADER_LEN + pack_len;
-        let bodies_at = parts_at + nparts.saturating_mul(PART_LEN);
-        let shapes_at = bodies_at + nbodies.saturating_mul(BODY_LEN);
-        Reader::at(phy2, parts_at).take(
-            (shapes_at - parts_at)
-                .checked_add(nshapes.saturating_mul(SHAPE_LEN))
-                .ok_or(PhysicsError::Truncated {
-                    offset: parts_at,
-                    len: usize::MAX,
-                })?,
-        )?;
+        let too_long = PhysicsError::Truncated {
+            offset: parts_at,
+            len: usize::MAX,
+        };
+        let parts_len = nparts.checked_mul(PART_LEN).ok_or(too_long.clone())?;
+        let bodies_len = nbodies.checked_mul(BODY_LEN).ok_or(too_long.clone())?;
+        let shapes_len = nshapes.checked_mul(SHAPE_LEN).ok_or(too_long.clone())?;
+        let records = parts_len
+            .checked_add(bodies_len)
+            .and_then(|n| n.checked_add(shapes_len))
+            .ok_or(too_long)?;
+        Reader::at(phy2, parts_at).take(records)?;
+        let bodies_at = parts_at + parts_len;
+        let shapes_at = bodies_at + bodies_len;
         let link = |offset: usize, base: usize, len: usize, n: usize, what| {
             let value = Reader::at(phy2, offset).u32()?;
             if value == NONE {
@@ -656,7 +662,9 @@ impl Physics {
                         return Err(bad("MOPP child is not a WpMeshShape16"));
                     }
                     let mdata = p.section(ms)?.data;
-                    let radius = f32::from_bits(Reader::at(mdata, mo as usize + 0x18).u32()?);
+                    let radius = f32::from_bits(
+                        Reader::at(mdata, (mo as usize).saturating_add(0x18)).u32()?,
+                    );
                     let (pool_n, pool_at) = (record[16], record[18] as usize);
                     if pool_n > MAX_VERTICES {
                         return Err(bad("vertex pool too large"));
