@@ -172,8 +172,8 @@ struct Draw {
     // x: first palette matrix, y: palette length (0: not skinned),
     // z: first instance matrix, w: instance count (0: not instanced)
     skin: vec4<u32>,
-    // xy: added to the texture coordinates (scrolling textures), z: its
-    // beams shine whatever the hour
+    // xy: added to the texture coordinates (scrolling textures), z: the
+    // varyings' `flags`
     uv: vec4<f32>,
     // Multiplies the surface's colour and alpha (a marker model's colour)
     tint: vec4<f32>,
@@ -278,7 +278,9 @@ struct Varyings {
     // The draw's tint (see `Draw`)
     @location(6) tint: vec4<f32>,
     // Its beams shine whatever the hour (see `Draw`)
-    @location(7) @interpolate(flat) beams_lit: f32,
+    // 1: its beams shine whatever the hour, 2: it changed place since the
+    // last frame
+    @location(7) @interpolate(flat) flags: f32,
     // The draw's material values in place of its material's (see `Draw`)
     @location(8) @interpolate(flat) over_direct: vec4<f32>,
     @location(9) @interpolate(flat) over_specular: vec4<f32>,
@@ -1079,7 +1081,7 @@ fn surface(v: Varyings, front: bool) -> vec4<f32> {
         let facing = abs(dot(normalize(v.normal), normalize(frame.eye.xyz - v.world_pos)));
         alpha = alpha * facing * facing;
     }
-    if materials[material_at].direct.w > 0.5 && v.beams_lit < 0.5 {
+    if materials[material_at].direct.w > 0.5 && (u32(v.flags) & 1u) == 0u {
         alpha = alpha * frame.surface.y;
     }
     // The draw's tint over all of it, its own light too.
@@ -1088,6 +1090,20 @@ fn surface(v: Varyings, front: bool) -> vec4<f32> {
 
 @fragment
 fn fs_main(v: Varyings, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    return shaded(v, front);
+}
+
+// An opaque or cut-out surface: the frame's alpha says where the motion
+// blur runs, 0 on what changed place since the last frame (from the 360
+// code, 0x821BFF70 and 0x821C4498: such a model is drawn with stencil 2,
+// which its blur leaves out).
+@fragment
+fn fs_solid(v: Varyings, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    let blurs = select(0.0, 1.0, (u32(v.flags) & 2u) == 0u);
+    return vec4<f32>(shaded(v, front).rgb, blurs);
+}
+
+fn shaded(v: Varyings, front: bool) -> vec4<f32> {
     material_at = v.material;
     let s = surface(v, front);
     var rgb = s.rgb;
@@ -1379,7 +1395,7 @@ fn place(v: VertexIn, instance: u32) -> Varyings {{
     out.tangent = vec4<f32>((model * vec4<f32>(tangent.xyz, 0.0)).xyz, tangent.w);
     out.haze = vec4<f32>(0.0, 0.0, 0.0, 1.0);
     out.tint = draw.tint;
-    out.beams_lit = draw.uv.z;
+    out.flags = draw.uv.z;
     out.over_direct = draw.direct;
     out.over_specular = draw.specular;
     out.over_opacity = draw.uv.w;

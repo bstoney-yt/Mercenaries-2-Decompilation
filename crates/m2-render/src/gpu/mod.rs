@@ -2270,7 +2270,16 @@ impl WgpuBackend {
         let device = &self.device;
         let translucent = matches!(key.blend, BlendKind::Translucent | BlendKind::Additive);
         let blend = match key.blend {
-            BlendKind::Translucent => Some(wgpu::BlendState::ALPHA_BLENDING),
+            // The frame's alpha says where the motion blur runs
+            // (`fs_solid`): as what lies behind it has it.
+            BlendKind::Translucent => Some(wgpu::BlendState {
+                alpha: wgpu::BlendComponent {
+                    src_factor: wgpu::BlendFactor::Zero,
+                    dst_factor: wgpu::BlendFactor::One,
+                    operation: wgpu::BlendOperation::Add,
+                },
+                ..wgpu::BlendState::ALPHA_BLENDING
+            }),
             BlendKind::Additive => Some(wgpu::BlendState {
                 color: wgpu::BlendComponent {
                     src_factor: wgpu::BlendFactor::SrcAlpha,
@@ -2366,7 +2375,7 @@ impl WgpuBackend {
         let prepass = (key.blend == BlendKind::Opaque).then(|| {
             (
                 make_with(None, None, true, wgpu::CompareFunction::GreaterEqual),
-                make_with(Some("fs_main"), blend, false, wgpu::CompareFunction::Equal),
+                make_with(Some("fs_solid"), blend, false, wgpu::CompareFunction::Equal),
             )
         });
         // The glow layer's (see `encode_glows`): a glow adds itself, by its
@@ -2392,7 +2401,8 @@ impl WgpuBackend {
             _ => None,
         };
         debug_assert_eq!(glow.is_some(), in_glow_layer(key.blend));
-        let pipeline = make("fs_main", blend);
+        let entry = if translucent { "fs_main" } else { "fs_solid" };
+        let pipeline = make(entry, blend);
         let made = 1 + u32::from(glow.is_some());
         if let Some(glow) = glow {
             self.glow_pipelines.insert(*key, glow);
@@ -3694,7 +3704,7 @@ impl RenderBackend for WgpuBackend {
         uniforms.extend_from_slice(bytemuck::cast_slice(&[
             call.uv_offset[0],
             call.uv_offset[1],
-            if call.beams_lit { 1.0 } else { 0.0 },
+            f32::from(u8::from(call.beams_lit) | u8::from(call.moved) << 1),
             call.surface.opacity.unwrap_or(-1.0),
         ]));
         uniforms.extend_from_slice(bytemuck::cast_slice(&call.tint));

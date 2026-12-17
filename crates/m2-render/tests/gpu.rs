@@ -140,6 +140,7 @@ fn draw(vb: VertexBufferHandle, ib: IndexBufferHandle, material: u32, world: Mat
         uv_offset: [0.0; 2],
         tint: [1.0; 4],
         beams_lit: false,
+        moved: false,
         surface: m2_render::SurfaceOverride::NONE,
     }
 }
@@ -217,6 +218,7 @@ fn draws_a_textured_unlit_quad() {
         uv_offset: [0.5, 0.0],
         tint: [1.0; 4],
         beams_lit: false,
+        moved: false,
         ..draw(vb, ib, 1, Mat4::IDENTITY)
     })
     .unwrap();
@@ -509,6 +511,7 @@ fn instanced_draws_repeat_the_geometry() {
         uv_offset: [0.0; 2],
         tint: [1.0; 4],
         beams_lit: false,
+        moved: false,
         ..draw(vb, ib, 1, Mat4::IDENTITY)
     })
     .unwrap();
@@ -640,6 +643,7 @@ fn draws_after_instanced_ones_keep_their_own_uniforms() {
         uv_offset: [0.0; 2],
         tint: [1.0; 4],
         beams_lit: false,
+        moved: false,
         ..draw(vb, ib, 1, Mat4::IDENTITY)
     })
     .unwrap();
@@ -1276,7 +1280,7 @@ fn game_tone() -> ToneMap {
 
 /// How many pixels of the middle row are neither near the darkest nor
 /// near the brightest: the width of the white quad's blurred edge.
-fn soft_edge(b: &mut WgpuBackend, last: &View, now: &View, motion_blur: f32) -> usize {
+fn soft_edge(b: &mut WgpuBackend, last: &View, now: &View, motion_blur: f32, moved: bool) -> usize {
     let (vb, ib) = quad(b);
     b.set_material(
         MaterialId(1),
@@ -1297,7 +1301,12 @@ fn soft_edge(b: &mut WgpuBackend, last: &View, now: &View, motion_blur: f32) -> 
         v.lighting.sky_color = Vec3::ZERO;
         v.lighting.motion_blur = motion_blur;
         b.begin_frame(&v).unwrap();
-        b.draw(&draw(vb, ib, 1, world)).unwrap();
+        // Behind it the sky, which has nothing to show a blur by.
+        let call = DrawCall {
+            moved,
+            ..draw(vb, ib, 1, world)
+        };
+        b.draw(&call).unwrap();
         b.end_frame().unwrap();
         let rgba = b.read_pixels().unwrap();
         row = (0..SIZE).map(|x| pixel(&rgba, x, SIZE / 2)[0]).collect();
@@ -1325,14 +1334,18 @@ fn a_turning_camera_blurs_the_frame() {
             100.0,
         )
     };
-    let still = soft_edge(&mut b, &look(0.0), &look(0.0), 0.25);
-    let off = soft_edge(&mut b, &look(0.0), &look(0.3), 0.0);
-    let turning = soft_edge(&mut b, &look(0.0), &look(0.3), 2.5);
+    let still = soft_edge(&mut b, &look(0.0), &look(0.0), 0.25, false);
+    let off = soft_edge(&mut b, &look(0.0), &look(0.3), 0.0, false);
+    let turning = soft_edge(&mut b, &look(0.0), &look(0.3), 2.5, false);
+    let mover = soft_edge(&mut b, &look(0.0), &look(0.3), 2.5, true);
     eprintln!(
-        "soft edge pixels: still {still}, turning unblurred {off}, turning blurred {turning}"
+        "soft edge pixels: still {still}, turning unblurred {off}, turning blurred {turning}, a mover {mover}"
     );
     assert!(still <= 2 && off <= 2, "{still} {off}");
     assert!(turning >= still + 3, "{turning}");
+    // Playtest 2026-12-16: the car she drove smeared at any steering. What
+    // moved keeps its own pixels; only the sky's beside it still blur.
+    assert!(mover < turning, "{mover} of {turning}");
 }
 
 /// The post pass's GPU time at 2560 x 1440 with the game's tone map, its

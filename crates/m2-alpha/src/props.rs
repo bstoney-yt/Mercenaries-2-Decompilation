@@ -3907,6 +3907,7 @@ impl Props {
                 (None, Some(pieces)) => Some((self.loose(*e), pieces)),
                 (None, None) => None,
             };
+            queue.moved(false);
             if let Some((loose, pieces)) = moved {
                 let Some(loose) = loose else {
                     continue;
@@ -3929,6 +3930,7 @@ impl Props {
                     let flying = loose.flying();
                     self.draw_sinking(queue, *e, m, placed);
                     let wrecked = loose.breaks || p.wrecked;
+                    queue.place("prop", u64::from(*e), &places);
                     match self.parts {
                         Parts::All => m.gpu.draw_moved(queue, placed, &nodes, wrecked, flying),
                         Parts::Rest => m.gpu.draw_moved(queue, placed, &nodes, wrecked, &[]),
@@ -3958,6 +3960,7 @@ impl Props {
                     .chain(points.iter().map(|&(_, i, at, _)| (i, at)));
                 for (i, now) in places {
                     let (nodes, flying) = so.posed(i, at, now);
+                    queue.place("prop part", u64::from(*e) << 32 | i as u64, &[now]);
                     m.gpu.draw_flying(queue, at, &nodes, &flying);
                     let g = gone.get_or_insert_with(|| vec![false; flying.len()]);
                     for (g, f) in g.iter_mut().zip(flying) {
@@ -3965,6 +3968,7 @@ impl Props {
                     }
                 }
             }
+            queue.place("prop", u64::from(*e), &[at]);
             // A gate the scripts opened or shut, as far open as it is.
             let swung = (self.swings.get(e).zip(m.gate.as_ref()))
                 .filter(|_| !p.wrecked)
@@ -4021,6 +4025,7 @@ impl Props {
             }
             self.draw_sinking(queue, *e, m, at);
         }
+        queue.moved(false);
         Ok(())
     }
 

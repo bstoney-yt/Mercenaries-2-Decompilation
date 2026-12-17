@@ -3112,6 +3112,7 @@ impl GpuModel {
                     },
                     tint: self.tint,
                     beams_lit: self.beams_lit,
+                    moved: false,
                     surface: self
                         .surfaces
                         .borrow()
