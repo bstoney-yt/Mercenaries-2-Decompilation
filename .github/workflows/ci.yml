@@ -41,7 +41,7 @@ jobs:
     if: github.event.action != 'closed'
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       # rust-toolchain.toml installs the pinned toolchain and the i686 target.
       - run: rustup show
       - uses: Swatinem/rust-cache@v2
@@ -55,7 +55,7 @@ jobs:
     if: github.event.action != 'closed'
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - run: rustup show
       - uses: Swatinem/rust-cache@v2
       # Lints the Windows target, where the C parts (the vendored Lua in

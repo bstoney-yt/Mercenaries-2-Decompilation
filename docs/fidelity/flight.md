@@ -134,7 +134,14 @@ the two items marked **Gap**.
   A non-zero value wakes the body. Traced.
 - **The step** (`HeliSim_Step` 0x821A38F0). It runs only when time
   passes. In order:
-  1. the AI wobble (0x821A1DC0);
+  1. the empty helicopter's wobble (0x821A1DC0): smooth noise on its
+     stick, 1/4 to 1/2 ahead, up to 1 either way across, 1/4 to 1/2
+     down, while it has been on the ground 0.5 s or less. Only with
+     **no driver**: +0x68, which every update sets from `GetDriver`
+     (0x8218C370 and the set-up 0x821A3278, both through 0x8229C958).
+     The port had it on AI pilots and not on empty ones: each AI
+     helicopter was pulled down by 0.25 to 0.5 of its stick, and an
+     empty one hung still;
   2. the rotor (`HeliSim_SpinRotor` 0x821A2150);
   3. the state and the air/ground timers (`HeliSim_UpdateState`
      0x821A2010);

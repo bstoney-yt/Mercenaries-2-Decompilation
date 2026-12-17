@@ -80,6 +80,9 @@ struct Inner {
     times: GpuTimes,
     /// When the CPU began the stage it is encoding.
     lap: Option<Instant>,
+    /// A running average of the whole frame's GPU milliseconds, kept when
+    /// the times are read back (0 before the first frame).
+    smoothed: f32,
 }
 
 /// Times a frame's stages on the GPU (see the module docs).
@@ -146,6 +149,7 @@ impl GpuTimer {
                 current: None,
                 times: GpuTimes::default(),
                 lap: None,
+                smoothed: 0.0,
             }),
         })
     }
@@ -218,6 +222,16 @@ impl GpuTimer {
                             .map(|b| u64::from_le_bytes(b.try_into().unwrap_or([0; 8])))
                             .collect();
                         drop(view);
+                        if let (Some(first), Some(last)) = (marks.first(), marks.last())
+                            && last >= first
+                        {
+                            let ms = (last - first) as f32 * self.period as f32 / 1.0e6;
+                            inner.smoothed = if inner.smoothed > 0.0 {
+                                inner.smoothed * 0.95 + ms * 0.05
+                            } else {
+                                ms
+                            };
+                        }
                         inner.times.add(&marks, self.period);
                     }
                     s.buffer.unmap();
@@ -240,6 +254,12 @@ impl GpuTimer {
         inner.times.cpu[i] += lap.elapsed().as_secs_f64() * 1000.0;
         inner.lap = (i < CPU_SUBMIT).then(Instant::now);
         true
+    }
+
+    /// The whole frame's GPU milliseconds, as a running average over the
+    /// frames read back (0 before the first; survives [`take`](Self::take)).
+    pub fn smoothed_ms(&self) -> f32 {
+        self.inner.borrow().smoothed
     }
 
     /// The times summed since last taken.

@@ -18,6 +18,8 @@ pub struct FrameSummary {
     /// A second over the slowest 1% of frames' mean time (at least one
     /// frame's).
     pub low1: f32,
+    /// The same of the slowest 0.1% (at least one frame): the spikes.
+    pub low01: f32,
     /// Milliseconds: the median, 99th percentile and slowest frame.
     pub p50: f32,
     pub p99: f32,
@@ -40,8 +42,11 @@ impl FrameTimes {
         let n = sorted.len();
         let total: f32 = sorted.iter().sum();
         let at = |q: f32| sorted[((n as f32 * q).ceil() as usize).clamp(1, n) - 1];
-        let worst = (n / 100).max(1);
-        let worst_mean = sorted[n - worst..].iter().sum::<f32>() / worst as f32;
+        // The frame rate of the slowest `worst` frames.
+        let low = |worst: usize| {
+            let mean = sorted[n - worst..].iter().sum::<f32>() / worst as f32;
+            if mean > 0.0 { 1000.0 / mean } else { 0.0 }
+        };
         FrameSummary {
             frames: n,
             fps: if total > 0.0 {
@@ -49,11 +54,8 @@ impl FrameTimes {
             } else {
                 0.0
             },
-            low1: if worst_mean > 0.0 {
-                1000.0 / worst_mean
-            } else {
-                0.0
-            },
+            low1: low((n / 100).max(1)),
+            low01: low((n / 1000).max(1)),
             p50: at(0.5),
             p99: at(0.99),
             slowest: sorted[n - 1],
@@ -77,6 +79,7 @@ mod tests {
         let s = t.summary();
         assert_eq!(s.frames, 200);
         assert!((s.low1 - 20.0).abs() < 1e-3, "{s:?}");
+        assert!((s.low01 - 20.0).abs() < 1e-3, "{s:?}");
         assert!((s.fps - 200.0 * 1000.0 / 2080.0).abs() < 1e-2, "{s:?}");
         assert_eq!(s.p50, 10.0);
         // The 99th percentile frame is the last of the 10 ms ones.

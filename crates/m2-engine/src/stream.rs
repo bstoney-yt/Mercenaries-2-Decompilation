@@ -116,6 +116,14 @@ impl Default for TextureLimits {
 pub const MODEL_KEEP_MARGIN: f32 = 100.0;
 pub const MODEL_KEEP_FOR: std::time::Duration = std::time::Duration::ZERO;
 
+/// The scan of the placed objects for models to load and free costs half
+/// a millisecond at the island's densest, so it runs every this many
+/// updates, or once the eye has gone [`MODEL_SCAN_STEP`] metres: a model
+/// is asked for at most three frames late. Not the 360's (a saving of
+/// ours).
+const MODEL_SCAN_EVERY: u32 = 4;
+const MODEL_SCAN_STEP: f32 = 4.0;
+
 /// The loader thread.
 #[derive(Debug)]
 pub struct Loader {
@@ -708,6 +716,12 @@ pub struct World {
     /// would hold it at. The port's loaders read only the base entries,
     /// so it is counted, not read.
     model_band: FastMap<u32, u8>,
+    /// The models the last scan of the placed objects wanted and had not
+    /// loaded, with their distances; where the eye was then, and the
+    /// updates left until the next ([`MODEL_SCAN_EVERY`]).
+    model_wanted: Vec<(f32, u32)>,
+    scanned_at: Option<Vec3>,
+    scan_wait: u32,
     reads_total: usize,
     reads_logged: std::time::Instant,
     tiles: HashMap<u32, Slot<TerrainGpu>>,
@@ -909,6 +923,9 @@ impl World {
             flight_bytes: HashMap::new(),
             reads_started: [0; 5],
             model_band: FastMap::default(),
+            model_wanted: Vec::new(),
+            scanned_at: None,
+            scan_wait: 0,
             reads_total: 0,
             reads_logged: std::time::Instant::now(),
             tiles: HashMap::new(),
@@ -1256,6 +1273,21 @@ impl World {
         out
     }
 
+    /// Placed objects loaded and standing that a blast at `at` reaching
+    /// `reach` metres hits, with how far each is from it
+    /// ([`crate::durability::blast_distance`]).
+    pub fn reached(&self, at: Vec3, reach: f32) -> Vec<(usize, f32)> {
+        self.near(at, reach)
+            .into_iter()
+            .filter_map(|(i, _)| {
+                let o = &self.index.objects[i];
+                let (lo, hi) = self.object_model(i)?.bounds;
+                let d = crate::durability::blast_distance(at, o.position, o.rotation, lo, hi);
+                (d <= reach).then_some((i, d))
+            })
+            .collect()
+    }
+
     /// How many loads (tiles, models, textures, scatter) are asked for
     /// and not yet taken in: 0 once streaming has settled here.
     pub fn loads_pending(&self) -> usize {
@@ -1373,54 +1405,70 @@ impl World {
                 }),
         );
 
-        // Models of placed objects in range; those loaded kept while one
-        // of their objects is a little further.
-        let now = std::time::Instant::now();
-        let mut bands: FastMap<u32, u8> = FastMap::default();
-        let reach = self.settings.object_distance + MODEL_KEEP_MARGIN;
-        let (b0, b1) = (
-            bucket(eye.x - reach, eye.z - reach),
-            bucket(eye.x + reach, eye.z + reach),
-        );
-        for bx in b0.0..=b1.0 {
-            for bz in b0.1..=b1.1 {
-                for &i in self.objects.get(&(bx, bz)).map_or(&[][..], Vec::as_slice) {
-                    let o = &self.index.objects[i];
-                    let d = o.position.distance(eye);
-                    let limit = self.settings.reach_limit(o);
-                    // Its band, from its model's radius once loaded (the
-                    // 360 reads it from the model's record; Q distances
-                    // at their defaults, the templates' not being read
-                    // here).
-                    if d <= limit {
-                        let radius = match self.models.get(&o.model) {
-                            Some(Slot::Ready(m)) => (m.bounds.1 - m.bounds.0).length() * 0.5,
-                            _ => 0.0,
-                        };
-                        let previous = self.model_band.get(&o.model).copied().unwrap_or(0);
-                        let b = crate::read_order::band(
-                            d,
-                            radius,
-                            crate::read_order::Q_DISTANCES,
-                            previous,
-                        );
-                        let e = bands.entry(o.model).or_insert(1);
-                        *e = (*e).max(b);
-                    }
-                    if self.models.contains_key(&o.model) {
-                        if d <= limit + MODEL_KEEP_MARGIN {
-                            self.model_seen.insert(o.model, now);
+        let due = self.scan_wait == 0
+            || self
+                .scanned_at
+                .is_none_or(|p| p.distance(eye) >= MODEL_SCAN_STEP);
+        if due {
+            self.scanned_at = Some(eye);
+            self.scan_wait = MODEL_SCAN_EVERY;
+            self.model_wanted.clear();
+            // Models of placed objects in range; those loaded kept while one
+            // of their objects is a little further.
+            let now = std::time::Instant::now();
+            let mut bands: FastMap<u32, u8> = FastMap::default();
+            let reach = self.settings.object_distance + MODEL_KEEP_MARGIN;
+            let (b0, b1) = (
+                bucket(eye.x - reach, eye.z - reach),
+                bucket(eye.x + reach, eye.z + reach),
+            );
+            for bx in b0.0..=b1.0 {
+                for bz in b0.1..=b1.1 {
+                    for &i in self.objects.get(&(bx, bz)).map_or(&[][..], Vec::as_slice) {
+                        let o = &self.index.objects[i];
+                        let d = o.position.distance(eye);
+                        let limit = self.settings.reach_limit(o);
+                        // Its band, from its model's radius once loaded (the
+                        // 360 reads it from the model's record; Q distances
+                        // at their defaults, the templates' not being read
+                        // here).
+                        if d <= limit {
+                            let radius = match self.models.get(&o.model) {
+                                Some(Slot::Ready(m)) => (m.bounds.1 - m.bounds.0).length() * 0.5,
+                                _ => 0.0,
+                            };
+                            let previous = self.model_band.get(&o.model).copied().unwrap_or(0);
+                            let b = crate::read_order::band(
+                                d,
+                                radius,
+                                crate::read_order::Q_DISTANCES,
+                                previous,
+                            );
+                            let e = bands.entry(o.model).or_insert(1);
+                            *e = (*e).max(b);
                         }
-                        continue;
-                    }
-                    if d <= limit {
-                        requests.push((d, Request::Model(o.model)));
+                        if self.models.contains_key(&o.model) {
+                            if d <= limit + MODEL_KEEP_MARGIN {
+                                self.model_seen.insert(o.model, now);
+                            }
+                            continue;
+                        }
+                        if d <= limit {
+                            self.model_wanted.push((d, o.model));
+                        }
                     }
                 }
             }
+            self.model_band = bands;
+            self.free_unseen_models(backend, materials, now)?;
         }
-        self.model_band = bands;
-        self.free_unseen_models(backend, materials, now)?;
+        self.scan_wait -= 1;
+        requests.extend(
+            self.model_wanted
+                .iter()
+                .filter(|(_, m)| !self.models.contains_key(m))
+                .map(|&(d, m)| (d, Request::Model(m))),
+        );
         requests.sort_by(|a, b| a.0.total_cmp(&b.0));
         let mut seen = HashSet::new();
         requests.retain(|(_, r)| !self.in_flight.contains(r) && seen.insert(*r));

@@ -42,8 +42,9 @@
 //!   ([`magnet`]); its search is a sphere twice `MagnetRadius` about the
 //!   hook (0x825F7E60 shape, 0x82153748 query), its candidates' hang
 //!   points their hardpoints (store 0x83652244) nearest the hook. The
-//!   player has no hook button: her two buttons (0x82198118) pay out,
-//!   reel in and drop; the magnet hooks.
+//!   player has no hook button: the pad's input (0x824307C0) sends only
+//!   the second of the two above, which pays out, drops and reels in by
+//!   turns, from one button; the magnet hooks.
 //! - **Deploying near the ground** (0x821962B8, before the first links
 //!   only): a ray from 0.1 m above the bone to 1.0 m below it
 //!   ([`DEPLOY_RAY`]), passing the helicopter. A hit sends the winch back
@@ -506,18 +507,41 @@ pub struct MagnetCandidate {
     /// Where it would hang from: its hardpoint nearest the hook, or the
     /// fallback point (0x82197C28) when it has none.
     pub at: Vec3,
+    /// A shape of it meets the search sphere, [`MAGNET_SEARCH`] x
+    /// `MagnetRadius` about the hook (0x82153748): its hang point may be
+    /// well outside it.
+    pub near: bool,
     /// It has a body with mass, is not the helicopter, has no hardpoint
     /// named 0xD2111B26, is not of kind 4, and says it may be carried
     /// (its vtable +0xC0).
     pub eligible: bool,
 }
 
+/// What the magnet does about what it finds ([`magnet`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Magnet {
+    /// Hooks this candidate, at this point of it.
+    Takes(u32, Vec3),
+    /// Too far off, or the hook under it: draws the hook this way (a unit
+    /// vector), at [`MAGNET_PULL`].
+    Draws(Vec3),
+}
+
+/// How hard the magnet draws the hook link toward what it can't hook yet,
+/// N (0x820F9854, given with the step's time to 0x821687C8).
+pub const MAGNET_PULL: f32 = 4800.0;
+
+/// It draws the hook to a point no more than this many `MagnetRadius`
+/// away (its square, 2500, 0x820F8C98).
+pub const MAGNET_PULL_REACH: f32 = 50.0;
+
 /// 0x82197710: the winch's magnet. Deployed or deploying, empty, with
 /// seven links or more out and empty for over two seconds (`empty`, its
-/// +0x168), it takes the nearest eligible candidate within
-/// `MagnetRadius` of the hook that hangs below it (the way from the hook
-/// to it at no more than a right angle to the way from the winch to the
-/// hook).
+/// +0x168), it looks at the eligible candidate whose hang point is
+/// nearest the hook, of those near. One within `MagnetRadius` of the hook
+/// that hangs below it (the way from the hook to it at no more than a
+/// right angle to the way from the winch to the hook) it takes; else it
+/// draws the hook toward that point.
 pub fn magnet(
     w: &Winch,
     empty: f32,
@@ -525,7 +549,7 @@ pub fn magnet(
     hook: Vec3,
     winch: Vec3,
     candidates: &[MagnetCandidate],
-) -> Option<(u32, Vec3)> {
+) -> Option<Magnet> {
     if !matches!(w.state, WinchState::Deployed | WinchState::Deploying)
         || w.cargo
         || w.links < 7
@@ -533,17 +557,20 @@ pub fn magnet(
     {
         return None;
     }
-    let reach = magnet_radius * MAGNET_SEARCH;
     let best = candidates
         .iter()
-        .filter(|c| c.eligible && c.at.distance_squared(hook) <= reach * reach)
+        .filter(|c| c.eligible && c.near)
         .min_by(|a, b| {
             a.at.distance_squared(hook)
                 .total_cmp(&b.at.distance_squared(hook))
         })?;
     let off = hook - best.at;
-    (off.length_squared() < magnet_radius * magnet_radius && (winch - hook).dot(off) >= 0.0)
-        .then_some((best.id, best.at))
+    let (far, radius) = (off.length_squared(), magnet_radius * magnet_radius);
+    if far < radius && (winch - hook).dot(off) >= 0.0 {
+        return Some(Magnet::Takes(best.id, best.at));
+    }
+    (far < radius * MAGNET_PULL_REACH * MAGNET_PULL_REACH)
+        .then(|| Magnet::Draws(-off.normalize_or_zero()))
 }
 
 #[cfg(test)]
@@ -588,6 +615,7 @@ mod tests {
         let c = |id, y: f32, eligible| MagnetCandidate {
             id,
             at: Vec3::new(0.0, y, 0.0),
+            near: true,
             eligible,
         };
         let under = [c(1, 9.5, true), c(2, 9.8, false), c(3, 9.2, true)];
@@ -595,11 +623,21 @@ mod tests {
         assert_eq!(magnet(&w, 1.0, 1.0, hook, winch, &under), None);
         assert_eq!(
             magnet(&w, 2.5, 1.0, hook, winch, &under),
-            Some((1, under[0].at))
+            Some(Magnet::Takes(1, under[0].at))
         );
-        // Above the hook, or out of reach: nothing.
-        assert_eq!(magnet(&w, 2.5, 1.0, hook, winch, &[c(4, 10.5, true)]), None);
-        assert_eq!(magnet(&w, 2.5, 1.0, hook, winch, &[c(5, 8.5, true)]), None);
+        // Its point above the hook, or past the radius: the hook is drawn
+        // to it (0x82197710's other end), to fifty times the radius.
+        let draws = |y| magnet(&w, 2.5, 1.0, hook, winch, &[c(4, y, true)]);
+        assert_eq!(draws(10.5), Some(Magnet::Draws(Vec3::Y)));
+        assert_eq!(draws(8.5), Some(Magnet::Draws(Vec3::NEG_Y)));
+        assert_eq!(draws(-39.0), Some(Magnet::Draws(Vec3::NEG_Y)));
+        assert_eq!(draws(-41.0), None);
+        // None of its shapes meets the search: nothing.
+        let off = MagnetCandidate {
+            near: false,
+            ..c(5, 9.5, true)
+        };
+        assert_eq!(magnet(&w, 2.5, 1.0, hook, winch, &[off]), None);
         // Too few links out, or cargo on.
         w.links = 6;
         assert_eq!(magnet(&w, 2.5, 1.0, hook, winch, &under), None);
