@@ -14195,6 +14195,7 @@ pub(crate) mod tests {
             aim_ai: 15f32.to_radians(),
             speed: 0.0,
             fall: 0.0,
+            round_model: None,
         };
         people.add_kind(kind("Carmona", true));
         people.add_kind(PersonKind {
@@ -14561,6 +14562,7 @@ pub(crate) mod tests {
             aim_ai: 15f32.to_radians(),
             speed: 0.0,
             fall: 0.0,
+            round_model: None,
         }
     }
 

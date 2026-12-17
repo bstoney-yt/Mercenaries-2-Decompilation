@@ -1544,13 +1544,14 @@ impl Arms {
     }
 
     /// Every hand weapon's model (guns with an `Equipment`, and thrown
-    /// weapons), each once, lowest first.
+    /// weapons), and every gun's round's, each once, lowest first.
     pub fn hand_models(&self) -> Vec<u32> {
         let mut m: Vec<u32> = self
             .weapons
             .values()
             .filter(|w| w.class.is_some())
             .filter_map(|w| w.model)
+            .chain(self.weapons.values().filter_map(|w| w.ammo.model))
             .chain(self.throwables.values().filter_map(|t| t.model))
             .chain(self.throwables.values().filter_map(|t| t.ammo.model))
             .chain(self.throwables.values().filter_map(|t| t.detonator_model))

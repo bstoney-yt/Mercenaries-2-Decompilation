@@ -269,6 +269,10 @@ m2-alpha [options]
                          the game's clips; 5 s on, every joint within its
                          ragdoll's limits and nobody folded at the waist;
                          knockdown-check: PASS or FAIL and a RESULT line
+  --round-check          offscreen, no world: what is seen of four guns'
+                         rounds on their way, no longer than the rounds' own
+                         models (round-check: PASS/FAIL lines and a RESULT
+                         line)
   --binocular-check      offscreen, no world: the binoculars' camera driven by
                          a scripted look and zoom; binocular-check: PASS or
                          FAIL lines and a RESULT line (exit 1 on a failure)
