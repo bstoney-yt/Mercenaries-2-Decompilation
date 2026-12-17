@@ -767,10 +767,27 @@ pub struct LoosePiece {
     shape: r::SharedShape,
     /// Kilograms.
     pub mass: f32,
+    /// Its centre of mass, in its node's space: its `PHY2` body's own (the
+    /// 360 builds the body with it, record +0x28, 0x8216A290); `None`
+    /// where its shape's own stands in.
+    pub heart: Option<Vec3>,
     /// How it slides and slows.
     pub material: BodyMaterial,
     /// Model space to the node's space, at rest.
     pub from_model: Mat4,
+}
+
+/// The centre of mass of `PHY2` bodies taken as one, each a record and
+/// where its node is.
+fn heart_of<'a>(
+    bodies: impl IntoIterator<Item = (&'a m2_assets::physics::Body, Mat4)>,
+) -> Option<Vec3> {
+    let (kg, sum) = bodies
+        .into_iter()
+        .map(|(b, at)| (b.mass, at.transform_point3(Vec3::from(b.centre_of_mass))))
+        .filter(|(kg, at)| *kg > 0.0 && kg.is_finite() && at.is_finite())
+        .fold((0.0, Vec3::ZERO), |(m, s), (kg, at)| (m + kg, s + at * kg));
+    (kg > 0.0).then(|| sum / kg)
 }
 
 impl LoosePiece {
@@ -779,6 +796,7 @@ impl LoosePiece {
     /// commonest body ([`BodyMaterial::COMMON`]).
     pub fn block(node: Option<u16>, centre: Vec3, half: Vec3, mass: f32) -> Self {
         Self {
+            heart: None,
             node,
             shape: r::SharedShape::compound(vec![(
                 pose(centre, Quat::IDENTITY),
@@ -788,6 +806,16 @@ impl LoosePiece {
             material: BodyMaterial::COMMON,
             from_model: Mat4::IDENTITY,
         }
+    }
+
+    /// Its mass about its own centre of mass, its inertia its shape's.
+    fn mass_properties(&self) -> r::MassProperties {
+        let mut out = self.shape.mass_properties(1.0);
+        out.set_mass(self.mass, true);
+        if let Some(heart) = self.heart {
+            out.local_com = vector(heart);
+        }
+        out
     }
 
     /// The middle of its box, in its node's space.
@@ -910,10 +938,14 @@ impl Loose {
                         .and_then(|n| u16::try_from(n).ok())
                         .and_then(|n| model.node_to_model(n))
                         .unwrap_or(Mat4::IDENTITY);
-                    shape_box(p, k, node)
+                    loose_shape(p, k, node)
                 })
                 .collect();
             (!boxes.is_empty() && !whole.is_empty()).then(|| LoosePiece {
+                heart: heart_of(whole.iter().map(|&b| {
+                    let n = body_node(b).map_or(Mat4::IDENTITY, |n| rest[usize::from(n)]);
+                    (&p.bodies[b], n)
+                })),
                 node: None,
                 shape: r::SharedShape::compound(boxes),
                 mass: loose_mass(whole.iter().map(|&b| loose_mass(p.bodies[b].mass)).sum()),
@@ -930,12 +962,13 @@ impl Loose {
             for (b, node) in broken {
                 let from_model = rest[usize::from(node)].inverse();
                 let boxes: Vec<_> = shapes_of(b)
-                    .filter_map(|k| shape_box(p, k, Mat4::IDENTITY))
+                    .filter_map(|k| loose_shape(p, k, Mat4::IDENTITY))
                     .collect();
                 if boxes.is_empty() || !from_model.is_finite() {
                     continue;
                 }
                 pieces.push(LoosePiece {
+                    heart: heart_of([(&p.bodies[b], Mat4::IDENTITY)]),
                     node: Some(node),
                     shape: r::SharedShape::compound(boxes),
                     mass: loose_mass(p.bodies[b].mass),
@@ -1220,7 +1253,7 @@ fn chunk_pieces(
             Some((p, b, node))
         });
         let body = found.map(|(p, b, _)| &p.bodies[b]);
-        // Its body's own shapes, each a box as a loose prop's are
+        // Its body's own shapes, as a loose prop's are
         // ([`Loose::of`]), from the body's node into the piece's;
         // without them, a box round its geometry.
         let shapes: Vec<_> = found
@@ -1228,7 +1261,7 @@ fn chunk_pieces(
                 let to = from_model * rest[usize::from(node)];
                 (0..p.shapes.len())
                     .filter(|&k| p.body_of(k) == Some(b))
-                    .filter_map(|k| shape_box(p, k, to))
+                    .filter_map(|k| loose_shape(p, k, to))
                     .collect()
             })
             .unwrap_or_default();
@@ -1241,6 +1274,9 @@ fn chunk_pieces(
             shapes
         };
         pieces.push(LoosePiece {
+            heart: found.and_then(|(p, b, node)| {
+                heart_of([(&p.bodies[b], from_model * rest[usize::from(node)])])
+            }),
             node: Some(n),
             shape: r::SharedShape::compound(shape),
             mass: body.map_or(
@@ -1348,6 +1384,7 @@ impl SentOff {
                 let Some(n) = piece.node else { continue };
                 let mut boxes = Vec::new();
                 let (mut kg, mut material) = (0.0, None);
+                let mut hearts = Vec::new();
                 for (b, body) in p.bodies.iter().enumerate() {
                     let Some(on) = p
                         .parts
@@ -1365,14 +1402,16 @@ impl SentOff {
                     boxes.extend(
                         (0..p.shapes.len())
                             .filter(|&k| p.body_of(k) == Some(b))
-                            .filter_map(|k| shape_box(p, k, to)),
+                            .filter_map(|k| loose_shape(p, k, to)),
                     );
                     kg += body.mass;
+                    hearts.push((body, to));
                     material.get_or_insert(BodyMaterial::of(body));
                 }
                 if !boxes.is_empty() {
                     piece.shape = r::SharedShape::compound(boxes);
                     piece.mass = loose_mass(kg);
+                    piece.heart = heart_of(hearts);
                     piece.material = material.unwrap_or(BodyMaterial::DEBRIS);
                     bodied[i] = true;
                 }
@@ -1594,11 +1633,26 @@ pub(crate) fn boat_walk(model: &Model<'_>, p: &Phy2, body: usize) -> crate::vehi
     walk
 }
 
-/// A box round `PHY2` shape `k` (its convex radius included, as its
-/// triangles have it), placed by `to` from its body node's space.
-fn shape_box(p: &Phy2, k: usize, to: Mat4) -> Option<(r::Pose, r::SharedShape)> {
+/// `PHY2` shape `k` as a loose piece collides with it, placed by `to`
+/// from its body node's space ([`own_shape`]).
+fn loose_shape(p: &Phy2, k: usize, to: Mat4) -> Option<(r::Pose, r::SharedShape)> {
     let s = p.shapes.get(k)?;
-    let (v, _) = s.geometry.triangles(s.radius);
+    let at = to * p.shape_place(k).map_or(Mat4::IDENTITY, place);
+    own_shape(&s.geometry, s.radius, at)
+}
+
+/// `geometry` as a moving body's shape, placed by `at`: the ball, capsule,
+/// box or hull it is, its convex radius included. A body's own shapes are
+/// what the 360 builds it of (0x8216A290). A box stands in for a mesh (a
+/// moving body needs a closed shape) and for a hull too thin to be one
+/// ([`LOOSE_HALF`]).
+fn own_shape(
+    geometry: &m2_assets::physics::Geometry,
+    radius: f32,
+    at: Mat4,
+) -> Option<(r::Pose, r::SharedShape)> {
+    use m2_assets::physics::Geometry;
+    let (v, _) = geometry.triangles(radius);
     let (lo, hi) = v.iter().fold(
         (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN)),
         |(lo, hi), &x| (lo.min(Vec3::from(x)), hi.max(Vec3::from(x))),
@@ -1606,16 +1660,43 @@ fn shape_box(p: &Phy2, k: usize, to: Mat4) -> Option<(r::Pose, r::SharedShape)> 
     if lo.x > hi.x {
         return None;
     }
-    let at = to
-        * p.shape_place(k).map_or(Mat4::IDENTITY, place)
-        * Mat4::from_translation((lo + hi) * 0.5);
-    let (scale, rotation, translation) = at.to_scale_rotation_translation();
-    let half = ((hi - lo) * 0.5 * scale.abs()).max(Vec3::splat(LOOSE_HALF));
-    (half.is_finite() && translation.is_finite() && rotation.is_finite()).then(|| {
-        (
+    let (middle, half) = ((lo + hi) * 0.5, (hi - lo) * 0.5);
+    let (scale, rotation, translation) =
+        (at * Mat4::from_translation(middle)).to_scale_rotation_translation();
+    let half = half * scale.abs();
+    if !(half.is_finite() && translation.is_finite() && rotation.is_finite()) {
+        return None;
+    }
+    let placed = |x: Vec3| {
+        let x = at.transform_point3(x);
+        r::Vector::new(x.x, x.y, x.z)
+    };
+    let thick = half.min_element() >= LOOSE_HALF;
+    let own = match geometry {
+        Geometry::Sphere if thick => Some((
+            pose(translation, Quat::IDENTITY),
+            r::SharedShape::ball(half.max_element()),
+        )),
+        Geometry::Capsule { a, b } if thick => Some((
+            r::Pose::IDENTITY,
+            r::SharedShape::capsule(
+                placed(Vec3::from(*a)),
+                placed(Vec3::from(*b)),
+                radius * scale.abs().max_element(),
+            ),
+        )),
+        Geometry::Convex { .. } if thick => {
+            let points: Vec<_> = v.iter().map(|&x| placed(Vec3::from(x))).collect();
+            r::SharedShape::convex_hull(&points).map(|h| (r::Pose::IDENTITY, h))
+        }
+        _ => None,
+    };
+    own.or_else(|| {
+        let half = half.max(Vec3::splat(LOOSE_HALF));
+        Some((
             pose(translation, rotation.normalize()),
             r::SharedShape::cuboid(half.x, half.y, half.z),
-        )
+        ))
     })
 }
 
@@ -6372,7 +6453,7 @@ impl Physics {
                 .lock_rotations(),
         );
         let collider = r::ColliderBuilder::new(piece.shape.clone())
-            .mass(piece.mass)
+            .mass_properties(piece.mass_properties())
             .collision_groups(r::InteractionGroups::new(
                 RUBBLE,
                 r::Group::NONE,
@@ -6665,7 +6746,7 @@ impl Physics {
         // object ([`group_debris`](Self::group_debris)).
         let system = self.new_system();
         let collider = r::ColliderBuilder::new(piece.shape.clone())
-            .mass(piece.mass)
+            .mass_properties(piece.mass_properties())
             .friction(piece.material.friction)
             .restitution(piece.material.restitution)
             .collision_groups(groups)
@@ -17246,6 +17327,66 @@ mod tests {
         assert_eq!(struck, Some((0.0, false)));
     }
 
+    // A blown-up planter's curved leaves stood on the corners of the boxes
+    // round them, in the air (#1544).
+    #[test]
+    fn a_loose_piece_lies_on_its_own_hull_not_on_a_box_round_it() {
+        use m2_assets::physics::Geometry;
+        // Half a box, cut corner to corner: a metre along x and y, 0.4 m
+        // thick, its slope facing +x +y.
+        let slope = std::f32::consts::FRAC_1_SQRT_2;
+        let wedge = Geometry::Convex {
+            vertices: [0.0, 0.4]
+                .into_iter()
+                .flat_map(|z| [[0.0, 0.0, z], [1.0, 0.0, z], [0.0, 1.0, z]])
+                .collect(),
+            planes: vec![
+                [-1.0, 0.0, 0.0, 0.0],
+                [0.0, -1.0, 0.0, 0.0],
+                [0.0, 0.0, -1.0, 0.0],
+                [0.0, 0.0, 1.0, -0.4],
+                [slope, slope, 0.0, -slope],
+            ],
+        };
+        // Put down on its slope, just off a floor.
+        let down = Quat::from_rotation_z(-135.0_f32.to_radians());
+        let mut p = Physics::new();
+        floor(&mut p, 1, 0.0, 0.0, 0.0, 50.0);
+        p.step(DT);
+        let shape = r::SharedShape::compound(vec![own_shape(&wedge, 0.0, Mat4::IDENTITY).unwrap()]);
+        let piece = LoosePiece {
+            heart: None,
+            node: None,
+            shape,
+            mass: 20.0,
+            material: BodyMaterial::DEBRIS,
+            from_model: Mat4::IDENTITY,
+        };
+        let start = Mat4::from_rotation_translation(down, Vec3::Y * 0.8);
+        let id = p.add_debris(&piece, start, Vec3::ZERO, Vec3::ZERO);
+        for _ in 0..240 {
+            p.step(DT);
+        }
+        // The slope's own corners touch the floor; a box's would hold them
+        // 0.7 m up.
+        let at = p.debris_place(id).unwrap();
+        for corner in [Vec3::X, Vec3::Y] {
+            let y = at.transform_point3(corner).y;
+            assert!(y.abs() < 0.05, "{corner} is {y} m up");
+        }
+        // Balls and capsules roll as themselves; a mesh stays a box.
+        let kind = |g: &Geometry| own_shape(g, 0.3, Mat4::IDENTITY).unwrap().1.shape_type();
+        assert_eq!(kind(&Geometry::Sphere), r::ShapeType::Ball);
+        let (a, b) = ([0.0; 3], [0.0, 1.0, 0.0]);
+        assert_eq!(kind(&Geometry::Capsule { a, b }), r::ShapeType::Capsule);
+        let mesh = Geometry::Mesh {
+            vertices: vec![a, b, [1.0, 0.0, 1.0]],
+            triangles: vec![[0, 1, 2]],
+            flags: vec![0],
+        };
+        assert_eq!(kind(&mesh), r::ShapeType::Cuboid);
+    }
+
     #[test]
     fn a_car_driven_into_a_wall_hits_it_and_the_ground_is_known() {
         let mut p = Physics::new();
@@ -18483,6 +18624,7 @@ mod tests {
         ];
         let loose = Loose {
             pieces: vec![LoosePiece {
+                heart: None,
                 node: Some(1),
                 shape: r::SharedShape::cuboid(0.5, 0.1, 0.1),
                 mass: 10.0,
@@ -18526,6 +18668,7 @@ mod tests {
         let mut p = Physics::new();
         floor(&mut p, 1, 0.0, 0.0, 0.0, 200.0);
         let crate_ = LoosePiece {
+            heart: None,
             node: None,
             shape: r::SharedShape::cuboid(0.5, 0.5, 0.5),
             mass: 80.0,
@@ -18568,6 +18711,7 @@ mod tests {
         floor(&mut p, 1, 0.0, 0.0, 0.0, 200.0);
         // A heavy beam lying across the way 10 m ahead, settled.
         let beam = LoosePiece {
+            heart: None,
             node: None,
             shape: r::SharedShape::cuboid(2.0, 0.3, 0.3),
             mass: 400.0,
@@ -18955,6 +19099,7 @@ mod tests {
             p.car_mass_change = k;
             floor(&mut p, 1, 0.0, 0.0, 0.0, 200.0);
             let piece = LoosePiece {
+                heart: None,
                 node: None,
                 shape: r::SharedShape::cuboid(0.5, 0.5, 0.5),
                 mass: 80.0,
@@ -19069,6 +19214,7 @@ mod tests {
     fn a_broken_models_pieces_share_its_path_box() {
         let mut p = Physics::new();
         let plank = LoosePiece {
+            heart: None,
             node: None,
             shape: r::SharedShape::cuboid(2.0, 0.5, 0.2),
             mass: 20.0,
@@ -19133,6 +19279,7 @@ mod tests {
         let mut p = Physics::new();
         floor(&mut p, 1, 0.0, 0.0, 0.0, 200.0);
         let crate_ = LoosePiece {
+            heart: None,
             node: None,
             shape: r::SharedShape::cuboid(0.5, 0.5, 0.5),
             mass: 20.0,
@@ -19431,6 +19578,7 @@ mod tests {
         floor(&mut p, 1, 0.0, 0.0, 0.0, 200.0);
         // A 6 m pole, 150 kg, standing 12 m ahead of the car.
         let piece = LoosePiece {
+            heart: None,
             node: None,
             shape: r::SharedShape::compound(vec![(
                 pose(Vec3::Y * 3.0, Quat::IDENTITY),
@@ -19519,6 +19667,7 @@ mod tests {
         let mut p = ready();
         p.step(DT);
         let chip = |half: f32| LoosePiece {
+            heart: None,
             node: Some(3),
             shape: r::SharedShape::cuboid(half, 0.05, 0.05),
             mass: 2.0,
@@ -19564,6 +19713,7 @@ mod tests {
         // A slab 4 m long, 2 m high and 1 m thick, thrown up across her
         // way.
         let slab = LoosePiece {
+            heart: None,
             node: Some(3),
             shape: r::SharedShape::compound(vec![(
                 pose(Vec3::Y, Quat::IDENTITY),
