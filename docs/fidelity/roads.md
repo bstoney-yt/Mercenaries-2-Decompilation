@@ -271,3 +271,24 @@ sent with this page.
 - What the attachment whose 0x83651338 value clears the level marks is.
 - The dynamic junction builders 0x82268FF8, 0x82269420 and 0x82269718.
 - The `ModelName` readers are mapped in [components.md](components.md).
+
+## Who controls a junction (Traced, 2026-12-02)
+
+The "junction user" records are not per car. They are the
+`RtFlowControl` component (table 0x8365778C), made by 0x823FFF88 for
+each entity whose `PopulationFlow` component's first field
+(`FlowControlTypeEnum`: None 0, StopSign 1, TrafficLight 2, Yield 3,
+YieldT 4) is not None; 0x82400028 drops it. That field is the mode. The
+40 m junction search is from the control entity's own place. A driver
+finds the control through the road-claim table (0x822B81A0: a claim on
+the road it is on whose junction is the one ahead) and obeys it in
+0x822B9210. The light timer starts when the junction's first light
+enters, not when a car arrives.
+
+From samples (vz.wad's template database): 46 road cross pieces are
+Yield, 41 T pieces YieldT, 4 traffic-light props TrafficLight and 3
+stop-sign props StopSign; the layers' own 12 records are all None. A
+StopSign never enters (its road is never set), so it controls nothing.
+
+The port: `crates/m2-engine/src/flow_control.rs`.
+
