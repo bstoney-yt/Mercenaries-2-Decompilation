@@ -870,6 +870,12 @@ impl Templates {
             .find_map(|id| self.human_motion.get(id).copied())
     }
 
+    /// Whether template `name` (whatever its case) has an `Ai` record: a
+    /// person the game runs ([`crate::on_foot::swim::drowns`]).
+    pub fn ai_run(&self, name: &str) -> bool {
+        self.ids(name).iter().any(|id| self.ai.contains_key(id))
+    }
+
     /// Template `name`'s walk, run and sprint speeds, whatever its case.
     pub fn speeds(&self, name: &str) -> Option<[f32; 3]> {
         self.ids(name)
@@ -1854,8 +1860,8 @@ pub struct SpawnPoint {
     /// For a spawner of people (`PathSpawner_GurHQ_Peds`): whom its list
     /// spawns, by template name, with each one's model and weight.
     pub list: Vec<(String, u32, f32)>,
-    /// How its template fights, with the entity's own `AiBehavior`
-    /// switches when it has them; `None` when the template has no `Ai`.
+    /// How its template fights, with what the entity carries of its
+    /// own (`AiBehavior`, `Perception`, `Stimulus`) in its place; `None` when the template has no `Ai`.
     pub ai: Option<AiProfile>,
     /// The rifle its template's `EquipmentLink`s hand it
     /// ([`Templates::rifle_of`]); `None` when they hand it none.
@@ -2662,8 +2668,7 @@ impl WorldIndex {
                 })
                 .collect()
         };
-        // An entity's own `AiBehavior` stands in for its template's.
-        let behaviour = layer.component("AiBehavior").map(crate::tuning::Table::of);
+        let own_ai = crate::ai::Own::new(layer);
         let own_distance = layer
             .component("HibernationControl")
             .map(crate::population::hibernation)
@@ -2676,15 +2681,7 @@ impl WorldIndex {
                 .copied()
                 .unwrap_or_else(|| templates.distance_of(p.parent));
             let distance = templates.list_distance(&list).unwrap_or(owner_distance);
-            let ai = templates.ai.get(&p.parent).map(|a| {
-                let own = behaviour
-                    .as_ref()
-                    .and_then(|t| t.of_template(id).first().map(|r| crate::ai::flags(t, r)));
-                AiProfile {
-                    flags: own.unwrap_or(a.flags),
-                    ..*a
-                }
-            });
+            let ai = templates.ai.get(&p.parent).map(|a| own_ai.profile(id, a));
             SpawnPoint {
                 entity: id,
                 name: names.get(&id).copied().unwrap_or("").to_owned(),

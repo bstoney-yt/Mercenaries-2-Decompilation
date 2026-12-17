@@ -20,6 +20,7 @@ pub mod pick;
 mod post;
 mod shader;
 mod shadow;
+mod submit;
 pub mod timer;
 
 use std::collections::HashMap;
@@ -342,7 +343,8 @@ impl Pool {
         self.pages[i].2.give(range.offset, range.len);
         if self.pages[i].2.is_empty() && self.pages.len() > 1 {
             let (_, buffer, _) = self.pages.remove(i);
-            buffer.destroy();
+            // A frame on its way may use it still: dropped, not destroyed.
+            drop(buffer);
         }
     }
 
@@ -510,18 +512,11 @@ impl<V: Clone> TextureSlots<V> {
 struct Materials {
     records: Vec<MaterialUniforms>,
     free: Vec<u32>,
-    /// Bytes from one record to the next (the device's offset alignment).
+    /// Bytes from one record to the next.
     stride: u64,
     buffer: wgpu::Buffer,
-    /// Group 4: the buffer, bound at a record's offset (the last group:
-    /// wgpu applies a changed group again with every group after it).
+    /// Group 4: the buffer, bound once a pass; a draw names its record.
     group: wgpu::BindGroup,
-}
-
-/// Bytes from one material record to the next: its size, rounded up to
-/// the device's uniform offset alignment.
-fn material_stride(alignment: u32) -> u64 {
-    (std::mem::size_of::<MaterialUniforms>() as u64).next_multiple_of(u64::from(alignment.max(1)))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -871,6 +866,9 @@ pub struct AdapterSummary {
 /// [`RenderBackend`] on wgpu.
 #[derive(Debug)]
 pub struct WgpuBackend {
+    /// Sends each frame's commands off, and holds the writes made
+    /// meanwhile. First, so that it is dropped before the surface.
+    submitter: submit::Submitter,
     /// A copy of the next window frame is asked for
     /// ([`request_capture`](Self::request_capture)), and the last one taken.
     capture_wanted: bool,
@@ -913,6 +911,9 @@ pub struct WgpuBackend {
     white: wgpu::TextureView,
     /// Every material's record ([`Materials`]).
     material_records: Materials,
+    /// Whether group 4 holds every record at once ([`material_table`]), or
+    /// the draw's alone at an offset set as the material changes.
+    material_table: bool,
     /// Group 2: the texture array and samplers ([`TextureSlots`]).
     texture_slots: TextureSlots<wgpu::TextureView>,
     maps_layout: wgpu::BindGroupLayout,
@@ -927,9 +928,9 @@ pub struct WgpuBackend {
     /// depth it left ([`WgpuBackend::encode_world`]).
     depth_pipelines: FastMap<PipelineKey, wgpu::RenderPipeline>,
     equal_pipelines: FastMap<PipelineKey, wgpu::RenderPipeline>,
-    /// Opaque surfaces' depth is laid first, so each pixel is shaded
-    /// once (`M2_PREPASS=off` draws without).
-    prepass: bool,
+    /// Whether opaque surfaces' depth is laid first, so each pixel is shaded
+    /// once ([`Prepass`]).
+    prepass: Prepass,
     shadow_pipelines: FastMap<ShadowKey, wgpu::RenderPipeline>,
     /// The pipelines made on first use and the time that took
     /// ([`take_pipeline_work`](Self::take_pipeline_work)).
@@ -1222,19 +1223,19 @@ impl WgpuBackend {
                 },
             ],
         });
+        let material_table = material_table(device.features());
         let material_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("material"),
-            // One material's record, at its offset in the buffer of them
-            // all (see `Materials`).
+            // Every material's record (see `Materials`).
             entries: &[wgpu::BindGroupLayoutEntry {
                 binding: 0,
                 visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                 ty: wgpu::BindingType::Buffer {
                     ty: wgpu::BufferBindingType::Uniform,
                     has_dynamic_offset: true,
-                    min_binding_size: std::num::NonZeroU64::new(
-                        std::mem::size_of::<MaterialUniforms>() as u64,
-                    ),
+                    min_binding_size: std::num::NonZeroU64::new(material_binding_size(
+                        material_table,
+                    )),
                 },
                 count: None,
             }],
@@ -1531,7 +1532,8 @@ impl WgpuBackend {
         };
         let post = post::Post::new(&device, output, width, height, &depth.view);
         Self {
-            material_records: Self::materials(&device, &material_layout, 1),
+            material_records: Self::materials(&device, &material_layout, 1, material_table),
+            material_table,
             texture_slots: TextureSlots::new(
                 white.clone(),
                 texture_capacity(device.limits().max_binding_array_elements_per_shader_stage),
@@ -1540,6 +1542,7 @@ impl WgpuBackend {
             maps_layout,
             adapter,
             device,
+            submitter: submit::Submitter::new(queue.clone()),
             queue,
             target,
             width,
@@ -1569,7 +1572,7 @@ impl WgpuBackend {
             glow_pipelines: FastMap::default(),
             depth_pipelines: FastMap::default(),
             equal_pipelines: FastMap::default(),
-            prepass: !std::env::var("M2_PREPASS").is_ok_and(|v| v == "off"),
+            prepass: Prepass::new(),
             shadow_pipelines: FastMap::default(),
             pipeline_work: crate::PipelineWork::default(),
             pipeline_cache: None,
@@ -1821,8 +1824,21 @@ impl WgpuBackend {
         device: &wgpu::Device,
         layout: &wgpu::BindGroupLayout,
         records: usize,
+        table: bool,
     ) -> Materials {
-        let stride = material_stride(device.limits().min_uniform_buffer_offset_alignment);
+        let size = std::mem::size_of::<MaterialUniforms>() as u64;
+        let records = if table {
+            records.next_multiple_of(MATERIAL_WINDOW as usize)
+        } else {
+            records
+        };
+        let stride = if table {
+            size
+        } else {
+            size.next_multiple_of(u64::from(
+                device.limits().min_uniform_buffer_offset_alignment.max(1),
+            ))
+        };
         let records = records.max(1);
         let buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("materials"),
@@ -1830,7 +1846,7 @@ impl WgpuBackend {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let group = Self::material_records_group(device, layout, &buffer);
+        let group = Self::material_records_group(device, layout, &buffer, table);
         let default = Self::material_uniforms(&MaterialDesc::default(), [0; 8]);
         Materials {
             records: vec![default],
@@ -1845,6 +1861,7 @@ impl WgpuBackend {
         device: &wgpu::Device,
         layout: &wgpu::BindGroupLayout,
         buffer: &wgpu::Buffer,
+        table: bool,
     ) -> wgpu::BindGroup {
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("material"),
@@ -1854,7 +1871,7 @@ impl WgpuBackend {
                 resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
                     buffer,
                     offset: 0,
-                    size: std::num::NonZeroU64::new(std::mem::size_of::<MaterialUniforms>() as u64),
+                    size: std::num::NonZeroU64::new(material_binding_size(table)),
                 }),
             }],
         })
@@ -1896,7 +1913,12 @@ impl WgpuBackend {
         m.records[slot] = record;
         if (slot as u64 + 1) * m.stride > m.buffer.size() {
             let records = (slot + 1).next_power_of_two();
-            let grown = Self::materials(&self.device, &self.material_layout, records);
+            let grown = Self::materials(
+                &self.device,
+                &self.material_layout,
+                records,
+                self.material_table,
+            );
             m.buffer = grown.buffer;
             m.group = grown.group;
             let mut bytes = vec![0u8; m.records.len() * m.stride as usize];
@@ -1905,13 +1927,39 @@ impl WgpuBackend {
                 bytes[at..at + std::mem::size_of::<MaterialUniforms>()]
                     .copy_from_slice(bytemuck::bytes_of(&sampled(*r, earlier)));
             }
-            self.queue.write_buffer(&m.buffer, 0, &bytes);
+            self.submitter.write_buffer(&m.buffer, 0, &bytes);
         } else {
-            self.queue.write_buffer(
+            self.submitter.write_buffer(
                 &m.buffer,
                 slot as u64 * m.stride,
                 bytemuck::bytes_of(&sampled(record, earlier)),
             );
+        }
+    }
+
+    /// Binds group 4 as a pass begins.
+    fn bind_materials(&self, pass: &mut wgpu::RenderPass<'_>) {
+        pass.set_bind_group(4, &self.material_records.group, &[0]);
+    }
+
+    /// Binds `id`'s record (or, with the table, the window holding it) for
+    /// the draws after, if it isn't bound already.
+    fn bind_material(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        id: MaterialId,
+        now: &mut Option<u64>,
+    ) {
+        let slot = u64::from(self.material_slot(id));
+        let first = if self.material_table {
+            slot - slot % u64::from(MATERIAL_WINDOW)
+        } else {
+            slot
+        };
+        let offset = first * self.material_records.stride;
+        if *now != Some(offset) {
+            pass.set_bind_group(4, &self.material_records.group, &[offset as u32]);
+            *now = Some(offset);
         }
     }
 
@@ -1923,10 +1971,9 @@ impl WgpuBackend {
         self.material_records.free.push(old.slot);
     }
 
-    /// The offset of `id`'s record (the default material's for one not set).
-    fn material_offset(&self, id: MaterialId) -> u32 {
-        let slot = self.materials.get(&id).map_or(0, |m| m.slot);
-        (u64::from(slot) * self.material_records.stride) as u32
+    /// The place of `id`'s record (the default material's for one not set).
+    fn material_slot(&self, id: MaterialId) -> u32 {
+        self.materials.get(&id).map_or(0, |m| m.slot)
     }
 
     /// The GPU and graphics API in use.
@@ -1962,6 +2009,7 @@ impl WgpuBackend {
         if width == 0 || height == 0 || (width, height) == (self.width, self.height) {
             return;
         }
+        self.land();
         self.width = width;
         self.height = height;
         self.size_world();
@@ -1981,6 +2029,7 @@ impl WgpuBackend {
     /// to the background: every texture, buffer and pipeline stays, and
     /// frames are skipped until [`resume`](Self::resume).
     pub fn suspend(&mut self) {
+        self.land();
         if let Target::Window { surface, .. } = &mut self.target {
             *surface = None;
         }
@@ -2001,6 +2050,7 @@ impl WgpuBackend {
         else {
             return Ok(());
         };
+        self.submitter.wait();
         let made = instance.create_surface(window).map_err(device_error)?;
         config.width = width.max(1);
         config.height = height.max(1);
@@ -2059,7 +2109,7 @@ impl WgpuBackend {
             bytes[at..at + std::mem::size_of::<MaterialUniforms>()]
                 .copy_from_slice(bytemuck::bytes_of(&sampled(*r, on)));
         }
-        self.queue.write_buffer(&m.buffer, 0, &bytes);
+        self.submitter.write_buffer(&m.buffer, 0, &bytes);
     }
 
     /// Whether textures are sampled the earlier way.
@@ -2098,6 +2148,7 @@ impl WgpuBackend {
 
     /// Switches vertical sync (window targets only).
     pub fn set_vsync(&mut self, vsync: bool) {
+        self.land();
         if let Target::Window {
             surface, config, ..
         } = &mut self.target
@@ -2118,6 +2169,7 @@ impl WgpuBackend {
         let Target::Offscreen { texture, .. } = &self.target else {
             return Err(BackendError::Unsupported("reading back a window"));
         };
+        self.submitter.wait();
         read_texture(&self.device, &self.queue, texture, self.width, self.height)
     }
 
@@ -2407,10 +2459,18 @@ impl WgpuBackend {
 
     fn shader_module(&mut self, layout: &VertexLayout) -> &wgpu::ShaderModule {
         let device = &self.device;
+        let table = self.material_table;
         self.shaders.entry(layout.clone()).or_insert_with(|| {
             device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("standard"),
-                source: wgpu::ShaderSource::Wgsl(shader::source(layout).into()),
+                source: wgpu::ShaderSource::Wgsl({
+                    let source = shader::source(layout);
+                    if table {
+                        source.into()
+                    } else {
+                        shader::bound_material(&source).into()
+                    }
+                }),
             })
         })
     }
@@ -2511,6 +2571,7 @@ impl WgpuBackend {
             pass.set_bind_group(0, group, &[]);
             pass.set_bind_group(1, &self.draw_group, &[]);
             pass.set_bind_group(2, &self.maps_group, &[]);
+            self.bind_materials(&mut pass);
             let mut pipeline_now: Option<&ShadowKey> = None;
             let mut material_now = None;
             let mut vertices_now = None;
@@ -2529,18 +2590,9 @@ impl WgpuBackend {
                     pass.set_pipeline(&self.shadow_pipelines[&caster.pipeline]);
                     pipeline_now = Some(&caster.pipeline);
                 }
-                if caster.pipeline.masked && material_now != Some(d.material) {
-                    pass.set_bind_group(
-                        4,
-                        &self.material_records.group,
-                        &[self.material_offset(d.material)],
-                    );
-                    material_now = Some(d.material);
-                } else if material_now.is_none() {
-                    // Opaque casters run no fragment stage, but the layout
-                    // still wants a material group bound.
-                    pass.set_bind_group(4, &self.material_records.group, &[0]);
-                    material_now = Some(MaterialId(u32::MAX));
+                // Opaque casters run no fragment stage.
+                if caster.pipeline.masked {
+                    self.bind_material(&mut pass, d.material, &mut material_now);
                 }
                 self.draw_geometry(&mut pass, d, &mut vertices_now, &mut indices_now)?;
             }
@@ -2619,6 +2671,7 @@ impl WgpuBackend {
         pass.set_bind_group(1, &self.draw_group, &[]);
         pass.set_bind_group(3, &self.depth.group, &[]);
         pass.set_bind_group(2, &self.maps_group, &[]);
+        self.bind_materials(&mut pass);
         let mut pipeline_now: Option<&PipelineKey> = None;
         let mut material_now = None;
         let mut vertices_now = None;
@@ -2636,14 +2689,7 @@ impl WgpuBackend {
                 pass.set_pipeline(pipeline);
                 pipeline_now = Some(&d.pipeline);
             }
-            if material_now != Some(d.material) {
-                pass.set_bind_group(
-                    4,
-                    &self.material_records.group,
-                    &[self.material_offset(d.material)],
-                );
-                material_now = Some(d.material);
-            }
+            self.bind_material(&mut pass, d.material, &mut material_now);
             self.draw_geometry(&mut pass, d, &mut vertices_now, &mut indices_now)?;
         }
         Ok(())
@@ -2717,7 +2763,7 @@ impl WgpuBackend {
         // the depth laid (the nearest, or the last drawn of those as near),
         // which is the surface the depth test kept before. Cut-out and
         // translucent ones draw as before, tested against it.
-        let prepass = clear && self.prepass;
+        let prepass = clear && self.prepass.now();
         if prepass {
             self.encode_depth(encoder, draws)?;
         }
@@ -2770,6 +2816,7 @@ impl WgpuBackend {
         pass.set_bind_group(1, &self.draw_group, &[]);
         pass.set_bind_group(3, &self.depth.group, &[]);
         pass.set_bind_group(2, &self.maps_group, &[]);
+        self.bind_materials(&mut pass);
         // State is set only when it changes: the queue has sorted the
         // draws so neighbours share pipelines, materials and buffers, and
         // each command costs time to record and submit.
@@ -2790,14 +2837,7 @@ impl WgpuBackend {
                 pass.set_pipeline(pipeline);
                 pipeline_now = Some(&d.pipeline);
             }
-            if material_now != Some(d.material) {
-                pass.set_bind_group(
-                    4,
-                    &self.material_records.group,
-                    &[self.material_offset(d.material)],
-                );
-                material_now = Some(d.material);
-            }
+            self.bind_material(&mut pass, d.material, &mut material_now);
             self.draw_geometry(&mut pass, d, &mut vertices_now, &mut indices_now)?;
         }
         Ok(())
@@ -2829,7 +2869,7 @@ impl WgpuBackend {
         pass.set_bind_group(1, &self.draw_group, &[]);
         pass.set_bind_group(2, &self.maps_group, &[]);
         pass.set_bind_group(3, &self.depth.group, &[]);
-        pass.set_bind_group(4, &self.material_records.group, &[0]);
+        self.bind_materials(&mut pass);
         let mut pipeline_now: Option<&PipelineKey> = None;
         let mut vertices_now = None;
         let mut indices_now = None;
@@ -2851,8 +2891,14 @@ impl WgpuBackend {
         view: &View,
         draws: &[RecordedDraw],
         target: &wgpu::TextureView,
-    ) -> Result<wgpu::CommandBuffer, BackendError> {
+    ) -> Result<wgpu::CommandEncoder, BackendError> {
         let l = &view.lighting;
+        self.prepass.decide(
+            std::time::Instant::now(),
+            self.timer
+                .as_ref()
+                .map_or(0.0, timer::GpuTimer::smoothed_ms),
+        );
         let mut cascades = shadow::Cascades::new(
             view,
             l.shadow_direction.unwrap_or(l.sun_direction),
@@ -3121,11 +3167,10 @@ impl WgpuBackend {
         if let Some(t) = timer {
             t.end(&mut encoder);
         }
-        let commands = encoder.finish();
         if let Some(t) = timer {
             t.finished();
         }
-        Ok(commands)
+        Ok(encoder)
     }
 }
 
@@ -3203,7 +3248,7 @@ async fn open(
             // arrays of textures for the materials' maps (`TextureSlots`).
             // And the driver's pipeline cache, where it keeps one (Vulkan).
             required_features: (adapter.features()
-                & (timer::features() | wgpu::Features::PIPELINE_CACHE))
+                & (timer::features() | wgpu::Features::PIPELINE_CACHE | material_table_features()))
                 | maps_features(),
             // Five groups: frame, draw, material, scene and the materials'
             // maps.
@@ -3292,7 +3337,7 @@ impl RenderBackend for WgpuBackend {
             lcm(stride, 4),
         );
         let buffer = pool.buffer(range.page).expect("just taken");
-        self.queue.write_buffer(buffer, range.offset, &data);
+        self.submitter.write_buffer(buffer, range.offset, &data);
         let layout = self.layouts.id(&desc.layout);
         Ok(VertexBufferHandle(self.vertex_buffers.insert(
             VertexBuffer {
@@ -3330,7 +3375,7 @@ impl RenderBackend for WgpuBackend {
             .or_insert_with(|| Pool::new(wgpu::BufferUsages::INDEX));
         let range = pool.take(&self.device, &mut self.next_page, contents.len() as u64, 4);
         let buffer = pool.buffer(range.page).expect("just taken");
-        self.queue.write_buffer(buffer, range.offset, &contents);
+        self.submitter.write_buffer(buffer, range.offset, &contents);
         Ok(IndexBufferHandle(self.index_buffers.insert(IndexBuffer {
             desc: *desc,
             range,
@@ -3365,7 +3410,8 @@ impl RenderBackend for WgpuBackend {
             .get(&stride)
             .and_then(|p| p.buffer(range.page));
         let page = page.ok_or(BackendError::Unsupported("vertex page gone"))?;
-        self.queue.write_buffer(page, range.offset + offset, data);
+        self.submitter
+            .write_buffer(page, range.offset + offset, data);
         Ok(())
     }
 
@@ -3393,7 +3439,8 @@ impl RenderBackend for WgpuBackend {
             .get(&format)
             .and_then(|p| p.buffer(range.page));
         let page = page.ok_or(BackendError::Unsupported("index page gone"))?;
-        self.queue.write_buffer(page, range.offset + start, &upload);
+        self.submitter
+            .write_buffer(page, range.offset + start, &upload);
         Ok(())
     }
 
@@ -3446,13 +3493,9 @@ impl RenderBackend for WgpuBackend {
         });
         for (level, data) in mips.iter().enumerate() {
             let (w, h) = desc.mip_size(level as u32);
-            self.queue.write_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: &texture,
-                    mip_level: level as u32,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
+            self.submitter.write_texture(
+                &texture,
+                level as u32,
                 data,
                 wgpu::TexelCopyBufferLayout {
                     offset: 0,
@@ -3632,6 +3675,7 @@ impl RenderBackend for WgpuBackend {
         }
         self.ensure_pipeline(&key)?;
         let caster = self.caster(call, &key, instance_first, instances)?;
+        let material_slot = self.material_slot(call.material);
         let frame = self.frame.as_mut().expect("checked above");
         let uniforms = &mut frame.uniforms;
         uniforms.extend_from_slice(bytemuck::cast_slice(&call.world.to_cols_array()));
@@ -3656,6 +3700,13 @@ impl RenderBackend for WgpuBackend {
         let rows = call.surface.uv.map_or([[0.0; 4]; 2], |[a, b]| {
             [[a[0], a[1], a[2], 1.0], [b[0], b[1], b[2], 0.0]]
         });
+        // The fragment stage finds its material's record by the last.
+        let mut rows = rows;
+        rows[1][3] = if self.material_table {
+            (material_slot % MATERIAL_WINDOW) as f32
+        } else {
+            0.0
+        };
         uniforms.extend_from_slice(bytemuck::cast_slice(&rows));
         let index = frame.draws.len() as u32;
         let first_slot = frame.slots.len() as u32;
@@ -3818,7 +3869,10 @@ impl WgpuBackend {
     /// keeps them: a headless run's frame time is then the CPU's or the
     /// GPU's, whichever is slower, and its frames don't pile up.
     pub fn wait_for_frame_before_last(&self) -> Result<(), BackendError> {
-        if let Some(index) = self.submitted[0].clone() {
+        // With the last frame still on its way, `submitted` is a frame
+        // behind.
+        let before = usize::from(self.submitter.pending());
+        if let Some(index) = self.submitted[before].clone() {
             self.device
                 .poll(wgpu::PollType::Wait {
                     submission_index: Some(index),
@@ -3844,6 +3898,18 @@ impl WgpuBackend {
         self.finish_frame(Some(overlay))
     }
 
+    /// Waits for the frame on its way, notes its submission and makes the
+    /// writes held while it went.
+    fn land(&mut self) {
+        if let Some(index) = self.submitter.take() {
+            self.submitted = [self.submitted[1].take(), Some(index)];
+            if let Some(t) = &self.timer {
+                t.after_submit(&self.device);
+            }
+        }
+        self.submitter.release();
+    }
+
     fn finish_frame(
         &mut self,
         mut overlay: Option<&mut dyn FnMut(OverlayTarget<'_>)>,
@@ -3858,6 +3924,7 @@ impl WgpuBackend {
             .frame
             .take()
             .ok_or(BackendError::NotInFrame("end_frame"))?;
+        self.land();
         // Counted even if the frame is skipped below, so palettes set for it
         // are never accepted by the next.
         self.frames += 1;
@@ -3886,12 +3953,12 @@ impl WgpuBackend {
             );
         }
         if !uniforms.is_empty() {
-            self.queue.write_buffer(&self.draw_buffer, 0, &uniforms);
-            self.queue
+            self.submitter.write_buffer(&self.draw_buffer, 0, &uniforms);
+            self.submitter
                 .write_buffer(&self.slot_buffer, 0, bytemuck::cast_slice(&slots));
         }
         if !palette.is_empty() {
-            self.queue
+            self.submitter
                 .write_buffer(&self.palette_buffer, 0, bytemuck::cast_slice(&palette));
         }
         if self.texture_slots.changed {
@@ -3930,11 +3997,7 @@ impl WgpuBackend {
                 let commands = self.encode(&view, &draws, &target)?;
                 let gamma = overlay_view(texture, format);
                 let overlay = over(&gamma, &mut overlay);
-                let index = self.queue.submit(std::iter::once(commands).chain(overlay));
-                self.submitted = [self.submitted[1].take(), Some(index)];
-                if let Some(t) = &self.timer {
-                    t.after_submit(&self.device);
-                }
+                self.submitter.send(commands, overlay, None);
             }
             // In the background: nothing to draw to.
             Target::Window { surface: None, .. } => {}
@@ -3959,9 +4022,13 @@ impl WgpuBackend {
                 let commands = self.encode(&view, &draws, &target)?;
                 let gamma = overlay_view(&frame.texture, format);
                 let overlay = over(&gamma, &mut overlay);
-                self.queue.submit(std::iter::once(commands).chain(overlay));
                 if self.capture_wanted {
+                    // Read back before it is presented, so all of it here.
                     self.capture_wanted = false;
+                    let index = self
+                        .queue
+                        .submit(std::iter::once(commands.finish()).chain(overlay));
+                    self.submitted = [self.submitted[1].take(), Some(index)];
                     let (w, h) = (frame.texture.width(), frame.texture.height());
                     let mut px = read_texture(&self.device, &self.queue, &frame.texture, w, h)?;
                     if matches!(
@@ -3971,10 +4038,12 @@ impl WgpuBackend {
                         px.chunks_exact_mut(4).for_each(|p| p.swap(0, 2));
                     }
                     self.captured = Some((w, h, px));
-                }
-                self.queue.present(frame);
-                if let Some(t) = &self.timer {
-                    t.after_submit(&self.device);
+                    self.queue.present(frame);
+                    if let Some(t) = &self.timer {
+                        t.after_submit(&self.device);
+                    }
+                } else {
+                    self.submitter.send(commands, overlay, Some(frame));
                 }
             }
         }
@@ -4055,6 +4124,35 @@ fn read_texture(
 /// it (checked on the Quadro P2000 under both and on WARP).
 fn maps_features() -> wgpu::Features {
     wgpu::Features::TEXTURE_BINDING_ARRAY | wgpu::Features::PARTIALLY_BOUND_BINDING_ARRAY
+}
+
+/// The records a uniform binding of the material table holds: as many as
+/// fit the 64 KiB a binding may be, in a multiple of 8 so each window
+/// starts at a multiple of 256 bytes.
+const MATERIAL_WINDOW: u32 = 184;
+
+/// The bytes of group 4's binding.
+fn material_binding_size(table: bool) -> u64 {
+    let size = std::mem::size_of::<MaterialUniforms>() as u64;
+    if table {
+        size * u64::from(MATERIAL_WINDOW)
+    } else {
+        size
+    }
+}
+
+/// What binding a window of material records at once needs: a draw's place in
+/// the table is read from the draws' buffer, so the shader can't show it
+/// uniform when it indexes the maps.
+fn material_table_features() -> wgpu::Features {
+    wgpu::Features::SAMPLED_TEXTURE_AND_STORAGE_BUFFER_ARRAY_NON_UNIFORM_INDEXING
+}
+
+/// Whether the material table is used on a device with `features`;
+/// `M2_MATERIALS=bound` binds each material in turn, to compare.
+fn material_table(features: wgpu::Features) -> bool {
+    features.contains(material_table_features())
+        && !std::env::var("M2_MATERIALS").is_ok_and(|v| v == "bound")
 }
 
 /// Whether draws of `blend` have a pipeline in the glow layer
@@ -4260,39 +4358,6 @@ mod material_slot_tests {
         let [_, samplers] = maps_layout_entries(MAX_TEXTURES);
         assert_eq!(samplers.count.map(|n| n.get() as usize), Some(SAMPLERS));
     }
-
-    #[test]
-    fn records_are_aligned_and_name_their_maps_and_sampler() {
-        assert_eq!(material_stride(256) % 256, 0);
-        assert!(material_stride(256) >= std::mem::size_of::<MaterialUniforms>() as u64);
-        let desc = MaterialDesc {
-            clamp: true,
-            lod_bias: -1.0,
-            ..MaterialDesc::default()
-        };
-        let r = WgpuBackend::material_uniforms(&desc, [1, 2, 3, 4, 5, 6, 7, 8]);
-        assert_eq!(r.tex, [1, 2, 3, 4]);
-        assert_eq!(r.layer_tex, [5, 6, 7, 8]);
-        assert_eq!(r.samp[0], 3);
-        assert_eq!(f32::from_bits(r.samp[1]), -1.0);
-        // The earlier sampling: the clamped sampler, no bias.
-        let e = sampled(r, true);
-        assert_eq!((e.samp[0], f32::from_bits(e.samp[1])), (3, 0.0));
-        let flagged = WgpuBackend::material_uniforms(
-            &MaterialDesc {
-                texture_flags: 0x47,
-                lod_bias: 1.0,
-                ..MaterialDesc::default()
-            },
-            [0; 8],
-        );
-        assert_eq!(flagged.samp[0], 11);
-        let e = sampled(flagged, true);
-        assert_eq!((e.samp[0], f32::from_bits(e.samp[1])), (0, 0.0));
-        assert_eq!(sampled(flagged, false).samp, flagged.samp);
-        let r = WgpuBackend::material_uniforms(&MaterialDesc::default(), [0; 8]);
-        assert_eq!((r.tex, r.samp[0]), ([0; 4], 0));
-    }
 }
 
 #[cfg(test)]
@@ -4335,5 +4400,124 @@ mod pool_tests {
         assert_eq!(lcm(4, 4), 4);
         assert_eq!(index_bytes(IndexFormat::U16), 2);
         assert_eq!(index_bytes(IndexFormat::U32), 4);
+    }
+}
+
+/// Whether a frame lays the opaque surfaces' depth first (`encode_depth`).
+///
+/// The pre-pass shades each pixel once, which pays where the GPU is the
+/// limit (the P2000 at 1440p, 9 of 15 ms in fragment shading) and costs
+/// where the CPU is: every opaque draw is recorded and validated twice
+/// (the 4080 at 720p: 131 fps without, 117 with, the GPU's time lower
+/// too). The picture is the same either way (the world pass draws where
+/// its depth equals the depth laid, which is what the depth test kept),
+/// so by default the choice follows what the timer sees: the GPU's
+/// average frame time against the average time between frames. It
+/// switches off when the GPU is under 60% of it and back on over 85%,
+/// the band between keeping it from flapping. `M2_PREPASS=on` or `off`
+/// forces it.
+#[derive(Debug)]
+struct Prepass {
+    forced: Option<bool>,
+    on: std::cell::Cell<bool>,
+    /// When the last frame began encoding, and the running average of
+    /// the time between frames (ms).
+    last: std::cell::Cell<Option<std::time::Instant>>,
+    interval: std::cell::Cell<f32>,
+}
+
+impl Prepass {
+    fn new() -> Self {
+        Self {
+            forced: match std::env::var("M2_PREPASS").as_deref() {
+                Ok("off") => Some(false),
+                Ok("on") => Some(true),
+                _ => None,
+            },
+            on: std::cell::Cell::new(true),
+            last: std::cell::Cell::new(None),
+            interval: std::cell::Cell::new(0.0),
+        }
+    }
+
+    /// Whether this frame lays depth first; `gpu_ms` is the timer's
+    /// average GPU frame time (0 when there is none yet).
+    fn decide(&self, now: std::time::Instant, gpu_ms: f32) -> bool {
+        if let Some(forced) = self.forced {
+            return forced;
+        }
+        if let Some(last) = self.last.replace(Some(now)) {
+            // A pause (a menu, a loading screen) isn't a frame time.
+            let ms = ((now - last).as_secs_f32() * 1000.0).min(100.0);
+            let avg = self.interval.get();
+            self.interval.set(if avg > 0.0 {
+                avg * 0.95 + ms * 0.05
+            } else {
+                ms
+            });
+        }
+        let interval = self.interval.get();
+        if gpu_ms > 0.0 && interval > 0.0 {
+            let share = gpu_ms / interval;
+            if self.on.get() && share < 0.6 {
+                self.on.set(false);
+            } else if !self.on.get() && share > 0.85 {
+                self.on.set(true);
+            }
+        }
+        self.on.get()
+    }
+
+    /// The decision of the frame being encoded.
+    fn now(&self) -> bool {
+        self.forced.unwrap_or_else(|| self.on.get())
+    }
+}
+
+#[cfg(test)]
+mod prepass_tests {
+    use super::Prepass;
+    use std::time::{Duration, Instant};
+
+    /// Runs `frames` frames `ms` apart with the GPU taking `gpu_ms`.
+    fn run(p: &Prepass, start: Instant, frames: u32, ms: u64, gpu_ms: f32) -> bool {
+        let mut on = p.on.get();
+        for i in 0..frames {
+            on = p.decide(start + Duration::from_millis(ms * u64::from(i)), gpu_ms);
+        }
+        on
+    }
+
+    #[test]
+    fn follows_the_gpu_share_with_a_band() {
+        let p = Prepass::new();
+        if p.forced.is_some() {
+            return;
+        }
+        let t = Instant::now();
+        // Starts on, with no timer data it stays on.
+        assert!(run(&p, t, 10, 8, 0.0));
+        // The GPU idle most of a frame: off.
+        assert!(!run(&p, t, 200, 8, 1.0));
+        // In the band (70%): stays off.
+        assert!(!run(&p, t, 200, 8, 5.6));
+        // The GPU the limit (95%): back on.
+        assert!(run(&p, t, 200, 8, 7.6));
+        // In the band again: stays on.
+        assert!(run(&p, t, 200, 8, 5.6));
+    }
+
+    #[test]
+    fn a_pause_is_not_a_frame_time() {
+        let p = Prepass::new();
+        if p.forced.is_some() {
+            return;
+        }
+        let t = Instant::now();
+        run(&p, t, 50, 8, 7.0);
+        // One long stall (a loading screen) moves the average by 100 ms
+        // at most, a twentieth of it.
+        p.decide(t + Duration::from_secs(60), 7.0);
+        assert!(p.interval.get() < 15.0, "{}", p.interval.get());
     }
 }

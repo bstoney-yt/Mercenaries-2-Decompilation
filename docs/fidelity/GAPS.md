@@ -752,7 +752,7 @@ sender) and `DieAnimatedRagdoll`.
 
 ### M4
 
-**Partly closed 2026-11-27.** From the 360 code, for the player and the people alike (`on_foot::swim`): out of their depth with the water half the standing capsule over the feet (0x82171330); standing once the ground holds the swim shape more than the capsule radius over the water (0x821715F8); each step's velocity half way to the stick times the full swimming speed, and half way to the gap to the surface (0x82171634..0x821716FC); the full speed is the larger of `SwimRunSpeed` and `SwimSprintSpeed` (0x82177830); and the turn in the water is the ground's, `MaxRotationSpeed` (0x8217BB60). The stroke is picked by the `Swim` locomotion node's own thresholds, halfway between the swimming paces (0x827F9920, `npc::swim_stroke`), and plays as a gait does (2026-12-10); the model is drawn at the proxy's position with no sink (`HumanPhys_GetTransform` 0x82178338), so the invented `SWIM_FLOAT` (0.35 m) is gone. Where people swim (2026-12-10): no AI code looks for a shore; the path planner lifts points under the water to its surface (0x822E4120), so a swimmer goes on to their task's goal (`Npc::swim_goal`). Still inferred: the straight way there (the planner's probes round obstacles are not ported). The record below is the 2026-10-26 audit.
+**Partly closed 2026-11-27.** From the 360 code, for the player and the people alike (`on_foot::swim`): out of their depth with the water half the standing capsule over the feet (0x82171330); standing once the ground holds the swim shape more than the capsule radius over the water (0x821715F8), and only where the standing capsule fits (`HumanPhys_ApplyStance` 0x82178110 tries it through `HumanPhys_SetShape` 0x8217C870 and leaves them swimming when anything is within 0.01 m, `Physics::room_to_stand`); each step's velocity half way to the stick times the full swimming speed, and half way to the gap to the surface (0x82171634..0x821716FC); the full speed is the larger of `SwimRunSpeed` and `SwimSprintSpeed` (0x82177830); and the turn in the water is the ground's, `MaxRotationSpeed` (0x8217BB60). The stroke is picked by the `Swim` locomotion node's own thresholds, halfway between the swimming paces (0x827F9920, `npc::swim_stroke`), and plays as a gait does (2026-12-10); the model is drawn at the proxy's position with no sink (`HumanPhys_GetTransform` 0x82178338), so the invented `SWIM_FLOAT` (0.35 m) is gone. Where people swim (2026-12-10): no AI code looks for a shore; the path planner lifts points under the water to its surface (0x822E4120), so a swimmer goes on to their task's goal (`Npc::swim_goal`). Still inferred: the straight way there (the planner's probes round obstacles are not ported). Who swims (2026-12-15): only a person without an `Ai` record (the heroes among them). The rest, 253 of the 297 person templates, get `Object.Kill`'s event each step they are in a swimming state (0x8217C4A8, `on_foot::swim::drowns`); seen in Xenia at OilCon020's dock, where three of three men put in deep water died as they began to swim, and Mattias beside them did not. Different still: a dead body in the water bobs at the surface there, and has no buoyancy of its own here; and here a walker is stopped at the edge of water out of his depth (invented, see Still invented), where the 360's path code has no such rule. The record below is the 2026-10-26 audit.
 
 **Swimming** · Animation/movement · P3
 
@@ -1469,6 +1469,17 @@ own bold and italic face, so the text needs no per-run style.
 
 Layer `Anchor` component (table 0x83653630, read by 0x823ED9D8 and applied by 0x822D7310 from AI setup 0x822BB608/0x822D7778). **Ported (2026-12-09):** `AnchorDist` anchors a placed person about their place (`population::anchor_dists`, `WorldIndex::anchors`, the entity's own record else its template's; 1,099 layer records in 196 layers, 553 template records; most 0, which holds the spot). The scripts' `Ai.Anchor` and a type-3 spawner's anchor come first. **`AnchorResetDist` ported (2026-12-09):** the anchor update (0x822D7498) moves an anchor with no anchor object to where its AI stands once the AI is that far from it (squared, three axes). Layer and template anchors carry it (`population::anchor_resets`, `Anchor::reset`); 0 means the anchor follows the AI. The same update sets the off bit 0x40 when `bCanScriptDisable` (0x20) and a script request (0x80) are both set, and re-anchors while 0x822B1780 holds (not traced). **Still open:** the six flags (bCanScriptDisable, bPercieveThreat, bThreatIsAware, bEnemyShouts, bExplosion, bThreatWithinRange) and `ThreatRange` are stored by 0x822D7310 at the anchor's +0x18..+0x20, but every reader of the flag byte found (+0x7C4: 0x822B1BD0, 0x822D0188, 0x822D7D50, 0x822D9C10, 0x82313CF0) tests only bit 0x40 (anchor off); their readers are not traced, so an anchored person is never released by a threat here. Every record in the install has the flags clear and `ThreatRange` 0, so no authored anchor asks for it.
 
+### I2
+
+Placed people's own `Ai` records aren't read (2026-12-16). 1,064 placed
+entities in `vz.wad` carry one; we give each its template's. They differ
+mostly in combat and pursue speed (about 1,000 each), accuracy (942),
+aggression (607) and offensiveness (335): many placed VZ, Allied and Chinese
+soldiers have combat and pursue speeds of 1.0 where their template has 0.3
+and 0.6. Two fields set to -1 on most of them (`4cdeb6a5`, `cf532e56`) are
+not decoded. Their own `AiBehavior`, `Perception` and `Stimulus` are read
+(`Own` in `crates/m2-engine/src/ai.rs`).
+
 ## Still invented (2026-12-01, refreshed 2026-12-08)
 
 One line per stand-in that is on `main` or in an open PR, with the PR that
@@ -1633,6 +1644,27 @@ only a player's character.
 **From the deep reads (rounds 56 to 77)**, ranked in the port queue above:
 - Passers-by at fixed points, coming in at the far ring's outer edge
   (`npc.rs`, queue 35).
+- **People on foot stop at water out of their depth** (`Npc::move_dry`,
+  `npc.rs`; kept by #1479): nobody but the player takes a step whose ground is
+  more than half their height under the water, and one already in it goes
+  no deeper; the water is looked for `SEA_LOOK` (8 m) down. Those in the
+  air fall in.
+  Why it can't be traced: the 360 was read for a rule that does this and
+  its path code has none. The search puts each of its points on the ground
+  and lifts one under the water to the surface (0x822E4120, marked as
+  water, kind 2); where corners are added the mark is only told apart from
+  "stands on a body" (0x822E6BC0), and the first points (0x822E6600), the
+  split of a long edge (0x822E6EA8) and the edge test (0x822E7688,
+  0x822E6FD8) don't look at it. So water is a floor to walk on. The
+  water-height lookup (0x821D28D8) has no other reader in the search or
+  the follower (0x822E2770); `AiWaterZone` (0x83653C00) is loaded and has
+  no reader found. Inferred: its people stay dry by where they are sent:
+  of the 1,399 authored paths none found crosses deep water on foot.
+  Why it is needed: people here are also moved by ways that aren't all the
+  360's (the passers-by above, for one), and since a person the
+  game runs dies as they start to swim, one wrong step would kill them.
+  Not checked: whether some shores have shapes of their own that stop
+  people in the 360, and how many would walk in here without this.
 
 **Cameras**
 - Mouse look on the ragdoll, binocular and scope cameras: a π rad/s turn
@@ -1659,6 +1691,15 @@ only a player's character.
   store with an immediate offset writes the shape request (+0x240,
   +0x244) other than the body's constructor and 0x82178110's clear, so
   the request is made through a pointer not yet found.
+
+- Points ahead of the camera (`Pg.FindPointFromCamera`, 0x823374C0, and
+  `Pg.SpawnFromCamera`, 0x82336E58; `ahead_of_camera` in m2-game
+  `api.rs`): the height is over her feet, where the 360 takes the
+  terrain's (0x82194E20) or the sea's (0x821D15A0) at that point,
+  whichever is higher. So a support plane 300 m off starts too low over a
+  hill. The scripts' world has no terrain or water to ask. The radius
+  (and `SpawnFromCamera`'s flags), by which the 360 lifts the point clear
+  of what stands there (0x82336528), is not used.
 
 **Vehicles**
 - `--gunner` puts her straight into the next armed seat (test shortcut, #716).

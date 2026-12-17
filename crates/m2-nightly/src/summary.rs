@@ -211,6 +211,11 @@ Breaks are filed as `nightly-autoplay` issues.\n\n",
             );
         }
         s += ").\n\n";
+        s += &format!(
+            "Not tested by the bot (timed races and wagers, played by hand; not counted \
+as fails): {}\n\n",
+            crate::contracts::NOT_BOT_TESTED.join(", ")
+        );
         if !e.pass.is_empty() {
             s += &format!("Completed: {}\n\n", e.pass.join(", "));
         }

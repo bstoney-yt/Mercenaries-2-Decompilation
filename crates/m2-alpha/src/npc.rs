@@ -147,6 +147,12 @@ pub const WAY_REACH: f32 = 0.8;
 pub struct VehicleSubject {
     /// Its army ([`faction_of`], by its crew).
     pub faction: &'static str,
+    /// Whose own relations ([`People::set_own_relations`]) it is judged
+    /// by, by guid: its driver's, or its own with nobody driving. From the
+    /// 360 code: a mind's record of a vehicle keeps the rider in its
+    /// driver's seat (0x822F4178, by 0x8229C958) and looks up the relation
+    /// to them in the vehicle's place (0x822D5948); a gunner isn't asked.
+    pub judged_by: Option<u32>,
     /// Where it is.
     pub at: Vec3,
     /// Its `Stimulus` `Visibility`, metres.
@@ -214,6 +220,16 @@ impl Arms {
 /// [`People::her_arms`] holds her own guns' hints
 /// ([`crate::combat::Combat::carried_hints`]).
 pub const HER_ON_FOOT: Arms = Arms::Person([Some(STAND_IN), None]);
+
+/// One side of a relation the scripts set for one person
+/// ([`People::set_own_relations`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Regards {
+    /// An army, by the faction manager's abbreviation.
+    Army(&'static str),
+    /// One person, by their guid.
+    One(u32),
+}
 
 /// The first number in a mind's attack slot of a vehicle, the rest going
 /// by [`People::vehicle_subjects`]'s order.
@@ -694,6 +710,9 @@ pub struct PersonKind {
     /// ([`m2_engine::on_foot::HumanMotion`]); `None` keeps the program's
     /// defaults.
     pub motion: Option<m2_engine::on_foot::HumanMotion>,
+    /// Their template (or the role, where it is one) has an `Ai` record
+    /// ([`Npc::ai_run`]).
+    pub ai: bool,
 }
 
 /// A civilian's long flee (the 360's `Flee` and `RunInPanic`).
@@ -2183,6 +2202,11 @@ pub struct Npc {
     through: bool,
     /// In the water out of their depth: they swim ([`NpcSwim`]).
     pub swim: Option<NpcSwim>,
+    /// Their template has an `Ai` record: the game runs them, and water
+    /// out of their depth kills them
+    /// ([`m2_engine::on_foot::swim::drowns`]). Those without (a hero or
+    /// a story character made without one) swim.
+    pub ai_run: bool,
     /// How fast they swim, m/s (their kind's [`PersonKind::swim`] jog,
     /// else [`crate::player::SWIM_SPEED`]).
     pub swim_speed: f32,
@@ -2751,6 +2775,7 @@ impl Npc {
             ended: false,
             through: false,
             swim: None,
+            ai_run: false,
             swim_speed: crate::player::SWIM_SPEED,
             swim_full: default_swim_full(),
             swim_paces: crate::player::SWIM_SPEEDS,
@@ -2838,6 +2863,10 @@ impl Npc {
     /// the climb-out. True while they swim or climb out: the rest of the
     /// tick (the fight, the brain's walking) is left out.
     ///
+    /// Only those the game doesn't run ([`Npc::ai_run`]) get that far:
+    /// the rest die as they start to swim
+    /// ([`m2_engine::on_foot::swim::drowns`]).
+    ///
     /// From the 360 code ([`m2_engine::on_foot::swim`]): when they swim
     /// and stand, and how their velocity and float follow the stick each
     /// step, as the player's. From samples: the stroke and the climb-out
@@ -2895,7 +2924,7 @@ impl Npc {
                     at.y,
                     self.character.radius,
                     water,
-                ) =>
+                ) && physics.room_to_stand(&self.character, s.stand) =>
             {
                 eprintln!(
                     "people: {:08x} in their depth ({depth:.1} m) at {at:.1}: stands",
@@ -2915,6 +2944,18 @@ impl Npc {
                 return false;
             }
             _ => {}
+        }
+        if swim::drowns(self.swim.is_some(), self.ai_run) {
+            // The kill the scripts' `Object.Kill` posts, each step they
+            // are in the swimming state: nobody's doing.
+            self.last_hit = None;
+            if self.hurt_by_nobody(f32::INFINITY) {
+                eprintln!(
+                    "people: {:08x} dies in water out of their depth at {at:.1}",
+                    self.spawn.unwrap_or(u32::MAX)
+                );
+                return true;
+            }
         }
         let goal = self.swim_goal();
         let Some(swim) = &mut self.swim else {
@@ -3688,7 +3729,7 @@ impl Npc {
     }
 
     /// A step of being down: the fall, lying, getting up, the subdue.
-    fn update_down(&mut self, dt: f32) {
+    pub(crate) fn update_down(&mut self, dt: f32) {
         let Some(d) = self.down else { return };
         let clips = self.clips;
         self.down = match d {
@@ -3850,9 +3891,16 @@ impl Npc {
     }
 
     /// Moves them at `wanted` (m/s) for `dt`, but not out into water (the
-    /// sea, or the game's water heights: the villa's pool, rivers) deeper
-    /// than [`WET`]: they stop at the water's edge, as at a wall (invented:
-    /// nobody in the alpha swims; playtest 8).
+    /// sea, or the game's water heights: the villa's pool, rivers) out of
+    /// their depth: they stop at the water's edge, as at a wall. In the
+    /// air they fall in.
+    ///
+    /// **Invented:** the stop (playtest 8). The 360's path search has no
+    /// rule against water: it lifts a point under the water to the surface
+    /// and goes on (0x822E4120). Kept because the ways people are moved
+    /// here aren't all the 360's, and to swim is to die
+    /// ([`m2_engine::on_foot::swim::drowns`]); docs/fidelity/GAPS.md,
+    /// "Still invented".
     ///
     /// As the 360's people move (a person with an `Ai` component,
     /// [`m2_engine::on_foot`]): the speed asked is taken to the nearest of
@@ -3916,6 +3964,8 @@ impl Npc {
             None => Vec3::new(ground.x, 0.0, ground.y),
         };
         let before = self.character.position;
+        let stood = self.character.grounded;
+        let falling = self.fall.fallen(before.y) > self.character.radius;
         if let Some((_, t)) = &mut self.placed {
             *t += dt;
         }
@@ -3945,25 +3995,34 @@ impl Npc {
         } else if let Some(d) = self.fall.step(!self.character.grounded, now.y) {
             self.land(d);
         }
-        // In it deeper than a wade, or over ground that is (stepping off a
-        // dock or a bank): back where they were, unless they were in it
-        // already (then they may walk out). Well above the water (no ground
-        // that deep below), nothing to stop.
+        // Invented (see above): out of their depth
+        // ([m2_engine::on_foot::swim::enters_water]), or over ground that is (stepping off a dock or a bank): back
+        // where they were, unless they were in it already (then they may
+        // walk out). Well above the water (no ground that deep below),
+        // nothing to stop. Only a walk is held back: one in the air over
+        // it (thrown, dropped or moved there) falls in, where they swim
+        // or die.
+        let wade = 0.5 * self.character.height;
         let deep = |at: Vec3| {
             let Some(water) = physics.water_at(at.x, at.z) else {
                 return false;
             };
-            at.y < water - WET
+            at.y < water - wade
                 || (at.y < water + SEA_LOOK
                     && physics
-                        .cast_ray(at + Vec3::Y, -Vec3::Y, SEA_LOOK + WET + 1.0)
-                        .is_some_and(|(d, _)| at.y + 1.0 - d < water - WET))
+                        .cast_ray(at + Vec3::Y, -Vec3::Y, SEA_LOOK + wade + 1.0)
+                        .is_some_and(|(d, _)| at.y + 1.0 - d < water - wade))
         };
         // In it already, they walk out, not further in (stood up from a
         // swim, they went back out of their depth and swam again).
         let back = fight_time::time(fight_time::WALK_WATER, || {
-            let deeper = deep(before) && now.y < before.y - 0.01;
-            deep(now) && (!deep(before) || deeper)
+            deep(now)
+                && if deep(before) {
+                    stood && now.y < before.y - 0.01
+                } else {
+                    // Rounding an edge lowers them by their radius at most.
+                    !falling
+                }
         });
         if back {
             self.character.position = before;
@@ -7009,6 +7068,11 @@ pub struct People {
     pub hostile: Option<HashSet<&'static str>>,
     /// How the factions regard each other ([`People::set_relations`]).
     relations: HashMap<(&'static str, &'static str), f32>,
+    /// Those set for one person ([`People::set_own_relations`]).
+    own_relations: HashMap<(Regards, Regards), f32>,
+    /// Who drives each vehicle, both by guid, while any relation is set
+    /// for one person ([`People::set_own_relations`]).
+    pub vehicle_drivers: HashMap<u32, u32>,
     /// The armies' vehicles about, for those at war with them to see;
     /// their order may change, so a soldier's hold on one lasts a look.
     pub vehicle_subjects: Vec<VehicleSubject>,
@@ -7160,7 +7224,8 @@ pub fn spawn_check_line() -> String {
     )
 }
 /// How high above the sea someone looks down for deep water under them
-/// before a step, metres.
+/// before a step, metres (invented, with the stop itself:
+/// [`Npc::move_dry`]).
 const SEA_LOOK: f32 = 8.0;
 /// How far from where they are sent a swimmer stops, metres: the combat
 /// mover's arrival (squared distance 0.1, 0x822CB340).
@@ -7938,6 +8003,45 @@ impl People {
             .map_or(0.0, |(_, r)| *r)
     }
 
+    /// What the scripts set between one person and an army or another
+    /// person (`Ai.SetRelation`), in order, by their guids.
+    pub fn set_own_relations(&mut self, own: HashMap<(Regards, Regards), f32>) {
+        if self.own_relations != own {
+            eprintln!("people: {} relations set for one person", own.len());
+            self.own_relations = own;
+        }
+    }
+
+    /// How the one of guid `from` (of army `side`) regards the one of guid
+    /// `to` (of army `f`), where the scripts set it for either of them
+    /// alone: each tried before their army, the one regarded first (from
+    /// the 360 code, 0x822F02C0).
+    fn own_relation(
+        &self,
+        (from, side): (Option<u32>, &'static str),
+        (to, f): (Option<u32>, &'static str),
+    ) -> Option<f32> {
+        if self.own_relations.is_empty() {
+            return None;
+        }
+        let sides = |g: Option<u32>, army| [g.map(Regards::One), Some(Regards::Army(army))];
+        let to = sides(to, f);
+        sides(from, side)
+            .into_iter()
+            .flatten()
+            .flat_map(|a| to.into_iter().flatten().map(move |b| (a, b)))
+            .find_map(|pair| self.own_relations.get(&pair).copied())
+    }
+
+    /// Whether person `i` may attack the one of guid `who`, of army `f`:
+    /// as the scripts set it for that person alone, else as any of `f`.
+    fn hostile_to(&self, i: usize, who: Option<u32>, f: &'static str) -> bool {
+        let n = &self.npcs[i];
+        n.faction
+            .and_then(|side| self.own_relation((n.spawn, side), (who, f)))
+            .map_or_else(|| self.hostile(i, f), m2_engine::ai_target::attacks)
+    }
+
     /// Whether person `i` may attack those of army `f` now: by their own
     /// attitude to it once they have perceived one of them, else by their
     /// army's relation.
@@ -8046,18 +8150,29 @@ impl People {
 
     /// Those army `side` is at war with near `at`: people and vehicles,
     /// each with their number, where they are and their `Visibility`.
-    pub fn foes_of(&self, side: &str, at: Vec3) -> Vec<(u32, Vec3, f32)> {
+    pub fn foes_of(&self, side: &'static str, at: Vec3) -> Vec<(u32, Vec3, f32)> {
         let mut foes: Vec<(u32, Vec3, f32)> = self
             .npcs
             .iter()
             .filter(|n| n.alive && n.landed)
-            .filter(|n| n.faction.is_some_and(|f| self.at_war(side, f)))
+            .filter(|n| {
+                n.faction.is_some_and(|f| {
+                    self.own_relation((None, side), (n.spawn, f))
+                        .map_or_else(|| self.at_war(side, f), m2_engine::ai_target::attacks)
+                })
+            })
             .map(|n| (n.shooter, n.chest(), n.ai.visibility))
             .chain(
                 self.vehicle_subjects
                     .iter()
                     .enumerate()
-                    .filter(|(_, v)| self.at_war(side, v.faction))
+                    .filter(|(_, v)| {
+                        self.own_relation((None, side), (v.judged_by, v.faction))
+                            .map_or_else(
+                                || self.at_war(side, v.faction),
+                                m2_engine::ai_target::attacks,
+                            )
+                    })
                     .map(|(i, v)| (VEHICLES + i as u32, v.at, v.visibility)),
             )
             .collect();
@@ -8221,7 +8336,7 @@ impl People {
             .collect();
         for j in near {
             self.perceive(j, side);
-            if self.hostile(j, side) {
+            if self.hostile_to(j, self.npcs[i].spawn, side) {
                 self.npcs[j].heard = Some(by);
             }
         }
@@ -8613,7 +8728,7 @@ impl People {
 
     pub fn enemies(&self, i: usize, j: usize) -> bool {
         match (self.npcs[i].faction, self.npcs[j].faction) {
-            (Some(a), Some(b)) => a != b && self.hostile(i, b),
+            (Some(a), Some(b)) => a != b && self.hostile_to(i, self.npcs[j].spawn, b),
             _ => false,
         }
     }
@@ -8691,7 +8806,7 @@ impl People {
     /// and goes for the one their attack slot settles on
     /// ([`m2_engine::ai_target`]).
     fn war(&mut self, physics: &Physics, threat: Option<Vec3>, dt: f32) {
-        type Subject = (u32, &'static str, Vec3, f32, Arms, usize);
+        type Subject = (u32, &'static str, Vec3, f32, Arms, usize, Option<u32>);
         use m2_engine::ai_target::{LOOKS_PER_FRAME, lane};
         // Each subject's perception lane, by its speed (0x822F1198; how
         // new it is and the record's flags are not kept: taken as old
@@ -8711,6 +8826,7 @@ impl People {
                     n.ai.visibility,
                     arms,
                     lane_of(speed),
+                    n.spawn,
                 ))
             })
             .chain(self.vehicle_subjects.iter().enumerate().map(|(i, v)| {
@@ -8725,6 +8841,7 @@ impl People {
                     v.visibility,
                     arms,
                     lane_of(v.speed),
+                    v.judged_by,
                 )
             }))
             .collect();
@@ -8805,7 +8922,7 @@ impl People {
             let at = self.npcs[i].chest();
             let held = self.npcs[i].slot.who.filter(|&w| w != HER);
             let foe = held.and_then(|w| all.iter().find(|c| c.0 == w));
-            if held.is_some() && foe.is_none_or(|c| !self.hostile(i, c.1)) {
+            if held.is_some() && foe.is_none_or(|c| !self.hostile_to(i, c.6, c.1)) {
                 let n = &mut self.npcs[i];
                 n.slot.clear();
                 n.foe_at = None;
@@ -8855,6 +8972,7 @@ impl People {
                         c.4,
                         due[c.5],
                         c.3,
+                        c.6,
                     )
                 })
                 .filter(|c| c.0 <= c.4 || Some(c.1) == heard || Some(c.1) == shot)
@@ -8867,16 +8985,16 @@ impl People {
             // he is again (the records outlast the attitude).
             let calm: Vec<u32> = seen
                 .iter()
-                .filter(|c| !self.hostile(i, c.3) && known.contains(&c.1))
+                .filter(|c| !self.hostile_to(i, c.8, c.3) && known.contains(&c.1))
                 .map(|c| c.1)
                 .collect();
-            seen.retain(|c| self.hostile(i, c.3));
+            seen.retain(|c| self.hostile_to(i, c.8, c.3));
             let n = &mut self.npcs[i];
             keep.extend(calm);
             let current = n.foe_at.map(|f| f.distance(at));
             let alert = n.alert;
             let hot = n.heat.factor();
-            for (d, who, chest, _, far, arms, fresh, visibility) in seen {
+            for (d, who, chest, _, far, arms, fresh, visibility, _) in seen {
                 let in_slot = n.slot.who == Some(who);
                 n.foe_reach = Some(far);
                 let perceived = shot == Some(who) || heard == Some(who);
@@ -9871,6 +9989,7 @@ impl People {
             npc.swim_speed = paces[1];
             npc.swim_full = m2_engine::on_foot::swim::swim_full(paces[2], paces[3]);
             npc.swim_paces = paces;
+            npc.ai_run |= self.kinds.get(npc.kind).is_some_and(|k| k.ai);
             npc.motion = self
                 .kinds
                 .get(npc.kind)
@@ -10649,6 +10768,20 @@ impl People {
             self.drops.remove(&entity);
         }
         true
+    }
+
+    /// The person of spawn `entity` gets into a vehicle that isn't hers: out
+    /// of play while they ride, in play before or not, and not set out at
+    /// her side as those riding with her are ([`People::aboard`]).
+    pub fn ride_elsewhere(&mut self, physics: &mut Physics, entity: u32, at: Vec3) {
+        self.board(physics, entity, true, at);
+        self.aboard.insert(entity);
+        self.seat_made.insert(entity);
+    }
+
+    /// Whether the scripts have the person of spawn `entity` follow her.
+    pub fn follows_her(&self, entity: u32) -> bool {
+        self.following.contains_key(&entity)
     }
 
     /// The person of spawn `entity` in play and alive, among `npcs`.
@@ -11868,6 +12001,7 @@ impl People {
             npc.listed_spawn = listed;
             if let Some(ai) = s.ai {
                 npc.ai = ai;
+                npc.ai_run = true;
             }
             // Their template's `Health` (a plain VZ soldier's 100 when none
             // speaks for them).
@@ -14429,6 +14563,7 @@ pub(crate) mod tests {
             rig: rig(),
             swim: None,
             motion: None,
+            ai: false,
         }
     }
 
@@ -15037,6 +15172,112 @@ pub(crate) mod tests {
         assert!(foe.z > 20.0, "the rifleman, not the unarmed one: {foe}");
     }
 
+    // ChiCon001's prisoner, placed with a `Visibility` of 0: the guards 15 m
+    // off leave him be, at war with his army or not.
+    #[test]
+    fn guards_never_go_for_a_prisoner_no_one_sees() {
+        let physics = ground();
+        for (visibility, gone_for) in [(90.0, true), (0.0, false)] {
+            let mut people = People::default();
+            for (k, (z, side)) in [(0.0, "All"), (15.0, "Chi")].into_iter().enumerate() {
+                let post = Brain::Post { facing: 0.0 };
+                let mut n = Npc::new(k, &rig(), Vec3::new(0.0, 1.0, z), 0.0, post, Some(1));
+                n.faction = Some(side);
+                n.gun = (k == 0).then(rifle);
+                n.landed = true;
+                n.soldier = false;
+                n.character.position = Vec3::new(0.0, 0.0, z);
+                people.npcs.push(n);
+            }
+            people.npcs[1].ai.visibility = visibility;
+            people.set_relations([(("All", "Chi"), -80.0)].into_iter().collect());
+            for _ in 0..40 {
+                people.war(&physics, None, 0.25);
+                assert!(gone_for || people.npcs[0].foe_at.is_none());
+            }
+            assert_eq!(people.npcs[0].foe_at.is_some(), gone_for, "{visibility}");
+        }
+    }
+
+    /// OilCon002: the scripts set the Venezuelans at 0 to the hostage, who
+    /// is of an army they fight. They leave that one be, and still go for
+    /// the next of that army; set at -100, they go for them too.
+    #[test]
+    fn one_set_at_peace_by_the_scripts_is_left_be() {
+        let physics = ground();
+        let mut people = People::default();
+        for (k, z) in [0.0, 15.0, 30.0].into_iter().enumerate() {
+            let post = Brain::Post { facing: 0.0 };
+            let mut n = Npc::new(k, &rig(), Vec3::new(0.0, 1.0, z), 0.0, post, Some(1));
+            n.faction = Some(if k == 0 { "Vza" } else { "Oil" });
+            n.gun = (k == 0).then(rifle);
+            n.spawn = Some(100 + k as u32);
+            n.landed = true;
+            n.soldier = false;
+            n.character.position = Vec3::new(if k == 2 { 3.0 } else { 0.0 }, 0.0, z);
+            people.npcs.push(n);
+        }
+        people.set_relations([(("Vza", "Oil"), -80.0)].into_iter().collect());
+        let set = |r: f32| HashMap::from([((Regards::Army("Vza"), Regards::One(101)), r)]);
+        let settle = |p: &mut People| {
+            for _ in 0..40 {
+                p.war(&physics, None, 0.25);
+            }
+            p.npcs[0].slot.who
+        };
+        let (hostage, soldier) = (people.npcs[1].shooter, people.npcs[2].shooter);
+        assert_eq!(settle(&mut people), Some(hostage), "the nearest");
+        people.set_own_relations(set(0.0));
+        assert!(!people.enemies(0, 1) && people.enemies(0, 2));
+        assert_eq!(settle(&mut people), Some(soldier));
+        let foes = people.foes_of("Vza", Vec3::ZERO);
+        assert_eq!(foes.iter().map(|f| f.0).collect::<Vec<_>>(), [soldier]);
+        people.set_own_relations(set(-100.0));
+        assert!(people.enemies(0, 1));
+    }
+
+    // OilCon002's kidnappers: Oil is told to leave the van's driver be, so
+    // the van he drives is let alone too, and the next one isn't.
+    #[test]
+    fn a_vehicle_is_judged_by_its_driver() {
+        let physics = ground();
+        let mut people = People::default();
+        let post = Brain::Post { facing: 0.0 };
+        let mut n = Npc::new(0, &rig(), Vec3::Y, 0.0, post, Some(1));
+        n.faction = Some("Oil");
+        n.gun = Some(rifle());
+        n.landed = true;
+        n.soldier = false;
+        people.npcs.push(n);
+        people.set_relations([(("Oil", "Vza"), -80.0)].into_iter().collect());
+        let van = |driver: u32, z: f32| VehicleSubject {
+            faction: "Vza",
+            judged_by: Some(driver),
+            at: Vec3::new(0.0, 1.0, z),
+            visibility: 200.0,
+            armour: 2,
+            threat: m2_engine::ai_target::VEHICLE_THREAT,
+            priority: false,
+            vehicle: None,
+            hint: VEHICLE_HINT,
+            speed: 0.0,
+            row: None,
+        };
+        people.vehicle_subjects = vec![van(7, 30.0), van(8, 60.0)];
+        let settle = |p: &mut People| {
+            for _ in 0..40 {
+                p.war(&physics, None, 0.25);
+            }
+            p.npcs[0].slot.who
+        };
+        assert_eq!(settle(&mut people), Some(VEHICLES), "the nearest");
+        let spared = (Regards::Army("Oil"), Regards::One(7));
+        people.set_own_relations(HashMap::from([(spared, 0.0)]));
+        assert_eq!(settle(&mut people), Some(VEHICLES + 1));
+        let foes = people.foes_of("Oil", Vec3::ZERO);
+        assert_eq!(foes.iter().map(|f| f.0).collect::<Vec<_>>(), [VEHICLES + 1]);
+    }
+
     #[test]
     fn soldiers_see_an_armys_vehicle_from_as_far_as_its_visibility() {
         let physics = ground();
@@ -15051,6 +15292,7 @@ pub(crate) mod tests {
         people.set_relations([(("Vza", "All"), -80.0)].into_iter().collect());
         let truck = |z: f32, visibility: f32| VehicleSubject {
             faction: "All",
+            judged_by: None,
             at: Vec3::new(0.0, 1.0, z),
             visibility,
             armour: 2,
@@ -15097,6 +15339,7 @@ pub(crate) mod tests {
             people.set_relations([(("Vza", "All"), -80.0)].into_iter().collect());
             people.vehicle_subjects = vec![VehicleSubject {
                 faction: "All",
+                judged_by: None,
                 at: Vec3::new(0.0, 1.0, 120.0),
                 visibility: 300.0,
                 armour: 2,
@@ -15495,6 +15738,7 @@ pub(crate) mod tests {
         people.set_relations([(("Vza", "All"), -80.0)].into_iter().collect());
         people.vehicle_subjects = vec![VehicleSubject {
             faction: "All",
+            judged_by: None,
             at,
             visibility: 300.0,
             armour: 2,
@@ -15540,6 +15784,7 @@ pub(crate) mod tests {
         people.set_relations([(("Vza", "All"), -80.0)].into_iter().collect());
         people.vehicle_subjects = vec![VehicleSubject {
             faction: "All",
+            judged_by: None,
             at: Vec3::new(0.0, 1.0, 120.0),
             visibility: 300.0,
             armour: 2,
@@ -17155,6 +17400,33 @@ pub(crate) mod tests {
         assert!(!people.killed.contains(&11), "they come in, as a body");
     }
 
+    // OilCon002's hostage, told into the kidnappers' van as he is made and
+    // before he is in play; the nightly's officer, on foot by his
+    // helicopter: each was set down at her side 15 s later.
+    #[test]
+    fn those_in_a_vehicle_not_hers_are_not_set_down_with_her() {
+        let mut physics = ground();
+        let mut people = People::default();
+        people.npcs.push(Npc::new(
+            0,
+            &rig(),
+            Vec3::ZERO,
+            0.0,
+            Brain::Post { facing: 0.0 },
+            Some(4),
+        ));
+        people.active.insert(4);
+        for g in [4, 5] {
+            people.ride_elsewhere(&mut physics, g, Vec3::ZERO);
+        }
+        assert!(people.npcs.is_empty());
+        assert!(people.aboard().is_empty());
+        for g in [4, 5] {
+            assert!(people.set_out(g, Vec3::X, false));
+            assert_eq!(people.put_at(g), Some(Vec3::X));
+        }
+    }
+
     // `Object.Remove` of a person the scripts made (the paratrooper
     // shedding his chute): he goes from play and does not come again.
     #[test]
@@ -17583,6 +17855,78 @@ pub(crate) mod tests {
         }
         let p = npc.character.position;
         assert!((p.z - 10.0).abs() < 0.5 && p.x.abs() < 0.1, "{p}");
+    }
+
+    // Moved over deep water, or falling into it from a height, they hung in
+    // the air over it: the hold that stops a walk at the water's edge took
+    // them back each step. They fall in, and one the game runs dies there.
+    #[test]
+    fn one_in_the_air_over_deep_water_falls_in() {
+        let mut physics = ground();
+        physics.set_water(4.0);
+        let mut rng = Rng::default();
+        for over in [0.1, 2.0, 20.0] {
+            for ai_run in [true, false] {
+                let mut npc = Npc::new(
+                    0,
+                    &rig(),
+                    Vec3::new(0.0, 4.0 + over, 0.0),
+                    0.0,
+                    Brain::Post { facing: 0.0 },
+                    Some(1),
+                );
+                npc.landed = true;
+                npc.ai_run = ai_run;
+                for _ in 0..60 * 5 {
+                    npc.update(&physics, &mut rng, None, 1.0 / 60.0);
+                }
+                assert_eq!(npc.swimming() && npc.alive, !ai_run, "{over} {ai_run}");
+                assert_eq!(npc.alive, !ai_run, "{over} {ai_run}");
+            }
+        }
+    }
+
+    // The 360's rule (0x8217C4A8; seen in Xenia at OilCon020's dock): one
+    // the game runs dies as they start to swim, at full health, and it is
+    // nobody's kill; one without an `Ai` record in the same water swims
+    // on. In water they can stand in, neither is hurt.
+    #[test]
+    fn one_the_game_runs_dies_out_of_their_depth_and_one_it_does_not_swims() {
+        let mut physics = ground();
+        let mut rng = Rng::default();
+        let mut run = |physics: &Physics, ai_run: bool| {
+            let mut npc = Npc::new(
+                0,
+                &rig(),
+                Vec3::new(0.0, 0.1, 0.0),
+                0.0,
+                Brain::Post { facing: 0.0 },
+                Some(1),
+            );
+            npc.landed = true;
+            npc.ai_run = ai_run;
+            for _ in 0..60 * 2 {
+                npc.update(physics, &mut rng, None, 1.0 / 60.0);
+            }
+            npc
+        };
+        physics.set_water(5.0);
+        let his = run(&physics, true);
+        assert!(!his.alive && his.hp <= 0.0 && his.died);
+        assert!(!his.killed_by_her && !his.hurt_by_her);
+        let other = run(&physics, false);
+        assert!(other.alive && other.swimming() && other.hp == other.most_hp);
+        physics.set_water(0.4);
+        for ai_run in [true, false] {
+            let wades = run(&physics, ai_run);
+            assert!(wades.alive && !wades.swimming(), "{ai_run}");
+        }
+        // Kept from dying by the scripts, the kill leaves them the floor.
+        physics.set_water(5.0);
+        let mut npc = run(&physics, false);
+        (npc.ai_run, npc.unkillable) = (true, true);
+        npc.update(&physics, &mut rng, None, 1.0 / 60.0);
+        assert!(npc.alive && npc.hp == UNKILLABLE_FLOOR);
     }
 
     #[test]

@@ -325,6 +325,9 @@ pub struct Game {
     /// name ([`crate::ride`]); while she rides any other, or none is
     /// given, she sits at the wheel.
     pub ride: Option<(usize, u32)>,
+    /// The seat (its `SeatLink` name) she sat down in before she slid over
+    /// to the one she has, until the scripts are told of it.
+    pub slid_from: Option<u32>,
     /// The vehicle and turret ([`m2_engine::vehicle::VehicleSpec::aimers`])
     /// her seat aimed last frame; let go, it turns back to centre.
     pub aimed: Option<(usize, usize)>,
@@ -724,6 +727,7 @@ impl Game {
             social: Default::default(),
             climb: None,
             ride: None,
+            slid_from: None,
             aimed: None,
             stow: None,
             boarding: None,
@@ -1987,6 +1991,7 @@ impl Game {
                                     self.boarding = Some(boarding);
                                 }
                                 self.ride = b.seat.map(|s| (*i, s));
+                                self.slid_from = b.slid_from;
                                 let v = &scene.vehicles[*i];
                                 self.onto_deck = crate::ride::boards_onto_deck(
                                     crate::ride::Ride::of(v),
@@ -3217,8 +3222,10 @@ impl Game {
             .filter_map(|(_, v)| {
                 let faction = v.army()?;
                 let at = physics?.vehicle_transform(v.id?)?;
+                let drivers = &self.scene.people.vehicle_drivers;
                 Some(crate::npc::VehicleSubject {
                     faction,
+                    judged_by: v.guid.map(|g| drivers.get(&g).copied().unwrap_or(g)),
                     at: at.transform_point3(Vec3::Y),
                     visibility: v.spec.tuning.visibility.unwrap_or(200.0),
                     armour: v.spec.tuning.armour.unwrap_or(1),

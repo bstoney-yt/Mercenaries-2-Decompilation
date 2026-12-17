@@ -959,6 +959,17 @@ impl Goal {
             _ => false,
         }
     }
+
+    /// The same mark to reach as `old`, but at a place she may be there
+    /// for the one and not the other ([`ARRIVE`]).
+    fn elsewhere(&self, old: &Goal) -> bool {
+        match (self, old) {
+            (Goal::Reach { target: a, at }, Goal::Reach { target: b, at: was }) => {
+                a == b && at.distance(*was) > ARRIVE
+            }
+            _ => false,
+        }
+    }
 }
 
 /// The way she is going ([`Route`]): when it was planned, and whether
@@ -1029,6 +1040,16 @@ pub fn keep_goal(keep: &[Keep], here: Vec3, goal: Vec3) -> Vec3 {
     let back = (inside - KEEP_MARGIN).max(0.0);
     let out = here + dir * back;
     Vec3::new(out.x, goal.y, out.z)
+}
+
+/// Where she heads circling `at`, `a` radians round it, from `here`: not
+/// out of her bounds, which leave her less room than the circle takes
+/// ([`KEEP_MARGIN`]). `None` with no way on inside them: she stands till the
+/// circle comes round, as heading for her own spot is heading due north
+/// (the `region` scene's check on 2dbcd4da: out over the north edge).
+fn circle_spot(keep: &[Keep], here: Vec3, at: Vec3, a: f32) -> Option<Vec3> {
+    let spot = keep_goal(keep, here, at + Vec3::new(a.sin(), 0.0, a.cos()) * CIRCLE);
+    ((spot - here).with_y(0.0).length() > 0.1).then_some(spot)
 }
 
 /// Where to go to be in `region` when its marker stands at `at`: the
@@ -1150,6 +1171,10 @@ pub struct Autoplay {
     /// Every region she has been kept within this contract (by guid): an
     /// "enter" watch on one of these is a boundary to go back into.
     pub boundaries: std::collections::HashSet<u32>,
+    /// Regions the scripts first waited for her to come into: places where
+    /// something starts, which end it as she leaves, no bounds of hers
+    /// ([`Autoplay::sort_regions`]).
+    triggers: std::collections::HashSet<u32>,
     /// The objects the scripts wait to die, and where (what they score).
     pub death_watched: Vec<(u32, Vec3)>,
     /// Seconds standing still at the wheel on its side or its roof.
@@ -1734,6 +1759,16 @@ impl Autoplay {
             self.way = None;
             self.gunning = 0.0;
             self.drive_hops = 0;
+        }
+        // The same mark, but another place to stand for it (out from the
+        // outpost's point to where she throws the smoke): not there yet,
+        // or she goes round it without ever stepping on it (nightly 12-16:
+        // ChiCon050 went round her spot for 770 s, one man short, and
+        // never called the soldiers in again).
+        if let (Some((new, _)), Some(old)) = (&chosen, &self.goal)
+            && new.elsewhere(old)
+        {
+            self.arrived = None;
         }
         self.goal = chosen.map(|c| c.0);
         // Got out to deliver; back into a vehicle while the delivery still
@@ -2359,6 +2394,31 @@ impl Autoplay {
     }
 
     /// What to do next, and words for the log.
+    /// The regions she is to keep within, of those the scripts watch her
+    /// leave (`exits`) and come into (`entries`): the bounds of her contract
+    /// are watched on "exit" from the first (`MrxMissionBoundary`,
+    /// `MrxShootingGallery`), and on "enter" only once she has left them;
+    /// those are gone back into. One watched on "enter" first only starts
+    /// something: AllCon002's `Reg_AllCon002_Strikes` brings the Chinese
+    /// airstrikes down on her while she is in it and calls them off as she
+    /// leaves. Kept in it on the 12-15 nightly, she stood at its edge, short
+    /// of the launchers, till Caracas fell, twice.
+    pub fn sort_regions(&mut self, exits: Vec<Keep>, entries: Vec<Keep>) -> Vec<Keep> {
+        let mut keep: Vec<Keep> = exits
+            .into_iter()
+            .filter(|k| !self.triggers.contains(&k.guid))
+            .collect();
+        self.boundaries.extend(keep.iter().map(|k| k.guid));
+        for k in entries {
+            if !self.boundaries.contains(&k.guid) {
+                self.triggers.insert(k.guid);
+            } else if !keep.iter().any(|h| h.guid == k.guid) {
+                keep.push(k);
+            }
+        }
+        keep
+    }
+
     /// The goal chosen (`chosen`), by way of the HQ's exit when she is in
     /// an HQ and it is outside ([`hq_leg`]).
     fn by_hq_exit(&self, here: Vec3, chosen: (Goal, String)) -> (Goal, String) {
@@ -3315,12 +3375,13 @@ impl Autoplay {
             // from the drop-off 3400 s, the executive wanted within 6 m).
             if let Some((_, since)) = self.waiting.filter(|w| w.0 == m.target)
                 && !(m.kind == "deliverable" && !followers.is_empty())
-                // Nor with the scripts' delivery for it held: what is
-                // wanted there is called in, not driven (#1453's OilCon002
-                // check: the listening post came to rest outside its place
-                // and she was given another, but got in and out of a truck
-                // 32 m off, out of reach to call it in, for 950 s).
-                && !(m.kind == "deliverable" && held_delivery(game).is_some())
+                // Nor where nothing is named to be brought yet: no vehicle
+                // counts there, and what is wanted is called in from close
+                // by (OilCon002's listening posts: #1453's check got in and
+                // out of a truck 32 m off for 950 s, and at post A, the
+                // call-in taken back as she drove out of its region, she did
+                // it again 28 m off for 600 s).
+                && !(m.kind == "deliverable" && nothing_to_bring(&self.deliveries, m.target))
                 && self.clock - since > TAKE_AFTER
                 && let Some(i) = vehicles
                     .iter()
@@ -3751,7 +3812,10 @@ impl Autoplay {
                 return Intent::default();
             }
             let a = (self.clock - since) * 0.6;
-            target = at + Vec3::new(a.sin(), 0.0, a.cos()) * CIRCLE;
+            match circle_spot(&self.keep, here, at, a) {
+                Some(spot) => target = spot,
+                None => return Intent::default(),
+            }
         }
         let Some(p) = game.scene.player.as_ref() else {
             return Intent::default();
@@ -3984,6 +4048,10 @@ impl Autoplay {
         // (PirCon004 round 72: a car crossing her road at speed wrecked
         // the organ truck, 35.9 m/s closing); in a boat too (GurCon003
         // round 81: a pleasure boat wrecked her race boat, 34.8 m/s).
+        // Not to one whose crew fights her: it keeps crossing her way, and
+        // stopping for it is what it is after (nightly 12-15: OilCon020's
+        // gun truck braked 14 times in 30 s for the jeep shooting at it and
+        // was wrecked, OilCon003's 9 times).
         if (laden || boat)
             && let Some(j) = crossing(game, i, m)
         {
@@ -6526,15 +6594,29 @@ impl Autoplay {
         true
     }
 
-    fn hop(&mut self, game: &mut Game, at: Vec3, stuck: f32) {
+    /// The vehicle she is going to get into, if she is.
+    pub fn going_for(&self) -> Option<usize> {
+        match self.goal {
+            Some(Goal::Board(i)) => Some(i),
+            _ => None,
+        }
+    }
+
+    pub fn hop(&mut self, game: &mut Game, at: Vec3, stuck: f32) {
         let from = game.focus();
         // Not back where the last hop started from where it ended: the
         // way she heads for can't be got to from here, so the next road
-        // point is hers instead of a hop.
+        // point is hers instead of a hop. With no road point to go on to she
+        // does hop back: nightly 12-15's VzaCon001 was put down wedged in
+        // the rocks and, the hop back refused every 20 s, stood there 634 s.
+        let road_on = self
+            .road_way
+            .as_ref()
+            .is_some_and(|r| r.head.is_some_and(|i| i < r.points.len()));
         let flat_to = from
             + (at - from).with_y(0.0).normalize_or_zero()
                 * (at - from).with_y(0.0).length().min(HOP);
-        if let Some((a, b)) = oscillation(&self.hops, from, flat_to) {
+        if let Some((a, b)) = oscillation(&self.hops, from, flat_to, road_on) {
             eprintln!(
                 "autoplay {:.1} s: stalled: oscillating between {a:.1} and {b:.1} ({} hops): no hop back; the next road point instead",
                 self.clock,
@@ -6565,6 +6647,13 @@ impl Autoplay {
         {
             to = from + (from - t).with_y(0.0).normalize_or(Vec3::X) * (-room).min(HOP);
         }
+        // The ride she is after, if she is a hop from it.
+        let by_ride = match self.goal {
+            Some(Goal::Board(i)) => vehicle_at(game, i)
+                .filter(|m| m.w_axis.truncate().distance(from) < HOP)
+                .map(|_| i),
+            _ => None,
+        };
         let (Some(world), Some(p)) = (&mut game.scene.world, &mut game.scene.player) else {
             return;
         };
@@ -6633,7 +6722,23 @@ impl Autoplay {
                     .find(|&t| clear(&world.physics, t));
                 match nearer {
                     Some(t) => to = t,
+                    // The ride she is after has its door there: another
+                    // ride (nightly 12-15: GurCon001 tried for 90 s at a gun
+                    // truck whose door she had no room to stand at, and ran
+                    // out of time 670 m short of her target).
                     None => {
+                        if let Some(i) = by_ride
+                            && !self.left_rides.contains(&i)
+                        {
+                            eprintln!(
+                                "autoplay {:.1} s: no room to stand at the {}'s door: left",
+                                self.clock, game.scene.vehicles[i].spec.label
+                            );
+                            self.left_rides.push(i);
+                            self.goal = None;
+                            self.fresh_headway();
+                            return;
+                        }
                         eprintln!(
                             "autoplay {:.1} s: no headway for {stuck:.0} s at {from:.1} ({}): no clear ground to hop to toward {to:.1}; the next road point instead",
                             self.clock, self.what
@@ -7135,6 +7240,15 @@ fn may_strike(denied: &[u32], target: u32) -> bool {
     !denied.contains(&target)
 }
 
+/// Whether the delivery to place `dest` names nothing to bring there as
+/// yet. A place with no delivery read isn't known to.
+fn nothing_to_bring(deliveries: &[Delivery], dest: u32) -> bool {
+    deliveries
+        .iter()
+        .find(|d| d.dest == dest)
+        .is_some_and(|d| d.targets.is_empty())
+}
+
 /// The scripts' delivery she holds to call in at a place, if any.
 fn held_delivery(game: &Game) -> Option<String> {
     game.support.entries().into_iter().find_map(|e| match e {
@@ -7321,8 +7435,15 @@ fn parked_near(game: &Game, i: usize, pos: Vec3) -> Vec<(Vec2, Vec2)> {
         .collect()
 }
 
-/// Whether a vehicle other than `i` (whose place is `m`) going faster
-/// than [`PARKED_SPEED`] comes within [`CROSS_CLOSE`] of it in the next
+/// Whether any of `crew` (each one's seat and human template) is of a
+/// faction that `fights` her.
+fn crew_fights(crew: &[(String, String)], fights: impl Fn(&str) -> bool) -> bool {
+    crew.iter()
+        .any(|(_, who)| crate::npc::faction_of(who).is_some_and(&fights))
+}
+
+/// Whether a vehicle other than `i` (whose place is `m`), its crew not
+/// fighting her, going faster than [`PARKED_SPEED`] comes within [`CROSS_CLOSE`] of it in the next
 /// [`CROSS_SECONDS`], each going on as it goes, where it would meet it
 /// ahead of it.
 fn crossing(game: &Game, i: usize, m: Mat4) -> Option<usize> {
@@ -7339,7 +7460,8 @@ fn crossing(game: &Game, i: usize, m: Mat4) -> Option<usize> {
             return false;
         };
         let theirs = physics.vehicle_velocity(id).with_y(0.0);
-        if theirs.length() < PARKED_SPEED {
+        let fights = |f: &str| game.scene.people.fights_for(f);
+        if theirs.length() < PARKED_SPEED || crew_fights(&v.crew, fights) {
             return false;
         }
         let d = t.w_axis.truncate().with_y(0.0) - here;
@@ -8215,8 +8337,12 @@ fn next_head(way: &[Vec3], pos: Vec3, head: Option<usize>, skip: bool) -> usize 
 
 /// Whether a hop from `from` to `to` would undo the last one (`hops`:
 /// from, to): back within [`OSCILLATE_NEAR`] of where it started, from
-/// within that of where it ended. The two places, if so.
-fn oscillation(hops: &[(Vec3, Vec3)], from: Vec3, to: Vec3) -> Option<(Vec3, Vec3)> {
+/// within that of where it ended. The two places, if so; `None` without a
+/// road point to go on to instead (`road_on`).
+fn oscillation(hops: &[(Vec3, Vec3)], from: Vec3, to: Vec3, road_on: bool) -> Option<(Vec3, Vec3)> {
+    if !road_on {
+        return None;
+    }
     let flat = |a: Vec3, b: Vec3| (a - b).with_y(0.0).length();
     let &(a, b) = hops.last()?;
     (flat(to, a) < OSCILLATE_NEAR && flat(from, b) < OSCILLATE_NEAR).then_some((a, b))
@@ -8367,6 +8493,24 @@ impl Delivery {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn no_vehicle_is_for_a_place_with_nothing_named_to_bring() {
+        let to = |dest, targets| Delivery {
+            dest,
+            at: Vec3::ZERO,
+            radius: Some(10.0),
+            xz: false,
+            quota: 1,
+            targets,
+            of_her: false,
+            enter: None,
+        };
+        let found = [to(1, Vec::new()), to(2, vec![(7, Vec3::X, None)])];
+        assert!(nothing_to_bring(&found, 1), "a post still to be called in");
+        assert!(!nothing_to_bring(&found, 2), "a truck to be driven there");
+        assert!(!nothing_to_bring(&found, 3), "no delivery read");
+    }
 
     #[test]
     fn a_load_for_a_place_is_told_from_soldiers_and_strikes() {
@@ -8598,6 +8742,21 @@ mod tests {
         a.in_hq = false;
         assert!(a.by_hq_exit(here, talk.clone()).0.same(&talk.0));
     }
+    /// The outpost's point, then her throwing spot for it: the same goal,
+    /// but elsewhere; a mark that moved a step isn't.
+    #[test]
+    fn the_same_mark_at_another_place_is_elsewhere() {
+        let reach = |target, z| Goal::Reach {
+            target,
+            at: Vec3::new(-1995.1, -14.0, z),
+        };
+        let point = reach(0xf1154, 75.0);
+        let spot = reach(0xf1154, 94.7);
+        assert!(spot.same(&point) && spot.elsewhere(&point));
+        assert!(!reach(0xf1154, 75.5).elsewhere(&point));
+        assert!(!reach(0xf1155, 94.7).elsewhere(&point));
+        assert!(!Goal::Hold.elsewhere(&point));
+    }
     // Ordinary actions are unchanged: a reach of USE_FROM or more is
     // waited on from 2.5 m, as before, and an offer far off (a person
     // walking) is still taken.
@@ -8609,6 +8768,69 @@ mod tests {
             matches!(use_step(3.0, 4.0, false, false), UseStep::CloseIn(a) if (a - USE_FROM * 0.6).abs() < 1e-6)
         );
         assert_eq!(use_step(3.5, 4.0, true, false), UseStep::Press);
+    }
+
+    #[test]
+    fn circling_a_place_she_stays_inside_her_bounds() {
+        let h = 8.0;
+        let keep = [Keep {
+            guid: 1,
+            region: m2_assets::region::Region {
+                flags: 0,
+                unk_0x04: 0,
+                corners: vec![[-h, -h], [h, -h], [h, h], [-h, h]],
+            },
+            centre: [0.0, 0.0],
+            yaw: 0.0,
+        }];
+        // Her place by a corner, 3 m from both edges; a minute at a run,
+        // 6 m/s, as `walk` has her go round it.
+        let at = Vec3::new(-5.0, 0.0, 5.0);
+        let (mut here, mut stood) = (at, 0);
+        for k in 0..3600 {
+            let t = k as f32 / 60.0;
+            match circle_spot(&keep, here, at, t * 0.6) {
+                Some(to) => here += (to - here).normalize() * 0.1,
+                None => stood += 1,
+            }
+            assert!(keep[0].holds(here), "out at {here} after {t:.1} s");
+        }
+        assert!(stood > 0 && stood < 3600, "stood {stood} steps of 3600");
+        // Without bounds she circles as ever.
+        let free = circle_spot(&[], at, at, 0.0).unwrap();
+        assert!((free.distance(at) - CIRCLE).abs() < 1e-3);
+    }
+
+    // AllCon002's airstrike region is watched on "enter", then on "exit"
+    // while she is in it: she may leave it. PmcCon018's bounds are watched
+    // on "exit" first: kept, and gone back into once left.
+    #[test]
+    fn a_region_first_waited_for_is_no_boundary() {
+        let region = |guid| Keep {
+            guid,
+            region: m2_assets::region::Region {
+                flags: 0,
+                unk_0x04: 0,
+                corners: Vec::new(),
+            },
+            centre: [0.0, 0.0],
+            yaw: 0.0,
+        };
+        let guids = |k: Vec<Keep>| k.iter().map(|k| k.guid).collect::<Vec<_>>();
+        let (strikes, bounds) = (0x134dcb, 0x1400f3);
+        let mut auto = Autoplay::default();
+        assert_eq!(
+            guids(auto.sort_regions(vec![region(bounds)], vec![region(strikes)])),
+            [bounds]
+        );
+        assert_eq!(
+            guids(auto.sort_regions(vec![region(bounds), region(strikes)], vec![])),
+            [bounds]
+        );
+        assert_eq!(
+            guids(auto.sort_regions(vec![region(strikes)], vec![region(bounds)])),
+            [bounds]
+        );
     }
 
     // b3r: stuck driving against a building at the start, she passed 40
@@ -8751,11 +8973,19 @@ mod tests {
         let a = Vec3::new(2872.4, 16.3, -1493.4);
         let b = Vec3::new(2851.3, 18.3, -1506.9);
         let hops = [(a, b)];
-        assert_eq!(oscillation(&hops, b, a), Some((a, b)));
-        assert_eq!(oscillation(&hops, b, b + Vec3::new(0.0, 0.0, 25.0)), None);
-        assert_eq!(oscillation(&[], b, a), None);
+        assert_eq!(oscillation(&hops, b, a, true), Some((a, b)));
+        assert_eq!(
+            oscillation(&hops, b, b + Vec3::new(0.0, 0.0, 25.0), true),
+            None
+        );
+        assert_eq!(oscillation(&[], b, a, true), None);
+        // Off the road there is nothing to do instead: back she hops.
+        assert_eq!(oscillation(&hops, b, a, false), None);
         // From somewhere else, back to A: not the same to and fro.
-        assert_eq!(oscillation(&hops, b + Vec3::new(30.0, 0.0, 0.0), a), None);
+        assert_eq!(
+            oscillation(&hops, b + Vec3::new(30.0, 0.0, 0.0), a, true),
+            None
+        );
     }
 
     // She takes to the road beyond ROAD_FROM and, once on it, keeps to it
@@ -9160,6 +9390,18 @@ mod tests {
         // One on its way or just called: she watches it come down.
         assert_eq!(strike_wait(914.0, true, false, false), StrikeWait::Watch);
         assert_eq!(strike_wait(914.0, false, true, true), StrikeWait::Watch);
+    }
+
+    // Nightly 12-15's OilCon020: the Venezuelans' jeep after her truck isn't
+    // given way to; traffic and an empty vehicle rolling by are.
+    #[test]
+    fn a_crew_that_fights_her_is_told_from_traffic() {
+        let crew = |who: &str| vec![("seat_driver".to_owned(), who.to_owned())];
+        let vza = |f: &str| f == "Vza";
+        assert!(crew_fights(&crew("VZ Soldier"), vza));
+        assert!(!crew_fights(&crew("Chinese Tank Commander"), vza));
+        assert!(!crew_fights(&crew("Civilian"), vza));
+        assert!(!crew_fights(&[], vza));
     }
 
     #[test]

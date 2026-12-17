@@ -867,14 +867,16 @@ impl Player {
                 self.leap = Leap::No;
             }
             // Out when the ground holds the swim shape more than its
-            // radius above the water (0x821715F8).
+            // radius above the water (0x821715F8), and only where her
+            // standing capsule fits: 0x82178110 tries it first (0x8217C870)
+            // and leaves her swimming when it doesn't.
             Some(s)
                 if on_foot::swim::leaves_water(
                     self.character.grounded,
                     at.y,
                     self.character.radius,
                     water,
-                ) =>
+                ) && physics.room_to_stand(&self.character, s.stand) =>
             {
                 eprintln!("player: in her depth ({depth:.1} m) at {at:.1}: she stands");
                 self.character.height = s.stand;
@@ -1542,6 +1544,17 @@ impl Player {
     /// In a jump or a fall, its landing included.
     pub fn leaping(&self) -> bool {
         self.leap != Leap::No
+    }
+
+    /// Put in the water at `at`, swimming: where a check starts her
+    /// ([`crate::low_roof_check`]).
+    pub fn swim_at(&mut self, at: Vec3) {
+        self.character.position = at;
+        self.character.velocity = Vec3::ZERO;
+        let stand = self.swim.map_or(self.character.height, |s| s.stand);
+        self.character.height = 2.0 * self.character.radius + 0.1;
+        self.swim = Some(Swim { since: 0.0, stand });
+        self.leap = Leap::No;
     }
 
     pub fn drop_at(&mut self, at: Vec3) {
@@ -4290,6 +4303,43 @@ mod tests {
             p.update(&physics, Intent::default(), dt);
         }
         assert!((p.character.position.y - 12.0).abs() < 0.05);
+    }
+
+    // Out of the water onto a ledge under a quay too low to stand under
+    // (GurCon005: stood up there, her head in the quay, and never moved
+    // again): she swims on until she is out from under it, then stands.
+    #[test]
+    fn under_a_low_roof_she_stays_swimming_until_she_can_stand() {
+        let mut physics = ground();
+        physics.set_water(9.5);
+        // The quay's underside 1.5 m over the ledge, to 3 m before her.
+        physics.add_static(
+            StaticKey::Cell(2),
+            &CollisionShape::cuboid(Vec3::new(3.0, 0.5, 3.0)),
+            Vec3::new(0.0, 12.0, 0.0),
+            Quat::IDENTITY,
+        );
+        physics.step(1.0 / 60.0);
+        let dt = 1.0 / 60.0;
+        let mut p = Player::new(0.0, 0.0, 0.0, None);
+        for _ in 0..usize::from(SETTLED) + 1 {
+            p.update(&physics, Intent::default(), dt);
+        }
+        let tall = p.character.height;
+        p.swim_at(Vec3::new(0.0, 10.05, 0.0));
+        let forward = Intent {
+            movement: Vec2::Y,
+            ..Intent::default()
+        };
+        for _ in 0..60 * 5 {
+            p.update(&physics, forward, dt);
+            if p.character.position.z < 2.9 {
+                assert!(p.swimming(), "{}", p.character.position);
+            }
+        }
+        assert!(!p.swimming(), "{}", p.character.position);
+        assert_eq!(p.character.height, tall);
+        assert!(p.character.position.z > 4.0, "{}", p.character.position);
     }
 
     // A pillar 2 m behind her, its side 0.1 m off the line from her head

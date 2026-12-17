@@ -266,7 +266,7 @@ def run(args) -> int:
     exe = Path(args.xenia)
     pad = Pad()
     xl = out / "xenia.log"
-    # The A2000 (gpu.lock's GPU) by name: Xenia's default adapter is DXGI index 0, the P2000 since 2026-12-13.
+    # The A2000 (gpu.lock's GPU) by name, counted in Xenia's own adapter order (see xenia_adapter.py).
     adapter = [] if any(x.startswith("--d3d12_adapter") for x in args.extra) else [f"--d3d12_adapter={__import__('xenia_adapter').index()}"]
     cmd = [str(exe), "--gpu=d3d12", "--fullscreen=false", "--hid=xinput", f"--log_file={xl}"] + args.extra + adapter + [args.game]
     env = dict(os.environ)
@@ -276,6 +276,22 @@ def run(args) -> int:
         cmd.insert(1, "--apu=sdl")
     p = subprocess.Popen(cmd, cwd=exe.parent, env=env, creationflags=0x00000080)  # HIGH_PRIORITY_CLASS
     say(f"xenia pid {p.pid}: {' '.join(cmd[1:])}")
+    # Xenia logs "DXGI adapter: <name>"; any other adapter than the wanted one ends this Xenia before the route starts.
+    want = os.environ.get("XENIA_ADAPTER_NAME", "RTX A2000")
+    t_a = time.time()
+    while time.time() - t_a < 60 and p.poll() is None:
+        try:
+            ln = next((x for x in xl.read_text(errors="replace").splitlines() if "DXGI adapter" in x), None)
+        except OSError:
+            ln = None
+        if ln:
+            if want not in ln:
+                say(f"WRONG ADAPTER, killing xenia pid {p.pid}: {ln.strip()} (wanted {want})")
+                p.kill()
+                raise SystemExit(f"xenia started on the wrong adapter: {ln.strip()}")
+            say(f"adapter ok: {ln.strip()}")
+            break
+        time.sleep(0.5)
     xe = Xenia(exe, exe.parent / "screenshots")
     xe.find_window(p.pid)
     say(f"window {xe.hwnd:#x} screenshot menu item {xe.shot_id}")

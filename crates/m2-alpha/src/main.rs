@@ -52,6 +52,7 @@ mod action_prompt;
 #[cfg(target_os = "android")]
 mod android;
 mod autoplay;
+mod autoplay_check;
 mod bench;
 mod binoculars;
 mod blip;
@@ -73,6 +74,7 @@ mod disguise;
 mod display;
 mod drop_zones;
 mod drops;
+mod drown_check;
 mod entrance_marker;
 mod errlog;
 mod flicker;
@@ -95,6 +97,7 @@ mod jump_check;
 mod keytable;
 mod ladders;
 mod loading;
+mod low_roof_check;
 mod marker_models;
 mod mines;
 mod mission;
@@ -406,6 +409,9 @@ struct Options {
     /// `--ditch-check`: (turns on --drive) out of her car at 18 m/s and
     /// what she plays on foot after ([`ditch_check`]).
     ditch_check: bool,
+    /// `--autoplay-check <scene>`: (some turn on --drive) one of the
+    /// autoplayer's rules in a spawned scene ([`autoplay_check`]).
+    autoplay_check: Option<String>,
     /// `--stagger-check`: her stagger's exemptions ([`stagger_check`]).
     stagger_check: bool,
     /// `--disguise-check`: her vehicle disguise and a run-over
@@ -457,6 +463,10 @@ struct Options {
     look_pickup: Option<f32>,
     mission: bool,
     mission_drivers: Vec<(String, String)>,
+    /// `--answer-prompts`: with `--mission` and no `--autoplay`, the
+    /// prompts of a hijack the scripts play are answered at once, for a
+    /// test scene.
+    answer_prompts: bool,
     /// Every hijackable vehicle is crewed by this human template, to test
     /// hijacking ([`hijack`]) before the island's vehicles have crews.
     hijack_crew: Option<String>,
@@ -547,6 +557,11 @@ struct Options {
     walk_seconds: Option<f32>,
     /// `--jump-check`: her feet at take-off ([`jump_check`]).
     jump_check: bool,
+    /// `--low-roof-check`: swum in under a quay ([`low_roof_check`]).
+    low_roof_check: bool,
+    /// `--drown-check` with `--mission --skip-to OilCon020`: who dies in
+    /// deep water and who swims ([`drown_check`]).
+    drown_check: bool,
     /// `--walk-check`: steps lost with the stick held ([`walk_check`]).
     walk_check: bool,
     /// `--knock-nearest <s>` with `--screenshot` on foot: that many
@@ -580,6 +595,9 @@ struct Options {
     /// `--sat-blip-check`: the satellite bomb's radar square on and off by
     /// the game's own scripts ([`mission::SatBlipCheck`]).
     sat_blip_check: bool,
+    /// `--spawn-height-check`: the height the scripts' pursuit helicopters
+    /// start at ([`mission::SpawnHeightCheck`]).
+    spawn_height_check: bool,
     /// `--check-shots <s>,<s>...` with `--screenshot` on foot: the scene
     /// is pictured at those seconds in too (`<out>-at<s>.ppm`).
     check_shots: Vec<f32>,
@@ -1301,6 +1319,9 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
                     std::fs::read_to_string(&path).with_context(|| format!("reading {path}"))?;
                 o.mission_drivers.push((path, code));
             }
+            // A hijack's prompts answered at once without --autoplay, for a
+            // test scene.
+            "--answer-prompts" => o.answer_prompts = true,
             "--support" => o.support.push(value()?),
             "--cheat-check" => o.cheat_check = true,
             "--console-cheat-check" => o.console_cheat_check = true,
@@ -1446,6 +1467,17 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
                 o.ditch_check = true;
                 o.drive = true;
             }
+            "--autoplay-check" => {
+                let scene = value()?.to_ascii_lowercase();
+                let Some(drives) = autoplay_check::at_the_wheel(&scene) else {
+                    anyhow::bail!(
+                        "--autoplay-check expects one of {:?}",
+                        autoplay_check::SCENES.map(|s| s.0)
+                    );
+                };
+                o.autoplay_check = Some(scene);
+                o.drive |= drives;
+            }
             "--gravity-check" => {
                 o.gravity_check = true;
                 o.drive = true;
@@ -1493,6 +1525,8 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
             "--gates" => o.gates = true,
             "--marker-test" => o.marker_test = true,
             "--jump-check" => o.jump_check = true,
+            "--low-roof-check" => o.low_roof_check = true,
+            "--drown-check" => o.drown_check = true,
             "--walk-check" => o.walk_check = true,
             "--walk-seconds" => o.walk_seconds = Some(value()?.parse()?),
             "--part-destroy-check" => {
@@ -1501,6 +1535,10 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
             }
             "--sat-blip-check" => {
                 o.sat_blip_check = true;
+                o.mission = true;
+            }
+            "--spawn-height-check" => {
+                o.spawn_height_check = true;
                 o.mission = true;
             }
             "--check-building-damage" => {
@@ -3390,12 +3428,25 @@ fn render_frame(
     hud: Option<&mut ui::Hud>,
     world: bool,
 ) -> anyhow::Result<()> {
+    let focus = game.focus();
+    render_around(backend, game, focus, (fov, aspect), hud, world)
+}
+
+/// As [`render_frame`], the world streamed in round `focus` whatever the
+/// camera sees.
+fn render_around(
+    backend: &mut WgpuBackend,
+    game: &mut Game,
+    focus: m2_math::glam::Vec3,
+    (fov, aspect): (f32, f32),
+    hud: Option<&mut ui::Hud>,
+    world: bool,
+) -> anyhow::Result<()> {
     game.lens = (fov, aspect);
     let mut view = game.view(fov, aspect);
     if game.scene.world.is_some() {
         view.lighting.fog_density = 0.00025;
     }
-    let focus = game.focus();
     warmup::step(backend);
     spans::time("stream", || game.scene.update(backend, focus))?;
     log_gpu_memory(backend, game);
@@ -4067,9 +4118,34 @@ fn screenshot_scene(
             }
             Ok(())
         })?;
+    } else if options.low_roof_check && game.on_foot && game.scene.player.is_some() {
+        let mut i = 0u32;
+        low_roof_check::run(&mut game, tick, |game, intent| {
+            game.step(intent, tick);
+            i += 1;
+            if i.is_multiple_of(30) {
+                render(&mut backend, game, fov, aspect, None)?;
+            }
+            Ok(())
+        })?;
     } else if options.walk_check && game.on_foot && game.scene.player.is_some() {
         let mut i = 0u32;
         walk_check::run(&mut game, tick, |game, intent| {
+            game.step(intent, tick);
+            i += 1;
+            if i.is_multiple_of(30) {
+                render(&mut backend, game, fov, aspect, None)?;
+            }
+            Ok(())
+        })?;
+    } else if let Some(scene) = options
+        .autoplay_check
+        .as_deref()
+        .filter(|s| autoplay_check::at_the_wheel(s) == Some(false))
+        .filter(|_| game.on_foot && game.scene.player.is_some())
+    {
+        let mut i = 0u32;
+        autoplay_check::run(&mut game, scene, tick, |game, intent| {
             game.step(intent, tick);
             i += 1;
             if i.is_multiple_of(30) {
@@ -4916,10 +4992,11 @@ fn run_bench(
     let s = all.summary();
     let n = s.frames.max(1) as f64;
     eprintln!(
-        "bench summary: {} frames, {:.1} fps, 1% low {:.1} fps, p50 {:.1} p99 {:.1} slowest {:.1} ms;          cpu ms a frame {}; gpu {}; {} draws a frame",
+        "bench summary: {} frames, {:.1} fps, 1% low {:.1} fps, 0.1% low {:.1} fps, p50 {:.1} p99 {:.1} slowest {:.1} ms;          cpu ms a frame {}; gpu {}; {} draws a frame",
         s.frames,
         s.fps,
         s.low1,
+        s.low01,
         s.p50,
         s.p99,
         s.slowest,
@@ -5409,7 +5486,10 @@ fn write_ppm(backend: &WgpuBackend, out: &std::path::Path) -> anyhow::Result<()>
 
 /// A picture of a delivery, from 30 m off its drop point `to` on her
 /// side and 6 m up (clear of the ground there), looking at `at`; written
-/// to `out`, the camera going back to her after.
+/// to `out`, the camera going back to her after. The world stays streamed
+/// in round her: round a delivery 3.4 km off, the ground went from under
+/// her and the soldiers by her, and they fell through (GurCon005 on the
+/// 12-16 nightly). One so far off shows little but itself.
 #[allow(clippy::too_many_arguments)]
 fn delivery_picture(
     backend: &mut WgpuBackend,
@@ -5437,9 +5517,10 @@ fn delivery_picture(
         eye
     });
     let (on_foot, camera) = (game.on_foot, game.camera);
+    let hers = game.focus();
     game.on_foot = false;
     game.camera = FlyCamera::looking_at(eye, at);
-    render(backend, game, fov, aspect, None)?;
+    render_around(backend, game, hers, (fov, aspect), None, true)?;
     let written = write_ppm(backend, out);
     game.on_foot = on_foot;
     game.camera = camera;
@@ -6281,6 +6362,9 @@ fn mission_for_screenshot(
     if options.sat_blip_check {
         link.sat_blip_check = Some(mission::SatBlipCheck::default());
     }
+    if options.spawn_height_check {
+        link.spawn_height_check = Some(mission::SpawnHeightCheck::default());
+    }
     if options.credits_check {
         link.credits_check = Some(mission::CreditsCheck::default());
     }
@@ -6344,6 +6428,7 @@ fn mission_for_screenshot(
     let mut contract_done: Option<u32> = None;
     let mut carry_check = options.carry_check.map(carry_check::CarryCheck::new);
     let mut winch_check = options.winch_check.then(winch_check::WinchCheck::new);
+    let mut drown_check = options.drown_check.then(drown_check::DrownCheck::new);
     let mut shop_pressed = 0u8;
     // The latest contract done: the tick and how many were then (for
     // `--late-shots`).
@@ -6639,14 +6724,10 @@ fn mission_for_screenshot(
                 // The boundaries she is kept within, and one she has left
                 // while the scripts wait for her to come back into it (an
                 // out-of-bounds timer running: PmcCon018 cancels 10 s on).
-                let mut keep = spans::time("autoplay read: kept_within", || link.kept_within());
-                a.boundaries.extend(keep.iter().map(|k| k.guid));
-                let kept: Vec<u32> = keep.iter().map(|k| k.guid).collect();
-                keep.extend(
-                    spans::time("autoplay read: entries_watched", || link.entries_watched())
-                        .into_iter()
-                        .filter(|k| a.boundaries.contains(&k.guid) && !kept.contains(&k.guid)),
-                );
+                let exits = spans::time("autoplay read: kept_within", || link.kept_within());
+                let entries =
+                    spans::time("autoplay read: entries_watched", || link.entries_watched());
+                let keep = a.sort_regions(exits, entries);
                 if keep.len() != a.keep.len() {
                     eprintln!(
                         "autoplay: kept within {} region(s) the scripts watch her leave: {:x?}",
@@ -6908,6 +6989,9 @@ fn mission_for_screenshot(
             if cc.holding() {
                 intent = Intent::default();
             }
+        }
+        if let Some(dc) = drown_check.as_mut() {
+            dc.step(game, i as f32 * tick);
         }
         if let Some(wc) = winch_check.as_mut() {
             let hers = wc.step(game, i as f32 * tick, tick);
@@ -7305,8 +7389,9 @@ fn mission_for_screenshot(
             }
         }
         // A hijack the scripts play on a vehicle of theirs (PmcCon004's
-        // Mi35): with --autoplay its prompts are answered at once.
-        if auto.is_some()
+        // Mi35): with --autoplay or --answer-prompts its prompts are
+        // answered at once.
+        if (auto.is_some() || options.answer_prompts)
             && let Some(prompts) = link.hijack_prompts()
         {
             ride_t += tick;
@@ -8384,6 +8469,9 @@ fn mission_for_screenshot(
         c.finish();
     }
     if let Some(c) = link.sat_blip_check.as_mut() {
+        c.finish();
+    }
+    if let Some(c) = link.spawn_height_check.as_mut() {
         c.finish();
     }
     if auto.is_some() {
@@ -9974,6 +10062,13 @@ fn drive_for_screenshot(
     if options.runover_check {
         let ok = runover_check(game, tick);
         errlog::exit(if ok { 0 } else { 1 });
+    }
+    if let Some(scene) = options.autoplay_check.as_deref() {
+        autoplay_check::run(game, scene, tick, |game, intent| {
+            game.step(intent, tick);
+            render(backend, game, fov, aspect, None)
+        })?;
+        return Ok(());
     }
     if options.ditch_check {
         ditch_check(game, tick);
@@ -15015,13 +15110,14 @@ impl Pace {
         let t = self.times.summary();
         let line = format!(
             "pace: {:.0} fps over {span:.0} s, slowest frame {:.0} ms, {} over 50 ms, {}x{}, \
-             1% low {:.0} fps, frame ms p50 {:.1} p99 {:.1}",
+             1% low {:.0} fps, 0.1% low {:.0} fps, frame ms p50 {:.1} p99 {:.1}",
             self.frames as f32 / span,
             self.slowest.as_secs_f32() * 1000.0,
             self.slow,
             size.0,
             size.1,
             t.low1,
+            t.low01,
             t.p50,
             t.p99
         );
@@ -15828,6 +15924,10 @@ impl Running {
                 config.save("pause");
             }
             Some(ui::MenuAction::Quit) => event_loop.exit(),
+            Some(ui::MenuAction::Cheats) => {
+                self.close_menu();
+                self.show_cheats();
+            }
             Some(ui::MenuAction::Cheat(a)) => self.cheat_action(a),
             None => {}
         }
