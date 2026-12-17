@@ -580,8 +580,14 @@ pub struct Player {
     ladder_step: Option<u32>,
     /// The vehicle she is driving (index into the scene's vehicles).
     pub driving: Option<usize>,
-    /// Aiming: she faces the camera's way with the rifle shouldered.
+    /// Aimed in: crouched, facing the camera's way with the gun
+    /// shouldered.
     pub aiming: bool,
+    /// The trigger held with a gun ready in her hands, which raises it
+    /// without crouching her, and whether it is up.
+    pub firing: bool,
+    gun: on_foot::GunUp,
+    gun_up: bool,
     /// Where the camera may look as she aims in: the aim points (0.875 m
     /// up) of the people in her view with a clear line to them, with
     /// their velocities, which the game gathers each step
@@ -1002,6 +1008,9 @@ impl Player {
             ladder_step: None,
             driving: None,
             aiming: false,
+            firing: false,
+            gun: Default::default(),
+            gun_up: false,
             look_targets: Vec::new(),
             aim_assist: Default::default(),
             assist_set: 0,
@@ -2063,8 +2072,28 @@ impl Player {
             _ if intent.walk => 0.25,
             l => l.max(0.25),
         };
+        // Her gun up ([`on_foot::GunUp`]), in an action that lets it stay
+        // (the human state table's second words). The sprint waits for
+        // the trigger, the aim and a reload to be over (the 360 asks for
+        // it in the `Idle` action alone, with none of the buttons held).
+        let standing_throw = self.throwing.is_some() || self.grabbing.is_some();
+        self.gun_up = self.gun.step(
+            on_foot::GunAsk {
+                trigger: self.firing,
+                aimed: self.aiming,
+                moving: push > 0.0,
+                sprint: intent.sprint,
+                allowed: !self.holstered
+                    && self.leap == Leap::No
+                    && !bashing
+                    && (self.aiming || !standing_throw),
+            },
+            dt,
+        );
+        let gun_up = self.gun_up;
+        let sprint = intent.sprint && !self.firing && !self.aiming && self.reloading.is_none();
         let align = Vec2::new(self.facing.sin(), self.facing.cos()).dot(self.way);
-        let (picked, speed) = on_foot::pace(&self.motion, push, intent.sprint, align, self.aiming);
+        let (picked, speed) = on_foot::pace(&self.motion, push, sprint, align, self.aiming);
         let speed = if held_still || held { 0.0 } else { speed };
         self.pace = if speed > 0.0 { picked } else { Pace::Still };
         if held && stick.dot(self.way) < 1e-4 {
@@ -2077,9 +2106,9 @@ impl Player {
         if !held && !held_still {
             self.way = on_foot::swing(self.way, stick, dt);
         }
-        let (slide, stop) = self
-            .run_stop
-            .step(&self.motion, speed, intent.sprint, self.aiming, dt);
+        let (slide, stop) =
+            self.run_stop
+                .step(&self.motion, speed, sprint, (self.aiming, gun_up), dt);
         let ground = if self.run_stop.sliding.is_some() || stop == StopEvent::Began {
             self.way * slide
         } else {
@@ -2138,22 +2167,26 @@ impl Player {
         }
         let impact = fallen.and_then(|(_, f)| f.impact);
 
-        // Aiming, throwing or bashing, she turns the camera's way.
-        let aimed = self.aiming || self.throwing.is_some() || bashing;
+        // Aiming, firing, throwing or bashing, she turns the camera's way.
+        let aims = self.aiming || gun_up;
+        let aimed = aims || self.throwing.is_some() || bashing;
         // Aiming on the move, her legs face the way she goes, or away
         // from it walking backwards, and swing round at 720 degrees a
         // second; her upper body turns to the aim ([`on_foot::AimLegs`]).
         let moving =
             (self.ground.length_squared() > 0.01).then(|| self.ground.x.atan2(self.ground.y));
-        self.aim_legs = if self.aiming && self.throwing.is_none() && !bashing {
+        self.aim_legs = if aims && self.throwing.is_none() && !bashing {
             self.aim_legs.step(moving.map(|m| m - self.yaw))
         } else {
             AimLegs::Still
         };
-        let shuffles = self
-            .moves
-            .of(self.shown.class)
-            .map_or([None, None], |h| h.shuffle);
+        let shuffles =
+            self.moves
+                .of(self.shown.class)
+                .map_or([None, None], |h| match self.aiming {
+                    true => h.shuffle,
+                    false => h.upright_shuffle,
+                });
         let mut aim_rate = (self.yaw - self.last_yaw).rem_euclid(std::f32::consts::TAU);
         if aim_rate > std::f32::consts::PI {
             aim_rate -= std::f32::consts::TAU;
@@ -2176,7 +2209,7 @@ impl Player {
             self.shuffle = None;
             self.body = None;
             None
-        } else if self.aiming
+        } else if aims
             && self.throwing.is_none()
             && !bashing
             && shuffles.iter().any(Option::is_some)
@@ -2268,17 +2301,13 @@ impl Player {
             // halfway between her paces ([`crate::scene::loco_gait`]).
             let gait = crate::scene::loco_gait(self.motion.paces, moved);
             let clips = &self.clips;
-            // Aimed in she is `Crouched`: its gait's clip for what she
-            // holds ([`crate::held::CROUCH_HANDLES`]).
-            let crouched = self
-                .aiming
-                .then(|| self.moves.of(self.shown.class))
-                .flatten()
-                .and_then(|h| {
-                    let back = self.aim_legs == AimLegs::Backward;
-                    h.crouch.iter().find(|(g, b, _)| *g == gait && *b == back)
-                })
-                .map(|&(_, _, c)| c);
+            // Aimed in she is `Crouched`, with the gun up otherwise
+            // `Upright`: that stance's aim movement for what she holds
+            // ([`crate::held::CROUCH_HANDLES`]).
+            let aim_gait = self.moves.of(self.shown.class).and_then(|h| {
+                let back = self.aim_legs == AimLegs::Backward;
+                h.aim_movement(self.aiming, gun_up, gait, back)
+            });
             // Carrying someone she is `Carrying`: its gait's clip, whole,
             // the gait by the carry paces ([`carry_gait`]).
             let carried = (self.carrying && !self.aiming)
@@ -2499,7 +2528,7 @@ impl Player {
             let leaping = self.leap != Leap::No;
             // The launcher rides on her shoulder, as when she aims it.
             let launcher = self.launcher && !self.holstered;
-            let carry = if self.aiming || launcher {
+            let carry = if aims || launcher {
                 Carry::Aim
             } else {
                 Carry::Low
@@ -2533,7 +2562,9 @@ impl Player {
                 // Jumping, the state table has no `StopMoving` to go to:
                 // the take-off plays on (measured in Xenia: the stick let
                 // go 0.1 s before the jump).
-                StopEvent::Began if self.leap != Leap::No => {}
+                // Nor aimed in: `Crouched` has none, she slides on her
+                // crouched gaits (measured in Xenia too).
+                StopEvent::Began if self.leap != Leap::No || self.aiming => {}
                 StopEvent::Began => {
                     // For what she holds, as her gaits are.
                     let class = posed_class(self.shown.class);
@@ -2553,7 +2584,7 @@ impl Player {
                 StopEvent::Cancelled | StopEvent::Ended => self.stopping = None,
                 StopEvent::None => {}
             }
-            if leaping {
+            if leaping || self.aiming {
                 self.stopping = None;
             }
             // The aim reference keeps time with a shuffle round alone
@@ -2579,10 +2610,13 @@ impl Player {
                 // `FullBody` (measured in Xenia on every bone).
                 rig.two_handed = false;
                 rig.animator.set_upper(None);
-            } else if let Some(c) = crouched {
-                // The crouched clip carries her legs and body; moving,
-                // the aim's arms ride over it, as upright.
-                rig.animator.stance(stance::CROUCHED);
+            } else if let Some(c) = aim_gait {
+                // The aim movement carries her legs and body; moving, the
+                // aim's arms ride over it.
+                rig.animator.stance(match self.aiming {
+                    true => stance::CROUCHED,
+                    false => stance::UPRIGHT,
+                });
                 rig.gait = gait;
                 rig.play_gait(c);
                 let upper = (gait != Gait::Idle).then_some(clips.aim).flatten();
@@ -2606,7 +2640,7 @@ impl Player {
                 let held = self.moves.of(self.shown.class);
                 let (settled, fidget) = held.map_or((None, None), |h| (h.settled, h.fidget));
                 let still = gait == Gait::Idle
-                    && !self.aiming
+                    && !aims
                     && self.bashing.is_none()
                     && self.picking.is_none()
                     && self.subduing.is_none()
@@ -2804,7 +2838,10 @@ impl Player {
             // launcher at rest points level the way she faces.
             let (sf, cf) = self.facing.sin_cos();
             let rest = (launcher && self.throwing.is_none()).then_some(Vec3::new(sf, 0.0, cf));
-            rig.aim_along(self.facing, self.aiming.then_some(look).or(rest));
+            if let Some(h) = self.moves.of(posed_class(self.shown.class)) {
+                rig.set_sweeps(h.aim_sweeps(self.aiming));
+            }
+            rig.aim_along(self.facing, gun_up.then_some(look).or(rest));
             // Play the clip at the speed she actually moves, so feet don't
             // slide (within reason: against a wall the legs keep going).
             // Her number for the clips' table rates is 0 (invented: the
@@ -2814,9 +2851,9 @@ impl Player {
             } else if leaping || self.stopping.is_some() {
                 1.0
             } else {
-                match crouched.or(carried).map(|c| rig.clips[c].info.speed) {
-                    // Crouched (or carrying) and moving, its stride to
-                    // her speed.
+                match aim_gait.or(carried).map(|c| rig.clips[c].info.speed) {
+                    // Aiming (or carrying) and moving, its stride to her
+                    // speed.
                     Some(s) if gait != Gait::Idle && s > 0.1 => moved / s,
                     Some(_) => 1.0,
                     None => rig.play_rate(gait, moved, 0),

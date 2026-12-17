@@ -776,6 +776,68 @@ const RUN_STOP_WAIT: f32 = 0.05;
 pub const RUN_STOP_ACTION: &str = "RunStop";
 pub const CANCEL_STOP_ACTION: &str = "CancelStop";
 
+/// How long a player's gun stays up after the trigger was last held,
+/// seconds: the `TimeForAimState` of the template's `ControllerPlayer`
+/// component, whose own default this is (0x823F1090). Measured in Xenia on
+/// Jennifer too: 2.0 s.
+pub const TIME_FOR_AIM_STATE: f32 = 2.0;
+
+/// Whether a player's gun is up: the state in the top bits of their aiming
+/// record (+0x3C), which the player control (0x824333E0) sets to 2 or 0
+/// and their locomotion turns into the aim ([`crate::aim_sweep`]), in
+/// whichever stance they are. Firing raises it and leaves them upright, at
+/// their full pace; only the aim button crouches them.
+///
+/// From the 360 code, each frame:
+/// - It drops [`TIME_FOR_AIM_STATE`] after its clock was last set, and at
+///   once in an action whose row in the human state table does not let
+///   it stay (the row's second word, +0x1D: not a jump, a bash, a throw
+///   standing, a stagger or a pickup; but a reload, a weapon switch and
+///   anything with no action does).
+/// - The sprint, with neither the trigger nor the aim held, drops it.
+/// - The trigger held, the gun not being loaded, raises it and sets the
+///   clock.
+/// - Aiming in (the crouch) does too, as it begins and while they also
+///   move; crouched and still for that long, they lower the gun until they
+///   move or fire (measured in Xenia: lowered 2.0 s after the last step).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct GunUp {
+    /// Seconds left of it, `None` with the gun down.
+    left: Option<f32>,
+    aimed: bool,
+}
+
+/// What [`GunUp::step`] goes by.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct GunAsk {
+    /// The trigger held, and the gun not being loaded.
+    pub trigger: bool,
+    /// Aimed in (crouched).
+    pub aimed: bool,
+    /// The stick asks them to move.
+    pub moving: bool,
+    pub sprint: bool,
+    /// What they are doing lets a gun stay up.
+    pub allowed: bool,
+}
+
+impl GunUp {
+    /// Steps on `dt` seconds: whether the gun is up.
+    pub fn step(&mut self, ask: GunAsk, dt: f32) -> bool {
+        self.left = self.left.map(|t| t - dt).filter(|&t| t > 0.0);
+        let began = ask.aimed && !std::mem::replace(&mut self.aimed, ask.aimed);
+        if ask.trigger || began || (ask.aimed && ask.moving) {
+            self.left = Some(TIME_FOR_AIM_STATE);
+        } else if ask.sprint && !ask.aimed {
+            self.left = None;
+        }
+        if !ask.allowed {
+            self.left = None;
+        }
+        self.left.is_some()
+    }
+}
+
 /// The slide to a stop after a run (0x8217CD20).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct RunStop {
@@ -821,19 +883,26 @@ impl RunStop {
 
     /// Steps on `dt` seconds with `speed` m/s asked (after the pace pick
     /// and [`Start`]); `m` gives the run and sprint paces, `sprinting`
-    /// whether the sprint is held, `crouched` whether aimed in. The
-    /// speed to move at instead while sliding, and what happened.
+    /// whether the sprint is held, `crouched` whether aimed in, `gun_up`
+    /// whether their gun is up ([`GunUp`]): standing with it up they stop
+    /// dead, with no slide, and one under way ends (the aiming record's
+    /// state set and the crouch, +0x19D, not). The speed to move at
+    /// instead while sliding, and what happened.
     pub fn step(
         &mut self,
         m: &HumanMotion,
         speed: f32,
         sprinting: bool,
-        crouched: bool,
+        (crouched, gun_up): (bool, bool),
         dt: f32,
     ) -> (f32, StopEvent) {
         let [_, _, run, sprint] = m.paces;
         self.since_run += dt;
         self.since_start += dt;
+        let slides = crouched || !gun_up;
+        if !slides && self.sliding.take().is_some() {
+            return (speed, StopEvent::Cancelled);
+        }
         if let Some((from, t)) = self.sliding {
             if speed > 0.0 {
                 self.sliding = None;
@@ -858,7 +927,8 @@ impl RunStop {
             }
             return (speed, StopEvent::None);
         }
-        if self.since_run < RUN_STOP_WINDOW
+        if slides
+            && self.since_run < RUN_STOP_WINDOW
             && self.since_start - self.since_run > RUN_STOP_RUNNING
             && self.since_run >= RUN_STOP_WAIT
         {
@@ -1307,11 +1377,11 @@ mod tests {
             let mut s = RunStop::default();
             let pace = if sprint { 12.0 } else { 7.0 };
             for _ in 0..30 {
-                s.step(&m, pace, sprint, false, DT);
+                s.step(&m, pace, sprint, (false, false), DT);
             }
             let mut began = None;
             for _ in 0..10 {
-                if let (v, StopEvent::Began) = s.step(&m, 0.0, sprint, crouch, DT) {
+                if let (v, StopEvent::Began) = s.step(&m, 0.0, sprint, (crouch, crouch), DT) {
                     began = Some(v);
                     break;
                 }
@@ -1319,7 +1389,7 @@ mod tests {
             let from = began.expect("the slide began");
             let (mut moved, mut secs) = (0.0, 0.0);
             loop {
-                let (v, e) = s.step(&m, 0.0, sprint, crouch, DT);
+                let (v, e) = s.step(&m, 0.0, sprint, (crouch, crouch), DT);
                 moved += v * DT;
                 secs += DT;
                 if e == StopEvent::Ended {
@@ -1339,11 +1409,109 @@ mod tests {
         // A walk lets go without a slide.
         let mut s = RunStop::default();
         for _ in 0..30 {
-            s.step(&m, 2.0, false, false, DT);
+            s.step(&m, 2.0, false, (false, false), DT);
         }
         for _ in 0..30 {
-            assert_eq!(s.step(&m, 0.0, false, false, DT).1, StopEvent::None);
+            assert_eq!(
+                s.step(&m, 0.0, false, (false, false), DT).1,
+                StopEvent::None
+            );
         }
+        // Nor a run with the gun up, standing: she stops dead.
+        let mut s = RunStop::default();
+        for _ in 0..30 {
+            s.step(&m, 7.0, false, (false, true), DT);
+        }
+        for _ in 0..30 {
+            let got = s.step(&m, 0.0, false, (false, true), DT);
+            assert_eq!(got, (0.0, StopEvent::None));
+        }
+        // Firing cuts a slide short.
+        let mut s = RunStop::default();
+        for _ in 0..30 {
+            s.step(&m, 7.0, false, (false, false), DT);
+        }
+        while s.sliding.is_none() {
+            s.step(&m, 0.0, false, (false, false), DT);
+        }
+        let cut = s.step(&m, 0.0, false, (false, true), DT);
+        assert_eq!(cut, (0.0, StopEvent::Cancelled));
+    }
+
+    /// The seconds the gun stays up with `then` asked after it came up by
+    /// `first`.
+    fn up_for(first: GunAsk, then: GunAsk) -> f32 {
+        let mut g = GunUp::default();
+        for _ in 0..30 {
+            assert!(g.step(first, DT));
+        }
+        let mut t = 0.0;
+        while t < 10.0 && g.step(then, DT) {
+            t += DT;
+        }
+        t
+    }
+
+    #[test]
+    fn the_gun_stays_up_for_its_time_after_the_trigger() {
+        let free = GunAsk {
+            allowed: true,
+            ..GunAsk::default()
+        };
+        assert!(!GunUp::default().step(free, DT));
+        let fire = GunAsk {
+            trigger: true,
+            ..free
+        };
+        let moving = GunAsk {
+            moving: true,
+            ..free
+        };
+        // Standing or running, two seconds; the sprint and an action that
+        // does not let it stay lower it at once, unless she fires on.
+        for then in [free, moving] {
+            let t = up_for(fire, then);
+            assert!((t - TIME_FOR_AIM_STATE).abs() < 0.04, "{t}");
+        }
+        let sprint = GunAsk {
+            sprint: true,
+            ..moving
+        };
+        assert_eq!(up_for(fire, sprint), 0.0);
+        assert_eq!(up_for(fire, GunAsk::default()), 0.0);
+        assert!(
+            up_for(
+                fire,
+                GunAsk {
+                    trigger: true,
+                    ..sprint
+                }
+            ) > 9.0
+        );
+    }
+
+    #[test]
+    fn aimed_in_and_still_the_gun_comes_down_until_she_moves() {
+        let aimed = GunAsk {
+            allowed: true,
+            aimed: true,
+            ..GunAsk::default()
+        };
+        let walking = GunAsk {
+            moving: true,
+            ..aimed
+        };
+        assert!(up_for(walking, walking) > 9.0);
+        let t = up_for(walking, aimed);
+        assert!((t - TIME_FOR_AIM_STATE).abs() < 0.04, "{t}");
+        // Aiming in raises it, for as long.
+        let mut g = GunUp::default();
+        let mut t = 0.0;
+        while t < 10.0 && g.step(aimed, DT) {
+            t += DT;
+        }
+        assert!((t - TIME_FOR_AIM_STATE).abs() < 0.04, "{t}");
+        assert!(g.step(walking, DT));
     }
 }
 

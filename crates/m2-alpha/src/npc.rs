@@ -3937,9 +3937,13 @@ impl Npc {
         if self.ground.length_squared() > 1e-8 {
             self.way = self.ground.normalize();
         }
-        let (slide, stop) =
-            self.run_stop
-                .step(&self.motion, self.ground.length(), false, false, dt);
+        let (slide, stop) = self.run_stop.step(
+            &self.motion,
+            self.ground.length(),
+            false,
+            (false, false),
+            dt,
+        );
         let ground = if self.run_stop.sliding.is_some() || stop == on_foot::StopEvent::Began {
             self.way * slide
         } else {

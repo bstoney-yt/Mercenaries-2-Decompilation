@@ -103,6 +103,9 @@ pub(crate) struct Aiming {
     /// The share of the moving aim sweeps, the standing ones having the
     /// rest (set as it starts to aim).
     moving: Option<f32>,
+    /// The sweeps it aimed by: another stance's, or another weapon's,
+    /// fade in too.
+    sweeps: Option<Sweeps>,
     /// The animator's fades already answered ([`Animator::holds`]).
     holds: u32,
     /// The fade from the pose on screen.
@@ -1219,14 +1222,20 @@ impl Rig {
     /// (0x8280B6E8, 0x8280AE60), the moving and the standing sweeps
     /// between each other over 0.3 s (0x82808018, 0x82809188 and
     /// 0x82809B98), and an action or a new stance fades in over the pose
-    /// on screen with the aim in it ([`m2_engine::screen_fade`]).
+    /// on screen with the aim in it ([`m2_engine::screen_fade`]). Another
+    /// stance's sweeps come in over the stances' 0.2 s.
     fn step_aim(&mut self, dt: f32) {
         use m2_engine::blend;
         let aiming = self.aims().is_some();
         let moving = f32::from(u8::from(self.aims_moving()));
+        let sweeps = self.sweep_clips();
         let a = &mut self.aiming;
+        let other = std::mem::replace(&mut a.sweeps, sweeps) != sweeps;
         let began = std::mem::replace(&mut a.holds, self.animator.holds()) != self.animator.holds();
-        let turned = a.was.replace(aiming).is_some_and(|was| was != aiming);
+        let turned = a
+            .was
+            .replace(aiming)
+            .is_some_and(|was| was != aiming || (was && other));
         // What the animator fades by itself, it is left to.
         let begin = (turned || (began && (aiming || a.fade.fading()))).then(|| {
             if began {

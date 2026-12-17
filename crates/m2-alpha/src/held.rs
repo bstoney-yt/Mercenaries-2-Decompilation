@@ -103,13 +103,24 @@ pub struct Held {
     /// gait's clip, walking forwards (false) or backwards (true), from
     /// the on-foot table's `Crouch_Aim_*` handles ([`CROUCH_HANDLES`]).
     pub crouch: Vec<(Gait, bool, usize)>,
+    /// Standing with the gun up ([`m2_engine::on_foot::GunUp`]): as
+    /// [`crouch`](Self::crouch), from the `Upright_Aim_*` handles
+    /// ([`UPRIGHT_HANDLES`]).
+    pub upright: Vec<(Gait, bool, usize)>,
+    /// Crouched with the gun down, standing still (`Crouch_Idle`).
+    pub crouch_idle: Option<usize>,
     /// Crouched and aiming, standing: the shuffles round to the left and
     /// to the right (`Crouch_Aim_Shuffle_Left90`, `..._Right90`).
     pub shuffle: [Option<usize>; 2],
+    /// The same standing upright with the gun up
+    /// (`Upright_Aim_Shuffle_Left110`, `..._Right90`).
+    pub upright_shuffle: [Option<usize>; 2],
     /// Her own aim sweeps for the class, standing and moving, and their
     /// firing sweeps ([`m2_engine::aim_sweep`]): the on-foot table's rows
     /// for her and the class under the rifle sweeps' handles.
     pub sweeps: Option<crate::scene::Sweeps>,
+    /// The upright stance's, for the gun up without aiming in.
+    pub upright_sweeps: Option<crate::scene::Sweeps>,
     /// Standing still with it: the second idle she settles into and the
     /// fidget ([`m2_engine::stand_idle`]), the upright locomotion node's
     /// entries 12 ([`SETTLED_HANDLE`]) and 13 (`Upright_Fidget`).
@@ -160,7 +171,46 @@ pub const CROUCH_HANDLES: [(Gait, bool, &str); 7] = [
     (Gait::Sprint, true, "Crouch_Aim_RunBackward"),
 ];
 
+/// The same for the upright stance's aim movement, which firing without
+/// aiming in plays (entries 0 to 6 of the upright node's list, 0x82B4DA98;
+/// [`FightClips::AIM_GAITS`] names them).
+pub const UPRIGHT_HANDLES: [(Gait, bool, &str); 7] = [
+    (Gait::Idle, false, "Upright_Aim_Idle"),
+    (Gait::Walk, false, "Upright_Aim_WalkForward"),
+    (Gait::Walk, true, "Upright_Aim_WalkBackward"),
+    (Gait::Run, false, "Upright_Aim_JogForward"),
+    (Gait::Run, true, "Upright_Aim_JogBackward"),
+    (Gait::Sprint, false, "Upright_Aim_RunForward"),
+    (Gait::Sprint, true, "Upright_Aim_RunBackward"),
+];
+
 impl Held {
+    /// What her legs play with the gun up (`up`), aimed in (`aimed`) or
+    /// not, at `gait`, walking `back`wards or not; crouched and still with
+    /// it down, the crouch's idle. `None`: as she goes without it.
+    pub fn aim_movement(&self, aimed: bool, up: bool, gait: Gait, back: bool) -> Option<usize> {
+        let of = |set: &[(Gait, bool, usize)]| {
+            set.iter()
+                .find(|&&(g, b, _)| g == gait && b == back)
+                .map(|&(.., c)| c)
+        };
+        match (aimed, up) {
+            (true, false) if gait == Gait::Idle => self.crouch_idle.or_else(|| of(&self.crouch)),
+            (true, _) => of(&self.crouch),
+            (false, true) => of(&self.upright),
+            (false, false) => None,
+        }
+    }
+
+    /// Her aim sweeps, aimed in or standing.
+    pub fn aim_sweeps(&self, aimed: bool) -> Option<crate::scene::Sweeps> {
+        if aimed {
+            self.sweeps
+        } else {
+            self.upright_sweeps.or(self.sweeps)
+        }
+    }
+
     /// The reload to play, running or standing as `running` says (the
     /// other where the table gives only one).
     pub fn reload_clip(&self, running: bool) -> Option<usize> {
@@ -472,17 +522,21 @@ pub fn resolve(
                 }
             }
         }
-        let crouch = CROUCH_HANDLES
-            .iter()
-            .filter_map(|&(g, back, name)| {
-                let p = table::handle_clip(t, m2_assets::name_hash(name), who, class, fits)?;
-                Some((g, back, index(p.clip)?))
-            })
-            .collect();
-        let shuffle = ["Crouch_Aim_Shuffle_Left90", "Crouch_Aim_Shuffle_Right90"].map(|name| {
+        let named = |name: &str| {
             let p = table::handle_clip(t, m2_assets::name_hash(name), who, class, fits)?;
             index(p.clip)
-        });
+        };
+        let movement = |handles: [(Gait, bool, &str); 7]| {
+            handles
+                .iter()
+                .filter_map(|&(g, back, name)| Some((g, back, named(name)?)))
+                .collect()
+        };
+        let crouch = movement(CROUCH_HANDLES);
+        let upright = movement(UPRIGHT_HANDLES);
+        let shuffle = ["Crouch_Aim_Shuffle_Left90", "Crouch_Aim_Shuffle_Right90"].map(named);
+        let upright_shuffle =
+            ["Upright_Aim_Shuffle_Left110", "Upright_Aim_Shuffle_Right90"].map(named);
         let sweep_of = |keys: [u32; 3]| -> Option<[usize; 3]> {
             let mut out = [0; 3];
             for (o, key) in out.iter_mut().zip(keys) {
@@ -514,11 +568,10 @@ pub fn resolve(
         let fire = sweep_of(RIFLE_STANDING_FIRE)
             .zip(sweep_of(RIFLE_MOVING_FIRE))
             .map(|(s, m)| [s, m]);
-        let sweeps = crouched.or_else(|| {
-            sweep_of(RIFLE_STANDING)
-                .zip(sweep_of(RIFLE_MOVING))
-                .map(|(s, m)| crate::scene::Sweeps { aim: [s, m], fire })
-        });
+        let upright_sweeps = sweep_of(RIFLE_STANDING)
+            .zip(sweep_of(RIFLE_MOVING))
+            .map(|(s, m)| crate::scene::Sweeps { aim: [s, m], fire });
+        let sweeps = crouched.or(upright_sweeps);
         let by_handle = |handle: u32| {
             let p = table::handle_clip(t, handle, who, class, fits)?;
             (p.clip != table::NO_ANIMATION)
@@ -574,8 +627,12 @@ pub fn resolve(
             fidget: by_handle(m2_assets::name_hash(FIDGET_HANDLE)),
             run_stop: by_action(m2_engine::on_foot::RUN_STOP_ACTION, class),
             sweeps,
+            upright_sweeps,
             crouch,
+            upright,
+            crouch_idle: named(hero_action::CROUCH_GAITS[0]),
             shuffle,
+            upright_shuffle,
             class,
             clips,
             gaits,
