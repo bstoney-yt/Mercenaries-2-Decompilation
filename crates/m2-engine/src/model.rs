@@ -1688,6 +1688,9 @@ pub struct CpuModel {
     /// [`from_data`](Self::from_data) nor [`build`](Self::build) works it
     /// out (the island's thousands of models have no use for it).
     pub breakup: Option<std::sync::Arc<crate::Breakup>>,
+    /// What stands in the way once it is wrecked, for those who want it
+    /// ([`CollisionShape::for_wreck`]), as [`breakup`](Self::breakup).
+    pub wreck: Option<std::sync::Arc<CollisionShape>>,
     /// The parts its state machines send off as objects of their own, for
     /// those who want them ([`SentOff::of`](crate::SentOff::of)), as
     /// [`breakup`](Self::breakup).
@@ -2200,6 +2203,7 @@ impl CpuModel {
                 .filter(|s| !s.collapsing.is_empty())
                 .map_or_else(Vec::new, |s| s.sinking(&model.nodes)),
             breakup: None,
+            wreck: None,
             sent_off: None,
             parts,
             state_fx: std::sync::Arc::new(StateFx::of(model)),

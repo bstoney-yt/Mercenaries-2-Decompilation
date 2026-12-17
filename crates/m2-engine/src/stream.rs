@@ -58,8 +58,8 @@ pub enum Request {
 /// What the loader sends back.
 #[derive(Debug)]
 pub enum Loaded {
-    Terrain(Request, Result<TerrainMesh, AssetError>),
-    Model(u32, Result<CpuModel, AssetError>),
+    Terrain(Request, Result<Box<TerrainMesh>, AssetError>),
+    Model(u32, Result<Box<CpuModel>, AssetError>),
     Scatter(u32, Result<CellScatter, AssetError>),
     /// Sent before the terrain or model that first uses it.
     Texture(u32, Option<DecodedTexture>),
@@ -195,7 +195,7 @@ impl Loader {
                                     }
                                 }
                             }
-                            Loaded::Terrain(request, mesh)
+                            Loaded::Terrain(request, mesh.map(Box::new))
                         }
                         Request::Model(h) => {
                             let model = source.model(h).and_then(|d| {
@@ -219,7 +219,7 @@ impl Loader {
                                     }
                                 }
                             }
-                            Loaded::Model(h, model)
+                            Loaded::Model(h, model.map(Box::new))
                         }
                         Request::Scatter(h) => {
                             let centre = index.cells.get(&h).copied().unwrap_or_default();

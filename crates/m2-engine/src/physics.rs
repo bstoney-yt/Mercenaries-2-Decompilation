@@ -1768,7 +1768,7 @@ impl CollisionShape {
     /// given and parses, else its rigid visible geometry at `lod` (a stand
     /// in).
     pub fn for_model(model: &Model<'_>, phy2: Option<&[u8]>, lod: u32) -> Option<Self> {
-        Self::for_model_part(model, phy2, lod, None, None)
+        Self::for_model_part(model, phy2, lod, None, None, false)
     }
 
     /// [`for_model`](Self::for_model) with its nodes where `nodes` (model
@@ -1781,7 +1781,24 @@ impl CollisionShape {
         lod: u32,
         nodes: &[Mat4],
     ) -> Option<Self> {
-        Self::for_model_part(model, phy2, lod, None, Some(nodes))
+        Self::for_model_part(model, phy2, lod, None, Some(nodes), false)
+    }
+
+    /// What still stands in the way once `model` is wrecked: its `PHY2`
+    /// shapes on the parts its wreck shows (a blown-up villa front's floor
+    /// and steps). `None` for a model with no wreck to show, or whose
+    /// wreck shows no such shape.
+    ///
+    /// From the 360 code: an object whose state changes has its physics
+    /// rebuilt for the parts it shows now (0x82182CE8 -> 0x82152780 ->
+    /// 0x821831B0). Those on a body with mass are left out: the 360's
+    /// would move, and the port throws its own pieces ([`Breakup`]).
+    pub fn for_wreck(model: &Model<'_>, phy2: Option<&[u8]>) -> Option<Self> {
+        let states = model.states.as_ref()?;
+        if states.hidden(&model.nodes, true) == states.hidden(&model.nodes, false) {
+            return None;
+        }
+        Self::for_model_part(model, phy2, 0, None, None, true)
     }
 
     /// The `PHY2` shapes [`for_model`](Self::for_model) stands in the
@@ -1823,7 +1840,7 @@ impl CollisionShape {
     /// vertices carry in their position's `w`: its visible geometry at
     /// `lod`, in model space.
     pub fn for_sub_object(model: &Model<'_>, index: u32, lod: u32) -> Option<Self> {
-        Self::for_model_part(model, None, lod, Some(index), None)
+        Self::for_model_part(model, None, lod, Some(index), None, false)
     }
 
     fn for_model_part(
@@ -1832,6 +1849,7 @@ impl CollisionShape {
         lod: u32,
         sub_object: Option<u32>,
         posed: Option<&[Mat4]>,
+        wrecked: bool,
     ) -> Option<Self> {
         let mut vertices = Vec::new();
         let mut triangles = Vec::new();
@@ -1869,13 +1887,16 @@ impl CollisionShape {
             let hidden = model
                 .states
                 .as_ref()
-                .map(|s| s.hidden(&model.nodes, false))
+                .map(|s| s.hidden(&model.nodes, wrecked))
                 .unwrap_or_default();
             for (k, s) in p.shapes.iter().enumerate() {
-                let shown = p
-                    .parts
-                    .get(s.part)
-                    .is_some_and(|q| !hidden.get(q.node as usize).copied().unwrap_or(false));
+                let shown = p.parts.get(s.part).is_some_and(|q| {
+                    !hidden.get(q.node as usize).copied().unwrap_or(false)
+                        && !(wrecked
+                            && p.body_of(k)
+                                .and_then(|b| p.bodies.get(b))
+                                .is_some_and(|b| !b.is_fixed()))
+                });
                 if !shown {
                     continue;
                 }
@@ -1926,7 +1947,7 @@ impl CollisionShape {
             ghost_part = split.ghost_part;
             off_ragdoll = split.off_ragdoll;
         }
-        let stand_in = !shaped && triangles.is_empty();
+        let stand_in = !wrecked && !shaped && triangles.is_empty();
         if stand_in {
             let lod = (lod..model.info.lod_count.max(lod + 1))
                 .find(|&l| model.has_lod(l))

@@ -89,6 +89,9 @@ pub struct LoadNear {
 struct PropModel {
     gpu: GpuModel,
     collision: Option<CollisionShape>,
+    /// What stands in the way once it is wrecked
+    /// ([`CollisionShape::for_wreck`]).
+    wreck: Option<Arc<CollisionShape>>,
     breakup: Option<Arc<Breakup>>,
     sent_off: Option<Arc<m2_engine::SentOff>>,
     /// For a merged batch (a `TINY` model), the entities it is made of: it
@@ -872,6 +875,30 @@ impl Props {
             && !self.swings.contains_key(&e)
     }
 
+    /// Puts what still stands of `e`, wrecked, in the way
+    /// ([`CollisionShape::for_wreck`]): a blown-up villa front's floor and
+    /// steps (#1531). One of the island's objects put up to come down too:
+    /// its own collision is gone. Not one whose pieces went flying whole,
+    /// nor one without a physics component.
+    fn wall_wreck(&self, physics: &mut Physics, e: u32) {
+        let Some(p) = self.shown.get(&e).filter(|p| p.wrecked) else {
+            return;
+        };
+        if self.bodiless.contains(&e) || self.held.contains(&e) || self.knocked.contains_key(&e) {
+            return;
+        }
+        let model = self.models.get(&p.model).and_then(Option::as_ref);
+        if let Some(shape) = model.and_then(|m| m.wreck.as_deref()) {
+            physics.add_static_as(
+                StaticKey::Entity(e),
+                shape,
+                p.position,
+                p.rotation,
+                p.preset,
+            );
+        }
+    }
+
     /// Puts up `o` (as its entity), its model asked for. False if it is up.
     fn put_up(&mut self, db: &Templates, o: &ObjectPlacement, wrecked: bool) -> bool {
         let e = o.entity;
@@ -1115,6 +1142,7 @@ impl Props {
             Some(PropModel {
                 gpu: crate::npc::tests::empty_model(),
                 collision: None,
+                wreck: None,
                 breakup: None,
                 sent_off: None,
                 members: Vec::new(),
@@ -2050,6 +2078,7 @@ impl Props {
                     self.broken.insert(entity, pieces);
                 }
             }
+            self.wall_wreck(physics, entity);
         } else if !self.knocked.contains_key(&entity) {
             // No wreck to show, but it comes loose (a barricade, a café
             // chair): it goes flying rather than vanish.
@@ -2289,6 +2318,7 @@ impl Props {
                 p.preset,
             );
         }
+        self.wall_wreck(physics, entity);
     }
 
     /// Whether `point` is within `pad` metres of `entity`'s model's box;
@@ -2906,6 +2936,10 @@ impl Props {
             let Some(p) = self.shown.get(&e) else {
                 continue;
             };
+            if p.wrecked {
+                self.wall_wreck(physics, e);
+                continue;
+            }
             let model = (self.models.get(&p.model)).and_then(Option::as_ref);
             // Some parts broken: the rest's collision.
             let partial = (model.and_then(|m| m.gpu.parts.as_ref()))
@@ -3251,6 +3285,7 @@ impl Props {
         // Its textures follow its level (`ResParts_SetLevel` 0x8256E970).
         m.gpu.hold_texture_level(materials, level);
         m.collision = cpu.collision;
+        m.wreck = cpu.wreck;
         m.breakup = cpu.breakup;
         self.levels.insert(hash, level);
         for e in users {
@@ -3343,7 +3378,7 @@ impl Props {
                 // bodiless or not. Queued for the rebuild ([`BuildQueue`]),
                 // as the 360 builds an object once its model's physics is
                 // in (0x82182848), not at once.
-                if self.walled(e, p) {
+                if self.walled(e, p) || (p.wrecked && cpu.wreck.is_some()) {
                     queued.push(e);
                 }
             }
@@ -3381,6 +3416,7 @@ impl Props {
             Some(PropModel {
                 gpu,
                 collision: cpu.collision,
+                wreck: cpu.wreck,
                 breakup: cpu.breakup,
                 sent_off: cpu.sent_off,
                 members,
@@ -3670,8 +3706,14 @@ impl Props {
                 },
             );
             self.changed();
-            // Its physics for the parts shown, once.
+            // Its physics for the parts shown, once; a wreck's own stands
+            // already.
+            let walled_wreck = self.shown.get(&e).is_some_and(|p| {
+                let model = self.models.get(&p.model).and_then(Option::as_ref);
+                p.wrecked && model.is_some_and(|m| m.wreck.is_some())
+            });
             if collision_changed
+                && !walled_wreck
                 && !parts.meshes.is_empty()
                 && let Some(p) = self.shown.get(&e)
             {
@@ -4346,6 +4388,8 @@ impl Loaders {
                                         .ok()
                                         .and_then(|u| u.top_level(*b"PHY2"));
                                     cpu.breakup = Breakup::of(&parsed, phy2, 0).map(Arc::new);
+                                    cpu.wreck =
+                                        CollisionShape::for_wreck(&parsed, phy2).map(Arc::new);
                                     cpu.sent_off =
                                         CpuModel::sent_off_of(&data, &parsed, 0).map(Arc::new);
                                     cpu.decode_textures_at(source, MODEL_TEXTURE_WIDTH, level);
@@ -4455,6 +4499,7 @@ mod tests {
             Some(PropModel {
                 gpu,
                 collision: None,
+                wreck: None,
                 breakup: None,
                 sent_off: None,
                 members: Vec::new(),
@@ -4495,6 +4540,7 @@ mod tests {
             Some(PropModel {
                 gpu: crate::npc::tests::empty_model(),
                 collision: None,
+                wreck: None,
                 breakup: None,
                 sent_off: None,
                 members: Vec::new(),
@@ -4572,6 +4618,7 @@ mod tests {
             Some(PropModel {
                 gpu: crate::npc::tests::empty_model(),
                 collision: None,
+                wreck: None,
                 breakup: None,
                 sent_off: None,
                 members: Vec::new(),
@@ -4641,6 +4688,7 @@ mod tests {
             Some(PropModel {
                 gpu: crate::npc::tests::empty_model(),
                 collision: None,
+                wreck: None,
                 breakup: None,
                 sent_off: None,
                 members: Vec::new(),
@@ -4739,6 +4787,7 @@ mod tests {
                 Some(PropModel {
                     gpu: crate::npc::tests::empty_model(),
                     collision: None,
+                    wreck: None,
                     breakup: None,
                     sent_off: None,
                     members: Vec::new(),
@@ -4846,6 +4895,59 @@ mod tests {
     }
     use super::*;
     use m2_engine::{CollisionShape, LoosePiece};
+
+    /// A blown-up villa front keeps its floor and steps in the way: its
+    /// wreck's own collision takes the standing one's place (#1531: he
+    /// fell through the floor and walked under the courtyard). One whose
+    /// wreck has none is in nobody's way, as before.
+    #[test]
+    fn a_wrecks_floor_still_stands() {
+        for floor in [true, false] {
+            let mut physics = Physics::new();
+            let mut props = Props::default();
+            props.shown.insert(
+                1,
+                Prop {
+                    model: 7,
+                    position: Vec3::ZERO,
+                    rotation: Quat::IDENTITY,
+                    wrecked: false,
+                    template: 0,
+                    named: false,
+                    preset: Default::default(),
+                },
+            );
+            props.models.insert(
+                7,
+                Some(PropModel {
+                    gpu: crate::npc::tests::model_hiding([vec![false, true], vec![true, false]]),
+                    collision: Some(CollisionShape::cuboid(Vec3::new(5.0, 10.0, 5.0))),
+                    wreck: floor
+                        .then(|| Arc::new(CollisionShape::cuboid(Vec3::new(5.0, 1.0, 5.0)))),
+                    breakup: None,
+                    sent_off: None,
+                    members: Vec::new(),
+                    gate: None,
+                    wind: None,
+                }),
+            );
+            let shape = CollisionShape::cuboid(Vec3::new(5.0, 10.0, 5.0));
+            physics.add_static(StaticKey::Entity(1), &shape, Vec3::ZERO, Quat::IDENTITY);
+            let top = |physics: &mut Physics| {
+                physics.step(1.0 / 60.0);
+                let from = Vec3::new(1.0, 30.0, 1.0);
+                physics
+                    .cast_ray_fixed(from, Vec3::NEG_Y, 60.0)
+                    .map(|h| (from.y - h.0).round())
+            };
+            assert_eq!(top(&mut physics), Some(10.0));
+            assert!(props.wreck(&mut physics, 1, None));
+            assert_eq!(top(&mut physics), floor.then_some(1.0));
+            // Gone with its layer.
+            props.hide(&mut physics, [1]);
+            assert_eq!(top(&mut physics), None);
+        }
+    }
 
     /// A placed object coming loose asks the disposer for a place by the
     /// 360's choice (0x822099B8): trees the fifth pool, those labelled
