@@ -2179,6 +2179,61 @@ pub struct HeldItem {
     pub left: bool,
 }
 
+/// A throw's steps from the grab to the release, for the check line the
+/// release logs (#1558): the item must be in her hand from at most
+/// [`ThrowWatch::LATE`] steps into the grab (its `createexplosiveprop` is
+/// 0.01 s in) to the release, never leave it before, and the hand it is
+/// in must be the raised one as it goes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ThrowWatch {
+    /// Steps seen.
+    pub steps: u32,
+    /// Steps before the item first appeared.
+    pub before: u32,
+    /// Steps without it after it had appeared.
+    pub gaps: u32,
+    seen: bool,
+}
+
+impl ThrowWatch {
+    /// Steps the item may take to appear (a tenth of a second at 60 Hz).
+    pub const LATE: u32 = 6;
+
+    pub fn step(&mut self, held: bool) {
+        self.steps += 1;
+        match (held, self.seen) {
+            (true, _) => self.seen = true,
+            (false, false) => self.before += 1,
+            (false, true) => self.gaps += 1,
+        }
+    }
+
+    /// The check line: `held` what is in her hand as she lets go, and
+    /// `raised` whether her left hand is the higher (`None`: no body).
+    pub fn line(&self, held: Option<HeldItem>, raised: Option<bool>) -> String {
+        let hand_ok = match (held, raised) {
+            (Some(h), Some(left_up)) => h.left == left_up,
+            (Some(_), None) => true,
+            (None, _) => false,
+        };
+        let pass = held.is_some() && self.gaps == 0 && self.before <= Self::LATE && hand_ok;
+        format!(
+            "throw-check: {} (in hand {} of {} steps, {} before it appeared, {} gaps; \
+             it goes from the {} hand)",
+            if pass { "PASS" } else { "FAIL" },
+            self.steps - self.before - self.gaps,
+            self.steps,
+            self.before,
+            self.gaps,
+            match raised {
+                Some(true) => "raised left",
+                Some(false) => "raised right",
+                None => "unknown",
+            }
+        )
+    }
+}
+
 /// The left hand's weapon attach point.
 pub fn left_attach(skeleton: &Skeleton) -> Option<usize> {
     node(skeleton, LEFT_ATTACH)
@@ -2818,6 +2873,9 @@ pub struct Combat {
     /// The explosive in her hand, from her clip's `createexplosiveprop`
     /// until it is thrown ([`HeldItem`]).
     held_item: Option<HeldItem>,
+    /// The throw under way, for its check line at the release
+    /// ([`ThrowWatch`]).
+    throw_watch: Option<ThrowWatch>,
     /// The explosive she is throwing is still to be taken from her stock:
     /// the 360 takes it as it appears in her hand ([`HeldItem`]).
     ammo_due: bool,
@@ -3386,6 +3444,7 @@ impl Default for Combat {
             charge_guids: std::collections::HashMap::new(),
             throwing_designator: false,
             held_item: None,
+            throw_watch: None,
             ammo_due: false,
             last_launch: None,
             fuses: Vec::new(),
@@ -5017,6 +5076,15 @@ impl Combat {
             self.held_item = None;
             self.ammo_due = false;
         }
+        // Each step of a throw from the grab to the release: whether the
+        // item was in her hand ([`ThrowWatch`]).
+        if on_foot && (self.grab_pending || self.throw_in.is_some()) {
+            self.throw_watch
+                .get_or_insert_with(ThrowWatch::default)
+                .step(self.held_item.is_some());
+        } else if self.throw_in.is_none() && !self.grab_pending {
+            self.throw_watch = None;
+        }
         // `releasegrenade`: the grenade leaves her hand; knocked down or in
         // a vehicle by then, she never let go. A throw whose clip ended
         // without it never lets go either.
@@ -5035,6 +5103,9 @@ impl Combat {
                         ),
                         None => eprintln!("throw: lets go of nothing held"),
                     }
+                    let raised = Self::raised_hand(f);
+                    let watch = self.throw_watch.take().unwrap_or_default();
+                    eprintln!("{}", watch.line(self.held_item, raised));
                     self.throw(f, hand);
                 }
             } else if f.player.throwing.is_none() {
@@ -9279,6 +9350,19 @@ impl Combat {
         let (nodes, _) = rig.posed();
         let at = nodes.get(node)?.w_axis.truncate();
         Some(f.player.model_matrix().transform_point3(at))
+    }
+
+    /// Which of her hands' attach points is the higher as she is posed
+    /// now (`Some(true)`: the left), for the throw's check line.
+    fn raised_hand(f: &Field<'_>) -> Option<bool> {
+        let (_, rig) = f.player.model.as_ref()?;
+        let (nodes, _) = rig.posed();
+        let y = |n: Option<usize>| Some(nodes.get(n?)?.w_axis.y);
+        let (l, r) = (
+            y(left_attach(&rig.skeleton))?,
+            y(right_attach(&rig.skeleton))?,
+        );
+        Some(l > r)
     }
 
     /// Where her two hands' attach points are as she is posed now, in her
@@ -15986,6 +16070,34 @@ mod tests {
         combat.take_due_ammo();
         combat.take_due_ammo();
         assert_eq!(combat.charges, 1);
+    }
+
+    // #1558's check line: in hand from early in the grab to the release,
+    // with no gap, and going from the raised hand.
+    #[test]
+    fn a_throws_check_line_passes_only_when_the_item_stays_in_the_raised_hand() {
+        let left = Some(HeldItem {
+            what: Flying::Grenade,
+            left: true,
+        });
+        let mut w = ThrowWatch::default();
+        w.step(false);
+        for _ in 0..40 {
+            w.step(true);
+        }
+        assert!(w.line(left, Some(true)).starts_with("throw-check: PASS"));
+        assert!(w.line(left, Some(false)).starts_with("throw-check: FAIL"));
+        assert!(w.line(None, Some(true)).starts_with("throw-check: FAIL"));
+        let mut gap = w;
+        gap.step(false);
+        gap.step(true);
+        assert!(gap.line(left, Some(true)).starts_with("throw-check: FAIL"));
+        let mut late = ThrowWatch::default();
+        for _ in 0..=ThrowWatch::LATE {
+            late.step(false);
+        }
+        late.step(true);
+        assert!(late.line(left, Some(true)).starts_with("throw-check: FAIL"));
     }
 
     // #1558: without a grab before it, the throw itself puts the grenade
