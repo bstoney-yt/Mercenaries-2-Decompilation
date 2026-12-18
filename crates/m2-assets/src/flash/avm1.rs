@@ -1959,6 +1959,24 @@ impl Avm {
         }
     }
 
+    /// Calls the `onLoad` of each of `ids` that has one: sprites whose
+    /// first frame's scripts have just run ([`Player::take_loaded`]).
+    fn load_events(&mut self, player: &mut Player, ids: &[ClipId]) {
+        for &id in ids {
+            if player.clip(id).is_none() {
+                continue;
+            }
+            let Some(o) = self.clips.get(&id).cloned() else {
+                continue;
+            };
+            let h = o.borrow().own("onLoad");
+            if let Some(f @ Value::Object(_)) = h {
+                self.budget = 0;
+                self.call_value(player, &f, &Value::Object(o), &[]);
+            }
+        }
+    }
+
     /// Calls each instance's `onEnterFrame`, then intervals due by `time`.
     fn enter_frame(&mut self, player: &mut Player) {
         for id in player.order() {
@@ -2421,6 +2439,19 @@ impl fmt::Debug for Runtime {
     }
 }
 
+impl Value {
+    /// The instance this is, if it is one.
+    pub fn clip(&self) -> Option<ClipId> {
+        match self {
+            Value::Object(o) => match o.borrow().kind {
+                ObjKind::Clip(id) => Some(id),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+}
+
 impl Runtime {
     /// Starts `player`'s movie: its init scripts, then its first frame's.
     pub fn new(mut player: Player) -> Self {
@@ -2456,13 +2487,15 @@ impl Runtime {
         self.run_due();
     }
 
-    /// Runs the scripts due (and those they make due), in order; loads the
-    /// movies asked for.
+    /// Runs the scripts due (and those they make due), in order, each new
+    /// sprite's `onLoad` after its first frame's; loads the movies asked
+    /// for.
     pub fn run_due(&mut self) {
         for _ in 0..64 {
             self.load_movies();
             let due = self.player.take_scripts();
-            if due.is_empty() {
+            let loaded = self.player.take_loaded();
+            if due.is_empty() && loaded.is_empty() {
                 break;
             }
             for (id, frame, code) in due {
@@ -2470,6 +2503,7 @@ impl Runtime {
                     self.avm.run_script(&mut self.player, id, &code);
                 }
             }
+            self.avm.load_events(&mut self.player, &loaded);
         }
     }
 
@@ -2494,6 +2528,31 @@ impl Runtime {
             self.run_due();
             played += 1;
         }
+    }
+
+    /// The box round what instance `v` draws, in stage pixels.
+    pub fn bounds(&self, v: &Value) -> Option<[f32; 4]> {
+        world_bounds(&self.player, v.clip()?)
+    }
+
+    /// The root of the movie on level `n`, if one is loaded there.
+    pub fn level(&mut self, n: i32) -> Option<Value> {
+        let root = *self.player.levels.get(&n)?;
+        Some(Value::Object(self.avm.clip_object(root)))
+    }
+
+    /// Calls `owner`'s function `name` with `args`, then runs the scripts
+    /// that makes due.
+    pub fn call_on(&mut self, owner: &Value, name: &str, args: &[Value]) -> Value {
+        let f = self.avm.get(&mut self.player, owner, name);
+        if matches!(f, Value::Undefined) {
+            self.avm.log.push(format!("call {name}: no such function"));
+            return Value::Undefined;
+        }
+        self.avm.budget = 0;
+        let r = self.avm.call_value(&mut self.player, &f, owner, args);
+        self.run_due();
+        r
     }
 
     /// Calls the function at `path` (`MapIntialize`, `_root.map_mc.f`) with

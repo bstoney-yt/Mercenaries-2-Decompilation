@@ -75,10 +75,28 @@ game's states in [game-flow.md](game-flow.md).
   (`Shell_QueueMessageOnce` 0x8237B4B0). A new save is offered only with
   more than **0x20000** units free on the storage device
   (`Shell_CreateSaveIfSpace` 0x8237D4F0; Open: the unit).
-- Traced: **the minimap movie** (`Minimap_*` 0x823707F8-0x82372170). It
-  binds the clips `_level1.map_mc`, `icons_mask_mc`, `insidemap_mc`,
-  `iconsStickyMaster_mc`, `iconsMaster_mc`, `crosshair_mc` and the icon
-  header, and keeps up to **512 blips** (`Minimap_AddBlip` 0x82370BD0).
+- Traced: **the PDA map's icons** (0x823707F8-0x82372170; earlier named
+  the minimap movie here, wrongly: it is the PDA's map, `map.swf` on
+  `topbar`'s `_level1`). It binds the clips `_level1.map_mc`,
+  `icons_mask_mc`, `insidemap_mc`, `iconsStickyMaster_mc`,
+  `iconsMaster_mc`, `crosshair_mc` and the icon header, and keeps up to
+  **512 blips** (0x82370BD0). The movie attaches the icons (its `onLoad`)
+  but places none: its own placing runs only in its test mode. Each frame
+  after the movie's (0x823831F0 -> 0x82371450) the engine places every
+  icon (0x823708F8: map position x 0.25, 0x820DABDC, against the inner
+  map, times the map's scale; sticky ones held to the window's edge,
+  others hidden outside it) and picks the one under the crosshair
+  (0x82370EA0, within 225 squared, 0x820F8C1C: `updateHit`, `iconHeader`,
+  `clearHit`). Known blips' `UpdateBlip`s stay with the engine; only the
+  beacon's and new blips' reach the movie (0x82323E78). Ported in
+  `m2-alpha`'s `pda_map`.
+- Traced: **a movie's `onLoad`** (the sprite's load event, 0x8273A128):
+  event 10 (`onLoad`, names at 0x82B4D1D0) is queued with the sprite's
+  first frame's actions (0x82739558) and runs after them, once, so the
+  handler that frame sets is the one called. The PDA map sets its own
+  there: it attaches the icons, centres on her and sets the pan limits
+  (`widthHalf`, `heightHalf`); without it the map showed no icons and its
+  pan had no limit.
 - Traced: **the GPS line** (`GpsTrail_AddPoint` 0x82388798,
   `Gps_SendLines` 0x82388870). The route is kept as up to **256 points**
   (x, z), laid from the destination end, so the newest is her end. A

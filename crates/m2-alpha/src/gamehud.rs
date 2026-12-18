@@ -1425,6 +1425,9 @@ impl CallArg {
 /// (it has the controls).
 #[derive(Clone, Debug, Default, PartialEq)]
 struct PauseOut {
+    /// The PDA map's blips as the engine's step has them
+    /// ([`crate::pda_map`]), for `--pda-check`.
+    pda: crate::pda_map::Marks,
     news: crate::pause::News,
     available: bool,
     store: bool,
@@ -1514,6 +1517,7 @@ pub struct GameHud {
     /// What the game's pause menu asked of play, not yet taken, and
     /// whether the HUD's scripts have it ([`crate::pause`]).
     pause_news: crate::pause::News,
+    pda: crate::pda_map::Marks,
     pause_available: bool,
     /// The shop's store screen is up, as last drawn.
     store_up: bool,
@@ -1583,6 +1587,7 @@ impl GameHud {
             last_time: None,
             shell: ShellNews::default(),
             pause_news: crate::pause::News::default(),
+            pda: crate::pda_map::Marks::default(),
             pause_available: false,
             store_up: false,
             fanfare_up: false,
@@ -1600,6 +1605,21 @@ impl GameHud {
     /// go to it, [`HudState::pad_keys`]).
     pub fn store_up(&self) -> bool {
         self.ready() && self.store_up
+    }
+
+    /// The PDA map's blips, as last drawn (for `--pda-check`).
+    pub fn pda_marks(&self) -> &crate::pda_map::Marks {
+        &self.pda
+    }
+
+    /// How many pieces the HUD last drew with texture `name` (for
+    /// `--pda-check`).
+    pub fn drawn_with(&self, name: &str) -> usize {
+        let hash = texture_hash(name);
+        self.prims
+            .iter()
+            .filter(|p| p.texture == Some(hash))
+            .count()
     }
 
     /// A fanfare's panel is up (for `--fanfare-check`).
@@ -1802,6 +1822,7 @@ impl GameHud {
                     }
                 }
                 let (pause, shell) = (*pause, *shell);
+                self.pda = pause.pda;
                 self.pause_news.merge(pause.news);
                 self.pause_available = pause.available;
                 self.store_up = pause.store;
@@ -3240,6 +3261,12 @@ impl Thread {
             choices,
             shell: Box::default(),
             pause: Box::new(PauseOut {
+                pda: self
+                    .flash
+                    .values_mut()
+                    .find(|m| m.swf == PDA_MOVIES[0])
+                    .map(|m| m.pda.marks(&mut m.rt))
+                    .unwrap_or_default(),
                 news: self.pause_native.take_news(),
                 available: names.values().any(|n| n == PAUSE_LAYOUT),
                 store: self.store_up(),
@@ -3733,7 +3760,7 @@ impl Thread {
                     rt,
                     seen: None,
                     since_status: f64::INFINITY,
-                    levels: Vec::new(),
+                    pda: crate::pda_map::PdaMap::default(),
                     drawn: std::cell::Cell::new(None),
                 },
             );
@@ -3762,6 +3789,11 @@ impl Thread {
                     FlashArg::Text(t) => avm1::Value::Str(t.into()),
                 })
                 .collect();
+            // The engine keeps the PDA map's blips itself, and the movie
+            // hears only some of their moves.
+            if m.swf == PDA_MOVIES[0] && !m.pda.hears(&name, &args) {
+                continue;
+            }
             log.push(format!("flash {}: {name}({} args)", m.swf, args.len()));
             m.rt.call(&name, &args);
         }
@@ -3828,6 +3860,9 @@ impl Thread {
             if !paused {
                 m.rt.step(dt as f32);
             }
+            if m.swf == PDA_MOVIES[0] {
+                m.pda.frame(&mut m.rt);
+            }
             m.since_status += dt;
             if m.since_status >= 1.0 {
                 m.since_status = 0.0;
@@ -3842,21 +3877,6 @@ impl Thread {
                 log.push(format!("flash {}: {line}", m.swf));
             }
             commands.extend(m.rt.take_commands().into_iter().map(|c| (id, c)));
-            let levels: Vec<_> =
-                m.rt.player
-                    .levels
-                    .iter()
-                    .filter(|(l, _)| **l != 0)
-                    .map(|(&l, &r)| (l, r))
-                    .collect();
-            if levels != m.levels {
-                // topbar's `UpdateBlip` places icons on `_level1`'s map,
-                // so blips sent before it loaded go again.
-                if levels.iter().any(|l| !m.levels.contains(l)) {
-                    screen.borrow_mut().resend_pda_blips(id);
-                }
-                m.levels = levels;
-            }
         }
         {
             let movies = self.movies.borrow();
@@ -5716,9 +5736,8 @@ struct FlashMovie {
     seen: Option<(Option<[i32; 4]>, bool)>,
     /// Seconds since its state was last logged ([`flash_status`]).
     since_status: f64,
-    /// The movies on other levels, by their roots, as last seen: one
-    /// loaded (topbar's map) needs the PDA's blips again.
-    levels: Vec<(i32, flash::ClipId)>,
+    /// For the PDA's movie, its map's icons, which the engine places.
+    pda: crate::pda_map::PdaMap,
     /// The box its stage was last drawn in (screen points): where the
     /// mouse is on it ([`GameHud::mouse`]).
     drawn: std::cell::Cell<Option<[f32; 4]>>,
@@ -7981,6 +8000,7 @@ mod paint_tests {
             last_call: 0,
             last_time: None,
             pause_news: crate::pause::News::default(),
+            pda: crate::pda_map::Marks::default(),
             pause_available: false,
             store_up: false,
             fanfare_up: false,
