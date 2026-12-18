@@ -1841,8 +1841,10 @@ radio may take over from, and the next song as one ends. Not as the 360's:
 - **Coming back.** The score returns in the state it is in by then; the
   360 asks for the state it was in as the radio began.
 
-- **Effect sounds.** A tree top's fire picks its near or far stand-in once,
-  as it starts, where the 360 swaps them as the camera moves; the draw
+- **Effect sounds.** `GenericLOD` stand-ins are not shown (a tree top's
+  fire shows no flames): shown at the effect's start they doubled the
+  explosions and smoke plumes the port draws by other routes. They still
+  set how long such an effect, and its sound, lasts. The draw
   that spreads effects' lives (`Duration` give or take `DurationVar`) is
   the port's own even spread, not the 360's random draw.
 - **Tree cells.** The 360 grows each tree cell's fade distance in from

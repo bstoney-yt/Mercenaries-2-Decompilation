@@ -331,15 +331,13 @@ impl ParticleDraw {
                     });
                 }
             }
-            // One that shows nothing itself shows its stand-in for how far
-            // the camera is (chosen once, as it starts: the port's own).
-            let shown = id.map(|id| {
-                templates
-                    .lod_bands
-                    .get(&id)
-                    .and_then(|b| m2_engine::particles::stand_in(b, fx.at.distance(self.eye)))
-                    .unwrap_or(id)
-            });
+            // Its own effects only. Its `GenericLOD` stand-ins are not
+            // shown: shown at its start (#1621) they drew explosions and
+            // smoke plumes again on top of those the port already draws
+            // for them, and burning cars flared up over and over (playtest
+            // 2026-12-17). Until the 360's stand-in objects are followed
+            // through, a tree top's fire shows no flames (GAPS.md).
+            let shown = id;
             let effects: Vec<u32> =
                 shown.map_or_else(Vec::new, |id| self.lib.of_template(id).to_vec());
             let first = !self.resolved.contains_key(&label);
