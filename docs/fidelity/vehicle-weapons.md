@@ -26,9 +26,10 @@ in [weapons.md](weapons.md).
 - **Defaults.** A `Turret` record with no `MaxYawSpeed` or
   `MaxPitchSpeed` turns at 20° a second; the accelerations default to
   1200° a second². Its limits default to ±90°. Traced.
-- **Vehicle guns reload at once.** A vehicle gun refills its clip on the
-  next trigger pull after it runs dry. The only wait is the time between
-  shots, 60 / `RateOfFire`. Traced.
+- **Vehicle guns reload at once, if they have ammunition to load.** The
+  clip refills on the next trigger pull after it runs dry, with no wait
+  but the time between shots, 60 / `RateOfFire`. A gun with no reserve
+  stays empty unless its user never runs out. Traced.
 - **Shells keep their speed and bend.** A round with a non-zero
   `GravityScale` bends under the world's gravity × `GravityScale` but
   keeps its launch speed. A round with 0 flies straight, and 0 is the
@@ -171,9 +172,20 @@ posts 0x25092A0B. Traced.
 **Vehicle seats** (0x8242E7A0): while fire is held, a usable gun fires
 (`Weapon_StartFire` 0x82283070). A gun that cannot fire and may reload
 (`Weapon_CanReload`) starts an instant-by-default reload. So a vehicle
-gun's clip refills on the first pull after it empties. Its only pause
-is the time between shots, 60 / `RateOfFire`, which `Weapon_CanReload`
-waits for (cooldown ≤ 0). Traced.
+gun's clip refills on the first pull after it empties, if there is
+ammunition to load. Its only pause is the time between shots,
+60 / `RateOfFire`, which `Weapon_CanReload` waits for (cooldown ≤ 0).
+Traced.
+
+**Ammunition to load** (0x8227F600, asked by `Weapon_CanReload` and
+`Weapon_StartReload`): the gun has spare clips (state +0x24), or its
+`MaxAmmoReserve` is -1, or its user is in the set 0x83657F28. An object
+with an `Ai` component joins that set when it wakes (0x82400128), unless
+its flag 0x80 in store 0x8365808C is set; `Object.SetInfiniteAmmo`
+(0x823305F0) adds one too. Traced. So a gun with no reserve, as the
+AMX-30's `Mounted Heavy MG (Tank) (VZ)` (300 rounds), stays empty once
+the player has fired it dry. Inferred: that the player is not in the set
+by default.
 
 ## The shell's flight
 
@@ -240,7 +252,7 @@ down at a steady rate and the shell does not gain speed.
 | Missing speed fields | 20°/s | 20°/s, limits ±90° (`seats.rs` `turret_angle`) — matches |
 | Close aim | pitch blend within 5 m of the muzzle (player) | none |
 | Free turrets | hinge on the body, return to centre when released | the turret her seat aimed turns back to centre and rests (`game.rs` `release_turrets`); no hinge |
-| Vehicle reload | instant on the next pull; only 60 / `RateOfFire` | 60 / `RateOfFire` (`combat.rs`) — matches |
+| Vehicle reload | instant on the next pull, if there is ammunition to load; only 60 / `RateOfFire` | her mounted bullet guns run dry and stay so (`scene.rs` `take_round`); launchers and non-tank cannons fire without end |
 | Shell path | bends under g × `GravityScale` at constant speed, 0.08 s sub-steps | straight line (`combat.rs` `Projectile::Rocket` ignores `gravity_scale`) |
 | `GravityScale` default | 0 | 1.0 in `tuning.rs`, 0.0 in `weapons.rs` |
 | Gravity | the world's (9.0) | 9.81 where used |
@@ -266,8 +278,8 @@ down at a steady rate and the shell does not gain speed.
    drops 36.0 m (±0.3) by 200 m in 2.85 s.
 6. **`GravityScale` default.** Make `tuning.rs` default to 0, as the
    schema does.
-7. **Reload.** Nothing to change for vehicle guns. Keep the cooldown as
-   the only wait.
+7. **Reload.** Keep the cooldown as the only wait, and refill only a gun
+   that has ammunition to load.
 
 ## Function index
 
