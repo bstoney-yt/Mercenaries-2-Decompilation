@@ -2488,8 +2488,8 @@ impl WgpuBackend {
             let (mut lo, mut hi, mut reach) =
                 (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN), 0.0f32);
             for m in palette.get(instance_first as usize..(instance_first + instances) as usize)? {
-                let (c, r) =
-                    shadow::transformed(call.world * Mat4::from_cols_array(m), (centre, radius));
+                let placed = crate::backend::instance_placement(Mat4::from_cols_array(m));
+                let (c, r) = shadow::transformed(call.world * placed, (centre, radius));
                 lo = lo.min(c);
                 hi = hi.max(c);
                 reach = reach.max(r);

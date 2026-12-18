@@ -515,6 +515,41 @@ struct ClumpGpu {
     bounds: Vec<(Vec3, f32)>,
 }
 
+/// Where a tree's stand-in starts to show, as a share of its fade
+/// distance: from there to the fade distance it fades in, whole beyond.
+/// From the 360 code: `Trees_CellFade` (0x821EF2C0) draws a tree's
+/// billboard where (d - start) / (fade - start) is above 0 (0x820baf14),
+/// with that, at most 1 (0x820baee8), as its opacity, and the start is
+/// the fade times 0.75 (0x820caf1c, in `Trees_UpdateVisible` 0x821F0938).
+pub const STAND_IN_FROM: f32 = 0.75;
+/// How a tree cell's fade distance grows each frame after the cell comes
+/// in, from [`STAND_IN_FROM`] times the eye's distance from the cell then
+/// up to its trees' own: 360 code, `Trees_UpdateVisible` (0x821F0938,
+/// 1.01 at 0x820f96dc), once a frame. So a cell's near trees come in from
+/// near to far rather than all at once.
+pub const CELL_FADE_GROWTH: f32 = 1.01;
+
+/// A tree's stand-in's opacity at `d` metres, its fade distance being
+/// `fade`; 0 draws none.
+pub fn stand_in_opacity(d: f32, fade: f32) -> f32 {
+    let start = fade * STAND_IN_FROM;
+    if fade <= start {
+        return 1.0;
+    }
+    ((d - start) / (fade - start)).clamp(0.0, 1.0)
+}
+
+/// A tree cell's fade distance when it comes in at `d` metres from the
+/// eye ([`CELL_FADE_GROWTH`]).
+pub fn cell_fade_start(d: f32) -> f32 {
+    d * STAND_IN_FROM
+}
+
+/// A tree cell's fade distance a frame after `fade`, at most `most`.
+pub fn cell_fade_grown(fade: f32, most: f32) -> f32 {
+    (fade * CELL_FADE_GROWTH).min(most)
+}
+
 /// A species' far stand-in on the GPU ([`world::FarTree`]): its parts,
 /// then its cap, in one buffer.
 #[derive(Debug)]
@@ -753,6 +788,10 @@ pub struct World {
     scatter: HashMap<u32, Slot<Vec<ClumpGpu>>>,
     /// Each tree species' far stand-in, by species.
     far_trees: Vec<Option<FarTreeGpu>>,
+    /// Each tree cell's fade distance while it grows in
+    /// ([`CELL_FADE_GROWTH`]), by bucket: the buckets stand for the 360's
+    /// tree cells.
+    tree_cells: FastMap<(i32, i32), f32>,
     objects: FastMap<(i32, i32), Vec<usize>>,
     /// Placed objects by model hash.
     by_model: HashMap<u32, Vec<usize>>,
@@ -962,6 +1001,7 @@ impl World {
             collided: HashSet::new(),
             scatter: HashMap::new(),
             far_trees,
+            tree_cells: FastMap::default(),
             objects,
             by_model,
             by_entity,
@@ -2181,22 +2221,68 @@ impl World {
         let mut drawn = 0;
         // Trees past their fade (or whose model hasn't loaded) within the
         // prop distance, by species.
-        let mut far: Vec<Vec<usize>> = vec![Vec::new(); self.far_trees.len()];
+        let mut far: Vec<Vec<(usize, f32)>> = vec![Vec::new(); self.far_trees.len()];
+        // A cell out of reach comes in afresh, as the 360's do when it
+        // loads them again.
+        self.tree_cells
+            .retain(|&(bx, bz), _| (b0.0..=b1.0).contains(&bx) && (b0.1..=b1.1).contains(&bz));
         for bx in b0.0..=b1.0 {
             for bz in b0.1..=b1.1 {
-                for &i in self.objects.get(&(bx, bz)).map_or(&[][..], Vec::as_slice) {
+                let placed = self.objects.get(&(bx, bz)).map_or(&[][..], Vec::as_slice);
+                // The cell's fade distance, grown since its first tree's
+                // model came in.
+                let cell_fade = match self.tree_cells.get_mut(&(bx, bz)) {
+                    Some(f) => {
+                        *f = cell_fade_grown(*f, self.settings.prop_distance);
+                        Some(*f)
+                    }
+                    None => {
+                        let came = placed.iter().any(|&i| {
+                            let o = &self.index.objects[i];
+                            world::tree_species(o.entity).is_some()
+                                && matches!(self.models.get(&o.model), Some(Slot::Ready(_)))
+                        });
+                        came.then(|| {
+                            let centre = Vec3::new(
+                                (bx as f32 + 0.5) * BUCKET,
+                                eye.y,
+                                (bz as f32 + 0.5) * BUCKET,
+                            );
+                            let f = cell_fade_start(centre.distance(eye));
+                            self.tree_cells.insert((bx, bz), f);
+                            f
+                        })
+                    }
+                };
+                for &i in placed {
                     let o = &self.index.objects[i];
                     let d = o.position.distance(eye);
                     if let Some(species) = world::tree_species(o.entity)
                         && d <= self.settings.prop_distance
-                        && (d > self.settings.reach_limit(o)
-                            || !matches!(self.models.get(&o.model), Some(Slot::Ready(_))))
                         && !self.hidden.contains(&o.model)
                     {
-                        if let Some(list) = far.get_mut(species) {
-                            list.push(i);
+                        let limit = self.settings.reach_limit(o);
+                        let fade = cell_fade.map_or(limit, |f| f.min(limit));
+                        let ready = matches!(self.models.get(&o.model), Some(Slot::Ready(_)));
+                        let gone = self.knocked.contains_key(&i) || self.taken.contains(&i);
+                        // Its stand-in fades in as it nears its fade
+                        // distance, over the model; whole where the model
+                        // isn't drawn.
+                        let opacity = if !ready || d > fade {
+                            1.0
+                        } else if gone {
+                            0.0
+                        } else {
+                            stand_in_opacity(d, fade)
+                        };
+                        if opacity > 0.0
+                            && let Some(list) = far.get_mut(species)
+                        {
+                            list.push((i, opacity));
                         }
-                        continue;
+                        if !ready || d > fade {
+                            continue;
+                        }
                     }
                     if d > self.settings.reach_limit(o)
                         || self.knocked.contains_key(&i)
@@ -2576,16 +2662,17 @@ impl World {
 
 impl World {
     /// Queues each species' far stand-in once per range, instanced at its
-    /// trees in `far` (object indices by species) that are in view: the
-    /// parts turned about the vertical to face `eye`, the cap turned with
-    /// its tree. Returns the trees drawn.
+    /// trees in `far` (object indices and the stand-in's opacity there
+    /// ([`stand_in_opacity`]), by species) that are in view: the parts
+    /// turned about the vertical to face `eye`, the cap turned with its
+    /// tree. Returns the trees drawn.
     fn draw_far_trees(
         &self,
         backend: &mut dyn RenderBackend,
         queue: &mut DrawQueue,
         eye: Vec3,
         frustum: &Frustum,
-        far: &[Vec<usize>],
+        far: &[Vec<(usize, f32)>],
     ) -> Result<usize, BackendError> {
         let mut drawn = 0;
         let mut facing: Vec<Mat4> = Vec::new();
@@ -2594,15 +2681,21 @@ impl World {
             let Some(gpu) = gpu else { continue };
             facing.clear();
             placed.clear();
-            for &i in trees {
+            for &(i, opacity) in trees {
                 let o = &self.index.objects[i];
                 if !frustum.sees(o.position + Vec3::Y * gpu.middle, gpu.radius) {
                     continue;
                 }
                 let to_eye = eye - o.position;
                 let turn = Quat::from_rotation_y(to_eye.x.atan2(to_eye.z));
-                facing.push(Mat4::from_rotation_translation(turn, o.position));
-                placed.push(Mat4::from_rotation_translation(o.rotation, o.position));
+                facing.push(m2_render::instance_with_opacity(
+                    Mat4::from_rotation_translation(turn, o.position),
+                    opacity,
+                ));
+                placed.push(m2_render::instance_with_opacity(
+                    Mat4::from_rotation_translation(o.rotation, o.position),
+                    opacity,
+                ));
             }
             if facing.is_empty() {
                 continue;
@@ -3225,6 +3318,36 @@ fn in_object_order<'a, S: std::hash::BuildHasher>(
 
 #[cfg(test)]
 mod tests {
+    // 0x821EF2C0: a 200 m tree's stand-in starts at 150 m, is half there
+    // at 175 m and whole from 200 m.
+    #[test]
+    fn a_trees_stand_in_fades_in_over_the_last_quarter_of_its_fade() {
+        use super::stand_in_opacity;
+        assert_eq!(stand_in_opacity(100.0, 200.0), 0.0);
+        assert_eq!(stand_in_opacity(150.0, 200.0), 0.0);
+        assert!((stand_in_opacity(175.0, 200.0) - 0.5).abs() < 1e-6);
+        assert_eq!(stand_in_opacity(200.0, 200.0), 1.0);
+        assert_eq!(stand_in_opacity(400.0, 200.0), 1.0);
+    }
+
+    // 0x821F0938: a cell coming in 120 m off starts at 90 m and grows 1%
+    // a frame, to its trees' own distance and no further.
+    #[test]
+    fn a_tree_cells_fade_grows_in_from_three_quarters_of_its_distance() {
+        use super::{cell_fade_grown, cell_fade_start};
+        let mut f = cell_fade_start(120.0);
+        assert_eq!(f, 90.0);
+        f = cell_fade_grown(f, 200.0);
+        assert!((f - 90.9).abs() < 1e-4);
+        let mut frames = 1;
+        while f < 200.0 {
+            f = cell_fade_grown(f, 200.0);
+            frames += 1;
+        }
+        assert_eq!(f, 200.0);
+        // ln(200 / 90) / ln(1.01): about 81 frames.
+        assert_eq!(frames, 81);
+    }
     use super::*;
 
     // The standing objects are made bodies in the same order from two maps

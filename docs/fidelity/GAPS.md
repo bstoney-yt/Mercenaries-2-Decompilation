@@ -1845,6 +1845,12 @@ radio may take over from, and the next song as one ends. Not as the 360's:
   as it starts, where the 360 swaps them as the camera moves; the draw
   that spreads effects' lives (`Duration` give or take `DurationVar`) is
   the port's own even spread, not the 360's random draw.
+- **Tree cells.** The 360 grows each tree cell's fade distance in from
+  0.75 times the eye's distance to the cell, 1% a frame (0x821F0938). The
+  port uses its 200 m streaming buckets as those cells (the 360's cell size
+  is not read here). A cell starts once a tree model in it has loaded, and
+  it grows 1% a frame at the port's frame rate. The 360 grows it at its
+  own rate.
 
 ## Closed
 

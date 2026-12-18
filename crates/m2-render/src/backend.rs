@@ -62,7 +62,8 @@ pub struct DrawCall {
     pub skin: Option<SkinHandle>,
     /// Draws the geometry once per matrix of this range (stored with
     /// [`RenderBackend::set_skin`]): instance `i` goes to world space by
-    /// `world * matrices[i]`. `None` draws it once.
+    /// `world * matrices[i]`, with the opacity [`instance_with_opacity`]
+    /// gave it. `None` draws it once.
     pub instances: Option<SkinHandle>,
     /// Added to the texture coordinates: a scrolling texture, such as a
     /// tank's moving tracks.
@@ -722,9 +723,38 @@ pub trait RenderBackend {
     }
 }
 
+/// `placed` (an affine instance matrix) carrying `opacity` for its
+/// instance, which multiplies the material's (so a cut-out thins away as
+/// it fades): 1 - opacity goes where an affine matrix has 0 (column 0,
+/// row 3), which the shader reads and clears before placing the instance.
+/// The 360's tree stand-ins are drawn with an opacity per tree
+/// (0x821EF2C0).
+pub fn instance_with_opacity(placed: Mat4, opacity: f32) -> Mat4 {
+    let mut m = placed;
+    m.x_axis.w = 1.0 - opacity.clamp(0.0, 1.0);
+    m
+}
+
+/// `m` without the opacity [`instance_with_opacity`] put in it.
+pub fn instance_placement(m: Mat4) -> Mat4 {
+    let mut m = m;
+    m.x_axis.w = 0.0;
+    m
+}
+
 #[cfg(test)]
 mod view_tests {
     use super::*;
+
+    #[test]
+    fn an_instances_opacity_rides_where_its_matrix_has_nothing() {
+        let placed = Mat4::from_translation(Vec3::new(3.0, 4.0, 5.0));
+        let m = instance_with_opacity(placed, 0.25);
+        assert_eq!(m.x_axis.w, 0.75);
+        assert_eq!(instance_placement(m), placed);
+        // Whole: the matrix as it was.
+        assert_eq!(instance_with_opacity(placed, 1.0), placed);
+    }
 
     #[test]
     fn other_near_and_far_keep_the_pictures_shape() {
