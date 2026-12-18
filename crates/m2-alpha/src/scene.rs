@@ -4933,23 +4933,21 @@ impl Scene {
                 None
             };
             model.draw_posed_face(backend, queue, body, &nodes, &skin, None, face)?;
-            // Throwing, her weapon is put away and the grenade is in her
-            // hand until it goes; calling a support strike, the
-            // designator is. Her rifle is her own or the carbine
-            // ([`crate::combat::Rifle`]).
+            // Throwing, the grenade is in her hand until it goes; calling
+            // a support strike, the designator is. Her rifle is her own or
+            // the carbine ([`crate::combat::Rifle`]).
             // An explosive her clip put in her hand sits on its attach
             // point ([`crate::combat::HeldItem`]) and her weapon stays in
             // her hands: from the 360 code, the weapons a person shows
             // follow the action's flag +0x20 (`Inventory_SyncHeldState`
             // 0x82280EF0), which the grab, hold and throw rows leave
-            // clear. Without one, a throw shows the grenade in her right
-            // hand in her weapon's place until it goes (the port's own).
+            // clear. A throw puts the item in her hand as it begins when
+            // no grab did (#1558), so the grenade is drawn on its own
+            // attach point, never in her weapon's place; a throw with
+            // nothing in hand (the designator's) shows no weapon.
             let held = fight.held_item();
             let weapon = match (player.throwing, fight.weapon) {
                 _ if fight.designator => self.arsenal.designator.as_ref(),
-                (Some(_), _) if held.is_none() && fight.grenade_in_hand() => {
-                    self.arsenal.grenade.as_ref()
-                }
                 (Some(_), _) if held.is_none() => None,
                 (_, Weapon::Rifle) => self.arsenal.of_gun(&fight.rifle),
                 (_, Weapon::Rpg) => self.arsenal.of_gun(&fight.launcher),
