@@ -440,9 +440,18 @@ slowing curve (0x822D3CB0, 0x822D40E0).
 3. **Ordnance speed.** Use the template's projectile speed when it has
    one.
 4. **Fuses.** Add `time` and `proximity`, the obstructed fuse's ray and
-   ground test, and the lost-target fallback.
+   ground test, and the lost-target fallback. **Ported** (2026-12-18,
+   `m2_engine::ordnance::Fuse`, flown by `m2-alpha` `strikes.rs`).
+   Invented: a proximity fuse's look-ahead meets its target within 1 m
+   (the 360 tests the target object's shape). Inferred: "used up" is at
+   or under 0; the fuse is tested on where the ordnance has come to
+   after its move, and goes off there.
 5. **Flyby.** Default speed 200; raise the path over objects at the
-   target; carry on past the target climbing.
+   target; carry on past the target climbing. **Ported** (2026-12-18).
+   Inferred: the port finds the tops within half the plane's size by
+   sampling the highest surface at the mark and eight points round it;
+   every plane uses the 10 m size (the port does not read the physics
+   record's +0x90).
 6. **Helicopter delivery.** Replace `flights.rs`'s invented flight with
    the hover drop and the drop on the move above, and fly away 1000 m
    once empty.

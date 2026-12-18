@@ -597,3 +597,340 @@ mod shell_arc_tests {
         assert!((t - 2.85).abs() < 0.05, "time {t}");
     }
 }
+
+/// An air strike's ordnance fuse kind (`RuntimeAirstrikeProjectile` +4).
+///
+/// From the 360 code: `Ordnance_Spawn` 0x82391B88 and
+/// `Ordnance_SpawnTargeted` 0x82391DA0 take the kind from the fuse name's
+/// first letter: `d` distance, `t` time, `o` obstructed, and for targeted
+/// ordnance only `p` proximity; any other name is impact.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FuseKind {
+    /// 0: goes off only by hitting something.
+    Impact,
+    /// 1: after flying the value in metres.
+    Distance,
+    /// 2: after the value in seconds.
+    Time,
+    /// 3: once its target is within the value (targeted ordnance only).
+    Proximity,
+    /// 4: once what lies ahead is within the value.
+    Obstructed,
+}
+
+impl FuseKind {
+    /// The kind a fuse `name` gives; `targeted` for
+    /// `SpawnTargettedOrdnance`, the only spawner that knows `p`.
+    ///
+    /// Inferred: the letter is compared without regard to case (every
+    /// shipped script writes the names in lower case).
+    pub fn of(name: &str, targeted: bool) -> Self {
+        match name.chars().next().map(|c| c.to_ascii_lowercase()) {
+            Some('d') => FuseKind::Distance,
+            Some('t') => FuseKind::Time,
+            Some('o') => FuseKind::Obstructed,
+            Some('p') if targeted => FuseKind::Proximity,
+            _ => FuseKind::Impact,
+        }
+    }
+}
+
+/// The fuse value a script that gives none leaves (`Airstrike.SpawnOrdnance`
+/// 0x82314B20's default, -1).
+pub const FUSE_DEFAULT: f32 = -1.0;
+
+/// How near a proximity fuse's look ahead must pass its target to meet
+/// it, metres. Invented: the 360 tests the line against the target
+/// object itself (its shape), which the port's strikes do not hold.
+pub const PROXIMITY_TARGET_RADIUS: f32 = 1.0;
+
+/// Where a fuse's ordnance stands this frame ([`Fuse::step`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FuseFrame {
+    /// Where it is now.
+    pub at: Vec3,
+    /// Its velocity now (its facing is along it).
+    pub velocity: Vec3,
+    /// How far it moved this frame.
+    pub moved: f32,
+    /// The frame's time, seconds.
+    pub dt: f32,
+    /// Its target's place; `None` once the target is gone (or it had none).
+    pub target: Option<Vec3>,
+}
+
+/// A piece of air strike ordnance's fuse record: its kind, what is left
+/// of its value, and the obstructed fuse's ray cast last frame.
+///
+/// From the 360 code (store 0x83656754, `RuntimeAirstrikeProjectile`):
+/// +0 the value, +4 the kind, +0x20 the pending ray.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Fuse {
+    pub kind: FuseKind,
+    pub value: f32,
+    /// The obstructed fuse's ray from last frame: `None` before the first
+    /// cast, `Some(None)` for a miss, `Some(Some(d))` for a hit `d` out.
+    pending: Option<Option<f32>>,
+}
+
+impl Fuse {
+    pub fn new(kind: FuseKind, value: f32) -> Self {
+        Self {
+            kind,
+            value,
+            pending: None,
+        }
+    }
+
+    /// One frame's fuse test (`Ordnance_FuseStep` 0x82391678, run from the
+    /// component update 0x8240ADF8): whether it goes off now. `ray(from,
+    /// way, length)` is the distance to the first thing along a ray;
+    /// `ground(x, z)` the ground's height there.
+    ///
+    /// From the 360 code:
+    /// - distance: the value less the distance flown, gone off once used
+    ///   up;
+    /// - time: the value less `dt`, gone off once used up;
+    /// - proximity: gone off when the target is within the value, or the
+    ///   line from it along its facing for the value meets the target
+    ///   (see [`PROXIMITY_TARGET_RADIUS`]); a lost target turns it into
+    ///   an impact fuse;
+    /// - obstructed: last frame's ray (along its facing, speed x dt x 2
+    ///   plus the value long) hit something within the value; or, falling,
+    ///   the point the value ahead along its facing is under the ground.
+    ///   A new ray is cast for next frame.
+    ///
+    /// Inferred: "used up" is at or under 0; the ground test runs before
+    /// the ray is cast again.
+    pub fn step(
+        &mut self,
+        f: &FuseFrame,
+        mut ray: impl FnMut(Vec3, Vec3, f32) -> Option<f32>,
+        mut ground: impl FnMut(f32, f32) -> Option<f32>,
+    ) -> bool {
+        match self.kind {
+            FuseKind::Impact => false,
+            FuseKind::Distance => {
+                self.value -= f.moved;
+                self.value <= 0.0
+            }
+            FuseKind::Time => {
+                self.value -= f.dt;
+                self.value <= 0.0
+            }
+            FuseKind::Proximity => {
+                let Some(target) = f.target else {
+                    self.kind = FuseKind::Impact;
+                    return false;
+                };
+                if f.at.distance(target) <= self.value {
+                    return true;
+                }
+                let Some(facing) = f.velocity.try_normalize() else {
+                    return false;
+                };
+                let along = (target - f.at).dot(facing).clamp(0.0, self.value.max(0.0));
+                (f.at + facing * along).distance(target) <= PROXIMITY_TARGET_RADIUS
+            }
+            FuseKind::Obstructed => {
+                if let Some(Some(d)) = self.pending
+                    && d <= self.value
+                {
+                    return true;
+                }
+                let facing = f.velocity.try_normalize();
+                if let Some(facing) = facing
+                    && f.velocity.y < 0.0
+                {
+                    let ahead = f.at + facing * self.value;
+                    if ground(ahead.x, ahead.z).is_some_and(|g| ahead.y < g) {
+                        return true;
+                    }
+                }
+                self.pending = facing.map(|w| {
+                    let length = f.velocity.length() * f.dt * 2.0 + self.value;
+                    ray(f.at, w, length)
+                });
+                false
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod fuse_tests {
+    use super::*;
+
+    fn frame(at: Vec3, velocity: Vec3, dt: f32, target: Option<Vec3>) -> FuseFrame {
+        FuseFrame {
+            at,
+            velocity,
+            moved: velocity.length() * dt,
+            dt,
+            target,
+        }
+    }
+
+    fn no_ray(_: Vec3, _: Vec3, _: f32) -> Option<f32> {
+        None
+    }
+
+    fn no_ground(_: f32, _: f32) -> Option<f32> {
+        None
+    }
+
+    #[test]
+    fn kinds_read_by_the_first_letter() {
+        assert_eq!(FuseKind::of("distance", false), FuseKind::Distance);
+        assert_eq!(FuseKind::of("time", false), FuseKind::Time);
+        assert_eq!(FuseKind::of("obstructed", false), FuseKind::Obstructed);
+        assert_eq!(FuseKind::of("impact", true), FuseKind::Impact);
+        assert_eq!(FuseKind::of("proximity", true), FuseKind::Proximity);
+        // Only targeted ordnance knows proximity.
+        assert_eq!(FuseKind::of("proximity", false), FuseKind::Impact);
+        assert_eq!(FuseKind::of("", false), FuseKind::Impact);
+        assert_eq!(FuseKind::of("dud", false), FuseKind::Distance);
+    }
+
+    /// GAPS row 15's measure: a `time` 2 fuse goes off at 2.0 s in the air.
+    #[test]
+    fn a_time_fuse_goes_off_when_its_seconds_are_used_up() {
+        let mut fuse = Fuse::new(FuseKind::Time, 2.0);
+        let dt = 1.0 / 30.0;
+        let mut t = 0.0;
+        loop {
+            t += dt;
+            let f = frame(Vec3::Y * 100.0, Vec3::NEG_Y * 50.0, dt, None);
+            if fuse.step(&f, no_ray, no_ground) {
+                break;
+            }
+            assert!(t < 3.0);
+        }
+        assert!((t - 2.0).abs() < dt, "{t}");
+        // With no value given (-1) it goes off on its first frame.
+        let mut fuse = Fuse::new(FuseKind::Time, FUSE_DEFAULT);
+        assert!(fuse.step(&frame(Vec3::ZERO, Vec3::X, dt, None), no_ray, no_ground));
+    }
+
+    #[test]
+    fn a_distance_fuse_counts_down_what_it_flies() {
+        let mut fuse = Fuse::new(FuseKind::Distance, 100.0);
+        let f = frame(Vec3::ZERO, Vec3::Z * 60.0, 0.5, None);
+        assert!(!fuse.step(&f, no_ray, no_ground));
+        assert!((fuse.value - 70.0).abs() < 1e-4);
+        assert!(!fuse.step(&f, no_ray, no_ground));
+        assert!(!fuse.step(&f, no_ray, no_ground));
+        assert!(fuse.step(&f, no_ray, no_ground));
+    }
+
+    #[test]
+    fn a_proximity_fuse_goes_off_near_its_target_or_turns_to_impact() {
+        let mut fuse = Fuse::new(FuseKind::Proximity, 10.0);
+        let target = Vec3::new(0.0, 0.0, 0.0);
+        // 30 m off, heading straight at it: not yet.
+        let far = frame(Vec3::Y * 30.0, Vec3::NEG_Y * 50.0, 0.1, Some(target));
+        assert!(!fuse.step(&far, no_ray, no_ground));
+        // Within 10 m: off.
+        let near = frame(Vec3::Y * 9.5, Vec3::NEG_Y * 50.0, 0.1, Some(target));
+        assert!(fuse.step(&near, no_ray, no_ground));
+        // Passing 12 m off sideways, its look ahead running through the
+        // target: off.
+        let mut fuse = Fuse::new(FuseKind::Proximity, 15.0);
+        let by = frame(
+            Vec3::new(-12.0, 0.5, 0.0) + Vec3::Z * 0.0,
+            Vec3::X * 80.0,
+            0.1,
+            Some(target),
+        );
+        assert!(by.at.distance(target) > 10.0);
+        assert!(fuse.step(&by, no_ray, no_ground));
+        // Moving away: the look ahead misses.
+        let mut fuse = Fuse::new(FuseKind::Proximity, 15.0);
+        let away = frame(
+            Vec3::new(-16.0, 0.0, 0.0),
+            Vec3::NEG_X * 80.0,
+            0.1,
+            Some(target),
+        );
+        assert!(!fuse.step(&away, no_ray, no_ground));
+        // Its target lost: an impact fuse from then on.
+        assert!(!fuse.step(&frame(Vec3::ZERO, Vec3::X, 0.1, None), no_ray, no_ground));
+        assert_eq!(fuse.kind, FuseKind::Impact);
+        assert!(!fuse.step(
+            &frame(Vec3::ZERO, Vec3::X, 0.1, Some(target)),
+            no_ray,
+            no_ground
+        ));
+    }
+
+    /// The cluster bomb's `obstructed` 30: it opens the frame after its
+    /// ray, cast speed x dt x 2 + 30 ahead, finds something within 30 m.
+    #[test]
+    fn an_obstructed_fuse_reads_last_frames_ray() {
+        let mut fuse = Fuse::new(FuseKind::Obstructed, 30.0);
+        let ground_at = 0.0;
+        let mut casts = Vec::new();
+        let dt = 0.1;
+        let mut y = 100.0;
+        let mut off_at = None;
+        // Level flight over flat ground at 80 m/s: the ray looks along its
+        // facing, not down, so nothing is hit; then it dives.
+        for i in 0..40 {
+            let v = if i < 3 {
+                Vec3::Z * 80.0
+            } else {
+                Vec3::NEG_Y * 80.0
+            };
+            let f = frame(Vec3::new(0.0, y, 0.0), v, dt, None);
+            let went = fuse.step(
+                &f,
+                |from: Vec3, way: Vec3, len: f32| {
+                    casts.push(len);
+                    // The ground under a downward ray.
+                    (way.y < 0.0 && from.y - ground_at <= len).then_some(from.y - ground_at)
+                },
+                no_ground,
+            );
+            if went {
+                off_at = Some(y);
+                break;
+            }
+            if v.y < 0.0 {
+                y += v.y * dt;
+            }
+        }
+        // Each ray is 80 x 0.1 x 2 + 30 = 46 m long.
+        assert!(casts.iter().all(|&l| (l - 46.0).abs() < 1e-4), "{casts:?}");
+        // Its ray first finds the ground within 30 m from 28 m up (from 36
+        // m up the hit was 36 m out); it opens the next frame, at 20 m.
+        let off = off_at.unwrap();
+        assert!((off - 20.0).abs() < 1e-3, "{off}");
+    }
+
+    #[test]
+    fn a_falling_obstructed_fuse_opens_when_its_look_ahead_is_underground() {
+        let mut fuse = Fuse::new(FuseKind::Obstructed, 30.0);
+        let ground = |_: f32, _: f32| Some(50.0);
+        // Falling at 45 degrees, 70 m up over ground at 50: 30 m ahead is
+        // 48.8 m up, under the ground.
+        let v = Vec3::new(0.0, -1.0, 1.0).normalize() * 60.0;
+        let f = frame(Vec3::new(0.0, 70.0, 0.0), v, 0.05, None);
+        assert!(fuse.step(&f, no_ray, ground));
+        // Climbing, the same point is not tested.
+        let mut fuse = Fuse::new(FuseKind::Obstructed, 30.0);
+        let up = frame(Vec3::new(0.0, 49.0, 0.0), Vec3::Z * 60.0, 0.05, None);
+        assert!(!fuse.step(&up, no_ray, ground));
+    }
+
+    #[test]
+    fn an_impact_fuse_never_goes_off_by_itself() {
+        let mut fuse = Fuse::new(FuseKind::Impact, FUSE_DEFAULT);
+        for _ in 0..100 {
+            assert!(!fuse.step(
+                &frame(Vec3::ZERO, Vec3::NEG_Y * 10.0, 1.0, None),
+                |_, _, _| Some(0.0),
+                |_, _| Some(1000.0)
+            ));
+        }
+    }
+}

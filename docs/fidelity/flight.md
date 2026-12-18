@@ -284,9 +284,18 @@ the two items marked **Gap**.
   (state 1, 0x82393010, which reshapes the path against what is in the
   way, is not ported); the heading's change is taken the short way round;
   the bank's sign about the nose.
+- From the 360 code (2026-12-18): a flyby's mark is raised over what
+  stands there (ground or objects within half its size, plus half its
+  size; 10 m size for every plane, as the 360 uses for a plane with no
+  physics record) before it flies.
 - Not ported: state 1's path checks and lead-in, state 3, the drops of
   states 4 and 5 (the port's strikes drop through the scripts' own
-  ordnance calls), a plane's size from its model (20 m used).
+  ordnance calls), a plane's size from its model (20 m used). These need
+  a fresh Ghidra read: what state 1 (0x82393010) checks and when it
+  chooses a lead-in, what state 3 (0x82393A70) looks for, and which
+  spawner sets a plane's drop count (+8) and interval (+0xC); a flyby's
+  shipped scripts drop through their own ordnance calls, so no shipped
+  flyby is known to reach state 5.
 
 ## Port checklist
 
