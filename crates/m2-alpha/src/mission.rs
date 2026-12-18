@@ -6491,6 +6491,21 @@ impl MissionLink {
             .unwrap_or(0)
     }
 
+    /// The anti-air the scripts turn support calls down for now
+    /// (`MrxSupport.tAA`, which `AntiAir` fills with the hostile guns she
+    /// is in range of), each with where it is. The "medium" ones, which
+    /// stop the most, else the rest.
+    pub fn anti_air(&self) -> Vec<(u32, Vec3)> {
+        let State::Running(m) = &self.state else {
+            return Vec::new();
+        };
+        let w = m.world().borrow();
+        anti_air_up(m.lua())
+            .into_iter()
+            .filter_map(|g| Some((g, Vec3::from(w.objects.get(&g)?.position))))
+            .collect()
+    }
+
     /// The names of the events the scripts wait for the game to post
     /// (`"PDA Open"`).
     pub fn awaited(&self) -> Vec<String> {
@@ -7699,6 +7714,34 @@ if not rawget(s, "__m2_denials") then
     end
 end
 return rawget(s, "__m2_denials")
+"#;
+
+/// The guids of the anti-air the scripts count as up ([`ANTI_AIR`]),
+/// which hold them as userdata.
+fn anti_air_up(lua: &mlua::Lua) -> Vec<u32> {
+    match lua
+        .load(ANTI_AIR)
+        .set_name("=anti-air up")
+        .eval::<Vec<mlua::Value>>()
+    {
+        Ok(up) => up.iter().filter_map(m2_game::events::as_guid).collect(),
+        Err(e) => {
+            eprintln!("mission: the anti-air up isn't read: {e}");
+            Vec::new()
+        }
+    }
+}
+
+/// The anti-air up ([`MissionLink::anti_air`]).
+const ANTI_AIR: &str = r#"
+local s = rawget(_G, "MrxSupport")
+local t = type(s) == "table" and rawget(s, "tAA")
+if type(t) ~= "table" then return {} end
+local medium, rest = {}, {}
+for g, v in pairs(t) do
+    if type(v) == "table" then table.insert(v.level == "medium" and medium or rest, g) end
+end
+return #medium > 0 and medium or rest
 "#;
 
 const CONTRACT_DELIVERIES: &str = r#"
@@ -12706,6 +12749,28 @@ mod tests {
         assert_eq!(exit_pick(&terms), None);
         let shop = box_of("Display", "[Briefing.Shop]", &["[Generic.Exit]"]);
         assert_eq!(exit_pick(&shop), None);
+    }
+
+    /// `MrxSupport.tAA` holds a count by level name and, by guid, each
+    /// gun's own table; the guids are userdata.
+    #[test]
+    fn the_anti_air_up_is_read_from_the_scripts_table() {
+        let lua = mlua::Lua::new();
+        assert_eq!(anti_air_up(&lua), []);
+        for (name, g) in [("a", 0xf2398_u32), ("b", 0xf230e)] {
+            lua.globals()
+                .set(name, m2_game::events::guid_value(g))
+                .unwrap();
+        }
+        lua.load(
+            r#"MrxSupport = { tAA = { basic = 1, medium = 1,
+                [a] = { level = "medium" }, [b] = { level = "basic" } } }"#,
+        )
+        .exec()
+        .unwrap();
+        assert_eq!(anti_air_up(&lua), [0xf2398]);
+        lua.load("MrxSupport.tAA[a] = nil").exec().unwrap();
+        assert_eq!(anti_air_up(&lua), [0xf230e]);
     }
 
     // AllCon003: `MrxSupport.DenialMessage("medium")` for each bunker
