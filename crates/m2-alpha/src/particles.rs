@@ -1108,9 +1108,6 @@ fn explosion_effects(lib: &Library, templates: &Templates) -> HashMap<u32, Strin
 mod tests {
     use super::*;
 
-    /// An explosion's effects are its own and its stand-ins'; one that a
-    /// fire shows too tells nothing.
-
     /// A `RedEffectTweak` record names the effect template, not the effect
     /// asset it shows: the scale is found by the template's name hash.
     #[test]
@@ -1135,6 +1132,8 @@ mod tests {
         );
     }
 
+    /// An explosion's effects are its own and its stand-ins'; one that a
+    /// fire shows too tells nothing.
     #[test]
     fn explosion_effects_are_those_only_explosions_show() {
         use m2_engine::particles::LodBand;
