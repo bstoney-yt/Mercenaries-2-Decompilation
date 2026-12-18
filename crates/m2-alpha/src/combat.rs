@@ -5028,9 +5028,10 @@ impl Combat {
                     let hand = Self::hand_of(f, self.held_item);
                     match self.held_item {
                         Some(h) => eprintln!(
-                            "throw: lets go of {:?} from her {} hand",
+                            "throw: lets go of {:?} from her {} hand; {}",
                             h.what,
-                            if h.left { "left" } else { "right" }
+                            if h.left { "left" } else { "right" },
+                            Self::hands_line(f)
                         ),
                         None => eprintln!("throw: lets go of nothing held"),
                     }
@@ -9278,6 +9279,22 @@ impl Combat {
         let (nodes, _) = rig.posed();
         let at = nodes.get(node)?.w_axis.truncate();
         Some(f.player.model_matrix().transform_point3(at))
+    }
+
+    /// Where her two hands' attach points are as she is posed now, in her
+    /// body's space (metres; y up), for the log: which hand is raised and
+    /// forward as a throw lets go.
+    fn hands_line(f: &Field<'_>) -> String {
+        let Some((_, rig)) = f.player.model.as_ref() else {
+            return "no body".into();
+        };
+        let (nodes, _) = rig.posed();
+        let at = |n: Option<usize>| n.and_then(|n| nodes.get(n)).map(|m| m.w_axis.truncate());
+        let (l, r) = (
+            at(left_attach(&rig.skeleton)),
+            at(right_attach(&rig.skeleton)),
+        );
+        format!("hands: left {l:.2?}, right {r:.2?}")
     }
 
     /// As the 360 starts a bash (0x8222A828, [`m2_engine::melee`]): she
