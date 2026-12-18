@@ -344,9 +344,15 @@ impl ParticleDraw {
             // source that goes on asking (a wreck's part state) sees it
             // once, not over and over.
             let hold = fx.hold.filter(|_| stand_in.is_none());
-            let again = stand_in.zip(fx.hold).is_some_and(|(id, key)| {
-                !fresh_hold(&mut self.stand_in_asks, (key, id), self.clock)
-            });
+            // Told by its own template, not the stand-in's: the camera
+            // crossing from one band to the next starts nothing.
+            let again = id
+                .filter(|id| templates.lod_bands.contains_key(id))
+                .zip(fx.hold)
+                .is_some_and(|(id, key)| {
+                    !fresh_hold(&mut self.stand_in_asks, (key, id), self.clock)
+                })
+                && stand_in.is_some();
             let effects: Vec<u32> =
                 shown.map_or_else(Vec::new, |id| self.lib.of_template(id).to_vec());
             let first = !self.resolved.contains_key(&label);
