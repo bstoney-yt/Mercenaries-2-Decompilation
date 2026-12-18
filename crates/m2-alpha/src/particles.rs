@@ -84,6 +84,9 @@ pub struct ParticleDraw {
     /// ([`fresh_hold`]).
     clock: f32,
     held_asks: HashMap<u64, f32>,
+    /// The same for stand-ins, by source and template: each is shown once
+    /// while its source goes on asking.
+    stand_in_asks: HashMap<(u64, u32), f32>,
     /// The effect objects there are, for their sounds
     /// ([`Self::sounding`]), and how many there have been.
     objects: Vec<EffectObject>,
@@ -259,6 +262,7 @@ impl ParticleDraw {
             flashes: Vec::new(),
             clock: 0.0,
             held_asks: HashMap::new(),
+            stand_in_asks: HashMap::new(),
             objects: Vec::new(),
             made: 0,
             eye: Vec3::ZERO,
@@ -333,13 +337,22 @@ impl ParticleDraw {
             }
             // One that shows nothing itself shows its stand-in for how far
             // the camera is (chosen once, as it starts: the port's own).
-            let shown = id.map(|id| {
-                templates
-                    .lod_bands
-                    .get(&id)
-                    .and_then(|b| m2_engine::particles::stand_in(b, fx.at.distance(self.eye)))
-                    .unwrap_or(id)
-            });
+            let stand_in =
+                id.and_then(|id| shown_stand_in(templates, id, fx.at.distance(self.eye)));
+            let shown = stand_in.or(id);
+            // A stand-in lives its own time, whatever asked for it: a
+            // source that goes on asking (a wreck's part state) sees it
+            // once, not over and over.
+            let hold = fx.hold.filter(|_| stand_in.is_none());
+            // Told by its own template, not the stand-in's: the camera
+            // crossing from one band to the next starts nothing.
+            let again = id
+                .filter(|id| templates.lod_bands.contains_key(id))
+                .zip(fx.hold)
+                .is_some_and(|(id, key)| {
+                    !fresh_hold(&mut self.stand_in_asks, (key, id), self.clock)
+                })
+                && stand_in.is_some();
             let effects: Vec<u32> =
                 shown.map_or_else(Vec::new, |id| self.lib.of_template(id).to_vec());
             let first = !self.resolved.contains_key(&label);
@@ -367,6 +380,7 @@ impl ParticleDraw {
                     r.effects, effects, r.emitters, r.textured, r.glowing
                 );
             }
+            let effects = if again { Vec::new() } else { effects };
             for (k, h) in effects.into_iter().enumerate() {
                 // Each as long as its template says (`RedEffectComponent`).
                 let run = shown.and_then(|id| self.lib.run(id, k));
@@ -403,14 +417,14 @@ impl ParticleDraw {
                     }
                     continue;
                 }
-                match (fx.hold, run) {
+                match (hold, run) {
                     (Some(key), _) => self.sim.hold(&self.lib, key, h, fx.at, 1.0),
                     (None, Some(run)) => self.sim.spawn_run(&self.lib, h, fx.at, run, 1.0),
                     (None, None) => self.sim.spawn(&self.lib, h, fx.at, 0.0, 1.0),
                 };
                 if let Some(turn) = fx.turn {
                     self.sim.turn_from(before, turn);
-                    if let Some(key) = fx.hold {
+                    if let Some(key) = hold {
                         self.sim.turn_held(key, h, turn);
                     }
                 }
@@ -648,6 +662,7 @@ impl ParticleDraw {
         self.owned.clear();
         self.flashes.clear();
         self.held_asks.clear();
+        self.stand_in_asks.clear();
         self.objects.clear();
         self.sim.clear()
     }
@@ -663,6 +678,18 @@ impl ParticleDraw {
                 o.at = p + q * local;
             }
         }
+    }
+
+    /// The effects the explosions' templates show, themselves or through
+    /// their `GenericLOD` stand-ins, with one such template's name; none
+    /// that another kind of template shows too (for `--blast-repeat-check`).
+    pub fn explosion_effects(&self, templates: &Templates) -> HashMap<u32, String> {
+        explosion_effects(&self.lib, templates)
+    }
+
+    /// The running effects near `at` ([`Particles::near`]).
+    pub fn near(&self, at: Vec3, reach: f32) -> impl Iterator<Item = (u32, bool, f32)> + '_ {
+        self.sim.near(at, reach)
     }
 
     /// The effect objects there are now, for their sounds.
@@ -681,6 +708,7 @@ impl ParticleDraw {
         self.clock += dt;
         let now = self.clock;
         self.held_asks.retain(|_, at| now - *at <= HOLD);
+        self.stand_in_asks.retain(|_, at| now - *at <= HOLD);
         let held = &self.held_asks;
         self.objects.retain_mut(|o| {
             o.age += dt;
@@ -988,15 +1016,101 @@ fn spread_of(n: u64) -> f32 {
 /// seconds, the time a held effect outlives its last ask. Records the
 /// ask. Inferred: a held effect stands for the 360's emitter object
 /// living on while its state lasts, so it is created, and heard, once.
-fn fresh_hold(asks: &mut HashMap<u64, f32>, key: u64, now: f32) -> bool {
+fn fresh_hold<K: std::hash::Hash + Eq>(asks: &mut HashMap<K, f32>, key: K, now: f32) -> bool {
     let fresh = asks.get(&key).is_none_or(|&at| now - at > HOLD);
     asks.insert(key, now);
     fresh
 }
 
+/// The `GenericLOD` stand-in an effect of template `id`, `away` m from the
+/// camera, shows for itself: none when that one would never end by itself
+/// (a smoke plume's: the port has nothing that takes it away with its
+/// owner, GAPS.md).
+fn shown_stand_in(templates: &Templates, id: u32, away: f32) -> Option<u32> {
+    let band = m2_engine::particles::stand_in(templates.lod_bands.get(&id)?, away)?;
+    let ends = |r: &m2_engine::particles::EffectRun| r.auto_delete;
+    templates
+        .effect_runs
+        .get(&band)
+        .is_some_and(|r| !r.is_empty() && r.iter().all(ends))
+        .then_some(band)
+}
+
+/// [`ParticleDraw::explosion_effects`].
+fn explosion_effects(lib: &Library, templates: &Templates) -> HashMap<u32, String> {
+    let explodes = |id: &u32| {
+        templates
+            .names
+            .get(id)
+            .is_some_and(|n| n.to_ascii_lowercase().contains("explosion"))
+    };
+    // A stand-in belongs to the templates it stands in for.
+    let mut owners: HashMap<u32, Vec<u32>> = HashMap::new();
+    for (&owner, bands) in &templates.lod_bands {
+        for b in bands {
+            owners.entry(b.template).or_default().push(owner);
+        }
+    }
+    let mut shown = HashMap::new();
+    let mut others = std::collections::HashSet::new();
+    let mut ids: Vec<u32> = lib.by_template.keys().copied().collect();
+    ids.sort_unstable();
+    for id in ids {
+        let by = std::iter::once(&id)
+            .chain(owners.get(&id).into_iter().flatten())
+            .find(|id| explodes(id));
+        for &h in lib.of_template(id) {
+            match by {
+                Some(by) => {
+                    shown
+                        .entry(h)
+                        .or_insert_with(|| templates.names[by].clone());
+                }
+                None => {
+                    others.insert(h);
+                }
+            }
+        }
+    }
+    shown.retain(|h, _| !others.contains(h));
+    shown
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An explosion's effects are its own and its stand-ins'; one that a
+    /// fire shows too tells nothing.
+    #[test]
+    fn explosion_effects_are_those_only_explosions_show() {
+        use m2_engine::particles::LodBand;
+        let lib = Library {
+            by_template: [(1, vec![100, 101]), (2, vec![102]), (3, vec![101, 103])].into(),
+            ..Library::default()
+        };
+        let templates = Templates {
+            names: [
+                (1, "fx_Explosion_Large".to_owned()),
+                (2, "far".to_owned()),
+                (3, "fire".to_owned()),
+            ]
+            .into(),
+            lod_bands: [(
+                1,
+                vec![LodBand {
+                    start: 0.0,
+                    end: 50.0,
+                    template: 2,
+                }],
+            )]
+            .into(),
+            ..Templates::default()
+        };
+        let mut shown: Vec<u32> = explosion_effects(&lib, &templates).into_keys().collect();
+        shown.sort_unstable();
+        assert_eq!(shown, [100, 102]);
+    }
 
     /// A tree top's fire shows nothing itself and lives as long as its
     /// stand-in (`GenericLOD`); one that deletes itself its `Duration` give
@@ -1037,6 +1151,17 @@ mod tests {
         assert_eq!(stand_in(&bands, 49.0), Some(11));
         assert_eq!(stand_in(&bands, 50.0), Some(12));
         assert_eq!(stand_in(&bands, 1000.0), None);
+        // It shows the one for its distance.
+        assert_eq!(shown_stand_in(&templates, 10, 20.0), Some(11));
+        assert_eq!(shown_stand_in(&templates, 10, 80.0), Some(12));
+        assert_eq!(shown_stand_in(&templates, 1, 20.0), None);
+        // One whose stand-in never ends shows none.
+        let endless = Templates {
+            effect_runs: [(21, run(10.0, 0.0, false))].into(),
+            lod_bands: [(20, vec![band(0.0, 50.0, 21)])].into(),
+            ..Templates::default()
+        };
+        assert_eq!(shown_stand_in(&endless, 20, 20.0), None);
     }
 
     #[test]

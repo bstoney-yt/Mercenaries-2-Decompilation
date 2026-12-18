@@ -11110,6 +11110,11 @@ impl Combat {
                 continue;
             };
             for (k, (part, effect, at)) in fx.into_iter().enumerate() {
+                // Its explosions went off as the state began
+                // ([`Self::part_blasts`]).
+                if self.wreck_blasts.contains_key(&effect) {
+                    continue;
+                }
                 let key = (5 << 32) | ((i as u64) << 16) | ((part as u64) << 6) | (k as u64 & 63);
                 held.push((effect, body.transform_point3(at), key, i, at));
             }

@@ -1825,6 +1825,15 @@ impl Particles {
         (sum / n.max(1) as f32, n)
     }
 
+    /// Each running effect within `reach` metres of `at`: which, whether a
+    /// source holds it, and how long ago it started, s (for checks).
+    pub fn near(&self, at: Vec3, reach: f32) -> impl Iterator<Item = (u32, bool, f32)> + '_ {
+        self.instances
+            .iter()
+            .filter(move |i| i.at.distance(at) <= reach)
+            .map(|i| (i.effect, i.key.is_some() && i.age < i.until, i.age))
+    }
+
     /// Effects still running.
     pub fn running(&self) -> usize {
         self.instances.len()
