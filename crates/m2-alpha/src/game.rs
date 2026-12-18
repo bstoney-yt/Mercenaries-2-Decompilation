@@ -3826,7 +3826,9 @@ impl Game {
                     continue;
                 };
                 let (_, turn, place) = body.to_scale_rotation_translation();
-                fx.surface = Some((surface, (place, turn)));
+                // No vehicle carries a `RedEffectTweak` (PC data): 0
+                // finds none, scale 1.
+                fx.surface = Some((surface, (place, turn), 0));
             }
         }
         // The fires among what they set off ([`m2_engine::fire`]).

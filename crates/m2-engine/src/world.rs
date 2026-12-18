@@ -478,6 +478,9 @@ pub struct Templates {
     /// How long each of those runs, in the same order
     /// ([`crate::particles::template_runs`]).
     pub effect_runs: HashMap<u32, Vec<crate::particles::EffectRun>>,
+    /// Objects' mesh density scales by (template, effect)
+    /// ([`crate::particles::effect_tweaks`]).
+    pub effect_tweaks: HashMap<(u32, u32), f32>,
     /// Each template's stand-ins by distance ([`crate::particles::LodBand`]).
     pub lod_bands: HashMap<u32, Vec<crate::particles::LodBand>>,
     /// How vehicles break each template's objects running into them.
@@ -1638,6 +1641,7 @@ impl Templates {
             ordnance: crate::ordnance::read(&db),
             effects: crate::particles::template_effects(&db),
             effect_runs: crate::particles::template_runs(&db),
+            effect_tweaks: crate::particles::effect_tweaks(&db),
             lod_bands: crate::particles::lod_bands(&db),
             crashable: crate::durability::crashable(&db),
             crash_parts: crate::durability::crash_parts(&db),

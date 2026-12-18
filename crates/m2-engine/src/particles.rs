@@ -944,6 +944,9 @@ pub struct Library {
     /// How long each of those runs, in the same order ([`template_runs`]);
     /// empty: each runs [`ONE_OFF`].
     pub runs: HashMap<u32, Vec<EffectRun>>,
+    /// Objects' mesh density scales by (template, effect)
+    /// ([`effect_tweaks`]); empty: all 1.
+    pub tweaks: HashMap<(u32, u32), f32>,
 }
 
 impl Library {
@@ -982,6 +985,7 @@ impl Library {
             atlas,
             by_template,
             runs: HashMap::new(),
+            tweaks: HashMap::new(),
         })
     }
 
@@ -1156,27 +1160,36 @@ pub fn template_runs(db: &Layer<'_>) -> HashMap<u32, Vec<EffectRun>> {
         .collect()
 }
 
-/// Each template's `ParticlesPerSqMeterScale`, from its `RedEffectTweak`
-/// record (the reader's default is 1). From the 360 code
-/// (`Effect_StartOnHardpoint` 0x8222FA68): a mesh effect started on an
-/// object gives off at its `ParticlesPerSqMeter` times this scale of the
-/// object's, and only while that product is above 0. Templates without a
-/// record are not in the map: their scale is 1 ([`density_scale`]).
-pub fn effect_tweaks(db: &Layer<'_>) -> HashMap<u32, f32> {
+/// Each object template's `ParticlesPerSqMeterScale` for each effect, from
+/// its `RedEffectTweak` records, by (template id, effect name hash). From
+/// the 360 code (`Effect_StartOnHardpoint` 0x8222FA68): a mesh effect
+/// started on an object gives off at its `ParticlesPerSqMeter` times the
+/// scale of the record whose `Name` (+0x00) is the effect's name, on the
+/// object first and then its template; 1 without one; and it is a mesh
+/// effect only while that product is above 0. From data: the 231 records
+/// are all on structures (buildings, bridges), none on vehicles or people;
+/// a template may carry several, one per effect.
+pub fn effect_tweaks(db: &Layer<'_>) -> HashMap<(u32, u32), f32> {
     let t = Table::new(db, "RedEffectTweak");
-    let scale = name_hash("ParticlesPerSqMeterScale");
-    t.templates()
-        .filter_map(|id| {
-            let r = t.of_template(id).first()?;
-            Some((id, t.float(r, scale).unwrap_or(1.0)))
-        })
-        .collect()
+    let (name, scale) = (name_hash("Name"), name_hash("ParticlesPerSqMeterScale"));
+    let mut out = HashMap::new();
+    for id in t.templates() {
+        for r in t.of_template(id) {
+            let Some(effect) = t.word(r, name) else {
+                continue;
+            };
+            // The first record for an effect, as a lookup finds it.
+            out.entry((id, effect))
+                .or_insert_with(|| t.float(r, scale).unwrap_or(1.0));
+        }
+    }
+    out
 }
 
-/// The `ParticlesPerSqMeterScale` of an object of `template`, among
-/// `tweaks` ([`effect_tweaks`]): 1 without a record.
-pub fn density_scale(tweaks: &HashMap<u32, f32>, template: u32) -> f32 {
-    tweaks.get(&template).copied().unwrap_or(1.0)
+/// The `ParticlesPerSqMeterScale` an object of `template` gives effect
+/// `effect`, among `tweaks` ([`effect_tweaks`]): 1 without a record.
+pub fn density_scale(tweaks: &HashMap<(u32, u32), f32>, template: u32, effect: u32) -> f32 {
+    tweaks.get(&(template, effect)).copied().unwrap_or(1.0)
 }
 
 /// How much of a particle shows at `depth` metres in front of the camera
@@ -1272,6 +1285,9 @@ struct Instance {
     strength: f32,
     /// Its effect follows its owner's place only ([`EffectSpec::position_only`]).
     position_only: bool,
+    /// The latest its emission may be kept up to by holding: its own run
+    /// time for one that deletes itself ([`Particles::hold_mesh`]).
+    cap: f32,
     /// The turn a mesh effect's faces take: its owner's whole turn, kept
     /// even when the effect itself follows the place only. From the 360
     /// code, `MeshEmit_Place` (0x821E9CB8) turns its points by the node
@@ -1525,6 +1541,10 @@ pub struct Particles {
     /// The foliage-push pool's live sources this frame
     /// ([`Particles::set_push_sources`]), in pool order.
     push_sources: Vec<crate::foliage_push::Slot>,
+    /// Held mesh effects that have run their life, by (key, effect), with
+    /// the seconds since their source last asked ([`Particles::hold_mesh`]):
+    /// not started again while it keeps asking.
+    spent: HashMap<(u64, u32), f32>,
 }
 
 impl Particles {
@@ -1608,6 +1628,7 @@ impl Particles {
             strength: 1.0,
             position_only: spec.position_only,
             surface_turn: Quat::IDENTITY,
+            cap: f32::INFINITY,
         });
         true
     }
@@ -1860,6 +1881,13 @@ impl Particles {
     /// starting over. For a once-only effect (`EmissionDuration` not
     /// `Continuous`) a later call doesn't cover the surface again: the
     /// 360 code clears bit 0x40 once, and only a new start sets it.
+    ///
+    /// Holding never keeps it past its run: from the 360 code the part
+    /// state's `StartEmitter` starts it once (0x8222FA68), and one with
+    /// `AutoDelete` ends after `Duration` give or take `DurationVar`
+    /// (0x821D7B10), whatever its state does after. Once run out it is not
+    /// started again while its source goes on asking; a source that stops
+    /// asking for [`HOLD`] seconds can start it afresh (a new state).
     pub fn hold_mesh(
         &mut self,
         lib: &Library,
@@ -1878,9 +1906,14 @@ impl Particles {
                 (i.at, i.turn) = place;
                 i.surface_turn = place.1;
             }
-            i.until = i.age + HOLD;
+            i.until = (i.age + HOLD).min(i.cap);
+            self.spent.insert((key, effect), 0.0);
             let live = i.mesh.as_ref().is_some_and(|(_, live)| *live);
             i.mesh = Some((source, live));
+            return true;
+        }
+        if let Some(since) = self.spent.get_mut(&(key, effect)) {
+            *since = 0.0;
             return true;
         }
         if !self.spawn_mesh(lib, effect, place, run, source) {
@@ -1888,8 +1921,14 @@ impl Particles {
         }
         if let Some(i) = self.instances.last_mut() {
             i.key = Some(key);
-            i.until = HOLD;
+            i.cap = if run.auto_delete {
+                i.until
+            } else {
+                f32::INFINITY
+            };
+            i.until = HOLD.min(i.cap);
         }
+        self.spent.insert((key, effect), 0.0);
         true
     }
 
@@ -1985,6 +2024,10 @@ impl Particles {
 
     /// Runs every effect `dt` seconds on.
     pub fn step(&mut self, lib: &Library, dt: f32) {
+        self.spent.retain(|_, since| {
+            *since += dt;
+            *since <= HOLD
+        });
         let mut total = self.live();
         let mut instances = std::mem::take(&mut self.instances);
         for inst in &mut instances {
@@ -3673,9 +3716,10 @@ mod tests {
         assert!(surface.source(&m, 0.0).is_none());
         assert!(surface.source(&m, -1.0).is_none());
         // Without a record the scale is 1.
-        let tweaks: HashMap<u32, f32> = [(9, 0.25)].into();
-        assert_eq!(density_scale(&tweaks, 9), 0.25);
-        assert_eq!(density_scale(&tweaks, 10), 1.0);
+        let tweaks: HashMap<(u32, u32), f32> = [((9, 7), 0.25), ((9, 8), 0.0)].into();
+        assert_eq!(density_scale(&tweaks, 9, 7), 0.25);
+        assert_eq!(density_scale(&tweaks, 9, 8), 0.0, "per effect");
+        assert_eq!(density_scale(&tweaks, 10, 7), 1.0);
     }
 
     #[test]
@@ -3720,6 +3764,38 @@ mod tests {
             p.step(&lib, 1.0 / 60.0);
         }
         assert_eq!(p.running(), 0, "goes once its source stops asking");
+    }
+
+    #[test]
+    fn holding_never_keeps_a_self_deleting_mesh_effect_past_its_run() {
+        let lib = library(burst());
+        let mut p = Particles::default();
+        let source = std::sync::Arc::new(MeshSource::triangles(&quad(), 4.0, true));
+        let place = (Vec3::ZERO, Quat::IDENTITY);
+        // 2 s with AutoDelete (the vehicle fires: 15 s give or take 5).
+        let mut run = mesh_run(true);
+        run.duration = 2.0;
+        run.auto_delete = true;
+        let dt = 1.0 / 60.0;
+        let mut gave_late = 0;
+        let mut restarted = false;
+        for f in 0..(60 * 8) {
+            assert!(p.hold_mesh(&lib, 21, 7, place, run, source.clone()));
+            let before = p.live();
+            p.step(&lib, dt);
+            if f > 60 * 3 && p.live() > before {
+                gave_late += 1;
+            }
+            restarted |= *p.started.get(&7).unwrap_or(&0) > 1;
+        }
+        assert_eq!(gave_late, 0, "no emission past its run while held");
+        assert!(!restarted, "not started again while still asked for");
+        // Its source stops asking: after HOLD it may start afresh.
+        for _ in 0..(60.0 * (HOLD + 2.0)) as usize {
+            p.step(&lib, dt);
+        }
+        assert!(p.hold_mesh(&lib, 21, 7, place, run, source));
+        assert_eq!(p.started.get(&7), Some(&2));
     }
 
     #[test]

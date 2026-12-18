@@ -25,7 +25,7 @@ use anyhow::Context as _;
 use m2_assets::effect::ATLAS_TEXTURE;
 use m2_engine::AssetSource;
 use m2_engine::model::{MaterialCache, upload_texture};
-use m2_engine::particles::{HOLD, Library, Particles, Sprite};
+use m2_engine::particles::{HOLD, Library, Particles, Sprite, density_scale};
 use m2_engine::world::Templates;
 use m2_math::glam::{Mat4, Quat, Vec3};
 use m2_render::{
@@ -175,6 +175,7 @@ impl ParticleDraw {
     ) -> anyhow::Result<Self> {
         let mut lib = Library::load(source, templates.effects.clone()).context("effects")?;
         lib.runs = templates.effect_runs.clone();
+        lib.tweaks = templates.effect_tweaks.clone();
         let atlas = source
             .texture(ATLAS_TEXTURE, 2048)
             .context("the particle atlas")?;
@@ -389,8 +390,10 @@ impl ParticleDraw {
                 // it was started on an object (0x8222FA68): placed with the
                 // object, riding on it.
                 let mesh = run.and_then(|r| Some((r, r.mesh?))).and_then(|(r, m)| {
-                    let (surface, place) = fx.surface.as_ref()?;
-                    Some((r, surface.source(&m, 1.0)?, *place))
+                    let (surface, place, owner_template) = fx.surface.as_ref()?;
+                    // The object's scale for this effect (`RedEffectTweak`).
+                    let scale = density_scale(&self.lib.tweaks, *owner_template, h);
+                    Some((r, surface.source(&m, scale)?, *place))
                 });
                 if let Some((run, source, place)) = mesh {
                     if first && k == 0 {

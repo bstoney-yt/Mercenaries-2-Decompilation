@@ -1849,7 +1849,13 @@ pub struct GameFx {
     /// Its object's surface and place, for a mesh effect started on it
     /// ([`m2_engine::particles::Surface`]): an effect whose template gives
     /// off over its object (`ParticlesPerSqMeter`) does so over this.
-    pub surface: Option<(std::sync::Arc<m2_engine::particles::Surface>, (Vec3, Quat))>,
+    /// With the object's template id, whose `RedEffectTweak` scales the
+    /// density ([`m2_engine::particles::density_scale`]).
+    pub surface: Option<(
+        std::sync::Arc<m2_engine::particles::Surface>,
+        (Vec3, Quat),
+        u32,
+    )>,
     /// Started by vehicle `.0`'s part state on its node named `.1` (a
     /// name hash): from the 360 code, `ObjectState.StartEmitter` goes
     /// through `Effect_StartOnHardpoint` (0x8222FA68), the one route that
