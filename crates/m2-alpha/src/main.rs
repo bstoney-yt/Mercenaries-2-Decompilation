@@ -373,6 +373,10 @@ struct Options {
     /// 5.9 m off, and its flight and her health are logged against the
     /// 360's (`wreck-blast-check:` lines, [`wreck_blast_check`]).
     wreck_blast_check: bool,
+    /// `--blast-repeat-check`: the car she drives is wrecked and watched:
+    /// no explosion effect may start again or be held on it
+    /// ([`blast_repeat_check`]).
+    blast_repeat_check: bool,
     /// `--wreck-blast-at <m>`: how far from the car's middle
     /// `--wreck-blast-check` stands her.
     wreck_blast_at: Option<f32>,
@@ -1173,6 +1177,10 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
                 // and was judged against them); `--vehicle` still picks.
                 o.vehicle
                     .get_or_insert_with(|| WRECK_BLAST_VEHICLE.to_owned());
+            }
+            "--blast-repeat-check" => {
+                o.blast_repeat_check = true;
+                o.drive = true;
             }
             "--wreck-blast-at" => {
                 o.wreck_blast_at = Some(
@@ -10234,6 +10242,10 @@ fn drive_for_screenshot(
         wreck_blast_check(game, tick, options.wreck_blast_at);
         return Ok(());
     }
+    if options.blast_repeat_check {
+        blast_repeat_check(game, tick);
+        return Ok(());
+    }
     let label = game
         .scene
         .player
@@ -13561,6 +13573,126 @@ fn wreck_at_spot(game: &mut Game, id: m2_engine::VehicleId, label: &str, tick: f
         );
     }
     true
+}
+
+/// How long `--blast-repeat-check` lets a wreck's own blasts go on, s, and
+/// how long it then watches, s; how near the wreck it looks, m; and how
+/// far off she stands, m.
+const REPEAT_SETTLE: f32 = 5.0;
+const REPEAT_WATCH: f32 = 40.0;
+const REPEAT_REACH: f32 = 15.0;
+const REPEAT_STAND: f32 = 25.0;
+
+/// `--blast-repeat-check` (it turns on `--drive`): the car she drives is
+/// wrecked with her [`REPEAT_STAND`] m off. `PASS` when its wreck shows an
+/// explosion, and then none starts again or is held within
+/// [`REPEAT_REACH`] m of it over [`REPEAT_WATCH`] s from
+/// [`REPEAT_SETTLE`] s on (playtest 2026-12-17: cars went up over and
+/// over); else `FAIL` with which.
+fn blast_repeat_check(game: &mut Game, tick: f32) {
+    use m2_math::glam::Vec3;
+    let Some(i) = game.scene.player.as_ref().and_then(|p| p.driving) else {
+        eprintln!("blast-repeat-check: FAIL she drives nothing");
+        return;
+    };
+    let middle = |game: &Game| {
+        let v = &game.scene.vehicles[i];
+        let m = game
+            .scene
+            .world
+            .as_ref()?
+            .physics
+            .vehicle_transform(v.id?)?;
+        let (lo, hi) = v.spec.bounds;
+        Some((
+            m.transform_point3((lo + hi) * 0.5),
+            m.x_axis.truncate().normalize_or(Vec3::X),
+        ))
+    };
+    let Some((start, side)) = middle(game) else {
+        eprintln!("blast-repeat-check: FAIL her vehicle has no body");
+        return;
+    };
+    let explosions = match (game.scene.particles.as_ref(), game.scene.world.as_ref()) {
+        (Some(p), Some(w)) => p.explosion_effects(&w.index.template_db),
+        _ => {
+            eprintln!("blast-repeat-check: FAIL no particles");
+            return;
+        }
+    };
+    if let (Some(world), Some(p)) = (game.scene.world.as_ref(), game.scene.player.as_mut()) {
+        game::get_out(&world.physics, &game.scene.vehicles[i], None, p);
+        p.step_out_at(&world.physics, start + side * REPEAT_STAND);
+    }
+    game.ride = None;
+    game.on_foot = true;
+    for _ in 0..(2.0 / tick) as u32 {
+        game.step(Intent::default(), tick);
+    }
+    game.combat.max_hp = 10_000.0;
+    game.combat.hp = 10_000.0;
+    eprintln!(
+        "blast-repeat-check: the {} at {start:.1}, {} explosion effects known",
+        game.scene.vehicles[i].spec.label,
+        explosions.len()
+    );
+    game.combat.wreck_now(i);
+    // Each explosion effect's starts while the wreck's own go on, its
+    // starts after, its steps held after, and the last time seen so.
+    let mut seen: std::collections::BTreeMap<u32, (u32, u32, u32, f32)> = Default::default();
+    for k in 0..((REPEAT_SETTLE + REPEAT_WATCH) / tick) as u32 {
+        game.step(Intent::default(), tick);
+        let t = (k + 1) as f32 * tick;
+        let (Some((at, _)), Some(p)) = (middle(game), game.scene.particles.as_ref()) else {
+            eprintln!("blast-repeat-check: FAIL the wreck was gone after {t:.1} s");
+            return;
+        };
+        for (h, held, age) in p.near(at, REPEAT_REACH) {
+            if !explosions.contains_key(&h) {
+                continue;
+            }
+            let s = seen.entry(h).or_default();
+            let started = age <= tick * 1.5;
+            if t <= REPEAT_SETTLE {
+                s.0 += u32::from(started);
+            } else {
+                s.1 += u32::from(started);
+                s.2 += u32::from(held);
+                if started || held {
+                    s.3 = t;
+                }
+            }
+        }
+    }
+    for (h, (first, again, held, last)) in &seen {
+        eprintln!(
+            "blast-repeat-check: {} ({h:08x}): {first} starts at first, {again} after {REPEAT_SETTLE} s, held {:.1} s, last {last:.1} s",
+            explosions[h],
+            *held as f32 * tick
+        );
+    }
+    let left = middle(game)
+        .zip(game.scene.particles.as_ref())
+        .map_or((0, 0), |((at, _), p)| {
+            p.near(at, REPEAT_REACH)
+                .fold((0, 0), |(n, h), (_, held, _)| {
+                    (n + 1, h + usize::from(held))
+                })
+        });
+    eprintln!(
+        "blast-repeat-check: at the end {} effects run by the wreck, {} of them held",
+        left.0, left.1
+    );
+    let repeats = seen.values().filter(|s| s.1 > 0 || s.2 > 0).count();
+    if !game.scene.vehicles[i].wrecked {
+        eprintln!("blast-repeat-check: FAIL the car was not wrecked");
+    } else if seen.values().all(|s| s.0 == 0) {
+        eprintln!("blast-repeat-check: FAIL its wreck showed no explosion");
+    } else if repeats > 0 {
+        eprintln!("blast-repeat-check: FAIL {repeats} explosion effects went on or started again");
+    } else {
+        eprintln!("blast-repeat-check: PASS no explosion repeated in {REPEAT_WATCH} s");
+    }
 }
 
 /// Xenia's car death launch (phys8a, Phoenix 0x40005ED5, counter c69):
