@@ -45,6 +45,7 @@ status = "not-yet"
 note = "Nightly autoplay, a bot (#1454): 12-15 failed (timeout), 12-16 failed (stuck), 12-17 failed (timeout)."
 issues = [
     1418,
+    882,
 ]
 evidence = "nightly"
 checked = "2026-12-17"
@@ -77,7 +78,9 @@ head = "72996baaa7"
 id = "PmcCon015"
 status = "unknown"
 note = "Nightly autoplay, a bot (#1454): 12-15 failed (contract-cancelled), 12-16 failed (contract-cancelled). Mixed or under 3 nights, so unknown."
-issues = []
+issues = [
+    887,
+]
 evidence = "nightly"
 checked = "2026-12-16"
 head = "e83d9d85c5"
@@ -86,7 +89,9 @@ head = "e83d9d85c5"
 id = "PmcCon016"
 status = "unknown"
 note = "Nightly autoplay, a bot (#1454): 12-15 failed (contract-cancelled). Mixed or under 3 nights, so unknown."
-issues = []
+issues = [
+    889,
+]
 evidence = "nightly"
 checked = "2026-12-15"
 head = "94a03a3868"
@@ -136,6 +141,7 @@ status = "not-yet"
 note = "Nightly autoplay, a bot (#1454): 12-15 failed (contract-cancelled), 12-16 failed (contract-cancelled), 12-17 failed (timeout)."
 issues = [
     1596,
+    1138,
 ]
 evidence = "nightly"
 checked = "2026-12-17"
@@ -145,7 +151,9 @@ head = "72996baaa7"
 id = "MecCon001"
 status = "unknown"
 note = "Nightly autoplay, a bot (#1454): 12-15 failed (contract-cancelled), 12-16 failed (contract-cancelled). Mixed or under 3 nights, so unknown."
-issues = []
+issues = [
+    894,
+]
 evidence = "nightly"
 checked = "2026-12-16"
 head = "e83d9d85c5"
@@ -198,7 +206,9 @@ head = "72996baaa7"
 id = "OilCon005"
 status = "unknown"
 note = "Nightly autoplay, a bot (#1454): 12-15 failed (contract-cancelled), 12-16 failed (contract-cancelled). Mixed or under 3 nights, so unknown."
-issues = []
+issues = [
+    899,
+]
 evidence = "nightly"
 checked = "2026-12-16"
 head = "e83d9d85c5"
@@ -261,6 +271,7 @@ status = "not-yet"
 note = "Nightly autoplay, a bot (#1454): 12-15 failed (timeout), 12-16 failed (stuck), 12-17 failed (timeout)."
 issues = [
     1295,
+    1635,
 ]
 evidence = "nightly"
 checked = "2026-12-17"
@@ -281,7 +292,9 @@ head = "72996baaa7"
 id = "GurCon003"
 status = "unknown"
 note = "Nightly autoplay, a bot (#1454): 12-15 failed (contract-cancelled), 12-16 failed (contract-cancelled). Mixed or under 3 nights, so unknown."
-issues = []
+issues = [
+    907,
+]
 evidence = "nightly"
 checked = "2026-12-16"
 head = "e83d9d85c5"
@@ -292,6 +305,7 @@ status = "not-yet"
 note = "Nightly autoplay, a bot (#1454): 12-15 failed (timeout), 12-16 failed (fell-through), 12-17 failed (timeout)."
 issues = [
     1315,
+    1382,
 ]
 evidence = "nightly"
 checked = "2026-12-17"
@@ -330,7 +344,9 @@ head = "72996baaa7"
 id = "PirCon001"
 status = "unknown"
 note = "Nightly autoplay, a bot (#1454): 12-15 failed (contract-cancelled), 12-16 failed (contract-cancelled). Mixed or under 3 nights, so unknown."
-issues = []
+issues = [
+    912,
+]
 evidence = "nightly"
 checked = "2026-12-16"
 head = "e83d9d85c5"
@@ -431,7 +447,9 @@ head = "72996baaa7"
 id = "AllCon008"
 status = "unknown"
 note = "Nightly autoplay, a bot (#1454): 12-15 failed (contract-cancelled), 12-16 failed (contract-cancelled). Mixed or under 3 nights, so unknown."
-issues = []
+issues = [
+    1029,
+]
 evidence = "nightly"
 checked = "2026-12-16"
 head = "e83d9d85c5"
@@ -472,6 +490,7 @@ status = "not-yet"
 note = "Nightly autoplay, a bot (#1454): 12-15 failed (timeout), 12-16 failed (contract-cancelled), 12-17 failed (contract-cancelled). Seed 2026-11-10: not-yet (autoplay)."
 issues = [
     1485,
+    1411,
 ]
 evidence = "nightly"
 checked = "2026-12-17"
@@ -504,7 +523,9 @@ head = "72996baaa7"
 id = "ChiCon008"
 status = "unknown"
 note = "Nightly autoplay, a bot (#1454): 12-15 failed (contract-cancelled), 12-16 failed (contract-cancelled). Mixed or under 3 nights, so unknown."
-issues = []
+issues = [
+    1330,
+]
 evidence = "nightly"
 checked = "2026-12-16"
 head = "e83d9d85c5"

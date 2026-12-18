@@ -8,19 +8,13 @@ generated = "2026-12-18"
 pr = 1636
 date = "2026-12-18"
 title = "Play a wrecked car's explosion once"
-summary = "What."
+summary = "A wrecked car's explosion plays once instead of repeating on its wreck; replaces #1631."
 
 [[entry]]
 pr = 1634
 date = "2026-12-18"
 title = "Grenade in her throwing hand from the wind-up, released from that hand (#1558)"
 summary = "Addresses #1558 (no grenade in the hand while throwing; it appears in the air at release)."
-
-[[entry]]
-pr = 1631
-date = "2026-12-18"
-title = "Stop showing effects' stand-ins: explosions no longer repeat"
-summary = "What."
 
 [[entry]]
 pr = 1630
@@ -65,43 +59,43 @@ summary = "The ground near the UP HQ looked speckled, like black-and-white noise
 pr = 1623
 date = "2026-12-17"
 title = "Vehicles the traffic drives without a crew run their engines"
-summary = "What."
+summary = "Enemy vehicles driven by traffic without a crew now make engine sound."
 
 [[entry]]
 pr = 1622
 date = "2026-12-17"
 title = "An empty RPG no longer shows a rocket"
-summary = "What."
+summary = "An RPG with no ammunition no longer shows a rocket in its tube."
 
 [[entry]]
 pr = 1621
 date = "2026-12-17"
 title = "Effect sounds loop on their effect and ramp in; tree tops burn with flames"
-summary = "What."
+summary = "Blowing up a tree no longer gives one very loud burst: effect sounds loop and ramp in, and burning tree tops show flames."
 
 [[entry]]
 pr = 1620
 date = "2026-12-17"
 title = "Quit and loading a save in play stay in one window"
-summary = "What."
+summary = "Quitting to the menu or loading a save stays in one window instead of minimizing and leaving the old game running behind."
 
 [[entry]]
 pr = 1619
 date = "2026-12-17"
 title = "Models in play take their sharper level too: the HQ is no longer blurry"
-summary = "What."
+summary = "Models up close load their sharper level, so the PMC HQ's portrait and wardrobe are no longer blurry."
 
 [[entry]]
 pr = 1618
 date = "2026-12-17"
 title = "Whoever sits is turned as the seat is: Fiona faces her laptop"
-summary = "What."
+summary = "Seated people turn with their seat, so the PMC HQ's laptop user faces the laptop."
 
 [[entry]]
 pr = 1617
 date = "2026-12-17"
 title = "A car no longer trips on the seam between a ramp's triangles"
-summary = "What."
+summary = "A car driving up a ramp no longer stops dead or flies up at the seam between its triangles."
 
 [[entry]]
 pr = 1616
@@ -173,7 +167,7 @@ summary = "--toss-check crash failed with a car: it reported the hero thrown out
 pr = 1605
 date = "2026-12-17"
 title = "Broken-off pieces stop people and vehicles, as the game's do (#1545)"
-summary = "Cause."
+summary = "Wreckage from buildings and props now blocks the player and vehicles instead of letting them pass through (#1545)."
 
 [[entry]]
 pr = 1604
@@ -185,7 +179,7 @@ summary = "For #1602 (grass and small bushes close to the camera flicker)."
 pr = 1603
 date = "2026-12-17"
 title = "Leave one body for each piece of a broken prop, drawn where it is"
-summary = "Cause."
+summary = "A destroyed prop breaks up once, and each piece's body is where it is drawn, so the player no longer walks into invisible pieces (#1601)."
 
 [[entry]]
 pr = 1594
@@ -227,7 +221,7 @@ summary = "The PMC interior isn't dimmed by a fade that never finished."
 pr = 1588
 date = "2026-12-17"
 title = "Loose pieces collide with their own shapes, so debris lies down (#1544)"
-summary = "What was wrong."
+summary = "Loose props and broken pieces collide with their own shapes, so debris lies down instead of balancing on invisible box corners (#1544)."
 
 [[entry]]
 pr = 1587
@@ -239,19 +233,19 @@ summary = "Built on #1572 (both change the same crash code), so merge that first
 pr = 1586
 date = "2026-12-17"
 title = "People are solid to each other, and no longer stand inside her"
-summary = "What was wrong."
+summary = "People block each other and the player instead of walking into and standing inside her."
 
 [[entry]]
 pr = 1585
 date = "2026-12-17"
 title = "The PMC's radio plays all its songs, one after another"
-summary = "What was wrong."
+summary = "The PMC HQ radio finds and plays all eight of its songs in turn, so visits are no longer silent."
 
 [[entry]]
 pr = 1584
 date = "2026-12-17"
 title = "Places and things show their own names, not the data's internal ones"
-summary = "What was wrong."
+summary = "Places and things show their own display names over the radar instead of the data's internal names."
 
 [[entry]]
 pr = 1583
@@ -269,7 +263,7 @@ summary = "#1541, the tank's blast standing up like a column."
 pr = 1581
 date = "2026-12-17"
 title = "Eyes have pupils again: shiny surfaces mirror the game's own picture"
-summary = "Cause."
+summary = "Heroes' eyes show iris and pupil again: the shiny layer over them no longer mirrors the sky at full brightness (#1532)."
 
 [[entry]]
 pr = 1580
@@ -281,7 +275,7 @@ summary = "A bullet that flew to the edge of the world never went away."
 pr = 1579
 date = "2026-12-17"
 title = "A wrecked building keeps its floor, steps and shell solid"
-summary = "Cause."
+summary = "A building broken by an airstrike keeps its floor, steps and shell solid (#1531)."
 
 [[entry]]
 pr = 1578
@@ -305,13 +299,13 @@ summary = "Boats now throw their own spray and wakes."
 pr = 1575
 date = "2026-12-17"
 title = "Vehicles sink in rivers and pools, not only in the sea"
-summary = "Cause."
+summary = "Vehicles sink in rivers, pools and the villa's moat, not only in the sea (#1551)."
 
 [[entry]]
 pr = 1574
 date = "2026-12-17"
 title = "Weapons on the ground can be equipped again"
-summary = "Cause."
+summary = "Weapons lying on the ground can be equipped again (#1534)."
 
 [[entry]]
 pr = 1573
@@ -365,7 +359,7 @@ summary = "Swimmers and rocks just under the sea drew pale white, and a straight
 pr = 1565
 date = "2026-12-17"
 title = "Vehicles taken away with their layer stay gone"
-summary = "Cause."
+summary = "Vehicles removed with their layer after a retry or a contract's end stay gone instead of piling up on the track (#1530)."
 
 [[entry]]
 pr = 1564

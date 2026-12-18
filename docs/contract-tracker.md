@@ -83,7 +83,10 @@ checked. The aim was to keep uncertain cases `unknown`:
 | played all three nights and completed each time | `playable-with-gaps` (the summary has no hop counts, so never `playable`) |
 | played all three nights and failed each time | `not-yet` |
 | mixed results, or played on fewer than three nights | `unknown` |
-| not played (the 11 timed races and wagers) | unchanged |
+
+The 11 timed races and wagers weren't played on 2026-12-17, but each was
+played on 2026-12-15 or 2026-12-16. They fall under the third row: they
+stay `unknown`, and their nightly evidence is recorded.
 
 The result is 11 `playable-with-gaps`, 21 `not-yet` and 20 `unknown`.
 
@@ -92,10 +95,15 @@ The result is 11 `playable-with-gaps`, 21 `not-yet` and 20 `unknown`.
   nightly result has `evidence = "nightly"`, including those left
   `unknown`. Its `checked` and `head` are from the last night it was
   played.
-- **Issues:** each contract's open `nightly-autoplay` issues are in its
-  `issues` list.
+- **Issues:** each contract's `issues` list holds its open
+  `nightly-autoplay` issues as of 2026-12-18 12:50 UTC, including those the
+  nightly of 2026-12-18 opened or reopened. Later nightlies open and close
+  issues without this file changing.
 - **Bot results:** these are a bot's results, not playtests. A failure may
   be the bot's own limit.
+- **After this update:** the nightly of 2026-12-18 (build `b88da57460`)
+  completed PmcCon004 for the first time. It falls outside the three
+  nights used here, so PmcCon004 stays `not-yet`.
 
 ### The seed's evidence, kept as recorded
 
