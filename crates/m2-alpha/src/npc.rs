@@ -3151,7 +3151,9 @@ impl Npc {
     /// The meter is theirs whose object's labels hold `Civ` as the 360
     /// finds it (the object's labels, table 0x83653C4C; [`Npc::civ_label`]);
     /// where the scripts' world has not told, the people of no faction
-    /// who are not soldiers (inferred). +0xFF4 is not modelled. The call
+    /// who are not soldiers and not the scripts' own placed characters
+    /// (`held`: story characters, hostages; inferred). +0xFF4 is not
+    /// modelled. The call
     /// is made by the mission ([`Npc::casualty`]).
     ///
     /// From the 360 code, the pedestrian brain's `FakeDead`
@@ -3162,7 +3164,7 @@ impl Npc {
     fn civilian_casualty(&mut self, damage: f32, push: Vec3) {
         let civ = self
             .civ_label
-            .unwrap_or(!self.soldier && self.faction.is_none());
+            .unwrap_or(!self.soldier && self.faction.is_none() && !self.held);
         if !civ || self.down.is_some() || self.ragdoll.is_some() {
             return;
         }
@@ -17858,6 +17860,55 @@ pub(crate) mod tests {
         assert!(n.seat.is_none());
         let moved = (n.character.position - sat).with_y(0.0);
         assert!(moved.length() > 1.0 && moved.x > 0.0, "{moved}");
+    }
+
+    /// #1641: with no labels to read, a story character the layers place
+    /// for the scripts (`held`) is no civilian casualty; a soldier in a
+    /// seat stays seated when a shot lands by them.
+    #[test]
+    fn the_scripts_people_and_seated_soldiers_are_not_civilians() {
+        let mut held = Npc::new(
+            0,
+            &rig(),
+            Vec3::ZERO,
+            0.0,
+            Brain::Post { facing: 0.0 },
+            Some(4),
+        );
+        held.soldier = false;
+        held.faction = None;
+        held.held = true;
+        assert!(held.hurt(150.0, Vec3::ZERO));
+        assert!(!held.casualty);
+        let physics = ground();
+        let mut guard = Npc::new(
+            0,
+            &rig(),
+            Vec3::new(0.0, 1.0, 0.0),
+            0.0,
+            Brain::Post { facing: 0.0 },
+            Some(5),
+        );
+        guard.soldier = true;
+        guard.landed = true;
+        guard.seat = Some(m2_engine::spawner_look::Seat {
+            at: Vec3::new(0.0, 1.0, 0.0),
+            turn: Quat::IDENTITY,
+            progress: 1.0,
+        });
+        let mut people = People {
+            npcs: vec![guard],
+            ..Default::default()
+        };
+        people.alert_civilians(Vec3::new(3.0, 1.0, 0.0), 20.0, true);
+        for _ in 0..40 {
+            people.panic_step(Vec3::new(0.0, 0.0, -500.0), 0.1);
+        }
+        let mut rng = Rng::default();
+        for _ in 0..30 {
+            people.npcs[0].update(&physics, &mut rng, None, 1.0 / 30.0);
+        }
+        assert!(people.npcs[0].flee.is_none() && people.npcs[0].seat.is_some());
     }
 
     /// #1641: the 360 runs the casualty meter before it takes the health
