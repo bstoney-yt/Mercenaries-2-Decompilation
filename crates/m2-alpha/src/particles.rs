@@ -84,6 +84,9 @@ pub struct ParticleDraw {
     /// ([`fresh_hold`]).
     clock: f32,
     held_asks: HashMap<u64, f32>,
+    /// The same for stand-ins, by source and template: each is shown once
+    /// while its source goes on asking.
+    stand_in_asks: HashMap<(u64, u32), f32>,
     /// The effect objects there are, for their sounds
     /// ([`Self::sounding`]), and how many there have been.
     objects: Vec<EffectObject>,
@@ -259,6 +262,7 @@ impl ParticleDraw {
             flashes: Vec::new(),
             clock: 0.0,
             held_asks: HashMap::new(),
+            stand_in_asks: HashMap::new(),
             objects: Vec::new(),
             made: 0,
             eye: Vec3::ZERO,
@@ -331,13 +335,18 @@ impl ParticleDraw {
                     });
                 }
             }
-            // Its own effects only. Its `GenericLOD` stand-ins are not
-            // shown: shown at its start (#1621) they drew explosions and
-            // smoke plumes again on top of those the port already draws
-            // for them, and burning cars flared up over and over (playtest
-            // 2026-12-17). Until the 360's stand-in objects are followed
-            // through, a tree top's fire shows no flames (GAPS.md).
-            let shown = id;
+            // One that shows nothing itself shows its stand-in for how far
+            // the camera is (chosen once, as it starts: the port's own).
+            let stand_in =
+                id.and_then(|id| shown_stand_in(templates, id, fx.at.distance(self.eye)));
+            let shown = stand_in.or(id);
+            // A stand-in lives its own time, whatever asked for it: a
+            // source that goes on asking (a wreck's part state) sees it
+            // once, not over and over.
+            let hold = fx.hold.filter(|_| stand_in.is_none());
+            let again = stand_in.zip(fx.hold).is_some_and(|(id, key)| {
+                !fresh_hold(&mut self.stand_in_asks, (key, id), self.clock)
+            });
             let effects: Vec<u32> =
                 shown.map_or_else(Vec::new, |id| self.lib.of_template(id).to_vec());
             let first = !self.resolved.contains_key(&label);
@@ -365,6 +374,7 @@ impl ParticleDraw {
                     r.effects, effects, r.emitters, r.textured, r.glowing
                 );
             }
+            let effects = if again { Vec::new() } else { effects };
             for (k, h) in effects.into_iter().enumerate() {
                 // Each as long as its template says (`RedEffectComponent`).
                 let run = shown.and_then(|id| self.lib.run(id, k));
@@ -401,14 +411,14 @@ impl ParticleDraw {
                     }
                     continue;
                 }
-                match (fx.hold, run) {
+                match (hold, run) {
                     (Some(key), _) => self.sim.hold(&self.lib, key, h, fx.at, 1.0),
                     (None, Some(run)) => self.sim.spawn_run(&self.lib, h, fx.at, run, 1.0),
                     (None, None) => self.sim.spawn(&self.lib, h, fx.at, 0.0, 1.0),
                 };
                 if let Some(turn) = fx.turn {
                     self.sim.turn_from(before, turn);
-                    if let Some(key) = fx.hold {
+                    if let Some(key) = hold {
                         self.sim.turn_held(key, h, turn);
                     }
                 }
@@ -646,6 +656,7 @@ impl ParticleDraw {
         self.owned.clear();
         self.flashes.clear();
         self.held_asks.clear();
+        self.stand_in_asks.clear();
         self.objects.clear();
         self.sim.clear()
     }
@@ -691,6 +702,7 @@ impl ParticleDraw {
         self.clock += dt;
         let now = self.clock;
         self.held_asks.retain(|_, at| now - *at <= HOLD);
+        self.stand_in_asks.retain(|_, at| now - *at <= HOLD);
         let held = &self.held_asks;
         self.objects.retain_mut(|o| {
             o.age += dt;
@@ -998,10 +1010,24 @@ fn spread_of(n: u64) -> f32 {
 /// seconds, the time a held effect outlives its last ask. Records the
 /// ask. Inferred: a held effect stands for the 360's emitter object
 /// living on while its state lasts, so it is created, and heard, once.
-fn fresh_hold(asks: &mut HashMap<u64, f32>, key: u64, now: f32) -> bool {
+fn fresh_hold<K: std::hash::Hash + Eq>(asks: &mut HashMap<K, f32>, key: K, now: f32) -> bool {
     let fresh = asks.get(&key).is_none_or(|&at| now - at > HOLD);
     asks.insert(key, now);
     fresh
+}
+
+/// The `GenericLOD` stand-in an effect of template `id`, `away` m from the
+/// camera, shows for itself: none when that one would never end by itself
+/// (a smoke plume's: the port has nothing that takes it away with its
+/// owner, GAPS.md).
+fn shown_stand_in(templates: &Templates, id: u32, away: f32) -> Option<u32> {
+    let band = m2_engine::particles::stand_in(templates.lod_bands.get(&id)?, away)?;
+    let ends = |r: &m2_engine::particles::EffectRun| r.auto_delete;
+    templates
+        .effect_runs
+        .get(&band)
+        .is_some_and(|r| !r.is_empty() && r.iter().all(ends))
+        .then_some(band)
 }
 
 /// [`ParticleDraw::explosion_effects`].
@@ -1119,6 +1145,17 @@ mod tests {
         assert_eq!(stand_in(&bands, 49.0), Some(11));
         assert_eq!(stand_in(&bands, 50.0), Some(12));
         assert_eq!(stand_in(&bands, 1000.0), None);
+        // It shows the one for its distance.
+        assert_eq!(shown_stand_in(&templates, 10, 20.0), Some(11));
+        assert_eq!(shown_stand_in(&templates, 10, 80.0), Some(12));
+        assert_eq!(shown_stand_in(&templates, 1, 20.0), None);
+        // One whose stand-in never ends shows none.
+        let endless = Templates {
+            effect_runs: [(21, run(10.0, 0.0, false))].into(),
+            lod_bands: [(20, vec![band(0.0, 50.0, 21)])].into(),
+            ..Templates::default()
+        };
+        assert_eq!(shown_stand_in(&endless, 20, 20.0), None);
     }
 
     #[test]
