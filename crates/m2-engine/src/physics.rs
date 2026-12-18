@@ -165,7 +165,6 @@ fn insert_collider(
 /// fixed models that are props.
 struct HavokFriction<'a> {
     off_ragdoll: &'a HashMap<r::ColliderHandle, Arc<[(u32, u32)]>>,
-    flat_seams: &'a HashMap<r::ColliderHandle, Arc<[u8]>>,
     keys: &'a HashMap<r::ColliderHandle, StaticKey>,
     links: &'a [r::ColliderHandle],
     rotors: &'a [r::ColliderHandle],
@@ -246,105 +245,8 @@ impl r::PhysicsHooks for HavokFriction<'_> {
                 return;
             }
             *m.friction = mixed;
-            // The normal runs from the first collider to the second: out of
-            // a mesh that is the first, into one that is the second.
-            for (h, sub, c, out) in [
-                (h1, m.manifold.subshape1, a, 1.0),
-                (h2, m.manifold.subshape2, b, -1.0),
-            ] {
-                if let Some(seams) = self.flat_seams.get(&h)
-                    && let Some(mesh) = c.shape().as_trimesh()
-                    && let Some(n) = off_seam(mesh, seams, sub, c.position(), vec3(*m.normal) * out)
-                {
-                    *m.normal = vector(n * out);
-                }
-            }
         }
     }
-}
-
-/// How far apart (degrees) two triangles' slopes may be and still be one
-/// flat face, cut in two ([`flat_seams`]). Invented: only room for the
-/// rounding of their corners.
-const SEAM_FLAT: f32 = 1.0;
-
-/// A mesh's flat seams: for each triangle, a bit for each of its edges
-/// (first to second corner, second to third, third to first) where another
-/// triangle carries the same flat face on. Empty if it has none.
-///
-/// What slides over a flat face meets the seam between its triangles as a
-/// wall otherwise: a car at 32 m/s up the PMC's bridge lost half its speed
-/// in a step and flipped on the ramp's diagonal (playtest 2026-12-17).
-/// Rapier's own edge fix bends the push at every edge, sharp ones too: the
-/// El Grande run into the tall rock by OilCon020's pickup was thrown off
-/// it, at up to 23 m/s backwards (2026-12-18; 5 m/s at most without).
-fn flat_seams(mesh: &r::TriMesh) -> Vec<u8> {
-    let flat = SEAM_FLAT.to_radians().cos();
-    let v = mesh.vertices();
-    let key = |i: u32| vec3(v[i as usize]).to_array().map(|c| (c + 0.0).to_bits());
-    let normal = |t: &[u32; 3]| {
-        let [a, b, c] = t.map(|i| vec3(v[i as usize]));
-        (b - a).cross(c - a).try_normalize()
-    };
-    type Corner = [u32; 3];
-    let mut edges: HashMap<(Corner, Corner), Vec<(usize, Vec3)>> = HashMap::new();
-    let edge = |t: &[u32; 3], e: usize| {
-        let (a, b) = (key(t[e]), key(t[(e + 1) % 3]));
-        if a < b { (a, b) } else { (b, a) }
-    };
-    for (i, t) in mesh.indices().iter().enumerate() {
-        if let Some(n) = normal(t) {
-            for e in 0..3 {
-                edges.entry(edge(t, e)).or_default().push((i, n));
-            }
-        }
-    }
-    let seams: Vec<u8> = mesh
-        .indices()
-        .iter()
-        .enumerate()
-        .map(|(i, t)| {
-            let Some(n) = normal(t) else { return 0 };
-            (0..3).fold(0, |bits, e| {
-                let on = edges[&edge(t, e)]
-                    .iter()
-                    .any(|(j, m)| *j != i && n.dot(*m).abs() >= flat);
-                bits | u8::from(on) << e
-            })
-        })
-        .collect();
-    if seams.iter().all(|&s| s == 0) {
-        return Vec::new();
-    }
-    seams
-}
-
-/// The way a contact with triangle `sub` of `mesh` (at `at`) pushes, where
-/// its normal `n` (world, out of the mesh) leans out over a flat seam ([`flat_seams`]):
-/// straight off the face, on the side it was. `None` to leave it.
-fn off_seam(mesh: &r::TriMesh, seams: &[u8], sub: u32, at: &r::Pose, n: Vec3) -> Option<Vec3> {
-    let bits = *seams.get(sub as usize)?;
-    if bits == 0 {
-        return None;
-    }
-    let turn = Quat::from_array(at.rotation.to_array());
-    let local = turn.inverse() * n;
-    let t = mesh.indices()[sub as usize].map(|i| vec3(mesh.vertices()[i as usize]));
-    let face = (t[1] - t[0]).cross(t[2] - t[0]).try_normalize()?;
-    let up = face * local.dot(face).signum();
-    let lean = local - up * local.dot(up);
-    if lean.length_squared() < 1e-6 {
-        return None;
-    }
-    // The edge it leans out over.
-    let out = |e: usize| {
-        (t[(e + 1) % 3] - t[e])
-            .cross(face)
-            .normalize_or_zero()
-            .dot(lean)
-    };
-    let edge = (0..3).max_by(|&a, &b| out(a).total_cmp(&out(b)))?;
-    (bits >> edge & 1 == 1).then(|| turn * up)
 }
 
 /// The speeds a normal impulse `j`, solved between a car (inverse mass
@@ -532,8 +434,6 @@ pub struct CollisionShape {
     /// meets but a ragdoll does not ([`collision_layers::meets_ragdolls`]:
     /// foliage): a limp body passes through them.
     pub off_ragdoll: Arc<[(u32, u32)]>,
-    /// Its mesh's flat seams ([`flat_seams`]); empty without any.
-    seams: Arc<[u8]>,
     /// The box round all its `PHY2` shapes on parts it shows intact,
     /// leaves and shapes nothing meets included (model space), as a path
     /// search sizes it up. From the 360 code: an obstacle's box is its
@@ -1894,7 +1794,6 @@ impl CollisionShape {
             surfaces: Arc::new([]),
             path: PathSolid::All,
             ghost: None,
-            seams: Arc::new([]),
             off_ragdoll: Arc::new([]),
             entity_box: None,
             source: None,
@@ -1931,9 +1830,17 @@ impl CollisionShape {
             runs.clear();
         }
         let count = kept.len();
-        let shape =
-            r::SharedShape::trimesh(vertices.iter().map(|&v| vector(v)).collect(), kept).ok()?;
-        let seams = shape.as_trimesh().map_or_else(Vec::new, flat_seams);
+        // Without the edge fix, what slides over a flat face meets the seam
+        // between its triangles as a wall: a car at 32 m/s up the PMC's
+        // bridge lost half its speed in a step and flipped on the ramp's
+        // diagonal (playtest 2026-12-17). Both sides stay solid, as they
+        // were.
+        let shape = r::SharedShape::trimesh_with_flags(
+            vertices.iter().map(|&v| vector(v)).collect(),
+            kept,
+            r::TriMeshFlags::FIX_INTERNAL_EDGES_TWO_SIDED,
+        )
+        .ok()?;
         Some(Self {
             shape,
             triangles: count,
@@ -1944,7 +1851,6 @@ impl CollisionShape {
             surfaces: runs.into(),
             path: PathSolid::All,
             ghost: None,
-            seams: seams.into(),
             off_ragdoll: Arc::new([]),
             entity_box: None,
             source: None,
@@ -5096,8 +5002,6 @@ pub struct Physics {
     /// Fixed models' triangles a ragdoll passes through
     /// ([`CollisionShape::off_ragdoll`]), by collider.
     off_ragdoll: HashMap<r::ColliderHandle, Arc<[(u32, u32)]>>,
-    /// Each fixed mesh's flat seams ([`flat_seams`]), by collider.
-    flat_seams: HashMap<r::ColliderHandle, Arc<[u8]>>,
     /// The vehicles' bumper shapes ([`VehicleSpec::bumpers`]).
     bumpers: HashSet<r::ColliderHandle>,
     /// The fixed models built as props ([`Physics::add_static_as`]): what
@@ -5238,7 +5142,6 @@ impl Physics {
             path_solid: HashMap::new(),
             people: Vec::new(),
             off_ragdoll: HashMap::new(),
-            flat_seams: HashMap::new(),
             bumpers: HashSet::new(),
             fixed_props: HashSet::new(),
             car_mass_change: CAR_MASS_CHANGE,
@@ -5334,9 +5237,6 @@ impl Physics {
         if !matches!(shape.path, PathSolid::All) {
             self.path_solid.insert(handle, shape.path.clone());
         }
-        if !shape.seams.is_empty() {
-            self.flat_seams.insert(handle, shape.seams.clone());
-        }
         if !shape.off_ragdoll.is_empty() {
             self.off_ragdoll.insert(handle, shape.off_ragdoll.clone());
         }
@@ -5412,7 +5312,6 @@ impl Physics {
                 self.surfaces.remove(&h);
                 self.path_solid.remove(&h);
                 self.off_ragdoll.remove(&h);
-                self.flat_seams.remove(&h);
                 self.fixed_props.remove(&h);
                 self.world.remove_collider(h);
             }
@@ -5820,7 +5719,6 @@ impl Physics {
         self.world.step_with_events(
             &HavokFriction {
                 off_ragdoll: &self.off_ragdoll,
-                flat_seams: &self.flat_seams,
                 keys: &self.keys,
                 links: &links,
                 rotors: &rotors,
@@ -13561,44 +13459,6 @@ mod tests {
         assert!((heading(&p) - before).abs() < 0.05, "hull turned");
     }
 
-    // A contact leaning out over a flat seam pushes straight off the face;
-    // one at a sharp edge, or at a face's open side, is left as it is (the
-    // rock by OilCon020's pickup threw the truck off when those were bent).
-    #[test]
-    fn only_flat_seams_straighten_a_contact() {
-        // Two triangles of one flat square, then a third folded down 40
-        // degrees along the square's far side.
-        let down = 40f32.to_radians();
-        let v = [
-            Vec3::ZERO,
-            Vec3::X,
-            Vec3::new(1.0, 0.0, 1.0),
-            Vec3::Z,
-            Vec3::new(0.5, -down.sin(), 1.0 + down.cos()),
-        ];
-        let shape = CollisionShape::mesh(&v, &[[0, 2, 1], [0, 3, 2], [3, 4, 2]]).unwrap();
-        let mesh = shape.shape.as_trimesh().unwrap();
-        let turn = Quat::from_rotation_z(0.3);
-        let at = pose(Vec3::new(5.0, 1.0, 2.0), turn);
-        let push = |sub, lean: Vec3| {
-            off_seam(mesh, &shape.seams, sub, &at, turn * lean.normalize())
-                .map(|n| turn.inverse() * n)
-        };
-        // Over the diagonal, from either side of the face.
-        let over = Vec3::new(-1.0, 0.0, 1.0);
-        for side in [Vec3::Y, Vec3::NEG_Y] {
-            let n = push(0, over + side * 0.3).unwrap();
-            assert!((n - side).length() < 1e-4, "{n}");
-        }
-        // Over the open side, over the fold, and straight off the face.
-        assert_eq!(push(0, Vec3::new(1.0, 0.3, 0.0)), None);
-        assert_eq!(push(1, Vec3::new(0.0, 0.3, 1.0)), None);
-        assert_eq!(push(0, Vec3::Y), None);
-        // A fold alone has no seams to keep.
-        let fold = CollisionShape::mesh(&v, &[[0, 3, 2], [3, 4, 2]]).unwrap();
-        assert!(fold.seams.is_empty());
-    }
-
     // The seam between a flat ramp face's two triangles is no wall: a low
     // car over it at speed lost half of it in one step and flipped (the
     // PMC's bridge, playtest 2026-12-17). A fixed wall still stops it from
@@ -20013,7 +19873,6 @@ mod tests {
             surfaces: Arc::new([]),
             path: PathSolid::All,
             ghost: None,
-            seams: Arc::new([]),
             off_ragdoll: Arc::new([]),
             entity_box: None,
             source: None,
