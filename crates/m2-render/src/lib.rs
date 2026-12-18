@@ -37,7 +37,8 @@ pub mod texture;
 pub use backend::{
     Adaptation, BackendError, Clouds, DrawCall, Geometry, Haze, LIGHTS_REACHING, Lighting,
     LiveBuffers, OverlayBlend, POINT_LIGHTS, PointLight, RenderBackend, ScreenOverlay,
-    SurfaceOverride, ToneMap, Topology, View, WATER_RAMP_DEPTH,
+    SurfaceOverride, ToneMap, Topology, View, WATER_RAMP_DEPTH, instance_placement,
+    instance_with_opacity,
 };
 pub use buffer::{
     BufferUsage, IndexBufferDesc, IndexBufferHandle, IndexFormat, SkinHandle, TextureHandle,

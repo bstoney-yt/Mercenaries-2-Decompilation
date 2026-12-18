@@ -299,6 +299,9 @@ struct Varyings {
     @location(12) @interpolate(flat) over_emissive: vec4<f32>,
     // Its place in `materials`
     @location(13) @interpolate(flat) material: u32,
+    // The instance's own opacity ([`crate::instance_with_opacity`]), 1
+    // when not instanced
+    @location(14) @interpolate(flat) instance_opacity: f32,
 };
 "#;
 
@@ -318,7 +321,7 @@ fn surface_emissive(v: Varyings) -> vec3<f32> {
     return select(materials[material_at].emissive.rgb, v.over_emissive.rgb, v.over_emissive.w > 0.5);
 }
 fn surface_opacity(v: Varyings) -> f32 {
-    return select(materials[material_at].color.a, v.over_opacity, v.over_opacity >= 0.0);
+    return select(materials[material_at].color.a, v.over_opacity, v.over_opacity >= 0.0) * v.instance_opacity;
 }
 // The game's ambient cube: each axis's face, picked by the normal's sign,
 // weighted by that component squared.
@@ -1422,8 +1425,14 @@ fn place(v: VertexIn, instance: u32) -> Varyings {{
     var normal = {normal};
     var tangent = {tangent};{skin}
     var model = draw.world;
+    var instance_opacity = 1.0;
     if draw.skin.w > 0u {{
-        model = model * palette[draw.skin.z + min(instance, draw.skin.w - 1u)];
+        // An instance's matrix carries 1 - its opacity where an affine
+        // matrix has 0 (`instance_with_opacity`).
+        var placed = palette[draw.skin.z + min(instance, draw.skin.w - 1u)];
+        instance_opacity = 1.0 - placed[0].w;
+        placed[0].w = 0.0;
+        model = model * placed;
     }}
     let world = model * local;
     var out: Varyings;
@@ -1447,6 +1456,7 @@ fn place(v: VertexIn, instance: u32) -> Varyings {{
     out.over_ambient = draw.ambient;
     out.over_emissive = draw.emissive;
     out.material = u32(draw.uv_v.w);
+    out.instance_opacity = instance_opacity;
     return out;
 }}
 
