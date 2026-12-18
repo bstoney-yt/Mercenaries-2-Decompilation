@@ -301,6 +301,9 @@ const NUKE_RINGS: [f32; 5] = [58.0, 64.0, 70.0, 76.0, 84.0];
 /// can fire from: on rings this far out (metres), inside the rockets' and
 /// the grenades' ranges. Invented.
 const BLAST_BLOCKED: f32 = 8.0;
+/// Within the scripts' bounds sooner: there the contract's clock runs and
+/// the next spot is a few steps off. Invented.
+const BLAST_BLOCKED_KEPT: f32 = 2.0;
 const BLAST_RINGS: [f32; 4] = [20.0, 26.0, 32.0, 38.0];
 const LOB_RINGS: [f32; 3] = [16.0, 22.0, 28.0];
 /// A shot meeting something within this of what she is blowing up meets
@@ -1175,6 +1178,17 @@ const PERCH_RINGS: [f32; 8] = [3.0, 6.0, 9.0, 12.0, 16.0, 20.0, 25.0, 30.0];
 const PERCH_LEVEL: f32 = 1.5;
 const PERCH_STRIDE: f32 = 1.0;
 const PERCH_ARRIVE: f32 = 1.0;
+/// To blow a target up from within the scripts' bounds she looks this far
+/// round her (metres: every step of PmcCon032's 2.65 m gallery border),
+/// in this many directions, at spots this far apart, is there within
+/// [`LAUNCH_ARRIVE`], and tries this many; a shot's line is clear with
+/// this much room round it. All invented.
+const LAUNCH_RINGS: [f32; 8] = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0];
+const LAUNCH_WAYS: usize = 24;
+const LAUNCH_APART: f32 = 0.8;
+const LAUNCH_ARRIVE: f32 = 0.5;
+const LAUNCH_TRIES: usize = 8;
+const LAUNCH_ROOM: f32 = 0.25;
 
 /// The player playing herself.
 #[derive(Debug, Default)]
@@ -4426,13 +4440,17 @@ impl Autoplay {
     }
 
     /// Whether she can fire her rifle: on foot, her weapons out, no gun
-    /// manned.
+    /// manned, and rounds for it. (PmcCon032 hands her a grenade launcher
+    /// alone, the rifle's place empty: on the 12-14 and 12-15 nightlies she
+    /// aimed the empty rifle at each statue for [`UNFIRED_GIVE_UP`] s in
+    /// turn to the end, never coming to the launcher.)
     fn rifle_ready(game: &Game) -> bool {
         game.scene
             .player
             .as_ref()
             .is_some_and(|p| p.driving.is_none() && !p.weapons_away())
             && game.combat.manned.is_none()
+            && game.combat.rifle_rounds.total() > 0
     }
 
     /// Shooting what stands at `at` with her rifle, from within
@@ -4641,18 +4659,19 @@ impl Autoplay {
         // rounds 5000 to 5000).
         let fired = game.combat.fired.total();
         match self.unfired {
-            Some((t, since, at)) if t == target => {
-                if gave_up_unfired(since, self.clock, at, fired) {
+            Some((t, since, then)) if t == target => {
+                if gave_up_unfired(since, self.clock, then, fired) {
                     eprintln!(
-                        "autoplay {:.1} s: no round of hers fired at {target:#x} in {UNFIRED_GIVE_UP} s: passing over it",
-                        self.clock
+                        "autoplay {:.1} s: no round of hers fired at {target:#x} in {UNFIRED_GIVE_UP} s: passing over it \
+                         (aim {error:.4} rad off {at:.1?}, {on:.4} wanted, steady {:.2} s, blocked {})",
+                        self.clock, self.steady, self.blocked_logged
                     );
                     self.unfired = None;
                     self.passed.push((target, self.clock + KEEP_PASS));
                     self.rifle_on = None;
                     return Intent::default();
                 }
-                if fired != at {
+                if fired != then {
                     self.unfired = Some((target, self.clock, fired));
                 }
             }
@@ -4962,7 +4981,13 @@ impl Autoplay {
             // Near enough once she gets no nearer (round 35's AllCon002:
             // stopped 3 m off, each such spot given up as unreached).
             let close = off < 2.0 * ARRIVE && self.since_moved() > SPOT_GIVE_UP;
-            if off >= ARRIVE && !close {
+            // Within the scripts' bounds the spots are a step or two apart.
+            let arrive = if self.keep.is_empty() {
+                ARRIVE
+            } else {
+                LAUNCH_ARRIVE
+            };
+            if off >= arrive && !close {
                 // One she gets no nearer to (round 28's AllCon002: 6 m short
                 // of it, 2000 s of hops on the spot): another.
                 if self.since_moved() > SPOT_GIVE_UP {
@@ -4976,7 +5001,7 @@ impl Autoplay {
                     self.fresh_headway();
                 } else {
                     self.arrived = None;
-                    return self.walk(game, spot, 1.0, dt);
+                    return self.walk(game, spot, arrive.min(1.0) * 0.5, dt);
                 }
             }
             // Under it or over it (round 6's AllCon002: a roof by the
@@ -5081,9 +5106,47 @@ impl Autoplay {
         } else {
             self.blocked += dt;
         }
-        if self.blocked > BLAST_BLOCKED {
+        if self.blocked > blast_patience(!self.keep.is_empty()) {
             if let Some((_, s)) = self.blast_spot {
                 self.tried.push(s);
+            }
+            // Within the scripts' bounds: from a spot on her own level
+            // inside them, else another target for now. The rings' spots
+            // lie outside, where she isn't let go (PmcCon032 on #1422's
+            // first check: on the guard tower, its rail between her and a
+            // statue 20 m off, a spot down on the range picked and 500 s
+            // stood where she was).
+            if !self.keep.is_empty() {
+                self.blocked = 0.0;
+                self.steady = 0.0;
+                self.fresh_headway();
+                let over = game
+                    .scene
+                    .player
+                    .as_ref()
+                    .map_or(1.6, |p| p.pivot().y - here.y);
+                self.blast_spot = game
+                    .scene
+                    .world
+                    .as_ref()
+                    .filter(|_| self.tried.len() < LAUNCH_TRIES)
+                    .and_then(|w| launch_spot(&w.physics, at, here, over, &self.tried, &self.keep))
+                    .map(|s| (target, s));
+                match self.blast_spot {
+                    Some((_, s)) => eprintln!(
+                        "autoplay {:.1} s: no shot at {} from {here:.1}: to {s:.1}, within her bounds",
+                        self.clock, self.what
+                    ),
+                    None => {
+                        eprintln!(
+                            "autoplay {:.1} s: no shot at {} from within her bounds: another for {KEEP_PASS} s",
+                            self.clock, self.what
+                        );
+                        self.passed.push((target, self.clock + KEEP_PASS));
+                        self.tried.clear();
+                    }
+                }
+                return Intent::default();
             }
             self.blocked = 0.0;
             self.fresh_headway();
@@ -7211,6 +7274,75 @@ fn perch(
     None
 }
 
+/// A spot within `keep` on her level, a few steps from `from`, to blow
+/// `target` up from: one the crosshair's line to it is clear from, with the
+/// most room round that line, the nearest of those. The line runs from
+/// `over` above her feet, the point her camera turns about
+/// ([`Player::pivot`]), as the shot's own test has it
+/// ([`Combat::aim_probe`]): from her eyes, 1.6 m up, the rail of
+/// PmcCon032's tower hid a statue 20 m off from all of it, though on the
+/// 11-29 and 12-08 nightlies she broke it from its far corner. `None` for
+/// none, or for none not near one `tried`.
+fn launch_spot(
+    physics: &Physics,
+    target: Vec3,
+    from: Vec3,
+    over: f32,
+    tried: &[Vec3],
+    keep: &[Keep],
+) -> Option<Vec3> {
+    let ground = |x: f32, z: f32| {
+        let top = Vec3::new(x, from.y + PERCH_LEVEL + 0.5, z);
+        physics
+            .cast_ray(top, Vec3::NEG_Y, 2.0 * PERCH_LEVEL + 0.5)
+            .filter(|&(_, n)| n.y >= 0.7)
+            .map(|(d, _)| Vec3::new(x, top.y - d, z))
+    };
+    let clear = |a: Vec3, b: Vec3, short: f32| {
+        let (dir, len) = ((b - a).normalize_or_zero(), b.distance(a) - short);
+        len <= 0.0 || physics.cast_ray(a, dir, len).is_none()
+    };
+    let mut best: Option<(usize, Vec3)> = None;
+    for &r in &LAUNCH_RINGS {
+        for k in 0..LAUNCH_WAYS {
+            let a = k as f32 * std::f32::consts::TAU / LAUNCH_WAYS as f32;
+            let Some(spot) = ground(from.x + r * a.sin(), from.z + r * a.cos()) else {
+                continue;
+            };
+            if tried.iter().any(|t| t.distance(spot) < LAUNCH_APART)
+                || !keep.iter().all(|k| k.holds(spot))
+            {
+                continue;
+            }
+            // The way there: ground at every stride, nothing at her middle.
+            let steps = (r / PERCH_STRIDE).ceil() as usize;
+            if !(1..steps).all(|i| {
+                let q = from.lerp(spot, i as f32 / steps as f32);
+                ground(q.x, q.z).is_some()
+            }) || !clear(from + Vec3::Y, spot + Vec3::Y, 0.0)
+            {
+                continue;
+            }
+            let eye = spot + Vec3::Y * over;
+            if !clear(eye, target, 1.5) {
+                continue;
+            }
+            let side = (target - eye).cross(Vec3::Y).normalize_or_zero();
+            let room = [side, -side, Vec3::NEG_Y]
+                .iter()
+                .filter(|&&d| {
+                    let off = d * LAUNCH_ROOM;
+                    clear(eye + off, target + off, 1.5)
+                })
+                .count();
+            if best.is_none_or(|(n, _)| room > n) {
+                best = Some((room, spot));
+            }
+        }
+    }
+    best.map(|(_, s)| s)
+}
+
 /// Whether she may call support on `target`: not on one a call was
 /// turned down for (the scripts' anti-air test, [`Autoplay::support_denied`]).
 fn may_strike(denied: &[u32], target: u32) -> bool {
@@ -7940,6 +8072,16 @@ fn ground_drop(physics: &m2_engine::physics::Physics, m: Mat4, ahead: f32) -> f3
     match (ground(here), ground(here + flat * ahead)) {
         (Some(a), Some(b)) => a - b,
         _ => 0.0,
+    }
+}
+
+/// How long she aims with no shot before she looks for another spot to
+/// blow a target up from, seconds; `kept`: within the scripts' bounds.
+fn blast_patience(kept: bool) -> f32 {
+    if kept {
+        BLAST_BLOCKED_KEPT
+    } else {
+        BLAST_BLOCKED
     }
 }
 
@@ -9293,6 +9435,57 @@ mod tests {
         );
         let spot = perch(&p, &[foot, top], from, &[], &[]).expect("its top is seen");
         assert!((spot.y - 20.0).abs() < 0.1, "{spot}");
+    }
+
+    // PmcCon032's tower: a rail round it hides what stands below from her
+    // eyes wherever she is; over it the crosshair's line, from above her
+    // head, is clear from some way back, inside the border she is kept in.
+    #[test]
+    fn a_launcher_spot_is_judged_by_the_crosshairs_line() {
+        use m2_engine::physics::CollisionShape;
+        let quad = |a: Vec3, b: Vec3, c: Vec3, d: Vec3| {
+            CollisionShape::mesh(&[a, b, c, d], &[[0, 1, 2], [0, 2, 3]]).unwrap()
+        };
+        let mut p = Physics::new();
+        let (s, y) = (4.0, 5.0);
+        let floor = quad(
+            Vec3::new(-s, y, -s),
+            Vec3::new(s, y, -s),
+            Vec3::new(s, y, s),
+            Vec3::new(-s, y, s),
+        );
+        p.add_static(StaticKey::Cell(1), &floor, Vec3::ZERO, Quat::IDENTITY);
+        // The rail on the target's side, with a post up to a roof in it.
+        for (key, x0, x1, top) in [(2, -s, s, 1.3), (3, -0.4, 0.4, 4.0)] {
+            let rail = quad(
+                Vec3::new(x0, y, s),
+                Vec3::new(x1, y, s),
+                Vec3::new(x1, y + top, s),
+                Vec3::new(x0, y + top, s),
+            );
+            p.add_static(StaticKey::Cell(key), &rail, Vec3::ZERO, Quat::IDENTITY);
+        }
+        p.step(1.0 / 60.0);
+        let from = Vec3::new(0.0, y, 1.0);
+        let target = Vec3::new(0.0, 2.6, 22.0);
+        let border = Keep {
+            guid: 1,
+            region: m2_assets::region::Region {
+                flags: 0,
+                unk_0x04: 0,
+                corners: vec![[-2.6, -2.6], [2.6, -2.6], [2.6, 2.6], [-2.6, 2.6]],
+            },
+            centre: [0.0, 0.0],
+            yaw: 0.0,
+        };
+        let keep = [border];
+        let spot = launch_spot(&p, target, from, 2.1, &[], &keep).expect("beside the post");
+        assert!(keep[0].holds(spot) && (spot.y - y).abs() < 0.1, "{spot}");
+        assert!(spot.x.abs() > 0.4, "behind the post: {spot}");
+        // Another where that one was no good, and none from too low.
+        let other = launch_spot(&p, target, from, 2.1, &[spot], &keep).expect("another");
+        assert!(other.distance(spot) >= LAUNCH_APART, "{other} by {spot}");
+        assert_eq!(launch_spot(&p, target, from, 1.2, &[], &keep), None);
     }
 
     // Ground under the sea (round 6's riverbed): no spot to fire from.
