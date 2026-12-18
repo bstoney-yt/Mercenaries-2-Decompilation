@@ -514,6 +514,37 @@ pub const CAR_PITCH_LIMITS: [f32; 2] = [-1.2, 0.25];
 /// square at most 0.1 (0x820BB468; 0x824C0AA0 drops it each update).
 pub const CAR_YAW_THRESHOLD: f32 = 0.316_227_77;
 
+/// How much of the gap a car camera's target height keeps each sixtieth
+/// as it comes down (0x820B8034); it goes up at once (0x824C03F0).
+pub const CAR_TARGET_FALL_KEEP: f32 = 0.8;
+
+/// A car camera's target (0x824C03F0): the vehicle's `origin` raised
+/// straight up by the offset's height (its absolute value), the offset's
+/// level part turned by the vehicle's `heading` alone, so the target
+/// stays above the car however it rolls or pitches. `held` is the target
+/// height kept from the last update (`None` for a new camera): the height
+/// goes up at once and comes down eased ([`CAR_TARGET_FALL_KEEP`]).
+/// Returns the target and the height to keep.
+pub fn car_target(
+    origin: m2_math::glam::Vec3,
+    heading: f32,
+    offset: m2_math::glam::Vec3,
+    held: Option<f32>,
+    dt: f32,
+) -> (m2_math::glam::Vec3, f32) {
+    use m2_math::glam::{Quat, Vec3};
+    let level = Quat::from_rotation_y(heading) * Vec3::new(offset.x, 0.0, offset.z);
+    let height = origin.y + offset.y.abs();
+    let kept = match held {
+        Some(h) if height <= h => approach(h, height, CAR_TARGET_FALL_KEEP, dt),
+        _ => height,
+    };
+    (
+        Vec3::new(origin.x + level.x, kept, origin.z + level.z),
+        kept,
+    )
+}
+
 /// The car camera's settings from its `CameraCarPreset` (placed by
 /// 0x824BFA10: `YawResetTime` at +0x658, `DefaultPitch` +0x654,
 /// `SpringStrength` +0x64C, `SpringDampening` +0x650).
@@ -1292,6 +1323,25 @@ impl HeliFollow {
 
 #[cfg(test)]
 mod tests {
+    // 0x824C03F0: a car on its roof still has its camera's target 2 m
+    // above it, not 2 m below; the target rises at once and sinks eased.
+    #[test]
+    fn a_car_cameras_target_stays_above_the_car_whatever_way_up_it_is() {
+        use m2_math::glam::Vec3;
+        let origin = Vec3::new(10.0, 5.0, -3.0);
+        let (t, h) = car_target(origin, 0.7, Vec3::Y * 2.0, None, 1.0 / 60.0);
+        assert_eq!(t, Vec3::new(10.0, 7.0, -3.0));
+        assert_eq!(h, 7.0);
+        // A level offset turns with the heading only.
+        let (t, _) = car_target(Vec3::ZERO, std::f32::consts::FRAC_PI_2, Vec3::Z, None, 0.0);
+        assert!((t - Vec3::X).length() < 1e-6);
+        // Up at once; down keeping 0.8 of the gap a sixtieth.
+        let (_, up) = car_target(origin + Vec3::Y, 0.0, Vec3::Y * 2.0, Some(7.0), 1.0 / 60.0);
+        assert_eq!(up, 8.0);
+        let (_, down) = car_target(origin - Vec3::Y, 0.0, Vec3::Y * 2.0, Some(7.0), 1.0 / 60.0);
+        assert!(down < 7.0 && down > 6.0, "{down}");
+    }
+
     use super::*;
 
     // 0x824B95D0 / 0x824C5520: the camera's place and focus by its 0..1.

@@ -113,6 +113,21 @@ inertia, the extra rate and the sensitivity presets (0x8285A770,
   it to 0x824C5098 in f5, which overwrites f5 before any use
   (0x824C50BC): it has no effect.
 
+## The car camera's target
+
+The car (and boat) camera, class 0x820F01F0, sits behind its target by
+its distance (0x824C0518, 0x824C06F0). The target (0x824C03F0) is the
+vehicle's origin raised straight up by its offset's height (absolute
+value, +0x678). The offset's level part (+0x674, +0x67C) is turned by
+the vehicle's heading alone (0x82855048). So the target stays above the
+car however it rolls or pitches. The target height (+0x648) rises at once
+and comes down keeping 0.8 of the gap each sixtieth (0x820B8034, through
+0x824BB050). Ported: `m2_engine::pad_camera::car_target`. Before that,
+the port turned a model-space point with the car, so a flipped car's
+camera aimed into and under its body. The 2 m height is still the port's
+own; the 360's comes from the seat's preset link (0x8243EAC0) and is not
+read yet.
+
 ## Clearance
 
 0x824BDE40 keeps the camera clear of what lies between it and her: nine
