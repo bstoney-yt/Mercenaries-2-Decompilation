@@ -3704,7 +3704,7 @@ impl Game {
                     let v = &mut scene.vehicles[i];
                     match take {
                         m2_engine::pickup::VehicleTake::Repair => v.damage = 0.0,
-                        m2_engine::pickup::VehicleTake::Rearm => (v.fired, v.mg_fired) = (0, 0),
+                        m2_engine::pickup::VehicleTake::Rearm => v.rearm(),
                     }
                     eprintln!("pickup: her vehicle takes a {take:?}");
                 }

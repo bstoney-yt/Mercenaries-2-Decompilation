@@ -14063,6 +14063,19 @@ mod tests {
         // The launcher's rounds aren't counted: it always fires.
         assert!((0..10).all(|_| v.take_round(&launcher)));
         assert_eq!(v.rounds_of(&launcher), None);
+        // A second gun of the gunner's keeps its own count, and an
+        // ammunition pickup fills it with the rest.
+        v.spec.armed.push(mounted(gunner, 2, gun(3, 2, false)));
+        let second = v.spec.armed[2].weapon.clone();
+        assert!((0..2).all(|_| v.take_round(&second)));
+        assert!(!v.take_round(&second));
+        assert_eq!(v.mg_fired, 3);
+        v.fired = 1;
+        v.rearm();
+        assert_eq!(v.fired, 0);
+        assert_eq!(v.rounds_of(&mg), Some(3));
+        assert_eq!(v.rounds_of(&second), Some(2));
+        assert!(v.take_round(&second));
     }
 
     #[test]

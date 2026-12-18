@@ -2639,6 +2639,13 @@ impl ParkedVehicle {
         }
     }
 
+    /// An ammunition pickup's rearm: every gun of the vehicle full again,
+    /// the cannon, its machine gun and the other mounts.
+    pub fn rearm(&mut self) {
+        (self.fired, self.mg_fired) = (0, 0);
+        self.mount_fired.clear();
+    }
+
     /// The weapon of hers in armed seat `seat` ([`crate::combat::armed_seats`]'
     /// index) that the HUD counts: the one of `priority` there, else its
     /// first; with its rounds left and clip size. `None` for a tank
