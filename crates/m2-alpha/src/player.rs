@@ -537,6 +537,9 @@ pub struct Player {
     pub tank_pitch_held: bool,
     pub heli_lift: f32,
     pub camera_roll: f32,
+    /// A car camera's target height, kept between updates
+    /// ([`m2_engine::pad_camera::car_target`]).
+    car_target_height: Option<f32>,
     /// In a car: its in-car view is on ([`ChaseDrive::view_switch`]).
     pub car_first_person: bool,
     /// While driving: the point the chase camera turns about, and how far
@@ -1003,6 +1006,7 @@ impl Player {
             tank_pitch_held: false,
             heli_lift: 0.0,
             camera_roll: 0.0,
+            car_target_height: None,
             car_first_person: false,
             landed: false,
             seat_exposed: None,
@@ -3349,6 +3353,7 @@ impl Player {
             self.tank_pitch_held = false;
             self.heli_lift = 0.0;
             self.camera_roll = 0.0;
+            self.car_target_height = None;
             if let Some(pitch) = rig.pitch {
                 self.pitch = pitch;
             }
@@ -3358,7 +3363,22 @@ impl Player {
                 self.yaw = heading;
             }
         }
-        self.chase_target = Some((transform.transform_point3(rig.pivot), rig.distance));
+        let target = if rig.tank || rig.heli.is_some() {
+            transform.transform_point3(rig.pivot)
+        } else {
+            // A car's or a boat's camera aims over it whatever way up it
+            // is (0x824C03F0), not at a point that turns with it.
+            let (target, held) = m2_engine::pad_camera::car_target(
+                transform.w_axis.truncate(),
+                heading,
+                rig.pivot,
+                self.car_target_height,
+                dt,
+            );
+            self.car_target_height = Some(held);
+            target
+        };
+        self.chase_target = Some((target, rig.distance));
         self.aims_high = rig.aims_high;
         if rig.tank {
             self.tank_camera(transform, &rig, look, heading, tank, dt);
