@@ -5,8 +5,8 @@ updated = "2026-12-17"
 
 [[contract]]
 id = "VzaCon001"
-status = "playable-with-gaps"
-note = "The nightly autoplay (a bot, not a playtest) completed it on 2026-12-17; the public summary (#1454) has no hop count, so not marked playable until the night's own record is checked."
+status = "unknown"
+note = "Nightly autoplay, a bot (#1454): 12-15 failed (stuck), 12-17 completed. Mixed or under 3 nights, so unknown. Seed 2026-11-17: playable-with-gaps (autoplay)."
 issues = [
     649,
     635,
@@ -19,8 +19,8 @@ head = "72996baaa7"
 
 [[contract]]
 id = "PmcCon001"
-status = "not-yet"
-note = "The nightly autoplay did not complete it (timeout). A bot's result, not a playtest (#1454)."
+status = "unknown"
+note = "Nightly autoplay, a bot (#1454): 12-15 failed (stuck), 12-17 failed (timeout). Mixed or under 3 nights, so unknown. Seed 2026-11-18: playable-with-gaps (autoplay)."
 issues = [
     698,
     1133,
@@ -33,7 +33,7 @@ head = "72996baaa7"
 [[contract]]
 id = "PmcCon002"
 status = "playable-with-gaps"
-note = "The nightly autoplay (a bot, not a playtest) completed it on 2026-12-17; the public summary (#1454) has no hop count, so not marked playable until the night's own record is checked."
+note = "Nightly autoplay, a bot (#1454): 12-15 completed, 12-16 completed, 12-17 completed. No hop counts in the summary, so not playable."
 issues = []
 evidence = "nightly"
 checked = "2026-12-17"
@@ -42,7 +42,7 @@ head = "72996baaa7"
 [[contract]]
 id = "PmcCon003"
 status = "not-yet"
-note = "The nightly autoplay did not complete it (timeout). A bot's result, not a playtest (#1454)."
+note = "Nightly autoplay, a bot (#1454): 12-15 failed (timeout), 12-16 failed (stuck), 12-17 failed (timeout)."
 issues = [
     1418,
 ]
@@ -53,7 +53,7 @@ head = "72996baaa7"
 [[contract]]
 id = "PmcCon004"
 status = "not-yet"
-note = "The nightly autoplay did not complete it (timeout). A bot's result, not a playtest (#1454)."
+note = "Nightly autoplay, a bot (#1454): 12-15 failed (timeout), 12-16 failed (contract-cancelled), 12-17 failed (timeout)."
 issues = [
     1135,
     1486,
@@ -64,8 +64,8 @@ head = "72996baaa7"
 
 [[contract]]
 id = "PmcCon013"
-status = "not-yet"
-note = "The nightly autoplay did not complete it (contract-cancelled). A bot's result, not a playtest (#1454)."
+status = "unknown"
+note = "Nightly autoplay, a bot (#1454): 12-15 failed (contract-cancelled), 12-17 failed (contract-cancelled). Mixed or under 3 nights, so unknown."
 issues = [
     885,
 ]
@@ -76,21 +76,21 @@ head = "72996baaa7"
 [[contract]]
 id = "PmcCon015"
 status = "unknown"
-note = ""
+note = "Nightly autoplay, a bot (#1454): 12-15 failed (contract-cancelled), 12-16 failed (contract-cancelled). Mixed or under 3 nights, so unknown."
 issues = []
 evidence = "none"
 
 [[contract]]
 id = "PmcCon016"
 status = "unknown"
-note = ""
+note = "Nightly autoplay, a bot (#1454): 12-15 failed (contract-cancelled). Mixed or under 3 nights, so unknown."
 issues = []
 evidence = "none"
 
 [[contract]]
 id = "PmcCon018"
-status = "not-yet"
-note = "The nightly autoplay did not complete it (contract-cancelled). A bot's result, not a playtest (#1454)."
+status = "unknown"
+note = "Nightly autoplay, a bot (#1454): 12-15 failed (stuck), 12-17 failed (contract-cancelled). Mixed or under 3 nights, so unknown."
 issues = [
     890,
     1598,
@@ -102,28 +102,28 @@ head = "72996baaa7"
 [[contract]]
 id = "PmcCon031"
 status = "unknown"
-note = ""
+note = "Nightly autoplay, a bot (#1454): 12-15 failed (fell-through/contract-cancelled), 12-16 failed (contract-cancelled). Mixed or under 3 nights, so unknown."
 issues = []
 evidence = "none"
 
 [[contract]]
 id = "PmcCon032"
 status = "unknown"
-note = ""
+note = "Nightly autoplay, a bot (#1454): 12-15 failed (fell-through/contract-cancelled), 12-16 failed (contract-cancelled/stuck). Mixed or under 3 nights, so unknown."
 issues = []
 evidence = "none"
 
 [[contract]]
 id = "PmcCon033"
 status = "unknown"
-note = ""
+note = "Nightly autoplay, a bot (#1454): 12-15 completed, 12-16 failed (contract-cancelled). Mixed or under 3 nights, so unknown."
 issues = []
 evidence = "none"
 
 [[contract]]
 id = "PmcCon034"
 status = "not-yet"
-note = "The nightly autoplay did not complete it (timeout). A bot's result, not a playtest (#1454)."
+note = "Nightly autoplay, a bot (#1454): 12-15 failed (contract-cancelled), 12-16 failed (contract-cancelled), 12-17 failed (timeout)."
 issues = [
     1596,
 ]
@@ -134,14 +134,14 @@ head = "72996baaa7"
 [[contract]]
 id = "MecCon001"
 status = "unknown"
-note = ""
+note = "Nightly autoplay, a bot (#1454): 12-15 failed (contract-cancelled), 12-16 failed (contract-cancelled). Mixed or under 3 nights, so unknown."
 issues = []
 evidence = "none"
 
 [[contract]]
 id = "JetCon001"
 status = "not-yet"
-note = "The nightly autoplay did not complete it (fell-through). A bot's result, not a playtest (#1454)."
+note = "Nightly autoplay, a bot (#1454): 12-15 failed (delivery-missed/timeout), 12-16 failed (timeout), 12-17 failed (fell-through). Seed 2026-11-10: not-yet (autoplay)."
 issues = [
     1414,
 ]
@@ -152,7 +152,7 @@ head = "72996baaa7"
 [[contract]]
 id = "OilCon001"
 status = "not-yet"
-note = "The nightly autoplay did not complete it (contract-cancelled). A bot's result, not a playtest (#1454)."
+note = "Nightly autoplay, a bot (#1454): 12-15 failed (contract-cancelled), 12-16 failed (contract-cancelled), 12-17 failed (contract-cancelled)."
 issues = [
     896,
 ]
@@ -163,7 +163,7 @@ head = "72996baaa7"
 [[contract]]
 id = "OilCon002"
 status = "not-yet"
-note = "The nightly autoplay did not complete it (contract-cancelled). A bot's result, not a playtest (#1454)."
+note = "Nightly autoplay, a bot (#1454): 12-15 failed (timeout), 12-16 failed (contract-cancelled), 12-17 failed (contract-cancelled)."
 issues = [
     1487,
 ]
@@ -174,7 +174,7 @@ head = "72996baaa7"
 [[contract]]
 id = "OilCon003"
 status = "not-yet"
-note = "The nightly autoplay did not complete it (contract-cancelled). A bot's result, not a playtest (#1454)."
+note = "Nightly autoplay, a bot (#1454): 12-15 failed (contract-cancelled), 12-16 failed (contract-cancelled), 12-17 failed (contract-cancelled). Seed 2026-11-07: playable (autoplay)."
 issues = [
     898,
 ]
@@ -185,14 +185,14 @@ head = "72996baaa7"
 [[contract]]
 id = "OilCon005"
 status = "unknown"
-note = ""
+note = "Nightly autoplay, a bot (#1454): 12-15 failed (contract-cancelled), 12-16 failed (contract-cancelled). Mixed or under 3 nights, so unknown."
 issues = []
 evidence = "none"
 
 [[contract]]
 id = "OilCon020"
 status = "not-yet"
-note = "The nightly autoplay did not complete it (contract-cancelled). A bot's result, not a playtest (#1454)."
+note = "Nightly autoplay, a bot (#1454): 12-15 failed (contract-cancelled), 12-16 failed (contract-cancelled), 12-17 failed (contract-cancelled). Seed 2026-11-18: playable-with-gaps (autoplay)."
 issues = [
     680,
     776,
@@ -206,7 +206,7 @@ head = "72996baaa7"
 [[contract]]
 id = "OilCon021"
 status = "playable-with-gaps"
-note = "The nightly autoplay (a bot, not a playtest) completed it on 2026-12-17; the public summary (#1454) has no hop count, so not marked playable until the night's own record is checked."
+note = "Nightly autoplay, a bot (#1454): 12-15 completed, 12-16 completed, 12-17 completed. No hop counts in the summary, so not playable."
 issues = []
 evidence = "nightly"
 checked = "2026-12-17"
@@ -215,7 +215,7 @@ head = "72996baaa7"
 [[contract]]
 id = "OilCon050"
 status = "playable-with-gaps"
-note = "The nightly autoplay (a bot, not a playtest) completed it on 2026-12-17; the public summary (#1454) has no hop count, so not marked playable until the night's own record is checked."
+note = "Nightly autoplay, a bot (#1454): 12-15 completed, 12-16 completed, 12-17 completed. No hop counts in the summary, so not playable."
 issues = []
 evidence = "nightly"
 checked = "2026-12-17"
@@ -224,7 +224,7 @@ head = "72996baaa7"
 [[contract]]
 id = "OilCon051"
 status = "playable-with-gaps"
-note = "The nightly autoplay (a bot, not a playtest) completed it on 2026-12-17; the public summary (#1454) has no hop count, so not marked playable until the night's own record is checked."
+note = "Nightly autoplay, a bot (#1454): 12-15 completed, 12-16 completed, 12-17 completed. No hop counts in the summary, so not playable."
 issues = []
 evidence = "nightly"
 checked = "2026-12-17"
@@ -232,8 +232,8 @@ head = "72996baaa7"
 
 [[contract]]
 id = "OilCon052"
-status = "not-yet"
-note = "The nightly autoplay did not complete it (timeout). A bot's result, not a playtest (#1454)."
+status = "unknown"
+note = "Nightly autoplay, a bot (#1454): 12-15 completed, 12-16 completed, 12-17 failed (timeout). Mixed or under 3 nights, so unknown."
 issues = [
     1595,
 ]
@@ -244,7 +244,7 @@ head = "72996baaa7"
 [[contract]]
 id = "GurCon001"
 status = "not-yet"
-note = "The nightly autoplay did not complete it (timeout). A bot's result, not a playtest (#1454)."
+note = "Nightly autoplay, a bot (#1454): 12-15 failed (timeout), 12-16 failed (stuck), 12-17 failed (timeout)."
 issues = [
     1295,
 ]
@@ -255,7 +255,7 @@ head = "72996baaa7"
 [[contract]]
 id = "GurCon002"
 status = "not-yet"
-note = "The nightly autoplay did not complete it (timeout). A bot's result, not a playtest (#1454)."
+note = "Nightly autoplay, a bot (#1454): 12-15 failed (timeout), 12-16 failed (timeout), 12-17 failed (timeout). Seed 2026-11-10: not-yet (autoplay)."
 issues = [
     1412,
 ]
@@ -266,14 +266,14 @@ head = "72996baaa7"
 [[contract]]
 id = "GurCon003"
 status = "unknown"
-note = ""
+note = "Nightly autoplay, a bot (#1454): 12-15 failed (contract-cancelled), 12-16 failed (contract-cancelled). Mixed or under 3 nights, so unknown."
 issues = []
 evidence = "none"
 
 [[contract]]
 id = "GurCon005"
 status = "not-yet"
-note = "The nightly autoplay did not complete it (timeout). A bot's result, not a playtest (#1454)."
+note = "Nightly autoplay, a bot (#1454): 12-15 failed (timeout), 12-16 failed (fell-through), 12-17 failed (timeout)."
 issues = [
     1315,
 ]
@@ -284,7 +284,7 @@ head = "72996baaa7"
 [[contract]]
 id = "GurCon050"
 status = "playable-with-gaps"
-note = "The nightly autoplay (a bot, not a playtest) completed it on 2026-12-17; the public summary (#1454) has no hop count, so not marked playable until the night's own record is checked."
+note = "Nightly autoplay, a bot (#1454): 12-15 completed, 12-16 completed, 12-17 completed. No hop counts in the summary, so not playable."
 issues = []
 evidence = "nightly"
 checked = "2026-12-17"
@@ -292,8 +292,8 @@ head = "72996baaa7"
 
 [[contract]]
 id = "GurCon052"
-status = "not-yet"
-note = "The nightly autoplay did not complete it (stuck). A bot's result, not a playtest (#1454)."
+status = "unknown"
+note = "Nightly autoplay, a bot (#1454): 12-15 completed, 12-16 completed, 12-17 failed (stuck). Mixed or under 3 nights, so unknown."
 issues = [
     1383,
 ]
@@ -304,7 +304,7 @@ head = "72996baaa7"
 [[contract]]
 id = "GurCon053"
 status = "playable-with-gaps"
-note = "The nightly autoplay (a bot, not a playtest) completed it on 2026-12-17; the public summary (#1454) has no hop count, so not marked playable until the night's own record is checked."
+note = "Nightly autoplay, a bot (#1454): 12-15 completed, 12-16 completed, 12-17 completed. No hop counts in the summary, so not playable."
 issues = []
 evidence = "nightly"
 checked = "2026-12-17"
@@ -313,14 +313,14 @@ head = "72996baaa7"
 [[contract]]
 id = "PirCon001"
 status = "unknown"
-note = "No recorded run yet; its jetski race depends on boat handling (docs/fidelity/GAPS.md)."
+note = "Nightly autoplay, a bot (#1454): 12-15 failed (contract-cancelled), 12-16 failed (contract-cancelled). Mixed or under 3 nights, so unknown."
 issues = []
 evidence = "none"
 
 [[contract]]
 id = "PirCon002"
 status = "not-yet"
-note = "The nightly autoplay did not complete it (contract-cancelled). A bot's result, not a playtest (#1454)."
+note = "Nightly autoplay, a bot (#1454): 12-15 failed (contract-cancelled), 12-16 failed (contract-cancelled), 12-17 failed (contract-cancelled)."
 issues = [
     1316,
     1317,
@@ -331,8 +331,8 @@ head = "72996baaa7"
 
 [[contract]]
 id = "PirCon003"
-status = "not-yet"
-note = "The nightly autoplay did not complete it (timeout). A bot's result, not a playtest (#1454)."
+status = "unknown"
+note = "Nightly autoplay, a bot (#1454): 12-16 failed (contract-cancelled), 12-17 failed (timeout). Mixed or under 3 nights, so unknown."
 issues = [
     914,
     1600,
@@ -344,7 +344,7 @@ head = "72996baaa7"
 [[contract]]
 id = "PirCon004"
 status = "not-yet"
-note = "The nightly autoplay did not complete it (contract-cancelled). A bot's result, not a playtest (#1454)."
+note = "Nightly autoplay, a bot (#1454): 12-15 failed (contract-cancelled), 12-16 failed (contract-cancelled), 12-17 failed (contract-cancelled)."
 issues = [
     915,
 ]
@@ -355,7 +355,7 @@ head = "72996baaa7"
 [[contract]]
 id = "PirCon051"
 status = "playable-with-gaps"
-note = "The nightly autoplay (a bot, not a playtest) completed it on 2026-12-17; the public summary (#1454) has no hop count, so not marked playable until the night's own record is checked."
+note = "Nightly autoplay, a bot (#1454): 12-15 completed, 12-16 completed, 12-17 completed. No hop counts in the summary, so not playable."
 issues = []
 evidence = "nightly"
 checked = "2026-12-17"
@@ -364,7 +364,7 @@ head = "72996baaa7"
 [[contract]]
 id = "PirCon052"
 status = "not-yet"
-note = "The nightly autoplay did not complete it (timeout). A bot's result, not a playtest (#1454)."
+note = "Nightly autoplay, a bot (#1454): 12-15 failed (timeout), 12-16 failed (timeout), 12-17 failed (timeout)."
 issues = [
     1415,
 ]
@@ -375,7 +375,7 @@ head = "72996baaa7"
 [[contract]]
 id = "AllCon001"
 status = "not-yet"
-note = "The nightly autoplay did not complete it (contract-cancelled). A bot's result, not a playtest (#1454)."
+note = "Nightly autoplay, a bot (#1454): 12-15 failed (timeout), 12-16 failed (timeout), 12-17 failed (contract-cancelled). Seed 2026-11-10: not-yet (autoplay)."
 issues = [
     1326,
     1410,
@@ -387,7 +387,7 @@ head = "72996baaa7"
 [[contract]]
 id = "AllCon002"
 status = "not-yet"
-note = "The nightly autoplay did not complete it (contract-cancelled). A bot's result, not a playtest (#1454)."
+note = "Nightly autoplay, a bot (#1454): 12-15 failed (contract-cancelled), 12-16 failed (contract-cancelled), 12-17 failed (contract-cancelled)."
 issues = [
     1027,
 ]
@@ -398,7 +398,7 @@ head = "72996baaa7"
 [[contract]]
 id = "AllCon003"
 status = "not-yet"
-note = "The nightly autoplay did not complete it (timeout). A bot's result, not a playtest (#1454)."
+note = "Nightly autoplay, a bot (#1454): 12-15 failed (timeout), 12-16 failed (timeout), 12-17 failed (timeout). Seed 2026-11-18: not-yet (autoplay)."
 issues = [
     688,
     631,
@@ -412,14 +412,14 @@ head = "72996baaa7"
 [[contract]]
 id = "AllCon008"
 status = "unknown"
-note = ""
+note = "Nightly autoplay, a bot (#1454): 12-15 failed (contract-cancelled), 12-16 failed (contract-cancelled). Mixed or under 3 nights, so unknown."
 issues = []
 evidence = "none"
 
 [[contract]]
 id = "AllCon050"
 status = "playable-with-gaps"
-note = "The nightly autoplay (a bot, not a playtest) completed it on 2026-12-17; the public summary (#1454) has no hop count, so not marked playable until the night's own record is checked."
+note = "Nightly autoplay, a bot (#1454): 12-15 completed, 12-16 completed, 12-17 completed. No hop counts in the summary, so not playable."
 issues = []
 evidence = "nightly"
 checked = "2026-12-17"
@@ -428,7 +428,7 @@ head = "72996baaa7"
 [[contract]]
 id = "AllCon052"
 status = "playable-with-gaps"
-note = "The nightly autoplay (a bot, not a playtest) completed it on 2026-12-17; the public summary (#1454) has no hop count, so not marked playable until the night's own record is checked."
+note = "Nightly autoplay, a bot (#1454): 12-15 completed, 12-16 completed, 12-17 completed. No hop counts in the summary, so not playable."
 issues = []
 evidence = "nightly"
 checked = "2026-12-17"
@@ -437,7 +437,7 @@ head = "72996baaa7"
 [[contract]]
 id = "AllCon053"
 status = "not-yet"
-note = "The nightly autoplay did not complete it (timeout). A bot's result, not a playtest (#1454)."
+note = "Nightly autoplay, a bot (#1454): 12-15 failed (timeout), 12-16 failed (timeout), 12-17 failed (timeout)."
 issues = [
     871,
     1329,
@@ -449,7 +449,7 @@ head = "72996baaa7"
 [[contract]]
 id = "ChiCon001"
 status = "not-yet"
-note = "The nightly autoplay did not complete it (contract-cancelled). A bot's result, not a playtest (#1454)."
+note = "Nightly autoplay, a bot (#1454): 12-15 failed (timeout), 12-16 failed (contract-cancelled), 12-17 failed (contract-cancelled). Seed 2026-11-10: not-yet (autoplay)."
 issues = [
     1485,
 ]
@@ -460,7 +460,7 @@ head = "72996baaa7"
 [[contract]]
 id = "ChiCon002"
 status = "not-yet"
-note = "The nightly autoplay did not complete it (timeout). A bot's result, not a playtest (#1454)."
+note = "Nightly autoplay, a bot (#1454): 12-15 failed (stuck), 12-16 failed (timeout), 12-17 failed (timeout)."
 issues = [
     1130,
 ]
@@ -471,7 +471,7 @@ head = "72996baaa7"
 [[contract]]
 id = "ChiCon003"
 status = "not-yet"
-note = "The nightly autoplay did not complete it (timeout). A bot's result, not a playtest (#1454)."
+note = "Nightly autoplay, a bot (#1454): 12-15 failed (timeout), 12-16 failed (timeout), 12-17 failed (timeout). Seed 2026-11-10: not-yet (autoplay)."
 issues = [
     1131,
     1332,
@@ -483,14 +483,14 @@ head = "72996baaa7"
 [[contract]]
 id = "ChiCon008"
 status = "unknown"
-note = ""
+note = "Nightly autoplay, a bot (#1454): 12-15 failed (contract-cancelled), 12-16 failed (contract-cancelled). Mixed or under 3 nights, so unknown."
 issues = []
 evidence = "none"
 
 [[contract]]
 id = "ChiCon009"
-status = "not-yet"
-note = "The nightly autoplay did not complete it (contract-cancelled). A bot's result, not a playtest (#1454)."
+status = "unknown"
+note = "Nightly autoplay, a bot (#1454): 12-15 failed (contract-cancelled), 12-17 failed (contract-cancelled). Mixed or under 3 nights, so unknown."
 issues = [
     1333,
 ]
@@ -500,8 +500,8 @@ head = "72996baaa7"
 
 [[contract]]
 id = "ChiCon050"
-status = "playable-with-gaps"
-note = "The nightly autoplay (a bot, not a playtest) completed it on 2026-12-17; the public summary (#1454) has no hop count, so not marked playable until the night's own record is checked."
+status = "unknown"
+note = "Nightly autoplay, a bot (#1454): 12-15 completed, 12-16 failed (stuck), 12-17 completed. Mixed or under 3 nights, so unknown."
 issues = [
     876,
 ]
@@ -512,7 +512,7 @@ head = "72996baaa7"
 [[contract]]
 id = "ChiCon051"
 status = "playable-with-gaps"
-note = "The nightly autoplay (a bot, not a playtest) completed it on 2026-12-17; the public summary (#1454) has no hop count, so not marked playable until the night's own record is checked."
+note = "Nightly autoplay, a bot (#1454): 12-15 completed, 12-16 completed, 12-17 completed. No hop counts in the summary, so not playable."
 issues = []
 evidence = "nightly"
 checked = "2026-12-17"
@@ -521,7 +521,7 @@ head = "72996baaa7"
 [[contract]]
 id = "ChiCon053"
 status = "playable-with-gaps"
-note = "The nightly autoplay (a bot, not a playtest) completed it on 2026-12-17; the public summary (#1454) has no hop count, so not marked playable until the night's own record is checked."
+note = "Nightly autoplay, a bot (#1454): 12-15 completed, 12-16 completed, 12-17 completed. No hop counts in the summary, so not playable."
 issues = []
 evidence = "nightly"
 checked = "2026-12-17"

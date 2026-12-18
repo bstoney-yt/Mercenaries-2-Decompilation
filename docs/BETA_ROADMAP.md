@@ -46,16 +46,20 @@ runs, footage) and was not checked.
 - **CI.** The latest runs on `main` (2026-12-18 00:49 UTC) pass: CI, the
   play build and the progress site. R1's done condition (the runner
   survives a reboot unattended) is **[unverified]**.
-- **Contracts.** The nightly of 2026-12-17 (build `72996baaa7`, summary
-  #1454) completed 13 of the 41 contracts it played. It doesn't play the 11
-  timed races and wagers, which are left to people. `contracts-status.toml`
-  is updated from that night. No contract is marked playable, because the
-  public summary has no hop counts **[unverified]**.
+- **Contracts.** The nightlies of 2026-12-15 to 2026-12-17 come from
+  summary #1454. On 2026-12-17 the bot completed 13 of the 41 contracts it
+  played. It doesn't play the 11 timed races and wagers, which are left to
+  people. `contracts-status.toml` counts a contract only when all three
+  nights agree: 11 completed every night and 21 failed every night. The
+  rest stay unknown (rule and dates in
+  [contract-tracker.md](contract-tracker.md)). No contract is `playable`,
+  because the summary has no hop counts **[unverified]**.
 - **Bugs from the playtest of 2026-12-17**, open on 2026-12-18: #1525,
   #1527, #1543, #1547, #1548, #1550, #1553, #1554, #1558 and #1602. These
   come first under the direction above.
-- **Performance.** These are historical measurements of one scene each,
-  kept with their dates:
+- **Performance.** These are historical figures, each reported in a PR
+  body for one scene. They were not re-measured for this document
+  **[unverified]**:
   - 2026-12-09: the crowd tick started at 60.5 ms (#1157). #1210's later
     scenario shows 38.0 ms.
   - 2026-12-14: ChiCon002 ran at 30.2 ms a tick, of which the game alone
