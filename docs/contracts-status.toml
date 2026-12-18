@@ -78,14 +78,18 @@ id = "PmcCon015"
 status = "unknown"
 note = "Nightly autoplay, a bot (#1454): 12-15 failed (contract-cancelled), 12-16 failed (contract-cancelled). Mixed or under 3 nights, so unknown."
 issues = []
-evidence = "none"
+evidence = "nightly"
+checked = "2026-12-16"
+head = "e83d9d85c5"
 
 [[contract]]
 id = "PmcCon016"
 status = "unknown"
 note = "Nightly autoplay, a bot (#1454): 12-15 failed (contract-cancelled). Mixed or under 3 nights, so unknown."
 issues = []
-evidence = "none"
+evidence = "nightly"
+checked = "2026-12-15"
+head = "94a03a3868"
 
 [[contract]]
 id = "PmcCon018"
@@ -104,21 +108,27 @@ id = "PmcCon031"
 status = "unknown"
 note = "Nightly autoplay, a bot (#1454): 12-15 failed (fell-through/contract-cancelled), 12-16 failed (contract-cancelled). Mixed or under 3 nights, so unknown."
 issues = []
-evidence = "none"
+evidence = "nightly"
+checked = "2026-12-16"
+head = "e83d9d85c5"
 
 [[contract]]
 id = "PmcCon032"
 status = "unknown"
 note = "Nightly autoplay, a bot (#1454): 12-15 failed (fell-through/contract-cancelled), 12-16 failed (contract-cancelled/stuck). Mixed or under 3 nights, so unknown."
 issues = []
-evidence = "none"
+evidence = "nightly"
+checked = "2026-12-16"
+head = "e83d9d85c5"
 
 [[contract]]
 id = "PmcCon033"
 status = "unknown"
 note = "Nightly autoplay, a bot (#1454): 12-15 completed, 12-16 failed (contract-cancelled). Mixed or under 3 nights, so unknown."
 issues = []
-evidence = "none"
+evidence = "nightly"
+checked = "2026-12-16"
+head = "e83d9d85c5"
 
 [[contract]]
 id = "PmcCon034"
@@ -136,7 +146,9 @@ id = "MecCon001"
 status = "unknown"
 note = "Nightly autoplay, a bot (#1454): 12-15 failed (contract-cancelled), 12-16 failed (contract-cancelled). Mixed or under 3 nights, so unknown."
 issues = []
-evidence = "none"
+evidence = "nightly"
+checked = "2026-12-16"
+head = "e83d9d85c5"
 
 [[contract]]
 id = "JetCon001"
@@ -187,7 +199,9 @@ id = "OilCon005"
 status = "unknown"
 note = "Nightly autoplay, a bot (#1454): 12-15 failed (contract-cancelled), 12-16 failed (contract-cancelled). Mixed or under 3 nights, so unknown."
 issues = []
-evidence = "none"
+evidence = "nightly"
+checked = "2026-12-16"
+head = "e83d9d85c5"
 
 [[contract]]
 id = "OilCon020"
@@ -268,7 +282,9 @@ id = "GurCon003"
 status = "unknown"
 note = "Nightly autoplay, a bot (#1454): 12-15 failed (contract-cancelled), 12-16 failed (contract-cancelled). Mixed or under 3 nights, so unknown."
 issues = []
-evidence = "none"
+evidence = "nightly"
+checked = "2026-12-16"
+head = "e83d9d85c5"
 
 [[contract]]
 id = "GurCon005"
@@ -315,7 +331,9 @@ id = "PirCon001"
 status = "unknown"
 note = "Nightly autoplay, a bot (#1454): 12-15 failed (contract-cancelled), 12-16 failed (contract-cancelled). Mixed or under 3 nights, so unknown."
 issues = []
-evidence = "none"
+evidence = "nightly"
+checked = "2026-12-16"
+head = "e83d9d85c5"
 
 [[contract]]
 id = "PirCon002"
@@ -414,7 +432,9 @@ id = "AllCon008"
 status = "unknown"
 note = "Nightly autoplay, a bot (#1454): 12-15 failed (contract-cancelled), 12-16 failed (contract-cancelled). Mixed or under 3 nights, so unknown."
 issues = []
-evidence = "none"
+evidence = "nightly"
+checked = "2026-12-16"
+head = "e83d9d85c5"
 
 [[contract]]
 id = "AllCon050"
@@ -485,7 +505,9 @@ id = "ChiCon008"
 status = "unknown"
 note = "Nightly autoplay, a bot (#1454): 12-15 failed (contract-cancelled), 12-16 failed (contract-cancelled). Mixed or under 3 nights, so unknown."
 issues = []
-evidence = "none"
+evidence = "nightly"
+checked = "2026-12-16"
+head = "e83d9d85c5"
 
 [[contract]]
 id = "ChiCon009"
