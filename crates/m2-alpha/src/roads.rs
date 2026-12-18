@@ -66,6 +66,9 @@ const SHORTEST: f32 = 12.0;
 const END_GAP: f32 = 6.0;
 /// A point of the way is reached this near, metres.
 const ARRIVE: f32 = 6.0;
+/// Or once gone past it, this near (Invented: wide enough for a car that
+/// ran a lane's width or two wide of it).
+const PASSED: f32 = 20.0;
 /// A road's end meets a junction's port this near, metres.
 const PORT: f32 = 8.0;
 /// Top speed when the template gives none, m/s.
@@ -326,6 +329,15 @@ impl RoadTraffic {
             .collect();
         out.sort_by_key(|a| a.0);
         out
+    }
+
+    /// Where the junctions that any of `roads` (entities) meet stand.
+    pub fn junctions_of(&self, roads: &[u32]) -> Vec<Vec3> {
+        self.arms
+            .iter()
+            .filter(|j| j.arms.iter().any(|(r, _)| roads.contains(r)))
+            .map(|j| j.at)
+            .collect()
     }
 
     /// Whether road `road` (entity) is closed.
@@ -961,7 +973,7 @@ impl RoadTraffic {
             for _ in 0..4 {
                 let r = &roads[car.road];
                 let target = lane_point(r, car.next, car.forward, car.lane);
-                if flat(target - here).length() >= ARRIVE {
+                if !reached(r, car, target, here) {
                     break;
                 }
                 let last = r.points.len() - 1;
@@ -971,6 +983,9 @@ impl RoadTraffic {
                     // A road that leads nowhere: it stays, stopped short
                     // of its end (0x822B9440), not turned back.
                     _ if self.ways_out(car, roads).is_empty() => break,
+                    // Held at the line by the junction's control: it does
+                    // not go on to the next road until let go.
+                    _ if self.held_at_line(entity, car, roads) => break,
                     _ => {
                         // A way picked before a road closed is picked again.
                         let way = match self.plans.remove(&entity) {
@@ -1284,6 +1299,25 @@ impl RoadTraffic {
     }
 
     /// The junction at the end of its road ahead, by index.
+    /// Whether the control of the junction ahead holds `entity` at the
+    /// line ([`FlowControls::holds_at_line`]).
+    fn held_at_line(&self, entity: u32, car: Car, roads: &[Road]) -> bool {
+        let r = &roads[car.road];
+        let Some(j) = self.junction_ahead(car, roads) else {
+            return false;
+        };
+        let Some(c) = self.flow.holding(r.entity, j) else {
+            return false;
+        };
+        let to = self
+            .plans
+            .get(&entity)
+            .copied()
+            .flatten()
+            .map(|(k, _)| roads[k].entity);
+        self.flow.holds_at_line(c, entity, r.entity, to)
+    }
+
     fn junction_ahead(&self, car: Car, roads: &[Road]) -> Option<usize> {
         let r = &roads[car.road];
         let end = if car.forward {
@@ -1550,6 +1584,32 @@ fn lane(road: &Road, s: f32, forward: bool, n: usize) -> (Vec3, Vec3) {
 }
 
 /// Point `i` of a road, moved to lane `n` of traffic going `forward`.
+/// Whether a car at `here` has reached `target`, its way's point `car.next`
+/// on `road`: within [`ARRIVE`], or gone past it along the way within
+/// [`PASSED`] of it. Inferred: the 360's cursor is a fraction along the
+/// road (0x822FF9E8, clamped to 0..1), so a car that runs wide of a point
+/// still comes to it; the alpha's points needed it within 6 m, and a car
+/// that ran wide drove on away from its way.
+fn reached(road: &Road, car: Car, target: Vec3, here: Vec3) -> bool {
+    let off = flat(here - target);
+    if off.length() < ARRIVE {
+        return true;
+    }
+    let p = &road.points;
+    let last = p.len() - 1;
+    // The way it goes at the point: along the piece arriving there.
+    let from = if car.forward {
+        car.next.checked_sub(1)
+    } else {
+        (car.next < last).then_some(car.next + 1)
+    };
+    let Some(from) = from else {
+        return false;
+    };
+    let dir = flat(p[car.next] - p[from]).normalize_or_zero();
+    off.length() < PASSED && off.dot(dir) > 0.0
+}
+
 fn lane_point(road: &Road, i: usize, forward: bool, n: usize) -> Vec3 {
     let p = &road.points;
     let last = p.len() - 1;
@@ -1623,6 +1683,40 @@ mod tests {
             named_road: true,
             ends: [0, 0],
         }
+    }
+
+    // A point is reached within 6 m, or once run past it (within 20 m)
+    // along the piece arriving there; not when short of it or far off.
+    #[test]
+    fn a_car_that_runs_wide_of_a_point_still_comes_to_it() {
+        let r = road(1, &[(0.0, 0.0), (0.0, 40.0), (40.0, 40.0)]);
+        let fwd = Car {
+            road: 0,
+            forward: true,
+            next: 1,
+            lane: 0,
+        };
+        let p = Vec3::new(0.0, 0.0, 40.0);
+        assert!(reached(&r, fwd, p, Vec3::new(1.0, 0.0, 36.0)));
+        assert!(
+            reached(&r, fwd, p, Vec3::new(-8.0, 0.0, 44.0)),
+            "ran past it, wide"
+        );
+        assert!(
+            !reached(&r, fwd, p, Vec3::new(-8.0, 0.0, 30.0)),
+            "short of it"
+        );
+        assert!(!reached(&r, fwd, p, Vec3::new(0.0, 0.0, 70.0)), "far past");
+        // Backwards along the road, the way arriving at point 1 is from 2.
+        let back = Car {
+            forward: false,
+            ..fwd
+        };
+        assert!(reached(&r, back, p, Vec3::new(-7.0, 0.0, 42.0)));
+        assert!(!reached(&r, back, p, Vec3::new(9.0, 0.0, 42.0)));
+        // The first point has no way arriving at it going forward.
+        let start = Car { next: 0, ..fwd };
+        assert!(!reached(&r, start, Vec3::ZERO, Vec3::new(0.0, 0.0, -8.0)));
     }
 
     // What is left of its road ahead, the way it goes (for 0x822B8138's

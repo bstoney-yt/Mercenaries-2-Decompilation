@@ -777,6 +777,18 @@ impl FlowControls {
         })
     }
 
+    /// Whether control `control` holds `car` (from road `from`, bound for
+    /// `to`) at the line now, read without changing its queue: a light
+    /// showing other than go, or a yield whose turn is not the car's.
+    pub fn holds_at_line(&self, control: usize, car: u32, from: u32, to: Option<u32>) -> bool {
+        let c = &self.controls[control];
+        match c.kind {
+            Kind::TrafficLight => c.signal.is_some_and(|s| s != Signal::Go),
+            Kind::Yield | Kind::YieldT => !c.queue.clone().admit(car, from, to),
+            Kind::StopSign => false,
+        }
+    }
+
     /// Every queue emptied: the cars are gone (a load).
     pub fn forget_cars(&mut self) {
         for c in &mut self.controls {
@@ -828,6 +840,40 @@ pub fn t_arms(j: &Arms) -> Option<[u32; 3]> {
 
 #[cfg(test)]
 mod tests {
+    // A light holds at the line on halt and stop, not on go; a yield holds
+    // all but the car whose turn it is, and asking does not join the line.
+    #[test]
+    fn the_line_holds_on_red_and_amber_and_out_of_turn() {
+        let at = |x: f32| Spot {
+            entity: 1,
+            at: Vec3::new(x, 0.0, 0.0),
+            forward: Vec3::Z,
+            kind: Kind::TrafficLight,
+        };
+        let mut f = FlowControls::new(&[
+            at(0.0),
+            Spot {
+                kind: Kind::Yield,
+                ..at(1.0)
+            },
+        ]);
+        for (s, held) in [
+            (Some(Signal::Go), false),
+            (Some(Signal::Halt), true),
+            (Some(Signal::Stop), true),
+            (None, false),
+        ] {
+            f.controls[0].signal = s;
+            assert_eq!(f.holds_at_line(0, 7, 1, None), held, "{s:?}");
+        }
+        assert!(!f.holds_at_line(1, 7, 1, None), "the first to ask goes");
+        assert_eq!(f.controls[1].queue.first, None, "asking joined nothing");
+        f.controls[1].queue.first = Some(8);
+        assert!(f.holds_at_line(1, 7, 1, None));
+        assert!(!f.holds_at_line(1, 8, 1, None));
+        assert_eq!(f.controls[1].queue.line, [None; LINE]);
+    }
+
     use super::*;
 
     fn cross() -> Arms {

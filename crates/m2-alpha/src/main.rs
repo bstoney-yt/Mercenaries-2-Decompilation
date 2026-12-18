@@ -3838,9 +3838,10 @@ fn traffic_for_screenshot(
 /// 1. She is stood [`JUNCTION_STAND`] m off the traffic-light junction
 ///    nearest her, and `seconds` pass. Logged every 5 s: the light's
 ///    phase and the cars the light slowed and stopped.
-/// 2. She is stood [`JUNCTION_STAND`] m off the dynamic-road piece
-///    nearest her that is a road traffic uses (or the nearest at all),
-///    and `seconds` pass for traffic to come.
+/// 2. The placed dynamic-road piece nearest her that is a road traffic
+///    uses (or the nearest at all) is picked, she is stood
+///    [`JUNCTION_STAND`] m off the junction its roads meet nearest it, and
+///    `seconds` pass for traffic to come.
 /// 3. The piece dies: it joins the island's destroyed objects, the path
 ///    every object death takes to the road manager (rockets do it no
 ///    harm in the alpha, so it is put there directly), and `seconds`
@@ -4001,7 +4002,22 @@ fn junctions_for_screenshot(
         at.z,
         at.distance(focus)
     );
-    if !stand(backend, game, fov, aspect, at)? {
+    // She stands by the junction its roads meet nearest it, where cars
+    // coming to it must take another way once it goes.
+    let by = game
+        .roads
+        .junctions_of(&closes)
+        .into_iter()
+        .min_by(|a, b| a.distance(at).total_cmp(&b.distance(at)))
+        .unwrap_or(at);
+    eprintln!(
+        "junctions: she stands by the junction at ({:.0}, {:.0}, {:.0}), {:.0} m from the piece",
+        by.x,
+        by.y,
+        by.z,
+        by.distance(at)
+    );
+    if !stand(backend, game, fov, aspect, by)? {
         eprintln!("junctions: FAIL she never landed by the piece");
         return Ok(());
     }
