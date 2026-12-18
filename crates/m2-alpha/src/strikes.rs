@@ -10,7 +10,7 @@
 
 use m2_engine::physics::WORLD_GRAVITY;
 use m2_engine::{Physics, Templates};
-use m2_game::airstrike::{Fuse, Launch};
+use m2_game::airstrike::Launch;
 use m2_game::api::Command;
 use m2_math::glam::{Mat4, Quat, Vec3};
 use m2_render::DrawQueue;
@@ -86,6 +86,9 @@ struct Jet {
     bank: f32,
     /// Past its path: flying straight.
     straight: bool,
+    /// Its path not yet raised over what stands at its mark
+    /// ([`raised_mark`]): done on its first step, when the world is to hand.
+    unraised: bool,
 }
 /// A bomb or missile in flight.
 #[derive(Clone, Debug, PartialEq)]
@@ -103,8 +106,8 @@ struct Shell {
     /// The object it makes for (a laser's target), followed as it moves
     /// ([`Strikes::target_moved`]).
     target_object: Option<u32>,
-    fuse: Fuse,
-    travelled: f32,
+    /// Its fuse record ([`m2_engine::ordnance::Fuse`]).
+    fuse: m2_engine::ordnance::Fuse,
     age: f32,
     /// Its `FlightNoise` wobble ([`m2_engine::ordnance::step_wobbling`]),
     /// with its own random numbers' state.
@@ -251,6 +254,7 @@ impl Jet {
             rate: 0.0,
             bank: 0.0,
             straight: false,
+            unraised: false,
         };
         j.rate = j.pair_rate();
         j
@@ -388,6 +392,48 @@ impl Jet {
     }
 }
 
+/// A flyby plane's size when its physics record gives none, metres
+/// (`Airstrike_Flyby` 0x82392AE8 reads the record's +0x90, else 10).
+/// The port does not read a plane's physics record, so every flyby uses
+/// it.
+const FLYBY_SIZE: f32 = 10.0;
+
+/// `to` raised to clear what is there, for a plane of `size`: at least
+/// the ground plus half its size, and over every object within half its
+/// size of the mark, that object's top plus half its size (from the 360
+/// code, `Airstrike_Flyby` 0x82392AE8). `top(x, z)` is the highest
+/// surface at a point, ground or object.
+///
+/// Inferred: the 360 walks the objects within half the size; the port
+/// samples the highest surface at the mark and at eight points half the
+/// size round it, which finds the same tops for anything as wide as the
+/// gaps between them.
+fn raised_mark(to: Vec3, size: f32, top: impl Fn(f32, f32) -> Option<f32>) -> Vec3 {
+    let half = size * 0.5;
+    let ring = (0..8).map(|i| {
+        let a = i as f32 * std::f32::consts::FRAC_PI_4;
+        (to.x + a.sin() * half, to.z + a.cos() * half)
+    });
+    let y = std::iter::once((to.x, to.z))
+        .chain(ring)
+        .filter_map(|(x, z)| top(x, z))
+        .fold(to.y, |y, h| y.max(h + half));
+    Vec3::new(to.x, y, to.z)
+}
+
+/// The highest surface at `x`, `z`: the ground, or anything solid
+/// standing on it.
+fn surface_top(physics: &Physics, x: f32, z: f32) -> Option<f32> {
+    let high = m2_engine::seats::WORLD_HEIGHT;
+    let hit = physics
+        .cast_ray(Vec3::new(x, high, z), Vec3::NEG_Y, high * 2.0)
+        .map(|(d, _)| high - d);
+    match (hit, physics.terrain_height(x, z)) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    }
+}
+
 /// A flyby's path from `from` over `to` ([`CLIMB`]).
 fn flyby_path(from: Vec3, to: Vec3) -> Vec<Vec3> {
     let way = to - from;
@@ -405,6 +451,18 @@ impl Strikes {
         for s in &mut self.shells {
             if s.target_object == Some(guid) {
                 s.target = Some(at);
+            }
+        }
+    }
+
+    /// Object `guid` is gone: the shells making for it have lost their
+    /// target (a proximity fuse turns to impact, from the 360 code, and the
+    /// homing has nothing to turn to).
+    pub fn target_gone(&mut self, guid: u32) {
+        for s in &mut self.shells {
+            if s.target_object == Some(guid) {
+                s.target = None;
+                s.target_object = None;
             }
         }
     }
@@ -430,6 +488,7 @@ impl Strikes {
                     guid: *guid,
                     model,
                     sound_set,
+                    unraised: true,
                     ..Jet::new(flyby_path(from, to), speed.max(1.0))
                 });
             }
@@ -484,8 +543,7 @@ impl Strikes {
                     homing: info.and_then(|i| i.homing),
                     target: target.map(|(_, p)| Vec3::from(p)),
                     target_object: target.and_then(|(g, _)| g),
-                    fuse: fuse.clone(),
-                    travelled: 0.0,
+                    fuse: fuse.record(),
                     age: 0.0,
                     timer: info.and_then(|i| i.timer).map(|t| t.0),
                 });
@@ -522,6 +580,21 @@ impl Strikes {
 
     /// Flies everything on by `dt` seconds.
     pub fn step(&mut self, physics: &Physics, dt: f32) {
+        for j in self.jets.iter_mut().filter(|j| j.unraised) {
+            let to = raised_mark(j.to, FLYBY_SIZE, |x, z| surface_top(physics, x, z));
+            if to != j.to {
+                eprintln!(
+                    "strike: {:#x}'s path raised to {:.0} over its mark",
+                    j.guid, to.y
+                );
+            }
+            *j = Jet {
+                guid: j.guid,
+                model: j.model,
+                sound_set: j.sound_set,
+                ..Jet::new(flyby_path(j.path[0], to), j.speed)
+            };
+        }
         let (arrived, gone) = (&mut self.arrived, &mut self.gone);
         self.jets.retain_mut(|j| match j.fly(dt) {
             Flown::On => true,
@@ -571,21 +644,25 @@ impl Strikes {
                     );
                     s.at + dir * d
                 });
-            let off = match &s.fuse {
-                // Opens when what lies ahead is this near.
-                Fuse::Obstructed(near) => physics
-                    .cast_ray(s.at, dir, length + near)
-                    .map(|_| s.at)
-                    .or(hit),
-                Fuse::Distance(far) if s.travelled + length >= *far => {
-                    Some(s.at + dir * (far - s.travelled).max(0.0))
-                }
-                _ => hit,
-            }
-            .or_else(|| s.timer.filter(|&t| s.age >= t).map(|_| s.at));
+            // The fuse's own test (`Ordnance_FuseStep` 0x82391678) on where
+            // it has come to; hitting anything sets it off whatever its fuse.
+            let frame = m2_engine::ordnance::FuseFrame {
+                at: next,
+                velocity: bent,
+                moved: length,
+                dt,
+                target: s.target,
+            };
+            let fused = s.fuse.step(
+                &frame,
+                |from, way, len| physics.cast_ray(from, way, len).map(|h| h.0),
+                |x, z| physics.terrain_height(x, z),
+            );
+            let off = hit
+                .or(fused.then_some(next))
+                .or_else(|| s.timer.filter(|&t| s.age >= t).map(|_| s.at));
             s.at += step;
             s.velocity = bent;
-            s.travelled += length;
             if let Some(at) = off {
                 burst.push((s.guid, s.template, at));
                 return false;
@@ -837,5 +914,211 @@ mod tests {
             j.fly(dt);
         }
         assert!(j.bank.abs() <= LEVEL_BELOW + 1e-5, "{}", j.bank);
+    }
+
+    // Scenarios: strikes dropped into a small world (a 400 m slab of
+    // ground at height 0, and a 60 m tower 20 m across at (0, 0, 200)),
+    // stepped at 30 Hz as the game steps them, with their targets moving
+    // or going as the mission tells them.
+    mod scenario {
+        use super::*;
+        use m2_engine::physics::{CollisionShape, StaticKey};
+        use m2_game::airstrike::Fuse;
+
+        const DT: f32 = 1.0 / 30.0;
+        const TOWER: Vec3 = Vec3::new(0.0, 30.0, 200.0);
+
+        fn world() -> Physics {
+            let mut p = Physics::default();
+            p.add_static(
+                StaticKey::Cell(1),
+                &CollisionShape::cuboid(Vec3::new(400.0, 0.5, 400.0)),
+                Vec3::new(0.0, -0.5, 0.0),
+                Quat::IDENTITY,
+            );
+            p.add_static(
+                StaticKey::Object(1),
+                &CollisionShape::cuboid(Vec3::new(10.0, 30.0, 10.0)),
+                TOWER,
+                Quat::IDENTITY,
+            );
+            // One step brings the new colliders into the ray queries.
+            p.step(DT);
+            p
+        }
+
+        fn drop(s: &mut Strikes, guid: u32, at: Vec3, v: Vec3, fuse: Fuse, target: Option<u32>) {
+            s.start(
+                &Command::Ordnance {
+                    guid,
+                    what: "Test Bomb".into(),
+                    at: at.to_array(),
+                    launch: Launch::Velocity(v.to_array()),
+                    fuse,
+                    target: target.map(|g| (Some(g), [0.0; 3])),
+                    owner: Some(1),
+                },
+                &Templates::default(),
+            );
+        }
+
+        /// Steps until something goes off (or `most` seconds): when and
+        /// where. `each` runs before every step (the mission's moves).
+        fn run(
+            s: &mut Strikes,
+            physics: &Physics,
+            most: f32,
+            mut each: impl FnMut(&mut Strikes, f32),
+        ) -> Option<(f32, Vec3)> {
+            let mut t = 0.0;
+            while t < most {
+                each(s, t);
+                s.step(physics, DT);
+                t += DT;
+                if let Some(&(_, _, at)) = s.burst.first() {
+                    return Some((t, at));
+                }
+            }
+            None
+        }
+
+        /// A `time` 2 bomb let go 400 m up, falling at 60 m/s: it goes off
+        /// 2.0 s on, in the air about 280 m up, not on the ground.
+        #[test]
+        fn a_timed_bomb_goes_off_in_the_air_on_time() {
+            let physics = world();
+            let mut s = Strikes::default();
+            let from = Vec3::new(-100.0, 400.0, 0.0);
+            drop(&mut s, 9, from, Vec3::NEG_Y * 60.0, Fuse::Time(2.0), None);
+            let (t, at) = run(&mut s, &physics, 10.0, |_, _| {}).unwrap();
+            assert!((t - 2.0).abs() <= DT, "{t}");
+            assert!(at.y > 250.0 && at.y < 300.0, "{at}");
+        }
+
+        /// A `time` 20 bomb let go 100 m up hits the ground first: the
+        /// impact sets it off whatever its fuse.
+        #[test]
+        fn a_timed_bomb_that_lands_first_goes_off_on_the_ground() {
+            let physics = world();
+            let mut s = Strikes::default();
+            let from = Vec3::new(-100.0, 100.0, 0.0);
+            drop(&mut s, 9, from, Vec3::NEG_Y * 60.0, Fuse::Time(20.0), None);
+            let (t, at) = run(&mut s, &physics, 10.0, |_, _| {}).unwrap();
+            assert!(t < 2.5, "{t}");
+            assert!(at.y.abs() < 0.5, "{at}");
+        }
+
+        /// A guided bomb with a `proximity` 8 fuse making for a truck that
+        /// drives off at 15 m/s: it turns after it and goes off within 8 m
+        /// of where the truck has got to, above the ground.
+        #[test]
+        fn a_proximity_bomb_goes_off_near_a_moving_target() {
+            let physics = world();
+            let mut s = Strikes::default();
+            drop(
+                &mut s,
+                9,
+                Vec3::new(-150.0, 150.0, 0.0),
+                Vec3::new(60.0, -60.0, 0.0),
+                Fuse::Proximity(8.0),
+                Some(4),
+            );
+            s.shells[0].homing = Some((120.0, 120.0));
+            let truck = |t: f32| Vec3::new(0.0, 1.5, 15.0 * t);
+            let mut last = truck(0.0);
+            let (t, at) = run(&mut s, &physics, 10.0, |s, t| {
+                last = truck(t);
+                s.target_moved(4, last);
+            })
+            .unwrap();
+            assert!(at.distance(last) <= 8.0 + 1e-3, "{t}: {at} vs {last}");
+            assert!(at.y > 1.0, "in the air: {at}");
+        }
+
+        /// The same bomb whose truck is destroyed (removed) on the way: its
+        /// proximity fuse turns to impact and it goes off on the ground.
+        #[test]
+        fn a_proximity_bomb_whose_target_is_lost_goes_off_on_impact() {
+            let physics = world();
+            let mut s = Strikes::default();
+            drop(
+                &mut s,
+                9,
+                Vec3::new(-150.0, 150.0, 0.0),
+                Vec3::new(60.0, -60.0, 0.0),
+                Fuse::Proximity(8.0),
+                Some(4),
+            );
+            s.target_moved(4, Vec3::new(0.0, 1.5, 0.0));
+            let (_, at) = run(&mut s, &physics, 10.0, |s, t| {
+                if t > 0.5 && t < 0.5 + DT {
+                    s.target_gone(4);
+                }
+            })
+            .unwrap();
+            assert!(at.y.abs() < 0.5, "on the ground: {at}");
+            assert!(s.shells.is_empty(), "gone off, not left flying");
+        }
+
+        /// A `proximity` 8 bomb aimed at a target behind the tower flies
+        /// into the tower: impact, on its face, nowhere near the target.
+        #[test]
+        fn a_proximity_bomb_blocked_by_a_building_goes_off_on_it() {
+            let physics = world();
+            let mut s = Strikes::default();
+            drop(
+                &mut s,
+                9,
+                Vec3::new(0.0, 20.0, 100.0),
+                Vec3::new(0.0, 0.0, 80.0),
+                Fuse::Proximity(8.0),
+                Some(4),
+            );
+            let behind = Vec3::new(0.0, 20.0, 260.0);
+            s.target_moved(4, behind);
+            let (_, at) = run(&mut s, &physics, 10.0, |_, _| {}).unwrap();
+            assert!((at.z - 190.0).abs() < 0.5, "on the tower's face: {at}");
+            assert!(at.distance(behind) > 60.0);
+        }
+
+        /// The cluster bomb's `obstructed` 30, falling on the tower: it opens
+        /// about 30 m over the roof (60 m), not 30 m over the ground.
+        #[test]
+        fn an_obstructed_bomb_opens_over_the_roof() {
+            let physics = world();
+            let mut s = Strikes::default();
+            drop(
+                &mut s,
+                9,
+                Vec3::new(0.0, 300.0, 200.0),
+                Vec3::NEG_Y * 80.0,
+                Fuse::Obstructed(30.0),
+                None,
+            );
+            let (_, at) = run(&mut s, &physics, 10.0, |_, _| {}).unwrap();
+            assert!(at.y > 60.0 + 30.0 - 80.0 * DT * 2.0 && at.y <= 92.0, "{at}");
+        }
+
+        /// A flyby over the tower at 40 m is raised to clear it: its mark is
+        /// at the roof (60 m) plus half its size, and it reports that.
+        #[test]
+        fn a_flyby_over_a_tower_is_raised_to_clear_it() {
+            let physics = world();
+            let mut s = flyby([0.0, 40.0, -300.0], [0.0, 40.0, 200.0], 120.0);
+            for _ in 0..400 {
+                s.step(&physics, DT);
+                for j in &s.jets {
+                    // Never inside the tower.
+                    let d = (j.at - TOWER).abs();
+                    assert!(!(d.x < 10.0 && d.y < 30.0 && d.z < 10.0), "{}", j.at);
+                }
+            }
+            let (_, mark) = s.arrived[0];
+            assert!((mark.y - (60.0 + FLYBY_SIZE * 0.5)).abs() < 1e-3, "{mark}");
+            // Over open ground at 40 m it stays at 40 m.
+            let mut s = flyby([0.0, 40.0, -300.0], [-200.0, 40.0, -100.0], 120.0);
+            s.step(&physics, DT);
+            assert_eq!(s.jets[0].to.y, 40.0);
+        }
     }
 }

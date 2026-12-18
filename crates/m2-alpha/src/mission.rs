@@ -10329,6 +10329,8 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
             }
         }
         Command::Remove(guid) => {
+            // Ordnance making for it has lost its target.
+            game.scene.strikes.target_gone(*guid);
             game.scene.people.priority.remove(guid);
             game.scene
                 .people
