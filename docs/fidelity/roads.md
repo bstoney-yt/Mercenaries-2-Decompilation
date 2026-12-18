@@ -304,6 +304,38 @@ load, and a piece destroyed (an island object brought down, or a state
 layer's prop wrecked) closes its road and the roads at its ends
 (`RoadTraffic::objects_gone`).
 
+Checked again on 2026-12-18 against the 360 program (Traced): the light
+round (30 s, phases ending at 10, 15, 25 and 30 s, 0x82235958), the 40 m
+reach and 16-junction cap (0x82234D00, 0x82234FF0), the 30 m and 10 m
+queue test (0x82234688) and the 0.2 turn chance (0x822FF590, only when
+0x822FF408 allows a turn). The light speeds in 0x822B9210:
+
+| Signal | To the road's end | Speed |
+|---|---|---|
+| Amber | any | stop |
+| Red | under 6 m | stop |
+| Red | under 15 m | at most 2 m/s |
+| Red | under 18 m | at most a quarter |
+| Red | under 20 m | at most half |
+| Green | any | as asked |
+
+The caller (0x822B9440) skips the light when something blocks the car
+or the car-ahead rule sets its speed. The 360 measures these distances
+as a share of the road's length, a share over 0.9 taken as 0.75, so the
+limits shrink on short roads; the port measures metres.
+
+The queue that a dynamic road's going reads (0x831B21C0) is written by
+the death handler (0x82289F40), the wreck-model swap (0x8222DF18) and
+0x824AF290 and 0x824B2F10 (Inferred: network). A script kill arrives as
+a death. From the PC data: `_cumana_bridge_midA` has 500 health and is
+not invincible, but its damage table gives rockets, grenades, tank
+shells and AT missiles nothing; C4, the bombs and the strikes hurt it.
+
+The `--junctions` check (`crates/m2-alpha/src/main.rs`) plays this out:
+a lit junction holding cars, then a placed bridge piece dying through
+the island's destroyed objects, its roads closing, and the cars coming
+to the junction its roads meet taking another way.
+
 ## Open
 
 - Answered 2026-12-02: the control mode is the controller entity's
