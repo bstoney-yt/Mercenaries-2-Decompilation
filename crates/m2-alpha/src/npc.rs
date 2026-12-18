@@ -4013,8 +4013,11 @@ impl Npc {
             *t += dt;
         }
         // Knocked down or killed, they fall out of it (inferred: the
-        // 360's seated ragdoll isn't traced).
-        if !self.alive || self.down.is_some() {
+        // 360's seated ragdoll isn't traced). Fleeing, they get up and
+        // run (inferred, as [`Npc::use_disturbed`]: how the 360 gets a
+        // seated pedestrian out on a panic is not traced; held in the
+        // seat they never ran, #1641).
+        if !self.alive || self.down.is_some() || self.flee.is_some() {
             self.seat = None;
         }
         if let Some(seat) = &mut self.seat {
@@ -17821,6 +17824,40 @@ pub(crate) mod tests {
         s.soldier = true;
         s.hurt(200.0, Vec3::ZERO);
         assert!(s.down.is_none() && !s.casualty_down);
+    }
+
+    /// #1641: a chair spawner's civilian who panics gets out of the
+    /// seat and runs (inferred: held in it, they "fled" standing still).
+    #[test]
+    fn a_seated_civilian_who_panics_gets_up_and_runs() {
+        let physics = ground();
+        let mut n = Npc::new(
+            0,
+            &rig(),
+            Vec3::new(0.0, 1.0, 0.0),
+            0.0,
+            Brain::Post { facing: 0.0 },
+            None,
+        );
+        n.landed = true;
+        n.seat = Some(m2_engine::spawner_look::Seat {
+            at: Vec3::new(0.0, 1.0, 0.0),
+            turn: Quat::IDENTITY,
+            progress: 1.0,
+        });
+        let mut rng = Rng::default();
+        for _ in 0..30 {
+            n.update(&physics, &mut rng, None, 1.0 / 30.0);
+        }
+        assert!(n.seat.is_some(), "calm: still seated");
+        let sat = n.character.position;
+        n.start_panic_run(Vec3::new(-5.0, 1.0, 0.0), 30.0);
+        for _ in 0..30 {
+            n.update(&physics, &mut rng, None, 1.0 / 30.0);
+        }
+        assert!(n.seat.is_none());
+        let moved = (n.character.position - sat).with_y(0.0);
+        assert!(moved.length() > 1.0 && moved.x > 0.0, "{moved}");
     }
 
     /// #1641: the 360 runs the casualty meter before it takes the health
