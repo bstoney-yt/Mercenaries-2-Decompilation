@@ -8305,8 +8305,9 @@ impl People {
                     let seconds = cp::flee_seconds(self.rng.next());
                     self.npcs[i].start_panic_run(from, seconds);
                     eprintln!(
-                        "people: civilian {} panics and flees for {seconds:.1} s",
-                        self.npcs[i].uid
+                        "people: civilian {} panics and flees for {seconds:.1} s, {:.1} m from what frightened them",
+                        self.npcs[i].uid,
+                        self.npcs[i].character.position.distance(from)
                     );
                 }
             }

@@ -3413,9 +3413,9 @@ impl MissionLink {
         // `CollateralDamage` event, the tutorial and the heroes' lines).
         // The engine pushes two nils and then the damage's attacker
         // (0x822D9990, 0x822F1FB0); the script reads only the third, and
-        // only whether it is a player's character. So it is her when she
-        // hurt them, else nil: run on the game's own script, a soldier's
-        // guid and nil do the same, nothing, and hers charges her.
+        // only whether it is a player's character. So it is her handle
+        // when she hurt them, else nil, which charges nothing
+        // ([`resolve_civ_casualty`]).
         {
             let civ = m2_assets::name_hash("Civ");
             let w = mission.world().borrow();
@@ -12353,6 +12353,17 @@ mod tests {
             .eval()
             .unwrap();
         assert_eq!(counts, (1, 1));
+        // The bare number the port used to pass is not her (#1641).
+        m.lua()
+            .load("MrxFactionManager.ResolveCivCasualty(nil, nil, 1)")
+            .exec()
+            .unwrap();
+        let counts: (u32, u32) = m
+            .lua()
+            .load("return MrxFactionManager.charged, MrxFactionManager.others")
+            .eval()
+            .unwrap();
+        assert_eq!(counts, (1, 2));
     }
     #[test]
     fn a_scripts_explosive_blown_up_as_a_prop_dies_to_them() {
