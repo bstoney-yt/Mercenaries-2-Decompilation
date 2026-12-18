@@ -5026,6 +5026,14 @@ impl Combat {
                 self.throw_in = None;
                 if on_foot {
                     let hand = Self::hand_of(f, self.held_item);
+                    match self.held_item {
+                        Some(h) => eprintln!(
+                            "throw: lets go of {:?} from her {} hand",
+                            h.what,
+                            if h.left { "left" } else { "right" }
+                        ),
+                        None => eprintln!("throw: lets go of nothing held"),
+                    }
                     self.throw(f, hand);
                 }
             } else if f.player.throwing.is_none() {
