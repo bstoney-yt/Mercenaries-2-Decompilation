@@ -862,6 +862,9 @@ pub struct HudState {
     /// Where she is (world), and which way she faces: degrees, growing
     /// turning left, as the heading.
     pub position: Option<[f32; 3]>,
+    /// For `--gps-check` only: a GPS destination (x, z), taken as the map's
+    /// beacon sets one.
+    pub gps_dest: Option<[f32; 2]>,
     pub facing: f32,
     /// The radar's objective blips, for the minimap.
     pub blips: Vec<crate::mission::RadarView>,
@@ -2413,6 +2416,9 @@ struct Thread {
     gps: m2_engine::gps_route::GpsRoute,
     /// The destination was cleared: the map's line goes.
     gps_cleared: bool,
+    /// Seconds until her route is looked at and sent again
+    /// ([`GPS_RESEND`]).
+    gps_wait: f32,
     /// The hero its player was last made ([`HudState::hero`]).
     hero: Option<Hero>,
     assets: AssetSource<BufReader<File>>,
@@ -2638,6 +2644,7 @@ impl Thread {
             gps_dest: None,
             gps: m2_engine::gps_route::GpsRoute::default(),
             gps_cleared: false,
+            gps_wait: 0.0,
             hero: None,
             assets,
             language,
@@ -2884,6 +2891,11 @@ impl Thread {
             // buttons (Detail, Browser, Beacon) are the movies' own
             // (`topbar`'s `onMove`/`onDown`, the map's on `_level1`).
             self.mouse(PDA_MOVIES[0], state, &mut log);
+        }
+        if let Some(d) = state.gps_dest.filter(|d| self.gps_dest != Some(*d)) {
+            self.gps_dest = Some(d);
+            self.gps = m2_engine::gps_route::GpsRoute::default();
+            self.gps_wait = 0.0;
         }
         self.gps_line(state, &mut log);
         self.play_flash(dt, &mut log);
@@ -3908,6 +3920,7 @@ impl Thread {
                         .map(|[x, z]| [x as f32, z as f32]);
                     self.gps = m2_engine::gps_route::GpsRoute::default();
                     self.gps_cleared = self.gps_dest.is_none();
+                    self.gps_wait = 0.0;
                 }
                 Ok(false) => {
                     log.push(format!(
@@ -3924,21 +3937,31 @@ impl Thread {
         }
     }
 
-    /// Her GPS route to the beacon on the map movie (from the 360 code,
-    /// 0x82439930, 0x82260278, 0x82388870): searched along the roads
-    /// again once she or the beacon has moved 1 m, and when its trail
-    /// changes the map gets `removeGPS` and a `GPSsystem` per line
-    /// ([`m2_engine::gps_route`]); a cleared beacon's line goes.
+    /// Her GPS route to the beacon, to the PDA's movie. From the 360 code:
+    /// the GPS step (0x82439930) works the route out (0x8243E780,
+    /// searched along the roads again once she or the beacon has moved
+    /// 1 m, [`m2_engine::gps_route`]), then sends it whole (0x82260278 ->
+    /// 0x82388870) to the PDA widget's own movie, `topbar` (the widget at
+    /// +900, a Flash one): `ClearGPS` (0x820D2688), then an `AddGPSLine`
+    /// (0x820DAD18) per line, which `topbar` passes on to its map on
+    /// `_level1`; then it waits [`GPS_RESEND`] and does it again, so a map
+    /// loaded since gets the line. A cleared beacon's line goes.
     fn gps_line(&mut self, state: &HudState, log: &mut Vec<String>) {
         let mut calls: Vec<Vec<avm1::Value>> = Vec::new();
         if std::mem::take(&mut self.gps_cleared) {
             calls.push(Vec::new());
         }
-        if let (Some([x, z]), Some(graph), Some(at)) =
-            (self.gps_dest, &state.road_graph, state.position)
-        {
+        self.gps_wait -= state.dt as f32;
+        if let (Some([x, z]), Some(graph), Some(at), true) = (
+            self.gps_dest,
+            &state.road_graph,
+            state.position,
+            self.gps_wait < 0.0,
+        ) {
+            self.gps_wait = GPS_RESEND;
             let to = m2_math::glam::Vec3::new(x, 0.0, z);
-            if self.gps.update(graph, at.into(), to) {
+            self.gps.update(graph, at.into(), to);
+            {
                 calls.push(Vec::new());
                 let lines = self.gps.trail.lines([at[0], at[2]]);
                 log.push(format!(
@@ -3960,14 +3983,14 @@ impl Thread {
         if calls.is_empty() {
             return;
         }
-        let Some(m) = self.flash.values_mut().find(|m| m.swf == PDA_MOVIES[1]) else {
+        let Some(m) = self.flash.values_mut().find(|m| m.swf == PDA_MOVIES[0]) else {
             return;
         };
         for args in calls {
             let name = if args.is_empty() {
-                "removeGPS"
+                "ClearGPS"
             } else {
-                "GPSsystem"
+                "AddGPSLine"
             };
             m.rt.call(name, &args);
         }
@@ -5662,6 +5685,10 @@ const PDA_DIM: f32 = 0.85;
 /// (`topbar.gfx`), then its map screen (`map.gfx`), the first screen it
 /// opens on.
 const PDA_MOVIES: [&str; 2] = ["topbar", "map"];
+/// Seconds between the GPS step's sendings of her route to the PDA's
+/// movie (0x820B7B44, 15.0: the wait the step 0x82439930 sets after
+/// sending, then counts down).
+const GPS_RESEND: f32 = 15.0;
 
 /// Flash movies the HUD draws natively instead.
 const NATIVE_MOVIES: [&str; 1] = ["minimap"];
