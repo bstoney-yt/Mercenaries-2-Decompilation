@@ -37,11 +37,16 @@ differ from the release targets in this document, they win:
 The tiers below are the plan of 2026-10-26, kept as history. Their
 statuses have not been rechecked, except where the state below says so.
 
-### State on 2026-12-18
+### Snapshot of 2026-12-18 (historical)
 
-Checked against `main` at `b88da57` and GitHub. **[unverified]** marks
-what needs the dev machine (night records, the runner, benchmarks, story
-runs, footage) and was not checked.
+This is a dated snapshot, not the live state. It was checked against
+`main` at `b88da57` and GitHub between about 09:55 and 10:45 UTC on
+2026-12-18. It has not been updated since. For the live state, read the
+open issues and pull requests, the nightly summary #1454 and
+`contracts-status.toml`.
+
+**[unverified]** marks what needs the dev machine (night records, the
+runner, benchmarks, story runs, footage) and was not checked.
 
 - **CI.** The latest runs on `main` (2026-12-18 00:49 UTC) pass: CI, the
   play build and the progress site. R1's done condition (the runner

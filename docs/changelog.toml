@@ -5,6 +5,24 @@
 generated = "2026-12-18"
 
 [[entry]]
+pr = 1636
+date = "2026-12-18"
+title = "Play a wrecked car's explosion once"
+summary = "What."
+
+[[entry]]
+pr = 1634
+date = "2026-12-18"
+title = "Grenade in her throwing hand from the wind-up, released from that hand (#1558)"
+summary = "Addresses #1558 (no grenade in the hand while throwing; it appears in the air at release)."
+
+[[entry]]
+pr = 1631
+date = "2026-12-18"
+title = "Stop showing effects' stand-ins: explosions no longer repeat"
+summary = "What."
+
+[[entry]]
 pr = 1630
 date = "2026-12-18"
 title = "GPS route: to the PDA's own movie, sent again every 15 s, as the 360"
@@ -1015,28 +1033,10 @@ title = "Sweep a rider's capsule along her way out, against real shapes"
 summary = "Invented values, round 6."
 
 [[entry]]
-pr = 1366
-date = "2026-12-14"
-title = "Autoplay: leave empty briefings, keep the outpost smoke, vary stall back-outs, keep one way out of the water"
-summary = "Autoplayer only: four general behaviours, each read from a failure that the 12-11/12-12 nightlies mark as an autoplayer limit."
-
-[[entry]]
 pr = 1365
 date = "2026-12-14"
 title = "A soldier delivery's riders ride their helicopter, not hers"
 summary = "Fixes the outpost captures that never complete in ChiCon050, ChiCon051 and ChiCon053 (nightly 2026-12-12: \"stuck\", she stood on the point for ~600 s and no..."
-
-[[entry]]
-pr = 1364
-date = "2026-12-14"
-title = "Test a run-over against the person's own proxy capsule"
-summary = "Invented values, round 5."
-
-[[entry]]
-pr = 1363
-date = "2026-12-14"
-title = "Winch links weigh 320 kg; the heli pilot's sweep sees the ground (VzaCon001 drop)"
-summary = "Nightly fix for VzaCon001's weapon drop."
 
 [[entry]]
 pr = 1362
