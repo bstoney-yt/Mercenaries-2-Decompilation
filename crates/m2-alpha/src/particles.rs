@@ -404,8 +404,13 @@ impl ParticleDraw {
                             }
                         );
                     }
-                    self.sim
-                        .spawn_mesh(&self.lib, h, place, run, std::sync::Arc::new(source));
+                    // A source that keeps asking (a vehicle's part state)
+                    // keeps one going, with its surface as it now stands.
+                    let source = std::sync::Arc::new(source);
+                    match hold {
+                        Some(key) => self.sim.hold_mesh(&self.lib, key, h, place, run, source),
+                        None => self.sim.spawn_mesh(&self.lib, h, place, run, source),
+                    };
                     if let Some((owner, _, _)) = fx.owner {
                         self.sim.attach(before, owner, (Vec3::ZERO, Quat::IDENTITY));
                         if let FxTemplate::Hash(t) = fx.template {
@@ -895,6 +900,7 @@ pub fn back_blast_check(install: &m2_engine::Install) -> anyhow::Result<bool> {
                 turn: fx_turn(dir),
                 owner: None,
                 surface: None,
+                part_mesh: None,
             }],
             &templates,
         );

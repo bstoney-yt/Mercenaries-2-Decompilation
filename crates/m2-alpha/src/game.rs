@@ -246,6 +246,10 @@ pub struct Game {
     /// What each template's script does to the light when its object
     /// comes into being, once asked ([`template_light`]).
     object_lights: std::collections::HashMap<u32, Option<(f32, ScriptAtmosphere)>>,
+    /// Vehicles' surfaces for the mesh effects their part states start
+    /// ([`combat::GameFx::part_mesh`]), by model, node and which nodes are
+    /// hidden: read once a state, not each time the effect is kept up.
+    part_surfaces: PartSurfaces,
     /// Props that move on their own.
     moving: MovingProps,
     /// Her support: the items she holds and the call under way; her
@@ -698,6 +702,7 @@ impl Game {
             ]),
             camera_calls: [0; 2],
             object_lights: Default::default(),
+            part_surfaces: Default::default(),
             moving: MovingProps::default(),
             support: Support::default(),
             shake_view: Default::default(),
@@ -3630,6 +3635,7 @@ impl Game {
                         turn: None,
                         owner: None,
                         surface: None,
+                        part_mesh: None,
                     });
                 }
                 // Heard as its own sound set says it is taken (the ammo
@@ -3793,7 +3799,36 @@ impl Game {
         if let Some(world) = self.scene.world.as_ref() {
             state_effects(world, &mut self.combat);
         }
-        let asked = std::mem::take(&mut self.combat.game_fx);
+        let mut asked = std::mem::take(&mut self.combat.game_fx);
+        // A vehicle's part-state effect on its node gives off over the
+        // mesh under that node when its template says so (0x8222FA68):
+        // the vehicle's surface as its parts now stand.
+        if let Some(world) = self.scene.world.as_ref() {
+            let (vehicles, mut source) = (&self.scene.vehicles, self.scene.source.as_mut());
+            for fx in asked.iter_mut().filter(|fx| fx.surface.is_none()) {
+                let Some((i, node)) = fx.part_mesh else {
+                    continue;
+                };
+                let Some(v) = vehicles.get(i) else {
+                    continue;
+                };
+                let (Some(parts), Some(dm)) = (&v.parts, v.spec.damage.as_deref()) else {
+                    continue;
+                };
+                let Some(body) = v.id.and_then(|id| world.physics.vehicle_transform(id)) else {
+                    continue;
+                };
+                let hidden = parts.hidden(dm);
+                let Some(surface) =
+                    self.part_surfaces
+                        .get(source.as_deref_mut(), v.spec.model, node, hidden)
+                else {
+                    continue;
+                };
+                let (_, turn, place) = body.to_scale_rotation_translation();
+                fx.surface = Some((surface, (place, turn)));
+            }
+        }
         // The fires among what they set off ([`m2_engine::fire`]).
         if let Some(world) = self.scene.world.as_ref() {
             self.combat.start_fires(&asked, &world.index.template_db);
@@ -5989,6 +6024,7 @@ fn hit_world(
                 turn: None,
                 owner: None,
                 surface: None,
+                part_mesh: None,
             });
         }
     }
@@ -7659,6 +7695,7 @@ fn state_effects(world: &World, combat: &mut Combat) {
                 turn: None,
                 owner: None,
                 surface: None,
+                part_mesh: None,
             });
         }
     }
@@ -7705,6 +7742,7 @@ fn exhaust_smoke(
                     (combat::vehicle_owner(i), place, turn)
                 }),
                 surface: None,
+                part_mesh: None,
             });
         }
     }
@@ -7836,6 +7874,7 @@ pub(crate) fn water_effects_of<'a>(
                 // the vehicle.
                 owner: Some((combat::vehicle_owner(i), place, turn)),
                 surface: None,
+                part_mesh: None,
             }
         })
 }
@@ -10577,6 +10616,7 @@ mod tests {
             turn: None,
             owner: None,
             surface: None,
+            part_mesh: None,
         };
         let asked = [
             fx(combat::FxTemplate::Id(7), None),
@@ -11490,4 +11530,44 @@ fn query_people(
                 .then(|| m2_engine::gunner_aim::PersonBody::seated(r.frame, r.body))
         }))
         .collect()
+}
+
+/// The surfaces of vehicles' models under a node, with some nodes hidden
+/// ([`m2_engine::particles::Surface::of`]), kept as read.
+#[derive(Debug, Default)]
+struct PartSurfaces {
+    read: HashMap<(u32, u32, Vec<bool>), Option<std::sync::Arc<m2_engine::particles::Surface>>>,
+}
+
+impl PartSurfaces {
+    /// Most kept before they are all read again (invented bound: a few
+    /// states each of the vehicles about).
+    const KEPT: usize = 256;
+
+    /// Model `model`'s surface under node `node` with `hidden` per node:
+    /// read from `source` the first time, `None` without the model.
+    fn get(
+        &mut self,
+        source: Option<&mut m2_engine::assets::AssetSource<std::io::BufReader<std::fs::File>>>,
+        model: u32,
+        node: u32,
+        hidden: Vec<bool>,
+    ) -> Option<std::sync::Arc<m2_engine::particles::Surface>> {
+        let key = (model, node, hidden);
+        if let Some(s) = self.read.get(&key) {
+            return s.clone();
+        }
+        if self.read.len() >= Self::KEPT {
+            self.read.clear();
+        }
+        let surface = source.and_then(|source| {
+            let data = source.model(model).ok()?;
+            let parsed = data.parse().ok()?;
+            Some(std::sync::Arc::new(m2_engine::particles::Surface::of(
+                &parsed, key.1, &key.2,
+            )))
+        });
+        self.read.insert(key, surface.clone());
+        surface
+    }
 }

@@ -10321,6 +10321,7 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
                     // Its prop's surface under the hardpoint, for a
                     // template that gives off over it (0x8222FA68).
                     surface: surface.map(|s| (s, (place, rotation))),
+                    part_mesh: None,
                 });
             } else {
                 eprintln!(

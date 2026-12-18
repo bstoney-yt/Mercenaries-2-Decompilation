@@ -1850,6 +1850,12 @@ pub struct GameFx {
     /// ([`m2_engine::particles::Surface`]): an effect whose template gives
     /// off over its object (`ParticlesPerSqMeter`) does so over this.
     pub surface: Option<(std::sync::Arc<m2_engine::particles::Surface>, (Vec3, Quat))>,
+    /// Started by vehicle `.0`'s part state on its node named `.1` (a
+    /// name hash): from the 360 code, `ObjectState.StartEmitter` goes
+    /// through `Effect_StartOnHardpoint` (0x8222FA68), the one route that
+    /// makes a mesh effect, so the frame fills [`Self::surface`] with the
+    /// vehicle's mesh under that node as its parts now stand.
+    pub part_mesh: Option<(usize, u32)>,
 }
 
 /// The owner key of prop `guid` (an effect a script started on its
@@ -4488,6 +4494,7 @@ impl Combat {
             turn,
             owner: None,
             surface: None,
+            part_mesh: None,
         });
         true
     }
@@ -4523,6 +4530,7 @@ impl Combat {
                 turn: Some(case.turn),
                 owner: None,
                 surface: None,
+                part_mesh: None,
             });
         }
         // A flash that is a blast of its own (a tank gun's, the
@@ -4666,6 +4674,7 @@ impl Combat {
                 turn: None,
                 owner: None,
                 surface: None,
+                part_mesh: None,
             });
             return key;
         }
@@ -4689,6 +4698,7 @@ impl Combat {
             turn: None,
             owner: None,
             surface: None,
+            part_mesh: None,
         });
     }
 
@@ -4702,6 +4712,7 @@ impl Combat {
             turn: None,
             owner: None,
             surface: None,
+            part_mesh: None,
         });
     }
 
@@ -4717,6 +4728,7 @@ impl Combat {
                 turn: None,
                 owner: None,
                 surface: None,
+                part_mesh: None,
             });
         }
     }
@@ -7284,6 +7296,7 @@ impl Combat {
                 turn: fx_turn(velocity),
                 owner: None,
                 surface: None,
+                part_mesh: None,
             });
         }
         self.sounds.push(Sound::Launch {
@@ -10289,6 +10302,7 @@ impl Combat {
                 turn: fx_turn(velocity),
                 owner: None,
                 surface: None,
+                part_mesh: None,
             });
         }
         for hit in strikes {
@@ -10616,6 +10630,7 @@ impl Combat {
                 turn: None,
                 owner: None,
                 surface: None,
+                part_mesh: None,
             });
         }
         // Her cell: the damage table's `Hero` row for the blast's own key,
@@ -11242,7 +11257,7 @@ impl Combat {
             let (Some(p), Some(dm)) = (&v.parts, v.spec.damage.as_deref()) else {
                 continue;
             };
-            let fx = p.emitters(dm);
+            let fx = p.emitter_nodes(dm);
             data_smoke[i] = !fx.is_empty();
             if self.part_fx_next > 0.0 || fx.is_empty() {
                 continue;
@@ -11250,17 +11265,17 @@ impl Combat {
             let Some(body) = v.id.and_then(|id| f.physics.vehicle_transform(id)) else {
                 continue;
             };
-            for (k, (part, effect, at)) in fx.into_iter().enumerate() {
+            for (k, (part, effect, at, node)) in fx.into_iter().enumerate() {
                 // Its explosions went off as the state began
                 // ([`Self::part_blasts`]).
                 if self.wreck_blasts.contains_key(&effect) {
                     continue;
                 }
                 let key = (5 << 32) | ((i as u64) << 16) | ((part as u64) << 6) | (k as u64 & 63);
-                held.push((effect, body.transform_point3(at), key, i, at));
+                held.push((effect, body.transform_point3(at), key, i, at, node));
             }
         }
-        for (effect, at, key, i, local) in held {
+        for (effect, at, key, i, local, node) in held {
             self.game_fx.push(GameFx {
                 template: FxTemplate::Hash(effect),
                 at,
@@ -11270,6 +11285,9 @@ impl Combat {
                 // 0x83656008): it rides with the wreck.
                 owner: Some((vehicle_owner(i), local, Quat::IDENTITY)),
                 surface: None,
+                // A template that gives off over the mesh does so over
+                // the vehicle's under this node (0x8222FA68).
+                part_mesh: Some((i, node)),
             });
         }
         if self.part_fx_next <= 0.0 {

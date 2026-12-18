@@ -541,12 +541,24 @@ pub struct EffectSpec {
     /// Its forces ([`ForceSpec`]); none on 24 of the 314 effects, whose
     /// particles keep their velocity.
     pub forces: Vec<ForceSpec>,
+    /// It follows its owner's place only, keeping its own turn (template
+    /// flag 0x80, slot +0x94). From the 360 code (traced 2026-12-18): the
+    /// flag is set at load when any emitter's `EmissionDir` setting is
+    /// other than 0; the frame step (0x821DBE70) then takes only the
+    /// owner's position. The car and helicopter fires have it, the boat
+    /// fire not (PC data).
+    pub position_only: bool,
 }
 
 impl EffectSpec {
     pub fn read(hash: u32, fx: &Effect, atlas: &Atlas) -> Self {
+        let position_only = fx.emitters.iter().any(|e| {
+            effect::find(&e.particle, setting::EMISSION_DIR)
+                .is_some_and(|a| a.keyed() || a.at(0.0) != 0.0)
+        });
         Self {
             hash,
+            position_only,
             emitters: fx
                 .emitters
                 .iter()
@@ -1258,6 +1270,13 @@ struct Instance {
     /// is set to 0 or 1 by its gate ([`Particles::set_strength`]). It
     /// scales the rate and a mesh effect's density.
     strength: f32,
+    /// Its effect follows its owner's place only ([`EffectSpec::position_only`]).
+    position_only: bool,
+    /// The turn a mesh effect's faces take: its owner's whole turn, kept
+    /// even when the effect itself follows the place only. From the 360
+    /// code, `MeshEmit_Place` (0x821E9CB8) turns its points by the node
+    /// and the object, not the slot's own transform.
+    surface_turn: Quat,
 }
 
 /// Where an effect's particles start.
@@ -1587,6 +1606,8 @@ impl Particles {
             per_metre: 0.0,
             mesh: None,
             strength: 1.0,
+            position_only: spec.position_only,
+            surface_turn: Quat::IDENTITY,
         });
         true
     }
@@ -1648,7 +1669,9 @@ impl Particles {
 
     /// Moves every attached effect to its owner's transform, where
     /// `place` gives it (world place and turn); one whose owner `place`
-    /// doesn't know stays where it was.
+    /// doesn't know stays where it was. An effect that follows the place
+    /// only ([`EffectSpec::position_only`], template flag 0x80) keeps its
+    /// turn: a burning car's flames stay upright as it rolls over.
     pub fn follow(&mut self, place: &dyn Fn(u64) -> Option<(Vec3, Quat)>) {
         for i in &mut self.instances {
             let Some((owner, at, turn)) = i.owner else {
@@ -1656,7 +1679,10 @@ impl Particles {
             };
             if let Some((p, q)) = place(owner) {
                 i.at = p + q * at;
-                i.turn = q * turn;
+                i.surface_turn = q * turn;
+                if !i.position_only {
+                    i.turn = i.surface_turn;
+                }
             }
         }
     }
@@ -1820,6 +1846,7 @@ impl Particles {
         }
         if let Some(i) = self.instances.last_mut() {
             i.turn = turn;
+            i.surface_turn = turn;
             i.mesh = Some((source, true));
         }
         true
@@ -1849,6 +1876,7 @@ impl Particles {
         {
             if i.owner.is_none() {
                 (i.at, i.turn) = place;
+                i.surface_turn = place.1;
             }
             i.until = i.age + HOLD;
             let live = i.mesh.as_ref().is_some_and(|(_, live)| *live);
@@ -2141,11 +2169,11 @@ impl Particles {
                                 frame,
                                 inst.placement,
                             );
-                            let mut world = inst.at + inst.turn * at;
+                            let mut world = inst.at + inst.surface_turn * at;
                             if source.boxed {
                                 world.y -= source.lower;
                             }
-                            self.onto_ground(&mut p, e, world, inst.turn * normal);
+                            self.onto_ground(&mut p, e, world, inst.surface_turn * normal);
                             self.inherit(&mut p, e, frame, inst.velocity);
                             inst.particles.push(p);
                         }
@@ -2859,6 +2887,7 @@ mod tests {
                     hash: 7,
                     emitters: vec![e],
                     forces,
+                    position_only: false,
                 },
             )]),
             by_template: HashMap::from([(0x8000_0001, vec![7, 99])]),
@@ -3703,6 +3732,58 @@ mod tests {
         p.step(&lib, 1.0 / 60.0);
         p.step(&lib, 1.0 / 60.0);
         assert_eq!(p.live(), 8, "every step while held");
+    }
+
+    #[test]
+    fn a_position_only_effect_keeps_its_turn_as_its_owner_turns() {
+        let mut lib = library(burst());
+        let mut p = Particles::default();
+        let turned = Quat::from_rotation_z(std::f32::consts::PI);
+        let local = (Vec3::X, Quat::IDENTITY);
+        p.spawn(&lib, 7, Vec3::ZERO, 10.0, 1.0);
+        p.attach(0, 1, local);
+        p.follow(&|_| Some((Vec3::ZERO, turned)));
+        assert!(
+            p.instances[0].turn.angle_between(turned) < 1e-5,
+            "whole transform"
+        );
+        if let Some(spec) = lib.effects.get_mut(&7) {
+            spec.position_only = true;
+        }
+        p.spawn(&lib, 7, Vec3::ZERO, 10.0, 1.0);
+        p.attach(1, 1, local);
+        p.follow(&|_| Some((Vec3::Y, turned)));
+        // Moved with the owner, its place on it turned with it...
+        assert!((p.instances[1].at - (Vec3::Y - Vec3::X)).length() < 1e-5);
+        // ...but its own turn kept.
+        assert_eq!(p.instances[1].turn, Quat::IDENTITY);
+    }
+
+    #[test]
+    fn a_position_only_mesh_effect_still_gives_off_over_its_turned_owner() {
+        let mut lib = library(burst());
+        if let Some(spec) = lib.effects.get_mut(&7) {
+            spec.position_only = true;
+        }
+        let mut p = Particles::default();
+        let source = std::sync::Arc::new(MeshSource::triangles(&quad(), 4.0, true));
+        assert!(p.spawn_mesh(
+            &lib,
+            7,
+            (Vec3::ZERO, Quat::IDENTITY),
+            mesh_run(true),
+            source
+        ));
+        p.attach(0, 1, (Vec3::ZERO, Quat::IDENTITY));
+        // The owner rolled onto its side: the quad (in x-z) stands in x-y.
+        let rolled = Quat::from_rotation_x(std::f32::consts::FRAC_PI_2);
+        p.follow(&|_| Some((Vec3::ZERO, rolled)));
+        assert_eq!(p.instances[0].turn, Quat::IDENTITY, "its own turn kept");
+        p.step(&lib, 1.0 / 60.0);
+        assert_eq!(p.live(), 4);
+        for q in p.positions() {
+            assert!(q.z.abs() < 1e-4 && q.y <= 1e-4, "on the turned face: {q}");
+        }
     }
 
     #[test]

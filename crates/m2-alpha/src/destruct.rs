@@ -1395,6 +1395,7 @@ impl Destruction {
                 turn: None,
                 owner: None,
                 surface: None,
+                part_mesh: None,
             });
         }
         for shows in self.alight.drain(..) {
