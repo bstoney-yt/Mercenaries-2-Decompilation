@@ -2179,6 +2179,61 @@ pub struct HeldItem {
     pub left: bool,
 }
 
+/// A throw's steps from the grab to the release, for the check line the
+/// release logs (#1558): the item must be in her hand from at most
+/// [`ThrowWatch::LATE`] steps into the grab (its `createexplosiveprop` is
+/// 0.01 s in) to the release, never leave it before, and the hand it is
+/// in must be the raised one as it goes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ThrowWatch {
+    /// Steps seen.
+    pub steps: u32,
+    /// Steps before the item first appeared.
+    pub before: u32,
+    /// Steps without it after it had appeared.
+    pub gaps: u32,
+    seen: bool,
+}
+
+impl ThrowWatch {
+    /// Steps the item may take to appear (a tenth of a second at 60 Hz).
+    pub const LATE: u32 = 6;
+
+    pub fn step(&mut self, held: bool) {
+        self.steps += 1;
+        match (held, self.seen) {
+            (true, _) => self.seen = true,
+            (false, false) => self.before += 1,
+            (false, true) => self.gaps += 1,
+        }
+    }
+
+    /// The check line: `held` what is in her hand as she lets go, and
+    /// `raised` whether her left hand is the higher (`None`: no body).
+    pub fn line(&self, held: Option<HeldItem>, raised: Option<bool>) -> String {
+        let hand_ok = match (held, raised) {
+            (Some(h), Some(left_up)) => h.left == left_up,
+            (Some(_), None) => true,
+            (None, _) => false,
+        };
+        let pass = held.is_some() && self.gaps == 0 && self.before <= Self::LATE && hand_ok;
+        format!(
+            "throw-check: {} (in hand {} of {} steps, {} before it appeared, {} gaps; \
+             it goes from the {} hand)",
+            if pass { "PASS" } else { "FAIL" },
+            self.steps - self.before - self.gaps,
+            self.steps,
+            self.before,
+            self.gaps,
+            match raised {
+                Some(true) => "raised left",
+                Some(false) => "raised right",
+                None => "unknown",
+            }
+        )
+    }
+}
+
 /// The left hand's weapon attach point.
 pub fn left_attach(skeleton: &Skeleton) -> Option<usize> {
     node(skeleton, LEFT_ATTACH)
@@ -2818,6 +2873,9 @@ pub struct Combat {
     /// The explosive in her hand, from her clip's `createexplosiveprop`
     /// until it is thrown ([`HeldItem`]).
     held_item: Option<HeldItem>,
+    /// The throw under way, for its check line at the release
+    /// ([`ThrowWatch`]).
+    throw_watch: Option<ThrowWatch>,
     /// The explosive she is throwing is still to be taken from her stock:
     /// the 360 takes it as it appears in her hand ([`HeldItem`]).
     ammo_due: bool,
@@ -3386,6 +3444,7 @@ impl Default for Combat {
             charge_guids: std::collections::HashMap::new(),
             throwing_designator: false,
             held_item: None,
+            throw_watch: None,
             ammo_due: false,
             last_launch: None,
             fuses: Vec::new(),
@@ -5001,10 +5060,7 @@ impl Combat {
         // ([`HeldItem`]); it stays there while she grabs, holds or throws,
         // and is gone once none of those is under way.
         if on_foot && self.held_item.is_none() && heard("createexplosiveprop") {
-            self.held_item = self.item_to_hold();
-            if self.held_item.is_some() {
-                self.take_due_ammo();
-            }
+            self.take_in_hand();
             eprintln!(
                 "event: createexplosiveprop, {:?} in her hand",
                 self.held_item
@@ -5020,6 +5076,15 @@ impl Combat {
             self.held_item = None;
             self.ammo_due = false;
         }
+        // Each step of a throw from the grab to the release: whether the
+        // item was in her hand ([`ThrowWatch`]).
+        if on_foot && (self.grab_pending || self.throw_in.is_some()) {
+            self.throw_watch
+                .get_or_insert_with(ThrowWatch::default)
+                .step(self.held_item.is_some());
+        } else if self.throw_in.is_none() && !self.grab_pending {
+            self.throw_watch = None;
+        }
         // `releasegrenade`: the grenade leaves her hand; knocked down or in
         // a vehicle by then, she never let go. A throw whose clip ended
         // without it never lets go either.
@@ -5028,7 +5093,19 @@ impl Combat {
                 eprintln!("event: releasegrenade, the throw lets go");
                 self.throw_in = None;
                 if on_foot {
-                    let hand = Self::right_hand(f);
+                    let hand = Self::hand_of(f, self.held_item);
+                    match self.held_item {
+                        Some(h) => eprintln!(
+                            "throw: lets go of {:?} from her {} hand; {}",
+                            h.what,
+                            if h.left { "left" } else { "right" },
+                            Self::hands_line(f)
+                        ),
+                        None => eprintln!("throw: lets go of nothing held"),
+                    }
+                    let raised = Self::raised_hand(f);
+                    let watch = self.throw_watch.take().unwrap_or_default();
+                    eprintln!("{}", watch.line(self.held_item, raised));
                     self.throw(f, hand);
                 }
             } else if f.player.throwing.is_none() {
@@ -5129,7 +5206,7 @@ impl Combat {
                     Some(true) => {
                         self.grab_pending = false;
                         match f.player.start_throw() {
-                            Some(release) => self.throw_in = Some(release),
+                            Some(release) => self.throw_started(release),
                             None => self.throw(f, None),
                         }
                     }
@@ -5157,7 +5234,7 @@ impl Combat {
                     self.grab_pending = true;
                 } else {
                     match f.player.start_throw() {
-                        Some(release) => self.throw_in = Some(release),
+                        Some(release) => self.throw_started(release),
                         None => self.throw(f, None),
                     }
                 }
@@ -9252,18 +9329,56 @@ impl Combat {
         }
     }
 
-    /// Her right hand's grip in the world as she is posed now (the hand's
-    /// attach point in the palm), if she has a model.
-    fn right_hand(f: &Field<'_>) -> Option<Vec3> {
+    /// Where in the world what she lets go of leaves from, as she is
+    /// posed now: the attach point `held` sits on (her left hand's for an
+    /// item whose `bCook` puts it there, [`HeldItem`]), else her right
+    /// hand's grip (the hand's attach point in the palm). `None` without
+    /// a model.
+    ///
+    /// From the 360 code: the throw (`Weapon_Fire` 0x82284678) lets go of
+    /// the object `Thrown_SpawnInHand` (0x8227F1C8) attached to that point,
+    /// so it leaves from the hand it was in.
+    fn hand_of(f: &Field<'_>, held: Option<HeldItem>) -> Option<Vec3> {
         let (_, rig) = f.player.model.as_ref()?;
-        let node = f
-            .arsenal
-            .attach
-            .or_else(|| right_attach(&rig.skeleton))
-            .or_else(|| rig.rifle_hand())?;
+        let node = match held {
+            Some(HeldItem { left: true, .. }) => left_attach(&rig.skeleton),
+            _ => None,
+        }
+        .or(f.arsenal.attach)
+        .or_else(|| right_attach(&rig.skeleton))
+        .or_else(|| rig.rifle_hand())?;
         let (nodes, _) = rig.posed();
         let at = nodes.get(node)?.w_axis.truncate();
         Some(f.player.model_matrix().transform_point3(at))
+    }
+
+    /// Which of her hands' attach points is the higher as she is posed
+    /// now (`Some(true)`: the left), for the throw's check line.
+    fn raised_hand(f: &Field<'_>) -> Option<bool> {
+        let (_, rig) = f.player.model.as_ref()?;
+        let (nodes, _) = rig.posed();
+        let y = |n: Option<usize>| Some(nodes.get(n?)?.w_axis.y);
+        let (l, r) = (
+            y(left_attach(&rig.skeleton))?,
+            y(right_attach(&rig.skeleton))?,
+        );
+        Some(l > r)
+    }
+
+    /// Where her two hands' attach points are as she is posed now, in her
+    /// body's space (metres; y up), for the log: which hand is raised and
+    /// forward as a throw lets go.
+    fn hands_line(f: &Field<'_>) -> String {
+        let Some((_, rig)) = f.player.model.as_ref() else {
+            return "no body".into();
+        };
+        let (nodes, _) = rig.posed();
+        let at = |n: Option<usize>| n.and_then(|n| nodes.get(n)).map(|m| m.w_axis.truncate());
+        let (l, r) = (
+            at(left_attach(&rig.skeleton)),
+            at(right_attach(&rig.skeleton)),
+        );
+        format!("hands: left {l:.2?}, right {r:.2?}")
     }
 
     /// As the 360 starts a bash (0x8222A828, [`m2_engine::melee`]): she
@@ -9458,6 +9573,32 @@ impl Combat {
     /// by an identity offset (store 0x83656008).
     pub fn detonator_model(&self) -> Option<u32> {
         self.throwables.get(1)?.as_ref()?.detonator_model
+    }
+
+    /// Puts the explosive she throws now in her hand, if nothing is there
+    /// yet, taking it from her stock ([`Self::item_to_hold`]).
+    fn take_in_hand(&mut self) {
+        if self.held_item.is_none() {
+            self.held_item = self.item_to_hold();
+            if self.held_item.is_some() {
+                self.take_due_ammo();
+            }
+        }
+    }
+
+    /// Her throw clip has begun: the explosive goes at `release` seconds
+    /// in, and is in her hand until then.
+    ///
+    /// Invented (the port's own): the 360 always plays the grab before the
+    /// throw, and the grab's `createexplosiveprop` puts the item in her
+    /// hand. Without her grab clip, or with its event missed, the item
+    /// appears in her hand as the throw begins, on the attach point the
+    /// grab would have put it on, so it is in the throwing hand from the
+    /// wind-up and leaves from there (playtest 2026-12-16, #1558: her
+    /// cocked hand was empty and the grenade appeared by her other hand).
+    fn throw_started(&mut self, release: f32) {
+        self.throw_in = Some(release);
+        self.take_in_hand();
     }
 
     /// What `createexplosiveprop` puts in her hand: the explosive she
@@ -11100,6 +11241,11 @@ impl Combat {
                 continue;
             };
             for (k, (part, effect, at)) in fx.into_iter().enumerate() {
+                // Its explosions went off as the state began
+                // ([`Self::part_blasts`]).
+                if self.wreck_blasts.contains_key(&effect) {
+                    continue;
+                }
                 let key = (5 << 32) | ((i as u64) << 16) | ((part as u64) << 6) | (k as u64 & 63);
                 held.push((effect, body.transform_point3(at), key, i, at));
             }
@@ -15929,6 +16075,121 @@ mod tests {
         combat.take_due_ammo();
         combat.take_due_ammo();
         assert_eq!(combat.charges, 1);
+    }
+
+    // #1558's check line: in hand from early in the grab to the release,
+    // with no gap, and going from the raised hand.
+    #[test]
+    fn a_throws_check_line_passes_only_when_the_item_stays_in_the_raised_hand() {
+        let left = Some(HeldItem {
+            what: Flying::Grenade,
+            left: true,
+        });
+        let mut w = ThrowWatch::default();
+        w.step(false);
+        for _ in 0..40 {
+            w.step(true);
+        }
+        assert!(w.line(left, Some(true)).starts_with("throw-check: PASS"));
+        assert!(w.line(left, Some(false)).starts_with("throw-check: FAIL"));
+        assert!(w.line(None, Some(true)).starts_with("throw-check: FAIL"));
+        let mut gap = w;
+        gap.step(false);
+        gap.step(true);
+        assert!(gap.line(left, Some(true)).starts_with("throw-check: FAIL"));
+        let mut late = ThrowWatch::default();
+        for _ in 0..=ThrowWatch::LATE {
+            late.step(false);
+        }
+        late.step(true);
+        assert!(late.line(left, Some(true)).starts_with("throw-check: FAIL"));
+    }
+
+    // #1558: without a grab before it, the throw itself puts the grenade
+    // in her hand (on its `bCook` hand's attach point, the left for the
+    // game's grenade) from the wind-up until it goes, paid for once; one
+    // the grab put there stays as it is.
+    #[test]
+    fn a_throw_without_a_grab_puts_the_grenade_in_her_hand_as_it_begins() {
+        let mut combat = Combat::default();
+        let grenade = Throwable {
+            template: 1,
+            name: "Grenade".into(),
+            model: None,
+            ammo: Ammo {
+                template: 2,
+                velocity: 0.0,
+                max_velocity: 0.0,
+                human_boost: 1.0,
+                gravity: 0.0,
+                noise: None,
+                damage: 0.0,
+                damage_min: 0.0,
+                falloff: (0.0, 0.0),
+                dropoff: 1.0,
+                hero: 1.0,
+                key: None,
+                blast: None,
+                timer: None,
+                timer_blast: None,
+                homing: None,
+                model: None,
+                sticky: false,
+            },
+            max: 9,
+            speeds: [0.0; 3],
+            pitches: [0.0; 3],
+            throw_angle: 0.0,
+            cook: true,
+            detonator: None,
+            detonator_model: None,
+            planted: None,
+            gravity_scale: m2_engine::weapons::DEFAULT_GRAVITY_SCALE,
+        };
+        combat.set_thrown(grenade, None, None);
+        combat.grenades = 3;
+        combat.ammo_due = true;
+        assert_eq!(combat.held_item(), None);
+        combat.throw_started(0.4);
+        assert!(combat.grenade_in_hand());
+        let in_hand = Some(HeldItem {
+            what: Flying::Grenade,
+            left: true,
+        });
+        assert_eq!(combat.held_item(), in_hand);
+        assert_eq!(combat.grenades, 2);
+        // Already in her hand from the grab: nothing more taken.
+        combat.ammo_due = true;
+        combat.throw_started(0.4);
+        assert_eq!(combat.held_item(), in_hand);
+        assert_eq!(combat.grenades, 2);
+        // A template without `bCook` sits in her right hand.
+        let mut right = Combat::default();
+        if let Some(Some(g)) = combat.throwables.first() {
+            right.set_thrown(
+                Throwable {
+                    cook: false,
+                    ..g.clone()
+                },
+                None,
+                None,
+            );
+        }
+        right.throw_started(0.4);
+        assert_eq!(
+            right.held_item(),
+            Some(HeldItem {
+                what: Flying::Grenade,
+                left: false,
+            })
+        );
+        // The designator's throw holds nothing.
+        let mut designator = Combat {
+            throwing_designator: true,
+            ..Combat::default()
+        };
+        designator.throw_started(0.4);
+        assert_eq!(designator.held_item(), None);
     }
 
     #[test]

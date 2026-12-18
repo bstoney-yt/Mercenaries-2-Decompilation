@@ -1688,6 +1688,19 @@ only a player's character.
 - A prop that breaks apart but whose intact body has mass (containers, barricades, PmcCon013's toolbox: 114 models, 5,188 placed in the state layers) stands fixed until it breaks, except near a helicopter's hook, where it becomes a sleeping body (`props.rs` `free_whole`). The 360 makes every such body a moving one from the start (0x8216A410), so cars and blasts still meet them as fixed here.
 - Invented (`physics/winch_cable.rs`): a rope from the winch to the load's attach point, as long as the links out, carries the load, and after each step next links are put back within their spacing (`space_links`). Stand-ins for Havok's chain solver (0x82637760), which Rapier lacks; neither has a strength to tune. The stretch test (0x82198308) is the 360's, unchanged.
 
+**The grenade in her hand (2026-12-18, #1558)**:
+- Invented (`combat.rs` `Combat::throw_started`): a throw with nothing
+  in her hand yet (no grab clip played, or its `createexplosiveprop`
+  missed) puts the item on its attach point as the throw clip begins. In
+  the 360 trace recorded in `kit.md` ("Thrown items"), the press posts
+  `GrabGrenade` (`Weapon_StartFire` 0x82283070) and the throw follows the
+  grab, whose `createexplosiveprop` spawns the item (`Thrown_SpawnInHand`
+  0x8227F1C8). No path that throws without the grab was traced, so the
+  port's grab-less throw has no 360 counterpart. The attach point and the hand it
+  leaves from follow `bCook` as the 360 does (the game's `Grenade` has it
+  set: the left hand, read from the installed data with
+  `examples/throwrange.rs`). Not yet compared with footage.
+
 **From the deep reads (rounds 56 to 77)**, ranked in the port queue above:
 - Passers-by at fixed points, coming in at the far ring's outer edge
   (`npc.rs`, queue 35).
@@ -1841,8 +1854,11 @@ radio may take over from, and the next song as one ends. Not as the 360's:
 - **Coming back.** The score returns in the state it is in by then; the
   360 asks for the state it was in as the radio began.
 
-- **Effect sounds.** A tree top's fire picks its near or far stand-in once,
-  as it starts, where the 360 swaps them as the camera moves; the draw
+- **Effect sounds.** An effect (an explosion, a tree top's fire) picks its
+  near or far `GenericLOD` stand-in once, as it starts, where the 360 swaps
+  them as the camera moves. A stand-in that never ends by itself (the smoke
+  plumes') is not shown: the port has nothing that takes it away with its
+  owner. It still sets how long such an effect's sound lasts. The draw
   that spreads effects' lives (`Duration` give or take `DurationVar`) is
   the port's own even spread, not the 360's random draw.
 - **Tree cells.** The 360 grows each tree cell's fade distance in from
