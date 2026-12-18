@@ -1691,9 +1691,12 @@ only a player's character.
 **The grenade in her hand (2026-12-18, #1558)**:
 - Invented (`combat.rs` `Combat::throw_started`): a throw with nothing
   in her hand yet (no grab clip played, or its `createexplosiveprop`
-  missed) puts the item on its attach point as the throw clip begins. The
-  360 always plays `GrabGrenade` first, whose event spawns it
-  (`Thrown_SpawnInHand` 0x8227F1C8). The attach point and the hand it
+  missed) puts the item on its attach point as the throw clip begins. In
+  the 360 trace recorded in `kit.md` ("Thrown items"), the press posts
+  `GrabGrenade` (`Weapon_StartFire` 0x82283070) and the throw follows the
+  grab, whose `createexplosiveprop` spawns the item (`Thrown_SpawnInHand`
+  0x8227F1C8). No path that throws without the grab was traced, so the
+  port's grab-less throw has no 360 counterpart. The attach point and the hand it
   leaves from follow `bCook` as the 360 does (the game's `Grenade` has it
   set: the left hand, read from the installed data with
   `examples/throwrange.rs`). Not yet compared with footage.

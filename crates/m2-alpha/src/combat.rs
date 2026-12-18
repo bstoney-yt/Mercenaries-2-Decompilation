@@ -16021,6 +16021,26 @@ mod tests {
         combat.throw_started(0.4);
         assert_eq!(combat.held_item(), in_hand);
         assert_eq!(combat.grenades, 2);
+        // A template without `bCook` sits in her right hand.
+        let mut right = Combat::default();
+        if let Some(Some(g)) = combat.throwables.first() {
+            right.set_thrown(
+                Throwable {
+                    cook: false,
+                    ..g.clone()
+                },
+                None,
+                None,
+            );
+        }
+        right.throw_started(0.4);
+        assert_eq!(
+            right.held_item(),
+            Some(HeldItem {
+                what: Flying::Grenade,
+                left: false,
+            })
+        );
         // The designator's throw holds nothing.
         let mut designator = Combat {
             throwing_designator: true,
