@@ -3443,15 +3443,7 @@ impl MissionLink {
             .filter_map(|n| std::mem::take(&mut n.casualty).then_some((n.spawn?, n.hurt_by_her)))
             .collect();
         for (g, hers) in casualties {
-            let killer = if hers {
-                PLAYER.to_string()
-            } else {
-                "nil".to_owned()
-            };
-            let call = format!(
-                "local m = rawget(_G, 'MrxFactionManager')                  if type(m) == 'table' and type(m.ResolveCivCasualty) == 'function' then                      m.ResolveCivCasualty(nil, nil, {killer}) return true end return false"
-            );
-            match mission.lua().load(call).eval::<bool>() {
+            match resolve_civ_casualty(mission, hers) {
                 Ok(ran) => eprintln!(
                     "scripts: civilian casualty {g:#x}: ResolveCivCasualty {}",
                     if ran { "ran" } else { "not loaded" }
@@ -12306,8 +12298,62 @@ fn send_pursuit_car(
     );
 }
 
+/// The faction manager's `ResolveCivCasualty(nil, nil, attacker)` for a
+/// civilian casualty: false if the scripts have no faction manager. The
+/// attacker is her character as the scripts know it (the guid's handle,
+/// `Player.GetLocalCharacter()`) when she hurt them, else nil: the script
+/// charges only a player's character, and a bare number is none
+/// (MERCS2-DEV, 2026-12-18: passing 1 left the cash as it was, her
+/// handle took 5,000 off, #1641).
+fn resolve_civ_casualty(mission: &Mission, hers: bool) -> mlua::Result<bool> {
+    let killer = if hers {
+        "Player.GetLocalCharacter()"
+    } else {
+        "nil"
+    };
+    let call = format!(
+        "local m = rawget(_G, 'MrxFactionManager') \
+         if type(m) == 'table' and type(m.ResolveCivCasualty) == 'function' then \
+         m.ResolveCivCasualty(nil, nil, {killer}) return true end return false"
+    );
+    mission.lua().load(call).eval::<bool>()
+}
+
 #[cfg(test)]
 mod tests {
+
+    /// #1641: a civilian casualty she caused reaches the faction manager
+    /// with her character's handle, which the script compares with
+    /// `Player.GetLocalCharacter()` before it charges; anyone else's with
+    /// nil. A stand-in manager records what it was given.
+    #[test]
+    fn a_civilian_casualty_names_her_character_to_the_scripts() {
+        let m = Mission::new(GameData::default(), "Mattias", [0.0; 3]).unwrap();
+        assert!(
+            !resolve_civ_casualty(&m, true).unwrap(),
+            "no manager: not run"
+        );
+        m.lua()
+            .load(
+                "MrxFactionManager = { charged = 0, others = 0 } \
+                 function MrxFactionManager.ResolveCivCasualty(a, b, killer) \
+                   if a ~= nil or b ~= nil then return end \
+                   if killer ~= nil and killer == Player.GetLocalCharacter() then \
+                     MrxFactionManager.charged = MrxFactionManager.charged + 1 \
+                   else MrxFactionManager.others = MrxFactionManager.others + 1 end \
+                 end",
+            )
+            .exec()
+            .unwrap();
+        assert!(resolve_civ_casualty(&m, true).unwrap());
+        assert!(resolve_civ_casualty(&m, false).unwrap());
+        let counts: (u32, u32) = m
+            .lua()
+            .load("return MrxFactionManager.charged, MrxFactionManager.others")
+            .eval()
+            .unwrap();
+        assert_eq!(counts, (1, 1));
+    }
     #[test]
     fn a_scripts_explosive_blown_up_as_a_prop_dies_to_them() {
         use super::{ExplosiveEnd, explosive_end};
