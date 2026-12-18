@@ -277,6 +277,10 @@ m2-alpha [options]
                          one show, the far one doesn't, the pan moves them
                          and stops with the map still filling its window
                          (pda-check: PASS or FAIL)
+  --gps-check            offscreen, the HUD's scripts only: a GPS route
+                         along a made-up road, set before the PDA opens;
+                         the PDA's map draws every line of it within 16 s
+                         (gps-check: PASS or FAIL)
   --knockdown-check      offscreen, no world: people knocked down out of 60 of
                          the game's clips; 5 s on, every joint within its
                          ragdoll's limits and nobody folded at the waist;

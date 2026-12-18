@@ -259,12 +259,26 @@ impl PdaMap {
             .map(|n| number(Some(&rt.avm.get(&mut rt.player, &mask, n))) as f32);
         let map = rt.avm.get(&mut rt.player, &level, "map_mc");
         let inner = rt.avm.get(&mut rt.player, &map, "insidemap_mc");
+        // The GPS route's lines: the movie draws them all in one clip
+        // under its holder, each a stroked segment of two triangles.
+        let holder = rt.avm.get(&mut rt.player, &inner, "GPSholder_mc");
+        let gps_lines = holder
+            .clip()
+            .and_then(|h| rt.player.clip(h))
+            .map_or(0, |h| {
+                h.children
+                    .values()
+                    .filter_map(|&k| rt.player.clip(k))
+                    .map(|k| k.drawing.len() / 2)
+                    .sum()
+            });
         let cover = rt.bounds(&inner).zip(rt.bounds(&mask));
         Marks {
             blips: self.blips.len(),
             shown,
             window,
             cover,
+            gps_lines,
             picked: self
                 .picked
                 .and_then(|i| self.blips.get(i))
@@ -285,6 +299,8 @@ pub struct Marks {
     /// The map's picture and the window, in stage pixels (left, top,
     /// right, bottom): what of the window the map leaves bare.
     pub cover: Option<([f32; 4], [f32; 4])>,
+    /// The GPS route's lines the map draws (stroked segments).
+    pub gps_lines: usize,
     /// The one under the crosshair.
     pub picked: Option<String>,
 }

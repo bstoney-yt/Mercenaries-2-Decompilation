@@ -106,10 +106,16 @@ game's states in [game-flow.md](game-flow.md).
   full it shifts by eight, which drops the eight points at the
   destination end (**inferred**; a Xenia run is to check it). The points
   are road polyline points only; neither her place nor the destination
-  is added, so the line stops on the road nearest the destination. The map movie gets `removeGPS`, then one
-  `GPSsystem(start, x1, z1, x2, z2)` per pair of neighbouring points, the
-  newest pair first and marked as the start, with (x + 35, z + 40)
-  applied. The points are the road route's ([road-routes.md](road-routes.md)).
+  is added, so the line stops on the road nearest the destination. The
+  GPS step (0x82439930) sends it whole to the PDA widget's own movie,
+  `topbar` (0x82260278: the widget at +900, a Flash one; not a movie of
+  its own named `map`, as the port had it until 2026-12-17): `ClearGPS`
+  (0x820D2688), then one `AddGPSLine(start, x1, z1, x2, z2)` (0x820DAD18)
+  per pair of neighbouring points, the newest pair first and marked as
+  the start, with (x + 35, z + 40) applied; `topbar` passes them to its
+  map on `_level1` (`removeGPS`, `GPSsystem`). It then waits **15 s**
+  (0x820B7B44) and works the route out and sends it again, changed or
+  not, so a map loaded meanwhile gets it. The points are the road route's ([road-routes.md](road-routes.md)).
   Open: why 35 and 40.
 - Traced: **partner tags** (`Hud_AddPartnerTag` 0x823772A0). A partner's
   tag is placed **2 m above** their position, and when they are more than

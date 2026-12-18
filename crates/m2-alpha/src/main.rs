@@ -86,6 +86,7 @@ mod frametimes;
 mod game;
 mod game_icon;
 mod gamehud;
+mod gps_check;
 mod grapple;
 mod gunships;
 mod halt;
@@ -338,6 +339,9 @@ struct Options {
     /// `--pda-check`: the PDA's map opened, panned and zoomed with
     /// objectives on it ([`pda_check`]).
     pda_check: bool,
+    /// `--gps-check`: her GPS route's lines on the PDA's map
+    /// ([`gps_check`]).
+    gps_check: bool,
     /// `--knockdown-check`: people knocked down out of the game's clips,
     /// offscreen, against their ragdoll's limits ([`knockdown_check`]).
     knockdown_check: bool,
@@ -1153,6 +1157,7 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
             "--fanfare-check" => o.fanfare_check = true,
             "--sea-check" => o.sea_check = true,
             "--pda-check" => o.pda_check = true,
+            "--gps-check" => o.gps_check = true,
             "--knockdown-check" => o.knockdown_check = true,
             "--beam-check" => o.beam_check = true,
             "--round-check" => o.round_check = true,
@@ -2394,6 +2399,12 @@ fn run(
             anyhow::bail!("--pda-check needs the game (--install)");
         };
         errlog::exit(if pda_check::run(install) { 0 } else { 1 });
+    }
+    if options.gps_check {
+        let Some(install) = &install else {
+            anyhow::bail!("--gps-check needs the game (--install)");
+        };
+        errlog::exit(if gps_check::run(install) { 0 } else { 1 });
     }
     if options.spray_check {
         let Some(install) = &install else {
