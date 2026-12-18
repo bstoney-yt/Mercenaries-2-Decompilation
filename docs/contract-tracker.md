@@ -70,3 +70,28 @@ The nightly will move them on.
   - AllCon003: the test bot stalls at the AA guns.
   - ChiCon001, ChiCon003, GurCon002, JetCon001: ended without completing in the 2026-11-09 and 2026-11-10 sweeps.
 - **Unknown:** the other 42. PmcCon004, PirCon001 and AllCon002 carry notes from GAPS.md on what they depend on.
+
+## The nightly of 2026-12-17
+
+The file was moved on from the nightly of 2026-12-17 (build `72996baaa7`).
+The source was the night's data in the nightly summary issue #1454, not
+its `night.json`. Run with `m2-tracker update`, then changed by hand:
+
+- **The 13 contracts the bot completed** are `playable-with-gaps`, not
+  `playable`. The summary doesn't record hops, so "no hops" can't be shown.
+  Set them to `playable` only once the night's own record shows no hops.
+- **The 28 contracts it didn't complete** are `not-yet`. These are bot
+  results, not playtests: the bot's own limits may be the cause.
+- **The open `nightly-autoplay` issues** were added to each contract's
+  `issues` list.
+- **The 11 timed races and wagers** the bot doesn't play keep their earlier
+  status.
+
+The seed statuses above are kept as the record of 2026-11-26. In
+particular:
+
+- OilCon003 was `playable` with no hops on 2026-11-07 and completed in the
+  nightlies of 2026-11-26 and 2026-12-10. It was cancelled in every night
+  from 2026-12-14 to 2026-12-17.
+- VzaCon001 was completed by the story autoplay on 2026-11-17.
+
