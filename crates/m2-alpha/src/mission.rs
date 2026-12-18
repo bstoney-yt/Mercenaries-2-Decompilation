@@ -3420,10 +3420,18 @@ impl MissionLink {
             let civ = m2_assets::name_hash("Civ");
             let w = mission.world().borrow();
             for n in &mut game.scene.people.npcs {
+                // Only an object that carries labels answers: a
+                // spawner's person stands on the spawner's object, which
+                // has none (MERCS2-DEV, 2026-12-18: 0x137840 to 0x137842
+                // have health but neither `Civ` nor `Human`), and so
+                // read as no civilian and had no meter (#1641).
                 if n.civ_label.is_none()
                     && let Some(o) = n.spawn.and_then(|g| w.objects.get(&g))
                 {
-                    n.civ_label = Some(o.all_labels().contains(&civ));
+                    let labels = o.all_labels();
+                    if !labels.is_empty() {
+                        n.civ_label = Some(labels.contains(&civ));
+                    }
                 }
             }
         }

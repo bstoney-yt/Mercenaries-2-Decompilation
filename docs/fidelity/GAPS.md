@@ -1887,6 +1887,14 @@ radio may take over from, and the next song as one ends. Not as the 360's:
   counter shows the weapon her switch chose, else the seat's first, where
   the 360 also adds the clips of weapons linked under it.
 
+**Civilians hit (#1641, 2026-12-18)**:
+- Inferred: a civilian killed outright still reports the casualty and spreads the 10 m panic (`npc.rs` `civilian_casualty`). The 360 runs the meter before the health (0x82289650: 0x822D9990 at 0x82289A24, health at 0x82289CE0), so the kill reaches the meter; whether the pedestrian brain's `FakeDead` (0x82301990, its own max(40, health) meter) still starts on the hit that killed them is not traced. The dead are not knocked down.
+- Inferred: a person's `Civ` label is read only from a scripts' object that carries labels; a spawner's person stands on the spawner's object, which has none, and falls back to "no faction, no soldier" (`mission.rs`). The 360 reads the person's own object (table 0x83653C4C); the port has no object of its own for them.
+- Open: whether the 360 charges a killed civilian twice (the meter's `ResolveCivCasualty` and the faction manager's `ObjectDeath` "civ && human"). In the port the scripts' objects of spawned people and passers-by carry no `Civ`/`Human` labels, so only the meter's call charges.
+- Not ported: civilians' voice. The damage chatter (0x822882C0, 50 m: 0xF4434ADE hurt, 0x8AE3D3BD killed), `Impact` (0xA9FC5F87, 0x823052A0) and the shot cue (0x937AB3BB, 0x82305438) are not voiced; `CHATTER_TEMPLATES` holds the armies' only. Which civilian lines they play (0x82253960 and on) is not looked up.
+- Not ported: the forced/unforced order of `AIPed_AlertNear` (0x82304D28). Its decompile reads as unforced alerts working only within 10 s after a forced one, the opposite of the port's `panic_block` and civilians.md; not confirmed at instruction level.
+- Placed civilians the layers hold for the scripts (`held`) never panic (`can_panic`); the 360 gives the pedestrian brain to population kind 3 only (0x822F9F38), so this is taken as faithful, not traced for layer-placed people.
+
 ## Closed
 
 None yet.

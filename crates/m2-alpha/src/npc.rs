@@ -3170,14 +3170,22 @@ impl Npc {
             return;
         }
         self.civ_meter -= damage;
-        if self.civ_meter >= 1.0 || self.hp <= 0.0 {
+        if self.civ_meter >= 1.0 {
             return;
         }
-        self.casualty_down = true;
+        // The 360's damage handler runs the meter (0x822D9990, called at
+        // 0x82289A24) before it takes the health (0x82289CE0), so a
+        // killing hit counts too: the casualty goes to the scripts and
+        // the panic spreads. Only the living are knocked down and get up
+        // to run (inferred: whether `FakeDead` still starts on the hit
+        // that killed them is open, GAPS.md).
         self.casualty = true;
         let at = self.character.position;
         self.casualty_at = Some(at);
-        self.fake_dead = Some(at - push.with_y(0.0).normalize_or_zero());
+        if self.hp > 0.0 {
+            self.casualty_down = true;
+            self.fake_dead = Some(at - push.with_y(0.0).normalize_or_zero());
+        }
     }
 
     /// Takes `damage`; at no health left, falls: true if it killed.
@@ -17812,6 +17820,76 @@ pub(crate) mod tests {
         s.soldier = true;
         s.hurt(200.0, Vec3::ZERO);
         assert!(s.down.is_none() && !s.casualty_down);
+    }
+
+    /// #1641: the 360 runs the casualty meter before it takes the health
+    /// (0x82289650: 0x82289A24, then 0x82289CE0), so a civilian of 100
+    /// health killed by her is a casualty for the scripts and those
+    /// within 10 m panic; a hit that doesn't kill only lowers the meter.
+    /// The dead are not knocked down and don't get up to run.
+    #[test]
+    fn a_civilian_killed_is_a_casualty_and_those_near_panic() {
+        let civ = |x: f32| {
+            let mut n = Npc::new(
+                0,
+                &rig(),
+                Vec3::new(x, 0.0, 0.0),
+                0.0,
+                Brain::Post { facing: 0.0 },
+                Some(4),
+            );
+            n.hp = 100.0;
+            n.soldier = false;
+            n.faction = None;
+            n
+        };
+        let mut people = People {
+            npcs: vec![civ(0.0), civ(6.0), civ(25.0)],
+            ..Default::default()
+        };
+        // A round that doesn't kill: the meter goes down, no casualty.
+        people.npcs[0].hurt(30.0, Vec3::ZERO);
+        assert_eq!(people.npcs[0].civ_meter, 70.0);
+        assert!(people.npcs[0].alive && !people.npcs[0].casualty);
+        // The rest of it kills: a casualty, though dead.
+        assert!(people.npcs[0].hurt(80.0, Vec3::new(0.0, 0.0, 3.0)));
+        let n = &people.npcs[0];
+        assert!(!n.alive && n.casualty && n.hurt_by_her);
+        assert!(!n.casualty_down && n.fake_dead.is_none());
+        people.casualties_down(&mut m2_game::script_math::EngineRng::default());
+        assert!(people.npcs[0].down.is_none());
+        people.spread_casualty_panic();
+        assert!(people.npcs[1].flees(), "6 m off: panics");
+        assert!(!people.npcs[2].flees(), "25 m off: calm");
+        // Reported once: the mission takes it.
+        assert!(std::mem::take(&mut people.npcs[0].casualty));
+        people.npcs[0].hurt(50.0, Vec3::ZERO);
+        assert!(
+            !people.npcs[0].casualty,
+            "hit again dead: no second casualty"
+        );
+    }
+
+    /// A civilian killed by one hit (a passer-by shot point blank, 0xF1
+    /// entities) is a casualty with no labels to read: no faction, no
+    /// soldier.
+    #[test]
+    fn a_passer_by_killed_outright_is_a_casualty() {
+        let mut n = Npc::new(
+            0,
+            &rig(),
+            Vec3::ZERO,
+            0.0,
+            Brain::Post { facing: 0.0 },
+            Some(4),
+        );
+        n.spawn = Some(m2_engine::world::WALKER_BASE + 3);
+        n.hp = 100.0;
+        n.soldier = false;
+        n.faction = None;
+        assert!(n.civ_label.is_none());
+        assert!(n.hurt(150.0, Vec3::ZERO));
+        assert!(n.casualty);
     }
 
     /// A path spawner's person starts on its route's curve: at the ends
