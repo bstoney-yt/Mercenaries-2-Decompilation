@@ -2620,10 +2620,7 @@ impl WgpuBackend {
                 let Some(caster) = &d.caster else {
                     continue;
                 };
-                // Out of this cascade, or too small in it to show.
-                if let Some((centre, radius)) = caster.sphere
-                    && (radius < cascades.texels[i] * 2.0 || !cascades.touches(i, centre, radius))
-                {
+                if !cascades.casts_into(i, caster.sphere) {
                     continue;
                 }
                 if pipeline_now != Some(&caster.pipeline) {
