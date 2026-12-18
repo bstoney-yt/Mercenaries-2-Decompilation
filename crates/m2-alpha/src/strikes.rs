@@ -397,6 +397,9 @@ impl Jet {
 /// The port does not read a plane's physics record, so every flyby uses
 /// it.
 const FLYBY_SIZE: f32 = 10.0;
+/// The spacing of the samples [`raised_mark`] takes, metres (the port's
+/// own choice).
+const MARK_GRID: f32 = 0.5;
 
 /// `to` raised to clear what is there, for a plane of `size`: at least
 /// the ground plus half its size, and over every object within half its
@@ -405,18 +408,16 @@ const FLYBY_SIZE: f32 = 10.0;
 /// surface at a point, ground or object.
 ///
 /// Inferred: the 360 walks the objects within half the size; the port
-/// samples the highest surface at the mark and at eight points half the
-/// size round it, which finds the same tops for anything as wide as the
-/// gaps between them.
+/// samples the highest surface on a grid of [`MARK_GRID`] over the disc
+/// of half the size round the mark (about 300 rays for a 10 m plane,
+/// once a flyby). Anything narrower than the grid can still be missed.
 fn raised_mark(to: Vec3, size: f32, top: impl Fn(f32, f32) -> Option<f32>) -> Vec3 {
     let half = size * 0.5;
-    let ring = (0..8).map(|i| {
-        let a = i as f32 * std::f32::consts::FRAC_PI_4;
-        (to.x + a.sin() * half, to.z + a.cos() * half)
-    });
-    let y = std::iter::once((to.x, to.z))
-        .chain(ring)
-        .filter_map(|(x, z)| top(x, z))
+    let n = (half / MARK_GRID).ceil() as i32;
+    let y = (-n..=n)
+        .flat_map(|i| (-n..=n).map(move |k| (i as f32 * MARK_GRID, k as f32 * MARK_GRID)))
+        .filter(|(dx, dz)| dx * dx + dz * dz <= half * half)
+        .filter_map(|(dx, dz)| top(to.x + dx, to.z + dz))
         .fold(to.y, |y, h| y.max(h + half));
     Vec3::new(to.x, y, to.z)
 }
@@ -1115,6 +1116,19 @@ mod tests {
             }
             let (_, mark) = s.arrived[0];
             assert!((mark.y - (60.0 + FLYBY_SIZE * 0.5)).abs() < 1e-3, "{mark}");
+            // A 1.5 m pole 3.5 m off the mark, between where a ring of
+            // samples would look, still raises it.
+            let mut p = world();
+            p.add_static(
+                StaticKey::Object(2),
+                &CollisionShape::cuboid(Vec3::new(0.75, 40.0, 0.75)),
+                Vec3::new(-200.0 + 3.5 * 0.38, 40.0, -100.0 + 3.5 * 0.92),
+                Quat::IDENTITY,
+            );
+            p.step(DT);
+            let mut s = flyby([0.0, 40.0, -300.0], [-200.0, 40.0, -100.0], 120.0);
+            s.step(&p, DT);
+            assert!((s.jets[0].to.y - 85.0).abs() < 1e-3, "{}", s.jets[0].to);
             // Over open ground at 40 m it stays at 40 m.
             let mut s = flyby([0.0, 40.0, -300.0], [-200.0, 40.0, -100.0], 120.0);
             s.step(&physics, DT);
