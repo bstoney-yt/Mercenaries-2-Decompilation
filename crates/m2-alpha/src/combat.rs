@@ -5262,8 +5262,12 @@ impl Combat {
             self.pilots_fire(f, dt);
         }
         // Fire fires the gun chosen with the switch: the main gun, or the
-        // machine gun (as Aim does too).
-        let mg = self.vehicle_gun == 1;
+        // machine gun (as Aim does too). A seat with one gun fires it
+        // wherever the switch stands.
+        let vehicle = f.player.driving.and_then(|i| f.vehicles.get(i));
+        let mg = vehicle.map_or(self.vehicle_gun, |v| {
+            v.switched_gun(self.seat, self.vehicle_gun)
+        }) == 1;
         // A passenger, or a gunner whose seat has no weapon, fires nothing.
         let armed = self.seat != NO_GUN;
         // The driver's guns (a tank's cannon and the machine gun beside
@@ -7411,6 +7415,12 @@ impl Combat {
             .find(|m| m.seat == seat && m.priority == priority)
             .cloned()?;
         let gap = m.weapon.gap();
+        // Her shot takes a round from its clip, and an empty clip fires
+        // nothing ([`crate::scene::ParkedVehicle::take_round`]).
+        if goal.is_none() && !f.vehicles.get_mut(i)?.take_round(&m.weapon) {
+            return Some(gap);
+        }
+        let v = f.vehicles.get(i)?;
         let (Some(id), false) = (v.id, v.wrecked) else {
             return Some(gap);
         };
@@ -11888,6 +11898,7 @@ mod tests {
             fake_wheels: None,
             fired: 0,
             mg_fired: 0,
+            mount_fired: Vec::new(),
             damage: 0.0,
             hit: 0.0,
             parts: None,
@@ -13146,6 +13157,7 @@ mod tests {
             fake_wheels: None,
             fired: 0,
             mg_fired: 0,
+            mount_fired: Vec::new(),
             damage: 0.0,
             hit: 0.0,
             parts: None,
@@ -13203,6 +13215,7 @@ mod tests {
             fake_wheels: None,
             fired: 0,
             mg_fired: 0,
+            mount_fired: Vec::new(),
             damage: 0.0,
             hit: 0.0,
             parts: None,
@@ -13713,6 +13726,7 @@ mod tests {
             fake_wheels: None,
             fired: 0,
             mg_fired: 0,
+            mount_fired: Vec::new(),
             damage: 0.0,
             hit: 0.0,
             parts: None,
@@ -13800,6 +13814,7 @@ mod tests {
             fake_wheels: None,
             fired: 0,
             mg_fired: 0,
+            mount_fired: Vec::new(),
             damage: 0.0,
             hit: 0.0,
             parts: None,
@@ -13930,6 +13945,7 @@ mod tests {
             fake_wheels: None,
             fired: 0,
             mg_fired: 0,
+            mount_fired: Vec::new(),
             damage: 0.0,
             hit: 0.0,
             parts: None,
@@ -14027,6 +14043,7 @@ mod tests {
                 fake_wheels: None,
                 fired: 0,
                 mg_fired: 0,
+                mount_fired: Vec::new(),
                 damage: 0.0,
                 hit: 0.0,
                 parts: None,
@@ -14074,6 +14091,152 @@ mod tests {
     }
 
     #[test]
+    fn the_gunner_seat_counts_its_guns_rounds_and_stops_when_dry() {
+        use m2_engine::tuning::VehicleTuning;
+        use m2_engine::weapons::{Ammo, Mounted, WeaponSpec};
+        let gun = |template: u32, clip: u32, blast: bool| WeaponSpec {
+            template,
+            name: format!("gun {template}"),
+            model: None,
+            class: None,
+            clip_name: None,
+            semi: false,
+            rate_of_fire: 450.0,
+            aim_ai: 15f32.to_radians(),
+            clip,
+            reserve_clips: 0,
+            pellets: 1,
+            rounds_per_reload: 0,
+            scatter: 0.0,
+            ammo: Ammo {
+                template: template + 100,
+                velocity: 400.0,
+                max_velocity: 0.0,
+                human_boost: 1.0,
+                gravity: 0.0,
+                damage: 10.0,
+                damage_min: 10.0,
+                falloff: (0.0, 0.0),
+                dropoff: 0.0,
+                hero: 1.0,
+                key: None,
+                blast: blast.then_some(m2_engine::weapons::Blast {
+                    template: 1,
+                    radius: 2.0,
+                    damage: 40.0,
+                    min_damage: 0.0,
+                    max_force: 0.0,
+                    key: None,
+                    detail: 0,
+                    arc: 0.0,
+                }),
+                timer: None,
+                timer_blast: None,
+                homing: None,
+                model: None,
+                sticky: false,
+                noise: None,
+            },
+            lock_on: None,
+            seeker: None,
+            pickup: None,
+            feel: Default::default(),
+            hint: None,
+            ui: None,
+            assist: None,
+            camera: None,
+            scope: None,
+        };
+        let gunner = m2_assets::name_hash("seat_gunner");
+        let mounted = |seat, priority, weapon| Mounted {
+            seat,
+            priority,
+            weapon,
+            nodes: vec![Some(0)],
+        };
+        let driver = m2_assets::name_hash("seat_driver");
+        let mut spec = crate::npc::tests::tank(VehicleTuning::default());
+        // Its driver's seat mounts nothing; the gunner's a 3-round gun and
+        // an endless launcher.
+        spec.armed = vec![
+            mounted(gunner, 0, gun(1, 3, false)),
+            mounted(gunner, 1, gun(2, 5, true)),
+        ];
+        let mut v = ParkedVehicle {
+            spec,
+            model: crate::npc::tests::empty_model(),
+            id: None,
+            wrecked: false,
+            guid: None,
+            spot: None,
+            crew: Vec::new(),
+            turret: 0.0,
+            hijack_nodes: Vec::new(),
+            door_turns: Vec::new(),
+            gun: 0.0,
+            aims: Vec::new(),
+            rolled: 0.0,
+            fake_wheels: None,
+            fired: 0,
+            mg_fired: 0,
+            mount_fired: Vec::new(),
+            damage: 0.0,
+            hit: 0.0,
+            parts: None,
+            loose: Vec::new(),
+            debris_thrown: false,
+            gone: false,
+        };
+        assert_eq!(armed_seats(&v), vec![driver, gunner]);
+        let mg = v.spec.armed[0].weapon.clone();
+        let launcher = v.spec.armed[1].weapon.clone();
+        // The HUD counts her seat's gun of the switch's choice, else its
+        // first; the driver's seat here has none.
+        assert_eq!(
+            v.seat_rounds(1, 0).map(|(w, n)| (w.template, n)),
+            Some((1, 3))
+        );
+        assert_eq!(
+            v.seat_rounds(1, 7).map(|(w, n)| (w.template, n)),
+            Some((1, 3))
+        );
+        assert_eq!(v.seat_rounds(1, 1), None);
+        assert_eq!(v.seat_rounds(0, 0), None);
+        // The switch picks the second gun of a seat with two, and leaves a
+        // seat with one on it; a tank's driver has both.
+        assert_eq!(v.switched_gun(1, 1), 1);
+        assert_eq!(v.switched_gun(0, 1), 1);
+        let second = v.spec.armed.pop().unwrap();
+        assert_eq!(v.switched_gun(1, 1), 0);
+        assert_eq!(v.seat_rounds(1, 1).map(|(_, n)| n), Some(3));
+        v.spec.armed.push(second);
+        // Three shots take its three rounds; the fourth doesn't fire.
+        assert!((0..3).all(|_| v.take_round(&mg)));
+        assert_eq!(v.seat_rounds(1, 0).map(|(_, n)| n), Some(0));
+        assert!(!v.take_round(&mg));
+        // On a tank that gun is also the one the driver's switch fires
+        // beside the cannon: one clip, whichever seat fires it.
+        assert_eq!(v.machine_gun().map(|(w, n)| (w.template, n)), Some((1, 0)));
+        assert_eq!(v.mg_fired, 3);
+        // The launcher's rounds aren't counted: it always fires.
+        assert!((0..10).all(|_| v.take_round(&launcher)));
+        assert_eq!(v.rounds_of(&launcher), None);
+        // A second gun of the gunner's keeps its own count, and an
+        // ammunition pickup fills it with the rest.
+        v.spec.armed.push(mounted(gunner, 2, gun(3, 2, false)));
+        let second = v.spec.armed[2].weapon.clone();
+        assert!((0..2).all(|_| v.take_round(&second)));
+        assert!(!v.take_round(&second));
+        assert_eq!(v.mg_fired, 3);
+        v.fired = 1;
+        v.rearm();
+        assert_eq!(v.fired, 0);
+        assert_eq!(v.rounds_of(&mg), Some(3));
+        assert_eq!(v.rounds_of(&second), Some(2));
+        assert!(v.take_round(&second));
+    }
+
+    #[test]
     fn a_tank_fires_no_more_shells_than_its_cannon_carries() {
         use m2_engine::tuning::{GunTuning, RoundScale, VehicleTuning};
         let mut physics = ground();
@@ -14114,6 +14277,7 @@ mod tests {
             fake_wheels: None,
             fired: 0,
             mg_fired: 0,
+            mount_fired: Vec::new(),
             damage: 0.0,
             hit: 0.0,
             parts: None,
@@ -15554,6 +15718,7 @@ mod tests {
             rolled: 0.0,
             fired: 0,
             mg_fired: 0,
+            mount_fired: Vec::new(),
             damage: 0.0,
             hit: 0.0,
             parts: None,

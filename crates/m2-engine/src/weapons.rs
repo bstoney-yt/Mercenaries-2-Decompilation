@@ -1514,6 +1514,49 @@ pub fn machine_gun(armed: &[Mounted]) -> MachineGun<'_> {
     }
 }
 
+/// Whether the player's shots from mounted weapon `w` come out of its
+/// clip, so that it runs dry and the HUD counts it down: a bullet gun
+/// ([`Flight::Round`]) with an `iClipSize` (the AMX-30's `Mounted Heavy
+/// MG (Tank) (VZ)`: 300, no reserve).
+///
+/// From the 360 code: hand and vehicle guns share one shot loop
+/// (`Gun_ShotLoop` 0x82283A10), which takes one round from the weapon's
+/// clip a shot and fires only while one is left. Kept to bullet guns as
+/// [`machine_gun`] is: the launchers' and missiles' clips (one missile a
+/// pod, no reserve) must refill somehow on the 360, which is not decoded,
+/// so they still fire without end (see `docs/fidelity/GAPS.md`).
+pub fn counts_rounds(w: &WeaponSpec) -> bool {
+    w.flight() == Flight::Round && w.clip > 0
+}
+
+/// The weapon models a vehicle armed with `armed` carries at its
+/// hardpoints: each model node and the weapon model drawn there, each
+/// node once, in the order its seats list them.
+///
+/// From the template data: a vehicle's `PhysicalLink`ed weapon is an
+/// object of its own whose template names its own model (the AMX-30's
+/// `Mounted Heavy MG (Tank) (VZ)` names a 5-segment model, and the tank's
+/// model has no geometry at or under that hardpoint). From the 360 code:
+/// a link record gives the linked template, a hardpoint and a position
+/// (`Comp_ReadSlow_PhysicalLink` 0x823E9000), and linked objects are
+/// placed on their parent's posed bones (`LinkPlace_Children` 0x8225D6E8,
+/// `LookAt_TargetXform` 0x8241E7C8), so a gun on a turret or ring turns
+/// with it.
+pub fn mount_models(armed: &[Mounted]) -> Vec<(usize, u32)> {
+    let mut out: Vec<(usize, u32)> = Vec::new();
+    for m in armed {
+        let Some(model) = m.weapon.model else {
+            continue;
+        };
+        for node in m.nodes.iter().flatten() {
+            if !out.iter().any(|(n, _)| n == node) {
+                out.push((*node, model));
+            }
+        }
+    }
+    out
+}
+
 /// Every weapon the database names.
 #[derive(Clone, Debug, Default)]
 pub struct Arms {
@@ -1565,6 +1608,20 @@ impl Arms {
             .chain(self.throwables.values().filter_map(|t| t.model))
             .chain(self.throwables.values().filter_map(|t| t.ammo.model))
             .chain(self.throwables.values().filter_map(|t| t.detonator_model))
+            .collect();
+        m.sort_unstable();
+        m.dedup();
+        m
+    }
+
+    /// Every model a vehicle's mounted weapons carry ([`mount_models`]),
+    /// each once, lowest first.
+    pub fn mounted_models(&self) -> Vec<u32> {
+        let mut m: Vec<u32> = self
+            .armaments
+            .values()
+            .flat_map(|a| a.mounts.iter())
+            .filter_map(|mount| self.weapons.get(&mount.weapon)?.model)
             .collect();
         m.sort_unstable();
         m.dedup();
@@ -2382,6 +2439,57 @@ mod tests {
         assert_eq!(machine_gun(&armed), MachineGun::Mounted(&bullet.weapon));
         assert_eq!(machine_gun(&[cannon, missile]), MachineGun::Unmounted);
         assert_eq!(machine_gun(&[]), MachineGun::StandIn);
+    }
+
+    // The AMX-30's cupola gun: a bullet gun with a 300-round clip counts
+    // its rounds; a missile pod, a cannon and a gun without a clip don't.
+    #[test]
+    fn her_mounted_bullet_guns_with_a_clip_count_their_rounds() {
+        let mut mg = mount(1, ammo(6.0, 3.0, (15.0, 50.0)), false).weapon;
+        mg.clip = 300;
+        assert!(counts_rounds(&mg));
+        let endless = WeaponSpec {
+            clip: 0,
+            ..mg.clone()
+        };
+        assert!(!counts_rounds(&endless));
+        let missile = mount(3, ammo(100.0, 100.0, (0.0, 0.0)), true).weapon;
+        assert!(!counts_rounds(&missile));
+        let shell = Ammo {
+            blast: Some(Blast {
+                template: 9,
+                radius: 2.0,
+                damage: 40.0,
+                min_damage: 0.0,
+                max_force: 0.0,
+                key: None,
+                detail: 0,
+                arc: 0.0,
+            }),
+            ..ammo(40.0, 40.0, (0.0, 0.0))
+        };
+        assert!(!counts_rounds(&mount(2, shell, false).weapon));
+    }
+
+    // A weapon with a model is drawn at each hardpoint node it fires from,
+    // each node once (a second seat listing the same gun adds none); one
+    // without a model, or whose node the vehicle's model lacks, adds none.
+    #[test]
+    fn a_vehicles_weapon_models_stand_at_their_hardpoints() {
+        let mut gun = mount(1, ammo(6.0, 3.0, (15.0, 50.0)), false);
+        gun.weapon.model = Some(0xbb03_4506);
+        gun.nodes = vec![Some(94)];
+        let mut again = gun.clone();
+        again.seat = 2;
+        let mut pods = mount(2, ammo(6.0, 3.0, (15.0, 50.0)), false);
+        pods.weapon.model = Some(0x1234);
+        pods.nodes = vec![Some(10), None, Some(12)];
+        let bare = mount(3, ammo(6.0, 3.0, (15.0, 50.0)), false);
+        assert_eq!(
+            mount_models(&[gun, again, bare, pods]),
+            vec![(94, 0xbb03_4506), (10, 0x1234), (12, 0x1234)]
+        );
+        assert!(mount_models(&[]).is_empty());
     }
 
     // The carbine round (360 code): 6 out to 15 m, 0.1 less a metre past

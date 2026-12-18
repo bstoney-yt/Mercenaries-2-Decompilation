@@ -3704,7 +3704,7 @@ impl Game {
                     let v = &mut scene.vehicles[i];
                     match take {
                         m2_engine::pickup::VehicleTake::Repair => v.damage = 0.0,
-                        m2_engine::pickup::VehicleTake::Rearm => (v.fired, v.mg_fired) = (0, 0),
+                        m2_engine::pickup::VehicleTake::Rearm => v.rearm(),
                     }
                     eprintln!("pickup: her vehicle takes a {take:?}");
                 }
@@ -10000,6 +10000,7 @@ mod tests {
                 fake_wheels: None,
                 fired: 0,
                 mg_fired: 0,
+                mount_fired: Vec::new(),
                 damage: 0.0,
                 hit: 0.0,
                 parts: None,
@@ -10081,6 +10082,7 @@ mod tests {
             rolled: 0.0,
             fired: 0,
             mg_fired: 0,
+            mount_fired: Vec::new(),
             damage: 0.0,
             hit: 0.0,
             parts: None,
@@ -10140,6 +10142,7 @@ mod tests {
             fake_wheels: None,
             fired: 0,
             mg_fired: 0,
+            mount_fired: Vec::new(),
             damage: 0.0,
             hit: 0.0,
             parts: None,
