@@ -887,7 +887,7 @@ mod fuse_tests {
                 |from: Vec3, way: Vec3, len: f32| {
                     casts.push(len);
                     // The ground under a downward ray.
-                    (way.y < 0.0 && from.y - ground_at <= len).then(|| from.y - ground_at)
+                    (way.y < 0.0 && from.y - ground_at <= len).then_some(from.y - ground_at)
                 },
                 no_ground,
             );
