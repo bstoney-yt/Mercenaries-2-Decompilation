@@ -161,6 +161,8 @@ pub struct RoadTraffic {
     plans: HashMap<u32, Option<(usize, bool)>>,
     /// Whether a car held at a junction has been logged.
     held_logged: bool,
+    /// What the junction check reads ([`JunctionStats`]).
+    pub stats: JunctionStats,
     /// The bridge and elevated-freeway pieces whose going closes roads
     /// ([`m2_engine::dynamic_road`]), by entity, and those gone.
     dynamic: HashMap<u32, Piece>,
@@ -173,6 +175,19 @@ pub struct RoadTraffic {
     people_timers: m2_engine::population::PeopleTimers,
     people_turn: u32,
     walkers_made: u32,
+}
+
+/// Counts for the junction check (`--junctions`): the cars a junction's
+/// control slowed or stopped, by kind; the ways a car could not take for
+/// a closed road; and the cars that drove onto a closed road (which must
+/// stay none).
+#[derive(Debug, Default)]
+pub struct JunctionStats {
+    pub held_by_light: HashSet<u32>,
+    pub stopped_by_light: HashSet<u32>,
+    pub held_by_yield: HashSet<u32>,
+    pub turned_from_closed: u32,
+    pub onto_closed: Vec<(u32, u32)>,
 }
 
 /// A place for one to come out ([`RoadTraffic::places_on`]): the road,
@@ -282,6 +297,44 @@ impl RoadTraffic {
     /// The dynamic-road pieces, by entity.
     pub fn dynamic_pieces(&self) -> impl Iterator<Item = u32> + '_ {
         self.dynamic.keys().copied()
+    }
+
+    /// Each dynamic-road piece not yet gone: its entity, where it stands
+    /// and the roads its going would close.
+    pub fn standing_pieces(&self) -> Vec<(u32, Vec3, Vec<u32>)> {
+        let mut v: Vec<_> = self
+            .dynamic
+            .values()
+            .filter(|p| !self.gone.contains(&p.entity))
+            .map(|p| (p.entity, p.at, p.closes()))
+            .collect();
+        v.sort_by_key(|p| p.0);
+        v
+    }
+
+    /// The junctions a traffic light has entered: where each stands and
+    /// its light timer's phase.
+    pub fn lit_junctions(&self) -> Vec<(Vec3, usize)> {
+        let mut out: Vec<(Vec3, usize)> = self
+            .flow
+            .timers
+            .iter()
+            .filter_map(|(&j, t)| Some((self.arms.get(j)?.at, t.phase)))
+            .collect();
+        out.sort_by(|a, b| a.0.x.total_cmp(&b.0.x).then(a.0.z.total_cmp(&b.0.z)));
+        out
+    }
+
+    /// Whether road `road` (entity) is closed.
+    pub fn is_closed(&self, road: u32) -> bool {
+        self.flow.closed.contains(&road)
+    }
+
+    /// The road (entity) each road car is on now.
+    pub fn car_roads<'a>(&'a self, roads: &'a [Road]) -> impl Iterator<Item = (u32, u32)> + 'a {
+        self.cars
+            .iter()
+            .filter_map(|(&e, c)| Some((e, roads.get(c.road)?.entity)))
     }
 
     /// What vehicle list `id` sends onto the roads: its entries that are
@@ -913,6 +966,13 @@ impl RoadTraffic {
                             None => self.plan(car, roads),
                         };
                         car = self.take(car, way, roads);
+                        let now = roads[car.road].entity;
+                        if self.flow.closed.contains(&now) {
+                            eprintln!(
+                                "junction check: car {entity:#x} drove onto closed road {now:#x}"
+                            );
+                            self.stats.onto_closed.push((entity, now));
+                        }
                     }
                 }
             }
@@ -997,6 +1057,21 @@ impl RoadTraffic {
                 let held = self.flow.speed(c, entity, r.entity, Some(to), want, |m| {
                     road_driver::near_end(remaining, length, m)
                 });
+                if held < want {
+                    let stats = &mut self.stats;
+                    match self.flow.controls[c].kind {
+                        flow_control::Kind::TrafficLight => {
+                            stats.held_by_light.insert(entity);
+                            if held == 0.0 {
+                                stats.stopped_by_light.insert(entity);
+                            }
+                        }
+                        flow_control::Kind::Yield | flow_control::Kind::YieldT => {
+                            stats.held_by_yield.insert(entity);
+                        }
+                        flow_control::Kind::StopSign => {}
+                    }
+                }
                 if held < want && !self.held_logged {
                     self.held_logged = true;
                     eprintln!(
@@ -1228,12 +1303,17 @@ impl RoadTraffic {
         let may = self.flow.may_turn(r.entity, car.forward);
         let turn = may && self.roll() < flow_control::TURN_CHANCE;
         let arms = &self.arms[j];
-        for code in flow_control::turn_order(turn, true) {
+        let mut passed_closed = false;
+        let mut way = None;
+        'codes: for code in flow_control::turn_order(turn, true) {
             for (k, &(road, port)) in arms.arms.iter().enumerate() {
                 if k == entry
                     || flow_control::turn_code(arms.heading(entry), arms.heading(k)) != code
-                    || self.flow.closed.contains(&road)
                 {
+                    continue;
+                }
+                if self.flow.closed.contains(&road) {
+                    passed_closed = true;
                     continue;
                 }
                 let Some(&i) = self.by_entity.get(&road) else {
@@ -1245,10 +1325,14 @@ impl RoadTraffic {
                 }
                 let first = flat(other.points[0] - port).length();
                 let last = flat(other.points[other.points.len() - 1] - port).length();
-                return Some((i, first <= last));
+                way = Some((i, first <= last));
+                break 'codes;
             }
         }
-        None
+        if passed_closed {
+            self.stats.turned_from_closed += 1;
+        }
+        way
     }
 
     /// Onto the way picked ([`RoadTraffic::plan`]), or back the way it
