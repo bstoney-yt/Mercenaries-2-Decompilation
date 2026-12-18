@@ -3180,15 +3180,10 @@ impl Npc {
         self.fake_dead = Some(at - push.with_y(0.0).normalize_or_zero());
     }
 
-    /// Takes `damage`; at no health left, falls: true if it killed.
-    /// `push` (m/s) shoves the body if it kills or is dead already. A
-    /// follower's death logs what killed them: the damage, the hit, and
-    /// the code that dealt it (its caller), so a hostage's loss can be
-    /// traced (OilCon002, nightly 2026-11-26).
-    #[track_caller]
     /// Hurt by something that is nobody's (a falling piece: its damage
     /// event names the piece, not her): as [`Npc::hurt`], leaving who hurt
     /// them, their alert and their hit as they were.
+    #[track_caller]
     pub fn hurt_by_nobody(&mut self, damage: f32) -> bool {
         let (by_her, killed_by_her, alert, hit) =
             (self.hurt_by_her, self.killed_by_her, self.alert, self.hit);
@@ -3200,6 +3195,12 @@ impl Npc {
         killed
     }
 
+    /// Takes `damage`; at no health left, falls: true if it killed.
+    /// `push` (m/s) shoves the body if it kills or is dead already. A
+    /// follower's death logs what killed them: the damage, the hit, and
+    /// the code that dealt it (its caller), so a hostage's loss can be
+    /// traced (OilCon002, nightly 2026-11-26).
+    #[track_caller]
     pub fn hurt(&mut self, damage: f32, push: Vec3) -> bool {
         let by = std::panic::Location::caller();
         let clips = self.clips;

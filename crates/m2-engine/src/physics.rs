@@ -123,12 +123,24 @@ pub const ROLL_REST: f32 = 0.05;
 
 /// Puts a collider into `world` (on `parent`'s body), its contacts' friction
 /// mixed as Havok mixes it ([`HavokFriction`]).
+///
+/// Only goods are in their group ([`CARGO`]). A collider made without groups
+/// is in every one, so a load bed ([`BED`]), which meets that group alone,
+/// met every rock, wall and stretch of ground as a second hull: the El
+/// Grande run into the rock by OilCon020's pickup was thrown back at up to
+/// 23 m/s, loaded or empty (2026-12-18). Goods still land on what is taken
+/// out of their group: their own filter lets its other groups in.
 fn insert_collider(
     world: &mut r::PhysicsWorld,
     collider: impl Into<r::Collider>,
     parent: Option<r::RigidBodyHandle>,
 ) -> r::ColliderHandle {
     let mut collider = collider.into();
+    let mut groups = collider.collision_groups();
+    if groups.memberships != CARGO {
+        groups.memberships.remove(CARGO);
+        collider.set_collision_groups(groups);
+    }
     collider.set_active_hooks(collider.active_hooks() | r::ActiveHooks::MODIFY_SOLVER_CONTACTS);
     world.insert_collider(collider, parent)
 }
@@ -14870,6 +14882,99 @@ mod tests {
         // Rearward at least half a metre, held by the tailgate.
         assert!(on.z < -1.5, "{on}");
         assert!(on.z > -2.2 && on.y > y(on.z), "{on}");
+    }
+
+    /// A bed for [`car`]: a floor 1 m up, 2 m wide, its tail 1.5 m out
+    /// behind the hull, where nothing else of the car reaches.
+    fn long_bed() -> CollisionShape {
+        let v = [
+            Vec3::new(-1.0, 1.0, -4.0),
+            Vec3::new(1.0, 1.0, -4.0),
+            Vec3::new(1.0, 1.0, -0.2),
+            Vec3::new(-1.0, 1.0, -0.2),
+        ];
+        CollisionShape::mesh(&v, &[[0, 2, 1], [0, 3, 2]]).unwrap()
+    }
+
+    // An empty truck's bed is no hull: a fixed mesh, a fixed box and the
+    // ground all pass through it (OilCon020's truck was thrown off a rock
+    // its bed met, 2026-12-18).
+    #[test]
+    fn an_empty_bed_meets_nothing_fixed() {
+        let mut p = ready();
+        let id = p.add_vehicle(&car(), Vec3::new(0.0, 0.1, 0.0), 0.0);
+        assert!(p.add_bed(id, &long_bed()));
+        let wall = [
+            Vec3::new(-3.0, 0.5, -3.6),
+            Vec3::new(3.0, 0.5, -3.6),
+            Vec3::new(3.0, 2.0, -3.6),
+            Vec3::new(-3.0, 2.0, -3.6),
+        ];
+        let mesh = CollisionShape::mesh(&wall, &[[0, 1, 2], [0, 2, 3]]).unwrap();
+        p.add_static(StaticKey::Object(7), &mesh, Vec3::ZERO, Quat::IDENTITY);
+        let block = CollisionShape::cuboid(Vec3::new(3.0, 0.2, 0.2));
+        let at = Vec3::new(0.0, 1.1, -3.8);
+        p.add_static(StaticKey::Object(8), &block, at, Quat::IDENTITY);
+        let chassis = p.vehicles[id.0].as_ref().unwrap().controller.chassis;
+        for _ in 0..120 {
+            p.drive(id, VehicleControls::default());
+            p.step(DT);
+            let w = &p.world;
+            let bed = w.bodies[chassis]
+                .colliders()
+                .iter()
+                .copied()
+                .find(|&c| w.colliders[c].collision_groups().memberships == BED)
+                .unwrap();
+            assert_eq!(w.narrow_phase.contact_pairs_with(bed).count(), 0);
+        }
+        let place = p.vehicle_transform(id).unwrap().w_axis;
+        assert!(place.x.abs() < 0.1 && place.z.abs() < 0.1, "{place}");
+    }
+
+    // Goods still rest on a bed, on the ground (a fixed mesh), on a fixed
+    // box and on each other.
+    #[test]
+    fn goods_rest_on_a_bed_the_ground_and_each_other() {
+        let mut p = ready();
+        let id = p.add_vehicle(&car(), Vec3::new(0.0, 0.1, 0.0), 0.0);
+        let parked = VehicleControls {
+            parked: true,
+            ..VehicleControls::default()
+        };
+        for _ in 0..120 {
+            p.drive(id, parked);
+            p.step(DT);
+        }
+        assert!(p.add_bed(id, &long_bed()));
+        let place = p.vehicle_transform(id).unwrap();
+        let block = CollisionShape::cuboid(Vec3::new(1.0, 0.5, 1.0));
+        let at = Vec3::new(12.0, 0.5, 0.0);
+        p.add_static(StaticKey::Object(8), &block, at, Quat::IDENTITY);
+        let piece = LoosePiece::block(None, Vec3::ZERO, Vec3::splat(0.2), 10.0);
+        let mut put = |at: Vec3| {
+            let d = p.add_cargo(&piece, Mat4::from_translation(at));
+            p.wake_debris(d);
+            d
+        };
+        let on_bed = put(place.transform_point3(Vec3::new(0.0, 1.3, -1.2)));
+        let on_ground = put(Vec3::new(8.0, 0.3, 0.0));
+        let on_goods = put(Vec3::new(8.0, 0.8, 0.0));
+        let on_box = put(Vec3::new(12.0, 1.3, 0.0));
+        for _ in 0..180 {
+            p.drive(id, parked);
+            p.step(DT);
+        }
+        let height = |d| p.debris_place(d).unwrap().w_axis.y;
+        let floor = p.vehicle_transform(id).unwrap().w_axis.y + 1.0;
+        for (d, want) in [
+            (on_bed, floor + 0.2),
+            (on_ground, 0.2),
+            (on_goods, 0.6),
+            (on_box, 1.2),
+        ] {
+            assert!((height(d) - want).abs() < 0.08, "{} not {want}", height(d));
+        }
     }
 
     // PirCon002's rum crates (gc-1409-e47f9be0): the truck reversed hard,
