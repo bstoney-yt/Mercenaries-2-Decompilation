@@ -1464,8 +1464,9 @@ impl Hijacks {
                     v.aims.get(k).copied().unwrap_or_default(),
                 ))
             });
+            let carry = v.spec.seat_carry(hash, v.turret, &v.aims);
             let r = &mut riders[index];
-            r.frame = at * rider_place(&mut r.rig, r.seat_idle.as_mut(), seat, aim, dt);
+            r.frame = at * carry * rider_place(&mut r.rig, r.seat_idle.as_mut(), seat, aim, dt);
             r.body = seated_body(&r.rig);
             tally.drawn += 1;
         }
@@ -1806,7 +1807,10 @@ impl Hijacks {
             let index = bind(game, seat.clip)?;
             let scene = &mut game.scene;
             let world = scene.world.as_ref()?;
-            let at = world.physics.vehicle_transform(scene.vehicles[i].id?)?;
+            let v = &scene.vehicles[i];
+            // On the seat, carried by the turrets under it.
+            let carry = ride.map_or(Mat4::IDENTITY, |s| v.spec.seat_carry(s, v.turret, &v.aims));
+            let at = world.physics.vehicle_transform(v.id?)? * carry;
             let p = scene.player.as_mut()?;
             let (_, rig) = p.model.as_mut()?;
             // Dead in the seat: the seat's Die once, then its Dead (the
