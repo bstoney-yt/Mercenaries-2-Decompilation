@@ -165,21 +165,21 @@ fn effect_end(templates: &Templates, id: u32, draw: f32) -> EffectEnd {
     }
 }
 
-/// The name hash a `RedEffectTweak` record names effect template `shown`
-/// by: from the 360 code (0x8222FA68) and the data, the record's `Name`
-/// holds the effect template's name hash (`fx_CollapseBitsShortSmoke`
-/// ee68cdd6), not the hash of the effect asset it shows. Without a name,
-/// the hash it was asked by.
+/// The name hash a `RedEffectTweak` record names the effect by: from the
+/// 360 code (0x8222FA68) and the data, the record's `Name` holds the name
+/// hash the effect template was asked for by (`fx_CollapseBitsShortSmoke`
+/// ee68cdd6), not the hash of the effect asset it shows, nor a distance
+/// stand-in's. `shown` names it only when it was asked for by id.
 fn tweak_name(templates: &Templates, shown: Option<u32>, asked: &FxTemplate) -> u32 {
-    shown
-        .and_then(|id| templates.names.get(&id))
-        .map(|n| m2_assets::name_hash(n))
-        .or(match asked {
-            FxTemplate::Hash(h) => Some(*h),
-            FxTemplate::Name(n) => Some(m2_assets::name_hash(n)),
-            FxTemplate::Id(_) => None,
-        })
-        .unwrap_or(0)
+    match asked {
+        FxTemplate::Hash(h) => *h,
+        FxTemplate::Name(n) => m2_assets::name_hash(n),
+        FxTemplate::Id(id) => templates
+            .names
+            .get(id)
+            .or_else(|| shown.and_then(|s| templates.names.get(&s)))
+            .map_or(0, |n| m2_assets::name_hash(n)),
+    }
 }
 
 impl ParticleDraw {
@@ -1125,9 +1125,9 @@ mod tests {
         assert_eq!(name, by_name);
         assert_eq!(density_scale(&tweaks, 7, name), 0.5);
         assert_eq!(density_scale(&tweaks, 7, asset), 1.0);
-        // Unresolved: the hash it was asked by.
+        // Asked for by hash: that hash, even when a stand-in is shown.
         assert_eq!(
-            tweak_name(&templates, None, &FxTemplate::Hash(by_name)),
+            tweak_name(&templates, Some(99), &FxTemplate::Hash(by_name)),
             by_name
         );
     }

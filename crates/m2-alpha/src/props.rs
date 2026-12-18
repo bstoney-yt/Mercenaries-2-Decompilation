@@ -4625,6 +4625,7 @@ mod tests {
                     state: BURNS,
                     effect: 0x100 + part,
                     at: Some(Vec3::new(part as f32, 0.0, 0.0)),
+                    hardpoint: 0,
                 })
                 .collect(),
         );

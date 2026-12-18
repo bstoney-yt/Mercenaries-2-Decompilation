@@ -3800,35 +3800,47 @@ impl Game {
             state_effects(world, &mut self.combat);
         }
         let mut asked = std::mem::take(&mut self.combat.game_fx);
-        // A vehicle's part-state effect on its node gives off over the
-        // mesh under that node when its template says so (0x8222FA68):
-        // the vehicle's surface as its parts now stand.
+        // A vehicle's or a placed object's part-state effect on its node
+        // gives off over the mesh under that node when its template says
+        // so (0x8222FA68): a vehicle's surface as its parts now stand, an
+        // object's as placed, with its template's `RedEffectTweak`.
         if let Some(world) = self.scene.world.as_ref() {
             let (vehicles, mut source) = (&self.scene.vehicles, self.scene.source.as_mut());
             for fx in asked.iter_mut().filter(|fx| fx.surface.is_none()) {
-                let Some((i, node)) = fx.part_mesh else {
+                let Some((owner, node)) = fx.part_mesh else {
                     continue;
                 };
-                let Some(v) = vehicles.get(i) else {
-                    continue;
+                let (model, hidden, (place, turn), template) = match owner {
+                    combat::MeshOwner::Vehicle(i) => {
+                        let Some(v) = vehicles.get(i) else {
+                            continue;
+                        };
+                        let (Some(parts), Some(dm)) = (&v.parts, v.spec.damage.as_deref()) else {
+                            continue;
+                        };
+                        let Some(body) = v.id.and_then(|id| world.physics.vehicle_transform(id))
+                        else {
+                            continue;
+                        };
+                        let (_, turn, place) = body.to_scale_rotation_translation();
+                        // No vehicle carries a `RedEffectTweak` (PC data): 0
+                        // finds none, scale 1.
+                        (v.spec.model, parts.hidden(dm), (place, turn), 0)
+                    }
+                    combat::MeshOwner::Object(i) => {
+                        let Some(o) = world.index.objects.get(i) else {
+                            continue;
+                        };
+                        (o.model, Vec::new(), (o.position, o.rotation), o.template)
+                    }
                 };
-                let (Some(parts), Some(dm)) = (&v.parts, v.spec.damage.as_deref()) else {
-                    continue;
-                };
-                let Some(body) = v.id.and_then(|id| world.physics.vehicle_transform(id)) else {
-                    continue;
-                };
-                let hidden = parts.hidden(dm);
                 let Some(surface) =
                     self.part_surfaces
-                        .get(source.as_deref_mut(), v.spec.model, node, hidden)
+                        .get(source.as_deref_mut(), model, node, hidden)
                 else {
                     continue;
                 };
-                let (_, turn, place) = body.to_scale_rotation_translation();
-                // No vehicle carries a `RedEffectTweak` (PC data): 0
-                // finds none, scale 1.
-                fx.surface = Some((surface, (place, turn), 0));
+                fx.surface = Some((surface, (place, turn), template));
             }
         }
         // The fires among what they set off ([`m2_engine::fire`]).
@@ -7697,7 +7709,9 @@ fn state_effects(world: &World, combat: &mut Combat) {
                 turn: None,
                 owner: None,
                 surface: None,
-                part_mesh: None,
+                // A building's state effect that gives off over its mesh
+                // does so over the model under its node (0x8222FA68).
+                part_mesh: Some((combat::MeshOwner::Object(i), fx.hardpoint)),
             });
         }
     }

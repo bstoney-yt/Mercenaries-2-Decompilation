@@ -1856,12 +1856,21 @@ pub struct GameFx {
         (Vec3, Quat),
         u32,
     )>,
-    /// Started by vehicle `.0`'s part state on its node named `.1` (a
-    /// name hash): from the 360 code, `ObjectState.StartEmitter` goes
-    /// through `Effect_StartOnHardpoint` (0x8222FA68), the one route that
-    /// makes a mesh effect, so the frame fills [`Self::surface`] with the
-    /// vehicle's mesh under that node as its parts now stand.
-    pub part_mesh: Option<(usize, u32)>,
+    /// Started by a vehicle's or a placed object's part state on its node
+    /// named `.1` (a name hash): from the 360 code, a state's
+    /// `StartEmitter` goes through `Effect_StartOnHardpoint` (0x8222FA68),
+    /// the one route that makes a mesh effect, so the frame fills
+    /// [`Self::surface`] with the owner's mesh under that node.
+    pub part_mesh: Option<(MeshOwner, u32)>,
+}
+
+/// Whose mesh a part-state effect gives off over ([`GameFx::part_mesh`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MeshOwner {
+    /// The vehicle in this slot, with its parts as they now stand.
+    Vehicle(usize),
+    /// The placed object of this index (a building, a fuel tank).
+    Object(usize),
 }
 
 /// The owner key of prop `guid` (an effect a script started on its
@@ -11293,7 +11302,7 @@ impl Combat {
                 surface: None,
                 // A template that gives off over the mesh does so over
                 // the vehicle's under this node (0x8222FA68).
-                part_mesh: Some((i, node)),
+                part_mesh: Some((MeshOwner::Vehicle(i), node)),
             });
         }
         if self.part_fx_next <= 0.0 {
