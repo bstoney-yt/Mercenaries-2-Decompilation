@@ -165,6 +165,23 @@ fn effect_end(templates: &Templates, id: u32, draw: f32) -> EffectEnd {
     }
 }
 
+/// The name hash a `RedEffectTweak` record names effect template `shown`
+/// by: from the 360 code (0x8222FA68) and the data, the record's `Name`
+/// holds the effect template's name hash (`fx_CollapseBitsShortSmoke`
+/// ee68cdd6), not the hash of the effect asset it shows. Without a name,
+/// the hash it was asked by.
+fn tweak_name(templates: &Templates, shown: Option<u32>, asked: &FxTemplate) -> u32 {
+    shown
+        .and_then(|id| templates.names.get(&id))
+        .map(|n| m2_assets::name_hash(n))
+        .or(match asked {
+            FxTemplate::Hash(h) => Some(*h),
+            FxTemplate::Name(n) => Some(m2_assets::name_hash(n)),
+            FxTemplate::Id(_) => None,
+        })
+        .unwrap_or(0)
+}
+
 impl ParticleDraw {
     /// Reads every effect and the atlas, and uploads the atlas.
     pub fn load(
@@ -382,6 +399,8 @@ impl ParticleDraw {
                 );
             }
             let effects = if again { Vec::new() } else { effects };
+            // The name a `RedEffectTweak` record finds this effect by.
+            let tweak_name = tweak_name(templates, shown, &fx.template);
             for (k, h) in effects.into_iter().enumerate() {
                 // Each as long as its template says (`RedEffectComponent`).
                 let run = shown.and_then(|id| self.lib.run(id, k));
@@ -392,7 +411,7 @@ impl ParticleDraw {
                 let mesh = run.and_then(|r| Some((r, r.mesh?))).and_then(|(r, m)| {
                     let (surface, place, owner_template) = fx.surface.as_ref()?;
                     // The object's scale for this effect (`RedEffectTweak`).
-                    let scale = density_scale(&self.lib.tweaks, *owner_template, h);
+                    let scale = density_scale(&self.lib.tweaks, *owner_template, tweak_name);
                     Some((r, surface.source(&m, scale)?, *place))
                 });
                 if let Some((run, source, place)) = mesh {
@@ -1091,6 +1110,31 @@ mod tests {
 
     /// An explosion's effects are its own and its stand-ins'; one that a
     /// fire shows too tells nothing.
+
+    /// A `RedEffectTweak` record names the effect template, not the effect
+    /// asset it shows: the scale is found by the template's name hash.
+    #[test]
+    fn a_tweak_is_found_by_the_effect_templates_name_not_its_asset() {
+        let templates = Templates {
+            names: [(40, "fx_test_smoke".to_owned())].into(),
+            ..Templates::default()
+        };
+        let by_name = m2_assets::name_hash("fx_test_smoke");
+        // The effect asset it shows has a hash of its own.
+        let asset = 0x1234_5678;
+        assert_ne!(by_name, asset);
+        let tweaks: std::collections::HashMap<(u32, u32), f32> = [((7, by_name), 0.5)].into();
+        let name = tweak_name(&templates, Some(40), &FxTemplate::Id(40));
+        assert_eq!(name, by_name);
+        assert_eq!(density_scale(&tweaks, 7, name), 0.5);
+        assert_eq!(density_scale(&tweaks, 7, asset), 1.0);
+        // Unresolved: the hash it was asked by.
+        assert_eq!(
+            tweak_name(&templates, None, &FxTemplate::Hash(by_name)),
+            by_name
+        );
+    }
+
     #[test]
     fn explosion_effects_are_those_only_explosions_show() {
         use m2_engine::particles::LodBand;
