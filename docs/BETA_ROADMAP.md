@@ -54,7 +54,8 @@ runs, footage) and was not checked.
   rest stay unknown (rule and dates in
   [contract-tracker.md](contract-tracker.md)). No contract is `playable`,
   because the summary has no hop counts **[unverified]**.
-- **Bugs from the playtest of 2026-12-17**, open on 2026-12-18: #1525,
+- **Bugs filed on 2026-12-17** from the playtest of 2026-12-16 (build
+  `d6f4ca73`), open on 2026-12-18: #1525,
   #1527, #1543, #1547, #1548, #1550, #1553, #1554, #1558 and #1602. These
   come first under the direction above.
 - **Performance.** These are historical figures, each reported in a PR
