@@ -88,8 +88,10 @@ checked. The aim was to keep uncertain cases `unknown`:
 The result is 11 `playable-with-gaps`, 21 `not-yet` and 20 `unknown`.
 
 - **Notes:** each note gives every night's result with its date and, where
-  there was one, the contract's seed status. `checked` and `head` are the
-  last night it was played.
+  there was one, the contract's seed status. Every contract with a
+  nightly result has `evidence = "nightly"`, including those left
+  `unknown`. Its `checked` and `head` are from the last night it was
+  played.
 - **Issues:** each contract's open `nightly-autoplay` issues are in its
   `issues` list.
 - **Bot results:** these are a bot's results, not playtests. A failure may
