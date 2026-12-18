@@ -663,6 +663,18 @@ impl ParticleDraw {
         }
     }
 
+    /// The effects the explosions' templates show, themselves or through
+    /// their `GenericLOD` stand-ins, with one such template's name; none
+    /// that another kind of template shows too (for `--blast-repeat-check`).
+    pub fn explosion_effects(&self, templates: &Templates) -> HashMap<u32, String> {
+        explosion_effects(&self.lib, templates)
+    }
+
+    /// The running effects near `at` ([`Particles::near`]).
+    pub fn near(&self, at: Vec3, reach: f32) -> impl Iterator<Item = (u32, bool, f32)> + '_ {
+        self.sim.near(at, reach)
+    }
+
     /// The effect objects there are now, for their sounds.
     pub fn sounding(&self) -> &[EffectObject] {
         &self.objects
@@ -992,9 +1004,81 @@ fn fresh_hold(asks: &mut HashMap<u64, f32>, key: u64, now: f32) -> bool {
     fresh
 }
 
+/// [`ParticleDraw::explosion_effects`].
+fn explosion_effects(lib: &Library, templates: &Templates) -> HashMap<u32, String> {
+    let explodes = |id: &u32| {
+        templates
+            .names
+            .get(id)
+            .is_some_and(|n| n.to_ascii_lowercase().contains("explosion"))
+    };
+    // A stand-in belongs to the templates it stands in for.
+    let mut owners: HashMap<u32, Vec<u32>> = HashMap::new();
+    for (&owner, bands) in &templates.lod_bands {
+        for b in bands {
+            owners.entry(b.template).or_default().push(owner);
+        }
+    }
+    let mut shown = HashMap::new();
+    let mut others = std::collections::HashSet::new();
+    let mut ids: Vec<u32> = lib.by_template.keys().copied().collect();
+    ids.sort_unstable();
+    for id in ids {
+        let by = std::iter::once(&id)
+            .chain(owners.get(&id).into_iter().flatten())
+            .find(|id| explodes(id));
+        for &h in lib.of_template(id) {
+            match by {
+                Some(by) => {
+                    shown
+                        .entry(h)
+                        .or_insert_with(|| templates.names[by].clone());
+                }
+                None => {
+                    others.insert(h);
+                }
+            }
+        }
+    }
+    shown.retain(|h, _| !others.contains(h));
+    shown
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An explosion's effects are its own and its stand-ins'; one that a
+    /// fire shows too tells nothing.
+    #[test]
+    fn explosion_effects_are_those_only_explosions_show() {
+        use m2_engine::particles::LodBand;
+        let lib = Library {
+            by_template: [(1, vec![100, 101]), (2, vec![102]), (3, vec![101, 103])].into(),
+            ..Library::default()
+        };
+        let templates = Templates {
+            names: [
+                (1, "fx_Explosion_Large".to_owned()),
+                (2, "far".to_owned()),
+                (3, "fire".to_owned()),
+            ]
+            .into(),
+            lod_bands: [(
+                1,
+                vec![LodBand {
+                    start: 0.0,
+                    end: 50.0,
+                    template: 2,
+                }],
+            )]
+            .into(),
+            ..Templates::default()
+        };
+        let mut shown: Vec<u32> = explosion_effects(&lib, &templates).into_keys().collect();
+        shown.sort_unstable();
+        assert_eq!(shown, [100, 102]);
+    }
 
     /// A tree top's fire shows nothing itself and lives as long as its
     /// stand-in (`GenericLOD`); one that deletes itself its `Duration` give
