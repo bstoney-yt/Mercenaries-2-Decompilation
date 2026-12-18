@@ -390,7 +390,7 @@ impl ParticleDraw {
                 // object, riding on it.
                 let mesh = run.and_then(|r| Some((r, r.mesh?))).and_then(|(r, m)| {
                     let (surface, place) = fx.surface.as_ref()?;
-                    Some((r, surface.source(&m)?, *place))
+                    Some((r, surface.source(&m, 1.0)?, *place))
                 });
                 if let Some((run, source, place)) = mesh {
                     if first && k == 0 {
