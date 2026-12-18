@@ -16,6 +16,68 @@ criterion passed or waived, and co-op explicitly excluded from the release
 Order within a tier is the suggested order. R1 to R4 come first because
 every later item's "done" depends on a build that CI can check.
 
+## Current direction (2026-12-18)
+
+The owner's instructions of 2026-12-17 set the priorities. Where they
+differ from the release targets in this document, they win:
+
+- **Target: a human-playable single-player 1.0.** Multiplayer (co-op and
+  online) comes after 1.0, so the co-op beta target, E11 and R24 wait until
+  then.
+- **Real game bugs come before autoplayer polish.** The nightly autoplay is
+  for finding game bugs. The game is not changed to suit the bot, and a
+  nightly failure is a bot's result, not a playtest.
+- **1.0 may ship with a known-issues list and a follow-up roadmap.** The
+  known-bugs issue #698 is the seed of that list.
+- **Every change** passes `cargo fmt --check`, Clippy with warnings denied
+  and the relevant tests. A change that could break a gameplay contract
+  also gets an in-game check with its pass condition written before the
+  run.
+
+The tiers below are the plan of 2026-10-26, kept as history. Their
+statuses have not been rechecked, except where the state below says so.
+
+### Snapshot of 2026-12-18 (historical)
+
+This is a dated snapshot, not the live state. It was checked against
+`main` at `b88da57` and GitHub between about 09:55 and 10:45 UTC on
+2026-12-18. It has not been updated since. For the live state, read the
+open issues and pull requests, the nightly summary #1454 and
+`contracts-status.toml`.
+
+**[unverified]** marks what needs the dev machine (night records, the
+runner, benchmarks, story runs, footage) and was not checked.
+
+- **CI.** The latest runs on `main` (2026-12-18 00:49 UTC) pass: CI, the
+  play build and the progress site. R1's done condition (the runner
+  survives a reboot unattended) is **[unverified]**.
+- **Contracts.** The nightlies of 2026-12-15 to 2026-12-17 come from
+  summary #1454. On 2026-12-17 the bot completed 13 of the 41 contracts it
+  played. It doesn't play the 11 timed races and wagers, which are left to
+  people. `contracts-status.toml` counts a contract only when all three
+  nights agree: 11 completed every night and 21 failed every night. The
+  rest stay unknown (rule and dates in
+  [contract-tracker.md](contract-tracker.md)). No contract is `playable`,
+  because the summary has no hop counts **[unverified]**.
+- **Bugs filed on 2026-12-17** from the playtest of 2026-12-16 (build
+  `d6f4ca73`), open on 2026-12-18: #1525,
+  #1527, #1543, #1547, #1548, #1550, #1553, #1554, #1558 and #1602. These
+  come first under the direction above.
+- **Performance.** These are historical figures, each reported in a PR
+  body for one scene. They were not re-measured for this document
+  **[unverified]**:
+  - 2026-12-09: the crowd tick started at 60.5 ms (#1157). #1210's later
+    scenario shows 38.0 ms.
+  - 2026-12-14: ChiCon002 ran at 30.2 ms a tick, of which the game alone
+    was 26.5 ms (#1375).
+
+  Frame-time cliffs are still open on #1332, #1330, #1317, #1029 and #907.
+  The controlled T12 benchmark (R16) has no record in the repository
+  **[unverified]**. `profiling.md` was last updated on 2026-11-13.
+- **Saves.** Since #781, #783 and #784 (2026-11-25 and 2026-11-26), a save
+  is the 360's record alone. The no-skip story run (R10, T2b) has no
+  recorded result **[unverified]**.
+
 ## Tier 1: must fix before beta
 
 These prevent reliable building, testing, progression or play. The core
@@ -220,6 +282,8 @@ exit criterion waits here, so it does not take PC time from Tier 1.
 | E13 Release package | R26 | T14 |
 
 ## Ownership and concurrency
+
+*Historical (2026-10-26). Follow the project's current workflow instead.*
 
 Threads already working on the PC (as of 2026-10-26): game polish (#161),
 races, recruits (#152). Paused: PmcCon032 (local branch), PmcCon004 plain
