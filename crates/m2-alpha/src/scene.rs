@@ -2646,9 +2646,26 @@ impl ParkedVehicle {
         self.mount_fired.clear();
     }
 
+    /// The gun of armed seat `seat` that the weapon switch at `switch`
+    /// picks: that one if the seat has it, else its first, so the switch
+    /// leaves a seat with one gun on it. A tank's driver always has both
+    /// (the cannon and its machine gun).
+    pub fn switched_gun(&self, seat: usize, switch: usize) -> usize {
+        let has = |name: u32| {
+            let mut mounts = self.spec.armed.iter();
+            mounts.any(|m| m.seat == name && m.priority == switch)
+        };
+        let name = crate::combat::armed_seats(self).get(seat).copied();
+        if (seat == 0 && self.spec.cannon()) || name.is_some_and(has) {
+            switch
+        } else {
+            0
+        }
+    }
+
     /// The weapon of hers in armed seat `seat` ([`crate::combat::armed_seats`]'
-    /// index) that the HUD counts: the one of `priority` there, else its
-    /// first; with its rounds left and clip size. `None` for a tank
+    /// index) that the HUD counts, the one the switch at `switch` picks
+    /// ([`Self::switched_gun`]); with its rounds left and clip size. `None` for a tank
     /// driver (the cannon and machine gun keep their own counters), a
     /// seat without such a weapon, or one whose rounds aren't counted.
     ///
@@ -2658,16 +2675,15 @@ impl ParkedVehicle {
     pub fn seat_rounds(
         &self,
         seat: usize,
-        priority: usize,
+        switch: usize,
     ) -> Option<(&m2_engine::weapons::WeaponSpec, u32)> {
         if seat == 0 && self.spec.cannon() {
             return None;
         }
         let &name = crate::combat::armed_seats(self).get(seat)?;
-        let mine = || self.spec.armed.iter().filter(|m| m.seat == name);
-        let m = mine()
-            .find(|m| m.priority == priority)
-            .or_else(|| mine().find(|m| m.priority == 0))?;
+        let priority = self.switched_gun(seat, switch);
+        let mut mounts = self.spec.armed.iter();
+        let m = mounts.find(|m| m.seat == name && m.priority == priority)?;
         Some((&m.weapon, self.rounds_of(&m.weapon)?))
     }
 }

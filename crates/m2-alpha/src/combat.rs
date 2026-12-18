@@ -5185,8 +5185,12 @@ impl Combat {
             self.pilots_fire(f, dt);
         }
         // Fire fires the gun chosen with the switch: the main gun, or the
-        // machine gun (as Aim does too).
-        let mg = self.vehicle_gun == 1;
+        // machine gun (as Aim does too). A seat with one gun fires it
+        // wherever the switch stands.
+        let vehicle = f.player.driving.and_then(|i| f.vehicles.get(i));
+        let mg = vehicle.map_or(self.vehicle_gun, |v| {
+            v.switched_gun(self.seat, self.vehicle_gun)
+        }) == 1;
         // A passenger, or a gunner whose seat has no weapon, fires nothing.
         let armed = self.seat != NO_GUN;
         // The driver's guns (a tank's cannon and the machine gun beside
@@ -14052,6 +14056,14 @@ mod tests {
         );
         assert_eq!(v.seat_rounds(1, 1), None);
         assert_eq!(v.seat_rounds(0, 0), None);
+        // The switch picks the second gun of a seat with two, and leaves a
+        // seat with one on it; a tank's driver has both.
+        assert_eq!(v.switched_gun(1, 1), 1);
+        assert_eq!(v.switched_gun(0, 1), 1);
+        let second = v.spec.armed.pop().unwrap();
+        assert_eq!(v.switched_gun(1, 1), 0);
+        assert_eq!(v.seat_rounds(1, 1).map(|(_, n)| n), Some(3));
+        v.spec.armed.push(second);
         // Three shots take its three rounds; the fourth doesn't fire.
         assert!((0..3).all(|_| v.take_round(&mg)));
         assert_eq!(v.seat_rounds(1, 0).map(|(_, n)| n), Some(0));
