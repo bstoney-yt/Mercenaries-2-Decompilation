@@ -1851,6 +1851,25 @@ radio may take over from, and the next song as one ends. Not as the 360's:
   is not read here). A cell starts once a tree model in it has loaded, and
   it grows 1% a frame at the port's frame rate. The 360 grows it at its
   own rate.
+- **Mounted weapons' models** (`claude/tank-cupola-mg`, #1527). A
+  vehicle's mounted weapon's own model (the AMX-30's cupola MG) stands at
+  its hardpoint node on the vehicle's posed nodes, so it turns with its
+  turret and ring (link records 0x823E9000; placement on the parent's
+  posed bones 0x8225D6E8, 0x8241E7C8). Invented: the link record's own
+  `Position` is not applied (not traced into the placement call); the
+  gun draws through the hand weapons' model path, so its detail levels
+  and draw distance are theirs, not traced for a linked object; a
+  wrecked vehicle shows no mounted weapon, where the 360's handling of a
+  wreck's links is not traced.
+- **Mounted weapons' rounds** (`claude/tank-cupola-mg`, #1527). Her shots
+  from a mounted bullet gun with a clip take one round each, and an empty
+  clip fires nothing, as the 360's shot loop does (0x82283A10); the HUD
+  counts her seat's weapon in any seat (0x8234D030, 0x8228EAE8). Invented:
+  launchers, missile pods (one missile a pod, no reserve) and cannons
+  other than a tank's still fire without end, because how the 360 refills
+  their clips is not decoded; the HUD shows no counter for them. The
+  counter shows the weapon her switch chose, else the seat's first, where
+  the 360 also adds the clips of weapons linked under it.
 
 ## Closed
 

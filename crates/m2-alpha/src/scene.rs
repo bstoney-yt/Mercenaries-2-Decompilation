@@ -2117,6 +2117,9 @@ pub struct ParkedVehicle {
     pub fired: u32,
     /// Rounds its machine gun has fired.
     pub mg_fired: u32,
+    /// Rounds her own fire has taken from each of its other mounted
+    /// guns' clips ([`Self::take_round`]): weapon template, rounds.
+    pub mount_fired: Vec<(u32, u32)>,
     /// Damage it has taken, of its [`most_health`](Self::most_health).
     pub damage: f32,
     /// Damage taken since its AI driver last read it, as a share of its
@@ -2590,6 +2593,75 @@ impl ParkedVehicle {
             }
             _ => None,
         }
+    }
+
+    /// The rounds left in mounted weapon `w`'s clip, if her shots from it
+    /// are counted ([`m2_engine::weapons::counts_rounds`]). The gun the
+    /// driver's switch fires beside a tank's cannon is one weapon with one
+    /// clip whichever seat fires it (on the 360 it is one linked object),
+    /// so it shares [`Self::machine_gun`]'s count.
+    pub fn rounds_of(&self, w: &m2_engine::weapons::WeaponSpec) -> Option<u32> {
+        if !m2_engine::weapons::counts_rounds(w) {
+            return None;
+        }
+        let fired = match self.machine_gun() {
+            Some((mg, _)) if mg.template == w.template => self.mg_fired,
+            _ => self
+                .mount_fired
+                .iter()
+                .find(|(t, _)| *t == w.template)
+                .map_or(0, |(_, n)| *n),
+        };
+        Some(w.clip.saturating_sub(fired))
+    }
+
+    /// Takes one round from mounted weapon `w`'s clip for a shot of hers:
+    /// false when it has none left (it doesn't fire). A weapon whose
+    /// rounds aren't counted always fires.
+    ///
+    /// From the 360 code: `Gun_ShotLoop` (0x82283A10) fires only while
+    /// the clip holds a round and takes one a shot, for vehicle guns as
+    /// for hers.
+    pub fn take_round(&mut self, w: &m2_engine::weapons::WeaponSpec) -> bool {
+        match self.rounds_of(w) {
+            None => true,
+            Some(0) => false,
+            Some(_) => {
+                match self.machine_gun() {
+                    Some((mg, _)) if mg.template == w.template => self.mg_fired += 1,
+                    _ => match self.mount_fired.iter_mut().find(|(t, _)| *t == w.template) {
+                        Some((_, n)) => *n += 1,
+                        None => self.mount_fired.push((w.template, 1)),
+                    },
+                }
+                true
+            }
+        }
+    }
+
+    /// The weapon of hers in armed seat `seat` ([`crate::combat::armed_seats`]'
+    /// index) that the HUD counts: the one of `priority` there, else its
+    /// first; with its rounds left and clip size. `None` for a tank
+    /// driver (the cannon and machine gun keep their own counters), a
+    /// seat without such a weapon, or one whose rounds aren't counted.
+    ///
+    /// From the 360 code: in a vehicle, the HUD's ammunition event
+    /// (`EvGuiAmmo_Test` 0x8234D030) counts the weapon her seat fires
+    /// (`Inventory_GetVehicleWeapon` 0x8228EAE8), in any seat.
+    pub fn seat_rounds(
+        &self,
+        seat: usize,
+        priority: usize,
+    ) -> Option<(&m2_engine::weapons::WeaponSpec, u32)> {
+        if seat == 0 && self.spec.cannon() {
+            return None;
+        }
+        let &name = crate::combat::armed_seats(self).get(seat)?;
+        let mine = || self.spec.armed.iter().filter(|m| m.seat == name);
+        let m = mine()
+            .find(|m| m.priority == priority)
+            .or_else(|| mine().find(|m| m.priority == 0))?;
+        Some((&m.weapon, self.rounds_of(&m.weapon)?))
     }
 }
 
@@ -3182,7 +3254,16 @@ impl Scene {
         let hand = self
             .world
             .as_ref()
-            .map(|w| w.index.template_db.arms.hand_models())
+            .map(|w| {
+                // And the vehicles' mounted weapons' own models, drawn at
+                // their hardpoints ([`m2_engine::weapons::mount_models`]).
+                let arms = &w.index.template_db.arms;
+                let mut m = arms.hand_models();
+                m.extend(arms.mounted_models());
+                m.sort_unstable();
+                m.dedup();
+                m
+            })
             .unwrap_or_default();
         self.vehicle_loads = Some(load_cast(install.clone(), hand, self.park));
         self.install = Some(install.clone());
@@ -4078,6 +4159,7 @@ impl Scene {
                 fake_wheels: None,
                 fired: 0,
                 mg_fired: 0,
+                mount_fired: Vec::new(),
                 damage: 0.0,
                 hit: 0.0,
                 parts: None,
@@ -4115,6 +4197,7 @@ impl Scene {
                     fake_wheels: None,
                     fired: 0,
                     mg_fired: 0,
+                    mount_fired: Vec::new(),
                     damage: 0.0,
                     hit: 0.0,
                     parts: None,
@@ -4147,6 +4230,7 @@ impl Scene {
                     fake_wheels: None,
                     fired: 0,
                     mg_fired: 0,
+                    mount_fired: Vec::new(),
                     damage: 0.0,
                     hit: 0.0,
                     parts: None,
@@ -4721,6 +4805,20 @@ impl Scene {
                     }
                 }
                 v.model.draw_posed(backend, queue, at, &nodes, &[])?;
+                // Its mounted weapons' own models at their hardpoints, on
+                // its posed nodes, so they turn with its turret and rings
+                // ([`m2_engine::weapons::mount_models`]). The link's own
+                // position is not applied, and a wreck shows none (both
+                // invented, docs/fidelity/GAPS.md).
+                if !v.wrecked {
+                    for (node, model) in m2_engine::weapons::mount_models(&v.spec.armed) {
+                        if let (Some(w), Some(n)) =
+                            (self.arsenal.by_model.get(&model), nodes.get(node))
+                        {
+                            w.model.draw(queue, at * *n);
+                        }
+                    }
+                }
                 // Over its exhausts while it has a driver (from the 360
                 // code, 0x822772B0 and 0x822766F0).
                 if v.exhausting(driven == Some(i)) {
@@ -5508,6 +5606,7 @@ pub(crate) mod tests {
             fake_wheels: None,
             fired: 0,
             mg_fired: 0,
+            mount_fired: Vec::new(),
             damage: 0.0,
             hit: 0.0,
             parts: None,

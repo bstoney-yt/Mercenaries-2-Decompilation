@@ -96,6 +96,7 @@ pub fn run(install: &Install) -> anyhow::Result<bool> {
             fake_wheels: None,
             fired: 0,
             mg_fired: 0,
+            mount_fired: Vec::new(),
             damage: 0.0,
             hit: 0.0,
             parts: None,

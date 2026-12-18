@@ -323,7 +323,13 @@ m2-alpha [options]
                          getting in
                          locked, then unlocked, then use with getting out
                          locked, then unlocked; prints seat-check: PASS or
-                         FAIL lines and seat-check: RESULT PASS/FAIL
+                         FAIL lines and seat-check: RESULT PASS/FAIL;
+                         seated, it checks her seat's weapon models are
+                         loaded and fires for 1 s, checking its rounds
+                         go down by what it fired
+  --seat-stay            with --seat-check: stay seated after firing (no
+                         getting-out checks), so --screenshot is taken
+                         from the gunner's seat
   --log-check            testing: 5 numbered lines and log-check: RESULT PASS
                          to standard error, then exit at once, as a check
                          ends; all must reach a piped standard error

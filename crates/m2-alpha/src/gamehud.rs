@@ -1205,9 +1205,14 @@ impl HudState {
             cannon: vehicle
                 .filter(|_| game.combat.seat == 0)
                 .and_then(|v| Some((v.rounds()?, v.spec.tuning.gun?.rounds))),
+            // Elsewhere, her seat's own weapon's (the 360's HUD counts the
+            // weapon her seat fires, in any seat: `EvGuiAmmo_Test`
+            // 0x8234D030), shown in the machine gun's place.
             machine_gun: vehicle
-                .filter(|_| game.combat.seat == 0 && game.combat.vehicle_gun == 1)
-                .and_then(|v| v.machine_gun())
+                .and_then(|v| match (game.combat.seat, game.combat.vehicle_gun) {
+                    (0, 1) if v.spec.cannon() => v.machine_gun(),
+                    (seat, gun) => v.seat_rounds(seat, gun),
+                })
                 .and_then(|(w, left)| Some((w.ui?, left, w.clip))),
             heading: game.view_heading().to_degrees(),
             target,

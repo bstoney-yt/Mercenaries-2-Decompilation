@@ -831,6 +831,9 @@ struct Options {
     /// entrance of the nearest vehicle that has one; logs the seat she
     /// sits in and its turret camera record.
     seat_check: bool,
+    /// With `--seat-check`: stay in the gunner's seat after firing, so the
+    /// `--screenshot` is from inside it (the getting-out checks are skipped).
+    seat_stay: bool,
     /// With `--board`: how far out from the entrance she is put, metres
     /// (0.6 when not given; further, off a boat, she swims).
     board_off: Option<f32>,
@@ -1300,6 +1303,7 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
                 // The M151 unless `--vehicle` names another (either order).
                 o.vehicle.get_or_insert_with(|| "m151".to_owned());
             }
+            "--seat-stay" => o.seat_stay = true,
             "--swim-check" => o.swim_check = true,
             "--touch-check" => {
                 o.touch_check = true;
@@ -10773,7 +10777,7 @@ fn board_for_check(game: &mut Game, options: &Options, tick: f32) -> anyhow::Res
         return Ok(());
     };
     if options.seat_check {
-        seat_check(game, tick, i);
+        seat_check(game, tick, i, options.seat_stay);
         return Ok(());
     }
     board_pressed(game, options, tick, i, at)
@@ -10801,7 +10805,7 @@ const M151_GUNNER: (u32, m2_engine::seats::SeatCamera) = (
 /// her seat, its turret and camera record; the use key with getting out
 /// locked, then unlocked. Prints `seat-check: PASS ...` or `FAIL ...` for
 /// each and `seat-check: RESULT PASS` when all pass.
-fn seat_check(game: &mut Game, tick: f32, i: usize) {
+fn seat_check(game: &mut Game, tick: f32, i: usize, stay: bool) {
     let mut ok = true;
     let mut check = |pass: bool, what: String| {
         ok &= pass;
@@ -10868,6 +10872,59 @@ fn seat_check(game: &mut Game, tick: f32, i: usize) {
         want_seat.camera.is_some(),
         format!("seat {:08x} has its CameraTurret record", want_seat.name),
     );
+    // Her seat's weapons' own models are loaded to stand at their
+    // hardpoints ([`m2_engine::weapons::mount_models`]).
+    let mounts = m2_engine::weapons::mount_models(&game.scene.vehicles[i].spec.armed);
+    let loaded = mounts
+        .iter()
+        .filter(|(_, m)| game.scene.arsenal.by_model.contains_key(m))
+        .count();
+    eprintln!(
+        "seat-check: weapon models at hardpoints {:x?}, {loaded} loaded",
+        mounts
+    );
+    if !mounts.is_empty() {
+        check(
+            loaded == mounts.len(),
+            format!("{loaded} of {} mounted weapon models loaded", mounts.len()),
+        );
+    }
+    // A second of fire from her seat: its gun's counter goes down by the
+    // rounds it fired (one a shot, `Gun_ShotLoop` 0x82283A10).
+    let rounds = |g: &Game| {
+        g.scene.vehicles[i]
+            .seat_rounds(g.combat.seat, g.combat.vehicle_gun)
+            .map(|(w, n)| (w.name.clone(), n, w.clip, w.rate_of_fire))
+    };
+    let before = rounds(game);
+    let fire = Intent {
+        trigger: combat::Trigger {
+            fire: true,
+            ..combat::Trigger::default()
+        },
+        ..Intent::default()
+    };
+    let mut held = 0.0;
+    while held < 1.0 {
+        game.step(fire, tick);
+        held += tick;
+    }
+    let after = rounds(game);
+    eprintln!("seat-check: her seat's gun before {before:?}, after 1 s of fire {after:?}");
+    if let (Some((name, b, clip, rate)), Some((_, a, _, _))) = (&before, &after) {
+        check(
+            *b == *clip && *a < *b && (*b - *a) as f32 <= rate / 60.0 + 1.0,
+            format!(
+                "{name}: {b} of {clip} rounds, {a} after 1 s ({} fired, at most {:.1} at {rate} a minute)",
+                b - a,
+                rate / 60.0 + 1.0
+            ),
+        );
+    }
+    if stay {
+        eprintln!("seat-check: RESULT {}", if ok { "PASS" } else { "FAIL" });
+        return;
+    }
     if label.to_ascii_lowercase().contains("m151") {
         check(
             want_seat.name == M151_GUNNER.0 && want_seat.camera == Some(M151_GUNNER.1),
