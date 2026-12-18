@@ -90,7 +90,7 @@ struct Frame {
     mirror: vec4<f32>,
     // Point lights, two rows each: xyz position, w inner reach; rgb
     // colour (brightness included), a outer reach (0: none)
-    lights: array<vec4<f32>, 16>,
+    lights: array<vec4<f32>, 96>,
     // x: how many of them
     light_info: vec4<f32>,
     // The sun's disc: rgb its colour (display values, 0 for none), w the
@@ -100,25 +100,29 @@ struct Frame {
 
 // The point lights' light on a surface at `p` facing `n`, summed as the
 // game's shaders do: each light's colour times saturate(d * a + b) (1
-// within its inner reach, 0 at its outer) times N.L, in display values
-// when light is summed in them.
+// within its inner reach, 0 at its outer) times N.L. The colour is a
+// display value, handed to the shaders as it is (0x821F9CC8).
 fn point_lights(p: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
     var sum = vec3<f32>(0.0);
+    var reaching = 0;
     let count = i32(frame.light_info.x);
     for (var i = 0; i < count; i = i + 1) {
         let a = frame.lights[i * 2];
         let b = frame.lights[i * 2 + 1];
-        if b.a <= 0.0 {
-            continue;
-        }
         let to = a.xyz - p;
-        let d = length(to);
-        let reach = clamp((b.a - d) / max(b.a - a.w, 1e-3), 0.0, 1.0);
-        if reach <= 0.0 {
+        let away = dot(to, to);
+        if away >= b.a * b.a {
             continue;
         }
+        let d = sqrt(away);
+        let reach = clamp((b.a - d) / max(b.a - a.w, 1e-3), 0.0, 1.0);
         let n_dot_l = max(dot(n, to / max(d, 1e-3)), 0.0);
-        sum = sum + light_to_display(b.rgb) * reach * n_dot_l;
+        sum = sum + b.rgb * reach * n_dot_l;
+        // As many as the game gives a model.
+        reaching = reaching + 1;
+        if reaching == 8 {
+            break;
+        }
     }
     return sum;
 }
@@ -172,8 +176,8 @@ struct Draw {
     // x: first palette matrix, y: palette length (0: not skinned),
     // z: first instance matrix, w: instance count (0: not instanced)
     skin: vec4<u32>,
-    // xy: added to the texture coordinates (scrolling textures), z: its
-    // beams shine whatever the hour
+    // xy: added to the texture coordinates (scrolling textures), z: the
+    // varyings' `flags`
     uv: vec4<f32>,
     // Multiplies the surface's colour and alpha (a marker model's colour)
     tint: vec4<f32>,
@@ -207,6 +211,8 @@ struct Material {
     ambient: vec4<f32>,
     // Ground: x, y: distance the colour map starts taking over and 1 / the
     // distance it takes; z, w: the same for the detail map fading out.
+    // Anything else: x, y: the view depth its alpha is gone at and 1 / the
+    // depth it goes over (0: it doesn't fade).
     ground: vec4<f32>,
     // Per ground layer, u then v as rows over world-space (x, y, z, 1).
     layer_uv: array<vec4<f32>, 8>,
@@ -239,6 +245,9 @@ fn base_sample(uv: vec2<f32>) -> vec4<f32> {
 @group(0) @binding(0) var<uniform> frame: Frame;
 @group(0) @binding(1) var shadow_map: texture_depth_2d_array;
 @group(0) @binding(2) var shadow_sampler: sampler_comparison;
+// What shiny surfaces mirror, in display values; one mip: none set.
+@group(0) @binding(3) var reflection_map: texture_cube<f32>;
+@group(0) @binding(4) var reflection_sampler: sampler;
 // Every draw's uniforms, one after another, and per instance drawn, the
 // draw it belongs to and which of its instances it is: a draw is drawn
 // with its first slot as its first instance, so the instance index finds
@@ -278,7 +287,9 @@ struct Varyings {
     // The draw's tint (see `Draw`)
     @location(6) tint: vec4<f32>,
     // Its beams shine whatever the hour (see `Draw`)
-    @location(7) @interpolate(flat) beams_lit: f32,
+    // 1: its beams shine whatever the hour, 2: it changed place since the
+    // last frame
+    @location(7) @interpolate(flat) flags: f32,
     // The draw's material values in place of its material's (see `Draw`)
     @location(8) @interpolate(flat) over_direct: vec4<f32>,
     @location(9) @interpolate(flat) over_specular: vec4<f32>,
@@ -288,6 +299,9 @@ struct Varyings {
     @location(12) @interpolate(flat) over_emissive: vec4<f32>,
     // Its place in `materials`
     @location(13) @interpolate(flat) material: u32,
+    // The instance's own opacity ([`crate::instance_with_opacity`]), 1
+    // when not instanced
+    @location(14) @interpolate(flat) instance_opacity: f32,
 };
 "#;
 
@@ -307,7 +321,7 @@ fn surface_emissive(v: Varyings) -> vec3<f32> {
     return select(materials[material_at].emissive.rgb, v.over_emissive.rgb, v.over_emissive.w > 0.5);
 }
 fn surface_opacity(v: Varyings) -> f32 {
-    return select(materials[material_at].color.a, v.over_opacity, v.over_opacity >= 0.0);
+    return select(materials[material_at].color.a, v.over_opacity, v.over_opacity >= 0.0) * v.instance_opacity;
 }
 // The game's ambient cube: each axis's face, picked by the normal's sign,
 // weighted by that component squared.
@@ -512,8 +526,8 @@ fn haze_terms(p: vec3<f32>) -> vec4<f32> {
     return vec4<f32>(sky(normalize(vec3<f32>(r.x, max(r.y, 0.0), r.z))) * (1.0 - e), keep);
 }
 
-// What a reflection sees along r, standing in for the game's environment
-// cube: the sky above, the ground's light below.
+// What a reflection sees along r where no cube is set (the game's is
+// `reflection_map`): the sky above, the ground's light below.
 fn environment(r: vec3<f32>) -> vec3<f32> {
     let horizon = select(mix(frame.sky.rgb, vec3<f32>(1.0), 0.35), sky(vec3<f32>(r.x, 0.0, r.z)), hazy());
     if r.y >= 0.0 {
@@ -777,17 +791,21 @@ fn layer_uv(i: u32, p: vec4<f32>) -> vec2<f32> {
 
 // A surface's colour, light included, and its alpha, before the air it is
 // seen through.
-fn surface(v: Varyings, front: bool) -> vec4<f32> {
+fn surface(v: Varyings) -> vec4<f32> {
     let ground = materials[material_at].maps.w > 0.5;
     let water = materials[material_at].water.x > 0.5;
-    // Water's map is its foam, drifting over world space.
-    let drift = vec2<f32>(0.021, 0.013) * frame.view_dir.w;
-    let base_uv = select(v.uv, v.world_pos.xz * 0.15 + drift, water);
-    let base_texel = base_sample(base_uv);
+    // Water's map is its foam, which it samples for itself below.
+    let base_texel = base_sample(v.uv);
     var base = select(base_texel, vec4<f32>(1.0), water) * vec4<f32>(materials[material_at].color.rgb, surface_opacity(v));
     let ao = materials[material_at].params.z > 0.5 && !ground;
     if ao {
         base.a = base.a * v.color.a;
+    }
+    if !ground && materials[material_at].ground.y > 0.0 {
+        // Not from `clip.w`: WGSL has 1 / the view depth there, but
+        // Direct3D gives the depth itself.
+        let depth = dot(v.world_pos - frame.eye.xyz, frame.view_dir.xyz);
+        base.a = base.a * clamp((materials[material_at].ground.x - depth) * materials[material_at].ground.y, 0.0, 1.0);
     }
     // The 360's alpha test passes alpha above its reference only (func
     // GREATER); a cutoff of 0 tests nothing.
@@ -861,6 +879,8 @@ fn surface(v: Varyings, front: bool) -> vec4<f32> {
     // Highlight and reflection, added after any ambient occlusion.
     var shine = vec3<f32>(0.0);
     var spec_light = vec3<f32>(0.0);
+    // The reflection, in display values.
+    var mirrored = vec3<f32>(0.0);
     if water {
         // As the game's water: the body colour lit by sun and sky, the sky
         // mirrored over it by Schlick's Fresnel (water reflects 2% facing
@@ -875,21 +895,21 @@ fn surface(v: Varyings, front: bool) -> vec4<f32> {
             shade = sunlight(v.world_pos, vec3<f32>(0.0, 1.0, 0.0));
         }
         // What lies beneath: the seabed's point from the depth drawn
-        // before the water. Its depth below the surface sets the body
-        // colour (the game looks it up in a depth colour map); the length
-        // of water the eye looks through sets how much of the bed shows.
+        // before the water. How much farther into the view it lies than
+        // the surface is what the game's water shader goes by (its
+        // linear depths' difference), for the body's colour and opacity,
+        // the foam and the fade alike.
         var depth = 1000.0;
         var through = 1000.0;
+        let size = vec2<f32>(textureDimensions(scene_depth));
         let below = textureLoad(scene_depth, vec2<i32>(v.clip.xy), 0);
         if below > 0.0 {
-            let size = vec2<f32>(textureDimensions(scene_depth));
             let ndc = vec2<f32>(v.clip.x / size.x * 2.0 - 1.0, 1.0 - v.clip.y / size.y * 2.0);
             let q = frame.inv_view_proj * vec4<f32>(ndc, below, 1.0);
             let bed = q.xyz / q.w;
             depth = max(v.world_pos.y - bed.y, 0.0);
-            through = distance(v.world_pos, bed);
+            through = max(dot(bed - v.world_pos, frame.view_dir.xyz), 0.0);
         }
-        let lit = surface_sun() * max(dot(n, l), 0.0) * shade;
         // Sun and ambient summed as the game's water shader does (in
         // display values when surfaces are lit so), each scaled by the
         // material's diffuse and ambient colours.
@@ -947,19 +967,33 @@ fn surface(v: Varyings, front: bool) -> vec4<f32> {
             mirror = mix(mirror, seen.rgb * frame.mirror.y, seen.a);
         }
         rgb = (body * opacity * (1.0 - k) + mirror * k) / max(water_alpha, 1e-4);
-        // Foam along the shore, within about 3 m of it as the game's.
-        let pattern = base_texel.a * dot(base_texel.rgb, vec3<f32>(0.3333));
-        // Past a hundred metres or so surf is too fine to see; drawn there
-        // it would outline every shore.
-        let near = 1.0 - smoothstep(40.0, 150.0, dist);
-        let foam = (1.0 - smoothstep(0.0, 3.0, depth)) * pattern * clamp(through * 2.0, 0.0, 1.0) * near;
-        rgb = mix(rgb, lit + ambient_light(vec3<f32>(0.0, 1.0, 0.0)), foam);
-        water_alpha = max(water_alpha, foam);
+        // Foam where the water looked through is thin, gone at 3 m; then
+        // all of it, foam, body and mirror, fades to the scene behind
+        // over the last metre, so the water's edge is soft and what lies
+        // just under the surface shows as itself. From the game's water
+        // shader (`PgWaterFP`, the PC game's shader file): its foam map
+        // twice, over the screen's place bent by the wave plus the
+        // world's, in the light of sun and ambient.
+        let bent = v.clip.xy / size - n.xz * 0.1;
+        let foam_texel = 0.5 * (base_sample((bent + v.world_pos.xz) * 0.1)
+            + base_sample((v.world_pos.xz - bent + 0.5) * 0.15));
+        let foam = clamp(1.0 - 0.33 * through, 0.0, 1.0) * foam_texel.a * 0.85;
+        let foam_color = light_from_display(
+            light_to_display(foam_texel.rgb)
+                * (light_to_display(surface_sun()) * (max(dot(n, l), 0.0) * shade) + ambient_display(n)),
+        );
+        // Laid over what is there already, which lets `1 - water_alpha`
+        // of the scene through.
+        let under = water_alpha * (1.0 - foam);
+        water_alpha = under + foam;
+        rgb = (rgb * under + foam_color * foam) / max(water_alpha, 1e-4);
+        water_alpha = water_alpha * clamp(0.95 * through, 0.0, 1.0);
     } else if materials[material_at].params.y > 0.5 {
+        // A back face is lit by its own normal, as its front is: none of
+        // the game's model, grass or ground pixel shaders asks which side
+        // it draws (only its refraction and composite ones read where
+        // they are on the screen, and the side comes with that).
         var n = v.normal;
-        if !front {
-            n = -n;
-        }
         if materials[material_at].maps.y > 0.5 && dot(v.tangent.xyz, v.tangent.xyz) > 1e-6 {
             // As the game decodes them: x in alpha, y in green, and z from
             // 1 - x² - 2y (linear in y, as its shaders have it).
@@ -992,10 +1026,7 @@ fn surface(v: Varyings, front: bool) -> vec4<f32> {
             );
             return vec4<f32>(textureLoad(scene_color, at, 0).rgb * materials[material_at].emissive.rgb, 1.0);
         }
-        var surface_n = normalize(v.normal + vec3<f32>(0.0, 1e-6, 0.0));
-        if !front {
-            surface_n = -surface_n;
-        }
+        let surface_n = normalize(v.normal + vec3<f32>(0.0, 1e-6, 0.0));
         // The shadow maps (nine taps) are read only where the sun can
         // light the surface: everything shade scales is zero where it
         // can't (the sun term by N.L, the highlight only with N.L > 0).
@@ -1041,7 +1072,15 @@ fn surface(v: Varyings, front: bool) -> vec4<f32> {
                 let f0 = materials[material_at].reflection.y;
                 strength = strength * (f0 + (1.0 - f0) * pow(1.0 - max(dot(n, view), 0.0), 5.0));
             }
-            shine = shine + environment(reflect(-view, n)) * tint * strength;
+            let r = reflect(-view, n);
+            if textureNumLevels(reflection_map) > 1u {
+                // As the game's shaders (PgDiffSpecReflNormFP): its one
+                // cube, as stored, through the map as stored, added to the
+                // lit colour in display values.
+                mirrored = textureSample(reflection_map, reflection_sampler, r).rgb * srgb_encode(tint) * strength;
+            } else {
+                shine = shine + environment(r) * tint * strength;
+            }
         }
         rgb = lit;
     }
@@ -1049,12 +1088,20 @@ fn surface(v: Varyings, front: bool) -> vec4<f32> {
         rgb = rgb * v.color.rgb;
     }
     rgb = rgb + shine;
-    // Light the surface gives off, on top of what it reflects.
-    var glow = surface_emissive(v);
-    if materials[material_at].emissive.w > 0.5 {
-        glow = glow * spec_texel;
+    if materials[material_at].reflection.x > 0.0 {
+        let display = pow(max(rgb, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.2));
+        rgb = pow(display + mirrored, vec3<f32>(2.2));
     }
-    rgb = rgb + glow;
+    // Light the surface gives off, on top of what it reflects. Through its
+    // map it is as the game's shaders (051 and its kin) sum it: the map as
+    // stored times its colour, on display values.
+    let glow = surface_emissive(v);
+    if materials[material_at].emissive.w > 0.5 {
+        let map = select(spec_texel, srgb_encode(spec_texel), frame.sun_color.a >= 0.5);
+        rgb = light_from_display(light_to_display(rgb) + glow * map);
+    } else {
+        rgb = rgb + glow;
+    }
     // Bright highlights make glass more opaque, as the game's shaders have it.
     var alpha = clamp(max(base.a, dot(spec_light, vec3<f32>(0.299, 0.587, 0.114))), 0.0, 1.0);
     if water {
@@ -1064,7 +1111,7 @@ fn surface(v: Varyings, front: bool) -> vec4<f32> {
         let facing = abs(dot(normalize(v.normal), normalize(frame.eye.xyz - v.world_pos)));
         alpha = alpha * facing * facing;
     }
-    if materials[material_at].direct.w > 0.5 && v.beams_lit < 0.5 {
+    if materials[material_at].direct.w > 0.5 && (u32(v.flags) & 1u) == 0u {
         alpha = alpha * frame.surface.y;
     }
     // The draw's tint over all of it, its own light too.
@@ -1072,9 +1119,23 @@ fn surface(v: Varyings, front: bool) -> vec4<f32> {
 }
 
 @fragment
-fn fs_main(v: Varyings, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+fn fs_main(v: Varyings) -> @location(0) vec4<f32> {
+    return shaded(v);
+}
+
+// An opaque or cut-out surface: the frame's alpha says where the motion
+// blur runs, 0 on what changed place since the last frame (from the 360
+// code, 0x821BFF70 and 0x821C4498: such a model is drawn with stencil 2,
+// which its blur leaves out).
+@fragment
+fn fs_solid(v: Varyings) -> @location(0) vec4<f32> {
+    let blurs = select(0.0, 1.0, (u32(v.flags) & 2u) == 0u);
+    return vec4<f32>(shaded(v).rgb, blurs);
+}
+
+fn shaded(v: Varyings) -> vec4<f32> {
     material_at = v.material;
-    let s = surface(v, front);
+    let s = surface(v);
     var rgb = s.rgb;
     if materials[material_at].params.w > 0.5 {
         // Per vertex as the game's, except over the sea's few huge
@@ -1085,7 +1146,31 @@ fn fs_main(v: Varyings, @builtin(front_facing) front: bool) -> @location(0) vec4
             rgb = through_air(rgb, v.haze);
         }
     }
+    if materials[material_at].direct.w > 0.5 {
+        // A beam blends as the game's frame does, on display values: here
+        // it dims what is behind it by its alpha, and its own light goes
+        // into the glow layer (`fs_cover`).
+        return vec4<f32>(0.0, 0.0, 0.0, 1.0 - pow(1.0 - s.a, 2.2));
+    }
+    if materials[material_at].reflection.x > 0.0 && materials[material_at].water.x < 0.5 && s.a < 1.0 {
+        return over_display(rgb, s.a);
+    }
     return vec4<f32>(rgb, s.a);
+}
+
+// A clear shiny layer (glass, the film over an eye) of linear colour `rgb`
+// and alpha `a`, blended as the game's frame blends it, on display values.
+// The frame here holds linear light, where a faint layer over something
+// dark came out far too bright (a pupil read as pale as the white, #1532).
+// What it adds and what it keeps are set so the blend gives the game's
+// answer over black and over white; between them it is within a few
+// hundredths (a blend can't raise what is behind it to a power).
+fn over_display(rgb: vec3<f32>, a: f32) -> vec4<f32> {
+    let own = pow(max(rgb, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.2)) * a;
+    let black = pow(own, vec3<f32>(2.2));
+    let white = pow(own + 1.0 - a, vec3<f32>(2.2));
+    let hides = clamp(1.0 - dot(white - black, vec3<f32>(0.2126, 0.7152, 0.0722)), 1e-3, 1.0);
+    return vec4<f32>(black / hides, hides);
 }
 
 // An additive surface (a glow) into the glow layer, in display values, as
@@ -1095,9 +1180,9 @@ fn fs_main(v: Varyings, @builtin(front_facing) front: bool) -> @location(0) vec4
 // (a particle) takes its texture as stored and its vertex colour as a
 // display value; any other is its colour turned to display values.
 @fragment
-fn fs_glow(v: Varyings, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+fn fs_glow(v: Varyings) -> @location(0) vec4<f32> {
     material_at = v.material;
-    let s = surface(v, front);
+    let s = surface(v);
     var rgb = pow(max(s.rgb, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.2));
     if materials[material_at].params.y < 0.5 && materials[material_at].params.z > 0.5 {
         let t = base_sample(v.uv);
@@ -1114,11 +1199,21 @@ fn fs_glow(v: Varyings, @builtin(front_facing) front: bool) -> @location(0) vec4
 }
 
 // A translucent surface over the glow layer: it hides what lies behind it
-// by its alpha, as it does the frame.
+// by its alpha, as it does the frame. A beam adds its own light to it, by
+// its alpha, in display values.
 @fragment
-fn fs_cover(v: Varyings, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+fn fs_cover(v: Varyings) -> @location(0) vec4<f32> {
     material_at = v.material;
-    return vec4<f32>(0.0, 0.0, 0.0, surface(v, front).a);
+    let s = surface(v);
+    var rgb = vec3<f32>(0.0);
+    if materials[material_at].direct.w > 0.5 {
+        rgb = s.rgb;
+        if materials[material_at].params.w > 0.5 {
+            rgb = through_air(rgb, v.haze);
+        }
+        rgb = pow(max(rgb, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.2)) * s.a;
+    }
+    return vec4<f32>(rgb, s.a);
 }
 
 // Light's stored (sRGB) value: undoes the decode a texture is sampled
@@ -1330,8 +1425,14 @@ fn place(v: VertexIn, instance: u32) -> Varyings {{
     var normal = {normal};
     var tangent = {tangent};{skin}
     var model = draw.world;
+    var instance_opacity = 1.0;
     if draw.skin.w > 0u {{
-        model = model * palette[draw.skin.z + min(instance, draw.skin.w - 1u)];
+        // An instance's matrix carries 1 - its opacity where an affine
+        // matrix has 0 (`instance_with_opacity`).
+        var placed = palette[draw.skin.z + min(instance, draw.skin.w - 1u)];
+        instance_opacity = 1.0 - placed[0].w;
+        placed[0].w = 0.0;
+        model = model * placed;
     }}
     let world = model * local;
     var out: Varyings;
@@ -1348,13 +1449,14 @@ fn place(v: VertexIn, instance: u32) -> Varyings {{
     out.tangent = vec4<f32>((model * vec4<f32>(tangent.xyz, 0.0)).xyz, tangent.w);
     out.haze = vec4<f32>(0.0, 0.0, 0.0, 1.0);
     out.tint = draw.tint;
-    out.beams_lit = draw.uv.z;
+    out.flags = draw.uv.z;
     out.over_direct = draw.direct;
     out.over_specular = draw.specular;
     out.over_opacity = draw.uv.w;
     out.over_ambient = draw.ambient;
     out.over_emissive = draw.emissive;
     out.material = u32(draw.uv_v.w);
+    out.instance_opacity = instance_opacity;
     return out;
 }}
 
@@ -1509,7 +1611,8 @@ mod tests {
 
     /// Glows draw in display values: a particle's texture as stored times
     /// its vertex colour, what the air keeps and nothing scattered in; a
-    /// translucent surface covers them by its alpha alone.
+    /// translucent surface covers them by its alpha, and a beam adds its
+    /// light to them.
     #[test]
     fn glows_draw_in_display_values() {
         let layout =
@@ -1523,7 +1626,11 @@ mod tests {
             )
         );
         assert!(src.contains("var keep = vec3<f32>(v.haze.a);"));
-        assert!(src.contains("return vec4<f32>(0.0, 0.0, 0.0, surface(v, front).a);"));
+        // It adds no light of its own, unless it is a beam.
+        let cover = src.split("fn fs_cover").nth(1).unwrap();
+        let (cover, _) = cover.split_once("\n}").unwrap();
+        assert!(cover.contains("var rgb = vec3<f32>(0.0);"));
+        assert!(cover.contains("if materials[material_at].direct.w > 0.5 {"));
         let glow = src.split("fn fs_glow").nth(1).unwrap();
         let glow = glow.split("fn fs_cover").next().unwrap();
         assert!(!glow.contains("through_air"));

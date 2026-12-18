@@ -90,8 +90,10 @@ Related components. Traced (readers), consumers as stated:
 - `EffectVelocityControl` (`EffectName`, `HardPointName`, `MinVelocity` 1,
   `MaxVelocity` 10, `ShowOnlyInWater`; table 0x83655BE8). On activation
   (0x82404D80) each record is copied to table 0x83658698 with both
-  speeds squared. Open: the reader (a function near 0x82404EA8).
-  Inferred: wakes and spray shown only between the two speeds.
+  speeds squared. The reader is 0x82257B70 (see [vfx.md](vfx.md)): wakes
+  and spray, shown only in water and between the two speeds. Traced. The
+  effect template's id is the word at +0 (`43ac6115`, name unknown), the
+  record's `Name` at +8.
 - `OSMParameter` (table 0x83655494) can swap the effect name an object
   asks for. Traced (0x8222FA68, 0x82230030).
 
@@ -178,9 +180,10 @@ Particles come from a buffer per emitter (`ParticleBuf_ForEmitter`
   the emitter's shape by weight (0x821AD4D8), then a point at corner +
   a × edge1 + b × edge2, with a = rand and b = rand × (1 − a). This is
   not even over the triangle: points crowd the end of the second edge.
-  It then moves the point back by rand × a vector the caller passes.
-  Inferred: the effect's movement this frame, which spreads the
-  particles along the path. The point and the triangle's normal are
+  It then moves the point back by rand × a vector the caller passes:
+  the effect's movement this frame (0x821D8060 to 0x821D80B0, zero in
+  its first frame), which spreads the particles along the path. Traced;
+  ported (`Particles::step`). The point and the triangle's normal are
   turned into the emitter's frame. Kinds 1, 4, 5 use
   `MeshEmit_Place` (0x821E9CB8); kind 7's height is height ± variance.
 - **The emitter's frame** (`Emitter_KeyedTransform` 0x821E0A88): its
@@ -438,6 +441,8 @@ reach.
 | 0x8241E3D0, 0x8241E720 | `Hardpoint_Find`, `Hardpoint_WorldTransform` | Hardpoint lookups |
 | 0x8241E538 | `Hardpoint_FindInModel` | Model hardpoint, else bone chain |
 | 0x8222FA68 | `Effect_StartOnHardpoint` | Linked effect, mesh set-up |
+| 0x82408C30 | Template spawn, its `PhysicalLink`s | Each child linked with its record's place and turn (0x82855E08, table 0x83656008): the RPG flash's back blast is turned a quarter about x, out of the tube's back |
+| 0x82283A10 | Gun shot's effects | `MuzzleFlashTemplate` and `ShellEjectTemplate` spawned at their nodes' whole world transform, turn included; the flash is linked to its node after (0x823D9E10). Ported 2026-12-17 (#1541): every gun, launcher and cannon shows its own template's flash, a vehicle's turned by its `MuzzleFlashHardpoint` node. The flash following the gun after the shot is not ported |
 | 0x8222FD78 | `Effect_StopOnObject` | Remove an object's effects of a template |
 | 0x8222FF58 | `Link_MovePendingChildren` | Move waiting link records to a new object |
 | 0x82230030 | `StateOp_CreateObject` | A model state's `CreateObject` verb: an object at a bone (once labelled `AnimEvent_SpawnEffect`) |
@@ -458,7 +463,6 @@ reach.
 
 ## Still open
 
-- Who reads `EffectVelocityControl` (table 0x83658698).
 - What sets the keep byte; inferred live particles.
 - The movement vector the kind 0 start point is pulled back along.
 - The helicopter's vtable +100 value and the byte that picks the wash.

@@ -150,12 +150,7 @@ pub struct SeatPoints {
 
 /// [`SeatPoints`] of emplaced gun `m`, when its template has seat data
 /// and its model the nodes.
-pub fn seat_points<R: std::io::Read + std::io::Seek>(
-    source: Option<&mut m2_engine::AssetSource<R>>,
-    props: &Props,
-    templates: &Templates,
-    m: &Manned,
-) -> Option<SeatPoints> {
+pub fn seat_points(props: &Props, templates: &Templates, m: &Manned) -> Option<SeatPoints> {
     let s = templates.vehicle_seats.get(&m.template)?;
     let (k, seat) = s
         .seats
@@ -167,12 +162,9 @@ pub fn seat_points<R: std::io::Read + std::io::Seek>(
         .iter()
         .filter(|r| r.can_enter)
         .find_map(|r| s.entrance(r.link_name))?;
-    let (p, _) = props.get(m.entity)?;
-    let data = source?.model(m.model).ok()?;
-    let parsed = data.parse().ok()?;
     let node = |h: Option<u32>| {
-        let at = Vec3::from(m2_assets::vehicle::marker(&parsed, h?)?);
-        Some(p.position + p.rotation * at)
+        let ((at, _), (place, turn)) = props.hardpoint(m.entity, h?)?;
+        Some(place + turn * at)
     };
     Some(SeatPoints {
         entrance: node(entrance.hardpoint)?,
@@ -244,6 +236,60 @@ pub struct Placed {
 const SYNC_EVERY: f32 = 0.5;
 
 impl Placed {
+    /// The emplaced guns she could man: entity, template and prop. Not
+    /// one broken into its pieces, nor one lying over: the pick takes
+    /// entrances of upright vehicles only (0x82299E48, its up axis at
+    /// least [`UPRIGHT_MIN_Y`](m2_engine::seats::UPRIGHT_MIN_Y) high).
+    fn guns<'a>(
+        &'a self,
+        props: &'a Props,
+    ) -> impl Iterator<Item = (u32, u32, &'a crate::props::Prop)> + 'a {
+        self.known
+            .iter()
+            .filter(|(_, k)| k.0 == Kind::Emplaced)
+            .filter_map(|(&e, &(_, t))| Some((e, t, props.get(e)?.0)))
+            .filter(|(e, _, p)| {
+                (p.rotation * Vec3::Y).y >= m2_engine::seats::UPRIGHT_MIN_Y
+                    && props.knocked_loose(*e) != Some(true)
+            })
+    }
+
+    /// Puts each emplaced gun's prop where its body has got to, if a blast
+    /// or a vehicle knocked it loose: its entrance goes with it
+    /// (0x82440F30 places a vehicle's entrances by the object as it
+    /// stands). It was left where the layer had put it, with the prompt
+    /// to use it over bare ground (#1549).
+    pub fn follow(&self, props: &mut Props, physics: &Physics) {
+        for (&e, k) in &self.known {
+            if k.0 == Kind::Emplaced && props.knocked_loose(e) == Some(false) {
+                props.follow_body(physics, e);
+            }
+        }
+    }
+
+    /// The emplaced gun `her` could man now, the camera at `eye` looking
+    /// along `aim`, and its [`SeatPoints`]: the nearest
+    /// ([`emplacement_near`](Self::emplacement_near)), if its entrance is
+    /// in the use key's search as a vehicle's must be. The prompt and the
+    /// key both ask this.
+    pub fn in_search(
+        &self,
+        props: &Props,
+        templates: &Templates,
+        her: Vec3,
+        eye: Vec3,
+        aim: Vec3,
+    ) -> Option<(Manned, Option<SeatPoints>)> {
+        let m = self.emplacement_near(props, templates, her)?;
+        let points = seat_points(props, templates, &m);
+        points
+            .is_none_or(|p| {
+                let pad = m2_engine::seats::SEARCH_PAD;
+                m2_engine::seats::in_search(her, eye, aim, p.entrance, p.use_distance, pad)
+            })
+            .then_some((m, points))
+    }
+
     /// Takes in what now stands and lets go of what no longer does (its
     /// layer out, taken, broken): a pickup lies to be taken where it
     /// stands, drawn by its prop. Returns what was taken in.
@@ -397,10 +443,8 @@ impl Placed {
         keep: impl Fn(Vec3) -> bool,
     ) -> Option<Vec3> {
         let flat = |a: Vec3, b: Vec3| (a - b).with_y(0.0).length();
-        self.known
-            .iter()
-            .filter(|(_, k)| k.0 == Kind::Emplaced)
-            .filter_map(|(&e, _)| Some(props.get(e)?.0.position))
+        self.guns(props)
+            .map(|(.., p)| p.position)
             .filter(|&p| flat(p, from) <= seek && flat(p, to) <= reach && keep(p))
             .min_by(|a, b| flat(*a, to).total_cmp(&flat(*b, to)))
     }
@@ -408,17 +452,11 @@ impl Placed {
     /// How many emplaced guns are known, and the nearest to `at` that
     /// stands as a prop (entity and flat distance), for the log.
     pub fn emplaced_nearest(&self, props: &Props, at: Vec3) -> (usize, Option<(u32, f32)>) {
-        let known: Vec<u32> = self
-            .known
-            .iter()
-            .filter(|(_, k)| k.0 == Kind::Emplaced)
-            .map(|(&e, _)| e)
-            .collect();
-        let nearest = known
-            .iter()
-            .filter_map(|&e| Some((e, (props.get(e)?.0.position - at).with_y(0.0).length())))
+        let nearest = self
+            .guns(props)
+            .map(|(e, _, p)| (e, (p.position - at).with_y(0.0).length()))
             .min_by(|a, b| a.1.total_cmp(&b.1));
-        (known.len(), nearest)
+        (self.counts().emplaced, nearest)
     }
 
     /// The emplaced gun nearest `at` within [`MAN_REACH`], as she would
@@ -431,10 +469,7 @@ impl Placed {
         at: Vec3,
     ) -> Option<Manned> {
         let (e, t, p) = self
-            .known
-            .iter()
-            .filter(|(_, k)| k.0 == Kind::Emplaced)
-            .filter_map(|(&e, &(_, t))| Some((e, t, props.get(e)?.0)))
+            .guns(props)
             .map(|(e, t, p)| (e, t, p, (p.position - at).with_y(0.0).length()))
             .filter(|&(.., d)| d <= MAN_REACH)
             .min_by(|a, b| a.3.total_cmp(&b.3))
@@ -732,6 +767,53 @@ mod tests {
         // Facing +X: she stands on -X.
         let at = stand_behind(Vec3::ZERO, std::f32::consts::FRAC_PI_2, 0.0);
         assert!((at - Vec3::new(-MAN_BEHIND, 0.0, 0.0)).length() < 1e-5);
+    }
+
+    /// A gun a blast threw is manned where it lies, not where it stood
+    /// (#1549: the jungle gates' guns left "Use Heavy MG" over bare
+    /// ground), and not at all once it lies over.
+    #[test]
+    fn a_gun_knocked_loose_is_manned_where_it_lies_while_upright() {
+        let mut physics = Physics::new();
+        let mut props = Props::default();
+        let mut placed = Placed::default();
+        let gun = |placed: &Placed, props: &Props| {
+            placed
+                .guns(props)
+                .map(|(e, _, p)| (e, p.position))
+                .collect::<Vec<_>>()
+        };
+        let at = Vec3::new(0.0, 50.0, 0.0);
+        props.show_loose_for_test(&mut physics, 1, at);
+        placed.known.insert(1, (Kind::Emplaced, 0x8000_855a));
+        placed.follow(&mut props, &physics);
+        assert_eq!(gun(&placed, &props), [(1, at)]);
+
+        assert!(props.knock(&mut physics, 1, Vec3::X * 10.0, Vec3::ZERO, true));
+        for _ in 0..60 {
+            physics.step(1.0 / 60.0);
+        }
+        placed.follow(&mut props, &physics);
+        let now = gun(&placed, &props);
+        let body = props.loose_places(&physics)[0].1;
+        assert!(now[0].1.distance(body) < 1e-3, "{now:?}, its body {body}");
+        assert!(body.x > 5.0, "{body}");
+        let near = |p: Vec3| {
+            placed
+                .emplacement_for(&props, p, p, MAN_REACH, MAN_REACH, |_| true)
+                .is_some()
+        };
+        assert!(near(body) && !near(at));
+
+        // A second one, turned right over.
+        props.show_loose_for_test(&mut physics, 2, at);
+        placed.known = HashMap::from([(2, (Kind::Emplaced, 0x8000_855a))]);
+        assert!(props.knock(&mut physics, 2, Vec3::ZERO, Vec3::X * 3.0, true));
+        for _ in 0..40 {
+            physics.step(1.0 / 60.0);
+        }
+        placed.follow(&mut props, &physics);
+        assert_eq!(gun(&placed, &props), []);
     }
 
     fn info(kind: u32, heals: u32, gives: Vec<(u32, u32)>) -> PickupInfo {

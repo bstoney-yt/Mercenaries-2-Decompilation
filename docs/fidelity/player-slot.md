@@ -138,6 +138,11 @@ above the cinematic layer and keeps its buttons. A dialog box takes the
 overlay from an open menu until it closes; an open view is above both. The
 port does the same (`Support::keeps_keys`).
 
+The menu's mask holds bits 1 to 12 and 20: the four face buttons (5 to 8;
+6 is A and 7 X, [animation-system.md](animation-system.md)) never reach the
+on-foot layer under it. So with the menu open the use key starts no hijack
+and takes no context action (2026-12-17, `--menu-use-check`).
+
 Inside the PMC, `Player.SetInPmc` (0x8233FE28, slot +0x453) takes A, X and
 B from the on-foot mask (0x82443A20) but leaves the d-pad, so `Enter` is
 still posted. From the scripts: `MrxHq.GlobalEnter` (every HQ) puts the

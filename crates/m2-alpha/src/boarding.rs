@@ -1,6 +1,10 @@
 //! Her getting into or out of a vehicle as clips, one after another
 //! ([`m2_engine::vehicle_door::Step`]), the door swinging as they say.
 //!
+//! Out of an overturned vehicle (the exit kind `Crawl`) she crawls from
+//! under its middle to the clear point search's place
+//! ([`m2_engine::seats::Crawl`]) and gets up there.
+//!
 //! The use key seats her at once, as before, and starts a [`Boarding`]:
 //! while it lasts she can't drive, shoot or get out, only look about.
 //! Getting out by the clip (the exit kind `Animated`) she stays seated
@@ -48,6 +52,8 @@ pub struct Boarding {
     /// The dive is over: she is at the entrance, where her `EnterVehicle`
     /// clip now plays from.
     pub dived: bool,
+    /// Crawling out of an overturned vehicle (the exit kind `Crawl`).
+    pub crawl: Option<m2_engine::seats::Crawl>,
 }
 
 impl Boarding {
@@ -63,6 +69,15 @@ impl Boarding {
             unplayed: 0.0,
             dive: None,
             dived: false,
+            crawl: None,
+        }
+    }
+
+    /// Out of an overturned vehicle, crawling ([`m2_engine::seats::Crawl`]).
+    pub fn crawl(vehicle: usize, seat: Option<u32>, way: m2_engine::seats::Crawl) -> Self {
+        Self {
+            crawl: Some(way),
+            ..Self::exit(vehicle, seat, None)
         }
     }
 

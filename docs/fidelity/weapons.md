@@ -29,11 +29,17 @@ The port's versions are `m2-engine` `weapons.rs`, `durability.rs` and
   gap instead, so it fires at most once a frame and rounds its rate up to
   whole frames.
 - **Every round is a flying object.** The 360 has no hitscan. A round
-  leaves at `Velocity` x `HumanBoost` when a person fires it, starts as
+  leaves at `Velocity` x `HumanBoost` when the player fires it, starts as
   far along as the time the shot overshot, and is tested for hits every
   step along the line it flew. The port flies her rounds (row 43) and
   soldiers' hand-gun rounds (`Projectile::Army`, the gun's round's
-  `Velocity` x `HumanBoost`); the late start by overshoot is not ported.
+  `Velocity` alone); the late start by overshoot is not ported.
+- **A round is seen as its own model.** Its template's `ModelName` is a
+  glowing streak in its faction's colour, 2.1 m long on rifles' and
+  machine guns' rounds, 9.3 m on miniguns' and chain cannons', none on
+  shotguns', sniper rifles' and the anti-material rifle's (from samples).
+  The port draws it on the flying rounds. Her vehicles' and emplaced
+  guns' hits are still settled as they fire, with the model flown after.
 - **The drop over range is per metre.** A round's damage is
   `max(DamageMinimum, Damage - DamageDropoff x min(d - DamageDropoffStart,
   DamageDropoffStop))` for d metres flown past `DamageDropoffStart`. The
@@ -143,7 +149,20 @@ A gun has two records:
 **Launch** (`Projectile_Launch`, 0x82298208): **Traced.**
 
 - **Speed:** `Velocity` from the ammunition's `ControllerVelocity` (store
-  0x83652928, +8), times `HumanBoost` (+0x14) when a person fires it.
+  0x83652928, +8), times `HumanBoost` (+0x14) when the player fires it,
+  from a vehicle's gun too. The test is the gun's +0x1C, its player: the
+  same handle finds the camera in the player pool (0x83657FA8) for the
+  re-aim below. A soldier's gun has none, so his rounds fly at `Velocity`
+  alone (32 to 60 m/s; an RPG's rocket 25). Ported
+  (`m2_engine::weapons::launch_speed`), for her vehicles' and
+  emplacements' shells and rockets too.
+- **Who marks the gun:** 0x82286078(gun, holder) looks the holder up in
+  the player pool (0x83657FA8; 0 if none) and 0x82285FE0 writes the
+  holder to the gun's +0x18 and that player to its +0x1C, then does the
+  same for the guns linked to it (table 0x83656008). A player's seat
+  control calls it when she takes or changes a seat's gun (0x8242E380),
+  and with no holder when she leaves it (0x8242E268); an AI rider's
+  weapon choice calls it with the rider (0x822EE8E8), who is in no pool.
   `MaxVelocity` does not cap it here. `ControllerVelocity` also holds
   `MinVelocity`, `Accel` and `AccelTime`. Their reader is not traced.
 - **Late start:** the round is moved speed x overshoot along its

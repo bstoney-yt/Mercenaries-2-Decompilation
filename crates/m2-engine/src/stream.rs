@@ -27,7 +27,7 @@ use std::thread::JoinHandle;
 
 use m2_math::glam::{Mat4, Quat, Vec3, Vec4, Vec4Swizzles};
 use m2_render::{
-    BackendError, BlendMode, BufferUsage, DetailMap, DrawCall, DrawQueue, Geometry,
+    BackendError, BlendMode, BufferUsage, DepthFade, DetailMap, DrawCall, DrawQueue, Geometry,
     IndexBufferDesc, IndexBufferHandle, IndexFormat, Layer, MaterialDesc, MaterialId, Primitive,
     Reflection, RenderBackend, Specular, TerrainLayer, Topology, VertexBufferDesc,
     VertexBufferHandle,
@@ -58,8 +58,8 @@ pub enum Request {
 /// What the loader sends back.
 #[derive(Debug)]
 pub enum Loaded {
-    Terrain(Request, Result<TerrainMesh, AssetError>),
-    Model(u32, Result<CpuModel, AssetError>),
+    Terrain(Request, Result<Box<TerrainMesh>, AssetError>),
+    Model(u32, Result<Box<CpuModel>, AssetError>),
     Scatter(u32, Result<CellScatter, AssetError>),
     /// Sent before the terrain or model that first uses it.
     Texture(u32, Option<DecodedTexture>),
@@ -182,7 +182,12 @@ impl Loader {
                             .copied()
                             .unwrap_or_default();
                             let mesh = match request {
-                                Request::Cell(_) => world::terrain_cell(&mut source, h, centre),
+                                Request::Cell(_) => world::terrain_cell(&mut source, h, centre)
+                                    .map(|mut m| {
+                                        let fade = index.cell_fades.get(&h).copied();
+                                        m.fade = Some(fade.unwrap_or_default());
+                                        m
+                                    }),
                                 _ => world::low_res_tile(&mut source, h, centre),
                             };
                             if let Ok(m) = &mesh {
@@ -195,7 +200,7 @@ impl Loader {
                                     }
                                 }
                             }
-                            Loaded::Terrain(request, mesh)
+                            Loaded::Terrain(request, mesh.map(Box::new))
                         }
                         Request::Model(h) => {
                             let model = source.model(h).and_then(|d| {
@@ -219,7 +224,7 @@ impl Loader {
                                     }
                                 }
                             }
-                            Loaded::Model(h, model)
+                            Loaded::Model(h, model.map(Box::new))
                         }
                         Request::Scatter(h) => {
                             let centre = index.cells.get(&h).copied().unwrap_or_default();
@@ -497,10 +502,52 @@ struct ClumpGpu {
     count: u32,
     material: MaterialId,
     translucent: bool,
-    /// The mesh's fade distances (m): its instances are gone past the
-    /// second.
-    fade: [f32; 2],
+    /// Its material is a cut-out: grass, a bush.
+    cut_out: bool,
+    /// How it goes with view depth ([`scatter::ClumpMesh::depth_fade`]).
+    fade: Option<DepthFade>,
+    /// What an opaque mesh's instances are drawn with where they fade:
+    /// blended. A cut-out's `material` thins out by itself.
+    fading: Option<MaterialId>,
     instances: Vec<Mat4>,
+    /// A sphere round the places of each [`CLUMP_RUN`] instances in turn:
+    /// centre, radius.
+    bounds: Vec<(Vec3, f32)>,
+}
+
+/// Where a tree's stand-in starts to show, as a share of its fade
+/// distance: from there to the fade distance it fades in, whole beyond.
+/// From the 360 code: `Trees_CellFade` (0x821EF2C0) draws a tree's
+/// billboard where (d - start) / (fade - start) is above 0 (0x820baf14),
+/// with that, at most 1 (0x820baee8), as its opacity, and the start is
+/// the fade times 0.75 (0x820caf1c, in `Trees_UpdateVisible` 0x821F0938).
+pub const STAND_IN_FROM: f32 = 0.75;
+/// How a tree cell's fade distance grows each frame after the cell comes
+/// in, from [`STAND_IN_FROM`] times the eye's distance from the cell then
+/// up to its trees' own: 360 code, `Trees_UpdateVisible` (0x821F0938,
+/// 1.01 at 0x820f96dc), once a frame. So a cell's near trees come in from
+/// near to far rather than all at once.
+pub const CELL_FADE_GROWTH: f32 = 1.01;
+
+/// A tree's stand-in's opacity at `d` metres, its fade distance being
+/// `fade`; 0 draws none.
+pub fn stand_in_opacity(d: f32, fade: f32) -> f32 {
+    let start = fade * STAND_IN_FROM;
+    if fade <= start {
+        return 1.0;
+    }
+    ((d - start) / (fade - start)).clamp(0.0, 1.0)
+}
+
+/// A tree cell's fade distance when it comes in at `d` metres from the
+/// eye ([`CELL_FADE_GROWTH`]).
+pub fn cell_fade_start(d: f32) -> f32 {
+    d * STAND_IN_FROM
+}
+
+/// A tree cell's fade distance a frame after `fade`, at most `most`.
+pub fn cell_fade_grown(fade: f32, most: f32) -> f32 {
+    (fade * CELL_FADE_GROWTH).min(most)
 }
 
 /// A species' far stand-in on the GPU ([`world::FarTree`]): its parts,
@@ -645,8 +692,9 @@ enum Slot<T> {
     Failed,
 }
 
-/// Metres per repeat of the terrain detail texture. Invented: the game's
-/// own scale for it has not been found.
+/// Metres per repeat of the detail texture on low-resolution tiles, which
+/// have no `TerrainFade`. Invented; cells take their own
+/// ([`world::TerrainFade::tiling`]).
 const DETAIL_TILE: f32 = 6.0;
 
 /// Grid cell size for finding placed models near the camera.
@@ -675,6 +723,9 @@ pub struct WorldStats {
 /// The streamed island.
 #[derive(Debug)]
 pub struct World {
+    /// Leave the ground's cut-out clumps (grass, bushes) out of the
+    /// picture, for a check that compares it with and without them.
+    pub hide_grass: bool,
     /// Whether the island's placed objects that come loose whole are put
     /// up as sleeping bodies of their own (gap P7; on unless turned off),
     /// as the 360's props are
@@ -737,6 +788,10 @@ pub struct World {
     scatter: HashMap<u32, Slot<Vec<ClumpGpu>>>,
     /// Each tree species' far stand-in, by species.
     far_trees: Vec<Option<FarTreeGpu>>,
+    /// Each tree cell's fade distance while it grows in
+    /// ([`CELL_FADE_GROWTH`]), by bucket: the buckets stand for the 360's
+    /// tree cells.
+    tree_cells: FastMap<(i32, i32), f32>,
     objects: FastMap<(i32, i32), Vec<usize>>,
     /// Placed objects by model hash.
     by_model: HashMap<u32, Vec<usize>>,
@@ -852,6 +907,17 @@ impl World {
             Ok(t) => materials.add_texture(backend, foam, Some(&t))?,
             Err(e) => eprintln!("sea foam texture {foam:08x}: {e}"),
         }
+        // What every shiny surface mirrors, wherever it is: the game binds
+        // this one cube for all its model draws (0x8256BBA8, sampler 13).
+        let cube = m2_assets::name_hash("global_defaultcubemap");
+        match source.cube(cube) {
+            Ok((size, faces)) => {
+                if let Err(e) = backend.set_reflection_map(size, &faces) {
+                    eprintln!("reflection cube {cube:08x}: {e}");
+                }
+            }
+            Err(e) => eprintln!("reflection cube {cube:08x}: {e}"),
+        }
         // The noise the game's cloud shaders build the sky's clouds from.
         let noise = m2_assets::name_hash("cloud_noise");
         match source.texture(noise, 512) {
@@ -935,6 +1001,7 @@ impl World {
             collided: HashSet::new(),
             scatter: HashMap::new(),
             far_trees,
+            tree_cells: FastMap::default(),
             objects,
             by_model,
             by_entity,
@@ -944,6 +1011,7 @@ impl World {
             cloud_noise,
             sun_flare,
             screen_rain,
+            hide_grass: false,
             stats: WorldStats::default(),
             destroyed: HashSet::new(),
             loose: HashMap::new(),
@@ -1568,7 +1636,10 @@ impl World {
         materials: &mut MaterialCache,
         clumps: Vec<ClumpGpu>,
     ) -> Result<(), BackendError> {
-        let held = clumps.iter().map(|c| c.material).collect();
+        let held = clumps
+            .iter()
+            .flat_map(|c| std::iter::once(c.material).chain(c.fading))
+            .collect();
         destroy_clumps(backend, clumps)?;
         self.give_back(backend, materials, held)
     }
@@ -1919,7 +1990,32 @@ impl World {
                                 if m.material.flags & flags::HIDDEN != 0 {
                                     continue;
                                 }
-                                let material = materials.material(backend, &m.material)?;
+                                let fade = m.depth_fade();
+                                // A cut-out thins out; anything else is
+                                // blended where it fades and whole before
+                                // (the 360's draw states 0x821F8878 picks).
+                                let (material, fading) = match fade {
+                                    Some(f) => {
+                                        let near = materials.fading_material(
+                                            backend,
+                                            &m.material,
+                                            f,
+                                            false,
+                                        )?;
+                                        let fading = if materials.is_opaque(near) {
+                                            Some(materials.fading_material(
+                                                backend,
+                                                &m.material,
+                                                f,
+                                                true,
+                                            )?)
+                                        } else {
+                                            None
+                                        };
+                                        (near, fading)
+                                    }
+                                    None => (materials.material(backend, &m.material)?, None),
+                                };
                                 clumps.push(ClumpGpu {
                                     vertex_buffer: backend.create_vertex_buffer(
                                         &m.vertex_desc(),
@@ -1932,7 +2028,14 @@ impl World {
                                     count: m.indices.len() as u32,
                                     material,
                                     translucent: materials.is_translucent(material),
-                                    fade: m.fade,
+                                    cut_out: m.material.flags & flags::CUT_OUT != 0,
+                                    fade,
+                                    fading,
+                                    bounds: m
+                                        .instances
+                                        .chunks(CLUMP_RUN)
+                                        .map(places_bounds)
+                                        .collect(),
                                     instances: m.instances,
                                 });
                             }
@@ -1994,7 +2097,7 @@ impl World {
                     detail_map,
                     layers,
                 } => {
-                    let key = ground_key(*colour_map, *detail_map, layers);
+                    let key = ground_key(*colour_map, *detail_map, layers, mesh.fade);
                     match self.terrain_materials.get(&key) {
                         Some(&m) if materials.hold(m) => m,
                         _ => {
@@ -2003,7 +2106,13 @@ impl World {
                                 surface.textures().iter().map(|&(t, _, _)| t).collect();
                             let m = materials.define_held(
                                 backend,
-                                &ground_material(materials, *colour_map, *detail_map, layers),
+                                &ground_material(
+                                    materials,
+                                    *colour_map,
+                                    *detail_map,
+                                    layers,
+                                    mesh.fade,
+                                ),
                                 &textures,
                             )?;
                             // Kept only once every texture is known.
@@ -2070,6 +2179,7 @@ impl World {
                         uv_offset: [0.0; 2],
                         tint: [1.0; 4],
                         beams_lit: false,
+                        moved: false,
                         surface: m2_render::SurfaceOverride::NONE,
                     },
                     layer: Layer::WORLD,
@@ -2111,22 +2221,68 @@ impl World {
         let mut drawn = 0;
         // Trees past their fade (or whose model hasn't loaded) within the
         // prop distance, by species.
-        let mut far: Vec<Vec<usize>> = vec![Vec::new(); self.far_trees.len()];
+        let mut far: Vec<Vec<(usize, f32)>> = vec![Vec::new(); self.far_trees.len()];
+        // A cell out of reach comes in afresh, as the 360's do when it
+        // loads them again.
+        self.tree_cells
+            .retain(|&(bx, bz), _| (b0.0..=b1.0).contains(&bx) && (b0.1..=b1.1).contains(&bz));
         for bx in b0.0..=b1.0 {
             for bz in b0.1..=b1.1 {
-                for &i in self.objects.get(&(bx, bz)).map_or(&[][..], Vec::as_slice) {
+                let placed = self.objects.get(&(bx, bz)).map_or(&[][..], Vec::as_slice);
+                // The cell's fade distance, grown since its first tree's
+                // model came in.
+                let cell_fade = match self.tree_cells.get_mut(&(bx, bz)) {
+                    Some(f) => {
+                        *f = cell_fade_grown(*f, self.settings.prop_distance);
+                        Some(*f)
+                    }
+                    None => {
+                        let came = placed.iter().any(|&i| {
+                            let o = &self.index.objects[i];
+                            world::tree_species(o.entity).is_some()
+                                && matches!(self.models.get(&o.model), Some(Slot::Ready(_)))
+                        });
+                        came.then(|| {
+                            let centre = Vec3::new(
+                                (bx as f32 + 0.5) * BUCKET,
+                                eye.y,
+                                (bz as f32 + 0.5) * BUCKET,
+                            );
+                            let f = cell_fade_start(centre.distance(eye));
+                            self.tree_cells.insert((bx, bz), f);
+                            f
+                        })
+                    }
+                };
+                for &i in placed {
                     let o = &self.index.objects[i];
                     let d = o.position.distance(eye);
                     if let Some(species) = world::tree_species(o.entity)
                         && d <= self.settings.prop_distance
-                        && (d > self.settings.reach_limit(o)
-                            || !matches!(self.models.get(&o.model), Some(Slot::Ready(_))))
                         && !self.hidden.contains(&o.model)
                     {
-                        if let Some(list) = far.get_mut(species) {
-                            list.push(i);
+                        let limit = self.settings.reach_limit(o);
+                        let fade = cell_fade.map_or(limit, |f| f.min(limit));
+                        let ready = matches!(self.models.get(&o.model), Some(Slot::Ready(_)));
+                        let gone = self.knocked.contains_key(&i) || self.taken.contains(&i);
+                        // Its stand-in fades in as it nears its fade
+                        // distance, over the model; whole where the model
+                        // isn't drawn.
+                        let opacity = if !ready || d > fade {
+                            1.0
+                        } else if gone {
+                            0.0
+                        } else {
+                            stand_in_opacity(d, fade)
+                        };
+                        if opacity > 0.0
+                            && let Some(list) = far.get_mut(species)
+                        {
+                            list.push((i, opacity));
                         }
-                        continue;
+                        if !ready || d > fade {
+                            continue;
+                        }
                     }
                     if d > self.settings.reach_limit(o)
                         || self.knocked.contains_key(&i)
@@ -2196,6 +2352,7 @@ impl World {
                 continue;
             }
             let placed = Mat4::from_rotation_translation(o.rotation, o.position);
+            queue.place("object", i as u64, &places);
             m.draw_moved(
                 queue,
                 placed,
@@ -2205,6 +2362,7 @@ impl World {
             );
             drawn += 1;
         }
+        queue.moved(false);
         self.stats.objects_drawn = drawn;
         self.stats.far_trees_drawn = self.draw_far_trees(backend, queue, eye, frustum, &far)?;
         self.stats.scatter_drawn = self.draw_scatter(backend, queue, eye, frustum)?;
@@ -2229,6 +2387,7 @@ impl World {
                 uv_offset: [0.0; 2],
                 tint: [1.0; 4],
                 beams_lit: false,
+                moved: false,
                 surface: m2_render::SurfaceOverride::NONE,
             },
             layer: Layer::WORLD,
@@ -2254,6 +2413,7 @@ impl World {
                     uv_offset: [0.0; 2],
                     tint: [1.0; 4],
                     beams_lit: false,
+                    moved: false,
                     surface: m2_render::SurfaceOverride::NONE,
                 },
                 layer: Layer::WORLD,
@@ -2399,6 +2559,23 @@ impl World {
         }
     }
 
+    /// The place of the loaded clump of grass (a cut-out mesh, not litter
+    /// or stones) nearest `eye` of those `from` to `to` metres off.
+    pub fn grass_near(&self, eye: Vec3, from: f32, to: f32) -> Option<Vec3> {
+        self.scatter
+            .values()
+            .filter_map(|s| match s {
+                Slot::Ready(clumps) => Some(clumps),
+                _ => None,
+            })
+            .flatten()
+            .filter(|c| c.cut_out)
+            .flat_map(|c| &c.instances)
+            .map(|m| m.w_axis.truncate())
+            .filter(|at| (from..=to).contains(&at.distance(eye)))
+            .min_by(|a, b| a.distance(eye).total_cmp(&b.distance(eye)))
+    }
+
     /// Queues each clump mesh once, instanced at its instances in range
     /// and in view. Returns the instances drawn.
     fn draw_scatter(
@@ -2413,55 +2590,70 @@ impl World {
         for slot in self.scatter.values() {
             let Slot::Ready(clumps) = slot else { continue };
             for c in clumps {
-                // Each mesh's instances stop at its own fade end (the
-                // scatter record's second fade distance: 70 m for most of
-                // the grass, 40-50 m for the rest), within the scatter
-                // reach. Playtest (a phone at the villa, 13-27 fps, held
-                // by the GPU): out to the reach, 150 m, 4,115 clumps drew
-                // there; to their fade ends 647, the ground near her as
-                // grassed as before. (An earlier try on a device left the
-                // ground bare; that wasn't reproduced on the PC's render.)
-                // The fade in between isn't drawn: they stop at its end.
-                let reach = if c.fade[1] > 0.0 {
-                    c.fade[1].min(self.settings.scatter_distance)
-                } else {
-                    self.settings.scatter_distance
-                };
-                let reach2 = reach * reach;
-                near.clear();
-                near.extend(c.instances.iter().filter(|m| {
-                    let at = m.w_axis.truncate();
-                    at.distance_squared(eye) <= reach2 && frustum.sees(at, CLUMP_RADIUS)
-                }));
-                if near.is_empty() {
+                if self.hide_grass && c.cut_out {
                     continue;
                 }
-                drawn += near.len();
-                let instances = backend.set_skin(&near)?;
-                queue.push(Primitive {
-                    call: DrawCall {
-                        material: c.material,
-                        topology: Topology::TriangleList,
-                        vertex_buffer: c.vertex_buffer,
-                        geometry: Geometry::Indexed {
-                            buffer: c.index_buffer,
-                            first: 0,
-                            count: c.count,
-                            base_vertex: 0,
+                // Each mesh's instances stop where it has faded away (50 m
+                // of depth for most of the grass, 30-40 m for the rest),
+                // within the scatter reach.
+                let reach = self.settings.scatter_distance;
+                let reach2 = reach * reach;
+                let in_view = |m: &&Mat4| {
+                    let at = m.w_axis.truncate();
+                    at.distance_squared(eye) <= reach2 && frustum.sees(at, CLUMP_RADIUS)
+                };
+                // Whole, then where an opaque mesh is blended away.
+                let turns = [
+                    Some((c.material, c.translucent)),
+                    c.fading.map(|m| (m, true)),
+                ];
+                for (turn, (material, translucent)) in turns.into_iter().flatten().enumerate() {
+                    near.clear();
+                    // Most runs of instances have none to draw: they are
+                    // left without looking at each one.
+                    let runs = c.instances.chunks(CLUMP_RUN).zip(&c.bounds);
+                    for (run, &bounds) in runs {
+                        if clumps_out(bounds, eye, reach, frustum, c.fade) {
+                            continue;
+                        }
+                        near.extend(run.iter().filter(in_view).filter(|m| {
+                            match clump_fades(frustum.depth(m.w_axis.truncate()), c.fade) {
+                                Some(fades) => c.fading.is_none() || fades == (turn == 1),
+                                None => false,
+                            }
+                        }));
+                    }
+                    if near.is_empty() {
+                        continue;
+                    }
+                    drawn += near.len();
+                    let instances = backend.set_skin(&near)?;
+                    queue.push(Primitive {
+                        call: DrawCall {
+                            material,
+                            topology: Topology::TriangleList,
+                            vertex_buffer: c.vertex_buffer,
+                            geometry: Geometry::Indexed {
+                                buffer: c.index_buffer,
+                                first: 0,
+                                count: c.count,
+                                base_vertex: 0,
+                            },
+                            world: Mat4::IDENTITY,
+                            skin: None,
+                            instances: Some(instances),
+                            uv_offset: [0.0; 2],
+                            tint: [1.0; 4],
+                            beams_lit: false,
+                            moved: false,
+                            surface: m2_render::SurfaceOverride::NONE,
                         },
-                        world: Mat4::IDENTITY,
-                        skin: None,
-                        instances: Some(instances),
-                        uv_offset: [0.0; 2],
-                        tint: [1.0; 4],
-                        beams_lit: false,
-                        surface: m2_render::SurfaceOverride::NONE,
-                    },
-                    layer: Layer::WORLD,
-                    translucent: c.translucent,
-                    sort_origin: near[0].w_axis.truncate(),
-                    user: 0,
-                });
+                        layer: Layer::WORLD,
+                        translucent,
+                        sort_origin: near[0].w_axis.truncate(),
+                        user: 0,
+                    });
+                }
             }
         }
         Ok(drawn)
@@ -2470,16 +2662,17 @@ impl World {
 
 impl World {
     /// Queues each species' far stand-in once per range, instanced at its
-    /// trees in `far` (object indices by species) that are in view: the
-    /// parts turned about the vertical to face `eye`, the cap turned with
-    /// its tree. Returns the trees drawn.
+    /// trees in `far` (object indices and the stand-in's opacity there
+    /// ([`stand_in_opacity`]), by species) that are in view: the parts
+    /// turned about the vertical to face `eye`, the cap turned with its
+    /// tree. Returns the trees drawn.
     fn draw_far_trees(
         &self,
         backend: &mut dyn RenderBackend,
         queue: &mut DrawQueue,
         eye: Vec3,
         frustum: &Frustum,
-        far: &[Vec<usize>],
+        far: &[Vec<(usize, f32)>],
     ) -> Result<usize, BackendError> {
         let mut drawn = 0;
         let mut facing: Vec<Mat4> = Vec::new();
@@ -2488,15 +2681,21 @@ impl World {
             let Some(gpu) = gpu else { continue };
             facing.clear();
             placed.clear();
-            for &i in trees {
+            for &(i, opacity) in trees {
                 let o = &self.index.objects[i];
                 if !frustum.sees(o.position + Vec3::Y * gpu.middle, gpu.radius) {
                     continue;
                 }
                 let to_eye = eye - o.position;
                 let turn = Quat::from_rotation_y(to_eye.x.atan2(to_eye.z));
-                facing.push(Mat4::from_rotation_translation(turn, o.position));
-                placed.push(Mat4::from_rotation_translation(o.rotation, o.position));
+                facing.push(m2_render::instance_with_opacity(
+                    Mat4::from_rotation_translation(turn, o.position),
+                    opacity,
+                ));
+                placed.push(m2_render::instance_with_opacity(
+                    Mat4::from_rotation_translation(o.rotation, o.position),
+                    opacity,
+                ));
             }
             if facing.is_empty() {
                 continue;
@@ -2522,6 +2721,7 @@ impl World {
                         uv_offset: [0.0; 2],
                         tint: [1.0; 4],
                         beams_lit: false,
+                        moved: false,
                         surface: m2_render::SurfaceOverride::NONE,
                     },
                     layer: Layer::WORLD,
@@ -2535,9 +2735,46 @@ impl World {
     }
 }
 
+/// How many of a clump mesh's instances are culled together.
+const CLUMP_RUN: usize = 32;
+
+/// The sphere round the middle of the box of `instances`' places.
+fn places_bounds(instances: &[Mat4]) -> (Vec3, f32) {
+    let places = || instances.iter().map(|m| m.w_axis.truncate());
+    let lo = places().fold(Vec3::INFINITY, Vec3::min);
+    let hi = places().fold(Vec3::NEG_INFINITY, Vec3::max);
+    let centre = (lo + hi) * 0.5;
+    let radius = places().fold(0.0, |r: f32, p| r.max(p.distance(centre)));
+    (centre, radius)
+}
+
+/// Whether no instance within `bounds` can be drawn: all past `reach`, all
+/// out of view, or all faded away.
+fn clumps_out(
+    bounds: (Vec3, f32),
+    eye: Vec3,
+    reach: f32,
+    frustum: &Frustum,
+    fade: Option<DepthFade>,
+) -> bool {
+    let (centre, radius) = bounds;
+    // A metre over, against rounding.
+    let radius = radius + 1.0;
+    centre.distance(eye) - radius > reach
+        || !frustum.sees(centre, radius + CLUMP_RADIUS)
+        || clump_fades(frustum.depth(centre) - radius, fade).is_none()
+}
+
 /// How far a scatter clump reaches from its origin, metres, for culling
 /// (grass and bushes; generous so nothing pops at the screen's edge).
 const CLUMP_RADIUS: f32 = 4.0;
+
+/// Whether a clump `depth` ahead of the eye is fading by any of it; `None`
+/// once all of it is gone.
+fn clump_fades(depth: f32, fade: Option<DepthFade>) -> Option<bool> {
+    let Some(f) = fade else { return Some(false) };
+    (depth - CLUMP_RADIUS < f.gone).then_some(depth + CLUMP_RADIUS > f.whole)
+}
 
 fn destroy_clumps(
     backend: &mut dyn RenderBackend,
@@ -2556,23 +2793,40 @@ fn ground_key(
     colour_map: Option<u32>,
     detail_map: Option<u32>,
     layers: &[(u32, [[f32; 4]; 2])],
+    fade: Option<world::TerrainFade>,
 ) -> Vec<u32> {
     let mut key = vec![colour_map.unwrap_or(0), detail_map.unwrap_or(0)];
     for (t, rows) in layers {
         key.push(*t);
         key.extend(rows.iter().flatten().map(|f| f.to_bits()));
     }
+    if let Some(f) = fade {
+        key.extend(
+            [
+                f.global_start,
+                f.global_end,
+                f.detail_start,
+                f.detail_end,
+                f.tiling,
+            ]
+            .map(f32::to_bits),
+        );
+    }
     key
 }
 
 /// How ground is drawn (see [`MaterialDesc::ground`]): the cell's colour
 /// map clamped over the cell, the detail map tiled up close, and the tiled
-/// layers. Textures not yet loaded are left out.
+/// layers. Textures not yet loaded are left out. A cell's `fade` sets
+/// where the map takes over, where the grain fades and how often it
+/// repeats; without one (low-resolution tiles) the renderer's own and
+/// [`DETAIL_TILE`] are used.
 fn ground_material(
     materials: &MaterialCache,
     colour_map: Option<u32>,
     detail_map: Option<u32>,
     layers: &[(u32, [[f32; 4]; 2])],
+    fade: Option<world::TerrainFade>,
 ) -> MaterialDesc {
     // `M2_GROUND=map` draws the colour map alone, `=nodetail` leaves the
     // detail grain out, `=nolayers` leaves the tiled layers out (to see
@@ -2615,10 +2869,11 @@ fn ground_material(
             tile: std::env::var("M2_DETAIL_TILE")
                 .ok()
                 .and_then(|v| v.parse().ok())
-                .unwrap_or(DETAIL_TILE),
+                .unwrap_or(fade.map_or(DETAIL_TILE, |f| f.tiling)),
         }),
         layers: out,
         ground: true,
+        ground_fade: fade.map(|f| f.ground()),
         ..MaterialDesc::default()
     }
 }
@@ -2767,7 +3022,7 @@ impl SeaConstants {
 /// The game's human ragdoll ([`m2_assets::ragdoll`]): its model asset's
 /// bones and joints, as the 360 builds every person's from it
 /// (0x8218F980); `None`, logged, where it does not read.
-fn human_ragdoll<R: std::io::Read + std::io::Seek>(
+pub fn human_ragdoll<R: std::io::Read + std::io::Seek>(
     source: &mut crate::assets::AssetSource<R>,
 ) -> Option<m2_assets::ragdoll::HumanRagdoll> {
     use m2_assets::ragdoll::{HumanRagdoll, RAGDOLL};
@@ -2947,7 +3202,7 @@ fn water_cell(
     indices.extend([first, first + 1, first + 2, first, first + 2, first + 3]);
 }
 
-fn sea_plane(
+pub fn sea_plane(
     backend: &mut dyn RenderBackend,
     materials: &mut MaterialCache,
     level: f32,
@@ -3031,6 +3286,18 @@ impl Frustum {
     pub fn sees(&self, centre: Vec3, radius: f32) -> bool {
         self.0.iter().all(|p| p.xyz().dot(centre) + p.w >= -radius)
     }
+
+    /// How far in front of the eye `p` is along the view (0 for
+    /// [`everything`](Self::everything)).
+    pub fn depth(&self, p: Vec3) -> f32 {
+        // The left and right planes lean alike either side of the view.
+        let ahead = self.0[0] + self.0[1];
+        let length = ahead.xyz().length();
+        if length < 1e-4 {
+            return 0.0;
+        }
+        (ahead.xyz().dot(p) + ahead.w) / length
+    }
 }
 
 /// The placed objects of models `models` (by `by_model`), in object
@@ -3051,11 +3318,66 @@ fn in_object_order<'a, S: std::hash::BuildHasher>(
 
 #[cfg(test)]
 mod tests {
+    // 0x821EF2C0: a 200 m tree's stand-in starts at 150 m, is half there
+    // at 175 m and whole from 200 m.
+    #[test]
+    fn a_trees_stand_in_fades_in_over_the_last_quarter_of_its_fade() {
+        use super::stand_in_opacity;
+        assert_eq!(stand_in_opacity(100.0, 200.0), 0.0);
+        assert_eq!(stand_in_opacity(150.0, 200.0), 0.0);
+        assert!((stand_in_opacity(175.0, 200.0) - 0.5).abs() < 1e-6);
+        assert_eq!(stand_in_opacity(200.0, 200.0), 1.0);
+        assert_eq!(stand_in_opacity(400.0, 200.0), 1.0);
+    }
+
+    // 0x821F0938: a cell coming in 120 m off starts at 90 m and grows 1%
+    // a frame, to its trees' own distance and no further.
+    #[test]
+    fn a_tree_cells_fade_grows_in_from_three_quarters_of_its_distance() {
+        use super::{cell_fade_grown, cell_fade_start};
+        let mut f = cell_fade_start(120.0);
+        assert_eq!(f, 90.0);
+        f = cell_fade_grown(f, 200.0);
+        assert!((f - 90.9).abs() < 1e-4);
+        let mut frames = 1;
+        while f < 200.0 {
+            f = cell_fade_grown(f, 200.0);
+            frames += 1;
+        }
+        assert_eq!(f, 200.0);
+        // ln(200 / 90) / ln(1.01): about 81 frames.
+        assert_eq!(frames, 81);
+    }
     use super::*;
 
     // The standing objects are made bodies in the same order from two maps
     // seeded differently (as two runs' are), so their physics handles are
     // too.
+    #[test]
+    fn a_cells_ground_takes_its_fade_and_grain_repeat() {
+        let materials = crate::model::MaterialCache::new();
+        let fade = crate::world::TerrainFade {
+            global_start: -75.0,
+            global_end: 300.0,
+            ..crate::world::TerrainFade::default()
+        };
+        let cell = ground_material(&materials, None, None, &[], Some(fade));
+        assert_eq!(cell.ground_fade, Some(fade.ground()));
+        // Low-resolution tiles keep the renderer's own.
+        let tile = ground_material(&materials, None, None, &[], None);
+        assert_eq!(tile.ground_fade, None);
+        // A different fade is a different material.
+        assert_ne!(
+            ground_key(Some(1), Some(2), &[], Some(fade)),
+            ground_key(
+                Some(1),
+                Some(2),
+                &[],
+                Some(crate::world::TerrainFade::default())
+            )
+        );
+    }
+
     #[test]
     fn standing_objects_become_bodies_in_object_order_whatever_the_seed() {
         use std::collections::hash_map::RandomState;
@@ -3077,6 +3399,33 @@ mod tests {
         assert_eq!(first.len(), 400);
     }
 
+    /// Depth is along the view, not the distance, as the 360's fade is.
+    #[test]
+    fn a_clump_goes_by_its_depth() {
+        let eye = Vec3::new(100.0, 5.0, -40.0);
+        let view = Mat4::look_to_rh(eye, Vec3::X, Vec3::Y);
+        let proj = Mat4::perspective_rh(1.0, 16.0 / 9.0, 0.1, 1000.0);
+        let f = Frustum::from_view_proj(proj * view);
+        for p in [Vec3::new(30.0, 0.0, 0.0), Vec3::new(30.0, 4.0, 15.0)] {
+            assert!(
+                (f.depth(eye + p) - 30.0).abs() < 0.01,
+                "{}",
+                f.depth(eye + p)
+            );
+        }
+        assert_eq!(Frustum::everything().depth(eye), 0.0);
+
+        let fade = Some(DepthFade {
+            whole: 30.0,
+            gone: 50.0,
+        });
+        assert_eq!(clump_fades(20.0, fade), Some(false));
+        assert_eq!(clump_fades(30.0, fade), Some(true));
+        assert_eq!(clump_fades(50.0 + CLUMP_RADIUS * 0.9, fade), Some(true));
+        assert_eq!(clump_fades(50.0 + CLUMP_RADIUS, fade), None);
+        assert_eq!(clump_fades(500.0, None), Some(false));
+    }
+
     #[test]
     fn the_frustum_sees_ahead_not_behind() {
         let view = Mat4::look_at_rh(Vec3::ZERO, Vec3::new(0.0, 0.0, -1.0), Vec3::Y);
@@ -3088,6 +3437,46 @@ mod tests {
         // Big enough to reach into view from just outside it.
         assert!(f.sees(Vec3::new(60.0, 0.0, -50.0), 40.0));
         assert!(Frustum::everything().sees(Vec3::new(0.0, 0.0, 50.0), 0.0));
+    }
+
+    /// A clump is only left whole when none of its instances would have
+    /// drawn by itself.
+    #[test]
+    fn a_clump_left_out_has_nothing_to_draw() {
+        let eye = Vec3::new(3.0, 8.0, -5.0);
+        let frustum = Frustum::from_view_proj(
+            Mat4::perspective_rh(1.0, 1.6, 0.1, 5000.0)
+                * Mat4::look_to_rh(eye, Vec3::new(0.3, -0.1, -1.0), Vec3::Y),
+        );
+        let (reach, fade) = (
+            120.0,
+            Some(DepthFade {
+                whole: 30.0,
+                gone: 50.0,
+            }),
+        );
+        let (mut left, mut kept) = (0, 0);
+        for x in -30..30 {
+            for z in -30..30 {
+                let at = Vec3::new(x as f32 * 9.0, 2.0, z as f32 * 9.0);
+                let places = [at, at + Vec3::new(14.0, 1.0, -11.0)];
+                let bounds = places_bounds(&places.map(Mat4::from_translation));
+                for fade in [fade, None] {
+                    let drawn = places.iter().any(|&p| {
+                        p.distance(eye) <= reach
+                            && frustum.sees(p, CLUMP_RADIUS)
+                            && clump_fades(frustum.depth(p), fade).is_some()
+                    });
+                    if clumps_out(bounds, eye, reach, &frustum, fade) {
+                        assert!(!drawn, "{at}");
+                        left += 1;
+                    } else {
+                        kept += 1;
+                    }
+                }
+            }
+        }
+        assert!(left > 6000 && kept > 0, "{left} left, {kept} kept");
     }
 
     #[test]

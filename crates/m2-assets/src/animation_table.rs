@@ -564,7 +564,7 @@ pub fn character_clip(
     let cell = |row: usize, column: usize| table.cell(row, column).unwrap_or(ANY);
     let h = cell(first, handle);
     let in_use = (cell(first, uc), cell(first, un));
-    handle_rows(table, h, in_use, who, equipment, Some(key), fits)
+    handle_rows(table, h, in_use, who, (equipment, ANY), Some(key), fits)
 }
 
 /// The clip a character plays for animation handle `handle` (one the
@@ -577,7 +577,38 @@ pub fn handle_clip(
     equipment: u32,
     fits: impl Fn(u32) -> bool,
 ) -> Option<CharacterClip> {
-    handle_rows(table, handle, (ANY, ANY), who, equipment, None, fits)
+    handle_rows(table, handle, (ANY, ANY), who, (equipment, ANY), None, fits)
+}
+
+/// As [`handle_clip`], with what is held named too (`held`: its class and
+/// its own name, the weapon's `Equipment` fields): only reloads have rows
+/// for a name, the `bullpup rifle`'s, `shotgun`'s and `revolver`'s.
+pub fn handle_clip_held(
+    table: &AnimationTable,
+    handle: u32,
+    who: (u32, u32),
+    held: (u32, u32),
+    fits: impl Fn(u32) -> bool,
+) -> Option<CharacterClip> {
+    handle_rows(table, handle, (ANY, ANY), who, held, None, fits)
+}
+
+/// The weapons of `class` the on-foot table has rows for by name.
+pub fn held_names(table: &AnimationTable, class: u32) -> Vec<u32> {
+    let columns = table
+        .column(PRIMARY_EQUIPMENT_CLASS)
+        .zip(table.column(PRIMARY_EQUIPMENT_NAME));
+    let Some((c, n)) = columns else {
+        return Vec::new();
+    };
+    let mut names: Vec<u32> = (0..table.rows())
+        .filter(|&row| table.cell(row, c) == Some(class))
+        .filter_map(|row| table.cell(row, n))
+        .filter(|&name| name != ANY)
+        .collect();
+    names.sort_unstable();
+    names.dedup();
+    names
 }
 
 /// The animation handle the stance and action table ([`ACTIONS`]) gives
@@ -751,7 +782,15 @@ pub fn handle_clip_using(
     in_use: u32,
     fits: impl Fn(u32) -> bool,
 ) -> Option<CharacterClip> {
-    handle_rows(table, handle, (in_use, ANY), who, equipment, None, fits)
+    handle_rows(
+        table,
+        handle,
+        (in_use, ANY),
+        who,
+        (equipment, ANY),
+        None,
+        fits,
+    )
 }
 
 /// As [`handle_clip_using`], with the item in use named too (`in_use`:
@@ -765,7 +804,7 @@ pub fn handle_clip_in_use(
     in_use: (u32, u32),
     fits: impl Fn(u32) -> bool,
 ) -> Option<CharacterClip> {
-    handle_rows(table, handle, in_use, who, equipment, None, fits)
+    handle_rows(table, handle, in_use, who, (equipment, ANY), None, fits)
 }
 
 /// `GrabGrenade`: taking a thrown weapon in hand as its button goes down
@@ -888,8 +927,9 @@ fn foot_rows(table: &AnimationTable, query: [u32; 7]) -> Option<Vec<usize>> {
 
 /// [`character_clip`]'s and [`handle_clip`]'s pick from handle `h`'s
 /// rows with `in_use`, preferring `key` where a row lists it: the best
-/// row ([`foot_rows`]; what the 360's query fills in: 828011C0, the
-/// weapon's name left [`ANY`] here, which only 12 rows name).
+/// row ([`foot_rows`]; what the 360's query fills in: 828011C0). `held`
+/// is the weapon's class and its own name, which only 12 rows name, all
+/// reloads: [`ANY`] elsewhere.
 ///
 /// From the 360 code (82801508): when the best row is another
 /// character's the pick gives nothing but the table's stand-in clip
@@ -903,7 +943,7 @@ fn handle_rows(
     h: u32,
     in_use: (u32, u32),
     (gender, name): (u32, u32),
-    equipment: u32,
+    (equipment, held): (u32, u32),
     key: Option<u32>,
     fits: impl Fn(u32) -> bool,
 ) -> Option<CharacterClip> {
@@ -919,7 +959,7 @@ fn handle_rows(
     // then keeps the table's default (828011C0).
     let blank = |v: u32| if v == 0 { ANY } else { v };
     let (gender, name) = (blank(gender), blank(name));
-    let query = [h, gender, name, equipment, ANY, in_use.0, in_use.1];
+    let query = [h, gender, name, equipment, held, in_use.0, in_use.1];
     for row in foot_rows(table, query)? {
         let who = cell(row, c);
         if who != name && who != ANY {

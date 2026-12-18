@@ -478,6 +478,24 @@ pub struct Record {
     /// at +8; with it clear, a stop is at once. The ambience beds all set
     /// it: 1.5 s out, 1.5 s (or 3 s) in.
     pub envelope: Option<(f32, f32)>,
+    /// The shortest and the longest wait before it is heard, seconds; a
+    /// start draws evenly between them.
+    ///
+    /// From the 360 code: as a sound starts (`0x82838320`) it draws its
+    /// wait (`0x82842ED8`) from the floats at +0x10 (the middle) and
+    /// +0x14 (how far either side) of a long record's block at 0x2C, not
+    /// under 0, and the voice update (`0x82838558`) lets its wave play
+    /// only once that long has passed. The waits of a short record are the
+    /// engine's default block's, taken as 0.
+    ///
+    /// From the data (the `recordvol` example): 160 or so of 1,776
+    /// records wait; the fires' up to 0.25 s, so that several lit at once
+    /// do not sound as one.
+    pub wait: (f32, f32),
+    /// Whether it loops until it is stopped: the first byte of a long
+    /// record's block at 0x2C is the count of repeats its wave is given
+    /// (`0x82837D90`), 255 for ever.
+    pub loops: bool,
     pub variants: Vec<(u32, u32, f32)>,
     /// How a start picks among `variants` ([`Variation`]).
     pub variation: Variation,
@@ -710,6 +728,14 @@ impl CueTable {
                     exponent: f32::from_bits(word(0x24)),
                     envelope: (rec[0xc] != 0 && rec[0x2f] != 0)
                         .then(|| (f32::from_bits(word(0x30)), f32::from_bits(word(0x34)))),
+                    wait: if rec[0xc] != 0 && size >= GROUP_VARIANTS {
+                        let (middle, either) =
+                            (f32::from_bits(word(0x3c)), f32::from_bits(word(0x40)));
+                        ((middle - either).max(0.0), middle + either)
+                    } else {
+                        (0.0, 0.0)
+                    },
+                    loops: rec[0xc] != 0 && rec[0x2c] == u8::MAX,
                     variants: (first..size)
                         .step_by(12)
                         .filter(|at| at + 12 <= size)
@@ -727,6 +753,8 @@ impl CueTable {
                     positional: false,
                     exponent: 0.0,
                     envelope: None,
+                    wait: (0.0, 0.0),
+                    loops: false,
                     variants: Vec::new(),
                     variation: Variation::Single,
                 });
@@ -1052,6 +1080,8 @@ mod tests {
             variants: weights.iter().map(|&w| (0, 0, w)).collect(),
             variation,
             envelope: None,
+            wait: (0.0, 0.0),
+            loops: false,
         }
     }
 
@@ -1343,6 +1373,31 @@ mod tests {
         assert_eq!(t.records[0].envelope, Some((3.0, 1.5)));
         // A short record, or the flag clear: at once.
         assert_eq!(t.records[1].envelope, None);
+    }
+
+    // 0x82838320 / 0x82842ED8: the wait before a start, from the block at
+    // 0x2C (+0x10 its middle, +0x14 either side, not under 0); 0x82837D90:
+    // its first byte the repeats, 255 for ever. The fires' records.
+    #[test]
+    fn a_long_records_wait_and_loop_are_its_blocks() {
+        let long = |middle: f32, repeats: u8| {
+            let mut r = vec![0u8; 0x74];
+            r[0xc] = 1;
+            r[0x2c] = repeats;
+            r[0x3c..0x40].copy_from_slice(&middle.to_le_bytes());
+            r[0x40..0x44].copy_from_slice(&0.25f32.to_le_bytes());
+            r
+        };
+        let d = table(&[
+            line(1, RADIO, 10.0, 1000.0, 15),
+            long(0.0, 255),
+            long(0.7, 0),
+        ]);
+        let t = CueTable::parse_data(&d).unwrap();
+        let of = |i: usize| (t.records[i].wait, t.records[i].loops);
+        assert_eq!(of(0), ((0.0, 0.0), false));
+        assert_eq!(of(1), ((0.0, 0.25), true));
+        assert_eq!(of(2), ((0.7 - 0.25, 0.7 + 0.25), false));
     }
 
     #[test]

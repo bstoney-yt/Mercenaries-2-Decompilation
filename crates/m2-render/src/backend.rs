@@ -62,7 +62,8 @@ pub struct DrawCall {
     pub skin: Option<SkinHandle>,
     /// Draws the geometry once per matrix of this range (stored with
     /// [`RenderBackend::set_skin`]): instance `i` goes to world space by
-    /// `world * matrices[i]`. `None` draws it once.
+    /// `world * matrices[i]`, with the opacity [`instance_with_opacity`]
+    /// gave it. `None` draws it once.
     pub instances: Option<SkinHandle>,
     /// Added to the texture coordinates: a scrolling texture, such as a
     /// tank's moving tracks.
@@ -79,6 +80,14 @@ pub struct DrawCall {
     /// beams follow the night ([`Lighting::beam_gain`]), and a race's ring,
     /// drawn with the same kind of material, must not.
     pub beams_lit: bool,
+    /// What it draws changed place since the last frame: the motion blur
+    /// leaves its pixels sharp ([`Lighting::motion_blur`]). From the 360
+    /// code: 0x821BFF70 marks a model whose placement was set since it
+    /// last looked (flag 0x10), 0x821C4498 draws a marked one with stencil
+    /// 2, and the blur runs only where the stencil is at most 1.
+    /// [`DrawQueue::moved`](crate::DrawQueue::moved) sets it for the draws
+    /// that follow.
+    pub moved: bool,
 }
 
 /// A draw's material values in place of its material's own (see
@@ -115,11 +124,20 @@ impl SurfaceOverride {
     };
 }
 
-/// How many [`PointLight`]s a frame draws (the game's shaders take 8).
-pub const POINT_LIGHTS: usize = 8;
+/// How many [`PointLight`]s a frame draws. The 360 keeps up to 1024 in
+/// view a frame (0x821F94B0) and lights each model by the first
+/// [`LIGHTS_REACHING`] whose boxes meet its own; at most 42 of the lamps
+/// its layers place burn about any of them.
+pub const POINT_LIGHTS: usize = 48;
+
+/// How many of the frame's point lights light one point: the first that
+/// reach it. From the 360 code a model takes the first 8 that touch it
+/// (0x821F9AB0); here each pixel does, as a batch may span a block.
+pub const LIGHTS_REACHING: usize = 8;
 
 /// A light at a point in the world: an explosion's flash, a fire, a lamp.
-/// Lit surfaces take `color` (linear RGB, brightness included) times the
+/// Lit surfaces take `color` (display values times brightness, summed with
+/// the sun's as they are: from the 360 code, 0x821F9CC8) times the
 /// light's reach, 1 within `inner` metres falling to 0 at `outer` (the
 /// game's shaders: `saturate(d * a + b)` per light), times N.L. `outer`
 /// 0 is no light.
@@ -658,6 +676,19 @@ pub trait RenderBackend {
 
     fn live_buffers(&self) -> LiveBuffers;
 
+    /// What shiny surfaces mirror from here on: a cube `size` texels wide,
+    /// its faces (+x, -x, +y, -y, +z, -z) each a mip chain of RGBA8 in
+    /// display values. Until one is set they mirror the sky. Nothing for a
+    /// backend that draws nothing.
+    fn set_reflection_map(
+        &mut self,
+        size: u32,
+        faces: &[Vec<Vec<u8>>; 6],
+    ) -> Result<(), BackendError> {
+        let _ = (size, faces);
+        Ok(())
+    }
+
     /// Opens a frame rendered from `view`. Draws are only valid inside a frame.
     fn begin_frame(&mut self, view: &View) -> Result<(), BackendError>;
 
@@ -692,9 +723,38 @@ pub trait RenderBackend {
     }
 }
 
+/// `placed` (an affine instance matrix) carrying `opacity` for its
+/// instance, which multiplies the material's (so a cut-out thins away as
+/// it fades): 1 - opacity goes where an affine matrix has 0 (column 0,
+/// row 3), which the shader reads and clears before placing the instance.
+/// The 360's tree stand-ins are drawn with an opacity per tree
+/// (0x821EF2C0).
+pub fn instance_with_opacity(placed: Mat4, opacity: f32) -> Mat4 {
+    let mut m = placed;
+    m.x_axis.w = 1.0 - opacity.clamp(0.0, 1.0);
+    m
+}
+
+/// `m` without the opacity [`instance_with_opacity`] put in it.
+pub fn instance_placement(m: Mat4) -> Mat4 {
+    let mut m = m;
+    m.x_axis.w = 0.0;
+    m
+}
+
 #[cfg(test)]
 mod view_tests {
     use super::*;
+
+    #[test]
+    fn an_instances_opacity_rides_where_its_matrix_has_nothing() {
+        let placed = Mat4::from_translation(Vec3::new(3.0, 4.0, 5.0));
+        let m = instance_with_opacity(placed, 0.25);
+        assert_eq!(m.x_axis.w, 0.75);
+        assert_eq!(instance_placement(m), placed);
+        // Whole: the matrix as it was.
+        assert_eq!(instance_with_opacity(placed, 1.0), placed);
+    }
 
     #[test]
     fn other_near_and_far_keep_the_pictures_shape() {

@@ -411,6 +411,9 @@ pub struct Templates {
     pub flow_controls: HashMap<u32, crate::flow_control::Kind>,
     /// The dynamic-road templates, by id ([`crate::dynamic_road`]).
     pub dynamic_roads: HashMap<u32, crate::dynamic_road::Template>,
+    /// Each template's effects shown as it moves through water, by id
+    /// ([`crate::water_effects`]).
+    pub water_effects: HashMap<u32, Vec<crate::water_effects::WaterEffect>>,
     /// Each template's `Winch`, by id ([`crate::winch`]).
     pub winches: HashMap<u32, crate::winch::WinchParams>,
     /// Each template's `ConnectPoint`s, by id ([`crate::winch`]).
@@ -435,6 +438,9 @@ pub struct Templates {
     /// Each template's quality distances, by id, for those with a
     /// `HibernationControl` ([`crate::population::quality_distances`]).
     pub quality: HashMap<u32, crate::population::QualityDistances>,
+    /// Each template's `TerrainFade`, by id, for those with one
+    /// ([`terrain_fades`]).
+    pub terrain_fades: HashMap<u32, TerrainFade>,
     /// Each template's `OSMParameter` names, by id: the `CreateObject`
     /// keys its objects resolve ([`crate::part_runner::create_keys`]).
     pub create_keys: HashMap<u32, Vec<(u32, u32)>>,
@@ -477,6 +483,8 @@ pub struct Templates {
     /// How long each of those runs, in the same order
     /// ([`crate::particles::template_runs`]).
     pub effect_runs: HashMap<u32, Vec<crate::particles::EffectRun>>,
+    /// Each template's stand-ins by distance ([`crate::particles::LodBand`]).
+    pub lod_bands: HashMap<u32, Vec<crate::particles::LodBand>>,
     /// How vehicles break each template's objects running into them.
     pub crashable: HashMap<u32, crate::durability::Crash>,
     /// The parts of a template's objects vehicles break one at a time
@@ -1121,6 +1129,27 @@ impl Templates {
             })
             .unwrap_or_default()
     }
+    /// The water effects of template `name` (a vehicle's own), else of the
+    /// lowest id of `model`'s templates that have them.
+    pub fn water_effects_for(
+        &self,
+        name: &str,
+        model: u32,
+    ) -> &[crate::water_effects::WaterEffect] {
+        self.ids(name)
+            .iter()
+            .find_map(|id| self.water_effects.get(id))
+            .or_else(|| {
+                self.infos
+                    .iter()
+                    .filter(|(id, t)| t.model == Some(model) && self.water_effects.contains_key(id))
+                    .map(|(&id, _)| id)
+                    .min()
+                    .and_then(|id| self.water_effects.get(&id))
+            })
+            .map_or(&[], Vec::as_slice)
+    }
+
     /// The exhausts of template `name` (a vehicle's own), else of the
     /// lowest id of `model`'s templates that have them.
     pub fn exhausts_for(&self, name: &str, model: u32) -> &[crate::vehicle_parts::Exhaust] {
@@ -1347,7 +1376,7 @@ impl Templates {
 impl Templates {
     /// Reads the one template database asset, if the archive has it, and
     /// the outdoor atmosphere it holds.
-    fn read<R: Read + Seek>(
+    pub fn read<R: Read + Seek>(
         source: &mut AssetSource<R>,
         models: &HashSet<u32>,
     ) -> (Self, Option<Atmosphere>) {
@@ -1566,6 +1595,7 @@ impl Templates {
             dynamic_roads: crate::dynamic_road::read(&db, |m| {
                 crate::dynamic_road::model_nodes(source, m)
             }),
+            water_effects: crate::water_effects::read(&db),
             winches: crate::winch::read(&db),
             connect_points: crate::winch::connect_points(&db),
             car_wheels: crate::tuning::car_wheels(&db),
@@ -1601,6 +1631,10 @@ impl Templates {
                 .component("HibernationControl")
                 .map(|c| crate::population::quality_distances(c))
                 .unwrap_or_default(),
+            terrain_fades: db
+                .component("TerrainFade")
+                .map(terrain_fades)
+                .unwrap_or_default(),
             grapple: crate::grapple::read(&db),
             entrance_points: crate::hijack::entrance_points(&db),
             driver_points: crate::seats::read(&db),
@@ -1613,6 +1647,7 @@ impl Templates {
             ordnance: crate::ordnance::read(&db),
             effects: crate::particles::template_effects(&db),
             effect_runs: crate::particles::template_runs(&db),
+            lod_bands: crate::particles::lod_bands(&db),
             crashable: crate::durability::crashable(&db),
             crash_parts: crate::durability::crash_parts(&db),
             sound_keys: crate::durability::sound_keys(&db),
@@ -1919,6 +1954,9 @@ pub struct WorldIndex {
     pub cells: HashMap<u32, Vec3>,
     /// Low-resolution tile asset hash to tile centre.
     pub tiles: HashMap<u32, Vec3>,
+    /// Terrain cell asset hash to its object's `TerrainFade` (its
+    /// template's, or the 360's defaults).
+    pub cell_fades: HashMap<u32, TerrainFade>,
     /// The radios ([`crate::music_source`]): placed with a record of their
     /// own, or as a template that has one (the HQ's `Dance Radio`).
     pub music_sources: Vec<crate::music_source::MusicSource>,
@@ -2012,6 +2050,8 @@ pub struct WorldIndex {
     pub junction_links: Vec<JunctionLink>,
     /// The areas' traffic and passers-by (`PopulationDensity`).
     pub zones: Vec<crate::population::DensityZone>,
+    /// The lamps the layers place ([`crate::lights::read_placed`]).
+    pub lamps: Vec<crate::lights::PlacedLight>,
 }
 
 /// A road a layer places: the line its path draws in the world (its
@@ -2337,6 +2377,12 @@ impl WorldIndex {
                 world.dynamic_roads.extend(crate::dynamic_road::placed(
                     &layer,
                     &assets.templates.dynamic_roads,
+                ));
+                world.lamps.extend(crate::lights::read_placed(
+                    &layer,
+                    (!is_static).then_some(e.name_hash),
+                    &assets.templates.lights,
+                    &assets.templates.hibernation,
                 ));
                 world.zones.extend(crate::population::read_zones(
                     &layer,
@@ -3015,6 +3061,9 @@ impl WorldIndex {
         for (entity, asset) in layer.hashes("TerrainObject") {
             if let Some(p) = at(entity) {
                 self.cells.insert(asset, Vec3::from(p.position));
+                let fade = assets.templates.terrain_fades.get(&p.parent);
+                self.cell_fades
+                    .insert(asset, fade.copied().unwrap_or_default());
             }
         }
         for (entity, asset) in layer.hashes("LowResTerrainObject") {
@@ -3396,6 +3445,97 @@ pub fn simple_layout() -> VertexLayout {
     .expect("valid layout")
 }
 
+/// A terrain object's fade distances, metres from the camera: where the
+/// cell's colour map takes over from its tiled layers, where its detail
+/// grain fades out, and how far one repeat of the grain spans. From the
+/// 360 code: `TerrainObject_Create` 0x82402200 reads them from the
+/// object's `TerrainFade` record, or else takes 100, 150, 15, 20 and 2,
+/// and `TerrainMeshRenderable_Init` 0x821F4F08 keeps each patch's starts,
+/// 1 / (end − start) and 1 / tiling for the terrain shaders. All 400
+/// cells' template has one of its own: -75, 300, 15, 20 and 2.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TerrainFade {
+    pub global_start: f32,
+    pub global_end: f32,
+    pub detail_start: f32,
+    pub detail_end: f32,
+    /// Metres per repeat of the detail grain.
+    pub tiling: f32,
+}
+
+impl Default for TerrainFade {
+    fn default() -> Self {
+        Self {
+            global_start: 100.0,
+            global_end: 150.0,
+            detail_start: 15.0,
+            detail_end: 20.0,
+            tiling: 2.0,
+        }
+    }
+}
+
+impl TerrainFade {
+    /// What the renderer takes of it.
+    pub fn ground(&self) -> m2_render::GroundFade {
+        m2_render::GroundFade {
+            global_start: self.global_start,
+            global_end: self.global_end,
+            detail_start: self.detail_start,
+            detail_end: self.detail_end,
+        }
+    }
+}
+
+/// Each template's `TerrainFade` record, by id: its five distances by
+/// field name, a missing field taking the default's.
+pub fn terrain_fades(c: &m2_assets::layer::Component<'_>) -> HashMap<u32, TerrainFade> {
+    let at = |name: &str| {
+        let h = name_hash(name);
+        c.fields
+            .iter()
+            .find(|f| f.name_hash == h)
+            .map(|f| usize::from(f.offset))
+    };
+    let fields = [
+        at("Global Fade Start Distance"),
+        at("Global Fade End Distance"),
+        at("Detail Fade Start Distance"),
+        at("Detail Fade End Distance"),
+        at("Detail Tiling Distance"),
+    ];
+    let d = TerrainFade::default();
+    let or = [
+        d.global_start,
+        d.global_end,
+        d.detail_start,
+        d.detail_end,
+        d.tiling,
+    ];
+    c.records()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(id, r)| {
+            let v: Vec<f32> = (fields.iter().zip(or))
+                .map(|(f, or)| {
+                    f.and_then(|a| r.get(a..a + 4))
+                        .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                        .filter(|x| x.is_finite())
+                        .unwrap_or(or)
+                })
+                .collect();
+            let fade = TerrainFade {
+                global_start: v[0],
+                global_end: v[1],
+                detail_start: v[2],
+                detail_end: v[3],
+                tiling: v[4],
+            };
+            (id, fade)
+        })
+        .collect()
+}
+
 /// What one range of a terrain mesh is drawn with.
 #[derive(Clone, Debug, PartialEq)]
 pub enum TerrainSurface {
@@ -3461,6 +3601,9 @@ pub struct TerrainMesh {
     pub collision: Option<CollisionShape>,
     /// Triangles turned round to face the way their vertices' normals do.
     pub flipped: usize,
+    /// How its ground fades with distance: a cell's `TerrainFade`; `None`
+    /// for low-resolution tiles, which the renderer fades by its own.
+    pub fade: Option<TerrainFade>,
 }
 
 /// Where a vertex's texture coordinate comes from.
@@ -4038,6 +4181,107 @@ pub fn low_res_tile<R: Read + Seek>(
 
 #[cfg(test)]
 mod tests {
+    // The field names `TerrainFade_Parse` reads hash to the template
+    // database's fields, in the order its records keep them.
+    #[test]
+    fn terrain_fade_names_hash_to_the_fields() {
+        let names = [
+            "Global Fade Start Distance",
+            "Global Fade End Distance",
+            "Detail Fade Start Distance",
+            "Detail Fade End Distance",
+            "Detail Tiling Distance",
+        ];
+        let hashes = [
+            0x72c0_cddb,
+            0x9af6_77fa,
+            0xa7fd_b291,
+            0x9aa4_8c6c,
+            0xfef8_ed74,
+        ];
+        for (name, hash) in names.into_iter().zip(hashes) {
+            assert_eq!(m2_assets::name_hash(name), hash, "{name}");
+        }
+    }
+
+    fn fade_component<'a>(
+        data: &'a [u8],
+        fields: &[(&str, u16)],
+    ) -> m2_assets::layer::Component<'a> {
+        m2_assets::layer::Component {
+            name: "TerrainFade",
+            hash: 0,
+            version: 1,
+            count: 1,
+            flags: 0,
+            record_size: 20,
+            fields: fields
+                .iter()
+                .map(|&(name, offset)| m2_assets::layer::Field {
+                    ty: 7,
+                    name_hash: m2_assets::name_hash(name),
+                    unk_0x08: 0,
+                    offset,
+                    bit_shift: 0,
+                    bit_width: 0,
+                })
+                .collect(),
+            data,
+            grouped: false,
+        }
+    }
+
+    // The cells' template: its colour map takes over from -75 m to 300 m,
+    // its grain fades from 15 to 20 m and repeats every 2 m.
+    #[test]
+    fn a_terrain_fade_record_is_read_by_its_fields_names() {
+        let data: Vec<u8> = [0x8000_6911u32]
+            .into_iter()
+            .chain([-75.0f32, 300.0, 15.0, 20.0, 2.0].map(f32::to_bits))
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        let all = [
+            ("Global Fade Start Distance", 0),
+            ("Global Fade End Distance", 4),
+            ("Detail Fade Start Distance", 8),
+            ("Detail Fade End Distance", 12),
+            ("Detail Tiling Distance", 16),
+        ];
+        let fades = super::terrain_fades(&fade_component(&data, &all));
+        let fade = super::TerrainFade {
+            global_start: -75.0,
+            global_end: 300.0,
+            detail_start: 15.0,
+            detail_end: 20.0,
+            tiling: 2.0,
+        };
+        assert_eq!(fades.get(&0x8000_6911), Some(&fade));
+        // A field the schema lacks takes the 360's default.
+        let fades = super::terrain_fades(&fade_component(&data, &all[..4]));
+        assert_eq!(fades[&0x8000_6911].tiling, 2.0);
+        let fades = super::terrain_fades(&fade_component(&data, &all[1..]));
+        assert_eq!(fades[&0x8000_6911].global_start, 100.0);
+    }
+
+    // `TerrainObject_Create` 0x82402200's defaults, for an object without
+    // a record.
+    #[test]
+    fn a_terrain_object_without_a_fade_record_takes_the_360s_defaults() {
+        let d = super::TerrainFade::default();
+        assert_eq!(
+            [
+                d.global_start,
+                d.global_end,
+                d.detail_start,
+                d.detail_end,
+                d.tiling
+            ],
+            [100.0, 150.0, 15.0, 20.0, 2.0]
+        );
+        let g = d.ground();
+        assert_eq!((g.detail_start, g.detail_end), (15.0, 20.0));
+    }
+
     // `ids` by its index gives what the scan of `names` gave: every id of
     // that name in any case, lowest first, through a member's own id
     // suffix; it sees names added since, and none renamed away.
@@ -4178,6 +4422,7 @@ mod tests {
             name: format!("gun {template}"),
             model: Some(template + 100),
             class: None,
+            clip_name: None,
             semi,
             rate_of_fire: 150.0,
             aim_ai: 15f32.to_radians(),

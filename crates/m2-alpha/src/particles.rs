@@ -84,6 +84,16 @@ pub struct ParticleDraw {
     /// ([`fresh_hold`]).
     clock: f32,
     held_asks: HashMap<u64, f32>,
+    /// The same for stand-ins, by source and template: each is shown once
+    /// while its source goes on asking.
+    stand_in_asks: HashMap<(u64, u32), f32>,
+    /// The effect objects there are, for their sounds
+    /// ([`Self::sounding`]), and how many there have been.
+    objects: Vec<EffectObject>,
+    made: u64,
+    /// Where the camera is, for the effects' stand-ins by distance
+    /// ([`m2_engine::particles::LodBand`]).
+    eye: Vec3,
     /// The three constants `Graphics.Effect.CameraFade` last set
     /// ([`m2_engine::particles::camera_fade`]): particles fade out close
     /// in front of the camera.
@@ -107,6 +117,52 @@ struct Flash {
     age: f32,
     key: Option<u64>,
     since_call: f32,
+}
+
+/// An object of an effect template as it lives: what its looping sound
+/// stays on.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EffectObject {
+    /// Its number, never used again.
+    pub id: u64,
+    pub template: u32,
+    pub at: Vec3,
+    age: f32,
+    end: EffectEnd,
+    /// What it rides on, and where on it.
+    owner: Option<(u64, Vec3)>,
+    /// The name hash it was asked for by, for [`ParticleDraw::stop`].
+    asked: u32,
+}
+
+/// When an effect object goes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum EffectEnd {
+    /// After this many seconds.
+    After(f32),
+    /// Once its source no longer asks for it.
+    Held(u64),
+    /// Not on its own.
+    Never,
+}
+
+/// When an object of template `id` goes, not held by a source, for `draw`
+/// evenly in 0 to 1. From the 360 code: an effect that deletes itself
+/// lives its `Duration` give or take `DurationVar` (0x821D7B10), any other
+/// stays; a template that shows nothing itself goes with its stand-in
+/// ([`m2_engine::particles::LodBand`]).
+fn effect_end(templates: &Templates, id: u32, draw: f32) -> EffectEnd {
+    let runs = |t: u32| templates.effect_runs.get(&t).and_then(|r| r.first());
+    let stand_in = templates
+        .lod_bands
+        .get(&id)
+        .and_then(|b| b.iter().find_map(|b| runs(b.template)));
+    match runs(id).or(stand_in) {
+        Some(r) if r.auto_delete => {
+            EffectEnd::After((r.duration + (0.5 - draw) * 2.0 * r.var).max(0.0))
+        }
+        _ => EffectEnd::Never,
+    }
 }
 
 impl ParticleDraw {
@@ -206,6 +262,10 @@ impl ParticleDraw {
             flashes: Vec::new(),
             clock: 0.0,
             held_asks: HashMap::new(),
+            stand_in_asks: HashMap::new(),
+            objects: Vec::new(),
+            made: 0,
+            eye: Vec3::ZERO,
             camera_fade: m2_game::script_effects::FADE_ON,
             terrain_asks: Vec::new(),
             wash_asks: Vec::new(),
@@ -228,7 +288,6 @@ impl ParticleDraw {
         let mut created = Vec::new();
         for fx in asked {
             // The effects this one starts, to be turned to its frame.
-            let started_from = self.sim.running();
             let (label, id) = match &fx.template {
                 FxTemplate::Id(id) => (format!("{id:08x}"), Some(*id)),
                 FxTemplate::Name(n) => {
@@ -251,7 +310,7 @@ impl ParticleDraw {
                     (label, id)
                 }
             };
-            if let (FxTemplate::Hash(_), Some(id)) = (&fx.template, id) {
+            if let (&FxTemplate::Hash(asked), Some(id)) = (&fx.template, id) {
                 let fresh = match fx.hold {
                     Some(key) => fresh_hold(&mut self.held_asks, key, self.clock),
                     None => true,
@@ -261,10 +320,41 @@ impl ParticleDraw {
                         eprintln!("state effect: {label} ({id:08x}) comes into being");
                     }
                     created.push((id, fx.at));
+                    self.made += 1;
+                    self.objects.push(EffectObject {
+                        id: self.made,
+                        template: id,
+                        at: fx.at,
+                        age: 0.0,
+                        end: match fx.hold {
+                            Some(key) => EffectEnd::Held(key),
+                            None => effect_end(templates, id, spread_of(self.made)),
+                        },
+                        owner: fx.owner.map(|(owner, at, _)| (owner, at)),
+                        asked,
+                    });
                 }
             }
+            // One that shows nothing itself shows its stand-in for how far
+            // the camera is (chosen once, as it starts: the port's own).
+            let stand_in =
+                id.and_then(|id| shown_stand_in(templates, id, fx.at.distance(self.eye)));
+            let shown = stand_in.or(id);
+            // A stand-in lives its own time, whatever asked for it: a
+            // source that goes on asking (a wreck's part state) sees it
+            // once, not over and over.
+            let hold = fx.hold.filter(|_| stand_in.is_none());
+            // Told by its own template, not the stand-in's: the camera
+            // crossing from one band to the next starts nothing.
+            let again = id
+                .filter(|id| templates.lod_bands.contains_key(id))
+                .zip(fx.hold)
+                .is_some_and(|(id, key)| {
+                    !fresh_hold(&mut self.stand_in_asks, (key, id), self.clock)
+                })
+                && stand_in.is_some();
             let effects: Vec<u32> =
-                id.map_or_else(Vec::new, |id| self.lib.of_template(id).to_vec());
+                shown.map_or_else(Vec::new, |id| self.lib.of_template(id).to_vec());
             let first = !self.resolved.contains_key(&label);
             let r = self.resolved.entry(label.clone()).or_default();
             r.asked += 1;
@@ -290,9 +380,10 @@ impl ParticleDraw {
                     r.effects, effects, r.emitters, r.textured, r.glowing
                 );
             }
+            let effects = if again { Vec::new() } else { effects };
             for (k, h) in effects.into_iter().enumerate() {
                 // Each as long as its template says (`RedEffectComponent`).
-                let run = id.and_then(|id| self.lib.run(id, k));
+                let run = shown.and_then(|id| self.lib.run(id, k));
                 let before = self.sim.running();
                 // Over its object's surface, when its template says so and
                 // it was started on an object (0x8222FA68): placed with the
@@ -326,11 +417,17 @@ impl ParticleDraw {
                     }
                     continue;
                 }
-                match (fx.hold, run) {
+                match (hold, run) {
                     (Some(key), _) => self.sim.hold(&self.lib, key, h, fx.at, 1.0),
                     (None, Some(run)) => self.sim.spawn_run(&self.lib, h, fx.at, run, 1.0),
                     (None, None) => self.sim.spawn(&self.lib, h, fx.at, 0.0, 1.0),
                 };
+                if let Some(turn) = fx.turn {
+                    self.sim.turn_from(before, turn);
+                    if let Some(key) = hold {
+                        self.sim.turn_held(key, h, turn);
+                    }
+                }
                 if let Some((owner, at, turn)) = fx.owner {
                     if let FxTemplate::Hash(t) = fx.template {
                         let list = self.owned.entry((owner, t)).or_default();
@@ -356,7 +453,7 @@ impl ParticleDraw {
             if first && tree.len() > 1 {
                 let named: Vec<String> = tree[1..]
                     .iter()
-                    .map(|(c, at)| {
+                    .map(|(c, at, _)| {
                         let n = templates
                             .names
                             .get(c)
@@ -367,7 +464,7 @@ impl ParticleDraw {
                     .collect();
                 eprintln!("links: {label} sets off {}", named.join(", "));
             }
-            for (k, &(child, offset)) in tree.iter().enumerate() {
+            for (k, &(child, offset, link_turn)) in tree.iter().enumerate() {
                 let at = fx.at + fx.turn.map_or(offset, |t| t * offset);
                 if k > 0 {
                     for &h in self.lib.of_template(child) {
@@ -376,6 +473,12 @@ impl ParticleDraw {
                             Some(key) => self.sim.hold(&self.lib, key, h, at, 1.0),
                             None => self.sim.spawn(&self.lib, h, at, 0.0, 1.0),
                         };
+                        // Turned as its link has it, in its parent's frame.
+                        let turn = fx.turn.unwrap_or(Quat::IDENTITY) * link_turn;
+                        self.sim.turn_from(before, turn);
+                        if let Some(key) = fx.hold {
+                            self.sim.turn_held(key, h, turn);
+                        }
                         // A child rides at its offset from its parent.
                         if let Some((owner, local, turn)) = fx.owner {
                             if let FxTemplate::Hash(t) = fx.template {
@@ -384,8 +487,11 @@ impl ParticleDraw {
                                     list.push(h);
                                 }
                             }
-                            self.sim
-                                .attach(before, owner, (local + turn * offset, turn));
+                            self.sim.attach(
+                                before,
+                                owner,
+                                (local + turn * offset, turn * link_turn),
+                            );
                         }
                     }
                 }
@@ -426,18 +532,13 @@ impl ParticleDraw {
                     }),
                 }
             }
-            if let Some(turn) = fx.turn {
-                self.sim.turn_from(started_from, turn);
-                if let Some(key) = fx.hold {
-                    self.sim.turn_held(key, turn);
-                }
-            }
         }
         created
     }
 
     /// The camera the effects kept about it follow.
     pub fn set_camera(&mut self, eye: Vec3, right: Vec3, up: Vec3, forward: Vec3) {
+        self.eye = eye;
         self.sim.set_camera(eye, right, up, forward);
     }
 
@@ -547,6 +648,8 @@ impl ParticleDraw {
     /// Stops the effects of template `template` (name hash) started on
     /// `owner` (`ObjectState.StopEmitter`): how many were running.
     pub fn stop(&mut self, owner: u64, template: u32) -> usize {
+        self.objects
+            .retain(|o| o.asked != template || o.owner.is_none_or(|(w, _)| w != owner));
         let Some(effects) = self.owned.get(&(owner, template)) else {
             return 0;
         };
@@ -559,6 +662,8 @@ impl ParticleDraw {
         self.owned.clear();
         self.flashes.clear();
         self.held_asks.clear();
+        self.stand_in_asks.clear();
+        self.objects.clear();
         self.sim.clear()
     }
 
@@ -566,6 +671,30 @@ impl ParticleDraw {
     /// owners are now ([`Particles::follow`]).
     pub fn follow(&mut self, place: &dyn Fn(u64) -> Option<(Vec3, Quat)>) {
         self.sim.follow(place);
+        for o in &mut self.objects {
+            if let Some((owner, local)) = o.owner
+                && let Some((p, q)) = place(owner)
+            {
+                o.at = p + q * local;
+            }
+        }
+    }
+
+    /// The effects the explosions' templates show, themselves or through
+    /// their `GenericLOD` stand-ins, with one such template's name; none
+    /// that another kind of template shows too (for `--blast-repeat-check`).
+    pub fn explosion_effects(&self, templates: &Templates) -> HashMap<u32, String> {
+        explosion_effects(&self.lib, templates)
+    }
+
+    /// The running effects near `at` ([`Particles::near`]).
+    pub fn near(&self, at: Vec3, reach: f32) -> impl Iterator<Item = (u32, bool, f32)> + '_ {
+        self.sim.near(at, reach)
+    }
+
+    /// The effect objects there are now, for their sounds.
+    pub fn sounding(&self) -> &[EffectObject] {
+        &self.objects
     }
 
     /// The plants' push sources for the next step
@@ -579,6 +708,16 @@ impl ParticleDraw {
         self.clock += dt;
         let now = self.clock;
         self.held_asks.retain(|_, at| now - *at <= HOLD);
+        self.stand_in_asks.retain(|_, at| now - *at <= HOLD);
+        let held = &self.held_asks;
+        self.objects.retain_mut(|o| {
+            o.age += dt;
+            match o.end {
+                EffectEnd::After(life) => o.age < life,
+                EffectEnd::Held(key) => held.contains_key(&key),
+                EffectEnd::Never => true,
+            }
+        });
         for f in &mut self.flashes {
             f.age += dt;
             f.since_call += dt;
@@ -593,32 +732,17 @@ impl ParticleDraw {
         });
     }
 
-    /// The lights burning now, the nearest `eye` first, as many as a
-    /// frame draws ([`m2_render::POINT_LIGHTS`]).
-    pub fn point_lights(&self, eye: Vec3) -> [PointLight; m2_render::POINT_LIGHTS] {
-        let mut lit: Vec<PointLight> = self
-            .flashes
-            .iter()
-            .filter_map(|f| {
-                let level = f.spec.level(f.age);
-                (level > 0.0).then(|| PointLight {
-                    position: f.at,
-                    color: f.spec.color * level,
-                    inner: f.spec.inner,
-                    outer: f.spec.outer,
-                })
+    /// The lights burning now, in the order they came on.
+    pub fn point_lights(&self) -> impl Iterator<Item = PointLight> + '_ {
+        self.flashes.iter().filter_map(|f| {
+            let level = f.spec.level(f.age);
+            (level > 0.0).then(|| PointLight {
+                position: f.at,
+                color: f.spec.color * level,
+                inner: f.spec.inner,
+                outer: f.spec.outer,
             })
-            .collect();
-        lit.sort_by(|a, b| {
-            a.position
-                .distance_squared(eye)
-                .total_cmp(&b.position.distance_squared(eye))
-        });
-        let mut out = [PointLight::default(); m2_render::POINT_LIGHTS];
-        for (slot, light) in out.iter_mut().zip(lit) {
-            *slot = light;
-        }
-        out
+        })
     }
 
     /// How many lights burn now.
@@ -671,7 +795,7 @@ impl ParticleDraw {
         // lights its smoke white and orange, as Brendan's footage of a
         // satellite bomb shows), as a surface facing every way would:
         // each light's colour times its reach, no N.L (inferred).
-        let lights = self.point_lights(eye);
+        let lights: Vec<PointLight> = self.point_lights().collect();
         for s in &self.sprites {
             let light = if s.glow {
                 Vec3::ZERO
@@ -711,6 +835,7 @@ impl ParticleDraw {
                     uv_offset: [0.0; 2],
                     tint: [1.0; 4],
                     beams_lit: false,
+                    moved: false,
                     surface: m2_render::SurfaceOverride::NONE,
                 },
                 layer: Layer::WORLD,
@@ -728,21 +853,90 @@ impl ParticleDraw {
 /// goes deeper than three on the explosions looked at.
 const LINK_DEPTH: usize = 3;
 
-/// Template `id` and everything its links set off, each with its offset
-/// from `id` (offsets add down the chain), `id` first, each template once.
+/// `--back-blast-check`: the RPG's shot effect
+/// (`global_particle_muzzleflash_rpg`) set off from the install's records
+/// as [`crate::combat`] does on a shot, offscreen and without a world,
+/// level along four ways and 45 degrees up. Its back blast
+/// (`global_particle_shellrpg`, which the flash links) must blow straight
+/// out of the back of the tube. Prints `back-blast-check: PASS ...` or
+/// `FAIL ...` lines and `back-blast-check: RESULT PASS` (or `FAIL`);
+/// whether all passed.
+pub fn back_blast_check(install: &m2_engine::Install) -> anyhow::Result<bool> {
+    use crate::combat::{fx, fx_turn};
+    let mut source = install.open_world()?;
+    let (templates, _) = Templates::read(&mut source, &Default::default());
+    let mut backend = m2_render::NullBackend::new();
+    let mut draw = ParticleDraw::load(
+        &mut backend,
+        &mut MaterialCache::default(),
+        &mut source,
+        &templates,
+    )?;
+    let blast = templates
+        .names
+        .iter()
+        .find(|(_, n)| n.eq_ignore_ascii_case("global_particle_shellrpg"))
+        .and_then(|(id, _)| draw.lib.of_template(*id).first().copied())
+        .context("the RPG's back blast")?;
+    let mut ok = true;
+    for dir in [
+        Vec3::Z,
+        Vec3::X,
+        Vec3::NEG_Z,
+        Vec3::NEG_X,
+        (Vec3::Z + Vec3::Y).normalize(),
+    ] {
+        draw.sim.clear();
+        draw.take(
+            vec![GameFx {
+                template: FxTemplate::Name(fx::BACK_BLAST.to_owned()),
+                at: Vec3::ZERO,
+                hold: None,
+                turn: fx_turn(dir),
+                owner: None,
+                surface: None,
+            }],
+            &templates,
+        );
+        // Two frames: the burst is out, and gravity has not bent it.
+        for _ in 0..2 {
+            draw.sim.step(&draw.lib, 1.0 / 60.0);
+        }
+        let (way, n) = draw.sim.drift(blast);
+        let off = way.angle_between(-dir).to_degrees();
+        let pass = n > 0 && off < 10.0;
+        ok &= pass;
+        eprintln!(
+            "back-blast-check: {} shot along {dir:.2?}: {n} particles at {:.1} m/s along {:.2?}, {off:.0} degrees off straight back (allowed 10)",
+            if pass { "PASS" } else { "FAIL" },
+            way.length(),
+            way.normalize_or_zero(),
+        );
+    }
+    eprintln!(
+        "back-blast-check: RESULT {}",
+        if ok { "PASS" } else { "FAIL" }
+    );
+    Ok(ok)
+}
+
+/// Template `id` and everything its links set off, each with its place and
+/// turn in `id`'s frame (each link's is in its parent's), `id` first, each
+/// template once.
 pub(crate) fn link_tree(
     id: u32,
     links: &HashMap<u32, Vec<m2_engine::lights::Link>>,
-) -> Vec<(u32, Vec3)> {
-    let mut out = vec![(id, Vec3::ZERO)];
-    let mut level = vec![(id, Vec3::ZERO)];
+) -> Vec<(u32, Vec3, Quat)> {
+    let mut out = vec![(id, Vec3::ZERO, Quat::IDENTITY)];
+    let mut level = out.clone();
     for _ in 0..LINK_DEPTH {
         let mut next = Vec::new();
-        for (t, at) in level {
+        for (t, at, turn) in level {
             for l in links.get(&t).map_or(&[][..], Vec::as_slice) {
-                if out.iter().all(|&(c, _)| c != l.child) {
-                    out.push((l.child, at + l.offset));
-                    next.push((l.child, at + l.offset));
+                if out.iter().all(|&(c, ..)| c != l.child) {
+                    let placed = (l.child, at + turn * l.offset, turn * l.turn);
+                    out.push(placed);
+                    next.push(placed);
                 }
             }
         }
@@ -811,20 +1005,164 @@ fn quad(out: &mut Vec<f32>, s: &Sprite, right: Vec3, up: Vec3, light: Vec3) {
     }
 }
 
+/// A draw of 0 to 1 for the `n`th effect object: even over any run of
+/// them.
+fn spread_of(n: u64) -> f32 {
+    (n as f64 * 0.618_033_988_749_894_9).fract() as f32
+}
+
 /// Whether the held effect `key`, asked for at `now` (seconds), comes
 /// into being afresh: when it was not asked for in the last [`HOLD`]
 /// seconds, the time a held effect outlives its last ask. Records the
 /// ask. Inferred: a held effect stands for the 360's emitter object
 /// living on while its state lasts, so it is created, and heard, once.
-fn fresh_hold(asks: &mut HashMap<u64, f32>, key: u64, now: f32) -> bool {
+fn fresh_hold<K: std::hash::Hash + Eq>(asks: &mut HashMap<K, f32>, key: K, now: f32) -> bool {
     let fresh = asks.get(&key).is_none_or(|&at| now - at > HOLD);
     asks.insert(key, now);
     fresh
 }
 
+/// The `GenericLOD` stand-in an effect of template `id`, `away` m from the
+/// camera, shows for itself: none when that one would never end by itself
+/// (a smoke plume's: the port has nothing that takes it away with its
+/// owner, GAPS.md).
+fn shown_stand_in(templates: &Templates, id: u32, away: f32) -> Option<u32> {
+    let band = m2_engine::particles::stand_in(templates.lod_bands.get(&id)?, away)?;
+    let ends = |r: &m2_engine::particles::EffectRun| r.auto_delete;
+    templates
+        .effect_runs
+        .get(&band)
+        .is_some_and(|r| !r.is_empty() && r.iter().all(ends))
+        .then_some(band)
+}
+
+/// [`ParticleDraw::explosion_effects`].
+fn explosion_effects(lib: &Library, templates: &Templates) -> HashMap<u32, String> {
+    let explodes = |id: &u32| {
+        templates
+            .names
+            .get(id)
+            .is_some_and(|n| n.to_ascii_lowercase().contains("explosion"))
+    };
+    // A stand-in belongs to the templates it stands in for.
+    let mut owners: HashMap<u32, Vec<u32>> = HashMap::new();
+    for (&owner, bands) in &templates.lod_bands {
+        for b in bands {
+            owners.entry(b.template).or_default().push(owner);
+        }
+    }
+    let mut shown = HashMap::new();
+    let mut others = std::collections::HashSet::new();
+    let mut ids: Vec<u32> = lib.by_template.keys().copied().collect();
+    ids.sort_unstable();
+    for id in ids {
+        let by = std::iter::once(&id)
+            .chain(owners.get(&id).into_iter().flatten())
+            .find(|id| explodes(id));
+        for &h in lib.of_template(id) {
+            match by {
+                Some(by) => {
+                    shown
+                        .entry(h)
+                        .or_insert_with(|| templates.names[by].clone());
+                }
+                None => {
+                    others.insert(h);
+                }
+            }
+        }
+    }
+    shown.retain(|h, _| !others.contains(h));
+    shown
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An explosion's effects are its own and its stand-ins'; one that a
+    /// fire shows too tells nothing.
+    #[test]
+    fn explosion_effects_are_those_only_explosions_show() {
+        use m2_engine::particles::LodBand;
+        let lib = Library {
+            by_template: [(1, vec![100, 101]), (2, vec![102]), (3, vec![101, 103])].into(),
+            ..Library::default()
+        };
+        let templates = Templates {
+            names: [
+                (1, "fx_Explosion_Large".to_owned()),
+                (2, "far".to_owned()),
+                (3, "fire".to_owned()),
+            ]
+            .into(),
+            lod_bands: [(
+                1,
+                vec![LodBand {
+                    start: 0.0,
+                    end: 50.0,
+                    template: 2,
+                }],
+            )]
+            .into(),
+            ..Templates::default()
+        };
+        let mut shown: Vec<u32> = explosion_effects(&lib, &templates).into_keys().collect();
+        shown.sort_unstable();
+        assert_eq!(shown, [100, 102]);
+    }
+
+    /// A tree top's fire shows nothing itself and lives as long as its
+    /// stand-in (`GenericLOD`); one that deletes itself its `Duration` give
+    /// or take its `DurationVar`; any other stays.
+    #[test]
+    fn an_effect_goes_when_its_time_or_its_stand_ins_is_up() {
+        use m2_engine::particles::{EffectRun, LodBand, stand_in};
+        let run = |duration, var, auto_delete| {
+            vec![EffectRun {
+                duration,
+                var,
+                auto_delete,
+                per_metre: 0.0,
+                mesh: None,
+            }]
+        };
+        let band = |start, end, template| LodBand {
+            start,
+            end,
+            template,
+        };
+        let bands = vec![band(0.0, 50.0, 11), band(50.0, 1000.0, 12)];
+        let templates = Templates {
+            effect_runs: [
+                (1, run(15.0, 5.0, true)),
+                (2, run(10.0, 0.0, false)),
+                (11, run(7.5, 2.5, true)),
+                (12, run(7.5, 2.5, true)),
+            ]
+            .into(),
+            lod_bands: [(10, bands.clone())].into(),
+            ..Templates::default()
+        };
+        assert_eq!(effect_end(&templates, 1, 0.0), EffectEnd::After(20.0));
+        assert_eq!(effect_end(&templates, 1, 1.0), EffectEnd::After(10.0));
+        assert_eq!(effect_end(&templates, 2, 0.5), EffectEnd::Never);
+        assert_eq!(effect_end(&templates, 10, 0.5), EffectEnd::After(7.5));
+        assert_eq!(stand_in(&bands, 49.0), Some(11));
+        assert_eq!(stand_in(&bands, 50.0), Some(12));
+        assert_eq!(stand_in(&bands, 1000.0), None);
+        // It shows the one for its distance.
+        assert_eq!(shown_stand_in(&templates, 10, 20.0), Some(11));
+        assert_eq!(shown_stand_in(&templates, 10, 80.0), Some(12));
+        assert_eq!(shown_stand_in(&templates, 1, 20.0), None);
+        // One whose stand-in never ends shows none.
+        let endless = Templates {
+            effect_runs: [(21, run(10.0, 0.0, false))].into(),
+            lod_bands: [(20, vec![band(0.0, 50.0, 21)])].into(),
+            ..Templates::default()
+        };
+        assert_eq!(shown_stand_in(&endless, 20, 20.0), None);
+    }
 
     #[test]
     fn a_held_effect_comes_into_being_once_while_asked_for() {
@@ -879,7 +1217,11 @@ mod tests {
     #[test]
     fn a_templates_links_set_off_a_tree_each_once() {
         use m2_engine::lights::Link;
-        let link = |child, offset| Link { child, offset };
+        let link = |child, offset| Link {
+            child,
+            offset,
+            turn: Quat::IDENTITY,
+        };
         let links = HashMap::from([
             (
                 1,
@@ -895,14 +1237,40 @@ mod tests {
         assert_eq!(
             link_tree(1, &links),
             vec![
-                (1, Vec3::ZERO),
-                (2, Vec3::ZERO),
-                (3, Vec3::Y * 2.0),
-                (4, Vec3::ZERO),
-                (5, Vec3::X),
+                (1, Vec3::ZERO, Quat::IDENTITY),
+                (2, Vec3::ZERO, Quat::IDENTITY),
+                (3, Vec3::Y * 2.0, Quat::IDENTITY),
+                (4, Vec3::ZERO, Quat::IDENTITY),
+                (5, Vec3::X, Quat::IDENTITY),
             ]
         );
-        assert_eq!(link_tree(9, &links), vec![(9, Vec3::ZERO)]);
+        assert_eq!(link_tree(9, &links), vec![(9, Vec3::ZERO, Quat::IDENTITY)]);
+    }
+
+    /// The RPG's flash (1) links its back blast (2) 1 m behind it, turned a
+    /// quarter about x (from samples): the blast's +Y, the way its
+    /// particles go, points back out of the tube. What that one links is
+    /// placed in its turned frame.
+    #[test]
+    fn a_link_turns_what_it_sets_off() {
+        use m2_engine::lights::Link;
+        let h = std::f32::consts::FRAC_1_SQRT_2;
+        let back = Link {
+            child: 2,
+            offset: Vec3::NEG_Z,
+            turn: Quat::from_xyzw(h, 0.0, 0.0, -h),
+        };
+        let on = Link {
+            child: 3,
+            offset: Vec3::Y,
+            turn: Quat::IDENTITY,
+        };
+        let links = HashMap::from([(1, vec![back]), (2, vec![on])]);
+        let tree = link_tree(1, &links);
+        let (_, at, turn) = tree[1];
+        assert_eq!(at, Vec3::NEG_Z);
+        assert!((turn * Vec3::Y).distance(Vec3::NEG_Z) < 1e-5);
+        assert!(tree[2].1.distance(Vec3::NEG_Z * 2.0) < 1e-5);
     }
 
     /// A 12-times-white flash 6 m across lights smoke beside it fully,

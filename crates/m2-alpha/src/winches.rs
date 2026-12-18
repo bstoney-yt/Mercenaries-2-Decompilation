@@ -35,7 +35,7 @@
 //!   constraints the winch whose cargo (+0x170) it is: so the scripts
 //!   hear of what a magnet took ([`Winches::told`]).
 //! - The links' radius is 0.3 ([`m2_engine::physics::LINK_RADIUS`]) and
-//!   their mass 320 kg ([`m2_engine::physics::LINK_MASS`]).
+//!   the hook 320 kg, the other links 5 each.
 //!
 //! - What the magnet may take: anything whose main body has mass and is
 //!   no helicopter, whatever it weighs: vehicles, and the props that are
@@ -56,7 +56,7 @@
 
 use std::collections::HashMap;
 
-use m2_engine::physics::{CableId, LINK_MASS, LINK_RADIUS, frame_steps};
+use m2_engine::physics::{CableId, LINK_RADIUS, frame_steps};
 use m2_engine::winch::{
     Change, ConnectPoint, DEPLOY_RAY, MAGNET_PULL, MAGNET_SEARCH, MAGNET_WAIT, Magnet,
     MagnetCandidate, Winch, WinchParams, WinchState,
@@ -155,12 +155,14 @@ impl Winches {
         });
     }
 
-    /// The cargo the winches have let go of since last asked: each lands
-    /// [`m2_engine::winch::DROP_CRASH_SCALE`] times as hard, once (0x82195FF8).
-    pub fn take_dropped(&mut self) -> Vec<VehicleId> {
+    /// The cargo the winches have let go of since last asked, and the
+    /// helicopter each hung from: one a player sits in has it land
+    /// [`m2_engine::winch::DROP_CRASH_SCALE`] times as hard, once
+    /// (0x82195FF8).
+    pub fn take_dropped(&mut self) -> Vec<(VehicleId, VehicleId)> {
         self.by_vehicle
-            .values_mut()
-            .flat_map(|w| std::mem::take(&mut w.dropped))
+            .iter_mut()
+            .flat_map(|(&by, w)| w.dropped.drain(..).map(move |cargo| (by, cargo)))
             .collect()
     }
 
@@ -306,6 +308,38 @@ impl Winches {
         hook_on(physics, w, cargo)
     }
 
+    /// [`attach`](Self::attach) for a vehicle made for the cable (a
+    /// delivery's): first put with the point it hangs from at the hook and
+    /// going as `carrier` goes. A cable carrying a load further off than it
+    /// is long counts as stretched and lets go after 0.2 s (0x82198308): the
+    /// AMX30, put by the top of its box, hung 7.0 m down 5.1 m of cable and
+    /// fell as soon as it was there (#1525).
+    pub fn attach_under(
+        &mut self,
+        physics: &mut Physics,
+        carrier: VehicleId,
+        cargo: &Cargo,
+    ) -> bool {
+        // Found before it is moved: its shapes follow its body only at the
+        // next step.
+        let moved = match (cargo.id, self.hook(physics, carrier)) {
+            (Load::Vehicle(id), Some(hook)) => hang_point(physics, cargo, hook)
+                .zip(physics.vehicle_transform(id))
+                .map(|(at, t)| (id, t, hook - t.transform_point3(at))),
+            _ => None,
+        };
+        if !self.attach(physics, carrier, cargo) {
+            return false;
+        }
+        if let Some((id, t, by)) = moved {
+            let (_, turn, place) = t.to_scale_rotation_translation();
+            let going = physics.vehicle_velocity(carrier);
+            physics.place_vehicle(id, place + by, turn);
+            physics.set_vehicle_velocity(id, going);
+        }
+        true
+    }
+
     /// As [`attach`](Self::attach), a loose body (a delivery's crate) hooked
     /// at `at` in its own space: 0x82195C30 takes any object with a
     /// physics body. Out and with seven links or more, it lets go of what
@@ -421,6 +455,21 @@ fn ready(w: &HeliWinch) -> bool {
         && w.held.is_none()
         && w.winch.links >= 7
         && w.empty > MAGNET_WAIT
+}
+
+/// Whether what helicopter `by`'s winch let go of lands
+/// [`m2_engine::winch::DROP_CRASH_SCALE`] times as hard, with the player in
+/// vehicle `hers`.
+///
+/// From the 360 code: letting go (0x82195FF8) marks the cargo only when the
+/// helicopter's physics actor answers yes at +0x30 (0x8217DC30, its byte
+/// +0x40). That byte is set as people get in and out (0x82185408, through
+/// +0x2C, 0x8217DC38): whether any of those in its seats is in the player
+/// pool (0x824675F0, 0x83657FA8). So a delivery's helicopter, flown by the
+/// AI, sets its load down as any other fall would (#1525: the jeep it
+/// brought took 137 damage landing at 3.7 m/s).
+pub fn lands_hard(by: VehicleId, hers: Option<VehicleId>) -> bool {
+    hers == Some(by)
 }
 
 /// 0x82195FF8: lets the cargo go; with some on, the time hung empty
@@ -553,7 +602,7 @@ fn apply(physics: &mut Physics, id: VehicleId, w: &mut HeliWinch, c: Change) {
     }
     if c.add > 0 {
         if w.cable.is_none() {
-            w.cable = physics.add_cable(id, w.at, LINK_RADIUS, LINK_MASS);
+            w.cable = physics.add_cable(id, w.at, LINK_RADIUS);
         }
         if let Some(cable) = w.cable {
             physics.cable_pay_out(cable, c.add);
@@ -736,8 +785,28 @@ mod tests {
         ws.detach(&mut p, id);
         assert_eq!(ws.carrier_of(load2), None);
         assert_eq!(ws.by_vehicle[&id].empty, 0.0);
-        assert_eq!(ws.take_dropped(), vec![load2]);
+        assert_eq!(ws.take_dropped(), vec![(id, load2)]);
         assert!(ws.take_dropped().is_empty());
+        // A load made for the cable is brought to the hook, wherever it was
+        // put (#1525: hung 2 m past the cable's end, it came off it).
+        p.remove_vehicle(load2);
+        let far = p.add_vehicle(&spec, hook - Vec3::Y * (top + 2.5) + Vec3::X, 0.0);
+        let cargo = Cargo {
+            id: Load::Vehicle(far),
+            points: Vec::new(),
+            carriable: true,
+        };
+        assert!(ws.attach_under(&mut p, id, &cargo));
+        for _ in 0..60 {
+            ws.step(&mut p, 1.0 / 60.0, &[]);
+            p.step_frame(1.0 / 60.0);
+        }
+        assert_eq!(ws.carrier_of(far), Some(id));
+        assert!(ws.take_dropped().is_empty());
+        // Only from a helicopter the player is in does it land hard.
+        assert!(lands_hard(id, Some(id)));
+        assert!(!lands_hard(id, None));
+        assert!(!lands_hard(id, Some(load2)));
         // A helicopter is never taken.
         let cargo = [Cargo {
             id: Load::Vehicle(load2),

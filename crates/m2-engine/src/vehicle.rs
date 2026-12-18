@@ -1408,6 +1408,26 @@ impl VehicleSpec {
         Some(m)
     }
 
+    /// How the node a weapon's muzzle flash is spawned at lies, model
+    /// space, aimed as [`node_place`](Self::node_place) takes it:
+    /// `hardpoint`'s (a name hash), else node `fallback`.
+    pub fn flash_turn(
+        &self,
+        hardpoint: Option<u32>,
+        fallback: Option<usize>,
+        turret: f32,
+        aims: &[(f32, f32)],
+    ) -> Option<Quat> {
+        let i = hardpoint
+            .and_then(|h| self.node_names.iter().position(|&n| n == h))
+            .or(fallback)?;
+        Some(
+            self.node_place(i, turret, aims)?
+                .to_scale_rotation_translation()
+                .1,
+        )
+    }
+
     /// Whether aimer `k` sits on the main turret (a tank's cupola gun),
     /// so turns with it too.
     fn aimer_on_turret(&self, k: usize) -> bool {
@@ -1425,12 +1445,21 @@ impl VehicleSpec {
     /// up from level about its pitch bone, as [`Aimer::transform`] moves
     /// them.
     pub fn aim_toward(&self, k: usize, body: Mat4, turret: f32, goal: Vec3) -> (f32, f32) {
-        let a = &self.aimers[k];
-        let frame = if self.aimer_on_turret(k) {
+        self.aim_in(k, self.aimer_frame(k, body, turret), goal)
+    }
+
+    /// What aimer `k` stands on: the vehicle at `body`, or its main turret.
+    fn aimer_frame(&self, k: usize, body: Mat4, turret: f32) -> Mat4 {
+        if self.aimer_on_turret(k) {
             body * self.turret_transform(turret)
         } else {
             body
-        };
+        }
+    }
+
+    /// [`aim_toward`](Self::aim_toward) in `frame`.
+    fn aim_in(&self, k: usize, frame: Mat4, goal: Vec3) -> (f32, f32) {
+        let a = &self.aimers[k];
         let local = frame.inverse().transform_point3(goal);
         let yaw = a.yaw_pivot.map_or(0.0, |p| {
             let d = local - p;
@@ -1447,18 +1476,188 @@ impl VehicleSpec {
         (yaw, pitch)
     }
 
+    /// Steps aimer `k` `dt` seconds toward `goal` (world space;
+    /// [`aim_toward`](Self::aim_toward), [`Aimer::step`]), and after it
+    /// the turrets coupled to it ([`follow_turret`](Self::follow_turret)):
+    /// the angles wanted of `k`. `aims` and `rates` are every aimer's.
+    #[allow(clippy::too_many_arguments)]
+    pub fn lay_aimer(
+        &self,
+        k: usize,
+        aims: &mut [(f32, f32)],
+        rates: &mut [f32],
+        body: Mat4,
+        turret: f32,
+        goal: Vec3,
+        dt: f32,
+    ) -> (f32, f32) {
+        let want = self.lay_one(k, aims, rates, body, turret, goal, dt);
+        let name = self.aimers[k].record.name;
+        self.follow_turret(name, aims, rates, body, turret, goal, dt);
+        want
+    }
+
+    /// How the rings aimer `k` stands on are turned at `aims`, in what
+    /// they stand on.
+    ///
+    /// From the 360 code: a turret's yaw is measured in the frame of its
+    /// yaw bone's parent as posed (0x82274530), so a gun on a ring that
+    /// has turned to the aim point comes back to straight ahead on it.
+    fn ring_under(&self, k: usize, aims: &[(f32, f32)]) -> Mat4 {
+        let a = &self.aimers[k];
+        let Some(n) = a
+            .record
+            .bone_yaw
+            .filter(|_| a.yaw_pivot.is_some())
+            .and_then(|h| self.node_names.iter().position(|&x| x == h))
+            .or_else(|| a.pitch_nodes.iter().position(|&p| p))
+        else {
+            return Mat4::IDENTITY;
+        };
+        // The deepest first, as they are kept; one that turns the same
+        // bone is no ring under it.
+        let mut m = Mat4::IDENTITY;
+        for (j, (ring, &(yaw, _))) in self.aimers.iter().zip(aims).enumerate() {
+            let same = a.yaw_pivot.is_some() && ring.record.bone_yaw == a.record.bone_yaw;
+            if j != k && !same && ring.yaw_nodes[n] {
+                m = ring.transform(n, yaw, 0.0) * m;
+            }
+        }
+        m
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn lay_one(
+        &self,
+        k: usize,
+        aims: &mut [(f32, f32)],
+        rates: &mut [f32],
+        body: Mat4,
+        turret: f32,
+        goal: Vec3,
+        dt: f32,
+    ) -> (f32, f32) {
+        let a = &self.aimers[k];
+        let frame = self.aimer_frame(k, body, turret) * self.ring_under(k, aims);
+        let want = self.aim_in(k, frame, goal);
+        aims[k] = a.step(aims[k], &mut rates[k], want, dt);
+        want
+    }
+
+    /// Steps the turrets coupled to turret `name` (the main one's, or an
+    /// aimer's), just stepped toward `goal`, each followed by those coupled
+    /// to it.
+    ///
+    /// From the 360 code (`Turret_Step` 0x82275608): after its own step a
+    /// turret with a slave gives it its aim point and steps it, by the
+    /// slave's own limits and speed; or, with the coupling's `Type` not 0,
+    /// copies its yaw and pitch down the chain (0x82275AA0).
+    #[allow(clippy::too_many_arguments)]
+    pub fn follow_turret(
+        &self,
+        name: u32,
+        aims: &mut [(f32, f32)],
+        rates: &mut [f32],
+        body: Mat4,
+        turret: f32,
+        goal: Vec3,
+        dt: f32,
+    ) {
+        let Some(s) = self.seating.as_deref() else {
+            return;
+        };
+        let aimer = |name: u32| self.aimers.iter().position(|a| a.record.name == name);
+        let mut at = name;
+        // No longer than its couplings, should two name each other (the
+        // Coanda's do not, on one template).
+        for _ in 0..s.couplings.len() {
+            let Some(c) = s.couplings.iter().find(|c| c.primary == at) else {
+                return;
+            };
+            let Some(k) = aimer(c.slave) else { return };
+            if c.copies {
+                if let Some(from) = aimer(at) {
+                    aims[k] = aims[from];
+                }
+            } else {
+                self.lay_one(k, aims, rates, body, turret, goal, dt);
+            }
+            at = c.slave;
+        }
+    }
+
+    /// The main turret's turn this update, its yaws on the hull: the yaw it
+    /// wants, moved from `wanted` toward `goal` (world space) by at most
+    /// `most`, and the yaw to ask its body for, which points along `now`
+    /// with the gun at pitch `gun` ([`crate::turret_way`], whose `clear`
+    /// takes points in the hull's space).
+    ///
+    /// From the 360 code (0x82274530 in `Turret_Step` 0x82275608): the aim
+    /// point seen from the turret in the hull's frame, the nearer way round.
+    #[allow(clippy::too_many_arguments)]
+    pub fn turn_main_turret(
+        &self,
+        body: Mat4,
+        goal: Vec3,
+        now: f32,
+        wanted: f32,
+        gun: f32,
+        most: f32,
+        clear: &dyn Fn(Vec3, Vec3) -> bool,
+    ) -> (f32, f32) {
+        use crate::turret_way as tw;
+        let Some(mount) = self.turret_mount() else {
+            return (wanted, wanted);
+        };
+        let d = body.inverse().transform_point3(goal) - mount;
+        let mut turn = (d.x.atan2(d.z) - wanted).rem_euclid(std::f32::consts::TAU);
+        if turn > std::f32::consts::PI {
+            turn -= std::f32::consts::TAU;
+        }
+        let wanted = wanted + turn.clamp(-most, most);
+        let Some(muzzle) = self.muzzle else {
+            return (wanted, wanted);
+        };
+        let sweep = tw::Sweep {
+            pivot: mount,
+            barrel: (muzzle - mount).length() - tw::BARREL_SLACK,
+            back: self
+                .turret_box
+                .map_or(0.0, |(lo, hi)| (hi - lo).length() * tw::BACK_SHARE),
+            pitch: (gun, gun),
+        };
+        (wanted, tw::pick(now, wanted, &sweep, clear).1)
+    }
+
+    /// The main turret's `Turret` record's name.
+    pub fn main_turret_name(&self) -> Option<u32> {
+        (self.seating.as_deref()?.turrets.iter())
+            .find(|r| r.bone_yaw == Some(TURRET))
+            .map(|r| r.name)
+    }
+
     /// Which way the gun at node `node` points, model space, when one of
-    /// its aimers moves it: straight ahead turned and tilted as that
-    /// aimer's `aims`, turned with the main turret too when on it. `None`:
-    /// no aimer moves that node.
+    /// its aimers moves it: straight ahead turned and tilted as those
+    /// aimers' `aims` (a gun's, and its ring's), turned with the main
+    /// turret too when on it. `None`: no aimer moves that node.
     pub fn barrel_of(&self, node: usize, turret: f32, aims: &[(f32, f32)]) -> Option<Vec3> {
-        let k = self.aimers.iter().position(|a| {
-            a.yaw_nodes.get(node).copied().unwrap_or(false)
-                || a.pitch_nodes.get(node).copied().unwrap_or(false)
-        })?;
-        let (yaw, pitch) = aims.get(k).copied().unwrap_or((0.0, 0.0));
-        let d = Quat::from_rotation_y(yaw) * Quat::from_rotation_x(-pitch) * Vec3::Z;
-        Some(if self.aimer_on_turret(k) {
+        let on = |nodes: &[bool]| nodes.get(node).copied().unwrap_or(false);
+        let mut d = Vec3::Z;
+        let mut moved = None;
+        // The deepest first ([`aimers`](Self::aimers)).
+        for (k, a) in self.aimers.iter().enumerate() {
+            let (yaw, pitch) = aims.get(k).copied().unwrap_or((0.0, 0.0));
+            if on(&a.pitch_nodes) {
+                d = Quat::from_rotation_x(-pitch) * d;
+            }
+            if on(&a.yaw_nodes) {
+                d = Quat::from_rotation_y(yaw) * d;
+            }
+            if on(&a.pitch_nodes) || on(&a.yaw_nodes) {
+                moved = Some(k);
+            }
+        }
+        Some(if self.aimer_on_turret(moved?) {
             self.turret_transform(turret).transform_vector3(d)
         } else {
             d
@@ -2027,6 +2226,25 @@ mod tests {
         assert_eq!(close_aim(0.4, 0.1, 80.0), 0.4);
         assert_eq!(close_aim(-0.3, 0.1, -1.0), 0.1, "behind: stays");
     }
+
+    // A SAM box's muzzle nodes lie on their backs (the LAV III AD's
+    // `hp_barreltip`s: +Y to the rear), so its back blast, along the
+    // effect's +Y, leaves behind it, not upwards.
+    #[test]
+    fn a_flash_lies_as_the_node_its_weapon_names() {
+        let mut s = m151();
+        s.node_names = vec![1, 0x6a0f_405b];
+        s.aimers.clear();
+        s.rest = vec![Mat4::IDENTITY; 2];
+        s.rest[1] = Mat4::from_rotation_x(-std::f32::consts::FRAC_PI_2);
+        let turn = s.flash_turn(Some(0x6a0f_405b), Some(0), 0.0, &[]).unwrap();
+        assert!((turn * Vec3::Y).distance(Vec3::NEG_Z) < 1e-5);
+        // A node the model lacks: the one the round left from; else none.
+        let rest = s.flash_turn(Some(7), Some(0), 0.0, &[]).unwrap();
+        assert!((rest * Vec3::Y).distance(Vec3::Y) < 1e-5);
+        assert!(s.flash_turn(Some(7), None, 0.0, &[]).is_none());
+    }
+
     // A released turret goes back to straight ahead at its yaw speed and
     // pitch spring, then rests (Turret_Step 0x82275608, flag 0x20).
     #[test]
@@ -2403,9 +2621,138 @@ mod tests {
                 pitch: (r(-30.0), r(30.0)),
                 pitch_speed: r(100.0),
             }],
+            couplings: Vec::new(),
             doors: Vec::new(),
         };
         s.with_seating(Some(std::sync::Arc::new(seating)))
+    }
+
+    // #1526: the tank's turret stayed by the hull's heading on a slope. Only
+    // a turret held back looks for a way round, and never stops for it.
+    #[test]
+    fn the_main_turret_turns_to_the_aim_point_whatever_stands_round_it() {
+        let mut s = m151();
+        s.pivot = Some(Vec3::new(0.0, 1.5, 0.0));
+        s.muzzle = Some(Vec3::new(0.0, 1.5, 4.0));
+        // Nose up 20 degrees, the aim point to the hull's left.
+        let body = Mat4::from_rotation_x(-20f32.to_radians());
+        let goal = body.transform_point3(Vec3::new(30.0, 1.5, 0.0));
+        let blocked = |_: Vec3, _: Vec3| false;
+        let (mut yaw, step) = (0.0, 1.0f32.to_radians());
+        for _ in 0..100 {
+            let (wanted, asked) = s.turn_main_turret(body, goal, yaw, yaw, 0.0, step, &blocked);
+            assert_eq!(wanted, asked);
+            assert!((wanted - yaw).abs() <= step + 1e-5);
+            yaw = asked;
+        }
+        assert!((yaw.to_degrees() - 90.0).abs() < 0.1, "{yaw}");
+        // Held 60 degrees short of it by something in between.
+        let left = |a: Vec3, b: Vec3| ((a + b) * 0.5).x < 2.0 || ((a + b) * 0.5).z < 0.5;
+        let now = 30f32.to_radians();
+        let (wanted, asked) = s.turn_main_turret(body, goal, now, yaw, 0.0, step, &left);
+        assert!((wanted - yaw).abs() < 1e-3);
+        assert!((asked - (now - crate::turret_way::LONG_STEP)).abs() < 1e-4);
+    }
+
+    /// The M151 with its gun's yaw given to a second `Turret` record, as a
+    /// tank's cupola has it: the gunner's only tilts, and the ring is
+    /// coupled to it.
+    fn ringed(copies: bool) -> VehicleSpec {
+        use crate::seats::TurretCoupling;
+        let s = m151();
+        let mut seating = s.seating.as_deref().unwrap().clone();
+        let mut ring = seating.turrets[0];
+        seating.turrets[0].bone_yaw = None;
+        ring.name = 0xf6e3_8b9c;
+        ring.bone_pitch = None;
+        ring.yaw = (-std::f32::consts::PI, std::f32::consts::PI);
+        seating.turrets.push(ring);
+        seating.couplings = vec![TurretCoupling {
+            primary: 0xedac_857b,
+            slave: ring.name,
+            copies,
+        }];
+        s.with_seating(Some(std::sync::Arc::new(seating)))
+    }
+
+    // The gun trucks' guns turn on a ring that turns too: each went the
+    // whole way to the aim point, so the barrel ended up far past it.
+    #[test]
+    fn a_gun_with_its_own_yaw_on_a_ring_points_at_the_goal() {
+        let mut s = ringed(false);
+        let k = s.aimer_of_seat(name_hash("seat_gunner")).unwrap();
+        let ring = 1 - k;
+        // The gun's own yaw bone, under the ring's: the node it tilts.
+        let bone = s.aimers[k].pitch_nodes.iter().position(|&p| p).unwrap();
+        let a = &mut s.aimers[k];
+        a.record.bone_yaw = Some(s.node_names[bone]);
+        a.record.yaw = (-std::f32::consts::FRAC_PI_4, std::f32::consts::FRAC_PI_4);
+        a.yaw_nodes = a.pitch_nodes.clone();
+        a.yaw_pivot = a.pitch_pivot;
+        assert!(s.aimers[ring].record.bone_yaw != s.aimers[k].record.bone_yaw);
+        let goal = Vec3::new(20.0, 4.8, -1.0);
+        let (mut aims, mut rates) = (vec![(0.0, 0.0); 2], vec![0.0; 2]);
+        for _ in 0..1200 {
+            s.lay_aimer(
+                k,
+                &mut aims,
+                &mut rates,
+                Mat4::IDENTITY,
+                0.0,
+                goal,
+                1.0 / 60.0,
+            );
+        }
+        let barrel = s.barrel_of(4, 0.0, &aims).unwrap();
+        let to = (goal - s.aimers[k].pitch_pivot.unwrap()).normalize();
+        assert!(barrel.dot(to) > 0.999, "{barrel} {to} {aims:?}");
+        assert!(aims[k].0.abs() < 0.05, "{aims:?}");
+    }
+    // #1527: the AMX30's gunner's gun stayed straight ahead. Its ring turns
+    // after the same point, at its own 100 degrees a second.
+    #[test]
+    fn a_gun_s_ring_coupled_to_it_turns_after_what_it_aims_at() {
+        let s = ringed(false);
+        assert_eq!(s.aimers.len(), 2);
+        let k = s.aimer_of_seat(name_hash("seat_gunner")).unwrap();
+        assert!(s.aimers[k].yaw_pivot.is_none());
+        let (mut aims, mut rates) = (vec![(0.0, 0.0); 2], vec![0.0; 2]);
+        // 20 m to her right and behind, 3 m up.
+        let goal = Vec3::new(20.0, 4.8, -1.0);
+        let mut lay = |n: u32| {
+            for _ in 0..n {
+                s.lay_aimer(
+                    k,
+                    &mut aims,
+                    &mut rates,
+                    Mat4::IDENTITY,
+                    0.0,
+                    goal,
+                    1.0 / 60.0,
+                );
+            }
+            (aims.clone(), s.barrel_of(4, 0.0, &aims).unwrap())
+        };
+        let ring = 1 - k;
+        let (a, _) = lay(30);
+        assert!((a[ring].0.to_degrees() - 50.0).abs() < 0.5, "{a:?}");
+        let (a, barrel) = lay(300);
+        assert!((a[ring].0.to_degrees() - 90.0).abs() < 0.5, "{a:?}");
+        let to = (goal - Vec3::new(0.0, 1.8, -1.0)).normalize();
+        assert!(barrel.dot(to) > 0.999, "{barrel} {to}");
+        // Coupled by copying, the slave has the angles themselves.
+        let s = ringed(true);
+        let (mut aims, mut rates) = (vec![(0.0, 0.0); 2], vec![0.0; 2]);
+        s.lay_aimer(
+            k,
+            &mut aims,
+            &mut rates,
+            Mat4::IDENTITY,
+            0.0,
+            goal,
+            1.0 / 60.0,
+        );
+        assert_eq!(aims[0], aims[1]);
     }
 
     #[test]

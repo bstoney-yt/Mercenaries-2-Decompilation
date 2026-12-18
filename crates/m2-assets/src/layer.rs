@@ -340,7 +340,7 @@ impl<'a> Layer<'a> {
         let Some(c) = self.component("Transform") else {
             return HashMap::new();
         };
-        if c.data.len() != c.count as usize * (4 + TRANSFORM_LEN) {
+        if (c.count as usize).checked_mul(4 + TRANSFORM_LEN) != Some(c.data.len()) {
             return HashMap::new();
         }
         c.data

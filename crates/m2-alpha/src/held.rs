@@ -44,8 +44,16 @@ use crate::scene::Rig;
 /// The equipment classes a hero's clips are worked out for: what the
 /// heroes' guns' `Equipment` classes hold (the carbine and rifles
 /// `Rifle`, the pistols and machine pistols `Pistol`, the RPG and
-/// grenade launcher `Rocket`).
-pub const CLASSES: [&str; 3] = ["rifle", "pistol", "rocket"];
+/// grenade launcher `Rocket`), and nothing, her weapons put away
+/// ([`table::UNARMED`]). Each its name and its hash.
+pub fn classes() -> [(&'static str, u32); 4] {
+    [
+        ("rifle", table::RIFLE),
+        ("pistol", m2_assets::name_hash("pistol")),
+        ("rocket", m2_assets::name_hash("rocket")),
+        ("unarmed", table::UNARMED),
+    ]
+}
 
 /// Which side of her back a weapon hangs on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -76,8 +84,10 @@ pub struct Held {
     /// Putting it away and taking it up, by side and standing or running.
     pub stow: HashMap<(Side, bool), usize>,
     pub equip: HashMap<(Side, bool), usize>,
-    /// Changing its clip, running (true) or standing.
-    pub reload: HashMap<bool, usize>,
+    /// Changing its clip: for a gun with a reload of its own
+    /// ([`table::held_names`]) or the class's, crouched (true) or upright,
+    /// running (true) or standing ([`Held::reload_clip`]).
+    pub reload: HashMap<(Option<u32>, bool, bool), usize>,
     /// Throwing a grenade with it held, on the move (true) or standing,
     /// each way from her facing: the clip and when in it the grenade
     /// leaves her hand ([`throw_clip`]).
@@ -95,18 +105,33 @@ pub struct Held {
     /// gait's clip, walking forwards (false) or backwards (true), from
     /// the on-foot table's `Crouch_Aim_*` handles ([`CROUCH_HANDLES`]).
     pub crouch: Vec<(Gait, bool, usize)>,
+    /// Standing with the gun up ([`m2_engine::on_foot::GunUp`]): as
+    /// [`crouch`](Self::crouch), from the `Upright_Aim_*` handles
+    /// ([`UPRIGHT_HANDLES`]).
+    pub upright: Vec<(Gait, bool, usize)>,
+    /// Crouched with the gun down, standing still (`Crouch_Idle`).
+    pub crouch_idle: Option<usize>,
     /// Crouched and aiming, standing: the shuffles round to the left and
     /// to the right (`Crouch_Aim_Shuffle_Left90`, `..._Right90`).
     pub shuffle: [Option<usize>; 2],
+    /// The same standing upright with the gun up
+    /// (`Upright_Aim_Shuffle_Left110`, `..._Right90`).
+    pub upright_shuffle: [Option<usize>; 2],
     /// Her own aim sweeps for the class, standing and moving, and their
     /// firing sweeps ([`m2_engine::aim_sweep`]): the on-foot table's rows
     /// for her and the class under the rifle sweeps' handles.
     pub sweeps: Option<crate::scene::Sweeps>,
+    /// The upright stance's, for the gun up without aiming in.
+    pub upright_sweeps: Option<crate::scene::Sweeps>,
     /// Standing still with it: the second idle she settles into and the
     /// fidget ([`m2_engine::stand_idle`]), the upright locomotion node's
     /// entries 12 ([`SETTLED_HANDLE`]) and 13 (`Upright_Fidget`).
     pub settled: Option<usize>,
     pub fidget: Option<usize>,
+    /// `RunStop`: the slide to a stop after a run, the whole body
+    /// ([`m2_engine::on_foot::RunStop`]). Every hero has one of their own
+    /// for each class.
+    pub run_stop: Option<usize>,
     /// The jump's take-off, standing and on the move (`Upright`
     /// `JumpTakeoffStationary` and `JumpTakeoffMoving`): the clip and
     /// when in it its `jump` event launches her
@@ -148,14 +173,61 @@ pub const CROUCH_HANDLES: [(Gait, bool, &str); 7] = [
     (Gait::Sprint, true, "Crouch_Aim_RunBackward"),
 ];
 
+/// The same for the upright stance's aim movement, which firing without
+/// aiming in plays (entries 0 to 6 of the upright node's list, 0x82B4DA98;
+/// [`FightClips::AIM_GAITS`] names them).
+pub const UPRIGHT_HANDLES: [(Gait, bool, &str); 7] = [
+    (Gait::Idle, false, "Upright_Aim_Idle"),
+    (Gait::Walk, false, "Upright_Aim_WalkForward"),
+    (Gait::Walk, true, "Upright_Aim_WalkBackward"),
+    (Gait::Run, false, "Upright_Aim_JogForward"),
+    (Gait::Run, true, "Upright_Aim_JogBackward"),
+    (Gait::Sprint, false, "Upright_Aim_RunForward"),
+    (Gait::Sprint, true, "Upright_Aim_RunBackward"),
+];
+
 impl Held {
-    /// The reload to play, running or standing as `running` says (the
-    /// other where the table gives only one).
-    pub fn reload_clip(&self, running: bool) -> Option<usize> {
-        self.reload
-            .get(&running)
-            .or_else(|| self.reload.get(&!running))
-            .copied()
+    /// What her legs play with the gun up (`up`), aimed in (`aimed`) or
+    /// not, at `gait`, walking `back`wards or not; crouched and still with
+    /// it down, the crouch's idle. `None`: as she goes without it.
+    pub fn aim_movement(&self, aimed: bool, up: bool, gait: Gait, back: bool) -> Option<usize> {
+        let of = |set: &[(Gait, bool, usize)]| {
+            set.iter()
+                .find(|&&(g, b, _)| g == gait && b == back)
+                .map(|&(.., c)| c)
+        };
+        match (aimed, up) {
+            (true, false) if gait == Gait::Idle => self.crouch_idle.or_else(|| of(&self.crouch)),
+            (true, _) => of(&self.crouch),
+            (false, true) => of(&self.upright),
+            (false, false) => None,
+        }
+    }
+
+    /// Her aim sweeps, aimed in or standing.
+    pub fn aim_sweeps(&self, aimed: bool) -> Option<crate::scene::Sweeps> {
+        if aimed {
+            self.sweeps
+        } else {
+            self.upright_sweeps.or(self.sweeps)
+        }
+    }
+
+    /// The reload to play for the gun `name`d in the clip tables, crouched
+    /// or upright, running or standing: its own rows, else its class's
+    /// (the other pace's, then the upright ones, where the table gives
+    /// only those).
+    pub fn reload_clip(&self, name: Option<u32>, crouched: bool, running: bool) -> Option<usize> {
+        [
+            (name, crouched),
+            (None, crouched),
+            (name, false),
+            (None, false),
+        ]
+        .into_iter()
+        .flat_map(|(n, c)| [(n, c, running), (n, c, !running)])
+        .find_map(|key| self.reload.get(&key))
+        .copied()
     }
 }
 
@@ -169,12 +241,12 @@ pub struct Moves {
     pub fall_impacts: [Option<usize>; 2],
     /// `PickupWeapon`: the whole body, once.
     pub pickup: Option<usize>,
-    /// `RunStop`: the slide to a stop after a run, the whole body
-    /// ([`m2_engine::on_foot::RunStop`]).
-    pub run_stop: Option<usize>,
     /// `KnockDown`: the fall into a knockdown, whose end leads to
     /// `KnockedDown` `Idle` ([`crate::combat::KnockedHer::entering`]).
     pub knockdown: Option<usize>,
+    /// Out of an overturned vehicle: `Prone` `CrawlExitVehicle`, looped
+    /// as she slides, and `CrawlExitVehicleGetup`, once, where she ends.
+    pub crawl_out: [Option<usize>; 2],
     /// Carrying someone: standing, walking and running, the `Carrying`
     /// locomotion node's gaits ([`hero_action::CARRY_GAITS`]).
     pub carrying: [Option<usize>; 3],
@@ -229,6 +301,15 @@ impl Moves {
 pub struct InHand {
     pub class: u32,
     pub side: Side,
+}
+
+impl InHand {
+    /// Nothing, her weapons put away (`Human.DisableWeapons`): the class
+    /// the 360's query gives a person holding nothing (0x828011C0).
+    pub const NOTHING: Self = Self {
+        class: table::UNARMED,
+        side: Side::Right,
+    };
 }
 
 impl Default for InHand {
@@ -301,6 +382,14 @@ impl Switch {
         }
     }
 
+    /// The stow clip's event put the weapon away (0x8228E250): her hands
+    /// are empty, and the take-up starts at once, the rest of the stow's
+    /// clip unplayed (measured in Xenia: a 0.50 s stow with its event at
+    /// 0.33 s lasts 0.33 s).
+    pub fn put_away(&mut self) {
+        self.time = self.time.max(self.stow.map_or(0.0, |s| s.1));
+    }
+
     /// Whether the class taken up holds by now (the stow is over).
     pub fn swapped(&self) -> bool {
         !matches!(self.at(self.time), Phase::Stow(..))
@@ -360,7 +449,7 @@ pub fn throw_clip(
 }
 
 /// Works out [`Moves`] for a hero (`who`: the template's gender and
-/// character name) on `rig`: for each of [`CLASSES`], the fight clips and
+/// character name) on `rig`: for each of [`classes`], the fight clips and
 /// gaits the on-foot table `t` gives the class by `keys` (each slot's or
 /// gait's key clip, [`FightClips::TABLE_KEYS`] and the gait keys), over
 /// `base` (the rifle's as already picked: kept for a slot the table
@@ -406,8 +495,7 @@ pub fn resolve(
     };
     let forward = slot_handles(actions);
     let mut held = Vec::new();
-    for name in CLASSES {
-        let class = m2_assets::name_hash(name);
+    for (_, class) in classes() {
         let (clips, gaits) = if class == table::RIFLE {
             (base, base_gaits.to_vec())
         } else {
@@ -424,11 +512,25 @@ pub fn resolve(
         let mut equip = HashMap::new();
         let mut reload = HashMap::new();
         for (running, action) in [(false, "ReloadIdle"), (true, "ReloadRun")] {
-            if let Some(c) = by_action(action, class) {
-                reload.insert(running, c);
+            for (stance, crouched) in [("Upright", false), ("Crouched", true)] {
+                let Some(h) = table::action_handle(actions, stance, action) else {
+                    continue;
+                };
+                let names = table::held_names(t, class).into_iter().map(Some);
+                for name in names.chain([None]) {
+                    let held = (class, name.unwrap_or(table::ANY));
+                    let p = table::handle_clip_held(t, h, who, held, fits);
+                    if let Some(c) = p.and_then(|p| index(p.clip)) {
+                        reload.insert((name, crouched, running), c);
+                    }
+                }
             }
         }
         for side in [Side::Right, Side::Left] {
+            // Nothing in her hands: nothing to put away or take up.
+            if class == table::UNARMED {
+                break;
+            }
             for running in [false, true] {
                 let gait = if running { "Run" } else { "Idle" };
                 let w = side.word();
@@ -451,17 +553,21 @@ pub fn resolve(
                 }
             }
         }
-        let crouch = CROUCH_HANDLES
-            .iter()
-            .filter_map(|&(g, back, name)| {
-                let p = table::handle_clip(t, m2_assets::name_hash(name), who, class, fits)?;
-                Some((g, back, index(p.clip)?))
-            })
-            .collect();
-        let shuffle = ["Crouch_Aim_Shuffle_Left90", "Crouch_Aim_Shuffle_Right90"].map(|name| {
+        let named = |name: &str| {
             let p = table::handle_clip(t, m2_assets::name_hash(name), who, class, fits)?;
             index(p.clip)
-        });
+        };
+        let movement = |handles: [(Gait, bool, &str); 7]| {
+            handles
+                .iter()
+                .filter_map(|&(g, back, name)| Some((g, back, named(name)?)))
+                .collect()
+        };
+        let crouch = movement(CROUCH_HANDLES);
+        let upright = movement(UPRIGHT_HANDLES);
+        let shuffle = ["Crouch_Aim_Shuffle_Left90", "Crouch_Aim_Shuffle_Right90"].map(named);
+        let upright_shuffle =
+            ["Upright_Aim_Shuffle_Left110", "Upright_Aim_Shuffle_Right90"].map(named);
         let sweep_of = |keys: [u32; 3]| -> Option<[usize; 3]> {
             let mut out = [0; 3];
             for (o, key) in out.iter_mut().zip(keys) {
@@ -493,11 +599,10 @@ pub fn resolve(
         let fire = sweep_of(RIFLE_STANDING_FIRE)
             .zip(sweep_of(RIFLE_MOVING_FIRE))
             .map(|(s, m)| [s, m]);
-        let sweeps = crouched.or_else(|| {
-            sweep_of(RIFLE_STANDING)
-                .zip(sweep_of(RIFLE_MOVING))
-                .map(|(s, m)| crate::scene::Sweeps { aim: [s, m], fire })
-        });
+        let upright_sweeps = sweep_of(RIFLE_STANDING)
+            .zip(sweep_of(RIFLE_MOVING))
+            .map(|(s, m)| crate::scene::Sweeps { aim: [s, m], fire });
+        let sweeps = crouched.or(upright_sweeps);
         let by_handle = |handle: u32| {
             let p = table::handle_clip(t, handle, who, class, fits)?;
             (p.clip != table::NO_ANIMATION)
@@ -551,9 +656,14 @@ pub fn resolve(
             staggers_driven,
             settled: by_handle(SETTLED_HANDLE),
             fidget: by_handle(m2_assets::name_hash(FIDGET_HANDLE)),
+            run_stop: by_action(m2_engine::on_foot::RUN_STOP_ACTION, class),
             sweeps,
+            upright_sweeps,
             crouch,
+            upright,
+            crouch_idle: named(hero_action::CROUCH_GAITS[0]),
             shuffle,
+            upright_shuffle,
             class,
             clips,
             gaits,
@@ -569,12 +679,16 @@ pub fn resolve(
         fall_impacts: [on_foot::FallImpact::Light, on_foot::FallImpact::Heavy]
             .map(|i| by_action(i.name(), table::RIFLE)),
         pickup: by_action("PickupWeapon", table::RIFLE),
-        run_stop: by_action(m2_engine::on_foot::RUN_STOP_ACTION, table::RIFLE),
         // `KnockDown` has no row of its own: it plays the stand-in
         // (0.3 s), whose end completes it (82801650, 82420A00).
         knockdown: table::action_handle(actions, "Upright", "KnockDown")
             .and_then(|h| table::handle_clip_or_stand_in(t, h, who, table::RIFLE, fits))
             .and_then(|p| index(p.clip)),
+        crawl_out: ["CrawlExitVehicle", "CrawlExitVehicleGetup"].map(|a| {
+            let h = table::action_handle(actions, "Prone", a)?;
+            let p = table::handle_clip(t, h, who, table::RIFLE, fits)?;
+            index(p.clip)
+        }),
         // The carry's rows name no class and no one.
         carrying: hero_action::CARRY_GAITS.map(|h| {
             let p = table::handle_clip(t, h, who, table::RIFLE, fits)?;
@@ -664,8 +778,8 @@ pub(crate) mod tests {
             held: vec![rifle, pistol, rocket],
             fall_impacts: [None, None],
             pickup: Some(9),
-            run_stop: None,
             knockdown: None,
+            crawl_out: [None, None],
             carrying: [Some(20), Some(21), Some(22)],
             grapple: [None, None],
             bash_layers: None,
@@ -675,6 +789,24 @@ pub(crate) mod tests {
             carry_drop: None,
             states: None,
         }
+    }
+
+    #[test]
+    fn a_raised_gun_moves_by_the_stance_she_is_in() {
+        let h = Held {
+            crouch: vec![(Gait::Idle, false, 1), (Gait::Walk, true, 2)],
+            upright: vec![(Gait::Idle, false, 3), (Gait::Walk, true, 4)],
+            crouch_idle: Some(5),
+            ..Held::default()
+        };
+        let of = |aimed, up, gait, back| h.aim_movement(aimed, up, gait, back);
+        assert_eq!(of(true, true, Gait::Idle, false), Some(1));
+        assert_eq!(of(true, true, Gait::Walk, true), Some(2));
+        assert_eq!(of(false, true, Gait::Idle, false), Some(3));
+        assert_eq!(of(false, true, Gait::Walk, true), Some(4));
+        // Lowered: the crouch's own idle, or whatever she does upright.
+        assert_eq!(of(true, false, Gait::Idle, false), Some(5));
+        assert_eq!(of(false, false, Gait::Idle, false), None);
     }
 
     /// The `Carrying` node has one clip for the jog, run and sprint.
@@ -691,7 +823,7 @@ pub(crate) mod tests {
 
     #[test]
     fn the_classes_are_the_tables_words() {
-        assert_eq!(m2_assets::name_hash(CLASSES[0]), table::RIFLE);
+        assert_eq!(m2_assets::name_hash(classes()[0].0), table::RIFLE);
         assert_eq!(m2_assets::name_hash("Rifle"), table::RIFLE);
     }
 
@@ -711,6 +843,16 @@ pub(crate) mod tests {
         assert_eq!(s.at(0.75), Phase::Equip(6, 0.25));
         assert_eq!(s.at(1.25), Phase::Done);
         assert!(!s.swapped());
+        // Put away at the stow's event: the take-up starts there.
+        let mut early = s;
+        early.time = 0.3;
+        early.put_away();
+        assert_eq!(early.at(early.time), Phase::Equip(6, 0.0));
+        assert!(early.swapped());
+        // Once taking up, nothing changes.
+        early.time = 0.7;
+        early.put_away();
+        assert_eq!(early.time, 0.7);
         // Standing back to the rifle: the pistol's standing stow, and the
         // rifle's standing take-up.
         let back = Switch::new(&m, to, from, false).timed(|_| 0.5);
@@ -733,20 +875,47 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn holding_nothing_is_the_unarmed_class_and_its_own_moves() {
+        assert_eq!(InHand::NOTHING.class, table::UNARMED);
+        assert!(classes().iter().any(|c| c.1 == table::UNARMED));
+        let mut m = moves();
+        m.held.push(Held {
+            class: table::UNARMED,
+            ..Held::default()
+        });
+        assert_eq!(
+            m.of(InHand::NOTHING.class).map(|h| h.class),
+            Some(table::UNARMED)
+        );
+    }
+
+    #[test]
     fn a_reload_plays_running_or_standing_as_the_table_has_it() {
         let both = Held {
-            reload: [(false, 11), (true, 12)].into(),
+            reload: [
+                ((None, false, false), 11),
+                ((None, false, true), 12),
+                ((None, true, false), 13),
+                ((Some(7), false, false), 14),
+            ]
+            .into(),
             ..Held::default()
         };
-        assert_eq!(both.reload_clip(false), Some(11));
-        assert_eq!(both.reload_clip(true), Some(12));
+        assert_eq!(both.reload_clip(None, false, false), Some(11));
+        assert_eq!(both.reload_clip(None, false, true), Some(12));
+        // Crouched, its own; and a gun with rows of its own plays them.
+        assert_eq!(both.reload_clip(None, true, false), Some(13));
+        assert_eq!(both.reload_clip(Some(7), false, false), Some(14));
+        // Another gun of the class plays the class's.
+        assert_eq!(both.reload_clip(Some(8), false, true), Some(12));
         // Only standing: running plays that too.
         let standing = Held {
-            reload: [(false, 11)].into(),
+            reload: [((None, false, false), 11)].into(),
             ..Held::default()
         };
-        assert_eq!(standing.reload_clip(true), Some(11));
-        assert_eq!(Held::default().reload_clip(false), None);
+        assert_eq!(standing.reload_clip(None, false, true), Some(11));
+        assert_eq!(standing.reload_clip(Some(7), true, true), Some(11));
+        assert_eq!(Held::default().reload_clip(None, false, false), None);
     }
 
     #[test]

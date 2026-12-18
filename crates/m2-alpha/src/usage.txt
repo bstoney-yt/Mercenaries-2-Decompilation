@@ -53,6 +53,9 @@ m2-alpha [options]
   --launch-check         with --new-game or --load-slot: ends once play has
                          started from it, PASS if as asked (the save read and
                          its hero up; a new game as the --hero), else FAIL
+  --quit-check           the whole game: New Game, Quit to the front end and
+                         again, twice, then play, save and load that save;
+                         PASS if it all stays in one window, else FAIL
   --save-check <slot>    with --screenshot --mission: 20 s in, saves to that
                          slot in the 360's record layout, reads it back and
                          compares its fields; PASS or FAIL, and the run ends
@@ -261,14 +264,58 @@ m2-alpha [options]
                          end and log how it comes to rest
   --ragdoll-check        offscreen, no world: the ragdoll (limp body) camera
                          driven by a scripted look; ragdoll-check: PASS or
+  --fanfare-check        no world, no pictures: the contract-complete panel in
+                         the game's HUD scripts, counted up and closed with
+                         Enter (fanfare-check: PASS or FAIL)
+  --sea-check            offscreen, no world: the sea over a flat bed, seen
+                         along the water; what lies under it is not white
+                         with foam and a shelf draws no line across it
+                         (sea-check: PASS/FAIL lines and a RESULT line)
+  --pda-check            offscreen, the HUD's scripts only: two objectives
+                         (60 m and 3 km off), the PDA opened and its map
+                         panned west with the stick; her mark and the near
+                         one show, the far one doesn't, the pan moves them
+                         and stops with the map still filling its window
+                         (pda-check: PASS or FAIL)
+  --gps-check            offscreen, the HUD's scripts only: a GPS route
+                         along a made-up road, set before the PDA opens;
+                         the PDA's map draws every line of it within 16 s
+                         (gps-check: PASS or FAIL)
+  --knockdown-check      offscreen, no world: people knocked down out of 60 of
+                         the game's clips; 5 s on, every joint within its
+                         ragdoll's limits and nobody folded at the waist;
+                         knockdown-check: PASS or FAIL and a RESULT line
+  --beam-check           offscreen, no world: a searchlight's beam against
+                         the night sky, as bright as in footage
+                         (beam-check: RESULT PASS or FAIL)
+  --round-check          offscreen, no world: what is seen of four guns'
+                         rounds on their way, no longer than the rounds' own
+                         models (round-check: PASS/FAIL lines and a RESULT
+                         line)
+  --spray-check          no world, no picture: four boats on open water, each
+                         showing its template's own spray between its own
+                         speeds and none lying still (spray-check: PASS/FAIL
+                         lines and a RESULT line)
+  --soldier-round-check  no window, no world: how fast a soldier's rounds and
+                         hers fly from five guns, against their data
+                         (soldier-round-check: PASS/FAIL lines and a RESULT
+                         line)
+  --vehicle-round-check  no window, no world: how fast several vehicles' shells
+                         and rockets fly, fired by her and by an AI gunner
+                         (vehicle-round-check: PASS/FAIL lines and a RESULT
+                         line)
   --binocular-check      offscreen, no world: the binoculars' camera driven by
                          a scripted look and zoom; binocular-check: PASS or
                          FAIL lines and a RESULT line (exit 1 on a failure)
+  --back-blast-check     offscreen, no world: the RPG's shot effects set off
+                         five ways; its back blast must leave straight out
+                         of the tube's back (back-blast-check: PASS/FAIL
+                         lines and a RESULT line, exit 1 on a failure)
   --camera-check <kind>  offscreen, no world: the pad's cameras driven by a
                          scripted right stick against the game's records,
                          camera-check: PASS/FAIL lines and a RESULT line
                          (exit 1 on a failure); kinds: tank, turret, heli,
-                         heli-follow, turret-limits, gunner
+                         heli-follow, turret-limits, gunner, onfoot, close
   --seat-check           with --screenshot (no --drive needed): park a
                          --vehicle (default M151) with a gunner's own
                          entrance near her if none is (trying its models one
@@ -276,7 +323,13 @@ m2-alpha [options]
                          getting in
                          locked, then unlocked, then use with getting out
                          locked, then unlocked; prints seat-check: PASS or
-                         FAIL lines and seat-check: RESULT PASS/FAIL
+                         FAIL lines and seat-check: RESULT PASS/FAIL;
+                         seated, it checks her seat's weapon models are
+                         loaded and fires for 1 s, checking its rounds
+                         go down by what it fired
+  --seat-stay            with --seat-check: stay seated after firing (no
+                         getting-out checks), so --screenshot is taken
+                         from the gunner's seat
   --log-check            testing: 5 numbered lines and log-check: RESULT PASS
                          to standard error, then exit at once, as a check
                          ends; all must reach a piped standard error
@@ -389,7 +442,7 @@ m2-alpha [options]
                          comma-separated list for each in turn), put her at
                          it and take it with the use key, logging where she
                          is after (context-check lines)
-  --dialog-keys <keys>   with --mission --after-contract: the keys pressed in a
+  --dialog-keys <keys>   with --mission --screenshot: the keys pressed in a
                          dialog box the scripts put up (up, down, left,
                          right, accept,
                          back; comma-separated), the first 3 s after it

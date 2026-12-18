@@ -140,6 +140,7 @@ fn draw(vb: VertexBufferHandle, ib: IndexBufferHandle, material: u32, world: Mat
         uv_offset: [0.0; 2],
         tint: [1.0; 4],
         beams_lit: false,
+        moved: false,
         surface: m2_render::SurfaceOverride::NONE,
     }
 }
@@ -217,12 +218,82 @@ fn draws_a_textured_unlit_quad() {
         uv_offset: [0.5, 0.0],
         tint: [1.0; 4],
         beams_lit: false,
+        moved: false,
         ..draw(vb, ib, 1, Mat4::IDENTITY)
     })
     .unwrap();
     b.end_frame().unwrap();
     let rgba = b.read_pixels().unwrap();
     assert_eq!(pixel(&rgba, 40, 24), [0, 255, 0, 255], "scrolled u 0, top");
+}
+
+/// The game's shaders (051 and its kin) add a glow map's texels as stored
+/// times the glow's colour: 0x33 doubled shows 0x66, not the 0x49 that
+/// doubling its light would.
+#[test]
+fn glow_maps_add_up_in_display_values() {
+    let Some(mut b) = backend() else { return };
+    let (vb, ib) = quad(&mut b);
+    let mut solid = |c: u8| {
+        let desc = TextureDesc {
+            width: 1,
+            height: 1,
+            format: TextureFormat::Rgba8Srgb,
+        };
+        b.create_texture(&desc, &[&[c, c, c, 255]]).unwrap()
+    };
+    let (base, map) = (solid(0), solid(0x33));
+    b.set_material(
+        MaterialId(1),
+        &MaterialDesc {
+            texture: Some(base),
+            emissive: Some(m2_render::Emissive {
+                color: [2.0, 1.0, 10.0],
+                map: Some(map),
+            }),
+            ..MaterialDesc::default()
+        },
+    )
+    .unwrap();
+    let mut v = view();
+    v.lighting.gamma_light = true;
+    b.begin_frame(&v).unwrap();
+    b.draw(&draw(vb, ib, 1, Mat4::IDENTITY)).unwrap();
+    b.end_frame().unwrap();
+    let p = pixel(&b.read_pixels().unwrap(), 32, 32);
+    for (shown, want) in p.into_iter().zip([0x66u8, 0x33, 255]) {
+        // The frame keeps light as a 2.2 power and shows it through the sRGB
+        // curve: up to 4 apart in the darks.
+        assert!(shown.abs_diff(want) <= 4, "{p:x?}");
+    }
+}
+
+/// A blade of grass is as bright from behind as from in front: the game's
+/// pixel shaders light a back face by the same normal (#1602). Turned the
+/// other way for its back, its two sides differ, and grass flickers as
+/// the view moves past it.
+#[test]
+fn a_back_face_is_lit_as_its_front_is() {
+    let Some(mut b) = backend() else { return };
+    let (vb, ib) = quad(&mut b);
+    let grass = MaterialDesc {
+        double_sided: true,
+        ..MaterialDesc::default()
+    };
+    b.set_material(MaterialId(1), &grass).unwrap();
+    let mut shown = |z: f32| {
+        let (eye, ahead) = (Vec3::new(0.0, 0.0, z), Vec3::new(0.0, 0.0, -z));
+        let mut v = View::perspective(eye, ahead, 60f32.to_radians(), 1.0, 0.1, 100.0);
+        // The sun shines on the side its normal points to.
+        v.lighting.sun_direction = Vec3::Z;
+        b.begin_frame(&v).unwrap();
+        b.draw(&draw(vb, ib, 1, Mat4::IDENTITY)).unwrap();
+        b.end_frame().unwrap();
+        pixel(&b.read_pixels().unwrap(), 32, 32)
+    };
+    let (front, back) = (shown(-3.0), shown(3.0));
+    assert_eq!(front, back);
+    assert!(front[0] > 60, "the sun lights it: {front:?}");
 }
 
 #[test]
@@ -252,6 +323,56 @@ fn culls_counter_clockwise_faces_unless_double_sided() {
         let expected = if visible { [255; 4] } else { [0, 0, 255, 255] };
         assert_eq!(centre, expected, "material {material}");
     }
+}
+
+/// Grass goes with view depth: a blended surface by its alpha, a cut-out
+/// once its alpha falls to the cutoff.
+#[test]
+fn alpha_fades_with_view_depth() {
+    let Some(mut b) = backend() else { return };
+    let (vb, ib) = quad(&mut b);
+    let white = MaterialDesc {
+        lit: false,
+        fog: false,
+        depth_fade: Some(DepthFade {
+            whole: 30.0,
+            gone: 50.0,
+        }),
+        ..MaterialDesc::default()
+    };
+    let blended = MaterialDesc {
+        blend: BlendMode::Translucent,
+        ..white
+    };
+    let cut = MaterialDesc {
+        blend: BlendMode::Masked { cutoff: 0.3 },
+        ..white
+    };
+    b.set_material(MaterialId(1), &blended).unwrap();
+    b.set_material(MaterialId(2), &cut).unwrap();
+    let mut red = |material: u32, depth: f32| {
+        let eye = Vec3::new(0.0, 0.0, -depth);
+        let v = View::perspective(eye, Vec3::Z, 60f32.to_radians(), 1.0, 0.1, 200.0);
+        b.begin_frame(&v).unwrap();
+        b.draw(&draw(
+            vb,
+            ib,
+            material,
+            Mat4::from_scale(Vec3::new(100.0, 100.0, 1.0)),
+        ))
+        .unwrap();
+        b.end_frame().unwrap();
+        pixel(&b.read_pixels().unwrap(), 32, 32)[0]
+    };
+    let near = red(1, 29.0);
+    let gone = red(1, 51.0);
+    let half = red(1, 40.0);
+    assert!(gone < half && half < near, "{gone} {half} {near}");
+    assert_eq!(near, red(1, 10.0));
+    // 0.35 of it left at 43 m, 0.25 at 45 m.
+    assert_eq!(red(2, 10.0), near);
+    assert_eq!(red(2, 43.0), near);
+    assert_eq!(red(2, 45.0), gone);
 }
 
 #[test]
@@ -468,6 +589,7 @@ fn instanced_draws_repeat_the_geometry() {
         uv_offset: [0.0; 2],
         tint: [1.0; 4],
         beams_lit: false,
+        moved: false,
         ..draw(vb, ib, 1, Mat4::IDENTITY)
     })
     .unwrap();
@@ -547,6 +669,80 @@ fn blended_strips_without_normals_draw() {
     );
 }
 
+/// A clear film mirroring the reflection cube (an eye's: alpha 26, three
+/// quarters of a cube of 100) lies over what is behind it as the game's
+/// frame, which holds display values, has it: a dark pupil stays dark
+/// (8, where a blend in linear light gives 27), and the white of the
+/// eye white.
+#[test]
+fn a_faint_shiny_film_keeps_what_is_dark_behind_it_dark() {
+    let Some(mut b) = backend() else { return };
+    let faces: [Vec<Vec<u8>>; 6] = std::array::from_fn(|_| {
+        [4usize, 2, 1]
+            .map(|w| [100, 100, 100, 255].repeat(w * w))
+            .to_vec()
+    });
+    b.set_reflection_map(4, &faces).unwrap();
+    let (vb, ib) = quad(&mut b);
+    let mut texture = |rgba: [u8; 4]| {
+        let desc = TextureDesc {
+            width: 1,
+            height: 1,
+            format: TextureFormat::Rgba8Srgb,
+        };
+        b.create_texture(&desc, &[&rgba]).unwrap()
+    };
+    let film = texture([0, 0, 0, 26]);
+    let behind = [texture([0, 0, 0, 255]), texture([255; 4])];
+    b.set_material(
+        MaterialId(1),
+        &MaterialDesc {
+            texture: Some(film),
+            blend: BlendMode::Translucent,
+            reflection: Some(Reflection {
+                strength: 0.75,
+                fresnel: None,
+            }),
+            lit: true,
+            fog: false,
+            ..MaterialDesc::default()
+        },
+    )
+    .unwrap();
+    for (texture, want) in behind.into_iter().zip([8.0, 237.0]) {
+        b.set_material(
+            MaterialId(2),
+            &MaterialDesc {
+                texture: Some(texture),
+                lit: false,
+                fog: false,
+                ..MaterialDesc::default()
+            },
+        )
+        .unwrap();
+        let mut v = view();
+        v.lighting.gamma_light = true;
+        b.begin_frame(&v).unwrap();
+        let back = Mat4::from_translation(Vec3::new(0.0, 0.0, 0.5));
+        b.draw(&draw(vb, ib, 2, back)).unwrap();
+        b.draw(&draw(vb, ib, 1, Mat4::IDENTITY)).unwrap();
+        b.end_frame().unwrap();
+        let got = pixel(&b.read_pixels().unwrap(), 32, 32);
+        for c in &got[..3] {
+            // The target holds sRGB bytes; the frame's display values are
+            // its light to the 1/2.2 (the post pass's).
+            let s = f32::from(*c) / 255.0;
+            let light = if s <= 0.04045 {
+                s / 12.92
+            } else {
+                ((s + 0.055) / 1.055).powf(2.4)
+            };
+            let shown = light.powf(1.0 / 2.2) * 255.0;
+            assert!((shown - want).abs() <= 4.0, "{got:?}: {shown}, not {want}");
+        }
+    }
+}
+
 /// A draw's tint multiplies its surface's colour.
 #[test]
 fn a_tint_colours_the_draw() {
@@ -599,6 +795,7 @@ fn draws_after_instanced_ones_keep_their_own_uniforms() {
         uv_offset: [0.0; 2],
         tint: [1.0; 4],
         beams_lit: false,
+        moved: false,
         ..draw(vb, ib, 1, Mat4::IDENTITY)
     })
     .unwrap();
@@ -1000,6 +1197,93 @@ fn shallow_water_shows_the_bed_beneath() {
     assert!(s[0] > s[1] && s[0] > d[0] + 40, "shallow {s:?}, deep {d:?}");
 }
 
+/// What the sea looks like over a dark bed `down` metres under it, seen
+/// from `eye` looking at the spot below the origin; and the bed alone.
+fn sea_over_a_bed(b: &mut WgpuBackend, eye: Vec3, down: f32) -> ([u8; 4], [u8; 4]) {
+    let (vb, ib) = quad(b);
+    b.set_material(
+        MaterialId(1),
+        &MaterialDesc {
+            color: [0.2, 0.02, 0.02, 1.0],
+            lit: false,
+            double_sided: true,
+            ..MaterialDesc::default()
+        },
+    )
+    .unwrap();
+    // No foam map: foam all over, as strong as it gets.
+    b.set_material(
+        MaterialId(2),
+        &MaterialDesc {
+            color: [0.05, 0.20, 0.30, 1.0],
+            blend: BlendMode::Translucent,
+            double_sided: true,
+            water: true,
+            ..MaterialDesc::default()
+        },
+    )
+    .unwrap();
+    let v = View::perspective(
+        eye,
+        (Vec3::Z * 1e-3 - eye).normalize(),
+        0.5,
+        1.0,
+        0.1,
+        500.0,
+    );
+    let up = Mat4::from_rotation_x(std::f32::consts::FRAC_PI_2);
+    let mut shoot = |sea: bool| {
+        b.begin_frame(&v).unwrap();
+        b.draw(&draw(
+            vb,
+            ib,
+            1,
+            Mat4::from_translation(Vec3::NEG_Y * down) * Mat4::from_scale(Vec3::splat(200.0)) * up,
+        ))
+        .unwrap();
+        if sea {
+            b.draw(&draw(vb, ib, 2, Mat4::from_scale(Vec3::splat(200.0)) * up))
+                .unwrap();
+        }
+        b.end_frame().unwrap();
+        pixel(&b.read_pixels().unwrap(), SIZE / 2, SIZE / 2)
+    };
+    (shoot(true), shoot(false))
+}
+
+fn apart(a: [u8; 4], b: [u8; 4]) -> i32 {
+    (0..3)
+        .map(|i| (i32::from(a[i]) - i32::from(b[i])).abs())
+        .max()
+        .unwrap()
+}
+
+/// Where a swim's camera looks from: 3 m up, 30 m off.
+const LOW: Vec3 = Vec3::new(0.0, 3.0, -30.0);
+
+/// #1517: a swimmer's body, a rock just under the surface, seen along the
+/// water: 40 cm down it is seen through the sea's colour, not white with
+/// the shore's foam.
+#[test]
+fn what_lies_under_the_sea_is_not_white_with_foam() {
+    let Some(mut b) = backend() else { return };
+    let (sea, bed) = sea_over_a_bed(&mut b, LOW, 0.4);
+    eprintln!("40 cm down {sea:?}, bare {bed:?}");
+    assert!(apart(sea, bed) < 130, "{sea:?} over {bed:?}");
+}
+
+/// #1518: looked at along the surface, the water looked through is what
+/// counts: a bed 2 m down and one 5 m down look much alike, where foam by
+/// the depth straight down drew the edge of a shelf across the sea.
+#[test]
+fn a_shelf_under_the_sea_draws_no_line_across_it_at_a_low_angle() {
+    let Some(mut b) = backend() else { return };
+    let (shelf, _) = sea_over_a_bed(&mut b, LOW, 2.0);
+    let (deep, _) = sea_over_a_bed(&mut b, LOW, 5.0);
+    eprintln!("2 m down {shelf:?}, 5 m down {deep:?}");
+    assert!(apart(shelf, deep) < 20, "{shelf:?} beside {deep:?}");
+}
+
 // The overlay draws in gamma: its view is the frame's non-sRGB twin, so a
 // grey of 0.5 lands as 128, not as the 188 an sRGB view would store, and
 // see-through overlay colours blend in gamma as the game's interface does.
@@ -1148,7 +1432,7 @@ fn game_tone() -> ToneMap {
 
 /// How many pixels of the middle row are neither near the darkest nor
 /// near the brightest: the width of the white quad's blurred edge.
-fn soft_edge(b: &mut WgpuBackend, last: &View, now: &View, motion_blur: f32) -> usize {
+fn soft_edge(b: &mut WgpuBackend, last: &View, now: &View, motion_blur: f32, moved: bool) -> usize {
     let (vb, ib) = quad(b);
     b.set_material(
         MaterialId(1),
@@ -1169,7 +1453,12 @@ fn soft_edge(b: &mut WgpuBackend, last: &View, now: &View, motion_blur: f32) -> 
         v.lighting.sky_color = Vec3::ZERO;
         v.lighting.motion_blur = motion_blur;
         b.begin_frame(&v).unwrap();
-        b.draw(&draw(vb, ib, 1, world)).unwrap();
+        // Behind it the sky, which has nothing to show a blur by.
+        let call = DrawCall {
+            moved,
+            ..draw(vb, ib, 1, world)
+        };
+        b.draw(&call).unwrap();
         b.end_frame().unwrap();
         let rgba = b.read_pixels().unwrap();
         row = (0..SIZE).map(|x| pixel(&rgba, x, SIZE / 2)[0]).collect();
@@ -1197,14 +1486,18 @@ fn a_turning_camera_blurs_the_frame() {
             100.0,
         )
     };
-    let still = soft_edge(&mut b, &look(0.0), &look(0.0), 0.25);
-    let off = soft_edge(&mut b, &look(0.0), &look(0.3), 0.0);
-    let turning = soft_edge(&mut b, &look(0.0), &look(0.3), 2.5);
+    let still = soft_edge(&mut b, &look(0.0), &look(0.0), 0.25, false);
+    let off = soft_edge(&mut b, &look(0.0), &look(0.3), 0.0, false);
+    let turning = soft_edge(&mut b, &look(0.0), &look(0.3), 2.5, false);
+    let mover = soft_edge(&mut b, &look(0.0), &look(0.3), 2.5, true);
     eprintln!(
-        "soft edge pixels: still {still}, turning unblurred {off}, turning blurred {turning}"
+        "soft edge pixels: still {still}, turning unblurred {off}, turning blurred {turning}, a mover {mover}"
     );
     assert!(still <= 2 && off <= 2, "{still} {off}");
     assert!(turning >= still + 3, "{turning}");
+    // Playtest 2026-12-16: the car she drove smeared at any steering. What
+    // moved keeps its own pixels; only the sky's beside it still blur.
+    assert!(mover < turning, "{mover} of {turning}");
 }
 
 /// The post pass's GPU time at 2560 x 1440 with the game's tone map, its
@@ -1285,4 +1578,47 @@ fn a_mesh_replaced_after_end_frame_leaves_that_frame_as_drawn() {
     assert_eq!(b.read_pixels().unwrap(), before);
     b.destroy_vertex_buffer(vb).unwrap();
     b.destroy_index_buffer(ib).unwrap();
+}
+
+/// What a white wall shows lit by `lights` alone.
+fn lamp_lit(b: &mut WgpuBackend, lights: &[PointLight]) -> [u8; 4] {
+    let (vb, ib) = quad(b);
+    b.set_material(MaterialId(1), &MaterialDesc::default())
+        .unwrap();
+    let mut v = view();
+    v.lighting.sun_color = Vec3::ZERO;
+    v.lighting.ambient_cube = [Vec3::ZERO; 6];
+    v.lighting.rim_color = Vec3::ZERO;
+    v.lighting.gamma_light = true;
+    v.lighting.point_lights[..lights.len()].copy_from_slice(lights);
+    b.begin_frame(&v).unwrap();
+    b.draw(&draw(vb, ib, 1, Mat4::IDENTITY)).unwrap();
+    b.end_frame().unwrap();
+    pixel(&b.read_pixels().unwrap(), 32, 32)
+}
+
+/// A lamp's colour is summed as the display value it is stored as, falls
+/// from its inner reach to its outer, and the first eight that reach a
+/// point light it, however many the frame holds before and after them.
+#[test]
+fn lamps_light_a_wall_by_their_reach_and_eight_at_most() {
+    let Some(mut b) = backend() else { return };
+    let lamp = |away: f32, color: f32| PointLight {
+        position: Vec3::new(0.0, 0.0, -away),
+        color: Vec3::splat(color),
+        inner: 2.0,
+        outer: 4.0,
+    };
+    let near = |got: [u8; 4], want: f32| {
+        let off = (f32::from(got[0]) - want * 255.0).abs();
+        assert!(off < 4.0, "{got:?}, not {want}");
+    };
+    near(lamp_lit(&mut b, &[]), 0.0);
+    near(lamp_lit(&mut b, &[lamp(1.0, 0.5)]), 0.5);
+    // Half-way from one reach to the other.
+    near(lamp_lit(&mut b, &[lamp(3.0, 0.5)]), 0.25);
+    near(lamp_lit(&mut b, &[lamp(4.5, 0.5)]), 0.0);
+    let mut many = vec![lamp(9.0, 1.0); 20];
+    many.extend([lamp(1.0, 0.05); 12]);
+    near(lamp_lit(&mut b, &many), 0.4);
 }

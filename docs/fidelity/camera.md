@@ -113,6 +113,21 @@ inertia, the extra rate and the sensitivity presets (0x8285A770,
   it to 0x824C5098 in f5, which overwrites f5 before any use
   (0x824C50BC): it has no effect.
 
+## The car camera's target
+
+The car (and boat) camera, class 0x820F01F0, sits behind its target by
+its distance (0x824C0518, 0x824C06F0). The target (0x824C03F0) is the
+vehicle's origin raised straight up by its offset's height (absolute
+value, +0x678). The offset's level part (+0x674, +0x67C) is turned by
+the vehicle's heading alone (0x82855048). So the target stays above the
+car however it rolls or pitches. The target height (+0x648) rises at once
+and comes down keeping 0.8 of the gap each sixtieth (0x820B8034, through
+0x824BB050). Ported: `m2_engine::pad_camera::car_target`. Before that,
+the port turned a model-space point with the car, so a flipped car's
+camera aimed into and under its body. The 2 m height is still the port's
+own; the 360's comes from the seat's preset link (0x8243EAC0) and is not
+read yet.
+
 ## Clearance
 
 0x824BDE40 keeps the camera clear of what lies between it and her: nine
@@ -120,9 +135,13 @@ rays from 1.5 m over her feet to the eye and to the frustum's corners 1 m
 in front of it, and from those corners to the eye (0x824BCDE8). The
 camera is pulled toward that point by the blocked length, eased by
 sixtieths (0.875 kept pulling in, 0.95 letting out), never closer than
-0.2 m. Ported on foot: `crates/m2-engine/src/camera_clear.rs`, which lists
-what is not ported (the body's own rays, the hold on an obstacle struck
-before, and the value it sets from the clear length).
+0.2 m outside the one followed: nine more rays run in along the camera's
+line at their shape alone (0x82184C10) and the furthest out any of them
+strikes, plus 0.2 m, is the least clear length. It also sets the camera's
+near plane (+0x5D0, to the view's block by 0x824BE628): half the square of
+the clear length past that, from 0.2 m up to 1 m less the pull. Ported:
+`crates/m2-engine/src/camera_clear.rs`, which lists what is not (the hold
+on an obstacle struck before).
 
 Every camera class shares it (the base class's virtual, in all twelve
 camera vtables 0x820EC824..0x820F03CC). For a vehicle the point it sweeps

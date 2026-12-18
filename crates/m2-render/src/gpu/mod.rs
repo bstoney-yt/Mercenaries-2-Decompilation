@@ -16,6 +16,7 @@
 //! Clean-room. Written against wgpu's public API and general rendering
 //! practice; nothing here comes from the original executable.
 
+mod batch;
 pub mod pick;
 mod post;
 mod shader;
@@ -703,7 +704,8 @@ struct MaterialUniforms {
     direct: [f32; 4],
     ambient: [f32; 4],
     /// Colour map takeover start and 1 / length, detail fade start and
-    /// 1 / length.
+    /// 1 / length; on anything but ground, the depth its alpha is gone at
+    /// and 1 / the depth it goes over (0: it doesn't).
     ground: [f32; 4],
     /// Per ground layer, the u row then the v row (world space).
     layer_uv: [[f32; 4]; 8],
@@ -824,6 +826,8 @@ struct RecordedDraw {
     /// it is drawn with.
     first_slot: u32,
     caster: Option<Caster>,
+    /// Its material is a beam ([`MaterialDesc::beam`]).
+    beam: bool,
 }
 
 /// The depth buffer and its copy for water, with a copy of the colour
@@ -869,6 +873,8 @@ pub struct WgpuBackend {
     /// Sends each frame's commands off, and holds the writes made
     /// meanwhile. First, so that it is dropped before the surface.
     submitter: submit::Submitter,
+    /// The frame's draw arguments, where the draws come from a buffer.
+    indirect: Option<batch::Indirect>,
     /// A copy of the next window frame is asked for
     /// ([`request_capture`](Self::request_capture)), and the last one taken.
     capture_wanted: bool,
@@ -894,6 +900,9 @@ pub struct WgpuBackend {
     pipeline_layout: wgpu::PipelineLayout,
     frame_buffer: wgpu::Buffer,
     frame_group: wgpu::BindGroup,
+    /// What the frame group binds besides its uniforms, to make it anew
+    /// with another reflection cube.
+    frame_binds: FrameBinds,
     shadow_pipeline_layout: wgpu::PipelineLayout,
     /// Per cascade: its layer of the shadow map, and its frame uniforms
     /// (the cascade's matrix as `view_proj`).
@@ -1072,9 +1081,9 @@ impl WgpuBackend {
             + Clone
             + 'static,
     {
-        let instance = wgpu::Instance::new(
+        let instance = wgpu::Instance::new(instance_descriptor(
             wgpu::InstanceDescriptor::new_with_display_handle_from_env(Box::new(window.clone())),
-        );
+        ));
         let surface = instance.create_surface(window).map_err(device_error)?;
         let (adapter, device, queue) = pollster::block_on(open(&instance, Some(&surface)))?;
         let mut config = surface
@@ -1122,8 +1131,9 @@ impl WgpuBackend {
     /// [`read_pixels`](Self::read_pixels). Fails when no GPU (or software
     /// rasteriser) is available.
     pub fn headless(width: u32, height: u32) -> Result<Self, BackendError> {
-        let instance =
-            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+        let instance = wgpu::Instance::new(instance_descriptor(
+            wgpu::InstanceDescriptor::new_without_display_handle_from_env(),
+        ));
         let (adapter, device, queue) = pollster::block_on(open(&instance, None))?;
         let format = wgpu::TextureFormat::Rgba8UnormSrgb;
         let texture = device.create_texture(&wgpu::TextureDescriptor {
@@ -1177,6 +1187,22 @@ impl WgpuBackend {
                     binding: 2,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::Cube,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
             ],
@@ -1412,29 +1438,25 @@ impl WgpuBackend {
             ..Default::default()
         });
         let frame_buffer = frame_uniforms("frame uniforms");
-        let frame_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("frame"),
-            layout: &frame_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: frame_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&shadow_map.create_view(
-                        &wgpu::TextureViewDescriptor {
-                            dimension: Some(wgpu::TextureViewDimension::D2Array),
-                            ..Default::default()
-                        },
-                    )),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&shadow_sampler),
-                },
-            ],
-        });
+        let frame_binds = FrameBinds {
+            layout: frame_layout,
+            shadow_map: shadow_map.create_view(&wgpu::TextureViewDescriptor {
+                dimension: Some(wgpu::TextureViewDimension::D2Array),
+                ..Default::default()
+            }),
+            shadow_sampler,
+            cube_sampler: device.create_sampler(&wgpu::SamplerDescriptor {
+                label: Some("reflection"),
+                mag_filter: wgpu::FilterMode::Linear,
+                min_filter: wgpu::FilterMode::Linear,
+                mipmap_filter: wgpu::MipmapFilterMode::Linear,
+                ..Default::default()
+            }),
+        };
+        // One texel a face: the shader takes a cube with a single mip for
+        // none set.
+        let no_cube = cube_texture(&device, 1, 1);
+        let frame_group = frame_binds.group(&device, &frame_buffer, &no_cube);
         let draw_buffer = Self::draw_uniforms(&device, 1024);
         let palette_buffer = Self::palette(&device, INITIAL_PALETTE);
         let slot_buffer = Self::slots(&device, 1024);
@@ -1531,7 +1553,10 @@ impl WgpuBackend {
             Target::Offscreen { format, .. } => *format,
         };
         let post = post::Post::new(&device, output, width, height, &depth.view);
+        let indirect = batch::Indirect::supported(&adapter.get_info(), device.features())
+            .then(|| batch::Indirect::new(&device, 4096));
         Self {
+            indirect,
             material_records: Self::materials(&device, &material_layout, 1, material_table),
             material_table,
             texture_slots: TextureSlots::new(
@@ -1556,6 +1581,7 @@ impl WgpuBackend {
             pipeline_layout,
             frame_buffer,
             frame_group,
+            frame_binds,
             shadow_pipeline_layout,
             shadow_layers,
             draw_buffer,
@@ -1774,9 +1800,19 @@ impl WgpuBackend {
                 desc.ambient[2],
                 ground_fit()[4],
             ],
-            ground: {
-                let fit = ground_fit();
-                [fit[0], 1.0 / fit[1], fit[2], 1.0 / fit[3]]
+            ground: match (desc.ground, desc.ground_fade, desc.depth_fade) {
+                (true, Some(f), _) => [
+                    f.global_start,
+                    1.0 / (f.global_end - f.global_start).max(1e-3),
+                    f.detail_start,
+                    1.0 / (f.detail_end - f.detail_start).max(1e-3),
+                ],
+                (true, None, _) => {
+                    let fit = ground_fit();
+                    [fit[0], 1.0 / fit[1], fit[2], 1.0 / fit[3]]
+                }
+                (false, _, Some(f)) => [f.gone, 1.0 / (f.gone - f.whole).max(1e-3), 0.0, 0.0],
+                (false, _, None) => [0.0; 4],
             },
             layer_uv: {
                 let mut rows = [[0.0; 4]; 8];
@@ -1944,12 +1980,7 @@ impl WgpuBackend {
 
     /// Binds `id`'s record (or, with the table, the window holding it) for
     /// the draws after, if it isn't bound already.
-    fn bind_material(
-        &self,
-        pass: &mut wgpu::RenderPass<'_>,
-        id: MaterialId,
-        now: &mut Option<u64>,
-    ) {
+    fn bind_material(&self, pass: &mut wgpu::RenderPass<'_>, id: MaterialId, run: &mut batch::Run) {
         let slot = u64::from(self.material_slot(id));
         let first = if self.material_table {
             slot - slot % u64::from(MATERIAL_WINDOW)
@@ -1957,9 +1988,10 @@ impl WgpuBackend {
             slot
         };
         let offset = first * self.material_records.stride;
-        if *now != Some(offset) {
+        if run.material != Some(offset) {
+            self.flush(pass, run);
             pass.set_bind_group(4, &self.material_records.group, &[offset as u32]);
-            *now = Some(offset);
+            run.material = Some(offset);
         }
     }
 
@@ -2268,7 +2300,16 @@ impl WgpuBackend {
         let device = &self.device;
         let translucent = matches!(key.blend, BlendKind::Translucent | BlendKind::Additive);
         let blend = match key.blend {
-            BlendKind::Translucent => Some(wgpu::BlendState::ALPHA_BLENDING),
+            // The frame's alpha says where the motion blur runs
+            // (`fs_solid`): as what lies behind it has it.
+            BlendKind::Translucent => Some(wgpu::BlendState {
+                alpha: wgpu::BlendComponent {
+                    src_factor: wgpu::BlendFactor::Zero,
+                    dst_factor: wgpu::BlendFactor::One,
+                    operation: wgpu::BlendOperation::Add,
+                },
+                ..wgpu::BlendState::ALPHA_BLENDING
+            }),
             BlendKind::Additive => Some(wgpu::BlendState {
                 color: wgpu::BlendComponent {
                     src_factor: wgpu::BlendFactor::SrcAlpha,
@@ -2364,19 +2405,19 @@ impl WgpuBackend {
         let prepass = (key.blend == BlendKind::Opaque).then(|| {
             (
                 make_with(None, None, true, wgpu::CompareFunction::GreaterEqual),
-                make_with(Some("fs_main"), blend, false, wgpu::CompareFunction::Equal),
+                make_with(Some("fs_solid"), blend, false, wgpu::CompareFunction::Equal),
             )
         });
         // The glow layer's (see `encode_glows`): a glow adds itself, by its
         // alpha, in display values; a translucent surface hides what lies
-        // behind it by its alpha.
+        // behind it by its alpha, and a beam adds its light already scaled.
         let glow = match key.blend {
             BlendKind::Additive => Some(make("fs_glow", blend)),
             BlendKind::Translucent => Some(make(
                 "fs_cover",
                 Some(wgpu::BlendState {
                     color: wgpu::BlendComponent {
-                        src_factor: wgpu::BlendFactor::Zero,
+                        src_factor: wgpu::BlendFactor::One,
                         dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
                         operation: wgpu::BlendOperation::Add,
                     },
@@ -2390,7 +2431,8 @@ impl WgpuBackend {
             _ => None,
         };
         debug_assert_eq!(glow.is_some(), in_glow_layer(key.blend));
-        let pipeline = make("fs_main", blend);
+        let entry = if translucent { "fs_main" } else { "fs_solid" };
+        let pipeline = make(entry, blend);
         let made = 1 + u32::from(glow.is_some());
         if let Some(glow) = glow {
             self.glow_pipelines.insert(*key, glow);
@@ -2446,8 +2488,8 @@ impl WgpuBackend {
             let (mut lo, mut hi, mut reach) =
                 (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN), 0.0f32);
             for m in palette.get(instance_first as usize..(instance_first + instances) as usize)? {
-                let (c, r) =
-                    shadow::transformed(call.world * Mat4::from_cols_array(m), (centre, radius));
+                let placed = crate::backend::instance_placement(Mat4::from_cols_array(m));
+                let (c, r) = shadow::transformed(call.world * placed, (centre, radius));
                 lo = lo.min(c);
                 hi = hi.max(c);
                 reach = reach.max(r);
@@ -2573,29 +2615,26 @@ impl WgpuBackend {
             pass.set_bind_group(2, &self.maps_group, &[]);
             self.bind_materials(&mut pass);
             let mut pipeline_now: Option<&ShadowKey> = None;
-            let mut material_now = None;
-            let mut vertices_now = None;
-            let mut indices_now = None;
+            let mut run = batch::Run::default();
             for d in draws {
                 let Some(caster) = &d.caster else {
                     continue;
                 };
-                // Out of this cascade, or too small in it to show.
-                if let Some((centre, radius)) = caster.sphere
-                    && (radius < cascades.texels[i] * 2.0 || !cascades.touches(i, centre, radius))
-                {
+                if !cascades.casts_into(i, caster.sphere) {
                     continue;
                 }
                 if pipeline_now != Some(&caster.pipeline) {
+                    self.flush(&mut pass, &mut run);
                     pass.set_pipeline(&self.shadow_pipelines[&caster.pipeline]);
                     pipeline_now = Some(&caster.pipeline);
                 }
                 // Opaque casters run no fragment stage.
                 if caster.pipeline.masked {
-                    self.bind_material(&mut pass, d.material, &mut material_now);
+                    self.bind_material(&mut pass, d.material, &mut run);
                 }
-                self.draw_geometry(&mut pass, d, &mut vertices_now, &mut indices_now)?;
+                self.draw_geometry(&mut pass, d, &mut run)?;
             }
+            self.flush(&mut pass, &mut run);
         }
         Ok(())
     }
@@ -2663,7 +2702,7 @@ impl WgpuBackend {
         // Nothing to add when the frame has no glow.
         if !draws
             .iter()
-            .any(|d| d.pipeline.blend == BlendKind::Additive)
+            .any(|d| d.pipeline.blend == BlendKind::Additive || d.beam)
         {
             return Ok(());
         }
@@ -2673,9 +2712,7 @@ impl WgpuBackend {
         pass.set_bind_group(2, &self.maps_group, &[]);
         self.bind_materials(&mut pass);
         let mut pipeline_now: Option<&PipelineKey> = None;
-        let mut material_now = None;
-        let mut vertices_now = None;
-        let mut indices_now = None;
+        let mut run = batch::Run::default();
         for d in draws {
             // Skips the look-up for the many draws with no glow-layer
             // pipeline.
@@ -2686,65 +2723,14 @@ impl WgpuBackend {
                 continue;
             };
             if pipeline_now != Some(&d.pipeline) {
+                self.flush(&mut pass, &mut run);
                 pass.set_pipeline(pipeline);
                 pipeline_now = Some(&d.pipeline);
             }
-            self.bind_material(&mut pass, d.material, &mut material_now);
-            self.draw_geometry(&mut pass, d, &mut vertices_now, &mut indices_now)?;
+            self.bind_material(&mut pass, d.material, &mut run);
+            self.draw_geometry(&mut pass, d, &mut run)?;
         }
-        Ok(())
-    }
-
-    /// Draws `d`'s geometry, binding its vertex and index pages if they
-    /// aren't bound already (`vertices_now`, `indices_now`: the pages
-    /// bound).
-    fn draw_geometry(
-        &self,
-        pass: &mut wgpu::RenderPass<'_>,
-        d: &RecordedDraw,
-        vertices_now: &mut Option<u32>,
-        indices_now: &mut Option<u32>,
-    ) -> Result<(), BackendError> {
-        let vb = self.vertex_buffers.get(d.vertex_buffer.0)?;
-        if *vertices_now != Some(vb.range.page) {
-            let page = self
-                .vertex_pools
-                .get(&vb.desc.layout.stride().max(1))
-                .and_then(|p| p.buffer(vb.range.page))
-                .ok_or(BackendError::Unsupported("vertex page gone"))?;
-            pass.set_vertex_buffer(0, page.slice(..));
-            *vertices_now = Some(vb.range.page);
-        }
-        let instances = d.first_slot..d.first_slot + d.instances;
-        match d.geometry {
-            Geometry::Vertices { first, count } => {
-                let first = first + vb.base_vertex;
-                pass.draw(first..first + count, instances);
-            }
-            Geometry::Indexed {
-                buffer,
-                first,
-                count,
-                base_vertex,
-            } => {
-                let ib = self.index_buffers.get(buffer.0)?;
-                if *indices_now != Some(ib.range.page) {
-                    let page = self
-                        .index_pools
-                        .get(&ib.desc.format)
-                        .and_then(|p| p.buffer(ib.range.page))
-                        .ok_or(BackendError::Unsupported("index page gone"))?;
-                    pass.set_index_buffer(page.slice(..), wgpu_index_format(ib.desc.format));
-                    *indices_now = Some(ib.range.page);
-                }
-                let first = first + ib.first_index;
-                pass.draw_indexed(
-                    first..first + count,
-                    base_vertex + vb.base_vertex as i32,
-                    instances,
-                );
-            }
-        }
+        self.flush(&mut pass, &mut run);
         Ok(())
     }
 
@@ -2821,9 +2807,7 @@ impl WgpuBackend {
         // draws so neighbours share pipelines, materials and buffers, and
         // each command costs time to record and submit.
         let mut pipeline_now: Option<&PipelineKey> = None;
-        let mut material_now = None;
-        let mut vertices_now = None;
-        let mut indices_now = None;
+        let mut run = batch::Run::default();
         for d in draws {
             // Glows draw into the glow layer instead (`encode_glows`).
             if d.pipeline.blend == BlendKind::Additive {
@@ -2834,12 +2818,14 @@ impl WgpuBackend {
                     Some(equal) if prepass => equal,
                     _ => &self.pipelines[&d.pipeline],
                 };
+                self.flush(&mut pass, &mut run);
                 pass.set_pipeline(pipeline);
                 pipeline_now = Some(&d.pipeline);
             }
-            self.bind_material(&mut pass, d.material, &mut material_now);
-            self.draw_geometry(&mut pass, d, &mut vertices_now, &mut indices_now)?;
+            self.bind_material(&mut pass, d.material, &mut run);
+            self.draw_geometry(&mut pass, d, &mut run)?;
         }
+        self.flush(&mut pass, &mut run);
         Ok(())
     }
 
@@ -2871,18 +2857,19 @@ impl WgpuBackend {
         pass.set_bind_group(3, &self.depth.group, &[]);
         self.bind_materials(&mut pass);
         let mut pipeline_now: Option<&PipelineKey> = None;
-        let mut vertices_now = None;
-        let mut indices_now = None;
+        let mut run = batch::Run::default();
         for d in draws {
             let Some(pipeline) = self.depth_pipelines.get(&d.pipeline) else {
                 continue;
             };
             if pipeline_now != Some(&d.pipeline) {
+                self.flush(&mut pass, &mut run);
                 pass.set_pipeline(pipeline);
                 pipeline_now = Some(&d.pipeline);
             }
-            self.draw_geometry(&mut pass, d, &mut vertices_now, &mut indices_now)?;
+            self.draw_geometry(&mut pass, d, &mut run)?;
         }
+        self.flush(&mut pass, &mut run);
         Ok(())
     }
 
@@ -3174,6 +3161,16 @@ impl WgpuBackend {
     }
 }
 
+/// Without the check wgpu runs on each indirect draw's arguments: they are
+/// the renderer's own, and only used where the check has nothing to mend
+/// ([`batch::Indirect::supported`]).
+fn instance_descriptor(mut descriptor: wgpu::InstanceDescriptor) -> wgpu::InstanceDescriptor {
+    descriptor
+        .flags
+        .remove(wgpu::InstanceFlags::VALIDATION_INDIRECT_CALL);
+    descriptor
+}
+
 async fn open(
     instance: &wgpu::Instance,
     surface: Option<&wgpu::Surface<'_>>,
@@ -3248,7 +3245,10 @@ async fn open(
             // arrays of textures for the materials' maps (`TextureSlots`).
             // And the driver's pipeline cache, where it keeps one (Vulkan).
             required_features: (adapter.features()
-                & (timer::features() | wgpu::Features::PIPELINE_CACHE | material_table_features()))
+                & (timer::features()
+                    | wgpu::Features::PIPELINE_CACHE
+                    | wgpu::Features::INDIRECT_FIRST_INSTANCE
+                    | material_table_features()))
                 | maps_features(),
             // Five groups: frame, draw, material, scene and the materials'
             // maps.
@@ -3267,7 +3267,124 @@ async fn open(
     Ok((adapter, device, queue))
 }
 
+/// What the frame's bind group binds besides its uniforms and the
+/// reflection cube.
+#[derive(Debug)]
+struct FrameBinds {
+    layout: wgpu::BindGroupLayout,
+    shadow_map: wgpu::TextureView,
+    shadow_sampler: wgpu::Sampler,
+    cube_sampler: wgpu::Sampler,
+}
+
+impl FrameBinds {
+    /// The frame group over `uniforms`, shiny surfaces mirroring `cube`.
+    fn group(
+        &self,
+        device: &wgpu::Device,
+        uniforms: &wgpu::Buffer,
+        cube: &wgpu::Texture,
+    ) -> wgpu::BindGroup {
+        let cube = cube.create_view(&wgpu::TextureViewDescriptor {
+            dimension: Some(wgpu::TextureViewDimension::Cube),
+            ..Default::default()
+        });
+        let entries = [
+            uniforms.as_entire_binding(),
+            wgpu::BindingResource::TextureView(&self.shadow_map),
+            wgpu::BindingResource::Sampler(&self.shadow_sampler),
+            wgpu::BindingResource::TextureView(&cube),
+            wgpu::BindingResource::Sampler(&self.cube_sampler),
+        ];
+        let entries: Vec<_> = (0..)
+            .zip(entries)
+            .map(|(binding, resource)| wgpu::BindGroupEntry { binding, resource })
+            .collect();
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("frame"),
+            layout: &self.layout,
+            entries: &entries,
+        })
+    }
+}
+
+/// An empty cube `size` texels wide with `mips` mips, its texels display
+/// values (sampled as stored).
+fn cube_texture(device: &wgpu::Device, size: u32, mips: u32) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("reflection cube"),
+        size: wgpu::Extent3d {
+            width: size,
+            height: size,
+            depth_or_array_layers: 6,
+        },
+        mip_level_count: mips,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    })
+}
+
 impl RenderBackend for WgpuBackend {
+    fn set_reflection_map(
+        &mut self,
+        size: u32,
+        faces: &[Vec<Vec<u8>>; 6],
+    ) -> Result<(), BackendError> {
+        let desc = TextureDesc {
+            width: size,
+            height: size,
+            format: TextureFormat::Rgba8Unorm,
+        };
+        let mips = faces[0].len();
+        for face in faces {
+            let chain: Vec<&[u8]> = face.iter().map(Vec::as_slice).collect();
+            desc.validate(&chain)?;
+            if face.len() != mips || mips < 2 {
+                return Err(BackendError::Texture(format!(
+                    "a reflection cube's faces need one count of mips, two or more: {} and {mips}",
+                    face.len()
+                )));
+            }
+        }
+        let cube = cube_texture(&self.device, size, mips as u32);
+        for (layer, face) in (0..).zip(faces) {
+            for (level, data) in (0..).zip(face) {
+                let (w, h) = desc.mip_size(level);
+                // Straight to the queue: set as the world opens, once.
+                self.queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &cube,
+                        mip_level: level,
+                        origin: wgpu::Origin3d {
+                            x: 0,
+                            y: 0,
+                            z: layer,
+                        },
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    data,
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(w * 4),
+                        rows_per_image: Some(h),
+                    },
+                    wgpu::Extent3d {
+                        width: w,
+                        height: h,
+                        depth_or_array_layers: 1,
+                    },
+                );
+            }
+        }
+        self.frame_group = self
+            .frame_binds
+            .group(&self.device, &self.frame_buffer, &cube);
+        Ok(())
+    }
+
     fn prepare_pipeline(&mut self, spec: &crate::PipelineSpec) -> Result<bool, BackendError> {
         let before = self.pipelines.len() + self.shadow_pipelines.len();
         match spec {
@@ -3676,6 +3793,10 @@ impl RenderBackend for WgpuBackend {
         self.ensure_pipeline(&key)?;
         let caster = self.caster(call, &key, instance_first, instances)?;
         let material_slot = self.material_slot(call.material);
+        let beam = self
+            .materials
+            .get(&call.material)
+            .is_some_and(|m| m.desc.beam);
         let frame = self.frame.as_mut().expect("checked above");
         let uniforms = &mut frame.uniforms;
         uniforms.extend_from_slice(bytemuck::cast_slice(&call.world.to_cols_array()));
@@ -3688,7 +3809,7 @@ impl RenderBackend for WgpuBackend {
         uniforms.extend_from_slice(bytemuck::cast_slice(&[
             call.uv_offset[0],
             call.uv_offset[1],
-            if call.beams_lit { 1.0 } else { 0.0 },
+            f32::from(u8::from(call.beams_lit) | u8::from(call.moved) << 1),
             call.surface.opacity.unwrap_or(-1.0),
         ]));
         uniforms.extend_from_slice(bytemuck::cast_slice(&call.tint));
@@ -3721,6 +3842,7 @@ impl RenderBackend for WgpuBackend {
             instances: instances.max(1),
             first_slot,
             caster,
+            beam,
         });
         Ok(())
     }
@@ -3928,6 +4050,15 @@ impl WgpuBackend {
         // Counted even if the frame is skipped below, so palettes set for it
         // are never accepted by the next.
         self.frames += 1;
+        // A draw is encoded at most once a shadow cascade, and in the depth,
+        // world and glow passes.
+        if let Some(indirect) = &mut self.indirect {
+            indirect.args.get_mut().clear();
+            let most = draws.len() as u64 * (shadow::CASCADES as u64 + 3);
+            if most * batch::ARGS_SIZE > indirect.buffer.size() {
+                *indirect = batch::Indirect::new(&self.device, most.next_power_of_two());
+            }
+        }
         let mut regroup = false;
         if uniforms.len() as u64 > self.draw_buffer.size() {
             let draws = (uniforms.len() as u64 / DRAW_UNIFORM_SIZE).next_power_of_two();
@@ -3995,6 +4126,7 @@ impl WgpuBackend {
             Target::Offscreen { texture, .. } => {
                 let target = texture.create_view(&Default::default());
                 let commands = self.encode(&view, &draws, &target)?;
+                write_arguments(&mut self.submitter, self.indirect.as_ref());
                 let gamma = overlay_view(texture, format);
                 let overlay = over(&gamma, &mut overlay);
                 self.submitter.send(commands, overlay, None);
@@ -4020,6 +4152,7 @@ impl WgpuBackend {
                 };
                 let target = frame.texture.create_view(&Default::default());
                 let commands = self.encode(&view, &draws, &target)?;
+                write_arguments(&mut self.submitter, self.indirect.as_ref());
                 let gamma = overlay_view(&frame.texture, format);
                 let overlay = over(&gamma, &mut overlay);
                 if self.capture_wanted {
@@ -4400,6 +4533,16 @@ mod pool_tests {
         assert_eq!(lcm(4, 4), 4);
         assert_eq!(index_bytes(IndexFormat::U16), 2);
         assert_eq!(index_bytes(IndexFormat::U32), 4);
+    }
+}
+
+/// Writes the draw arguments the frame's passes read.
+fn write_arguments(submitter: &mut submit::Submitter, indirect: Option<&batch::Indirect>) {
+    if let Some(indirect) = indirect {
+        let args = indirect.args.borrow();
+        if !args.is_empty() {
+            submitter.write_buffer(&indirect.buffer, 0, bytemuck::cast_slice(&args));
+        }
     }
 }
 

@@ -375,7 +375,9 @@ fn group<'a>(
             exact("group INFO", info, 0x2C)?;
             let mut r = Reader::at(info, 0);
             let (n0, n1) = (r.u32()? as usize, r.u32()? as usize);
-            exact("PRMT", prmt, (n0 + n1) * RANGE_LEN)?;
+            // A bad INFO's counts can pass the address space (32-bit).
+            let ranges = n0.checked_add(n1).and_then(|n| n.checked_mul(RANGE_LEN));
+            exact("PRMT", prmt, ranges.unwrap_or(usize::MAX))?;
             (n0, (0..9).map(|_| r.u32()).collect::<Result<_, _>>()?)
         }
         // Tiles: every range is a material range.

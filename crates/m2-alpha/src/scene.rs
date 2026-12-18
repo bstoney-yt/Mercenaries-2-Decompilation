@@ -95,6 +95,23 @@ pub struct SeatBlend {
 
 /// A skinned model's skeleton, the clips that fit it, and what it plays.
 /// Clones share the skeleton and clips, each with its own animator.
+/// A rig's aim as it comes on and goes off ([`Rig::step_aim`]).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Aiming {
+    /// Whether it was aiming at the last step (none yet).
+    was: Option<bool>,
+    /// The share of the moving aim sweeps, the standing ones having the
+    /// rest (set as it starts to aim).
+    moving: Option<f32>,
+    /// The sweeps it aimed by: another stance's, or another weapon's,
+    /// fade in too.
+    sweeps: Option<Sweeps>,
+    /// The animator's fades already answered ([`Animator::holds`]).
+    holds: u32,
+    /// The fade from the pose on screen.
+    fade: m2_engine::screen_fade::ScreenFade,
+}
+
 #[derive(Clone, Debug)]
 pub struct Rig {
     pub skeleton: Arc<Skeleton>,
@@ -153,6 +170,8 @@ pub struct Rig {
     /// noise of the crouched gait's weight over the aim
     /// ([`m2_engine::aim_sweep::layer_weight`]).
     pub aim_clock: f32,
+    /// The aim coming on and going off ([`Rig::step_aim`]).
+    pub(crate) aiming: Aiming,
     /// The clips' events met and not yet taken: (clip, event).
     pub cues: Vec<(usize, usize)>,
     /// The names of the clips' events met and not yet read by the weapon
@@ -625,7 +644,7 @@ fn hero_moves(
     }
     let h =
         |i: Option<usize>| i.map_or("none".to_owned(), |i| format!("{:08x}", rig.clips[i].hash));
-    for (held, name) in moves.held.iter().zip(held::CLASSES) {
+    for (held, (name, _)) in moves.held.iter().zip(held::classes()) {
         let gaits: Vec<String> = held
             .gaits
             .iter()
@@ -668,7 +687,12 @@ fn hero_moves(
     eprintln!(
         "hero moves: {hero}: pickup {}, run stop {}",
         h(moves.pickup),
-        h(moves.run_stop)
+        moves
+            .held
+            .iter()
+            .map(|m| h(m.run_stop))
+            .collect::<Vec<_>>()
+            .join(" ")
     );
     if let Some(r) = moves.of(table::RIFLE) {
         let crouch: Vec<String> = r
@@ -897,6 +921,7 @@ impl Rig {
             lip: None,
             shuffling: false,
             aim_clock: 0.0,
+            aiming: Default::default(),
             skeleton: Arc::new(skeleton),
             clips: Arc::new(clips),
             locomotion: Some(Locomotion {
@@ -1067,6 +1092,7 @@ impl Rig {
             lip: None,
             shuffling: false,
             aim_clock: 0.0,
+            aiming: Default::default(),
             skeleton: Arc::new(skeleton),
             clips: Arc::new(clips),
             locomotion,
@@ -1118,6 +1144,7 @@ impl Rig {
             lip: None,
             shuffling: false,
             aim_clock: 0.0,
+            aiming: Default::default(),
             animator: Animator::default(),
             cues: Vec::new(),
             posted: Vec::new(),
@@ -1143,10 +1170,19 @@ impl Rig {
         }
     }
 
+    /// Plays on by `dt` seconds ([`advance_at`](Self::advance_at)).
     pub fn advance(&mut self, dt: f32) {
-        self.completed |= self.animator.completes_within(dt, &self.clips);
+        self.advance_at(dt, 1.0);
+    }
+
+    /// Plays on by `dt` seconds, the clips at `rate` times their speed
+    /// and the blends by the clock ([`Animator::advance_at`]).
+    pub fn advance_at(&mut self, dt: f32, rate: f32) {
+        let play = dt * rate;
+        self.completed |= self.animator.completes_within(play, &self.clips);
         let met = self.cues.len();
-        self.animator.events_ahead(dt, &self.clips, &mut self.cues);
+        self.animator
+            .events_ahead_at(dt, rate, &self.clips, &mut self.cues);
         for &(c, e) in &self.cues[met..] {
             if self.posted.len() < EVENTS_QUEUED
                 && let Some(ev) = self.clips.get(c).and_then(|c| c.clip.events.get(e))
@@ -1159,9 +1195,84 @@ impl Rig {
         }
         let over = self.cues.len().saturating_sub(CUES_KEPT);
         self.cues.drain(..over);
-        self.animator.advance(dt);
+        self.animator.advance_at(dt, rate);
         self.kick.step(dt);
         self.aim_clock += dt;
+        self.step_aim(dt);
+    }
+
+    /// Where the aim points, while the pose takes it.
+    fn aims(&self) -> Option<Vec3> {
+        self.aim.filter(|_| self.two_handed && self.barrel)
+    }
+
+    /// The aim sweeps for moving play, not the standing ones.
+    fn aims_moving(&self) -> bool {
+        if self.aim_legs {
+            self.gait != Gait::Idle
+        } else {
+            self.animator.upper().is_some()
+        }
+    }
+
+    /// Fades the aim in and out with `dt` seconds of play, after the
+    /// animator's own step.
+    ///
+    /// From the 360 code: the aim's inputs fade in and out over 0.2 s
+    /// (0x8280B6E8, 0x8280AE60), the moving and the standing sweeps
+    /// between each other over 0.3 s (0x82808018, 0x82809188 and
+    /// 0x82809B98), and an action or a new stance fades in over the pose
+    /// on screen with the aim in it ([`m2_engine::screen_fade`]). Another
+    /// stance's sweeps come in over the stances' 0.2 s.
+    fn step_aim(&mut self, dt: f32) {
+        use m2_engine::blend;
+        let aiming = self.aims().is_some();
+        let moving = f32::from(u8::from(self.aims_moving()));
+        let sweeps = self.sweep_clips();
+        let a = &mut self.aiming;
+        let other = std::mem::replace(&mut a.sweeps, sweeps) != sweeps;
+        let began = std::mem::replace(&mut a.holds, self.animator.holds()) != self.animator.holds();
+        let turned = a
+            .was
+            .replace(aiming)
+            .is_some_and(|was| was != aiming || (was && other));
+        // What the animator fades by itself, it is left to.
+        let begin = (turned || (began && (aiming || a.fade.fading()))).then(|| {
+            if began {
+                self.animator.fade_time()
+            } else {
+                blend::LAYER
+            }
+        });
+        a.fade.step(dt, begin);
+        a.moving = aiming.then(|| match a.moving {
+            Some(m) => {
+                let step = dt / blend::GAIT;
+                m + (moving - m).clamp(-step, step)
+            }
+            None => moving,
+        });
+    }
+
+    /// The animator's pose, less the snapshots a fade from the pose on
+    /// screen has in it already.
+    fn clips_pose(&self) -> Pose {
+        if self.aiming.fade.fading() {
+            self.animator.live_pose(&self.skeleton, &self.clips)
+        } else {
+            self.animator.pose(&self.skeleton, &self.clips)
+        }
+    }
+
+    /// [`Self::clips_pose`] of the gait alone ([`Animator::gait_pose`]).
+    fn gait_pose(&self, from_start: bool) -> Pose {
+        if self.aiming.fade.fading() {
+            self.animator
+                .live_gait_pose(&self.skeleton, &self.clips, from_start)
+        } else {
+            self.animator
+                .gait_pose(&self.skeleton, &self.clips, from_start)
+        }
     }
 
     /// A shot fired from the gun she holds: the firing sweeps kicked in
@@ -1179,8 +1290,12 @@ impl Rig {
 
     /// Plays `clip` as a gait of the locomotion node: blended over the
     /// 360's 0.3 s and kept in step with the gait before it
-    /// ([`Animator::play_gait`]).
+    /// ([`Animator::play_gait`]); standing ([`Gait::Idle`]), on its own
+    /// clock ([`Animator::play_standing`]).
     pub fn play_gait(&mut self, clip: usize) {
+        if self.gait == Gait::Idle {
+            return self.animator.play_standing(clip);
+        }
         let length = self.clips[clip].info.duration;
         self.animator.play_gait(clip, length);
     }
@@ -1201,8 +1316,7 @@ impl Rig {
         self.two_handed = true;
         self.animator.set_upper(None);
         if fresh || self.animator.current().is_none_or(|(c, _)| c != clip) {
-            self.animator.play_once(clip);
-            self.animator.seek(0.0);
+            self.animator.play_turn(clip);
         }
     }
 
@@ -1348,8 +1462,8 @@ impl Rig {
 
     /// The pose turned to aim along [`Rig::aim`], when aiming.
     pub fn aimed_pose(&self) -> Option<Pose> {
-        let want = self.aim.filter(|_| self.two_handed && self.barrel)?;
-        let mut pose = self.animator.pose(&self.skeleton, &self.clips);
+        let want = self.aims()?;
+        let mut pose = self.clips_pose();
         if !self.sweep(&mut pose, want) {
             self.point(&mut pose, want);
         }
@@ -1445,16 +1559,15 @@ impl Rig {
         // A hero aims in crouched (`Crouched` stance), standing too: the
         // 360's bone tables split her body below.
         let hero = self.sweep_upper || self.aim_legs;
-        let moving = if self.aim_legs {
-            self.gait != Gait::Idle
-        } else {
-            self.animator.upper().is_some()
-        };
-        let set = sets.aim[usize::from(moving)];
+        let moving = self.aims_moving();
+        // How much of the moving sweeps, the standing ones the rest.
+        let share = self
+            .aiming
+            .moving
+            .unwrap_or_else(|| f32::from(u8::from(moving)));
         // Each group's firing clip, by the shots' kick.
         let fire = sets
             .fire
-            .map(|f| f[usize::from(moving)])
             .zip(Some(aim_sweep::fire_share(self.kick.weight())))
             .filter(|&(_, share)| share > 0.0);
         let at = aim_sweep::phase(yaw);
@@ -1465,11 +1578,22 @@ impl Rig {
             p.strip_root_motion(root, c.info.pin);
             p
         };
-        let group = |g: usize| {
-            let mut p = sample(set[g]);
+        let side = |m: usize, g: usize| {
+            let mut p = sample(sets.aim[m][g]);
             if let Some((f, share)) = fire {
-                p.blend(&sample(f[g]), share);
+                p.blend(&sample(f[m][g]), share);
             }
+            p
+        };
+        let group = |g: usize| {
+            if share <= 0.0 {
+                return side(0, g);
+            }
+            if share >= 1.0 {
+                return side(1, g);
+            }
+            let mut p = side(0, g);
+            p.blend(&side(1, g), share);
             p
         };
         let [low, mid, high] = aim_sweep::weights(pitch);
@@ -1485,10 +1609,8 @@ impl Rig {
             // start laid over it, and the rest (the face, the hips'
             // helpers) the reference pose. The root stays the gait's, as
             // it carries her place.
-            let gait = self.animator.gait_pose(&self.skeleton, &self.clips, false);
-            let start = self
-                .animator
-                .gait_pose(&self.skeleton, &self.clips, !self.shuffling);
+            let gait = self.gait_pose(false);
+            let start = self.gait_pose(!self.shuffling);
             let w = aim_sweep::layer_weight(self.aim_clock, false);
             let rest = self.skeleton.rest_pose();
             let parts = self
@@ -1654,8 +1776,10 @@ impl Rig {
             None => self
                 .seat_blend_pose()
                 .or_else(|| self.blend_pose(self.grapple_blend?))
-                .or_else(|| self.aimed_pose())
-                .unwrap_or_else(|| self.animator.pose(&self.skeleton, &self.clips)),
+                .unwrap_or_else(|| {
+                    let live = self.aimed_pose().unwrap_or_else(|| self.clips_pose());
+                    self.aiming.fade.draw(live)
+                }),
         };
         let mut pose = pose;
         if let Some(lip) = &self.lip {
@@ -1686,6 +1810,9 @@ pub struct Cue {
     /// The `Sounds` table parameter the category gives it
     /// ([`cue_param`]).
     pub param: u32,
+    /// How much of the person is under water, 0 to 1, for a surface sound
+    /// ([`m2_engine::audio::PARAM_WATER`]); 0 for the others.
+    pub water: f32,
 }
 
 /// The `Sounds` table parameter a clip's sound event of `category` asks
@@ -1699,8 +1826,8 @@ pub struct Cue {
 /// `SoundEffect` set; a missing set is the wildcard. Inferred: the
 /// port's surface word of the triangle under them stands for the
 /// material (the table's footstep parameters hash as those words:
-/// `TERRAIN_DIRT`, `ASPHALT`, ...). The material's own value (+0x50) the
-/// 360 sends with it is not read.
+/// `TERRAIN_DIRT`, `ASPHALT`, ...). The value the 360 sends with it is how
+/// much of the person is under water ([`Cue::water`]).
 pub fn cue_param(category: &str, ground: u32, weapon: Option<u32>) -> u32 {
     use m2_assets::animation_table::ANY;
     match category.to_ascii_lowercase().as_str() {
@@ -1747,6 +1874,9 @@ pub struct Scene {
     /// frame each was last drawn in: freed once they have not been drawn
     /// for a while ([`FACE_KEPT`]).
     faces: HashMap<u64, (m2_engine::MorphedFace, u64)>,
+    /// Where what moves was last frame: the motion blur leaves out what
+    /// changed place.
+    places: m2_render::Places,
     /// Her face on the GPU ([`crate::player::Player::face`]).
     hero_face: m2_engine::MorphedFace,
     /// Frames drawn.
@@ -1871,6 +2001,10 @@ pub struct Scene {
     /// from its exhausts while it has a driver: (node, effect template's
     /// name hash), read once.
     pub smokes: HashMap<(u32, String), Vec<(usize, u32)>>,
+    /// The effects each vehicle (by model and label) shows as it moves
+    /// through water, with where each sits on it
+    /// ([`m2_engine::water_effects`]), read once.
+    pub splashes: HashMap<(u32, String), Vec<(Mat4, m2_engine::water_effects::WaterEffect)>>,
     /// Each vehicle model's engine sound set, read once.
     pub engine_sets: HashMap<u32, u32>,
     /// When the scene began: the clock those run by.
@@ -1928,6 +2062,9 @@ pub struct TurretMotion {
     /// 360's pitch spring's state ([`m2_engine::vehicle::pitch_spring`]).
     pub aim_rates: Vec<f32>,
     pub gun_rate: f32,
+    /// The yaw its main turret wants (the 360's turret +0xC) while it is
+    /// asked another, the long way round ([`m2_engine::turret_way`]).
+    pub yaw_wanted: Option<f32>,
     /// Which of its turrets ([`m2_engine::VehicleSpec::aimers`]) were let
     /// go and are turning back to centre
     /// ([`m2_engine::vehicle::Aimer::centre`]).
@@ -1980,6 +2117,9 @@ pub struct ParkedVehicle {
     pub fired: u32,
     /// Rounds its machine gun has fired.
     pub mg_fired: u32,
+    /// Rounds her own fire has taken from each of its other mounted
+    /// guns' clips ([`Self::take_round`]): weapon template, rounds.
+    pub mount_fired: Vec<(u32, u32)>,
     /// Damage it has taken, of its [`most_health`](Self::most_health).
     pub damage: f32,
     /// Damage taken since its AI driver last read it, as a share of its
@@ -1993,6 +2133,8 @@ pub struct ParkedVehicle {
     /// Whether its wreck has thrown its chunks ([`Chunk`]); a vehicle
     /// loaded wrecked never does.
     pub debris_thrown: bool,
+    /// Taken away with its layer: an empty slot, never put up again.
+    pub gone: bool,
 }
 
 impl ParkedVehicle {
@@ -2264,6 +2406,13 @@ impl ParkedVehicle {
 
     /// Whether its exhausts are going: it has a driver (`driven`: her) and
     /// is no wreck (from the 360 code, 0x822772B0).
+    /// Whether its engine runs for others to hear: a driver in its crew,
+    /// or `ai_driven` (traffic, or after a foe) while not wrecked
+    /// ([`crate::game::Game::engine_running`]).
+    pub fn engine_on(&self, ai_driven: bool) -> bool {
+        self.exhausting(false) || (ai_driven && !self.wrecked)
+    }
+
     pub fn exhausting(&self, driven: bool) -> bool {
         !self.wrecked
             && (driven
@@ -2445,6 +2594,98 @@ impl ParkedVehicle {
             _ => None,
         }
     }
+
+    /// The rounds left in mounted weapon `w`'s clip, if her shots from it
+    /// are counted ([`m2_engine::weapons::counts_rounds`]). The gun the
+    /// driver's switch fires beside a tank's cannon is one weapon with one
+    /// clip whichever seat fires it (on the 360 it is one linked object),
+    /// so it shares [`Self::machine_gun`]'s count.
+    pub fn rounds_of(&self, w: &m2_engine::weapons::WeaponSpec) -> Option<u32> {
+        if !m2_engine::weapons::counts_rounds(w) {
+            return None;
+        }
+        let fired = match self.machine_gun() {
+            Some((mg, _)) if mg.template == w.template => self.mg_fired,
+            _ => self
+                .mount_fired
+                .iter()
+                .find(|(t, _)| *t == w.template)
+                .map_or(0, |(_, n)| *n),
+        };
+        Some(w.clip.saturating_sub(fired))
+    }
+
+    /// Takes one round from mounted weapon `w`'s clip for a shot of hers:
+    /// false when it has none left (it doesn't fire). A weapon whose
+    /// rounds aren't counted always fires.
+    ///
+    /// From the 360 code: `Gun_ShotLoop` (0x82283A10) fires only while
+    /// the clip holds a round and takes one a shot, for vehicle guns as
+    /// for hers.
+    pub fn take_round(&mut self, w: &m2_engine::weapons::WeaponSpec) -> bool {
+        match self.rounds_of(w) {
+            None => true,
+            Some(0) => false,
+            Some(_) => {
+                match self.machine_gun() {
+                    Some((mg, _)) if mg.template == w.template => self.mg_fired += 1,
+                    _ => match self.mount_fired.iter_mut().find(|(t, _)| *t == w.template) {
+                        Some((_, n)) => *n += 1,
+                        None => self.mount_fired.push((w.template, 1)),
+                    },
+                }
+                true
+            }
+        }
+    }
+
+    /// An ammunition pickup's rearm: every gun of the vehicle full again,
+    /// the cannon, its machine gun and the other mounts.
+    pub fn rearm(&mut self) {
+        (self.fired, self.mg_fired) = (0, 0);
+        self.mount_fired.clear();
+    }
+
+    /// The gun of armed seat `seat` that the weapon switch at `switch`
+    /// picks: that one if the seat has it, else its first, so the switch
+    /// leaves a seat with one gun on it. A tank's driver always has both
+    /// (the cannon and its machine gun).
+    pub fn switched_gun(&self, seat: usize, switch: usize) -> usize {
+        let has = |name: u32| {
+            let mut mounts = self.spec.armed.iter();
+            mounts.any(|m| m.seat == name && m.priority == switch)
+        };
+        let name = crate::combat::armed_seats(self).get(seat).copied();
+        if (seat == 0 && self.spec.cannon()) || name.is_some_and(has) {
+            switch
+        } else {
+            0
+        }
+    }
+
+    /// The weapon of hers in armed seat `seat` ([`crate::combat::armed_seats`]'
+    /// index) that the HUD counts, the one the switch at `switch` picks
+    /// ([`Self::switched_gun`]); with its rounds left and clip size. `None` for a tank
+    /// driver (the cannon and machine gun keep their own counters), a
+    /// seat without such a weapon, or one whose rounds aren't counted.
+    ///
+    /// From the 360 code: in a vehicle, the HUD's ammunition event
+    /// (`EvGuiAmmo_Test` 0x8234D030) counts the weapon her seat fires
+    /// (`Inventory_GetVehicleWeapon` 0x8228EAE8), in any seat.
+    pub fn seat_rounds(
+        &self,
+        seat: usize,
+        switch: usize,
+    ) -> Option<(&m2_engine::weapons::WeaponSpec, u32)> {
+        if seat == 0 && self.spec.cannon() {
+            return None;
+        }
+        let &name = crate::combat::armed_seats(self).get(seat)?;
+        let priority = self.switched_gun(seat, switch);
+        let mut mounts = self.spec.armed.iter();
+        let m = mounts.find(|m| m.seat == name && m.priority == priority)?;
+        Some((&m.weapon, self.rounds_of(&m.weapon)?))
+    }
 }
 
 /// Kinds that don't drive on wheels (or aren't vehicles to sit in).
@@ -2547,10 +2788,16 @@ pub enum Loaded {
     NoPerson(u32, String),
     /// A hand weapon: name, model, muzzle and the node spent cases fly
     /// from (model space).
-    Weapon(&'static str, CpuModel, Vec3, Option<Vec3>),
+    Weapon(
+        &'static str,
+        CpuModel,
+        Vec3,
+        Option<crate::combat::Case>,
+        Vec<bool>,
+    ),
     /// Any other hand weapon's model the templates name: its name's hash,
     /// model, muzzle, case node.
-    HandModel(u32, CpuModel, Vec3, Option<Vec3>),
+    HandModel(u32, CpuModel, Vec3, Option<crate::combat::Case>, Vec<bool>),
     /// A model for the helicopters' deliveries (a helicopter's, a supply
     /// crate's): its hash, each node's place at rest, its rotors, and (a
     /// helicopter's) what to fly it by.
@@ -2631,6 +2878,7 @@ fn load_cast(install: Install, hand: Vec<u32>, park: bool) -> Receiver<Loaded> {
                 let muzzle = m2_assets::vehicle::marker(&model, combat::MUZZLE)
                     .map_or(Vec3::new(0.0, 0.0, model.info.bounds.max[2]), Vec3::from);
                 let eject = combat::eject_node(&model);
+                let round = combat::round_nodes(&model);
                 let (lo, hi) = (model.info.bounds.min, model.info.bounds.max);
                 weapons.push(format!(
                     "{name} {hash:08x} ({:.2} x {:.2} x {:.2} m)",
@@ -2640,7 +2888,10 @@ fn load_cast(install: Install, hand: Vec<u32>, park: bool) -> Receiver<Loaded> {
                 ));
                 let mut cpu = CpuModel::build(hash, &model, 0);
                 cpu.decode_textures(&mut source, MODEL_TEXTURE_WIDTH);
-                if tx.send(Loaded::Weapon(name, cpu, muzzle, eject)).is_err() {
+                if tx
+                    .send(Loaded::Weapon(name, cpu, muzzle, eject, round))
+                    .is_err()
+                {
                     return Ok(());
                 }
             }
@@ -2659,9 +2910,10 @@ fn load_cast(install: Install, hand: Vec<u32>, park: bool) -> Receiver<Loaded> {
                 let muzzle = m2_assets::vehicle::marker(&model, combat::MUZZLE)
                     .map_or(Vec3::new(0.0, 0.0, model.info.bounds.max[2]), Vec3::from);
                 let eject = combat::eject_node(&model);
+                let round = combat::round_nodes(&model);
                 let cpu = CpuModel::build(hash, &model, 0);
                 if tx
-                    .send(Loaded::HandModel(hash, cpu, muzzle, eject))
+                    .send(Loaded::HandModel(hash, cpu, muzzle, eject, round))
                     .is_err()
                 {
                     return Ok(());
@@ -2759,6 +3011,7 @@ impl Scene {
             updates: 0,
             ruins: Default::default(),
             faces: HashMap::new(),
+            places: Default::default(),
             hero_face: Default::default(),
             frame: 0,
             mission_crews: Default::default(),
@@ -2807,6 +3060,7 @@ impl Scene {
             marker_meshes: HashMap::new(),
             hazes: HashMap::new(),
             smokes: HashMap::new(),
+            splashes: HashMap::new(),
             engine_sets: HashMap::new(),
             began: std::time::Instant::now(),
             streamed: [Duration::ZERO; 3],
@@ -3023,7 +3277,16 @@ impl Scene {
         let hand = self
             .world
             .as_ref()
-            .map(|w| w.index.template_db.arms.hand_models())
+            .map(|w| {
+                // And the vehicles' mounted weapons' own models, drawn at
+                // their hardpoints ([`m2_engine::weapons::mount_models`]).
+                let arms = &w.index.template_db.arms;
+                let mut m = arms.hand_models();
+                m.extend(arms.mounted_models());
+                m.sort_unstable();
+                m.dedup();
+                m
+            })
             .unwrap_or_default();
         self.vehicle_loads = Some(load_cast(install.clone(), hand, self.park));
         self.install = Some(install.clone());
@@ -3831,8 +4094,8 @@ impl Scene {
             | Loaded::MissionVehicle(_, _, cpu)
             | Loaded::WorldVehicle(_, _, _, _, _, cpu)
             | Loaded::Person(_, cpu, _, _)
-            | Loaded::Weapon(_, cpu, _, _)
-            | Loaded::HandModel(_, cpu, _, _)
+            | Loaded::Weapon(_, cpu, ..)
+            | Loaded::HandModel(_, cpu, ..)
             | Loaded::Flight(_, cpu, _, _, _)
             | Loaded::Chunk(_, cpu)
             | Loaded::Marker(_, cpu, _) => cpu,
@@ -3919,11 +4182,13 @@ impl Scene {
                 fake_wheels: None,
                 fired: 0,
                 mg_fired: 0,
+                mount_fired: Vec::new(),
                 damage: 0.0,
                 hit: 0.0,
                 parts: None,
                 loose: Vec::new(),
                 debris_thrown: false,
+                gone: false,
             }),
             Loaded::MissionVehicle(guid, spec, _) => {
                 eprintln!("mission vehicle {guid:#x}: {}", spec.label);
@@ -3955,11 +4220,13 @@ impl Scene {
                     fake_wheels: None,
                     fired: 0,
                     mg_fired: 0,
+                    mount_fired: Vec::new(),
                     damage: 0.0,
                     hit: 0.0,
                     parts: None,
                     loose: Vec::new(),
                     debris_thrown: self.ruins.contains(&guid),
+                    gone: false,
                 });
             }
             Loaded::WorldVehicle(entity, at, yaw, crew, spec, _) => {
@@ -3986,11 +4253,13 @@ impl Scene {
                     fake_wheels: None,
                     fired: 0,
                     mg_fired: 0,
+                    mount_fired: Vec::new(),
                     damage: 0.0,
                     hit: 0.0,
                     parts: None,
                     loose: Vec::new(),
                     debris_thrown: self.ruins.contains(&entity),
+                    gone: false,
                 };
                 let mut vehicle = vehicle;
                 // The scripts asked for it while it loaded: theirs now, not
@@ -4045,21 +4314,23 @@ impl Scene {
                     spec.map(tune),
                 );
             }
-            Loaded::Weapon(name, _, muzzle, eject) => {
+            Loaded::Weapon(name, _, muzzle, eject, round) => {
                 let rig = self
                     .player
                     .as_ref()
                     .and_then(|pl| pl.model.as_ref())
                     .map(|(_, rig)| rig);
                 self.arsenal.add(name, model, (muzzle, eject), rig);
+                self.arsenal.set_round(Some(name), None, round);
             }
-            Loaded::HandModel(hash, _, muzzle, eject) => {
+            Loaded::HandModel(hash, _, muzzle, eject, round) => {
                 let rig = self
                     .player
                     .as_ref()
                     .and_then(|pl| pl.model.as_ref())
                     .map(|(_, rig)| rig);
                 self.arsenal.add_model(hash, model, (muzzle, eject), rig);
+                self.arsenal.set_round(None, Some(hash), round);
             }
             Loaded::Person(p, _, skeleton, named) => {
                 // The people's clips fit every human skeleton.
@@ -4280,6 +4551,17 @@ impl Scene {
                             })
                             .collect()
                     });
+                self.splashes
+                    .entry((v.spec.model, v.spec.label.clone()))
+                    .or_insert_with(|| {
+                        db.water_effects_for(&v.spec.label, v.spec.model)
+                            .iter()
+                            .filter_map(|e| {
+                                let place = e.place(&v.spec.node_names, &v.spec.rest)?;
+                                Some((place, *e))
+                            })
+                            .collect()
+                    });
                 self.hazes
                     .entry((v.spec.model, v.spec.label.clone()))
                     .or_insert_with(|| {
@@ -4356,36 +4638,54 @@ impl Scene {
                 })
                 .map_or(0, |(.., surface)| surface)
         };
+        // How much of someone `tall` standing at `feet` is under water.
+        let water = |feet: Vec3, tall: f32| {
+            world
+                .and_then(|w| w.physics.water_at(feet.x, feet.z))
+                .map_or(0.0, |level| {
+                    m2_engine::durability::submerged_share(feet.y, feet.y + tall, level)
+                })
+        };
         let mut out = Vec::new();
-        let mut take =
-            |rig: &mut Rig, feet: Vec3, hers: bool, heard: bool, set: u32, weapon: Option<u32>| {
-                let at = feet + Vec3::Y;
-                for (c, e) in rig.cues.drain(..) {
-                    let Some(ev) = rig.clips.get(c).and_then(|c| c.clip.events.get(e)) else {
-                        continue;
-                    };
-                    if heard && ev.category.to_ascii_lowercase().starts_with("sound") {
-                        let surface = ev.category.eq_ignore_ascii_case("sound_surface");
-                        out.push(Cue {
-                            name: ev.name.clone(),
-                            category: ev.category.clone(),
-                            at,
-                            hers,
-                            set,
-                            param: cue_param(
-                                &ev.category,
-                                if surface { ground(feet) } else { 0 },
-                                weapon,
-                            ),
-                        });
-                    }
+        let mut take = |rig: &mut Rig,
+                        body: &m2_engine::physics::Character,
+                        hers: bool,
+                        heard: bool,
+                        set: u32,
+                        weapon: Option<u32>| {
+            let feet = body.position;
+            let at = feet + Vec3::Y;
+            for (c, e) in rig.cues.drain(..) {
+                let Some(ev) = rig.clips.get(c).and_then(|c| c.clip.events.get(e)) else {
+                    continue;
+                };
+                if heard && ev.category.to_ascii_lowercase().starts_with("sound") {
+                    let surface = ev.category.eq_ignore_ascii_case("sound_surface");
+                    out.push(Cue {
+                        name: ev.name.clone(),
+                        category: ev.category.clone(),
+                        at,
+                        hers,
+                        set,
+                        param: cue_param(
+                            &ev.category,
+                            if surface { ground(feet) } else { 0 },
+                            weapon,
+                        ),
+                        water: if surface {
+                            water(feet, body.height)
+                        } else {
+                            0.0
+                        },
+                    });
                 }
-            };
+            }
+        };
         let hero = self.hero.template();
         if let Some(p) = &mut self.player
             && let Some((_, rig)) = &mut p.model
         {
-            take(rig, p.character.position, true, true, set_of(hero), weapon);
+            take(rig, &p.character, true, true, set_of(hero), weapon);
         }
         for n in &mut self.people.npcs {
             let feet = n.character.position;
@@ -4396,7 +4696,7 @@ impl Scene {
                 .get(n.kind)
                 .map_or(ANY, |k| set_of(&k.role));
             let gun = n.gun.as_ref().and_then(|g| gun_set(g.template));
-            take(&mut n.rig, feet, false, heard, set, gun);
+            take(&mut n.rig, &n.character, false, heard, set, gun);
         }
         out
     }
@@ -4419,6 +4719,7 @@ impl Scene {
         fight: &combat::Combat,
     ) -> anyhow::Result<()> {
         let eye = view.eye();
+        queue.with_places(std::mem::take(&mut self.places));
         // Faces of people not drawn for a while are let go.
         self.frame += 1;
         if self.frame.is_multiple_of(FACE_KEPT) {
@@ -4462,6 +4763,7 @@ impl Scene {
                     (Some(p), Some(dm)) if !p.untouched() => Some(p.hidden(dm)),
                     _ => None,
                 };
+                queue.moved(true);
                 for l in &v.loose {
                     v.model.draw_hiding(queue, l.world(), &l.hidden);
                 }
@@ -4472,6 +4774,7 @@ impl Scene {
                 let Some(at) = world.physics.vehicle_transform(id) else {
                     continue;
                 };
+                queue.place("vehicle", i as u64, &[at]);
                 // Its lamps: brake lamps while its driver brakes, reversing
                 // lamps while it rolls backwards (inferred: the game's
                 // lamp nodes are named only by their place and colour;
@@ -4525,6 +4828,20 @@ impl Scene {
                     }
                 }
                 v.model.draw_posed(backend, queue, at, &nodes, &[])?;
+                // Its mounted weapons' own models at their hardpoints, on
+                // its posed nodes, so they turn with its turret and rings
+                // ([`m2_engine::weapons::mount_models`]). The link's own
+                // position is not applied, and a wreck shows none (both
+                // invented, docs/fidelity/GAPS.md).
+                if !v.wrecked {
+                    for (node, model) in m2_engine::weapons::mount_models(&v.spec.armed) {
+                        if let (Some(w), Some(n)) =
+                            (self.arsenal.by_model.get(&model), nodes.get(node))
+                        {
+                            w.model.draw(queue, at * *n);
+                        }
+                    }
+                }
                 // Over its exhausts while it has a driver (from the 360
                 // code, 0x822772B0 and 0x822766F0).
                 if v.exhausting(driven == Some(i)) {
@@ -4553,12 +4870,14 @@ impl Scene {
                 }
             }
         }
+        queue.moved(true);
         for c in &self.chunks {
             if let Some(Some(m)) = self.chunk_models.get(&c.model) {
                 m.draw(queue, c.place());
             }
         }
         let hanging = self.flights.draw(queue, &self.vehicles);
+        queue.moved(true);
         self.strikes.draw(queue, &self.flights);
         for (hook, load) in hanging.cables {
             self.effects.cable(queue, hook, load);
@@ -4568,6 +4887,7 @@ impl Scene {
             let nodes = v
                 .spec
                 .posed_nodes_aimed(&[], v.rolled, v.turret, v.gun, &v.aims);
+            queue.place("hung", i as u64, &[at]);
             v.model.draw_posed(backend, queue, at, &nodes, &[])?;
         }
         if let Some(player) = &self.player
@@ -4583,6 +4903,7 @@ impl Scene {
                 .ragdoll
                 .zip(self.world.as_ref())
                 .and_then(|(doll, world)| world.physics.ragdoll_nodes(doll));
+            let fallen = limp.is_some();
             let (nodes, skin, body) = match limp {
                 Some(nodes) => {
                     let skin: Vec<Mat4> = nodes
@@ -4597,6 +4918,11 @@ impl Scene {
                     (nodes, skin, player.model_matrix())
                 }
             };
+            if fallen {
+                queue.place("hero", 0, &nodes);
+            } else {
+                queue.place("hero", 0, &[body]);
+            }
             // Her face: her own copy of the head's vertices, once an
             // expression has moved it.
             let face = if model.has_blend_shapes()
@@ -4607,23 +4933,21 @@ impl Scene {
                 None
             };
             model.draw_posed_face(backend, queue, body, &nodes, &skin, None, face)?;
-            // Throwing, her weapon is put away and the grenade is in her
-            // hand until it goes; calling a support strike, the
-            // designator is. Her rifle is her own or the carbine
-            // ([`crate::combat::Rifle`]).
+            // Throwing, the grenade is in her hand until it goes; calling
+            // a support strike, the designator is. Her rifle is her own or
+            // the carbine ([`crate::combat::Rifle`]).
             // An explosive her clip put in her hand sits on its attach
             // point ([`crate::combat::HeldItem`]) and her weapon stays in
             // her hands: from the 360 code, the weapons a person shows
             // follow the action's flag +0x20 (`Inventory_SyncHeldState`
             // 0x82280EF0), which the grab, hold and throw rows leave
-            // clear. Without one, a throw shows the grenade in her right
-            // hand in her weapon's place until it goes (the port's own).
+            // clear. A throw puts the item in her hand as it begins when
+            // no grab did (#1558), so the grenade is drawn on its own
+            // attach point, never in her weapon's place; a throw with
+            // nothing in hand (the designator's) shows no weapon.
             let held = fight.held_item();
             let weapon = match (player.throwing, fight.weapon) {
                 _ if fight.designator => self.arsenal.designator.as_ref(),
-                (Some(_), _) if held.is_none() && fight.grenade_in_hand() => {
-                    self.arsenal.grenade.as_ref()
-                }
                 (Some(_), _) if held.is_none() => None,
                 (_, Weapon::Rifle) => self.arsenal.of_gun(&fight.rifle),
                 (_, Weapon::Rpg) => self.arsenal.of_gun(&fight.launcher),
@@ -4641,7 +4965,9 @@ impl Scene {
                     rig.two_handed && !fight.designator,
                 )
             {
-                w.model.draw(queue, at);
+                // The RPG's rocket shows only while one is loaded.
+                let loaded = fight.weapon != Weapon::Rpg || fight.launcher.clip > 0;
+                w.draw(queue, at, loaded);
             }
             if !player.down
                 && let Some(item) = held
@@ -4692,7 +5018,8 @@ impl Scene {
                 if let Some(w) = model
                     && let Some(at) = self.arsenal.on_back(w, body, &nodes, slot)
                 {
-                    w.model.draw(queue, at);
+                    let loaded = slung != Some(Weapon::Rpg) || fight.launcher.clip > 0;
+                    w.draw(queue, at, loaded);
                 }
             }
         }
@@ -4701,6 +5028,7 @@ impl Scene {
             && let Some((model, rig)) = &p.body
         {
             let (nodes, skin) = rig.posed();
+            queue.place("puppet", 0, &[p.model_matrix()]);
             model.draw_posed(backend, queue, p.model_matrix(), &nodes, &skin)?;
             p.drawn.set(p.drawn.get() + 1);
         }
@@ -4721,11 +5049,13 @@ impl Scene {
                     .zip(&n.rig.skeleton.inverse_bind)
                     .map(|(m, ib)| *m * *ib)
                     .collect();
+                queue.place("person", n.uid, &nodes);
                 model.draw_posed_as(backend, queue, Mat4::IDENTITY, &nodes, &skin, outfit)?;
                 continue;
             }
             let (nodes, skin) = n.rig.posed();
             let body = n.model_matrix();
+            queue.place("person", n.uid, &[body]);
             // Their face: their own copy of the head's vertices, once an
             // expression has moved it ([`m2_engine::face_expression`]).
             let mut face = None;
@@ -4749,7 +5079,7 @@ impl Scene {
                 w.model.draw(queue, at);
             }
         }
-        for r in &self.riders {
+        for (i, r) in self.riders.iter().enumerate() {
             let Some(k) = self.people.kinds.get(r.kind) else {
                 continue;
             };
@@ -4758,9 +5088,11 @@ impl Scene {
             }
             let outfit = Some(&r.outfit[..]).filter(|o| !o.is_empty());
             let (nodes, skin) = r.rig.posed();
+            queue.place("rider", i as u64, &[r.frame]);
             k.model
                 .draw_posed_as(backend, queue, r.frame, &nodes, &skin, outfit)?;
         }
+        queue.moved(true);
         for (what, at, velocity) in fight.projectiles() {
             let model = match what {
                 combat::Flying::Charge(m) => m.and_then(|m| self.arsenal.by_model.get(&m)),
@@ -4771,7 +5103,19 @@ impl Scene {
                     .round
                     .as_ref()
                     .or(self.arsenal.grenade.as_ref()),
+                combat::Flying::Shot(_) => None,
             };
+            if let combat::Flying::Shot(m) = what {
+                // Its model's streak along its flight. Its material is a
+                // beam's, lit by day too, as a marker's ring is.
+                if let Some(w) = self.arsenal.by_model.get_mut(&m) {
+                    w.model.beams_lit = true;
+                    let turn = Quat::from_rotation_arc(Vec3::Z, velocity.normalize_or(Vec3::Z));
+                    w.model
+                        .draw(queue, Mat4::from_rotation_translation(turn, at));
+                }
+                continue;
+            }
             if let Some(w) = model {
                 // A rocket's nose (its muzzle marker) along its flight, and
                 // a launched round's; a thrown grenade tumbles as it was.
@@ -4788,6 +5132,7 @@ impl Scene {
                     .draw(queue, Mat4::from_rotation_translation(spin, at));
             }
         }
+        queue.moved(false);
         for &(effect, left, life) in &fight.effects {
             // The game's own effects draw fire and smoke when they loaded.
             let standing_in = matches!(
@@ -4839,6 +5184,7 @@ impl Scene {
                 None => p.model.draw(queue, p.world),
             }
         }
+        self.places = queue.take_places();
         Ok(())
     }
 
@@ -4861,6 +5207,7 @@ impl Scene {
                 uv_offset: [0.0; 2],
                 tint: [1.0; 4],
                 beams_lit: false,
+                moved: false,
                 surface: m2_render::SurfaceOverride::NONE,
             },
             layer: Layer::WORLD,
@@ -4915,15 +5262,11 @@ struct Effects {
     mesh: (VertexBufferHandle, IndexBufferHandle),
     /// Indices in the mesh.
     count: u32,
-    /// Tracer, muzzle flash, fire, smoke, black smoke.
-    light: MaterialId,
+    /// Muzzle flash, fire, smoke, black smoke.
     flash: MaterialId,
     fire: MaterialId,
     smoke: MaterialId,
     soot: MaterialId,
-    /// A boat's spray and wake.
-    spray: MaterialId,
-    wake: MaterialId,
     /// A helicopter's winch cable.
     cable: MaterialId,
 }
@@ -4977,13 +5320,10 @@ impl Effects {
         Ok(Self {
             mesh: (vb, ib),
             count: faces.len() as u32 * 3,
-            light: define([1.0, 0.85, 0.45, 1.0], false, BlendMode::Opaque)?,
             flash: define([1.0, 0.6, 0.18, 0.8], false, BlendMode::Translucent)?,
             fire: define([1.0, 0.5, 0.1, 0.85], false, BlendMode::Translucent)?,
             smoke: define([0.35, 0.35, 0.35, 0.4], true, BlendMode::Translucent)?,
             soot: define([0.05, 0.05, 0.05, 0.6], true, BlendMode::Translucent)?,
-            spray: define([0.93, 0.95, 0.97, 0.45], true, BlendMode::Translucent)?,
-            wake: define([0.9, 0.93, 0.95, 0.35], true, BlendMode::Translucent)?,
             cable: define([0.06, 0.06, 0.06, 1.0], true, BlendMode::Opaque)?,
         })
     }
@@ -5028,23 +5368,6 @@ impl Effects {
             return;
         }
         let (world, material, translucent) = match effect {
-            Effect::Tracer { from, to } => {
-                let along = to - from;
-                let len = along.length();
-                if len < 0.01 {
-                    return;
-                }
-                let turn = Quat::from_rotation_arc(Vec3::Z, along / len);
-                (
-                    Mat4::from_scale_rotation_translation(
-                        Vec3::new(0.02, 0.02, len * 0.5),
-                        turn,
-                        (from + to) * 0.5,
-                    ),
-                    self.light,
-                    false,
-                )
-            }
             Effect::Flash { .. } => return,
             Effect::Fire { at, size } => (
                 Mat4::from_scale_rotation_translation(
@@ -5064,31 +5387,10 @@ impl Effects {
                 self.smoke,
                 true,
             ),
-            // Out and up, falling back as it goes, gone at the end.
-            Effect::Spray { at, drift, size } => (
-                Mat4::from_scale_rotation_translation(
-                    Vec3::new(1.0, 0.6, 1.0) * (size * (0.4 + age) * (1.0 - age * age)),
-                    Quat::IDENTITY,
-                    at + drift * age - Vec3::Y * (2.0 * age * age),
-                ),
-                self.spray,
-                true,
-            ),
-            Effect::Wake { at, size } => (
-                Mat4::from_scale_rotation_translation(
-                    Vec3::new(1.0, 0.04, 1.0) * (size * (0.5 + age) * (1.0 - age.powi(3))),
-                    Quat::IDENTITY,
-                    at,
-                ),
-                self.wake,
-                true,
-            ),
         };
         // Smoke as nested shells, fainter outwards, for a softer edge.
         let shells: &[f32] = if material == self.smoke || material == self.soot {
             &[0.55, 0.8, 1.0]
-        } else if material == self.spray {
-            &[0.6, 1.0]
         } else {
             &[1.0]
         };
@@ -5122,6 +5424,7 @@ impl Effects {
                 uv_offset: [0.0; 2],
                 tint: [1.0; 4],
                 beams_lit: false,
+                moved: false,
                 surface: m2_render::SurfaceOverride::NONE,
             },
             layer: Layer::WORLD,
@@ -5291,6 +5594,21 @@ pub(crate) mod tests {
         assert_eq!(super::rebound_standing([None, None], &moved), [None, None]);
     }
 
+    /// A vehicle the traffic drives runs its engine though its template
+    /// lists no crew (the pirates' `Mark (PR)`); one left standing without
+    /// a driver, or wrecked, does not.
+    #[test]
+    fn a_driven_vehicle_without_a_crew_runs_its_engine() {
+        let mut v = parked(Some(1), None);
+        v.crew.clear();
+        assert!(!v.engine_on(false));
+        assert!(v.engine_on(true));
+        v.wrecked = true;
+        assert!(!v.engine_on(true));
+        let crewed = parked(Some(1), None);
+        assert!(crewed.engine_on(false));
+    }
+
     pub(crate) fn parked(spot: Option<u32>, guid: Option<u32>) -> super::ParkedVehicle {
         super::ParkedVehicle {
             spec: crate::npc::tests::tank(m2_engine::tuning::VehicleTuning::default()),
@@ -5309,11 +5627,13 @@ pub(crate) mod tests {
             fake_wheels: None,
             fired: 0,
             mg_fired: 0,
+            mount_fired: Vec::new(),
             damage: 0.0,
             hit: 0.0,
             parts: None,
             loose: Vec::new(),
             debris_thrown: false,
+            gone: false,
         }
     }
 
@@ -5530,6 +5850,81 @@ pub(crate) mod tests {
         // Its pieces go with it: its middle is where it flew to.
         let at = l.world().transform_point3(l.centre);
         assert!(at.distance(l.centre + l.offset) < 1e-4);
+    }
+
+    /// Taking aim, walking aimed, standing again and letting go: her arm
+    /// goes on from where it was drawn each time, at the 360's fades.
+    #[test]
+    fn the_aim_fades_in_and_out_and_between_standing_and_moving() {
+        use m2_assets::{Transform, animation::Clip};
+        // The root and a bone of the aim's (her spine).
+        let local = m2_engine::anim::Local {
+            translation: Vec3::ZERO,
+            rotation: Quat::IDENTITY,
+            scale: Vec3::ONE,
+        };
+        let spine = m2_engine::aim_sweep::UPPER_BODY[0];
+        let skeleton = m2_engine::Skeleton {
+            name_hashes: vec![10, spine],
+            parents: vec![None, Some(0)],
+            rest: vec![local; 2],
+            inverse_bind: vec![Mat4::IDENTITY; 2],
+        };
+        // Held still with the spine turned: loose, aimed, aimed walking.
+        let clip = |(i, by): (usize, &f32)| {
+            let mut t = Transform::default();
+            (t.rotation.x, t.rotation.w) = (by * 0.5).sin_cos();
+            let c = Clip::from_frames(1.0, vec![spine], &[vec![t], vec![t]]);
+            BoundClip::bind(i as u32, c, &skeleton).expect("binds")
+        };
+        let clips: Vec<BoundClip> = [0.0, 1.2, -0.6].iter().enumerate().map(clip).collect();
+        let mut rig = crate::npc::tests::rig();
+        rig.skeleton = Arc::new(skeleton);
+        rig.clips = Arc::new(clips);
+        rig.set_sweeps(Some(Sweeps {
+            aim: [[1; 3], [2; 3]],
+            fire: None,
+        }));
+        rig.animator.play(0);
+        let dt = 1.0 / 60.0;
+        let step = |rig: &mut Rig| {
+            rig.advance(dt);
+            let (nodes, _) = rig.posed();
+            let q = nodes[1].to_scale_rotation_translation().1;
+            2.0 * q.x.atan2(q.w)
+        };
+        let mut last = step(&mut rig);
+        assert_eq!(last, 0.0);
+        let walk = Some((
+            0,
+            Arc::new(m2_engine::partition::Layering::from_mask(&[false, true])),
+        ));
+        // (aiming, walking, for how many steps, where the spine ends)
+        for (aims, walks, steps, end) in [
+            (true, false, 13, 1.2),
+            (true, true, 19, -0.6),
+            (true, false, 19, 1.2),
+            (false, false, 13, 0.0),
+            // Let go half way in.
+            (true, false, 6, 0.6),
+            (false, false, 13, 0.0),
+        ] {
+            (rig.aim, rig.two_handed) = (aims.then_some(Vec3::Z), aims);
+            rig.animator.set_upper(walk.clone().filter(|_| walks));
+            for _ in 0..steps {
+                let now = step(&mut rig);
+                assert!((now - last).abs() < 0.125, "{last} to {now}");
+                last = now;
+            }
+            assert!((last - end).abs() < 0.02, "{last}, not {end}");
+        }
+        // Someone first posed aiming is aimed at once.
+        let mut new = crate::npc::tests::rig();
+        (new.skeleton, new.clips) = (rig.skeleton.clone(), rig.clips.clone());
+        new.set_sweeps(rig.sweep_clips());
+        new.animator.play(0);
+        (new.aim, new.two_handed) = (Some(Vec3::Z), true);
+        assert!((step(&mut new) - 1.2).abs() < 1e-3);
     }
 
     #[test]

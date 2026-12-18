@@ -65,7 +65,9 @@ const HERO_ACTIVATE: &str = "Hero.OnActivate(Player.GetCharacter(1))";
 /// codes' mark put back ([`crate::console_cheats`]); a game already
 /// marked stays so, whatever an earlier save (a retry's) says.
 const LOAD_SAVED: &str = "(function() \
-    local t = assert(loadstring('return ' .. __m2_saved, '=m2-saved'))() \
+    local f, err = loadstring('return ' .. __m2_saved, '=m2-saved') \
+    if not f then error(err, 0) end \
+    local t = f() \
     if type(t) == 'table' and not rawget(_G, '__m2_cheats') then \
         rawset(_G, '__m2_cheats', t.tM2Cheats) \
     end \
@@ -378,6 +380,10 @@ pub struct Entity {
     /// code, 0x823FFEC0 passes the record to 0x8223C778, which looks the
     /// formation up by it). [`crate::skirmish`].
     pub skirmish: Option<u32>,
+    /// The string table key of the name the game shows for it, its own
+    /// (`LocalizedName`): the places' (`poi_Caracas`). Its template's is
+    /// looked up by template ([`GameData::template_localized`]).
+    pub localized: Option<u32>,
 }
 
 impl Entity {
@@ -525,6 +531,9 @@ pub struct GameData {
     /// Templates' `NodeHealth` records by name in lower case
     /// ([`crate::node_damage::template_nodes`]).
     pub template_nodes: HashMap<String, crate::node_damage::TemplateNodes>,
+    /// Templates' `LocalizedName` keys (the string table's) by name in
+    /// lower case.
+    pub template_localized: HashMap<String, u32>,
     /// Every template's name in the template database, in lower case:
     /// the names scripts look templates up by (`Pg.GetGuidByName("OC")`).
     pub template_names: std::collections::HashSet<String>,
@@ -581,6 +590,16 @@ type Riders = Vec<(u32, u32)>;
 /// it (as `m2_engine`'s crews read them).
 const TEMPLATE_BIT: u32 = 0x8000_0000;
 
+/// The kinds of asset [`GameData::read`] takes.
+const READ_TYPES: [u32; 6] = [
+    SCRIPT_TYPE,
+    PATH_TYPE,
+    REGION_TYPE,
+    STRINGS_TYPE,
+    TEMPLATE_DB_TYPE,
+    LAYER_TYPE,
+];
+
 /// The string table the HUD's texts come from.
 pub const LANGUAGE: &str = "english";
 
@@ -618,7 +637,21 @@ impl GameData {
         let mut template_riders: HashMap<u32, Vec<(u32, u32)>> = HashMap::new();
         let mut own_riders: Vec<(String, usize, Riders)> = Vec::new();
         let language = name_hash(LANGUAGE);
+        // Only the blocks the asset table lists one of those kinds in: 861 of
+        // vz.wad's 11,370, 53 MB of 3.9 GB decoded. Decoding them all took
+        // 14 s of the load.
+        let index = wad.index();
+        let wanted: HashSet<usize> = index
+            .assets()
+            .iter()
+            .filter(|a| READ_TYPES.contains(&index.type_hash(a)))
+            .flat_map(|a| std::iter::once(a.block).chain(a.alt_blocks()))
+            .map(usize::from)
+            .collect();
         for (block, path) in paths.iter().enumerate() {
+            if !wanted.contains(&block) {
+                continue;
+            }
             let decoded = wad.read_block(block)?;
             let Ok(contents) = BlockContents::parse(&decoded) else {
                 continue;
@@ -656,6 +689,11 @@ impl GameData {
                     template_alarms = carriers(&db, "Alarm");
                     template_associations = db.hashes("Association");
                     template_skirmish = skirmish_points(&db);
+                    let names = db.names();
+                    data.template_localized = localized_names(&db)
+                        .into_iter()
+                        .filter_map(|(id, k)| Some((names.get(&id)?.to_ascii_lowercase(), k)))
+                        .collect();
                     template_riders = db.component("Rider").map(|c| riders(c)).unwrap_or_default();
                     (data.max_reserve, data.thrown) = crate::inventory::read(&db);
                     data.relations = m2_engine::ai::relations(&db);
@@ -691,6 +729,7 @@ impl GameData {
                     let alarms = carriers(&layer, "Alarm");
                     let zones = layer.hashes("FactionZone");
                     let skirmish = skirmish_points(&layer);
+                    let localized = localized_names(&layer);
                     let path_of = layer.hashes("Path");
                     let mut rides = layer
                         .component("Rider")
@@ -741,6 +780,7 @@ impl GameData {
                             alarm: alarms.contains(&guid),
                             association: None,
                             skirmish: skirmish.get(&guid).copied(),
+                            localized: localized.get(&guid).copied(),
                         });
                         if let Some(r) = rides.remove(&guid) {
                             own_riders.push((name.clone(), list.len() - 1, r));
@@ -989,6 +1029,7 @@ impl Mission {
             template_ai_flags,
             placed_hibernation,
             template_nodes,
+            template_localized,
             template_names,
             template_drivers,
             template_passengers,
@@ -1029,6 +1070,7 @@ impl Mission {
             w.template_ai_flags = template_ai_flags;
             w.placed_hibernation = placed_hibernation;
             w.template_nodes = template_nodes;
+            w.template_localized = template_localized;
             w.template_names = template_names;
             w.template_drivers = template_drivers;
             w.template_passengers = template_passengers;
@@ -1915,6 +1957,26 @@ impl Mission {
     /// whether he reported.
     pub fn take_report_ends(&mut self) -> Vec<(u32, bool)> {
         self.world.borrow_mut().reports.take_ended()
+    }
+
+    /// Whether the score is in a state a radio may take over from: the
+    /// radios' own (`Sound.SetSourceMusic`) or one the scripts named
+    /// (`AddSourceMusicEntryState`: `none`, `silence` and `explore`).
+    /// 0x82362E30. No state asked for yet counts as `none`.
+    pub fn radio_may_play(&self) -> bool {
+        let w = self.world.borrow();
+        let state = match w.music.state() {
+            "" => "none",
+            s => s,
+        };
+        let state = m2_assets::name_hash(state);
+        w.misc.source_music == Some(state) || w.init.music_entry_states.contains(&state)
+    }
+
+    /// How many states the scripts asked the score for
+    /// ([`crate::music::Music::asks`]).
+    pub fn music_asks(&self) -> u32 {
+        self.world.borrow().music.asks()
     }
 
     /// The cues of the radio playlist with name hash `hash`, as the
@@ -3745,6 +3807,9 @@ fn place(world: &Shared, entities: &[Entity], load: bool) {
             if let Some(t) = &e.template {
                 w.placed_as.insert(e.guid, t.clone());
             }
+            if let Some(k) = e.localized {
+                w.localized.insert(e.guid, k);
+            }
             for r in seat_crew(&mut w, e.guid, e.at, &e.crew) {
                 w.crew_riders.insert(r, e.guid);
             }
@@ -3769,6 +3834,7 @@ fn place(world: &Shared, entities: &[Entity], load: bool) {
             w.crews.remove(&e.guid);
             w.links.remove(e.guid);
             w.placed_as.remove(&e.guid);
+            w.localized.remove(&e.guid);
             w.gates.remove(&e.guid);
             w.alarms.remove(e.guid);
             w.crew_riders.retain(|_, v| *v != e.guid);
@@ -4033,6 +4099,13 @@ fn skirmish_points(layer: &Layer) -> HashMap<u32, u32> {
         .filter(|(_, r)| r.len() >= 8)
         .map(|(e, r)| (e, u32::from_le_bytes([r[4], r[5], r[6], r[7]])))
         .collect()
+}
+
+/// `LocalizedName` records' string table keys, by entity or template.
+fn localized_names(layer: &Layer) -> HashMap<u32, u32> {
+    let mut keys = layer.hashes("LocalizedName");
+    keys.retain(|_, k| *k != 0);
+    keys
 }
 
 fn carriers(layer: &Layer, component: &str) -> HashSet<u32> {
@@ -4421,6 +4494,24 @@ mod tests {
         assert_eq!(count_after_a_second(&mut m), 1);
         m.take_context_action(7);
         assert_eq!(count_after_a_second(&mut m), 2);
+    }
+
+    // The HQ's starters wait on their talk with a persistent event that
+    // queues the briefing (`WifPmcInterior._EnableStarter`): one press read
+    // again each frame started Fiona's some 47 times over (#1555).
+    #[test]
+    fn one_press_starts_one_talk_after_a_streaming_wait() {
+        let mut m = after_a_streaming_wait();
+        m.lua()
+            .load(
+                "n = 0 Event.CreatePersistent(Event.ContextAction, { 0, 7 }, \
+                 function() n = n + 1 end)",
+            )
+            .exec()
+            .unwrap();
+        m.tick(1.0 / 60.0);
+        m.take_context_action(7);
+        assert_eq!(count_after_a_second(&mut m), 1);
     }
 
     // The verify objective waits on its targets' knock-downs with a
@@ -5258,6 +5349,24 @@ mod tests {
         assert_eq!(dropped, 1);
     }
 
+    /// A save's data is read back in the game's own state, which has no
+    /// `assert` (the tests' state has one): with the call in it, no save's
+    /// data ever reached the scripts.
+    #[test]
+    fn a_saves_data_is_read_back_without_assert() {
+        let m = Mission::new(GameData::default(), "Mattias", [0.0; 3]).unwrap();
+        let lua = m.lua();
+        lua.globals().raw_set("assert", mlua::Value::Nil).unwrap();
+        lua.globals()
+            .set("__m2_saved", "{ tM2Cheats = 7 }")
+            .unwrap();
+        let cheats: i64 = lua
+            .load(format!("return ({LOAD_SAVED}).tM2Cheats"))
+            .eval()
+            .unwrap();
+        assert_eq!(cheats, 7);
+    }
+
     #[test]
     fn the_player_becomes_another_hero() {
         let data = GameData {
@@ -5990,6 +6099,7 @@ mod tests {
             alarm: false,
             association: None,
             skirmish: None,
+            localized: None,
         }
     }
 

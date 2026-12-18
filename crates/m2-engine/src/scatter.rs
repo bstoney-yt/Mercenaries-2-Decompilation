@@ -9,7 +9,7 @@ use m2_assets::model::Material;
 use m2_assets::scatter::{SCATTER_TYPE, ScatterMesh};
 use m2_assets::vertex::DeclUsage;
 use m2_math::glam::{Mat4, Vec3, Vec4};
-use m2_render::{BufferUsage, IndexBufferDesc, IndexFormat, VertexBufferDesc};
+use m2_render::{BufferUsage, DepthFade, IndexBufferDesc, IndexFormat, VertexBufferDesc};
 
 use crate::assets::{AssetError, AssetSource};
 use crate::model::base_texture;
@@ -21,14 +21,30 @@ pub struct ClumpMesh {
     pub vertices: Vec<u8>,
     pub indices: Vec<u32>,
     pub material: Material,
-    /// The mesh's fade-out distances as read (metres, per the format
-    /// notes); not yet used, as stopping there left the ground bare.
+    /// The mesh's fade distances as read (metres): see
+    /// [`depth_fade`](Self::depth_fade).
     pub fade: [f32; 2],
     /// Object to world, one per instance.
     pub instances: Vec<Mat4>,
 }
 
 impl ClumpMesh {
+    /// How the mesh goes with view depth: whole to one fade length short of
+    /// its first fade distance, gone at it. `None` without distances.
+    ///
+    /// From the 360: its scrub draw (0x821F8460) builds `AlphaVec` from the
+    /// view and the two distances, and the vertex shader (`PgScrubVP`)
+    /// hands `saturate(dot(AlphaVec, position))` to the pixel shader, which
+    /// multiplies the alpha by it. Read from the running game, a 50/70 m
+    /// mesh's is 1 at 30 m and 0 at 50 m.
+    pub fn depth_fade(&self) -> Option<DepthFade> {
+        let [start, end] = self.fade;
+        (start > 0.0 && end > start).then_some(DepthFade {
+            whole: start - (end - start),
+            gone: start,
+        })
+    }
+
     pub fn vertex_desc(&self) -> VertexBufferDesc {
         VertexBufferDesc {
             layout: simple_layout(),

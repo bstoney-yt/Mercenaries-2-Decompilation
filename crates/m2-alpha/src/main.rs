@@ -53,6 +53,7 @@ mod action_prompt;
 mod android;
 mod autoplay;
 mod autoplay_check;
+mod beam_check;
 mod bench;
 mod binoculars;
 mod blip;
@@ -77,6 +78,7 @@ mod drops;
 mod drown_check;
 mod entrance_marker;
 mod errlog;
+mod fanfare_check;
 mod flicker;
 mod flights;
 mod flow;
@@ -84,6 +86,7 @@ mod frametimes;
 mod game;
 mod game_icon;
 mod gamehud;
+mod gps_check;
 mod grapple;
 mod gunships;
 mod halt;
@@ -95,6 +98,7 @@ mod input;
 mod jobs;
 mod jump_check;
 mod keytable;
+mod knockdown_check;
 mod ladders;
 mod loading;
 mod low_roof_check;
@@ -113,6 +117,8 @@ mod particles;
 mod path_hints;
 mod paths;
 mod pause;
+mod pda_check;
+mod pda_map;
 mod ped_panic;
 mod photo;
 mod pickup_marker;
@@ -127,15 +133,19 @@ mod reinforce;
 mod ride;
 mod ridehijack;
 mod roads;
+mod round_check;
 mod route;
 mod save;
 mod scene;
 mod scenes;
+mod sea_check;
 mod shell;
 mod shopcheck;
 mod social;
+mod soldier_round_check;
 mod sound;
 mod spans;
+mod spray_check;
 mod startup;
 mod strikes;
 mod subtitles;
@@ -145,6 +155,7 @@ mod touch;
 mod touch_break;
 mod traffic;
 mod ui;
+mod vehicle_round_check;
 mod walk_check;
 mod warmup;
 mod winch_check;
@@ -292,6 +303,15 @@ struct Options {
     /// `--exit-land-check`: she gets out of the car she drives and must
     /// land at once, whatever streams ([`exit_land_check`]).
     exit_land_check: bool,
+    /// `--sunk-exit-check`: she gets out of cars partly or wholly under
+    /// the ground and must not end up under it ([`sunk_exit_check`]).
+    sunk_exit_check: bool,
+    /// `--menu-use-check`: the use key beside a hijackable vehicle with
+    /// the support menu open, then shut ([`menu_use_check`]).
+    menu_use_check: bool,
+    /// `--crawl-exit-check`: she crawls out of her car on its side and on
+    /// its roof to a clear spot and gets up ([`crawl_exit_check`]).
+    crawl_exit_check: bool,
     /// `--no-blast-check`: a chain cannon's round (no blast) fired at a
     /// soldier ([`no_blast_check`]).
     no_blast_check: bool,
@@ -310,9 +330,42 @@ struct Options {
     /// `--ragdoll-check`: the ragdoll camera driven by a scripted look,
     /// offscreen, PASS/FAIL against the 360 ([`game::ragdoll_check`]).
     ragdoll_check: bool,
+    /// `--fanfare-check`: the contract-complete panel closed with Enter
+    /// ([`fanfare_check`]).
+    fanfare_check: bool,
+    /// `--sea-check`: the sea's foam over a flat bed, offscreen
+    /// ([`sea_check`]).
+    sea_check: bool,
+    /// `--pda-check`: the PDA's map opened, panned and zoomed with
+    /// objectives on it ([`pda_check`]).
+    pda_check: bool,
+    /// `--gps-check`: her GPS route's lines on the PDA's map
+    /// ([`gps_check`]).
+    gps_check: bool,
+    /// `--knockdown-check`: people knocked down out of the game's clips,
+    /// offscreen, against their ragdoll's limits ([`knockdown_check`]).
+    knockdown_check: bool,
+    /// `--beam-check`: a searchlight's beam by night and day, offscreen
+    /// ([`beam_check`]).
+    beam_check: bool,
+    /// `--round-check`: what is seen of guns' rounds in flight, offscreen
+    /// ([`round_check`]).
+    round_check: bool,
+    /// `--spray-check`: boats' own spray as they go over open water
+    /// ([`spray_check`]).
+    spray_check: bool,
+    /// `--soldier-round-check`: how fast soldiers' rounds and hers fly
+    /// ([`soldier_round_check`]).
+    soldier_round_check: bool,
+    /// `--vehicle-round-check`: how fast her vehicles' shells and rockets
+    /// fly, and an AI gunner's ([`vehicle_round_check`]).
+    vehicle_round_check: bool,
     /// `--binocular-check`: the binoculars driven by a scripted look and
     /// zoom, offscreen, PASS/FAIL against the 360 ([`binoculars::check`]).
     binocular_check: bool,
+    /// `--back-blast-check`: which way the RPG's back blast goes
+    /// ([`particles::back_blast_check`]).
+    back_blast_check: bool,
     /// `--camera-check <kind>`: the pad's cameras driven by a scripted
     /// stick, offscreen, PASS/FAIL against the 360 ([`camera_check`]).
     camera_check: Option<String>,
@@ -320,6 +373,10 @@ struct Options {
     /// 5.9 m off, and its flight and her health are logged against the
     /// 360's (`wreck-blast-check:` lines, [`wreck_blast_check`]).
     wreck_blast_check: bool,
+    /// `--blast-repeat-check`: the car she drives is wrecked and watched:
+    /// no explosion effect may start again or be held on it
+    /// ([`blast_repeat_check`]).
+    blast_repeat_check: bool,
     /// `--wreck-blast-at <m>`: how far from the car's middle
     /// `--wreck-blast-check` stands her.
     wreck_blast_at: Option<f32>,
@@ -371,6 +428,9 @@ struct Options {
     /// nearest tree and measure flicker ([`flicker::check`]); exits 0 on a
     /// PASS, 1 on a FAIL.
     flicker_check: bool,
+    /// `--flicker-grass`: the same, looking down at the nearest ground
+    /// clump.
+    flicker_grass: bool,
     /// With `--screenshot` on foot: give her this weapon in the
     /// launcher's place without taking it up (`--slung gl`: the crate's
     /// grenade launcher on her back while the carbine is up).
@@ -633,6 +693,8 @@ struct Options {
     /// save read and its hero up, or a new game as the `--hero`), FAIL on
     /// anything else or after [`LAUNCH_CHECK_LIMIT`].
     launch_check: bool,
+    /// `--quit-check`.
+    quit_check: bool,
     /// `--save-check <slot>`: with `--screenshot --mission`, once the
     /// scripts have run [`SAVE_CHECK_AFTER`] seconds the game is saved to
     /// that pause-menu slot in the 360's record layout, read back and its
@@ -773,6 +835,9 @@ struct Options {
     /// entrance of the nearest vehicle that has one; logs the seat she
     /// sits in and its turret camera record.
     seat_check: bool,
+    /// With `--seat-check`: stay in the gunner's seat after firing, so the
+    /// `--screenshot` is from inside it (the getting-out checks are skipped).
+    seat_stay: bool,
     /// With `--board`: how far out from the entrance she is put, metres
     /// (0.6 when not given; further, off a boat, she swims).
     board_off: Option<f32>,
@@ -1075,6 +1140,18 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
                 o.exit_land_check = true;
                 o.drive = true;
             }
+            "--sunk-exit-check" => {
+                o.sunk_exit_check = true;
+                o.drive = true;
+            }
+            "--menu-use-check" => {
+                o.menu_use_check = true;
+                o.drive = true;
+            }
+            "--crawl-exit-check" => {
+                o.crawl_exit_check = true;
+                o.drive = true;
+            }
             "--pipelines-check" => o.pipelines_check = true,
             "--pipeline-warm-check" => o.pipeline_warm_check = true,
             "--pipeline-cache-dir" => o.pipeline_cache_dir = Some(value()?.into()),
@@ -1084,7 +1161,18 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
             }
             "--fuel-check" => o.fuel_check = true,
             "--ragdoll-check" => o.ragdoll_check = true,
+            "--fanfare-check" => o.fanfare_check = true,
+            "--sea-check" => o.sea_check = true,
+            "--pda-check" => o.pda_check = true,
+            "--gps-check" => o.gps_check = true,
+            "--knockdown-check" => o.knockdown_check = true,
+            "--beam-check" => o.beam_check = true,
+            "--round-check" => o.round_check = true,
+            "--spray-check" => o.spray_check = true,
+            "--soldier-round-check" => o.soldier_round_check = true,
+            "--vehicle-round-check" => o.vehicle_round_check = true,
             "--binocular-check" => o.binocular_check = true,
+            "--back-blast-check" => o.back_blast_check = true,
             "--wreck-blast-check" => {
                 o.wreck_blast_check = true;
                 o.drive = true;
@@ -1092,6 +1180,10 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
                 // and was judged against them); `--vehicle` still picks.
                 o.vehicle
                     .get_or_insert_with(|| WRECK_BLAST_VEHICLE.to_owned());
+            }
+            "--blast-repeat-check" => {
+                o.blast_repeat_check = true;
+                o.drive = true;
             }
             "--wreck-blast-at" => {
                 o.wreck_blast_at = Some(
@@ -1219,6 +1311,7 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
                 // The M151 unless `--vehicle` names another (either order).
                 o.vehicle.get_or_insert_with(|| "m151".to_owned());
             }
+            "--seat-stay" => o.seat_stay = true,
             "--swim-check" => o.swim_check = true,
             "--touch-check" => {
                 o.touch_check = true;
@@ -1400,6 +1493,7 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
             "--pickup" => o.pickup = true,
             "--closeup" => o.closeup = true,
             "--flicker-check" => o.flicker_check = true,
+            "--flicker-grass" => o.flicker_grass = true,
             "--pda" => o.pda = true,
             "--pda-zoom" => {
                 o.pda_zoom = value()?.parse().context("--pda-zoom expects a number")?;
@@ -1586,6 +1680,7 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
             "--pause-at" => o.pause_at = Some(value()?.parse()?),
             "--new-game" => o.start = Some(flow::Start::NewGame),
             "--launch-check" => o.launch_check = true,
+            "--quit-check" => o.quit_check = true,
             "--load-check" | "--save-check-no-world" => o.load_check = true,
             "--save-check-move" => o.save_check_move = true,
             "--save-check" => {
@@ -1638,7 +1733,7 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
     }
     // Launched plainly (only where the game is, the window and settings
     // named): the whole game, as `--alpha`.
-    const PLAIN: [&str; 24] = [
+    const PLAIN: [&str; 25] = [
         "--install",
         "--config",
         "--gpu",
@@ -1660,6 +1755,7 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
         "--load-slot",
         "--hero",
         "--launch-check",
+        "--quit-check",
         // Co-op plays the whole game too.
         "--host",
         "--join",
@@ -1758,6 +1854,7 @@ const SCREENSHOT_ONLY: &[&str] = &[
     "--pipelines-check",
     "--pipeline-warm-check",
     "--flicker-check",
+    "--flicker-grass",
     "--press-support-at",
 ];
 
@@ -2268,6 +2365,80 @@ fn run(
         let pass = camera_check::run(install, kind)?;
         errlog::exit(if pass { 0 } else { 1 });
     }
+    if options.beam_check {
+        let Some(install) = &install else {
+            anyhow::bail!("--beam-check needs the game (--install)");
+        };
+        let pass = beam_check::run(install)?;
+        errlog::exit(if pass { 0 } else { 1 });
+    }
+    if options.round_check {
+        let Some(install) = &install else {
+            anyhow::bail!("--round-check needs the game (--install)");
+        };
+        let pass = round_check::run(install)?;
+        errlog::exit(if pass { 0 } else { 1 });
+    }
+    if options.soldier_round_check {
+        let Some(install) = &install else {
+            anyhow::bail!("--soldier-round-check needs the game (--install)");
+        };
+        let pass = soldier_round_check::run(install)?;
+        errlog::exit(if pass { 0 } else { 1 });
+    }
+    if options.vehicle_round_check {
+        let Some(install) = &install else {
+            anyhow::bail!("--vehicle-round-check needs the game (--install)");
+        };
+        let pass = vehicle_round_check::run(install)?;
+        errlog::exit(if pass { 0 } else { 1 });
+    }
+    if options.fanfare_check {
+        let Some(install) = &install else {
+            anyhow::bail!("--fanfare-check needs the game (--install)");
+        };
+        errlog::exit(if fanfare_check::run(install) { 0 } else { 1 });
+    }
+    if options.sea_check {
+        let Some(install) = &install else {
+            anyhow::bail!("--sea-check needs the game (--install)");
+        };
+        let pass = sea_check::run(install)?;
+        errlog::exit(if pass { 0 } else { 1 });
+    }
+    if options.pda_check {
+        let Some(install) = &install else {
+            anyhow::bail!("--pda-check needs the game (--install)");
+        };
+        errlog::exit(if pda_check::run(install) { 0 } else { 1 });
+    }
+    if options.gps_check {
+        let Some(install) = &install else {
+            anyhow::bail!("--gps-check needs the game (--install)");
+        };
+        errlog::exit(if gps_check::run(install) { 0 } else { 1 });
+    }
+    if options.spray_check {
+        let Some(install) = &install else {
+            anyhow::bail!("--spray-check needs the game (--install)");
+        };
+        let pass = spray_check::run(install)?;
+        errlog::exit(if pass { 0 } else { 1 });
+    }
+    if options.knockdown_check {
+        let Some(install) = &install else {
+            anyhow::bail!("--knockdown-check needs the game (--install)");
+        };
+        let pass = knockdown_check::run(install)?;
+        errlog::exit(if pass { 0 } else { 1 });
+    }
+    if options.back_blast_check {
+        let Some(install) = &install else {
+            anyhow::bail!("--back-blast-check needs the game (--install)");
+        };
+        let pass = particles::back_blast_check(install)?;
+        errlog::exit(if pass { 0 } else { 1 });
+    }
     // No models named: the island (or, without an install, Jennifer's
     // grid, which shows only the ground).
     let gait = options.gait.unwrap_or(Gait::Idle);
@@ -2352,43 +2523,30 @@ fn run(
         support: options.support.clone(),
         alpha: options.alpha,
         no_boot: options.no_boot,
-        to_front_end: options.to_front_end,
         skip_mode_off: options.skip_mode_off,
         script_join: options.script_join,
         skip_to: options.skip_to.clone(),
         guns: options.guns.clone(),
-        load: options.load.clone(),
-        load_at: options.load_at,
-        pause_at: options.pause_at,
+        once: Once {
+            load: options.load.clone(),
+            start: options.start,
+            start_save: None,
+            load_at: options.load_at,
+            pause_at: options.pause_at,
+            to_front_end: options.to_front_end,
+        },
         newgame_cover_check: options.newgame_cover_check,
-        start: options.start,
         launch_check: options.launch_check,
-        successor: None,
+        quit_check: options.quit_check.then(QuitCheck::default),
         state: None,
         error: None,
     };
     event_loop.run_app(&mut app)?;
-    let successor = app.successor.take();
     let error = app.error.take();
-    // The window, the world and the GPU go before waiting.
     drop(app);
-    if let Some(child) = successor {
-        wait_for_successor(child);
-    }
     match error {
         Some(e) => Err(e),
         None => Ok(()),
-    }
-}
-
-/// Waits for the alpha started again in this one's place. Started from a
-/// console (the launcher's), it shares that console, which closes, taking
-/// it with it, once the process the console was opened for (this one)
-/// ends: so this one stays, windowless, until it is done.
-fn wait_for_successor(mut child: std::process::Child) {
-    match child.wait() {
-        Ok(status) => eprintln!("quit: the beta started again ended ({status})"),
-        Err(e) => eprintln!("quit: could not wait for the beta started again: {e}"),
     }
 }
 
@@ -3148,80 +3306,6 @@ fn save_check(game: &Game, link: &mission::MissionLink, slot: u32) -> bool {
     );
     eprintln!("save-check: {}", if ok { "PASS" } else { "FAIL" });
     ok
-}
-
-/// The launch's arguments `args` with `--load save` in place of any
-/// `--load` they had, and without `--load-at` (which would load again).
-fn args_loading(args: impl IntoIterator<Item = String>, save: &std::path::Path) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut args = args.into_iter();
-    while let Some(a) = args.next() {
-        if a == "--load" || a == "--load-at" || a == "--load-slot" {
-            args.next();
-        } else if a == "--new-game" {
-        } else {
-            out.push(a);
-        }
-    }
-    out.extend(["--load".to_owned(), save.display().to_string()]);
-    out
-}
-
-/// The launch's arguments `args` to start again at the front end: without
-/// any `--load`, with `--to-front-end`.
-fn args_front_end(args: impl IntoIterator<Item = String>) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut args = args.into_iter();
-    while let Some(a) = args.next() {
-        match a.as_str() {
-            "--load" | "--load-slot" => {
-                args.next();
-            }
-            "--to-front-end" | "--new-game" => {}
-            _ => out.push(a),
-        }
-    }
-    out.push("--to-front-end".to_owned());
-    out
-}
-
-/// Starts the alpha again at its front end, as the game goes back to its
-/// main menu (the pause menu's Quit). The caller then closes and waits for
-/// it ([`wait_for_successor`]).
-fn relaunch_front_end() -> Option<std::process::Child> {
-    let args = args_front_end(std::env::args().skip(1));
-    match std::env::current_exe()
-        .and_then(|exe| std::process::Command::new(exe).args(&args).spawn())
-    {
-        Ok(child) => {
-            eprintln!("quit: started again at the front end");
-            Some(child)
-        }
-        Err(e) => {
-            eprintln!("quit: could not start again: {e}");
-            None
-        }
-    }
-}
-
-/// Starts the alpha again as it was launched, from the save at `save`
-/// (`--load`): loading a save with the scripts' data starts the world
-/// and the scripts afresh, as the game does. The caller then closes and
-/// waits for it ([`wait_for_successor`]).
-fn relaunch(save: &std::path::Path) -> Option<std::process::Child> {
-    let args = args_loading(std::env::args().skip(1), save);
-    match std::env::current_exe()
-        .and_then(|exe| std::process::Command::new(exe).args(&args).spawn())
-    {
-        Ok(child) => {
-            eprintln!("load: started again with --load {}", save.display());
-            Some(child)
-        }
-        Err(e) => {
-            eprintln!("load: could not start again: {e}");
-            None
-        }
-    }
 }
 
 fn hud_info(
@@ -4636,8 +4720,9 @@ fn screenshot_scene(
             eprintln!("behind: {line}");
         }
     }
-    if options.flicker_check {
-        let ok = flicker::check(&mut backend, &mut game, fov, aspect, out)?;
+    if options.flicker_check || options.flicker_grass {
+        let grass = options.flicker_grass;
+        let ok = flicker::check(&mut backend, &mut game, fov, aspect, out, grass)?;
         errlog::exit(if ok { 0 } else { 1 });
     }
     if let (Some(reach), Some(link)) = (options.mission_look, &link) {
@@ -4765,10 +4850,7 @@ fn screenshot_scene(
                 );
             }
             if news.quit {
-                eprintln!(
-                    "pause: Quit: the beta would start again with {:?}",
-                    args_front_end(std::env::args().skip(1))
-                );
+                eprintln!("pause: Quit: play would go back to the front end");
             }
             if news != pause::News::default() {
                 eprintln!("pause news: {news:?}");
@@ -6612,6 +6694,7 @@ fn mission_for_screenshot(
                     if contract.as_ref().map(|c| &c.0) != back_since.as_ref().map(|b| &b.0) {
                         back_since = None;
                     }
+                    a.contract_changed(contract.is_some());
                     on_contract = contract;
                 }
                 if let Some((name, at)) = &back_since
@@ -7473,6 +7556,7 @@ fn mission_for_screenshot(
                 if !h.loading()
                     && on_foot
                     && intent.use_pressed
+                    && !game.support.keeps_keys()
                     && hijack_use.is_none_or(|u| i > u + (3.0 / tick) as u32)
                     && let Some((label, d)) = near(&*game)
                 {
@@ -7597,7 +7681,8 @@ fn mission_for_screenshot(
         lap.mark("loop: late hud");
         // After the contract (--after-contract) the game's HUD runs too:
         // the flow waits on its fanfare closing.
-        let boxed_now = options.dialog_shots && (late_hud.is_some() || link.dialog_open());
+        let boxed_now = (options.dialog_shots || options.dialog_keys.is_some())
+            && (late_hud.is_some() || link.dialog_open());
         if options.hud_play || contract_done.is_some() || boxed_now {
             let (hud, settings) = late_hud.get_or_insert_with(|| {
                 let mut hud = ui::Hud::new();
@@ -7614,6 +7699,7 @@ fn mission_for_screenshot(
             // She presses Enter every four seconds, as a player would to
             // close the contract's fanfare.
             if i % (4.0 / tick).round() as u32 == 0
+                && (options.dialog_keys.is_none() || !link.dialog_open())
                 && (options.store_keys.is_empty() || store_up == 0.0)
                 && (contract_done.is_some() || !options.hud_play)
             {
@@ -8839,6 +8925,92 @@ fn people_watch(game: &Game, second: usize) {
         counts.join(", "),
         near.join("; ")
     );
+}
+
+/// `--menu-use-check` (it turns on `--drive`): beside a hijackable vehicle
+/// with her support menu open she presses the use key, as a player does;
+/// then the same with it shut. `PASS` when the first press takes the
+/// menu's item and starts no hijack and the second starts it; else
+/// `FAIL`. Before (2026-12-17) the first started the hijack.
+fn menu_use_check(
+    backend: &mut WgpuBackend,
+    game: &mut Game,
+    install: &Install,
+    options: &Options,
+    tick: f32,
+) -> anyhow::Result<()> {
+    let mut hijacks = hijack::Hijacks::start(install, options.hijack_crew.clone());
+    let mut input = Input::default();
+    let config = Config::default();
+    let waited = Instant::now();
+    while hijacks.loading() && waited.elapsed() < Duration::from_secs(120) {
+        hijacks.tick(game, &mut input, tick);
+        game.step(Intent::default(), tick);
+    }
+    let beside = hijack::beside(game, &mut hijacks, options.vehicle.as_deref());
+    let mut steps = |game: &mut Game, hijacks: &mut hijack::Hijacks, keys: &[Action], n: u32| {
+        for &k in keys {
+            input.button(k, true);
+            input.button(k, false);
+        }
+        for _ in 0..n {
+            hijacks.tick(game, &mut input, tick);
+            game.tick(&mut input, &config.camera, false, tick);
+        }
+    };
+    // Put there, she is held until the world round her has streamed in,
+    // which takes as long as the loads do (and only goes on while the
+    // scene is updated); until she lands her menu doesn't open. So:
+    // landed, with the hijack's prompt up.
+    let landed = |game: &Game| game.scene.player.as_ref().is_some_and(|p| p.landed);
+    let (waited, mut held) = (Instant::now(), 0);
+    while !(landed(game) && hijacks.view().is_some()) && waited.elapsed() < Duration::from_secs(60)
+    {
+        let focus = game.focus();
+        game.scene.update(backend, focus)?;
+        steps(game, &mut hijacks, &[], 1);
+        held += 1;
+    }
+    eprintln!("menu-use-check: landed beside it after {held} ticks");
+    if !landed(game) {
+        let state = game.scene.player.as_ref().map(|p| p.landing_state());
+        eprintln!(
+            "menu-use-check: FAIL she never landed: {}",
+            state.unwrap_or_default()
+        );
+        return Ok(());
+    }
+    let (Some(i), Some(_)) = (beside, hijacks.view()) else {
+        eprintln!("menu-use-check: FAIL no hijack in her reach");
+        return Ok(());
+    };
+    game.support.grant(support::Kind::SatelliteBomb, 1, None);
+    let menu = Intent {
+        trigger: combat::Trigger {
+            support: true,
+            ..Default::default()
+        },
+        ..Intent::default()
+    };
+    game.step(menu, tick);
+    steps(game, &mut hijacks, &[], 5);
+    let opened = game.support.phase == support::Phase::Menu;
+    steps(game, &mut hijacks, &[Action::Use], 5);
+    let (early, taken) = (
+        hijacks.running(),
+        game.support.phase != support::Phase::Menu,
+    );
+    steps(game, &mut hijacks, &[Action::Rifle], 30);
+    let shut = game.support.phase == support::Phase::Idle;
+    steps(game, &mut hijacks, &[Action::Use], 5);
+    let started = hijacks.running();
+    let ok = opened && !early && taken && shut && started;
+    eprintln!(
+        "menu-use-check: beside the {}: menu open {opened}; use with it open: item taken {taken}, hijack started {early}; menu shut {shut}; use with it shut: hijack started {started}",
+        game.scene.vehicles[i].spec.label
+    );
+    eprintln!("menu-use-check: {}", if ok { "PASS" } else { "FAIL" });
+    Ok(())
 }
 
 /// With `--screenshot --drive --hijack`: puts her beside the nearest
@@ -10074,6 +10246,10 @@ fn drive_for_screenshot(
         wreck_blast_check(game, tick, options.wreck_blast_at);
         return Ok(());
     }
+    if options.blast_repeat_check {
+        blast_repeat_check(game, tick);
+        return Ok(());
+    }
     let label = game
         .scene
         .player
@@ -10464,6 +10640,23 @@ fn drive_for_screenshot(
         exit_land_check(game, tick);
         return Ok(());
     }
+    if options.sunk_exit_check {
+        sunk_exit_check(game, tick);
+        return Ok(());
+    }
+    if options.menu_use_check {
+        let Some(install) = &install else {
+            anyhow::bail!("--menu-use-check needs the game (--install)");
+        };
+        return menu_use_check(backend, game, install, options, tick);
+    }
+    if options.crawl_exit_check {
+        let Some(install) = &install else {
+            anyhow::bail!("--crawl-exit-check needs the game (--install)");
+        };
+        crawl_exit_check(game, install, tick);
+        return Ok(());
+    }
     if options.no_blast_check {
         no_blast_check(game, tick);
         return Ok(());
@@ -10596,7 +10789,7 @@ fn board_for_check(game: &mut Game, options: &Options, tick: f32) -> anyhow::Res
         return Ok(());
     };
     if options.seat_check {
-        seat_check(game, tick, i);
+        seat_check(game, tick, i, options.seat_stay);
         return Ok(());
     }
     board_pressed(game, options, tick, i, at)
@@ -10624,7 +10817,7 @@ const M151_GUNNER: (u32, m2_engine::seats::SeatCamera) = (
 /// her seat, its turret and camera record; the use key with getting out
 /// locked, then unlocked. Prints `seat-check: PASS ...` or `FAIL ...` for
 /// each and `seat-check: RESULT PASS` when all pass.
-fn seat_check(game: &mut Game, tick: f32, i: usize) {
+fn seat_check(game: &mut Game, tick: f32, i: usize, stay: bool) {
     let mut ok = true;
     let mut check = |pass: bool, what: String| {
         ok &= pass;
@@ -10691,6 +10884,59 @@ fn seat_check(game: &mut Game, tick: f32, i: usize) {
         want_seat.camera.is_some(),
         format!("seat {:08x} has its CameraTurret record", want_seat.name),
     );
+    // Her seat's weapons' own models are loaded to stand at their
+    // hardpoints ([`m2_engine::weapons::mount_models`]).
+    let mounts = m2_engine::weapons::mount_models(&game.scene.vehicles[i].spec.armed);
+    let loaded = mounts
+        .iter()
+        .filter(|(_, m)| game.scene.arsenal.by_model.contains_key(m))
+        .count();
+    eprintln!(
+        "seat-check: weapon models at hardpoints {:x?}, {loaded} loaded",
+        mounts
+    );
+    if !mounts.is_empty() {
+        check(
+            loaded == mounts.len(),
+            format!("{loaded} of {} mounted weapon models loaded", mounts.len()),
+        );
+    }
+    // A second of fire from her seat: its gun's counter goes down by the
+    // rounds it fired (one a shot, `Gun_ShotLoop` 0x82283A10).
+    let rounds = |g: &Game| {
+        g.scene.vehicles[i]
+            .seat_rounds(g.combat.seat, g.combat.vehicle_gun)
+            .map(|(w, n)| (w.name.clone(), n, w.clip, w.rate_of_fire))
+    };
+    let before = rounds(game);
+    let fire = Intent {
+        trigger: combat::Trigger {
+            fire: true,
+            ..combat::Trigger::default()
+        },
+        ..Intent::default()
+    };
+    let mut held = 0.0;
+    while held < 1.0 {
+        game.step(fire, tick);
+        held += tick;
+    }
+    let after = rounds(game);
+    eprintln!("seat-check: her seat's gun before {before:?}, after 1 s of fire {after:?}");
+    if let (Some((name, b, clip, rate)), Some((_, a, _, _))) = (&before, &after) {
+        check(
+            *b == *clip && *a < *b && (*b - *a) as f32 <= rate / 60.0 + 1.0,
+            format!(
+                "{name}: {b} of {clip} rounds, {a} after 1 s ({} fired, at most {:.1} at {rate} a minute)",
+                b - a,
+                rate / 60.0 + 1.0
+            ),
+        );
+    }
+    if stay {
+        eprintln!("seat-check: RESULT {}", if ok { "PASS" } else { "FAIL" });
+        return;
+    }
     if label.to_ascii_lowercase().contains("m151") {
         check(
             want_seat.name == M151_GUNNER.0 && want_seat.camera == Some(M151_GUNNER.1),
@@ -11094,10 +11340,23 @@ fn board_pressed(
         .zip(start)
         .map(|(a, b)| a.distance(b));
     eprintln!("board: 4 s on the pedal moved it {moved:.2?} m");
-    game.step(use_key, tick);
-    for _ in 0..120 {
-        game.step(Intent::default(), tick);
+    // Out, she is drawn from the first frame on (not landed she is not).
+    let (mut out, mut unseen) = (0, 0);
+    for k in 0..240 {
+        game.step(if k == 0 { use_key } else { Intent::default() }, tick);
+        if let Some(p) = game.scene.player.as_ref().filter(|p| p.driving.is_none()) {
+            out += 1;
+            unseen += u32::from(!p.landed);
+        }
     }
+    eprintln!(
+        "board: out-check: {} {unseen} of {out} frames out of the vehicle without her",
+        if out > 0 && unseen == 0 {
+            "PASS"
+        } else {
+            "FAIL"
+        }
+    );
     if let (Some(p), Some(w)) = (&game.scene.player, &game.scene.world)
         && let Some(at) = game.scene.vehicles[i]
             .id
@@ -11168,7 +11427,12 @@ fn describe_vehicle_fire(game: &Game) {
                 .filter(|(what, ..)| *what == combat::Flying::Rocket)
                 .count()
         ),
-        (Some(m), _, None) => eprintln!("drive: fire: muzzle {m:.2}, but no flash"),
+        // The game's own flash leaves none of the alpha's to place.
+        (Some(m), _, None) => eprintln!(
+            "drive: fire: muzzle {m:.2} on the model; {} of the game's flashes; {} shells",
+            game.combat.flashes.0,
+            game.combat.shells()
+        ),
         (Some(m), None, _) => eprintln!("drive: fire: muzzle {m:.2}, vehicle not placed"),
     }
 }
@@ -13368,6 +13632,126 @@ fn wreck_at_spot(game: &mut Game, id: m2_engine::VehicleId, label: &str, tick: f
     true
 }
 
+/// How long `--blast-repeat-check` lets a wreck's own blasts go on, s, and
+/// how long it then watches, s; how near the wreck it looks, m; and how
+/// far off she stands, m.
+const REPEAT_SETTLE: f32 = 5.0;
+const REPEAT_WATCH: f32 = 40.0;
+const REPEAT_REACH: f32 = 15.0;
+const REPEAT_STAND: f32 = 25.0;
+
+/// `--blast-repeat-check` (it turns on `--drive`): the car she drives is
+/// wrecked with her [`REPEAT_STAND`] m off. `PASS` when its wreck shows an
+/// explosion, and then none starts again or is held within
+/// [`REPEAT_REACH`] m of it over [`REPEAT_WATCH`] s from
+/// [`REPEAT_SETTLE`] s on (playtest 2026-12-17: cars went up over and
+/// over); else `FAIL` with which.
+fn blast_repeat_check(game: &mut Game, tick: f32) {
+    use m2_math::glam::Vec3;
+    let Some(i) = game.scene.player.as_ref().and_then(|p| p.driving) else {
+        eprintln!("blast-repeat-check: FAIL she drives nothing");
+        return;
+    };
+    let middle = |game: &Game| {
+        let v = &game.scene.vehicles[i];
+        let m = game
+            .scene
+            .world
+            .as_ref()?
+            .physics
+            .vehicle_transform(v.id?)?;
+        let (lo, hi) = v.spec.bounds;
+        Some((
+            m.transform_point3((lo + hi) * 0.5),
+            m.x_axis.truncate().normalize_or(Vec3::X),
+        ))
+    };
+    let Some((start, side)) = middle(game) else {
+        eprintln!("blast-repeat-check: FAIL her vehicle has no body");
+        return;
+    };
+    let explosions = match (game.scene.particles.as_ref(), game.scene.world.as_ref()) {
+        (Some(p), Some(w)) => p.explosion_effects(&w.index.template_db),
+        _ => {
+            eprintln!("blast-repeat-check: FAIL no particles");
+            return;
+        }
+    };
+    if let (Some(world), Some(p)) = (game.scene.world.as_ref(), game.scene.player.as_mut()) {
+        game::get_out(&world.physics, &game.scene.vehicles[i], None, p);
+        p.step_out_at(&world.physics, start + side * REPEAT_STAND);
+    }
+    game.ride = None;
+    game.on_foot = true;
+    for _ in 0..(2.0 / tick) as u32 {
+        game.step(Intent::default(), tick);
+    }
+    game.combat.max_hp = 10_000.0;
+    game.combat.hp = 10_000.0;
+    eprintln!(
+        "blast-repeat-check: the {} at {start:.1}, {} explosion effects known",
+        game.scene.vehicles[i].spec.label,
+        explosions.len()
+    );
+    game.combat.wreck_now(i);
+    // Each explosion effect's starts while the wreck's own go on, its
+    // starts after, its steps held after, and the last time seen so.
+    let mut seen: std::collections::BTreeMap<u32, (u32, u32, u32, f32)> = Default::default();
+    for k in 0..((REPEAT_SETTLE + REPEAT_WATCH) / tick) as u32 {
+        game.step(Intent::default(), tick);
+        let t = (k + 1) as f32 * tick;
+        let (Some((at, _)), Some(p)) = (middle(game), game.scene.particles.as_ref()) else {
+            eprintln!("blast-repeat-check: FAIL the wreck was gone after {t:.1} s");
+            return;
+        };
+        for (h, held, age) in p.near(at, REPEAT_REACH) {
+            if !explosions.contains_key(&h) {
+                continue;
+            }
+            let s = seen.entry(h).or_default();
+            let started = age <= tick * 1.5;
+            if t <= REPEAT_SETTLE {
+                s.0 += u32::from(started);
+            } else {
+                s.1 += u32::from(started);
+                s.2 += u32::from(held);
+                if started || held {
+                    s.3 = t;
+                }
+            }
+        }
+    }
+    for (h, (first, again, held, last)) in &seen {
+        eprintln!(
+            "blast-repeat-check: {} ({h:08x}): {first} starts at first, {again} after {REPEAT_SETTLE} s, held {:.1} s, last {last:.1} s",
+            explosions[h],
+            *held as f32 * tick
+        );
+    }
+    let left = middle(game)
+        .zip(game.scene.particles.as_ref())
+        .map_or((0, 0), |((at, _), p)| {
+            p.near(at, REPEAT_REACH)
+                .fold((0, 0), |(n, h), (_, held, _)| {
+                    (n + 1, h + usize::from(held))
+                })
+        });
+    eprintln!(
+        "blast-repeat-check: at the end {} effects run by the wreck, {} of them held",
+        left.0, left.1
+    );
+    let repeats = seen.values().filter(|s| s.1 > 0 || s.2 > 0).count();
+    if !game.scene.vehicles[i].wrecked {
+        eprintln!("blast-repeat-check: FAIL the car was not wrecked");
+    } else if seen.values().all(|s| s.0 == 0) {
+        eprintln!("blast-repeat-check: FAIL its wreck showed no explosion");
+    } else if repeats > 0 {
+        eprintln!("blast-repeat-check: FAIL {repeats} explosion effects went on or started again");
+    } else {
+        eprintln!("blast-repeat-check: PASS no explosion repeated in {REPEAT_WATCH} s");
+    }
+}
+
 /// Xenia's car death launch (phys8a, Phoenix 0x40005ED5, counter c69):
 /// the rebuilt body's change of speed, applied at once in the death
 /// frame, `10 x normalize(rx, 4, rz)` plus 2 square to it: |10.198| =
@@ -13546,8 +13930,8 @@ fn wreck_blast_check(game: &mut Game, tick: f32, at: Option<f32>) {
         // once ([`crate::player::Player::step_out_at`]; q728d: put down by
         // `drop_at`, she waited on the whole world's streaming, which
         // never stopped).
-        if let Some(p) = game.scene.player.as_mut() {
-            p.step_out_at(start + way * at.unwrap_or(5.9));
+        if let (Some(w), Some(p)) = (game.scene.world.as_ref(), game.scene.player.as_mut()) {
+            p.step_out_at(&w.physics, start + way * at.unwrap_or(5.9));
         }
         for _ in 0..(6.0 / tick) as u32 {
             if game.scene.player.as_ref().is_some_and(|p| p.landed) {
@@ -13919,6 +14303,186 @@ fn exit_land_check(game: &mut Game, tick: f32) {
                 .as_ref()
                 .map_or("no player".to_owned(), |p| p.landing_state())
         ),
+    }
+}
+
+/// `--sunk-exit-check` (it turns on `--drive`): the car she drives is put
+/// upright, on its side and on its roof with its middle 0.5 m over, level
+/// with and 0.5, 1.5 and 3 m under the terrain where it stands; she gets
+/// out of each as the game gets her out ([`game::get_out`]) and is played
+/// for 2 s. `PASS` when she is never more than 0.6 m under the terrain
+/// ([`m2_engine::seats::SPOT_RISE`]) and ends landed; else `FAIL` with the
+/// cases (JetCon001, 2026-12-17: out of a jeep sunk on its side, the exit
+/// 0.5 m under the sea bed, she fell under the world).
+fn sunk_exit_check(game: &mut Game, tick: f32) {
+    use m2_math::glam::{Quat, Vec3};
+    let Some(i) = game.scene.player.as_ref().and_then(|p| p.driving) else {
+        eprintln!("sunk-exit-check: FAIL she drives nothing");
+        return;
+    };
+    let spot = game.scene.vehicles[i].id.zip(game.scene.world.as_ref());
+    let Some((id, start)) =
+        spot.and_then(|(id, w)| Some((id, w.physics.vehicle_transform(id)?.w_axis.truncate())))
+    else {
+        eprintln!("sunk-exit-check: FAIL her vehicle has no body");
+        return;
+    };
+    let mut fails = 0;
+    for (way, roll) in [
+        ("upright", 0.0),
+        ("on its side", std::f32::consts::FRAC_PI_2),
+        ("on its roof", std::f32::consts::PI),
+    ] {
+        for depth in [-0.5f32, 0.0, 0.5, 1.5, 3.0] {
+            if let Some(w) = game.scene.world.as_mut() {
+                let ground = w.physics.terrain_height(start.x, start.z);
+                let at = start.with_y(ground.unwrap_or(start.y) - depth);
+                w.physics.place_vehicle(id, at, Quat::from_rotation_z(roll));
+            }
+            if let (Some(world), Some(p)) = (game.scene.world.as_ref(), game.scene.player.as_mut())
+            {
+                p.driving = Some(i);
+                game::get_out(&world.physics, &game.scene.vehicles[i], None, p);
+            }
+            game.ride = None;
+            game.on_foot = true;
+            let (mut under, mut landed) = (f32::NEG_INFINITY, false);
+            for _ in 0..(2.0 / tick) as u32 {
+                // The car is held where it is, not thrown up out of the
+                // ground at her.
+                if let Some(w) = game.scene.world.as_mut() {
+                    w.physics.set_vehicle_velocity(id, Vec3::ZERO);
+                }
+                game.step(Intent::default(), tick);
+                let (Some(w), Some(p)) = (&game.scene.world, &game.scene.player) else {
+                    continue;
+                };
+                let at = p.character.position;
+                if let Some(t) = w.physics.terrain_height(at.x, at.z) {
+                    under = under.max(t - at.y);
+                }
+                landed = p.landed && p.character.grounded;
+            }
+            let bad = under > m2_engine::seats::SPOT_RISE || !landed;
+            fails += usize::from(bad);
+            eprintln!(
+                "sunk-exit-check: {way}, {depth:.1} m under: she was at most {under:.2} m under the ground, landed {landed}{}",
+                if bad { " (bad)" } else { "" }
+            );
+        }
+    }
+    if fails == 0 {
+        eprintln!("sunk-exit-check: PASS");
+    } else {
+        eprintln!("sunk-exit-check: FAIL {fails} of 15 cases");
+    }
+}
+
+/// `--crawl-exit-check` (it turns on `--drive`): the car she drives is
+/// put on its left side, its right side and its roof, left to lie for a
+/// second, and the use key pressed. `PASS` when each time she slides out
+/// at [`m2_engine::seats::CRAWL_SPEED`], is out where the slide ends with
+/// her capsule clear of everything and her feet on the ground, and is up
+/// with her controls back 3 s after; else `FAIL`. Before (2026-12-17) she
+/// was put by her door at once.
+fn crawl_exit_check(game: &mut Game, install: &Install, tick: f32) {
+    use m2_engine::seats::CRAWL_SPEED;
+    use m2_math::glam::{Quat, Vec3};
+    use std::f32::consts::{FRAC_PI_2, PI};
+    let start = game.scene.player.as_ref().and_then(|p| p.driving);
+    let start = start.and_then(|i| {
+        let id = game.scene.vehicles[i].id?;
+        let w = game.scene.world.as_ref()?;
+        Some((i, id, w.physics.vehicle_transform(id)?.w_axis.truncate()))
+    });
+    let Some((i, id, start)) = start else {
+        eprintln!("crawl-exit-check: FAIL she drives nothing");
+        return;
+    };
+    let mut h = hijack::Hijacks::start(install, None);
+    let mut input = Input::default();
+    let waited = Instant::now();
+    while h.loading() && waited.elapsed() < Duration::from_secs(120) {
+        h.tick(game, &mut input, tick);
+        game.step(Intent::default(), tick);
+    }
+    let mut fails = 0;
+    for (way, roll) in [
+        ("on its left side", FRAC_PI_2),
+        ("on its right side", -FRAC_PI_2),
+        ("on its roof", PI),
+    ] {
+        if let (Some(w), Some(p)) = (game.scene.world.as_mut(), game.scene.player.as_mut()) {
+            let ground = w.physics.terrain_height(start.x, start.z);
+            let at = start.with_y(ground.unwrap_or(start.y) + 1.2);
+            w.physics.place_vehicle(id, at, Quat::from_rotation_z(roll));
+            p.driving = Some(i);
+        }
+        game.on_foot = true;
+        let mut step = |game: &mut Game, intent: Intent| {
+            h.tick(game, &mut input, tick);
+            game.step(intent, tick);
+            h.seat(game, tick);
+        };
+        for _ in 0..(1.5 / tick) as u32 {
+            step(game, Intent::default());
+        }
+        let press = Intent {
+            use_pressed: true,
+            ..Intent::default()
+        };
+        step(game, press);
+        let slide = game.boarding.as_ref().and_then(|b| b.crawl);
+        let mut slid = 0.0;
+        while game.boarding.is_some() && slid < 10.0 {
+            step(game, Intent::default());
+            slid += tick;
+        }
+        let her = |game: &Game| {
+            let p = game.scene.player.as_ref()?;
+            Some((p.character.position, p.driving.is_none(), p.down))
+        };
+        let out = her(game);
+        let (r, low, high) = game::EXIT_CAPSULE;
+        let clear = out.zip(game.scene.world.as_ref()).is_some_and(|(o, w)| {
+            !w.physics
+                .capsule_blocked_past(o.0, o.0, r, (low, high), None)
+        });
+        let mut rose = 0.0;
+        for _ in 0..(3.0 / tick) as u32 {
+            step(game, Intent::default());
+            if her(game).is_some_and(|o| o.2) {
+                rose += tick;
+            }
+        }
+        let up = her(game);
+        let grounded = game
+            .scene
+            .player
+            .as_ref()
+            .is_some_and(|p| p.landed && p.character.grounded);
+        let length = slide.map_or(0.0, |s| s.from.distance(s.to));
+        let ok = slide.is_some()
+            && (slid - length / CRAWL_SPEED).abs() < 0.1
+            && out.zip(slide).is_some_and(|(o, s)| {
+                o.1 && (o.0 - s.to).with_y(0.0).length() < 0.3 && (o.0.y - s.to.y).abs() < 0.5
+            })
+            && clear
+            && grounded
+            && rose > 0.0
+            && up.is_some_and(|u| !u.2);
+        fails += usize::from(!ok);
+        let off = out.map_or(Vec3::ZERO, |o| o.0 - start);
+        eprintln!(
+            "crawl-exit-check: {way}: crawled {length:.2} m in {slid:.2} s, out {off:.1} from where it stood, clear {clear}, on her feet {grounded}, got up in {rose:.2} s, up 3 s after {}{}",
+            up.is_some_and(|u| !u.2),
+            if ok { "" } else { " (bad)" }
+        );
+    }
+    if fails == 0 {
+        eprintln!("crawl-exit-check: PASS");
+    } else {
+        eprintln!("crawl-exit-check: FAIL {fails} of 3 cases");
     }
 }
 
@@ -15213,12 +15777,14 @@ struct Running {
     cheat_code: cheats::CodeWatch,
     /// The code was typed: the cheat menu comes up on the next frame.
     cheat_typed: bool,
-    /// A load asked to start the scripts again from this save: the alpha
-    /// starts afresh with it ([`relaunch`]).
-    relaunch: Option<std::path::PathBuf>,
-    /// The pause menu's Quit: the alpha starts again at its front end
-    /// ([`relaunch_front_end`]).
-    to_front_end: bool,
+    /// Play is to start again ([`App::start_again`]): the pause menu's
+    /// Quit, or a load that starts the scripts again.
+    again: Option<Again>,
+    /// The save play starts from once the front end is up
+    /// ([`Once::start_save`]).
+    start_save: Option<PathBuf>,
+    /// `--quit-check`, as far as it is ([`QuitCheck`]).
+    quit_check: Option<QuitCheck>,
     /// A menu is up and the world's sounds are held ([`m2_engine::Mixer::hold`]).
     sound_held: bool,
     /// When to load the player's own save as the pause menu does (`--load-at`):
@@ -15278,8 +15844,6 @@ struct App {
     /// `no_boot`), front end, the scripts' movies.
     alpha: bool,
     no_boot: bool,
-    /// Start at the front end, without the boot movies (`--to-front-end`).
-    to_front_end: bool,
     /// End the scripts' skip mode after their start (unless
     /// `--skip-mode-on`).
     skip_mode_off: bool,
@@ -15290,26 +15854,100 @@ struct App {
     skip_to: Option<(String, bool)>,
     /// Weapons to start with (`--gun`).
     guns: Vec<String>,
-    /// A save to start from (`--load`).
-    load: Option<save::SaveGame>,
-    /// Seconds into play to load the player's own save (`--load-at`).
-    load_at: Option<f32>,
-    pause_at: Option<f32>,
+    once: Once,
     /// `--newgame-cover-check`.
     newgame_cover_check: bool,
-    /// `--new-game` or `--load-slot`.
-    start: Option<flow::Start>,
     /// `--launch-check`.
     launch_check: bool,
-    /// The alpha started again (the pause menu's Quit, loading a save),
-    /// which this one waits for once its window is closed.
-    successor: Option<std::process::Child>,
+    /// `--quit-check`.
+    quit_check: Option<QuitCheck>,
     state: Option<Running>,
     error: Option<anyhow::Error>,
 }
 
+/// What the launch asked for that is done once: play started again in the
+/// same window ([`App::start_again`]) doesn't do it again.
+#[derive(Clone, Debug, Default)]
+struct Once {
+    /// A save to start from (`--load`).
+    load: Option<save::SaveGame>,
+    /// `--new-game` or `--load-slot`.
+    start: Option<flow::Start>,
+    /// A save loaded in play, which play starts from once the front end is
+    /// up, as from its Load Game.
+    start_save: Option<PathBuf>,
+    /// Seconds into play to load the player's own save (`--load-at`).
+    load_at: Option<f32>,
+    pause_at: Option<f32>,
+    /// Start at the front end, without the boot movies (`--to-front-end`).
+    to_front_end: bool,
+}
+
+impl Once {
+    /// What is asked of the next start for `what`, `menus` if the game has
+    /// its front end.
+    fn again(&mut self, what: &Again, menus: bool) {
+        *self = Self {
+            to_front_end: menus,
+            ..Self::default()
+        };
+        match what {
+            Again::Save(path) if menus => self.start_save = Some(path.clone()),
+            Again::Save(path) => match save::SaveGame::read(path) {
+                Ok(s) => self.load = Some(s),
+                Err(e) => eprintln!("load: could not load: {e:#}"),
+            },
+            Again::FrontEnd => {}
+        }
+    }
+}
+
+/// Why play starts again ([`App::start_again`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Again {
+    /// The pause menu's Quit: the game goes back to its main menu.
+    FrontEnd,
+    /// Loading a save with the scripts' data starts the world and the
+    /// scripts afresh, as the game does.
+    Save(PathBuf),
+}
+
+/// `--quit-check`: play, Quit, the front end, play again and Quit once
+/// more, then play, save and load that save, all in the one window.
+#[derive(Clone, Copy, Debug)]
+struct QuitCheck {
+    /// Quits taken so far.
+    quits: u32,
+    /// When the last one was taken (the start, before any).
+    since: Instant,
+    /// The window it all has to stay in.
+    window: Option<WindowId>,
+    /// The save it made is being loaded, or has been.
+    loading: bool,
+}
+
+impl Default for QuitCheck {
+    fn default() -> Self {
+        Self {
+            quits: 0,
+            since: Instant::now(),
+            window: None,
+            loading: false,
+        }
+    }
+}
+
+/// `--quit-check`'s Quits, and how long each step may take (both invented:
+/// a check's).
+const QUIT_CHECK_QUITS: u32 = 2;
+const QUIT_CHECK_LIMIT: Duration = Duration::from_secs(240);
+
 impl App {
-    fn start(&mut self, event_loop: &ActiveEventLoop) -> anyhow::Result<Running> {
+    /// Opens the window.
+    fn open_window(
+        &self,
+        event_loop: &ActiveEventLoop,
+    ) -> anyhow::Result<(Arc<Window>, display::Display)> {
         let w = &self.config.window;
         let monitor = event_loop.primary_monitor();
         // Windowed, no larger than the monitor; fullscreen as the
@@ -15334,6 +15972,46 @@ impl App {
         let window = Arc::new(event_loop.create_window(attributes)?);
         let display = display::Display::new(w);
         eprintln!("display: start {how}: {}", display::describe(&window));
+        Ok((window, display))
+    }
+
+    /// Ends play and starts it again in the same window, as the game goes
+    /// back to its main menu or loads a save: a second copy of the program
+    /// was started for it before, whose window came up behind this one's
+    /// while this one was still closing (playtest 2026-12-17).
+    fn start_again(&mut self, event_loop: &ActiveEventLoop, what: &Again) {
+        let Some(mut old) = self.state.take() else {
+            return;
+        };
+        let began = Instant::now();
+        old.set_mouse_look(false);
+        self.quit_check = old.quit_check;
+        let menus = old.flow.is_some();
+        let window = (Arc::clone(&old.window), old.display);
+        // The world and the GPU go first: a window has one swap chain.
+        drop(old);
+        let dropped = began.elapsed();
+        self.once.again(what, menus);
+        match self.start(window) {
+            Ok(state) => {
+                eprintln!(
+                    "start again: {what:?}: the old world gone in {dropped:.1?}, the new one \
+                     up in {:.1?}",
+                    began.elapsed()
+                );
+                state.window.request_redraw();
+                self.state = Some(state);
+            }
+            Err(e) => self.fail(event_loop, e),
+        }
+    }
+
+    /// Starts the game in `window`.
+    fn start(
+        &mut self,
+        (window, display): (Arc<Window>, display::Display),
+    ) -> anyhow::Result<Running> {
+        let w = &self.config.window;
         let size = window.inner_size();
         let mut backend =
             WgpuBackend::for_window(window.clone(), size.width, size.height, w.vsync)?;
@@ -15363,7 +16041,7 @@ impl App {
             self.install.as_ref(),
             &self.mode,
             self.mission,
-            self.load.as_ref(),
+            self.once.load.as_ref(),
         );
         game.scene.people.smarter = self.config.enhanced.smarter_ai;
         game.semi_gain = self.config.enhanced.semi_engine_gain;
@@ -15432,7 +16110,7 @@ impl App {
             mission: match (&self.install, &self.mode) {
                 (Some(install), Mode::Island(_)) if self.mission => Some(
                     mission::MissionLink::start(install, self.mission_drivers.clone())
-                        .with_save(self.load.take())
+                        .with_save(self.once.load.take())
                         .with_keys(self.config.keys.clone())
                         .with_support(self.support.clone())
                         .with_movies(self.alpha)
@@ -15452,8 +16130,8 @@ impl App {
             flow: match &self.install {
                 Some(install) if self.alpha => Some(flow::Flow::new(
                     install.clone(),
-                    !self.no_boot || self.to_front_end,
-                    !self.to_front_end,
+                    !self.no_boot || self.once.to_front_end,
+                    !self.once.to_front_end,
                     self.config.hero,
                     self.config.options.subtitles,
                 )),
@@ -15468,13 +16146,16 @@ impl App {
             console_keys: Vec::new(),
             cheat_code: cheats::CodeWatch::default(),
             cheat_typed: false,
-            relaunch: None,
-            to_front_end: false,
+            again: None,
+            start_save: self.once.start_save.take(),
+            quit_check: self.quit_check,
             sound_held: false,
             load_at: self
+                .once
                 .load_at
                 .map(|s| Instant::now() + Duration::from_secs_f32(s)),
             pause_at: self
+                .once
                 .pause_at
                 .map(|s| Instant::now() + Duration::from_secs_f32(s)),
             cover_check: self.newgame_cover_check.then(|| {
@@ -15499,7 +16180,7 @@ impl App {
                 )
             }),
             cover_check_started: false,
-            launch_check: match (self.launch_check, self.start) {
+            launch_check: match (self.launch_check, self.once.start) {
                 (true, Some(start)) => {
                     eprintln!(
                         "launch-check: {start:?} once the front end is up; PASS needs play started from it as the hero asked"
@@ -15516,7 +16197,7 @@ impl App {
                 }
                 _ => None,
             },
-            start: self.start.take(),
+            start: self.once.start.take(),
         };
         running.apply_options(&self.config);
         Ok(running)
@@ -15637,6 +16318,65 @@ impl Running {
         self.egui.handle_platform_output(&self.window, output);
     }
 
+    /// `--quit-check`: Quit once she stands in play, New Game from the
+    /// front end it leads to, and the verdict after the last.
+    fn step_quit_check(&mut self) {
+        let (Some(check), Some(flow)) = (&mut self.quit_check, &mut self.flow) else {
+            return;
+        };
+        let fail = |why: String| -> ! {
+            eprintln!("quit-check: FAIL {why}");
+            errlog::exit(1);
+        };
+        let first = *check.window.get_or_insert(self.window.id());
+        if first != self.window.id() {
+            fail(format!("after {} quits another window is up", check.quits));
+        }
+        if check.since.elapsed() > QUIT_CHECK_LIMIT {
+            fail(format!("stuck after {} quits", check.quits));
+        }
+        if flow.at_front_end()
+            && self.start.is_none()
+            && self.start_save.is_none()
+            && !check.loading
+        {
+            eprintln!(
+                "quit-check: front end up {:.1} s after quit {}, window focused {}, minimized {:?}",
+                check.since.elapsed().as_secs_f32(),
+                check.quits,
+                self.window.has_focus(),
+                self.window.is_minimized()
+            );
+            self.start = Some(flow::Start::NewGame);
+        } else if !flow.holds() && !flow.cover.covered() && self.game.standing() {
+            if check.loading {
+                eprintln!(
+                    "quit-check: PASS {} quits and a save loaded in one window, play {:.1} s \
+                     after the load",
+                    check.quits,
+                    check.since.elapsed().as_secs_f32()
+                );
+                errlog::exit(0);
+            }
+            check.since = Instant::now();
+            if check.quits < QUIT_CHECK_QUITS {
+                check.quits += 1;
+                eprintln!("quit-check: in play; Quit {}", check.quits);
+                self.again = Some(Again::FrontEnd);
+                return;
+            }
+            check.loading = true;
+            let path = std::env::temp_dir().join("m2-alpha-quit-check.sav");
+            eprintln!("quit-check: in play; saves and loads it");
+            self.save_to(&path);
+            self.load_from(&path);
+            if self.again.is_none() {
+                eprintln!("quit-check: FAIL the save did not start the game again");
+                errlog::exit(1);
+            }
+        }
+    }
+
     /// Advances the simulation by whole ticks (none while the menu is
     /// open) and draws a frame with the HUD.
     fn frame(&mut self, config: &mut Config, event_loop: &ActiveEventLoop) -> anyhow::Result<()> {
@@ -15706,6 +16446,7 @@ impl Running {
                 _ => {}
             }
         }
+        self.step_quit_check();
         if let Some((check, limit)) = &self.cover_check
             && (check.done() || now >= *limit)
         {
@@ -16407,7 +17148,7 @@ impl Running {
             // it; without, it closes.
             if self.flow.is_some() {
                 eprintln!("pause: Quit: back to the front end");
-                self.to_front_end = true;
+                self.again = Some(Again::FrontEnd);
             } else {
                 eprintln!("pause: Quit: the beta closes (it has no front end up)");
                 event_loop.exit();
@@ -16604,7 +17345,7 @@ impl Running {
                     "load: {} has the scripts' data: the game starts again from it",
                     path.display()
                 );
-                self.relaunch = Some(path);
+                self.again = Some(Again::Save(path));
             }
             Ok(mut s) => {
                 let pmc = s.pmc.take();
@@ -16744,6 +17485,18 @@ impl Running {
             {
                 flow.start(start, &mut mixer);
             }
+            // A save loaded in play goes on from here as from the front
+            // end's Load Game.
+            let start_save = if flow.at_front_end() {
+                self.start_save.take()
+            } else {
+                None
+            };
+            if start_save.is_some()
+                && let Ok(mut mixer) = self.audio.out.mixer.lock()
+            {
+                flow.leave_for_save(&mut mixer);
+            }
             if let Some(how) = flow.take_intro_started()
                 && let Some((check, _)) = &mut self.cover_check
             {
@@ -16760,6 +17513,9 @@ impl Running {
             let picked = flow.take_pick();
             let holds = flow.holds();
             self.shell_news(news, config, event_loop);
+            if let Some(path) = start_save {
+                self.start_from(&path, config);
+            }
             if let Some(hero) = picked {
                 config.hero = hero;
                 if hero != self.game.scene.hero {
@@ -16967,7 +17723,7 @@ impl Running {
         {
             if self.flow.is_some() {
                 eprintln!("mission: the scripts leave play: back to the front end");
-                self.to_front_end = true;
+                self.again = Some(Again::FrontEnd);
             } else {
                 eprintln!("mission: the scripts leave play (no front end up: play goes on)");
             }
@@ -17012,6 +17768,9 @@ fn mission_sounds(audio: &mut sound::GameAudio, m: &mut mission::MissionLink) {
         audio.object_sound(guid, &cue, at, stop);
     }
     audio.follow_objects(|g| m.object_at(g));
+    if audio.take_music_ended() {
+        m.music_ended();
+    }
     if let Some(cue) = m.take_music() {
         audio.music_cue_at(cue.as_deref(), m.music_at());
     }
@@ -17092,6 +17851,10 @@ fn world_sounds(
     audio.engine(engine, dt);
     audio.rotors(&game.scene.flights.sounding());
     audio.flybys(&game.scene.strikes.sounding());
+    audio.burning(
+        game.scene.particles.as_ref().map_or(&[], |p| p.sounding()),
+        game.scene.world.as_ref().map(|w| &w.index.template_db),
+    );
     let others = game.others_engines(ear);
     audio.others_engines(&others, ear);
     let driving = game.driving().is_some();
@@ -17157,7 +17920,8 @@ impl ApplicationHandler for App {
             }
             return;
         }
-        match self.start(event_loop) {
+        let started = self.open_window(event_loop).and_then(|w| self.start(w));
+        match started {
             Ok(state) => self.state = Some(state),
             Err(e) => self.fail(event_loop, e),
         }
@@ -17167,14 +17931,8 @@ impl ApplicationHandler for App {
         let Some(state) = self.state.as_mut() else {
             return;
         };
-        if let Some(path) = state.relaunch.take() {
-            self.successor = relaunch(&path);
-            event_loop.exit();
-            return;
-        }
-        if std::mem::take(&mut state.to_front_end) {
-            self.successor = relaunch_front_end();
-            event_loop.exit();
+        if let Some(what) = state.again.take() {
+            self.start_again(event_loop, &what);
             return;
         }
         // A game controller's buttons: Android reports them as keys of its
@@ -18017,25 +18775,6 @@ mod tests {
     }
 
     #[test]
-    fn starting_again_from_a_save_keeps_the_launch_but_its_load() {
-        let args = [
-            "--alpha",
-            "--load",
-            "old.toml",
-            "--mission",
-            "--load",
-            "older.toml",
-            "--load-at",
-            "30",
-        ]
-        .map(String::from);
-        assert_eq!(
-            args_loading(args, std::path::Path::new("new.toml")),
-            ["--alpha", "--mission", "--load", "new.toml"]
-        );
-    }
-
-    #[test]
     fn four_by_three_keeps_its_shape_on_any_window() {
         let mut w = config::WindowConfig::default();
         assert_eq!(view_aspect(&w, 1920, 1080), 1920.0 / 1080.0);
@@ -18044,24 +18783,32 @@ mod tests {
     }
 
     #[test]
-    fn quitting_to_the_front_end_keeps_the_launch_but_its_load() {
-        let args = ["--load", "old.toml", "--size", "1280x720", "--to-front-end"].map(String::from);
-        assert_eq!(
-            args_front_end(args),
-            ["--size", "1280x720", "--to-front-end"]
-        );
-        // The launcher's Play is done once: Quit doesn't load it again.
-        let args = ["--load-slot", "3", "--new-game", "--size", "1280x720"].map(String::from);
-        assert_eq!(
-            args_front_end(args),
-            ["--size", "1280x720", "--to-front-end"]
-        );
-        let args = ["--alpha", "--load-slot", "3", "--new-game"].map(String::from);
-        assert_eq!(
-            args_loading(args, std::path::Path::new("new.toml")),
-            ["--alpha", "--load", "new.toml"]
-        );
-        assert_eq!(args_front_end(Vec::new()), ["--to-front-end"]);
+    fn starting_again_drops_what_the_launch_asked_once() {
+        let launch = Once {
+            load: Some(save::SaveGame::of(Hero::Chris)),
+            start: Some(flow::Start::NewGame),
+            start_save: None,
+            load_at: Some(30.0),
+            pause_at: Some(5.0),
+            to_front_end: false,
+        };
+        // Quit: the front end without the boot movies, nothing loaded.
+        let mut once = launch.clone();
+        once.again(&Again::FrontEnd, true);
+        assert!(once.to_front_end);
+        assert!(once.load.is_none() && once.start.is_none() && once.start_save.is_none());
+        assert!(once.load_at.is_none() && once.pause_at.is_none());
+        // A save loaded in play: through the front end, as its Load Game.
+        let path = std::path::PathBuf::from("no such save.toml");
+        let mut once = launch.clone();
+        once.again(&Again::Save(path.clone()), true);
+        assert!(once.to_front_end && once.load.is_none());
+        assert_eq!(once.start_save, Some(path.clone()));
+        // Without the front end the scripts start with the save itself;
+        // one that can't be read starts play afresh.
+        let mut once = launch;
+        once.again(&Again::Save(path), false);
+        assert!(!once.to_front_end && once.start_save.is_none() && once.load.is_none());
     }
 
     #[test]
@@ -18435,17 +19182,45 @@ fn toss_check(game: &mut Game, tick: f32, mode: &str) {
         .transform_vector3(Vec3::Z)
         .with_y(0.0)
         .normalize_or(Vec3::Z);
+    // Run on a floor of the check's own, high over the island: from where
+    // she was parked the run-up can meet anything (a bus ahead of the
+    // nearest car launched it over the wall, into a lake it then sank in).
+    let origin = at.transform_point3(Vec3::ZERO) + Vec3::Y * 300.0;
+    let facing = Quat::from_rotation_y(ahead.x.atan2(ahead.z));
+    world.physics.add_static(
+        StaticKey::Cell(0xffff_fff1),
+        &CollisionShape::cuboid(Vec3::new(30.0, 1.0, 500.0)),
+        origin + ahead * 450.0 - Vec3::Y,
+        facing,
+    );
+    world
+        .physics
+        .place_vehicle(id, origin + Vec3::Y * 0.5, facing);
+    for _ in 0..(2.0 / tick) as u32 {
+        game.step(Intent::default(), tick);
+    }
+    let Some(world) = game.scene.world.as_mut() else {
+        println!("toss-check: FAIL no world");
+        return;
+    };
+    let Some(at) = world.physics.vehicle_transform(id) else {
+        println!("toss-check: FAIL the {label} has no place");
+        return;
+    };
     let origin = at.transform_point3(Vec3::ZERO);
     let hp = game.combat.hp;
     let has_toss = toss > 0.0;
+    // How far its nose is ahead of its middle: the wall stands that much
+    // further, or a long car meets it while still held at speed.
+    let nose = game.scene.vehicles[i].model.bounds.1.z.max(0.0);
+    let wall_at = 16.0 + nose;
     match mode {
         "crash" => {
             let wall = CollisionShape::cuboid(Vec3::new(15.0, 4.0, 1.0));
-            let facing = Quat::from_rotation_y(ahead.x.atan2(ahead.z));
             world.physics.add_static(
                 StaticKey::Cell(0xffff_fff0),
                 &wall,
-                origin + ahead * 16.0 + Vec3::Y * 3.0,
+                origin + ahead * wall_at + Vec3::Y * 3.0,
                 facing,
             );
             world.physics.set_vehicle_velocity(id, ahead * 20.0);
@@ -18485,7 +19260,7 @@ fn toss_check(game: &mut Game, tick: f32, mode: &str) {
                             .vehicle_transform(id)
                             .map_or(Vec3::ZERO, |m| m.transform_point3(Vec3::ZERO));
                         println!(
-                            "toss-check: before: {t:.2} s: the {label} {:.2} m along, {:.2} m/s, held {}, wall at 16",
+                            "toss-check: before: {t:.2} s: the {label} {:.2} m along, {:.2} m/s, held {}, wall at {wall_at:.1}",
                             (p - origin).dot(ahead),
                             w.physics.vehicle_velocity(id).length(),
                             w.physics.vehicle_held(id)
@@ -18601,7 +19376,12 @@ fn toss_check(game: &mut Game, tick: f32, mode: &str) {
                     verdict(thrown_far)
                 );
             }
-            let ok = if has_toss {
+            // A run that never met the wall says nothing of either rule.
+            let hit = most > 5.0;
+            let ok = if !hit {
+                println!("toss-check: the {label} never met the wall");
+                false
+            } else if has_toss {
                 thrown.is_some()
                     && knocked.is_some()
                     && thrown_far

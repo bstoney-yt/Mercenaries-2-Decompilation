@@ -993,6 +993,55 @@ pub fn template_effects(db: &Layer<'_>) -> HashMap<u32, Vec<u32>> {
         .collect()
 }
 
+/// An object put in a template's place while the camera is `start` metres
+/// or more and under `end` from it (a `GenericLOD` record).
+///
+/// From the 360 code (docs/fidelity/lod.md): each frame
+/// `GenericLOD_Update` (0x821DF2C8) spawns the template of the band the
+/// camera is in where its owner stands, and deletes it as the camera
+/// leaves; a stand-in that goes on its own (an effect whose time is up)
+/// takes its owner with it (its proxy record's going, 0x82405538).
+///
+/// From the data: the burning tree tops' templates
+/// (`global_particle_firetreecanopymedium`) show nothing themselves, only
+/// through two bands, under 50 m and beyond.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LodBand {
+    pub start: f32,
+    pub end: f32,
+    pub template: u32,
+}
+
+/// The stand-in of `bands` for a camera `away` metres off.
+pub fn stand_in(bands: &[LodBand], away: f32) -> Option<u32> {
+    bands
+        .iter()
+        .find(|b| (b.start..b.end).contains(&away))
+        .map(|b| b.template)
+}
+
+/// Each template's `GenericLOD` bands.
+pub fn lod_bands(db: &Layer<'_>) -> HashMap<u32, Vec<LodBand>> {
+    let t = Table::new(db, "GenericLOD");
+    let [start, end, template] = ["Start", "End", "Template"].map(name_hash);
+    t.templates()
+        .map(|id| {
+            let bands = t
+                .of_template(id)
+                .iter()
+                .filter_map(|r| {
+                    Some(LodBand {
+                        start: t.float(r, start)?,
+                        end: t.float(r, end)?,
+                        template: t.word(r, template)?,
+                    })
+                })
+                .collect();
+            (id, bands)
+        })
+        .collect()
+}
+
 /// How long one of a template's effects runs (its `RedEffectComponent`
 /// record's `Duration`, `DurationVar` and `AutoDelete`). From the 360
 /// code: an effect gives off particles while it is no older than its
@@ -1517,10 +1566,11 @@ impl Particles {
         }
     }
 
-    /// Turns held effect `key` (as [`hold`](Self::hold) keeps it) to
-    /// `turn`, as its source turns.
-    pub fn turn_held(&mut self, key: u64, turn: Quat) {
-        for i in self.instances.iter_mut().filter(|i| i.key == Some(key)) {
+    /// Turns held effect `key` of kind `effect` (as [`hold`](Self::hold)
+    /// keeps it) to `turn`, as its source turns.
+    pub fn turn_held(&mut self, key: u64, effect: u32, turn: Quat) {
+        let held = |i: &&mut Instance| i.key == Some(key) && i.effect == effect;
+        for i in self.instances.iter_mut().filter(held) {
             i.turn = turn;
         }
     }
@@ -1763,6 +1813,27 @@ impl Particles {
         self.instances.iter().map(|i| i.particles.len()).sum()
     }
 
+    /// The mean velocity of effect `effect`'s live particles, m/s, and how
+    /// many there are (for checks).
+    pub fn drift(&self, effect: u32) -> (Vec3, usize) {
+        let (sum, n) = self
+            .instances
+            .iter()
+            .filter(|i| i.effect == effect)
+            .flat_map(|i| &i.particles)
+            .fold((Vec3::ZERO, 0), |(v, n), p| (v + p.velocity, n + 1));
+        (sum / n.max(1) as f32, n)
+    }
+
+    /// Each running effect within `reach` metres of `at`: which, whether a
+    /// source holds it, and how long ago it started, s (for checks).
+    pub fn near(&self, at: Vec3, reach: f32) -> impl Iterator<Item = (u32, bool, f32)> + '_ {
+        self.instances
+            .iter()
+            .filter(move |i| i.at.distance(at) <= reach)
+            .map(|i| (i.effect, i.key.is_some() && i.age < i.until, i.age))
+    }
+
     /// Effects still running.
     pub fn running(&self) -> usize {
         self.instances.len()
@@ -1982,6 +2053,15 @@ impl Particles {
                     }
                     continue;
                 }
+                // One off its emitter's shape (kind 0) starts back along the
+                // way the effect came since the last step, by a random part
+                // of it: 0x821D98B8 takes `random x` the move its caller
+                // (0x821D7E50) kept before turning it into the velocity.
+                // Without it a moving fire leaves a clump a frame.
+                let moved = match inst.placement {
+                    Placement::AboutCamera { .. } => Vec3::ZERO,
+                    _ => inst.velocity * dt,
+                };
                 let mut given = 0;
                 while inst.owed[k] >= 1.0 {
                     inst.owed[k] -= 1.0;
@@ -1997,6 +2077,9 @@ impl Particles {
                         frame,
                         inst.placement,
                     );
+                    if moved != Vec3::ZERO {
+                        p.at -= moved * self.random();
+                    }
                     self.inherit(&mut p, e, frame, inst.velocity);
                     inst.particles.push(p);
                     total += 1;
@@ -3126,7 +3209,7 @@ mod tests {
         // Held, turned as its source turns.
         let mut p = Particles::default();
         assert!(p.hold(&lib, 3, 7, Vec3::ZERO, 1.0));
-        p.turn_held(3, quarter);
+        p.turn_held(3, 7, quarter);
         p.step(&lib, 0.01);
         assert!(ways(&p).iter().all(|(_, w)| w.distance(Vec3::Z) < 1e-3));
     }
@@ -3253,6 +3336,50 @@ mod tests {
                 .all(|v| (v.x - 5.0).abs() < 1e-3 && v.y.abs() < 1e-3),
             "{v:?}"
         );
+    }
+
+    // A wreck's fire thrown at 30 m/s, drawn at 20 frames a second (#1552):
+    // the particles of one frame start all along the 1.5 m it moved, not
+    // in one place; standing still they start at the emitter.
+    #[test]
+    fn a_frames_particles_start_along_the_way_the_effect_moved() {
+        let mut e = burst();
+        e.rate = plain(2000.0);
+        e.life = plain(5.0);
+        let lib = library(e);
+        let run = EffectRun {
+            duration: 10.0,
+            var: 0.0,
+            auto_delete: false,
+            per_metre: 0.0,
+            mesh: None,
+        };
+        let dt = 1.0 / 20.0;
+        let starts = |step: f32| {
+            let mut p = Particles::default();
+            assert!(p.spawn_run(&lib, 7, Vec3::ZERO, run, 1.0));
+            p.attach(0, 1, (Vec3::ZERO, Quat::IDENTITY));
+            p.follow(&|_| Some((Vec3::ZERO, Quat::IDENTITY)));
+            p.step(&lib, dt);
+            let before = p.live();
+            p.follow(&|_| Some((Vec3::X * step, Quat::IDENTITY)));
+            p.step(&lib, dt);
+            let new = p.instances[0].particles.iter().skip(before);
+            let mut x: Vec<f32> = new.map(|q| q.at.x).collect();
+            x.sort_by(f32::total_cmp);
+            x
+        };
+        let still = starts(0.0);
+        let moved = starts(1.5);
+        assert!(still.len() > 50 && moved.len() == still.len());
+        assert!(still.iter().all(|x| x.abs() < 1e-3), "{still:?}");
+        let (lo, hi) = (moved[0], moved[moved.len() - 1]);
+        assert!(
+            (-1e-3..0.15).contains(&lo) && (1.35..1.501).contains(&hi),
+            "{lo} {hi}"
+        );
+        let gap = moved.windows(2).map(|w| w[1] - w[0]).fold(0.0, f32::max);
+        assert!(gap < 0.2, "{gap}");
     }
 
     // An attached effect takes its owner's whole transform each frame:

@@ -6,11 +6,12 @@ use std::collections::{HashMap, HashSet};
 use m2_engine::atmosphere::{AtmosphereMix, ScriptAtmosphere};
 use m2_engine::durability::{BlastPush, CrashHow, Explosion};
 use m2_engine::physics::float_depth;
+use m2_engine::water_effects::WaterEffect;
 use m2_engine::{
     CatalogueEntry, Install, Physics, StaticKey, Templates, VehicleControls, VehicleSpec, World,
 };
 use m2_math::glam::{Mat4, Quat, Vec2, Vec3, Vec4, Vec4Swizzles};
-use m2_render::View;
+use m2_render::{POINT_LIGHTS, PointLight, View};
 
 use crate::binoculars::Binoculars;
 use crate::camera::FlyCamera;
@@ -59,15 +60,9 @@ const HIDDEN_BELOW: f32 = -1000.0;
 const HOLD_SLACK: f32 = 100.0;
 const HOLD_GROUND: f32 = 30.0;
 
-/// Boats going faster than this throw spray off their sides and churn a
-/// wake, the most from the second speed (m/s), puffs every this many
-/// seconds, each lasting this long, the wake longer. Invented, from the
-/// playthroughs' speedboat: spray wider than the boat at full speed.
-const SPRAY_SPEED: f32 = 4.0;
-const SPRAY_FULL: f32 = 16.0;
-const SPRAY_GAP: f32 = 0.05;
-const SPRAY_LIFE: f32 = 0.7;
-const WAKE_LIFE: f32 = 1.2;
+/// The effects vehicles' parts keep going are asked for again this often,
+/// seconds.
+const HELD_FX_GAP: f32 = 0.05;
 
 /// A vehicle knocks loose what it hits that comes loose (traffic lights,
 /// plants, barricades, poles: their `PHY2` has bodies that move) at this
@@ -228,8 +223,8 @@ pub struct Game {
     pub steer: f32,
     /// What stops her vehicle dead, for the log ([`crate::halt`]).
     halts: crate::halt::Halts,
-    /// Seconds to the next puffs of spray off boats going fast.
-    spray_wait: f32,
+    /// Seconds until vehicles' held effects are next asked for.
+    held_fx_wait: f32,
     /// The light of the atmosphere region the player is in.
     pub sky: AtmosphereMix,
     /// How far the light's screen overlay has scrolled.
@@ -692,7 +687,7 @@ impl Game {
             throttle: 0.0,
             steer: 0.0,
             halts: crate::halt::Halts::default(),
-            spray_wait: 0.0,
+            held_fx_wait: 0.0,
             sky: AtmosphereMix::default(),
             screen_scroll: Default::default(),
             script_lights: Vec::new(),
@@ -1038,9 +1033,12 @@ impl Game {
         }
         if self.on_foot {
             // A context action she stands at takes the use key first.
+            // (not from under the support menu, whose key it is:
+            // [`Support::keeps_keys`](crate::support::Support::keeps_keys)).
             if let Some((g, _)) = &self.context
                 && !self.input_locked
                 && !self.cinematic
+                && !self.support.keeps_keys()
                 && input.take_pressed(Action::Use)
             {
                 eprintln!("context: she takes the action at {g:#x}");
@@ -1175,14 +1173,16 @@ impl Game {
                     .kick((self.scope_draw >> 8) as f32 / (1u32 << 24) as f32);
             }
             b.step([intent.look.x, intent.look.y], 0.0, zoom, dt);
-            // Her aim is the scope's line: the crosshair's lift taken off
-            // her pitch ([`crate::player::Player::aim_forward`]).
-            let (yaw, pitch) = b.camera.view_angles();
-            player.yaw = yaw;
-            player.pitch = pitch - crate::player::ON_FOOT_AIM_LIFT;
             intent.look = Default::default();
         }
         player.lens = lens_step(player.lens, feel, aiming, dt);
+        // Her aim is the scope's line: the reticle's lift, by the lens as
+        // it is now, taken off her pitch
+        // ([`crate::player::Player::aim_forward`]).
+        if let Some((yaw, pitch)) = player.scope.as_ref().map(|b| b.camera.view_angles()) {
+            player.yaw = yaw;
+            player.pitch = pitch - player.reticle_lift();
+        }
         if let Some(f) = feel.filter(|_| aiming) {
             intent.look.x *= f.aim_look[0];
             intent.look.y *= f.aim_look[1];
@@ -1532,6 +1532,10 @@ impl Game {
         if let Some(world) = &mut scene.world {
             let streaming = world.stats().pending > 0;
             let physics = &mut world.physics;
+            let her = scene.player.as_mut().filter(|_| self.on_foot);
+            scene
+                .people
+                .make_solid(physics, her.and_then(|p| solid_hero(p, &self.boarding)));
             let player = scene.player.as_mut().filter(|_| self.on_foot);
             if let Some(player) = player {
                 player.streaming = streaming;
@@ -1588,7 +1592,7 @@ impl Game {
                         );
                         match place {
                             Some((at, facing)) => {
-                                player.stand_up_aboard(at, facing);
+                                player.stand_up_aboard(physics, at, facing);
                                 self.deck_watch = Some((i, 0.0));
                             }
                             None => get_out(physics, v, seat, player),
@@ -1672,72 +1676,49 @@ impl Game {
                         && self.combat.manned.is_none()
                         && scene.flights.within(player.character.position).is_none())
                     .then(|| {
-                        self.placed.emplacement_near(
+                        self.placed.in_search(
                             &scene.props,
                             &world.index.template_db,
                             player.character.position,
+                            player.eye(),
+                            player.camera_forward(),
                         )
                     })
-                    .flatten()
-                    .map(|mut m| {
-                        m.barrel = crate::placed::barrel(scene.source.as_mut(), &scene.props, &m);
-                        m
-                    });
+                    .flatten();
                     // Its seat data: got on through its entrance as a
                     // vehicle is (gathered and picked with theirs, and the
                     // ladders'), manned from its seat's hardpoint, turned
                     // and tilted within its seat's `Turret`.
-                    let points = manning.as_ref().and_then(|m| {
-                        crate::placed::seat_points(
-                            scene.source.as_mut(),
-                            &scene.props,
-                            &world.index.template_db,
-                            m,
-                        )
-                    });
+                    let points = manning.as_ref().and_then(|m| m.1);
                     let her = player.character.position;
-                    let manning = match (manning, points) {
-                        (Some(mut m), Some(p)) => m2_engine::seats::in_search(
-                            her,
-                            player.eye(),
-                            player.camera_forward(),
-                            p.entrance,
-                            p.use_distance,
-                            m2_engine::seats::SEARCH_PAD,
-                        )
-                        .then(|| {
-                            if let Some(t) = p.turret {
-                                m.yaw = t.yaw;
-                                m.pitch = t.pitch;
-                                m.turret = crate::placed::turret(
-                                    scene.source.as_mut(),
-                                    &scene.props,
-                                    &m,
-                                    t,
+                    let manning = manning.map(|(mut m, _)| {
+                        m.barrel = crate::placed::barrel(scene.source.as_mut(), &scene.props, &m);
+                        let Some(p) = points else {
+                            return m;
+                        };
+                        if let Some(t) = p.turret {
+                            m.yaw = t.yaw;
+                            m.pitch = t.pitch;
+                            m.turret =
+                                crate::placed::turret(scene.source.as_mut(), &scene.props, &m, t);
+                            if m.turret.is_none() {
+                                eprintln!(
+                                    "placed: emplaced gun {:#x}: its turret's bones are not on its model: it doesn't turn",
+                                    m.entity
                                 );
-                                if m.turret.is_none() {
-                                    eprintln!(
-                                        "placed: emplaced gun {:#x}: its turret's bones are not on its model: it doesn't turn",
-                                        m.entity
-                                    );
-                                }
                             }
-                            m.seat = Some(p.seat);
-                            m.seat_link = Some(p.seat_link);
-                            m
-                        }),
-                        (m, _) => m,
-                    };
-                    let gun =
-                        points
-                            .filter(|_| manning.is_some())
-                            .map(|p| m2_engine::seats::Candidate {
-                                vehicle: EMPLACED,
-                                distance_sq: her.distance_squared(p.entrance),
-                                use_distance: p.use_distance,
-                                upright: true,
-                                offered: true,
-                            });
+                        }
+                        m.seat = Some(p.seat);
+                        m.seat_link = Some(p.seat_link);
+                        m
+                    });
+                    let gun = points.map(|p| m2_engine::seats::Candidate {
+                        vehicle: EMPLACED,
+                        distance_sq: her.distance_squared(p.entrance),
+                        use_distance: p.use_distance,
+                        upright: true,
+                        offered: true,
+                    });
                     let ends = if player.driving.is_none() {
                         self.ladders.gathered(
                             &world.index,
@@ -1841,10 +1822,21 @@ impl Game {
                                     self.boarding =
                                         Some(crate::boarding::Boarding::exit(i, seat, entrance));
                                 }
-                                None => {
-                                    get_out(physics, &scene.vehicles[i], seat, player);
-                                    self.ride = None;
-                                }
+                                None => match crawl_exit(physics, &scene.vehicles[i], seat) {
+                                    Some(way) => {
+                                        eprintln!(
+                                            "crawl: she crawls out of the {}, {:.1} m",
+                                            scene.vehicles[i].spec.label,
+                                            way.from.distance(way.to)
+                                        );
+                                        self.boarding =
+                                            Some(crate::boarding::Boarding::crawl(i, seat, way));
+                                    }
+                                    None => {
+                                        get_out(physics, &scene.vehicles[i], seat, player);
+                                        self.ride = None;
+                                    }
+                                },
                             }
                         }
                         // Off the emplaced gun she mans.
@@ -2311,10 +2303,10 @@ impl Game {
                 {
                     let goal = Combat::aim_point(physics, &scene.people, player, v.id);
                     v.aims.resize(v.spec.aimers.len(), (0.0, 0.0));
-                    let want = v.spec.aim_toward(k, at, v.turret, goal);
                     let m = self.combat.turret_motion.entry(i).or_default();
                     m.aim_rates.resize(v.spec.aimers.len(), 0.0);
-                    v.aims[k] = v.spec.aimers[k].step(v.aims[k], &mut m.aim_rates[k], want, dt);
+                    v.spec
+                        .lay_aimer(k, &mut v.aims, &mut m.aim_rates, at, v.turret, goal, dt);
                 }
                 let aimed = player.driving.and_then(|i| {
                     let v = scene.vehicles.get(i).filter(|v| !v.wrecked)?;
@@ -2333,45 +2325,25 @@ impl Game {
                     && v.spec.turns_main_turret(her_seat)
                     && let Some(at) = v.id.and_then(|id| physics.vehicle_transform(id))
                 {
-                    let f = at.transform_vector3(Vec3::Z);
+                    let goal = Combat::aim_point(physics, &scene.people, player, v.id);
                     // Turned on from where it was last asked to (on its own
                     // body it lags that, [`m2_engine::Physics::turret_target`]).
-                    let target =
-                        v.id.and_then(|id| physics.turret_target(id))
-                            .unwrap_or(v.turret);
-                    // Which way round (`Turret_PickTurnWay`,
-                    // [`m2_engine::turret_way`]): its barrel and back swept
-                    // along the short way, else the long way, against the
-                    // world's fixed bodies; both blocked, it stays.
-                    let hull = f.x.atan2(f.z);
-                    let mut goal = player.yaw;
-                    if let (Some(mount), Some(muzzle)) = (v.spec.turret_mount(), v.spec.muzzle) {
-                        use m2_engine::turret_way as tw;
-                        let back = v
-                            .spec
-                            .turret_box
-                            .map_or(0.0, |(lo, hi)| (hi - lo).length() * tw::BACK_SHARE);
-                        let sweep = tw::Sweep {
-                            pivot: at.transform_point3(mount),
-                            barrel: (muzzle - mount).length() - tw::BARREL_SLACK,
-                            back,
-                            pitch: (v.gun, v.gun),
-                        };
-                        let clear = |a: Vec3, b: Vec3| {
-                            let d = b - a;
-                            physics.cast_ray_fixed(a, d, d.length()).is_none()
-                        };
-                        goal = tw::pick(hull + target, player.yaw, &sweep, &clear).1;
+                    let motion = self.combat.turret_motion.entry(i).or_default();
+                    let target = (motion.yaw_wanted.take())
+                        .or_else(|| v.id.and_then(|id| physics.turret_target(id)))
+                        .unwrap_or(v.turret);
+                    let now = v.id.and_then(|id| physics.turret_yaw(id)).unwrap_or(target);
+                    let rate = v.spec.tuning.turret.map_or(TURRET_RATE, |t| t.yaw_speed);
+                    let clear = |a: Vec3, b: Vec3| {
+                        let (a, b) = (at.transform_point3(a), at.transform_point3(b));
+                        let d = b - a;
+                        physics.cast_ray_fixed(a, d, d.length()).is_none()
+                    };
+                    let (wanted, asked) =
+                        (v.spec).turn_main_turret(at, goal, now, target, v.gun, rate * dt, &clear);
+                    if asked != wanted {
+                        motion.yaw_wanted = Some(wanted);
                     }
-                    let mut turn = (goal - hull - target).rem_euclid(std::f32::consts::TAU);
-                    if turn > std::f32::consts::PI {
-                        turn -= std::f32::consts::TAU;
-                    }
-                    let turret = v.spec.tuning.turret;
-                    let rate = turret.map_or(TURRET_RATE, |t| t.yaw_speed);
-                    // Asked at its turn rate; drawn where its own body has got
-                    // to, if it has one ([`m2_engine::Physics::turret_yaw`]).
-                    let asked = target + turn.clamp(-rate * dt, rate * dt);
                     v.turret = asked;
                     if let Some(id) = v.id {
                         physics.turn_turret(id, asked);
@@ -2412,6 +2384,22 @@ impl Game {
                             physics.aim_gun(id, v.gun);
                             v.gun = physics.gun_pitch(id).unwrap_or(v.gun);
                         }
+                    }
+                    // What is coupled to it (an M2A3's launcher) follows.
+                    if let Some(name) = v.spec.main_turret_name() {
+                        let goal = Combat::aim_point(physics, &scene.people, player, v.id);
+                        let m = self.combat.turret_motion.entry(i).or_default();
+                        v.aims.resize(v.spec.aimers.len(), (0.0, 0.0));
+                        m.aim_rates.resize(v.spec.aimers.len(), 0.0);
+                        v.spec.follow_turret(
+                            name,
+                            &mut v.aims,
+                            &mut m.aim_rates,
+                            at,
+                            v.turret,
+                            goal,
+                            dt,
+                        );
                     }
                 }
             } else {
@@ -2521,10 +2509,18 @@ impl Game {
                 }
             }
         }
-        // What a winch let go of (here or by the scripts) lands hard once.
-        for dropped in self.winches.take_dropped() {
-            eprintln!("winch: let go of {dropped:?}; its next crash is x120");
-            self.combat.mark_dropped(dropped);
+        // What her own helicopter's winch let go of (here or by the
+        // scripts) lands hard once; a delivery's does not.
+        let hers = (self.scene.player.as_ref())
+            .and_then(|p| p.driving)
+            .and_then(|i| self.scene.vehicles.get(i)?.id);
+        for (by, dropped) in self.winches.take_dropped() {
+            if crate::winches::lands_hard(by, hers) {
+                eprintln!("winch: let go of {dropped:?}; its next crash is x120");
+                self.combat.mark_dropped(dropped);
+            } else {
+                eprintln!("winch: {by:?} let go of {dropped:?}");
+            }
         }
         self.hang_deliveries_on_cables();
         // Each one's own collision goes on it for the goods on its bed.
@@ -3114,10 +3110,15 @@ impl Game {
                 eprintln!("collapse: {e:#x} ({template:08x}) is down; leaving sends {sent:08x?}");
                 self.combat.collapse_ended(at, template, &sent);
             }
-            self.spray_wait -= dt;
-            if self.spray_wait <= 0.0 {
-                self.spray_wait = SPRAY_GAP;
-                spray(world, &self.scene.vehicles, &mut self.combat);
+            self.held_fx_wait -= dt;
+            if self.held_fx_wait <= 0.0 {
+                self.held_fx_wait = HELD_FX_GAP;
+                water_effects(
+                    world,
+                    &self.scene.vehicles,
+                    &self.scene.splashes,
+                    &mut self.combat,
+                );
                 exhaust_smoke(
                     world,
                     &self.scene.vehicles,
@@ -3387,6 +3388,11 @@ impl Game {
                     key.and_then(|k| self.destruction.health_of(world, &self.scene.props, k));
                 self.scene.people.owners.insert(owner, health);
             }
+            let her = self.scene.player.as_mut().filter(|_| self.on_foot);
+            self.scene.people.make_solid(
+                &mut world.physics,
+                her.and_then(|p| solid_hero(p, &self.boarding)),
+            );
             self.scene.people.update_with_hints(
                 &mut world.physics,
                 &world.index.spawns,
@@ -3723,7 +3729,7 @@ impl Game {
                     let v = &mut scene.vehicles[i];
                     match take {
                         m2_engine::pickup::VehicleTake::Repair => v.damage = 0.0,
-                        m2_engine::pickup::VehicleTake::Rearm => (v.fired, v.mg_fired) = (0, 0),
+                        m2_engine::pickup::VehicleTake::Rearm => v.rearm(),
                     }
                     eprintln!("pickup: her vehicle takes a {take:?}");
                 }
@@ -3743,6 +3749,7 @@ impl Game {
         self.drop_pickups();
         // What the state layers place, as they come and go.
         if let Some(world) = &self.scene.world {
+            self.placed.follow(&mut self.scene.props, &world.physics);
             let new = self.placed.sync(
                 &self.scene.props,
                 &mut self.scene.flights,
@@ -4477,8 +4484,14 @@ impl Game {
                     },
                     None if self.combat.manned.is_none() => self
                         .placed
-                        .emplacement_near(&self.scene.props, db, p.character.position)
-                        .map(|m| {
+                        .in_search(
+                            &self.scene.props,
+                            db,
+                            p.character.position,
+                            p.eye(),
+                            p.camera_forward(),
+                        )
+                        .map(|(m, _)| {
                             (
                                 word(USE, "Use %s")
                                     .replace("%s", &shown_name(db, strings, m.template, None)),
@@ -4691,7 +4704,7 @@ impl Game {
             .vehicles
             .iter()
             .enumerate()
-            .filter(|(i, v)| driven != Some(*i) && v.exhausting(false))
+            .filter(|&(i, v)| driven != Some(i) && self.engine_running(i, v))
             .filter_map(|(i, v)| {
                 let set = *self.scene.engine_sets.get(&v.spec.model)?;
                 let id = v.id?;
@@ -4720,6 +4733,16 @@ impl Game {
         near.sort_by(|a, b| a.0.total_cmp(&b.0));
         near.truncate(crate::sound::ENGINES_TRACKED);
         near.into_iter().map(|n| n.1).collect()
+    }
+
+    /// Whether vehicle `i` (`v`) runs its engine for others to hear: a
+    /// driver in its crew, or driven by the island's traffic (on a path or
+    /// on the roads) or after a foe. In the 360 every vehicle that drives has a driver in its seat
+    /// (0x822772B0 runs its engine while one is); the port's traffic
+    /// drives vehicles whose templates list no crew (the pirates' `Mark
+    /// (PR)` at their HQ), which were therefore silent.
+    pub fn engine_running(&self, i: usize, v: &crate::scene::ParkedVehicle) -> bool {
+        v.engine_on(self.traffic.patrols(v) || self.roads.owns(v) || self.assaults.holds(i))
     }
 
     /// The speed a vehicle's engine cue measures its speed against: its
@@ -4825,7 +4848,7 @@ impl Game {
     }
 
     /// Vehicles in the water `dt` seconds more: each but a boat with a
-    /// quarter or more of its box under the sea counts its time there,
+    /// quarter or more of its box under water counts its time there,
     /// and once that reaches its template's `Buoyancy` delay (5 s
     /// without one) it sinks: it stays whole (the 360's sinking only takes
     /// its lift; Xenia: 100/100 for 60 s on the bottom), she is put out
@@ -4839,9 +4862,6 @@ impl Game {
         let Some(world) = &mut self.scene.world else {
             return;
         };
-        if world.physics.water().is_none() {
-            return;
-        }
         let mut sinking = Vec::new();
         for (i, v) in self.scene.vehicles.iter().enumerate() {
             if v.spec.is_boat() {
@@ -5317,13 +5337,52 @@ impl Game {
         self.picture.apply(&mut view.lighting);
         // The game's motion blur, beating in her survival mode.
         view.lighting.motion_blur = self.combat.motion_blur;
-        // The effects' lights (a blast's flash, a fire), the nearest first.
-        if let Some(p) = &self.scene.particles {
-            let eye = view.view.inverse().w_axis.truncate();
-            view.lighting.point_lights = p.point_lights(eye);
+        // The lamps the layers place, then the effects' lights (a blast's
+        // flash, a fire).
+        let eye = view.view.inverse().w_axis.truncate();
+        let mut lights = Vec::new();
+        if let Some(w) = &self.scene.world {
+            let people = &self.scene.people;
+            lights.extend(w.index.lamps.iter().filter_map(|l| {
+                let level = l.level(l.at.distance(eye));
+                (level > 0.0 && people.layer_in(l.layer)).then(|| PointLight {
+                    position: l.at,
+                    color: l.spec.color * level,
+                    inner: l.spec.inner,
+                    outer: l.spec.outer,
+                })
+            }));
         }
+        if let Some(p) = &self.scene.particles {
+            lights.extend(p.point_lights());
+        }
+        view.lighting.point_lights = lights_in_view(&view, eye, lights);
         view
     }
+}
+
+/// The lights of `lights` a frame from `eye` draws: those whose reach is in
+/// view (the 360 tests each one's box against the camera's, 0x821F94B0),
+/// in the order they came, and where there are more than
+/// [`POINT_LIGHTS`] the nearest of them.
+fn lights_in_view(
+    view: &View,
+    eye: Vec3,
+    mut lights: Vec<PointLight>,
+) -> [PointLight; POINT_LIGHTS] {
+    let frustum = m2_engine::Frustum::from_view_proj(view.projection * view.view);
+    lights.retain(|l| l.outer > 0.0 && frustum.sees(l.position, l.outer));
+    if lights.len() > POINT_LIGHTS {
+        let mut away: Vec<f32> = lights.iter().map(|l| l.position.distance(eye)).collect();
+        away.sort_by(f32::total_cmp);
+        let farthest = away[POINT_LIGHTS - 1];
+        lights.retain(|l| l.position.distance(eye) <= farthest);
+    }
+    let mut out = [PointLight::default(); POINT_LIGHTS];
+    for (slot, light) in out.iter_mut().zip(lights) {
+        *slot = light;
+    }
+    out
 }
 
 /// How far the world is drawn for the menus' View Distance (10 to 100, as
@@ -5790,6 +5849,7 @@ fn park(physics: &mut Physics, vehicles: &mut [ParkedVehicle], player: &Player, 
         let Some((centre, rest)) = spot else { continue };
         let at = rest.position + Vec3::Y * DROP;
         v.id = Some(physics.add_vehicle_turned(&v.spec, at, rest.rotation));
+        eprintln!("park: the {} is put down ahead of her", v.spec.label);
         taken.push((centre, radius));
     }
 }
@@ -6070,7 +6130,7 @@ impl Game {
                     return;
                 };
                 let hooked =
-                    cargo.is_some_and(|c| self.winches.attach(&mut world.physics, heli, &c));
+                    cargo.is_some_and(|c| self.winches.attach_under(&mut world.physics, heli, &c));
                 if hooked {
                     eprintln!("winch: the delivery's {guid:#x} hangs on its cable at {at:.1}");
                     self.scene.flights.cabled(guid, id);
@@ -6234,14 +6294,23 @@ impl Game {
         let Some(world) = &mut scene.world else {
             return;
         };
-        let keys = world.physics.statics_in_box(crasher.place, crasher.bounds);
+        let touched = world
+            .physics
+            .statics_in_box(crasher.place, crasher.bounds)
+            .into_iter()
+            .map(|key| crate::destruct::Touch {
+                key,
+                at: None,
+                closing: crasher.velocity.length(),
+            })
+            .collect();
         run_into(
             world,
             &mut scene.props,
             &mut self.destruction,
             scene.install.as_ref(),
             crasher,
-            keys,
+            touched,
             (crasher.velocity.length(), "props check's vehicle", None),
         );
     }
@@ -6991,14 +7060,23 @@ fn knock_loose(
             mass,
             sound,
         };
-        let keys = world.physics.vehicle_statics(id);
+        let touched = world
+            .physics
+            .vehicle_static_touches(id)
+            .into_iter()
+            .map(|(key, at, closing)| crate::destruct::Touch {
+                key,
+                at: Some(at),
+                closing,
+            })
+            .collect();
         let (shifted, ploughed) = run_into(
             world,
             props,
             destruction,
             install,
             &crasher,
-            keys,
+            touched,
             (speed, &v.spec.label, bed.map(|b| ((index, id), b))),
         );
         if shifted > 0.0 || ploughed {
@@ -7031,7 +7109,7 @@ fn knock_loose(
 }
 
 /// What `vehicle` does to what it runs into: what its body touched in
-/// the step (`keys`) and what its box meets ([`Destruction::crash`]):
+/// the step (`touched`) and what its box meets ([`Destruction::crash`]):
 /// what its weight breaks comes down, and what comes loose it knocks
 /// loose with the weight and `speed` for it ([`KNOCK_RATIO`]: as fast as
 /// it pushes, pulling against what holds it). Returns the mass it
@@ -7044,16 +7122,20 @@ fn run_into(
     destruction: &mut Destruction,
     install: Option<&Install>,
     vehicle: &Crasher,
-    mut keys: Vec<StaticKey>,
+    mut touched: Vec<crate::destruct::Touch>,
     (speed, label, carrier): (f32, &str, Option<Carrier>),
 ) -> (f32, bool) {
     // A building of a merged batch touched is its own placed object (a
     // shanty town's shack), where it is placed by its own model too.
-    for k in &mut keys {
-        *k = world.as_object(*k);
+    for t in &mut touched {
+        t.key = world.as_object(t.key);
     }
     let mut seen = std::collections::HashSet::new();
-    keys.retain(|k| seen.insert(*k));
+    let mut keys: Vec<StaticKey> = touched
+        .iter()
+        .map(|t| t.key)
+        .filter(|k| seen.insert(*k))
+        .collect();
     let mass = vehicle.mass;
     let mut shifted = 0.0;
     let mut ploughed = false;
@@ -7061,7 +7143,7 @@ fn run_into(
     if let Some(install) = install {
         // What its body touched in the step counts as run into, as
         // what its box meets does.
-        for c in destruction.crash(world, props, install, vehicle, &keys) {
+        for c in destruction.crash(world, props, install, vehicle, &touched) {
             match c {
                 Crashed::Down(key) => {
                     ploughed |= keys.contains(&key);
@@ -7212,7 +7294,7 @@ fn spawned(asked: &[combat::GameFx], db: &Templates) -> Vec<u32> {
 fn with_links(id: u32, db: &Templates) -> Vec<u32> {
     crate::particles::link_tree(id, &db.links)
         .into_iter()
-        .map(|(child, _)| child)
+        .map(|(child, ..)| child)
         .collect()
 }
 
@@ -7653,13 +7735,21 @@ fn exhaust_smoke(
     }
 }
 
-/// How much of vehicle `v`'s box, standing at `at`, is under the sea, 0
-/// to 1 (none without a sea).
+/// How much of vehicle `v`'s box, standing at `at`, is under water, 0 to 1
+/// ([`box_under_water`]).
 pub(crate) fn under_water(physics: &Physics, v: &ParkedVehicle, at: Mat4) -> f32 {
-    let Some(sea) = physics.water() else {
-        return 0.0;
-    };
-    let (lo, hi) = v.spec.bounds;
+    box_under_water(physics, v.spec.bounds, at)
+}
+
+/// How much of box `lo` to `hi`, standing at `at`, is under the water over
+/// its middle, 0 to 1 (none where there is none).
+///
+/// From the 360 code: both its queries (0x821D1498, 0x821D15A0) read the
+/// level at the point off the water heights (0x821D28D8, between the four
+/// grid points round it), so a river or a pool counts as the sea does. The
+/// port read the sea's level alone: the first contract's AMX30 crossed the
+/// villa's moat without a second of it counted (#1551).
+fn box_under_water(physics: &Physics, (lo, hi): (Vec3, Vec3), at: Mat4) -> f32 {
     let (mut bottom, mut top) = (f32::MAX, f32::MIN);
     for x in [lo.x, hi.x] {
         for y in [lo.y, hi.y] {
@@ -7674,16 +7764,21 @@ pub(crate) fn under_water(physics: &Physics, v: &ParkedVehicle, at: Mat4) -> f32
     // there at all ([`m2_engine::sea::below`], 0x821A7DD0); inferred: from
     // its box's bottom under its middle.
     let middle = at.transform_point3((lo + hi) * 0.5);
-    if m2_engine::sea::below(sea, middle.x, bottom, middle.z, physics.time()) {
-        m2_engine::durability::submerged_share(bottom, top, sea)
+    let Some(level) = physics.water_at(middle.x, middle.z) else {
+        return 0.0;
+    };
+    if m2_engine::sea::below(level, middle.x, bottom, middle.z, physics.time()) {
+        m2_engine::durability::submerged_share(bottom, top, level)
     } else {
         0.0
     }
 }
 
 /// A vehicle of ours (not the mission's or the island's) still to park.
-fn parkable(v: &ParkedVehicle) -> bool {
-    v.id.is_none() && v.guid.is_none() && v.spot.is_none()
+/// One that went with its layer has no guid or spot either, but is gone
+/// (#1530: a retry's old jeeps were parked again ahead of her).
+pub(crate) fn parkable(v: &ParkedVehicle) -> bool {
+    !v.gone && v.id.is_none() && v.guid.is_none() && v.spot.is_none()
 }
 
 /// The nearest spot to `from` where the water (`water`: its height at
@@ -7712,53 +7807,62 @@ pub(crate) fn deep_spot(
     None
 }
 
-/// Spray off both sides of each boat going fast on the water, a third of
-/// the way up from its stern, and churned water behind it.
-fn spray(world: &World, vehicles: &[ParkedVehicle], combat: &mut Combat) {
-    let Some(water) = world.physics.water() else {
+/// Keeps the spray and wakes of each vehicle moving through water going at
+/// their nodes, each between its own speeds ([`m2_engine::water_effects`]).
+fn water_effects(
+    world: &World,
+    vehicles: &[ParkedVehicle],
+    splashes: &HashMap<(u32, String), Vec<(Mat4, WaterEffect)>>,
+    combat: &mut Combat,
+) {
+    if world.physics.water().is_none() {
         return;
-    };
-    for v in vehicles.iter().filter(|v| v.spec.is_boat() && !v.wrecked) {
-        let Some(id) = v.id else { continue };
-        let Some(m) = world.physics.vehicle_transform(id) else {
+    }
+    for (i, v) in vehicles.iter().enumerate() {
+        let key = (v.spec.model, v.spec.label.clone());
+        let Some(effects) = splashes.get(&key).filter(|e| !e.is_empty()) else {
             continue;
         };
-        let speed = world.physics.vehicle_speed(id);
-        if speed < SPRAY_SPEED || (m.w_axis.y - water).abs() > 1.5 {
+        let Some((id, at)) =
+            v.id.and_then(|id| Some((id, world.physics.vehicle_transform(id)?)))
+        else {
             continue;
-        }
-        let k = ((speed - SPRAY_SPEED) / (SPRAY_FULL - SPRAY_SPEED)).clamp(0.0, 1.0);
-        let (lo, hi) = v.spec.hull;
-        let back = m
-            .transform_vector3(Vec3::NEG_Z)
-            .with_y(0.0)
-            .normalize_or_zero();
-        for x in [lo.x, hi.x] {
-            let out = m
-                .transform_vector3(Vec3::X * x.signum())
-                .with_y(0.0)
-                .normalize_or_zero();
-            let at = m.transform_point3(Vec3::new(x, 0.0, lo.z + (hi.z - lo.z) * 0.3));
-            combat.show(
-                Effect::Spray {
-                    at: at.with_y(water + 0.2),
-                    drift: out * (2.0 + 4.0 * k)
-                        + back * (1.0 + 2.0 * k)
-                        + Vec3::Y * (1.0 + 2.0 * k),
-                    size: 0.6 + k,
-                },
-                SPRAY_LIFE,
-            );
-        }
-        let stern = m.transform_point3(Vec3::new(0.0, 0.0, lo.z));
-        combat.show(
-            Effect::Wake {
-                at: stern.with_y(water + 0.03),
-                size: (hi.x - lo.x) * (0.6 + 0.6 * k),
-            },
-            WAKE_LIFE,
-        );
+        };
+        let speed = world.physics.vehicle_velocity(id).length();
+        let share = world
+            .physics
+            .boat_in_water(id)
+            .unwrap_or_else(|| under_water(&world.physics, v, at));
+        let shown = water_effects_of(i, effects, at, share, speed);
+        combat.game_fx.extend(shown);
     }
+}
+
+/// What [`water_effects`] keeps going on vehicle `i` at `at`, with `share` of it in the water at `speed`, m/s.
+pub(crate) fn water_effects_of<'a>(
+    i: usize,
+    effects: &'a [(Mat4, WaterEffect)],
+    at: Mat4,
+    share: f32,
+    speed: f32,
+) -> impl Iterator<Item = combat::GameFx> + 'a {
+    effects
+        .iter()
+        .enumerate()
+        .filter(move |(_, (_, e))| e.shows(share, speed))
+        .map(move |(k, (place, e))| {
+            let (_, turn, place) = place.to_scale_rotation_translation();
+            combat::GameFx {
+                template: combat::FxTemplate::Id(e.effect),
+                at: at.transform_point3(place),
+                hold: Some(0xd000_0000_0000_0000 | (i as u64) << 8 | k as u64),
+                turn: None,
+                // On its node (the link table, 0x83656008): it rides with
+                // the vehicle.
+                owner: Some((combat::vehicle_owner(i), place, turn)),
+                surface: None,
+            }
+        })
 }
 
 impl Game {
@@ -8902,10 +9006,125 @@ fn exit_plan(
         // fits (0x822A13D0 -> 0x8239F440); none, beside the hull by the
         // door (the alpha's own).
         (ExitKind::Snap, _) => clear_point(physics, v, at).unwrap_or_else(|| door_out(at, &v.spec)),
+        // Crawled out of, the search's place whatever her door
+        // (0x822A1A28).
+        (ExitKind::Crawl, door) => crawl_way(physics, v, at)
+            .map(|w| w.to)
+            .or(door)
+            .unwrap_or_else(|| door_out(at, &v.spec)),
         (_, None) => door_out(at, &v.spec),
         (_, Some(p)) => p,
     };
-    (kind, place)
+    // A place under the terrain (a car sunk on its side) is not clear
+    // (0x8229A8D8 from 0x822A2648): the clear point search's instead.
+    let under = m2_engine::seats::under_terrain(place.y, physics.terrain_height(place.x, place.z));
+    let place = if under {
+        clear_point(physics, v, at).unwrap_or(place)
+    } else {
+        place
+    };
+    (kind, above_ground(physics, place))
+}
+
+/// Her way crawling out of `v`, standing at `at`: from the ground under
+/// its middle to the clear point search's place (0x822A1A28 ->
+/// 0x8239F440 -> 0x8239ECB0), `None` when the search finds none.
+///
+/// From the 360 code, the search as its instructions have it. Each of the
+/// eight places ([`m2_engine::seats::clear_points`]) is swept to with her
+/// capsule ([`EXIT_CAPSULE`]) past the vehicle and cut short where that
+/// meets something; then swept back from. The sweep back must meet the
+/// vehicle first, at least [`m2_engine::seats::CLEAR_GAP`] on, and she is
+/// left that far from its hull (meeting nothing, at its middle). The
+/// place goes up onto terrain over it and down onto the ground within
+/// [`m2_engine::seats::CLEAR_DROP`], and is refused when too steep
+/// ([`m2_engine::seats::too_steep`]). Not ported: a place that failed is
+/// passed over for 1.5 s (asked once, it makes no difference). Inferred:
+/// the vehicle's radius is half its box's diagonal, and the ground is
+/// what stands fixed.
+fn crawl_way(physics: &Physics, v: &ParkedVehicle, at: Mat4) -> Option<m2_engine::seats::Crawl> {
+    use m2_engine::seats::{self, CLEAR_DROP, CLEAR_GAP, Crawl, SPOT_RISE};
+    let id = v.id?;
+    let down = |p: Vec3| {
+        physics
+            .cast_ray_fixed(p, Vec3::NEG_Y, CLEAR_DROP)
+            .map_or(p, |(d, _)| p.with_y(p.y - d))
+    };
+    let (lo, hi) = v.spec.bounds;
+    let middle = down(at.transform_point3((lo + hi) * 0.5));
+    let ahead = at.transform_vector3(Vec3::Z);
+    let yaw = ahead.x.atan2(ahead.z);
+    let (r, low, high) = EXIT_CAPSULE;
+    seats::clear_points(middle, yaw, (hi - lo).length() * 0.5)
+        .into_iter()
+        .find_map(|q| {
+            let out = physics.capsule_sweep(middle, q, r, (low, high), Some(id));
+            let q = match out {
+                Some((f, _)) if f <= 1e-4 => return None,
+                Some((f, _)) => middle.lerp(q, f),
+                None => q,
+            };
+            let place = match physics.capsule_sweep(q, middle, r, (low, high), None) {
+                None => middle,
+                Some((f, hit)) => {
+                    let on = q.distance(middle) * f;
+                    if hit != Some(id) || on < CLEAR_GAP {
+                        return None;
+                    }
+                    q + (middle - q).normalize_or_zero() * (on - CLEAR_GAP)
+                }
+            };
+            let terrain = physics.terrain_height(place.x, place.z);
+            let y = seats::lifted(place.y, terrain);
+            // Lifted, she is on the terrain; else the ground from just
+            // over the place.
+            let place = if y == place.y {
+                down(place + Vec3::Y * SPOT_RISE)
+            } else {
+                place.with_y(y)
+            };
+            (!seats::too_steep(middle, place)).then(|| Crawl::new(middle, place))
+        })
+}
+
+/// Her way out of `v` when she crawls out of it (the exit kind `Crawl`,
+/// [`exit_plan`]).
+fn crawl_exit(
+    physics: &Physics,
+    v: &ParkedVehicle,
+    seat: Option<u32>,
+) -> Option<m2_engine::seats::Crawl> {
+    let at = physics
+        .vehicle_transform(v.id?)
+        .filter(|at| at.is_finite())?;
+    let (kind, _) = exit_plan(physics, v, seat, at, physics.vehicle_velocity(v.id?));
+    (kind == m2_engine::seats::ExitKind::Crawl)
+        .then(|| crawl_way(physics, v, at))
+        .flatten()
+}
+
+/// `place` lifted onto the terrain when it is under it
+/// ([`m2_engine::seats::lifted`], the clear point search 0x8239F440).
+pub(crate) fn above_ground(physics: &Physics, place: Vec3) -> Vec3 {
+    place.with_y(m2_engine::seats::lifted(
+        place.y,
+        physics.terrain_height(place.x, place.z),
+    ))
+}
+
+/// How far over the ground under it an exit's `place` is (below 0: the
+/// ground is over it), looked for from [`m2_engine::seats::SPOT_RISE`]
+/// over it, as the clear point search (0x8239F440) casts down from there:
+/// from the place itself, the ground just over it was never met.
+fn over_ground(physics: &Physics, place: Vec3) -> Option<f32> {
+    use m2_engine::seats::{GROUND_REACH, SPOT_RISE};
+    physics
+        .cast_ray_fixed(
+            place + Vec3::Y * SPOT_RISE,
+            Vec3::NEG_Y,
+            GROUND_REACH + SPOT_RISE,
+        )
+        .map(|(d, _)| d - SPOT_RISE)
 }
 
 /// The clear point search (0x8239F440, from 0x822A13D0): the first of
@@ -8913,6 +9132,7 @@ fn exit_plan(
 /// she fits, at the hull's height. From the 360 code but for the fit:
 /// here a clear ray from the vehicle's middle at 1.2 m to the place
 /// (inferred; the 360 tests her capsule there). The index it took with it.
+/// A place under the terrain goes up onto it ([`above_ground`]).
 pub(crate) fn clear_point_indexed(
     physics: &Physics,
     v: &ParkedVehicle,
@@ -8932,7 +9152,7 @@ pub(crate) fn clear_point_indexed(
             let way = q.with_y(from.y) - from;
             physics.cast_ray_past(from, way, way.length(), id).is_none()
         })
-        .map(|(k, q)| (k, q.with_y(base)))
+        .map(|(k, q)| (k, above_ground(physics, q.with_y(base))))
 }
 
 fn clear_point(physics: &Physics, v: &ParkedVehicle, at: Mat4) -> Option<Vec3> {
@@ -9008,7 +9228,8 @@ pub(crate) fn death_exit(
     } else {
         at.transform_point3(v.spec.seat.unwrap_or(Vec3::ZERO))
     };
-    player.step_out_at(place);
+    let place = above_ground(physics, place);
+    player.step_out_at(physics, place);
     player.character.velocity = Vec3::ZERO;
     player.driving = None;
     player.chase_target = None;
@@ -9206,7 +9427,8 @@ pub(crate) fn get_out_at(
     facing: f32,
 ) {
     get_out(physics, v, seat, player);
-    player.step_out_at(place);
+    let place = above_ground(physics, place);
+    player.step_out_at(physics, place);
     player.facing = facing;
     eprintln!(
         "boarding: out of the {} where her clip ends, at {:.2?}",
@@ -9257,21 +9479,19 @@ pub(crate) fn get_out(
             );
         } else {
             // By her height over the ground under the door
-            // (`Rider_SnapToGroundOrFall` 0x822A23F8, from 1,000 m down,
+            // (`Rider_SnapToGroundOrFall` 0x822A23F8, [`over_ground`],
             // [`m2_engine::seats::leave_entrance`]): 3 m or more (out of
             // a hovering helicopter), she falls from there; else onto the
             // ground by the door, not onto a boulder or roof over it; at
             // once (the ground is in). Inferred: the ground is the
             // world's fixed bodies, not the vehicle she leaves.
-            use m2_engine::seats::{GROUND_REACH, Leave, leave_entrance};
-            let over = physics
-                .cast_ray_fixed(place, Vec3::NEG_Y, GROUND_REACH)
-                .map(|(d, _)| d);
+            use m2_engine::seats::{Leave, leave_entrance};
+            let over = over_ground(physics, place);
             if leave_entrance(over) == Leave::Fall {
                 player.launch(place, Vec3::ZERO);
                 eprintln!("exit: {:.1} m up, she falls", over.unwrap_or(f32::INFINITY));
             } else {
-                player.step_out_at(place);
+                player.step_out_at(physics, place);
             }
         }
         let f = at.transform_vector3(Vec3::Z);
@@ -9472,6 +9692,32 @@ pub fn scope_next(
 
 #[cfg(test)]
 mod tests {
+    // #1551: the moat before the villa stands over the sea's level, and a
+    // tank under it is as deep in water as one in the sea.
+    #[test]
+    fn a_river_above_the_sea_counts_as_water_for_a_vehicle() {
+        use m2_engine::durability::SINK_SHARE;
+        use m2_math::glam::{Mat4, Vec3};
+        let mut p = m2_engine::Physics::new();
+        let tank = (Vec3::new(-1.8, 0.0, -3.5), Vec3::new(1.8, 2.5, 3.5));
+        let at = |x: f32, y: f32| Mat4::from_translation(Vec3::new(x, y, 0.0));
+        assert_eq!(super::box_under_water(&p, tank, at(0.0, 0.0)), 0.0);
+        p.set_water(-36.0);
+        // 4 m of water over the middle 64 m, none past it.
+        p.set_inland(std::sync::Arc::new(m2_assets::water::WaterHeights {
+            columns: 2,
+            rows: 2,
+            cell: 64.0,
+            origin: [-32.0, -32.0],
+            heights: vec![4.0; 4],
+            wet: Vec::new(),
+        }));
+        assert_eq!(super::box_under_water(&p, tank, at(0.0, 0.0)), 1.0);
+        assert!(super::box_under_water(&p, tank, at(0.0, 3.8)) < SINK_SHARE);
+        assert_eq!(super::box_under_water(&p, tank, at(100.0, 0.0)), 0.0);
+        assert_eq!(super::box_under_water(&p, tank, at(100.0, -40.0)), 1.0);
+    }
+
     #[test]
     fn the_deck_watch_says_whether_she_stayed_on_the_deck() {
         use super::{DECK_WATCH, deck_verdict};
@@ -9779,11 +10025,13 @@ mod tests {
                 fake_wheels: None,
                 fired: 0,
                 mg_fired: 0,
+                mount_fired: Vec::new(),
                 damage: 0.0,
                 hit: 0.0,
                 parts: None,
                 loose: Vec::new(),
                 debris_thrown: false,
+                gone: false,
             };
             assert!(super::place(
                 &mut physics,
@@ -9859,11 +10107,13 @@ mod tests {
             rolled: 0.0,
             fired: 0,
             mg_fired: 0,
+            mount_fired: Vec::new(),
             damage: 0.0,
             hit: 0.0,
             parts: None,
             loose: Vec::new(),
             debris_thrown: false,
+            gone: false,
         }];
         let dt = 1.0 / 60.0;
         let mut last = None;
@@ -9917,11 +10167,13 @@ mod tests {
             fake_wheels: None,
             fired: 0,
             mg_fired: 0,
+            mount_fired: Vec::new(),
             damage: 0.0,
             hit: 0.0,
             parts: None,
             loose: Vec::new(),
             debris_thrown: false,
+            gone: false,
         };
         let turn = Quat::from_rotation_y(0.7) * Quat::from_rotation_x(0.03);
         let at = Vec3::new(3.0, 0.05, -2.0);
@@ -10001,6 +10253,39 @@ mod tests {
         assert_eq!(heli_height(Some(-10.0), Some(0.0), 8.0, None), 8.0);
         // Nothing under it within 20 m: its height over the ground.
         assert_eq!(heli_height(Some(5.0), None, 45.0, None), 40.0);
+    }
+
+    // JetCon001's sunk jeep (2026-12-17): its exit at y -46.7 with the sea
+    // bed at -46.2 is 0.5 m under the ground, not over nothing. An exit
+    // further under is put up on the terrain, not on a roof over it.
+    #[test]
+    fn an_exit_under_the_sea_bed_finds_it() {
+        use super::{Physics, Vec3, above_ground, over_ground};
+        use m2_engine::seats::{Leave, leave_entrance};
+        use m2_engine::{CollisionShape, StaticKey};
+        use m2_math::glam::Quat;
+        let level = CollisionShape::mesh(
+            &[
+                Vec3::new(-50.0, 0.0, -50.0),
+                Vec3::new(50.0, 0.0, -50.0),
+                Vec3::new(50.0, 0.0, 50.0),
+                Vec3::new(-50.0, 0.0, 50.0),
+            ],
+            &[[0, 1, 2], [0, 2, 3]],
+        )
+        .unwrap();
+        let mut p = Physics::new();
+        for (key, y) in [(StaticKey::Cell(1), -46.2), (StaticKey::Object(1), -30.0)] {
+            p.add_static(key, &level, Vec3::Y * y, Quat::IDENTITY);
+        }
+        p.step(1.0 / 60.0);
+        let sunk = Vec3::Y * -46.7;
+        assert_eq!(above_ground(&p, sunk), sunk);
+        let over = over_ground(&p, sunk);
+        assert!(over.is_some_and(|d| (d + 0.5).abs() < 1e-3), "{over:?}");
+        assert!(matches!(leave_entrance(over), Leave::Ground(_)));
+        let deeper = above_ground(&p, Vec3::Y * -50.0);
+        assert!((deeper.y + 46.2).abs() < 1e-3, "{deeper}");
     }
 
     // A rider sat inside a cab is blocked as the 360's capsule cast finds
@@ -10305,6 +10590,7 @@ mod tests {
     fn a_blast_and_what_it_links_to_are_spawned_for_their_lights() {
         let mut db = m2_engine::Templates::default();
         let link = |child| m2_engine::lights::Link {
+            turn: m2_math::glam::Quat::IDENTITY,
             child,
             offset: Vec3::ZERO,
         };
@@ -10790,6 +11076,32 @@ mod picture_tests {
     use super::Picture;
 
     #[test]
+    fn a_frame_draws_the_lights_in_view_in_their_order_and_the_nearest_of_too_many() {
+        use m2_math::glam::Vec3;
+        use m2_render::{POINT_LIGHTS, PointLight, View};
+        let view = View::perspective(Vec3::ZERO, Vec3::Z, 1.0, 1.0, 0.1, 1000.0);
+        let lamp = |z: f32| PointLight {
+            position: Vec3::new(0.0, 0.0, z),
+            color: Vec3::ONE,
+            inner: 0.0,
+            outer: 3.0,
+        };
+        let at = |lights: Vec<PointLight>| {
+            super::lights_in_view(&view, Vec3::ZERO, lights).map(|l| l.position.z)
+        };
+        // One behind the camera is left out, one whose reach comes into
+        // view is not.
+        assert_eq!(
+            at(vec![lamp(50.0), lamp(-50.0), lamp(20.0), lamp(-1.0)])[..4],
+            [50.0, 20.0, -1.0, 0.0]
+        );
+        let many: Vec<_> = (0..60).rev().map(|i| lamp(10.0 + i as f32)).collect();
+        let drawn = at(many);
+        assert_eq!(drawn[0], 10.0 + (POINT_LIGHTS - 1) as f32);
+        assert_eq!(drawn[POINT_LIGHTS - 1], 10.0);
+    }
+
+    #[test]
     fn view_distance_draws_a_quarter_to_all_of_the_usual_reach() {
         use super::view_distance_scale;
         assert_eq!(view_distance_scale(100.0), 1.0);
@@ -11155,6 +11467,23 @@ fn step_fake_wheels(
 /// and hold, even on a hill).
 pub fn driverless_controls() -> VehicleControls {
     VehicleControls::default()
+}
+
+/// Her body, while others can't walk through it
+/// ([`crate::npc::People::make_solid`]): on her feet, riding nothing and
+/// getting into nothing.
+fn solid_hero<'a, B>(
+    player: &'a mut Player,
+    boarding: &Option<B>,
+) -> Option<&'a mut m2_engine::Character> {
+    let free = player.landed
+        && player.driving.is_none()
+        && boarding.is_none()
+        && !player.seated
+        && !player.down
+        && player.ragdoll.is_none();
+    player.character.person = None;
+    free.then_some(&mut player.character)
 }
 
 /// The people in the world's queries this frame: those on foot,

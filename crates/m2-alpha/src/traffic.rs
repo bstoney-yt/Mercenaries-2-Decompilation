@@ -924,11 +924,13 @@ mod tests {
             fake_wheels: None,
             fired: 0,
             mg_fired: 0,
+            mount_fired: Vec::new(),
             damage: 0.0,
             hit: 0.0,
             parts: None,
             loose: Vec::new(),
             debris_thrown: false,
+            gone: false,
         }];
         let dt = 1.0 / 60.0;
         let mut passed = 0;

@@ -30,7 +30,17 @@ by `Turret_Create` (see [usables.md](usables.md)).
   out to 0.55 x the size of the turret's box. The shorter way is tried
   first. A ray that hits something blocks that way,
   unless the body it hits carries material 0x2003. When both ways are
-  blocked it sets flag 0x4 (+0x74) and does not turn.
+  blocked it sets flag 0x4 (+0x74) and still turns to the yaw wanted.
+- Traced (2026-12-16): the yaw wanted (+0xC) is itself moved toward the
+  aim point at `MaxYawSpeed` (0x82274530, the point seen in the hull's
+  frame), and the turret's body is driven after it. The sweep compares
+  that with where the body points, so it is made only when the body is
+  held back by more than 15°, and its arcs lie level with the hull.
+- Traced: `TurretCoupling` ties a turret to one it follows. `Type` 0: after
+  its own step a turret gives its slave its aim point and steps it, by the
+  slave's own limits (`Turret_Step` 0x82275608); a tank's cupola gun is a
+  turret that only tilts, coupled to its ring. Any other type copies the
+  angles.
 - Traced: the back's reach is measured once, the diagonal of the
   turret body's box x **0.55** (+0x4C). The barrel's length
   (`Turret_BarrelLength` 0x82274858, +0x48) is VMX code when not set.
@@ -68,7 +78,9 @@ by `Turret_Create` (see [usables.md](usables.md)).
 - The port (2026-12-09): her vehicle's main turret picks its way round
   as `Turret_PickTurnWay` does (`m2_engine::turret_way`), the arcs
   tested against the world's fixed bodies with her gun's present pitch
-  for both ends (inferred) and the hull's tilt ignored (inferred);
+  for both ends (inferred). Until 2026-12-16 the sweep was made for the
+  whole turn to the camera, level with the world, and a blocked turret
+  stayed: on a slope it did not turn at all (#1526);
   material 0x2003 is not kept, so nothing is let through. Before that
   turrets turned straight to their aim with no sweep test. Its
   lamps light the brake lamps while braking and the reversing lamps while

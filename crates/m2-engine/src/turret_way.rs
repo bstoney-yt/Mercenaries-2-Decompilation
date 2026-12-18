@@ -1,6 +1,10 @@
 //! Which way round a turret turns, so its barrel does not swing through
 //! a wall. From the 360 code (`docs/fidelity/turrets-and-lights.md`):
 //!
+//! - `Turret_Step` 0x82275608 moves the yaw wanted toward the aim point at
+//!   the turret's own speed, and its body is driven after that. So the two
+//!   are apart only by the body's lag, and the test below is made only for
+//!   a body held back.
 //! - `Turret_PickTurnWay` 0x82275198: when the yaw wanted is more than
 //!   [`SNAP`] from where it points, it tries the short way round, then the
 //!   long way. A way is clear when the barrel's arc and the back's arc
@@ -8,7 +12,9 @@
 //!   turns straight to the yaw wanted; the long way is asked as a quarter
 //!   turn ([`LONG_STEP`]) on from where it points, that way round, again
 //!   each update; with both blocked it sets its blocked flag (0x4 at
-//!   +0x74) and stays.
+//!   +0x74) and still turns to the yaw wanted.
+//! - All of it is in the hull's own frame (the arcs' points go through the
+//!   hull's transform), so the arcs lie level with the hull, not the world.
 //! - `Turret_SweepClear` 0x82274E10: the arc from the pivot is cut into
 //!   pieces of at most [`MOST_STEP`], at the barrel's length less
 //!   [`BARREL_SLACK`] (its pitch going from now to wanted with it), and
@@ -39,12 +45,12 @@ pub enum Way {
     Near,
     Short,
     Long,
-    /// Both ways blocked: it stays.
+    /// Both ways blocked: it pushes on the short way.
     Blocked,
 }
 
-/// What a sweep needs: the pivot, the barrel's and the back's reach, and
-/// the barrel's pitch now and wanted (radians, up positive).
+/// What a sweep needs: the pivot (hull space), the barrel's and the back's
+/// reach, and the barrel's pitch now and wanted (radians, up positive).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Sweep {
     pub pivot: Vec3,
@@ -88,8 +94,9 @@ pub fn arc_clear(points: &[Vec3], clear: &dyn Fn(Vec3, Vec3) -> bool) -> bool {
     points.windows(2).all(|w| clear(w[0], w[1]))
 }
 
-/// Which way a turret pointing along `now` (world yaw) turns toward
-/// `want`, and the yaw to ask it for this update.
+/// Which way a turret pointing along `now` (yaw on its hull) turns toward
+/// `want`, and the yaw to ask it for this update. `clear` takes points in
+/// the hull's space.
 pub fn pick(now: f32, want: f32, s: &Sweep, clear: &dyn Fn(Vec3, Vec3) -> bool) -> (Way, f32) {
     let short = wrap(want - now);
     if short * short < SNAP * SNAP {
@@ -106,7 +113,7 @@ pub fn pick(now: f32, want: f32, s: &Sweep, clear: &dyn Fn(Vec3, Vec3) -> bool) 
     } else if swings(long) {
         (Way::Long, now + LONG_STEP.copysign(long))
     } else {
-        (Way::Blocked, now)
+        (Way::Blocked, want)
     }
 }
 
@@ -156,7 +163,7 @@ mod tests {
 
     // The back swings too, at its own reach: a post close behind on the
     // right blocks the short way even with the barrel's arc clear; with
-    // everything blocked it stays.
+    // everything blocked it still asks for what it wants.
     #[test]
     fn the_back_is_swept_at_its_own_reach() {
         let post = |a: Vec3, b: Vec3| {
@@ -167,7 +174,7 @@ mod tests {
         assert_eq!(way, Way::Long);
         assert_eq!(
             pick(0.0, FRAC_PI_2, &sweep(), &|_, _| false),
-            (Way::Blocked, 0.0)
+            (Way::Blocked, FRAC_PI_2)
         );
     }
 }

@@ -2129,12 +2129,14 @@ pub struct HandGun {
     /// ([`crate::weapons::ai_hand_arc`]).
     pub aim_ai: f32,
     /// How fast its round flies fired by a soldier, m/s: the round's
-    /// `ControllerVelocity` `Velocity` times `HumanBoost`, no
-    /// `MaxVelocity` cap ([`crate::weapons::person_speed`]); 0 where the
-    /// round gives none.
+    /// `ControllerVelocity` `Velocity`, without the player's `HumanBoost`
+    /// ([`crate::weapons::launch_speed`]); 0 where the round gives none.
     pub speed: f32,
     /// Its round's `GravityScale` (0: it flies straight).
     pub fall: f32,
+    /// Its round's own model (`ModelName`), a glowing streak; none on the
+    /// shotguns' and sniper rifles' rounds.
+    pub round_model: Option<u32>,
 }
 
 impl HandGun {
@@ -2152,8 +2154,9 @@ impl HandGun {
             hint: w.hint,
             pellets: w.pellets,
             aim_ai: w.aim_ai,
-            speed: crate::weapons::person_speed(w.ammo.velocity, w.ammo.human_boost),
+            speed: w.ammo.velocity,
             fall: w.ammo.gravity,
+            round_model: w.ammo.model,
         }
     }
 }
@@ -2198,15 +2201,9 @@ pub fn hand_guns(db: &Layer<'_>) -> HashMap<u32, HandGun> {
                         .float(r, name_hash("MaxAimAngleAi"))
                         .unwrap_or(15.0)
                         .to_radians(),
-                    speed: velocity.of_template(ammo).first().map_or(0.0, |&v| {
-                        crate::weapons::person_speed(
-                            velocity.float(v, name_hash("Velocity")).unwrap_or(0.0),
-                            velocity
-                                .float(v, crate::weapons::HUMAN_BOOST)
-                                .unwrap_or(1.0),
-                        )
-                    }),
+                    speed: velocity.get(ammo, "Velocity").unwrap_or(0.0),
                     fall: physics.get(ammo, "GravityScale").unwrap_or(0.0),
+                    round_model: models.get(&ammo).copied().filter(|&m| m != 0),
                 },
             ))
         })

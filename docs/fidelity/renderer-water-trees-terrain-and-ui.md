@@ -142,6 +142,18 @@ how the vertex shader combines the rows is not read here. In particular,
 what row 3 (3/wavelength) is used for, whether the sum is plain
 (Gerstner or sine) and the sign convention all remain open.
 
+### Foam and the water's edge (2026-12-16, #1517, #1518)
+
+From the PC game's shader file (`PgWaterFP`), in our own words. The water
+looked through is the scene's linear depth less the surface's, along the
+view. Foam is laid at `0.85 x foam alpha x (1 - 0.33 x metres)`, its map
+sampled twice (scales 0.1 and 0.15) over the world's place plus the
+screen's bent by the wave (0.1 of the normal), lit by sun and ambient.
+After it the whole surface fades to the scene behind it by
+`1 - 0.95 x metres`. The port does the same. Not ported: the scene behind
+bent by the wave (its refraction), the wakes' foam mask. Not checked: that
+the Xbox 360's shader is the same.
+
 ## Port checklist
 
 1. Replace the invented sea waves with the 20 waves above and g = 9.18,
@@ -166,6 +178,23 @@ Coverage: 352 functions newly cited (349 named, tag
 - How the water vertex shader (in `shaders.bin`) combines the `Waves`
   rows, including the use of row 3.
 - The tree cell streaming budget in `Trees_FrameUpdate`.
+
+### How scrub goes with distance (2026-12-17, #1602)
+
+- Draw 0x821F8878 draws a mesh's patch while the patch's view depth less its
+  radius is within the mesh's second fade distance (plus 8 m).
+- 0x821F8460 builds `AlphaVec` from the view and the two distances; the
+  vertex shader hands `saturate(dot(AlphaVec, position))` to the pixel
+  shader, and all three scrub pixel shaders (`PgScrubLightFP`,
+  `PgDiffAmbOccFP`, `PgDiffSpecNormAmbOccFP`) multiply alpha by it.
+- Read from the running game, a 50/70 m mesh's factor is 1 at 30 m of depth
+  and 0 at 50 m: `clamp((start - depth) / (end - start), 0, 1)`. So grass is
+  gone at the first distance, not the second.
+- Cut-outs keep their alpha test, so they thin out; the others are blended
+  while they fade.
+- Ours: `ClumpMesh::depth_fade`, `MaterialDesc::depth_fade`. Differs: ours
+  picks whole, fading or gone by clump, the 360 by patch; the pixels' alpha
+  is the same.
 
 ## Every function (address and name)
 

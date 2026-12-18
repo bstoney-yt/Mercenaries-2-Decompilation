@@ -1,5 +1,7 @@
 # Beta readiness
 
+> **2026-12-18:** the current target is a human-playable single-player 1.0, with multiplayer after 1.0. See [BETA_ROADMAP.md](BETA_ROADMAP.md#current-direction-2026-12-18). This assessment is the record of 2026-10-26.
+
 Assessment of `main` at `de7ea9d` (2026-10-26), for the move from alpha to a
 playable beta. Revised the same day: release targets split into
 single-player and co-op beta, story progression separated from isolated

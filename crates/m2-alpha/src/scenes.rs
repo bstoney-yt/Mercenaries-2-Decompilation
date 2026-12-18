@@ -129,7 +129,15 @@ fn own_launch(o: &Options) -> Option<&'static str> {
             o.log_check
                 || o.survival_check
                 || o.ragdoll_check
+                || o.sea_check
+                || o.knockdown_check
+                || o.beam_check
+                || o.round_check
+                || o.spray_check
+                || o.soldier_round_check
+                || o.vehicle_round_check
                 || o.binocular_check
+                || o.back_blast_check
                 || o.camera_check.is_some()
                 || o.write_config,
             "it needs no world",

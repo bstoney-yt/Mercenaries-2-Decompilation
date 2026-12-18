@@ -154,9 +154,11 @@ pub struct MaterialDesc {
     /// Fades alpha towards the silhouette, where the surface turns away
     /// from the camera (smoke and other soft volumes).
     pub soft_edge: bool,
-    /// A searchlight's beam: its alpha is scaled by the frame's
+    /// A beam of light (a searchlight's cone, a bullet's streak): blended
+    /// on display values, as the game's frame is, its glow times its
+    /// texture as stored. Its alpha is scaled by the frame's
     /// [`beam_gain`](crate::Lighting::beam_gain), so the lit-up night shows
-    /// them and the day does not.
+    /// the searchlights' and the day does not.
     pub beam: bool,
     /// Specular highlights: colour, strength map and sharpness. `None` is
     /// a matte surface.
@@ -182,6 +184,8 @@ pub struct MaterialDesc {
     /// (upload it [`TextureFormat::Rgba8Unorm`]). Unclamped sun plus
     /// ambient light.
     pub ground: bool,
+    /// Ground's fade distances; `None` keeps the renderer's own.
+    pub ground_fade: Option<GroundFade>,
     /// Linear RGB scale of the sunlight a lit surface takes.
     pub direct: [f32; 3],
     /// Linear RGB scale of the ambient light a lit surface takes.
@@ -211,6 +215,18 @@ pub struct MaterialDesc {
     /// Water: waves fade where a pixel spans more than 2 / this of their
     /// wavelength (fully at 1 / this).
     pub water_fade: f32,
+    /// Fades alpha out with view depth ([`DepthFade`]).
+    pub depth_fade: Option<DepthFade>,
+}
+
+/// Alpha scaled by view depth (metres along the view, not the distance):
+/// whole as far as `whole`, gone at `gone`. A [`BlendMode::Masked`]
+/// surface thins out, as its alpha falls below the cutoff; an opaque one
+/// is not changed.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DepthFade {
+    pub whole: f32,
+    pub gone: f32,
 }
 
 /// A reflection of the surroundings, along the view mirrored in the
@@ -226,7 +242,8 @@ pub struct Reflection {
 /// Light a surface gives off.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Emissive {
-    /// Linear RGB scale.
+    /// RGB scale: of the map as stored, on display values, where the
+    /// frame's light is summed in them; else linear.
     pub color: [f32; 3],
     /// Per-texel colour, sampled with the base map's coordinates; takes
     /// the specular map's place, so a material has one or the other.
@@ -270,6 +287,20 @@ pub struct DetailMap {
     pub tile: f32,
 }
 
+/// Where ground's colour map takes over from its tiled layers and where
+/// its detail grain fades out, metres from the camera: the 360's
+/// `FadeDistances`, which each terrain patch keeps as starts and
+/// 1 / (end − start) (`TerrainMeshRenderable_Init` 0x821F4F08).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GroundFade {
+    /// The colour map starts to take over here and has by `global_end`.
+    pub global_start: f32,
+    pub global_end: f32,
+    /// The detail grain starts to fade here and is gone by `detail_end`.
+    pub detail_start: f32,
+    pub detail_end: f32,
+}
+
 impl Default for MaterialDesc {
     fn default() -> Self {
         Self {
@@ -291,6 +322,7 @@ impl Default for MaterialDesc {
             layers: [None; 4],
             depth_bias: false,
             ground: false,
+            ground_fade: None,
             direct: [1.0; 3],
             ambient: [1.0; 3],
             emissive: None,
@@ -301,6 +333,7 @@ impl Default for MaterialDesc {
             water_sky: 1.0,
             water_waves: 1.0,
             water_fade: 8.0,
+            depth_fade: None,
         }
     }
 }

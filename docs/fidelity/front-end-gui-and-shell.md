@@ -75,10 +75,28 @@ game's states in [game-flow.md](game-flow.md).
   (`Shell_QueueMessageOnce` 0x8237B4B0). A new save is offered only with
   more than **0x20000** units free on the storage device
   (`Shell_CreateSaveIfSpace` 0x8237D4F0; Open: the unit).
-- Traced: **the minimap movie** (`Minimap_*` 0x823707F8-0x82372170). It
-  binds the clips `_level1.map_mc`, `icons_mask_mc`, `insidemap_mc`,
-  `iconsStickyMaster_mc`, `iconsMaster_mc`, `crosshair_mc` and the icon
-  header, and keeps up to **512 blips** (`Minimap_AddBlip` 0x82370BD0).
+- Traced: **the PDA map's icons** (0x823707F8-0x82372170; earlier named
+  the minimap movie here, wrongly: it is the PDA's map, `map.swf` on
+  `topbar`'s `_level1`). It binds the clips `_level1.map_mc`,
+  `icons_mask_mc`, `insidemap_mc`, `iconsStickyMaster_mc`,
+  `iconsMaster_mc`, `crosshair_mc` and the icon header, and keeps up to
+  **512 blips** (0x82370BD0). The movie attaches the icons (its `onLoad`)
+  but places none: its own placing runs only in its test mode. Each frame
+  after the movie's (0x823831F0 -> 0x82371450) the engine places every
+  icon (0x823708F8: map position x 0.25, 0x820DABDC, against the inner
+  map, times the map's scale; sticky ones held to the window's edge,
+  others hidden outside it) and picks the one under the crosshair
+  (0x82370EA0, within 225 squared, 0x820F8C1C: `updateHit`, `iconHeader`,
+  `clearHit`). Known blips' `UpdateBlip`s stay with the engine; only the
+  beacon's and new blips' reach the movie (0x82323E78). Ported in
+  `m2-alpha`'s `pda_map`.
+- Traced: **a movie's `onLoad`** (the sprite's load event, 0x8273A128):
+  event 10 (`onLoad`, names at 0x82B4D1D0) is queued with the sprite's
+  first frame's actions (0x82739558) and runs after them, once, so the
+  handler that frame sets is the one called. The PDA map sets its own
+  there: it attaches the icons, centres on her and sets the pan limits
+  (`widthHalf`, `heightHalf`); without it the map showed no icons and its
+  pan had no limit.
 - Traced: **the GPS line** (`GpsTrail_AddPoint` 0x82388798,
   `Gps_SendLines` 0x82388870). The route is kept as up to **256 points**
   (x, z), laid from the destination end, so the newest is her end. A
@@ -88,10 +106,16 @@ game's states in [game-flow.md](game-flow.md).
   full it shifts by eight, which drops the eight points at the
   destination end (**inferred**; a Xenia run is to check it). The points
   are road polyline points only; neither her place nor the destination
-  is added, so the line stops on the road nearest the destination. The map movie gets `removeGPS`, then one
-  `GPSsystem(start, x1, z1, x2, z2)` per pair of neighbouring points, the
-  newest pair first and marked as the start, with (x + 35, z + 40)
-  applied. The points are the road route's ([road-routes.md](road-routes.md)).
+  is added, so the line stops on the road nearest the destination. The
+  GPS step (0x82439930) sends it whole to the PDA widget's own movie,
+  `topbar` (0x82260278: the widget at +900, a Flash one; not a movie of
+  its own named `map`, as the port had it until 2026-12-17): `ClearGPS`
+  (0x820D2688), then one `AddGPSLine(start, x1, z1, x2, z2)` (0x820DAD18)
+  per pair of neighbouring points, the newest pair first and marked as
+  the start, with (x + 35, z + 40) applied; `topbar` passes them to its
+  map on `_level1` (`removeGPS`, `GPSsystem`). It then waits **15 s**
+  (0x820B7B44) and works the route out and sends it again, changed or
+  not, so a map loaded meanwhile gets it. The points are the road route's ([road-routes.md](road-routes.md)).
   Open: why 35 and 40.
 - Traced: **partner tags** (`Hud_AddPartnerTag` 0x823772A0). A partner's
   tag is placed **2 m above** their position, and when they are more than
@@ -122,7 +146,13 @@ game's states in [game-flow.md](game-flow.md).
   0x82396AE8, an LCG ×1664525 + 1013904223 seeded 0xC72F1243), turns it
   upward (|y|), and rotates it. `Object_BoxCentreWorld` 0x82396988 gives
   the world centre of an object's physics box.
-- The port: its HUD and menus have no Flash player. It has the alarm
+- Traced: the Flash movies' script interpreter is 0x8270E340. Its
+  `delete name` (action 0x3B) first finds the object that has the variable
+  (0x826FF440: the scopes from the inside out, then the timeline the script
+  runs on, then `_global`) and deletes it there. The contract fanfare ends
+  its count-up this way, from inside a function; the port does the same
+  (`crates/m2-assets/src/flash/avm1.rs`, `--fanfare-check`).
+- The port: it plays the movies itself (`crates/m2-assets/src/flash`). It has the alarm
   flow and the GPS destination events, the GPS road route and its line
   on the map (`gps_route.rs`, 2026-12-12) and the held-direction repeat
   (`pad.rs` `KeyRepeat`); no partner distance tag.

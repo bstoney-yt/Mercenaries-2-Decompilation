@@ -33,6 +33,7 @@ use rapier3d::control::{
 
 use crate::collision_layers::{self, Preset, layer_of, seen_by};
 use crate::durability::FAKE_TO_REAL;
+use crate::people_solid::{SolidPerson, walk_among};
 use crate::tuning::{
     BikeTuning, BoatFloat, BoatTuning, EngineTuning, FlightTuning, Gearbox, Handling, PitTuning,
     Springs, TankTuning, Tyres,
@@ -41,7 +42,7 @@ use crate::vehicle::VehicleSpec;
 use rapier3d::prelude as r;
 
 mod winch_cable;
-pub use winch_cable::{CARGO_TILT, CableId, HALF_LINK, LINK_MASS, LINK_RADIUS, MIN_LINKS_TO_HOOK};
+pub use winch_cable::{CARGO_TILT, CableId, HALF_LINK, LINK_RADIUS, MIN_LINKS_TO_HOOK};
 
 /// Steepest slope a character walks up, radians, when its template gives
 /// none: `ImpassableSlopeAngle`'s registered 60 degrees (0x823EAE98),
@@ -173,7 +174,7 @@ struct HavokFriction<'a> {
 
 impl r::PhysicsHooks for HavokFriction<'_> {
     /// Loose pieces of one object never meet each other; any others meet
-    /// by their groups ([`same_system`]).
+    /// by their groups ([`filtered_apart`]).
     fn filter_contact_pair(&self, context: &r::PairFilterContext) -> Option<r::SolverFlags> {
         let (Some(a), Some(b)) = (
             context.colliders.get(context.collider1),
@@ -190,7 +191,8 @@ impl r::PhysicsHooks for HavokFriction<'_> {
         if over(h1, h2) || over(h2, h1) {
             return None;
         }
-        (!same_system(a.user_data, b.user_data)).then_some(r::SolverFlags::COMPUTE_RIGID_IMPULSES)
+        (!filtered_apart(a.user_data, b.user_data))
+            .then_some(r::SolverFlags::COMPUTE_RIGID_IMPULSES)
     }
 
     fn modify_solver_contacts(&self, context: &mut r::ContactModificationContext) {
@@ -279,11 +281,36 @@ fn max_speed_fade(top: f32, speed: f32) -> f32 {
 /// 0xFFFE) and keeps them through rebuilds, its bodies taking the one
 /// their record's bits 5..8 of word 6 pick (0x8216BC08 -> 0x8216C090;
 /// 0 on 16,077 of the install's 16,088 bodies, from samples). The
-/// sub-system test after it (bits 5..9) never refuses here: every
-/// physics object's sub-system id is 0 (vtable +0x104, 0x828280B0).
-/// Here a collider's `user_data` holds its group, 0 for none.
-fn same_system(a: u128, b: u128) -> bool {
-    a != 0 && a == b
+/// sub-system test after it (bits 5..9) refuses a pair whose ids differ
+/// and are both other than 0: only light rubble has one
+/// ([`rubble_sub_system`]; every other object's is 0, vtable +0x104,
+/// 0x828280B0). Here a collider's `user_data` holds its group (the low 16
+/// bits, 0 for none) and over it its sub-system id.
+fn filtered_apart(a: u128, b: u128) -> bool {
+    let (group_a, group_b) = (a & 0xFFFF, b & 0xFFFF);
+    let (sub_a, sub_b) = (a >> SUB_SYSTEM_SHIFT, b >> SUB_SYSTEM_SHIFT);
+    (group_a != 0 && group_a == group_b) || (sub_a != 0 && sub_b != 0 && sub_a != sub_b)
+}
+
+/// Where a collider's `user_data` holds its sub-system id.
+const SUB_SYSTEM_SHIFT: u32 = 16;
+
+/// The sub-system id of a piece weighing `tonnes` that `parent` broke
+/// into: 1 to 30 by its parent for a light one, 0 for a heavy one.
+///
+/// From the 360 code: a debris body's (vtable +0x104, 0x8218B818) is its
+/// parent's id modulo 30, plus 1, when the piece is light
+/// ([`LIGHT_BELOW_TONNES`](crate::disposer::LIGHT_BELOW_TONNES): its spawn
+/// record's bit 0x10, set by 0x8220A9A8) and its template's
+/// `_DebrisPhysics` has `UseLimitedCollision` (the default, and on every
+/// debris template read). So light pieces of two break-ups pass through
+/// each other, and meet everything else.
+fn rubble_sub_system(parent: u32, tonnes: f32) -> u128 {
+    if tonnes < crate::disposer::LIGHT_BELOW_TONNES {
+        u128::from(parent % 30 + 1)
+    } else {
+        0
+    }
 }
 
 fn vector(v: Vec3) -> r::Vector {
@@ -767,10 +794,27 @@ pub struct LoosePiece {
     shape: r::SharedShape,
     /// Kilograms.
     pub mass: f32,
+    /// Its centre of mass, in its node's space: its `PHY2` body's own (the
+    /// 360 builds the body with it, record +0x28, 0x8216A290); `None`
+    /// where its shape's own stands in.
+    pub heart: Option<Vec3>,
     /// How it slides and slows.
     pub material: BodyMaterial,
     /// Model space to the node's space, at rest.
     pub from_model: Mat4,
+}
+
+/// The centre of mass of `PHY2` bodies taken as one, each a record and
+/// where its node is.
+fn heart_of<'a>(
+    bodies: impl IntoIterator<Item = (&'a m2_assets::physics::Body, Mat4)>,
+) -> Option<Vec3> {
+    let (kg, sum) = bodies
+        .into_iter()
+        .map(|(b, at)| (b.mass, at.transform_point3(Vec3::from(b.centre_of_mass))))
+        .filter(|(kg, at)| *kg > 0.0 && kg.is_finite() && at.is_finite())
+        .fold((0.0, Vec3::ZERO), |(m, s), (kg, at)| (m + kg, s + at * kg));
+    (kg > 0.0).then(|| sum / kg)
 }
 
 impl LoosePiece {
@@ -779,6 +823,7 @@ impl LoosePiece {
     /// commonest body ([`BodyMaterial::COMMON`]).
     pub fn block(node: Option<u16>, centre: Vec3, half: Vec3, mass: f32) -> Self {
         Self {
+            heart: None,
             node,
             shape: r::SharedShape::compound(vec![(
                 pose(centre, Quat::IDENTITY),
@@ -788,6 +833,16 @@ impl LoosePiece {
             material: BodyMaterial::COMMON,
             from_model: Mat4::IDENTITY,
         }
+    }
+
+    /// Its mass about its own centre of mass, its inertia its shape's.
+    fn mass_properties(&self) -> r::MassProperties {
+        let mut out = self.shape.mass_properties(1.0);
+        out.set_mass(self.mass, true);
+        if let Some(heart) = self.heart {
+            out.local_com = vector(heart);
+        }
+        out
     }
 
     /// The middle of its box, in its node's space.
@@ -859,6 +914,19 @@ fn whole_bodies(p: &Phy2, off: impl Fn(usize) -> bool) -> Vec<usize> {
 }
 
 impl Loose {
+    /// One that comes loose as `piece` alone, which moves no nodes.
+    pub fn single(piece: LoosePiece) -> Self {
+        Self {
+            mass: piece.mass,
+            pieces: vec![piece],
+            breaks: false,
+            intact: None,
+            rest: Vec::new(),
+            owner: Vec::new(),
+            flying: Vec::new(),
+        }
+    }
+
     /// How `model` comes loose by its `PHY2` `p`; `None` unless a body of
     /// it moves.
     fn of(model: &Model<'_>, p: &Phy2) -> Option<Self> {
@@ -910,10 +978,14 @@ impl Loose {
                         .and_then(|n| u16::try_from(n).ok())
                         .and_then(|n| model.node_to_model(n))
                         .unwrap_or(Mat4::IDENTITY);
-                    shape_box(p, k, node)
+                    loose_shape(p, k, node)
                 })
                 .collect();
             (!boxes.is_empty() && !whole.is_empty()).then(|| LoosePiece {
+                heart: heart_of(whole.iter().map(|&b| {
+                    let n = body_node(b).map_or(Mat4::IDENTITY, |n| rest[usize::from(n)]);
+                    (&p.bodies[b], n)
+                })),
                 node: None,
                 shape: r::SharedShape::compound(boxes),
                 mass: loose_mass(whole.iter().map(|&b| loose_mass(p.bodies[b].mass)).sum()),
@@ -930,12 +1002,13 @@ impl Loose {
             for (b, node) in broken {
                 let from_model = rest[usize::from(node)].inverse();
                 let boxes: Vec<_> = shapes_of(b)
-                    .filter_map(|k| shape_box(p, k, Mat4::IDENTITY))
+                    .filter_map(|k| loose_shape(p, k, Mat4::IDENTITY))
                     .collect();
                 if boxes.is_empty() || !from_model.is_finite() {
                     continue;
                 }
                 pieces.push(LoosePiece {
+                    heart: heart_of([(&p.bodies[b], Mat4::IDENTITY)]),
                     node: Some(node),
                     shape: r::SharedShape::compound(boxes),
                     mass: loose_mass(p.bodies[b].mass),
@@ -987,14 +1060,26 @@ impl Loose {
         breaks: bool,
         rest: Vec<Mat4>,
     ) -> Option<Self> {
+        let parents: Vec<_> = model.nodes.iter().map(|n| n.parent).collect();
+        Self::on_nodes(&parents, pieces, breaks, rest)
+    }
+
+    /// [`with_pieces`](Self::with_pieces) for a model whose nodes hang on
+    /// `parents`.
+    pub fn on_nodes(
+        parents: &[Option<u16>],
+        pieces: Vec<LoosePiece>,
+        breaks: bool,
+        rest: Vec<Mat4>,
+    ) -> Option<Self> {
         if pieces.is_empty() {
             return None;
         }
         // Each node goes with the nearest piece at or above it.
-        let owner: Vec<Option<usize>> = (0..model.nodes.len())
+        let owner: Vec<Option<usize>> = (0..parents.len())
             .map(|n| {
                 let mut at = Some(n as u16);
-                for _ in 0..=model.nodes.len() {
+                for _ in 0..=parents.len() {
                     let here = at?;
                     if let Some(i) = pieces.iter().position(|q| match q.node {
                         Some(m) => m == here,
@@ -1002,7 +1087,7 @@ impl Loose {
                     }) {
                         return Some(i);
                     }
-                    at = model.nodes.get(usize::from(here))?.parent;
+                    at = *parents.get(usize::from(here))?;
                 }
                 None
             })
@@ -1220,7 +1305,7 @@ fn chunk_pieces(
             Some((p, b, node))
         });
         let body = found.map(|(p, b, _)| &p.bodies[b]);
-        // Its body's own shapes, each a box as a loose prop's are
+        // Its body's own shapes, as a loose prop's are
         // ([`Loose::of`]), from the body's node into the piece's;
         // without them, a box round its geometry.
         let shapes: Vec<_> = found
@@ -1228,7 +1313,7 @@ fn chunk_pieces(
                 let to = from_model * rest[usize::from(node)];
                 (0..p.shapes.len())
                     .filter(|&k| p.body_of(k) == Some(b))
-                    .filter_map(|k| shape_box(p, k, to))
+                    .filter_map(|k| loose_shape(p, k, to))
                     .collect()
             })
             .unwrap_or_default();
@@ -1241,6 +1326,9 @@ fn chunk_pieces(
             shapes
         };
         pieces.push(LoosePiece {
+            heart: found.and_then(|(p, b, node)| {
+                heart_of([(&p.bodies[b], from_model * rest[usize::from(node)])])
+            }),
             node: Some(n),
             shape: r::SharedShape::compound(shape),
             mass: body.map_or(
@@ -1348,6 +1436,7 @@ impl SentOff {
                 let Some(n) = piece.node else { continue };
                 let mut boxes = Vec::new();
                 let (mut kg, mut material) = (0.0, None);
+                let mut hearts = Vec::new();
                 for (b, body) in p.bodies.iter().enumerate() {
                     let Some(on) = p
                         .parts
@@ -1365,14 +1454,16 @@ impl SentOff {
                     boxes.extend(
                         (0..p.shapes.len())
                             .filter(|&k| p.body_of(k) == Some(b))
-                            .filter_map(|k| shape_box(p, k, to)),
+                            .filter_map(|k| loose_shape(p, k, to)),
                     );
                     kg += body.mass;
+                    hearts.push((body, to));
                     material.get_or_insert(BodyMaterial::of(body));
                 }
                 if !boxes.is_empty() {
                     piece.shape = r::SharedShape::compound(boxes);
                     piece.mass = loose_mass(kg);
+                    piece.heart = heart_of(hearts);
                     piece.material = material.unwrap_or(BodyMaterial::DEBRIS);
                     bodied[i] = true;
                 }
@@ -1385,10 +1476,31 @@ impl SentOff {
         })
     }
 
+    /// The parts sent off as `pieces`, each a body by its own shape.
+    pub fn of_pieces(pieces: Loose) -> Self {
+        Self {
+            small: vec![false; pieces.pieces.len()],
+            bodied: vec![true; pieces.pieces.len()],
+            pieces,
+        }
+    }
+
     /// Whether piece `i` is a falling point (smaller than
     /// [`DEBRIS_BODY_MIN`] across), not a body.
     pub fn is_point(&self, i: usize) -> bool {
         self.small.get(i).copied().unwrap_or(false)
+    }
+
+    /// Whether any of what part `i` is drawn with goes with a piece of
+    /// `broken` too: the two are the same part of the model. From samples:
+    /// 11,136 of the 11,182 parts sent off by the 1,075 models that also
+    /// break into pieces are (11,086 of them the piece's own node).
+    pub fn in_pieces_of(&self, i: usize, broken: &Loose) -> bool {
+        self.pieces
+            .owner
+            .iter()
+            .zip(&broken.owner)
+            .any(|(sent, piece)| *sent == Some(i) && piece.is_some())
     }
 
     /// Piece `i`'s box sides along its node's axes, metres.
@@ -1594,11 +1706,26 @@ pub(crate) fn boat_walk(model: &Model<'_>, p: &Phy2, body: usize) -> crate::vehi
     walk
 }
 
-/// A box round `PHY2` shape `k` (its convex radius included, as its
-/// triangles have it), placed by `to` from its body node's space.
-fn shape_box(p: &Phy2, k: usize, to: Mat4) -> Option<(r::Pose, r::SharedShape)> {
+/// `PHY2` shape `k` as a loose piece collides with it, placed by `to`
+/// from its body node's space ([`own_shape`]).
+fn loose_shape(p: &Phy2, k: usize, to: Mat4) -> Option<(r::Pose, r::SharedShape)> {
     let s = p.shapes.get(k)?;
-    let (v, _) = s.geometry.triangles(s.radius);
+    let at = to * p.shape_place(k).map_or(Mat4::IDENTITY, place);
+    own_shape(&s.geometry, s.radius, at)
+}
+
+/// `geometry` as a moving body's shape, placed by `at`: the ball, capsule,
+/// box or hull it is, its convex radius included. A body's own shapes are
+/// what the 360 builds it of (0x8216A290). A box stands in for a mesh (a
+/// moving body needs a closed shape) and for a hull too thin to be one
+/// ([`LOOSE_HALF`]).
+fn own_shape(
+    geometry: &m2_assets::physics::Geometry,
+    radius: f32,
+    at: Mat4,
+) -> Option<(r::Pose, r::SharedShape)> {
+    use m2_assets::physics::Geometry;
+    let (v, _) = geometry.triangles(radius);
     let (lo, hi) = v.iter().fold(
         (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN)),
         |(lo, hi), &x| (lo.min(Vec3::from(x)), hi.max(Vec3::from(x))),
@@ -1606,16 +1733,43 @@ fn shape_box(p: &Phy2, k: usize, to: Mat4) -> Option<(r::Pose, r::SharedShape)> 
     if lo.x > hi.x {
         return None;
     }
-    let at = to
-        * p.shape_place(k).map_or(Mat4::IDENTITY, place)
-        * Mat4::from_translation((lo + hi) * 0.5);
-    let (scale, rotation, translation) = at.to_scale_rotation_translation();
-    let half = ((hi - lo) * 0.5 * scale.abs()).max(Vec3::splat(LOOSE_HALF));
-    (half.is_finite() && translation.is_finite() && rotation.is_finite()).then(|| {
-        (
+    let (middle, half) = ((lo + hi) * 0.5, (hi - lo) * 0.5);
+    let (scale, rotation, translation) =
+        (at * Mat4::from_translation(middle)).to_scale_rotation_translation();
+    let half = half * scale.abs();
+    if !(half.is_finite() && translation.is_finite() && rotation.is_finite()) {
+        return None;
+    }
+    let placed = |x: Vec3| {
+        let x = at.transform_point3(x);
+        r::Vector::new(x.x, x.y, x.z)
+    };
+    let thick = half.min_element() >= LOOSE_HALF;
+    let own = match geometry {
+        Geometry::Sphere if thick => Some((
+            pose(translation, Quat::IDENTITY),
+            r::SharedShape::ball(half.max_element()),
+        )),
+        Geometry::Capsule { a, b } if thick => Some((
+            r::Pose::IDENTITY,
+            r::SharedShape::capsule(
+                placed(Vec3::from(*a)),
+                placed(Vec3::from(*b)),
+                radius * scale.abs().max_element(),
+            ),
+        )),
+        Geometry::Convex { .. } if thick => {
+            let points: Vec<_> = v.iter().map(|&x| placed(Vec3::from(x))).collect();
+            r::SharedShape::convex_hull(&points).map(|h| (r::Pose::IDENTITY, h))
+        }
+        _ => None,
+    };
+    own.or_else(|| {
+        let half = half.max(Vec3::splat(LOOSE_HALF));
+        Some((
             pose(translation, rotation.normalize()),
             r::SharedShape::cuboid(half.x, half.y, half.z),
-        )
+        ))
     })
 }
 
@@ -1676,8 +1830,17 @@ impl CollisionShape {
             runs.clear();
         }
         let count = kept.len();
-        let shape =
-            r::SharedShape::trimesh(vertices.iter().map(|&v| vector(v)).collect(), kept).ok()?;
+        // Without the edge fix, what slides over a flat face meets the seam
+        // between its triangles as a wall: a car at 32 m/s up the PMC's
+        // bridge lost half its speed in a step and flipped on the ramp's
+        // diagonal (playtest 2026-12-17). Both sides stay solid, as they
+        // were.
+        let shape = r::SharedShape::trimesh_with_flags(
+            vertices.iter().map(|&v| vector(v)).collect(),
+            kept,
+            r::TriMeshFlags::FIX_INTERNAL_EDGES_TWO_SIDED,
+        )
+        .ok()?;
         Some(Self {
             shape,
             triangles: count,
@@ -1768,7 +1931,7 @@ impl CollisionShape {
     /// given and parses, else its rigid visible geometry at `lod` (a stand
     /// in).
     pub fn for_model(model: &Model<'_>, phy2: Option<&[u8]>, lod: u32) -> Option<Self> {
-        Self::for_model_part(model, phy2, lod, None, None)
+        Self::for_model_part(model, phy2, lod, None, None, false)
     }
 
     /// [`for_model`](Self::for_model) with its nodes where `nodes` (model
@@ -1781,7 +1944,24 @@ impl CollisionShape {
         lod: u32,
         nodes: &[Mat4],
     ) -> Option<Self> {
-        Self::for_model_part(model, phy2, lod, None, Some(nodes))
+        Self::for_model_part(model, phy2, lod, None, Some(nodes), false)
+    }
+
+    /// What still stands in the way once `model` is wrecked: its `PHY2`
+    /// shapes on the parts its wreck shows (a blown-up villa front's floor
+    /// and steps). `None` for a model with no wreck to show, or whose
+    /// wreck shows no such shape.
+    ///
+    /// From the 360 code: an object whose state changes has its physics
+    /// rebuilt for the parts it shows now (0x82182CE8 -> 0x82152780 ->
+    /// 0x821831B0). Those on a body with mass are left out: the 360's
+    /// would move, and the port throws its own pieces ([`Breakup`]).
+    pub fn for_wreck(model: &Model<'_>, phy2: Option<&[u8]>) -> Option<Self> {
+        let states = model.states.as_ref()?;
+        if states.hidden(&model.nodes, true) == states.hidden(&model.nodes, false) {
+            return None;
+        }
+        Self::for_model_part(model, phy2, 0, None, None, true)
     }
 
     /// The `PHY2` shapes [`for_model`](Self::for_model) stands in the
@@ -1823,7 +2003,7 @@ impl CollisionShape {
     /// vertices carry in their position's `w`: its visible geometry at
     /// `lod`, in model space.
     pub fn for_sub_object(model: &Model<'_>, index: u32, lod: u32) -> Option<Self> {
-        Self::for_model_part(model, None, lod, Some(index), None)
+        Self::for_model_part(model, None, lod, Some(index), None, false)
     }
 
     fn for_model_part(
@@ -1832,6 +2012,7 @@ impl CollisionShape {
         lod: u32,
         sub_object: Option<u32>,
         posed: Option<&[Mat4]>,
+        wrecked: bool,
     ) -> Option<Self> {
         let mut vertices = Vec::new();
         let mut triangles = Vec::new();
@@ -1869,13 +2050,16 @@ impl CollisionShape {
             let hidden = model
                 .states
                 .as_ref()
-                .map(|s| s.hidden(&model.nodes, false))
+                .map(|s| s.hidden(&model.nodes, wrecked))
                 .unwrap_or_default();
             for (k, s) in p.shapes.iter().enumerate() {
-                let shown = p
-                    .parts
-                    .get(s.part)
-                    .is_some_and(|q| !hidden.get(q.node as usize).copied().unwrap_or(false));
+                let shown = p.parts.get(s.part).is_some_and(|q| {
+                    !hidden.get(q.node as usize).copied().unwrap_or(false)
+                        && !(wrecked
+                            && p.body_of(k)
+                                .and_then(|b| p.bodies.get(b))
+                                .is_some_and(|b| !b.is_fixed()))
+                });
                 if !shown {
                     continue;
                 }
@@ -1926,7 +2110,7 @@ impl CollisionShape {
             ghost_part = split.ghost_part;
             off_ragdoll = split.off_ragdoll;
         }
-        let stand_in = !shaped && triangles.is_empty();
+        let stand_in = !wrecked && !shaped && triangles.is_empty();
         if stand_in {
             let lod = (lod..model.info.lod_count.max(lod + 1))
                 .find(|&l| model.has_lod(l))
@@ -3198,6 +3382,9 @@ pub struct Character {
     /// steep to stand on one by one: its next move looks for such faces
     /// ([`Physics::move_character`]).
     pub hemmed: bool,
+    /// Whose body it is among the solid people
+    /// ([`Physics::set_people`]), which it does not meet itself.
+    pub person: Option<u32>,
 }
 
 /// How far over and under her feet [`Physics::stand_on`] looks for what
@@ -3251,6 +3438,18 @@ pub const BUMP_PUSH: f32 = 1e-4;
 pub const CHARACTER_STRENGTH: f32 = 2500.0;
 
 impl Character {
+    /// The share (0..1) of the line `from` to `to` at which it first meets
+    /// this person's capsule: her camera's body distance
+    /// ([`crate::camera_clear::body_distance`]). That the 360's rays meet
+    /// her walking capsule is inferred.
+    pub fn struck_by(&self, from: Vec3, to: Vec3) -> Option<f32> {
+        use rapier3d::parry::query::RayCast;
+        let half = (self.height * 0.5 - self.radius).max(0.0);
+        let middle = self.position + Vec3::Y * (self.height * 0.5);
+        let ray = r::Ray::new(vector(from - middle), vector(to - from));
+        r::Capsule::new_y(half, self.radius).cast_local_ray(&ray, 1.0, true)
+    }
+
     /// A person-sized capsule standing at `position`.
     pub fn new(position: Vec3) -> Self {
         Self {
@@ -3267,6 +3466,7 @@ impl Character {
             mass: 100.0,
             rest: None,
             hemmed: false,
+            person: None,
         }
     }
 
@@ -3290,7 +3490,7 @@ const RAGDOLL: r::Group = r::Group::GROUP_2;
 /// world, people, vehicles' hulls and each other (the 360's loose props'
 /// layer, 18, meets itself and the prop layers 12, 13, 15 and 16 in its
 /// filter, [`collision_layers::FILTER`]), except that the pieces of one
-/// object never meet each other ([`same_system`]: they start touching,
+/// object never meet each other ([`filtered_apart`]: they start touching,
 /// boxes round them overlap). Round 90's tank once sat lifted on three
 /// pieces of what it had knocked down; that was with the pieces kept
 /// tumbling, not asleep.
@@ -3309,10 +3509,8 @@ pub const FAKE_PROP_FRICTION: f32 = 1.0;
 /// The collision group of vehicles' hulls and turrets.
 const VEHICLE: r::Group = r::Group::GROUP_4;
 
-/// The collision group of what a building broke into
-/// ([`Physics::add_rubble`]): it lands on the world, and nothing else
-/// meets it (people walk and vehicles drive through it, as she goes
-/// through a gate's rubble in the videos; shots pass).
+/// The collision group of broken-off pieces too small for a body
+/// ([`Physics::add_small_piece`]): nothing meets them.
 const RUBBLE: r::Group = r::Group::GROUP_5;
 
 /// The collision group of goods riding loose on a vehicle's load bed
@@ -4896,6 +5094,8 @@ pub struct Physics {
     waves: bool,
     /// Winches' cables ([`winch_cable`]).
     cables: Vec<Option<winch_cable::Cable>>,
+    /// The people others can't walk through ([`Physics::set_people`]).
+    people: Vec<SolidPerson>,
 }
 
 /// A loose prop's piece in the physics world ([`Physics::add_debris`]).
@@ -4940,6 +5140,7 @@ impl Physics {
             keys: HashMap::new(),
             surfaces: HashMap::new(),
             path_solid: HashMap::new(),
+            people: Vec::new(),
             off_ragdoll: HashMap::new(),
             bumpers: HashSet::new(),
             fixed_props: HashSet::new(),
@@ -6274,16 +6475,21 @@ impl Physics {
         body.is_some_and(|h| self.fakes.contains(&h))
     }
 
-    /// As [`add_debris`](Self::add_debris), a piece a building broke
-    /// into: [`RUBBLE`], which lands on the world and nothing else.
+    /// As [`add_debris`](Self::add_debris), a piece `parent` (an entity)
+    /// broke into: solid to people, limp bodies, vehicles and other
+    /// pieces, as any loose piece is.
     ///
-    /// From the 360 code: pieces of one break-up don't meet each other
-    /// either. The debris body's collision group (vtable slot +0x104,
-    /// 0x8218B818) is set from its physics record, 1 to 30, when its
-    /// template's `_DebrisPhysics` `UseLimitedCollision` is set (the
-    /// default, and every debris template read), and Havok's group filter
-    /// keeps bodies of one group apart (inferred: the group is the same
-    /// for the pieces of one model).
+    /// From the 360 code: a debris body takes a prop's layers (0x8218B728),
+    /// a light one a loose prop's ([`collision_layers::LOOSE_PROP`], as
+    /// 0x82155328 reads its spawn record's bit 0x10). The world's filter
+    /// has those meet people (21), ragdolls (20) and vehicles (8, 9). Each
+    /// piece is a physics object of its own, with a system group of its
+    /// own, so the pieces of one break-up meet each other too; light ones
+    /// of two break-ups don't ([`rubble_sub_system`]).
+    ///
+    /// `tonnes` is what its `PHY2` body weighs (0x8220A760 asks the physics
+    /// resource), which decides whether it is light, whatever its template
+    /// says it weighs (`piece`'s mass).
     ///
     /// A piece under [`SMALL_PIECE`] across has no body at all
     /// ([`add_small_piece`](Self::add_small_piece)).
@@ -6293,6 +6499,8 @@ impl Physics {
         at: Mat4,
         velocity: Vec3,
         spin: Vec3,
+        parent: u32,
+        tonnes: f32,
     ) -> DebrisId {
         if piece.is_small() {
             // It starts at its parent's velocity: a building's or a
@@ -6301,22 +6509,18 @@ impl Physics {
             // goes unused: it drops where it broke off.
             return self.add_small_piece(piece, at, Vec3::ZERO);
         }
-        self.add_piece(
-            piece,
-            at,
-            velocity,
-            spin,
-            r::InteractionGroups::new(
-                RUBBLE,
-                r::Group::ALL
-                    .difference(RUBBLE)
-                    .difference(DEBRIS)
-                    .difference(VEHICLE)
-                    .difference(BOAT_HULL)
-                    .difference(RAGDOLL),
-                r::InteractionTestMode::And,
-            ),
-        )
+        let id = self.add_debris(piece, at, velocity, spin);
+        let sub = rubble_sub_system(parent, tonnes);
+        let colliders = self.debris[id.0]
+            .and_then(|h| self.world.bodies.get(h))
+            .map(|b| b.colliders().to_vec())
+            .unwrap_or_default();
+        for h in colliders {
+            if let Some(c) = self.world.colliders.get_mut(h) {
+                c.user_data |= sub << SUB_SYSTEM_SHIFT;
+            }
+        }
+        id
     }
 
     /// A broken-off piece too small for a body ([`LoosePiece::is_small`]).
@@ -6339,7 +6543,7 @@ impl Physics {
                 .lock_rotations(),
         );
         let collider = r::ColliderBuilder::new(piece.shape.clone())
-            .mass(piece.mass)
+            .mass_properties(piece.mass_properties())
             .collision_groups(r::InteractionGroups::new(
                 RUBBLE,
                 r::Group::NONE,
@@ -6632,7 +6836,7 @@ impl Physics {
         // object ([`group_debris`](Self::group_debris)).
         let system = self.new_system();
         let collider = r::ColliderBuilder::new(piece.shape.clone())
-            .mass(piece.mass)
+            .mass_properties(piece.mass_properties())
             .friction(piece.material.friction)
             .restitution(piece.material.restitution)
             .collision_groups(groups)
@@ -6643,7 +6847,7 @@ impl Physics {
         DebrisId(self.debris.len() - 1)
     }
 
-    /// A fresh system group ([`same_system`]): the next of the world's
+    /// A fresh system group ([`filtered_apart`]): the next of the world's
     /// counter, 1 to 0xFFFE, as 0x8216C428 counts them.
     fn new_system(&mut self) -> u128 {
         self.next_system = if self.next_system >= 0xFFFE {
@@ -6704,7 +6908,7 @@ impl Physics {
             .filter_map(|d| self.debris.get(d.0).copied().flatten())
             .collect();
         // One object: one system group, so its pieces never meet each
-        // other ([`same_system`]).
+        // other ([`filtered_apart`]).
         let system = self.new_system();
         for &b in bodies.iter() {
             self.debris_groups.insert(b, (place, bodies.clone()));
@@ -8910,6 +9114,56 @@ impl Physics {
         self.statics_touching(body.colliders())
     }
 
+    /// Where a vehicle's body is in contact with statics (its wheels'
+    /// contacts aside): whose, where (world space), and how fast the body
+    /// was closing on it there along the contact before the step (m/s,
+    /// with its spin: the 360's contact event's speed, +0x1C). One for each
+    /// face met, the deepest.
+    pub fn vehicle_static_touches(&self, id: VehicleId) -> Vec<(StaticKey, Vec3, f32)> {
+        let Some(v) = self.vehicles.get(id.0).and_then(Option::as_ref) else {
+            return Vec::new();
+        };
+        let Some(body) = self.world.bodies.get(v.controller.chassis) else {
+            return Vec::new();
+        };
+        let heart = vec3(body.center_of_mass());
+        let mut out = Vec::new();
+        for &c in body.colliders() {
+            let Some(mine) = self.world.colliders.get(c) else {
+                continue;
+            };
+            for pair in self.world.narrow_phase.contact_pairs_with(c) {
+                if !pair.has_any_active_contact() {
+                    continue;
+                }
+                let first = pair.collider1 == c;
+                let other = if first {
+                    pair.collider2
+                } else {
+                    pair.collider1
+                };
+                let Some(&key) = self.keys.get(&other) else {
+                    continue;
+                };
+                for m in pair.manifolds() {
+                    let Some(p) = m.points.iter().min_by(|a, b| a.dist.total_cmp(&b.dist)) else {
+                        continue;
+                    };
+                    // From the vehicle toward what it met.
+                    let (local, toward) = if first {
+                        (p.local_p1, vec3(m.data.normal))
+                    } else {
+                        (p.local_p2, -vec3(m.data.normal))
+                    };
+                    let at = vec3(mine.position().transform_point(local));
+                    let speed = v.before + v.spin_before.cross(at - heart);
+                    out.push((key, at, speed.dot(toward.normalize_or_zero())));
+                }
+            }
+        }
+        out
+    }
+
     /// The statics a loose piece is in contact with, each once: what holds
     /// one that hardly moved (the gate test asks).
     pub fn debris_statics(&self, id: DebrisId) -> Vec<StaticKey> {
@@ -9013,6 +9267,14 @@ impl Physics {
             .and_then(Option::as_ref)
             .and_then(|v| self.world.bodies.get(v.controller.chassis))
             .map_or(Vec3::ZERO, |b| vec3(b.linvel()))
+    }
+
+    /// How much of a boat is in the water, 0 to 1: eased toward 1 while
+    /// any of its floats is in it ([`float_hull`]; the 360's boat action
+    /// +0x154). None for anything that doesn't float on them.
+    pub fn boat_in_water(&self, id: VehicleId) -> Option<f32> {
+        let v = self.vehicles.get(id.0)?.as_ref()?;
+        Some(v.hull.as_ref()?.water_share)
     }
 
     /// A vehicle's angular velocity, rad/s.
@@ -9580,10 +9842,11 @@ impl Physics {
     /// origin; the thighs' and the spine's first axes run along their
     /// bones), and the other bone's side is placed by the two bones' bind
     /// (inferred: Havok sets a joint in both bodies' spaces when it is
-    /// built). Inferred too: the limits put on the joint's axes as twist
-    /// about the first axis, plane about the second and cone about the
-    /// third (Havok's ragdoll joint limits a cone and a plane rather than
-    /// angles about axes); no linear damping (the record's +0x38 is not
+    /// built). The limits are put on the joint's axes as twist about the
+    /// first axis, cone about the second and plane about the third
+    /// ([`m2_assets::ragdoll::JointLimits::Ragdoll`]; inferred: Havok's
+    /// ragdoll joint limits a cone and a plane rather than angles about
+    /// axes). Inferred too: no linear damping (the record's +0x38 is not
     /// read by the 360's body builder).
     ///
     /// Each body is set on its bone's bind as its node stands: the node's
@@ -9674,6 +9937,7 @@ impl Physics {
             bodies[node] = Some(body);
             handles.push(body);
         }
+        self.balance_ragdoll(doll, &handles);
         let bind = |b: usize| Mat4::from_cols_array(&doll.bones[b].bind);
         let mut joint_handles = Vec::new();
         for j in &doll.joints {
@@ -9707,8 +9971,11 @@ impl Physics {
                     twist, cone, plane, ..
                 } => r::GenericJointBuilder::new(r::JointAxesMask::LOCKED_SPHERICAL_AXES)
                     .limits(r::JointAxis::AngX, [rad(twist.0), rad(twist.1)])
-                    .limits(r::JointAxis::AngY, [rad(plane.0), rad(plane.1)])
-                    .limits(r::JointAxis::AngZ, [rad(cone.0), rad(cone.1)]),
+                    // The cone swings the limb about the joint's second
+                    // axis, the plane pair tilts it towards that axis
+                    // ([`m2_assets::ragdoll::JointLimits::Ragdoll`]).
+                    .limits(r::JointAxis::AngY, [rad(cone.0), rad(cone.1)])
+                    .limits(r::JointAxis::AngZ, [rad(plane.0), rad(plane.1)]),
             }
             .local_frame1(pose(anchor, (rel_q * frame).normalize()))
             .local_frame2(pose(pivot, frame))
@@ -9758,6 +10025,51 @@ impl Physics {
             offsets,
         }));
         Some(RagdollId(self.ragdolls.len() - 1))
+    }
+
+    /// Makes the bodies `handles` of ragdoll `doll` as hard to turn as what
+    /// hangs from them ([`crate::ragdoll_inertia`]; from the 360 code,
+    /// 0x8268B068): each raised about its own axes, their centres and
+    /// masses as they were.
+    fn balance_ragdoll(
+        &mut self,
+        doll: &m2_assets::ragdoll::HumanRagdoll,
+        handles: &[r::RigidBodyHandle],
+    ) {
+        let own: Vec<_> = handles
+            .iter()
+            .map(|h| {
+                let b = &mut self.world.bodies[*h];
+                b.recompute_mass_properties_from_colliders(&self.world.colliders);
+                let m = b.mass_properties().local_mprops;
+                (m.local_com, m.mass(), m.reconstruct_inertia_matrix())
+            })
+            .collect();
+        let largest: Vec<f32> = own
+            .iter()
+            .map(|(_, _, i)| i.x_axis.x.max(i.y_axis.y).max(i.z_axis.z))
+            .collect();
+        let joints: Vec<(usize, usize)> = doll.joints.iter().map(|j| (j.other, j.bone)).collect();
+        let root = doll.bones.iter().position(|b| b.parent.is_none());
+        let floors = crate::ragdoll_inertia::balance(&joints, root.unwrap_or(0), &largest);
+        for ((&h, (centre, mass, mut i)), floor) in handles.iter().zip(own).zip(floors) {
+            let Some(floor) = floor else { continue };
+            i.x_axis.x = i.x_axis.x.max(floor);
+            i.y_axis.y = i.y_axis.y.max(floor);
+            i.z_axis.z = i.z_axis.z.max(floor);
+            let shapes: Vec<_> = self.world.bodies[h].colliders().to_vec();
+            for c in shapes {
+                if let Some(c) = self.world.colliders.get_mut(c) {
+                    c.set_mass(0.0);
+                }
+            }
+            let b = &mut self.world.bodies[h];
+            b.set_additional_mass_properties(
+                r::MassProperties::with_inertia_matrix(centre, mass, i),
+                true,
+            );
+            b.recompute_mass_properties_from_colliders(&self.world.colliders);
+        }
     }
 
     /// How far apart the two ends of ragdoll `id`'s most separated joint
@@ -10251,6 +10563,20 @@ impl Physics {
             .map(|(_, t)| from + span * (t / length))
     }
 
+    /// The share (0..1) of the line `from` to `to` at which it first meets
+    /// vehicle `id`'s own bodies: its camera's body distance
+    /// ([`crate::camera_clear::body_distance`]).
+    pub fn strike_vehicle(&self, from: Vec3, to: Vec3, id: VehicleId) -> Option<f32> {
+        let own = self.vehicle_bodies(id);
+        let is_own =
+            |_: r::ColliderHandle, c: &r::Collider| c.parent().is_some_and(|b| own.contains(&b));
+        let ray = r::Ray::new(vector(from), vector(to - from));
+        self.world
+            .query_pipeline_with_filter(r::QueryFilter::default().predicate(&is_own))
+            .cast_ray(&ray, 1.0, true)
+            .map(|(_, t)| t)
+    }
+
     /// Vehicle `id`'s chassis body's centre of mass, world.
     pub fn vehicle_centre(&self, id: VehicleId) -> Option<Vec3> {
         let v = self.vehicles.get(id.0)?.as_ref()?;
@@ -10295,9 +10621,23 @@ impl Physics {
         from: Vec3,
         to: Vec3,
         radius: f32,
-        (lo, hi): (f32, f32),
+        span: (f32, f32),
         skip: Option<VehicleId>,
     ) -> bool {
+        self.capsule_sweep(from, to, radius, span, skip).is_some()
+    }
+
+    /// [`capsule_blocked_past`](Self::capsule_blocked_past) with what it
+    /// meets first: how far along the way, 0 to 1, and which vehicle it
+    /// is, if one.
+    pub fn capsule_sweep(
+        &self,
+        from: Vec3,
+        to: Vec3,
+        radius: f32,
+        (lo, hi): (f32, f32),
+        skip: Option<VehicleId>,
+    ) -> Option<(f32, Option<VehicleId>)> {
         let half = ((hi - lo) * 0.5 - radius).max(0.0);
         let up = Vec3::Y * ((lo + hi) * 0.5);
         let d = to - from;
@@ -10312,15 +10652,20 @@ impl Physics {
         let not_own =
             |_: r::ColliderHandle, c: &r::Collider| c.parent().is_none_or(|b| !own.contains(&b));
         let way = if len > 1e-4 { d / len } else { Vec3::Y };
-        self.world
-            .cast_shape(
-                &pose(from + up, Quat::IDENTITY),
-                vector(way),
-                &shape,
-                options,
-                solid().predicate(&not_own),
-            )
-            .is_some()
+        let (handle, hit) = self.world.cast_shape(
+            &pose(from + up, Quat::IDENTITY),
+            vector(way),
+            &shape,
+            options,
+            solid().predicate(&not_own),
+        )?;
+        let body = self.world.colliders.get(handle).and_then(|c| c.parent());
+        let vehicle = body.and_then(|b| {
+            (0..self.vehicles.len())
+                .map(VehicleId)
+                .find(|&v| self.vehicle_bodies(v).contains(&b))
+        });
+        Some((hit.time_of_impact / options.max_time_of_impact, vehicle))
     }
 
     /// [`cast_ray`](Self::cast_ray) that meets only what stands fixed:
@@ -10338,6 +10683,21 @@ impl Physics {
             .query_pipeline_with_filter(solid().predicate(&fixed))
             .cast_ray_and_get_normal(&ray, max, true)
             .map(|(_, hit)| (hit.time_of_impact, vec3(hit.normal)))
+    }
+
+    /// The terrain's height at `x`, `z`, whatever stands on it or lies
+    /// under it (the 360's ground query by x and z alone, 0x82194E20):
+    /// the highest of its cells there. `None` where none is loaded.
+    pub fn terrain_height(&self, x: f32, z: f32) -> Option<f32> {
+        let top = crate::seats::WORLD_HEIGHT;
+        let ray = r::Ray::new(vector(Vec3::new(x, top, z)), vector(Vec3::NEG_Y));
+        let cell = |h: r::ColliderHandle, _: &r::Collider| {
+            matches!(self.keys.get(&h), Some(StaticKey::Cell(_)))
+        };
+        self.world
+            .query_pipeline_with_filter(solid().predicate(&cell))
+            .cast_ray(&ray, top * 2.0, true)
+            .map(|(_, t)| top - t)
     }
 
     /// The bodies vehicle `id` is made of: its chassis, and its turret's
@@ -11384,6 +11744,12 @@ impl Physics {
             .push((h, Vec3::NEG_Y * mass * gravity * dt, at));
     }
 
+    /// The people on foot as they stand now, solid to each other's walks
+    /// ([`crate::people_solid`]) until the next call.
+    pub fn set_people(&mut self, people: Vec<SolidPerson>) {
+        self.people = people;
+    }
+
     /// People's first meetings with loose props since the last call
     /// ([`PersonBump`]).
     pub fn take_person_bumps(&mut self) -> Vec<PersonBump> {
@@ -11414,6 +11780,15 @@ impl Physics {
         let held = character.hold > 0.0;
         character.hold = (character.hold - dt).max(0.0);
         let walk = if held { character.velocity } else { walk };
+        // What the people about leave of it, and the push that puts one
+        // standing inside another out of them.
+        let (walk, push) = walk_among(
+            character.person,
+            (character.position, character.radius, character.height),
+            walk,
+            &self.people,
+            dt,
+        );
         // Held up between steep faces, it stands there as on the ground
         // ([`held_between`]). Looked for only where its last walk was
         // stopped, and to jump.
@@ -11438,7 +11813,7 @@ impl Physics {
         // ground's snap holds it), so it is kept there without one. Port
         // engineering, not the 360's: the move's casts were half of a
         // crowd's people update (perf round 5).
-        let still = !held && jump.is_none() && walk.x == 0.0 && walk.z == 0.0;
+        let still = !held && jump.is_none() && walk.x == 0.0 && walk.z == 0.0 && push == Vec3::ZERO;
         if still
             && character.grounded
             && character.velocity.length_squared() < REST_SPEED * REST_SPEED
@@ -11456,7 +11831,7 @@ impl Physics {
         let between =
             (cradled && jump.is_none()).then(|| walk_between(walk, &steep, character.slope_limit));
         let desired = between.map_or(
-            Vec3::new(walk.x, 0.0, walk.z) * dt + Vec3::Y * (vertical * dt),
+            (Vec3::new(walk.x, 0.0, walk.z) + push) * dt + Vec3::Y * (vertical * dt),
             |v| v * dt,
         );
         let shape = r::Capsule::new_y(character.half_height(), character.radius);
@@ -11592,7 +11967,8 @@ impl Physics {
             && moved.y > CLIMBED
             && (walls.is_empty() || moved.y > CLIMBED_PAST_WALL);
         let along = if climbed || walls.is_empty() {
-            Vec3::new(moved.x / dt, 0.0, moved.z / dt)
+            // Put out of someone, they do not walk.
+            Vec3::new(moved.x / dt, 0.0, moved.z / dt) - push
         } else {
             solved_walk(flat, &walls)
         };
@@ -13083,6 +13459,71 @@ mod tests {
         assert!((heading(&p) - before).abs() < 0.05, "hull turned");
     }
 
+    // The seam between a flat ramp face's two triangles is no wall: a low
+    // car over it at speed lost half of it in one step and flipped (the
+    // PMC's bridge, playtest 2026-12-17). A fixed wall still stops it from
+    // either side.
+    #[test]
+    fn a_ramps_seams_do_not_stop_a_car() {
+        // A road, then a ramp up in three flat faces, each two triangles.
+        let mut v = Vec::new();
+        let mut t = Vec::new();
+        for (z, y) in [
+            (-60.0, 0.0),
+            (0.0, 0.0),
+            (2.3, 0.4),
+            (5.4, 1.4),
+            (8.9, 2.2),
+            (12.0, 2.5),
+            (80.0, 2.5),
+        ] {
+            let n = v.len() as u32;
+            v.extend([Vec3::new(-7.5, y, z), Vec3::new(7.5, y, z)]);
+            if n > 0 {
+                t.extend([[n - 2, n, n + 1], [n - 2, n + 1, n - 1]]);
+            }
+        }
+        let ramp = CollisionShape::mesh(&v, &t).unwrap();
+        let body: Vec<Vec3> = (0..8)
+            .map(|i| {
+                Vec3::new(
+                    [-1.05, 1.05][i & 1],
+                    [0.3, 0.87][i >> 1 & 1],
+                    [-2.34, 2.39][i >> 2 & 1],
+                )
+            })
+            .collect();
+        let spec = VehicleSpec {
+            shapes: vec![body].into(),
+            ..car()
+        };
+        let mut worst = (0.0f32, 0.0, 0.0);
+        for speed in [26.0, 29.0, 32.0, 35.0] {
+            for lane in -5..=5 {
+                let mut p = Physics::new();
+                p.add_static(StaticKey::Object(1), &ramp, Vec3::ZERO, Quat::IDENTITY);
+                let x = lane as f32;
+                let id = p.add_vehicle(&spec, Vec3::new(x, 0.1, -20.0), 0.0);
+                for _ in 0..60 {
+                    p.drive(id, VehicleControls::default());
+                    p.step(DT);
+                }
+                p.set_vehicle_velocity(id, Vec3::Z * speed);
+                let mut last = speed;
+                for _ in 0..60 {
+                    p.drive(id, VehicleControls::default());
+                    p.step(DT);
+                    let now = p.vehicle_velocity(id).length();
+                    if last - now > worst.0 {
+                        worst = (last - now, speed, x);
+                    }
+                    last = now;
+                }
+            }
+        }
+        assert!(worst.0 < 4.0, "lost, at speed, in lane: {worst:?}");
+    }
+
     // A car's bumper (flags 0x28, layer 11) shoves a box lower than its
     // body, stops at a fixed prop, and goes through a building's kerb
     // (0x82164A58's row for 11).
@@ -13624,6 +14065,18 @@ mod tests {
         let total: f32 = masses.iter().map(|m| m.1).sum();
         assert!((total - doll.built_mass()).abs() < 1e-3, "{total}");
         assert!((masses[2].1 - 17.4).abs() < 1e-3);
+        // The thigh, between the hips and a heavier shin, turns as hard as
+        // the shin ([`crate::ragdoll_inertia`]).
+        let turns = |i: usize| {
+            let h = p.ragdolls[id.0].as_ref().unwrap().bodies[i].unwrap();
+            let m = p.world.bodies[h].mass_properties().local_mprops;
+            m.reconstruct_inertia_matrix()
+        };
+        let (thigh, shin) = (turns(2), turns(3));
+        assert!(
+            (thigh.y_axis.y - shin.x_axis.x).abs() < 1e-4,
+            "{thigh} {shin}"
+        );
         // Every body damped as the 360's ragdoll builder sets it.
         for h in p.ragdolls[id.0].as_ref().unwrap().bodies.iter().flatten() {
             let b = &p.world.bodies[*h];
@@ -13636,8 +14089,8 @@ mod tests {
             a.is_some_and(|a| (a[0] - b[0]).abs() < 1e-5 && (a[1] - b[1]).abs() < 1e-5)
         };
         assert!(near(limits[0][0], [r(-15.0), r(15.0)]), "{limits:?}");
-        assert!(near(limits[0][1], [r(-30.0), r(15.0)]), "{limits:?}");
-        assert!(near(limits[0][2], [r(-60.0), r(60.0)]), "{limits:?}");
+        assert!(near(limits[0][1], [r(-60.0), r(60.0)]), "{limits:?}");
+        assert!(near(limits[0][2], [r(-30.0), r(15.0)]), "{limits:?}");
         assert!(near(limits[1][0], [r(-110.0), 0.0]), "{limits:?}");
         assert_eq!((limits[1][1], limits[1][2]), (None, None));
         for _ in 0..240 {
@@ -17137,6 +17590,66 @@ mod tests {
         assert_eq!(struck, Some((0.0, false)));
     }
 
+    // A blown-up planter's curved leaves stood on the corners of the boxes
+    // round them, in the air (#1544).
+    #[test]
+    fn a_loose_piece_lies_on_its_own_hull_not_on_a_box_round_it() {
+        use m2_assets::physics::Geometry;
+        // Half a box, cut corner to corner: a metre along x and y, 0.4 m
+        // thick, its slope facing +x +y.
+        let slope = std::f32::consts::FRAC_1_SQRT_2;
+        let wedge = Geometry::Convex {
+            vertices: [0.0, 0.4]
+                .into_iter()
+                .flat_map(|z| [[0.0, 0.0, z], [1.0, 0.0, z], [0.0, 1.0, z]])
+                .collect(),
+            planes: vec![
+                [-1.0, 0.0, 0.0, 0.0],
+                [0.0, -1.0, 0.0, 0.0],
+                [0.0, 0.0, -1.0, 0.0],
+                [0.0, 0.0, 1.0, -0.4],
+                [slope, slope, 0.0, -slope],
+            ],
+        };
+        // Put down on its slope, just off a floor.
+        let down = Quat::from_rotation_z(-135.0_f32.to_radians());
+        let mut p = Physics::new();
+        floor(&mut p, 1, 0.0, 0.0, 0.0, 50.0);
+        p.step(DT);
+        let shape = r::SharedShape::compound(vec![own_shape(&wedge, 0.0, Mat4::IDENTITY).unwrap()]);
+        let piece = LoosePiece {
+            heart: None,
+            node: None,
+            shape,
+            mass: 20.0,
+            material: BodyMaterial::DEBRIS,
+            from_model: Mat4::IDENTITY,
+        };
+        let start = Mat4::from_rotation_translation(down, Vec3::Y * 0.8);
+        let id = p.add_debris(&piece, start, Vec3::ZERO, Vec3::ZERO);
+        for _ in 0..240 {
+            p.step(DT);
+        }
+        // The slope's own corners touch the floor; a box's would hold them
+        // 0.7 m up.
+        let at = p.debris_place(id).unwrap();
+        for corner in [Vec3::X, Vec3::Y] {
+            let y = at.transform_point3(corner).y;
+            assert!(y.abs() < 0.05, "{corner} is {y} m up");
+        }
+        // Balls and capsules roll as themselves; a mesh stays a box.
+        let kind = |g: &Geometry| own_shape(g, 0.3, Mat4::IDENTITY).unwrap().1.shape_type();
+        assert_eq!(kind(&Geometry::Sphere), r::ShapeType::Ball);
+        let (a, b) = ([0.0; 3], [0.0, 1.0, 0.0]);
+        assert_eq!(kind(&Geometry::Capsule { a, b }), r::ShapeType::Capsule);
+        let mesh = Geometry::Mesh {
+            vertices: vec![a, b, [1.0, 0.0, 1.0]],
+            triangles: vec![[0, 1, 2]],
+            flags: vec![0],
+        };
+        assert_eq!(kind(&mesh), r::ShapeType::Cuboid);
+    }
+
     #[test]
     fn a_car_driven_into_a_wall_hits_it_and_the_ground_is_known() {
         let mut p = Physics::new();
@@ -17157,6 +17670,7 @@ mod tests {
             p.vehicle_static_hits(a).iter().all(|h| h.0 != wall),
             "apart, it doesn't touch the wall"
         );
+        assert!(p.vehicle_static_touches(a).iter().all(|h| h.0 != wall));
         let up = p.vehicle_velocity(a).y;
         p.set_vehicle_velocity(a, Vec3::new(0.0, up, 10.0));
         let mut met = None;
@@ -17168,6 +17682,14 @@ mod tests {
             }
         }
         let (_, at, normal, mass) = met.expect("it never met the wall");
+        // It closed on it at about its speed, wherever it touches.
+        let touches = p.vehicle_static_touches(a);
+        let hardest = touches
+            .iter()
+            .filter(|t| t.0 == wall)
+            .map(|t| t.2)
+            .fold(0.0, f32::max);
+        assert!((7.0..10.5).contains(&hardest), "closing at {hardest}");
         // Its front bumper on the wall's face, 9.5 m on; toward it; fixed.
         assert!((at.z - 9.5).abs() < 0.5, "met at {at:?}");
         assert!(normal.z > 0.9, "normal {normal:?}");
@@ -18374,6 +18896,7 @@ mod tests {
         ];
         let loose = Loose {
             pieces: vec![LoosePiece {
+                heart: None,
                 node: Some(1),
                 shape: r::SharedShape::cuboid(0.5, 0.1, 0.1),
                 mass: 10.0,
@@ -18417,6 +18940,7 @@ mod tests {
         let mut p = Physics::new();
         floor(&mut p, 1, 0.0, 0.0, 0.0, 200.0);
         let crate_ = LoosePiece {
+            heart: None,
             node: None,
             shape: r::SharedShape::cuboid(0.5, 0.5, 0.5),
             mass: 80.0,
@@ -18459,6 +18983,7 @@ mod tests {
         floor(&mut p, 1, 0.0, 0.0, 0.0, 200.0);
         // A heavy beam lying across the way 10 m ahead, settled.
         let beam = LoosePiece {
+            heart: None,
             node: None,
             shape: r::SharedShape::cuboid(2.0, 0.3, 0.3),
             mass: 400.0,
@@ -18846,6 +19371,7 @@ mod tests {
             p.car_mass_change = k;
             floor(&mut p, 1, 0.0, 0.0, 0.0, 200.0);
             let piece = LoosePiece {
+                heart: None,
                 node: None,
                 shape: r::SharedShape::cuboid(0.5, 0.5, 0.5),
                 mass: 80.0,
@@ -18960,6 +19486,7 @@ mod tests {
     fn a_broken_models_pieces_share_its_path_box() {
         let mut p = Physics::new();
         let plank = LoosePiece {
+            heart: None,
             node: None,
             shape: r::SharedShape::cuboid(2.0, 0.5, 0.2),
             mass: 20.0,
@@ -19024,6 +19551,7 @@ mod tests {
         let mut p = Physics::new();
         floor(&mut p, 1, 0.0, 0.0, 0.0, 200.0);
         let crate_ = LoosePiece {
+            heart: None,
             node: None,
             shape: r::SharedShape::cuboid(0.5, 0.5, 0.5),
             mass: 20.0,
@@ -19322,6 +19850,7 @@ mod tests {
         floor(&mut p, 1, 0.0, 0.0, 0.0, 200.0);
         // A 6 m pole, 150 kg, standing 12 m ahead of the car.
         let piece = LoosePiece {
+            heart: None,
             node: None,
             shape: r::SharedShape::compound(vec![(
                 pose(Vec3::Y * 3.0, Quat::IDENTITY),
@@ -19410,6 +19939,7 @@ mod tests {
         let mut p = ready();
         p.step(DT);
         let chip = |half: f32| LoosePiece {
+            heart: None,
             node: Some(3),
             shape: r::SharedShape::cuboid(half, 0.05, 0.05),
             mass: 2.0,
@@ -19425,6 +19955,8 @@ mod tests {
             Mat4::from_translation(Vec3::new(5.0, 2.0, 0.0)),
             Vec3::X * 7.0,
             Vec3::Y * 5.0,
+            1,
+            0.1,
         );
         // Started moving (a parent that moved): it keeps that across.
         let d = p.add_small_piece(&chip(0.12), Mat4::from_translation(Vec3::Y * 2.0), Vec3::X);
@@ -19449,12 +19981,13 @@ mod tests {
     }
 
     #[test]
-    fn rubble_lands_and_she_walks_through_it() {
+    fn rubble_lands_and_stops_her() {
         let mut p = ready();
         p.step(DT);
         // A slab 4 m long, 2 m high and 1 m thick, thrown up across her
         // way.
         let slab = LoosePiece {
+            heart: None,
             node: Some(3),
             shape: r::SharedShape::compound(vec![(
                 pose(Vec3::Y, Quat::IDENTITY),
@@ -19471,6 +20004,8 @@ mod tests {
             Mat4::from_translation(Vec3::new(0.0, 2.0, 5.0)),
             Vec3::Y * 3.0,
             Vec3::X * 0.5,
+            1,
+            9.6,
         );
         for _ in 0..240 {
             p.step(DT);
@@ -19484,12 +20019,41 @@ mod tests {
         assert_eq!(p.statics_in_box(place, around), [StaticKey::Cell(1)]);
         let above = Mat4::from_translation(lies + Vec3::Y * 10.0);
         assert!(p.statics_in_box(above, around).is_empty());
-        // Rays and she pass it.
+        // Rays meet it, as any loose piece: half a metre thick, so short
+        // of its middle.
         let down = p.cast_ray(lies + Vec3::Y * 5.0, Vec3::NEG_Y, 20.0).unwrap();
-        assert!((down.0 - (lies.y + 5.0)).abs() < 0.05, "{down:?}");
+        assert!((down.0 - 4.5).abs() < 0.05, "{down:?}");
+        // She is stopped by it, as Mattias is by the pieces of the jungle
+        // gate in the 360 game (issue #1545: running in from the beach he
+        // stood against one, jumped it, and stood against the next).
         let mut c = Character::new(Vec3::ZERO);
         walk(&p, &mut c, Vec3::new(0.0, 0.0, 4.0), 3.0);
-        assert!(c.position.z > 10.0, "stopped at {}", c.position);
+        assert!(
+            c.position.z < lies.z,
+            "went to {} past the slab at {lies}",
+            c.position
+        );
+    }
+
+    /// Light pieces of two break-ups pass through each other; a heavy one,
+    /// or two of the same break-up, meet.
+    #[test]
+    fn light_rubble_of_two_parents_passes_through() {
+        let apart = |a: u128, b: u128| filtered_apart(a, b);
+        let light = crate::disposer::LIGHT_BELOW_TONNES * 0.5;
+        let heavy = crate::disposer::LIGHT_BELOW_TONNES * 2.0;
+        let body = |group: u128, parent: u32, tonnes: f32| {
+            group | rubble_sub_system(parent, tonnes) << SUB_SYSTEM_SHIFT
+        };
+        assert!(apart(body(1, 7, light), body(2, 8, light)));
+        assert!(!apart(body(1, 7, light), body(2, 7, light)));
+        assert!(!apart(body(1, 7, light), body(2, 8, heavy)));
+        assert!(!apart(body(1, 7, heavy), body(2, 8, heavy)));
+        // One object's own bodies never meet, whatever it weighs.
+        assert!(apart(body(3, 7, heavy), body(3, 7, heavy)));
+        // Ids wrap at 30 and are never 0 for a light piece.
+        assert_eq!(rubble_sub_system(30, light), 1);
+        assert_eq!(rubble_sub_system(29, light), 30);
     }
 
     #[test]

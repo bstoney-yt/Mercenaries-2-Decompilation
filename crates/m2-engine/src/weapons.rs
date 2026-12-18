@@ -58,6 +58,10 @@ const FALLOFF_FAR: u32 = 0x1d98_7340;
 const SPAWNS: u32 = 0x7461_c0cd;
 /// `Equipment`'s carry class (`Rifle`, `Pistol`, `Rocket`, `Grenade`).
 const CLASS: u32 = 0xd641_1a49;
+/// `Equipment`'s own name for its clips (@8, the field's name not
+/// recovered): what the 360's query fills the on-foot table's
+/// `PrimaryEquipmentName` with (828011C0).
+const CLIP_NAME: u32 = 0xf287_50ba;
 /// `HomingProjectile`'s turn rate (degrees a second) and the widest angle
 /// off its nose it keeps a target in (degrees).
 const TURN_SPEED: u32 = 0xcefb_c415;
@@ -126,6 +130,9 @@ pub struct Feel {
     /// Its muzzle flash's template (`MuzzleFlashTemplate`:
     /// `global_particle_muzzleflash_blue` for the carbine).
     pub flash: Option<u32>,
+    /// The model node the flash is spawned at, place and turn
+    /// (`MuzzleFlashHardpoint`, a name hash).
+    pub flash_hardpoint: Option<u32>,
     /// That template's own `Explosive`, if it has one: the 360 spawns the
     /// flash as an object at the muzzle (Gun_ShotLoop 0x82283A10, flag
     /// 0x40, through 0x82409B38), so it goes off as a blast, in its `Arc`
@@ -404,20 +411,27 @@ pub struct Ammo {
     pub noise: Option<crate::ordnance::FlightNoise>,
 }
 
-/// How fast a round leaves a person's gun, m/s: its `Velocity` times its
-/// `HumanBoost` (at least 1), with no `MaxVelocity` cap. From the 360
-/// code: `Projectile_Launch` 0x82298208 multiplies the launch speed by
-/// `HumanBoost` when a person fires it and caps it nowhere.
-pub fn person_speed(velocity: f32, human_boost: f32) -> f32 {
-    velocity * human_boost.max(1.0)
+/// How fast a round leaves a gun, m/s: its `Velocity`, times its
+/// `HumanBoost` (at least 1) when the gun is the player's, with no
+/// `MaxVelocity` cap. From the 360 code: `Projectile_Launch` 0x82298208
+/// takes the `ControllerVelocity` record's +8, and multiplies it by +0x14
+/// only where the shot's player (+0x14 of what 0x82283A10 hands it, the
+/// gun's +0x1C) is not 0; the same handle finds that player's camera in
+/// the player pool 0x83657FA8. A soldier's gun has none.
+pub fn launch_speed(velocity: f32, human_boost: f32, hers: bool) -> f32 {
+    if hers {
+        velocity * human_boost.max(1.0)
+    } else {
+        velocity
+    }
 }
 
 impl Ammo {
-    /// Its speed fired by a person: `Velocity` times `HumanBoost`
+    /// Its speed fired by the player: `Velocity` times `HumanBoost`
     /// (0x82297CF0 reads `ControllerVelocity` +8 and +0x14). From the 360
     /// code: `MaxVelocity` does not cap it there.
     pub fn human_speed(&self) -> f32 {
-        self.velocity * self.human_boost.max(1.0)
+        launch_speed(self.velocity, self.human_boost, true)
     }
 
     /// The explosion it becomes: where it strikes, else when its timer
@@ -523,6 +537,10 @@ pub struct WeaponSpec {
     pub model: Option<u32>,
     /// `Equipment`'s carry class: `Rifle`, `Pistol`, `Rocket` (name hash).
     pub class: Option<u32>,
+    /// `Equipment`'s name for its clips (name hash): the `bullpup rifle`,
+    /// `shotgun` and `revolver` have reloads of their own in the on-foot
+    /// table.
+    pub clip_name: Option<u32>,
     /// One shot a pull (`FireType` 1).
     pub semi: bool,
     pub rate_of_fire: f32,
@@ -1496,6 +1514,49 @@ pub fn machine_gun(armed: &[Mounted]) -> MachineGun<'_> {
     }
 }
 
+/// Whether the player's shots from mounted weapon `w` come out of its
+/// clip, so that it runs dry and the HUD counts it down: a bullet gun
+/// ([`Flight::Round`]) with an `iClipSize` (the AMX-30's `Mounted Heavy
+/// MG (Tank) (VZ)`: 300, no reserve).
+///
+/// From the 360 code: hand and vehicle guns share one shot loop
+/// (`Gun_ShotLoop` 0x82283A10), which takes one round from the weapon's
+/// clip a shot and fires only while one is left. Kept to bullet guns as
+/// [`machine_gun`] is: the launchers' and missiles' clips (one missile a
+/// pod, no reserve) must refill somehow on the 360, which is not decoded,
+/// so they still fire without end (see `docs/fidelity/GAPS.md`).
+pub fn counts_rounds(w: &WeaponSpec) -> bool {
+    w.flight() == Flight::Round && w.clip > 0
+}
+
+/// The weapon models a vehicle armed with `armed` carries at its
+/// hardpoints: each model node and the weapon model drawn there, each
+/// node once, in the order its seats list them.
+///
+/// From the template data: a vehicle's `PhysicalLink`ed weapon is an
+/// object of its own whose template names its own model (the AMX-30's
+/// `Mounted Heavy MG (Tank) (VZ)` names a 5-segment model, and the tank's
+/// model has no geometry at or under that hardpoint). From the 360 code:
+/// a link record gives the linked template, a hardpoint and a position
+/// (`Comp_ReadSlow_PhysicalLink` 0x823E9000), and linked objects are
+/// placed on their parent's posed bones (`LinkPlace_Children` 0x8225D6E8,
+/// `LookAt_TargetXform` 0x8241E7C8), so a gun on a turret or ring turns
+/// with it.
+pub fn mount_models(armed: &[Mounted]) -> Vec<(usize, u32)> {
+    let mut out: Vec<(usize, u32)> = Vec::new();
+    for m in armed {
+        let Some(model) = m.weapon.model else {
+            continue;
+        };
+        for node in m.nodes.iter().flatten() {
+            if !out.iter().any(|(n, _)| n == node) {
+                out.push((*node, model));
+            }
+        }
+    }
+    out
+}
+
 /// Every weapon the database names.
 #[derive(Clone, Debug, Default)]
 pub struct Arms {
@@ -1536,16 +1597,31 @@ impl Arms {
     }
 
     /// Every hand weapon's model (guns with an `Equipment`, and thrown
-    /// weapons), each once, lowest first.
+    /// weapons), and every gun's round's, each once, lowest first.
     pub fn hand_models(&self) -> Vec<u32> {
         let mut m: Vec<u32> = self
             .weapons
             .values()
             .filter(|w| w.class.is_some())
             .filter_map(|w| w.model)
+            .chain(self.weapons.values().filter_map(|w| w.ammo.model))
             .chain(self.throwables.values().filter_map(|t| t.model))
             .chain(self.throwables.values().filter_map(|t| t.ammo.model))
             .chain(self.throwables.values().filter_map(|t| t.detonator_model))
+            .collect();
+        m.sort_unstable();
+        m.dedup();
+        m
+    }
+
+    /// Every model a vehicle's mounted weapons carry ([`mount_models`]),
+    /// each once, lowest first.
+    pub fn mounted_models(&self) -> Vec<u32> {
+        let mut m: Vec<u32> = self
+            .armaments
+            .values()
+            .flat_map(|a| a.mounts.iter())
+            .filter_map(|mount| self.weapons.get(&mount.weapon)?.model)
             .collect();
         m.sort_unstable();
         m.dedup();
@@ -1740,6 +1816,7 @@ pub fn read(db: &Layer<'_>) -> Arms {
     let name_of = |id: u32| names.get(&id).map_or(String::new(), |n| (*n).to_owned());
     let model_of = |id: u32| parts.models.get(&id).copied().filter(|&m| m != 0);
     let class_of = |id: u32| Parts::first(&equipment, id, CLASS).filter(|&c| c != 0);
+    let clip_name_of = |id: u32| Parts::first(&equipment, id, CLIP_NAME).filter(|&c| c != 0);
     // An ammunition pickup's amount: its `Pickup` of type 1 refilling
     // `ammo`.
     let refill = |id: u32, ammo: u32| {
@@ -1771,6 +1848,7 @@ pub fn read(db: &Layer<'_>) -> Arms {
                     name: name_of(id),
                     model: model_of(id),
                     class: class_of(id),
+                    clip_name: clip_name_of(id),
                     semi: w("FireType") == Some(1),
                     rate_of_fire: base.float(r, name_hash("RateOfFire")).unwrap_or(60.0),
                     aim_ai: base
@@ -1792,6 +1870,12 @@ pub fn read(db: &Layer<'_>) -> Arms {
                             .filter(|&s| s != 0),
                         flash: Parts::first(&effects, id, name_hash("MuzzleFlashTemplate"))
                             .filter(|&f| f != 0),
+                        flash_hardpoint: Parts::first(
+                            &effects,
+                            id,
+                            name_hash("MuzzleFlashHardpoint"),
+                        )
+                        .filter(|&h| h != 0),
                         flash_blast: Parts::first(&effects, id, name_hash("MuzzleFlashTemplate"))
                             .filter(|&f| f != 0)
                             .and_then(|f| parts.own_blast(f)),
@@ -2305,6 +2389,7 @@ mod tests {
                 name: format!("gun {template}"),
                 model: None,
                 class: None,
+                clip_name: None,
                 semi: false,
                 rate_of_fire: 400.0,
                 aim_ai: 15f32.to_radians(),
@@ -2356,6 +2441,57 @@ mod tests {
         assert_eq!(machine_gun(&[]), MachineGun::StandIn);
     }
 
+    // The AMX-30's cupola gun: a bullet gun with a 300-round clip counts
+    // its rounds; a missile pod, a cannon and a gun without a clip don't.
+    #[test]
+    fn her_mounted_bullet_guns_with_a_clip_count_their_rounds() {
+        let mut mg = mount(1, ammo(6.0, 3.0, (15.0, 50.0)), false).weapon;
+        mg.clip = 300;
+        assert!(counts_rounds(&mg));
+        let endless = WeaponSpec {
+            clip: 0,
+            ..mg.clone()
+        };
+        assert!(!counts_rounds(&endless));
+        let missile = mount(3, ammo(100.0, 100.0, (0.0, 0.0)), true).weapon;
+        assert!(!counts_rounds(&missile));
+        let shell = Ammo {
+            blast: Some(Blast {
+                template: 9,
+                radius: 2.0,
+                damage: 40.0,
+                min_damage: 0.0,
+                max_force: 0.0,
+                key: None,
+                detail: 0,
+                arc: 0.0,
+            }),
+            ..ammo(40.0, 40.0, (0.0, 0.0))
+        };
+        assert!(!counts_rounds(&mount(2, shell, false).weapon));
+    }
+
+    // A weapon with a model is drawn at each hardpoint node it fires from,
+    // each node once (a second seat listing the same gun adds none); one
+    // without a model, or whose node the vehicle's model lacks, adds none.
+    #[test]
+    fn a_vehicles_weapon_models_stand_at_their_hardpoints() {
+        let mut gun = mount(1, ammo(6.0, 3.0, (15.0, 50.0)), false);
+        gun.weapon.model = Some(0xbb03_4506);
+        gun.nodes = vec![Some(94)];
+        let mut again = gun.clone();
+        again.seat = 2;
+        let mut pods = mount(2, ammo(6.0, 3.0, (15.0, 50.0)), false);
+        pods.weapon.model = Some(0x1234);
+        pods.nodes = vec![Some(10), None, Some(12)];
+        let bare = mount(3, ammo(6.0, 3.0, (15.0, 50.0)), false);
+        assert_eq!(
+            mount_models(&[gun, again, bare, pods]),
+            vec![(94, 0xbb03_4506), (10, 0x1234), (12, 0x1234)]
+        );
+        assert!(mount_models(&[]).is_empty());
+    }
+
     // The carbine round (360 code): 6 out to 15 m, 0.1 less a metre past
     // it, 4.5 at 30 m and its minimum 3 from 45 m; 340 m/s from her
     // hands, under its 300 m/s most. A round whose dropoff is 0 keeps its
@@ -2394,6 +2530,9 @@ mod tests {
         };
         assert_eq!(sniper.damage_at(100.0), 60.0);
         assert_eq!(a.human_speed(), 340.0);
+        // A soldier's: its `Velocity` alone.
+        assert_eq!(launch_speed(36.0, 8.0, true), 288.0);
+        assert_eq!(launch_speed(36.0, 8.0, false), 36.0);
     }
 
     // Hit_IsHeadshot (0x8228BB90): a line passing within about 0.16 m of
@@ -2595,6 +2734,7 @@ mod tests {
             name: "Rocket Pod".into(),
             model: None,
             class: None,
+            clip_name: None,
             semi: false,
             rate_of_fire: 120.0,
             aim_ai: 15f32.to_radians(),

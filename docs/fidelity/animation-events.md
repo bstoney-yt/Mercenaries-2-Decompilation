@@ -117,7 +117,7 @@ By category. Traced:
 - **`sound`**: plays the event's name from the target's own sound set.
 - **`sound_surface`**: the target's sound set, and the material under
   it (from its body, or a ground probe 0x8235E600 when the body has
-  none); a value from the material's record (+0x50) goes with it.
+  none); how much of the person is under water goes with it.
   Footsteps, landings, scuffs and slides use this.
 - **`sound_weapon`**: the target's set and its primary weapon's set
   (reloads, stowing, exertions).
@@ -128,7 +128,12 @@ start) naming the target, its sound set (its `SoundEffect`, the
 wildcard for none), the event's name as the event handle, and a
 parameter: the wildcard for `sound`, the ground's material for
 `sound_surface`, the primary weapon's set for `sound_weapon`; the
-material's value (+0x50) goes with a surface one. The drain looks the
+a value goes with a surface one, under the name 0x4DFAB0F8 (the others
+send 0). It is read at +0x50 of the first body of the person's physics
+actor, where the water action (0x821A7608) keeps the share of the body
+under water: 0 on dry ground. The footstep cues' volume curves read it
+(41 mixed cues of bank b796ae64: dry tracks that fade out with the
+water and wet ones, silent at 0, that fade in). The drain looks the
 cue up in the `Sounds` table by those three keys (`SoundTable_FindCue`,
 [audio.md](audio.md)) and the cue's own record gives its level and
 reach. Traced.
@@ -141,7 +146,7 @@ footsteps. The rest have no row (a bare `sound` category on footsteps
 asks with no ground, `fol_handCLap`, `surface`,
 `wpn_covertpistol_fire_npc`) and are silent, as on the 360. Inferred:
 the triangle's surface word stands for the material (the footstep rows'
-parameters hash as those words); the material's value is not sent. A
+parameters hash as those words); that a person's box runs from the feet to their full height. A
 soldier's `sound_weapon` events ask with his gun template's set (a
 soldier handed no gun, whose stand-in rifle has no template here, asks
 with the wildcard).
@@ -162,9 +167,9 @@ the handlers are Traced.
 | — / `releasegrenade` | 42 | weapon handler | Fires (throws) the held weapon. |
 | — / `destroyexplosiveprop` | 42 | none | Does nothing: its hash (0xA22FBEA5) is built nowhere in the 360 program (the same search finds `createexplosiveprop`'s one use in the weapon handler) and no script in `vz.wad` names it. The item in hand goes with the throw instead. |
 | — / `reloadweapon` | 34 | weapon handler | The reload finishes (0x822853F8). |
-| — / `createexplosiveprop` | 23 | weapon handler | `Thrown_SpawnInHand`: the thrown weapon's template appears on her hand's attach point (left 0xFA761573 when its `bCook` bit 0x40 is set, else right 0xF450ED0D) and is the object the throw lets go. Ported: drawn there until thrown (`combat::HeldItem`). |
+| — / `createexplosiveprop` | 23 | weapon handler | `Thrown_SpawnInHand`: the thrown weapon's template appears on her hand's attach point (left 0xFA761573 when its `bCook` bit 0x40 is set, else right 0xF450ED0D) and is the object the throw lets go. Ported: drawn there until thrown (`combat::HeldItem`). The grab clips have it 0.01 s in, so a clip laid over the upper body plays from its very start. |
 | — / `weaponcreatemag`, `weapondestroymag` | 18 each | weapon handler → `Weapon_OnAnimEvent` | The weapon moves to the left hand and back ([kit.md](kit.md)). |
-| — / `stowweaponright`, `stowweaponleft` | 14 each | weapon handler | Stow (0x8228E250). |
+| — / `stowweaponright`, `stowweaponleft` | 14 each | weapon handler | Stow (0x8228E250). It empties her hands, and the take-up starts there, not at the clip's end (Xenia: a 0.50 s stow with its event at 0.33 s lasts 0.33 s). |
 | — / `equipweaponright`, `equipweaponleft` | 14 each | weapon handler | `Inventory_ResetPrimary`. |
 | — / `meleebash`, `MeleeBashLow` | 12 each | game loop | The bash hits (high, low). |
 | — / `jump` | 9 | the person's driver | Posts kind 4 on bus 0x83238F90. |

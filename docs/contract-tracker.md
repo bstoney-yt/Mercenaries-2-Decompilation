@@ -70,3 +70,55 @@ The nightly will move them on.
   - AllCon003: the test bot stalls at the AA guns.
   - ChiCon001, ChiCon003, GurCon002, JetCon001: ended without completing in the 2026-11-09 and 2026-11-10 sweeps.
 - **Unknown:** the other 42. PmcCon004, PirCon001 and AllCon002 carry notes from GAPS.md on what they depend on.
+
+## The nightlies of 2026-12-15 to 2026-12-17
+
+The statuses were updated by hand on 2026-12-18. The source was the
+night-by-night data in the nightly summary issue #1454, not the nights'
+own `night.json` files, which stay on the dev machine and were not
+checked. The aim was to keep uncertain cases `unknown`:
+
+| over the three nights | status |
+|---|---|
+| played all three nights and completed each time | `playable-with-gaps` (the summary has no hop counts, so never `playable`) |
+| played all three nights and failed each time | `not-yet` |
+| mixed results, or played on fewer than three nights | `unknown` |
+
+The 11 timed races and wagers weren't played on 2026-12-17, but each was
+played on 2026-12-15 or 2026-12-16. They fall under the third row: they
+stay `unknown`, and their nightly evidence is recorded.
+
+The result is 11 `playable-with-gaps`, 21 `not-yet` and 20 `unknown`.
+
+- **Notes:** each note gives every night's result with its date and, where
+  there was one, the contract's seed status. Every contract with a
+  nightly result has `evidence = "nightly"`, including those left
+  `unknown`. Its `checked` and `head` are from the last night it was
+  played.
+- **Issues:** each contract's `issues` list holds its open
+  `nightly-autoplay` issues as of 2026-12-18 12:50 UTC, including those the
+  nightly of 2026-12-18 opened or reopened. Later nightlies open and close
+  issues without this file changing.
+- **Bot results:** these are a bot's results, not playtests. A failure may
+  be the bot's own limit.
+- **After this update:** the nightly of 2026-12-18 (build `b88da57460`)
+  completed PmcCon004 for the first time. It falls outside the three
+  nights used here, so PmcCon004 stays `not-yet`.
+
+### The seed's evidence, kept as recorded
+
+These are the entries that had evidence before the nightly runner
+existed. They are the record of 2026-11-26, as the seed above describes:
+
+| contract | status then | evidence | checked |
+|---|---|---|---|
+| VzaCon001 | `playable-with-gaps` | autoplay | 2026-11-17 |
+| PmcCon001 | `playable-with-gaps` | autoplay | 2026-11-18 |
+| JetCon001 | `not-yet` | autoplay | 2026-11-10 |
+| OilCon003 | `playable` | autoplay | 2026-11-07 |
+| OilCon020 | `playable-with-gaps` | autoplay | 2026-11-18 |
+| GurCon002 | `not-yet` | autoplay | 2026-11-10 |
+| AllCon001 | `not-yet` | autoplay | 2026-11-10 |
+| AllCon003 | `not-yet` | autoplay | 2026-11-18 |
+| ChiCon001 | `not-yet` | autoplay | 2026-11-10 |
+| ChiCon003 | `not-yet` | autoplay | 2026-11-10 |

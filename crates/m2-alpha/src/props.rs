@@ -89,6 +89,9 @@ pub struct LoadNear {
 struct PropModel {
     gpu: GpuModel,
     collision: Option<CollisionShape>,
+    /// What stands in the way once it is wrecked
+    /// ([`CollisionShape::for_wreck`]).
+    wreck: Option<Arc<CollisionShape>>,
     breakup: Option<Arc<Breakup>>,
     sent_off: Option<Arc<m2_engine::SentOff>>,
     /// For a merged batch (a `TINY` model), the entities it is made of: it
@@ -260,8 +263,8 @@ pub struct Props {
     /// (0x82182CE8), the state's commands run (0x82231520).
     due_states: Vec<(u32, u32)>,
     /// The states a message put parts in ([`send_part`](Self::send_part)),
-    /// whose effects start as they are applied: (entity, state, step).
-    due_fx: Vec<(u32, u32, u32)>,
+    /// whose effects start as they are applied: (entity, part, state, step).
+    due_fx: Vec<(u32, u32, u32, u32)>,
     /// Parts sent off as objects of their own, not yet made bodies:
     /// (entity, the part's node, the other node it is made at).
     due_sent: Vec<(u32, u16, Option<u16>, u32)>,
@@ -399,6 +402,10 @@ pub struct Props {
     /// too (keys with the top bit set: [`ISLAND`]): each one's first body
     /// and half its box, for how big it looks.
     island_thrown: HashMap<u32, (DebrisId, f32)>,
+    /// The broken-off pieces the disposer holds ([`piece_key`]), each with
+    /// half its box's diagonal; and how many it was ever asked to.
+    held_pieces: HashMap<u32, (DebrisId, f32)>,
+    asked_pieces: u32,
     /// The island's placed objects the disposer took away, for the world
     /// to remove ([`take_disposed_island`](Self::take_disposed_island)).
     disposed_island: Vec<usize>,
@@ -429,6 +436,12 @@ pub type BodyNear = (u32, u32, Vec<DebrisId>, (Vec3, Vec3));
 /// a key is goes by [`Props`]'s island entries, not by the bit (q744e: a
 /// thrown prop was taken for an island object and dropped as gone).
 pub const ISLAND: u32 = 0x8000_0000;
+
+/// The key the disposer holds the `n`th broken-off piece by: the top two
+/// bits set, over every entity's ([`Props::admit_pieces`]).
+fn piece_key(n: u32) -> u32 {
+    0xc000_0000 | n & 0x3fff_ffff
+}
 
 /// Which parts of a prop are broken ([`m2_engine::ModelParts`]), and the
 /// nodes hidden for it.
@@ -872,6 +885,30 @@ impl Props {
             && !self.swings.contains_key(&e)
     }
 
+    /// Puts what still stands of `e`, wrecked, in the way
+    /// ([`CollisionShape::for_wreck`]): a blown-up villa front's floor and
+    /// steps (#1531). One of the island's objects put up to come down too:
+    /// its own collision is gone. Not one whose pieces went flying whole,
+    /// nor one without a physics component.
+    fn wall_wreck(&self, physics: &mut Physics, e: u32) {
+        let Some(p) = self.shown.get(&e).filter(|p| p.wrecked) else {
+            return;
+        };
+        if self.bodiless.contains(&e) || self.held.contains(&e) || self.knocked.contains_key(&e) {
+            return;
+        }
+        let model = self.models.get(&p.model).and_then(Option::as_ref);
+        if let Some(shape) = model.and_then(|m| m.wreck.as_deref()) {
+            physics.add_static_as(
+                StaticKey::Entity(e),
+                shape,
+                p.position,
+                p.rotation,
+                p.preset,
+            );
+        }
+    }
+
     /// Puts up `o` (as its entity), its model asked for. False if it is up.
     fn put_up(&mut self, db: &Templates, o: &ObjectPlacement, wrecked: bool) -> bool {
         let e = o.entity;
@@ -1115,6 +1152,7 @@ impl Props {
             Some(PropModel {
                 gpu: crate::npc::tests::empty_model(),
                 collision: None,
+                wreck: None,
                 breakup: None,
                 sent_off: None,
                 members: Vec::new(),
@@ -1122,6 +1160,23 @@ impl Props {
                 wind: None,
             }),
         );
+    }
+
+    /// Tests: `entity` shown at `at` as a box 1 m across of 100 kg that
+    /// comes loose as one.
+    #[cfg(test)]
+    pub(crate) fn show_loose_for_test(&mut self, physics: &mut Physics, entity: u32, at: Vec3) {
+        let half = Vec3::splat(0.5);
+        let mut shape = CollisionShape::cuboid(half);
+        let piece = m2_engine::LoosePiece::block(None, Vec3::ZERO, half, 100.0);
+        shape.loose = Some(Arc::new(Loose::single(piece)));
+        physics.add_static(StaticKey::Entity(entity), &shape, at, Quat::IDENTITY);
+        self.show_for_test(entity, at);
+        let model = self.shown[&entity].model;
+        let Some(Some(m)) = self.models.get_mut(&model) else {
+            unreachable!()
+        };
+        m.collision = Some(shape);
     }
 
     /// Holds `entity`, standing on a scripts' vehicle's load bed, without
@@ -1630,8 +1685,13 @@ impl Props {
 
     fn wreck_by(&mut self, physics: &mut Physics, entity: u32, hit: Hit) -> bool {
         let broke = self.wreck_hit(physics, entity, hit);
+        // What broke apart asked for its pieces ([`admit_pieces`](Self::admit_pieces)).
         if broke && matches!(hit, Hit::Blast(..)) {
-            self.blast_thrown(physics, entity);
+            if self.broken.contains_key(&entity) {
+                self.thrown += 1;
+            } else {
+                self.blast_thrown(physics, entity);
+            }
         }
         broke
     }
@@ -1674,6 +1734,47 @@ impl Props {
         true
     }
 
+    /// The pieces something broke into, each an object of its own, ask
+    /// the disposer for a place in turn, by their tonnes ([`pool_for`]):
+    /// `pieces` gives each with its tonnes and half its box's diagonal. One
+    /// refused is gone at once, and so is what one taken in displaces.
+    ///
+    /// From the 360 code (0x8220A9A8 -> 0x822099B8, as an object's physics
+    /// is made), and seen in Xenia (2026-12-17, issue #1545): the jungle
+    /// gate's 42 pieces are made in the order of their nodes; the first 16
+    /// light ones and every heavy one appeared, the 11 light ones after them
+    /// were gone before the first look.
+    fn admit_pieces(&mut self, physics: &mut Physics, pieces: &[(DebrisId, f32, f32)]) {
+        let mut refused = 0;
+        for &(id, tonnes, half) in pieces {
+            let Some(at) = physics.debris_place(id) else {
+                continue;
+            };
+            let key = piece_key(self.asked_pieces);
+            self.asked_pieces = self.asked_pieces.wrapping_add(1);
+            let away = at.w_axis.truncate().distance(self.eye);
+            let seen = m2_engine::disposer::seen_size(half, away);
+            let pool = pool_for(false, false, tonnes);
+            self.held_pieces.insert(key, (id, half));
+            if self.dispose_for(physics, pool, key, seen) == Admit::Refused {
+                self.held_pieces.remove(&key);
+                physics.remove_debris(id);
+                refused += 1;
+            }
+        }
+        if refused > 0 {
+            eprintln!("props: the disposer has no place for {refused} of the pieces: gone");
+        }
+    }
+
+    /// Whether `entity` stands fixed for good because the disposer had no
+    /// place for it and it has no wreck to show
+    /// ([`admit_loose`](Self::admit_loose)): running into it doesn't bring
+    /// it down.
+    pub fn stands_refused(&self, entity: u32) -> bool {
+        self.refused.contains(&entity) && !self.has_wreck(entity)
+    }
+
     /// A blast threw the island's placed object `i` (a body of its own):
     /// the disposer holds it as it holds props (`first` its first body,
     /// `half` half its box's diagonal).
@@ -1692,7 +1793,9 @@ impl Props {
                 "props: the disposer takes {old:#x} away for {key:#x} ({} held)",
                 self.disposer.len()
             );
-            if self.island_thrown.contains_key(&old) {
+            if let Some((id, _)) = self.held_pieces.remove(&old) {
+                physics.remove_debris(id);
+            } else if self.island_thrown.contains_key(&old) {
                 self.island_thrown.remove(&old);
                 self.disposed_island.push((old & !ISLAND) as usize);
                 self.disposed.push(old);
@@ -1723,7 +1826,8 @@ impl Props {
     /// its first loose piece's place (where it was, if none) and half its
     /// model's box. `None` once it is gone.
     fn seen(&self, physics: &Physics, entity: u32) -> Option<f32> {
-        if let Some(&(first, half)) = self.island_thrown.get(&entity) {
+        let alone = self.held_pieces.get(&entity);
+        if let Some(&(first, half)) = alone.or_else(|| self.island_thrown.get(&entity)) {
             let at = physics.debris_place(first)?.w_axis.truncate();
             return Some(m2_engine::disposer::seen_size(half, at.distance(self.eye)));
         }
@@ -2014,14 +2118,19 @@ impl Props {
             if let Some(breakup) = m.breakup.as_deref()
                 && !self.knocked.contains_key(&entity)
             {
+                // What their own bodies weigh, and half their boxes' diagonals.
+                let sizes: Vec<PieceSize> = (breakup.pieces.pieces.iter())
+                    .map(|p| (p.mass / 1000.0, p.extent().length() * 0.5, p.is_small()))
+                    .collect();
                 let breakup = &weighed(breakup, self.piece_mass.get(&entity).copied());
                 let pieces = match hit {
                     Hit::Blast(blast, scale) => {
-                        throw(physics, breakup, placed, blast, scale * fudge)
+                        let scale = scale * fudge;
+                        throw(physics, entity, breakup, &sizes, placed, blast, scale)
                     }
-                    Hit::Crash(velocity, spin) => {
-                        Some(knock_on(physics, breakup, placed, velocity, spin))
-                    }
+                    Hit::Crash(velocity, spin) => Some(knock_on(
+                        physics, entity, breakup, &sizes, placed, velocity, spin,
+                    )),
                 };
                 if let Some(pieces) = pieces {
                     match hit {
@@ -2047,9 +2156,36 @@ impl Props {
                             velocity.length()
                         ),
                     }
+                    // A part sent off before it broke apart is the piece:
+                    // it stays the one body, where it has got to.
+                    let mut pieces = pieces;
+                    if let (Some(sent), Some(off)) =
+                        (self.sent.get_mut(&entity), m.sent_off.as_deref())
+                    {
+                        sent.retain(|&(node, i, id)| {
+                            let same = (breakup.pieces.pieces.iter())
+                                .position(|q| q.node == Some(node))
+                                .and_then(|k| pieces.get_mut(k));
+                            if let Some(piece) = same {
+                                physics.remove_debris(std::mem::replace(piece, id));
+                                return false;
+                            }
+                            let held = off.in_pieces_of(i, &breakup.pieces);
+                            if held {
+                                physics.remove_debris(id);
+                            }
+                            !held
+                        });
+                    }
+                    let asking: Vec<_> = (pieces.iter().zip(&sizes))
+                        .filter(|(_, s)| !s.2)
+                        .map(|(&id, s)| (id, s.0, s.1))
+                        .collect();
                     self.broken.insert(entity, pieces);
+                    self.admit_pieces(physics, &asking);
                 }
             }
+            self.wall_wreck(physics, entity);
         } else if !self.knocked.contains_key(&entity) {
             // No wreck to show, but it comes loose (a barricade, a café
             // chair): it goes flying rather than vanish.
@@ -2289,6 +2425,7 @@ impl Props {
                 p.preset,
             );
         }
+        self.wall_wreck(physics, entity);
     }
 
     /// Whether `point` is within `pad` metres of `entity`'s model's box;
@@ -2319,7 +2456,30 @@ impl Props {
     /// name hash and where, in the world. From the 360 code: one on a
     /// hardpoint the model doesn't have starts nothing (0x8222FA68 returns
     /// when 0x8241E720 finds no node of that name).
+    ///
+    /// Of every part that has the state: for an object all of whose parts
+    /// enter it at once. One part's own are
+    /// [`part_effects`](Self::part_effects).
     pub fn state_effects(&self, entity: u32, state: u32) -> Vec<(u32, Vec3)> {
+        self.effects_of(entity, |fx| fx.state == state)
+    }
+
+    /// What part `part` of `entity`'s model (its node's name hash) starts
+    /// on entering `state`: its own state's commands alone, as the 360
+    /// runs them (0x82231520). Parts often share a state by name (a burning
+    /// tree's five to seven canopies): each starting all of theirs set off
+    /// the square of their number (#1522).
+    pub fn part_effects(&self, entity: u32, part: u32, state: u32) -> Vec<(u32, Vec3)> {
+        self.effects_of(entity, |fx| fx.part == part && fx.state == state)
+    }
+
+    /// Which of `entity`'s model's state effects `wanted` picks: each
+    /// effect template's name hash and where, in the world.
+    fn effects_of(
+        &self,
+        entity: u32,
+        wanted: impl Fn(&m2_engine::StateFx) -> bool,
+    ) -> Vec<(u32, Vec3)> {
         let Some((placed, _)) = self.placed_bounds(entity) else {
             return Vec::new();
         };
@@ -2333,7 +2493,7 @@ impl Props {
         m.gpu
             .state_fx
             .iter()
-            .filter(|fx| fx.state == state)
+            .filter(|fx| wanted(fx))
             .filter_map(|fx| Some((fx.effect, placed.transform_point3(fx.at?))))
             .collect()
     }
@@ -2795,7 +2955,7 @@ impl Props {
         for e in self.disposer.keys().filter(|e| !seen.contains_key(e)) {
             eprintln!(
                 "props: the disposer drops {e:#x}: gone ({})",
-                if self.island_thrown.contains_key(&e) {
+                if self.island_thrown.contains_key(&e) || self.held_pieces.contains_key(&e) {
                     "its body is gone"
                 } else if self.shown.contains_key(&e) {
                     "its model is not in"
@@ -2805,6 +2965,8 @@ impl Props {
             );
         }
         self.disposer.update(self.clock, |e| seen.get(&e).copied());
+        let disposer = &self.disposer;
+        self.held_pieces.retain(|&k, _| disposer.holds(k));
         // A placed object put up as sleeping bodies of its own comes loose
         // when something first wakes it: it asks the disposer for a place
         // then; refused, it gives its bodies up and stands where they took
@@ -2883,6 +3045,10 @@ impl Props {
             let Some(p) = self.shown.get(&e) else {
                 continue;
             };
+            if p.wrecked {
+                self.wall_wreck(physics, e);
+                continue;
+            }
             let model = (self.models.get(&p.model)).and_then(Option::as_ref);
             // Some parts broken: the rest's collision.
             let partial = (model.and_then(|m| m.gpu.parts.as_ref()))
@@ -3055,8 +3221,9 @@ impl Props {
 
     /// Whether prop `e` is in play beyond standing (knocked loose,
     /// breaking, sinking, carried, swinging, posed, animated or with parts
-    /// down): its model's pieces are held, so the model is neither freed
-    /// nor read again at another level.
+    /// down): its model's pieces are held, so the model isn't freed, and
+    /// read again at another level it keeps its collision and breaking
+    /// ([`swap_level`](Self::swap_level)).
     fn in_play(&self, e: &u32) -> bool {
         self.knocked.contains_key(e)
             || self.broken.contains_key(e)
@@ -3142,7 +3309,9 @@ impl Props {
 
     /// Asks the loaders again for loaded models whose props now ask for
     /// another level, nearest first, within the loaders' room
-    /// ([`IN_FLIGHT`]). A model a prop has in play keeps its level.
+    /// ([`IN_FLIGHT`]), in play or not: the 360 sets a model's level by its
+    /// object's band alone (the frame update 0x8221E340, `ObjModel_SetLevelTree`
+    /// 0x8226D6B0), whatever the object is doing.
     fn ask_levels(&mut self, focus: Vec3) {
         let stale = self
             .wanted
@@ -3170,11 +3339,6 @@ impl Props {
         if next.is_empty() {
             return;
         }
-        let in_play: HashSet<u32> = (self.shown.iter())
-            .filter(|(e, _)| self.in_play(e))
-            .map(|(_, p)| p.model)
-            .collect();
-        next.retain(|(h, _, _)| !in_play.contains(h));
         next.sort_by(|a, b| a.2.total_cmp(&b.2));
         let mut asked = Vec::new();
         for (hash, level, _) in next.into_iter().take(room) {
@@ -3190,8 +3354,9 @@ impl Props {
     /// loaded: its geometry swapped in ([`GpuModel::swap`], the new level's
     /// textures held before the old let go, as `ResReq_SetLevel`
     /// 0x82847968 does), its collision and breaking taken from the new
-    /// read, and its props' collision put up again. Not while a prop has
-    /// it in play: it keeps its level then.
+    /// read, and its props' collision put up again. While a prop has it in
+    /// play only what is drawn changes: the pieces in play go by the
+    /// collision and breaking they came from.
     #[allow(clippy::too_many_arguments)]
     fn swap_level(
         &mut self,
@@ -3214,9 +3379,7 @@ impl Props {
             .filter(|(_, p)| p.model == hash)
             .map(|(&e, _)| e)
             .collect();
-        if users.iter().any(|e| self.in_play(e)) {
-            return Ok(());
-        }
+        let in_play = users.iter().any(|e| self.in_play(e));
         self.weigh(hash, &mut cpu);
         materials.load_model_textures_at(backend, source, &cpu, level)?;
         let Some(Some(m)) = self.models.get_mut(&hash) else {
@@ -3227,9 +3390,13 @@ impl Props {
         }
         // Its textures follow its level (`ResParts_SetLevel` 0x8256E970).
         m.gpu.hold_texture_level(materials, level);
-        m.collision = cpu.collision;
-        m.breakup = cpu.breakup;
         self.levels.insert(hash, level);
+        if in_play {
+            return Ok(());
+        }
+        m.collision = cpu.collision;
+        m.wreck = cpu.wreck;
+        m.breakup = cpu.breakup;
         for e in users {
             if physics.has_static(StaticKey::Entity(e)) {
                 physics.remove_static(StaticKey::Entity(e));
@@ -3320,7 +3487,7 @@ impl Props {
                 // bodiless or not. Queued for the rebuild ([`BuildQueue`]),
                 // as the 360 builds an object once its model's physics is
                 // in (0x82182848), not at once.
-                if self.walled(e, p) {
+                if self.walled(e, p) || (p.wrecked && cpu.wreck.is_some()) {
                     queued.push(e);
                 }
             }
@@ -3358,6 +3525,7 @@ impl Props {
             Some(PropModel {
                 gpu,
                 collision: cpu.collision,
+                wreck: cpu.wreck,
                 breakup: cpu.breakup,
                 sent_off: cpu.sent_off,
                 members,
@@ -3576,8 +3744,11 @@ impl Props {
         let changes = r.take_changes();
         if !changes.is_empty() {
             self.due_states.push((entity, self.steps));
-            self.due_fx
-                .extend(changes.iter().map(|c| (entity, c.state, self.steps)));
+            self.due_fx.extend(
+                changes
+                    .iter()
+                    .map(|c| (entity, c.machine, c.state, self.steps)),
+            );
         }
         changes
     }
@@ -3606,7 +3777,7 @@ impl Props {
         self.due_states = wait;
         let (fx, wait): (Vec<_>, Vec<_>) = std::mem::take(&mut self.due_fx)
             .into_iter()
-            .partition(|&(_, _, step)| step < now);
+            .partition(|&(_, _, _, step)| step < now);
         self.due_fx = wait;
         let mut done = HashSet::new();
         for (e, sent) in ready {
@@ -3644,8 +3815,14 @@ impl Props {
                 },
             );
             self.changed();
-            // Its physics for the parts shown, once.
+            // Its physics for the parts shown, once; a wreck's own stands
+            // already.
+            let walled_wreck = self.shown.get(&e).is_some_and(|p| {
+                let model = self.models.get(&p.model).and_then(Option::as_ref);
+                p.wrecked && model.is_some_and(|m| m.wreck.is_some())
+            });
             if collision_changed
+                && !walled_wreck
                 && !parts.meshes.is_empty()
                 && let Some(p) = self.shown.get(&e)
             {
@@ -3665,7 +3842,7 @@ impl Props {
         }
         self.send_off(physics);
         fx.into_iter()
-            .flat_map(|(e, state, _)| self.state_effects(e, state))
+            .flat_map(|(e, part, state, _)| self.part_effects(e, part, state))
             .collect()
     }
 
@@ -3693,6 +3870,17 @@ impl Props {
                     .points
                     .get(&e)
                     .is_some_and(|s| s.iter().any(|x| x.0 == node))
+            {
+                continue;
+            }
+            // Broken apart, it has sent this part off already: one
+            // `CreateObject` makes one object (0x82230030).
+            let breakup = (self.models.get(&p.model))
+                .and_then(|m| m.as_ref()?.breakup.as_deref())
+                .filter(|_| self.broken.contains_key(&e));
+            if let Some(breakup) = breakup
+                && let Some((i, ..)) = sent.piece(node, None, Mat4::IDENTITY, None)
+                && sent.in_pieces_of(i, &breakup.pieces)
             {
                 continue;
             }
@@ -3881,6 +4069,10 @@ impl Props {
                 (None, Some(pieces)) => Some((self.loose(*e), pieces)),
                 (None, None) => None,
             };
+            // Its parts gone off as objects of their own: drawn where their
+            // bodies are, and not on it.
+            let gone = self.draw_sent(queue, physics, (*e, p, m), (eye, limit));
+            queue.moved(false);
             if let Some((loose, pieces)) = moved {
                 let Some(loose) = loose else {
                     continue;
@@ -3903,6 +4095,7 @@ impl Props {
                     let flying = loose.flying();
                     self.draw_sinking(queue, *e, m, placed);
                     let wrecked = loose.breaks || p.wrecked;
+                    queue.place("prop", u64::from(*e), &places);
                     match self.parts {
                         Parts::All => m.gpu.draw_moved(queue, placed, &nodes, wrecked, flying),
                         Parts::Rest => m.gpu.draw_moved(queue, placed, &nodes, wrecked, &[]),
@@ -3919,26 +4112,7 @@ impl Props {
                 continue;
             }
             let at = Mat4::from_rotation_translation(p.rotation, p.position);
-            // Its parts gone off as objects of their own: drawn where their
-            // bodies are, and not on it.
-            let sent = self.sent.get(e).zip(m.sent_off.as_deref());
-            let mut gone: Option<Vec<bool>> = None;
-            let points = self.points.get(e).map(Vec::as_slice).unwrap_or(&[]);
-            if let Some(so) = m.sent_off.as_deref() {
-                let bodies = sent.map(|s| s.0.as_slice()).unwrap_or(&[]);
-                let places = bodies
-                    .iter()
-                    .filter_map(|&(_, i, id)| Some((i, physics.debris_place(id)?)))
-                    .chain(points.iter().map(|&(_, i, at, _)| (i, at)));
-                for (i, now) in places {
-                    let (nodes, flying) = so.posed(i, at, now);
-                    m.gpu.draw_flying(queue, at, &nodes, &flying);
-                    let g = gone.get_or_insert_with(|| vec![false; flying.len()]);
-                    for (g, f) in g.iter_mut().zip(flying) {
-                        *g |= f;
-                    }
-                }
-            }
+            queue.place("prop", u64::from(*e), &[at]);
             // A gate the scripts opened or shut, as far open as it is.
             let swung = (self.swings.get(e).zip(m.gate.as_ref()))
                 .filter(|_| !p.wrecked)
@@ -3995,7 +4169,38 @@ impl Props {
             }
             self.draw_sinking(queue, *e, m, at);
         }
+        queue.moved(false);
         Ok(())
+    }
+
+    /// Draws the parts of `entity` gone off as objects of their own where
+    /// their bodies are, those within `limit` of `eye`; gives which nodes
+    /// they are drawn with, `None` without any.
+    fn draw_sent(
+        &self,
+        queue: &mut DrawQueue,
+        physics: &Physics,
+        (entity, p, m): (u32, &Prop, &PropModel),
+        (eye, limit): (Vec3, f32),
+    ) -> Option<Vec<bool>> {
+        let so = m.sent_off.as_deref()?;
+        let at = Mat4::from_rotation_translation(p.rotation, p.position);
+        let mut gone: Option<Vec<bool>> = None;
+        let bodies = (self.sent.get(&entity).into_iter().flatten())
+            .filter_map(|&(_, i, id)| Some((i, physics.debris_place(id)?)));
+        let points = (self.points.get(&entity).into_iter().flatten()).map(|&(_, i, at, _)| (i, at));
+        for (i, now) in bodies.chain(points) {
+            let (nodes, flying) = so.posed(i, at, now);
+            if now.w_axis.truncate().distance(eye) <= limit {
+                queue.place("prop part", u64::from(entity) << 32 | i as u64, &[now]);
+                m.gpu.draw_flying(queue, at, &nodes, &flying);
+            }
+            let g = gone.get_or_insert_with(|| vec![false; flying.len()]);
+            for (g, f) in g.iter_mut().zip(flying) {
+                *g |= f;
+            }
+        }
+        gone
     }
 
     /// Draws `entity`'s intact walls going down, if they are on their way.
@@ -4152,13 +4357,19 @@ impl Sinking {
 /// one left in it sticks there.
 const UNBURY_MOST: f32 = 4.0;
 
+/// A piece's own body's tonnes, half its box's diagonal (metres), and
+/// whether it is too small for a body.
+type PieceSize = (f32, f32, bool);
+
 /// Throws `breakup`'s pieces, the model placed at `placed`, as `blast`
 /// pushes each ([`BlastPush::throw`], by its own box, the 360 code's),
 /// `scale` times as fast, each lifted out of the ground it starts in.
 /// `None` (nothing thrown) without a blast.
 fn throw(
     physics: &mut Physics,
+    entity: u32,
     breakup: &Breakup,
+    sizes: &[PieceSize],
     placed: Mat4,
     blast: Option<BlastPush>,
     scale: f32,
@@ -4169,11 +4380,12 @@ fn throw(
         .pieces
         .iter()
         .zip(loose.starts(placed))
-        .map(|(piece, at)| {
+        .zip(sizes)
+        .map(|((piece, at), &(tonnes, ..))| {
             let corners = corners(at, piece);
             let lift = Mat4::from_translation(Vec3::Y * buried(physics, &corners));
             let (velocity, spin) = launch(&corners, push, scale);
-            physics.add_rubble(piece, lift * at, velocity, spin)
+            physics.add_rubble(piece, lift * at, velocity, spin, entity, tonnes)
         })
         .collect();
     Some(pieces)
@@ -4202,7 +4414,9 @@ fn weighed(breakup: &Breakup, kg: Option<f32>) -> std::borrow::Cow<'_, Breakup> 
 
 fn knock_on(
     physics: &mut Physics,
+    entity: u32,
     breakup: &Breakup,
+    sizes: &[PieceSize],
     placed: Mat4,
     velocity: Vec3,
     spin: Vec3,
@@ -4212,9 +4426,10 @@ fn knock_on(
         .pieces
         .iter()
         .zip(loose.starts(placed))
-        .map(|(piece, at)| {
+        .zip(sizes)
+        .map(|((piece, at), &(tonnes, ..))| {
             let lift = Mat4::from_translation(Vec3::Y * buried(physics, &corners(at, piece)));
-            physics.add_rubble(piece, lift * at, velocity, spin)
+            physics.add_rubble(piece, lift * at, velocity, spin, entity, tonnes)
         })
         .collect()
 }
@@ -4320,6 +4535,8 @@ impl Loaders {
                                         .ok()
                                         .and_then(|u| u.top_level(*b"PHY2"));
                                     cpu.breakup = Breakup::of(&parsed, phy2, 0).map(Arc::new);
+                                    cpu.wreck =
+                                        CollisionShape::for_wreck(&parsed, phy2).map(Arc::new);
                                     cpu.sent_off =
                                         CpuModel::sent_off_of(&data, &parsed, 0).map(Arc::new);
                                     cpu.decode_textures_at(source, MODEL_TEXTURE_WIDTH, level);
@@ -4394,6 +4611,58 @@ mod tests {
         ));
     }
 
+    /// A burning tree's canopies share their state's name: one entering it
+    /// starts its own fire, not all of theirs (#1522: five canopies started
+    /// 25 fires, and their sound 25 times at one spot).
+    #[test]
+    fn a_part_entering_a_state_starts_its_own_effects_alone() {
+        const BURNS: u32 = 0x4c88_281b;
+        let mut gpu = crate::npc::tests::empty_model();
+        gpu.state_fx = Arc::new(
+            (1..=5)
+                .map(|part| m2_engine::StateFx {
+                    part,
+                    state: BURNS,
+                    effect: 0x100 + part,
+                    at: Some(Vec3::new(part as f32, 0.0, 0.0)),
+                })
+                .collect(),
+        );
+        let mut props = Props::default();
+        props.shown.insert(
+            1,
+            Prop {
+                model: 7,
+                position: Vec3::new(30.0, 0.0, 0.0),
+                rotation: Quat::IDENTITY,
+                wrecked: false,
+                template: 0,
+                named: false,
+                preset: Default::default(),
+            },
+        );
+        props.models.insert(
+            7,
+            Some(PropModel {
+                gpu,
+                collision: None,
+                wreck: None,
+                breakup: None,
+                sent_off: None,
+                members: Vec::new(),
+                gate: None,
+                wind: None,
+            }),
+        );
+        assert_eq!(
+            props.part_effects(1, 3, BURNS),
+            [(0x103, Vec3::new(33.0, 0.0, 0.0))]
+        );
+        let all: usize = (1..=5).map(|p| props.part_effects(1, p, BURNS).len()).sum();
+        assert_eq!(all, 5);
+        assert_eq!(props.state_effects(1, BURNS).len(), 5);
+    }
+
     /// A palm with wind parts shows its still set until a helicopter's
     /// rotor (40 m) or someone walking by (5 m) reaches it, then its
     /// swaying set, and its still set again once they have gone.
@@ -4418,6 +4687,7 @@ mod tests {
             Some(PropModel {
                 gpu: crate::npc::tests::empty_model(),
                 collision: None,
+                wreck: None,
                 breakup: None,
                 sent_off: None,
                 members: Vec::new(),
@@ -4495,6 +4765,7 @@ mod tests {
             Some(PropModel {
                 gpu: crate::npc::tests::empty_model(),
                 collision: None,
+                wreck: None,
                 breakup: None,
                 sent_off: None,
                 members: Vec::new(),
@@ -4564,6 +4835,7 @@ mod tests {
             Some(PropModel {
                 gpu: crate::npc::tests::empty_model(),
                 collision: None,
+                wreck: None,
                 breakup: None,
                 sent_off: None,
                 members: Vec::new(),
@@ -4651,7 +4923,9 @@ mod tests {
         props.set_quality_holds([]);
         assert_eq!(props.band_levels(Vec3::ZERO)[&8].0, 3);
 
-        // Loaded at other levels: 7 read whole, 8 whole but in play.
+        // Loaded at other levels: 7 read whole, 8 whole and in play (the
+        // PMC HQ's room, always animated, stayed as coarse as it was first
+        // read: playtest of build-20261217).
         let (ask, asked) = std::sync::mpsc::channel();
         let (_tx, done) = std::sync::mpsc::channel();
         props.loaders = Some(Loaders { ask, done });
@@ -4662,6 +4936,7 @@ mod tests {
                 Some(PropModel {
                     gpu: crate::npc::tests::empty_model(),
                     collision: None,
+                    wreck: None,
                     breakup: None,
                     sent_off: None,
                     members: Vec::new(),
@@ -4674,8 +4949,8 @@ mod tests {
         props.knocked.insert(3, Vec::new());
         props.ask_levels(Vec3::ZERO);
         let sent: Vec<(u32, u8)> = asked.try_iter().collect();
-        assert_eq!(sent, vec![(7, 1)]);
-        assert!(props.releveling.contains(&7) && props.in_flight() == 1);
+        assert_eq!(sent, vec![(7, 1), (8, 3)]);
+        assert!(props.releveling.contains(&7) && props.in_flight() == 2);
         // Not asked twice while it is being read.
         props.wanted = None;
         props.ask_levels(Vec3::ZERO);
@@ -4769,6 +5044,157 @@ mod tests {
     }
     use super::*;
     use m2_engine::{CollisionShape, LoosePiece};
+
+    /// A blown-up villa front keeps its floor and steps in the way: its
+    /// wreck's own collision takes the standing one's place (#1531: he
+    /// fell through the floor and walked under the courtyard). One whose
+    /// wreck has none is in nobody's way, as before.
+    #[test]
+    fn a_wrecks_floor_still_stands() {
+        for floor in [true, false] {
+            let mut physics = Physics::new();
+            let mut props = Props::default();
+            props.shown.insert(
+                1,
+                Prop {
+                    model: 7,
+                    position: Vec3::ZERO,
+                    rotation: Quat::IDENTITY,
+                    wrecked: false,
+                    template: 0,
+                    named: false,
+                    preset: Default::default(),
+                },
+            );
+            props.models.insert(
+                7,
+                Some(PropModel {
+                    gpu: crate::npc::tests::model_hiding([vec![false, true], vec![true, false]]),
+                    collision: Some(CollisionShape::cuboid(Vec3::new(5.0, 10.0, 5.0))),
+                    wreck: floor
+                        .then(|| Arc::new(CollisionShape::cuboid(Vec3::new(5.0, 1.0, 5.0)))),
+                    breakup: None,
+                    sent_off: None,
+                    members: Vec::new(),
+                    gate: None,
+                    wind: None,
+                }),
+            );
+            let shape = CollisionShape::cuboid(Vec3::new(5.0, 10.0, 5.0));
+            physics.add_static(StaticKey::Entity(1), &shape, Vec3::ZERO, Quat::IDENTITY);
+            let top = |physics: &mut Physics| {
+                physics.step(1.0 / 60.0);
+                let from = Vec3::new(1.0, 30.0, 1.0);
+                physics
+                    .cast_ray_fixed(from, Vec3::NEG_Y, 60.0)
+                    .map(|h| (from.y - h.0).round())
+            };
+            assert_eq!(top(&mut physics), Some(10.0));
+            assert!(props.wreck(&mut physics, 1, None));
+            assert_eq!(top(&mut physics), floor.then_some(1.0));
+            // Gone with its layer.
+            props.hide(&mut physics, [1]);
+            assert_eq!(top(&mut physics), None);
+        }
+    }
+
+    /// A broken prop's piece is one object, the one its state's
+    /// `CreateObject` makes (0x82230030), not a drawn piece and an unseen
+    /// body of it as well (#1601): whether its state sends it off after
+    /// the prop breaks apart or did so before, and one the breaking has
+    /// no piece for goes off on its own.
+    #[test]
+    fn a_broken_props_piece_is_one_body() {
+        use m2_engine::{Breakup, Loose, SentOff};
+        for before in [false, true] {
+            let mut physics = Physics::new();
+            let mut props = Props::default();
+            props.show_for_test(1, Vec3::ZERO);
+            props.shown.get_mut(&1).unwrap().model = 7;
+            // Two nodes it breaks into, and one only its state sends off.
+            let block = |n: u16| {
+                let at = Vec3::new(f32::from(n) * 5.0, 2.0, 0.0);
+                LoosePiece::block(Some(n), at, Vec3::splat(0.5), 100.0)
+            };
+            let parents = [None, Some(0), Some(0), Some(0)];
+            let on = |nodes: &[u16]| {
+                let pieces = nodes.iter().map(|&n| block(n)).collect();
+                Loose::on_nodes(&parents, pieces, true, vec![Mat4::IDENTITY; 4]).unwrap()
+            };
+            props.models.insert(
+                7,
+                Some(PropModel {
+                    gpu: crate::npc::tests::model_hiding([
+                        vec![false, true, true, true],
+                        vec![true; 4],
+                    ]),
+                    collision: None,
+                    wreck: None,
+                    breakup: Some(Arc::new(Breakup {
+                        pieces: on(&[1, 2]),
+                        points: Vec::new(),
+                    })),
+                    sent_off: Some(Arc::new(SentOff::of_pieces(on(&[1, 2, 3])))),
+                    members: Vec::new(),
+                    gate: None,
+                    wind: None,
+                }),
+            );
+            let push = BlastPush {
+                at: Vec3::new(5.0, 0.0, 4.0),
+                radius: 50.0,
+                force: 500.0,
+            };
+            let due: Vec<_> = (1..4).map(|n| (1, n, None, 0xdeb)).collect();
+            let mut first = None;
+            if before {
+                props.due_sent = due[..1].to_vec();
+                props.send_off(&mut physics);
+                first = Some(props.sent[&1][0].2);
+            }
+            assert!(props.wreck(&mut physics, 1, Some(push)));
+            props.due_sent = due;
+            props.send_off(&mut physics);
+            physics.step(1.0 / 60.0);
+            let pieces = &props.broken[&1];
+            assert_eq!(pieces.len(), 2);
+            if let Some(first) = first {
+                assert_eq!(pieces[0], first, "the one sent off is the piece");
+            }
+            let sent: Vec<u16> = (props.sent.get(&1).into_iter().flatten())
+                .map(|s| s.0)
+                .collect();
+            assert_eq!(sent, [3], "only what it has no piece of");
+            assert_eq!(physics.debris_awake(), 3, "a body for each part");
+        }
+    }
+
+    /// What the jungle gate leaves in the 360 game (Xenia, 2026-12-17): of
+    /// the pieces something breaks into, the first 16 light ones and every
+    /// heavy one find a place at the disposer; the other light ones go.
+    #[test]
+    fn a_break_up_keeps_sixteen_light_pieces_and_every_heavy_one() {
+        let mut physics = Physics::new();
+        let mut props = Props::default();
+        let piece = LoosePiece::block(None, Vec3::ZERO, Vec3::splat(0.5), 40.0);
+        // Every third is heavy, the rest light: 14 and 28.
+        let pieces: Vec<_> = (0..42)
+            .map(|k| {
+                let tonnes = if k % 3 == 0 { 4.0 } else { 3.9 };
+                let at = Mat4::from_translation(Vec3::new(k as f32 * 3.0, 5.0, 0.0));
+                let id = physics.add_rubble(&piece, at, Vec3::ZERO, Vec3::ZERO, 1, tonnes);
+                (id, tonnes, 1.0)
+            })
+            .collect();
+        props.admit_pieces(&mut physics, &pieces);
+        let stays: Vec<usize> = (pieces.iter().enumerate())
+            .filter(|(_, p)| physics.debris_place(p.0).is_some())
+            .map(|(k, _)| k)
+            .collect();
+        let expected: Vec<usize> = (0..42).filter(|k| k % 3 == 0 || *k < 24).collect();
+        assert_eq!(stays, expected);
+        assert_eq!(props.disposer_pools().0, [16, 14, 0, 0, 0]);
+    }
 
     /// A placed object coming loose asks the disposer for a place by the
     /// 360's choice (0x822099B8): trees the fifth pool, those labelled
@@ -4942,6 +5368,24 @@ mod tests {
         assert!(!props.admit_loose(&mut physics, 17), "refused for good");
         assert!(props.admit_loose(&mut physics, 18), "a new one is taken");
         assert!(props.admit_loose(&mut physics, 1), "one held stays held");
+    }
+
+    // A vehicle running into a refused prop is told it stands, every time
+    // (#1528: told it broke, the jeep kept 23 m/s for 23 ticks into two more
+    // barricades and went up at 8 m/s).
+    #[test]
+    fn a_refused_prop_run_into_stands() {
+        let mut physics = crate::npc::tests::ground();
+        let mut props = Props::default();
+        for e in 1..=17 {
+            props.admit_loose(&mut physics, e);
+        }
+        assert!(props.stands_refused(17) && !props.stands_refused(1));
+        for _ in 0..3 {
+            let broke = props.wreck_crashed(&mut physics, 17, |_| (Vec3::Z * 23.0, Vec3::ZERO));
+            assert!(!broke);
+            assert!(!props.fallen.contains(&17));
+        }
     }
 
     #[test]
@@ -5328,6 +5772,8 @@ mod tests {
             Mat4::from_translation(Vec3::Y * lift),
             velocity,
             spin,
+            1,
+            1.0,
         );
         for _ in 0..240 {
             physics.step(1.0 / 60.0);

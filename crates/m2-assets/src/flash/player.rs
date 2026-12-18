@@ -562,6 +562,10 @@ pub struct Player {
     /// Scripts due, in order: the instance they run on, the frame of its
     /// that queued them, and the bytes.
     scripts: Vec<(ClipId, usize, Rc<[u8]>)>,
+    /// Sprites on their first frame since the last call, in order: their
+    /// load event is due once that frame's scripts have run
+    /// ([`Player::take_loaded`]).
+    loaded: Vec<ClipId>,
     /// Looks up the text ids in what text fields show (`[0x129ee2f1]`), as
     /// the game's translator does when they draw; the scripts keep the ids.
     pub translate: Option<Translator>,
@@ -596,6 +600,7 @@ impl Player {
             levels: BTreeMap::from([(0, 0)]),
             clock: 0.0,
             scripts: Vec::new(),
+            loaded: Vec::new(),
             translate: None,
             fonts: None,
             gone: HashMap::new(),
@@ -628,6 +633,18 @@ impl Player {
     /// with the frame of its instance that queued it.
     pub fn take_scripts(&mut self) -> Vec<(ClipId, usize, Rc<[u8]>)> {
         std::mem::take(&mut self.scripts)
+    }
+
+    /// The sprites put on their first frame since the last call, in
+    /// order, for their `onLoad`. From the 360 code: a sprite's load event
+    /// (its vtable's +0x60, 0x8273A128) queues event 10 (`onLoad`, the
+    /// event names at 0x82B4D1D0) with its first frame's actions
+    /// (0x82739558), behind them (queue level 5, or 6 with no handler yet),
+    /// so a handler that frame's script sets is the one called: the PDA's
+    /// map movie sets `this.onLoad` on its first frame, which places its
+    /// icons and centres the map.
+    pub fn take_loaded(&mut self) -> Vec<ClipId> {
+        std::mem::take(&mut self.loaded)
     }
 
     /// Whether a frame script queued on `frame` of `id` is still due:
@@ -779,6 +796,9 @@ impl Player {
         if let Some(c) = self.clip_mut(id) {
             c.frame = frame;
             c.entered = true;
+        }
+        if !entered {
+            self.loaded.push(id);
         }
     }
 

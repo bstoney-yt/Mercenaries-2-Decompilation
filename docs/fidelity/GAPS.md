@@ -23,7 +23,7 @@ available, (6) Correction, (7) Verification and (8) Risk.
 
 | Id | Gap | Class | Pri | PC check |
 |---|---|---|---|---|
-| [A1](#a1) | Done: action blends are the 360's blend-time table (`m2_engine::blend`, 0x8241FCA8) and gaits fade over its 0.3 s; left: a footage check | Animation/movement | P3 | Footage |
+| [A1](#a1) | Done: action blends are the 360's blend-time table (`m2_engine::blend`, 0x8241FCA8) and gaits fade over its 0.3 s; compared with the 360 in Xenia; left: the launcher at rest, swimming not compared | Animation/movement | P3 | Xenia |
 | [A2](#a2) | Done: clip rate is the 360's (`moved / clip speed`, no clamp; standing rows' time-scale limits); left: the foot-slide metric | Animation/movement | P3 | Metric |
 | [M1](#m1) | On-foot movement: the 360's states ported; Havok's proxy solver stood in for by Rapier | Animation/movement | P2 | Footage, Xenia |
 | [M2](#m2) | Done: paces read from the template's `_HumanPhysics` (`Upright*Speed`); left: a footage pace check | Behavioral | P3 | Footage |
@@ -290,6 +290,22 @@ exits, get-ups and the hijacks, 1/15 s into staggers and from a landing
 to `Idle`), and the locomotion node fades between gaits over 0.3 s. The
 `transitions` table (`ab8fe34b`) has no reader in the 360 program. Left:
 the frame-stepped footage comparison (item 7); moved to P3.
+
+**Update 2026-12-16:** compared joint by joint with the 360 game in Xenia
+(walk, run, sprint, pivot, jump, aim, fire, reload, switch, bash), and
+ported what differed: a weight for each gait, actions over a snapshot of
+the pose on screen, the aim's own fades, a raised gun that does not crouch
+her ([animation-graph.md](animation-graph.md)), the take-up at the stow's
+event, and the reloads three guns have of their own. The invented 0.6 s of
+aim after a shot is gone. Her joints are now 1.9 to 3.9 degrees off the
+360's on average, by move (2.3 to 5.8 before). Left:
+- the launcher at rest: ours rides in the rifle's pose, the 360 plays the
+  `rocket` class's own idle (about 6 degrees off on average);
+- aiming in from a sprint: her arms are about 14 degrees off for the 0.7 s
+  she slides;
+- a jump's first steps after landing (up to 12 degrees for 0.3 s);
+- soldiers' run stop does not look at their gun's state;
+- swimming was not captured, so it is not compared.
 
 ### A2
 
@@ -572,6 +588,14 @@ as hers did: 0.3 s into lying (the stand-in clip, was 1.0 s), up as the
 knockdown names no time (`TossGetupSeconds`, was 10 s). The A6 row is
 closed; what stays open is listed in the coverage row.
 
+**Update 2026-12-16.** Bodies no longer fold up (#1516). Two causes. The
+joints' cone and plane limits were on each other's axes, so a thigh went
+60 degrees sideways. And the builder's last pass was missing: 0x8268B068
+raises each body's inertia to what hangs from it (factor 1.5,
+0x820BB6AC), without which the 2 cm spine link held neither the hips nor
+the chest (`m2_engine::ragdoll_inertia`). `--knockdown-check` measures it.
+Inferred: Havok's cone and plane as angles about the joint's axes.
+
 ### A7
 
 **Root motion vs. code-driven movement** · Unknown pending investigation ·
@@ -725,8 +749,9 @@ sender) and `DieAnimatedRagdoll`.
 > **Status 2026-12-11: done.** The on-foot camera's place, look-at,
 > stance offsets and their 0.85 easing are the 360's (0x824C5520,
 > 0x824C3158; `Player::foot_rig`, #920, [camera.md](camera.md)); its
-> clearance is the 360's nine-ray sweep with the 0.2 m floor in place of
-> the invented 0.6 m (`camera_clear`, from #1056), and the aim assist is
+> clearance is the 360's nine-ray sweep in place of
+> the invented 0.6 m (`camera_clear`, from #1056), kept off her body by
+> the 360's own rays at it (2026-12-16, #1519), and the aim assist is
 > on main (#1066). The text below is the original finding.
 
 1. **Original:** *Unknown.* Vehicles read `CameraOffset` from their
@@ -1093,9 +1118,11 @@ reported there.
    - Props that come loose whole are sleeping bodies from stream-in (#740) and meet vehicles' hulls (#744).
    - The disposer's blast pool is ported (#744), without the pools' other per-update rules and without the queue for objects still in view.
    - The crash rules read the real contact (`Physics::vehicle_prop_hits` -> `Destruction::crash_body`, #753).
+   - A broken prop's pieces are each one body, drawn where it is (2026-12-17, #1601): the part its state's `CreateObject` (0x82230030) sends off is the piece it broke into, not a second body beside it. They stop people, limp bodies, vehicles and other pieces (2026-12-17, #1545; the 360's debris bodies take a loose prop's layers, 0x8218B728, and Mattias was stopped twice by the broken jungle gate's pieces in Xenia); light pieces of two break-ups pass through each other (0x8218B818). Each piece asks the disposer for a place in turn (2026-12-17, 0x8220A9A8, 0x822099B8): by its `PHY2` body's weight, light ones (under 4 t) to the first pool, which takes 16 an update, heavy ones to the second; one refused is gone at once. Seen in Xenia: of the jungle gate's 42 pieces, made in the order of their nodes, the first 16 light ones and all 15 heavy ones appeared, and the 11 light ones after them never did; a minute later 28 still lay there. Not ported: which three went within a second (the pool's cap and weights are, the rest of that moment's entries differ), and the parts sent off before a prop breaks apart, which ask for no place here. Where the gate's pieces come to rest differs too: they leave about as fast as in the recording, then land up to some 30 m from where the 360's do (cause not traced).
    - Knocked pieces and body props meet each other (2026-12-09), except one object's own pieces: the world filter (0x824CD1A0) refuses a pair sharing a non-zero system group, each physics object takes fresh groups as it is set up (0x8216C428) and its bodies the one their record's word 6 bits 5..8 pick (0 on all but 11 bodies), and every object's sub-system id is 0 (vtable +0x104). Loose props' layer 18 meets itself and the prop layers 12, 13, 15, 16 (`physics.rs` `same_system`).
    - The mass changer (2026-12-15): a real moving body feels a fake physics prop as `min(m_prop, 0.02 x m_real)` (`Physics::set_debris_fake`; every fake template keeps the 0.02 default), and that stands over the car's own factor of 2 (0x8219B1F8 adds its changer only where the contact has none). `Physics::lighten_fakes` gives the prop that mass for the steps it may meet one, which leaves both at the speeds the 360's scaled contact would. Invented: the prop weighs that in all its contacts of the step (the lightest real body near it counts), from 0.05 m away besides the step's motion, and not while both are slower than 0.25 m/s. Rapier's dominance, used from 2026-12-09, let moving bodies through the prop. Goods riding a load bed are not marked.
    - The crash rules take the island's placed objects' bodies too (`game.rs`: a met body of `World::as_bodies` is `StaticKey::Object`; refreshed 2026-12-09).
+   - A wreck's own shapes stand in the way (2026-12-17, #1531): what breaks to a wreck takes the `PHY2` shapes on the parts its wreck shows (`CollisionShape::for_wreck`, 582 of the 2,498 placed models: a building's shell, floor and steps, a tree's stump, a fence's remains), as the 360's rebuild gives it. Until then a wreck had no collision at all. It comes at once, while the intact walls still sink; the 360's `CollapseState` shows, and so keeps solid, both until its collapse ends.
    - A body prop that breaks gives up its bodies for its wreck where it lies, and goods that came in as bodies give them up to ride a load bed.
    - People push moving bodies (2026-12-09): a person's proxy (built by 0x82176F38) takes its `_HumanPhysics` `Mass` and `CharacterStrength` (default 2500) as its character mass and strength; here each moving body a person walks into is pushed to close the walk's speed at its mass, up to the strength for the step (`Physics::move_character` -> `push_met`). Hand-decoded VMX128: the contact callback 0x82176830 only reports the meeting (0x82178AD8, an impact event over 1 of 0.5 m v^2 with the point's velocity ω×r + v) and switches a fake prop whose `FakeToHumanMassRatio` is exactly 0 to its own way; no template has 0 (248 fake ones 4, one 7), so that ratio plays no part. Inferred: the proxy's own push rule (Havok library code, not decoded); a person's proxy meeting a loose prop posts the collision event (`Physics::take_person_bumps`, 0x82178AD8 through `run_over::Touch`: 0.5 sqrt(m) c^2 over 1; on a new contact, 0x82176830, and each push over 1e-4, 0x82176520; both sides' factor vfunc +0xBC is the shared 0x822FB8F0, 1.0) on the vehicles' queue (0x821639B8): every one is heard by the sound table's cue for the two `SoundKey`s (0x8235E3A8, three a frame), and the crash step (0x8228B5F0) hurts only when the prop moves at 1 m/s or more and closes at 6 m/s or more: the prop by its row's cell for the people's `DamageKey` (not a fake prop, property 0x2009 via 0x82155620), the person by `run_over::person_damage` (`game::person_bumps`); a still prop walked into is never hurt; a person's weight (the proxy's character mass, `_HumanPhysics` `Mass`, 100 on every template) presses on a moving body she stands on (`Physics::stand_on`; inferred: what Havok's proxy solver does with that mass, its weight under gravity at her feet); each person takes their template's `CharacterStrength` (1000 on 254 templates, 500 on 42; the registered 2500 only where none is read).
    - Not ported:
@@ -1542,9 +1569,20 @@ The death exit's test at the seat now asks the vehicle's own collision
 shapes, not its hull box (#673).
 
 **Found replaced on 2026-12-14** (removed from this list): the mine
-crash gate. 0x821858C0 posts the crash (0x2003) on any contact with a
-body that takes it, at any speed. A `Flattened` mine goes down under any
-vehicle that meets it, which the port already does.
+crash gate. A `Flattened` mine goes down under any vehicle heavy or fast
+enough for 1,000 J (below).
+
+**Replaced on 2026-12-17 (what a vehicle breaks, #1542)**: any touch broke
+whatever the vehicle was heavy enough for, at any speed, and touching a
+prop in parts where no part was met broke its nearest one, each step,
+until none stood. On the 360 a contact breaks the body it is with, and
+only if half the vehicle's mass times its closing speed squared reaches
+the body's resistivity (0x821622E0: 20,000 J for a fence or gate, 30,000
+for a lamppost, 1,000 for a plant, set by 0x82183CC0) and it is heavier
+than `MinMassForCrashing`. Still inferred: the closing speed at what only
+the vehicle's box meets is its whole speed. A gate's leaf now takes its
+own collision with it as it breaks (its shapes were counted as the whole
+gate's).
 
 **Replaced on 2026-12-14 (camera, round 3)**: the turret camera's limits
 are held about the turret node's rest pose, now from the code (the node
@@ -1577,6 +1615,15 @@ and gives the aim assist its flagged stick strength (0.8)
 (`m2_engine::aim_assist`, `Player::auto_look`). The camera's +0x984,
 once taken for a target, is the left stick's across and goes unused
 (0x824C50BC overwrites it).
+
+**Replaced on 2026-12-17 (loose pieces, #1544)**: a loose prop or a
+piece broken off collided as the box round each of its `PHY2` shapes,
+balanced about the middle of them, so a curved leaf came to rest standing
+in the air. It now has the shapes themselves (hull, box, ball, capsule)
+and its bodies' own centre of mass (record +0x28, 0x8216A290). Still a
+stand-in: a box for a mesh on a moving body and for a hull under 4 cm
+thick, and the inertia, which is worked out from the shapes and not read
+from the record.
 
 **Replaced on 2026-12-14**: the run-over test's invented person padding
 (0.35 m by 0.9 m); a person is now in a vehicle's way when the box of
@@ -1640,6 +1687,19 @@ only a player's character.
 **The player's winch (2026-12-15)**:
 - A prop that breaks apart but whose intact body has mass (containers, barricades, PmcCon013's toolbox: 114 models, 5,188 placed in the state layers) stands fixed until it breaks, except near a helicopter's hook, where it becomes a sleeping body (`props.rs` `free_whole`). The 360 makes every such body a moving one from the start (0x8216A410), so cars and blasts still meet them as fixed here.
 - Invented (`physics/winch_cable.rs`): a rope from the winch to the load's attach point, as long as the links out, carries the load, and after each step next links are put back within their spacing (`space_links`). Stand-ins for Havok's chain solver (0x82637760), which Rapier lacks; neither has a strength to tune. The stretch test (0x82198308) is the 360's, unchanged.
+
+**The grenade in her hand (2026-12-18, #1558)**:
+- Invented (`combat.rs` `Combat::throw_started`): a throw with nothing
+  in her hand yet (no grab clip played, or its `createexplosiveprop`
+  missed) puts the item on its attach point as the throw clip begins. In
+  the 360 trace recorded in `kit.md` ("Thrown items"), the press posts
+  `GrabGrenade` (`Weapon_StartFire` 0x82283070) and the throw follows the
+  grab, whose `createexplosiveprop` spawns the item (`Thrown_SpawnInHand`
+  0x8227F1C8). No path that throws without the grab was traced, so the
+  port's grab-less throw has no 360 counterpart. The attach point and the hand it
+  leaves from follow `bCook` as the 360 does (the game's `Grenade` has it
+  set: the left hand, read from the installed data with
+  `examples/throwrange.rs`). Not yet compared with footage.
 
 **From the deep reads (rounds 56 to 77)**, ranked in the port queue above:
 - Passers-by at fixed points, coming in at the far ring's outer edge
@@ -1753,6 +1813,13 @@ only a player's character.
   contrast by a term not fully traced; we blend toward the blurred image
   before). Metering, adaptation and the rest of the tone map are the
   360's (decoded from a capture of its shaders, 2026-12-12).
+- Lamps (`m2_engine::lights::read_placed`, #1546): the 360 gives each
+  model the first 8 lights whose boxes meet its own (0x821F9AB0); ours
+  gives each pixel the first 8 that reach it, as a batch may span a block,
+  and draws the 48 nearest in view (the 360 keeps 1024). 51 of the PC's
+  192 shaders that take point lights clamp the sun and the lamps together to 1; ours
+  never clamps the lamps. Whether placed props hang lamps of their own by
+  their template's `PhysicalLink`s was not checked; ours lights none.
 - Console cheat codes (`m2_game::console_cheats`): the 360's disc program
   and scripts and the PC's scripts have none (a later title update added
   them, which we don't have). The sequences and what each gives are a
@@ -1770,6 +1837,55 @@ only a player's character.
   catalogue kind is refused when no vehicle template is loaded, because there
   is then no seat table to read its entrances from; the 360 reads them from the
   template (0x82440F30). Invented, and only for that case.
+
+**Radios (#1537, 2026-12-17)**. From the 360 code (`MusicSources_Update`
+0x82362E30, `MusicSource_Step` 0x82363230, `MusicSource_PickRandomCue`
+0x82363300): the draw (one random number over the songs other than the
+last), the 1.5 s that being in or out of reach must stand, the states a
+radio may take over from, and the next song as one ends. Not as the 360's:
+
+- **The switch.** The song plays on the score's two decks, so the score
+  gives way to it and comes back by the decks' own change of cue (next
+  exit marker, 0.5 s crossfade). The 360 moves the score to the radios'
+  own state (`source`) and plays the song as a sound of the radio's,
+  through the cue queue (0x83224D60).
+- **Two radios in reach.** The nearest is taken; the 360 takes the last in
+  its list of 8, whose order is not known here.
+- **Coming back.** The score returns in the state it is in by then; the
+  360 asks for the state it was in as the radio began.
+
+- **Effect sounds.** An effect (an explosion, a tree top's fire) picks its
+  near or far `GenericLOD` stand-in once, as it starts, where the 360 swaps
+  them as the camera moves. A stand-in that never ends by itself (the smoke
+  plumes') is not shown: the port has nothing that takes it away with its
+  owner. It still sets how long such an effect's sound lasts. The draw
+  that spreads effects' lives (`Duration` give or take `DurationVar`) is
+  the port's own even spread, not the 360's random draw.
+- **Tree cells.** The 360 grows each tree cell's fade distance in from
+  0.75 times the eye's distance to the cell, 1% a frame (0x821F0938). The
+  port uses its 200 m streaming buckets as those cells (the 360's cell size
+  is not read here). A cell starts once a tree model in it has loaded, and
+  it grows 1% a frame at the port's frame rate. The 360 grows it at its
+  own rate.
+- **Mounted weapons' models** (`claude/tank-cupola-mg`, #1527). A
+  vehicle's mounted weapon's own model (the AMX-30's cupola MG) stands at
+  its hardpoint node on the vehicle's posed nodes, so it turns with its
+  turret and ring (link records 0x823E9000; placement on the parent's
+  posed bones 0x8225D6E8, 0x8241E7C8). Invented: the link record's own
+  `Position` is not applied (not traced into the placement call); the
+  gun draws through the hand weapons' model path, so its detail levels
+  and draw distance are theirs, not traced for a linked object; a
+  wrecked vehicle shows no mounted weapon, where the 360's handling of a
+  wreck's links is not traced.
+- **Mounted weapons' rounds** (`claude/tank-cupola-mg`, #1527). Her shots
+  from a mounted bullet gun with a clip take one round each, and an empty
+  clip fires nothing, as the 360's shot loop does (0x82283A10); the HUD
+  counts her seat's weapon in any seat (0x8234D030, 0x8228EAE8). Invented:
+  launchers, missile pods (one missile a pod, no reserve) and cannons
+  other than a tank's still fire without end, because how the 360 refills
+  their clips is not decoded; the HUD shows no counter for them. The
+  counter shows the weapon her switch chose, else the seat's first, where
+  the 360 also adds the clips of weapons linked under it.
 
 ## Closed
 

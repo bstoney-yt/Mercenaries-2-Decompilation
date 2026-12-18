@@ -410,6 +410,12 @@ pub struct Play {
     pub falloff: Falloff,
     /// Its category, which [`Mixer::fade`] and [`Mixer::pitch`] work on.
     pub category: Category,
+    /// Seconds it waits, silent, before it plays
+    /// ([`m2_assets::voice::Record::wait`]).
+    pub wait: f32,
+    /// Seconds it ramps in over as it starts, and out over once let go
+    /// ([`Mixer::let_go`]; [`m2_assets::voice::Record::envelope`]).
+    pub ramps: (f32, f32),
 }
 
 impl Play {
@@ -422,6 +428,8 @@ impl Play {
             position: None,
             falloff: Falloff::default(),
             category: Category::World,
+            wait: 0.0,
+            ramps: (0.0, 0.0),
         }
     }
 
@@ -445,6 +453,17 @@ impl Play {
 
     pub fn falloff(self, falloff: Falloff) -> Self {
         Self { falloff, ..self }
+    }
+
+    /// Starts it as its cue's `record` has it: after its wait, drawn by
+    /// `draw` (0 to 1), and over its ramp in.
+    pub fn as_recorded(self, record: &m2_assets::voice::Record, draw: f32) -> Self {
+        let (least, most) = record.wait;
+        Self {
+            wait: least + (most - least) * draw.clamp(0.0, 1.0),
+            ramps: record.envelope.unwrap_or_default(),
+            ..self
+        }
     }
 
     /// Marks it an interface sound, which no script fades.
@@ -592,7 +611,35 @@ struct Voice {
     /// Its level as eased up towards its target ([`ease_source`]), from
     /// its first mix on.
     eased: Option<f32>,
+    /// A loop without a wave ([`WAVES`]): silent, at its start, until it
+    /// gets one.
+    waiting: bool,
+    /// Seconds since it was started, its wait included.
+    age: f32,
+    /// Seconds since it was let go ([`Mixer::let_go`]).
+    let_go: Option<f32>,
 }
+
+impl Voice {
+    /// What its ramps leave of its level, 0 to 1. From the 360 code
+    /// (0x82838558): up in a line over the first float of its record's
+    /// envelope, and once stopped down in a line over the second.
+    fn ramp(&self) -> f32 {
+        let (up, down) = self.play.ramps;
+        let part = |t: f32, over: f32| if over > 0.0 { (t / over).min(1.0) } else { 1.0 };
+        let rise = part((self.age - self.play.wait).max(0.0), up);
+        rise * self.let_go.map_or(1.0, |t| 1.0 - part(t, down))
+    }
+}
+
+/// How many waves the 360's sound engine has, and so how many sounds it
+/// plays at once: the pool `PalInstance_StartWave` (0x82837D90) takes one
+/// from holds 0x40, by the settings 0x8236B3A0 starts the engine with.
+pub const WAVES: usize = 0x40;
+
+/// A placed sound faded by its distance to under this isn't started
+/// (0x82076454): a one-shot is dropped, a loop waits.
+const FAINTEST_START: f32 = 0.01;
 
 /// A sound source's level eased towards `target` over `dt` seconds, as
 /// Pal's `PalSoundSource_Update` (0x8283CAB0) eases it: a rise of 0.1 or
@@ -632,7 +679,9 @@ pub struct Mixer {
     /// Each category's volume as the player set it (the options' sliders),
     /// under the scripts' levels.
     volumes: [f32; Category::ALL],
-    /// Most voices played at once; the quietest are dropped past it.
+    /// Most voices played at once ([`WAVES`]): past it a new sound takes
+    /// the quietest one's place, or isn't started if it is no louder
+    /// (0x82837BE0). A movie's sound is outside it.
     pub max_voices: usize,
     /// The environmental reverb the sounds placed in the world go
     /// through ([`crate::reverb`]), and its send.
@@ -656,9 +705,7 @@ impl Mixer {
             levels: [Glide::ONE; Category::ALL],
             pitches: [Glide::ONE; Category::ALL],
             volumes: [1.0; Category::ALL],
-            // The 360 sound system's pool of playing sounds (0x8236A528;
-            // that it is what limits voices is inferred).
-            max_voices: 256,
+            max_voices: WAVES,
             reverb: None,
             send: Vec::new(),
             holding: [false; Category::ALL],
@@ -733,16 +780,9 @@ impl Mixer {
     pub fn play(&mut self, play: Play) -> VoiceId {
         let id = VoiceId(self.next);
         self.next += 1;
-        if self.voices.len() >= self.max_voices
-            && let Some(quietest) = self
-                .voices
-                .iter()
-                .enumerate()
-                .filter(|(_, v)| !v.play.looping)
-                .min_by(|a, b| self.loudness(a.1).total_cmp(&self.loudness(b.1)))
-                .map(|(i, _)| i)
-        {
-            self.voices.swap_remove(quietest);
+        let waiting = !self.takes_wave(&play);
+        if waiting && !play.looping {
+            return id;
         }
         let held = self.holding[play.category.index()];
         self.voices.push(Voice {
@@ -752,12 +792,117 @@ impl Mixer {
             current: (0.0, 0.0),
             held,
             eased: None,
+            waiting,
+            age: 0.0,
+            let_go: None,
         });
         id
     }
 
+    /// Whether `play` gets a wave to start on (0x82837D90): not when its
+    /// distance leaves it under [`FAINTEST_START`]; a free one, else the
+    /// quietest playing sound's if `play` is louder, which then ends, or
+    /// waits if it loops.
+    fn takes_wave(&mut self, play: &Play) -> bool {
+        if play.category == Category::Movie {
+            return true;
+        }
+        if play.position.is_some() && self.distance_fade(play) < FAINTEST_START {
+            return false;
+        }
+        let on = |v: &&Voice| !v.waiting && v.play.category != Category::Movie;
+        if self.voices.iter().filter(on).count() < self.max_voices {
+            return true;
+        }
+        let quietest = self
+            .voices
+            .iter()
+            .filter(on)
+            .map(|v| (v.id, self.level_of(&v.play)))
+            .min_by(|a, b| a.1.total_cmp(&b.1));
+        let Some((quietest, level)) = quietest else {
+            return false;
+        };
+        if self.level_of(play) <= level {
+            return false;
+        }
+        self.gives_up_wave(quietest);
+        true
+    }
+
+    /// Voice `id` gives up its wave (0x82837BE0): a one-shot is over, a
+    /// loop waits to start again.
+    fn gives_up_wave(&mut self, id: VoiceId) {
+        self.voices.retain(|v| v.id != id || v.play.looping);
+        if let Some(v) = self.voice_mut(id) {
+            v.waiting = true;
+            v.cursor = 0.0;
+            v.current = (0.0, 0.0);
+            v.eased = None;
+        }
+    }
+
+    /// The waves' frame (0x82838558): a sound of the world whose distance
+    /// has faded it out gives up its wave, and the loops waiting for one
+    /// try again. The radios' songs keep playing unheard: the port's own,
+    /// as it times a station by its voice.
+    fn waves(&mut self) {
+        let faded: Vec<VoiceId> = self
+            .voices
+            .iter()
+            .filter(|v| {
+                !v.waiting
+                    && v.play.position.is_some()
+                    && matches!(v.play.category, Category::World | Category::Chatter)
+                    && self.distance_fade(&v.play) <= 0.0
+            })
+            .map(|v| v.id)
+            .collect();
+        for id in faded {
+            self.gives_up_wave(id);
+        }
+        let waiting: Vec<(VoiceId, Play)> = self
+            .voices
+            .iter()
+            .filter(|v| v.waiting)
+            .map(|v| (v.id, v.play.clone()))
+            .collect();
+        for (id, play) in waiting {
+            if self.takes_wave(&play)
+                && let Some(v) = self.voice_mut(id)
+            {
+                v.waiting = false;
+            }
+        }
+    }
+
+    /// How much of `play` its distance from the listener leaves, 0 to 1
+    /// (all of one that isn't placed).
+    fn distance_fade(&self, play: &Play) -> f32 {
+        play.position
+            .map_or(1.0, |at| play.falloff.gain(at.distance(self.listener)))
+    }
+
+    /// The level sounds are ranked by for a wave: the sound's own by its
+    /// distance fade (`PalInstance_Level`, 0x828379C0), not its category's
+    /// or the master's.
+    fn level_of(&self, play: &Play) -> f32 {
+        play.gain * self.distance_fade(play)
+    }
+
     pub fn stop(&mut self, id: VoiceId) {
         self.voices.retain(|v| v.id != id);
+    }
+
+    /// Lets voice `id` go: it ramps out as its record says
+    /// ([`Play::ramps`]) and ends; one with no ramp out, or not yet heard,
+    /// ends at once (0x828378E8, the 360's state 3).
+    pub fn let_go(&mut self, id: VoiceId) {
+        self.voices
+            .retain(|v| v.id != id || (v.play.ramps.1 > 0.0 && !v.waiting && v.age >= v.play.wait));
+        if let Some(v) = self.voice_mut(id) {
+            v.let_go.get_or_insert(0.0);
+        }
     }
 
     pub fn is_playing(&self, id: VoiceId) -> bool {
@@ -852,11 +997,6 @@ impl Mixer {
         )
     }
 
-    fn loudness(&self, v: &Voice) -> f32 {
-        let (l, r) = self.gains(&v.play);
-        l.max(r)
-    }
-
     /// Adds every voice into `out` (interleaved stereo, cleared first) and
     /// drops voices that finished.
     pub fn mix(&mut self, out: &mut [f32]) {
@@ -870,12 +1010,35 @@ impl Mixer {
             g.step(seconds);
         }
         self.script_master.step(seconds);
+        self.waves();
         let pitches = self.pitches.map(|g| g.now);
-        let gains: Vec<(f32, f32)> = self.voices.iter().map(|v| self.gains(&v.play)).collect();
+        for v in self.voices.iter_mut().filter(|v| !v.held && !v.waiting) {
+            v.age += seconds;
+            if let Some(t) = &mut v.let_go {
+                *t += seconds;
+            }
+        }
+        self.voices
+            .retain(|v| v.let_go.is_none_or(|t| t < v.play.ramps.1));
+        let gains: Vec<(f32, f32)> = self
+            .voices
+            .iter()
+            .map(|v| {
+                let (l, r) = self.gains(&v.play);
+                let ramp = v.ramp();
+                (l * ramp, r * ramp)
+            })
+            .collect();
         let reverb = self.reverb.is_some();
         self.send.clear();
         self.send.resize(if reverb { frames } else { 0 }, 0.0);
         for (v, target) in self.voices.iter_mut().zip(gains) {
+            if v.waiting {
+                continue;
+            }
+            if v.age < v.play.wait {
+                continue;
+            }
             if v.held {
                 // Silent where it is; it comes back in from silence.
                 v.current = (0.0, 0.0);
@@ -1128,6 +1291,14 @@ pub const PARAM_REVS: u32 = 0x8834_a6b4;
 pub const PARAM_SLIDE: u32 = 0x79a9_e4cc;
 pub const PARAM_BRAKE: u32 = 0xa922_b8ee;
 pub const PARAM_SURFACE: u32 = 0xb2ba_fff9;
+/// How much of a person is under water, 0 (dry) to 1, which crossfades
+/// their footsteps' dry and wet tracks.
+///
+/// From the 360 code: a clip's surface sound sends it (0x8235DBA0) from
+/// the first body of the person's physics actor (+0x50), where the water
+/// action keeps the share of the body under water (0x821A7608); every
+/// other clip sound sends 0.
+pub const PARAM_WATER: u32 = 0x4dfa_b0f8;
 
 /// A looping mixed cue played track by track, each moved by its curves
 /// (an engine: idle, low and high loops crossfaded as the data says).
@@ -1247,6 +1418,51 @@ pub struct KeySounds {
     /// For a cue record's sounds: how its starts pick among them
     /// ([`KeySounds::start`]).
     pub variants: Option<Variants>,
+    /// The tracks of a mixed cue that [`PARAM_WATER`] moves, to mix again
+    /// for someone in the water ([`KeySounds::wet`]); `sounds` has them
+    /// mixed dry.
+    pub tracks: Option<Arc<Vec<MixTrack>>>,
+}
+
+/// A mixed cue's track as [`KeySounds`] mixes it.
+#[derive(Clone, Debug)]
+pub struct MixTrack {
+    /// Its record's variants.
+    pub sounds: Vec<SoundBuffer>,
+    /// Seconds from the cue's start.
+    pub start: f32,
+    /// Its record's level times its own.
+    pub gain: f32,
+    pub curves: Vec<m2_assets::voice::Curve>,
+}
+
+impl MixTrack {
+    /// Its gain with `water` of the person under water: its volume curves
+    /// of [`PARAM_WATER`] multiplied in, the product held to 0 to 1 (as
+    /// [`EngineCue::mix`] has them). Curves of other parameters are passed
+    /// over.
+    fn gain_at(&self, water: f32) -> f32 {
+        use m2_assets::voice::CURVE_VOLUME;
+        let mut moved = self
+            .curves
+            .iter()
+            .filter(|c| c.param == PARAM_WATER && c.kind == CURVE_VOLUME)
+            .map(|c| c.at(water))
+            .peekable();
+        if moved.peek().is_none() {
+            return self.gain;
+        }
+        (self.gain * moved.product::<f32>()).clamp(0.0, 1.0)
+    }
+}
+
+/// Take `k` of a mixed cue with `water` of the person under water: each
+/// track's `k`th variant (round its variants), its start and its gain.
+fn take_of(tracks: &[MixTrack], k: usize, water: f32) -> Vec<(&SoundBuffer, f32, f32)> {
+    tracks
+        .iter()
+        .map(|t| (&t.sounds[k % t.sounds.len()], t.start, t.gain_at(water)))
+        .collect()
 }
 
 /// A cue record's variants as [`KeySounds`] holds them: the record (its
@@ -1261,6 +1477,28 @@ pub struct Variants {
 }
 
 impl KeySounds {
+    /// What a start plays for someone with `water` of them under water
+    /// (0 to 1), for `draw` evenly in 0 to 1: one of its takes with its
+    /// tracks at that water's levels. `None` on dry ground and for a cue
+    /// the water doesn't move: what [`pick`](Self::pick) gives is right.
+    pub fn wet(&self, water: f32, draw: f32) -> Option<SoundBuffer> {
+        let tracks = self.tracks.as_ref().filter(|_| water > 0.0)?;
+        let takes = self.sounds.len();
+        let k = ((draw * takes as f32) as usize).min(takes.saturating_sub(1));
+        let hash = self.sounds.first()?.0.hash;
+        mix_layers(hash, &take_of(tracks, k, water))
+    }
+
+    /// Its cue's record, where it has one.
+    pub fn record(&self) -> Option<&m2_assets::voice::Record> {
+        self.variants.as_ref().map(|v| &v.record)
+    }
+
+    /// Whether it plays until it is stopped, as its record says.
+    pub fn plays_on(&self) -> bool {
+        self.record().is_some_and(|r| r.loops)
+    }
+
     /// What a start plays at, for draws of 0 to 1: its gain and its rate.
     pub fn started(&self, level_draw: f32, pitch_draw: f32) -> (f32, f32) {
         match &self.start {
@@ -1337,6 +1575,7 @@ impl KeySounds {
                     sound,
                     memory: Default::default(),
                 }),
+                tracks: None,
             });
         }
         if let Some(found) = tables
@@ -1355,6 +1594,7 @@ impl KeySounds {
             (!sounds.is_empty()).then(|| Self {
                 start: None,
                 variants: None,
+                tracks: None,
                 how: format!(
                     "{how}: {} sounds ({}), each alike",
                     sounds.len(),
@@ -1390,12 +1630,14 @@ impl KeySounds {
         tables: &[CueTable],
         mix: &m2_assets::MixedCue,
     ) -> Option<Self> {
-        let records: Vec<(&m2_assets::voice::Record, f32, f32)> = mix
+        let records: Vec<(&m2_assets::voice::Record, &m2_assets::voice::Track, &[_])> = mix
             .tracks
             .iter()
-            .filter_map(|t| {
+            .enumerate()
+            .filter_map(|(i, t)| {
                 let table = tables.iter().find(|c| c.hash == t.table)?;
-                Some((table.records.get(t.record as usize)?, t.start, t.level))
+                let curves = mix.curves.get(i).map_or(&[][..], Vec::as_slice);
+                Some((table.records.get(t.record as usize)?, t, curves))
             })
             .collect();
         let mut banks: Vec<u32> = records
@@ -1410,9 +1652,9 @@ impl KeySounds {
             .iter()
             .filter_map(|(r, _, _)| Falloff::of(r))
             .reduce(|a, b| if b.far > a.far { b } else { a });
-        let layers: Vec<(Vec<SoundBuffer>, f32, f32)> = records
+        let mut layers: Vec<MixTrack> = records
             .iter()
-            .map(|(r, start, level)| {
+            .map(|(r, track, curves)| {
                 let sounds: Vec<SoundBuffer> = r
                     .variants
                     .iter()
@@ -1420,34 +1662,38 @@ impl KeySounds {
                     .filter(|s| s.frames() > 0)
                     .collect();
                 let volume = if r.volume > 0.0 { r.volume } else { 1.0 };
-                (sounds, *start, volume * level)
+                MixTrack {
+                    sounds,
+                    start: track.start,
+                    gain: volume * track.level,
+                    curves: curves.to_vec(),
+                }
             })
-            .filter(|(s, _, _)| !s.is_empty())
+            .filter(|t| !t.sounds.is_empty())
             .collect();
         // A loop (-1 s) starts at its first track: no silence ahead of it
         // each time round (inferred; the minigun's starts 0.033 s in).
         let lead = if mix.seconds < 0.0 {
-            layers.iter().map(|l| l.1).fold(f32::INFINITY, f32::min)
+            layers.iter().map(|l| l.start).fold(f32::INFINITY, f32::min)
         } else {
             0.0
         };
-        let layers: Vec<(Vec<SoundBuffer>, f32, f32)> = layers
-            .into_iter()
-            .map(|(s, start, gain)| (s, (start - lead).max(0.0), gain))
-            .collect();
-        let most = layers.iter().map(|l| l.0.len()).max()?;
+        for t in &mut layers {
+            t.start = (t.start - lead).max(0.0);
+        }
+        let most = layers.iter().map(|t| t.sounds.len()).max()?;
         let takes = most.clamp(1, MIXES);
         let mut peak = 0.0_f32;
         let sounds: Vec<(SoundBuffer, f32)> = (0..takes)
             .filter_map(|k| {
-                let picked: Vec<(&SoundBuffer, f32, f32)> = layers
-                    .iter()
-                    .map(|(s, start, gain)| (&s[k % s.len()], *start, *gain))
-                    .collect();
+                let picked = take_of(&layers, k, 0.0);
                 peak = peak.max(layers_peak(&picked).unwrap_or(0.0));
                 Some((mix_layers(mix.cue, &picked)?, 1.0))
             })
             .collect();
+        let watered = layers
+            .iter()
+            .any(|t| t.curves.iter().any(|c| c.param == PARAM_WATER));
         (!sounds.is_empty()).then(|| Self {
             start: None,
             looped: None,
@@ -1458,10 +1704,12 @@ impl KeySounds {
                 mix.tracks.len(),
                 layers
                     .iter()
-                    .map(|(s, start, gain)| format!(
-                        "{} at {start:.2} s x{gain:.2} ({} Hz)",
-                        s.len(),
-                        s[0].rate
+                    .map(|t| format!(
+                        "{} at {:.2} s x{:.2} ({} Hz)",
+                        t.sounds.len(),
+                        t.start,
+                        t.gain_at(0.0),
+                        t.sounds[0].rate
                     ))
                     .collect::<Vec<_>>()
                     .join(", "),
@@ -1471,6 +1719,7 @@ impl KeySounds {
             sounds,
             volume: 1.0,
             falloff,
+            tracks: watered.then(|| Arc::new(layers)),
         })
     }
 
@@ -2329,6 +2578,7 @@ mod tests {
             how: String::new(),
             looped: None,
             variants: None,
+            tracks: None,
         };
         assert_eq!(key.pick(0.0).map(|s| s.hash), Some(1));
         assert_eq!(key.pick(0.2).map(|s| s.hash), Some(1));
@@ -2342,6 +2592,52 @@ mod tests {
         assert_eq!(alike.pick(0.1).map(|s| s.hash), Some(1));
         assert_eq!(alike.pick(0.9).map(|s| s.hash), Some(2));
         assert!(KeySounds::default().pick(0.5).is_none());
+    }
+
+    #[test]
+    fn a_step_on_dry_ground_is_mixed_without_its_wet_tracks() {
+        use m2_assets::voice::{CURVE_VOLUME, Curve};
+        let flat = |level: i16| SoundBuffer {
+            hash: 1,
+            channels: 1,
+            rate: 22050,
+            samples: vec![level; 8].into(),
+        };
+        let track = |level, points: &[(f32, f32)]| MixTrack {
+            sounds: vec![flat(level)],
+            start: 0.0,
+            gain: 1.0,
+            curves: vec![Curve {
+                kind: CURVE_VOLUME,
+                param: PARAM_WATER,
+                points: points.to_vec(),
+            }],
+        };
+        // A dry track fading out with the water and a wet one fading in.
+        let tracks = vec![
+            track(100, &[(0.0, 1.0), (0.5, 0.0), (1.0, 0.0)]),
+            track(1000, &[(0.0, 0.0), (0.5, 1.0), (1.0, 1.0)]),
+        ];
+        let dry = mix_layers(7, &take_of(&tracks, 0, 0.0)).unwrap();
+        assert_eq!(dry.samples[0], 100);
+        let key = KeySounds {
+            sounds: vec![(dry, 1.0)],
+            volume: 1.0,
+            tracks: Some(Arc::new(tracks)),
+            ..Default::default()
+        };
+        assert!(key.wet(0.0, 0.5).is_none(), "dry: the mix it has");
+        assert_eq!(key.wet(0.25, 0.5).unwrap().samples[0], 550);
+        assert_eq!(key.wet(1.0, 1.0).unwrap().samples[0], 1000);
+        // A cue the water doesn't move.
+        assert!(
+            KeySounds {
+                tracks: None,
+                ..key
+            }
+            .wet(1.0, 0.5)
+            .is_none()
+        );
     }
 
     #[test]
@@ -2421,6 +2717,8 @@ mod tests {
             variants: vec![(0, 0, 0.2), (0, 1, 0.3), (0, 2, 0.5)],
             variation: Variation::InOrder,
             envelope: None,
+            wait: (0.0, 0.0),
+            loops: false,
         };
         let key = KeySounds {
             sounds: vec![(sound(10), 0.2), (sound(30), 0.5)],
@@ -2771,9 +3069,88 @@ mod tests {
         m.max_voices = 2;
         let quiet = m.play(Play::flat(tone(100, 100)).gain(0.1));
         let loud = m.play(Play::flat(tone(100, 100)));
-        let third = m.play(Play::flat(tone(100, 100)));
+        let third = m.play(Play::flat(tone(100, 100)).gain(0.1));
+        // As loud as the quietest is not louder: not started.
+        assert!(m.is_playing(quiet) && m.is_playing(loud));
+        assert!(!m.is_playing(third));
+        let louder = m.play(Play::flat(tone(100, 100)).gain(0.6));
         assert!(!m.is_playing(quiet));
-        assert!(m.is_playing(loud) && m.is_playing(third));
+        assert!(m.is_playing(loud) && m.is_playing(louder));
+    }
+
+    /// 0x82838558: a start waits its time, ramps in over its record's
+    /// first float and, let go, out over its second.
+    #[test]
+    fn a_fire_waits_ramps_in_and_once_let_go_out() {
+        let mut m = Mixer::new(1000);
+        let fire = Play {
+            wait: 0.2,
+            ramps: (1.0, 2.0),
+            ..Play::flat(tone(1000, 1000)).looped()
+        };
+        let id = m.play(fire.clone());
+        let mut out = vec![0.0; 2 * 100];
+        let mut loudest = |m: &mut Mixer, tenths: usize| {
+            for _ in 0..tenths {
+                m.mix(&mut out);
+            }
+            out.iter().fold(0.0f32, |a, s| a.max(s.abs()))
+        };
+        assert_eq!(loudest(&mut m, 1), 0.0, "waiting");
+        let half = loudest(&mut m, 6);
+        let full = loudest(&mut m, 10);
+        assert!((half / full - 0.5).abs() < 0.11, "{half} of {full}");
+        m.let_go(id);
+        let falling = loudest(&mut m, 10);
+        assert!((falling / full - 0.5).abs() < 0.11, "{falling} of {full}");
+        loudest(&mut m, 11);
+        assert!(!m.is_playing(id));
+        // Let go before it was heard: gone at once.
+        let id = m.play(fire);
+        m.let_go(id);
+        assert!(!m.is_playing(id));
+    }
+
+    /// A loop that loses its wave waits silent and starts again once one
+    /// is free; a placed one gives its wave up out of reach, where a
+    /// one-shot isn't started at all (0x82838558, 0x82837BE0).
+    #[test]
+    fn a_loop_without_a_wave_waits_for_one() {
+        let mut m = Mixer::new(100);
+        m.max_voices = 1;
+        let mut looped = Play::flat(tone(100, 100)).gain(0.1);
+        looped.looping = true;
+        let hum = m.play(looped);
+        let bang = m.play(Play::flat(tone(100, 10)));
+        assert!(m.is_playing(hum) && m.is_playing(bang));
+        assert!(m.voices.iter().find(|v| v.id == hum).unwrap().waiting);
+        let mut out = [0.0; 40];
+        m.mix(&mut out);
+        assert!(!m.is_playing(bang));
+        m.mix(&mut out);
+        assert!(!m.voices[0].waiting);
+
+        let mut m = Mixer::new(100);
+        let far = Vec3::new(1.0e6, 0.0, 0.0);
+        let gone = m.play(Play::at(tone(100, 100), far));
+        assert!(!m.is_playing(gone));
+        let mut looped = Play::at(tone(100, 100), Vec3::ZERO);
+        looped.looping = true;
+        let hum = m.play(looped);
+        assert!(!m.voices[0].waiting);
+        m.set_position(hum, far);
+        m.mix(&mut out);
+        assert!(m.is_playing(hum) && m.voices[0].waiting);
+    }
+
+    /// The 360's engine is started with 64 waves.
+    #[test]
+    fn at_most_sixty_four_sounds_play_at_once() {
+        let mut m = Mixer::new(100);
+        for _ in 0..200 {
+            m.play(Play::flat(tone(100, 100)));
+        }
+        assert_eq!(m.voice_count(), 64);
     }
 
     /// An engine-like sound: a pulse every `1 / hz` seconds, decaying,

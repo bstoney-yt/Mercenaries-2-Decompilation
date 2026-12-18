@@ -862,6 +862,9 @@ pub struct HudState {
     /// Where she is (world), and which way she faces: degrees, growing
     /// turning left, as the heading.
     pub position: Option<[f32; 3]>,
+    /// For `--gps-check` only: a GPS destination (x, z), taken as the map's
+    /// beacon sets one.
+    pub gps_dest: Option<[f32; 2]>,
     pub facing: f32,
     /// The radar's objective blips, for the minimap.
     pub blips: Vec<crate::mission::RadarView>,
@@ -1202,9 +1205,14 @@ impl HudState {
             cannon: vehicle
                 .filter(|_| game.combat.seat == 0)
                 .and_then(|v| Some((v.rounds()?, v.spec.tuning.gun?.rounds))),
+            // Elsewhere, her seat's own weapon's (the 360's HUD counts the
+            // weapon her seat fires, in any seat: `EvGuiAmmo_Test`
+            // 0x8234D030), shown in the machine gun's place.
             machine_gun: vehicle
-                .filter(|_| game.combat.seat == 0 && game.combat.vehicle_gun == 1)
-                .and_then(|v| v.machine_gun())
+                .and_then(|v| match (game.combat.seat, game.combat.vehicle_gun) {
+                    (0, 1) if v.spec.cannon() => v.machine_gun(),
+                    (seat, gun) => v.seat_rounds(seat, gun),
+                })
                 .and_then(|(w, left)| Some((w.ui?, left, w.clip))),
             heading: game.view_heading().to_degrees(),
             target,
@@ -1425,9 +1433,13 @@ impl CallArg {
 /// (it has the controls).
 #[derive(Clone, Debug, Default, PartialEq)]
 struct PauseOut {
+    /// The PDA map's blips as the engine's step has them
+    /// ([`crate::pda_map`]), for `--pda-check`.
+    pda: crate::pda_map::Marks,
     news: crate::pause::News,
     available: bool,
     store: bool,
+    fanfare: bool,
 }
 
 /// What the front end ([`GameHud::start_shell`]) asks of the game.
@@ -1513,9 +1525,11 @@ pub struct GameHud {
     /// What the game's pause menu asked of play, not yet taken, and
     /// whether the HUD's scripts have it ([`crate::pause`]).
     pause_news: crate::pause::News,
+    pda: crate::pda_map::Marks,
     pause_available: bool,
     /// The shop's store screen is up, as last drawn.
     store_up: bool,
+    fanfare_up: bool,
     log: Option<BufWriter<File>>,
 }
 
@@ -1581,8 +1595,10 @@ impl GameHud {
             last_time: None,
             shell: ShellNews::default(),
             pause_news: crate::pause::News::default(),
+            pda: crate::pda_map::Marks::default(),
             pause_available: false,
             store_up: false,
+            fanfare_up: false,
             log,
         }
     }
@@ -1597,6 +1613,31 @@ impl GameHud {
     /// go to it, [`HudState::pad_keys`]).
     pub fn store_up(&self) -> bool {
         self.ready() && self.store_up
+    }
+
+    /// The PDA map's blips, as last drawn (for `--pda-check`).
+    pub fn pda_marks(&self) -> &crate::pda_map::Marks {
+        &self.pda
+    }
+
+    /// How many pieces the HUD last drew with texture `name` (for
+    /// `--pda-check`).
+    pub fn drawn_with(&self, name: &str) -> usize {
+        let hash = texture_hash(name);
+        self.prims
+            .iter()
+            .filter(|p| p.texture == Some(hash))
+            .count()
+    }
+
+    /// A fanfare's panel is up (for `--fanfare-check`).
+    pub fn fanfare_up(&self) -> bool {
+        self.ready() && self.fanfare_up
+    }
+
+    /// How many pieces the HUD last drew (for `--fanfare-check`).
+    pub fn drawn(&self) -> usize {
+        self.prims.len()
     }
 
     /// What the game's pause menu asked of play since the last time.
@@ -1789,9 +1830,11 @@ impl GameHud {
                     }
                 }
                 let (pause, shell) = (*pause, *shell);
+                self.pda = pause.pda;
                 self.pause_news.merge(pause.news);
                 self.pause_available = pause.available;
                 self.store_up = pause.store;
+                self.fanfare_up = pause.fanfare;
                 // Handed over already (a frame queued before it in this
                 // drain broke): a later frame does not take it back.
                 if self.failed() {
@@ -2378,12 +2421,18 @@ struct Thread {
     gps: m2_engine::gps_route::GpsRoute,
     /// The destination was cleared: the map's line goes.
     gps_cleared: bool,
+    /// Seconds until her route is looked at and sent again
+    /// ([`GPS_RESEND`]).
+    gps_wait: f32,
     /// The hero its player was last made ([`HudState::hero`]).
     hero: Option<Hero>,
     assets: AssetSource<BufReader<File>>,
     /// The language archive: the HUD's localised textures (the fanfares'
     /// titles and borders are only there, as `<name>_english`).
     language: Option<AssetSource<BufReader<File>>>,
+    /// The loading screens' archive ([`crate::loading::WAD`]): the save
+    /// icon's skull is only there.
+    loading: Option<AssetSource<BufReader<File>>>,
     fonts: BTreeMap<String, Font>,
     /// Fonts the text widgets name, looked for (read, or found missing).
     fonts_tried: HashSet<String>,
@@ -2479,9 +2528,13 @@ impl Thread {
             .map_err(|e| e.to_string())
             .and_then(|mut w| GameData::read(&mut w).map_err(|e| e.to_string()))?;
         let mut assets = AssetSource::new(open()?).map_err(|e| e.to_string())?;
-        let language = File::open(data.join(LANGUAGE_WAD))
-            .ok()
-            .and_then(|f| AssetSource::new(BufReader::new(f)).ok());
+        let beside = |wad: &str| {
+            File::open(data.join(wad))
+                .ok()
+                .and_then(|f| AssetSource::new(BufReader::new(f)).ok())
+        };
+        let language = beside(LANGUAGE_WAD);
+        let loading = beside(crate::loading::WAD);
         let movies = Movies {
             assets: AssetSource::new(open()?).map_err(|e| e.to_string())?,
             libraries: HashMap::new(),
@@ -2519,7 +2572,14 @@ impl Thread {
         }
         if mode == Mode::Shell {
             crate::shell::open(&mut mission)?;
-            return Ok(Self::new(mission, assets, language, fonts, movies, mode));
+            return Ok(Self::new(
+                mission,
+                assets,
+                [language, loading],
+                fonts,
+                movies,
+                mode,
+            ));
         }
         // What `MrxGuiPda` posts for the contracts to hear ([`HUD_POSTS`]).
         mission.relay_posts(HUD_POSTS);
@@ -2571,7 +2631,7 @@ impl Thread {
         // movies' load callbacks (the PDA's closes it, `_FinishLoadAndClose`;
         // left open, the support menu won't open over it).
         gui_runtime::tick(mission.lua(), 0.0);
-        let mut thread = Self::new(mission, assets, language, fonts, movies, mode);
+        let mut thread = Self::new(mission, assets, [language, loading], fonts, movies, mode);
         thread.hero = hero.map(|(h, _)| h);
         Ok(thread)
     }
@@ -2579,7 +2639,7 @@ impl Thread {
     fn new(
         mission: Mission,
         assets: AssetSource<BufReader<File>>,
-        language: Option<AssetSource<BufReader<File>>>,
+        [language, loading]: [Option<AssetSource<BufReader<File>>>; 2],
         fonts: BTreeMap<String, Font>,
         movies: Movies,
         mode: Mode,
@@ -2589,9 +2649,11 @@ impl Thread {
             gps_dest: None,
             gps: m2_engine::gps_route::GpsRoute::default(),
             gps_cleared: false,
+            gps_wait: 0.0,
             hero: None,
             assets,
             language,
+            loading,
             fonts,
             fonts_tried: HashSet::new(),
             tried: HashSet::new(),
@@ -2834,6 +2896,11 @@ impl Thread {
             // buttons (Detail, Browser, Beacon) are the movies' own
             // (`topbar`'s `onMove`/`onDown`, the map's on `_level1`).
             self.mouse(PDA_MOVIES[0], state, &mut log);
+        }
+        if let Some(d) = state.gps_dest.filter(|d| self.gps_dest != Some(*d)) {
+            self.gps_dest = Some(d);
+            self.gps = m2_engine::gps_route::GpsRoute::default();
+            self.gps_wait = 0.0;
         }
         self.gps_line(state, &mut log);
         self.play_flash(dt, &mut log);
@@ -3211,9 +3278,16 @@ impl Thread {
             choices,
             shell: Box::default(),
             pause: Box::new(PauseOut {
+                pda: self
+                    .flash
+                    .values_mut()
+                    .find(|m| m.swf == PDA_MOVIES[0])
+                    .map(|m| m.pda.marks(&mut m.rt))
+                    .unwrap_or_default(),
                 news: self.pause_native.take_news(),
                 available: names.values().any(|n| n == PAUSE_LAYOUT),
                 store: self.store_up(),
+                fanfare: self.fanfare_up(),
             }),
         }
     }
@@ -3258,7 +3332,8 @@ impl Thread {
         }
     }
 
-    /// Texture `hash` from the archive (or the language archive).
+    /// Texture `hash` from the archive (or the language archive, or the
+    /// loading screens').
     fn decode(&mut self, hash: u32, log: &mut Vec<String>) -> Option<Image> {
         // A gradient's texture is made, not read.
         let made = MADE_GRADIENTS.with_borrow(|m| m.get(&hash).cloned());
@@ -3270,9 +3345,10 @@ impl Thread {
             });
         }
         let found = self.assets.texture(hash, MAX_TEXTURE).or_else(|e| {
-            self.language
-                .as_mut()
-                .and_then(|l| l.texture(hash, MAX_TEXTURE).ok())
+            [&mut self.language, &mut self.loading]
+                .into_iter()
+                .flatten()
+                .find_map(|l| l.texture(hash, MAX_TEXTURE).ok())
                 .ok_or(e)
         });
         match found {
@@ -3701,7 +3777,7 @@ impl Thread {
                     rt,
                     seen: None,
                     since_status: f64::INFINITY,
-                    levels: Vec::new(),
+                    pda: crate::pda_map::PdaMap::default(),
                     drawn: std::cell::Cell::new(None),
                 },
             );
@@ -3730,6 +3806,11 @@ impl Thread {
                     FlashArg::Text(t) => avm1::Value::Str(t.into()),
                 })
                 .collect();
+            // The engine keeps the PDA map's blips itself, and the movie
+            // hears only some of their moves.
+            if m.swf == PDA_MOVIES[0] && !m.pda.hears(&name, &args) {
+                continue;
+            }
             log.push(format!("flash {}: {name}({} args)", m.swf, args.len()));
             m.rt.call(&name, &args);
         }
@@ -3796,6 +3877,9 @@ impl Thread {
             if !paused {
                 m.rt.step(dt as f32);
             }
+            if m.swf == PDA_MOVIES[0] {
+                m.pda.frame(&mut m.rt);
+            }
             m.since_status += dt;
             if m.since_status >= 1.0 {
                 m.since_status = 0.0;
@@ -3810,21 +3894,6 @@ impl Thread {
                 log.push(format!("flash {}: {line}", m.swf));
             }
             commands.extend(m.rt.take_commands().into_iter().map(|c| (id, c)));
-            let levels: Vec<_> =
-                m.rt.player
-                    .levels
-                    .iter()
-                    .filter(|(l, _)| **l != 0)
-                    .map(|(&l, &r)| (l, r))
-                    .collect();
-            if levels != m.levels {
-                // topbar's `UpdateBlip` places icons on `_level1`'s map,
-                // so blips sent before it loaded go again.
-                if levels.iter().any(|l| !m.levels.contains(l)) {
-                    screen.borrow_mut().resend_pda_blips(id);
-                }
-                m.levels = levels;
-            }
         }
         {
             let movies = self.movies.borrow();
@@ -3856,6 +3925,7 @@ impl Thread {
                         .map(|[x, z]| [x as f32, z as f32]);
                     self.gps = m2_engine::gps_route::GpsRoute::default();
                     self.gps_cleared = self.gps_dest.is_none();
+                    self.gps_wait = 0.0;
                 }
                 Ok(false) => {
                     log.push(format!(
@@ -3872,21 +3942,31 @@ impl Thread {
         }
     }
 
-    /// Her GPS route to the beacon on the map movie (from the 360 code,
-    /// 0x82439930, 0x82260278, 0x82388870): searched along the roads
-    /// again once she or the beacon has moved 1 m, and when its trail
-    /// changes the map gets `removeGPS` and a `GPSsystem` per line
-    /// ([`m2_engine::gps_route`]); a cleared beacon's line goes.
+    /// Her GPS route to the beacon, to the PDA's movie. From the 360 code:
+    /// the GPS step (0x82439930) works the route out (0x8243E780,
+    /// searched along the roads again once she or the beacon has moved
+    /// 1 m, [`m2_engine::gps_route`]), then sends it whole (0x82260278 ->
+    /// 0x82388870) to the PDA widget's own movie, `topbar` (the widget at
+    /// +900, a Flash one): `ClearGPS` (0x820D2688), then an `AddGPSLine`
+    /// (0x820DAD18) per line, which `topbar` passes on to its map on
+    /// `_level1`; then it waits [`GPS_RESEND`] and does it again, so a map
+    /// loaded since gets the line. A cleared beacon's line goes.
     fn gps_line(&mut self, state: &HudState, log: &mut Vec<String>) {
         let mut calls: Vec<Vec<avm1::Value>> = Vec::new();
         if std::mem::take(&mut self.gps_cleared) {
             calls.push(Vec::new());
         }
-        if let (Some([x, z]), Some(graph), Some(at)) =
-            (self.gps_dest, &state.road_graph, state.position)
-        {
+        self.gps_wait -= state.dt as f32;
+        if let (Some([x, z]), Some(graph), Some(at), true) = (
+            self.gps_dest,
+            &state.road_graph,
+            state.position,
+            self.gps_wait < 0.0,
+        ) {
+            self.gps_wait = GPS_RESEND;
             let to = m2_math::glam::Vec3::new(x, 0.0, z);
-            if self.gps.update(graph, at.into(), to) {
+            self.gps.update(graph, at.into(), to);
+            {
                 calls.push(Vec::new());
                 let lines = self.gps.trail.lines([at[0], at[2]]);
                 log.push(format!(
@@ -3908,14 +3988,14 @@ impl Thread {
         if calls.is_empty() {
             return;
         }
-        let Some(m) = self.flash.values_mut().find(|m| m.swf == PDA_MOVIES[1]) else {
+        let Some(m) = self.flash.values_mut().find(|m| m.swf == PDA_MOVIES[0]) else {
             return;
         };
         for args in calls {
             let name = if args.is_empty() {
-                "removeGPS"
+                "ClearGPS"
             } else {
-                "GPSsystem"
+                "AddGPSLine"
             };
             m.rt.call(name, &args);
         }
@@ -4098,8 +4178,6 @@ impl Thread {
             )?;
             fire(lua, "PlayerCashChanged", t)?;
             lua.load(FUEL).set_name("=m2-hud fuel").call::<()>(0)?;
-            let t = table(lua, [("nX", Value::Integer(0)), ("nY", Value::Integer(0))])?;
-            fire(lua, "GuiReticlePositionChange", t)?;
         }
         // Her cash, whenever the scripts' changes.
         let cash = s.cash.map(|c| c.round() as i64);
@@ -5612,6 +5690,10 @@ const PDA_DIM: f32 = 0.85;
 /// (`topbar.gfx`), then its map screen (`map.gfx`), the first screen it
 /// opens on.
 const PDA_MOVIES: [&str; 2] = ["topbar", "map"];
+/// Seconds between the GPS step's sendings of her route to the PDA's
+/// movie (0x820B7B44, 15.0: the wait the step 0x82439930 sets after
+/// sending, then counts down).
+const GPS_RESEND: f32 = 15.0;
 
 /// Flash movies the HUD draws natively instead.
 const NATIVE_MOVIES: [&str; 1] = ["minimap"];
@@ -5686,9 +5768,8 @@ struct FlashMovie {
     seen: Option<(Option<[i32; 4]>, bool)>,
     /// Seconds since its state was last logged ([`flash_status`]).
     since_status: f64,
-    /// The movies on other levels, by their roots, as last seen: one
-    /// loaded (topbar's map) needs the PDA's blips again.
-    levels: Vec<(i32, flash::ClipId)>,
+    /// For the PDA's movie, its map's icons, which the engine places.
+    pda: crate::pda_map::PdaMap,
     /// The box its stage was last drawn in (screen points): where the
     /// mouse is on it ([`GameHud::mouse`]).
     drawn: std::cell::Cell<Option<[f32; 4]>>,
@@ -7368,6 +7449,48 @@ mod tests {
         assert!((x - 746.67).abs() < 0.01 && y == 480.0, "{x} {y}");
     }
 
+    /// With `M2_INSTALL` set: the save icon's skull and "Saving" come up
+    /// left of the objective box and clear of it, and go again (#1548).
+    /// CPU only (`cargo test -p m2-alpha the_save_icon -- --ignored`).
+    #[test]
+    #[ignore = "needs the player's install"]
+    fn the_save_icon_shows_with_its_skull_clear_of_the_objective_box() {
+        use std::time::Duration;
+        let root = std::env::var_os("M2_INSTALL").expect("M2_INSTALL");
+        let install = Install::find(std::path::Path::new(&root)).unwrap();
+        let mut hud = GameHud::start(&install, crate::hero::Hero::Chris, 100.0);
+        let ctx = egui::Context::default();
+        let mut state = HudState {
+            size: [1280.0, 720.0],
+            dt: 1.0 / 30.0,
+            hp: 100.0,
+            ..HudState::default()
+        };
+        let mut run = |state: &HudState, n: u32| {
+            for _ in 0..n {
+                hud.update_and_wait(&ctx, state.clone(), Duration::from_secs(5));
+            }
+            let skull = name_hash("global_loading_skull");
+            let right = hud
+                .prims
+                .iter()
+                .filter(|p| p.texture == Some(skull))
+                .flat_map(|p| p.corners)
+                .map(|c| c[0])
+                .fold(None, |m: Option<f32>, x| Some(m.map_or(x, |m| m.max(x))));
+            let read = hud.textures.get(&skull).is_some_and(Option::is_some);
+            (right, read)
+        };
+        assert_eq!(run(&state, 60).0, None);
+        state.saving = true;
+        let (right, read) = run(&state, 2);
+        // The objective box starts at 396 of 1280.
+        assert!(right.is_some_and(|x| x < 230.0), "{right:?}");
+        assert!(read, "the skull's texture");
+        state.saving = false;
+        assert_eq!(run(&state, 2).0, None);
+    }
+
     /// With `M2_INSTALL` set: the game's own HUD scripts, the satellite's
     /// view opened and closed as the play drives it, then a dialog box's
     /// accept press (`BUTTON_PAD2_D`, as the HQ's Accept box gets it):
@@ -7457,17 +7580,15 @@ mod tests {
         lua.load(SATELLITE_DONE).exec().unwrap();
     }
 
-    /// A request to show every counter fires the event once, with no
-    /// arguments, and not again until the next request.
+    /// A request to show every counter fires the event once, and not again until the next request.
     #[test]
     fn all_counters_are_asked_up_once_a_request() {
         let lua = Lua::new();
         lua.load(
             r#"
             fired = {}
-            Event = { __m2_fire = function(...)
-                table.insert(fired, table.concat({ ... }, " "))
-                return 1
+            MrxGuiBase = { ProcessEventImmediate = function(t)
+                table.insert(fired, t.EventType)
             end }
             "#,
         )
@@ -7911,8 +8032,10 @@ mod paint_tests {
             last_call: 0,
             last_time: None,
             pause_news: crate::pause::News::default(),
+            pda: crate::pda_map::Marks::default(),
             pause_available: false,
             store_up: false,
+            fanfare_up: false,
             log: None,
         }
     }

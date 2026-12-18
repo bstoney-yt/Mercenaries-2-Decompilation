@@ -2412,6 +2412,36 @@ fn driven_walk(start: Vec3, motion: Vec3, position: Vec3, dt: f32) -> Vec3 {
     m2_engine::on_foot::driven_velocity(start, motion, position, dt, false, 0.0, 0.0).with_y(0.0)
 }
 
+/// A model of nothing, for the tests and the scenes without a picture.
+pub(crate) fn empty_model() -> m2_engine::model::GpuModel {
+    let cpu = m2_engine::CpuModel {
+        hash: 0,
+        pieces: Vec::new(),
+        materials: Vec::new(),
+        bounds: (Vec3::ZERO, Vec3::ZERO),
+        skipped_groups: 0,
+        collision: None,
+        members: Vec::new(),
+        hidden: Default::default(),
+        textures: Vec::new(),
+        tiny_members: Vec::new(),
+        sinks: Vec::new(),
+        breakup: None,
+        wreck: None,
+        sent_off: None,
+        parts: None,
+        state_fx: Default::default(),
+        hardpoints: Default::default(),
+        part_states: None,
+        state_messages: Default::default(),
+        looks: None,
+        lamp_nodes: Default::default(),
+    };
+    let mut backend = m2_render::NullBackend::default();
+    let mut materials = m2_engine::MaterialCache::new();
+    m2_engine::model::GpuModel::upload(&mut backend, &mut materials, &cpu).unwrap()
+}
+
 pub fn empty_rig() -> Rig {
     Rig {
         skeleton: std::sync::Arc::new(m2_engine::Skeleton::from_nodes(&[])),
@@ -2435,6 +2465,7 @@ pub fn empty_rig() -> Rig {
         lip: None,
         shuffling: false,
         aim_clock: 0.0,
+        aiming: Default::default(),
         cues: Vec::new(),
         posted: Vec::new(),
         stowed: false,
@@ -3004,7 +3035,7 @@ impl Npc {
             }
             None => 1.0,
         };
-        self.rig.advance(dt * rate);
+        self.rig.advance_at(dt, rate);
         true
     }
 
@@ -3936,9 +3967,13 @@ impl Npc {
         if self.ground.length_squared() > 1e-8 {
             self.way = self.ground.normalize();
         }
-        let (slide, stop) =
-            self.run_stop
-                .step(&self.motion, self.ground.length(), false, false, dt);
+        let (slide, stop) = self.run_stop.step(
+            &self.motion,
+            self.ground.length(),
+            false,
+            (false, false),
+            dt,
+        );
         let ground = if self.run_stop.sliding.is_some() || stop == on_foot::StopEvent::Began {
             self.way * slide
         } else {
@@ -5056,8 +5091,9 @@ impl Npc {
                 };
                 if let Some(clip) = change {
                     self.rig.animator.set_upper(None);
-                    self.rig.animator.play_once(clip);
-                    self.rig.animator.seek(0.0);
+                    self.rig
+                        .animator
+                        .replay_action(clip, m2_engine::blend::action::UNNAMED);
                     self.striking = self.rig.clips[clip].info.duration;
                     self.rig.aim = None;
                     // Going down is driven (`Upright` `ProneTransition`,
@@ -5104,8 +5140,9 @@ impl Npc {
                 };
                 let played = clips.cover_clip(action, self.cover_stance).map(|c| {
                     self.rig.animator.set_upper(None);
-                    self.rig.animator.play_once(c);
-                    self.rig.animator.seek(0.0);
+                    self.rig
+                        .animator
+                        .replay_action(c, m2_engine::blend::action::UNNAMED);
                     self.rig.clips[c].info.duration
                 });
                 eprintln!(
@@ -5139,8 +5176,9 @@ impl Npc {
                 };
                 let clip = clips.side_steps[index].map(|c| {
                     self.rig.animator.set_upper(None);
-                    self.rig.animator.play_once(c);
-                    self.rig.animator.seek(0.0);
+                    self.rig
+                        .animator
+                        .replay_action(c, m2_engine::blend::action::UNNAMED);
                     self.rig.clips[c].info.duration
                 });
                 eprintln!(
@@ -5199,8 +5237,9 @@ impl Npc {
                     match clips.bash {
                         Some((clip, _)) => {
                             self.rig.animator.set_upper(None);
-                            self.rig.animator.play_once(clip);
-                            self.rig.animator.seek(0.0);
+                            self.rig
+                                .animator
+                                .replay_action(clip, m2_engine::blend::action::UNNAMED);
                             self.striking = self.rig.clips[clip].info.duration;
                             self.bash_pending = true;
                             self.rig.posted.clear();
@@ -5404,6 +5443,7 @@ impl Npc {
                 .prone_fire
                 .filter(|_| self.fire_cycle.burst > 0.0)
                 .unwrap_or(clip);
+            self.rig.gait = Gait::Idle;
             self.rig.play_gait(clip);
             self.rig.aim = None;
         } else {
@@ -5412,6 +5452,7 @@ impl Npc {
                 // the upper body while a burst is on.
                 _ if crouched && crouch_base.is_some() => {
                     if let Some(c) = crouch_base {
+                        self.rig.gait = gait;
                         self.rig.play_gait(c);
                     }
                     let fire = clips.crouch[2].filter(|_| self.fire_cycle.burst > 0.0);
@@ -5420,6 +5461,7 @@ impl Npc {
                 }
                 (_, Some(c)) => {
                     self.rig.animator.set_upper(None);
+                    self.rig.gait = gait;
                     self.rig.play_gait(c);
                 }
                 (Some((c, fresh, _)), None) => self.rig.shuffle_legs(c, fresh, &clips),
@@ -5518,7 +5560,7 @@ impl Npc {
         } else {
             self.rig.play_rate(gait, moved, self.shooter)
         };
-        self.rig.advance(dt * rate);
+        self.rig.advance_at(dt, rate);
         true
     }
 
@@ -6409,7 +6451,7 @@ impl Npc {
             self.rig.play_rate(gait, moved, self.shooter)
         };
         lap.mark("person: steer and gait");
-        self.rig.advance(dt * rate);
+        self.rig.advance_at(dt, rate);
         lap.mark("person: animation");
     }
 }
@@ -9785,6 +9827,36 @@ impl People {
         }
     }
 
+    /// Makes the people on foot, and `her` where she is, solid to each
+    /// other's walks as they stand now ([`m2_engine::people_solid`]). Not
+    /// solid, as the 360's: the limp, who have no proxy, and those riding,
+    /// held in a seat or carried (its skip flag, +0x224). Inferred: one
+    /// lying knocked down or subdued by clip alone counts as limp.
+    pub fn make_solid(&mut self, physics: &mut Physics, her: Option<&mut Character>) {
+        use m2_engine::people_solid::SolidPerson;
+        let solid = |c: &mut Character, id: u32| {
+            c.person = Some(id);
+            SolidPerson {
+                id,
+                at: c.position,
+                radius: c.radius,
+                height: c.height,
+            }
+        };
+        let mut people: Vec<SolidPerson> = her.map(|c| solid(c, 0)).into_iter().collect();
+        for (i, n) in self.npcs.iter_mut().enumerate() {
+            let riding = n.seat.is_some()
+                || n.using
+                    .as_ref()
+                    .is_some_and(|(_, phase)| !matches!(phase, UsePhase::Walk(_)));
+            n.character.person = None;
+            if n.alive && n.landed && n.ragdoll.is_none() && n.down.is_none() && !riding {
+                people.push(solid(&mut n.character, i as u32 + 1));
+            }
+        }
+        physics.set_people(people);
+    }
+
     /// [`update`](Self::update), their path searches meeting the
     /// `AiHintNode` points `hints` gives ([`crate::path_hints`]).
     pub fn update_with_hints(
@@ -12805,7 +12877,10 @@ pub(crate) mod tests {
         p
     }
 
-    pub(crate) fn empty_model() -> GpuModel {
+    pub(crate) use super::empty_model;
+
+    /// An [`empty_model`] hiding `hidden` of its nodes, intact and wrecked.
+    pub(crate) fn model_hiding(hidden: [Vec<bool>; 2]) -> GpuModel {
         let cpu = m2_engine::CpuModel {
             hash: 0,
             pieces: Vec::new(),
@@ -12814,11 +12889,12 @@ pub(crate) mod tests {
             skipped_groups: 0,
             collision: None,
             members: Vec::new(),
-            hidden: Default::default(),
+            hidden,
             textures: Vec::new(),
             tiny_members: Vec::new(),
             sinks: Vec::new(),
             breakup: None,
+            wreck: None,
             sent_off: None,
             parts: None,
             state_fx: Default::default(),
@@ -14183,6 +14259,7 @@ pub(crate) mod tests {
             aim_ai: 15f32.to_radians(),
             speed: 0.0,
             fall: 0.0,
+            round_model: None,
         };
         people.add_kind(kind("Carmona", true));
         people.add_kind(PersonKind {
@@ -14549,6 +14626,7 @@ pub(crate) mod tests {
             aim_ai: 15f32.to_radians(),
             speed: 0.0,
             fall: 0.0,
+            round_model: None,
         }
     }
 
@@ -14699,6 +14777,50 @@ pub(crate) mod tests {
         physics.add_static(StaticKey::Cell(9), &shape, Vec3::ZERO, Quat::IDENTITY);
         physics.step(1.0 / 60.0);
         assert!(!n.sees(&physics, her, false), "the hedge stops it");
+    }
+
+    // The 2026-12-16 playtest: soldiers walked into her and stood inside
+    // her and each other. A person's proxy is on layer 21, which meets
+    // itself (0x82176830): three within reach of her stop at her and at each
+    // other, as she does running at one, and they strike her from there.
+    #[test]
+    fn soldiers_closing_in_stop_at_her_and_each_other_and_strike() {
+        let mut physics = ground();
+        let dt = 1.0 / 60.0;
+        let mut rng = Rng::default();
+        let mut people = People::default();
+        for (i, x) in [-0.5f32, 0.0, 0.5].into_iter().enumerate() {
+            let post = Brain::Post { facing: 0.0 };
+            let at = Vec3::new(x * 3.0, 1.0, -1.3);
+            let mut n = Npc::new(0, &rig(), at, 0.0, post, Some(i as u32 + 1));
+            n.update(&physics, &mut rng, None, dt);
+            n.alert = true;
+            people.npcs.push(n);
+        }
+        let mut her = Character::new(Vec3::ZERO);
+        physics.move_character(&mut her, Vec3::ZERO, None, dt);
+        let (mut blows, mut nearest) = (0, f32::INFINITY);
+        for _ in 0..60 * 20 {
+            people.make_solid(&mut physics, Some(&mut her));
+            // She runs at the middle one.
+            let run = people.npcs[1].character.position - her.position;
+            let run = run.with_y(0.0).normalize_or_zero() * 5.0;
+            physics.move_character(&mut her, run, None, dt);
+            let chest = her.position + Vec3::Y * CHEST;
+            for n in &mut people.npcs {
+                n.update(&physics, &mut rng, Some(chest), dt);
+                blows += u32::from(std::mem::take(&mut n.melee));
+            }
+            let mut at: Vec<Vec3> = people.npcs.iter().map(|n| n.character.position).collect();
+            at.push(her.position);
+            for (i, a) in at.iter().enumerate() {
+                for b in &at[i + 1..] {
+                    nearest = nearest.min((*a - *b).with_y(0.0).length());
+                }
+            }
+        }
+        assert!(nearest > 0.6, "never inside each other: {nearest}");
+        assert!(blows >= 3, "they strike her: {blows}");
     }
 
     #[test]

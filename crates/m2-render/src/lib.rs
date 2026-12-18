@@ -35,9 +35,10 @@ pub mod queue;
 pub mod texture;
 
 pub use backend::{
-    Adaptation, BackendError, Clouds, DrawCall, Geometry, Haze, Lighting, LiveBuffers,
-    OverlayBlend, POINT_LIGHTS, PointLight, RenderBackend, ScreenOverlay, SurfaceOverride, ToneMap,
-    Topology, View, WATER_RAMP_DEPTH,
+    Adaptation, BackendError, Clouds, DrawCall, Geometry, Haze, LIGHTS_REACHING, Lighting,
+    LiveBuffers, OverlayBlend, POINT_LIGHTS, PointLight, RenderBackend, ScreenOverlay,
+    SurfaceOverride, ToneMap, Topology, View, WATER_RAMP_DEPTH, instance_placement,
+    instance_with_opacity,
 };
 pub use buffer::{
     BufferUsage, IndexBufferDesc, IndexBufferHandle, IndexFormat, SkinHandle, TextureHandle,
@@ -48,8 +49,8 @@ pub use key::{Layer, MaterialId, SortKey};
 pub use null::{Command, NullBackend, RecordingBackend};
 pub use pipeline_spec::{PipelineBlend, PipelineSpec};
 pub use pipeline_work::PipelineWork;
-pub use queue::{DrawQueue, Primitive, QueueError, SubmitStats};
+pub use queue::{DrawQueue, Places, Primitive, QueueError, SubmitStats};
 pub use texture::{
-    BlendMode, DetailMap, Emissive, MaterialDesc, NormalMap, Reflection, Specular, TerrainLayer,
-    TextureDesc, TextureFormat, generate_mips,
+    BlendMode, DepthFade, DetailMap, Emissive, GroundFade, MaterialDesc, NormalMap, Reflection,
+    Specular, TerrainLayer, TextureDesc, TextureFormat, generate_mips,
 };

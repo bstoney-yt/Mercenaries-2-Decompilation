@@ -22,7 +22,7 @@ use m2_assets::vertex::{DeclType, DeclUsage};
 use m2_assets::{Model, Ucfx};
 use m2_math::glam::{Mat4, Quat, Vec3};
 use m2_render::{
-    BackendError, BlendMode, DrawCall, DrawQueue, Emissive, Geometry, IndexBufferDesc,
+    BackendError, BlendMode, DepthFade, DrawCall, DrawQueue, Emissive, Geometry, IndexBufferDesc,
     IndexBufferHandle, IndexFormat, Layer, MaterialDesc, MaterialId, NormalMap, Primitive,
     Reflection, RenderBackend, SkinHandle, Specular, TextureDesc, TextureFormat, TextureHandle,
     Topology, VertexBufferDesc, VertexBufferHandle, VertexElement, VertexFormat, VertexSemantic,
@@ -58,6 +58,8 @@ struct MaterialKey {
     flags: u16,
     constants: [u32; m2_assets::model::MATERIAL_CONSTANTS],
     depth_bias: bool,
+    /// Its depth fade (f32 bits), and whether it is blended for it.
+    fade: Option<([u32; 2], bool)>,
 }
 
 /// A model material in use ([`MaterialCache::release`]).
@@ -574,7 +576,20 @@ impl MaterialCache {
         backend: &mut dyn RenderBackend,
         material: &Material,
     ) -> Result<MaterialId, BackendError> {
-        self.material_biased(backend, material, false)
+        self.material_biased(backend, material, false, None)
+    }
+
+    /// As [`material`](Self::material), its alpha going with view depth by
+    /// `fade`: a cut-out thins out, anything else is `blended` with what is
+    /// behind it, or drawn whole.
+    pub fn fading_material(
+        &mut self,
+        backend: &mut dyn RenderBackend,
+        material: &Material,
+        fade: DepthFade,
+        blended: bool,
+    ) -> Result<MaterialId, BackendError> {
+        self.material_biased(backend, material, false, Some((fade, blended)))
     }
 
     /// As [`material`](Self::material), for a surface laid over another
@@ -584,7 +599,7 @@ impl MaterialCache {
         backend: &mut dyn RenderBackend,
         material: &Material,
     ) -> Result<MaterialId, BackendError> {
-        self.material_biased(backend, material, true)
+        self.material_biased(backend, material, true, None)
     }
 
     fn material_biased(
@@ -592,6 +607,7 @@ impl MaterialCache {
         backend: &mut dyn RenderBackend,
         material: &Material,
         depth_bias: bool,
+        fade: Option<(DepthFade, bool)>,
     ) -> Result<MaterialId, BackendError> {
         let texture_hash = base_texture(material);
         let key = MaterialKey {
@@ -601,6 +617,7 @@ impl MaterialCache {
             flags: material.flags,
             constants: material.constants.map(f32::to_bits),
             depth_bias,
+            fade: fade.map(|(f, b)| ([f.whole.to_bits(), f.gone.to_bits()], b)),
         };
         if let Some(&id) = self.materials.get(&key) {
             if let Some(h) = self.held.get_mut(&id) {
@@ -688,24 +705,17 @@ impl MaterialCache {
             BlendMode::Translucent
         } else if alpha || has(flags::CUT_OUT) {
             BlendMode::Masked { cutoff: ALPHA_REF }
+        } else if fade.is_some_and(|f| f.1) {
+            BlendMode::Translucent
         } else {
             BlendMode::Opaque
         };
         // A beam of light (a searchlight's cone): blended, glowing with
         // its own texture.
         let beam = has(flags::BLENDED) && emissive.is_some() && slot(1) == slot(0);
-        // `M2_BEAM=old` draws beams as before: at the opacity constant and
-        // fading where their sides turn from the eye.
-        let old_beam = std::env::var("M2_BEAM").is_ok_and(|v| v == "old");
-        // The opacity constant scales the texture's alpha, except on
-        // beams: at the searchlights' 0.1 their cores came out a tenth as
-        // bright over the night sky as in footage (PC round D), so for
-        // them it is taken to mean something else (inferred).
-        let opacity = if beam && !old_beam {
-            1.0
-        } else {
-            material.constants[12].clamp(0.0, 1.0)
-        };
+        // The opacity constant scales the texture's alpha (the shaders'
+        // `constant0.w`, 0.1 on the searchlights' beams).
+        let opacity = material.constants[12].clamp(0.0, 1.0);
         let desc = MaterialDesc {
             texture: texture.map(|t| t.0),
             blend,
@@ -743,9 +753,6 @@ impl MaterialCache {
             refraction,
             rim: technique.is_some_and(|t| t.rim),
             depth_bias,
-            // The game's beam shader has no fade by how the surface faces
-            // the eye; ours did, under `M2_BEAM=old`.
-            soft_edge: beam && old_beam,
             beam,
             lod_bias: texture_hash
                 .and_then(|t| self.uploaded(t))
@@ -753,6 +760,7 @@ impl MaterialCache {
             texture_flags: texture_hash
                 .and_then(|t| self.uploaded(t))
                 .map_or(0, |t| t.flags),
+            depth_fade: fade.map(|f| f.0),
             ..MaterialDesc::default()
         };
         let tinted = debug_tint(material, desc.texture.is_some());
@@ -963,6 +971,15 @@ impl MaterialCache {
     /// the opaque world, farthest first).
     pub fn is_translucent(&self, id: MaterialId) -> bool {
         self.translucent.contains(&id)
+    }
+
+    /// Whether `id` is neither blended nor cut out.
+    pub fn is_opaque(&self, id: MaterialId) -> bool {
+        self.defined
+            .iter()
+            .rev()
+            .find(|d| d.0 == id)
+            .is_some_and(|d| d.1.blend == BlendMode::Opaque)
     }
 
     /// Redefines every material, and defines later ones, drawing both faces
@@ -1581,6 +1598,10 @@ const MORPH_STEP: f32 = 1.0 / 256.0;
 /// at three locators and the collapse's bits.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct StateFx {
+    /// The part whose state it is, by its node's name hash, as
+    /// [`crate::part_runner::Change::machine`] names it (0 for a part with
+    /// no node).
+    pub part: u32,
     pub state: u32,
     pub effect: u32,
     pub at: Option<Vec3>,
@@ -1601,9 +1622,14 @@ impl StateFx {
         states
             .machines
             .iter()
-            .flat_map(|m| m.states.iter().zip(&m.acts))
-            .flat_map(|((state, _), acts)| {
-                acts.emitters.iter().map(|&(effect, at)| Self {
+            .flat_map(|m| {
+                let node = m.node.and_then(|n| model.nodes.get(usize::from(n)));
+                let part = node.map_or(0, |n| n.name_hash);
+                m.states.iter().zip(&m.acts).map(move |s| (part, s))
+            })
+            .flat_map(|(part, ((state, _), acts))| {
+                acts.emitters.iter().map(move |&(effect, at)| Self {
+                    part,
                     state: *state,
                     effect,
                     at: at
@@ -1691,6 +1717,9 @@ pub struct CpuModel {
     /// [`from_data`](Self::from_data) nor [`build`](Self::build) works it
     /// out (the island's thousands of models have no use for it).
     pub breakup: Option<std::sync::Arc<crate::Breakup>>,
+    /// What stands in the way once it is wrecked, for those who want it
+    /// ([`CollisionShape::for_wreck`]), as [`breakup`](Self::breakup).
+    pub wreck: Option<std::sync::Arc<CollisionShape>>,
     /// The parts its state machines send off as objects of their own, for
     /// those who want them ([`SentOff::of`](crate::SentOff::of)), as
     /// [`breakup`](Self::breakup).
@@ -1889,22 +1918,104 @@ impl ModelParts {
         self.boxes.get(k).copied().flatten()
     }
 
-    /// The part whose standing shows `node` or a node above it: what a
-    /// collision shape on `node` goes with.
-    fn part_holding(&self, node: u16) -> Option<usize> {
-        let mut at = Some(node);
-        let mut steps = 0;
-        while let Some(n) = at {
-            if let Some(k) = self.shows.iter().position(|s| s.contains(&n)) {
-                return Some(k);
-            }
-            at = self.nodes.get(usize::from(n)).and_then(|x| x.parent);
-            steps += 1;
-            if steps > self.nodes.len() {
-                break;
-            }
+    /// Whose collision shape is at `point` (model space), of those still
+    /// standing (not `down`): the nearest one's part, `None` for a shape on
+    /// no part. `None` if it has no shapes of its own (one cut from its
+    /// drawn triangles).
+    ///
+    /// The 360's parts are each a body of their own (0x82183CC0 goes
+    /// through them), so a contact is with one part; the port's stand in
+    /// one shape, and the contact's place tells them apart.
+    pub fn part_at(&self, point: Vec3, down: impl Fn(usize) -> bool) -> Option<Option<usize>> {
+        use rapier3d::parry::query::PointQuery;
+        let at = rapier3d::prelude::Vector::new(point.x, point.y, point.z);
+        self.meshes
+            .iter()
+            .filter(|(part, ..)| !part.is_some_and(|k| self.gone(k, &down)))
+            .filter_map(|(part, v, t, _)| {
+                let d = t
+                    .iter()
+                    .map(|t| {
+                        let [a, b, c] = t.map(|i| {
+                            let p = v[i as usize];
+                            rapier3d::prelude::Vector::new(p.x, p.y, p.z)
+                        });
+                        rapier3d::prelude::Triangle::new(a, b, c).distance_to_local_point(at, false)
+                    })
+                    .min_by(f32::total_cmp)?;
+                Some((d, *part))
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|(_, part)| part)
+    }
+
+    /// Parts made by hand, for other crates' tests: part `k` stands on the
+    /// `k`-th of `nodes` (name hashes) and shows `boxes[k]` intact.
+    #[doc(hidden)]
+    pub fn by_hand(nodes: &[u32], boxes: &[(Vec3, Vec3)], meshes: Vec<PartMesh>) -> Self {
+        use m2_assets::model::{Node, PartMachine, PartStates};
+        let machine = |node: u16| PartMachine {
+            node: Some(node),
+            states: Vec::new(),
+            starts: [None, None],
+            acts: Vec::new(),
+        };
+        let count = nodes.len() as u16;
+        Self {
+            states: PartStates {
+                machines: (1..=count).map(machine).collect(),
+                ..Default::default()
+            },
+            nodes: std::iter::once(Node::default())
+                .chain(nodes.iter().map(|&name_hash| Node {
+                    name_hash,
+                    parent: Some(0),
+                    ..Default::default()
+                }))
+                .collect(),
+            shows: (1..=count).map(|n| vec![n]).collect(),
+            boxes: boxes.iter().map(|&b| Some(b)).collect(),
+            meshes,
         }
-        None
+    }
+
+    /// The box part `k`'s own collision shapes fill (model space), if it
+    /// has any.
+    pub fn shape_box(&self, k: usize) -> Option<(Vec3, Vec3)> {
+        let mut points = self
+            .meshes
+            .iter()
+            .filter(|(part, ..)| *part == Some(k))
+            .flat_map(|(_, v, ..)| v.iter().copied());
+        let first = points.next()?;
+        Some(points.fold((first, first), |(lo, hi), p| (lo.min(p), hi.max(p))))
+    }
+
+    /// The part `node` goes with, what a collision shape on it stands on:
+    /// the nearest of it and the nodes above it that a part is of, or that
+    /// a part's standing shows. A gate's leaves hang on nodes their own
+    /// parts are of, under one the whole gate's part shows
+    /// (`_pmcoutpost_gate`).
+    fn part_holding(&self, node: u16) -> Option<usize> {
+        self.parts_holding(node).next()
+    }
+
+    /// Every part `node` goes with, the nearest first.
+    fn parts_holding(&self, node: u16) -> impl Iterator<Item = usize> + '_ {
+        let up = |&n: &u16| self.nodes.get(usize::from(n)).and_then(|x| x.parent);
+        std::iter::successors(Some(node), up)
+            .take(self.nodes.len() + 1)
+            .filter_map(|n| {
+                let of = |m: &m2_assets::model::PartMachine| m.node == Some(n);
+                let shown = || self.shows.iter().position(|s| s.contains(&n));
+                self.states.machines.iter().position(of).or_else(shown)
+            })
+    }
+
+    /// Whether part `k` is `down`, or one it stands on is.
+    fn gone(&self, k: usize, down: impl Fn(usize) -> bool) -> bool {
+        let node = self.states.machines.get(k).and_then(|m| m.node);
+        down(k) || node.is_some_and(|n| self.parts_holding(n).any(down))
     }
 
     /// Per node, whether it is hidden with the parts `wrecked` marks
@@ -2012,7 +2123,7 @@ impl ModelParts {
         let mut way = Vec::new();
         let mut clear = false;
         for (part, v, t, in_way) in &self.meshes {
-            if part.is_some_and(|k| wrecked.get(k).copied().unwrap_or(false)) {
+            if part.is_some_and(|k| self.gone(k, |k| wrecked.get(k).copied().unwrap_or(false))) {
                 continue;
             }
             let first = vertices.len() as u32;
@@ -2203,6 +2314,7 @@ impl CpuModel {
                 .filter(|s| !s.collapsing.is_empty())
                 .map_or_else(Vec::new, |s| s.sinking(&model.nodes)),
             breakup: None,
+            wreck: None,
             sent_off: None,
             parts,
             state_fx: std::sync::Arc::new(StateFx::of(model)),
@@ -3115,6 +3227,7 @@ impl GpuModel {
                     },
                     tint: self.tint,
                     beams_lit: self.beams_lit,
+                    moved: false,
                     surface: self
                         .surfaces
                         .borrow()
@@ -3499,6 +3612,45 @@ mod tests {
         });
         assert_eq!(parts.hidden_by(0), [0xcf37_044a, 0x26c4_7dc0]);
         assert!(parts.hidden_by(1).is_empty());
+    }
+
+    // `_pmcoutpost_gate`'s leaves: their shapes are on the nodes their own
+    // parts are of, under a node the whole gate's part shows. One broken
+    // left its collision standing (#1542).
+    #[test]
+    fn a_gates_leaf_takes_its_own_collision_with_it() {
+        let leaf = |x: f32| -> PartMesh {
+            let v = vec![
+                Vec3::new(x, 0.0, 0.0),
+                Vec3::new(x + 5.0, 0.0, 0.0),
+                Vec3::new(x, 4.0, 0.0),
+            ];
+            (None, v, vec![[0, 1, 2]], true)
+        };
+        // Part 0 the gate (node 1), parts 1 and 2 its leaves under it.
+        let mut parts = ModelParts::by_hand(&[0x10, 0x11, 0x12], &[], Vec::new());
+        parts.nodes[2].parent = Some(1);
+        parts.nodes[3].parent = Some(1);
+        parts.shows = vec![vec![1, 2, 3], vec![], vec![]];
+        for (node, x) in [(2, -5.0), (3, 0.0)] {
+            let (_, v, t, way) = leaf(x);
+            parts.meshes.push((parts.part_holding(node), v, t, way));
+        }
+        assert_eq!(parts.meshes[0].0, Some(1));
+        assert_eq!(parts.meshes[1].0, Some(2));
+        let wide = |wrecked: [bool; 3]| {
+            parts
+                .collision(&wrecked)
+                .map(|c| c.bounds())
+                .map(|(lo, hi)| (lo.x.round(), hi.x.round()))
+        };
+        assert_eq!(wide([false; 3]), Some((-5.0, 5.0)));
+        assert_eq!(wide([false, true, false]), Some((0.0, 5.0)));
+        // The whole gate gone takes both.
+        assert_eq!(wide([true, false, false]), None);
+        let left = Vec3::new(-4.0, 1.0, 0.0);
+        assert_eq!(parts.part_at(left, |_| false), Some(Some(1)));
+        assert_eq!(parts.part_at(left, |k| k == 0), None);
     }
 
     // Two slices of a building, each its own part: the states they are

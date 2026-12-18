@@ -189,6 +189,8 @@ pub struct GameAudio {
     deck_buffers: [Option<SoundBuffer>; 2],
     deck_start: [Option<f32>; 2],
     deck_looped: [bool; 2],
+    /// The music ran out ([`Self::take_music_ended`]).
+    music_ended: bool,
     /// When the decks were last stepped.
     decks_at: Option<Instant>,
     /// The music stream asked for (by hash) and whether it loops: a
@@ -300,6 +302,12 @@ pub struct GameAudio {
     /// nothing found for it); keys are read on a thread the first time one
     /// is heard ([`KeySounds::resolve`]).
     keys: HashMap<u32, Option<Arc<KeySounds>>>,
+    /// The voice on each effect object whose cue loops, by the object's
+    /// number ([`GameAudio::burning`]).
+    burning: HashMap<u64, VoiceId>,
+    /// Effects heard as they came into being whose cue was still being
+    /// read: the cue, where and when.
+    created_waiting: Vec<(u32, Vec3, Instant)>,
     /// Each voice group's memory between starts, by (voice set, cue)
     /// ([`GameAudio::voice_stream`]).
     voice_memory: HashMap<(u32, u32), m2_assets::voice::VariantMemory>,
@@ -315,7 +323,7 @@ pub struct GameAudio {
     key_tables: Arc<Mutex<Option<Arc<Vec<m2_assets::CueTable>>>>>,
     /// Breaks heard before their key's sounds were read: the key, where,
     /// and when (played once read, if still fresh).
-    key_waiting: Vec<(u32, Vec3, Instant)>,
+    key_waiting: Vec<(u32, Vec3, f32, Instant)>,
     /// Flat cues the interface's tables don't have, waiting for the
     /// world's cue tables to be read for them (the survival mode's
     /// `sfx_survival_lp`, a mixed cue of the world's): the cue and its
@@ -484,7 +492,7 @@ impl UiSounds {
     /// silence would be odd).
     fn music(&self, cue: &str) -> Option<(usize, bool)> {
         let table = self.music.as_ref()?;
-        let (record, looped) = cue_record(table, cue)?;
+        let (record, looped) = one_track(table, cue).or_else(|| cue_record(table, cue))?;
         let &(_, index, _) = record.variants.iter().find(|v| v.0 == table.hash)?;
         Some((index as usize, looped.unwrap_or(true)))
     }
@@ -508,6 +516,24 @@ impl UiSounds {
             Some((sounds.get(index as usize)?.clone(), record.volume, looped))
         })
     }
+}
+
+/// The record a mixed cue of one track plays, and whether it loops
+/// (negative seconds). 35 of the music's cues are kept so, some of the
+/// radios' songs among them (`MU_SRC_UP_OP_04_for_HQ`, `mu_src_civ`),
+/// whose names their records don't have.
+fn one_track<'t>(
+    table: &'t m2_assets::CueTable,
+    cue: &str,
+) -> Option<(&'t m2_assets::voice::Record, Option<bool>)> {
+    let mix = table.mix(m2_assets::name_hash(cue))?;
+    let [track] = mix.tracks.as_slice() else {
+        return None;
+    };
+    (track.table == table.hash)
+        .then(|| table.records.get(track.record as usize))
+        .flatten()
+        .map(|r| (r, Some(mix.seconds < 0.0)))
 }
 
 /// The record cue `cue` plays in `table`, and whether it loops: through
@@ -1473,6 +1499,7 @@ impl GameAudio {
             deck_buffers: [None, None],
             deck_start: [None; 2],
             deck_looped: [false; 2],
+            music_ended: false,
             decks_at: None,
             music_wanted: None,
             music_place: None,
@@ -1593,6 +1620,8 @@ impl GameAudio {
                 rx
             }),
             keys: HashMap::new(),
+            burning: HashMap::new(),
+            created_waiting: Vec::new(),
             voice_memory: HashMap::new(),
             on_objects: HashMap::new(),
             key_loads: channel(),
@@ -1739,8 +1768,7 @@ impl GameAudio {
     pub fn music_cue_at(&mut self, cue: Option<&str>, at: Option<(Vec3, f32)>) {
         self.ui_loaded();
         self.music_place = at;
-        // A cue the music's table doesn't have (some radio songs, kept in
-        // no table this reads) leaves what plays playing.
+        // A cue the music's table doesn't have leaves what plays playing.
         let found = cue.map(|c| (c, self.ui.as_ref().and_then(|u| u.music(c))));
         if let Some((cue, None)) = found {
             eprintln!("music: {cue} not found, what plays goes on");
@@ -1884,8 +1912,16 @@ impl GameAudio {
                 None => pending[k].is_some() || waiting[k],
             };
         }
+        let on = self.decks.decks.iter().any(|d| d.stream.is_some());
         let actions = self.decks.update(dt, positions, playing);
         self.apply_music(actions);
+        self.music_ended |= on && self.decks.decks.iter().all(|d| d.stream.is_none());
+    }
+
+    /// Whether the music ran out since last asked: the last cue on the
+    /// decks played to its end.
+    pub fn take_music_ended(&mut self) -> bool {
+        std::mem::take(&mut self.music_ended)
     }
 
     /// Plays the interface's sound cue `cue` (`ui_HUD_Objective_New`),
@@ -2111,7 +2147,9 @@ impl GameAudio {
             for cue in cues.iter().take(CUES_AT_ONCE) {
                 let handle = name_hash(&cue.name);
                 match self.sound_table.find(cue.set, handle, cue.param) {
-                    Some(key) => self.play_key(key, cue.at),
+                    Some(key) => {
+                        let _ = self.play_key_in(key, cue.at, 1.0, cue.water);
+                    }
                     None => eprintln!(
                         "sound: clip {} {} (set {:08x}, param {:08x}): no row, silent",
                         cue.category, cue.name, cue.set, cue.param
@@ -3124,7 +3162,15 @@ impl GameAudio {
         let draw = self.random();
         let n = match blast_heard(spawn.as_ref(), &self.gun_cues, draw) {
             BlastHeard::Cue(cue) => {
-                self.play_key(cue, at);
+                match self.keys.get(&cue) {
+                    // Started on its object, and let go with it.
+                    Some(Some(found)) if found.plays_on() => {}
+                    Some(_) => self.play_key(cue, at),
+                    None => {
+                        self.ask_key(cue);
+                        self.created_waiting.push((cue, at, Instant::now()));
+                    }
+                }
                 0
             }
             BlastHeard::Silent => 1,
@@ -3138,6 +3184,71 @@ impl GameAudio {
                  their template says, {c} silent for want of a Sounds row",
                 a + b + c
             );
+        }
+    }
+
+    /// Keeps the looping sounds of the effect `objects` there are now
+    /// going: each on its object from as it comes into being until the
+    /// object goes, as its template's `SoundEffect` says (a fire's crackle,
+    /// a rocket's motor).
+    ///
+    /// From the 360 code: an effect is an object, whose sound starts as it
+    /// comes into being (0x82403758), loops while its cue's record says to
+    /// ([`m2_assets::voice::Record::loops`]), moves with it (0x823667B8)
+    /// and is stopped as it goes (0x82403918), each start after its own
+    /// wait and over its ramps ([`Play::as_recorded`]).
+    pub fn burning(
+        &mut self,
+        objects: &[crate::particles::EffectObject],
+        db: Option<&m2_engine::world::Templates>,
+    ) {
+        let gone: Vec<VoiceId> = {
+            let there: HashSet<u64> = objects.iter().map(|o| o.id).collect();
+            let gone = self.burning.extract_if(|id, _| !there.contains(id));
+            gone.map(|(_, v)| v).collect()
+        };
+        if !gone.is_empty() {
+            self.out
+                .with(|m| gone.into_iter().for_each(|v| m.let_go(v)));
+        }
+        let Some(db) = db else { return };
+        for o in objects {
+            if let Some(&voice) = self.burning.get(&o.id) {
+                self.out.with(|m| m.set_position(voice, o.at));
+                continue;
+            }
+            let spawn = db.spawn_sounds.get(&o.template);
+            let BlastHeard::Cue(cue) = blast_heard(spawn, &self.gun_cues, 0.0) else {
+                continue;
+            };
+            let Some(found) = self.keys.get(&cue).cloned() else {
+                self.ask_key(cue);
+                continue;
+            };
+            let Some(found) = found.filter(|f| f.plays_on()) else {
+                continue;
+            };
+            let Some(buffer) = found.start(self.random()).cloned() else {
+                continue;
+            };
+            let (gain, pitch) = found.started(self.random(), self.random());
+            let mut play = Play {
+                pitch,
+                ..Play::at(buffer, o.at).gain(gain).looped()
+            };
+            if let Some(f) = found.falloff {
+                play = play.falloff(f);
+            }
+            if let Some(r) = found.record() {
+                play = play.as_recorded(r, self.random());
+            }
+            eprintln!(
+                "sound: effect {} ({:08x}) sounds at {:.1}: cue {cue:08x}, level {gain:.2}, \
+                 after {:.2} s, in over {:.1} s, out over {:.1} s",
+                o.id, o.template, o.at, play.wait, play.ramps.0, play.ramps.1
+            );
+            let voice = self.out.with(|m| m.play(play));
+            self.burning.insert(o.id, voice);
         }
     }
 
@@ -3231,13 +3342,19 @@ impl GameAudio {
     }
 
     fn play_key_at(&mut self, key: u32, at: Vec3, level: f32) -> Option<VoiceId> {
+        self.play_key_in(key, at, level, 0.0)
+    }
+
+    /// [`play_key_at`](Self::play_key_at) for someone with `water` of them
+    /// under water ([`KeySounds::wet`]).
+    fn play_key_in(&mut self, key: u32, at: Vec3, level: f32, water: f32) -> Option<VoiceId> {
         match self.keys.get(&key) {
             Some(Some(found)) => {
                 let found = found.clone();
                 let pick = self.random();
-                if let Some(buffer) = found.pick(pick).cloned() {
+                if let Some(buffer) = found.wet(water, pick).or_else(|| found.pick(pick).cloned()) {
                     eprintln!(
-                        "sound: key {key:08x}, sound {:08x} ({:.2} s) at {at:.1}",
+                        "sound: key {key:08x}, sound {:08x} ({:.2} s) at {at:.1}, {water:.2} under water",
                         buffer.hash,
                         buffer.seconds()
                     );
@@ -3256,6 +3373,10 @@ impl GameAudio {
                         Some(f) => play.falloff(f),
                         None => play,
                     };
+                    let play = match found.record() {
+                        Some(r) => play.as_recorded(r, self.random()),
+                        None => play,
+                    };
                     return Some(self.out.with(|m| m.play(play)));
                 }
                 None
@@ -3269,7 +3390,7 @@ impl GameAudio {
                     self.keys.insert(key, None);
                     return None;
                 }
-                self.key_waiting.push((key, at, Instant::now()));
+                self.key_waiting.push((key, at, water, Instant::now()));
                 self.ask_key(key);
                 None
             }
@@ -3561,16 +3682,24 @@ impl GameAudio {
             }
         }
         let now = Instant::now();
+        for (cue, at, when) in std::mem::take(&mut self.created_waiting) {
+            match self.keys.get(&cue) {
+                _ if now.duration_since(when) >= KEY_FRESH => {}
+                None => self.created_waiting.push((cue, at, when)),
+                Some(Some(found)) if !found.plays_on() => self.play_key(cue, at),
+                Some(_) => {}
+            }
+        }
         let waiting = std::mem::take(&mut self.key_waiting);
-        for (key, at, when) in waiting {
+        for (key, at, water, when) in waiting {
             if !self.keys.contains_key(&key) {
                 if now.duration_since(when) < KEY_FRESH {
-                    self.key_waiting.push((key, at, when));
+                    self.key_waiting.push((key, at, water, when));
                 }
                 continue;
             }
             if now.duration_since(when) < KEY_FRESH {
-                self.play_key(key, at);
+                let _ = self.play_key_in(key, at, 1.0, water);
             }
         }
     }
@@ -4503,7 +4632,7 @@ mod tests {
     /// plain cue (looped, seconds -1) over record 1; `mu_shell_01` is only a
     /// group over record 2 (stream 89).
     fn music_table() -> m2_assets::CueTable {
-        use m2_assets::voice::{Group, PlainCue, Record};
+        use m2_assets::voice::{Group, MixedCue, PlainCue, Record, Track, TrackLoop};
         let table = m2_assets::name_hash("music");
         let record = |cue: &str, stream: u32| Record {
             cue: m2_assets::name_hash(cue),
@@ -4514,6 +4643,8 @@ mod tests {
             positional: false,
             exponent: 1.0,
             envelope: None,
+            wait: (0.0, 0.0),
+            loops: false,
             variants: vec![(table, stream, 1.0)],
             variation: m2_assets::voice::Variation::Single,
         };
@@ -4534,6 +4665,7 @@ mod tests {
                 record("mu_fac_pmc_explore_01", 32),
                 record("mu_shell_01", 89),
                 record("ui_SatDes_BG_Loop", 54),
+                record("mu_src_up_op_04", 144),
             ],
             cues: vec![PlainCue {
                 cue: m2_assets::name_hash("mu_fac_pmc_explore_01"),
@@ -4541,7 +4673,23 @@ mod tests {
                 a: 0.5,
                 seconds: -1.0,
             }],
-            mixes: Vec::new(),
+            mixes: vec![MixedCue {
+                cue: m2_assets::name_hash("MU_SRC_UP_OP_04_for_HQ"),
+                seconds: 103.4,
+                tracks: vec![Track {
+                    table,
+                    record: 4,
+                    start: 0.0,
+                    weight: 1.0,
+                    level: 1.0,
+                    looping: TrackLoop {
+                        passes: 0,
+                        start: -1.0,
+                        end: -1.0,
+                    },
+                }],
+                curves: vec![Vec::new()],
+            }],
         }
     }
 
@@ -4555,7 +4703,11 @@ mod tests {
         // The pause menu's piece: a group, no plain cue (playtest 12: not
         // found, 16 times).
         assert_eq!(ui.music("mu_shell_01"), Some((89, true)));
-        assert_eq!(ui.music("mu_src_civ"), None);
+        // A radio's song: a mixed cue of one track, over a record of
+        // another name. It plays once (issue 1537: not found, so the PMC's
+        // interior was silent).
+        assert_eq!(ui.music("MU_SRC_UP_OP_04_for_HQ"), Some((144, false)));
+        assert_eq!(ui.music("mu_src_radio"), None);
     }
 
     #[test]

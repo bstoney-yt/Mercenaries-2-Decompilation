@@ -422,13 +422,6 @@ fn towards_sun(t: f32) -> Vec3 {
 /// the searchlights' beams in full; below it they fade out (inferred).
 const BEAMS_FULL_RAMP: f32 = 0.3;
 
-/// How much of a beam's alpha shows at night: at full opacity the cores
-/// came out at L222-247 and at 0.55 at L195-223 against footage's L153-164
-/// as the boat lands (PC rounds D and C), which on screen is about this
-/// alpha (inferred); with the day contrast gone (round V) the landing cores
-/// fell to L119-122 at 0.28, so it is raised to 0.5.
-const BEAM_NIGHT_ALPHA: f32 = 0.5;
-
 /// The cloud shader's darkness per unit of `DarknessK` (`c` in
 /// [`Atmosphere::cloud_darkness`]). The proportion is inferred from the
 /// records: `DarknessK` is 10 in the clearest, brightest ones (the
@@ -1152,7 +1145,7 @@ impl Atmosphere {
             }
         }
         lighting.beam_gain = self.monochrome.map_or(0.0, |m| {
-            (m.w * self.night / BEAMS_FULL_RAMP).clamp(0.0, 1.0) * BEAM_NIGHT_ALPHA
+            (m.w * self.night / BEAMS_FULL_RAMP).clamp(0.0, 1.0)
         });
     }
 
@@ -2177,7 +2170,7 @@ mod tests {
             ..plain(0.0, 0.0)
         };
         night.apply(&mut lighting);
-        assert_eq!(lighting.beam_gain, BEAM_NIGHT_ALPHA);
+        assert_eq!(lighting.beam_gain, 1.0);
         day.lerp(&night, 0.5).apply(&mut lighting);
         assert!(lighting.beam_gain > 0.0 && lighting.beam_gain < 1.0);
         // A day record's own ramp (every record has one) lights no beams.

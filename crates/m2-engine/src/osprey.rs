@@ -705,6 +705,7 @@ pub fn model() -> CpuModel {
         tiny_members: Vec::new(),
         sinks: Vec::new(),
         breakup: None,
+        wreck: None,
         sent_off: None,
         parts: None,
         state_fx: Default::default(),
