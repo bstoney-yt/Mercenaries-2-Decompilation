@@ -331,11 +331,18 @@ impl RoadTraffic {
         out
     }
 
-    /// Where the junctions that any of `roads` (entities) meet stand.
+    /// Where the junctions that any of `roads` (entities) meet stand,
+    /// leaving out those where only they and other dynamic-road pieces
+    /// meet (the joints along a bridge).
     pub fn junctions_of(&self, roads: &[u32]) -> Vec<Vec3> {
         self.arms
             .iter()
             .filter(|j| j.arms.iter().any(|(r, _)| roads.contains(r)))
+            .filter(|j| {
+                j.arms
+                    .iter()
+                    .any(|(r, _)| !roads.contains(r) && !self.dynamic.contains_key(r))
+            })
             .map(|j| j.at)
             .collect()
     }
