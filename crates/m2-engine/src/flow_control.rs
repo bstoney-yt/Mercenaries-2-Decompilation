@@ -777,6 +777,17 @@ impl FlowControls {
         })
     }
 
+    /// Every queue emptied: the cars are gone (a load).
+    pub fn forget_cars(&mut self) {
+        for c in &mut self.controls {
+            let arms = c.queue.arms;
+            c.queue = Yield {
+                arms,
+                ..Yield::default()
+            };
+        }
+    }
+
     /// A road destroyed (0x82263058): no longer driven; the controls at
     /// its two junctions leave and enter again.
     pub fn close_road(&mut self, road: u32, junctions: &[Arms]) {

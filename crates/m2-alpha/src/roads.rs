@@ -184,7 +184,8 @@ pub struct RoadTraffic {
 #[derive(Debug, Default)]
 pub struct JunctionStats {
     pub held_by_light: HashSet<u32>,
-    pub stopped_by_light: HashSet<u32>,
+    /// (junction index, car).
+    pub stopped_by_light: HashSet<(usize, u32)>,
     pub held_by_yield: HashSet<u32>,
     pub turned_from_closed: u32,
     pub onto_closed: Vec<(u32, u32)>,
@@ -288,6 +289,8 @@ impl RoadTraffic {
             for &r in &roads {
                 self.flow.close_road(r, &self.arms);
             }
+            // The ways picked are picked again at their junctions.
+            self.plans.clear();
             eprintln!("dynamic road: {e:#x} gone, roads closed {roads:x?}");
             closed.extend(roads);
         }
@@ -312,16 +315,16 @@ impl RoadTraffic {
         v
     }
 
-    /// The junctions a traffic light has entered: where each stands and
-    /// its light timer's phase.
-    pub fn lit_junctions(&self) -> Vec<(Vec3, usize)> {
-        let mut out: Vec<(Vec3, usize)> = self
+    /// The junctions a traffic light has entered: each one's index, where
+    /// it stands and its light timer's phase.
+    pub fn lit_junctions(&self) -> Vec<(usize, Vec3, usize)> {
+        let mut out: Vec<(usize, Vec3, usize)> = self
             .flow
             .timers
             .iter()
-            .filter_map(|(&j, t)| Some((self.arms.get(j)?.at, t.phase)))
+            .filter_map(|(&j, t)| Some((j, self.arms.get(j)?.at, t.phase)))
             .collect();
-        out.sort_by(|a, b| a.0.x.total_cmp(&b.0.x).then(a.0.z.total_cmp(&b.0.z)));
+        out.sort_by_key(|a| a.0);
         out
     }
 
@@ -667,6 +670,9 @@ impl RoadTraffic {
         self.loading.clear();
         self.reloading.clear();
         self.taken.clear();
+        self.plans.clear();
+        self.lane_wanted.clear();
+        self.flow.forget_cars();
         gone
     }
 
@@ -898,6 +904,11 @@ impl RoadTraffic {
             .filter_map(|v| {
                 let (e, _, _) = v.spot?;
                 let car = self.cars.get(&e)?;
+                // A wrecked one, or hers, no longer drives the roads: it
+                // keeps no place in a junction's line.
+                if v.wrecked || self.taken.contains(&e) {
+                    return None;
+                }
                 let m = physics.vehicle_transform(v.id?)?;
                 Some(OnRoad {
                     entity: e,
@@ -961,9 +972,16 @@ impl RoadTraffic {
                     // of its end (0x822B9440), not turned back.
                     _ if self.ways_out(car, roads).is_empty() => break,
                     _ => {
+                        // A way picked before a road closed is picked again.
                         let way = match self.plans.remove(&entity) {
-                            Some(w) => w,
-                            None => self.plan(car, roads),
+                            Some(w)
+                                if w.is_none_or(|(k, _)| {
+                                    !self.flow.closed.contains(&roads[k].entity)
+                                }) =>
+                            {
+                                w
+                            }
+                            _ => self.plan(car, roads),
                         };
                         car = self.take(car, way, roads);
                         let now = roads[car.road].entity;
@@ -1062,8 +1080,10 @@ impl RoadTraffic {
                     match self.flow.controls[c].kind {
                         flow_control::Kind::TrafficLight => {
                             stats.held_by_light.insert(entity);
-                            if held == 0.0 {
-                                stats.stopped_by_light.insert(entity);
+                            // Under the driver's hold (the stop codes are
+                            // negative): it brakes to a stop.
+                            if held < road_driver::HOLD {
+                                stats.stopped_by_light.insert((j, entity));
                             }
                         }
                         flow_control::Kind::Yield | flow_control::Kind::YieldT => {
