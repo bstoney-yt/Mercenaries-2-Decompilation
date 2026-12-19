@@ -2746,6 +2746,9 @@ struct VehicleBody {
     own_handling: Option<CarHandling>,
     /// On the AI handling (the 360's flag at the car's +0x15C).
     ai_handling: bool,
+    /// Whether [`Physics::drive`] was called for it since the last
+    /// [`Physics::take_driven`].
+    asked: bool,
     /// Each wheel's damper as the 360's wheel step runs it ([`Damper`]),
     /// in wheel order; empty for a tank.
     dampers: Vec<Damper>,
@@ -7883,6 +7886,7 @@ impl Physics {
             held: false,
             own_handling: car_hull.then_some(own),
             ai_handling: false,
+            asked: false,
             dampers,
             rest: (hull.is_none() && rotor.is_none()).then(Rest::default),
             before: Vec3::ZERO,
@@ -7931,6 +7935,7 @@ impl Physics {
         else {
             return;
         };
+        v.asked = true;
         // A boat is driven as it floats (`float_boats`), a helicopter as
         // it flies (`fly_helicopters`).
         if let Some(hull) = &mut v.hull {
@@ -8588,6 +8593,21 @@ impl Physics {
             v.gearbox.rpm = e.rpm.0;
         }
         true
+    }
+
+    /// Whether anything drove a vehicle ([`Physics::drive`]) since the
+    /// last call, which starts it over. The game asks this once a frame,
+    /// before its AI drivers drive, to tell a vehicle nobody drives (whose
+    /// inputs it clears, as the 360 clears them once its driver leaves)
+    /// from one an AI drove last frame. Clearing an AI's car every frame
+    /// would undo each frame's steering before the AI asked again: its
+    /// front wheels would swing for one step a frame and then straighten,
+    /// and it would barely turn.
+    pub fn take_driven(&mut self, id: VehicleId) -> bool {
+        self.vehicles
+            .get_mut(id.0)
+            .and_then(Option::as_mut)
+            .is_some_and(|v| std::mem::take(&mut v.asked))
     }
 
     /// Whether a car is on the AI handling ([`Physics::set_driver`]).
@@ -17822,6 +17842,73 @@ mod tests {
         assert_eq!(t.side, (2.0, 2.0));
         assert_eq!(t.high_speed_grip, 1.5);
         assert_eq!(t.sway, 0.7);
+    }
+
+    // The game clears the inputs of a vehicle nobody drove since last
+    // frame, before its AI drivers drive. An AI's car is not cleared, so
+    // its front wheels reach its lock and it turns tightly; cleared every
+    // frame first (as the game did), its wheels swing one step a frame
+    // and straighten again, and it barely turns.
+    #[test]
+    fn an_ai_driven_car_keeps_its_steering_between_frames() {
+        let run = |clear_every_frame: bool| {
+            let mut p = Physics::new();
+            floor(&mut p, 1, 0.0, 0.0, 0.0, 500.0);
+            p.step(DT);
+            let id = p.add_vehicle(&car(), Vec3::new(0.0, 0.1, 0.0), 0.0);
+            assert!(p.set_driver(id, Some(Driver::Ai)));
+            let mut most = 0.0f32;
+            let mut turned = 0.0f32;
+            let mut last = 0.0f32;
+            for i in 0..(60 * 8) {
+                let drove = p.take_driven(id);
+                if clear_every_frame || !drove {
+                    p.drive(id, VehicleControls::default());
+                }
+                let speed = p.vehicle_speed(id);
+                p.drive(
+                    id,
+                    VehicleControls {
+                        throttle: if speed < 6.0 { 0.6 } else { 0.0 },
+                        steer: if i < 120 { 0.0 } else { 1.0 },
+                        ..Default::default()
+                    },
+                );
+                p.step(DT);
+                most = most.max(p.vehicle_wheels(id)[0].0.abs());
+                let nose = p.vehicle_transform(id).unwrap().transform_vector3(Vec3::Z);
+                let yaw = nose.x.atan2(nose.z);
+                let mut d = yaw - last;
+                if d > std::f32::consts::PI {
+                    d -= std::f32::consts::TAU;
+                } else if d < -std::f32::consts::PI {
+                    d += std::f32::consts::TAU;
+                }
+                turned += d.abs();
+                last = yaw;
+            }
+            (most, turned.to_degrees())
+        };
+        let (lock, turned) = run(false);
+        assert!(lock > 0.9, "front wheels reached {lock} rad");
+        assert!(turned > 270.0, "turned {turned} degrees in 6 s");
+        let (lock, turned) = run(true);
+        assert!(lock < 0.05, "cleared each frame, wheels reached {lock} rad");
+        assert!(turned < 60.0, "cleared each frame, turned {turned} degrees");
+    }
+
+    // `take_driven` says whether anything drove it since the last call.
+    #[test]
+    fn take_driven_reports_a_drive_once() {
+        let mut p = Physics::new();
+        floor(&mut p, 1, 0.0, 0.0, 0.0, 50.0);
+        let id = p.add_vehicle(&car(), Vec3::new(0.0, 0.1, 0.0), 0.0);
+        assert!(!p.take_driven(id));
+        p.drive(id, VehicleControls::default());
+        assert!(p.take_driven(id));
+        assert!(!p.take_driven(id));
+        p.remove_vehicle(id);
+        assert!(!p.take_driven(id));
     }
 
     // As 0x8218A6F0: an AI driver puts a car on the AI handling once; an
