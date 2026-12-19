@@ -7927,9 +7927,6 @@ impl Physics {
             self.let_go_vehicle(id);
         }
         let dt = self.world.integration_parameters.dt.max(1e-3);
-        if let Some(v) = self.vehicles.get_mut(id.0).and_then(Option::as_mut) {
-            v.asked = true;
-        }
         let Some(v) = self
             .vehicles
             .get_mut(id.0)
@@ -7938,6 +7935,7 @@ impl Physics {
         else {
             return;
         };
+        v.asked = true;
         // A boat is driven as it floats (`float_boats`), a helicopter as
         // it flies (`fly_helicopters`).
         if let Some(hull) = &mut v.hull {
