@@ -1886,6 +1886,19 @@ radio may take over from, and the next song as one ends. Not as the 360's:
   their clips is not decoded; the HUD shows no counter for them. The
   counter shows the weapon her switch chose, else the seat's first, where
   the 360 also adds the clips of weapons linked under it.
+- **Junction flow control and road closures** (`claude/project-thread-22mkfh`).
+  Ported from the 360: the controls' kinds, the 40 m junction search,
+  the 30 s light round (phases end at 10, 15, 25 and 30 s), the light
+  speeds (amber stops at any distance; red stops under 6 m, 2 m/s under
+  15 m, a quarter under 18 m, half under 20 m; 0x822B9210), the yield
+  line's 30 m and 10 m test, the 0.2 turn chance, and a dynamic road's
+  going closing its roads. Inferred: the signal colours; that a held car
+  is not handed on to the next road (the 360's hand-over was not read).
+  Invented: a car that runs up to 20 m past a point of its way has
+  reached it (`roads.rs` `PASSED`); the alpha needed it within 6 m and
+  cars that ran wide drove on away from their way. The 360 measures the
+  light distances as a share of the road's length (a share over 0.9
+  taken as 0.75); the port measures metres.
 
 ## Closed
 
