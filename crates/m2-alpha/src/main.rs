@@ -4050,7 +4050,7 @@ fn junctions_for_screenshot(
         .as_ref()
         .and_then(|w| w.index.objects.iter().position(|o| o.entity == entity));
     if let (Some(i), Some(name)) = (object, blast) {
-        // Brought down by real blasts at its place, one a second, as many
+        // Brought down by real blasts on its deck, one a second, as many
         // as it takes (at most [`JUNCTION_BLASTS`]): its damage table
         // decides.
         let tick = TICK.as_secs_f32();
@@ -4066,8 +4066,14 @@ fn junctions_for_screenshot(
                 eprintln!("junctions: FAIL no explosion template {name:?}");
                 return Ok(());
             };
-            // At its place, a metre up (its deck).
-            let b = crate::game::of_explosion(e, at + Vec3::Y);
+            // On its deck, as a charge set there would be: the first
+            // surface a ray down from high over its place meets, a metre
+            // up (its place itself is its origin, under the deck).
+            let deck = world
+                .physics
+                .cast_ray(at + Vec3::Y * 200.0, Vec3::NEG_Y, 400.0)
+                .map_or(at, |(d, _)| at + Vec3::Y * (200.0 - d));
+            let b = crate::game::of_explosion(e, deck + Vec3::Y);
             game.destruction
                 .blast(world, &mut game.scene.props, Some(install), b);
             set += 1;
