@@ -645,10 +645,10 @@ fn seeds(entity: u32) -> impl FnMut() -> f32 {
 }
 
 /// An effect a prop's part state starts (`StartEmitter`): its template's
-/// name hash, where in the world, and the prop (entity) and hardpoint
-/// (node name hash) it was started on, for one that gives off over the
-/// prop's mesh under that node (0x8222FA68).
-pub type StateShow = (u32, Vec3, Option<(u32, u32)>);
+/// name hash, where in the world, and whose mesh and which hardpoint (node
+/// name hash) it was started on, for one that gives off over the mesh
+/// under that node (0x8222FA68).
+pub type StateShow = (u32, Vec3, Option<(crate::combat::MeshOwner, u32)>);
 
 impl Props {
     /// Each shown prop with wind parts takes the push at its model's
@@ -2502,7 +2502,8 @@ impl Props {
             .filter(|fx| wanted(fx))
             .filter_map(|fx| {
                 let at = placed.transform_point3(fx.at?);
-                Some((fx.effect, at, Some((entity, fx.hardpoint))))
+                let on = (crate::combat::MeshOwner::Prop(entity), fx.hardpoint);
+                Some((fx.effect, at, Some(on)))
             })
             .collect()
     }
@@ -4666,7 +4667,11 @@ mod tests {
         );
         assert_eq!(
             props.part_effects(1, 3, BURNS),
-            [(0x103, Vec3::new(33.0, 0.0, 0.0), Some((1, 0)))]
+            [(
+                0x103,
+                Vec3::new(33.0, 0.0, 0.0),
+                Some((crate::combat::MeshOwner::Prop(1), 0))
+            )]
         );
         let all: usize = (1..=5).map(|p| props.part_effects(1, p, BURNS).len()).sum();
         assert_eq!(all, 5);

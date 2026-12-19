@@ -1865,7 +1865,7 @@ pub struct GameFx {
 }
 
 /// Whose mesh a part-state effect gives off over ([`GameFx::part_mesh`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum MeshOwner {
     /// The vehicle in this slot, with its parts as they now stand.
     Vehicle(usize),
@@ -1875,6 +1875,15 @@ pub enum MeshOwner {
     /// The prop of this entity (a building, a gate), with its parts shown
     /// or hidden as they now stand.
     Prop(u32),
+    /// A prop gone by the time its effects start (one that blew up and
+    /// was hidden at once): its model, place, turn and template as it
+    /// stood, every part shown.
+    Placed {
+        model: u32,
+        at: Vec3,
+        turn: Quat,
+        template: u32,
+    },
 }
 
 /// The owner key of prop `guid` (an effect a script started on its
@@ -4750,7 +4759,7 @@ impl Combat {
                 // On the prop's hardpoint: a template that gives off over
                 // the mesh does so over the prop's under that node
                 // (0x8222FA68).
-                part_mesh: on.map(|(entity, node)| (MeshOwner::Prop(entity), node)),
+                part_mesh: on,
             });
         }
     }

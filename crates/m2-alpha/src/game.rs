@@ -3844,6 +3844,12 @@ impl Game {
                         let hidden = props.hidden_now(entity).unwrap_or_default();
                         (p.model, hidden, (p.position, p.rotation), p.template)
                     }
+                    combat::MeshOwner::Placed {
+                        model,
+                        at,
+                        turn,
+                        template,
+                    } => (model, Vec::new(), (at, turn), template),
                 };
                 let Some(surface) =
                     self.part_surfaces

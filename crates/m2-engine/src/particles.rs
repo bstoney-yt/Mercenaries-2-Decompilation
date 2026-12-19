@@ -197,6 +197,10 @@ pub struct MeshSource {
     pub continuous: bool,
 }
 
+/// How long an effect with a run time of 0 goes on giving off, seconds:
+/// from the 360 code (0x821DBE70), while its age is this or less.
+pub const ZERO_RUN: f32 = 1.0;
+
 /// Below this a face gives nothing (0x820F8BB8, 1e-5).
 const MESH_FACE_MIN: f32 = 1.0e-5;
 
@@ -1869,6 +1873,14 @@ impl Particles {
             i.turn = turn;
             i.surface_turn = turn;
             i.mesh = Some((source, true));
+            // A run time of 0 (no `AutoDelete`, `Duration` 0: the collapse
+            // cover dust) keeps it giving off while it is 1 s old or less
+            // (0x821DBE70, traced). Past that the 360 goes on while its
+            // keep byte is set, which is inferred to mean live particles
+            // and is not ported: it ends at 1 s.
+            if !run.auto_delete && run.duration <= 0.0 {
+                i.until = ZERO_RUN;
+            }
         }
         true
     }
@@ -3860,6 +3872,30 @@ mod tests {
         for q in p.positions() {
             assert!(q.z.abs() < 1e-4 && q.y <= 1e-4, "on the turned face: {q}");
         }
+    }
+
+    #[test]
+    fn a_mesh_effect_with_no_run_time_gives_off_for_its_first_second() {
+        let lib = library(burst());
+        let mut p = Particles::default();
+        let source = std::sync::Arc::new(MeshSource::triangles(&quad(), 4.0, true));
+        // `Duration` 0, no `AutoDelete` (the collapse cover dust).
+        let run = mesh_run(true);
+        assert!(p.spawn_mesh(&lib, 7, (Vec3::ZERO, Quat::IDENTITY), run, source));
+        let dt = 1.0 / 60.0;
+        let (mut first, mut later) = (0, 0);
+        for f in 0..180 {
+            let before = p.live();
+            p.step(&lib, dt);
+            let gave = p.live().saturating_sub(before);
+            if (f as f32) * dt < ZERO_RUN - dt {
+                first += gave;
+            } else if (f as f32) * dt > ZERO_RUN + dt {
+                later += gave;
+            }
+        }
+        assert!(first > 0, "gives off in its first second");
+        assert_eq!(later, 0, "and no longer");
     }
 
     #[test]

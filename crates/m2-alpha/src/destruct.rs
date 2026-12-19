@@ -749,7 +749,22 @@ impl Destruction {
             && explodes(db, template)
         {
             let centre = props.centre(e).unwrap_or(at);
-            let shows = props.state_effects(e, m2_engine::StateFx::COLLAPSE);
+            // Its surface as it stood: it is hidden before its effects
+            // start ([`crate::combat::MeshOwner::Placed`]).
+            let stood = props.get(e).map(|(p, _)| crate::combat::MeshOwner::Placed {
+                model: p.model,
+                at: p.position,
+                turn: p.rotation,
+                template: p.template,
+            });
+            let shows = props
+                .state_effects(e, m2_engine::StateFx::COLLAPSE)
+                .into_iter()
+                .map(|(effect, at, on)| {
+                    let on = on.and_then(|(_, node)| Some((stood?, node)));
+                    (effect, at, on)
+                })
+                .collect();
             eprintln!("destruct: {key:?} blows up at {centre:.1}");
             props.hide(&mut world.physics, [e]);
             self.set_off.push((centre, template, shows));
