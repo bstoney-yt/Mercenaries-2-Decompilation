@@ -507,6 +507,11 @@ particles gone within 1 s of removal.
   upside down and keeps that turn (the slot keeps its start transform).
   Matches the trace; not compared with footage.
 - `WheelFlame` sits on nodes with no mesh under them; never seen in a log.
+- The mesh count is given off once every 1/30 s (`MESH_FRAME`): the 360
+  works it out once a frame, and ran 30 frames a second (inferred).
+- An effect with a run time of 0 gives off for its first second only; the
+  keep byte past that is inferred (live particles) and not ported. The
+  collapse cover dust is such an effect.
 
 - What sets the keep byte; inferred live particles.
 - The movement vector the kind 0 start point is pulled back along.

@@ -197,6 +197,13 @@ pub struct MeshSource {
     pub continuous: bool,
 }
 
+/// The 360's frame, seconds, at which a mesh effect gives off its count:
+/// `MeshEmit_Count` (0x821E9B98) works out density x area once a frame,
+/// with no time in it (traced), and the 360 ran 30 frames a second
+/// (inferred: the project's notes, not measured for this effect). The
+/// port's 60 a second steps give it off every other step.
+pub const MESH_FRAME: f32 = 1.0 / 30.0;
+
 /// How long an effect with a run time of 0 goes on giving off, seconds:
 /// from the 360 code (0x821DBE70), while its age is this or less.
 pub const ZERO_RUN: f32 = 1.0;
@@ -1289,6 +1296,9 @@ struct Instance {
     strength: f32,
     /// Its effect follows its owner's place only ([`EffectSpec::position_only`]).
     position_only: bool,
+    /// Time since its mesh last gave off; it gives off once a
+    /// [`MESH_FRAME`].
+    mesh_clock: f32,
     /// The latest its emission may be kept up to by holding: its own run
     /// time for one that deletes itself ([`Particles::hold_mesh`]).
     cap: f32,
@@ -1633,6 +1643,7 @@ impl Particles {
             position_only: spec.position_only,
             surface_turn: Quat::IDENTITY,
             cap: f32::INFINITY,
+            mesh_clock: MESH_FRAME,
         });
         true
     }
@@ -1933,7 +1944,9 @@ impl Particles {
         }
         if let Some(i) = self.instances.last_mut() {
             i.key = Some(key);
-            i.cap = if run.auto_delete {
+            // Its own run (with `AutoDelete`), or the first second of one
+            // with a run time of 0 ([`ZERO_RUN`]): holding doesn't lift it.
+            i.cap = if run.auto_delete || (run.duration <= 0.0) {
                 i.until
             } else {
                 f32::INFINITY
@@ -2098,6 +2111,13 @@ impl Particles {
             inst.particles.retain(|p| p.age < p.life);
             // Give off new ones.
             let mut mesh_gave = false;
+            // A mesh gives off once a 360 frame ([`MESH_FRAME`]); a step
+            // short of one carries over (tolerance for the step's float).
+            let mesh_frame = inst.mesh_clock >= MESH_FRAME - 1e-4;
+            if mesh_frame {
+                inst.mesh_clock = (inst.mesh_clock - MESH_FRAME).max(0.0);
+            }
+            inst.mesh_clock = (inst.mesh_clock + dt).min(MESH_FRAME * 2.0);
             for (k, e) in spec.emitters.iter().enumerate() {
                 let held = inst.key.is_some();
                 let giving = if e.bursts() && !held {
@@ -2210,7 +2230,7 @@ impl Particles {
                 // only while it still gives off and more than nothing is
                 // owed; what was given is taken off what is owed.
                 if let Some((source, live)) = inst.mesh.clone() {
-                    if live && inst.owed[k] > 0.0 {
+                    if live && mesh_frame && inst.owed[k] > 0.0 {
                         let limit = EMITTER_BUDGET.min(BUDGET.saturating_sub(total));
                         let strength = inst.strength;
                         let n = source.count(strength, &mut || self.random(), limit);
@@ -3751,6 +3771,8 @@ mod tests {
         p.step(&lib, 1.0 / 60.0);
         assert_eq!(p.live(), 0, "density x strength 0");
         assert_eq!(p.set_strength(3, &|e| e == 7, 1.0), 1);
+        // The next 360 frame (two 60 Hz steps on, [`MESH_FRAME`]).
+        p.step(&lib, 1.0 / 60.0);
         p.step(&lib, 1.0 / 60.0);
         assert_eq!(p.live(), 4, "back on at full density");
         // Another owner's is left alone.
@@ -3817,9 +3839,17 @@ mod tests {
         let source = std::sync::Arc::new(MeshSource::triangles(&quad(), 4.0, true));
         let place = (Vec3::ZERO, Quat::IDENTITY);
         assert!(p.hold_mesh(&lib, 12, 7, place, mesh_run(true), source.clone()));
-        p.step(&lib, 1.0 / 60.0);
-        p.step(&lib, 1.0 / 60.0);
-        assert_eq!(p.live(), 8, "every step while held");
+        for _ in 0..4 {
+            p.step(&lib, 1.0 / 60.0);
+        }
+        // Once a 360 frame (1/30 s): every other 60 Hz step.
+        assert_eq!(p.live(), 8, "every 360 frame while held");
+        // At 30 Hz, every step.
+        let mut q = Particles::default();
+        assert!(q.hold_mesh(&lib, 12, 7, place, mesh_run(true), source));
+        q.step(&lib, MESH_FRAME);
+        q.step(&lib, MESH_FRAME);
+        assert_eq!(q.live(), 8);
     }
 
     #[test]
@@ -3872,6 +3902,25 @@ mod tests {
         for q in p.positions() {
             assert!(q.z.abs() < 1e-4 && q.y <= 1e-4, "on the turned face: {q}");
         }
+    }
+
+    #[test]
+    fn a_held_mesh_effect_with_no_run_time_still_ends_at_one_second() {
+        let lib = library(burst());
+        let mut p = Particles::default();
+        let source = std::sync::Arc::new(MeshSource::triangles(&quad(), 4.0, true));
+        let place = (Vec3::ZERO, Quat::IDENTITY);
+        let dt = 1.0 / 60.0;
+        let mut later = 0;
+        for f in 0..240 {
+            assert!(p.hold_mesh(&lib, 31, 7, place, mesh_run(true), source.clone()));
+            let before = p.live();
+            p.step(&lib, dt);
+            if (f as f32) * dt > ZERO_RUN + 2.0 * dt {
+                later += p.live().saturating_sub(before);
+            }
+        }
+        assert_eq!(later, 0, "holding doesn't lift the 1 s");
     }
 
     #[test]

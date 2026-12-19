@@ -1534,6 +1534,27 @@ pieces, where the 360 counts its streamer's reads. Not verified: the 360's
 (0x82DE698C, 0x82DE6990) are set, and who sets them in single player is
 not traced; the footage shows the screen on the move to the PMC HQ.
 
+**Mesh effects (claude/project-thread-5pwyec, PR #1652, 2026-12-19)**:
+still inferred or open after porting fire and dust over vehicles',
+buildings' and explosives' meshes ([particles.md](particles.md)):
+- A mesh effect gives off its count once every 1/30 s
+  (`particles::MESH_FRAME`). The count has no time in it (traced); the
+  360's 30 frames a second is inferred from the project's notes, not
+  measured for this effect.
+- An effect with a run time of 0 (`Duration` 0, no `AutoDelete`: the
+  collapse cover dust) gives off for its first second, as traced, and then
+  ends. The 360 goes on while a keep byte is set; that this means live
+  particles is inferred, so it is not ported.
+- Mesh counts under 1 a frame truncate to nothing: the Alouette III and
+  boat fires, explosive barrels' collapse bits. The trace truncates the
+  same way; whether the original shows none there is not checked against
+  footage. No minimum is invented.
+- A wreck's ordinary (non-mesh) part-state flames and smoke are held with
+  no run limit; whether the original ends them is not established.
+- A prop that blows up gives off over its whole model as it stood, parts
+  that had broken off included (no mesh effect in the data excludes
+  hidden parts today).
+
 **Replaced on 2026-12-14**: the HVT carry pose over her right shoulder.
 As the 360 does (`Carry_Start` 0x8225C248 -> `HumanPair_Attach`
 0x8225BCC8, key 0xCBC1EB51, no offset), the one carried is placed at her
