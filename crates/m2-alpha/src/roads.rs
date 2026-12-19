@@ -69,9 +69,6 @@ const ARRIVE: f32 = 6.0;
 /// Or once gone past it, this near (Invented: wide enough for a car that
 /// ran a lane's width or two wide of it).
 const PASSED: f32 = 20.0;
-/// A junction this near a dynamic-road piece is a joint along it, metres
-/// (check set-up; invented).
-const JOINT: f32 = 15.0;
 /// A road's end meets a junction's port this near, metres.
 const PORT: f32 = 8.0;
 /// Top speed when the template gives none, m/s.
@@ -193,7 +190,8 @@ pub struct JunctionStats {
     /// (junction index, car).
     pub stopped_by_light: HashSet<(usize, u32)>,
     pub held_by_yield: HashSet<u32>,
-    pub turned_from_closed: u32,
+    /// By closed road (entity): the ways not taken for it.
+    pub turned_from_closed: HashMap<u32, u32>,
     pub onto_closed: Vec<(u32, u32)>,
 }
 
@@ -346,14 +344,20 @@ impl RoadTraffic {
                     .iter()
                     .any(|(r, _)| !roads.contains(r) && !self.dynamic.contains_key(r))
             })
-            // Nor the joints that stand where a piece does.
-            .filter(|j| {
-                self.dynamic
-                    .values()
-                    .all(|p| flat(p.at - j.at).length() > JOINT)
-            })
             .map(|j| j.at)
             .collect()
+    }
+
+    /// Whether road `road` (entity) is one traffic drives, met by a
+    /// junction.
+    pub fn drives(&self, road: u32, roads: &[Road]) -> bool {
+        self.by_entity
+            .get(&road)
+            .is_some_and(|&i| roads[i].drivable() && roads[i].points.len() >= 2)
+            && self
+                .arms
+                .iter()
+                .any(|j| j.arms.iter().any(|&(r, _)| r == road))
     }
 
     /// Whether road `road` (entity) is closed.
@@ -1373,7 +1377,7 @@ impl RoadTraffic {
         let may = self.flow.may_turn(r.entity, car.forward);
         let turn = may && self.roll() < flow_control::TURN_CHANCE;
         let arms = &self.arms[j];
-        let mut passed_closed = false;
+        let mut passed_closed = Vec::new();
         let mut way = None;
         'codes: for code in flow_control::turn_order(turn, true) {
             for (k, &(road, port)) in arms.arms.iter().enumerate() {
@@ -1383,7 +1387,7 @@ impl RoadTraffic {
                     continue;
                 }
                 if self.flow.closed.contains(&road) {
-                    passed_closed = true;
+                    passed_closed.push(road);
                     continue;
                 }
                 let Some(&i) = self.by_entity.get(&road) else {
@@ -1399,8 +1403,8 @@ impl RoadTraffic {
                 break 'codes;
             }
         }
-        if passed_closed {
-            self.stats.turned_from_closed += 1;
+        for r in passed_closed {
+            *self.stats.turned_from_closed.entry(r).or_default() += 1;
         }
         way
     }
