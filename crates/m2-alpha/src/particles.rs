@@ -169,15 +169,14 @@ fn effect_end(templates: &Templates, id: u32, draw: f32) -> EffectEnd {
 /// 360 code (0x8222FA68) and the data, the record's `Name` holds the name
 /// hash the effect template was asked for by (`fx_CollapseBitsShortSmoke`
 /// ee68cdd6), not the hash of the effect asset it shows, nor a distance
-/// stand-in's. `shown` names it only when it was asked for by id.
-fn tweak_name(templates: &Templates, shown: Option<u32>, asked: &FxTemplate) -> u32 {
+/// stand-in's; 0 (no record) for an id without a name.
+fn tweak_name(templates: &Templates, asked: &FxTemplate) -> u32 {
     match asked {
         FxTemplate::Hash(h) => *h,
         FxTemplate::Name(n) => m2_assets::name_hash(n),
         FxTemplate::Id(id) => templates
             .names
             .get(id)
-            .or_else(|| shown.and_then(|s| templates.names.get(&s)))
             .map_or(0, |n| m2_assets::name_hash(n)),
     }
 }
@@ -400,7 +399,7 @@ impl ParticleDraw {
             }
             let effects = if again { Vec::new() } else { effects };
             // The name a `RedEffectTweak` record finds this effect by.
-            let tweak_name = tweak_name(templates, shown, &fx.template);
+            let tweak_name = tweak_name(templates, &fx.template);
             for (k, h) in effects.into_iter().enumerate() {
                 // Each as long as its template says (`RedEffectComponent`).
                 let run = shown.and_then(|id| self.lib.run(id, k));
@@ -417,7 +416,10 @@ impl ParticleDraw {
                 if let Some((run, source, place)) = mesh {
                     if first && k == 0 {
                         eprintln!(
-                            "particles: {label} gives off over its object: {} {}",
+                            "particles: {label} gives off over its object{}: {} {}",
+                            fx.part_mesh
+                                .map(|(_, node)| format!(" under node {node:08x}"))
+                                .unwrap_or_default(),
                             source.faces.len(),
                             if source.boxed {
                                 "box sides"
@@ -1121,15 +1123,14 @@ mod tests {
         let asset = 0x1234_5678;
         assert_ne!(by_name, asset);
         let tweaks: std::collections::HashMap<(u32, u32), f32> = [((7, by_name), 0.5)].into();
-        let name = tweak_name(&templates, Some(40), &FxTemplate::Id(40));
+        let name = tweak_name(&templates, &FxTemplate::Id(40));
         assert_eq!(name, by_name);
         assert_eq!(density_scale(&tweaks, 7, name), 0.5);
         assert_eq!(density_scale(&tweaks, 7, asset), 1.0);
-        // Asked for by hash: that hash, even when a stand-in is shown.
-        assert_eq!(
-            tweak_name(&templates, Some(99), &FxTemplate::Hash(by_name)),
-            by_name
-        );
+        // Asked for by hash: that hash, whatever stand-in is shown.
+        assert_eq!(tweak_name(&templates, &FxTemplate::Hash(by_name)), by_name);
+        // An id without a name finds no record, not a stand-in's.
+        assert_eq!(tweak_name(&templates, &FxTemplate::Id(41)), 0);
     }
 
     /// An explosion's effects are its own and its stand-ins'; one that a

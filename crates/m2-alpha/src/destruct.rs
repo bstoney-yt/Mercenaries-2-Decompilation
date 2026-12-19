@@ -401,7 +401,7 @@ fn crash_cue(table: Option<&m2_engine::tuning::KeyTable>, vehicle: u32, key: u32
 
 /// What a model's part state starts: effect template name hash, and
 /// where ([`Props::state_effects`]).
-pub type Shows = Vec<(u32, Vec3)>;
+pub type Shows = Vec<crate::props::StateShow>;
 
 /// The damage done to the island's placed objects, and those coming down.
 #[derive(Debug, Default)]

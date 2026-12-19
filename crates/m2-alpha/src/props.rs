@@ -644,6 +644,12 @@ fn seeds(entity: u32) -> impl FnMut() -> f32 {
     }
 }
 
+/// An effect a prop's part state starts (`StartEmitter`): its template's
+/// name hash, where in the world, and the prop (entity) and hardpoint
+/// (node name hash) it was started on, for one that gives off over the
+/// prop's mesh under that node (0x8222FA68).
+pub type StateShow = (u32, Vec3, Option<(u32, u32)>);
+
 impl Props {
     /// Each shown prop with wind parts takes the push at its model's
     /// bounds centre (its place plus the centre, unturned, as 0x82414440
@@ -2460,7 +2466,7 @@ impl Props {
     /// Of every part that has the state: for an object all of whose parts
     /// enter it at once. One part's own are
     /// [`part_effects`](Self::part_effects).
-    pub fn state_effects(&self, entity: u32, state: u32) -> Vec<(u32, Vec3)> {
+    pub fn state_effects(&self, entity: u32, state: u32) -> Vec<StateShow> {
         self.effects_of(entity, |fx| fx.state == state)
     }
 
@@ -2469,7 +2475,7 @@ impl Props {
     /// runs them (0x82231520). Parts often share a state by name (a burning
     /// tree's five to seven canopies): each starting all of theirs set off
     /// the square of their number (#1522).
-    pub fn part_effects(&self, entity: u32, part: u32, state: u32) -> Vec<(u32, Vec3)> {
+    pub fn part_effects(&self, entity: u32, part: u32, state: u32) -> Vec<StateShow> {
         self.effects_of(entity, |fx| fx.part == part && fx.state == state)
     }
 
@@ -2479,7 +2485,7 @@ impl Props {
         &self,
         entity: u32,
         wanted: impl Fn(&m2_engine::StateFx) -> bool,
-    ) -> Vec<(u32, Vec3)> {
+    ) -> Vec<StateShow> {
         let Some((placed, _)) = self.placed_bounds(entity) else {
             return Vec::new();
         };
@@ -2494,7 +2500,10 @@ impl Props {
             .state_fx
             .iter()
             .filter(|fx| wanted(fx))
-            .filter_map(|fx| Some((fx.effect, placed.transform_point3(fx.at?))))
+            .filter_map(|fx| {
+                let at = placed.transform_point3(fx.at?);
+                Some((fx.effect, at, Some((entity, fx.hardpoint))))
+            })
             .collect()
     }
 
@@ -3768,7 +3777,7 @@ impl Props {
     /// states a message entered start (as [`state_effects`](Self::state_effects));
     /// those of states due later come with
     /// [`take_part_changes`](Self::take_part_changes).
-    pub fn apply_states(&mut self, physics: &mut Physics) -> Vec<(u32, Vec3)> {
+    pub fn apply_states(&mut self, physics: &mut Physics) -> Vec<StateShow> {
         self.steps += 1;
         let now = self.steps;
         let (ready, wait): (Vec<_>, Vec<_>) = std::mem::take(&mut self.due_states)
@@ -4657,7 +4666,7 @@ mod tests {
         );
         assert_eq!(
             props.part_effects(1, 3, BURNS),
-            [(0x103, Vec3::new(33.0, 0.0, 0.0))]
+            [(0x103, Vec3::new(33.0, 0.0, 0.0), Some((1, 0)))]
         );
         let all: usize = (1..=5).map(|p| props.part_effects(1, p, BURNS).len()).sum();
         assert_eq!(all, 5);

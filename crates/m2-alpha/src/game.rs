@@ -3805,7 +3805,11 @@ impl Game {
         // so (0x8222FA68): a vehicle's surface as its parts now stand, an
         // object's as placed, with its template's `RedEffectTweak`.
         if let Some(world) = self.scene.world.as_ref() {
-            let (vehicles, mut source) = (&self.scene.vehicles, self.scene.source.as_mut());
+            let (vehicles, props, mut source) = (
+                &self.scene.vehicles,
+                &self.scene.props,
+                self.scene.source.as_mut(),
+            );
             for fx in asked.iter_mut().filter(|fx| fx.surface.is_none()) {
                 let Some((owner, node)) = fx.part_mesh else {
                     continue;
@@ -3832,6 +3836,13 @@ impl Game {
                             continue;
                         };
                         (o.model, Vec::new(), (o.position, o.rotation), o.template)
+                    }
+                    combat::MeshOwner::Prop(entity) => {
+                        let Some((p, _)) = props.get(entity) else {
+                            continue;
+                        };
+                        let hidden = props.hidden_now(entity).unwrap_or_default();
+                        (p.model, hidden, (p.position, p.rotation), p.template)
                     }
                 };
                 let Some(surface) =
@@ -6030,17 +6041,7 @@ fn hit_world(
     // starts.
     for (at, template, shows) in destruction.set_off.drain(..) {
         combat.set_off(at, combat::left_blast(&world.index.template_db, template));
-        for (effect, at) in shows {
-            combat.game_fx.push(combat::GameFx {
-                template: combat::FxTemplate::Hash(effect),
-                at,
-                hold: None,
-                turn: None,
-                owner: None,
-                surface: None,
-                part_mesh: None,
-            });
-        }
+        combat.state_shows(shows);
     }
     let mut broken = flights.strike(&mut world.physics, &combat.struck, &combat.went_off);
     // The state layers' crates too ([`crate::placed`]).

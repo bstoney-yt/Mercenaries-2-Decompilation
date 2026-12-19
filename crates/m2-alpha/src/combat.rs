@@ -1869,8 +1869,12 @@ pub struct GameFx {
 pub enum MeshOwner {
     /// The vehicle in this slot, with its parts as they now stand.
     Vehicle(usize),
-    /// The placed object of this index (a building, a fuel tank).
+    /// The placed object of this index (the island's explosives: a fuel
+    /// tank, a pump).
     Object(usize),
+    /// The prop of this entity (a building, a gate), with its parts shown
+    /// or hidden as they now stand.
+    Prop(u32),
 }
 
 /// The owner key of prop `guid` (an effect a script started on its
@@ -4734,8 +4738,8 @@ impl Combat {
     /// Shows `shows`, what a model's part state starts (effect template
     /// name hash, where: [`crate::props::Props::state_effects`]), each
     /// running as long as its template says.
-    pub fn state_shows(&mut self, shows: Vec<(u32, Vec3)>) {
-        for (effect, at) in shows {
+    pub fn state_shows(&mut self, shows: Vec<crate::props::StateShow>) {
+        for (effect, at, on) in shows {
             self.game_fx.push(GameFx {
                 template: FxTemplate::Hash(effect),
                 at,
@@ -4743,7 +4747,10 @@ impl Combat {
                 turn: None,
                 owner: None,
                 surface: None,
-                part_mesh: None,
+                // On the prop's hardpoint: a template that gives off over
+                // the mesh does so over the prop's under that node
+                // (0x8222FA68).
+                part_mesh: on.map(|(entity, node)| (MeshOwner::Prop(entity), node)),
             });
         }
     }
