@@ -26,7 +26,7 @@ use m2_render::{
     IndexBufferHandle, IndexFormat, Layer, MaterialDesc, MaterialId, NormalMap, Primitive,
     Reflection, RenderBackend, SkinHandle, Specular, TextureDesc, TextureFormat, TextureHandle,
     Topology, VertexBufferDesc, VertexBufferHandle, VertexElement, VertexFormat, VertexSemantic,
-    generate_mips,
+    extend_mips,
 };
 
 use crate::assets::{AssetError, AssetSource, DecodedTexture, ModelData};
@@ -1170,7 +1170,8 @@ fn mips_dropped(width: u32, height: u32, drop: u32) -> u32 {
 }
 
 /// The full mip chain [`upload_texture`] would upload for `t`: its own
-/// when complete, else one generated from its top level. Done ahead (the
+/// levels, with any missing ones below them filtered from its last
+/// ([`extend_mips`]). Done ahead (the
 /// asset loader does it on its thread), so the upload need not: a
 /// 1024x1024 map took the main thread 5 ms to filter, a 2048x2048 one 20.
 pub fn complete_mips(t: &mut DecodedTexture) {
@@ -1183,7 +1184,7 @@ pub fn complete_mips(t: &mut DecodedTexture) {
         format: TextureFormat::Rgba8Srgb,
     };
     if t.mips.len() as u32 != full.full_chain_len() {
-        t.mips = generate_mips(t.width, t.height, &t.mips[0]);
+        t.mips = extend_mips(t.width, t.height, std::mem::take(&mut t.mips));
     }
 }
 
@@ -1205,7 +1206,7 @@ pub fn upload_texture(
     let mips: Vec<&[u8]> = if t.mips.len() as u32 == full.full_chain_len() {
         t.mips.iter().map(Vec::as_slice).collect()
     } else {
-        generated = generate_mips(t.width, t.height, &t.mips[0]);
+        generated = extend_mips(t.width, t.height, t.mips.clone());
         generated.iter().map(Vec::as_slice).collect()
     };
     let drop = mips_dropped(
@@ -4126,13 +4127,19 @@ mod complete_mips_tests {
         }
     }
 
+    // A short chain keeps the levels the data gives (the 360 samples the
+    // texture's own mips) and only the missing small ones are filtered
+    // (#1602: every texture in the game's data stops two levels short,
+    // and the whole chain used to be filtered again from the top).
     #[test]
-    fn a_short_chain_is_made_as_the_upload_made_it() {
+    fn a_short_chain_keeps_its_own_levels() {
         // 16x16 has a five-level chain; three given.
         let mut t = texture(16, 16, 3);
-        let expected = generate_mips(16, 16, &t.mips[0]);
+        let own = t.mips.clone();
         complete_mips(&mut t);
-        assert_eq!(t.mips, expected);
+        assert_eq!(t.mips.len(), 5);
+        assert_eq!(t.mips[..3], own[..]);
+        assert_eq!(t.mips, extend_mips(16, 16, own));
     }
 
     #[test]
