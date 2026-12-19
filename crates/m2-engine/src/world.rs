@@ -3112,11 +3112,18 @@ impl WorldIndex {
                     });
                 }
             }
+            // A bridge or freeway end piece (a dynamic road, whose record
+            // holds a `RoadIntersection`) is an object of its own: it has
+            // health and dies as one (0x8222DF18 posts its going to the
+            // road manager), so it stays.
             let not_templates: HashSet<u32> = NOT_TEMPLATES
                 .iter()
                 .filter_map(|c| layer.component(c))
                 .flat_map(|c| c.records().unwrap_or_default())
                 .map(|(entity, _)| entity)
+                .filter(|&e| {
+                    !at(e).is_some_and(|p| assets.templates.dynamic_roads.contains_key(&p.parent))
+                })
                 .collect();
             let logging = std::env::var("M2_LOG_FOLIAGE").as_deref() == Ok("on");
             let mut named: Vec<(u32, &str)> = layer.names().into_iter().collect();

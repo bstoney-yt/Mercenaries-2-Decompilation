@@ -3845,9 +3845,11 @@ fn traffic_for_screenshot(
 ///    traffic drives is picked; she is stood [`JUNCTION_STAND`] m off the
 ///    junction that road meets nearest it, and `seconds` pass for traffic
 ///    to come.
-/// 3. The piece goes: sent to the road manager directly (no piece that
-///    closes a driven road is a placed object, and what brings the end
-///    pieces down on the 360 is not traced), and `seconds` pass.
+/// 3. The piece dies: it joins the island's destroyed objects, the path
+///    an object's death takes to the road manager (rockets do it no harm,
+///    by its damage table, so it is put there directly; a piece that is
+///    no placed object has its going sent to the road manager), and
+///    `seconds` pass.
 ///
 /// Verdict ([`junction_verdict`]): the light stopped a car, road cars
 /// were near the junction as the piece went, its roads closed, a car took
@@ -3961,9 +3963,8 @@ fn junctions_for_screenshot(
         .count();
 
     // 2. The piece: of those whose going closes a road traffic drives,
-    // the nearest her. The pieces' own roads are no roads traffic drives
-    // in the alpha's data, and none of the pieces that close one is a
-    // placed object, so its going is sent to the road manager directly.
+    // the nearest her. (The pieces' own roads are no roads traffic drives
+    // in the alpha's data; the end pieces close the roads beyond them.)
     let focus = game.focus();
     let Some(world) = game.scene.world.as_ref() else {
         return Ok(());
@@ -4035,10 +4036,28 @@ fn junctions_for_screenshot(
         })
     };
     let out = near_cars(game);
-    eprintln!(
-        "junctions: piece {entity:#x} goes (sent to the road manager directly); {out} road cars within {JUNCTION_NEAR} m of the junction"
-    );
-    game.roads.objects_gone([entity]);
+    // A placed object dies as objects do (the island's destroyed
+    // objects, read for the road manager each frame); else its going is
+    // sent to the road manager directly.
+    let object = game
+        .scene
+        .world
+        .as_ref()
+        .and_then(|w| w.index.objects.iter().position(|o| o.entity == entity));
+    match (object, game.scene.world.as_mut()) {
+        (Some(i), Some(world)) => {
+            world.destroyed.insert(i);
+            eprintln!(
+                "junctions: piece {entity:#x} destroyed (object {i}); {out} road cars within {JUNCTION_NEAR} m of the junction"
+            );
+        }
+        _ => {
+            eprintln!(
+                "junctions: piece {entity:#x} is no placed object; its going sent to the road manager directly; {out} road cars within {JUNCTION_NEAR} m of the junction"
+            );
+            game.roads.objects_gone([entity]);
+        }
+    }
     run(backend, game, fov, aspect, seconds, "after")?;
     let closed = closes.iter().filter(|&&r| game.roads.is_closed(r)).count();
     let s = &game.roads.stats;
