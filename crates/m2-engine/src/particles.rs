@@ -2113,6 +2113,9 @@ impl Particles {
             let mut mesh_gave = false;
             // A mesh gives off once a 360 frame ([`MESH_FRAME`]); a step
             // short of one carries over (tolerance for the step's float).
+            // At most once a step: the game steps at a fixed 1/60 s, so a
+            // step longer than a 360 frame (which would lose counts) only
+            // comes from a caller stepping coarser than that.
             let mesh_frame = inst.mesh_clock >= MESH_FRAME - 1e-4;
             if mesh_frame {
                 inst.mesh_clock = (inst.mesh_clock - MESH_FRAME).max(0.0);

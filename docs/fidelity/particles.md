@@ -489,17 +489,19 @@ reach.
   caps holding at the run and does not start one again while its state
   keeps asking. Inferred from 0x8222FA68 starting it once.
 
-Measured in game (MERCS2-DEV, both GPUs, `e4465aa8`): an HMMWV wreck
-(30.86 m² × 0.2) keeps 231 to 279 mesh-fire particles; a Mi-35 (16.66 m²)
-up to 133; the Alouette III (4.66 m², 0.93 a step), the patrol boat
+Measured in game (MERCS2-DEV): at `e4465aa8` (count every 60 Hz step,
+both GPUs) an HMMWV wreck (30.86 m² × 0.2) kept 231 to 279 mesh-fire
+particles and a Mi-35 (16.66 m²) up to 133; at `8a17738f` (count once a
+1/30 s frame) the HMMWV averages 125 (109 to 148). The Mi-35 was not
+measured again. The Alouette III (4.66 m², 0.93 a frame), the patrol boat
 (95.58 m² × 0.005, 0.48) and the dinghy (0.16) give none, as the count
-truncates density × area each step. One instance per part effect, no
+truncates density × area each frame. One instance per part effect, no
 growth over 60 s; upside-down wrecks keep their flames rising on the body;
 particles gone within 1 s of removal.
 
 ## Still open
 
-- Mesh counts under 1 a step truncate to nothing (the Alouette, boats).
+- Mesh counts under 1 a frame truncate to nothing (the Alouette, boats).
   The 360 trace truncates the same way, so the original may show no mesh
   fire there either, or a factor is missing. Not settled; no minimum is
   invented.
