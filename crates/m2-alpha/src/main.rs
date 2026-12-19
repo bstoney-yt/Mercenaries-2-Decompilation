@@ -404,6 +404,9 @@ struct Options {
     /// With `--screenshot`: the junction check, this many seconds a
     /// phase ([`junctions_for_screenshot`]).
     junctions: Option<f32>,
+    /// With `--junctions`: bring the piece down with this explosion
+    /// template's blasts (by name), not by putting it among the destroyed.
+    junctions_blast: Option<String>,
     /// With `--screenshot` on foot: face this way (radians from +z towards
     /// +x) before the picture.
     face: Option<f32>,
@@ -1600,6 +1603,7 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
                 o.mission_look = Some(value()?.parse().context("--mission-look expects metres")?)
             }
             "--traffic" => o.traffic = Some(value()?.parse().context("--traffic expects seconds")?),
+            "--junctions-blast" => o.junctions_blast = Some(value()?.to_owned()),
             "--junctions" => {
                 let s: f32 = value()?.parse().context("--junctions expects seconds")?;
                 anyhow::ensure!(
@@ -3860,6 +3864,7 @@ fn junctions_for_screenshot(
     fov: f32,
     aspect: f32,
     seconds: f32,
+    blast: Option<&str>,
 ) -> anyhow::Result<()> {
     use m2_math::glam::Vec3;
     let tick = TICK.as_secs_f32();
@@ -4044,18 +4049,58 @@ fn junctions_for_screenshot(
         .world
         .as_ref()
         .and_then(|w| w.index.objects.iter().position(|o| o.entity == entity));
-    match (object, game.scene.world.as_mut()) {
-        (Some(i), Some(world)) => {
-            world.destroyed.insert(i);
+    if let (Some(i), Some(name)) = (object, blast) {
+        // Brought down by real blasts at its place, one a second, as many
+        // as it takes (at most [`JUNCTION_BLASTS`]): its damage table
+        // decides.
+        let tick = TICK.as_secs_f32();
+        let mut set = 0;
+        while set < JUNCTION_BLASTS && !game.destruction.destroyed.contains(&i) {
+            let (Some(world), Some(install)) =
+                (game.scene.world.as_mut(), game.scene.install.as_ref())
+            else {
+                break;
+            };
+            let db = &world.index.template_db;
+            let Some(e) = crate::game::explosion(db, &[name]) else {
+                eprintln!("junctions: FAIL no explosion template {name:?}");
+                return Ok(());
+            };
+            // At its place, a metre up (its deck).
+            let b = crate::game::of_explosion(e, at + Vec3::Y);
+            game.destruction
+                .blast(world, &mut game.scene.props, Some(install), b);
+            set += 1;
             eprintln!(
-                "junctions: piece {entity:#x} destroyed (object {i}); {out} road cars within {JUNCTION_NEAR} m of the junction"
+                "junctions: {name} {set} at the piece: damage {:.0}",
+                game.destruction.damage(i)
             );
+            for _ in 0..(1.0 / tick) as u32 {
+                game.step(Intent::default(), tick);
+                render(backend, game, fov, aspect, None)?;
+            }
         }
-        _ => {
-            eprintln!(
-                "junctions: piece {entity:#x} is no placed object; its going sent to the road manager directly; {out} road cars within {JUNCTION_NEAR} m of the junction"
-            );
-            game.roads.objects_gone([entity]);
+        if !game.destruction.destroyed.contains(&i) {
+            eprintln!("junctions: FAIL {set} {name} blasts left the piece standing");
+            return Ok(());
+        }
+        eprintln!(
+            "junctions: piece {entity:#x} brought down by {set} {name} blasts (object {i}); {out} road cars within {JUNCTION_NEAR} m of the junction"
+        );
+    } else {
+        match (object, game.scene.world.as_mut()) {
+            (Some(i), Some(world)) => {
+                world.destroyed.insert(i);
+                eprintln!(
+                    "junctions: piece {entity:#x} destroyed (object {i}); {out} road cars within {JUNCTION_NEAR} m of the junction"
+                );
+            }
+            _ => {
+                eprintln!(
+                    "junctions: piece {entity:#x} is no placed object; its going sent to the road manager directly; {out} road cars within {JUNCTION_NEAR} m of the junction"
+                );
+                game.roads.objects_gone([entity]);
+            }
         }
     }
     run(backend, game, fov, aspect, seconds, "after")?;
@@ -4077,6 +4122,10 @@ fn junctions_for_screenshot(
     }
     Ok(())
 }
+
+/// `--junctions-blast` sets off at most this many blasts at the piece
+/// (check set-up; invented).
+const JUNCTION_BLASTS: u32 = 20;
 
 /// `--junctions` counts the road cars this near the junction, metres
 /// (check set-up; invented).
@@ -4428,7 +4477,14 @@ fn screenshot_scene(
         traffic_for_screenshot(&mut backend, &mut game, fov, aspect, seconds)?;
     }
     if let Some(seconds) = options.junctions {
-        junctions_for_screenshot(&mut backend, &mut game, fov, aspect, seconds)?;
+        junctions_for_screenshot(
+            &mut backend,
+            &mut game,
+            fov,
+            aspect,
+            seconds,
+            options.junctions_blast.as_deref(),
+        )?;
     }
     if options.riders
         && let Some(install) = install

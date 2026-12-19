@@ -7319,7 +7319,7 @@ fn template_light(db: &Templates, id: u32) -> Option<(f32, ScriptAtmosphere)> {
 }
 
 /// The first of `names` the template database gives a blast.
-fn explosion(db: &Templates, names: &[&str]) -> Option<Explosion> {
+pub(crate) fn explosion(db: &Templates, names: &[&str]) -> Option<Explosion> {
     names
         .iter()
         .find_map(|n| db.explosions.get(&db.id(n)?).copied())
@@ -7475,7 +7475,7 @@ const EXPLOSIVE_FORCE: f32 = 500.0;
 
 /// Explosion `e` going off at `at` as a blast that wears things down and
 /// pushes what it breaks.
-fn of_explosion(e: Explosion, at: Vec3) -> Blast {
+pub(crate) fn of_explosion(e: Explosion, at: Vec3) -> Blast {
     Blast {
         at,
         radius: e.radius,
