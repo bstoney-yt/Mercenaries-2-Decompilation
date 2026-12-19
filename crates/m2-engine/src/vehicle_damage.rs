@@ -629,6 +629,19 @@ impl PartDamage {
             .collect()
     }
 
+    /// As [`Self::emitters`], with each node's name hash: the hardpoint
+    /// its state's `StartEmitter` names, under which a mesh effect gives
+    /// off (0x8222FA68).
+    pub fn emitter_nodes(&self, model: &DamageModel) -> Vec<(usize, u32, Vec3, u32)> {
+        self.running
+            .iter()
+            .map(|&(k, fx, n)| {
+                let node = model.nodes.get(usize::from(n)).map_or(0, |n| n.name_hash);
+                (k, fx, model.node_at(n), node)
+            })
+            .collect()
+    }
+
     /// Per node, whether it is hidden with the parts as they stand.
     pub fn hidden(&self, model: &DamageModel) -> Vec<bool> {
         model

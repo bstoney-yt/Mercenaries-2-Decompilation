@@ -29,7 +29,7 @@ now given to these functions in the project's Ghidra database
 | Run time `Duration ± DurationVar` | 0x821D7B10 | partly: see the checklist |
 | Rate from the object's speed, strength, inherited velocity | 0x821DBE70, 0x821DEBE0 | yes for speed and inherited velocity (`ParticlesPerMeter`, `INHERIT_VEL`); strength is always 1 |
 | Following an object, hardpoint or bone | 0x821DBE70, 0x8222FA68, 0x82230030 | partly: `attach` and `follow` (whole transform). Vehicle part effects and exhaust ride on their vehicle; hardpoints by name, bones and state verbs are not wired yet |
-| Particles over an object's mesh (kinds 1, 4, 5) | 0x821D95F8, 0x8222FA68 | partly: props' scripted emitters (`MeshSource`); not on vehicles or people, no range gate |
+| Particles over an object's mesh (kinds 1, 4, 5) | 0x821D95F8, 0x8222FA68 | yes (2026-12-18): props' scripted emitters and vehicles' part-state fires (`MeshSource`, `GameFx::part_mesh`); people start none (data); strength and `RedEffectTweak` scale applied |
 | Keyed emitter transform, scale | 0x821E0A88 | yes (2026-12-12): `EmitterSpec::place_at`; 147 of 820 emitters (49 effects) are keyed, 60 have a scale other than 1 |
 
 ## What an effect is made of
@@ -461,7 +461,59 @@ reach.
 | 0x82404D80 | `EffectVelocityControl_OnActivate` | Copy records, speeds squared |
 | 0x82855E08, 0x828559F0, 0x82855CC0 | `Xform_Copy`, `Xform_SetTurn`, `Xform_SetPosition` | Transform helpers |
 
+## Mesh effects on vehicles and people (2026-12-18)
+
+- Only `Effect_StartOnHardpoint` (0x8222FA68) makes a mesh effect. The
+  same template spawned by a projectile, debris, a state's `CreateObject`
+  or the speed gate stays an ordinary effect. Traced.
+- Cars (87 models), helicopters (11) and boats (22) start a fire over
+  their mesh from their damage states: triangles (`Mesh`), continuous,
+  density 0.2 (cars, helicopters) and 0.005 (boats). None of 117 readable
+  people's models starts one, and no character-burning caller was found.
+  From data (293 of 2,027 models unread, so counts are minimums).
+- `RedEffectTweak` is looked up by owner and effect name (`Name` +0x00,
+  the effect's name hash; scale +0x04), on the object, then its
+  template; 1 without one. All 231 records are on structures. Traced,
+  data. Ported: `effect_tweaks` by (template, effect).
+- Template flag 0x80 is set when any emitter's `EmissionDir` is not 0.
+  The car and helicopter fire have it, the boat fire not. Traced.
+  Ported: `EffectSpec::position_only`; a mesh effect's faces still take
+  the owner's whole turn (`MeshEmit_Place` turns by node and object).
+- Strength multiplies the mesh density; only the speed gate writes it.
+  Traced. Ported: `Particles::set_strength`; nothing in the alpha calls it
+  yet (the speed-gated water effects still start and stop by holding).
+- Skinned parts move rigidly with one node each. Traced; that no bone
+  weights are read is inferred.
+- Part-state fires end with their run (`Duration` ± `DurationVar` with
+  `AutoDelete`, 15 ± 5 s), not with the state: `Particles::hold_mesh`
+  caps holding at the run and does not start one again while its state
+  keeps asking. Inferred from 0x8222FA68 starting it once.
+
+Measured in game (MERCS2-DEV): at `e4465aa8` (count every 60 Hz step,
+both GPUs) an HMMWV wreck (30.86 m² × 0.2) kept 231 to 279 mesh-fire
+particles and a Mi-35 (16.66 m²) up to 133; at `8a17738f` (count once a
+1/30 s frame) the HMMWV averages 125 (109 to 148). The Mi-35 was not
+measured again. The Alouette III (4.66 m², 0.93 a frame), the patrol boat
+(95.58 m² × 0.005, 0.48) and the dinghy (0.16) give none, as the count
+truncates density × area each frame. One instance per part effect, no
+growth over 60 s; upside-down wrecks keep their flames rising on the body;
+particles gone within 1 s of removal.
+
 ## Still open
+
+- Mesh counts under 1 a frame truncate to nothing (the Alouette, boats).
+  The 360 trace truncates the same way, so the original may show no mesh
+  fire there either, or a factor is missing. Not settled; no minimum is
+  invented.
+- A vehicle wrecked already upside down starts its position-only fire
+  upside down and keeps that turn (the slot keeps its start transform).
+  Matches the trace; not compared with footage.
+- `WheelFlame` sits on nodes with no mesh under them; never seen in a log.
+- The mesh count is given off once every 1/30 s (`MESH_FRAME`): the 360
+  works it out once a frame, and ran 30 frames a second (inferred).
+- An effect with a run time of 0 gives off for its first second only; the
+  keep byte past that is inferred (live particles) and not ported. The
+  collapse cover dust is such an effect.
 
 - What sets the keep byte; inferred live particles.
 - The movement vector the kind 0 start point is pulled back along.

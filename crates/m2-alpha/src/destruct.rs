@@ -401,7 +401,7 @@ fn crash_cue(table: Option<&m2_engine::tuning::KeyTable>, vehicle: u32, key: u32
 
 /// What a model's part state starts: effect template name hash, and
 /// where ([`Props::state_effects`]).
-pub type Shows = Vec<(u32, Vec3)>;
+pub type Shows = Vec<crate::props::StateShow>;
 
 /// The damage done to the island's placed objects, and those coming down.
 #[derive(Debug, Default)]
@@ -749,7 +749,22 @@ impl Destruction {
             && explodes(db, template)
         {
             let centre = props.centre(e).unwrap_or(at);
-            let shows = props.state_effects(e, m2_engine::StateFx::COLLAPSE);
+            // Its surface as it stood: it is hidden before its effects
+            // start ([`crate::combat::MeshOwner::Placed`]).
+            let stood = props.get(e).map(|(p, _)| crate::combat::MeshOwner::Placed {
+                model: p.model,
+                at: p.position,
+                turn: p.rotation,
+                template: p.template,
+            });
+            let shows = props
+                .state_effects(e, m2_engine::StateFx::COLLAPSE)
+                .into_iter()
+                .map(|(effect, at, on)| {
+                    let on = on.and_then(|(_, node)| Some((stood?, node)));
+                    (effect, at, on)
+                })
+                .collect();
             eprintln!("destruct: {key:?} blows up at {centre:.1}");
             props.hide(&mut world.physics, [e]);
             self.set_off.push((centre, template, shows));
@@ -1395,6 +1410,7 @@ impl Destruction {
                 turn: None,
                 owner: None,
                 surface: None,
+                part_mesh: None,
             });
         }
         for shows in self.alight.drain(..) {

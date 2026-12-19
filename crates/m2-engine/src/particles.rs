@@ -197,6 +197,17 @@ pub struct MeshSource {
     pub continuous: bool,
 }
 
+/// The 360's frame, seconds, at which a mesh effect gives off its count:
+/// `MeshEmit_Count` (0x821E9B98) works out density x area once a frame,
+/// with no time in it (traced), and the 360 ran 30 frames a second
+/// (inferred: the project's notes, not measured for this effect). The
+/// port's 60 a second steps give it off every other step.
+pub const MESH_FRAME: f32 = 1.0 / 30.0;
+
+/// How long an effect with a run time of 0 goes on giving off, seconds:
+/// from the 360 code (0x821DBE70), while its age is this or less.
+pub const ZERO_RUN: f32 = 1.0;
+
 /// Below this a face gives nothing (0x820F8BB8, 1e-5).
 const MESH_FACE_MIN: f32 = 1.0e-5;
 
@@ -266,16 +277,19 @@ impl MeshSource {
         }
     }
 
-    /// How many it gives off this step, at most `limit`: from the 360
+    /// How many it gives off this step, at most `limit`, at `strength`
+    /// times its density (`Emit_CountForKind` 0x821D95F8 passes density
+    /// x the slot's strength, +0x7F0): from the 360
     /// code (`MeshEmit_Count` 0x821E9B98, the walk 0x821EA888 read from its
     /// VMX128 code), for triangles the sum of density x area, each term
     /// only when above 0, truncated; for box sides (0x821E9C20) each
     /// side's density x area plus a random 0 to 1, summed and truncated.
-    fn count(&self, random: &mut dyn FnMut() -> f32, limit: usize) -> usize {
+    fn count(&self, strength: f32, random: &mut dyn FnMut() -> f32, limit: usize) -> usize {
+        let density = self.density * strength;
         if !self.boxed {
             let mut sum = 0.0f32;
             for f in &self.faces {
-                let v = self.density * f.area;
+                let v = density * f.area;
                 if v > 0.0 {
                     sum += v;
                 }
@@ -284,7 +298,7 @@ impl MeshSource {
         }
         let mut sum = 0.0f32;
         for f in &self.faces {
-            sum += f.area * self.density + random();
+            sum += f.area * density + random();
         }
         (sum.max(0.0) as usize).min(limit)
     }
@@ -298,7 +312,8 @@ impl MeshSource {
     /// last the filling starts again from the first with a step two
     /// longer, so the later points take over some of the earlier places.
     /// No more than were given, nor than `n`.
-    fn place(&self, random: &mut dyn FnMut() -> f32, n: usize) -> Vec<(Vec3, Vec3)> {
+    fn place(&self, strength: f32, random: &mut dyn FnMut() -> f32, n: usize) -> Vec<(Vec3, Vec3)> {
+        let density = self.density * strength;
         let mut out: Vec<(Vec3, Vec3)> = Vec::with_capacity(n);
         if n == 0 {
             return out;
@@ -308,7 +323,7 @@ impl MeshSource {
             if f.area <= MESH_FACE_MIN {
                 continue;
             }
-            let k = (self.density * f.area + random()).max(0.0) as usize;
+            let k = (density * f.area + random()).max(0.0) as usize;
             for _ in 0..k {
                 if at >= n {
                     at = 0;
@@ -361,25 +376,31 @@ impl Surface {
         }
     }
 
-    /// What an effect of `run` gives off over here: from the 360 code
-    /// (0x8222FA68) its kind from `EmissionShape` (0 triangles, 1 four box
-    /// sides, 2 five), at `ParticlesPerSqMeter` (the object's
-    /// `ParticlesPerSqMeterScale`, `RedEffectTweak`, is not ported: 1).
-    /// `None` for another shape, or nothing to give off over.
-    pub fn source(&self, run: &MeshRun) -> Option<MeshSource> {
+    /// What an effect of `run` gives off over here, on an object whose
+    /// `ParticlesPerSqMeterScale` (`RedEffectTweak`, 1 without one) is
+    /// `scale`: from the 360 code (0x8222FA68) its kind from
+    /// `EmissionShape` (0 triangles, 1 four box sides, 2 five), at
+    /// `ParticlesPerSqMeter` x `scale`, and a mesh effect only while that
+    /// is above 0. `None` for another shape, a density of 0 or less, or
+    /// nothing to give off over.
+    pub fn source(&self, run: &MeshRun, scale: f32) -> Option<MeshSource> {
+        let density = run.density * scale;
+        if density.is_nan() || density <= 0.0 {
+            return None;
+        }
         let (tris, bounds) = if run.use_invisible {
             &self.all
         } else {
             &self.shown
         };
         match run.shape {
-            0 if !tris.is_empty() => Some(MeshSource::triangles(tris, run.density, run.continuous)),
+            0 if !tris.is_empty() => Some(MeshSource::triangles(tris, density, run.continuous)),
             1 | 2 => Some(MeshSource::boxed(
                 (*bounds)?,
                 run.shape == 2,
                 run.box_lower,
                 run.box_upper,
-                run.density,
+                density,
                 run.continuous,
             )),
             _ => None,
@@ -531,12 +552,24 @@ pub struct EffectSpec {
     /// Its forces ([`ForceSpec`]); none on 24 of the 314 effects, whose
     /// particles keep their velocity.
     pub forces: Vec<ForceSpec>,
+    /// It follows its owner's place only, keeping its own turn (template
+    /// flag 0x80, slot +0x94). From the 360 code (traced 2026-12-18): the
+    /// flag is set at load when any emitter's `EmissionDir` setting is
+    /// other than 0; the frame step (0x821DBE70) then takes only the
+    /// owner's position. The car and helicopter fires have it, the boat
+    /// fire not (PC data).
+    pub position_only: bool,
 }
 
 impl EffectSpec {
     pub fn read(hash: u32, fx: &Effect, atlas: &Atlas) -> Self {
+        let position_only = fx.emitters.iter().any(|e| {
+            effect::find(&e.particle, setting::EMISSION_DIR)
+                .is_some_and(|a| a.keyed() || a.at(0.0) != 0.0)
+        });
         Self {
             hash,
+            position_only,
             emitters: fx
                 .emitters
                 .iter()
@@ -922,6 +955,9 @@ pub struct Library {
     /// How long each of those runs, in the same order ([`template_runs`]);
     /// empty: each runs [`ONE_OFF`].
     pub runs: HashMap<u32, Vec<EffectRun>>,
+    /// Objects' mesh density scales by (template, effect)
+    /// ([`effect_tweaks`]); empty: all 1.
+    pub tweaks: HashMap<(u32, u32), f32>,
 }
 
 impl Library {
@@ -960,6 +996,7 @@ impl Library {
             atlas,
             by_template,
             runs: HashMap::new(),
+            tweaks: HashMap::new(),
         })
     }
 
@@ -1134,6 +1171,38 @@ pub fn template_runs(db: &Layer<'_>) -> HashMap<u32, Vec<EffectRun>> {
         .collect()
 }
 
+/// Each object template's `ParticlesPerSqMeterScale` for each effect, from
+/// its `RedEffectTweak` records, by (template id, effect name hash). From
+/// the 360 code (`Effect_StartOnHardpoint` 0x8222FA68): a mesh effect
+/// started on an object gives off at its `ParticlesPerSqMeter` times the
+/// scale of the record whose `Name` (+0x00) is the effect's name, on the
+/// object first and then its template; 1 without one; and it is a mesh
+/// effect only while that product is above 0. From data: the 231 records
+/// are all on structures (buildings, bridges), none on vehicles or people;
+/// a template may carry several, one per effect.
+pub fn effect_tweaks(db: &Layer<'_>) -> HashMap<(u32, u32), f32> {
+    let t = Table::new(db, "RedEffectTweak");
+    let (name, scale) = (name_hash("Name"), name_hash("ParticlesPerSqMeterScale"));
+    let mut out = HashMap::new();
+    for id in t.templates() {
+        for r in t.of_template(id) {
+            let Some(effect) = t.word(r, name) else {
+                continue;
+            };
+            // The first record for an effect, as a lookup finds it.
+            out.entry((id, effect))
+                .or_insert_with(|| t.float(r, scale).unwrap_or(1.0));
+        }
+    }
+    out
+}
+
+/// The `ParticlesPerSqMeterScale` an object of `template` gives effect
+/// `effect`, among `tweaks` ([`effect_tweaks`]): 1 without a record.
+pub fn density_scale(tweaks: &HashMap<(u32, u32), f32>, template: u32, effect: u32) -> f32 {
+    tweaks.get(&(template, effect)).copied().unwrap_or(1.0)
+}
+
 /// How much of a particle shows at `depth` metres in front of the camera
 /// (its offset from the camera along the camera's forward), given the three
 /// constants `Graphics.Effect.CameraFade` sets: far, near and range.
@@ -1221,6 +1290,23 @@ struct Instance {
     /// What it gives off over, for a mesh effect ([`Particles::spawn_mesh`]),
     /// and whether it still does (the slot's +0x7A5 bit 0x40).
     mesh: Option<(std::sync::Arc<MeshSource>, bool)>,
+    /// The slot's strength (+0x7F0): 1 at start; a speed-gated effect's
+    /// is set to 0 or 1 by its gate ([`Particles::set_strength`]). It
+    /// scales the rate and a mesh effect's density.
+    strength: f32,
+    /// Its effect follows its owner's place only ([`EffectSpec::position_only`]).
+    position_only: bool,
+    /// Time since its mesh last gave off; it gives off once a
+    /// [`MESH_FRAME`].
+    mesh_clock: f32,
+    /// The latest its emission may be kept up to by holding: its own run
+    /// time for one that deletes itself ([`Particles::hold_mesh`]).
+    cap: f32,
+    /// The turn a mesh effect's faces take: its owner's whole turn, kept
+    /// even when the effect itself follows the place only. From the 360
+    /// code, `MeshEmit_Place` (0x821E9CB8) turns its points by the node
+    /// and the object, not the slot's own transform.
+    surface_turn: Quat,
 }
 
 /// Where an effect's particles start.
@@ -1469,6 +1555,10 @@ pub struct Particles {
     /// The foliage-push pool's live sources this frame
     /// ([`Particles::set_push_sources`]), in pool order.
     push_sources: Vec<crate::foliage_push::Slot>,
+    /// Held mesh effects that have run their life, by (key, effect), with
+    /// the seconds since their source last asked ([`Particles::hold_mesh`]):
+    /// not started again while it keeps asking.
+    spent: HashMap<(u64, u32), f32>,
 }
 
 impl Particles {
@@ -1549,6 +1639,11 @@ impl Particles {
             velocity: Vec3::ZERO,
             per_metre: 0.0,
             mesh: None,
+            strength: 1.0,
+            position_only: spec.position_only,
+            surface_turn: Quat::IDENTITY,
+            cap: f32::INFINITY,
+            mesh_clock: MESH_FRAME,
         });
         true
     }
@@ -1610,7 +1705,9 @@ impl Particles {
 
     /// Moves every attached effect to its owner's transform, where
     /// `place` gives it (world place and turn); one whose owner `place`
-    /// doesn't know stays where it was.
+    /// doesn't know stays where it was. An effect that follows the place
+    /// only ([`EffectSpec::position_only`], template flag 0x80) keeps its
+    /// turn: a burning car's flames stay upright as it rolls over.
     pub fn follow(&mut self, place: &dyn Fn(u64) -> Option<(Vec3, Quat)>) {
         for i in &mut self.instances {
             let Some((owner, at, turn)) = i.owner else {
@@ -1618,7 +1715,10 @@ impl Particles {
             };
             if let Some((p, q)) = place(owner) {
                 i.at = p + q * at;
-                i.turn = q * turn;
+                i.surface_turn = q * turn;
+                if !i.position_only {
+                    i.turn = i.surface_turn;
+                }
             }
         }
     }
@@ -1782,9 +1882,102 @@ impl Particles {
         }
         if let Some(i) = self.instances.last_mut() {
             i.turn = turn;
+            i.surface_turn = turn;
             i.mesh = Some((source, true));
+            // A run time of 0 (no `AutoDelete`, `Duration` 0: the collapse
+            // cover dust) keeps it giving off while it is 1 s old or less
+            // (0x821DBE70, traced). Past that the 360 goes on while its
+            // keep byte is set, which is inferred to mean live particles
+            // and is not ported: it ends at 1 s.
+            if !run.auto_delete && run.duration <= 0.0 {
+                i.until = ZERO_RUN;
+            }
         }
         true
+    }
+
+    /// Keeps mesh effect `effect` going over `source` for source `key`
+    /// (a burning wreck's part state, a burning person): started on the
+    /// first call as [`Self::spawn_mesh`] starts it, with its `run`; on
+    /// each later one kept up for [`HOLD`] more seconds and given the
+    /// surface as it now stands (parts shown or hidden since), without
+    /// starting over. For a once-only effect (`EmissionDuration` not
+    /// `Continuous`) a later call doesn't cover the surface again: the
+    /// 360 code clears bit 0x40 once, and only a new start sets it.
+    ///
+    /// Holding never keeps it past its run: from the 360 code the part
+    /// state's `StartEmitter` starts it once (0x8222FA68), and one with
+    /// `AutoDelete` ends after `Duration` give or take `DurationVar`
+    /// (0x821D7B10), whatever its state does after. Once run out it is not
+    /// started again while its source goes on asking; a source that stops
+    /// asking for [`HOLD`] seconds can start it afresh (a new state).
+    pub fn hold_mesh(
+        &mut self,
+        lib: &Library,
+        key: u64,
+        effect: u32,
+        place: (Vec3, Quat),
+        run: EffectRun,
+        source: std::sync::Arc<MeshSource>,
+    ) -> bool {
+        if let Some(i) = self
+            .instances
+            .iter_mut()
+            .find(|i| i.key == Some(key) && i.effect == effect)
+        {
+            if i.owner.is_none() {
+                (i.at, i.turn) = place;
+                i.surface_turn = place.1;
+            }
+            i.until = (i.age + HOLD).min(i.cap);
+            self.spent.insert((key, effect), 0.0);
+            let live = i.mesh.as_ref().is_some_and(|(_, live)| *live);
+            i.mesh = Some((source, live));
+            return true;
+        }
+        if let Some(since) = self.spent.get_mut(&(key, effect)) {
+            *since = 0.0;
+            return true;
+        }
+        if !self.spawn_mesh(lib, effect, place, run, source) {
+            return false;
+        }
+        if let Some(i) = self.instances.last_mut() {
+            i.key = Some(key);
+            // Its own run (with `AutoDelete`), or the first second of one
+            // with a run time of 0 ([`ZERO_RUN`]): holding doesn't lift it.
+            i.cap = if run.auto_delete || (run.duration <= 0.0) {
+                i.until
+            } else {
+                f32::INFINITY
+            };
+            i.until = HOLD.min(i.cap);
+        }
+        self.spent.insert((key, effect), 0.0);
+        true
+    }
+
+    /// Sets the strength (the slot's +0x7F0, 1 at start) of the effects
+    /// attached to `owner` that `effect` picks; how many it set. From the
+    /// 360 code: the speed gate (`Effects_RangeGatedStep` 0x82257B70)
+    /// sets 1 inside its speeds and 0 outside; the rate (0x821DBE70) and a
+    /// mesh effect's density (0x821D95F8) are multiplied by it, so at 0 an
+    /// effect gives off nothing (bar `ParticlesPerMeter`'s share) and its
+    /// particles live out their lives.
+    pub fn set_strength(
+        &mut self,
+        owner: u64,
+        effect: &dyn Fn(u32) -> bool,
+        strength: f32,
+    ) -> usize {
+        let mut set = 0;
+        for i in &mut self.instances {
+            if i.owner.is_some_and(|(o, _, _)| o == owner) && effect(i.effect) {
+                i.strength = strength.max(0.0);
+                set += 1;
+            }
+        }
+        set
     }
 
     /// Deletes every effect kept about the camera, its particles with it,
@@ -1856,6 +2049,10 @@ impl Particles {
 
     /// Runs every effect `dt` seconds on.
     pub fn step(&mut self, lib: &Library, dt: f32) {
+        self.spent.retain(|_, since| {
+            *since += dt;
+            *since <= HOLD
+        });
         let mut total = self.live();
         let mut instances = std::mem::take(&mut self.instances);
         for inst in &mut instances {
@@ -1914,6 +2111,16 @@ impl Particles {
             inst.particles.retain(|p| p.age < p.life);
             // Give off new ones.
             let mut mesh_gave = false;
+            // A mesh gives off once a 360 frame ([`MESH_FRAME`]); a step
+            // short of one carries over (tolerance for the step's float).
+            // At most once a step: the game steps at a fixed 1/60 s, so a
+            // step longer than a 360 frame (which would lose counts) only
+            // comes from a caller stepping coarser than that.
+            let mesh_frame = inst.mesh_clock >= MESH_FRAME - 1e-4;
+            if mesh_frame {
+                inst.mesh_clock = (inst.mesh_clock - MESH_FRAME).max(0.0);
+            }
+            inst.mesh_clock = (inst.mesh_clock + dt).min(MESH_FRAME * 2.0);
             for (k, e) in spec.emitters.iter().enumerate() {
                 let held = inst.key.is_some();
                 let giving = if e.bursts() && !held {
@@ -1929,10 +2136,10 @@ impl Particles {
                     _ => frame,
                 };
                 // owed += (rate x strength + ParticlesPerMeter x speed) x
-                // dt, never below 0 (0x821DBE70; strength 1, as no range
-                // gate is ported).
+                // dt, never below 0 (0x821DBE70; the strength is the
+                // slot's, 1 unless a gate set it).
                 let rate = (e.rate.at(clock) + self.spread(e.rate_var)).max(0.0);
-                let rate = rate + inst.per_metre * inst.velocity.length();
+                let rate = rate * inst.strength + inst.per_metre * inst.velocity.length();
                 inst.owed[k] = (inst.owed[k] + rate * dt).max(0.0);
                 // Over the ground (0x821D98B8, kind 6): only with more
                 // than one owed and a patch, at most the patch's count a
@@ -2026,10 +2233,11 @@ impl Particles {
                 // only while it still gives off and more than nothing is
                 // owed; what was given is taken off what is owed.
                 if let Some((source, live)) = inst.mesh.clone() {
-                    if live && inst.owed[k] > 0.0 {
+                    if live && mesh_frame && inst.owed[k] > 0.0 {
                         let limit = EMITTER_BUDGET.min(BUDGET.saturating_sub(total));
-                        let n = source.count(&mut || self.random(), limit);
-                        let points = source.place(&mut || self.random(), n);
+                        let strength = inst.strength;
+                        let n = source.count(strength, &mut || self.random(), limit);
+                        let points = source.place(strength, &mut || self.random(), n);
                         for &(at, normal) in &points {
                             let mut p = self.emit(
                                 e,
@@ -2039,11 +2247,11 @@ impl Particles {
                                 frame,
                                 inst.placement,
                             );
-                            let mut world = inst.at + inst.turn * at;
+                            let mut world = inst.at + inst.surface_turn * at;
                             if source.boxed {
                                 world.y -= source.lower;
                             }
-                            self.onto_ground(&mut p, e, world, inst.turn * normal);
+                            self.onto_ground(&mut p, e, world, inst.surface_turn * normal);
                             self.inherit(&mut p, e, frame, inst.velocity);
                             inst.particles.push(p);
                         }
@@ -2757,6 +2965,7 @@ mod tests {
                     hash: 7,
                     emitters: vec![e],
                     forces,
+                    position_only: false,
                 },
             )]),
             by_template: HashMap::from([(0x8000_0001, vec![7, 99])]),
@@ -3419,17 +3628,17 @@ mod tests {
         let mut zero = || 0.0;
         // 1 m^2 at 3 a square metre.
         let m = MeshSource::triangles(&quad(), 3.0, true);
-        assert_eq!(m.count(&mut zero, 2000), 3);
+        assert_eq!(m.count(1.0, &mut zero, 2000), 3);
         // Truncated, not rounded: 2.5 m^2 x 1.
         let big = MeshSource::triangles(&[([Vec3::ZERO; 3], 2.5)], 1.0, true);
-        assert_eq!(big.count(&mut zero, 2000), 2);
+        assert_eq!(big.count(1.0, &mut zero, 2000), 2);
         // Capped at the emitter's limit; nothing below zero.
         assert_eq!(
-            MeshSource::triangles(&quad(), 3000.0, true).count(&mut zero, 2000),
+            MeshSource::triangles(&quad(), 3000.0, true).count(1.0, &mut zero, 2000),
             2000
         );
         assert_eq!(
-            MeshSource::triangles(&quad(), -3.0, true).count(&mut zero, 2000),
+            MeshSource::triangles(&quad(), -3.0, true).count(1.0, &mut zero, 2000),
             0
         );
     }
@@ -3439,9 +3648,9 @@ mod tests {
         let m = MeshSource::triangles(&quad(), 4.0, true);
         let mut r = [0.9f32, 0.2, 0.7, 0.6, 0.1, 0.3].into_iter().cycle();
         let mut random = || r.next().unwrap_or(0.0);
-        let n = m.count(&mut random, 2000);
+        let n = m.count(1.0, &mut random, 2000);
         assert_eq!(n, 4);
-        let points = m.place(&mut random, n);
+        let points = m.place(1.0, &mut random, n);
         assert_eq!(points.len(), 4);
         for (at, normal) in &points {
             assert!(
@@ -3451,7 +3660,7 @@ mod tests {
             assert!((normal.y.abs() - 1.0).abs() < 1e-6);
         }
         // More points than places: the later ones take some over.
-        let few = m.place(&mut random, 1);
+        let few = m.place(1.0, &mut random, 1);
         assert_eq!(few.len(), 1);
     }
 
@@ -3469,7 +3678,7 @@ mod tests {
         // Sides 2 m high (half of 4), 2 and 3 m wide.
         let areas: Vec<f32> = b.faces.iter().map(|f| f.area).collect();
         assert_eq!(areas, vec![4.0, 4.0, 6.0, 6.0]);
-        assert_eq!(b.count(&mut || 0.0, 2000), 20);
+        assert_eq!(b.count(1.0, &mut || 0.0, 2000), 20);
         let top = MeshSource::boxed(
             (Vec3::ZERO, Vec3::new(2.0, 4.0, 3.0)),
             true,
@@ -3508,6 +3717,237 @@ mod tests {
         );
         p.step(&lib, 1.0 / 60.0);
         assert_eq!(p.live(), first, "once only");
+    }
+
+    fn mesh_run(continuous: bool) -> EffectRun {
+        EffectRun {
+            duration: 0.0,
+            var: 0.0,
+            auto_delete: false,
+            per_metre: 0.0,
+            mesh: Some(MeshRun {
+                density: 4.0,
+                shape: 0,
+                use_invisible: false,
+                continuous,
+                box_lower: 0.0,
+                box_upper: 0.0,
+            }),
+        }
+    }
+
+    #[test]
+    fn an_objects_density_scale_multiplies_its_mesh_density() {
+        let surface = Surface {
+            shown: (quad(), Some((Vec3::ZERO, Vec3::ONE))),
+            all: (quad(), Some((Vec3::ZERO, Vec3::ONE))),
+        };
+        let m = mesh_run(true).mesh.unwrap();
+        // ParticlesPerSqMeter 4 x ParticlesPerSqMeterScale 0.5.
+        let half = surface.source(&m, 0.5).unwrap();
+        assert_eq!(half.density, 2.0);
+        assert_eq!(half.count(1.0, &mut || 0.0, 2000), 2);
+        // A scale of 0 (or below) makes it no mesh effect (0x8222FA68).
+        assert!(surface.source(&m, 0.0).is_none());
+        assert!(surface.source(&m, -1.0).is_none());
+        // Without a record the scale is 1.
+        let tweaks: HashMap<(u32, u32), f32> = [((9, 7), 0.25), ((9, 8), 0.0)].into();
+        assert_eq!(density_scale(&tweaks, 9, 7), 0.25);
+        assert_eq!(density_scale(&tweaks, 9, 8), 0.0, "per effect");
+        assert_eq!(density_scale(&tweaks, 10, 7), 1.0);
+    }
+
+    #[test]
+    fn a_strength_of_zero_stops_a_mesh_effect_giving_off() {
+        let lib = library(burst());
+        let mut p = Particles::default();
+        let source = std::sync::Arc::new(MeshSource::triangles(&quad(), 4.0, true));
+        assert!(p.spawn_mesh(
+            &lib,
+            7,
+            (Vec3::ZERO, Quat::IDENTITY),
+            mesh_run(true),
+            source
+        ));
+        p.attach(0, 3, (Vec3::ZERO, Quat::IDENTITY));
+        assert_eq!(p.set_strength(3, &|e| e == 7, 0.0), 1);
+        p.step(&lib, 1.0 / 60.0);
+        assert_eq!(p.live(), 0, "density x strength 0");
+        assert_eq!(p.set_strength(3, &|e| e == 7, 1.0), 1);
+        // The next 360 frame (two 60 Hz steps on, [`MESH_FRAME`]).
+        p.step(&lib, 1.0 / 60.0);
+        p.step(&lib, 1.0 / 60.0);
+        assert_eq!(p.live(), 4, "back on at full density");
+        // Another owner's is left alone.
+        assert_eq!(p.set_strength(4, &|_| true, 0.0), 0);
+    }
+
+    #[test]
+    fn a_held_mesh_effect_keeps_one_instance_and_its_once_only_cover() {
+        let lib = library(burst());
+        let mut p = Particles::default();
+        let source = std::sync::Arc::new(MeshSource::triangles(&quad(), 4.0, false));
+        let place = (Vec3::ZERO, Quat::IDENTITY);
+        assert!(p.hold_mesh(&lib, 11, 7, place, mesh_run(false), source.clone()));
+        p.step(&lib, 1.0 / 60.0);
+        assert_eq!(p.live(), 4);
+        // Asked again: the same one, not covering the surface again.
+        assert!(p.hold_mesh(&lib, 11, 7, place, mesh_run(false), source.clone()));
+        assert_eq!(p.running(), 1);
+        p.step(&lib, 1.0 / 60.0);
+        assert_eq!(p.live(), 4, "once only, not restarted by holding");
+        // No longer asked for: it ends once its particles are gone.
+        for _ in 0..(60.0 * (HOLD + 30.0)) as usize {
+            p.step(&lib, 1.0 / 60.0);
+        }
+        assert_eq!(p.running(), 0, "goes once its source stops asking");
+    }
+
+    #[test]
+    fn holding_never_keeps_a_self_deleting_mesh_effect_past_its_run() {
+        let lib = library(burst());
+        let mut p = Particles::default();
+        let source = std::sync::Arc::new(MeshSource::triangles(&quad(), 4.0, true));
+        let place = (Vec3::ZERO, Quat::IDENTITY);
+        // 2 s with AutoDelete (the vehicle fires: 15 s give or take 5).
+        let mut run = mesh_run(true);
+        run.duration = 2.0;
+        run.auto_delete = true;
+        let dt = 1.0 / 60.0;
+        let mut gave_late = 0;
+        let mut restarted = false;
+        for f in 0..(60 * 8) {
+            assert!(p.hold_mesh(&lib, 21, 7, place, run, source.clone()));
+            let before = p.live();
+            p.step(&lib, dt);
+            if f > 60 * 3 && p.live() > before {
+                gave_late += 1;
+            }
+            restarted |= *p.started.get(&7).unwrap_or(&0) > 1;
+        }
+        assert_eq!(gave_late, 0, "no emission past its run while held");
+        assert!(!restarted, "not started again while still asked for");
+        // Its source stops asking: after HOLD it may start afresh.
+        for _ in 0..(60.0 * (HOLD + 2.0)) as usize {
+            p.step(&lib, dt);
+        }
+        assert!(p.hold_mesh(&lib, 21, 7, place, run, source));
+        assert_eq!(p.started.get(&7), Some(&2));
+    }
+
+    #[test]
+    fn a_held_continuous_mesh_effect_gives_off_while_asked_for() {
+        let lib = library(burst());
+        let mut p = Particles::default();
+        let source = std::sync::Arc::new(MeshSource::triangles(&quad(), 4.0, true));
+        let place = (Vec3::ZERO, Quat::IDENTITY);
+        assert!(p.hold_mesh(&lib, 12, 7, place, mesh_run(true), source.clone()));
+        for _ in 0..4 {
+            p.step(&lib, 1.0 / 60.0);
+        }
+        // Once a 360 frame (1/30 s): every other 60 Hz step.
+        assert_eq!(p.live(), 8, "every 360 frame while held");
+        // At 30 Hz, every step.
+        let mut q = Particles::default();
+        assert!(q.hold_mesh(&lib, 12, 7, place, mesh_run(true), source));
+        q.step(&lib, MESH_FRAME);
+        q.step(&lib, MESH_FRAME);
+        assert_eq!(q.live(), 8);
+    }
+
+    #[test]
+    fn a_position_only_effect_keeps_its_turn_as_its_owner_turns() {
+        let mut lib = library(burst());
+        let mut p = Particles::default();
+        let turned = Quat::from_rotation_z(std::f32::consts::PI);
+        let local = (Vec3::X, Quat::IDENTITY);
+        p.spawn(&lib, 7, Vec3::ZERO, 10.0, 1.0);
+        p.attach(0, 1, local);
+        p.follow(&|_| Some((Vec3::ZERO, turned)));
+        assert!(
+            p.instances[0].turn.angle_between(turned) < 1e-5,
+            "whole transform"
+        );
+        if let Some(spec) = lib.effects.get_mut(&7) {
+            spec.position_only = true;
+        }
+        p.spawn(&lib, 7, Vec3::ZERO, 10.0, 1.0);
+        p.attach(1, 1, local);
+        p.follow(&|_| Some((Vec3::Y, turned)));
+        // Moved with the owner, its place on it turned with it...
+        assert!((p.instances[1].at - (Vec3::Y - Vec3::X)).length() < 1e-5);
+        // ...but its own turn kept.
+        assert_eq!(p.instances[1].turn, Quat::IDENTITY);
+    }
+
+    #[test]
+    fn a_position_only_mesh_effect_still_gives_off_over_its_turned_owner() {
+        let mut lib = library(burst());
+        if let Some(spec) = lib.effects.get_mut(&7) {
+            spec.position_only = true;
+        }
+        let mut p = Particles::default();
+        let source = std::sync::Arc::new(MeshSource::triangles(&quad(), 4.0, true));
+        assert!(p.spawn_mesh(
+            &lib,
+            7,
+            (Vec3::ZERO, Quat::IDENTITY),
+            mesh_run(true),
+            source
+        ));
+        p.attach(0, 1, (Vec3::ZERO, Quat::IDENTITY));
+        // The owner rolled onto its side: the quad (in x-z) stands in x-y.
+        let rolled = Quat::from_rotation_x(std::f32::consts::FRAC_PI_2);
+        p.follow(&|_| Some((Vec3::ZERO, rolled)));
+        assert_eq!(p.instances[0].turn, Quat::IDENTITY, "its own turn kept");
+        p.step(&lib, 1.0 / 60.0);
+        assert_eq!(p.live(), 4);
+        for q in p.positions() {
+            assert!(q.z.abs() < 1e-4 && q.y <= 1e-4, "on the turned face: {q}");
+        }
+    }
+
+    #[test]
+    fn a_held_mesh_effect_with_no_run_time_still_ends_at_one_second() {
+        let lib = library(burst());
+        let mut p = Particles::default();
+        let source = std::sync::Arc::new(MeshSource::triangles(&quad(), 4.0, true));
+        let place = (Vec3::ZERO, Quat::IDENTITY);
+        let dt = 1.0 / 60.0;
+        let mut later = 0;
+        for f in 0..240 {
+            assert!(p.hold_mesh(&lib, 31, 7, place, mesh_run(true), source.clone()));
+            let before = p.live();
+            p.step(&lib, dt);
+            if (f as f32) * dt > ZERO_RUN + 2.0 * dt {
+                later += p.live().saturating_sub(before);
+            }
+        }
+        assert_eq!(later, 0, "holding doesn't lift the 1 s");
+    }
+
+    #[test]
+    fn a_mesh_effect_with_no_run_time_gives_off_for_its_first_second() {
+        let lib = library(burst());
+        let mut p = Particles::default();
+        let source = std::sync::Arc::new(MeshSource::triangles(&quad(), 4.0, true));
+        // `Duration` 0, no `AutoDelete` (the collapse cover dust).
+        let run = mesh_run(true);
+        assert!(p.spawn_mesh(&lib, 7, (Vec3::ZERO, Quat::IDENTITY), run, source));
+        let dt = 1.0 / 60.0;
+        let (mut first, mut later) = (0, 0);
+        for f in 0..180 {
+            let before = p.live();
+            p.step(&lib, dt);
+            let gave = p.live().saturating_sub(before);
+            if (f as f32) * dt < ZERO_RUN - dt {
+                first += gave;
+            } else if (f as f32) * dt > ZERO_RUN + dt {
+                later += gave;
+            }
+        }
+        assert!(first > 0, "gives off in its first second");
+        assert_eq!(later, 0, "and no longer");
     }
 
     #[test]

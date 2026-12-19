@@ -1605,6 +1605,10 @@ pub struct StateFx {
     pub state: u32,
     pub effect: u32,
     pub at: Option<Vec3>,
+    /// The hardpoint its `StartEmitter` names, by the node's name hash (0
+    /// for a locator the model lacks): a mesh effect gives off over the
+    /// model under it (0x8222FA68).
+    pub hardpoint: u32,
 }
 
 impl StateFx {
@@ -1636,6 +1640,10 @@ impl StateFx {
                         .ok()
                         .and_then(|n| model.node_to_model(n))
                         .map(|m| m.w_axis.truncate()),
+                    hardpoint: at
+                        .ok()
+                        .and_then(|n| model.nodes.get(usize::from(n)))
+                        .map_or(0, |n| n.name_hash),
                 })
             })
             .collect()

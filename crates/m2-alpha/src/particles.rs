@@ -25,7 +25,7 @@ use anyhow::Context as _;
 use m2_assets::effect::ATLAS_TEXTURE;
 use m2_engine::AssetSource;
 use m2_engine::model::{MaterialCache, upload_texture};
-use m2_engine::particles::{HOLD, Library, Particles, Sprite};
+use m2_engine::particles::{HOLD, Library, Particles, Sprite, density_scale};
 use m2_engine::world::Templates;
 use m2_math::glam::{Mat4, Quat, Vec3};
 use m2_render::{
@@ -165,6 +165,22 @@ fn effect_end(templates: &Templates, id: u32, draw: f32) -> EffectEnd {
     }
 }
 
+/// The name hash a `RedEffectTweak` record names the effect by: from the
+/// 360 code (0x8222FA68) and the data, the record's `Name` holds the name
+/// hash the effect template was asked for by (`fx_CollapseBitsShortSmoke`
+/// ee68cdd6), not the hash of the effect asset it shows, nor a distance
+/// stand-in's; 0 (no record) for an id without a name.
+fn tweak_name(templates: &Templates, asked: &FxTemplate) -> u32 {
+    match asked {
+        FxTemplate::Hash(h) => *h,
+        FxTemplate::Name(n) => m2_assets::name_hash(n),
+        FxTemplate::Id(id) => templates
+            .names
+            .get(id)
+            .map_or(0, |n| m2_assets::name_hash(n)),
+    }
+}
+
 impl ParticleDraw {
     /// Reads every effect and the atlas, and uploads the atlas.
     pub fn load(
@@ -175,6 +191,7 @@ impl ParticleDraw {
     ) -> anyhow::Result<Self> {
         let mut lib = Library::load(source, templates.effects.clone()).context("effects")?;
         lib.runs = templates.effect_runs.clone();
+        lib.tweaks = templates.effect_tweaks.clone();
         let atlas = source
             .texture(ATLAS_TEXTURE, 2048)
             .context("the particle atlas")?;
@@ -381,6 +398,8 @@ impl ParticleDraw {
                 );
             }
             let effects = if again { Vec::new() } else { effects };
+            // The name a `RedEffectTweak` record finds this effect by.
+            let tweak_name = tweak_name(templates, &fx.template);
             for (k, h) in effects.into_iter().enumerate() {
                 // Each as long as its template says (`RedEffectComponent`).
                 let run = shown.and_then(|id| self.lib.run(id, k));
@@ -389,13 +408,18 @@ impl ParticleDraw {
                 // it was started on an object (0x8222FA68): placed with the
                 // object, riding on it.
                 let mesh = run.and_then(|r| Some((r, r.mesh?))).and_then(|(r, m)| {
-                    let (surface, place) = fx.surface.as_ref()?;
-                    Some((r, surface.source(&m)?, *place))
+                    let (surface, place, owner_template) = fx.surface.as_ref()?;
+                    // The object's scale for this effect (`RedEffectTweak`).
+                    let scale = density_scale(&self.lib.tweaks, *owner_template, tweak_name);
+                    Some((r, surface.source(&m, scale)?, *place))
                 });
                 if let Some((run, source, place)) = mesh {
                     if first && k == 0 {
                         eprintln!(
-                            "particles: {label} gives off over its object: {} {}",
+                            "particles: {label} gives off over its object{}: {} {}",
+                            fx.part_mesh
+                                .map(|(_, node)| format!(" under node {node:08x}"))
+                                .unwrap_or_default(),
                             source.faces.len(),
                             if source.boxed {
                                 "box sides"
@@ -404,8 +428,13 @@ impl ParticleDraw {
                             }
                         );
                     }
-                    self.sim
-                        .spawn_mesh(&self.lib, h, place, run, std::sync::Arc::new(source));
+                    // A source that keeps asking (a vehicle's part state)
+                    // keeps one going, with its surface as it now stands.
+                    let source = std::sync::Arc::new(source);
+                    match hold {
+                        Some(key) => self.sim.hold_mesh(&self.lib, key, h, place, run, source),
+                        None => self.sim.spawn_mesh(&self.lib, h, place, run, source),
+                    };
                     if let Some((owner, _, _)) = fx.owner {
                         self.sim.attach(before, owner, (Vec3::ZERO, Quat::IDENTITY));
                         if let FxTemplate::Hash(t) = fx.template {
@@ -895,6 +924,7 @@ pub fn back_blast_check(install: &m2_engine::Install) -> anyhow::Result<bool> {
                 turn: fx_turn(dir),
                 owner: None,
                 surface: None,
+                part_mesh: None,
             }],
             &templates,
         );
@@ -1079,6 +1109,29 @@ fn explosion_effects(lib: &Library, templates: &Templates) -> HashMap<u32, Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A `RedEffectTweak` record names the effect template, not the effect
+    /// asset it shows: the scale is found by the template's name hash.
+    #[test]
+    fn a_tweak_is_found_by_the_effect_templates_name_not_its_asset() {
+        let templates = Templates {
+            names: [(40, "fx_test_smoke".to_owned())].into(),
+            ..Templates::default()
+        };
+        let by_name = m2_assets::name_hash("fx_test_smoke");
+        // The effect asset it shows has a hash of its own.
+        let asset = 0x1234_5678;
+        assert_ne!(by_name, asset);
+        let tweaks: std::collections::HashMap<(u32, u32), f32> = [((7, by_name), 0.5)].into();
+        let name = tweak_name(&templates, &FxTemplate::Id(40));
+        assert_eq!(name, by_name);
+        assert_eq!(density_scale(&tweaks, 7, name), 0.5);
+        assert_eq!(density_scale(&tweaks, 7, asset), 1.0);
+        // Asked for by hash: that hash, whatever stand-in is shown.
+        assert_eq!(tweak_name(&templates, &FxTemplate::Hash(by_name)), by_name);
+        // An id without a name finds no record, not a stand-in's.
+        assert_eq!(tweak_name(&templates, &FxTemplate::Id(41)), 0);
+    }
 
     /// An explosion's effects are its own and its stand-ins'; one that a
     /// fire shows too tells nothing.

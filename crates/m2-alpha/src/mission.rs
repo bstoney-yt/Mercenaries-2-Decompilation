@@ -10300,6 +10300,7 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
                 game.scene.props.hardpoint(*guid, *hardpoint)
             {
                 let scene = &mut game.scene;
+                let template = scene.props.get(*guid).map_or(0, |(p, _)| p.template);
                 let surface = scene.props.get(*guid).map(|(p, _)| p.model).and_then(|m| {
                     let hidden = scene.props.hidden_now(*guid)?;
                     let data = scene.source.as_mut()?.model(m).ok()?;
@@ -10320,7 +10321,8 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
                     owner: Some((owner, local, turn)),
                     // Its prop's surface under the hardpoint, for a
                     // template that gives off over it (0x8222FA68).
-                    surface: surface.map(|s| (s, (place, rotation))),
+                    surface: surface.map(|s| (s, (place, rotation), template)),
+                    part_mesh: None,
                 });
             } else {
                 eprintln!(
