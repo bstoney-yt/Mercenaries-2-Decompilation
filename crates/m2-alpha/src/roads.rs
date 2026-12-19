@@ -69,6 +69,9 @@ const ARRIVE: f32 = 6.0;
 /// Or once gone past it, this near (Invented: wide enough for a car that
 /// ran a lane's width or two wide of it).
 const PASSED: f32 = 20.0;
+/// A junction this near a dynamic-road piece is a joint along it, metres
+/// (check set-up; invented).
+const JOINT: f32 = 15.0;
 /// A road's end meets a junction's port this near, metres.
 const PORT: f32 = 8.0;
 /// Top speed when the template gives none, m/s.
@@ -342,6 +345,12 @@ impl RoadTraffic {
                 j.arms
                     .iter()
                     .any(|(r, _)| !roads.contains(r) && !self.dynamic.contains_key(r))
+            })
+            // Nor the joints that stand where a piece does.
+            .filter(|j| {
+                self.dynamic
+                    .values()
+                    .all(|p| flat(p.at - j.at).length() > JOINT)
             })
             .map(|j| j.at)
             .collect()
