@@ -7616,6 +7616,94 @@ mod tests {
         assert!(draw(&gps, 0.0).is_empty());
     }
 
+    /// A HUD with no game data: an empty archive, and no scripts.
+    fn bare_hud() -> Thread {
+        // A header alone: no types, blocks, assets or paths.
+        let end = 0x48u32.to_le_bytes();
+        let zero = 0u32.to_le_bytes();
+        let mut wad = [*b"FFCS", 2u32.to_le_bytes(), zero].concat();
+        for chunk in [b"INDX", b"DATA", b"CSUM", b"ASET", b"PTHS"] {
+            wad.extend([*chunk, end, zero].concat());
+        }
+        let path = std::env::temp_dir().join(format!("m2-empty-{}.wad", std::process::id()));
+        std::fs::write(&path, wad).unwrap();
+        let open = || AssetSource::new(BufReader::new(File::open(&path).unwrap())).unwrap();
+        let data = m2_game::mission::GameData::default();
+        let mission = Mission::new(data, "Mattias", [0.0; 3]).unwrap();
+        let movies = Movies {
+            assets: open(),
+            libraries: HashMap::new(),
+            fonts: None,
+        };
+        Thread::new(
+            mission,
+            open(),
+            [None, None],
+            BTreeMap::new(),
+            movies,
+            Mode::Hud,
+        )
+    }
+
+    /// #1639: play's waypoint as the HUD runs it: on the minimap, and gone
+    /// once the scripts clear the GPS, play's or the HUD's own.
+    #[test]
+    fn the_hud_draws_the_waypoint_and_forgets_it_when_the_scripts_clear_it() {
+        let mut backend = m2_render::NullBackend::new();
+        let scene = crate::scene::Scene::new(&mut backend).unwrap();
+        let camera = crate::camera::FlyCamera::looking_at(Vec3::ZERO, Vec3::Z);
+        let mut game = Game::new(scene, camera);
+        game.gps_clears = 1;
+        assert_eq!(HudState::of(&mut game).gps_clears, 1);
+
+        let mut hud = bare_hud();
+        let graph = std::sync::Arc::new(crate::gps::tests::corner());
+        let set = HudState {
+            dt: 0.1,
+            road_graph: Some(graph),
+            position: Some([5.0, 0.0, 3.0]),
+            gps_dest: Some([310.0, 290.0]),
+            ..HudState::default()
+        };
+        let draw = |hud: &Thread| {
+            let item = DrawItem::Minimap {
+                widget: 1,
+                rect: [0.0, 0.0, 300.0, 300.0],
+                player: Some([5.0, 0.0, 3.0]),
+                rotation: 0.0,
+                range: Some(150.0),
+            };
+            let (mut out, mut want) = (Vec::new(), Vec::new());
+            hud.prims(&item, &HudState::default(), &mut out, &mut want);
+            let colour = TRAIL.map(|v| f32::from(v) / 255.0);
+            out.iter().filter(|p| p.colour == colour).count()
+        };
+        hud.frame(&set);
+        assert!(draw(&hud) > 0, "no route on the minimap");
+
+        // Play's scripts, through the game's count.
+        let cleared = HudState {
+            gps_dest: None,
+            gps_clears: 1,
+            ..set.clone()
+        };
+        hud.frame(&cleared);
+        assert_eq!(hud.gps.dest(), None);
+        assert_eq!(draw(&hud), 0);
+
+        // The HUD's own scripts.
+        hud.frame(&HudState {
+            gps_clears: 1,
+            ..set.clone()
+        });
+        assert!(hud.gps.dest().is_some());
+        hud.mission
+            .run("Player.ClearGPS(Player.GetLocalPlayer())", "clear")
+            .unwrap();
+        hud.frame(&cleared);
+        assert_eq!(hud.gps.dest(), None);
+    }
+
     /// The map movie's beacon commands reach the GUI as the engine's GPS
     /// destination events, read as `"%d,%d"`.
     #[test]
