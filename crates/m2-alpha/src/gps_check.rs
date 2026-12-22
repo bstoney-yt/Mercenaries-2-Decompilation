@@ -1,10 +1,10 @@
-//! `--gps-check`: her GPS route on the PDA's map, in the game's own HUD
-//! scripts. A made-up road of four points from her to a destination
-//! 300 m east, the destination set before the PDA is open (as a
-//! mission's is), then the PDA opened. The map draws the route's lines
-//! only if they reach it: the 360 sends them to the PDA's own movie,
-//! which passes them to its map, and sends them again every 15 s
-//! (`GameHud`'s `gps_line`). No world and no pictures; its numbers only
+//! `--gps-check`: her GPS route on the PDA's map and the minimap, in the
+//! game's own HUD scripts, a made-up road of four points from her to a
+//! beacon 300 m east. One `PASS` or `FAIL` line for each thing #1639 is
+//! about, and one for all. It opens the PDA, has the map's own command
+//! set the beacon (`destinationMarker`, taken where the movie's are: the
+//! button's press itself is not played), shuts the PDA, opens it again
+//! and clears the beacon. No world and no pictures; its numbers only
 //! measure.
 
 use std::sync::Arc;
@@ -23,9 +23,9 @@ const LOAD: u32 = 600;
 /// Where she is, and the destination: 300 m east of her.
 const HER: [f32; 3] = [2300.0, 20.0, 900.0];
 const DEST: [f32; 2] = [2600.0, 900.0];
-/// How long the map is watched once the PDA is open: one wait of the
-/// GPS step's (15 s) and a second.
-const WATCH: f32 = 16.0;
+/// The longest the map may take to draw the lines once the PDA is open,
+/// seconds (under the GPS step's own 15; the movie and its map load in it).
+const SOON: f32 = 5.0;
 
 /// The made-up road: two junctions, one road between them that bends.
 fn road() -> RoadGraph {
@@ -86,25 +86,94 @@ pub fn run(install: &Install) -> bool {
     route.update(&graph, HER.into(), to);
     let lines = route.trail.lines([HER[0], HER[2]]).len();
 
+    // Until the map draws `want` lines, at most `SOON`.
+    let wait = |hud: &mut GameHud, state: &HudState, want: usize| {
+        let mut t = 0.0;
+        while t < SOON {
+            play(hud, state, 0.5);
+            t += 0.5;
+            if hud.pda_marks().gps_lines == want {
+                return Some(t);
+            }
+        }
+        None
+    };
+    let mut ok = lines > 0;
+    let mut say = |what: &str, passed: bool, seen: String| {
+        ok &= passed;
+        let word = if passed { "PASS" } else { "FAIL" };
+        eprintln!("gps-check: {what}: {word}: {seen}");
+    };
+
+    // A destination there before the PDA is, as a mission's.
     state.gps_dest = Some(DEST);
     play(&mut hud, &state, 1.0);
+    state.gps_dest = None;
     state.support.pda = true;
-    let mut first = None;
-    let mut drawn = 0;
-    let mut t = 0.0;
-    while t < WATCH {
-        play(&mut hud, &state, 0.5);
-        t += 0.5;
-        drawn = hud.pda_marks().gps_lines;
-        if drawn > 0 && first.is_none() {
-            first = Some(t);
-        }
-    }
-    let ok = lines > 0 && drawn == lines;
-    eprintln!(
-        "gps-check: {}: the route makes {lines} lines; the map draws {drawn} \
-         (first {first:?} s after the PDA opened)",
-        if ok { "PASS" } else { "FAIL" }
+    let t = wait(&mut hud, &state, lines);
+    say(
+        "route on the opened map",
+        t.is_some(),
+        format!("{lines} lines after {t:?} s"),
     );
+
+    // Cleared and set again by the map's own commands.
+    let command = |hud: &mut GameHud, state: &mut HudState, name: &str| {
+        let arg = format!("{},{}", DEST[0], DEST[1]);
+        state.map_commands = vec![(name.into(), arg)];
+        play(hud, state, DT * 1.5);
+        state.map_commands.clear();
+    };
+    command(&mut hud, &mut state, "removeDestinationMarker");
+    let t = wait(&mut hud, &state, 0);
+    say(
+        "the map's clear",
+        t.is_some(),
+        format!("no lines after {t:?} s"),
+    );
+    command(&mut hud, &mut state, "destinationMarker");
+    let t = wait(&mut hud, &state, lines);
+    say(
+        "the map's beacon",
+        t.is_some(),
+        format!("{lines} lines after {t:?} s"),
+    );
+    let set = hud.pda_marks().beacon;
+
+    state.support.pda = false;
+    play(&mut hud, &state, 3.0);
+    let n = hud.route_drawn();
+    say(
+        "route on the minimap, PDA shut",
+        n > 0,
+        format!("{n} pieces"),
+    );
+
+    state.support.pda = true;
+    let t = wait(&mut hud, &state, lines);
+    say(
+        "route on the map opened again",
+        t.is_some(),
+        format!("{lines} lines after {t:?} s"),
+    );
+    let back = hud.pda_marks().beacon;
+    say(
+        "beacon's icon on the map opened again",
+        back.is_some(),
+        format!("the scripts gave the movie {set:?} as it was set, {back:?} now"),
+    );
+
+    // The scripts' own clearing (`Player.ClearGPS`).
+    state.gps_clears += 1;
+    let t = wait(&mut hud, &state, 0);
+    state.support.pda = false;
+    play(&mut hud, &state, 3.0);
+    let n = hud.route_drawn();
+    say(
+        "Player.ClearGPS",
+        t.is_some() && n == 0,
+        format!("no lines after {t:?} s, {n} pieces on the minimap"),
+    );
+    eprintln!("gps-check: {}", if ok { "PASS" } else { "FAIL" });
     ok
 }

@@ -63,6 +63,7 @@ use crate::binoculars;
 use crate::combat::{Combat, Fired, Picked, Rounds, Weapon};
 use crate::config::Config;
 use crate::game::Game;
+use crate::gps::{Call, Gps};
 use crate::hero::Hero;
 use crate::hijack::GuiCall;
 use crate::support::{self, SupportHud};
@@ -451,22 +452,33 @@ fn action_message(
         .call::<()>((old.map(|o| o.0), new.map(|n| n.0), new.map(|n| n.1.clone())))
 }
 
-/// The map movie's GPS destination commands ([`GPS_DEST`]): whether
-/// `command` was one, sent on to the GUI.
-fn gps_dest(lua: &Lua, command: &str, arg: &str) -> bool {
-    let pos = match command {
-        "destinationMarker" => match parse_pair(arg) {
-            Some(p) => Some(p),
-            None => return false,
-        },
-        "removeDestinationMarker" => None,
-        _ => return false,
-    };
-    let args = pos.map_or((None, None), |[x, z]| (Some(x), Some(z)));
-    lua.load(GPS_DEST)
+/// What the map movie's command `command(arg)` makes her GPS destination
+/// ([`GPS_DEST`]): `Some(None)` clears it, `None` is no such command.
+fn gps_command(command: &str, arg: &str) -> Option<Option<[i32; 2]>> {
+    match command {
+        "destinationMarker" => parse_pair(arg).map(Some),
+        "removeDestinationMarker" => Some(None),
+        _ => None,
+    }
+}
+
+/// Keeps `dest` as her GPS destination (`None`: forgets it) and tells the
+/// GUI ([`GPS_DEST`]). As on the 360, it is kept first, whatever the
+/// scripts make of the event.
+fn set_gps_dest(lua: &Lua, gps: &mut Gps, dest: Option<[i32; 2]>, log: &mut Vec<String>) {
+    gps.set(dest.map(|d| d.map(|v| v as f32)));
+    let args = dest.map_or((None, None), |[x, z]| (Some(x), Some(z)));
+    let told = lua
+        .load(GPS_DEST)
         .set_name("=m2-hud gps destination")
-        .call::<()>(args)
-        .is_ok()
+        .call::<()>(args);
+    log.push(match dest {
+        Some([x, z]) => format!("gps: the beacon set at [{x}, {z}]"),
+        None => "gps: the beacon cleared".to_owned(),
+    });
+    if let Err(e) = told {
+        log.push(format!("gps: the scripts told of the beacon: {e}"));
+    }
 }
 
 /// A script post the HUD hands back: its name and its data's numbers.
@@ -865,6 +877,11 @@ pub struct HudState {
     /// For `--gps-check` only: a GPS destination (x, z), taken as the map's
     /// beacon sets one.
     pub gps_dest: Option<[f32; 2]>,
+    /// For `--gps-check` only: commands taken as the PDA's movie's own
+    /// (`destinationMarker` and its text).
+    pub map_commands: Vec<(String, String)>,
+    /// The scripts' clearings of her GPS so far ([`Game::gps_clears`]).
+    pub gps_clears: u32,
     pub facing: f32,
     /// The radar's objective blips, for the minimap.
     pub blips: Vec<crate::mission::RadarView>,
@@ -1223,6 +1240,7 @@ impl HudState {
             saving: game.save_icon > 0.0,
             hero: Some((game.scene.hero, game.combat.max_hp)),
             road_graph: game.road_graph(),
+            gps_clears: game.gps_clears,
             binoculars: game.walking().and_then(|p| {
                 let scope = p.scope.map(|b| (b.zoom(), true));
                 p.binoculars
@@ -1269,7 +1287,10 @@ impl HudState {
         hurts.extend(later.hurts.iter().copied());
         messages.extend(later.messages.iter().cloned());
         hud_calls.extend(later.hud_calls.iter().cloned());
+        let mut map_commands = std::mem::take(&mut self.map_commands);
+        map_commands.extend(later.map_commands.iter().cloned());
         *self = Self {
+            map_commands,
             dt,
             hurts,
             messages,
@@ -1627,6 +1648,17 @@ impl GameHud {
         self.prims
             .iter()
             .filter(|p| p.texture == Some(hash))
+            .count()
+    }
+
+    /// How many pieces of her GPS route the minimap last drew (for
+    /// `--gps-check`).
+    pub fn route_drawn(&self) -> usize {
+        let colour = TRAIL.map(|v| f32::from(v) / 255.0);
+        let path = Some(name_hash(PATH_TEXTURE));
+        self.prims
+            .iter()
+            .filter(|p| p.texture == path && p.colour == colour)
             .count()
     }
 
@@ -2368,6 +2400,8 @@ struct Told {
     counters_shown: u32,
     /// She was in a vehicle ([`HudState::in_vehicle`]).
     in_vehicle: Option<bool>,
+    /// The clearings of her GPS passed on ([`HudState::gps_clears`]).
+    gps_clears: u32,
     /// The gun box's icon widgets as last logged ([`Thread::gun_box`]).
     gun_box: String,
     /// Her cash as last told, in whole dollars.
@@ -2415,15 +2449,12 @@ const RETICLE_STEP: f32 = 0.002;
 
 struct Thread {
     mission: Mission,
-    /// The GPS destination the map's beacon set (x, z), and her route
-    /// there ([`m2_engine::gps_route`]).
-    gps_dest: Option<[f32; 2]>,
-    gps: m2_engine::gps_route::GpsRoute,
-    /// The destination was cleared: the map's line goes.
-    gps_cleared: bool,
-    /// Seconds until her route is looked at and sent again
-    /// ([`GPS_RESEND`]).
-    gps_wait: f32,
+    /// The GPS destination the map's beacon set, and her route there.
+    gps: Gps,
+    /// The pieces of the route the minimap last drew, for the log.
+    gps_drawn: std::cell::Cell<usize>,
+    /// [`HudState::map_commands`], not yet taken.
+    map_commands: Vec<(String, String)>,
     /// The hero its player was last made ([`HudState::hero`]).
     hero: Option<Hero>,
     assets: AssetSource<BufReader<File>>,
@@ -2646,10 +2677,9 @@ impl Thread {
     ) -> Self {
         Self {
             mission,
-            gps_dest: None,
-            gps: m2_engine::gps_route::GpsRoute::default(),
-            gps_cleared: false,
-            gps_wait: 0.0,
+            gps: Gps::default(),
+            gps_drawn: std::cell::Cell::new(0),
+            map_commands: Vec::new(),
             hero: None,
             assets,
             language,
@@ -2897,12 +2927,15 @@ impl Thread {
             // (`topbar`'s `onMove`/`onDown`, the map's on `_level1`).
             self.mouse(PDA_MOVIES[0], state, &mut log);
         }
-        if let Some(d) = state.gps_dest.filter(|d| self.gps_dest != Some(*d)) {
-            self.gps_dest = Some(d);
-            self.gps = m2_engine::gps_route::GpsRoute::default();
-            self.gps_wait = 0.0;
+        if let Some(d) = state.gps_dest.filter(|d| self.gps.dest() != Some(*d)) {
+            self.gps.set(Some(d));
+        }
+        if state.gps_clears != self.told.gps_clears {
+            self.told.gps_clears = state.gps_clears;
+            set_gps_dest(self.mission.lua(), &mut self.gps, None, &mut log);
         }
         self.gps_line(state, &mut log);
+        self.map_commands.clone_from(&state.map_commands);
         self.play_flash(dt, &mut log);
         self.pause_answers(&mut log);
         let Some(screen) = gui_runtime::screen(self.mission.lua()) else {
@@ -2970,6 +3003,12 @@ impl Thread {
                 Command::Music(cue) => {
                     log.push(format!("pause: the scripts' score {cue:?}"));
                     self.pause_native.music(cue);
+                }
+                // `Player.ClearGPS` from the HUD's own scripts.
+                Command::Ported(m2_game::ported_player::PortedCommand::ClearGps)
+                    if self.gps.dest().is_some() =>
+                {
+                    set_gps_dest(self.mission.lua(), &mut self.gps, None, &mut log);
                 }
                 _ => {}
             }
@@ -3812,6 +3851,11 @@ impl Thread {
                 continue;
             }
             log.push(format!("flash {}: {name}({} args)", m.swf, args.len()));
+            // Her beacon's icon is the scripts' to put back on a map
+            // opened again: what they say of it.
+            if crate::pda_map::is_beacon(&args) {
+                log.push(format!("gps: the beacon's icon: {name} {args:?}"));
+            }
             m.rt.call(&name, &args);
         }
         // The keys the scripts send a movie themselves (`SendFlashInput`:
@@ -3894,6 +3938,9 @@ impl Thread {
                 log.push(format!("flash {}: {line}", m.swf));
             }
             commands.extend(m.rt.take_commands().into_iter().map(|c| (id, c)));
+            if m.swf == PDA_MOVIES[0] {
+                commands.extend(self.map_commands.drain(..).map(|c| (id, c)));
+            }
         }
         {
             let movies = self.movies.borrow();
@@ -3904,6 +3951,7 @@ impl Thread {
             }
         }
         for (id, (command, arg)) in commands {
+            let gps = gps_command(&command, &arg).filter(|_| self.mode != Mode::Shell);
             let character = self.native.character();
             let heard = match character {
                 Some(who) if self.mode == Mode::Shell && command == "newGame" => {
@@ -3916,16 +3964,18 @@ impl Thread {
             };
             match heard {
                 Ok(true) => {}
-                Ok(false) if self.mode != Mode::Shell && gps_dest(lua, &command, &arg) => {
+                Ok(false) if gps.is_some() => {
                     log.push(format!(
                         "flash: widget {id}: {command}({arg}): the GPS beacon"
                     ));
-                    self.gps_dest = parse_pair(&arg)
-                        .filter(|_| command == "destinationMarker")
-                        .map(|[x, z]| [x as f32, z as f32]);
-                    self.gps = m2_engine::gps_route::GpsRoute::default();
-                    self.gps_cleared = self.gps_dest.is_none();
-                    self.gps_wait = 0.0;
+                    set_gps_dest(lua, &mut self.gps, gps.flatten(), log);
+                    // What the HUD's own scripts last put on the minimap:
+                    // its blips are drawn from the contracts' (not these).
+                    for (_, w) in screen.borrow().widgets() {
+                        if let Some(a) = w.minimap_calls.get("MinimapAddObjective") {
+                            log.push(format!("gps: the HUD's scripts' last minimap blip: {a:?}"));
+                        }
+                    }
                 }
                 Ok(false) => {
                     log.push(format!(
@@ -3942,67 +3992,36 @@ impl Thread {
         }
     }
 
-    /// Her GPS route to the beacon, to the PDA's movie. From the 360 code:
-    /// the GPS step (0x82439930) works the route out (0x8243E780,
-    /// searched along the roads again once she or the beacon has moved
-    /// 1 m, [`m2_engine::gps_route`]), then sends it whole (0x82260278 ->
-    /// 0x82388870) to the PDA widget's own movie, `topbar` (the widget at
-    /// +900, a Flash one): `ClearGPS` (0x820D2688), then an `AddGPSLine`
-    /// (0x820DAD18) per line, which `topbar` passes on to its map on
-    /// `_level1`; then it waits [`GPS_RESEND`] and does it again, so a map
-    /// loaded since gets the line. A cleared beacon's line goes. The port
-    /// drops the movie while the PDA is closed: a sending then due waits
-    /// for the map to be loaded again ([`gps_due`]).
+    /// Her GPS step ([`crate::gps`]): the route to the beacon worked out,
+    /// and sent to the PDA's movie, `topbar`, when it is to be.
     fn gps_line(&mut self, state: &HudState, log: &mut Vec<String>) {
-        let mut calls: Vec<Vec<avm1::Value>> = Vec::new();
-        if std::mem::take(&mut self.gps_cleared) {
-            calls.push(Vec::new());
-        }
-        // The map is `topbar`'s `_level1`.
-        let map_loaded = self
+        let pda = gui_runtime::screen(self.mission.lua()).and_then(|s| s.borrow().pda_widget);
+        let mut movie = self
             .flash
-            .values_mut()
-            .find(|m| m.swf == PDA_MOVIES[0])
-            .is_some_and(|m| m.rt.level(1).is_some());
-        let due = gps_due(&mut self.gps_wait, state.dt as f32, map_loaded);
-        if let (Some([x, z]), Some(graph), Some(at), true) =
-            (self.gps_dest, &state.road_graph, state.position, due)
-        {
-            self.gps_wait = GPS_RESEND;
-            let to = m2_math::glam::Vec3::new(x, 0.0, z);
-            self.gps.update(graph, at.into(), to);
-            {
-                calls.push(Vec::new());
-                let lines = self.gps.trail.lines([at[0], at[2]]);
-                log.push(format!(
-                    "gps: route of {} points, {} lines to the map",
-                    self.gps.trail.points.len(),
-                    lines.len()
-                ));
-                for (first, [x1, z1, x2, z2]) in lines {
-                    calls.push(vec![
-                        avm1::Value::Bool(first),
-                        avm1::Value::Number(x1.into()),
-                        avm1::Value::Number(z1.into()),
-                        avm1::Value::Number(x2.into()),
-                        avm1::Value::Number(z2.into()),
-                    ]);
-                }
-            }
-        }
-        if calls.is_empty() {
-            return;
-        }
-        let Some(m) = self.flash.values_mut().find(|m| m.swf == PDA_MOVIES[0]) else {
+            .iter_mut()
+            .find(|(_, m)| m.swf == PDA_MOVIES[0])
+            .map(|(&id, m)| (id, m));
+        let frame = crate::gps::Frame {
+            dt: state.dt as f32,
+            graph: state.road_graph.as_deref(),
+            her: state.position,
+            pda: pda.and(movie.as_ref()).map(|(id, m)| (*id, m.restarts)),
+            // The map is `topbar`'s `_level1`.
+            map: movie.as_mut().is_some_and(|(_, m)| m.rt.level(1).is_some()),
+        };
+        let calls = self.gps.step(&frame, log);
+        let Some((_, m)) = movie else {
             return;
         };
-        for args in calls {
-            let name = if args.is_empty() {
-                "ClearGPS"
-            } else {
-                "AddGPSLine"
+        for call in calls {
+            match call {
+                Call::Clear => m.rt.call("ClearGPS", &[]),
+                Call::Line(first, ends) => {
+                    let mut args = vec![avm1::Value::Bool(first)];
+                    args.extend(ends.map(|v| avm1::Value::Number(v.into())));
+                    m.rt.call("AddGPSLine", &args)
+                }
             };
-            m.rt.call(name, &args);
         }
     }
 
@@ -5129,7 +5148,20 @@ impl Thread {
                         heading: *rotation,
                         range: range.unwrap_or(DEFAULT_RANGE),
                     };
-                    minimap(&view, state, &self.zones, &self.roads, out, want);
+                    let trail = self.gps.trail([player[0], player[2]]);
+                    let route = Road::new(trail, true);
+                    let drawn = minimap(&view, state, &self.zones, &self.roads, &route, out, want);
+                    if (drawn > 0) != (self.gps_drawn.replace(drawn) > 0) {
+                        eprintln!(
+                            "gps: the minimap draws {drawn} pieces of the route's {} points, \
+                             {:.0} m to the rim, her at [{:.0}, {:.0}], heading {:.0}",
+                            route.points.len(),
+                            view.range,
+                            player[0],
+                            player[2],
+                            view.heading
+                        );
+                    }
                 }
             }
             DrawItem::Flash { widget, rect, .. } => {
@@ -5695,19 +5727,6 @@ const PDA_DIM: f32 = 0.85;
 /// (`topbar.gfx`), then its map screen (`map.gfx`), the first screen it
 /// opens on.
 const PDA_MOVIES: [&str; 2] = ["topbar", "map"];
-/// Seconds between the GPS step's sendings of her route to the PDA's
-/// movie (0x820B7B44, 15.0: the wait the step 0x82439930 sets after
-/// sending, then counts down).
-const GPS_RESEND: f32 = 15.0;
-
-/// Counts the wait to the next sending of the GPS route down by `dt`;
-/// whether one is due. With no map loaded there is nothing to send to, and
-/// a due sending stays due rather than starting another wait, so the map
-/// gets the line as it comes back.
-fn gps_due(wait: &mut f32, dt: f32, map_loaded: bool) -> bool {
-    *wait -= dt;
-    map_loaded && *wait < 0.0
-}
 
 /// Flash movies the HUD draws natively instead.
 const NATIVE_MOVIES: [&str; 1] = ["minimap"];
@@ -6102,18 +6121,24 @@ fn map_uv([x, z]: [f32; 2]) -> [f32; 2] {
     [(ISLAND / 2.0 - x) / ISLAND, (ISLAND / 2.0 - z) / ISLAND]
 }
 
+/// The GPS route's colour on the minimap (RGBA), and it is as wide as a
+/// paved road. **Invented:** the 360 draws the trail there (0x82388DC0),
+/// but what colour, how wide and between which layers is not traced.
+const TRAIL: [u8; 4] = [255, 160, 0, 255];
+
 /// The minimap's quads: the radar's backdrop with north on its rim, the
 /// island's map round her in the circle, the zones of the radar's movie,
-/// the roads over it, the objective markers (at the rim when farther) and
-/// her marker.
+/// the roads over it, her GPS `route`, the objective markers (at the rim
+/// when farther) and her marker. How many of them are the route's.
 fn minimap(
     view: &MapView,
     state: &HudState,
     zones: &[Zone],
     roads: &[Road],
+    route: &Road,
     out: &mut Vec<Prim>,
     want: &mut Vec<u32>,
-) {
+) -> usize {
     let [cx, cy] = view.centre();
     let r = view.radius();
     let white = [1.0; 4];
@@ -6150,7 +6175,7 @@ fn minimap(
             clamp: false,
         });
     }
-    road_strokes(view, roads, out, want);
+    road_strokes(view, roads, minimap::ROAD, out, want);
     // The movie's zones over the map (it is laid over the minimap, the
     // same size): its lines one of its 256 pixels across.
     let disc: Vec<[f32; 2]> = (0..SIDES)
@@ -6163,6 +6188,9 @@ fn minimap(
     for zone in zones {
         zone.draw(view, &disc, line, out);
     }
+    let before = out.len();
+    road_strokes(view, std::slice::from_ref(route), TRAIL, out, want);
+    let trail = out.len() - before;
     // Sort 7 drawn first, 1 last (on top), as the game's renderer does.
     let mut blips: Vec<_> = state.blips.iter().collect();
     blips.sort_by_key(|b| std::cmp::Reverse(b.sort));
@@ -6217,6 +6245,7 @@ fn minimap(
         white,
         0.0,
     ));
+    trail
 }
 
 /// A blip with no texture, at `at` (screen), `scale` screen units to the
@@ -6306,7 +6335,7 @@ fn blip_place(view: &MapView, at: Vec3, sticky: bool) -> Option<[f32; 2]> {
     Some([cx + dx * k, cy + dy * k])
 }
 
-/// The roads on the minimap, inside its rim: the paved solid strokes
+/// The roads on the minimap in `colour`, inside its rim: the paved solid strokes
 /// [`PAVED_WIDTH`] of its radius across, the tracks [`ROAD_WIDTH`] and dashed, a [`DASH`] of
 /// road and a [`DASH_GAP`] by turns, counted along each road from its
 /// start.
@@ -6315,10 +6344,16 @@ fn blip_place(view: &MapView, at: Vec3, sticky: bool) -> Option<[f32; 2]> {
 /// [`ROAD_WIDTH`]: minimap::ROAD_WIDTH
 /// [`DASH`]: minimap::DASH
 /// [`DASH_GAP`]: minimap::DASH_GAP
-fn road_strokes(view: &MapView, roads: &[Road], out: &mut Vec<Prim>, want: &mut Vec<u32>) {
+fn road_strokes(
+    view: &MapView,
+    roads: &[Road],
+    colour: [u8; 4],
+    out: &mut Vec<Prim>,
+    want: &mut Vec<u32>,
+) {
     let centre = view.centre();
     let r = view.radius();
-    let colour = minimap::ROAD.map(|v| f32::from(v) / 255.0);
+    let colour = colour.map(|v| f32::from(v) / 255.0);
     let texture = name_hash(PATH_TEXTURE);
     want.push(texture);
     let period = minimap::DASH + minimap::DASH_GAP;
@@ -7278,7 +7313,13 @@ mod tests {
                 range,
             };
             let (mut out, mut want) = (Vec::new(), Vec::new());
-            road_strokes(&view, std::slice::from_ref(&road), &mut out, &mut want);
+            road_strokes(
+                &view,
+                std::slice::from_ref(&road),
+                minimap::ROAD,
+                &mut out,
+                &mut want,
+            );
             assert_eq!(out.len(), 1, "solid: one quad");
             let [a, _, _, d] = out[0].corners;
             (a[0] - d[0]).hypot(a[1] - d[1])
@@ -7387,16 +7428,106 @@ mod tests {
         assert!((x - 2.0).abs() < 1e-5 && y.abs() < 1e-5, "{x} {y}");
     }
 
-    /// The PDA closed as the wait runs out: the sending is not lost with
-    /// the movie, and goes as soon as the map is loaded again (#1639).
+    /// #1639: the engine keeps the destination itself; scripts that break
+    /// on its event do not lose it.
     #[test]
-    fn a_gps_sending_due_with_no_map_waits_for_it() {
-        let mut wait = 1.0;
-        assert!(!gps_due(&mut wait, 2.0, false));
-        assert!(!gps_due(&mut wait, 2.0, false));
-        assert!(gps_due(&mut wait, 0.0, true));
-        wait = GPS_RESEND;
-        assert!(!gps_due(&mut wait, 1.0, true));
+    fn a_waypoint_is_kept_though_the_scripts_break_on_its_event() {
+        let lua = Lua::new();
+        lua.load(
+            "Player = { GetLocalPlayer = function() return 1 end }
+             MrxGui = { SendEvent = function() error('no widget') end }",
+        )
+        .exec()
+        .unwrap();
+        let (mut gps, mut log) = (Gps::default(), Vec::new());
+        let dest = gps_command("destinationMarker", "2788,-384").unwrap();
+        set_gps_dest(&lua, &mut gps, dest, &mut log);
+        assert_eq!(gps.dest(), Some([2788.0, -384.0]));
+        assert!(log.iter().any(|l| l.contains("no widget")), "{log:?}");
+    }
+
+    /// #1639: the minimap draws the route along its roads: turned with
+    /// the camera, cut at the rim, in the world's own coordinates (not the
+    /// PDA map's, moved by 35 and 40), whether her destination shows or
+    /// not. All with the PDA shut.
+    #[test]
+    fn the_minimap_draws_the_route_to_a_waypoint() {
+        use m2_engine::gps_route::{JunctionIn, RoadGraph, RoadIn};
+        // East 100 m, then north 400 m.
+        let road = |entity, ends, points: &[[f32; 2]]| RoadIn {
+            entity,
+            ends,
+            points: points.iter().map(|p| Vec3::new(p[0], 0.0, p[1])).collect(),
+            open: true,
+        };
+        let junction = |entity, [x, z]: [f32; 2], roads: &[u32]| JunctionIn {
+            entity,
+            at: Vec3::new(x, 0.0, z),
+            roads: roads.to_vec(),
+        };
+        let graph = RoadGraph::build(
+            &[
+                road(1, [10, 11], &[[0.0, 0.0], [100.0, 0.0]]),
+                road(2, [11, 12], &[[100.0, 0.0], [100.0, 200.0], [100.0, 400.0]]),
+            ],
+            &[
+                junction(10, [0.0, 0.0], &[1]),
+                junction(11, [100.0, 0.0], &[1, 2]),
+                junction(12, [100.0, 400.0], &[2]),
+            ],
+            &[],
+        );
+        let mut gps = Gps::default();
+        gps.set(Some([120.0, 410.0]));
+        let shut = crate::gps::Frame {
+            dt: 0.1,
+            graph: Some(&graph),
+            her: Some([0.0; 3]),
+            pda: None,
+            map: false,
+        };
+        let mut log = Vec::new();
+        assert!(gps.step(&shut, &mut log).is_empty());
+        let draw = |gps: &Gps, heading: f32| {
+            let view = MapView {
+                rect: [0.0, 0.0, 300.0, 300.0],
+                player: [0.0; 3],
+                heading,
+                range: 150.0,
+            };
+            let route = Road::new(gps.trail([0.0; 2]), true);
+            let (mut out, mut want) = (Vec::new(), Vec::new());
+            let drawn = minimap(
+                &view,
+                &HudState::default(),
+                &[],
+                &[],
+                &route,
+                &mut out,
+                &mut want,
+            );
+            let colour = TRAIL.map(|v| f32::from(v) / 255.0);
+            // Each piece's middle line, whole pixels.
+            let strokes: Vec<[i32; 4]> = out
+                .iter()
+                .filter(|p| p.colour == colour)
+                .map(|p| {
+                    let mid = |a: usize, b: usize, i: usize| {
+                        ((p.corners[a][i] + p.corners[b][i]) / 2.0).round() as i32
+                    };
+                    [mid(0, 3, 0), mid(0, 3, 1), mid(1, 2, 0), mid(1, 2, 1)]
+                })
+                .collect();
+            assert_eq!(drawn, strokes.len());
+            strokes
+        };
+        // A pixel a metre, she at 150, 150. North up, east (+x) is to the
+        // left; the road north is cut where it leaves the disc, 111.8 m up.
+        assert_eq!(draw(&gps, 0.0), [[150, 150, 50, 150], [50, 150, 50, 38]]);
+        // Looking down +x, the first road runs straight up the map.
+        assert_eq!(draw(&gps, 90.0), [[150, 150, 150, 50], [150, 50, 262, 50]]);
+        gps.set(None);
+        assert!(draw(&gps, 0.0).is_empty());
     }
 
     /// The map movie's beacon commands reach the GUI as the engine's GPS
@@ -7416,10 +7547,19 @@ mod tests {
         )
         .exec()
         .unwrap();
-        assert!(gps_dest(&lua, "destinationMarker", "2788,-384"));
-        assert!(gps_dest(&lua, "removeDestinationMarker", "2788,-384"));
-        assert!(!gps_dest(&lua, "destinationMarker", "nowhere"));
-        assert!(!gps_dest(&lua, "TrackBlip", "1"));
+        let (mut gps, mut log) = (Gps::default(), Vec::new());
+        let mut hear = |command, arg| {
+            let dest = gps_command(command, arg)?;
+            set_gps_dest(&lua, &mut gps, dest, &mut log);
+            Some(gps.dest())
+        };
+        assert_eq!(
+            hear("destinationMarker", "2788,-384"),
+            Some(Some([2788.0, -384.0]))
+        );
+        assert_eq!(hear("removeDestinationMarker", "2788,-384"), Some(None));
+        assert_eq!(hear("destinationMarker", "nowhere"), None);
+        assert_eq!(hear("TrackBlip", "1"), None);
         let sent: Vec<String> = lua.globals().get("sent").unwrap();
         assert_eq!(
             sent,
