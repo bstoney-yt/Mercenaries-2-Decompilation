@@ -5150,6 +5150,11 @@ impl MissionLink {
                     Command::Ported(m2_game::ported_player::PortedCommand::ListenerLocked(on)) => {
                         self.listener_locked = *on;
                     }
+                    // Her GPS destination is the HUD's to forget.
+                    Command::Ported(m2_game::ported_player::PortedCommand::ClearGps) => {
+                        eprintln!("gps: the scripts clear her destination");
+                        game.gps_clears += 1;
+                    }
                     Command::Ambience { name, on } => {
                         self.ambiences.push((m2_assets::name_hash(name), *on));
                     }
