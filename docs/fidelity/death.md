@@ -221,19 +221,32 @@ object-death event.
 2. Do not scale damage by difficulty: the 360 game never reads it.
 3. A player riding a vehicle takes no direct damage unless her bit
    0x40000 (component 0x83653E8C) is set.
-4. Port the load reset in order, as listed above. A retry load now
-   sends `Command::LoadReset` ahead of the scripts' load, and
-   `Game::reset_for_load` gives up the pursuit, zeroes the camera's
-   modifiers, puts her out of her seat and survival mode, and drops the
-   rounds in flight and the running effects. Still to do, of the list:
-   - pursuit defaults beyond giving it up (the level times, m2-game's);
-   - the debris manager's hidden list (0x8220A6E8): the alpha hides
-     no dead objects that way. The wrecks' chunks go (the debris
-     manager's pieces, `Debris_Activate` 0x82209B40, pools emptied by
-     0x8220A838). The scripts' spawns go
-     (`ScriptWorld::remove_transients`), and so do the road traffic
-     (0x82265810, `RoadTraffic::remove_for_load`) and the passers-by
-     (0x8226C3C4, `People::remove_walkers`).
+4. Port the load reset in order, as listed above. A retry load sends
+   `Command::LoadReset` ahead of the scripts' load. Done:
+   - `ScriptWorld::reset_for_load`: the pursuit clock's defaults, the
+     heli waves stopped, the AI's goals dropped (the game is told of each, so
+     the orders, routes and paths under way end), the scripts' spawns
+     removed (`ScriptWorld::remove_transients`).
+   - `Game::reset_for_load`: soldiers' fights and patrol vehicles'
+     drives called off, their gunners' foes forgotten and ordered
+     helicopter pilots taken off the controls (Inferred from the agent
+     reset); the pursuit given up, all its cars, helicopters and their
+     riders removed (Inferred: they carry the transients' flag 0x40, and
+     restoring the pursuit's defaults releases them all first); air strikes
+     under way, rounds in flight and thrown designators dropped; road
+     traffic (`RoadTraffic::remove_for_load`), passers-by
+     (`People::remove_walkers`) and the wrecks' chunks removed; camera
+     modifiers zeroed; out of her seat and survival mode; effects
+     dropped.
+
+   Still open, for want of a documented behaviour:
+   - the two flags (0x82F0BF24, 0x82F0BF18);
+   - what an agent's reset (0x822F3A60) clears beyond its fight and goal;
+   - what 0x82236410 restores for factions;
+   - the table reset by 0x821F0558.
+
+   The debris manager's hidden list (0x8220A6E8) has nothing to reset
+   here: the alpha hides no dead objects that way.
 5. In co-op (parked):
    - the 60 s `CoopRevive` hint;
    - the revive and teleport events to `MrxPlayer`;

@@ -494,6 +494,12 @@ pub struct Assaults {
 }
 
 impl Assaults {
+    /// Sends vehicle `i` off after a foe.
+    #[cfg(test)]
+    pub(crate) fn send_off(&mut self, i: usize) {
+        self.out.insert(i, Assault::default());
+    }
+
     /// Whether vehicle `i` is off after a foe, so not on its path.
     pub fn holds(&self, i: usize) -> bool {
         self.out.contains_key(&i)
@@ -640,6 +646,32 @@ impl Assaults {
     }
 }
 
+/// The retry's removal of the pursuits' vehicles, cars and helicopters
+/// alike (from the 360 code: the released pursuit vehicles, 0x82236A94,
+/// and the waves' helicopters, 0x82239B60 and 0x8223AD50, carry the
+/// transients' flag 0x40; inferred: restoring the pursuit's defaults,
+/// 0x82236410, releases them all first). Every vehicle placed for a
+/// pursuit's entity (from [`FIRST_ENTITY`] up) leaves the world and,
+/// keeping its entity, is not placed again. Returns their indices.
+pub fn remove_vehicles_for_load(
+    vehicles: &mut [ParkedVehicle],
+    mut physics: Option<&mut Physics>,
+) -> HashSet<usize> {
+    let mut gone = HashSet::new();
+    for (i, v) in vehicles.iter_mut().enumerate() {
+        if !v.spot.is_some_and(|(e, _, _)| e >= FIRST_ENTITY) {
+            continue;
+        }
+        if let Some(id) = v.id.take()
+            && let Some(physics) = physics.as_deref_mut()
+        {
+            physics.remove_vehicle(id);
+        }
+        gone.insert(i);
+    }
+    gone
+}
+
 /// The pursuit's cars and tanks out, and the road network they come by.
 #[derive(Debug, Default)]
 pub struct Pursuers {
@@ -677,6 +709,18 @@ impl Pursuers {
     /// Whether the scene's vehicle placed for `entity` is one of them.
     pub fn owns(&self, entity: u32) -> bool {
         self.out.iter().any(|p| p.entity == entity)
+    }
+
+    /// A retry load: none are out any more (their vehicles go by
+    /// [`remove_vehicles_for_load`]). The entities go on counting, as the
+    /// removed vehicles keep theirs. Returns how many went.
+    pub fn reset_for_load(&mut self) -> usize {
+        let gone = self.out.len();
+        self.out.clear();
+        self.shots.clear();
+        self.gone.clear();
+        self.boat_run = None;
+        gone
     }
 
     /// How many of `kind` `faction` has out.
@@ -1449,6 +1493,49 @@ mod tests {
     }
 
     use super::*;
+
+    // A retry load: a pursuit's vehicle leaves and keeps its entity; the
+    // island's own stays.
+    #[test]
+    fn a_retry_load_removes_only_the_pursuits_vehicles() {
+        let mut physics = Physics::new();
+        let mut vehicle = |entity: u32| {
+            let spec = crate::npc::tests::tank(Default::default());
+            let id = physics.add_vehicle(&spec, Vec3::Y, 0.0);
+            ParkedVehicle {
+                spec,
+                model: crate::npc::tests::empty_model(),
+                id: Some(id),
+                wrecked: false,
+                guid: None,
+                spot: Some((entity, Vec3::Y, 0.0)),
+                crew: Vec::new(),
+                turret: 0.0,
+                hijack_nodes: Vec::new(),
+                door_turns: Vec::new(),
+                gun: 0.0,
+                aims: Vec::new(),
+                rolled: 0.0,
+                fake_wheels: None,
+                fired: 0,
+                mg_fired: 0,
+                mount_fired: Vec::new(),
+                damage: 0.0,
+                hit: 0.0,
+                parts: None,
+                loose: Vec::new(),
+                debris_thrown: false,
+                gone: false,
+            }
+        };
+        let mut vehicles = vec![vehicle(0x55), vehicle(FIRST_ENTITY)];
+        let body = vehicles[1].id.unwrap();
+        let gone = remove_vehicles_for_load(&mut vehicles, Some(&mut physics));
+        assert_eq!(gone, HashSet::from([1]));
+        assert!(vehicles[0].id.is_some());
+        assert!(vehicles[1].id.is_none() && vehicles[1].spot.is_some());
+        assert!(physics.vehicle_transform(body).is_none());
+    }
 
     #[test]
     fn an_assault_ends_with_its_foe_and_the_vehicle_goes_back_to_its_path() {

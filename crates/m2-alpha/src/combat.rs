@@ -3736,6 +3736,8 @@ impl Combat {
         let n = self.projectiles.len();
         self.projectiles.clear();
         self.tracers.clear();
+        // Designators thrown and lying are transients too (0x82298258).
+        self.thrown.clear();
         n
     }
 
@@ -7850,6 +7852,27 @@ impl Combat {
             .filter(|(_, gun)| gun.slot.who == Some(crate::npc::HER))
             .map(|(&(i, _), _)| i)
             .collect()
+    }
+
+    /// A retry load: no vehicle's gunner has a foe any more, nor anything
+    /// else of its aim (the AI agents are reset, 0x822F8868).
+    pub fn reset_crews(&mut self) {
+        self.crews.clear();
+    }
+
+    /// A slot on her for seat 0 of vehicle 0, and a designator lying.
+    #[cfg(test)]
+    pub(crate) fn leave_for_a_load(&mut self) {
+        let gun = self.crews.entry((0, 0)).or_default();
+        gun.slot.who = Some(crate::npc::HER);
+        gun.at = Some(Vec3::ZERO);
+        self.thrown.push(Thrown {
+            guid: None,
+            at: Vec3::ZERO,
+            velocity: Vec3::ZERO,
+            age: 0.0,
+            settled: true,
+        });
     }
 
     /// The vehicles whose guns have a foe, each with where that foe is

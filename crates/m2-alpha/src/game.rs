@@ -4237,16 +4237,20 @@ impl Game {
 
     /// The world's part of a load, the retry's included, as the 360 does
     /// it before the scripts are handed their data (from the 360 code:
-    /// the reset 0x8230C740, in its order): the pursuit given up
-    /// (0x82236410 restores its defaults), her camera's modifiers zeroed
+    /// the reset 0x8230C740, in its order): the AI's fights and drives
+    /// called off (`AI_ResetForLoad` 0x822F8868; inferred: an agent reset
+    /// is no longer alert or after a foe), the pursuit given up with its
+    /// cars, helicopters and their riders (0x82236410 restores its
+    /// defaults), the air strikes under way (their spawns are transients;
+    /// she keeps the designator in her hand), her camera's modifiers zeroed
     /// (`Camera_ResetModifiers` 0x824BB868), she is put on foot where she
     /// is and out of survival mode (0x822A1280, 0x8243AED8), the rounds in
     /// flight dropped (`World_ClearRemovalList` 0x822975E0) and the
     /// effects with them (the library's reset). The rest is the scripts'
-    /// `LoadSingleton`. The AI agents' reset (0x822F8868), the helicopter
-    /// waves (0x8223B390) and the scripts' spawns among the transients
-    /// (`World_RemoveTransients` 0x82211670) are the script side's
-    /// (`ScriptWorld::reset_for_load`); its removals reach here as
+    /// `LoadSingleton`. The AI's goals, the pursuit clock's defaults, the
+    /// helicopter waves (0x8223B390) and the scripts' spawns among the
+    /// transients (`World_RemoveTransients` 0x82211670) are the script
+    /// side's (`ScriptWorld::reset_for_load`); its removals reach here as
     /// `Command::Remove` ahead of this. The engine's own transients here
     /// go too: the road traffic (made at 0x82265810) and the passers-by
     /// (0x8226C3C4), each marked with flag 0x40 that the transients'
@@ -4261,8 +4265,26 @@ impl Game {
         // The scripts that put it up are gone with the load.
         self.arrival = None;
         self.stopped = false;
+        self.scene.people.stand_down();
+        self.assaults = Default::default();
+        // Or their slots would set the drives going again next frame, and
+        // a removed car's would go on counting against her.
+        self.combat.reset_crews();
         let chased = self.scene.people.pursuit.len();
         self.scene.people.pursuit.clear();
+        let cars_after_her = self.pursuers.reset_for_load();
+        let flown = self.gunships.reset_for_load();
+        let theirs = crate::pursuers::remove_vehicles_for_load(
+            &mut self.scene.vehicles,
+            self.scene.world.as_mut().map(|w| &mut w.physics),
+        );
+        self.scene.riders.retain(|r| !theirs.contains(&r.vehicle));
+        self.combat.pilot_shots.clear();
+        // The jets and their ordnance go; her designator and the tally stay.
+        let strikes = std::mem::take(&mut self.scene.strikes);
+        self.scene.strikes.designator = strikes.designator;
+        self.scene.strikes.went_off = strikes.went_off;
+        self.scene.strikes.first = strikes.first;
         self.support.shake.reset();
         self.support.shake_at.clear();
         self.shake_view = Default::default();
@@ -4303,7 +4325,8 @@ impl Game {
         eprintln!(
             "load reset: {chased} pursuits given up, camera modifiers zeroed, seated {seated}, \
              survival {survival}, {rounds} rounds and {effects} effects dropped, \
-             {cars} road vehicles, {walkers} passers-by and {chunks} debris chunks removed"
+             {cars} road vehicles, {walkers} passers-by and {chunks} debris chunks removed, \
+             {cars_after_her} pursuit cars and {flown} flown helicopters called in"
         );
     }
 
@@ -9900,6 +9923,109 @@ mod tests {
         game.scene.chunks = vec![chunk; 3];
         game.reset_for_load();
         assert!(game.scene.chunks.is_empty());
+    }
+
+    // A retry load: nothing of a pursuit is out and no strike is left
+    // under way, but she keeps her designator.
+    #[test]
+    fn a_retry_load_calls_in_the_pursuit_and_strikes() {
+        use m2_math::glam::Vec3;
+        let mut backend = m2_render::NullBackend::new();
+        let scene = crate::scene::Scene::new(&mut backend).unwrap();
+        let mut game = super::Game::new(
+            scene,
+            crate::camera::FlyCamera::looking_at(Vec3::new(0.0, 5.0, -10.0), Vec3::ZERO),
+        );
+        game.gunships
+            .send("VZ", "heli".into(), Vec3::Y * 50.0, Vec3::ZERO);
+        assert_eq!(game.gunships.out("VZ"), 1);
+        game.gunships.order(9, 1, "heli", true);
+        // A soldier alert, a patrol off after her, its gunner's slot on
+        // her and a designator lying.
+        let rig = crate::npc::tests::rig();
+        let brain = crate::npc::Brain::Post { facing: 0.0 };
+        let mut man = crate::npc::Npc::new(0, &rig, Vec3::ZERO, 0.0, brain, Some(7));
+        man.alert = true;
+        game.scene.people.npcs.push(man);
+        game.assaults.send_off(0);
+        game.combat.leave_for_a_load();
+        // A pursuit's vehicle with a rider, and its pilot's ask to fire.
+        game.scene.vehicles.push(crate::scene::ParkedVehicle {
+            spec: crate::npc::tests::tank(Default::default()),
+            model: crate::npc::tests::empty_model(),
+            id: None,
+            wrecked: false,
+            guid: None,
+            spot: Some((crate::pursuers::FIRST_ENTITY, Vec3::ZERO, 0.0)),
+            crew: Vec::new(),
+            turret: 0.0,
+            hijack_nodes: Vec::new(),
+            door_turns: Vec::new(),
+            gun: 0.0,
+            aims: Vec::new(),
+            rolled: 0.0,
+            fake_wheels: None,
+            fired: 0,
+            mg_fired: 0,
+            mount_fired: Vec::new(),
+            damage: 0.0,
+            hit: 0.0,
+            parts: None,
+            loose: Vec::new(),
+            debris_thrown: false,
+            gone: false,
+        });
+        game.scene.riders.push(crate::hijack::Rider {
+            vehicle: 0,
+            prop: None,
+            guid: None,
+            seat: 0,
+            kind: 0,
+            rig,
+            outfit: Vec::new(),
+            frame: m2_math::glam::Mat4::IDENTITY,
+            body: m2_engine::weapons::SeatedBody::READ,
+            seat_idle: None,
+        });
+        game.combat.pilot_shots.push(crate::gunships::Shot {
+            vehicle: 0,
+            at: Vec3::ZERO,
+            dist: 0.0,
+            run: false,
+            seat: 0,
+            priority: 0,
+            lead: None,
+        });
+        game.scene.strikes.start(
+            &m2_game::api::Command::Flyby {
+                guid: 3,
+                what: "jet".into(),
+                from: [0.0, 100.0, 0.0],
+                to: [100.0, 100.0, 0.0],
+                speed: 100.0,
+            },
+            &Default::default(),
+        );
+        assert_eq!(game.scene.strikes.jets().count(), 1);
+        assert_eq!(game.combat.crews_on_her(), [0]);
+        game.scene.strikes.designator = Some("Smoke Grenade Projectile".into());
+        game.scene.strikes.went_off = 3;
+        game.reset_for_load();
+        assert_eq!(game.gunships.out("VZ"), 0);
+        assert_eq!(
+            game.scene.strikes.designator.as_deref(),
+            Some("Smoke Grenade Projectile")
+        );
+        assert_eq!(game.scene.strikes.went_off, 3);
+        assert_eq!(game.scene.strikes.jets().count(), 0);
+        assert!(game.combat.thrown.is_empty());
+        assert!(!game.scene.people.npcs[0].alert);
+        assert!(!game.assaults.holds(0));
+        assert!(game.combat.crews_on_her().is_empty());
+        assert!(game.combat.crew_foes(true).is_empty());
+        assert!(game.scene.riders.is_empty());
+        assert!(game.combat.pilot_shots.is_empty());
+        assert_eq!(game.gunships.left(), [9]);
     }
 
     // A pursuit on: no new passers-by, whatever the zone wants (0x82266090).

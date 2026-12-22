@@ -4570,12 +4570,18 @@ mod tests {
                 units: vec![(1, 1)],
             }]);
             assert!(w.heli_waves.running());
+            w.pursuit.clock.times = (120, 300);
+            assert!(w.pursuit.clock.set(1, 2, true));
+            w.pursuit.level = 2;
+            w.pursuit.faction = Some(1);
         }
         let before = m.world.borrow().commands.len();
         assert!(m.answer_retry_load());
         let w = m.world.borrow();
         assert_eq!(w.commands.get(before), Some(&Command::LoadReset));
         assert!(!w.heli_waves.running(), "the waves stop (0x8223B390)");
+        assert_eq!(w.pursuit.clock, crate::api::PursuitClock::default());
+        assert_eq!((w.pursuit.level, w.pursuit.faction), (0, None));
         drop(w);
         assert!(!m.answer_retry_load(), "once");
     }
