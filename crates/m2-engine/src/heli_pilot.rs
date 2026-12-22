@@ -93,6 +93,9 @@ pub struct HeliPilot {
     pub orbit: f32,
     pub cross_in: f32,
     pub run_fire: f32,
+    /// How long, in all, its delivery has held an unsteady load where it
+    /// would let a steady one go, s ([`UNSTEADY_HOLD`], invented).
+    held_unsteady: f32,
     /// Its idle (the task `HeliIdle`, [`HeliPilot::idle`]): which part of
     /// it (+0x0: moving, circling, hovering), the point it faces as it
     /// hovers (+0x20), how long it hovers yet (+0x90) and how long to its
@@ -180,6 +183,13 @@ pub fn hangs_steady(load: Vec3, winch: Vec3, load_velocity: Vec3, velocity: Vec3
     (load - winch).with_y(0.0).length_squared() < STEADY_ACROSS * STEADY_ACROSS
         && (load_velocity - velocity).length_squared() < STEADY_SPEED * STEADY_SPEED
 }
+
+/// How long in all a careful delivery holds an unsteady load where it
+/// would let a steady one go (winch within 2 m, underside within the drop
+/// height) before it lets it go anyway, s. INVENTED: the 360 holds it until
+/// steady, but here a load that grounds behind the winch may never be (see
+/// GAPS).
+pub const UNSTEADY_HOLD: f32 = 4.0;
 
 /// Of a slung load's largest side, the share the pilot reckons it hangs
 /// under its cable's end (0x822BCDC8 with 0x820CAF1C: 0.75).
@@ -430,6 +440,7 @@ impl HeliPilot {
             orbit: 0.0,
             cross_in: 0.0,
             run_fire: 0.0,
+            held_unsteady: 0.0,
             idle_part: IdlePart::Move,
             idle_point: Vec3::ZERO,
             hover_left: 0.0,
@@ -688,7 +699,10 @@ impl HeliPilot {
     /// in, not facing and measured from its winch (r6 0, r7 1,
     /// [`fly_to_from`](Self::fly_to_from)). Its distances across are its
     /// winch's ([`HeliPilot::winch`]), else its load's. An unsteady load
-    /// it holds over the point until it is steady.
+    /// it holds over the point until it is steady, or (invented) until it
+    /// has held it there, unsteady, [`UNSTEADY_HOLD`] s in all: the count
+    /// is kept while it drifts out of place and back, and starts again
+    /// with nothing slung.
     ///
     /// `careless` (the order's flag, `Ai.Deliver`'s sixth value, the
     /// scripts' `bCareless`; 0x822DC468 sets the goal's +0x3C by it) drops
@@ -705,6 +719,7 @@ impl HeliPilot {
         dt: f32,
     ) -> (PilotStick, bool) {
         let Some(load) = self.load else {
+            self.held_unsteady = 0.0;
             let ahead = Vec3::new(self.heading.sin(), 0.0, self.heading.cos());
             let away = self.at + ahead * 1000.0;
             let stick = self.fly_round_to(away, 1.0, true, true, size, world, dt);
@@ -720,9 +735,13 @@ impl HeliPilot {
             let stick = self.fly_round_to(target, 1.0, true, false, size, world, dt);
             return (stick, false);
         }
-        if load.under && across <= 2.0 && self.clearance <= drop {
-            let stick = self.hover(self.tuning.min_altitude, true);
-            return (stick, true);
+        if across <= 2.0 && self.clearance <= drop {
+            if load.under || self.held_unsteady >= UNSTEADY_HOLD {
+                self.held_unsteady = 0.0;
+                let stick = self.hover(self.tuning.min_altitude, true);
+                return (stick, true);
+            }
+            self.held_unsteady += dt;
         }
         (self.fly_to_from(target, 1.0, false, from), false)
     }
@@ -1721,6 +1740,49 @@ mod tests {
             stick.right.abs() < 1e-3 && stick.ahead.abs() < 1e-3,
             "{stick:?}"
         );
+    }
+
+    // Invented: an unsteady load is let go once it has been held in place
+    // UNSTEADY_HOLD s in all, time out of place neither counting nor
+    // starting it again; nothing slung does.
+    #[test]
+    fn an_unsteady_load_is_held_only_so_long_in_all() {
+        let mut p = pilot();
+        let load = Slung {
+            at: Vec3::new(0.0, 0.3, 0.0),
+            below: 5.0,
+            under: false,
+            velocity: Vec3::ZERO,
+            mass: 150.0,
+        };
+        let think = |p: &mut HeliPilot, x: f32, load: Option<Slung>| {
+            p.load = load;
+            p.winch = Some(Vec3::new(x, 5.0, 0.0));
+            p.sense(
+                Vec3::new(x, 5.3, 0.0),
+                Quat::IDENTITY,
+                Vec3::ZERO,
+                Some(0.0),
+                0.5,
+            );
+            p.deliver(Vec3::ZERO, 0.5, false, 6.0, (3.0, 12.0), &mut Open, 0.5)
+                .1
+        };
+        // How many thinks in place until it lets go.
+        let thinks = |p: &mut HeliPilot| (1..100).find(|_| think(p, 0.0, Some(load)));
+        let all = (UNSTEADY_HOLD / 0.5) as usize + 1;
+        for _ in 0..3 {
+            assert!(!think(&mut p, 0.0, Some(load)));
+        }
+        for _ in 0..20 {
+            assert!(!think(&mut p, 3.0, Some(load)));
+        }
+        assert_eq!(thinks(&mut p), Some(all - 3));
+        // Having let go it starts again, as it does with nothing slung.
+        assert_eq!(thinks(&mut p), Some(all));
+        assert!(!think(&mut p, 0.0, Some(load)));
+        think(&mut p, 0.0, None);
+        assert_eq!(thinks(&mut p), Some(all));
     }
 
     // A careless delivery (0x822AFA18, the order's flag) lets go on the
