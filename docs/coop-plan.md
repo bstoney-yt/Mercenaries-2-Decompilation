@@ -69,9 +69,10 @@ key each session and lets the first player in.)
 
 Done ahead of stage 4 (approved): the join page is `docs/join/index.html`
 (served by GitHub Pages from `main`'s `docs/`); `.github/workflows/beta.yml`
-publishes the release on a `beta-*` tag; hosting puts the link on the
-clipboard; and the whole game, launched plain, joins an `m2coop:` invite
-it finds on the clipboard (the page copies one before the download).
+builds the beta zip on a GitHub-hosted runner (it publishes nothing until
+the `beta-*` tags are protected); hosting puts the link on the clipboard;
+and the whole game, launched plain, joins an `m2coop:` invite it finds on
+the clipboard (the page copies one before the download).
 
 ## Finding the friend's install
 
