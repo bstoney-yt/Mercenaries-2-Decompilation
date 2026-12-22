@@ -42,7 +42,8 @@ jobs:
       - run: rustup show
       - run: cargo build --locked --release -p m2-alpha --target x86_64-pc-windows-msvc
       # cmd carries on past a failed line, so each one exits on failure. The
-      # zip is made by the tar that ships with Windows.
+      # zip is made by the tar that ships with Windows, named in full: the
+      # runner has Git's tar too, which can't write a zip.
       - name: Pack
         shell: cmd
         run: |
@@ -50,13 +51,21 @@ jobs:
           copy /y target\x86_64-pc-windows-msvc\release\m2-alpha.exe target\beta\m2-beta.exe || exit /b 1
           > target\beta\README.txt echo Mercenaries 2 beta (%GITHUB_SHA:~0,7%)|| exit /b 1
           type .github\beta\README.txt >> target\beta\README.txt || exit /b 1
-          tar -a -c -f target\m2-beta-windows.zip -C target\beta m2-beta.exe README.txt || exit /b 1
-      # Shows in the log what was packed.
+          %SystemRoot%\System32\tar.exe -a -c -f target\m2-beta-windows.zip -C target\beta m2-beta.exe README.txt || exit /b 1
+      # Opens it as a zip (anything else fails here), refuses any file but
+      # the two, and shows in the log what was packed.
       - name: Check the zip
-        shell: cmd
+        shell: pwsh
         run: |
-          tar -t -f target\m2-beta-windows.zip || exit /b 1
-          certutil -hashfile target\m2-beta-windows.zip SHA256 || exit /b 1
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $path = Join-Path $PWD 'target\m2-beta-windows.zip'
+          $zip = [IO.Compression.ZipFile]::OpenRead($path)
+          $zip.Entries | ForEach-Object { '{0}  {1:N0} bytes' -f $_.FullName, $_.Length }
+          $names = ($zip.Entries.FullName | Sort-Object) -join ' '
+          if ($names -ne 'm2-beta.exe README.txt') { throw "unexpected files: $names" }
+          [IO.StreamReader]::new($zip.GetEntry('README.txt').Open()).ReadToEnd()
+          $zip.Dispose()
+          (Get-FileHash $path -Algorithm SHA256).Hash
       - uses: actions/upload-artifact@v4
         with:
           name: m2-beta-windows
