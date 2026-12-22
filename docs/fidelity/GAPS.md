@@ -1887,6 +1887,16 @@ radio may take over from, and the next song as one ends. Not as the 360's:
   counter shows the weapon her switch chose, else the seat's first, where
   the 360 also adds the clips of weapons linked under it.
 
+- **GPS line on the minimap** (#1639, `gamehud.rs` `TRAIL`). The 360
+  draws the route there (`MinimapWidget_DrawTrail` 0x82388DC0). Invented:
+  its colour (RGBA 255, 160, 0, 255), its width (a paved road's) and its
+  layer (over the roads and zones, under the objective markers). Inferred:
+  the route is worked out with the PDA shut.
+- **Not ported: GPS cleared on entering the game** (#1639). The 360's
+  `PlayerSlot_OnFlowState` 0x82439348 clears the destination when the game
+  flow enters `InGame` or three other states ([player-slot.md](player-slot.md)).
+  The port clears it only on the map's command and `Player.ClearGPS`.
+
 ## Closed
 
 None yet.

@@ -7,11 +7,11 @@
 //! -> 0x82388870) to the PDA widget's own movie, `topbar` (the widget at
 //! +900, a Flash one): `ClearGPS` (0x820D2688), then an `AddGPSLine`
 //! (0x820DAD18) per line, which `topbar` passes on to its map on
-//! `_level1`; then it waits [`RESEND`] and does it again. The step runs
-//! whether the PDA is open or not: the minimap draws the same trail
-//! (0x82388DC0). The scripts' `SetPlayerPDAWidget` (0x82321D40), called as
-//! the PDA opens, calls the sending (0x82260278) too, so an opened map
-//! does not wait for the step.
+//! `_level1`; then it waits [`RESEND`] and does it again. The minimap
+//! draws the same trail (0x82388DC0). **Inferred** from that: the step
+//! runs whether the PDA is open or not (not traced). The scripts'
+//! `SetPlayerPDAWidget` (0x82321D40), called as the PDA opens, calls the
+//! sending (0x82260278) too, so an opened map does not wait for the step.
 //!
 //! **Inferred:** the sending on opening goes once the port's map movie has
 //! loaded, which takes it some frames.
@@ -128,7 +128,7 @@ impl Gps {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use m2_engine::gps_route::{JunctionIn, RoadIn};
 
