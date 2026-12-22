@@ -12589,6 +12589,33 @@ mod tests {
         assert!(view.status.is_some());
     }
 
+    /// #1639: the scripts' `Player.ClearGPS` reaches the game, which the
+    /// HUD reads it from.
+    #[test]
+    fn the_scripts_clearing_the_gps_is_counted_for_the_hud() {
+        use m2_game::mission::{GameData, Mission};
+        // No archive there: the link's own load is replaced below.
+        let nowhere = std::path::PathBuf::from("no-install");
+        let mut link = super::MissionLink::start(
+            &m2_engine::assets::Install {
+                data: nowhere.join("data"),
+                root: nowhere,
+            },
+            Vec::new(),
+        );
+        let mut m = Mission::new(GameData::default(), "Mattias", [0.0; 3]).unwrap();
+        m.run("Player.ClearGPS(Player.GetLocalPlayer())", "clear")
+            .unwrap();
+        link.state = super::State::Running(Box::new(m));
+        let mut backend = m2_render::NullBackend::new();
+        let scene = crate::scene::Scene::new(&mut backend).unwrap();
+        let camera =
+            crate::camera::FlyCamera::looking_at(m2_math::glam::Vec3::ZERO, m2_math::glam::Vec3::Z);
+        let mut game = crate::game::Game::new(scene, camera);
+        link.tick(&mut game, 0.1);
+        assert_eq!(game.gps_clears, 1);
+    }
+
     // The scripts read how fast their objects move as one number.
     #[test]
     fn the_scripts_objects_speeds_are_told() {
