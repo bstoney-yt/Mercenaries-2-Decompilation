@@ -58,7 +58,7 @@ script state and reads each native's path without metatables:
 |---|---|
 | impl | The port writes a function for it. This says nothing about how faithful that function is. |
 | no-op | One of the 59 natives the 360 leaves empty; the port answers nothing too. |
-| alias | The port writes only the alias the scripts use (its own `tostring`, `import`, `Marker`). |
+| alias | The port writes only the alias the scripts use (its own `import`, `Marker`). |
 | stub | Its library is in the port, but this member is not written, so the stub metatable answers nil. |
 | missing | The library or sub-table itself is not in the port. |
 
@@ -72,7 +72,7 @@ Limits, all making the counts low, never high:
 - Calls through `import` and the other loaders are not counted, so the
   `_SYS` rows show `loader`.
 
-The status of the 15 alias rows was read from the port's source
+The status of the 14 alias rows was read from the port's source
 (`script.rs` for the loaders, `hud.rs` for `Marker`). The port's
 `tostring` is `Sys.ToStringL` (`api.rs`), with Lua's own kept as
 `_tostring`. From the 360 code (0x82344170): with no argument it gives
@@ -93,10 +93,10 @@ cargo run --release -p m2-game --example lua_natives -- <vz.wad> <natives.tsv>
 | Library | Entry | Natives | impl | no-op | alias | stub | missing |
 |---|---|---:|---:|---:|---:|---:|---:|
 | `_SYS` | 0x82DE8680 | 6 | 0 | 0 | 6 | 0 | 0 |
-| `Sys` | 0x82DE868C | 62 | 51 | 1 | 1 | 9 | 0 |
+| `Sys` | 0x82DE868C | 62 | 52 | 1 | 0 | 9 | 0 |
 | `Pg` | 0x82DE8698 | 80 | 50 | 2 | 0 | 28 | 0 |
 | `Object` | 0x82DE86A4 | 87 | 69 | 0 | 0 | 18 | 0 |
-| `Player` | 0x82DE86B0 | 107 | 81 | 0 | 0 | 26 | 0 |
+| `Player` | 0x82DE86B0 | 107 | 82 | 0 | 0 | 25 | 0 |
 | `Event` | 0x82DE86BC | 4 | 4 | 0 | 0 | 0 | 0 |
 | `Ai` | 0x82DE86C8 | 66 | 24 | 18 | 0 | 24 | 0 |
 | `Human` | 0x82DE86D4 | 30 | 24 | 0 | 0 | 6 | 0 |
@@ -122,12 +122,12 @@ cargo run --release -p m2-game --example lua_natives -- <vz.wad> <natives.tsv>
 | `Report` | 0x82DE87C4 | 5 | 5 | 0 | 0 | 0 | 0 |
 | `Disguise` | 0x82DE87D0 | 1 | 1 | 0 | 0 | 0 | 0 |
 | `FactionZone` | 0x82DE87DC | 1 | 1 | 0 | 0 | 0 | 0 |
-| **All** | | **1020** | **721** | **59** | **15** | **218** | **7** |
+| **All** | | **1020** | **723** | **59** | **14** | **217** | **7** |
 
 The scripts make 10,943 call sites to natives (loaders aside):
 
-- 8,218 reach a native the port writes;
-- 717 go through an alias the port writes (666 of them are `tostring`);
+- 8,884 reach a native the port writes (666 of them are `tostring`);
+- 51 go through an alias the port writes;
 - 1,749 reach one of the 59 natives the 360 also leaves empty (1,675 of
   them are `print`);
 - **259 call sites, to 41 natives, reach nothing.** These are the gaps,
@@ -412,7 +412,7 @@ Calls are "call sites / scripts". Libraries are in registration order.
 | `Time` | 0x82345818 | **stub** | 0 |
 | `TimeStampGetElapsed` | 0x82345438 | impl | 5 / 4 |
 | `TimeStampMark` | 0x823453C0 | impl | 3 / 2 |
-| `ToStringL` | 0x82344170 | alias | 666 / 120 |
+| `ToStringL` | 0x82344170 | impl | 666 / 120 |
 | `TutorialsEnabled` | 0x82345B88 | impl | 6 / 3 |
 | `WriteToConsole` | 0x828280B0 | no-op | 0 |
 | `YAxisInverted` | 0x82345C50 | impl | 1 / 1 |
@@ -668,7 +668,7 @@ Calls are "call sites / scripts". Libraries are in registration order.
 | `RequestPDAMapModeCancel` | 0x8233C3E8 | impl | 1 / 1 |
 | `RequestPDAMapModeExit` | 0x8233C310 | impl | 1 / 1 |
 | `SetAimMode` | 0x8233FEE0 | impl | 17 / 3 |
-| `SetAvailableCostumes` | 0x8233FD00 | implemented | 1 / 1 |
+| `SetAvailableCostumes` | 0x8233FD00 | impl | 1 / 1 |
 | `SetBoundaryCallback` | 0x8233D798 | impl | 1 / 1 |
 | `SetCash` | 0x8233F5C0 | impl | 5 / 2 |
 | `SetCinematicMode` | 0x8233CCC0 | impl | 6 / 4 |
