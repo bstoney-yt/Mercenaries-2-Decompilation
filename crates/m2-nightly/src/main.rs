@@ -36,7 +36,8 @@ m2-nightly run --exe <m2-alpha.exe> --install <dir> --out <root> [options]
     --tick-ms <ms>         pace ms a tick over this is slow (default 50)
     --fps-floor <fps>      pace fps under this is slow (default 15)
     --slow-lines <n>       slow pace lines in a row for a cliff (default 3)
-    --lock <path>          GPU lock file (default C:\\Claude\\scratch\\gpu.lock); with more than one
+    --lock <path>          GPU lock file (default C:\\Claude\\scratch\\gpu.lock on Windows, else
+                           gpu.lock in the temporary folder); with more than one
                            GPU it is the legacy slot's, the others' are gpu<n>.lock beside it
     --gpus <n>             GPU slots (default %M2_GPU_SLOTS%, else nvidia-smi's GPUs, else 1)
     --legacy-slot <n>      the GPU the game picks without --gpu (default %M2_GPU_LEGACY_SLOT%,
@@ -315,7 +316,7 @@ fn run_cmd(mut a: Args) -> anyhow::Result<ExitCode> {
     let mut head = "unknown".to_string();
     let mut th = Thresholds::default();
     let mut wall = 2700u64;
-    let mut lock = PathBuf::from(r"C:\Claude\scratch\gpu.lock");
+    let mut lock = default_lock();
     let mut busy: Vec<String> = BUSY_PREFIXES.iter().map(|s| s.to_string()).collect();
     let mut free_checks = 3u32;
     let mut gpu_poll = 60u64;
@@ -410,6 +411,16 @@ fn run_cmd(mut a: Args) -> anyhow::Result<ExitCode> {
 /// The VM's install, where nothing says otherwise (as nightly.ps1).
 const DEFAULT_INSTALL: &str = r"C:\Games\Mercenaries 2 World in Flames";
 
+/// The GPU lock file, where nothing says otherwise: the dev VM's, or one in
+/// the temporary folder elsewhere than Windows.
+fn default_lock() -> PathBuf {
+    if cfg!(windows) {
+        PathBuf::from(r"C:\Claude\scratch\gpu.lock")
+    } else {
+        std::env::temp_dir().join("gpu.lock")
+    }
+}
+
 /// The options `pr-check` and `pr-batch` share.
 struct CheckOptions {
     install: PathBuf,
@@ -427,7 +438,7 @@ impl CheckOptions {
                 .unwrap_or_else(|| PathBuf::from(DEFAULT_INSTALL)),
             hide: Vec::new(),
             wait: check::GpuWait {
-                lock: PathBuf::from(r"C:\Claude\scratch\gpu.lock"),
+                lock: default_lock(),
                 busy: BUSY_PREFIXES.iter().map(|s| s.to_string()).collect(),
                 quiet: check::parse_window("01:00-07:00"),
                 utc_offset_minutes: 0,

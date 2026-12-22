@@ -31,6 +31,7 @@ const LOG_FILE: &str = "last-run.log";
 
 /// Copies `from` to `to` until `from` ends, each read's worth in one
 /// write.
+#[cfg_attr(not(windows), allow(dead_code))]
 fn pump(mut from: impl Read, mut to: impl Write) {
     let mut buffer = vec![0u8; 1 << 16];
     loop {
