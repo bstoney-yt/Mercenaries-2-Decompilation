@@ -3950,19 +3950,24 @@ impl Thread {
     /// +900, a Flash one): `ClearGPS` (0x820D2688), then an `AddGPSLine`
     /// (0x820DAD18) per line, which `topbar` passes on to its map on
     /// `_level1`; then it waits [`GPS_RESEND`] and does it again, so a map
-    /// loaded since gets the line. A cleared beacon's line goes.
+    /// loaded since gets the line. A cleared beacon's line goes. The port
+    /// drops the movie while the PDA is closed: a sending then due waits
+    /// for the map to be loaded again ([`gps_due`]).
     fn gps_line(&mut self, state: &HudState, log: &mut Vec<String>) {
         let mut calls: Vec<Vec<avm1::Value>> = Vec::new();
         if std::mem::take(&mut self.gps_cleared) {
             calls.push(Vec::new());
         }
-        self.gps_wait -= state.dt as f32;
-        if let (Some([x, z]), Some(graph), Some(at), true) = (
-            self.gps_dest,
-            &state.road_graph,
-            state.position,
-            self.gps_wait < 0.0,
-        ) {
+        // The map is `topbar`'s `_level1`.
+        let map_loaded = self
+            .flash
+            .values_mut()
+            .find(|m| m.swf == PDA_MOVIES[0])
+            .is_some_and(|m| m.rt.level(1).is_some());
+        let due = gps_due(&mut self.gps_wait, state.dt as f32, map_loaded);
+        if let (Some([x, z]), Some(graph), Some(at), true) =
+            (self.gps_dest, &state.road_graph, state.position, due)
+        {
             self.gps_wait = GPS_RESEND;
             let to = m2_math::glam::Vec3::new(x, 0.0, z);
             self.gps.update(graph, at.into(), to);
@@ -5695,6 +5700,15 @@ const PDA_MOVIES: [&str; 2] = ["topbar", "map"];
 /// sending, then counts down).
 const GPS_RESEND: f32 = 15.0;
 
+/// Counts the wait to the next sending of the GPS route down by `dt`;
+/// whether one is due. With no map loaded there is nothing to send to, and
+/// a due sending stays due rather than starting another wait, so the map
+/// gets the line as it comes back.
+fn gps_due(wait: &mut f32, dt: f32, map_loaded: bool) -> bool {
+    *wait -= dt;
+    map_loaded && *wait < 0.0
+}
+
 /// Flash movies the HUD draws natively instead.
 const NATIVE_MOVIES: [&str; 1] = ["minimap"];
 
@@ -7371,6 +7385,18 @@ mod tests {
         // The top left corner goes to the top right.
         let [x, y] = p.corners[0];
         assert!((x - 2.0).abs() < 1e-5 && y.abs() < 1e-5, "{x} {y}");
+    }
+
+    /// The PDA closed as the wait runs out: the sending is not lost with
+    /// the movie, and goes as soon as the map is loaded again (#1639).
+    #[test]
+    fn a_gps_sending_due_with_no_map_waits_for_it() {
+        let mut wait = 1.0;
+        assert!(!gps_due(&mut wait, 2.0, false));
+        assert!(!gps_due(&mut wait, 2.0, false));
+        assert!(gps_due(&mut wait, 0.0, true));
+        wait = GPS_RESEND;
+        assert!(!gps_due(&mut wait, 1.0, true));
     }
 
     /// The map movie's beacon commands reach the GUI as the engine's GPS
