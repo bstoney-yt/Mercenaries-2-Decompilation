@@ -1497,12 +1497,26 @@ fn deliveries_let_go_out_of_the_360s_rule_are_hard_failures() {
             .unwrap()
             .contains("58.9 m across, limit 2")
     );
-    assert!(delivery_missed("delivery: 7 lets go late, its pilot not over the point").is_some());
+    // The winch's distance printed after it is not what is judged.
+    assert!(
+        delivery_missed(
+            "delivery: 7 lets go 3.4 m across from its point (careful, limit 2), its winch 1.9 m across"
+        )
+        .unwrap()
+        .contains("its load 3.4 m across")
+    );
+    assert_eq!(
+        delivery_missed(
+            "delivery: 7 lets go 1.3 m across from its point (careful, limit 2), its winch 2.4 m across"
+        ),
+        None
+    );
+    assert!(delivery_missed("delivery: 7 lets go late, its delivery not done in 180 s").is_some());
 
     // In a run that completes, a late let-go still fails it, on its own.
     let log = passing_log().replace(
         "autoplay: contract 1",
-        "delivery: 7 lets go late, its pilot not over the point\ndelivery: 7 lets go 58.9 m across from its point (careful, limit 2)\nautoplay: contract 1",
+        "delivery: 7 lets go late, its delivery not done in 180 s\ndelivery: 7 lets go 58.9 m across from its point (careful, limit 2)\nautoplay: contract 1",
     );
     let a = analyse(&log, &clean(), &th());
     assert_eq!(kinds(&a.failures), vec![Kind::DeliveryMissed]);

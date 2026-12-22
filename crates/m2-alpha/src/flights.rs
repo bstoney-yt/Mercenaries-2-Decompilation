@@ -1630,18 +1630,16 @@ impl Flights {
                 if (gone || late) && !f.released {
                     if late {
                         eprintln!(
-                            "delivery: {} lets go late, its pilot not over the point",
+                            "delivery: {} lets go late, its delivery not done in {INBOUND_LONGEST} s",
                             f.pilot
                         );
                     }
-                    // How far across from its point it lets go, by the
-                    // 360's limits for its kind of drop (0x822AFA18): read
-                    // by the nightly's delivery detector. A careful drop's
-                    // is its winch's, else its load's.
-                    let from = pilot.winch.filter(|_| !f.careless);
-                    let across = from
-                        .or(pilot.load.map(|l| l.at))
-                        .map_or(f32::NAN, |at| (f.to - at).with_y(0.0).length());
+                    // How far across from its point its load is as it lets
+                    // go: read by the nightly's delivery detector. A careful
+                    // drop's winch, which its pilot brings over the point
+                    // (0x822AFA18), is printed after it.
+                    let off = |at: Vec3| (f.to - at).with_y(0.0).length();
+                    let across = pilot.load.map_or(f32::NAN, |l| off(l.at));
                     if f.careless {
                         let (reach, landing) = m2_engine::heli_pilot::CARELESS_REACH;
                         let lands = pilot.load.map_or(f32::NAN, |l| {
@@ -1655,8 +1653,11 @@ impl Flights {
                             (f.to - f.at).with_y(0.0).length(),
                         );
                     } else {
+                        let winch = pilot.winch.map_or(String::new(), |at| {
+                            format!(", its winch {:.1} m across", off(at))
+                        });
                         eprintln!(
-                            "delivery: {} lets go {across:.1} m across from its point (careful, limit 2)",
+                            "delivery: {} lets go {across:.1} m across from its point (careful, limit 2){winch}",
                             f.pilot,
                         );
                     }
