@@ -199,6 +199,7 @@ pub fn length(seconds: f32) -> String {
 /// What the page needs from the install, read on a thread.
 pub struct Music {
     pub tracks: Vec<Track>,
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub streams: m2_engine::audio::Streams,
 }
 
@@ -273,6 +274,7 @@ impl std::fmt::Debug for Player {
 /// `samples` (interleaved, `from_channels` at `from_rate`) as `to_channels`
 /// at `to_rate`, by linear interpolation: the first two channels kept,
 /// mono copied to both, others silent.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub fn convert(
     samples: &[i16],
     from_channels: u16,

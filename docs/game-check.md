@@ -45,7 +45,7 @@ minutes: 25
 
 | key | meaning |
 | --- | --- |
-| `args:` | m2-alpha's arguments. Leave `--install` out: the runner adds the VM's install. `<out>` is the check's own folder on the VM (pictures go there). Double quotes group an argument with spaces. Repeatable; they join. |
+| `args:` | m2-alpha's arguments. Leave `--install` out: the runner adds the VM's install. `<out>` is the check's own folder on the VM (pictures go there); `<out>\a.ppm` and `<out>/a.ppm` both work, on Linux too. Double quotes group an argument with spaces. Repeatable; they join. |
 | `pass:` | A piece of a log line (stdout or stderr) that must appear. At least one; repeat for more, and every one must appear. |
 | `fail:` | A piece of a log line that fails the check if it appears. Optional, repeatable. A Rust panic (`panicked at`) always fails. |
 | `minutes:` | Wall-clock limit (default 30, at most 120). Reaching it fails the check. |

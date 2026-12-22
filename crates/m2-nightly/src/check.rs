@@ -473,12 +473,28 @@ impl Env {
     }
 }
 
+/// `arg` with `<out>` standing for the folder `dir`. PR bodies are written
+/// for Windows (`<out>\a.ppm`); elsewhere a backslash is part of a file's
+/// name, so what follows `<out>` gets the slashes the system reads.
+/// Windows reads both, and its arguments are left as written.
+pub fn expand_out(arg: &str, dir: &str, windows: bool) -> String {
+    let Some((before, after)) = arg.split_once("<out>") else {
+        return arg.to_string();
+    };
+    let after = if windows {
+        after.to_string()
+    } else {
+        after.replace('\\', "/")
+    };
+    format!("{before}{dir}{}", after.replace("<out>", dir))
+}
+
 /// The arguments m2-alpha gets: `--install`, then the block's, with
 /// `<out>` standing for the check's folder.
 pub fn alpha_args(spec: &Spec, install: &Path, dir: &Path) -> Vec<String> {
     let d = dir.display().to_string();
     let mut a = vec!["--install".to_string(), install.display().to_string()];
-    a.extend(spec.args.iter().map(|x| x.replace("<out>", &d)));
+    a.extend(spec.args.iter().map(|x| expand_out(x, &d, cfg!(windows))));
     a
 }
 
@@ -630,7 +646,7 @@ pub fn scene_line(spec: &Spec, dir: &Path) -> String {
     let d = dir.display().to_string();
     let mut line = spec.name.clone();
     for a in &spec.args {
-        let a = a.replace("<out>", &d);
+        let a = expand_out(a, &d, cfg!(windows));
         line.push(' ');
         if a.is_empty() || a.chars().any(char::is_whitespace) {
             line.push_str(&format!("\"{a}\""));
