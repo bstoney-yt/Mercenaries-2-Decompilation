@@ -1,51 +1,65 @@
-name: Beta release
+name: Beta build
 
-# Publishes the beta (the alpha's exe, which plays co-op) as a GitHub
-# Release, the download the co-op join page links to
-# (releases/latest/download/m2-beta-windows.zip). Run by pushing a tag
-# named beta-<something>, or by hand from the Actions tab.
+# Builds the beta zip (the alpha's exe, which plays co-op) on a
+# GitHub-hosted Windows runner and keeps it as a workflow artifact. It
+# publishes nothing: there is no release step, and the job's token can only
+# read the repository.
+#
+# Publishing was taken out until the beta-* tags are protected, so pushing a
+# beta-* tag starts nothing here. The release the co-op join page links to
+# (releases/latest/download/m2-beta-windows.zip) stays as it is.
 #
 # Our code only: the exe reads every game file from the player's own
 # install, and nothing of the game's is packed.
 on:
-  push:
-    tags: ['beta-*']
+  # By hand, from the Actions tab.
   workflow_dispatch:
-    inputs:
-      tag:
-        description: 'Release tag to create (beta-YYYYMMDD...)'
-        required: true
+  # A change to the build itself is tried on its own pull request.
+  pull_request:
+    paths:
+      - '.github/workflows/beta.yml'
+      - '.github/beta/**'
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 
 jobs:
-  release:
-    name: Build and publish the beta
-    runs-on: [self-hosted, Windows, X64, m2-pc]
+  build:
+    name: Build the beta (not published)
+    runs-on: windows-latest
+    timeout-minutes: 60
     env:
       CARGO_TERM_COLOR: always
-      TAG: ${{ github.event.inputs.tag || github.ref_name }}
     steps:
       - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      # rust-toolchain.toml installs the pinned toolchain.
       - run: rustup show
-      - run: cargo build --release -p m2-alpha --target x86_64-pc-windows-msvc
-      # The runner's service account may not run PowerShell scripts (its
-      # execution policy), so these steps run in cmd. cmd carries on past a
-      # failed line, so each one exits on failure. The zip is made by the
-      # tar that ships with Windows.
+      - run: cargo build --locked --release -p m2-alpha --target x86_64-pc-windows-msvc
+      # cmd carries on past a failed line, so each one exits on failure. The
+      # zip is made by the tar that ships with Windows.
       - name: Pack
         shell: cmd
         run: |
-          if exist target\beta rmdir /s /q target\beta || exit /b 1
           mkdir target\beta || exit /b 1
           copy /y target\x86_64-pc-windows-msvc\release\m2-alpha.exe target\beta\m2-beta.exe || exit /b 1
-          > target\beta\README.txt echo Mercenaries 2 beta (%TAG%)|| exit /b 1
+          > target\beta\README.txt echo Mercenaries 2 beta (%GITHUB_SHA:~0,7%)|| exit /b 1
           type .github\beta\README.txt >> target\beta\README.txt || exit /b 1
-          if exist target\m2-beta-windows.zip del target\m2-beta-windows.zip || exit /b 1
           tar -a -c -f target\m2-beta-windows.zip -C target\beta m2-beta.exe README.txt || exit /b 1
-      - name: Publish
+      # Shows in the log what was packed.
+      - name: Check the zip
         shell: cmd
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: gh release create "%TAG%" target\m2-beta-windows.zip --repo ${{ github.repository }} --target ${{ github.sha }} --title "Beta %TAG%" --notes "Co-op beta. Needs your own install of Mercenaries 2 (PC). Download m2-beta-windows.zip, unzip, run m2-beta.exe."
+        run: |
+          tar -t -f target\m2-beta-windows.zip || exit /b 1
+          certutil -hashfile target\m2-beta-windows.zip SHA256 || exit /b 1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: m2-beta-windows
+          path: target/m2-beta-windows.zip
+          if-no-files-found: error
+          retention-days: 7
