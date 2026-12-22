@@ -224,7 +224,8 @@ object-death event.
 4. Port the load reset in order, as listed above. A retry load sends
    `Command::LoadReset` ahead of the scripts' load. Done:
    - `ScriptWorld::reset_for_load`: the pursuit clock's defaults, the
-     heli waves stopped, the AI's goals dropped, the scripts' spawns
+     heli waves stopped, the AI's goals dropped (the game is told of each, so
+     the orders, routes and paths under way end), the scripts' spawns
      removed (`ScriptWorld::remove_transients`).
    - `Game::reset_for_load`: soldiers' fights and patrol vehicles'
      drives called off, their gunners' foes forgotten and ordered

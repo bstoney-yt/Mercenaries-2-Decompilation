@@ -208,8 +208,15 @@ impl ScriptWorld {
         self.goals.anchors.remove(&guid);
     }
 
-    /// None of them has any goals: the AIs are all made anew.
+    /// None of them has any goals: the AIs are all made anew. The game is
+    /// told of each that had one, or what it was carrying out would go on.
     pub(crate) fn reset_goals(&mut self) {
+        let had = self.goals.by.iter().filter(|(_, q)| !q.goals.is_empty());
+        let mut who: Vec<u32> = had.map(|(guid, _)| *guid).collect();
+        who.sort_unstable();
+        for guid in who {
+            self.commands.push(Command::ClearGoals { guid });
+        }
         self.goals = GoalQueues::default();
         self.goal_calls.clear();
     }
