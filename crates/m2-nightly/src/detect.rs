@@ -44,7 +44,7 @@ pub enum Kind {
     /// The frame time stayed over its ceiling (or the frame rate under its
     /// floor) for a sustained stretch.
     FpsCliff,
-    /// A helicopter delivery let its load go late (not over its point) or
+    /// A helicopter delivery let its load go late (not done in time) or
     /// further from its point than the 360's release rule allows
     /// (0x822AFA18: a careful drop within 2 m across; a careless one with
     /// the helicopter within 30 m and the landing reckoned within 15 m).
@@ -215,7 +215,7 @@ pub fn delivery_missed(line: &str) -> Option<String> {
     let (pilot, rest) = rest.split_once(" lets go ")?;
     if rest.starts_with("late") {
         return Some(format!(
-            "helicopter {pilot} let go late, not over its point"
+            "helicopter {pilot} let go late, its delivery not done in time"
         ));
     }
     let number = |s: &str| s.split_whitespace().next()?.parse::<f64>().ok();
