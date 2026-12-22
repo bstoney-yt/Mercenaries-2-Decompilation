@@ -223,9 +223,10 @@ impl Winches {
         self.seen.insert(id)
     }
 
-    /// `id`'s winch's `Length` (its template's), m.
-    pub fn length(&self, id: VehicleId) -> Option<f32> {
-        self.by_vehicle.get(&id).map(|w| w.params.length)
+    /// `id`'s winch's `Length` (its template's), m, and its bone in the
+    /// helicopter's space: what a delivery's pilot is told of it.
+    pub fn length(&self, id: VehicleId) -> Option<(f32, Vec3)> {
+        self.by_vehicle.get(&id).map(|w| (w.params.length, w.at))
     }
 
     /// Where the hook of `id`'s winch hangs, with links out.
