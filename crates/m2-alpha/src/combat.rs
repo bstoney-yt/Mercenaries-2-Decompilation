@@ -3736,6 +3736,8 @@ impl Combat {
         let n = self.projectiles.len();
         self.projectiles.clear();
         self.tracers.clear();
+        // Designators thrown and lying are transients too (0x82298258).
+        self.thrown.clear();
         n
     }
 

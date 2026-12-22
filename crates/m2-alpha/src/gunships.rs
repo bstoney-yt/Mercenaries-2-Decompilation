@@ -293,6 +293,19 @@ impl Gunships {
         self.out.iter().any(|g| g.entity == entity)
     }
 
+    /// A retry load: nothing is flown any more, neither a pursuit's
+    /// gunship nor a scripts' helicopter on its pilot's order (the AI
+    /// agents are reset, 0x822F8868). The entities go on counting. Returns
+    /// how many went.
+    pub fn reset_for_load(&mut self) -> usize {
+        let gone = self.out.len();
+        self.out.clear();
+        self.shots.clear();
+        self.gone.clear();
+        self.left.clear();
+        gone
+    }
+
     /// How many `faction` has out.
     pub fn out(&self, faction: &str) -> usize {
         self.out
