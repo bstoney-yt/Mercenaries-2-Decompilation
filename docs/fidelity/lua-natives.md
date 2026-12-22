@@ -213,8 +213,8 @@ What the ranking says:
    these four natives. Nothing is left to port. See
    [Front end and radar](#front-end-and-radar).
 4. **Front end.** `Gui.OnShellLoaded`, `Gui.FindGuiLocation`,
-   `Sys.GetShellCode`, `Sys.StartSingleplayer` and
-   `Player.SetAvailableCostumes` belong to the UI thread's front end;
+   `Sys.GetShellCode` and `Sys.StartSingleplayer` belong to the UI
+   thread's front end;
    mapped in [Front end and radar](#front-end-and-radar).
    `Pg.AchievementIsGranted` is pure logic, so it is ported
    (`ported_sys.rs`, over `AchievementAddCount`'s counters).
@@ -259,9 +259,9 @@ What the ranking says:
      pass's gradient (0x821F6D60). Its only caller is the same non-`vz`
      default light, so it keeps nothing.
 
-   Every native called in single-player play is ported. The 18 stubs
+   Every native called in single-player play is ported. The 17 stubs
    left are the 9 online natives (point 2, on purpose), the front end's
-   5 (point 4, the UI thread) and the 4 radar animations `hud.rs`
+   4 (point 4, the UI thread) and the 4 radar animations `hud.rs`
    serves one level up (point 3).
 
 ## Front end and radar
