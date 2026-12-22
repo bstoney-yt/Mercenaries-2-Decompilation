@@ -188,7 +188,7 @@ can start as soon as the last one's action ends.
 | Hijack sections, buttons, time limits | Vehicle scripts | Scripts run as they are |
 | Tug of war | `HandleTapMinigame`: 1 − v per tap, driver every `nDriverDifficulty` s | Same script; v is the seconds since the last tap (`m2-game` `hijack.rs` `check_minigame`) — matches |
 | Wrong button in a tap or alternate test | Fails | Fails (pad codes 1 to 24) — matches |
-| Hold test | Running updates; fails on release | Success only |
+| Hold test | Running updates (share of the hold done); fails on release | Same (`check_minigame`). Inferred: release counts only once the button has been seen held, and time held before the test counts — matches |
 | Stick-turn test `r` | Present | Missing (no shipped hijack found using it) |
 | Bash repeat | Refused only during a bash action | Same (`takes_bash`) |
 | Bash damage, shove, knockdown | Damage table, `Bash` record, 0x82423848 | Ported (`melee.rs`) |
