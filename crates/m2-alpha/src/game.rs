@@ -4267,6 +4267,9 @@ impl Game {
         self.stopped = false;
         self.scene.people.stand_down();
         self.assaults = Default::default();
+        // Or their slots would set the drives going again next frame, and
+        // a removed car's would go on counting against her.
+        self.combat.reset_crews();
         let chased = self.scene.people.pursuit.len();
         self.scene.people.pursuit.clear();
         let cars_after_her = self.pursuers.reset_for_load();
@@ -9936,6 +9939,75 @@ mod tests {
         game.gunships
             .send("VZ", "heli".into(), Vec3::Y * 50.0, Vec3::ZERO);
         assert_eq!(game.gunships.out("VZ"), 1);
+        game.gunships.order(9, 1, "heli", true);
+        // A soldier alert, a patrol off after her, its gunner's slot on
+        // her and a designator lying.
+        let rig = crate::npc::tests::rig();
+        let brain = crate::npc::Brain::Post { facing: 0.0 };
+        let mut man = crate::npc::Npc::new(0, &rig, Vec3::ZERO, 0.0, brain, Some(7));
+        man.alert = true;
+        game.scene.people.npcs.push(man);
+        game.assaults.send_off(0);
+        game.combat.leave_for_a_load();
+        // A pursuit's vehicle with a rider, and its pilot's ask to fire.
+        game.scene.vehicles.push(crate::scene::ParkedVehicle {
+            spec: crate::npc::tests::tank(Default::default()),
+            model: crate::npc::tests::empty_model(),
+            id: None,
+            wrecked: false,
+            guid: None,
+            spot: Some((crate::pursuers::FIRST_ENTITY, Vec3::ZERO, 0.0)),
+            crew: Vec::new(),
+            turret: 0.0,
+            hijack_nodes: Vec::new(),
+            door_turns: Vec::new(),
+            gun: 0.0,
+            aims: Vec::new(),
+            rolled: 0.0,
+            fake_wheels: None,
+            fired: 0,
+            mg_fired: 0,
+            mount_fired: Vec::new(),
+            damage: 0.0,
+            hit: 0.0,
+            parts: None,
+            loose: Vec::new(),
+            debris_thrown: false,
+            gone: false,
+        });
+        game.scene.riders.push(crate::hijack::Rider {
+            vehicle: 0,
+            prop: None,
+            guid: None,
+            seat: 0,
+            kind: 0,
+            rig,
+            outfit: Vec::new(),
+            frame: m2_math::glam::Mat4::IDENTITY,
+            body: m2_engine::weapons::SeatedBody::READ,
+            seat_idle: None,
+        });
+        game.combat.pilot_shots.push(crate::gunships::Shot {
+            vehicle: 0,
+            at: Vec3::ZERO,
+            dist: 0.0,
+            run: false,
+            seat: 0,
+            priority: 0,
+            lead: None,
+        });
+        game.scene.strikes.start(
+            &m2_game::api::Command::Flyby {
+                guid: 3,
+                what: "jet".into(),
+                from: [0.0, 100.0, 0.0],
+                to: [100.0, 100.0, 0.0],
+                speed: 100.0,
+            },
+            &Default::default(),
+        );
+        assert_eq!(game.scene.strikes.jets().count(), 1);
+        assert_eq!(game.combat.crews_on_her(), [0]);
         game.scene.strikes.designator = Some("Smoke Grenade Projectile".into());
         game.scene.strikes.went_off = 3;
         game.reset_for_load();
@@ -9945,6 +10017,15 @@ mod tests {
             Some("Smoke Grenade Projectile")
         );
         assert_eq!(game.scene.strikes.went_off, 3);
+        assert_eq!(game.scene.strikes.jets().count(), 0);
+        assert!(game.combat.thrown.is_empty());
+        assert!(!game.scene.people.npcs[0].alert);
+        assert!(!game.assaults.holds(0));
+        assert!(game.combat.crews_on_her().is_empty());
+        assert!(game.combat.crew_foes(true).is_empty());
+        assert!(game.scene.riders.is_empty());
+        assert!(game.combat.pilot_shots.is_empty());
+        assert_eq!(game.gunships.left(), [9]);
     }
 
     // A pursuit on: no new passers-by, whatever the zone wants (0x82266090).

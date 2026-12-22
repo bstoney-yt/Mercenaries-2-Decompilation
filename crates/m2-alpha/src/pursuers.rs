@@ -494,6 +494,12 @@ pub struct Assaults {
 }
 
 impl Assaults {
+    /// Sends vehicle `i` off after a foe.
+    #[cfg(test)]
+    pub(crate) fn send_off(&mut self, i: usize) {
+        self.out.insert(i, Assault::default());
+    }
+
     /// Whether vehicle `i` is off after a foe, so not on its path.
     pub fn holds(&self, i: usize) -> bool {
         self.out.contains_key(&i)
@@ -1523,10 +1529,12 @@ mod tests {
             }
         };
         let mut vehicles = vec![vehicle(0x55), vehicle(FIRST_ENTITY)];
+        let body = vehicles[1].id.unwrap();
         let gone = remove_vehicles_for_load(&mut vehicles, Some(&mut physics));
         assert_eq!(gone, HashSet::from([1]));
         assert!(vehicles[0].id.is_some());
         assert!(vehicles[1].id.is_none() && vehicles[1].spot.is_some());
+        assert!(physics.vehicle_transform(body).is_none());
     }
 
     #[test]

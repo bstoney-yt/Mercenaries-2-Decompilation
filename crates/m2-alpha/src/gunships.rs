@@ -295,15 +295,23 @@ impl Gunships {
 
     /// A retry load: nothing is flown any more, neither a pursuit's
     /// gunship nor a scripts' helicopter on its pilot's order (the AI
-    /// agents are reset, 0x822F8868). The entities go on counting. Returns
-    /// how many went.
+    /// agents are reset, 0x822F8868). Those flown for an order are left,
+    /// for [`fly`](Self::fly) to take their AI off the controls. The
+    /// entities go on counting. Returns how many went.
     pub fn reset_for_load(&mut self) -> usize {
         let gone = self.out.len();
+        let ordered = self.out.iter().filter(|g| g.ordered.is_some());
+        self.left.extend(ordered.map(|g| g.entity));
         self.out.clear();
         self.shots.clear();
         self.gone.clear();
-        self.left.clear();
         gone
+    }
+
+    /// Those still to be taken off the controls.
+    #[cfg(test)]
+    pub(crate) fn left(&self) -> &[u32] {
+        &self.left
     }
 
     /// How many `faction` has out.

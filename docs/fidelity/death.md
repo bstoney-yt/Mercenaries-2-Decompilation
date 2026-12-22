@@ -227,8 +227,11 @@ object-death event.
      heli waves stopped, the AI's goals dropped, the scripts' spawns
      removed (`ScriptWorld::remove_transients`).
    - `Game::reset_for_load`: soldiers' fights and patrol vehicles'
-     drives called off (Inferred from the agent reset); the pursuit given
-     up, its cars, helicopters and their riders removed; air strikes
+     drives called off, their gunners' foes forgotten and ordered
+     helicopter pilots taken off the controls (Inferred from the agent
+     reset); the pursuit given up, all its cars, helicopters and their
+     riders removed (Inferred: they carry the transients' flag 0x40, and
+     restoring the pursuit's defaults releases them all first); air strikes
      under way, rounds in flight and thrown designators dropped; road
      traffic (`RoadTraffic::remove_for_load`), passers-by
      (`People::remove_walkers`) and the wrecks' chunks removed; camera
