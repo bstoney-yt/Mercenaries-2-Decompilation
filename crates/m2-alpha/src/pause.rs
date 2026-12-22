@@ -382,7 +382,9 @@ pub struct News {
     /// looped cue loops), and those the HUD's scripts cued.
     pub sounds: Vec<String>,
     /// Interface sounds the movie or the HUD's scripts stopped
-    /// (`Sound.Stop`: the PDA map's pan loop as the stick lets go).
+    /// (`Sound.Stop`: the PDA map's pan loop as the stick lets go). The
+    /// app applies them before [`sounds`](Self::sounds), so they are put
+    /// in by [`News::stop`].
     pub stops: Vec<String>,
     /// Settings the menu kept that play has nothing for, as `name=value`.
     pub unused: Vec<String>,
@@ -414,6 +416,14 @@ pub struct News {
 }
 
 impl News {
+    /// Stops interface sound `cue`: a start of it still waiting here is
+    /// dropped, else it would be applied after the stop and a loop (a
+    /// short pan of the PDA map) would play on.
+    pub fn stop(&mut self, cue: String) {
+        self.sounds.retain(|c| !c.eq_ignore_ascii_case(&cue));
+        self.stops.push(cue);
+    }
+
     /// Folds `later` in after this.
     pub fn merge(&mut self, later: News) {
         self.resume |= later.resume;
@@ -422,8 +432,10 @@ impl News {
         self.load = later.load.or(self.load);
         self.settings = later.settings.or(self.settings.take());
         self.volumes = later.volumes.or(self.volumes);
+        for cue in later.stops {
+            self.stop(cue);
+        }
         self.sounds.extend(later.sounds);
-        self.stops.extend(later.stops);
         self.unused.extend(later.unused);
         self.capture = later.capture.or(self.capture);
         self.keys = later.keys.or(self.keys.take());
@@ -667,7 +679,7 @@ impl Native {
                 true
             }
             "Sound.Stop" => {
-                self.news.stops.push(arg.to_owned());
+                self.news.stop(arg.to_owned());
                 true
             }
             "audioSetSFXVolume"
@@ -1270,6 +1282,32 @@ mod tests {
         assert_eq!(news.music, Some(None));
         news.merge(News::default());
         assert_eq!(news.music, Some(None));
+    }
+
+    /// The app applies the stops, then the starts: a pan begun and ended
+    /// before it looked leaves no loop to start (#1640).
+    #[test]
+    fn a_loop_stopped_before_play_heard_it_never_starts() {
+        const PAN: &str = "pan_loop";
+        let mut n = Native::default();
+        assert!(n.command("Sound.Loop", PAN));
+        assert!(n.command("Sound.Stop", PAN));
+        let news = n.take_news();
+        assert!(news.sounds.is_empty());
+        assert_eq!(news.stops, [PAN]);
+        // The same across two of the HUD's frames, folded together.
+        n.command("Sound.Loop", PAN);
+        let mut news = n.take_news();
+        n.command("Sound.Stop", PAN);
+        news.merge(n.take_news());
+        assert!(news.sounds.is_empty());
+        assert_eq!(news.stops, [PAN]);
+        // Panning again after letting go: the loop starts.
+        n.command("Sound.Stop", PAN);
+        let mut news = n.take_news();
+        n.command("Sound.Loop", PAN);
+        news.merge(n.take_news());
+        assert_eq!(news.sounds, [PAN]);
     }
 
     #[test]

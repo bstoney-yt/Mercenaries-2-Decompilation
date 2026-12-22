@@ -495,7 +495,7 @@ impl Native {
                 true
             }
             "Sound.Stop" => {
-                self.news.stops.push(arg.to_owned());
+                self.news.stop(arg.to_owned());
                 true
             }
             _ => false,
