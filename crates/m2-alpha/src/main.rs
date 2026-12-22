@@ -86,6 +86,7 @@ mod frametimes;
 mod game;
 mod game_icon;
 mod gamehud;
+mod gps;
 mod gps_check;
 mod grapple;
 mod gunships;

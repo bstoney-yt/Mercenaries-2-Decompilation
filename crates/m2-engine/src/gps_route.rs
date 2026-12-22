@@ -68,8 +68,9 @@
 //! **Not ported:** the slot's GPS area volumes (slot +0x250, count
 //! +0x2D8, 0x8243E500), which give the straight line when the start
 //! junction is in none of them (no such volumes are read yet); the
-//! rebuild gate on the trail's length against the route's cost; the
-//! minimap's own drawing of the trail (0x82388DC0).
+//! rebuild gate on the trail's length against the route's cost. The
+//! minimap draws the trail too (0x82388DC0); how it looks there is not
+//! traced.
 //!
 //! [road-routes.md]: ../../../docs/fidelity/road-routes.md
 //! [front-end-gui-and-shell.md]: ../../../docs/fidelity/front-end-gui-and-shell.md
@@ -585,10 +586,7 @@ impl Trail {
     /// (`her`, x and z) to it.
     pub fn lines(&self, her: [f32; 2]) -> Vec<(bool, [f32; 4])> {
         let [ox, oz] = MAP_OFFSET;
-        if let [[x, z]] = self.points[..] {
-            return vec![(true, [her[0] + ox, her[1] + oz, x + ox, z + oz])];
-        }
-        self.points
+        self.path(her)
             .windows(2)
             .enumerate()
             .map(|(i, w)| {
@@ -598,6 +596,15 @@ impl Trail {
                 )
             })
             .collect()
+    }
+
+    /// The trail as it runs in the world (x, z), from her end; one of one
+    /// point is the line from her (`her`) to it.
+    pub fn path(&self, her: [f32; 2]) -> Vec<[f32; 2]> {
+        match self.points[..] {
+            [only] => vec![her, only],
+            _ => self.points.clone(),
+        }
     }
 }
 

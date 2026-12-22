@@ -94,8 +94,16 @@ pub struct PdaMap {
     blips: Vec<Blip>,
     /// The blip under the crosshair (`0x82DE48E0`).
     picked: Option<usize>,
+    /// Her beacon as the scripts last gave it to this movie: its name and
+    /// place (the movie places it; kept for `--gps-check`).
+    beacon: Option<(String, [f64; 2])>,
     /// The map the icons were found in.
     map: Option<m2_assets::flash::ClipId>,
+}
+
+/// Whether a call the scripts make of the movie is about her beacon.
+pub fn is_beacon(args: &[Value]) -> bool {
+    args.iter().take(2).any(|a| text(Some(a)) == MARKER)
 }
 
 fn text(v: Option<&Value>) -> &str {
@@ -117,6 +125,12 @@ impl PdaMap {
     /// movie hears it.
     pub fn hears(&mut self, name: &str, args: &[Value]) -> bool {
         let blip = text(args.first());
+        if matches!(name, "AddBlip" | "UpdateBlip") && text(args.get(1)) == MARKER {
+            let at = [number(args.get(2)), number(args.get(3))];
+            self.beacon = Some((blip.to_owned(), at));
+        } else if name == "RemoveBlip" && self.beacon.as_ref().is_some_and(|b| b.0 == blip) {
+            self.beacon = None;
+        }
         match name {
             "AddBlip" => {
                 self.add(args);
@@ -275,6 +289,7 @@ impl PdaMap {
         let cover = rt.bounds(&inner).zip(rt.bounds(&mask));
         Marks {
             blips: self.blips.len(),
+            beacon: self.beacon.as_ref().map(|b| b.1),
             shown,
             window,
             cover,
@@ -292,6 +307,8 @@ impl PdaMap {
 pub struct Marks {
     /// How many the engine's list has.
     pub blips: usize,
+    /// Where the scripts last put her beacon in this movie (world x, z).
+    pub beacon: Option<[f64; 2]>,
     /// The icons not hidden, and where, in the map movie's units.
     pub shown: Vec<(String, [f32; 2])>,
     /// The window they show through: x, y, width and height.
@@ -392,6 +409,7 @@ mod tests {
         assert!(!map.hears("UpdateBlip", &blip("a", "icon", [3.0, 4.0], false)));
         assert_eq!(map.blips[0].at, [3.0, 4.0]);
         assert!(map.hears("UpdateBlip", &blip(MARKER, MARKER, [1.0, 2.0], true)));
+        assert_eq!(map.beacon, Some((MARKER.to_owned(), [1.0, 2.0])));
         assert_eq!(map.blips.len(), 1);
         assert!(map.hears("RemoveBlip", &[Value::Str("a".into())]));
         assert!(map.blips.is_empty());
