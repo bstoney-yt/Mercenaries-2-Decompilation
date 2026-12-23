@@ -947,8 +947,9 @@ fn a_stamp_writes_white_digits_on_black() {
 
 mod pr_check {
     use crate::check::{
-        COMMENT_MARKER, Outcome, Seen, Verdict, comment_is_for, contract_note, judge, local_minute,
-        parse_specs, parse_window, redact, report, report_full, split_args, touches_quiet,
+        COMMENT_MARKER, Outcome, Seen, Verdict, comment_is_for, contract_note, expand_out, judge,
+        local_minute, parse_specs, parse_window, redact, report, report_full, split_args,
+        touches_quiet,
     };
 
     const BODY: &str = "Some prose.\r\n\r\n```\r\nnot a check\r\n```\r\n\r\n\
@@ -966,6 +967,26 @@ pass: two\n\
 exit: any\n\
 stop: pass\n\
 ~~~\n";
+
+    #[test]
+    fn out_folder_takes_either_slash() {
+        // Elsewhere than Windows the backslashes after `<out>` are turned.
+        let unix = |a| expand_out(a, "/chk/a", false);
+        assert_eq!(unix(r"<out>\b shot.ppm"), "/chk/a/b shot.ppm");
+        assert_eq!(unix(r"<out>\sub\b.ppm"), "/chk/a/sub/b.ppm");
+        assert_eq!(unix("<out>/b.ppm"), "/chk/a/b.ppm");
+        assert_eq!(
+            unix(r"<out>\a.ppm,<out>\b.ppm"),
+            "/chk/a/a.ppm,/chk/a/b.ppm"
+        );
+        // An argument with no `<out>` is left alone.
+        assert_eq!(unix(r"a\b"), r"a\b");
+        // On Windows the argument is as it was written.
+        let win = |a| expand_out(a, r"C:\chk\a", true);
+        assert_eq!(win(r"<out>\b.ppm"), r"C:\chk\a\b.ppm");
+        assert_eq!(win("<out>/b.ppm"), r"C:\chk\a/b.ppm");
+        assert_eq!(win(r"--x=<out>\a,<out>\b"), r"--x=C:\chk\a\a,C:\chk\a\b");
+    }
 
     #[test]
     fn blocks_parse_from_a_pr_body() {
@@ -1333,10 +1354,11 @@ mod slots {
 
     #[test]
     fn the_legacy_slot_keeps_gpu_lock() {
-        let l = Path::new(r"C:\x\gpu.lock");
-        assert_eq!(VM.lock_path(l, 1), l);
-        assert_eq!(VM.lock_path(l, 0), Path::new(r"C:\x\gpu0.lock"));
-        assert_eq!(Slots::ONE.lock_path(l, 0), l);
+        let dir = Path::new("locks");
+        let l = &dir.join("gpu.lock");
+        assert_eq!(VM.lock_path(l, 1), *l);
+        assert_eq!(VM.lock_path(l, 0), dir.join("gpu0.lock"));
+        assert_eq!(Slots::ONE.lock_path(l, 0), *l);
     }
 
     #[test]

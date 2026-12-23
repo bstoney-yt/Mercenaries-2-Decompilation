@@ -1,7 +1,7 @@
 name: CI
 
-# Runs on GitHub's hosted Windows runners, which are free for public
-# repositories. No step reads the game install, so nothing here needs the
+# Runs on GitHub's hosted Windows and Linux runners, which are free for
+# public repositories. No step reads the game install, so nothing here needs the
 # dev VM. Each job starts clean; rust-cache keeps the cargo registry and
 # target directory between runs.
 on:
@@ -49,6 +49,31 @@ jobs:
       - run: cargo clippy --workspace --all-targets
       - run: cargo test --workspace
       - run: cargo xtask symbols
+
+  # The Linux build is not a release: this keeps it building, and the
+  # platform-neutral code honest. The drawing tests run on Mesa's software
+  # Vulkan (they skip themselves where there is no adapter, so the step
+  # that looks for one fails first).
+  linux:
+    name: Lint and test (Linux)
+    if: github.event.action != 'closed'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - run: rustup show
+      - uses: Swatinem/rust-cache@v2
+      - name: Install software Vulkan
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1 vulkan-tools
+          vulkaninfo --summary | tee vulkan.txt
+          grep -q llvmpipe vulkan.txt
+          rm vulkan.txt
+      - run: cargo clippy --locked --workspace --all-targets
+      - run: cargo test --locked --workspace
 
   windows-i686:
     name: Build (i686-pc-windows-msvc)

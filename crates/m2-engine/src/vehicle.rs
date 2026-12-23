@@ -1525,6 +1525,35 @@ impl VehicleSpec {
         want
     }
 
+    /// How the rings aimer `k` stands on are turned at `aims`, in what
+    /// they stand on.
+    ///
+    /// From the 360 code: a turret's yaw is measured in the frame of its
+    /// yaw bone's parent as posed (0x82274530), so a gun on a ring that
+    /// has turned to the aim point comes back to straight ahead on it.
+    fn ring_under(&self, k: usize, aims: &[(f32, f32)]) -> Mat4 {
+        let a = &self.aimers[k];
+        let Some(n) = a
+            .record
+            .bone_yaw
+            .filter(|_| a.yaw_pivot.is_some())
+            .and_then(|h| self.node_names.iter().position(|&x| x == h))
+            .or_else(|| a.pitch_nodes.iter().position(|&p| p))
+        else {
+            return Mat4::IDENTITY;
+        };
+        // The deepest first, as they are kept; one that turns the same
+        // bone is no ring under it.
+        let mut m = Mat4::IDENTITY;
+        for (j, (ring, &(yaw, _))) in self.aimers.iter().zip(aims).enumerate() {
+            let same = a.yaw_pivot.is_some() && ring.record.bone_yaw == a.record.bone_yaw;
+            if j != k && !same && ring.yaw_nodes[n] {
+                m = ring.transform(n, yaw, 0.0) * m;
+            }
+        }
+        m
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn lay_one(
         &self,
@@ -1537,14 +1566,7 @@ impl VehicleSpec {
         dt: f32,
     ) -> (f32, f32) {
         let a = &self.aimers[k];
-        let mut frame = self.aimer_frame(k, body, turret);
-        // One with no yaw bone stands on a ring that another turns.
-        if a.yaw_pivot.is_none()
-            && let Some(n) = a.pitch_nodes.iter().position(|&p| p)
-            && let Some(j) = (0..self.aimers.len()).find(|&j| j != k && self.aimers[j].yaw_nodes[n])
-        {
-            frame *= self.aimers[j].transform(n, aims[j].0, 0.0);
-        }
+        let frame = self.aimer_frame(k, body, turret) * self.ring_under(k, aims);
         let want = self.aim_in(k, frame, goal);
         aims[k] = a.step(aims[k], &mut rates[k], want, dt);
         want
@@ -2712,6 +2734,40 @@ mod tests {
         let mut aims = vec![(0.0, 0.0); j.aimers.len()];
         aims[k] = (0.7, 0.1);
         assert_eq!(j.seat_carry(seat, 0.0, &aims), Mat4::IDENTITY);
+    }
+
+    // The gun trucks' guns turn on a ring that turns too: each went the
+    // whole way to the aim point, so the barrel ended up far past it.
+    #[test]
+    fn a_gun_with_its_own_yaw_on_a_ring_points_at_the_goal() {
+        let mut s = ringed(false);
+        let k = s.aimer_of_seat(name_hash("seat_gunner")).unwrap();
+        let ring = 1 - k;
+        // The gun's own yaw bone, under the ring's: the node it tilts.
+        let bone = s.aimers[k].pitch_nodes.iter().position(|&p| p).unwrap();
+        let a = &mut s.aimers[k];
+        a.record.bone_yaw = Some(s.node_names[bone]);
+        a.record.yaw = (-std::f32::consts::FRAC_PI_4, std::f32::consts::FRAC_PI_4);
+        a.yaw_nodes = a.pitch_nodes.clone();
+        a.yaw_pivot = a.pitch_pivot;
+        assert!(s.aimers[ring].record.bone_yaw != s.aimers[k].record.bone_yaw);
+        let goal = Vec3::new(20.0, 4.8, -1.0);
+        let (mut aims, mut rates) = (vec![(0.0, 0.0); 2], vec![0.0; 2]);
+        for _ in 0..1200 {
+            s.lay_aimer(
+                k,
+                &mut aims,
+                &mut rates,
+                Mat4::IDENTITY,
+                0.0,
+                goal,
+                1.0 / 60.0,
+            );
+        }
+        let barrel = s.barrel_of(4, 0.0, &aims).unwrap();
+        let to = (goal - s.aimers[k].pitch_pivot.unwrap()).normalize();
+        assert!(barrel.dot(to) > 0.999, "{barrel} {to} {aims:?}");
+        assert!(aims[k].0.abs() < 0.05, "{aims:?}");
     }
     // #1527: the AMX30's gunner's gun stayed straight ahead. Its ring turns
     // after the same point, at its own 100 degrees a second.
