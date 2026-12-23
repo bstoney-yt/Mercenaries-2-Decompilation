@@ -1133,22 +1133,47 @@ fn at_perch(seen: bool, distrusted: bool, spot: Vec3, here: Vec3) -> bool {
     (seen && !distrusted) || spot.with_y(0.0).distance(here.with_y(0.0)) < PERCH_ARRIVE
 }
 
-/// Rounds struck short of a target in a row before her eye's line to it is
-/// no longer trusted (invented).
+/// Rounds struck short of a target before she looks for another spot to
+/// shoot it from (invented).
 const SHORT_GIVE_UP: u32 = 5;
 
 /// How many of `struck` (this step's rounds and blows on the world) landed
 /// short of `target` on her side of it, as seen from `eye`: nearer her
 /// than half the way, and more than [`SHOT_SHORT`] from it. Invented: a
 /// strike that near her and that far from it is one of hers that met
-/// something in between.
-fn short_strikes(struck: &[crate::combat::Strike], eye: Vec3, target: Vec3) -> u32 {
+/// something in between. Further on, only those within [`SHOT_LINE`] of
+/// the line to it that met a loose body or another placed object, and only
+/// for a target that is itself one (`own`, its guid): the near face of a
+/// building or a vehicle is the target too.
+fn short_strikes(
+    struck: &[crate::combat::Strike],
+    eye: Vec3,
+    target: Vec3,
+    own: Option<u32>,
+) -> u32 {
     let way = eye.distance(target);
+    let dir = (target - eye).normalize_or_zero();
     struck
         .iter()
-        .filter(|s| s.at.distance(eye) < way * 0.5 && s.at.distance(target) > SHOT_SHORT)
+        .filter(|s| {
+            let off = s.at - eye;
+            let other = own.is_some_and(|own| match s.key {
+                None => true,
+                Some(StaticKey::Entity(g)) => g != own,
+                Some(_) => false,
+            });
+            s.at.distance(target) > SHOT_SHORT
+                && (off.length() < way * 0.5
+                    || (other
+                        && (0.0..way).contains(&off.dot(dir))
+                        && off.reject_from(dir.normalize_or(Vec3::Z)).length() < SHOT_LINE))
+        })
         .count() as u32
 }
+
+/// How near the line to the target a strike past half way is taken for one
+/// of her rounds, metres (bot tuning).
+const SHOT_LINE: f32 = 1.0;
 
 /// A round of hers that would strike something this much short of the
 /// target (metres) has no clear shot at it (invented: more than a
@@ -1175,6 +1200,10 @@ const PERCH_RINGS: [f32; 8] = [3.0, 6.0, 9.0, 12.0, 16.0, 20.0, 25.0, 30.0];
 const PERCH_LEVEL: f32 = 1.5;
 const PERCH_STRIDE: f32 = 1.0;
 const PERCH_ARRIVE: f32 = 1.0;
+/// Her eyes over her feet at a spot, and her gun a little under her
+/// shoulder (metres; invented, hers to aim by).
+const PERCH_EYE: f32 = 1.6;
+const PERCH_GUN: f32 = 1.2;
 
 /// The player playing herself.
 #[derive(Debug, Default)]
@@ -1307,8 +1336,12 @@ pub struct Autoplay {
     /// A target whose shots from her eye's line struck short anyway: her
     /// sight is not taken over her aim for it again ([`short_strikes`]).
     distrust: Option<u32>,
-    /// Her rounds that struck short of the trusted target so far.
+    /// Her rounds that struck short of the target she shoots at so far,
+    /// and which that is.
     short_hits: u32,
+    short_on: Option<u32>,
+    /// The targets once passed over for that.
+    short_passed: std::collections::HashSet<u32>,
     /// Whether her rifle, last aimed, had no clear shot (and nowhere on
     /// her level to see the target from).
     blocked_logged: bool,
@@ -4614,27 +4647,67 @@ impl Autoplay {
             self.perch = None;
             self.steady = 0.0;
         }
-        // Her sight taken over her aim, but her rounds strike short all the
-        // same (PmcCon034, the 11-26 nightly: 362 rounds into the roof she
-        // stood on, batch 0xd3c77, the statue 98 m off and 35 m below):
-        // that sight is not trusted again for this target, and she looks
-        // for another spot.
-        if self.trust_sight == Some(target) {
-            self.short_hits += short_strikes(&game.combat.struck, p.eye(), at);
-            if self.short_hits >= SHORT_GIVE_UP {
-                eprintln!(
-                    "autoplay {:.1} s: {} of her rounds struck short of {target:#x} from \
-                     [{:.1}, {:.1}, {:.1}]: her sight no longer trusted there",
-                    self.clock, self.short_hits, here.x, here.y, here.z
-                );
-                self.trust_sight = None;
-                self.distrust = Some(target);
-                self.perch_tried.push(here);
-                self.short_hits = 0;
-                self.steady = 0.0;
-            }
-        } else {
+        // Her rounds strike short all the same, whether she judged the shot
+        // by her aim or her sight: they leave her gun, lower than the
+        // camera sees from, and meet a rail or a roof's edge by her
+        // (PmcCon034, the 11-26 nightly: 362 rounds into the roof she stood
+        // on, batch 0xd3c77, the statue 98 m off and 35 m below; PmcCon031
+        // from 12-08 on: all 38 into 0xd3d18 by the MG platform, her aim
+        // clear, and the columns taken for proof against her rifle). Her
+        // sight is not trusted again for this target, and she looks for a
+        // spot where her gun's line is open too.
+        if self.short_on != Some(target) {
+            self.short_on = Some(target);
             self.short_hits = 0;
+        }
+        let own = game.scene.props.get(target).map(|_| target);
+        self.short_hits += short_strikes(&game.combat.struck, p.eye(), at, own);
+        if self.short_hits >= SHORT_GIVE_UP {
+            self.short_hits = 0;
+            self.trust_sight = None;
+            self.distrust = Some(target);
+            self.steady = 0.0;
+            self.perch_tried.push(here);
+            let spot = game
+                .scene
+                .world
+                .as_ref()
+                .filter(|_| self.perch_tried.len() < PERCH_TRIES)
+                .and_then(|w| {
+                    perch_seen_from(
+                        &w.physics,
+                        &target_points(game, target, at),
+                        here,
+                        &self.perch_tried,
+                        &self.keep,
+                        &[PERCH_EYE, PERCH_GUN],
+                    )
+                });
+            eprintln!(
+                "autoplay {:.1} s: {SHORT_GIVE_UP} of her rounds struck short of {target:#x} from \
+                 [{:.1}, {:.1}, {:.1}]: {}",
+                self.clock,
+                here.x,
+                here.y,
+                here.z,
+                spot.map_or("nowhere better: another for now".to_owned(), |s| format!(
+                    "going to {s:.1}"
+                ))
+            );
+            if let Some(s) = spot {
+                self.perch = Some((s, self.clock));
+                self.blocked_logged = false;
+            } else {
+                self.passed.push((target, self.clock + KEEP_PASS));
+                // That says nothing of its kind the first time; again, and
+                // it is blown up instead.
+                self.rifle_on = if self.short_passed.insert(target) {
+                    None
+                } else {
+                    Some((target, self.rifle_try(game, target)))
+                };
+            }
+            return Intent::default();
         }
         // Aimed at it this long and no round of hers fired at all: passed
         // over (#856's check: 20 s on PmcCon034's bonus statue, her rifle
@@ -4913,7 +4986,37 @@ impl Autoplay {
                         ..Intent::default()
                     };
                 }
-                return self.fire_manned(game, target, point.unwrap_or(at), dt);
+                // Its rounds stop short of it (PmcCon031, the check of
+                // 115e8d2e: a loose piece of a broken column stood before
+                // the next one, and 288 rounds went into it, till the gun
+                // was empty): the others first, as above.
+                let point = point.unwrap_or(at);
+                if self.short_on != Some(target) {
+                    self.short_on = Some(target);
+                    self.short_hits = 0;
+                }
+                let own = game.scene.props.get(target).map(|_| target);
+                self.short_hits += short_strikes(&game.combat.struck, m.pivot, point, own);
+                if self.short_hits >= SHORT_GIVE_UP {
+                    self.short_hits = 0;
+                    let first = self.uncovered.insert(target);
+                    eprintln!(
+                        "autoplay {:.1} s: {SHORT_GIVE_UP} rounds of the emplaced gun {:#x} \
+                         struck short of {target:#x}: {}",
+                        self.clock,
+                        m.entity,
+                        if first { "the others first" } else { "off it" }
+                    );
+                    if first {
+                        self.passed.push((target, self.clock + PASS_FOR));
+                        return Intent::default();
+                    }
+                    return Intent {
+                        use_pressed: true,
+                        ..Intent::default()
+                    };
+                }
+                return self.fire_manned(game, target, point, dt);
             }
             if let Some(gun) = by.or_else(|| {
                 game.placed.emplacement_for(
@@ -7154,6 +7257,19 @@ fn perch(
     tried: &[Vec3],
     keep: &[Keep],
 ) -> Option<Vec3> {
+    perch_seen_from(physics, targets, from, tried, keep, &[PERCH_EYE])
+}
+
+/// [`perch`], the same part of the target in sight from each of `heights`
+/// over the spot (metres).
+fn perch_seen_from(
+    physics: &Physics,
+    targets: &[Vec3],
+    from: Vec3,
+    tried: &[Vec3],
+    keep: &[Keep],
+    heights: &[f32],
+) -> Option<Vec3> {
     let target = *targets.first()?;
     // Her level's ground at (x, z), if there is some.
     let ground = |x: f32, z: f32| {
@@ -7191,10 +7307,12 @@ fn perch(
             // Any part of it in sight from there (PmcCon034, the 11-27
             // check of #812: from the HQ roof no spot saw the 19th
             // statue's foot, the one point tried, for 590 s).
-            let eye = spot + Vec3::Y * 1.6;
             let seen = targets.iter().any(|&t| {
-                let (dir, len) = ((t - eye).normalize_or_zero(), t.distance(eye));
-                physics.cast_ray(eye, dir, (len - 1.5).max(0.0)).is_none()
+                heights.iter().all(|&h| {
+                    let eye = spot + Vec3::Y * h;
+                    let (dir, len) = ((t - eye).normalize_or_zero(), t.distance(eye));
+                    physics.cast_ray(eye, dir, (len - 1.5).max(0.0)).is_none()
+                })
             });
             if !seen {
                 continue;
@@ -9261,6 +9379,18 @@ mod tests {
         let spot = perch(&p, &[target], from, &[], &[]).expect("somewhere on the roof");
         assert!(spot.z > 4.0 && spot.z < 10.0, "not by the edge: {spot}");
         assert!((spot.y - 20.0).abs() < 0.1, "not on the roof: {spot}");
+        // Her eyes clear the roof's edge from there and her gun, lower,
+        // doesn't: nearer the edge for both (PmcCon031 and PmcCon034, her
+        // rounds into what she stood on or by).
+        let line = |h: f32, spot: Vec3| {
+            let from = spot + Vec3::Y * h;
+            let dir = (target - from).normalize();
+            p.cast_ray(from, dir, from.distance(target) - 1.5).is_none()
+        };
+        assert!(line(PERCH_EYE, spot) && !line(PERCH_GUN, spot));
+        let both = perch_seen_from(&p, &[target], from, &[], &[], &[PERCH_EYE, PERCH_GUN]).unwrap();
+        assert!(line(PERCH_EYE, both) && line(PERCH_GUN, both));
+        assert!(both.z > spot.z && both.z < 10.0, "{both}");
         // Bounds that end short of where it can be seen from: nowhere.
         let keep = Keep {
             guid: 1,
@@ -10116,9 +10246,36 @@ mod tests {
             &[strike(roof), strike(near_it), strike(far_off)],
             eye,
             statue,
+            None,
         );
         assert_eq!(got, 1);
-        assert_eq!(short_strikes(&[], eye, statue), 0);
+        assert_eq!(short_strikes(&[], eye, statue, None), 0);
+    }
+
+    /// PmcCon031, the check of 115e8d2e: the gun's rounds met a loose piece
+    /// of a broken column 14 m on, 3.7 m short of the next.
+    #[test]
+    fn rounds_stopped_past_half_way_by_something_else_strike_short() {
+        let gun = Vec3::new(2811.6, -8.0, -933.3);
+        let column = Vec3::new(2827.0, -11.9, -941.0);
+        let strike = |at: Vec3, key| crate::combat::Strike {
+            at,
+            damage: 0.0,
+            key,
+            round: 0.0,
+            kind: 0,
+        };
+        let piece = Vec3::new(2823.7, -11.6, -939.3);
+        let short = |key, own| short_strikes(&[strike(piece, key)], gun, column, own);
+        assert_eq!(short(None, Some(7)), 1);
+        assert_eq!(short(Some(StaticKey::Entity(8)), Some(7)), 1);
+        // Its own near face, the ground, or a target that is no prop.
+        assert_eq!(short(Some(StaticKey::Entity(7)), Some(7)), 0);
+        assert_eq!(short(Some(StaticKey::Cell(1)), Some(7)), 0);
+        assert_eq!(short(None, None), 0);
+        // Off the line: someone else's.
+        let off = [strike(piece + Vec3::Y * 2.0, None)];
+        assert_eq!(short_strikes(&off, gun, column, Some(7)), 0);
     }
 
     /// #814's 11-27 check: the boulder she wedged on (object 42914, its
