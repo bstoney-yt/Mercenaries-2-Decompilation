@@ -1395,6 +1395,34 @@ impl VehicleSpec {
         }
     }
 
+    /// How the turrets under seat `seat` move whoever rides it, model
+    /// space, with the main turret turned `turret` and each aimer at
+    /// `aims`: a tank's cupola ring carries its gunner round.
+    ///
+    /// From the 360 code: a rider is linked to the seat's hardpoint and
+    /// takes that node's whole transform each frame (`LinkPlace_Children`
+    /// 0x8225D6E8). The turret the seat itself aims is left out: the seat
+    /// idle turns the rider after it ([`crate::seat_aim`]).
+    pub fn seat_carry(&self, seat: u32, turret: f32, aims: &[(f32, f32)]) -> Mat4 {
+        let node = self.seating.as_deref().and_then(|s| {
+            let hardpoint = s.seats.get(s.seat(seat)?)?.hardpoint?;
+            self.node_names.iter().position(|&n| n == hardpoint)
+        });
+        let Some(n) = node else {
+            return Mat4::IDENTITY;
+        };
+        let own = self.aimer_of_seat(seat);
+        let mut m = Mat4::IDENTITY;
+        for (j, (a, &(yaw, pitch))) in self.aimers.iter().zip(aims).enumerate() {
+            if Some(j) != own {
+                m = a.transform(n, yaw, pitch) * m;
+            }
+        }
+        if self.turret.get(n).copied().unwrap_or(false) && !self.turns_main_turret(Some(seat)) {
+            m = self.turret_transform(turret) * m;
+        }
+        m
+    }
     /// Where node `i` is, model space, with the main turret turned
     /// `turret` and each aimer at `aims` (yaw, pitch).
     pub fn node_place(&self, i: usize, turret: f32, aims: &[(f32, f32)]) -> Option<Mat4> {
@@ -2673,6 +2701,39 @@ mod tests {
             copies,
         }];
         s.with_seating(Some(std::sync::Arc::new(seating)))
+    }
+
+    // The AMX30's gunner faced ahead while the ring under her seat turned.
+    #[test]
+    fn a_ring_carries_the_seat_on_it_round() {
+        let seat = name_hash("seat_gunner");
+        let on = |spec: VehicleSpec, node: usize| {
+            let mut seating = spec.seating.as_deref().unwrap().clone();
+            let i = seating.seat(seat).unwrap();
+            seating.seats[i].hardpoint = Some(spec.node_names[node]);
+            spec.with_seating(Some(std::sync::Arc::new(seating)))
+        };
+        let s = ringed(false);
+        let k = s.aimer_of_seat(seat).unwrap();
+        let ring = 1 - k;
+        let n = s.aimers[ring].yaw_nodes.iter().position(|&y| y).unwrap();
+        let pivot = s.aimers[ring].yaw_pivot.unwrap();
+        let s = on(s, n);
+        let mut aims = vec![(0.0, 0.0); 2];
+        aims[k] = (0.0, 0.2);
+        aims[ring] = (1.5, 0.0);
+        let m = s.seat_carry(seat, 0.0, &aims);
+        let ahead = m.transform_vector3(Vec3::Z);
+        assert!((ahead.x.atan2(ahead.z) - 1.5).abs() < 1e-4, "{ahead}");
+        assert!((m.transform_point3(pivot) - pivot).length() < 1e-4);
+        // The gun her seat aims itself moves only her pose, not her seat.
+        let j = m151();
+        let k = j.aimer_of_seat(seat).unwrap();
+        let n = j.aimers[k].yaw_nodes.iter().position(|&y| y).unwrap();
+        let j = on(j, n);
+        let mut aims = vec![(0.0, 0.0); j.aimers.len()];
+        aims[k] = (0.7, 0.1);
+        assert_eq!(j.seat_carry(seat, 0.0, &aims), Mat4::IDENTITY);
     }
 
     // The gun trucks' guns turn on a ring that turns too: each went the
