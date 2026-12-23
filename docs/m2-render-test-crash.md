@@ -34,10 +34,11 @@ processes on it then. In all the GPU suite ran 80 times, within 60 minutes.
 ## Ruled out
 
 - **A test that always crashes:** all 33 pass on every run.
-- **Two tests driving their backends at once:** each holds the `GPU` mutex
-  for as long as its backend lives (`crates/m2-render/tests/gpu.rs:20-55`;
-  the backend field is declared before the guard, so it is dropped first).
-  The one test that skips the mutex is the ignored timing (line 1512).
+- **Two tests driving their backends at once:** every GPU test holds the
+  `GPU` mutex for as long as its backend lives, and drops the backend first.
+  The 33 that run get both from `backend()`
+  (`crates/m2-render/tests/gpu.rs:20-55`); the ignored timing takes the mutex
+  itself before making its backend (line 1509).
 - **The submit thread outliving its backend:** `Submitter`'s `Drop` joins it
   (`src/gpu/submit.rs:181`), and it is the backend's first field
   (`src/gpu/mod.rs:875`).
@@ -51,6 +52,12 @@ processes on it then. In all the GPU suite ran 80 times, within 60 minutes.
   makes its own instance (`src/gpu/mod.rs:1134`). The mutex does not cover a
   test thread's exit, so driver code run as a thread exits could overlap the
   next test's load. Nothing here shows that it does.
+- Something particular to the workspace build. `cargo test --workspace` with
+  `RUSTFLAGS="-D warnings"`, the command that crashed, was not repeated. It
+  turns on more dependency features than `-p m2-render --features wgpu`
+  does: among them `webgl` and `fragile-send-sync-non-atomic-wasm` in the
+  `wgpu` crates, `arc_lock` in `parking_lot` and more of the `windows`
+  crates (`cargo tree -e features`). Their effect was not tested.
 - Load from other processes on the GPU at the time of the crash.
 - The second adapter (Quadro P2000), which no run used.
 
