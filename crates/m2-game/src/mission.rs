@@ -1973,6 +1973,26 @@ impl Mission {
         w.misc.source_music == Some(state) || w.init.music_entry_states.contains(&state)
     }
 
+    /// The score's state, for a radio to keep as it begins; none asked
+    /// for yet counts as `none`, as in [`Self::radio_may_play`].
+    pub fn music_state(&self) -> String {
+        match self.world.borrow().music.state() {
+            "" => "none".to_owned(),
+            s => s.to_owned(),
+        }
+    }
+
+    /// Puts the score back in `state` as a radio is left
+    /// ([`crate::music::Music::restore`]). The cue is returned, and queued
+    /// as a command too: it then lands after any queued before it, and
+    /// before any the scripts ask for next.
+    pub fn restore_music(&self, state: &str) -> Option<String> {
+        let mut w = self.world.borrow_mut();
+        let cue = w.music.restore(state);
+        w.commands.push(Command::Music(cue.clone()));
+        cue
+    }
+
     /// How many states the scripts asked the score for
     /// ([`crate::music::Music::asks`]).
     pub fn music_asks(&self) -> u32 {

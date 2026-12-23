@@ -297,6 +297,9 @@ pub struct Trespass {
 /// - A radio starts only over a state of the score it may take over
 ///   from ([`Mission::radio_may_play`]), and ends when the scripts ask the
 ///   score for another.
+/// - The score's state is kept as a radio begins, and asked for again on
+///   leaving its reach. Not when the scripts ended the radio: theirs is
+///   the newer state.
 /// - The radio playing keeps playing until she leaves its own reach.
 /// - The song is a random one of the playlist but the one just played,
 ///   one draw over the others; the next starts as one ends, after the
@@ -309,6 +312,8 @@ pub struct Trespass {
 struct Radio {
     /// The score's cue as the scripts last set it.
     score: Option<String>,
+    /// The score's state as the radio playing began.
+    kept: Option<String>,
     /// The radio playing over it (its entity, cue, place and reach).
     playing: Option<(u32, String, Vec3, f32)>,
     /// The random numbers the song draw takes (the engine's generator).
@@ -364,7 +369,39 @@ impl Radio {
                 Some(_) => !asked,
                 None => mission.radio_may_play(),
             });
-        self.tune(near, |hash| mission.playlist(hash))
+        let was_playing = self.playing.is_some();
+        let change = self.tune(near, |hash| mission.playlist(hash));
+        self.keep(
+            was_playing,
+            asked,
+            change,
+            || mission.music_state(),
+            |kept| mission.restore_music(kept),
+        )
+    }
+
+    /// Keeps the score's `state` as a radio begins, and on leaving it has
+    /// `restore` bring that back in place of `change`, unless the scripts
+    /// `asked` for another.
+    fn keep(
+        &mut self,
+        was_playing: bool,
+        asked: bool,
+        change: Option<Option<String>>,
+        state: impl FnOnce() -> String,
+        restore: impl FnOnce(&str) -> Option<String>,
+    ) -> Option<Option<String>> {
+        match (was_playing, self.playing.is_some()) {
+            (false, true) => self.kept = Some(state()),
+            (true, false) => {
+                if let Some(kept) = self.kept.take().filter(|_| !asked) {
+                    self.score = restore(&kept);
+                    return Some(self.score.clone());
+                }
+            }
+            _ => {}
+        }
+        change
     }
 
     /// The radio she hears of those `in_reach` of her: the one playing
@@ -12382,6 +12419,56 @@ mod tests {
         // The score running out starts no song.
         radio.ended = true;
         assert_eq!(radio.tune(None, songs), None);
+    }
+
+    #[test]
+    fn leaving_a_radio_brings_back_the_state_kept_as_it_began() {
+        let hq = m2_engine::music_source::MusicSource {
+            entity: 0xcc77f,
+            layer: 0,
+            at: Vec3::ZERO,
+            playlist: 1,
+            reach: 25.0,
+        };
+        let songs = |_| vec!["a".to_owned(), "b".to_owned()];
+        let mut radio = super::Radio::default();
+        // `state` is the score's as this step runs.
+        let mut step = |near, asked, state: &str, score: &str| {
+            radio.score = Some(score.to_owned());
+            let was = radio.playing.is_some();
+            let change = radio.tune(near, songs);
+            let mut restored = None;
+            let change = radio.keep(
+                was,
+                asked,
+                change,
+                || state.to_owned(),
+                |kept| {
+                    restored = Some(kept.to_owned());
+                    Some(format!("mu_{kept}"))
+                },
+            );
+            (change.flatten(), restored)
+        };
+        // The score drifts while the radio plays: the first state returns.
+        step(Some(hq), false, "explore", "mu_explore");
+        step(Some(hq), false, "none", "mu_none");
+        assert_eq!(
+            step(None, false, "none", "mu_none"),
+            (Some("mu_explore".into()), Some("explore".into()))
+        );
+        // The scripts asked for another: theirs stands.
+        step(Some(hq), false, "explore", "mu_explore");
+        assert_eq!(
+            step(None, true, "action", "mu_action"),
+            (Some("mu_action".into()), None)
+        );
+        // The next radio keeps the state as it begins.
+        step(Some(hq), false, "silence", "mu_silence");
+        assert_eq!(
+            step(None, false, "none", "mu_none").1,
+            Some("silence".into())
+        );
     }
 
     #[test]
