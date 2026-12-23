@@ -7409,6 +7409,10 @@ fn look(game: &Game, mission: &mut Mission, sighted: &mut HashMap<u32, bool>) {
     };
     mission.set_camera(camera);
     mission.world().borrow_mut().light_now = game.light_now();
+    // What stands under a point ahead of her camera, for the natives that
+    // place things there.
+    mission.world().borrow_mut().ground =
+        (game.scene.world.as_ref()).map(|w| w.physics.ground_snapshot());
     let watched = mission.sight_watched();
     sighted.retain(|g, _| watched.contains(g));
     if watched.is_empty() {
@@ -8126,7 +8130,8 @@ impl SatBlipCheck {
 /// script asks (`Pg.SpawnFromCamera(<template>, 300, 100)`), and the
 /// height it is first seen at in the scene. Two seconds into play it is
 /// asked for; prints `spawn-height-check: PASS` when it comes up within
-/// [`SPAWN_HEIGHT_SLACK`] of 100 m over where she stood, else
+/// [`SPAWN_HEIGHT_SLACK`] of 100 m over the terrain or water at its point
+/// (where she stood while no terrain is loaded), else
 /// `spawn-height-check: FAIL <why>`. It waits [`SPAWN_HEIGHT_WAIT`] for
 /// the helicopter; a run that ends first fails.
 #[derive(Debug, Default)]
@@ -8171,10 +8176,14 @@ impl SpawnHeightCheck {
                 .call::<mlua::Value>((PURSUIT_HELI, 300, PURSUIT_HELI_UP));
             match heli.map(|v| m2_game::events::as_guid(&v)) {
                 Ok(Some(g)) => {
-                    let want = feet + PURSUIT_HELI_UP;
+                    let at = (mission.world().borrow().objects.get(&g)).map(|o| *o.position);
+                    let ground = at
+                        .zip(game.scene.world.as_ref())
+                        .and_then(|(at, w)| w.physics.ground_snapshot().height(at[0], at[2]));
+                    let want = ground.unwrap_or(feet) + PURSUIT_HELI_UP;
                     eprintln!(
-                        "spawn-height-check: {g:#x} asked for {PURSUIT_HELI_UP} m over her \
-                         {feet:.1}: {want:.1}"
+                        "spawn-height-check: {g:#x} asked for {PURSUIT_HELI_UP} m over the \
+                         ground at its point ({ground:?}, her feet {feet:.1}): {want:.1}"
                     );
                     self.asked = Some((g, want));
                 }
