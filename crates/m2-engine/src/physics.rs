@@ -17685,11 +17685,17 @@ mod tests {
         }
     }
 
-    /// Two jeeps driven at each other at `speed` m/s each, `aside` metres off
+    /// Two jeeps sent at each other at `speed` m/s each, `aside` metres off
     /// line, with one `standing` still if asked: over 12 starting gaps (where
     /// in a step they first meet), the most either rose and the least either
-    /// stayed upright.
-    fn head_on(speed: f32, aside: f32, standing: bool) -> (f32, f32) {
+    /// stayed upright. They coast, or with `throttle` the moving ones hold
+    /// theirs wide open and only the second from their first contact counts:
+    /// held on, a jeep then rears up against what it pushes (GAPS P10).
+    fn head_on(speed: f32, aside: f32, standing: bool, throttle: bool) -> (f32, f32) {
+        let go = VehicleControls {
+            throttle: 1.0,
+            ..Default::default()
+        };
         let (mut rose, mut upright) = (0.0f32, 1.0f32);
         for k in 0..12 {
             let mut p = Physics::new();
@@ -17707,17 +17713,28 @@ mod tests {
             if !standing {
                 p.set_vehicle_velocity(b, -Vec3::Z * speed);
             }
-            let mut met = false;
-            for _ in 0..180 {
+            let mut met = None;
+            for i in 0..180 {
+                if throttle {
+                    p.drive(a, go);
+                    if !standing {
+                        p.drive(b, go);
+                    }
+                }
                 p.step(DT);
-                met |= !p.vehicle_bumps(a).is_empty();
+                if !p.vehicle_bumps(a).is_empty() {
+                    met.get_or_insert(i);
+                }
+                if throttle && met.is_some_and(|first| i > first + 60) {
+                    break;
+                }
                 for id in [a, b] {
                     let at = p.vehicle_transform(id).unwrap();
                     rose = rose.max(at.w_axis.y - rest);
                     upright = upright.min(at.y_axis.y);
                 }
             }
-            assert!(met, "they never met");
+            assert!(met.is_some(), "they never met");
         }
         (rose, upright)
     }
@@ -17726,7 +17743,7 @@ mod tests {
     #[test]
     fn jeeps_meeting_head_on_at_speed_stay_on_the_ground() {
         for speed in [17.75, 35.0] {
-            let (rose, upright) = head_on(speed, 0.0, false);
+            let (rose, upright) = head_on(speed, 0.0, false, false);
             assert!(rose < 0.5, "at {speed} m/s each one rose {rose} m");
             assert!(upright > 0.9, "at {speed} m/s each one tipped: {upright}");
         }
@@ -17735,15 +17752,26 @@ mod tests {
     #[test]
     fn jeeps_meeting_off_line_at_speed_stay_on_the_ground() {
         for aside in [0.9, 1.6] {
-            let (rose, upright) = head_on(35.0, aside, false);
+            let (rose, upright) = head_on(35.0, aside, false, false);
             assert!(rose < 0.5, "{aside} m off line one rose {rose} m");
             assert!(upright > 0.9, "{aside} m off line one tipped: {upright}");
         }
     }
 
     #[test]
+    fn jeeps_meeting_at_full_throttle_are_not_thrown_by_the_hit() {
+        for speed in [17.75, 35.0] {
+            for aside in [0.0, 0.9, 1.6] {
+                let (rose, upright) = head_on(speed, aside, false, true);
+                assert!(rose < 0.5, "{speed} m/s, {aside} m off: rose {rose} m");
+                assert!(upright > 0.9, "{speed} m/s, {aside} m off: {upright}");
+            }
+        }
+    }
+
+    #[test]
     fn a_jeep_driven_into_a_standing_one_at_speed_stays_on_the_ground() {
-        let (rose, upright) = head_on(35.0, 0.0, true);
+        let (rose, upright) = head_on(35.0, 0.0, true, false);
         assert!(rose < 0.5, "one rose {rose} m");
         assert!(upright > 0.9, "one tipped: {upright}");
     }
