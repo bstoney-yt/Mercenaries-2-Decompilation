@@ -48,9 +48,9 @@ now given to these functions in the project's Ghidra database
   warns past **400 m** (160,000 squared) and pulls the far player back at
   **500 m** (250,000 squared); its boundary effect goes enter, warning,
   exit, out (`Coop_BoundaryEffectState` 0x8243E330).
-- The port: its tank steers linearly and its boat through the circle
-  scaling; it has no crosshair target pick of this kind; co-op is
-  parked.
+- The port: its tank steers and takes its throttle as above; its boat
+  steers through the circle scaling; it has no crosshair target pick of
+  this kind; co-op is parked.
 
 ## Pad handlers (recovered code)
 
@@ -182,9 +182,10 @@ same defaults set 10, 600, 400 and 500 for other network values (Open).
 
 | What | 360 | Rust |
 |---|---|---|
-| Tank steering | left stick across, squared with sign | linear (`game.rs`, `-movement.x`) |
-| Tank throttle | larger of stick along and A less X | `movement.y` |
-| Boat steering | raw stick across | the circle-scaled stick |
+| Tank steering | left stick across, squared with sign | the same (`tank_pad.rs`), from the stick past XInput's round dead zone, scaled into a circle (inferred to stand for the 360's raw across) |
+| Tank throttle | larger of stick along (remapped) and A less X | the larger of the stick's along and A less X (`tank_pad.rs`); no remap; A and X are 0 or 1 (XInput has no pressure) |
+| Boat steering | raw stick across | the circle-scaled stick (the port keeps no raw left stick) |
+| Boat brake | X held | X is reverse, the left trigger brakes, as a car |
 | Crosshair target | box within 0.1 of (0, -0.25), nearest, 4,096 m, ray check | none of this kind found |
 | Aim point | camera distance / cos pitch, 2-40 m | not checked |
 | Co-op tether | 400 m warning, 500 m pull back | co-op parked |
@@ -193,7 +194,8 @@ same defaults set 10, 600, 400 and 500 for other network values (Open).
 
 1. Steer a tank with the left stick's across squared (keeping its sign),
    and take its throttle from the larger of the stick's along and A less
-   X.
+   X. Done, but for the stick-to-circle remap of the along; to check in
+   play.
 2. Steer a boat with the raw stick across; brake is X held (1 or 0).
 3. Pick the crosshair's target as the 360 does (box near (0, -0.25),
    nearest along the aim, ray check with mask 0x223F6FDA).
@@ -206,7 +208,7 @@ Coverage: 98 functions named (tag `pslot-2026-12-02`), all new: 6,629 to
 6,727 of 38,832 functions (17.07% to 17.32%).
 
 For the port: in a tank, hold the stick half across and log the
-steering input (360: 0.25; port today: 0.5).
+steering input (360: 0.25, and the port now).
 
 ## Still open
 
