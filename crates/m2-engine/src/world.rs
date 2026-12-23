@@ -406,6 +406,11 @@ pub struct Templates {
     pub vehicle_classes: HashMap<u32, u8>,
     /// Each template's exhausts, by id ([`crate::vehicle_parts`]).
     pub exhausts: HashMap<u32, Vec<crate::vehicle_parts::Exhaust>>,
+    /// Each template's junction flow control, by id
+    /// ([`crate::flow_control`]).
+    pub flow_controls: HashMap<u32, crate::flow_control::Kind>,
+    /// The dynamic-road templates, by id ([`crate::dynamic_road`]).
+    pub dynamic_roads: HashMap<u32, crate::dynamic_road::Template>,
     /// Each template's effects shown as it moves through water, by id
     /// ([`crate::water_effects`]).
     pub water_effects: HashMap<u32, Vec<crate::water_effects::WaterEffect>>,
@@ -1586,6 +1591,10 @@ impl Templates {
             sound_gears,
             vehicle_classes: crate::vehicle_class::read(&db),
             exhausts: crate::vehicle_parts::read(&db),
+            flow_controls: crate::flow_control::read(&db),
+            dynamic_roads: crate::dynamic_road::read(&db, |m| {
+                crate::dynamic_road::model_nodes(source, m)
+            }),
             water_effects: crate::water_effects::read(&db),
             winches: crate::winch::read(&db),
             connect_points: crate::winch::connect_points(&db),
@@ -2029,6 +2038,12 @@ pub struct WorldIndex {
     pub roads: Vec<Road>,
     /// Where roads meet (`RoadIntersection`).
     pub junctions: Vec<Junction>,
+    /// The junctions' flow controls: the road pieces and the light and
+    /// stop-sign props with a `PopulationFlow` ([`crate::flow_control`]).
+    pub flow_controls: Vec<crate::flow_control::Spot>,
+    /// The bridge and elevated-freeway pieces whose roads close when they
+    /// go ([`crate::dynamic_road`]).
+    pub dynamic_roads: Vec<crate::dynamic_road::Piece>,
     /// Links from a junction (or a point of its own) to up to two others
     /// (`IntersectionToIntersection`), which join the GPS road graph's
     /// pieces ([`crate::gps_route`]).
@@ -2355,6 +2370,14 @@ impl WorldIndex {
                     }
                 }
                 world.add_junctions(&layer);
+                world.flow_controls.extend(crate::flow_control::placed(
+                    &layer,
+                    &assets.templates.flow_controls,
+                ));
+                world.dynamic_roads.extend(crate::dynamic_road::placed(
+                    &layer,
+                    &assets.templates.dynamic_roads,
+                ));
                 world.lamps.extend(crate::lights::read_placed(
                     &layer,
                     (!is_static).then_some(e.name_hash),
@@ -3089,11 +3112,18 @@ impl WorldIndex {
                     });
                 }
             }
+            // A bridge or freeway end piece (a dynamic road, whose record
+            // holds a `RoadIntersection`) is an object of its own: it has
+            // health and dies as one (0x8222DF18 posts its going to the
+            // road manager), so it stays.
             let not_templates: HashSet<u32> = NOT_TEMPLATES
                 .iter()
                 .filter_map(|c| layer.component(c))
                 .flat_map(|c| c.records().unwrap_or_default())
                 .map(|(entity, _)| entity)
+                .filter(|&e| {
+                    !at(e).is_some_and(|p| assets.templates.dynamic_roads.contains_key(&p.parent))
+                })
                 .collect();
             let logging = std::env::var("M2_LOG_FOLIAGE").as_deref() == Ok("on");
             let mut named: Vec<(u32, &str)> = layer.names().into_iter().collect();

@@ -36,14 +36,20 @@
 //!   loose: 0x82153B30 lets buildings, the ground, debris, winches and AI
 //!   occluders by ([`m2_engine::Physics::box_clear`]). Invented: off the roads the
 //!   rings are laid from the road she was last on.
-//!   Not ported: junctions' stop lines and flow control (no layer read
-//!   holds an `RtFlowControl`); the 360's density grid for rings that
-//!   ask it; the upkeep of states 7 and 8 (0x8226AE98).
+//! - At a junction ([`m2_engine::flow_control`]): the junction pieces'
+//!   and the light props' flow controls hold the cars bound for them
+//!   (0x822B81A0, 0x822B9210), and a car picks its way on as it nears the
+//!   junction (0x822FF590): a 0.2 chance of a turn, else the other order
+//!   of turns, the first arm that fits taken, else back the way it came.
+//!   Not ported: the 360's density grid for rings that ask it; the upkeep
+//!   of states 7 and 8 (0x8226AE98).
 
 use std::collections::{HashMap, HashSet};
 
 use m2_engine::car_ahead::{self, Order, ReactState};
 use m2_engine::car_driver::{CarDriver, CarInputs, CarState};
+use m2_engine::dynamic_road::Piece;
+use m2_engine::flow_control::{self, Arms, FlowControls, Spot};
 use m2_engine::physics::StaticKey;
 use m2_engine::population::{DensityZone, zone_at};
 use m2_engine::road_population::{self, Mode, Spawner, Viewer};
@@ -60,6 +66,9 @@ const SHORTEST: f32 = 12.0;
 const END_GAP: f32 = 6.0;
 /// A point of the way is reached this near, metres.
 const ARRIVE: f32 = 6.0;
+/// Or once gone past it, this near (Invented: wide enough for a car that
+/// ran a lane's width or two wide of it).
+const PASSED: f32 = 20.0;
 /// A road's end meets a junction's port this near, metres.
 const PORT: f32 = 8.0;
 /// Top speed when the template gives none, m/s.
@@ -145,6 +154,22 @@ pub struct RoadTraffic {
     reloading: HashMap<u32, Vec3>,
     /// Her place last frame, for her speed.
     last_focus: Option<Vec3>,
+    /// The junctions' flow controls ([`flow_control`]), the junctions
+    /// with their arms, each road's end junctions, and the way each car
+    /// will take at the end of its road (picked as it nears the
+    /// junction, which a T-junction's arms ask).
+    flow: FlowControls,
+    arms: Vec<Arms>,
+    road_ends: HashMap<u32, [u32; 2]>,
+    plans: HashMap<u32, Option<(usize, bool)>>,
+    /// Whether a car held at a junction has been logged.
+    held_logged: bool,
+    /// What the junction check reads ([`JunctionStats`]).
+    pub stats: JunctionStats,
+    /// The bridge and elevated-freeway pieces whose going closes roads
+    /// ([`m2_engine::dynamic_road`]), by entity, and those gone.
+    dynamic: HashMap<u32, Piece>,
+    gone: HashSet<u32>,
     /// Each one's wanted lane (the one it came out in) and its
     /// lane-change flag ([`road_driver::choose_lane`]).
     lane_wanted: HashMap<u32, (usize, bool)>,
@@ -153,6 +178,21 @@ pub struct RoadTraffic {
     people_timers: m2_engine::population::PeopleTimers,
     people_turn: u32,
     walkers_made: u32,
+}
+
+/// Counts for the junction check (`--junctions`): the cars a junction's
+/// control slowed or stopped, by kind; the ways a car could not take for
+/// a closed road; and the cars that drove onto a closed road (which must
+/// stay none).
+#[derive(Debug, Default)]
+pub struct JunctionStats {
+    pub held_by_light: HashSet<u32>,
+    /// (junction index, car).
+    pub stopped_by_light: HashSet<(usize, u32)>,
+    pub held_by_yield: HashSet<u32>,
+    /// By closed road (entity): the ways not taken for it.
+    pub turned_from_closed: HashMap<u32, u32>,
+    pub onto_closed: Vec<(u32, u32)>,
 }
 
 /// A place for one to come out ([`RoadTraffic::places_on`]): the road,
@@ -166,11 +206,51 @@ impl RoadTraffic {
         v.spot.is_some_and(|(e, _, _)| self.cars.contains_key(&e))
     }
 
-    fn index(&mut self, roads: &[Road], junctions: &[Junction]) {
+    fn index(
+        &mut self,
+        roads: &[Road],
+        junctions: &[Junction],
+        controls: &[Spot],
+        dynamic: &[Piece],
+    ) {
         if self.indexed {
             return;
         }
         self.indexed = true;
+        self.flow = FlowControls::new(controls);
+        self.arms = junctions
+            .iter()
+            .map(|j| Arms {
+                entity: j.entity,
+                at: j.position,
+                arms: j.ports.clone(),
+            })
+            .collect();
+        self.road_ends = roads.iter().map(|r| (r.entity, r.ends)).collect();
+        // The dynamic roads' builds close the roads in their slots off
+        // the road's two ends (0x82268DB0).
+        self.dynamic = dynamic.iter().map(|p| (p.entity, p.clone())).collect();
+        let shut: Vec<u32> = dynamic
+            .iter()
+            .flat_map(|p| p.built.closed.iter().copied())
+            .collect();
+        for &r in &shut {
+            self.flow.close_road(r, &self.arms);
+        }
+        eprintln!(
+            "dynamic roads: {} pieces, {} roads closed by their builds",
+            dynamic.len(),
+            shut.len()
+        );
+        let count = |k| controls.iter().filter(|c| c.kind == k).count();
+        eprintln!(
+            "flow controls: {} ({} lights, {} yields, {} T-junctions, {} stop signs)",
+            controls.len(),
+            count(flow_control::Kind::TrafficLight),
+            count(flow_control::Kind::Yield),
+            count(flow_control::Kind::YieldT),
+            count(flow_control::Kind::StopSign)
+        );
         self.rng = 0x2545_f491;
         self.net = Some(RoadNet::new(roads, junctions));
         self.net_roads = roads
@@ -194,6 +274,102 @@ impl RoadTraffic {
             roads.len(),
             junctions.len()
         );
+    }
+
+    /// The dynamic-road pieces among `gone` (entities of objects that
+    /// died) close their roads, once each: the piece's own and the road or
+    /// piece each of its ends joins (`RoadMgr_OnObjectGone` 0x82263058).
+    /// Returns the roads closed.
+    pub fn objects_gone(&mut self, gone: impl IntoIterator<Item = u32>) -> Vec<u32> {
+        let mut closed = Vec::new();
+        for e in gone {
+            let Some(piece) = self.dynamic.get(&e) else {
+                continue;
+            };
+            if !self.gone.insert(e) {
+                continue;
+            }
+            let roads = piece.closes();
+            for &r in &roads {
+                self.flow.close_road(r, &self.arms);
+            }
+            // The ways picked are picked again at their junctions.
+            self.plans.clear();
+            eprintln!("dynamic road: {e:#x} gone, roads closed {roads:x?}");
+            closed.extend(roads);
+        }
+        closed
+    }
+
+    /// The dynamic-road pieces, by entity.
+    pub fn dynamic_pieces(&self) -> impl Iterator<Item = u32> + '_ {
+        self.dynamic.keys().copied()
+    }
+
+    /// Each dynamic-road piece not yet gone: its entity, where it stands
+    /// and the roads its going would close.
+    pub fn standing_pieces(&self) -> Vec<(u32, Vec3, Vec<u32>)> {
+        let mut v: Vec<_> = self
+            .dynamic
+            .values()
+            .filter(|p| !self.gone.contains(&p.entity))
+            .map(|p| (p.entity, p.at, p.closes()))
+            .collect();
+        v.sort_by_key(|p| p.0);
+        v
+    }
+
+    /// The junctions a traffic light has entered: each one's index, where
+    /// it stands and its light timer's phase.
+    pub fn lit_junctions(&self) -> Vec<(usize, Vec3, usize)> {
+        let mut out: Vec<(usize, Vec3, usize)> = self
+            .flow
+            .timers
+            .iter()
+            .filter_map(|(&j, t)| Some((j, self.arms.get(j)?.at, t.phase)))
+            .collect();
+        out.sort_by_key(|a| a.0);
+        out
+    }
+
+    /// Where the junctions that any of `roads` (entities) meet stand,
+    /// leaving out those where only they and other dynamic-road pieces
+    /// meet (the joints along a bridge).
+    pub fn junctions_of(&self, roads: &[u32]) -> Vec<Vec3> {
+        self.arms
+            .iter()
+            .filter(|j| j.arms.iter().any(|(r, _)| roads.contains(r)))
+            .filter(|j| {
+                j.arms
+                    .iter()
+                    .any(|(r, _)| !roads.contains(r) && !self.dynamic.contains_key(r))
+            })
+            .map(|j| j.at)
+            .collect()
+    }
+
+    /// Whether road `road` (entity) is one traffic drives, met by a
+    /// junction.
+    pub fn drives(&self, road: u32, roads: &[Road]) -> bool {
+        self.by_entity
+            .get(&road)
+            .is_some_and(|&i| roads[i].drivable() && roads[i].points.len() >= 2)
+            && self
+                .arms
+                .iter()
+                .any(|j| j.arms.iter().any(|&(r, _)| r == road))
+    }
+
+    /// Whether road `road` (entity) is closed.
+    pub fn is_closed(&self, road: u32) -> bool {
+        self.flow.closed.contains(&road)
+    }
+
+    /// The road (entity) each road car is on now.
+    pub fn car_roads<'a>(&'a self, roads: &'a [Road]) -> impl Iterator<Item = (u32, u32)> + 'a {
+        self.cars
+            .iter()
+            .filter_map(|(&e, c)| Some((e, roads.get(c.road)?.entity)))
     }
 
     /// What vehicle list `id` sends onto the roads: its entries that are
@@ -240,7 +416,12 @@ impl RoadTraffic {
             return;
         };
         let index = &world.index;
-        self.index(&index.roads, &index.junctions);
+        self.index(
+            &index.roads,
+            &index.junctions,
+            &index.flow_controls,
+            &index.dynamic_roads,
+        );
         for t in self.loading.values_mut() {
             *t += dt;
         }
@@ -521,6 +702,9 @@ impl RoadTraffic {
         self.loading.clear();
         self.reloading.clear();
         self.taken.clear();
+        self.plans.clear();
+        self.lane_wanted.clear();
+        self.flow.forget_cars();
         gone
     }
 
@@ -752,6 +936,11 @@ impl RoadTraffic {
             .filter_map(|v| {
                 let (e, _, _) = v.spot?;
                 let car = self.cars.get(&e)?;
+                // A wrecked one, or hers, no longer drives the roads: it
+                // keeps no place in a junction's line.
+                if v.wrecked || self.taken.contains(&e) {
+                    return None;
+                }
                 let m = physics.vehicle_transform(v.id?)?;
                 Some(OnRoad {
                     entity: e,
@@ -776,6 +965,13 @@ impl RoadTraffic {
                 )
             })
             .or(player.map(|p| (p, None, Vec3::ZERO)));
+        // The junctions' controls, each frame (0x8240ADF8): the light
+        // timers on, the queues let go of the cars past them.
+        self.flow.update(dt, &self.arms, &self.road_ends, |e| {
+            mine.iter()
+                .find(|o| o.entity == e)
+                .map(|o| (o.at, o.heading.normalize_or_zero()))
+        });
         for (i, v) in vehicles.iter().enumerate() {
             let (Some((entity, _, _)), Some(id)) = (v.spot, v.id) else {
                 continue;
@@ -797,7 +993,7 @@ impl RoadTraffic {
             for _ in 0..4 {
                 let r = &roads[car.road];
                 let target = lane_point(r, car.next, car.forward, car.lane);
-                if flat(target - here).length() >= ARRIVE {
+                if !reached(r, car, target, here) {
                     break;
                 }
                 let last = r.points.len() - 1;
@@ -807,7 +1003,30 @@ impl RoadTraffic {
                     // A road that leads nowhere: it stays, stopped short
                     // of its end (0x822B9440), not turned back.
                     _ if self.ways_out(car, roads).is_empty() => break,
-                    _ => car = self.turn_off(car, roads),
+                    // Held at the line by the junction's control: it does
+                    // not go on to the next road until let go.
+                    _ if self.held_at_line(entity, car, roads) => break,
+                    _ => {
+                        // A way picked before a road closed is picked again.
+                        let way = match self.plans.remove(&entity) {
+                            Some(w)
+                                if w.is_none_or(|(k, _)| {
+                                    !self.flow.closed.contains(&roads[k].entity)
+                                }) =>
+                            {
+                                w
+                            }
+                            _ => self.plan(car, roads),
+                        };
+                        car = self.take(car, way, roads);
+                        let now = roads[car.road].entity;
+                        if self.flow.closed.contains(&now) {
+                            eprintln!(
+                                "junction check: car {entity:#x} drove onto closed road {now:#x}"
+                            );
+                            self.stats.onto_closed.push((entity, now));
+                        }
+                    }
                 }
             }
             let r = &roads[car.road];
@@ -873,6 +1092,49 @@ impl RoadTraffic {
                 && self.ways_out(car, roads).is_empty()
             {
                 want = 0.0;
+            }
+            // The junction ahead's flow control (0x822B81A0, 0x822B9210):
+            // the first claiming its road whose junction that is.
+            if let Some(j) = self.junction_ahead(car, roads)
+                && let Some(c) = self.flow.holding(r.entity, j)
+            {
+                let way = match self.plans.get(&entity) {
+                    Some(&w) => w,
+                    None => {
+                        let w = self.plan(car, roads);
+                        self.plans.insert(entity, w);
+                        w
+                    }
+                };
+                let to = way.map_or(r.entity, |(k, _)| roads[k].entity);
+                let held = self.flow.speed(c, entity, r.entity, Some(to), want, |m| {
+                    road_driver::near_end(remaining, length, m)
+                });
+                if held < want {
+                    let stats = &mut self.stats;
+                    match self.flow.controls[c].kind {
+                        flow_control::Kind::TrafficLight => {
+                            stats.held_by_light.insert(entity);
+                            // Under the driver's hold (the stop codes are
+                            // negative): it brakes to a stop.
+                            if held < road_driver::HOLD {
+                                stats.stopped_by_light.insert((j, entity));
+                            }
+                        }
+                        flow_control::Kind::Yield | flow_control::Kind::YieldT => {
+                            stats.held_by_yield.insert(entity);
+                        }
+                        flow_control::Kind::StopSign => {}
+                    }
+                }
+                if held < want && !self.held_logged {
+                    self.held_logged = true;
+                    eprintln!(
+                        "flow control: a car held at a junction ({:?}, {held:.1} m/s asked of {want:.1})",
+                        self.flow.controls[c].kind
+                    );
+                }
+                want = want.min(held);
             }
             let ahead = mine
                 .iter()
@@ -1042,7 +1304,7 @@ impl RoadTraffic {
                         continue;
                     }
                     let other = &roads[k];
-                    if !other.drivable() {
+                    if !other.drivable() || self.flow.closed.contains(&road) {
                         continue;
                     }
                     let first = flat(other.points[0] - port).length();
@@ -1056,11 +1318,102 @@ impl RoadTraffic {
         ways
     }
 
-    fn turn_off(&mut self, car: Car, roads: &[Road]) -> Car {
+    /// The junction at the end of its road ahead, by index.
+    /// Whether the control of the junction ahead holds `entity` at the
+    /// line ([`FlowControls::holds_at_line`]).
+    fn held_at_line(&self, entity: u32, car: Car, roads: &[Road]) -> bool {
         let r = &roads[car.road];
-        let ways = self.ways_out(car, roads);
-        if ways.is_empty() {
-            let last = r.points.len() - 1;
+        let Some(j) = self.junction_ahead(car, roads) else {
+            return false;
+        };
+        let Some(c) = self.flow.holding(r.entity, j) else {
+            return false;
+        };
+        let to = self
+            .plans
+            .get(&entity)
+            .copied()
+            .flatten()
+            .map(|(k, _)| roads[k].entity);
+        self.flow.holds_at_line(c, entity, r.entity, to)
+    }
+
+    fn junction_ahead(&self, car: Car, roads: &[Road]) -> Option<usize> {
+        let r = &roads[car.road];
+        let end = if car.forward {
+            r.points[r.points.len() - 1]
+        } else {
+            r.points[0]
+        };
+        self.ends.get(&r.entity).and_then(|ends| {
+            ends.iter()
+                .filter(|(_, port)| flat(*port - end).length() < PORT)
+                .map(|&(j, _)| j)
+                .next()
+        })
+    }
+
+    /// The way it takes at the end of its road (0x822FF590): when the
+    /// controls on its road let it ([`FlowControls::may_turn`]) a 0.2
+    /// chance turns it; that chooses the order of turns it tries
+    /// ([`flow_control::turn_order`]; Inferred: its lane is always on its
+    /// way's side, as the alpha's traffic keeps right); the first arm of
+    /// the junction a turn of that code away ([`flow_control::turn_code`])
+    /// whose road traffic drives is taken. `None`: back the way it came.
+    fn plan(&mut self, car: Car, roads: &[Road]) -> Option<(usize, bool)> {
+        let r = &roads[car.road];
+        let j = self.junction_ahead(car, roads)?;
+        let end = if car.forward {
+            r.points[r.points.len() - 1]
+        } else {
+            r.points[0]
+        };
+        let arms = &self.arms[j];
+        let entry = arms
+            .arms
+            .iter()
+            .position(|&(road, port)| road == r.entity && flat(port - end).length() < PORT)
+            .or_else(|| arms.arms.iter().position(|&(road, _)| road == r.entity))?;
+        let may = self.flow.may_turn(r.entity, car.forward);
+        let turn = may && self.roll() < flow_control::TURN_CHANCE;
+        let arms = &self.arms[j];
+        let mut passed_closed = Vec::new();
+        let mut way = None;
+        'codes: for code in flow_control::turn_order(turn, true) {
+            for (k, &(road, port)) in arms.arms.iter().enumerate() {
+                if k == entry
+                    || flow_control::turn_code(arms.heading(entry), arms.heading(k)) != code
+                {
+                    continue;
+                }
+                if self.flow.closed.contains(&road) {
+                    passed_closed.push(road);
+                    continue;
+                }
+                let Some(&i) = self.by_entity.get(&road) else {
+                    continue;
+                };
+                let other = &roads[i];
+                if !other.drivable() || other.points.len() < 2 {
+                    continue;
+                }
+                let first = flat(other.points[0] - port).length();
+                let last = flat(other.points[other.points.len() - 1] - port).length();
+                way = Some((i, first <= last));
+                break 'codes;
+            }
+        }
+        for r in passed_closed {
+            *self.stats.turned_from_closed.entry(r).or_default() += 1;
+        }
+        way
+    }
+
+    /// Onto the way picked ([`RoadTraffic::plan`]), or back the way it
+    /// came.
+    fn take(&self, car: Car, way: Option<(usize, bool)>, roads: &[Road]) -> Car {
+        let Some((road, forward)) = way else {
+            let last = roads[car.road].points.len() - 1;
             return Car {
                 road: car.road,
                 forward: !car.forward,
@@ -1071,9 +1424,7 @@ impl RoadTraffic {
                 },
                 lane: car.lane,
             };
-        }
-        let k = ((self.roll() * ways.len() as f32) as usize).min(ways.len() - 1);
-        let (road, forward) = ways[k];
+        };
         let last = roads[road].points.len() - 1;
         Car {
             road,
@@ -1085,6 +1436,12 @@ impl RoadTraffic {
             },
             lane: car.lane,
         }
+    }
+
+    #[cfg(test)]
+    fn turn_off(&mut self, car: Car, roads: &[Road]) -> Car {
+        let way = self.plan(car, roads);
+        self.take(car, way, roads)
     }
 
     /// A line per road vehicle out, for checking.
@@ -1247,6 +1604,32 @@ fn lane(road: &Road, s: f32, forward: bool, n: usize) -> (Vec3, Vec3) {
 }
 
 /// Point `i` of a road, moved to lane `n` of traffic going `forward`.
+/// Whether a car at `here` has reached `target`, its way's point `car.next`
+/// on `road`: within [`ARRIVE`], or gone past it along the way within
+/// [`PASSED`] of it. Inferred: the 360's cursor is a fraction along the
+/// road (0x822FF9E8, clamped to 0..1), so a car that runs wide of a point
+/// still comes to it; the alpha's points needed it within 6 m, and a car
+/// that ran wide drove on away from its way.
+fn reached(road: &Road, car: Car, target: Vec3, here: Vec3) -> bool {
+    let off = flat(here - target);
+    if off.length() < ARRIVE {
+        return true;
+    }
+    let p = &road.points;
+    let last = p.len() - 1;
+    // The way it goes at the point: along the piece arriving there.
+    let from = if car.forward {
+        car.next.checked_sub(1)
+    } else {
+        (car.next < last).then_some(car.next + 1)
+    };
+    let Some(from) = from else {
+        return false;
+    };
+    let dir = flat(p[car.next] - p[from]).normalize_or_zero();
+    off.length() < PASSED && off.dot(dir) > 0.0
+}
+
 fn lane_point(road: &Road, i: usize, forward: bool, n: usize) -> Vec3 {
     let p = &road.points;
     let last = p.len() - 1;
@@ -1320,6 +1703,40 @@ mod tests {
             named_road: true,
             ends: [0, 0],
         }
+    }
+
+    // A point is reached within 6 m, or once run past it (within 20 m)
+    // along the piece arriving there; not when short of it or far off.
+    #[test]
+    fn a_car_that_runs_wide_of_a_point_still_comes_to_it() {
+        let r = road(1, &[(0.0, 0.0), (0.0, 40.0), (40.0, 40.0)]);
+        let fwd = Car {
+            road: 0,
+            forward: true,
+            next: 1,
+            lane: 0,
+        };
+        let p = Vec3::new(0.0, 0.0, 40.0);
+        assert!(reached(&r, fwd, p, Vec3::new(1.0, 0.0, 36.0)));
+        assert!(
+            reached(&r, fwd, p, Vec3::new(-8.0, 0.0, 44.0)),
+            "ran past it, wide"
+        );
+        assert!(
+            !reached(&r, fwd, p, Vec3::new(-8.0, 0.0, 30.0)),
+            "short of it"
+        );
+        assert!(!reached(&r, fwd, p, Vec3::new(0.0, 0.0, 70.0)), "far past");
+        // Backwards along the road, the way arriving at point 1 is from 2.
+        let back = Car {
+            forward: false,
+            ..fwd
+        };
+        assert!(reached(&r, back, p, Vec3::new(-7.0, 0.0, 42.0)));
+        assert!(!reached(&r, back, p, Vec3::new(9.0, 0.0, 42.0)));
+        // The first point has no way arriving at it going forward.
+        let start = Car { next: 0, ..fwd };
+        assert!(!reached(&r, start, Vec3::ZERO, Vec3::new(0.0, 0.0, -8.0)));
     }
 
     // What is left of its road ahead, the way it goes (for 0x822B8138's
@@ -1429,7 +1846,7 @@ mod tests {
         r0.ends = [0, 0];
         let roads = [r0];
         let mut t = RoadTraffic::default();
-        t.index(&roads, &[]);
+        t.index(&roads, &[], &[], &[]);
         let her = Vec3::new(0.0, 0.0, 20.0);
         let viewer = Viewer {
             at: her,
@@ -1660,7 +2077,7 @@ mod tests {
             ],
         }];
         let mut t = RoadTraffic::default();
-        t.index(&roads, &junctions);
+        t.index(&roads, &junctions, &[], &[]);
         let at_end = Car {
             road: 0,
             forward: true,
@@ -1672,8 +2089,20 @@ mod tests {
             let c = t.turn_off(at_end, &roads);
             seen.insert((c.road, c.forward, c.next));
         }
-        // Up road 11 from its start, or along road 12 from its end.
+        // Up road 11 from its start (straight on, code 1, when it doesn't
+        // turn), or along road 12 from its end (the turn, code 2, a 0.2
+        // chance).
         assert_eq!(seen, HashSet::from([(1, true, 1), (2, false, 0)]));
+        let straight = (0..200)
+            .filter(|_| t.turn_off(at_end, &roads).road == 1)
+            .count();
+        assert!(
+            (140..=180).contains(&straight),
+            "{straight} of 200 straight on"
+        );
+        // Road 11 destroyed: it only turns.
+        t.flow.closed.insert(11);
+        assert!((0..20).all(|_| t.turn_off(at_end, &roads).road == 2));
         // A dead end turns it round.
         let dead = Car {
             road: 1,
@@ -1683,5 +2112,56 @@ mod tests {
         };
         let back = t.turn_off(dead, &roads);
         assert_eq!((back.road, back.forward, back.next), (1, false, 0));
+    }
+
+    #[test]
+    fn a_bridge_going_closes_the_roads_its_ends_join() {
+        use m2_engine::dynamic_road::{Built, Piece};
+        let roads = [
+            road(10, &[(0.0, 0.0), (0.0, 100.0)]),
+            road(11, &[(0.0, 120.0), (0.0, 200.0)]),
+            road(12, &[(80.0, 110.0), (10.0, 110.0)]),
+        ];
+        let junctions = [Junction {
+            entity: 99,
+            position: Vec3::new(0.0, 0.0, 110.0),
+            ports: vec![
+                (10, Vec3::new(0.0, 0.0, 100.0)),
+                (11, Vec3::new(0.0, 0.0, 120.0)),
+                (12, Vec3::new(10.0, 0.0, 110.0)),
+            ],
+        }];
+        let piece = |entity, ends, closed| Piece {
+            entity,
+            at: Vec3::ZERO,
+            built: Built { ends, closed },
+        };
+        // A bridge joining road 11 and a neighbouring piece, and an on-off
+        // ramp whose build closed road 12.
+        let mut t = RoadTraffic::default();
+        t.index(
+            &roads,
+            &junctions,
+            &[],
+            &[piece(500, [11, 501], vec![]), piece(502, [0, 0], vec![12])],
+        );
+        assert!(t.flow.closed.contains(&12));
+        assert!(!t.flow.closed.contains(&11));
+        let at_end = Car {
+            road: 0,
+            forward: true,
+            next: 1,
+            lane: 0,
+        };
+        // Neither the bridge nor road 12: straight on, or round.
+        assert!((0..20).all(|_| t.turn_off(at_end, &roads).road != 2));
+        // Something else dying closes nothing; the bridge closes itself,
+        // road 11 and its neighbour, once.
+        assert!(t.objects_gone([7]).is_empty());
+        assert_eq!(t.objects_gone([500, 500]), vec![500, 11, 501]);
+        assert!(t.objects_gone([500]).is_empty());
+        assert!(t.flow.closed.contains(&11));
+        let back = t.turn_off(at_end, &roads);
+        assert_eq!((back.road, back.forward, back.next), (0, false, 0));
     }
 }

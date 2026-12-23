@@ -401,6 +401,12 @@ struct Options {
     fight_wait: f32,
     /// With `--screenshot`: seconds of play to watch the traffic for.
     traffic: Option<f32>,
+    /// With `--screenshot`: the junction check, this many seconds a
+    /// phase ([`junctions_for_screenshot`]).
+    junctions: Option<f32>,
+    /// With `--junctions`: bring the piece down with this explosion
+    /// template's blasts (by name), not by putting it among the destroyed.
+    junctions_blast: Option<String>,
     /// With `--screenshot` on foot: face this way (radians from +z towards
     /// +x) before the picture.
     face: Option<f32>,
@@ -1597,6 +1603,15 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
                 o.mission_look = Some(value()?.parse().context("--mission-look expects metres")?)
             }
             "--traffic" => o.traffic = Some(value()?.parse().context("--traffic expects seconds")?),
+            "--junctions-blast" => o.junctions_blast = Some(value()?.to_owned()),
+            "--junctions" => {
+                let s: f32 = value()?.parse().context("--junctions expects seconds")?;
+                anyhow::ensure!(
+                    s.is_finite() && (10.0..=3600.0).contains(&s),
+                    "--junctions expects 10 to 3600 seconds"
+                );
+                o.junctions = Some(s)
+            }
             "--fight-wait" => {
                 o.fight_wait = value()?.parse().context("--fight-wait expects seconds")?
             }
@@ -3824,6 +3839,337 @@ fn traffic_for_screenshot(
     Ok(())
 }
 
+/// `--junctions`: road traffic at a lit junction, then a bridge or
+/// freeway piece going under it. Check set-up, not the game's:
+///
+/// 1. She is stood [`JUNCTION_STAND`] m off the traffic-light junction
+///    nearest her, and `seconds` pass. Logged every 5 s: the light's
+///    phase and the cars the light slowed and stopped.
+/// 2. The dynamic-road piece nearest her whose going closes a road
+///    traffic drives is picked; she is stood [`JUNCTION_STAND`] m off the
+///    junction that road meets nearest it, and `seconds` pass for traffic
+///    to come.
+/// 3. The piece dies: it joins the island's destroyed objects, the path
+///    an object's death takes to the road manager (rockets do it no harm,
+///    by its damage table, so it is put there directly; a piece that is
+///    no placed object has its going sent to the road manager), and
+///    `seconds` pass.
+///
+/// Verdict ([`junction_verdict`]): the light stopped a car, road cars
+/// were near the junction as the piece went, its roads closed, a car took
+/// another way for one of them, and none drove onto a closed road after.
+fn junctions_for_screenshot(
+    backend: &mut WgpuBackend,
+    game: &mut Game,
+    fov: f32,
+    aspect: f32,
+    seconds: f32,
+    blast: Option<&str>,
+) -> anyhow::Result<()> {
+    use m2_math::glam::Vec3;
+    let tick = TICK.as_secs_f32();
+    game.census.get_or_insert((5.0, 0.0, 5.0));
+    for _ in 0..(2.0 / tick) as u32 {
+        game.step(Intent::default(), tick);
+    }
+    fn stand(
+        backend: &mut WgpuBackend,
+        game: &mut Game,
+        fov: f32,
+        aspect: f32,
+        at: Vec3,
+    ) -> anyhow::Result<bool> {
+        let tick = TICK.as_secs_f32();
+        if let Some(p) = game.scene.player.as_mut() {
+            p.drop_at(at + Vec3::new(JUNCTION_STAND, 2.0, 0.0));
+        }
+        let waited = Instant::now();
+        while !game.scene.player.as_ref().is_some_and(|p| p.landed)
+            && waited.elapsed() < Duration::from_secs(60)
+        {
+            game.step(Intent::default(), tick);
+            render(backend, game, fov, aspect, None)?;
+        }
+        Ok(game.scene.player.as_ref().is_some_and(|p| p.landed))
+    }
+    fn run(
+        backend: &mut WgpuBackend,
+        game: &mut Game,
+        fov: f32,
+        aspect: f32,
+        seconds: f32,
+        what: &str,
+    ) -> anyhow::Result<()> {
+        let tick = TICK.as_secs_f32();
+        let (mut t, mut next) = (0.0, 0.0);
+        while t <= seconds {
+            if t >= next {
+                next += 5.0;
+                let focus = game.focus();
+                let phase = game
+                    .roads
+                    .lit_junctions()
+                    .into_iter()
+                    .min_by(|a, b| a.1.distance(focus).total_cmp(&b.1.distance(focus)))
+                    .map(|(_, _, p)| p);
+                let s = &game.roads.stats;
+                let cars = game
+                    .scene
+                    .world
+                    .as_ref()
+                    .map_or(0, |w| game.roads.car_roads(&w.index.roads).count());
+                eprintln!(
+                    "junctions ({what}) at {t:.0} s: light phase {phase:?}, {} cars slowed by lights ({} stopped), {} by yields, {} ways not taken for a closed road, {} cars onto a closed road; {cars} road cars out",
+                    s.held_by_light.len(),
+                    s.stopped_by_light.len(),
+                    s.held_by_yield.len(),
+                    s.turned_from_closed.values().sum::<u32>(),
+                    s.onto_closed.len(),
+                );
+            }
+            game.step(Intent::default(), tick);
+            render(backend, game, fov, aspect, None)?;
+            t += tick;
+        }
+        Ok(())
+    }
+
+    // 1. The lit junction.
+    let focus = game.focus();
+    let lit = game
+        .roads
+        .lit_junctions()
+        .into_iter()
+        .min_by(|a, b| a.1.distance(focus).total_cmp(&b.1.distance(focus)));
+    let Some((junction, at, _)) = lit else {
+        eprintln!("junctions: FAIL no traffic light has entered a junction");
+        return Ok(());
+    };
+    eprintln!(
+        "junctions: lit junction {junction} at ({:.0}, {:.0}, {:.0}), {:.0} m from her",
+        at.x,
+        at.y,
+        at.z,
+        at.distance(focus)
+    );
+    if !stand(backend, game, fov, aspect, at)? {
+        eprintln!("junctions: FAIL she never landed by the junction");
+        return Ok(());
+    }
+    game.roads.stats.stopped_by_light.clear();
+    run(backend, game, fov, aspect, seconds, "light")?;
+    // The cars this junction's lights brought to a stop in that time.
+    let lights = game
+        .roads
+        .stats
+        .stopped_by_light
+        .iter()
+        .filter(|(j, _)| *j == junction)
+        .count();
+
+    // 2. The piece: of those whose going closes a road traffic drives,
+    // the nearest her. (The pieces' own roads are no roads traffic drives
+    // in the alpha's data; the end pieces close the roads beyond them.)
+    let focus = game.focus();
+    let Some(world) = game.scene.world.as_ref() else {
+        return Ok(());
+    };
+    let roads_now = &world.index.roads;
+    let piece = game
+        .roads
+        .standing_pieces()
+        .into_iter()
+        .filter_map(|(e, at, closes)| {
+            let driven: Vec<u32> = closes
+                .iter()
+                .copied()
+                .filter(|&r| game.roads.drives(r, roads_now))
+                .collect();
+            (!driven.is_empty()).then_some((e, at, closes, driven))
+        })
+        .min_by(|a, b| a.1.distance(focus).total_cmp(&b.1.distance(focus)));
+    let Some((entity, at, closes, driven)) = piece else {
+        eprintln!("junctions: FAIL no dynamic-road piece closes a road traffic drives");
+        return Ok(());
+    };
+    eprintln!(
+        "junctions: piece {entity:#x} at ({:.0}, {:.0}, {:.0}), {:.0} m from her, closes {closes:x?}, of them driven {driven:x?}",
+        at.x,
+        at.y,
+        at.z,
+        at.distance(focus)
+    );
+    // She stands by the junction a driven road it closes meets, nearest
+    // it, where cars coming must take another way once it goes.
+    let Some(by) = game
+        .roads
+        .junctions_of(&driven)
+        .into_iter()
+        .min_by(|a, b| a.distance(at).total_cmp(&b.distance(at)))
+    else {
+        eprintln!("junctions: FAIL no junction meets the roads it closes");
+        return Ok(());
+    };
+    eprintln!(
+        "junctions: she stands by the junction at ({:.0}, {:.0}, {:.0}), {:.0} m from the piece",
+        by.x,
+        by.y,
+        by.z,
+        by.distance(at)
+    );
+    if !stand(backend, game, fov, aspect, by)? {
+        eprintln!("junctions: FAIL she never landed by the junction");
+        return Ok(());
+    }
+    run(backend, game, fov, aspect, seconds, "before")?;
+
+    // 3. It goes. Road cars within [`JUNCTION_NEAR`] of the junction count.
+    let before = game.roads.stats.onto_closed.len();
+    let near_cars = |game: &Game| {
+        game.scene.world.as_ref().map_or(0, |w| {
+            game.scene
+                .vehicles
+                .iter()
+                .filter(|v| {
+                    v.spot.is_some_and(|(e, _, _)| {
+                        game.roads.car_roads(&w.index.roads).any(|(c, _)| c == e)
+                    })
+                })
+                .filter_map(|v| w.physics.vehicle_transform(v.id?))
+                .filter(|m| m.w_axis.truncate().distance(by) < JUNCTION_NEAR)
+                .count()
+        })
+    };
+    let out = near_cars(game);
+    // A placed object dies as objects do (the island's destroyed
+    // objects, read for the road manager each frame); else its going is
+    // sent to the road manager directly.
+    let object = game
+        .scene
+        .world
+        .as_ref()
+        .and_then(|w| w.index.objects.iter().position(|o| o.entity == entity));
+    if let (Some(i), Some(name)) = (object, blast) {
+        // Brought down by real blasts on its deck, one a second, as many
+        // as it takes (at most [`JUNCTION_BLASTS`]): its damage table
+        // decides.
+        let tick = TICK.as_secs_f32();
+        let mut set = 0;
+        while set < JUNCTION_BLASTS && !game.destruction.destroyed.contains(&i) {
+            let (Some(world), Some(install)) =
+                (game.scene.world.as_mut(), game.scene.install.as_ref())
+            else {
+                break;
+            };
+            let db = &world.index.template_db;
+            let Some(e) = crate::game::explosion(db, &[name]) else {
+                eprintln!("junctions: FAIL no explosion template {name:?}");
+                return Ok(());
+            };
+            // On its deck, as a charge set there would be: the first
+            // surface a ray down from high over its place meets, a metre
+            // up (its place itself is its origin, under the deck).
+            let deck = world
+                .physics
+                .cast_ray(at + Vec3::Y * 200.0, Vec3::NEG_Y, 400.0)
+                .map_or(at, |(d, _)| at + Vec3::Y * (200.0 - d));
+            let b = crate::game::of_explosion(e, deck + Vec3::Y);
+            game.destruction
+                .blast(world, &mut game.scene.props, Some(install), b);
+            set += 1;
+            eprintln!(
+                "junctions: {name} {set} at the piece: damage {:.0}",
+                game.destruction.damage(i)
+            );
+            for _ in 0..(1.0 / tick) as u32 {
+                game.step(Intent::default(), tick);
+                render(backend, game, fov, aspect, None)?;
+            }
+        }
+        if !game.destruction.destroyed.contains(&i) {
+            eprintln!("junctions: FAIL {set} {name} blasts left the piece standing");
+            return Ok(());
+        }
+        eprintln!(
+            "junctions: piece {entity:#x} brought down by {set} {name} blasts (object {i}); {out} road cars within {JUNCTION_NEAR} m of the junction"
+        );
+    } else {
+        match (object, game.scene.world.as_mut()) {
+            (Some(i), Some(world)) => {
+                world.destroyed.insert(i);
+                eprintln!(
+                    "junctions: piece {entity:#x} destroyed (object {i}); {out} road cars within {JUNCTION_NEAR} m of the junction"
+                );
+            }
+            _ => {
+                eprintln!(
+                    "junctions: piece {entity:#x} is no placed object; its going sent to the road manager directly; {out} road cars within {JUNCTION_NEAR} m of the junction"
+                );
+                game.roads.objects_gone([entity]);
+            }
+        }
+    }
+    run(backend, game, fov, aspect, seconds, "after")?;
+    let closed = closes.iter().filter(|&&r| game.roads.is_closed(r)).count();
+    let s = &game.roads.stats;
+    // Only the ways not taken for this piece's roads.
+    let turned: u32 = driven
+        .iter()
+        .filter_map(|r| s.turned_from_closed.get(r))
+        .sum();
+    let onto = s.onto_closed.len() - before;
+    eprintln!(
+        "junctions: {lights} cars stopped by the light; {out} road cars near when the piece went; {closed} of {} roads closed; {turned} ways not taken for its roads; {onto} cars onto a closed road after",
+        closes.len(),
+    );
+    match junction_verdict(lights, out, closed, closes.len(), turned, onto) {
+        Ok(()) => eprintln!("junctions: PASS"),
+        Err(why) => eprintln!("junctions: FAIL {why}"),
+    }
+    Ok(())
+}
+
+/// `--junctions-blast` sets off at most this many blasts at the piece
+/// (check set-up; invented).
+const JUNCTION_BLASTS: u32 = 20;
+
+/// `--junctions` counts the road cars this near the junction, metres
+/// (check set-up; invented).
+const JUNCTION_NEAR: f32 = 150.0;
+
+/// `--junctions` stands her this far off the junction or piece, metres
+/// (check set-up; invented).
+const JUNCTION_STAND: f32 = 25.0;
+
+/// `--junctions`' verdict: the light stopped a car, road cars were out
+/// when the piece went, every road it closes is closed, at least one car
+/// took another way for a closed road, and none drove onto one after.
+fn junction_verdict(
+    stopped: usize,
+    out: usize,
+    closed: usize,
+    closes: usize,
+    turned: u32,
+    onto: usize,
+) -> Result<(), String> {
+    if stopped == 0 {
+        return Err("no car was stopped by the light".to_owned());
+    }
+    if out == 0 {
+        return Err("no road cars were out when the piece went".to_owned());
+    }
+    if closed < closes || closes == 0 {
+        return Err(format!("{closed} of {closes} roads closed"));
+    }
+    if onto > 0 {
+        return Err(format!("{onto} cars drove onto a closed road"));
+    }
+    if turned == 0 {
+        return Err("no car took another way for a closed road".to_owned());
+    }
+    Ok(())
+}
+
 /// How far a traffic car must get from where it was first seen to count
 /// as going, metres (`--traffic`).
 const TRAFFIC_MOVED: f32 = 10.0;
@@ -4135,6 +4481,16 @@ fn screenshot_scene(
     }
     if let Some(seconds) = options.traffic {
         traffic_for_screenshot(&mut backend, &mut game, fov, aspect, seconds)?;
+    }
+    if let Some(seconds) = options.junctions {
+        junctions_for_screenshot(
+            &mut backend,
+            &mut game,
+            fov,
+            aspect,
+            seconds,
+            options.junctions_blast.as_deref(),
+        )?;
     }
     if options.riders
         && let Some(install) = install
@@ -15560,9 +15916,11 @@ fn demolish_for_screenshot(
             game.destruction.damage(i)
         );
     }
-    // No rocket left her (she hasn't landed where she stands): blasts at
-    // its middle as a rocket's would be, to see it come down all the same.
-    if game.combat.last_launch.is_none()
+    // No rocket left her (she hasn't landed where she stands), or none
+    // did it any harm (at the Cumana bridge they burst 3 m from her, short
+    // of it): blasts at its middle as a rocket's would be, to see it come
+    // down all the same.
+    if (game.combat.last_launch.is_none() || game.destruction.damage(i) <= 0.0)
         && let (Some(world), Some(install)) =
             (game.scene.world.as_mut(), game.scene.install.as_ref())
     {
@@ -15575,7 +15933,7 @@ fn demolish_for_screenshot(
                     .blast(world, &mut game.scene.props, Some(install), blast);
             }
             eprintln!(
-                "demolish: no rocket left her; direct blast {} at {at:.1}: damage {:.0}",
+                "demolish: no rocket reached it; direct blast {} at {at:.1}: damage {:.0}",
                 k + 1,
                 game.destruction.damage(i)
             );
@@ -18567,6 +18925,19 @@ mod tests {
         assert!(drive_verdict(Some(20.0), Some(0.99), true, false).is_err());
         assert!(drive_verdict(None, Some(0.99), false, false).is_err());
         assert!(drive_verdict(Some(20.0), None, false, false).is_err());
+    }
+
+    // `--junctions`: a light stopped one, all its roads closed, none
+    // driven onto after.
+    #[test]
+    fn junctions_pass_only_with_a_stop_every_closure_and_none_onto_them() {
+        assert!(junction_verdict(1, 4, 3, 3, 1, 0).is_ok());
+        assert!(junction_verdict(0, 4, 3, 3, 1, 0).is_err());
+        assert!(junction_verdict(1, 0, 3, 3, 1, 0).is_err());
+        assert!(junction_verdict(1, 4, 2, 3, 1, 0).is_err());
+        assert!(junction_verdict(1, 4, 0, 0, 1, 0).is_err());
+        assert!(junction_verdict(1, 4, 3, 3, 1, 1).is_err());
+        assert!(junction_verdict(1, 4, 3, 3, 0, 0).is_err());
     }
 
     // `--traffic`: some came out, some went, none upside down.
