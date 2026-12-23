@@ -298,8 +298,8 @@ pub struct Trespass {
 ///   from ([`Mission::radio_may_play`]), and ends when the scripts ask the
 ///   score for another.
 /// - The score's state is kept as a radio begins, and asked for again on
-///   leaving its reach. Not when the scripts ended the radio: theirs is
-///   the newer state.
+///   leaving its reach. Inferred: not when the scripts ended the radio,
+///   theirs being the newer state.
 /// - The radio playing keeps playing until she leaves its own reach.
 /// - The song is a random one of the playlist but the one just played,
 ///   one draw over the others; the next starts as one ends, after the
@@ -2294,8 +2294,8 @@ impl MissionLink {
 
     /// The pause menu's scripts changed the score (its `mu_shell_01`, then
     /// silence on leaving): the mission's scripts start their state's
-    /// piece again at their next transition, and a radio going quiet
-    /// comes back to this.
+    /// piece again at their next transition. A radio playing over this
+    /// keeps the state it began over, and asks for that again on leaving.
     pub fn music_heard(&mut self, cue: Option<String>) {
         self.radio.score.clone_from(&cue);
         if let State::Running(m) = &mut self.state {
