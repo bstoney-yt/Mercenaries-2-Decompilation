@@ -82,6 +82,10 @@ pub struct HudInfo {
     /// Nothing of ours is written over the world for it: the game shows
     /// only its loading screen.
     pub loading: bool,
+    /// Something near her is still loading
+    /// ([`crate::game::Game::streaming_busy`]): a loading screen that is up
+    /// waits for it before wiping back.
+    pub busy: bool,
     /// The mission's objectives and markers (`--mission`).
     pub mission: Option<MissionView>,
     /// World to clip, for placing markers.
@@ -458,7 +462,7 @@ impl Hud {
             }
             let was_up = screen.showing();
             let black = info.mission.as_ref().map_or(0.0, |m| m.black);
-            screen.update(info.loading, black, input.time.unwrap_or(0.0));
+            screen.update(info.loading, info.busy, black, input.time.unwrap_or(0.0));
             crate::warmup::screen(screen.showing());
             let counter = screen.cycle.counter();
             if self.profile && counter != config.options.loading_hint && !screen.showing() && was_up

@@ -7614,7 +7614,7 @@ fn mission_for_screenshot(
         }
         if late_hud.is_none() {
             let wanted = screen_cycle.wanted(game.arrival.is_some(), link.black(), tick);
-            for step in screen_cycle.update(wanted, tick, false) {
+            for step in screen_cycle.update(wanted, game.streaming_busy(), tick, false) {
                 eprintln!("loading screen: {step:?} at {:.1} s", i as f32 * tick);
             }
             warmup::screen(screen_cycle.up());
