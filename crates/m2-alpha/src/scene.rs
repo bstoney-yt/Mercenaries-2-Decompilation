@@ -4775,15 +4775,10 @@ impl Scene {
                     continue;
                 };
                 queue.place("vehicle", i as u64, &[at]);
-                // Its lamps: brake lamps while its driver brakes, reversing
-                // lamps while it rolls backwards (inferred: the game's
-                // lamp nodes are named only by their place and colour;
-                // headlights wait for a night).
-                let lamps = m2_engine::model::Lamps {
-                    brake: world.physics.vehicle_braking(id),
-                    reverse: world.physics.vehicle_rolling(id) < -0.3,
-                    head: false,
-                };
+                // Its lamps, from its driver's inputs
+                // ([`m2_engine::vehicle_lamps`]; headlights wait for a
+                // night).
+                let lamps = world.physics.vehicle_lamps(id);
                 if lamps != v.model.lamps && driven == Some(i) {
                     eprintln!(
                         "lamps: {}: brake {}, reversing {}",

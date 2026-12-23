@@ -83,9 +83,13 @@ by `Turret_Create` (see [usables.md](usables.md)).
   stayed: on a slope it did not turn at all (#1526);
   material 0x2003 is not kept, so nothing is let through. Before that
   turrets turned straight to their aim with no sweep test. Its
-  lamps light the brake lamps while braking and the reversing lamps while
-  rolling backwards faster than 0.3 m/s (`scene.rs`, Inferred), not from
-  reverse gear and X.
+  lamps (2026-12-23, `m2_engine::vehicle_lamps`) light the reversing
+  lamps in reverse gear with the throttle held back (X), and the brake
+  lamps from the brake or handbrake while the reversing lamps are off. AI
+  drivers' controls go through the same rule (inferred). A tank has no
+  gearbox here, so its reversing lamps light while X is held and not
+  braking it (inferred). Boats and helicopters light neither. Before that
+  the reversing lamps lit while rolling backwards faster than 0.3 m/s.
 
 ## Turrets (recovered code)
 
@@ -146,8 +150,8 @@ gives the free space in blocks. The save records themselves are on
 |---|---|---|
 | Turret turning | the clear way round, 45° ray steps, blocked flag | straight to the aim |
 | Turret aimed | both bones within about 10° (30° loose) | not checked |
-| Brake lamps | brake force or handbrake above 0, not while reversing | while braking (`scene.rs`) |
-| Reversing lamps | reverse gear and X held | rolling back faster than 0.3 m/s (Inferred) |
+| Brake lamps | brake force or handbrake above 0, not while reversing | brake or handbrake, not while reversing |
+| Reversing lamps | reverse gear and X held | reverse gear and X held; a tank: X held and not braking (Inferred) |
 | Saves per device | 50 | PC save folder, no limit |
 
 ## Port checklist

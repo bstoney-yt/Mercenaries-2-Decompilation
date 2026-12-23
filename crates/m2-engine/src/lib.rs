@@ -149,6 +149,7 @@ pub mod vehicle_class;
 pub mod vehicle_damage;
 pub mod vehicle_disguise;
 pub mod vehicle_door;
+pub mod vehicle_lamps;
 pub mod vehicle_parts;
 pub mod water_effects;
 pub mod weapons;
