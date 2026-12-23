@@ -307,13 +307,23 @@ whether or not anything loaded.
 Now (`m2-alpha` `loading.rs` `Cycle::update`) a screen that is no longer
 wanted stays up until 10 updates in a row find nothing loading
 (`streaming_busy`), or 30 s have passed since it was let go. A screen
-already quiet for 10 updates wipes back at once. The cover's
-`WaitForStreaming` (`cover.rs`) likewise ends only with nothing loading, or
-past 30 s, as the update at 0x8220F0D0 does.
+already quiet for 10 updates wipes back at once.
 
-The count of 10 and the 30 s limit are **recovered code** (above and
-[game-flow.md](game-flow.md)). Applying them to the screen's wipe back
-whoever takes it down is **Inferred**.
+A move of hers starts that count again, as a moved streaming focus does in
+the wait above, and it goes on only once streaming has run at the new place:
+the scripts' move and take-down run before the frame's streaming, so on that
+frame "nothing loading" still describes the old place.
+
+The cover's `WaitForStreaming` (`cover.rs`) ends once it has counted more
+than 10 updates and nothing is loading on that one, or past 30 s. The 10
+need not all be quiet ones; that is how the scripts' wait
+(`m2-game` `streamed_in`) already reads 0x8220F0D0.
+
+The count of 10, the 30 s limit and the reset on a moved focus are
+**recovered code** (above and [game-flow.md](game-flow.md)). Whether
+0x8220F0D0 wants its 10 updates quiet in a row is **Inferred** (that it does
+not). Applying the quiet count to the screen's wipe back whoever takes it
+down is **Inferred**.
 
 The PC port reads from a disk and has far more memory, so the read caps and
 heap checks don't need porting as they are. The parts that change what the

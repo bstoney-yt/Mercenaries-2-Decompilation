@@ -38,7 +38,10 @@
 //!   exit `0x8220EFD8`, update `0x8220F0D0`), which asks for InGame
 //!   (`0x57B5E35A`) after 10 frames ([`STREAM_TICKS`]) with the resource
 //!   manager's counters at 0 or once
-//!   its time passes `*0x82B7CBA4` = 30.0 s ([`STREAM_CAP`]). The same
+//!   its time passes `*0x82B7CBA4` = 30.0 s ([`STREAM_CAP`]). Read here,
+//!   as [`m2_game`]'s wait for the scripts reads it, as more than 10
+//!   frames counted and the counters at 0 on that one: that the 10 need not
+//!   all be quiet is inferred. The same
 //!   10-tick / 30 s rule is in the update (`0x8220F8B8`) of state
 //!   `0x53056C27` (name not yet matched). So the players
 //!   are let go, and fall and settle, for those last ticks while the
@@ -552,6 +555,7 @@ mod tests {
             c.tick(busy, DT);
         }
         assert!(matches!(c.state, State::Covered(Phase::Streaming { .. })));
+        // The frames are counted already: the first quiet one ends it.
         c.tick(ready(), DT);
         assert_eq!(c.state, State::Covered(Phase::Settling));
         c.state = streaming;
