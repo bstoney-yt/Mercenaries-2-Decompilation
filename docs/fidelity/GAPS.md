@@ -1724,12 +1724,20 @@ only a player's character.
 
 - Points ahead of the camera (`Pg.FindPointFromCamera`, 0x823374C0, and
   `Pg.SpawnFromCamera`, 0x82336E58; `ahead_of_camera` in m2-game
-  `api.rs`): the height is over her feet, where the 360 takes the
-  terrain's (0x82194E20) or the sea's (0x821D15A0) at that point,
-  whichever is higher. So a support plane 300 m off starts too low over a
-  hill. The scripts' world has no terrain or water to ask. The radius
-  (and `SpawnFromCamera`'s flags), by which the 360 lifts the point clear
-  of what stands there (0x82336528), is not used.
+  `api.rs`). Still open: the radius (and `SpawnFromCamera`'s flags), by
+  which the 360 lifts the point clear of what stands there (0x82336528),
+  is not used. So on a roof, a bridge or a pier the point is taken over the
+  ground or water under it. The height itself is ported from the recovered
+  code (2026-12-23): the higher of the terrain (0x82194E20) and the water
+  (0x821D15A0) there, from the snapshot the game feeds the scripts' world
+  ([`ground_snapshot.rs`](../../crates/m2-engine/src/physics/ground_snapshot.rs),
+  `ground_tests.rs` in m2-game; not checked against an emulator of the 360
+  functions, nor in play). Ours: the water is the level and the first five
+  waves, without `Water_HeightAt`'s refusal of a point more than 0.80 m
+  above the level (what height these two callers ask it from is not
+  read), and only loaded terrain cells are read. While no terrain is loaded,
+  or there is neither terrain nor water at the point, the height is over
+  her feet and the log says so (ours).
 
 **Vehicles**
 - `--gunner` puts her straight into the next armed seat (test shortcut, #716).
