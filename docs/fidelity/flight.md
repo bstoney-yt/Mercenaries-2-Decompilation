@@ -118,10 +118,11 @@ position, its heading in degrees and its record's count (+8).
 Round 79 (2026-12-03) checked both flight models against the port
 again, part by part, and named the step functions (tag
 `r79-2026-12-03`). The port's `physics.rs` (`Rotor::spin`, `Rotor::fly`,
-`float_hull`, `boat_drag`) follows the 360 in everything below. The round
-found three gaps: the idle rotor's 5.0 lift, each float's own water and
-the water's height. The two water gaps have been ported since; the 5.0
-lift only in part (see below).
+`float_hull`, `boat_drag`) follows the 360 in everything below. Round 79
+found three gaps: the dunked rotor, the water each float stands in and
+the water's height. All three have been ported since
+([GAPS.md](GAPS.md) rows 28 to 30). Round 80 added another, the idle
+rotor's 5.0 lift, which is ported only in part (see below).
 
 ### Helicopter
 
