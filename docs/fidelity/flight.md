@@ -119,8 +119,9 @@ Round 79 (2026-12-03) checked both flight models against the port
 again, part by part, and named the step functions (tag
 `r79-2026-12-03`). The port's `physics.rs` (`Rotor::spin`, `Rotor::fly`,
 `float_hull`, `boat_drag`) follows the 360 in everything below. The round
-found three gaps (the idle rotor's 5.0 lift, each float's own water and
-the water's height); all three have been ported since.
+found three gaps: the idle rotor's 5.0 lift, each float's own water and
+the water's height. The two water gaps have been ported since; the 5.0
+lift only in part (see below).
 
 ### Helicopter
 
@@ -196,11 +197,14 @@ the water's height); all three have been ported since.
     Higher up, -(0.1 + min(((h - 0.2) × 0.1)², 0.9)), at most -0.5.
     `TaskHeliLand_Think` 0x822AF3D8 ends with lift -1.
 
-  An AI helicopter told to keep its rotor turning (`MaintainRotorSpeed`)
-  sits at 0.95 spin and does not climb. Traced, and ported
-  (`KEEP_ROTOR_LIFT`, `HeliPilot::rest`; test
-  `a_lift_of_five_holds_the_rotor_at_0_95_without_climbing`). Not ported:
-  the hold-entry case. GAPS row 34.
+  Traced. Ported in part: the rotor holds 0.95 on a lift of 5.0 without
+  climbing (`KEEP_ROTOR_LIFT`; test
+  `a_lift_of_five_holds_the_rotor_at_0_95_without_climbing`), and the
+  port sends it (`HeliPilot::rest`) only for a delivery told to land,
+  once it has landed and let go with no home to fly to, when its goal or
+  deploy says `MaintainRotorSpeed`. Not ported: any other idle
+  helicopter, the hold-entry case and the settle-height branch. GAPS row
+  34.
 - **In the water.** `HeliSim_UpdateState` puts the helicopter in
   state 3 when its physics actor's water value (+0x50) is over **0.25**.
   That value is written by the water action from the share of its hull
@@ -298,7 +302,7 @@ the water's height); all three have been ported since.
 
 ## Port checklist
 
-1. Helicopters and boats (round 79): ported; see the port queue in [GAPS.md](GAPS.md) rows 28 to 30, and row 34 (round 80: the 5.0 lift, whose hold-entry case is not ported). No damage spin exists.
+1. Helicopters and boats (round 79): the water and dunked-rotor items are ported; see the port queue in [GAPS.md](GAPS.md) rows 28 to 30. Row 34 (round 80: the 5.0 lift) is ported only for a landed delivery, without the hold-entry case or the settle-height branch. No damage spin exists.
 2. Strike planes:
    - fly the Hermite curve through the path, two segments at a time, at
      constant speed;
