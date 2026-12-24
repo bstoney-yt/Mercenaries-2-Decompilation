@@ -1918,8 +1918,11 @@ radio may take over from, and the next song as one ends. Not as the 360's:
   through the cue queue (0x83224D60).
 - **Two radios in reach.** The nearest is taken; the 360 takes the last in
   its list of 8, whose order is not known here.
-- **Coming back.** The score returns in the state it is in by then; the
-  360 asks for the state it was in as the radio began.
+- **Coming back.** As the 360: the score's state is kept as the radio
+  begins and asked for again on leaving its reach. Inferred: it is not
+  asked for where the scripts' own ask ended the radio; the cue is the one of the faction in
+  use on leaving, a state with several cues may give another of them, and
+  no state asked for yet is kept as `none`. Needs a play check.
 
 - **Effect sounds.** An effect (an explosion, a tree top's fire) picks its
   near or far `GenericLOD` stand-in once, as it starts, where the 360 swaps

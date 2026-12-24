@@ -250,6 +250,15 @@ impl Music {
         self.go(state)
     }
 
+    /// Goes back to `state`, the one kept as a radio began, and returns
+    /// what the score plays then (0x82362E30). Not an ask of the scripts'
+    /// ([`Self::asks`]); the faction is the one in use now (inferred).
+    pub fn restore(&mut self, state: &str) -> Option<String> {
+        self.machine().ask(state);
+        self.go(state);
+        self.playing.clone()
+    }
+
     /// Counts the states the scripts asked for (`TransitionMusic`): one
     /// asked for while a radio plays ends the radio (0x82362E30).
     pub fn asks(&self) -> u32 {
@@ -366,6 +375,42 @@ mod tests {
         assert!((0..500).all(|_| m.update(0.1, 1.0, [0; 4], true, false, || 0.5).is_none()));
         m.fixed = false;
         assert!((0..500).all(|_| m.update(0.1, 1.0, [0; 4], false, false, || 0.5).is_none()));
+    }
+
+    #[test]
+    fn a_kept_state_comes_back_with_its_piece() {
+        use crate::music_machine::State;
+        let mut m = Music::default();
+        m.set_faction("pmc");
+        let state = |name: &str| State {
+            name: name.into(),
+            length: 0.0,
+            level: 0,
+            delay: 0.0,
+            interval: 0.0,
+            least: 0.0,
+            flags: 0,
+            thresholds: (2.0, 0.0),
+            transitions: Vec::new(),
+        };
+        m.machine().add_state(state("explore"));
+        m.machine().add_state(state("none"));
+        m.bind("mu_explore", "explore");
+        m.transition("explore");
+        m.update(0.1, 1.0, [0; 4], true, false, || 0.5);
+        // The score drifts off by itself (no ask of the scripts').
+        m.machine().ask("none");
+        m.update(0.1, 1.0, [0; 4], true, false, || 0.5);
+        assert_eq!(m.state(), "none");
+        let asks = m.asks();
+        assert_eq!(m.restore("explore"), Some("mu_explore".into()));
+        assert_eq!((m.state(), m.asks()), ("explore", asks));
+        // The machine goes back too, and stays.
+        m.update(0.1, 1.0, [0; 4], true, false, || 0.5);
+        assert_eq!(m.machine().state().unwrap().name, "explore");
+        assert_eq!(m.state(), "explore");
+        // With the state unchanged, the piece playing is told again.
+        assert_eq!(m.restore("explore"), Some("mu_explore".into()));
     }
 
     #[test]
