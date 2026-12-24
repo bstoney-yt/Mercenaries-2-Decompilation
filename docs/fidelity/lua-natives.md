@@ -200,7 +200,10 @@ What the ranking says:
    `EnterLobby`, `GetHostName`, the friends lobby,
    `ApplyCachedFactionRelations` and `SendEvent_TeleportPlayerToHardPoint`
    have 17 sites. **Left as stubs on purpose**: they are online and
-   co-op only, which single-player play never reaches.
+   co-op only. Single-player play does call
+   `SendEvent_TeleportPlayerToHardPoint` (`MrxUtil`'s hero teleport, in
+   the HQ briefings), and the hero still reaches the hard point by the
+   scripts' own move (play log, 2026-12-24).
 3. **Radar objective animation.** The four `_GuiInternal.Minimap*Objective*`
    natives are called only by `MrxGuiBase`'s minimap widget, which the
    HUD's interface reaches from `Hud.Radar`. The port answers one level up:

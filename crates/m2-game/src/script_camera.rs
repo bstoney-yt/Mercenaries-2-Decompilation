@@ -31,12 +31,28 @@
 //! player's character, eye and look, with "along" on. That is
 //! [`ScriptCamera::on`].
 //!
-//! Stand-ins (inferred): the scripts' world holds no bone transforms, so a
-//! bone stands at its object's place, and "along" looks the way the object
-//! faces. A look at an object with no bone is raised by its box height
-//! times 0.85 for people and 0.5 for anything else (from the 360 code).
-//! The box's height comes from the game (its models' bounds); an object
-//! the game has no model for is taken as flat.
+//! A bone's or hardpoint's place comes from the game, which poses the
+//! models ([`ScriptCamera::bones`]): the eye and a look point stand at it,
+//! and "along" looks down its z axis (inferred: the axis the 360 takes
+//! from its matrix isn't traced). Where eye and look are the same node
+//! and "along" is off, it looks down that axis too (invented: from a point
+//! to itself there is no direction).
+//!
+//! From the scripts, read in a mission log, the HQ briefings put eye and
+//! look on one node: OilCon021's intercom scene on the set's `hp_camera_a`
+//! and `hp_camera_b` in turn; OilCon002's cinematic on the player's
+//! `Bone_Attach_Root`, the bone the cinematic state's camera is made on
+//! ([`CINEMATIC_BONE`]), and its menu on the set's `hp_menu_camera`. That
+//! the clip held on her moves her bone to frame the shot is inferred.
+//!
+//! Stand-ins (inferred) for a bone the game has not told: it stands at its
+//! object's place, and "along" looks the way the object faces. A look at
+//! an object with no bone is raised by its box height times 0.85 for
+//! people and 0.5 for anything else (from the 360 code). The box's height
+//! comes from the game (its models' bounds); an object the game has no
+//! model for is taken as flat.
+
+use std::collections::HashMap;
 
 use m2_math::glam::{Mat3, Quat, Vec3};
 
@@ -98,6 +114,13 @@ pub struct Anchor {
     pub point: Vec3,
 }
 
+/// Where a bone stands in the world, and the way its z axis points.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BoneAt {
+    pub position: Vec3,
+    pub forward: Vec3,
+}
+
 /// The scripts' camera.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ScriptCamera {
@@ -111,6 +134,8 @@ pub struct ScriptCamera {
     pub elapsed: f32,
     pub duration: f32,
     pub start: View,
+    /// The bones the game has placed, by object and bone hash.
+    pub bones: HashMap<(u32, u32), BoneAt>,
 }
 
 impl ScriptCamera {
@@ -204,7 +229,17 @@ impl ScriptCamera {
             return false;
         };
         let facing = Vec3::new(p.yaw.sin(), 0.0, p.yaw.cos());
-        self.look.point = if self.along {
+        let bone = self.bones.get(&(self.look.object, self.look.bone));
+        self.look.point = if let Some(b) = bone {
+            let same = (self.eye.object, self.eye.bone) == (self.look.object, self.look.bone);
+            if self.along {
+                b.forward
+            } else if same {
+                b.position + b.forward
+            } else {
+                b.position
+            }
+        } else if self.along {
             facing
         } else if self.look.bone != 0 {
             p.position
@@ -226,7 +261,8 @@ impl ScriptCamera {
         }
         match place(self.eye.object) {
             Some(p) => {
-                self.eye.point = p.position;
+                let bone = self.bones.get(&(self.eye.object, self.eye.bone));
+                self.eye.point = bone.map_or(p.position, |b| b.position);
                 true
             }
             None => false,
@@ -234,8 +270,8 @@ impl ScriptCamera {
     }
 }
 
-/// The bone the cinematic state's camera is put on (0x824453c0); which
-/// bone it is isn't known.
+/// The bone the cinematic state's camera is put on (0x824453c0):
+/// `Bone_Attach_Root`, whose name hashes to this.
 pub const CINEMATIC_BONE: u32 = 0x31db_4f50;
 
 /// The scripts' camera's place in the scripts' world.
@@ -244,8 +280,8 @@ pub struct Cinematic {
     pub camera: ScriptCamera,
     /// Whether a script has addressed the camera (set it, followed,
     /// looked, held or blended). Until then the game keeps showing its
-    /// own camera: the default camera's bone isn't known (see the module
-    /// notes), so its view would stand at her feet (inferred choice).
+    /// own camera: without its bone's place the default camera's view would
+    /// stand at her feet (inferred choice).
     pub directed: bool,
 }
 
@@ -293,6 +329,32 @@ impl ScriptWorld {
         };
         c.camera.update(dt, &place);
         self.script_camera = Some(c);
+    }
+
+    /// The `(object, bone)` pairs a script directing the camera has put its
+    /// eye and look on, for the game to place
+    /// ([`ScriptWorld::place_camera_bone`]).
+    pub fn camera_bones_wanted(&self) -> Vec<(u32, u32)> {
+        let Some(c) = self.script_camera.as_ref().filter(|c| c.directed) else {
+            return Vec::new();
+        };
+        let mut wanted: Vec<(u32, u32)> = [c.camera.eye, c.camera.look]
+            .iter()
+            .filter(|a| a.object != 0 && a.bone != 0)
+            .map(|a| (a.object, a.bone))
+            .collect();
+        wanted.dedup();
+        wanted
+    }
+
+    /// Where `object`'s `bone` stands now, or that the game can't say.
+    pub fn place_camera_bone(&mut self, object: u32, bone: u32, at: Option<BoneAt>) {
+        if let Some(c) = self.script_camera.as_mut() {
+            match at {
+                Some(at) => c.camera.bones.insert((object, bone), at),
+                None => c.camera.bones.remove(&(object, bone)),
+            };
+        }
     }
 
     /// The scripts' camera's view while a script directs it.
@@ -490,6 +552,32 @@ mod tests {
     }
 
     #[test]
+    fn a_camera_on_a_bone_looks_from_it_down_its_axis() {
+        // As the briefings ask: eye and look on her `Bone_Attach_Root`.
+        assert_eq!(m2_assets::name_hash("Bone_Attach_Root"), CINEMATIC_BONE);
+        let at_bone = Anchor {
+            object: 1,
+            bone: CINEMATIC_BONE,
+            point: Vec3::ZERO,
+        };
+        let feet = Vec3::new(3742.0, 449.85, -3843.0);
+        let bone = BoneAt {
+            position: feet + Vec3::new(1.0, 1.6, -2.0),
+            forward: Vec3::new(-0.6, -0.1, 0.8).normalize(),
+        };
+        let place = |g: u32| (g == 1).then(|| at(feet, 0.0));
+        for along in [true, false] {
+            let mut c = ScriptCamera::default();
+            c.set_position(at_bone);
+            c.set_look_at(at_bone, along);
+            c.bones.insert((1, CINEMATIC_BONE), bone);
+            assert!(c.update(0.1, &place));
+            assert!(c.view.eye.distance(bone.position) < 1e-3, "{along}");
+            assert!(c.view.forward().distance(bone.forward) < 1e-3, "{along}");
+        }
+    }
+
+    #[test]
     fn it_looks_from_its_eye_to_its_target_raised_by_its_height() {
         let mut c = ScriptCamera::default();
         c.set_position(Anchor {
@@ -602,6 +690,51 @@ mod tests {
         );
         lua.load("Player.SetCinematicMode(false)").exec().unwrap();
         assert!(world.borrow().script_camera.is_none());
+    }
+
+    /// The faction HQ briefings' camera (the log: "Position - 0x1::
+    /// Bone_Attach_Root, LookAt - 0x1::Bone_Attach_Root"): before, the view
+    /// stood at her feet looking level.
+    #[test]
+    fn a_briefings_camera_stands_where_the_game_says_her_bone_is() {
+        use crate::api::{Object, Shared, install};
+        use crate::script::ScriptHost;
+        let host = ScriptHost::new().unwrap();
+        let world = Shared::default();
+        {
+            let mut w = world.borrow_mut();
+            w.insert(1, Object::new("Chris", [3742.0, 449.85, -3843.0]));
+            w.player = Some(1);
+        }
+        install(host.lua(), &world).unwrap();
+        host.lua()
+            .load(
+                "Player.SetCinematicMode(true)
+                 local cam, her = Player.GetCamera(), Player.GetLocalCharacter()
+                 Camera.SetPosition(cam, her, 'Bone_Attach_Root')
+                 Camera.SetLookAt(cam, her, 'Bone_Attach_Root', true)",
+            )
+            .exec()
+            .unwrap();
+        let mut w = world.borrow_mut();
+        assert_eq!(w.camera_bones_wanted(), [(1, CINEMATIC_BONE)]);
+        let bone = BoneAt {
+            position: Vec3::new(3743.0, 451.4, -3845.0),
+            forward: Vec3::new(-0.6, 0.0, 0.8),
+        };
+        w.place_camera_bone(1, CINEMATIC_BONE, Some(bone));
+        w.update_script_camera(0.1, &|_| None);
+        let v = w.script_view().unwrap();
+        assert!(v.eye.distance(bone.position) < 1e-3, "{}", v.eye);
+        assert!(v.forward().distance(bone.forward) < 1e-3);
+        // The bone moves: the camera follows it.
+        let moved = BoneAt {
+            position: bone.position + Vec3::X,
+            ..bone
+        };
+        w.place_camera_bone(1, CINEMATIC_BONE, Some(moved));
+        w.update_script_camera(0.1, &|_| None);
+        assert!(w.script_view().unwrap().eye.distance(moved.position) < 1e-3);
     }
 
     #[test]
