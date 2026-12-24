@@ -10126,6 +10126,22 @@ mod tests {
         assert!(props.load(&mut physics, 1, (0, id)));
         let riding = props.cargo_riding_now(&physics);
         assert!(riding[0].2.distance(authored) < 0.01, "{}", riding[0].2);
+
+        // One thrown onto the bed from off it keeps its body, though the
+        // prop has followed it there, as [`knock_loose`] has it.
+        props.show_body_for_test(&mut physics, 2, Vec3::new(6.0, 0.5, 0.0));
+        let body = |props: &Props| {
+            props
+                .as_bodies()
+                .find(|&(e, _)| e == 2)
+                .map(|(_, ids)| ids[0])
+        };
+        let over_bed = Vec3::new(-0.5, 1.5, -1.0);
+        let thrown = body(&props).expect("a body");
+        physics.move_debris(thrown, m2_math::glam::Mat4::from_translation(over_bed));
+        props.follow_body(&physics, 2);
+        hold_goods_on_beds(&mut physics, &mut props, &vehicles, &[bed]);
+        assert_eq!(body(&props), Some(thrown));
     }
 
     // A layer's parked vehicle is put as authored: where and as turned as

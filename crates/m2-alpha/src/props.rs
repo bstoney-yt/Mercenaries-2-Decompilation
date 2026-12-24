@@ -240,6 +240,9 @@ pub struct Props {
     pub bodies_off: bool,
     /// Those that are: put up as sleeping bodies, not knocked by anything.
     as_body: std::collections::BTreeSet<u32>,
+    /// Where each one's first body was as it was made: its authored place.
+    /// Not the prop's, which follows the body ([`follow_body`](Self::follow_body)).
+    body_starts: HashMap<u32, Vec3>,
     /// The material animations playing on them
     /// ([`play_material_animation`](Self::play_material_animation)).
     material_anims: HashMap<u32, m2_engine::material_anim::Playing>,
@@ -1211,11 +1214,9 @@ impl Props {
         let unmoved = self.as_body.contains(&entity)
             && (|| {
                 let ids = self.knocked.get(&entity)?;
-                let p = self.shown.get(&entity)?;
-                let placed = Mat4::from_rotation_translation(p.rotation, p.position);
-                let start = *self.loose(entity)?.starts(placed).first()?;
+                let start = *self.body_starts.get(&entity)?;
                 let now = physics.debris_place(*ids.first()?)?;
-                Some(now.w_axis.distance(start.w_axis) < 0.01)
+                Some(now.w_axis.truncate().distance(start) < 0.01)
             })() == Some(true);
         if unmoved {
             self.drop_bodies(physics, entity);
@@ -2311,7 +2312,11 @@ impl Props {
                 physics.set_debris_fake(d);
             }
         }
+        let start = loose.starts(placed).first().map(|m| m.w_axis.truncate());
         physics.group_debris(&pieces, placed);
+        if let Some(start) = start {
+            self.body_starts.insert(entity, start);
+        }
         self.knocked.insert(entity, pieces);
         self.as_body.insert(entity);
     }
