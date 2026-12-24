@@ -459,7 +459,8 @@ slowing curve (0x822D3CB0, 0x822D40E0).
 every bomblet's speed is within 34..46 m/s and its tilt within
 25.5..34.5°, and they go round evenly (one per 36°, ± a third of that).
 Today's port reads it as 40 bomblets at 10 m/s. And a hover-drop test:
-the helicopter lets go only within 2 m of the point.
+the helicopter lets go only within 2 m of the point (measured from which
+position is not recorded; the port takes its winch, invented).
 
 ## Function index
 
