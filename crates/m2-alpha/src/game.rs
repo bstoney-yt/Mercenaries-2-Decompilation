@@ -2082,7 +2082,16 @@ impl Game {
                                 turn.clamp(-1.0, 1.0),
                             )
                         }
-                        _ => (intent.movement.y, intent.movement.x, -intent.movement.x),
+                        _ => match intent.pedals.filter(|_| v.spec.tracked) {
+                            // A tank from the pad or keys (0x82430CD8).
+                            Some([along, pedals]) => {
+                                let (ahead, across) =
+                                    crate::tank_pad::drive(intent.movement.x, along, pedals);
+                                self.throttle = ahead;
+                                (ahead, across, -across)
+                            }
+                            None => (intent.movement.y, intent.movement.x, -intent.movement.x),
+                        },
                     };
                     if heli.is_some() {
                         physics.strafe(id, across);
