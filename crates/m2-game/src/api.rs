@@ -10703,6 +10703,46 @@ mod tests {
         assert!(commands.contains(&Command::OpenGate(70)), "{commands:?}");
     }
 
+    /// The honk is asked for the gate to know her as she comes, not to see
+    /// her go: opened on foot, it shuts as she drives off without one.
+    #[test]
+    fn a_friendly_gate_sees_her_drive_off_without_a_honk() {
+        let (host, world) = setup();
+        {
+            let mut w = world.borrow_mut();
+            w.edit_labels(1, |labels, _| labels.push("Hero".into()));
+            w.insert(70, Object::new("_ocoutpost_wallgate", [15.0, 0.0, 5.0]));
+            w.gates.insert(70);
+        }
+        let events = crate::events::Events::default();
+        events.install(host.lua()).unwrap();
+        host.lua()
+            .load(
+                r#"
+                local gate = Sys.StringToGuid('70')
+                Event.Create(Event.ObjectProximity, { "Hero", gate, "<", 20 }, function()
+                    Object.OpenGate(gate)
+                    Event.Create(Event.ObjectProximity, { "Hero", gate, ">", 40 },
+                        function() Object.CloseGate(gate) end)
+                end)
+                "#,
+            )
+            .exec()
+            .unwrap();
+        events.update_shared(0.1, &world);
+        let commands = world.borrow_mut().take_commands();
+        assert!(commands.contains(&Command::OpenGate(70)), "{commands:?}");
+        {
+            let mut w = world.borrow_mut();
+            let hero = w.objects.get_mut(&1).unwrap();
+            *hero.vehicle = Some(50);
+            *hero.position = [100.0, 0.0, 5.0];
+        }
+        events.update_shared(0.1, &world);
+        let commands = world.borrow_mut().take_commands();
+        assert!(commands.contains(&Command::CloseGate(70)), "{commands:?}");
+    }
+
     #[test]
     fn destroy_targets_each_report_their_death() {
         let (host, world) = setup();
