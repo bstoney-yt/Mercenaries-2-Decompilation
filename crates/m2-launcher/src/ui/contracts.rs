@@ -89,7 +89,7 @@ impl App {
         let heading_px = self.fit_px(&p, Role::Heading, 20.0, &heading, inside);
         let beside = self.fonts.width(&p, Role::Heading, 20.0, &heading)
             + self.fonts.width(&p, Role::Body, 13.0, &updated)
-            + 16.0
+            + 4.0
             <= inside;
         let down = if beside { 0.0 } else { 20.0 };
         let chips: Vec<(Option<Status>, String)> =
