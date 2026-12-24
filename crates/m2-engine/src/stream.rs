@@ -1296,6 +1296,23 @@ impl World {
         self.taken.contains(&i)
     }
 
+    /// The placed objects that are loose bodies (knocked loose, or bodies
+    /// of their own from the start), which [`near`](Self::near) leaves
+    /// out, lying within `reach` metres of `at` now.
+    pub fn knocked_near(&self, at: Vec3, reach: f32) -> Vec<usize> {
+        knocked_within(&self.knocked, &self.physics, at, reach, |i| {
+            self.object_model(i)
+                .map_or(0.0, |m| (m.bounds.1 - m.bounds.0).length() * 0.5)
+        })
+    }
+
+    /// Where placed object `i`'s first loose piece lies, if it has been
+    /// knocked loose.
+    pub fn knocked_at(&self, i: usize) -> Option<Vec3> {
+        let id = *self.knocked.get(&i)?.first()?;
+        self.physics.debris_place(id).map(|m| m.w_axis.truncate())
+    }
+
     /// Placed object `i`'s model, once loaded.
     /// The placed object entity `e` places, by index.
     pub fn object_of_entity(&self, e: u32) -> Option<usize> {
@@ -3316,6 +3333,29 @@ fn in_object_order<'a, S: std::hash::BuildHasher>(
     out
 }
 
+/// Those of `knocked` with a piece within `reach` metres of `at`, less
+/// `half` the object's size, in order.
+fn knocked_within(
+    knocked: &FastMap<usize, Vec<DebrisId>>,
+    physics: &Physics,
+    at: Vec3,
+    reach: f32,
+    half: impl Fn(usize) -> f32,
+) -> Vec<usize> {
+    let mut near: Vec<usize> = knocked
+        .iter()
+        .filter(|&(&i, pieces)| {
+            pieces
+                .iter()
+                .filter_map(|&d| physics.debris_place(d))
+                .any(|p| p.w_axis.truncate().distance(at) - half(i) <= reach)
+        })
+        .map(|(&i, _)| i)
+        .collect();
+    near.sort_unstable();
+    near
+}
+
 #[cfg(test)]
 mod tests {
     // 0x821EF2C0: a 200 m tree's stand-in starts at 150 m, is half there
@@ -3349,6 +3389,26 @@ mod tests {
         assert_eq!(frames, 81);
     }
     use super::*;
+
+    // What is a loose body is found where it lies now, by the piece's
+    // place and the object's size.
+    #[test]
+    fn a_loose_object_is_found_where_it_lies() {
+        let mut physics = Physics::new();
+        let half = Vec3::splat(0.5);
+        let block = crate::LoosePiece::block(None, Vec3::ZERO, half, 100.0);
+        let mut body = |x: f32| {
+            let at = Mat4::from_translation(Vec3::new(x, 0.0, 0.0));
+            physics.add_prop_body(&block, at, true)
+        };
+        let mut knocked: FastMap<usize, Vec<DebrisId>> = FastMap::default();
+        knocked.insert(7, vec![body(3.0)]);
+        knocked.insert(2, vec![body(40.0), body(5.0)]);
+        knocked.insert(9, vec![body(20.0)]);
+        let near = |half: f32| knocked_within(&knocked, &physics, Vec3::ZERO, 6.0, |_| half);
+        assert_eq!(near(0.0), [2, 7]);
+        assert_eq!(near(15.0), [2, 7, 9]);
+    }
 
     // The standing objects are made bodies in the same order from two maps
     // seeded differently (as two runs' are), so their physics handles are

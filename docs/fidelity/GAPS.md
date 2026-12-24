@@ -1149,6 +1149,46 @@ reported there.
 7. **Verification:** a new test on the same fixture with the truck, load, speed and count set from the recording. If goods stop passing through bed walls first, the full-speed test's count will need a new look.
 8. **Risk:** an invented throw would undo what holds goods on their bed in ordinary driving (PirCon002, OilCon020).
 
+### P11
+
+**Carmona above the villa cage after a satellite bomb** · Unknown pending
+investigation · P3
+
+Seen in play 2026-12-24 (Windows build-20261224-f7e9276). Not fixed.
+
+1. **Original:** Unknown. How the contract script sets up Carmona and the
+   cage (their templates, `SetInvincible`, labels) is in the game's files.
+   Recovered code: a blast never knocks a living person down and throws
+   only a ragdoll already running ([damage.md](damage.md)); invincible
+   reasons are kept per object (`DamageFlags_SetInvincible` 0x8228C880).
+2. **Ours:** `Object.SetInvincible` reaches only the player
+   (`m2-alpha` `mission.rs`): people and things take damage anyway. A
+   person with no faction who is not a soldier and has no label read is
+   treated as a civilian (`npc.rs` `civilian_casualty`): a blast can
+   knock them down, and the same blast's launch then throws them. An air
+   strike knocks loose every loose thing in reach, heavy ones too
+   (`game.rs` `blast_loose`). Getting up, a person is set on the first
+   surface under a point 1 m above their limp body's lowest node
+   (`npc.rs` `limp_middle`), which can be the top of something over them.
+3. **Difference:** Carmona was above the cage that should hold him.
+4. **Likely cause:** Not known. Candidates: he is knocked down and thrown
+   up; the cage is knocked loose and ends up below him; he gets up onto
+   its top.
+5. **Evidence available:** The `held-watch:` log lines of a play test
+   (`m2-alpha` `held_watch.rs`): the person through 20 s after each
+   blast, their body at the hips while limp, and each change to what stood
+   or lay within 6 m (where it lies, the model drawn, its fixed collision,
+   health). Not listed: the collision of a terrain cell or of a merged
+   batch of buildings that is no placed object of its own.
+6. **Proposed correction:** Decide from the log. If the scripts make him
+   invincible, apply it to people and things as to the player.
+7. **Verification:** Tests `a_bomb_by_a_story_character_is_written_down`,
+   `a_thrown_story_character_is_written_down_where_their_hips_are`,
+   `a_cage_is_followed_as_it_comes_loose_and_moves` and
+   `a_loose_object_is_found_where_it_lies` pin the logging only. No test
+   loads a world, so a placed object's lines are not covered.
+8. **Risk:** None from the logging: it changes no behaviour.
+
 ## UI
 
 ### U1
