@@ -16,6 +16,62 @@ contract, and why each run then stood still, is not known.
 | Cancel on 12-23 (`2eceef15`) | time and reason not known | time and reason not known |
 | Bot can do the task | **no** (below) | yes in part: it calls the strikes |
 
+## PmcCon018's run log, read later
+
+One `PmcCon018.err` from a run on `2eceef15` was read on 2026-12-24. Where
+it differs from the rest of this note about PmcCon018, it is the newer
+evidence. Times are seconds of autoplay; line numbers in this section are
+at `f7e92765`. **No autoplay change is made**: why she stands is shown, but
+not anything she could do differently that would save the contract.
+
+### Why she stands at [2985.6, 16.6, -1341.2]
+
+The roof is the boundary the script keeps her in, so she does not leave it
+for the whole 28.0-76.6 s.
+
+| Time | What the log and code show |
+|---|---|
+| 28.0-33.0 | her goal (the marker) is held at her bounds (`autoplay.rs:1009`); what the scripts score is struck only after `HELD_FOR`, 5 s (`autoplay.rs:8085-8100`) |
+| 33.0-61.6 | strikes called from the roof, 98-116 m off (inside `LASER_FROM`, `autoplay.rs:8128`). Accepted at 33.0, 47.3 and 61.6; **refused** at 38.3, 41.3, 44.3, 52.5, 55.6 and 58.6 |
+| 61.6-70.6 | the third laser does not end on `0x40000281` and no spot inside her bounds is found: three goes of 3 s (`autoplay.rs:5707-5734`), then another target |
+| 70.6-73.6 | she fires on `0x40000291`; the contract is cancelled before its shell hits |
+| 73.6-76.6 | the fanfare, then Continue |
+
+A refusal is the script's `Commence` returning false
+(`crates/m2-game/src/support.rs:140`); why it does is not logged. She asks
+again every `STOCK_CALL_WAIT`, 3 s (`autoplay.rs:8219`), so the accepted
+calls came 14.3 s apart and asking cost at most one such wait each.
+
+### What cancels, and the clock
+
+The stack is `PmcCon018:574` calling `Cancel` (`:951`) from an
+`Event.TimerRelative`. When that timer was set, and for how long, is not
+logged. The reading used above and in `autoplay.rs`, that the script counts
+the score 15 s after the second strike, does not match these times as it
+stands: the second strike was called at 47.3 and its shell hit at about
+52.4, 21 s before the cancel. A timer of 15 s would have started at about
+58.6; nothing in the log says what did.
+
+### Ruled out: fewer goes at the third laser
+
+Giving a scored target one go instead of three was tried and dropped.
+
+- The "earn 60 points" objective had left the list at 59.7, before the
+  third call. Whether a third strike counts at all is not known.
+- She might fire about 6 s sooner; that this lands in time, or reaches the
+  score, is not shown.
+- The laser's ray also stops on people and vehicles, so one go would give a
+  target up for good (`autoplay.rs:5749`) over something passing.
+
+### Log lines needed for PmcCon018
+
+1. The script's `Event.TimerRelative` when it is set: time and length.
+2. The score as the script counts it, with times, and its own `print`s.
+3. Each change of the objective list and of the HUD's objective text,
+   saying whether the points objective was met, failed or only hidden.
+4. Why `Commence` refused a call.
+5. For each laser go that misses: what the ray ended on, and where.
+
 ## Shown: the autoplay cannot complete PmcCon013
 
 The contract asks her to lift a load with a helicopter's winch and set it
