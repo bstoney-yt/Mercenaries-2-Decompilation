@@ -575,3 +575,92 @@ fn a_pickup_takes_what_it_came_for_up() {
         assert!(t < 60.0 && up > 3.0, "to {stands}: {t} s, {up} m up");
     }
 }
+
+/// A Huey brings a 5 t load 2.3 m tall on its whole cable, its winch half
+/// a metre under it, from `start` to a point 150 m ahead on flat ground, as
+/// m2-alpha flies it ([`crate::heli_pilot::hangs_steady`],
+/// [`crate::heli_pilot::slung_below`]): when it let go, s, and whether the
+/// load hung steady then.
+fn tall_drop(start: Vec3) -> Option<(f32, bool)> {
+    use crate::heli_pilot::{hangs_steady, slung_below};
+    use crate::winch::{Winch, WinchParams};
+    let mut p = Physics::new();
+    p.add_static(
+        StaticKey::Cell(1),
+        &CollisionShape::cuboid(Vec3::new(500.0, 5.0, 500.0)),
+        Vec3::new(0.0, -5.0, 150.0),
+        Quat::IDENTITY,
+    );
+    p.step(DT);
+    let spec = huey();
+    let heli = p.add_vehicle_turned(&spec, start, Quat::IDENTITY);
+    p.set_ai_pilot(heli, true);
+    p.start_rotor(heli);
+    let mut pilot = HeliPilot::new(spec.tuning.pilot.unwrap(), &spec.tuning.flight_ai.unwrap());
+    let (lo, hi) = spec.hull;
+    let size = (hi.y - lo.y, (hi.x - lo.x).max(hi.z - lo.z));
+    let params = WinchParams::default();
+    let bone = Vec3::new(0.0, -0.5, 0.0);
+    let cable = p.add_cable(heli, bone, LINK_RADIUS).unwrap();
+    p.cable_pay_out(cable, Winch::new(&params).max_links);
+    let hook = p.cable_hook(cable).unwrap();
+    let half = Vec3::new(0.5, 1.15, 0.5);
+    let piece = LoosePiece::block(None, Vec3::ZERO, half, 5000.0);
+    let at = hook - Vec3::Y * (half.y + 0.1);
+    let load = p.add_prop_body(&piece, Mat4::from_translation(at), false);
+    assert!(p.cable_attach_debris(cable, load, Vec3::Y * half.y));
+    for _ in 0..30 {
+        p.step(DT);
+    }
+    let target = Vec3::new(0.0, 0.0, 150.0);
+    for i in 0..(LONGEST / DT) as usize {
+        let m = p.vehicle_transform(heli).unwrap();
+        let (_, turn, at) = m.to_scale_rotation_translation();
+        let v = p.vehicle_velocity(heli);
+        let load_at = p.debris_place(load).unwrap().w_axis.truncate();
+        let going = p.debris_velocity(load).unwrap().0;
+        let winch = m.transform_point3(bone);
+        let under = hangs_steady(load_at, winch, going, v);
+        pilot.load = Some(Slung {
+            at: load_at,
+            below: slung_below(params.length, half * 2.0),
+            under,
+            velocity: v,
+            mass: 5000.0,
+        });
+        pilot.winch = Some(winch);
+        pilot.airborne = p.helicopter_airborne(heli).unwrap_or(true);
+        let ground = p.ground_under(heli, at);
+        pilot.sense(at, turn, v, ground, DT);
+        let (stick, gone) = {
+            let mut sight = Sight {
+                physics: &p,
+                own: heli,
+                trees: None,
+            };
+            pilot.deliver(target, 0.5, false, size.1 * 0.5, size, &mut sight, DT)
+        };
+        if gone {
+            return Some((i as f32 * DT, under));
+        }
+        p.pilot_helicopter(heli, stick);
+        p.step(DT);
+    }
+    None
+}
+
+// A tall load grounds before the drop height and drags behind the winch,
+// never steady again: it is let go once it has been held so long (invented,
+// `UNSTEADY_HOLD`). Without that bound it is never let go here.
+#[test]
+fn a_careful_drop_of_a_load_that_never_hangs_steady_still_lets_go() {
+    // Two of twelve approaches from 100 m round the point that stall.
+    for i in [6, 10] {
+        let a = i as f32 * std::f32::consts::FRAC_PI_6;
+        let height = 35.0 + 7.0 * (i % 4) as f32;
+        let start = Vec3::new(a.sin() * 100.0, height, 150.0 - a.cos() * 100.0);
+        let (t, under) = tall_drop(start).unwrap_or_else(|| panic!("from {start}: never let go"));
+        assert!(!under, "from {start}: the load hung steady at {t} s");
+        assert!(t < 30.0, "from {start}: {t} s");
+    }
+}

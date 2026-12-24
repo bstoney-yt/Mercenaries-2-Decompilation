@@ -229,7 +229,10 @@ think, for a helicopter mind with a goal:
    - within 2 m, with the cable out (flag 4) and the load's hanging
      height at or under the point's: press the winch button twice
      (`Heli_PressWinch` 0x822D3238, action 0xB422F25E) to let go, and
-     settle at its cruise height (+0x58);
+     settle at its cruise height (+0x58). Which position the 2 m is
+     measured from is not recorded (see [GAPS.md](GAPS.md)). The port reads
+     flag 0x04 as the load hanging steady, not the cable out; the two
+     readings are still to be settled;
    - otherwise hover over the point (`Heli_HoverAt` 0x822D39F0).
 4. **Drop on the move** (+0x3C set, the careless drop):
    - aim at a point ahead: 0.75 × the distance left, at most **50 m**;
@@ -456,7 +459,8 @@ slowing curve (0x822D3CB0, 0x822D40E0).
 every bomblet's speed is within 34..46 m/s and its tilt within
 25.5..34.5°, and they go round evenly (one per 36°, ± a third of that).
 Today's port reads it as 40 bomblets at 10 m/s. And a hover-drop test:
-the helicopter lets go only within 2 m of the point.
+the helicopter lets go only within 2 m of the point (measured from which
+position is not recorded; the port takes its winch, invented).
 
 ## Function index
 

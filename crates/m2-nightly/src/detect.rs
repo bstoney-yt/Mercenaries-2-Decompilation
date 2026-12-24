@@ -44,10 +44,12 @@ pub enum Kind {
     /// The frame time stayed over its ceiling (or the frame rate under its
     /// floor) for a sustained stretch.
     FpsCliff,
-    /// A helicopter delivery let its load go late (not over its point) or
-    /// further from its point than the 360's release rule allows
-    /// (0x822AFA18: a careful drop within 2 m across; a careless one with
-    /// the helicopter within 30 m and the landing reckoned within 15 m).
+    /// A helicopter delivery let its load go late (not done in time) or
+    /// further from its point than the release limits allow: a careful
+    /// drop's load within 2 m across (which point the 360 measures there,
+    /// at 0x822AFA18, is unproven, see docs/fidelity/GAPS.md); a careless
+    /// one's helicopter within 30 m and reckoned landing within 15 m (the
+    /// 360's, 0x822AFA18).
     /// m2-alpha's `delivery: ... lets go ...` lines. Always its own issue.
     DeliveryMissed,
     /// The run went past its wall-clock limit and was stopped.
@@ -207,15 +209,17 @@ fn autoplay_line(line: &str) -> Option<(f64, &str)> {
 }
 
 /// A delivery's let-go line (`delivery: <pilot> lets go ...`) against
-/// the 360's release rule: `None` when it kept to it, else what it broke.
-/// The limits are the ones the line itself prints (m2-alpha's
-/// `CARELESS_REACH`, the careful 2 m).
+/// the release limits: `None` when it kept to them, else what it broke.
+/// The limits are the ones the line itself prints: m2-alpha's
+/// `CARELESS_REACH`, and 2 m for a careful drop. The careful check judges
+/// the load; which point the 360 measures there is unproven (see
+/// docs/fidelity/GAPS.md).
 pub fn delivery_missed(line: &str) -> Option<String> {
     let rest = line.strip_prefix("delivery: ")?;
     let (pilot, rest) = rest.split_once(" lets go ")?;
     if rest.starts_with("late") {
         return Some(format!(
-            "helicopter {pilot} let go late, not over its point"
+            "helicopter {pilot} let go late, its delivery not done in time"
         ));
     }
     let number = |s: &str| s.split_whitespace().next()?.parse::<f64>().ok();
@@ -366,7 +370,7 @@ pub fn analyse(log: &str, exit: &Exit, th: &Thresholds) -> Analysis {
     let mut retries: Vec<f64> = Vec::new();
     let mut continues = 0usize;
     let mut last_racing: Option<f64> = None;
-    // Deliveries let go out of the 360's rule (time, what).
+    // Deliveries let go out of the release limits (time, what).
     let mut missed: Vec<(f64, String)> = Vec::new();
     for line in log.lines() {
         let line = line.trim_end_matches('\r');
@@ -505,7 +509,7 @@ pub fn analyse(log: &str, exit: &Exit, th: &Thresholds) -> Analysis {
             kind: Kind::DeliveryMissed,
             at: Some(*t),
             detail: format!(
-                "{} delivery let-go(s) out of the 360's rule, first at {t:.0} s of play: {what}",
+                "{} delivery let-go(s) out of the release limits, first at {t:.0} s of play: {what}",
                 missed.len()
             ),
         });
