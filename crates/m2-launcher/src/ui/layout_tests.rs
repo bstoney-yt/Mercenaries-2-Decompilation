@@ -194,6 +194,19 @@ fn buttons(app: &App) -> Vec<(String, Id)> {
 /// What is wrong with `tab` drawn in a window of `size`, set up further
 /// by `with`.
 fn faults(size: (f32, f32), tab: Tab, wide: bool, with: fn(&mut App)) -> Vec<String> {
+    faults_drawn(size, tab, wide, with, |app, ui, frame| {
+        eframe::App::ui(app, ui, frame)
+    })
+}
+
+/// [`faults`] of whatever `draw` draws.
+fn faults_drawn(
+    size: (f32, f32),
+    tab: Tab,
+    wide: bool,
+    with: fn(&mut App),
+    draw: fn(&mut App, &mut Ui, &mut eframe::Frame),
+) -> Vec<String> {
     let ctx = Context::default();
     let mut app = app(&ctx, wide);
     app.tab = tab;
@@ -215,7 +228,7 @@ fn faults(size: (f32, f32), tab: Tab, wide: bool, with: fn(&mut App)) -> Vec<Str
             screen_rect: Some(screen),
             ..Default::default()
         };
-        let mut full = ctx.run_ui(input, |ui| eframe::App::ui(&mut app, ui, &mut frame));
+        let mut full = ctx.run_ui(input, |ui| draw(&mut app, ui, &mut frame));
         // No renderer here to take the textures.
         full.textures_delta.clear();
         output = Some(full);
@@ -332,6 +345,35 @@ fn the_cut_scene_list_fits() {
     for size in SIZES {
         for wide in [true, false] {
             let f = faults(size, Tab::Gallery, wide, movies);
+            assert!(f.is_empty(), "{size:?}: {f:?}");
+        }
+    }
+}
+
+/// The music's rows, drawn by themselves: the list is read from the
+/// install, which a test has none of. The names are made up, longer than
+/// the readable labels and cue names the page makes.
+#[test]
+fn the_music_list_fits() {
+    fn rows(app: &mut App, ui: &mut Ui, _: &mut eframe::Frame) {
+        let screen = ui.max_rect();
+        let list = Rect::from_min_max(
+            pos2(SIDEBAR_W + PAD, HEADER_H + 100.0),
+            screen.max - vec2(PAD, 12.0),
+        );
+        let track = crate::gallery::Track {
+            stream: 0,
+            cue: 1,
+            name: Some("mu_fac_an_explore_combat_intense_01".to_owned()),
+            label: "Universal Petroleum: explore, intense 12".to_owned(),
+            group: "Universal Petroleum".to_owned(),
+            seconds: 3599.0,
+        };
+        app.music_rows(ui, list, &[track], Some((0, 3599.0)));
+    }
+    for size in SIZES {
+        for wide in [true, false] {
+            let f = faults_drawn(size, Tab::Gallery, wide, |_| {}, rows);
             assert!(f.is_empty(), "{size:?}: {f:?}");
         }
     }

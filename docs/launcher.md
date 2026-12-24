@@ -62,8 +62,9 @@ they are cut to one line, with the whole on hover.
 ## Linux
 
 Built from source (`cargo build --release -p m2-launcher -p m2-alpha`);
-nothing is published for it. Not yet compiled or played on Linux
-(2026-12-24). What differs ([`platform.rs`](../crates/m2-launcher/src/platform.rs)):
+nothing is published for it. The launcher has been built and run on Pop OS;
+playing the game on Linux is not yet confirmed (2026-12-24). What differs
+([`platform.rs`](../crates/m2-launcher/src/platform.rs)):
 
 - The programs are `m2-alpha` and `m2-launcher`, beside each other.
 - There are no updates: the releases hold Windows programs only. Options

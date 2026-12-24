@@ -9,7 +9,7 @@ use egui::{Align2, Rect, Sense, Stroke, StrokeKind, Ui, UiBuilder, pos2, vec2};
 
 use super::{App, BAR, BG, DIM, FAINT, GREEN, LINE, PAD, TEXT, WARN};
 use crate::assets::Role;
-use crate::gallery::{self, Music, Player};
+use crate::gallery::{self, Music, Player, Track};
 use crate::gallery_movies::{self, MovieItem, MoviePlayer};
 
 /// The page's state between frames.
@@ -151,7 +151,7 @@ impl App {
             }
         };
         // At the chips' right, on as many lines as that takes.
-        let lines = self.lines(&p, Role::Body, 13.0, &note, top.right() - 18.0 - x - 8.0);
+        let lines = self.lines(&p, Role::Body, 13.0, &note, top.right() - 18.0 - x + 4.0);
         let first = top.center().y - 8.0 * (lines.len() - 1) as f32;
         for (i, line) in lines.iter().enumerate() {
             self.fonts.text(
@@ -197,88 +197,7 @@ impl App {
             .player
             .as_ref()
             .map(|p| (p.stream, p.elapsed()));
-        let mut clicked: Option<usize> = None;
-        let mut child = ui.new_child(UiBuilder::new().max_rect(list));
-        egui::ScrollArea::vertical()
-            .auto_shrink([false, false])
-            .show(&mut child, |ui| {
-                let mut group = "";
-                for t in &music.tracks {
-                    if t.group != group {
-                        group = &t.group;
-                        let (row, _) = ui
-                            .allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::hover());
-                        self.fonts.text(
-                            ui.painter(),
-                            Role::Heading,
-                            row.left_bottom() + vec2(4.0, -8.0),
-                            Align2::LEFT_BOTTOM,
-                            15.0,
-                            GREEN,
-                            &group.to_uppercase(),
-                        );
-                    }
-                    let (row, r) =
-                        ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::click());
-                    let p = ui.painter().clone();
-                    let on = playing.is_some_and(|(s, _)| s == t.stream);
-                    p.rect_filled(
-                        row.shrink2(vec2(0.0, 2.0)),
-                        6.0,
-                        if r.hovered() || on {
-                            egui::Color32::from_rgb(0x2c, 0x2c, 0x2c)
-                        } else {
-                            BAR
-                        },
-                    );
-                    // Play or stop: a triangle or a square.
-                    let c = row.left_center() + vec2(22.0, 0.0);
-                    if on {
-                        p.rect_filled(Rect::from_center_size(c, vec2(10.0, 10.0)), 1.0, GREEN);
-                    } else {
-                        p.add(egui::Shape::convex_polygon(
-                            vec![
-                                c + vec2(-4.0, -6.0),
-                                c + vec2(6.0, 0.0),
-                                c + vec2(-4.0, 6.0),
-                            ],
-                            TEXT,
-                            Stroke::NONE,
-                        ));
-                    }
-                    self.fonts.text(
-                        &p,
-                        Role::BodyBold,
-                        row.left_center() + vec2(44.0, -1.0),
-                        Align2::LEFT_CENTER,
-                        15.0,
-                        TEXT,
-                        &t.label,
-                    );
-                    let raw = t
-                        .name
-                        .clone()
-                        .unwrap_or_else(|| format!("cue {:08x}", t.cue));
-                    let time = match playing {
-                        Some((s, e)) if s == t.stream => {
-                            format!("{} / {}", gallery::length(e), gallery::length(t.seconds))
-                        }
-                        _ => gallery::length(t.seconds),
-                    };
-                    self.fonts.text(
-                        &p,
-                        Role::Body,
-                        row.right_center() - vec2(16.0, 0.0),
-                        Align2::RIGHT_CENTER,
-                        13.0,
-                        DIM,
-                        &format!("{raw}   {time}"),
-                    );
-                    if r.clicked() {
-                        clicked = Some(t.stream);
-                    }
-                }
-            });
+        let clicked = self.music_rows(ui, list, &music.tracks, playing);
         if let Some(stream) = clicked {
             let was = self.gallery.player.take().map(|p| p.stream);
             if was != Some(stream)
@@ -304,6 +223,111 @@ impl App {
                 );
             }
         }
+    }
+
+    /// The pieces of music in `list`, by group, the one `playing` (its
+    /// stream and seconds gone) marked; the stream of a row clicked.
+    pub(super) fn music_rows(
+        &self,
+        ui: &mut Ui,
+        list: Rect,
+        tracks: &[Track],
+        playing: Option<(usize, f32)>,
+    ) -> Option<usize> {
+        let mut clicked: Option<usize> = None;
+        let mut child = ui.new_child(UiBuilder::new().max_rect(list));
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(&mut child, |ui| {
+                let mut group = "";
+                for t in tracks {
+                    if t.group != group {
+                        group = &t.group;
+                        let (row, _) = ui
+                            .allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::hover());
+                        self.fonts.text(
+                            ui.painter(),
+                            Role::Heading,
+                            row.left_bottom() + vec2(4.0, -8.0),
+                            Align2::LEFT_BOTTOM,
+                            15.0,
+                            GREEN,
+                            &group.to_uppercase(),
+                        );
+                    }
+                    let on = playing.is_some_and(|(s, _)| s == t.stream);
+                    let raw = t
+                        .name
+                        .clone()
+                        .unwrap_or_else(|| format!("cue {:08x}", t.cue));
+                    let time = match playing {
+                        Some((s, e)) if s == t.stream => {
+                            format!("{} / {}", gallery::length(e), gallery::length(t.seconds))
+                        }
+                        _ => gallery::length(t.seconds),
+                    };
+                    let detail = format!("{raw}   {time}");
+                    // The cue and time sit at the right, or under the label
+                    // where the two would meet.
+                    let width = ui.available_width();
+                    let beside = 44.0
+                        + self
+                            .fonts
+                            .width(ui.painter(), Role::BodyBold, 15.0, &t.label)
+                        + self.fonts.width(ui.painter(), Role::Body, 13.0, &detail)
+                        + 16.0
+                        + 4.0
+                        <= width;
+                    let height = if beside { 40.0 } else { 56.0 };
+                    let (row, r) = ui.allocate_exact_size(vec2(width, height), Sense::click());
+                    let p = ui.painter().clone();
+                    p.rect_filled(
+                        row.shrink2(vec2(0.0, 2.0)),
+                        6.0,
+                        if r.hovered() || on {
+                            egui::Color32::from_rgb(0x2c, 0x2c, 0x2c)
+                        } else {
+                            BAR
+                        },
+                    );
+                    // Play or stop: a triangle or a square.
+                    let c = row.left_center() + vec2(22.0, 0.0);
+                    if on {
+                        p.rect_filled(Rect::from_center_size(c, vec2(10.0, 10.0)), 1.0, GREEN);
+                    } else {
+                        p.add(egui::Shape::convex_polygon(
+                            vec![
+                                c + vec2(-4.0, -6.0),
+                                c + vec2(6.0, 0.0),
+                                c + vec2(-4.0, 6.0),
+                            ],
+                            TEXT,
+                            Stroke::NONE,
+                        ));
+                    }
+                    let up = if beside { -1.0 } else { -10.0 };
+                    self.fonts.text(
+                        &p,
+                        Role::BodyBold,
+                        row.left_center() + vec2(44.0, up),
+                        Align2::LEFT_CENTER,
+                        15.0,
+                        TEXT,
+                        &t.label,
+                    );
+                    let (at, align) = if beside {
+                        (row.right_center() - vec2(16.0, 0.0), Align2::RIGHT_CENTER)
+                    } else {
+                        (row.left_center() + vec2(44.0, 11.0), Align2::LEFT_CENTER)
+                    };
+                    self.fonts
+                        .text(&p, Role::Body, at, align, 13.0, DIM, &detail);
+                    if r.clicked() {
+                        clicked = Some(t.stream);
+                    }
+                }
+            });
+        clicked
     }
 
     /// Stops the music when the page is left.

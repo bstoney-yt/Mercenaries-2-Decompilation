@@ -628,15 +628,20 @@ impl App {
             (Some(Tab::WhatsNew), "WHAT'S NEW"),
             (Some(Tab::Gallery), "GALLERY"),
         ];
-        // Closer together, then smaller, where they would not all fit.
-        let room = rect.width() - 2.0 * PAD;
+        // Closer together, then smaller, where the last would otherwise
+        // reach the window's edge.
         let words: f32 = tabs
             .iter()
             .map(|(_, name)| self.fonts.width(&p, Role::Heading, 19.0, name))
             .sum();
         let gaps = (tabs.len() - 1) as f32;
-        let gap = ((room - words) / gaps).clamp(16.0, 36.0);
-        let px = 19.0 * ((room - gap * gaps) / words).min(1.0);
+        let (gap, px) = if words + 36.0 * gaps <= rect.width() - PAD - 4.0 {
+            (36.0, 19.0)
+        } else {
+            let room = rect.width() - 2.0 * PAD;
+            let gap = ((room - words) / gaps).clamp(16.0, 36.0);
+            (gap, 19.0 * ((room - gap * gaps) / words).min(1.0))
+        };
         for (i, (tab, name)) in tabs.into_iter().enumerate() {
             let w = self.fonts.width(&p, Role::Heading, px, name);
             let hit = Rect::from_min_max(
@@ -853,7 +858,8 @@ impl App {
             );
         }
         let (title, detail, who) = self.pick_lines(self.pick);
-        let detail = self.detail_lines(&p, &detail, picker_w - 92.0, compact(rect));
+        // 60 before the text, 26 for the caret after it.
+        let detail = self.detail_lines(&p, &detail, picker_w - 86.0, compact(rect));
         let picker_h = choice_height(60.0, detail.len());
         let picker = Rect::from_min_size(
             pos2(bar.left() + PAD, bar.center().y - picker_h / 2.0),
@@ -1186,7 +1192,8 @@ impl App {
         );
         // Beside the heroes where it fits, else on lines of its own.
         let mut under = tools.bottom();
-        if self.fonts.width(&p, Role::Body, 14.0, &used) <= tools.right() - x - 8.0 {
+        // (`x` is 8 past the last hero: 4 of that may be used.)
+        if self.fonts.width(&p, Role::Body, 14.0, &used) <= tools.right() - x + 4.0 {
             self.fonts.text(
                 &p,
                 Role::Body,
@@ -1239,7 +1246,7 @@ impl App {
                         + f32::from(u8::from(s.problem.is_none()))
                         + f32::from(u8::from(has_copy));
                     // Of the row: 75 before the text, 104 a button.
-                    let room = ui.available_width() - 75.0 - 104.0 * count - 12.0;
+                    let room = ui.available_width() - 75.0 - 104.0 * count - 4.0;
                     let (line, colour) = match &s.problem {
                         Some(why) => (format!("Can't be loaded: {why}"), WARN),
                         None => (self.detail(s, true), DIM),
@@ -1433,7 +1440,7 @@ impl App {
         // Four abreast; two rows of two where one would not fit.
         let width = rect.width() - 2.0 * PAD;
         let fits = figures.iter().all(|(label, value)| {
-            self.figure_width(&p, label, value) <= (width - 36.0) / 4.0 - 8.0
+            self.figure_width(&p, label, value) <= (width - 36.0) / 4.0 - 4.0
         });
         let across = if fits { 4 } else { 2 };
         let own = Rect::from_min_size(
@@ -1453,7 +1460,8 @@ impl App {
         );
         let tag = "LAUNCHER-TRACKED - counted by this launcher, not read from any save";
         let title = self.fonts.width(&p, Role::Heading, 20.0, "ALL SAVES");
-        let lines = self.lines(&p, Role::Body, 13.0, tag, width - 36.0 - title - 36.0);
+        // Less the chip's own 20 and 4 between.
+        let lines = self.lines(&p, Role::Body, 13.0, tag, width - 36.0 - title - 24.0);
         let tw = lines
             .iter()
             .map(|l| self.fonts.width(&p, Role::Body, 13.0, l))
@@ -1648,7 +1656,7 @@ impl App {
         let col = (room / figures.len() as f32).max(110.0);
         let fits = figures.iter().enumerate().all(|(i, (label, value))| {
             let end = if i + 1 < figures.len() {
-                col - 8.0
+                col - 4.0
             } else {
                 room - col * i as f32
             };
@@ -1696,7 +1704,7 @@ impl App {
             let [r, g, b] = att.rgb();
             let text = format!("{name}  {} {}", att.label(), relation.round() as i64);
             let w = self.fonts.width(p, Role::Body, 14.0, &text) + 30.0;
-            if cx > x && cx + w > row.right() - 8.0 {
+            if cx > x && cx + w > row.right() {
                 cx = x;
                 y += 34.0;
             }
@@ -1766,7 +1774,7 @@ impl App {
             .map(|s| self.fonts.width(&p, Role::BodyBold, 15.0, &s.title()) + 34.0)
             .sum();
         let beside =
-            x + chips - 8.0 <= right - self.fonts.width(&p, Role::Body, 13.0, &summary) - 16.0;
+            x + chips - 8.0 <= right - self.fonts.width(&p, Role::Body, 13.0, &summary) - 4.0;
         let mut y = top.y;
         for s in &slots {
             let name = s.title();
@@ -1885,7 +1893,7 @@ impl App {
                     });
                     let width = ui.available_width();
                     // The row less the badge (59), pill, score and gaps.
-                    let room = width - 59.0 - 10.0 - w - score - 12.0;
+                    let room = width - 59.0 - 10.0 - w - score - 4.0;
                     let names = self.lines(painter, Role::Heading, 18.0, &name, room);
                     let lines = self.lines(painter, Role::Body, 14.0, &line, room);
                     let more = names.len() + lines.len() > 2;
