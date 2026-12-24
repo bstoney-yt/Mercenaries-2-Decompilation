@@ -596,8 +596,22 @@ fn cue_record<'t>(
     }
 }
 
+/// The `weapon_fire_tail` of a shot's sound set, for the log. No shot
+/// plays it (only a spinning gun's loop ends with one).
+enum TailHeard<'a> {
+    /// The set has no row.
+    NoRow,
+    /// Its cue is not read yet.
+    Unread(u32),
+    /// Its cue finds no sound.
+    Silent(u32),
+    /// Its cue finds sounds, this way ([`KeySounds::how`]).
+    Found(u32, &'a str),
+}
+
 /// A gun's shot as it starts, for the log.
-struct ShotHeard {
+struct ShotHeard<'a> {
+    tail: TailHeard<'a>,
     set: u32,
     npc: bool,
     cue: u32,
@@ -608,12 +622,12 @@ struct ShotHeard {
     distance: f32,
 }
 
-impl ShotHeard {
+impl ShotHeard<'_> {
     /// The line: its set, cue and wave; its gain, with the cue's level and
     /// punch it comes from; the distances it carries (the mixer's default
     /// where its cue gives none) and what they leave of it where the
-    /// listener is; and, with `how`, how its cue was found
-    /// ([`KeySounds::how`]).
+    /// listener is; its set's tail cue; and, with `how`, how its cue and
+    /// the tail's were found ([`KeySounds::how`]).
     fn line(&self, wave: &SoundBuffer, found: &KeySounds, how: bool) -> String {
         let falloff = found.falloff.unwrap_or_default();
         let mut line = format!(
@@ -637,9 +651,19 @@ impl ShotHeard {
             falloff.gain(self.distance),
             self.distance
         );
+        line.push_str(&match self.tail {
+            TailHeard::NoRow => "; tail cue none".to_owned(),
+            TailHeard::Unread(cue) => format!("; tail cue {cue:08x} (not read yet)"),
+            TailHeard::Silent(cue) => format!("; tail cue {cue:08x} (no sound)"),
+            TailHeard::Found(cue, _) => format!("; tail cue {cue:08x} (has a sound, not played)"),
+        });
         if how {
             line.push_str("; ");
             line.push_str(&found.how);
+            if let TailHeard::Found(_, tail) = self.tail {
+                line.push_str("; tail: ");
+                line.push_str(tail);
+            }
         }
         line
     }
@@ -3692,7 +3716,17 @@ impl GameAudio {
                     if first || !npc {
                         let ear = self.out.with(|m| m.listener());
                         let punch = self.punches.get(&cue).copied().unwrap_or(0.0);
+                        let tail = self.gun_cues.cue(set, m2_engine::gun_sounds::FIRE_TAIL);
+                        let tail = match tail {
+                            None => TailHeard::NoRow,
+                            Some(tail) => match self.keys.get(&tail) {
+                                None => TailHeard::Unread(tail),
+                                Some(None) => TailHeard::Silent(tail),
+                                Some(Some(k)) => TailHeard::Found(tail, &k.how),
+                            },
+                        };
                         let shot = ShotHeard {
+                            tail,
                             set,
                             npc,
                             cue,
@@ -4667,7 +4701,8 @@ mod tests {
             how: "cue of table 0000abcd".to_owned(),
             ..Default::default()
         };
-        let shot = ShotHeard {
+        let mut shot = ShotHeard {
+            tail: TailHeard::NoRow,
             set: 0xfa8f_ba6d,
             npc: false,
             cue: 0x9f32_cb3c,
@@ -4677,10 +4712,29 @@ mod tests {
         };
         let line = "sound: shot, set fa8fba6d, cue 9f32cb3c: sound ce23b981 (1.50 s), gain 0.355 \
                     (level 0.500, punch -6.0 dBFS), 4 to 250 m (default), x1.00 at 4.0 m";
-        assert_eq!(shot.line(&wave, &found, false), line);
+        let none = format!("{line}; tail cue none");
+        assert_eq!(shot.line(&wave, &found, false), none);
         assert_eq!(
             shot.line(&wave, &found, true),
-            format!("{line}; cue of table 0000abcd")
+            format!("{none}; cue of table 0000abcd")
+        );
+        shot.tail = TailHeard::Unread(0x0bb3_1676);
+        assert_eq!(
+            shot.line(&wave, &found, false),
+            format!("{line}; tail cue 0bb31676 (not read yet)")
+        );
+        shot.tail = TailHeard::Silent(0x0bb3_1676);
+        assert_eq!(
+            shot.line(&wave, &found, false),
+            format!("{line}; tail cue 0bb31676 (no sound)")
+        );
+        shot.tail = TailHeard::Found(0x0bb3_1676, "the bank named so");
+        assert_eq!(
+            shot.line(&wave, &found, true),
+            format!(
+                "{line}; tail cue 0bb31676 (has a sound, not played); cue of table 0000abcd; \
+                 tail: the bank named so"
+            )
         );
     }
 

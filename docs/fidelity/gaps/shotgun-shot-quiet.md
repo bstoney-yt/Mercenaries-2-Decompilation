@@ -15,6 +15,7 @@ Class: Unknown pending investigation. Priority: P2.
 | The assault rifle's shot is cue `498808cf` (`wpn_assaultrifle_fire`), heard as a wave of the same hash, 1.27 s: a mixed cue's rendering. | Inferred (only a mix is hashed by its cue, `KeySounds::mixed`) |
 | The shotgun's was not a mix's rendering: it came as one wave, from a cue record, or from a bank or block of that name. | Inferred (same reason) |
 | `a11fb9a1`, silent while the shotgun was held, is not the shot: the shot found its wave. It is one of the six firing and reload cues with no record. | From samples (log line 104); that it is the shotgun's reload is Inferred |
+| The port plays no `weapon_fire_tail` after a gun's shot, only after a spinning gun's loop (`spins_end`). The `Sounds` table has a tail row on most sets; two tail cues shared by 27 sets find no sound. | From samples (`gun_sounds` module doc) and the port's code |
 | The shot plays at its cue's level times a levelling of its wave, at most 6 dB either way, over its record's distances. | The levelling is Invented (`gun_sounds::shot_gain`) |
 
 The gain, level and distances of either shot were not logged, so the two
@@ -22,6 +23,11 @@ cannot be compared from this session.
 
 ## Open: what the next play test should settle
 
+- **A tail that is never played.** Whether set `fa8fba6d` has a tail row,
+  and whether its cue has a sound, is not known. Whether and when the 360
+  plays a tail after a single shot is not read, so the port does not start
+  playing one. The shot's line names the tail cue (or `none`) and whether
+  it has a sound.
 - **A record taken where the cue list layers several.**
   `KeySounds::resolve` asks `CueTable::record_of` before it looks for a
   mix, and `record_of` falls back to any record whose own first word is
@@ -40,8 +46,9 @@ cannot be compared from this session.
 `crates/m2-alpha/src/sound.rs` (`play_shot`, `ShotHeard`),
 `crates/m2-engine/src/audio.rs` (`KeySounds::resolve`, `cue_listing`).
 Each of the hero's shots now logs set, cue, wave, gain, level, punch,
-distances and falloff; the first shot of each cue also logs how the cue
-was found. Other shooters' shots are logged once per cue.
+distances, falloff and the set's tail cue; the first shot of each cue also
+logs how the cue, and a tail with a sound, were found, with the cue list's
+entries where a record, bank or block answered. Other shooters' shots are logged once per cue.
 
 ## Play check
 
@@ -51,4 +58,5 @@ fighting, a few shots each. Say which sounds quiet, and send the log: the
 
 Tests (made-up sounds; they pin the log lines, not a fix):
 `a_cues_listing_names_the_mix_a_record_of_its_name_stands_for`,
+`a_banks_sounds_are_logged_with_the_cues_listing`,
 `a_shots_line_names_its_cue_gain_and_wave`.

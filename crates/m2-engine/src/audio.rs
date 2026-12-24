@@ -1602,41 +1602,46 @@ impl KeySounds {
         {
             return Some(found);
         }
-        let alike = |list: &[SoundBuffer], how: String| {
-            let sounds: Vec<(SoundBuffer, f32)> = list
-                .iter()
-                .filter(|s| s.frames() > 0)
-                .map(|s| (s.clone(), 1.0))
-                .collect();
-            (!sounds.is_empty()).then(|| Self {
-                start: None,
-                variants: None,
-                tracks: None,
-                how: format!(
-                    "{how}: {} sounds ({}), each alike",
-                    sounds.len(),
-                    sounds
-                        .iter()
-                        .map(|(s, _)| format!("{:08x} {:.2} s", s.hash, s.seconds()))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                ),
-                sounds,
-                volume: 1.0,
-                falloff: None,
-                looped: None,
-            })
-        };
         let library = SoundLibrary::load_banks(source, &[key]);
         if let Some(found) = library
             .bank_hash(key)
-            .and_then(|(_, list)| alike(list, "the bank named so".to_owned()))
+            .and_then(|(_, list)| Self::alike(list, "the bank named so".to_owned(), tables, key))
         {
             return Some(found);
         }
         let library = SoundLibrary::load_hashes(source, &[key]).ok()?;
         let (name, list) = library.bank_hash(key)?;
-        alike(list, format!("the banks of block {name}"))
+        Self::alike(list, format!("the banks of block {name}"), tables, key)
+    }
+
+    /// The sounds of a bank or block named after cue `key`, each alike,
+    /// found as `how` says. The log also gets how the cue `tables` name the
+    /// cue ([`cue_listing`]): a mix there with no sound to layer ends here.
+    fn alike(list: &[SoundBuffer], how: String, tables: &[CueTable], key: u32) -> Option<Self> {
+        let sounds: Vec<(SoundBuffer, f32)> = list
+            .iter()
+            .filter(|s| s.frames() > 0)
+            .map(|s| (s.clone(), 1.0))
+            .collect();
+        (!sounds.is_empty()).then(|| Self {
+            start: None,
+            variants: None,
+            tracks: None,
+            how: format!(
+                "{how}: {} sounds ({}), each alike; {}",
+                sounds.len(),
+                sounds
+                    .iter()
+                    .map(|(s, _)| format!("{:08x} {:.2} s", s.hash, s.seconds()))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                cue_listing(tables, key)
+            ),
+            sounds,
+            volume: 1.0,
+            falloff: None,
+            looped: None,
+        })
     }
 
     /// A mixed cue's sounds: its tracks' records layered, each from its
@@ -2589,6 +2594,39 @@ mod tests {
         assert_eq!(
             cue_listing(&[table], 7),
             "cue list: none; records named so: none"
+        );
+    }
+
+    // A bank named after a cue the list also mixes: the log says both.
+    #[test]
+    fn a_banks_sounds_are_logged_with_the_cues_listing() {
+        use m2_assets::voice::MixedCue;
+        let key = name_hash("wpn_shotgun_fire");
+        let table = CueTable {
+            hash: 0xabcd,
+            lines: Vec::new(),
+            groups: Vec::new(),
+            records: Vec::new(),
+            cues: Vec::new(),
+            mixes: vec![MixedCue {
+                cue: key,
+                seconds: 1.5,
+                tracks: Vec::new(),
+                curves: Vec::new(),
+            }],
+        };
+        let sound = SoundBuffer {
+            hash: 0x12,
+            channels: 1,
+            rate: 10,
+            samples: vec![1; 5].into(),
+        };
+        let found = KeySounds::alike(&[sound], "the bank named so".to_owned(), &[table], key)
+            .expect("a sound");
+        assert_eq!(
+            found.how,
+            "the bank named so: 1 sounds (00000012 0.50 s), each alike; \
+             cue list: mixed in 0000abcd (1.50 s: ); records named so: none"
         );
     }
 
