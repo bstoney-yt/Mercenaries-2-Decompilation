@@ -689,6 +689,9 @@ pub struct Mixer {
     send: Vec<f32>,
     /// The categories whose sounds start held ([`Self::hold`]).
     holding: [bool; Category::ALL],
+    /// The highest sample mixed, before it was held to full scale
+    /// ([`Self::take_peak`]).
+    peak: f32,
 }
 
 impl Mixer {
@@ -709,6 +712,7 @@ impl Mixer {
             reverb: None,
             send: Vec::new(),
             holding: [false; Category::ALL],
+            peak: 0.0,
         }
     }
 
@@ -956,6 +960,12 @@ impl Mixer {
         }
     }
 
+    /// The highest sample mixed since the last call, before it was held to
+    /// full scale: over 1, the mix clipped.
+    pub fn take_peak(&mut self) -> f32 {
+        std::mem::take(&mut self.peak)
+    }
+
     /// Where the listener is.
     pub fn listener(&self) -> Vec3 {
         self.listener
@@ -1113,6 +1123,7 @@ impl Mixer {
             r.process(&self.send, out);
         }
         for s in out.iter_mut() {
+            self.peak = self.peak.max(s.abs());
             *s = s.clamp(-1.0, 1.0);
         }
     }
@@ -3146,6 +3157,25 @@ mod tests {
         m.set_position(hum, far);
         m.mix(&mut out);
         assert!(m.is_playing(hum) && m.voices[0].waiting);
+    }
+
+    #[test]
+    fn the_peak_taken_is_the_one_before_clipping() {
+        let mut m = Mixer::new(100);
+        m.master = 1.0;
+        let loud = SoundBuffer {
+            hash: 1,
+            channels: 1,
+            rate: 100,
+            samples: vec![i16::MAX; 100].into(),
+        };
+        m.play(Play::flat(loud.clone()));
+        m.play(Play::flat(loud));
+        let mut out = [0.0; 40];
+        m.mix(&mut out);
+        assert!(out.iter().all(|s| *s <= 1.0));
+        assert!(m.take_peak() > 1.9);
+        assert_eq!(m.take_peak(), 0.0);
     }
 
     /// The 360's engine is started with 64 waves.
