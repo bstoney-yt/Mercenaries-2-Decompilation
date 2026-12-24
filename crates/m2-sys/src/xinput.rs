@@ -1,8 +1,9 @@
 //! Xbox One and Series controllers (and the Xbox 360's) through XInput
 //! (`xinput1_4.dll`, part of Windows 10 and later).
 //!
-//! [`poll`] reads the first connected pad into a plain [`PadState`]; off
-//! Windows it never finds one.
+//! [`poll`] reads the first connected pad into a plain [`PadState`]. On
+//! Linux the pad is read from evdev instead ([`crate::evdev`]), with the
+//! same bits, dead zones and threshold; elsewhere none is found.
 
 /// One pad's buttons, sticks and triggers as read.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -101,10 +102,30 @@ pub fn poll() -> Option<PadState> {
     })
 }
 
-/// No pads off Windows.
-#[cfg(not(windows))]
+/// The pad on evdev, as its reader thread last saw it; never waits on the
+/// device.
+#[cfg(target_os = "linux")]
+pub fn poll() -> Option<PadState> {
+    crate::evdev::linux::poll()
+}
+
+/// No pads elsewhere (Android's arrives as window events).
+#[cfg(not(any(windows, target_os = "linux")))]
 pub fn poll() -> Option<PadState> {
     None
+}
+
+/// What the pad [`poll`] reads calls itself and where it is, on Linux;
+/// XInput names none.
+pub fn name() -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        crate::evdev::linux::name()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
 }
 
 /// A motor's 0..=1 as XInput's 0..=65535.
@@ -138,7 +159,7 @@ pub fn vibrate(left: f32, right: f32) -> bool {
     })
 }
 
-/// No pads off Windows.
+/// No motors off Windows.
 #[cfg(not(windows))]
 pub fn vibrate(_left: f32, _right: f32) -> bool {
     false

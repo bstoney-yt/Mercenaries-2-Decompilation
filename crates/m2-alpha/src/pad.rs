@@ -56,6 +56,9 @@
 //! arrows ([`MenuKey`]). In the PDA the buttons and the sticks' pushes are
 //! the keys the 360's GUI layer hands its movies ([`PDA_BUTTON_KEYS`]).
 //!
+//! On Linux the pad is read from evdev into the same [`PadState`]
+//! ([`m2_sys::evdev`]); it has no rumble yet.
+//!
 //! On Android there is no XInput: a controller (an Xbox pad over
 //! Bluetooth, or any the phone takes as a gamepad) arrives as window
 //! events, gathered by [`Events`] into the same [`PadState`]. Its buttons
@@ -553,14 +556,14 @@ impl Pad {
         let state = m2_sys::xinput::poll().or_else(|| self.events.state());
         if state.is_some() != self.connected {
             self.connected = state.is_some();
-            eprintln!(
-                "pad: controller {}",
-                if self.connected {
-                    "connected"
-                } else {
-                    "disconnected"
+            if self.connected {
+                match m2_sys::xinput::name() {
+                    Some(name) => eprintln!("pad: controller connected: {name}"),
+                    None => eprintln!("pad: controller connected"),
                 }
-            );
+            } else {
+                eprintln!("pad: controller disconnected");
+            }
         }
         let mut s = state.unwrap_or_default();
         self.touch.set_layout(driving, self.pda || self.stick_menu);
