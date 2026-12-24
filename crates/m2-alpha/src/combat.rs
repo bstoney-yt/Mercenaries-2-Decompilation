@@ -7119,6 +7119,8 @@ impl Combat {
             // flow ([`crate::death`]); without, the alpha's own stand-up.
             self.down = crate::death::down_time(self.scripted_health);
             self.died = self.scripted_health;
+            // Only a revive from now on stands her up.
+            self.revive_hp = None;
             f.player.down = true;
             f.player.aiming = false;
             f.player.firing = false;

@@ -3269,6 +3269,14 @@ impl ScriptWorld {
         self.heli_waves.stop();
         self.reset_goals();
         self.remove_transients();
+        // Her object lives again, ahead of the load's scripts: what they
+        // set of her health then holds (inferred, not traced).
+        if let Some(o) = self.player.and_then(|p| self.objects.get_mut(&p))
+            && !o.alive
+        {
+            o.alive = true;
+            o.health = o.max_health;
+        }
     }
 
     /// Takes away every object made since the level was laid out, as the

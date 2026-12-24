@@ -204,7 +204,13 @@ save record (`save_record.rs`), that means:
 Position, health, weapons and the world are not in the save. They come
 from the scripts' load (`LoadSingleton`) or the reset above.
 
-### Her death watch (fixed 2026-12-24)
+A plain death is different. When the player dies without a Retry, the
+engine resets nothing. The scripts move the player to the sickbay, set
+weapons to Pistol, Grenade and C4, and revive at full health. Traced in
+the scripts (`death.rs`). In the engine, death only posts the
+object-death event.
+
+## Her death watch (changed 2026-12-24, not yet play-checked)
 
 `MrxPlayer.OnPlayerJoined` sets the `ObjectDeath` watch that runs
 `PlayerDied` (from the script, 8d35cf13). The 360 calls it as she joins
@@ -214,20 +220,18 @@ cancel, fanfare or sickbay, and the 30 s fallback stood her up (native
 Linux play, PmcCon001, `--load-slot 0`; its mission log has the scripts
 registering the callback and no call of it). The alpha now makes the call
 unless `--no-script-join`. Checked with synthetic scripts only
-(`her_death_fails_the_contract_in_a_new_game` and
-`..._after_loading_a_save`), not with the game's.
+(`mission.rs` tests), not with the game's.
 
-While a fanfare waits for her answer the fallback stands still. While
-she is dead the scripts' `Object.SetHealth` doesn't heal her and she
-takes no pickup. All three are **Invented**: the health native
-(0x8232E6A8) only writes the health, and what it does for a dead object,
-and what stops her pickups, are not traced.
-
-A plain death is different. When the player dies without a Retry, the
-engine resets nothing. The scripts move the player to the sickbay, set
-weapons to Pistol, Grenade and C4, and revive at full health. Traced in
-the scripts (`death.rs`). In the engine, death only posts the
-object-death event.
+- While a contract's fanfare waits for her answer the fallback stands
+  still (**Invented**). Without the game's HUD, Enter answers a failed
+  one Continue (**Invented**).
+- While she is dead the scripts' `Object.SetHealth` doesn't heal her and
+  she takes no pickup (**Invented**: the health native, 0x8232E6A8, only
+  writes the health; what it does for a dead object, and what stops her
+  pickups, are not traced).
+- A load, the retry included, stands her up with full health before the
+  scripts' data is applied (**Inferred**: play goes on with her alive; no
+  traced reset step writes her health).
 
 ## Port checklist
 

@@ -59,7 +59,9 @@
 //! health, where she fell); with them, should no revive come
 //! ([`SCRIPTS_WAIT`]: the PMC interior's own path, a script error) she
 //! gets up after 30 s as she did before. The 30 s stand still while a
-//! fanfare waits for her answer. Also invented: while she is dead the
+//! contract's fanfare waits for her answer (without the game's HUD, Enter
+//! answers a failed one Continue). A load, Retry's included, stands her up
+//! at once (inferred). Also invented: while she is dead the
 //! scripts' `Object.SetHealth` leaves her at nothing and she takes no
 //! pickup (the 360's native, 0x8232E6A8, only writes the health; what it
 //! does for a dead object, and what stops her pickups, are not traced).

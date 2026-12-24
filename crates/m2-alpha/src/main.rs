@@ -16654,7 +16654,7 @@ impl Running {
         // With no game HUD to show the contract's fanfare (`--old-hud`,
         // its scripts not up or broken, or the fanfare's call failed in
         // them), Enter closes it as the fanfare's own Enter does, and the
-        // flow goes on to the next contract.
+        // flow goes on; a failed contract's is answered Continue.
         let no_fanfare = self
             .hud
             .game
@@ -16664,14 +16664,8 @@ impl Running {
             && selected
             && no_fanfare
             && !self.hud.menu
-            && m.completed()
-            && let Some(seq) = m.waiting_fanfare()
         {
-            eprintln!(
-                "mission: Enter closes the contract's fanfare (HUD call {seq}), which the \
-                 game's HUD can't show"
-            );
-            m.hud_callback(seq);
+            m.close_fanfare_without_hud();
         }
         if config.window.vsync != vsync {
             self.backend.set_vsync(config.window.vsync);
