@@ -31,17 +31,19 @@
 //! player's character, eye and look, with "along" on. That is
 //! [`ScriptCamera::on`].
 //!
-//! A bone's place comes from the game, which poses the models
-//! ([`ScriptCamera::bones`]): the eye and a look point stand at it, and
-//! "along" looks down its z axis (inferred: the axis the 360 takes from
-//! the bone's matrix isn't traced). Where eye and look are the same bone
+//! A bone's or hardpoint's place comes from the game, which poses the
+//! models ([`ScriptCamera::bones`]): the eye and a look point stand at it,
+//! and "along" looks down its z axis (inferred: the axis the 360 takes
+//! from its matrix isn't traced). Where eye and look are the same node
 //! and "along" is off, it looks down that axis too (invented: from a point
 //! to itself there is no direction).
 //!
-//! The briefings put eye and look on the player's `Bone_Attach_Root`
-//! (from the scripts, read in a play log), the bone the cinematic state's
-//! camera is made on ([`CINEMATIC_BONE`]). That the clips held on her move
-//! that bone to frame the shot is inferred.
+//! From the scripts, read in a mission log, the HQ briefings put eye and
+//! look on one node: OilCon021's intercom scene on the set's `hp_camera_a`
+//! and `hp_camera_b` in turn; OilCon002's cinematic on the player's
+//! `Bone_Attach_Root`, the bone the cinematic state's camera is made on
+//! ([`CINEMATIC_BONE`]), and its menu on the set's `hp_menu_camera`. That
+//! the clip held on her moves her bone to frame the shot is inferred.
 //!
 //! Stand-ins (inferred) for a bone the game has not told: it stands at its
 //! object's place, and "along" looks the way the object faces. A look at

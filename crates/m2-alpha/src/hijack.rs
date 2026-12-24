@@ -3773,6 +3773,17 @@ pub(crate) fn nodes(
     source: &mut m2_engine::AssetSource<BufReader<File>>,
     model: u32,
 ) -> Vec<(u32, Vec3)> {
+    node_frames(source, model)
+        .into_iter()
+        .map(|(name, to_model)| (name, to_model.w_axis.truncate()))
+        .collect()
+}
+
+/// Each node of `model`: name hash, and its transform in the model.
+pub(crate) fn node_frames(
+    source: &mut m2_engine::AssetSource<BufReader<File>>,
+    model: u32,
+) -> Vec<(u32, Mat4)> {
     let Ok(data) = source.model(model) else {
         return Vec::new();
     };
@@ -3782,7 +3793,7 @@ pub(crate) fn nodes(
     (0..m.nodes.len())
         .filter_map(|i| {
             let to_model = m.node_to_model(i as u16)?;
-            Some((m.nodes[i].name_hash, to_model.w_axis.truncate()))
+            Some((m.nodes[i].name_hash, to_model))
         })
         .collect()
 }
