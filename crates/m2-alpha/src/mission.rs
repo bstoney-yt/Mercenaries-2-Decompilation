@@ -1402,6 +1402,9 @@ pub struct MissionLink {
     /// The ten-second mark at which the scripts' place for her was last
     /// logged as apart from hers ([`log_held_apart`]).
     apart_logged: i64,
+    /// What the log last said of the scripts' camera's bone: object, bone,
+    /// the clip they are held in, and why it won't do.
+    camera_told: Option<(u32, u32, Option<u32>, Option<&'static str>)>,
     log: Option<BufWriter<File>>,
     /// The newest objective message, its text readable, and its age.
     message: Option<(ObjectiveMessage, String, f32)>,
@@ -1666,6 +1669,7 @@ impl MissionLink {
             },
             lag: 0.0,
             apart_logged: -1,
+            camera_told: None,
             log,
             message: None,
             drivers,
@@ -4163,8 +4167,40 @@ impl MissionLink {
                 people.kinds.get(n.kind).map(|k| tall(k.model.bounds))
             };
             let mut w = mission.world().borrow_mut();
+            // The bones the camera is put on, as the models are posed now.
+            let mut unusable = false;
+            for (object, bone) in w.camera_bones_wanted() {
+                let Some((feet, node)) = actor_node(scene, object, bone) else {
+                    w.place_camera_bone(object, bone, None);
+                    continue;
+                };
+                let at = camera_bone(bone, node, feet);
+                let clip = actor_clip(scene, object);
+                let told = (object, bone, clip, at.err());
+                if self.camera_told != Some(told) {
+                    self.camera_told = Some(told);
+                    match at {
+                        Ok(b) => eprintln!(
+                            "camera: on {object:#x}'s bone {bone:08x} (clip {clip:08x?}): \
+                             {:.2} from their feet, looking {:.2}",
+                            b.position - feet,
+                            b.forward
+                        ),
+                        Err(why) => eprintln!(
+                            "camera: {object:#x}'s bone {bone:08x} (clip {clip:08x?}, feet \
+                             {feet:.1}, bone {:.2?}): {why}; her own camera is kept",
+                            node.map(|m| m.w_axis.truncate() - feet)
+                        ),
+                    }
+                }
+                unusable |= at.is_err();
+                w.place_camera_bone(object, bone, at.ok());
+            }
             w.update_script_camera(dt, &height);
-            game.script_view = w.script_view().map(|v| (v.eye, v.forward()));
+            game.script_view = w
+                .script_view()
+                .filter(|_| !unusable)
+                .map(|v| (v.eye, v.forward()));
         }
 
         // The physics bodies the scripts can ask the kind of
@@ -10565,6 +10601,10 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
             }
             return false;
         }
+        Command::Turn { guid, yaw } => {
+            game.scene.people.turn_scripted(*guid, *yaw);
+            return false;
+        }
         // The briefings' camera shots: held until the scene ends.
         Command::CameraShot { shot, base, target } => {
             eprintln!("mission: camera shot {shot} from {base:#x} to {target:#x}");
@@ -10622,9 +10662,16 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
         // The scripts hear how long it runs, drawn or not (`Event.
         // HumanAnimationNearlyCompleted`: the briefings' spiel lines).
         Command::RawClip { guid, clip } => {
-            let length = match game.raw.start(&mut game.scene, *guid, clip) {
-                Ok(length) => {
-                    eprintln!("raw-clip: {guid:#x} plays {clip} ({length:.2} s)");
+            let person = game.scene.people.made_by_scripts(*guid)
+                || game
+                    .scene
+                    .world
+                    .as_ref()
+                    .is_some_and(|w| is_spawn(w, *guid));
+            let length = match game.raw.start(&mut game.scene, *guid, clip, person) {
+                Ok((length, drawn)) => {
+                    let yet = if drawn { "" } else { ", not drawn yet" };
+                    eprintln!("raw-clip: {guid:#x} plays {clip} ({length:.2} s{yet})");
                     Some(length)
                 }
                 Err(why) => {
@@ -10872,13 +10919,16 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
                         let at = Vec3::from(*position);
                         scene.props.put(&mut world.physics, *guid, at);
                         // A person the layers place (a story character):
-                        // there they stand. One of the scripts' own on
-                        // foot (a soldier delivery's, set down): brought
-                        // into play there.
+                        // there they stand. One the scripts made (the HQ
+                        // briefings' starter, made at the origin and then
+                        // put at a hardpoint): comes in there, or moves if
+                        // in play. Any other of theirs on foot (a soldier
+                        // delivery's, set down): brought into play there.
                         if is_spawn(world, *guid) {
                             scene.people.put(*guid, at);
-                        } else if let Some((template, model)) =
-                            scripted_person(mission, &world.index.template_db, *guid)
+                        } else if !scene.people.move_scripted(*guid, at)
+                            && let Some((template, model)) =
+                                scripted_person(mission, &world.index.template_db, *guid)
                         {
                             scene.people.bring_scripted(*guid, &template, model, at);
                         }
@@ -12277,6 +12327,73 @@ fn shot_actor(
     })
 }
 
+/// The feet of drawn character `guid` (as [`shot_actor`] finds them) and
+/// node `name` of their posed model in the world, if it has it.
+fn actor_node(
+    scene: &crate::scene::Scene,
+    guid: u32,
+    name: u32,
+) -> Option<(Vec3, Option<m2_math::glam::Mat4>)> {
+    let node = |rig: &crate::scene::Rig, to_world: m2_math::glam::Mat4| {
+        let i = rig.skeleton.name_hashes.iter().position(|&h| h == name)?;
+        Some(to_world * *rig.posed().0.get(i)?)
+    };
+    if guid == PLAYER {
+        let p = scene.player.as_ref()?;
+        let (_, rig) = p.model.as_ref()?;
+        return Some((p.character.position, node(rig, p.model_matrix())));
+    }
+    if let Some(n) = scene
+        .people
+        .npcs
+        .iter()
+        .find(|n| n.spawn == Some(guid) && n.alive)
+    {
+        return Some((n.character.position, node(&n.rig, n.model_matrix())));
+    }
+    let r = scene.riders.iter().find(|r| r.guid == Some(guid))?;
+    Some((r.frame.w_axis.truncate(), node(&r.rig, r.frame)))
+}
+
+/// The clip the scripts hold `guid` in, by hash.
+fn actor_clip(scene: &crate::scene::Scene, guid: u32) -> Option<u32> {
+    let rig = if guid == PLAYER {
+        &scene.player.as_ref()?.model.as_ref()?.1
+    } else {
+        &scene
+            .people
+            .npcs
+            .iter()
+            .find(|n| n.spawn == Some(guid))?
+            .rig
+    };
+    rig.scripted.as_ref().map(|(c, _)| c.hash)
+}
+
+/// A briefing camera lower than this over its actor's feet, metres, is no
+/// shot of theirs (invented).
+const CAMERA_BONE_LOWEST: f32 = 0.5;
+
+/// Where the scripts' camera stands on bone `bone`, posed at `node` in the
+/// world over `feet`, or why her own camera is kept instead (invented: the
+/// 360's camera takes the bone wherever it is). The height is asked only of
+/// the cinematic state's bone, which the briefings frame their shots with.
+fn camera_bone(
+    bone: u32,
+    node: Option<m2_math::glam::Mat4>,
+    feet: Vec3,
+) -> Result<m2_game::script_camera::BoneAt, &'static str> {
+    let m = node.ok_or("their model has no such bone")?;
+    let position = m.w_axis.truncate();
+    if bone == m2_game::script_camera::CINEMATIC_BONE && position.y - feet.y < CAMERA_BONE_LOWEST {
+        return Err("it is at floor height: nothing moves it");
+    }
+    Ok(m2_game::script_camera::BoneAt {
+        position,
+        forward: m.z_axis.truncate().normalize_or(Vec3::Z),
+    })
+}
+
 /// Where a model's `nodes` (name hash, place in the model) stand with the
 /// model placed at `at`.
 fn hardpoints_at(nodes: &[(u32, Vec3)], at: m2_math::glam::Mat4) -> Hardpoints {
@@ -12341,6 +12458,28 @@ fn send_pursuit_car(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_camera_bone_at_floor_height_keeps_her_own_camera() {
+        use super::camera_bone;
+        use m2_game::script_camera::CINEMATIC_BONE;
+        use m2_math::glam::{Mat4, Quat, Vec3};
+        let feet = Vec3::new(3742.0, 449.85, -3843.0);
+        let posed = |up: f32| {
+            Mat4::from_rotation_translation(Quat::from_rotation_y(1.0), feet + Vec3::Y * up)
+        };
+        let shot = camera_bone(CINEMATIC_BONE, Some(posed(1.6)), feet).unwrap();
+        assert!(shot.position.distance(feet + Vec3::Y * 1.6) < 1e-3);
+        assert!(
+            shot.forward
+                .distance(Vec3::new(1.0f32.sin(), 0.0, 1.0f32.cos()))
+                < 1e-5
+        );
+        assert!(camera_bone(CINEMATIC_BONE, Some(posed(0.0)), feet).is_err());
+        assert!(camera_bone(CINEMATIC_BONE, None, feet).is_err());
+        // Any other bone stands where it is.
+        assert!(camera_bone(1, Some(posed(0.0)), feet).is_ok());
+    }
+
     #[test]
     fn a_scripts_explosive_blown_up_as_a_prop_dies_to_them() {
         use super::{ExplosiveEnd, explosive_end};
