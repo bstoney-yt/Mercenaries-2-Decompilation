@@ -15164,6 +15164,110 @@ mod tests {
         assert!((held - stopped).abs() < 0.05, "{held} {stopped}");
     }
 
+    /// A parked truck added asleep with six crates loaded asleep on its bed
+    /// (walls 0.5 m), then driven by the pad at up to `speed` m/s into a
+    /// wall 40 m ahead. The most its velocity changed in a step, how many
+    /// crates end on the bed, and the furthest back any ends (world z; all
+    /// start under 0).
+    fn loaded_truck_into_a_wall(speed: f32) -> (f32, usize, f32) {
+        let mut p = ready();
+        let id = p.add_vehicle(&car(), Vec3::new(0.0, 0.1, 0.0), 0.0);
+        for _ in 0..120 {
+            p.step(DT);
+        }
+        let corners = [[-1.0, -2.2], [1.0, -2.2], [1.0, -0.2], [-1.0, -0.2]];
+        let v: Vec<Vec3> = [1.0, 1.5]
+            .iter()
+            .flat_map(|&y| corners.map(|[x, z]| Vec3::new(x, y, z)))
+            .collect();
+        let mut faces = vec![[0, 2, 1], [0, 3, 2]];
+        for i in 0..4u32 {
+            let j = (i + 1) % 4;
+            faces.extend([[i, j, j + 4], [i, j + 4, i + 4]]);
+        }
+        let bed = CollisionShape::mesh(&v, &faces).unwrap();
+        p.sleep_vehicle(id);
+        assert!(p.add_bed(id, &bed));
+        let place = p.vehicle_transform(id).unwrap();
+        let piece = LoosePiece::block(None, Vec3::ZERO, Vec3::new(0.14, 0.2, 0.14), 20.0);
+        let goods: Vec<DebrisId> = (0..6u8)
+            .map(|k| {
+                let (x, z) = (f32::from(k % 3) - 1.0, f32::from(k / 3));
+                let at = Vec3::new(x * 0.6, 1.21, z * 0.6 - 1.4);
+                p.add_cargo(&piece, place * Mat4::from_translation(at))
+            })
+            .collect();
+        p.add_static(
+            StaticKey::Entity(1),
+            &CollisionShape::cuboid(Vec3::new(10.0, 4.0, 1.0)),
+            Vec3::new(0.0, 4.0, 40.0),
+            Quat::IDENTITY,
+        );
+        for _ in 0..30 {
+            p.step(DT);
+        }
+        for &g in &goods {
+            assert_eq!(p.debris_asleep(g), Some(true));
+        }
+        let mut jolt = 0.0f32;
+        for _ in 0..(12.0 / DT) as usize {
+            let before = p.vehicle_velocity(id);
+            let z = p.vehicle_transform(id).unwrap().w_axis.z;
+            let go = before.z < speed && before.z > -0.1 && z < 36.0;
+            p.drive(
+                id,
+                VehicleControls {
+                    throttle: if go { 1.0 } else { 0.0 },
+                    ..VehicleControls::default()
+                },
+            );
+            p.step(DT);
+            jolt = jolt.max((p.vehicle_velocity(id) - before).length());
+        }
+        let place = p.vehicle_transform(id).unwrap();
+        assert!(place.w_axis.z > 30.0, "never got there: {}", place.w_axis);
+        let aboard = goods
+            .iter()
+            .filter(|&&g| {
+                let at = (place.inverse() * p.debris_place(g).unwrap()).w_axis;
+                at.x.abs() < 1.0 && at.z > -2.2 && at.z < -0.2 && at.y > 1.0
+            })
+            .count();
+        let back = goods
+            .iter()
+            .map(|&g| p.debris_place(g).unwrap().w_axis.z)
+            .fold(f32::MAX, f32::min);
+        (jolt, aboard, back)
+    }
+
+    // Issue 1644: goods loaded asleep wake with their truck and ride it. A
+    // gentle bump leaves them all on the bed.
+    #[test]
+    fn a_gentle_bump_keeps_goods_loaded_asleep_on_their_bed() {
+        let (jolt, aboard, back) = loaded_truck_into_a_wall(3.0);
+        assert!(jolt > 0.2 && jolt < 5.0, "not a gentle bump: {jolt}");
+        assert_eq!(aboard, 6);
+        assert!(back > 30.0, "left behind: {back}");
+    }
+
+    // The same at full speed: none is left asleep where it was loaded.
+    #[test]
+    fn goods_loaded_asleep_travel_with_their_truck_into_a_hard_crash() {
+        let (jolt, _, back) = loaded_truck_into_a_wall(100.0);
+        assert!(jolt > 15.0, "not a hard crash: {jolt}");
+        assert!(back > 30.0, "left behind: {back}");
+    }
+
+    // At 20 m/s the walls stop all six and they stay. Nothing but the bed's
+    // contacts moves goods; what throws them out on the 360 is not traced.
+    #[test]
+    #[ignore = "open: issue 1644 (GAPS P10): the 360's rule for goods in a crash is unknown"]
+    fn a_hard_crash_throws_goods_out() {
+        let (jolt, aboard, _) = loaded_truck_into_a_wall(20.0);
+        assert!(jolt > 15.0, "not a hard crash: {jolt}");
+        assert!(aboard < 6, "all {aboard} stayed");
+    }
+
     #[test]
     fn steps_over_a_loose_piece_lying_in_the_way() {
         let mut p = ready();

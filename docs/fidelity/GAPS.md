@@ -48,6 +48,7 @@ available, (6) Correction, (7) Verification and (8) Risk.
 | [P7](#p7) | Props as bodies: the fake-prop mass changer, prop-to-prop and prop-to-person contacts, crash rules on island objects' bodies | Behavioral | P2 | Ghidra, footage |
 | [P8](#p8) | Fast-mover sweep: the 360's rule (size, ×3.75, one call in three) now switches Rapier CCD per body; the cast's plane limit is still Rapier's | Behavioral | P3 | Ghidra, footage |
 | [P9](#p9) | A vehicle's first-step settle: the dock trailers ease back less than the 360's after their kick; an empty car's brakes not traced | Behavioral | P3 | Ghidra, Xenia |
+| [P10](#p10) | Goods stay on a truck's bed through a hard crash (issue 1644): no rule of the 360's known that throws them | Unknown | P3 | Xenia, Ghidra |
 | [I1](#i1) | Layer `Anchor` component: `AnchorDist` ported; `AnchorResetDist` and the threat-release bits unread | Behavioral | P2 | Ghidra, data |
 | [U6](#u6) | Census done (2026-12-10): no string colours runs, no field has two colours, kerning set off, 2 px letter spacing applied; `<b>`/`<i>` only ever wrap a whole field drawn in its matching face | Visual | P3 | Done (census) |
 | [M4](#m4) | Swimming: entry, exit, velocity, float, turn, stroke pick, drawn height and where people swim to from the 360 | Animation/movement | P3 | Footage, Ghidra |
@@ -1126,6 +1127,19 @@ reported there.
 7. **Verification:** `--parked-settle-check` at the dock (`--spawn 1265,392`), against sub1's rest poses.
    **Parked (2026-12-09):** waits on a Xenia reading of 0x821A08D8's arguments on a trailer's kick frames. The 360 code read so far (0x8219FB08, 0x8219FE80: the axle's friction and brake coefficients, and the process-wide easing static 0x8387C0F8) can't settle the empty car's values alone, and Xenia work is paused.
 8. **Risk:** Low. It changes how far parked vehicles ease after they are added.
+
+### P10
+
+**Goods stay on a truck's bed through a hard crash** (issue 1644) · Unknown pending investigation · P3
+
+1. **Original:** Unknown. No page here records anything that throws goods off a bed in a crash. The crash ejection traced (0x8218A138, when a seat's `TossSpeedChange` is beaten) loops over riders; whether it or anything else also reaches bed goods has not been read. Not known either: that a 360 truck does lose goods in a head-on crash, and over which side.
+2. **Ours:** goods are free bodies (`m2-engine` `physics.rs` `add_cargo`) that only their vehicle's own collision holds (`add_bed`). No code moves them for a crash. On the test truck (flat bed, walls 0.5 m, 20 kg crates) they wake with it and ride it; a wall met at 3 or 20 m/s leaves all six aboard, and one met at the car's full speed (a 24 m/s change in one step) left four aboard in one run. Not established: that this is what was played (the truck, its speed and its bed are not known).
+3. **Difference:** reported from play: the cargo stays in the truck bed after a hard crash.
+4. **Likely cause:** not established. Ruled out on the test truck: goods loaded asleep not being woken (they travel 30 m with it). Candidates: a rule of the 360's not yet traced; contacts that give a crate no upward speed (Rapier here against Havok there); the real truck's bed walls or cab holding more than the 360's.
+5. **Evidence:** `m2-engine` tests `a_gentle_bump_keeps_goods_loaded_asleep_on_their_bed`, `goods_loaded_asleep_travel_with_their_truck_into_a_hard_crash`, and `a_hard_crash_throws_goods_out` (ignored: fails, all six stay at 20 m/s).
+6. **Correction:** first get the original: in Xenia, drive a loaded truck (PirCon002's T300) into a wall at a known speed and log its goods' positions and velocities for 2 s; in Ghidra, follow 0x8218A138 past its rider loop and look for writers of a goods body's velocity. Change nothing until one of the two says what throws them.
+7. **Verification:** the ignored test above, with the truck, speed and count set from the recording.
+8. **Risk:** an invented throw would undo what holds goods on their bed in ordinary driving (PirCon002, OilCon020).
 
 ## UI
 
