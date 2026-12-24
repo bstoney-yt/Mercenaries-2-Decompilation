@@ -2736,6 +2736,8 @@ struct VehicleBody {
     /// Its driver brakes: pulls against the way it rolls, or holds the
     /// handbrake (not a parked vehicle's hold).
     braking: bool,
+    /// Its driver holds the brake/reverse input (the throttle back).
+    backing: bool,
     /// Its template's steering lock and brakes, on wheels.
     handling: Option<crate::tuning::Handling>,
     /// Where its front wheels point now, radians (left positive): they
@@ -7982,6 +7984,7 @@ impl Physics {
             drive: 0.0,
             pulling: false,
             braking: false,
+            backing: false,
             handling: own.handling,
             steering: 0.0,
             wreck: spec.wreck.clone(),
@@ -8126,6 +8129,7 @@ impl Physics {
             None => (throttle.abs(), 0.0),
         };
         v.braking = !controls.parked && (controls.brake || pressed > 0.0);
+        v.backing = !controls.parked && throttle < 0.0;
         v.pulling = !controls.parked && !controls.brake && open > 0.0;
         // Its engine drives its wheels as the 360 code's does
         // ([`EngineTuning::step`]; the drive path at 0x8219C9EC): with at
@@ -9484,6 +9488,20 @@ impl Physics {
             .get(id.0)
             .and_then(Option::as_ref)
             .is_some_and(|v| v.braking && !v.wrecked)
+    }
+
+    /// A vehicle's lamps from its driver's inputs
+    /// ([`crate::vehicle_lamps`]). A wreck's are dark.
+    pub fn vehicle_lamps(&self, id: VehicleId) -> crate::model::Lamps {
+        self.vehicles
+            .get(id.0)
+            .and_then(Option::as_ref)
+            .filter(|v| !v.wrecked)
+            .map(|v| {
+                let gear = v.engine.map(|_| v.gearbox.gear);
+                crate::vehicle_lamps::from_inputs(gear, v.backing, v.braking)
+            })
+            .unwrap_or_default()
     }
 
     /// Makes a vehicle a wreck: its wheels no longer carry it (the 360
@@ -18758,6 +18776,38 @@ mod tests {
             ..VehicleControls::default()
         };
         assert!(!run(&mut p, parked, 5));
+    }
+
+    // Back from a stop: brake lamps until the gearbox is in reverse, then
+    // the reversing lamps alone; forward again there, the brake lamps.
+    #[test]
+    fn its_reversing_lamps_need_reverse_gear_not_rolling_back() {
+        let mut p = Physics::new();
+        floor(&mut p, 1, 0.0, 0.0, 0.0, 600.0);
+        p.step(DT);
+        let id = p.add_vehicle(&car(), Vec3::new(0.0, 0.1, 0.0), 0.0);
+        let run = |p: &mut Physics, throttle: f32, steps: usize| {
+            for _ in 0..steps {
+                p.drive(
+                    id,
+                    VehicleControls {
+                        throttle,
+                        ..Default::default()
+                    },
+                );
+                p.step(DT);
+            }
+            let l = p.vehicle_lamps(id);
+            (l.brake, l.reverse)
+        };
+        run(&mut p, 0.0, 60);
+        assert_eq!(run(&mut p, -1.0, 1), (true, false));
+        assert_eq!(run(&mut p, -1.0, (3.0 / DT) as usize), (false, true));
+        assert!(p.vehicle_rolling(id) < -0.3);
+        // Still rolling back, X let go.
+        assert_eq!(run(&mut p, 0.0, 1), (false, false));
+        assert!(p.vehicle_rolling(id) < -0.3);
+        assert_eq!(run(&mut p, 1.0, 1), (true, false));
     }
 
     #[test]
