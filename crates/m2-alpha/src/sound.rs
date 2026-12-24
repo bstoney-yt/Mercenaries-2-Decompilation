@@ -596,6 +596,55 @@ fn cue_record<'t>(
     }
 }
 
+/// A gun's shot as it starts, for the log.
+struct ShotHeard {
+    set: u32,
+    npc: bool,
+    cue: u32,
+    /// The gain it plays at, levelled, and its cue's punch.
+    gain: f32,
+    punch: f32,
+    /// From the listener, metres.
+    distance: f32,
+}
+
+impl ShotHeard {
+    /// The line: its set, cue and wave; its gain, with the cue's level and
+    /// punch it comes from; the distances it carries (the mixer's default
+    /// where its cue gives none) and what they leave of it where the
+    /// listener is; and, with `how`, how its cue was found
+    /// ([`KeySounds::how`]).
+    fn line(&self, wave: &SoundBuffer, found: &KeySounds, how: bool) -> String {
+        let falloff = found.falloff.unwrap_or_default();
+        let mut line = format!(
+            "sound: shot, set {:08x}{}, cue {:08x}: sound {:08x} ({:.2} s), gain {:.3} \
+             (level {:.3}, punch {:.1} dBFS), {:.0} to {:.0} m{}, x{:.2} at {:.1} m",
+            self.set,
+            if self.npc { " (not the hero)" } else { "" },
+            self.cue,
+            wave.hash,
+            wave.seconds(),
+            self.gain,
+            found.volume,
+            20.0 * self.punch.max(1e-5).log10(),
+            falloff.near,
+            falloff.far,
+            if found.falloff.is_some() {
+                ""
+            } else {
+                " (default)"
+            },
+            falloff.gain(self.distance),
+            self.distance
+        );
+        if how {
+            line.push_str("; ");
+            line.push_str(&found.how);
+        }
+        line
+    }
+}
+
 /// Whether an object's cue loops: as its cue data says (a cue list
 /// entry's negative seconds, [`KeySounds::looped`]); for a cue
 /// no cue list entry covers, as its name says ([`named_loop`], inferred).
@@ -3634,17 +3683,25 @@ impl GameAudio {
                     let Some(buffer) = found.pick(pick).cloned() else {
                         continue;
                     };
-                    if self.shots_heard.insert(cue) {
-                        eprintln!(
-                            "sound: shot, set {set:08x}{}, cue {cue:08x}: sound {:08x} ({:.2} s)",
-                            if npc { " (not the hero)" } else { "" },
-                            buffer.hash,
-                            buffer.seconds()
-                        );
-                    }
                     // As far as its cue's record carries (the carbine's 29
                     // to 1000 m), else the mixer's default; levelled.
                     let gain = self.shot_volume(cue, &found);
+                    // The log names each of the hero's shots, and each
+                    // cue the first time anyone's plays it.
+                    let first = self.shots_heard.insert(cue);
+                    if first || !npc {
+                        let ear = self.out.with(|m| m.listener());
+                        let punch = self.punches.get(&cue).copied().unwrap_or(0.0);
+                        let shot = ShotHeard {
+                            set,
+                            npc,
+                            cue,
+                            gain,
+                            punch,
+                            distance: at.distance(ear),
+                        };
+                        eprintln!("{}", shot.line(&buffer, &found, first));
+                    }
                     let play = Play::at(buffer, at).gain(gain);
                     let play = match found.falloff {
                         Some(f) => play.falloff(f),
@@ -4594,6 +4651,38 @@ mod tests {
     }
 
     use super::*;
+
+    // A shot's line names its cue, gain and wave, and, the first time,
+    // how the cue was found.
+    #[test]
+    fn a_shots_line_names_its_cue_gain_and_wave() {
+        let wave = SoundBuffer {
+            hash: 0xce23_b981,
+            channels: 1,
+            rate: 10,
+            samples: vec![16384; 15].into(),
+        };
+        let found = KeySounds {
+            volume: 0.5,
+            how: "cue of table 0000abcd".to_owned(),
+            ..Default::default()
+        };
+        let shot = ShotHeard {
+            set: 0xfa8f_ba6d,
+            npc: false,
+            cue: 0x9f32_cb3c,
+            gain: 0.355,
+            punch: found.volume,
+            distance: 4.0,
+        };
+        let line = "sound: shot, set fa8fba6d, cue 9f32cb3c: sound ce23b981 (1.50 s), gain 0.355 \
+                    (level 0.500, punch -6.0 dBFS), 4 to 250 m (default), x1.00 at 4.0 m";
+        assert_eq!(shot.line(&wave, &found, false), line);
+        assert_eq!(
+            shot.line(&wave, &found, true),
+            format!("{line}; cue of table 0000abcd")
+        );
+    }
 
     #[test]
     fn an_object_cue_loops_as_its_cue_says_else_as_its_name_does() {
