@@ -3615,7 +3615,9 @@ impl Game {
                 Some((Offer::Equip, _)) => taking,
                 None => false,
             };
-            if player.driving.is_none()
+            // Dead or down she takes nothing (invented).
+            if self.combat.down <= 0.0
+                && player.driving.is_none()
                 && self.combat.manned.is_none()
                 && take
                 && let Some(p) = chosen_key.and_then(|k| scene.flights.take(k))
@@ -3677,7 +3679,8 @@ impl Game {
             // repair mends it fully while hurt, a vehicle's ammunition
             // fills its weapons; then the pickup is gone (from the 360
             // code, 0x82290430; no pickup of the PC data is either).
-            if let Some(i) = player.driving
+            if self.combat.down <= 0.0
+                && let Some(i) = player.driving
                 && let Some(v) = scene.vehicles.get(i)
                 && let Some(at) = v.id.and_then(|id| world.physics.vehicle_transform(id))
             {
@@ -4418,7 +4421,9 @@ impl Game {
         };
         // What the use key takes, as the game words it.
         let prompt = match (&self.scene.world, player) {
-            (Some(w), Some(p)) if p.driving.is_none() && p.landed && self.on_foot => {
+            (Some(w), Some(p))
+                if p.driving.is_none() && p.landed && self.on_foot && self.combat.down <= 0.0 =>
+            {
                 use crate::action_prompt::Action as Prompt;
                 use crate::mission::Offer;
                 let db = &w.index.template_db;

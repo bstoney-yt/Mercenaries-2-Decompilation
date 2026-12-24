@@ -204,6 +204,25 @@ save record (`save_record.rs`), that means:
 Position, health, weapons and the world are not in the save. They come
 from the scripts' load (`LoadSingleton`) or the reset above.
 
+### Her death watch (fixed 2026-12-24)
+
+`MrxPlayer.OnPlayerJoined` sets the `ObjectDeath` watch that runs
+`PlayerDied` (from the script, 8d35cf13). The 360 calls it as she joins
+(0x8220EC98, 0x82466F28, 0x82467230). The port had that call behind
+`--script-join`, so in play her death reached no script: no contract
+cancel, fanfare or sickbay, and the 30 s fallback stood her up (native
+Linux play, PmcCon001, `--load-slot 0`; its mission log has the scripts
+registering the callback and no call of it). The alpha now makes the call
+unless `--no-script-join`. Checked with synthetic scripts only
+(`her_death_fails_the_contract_in_a_new_game` and
+`..._after_loading_a_save`), not with the game's.
+
+While a fanfare waits for her answer the fallback stands still. While
+she is dead the scripts' `Object.SetHealth` doesn't heal her and she
+takes no pickup. All three are **Invented**: the health native
+(0x8232E6A8) only writes the health, and what it does for a dead object,
+and what stops her pickups, are not traced.
+
 A plain death is different. When the player dies without a Retry, the
 engine resets nothing. The scripts move the player to the sickbay, set
 weapons to Pistol, Grenade and C4, and revive at full health. Traced in

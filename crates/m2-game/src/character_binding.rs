@@ -30,8 +30,8 @@
 //! The game side: the 360 engine calls the joined callback as a player
 //! joins, and `MrxPlayer.OnPlayerJoined` then makes her character and
 //! binds it. Here the game makes her itself; with the mission's switch on
-//! ([`crate::mission::Mission::set_script_join`], off by default) the
-//! joined callback is called for her as well. A record's character doesn't
+//! ([`crate::mission::Mission::set_script_join`], off by default here;
+//! the alpha turns it on) the joined callback is called for her as well. A record's character doesn't
 //! move the game's player ([`crate::api::ScriptWorld::player`]), and
 //! nothing calls the left callback yet. Also left out: the
 //! detach's 0x8225c728 call on an object flagged 0x10, the controller's

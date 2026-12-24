@@ -15,6 +15,9 @@ m2-alpha [options]
                          gait), which the whole game's launch leaves out;
                          the other launches (--mission, --spawn, --model,
                          --fly...) always have them
+  --no-script-join       the scripts' "player joined" callback is not
+                         called for her (it is by default): her death then
+                         reaches no script
   --skip-mode-on         with --alpha (or --mission --movies
                          --screenshot): the scripts' developer skip mode
                          (on so their intro movies end at once) stays on

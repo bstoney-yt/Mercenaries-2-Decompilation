@@ -2697,6 +2697,9 @@ pub struct Combat {
     /// The scripts' revive (`Object.Revive`) came: her health, for the
     /// next tick to stand her up with.
     pub revive_hp: Option<f32>,
+    /// A script fanfare waits for her answer: the wait for the scripts'
+    /// revive ([`crate::death::SCRIPTS_WAIT`]) stands meanwhile.
+    pub fanfare_waiting: bool,
     /// Damage to deal her at the next step through the health change
     /// (`--hurt`, `--death-check`): her floor, the scripts' clamp and her
     /// death apply as to any hit's.
@@ -3376,6 +3379,7 @@ impl Default for Combat {
             revived: false,
             died: false,
             revive_hp: None,
+            fanfare_waiting: false,
             pending_hurt: Vec::new(),
             revived_by_scripts: None,
             unkillable_her: false,
@@ -4943,7 +4947,9 @@ impl Combat {
         self.motion_blur = self.survival_blur(dt);
 
         if self.down > 0.0 {
-            self.down -= dt;
+            if !(self.scripted_health && self.fanfare_waiting) {
+                self.down -= dt;
+            }
             // The scripts revived her: up at once, with their health.
             if self.revive_hp.is_some() {
                 self.down = 0.0;
@@ -14768,6 +14774,14 @@ mod tests {
             combat.step(&mut field, Trigger::default(), dt);
         }
         assert!(field.player.down, "still down 5 s on");
+        // The fail fanfare waiting for her answer holds the fallback off,
+        // however long she takes.
+        combat.fanfare_waiting = true;
+        for _ in 0..(60.0 * crate::death::SCRIPTS_WAIT * 2.0) as usize {
+            combat.step(&mut field, Trigger::default(), dt);
+        }
+        assert!(field.player.down && !combat.revived);
+        combat.fanfare_waiting = false;
         combat.revive_hp = Some(100.0);
         combat.step(&mut field, Trigger::default(), dt);
         assert!(!field.player.down);
