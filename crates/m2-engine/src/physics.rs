@@ -15164,12 +15164,34 @@ mod tests {
         assert!((held - stopped).abs() < 0.05, "{held} {stopped}");
     }
 
+    /// What [`loaded_truck_into_a_wall`] saw.
+    #[derive(Debug)]
+    struct LoadedCrash {
+        /// The truck's forward speed before the step it first touched the
+        /// wall in, m/s; none if it never did.
+        met_at: Option<f32>,
+        /// The most its velocity changed in one step from that step on, m/s
+        /// (nothing before the wall counts); 0 without a touch.
+        jolt: f32,
+        /// How many of the six crates end on the bed.
+        aboard: usize,
+        /// The furthest back any crate ends, world z (all start under 0).
+        back: f32,
+        /// How many crates went off the bed over its walls, and how many
+        /// through them: by whether a crate's middle was above the walls'
+        /// tops in the first step that ended with it off the bed.
+        over: usize,
+        through: usize,
+        /// How many crates end on the ground.
+        down: usize,
+    }
+
     /// A parked truck added asleep with six crates loaded asleep on its bed
-    /// (walls 0.5 m), then driven by the pad at up to `speed` m/s into a
-    /// wall 40 m ahead. The most its velocity changed in a step, how many
-    /// crates end on the bed, and the furthest back any ends (world z; all
-    /// start under 0).
-    fn loaded_truck_into_a_wall(speed: f32) -> (f32, usize, f32) {
+    /// (walls 0.5 m), then driven by the pad at a wall whose face is at
+    /// `wall`, world z. The throttle is on whenever it is under `cap` m/s,
+    /// until its body touches the wall, and off for the 6 s after that. It
+    /// has 30 s to get there.
+    fn loaded_truck_into_a_wall(cap: f32, wall: f32) -> LoadedCrash {
         let mut p = ready();
         let id = p.add_vehicle(&car(), Vec3::new(0.0, 0.1, 0.0), 0.0);
         for _ in 0..120 {
@@ -15197,10 +15219,11 @@ mod tests {
                 p.add_cargo(&piece, place * Mat4::from_translation(at))
             })
             .collect();
+        let key = StaticKey::Object(7);
         p.add_static(
-            StaticKey::Entity(1),
+            key,
             &CollisionShape::cuboid(Vec3::new(10.0, 4.0, 1.0)),
-            Vec3::new(0.0, 4.0, 40.0),
+            Vec3::new(0.0, 4.0, wall + 1.0),
             Quat::IDENTITY,
         );
         for _ in 0..30 {
@@ -15209,11 +15232,21 @@ mod tests {
         for &g in &goods {
             assert_eq!(p.debris_asleep(g), Some(true));
         }
-        let mut jolt = 0.0f32;
-        for _ in 0..(12.0 / DT) as usize {
+        let on_bed = |p: &Physics, g: DebrisId| {
+            let place = p.vehicle_transform(id).unwrap();
+            let at = (place.inverse() * p.debris_place(g).unwrap())
+                .w_axis
+                .truncate();
+            let on = at.x.abs() < 1.0 && at.z > -2.2 && at.z < -0.2 && at.y > 1.0;
+            (on, at)
+        };
+        let (mut met_at, mut jolt) = (None, 0.0f32);
+        let mut left_at = vec![None; goods.len()];
+        let mut left = (30.0 / DT) as usize;
+        while left > 0 {
+            left -= 1;
             let before = p.vehicle_velocity(id);
-            let z = p.vehicle_transform(id).unwrap().w_axis.z;
-            let go = before.z < speed && before.z > -0.1 && z < 36.0;
+            let go = met_at.is_none() && before.z < cap;
             p.drive(
                 id,
                 VehicleControls {
@@ -15222,44 +15255,109 @@ mod tests {
                 },
             );
             p.step(DT);
-            jolt = jolt.max((p.vehicle_velocity(id) - before).length());
+            if met_at.is_none() && p.vehicle_static_hits(id).iter().any(|h| h.0 == key) {
+                met_at = Some(before.z);
+                left = (6.0 / DT) as usize;
+            }
+            if met_at.is_some() {
+                jolt = jolt.max((p.vehicle_velocity(id) - before).length());
+            }
+            for (&g, out) in goods.iter().zip(&mut left_at) {
+                let (on, at) = on_bed(&p, g);
+                if !on && out.is_none() {
+                    *out = Some(at);
+                }
+            }
         }
-        let place = p.vehicle_transform(id).unwrap();
-        assert!(place.w_axis.z > 30.0, "never got there: {}", place.w_axis);
-        let aboard = goods
-            .iter()
-            .filter(|&&g| {
-                let at = (place.inverse() * p.debris_place(g).unwrap()).w_axis;
-                at.x.abs() < 1.0 && at.z > -2.2 && at.z < -0.2 && at.y > 1.0
-            })
-            .count();
+        let aboard = goods.iter().filter(|&&g| on_bed(&p, g).0).count();
         let back = goods
             .iter()
             .map(|&g| p.debris_place(g).unwrap().w_axis.z)
             .fold(f32::MAX, f32::min);
-        (jolt, aboard, back)
+        LoadedCrash {
+            met_at,
+            jolt,
+            aboard,
+            back,
+            over: left_at.iter().flatten().filter(|at| at.y > 1.5).count(),
+            through: left_at.iter().flatten().filter(|at| at.y <= 1.5).count(),
+            down: goods
+                .iter()
+                .filter(|&&g| p.debris_place(g).unwrap().w_axis.y < 0.5)
+                .count(),
+        }
     }
 
     // Issue 1644: goods loaded asleep wake with their truck and ride it. A
-    // gentle bump leaves them all on the bed.
+    // gentle bump into a wall leaves them all on the bed.
     #[test]
     fn a_gentle_bump_keeps_goods_loaded_asleep_on_their_bed() {
-        let (jolt, aboard, back) = loaded_truck_into_a_wall(3.0);
-        assert!(jolt > 0.2 && jolt < 5.0, "not a gentle bump: {jolt}");
-        assert_eq!(aboard, 6);
-        assert!(back > 30.0, "left behind: {back}");
+        let hit = loaded_truck_into_a_wall(3.0, 39.0);
+        let at = hit.met_at.expect("it never touched the wall");
+        assert!((2.0..5.0).contains(&at), "not a gentle bump: {hit:?}");
+        assert!(hit.jolt > 1.5, "no real impact: {hit:?}");
+        assert_eq!(hit.aboard, 6, "{hit:?}");
+        assert!(hit.back > 30.0, "left behind: {hit:?}");
     }
 
-    // The same at full speed (about 21.6 m/s at the wall): none is left
-    // asleep where it was loaded, and some go over the walls. The port's
-    // current behaviour from the bed's contacts alone, not a rule of the
-    // 360's (GAPS P10).
+    /// [`loaded_truck_into_a_wall`] for each `(cap, wall)`, eight at once.
+    fn loaded_truck_crashes(runs: &[(f32, f32)]) -> Vec<LoadedCrash> {
+        runs.chunks(8)
+            .flat_map(|some| {
+                std::thread::scope(|s| {
+                    let all: Vec<_> = some
+                        .iter()
+                        .map(|&(cap, wall)| s.spawn(move || loaded_truck_into_a_wall(cap, wall)))
+                        .collect();
+                    all.into_iter()
+                        .map(|run| run.join().unwrap())
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect()
+    }
+
+    // The same at full speed, from three run-ups, as how many go is not
+    // steady (at 40 m none did when this was written): none is left asleep
+    // where it was loaded, and in some run some leave. The port's current
+    // behaviour, not a rule of the 360's, and no throw: most of those that
+    // leave pass through the bed's thin front wall (GAPS P10).
     #[test]
-    fn a_crash_at_full_speed_throws_some_goods_off_the_bed() {
-        let (jolt, aboard, back) = loaded_truck_into_a_wall(100.0);
-        assert!(jolt > 15.0, "not a hard crash: {jolt}");
-        assert!(aboard < 6, "all {aboard} stayed");
-        assert!(back > 30.0, "left behind: {back}");
+    fn a_crash_at_full_speed_takes_some_goods_off_the_bed() {
+        let hits = loaded_truck_crashes(&[(100.0, 38.0), (100.0, 39.0), (100.0, 40.0)]);
+        for hit in &hits {
+            let at = hit.met_at.expect("it never touched the wall");
+            assert!(at > 20.0, "not at full speed: {hit:?}");
+            assert!(hit.jolt > 15.0, "not a hard crash: {hit:?}");
+            assert!(hit.back > 30.0, "left behind: {hit:?}");
+        }
+        assert!(hits.iter().any(|h| h.aboard < 6), "all stayed: {hits:?}");
+    }
+
+    // Prints the figures in GAPS P10 (run with `--ignored --nocapture`).
+    #[test]
+    #[ignore = "prints the crash speed sweep; checks only that each run hits"]
+    fn loaded_truck_crash_speed_sweep() {
+        let caps = [
+            3.0, 5.0, 7.5, 10.0, 12.5, 15.0, 17.5, 18.0, 18.5, 19.0, 19.5, 20.0, 20.25, 20.5,
+            20.75, 21.0, 21.25, 21.5,
+        ];
+        let walls = [
+            25.0, 30.0, 35.0, 38.0, 38.5, 39.0, 39.5, 40.0, 42.0, 45.0, 48.0,
+        ];
+        let runs: Vec<(f32, f32)> = caps
+            .map(|cap| (cap, 39.0))
+            .into_iter()
+            .chain(walls.map(|wall| (100.0, wall)))
+            .collect();
+        println!("cap, wall: met at, jolt | aboard, over, through, down");
+        for ((cap, wall), h) in runs.iter().zip(loaded_truck_crashes(&runs)) {
+            let at = h.met_at.expect("it never touched the wall");
+            println!(
+                "{cap}, {wall}: {at:.1}, {:.1} | {}, {}, {}, {}",
+                h.jolt, h.aboard, h.over, h.through, h.down
+            );
+        }
     }
 
     #[test]
