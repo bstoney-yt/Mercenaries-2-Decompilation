@@ -15250,22 +15250,16 @@ mod tests {
         assert!(back > 30.0, "left behind: {back}");
     }
 
-    // The same at full speed: none is left asleep where it was loaded.
+    // The same at full speed (about 21.6 m/s at the wall): none is left
+    // asleep where it was loaded, and some go over the walls. The port's
+    // current behaviour from the bed's contacts alone, not a rule of the
+    // 360's (GAPS P10).
     #[test]
-    fn goods_loaded_asleep_travel_with_their_truck_into_a_hard_crash() {
-        let (jolt, _, back) = loaded_truck_into_a_wall(100.0);
-        assert!(jolt > 15.0, "not a hard crash: {jolt}");
-        assert!(back > 30.0, "left behind: {back}");
-    }
-
-    // At 20 m/s the walls stop all six and they stay. Nothing but the bed's
-    // contacts moves goods; what throws them out on the 360 is not traced.
-    #[test]
-    #[ignore = "open: issue 1644 (GAPS P10): the 360's rule for goods in a crash is unknown"]
-    fn a_hard_crash_throws_goods_out() {
-        let (jolt, aboard, _) = loaded_truck_into_a_wall(20.0);
+    fn a_crash_at_full_speed_throws_some_goods_off_the_bed() {
+        let (jolt, aboard, back) = loaded_truck_into_a_wall(100.0);
         assert!(jolt > 15.0, "not a hard crash: {jolt}");
         assert!(aboard < 6, "all {aboard} stayed");
+        assert!(back > 30.0, "left behind: {back}");
     }
 
     #[test]
