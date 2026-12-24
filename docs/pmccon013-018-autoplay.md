@@ -25,13 +25,16 @@ down (`crates/m2-alpha/src/winch_check.rs:1-14`).
   (`crates/m2-alpha/src/game.rs:2089-2096`).
 - The autoplay sets that in one place, on foot, to take up C4
   (`crates/m2-alpha/src/autoplay.rs:5190-5197`).
-- In a helicopter with no race on, it gets out after 3 s and does not take
-  that one again (`autoplay.rs:1876-1917`).
-- The autoplay's ride search also skips helicopters
-  (`autoplay.rs:3509-3512`).
+- With no race on, it gets out of a helicopter after 3 s
+  (`autoplay.rs:1876-1917`). That is **not** for good: the branch that
+  boards a vehicle the scripts mark does not look at the ones it left
+  (`autoplay.rs:3171-3217`). If the scripts mark PmcCon013's helicopter,
+  she gets out and goes straight back, over and over. Whether they do is
+  not known.
 
 Test: `a_helicopter_that_is_not_racing_is_left_with_its_winch_unused`
-(`autoplay.rs`), headless.
+(`autoplay.rs`), headless. It shows the winch button never pressed, her
+getting out, and her going back when the helicopter is marked.
 
 So PmcCon013 cannot complete in a nightly run whatever else is fixed.
 Closing this needs a new autoplay behaviour (fly to the load, winch it,
@@ -39,19 +42,31 @@ set it on a stack and hold still). That is a feature, all of it invented
 bot tuning, and it can only be checked in play; it was not attempted.
 This does **not** explain the cancel.
 
-## Every path that can cancel
+The return to a marked helicopter was left as it is. It is not known to
+happen on this contract, stopping it would not let her complete, and the
+same branch serves every contract's marked vehicles, among them ones she
+left only because she could not reach their door.
+
+## What can cancel
 
 The only thing that cancels is the scripts calling `Pg.ContractCancelled`
 (`crates/m2-game/src/api.rs:6873-6883`). It is counted and its Lua stack
 logged at `crates/m2-alpha/src/mission.rs:5361-5372`; the autoplay
-answers the fanfare at `crates/m2-alpha/src/main.rs:8431-8471`. What the
-port feeds the scripts that they can cancel on:
+answers the fanfare at `crates/m2-alpha/src/main.rs:8431-8471`.
+
+A script can call it from the callback of any of the port's 44 event
+kinds (`crates/m2-game/src/events.rs:447-491`), or on anything it reads
+back from the world. So the table is not a proof that nothing else can:
+it lists the inputs that bear on these two contracts.
 
 | Input | Where | Applies to |
 |---|---|---|
 | Her death (`PlayerDied`) | `mission.rs:4761-4766`, `death.rs:13-16` | both |
 | Leaving a watched boundary, 10 s timer | `events.rs:2372`, `events.rs:1016-1027`, `mission.rs:6429-6475` | both; PmcCon018 is known to watch one |
-| An object's death (PmcCon013 has a `CopterDestroyed` function) | wrecked vehicle `mission.rs:7235-7253`; blast, ram or bomb `mission.rs:4708-4713`; knocked loose `mission.rs:4735-4740`; people `mission.rs:4539-4543`; explosives `mission.rs:10070-10079` | both |
+| Getting in or out of a seat (`ObjectInSeat`) | `events.rs:2298-2316` | both; she gets in and out of PmcCon013's helicopter if she boards it |
+| An object waking or going to sleep (`ObjectHibernation`), such as a helicopter or target left far behind | `events.rs:2652`, `api.rs:2921`, `crates/m2-game/src/mission.rs:1650` | both |
+| Health changes (`ObjectHealth`) | `events.rs:2471`; `mission.rs:4537` (people), `4768` (her) | both |
+| An object's death (PmcCon013 has a `CopterDestroyed` function) | wrecked vehicle `mission.rs:7235-7253`; blast, ram or bomb `4708-4713`; knocked loose `4735-4740`; people `4539-4543`; explosives `10070-10079`; broken crates `3081`; mines `mines.rs:81`; bounty pickups `jobs.rs:133`; riders of a wrecked vehicle `crates/m2-game/src/mission.rs:2776`; burst ordnance `crates/m2-game/src/mission.rs:2629`, from `mission.rs:8100`, `9211` | both |
 | A script timer (`Event.TimerRelative`) | `events.rs:2176` | both |
 | Score short after the two strikes (PmcCon018's script counts 15 s after the second) | script; noted at `autoplay.rs:8147-8150` | PmcCon018 |
 | Medevac or the pause menu's Cancel Contract | `mission.rs:2244-2258`, `pause.rs:112` | neither: autoplay does not use them |
@@ -59,11 +74,13 @@ port feeds the scripts that they can cancel on:
 Which of these each script uses, apart from what the code's comments
 record, cannot be read without the game's data.
 
-## Every path that can stall the bot on them
+## What can stall the bot on them
 
 | Path | Where |
 |---|---|
 | Leaves a helicopter it is not racing; never winches | `autoplay.rs:1876-1917` |
+| Goes back to a marked vehicle it left, so can loop: in, 3 s, out | `autoplay.rs:3171-3217` |
+| A ride not reached in 90 s is noted as left (a marked one is still gone back to) | `autoplay.rs:5896-5902` |
 | Waits up to 12 s for a new contract's bounds with a strike in hand | `autoplay.rs:1088-1097`, `2425-2441` |
 | Goal held at the edge of its bounds; steps back in | `autoplay.rs:1009-1043`, `2144-2174`, `3727-3735` |
 | Strikes what the scripts score only with no contract on offer and her weapons away or her goal held | `autoplay.rs:2527-2548`, `8092-8100` |
@@ -73,15 +90,34 @@ record, cannot be read without the game's data.
 | After Continue: offers, then a starter's talk or an HQ door | `main.rs:6709-6768`, `autoplay.rs:3305-3344` |
 | Starter's boxes: only `Display` and `Scroll` are answered; a `Numeric` (wager) box would be left up | `mission.rs:12018-12066`, `main.rs:7239-7270` |
 
+## How the runs end
+
+The nightly runner calls a run `stuck` after 600 s of play with no
+progress (`crates/m2-nightly/src/detect.rs:175`, `561-572`), and checks
+while the run plays, stopping it then (`run.rs:170-182`). Progress is an
+objective change, a contract state change, a contract accepted or
+completed, or a marker first shown (`detect.rs:323-343`). If that check
+is what ended these runs, the last progress was at about 600 s of play in
+PmcCon013 (stopped at 20.0 min) and 300 s in PmcCon018 (15.0 min). This
+is inferred; the runs' own `stuck` lines give the real start.
+
+The issues drop `stuck` when the quiet stretch began at or after the
+cancel, and `not-completed` when anything explains it
+(`detect.rs:665-685`). The labels reported for 12-23 include
+`not-completed` beside `contract-cancelled`, so they are the run's full
+failure list (`run.rs:210`), not the issue kinds, and say nothing about
+which came first.
+
 ## Ruled out, or not supported
 
-- **The winch as PmcCon018's problem.** It has no winch step.
+- **The winch as PmcCon018's problem.** Nothing in the repository gives
+  it a winch step.
 - **The bot leaving PmcCon018's roof early as the only cause of its
   cancel.** The fix for that (#1615) is in `b88da57460`, and #1598's
   latest cancel, at 71.6 s, is from that commit.
 - **The static world's regions taken for contract bounds** (the 12-01
   triage on #885 and #890): filtered out since, `mission.rs:6456-6464`.
-- **Retry failing.** Neither run took Retry. Both contracts are
+- **Retry failing.** Neither filed run took Retry. Both contracts are
   challenges, and a wager turns saving off and offers no Retry without a
   starter (`docs/fidelity/contract-flow-and-hvt-capture.md`), so Continue
   is expected. It is common to both but is not shown to be a fault.
@@ -102,7 +138,9 @@ From `run.err` in each nightly folder, `<12-23 night>/PmcCon013` and
 3. Every `autoplay <t> s: on contract` and `objectives` line.
 4. Every `accept:` line, above all a box "(Numeric)" or one that "offers
    no contract on offer".
-5. The last 200 lines before the run was stopped, for where she stood.
+5. The last 200 lines before the run was stopped, for where she stood,
+   the run's `stuck` detail ("from N s") and the runner's
+   "stopping it (...)" line.
 6. PmcCon013: `winch:`, "which she doesn't fly: getting out",
    "is wrecked", `death:`.
 7. PmcCon018: "calling in", "support", "laser", "kept within", "outside a
