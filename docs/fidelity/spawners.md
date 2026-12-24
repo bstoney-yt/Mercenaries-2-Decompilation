@@ -312,6 +312,11 @@ From samples (`population.rs`): mode 1 is on 1,368 of 1,411 records; 0,
 - No cap on soldiers (2026-12-15); they wake by their own `Distance`.
 - Path groups place `PathCount` people along the path (the 360's rule).
 - Traffic spawners still use field 56 as a reach (`Spawner::reach`).
+- Vehicle spawners (`m2-alpha` `traffic.rs`, 2026-12-24) keep one out each.
+  One she takes is still its one, as `Spawner_OccupantGone` has it: held
+  until past the leash (never for `TrafficSpawner`, nor `SpawnerType` 2 and
+  5), then the cycle. Not done: the free-spawn box test (0x82153B30), and
+  a wreck still frees a type 2 or 5 spawner.
 - Not done: the part's own health
   (+0x48; the owner's whole health stands for it), the rise-in helper
   object (template 0x2A8EFC41) with its seat and 0.8 s slide, putting
