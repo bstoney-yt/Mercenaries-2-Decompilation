@@ -11,7 +11,8 @@
 
 use super::*;
 use crate::heli_pilot::{
-    CARELESS_REACH, HeliPilot, PilotStick, Sight, Slung, careless_landing, slung_below,
+    CARELESS_REACH, HeliPilot, PilotStick, Sight, Slung, careless_landing, hangs_steady,
+    slung_below,
 };
 use crate::tuning::{FlightTuning, PilotTuning};
 
@@ -133,8 +134,10 @@ struct From {
     /// How far ahead of its start the point is, m.
     ahead: f32,
     /// As m2-alpha tells it: the underside reckoned by the winch and the
-    /// load's size ([`slung_below`]) and the load always steady. Else
-    /// where the load's underside is, steady while under the helicopter.
+    /// load's size ([`slung_below`]), the winch's place (the cable hangs
+    /// from the helicopter's origin here) and the load steady by
+    /// [`hangs_steady`]. Else no winch is told, the load's underside is
+    /// where it is, and it is steady while under the helicopter.
     as_the_game: bool,
     /// How long it is flown before it is given up, s.
     longest: f32,
@@ -234,6 +237,11 @@ fn fly_from(
             Hung::Crate(d) => p.debris_place(d).unwrap().w_axis.truncate(),
             Hung::Vehicle(c) => p.vehicle_transform(c).unwrap().w_axis.truncate(),
         };
+        let going = match hung {
+            Hung::Crate(d) => p.debris_velocity(d).unwrap().0,
+            Hung::Vehicle(c) => p.vehicle_velocity(c),
+        };
+        pilot.winch = from.as_the_game.then_some(at);
         let load = Slung {
             at: load_at,
             below: if from.as_the_game {
@@ -241,7 +249,11 @@ fn fly_from(
             } else {
                 at.y - (load_at.y - under)
             },
-            under: from.as_the_game || (load_at - at).with_y(0.0).length() < 2.0,
+            under: if from.as_the_game {
+                hangs_steady(load_at, at, going, v)
+            } else {
+                (load_at - at).with_y(0.0).length() < 2.0
+            },
             velocity: v,
             mass,
         };
@@ -366,8 +378,8 @@ fn a_delivery_from_the_ground_lifts_its_vehicle() {
 }
 
 // Coming in without a heading to face, it was sent no more turns and kept
-// the last one, spinning as it came down (these starts, 20 m from the
-// point, turned 258 to 521 degrees within 7 m of it). Reproduced in
+// the last one, spinning as it came down (without the hold, these starts,
+// 20 m from the point, turn 144 to 195 degrees within 7 m of it). Reproduced in
 // synthetic starts only: not confirmed as what Brendan saw of the
 // VzaCon001 jeep delivery (2026-12-24), whose start is not known.
 #[test]
@@ -390,7 +402,7 @@ fn a_careful_drop_does_not_spin_over_the_point() {
 /// the jeep on its whole cable, flown to m2-alpha's late release: how many
 /// starts never let go, how many turned over 90 degrees within 7 m of the
 /// point and the most any turned, by distance. It asserts nothing: the
-/// figures in docs/fidelity/GAPS.md come from it (`cargo test -p m2-engine
+/// figures in docs/fidelity/gaps/helicopter-delivery.md come from it (`cargo test -p m2-engine
 /// --release sweep_of_delivery_starts -- --ignored --nocapture`).
 #[test]
 #[ignore = "a measurement: 480 flights"]
@@ -702,7 +714,6 @@ fn a_pickup_takes_what_it_came_for_up() {
 /// [`crate::heli_pilot::slung_below`]): when it let go, s, and whether the
 /// load hung steady then.
 fn tall_drop(start: Vec3) -> Option<(f32, bool)> {
-    use crate::heli_pilot::{hangs_steady, slung_below};
     use crate::winch::{Winch, WinchParams};
     let mut p = Physics::new();
     p.add_static(

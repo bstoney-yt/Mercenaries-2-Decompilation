@@ -230,7 +230,7 @@ think, for a helicopter mind with a goal:
      height at or under the point's: press the winch button twice
      (`Heli_PressWinch` 0x822D3238, action 0xB422F25E) to let go, and
      settle at its cruise height (+0x58). Which position the 2 m is
-     measured from is not recorded (see [GAPS.md](GAPS.md)). The port reads
+     measured from is not recorded (see [the delivery gap note](gaps/helicopter-delivery.md)). The port reads
      flag 0x04 as the load hanging steady, not the cable out; the two
      readings are still to be settled;
    - otherwise hover over the point (`Heli_HoverAt` 0x822D39F0).
@@ -248,7 +248,7 @@ think, for a helicopter mind with a goal:
 **Turning as it comes in.** The port's hover drop holds its heading once
 within its arrival radius, and the drop on the move within 10 m
 (**Invented**, 2026-12-24: without it the last turn stays set and it
-spins; GAPS.md). Whether `HeliDeliver` sends a yaw there is not traced.
+spins; [gap note](gaps/helicopter-delivery.md)). Whether `HeliDeliver` sends a yaw there is not traced.
 
 **Pickup** (`TaskHeliPickup_Think` 0x822AFF88, re-read in round 65).
 Traced:

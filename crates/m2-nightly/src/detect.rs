@@ -47,7 +47,7 @@ pub enum Kind {
     /// A helicopter delivery let its load go late (not done in time) or
     /// further from its point than the release limits allow: a careful
     /// drop's load within 2 m across (which point the 360 measures there,
-    /// at 0x822AFA18, is unproven, see docs/fidelity/GAPS.md); a careless
+    /// at 0x822AFA18, is unproven, see docs/fidelity/gaps/helicopter-delivery.md); a careless
     /// one's helicopter within 30 m and reckoned landing within 15 m (the
     /// 360's, 0x822AFA18).
     /// m2-alpha's `delivery: ... lets go ...` lines. Always its own issue.
@@ -213,7 +213,7 @@ fn autoplay_line(line: &str) -> Option<(f64, &str)> {
 /// The limits are the ones the line itself prints: m2-alpha's
 /// `CARELESS_REACH`, and 2 m for a careful drop. The careful check judges
 /// the load; which point the 360 measures there is unproven (see
-/// docs/fidelity/GAPS.md).
+/// docs/fidelity/gaps/helicopter-delivery.md).
 pub fn delivery_missed(line: &str) -> Option<String> {
     let rest = line.strip_prefix("delivery: ")?;
     let (pilot, rest) = rest.split_once(" lets go ")?;

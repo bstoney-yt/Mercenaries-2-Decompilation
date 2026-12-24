@@ -2153,7 +2153,6 @@ impl Flights {
     }
 }
 
-/// An angle in -π..π.
 /// A delivery's line on its way, for a play test's log: where it is and
 /// how fast, its pilot's goal (`to`) and load, the way it heads (degrees,
 /// 0 along +z, 90 along +x; read over successive lines, whether it turns
@@ -2180,6 +2179,7 @@ fn way_line(
     )
 }
 
+/// An angle in -π..π.
 fn wrap(a: f32) -> f32 {
     let tau = std::f32::consts::TAU;
     (a + std::f32::consts::PI).rem_euclid(tau) - std::f32::consts::PI

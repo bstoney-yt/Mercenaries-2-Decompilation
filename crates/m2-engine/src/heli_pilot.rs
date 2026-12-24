@@ -188,7 +188,7 @@ pub fn hangs_steady(load: Vec3, winch: Vec3, load_velocity: Vec3, velocity: Vec3
 /// would let a steady one go (winch within 2 m, underside within the drop
 /// height) before it lets it go anyway, s. INVENTED: the 360 holds it until
 /// steady, but here a load that grounds behind the winch may never be (see
-/// GAPS).
+/// the delivery gap note, docs/fidelity/gaps/helicopter-delivery.md).
 pub const UNSTEADY_HOLD: f32 = 4.0;
 
 /// Of a slung load's largest side, the share the pilot reckons it hangs
@@ -701,7 +701,7 @@ impl HeliPilot {
     /// winch's ([`HeliPilot::winch`]), else its load's. INVENTED for the
     /// release's 2 m: which position 0x822AFA18 measures there is not
     /// proven, so a load up to 2 m off the winch may go further than 2 m
-    /// from the point (see GAPS). An unsteady load it holds over the point
+    /// from the point (see the delivery gap note). An unsteady load it holds over the point
     /// until it is steady, or (invented) until it has held it there,
     /// unsteady, [`UNSTEADY_HOLD`] s in all: the count is kept while it
     /// drifts out of place and back, and starts again with nothing slung.
