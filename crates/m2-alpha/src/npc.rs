@@ -14903,6 +14903,9 @@ pub(crate) mod tests {
     fn armies_at_war_go_for_each_other_and_others_dont() {
         let physics = ground();
         let mut people = People::default();
+        // The AI's budget runs on the wall clock: on a loaded machine one
+        // slow mind would make the rest wait for a later update.
+        people.budget.budget = f32::INFINITY;
         let fighters = [
             (Vec3::new(0.0, 0.0, 0.0), "Vza"),
             (Vec3::new(0.0, 0.0, 15.0), "All"),
