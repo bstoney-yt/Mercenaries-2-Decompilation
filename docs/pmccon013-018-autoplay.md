@@ -2,7 +2,8 @@
 
 Investigated 2026-12-23 on `main` at `2eceef15`, from the code and the
 public text of issues #885, #890 and #1598. No game data and no run logs
-were available. Line numbers are at that commit.
+were available then; PmcCon018's logs were read later (below).
+Line numbers are at that commit unless a section says otherwise.
 
 ## Answer
 
@@ -13,16 +14,19 @@ contract, and why each run then stood still, is not known.
 | | PmcCon013 (helicopter challenge) | PmcCon018 (airstrike challenge) |
 |---|---|---|
 | Latest cancel in the issues (12-18, `b88da57460`) | 330.9 s, 1 Continue (#885) | 71.6 s, 1 Continue (#1598) |
-| Cancel on 12-23 (`2eceef15`) | time and reason not known | time and reason not known |
+| Cancel on 12-23 (`2eceef15`) | time and reason not known | 73.6 s, from a script timer; why is not shown (next section) |
 | Bot can do the task | **no** (below) | yes in part: it calls the strikes |
 
 ## PmcCon018's run log, read later
 
-One `PmcCon018.err` from a run on `2eceef15` was read on 2026-12-24. Where
-it differs from the rest of this note about PmcCon018, it is the newer
-evidence. Times are seconds of autoplay; line numbers in this section are
-at `f7e92765`. **No autoplay change is made**: why she stands is shown, but
-not anything she could do differently that would save the contract.
+The `PmcCon018.err` of two runs on `2eceef15` (the 12-23 and 12-24 log
+folders) was read on 2026-12-24. The events and times cited here are the
+same in both. `.err:n` is a line of the 12-23 file, which is not in the
+repository. Where this section differs from the rest of the note about
+PmcCon018, it is the newer evidence. Times are seconds of autoplay; code
+lines in this section are at `f7e92765`. **No autoplay change is made**:
+why she stands is shown, but not anything she could do differently that
+would save the contract.
 
 ### Why she stands at [2985.6, 16.6, -1341.2]
 
@@ -32,32 +36,45 @@ for the whole 28.0-76.6 s.
 | Time | What the log and code show |
 |---|---|
 | 28.0-33.0 | her goal (the marker) is held at her bounds (`autoplay.rs:1009`); what the scripts score is struck only after `HELD_FOR`, 5 s (`autoplay.rs:8085-8100`) |
-| 33.0-61.6 | strikes called from the roof, 98-116 m off (inside `LASER_FROM`, `autoplay.rs:8128`). Accepted at 33.0, 47.3 and 61.6; **refused** at 38.3, 41.3, 44.3, 52.5, 55.6 and 58.6 |
-| 61.6-70.6 | the third laser does not end on `0x40000281` and no spot inside her bounds is found: three goes of 3 s (`autoplay.rs:5707-5734`), then another target |
-| 70.6-73.6 | she fires on `0x40000291`; the contract is cancelled before its shell hits |
-| 73.6-76.6 | the fanfare, then Continue |
+| 33.0-61.6 | strikes called from the roof, 98-116 m off (inside `LASER_FROM`, `autoplay.rs:8128`). The call returned true at 33.1, 47.3 and 61.6 (`.err:1146`, `1232`, `1474`) and **false** at 38.3, 41.3, 44.3, 52.6, 55.6 and 58.6 (`.err:1174`, `1202`, `1211`, `1262`, `1317`, `1393`) |
+| 61.6-70.6 | the third laser does not end on `0x40000281` and no spot inside her bounds is found: three goes of 3 s (`autoplay.rs:5707-5734`, `.err:1577-1594`), then another target |
+| 70.6-73.6 | her laser locks on `0x40000291` (`.err:1595-1599`); the contract is cancelled (`.err:1608-1613`) before the shell hits (`.err:1618`) |
+| 73.6-76.6 | one more call returns false, at 75.9 (`.err:1642`); the fanfare, then Continue |
 
-A refusal is the script's `Commence` returning false
-(`crates/m2-game/src/support.rs:140`); why it does is not logged. She asks
-again every `STOCK_CALL_WAIT`, 3 s (`autoplay.rs:8219`), so the accepted
-calls came 14.3 s apart and asking cost at most one such wait each.
+### The calls that returned false: which path is not shown
+
+`she calls in Practice Laser: false` says only that `use_support` returned
+false (`crates/m2-alpha/src/mission.rs:4803-4806`). **The log does not show
+which path it came by.** The code has three:
+
+| Path | Where | What the log says of it |
+|---|---|---|
+| `Commence` returned false | `crates/m2-game/src/support.rs:140` | not shown; the likeliest (Inferred), since the same item was accepted three times, in between the false calls |
+| The same script returned false earlier: no item, or no `oSupport` on it | `crates/m2-game/src/support.rs:133` | no `oSupport`: not ruled out. No item: unlikely, as each line prints the item's cost, `Some((0.0, 0.0))`, read from the same two tables just before the call (`crates/m2-alpha/src/mission.rs:4798-4803`, `crates/m2-game/src/support.rs:60-65`) |
+| A Lua error, which `use_support` turns into false | `crates/m2-game/src/mission.rs:2472-2479` | not ruled out: the error goes only to the mission log, `m2-alpha-mission.log` (`crates/m2-alpha/src/mission.rs:1599`), which is not among the run's files. So the `.err` cannot show it |
+
+If it was `Commence`, why it refused is not shown either. After each
+of the first six she asks again about `STOCK_CALL_WAIT`, 3 s, later
+(`autoplay.rs:8219`); the seventh, at 75.9, is after the cancel. The accepted calls came about 14 s apart.
 
 ### What cancels, and the clock
 
 The stack is `PmcCon018:574` calling `Cancel` (`:951`) from an
-`Event.TimerRelative`. When that timer was set, and for how long, is not
-logged. The reading used above and in `autoplay.rs`, that the script counts
-the score 15 s after the second strike, does not match these times as it
-stands: the second strike was called at 47.3 and its shell hit at about
-52.4, 21 s before the cancel. A timer of 15 s would have started at about
-58.6; nothing in the log says what did.
+`Event.TimerRelative` (`.err:1609-1612`). When that timer was set, and for
+how long, is not logged. The reading at `autoplay.rs:8151-8152` and in the
+table under "What can cancel", that the script counts the score 15 s after
+the second strike, does not match these times as it stands: the second
+strike was called at 47.3 and its shell hit at about 52.4 (`.err:1243`),
+21 s before the cancel. A timer of 15 s would have started at about 58.6;
+nothing in the log says what did.
 
 ### Ruled out: fewer goes at the third laser
 
 Giving a scored target one go instead of three was tried and dropped.
 
-- The "earn 60 points" objective had left the list at 59.7, before the
-  third call. Whether a third strike counts at all is not known.
+- The "earn 60 points" objective had left the list at 59.7
+  (`.err:1462`), before the third call. Whether a third strike counts at
+  all is not known.
 - She might fire about 6 s sooner; that this lands in time, or reaches the
   score, is not shown.
 - The laser's ray also stops on people and vehicles, so one go would give a
@@ -69,7 +86,11 @@ Giving a scored target one go instead of three was tried and dropped.
 2. The score as the script counts it, with times, and its own `print`s.
 3. Each change of the objective list and of the HUD's objective text,
    saying whether the points objective was met, failed or only hidden.
-4. Why `Commence` refused a call.
+4. For each call that returns false, its path: no item, no `oSupport`,
+   `Commence` returned false (and why), or a Lua error. For the last, the
+   run must keep `m2-alpha-mission.log`: any `call in Practice Laser: `
+   line there carries the error, just before that call's
+   `support Practice Laser called in: false`.
 5. For each laser go that misses: what the ray ended on, and where.
 
 ## Shown: the autoplay cannot complete PmcCon013
