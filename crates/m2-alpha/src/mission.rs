@@ -5156,6 +5156,10 @@ impl MissionLink {
                     Command::Invincible { guid, on } if *guid == PLAYER => {
                         game.combat.invincible = *on;
                     }
+                    // Only written down, for the log ([`crate::held_watch`]).
+                    Command::Invincible { guid, on } => {
+                        game.scene.people.watch.note_invincible(*guid, *on);
+                    }
                     // Kept from dying, though hurt (`Object.SetUnkillable`:
                     // the PMC's support planes, `SupportAirPlane`): her, a
                     // person, or a vehicle.

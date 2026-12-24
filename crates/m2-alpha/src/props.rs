@@ -2858,6 +2858,20 @@ impl Props {
         Some((p, self.models.get(&p.model).is_some_and(Option::is_some)))
     }
 
+    /// The props shown within `reach` metres of `at`, by their places.
+    pub fn shown_near(&self, at: Vec3, reach: f32) -> impl Iterator<Item = u32> + '_ {
+        self.shown
+            .iter()
+            .filter(move |(_, p)| p.position.distance(at) <= reach)
+            .map(|(&e, _)| e)
+    }
+
+    /// Where `entity`'s first loose body lies, if it has one.
+    pub fn body_at(&self, physics: &Physics, entity: u32) -> Option<Vec3> {
+        let id = *self.knocked.get(&entity)?.first()?;
+        physics.debris_place(id).map(|m| m.w_axis.truncate())
+    }
+
     /// Where `entity` was shown (put up), if it is.
     pub fn place_of(&self, entity: u32) -> Option<Vec3> {
         self.shown.get(&entity).map(|p| p.position)

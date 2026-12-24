@@ -91,6 +91,7 @@ mod grapple;
 mod gunships;
 mod halt;
 mod held;
+mod held_watch;
 mod hero;
 mod hijack;
 mod homing;

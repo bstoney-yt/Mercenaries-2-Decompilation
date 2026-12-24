@@ -1296,6 +1296,13 @@ impl World {
         self.taken.contains(&i)
     }
 
+    /// Where placed object `i`'s first loose piece lies, if it has been
+    /// knocked loose.
+    pub fn knocked_at(&self, i: usize) -> Option<Vec3> {
+        let id = *self.knocked.get(&i)?.first()?;
+        self.physics.debris_place(id).map(|m| m.w_axis.truncate())
+    }
+
     /// Placed object `i`'s model, once loaded.
     /// The placed object entity `e` places, by index.
     pub fn object_of_entity(&self, e: u32) -> Option<usize> {

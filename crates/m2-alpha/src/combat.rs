@@ -10666,6 +10666,7 @@ impl Combat {
             |feet: Vec3, r: f32, h: f32| (feet - Vec3::new(r, 0.0, r), feet + Vec3::new(r, h, r));
         let hit_by =
             |d: f32| m2_engine::blast_cover::found_damage(b.damage, b.min_damage, reach, d);
+        f.people.watch_blast(f.physics, at, reach);
         let mut killed = false;
         for j in 0..f.people.npcs.len() {
             // Their own row of the damage table for its `DamageKey`; all
@@ -11086,6 +11087,7 @@ impl Combat {
             m2_engine::blast_cover::mode(dt, targets)
         });
         let key = Some(m2_assets::name_hash(key));
+        f.people.watch_blast(f.physics, at, radius);
         let physics: &Physics = f.physics;
         let shielded = |to: Vec3| {
             let way = to - at;
@@ -12233,6 +12235,62 @@ mod tests {
             }
         }
         assert!(lying[0].is_some() && lying[0] == lying[1], "{lying:?}");
+    }
+
+    /// The playtest's case with what is known: a story character the
+    /// scripts keep from dying, under a satellite bomb. The log has them
+    /// before the blast, what it did and where they ended up
+    /// ([`crate::held_watch`]). This pins the logging only, not what the
+    /// blast does to them, which is not settled.
+    #[test]
+    fn a_bomb_by_a_story_character_is_written_down() {
+        let mut physics = crate::npc::tests::ground();
+        let mut player = Player::new(60.0, 0.0, 0.0, None);
+        let mut people = People::default();
+        let mut n = crate::npc::Npc::new(
+            0,
+            &crate::npc::tests::rig(),
+            Vec3::new(3.0, 0.0, 0.0),
+            0.0,
+            crate::npc::Brain::Post { facing: 0.0 },
+            Some(0x42),
+        );
+        n.held = true;
+        n.soldier = false;
+        people.npcs.push(n);
+        people.set_unkillable(0x42, true);
+        people.watch.note_invincible(0x42, true);
+        let mut vehicles: Vec<ParkedVehicle> = Vec::new();
+        let mut combat = Combat::default();
+        let mut field = Field {
+            physics: &mut physics,
+            player: &mut player,
+            people: &mut people,
+            vehicles: &mut vehicles,
+            arsenal: &Arsenal::default(),
+            explosives: &mut [],
+        };
+        combat.bomb(&mut field, Vec3::ZERO, None);
+        let mut rng = m2_game::script_math::EngineRng::default();
+        for _ in 0..(22 * 60) {
+            people.casualties_down(&mut rng);
+            people.update(&mut physics, &[], Vec3::ZERO, None, 1.0 / 60.0);
+            physics.step(1.0 / 60.0);
+        }
+        let lines = &people.watch.lines;
+        for line in lines {
+            println!("{line}");
+        }
+        let count = |of: &str| lines.iter().filter(|l| l.contains(of)).count();
+        // The bomb and its frag each find them.
+        assert_eq!(count("before it 0x00000042"), 2, "{lines:#?}");
+        assert!(count("scripts' invincible true") > 0);
+        assert!(count("unkillable true") > 0);
+        for after in ["0.0 s after", "0.5 s after", "4.0 s after", "20.0 s after"] {
+            let n = lines.iter().filter(|l| l.starts_with(after)).count();
+            assert_eq!(n, 1, "{after}: {lines:#?}");
+        }
+        assert!(people.watch.followed.is_empty(), "followed for good");
     }
 
     /// A wall between a blast and her stops what its rays can't get

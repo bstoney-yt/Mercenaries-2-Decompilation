@@ -3548,6 +3548,12 @@ impl Game {
             self.combat
                 .window_decals
                 .append(&mut scene.people.window_decals);
+            // Lists what stands round a story character a blast has just
+            // reached, before it is moved, and writes down changes since.
+            scene
+                .people
+                .watch
+                .things(world, &scene.props, &self.destruction);
             crate::spans::time("on foot: hit world", || {
                 hit_world(
                     world,
@@ -4117,6 +4123,12 @@ impl Game {
                     }
                     let pushes: Vec<BlastPush> =
                         blasts.first().map(|b| b.push).into_iter().collect();
+                    // What stands round a story character, for the log,
+                    // before the blast moves it.
+                    scene
+                        .people
+                        .watch
+                        .things(world, &scene.props, &self.destruction);
                     blast_loose(world, &mut scene.props, &pushes, true);
                     if let Some(install) = &scene.install {
                         for blast in blasts {
@@ -4201,6 +4213,10 @@ impl Game {
                 self.combat
                     .harm_at(&mut field, at, radius, damage, least, (id, Some(detail)));
             }
+            scene
+                .people
+                .watch
+                .things(world, &scene.props, &self.destruction);
             if let (Some(reach), Some(push)) = (blasts.iter().map(|b| b.0).reduce(f32::max), push) {
                 blast_loose(world, &mut scene.props, &[push], reach >= combat::BOMB.0);
             }
