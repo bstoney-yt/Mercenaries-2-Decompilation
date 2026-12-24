@@ -12293,6 +12293,56 @@ mod tests {
         assert!(people.watch.followed.is_empty(), "followed for good");
     }
 
+    /// Someone limp is written down where their body is: their position
+    /// stands still until they get up.
+    #[test]
+    fn a_thrown_story_character_is_written_down_where_their_hips_are() {
+        let mut physics = crate::npc::tests::ground();
+        let mut people = People::default();
+        let mut rig = crate::npc::tests::rig();
+        let mut nodes = [m2_assets::model::Node::default(); 2];
+        nodes[0].name_hash = m2_assets::ragdoll::CHEST;
+        nodes[1].name_hash = m2_assets::ragdoll::HIPS;
+        rig.skeleton = std::sync::Arc::new(m2_engine::Skeleton::from_nodes(&nodes));
+        let mut n = crate::npc::Npc::new(
+            0,
+            &rig,
+            Vec3::ZERO,
+            0.0,
+            crate::npc::Brain::Post { facing: 0.0 },
+            Some(0x42),
+        );
+        n.held = true;
+        people.npcs.push(n);
+        people.watch_blast(&physics, Vec3::new(1.0, 0.0, 0.0), 20.0);
+        let thrown = [Vec3::new(5.0, 4.5, 0.0), Vec3::new(5.0, 3.9, 0.0)];
+        let id = physics.add_ragdoll_named(
+            &people.npcs[0].rig.skeleton.name_hashes,
+            &[None, Some(0)],
+            &thrown.map(Mat4::from_translation),
+            None,
+            Vec3::ZERO,
+        );
+        people.npcs[0].ragdoll = Some(id);
+        let line = people.npcs[0].watch_line(&physics, false);
+        assert_eq!(
+            people.npcs[0].watch_body(&physics).round(),
+            Vec3::new(5.0, 4.0, 0.0)
+        );
+        assert!(line.contains("limp hips at [5.00, 3.90, 0.00]"), "{line}");
+        assert!(
+            line.contains("character position [0.00, 0.00, 0.00]"),
+            "{line}"
+        );
+        let at = std::collections::HashMap::from([(0x42, people.npcs[0].watch_body(&physics))]);
+        let due = people.watch.due(0.1, &at);
+        assert_eq!(due.len(), 1);
+        assert!(
+            (due[0].2 - 5.0).abs() < 0.01 && (due[0].3 - 3.0).abs() < 0.01,
+            "{due:?}"
+        );
+    }
+
     /// A wall between a blast and her stops what its rays can't get
     /// past (0x82292778): with one ray (`Detail` 1) at her chest, all of
     /// it; with none (`Detail` 2), nothing.

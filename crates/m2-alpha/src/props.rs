@@ -2858,12 +2858,44 @@ impl Props {
         Some((p, self.models.get(&p.model).is_some_and(Option::is_some)))
     }
 
-    /// The props shown within `reach` metres of `at`, by their places.
-    pub fn shown_near(&self, at: Vec3, reach: f32) -> impl Iterator<Item = u32> + '_ {
+    /// The props with any of their model within `reach` metres of `at`,
+    /// where they are now (a loose one where its body lies).
+    pub fn shown_near<'a>(
+        &'a self,
+        physics: &'a Physics,
+        at: Vec3,
+        reach: f32,
+    ) -> impl Iterator<Item = u32> + 'a {
         self.shown
             .iter()
-            .filter(move |(_, p)| p.position.distance(at) <= reach)
+            .filter(move |&(&e, p)| {
+                let (lo, hi) = self
+                    .placed_bounds(e)
+                    .map_or((Vec3::ZERO, Vec3::ZERO), |(_, b)| b);
+                let centre = self
+                    .body_at(physics, e)
+                    .unwrap_or_else(|| p.position + p.rotation * ((lo + hi) * 0.5));
+                centre.distance(at) - (hi - lo).length() * 0.5 <= reach
+            })
             .map(|(&e, _)| e)
+    }
+
+    /// Which of its models `entity` is drawn as.
+    pub fn drawn_as(&self, entity: u32) -> &'static str {
+        match self.get(entity) {
+            None => "not shown",
+            Some((p, false)) if p.wrecked => "wrecked, model not in",
+            Some((p, true)) if p.wrecked => {
+                let has = self.models.get(&p.model).and_then(Option::as_ref);
+                if has.is_some_and(|m| m.gpu.has_wreck()) {
+                    "wreck"
+                } else {
+                    "nothing (wrecked)"
+                }
+            }
+            Some(_) if self.parts_broken(entity) => "parts broken",
+            Some(_) => "intact",
+        }
     }
 
     /// Where `entity`'s first loose body lies, if it has one.

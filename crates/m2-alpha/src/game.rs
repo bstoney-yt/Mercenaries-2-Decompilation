@@ -3553,7 +3553,7 @@ impl Game {
             scene
                 .people
                 .watch
-                .things(world, &scene.props, &self.destruction);
+                .things(Some(world), &world.physics, &scene.props, &self.destruction);
             crate::spans::time("on foot: hit world", || {
                 hit_world(
                     world,
@@ -4125,10 +4125,12 @@ impl Game {
                         blasts.first().map(|b| b.push).into_iter().collect();
                     // What stands round a story character, for the log,
                     // before the blast moves it.
-                    scene
-                        .people
-                        .watch
-                        .things(world, &scene.props, &self.destruction);
+                    scene.people.watch.things(
+                        Some(world),
+                        &world.physics,
+                        &scene.props,
+                        &self.destruction,
+                    );
                     blast_loose(world, &mut scene.props, &pushes, true);
                     if let Some(install) = &scene.install {
                         for blast in blasts {
@@ -4216,7 +4218,7 @@ impl Game {
             scene
                 .people
                 .watch
-                .things(world, &scene.props, &self.destruction);
+                .things(Some(world), &world.physics, &scene.props, &self.destruction);
             if let (Some(reach), Some(push)) = (blasts.iter().map(|b| b.0).reduce(f32::max), push) {
                 blast_loose(world, &mut scene.props, &[push], reach >= combat::BOMB.0);
             }

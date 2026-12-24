@@ -1047,6 +1047,10 @@ pub fn getup_yaw(nodes: &[Mat4], hashes: &[u32]) -> Option<f32> {
     (line.length_squared() > 1e-8).then(|| line.x.atan2(line.z))
 }
 
+/// A standing person's hips over their feet, metres, for the log
+/// (invented).
+const WATCH_HIPS: f32 = 0.9;
+
 pub(crate) fn limp_middle(nodes: &[Mat4]) -> Option<Vec3> {
     if nodes.is_empty() {
         return None;
@@ -3363,18 +3367,44 @@ impl Npc {
             .then_some((self.character.position, clip));
     }
 
-    /// This person as [`crate::held_watch`] writes them down: where they
-    /// are (and their hips, limp), what is under them and over them, their
-    /// health, what protects them, and what a blast has done to them.
+    /// Where their body is, for [`crate::held_watch`]: their hips while
+    /// limp (`character.position` stands still until they get up), else
+    /// [`WATCH_HIPS`] over where they stand.
+    pub fn watch_body(&self, physics: &Physics) -> Vec3 {
+        self.limp_hips(physics)
+            .unwrap_or(self.character.position + Vec3::Y * WATCH_HIPS)
+    }
+
+    /// Their limp body's hips; its first body's place for a rig without.
+    fn limp_hips(&self, physics: &Physics) -> Option<Vec3> {
+        let id = self.ragdoll?;
+        let names = &self.rig.skeleton.name_hashes;
+        names
+            .iter()
+            .position(|&h| h == m2_assets::ragdoll::HIPS)
+            .and_then(|i| {
+                physics
+                    .ragdoll_nodes(id)?
+                    .get(i)
+                    .map(|m| m.w_axis.truncate())
+            })
+            .or_else(|| physics.ragdoll_root(id).map(|r| r.0))
+    }
+
+    /// This person as [`crate::held_watch`] writes them down: where their
+    /// body is and where the game has them standing, what is under and over
+    /// the body, their health, what protects them, and what a blast has
+    /// done to them.
     pub fn watch_line(&self, physics: &Physics, invincible: bool) -> String {
         let p = self.character.position;
-        let limp = self
-            .ragdoll
-            .and_then(|id| physics.ragdoll_nodes(id))
-            .and_then(|nodes| limp_middle(&nodes));
-        // From hip height, so the floor under them and a roof over them
-        // are told apart.
-        let from = limp.unwrap_or(p + Vec3::Y * 0.9);
+        let from = self.watch_body(physics);
+        let body = if self.ragdoll.is_some() {
+            "limp hips"
+        } else {
+            "standing hips"
+        };
+        // From the hips, so the floor under them and a roof over them are
+        // told apart.
         let under = physics
             .cast_ray(from, -Vec3::Y, 20.0)
             .map(|(d, _)| from.y - d);
@@ -3382,7 +3412,7 @@ impl Npc {
             .cast_ray(from, Vec3::Y, 20.0)
             .map(|(d, _)| from.y + d);
         format!(
-            "{:#010x} at {p:.2}, limp hips {limp:.2?}, surface under at y {under:.2?}, over at y {over:.2?}, \
+            "{:#010x} {body} at {from:.2}, character position {p:.2}, surface under at y {under:.2?}, over at y {over:.2?}, \
              health {:.0} alive {}, unkillable {}, scripts' invincible {invincible}, civilian label {:?}, \
              soldier {}, faction {:?}, casualty meter {:.0}, down {:?}, limp {}, launch pending {}, staggering {}",
             self.spawn.unwrap_or(0),
@@ -9871,7 +9901,8 @@ impl People {
     /// now and followed ([`crate::held_watch`]). Logging only.
     pub fn watch_blast(&mut self, physics: &Physics, at: Vec3, reach: f32) {
         for n in &self.npcs {
-            let d = n.chest().distance(at);
+            let body = n.watch_body(physics);
+            let d = body.distance(at);
             if !n.held || d > reach * 2.0 {
                 continue;
             }
@@ -9880,7 +9911,7 @@ impl People {
             self.watch.say(format!(
                 "blast at {at:.1} reach {reach:.0} m, {d:.1} m off; before it {line}"
             ));
-            self.watch.follow(spawn, n.character.position);
+            self.watch.follow(spawn, body);
         }
     }
 
@@ -9893,13 +9924,13 @@ impl People {
             .npcs
             .iter()
             .filter(|n| n.held)
-            .map(|n| (n.spawn.unwrap_or(0), n.character.position))
+            .map(|n| (n.spawn.unwrap_or(0), n.watch_body(physics)))
             .collect();
-        for (spawn, since, moved) in self.watch.due(dt, &at) {
+        for (spawn, since, across, up) in self.watch.due(dt, &at) {
             if let Some(n) = self.npcs.iter().find(|n| n.spawn.unwrap_or(0) == spawn) {
                 let line = n.watch_line(physics, self.watch.invincible(spawn));
                 self.watch.say(format!(
-                    "{since:.1} s after, {moved:.1} m from where the blast found them: {line}"
+                    "{since:.1} s after, {across:.1} m across and {up:+.1} m up from where the blast found them: {line}"
                 ));
             }
         }
