@@ -626,6 +626,14 @@ impl Input {
         std::mem::take(&mut self.mouse)
     }
 
+    /// The left stick's along, and forward less back of the keys and
+    /// buttons alone, apart ([`crate::tank_pad`]).
+    pub fn pedals(&self) -> [f32; 2] {
+        let held = |a| i8::from(self.held.contains(&a));
+        let buttons = held(Action::MoveForward) - held(Action::MoveBack);
+        [self.stick[1], f32::from(buttons)]
+    }
+
     /// -1..=1 from a pair of opposing actions: their keys' -1, 0 or 1,
     /// and the left stick's tilt for the movement pairs.
     pub fn axis(&self, negative: Action, positive: Action) -> f32 {

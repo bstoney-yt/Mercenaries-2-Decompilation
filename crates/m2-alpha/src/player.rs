@@ -316,6 +316,10 @@ pub struct Intent {
     /// (the 360's car takes its throttle, brake and steering as separate
     /// inputs); on foot she walks the way it points ([`Intent::walking`]).
     pub movement: Vec2,
+    /// The left stick's along and A less X (or the keys' forward less
+    /// back), apart, for a tank's throttle ([`crate::tank_pad`]); none in
+    /// an intent not read from [`Input`], whose tank goes by `movement`.
+    pub pedals: Option<[f32; 2]>,
     pub sprint: bool,
     pub walk: bool,
     pub jump: bool,
@@ -373,6 +377,7 @@ impl Intent {
                 input.axis(Action::MoveLeft, Action::MoveRight),
                 input.axis(Action::MoveBack, Action::MoveForward),
             ),
+            pedals: Some(input.pedals()),
             sprint: input.held(Action::Sprint),
             walk: input.held(Action::Walk),
             jump: input.take_pressed(Action::MoveUp),

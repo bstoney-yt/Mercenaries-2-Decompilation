@@ -152,6 +152,7 @@ mod strikes;
 mod subtitles;
 mod support;
 mod support_press;
+mod tank_pad;
 mod touch;
 mod touch_break;
 mod traffic;
