@@ -51,6 +51,7 @@ available, (6) Correction, (7) Verification and (8) Risk.
 | [I1](#i1) | Layer `Anchor` component: `AnchorDist` ported; `AnchorResetDist` and the threat-release bits unread | Behavioral | P2 | Ghidra, data |
 | [U6](#u6) | Census done (2026-12-10): no string colours runs, no field has two colours, kerning set off, 2 px letter spacing applied; `<b>`/`<i>` only ever wrap a whole field drawn in its matching face | Visual | P3 | Done (census) |
 | [M4](#m4) | Swimming: entry, exit, velocity, float, turn, stroke pick, drawn height and where people swim to from the 360 | Animation/movement | P3 | Footage, Ghidra |
+| [R1](#r1) | Road sign boards show no text or picture (issue 1647): cause not found, needs the game's data | Unknown pending investigation | P3 | Data |
 
 Animation gaps A1 to A4 share one root cause. The game's animation tables
 hold transition, time-scale and layering data that our runtime does not
@@ -1461,6 +1462,55 @@ soldiers have combat and pursue speeds of 1.0 where their template has 0.3
 and 0.6. Two fields set to -1 on most of them (`4cdeb6a5`, `cf532e56`) are
 not decoded. Their own `AiBehavior`, `Perception` and `Stimulus` are read
 (`Own` in `crates/m2-engine/src/ai.rs`).
+
+## Rendering
+
+### R1
+
+**Blank road signs** · Unknown pending investigation · P3
+
+Reported from the 2026-12-17 playtest (issue 1647): the sign boards show
+no text or picture. The issue gives no time, place or screenshot. Looked
+at on 2026-12-24 without a game install, so which models the signs are,
+and what their materials hold, is not known. No game code was changed.
+
+1. **Original:** *Unknown.* The player expects the boards to show their
+   text and pictures. Neither the sign models nor how the 360 draws them
+   has been looked at.
+2. **Ours:** No sign-specific code was found. Three code paths could
+   leave a board's face out; none is shown to be the cause:
+   - A base texture that is not loaded draws plain grey (0.6)
+     (`crates/m2-engine/src/model.rs:723`).
+   - Surfaces on one plane: opaque and cut-out draws are ordered by
+     material id (`crates/m2-render/src/key.rs:73`), not by the order of
+     the model's ranges, and freed ids are reused, last freed first
+     (`crates/m2-engine/src/model.rs:853`, `:948`). Tried with a
+     throwaway renderer test (RTX A2000, Vulkan): a cut-out face on the
+     same plane as an opaque board shows when its id is the higher of the
+     two and is painted over when it is the lower.
+   - A base texture whose alpha is mostly clear or solid is taken as a
+     cut-out (`crates/m2-engine/src/assets.rs:488`, `:504`), and its
+     pixels at or under 77/255 are not drawn
+     (`crates/m2-engine/src/model.rs:706`). The threshold is from the 360
+     code; this way of picking cut-outs is the port's own.
+3. **Difference:** Boards with nothing on them.
+4. **Likely cause:** Not known.
+5. **Evidence available:** The data: the sign models' materials, textures
+   and geometry. The 360's draw sort (`Prim_AssignKeys` 0x8256B168) is
+   named; its key is not described here.
+6. **Correction:** None until the cause is shown. With an install:
+   - `cargo run --release -p m2-engine --example survey -- "<install>" entities:sign`
+     for the sign entities and their places.
+   - The same with `spot:<x>,<z>` beside a blank one, then
+     `materials:<model>`, for flags, technique and textures; and check
+     whether two of the model's ranges lie on one plane.
+   - In play beside it: `M2_TINT_UNTEXTURED=1` turns a face with no
+     texture magenta, and `M2_MATERIAL_DUMP=<material hex>` prints what
+     it draws with.
+7. **Verification:** A test of the cause once known, then a look at road
+   signs near a town.
+8. **Risk:** A change to draw order or to the cut-out pick reaches every
+   model; check foliage, fences, roads and vehicle glass.
 
 ## Still invented (2026-12-01, refreshed 2026-12-08)
 
