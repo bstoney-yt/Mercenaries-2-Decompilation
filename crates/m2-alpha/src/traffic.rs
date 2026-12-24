@@ -16,12 +16,24 @@
 //! factor. Invented: a waypoint is passed within [`ARRIVE`]; at an open
 //! path's end it parks (the 360 ends the move by the request's flags, not
 //! traced for patrols).
+//!
+//! Each spawner has one vehicle out at a time. A vehicle the player takes
+//! over is still that one, from the 360 code (`Spawner_OccupantGone`
+//! 0x82243320, [`m2_engine::spawner_look`]): nothing more is sent while it
+//! is out, until it is as far as the leash (field 56) from the spawner,
+//! which lets it go, and then `SecondsPerCycle` on. One a `TrafficSpawner`
+//! (field 108) sent is never let go, and `SpawnerType` 2 and 5 send once.
+//! Inferred: the leash's distance is taken in three dimensions. The port's
+//! own: the leash is only run on a vehicle the player has driven; what she
+//! holds doesn't count against [`MOST_OUT`] and [`MOST_STANDING`]; and a
+//! wreck frees its spawner whatever its type.
 
 use std::collections::{HashMap, HashSet};
 
 use m2_engine::car_driver::{CarDriver, CarInputs, CarState};
 use m2_engine::path_follower::{self, Follower};
 use m2_engine::path_move::Mover;
+use m2_engine::spawner_look::NO_LEASH;
 use m2_engine::world::TrafficPoint;
 use m2_engine::{Catalogue, Driver, Physics, VehicleControls, VehicleId, WorldIndex};
 use m2_engine::{path_search, tank_attack};
@@ -69,15 +81,19 @@ pub struct Traffic {
     indexed: bool,
     /// Per spawner: seconds before it may spawn again.
     wait: HashMap<u32, f32>,
-    /// Spawners whose vehicle is loading, with the seconds it has taken.
-    loading: HashMap<u32, f32>,
+    /// Spawners whose vehicle is loading, with the seconds it has taken
+    /// and how many had arrived for it when it asked.
+    loading: HashMap<u32, (f32, u32)>,
     /// Spawners whose vehicle never loaded: they are left be.
     failed: HashSet<u32>,
     /// Per spawner: the waypoint its vehicle drives to, and whether it
     /// has finished an open path.
     next: HashMap<u32, (usize, bool)>,
-    /// Spawners whose vehicle the player has driven: it is hers now.
-    taken: HashSet<u32>,
+    /// The vehicles the player has driven: hers now, not driven for her.
+    /// By body, so the spawner's next one is not taken for hers.
+    taken: HashSet<VehicleId>,
+    /// Those of hers past their spawner's leash: no longer its own.
+    let_go: HashSet<VehicleId>,
     /// Per spawner: its car's driver and what its input holds
     /// ([`m2_engine::car_driver`]).
     drivers: HashMap<u32, (CarDriver, CarInputs)>,
@@ -135,17 +151,61 @@ impl Traffic {
             return;
         };
         self.index(&world.index);
+        self.pass(
+            &scene.vehicles,
+            |e| scene.world_loads.get(&e).copied().unwrap_or(0),
+            |id| {
+                world
+                    .physics
+                    .vehicle_transform(id)
+                    .map(|m| m.w_axis.truncate())
+            },
+            focus,
+            layer_in,
+            dt,
+            |entity, t, name| {
+                let models = models(name, world, catalogue);
+                if models.is_empty() {
+                    return false;
+                }
+                let (at, forward) = start_of(t);
+                let crew = world.index.template_db.crew(name);
+                eprintln!(
+                    "traffic {entity:#x} ({}): {name} as {} at ({:.0}, {:.0}, {:.0}), crew {crew:?}",
+                    t.name, models[0].label, at.x, at.y, at.z
+                );
+                scene.load_world_vehicle(entity, at, forward.x.atan2(forward.z), crew, models);
+                true
+            },
+        );
+    }
+
+    /// One look at every spawner: what became of the vehicles it has
+    /// sent, and which spawners ask for one now. `loads` is how many
+    /// vehicles have arrived for a spawner, `place` where a vehicle is,
+    /// and `request` asks for one of a name (false: it has no model).
+    #[allow(clippy::too_many_arguments)]
+    fn pass(
+        &mut self,
+        vehicles: &[ParkedVehicle],
+        loads: impl Fn(u32) -> u32,
+        place: impl Fn(VehicleId) -> Option<Vec3>,
+        focus: Vec3,
+        layer_in: impl Fn(Option<u32>) -> bool,
+        dt: f32,
+        mut request: impl FnMut(u32, &TrafficPoint, &str) -> bool,
+    ) {
         for w in self.wait.values_mut() {
             *w -= dt;
         }
         // A load that never comes (no drivable model) gives its place up.
-        for t in self.loading.values_mut() {
+        for (t, _) in self.loading.values_mut() {
             *t += dt;
         }
         let stuck: Vec<u32> = self
             .loading
             .iter()
-            .filter(|&(_, &t)| t > GIVE_UP)
+            .filter(|&(_, &(t, _))| t > GIVE_UP)
             .map(|(&e, _)| e)
             .collect();
         for e in stuck {
@@ -153,25 +213,42 @@ impl Traffic {
             self.failed.insert(e);
             eprintln!("traffic {e:#x}: its vehicle never loaded; left be");
         }
-        // A vehicle that loaded is out; a wreck frees its spawner.
+        // What was asked for has come.
+        self.loading
+            .retain(|&e, &mut (_, before)| loads(e) <= before);
+        // The spawners whose vehicle is out, and of those the ones still
+        // the traffic's own; a wreck frees its spawner.
         let mut out: HashSet<u32> = HashSet::new();
-        for v in &scene.vehicles {
+        let mut ours: HashSet<u32> = HashSet::new();
+        for v in vehicles {
             // Its own, or one of the scripts' that is one of its placed
             // patrol boats (loaded for them first).
             if let Some(e) = v.spot.map(|(e, _, _)| e).or(v.guid)
-                && self.points.contains_key(&e)
+                && let Some(point) = self.points.get(&e)
             {
-                self.loading.remove(&e);
-                if !v.wrecked && !self.taken.contains(&e) {
-                    out.insert(e);
-                } else if v.wrecked && !self.wait.contains_key(&e) {
-                    let cycle = self.points[&e].spawner.seconds_per_cycle;
+                if v.id.is_some_and(|id| self.let_go.contains(&id)) {
+                    continue;
+                }
+                let cycle = point.spawner.seconds_per_cycle;
+                let hers = v.id.filter(|id| self.taken.contains(id));
+                if v.wrecked {
+                    self.wait.entry(e).or_insert(cycle);
+                } else if let Some(id) = hers
+                    && place(id).is_some_and(|at| past_leash(point, at))
+                {
+                    self.let_go.insert(id);
                     self.wait.insert(e, cycle);
+                    eprintln!("traffic {e:#x}: hers is past its leash: let go");
+                } else {
+                    out.insert(e);
+                    if hers.is_none() {
+                        ours.insert(e);
+                    }
                 }
             }
         }
         let moves = |e: &u32| self.points[e].route.len() >= 2;
-        let busy = out.iter().chain(self.loading.keys());
+        let busy = ours.iter().chain(self.loading.keys());
         let moving = busy.clone().filter(|e| moves(e)).count();
         let standing = busy.count() - moving;
         let mut room = [
@@ -215,22 +292,15 @@ impl Traffic {
                 skip.push((entity, "nothing on its list"));
                 continue;
             };
-            let models = models(name, world, catalogue);
-            if models.is_empty() {
+            if !request(entity, t, name) {
                 skip.push((entity, "no model for what it picked"));
                 continue;
             }
-            let (at, forward) = start_of(t);
-            let crew = world.index.template_db.crew(name);
-            eprintln!(
-                "traffic {entity:#x} ({}): {name} as {} at ({:.0}, {:.0}, {:.0}), crew {crew:?}",
-                t.name, models[0].label, at.x, at.y, at.z
-            );
-            scene.load_world_vehicle(entity, at, forward.x.atan2(forward.z), crew, models);
-            self.loading.insert(entity, 0.0);
+            self.loading.insert(entity, (0.0, loads(entity)));
             self.skipped.remove(&entity);
             self.wait.remove(&entity);
             self.next.remove(&entity);
+            self.drivers.remove(&entity);
             self.followers.remove(&entity);
             room[share] -= 1;
         }
@@ -272,13 +342,9 @@ impl Traffic {
                 continue;
             };
             if driven == Some(i) {
-                self.taken.insert(entity);
+                self.taken.insert(id);
             }
-            if v.wrecked
-                || self.taken.contains(&entity)
-                || point.route.len() < 2
-                || assaults.holds(i)
-            {
+            if v.wrecked || self.taken.contains(&id) || point.route.len() < 2 || assaults.holds(i) {
                 continue;
             }
             let Some(at) = physics.vehicle_transform(id) else {
@@ -548,7 +614,7 @@ impl Traffic {
                 self.next.get(&e),
                 point.route.len(),
                 if v.wrecked { ", wrecked" } else { "" },
-                if self.taken.contains(&e) {
+                if self.taken.contains(&id) {
                     ", hers"
                 } else {
                     ""
@@ -598,6 +664,16 @@ impl Traffic {
         }
         lines
     }
+}
+
+/// Whether a vehicle at `at` is far enough from `t`'s spawner to be let go
+/// (`Spawner_OccupantGone` 0x82243320; the module doc).
+fn past_leash(t: &TrafficPoint, at: Vec3) -> bool {
+    let s = &t.spawner;
+    !s.looks.traffic
+        && !matches!(s.kind, 2 | 5)
+        && s.far
+            .is_some_and(|l| l > NO_LEASH && at.distance(t.position) >= l)
 }
 
 fn flat(v: Vec3) -> Vec2 {
@@ -711,6 +787,218 @@ fn models(
 mod tests {
     use super::*;
 
+    /// A small vehicle of `kind`, for the tests.
+    fn spec(kind: &str) -> m2_engine::VehicleSpec {
+        use m2_engine::{VehicleSpec, VehicleTuning};
+        let hull = (Vec3::new(-1.2, -0.7, -3.0), Vec3::new(1.2, 1.0, 3.0));
+        VehicleSpec {
+            model: 1,
+            kind: kind.into(),
+            label: "test".into(),
+            node_names: Vec::new(),
+            armed: Vec::new(),
+            wheels: Vec::new(),
+            bounds: hull,
+            seat: None,
+            door: None,
+            seating: None,
+            entrances: Vec::new(),
+            tracked: false,
+            road_wheels: Vec::new(),
+            rest: Vec::new(),
+            node_wheel: Vec::new(),
+            node_rolls: Vec::new(),
+            mass: 2_000.0,
+            turret: Vec::new(),
+            pivot: None,
+            muzzle: None,
+            gun: Vec::new(),
+            gun_pivot: None,
+            muzzle_on_gun: false,
+            elevation: (0.0, 0.0),
+            hull,
+            turret_box: None,
+            rotors: Vec::new(),
+            tilts: Vec::new(),
+            bomb_bay: None,
+            node_parents: Vec::new(),
+            aimers: Vec::new(),
+            damage: None,
+            chassis: None,
+            shapes: Default::default(),
+            spring_wheels: None,
+            material: None,
+            path_unseen: Default::default(),
+            bumpers: Default::default(),
+            walk: Default::default(),
+            turret_shapes: Default::default(),
+            turret_mass: None,
+            gun_body: None,
+            wreck: None,
+            tuning: VehicleTuning::default(),
+        }
+    }
+
+    /// `spec` standing as `id`, the scripts' or a spawner's `entity`.
+    fn parked(spec: m2_engine::VehicleSpec, id: VehicleId, entity: u32) -> ParkedVehicle {
+        ParkedVehicle {
+            spec,
+            model: crate::npc::tests::empty_model(),
+            id: Some(id),
+            wrecked: false,
+            guid: Some(entity),
+            spot: None,
+            crew: Vec::new(),
+            turret: 0.0,
+            hijack_nodes: Vec::new(),
+            door_turns: Vec::new(),
+            gun: 0.0,
+            aims: Vec::new(),
+            rolled: 0.0,
+            fake_wheels: None,
+            fired: 0,
+            mg_fired: 0,
+            mount_fired: Vec::new(),
+            damage: 0.0,
+            hit: 0.0,
+            parts: None,
+            loose: Vec::new(),
+            debris_thrown: false,
+            gone: false,
+        }
+    }
+
+    /// A standing `PointTraffic_*` spawner at the origin, its vehicles
+    /// arriving `LOAD` looks after it asks: the island's traffic as the
+    /// game runs it, a look and a drive a tick.
+    struct Roadblock {
+        traffic: Traffic,
+        physics: Physics,
+        vehicles: Vec<ParkedVehicle>,
+        /// Where each vehicle is (the test's own: she drives them away).
+        places: HashMap<VehicleId, Vec3>,
+        loads: u32,
+        /// Ticks each asked-for vehicle has left to load.
+        coming: Vec<u32>,
+        asked: u32,
+    }
+
+    const LOAD: u32 = 30;
+    const TICK: f32 = 1.0 / 60.0;
+
+    impl Roadblock {
+        fn new(kind: u32, leash: Option<f32>, traffic_flag: bool) -> Self {
+            let mut traffic = Traffic {
+                indexed: true,
+                rng: 1,
+                ..Traffic::default()
+            };
+            traffic.points.insert(
+                7,
+                TrafficPoint {
+                    entity: 7,
+                    name: "PointTraffic_Test".into(),
+                    position: Vec3::ZERO,
+                    rotation: m2_math::glam::Quat::IDENTITY,
+                    layer: None,
+                    static_layer: false,
+                    spawner: m2_engine::population::Spawner {
+                        list: 0,
+                        seconds_per_cycle: 5.0,
+                        active_radius: 120.0,
+                        kind,
+                        far: leash,
+                        path_count: 0,
+                        path_spacing: 0.0,
+                        looks: m2_engine::population::Looks {
+                            traffic: traffic_flag,
+                            ..Default::default()
+                        },
+                    },
+                    vehicles: vec![("EXT".into(), 1.0)],
+                    route: Vec::new(),
+                    haste: None,
+                },
+            );
+            let mut r = Self {
+                traffic,
+                physics: Physics::new(),
+                vehicles: Vec::new(),
+                places: HashMap::new(),
+                loads: 0,
+                coming: Vec::new(),
+                asked: 0,
+            };
+            r.run(1.0, None);
+            assert_eq!((r.asked, r.vehicles.len()), (1, 1), "its first");
+            r
+        }
+
+        /// `seconds` of play, her within reach, driving vehicle `driven`.
+        fn run(&mut self, seconds: f32, driven: Option<usize>) {
+            for _ in 0..(seconds / TICK) as u32 {
+                for left in &mut self.coming {
+                    *left -= 1;
+                }
+                while self.coming.first() == Some(&0) {
+                    self.coming.remove(0);
+                    let spec = spec("car");
+                    let id = self.physics.add_vehicle(&spec, Vec3::ZERO, 0.0);
+                    self.vehicles.push(parked(spec, id, 7));
+                    self.places.insert(id, Vec3::ZERO);
+                    self.loads += 1;
+                }
+                let (loads, places) = (self.loads, &self.places);
+                let (coming, asked) = (&mut self.coming, &mut self.asked);
+                self.traffic.pass(
+                    &self.vehicles,
+                    |_| loads,
+                    |id| places.get(&id).copied(),
+                    Vec3::ZERO,
+                    |_| true,
+                    TICK,
+                    |_, _, _| {
+                        coming.push(LOAD);
+                        *asked += 1;
+                        true
+                    },
+                );
+                self.traffic.drive(
+                    &mut self.physics,
+                    &self.vehicles,
+                    driven,
+                    &crate::pursuers::Assaults::default(),
+                    TICK,
+                );
+            }
+        }
+
+        fn drive_away(&mut self, i: usize, to: f32) {
+            let id = self.vehicles[i].id.unwrap();
+            self.places.insert(id, Vec3::new(to, 0.0, 0.0));
+        }
+    }
+
+    // She boards a spawner's vehicle and stays by it: at most one more is
+    // asked for, however long (on 2026-12-24 one a tick was, 1,341 in
+    // all).
+    #[test]
+    fn boarding_a_spawners_vehicle_asks_for_no_stream_of_others() {
+        for (kind, leash, flag) in [
+            (0, None, false),
+            (0, Some(150.0), false),
+            (0, Some(150.0), true),
+            (2, Some(150.0), false),
+        ] {
+            let mut r = Roadblock::new(kind, leash, flag);
+            r.run(60.0, Some(0));
+            assert!(r.asked == 1, "kind {kind}: asked {}", r.asked);
+            // Out of its seat again, the truck still there.
+            r.run(60.0, None);
+            assert!(r.asked == 1, "kind {kind}: asked {}", r.asked);
+        }
+    }
+
     #[test]
     fn path_traffic_starts_on_its_path() {
         let mut t = TrafficPoint {
@@ -821,58 +1109,63 @@ mod tests {
         assert_eq!(nearest_ahead(&route, Vec3::new(0.0, 0.0, -10.0)), 0);
     }
 
+    // Hers is its one until it is past the leash; then `SecondsPerCycle`
+    // on it sends one more, which is its own: driven for, and hers in turn
+    // once she boards it.
+    #[test]
+    fn the_leash_lets_hers_go_and_one_comes_after_the_cycle() {
+        let mut r = Roadblock::new(0, Some(150.0), false);
+        r.run(1.0, Some(0));
+        r.drive_away(0, 149.0);
+        r.run(20.0, Some(0));
+        assert_eq!(r.asked, 1, "within its leash");
+        r.drive_away(0, 151.0);
+        r.run(4.5, Some(0));
+        assert_eq!(r.asked, 1, "its cycle still running");
+        r.run(1.0, Some(0));
+        assert_eq!(r.asked, 2);
+        r.run(30.0, None);
+        assert_eq!((r.asked, r.vehicles.len()), (2, 2), "the new one is out");
+        let id = r.vehicles[1].id.unwrap();
+        assert!(!r.traffic.taken.contains(&id));
+        r.run(30.0, Some(1));
+        assert_eq!(r.asked, 2);
+    }
+
+    // A `TrafficSpawner`'s one is never let go, nor is `SpawnerType` 2's.
+    #[test]
+    fn what_is_never_let_go_holds_its_spawner_at_any_distance() {
+        for (kind, flag) in [(0, true), (2, false), (5, false)] {
+            let mut r = Roadblock::new(kind, Some(150.0), flag);
+            r.run(1.0, Some(0));
+            r.drive_away(0, 5_000.0);
+            r.run(60.0, Some(0));
+            assert_eq!(r.asked, 1, "kind {kind}");
+        }
+    }
+
+    // A wreck frees its spawner after its cycle, hers or not, and the old
+    // wreck doesn't ask again while the next one loads.
+    #[test]
+    fn a_wreck_is_replaced_once_after_the_cycle() {
+        for hers in [false, true] {
+            let mut r = Roadblock::new(2, None, false);
+            if hers {
+                r.run(1.0, Some(0));
+            }
+            r.vehicles[0].wrecked = true;
+            r.run(4.5, None);
+            assert_eq!(r.asked, 1);
+            r.run(60.0, None);
+            assert_eq!((r.asked, r.vehicles.len()), (2, 2));
+        }
+    }
+
     // A boat on its own patrol, loaded for the scripts (its guid the
     // patrol's entity), drives its path round on the water.
     #[test]
     fn a_patrol_boat_drives_its_path() {
-        use m2_engine::{Physics, VehicleSpec, VehicleTuning};
-        let hull = (Vec3::new(-1.2, -0.7, -3.0), Vec3::new(1.2, 1.0, 3.0));
-        let spec = VehicleSpec {
-            model: 1,
-            kind: m2_engine::vehicle::BOAT.into(),
-            label: "test".into(),
-            node_names: Vec::new(),
-            armed: Vec::new(),
-            wheels: Vec::new(),
-            bounds: hull,
-            seat: None,
-            door: None,
-            seating: None,
-            entrances: Vec::new(),
-            tracked: false,
-            road_wheels: Vec::new(),
-            rest: Vec::new(),
-            node_wheel: Vec::new(),
-            node_rolls: Vec::new(),
-            mass: 2_000.0,
-            turret: Vec::new(),
-            pivot: None,
-            muzzle: None,
-            gun: Vec::new(),
-            gun_pivot: None,
-            muzzle_on_gun: false,
-            elevation: (0.0, 0.0),
-            hull,
-            turret_box: None,
-            rotors: Vec::new(),
-            tilts: Vec::new(),
-            bomb_bay: None,
-            node_parents: Vec::new(),
-            aimers: Vec::new(),
-            damage: None,
-            chassis: None,
-            shapes: Default::default(),
-            spring_wheels: None,
-            material: None,
-            path_unseen: Default::default(),
-            bumpers: Default::default(),
-            walk: Default::default(),
-            turret_shapes: Default::default(),
-            turret_mass: None,
-            gun_body: None,
-            wreck: None,
-            tuning: VehicleTuning::default(),
-        };
+        let spec = spec(m2_engine::vehicle::BOAT);
         let mut physics = Physics::new();
         physics.set_water(0.0);
         let id = physics.add_vehicle(&spec, Vec3::new(0.0, -0.5, 0.0), 0.0);
@@ -907,31 +1200,7 @@ mod tests {
                 haste: Some(0.5),
             },
         );
-        let vehicles = vec![crate::scene::ParkedVehicle {
-            spec,
-            model: crate::npc::tests::empty_model(),
-            id: Some(id),
-            wrecked: false,
-            guid: Some(7),
-            spot: None,
-            crew: Vec::new(),
-            turret: 0.0,
-            hijack_nodes: Vec::new(),
-            door_turns: Vec::new(),
-            gun: 0.0,
-            aims: Vec::new(),
-            rolled: 0.0,
-            fake_wheels: None,
-            fired: 0,
-            mg_fired: 0,
-            mount_fired: Vec::new(),
-            damage: 0.0,
-            hit: 0.0,
-            parts: None,
-            loose: Vec::new(),
-            debris_thrown: false,
-            gone: false,
-        }];
+        let vehicles = vec![parked(spec, id, 7)];
         let dt = 1.0 / 60.0;
         let mut passed = 0;
         let mut last = 0;

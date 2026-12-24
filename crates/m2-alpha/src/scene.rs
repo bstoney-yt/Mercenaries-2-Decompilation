@@ -1898,6 +1898,10 @@ pub struct Scene {
     /// The layers' vehicles still loading that the scripts asked for: each
     /// is theirs as it loads ([`ParkedVehicle::take_for_scripts`]).
     pub adopt_on_load: std::collections::HashSet<u32>,
+    /// How many [`Loaded::WorldVehicle`]s have arrived for each entity,
+    /// so whoever asked for one knows when it came
+    /// ([`crate::traffic::Traffic::spawn`]).
+    pub world_loads: std::collections::HashMap<u32, u32>,
     /// The layers' props with a crew aboard, as the scripts last had them
     /// ([`m2_game::mission::Mission::crews_aboard`]): each prop's guid and
     /// its riders' (seat, guid, template). The PMC HQ's interior
@@ -3017,6 +3021,7 @@ impl Scene {
             mission_crews: Default::default(),
             script_owned: Default::default(),
             adopt_on_load: Default::default(),
+            world_loads: Default::default(),
             prop_crews: Vec::new(),
             prop_rider_spots: Vec::new(),
             ground,
@@ -4262,6 +4267,7 @@ impl Scene {
                     gone: false,
                 };
                 let mut vehicle = vehicle;
+                *self.world_loads.entry(entity).or_default() += 1;
                 // The scripts asked for it while it loaded: theirs now, not
                 // a second one.
                 if self.adopt_on_load.remove(&entity) {
