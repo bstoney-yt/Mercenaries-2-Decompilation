@@ -48,6 +48,7 @@ available, (6) Correction, (7) Verification and (8) Risk.
 | [P7](#p7) | Props as bodies: the fake-prop mass changer, prop-to-prop and prop-to-person contacts, crash rules on island objects' bodies | Behavioral | P2 | Ghidra, footage |
 | [P8](#p8) | Fast-mover sweep: the 360's rule (size, ×3.75, one call in three) now switches Rapier CCD per body; the cast's plane limit is still Rapier's | Behavioral | P3 | Ghidra, footage |
 | [P9](#p9) | A vehicle's first-step settle: the dock trailers ease back less than the 360's after their kick; an empty car's brakes not traced | Behavioral | P3 | Ghidra, Xenia |
+| [R1](#r1) | Distant roads draw white (issue 1646): not reproduced without the game's data; cause not found | Unknown | P2 | Screenshot, position, logs |
 | [I1](#i1) | Layer `Anchor` component: `AnchorDist` ported; `AnchorResetDist` and the threat-release bits unread | Behavioral | P2 | Ghidra, data |
 | [U6](#u6) | Census done (2026-12-10): no string colours runs, no field has two colours, kerning set off, 2 px letter spacing applied; `<b>`/`<i>` only ever wrap a whole field drawn in its matching face | Visual | P3 | Done (census) |
 | [M4](#m4) | Swimming: entry, exit, velocity, float, turn, stroke pick, drawn height and where people swim to from the 360 | Animation/movement | P3 | Footage, Ghidra |
@@ -1486,20 +1487,31 @@ data, and no game code changed. Line numbers are `main` at `2eceef15`.
      sends each texture once (`stream.rs:155`). A texture freed while a
      cell that needs it waits to upload stays missing. Models are checked
      for this and asked again (`stream.rs:1821` to `:1834`); terrain is
-     not (`stream.rs:1766` to `:1781`). Against it: the cells around share
-     road textures, so their holds seldom reach 0, and such a road stays
-     pale up close until its cell unloads.
+     not (`stream.rs:1766` to `:1781`). Such a road would stay pale up
+     close until its cell unloads. *Assumption, not checked against the
+     data:* cells around share road textures, which would make this rare.
+   - **The haze.** Every surface with `fog` set (the default) is taken
+     towards the air's colour by distance (`m2-render` `gpu/shader.rs:375`
+     to `:389`, `:503` to `:535`, applied at `:1140` to `:1147`), so it is
+     the plainest way to be pale only far off. It should pale the ground
+     beside the road too: a screenshot with both would show whether only
+     the road is white. Not looked at further.
    - **The low-resolution tiles.** How many materials the data's tiles
      carry, and what the island map holds under a road, haven't been
      looked at here.
    - **Highlight or reflection at a low angle** (`m2-render`
      `gpu/shader.rs:1058` to `:1083`). It depends on the road materials'
      constants and maps.
-   - **Ruled out on a synthetic texture:** mip generation and sampling. A
-     dark 1024×256 speckle, chain from `generate_mips`, drawn unlit
-     through an overlay material, read 56 of 255 at 3, 10, 40 and 90 m.
-     This says nothing of the data's own road textures or lit materials.
-5. **Evidence available:** Needs the PC: a screenshot and position;
+   - **Tried, not reproduced:** mip generation and sampling. A made-up
+     dark 1024×256 texture with a `generate_mips` chain, drawn unlit
+     through an overlay material (opaque, cut out and blended, alpha
+     full), keeps its colour at 3, 10, 40 and 90 m
+     (`a_distant_overlay_keeps_its_textures_colour`,
+     `crates/m2-render/tests/gpu.rs`; `cargo test -p m2-render --features
+     wgpu --test gpu`, on a GPU). This says nothing of the data's own road
+     textures, their alpha, or lit materials.
+5. **Evidence available:** Needs the PC: a screenshot and position, with the
+   time of day and weather;
    whether the road stays white when she reaches it, and whether it is
    past 1,000 m; `M2_LOG_TERRAIN=<cell or tile hash>` for what it draws,
    `M2_MATERIAL_DUMP=<hash>` for a road material, and any `texture ...`
