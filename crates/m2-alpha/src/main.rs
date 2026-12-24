@@ -2264,6 +2264,38 @@ fn error_box(text: &str) {
     let _ = text;
 }
 
+/// Why the game must start again on X11, if that is what `e` says.
+fn needs_x11(e: &anyhow::Error) -> Option<&str> {
+    match e.downcast_ref::<m2_render::backend::BackendError>() {
+        Some(m2_render::backend::BackendError::NeedsX11(why)) => Some(why),
+        _ => None,
+    }
+}
+
+/// Replaces this process with the game on X11 (XWayland): winit takes one
+/// event loop a process, so the window system can't be changed in place.
+/// With no Wayland named in the environment, winit and the drivers use X11.
+#[cfg(target_os = "linux")]
+fn restart_on_x11(args: &[String], why: &str) -> anyhow::Result<()> {
+    use std::os::unix::process::CommandExt;
+    eprintln!("gpu: {why}; starting again on X11 (XWayland)");
+    errlog::finish();
+    let e = std::process::Command::new(std::env::current_exe()?)
+        .args(args)
+        .env_remove("WAYLAND_DISPLAY")
+        .env_remove("WAYLAND_SOCKET")
+        .exec();
+    Err(anyhow::anyhow!(
+        "{why}; starting again on X11 failed ({e}): run with WAYLAND_DISPLAY unset"
+    ))
+}
+
+/// Only Linux has a Wayland window to leave.
+#[cfg(not(target_os = "linux"))]
+fn restart_on_x11(_: &[String], why: &str) -> anyhow::Result<()> {
+    anyhow::bail!("{why}; run through X11")
+}
+
 /// The game, given its arguments and how to make its event loop (the
 /// Android build hands over the activity's).
 fn run(
@@ -2545,7 +2577,10 @@ fn run(
     let error = app.error.take();
     drop(app);
     match error {
-        Some(e) => Err(e),
+        Some(e) => match needs_x11(&e) {
+            Some(why) => restart_on_x11(args, why),
+            None => Err(e),
+        },
         None => Ok(()),
     }
 }
@@ -15968,8 +16003,8 @@ impl App {
             attributes = attributes.with_window_icon(Some(icons.window));
         }
         let window = Arc::new(event_loop.create_window(attributes)?);
-        let display = display::Display::new(w);
-        eprintln!("display: start {how}: {}", display::describe(&window));
+        let mut display = display::Display::new(w);
+        eprintln!("{}", display.start(&window, &how));
         Ok((window, display))
     }
 
@@ -16202,7 +16237,10 @@ impl App {
     }
 
     fn fail(&mut self, event_loop: &ActiveEventLoop, e: anyhow::Error) {
-        eprintln!("error: {e:#}");
+        // Not an end: [`run`] starts again on X11 and says why.
+        if needs_x11(&e).is_none() {
+            eprintln!("error: {e:#}");
+        }
         self.error = Some(e);
         event_loop.exit();
     }
@@ -18189,6 +18227,8 @@ impl ApplicationHandler for App {
                 }
                 if let Err(e) = state.frame(&mut self.config, event_loop) {
                     self.fail(event_loop, e);
+                } else if let Some(line) = state.display.drawn(&state.window) {
+                    eprintln!("{line}");
                 }
             }
             _ => {}

@@ -339,18 +339,57 @@ fn set_pending(p: Option<((u32, u32), u8)>) {
     }
 }
 
+/// What a window reports of itself.
+#[derive(Clone, Copy, Debug)]
+struct Shown {
+    mode: DisplayMode,
+    size: (u32, u32),
+    /// The monitor's mode; `None` while the window system hasn't said which
+    /// monitor the window is on (Wayland, until its first frames are up).
+    monitor: Option<(u32, u32, u32)>,
+}
+
+impl Shown {
+    fn of(window: &Window) -> Self {
+        let size = window.inner_size();
+        Self {
+            mode: mode(window),
+            size: (size.width, size.height),
+            monitor: window.current_monitor().as_ref().map(own_mode),
+        }
+    }
+
+    fn text(self) -> String {
+        let (w, h) = self.size;
+        match self.monitor {
+            Some((mw, mh, mhz)) => {
+                let mode = self.mode.text();
+                format!("{mode}, window {w}x{h}, monitor {mw}x{mh} {mhz} Hz")
+            }
+            // A fullscreen reported is true; "windowed" may only mean the
+            // fullscreen asked for isn't confirmed yet.
+            None if self.mode.is_fullscreen() => {
+                let mode = self.mode.text();
+                format!("{mode}, window {w}x{h}, monitor not reported yet")
+            }
+            None => format!("window {w}x{h}, monitor and mode not reported yet"),
+        }
+    }
+}
+
 /// What `window` is on, for the log: its mode, its size and the
 /// monitor's mode now.
 pub fn describe(window: &Window) -> String {
-    let size = window.inner_size();
-    let monitor = window.current_monitor();
-    let (mw, mh, mhz) = monitor.as_ref().map_or((0, 0, 0), own_mode);
-    format!(
-        "{}, window {}x{}, monitor {mw}x{mh} {mhz} Hz",
-        mode(window).text(),
-        size.width,
-        size.height
-    )
+    Shown::of(window).text()
+}
+
+/// Frames to wait for the monitor before the start is logged without it.
+const START_FRAMES: u8 = 120;
+
+/// The second start line, for a window that didn't say its monitor at
+/// first: once it does, or after `frames` runs out.
+fn late_start(shown: Shown, frames: u8) -> Option<String> {
+    (shown.monitor.is_some() || frames == 0).then(|| format!("display: start: {}", shown.text()))
 }
 
 /// What F11 and Alt+Enter go back and forth between.
@@ -362,12 +401,15 @@ pub struct Display {
     full: DisplayMode,
     /// Exclusive's size and rate (0: the monitor's own).
     exclusive: (u32, u32, u32),
+    /// Frames left to wait to report the start, if it isn't reported.
+    unreported: Option<u8>,
 }
 
 impl Display {
     pub fn new(config: &WindowConfig) -> Self {
         let size = (config.width, config.height);
         Self {
+            unreported: None,
             windowed: size,
             full: match config.mode {
                 DisplayMode::Windowed => DisplayMode::Borderless,
@@ -378,6 +420,22 @@ impl Display {
                 _ => (0, 0, 0),
             },
         }
+    }
+
+    /// The start line for the window just made, asked for `how`. Where the
+    /// window doesn't know its monitor yet, [`Self::drawn`] reports again.
+    pub fn start(&mut self, window: &Window, how: &str) -> String {
+        let shown = Shown::of(window);
+        self.unreported = shown.monitor.is_none().then_some(START_FRAMES);
+        format!("display: start {how}: {}", shown.text())
+    }
+
+    /// After a frame: the start line still owed, once it can be told.
+    pub fn drawn(&mut self, window: &Window) -> Option<String> {
+        let frames = self.unreported?;
+        let line = late_start(Shown::of(window), frames);
+        self.unreported = line.is_none().then(|| frames - 1);
+        line
     }
 
     /// The window was resized: as a plain window (not fullscreen,
@@ -570,6 +628,42 @@ mod tests {
         assert_eq!(mode_of_video(own, OWN, Windowed), Borderless);
         assert_eq!(mode_of_video(own, OWN, Borderless), Borderless);
         assert_eq!(mode_of_video(own, OWN, Exclusive), Exclusive);
+    }
+
+    #[test]
+    fn the_start_line_waits_for_the_monitor() {
+        // Wayland before the first frames: no monitor, and not yet
+        // fullscreen; neither is claimed.
+        let mut shown = Shown {
+            mode: DisplayMode::Windowed,
+            size: (1920, 1200),
+            monitor: None,
+        };
+        assert_eq!(
+            shown.text(),
+            "window 1920x1200, monitor and mode not reported yet"
+        );
+        assert_eq!(late_start(shown, 5), None);
+        assert_eq!(
+            late_start(shown, 0).unwrap(),
+            "display: start: window 1920x1200, monitor and mode not reported yet"
+        );
+        shown.mode = DisplayMode::Borderless;
+        assert_eq!(
+            shown.text(),
+            format!(
+                "{}, window 1920x1200, monitor not reported yet",
+                DisplayMode::Borderless.text()
+            )
+        );
+        shown.monitor = Some((1920, 1200, 60));
+        assert_eq!(
+            late_start(shown, 5).unwrap(),
+            format!(
+                "display: start: {}, window 1920x1200, monitor 1920x1200 60 Hz",
+                DisplayMode::Borderless.text()
+            )
+        );
     }
 
     #[test]

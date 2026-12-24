@@ -1081,11 +1081,12 @@ impl WgpuBackend {
             + Clone
             + 'static,
     {
+        let system = window_system(&window);
         let instance = wgpu::Instance::new(instance_descriptor(
             wgpu::InstanceDescriptor::new_with_display_handle_from_env(Box::new(window.clone())),
         ));
         let surface = instance.create_surface(window).map_err(device_error)?;
-        let (adapter, device, queue) = pollster::block_on(open(&instance, Some(&surface)))?;
+        let (adapter, device, queue) = pollster::block_on(open(&instance, Some(&surface), system))?;
         let mut config = surface
             .get_default_config(&adapter, width.max(1), height.max(1))
             .ok_or_else(|| BackendError::Device("surface not supported by the adapter".into()))?;
@@ -1134,7 +1135,8 @@ impl WgpuBackend {
         let instance = wgpu::Instance::new(instance_descriptor(
             wgpu::InstanceDescriptor::new_without_display_handle_from_env(),
         ));
-        let (adapter, device, queue) = pollster::block_on(open(&instance, None))?;
+        let (adapter, device, queue) =
+            pollster::block_on(open(&instance, None, pick::WindowSystem::Other))?;
         let format = wgpu::TextureFormat::Rgba8UnormSrgb;
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("offscreen"),
@@ -3171,46 +3173,109 @@ fn instance_descriptor(mut descriptor: wgpu::InstanceDescriptor) -> wgpu::Instan
     descriptor
 }
 
+/// The window system `window` is on, as the adapter pick needs it.
+fn window_system(window: &impl wgpu::rwh::HasDisplayHandle) -> pick::WindowSystem {
+    match window.display_handle().map(|h| h.as_raw()) {
+        Ok(wgpu::rwh::RawDisplayHandle::Wayland(_)) => pick::WindowSystem::Wayland {
+            x11: std::env::var_os("DISPLAY").is_some_and(|d| !d.is_empty()),
+        },
+        _ => pick::WindowSystem::Other,
+    }
+}
+
+/// Every adapter wgpu offers, and each as the pick sees it.
+async fn adapters(
+    instance: &wgpu::Instance,
+    surface: Option<&wgpu::Surface<'_>>,
+) -> (Vec<wgpu::Adapter>, Vec<pick::Candidate>) {
+    let adapters = instance.enumerate_adapters(wgpu::Backends::all()).await;
+    let cands = adapters
+        .iter()
+        .map(|a| {
+            let i = a.get_info();
+            pick::Candidate {
+                name: i.name,
+                pci_bus_id: i.device_pci_bus_id,
+                backend: format!("{:?}", i.backend),
+                cpu: i.device_type == wgpu::DeviceType::Cpu,
+                discrete: i.device_type == wgpu::DeviceType::DiscreteGpu,
+                usable: surface.is_none_or(|s| a.is_surface_supported(s)),
+            }
+        })
+        .collect();
+    (adapters, cands)
+}
+
+fn log_adapters(cands: &[pick::Candidate], system: pick::WindowSystem) {
+    for line in pick::report(cands, system) {
+        eprintln!("gpu: {line}");
+    }
+}
+
+/// wgpu's own high-performance pick among those that can draw to `surface`.
+async fn default_adapter(
+    instance: &wgpu::Instance,
+    surface: Option<&wgpu::Surface<'_>>,
+) -> Result<wgpu::Adapter, BackendError> {
+    instance
+        .request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            force_fallback_adapter: false,
+            compatible_surface: surface,
+            apply_limit_buckets: false,
+        })
+        .await
+        .map_err(device_error)
+}
+
 async fn open(
     instance: &wgpu::Instance,
     surface: Option<&wgpu::Surface<'_>>,
+    system: pick::WindowSystem,
 ) -> Result<(wgpu::Adapter, wgpu::Device, wgpu::Queue), BackendError> {
-    let chosen = pick::choice();
+    let mut chosen = pick::choice();
+    // Linux lists its adapters at every start: which cards a window can
+    // take depends on the window system and the drivers there.
+    let linux_window = cfg!(target_os = "linux") && surface.is_some();
     let adapter = match &chosen {
         // `--gpu` / `M2_GPU`: that adapter, or an error naming the ones
         // there are (a check pinned to a GPU must not quietly run on
-        // another).
+        // another). On Wayland, see [`pick::choose`].
         Some(sel) => {
-            let adapters = instance.enumerate_adapters(wgpu::Backends::all()).await;
-            let cands: Vec<pick::Candidate> = adapters
-                .iter()
-                .map(|a| {
-                    let i = a.get_info();
-                    pick::Candidate {
-                        name: i.name,
-                        pci_bus_id: i.device_pci_bus_id,
-                        backend: format!("{:?}", i.backend),
-                        cpu: i.device_type == wgpu::DeviceType::Cpu,
-                        usable: surface.is_none_or(|s| a.is_surface_supported(s)),
-                    }
-                })
-                .collect();
-            let i = pick::pick(&cands, &pick::Selector::parse(sel))
-                .map_err(|e| BackendError::Device(format!("--gpu {sel}: {e}")))?;
-            adapters
-                .into_iter()
-                .nth(i)
-                .ok_or_else(|| BackendError::Device("adapter list changed".into()))?
+            let (adapters, cands) = adapters(instance, surface).await;
+            let choice = pick::choose(&cands, &pick::Selector::parse(sel), system);
+            if !matches!(choice, pick::Choice::Use(_)) || pick::left_out(&cands) || linux_window {
+                log_adapters(&cands, system);
+            }
+            match choice {
+                pick::Choice::Use(i) => adapters
+                    .into_iter()
+                    .nth(i)
+                    .ok_or_else(|| BackendError::Device("adapter list changed".into()))?,
+                pick::Choice::X11(why) => return Err(BackendError::NeedsX11(why)),
+                pick::Choice::Default(why) => {
+                    eprintln!("gpu: {why}");
+                    chosen = None;
+                    default_adapter(instance, surface).await?
+                }
+                pick::Choice::Fail(e) => {
+                    return Err(BackendError::Device(format!("--gpu {sel}: {e}")));
+                }
+            }
         }
-        None => instance
-            .request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::HighPerformance,
-                force_fallback_adapter: false,
-                compatible_surface: surface,
-                apply_limit_buckets: false,
-            })
-            .await
-            .map_err(device_error)?,
+        None => {
+            let adapter = default_adapter(instance, surface).await;
+            // wgpu's pick drops an adapter the window can't take without a
+            // word; Linux is where that happens.
+            if linux_window {
+                let (_, cands) = adapters(instance, surface).await;
+                log_adapters(&cands, system);
+                if let Some(hint) = pick::hint(&cands, system) {
+                    eprintln!("gpu: {hint}");
+                }
+            }
+            adapter?
+        }
     };
     {
         let i = adapter.get_info();

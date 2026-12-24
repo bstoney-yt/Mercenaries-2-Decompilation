@@ -592,6 +592,10 @@ pub struct LiveBuffers {
 /// Errors a backend reports.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum BackendError {
+    /// The GPU asked for can't be had on the Wayland window; the game starts
+    /// again on X11 ([`crate::gpu`]'s pick). The text says why.
+    #[error("{0}; run through XWayland (unset WAYLAND_DISPLAY) to use it")]
+    NeedsX11(String),
     #[error("handle {0} is not a live buffer")]
     InvalidHandle(String),
     #[error("write of {len} bytes at offset {offset} overruns a {size}-byte buffer")]
