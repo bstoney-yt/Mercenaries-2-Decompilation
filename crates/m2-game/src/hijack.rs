@@ -15,7 +15,8 @@
 //!   `HumanActionComplete` event the script waits on.
 //! - `Event.Minigame` reads the player's presses ([`HijackWorld::press`],
 //!   [`HijackWorld::hold`]) and answers the script's callback with
-//!   `"success"`, `"failed"`, `"timeout"` or, for tapping, `"update"`.
+//!   `"success"`, `"failed"`, `"timeout"` or, for tapping, alternating and
+//!   holding, `"update"`.
 //! - Animation of the vehicle (`Object.PlayAnimation` on channel
 //!   `"hijack"`), props (`Object.Attach`), the crewman's AI and seat, and
 //!   the `Vehicle.Hijack*` hooks become [`HijackCommand`]s for the game.
@@ -298,7 +299,13 @@ const PAD_BUTTONS: std::ops::RangeInclusive<u32> = 1..=24;
 /// - `"press"`: `"success"` on the button; another button is
 ///   `"failed"` (inferred: the scripts handle a failure they can't get
 ///   otherwise).
-/// - `"hold"` (`button`, `seconds held`): `"success"` once held that long.
+/// - `"hold"` (`button`, `seconds held`): `"success"` once held that long;
+///   until then `"update"` every check, with the share of the hold done
+///   (0 to 1); `"failed"` once let go. From the 360 code
+///   (`EvMinigame_Test` 0x82356730). Inferred: not yet having pressed the
+///   button isn't letting go (the test waits for it until it times out),
+///   and time held before the test was made counts. `last` keeps that the
+///   button has been seen held.
 /// - `"tap"`: `"update"` for each press of the button, with the seconds
 ///   since its last update (`updated`; before the first, since it was
 ///   made). From the 360 code (`EvMinigame_Test` 0x82356730): the
@@ -358,13 +365,26 @@ pub(crate) fn check_minigame(
         }
         "hold" => {
             let need = num(5).unwrap_or(0.0);
-            if button
-                .and_then(|b| world.hijack_held_since(b))
-                .is_some_and(|t| now - t >= need)
-            {
-                out.fires.push(status("success", None));
-                out.done = true;
-                return out;
+            match button.and_then(|b| world.hijack_held_since(b)) {
+                Some(t) if now - t >= need => {
+                    out.fires.push(status("success", None));
+                    out.done = true;
+                    return out;
+                }
+                Some(t) => {
+                    out.last = button;
+                    // Once the time is up, "timeout" answers instead.
+                    if num(2).is_none_or(|limit| now - made < limit) {
+                        let share = ((now - t) / need).clamp(0.0, 1.0);
+                        out.fires.push(status("update", Some(share)));
+                    }
+                }
+                None if out.last.is_some() => {
+                    out.fires.push(status("failed", None));
+                    out.done = true;
+                    return out;
+                }
+                None => {}
             }
         }
         "tap" => {
@@ -1110,19 +1130,79 @@ mod tests {
         assert_eq!(c.last, Some(9));
     }
 
+    // `EvMinigame_Test` (0x82356730): a held button sends the share of the
+    // hold done until it has been held long enough.
     #[test]
-    fn holding_succeeds_after_its_time() {
+    fn holding_sends_the_share_done_then_succeeds() {
         let lua = Lua::new();
         let p = game(&lua, "return {1, 5, 'hold', 6, 1.5}");
         let mut pad = Pad::default();
         pad.0.hold(6, Some(1.0));
-        assert!(
-            check_minigame(&p, 0.0, 2.0, None, None, None, &pad)
-                .fires
-                .is_empty()
-        );
-        let c = check_minigame(&p, 0.0, 2.6, None, None, None, &pad);
-        assert_eq!(statuses(&c), ["success"]);
+        let c = check_minigame(&p, 0.0, 1.75, None, None, None, &pad);
+        assert_eq!(c.fires, [("update", Some(0.5))]);
+        assert!(!c.done);
+        let c = check_minigame(&p, 0.0, 2.2, None, c.last, None, &pad);
+        assert_eq!(statuses(&c), ["update"]);
+        let c = check_minigame(&p, 0.0, 2.5, None, c.last, None, &pad);
+        assert_eq!(c.fires, [("success", None)]);
+        assert!(c.done);
+    }
+
+    #[test]
+    fn a_hold_fails_on_release_but_waits_for_the_first_press() {
+        let lua = Lua::new();
+        let p = game(&lua, "return {1, 5, 'hold', 6, 1.5}");
+        let mut pad = Pad::default();
+        let c = check_minigame(&p, 0.0, 1.0, None, None, None, &pad);
+        assert!(c.fires.is_empty() && !c.done);
+        pad.0.hold(6, Some(1.0));
+        let c = check_minigame(&p, 0.0, 1.5, None, c.last, None, &pad);
+        assert_eq!(statuses(&c), ["update"]);
+        pad.0.hold(6, None);
+        let c = check_minigame(&p, 0.0, 1.6, None, c.last, None, &pad);
+        assert_eq!(statuses(&c), ["failed"]);
+        assert!(c.done);
+    }
+
+    #[test]
+    fn a_hold_times_out_pressed_or_not() {
+        let lua = Lua::new();
+        let p = game(&lua, "return {1, 2, 'hold', 6, 1.5}");
+        let mut pad = Pad::default();
+        let c = check_minigame(&p, 0.0, 2.0, None, None, None, &pad);
+        assert_eq!(statuses(&c), ["timeout"]);
+        // Still held, but too late to finish: no update beside the timeout.
+        pad.0.hold(6, Some(1.0));
+        let c = check_minigame(&p, 0.0, 2.0, None, None, None, &pad);
+        assert_eq!(statuses(&c), ["timeout"]);
+        assert!(c.done);
+    }
+
+    // Through the event itself: it stays for the updates, and is gone once
+    // let go.
+    #[test]
+    fn a_hold_event_stays_until_released() {
+        let host = ScriptHost::new().unwrap();
+        let lua = host.lua();
+        let events = crate::events::Events::default();
+        events.install(lua).unwrap();
+        lua.load(
+            "heard = {}\n\
+             local function on(self, status) table.insert(heard, status) end\n\
+             Event.Create(Event.Minigame, {1, 35, 'hold', 8, 10}, on, {{}})",
+        )
+        .exec()
+        .unwrap();
+        let pad = std::cell::RefCell::new(Pad::default());
+        pad.borrow_mut().0.hold(8, Some(0.0));
+        events.update_shared(0.1, &pad);
+        events.update_shared(0.1, &pad);
+        pad.borrow_mut().0.hold(8, None);
+        events.update_shared(0.1, &pad);
+        events.update_shared(0.1, &pad);
+        let heard: Vec<String> = lua.load("return heard").eval().unwrap();
+        assert_eq!(heard, ["update", "update", "failed"]);
+        assert!(events.minigames().is_empty());
     }
 
     #[test]
