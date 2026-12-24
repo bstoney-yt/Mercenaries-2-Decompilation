@@ -1800,7 +1800,9 @@ impl World {
                             | Request::Scatter(h)) = request;
                             let gpu = self.upload_terrain(backend, materials, &m)?;
                             log_terrain(h, &m, &gpu, materials);
-                            log_untextured(h, &m, materials);
+                            for line in suspect_pieces(h, &m, &gpu.held, materials) {
+                                eprintln!("{line}");
+                            }
                             Slot::Ready(gpu)
                         }
                         Ok(_) => Slot::Failed,
@@ -2958,11 +2960,24 @@ fn tiles_under() -> bool {
     *UNDER.get_or_init(|| std::env::var_os("M2_TILES_UNDER").is_some())
 }
 
-/// Names each piece of cell or tile `hash` drawn without one of its
-/// textures (one that could not be read), so a plain patch of ground seen
-/// in play can be found in the log.
-fn log_untextured(hash: u32, mesh: &TerrainMesh, materials: &MaterialCache) {
-    for (i, surface) in mesh.surfaces.iter().enumerate() {
+/// Names each piece of cell or tile `hash`, drawn with the materials
+/// `ids` (one per surface), that is put up without one of its textures (one
+/// that could not be read), or whose ground draws with a material that
+/// doesn't hold its textures (an id freed and taken by another material,
+/// issue 1645), so a wrong patch of ground seen in play can be found in the
+/// log.
+fn suspect_pieces(
+    hash: u32,
+    mesh: &TerrainMesh,
+    ids: &[MaterialId],
+    materials: &MaterialCache,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    for (i, (surface, &id)) in mesh.surfaces.iter().zip(ids).enumerate() {
+        let at = format!(
+            "terrain {hash:08x} at [{:.0}, {:.0}]: piece {i}",
+            mesh.origin.x, mesh.origin.z
+        );
         let (what, wanted) = match surface {
             TerrainSurface::Surface(m) if m.flags & flags::HIDDEN != 0 => continue,
             // Its base colour; the other maps don't turn it grey.
@@ -2970,22 +2985,29 @@ fn log_untextured(hash: u32, mesh: &TerrainMesh, materials: &MaterialCache) {
                 format!("road or pavement material {:08x}", m.name_hash),
                 m.textures.iter().take(1).copied().collect::<Vec<_>>(),
             ),
-            TerrainSurface::Ground { .. } => (
-                "ground".to_owned(),
-                surface.textures().iter().map(|t| t.0).collect(),
-            ),
+            TerrainSurface::Ground { .. } => {
+                let wanted: Vec<u32> = surface.textures().iter().map(|t| t.0).collect();
+                let held = materials.material_textures_held(id);
+                if wanted.iter().any(|t| !held.contains(t)) {
+                    out.push(format!(
+                        "{at} (ground) draws with material {}, which holds {held:08x?} and not its textures {wanted:08x?}",
+                        id.0
+                    ));
+                }
+                ("ground".to_owned(), wanted)
+            }
         };
         let missing: Vec<u32> = wanted
             .into_iter()
             .filter(|&t| t != 0 && materials.texture(t).is_none())
             .collect();
         if !missing.is_empty() {
-            eprintln!(
-                "terrain {hash:08x} at [{:.0}, {:.0}]: piece {i} ({what}) draws without textures {missing:08x?}",
-                mesh.origin.x, mesh.origin.z
-            );
+            out.push(format!(
+                "{at} ({what}) draws without textures {missing:08x?}"
+            ));
         }
     }
+    out
 }
 
 /// With `M2_LOG_TERRAIN=<hex hash>,...`, prints what a cell or tile
@@ -3703,6 +3725,36 @@ mod tests {
         assert!(matches!(world.scatter.get(&5), Some(Slot::Loading)));
         assert_eq!(asked.try_iter().collect::<Vec<_>>(), [request]);
         assert!(world.loader.sent_textures.lock().unwrap().is_empty());
+    }
+
+    // What the log names: ground drawing with a material that isn't its
+    // own (issue 1645), and a piece whose texture could not be read.
+    #[test]
+    fn ground_drawing_another_materials_textures_is_named() {
+        let mut backend = NullBackend::new();
+        let mut materials = MaterialCache::new();
+        for t in [7, 8, 9] {
+            materials
+                .add_texture(&mut backend, t, Some(&plain_texture()))
+                .unwrap();
+        }
+        let mesh = road_and_ground(7, 8);
+        let road = materials.material(&mut backend, &road_material(7)).unwrap();
+        let own = materials
+            .define_held(&mut backend, &Default::default(), &[8])
+            .unwrap();
+        assert!(suspect_pieces(5, &mesh, &[road, own], &materials).is_empty());
+
+        let other = materials.material(&mut backend, &road_material(9)).unwrap();
+        let lines = suspect_pieces(5, &mesh, &[road, other], &materials);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains("piece 1 (ground)"), "{lines:?}");
+
+        materials.add_texture(&mut backend, 10, None).unwrap();
+        let mesh = road_and_ground(10, 8);
+        let lines = suspect_pieces(5, &mesh, &[road, own], &materials);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains("draws without textures"), "{lines:?}");
     }
 
     // What is a loose body is found where it lies now, by the piece's

@@ -1581,8 +1581,8 @@ and what their materials hold, is not known. No game code was changed.
 Seen in play on 2026-12-24 (native Linux build 7e3e0886): a city street and
 its pavements by the UP HQ, the ground under its gate and nearby hills drew
 white-grey with no texture, from a straight edge, while buildings, trees and
-grass looked normal. One code path that leaves ground untextured was found
-and corrected. It is **not shown** to be what was seen.
+grass looked normal. Two code paths that draw ground wrongly were found; one
+is corrected here. Neither is **shown** to be what was seen.
 
 1. **Original:** *Inferred.* A resource is let go only when no request holds
    it (`ResMgr_Release` 0x82846D48), so ground still to be shown keeps its
@@ -1595,18 +1595,27 @@ and corrected. It is **not shown** to be what was seen.
    and scatter did not, so a road or pavement piece was put up plain grey
    (0.6, `crates/m2-engine/src/model.rs`, `material_biased`). Both now
    do (`read_again_if_freed`).
-3. **Difference:** Grey roads and pavements until their cells drop. Ground
-   without its colour map draws olive (0.32, 0.42, 0.22), not white, so
-   this path does not explain white hills unless what was seen there was
-   road or pavement pieces.
+   A second path is still open here: `terrain_materials` keeps a ground
+   material's id after it is released, the next material takes the id, and
+   the same ground loaded again draws with that material (issue 1645). Its
+   correction is on draft PR 1686, unmerged.
+3. **Difference:** First path: grey roads and pavements until their cells
+   drop. Ground without its colour map draws olive (0.32, 0.42, 0.22), not
+   white, so this path does not explain white hills unless what was seen
+   there was road or pavement pieces. Second path: ground, hills included,
+   draws with another material after its cell is dropped and loaded again,
+   white if that material is white or untextured. It does not reach road or
+   pavement pieces.
 4. **Likely cause:** Not known for what was seen. The session log has props
    freeing 1646 textures when the player was moved away for a briefing; it
    does not say which.
 5. **Evidence available:** The session log; synthetic tests of the path.
-6. **Correction:** Done for the path above. If it is seen again, the log
-   names the piece and texture (`draws without textures`), or says nothing,
-   which rules out a texture missing when the cell was put up. Then run with
-   `M2_TINT_UNTEXTURED=1` and `M2_LOG_TERRAIN=<cell>`.
+6. **Correction:** Done for the first path; the second is PR 1686's. If it
+   is seen again, look in the log for `draws without textures` (a texture
+   missing when the cell was put up) and `(ground) draws with material`
+   (the second path; it misses an id taken by a material holding the same
+   textures). With neither, run with `M2_LOG_TERRAIN=<cell>`;
+   `M2_TINT_UNTEXTURED=1` turns untextured road pieces magenta, not ground.
 7. **Verification:**
    `a_cell_waits_for_a_texture_freed_since_the_loader_sent_it` and two
    related tests. In play: the street by the UP HQ before and after a
