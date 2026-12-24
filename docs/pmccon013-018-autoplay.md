@@ -146,3 +146,69 @@ From `run.err` in each nightly folder, `<12-23 night>/PmcCon013` and
 7. PmcCon018: "calling in", "support", "laser", "kept within", "outside a
    region", "the scripts wait for", and the scripts' own `print` lines
    near each strike (the score).
+
+## 2026-12-24: the loop in PmcCon013's two runs
+
+Added from a summary of two runs on `main` at `2eceef15`. The logs
+themselves were not read. Line numbers are at the same commit; no code
+has changed.
+
+Reported: the objective "Stack the toolbox at least 5m off the ground"
+open from about 61 s to 341 s; her position going back and forth between
+about (2673.7, -12.8, -981.8) and (2682.3, -13.7, -979.6), 8.9 m apart,
+77 times; 13 hops, about one each 21.4 s; then a script timer
+(`MrxTimer` line 234, `MrxTaskContract` line 417) cancelled the
+contract. So of the table of what can cancel, it was the script timer.
+The stall after Continue came later and is not looked at here.
+
+**The loop's cause is not named.** The positions and counts do not say
+which goals she alternated between, and that decides it.
+
+### The candidate: back into the helicopter she left
+
+She gets out of a helicopter she is not racing after 3 s and notes it as
+left (`autoplay.rs:1876-1917`). Two branches can send her back to it
+without looking at that note: the scripts' marked vehicle
+(`autoplay.rs:3170-3217`), and a vehicle of the scripts' standing by a
+marker where nothing has happened for 8 s (`autoplay.rs:3379-3430`).
+
+It is not shown to be what happened:
+
+- It needs script state that is not in the repository: a mark on the
+  helicopter, or one within 40 m of it.
+- It also needs a second thing to go to. Seated, with the helicopter the
+  only mark, she has no goal and never presses the use key to get out
+  (`autoplay.rs:2176`; seen for 10 s in the headless helicopter test with
+  a temporary print).
+- If "77 times" counts round trips, it cannot be this: each one takes at
+  least 4.5 s (3 s seated, `autoplay.rs:257`, then 1.5 s between presses,
+  `autoplay.rs:601`, `6422`), so 280 s holds at most 62. This assumes
+  she got in and out only by her own presses.
+- If it counts single crossings (about 38 round trips, 7.3 s each), it
+  stays possible.
+
+### The hops
+
+13 hops at 21.4 s apart is close to the 20 s of the hop for walking and
+coming no nearer (`autoplay.rs:429`, `3776-3820`). Its clock runs on
+through a change of goal as long as the place walked to stays within
+5 m. The other headway hop takes 25 s, or 8 s on foot within 40 m of the
+goal (`autoplay.rs:397-398`). This is inferred from the spacing only.
+
+### Log lines needed
+
+From `run.err` of both runs, every line from 55 s to 345 s of play. What
+decides it:
+
+1. `autoplay <t> s: <what>, from [..]`: the goals she alternated between.
+2. `in the <name>, which she doesn't fly: getting out` and `getting out
+   at`: whether she was in and out of the helicopter.
+3. The 15 s `autoplay <t> s: at [..], on foot|driving the <name>, ...`
+   reports, and `objectives [..]`.
+4. `no nearer [..] in 20 s on foot` and `no headway for <n> s at ...:
+   hopped to [..]`: which hop, and toward what.
+
+If line 2 repeats with "getting into ..." between, the fix is for both
+branches above to pass over a helicopter she left because she does not
+fly it, outside a race. It would not complete the contract: she still
+cannot winch.
