@@ -3,7 +3,8 @@
 //!
 //! [`poll`] reads the first connected pad into a plain [`PadState`]. On
 //! Linux the pad is read from evdev instead ([`crate::evdev`]), with the
-//! same bits, dead zones and threshold; elsewhere none is found.
+//! same bits, dead zones and threshold, and rumbled through it
+//! ([`crate::evdev::rumble`]); elsewhere none is found.
 
 /// One pad's buttons, sticks and triggers as read.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -159,8 +160,16 @@ pub fn vibrate(left: f32, right: f32) -> bool {
     })
 }
 
-/// No motors off Windows.
-#[cfg(not(windows))]
+/// The evdev pad's motors, as on Windows but for no longer than
+/// [`crate::evdev::rumble::LEASE`] unless asked again. Never waits on the
+/// device: true when the pad [`poll`] reads has force feedback to take it.
+#[cfg(target_os = "linux")]
+pub fn vibrate(left: f32, right: f32) -> bool {
+    crate::evdev::linux::vibrate(left, right)
+}
+
+/// No motors elsewhere.
+#[cfg(not(any(windows, target_os = "linux")))]
 pub fn vibrate(_left: f32, _right: f32) -> bool {
     false
 }

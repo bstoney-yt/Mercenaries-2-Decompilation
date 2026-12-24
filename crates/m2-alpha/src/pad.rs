@@ -57,7 +57,10 @@
 //! the keys the 360's GUI layer hands its movies ([`PDA_BUTTON_KEYS`]).
 //!
 //! On Linux the pad is read from evdev into the same [`PadState`]
-//! ([`m2_sys::evdev`]); it has no rumble yet.
+//! ([`m2_sys::evdev`]) and rumbled through it. There the motors are asked
+//! every frame they run, so they follow the shake's curve and stop by
+//! themselves once nothing asks, and the pause menu stills them. XInput is
+//! asked only as they start and stop.
 //!
 //! On Android there is no XInput: a controller (an Xbox pad over
 //! Bluetooth, or any the phone takes as a gamepad) arrives as window
@@ -507,6 +510,8 @@ pub struct Pad {
     pub repeat: KeyRepeat,
     /// The motors are running.
     motors: bool,
+    /// The pause menu is up (Linux's motors rest under it).
+    pub paused: bool,
     /// The joystick table, once it differs from the pad's own layout.
     pub table: Option<PadTable>,
     /// The joystick table waits for a button: none reaches the menus,
@@ -572,9 +577,11 @@ impl Pad {
             let (dx, dy) = self.touch.take_look();
             input.pad_look(dx, if self.invert { -dy } else { dy });
         }
-        let [left, right] = self.shake(dt);
+        // evdev's motors lapse unless asked again (`m2_sys::evdev::rumble`).
+        let every_frame = cfg!(target_os = "linux");
+        let [left, right] = still_if(every_frame && self.paused, self.shake(dt));
         let on = left > 0.0 || right > 0.0;
-        if self.connected && on != self.motors {
+        if self.connected && motors_due(on, self.motors, every_frame) {
             let took = m2_sys::xinput::vibrate(left, right);
             self.motors = on && took;
         }
@@ -938,6 +945,17 @@ const KEY_L2: u32 = 104;
 /// act on it, and otherwise unused, as on the PC.
 const KEY_MODE: u32 = 110;
 
+/// The motors' speeds, or none when they are to rest.
+fn still_if(rest: bool, speeds: [f32; 2]) -> [f32; 2] {
+    if rest { [0.0; 2] } else { speeds }
+}
+
+/// Whether the motors are to be told their speeds: as they start and stop,
+/// and every frame they run where `every_frame`.
+fn motors_due(on: bool, running: bool, every_frame: bool) -> bool {
+    on != running || (every_frame && on)
+}
+
 /// A controller reported as window events (Android's): its buttons as
 /// they go down and up, and its axes as they move.
 #[derive(Debug, Default)]
@@ -1071,6 +1089,18 @@ mod tests {
         p.rumble(1.0);
         p.rumble_on = false;
         assert_eq!(p.shake(0.1), [0.0; 2]);
+    }
+
+    #[test]
+    fn motors_are_told_each_change_and_every_frame_where_they_lapse() {
+        for every_frame in [false, true] {
+            assert!(motors_due(true, false, every_frame));
+            assert!(motors_due(false, true, every_frame));
+            assert!(!motors_due(false, false, every_frame));
+            assert_eq!(motors_due(true, true, every_frame), every_frame);
+        }
+        assert_eq!(still_if(false, [0.25, 0.75]), [0.25, 0.75]);
+        assert_eq!(still_if(true, [0.25, 0.75]), [0.0; 2]);
     }
 
     fn press(buttons: u16) -> PadState {

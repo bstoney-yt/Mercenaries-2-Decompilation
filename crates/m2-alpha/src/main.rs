@@ -16793,6 +16793,7 @@ impl Running {
             );
         }
         self.pad.stick_menu = dialog;
+        self.pad.paused = self.hud.menu;
         // The PDA open, or the shop's store screen up (and no menu over
         // either): their movies hear the pad as the 360's GUI layer hands
         // its movies the pad, as keys ([`pad::PDA_BUTTON_KEYS`]: the

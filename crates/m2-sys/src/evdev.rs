@@ -2,8 +2,8 @@
 //! as [`PadState`], with XInput's button bits.
 //!
 //! This part decodes and runs on any host, so its tests do; finding and
-//! reading the device is `evdev/linux.rs`. It is the port's own (nothing
-//! of the 360's). The event codes are Linux's `input-event-codes.h`; which
+//! reading the device is `evdev/linux.rs`, and its motors are [`rumble`].
+//! It is the port's own (nothing of the 360's). The event codes are Linux's `input-event-codes.h`; which
 //! a pad reports is its driver's choice, read at v6.12 (and xone's and
 //! xpadneo's `master` on 2026-12-24):
 //!
@@ -42,12 +42,14 @@ use crate::xinput::{LEFT_DEAD_ZONE, PadState, RIGHT_DEAD_ZONE, buttons as xb, st
 
 #[cfg(target_os = "linux")]
 pub(crate) mod linux;
+pub mod rumble;
 
 /// `input-event-codes.h`.
 pub mod codes {
     pub const EV_SYN: u16 = 0x00;
     pub const EV_KEY: u16 = 0x01;
     pub const EV_ABS: u16 = 0x03;
+    pub const EV_FF: u16 = 0x15;
     pub const SYN_REPORT: u16 = 0;
     pub const SYN_DROPPED: u16 = 3;
 
