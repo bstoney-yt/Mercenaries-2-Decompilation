@@ -25,6 +25,24 @@ These are not negotiable. A submission that breaks one is closed and removed.
 - Install paths are written as `<install dir>`. Leave personal details out of
   logs.
 
+Before you commit, run `cargo xtask check-files`. It reads every file git
+tracks or has staged, both the staged copy and the one on disk, and fails
+with the file's name and the reason when it finds:
+
+- a game file's name: `.wad`, `.block`, `.pws`, `.bik`, `.gfx`, `.iso`,
+  `.xex`, `.exe`, `.dll`, `.pdb`, `.idb`, `.i64` or `.gzf`;
+- a binary that starts like a game archive or asset (`FFCS`, `SCFF`, `sges`,
+  `segs`, `UCFX`, `XFCU`), a Bink or Scaleform movie, an Xbox 360 executable
+  or content package, a Windows program or a disc image, whatever its name;
+- any binary over **256 KiB** (262,144 bytes). A file is binary when it holds
+  a NUL byte or is not UTF-8; text has no limit.
+
+New files are only checked once you `git add` them. A pass does not prove a
+file is yours to share: small extracted pieces with no signature, such as a
+single texture or a compiled script, get through. The ground rules above
+still apply. Nothing runs the check for you; it is not a Git hook or a CI
+step.
+
 What you may send: addresses, names you propose, signatures, structure offsets
 and sizes, constants, call relationships, and a plain description of what the
 code does, with the evidence for it.
