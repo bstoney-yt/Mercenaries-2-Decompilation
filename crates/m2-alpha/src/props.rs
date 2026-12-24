@@ -240,6 +240,9 @@ pub struct Props {
     pub bodies_off: bool,
     /// Those that are: put up as sleeping bodies, not knocked by anything.
     as_body: std::collections::BTreeSet<u32>,
+    /// Where each one's first body was as it was made: its authored place.
+    /// Not the prop's, which follows the body ([`follow_body`](Self::follow_body)).
+    body_starts: HashMap<u32, Vec3>,
     /// The material animations playing on them
     /// ([`play_material_animation`](Self::play_material_animation)).
     material_anims: HashMap<u32, m2_engine::material_anim::Playing>,
@@ -1131,6 +1134,16 @@ impl Props {
             && self.fling(physics, entity, velocity, spin)
     }
 
+    /// Tests: [`show_loose_for_test`](Self::show_loose_for_test), then a
+    /// sleeping body of its own from the start, as the build queue puts up
+    /// one that comes loose whole.
+    #[cfg(test)]
+    pub(crate) fn show_body_for_test(&mut self, physics: &mut Physics, entity: u32, at: Vec3) {
+        self.show_loose_for_test(physics, entity, at);
+        physics.remove_static(StaticKey::Entity(entity));
+        self.make_body(physics, entity);
+    }
+
     /// Tests: `entity` shown at `at`, its model loaded (an empty one).
     #[cfg(test)]
     pub(crate) fn show_for_test(&mut self, entity: u32, at: Vec3) {
@@ -1192,6 +1205,23 @@ impl Props {
         }
         physics.remove_static(StaticKey::Entity(entity));
         true
+    }
+
+    /// A body of its own from the start still where it was authored gives
+    /// up its bodies, for [`hold_on_bed`](Self::hold_on_bed) to take it:
+    /// one already moved keeps them. True if it gave them up.
+    pub fn unbody_on_bed(&mut self, physics: &mut Physics, entity: u32) -> bool {
+        let unmoved = self.as_body.contains(&entity)
+            && (|| {
+                let ids = self.knocked.get(&entity)?;
+                let start = *self.body_starts.get(&entity)?;
+                let now = physics.debris_place(*ids.first()?)?;
+                Some(now.w_axis.truncate().distance(start) < 0.01)
+            })() == Some(true);
+        if unmoved {
+            self.drop_bodies(physics, entity);
+        }
+        unmoved
     }
 
     /// Puts `entity` loose on the load bed of vehicle `index` (placed as
@@ -2290,7 +2320,11 @@ impl Props {
                 physics.set_debris_fake(d);
             }
         }
+        let start = loose.starts(placed).first().map(|m| m.w_axis.truncate());
         physics.group_debris(&pieces, placed);
+        if let Some(start) = start {
+            self.body_starts.insert(entity, start);
+        }
         self.knocked.insert(entity, pieces);
         self.as_body.insert(entity);
     }
