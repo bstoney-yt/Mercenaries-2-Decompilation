@@ -230,7 +230,9 @@ think, for a helicopter mind with a goal:
      height at or under the point's: press the winch button twice
      (`Heli_PressWinch` 0x822D3238, action 0xB422F25E) to let go, and
      settle at its cruise height (+0x58). Which position the 2 m is
-     measured from is not recorded (see [GAPS.md](GAPS.md));
+     measured from is not recorded (see [GAPS.md](GAPS.md)). The port reads
+     flag 0x04 as the load hanging steady, not the cable out; the two
+     readings are still to be settled;
    - otherwise hover over the point (`Heli_HoverAt` 0x822D39F0).
 4. **Drop on the move** (+0x3C set, the careless drop):
    - aim at a point ahead: 0.75 × the distance left, at most **50 m**;
