@@ -197,6 +197,25 @@ The master voice 0x8283D5C8 makes carries one effect with 48 bytes of
 settings (the reverb's size; which effect is inferred). No limiter or
 compressor was found: the 64 waves and the levels are what bound the mix.
 
+### Things breaking (port)
+
+A break has no cue of its own on the 360: its template's `SoundKey` is
+read only for two things meeting, a contact or a hit (0x8235E3A8,
+0x8235E190), so it is heard as a contact (that the pieces meet the ground,
+and at the moment of breaking, is inferred: `destruct.rs`). Contacts are
+kept three a frame (0x82361CE8) and play through a pool of 10
+(0x82361DB8, [audio-system.md](audio-system.md)). The port played every
+break as a voice of its own at once, so a blast among trees started one
+full-level copy of the same cue for each of them, which added up and
+clipped. They now go the contacts' way (`GameAudio::play_breaks`;
+test `breaks_in_one_frame_do_not_stack_past_the_contact_limit`: 30 breaks
+were 30 voices at a peak of 1.0, and are 3 at 0.48, one being 0.16).
+Invented: the three nearest (the 360 takes the most mass), priority 1 in
+the pool, and breaks counted apart from the vehicles' contacts.
+
+Not measured with the game's data: how many things a blast among trees
+breaks, and which sounds their keys find.
+
 ### Mix level (`PalSoundWave_UpdateMixVolumes`, 0x828439E8)
 
 A wave's mix level is the product of its levels (cue, category, fade),

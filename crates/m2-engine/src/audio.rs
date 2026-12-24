@@ -956,6 +956,11 @@ impl Mixer {
         }
     }
 
+    /// Where the listener is.
+    pub fn listener(&self) -> Vec3 {
+        self.listener
+    }
+
     /// Where the listener is and which way they face.
     pub fn set_listener(&mut self, position: Vec3, forward: Vec3) {
         self.listener = position;
