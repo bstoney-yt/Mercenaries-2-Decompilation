@@ -7,7 +7,7 @@
 //! rifle bank's loudest short mono sound, the RPG bank's loudest short one,
 //! and the artillery bank's loudest 1.5-3 s mono sound.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 
@@ -358,6 +358,10 @@ pub struct GameAudio {
     /// The contacts' and the hits' one-shot pools (from the 360 code,
     /// [`m2_engine::sound_limits::OneShotPool`]).
     one_shots: [m2_engine::sound_limits::OneShotPool<VoiceId>; 2],
+    /// The breaks' own one-shot pool ([`Self::play_breaks`]).
+    break_shots: m2_engine::sound_limits::OneShotPool<VoiceId>,
+    /// What is heard over the second after a blast or a break, to log.
+    blast_watch: Option<BlastWatch>,
     /// How many copies of each shooter's shot cue play
     /// ([`m2_engine::sound_limits::CueRefs`]), and the voices counted, in
     /// the order they started.
@@ -440,6 +444,25 @@ fn held_tables(
 /// let go unheard (a key read late shouldn't sound seconds after the
 /// fence went down).
 const KEY_FRESH: Duration = Duration::from_millis(750);
+
+/// How long after a blast or a break what is heard is watched.
+const BLAST_WATCH: Duration = Duration::from_secs(1);
+
+/// What a play test needs to tell what stacked: the second after a blast or
+/// a break, logged as it ends.
+#[derive(Debug)]
+struct BlastWatch {
+    opened: Instant,
+    /// The mix's highest sample before it was held to full scale.
+    peak: f32,
+    /// The most voices at once.
+    voices: usize,
+    /// Effect objects' sounds started, by cue; this frame's, and the most
+    /// in a frame.
+    effects: BTreeMap<u32, u32>,
+    frame: u32,
+    most_in_frame: u32,
+}
 
 /// The interface's sound bank, `ui_hud`: its cue table (cue name hash to
 /// record, record to the bank's sound) and its sounds; the front end's,
@@ -1675,6 +1698,8 @@ impl GameAudio {
             }),
             shots_heard: HashSet::new(),
             one_shots: Default::default(),
+            break_shots: Default::default(),
+            blast_watch: None,
             cue_refs: m2_engine::sound_limits::CueRefs::new(),
             shot_voices: HashMap::new(),
             variations: Default::default(),
@@ -2934,9 +2959,13 @@ impl GameAudio {
         self.keys_loaded();
         self.spins_stopped();
         self.one_shot_frame();
+        self.watch_blasts(sounds);
         // Where a building's state messages last played a cue of its own:
         // its collapse there needs no rumble standing in.
         let mut object_heard: Option<Vec3> = None;
+        // What broke this frame, heard together once all are known
+        // ([`Self::play_breaks`]).
+        let mut breaks = Vec::new();
         for sound in sounds {
             let (i, at, gain) = match *sound {
                 Sound::TriggerUp { at, npc } => {
@@ -3056,7 +3085,7 @@ impl GameAudio {
                     continue;
                 }
                 Sound::Break { at, key } => {
-                    self.play_key(key, at);
+                    breaks.push((at, key));
                     continue;
                 }
                 Sound::Contact {
@@ -3084,6 +3113,144 @@ impl GameAudio {
             if let Some(buffer) = self.fight[i].clone() {
                 self.out.with(|m| m.play(Play::at(buffer, at).gain(gain)));
             }
+        }
+        self.play_breaks(breaks);
+    }
+
+    /// Watches the mix from a blast or a break on, and logs what was heard
+    /// over [`BLAST_WATCH`]: called once a frame, before its sounds start.
+    fn watch_blasts(&mut self, sounds: &[Sound]) {
+        let loud = sounds.iter().any(|s| {
+            matches!(
+                s,
+                Sound::Explosion { .. }
+                    | Sound::Bomb { .. }
+                    | Sound::Frag { .. }
+                    | Sound::Break { .. }
+            )
+        });
+        let (peak, voices) = self.out.with(|m| (m.take_peak(), m.voice_count()));
+        if let Some(w) = &mut self.blast_watch {
+            w.peak = w.peak.max(peak);
+            w.voices = w.voices.max(voices);
+            w.frame = 0;
+            if w.opened.elapsed() >= BLAST_WATCH {
+                let cues: Vec<String> = w
+                    .effects
+                    .iter()
+                    .map(|(cue, n)| format!("{cue:08x} x{n}"))
+                    .collect();
+                eprintln!(
+                    "sound: the second after a blast or a break: mix peak {:.2} (over 1 clips), \
+                     most voices {}, effect sounds started {} (most {} in a frame): {}",
+                    w.peak,
+                    w.voices,
+                    w.effects.values().sum::<u32>(),
+                    w.most_in_frame,
+                    cues.join(", ")
+                );
+                self.blast_watch = None;
+            }
+        }
+        if loud && self.blast_watch.is_none() {
+            self.blast_watch = Some(BlastWatch {
+                opened: Instant::now(),
+                peak: 0.0,
+                voices,
+                effects: BTreeMap::new(),
+                frame: 0,
+                most_in_frame: 0,
+            });
+        }
+    }
+
+    /// An effect object's sound of cue `cue` started, for the watch.
+    fn effect_heard(&mut self, cue: u32) {
+        if let Some(w) = &mut self.blast_watch {
+            *w.effects.entry(cue).or_default() += 1;
+            w.frame += 1;
+            w.most_in_frame = w.most_in_frame.max(w.frame);
+        }
+    }
+
+    /// Plays what broke in one frame. A blast among trees may break many
+    /// things at once, heard by the same cue: played one voice each, the
+    /// copies of one buffer add up and clip.
+    ///
+    /// From the 360 code: a break is no cue of its own but its pieces
+    /// meeting what they come down on, a contact (`crate::destruct`), and
+    /// the sound pump keeps [`CONTACTS_HEARD`](m2_engine::tuning::CONTACTS_HEARD)
+    /// contacts a frame (0x82361CE8) and plays them through a one-shot pool
+    /// (0x82361DB8). Invented: which three (the nearest with a sound, where
+    /// the 360 takes the most mass, which a break here doesn't carry; a key
+    /// not yet read only takes a place left over); and that breaks have
+    /// their own three and their own pool, apart from the crashes' and
+    /// bumps' contacts, so that neither refuses the other.
+    fn play_breaks(&mut self, mut breaks: Vec<(Vec3, u32)>) {
+        if breaks.is_empty() {
+            return;
+        }
+        let ear = self.out.with(|m| m.listener());
+        breaks.sort_by(|a, b| {
+            a.0.distance_squared(ear)
+                .total_cmp(&b.0.distance_squared(ear))
+        });
+        // Read with a sound, then not yet read; those found silent are out.
+        let (mut heard, mut unread) = (Vec::new(), Vec::new());
+        // By key: how many broke, and how many of them are played.
+        let mut by_key: BTreeMap<u32, (u32, u32)> = BTreeMap::new();
+        for &(at, key) in &breaks {
+            by_key.entry(key).or_default().0 += 1;
+            match self.keys.get(&key) {
+                Some(Some(_)) => heard.push((at, key)),
+                Some(None) => {}
+                None => {
+                    // Asked for even if it gets no place this time.
+                    self.ask_key(key);
+                    unread.push((at, key));
+                }
+            }
+        }
+        let most = m2_engine::tuning::CONTACTS_HEARD;
+        heard.truncate(most);
+        unread.truncate(most - heard.len());
+        for &(_, key) in heard.iter().chain(&unread) {
+            by_key.entry(key).or_default().1 += 1;
+        }
+        let played = heard.len() + unread.len();
+        if breaks.len() > played {
+            let keys: Vec<String> = by_key
+                .iter()
+                .map(|(key, (broke, played))| {
+                    let state = match self.keys.get(key) {
+                        Some(Some(_)) => "",
+                        Some(None) => ", silent",
+                        None => ", not yet read",
+                    };
+                    format!("{key:08x} x{broke} ({played} played{state})")
+                })
+                .collect();
+            eprintln!(
+                "sound: {} things broken in one frame, {played} played: {}; {} voices before them",
+                breaks.len(),
+                keys.join(", "),
+                self.out.with(|m| m.voice_count())
+            );
+        }
+        for (at, key) in heard {
+            let Some((slot, old)) = self.break_shots.post(1.0) else {
+                continue;
+            };
+            if let Some(old) = old {
+                self.out.with(|m| m.stop(old));
+            }
+            if let Some(voice) = self.play_key_at(key, at, 1.0) {
+                self.break_shots.fill(slot, voice, 1.0);
+            }
+        }
+        // Played once read, outside the pool, which keeps its voices.
+        for (at, key) in unread {
+            self.play_key(key, at);
         }
     }
 
@@ -3184,7 +3351,12 @@ impl GameAudio {
                 match self.keys.get(&cue) {
                     // Started on its object, and let go with it.
                     Some(Some(found)) if found.plays_on() => {}
-                    Some(_) => self.play_key(cue, at),
+                    Some(found) => {
+                        if found.is_some() {
+                            self.effect_heard(cue);
+                        }
+                        self.play_key(cue, at);
+                    }
                     None => {
                         self.ask_key(cue);
                         self.created_waiting.push((cue, at, Instant::now()));
@@ -3268,6 +3440,7 @@ impl GameAudio {
             );
             let voice = self.out.with(|m| m.play(play));
             self.burning.insert(o.id, voice);
+            self.effect_heard(cue);
         }
     }
 
@@ -3315,7 +3488,7 @@ impl GameAudio {
     /// frame older (0x8235EEB8; the finished list, 0x8235CD20).
     fn one_shot_frame(&mut self) {
         let out = &self.out;
-        for pool in &mut self.one_shots {
+        for pool in self.one_shots.iter_mut().chain([&mut self.break_shots]) {
             pool.free_finished(|v| !out.with(|m| m.is_playing(v)));
             pool.age();
         }
@@ -3705,7 +3878,10 @@ impl GameAudio {
             match self.keys.get(&cue) {
                 _ if now.duration_since(when) >= KEY_FRESH => {}
                 None => self.created_waiting.push((cue, at, when)),
-                Some(Some(found)) if !found.plays_on() => self.play_key(cue, at),
+                Some(Some(found)) if !found.plays_on() => {
+                    self.effect_heard(cue);
+                    self.play_key(cue, at);
+                }
                 Some(_) => {}
             }
         }
@@ -4578,6 +4754,111 @@ mod tests {
         // Round 88's boat banks, by the hashes in the world archive.
         assert_eq!(bank_name(0xa3ca_3b95), Some("veh_boatracing"));
         assert_eq!(bank_name(0xad17_2ebf), Some("veh_boatjetski"));
+    }
+
+    /// A silent audio with cue `key` read: a tenth of a second at a fifth
+    /// of full scale, so one copy is well under it.
+    fn audio_with_key(key: u32) -> GameAudio {
+        let mut audio = GameAudio::silent(None);
+        let buffer = SoundBuffer {
+            hash: 1,
+            channels: 1,
+            rate: 48_000,
+            samples: Arc::from(vec![6554i16; 4800]),
+        };
+        audio.keys.insert(
+            key,
+            Some(Arc::new(KeySounds {
+                sounds: vec![(buffer, 1.0)],
+                volume: 1.0,
+                start: None,
+                falloff: None,
+                how: String::new(),
+                looped: None,
+                variants: None,
+                tracks: None,
+            })),
+        );
+        audio.out.with(|m| m.set_listener(Vec3::ZERO, Vec3::Z));
+        audio
+    }
+
+    /// Keys with no sound, broken nearer than one with a sound, don't
+    /// take its place.
+    #[test]
+    fn silent_breaks_take_no_place_from_one_that_is_heard() {
+        const KEY: u32 = 0x1234_5678;
+        const SILENT: u32 = 0x0bad_0bad;
+        let mut audio = audio_with_key(KEY);
+        audio.keys.insert(SILENT, None);
+        let mut sounds: Vec<Sound> = (0..5)
+            .map(|i| Sound::Break {
+                at: Vec3::new(0.0, 0.0, 1.0 + i as f32 * 0.1),
+                key: SILENT,
+            })
+            .collect();
+        sounds.push(Sound::Break {
+            at: Vec3::new(0.0, 0.0, 9.0),
+            key: KEY,
+        });
+        audio.play_fight(&sounds, None);
+        assert_eq!(audio.out.with(|m| m.voice_count()), 1);
+    }
+
+    /// A contacts' pool full of heavy ones doesn't refuse a break.
+    #[test]
+    fn a_break_is_heard_with_the_contacts_pool_full() {
+        const KEY: u32 = 0x1234_5678;
+        let mut audio = audio_with_key(KEY);
+        let at = Vec3::new(0.0, 0.0, 2.0);
+        let contact = Sound::Contact {
+            at,
+            key: KEY,
+            level: 1.0,
+            priority: 1000.0,
+            hit: false,
+        };
+        audio.play_fight(&[contact; m2_engine::sound_limits::ONE_SHOT_SLOTS], None);
+        assert_eq!(audio.out.with(|m| m.voice_count()), 10);
+        audio.play_fight(&[Sound::Break { at, key: KEY }], None);
+        assert_eq!(audio.out.with(|m| m.voice_count()), 11);
+    }
+
+    /// One blast among trees: everything it breaks is heard the same
+    /// frame by the same cue. Before the limit, 30 breaks were 30 copies
+    /// of one buffer and the mix clipped.
+    #[test]
+    fn breaks_in_one_frame_do_not_stack_past_the_contact_limit() {
+        const KEY: u32 = 0x1234_5678;
+        let mut audio = audio_with_key(KEY);
+        // `n` things broken in one frame, further off one by one: the
+        // voices playing and the mix's peak.
+        let mixed = |audio: &mut GameAudio, n: usize| {
+            audio.out.with(|m| {
+                *m = Mixer::new(48_000);
+                m.set_listener(Vec3::ZERO, Vec3::Z);
+            });
+            let sounds: Vec<Sound> = (0..n)
+                .map(|i| Sound::Break {
+                    at: Vec3::new(0.0, 0.0, 2.0 + i as f32 * 0.1),
+                    key: KEY,
+                })
+                .collect();
+            audio.play_fight(&sounds, None);
+            let mut out = vec![0.0; 2 * 960];
+            audio.out.with(|m| {
+                m.mix(&mut out);
+                let peak = out.iter().fold(0.0f32, |p, s| p.max(s.abs()));
+                (m.voice_count(), peak)
+            })
+        };
+        let (one, level) = mixed(&mut audio, 1);
+        assert_eq!(one, 1);
+        let (voices, peak) = mixed(&mut audio, 30);
+        eprintln!("one break {level:.3}; 30 in a frame: {voices} voices, peak {peak:.3}");
+        assert_eq!(voices, m2_engine::tuning::CONTACTS_HEARD);
+        assert!(peak < 1.0, "clipped: {peak}");
+        assert!(peak <= level * 3.0 + 1e-3);
     }
 
     #[test]

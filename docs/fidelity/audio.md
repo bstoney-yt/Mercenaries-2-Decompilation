@@ -197,6 +197,32 @@ The master voice 0x8283D5C8 makes carries one effect with 48 bytes of
 settings (the reverb's size; which effect is inferred). No limiter or
 compressor was found: the 64 waves and the levels are what bound the mix.
 
+### Things breaking (port)
+
+A break has no cue of its own on the 360: its template's `SoundKey` is
+read only for two things meeting, a contact or a hit (0x8235E3A8,
+0x8235E190), so it is heard as a contact (that the pieces meet the ground,
+and at the moment of breaking, is inferred: `destruct.rs`). Contacts are
+kept three a frame (0x82361CE8) and play through a pool of 10
+(0x82361DB8, [audio-system.md](audio-system.md)).
+
+The port played every break as a voice of its own at once (read from its
+code). Inferred, not measured with the game's data: that a blast among
+trees breaks many things heard by one audible cue, so their copies add up
+and clip, and that this is what players reported. Test
+`breaks_in_one_frame_do_not_stack_past_the_contact_limit`, with a made-up
+buffer: 30 breaks were 30 voices at a peak of 1.0, and are 3 at 0.48, one
+being 0.16. They now go the contacts' way (`GameAudio::play_breaks`).
+Invented: the three nearest with a sound (the 360 takes the most mass), a
+key not yet read taking only a place left over, and breaks' own three and
+own pool of 10, apart from the vehicles' contacts.
+
+Effect objects' sounds (state effects, burning) still start one voice each,
+up to the 64 waves. For a play test the log gives, when breaks are left
+out, how many broke and were played by key; and for the second after a
+blast or a break, the mix's peak before clipping, the most voices at once
+and the effect sounds started by cue.
+
 ### Mix level (`PalSoundWave_UpdateMixVolumes`, 0x828439E8)
 
 A wave's mix level is the product of its levels (cue, category, fade),
