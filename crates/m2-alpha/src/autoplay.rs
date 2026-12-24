@@ -20,6 +20,7 @@ use crate::mission::{Mark, WATERLINE};
 use crate::player::{Intent, Player};
 use crate::route::{Mover, Route};
 use crate::support::{Aim, Entry, GPS_BEACON_SET, PDA_CLOSE, PDA_OPEN, Phase};
+use crate::winch_lift::{Lift, Shape};
 
 /// How fast she turns the camera, radians a second (a quick hand on the
 /// mouse).
@@ -1345,6 +1346,8 @@ pub struct Autoplay {
     /// going for.
     boarding: Option<(usize, f32)>,
     left_rides: Vec<usize>,
+    /// The load she is stacking with a winch ([`Autoplay::stack`]).
+    lift: Option<Lift>,
     /// The helicopter she sits in and since when ([`FLY_SEATED_FOR`]).
     heli_seated: Option<(usize, f32)>,
     /// The vehicle at whose door she pressed the use key, and how many of
@@ -1493,6 +1496,67 @@ impl Autoplay {
             .any(|o| o.starts_with("Race to the checkpoint"))
     }
 
+    /// Whether the objective to stack a load is up (PmcCon013's "Stack the
+    /// toolbox at least 5m off the ground").
+    fn stacking(&self) -> bool {
+        self.objectives
+            .iter()
+            .any(|o| o.starts_with("Stack the toolbox"))
+    }
+
+    /// Stacking and seated in a helicopter with a winch: her tick is the
+    /// winch step's ([`crate::winch_lift`]). The load is what the scripts
+    /// mark for a prompt that is a prop.
+    fn stack(&mut self, game: &Game, marks: &[Mark], dt: f32) -> Option<Intent> {
+        if !self.stacking() {
+            self.lift = None;
+            return None;
+        }
+        let p = game.scene.player.as_ref()?;
+        let heli = game.scene.vehicles.get(p.driving?)?.id?;
+        game.winches.rig(heli)?;
+        if game.scene.vehicles[p.driving?].wrecked {
+            return None;
+        }
+        // Not to be left while the load is to be stacked.
+        self.leave = false;
+        self.heli_seated = None;
+        // Headless tests have no island: she sits still.
+        let Some(world) = game.scene.world.as_ref() else {
+            return Some(Intent::default());
+        };
+        if self.lift.is_none() {
+            let (entity, (m, lo, hi)) =
+                marks
+                    .iter()
+                    .filter(|m| m.alive && m.kind == ACTION_KIND)
+                    .find_map(|m| Some((m.target, game.scene.props.model_box(m.target)?)))?;
+            let start = game.scene.props.place_of(entity)?;
+            let corners = (0..8).map(|i| {
+                m.transform_point3(Vec3::new(
+                    if i & 1 == 0 { lo.x } else { hi.x },
+                    if i & 2 == 0 { lo.y } else { hi.y },
+                    if i & 4 == 0 { lo.z } else { hi.z },
+                ))
+            });
+            let (bottom, top) =
+                corners.fold((f32::MAX, f32::MIN), |(b, t), c| (b.min(c.y), t.max(c.y)));
+            self.lift = Some(Lift::new(Shape {
+                entity,
+                start,
+                bottom: bottom - start.y,
+                top: top - start.y,
+                half: (hi.x - lo.x).min(hi.z - lo.z) * 0.5,
+            }));
+        }
+        let lift = self.lift.as_mut()?;
+        let entity = lift.load.entity;
+        // Where it is now: loose once her hook was near it.
+        let at = (game.scene.props.loose_origin(&world.physics, entity))
+            .or_else(|| game.scene.props.place_of(entity))?;
+        Some(lift.step(&world.physics, &game.winches, heli, p.yaw, at, dt))
+    }
+
     /// One tick: how she plays it, from the scripts' markers. `objectives`
     /// (as shown) are logged as they change. May hop her ahead, or put
     /// her back on the ground.
@@ -1600,6 +1664,9 @@ impl Autoplay {
             None => self.leave = false,
         }
         self.ground(game);
+        if let Some(intent) = self.stack(game, marks, dt) {
+            return intent;
+        }
         // Those following her who fall behind (on foot, or while she
         // drives): brought to her after a while (a test shortcut).
         let here = game.focus();
@@ -3167,6 +3234,31 @@ impl Autoplay {
                 ),
             ));
         }
+        // A load to stack, and on foot: into the nearest helicopter with a
+        // winch (in it, [`Autoplay::stack`] has the tick).
+        if self.stacking()
+            && driving.is_none()
+            && let Some((d, i)) = (0..vehicles.len())
+                .filter(|&i| !vehicles[i].wrecked && vehicles[i].spec.is_helicopter())
+                .filter(|&i| {
+                    vehicles[i]
+                        .id
+                        .is_some_and(|id| game.winches.rig(id).is_some())
+                })
+                .filter_map(|i| {
+                    let at = vehicle_at(game, i)?.w_axis.truncate();
+                    Some((at.distance(here), i))
+                })
+                .min_by(|a, b| a.0.total_cmp(&b.0))
+        {
+            return Some((
+                Goal::Board(i),
+                format!(
+                    "getting into the {} to winch the load, {d:.0} m off",
+                    vehicles[i].spec.label
+                ),
+            ));
+        }
         // The scripts' vehicles they mark: in, or by where it will be.
         // (Not one marked to destroy: PmcCon031 round 16 got into the
         // car she was blowing up.)
@@ -3381,6 +3473,12 @@ impl Autoplay {
             // to deliver them (OilCon001 round 23: in and out of the EXT 8 m
             // from the drop-off 3400 s, the executive wanted within 6 m).
             if let Some((_, since)) = self.waiting.filter(|w| w.0 == m.target)
+                // Not for a prompt: it is taken on foot, and seated within
+                // [`ACTION_GET_OUT`] of it she gets out again, the wait
+                // still counting (PmcCon013, the 12-23 nightly: into a
+                // helicopter 15 m from its mark and out, every 7 s for
+                // 280 s, until a script timer cancelled the contract).
+                && m.kind != ACTION_KIND
                 && !(m.kind == "deliverable" && !followers.is_empty())
                 // Nor where nothing is named to be brought yet: no vehicle
                 // counts there, and what is wanted is called in from close
@@ -7530,6 +7628,13 @@ fn hop_after(afloat: bool, near: bool, racing: bool) -> f32 {
 }
 
 fn vehicle_at(game: &Game, i: usize) -> Option<Mat4> {
+    // A headless test has no island to drive on: a vehicle stands at its
+    // spot.
+    #[cfg(test)]
+    if game.scene.world.is_none() {
+        let spot = game.scene.vehicles.get(i)?.spot;
+        return spot.map(|(_, at, _)| Mat4::from_translation(at));
+    }
     let id = game.scene.vehicles.get(i)?.id?;
     game.scene.world.as_ref()?.physics.vehicle_transform(id)
 }
@@ -8471,15 +8576,15 @@ impl Delivery {
 mod tests {
     use super::*;
 
-    /// PmcCon013 is her lifting a toolbox with a helicopter's winch, which
-    /// the autoplay has no way to do: seated in a helicopter with no race
-    /// on, she never presses the winch's button and gets out after
-    /// [`FLY_SEATED_FOR`]. Not for good: a mark on it sends her back.
-    /// Pins known limits of the bot (docs/pmccon013-018-autoplay.md), not
-    /// behaviour of the game.
+    /// Seated in a helicopter with no race and no load to stack, she never
+    /// presses the winch's button and gets out after [`FLY_SEATED_FOR`].
+    /// Not for good: a mark on it sends her back. With a load to stack and
+    /// a winch on it she stays in, and on foot she goes back to it
+    /// (PmcCon013; the flying is tested in [`crate::winch_lift`]). Bot
+    /// tuning, not behaviour of the game.
     #[test]
     fn a_helicopter_that_is_not_racing_is_left_with_its_winch_unused() {
-        let played = |objective: &str, marks: &[Mark]| {
+        let played = |objective: &str, marks: &[Mark], winch: bool| {
             let mut backend = m2_render::NullBackend::new();
             let scene = crate::scene::Scene::new(&mut backend).unwrap();
             let mut game = Game::new(
@@ -8490,13 +8595,17 @@ mod tests {
             spec.kind = m2_engine::vehicle::HELICOPTER.to_owned();
             // A body's id, for a mark on it to be boarded.
             let id = m2_engine::Physics::new().add_vehicle(&spec, Vec3::ZERO, 0.0);
+            if winch {
+                game.winches.add(id, Default::default(), Vec3::ZERO);
+            }
             game.scene.vehicles.push(crate::scene::ParkedVehicle {
                 spec,
                 model: crate::npc::tests::empty_model(),
                 id: Some(id),
                 wrecked: false,
                 guid: Some(0xf9a29),
-                spot: None,
+                // Where it stands, headless ([`vehicle_at`]).
+                spot: Some((0xf9a29, Vec3::ZERO, 0.0)),
                 crew: Vec::new(),
                 turret: 0.0,
                 hijack_nodes: Vec::new(),
@@ -8536,7 +8645,7 @@ mod tests {
             let back = matches!(auto.goal, Some(Goal::Board(0)));
             (pressed, left, back)
         };
-        assert_eq!(played("Lift it 5 m", &[]), (false, vec![0], false));
+        assert_eq!(played("Lift it 5 m", &[], true), (false, vec![0], false));
         // Marked by the scripts, it is gone back to though she left it.
         let mark = Mark {
             target: 0xf9a29,
@@ -8547,12 +8656,110 @@ mod tests {
             mission: None,
             secondary: false,
         };
-        assert_eq!(played("Lift it 5 m", &[mark]), (false, vec![0], true));
+        assert_eq!(played("Lift it 5 m", &[mark], true), (false, vec![0], true));
+        // A load to stack keeps her in the winch's helicopter, and takes
+        // her back to it.
+        let stack = "Stack the toolbox at least 5m off the ground";
+        assert_eq!(played(stack, &[], true), (false, Vec::new(), true));
+        // Not without a winch on it.
+        assert_eq!(played(stack, &[], false), (false, vec![0], false));
         // A race is the one thing she flies for.
         assert_eq!(
-            played("Race to the checkpoint", &[]),
+            played("Race to the checkpoint", &[], true),
             (false, Vec::new(), false)
         );
+    }
+
+    // PmcCon013 (nightly 12-23, positions from its log): her prompt's mark
+    // on foot, a helicopter the scripts no longer mark parked 15 m off it.
+    // Waited by the mark, she boarded the helicopter as the vehicle standing
+    // by; seated within 15 m of the prompt she got out to take it; and out,
+    // the wait still counted, so back in at once.
+    #[test]
+    fn no_vehicle_standing_by_is_boarded_for_a_prompt_taken_on_foot() {
+        let prompt = Vec3::new(2674.6, -13.8, -967.0);
+        let reached = Vec3::new(2674.9, -13.8, -967.9);
+        let stepped_out = Vec3::new(2682.31, -13.81, -979.55);
+        let parked = Vec3::new(2673.7, -12.8, -981.7);
+        let played = |kind: &str| {
+            let mut backend = m2_render::NullBackend::new();
+            let scene = crate::scene::Scene::new(&mut backend).unwrap();
+            let mut game = Game::new(
+                scene,
+                crate::camera::FlyCamera::looking_at(Vec3::ZERO, Vec3::Z),
+            );
+            let mut spec = crate::npc::tests::tank(Default::default());
+            spec.kind = m2_engine::vehicle::HELICOPTER.to_owned();
+            let id = m2_engine::Physics::new().add_vehicle(&spec, parked, 0.0);
+            game.scene.vehicles.push(crate::scene::ParkedVehicle {
+                spec,
+                model: crate::npc::tests::empty_model(),
+                id: Some(id),
+                wrecked: false,
+                guid: Some(0xf9a29),
+                spot: Some((0xf9a29, parked, 0.0)),
+                crew: Vec::new(),
+                turret: 0.0,
+                hijack_nodes: Vec::new(),
+                door_turns: Vec::new(),
+                gun: 0.0,
+                aims: Vec::new(),
+                rolled: 0.0,
+                fake_wheels: None,
+                fired: 0,
+                mg_fired: 0,
+                mount_fired: Vec::new(),
+                damage: 0.0,
+                hit: 0.0,
+                parts: None,
+                loose: Vec::new(),
+                debris_thrown: false,
+                gone: false,
+            });
+            let mut p = Player::new(0.0, 0.0, 0.0, None);
+            p.character.position = reached;
+            p.landed = true;
+            game.on_foot = true;
+            game.scene.player = Some(p);
+            let marks = [Mark {
+                target: 0xf9910,
+                kind: kind.into(),
+                name: "PmcCon013_Target".into(),
+                at: prompt,
+                alive: true,
+                mission: None,
+                secondary: false,
+            }];
+            let objectives = ["Stack the toolbox at least 5m off the ground".to_owned()];
+            let mut auto = Autoplay::default();
+            // By the mark past `TAKE_AFTER`, nothing offered.
+            for _ in 0..(TAKE_AFTER as usize + 2) * 60 {
+                auto.step(&mut game, &marks, &objectives, &[], 1.0 / 60.0);
+            }
+            let waited = auto.goal.clone();
+            // Where the exit clips put her, the wait kept from before.
+            if let Some(p) = game.scene.player.as_mut() {
+                p.character.position = stepped_out;
+            }
+            auto.step(&mut game, &marks, &objectives, &[], 1.0 / 60.0);
+            (waited, auto.goal.clone())
+        };
+        let on_to_it = |goal: &Option<Goal>| {
+            matches!(
+                goal,
+                Some(Goal::Reach {
+                    target: 0xf9910,
+                    ..
+                })
+            )
+        };
+        let (waited, out) = played(ACTION_KIND);
+        assert!(on_to_it(&waited), "boarded for a prompt taken on foot");
+        assert!(on_to_it(&out), "back in, out of it");
+        // A mark not taken by a prompt: the vehicle standing by is hers.
+        let (waited, out) = played("objective");
+        assert!(matches!(waited, Some(Goal::Board(0))));
+        assert!(matches!(out, Some(Goal::Board(0))));
     }
 
     #[test]

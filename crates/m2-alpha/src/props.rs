@@ -1479,6 +1479,14 @@ impl Props {
             .collect()
     }
 
+    /// Where the model of `entity`, a body of its own or knocked loose
+    /// whole, has its origin now (`None`: it still stands).
+    pub fn loose_origin(&self, physics: &Physics, entity: u32) -> Option<Vec3> {
+        let body = *self.knocked.get(&entity)?.first()?;
+        let from_model = self.loose(entity)?.pieces.first()?.from_model;
+        Some((physics.debris_place(body)? * from_model).w_axis.truncate())
+    }
+
     /// What a winch's magnet might take of the props, within `reach` of
     /// `at`: those lying loose as one body of their own (from the start,
     /// knocked, or loaded on a vehicle), not standing fixed or broken

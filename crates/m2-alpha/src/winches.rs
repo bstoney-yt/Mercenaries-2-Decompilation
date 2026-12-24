@@ -183,6 +183,11 @@ impl Winches {
         Some((w.at, w.params.length))
     }
 
+    /// Whether anything hangs on `id`'s winch.
+    pub fn loaded(&self, id: VehicleId) -> bool {
+        (self.by_vehicle.get(&id)).is_some_and(|w| w.cargo.is_some() || w.held.is_some())
+    }
+
     /// The props hanging on winches: each entity, and whose winch.
     pub fn props_held(&self) -> Vec<(u32, VehicleId)> {
         (self.by_vehicle.iter())

@@ -4,8 +4,9 @@
 //! stacked as a player would. Her winch button is pressed
 //! through her intent, as the keys and the pad press it; the magnet does
 //! the rest. The helicopter itself is moved along a set path, and a block
-//! of [`BLOCK`] m is put up for the toolbox to be stacked on, since the
-//! autoplay can't fly a load yet. Before that the container beside it
+//! of [`BLOCK`] m is put up for the toolbox to be stacked on: a check of
+//! the winch alone. The autoplay flies a load by its keys
+//! ([`crate::winch_lift`]). Before that the container beside it
 //! (47,960 kg) is hooked the same way and lifted by the helicopter's own
 //! climb, the key held as a player holds it: it must stay over
 //! [`LIFTED`] m up for [`HELD`] s. The contract's own script then judges
