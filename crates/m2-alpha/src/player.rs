@@ -3937,10 +3937,8 @@ mod tests {
         assert_eq!(p.sticky_yaw(0.0, 0.0, false, 1.0 / 60.0), 0.0);
     }
 
-    #[test]
-    fn a_tank_camera_turns_above_the_turret_and_follows_the_aim() {
-        use m2_engine::tuning::TankCamera;
-        let mut spec = VehicleSpec {
+    fn tank_spec() -> VehicleSpec {
+        VehicleSpec {
             model: 1,
             kind: "tank".into(),
             label: "amx30".into(),
@@ -3985,7 +3983,13 @@ mod tests {
             gun_body: None,
             wreck: None,
             tuning: Default::default(),
-        };
+        }
+    }
+
+    #[test]
+    fn a_tank_camera_turns_above_the_turret_and_follows_the_aim() {
+        use m2_engine::tuning::TankCamera;
+        let mut spec = tank_spec();
         let plain = ChaseRig::of(&spec);
         assert_eq!(plain.pivot, Vec3::Y * 2.0);
         assert!(plain.follows_aim, "a tank's camera stays on the aim");
@@ -4199,6 +4203,102 @@ mod tests {
         assert!((at.y - 10.0).abs() < 0.05, "{at}");
         let (at, _, done) = run(true);
         assert!(done && at.z < 0.9 - 0.1 - 0.35, "the wall stops her: {at}");
+    }
+
+    /// A tank on a floor 10 m up with nothing under it, tipped to rise
+    /// `slope` radians ahead, its camera run as the game runs it each
+    /// frame: still for half a second, then the view turned by `look`
+    /// radians in one frame and held for two seconds. `drawn` is whether she
+    /// is drawn in her seat: a driver under a hatch is not. Returns each
+    /// frame's
+    /// eye height over the floor's plane, and the pull. The camera's
+    /// numbers are made up for the test.
+    fn tank_camera_over_a_floor(drawn: bool, slope: f32, look: f32) -> Vec<(f32, f32)> {
+        use m2_engine::tuning::TankCamera;
+        let mut spec = tank_spec();
+        spec.tuning.camera = Some(TankCamera {
+            distance: 11.5,
+            height: 1.4,
+            pitch: -0.15,
+            pitch_range: (-0.4, 0.45),
+            look: None,
+        });
+        let turn = Quat::from_rotation_x(-slope);
+        let origin = Vec3::new(0.0, 10.0, 0.0);
+        let h = 100.0;
+        let v = [
+            Vec3::new(-h, 0.0, -h),
+            Vec3::new(h, 0.0, -h),
+            Vec3::new(h, 0.0, h),
+            Vec3::new(-h, 0.0, h),
+        ];
+        let mut physics = Physics::new();
+        physics.add_static(
+            StaticKey::Cell(1),
+            &CollisionShape::mesh(&v, &[[0, 1, 2], [0, 2, 3]]).unwrap(),
+            origin,
+            turn,
+        );
+        let id = physics.add_vehicle_turned(&spec, origin, turn);
+        physics.step(1.0 / 60.0);
+        // Held where it was put, on the floor.
+        let at = Mat4::from_rotation_translation(turn, origin);
+        let rig = ChaseRig::of(&spec);
+        let up = turn * Vec3::Y;
+        let mut p = Player::new(0.0, 0.0, 0.0, None);
+        p.seated = drawn;
+        (0..150)
+            .map(|frame| {
+                p.chase(
+                    at,
+                    rig,
+                    Vec2::new(0.0, if frame == 30 { look } else { 0.0 }),
+                    Vec3::ZERO,
+                    ChaseDrive::default(),
+                    1.0 / 60.0,
+                );
+                p.keep_chase_clear(&physics, id, spec.bounds, true, 1.0 / 60.0);
+                ((p.eye() - origin).dot(up), p.chase_pull)
+            })
+            .collect()
+    }
+
+    /// The known dip (issue 1550): looking up swings the eye under the
+    /// floor at once, and the 360's eased pull-in (0.875 kept a sixtieth,
+    /// 0x82DE8C24) brings it back over some frames. The easing is kept, so
+    /// this pins the dip rather than forbidding it. With her drawn in her
+    /// seat (the clearance sweeps from over her) and hidden under a hatch
+    /// (from the tank's box).
+    #[test]
+    fn a_tank_camera_dips_under_a_thin_floor_while_it_eases_in() {
+        for drawn in [true, false] {
+            let run = tank_camera_over_a_floor(drawn, 0.0, 1.0);
+            assert!(run[..30].iter().all(|f| f.0 > 0.0 && f.1 == 0.0));
+            assert_dips_and_comes_back(&run);
+        }
+    }
+
+    /// Under by more than a metre as she looks up, still under by more
+    /// than 0.2 m 0.2 s later, over it (to a centimetre) after about a
+    /// third of a second, and staying there.
+    fn assert_dips_and_comes_back(run: &[(f32, f32)]) {
+        assert!(run[30].0 < -1.0, "{:?}", run[30]);
+        assert!(run[42].0 < -0.2, "{:?}", run[42]);
+        let back = 30 + run[30..].iter().position(|f| f.0 > -0.01).unwrap();
+        assert!((48..=52).contains(&back), "{back}");
+        assert!(run[back..].iter().all(|f| f.0 > -0.01));
+    }
+
+    /// On a slope with the ground behind the tank falling away, the camera
+    /// stays over it with nothing to pull it in; looking up, it dips under
+    /// the ground as on the flat floor, then comes back over it.
+    #[test]
+    fn a_tank_camera_dips_and_comes_back_on_a_slope() {
+        for drawn in [true, false] {
+            let level = tank_camera_over_a_floor(drawn, 0.2, 0.0);
+            assert!(level.iter().all(|f| f.0 > 0.0 && f.1 == 0.0), "{level:?}");
+            assert_dips_and_comes_back(&tank_camera_over_a_floor(drawn, 0.2, 1.0));
+        }
     }
 
     fn ground() -> Physics {
