@@ -1574,6 +1574,46 @@ and what their materials hold, is not known. No game code was changed.
 8. **Risk:** A change to draw order or to the cut-out pick reaches every
    model; check foliage, fences, roads and vehicle glass.
 
+### R2
+
+**Plain white-grey streets and ground** · Unknown pending investigation · P1
+
+Seen in play on 2026-12-24 (native Linux build 7e3e0886): a city street and
+its pavements by the UP HQ, the ground under its gate and nearby hills drew
+white-grey with no texture, from a straight edge, while buildings, trees and
+grass looked normal. One code path that leaves ground untextured was found
+and corrected. It is **not shown** to be what was seen.
+
+1. **Original:** *Inferred.* A resource is let go only when no request holds
+   it (`ResMgr_Release` 0x82846D48), so ground still to be shown keeps its
+   textures.
+2. **Ours:** The loader sends each texture once and only the world's own
+   frees were passed back to it (`crates/m2-engine/src/stream.rs`, `Loader`,
+   `give_back`, `free_unseen_models`). Props free through the same
+   `MaterialCache` without telling it (`crates/m2-alpha/src/props.rs`,
+   `free_far_models`). Models asked for a missing texture again; terrain
+   and scatter did not, so a road or pavement piece was put up plain grey
+   (0.6, `crates/m2-engine/src/model.rs`, `material_biased`). Both now
+   do (`read_again_if_freed`).
+3. **Difference:** Grey roads and pavements until their cells drop. Ground
+   without its colour map draws olive (0.32, 0.42, 0.22), not white, so
+   this path does not explain white hills unless what was seen there was
+   road or pavement pieces.
+4. **Likely cause:** Not known for what was seen. The session log has props
+   freeing 1646 textures when the player was moved away for a briefing; it
+   does not say which.
+5. **Evidence available:** The session log; synthetic tests of the path.
+6. **Correction:** Done for the path above. If it is seen again, the log
+   names the piece and texture (`draws without textures`), or says nothing,
+   which rules out a texture missing when the cell was put up. Then run with
+   `M2_TINT_UNTEXTURED=1` and `M2_LOG_TERRAIN=<cell>`.
+7. **Verification:**
+   `a_cell_waits_for_a_texture_freed_since_the_loader_sent_it` and two
+   related tests. In play: the street by the UP HQ before and after a
+   briefing, and after driving away and back.
+8. **Risk:** A cell or scatter that lost a texture is read a second time, so
+   its ground and collision arrive one read later.
+
 ## Still invented (2026-12-01, refreshed 2026-12-08)
 
 One line per stand-in that is on `main` or in an open PR, with the PR that

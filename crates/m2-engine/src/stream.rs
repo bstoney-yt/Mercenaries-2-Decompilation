@@ -1781,6 +1781,12 @@ impl World {
             match l {
                 Loaded::Texture(hash, t) => materials.add_texture(backend, hash, t.as_ref())?,
                 Loaded::Terrain(request, mesh) => {
+                    if let Ok(m) = &mesh {
+                        let drawn = m.surfaces.iter().flat_map(TerrainSurface::textures);
+                        if self.read_again_if_freed(materials, request, drawn.map(|t| t.0)) {
+                            continue;
+                        }
+                    }
                     self.in_flight.remove(&request);
                     let collision = mesh
                         .as_ref()
@@ -1794,6 +1800,7 @@ impl World {
                             | Request::Scatter(h)) = request;
                             let gpu = self.upload_terrain(backend, materials, &m)?;
                             log_terrain(h, &m, &gpu, materials);
+                            log_untextured(h, &m, materials);
                             Slot::Ready(gpu)
                         }
                         Ok(_) => Slot::Failed,
@@ -1976,7 +1983,21 @@ impl World {
                     self.models.insert(hash, slot);
                 }
                 Loaded::Scatter(cell, found) => {
-                    self.in_flight.remove(&Request::Scatter(cell));
+                    let request = Request::Scatter(cell);
+                    if let Ok(s) = &found {
+                        let drawn = s
+                            .meshes
+                            .iter()
+                            .filter(|m| m.material.flags & flags::HIDDEN == 0);
+                        if self.read_again_if_freed(
+                            materials,
+                            request,
+                            drawn.filter_map(|m| m.texture()),
+                        ) {
+                            continue;
+                        }
+                    }
+                    self.in_flight.remove(&request);
                     let slot = match found {
                         Ok(s) if !s.meshes.is_empty() => {
                             let mut clumps = Vec::with_capacity(s.meshes.len());
@@ -2097,6 +2118,43 @@ impl World {
             .sum();
         self.stats.failed = failed(&self.tiles) + failed(&self.cells) + failed(&self.models);
         Ok(())
+    }
+
+    /// Whether `request`'s load, drawing with `textures`, is to be left
+    /// because one of them isn't in `materials`. The loader sends each
+    /// texture once and only the world's own frees are passed back to it,
+    /// so one freed by another holder (a prop's or a vehicle's model), or
+    /// while this load was on its way, didn't come with it, and ground put
+    /// up without it stays plain grey. The loader is told to send it again,
+    /// and asked for the load again if it is still wanted.
+    fn read_again_if_freed(
+        &mut self,
+        materials: &MaterialCache,
+        request: Request,
+        textures: impl Iterator<Item = u32>,
+    ) -> bool {
+        let mut missing: Vec<u32> = textures.filter(|&t| !materials.has_texture(t)).collect();
+        if missing.is_empty() {
+            return false;
+        }
+        missing.sort_unstable();
+        missing.dedup();
+        self.loader.forget_textures(&missing);
+        let wanted = match request {
+            Request::Cell(h) => matches!(self.cells.get(&h), Some(Slot::Loading)),
+            Request::Tile(h) => matches!(self.tiles.get(&h), Some(Slot::Loading)),
+            Request::Scatter(h) => matches!(self.scatter.get(&h), Some(Slot::Loading)),
+            Request::Model(h) => matches!(self.models.get(&h), Some(Slot::Loading)),
+        };
+        if wanted {
+            eprintln!(
+                "stream: {request:08x?}: textures {missing:08x?} were freed since they were sent; reading it again"
+            );
+            self.loader.request(request);
+        } else {
+            self.in_flight.remove(&request);
+        }
+        true
     }
 
     fn upload_terrain(
@@ -2900,6 +2958,36 @@ fn tiles_under() -> bool {
     *UNDER.get_or_init(|| std::env::var_os("M2_TILES_UNDER").is_some())
 }
 
+/// Names each piece of cell or tile `hash` drawn without one of its
+/// textures (one that could not be read), so a plain patch of ground seen
+/// in play can be found in the log.
+fn log_untextured(hash: u32, mesh: &TerrainMesh, materials: &MaterialCache) {
+    for (i, surface) in mesh.surfaces.iter().enumerate() {
+        let (what, wanted) = match surface {
+            TerrainSurface::Surface(m) if m.flags & flags::HIDDEN != 0 => continue,
+            // Its base colour; the other maps don't turn it grey.
+            TerrainSurface::Surface(m) => (
+                format!("road or pavement material {:08x}", m.name_hash),
+                m.textures.iter().take(1).copied().collect::<Vec<_>>(),
+            ),
+            TerrainSurface::Ground { .. } => (
+                "ground".to_owned(),
+                surface.textures().iter().map(|t| t.0).collect(),
+            ),
+        };
+        let missing: Vec<u32> = wanted
+            .into_iter()
+            .filter(|&t| t != 0 && materials.texture(t).is_none())
+            .collect();
+        if !missing.is_empty() {
+            eprintln!(
+                "terrain {hash:08x} at [{:.0}, {:.0}]: piece {i} ({what}) draws without textures {missing:08x?}",
+                mesh.origin.x, mesh.origin.z
+            );
+        }
+    }
+}
+
 /// With `M2_LOG_TERRAIN=<hex hash>,...`, prints what a cell or tile
 /// draws: each range's surface, material, whether it blends, triangles and
 /// height span.
@@ -3389,6 +3477,233 @@ mod tests {
         assert_eq!(frames, 81);
     }
     use super::*;
+    use m2_render::null::NullBackend;
+
+    /// A world with nothing on the island, its loader thread played by the
+    /// test: what it asks for comes out of the receiver, and what is sent
+    /// into the sender arrives.
+    fn bare_world(
+        backend: &mut NullBackend,
+        materials: &mut MaterialCache,
+    ) -> (World, Receiver<Request>, Sender<Loaded>) {
+        let (ask, asked) = channel();
+        let (send, results) = channel();
+        let loader = Loader {
+            sent_textures: Arc::default(),
+            requests: Some(ask),
+            results,
+            thread: None,
+        };
+        let sea = sea_plane(backend, materials, -36.0, None).unwrap();
+        let world = World {
+            hide_grass: false,
+            bodies_on: true,
+            as_body: Default::default(),
+            to_raise: Vec::new(),
+            model_asked: HashMap::new(),
+            models_asked: 0,
+            next_model: 0,
+            held_models: Vec::new(),
+            index: Arc::default(),
+            settings: WorldSettings::default(),
+            loader,
+            pending: Vec::new(),
+            in_flight: HashSet::new(),
+            read_keys: HashMap::new(),
+            read_order: Default::default(),
+            flight_bytes: HashMap::new(),
+            reads_started: [0; 5],
+            model_band: FastMap::default(),
+            model_wanted: Vec::new(),
+            scanned_at: None,
+            scan_wait: 0,
+            reads_total: 0,
+            reads_logged: std::time::Instant::now(),
+            tiles: HashMap::new(),
+            cells: HashMap::new(),
+            models: FastMap::default(),
+            model_seen: FastMap::default(),
+            collided: HashSet::new(),
+            scatter: HashMap::new(),
+            far_trees: Vec::new(),
+            tree_cells: FastMap::default(),
+            objects: FastMap::default(),
+            by_model: HashMap::new(),
+            by_entity: HashMap::new(),
+            terrain_materials: HashMap::new(),
+            sea,
+            inland: None,
+            cloud_noise: None,
+            sun_flare: None,
+            screen_rain: None,
+            stats: WorldStats::default(),
+            destroyed: HashSet::new(),
+            loose: HashMap::new(),
+            knocked: FastMap::default(),
+            taken: FastSet::default(),
+            felled: HashSet::new(),
+            member_of: HashMap::new(),
+            member_object: HashMap::new(),
+            physics: Physics::new(),
+            foliage_logged: std::time::Instant::now(),
+            hidden: FastSet::default(),
+        };
+        (world, asked, send)
+    }
+
+    fn plain_texture() -> crate::assets::DecodedTexture {
+        crate::assets::DecodedTexture {
+            width: 1,
+            height: 1,
+            mips: vec![vec![255; 4]],
+            alpha: false,
+            linear: false,
+            lod_bias: 0.0,
+            flags: 0,
+        }
+    }
+
+    fn road_material(texture: u32) -> m2_assets::model::Material {
+        m2_assets::model::Material {
+            name_hash: 1,
+            constants: Default::default(),
+            flags: 0,
+            textures: vec![texture],
+            technique: 0,
+            surface: 0,
+        }
+    }
+
+    /// A cell of one road piece drawn with texture `road` and one patch of
+    /// ground coloured by `ground`.
+    fn road_and_ground(road: u32, ground: u32) -> Box<TerrainMesh> {
+        Box::new(TerrainMesh {
+            vertices: vec![0; 3 * world::TERRAIN_STRIDE],
+            indices: vec![0, 1, 2],
+            surfaces: vec![
+                TerrainSurface::Surface(road_material(road)),
+                TerrainSurface::Ground {
+                    colour_map: Some(ground),
+                    detail_map: None,
+                    layers: Vec::new(),
+                },
+            ],
+            ranges: vec![(0, 3, 0), (0, 3, 1)],
+            ..TerrainMesh::default()
+        })
+    }
+
+    /// Has a prop's model alone hold `textures` as the loader has sent them,
+    /// then lets it go, as the props' far models are freed: the world is not
+    /// told.
+    fn free_as_a_prop_does(
+        world: &World,
+        backend: &mut NullBackend,
+        materials: &mut MaterialCache,
+        textures: &[u32],
+    ) {
+        for &t in textures {
+            world.loader.sent_textures.lock().unwrap().insert(t);
+            materials
+                .add_texture(backend, t, Some(&plain_texture()))
+                .unwrap();
+            let id = materials.material(backend, &road_material(t)).unwrap();
+            assert_eq!(materials.release(backend, id).unwrap(), [t]);
+        }
+    }
+
+    // The white street: a texture the loader had sent is freed by a prop's
+    // model while the cell that draws with it is being read, so the loader
+    // does not send it with the cell. The cell must not be put up without
+    // it: the texture is read again.
+    #[test]
+    fn a_cell_waits_for_a_texture_freed_since_the_loader_sent_it() {
+        let mut backend = NullBackend::new();
+        let mut materials = MaterialCache::new();
+        let (mut world, asked, send) = bare_world(&mut backend, &mut materials);
+        let request = Request::Cell(5);
+        world.cells.insert(5, Slot::Loading);
+        world.in_flight.insert(request);
+        free_as_a_prop_does(&world, &mut backend, &mut materials, &[7, 8]);
+
+        send.send(Loaded::Terrain(request, Ok(road_and_ground(7, 8))))
+            .unwrap();
+        world.receive(&mut backend, &mut materials).unwrap();
+
+        assert!(matches!(world.cells.get(&5), Some(Slot::Loading)));
+        assert!(world.in_flight.contains(&request));
+        assert_eq!(asked.try_iter().collect::<Vec<_>>(), [request]);
+        assert!(world.loader.sent_textures.lock().unwrap().is_empty());
+
+        // The loader's answer: the textures, then the cell.
+        for t in [7, 8] {
+            send.send(Loaded::Texture(t, Some(plain_texture())))
+                .unwrap();
+        }
+        send.send(Loaded::Terrain(request, Ok(road_and_ground(7, 8))))
+            .unwrap();
+        world.receive(&mut backend, &mut materials).unwrap();
+
+        let Some(Slot::Ready(cell)) = world.cells.get(&5) else {
+            panic!("the cell is not up");
+        };
+        for (&(_, _, material, _), t) in cell.ranges.iter().zip([7, 8]) {
+            let drawn = backend.material(material).texture;
+            assert!(drawn.is_some());
+            assert_eq!(drawn, materials.texture(t).map(|t| t.0));
+        }
+        assert!(!world.in_flight.contains(&request));
+    }
+
+    // A tile is asked for outside the reads in flight, and a cell dropped
+    // while it was read is not asked for again.
+    #[test]
+    fn only_wanted_ground_is_read_again_for_a_freed_texture() {
+        let mut backend = NullBackend::new();
+        let mut materials = MaterialCache::new();
+        let (mut world, asked, send) = bare_world(&mut backend, &mut materials);
+        world.tiles.insert(3, Slot::Loading);
+        world.in_flight.insert(Request::Cell(5));
+        free_as_a_prop_does(&world, &mut backend, &mut materials, &[7, 8]);
+
+        send.send(Loaded::Terrain(Request::Cell(5), Ok(road_and_ground(7, 8))))
+            .unwrap();
+        send.send(Loaded::Terrain(Request::Tile(3), Ok(road_and_ground(7, 8))))
+            .unwrap();
+        world.receive(&mut backend, &mut materials).unwrap();
+
+        assert_eq!(asked.try_iter().collect::<Vec<_>>(), [Request::Tile(3)]);
+        assert!(!world.cells.contains_key(&5));
+        assert!(world.in_flight.is_empty());
+        assert!(matches!(world.tiles.get(&3), Some(Slot::Loading)));
+    }
+
+    #[test]
+    fn scatter_waits_for_a_texture_freed_since_the_loader_sent_it() {
+        let mut backend = NullBackend::new();
+        let mut materials = MaterialCache::new();
+        let (mut world, asked, send) = bare_world(&mut backend, &mut materials);
+        let request = Request::Scatter(5);
+        world.scatter.insert(5, Slot::Loading);
+        world.in_flight.insert(request);
+        free_as_a_prop_does(&world, &mut backend, &mut materials, &[7]);
+
+        let found = crate::scatter::CellScatter {
+            meshes: vec![crate::scatter::ClumpMesh {
+                vertices: vec![0; 3 * world::SIMPLE_STRIDE],
+                indices: vec![0, 1, 2],
+                material: road_material(7),
+                fade: [0.0; 2],
+                instances: vec![Mat4::IDENTITY],
+            }],
+        };
+        send.send(Loaded::Scatter(5, Ok(found))).unwrap();
+        world.receive(&mut backend, &mut materials).unwrap();
+
+        assert!(matches!(world.scatter.get(&5), Some(Slot::Loading)));
+        assert_eq!(asked.try_iter().collect::<Vec<_>>(), [request]);
+        assert!(world.loader.sent_textures.lock().unwrap().is_empty());
+    }
 
     // What is a loose body is found where it lies now, by the piece's
     // place and the object's size.
