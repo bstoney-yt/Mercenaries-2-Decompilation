@@ -242,6 +242,11 @@ think, for a helicopter mind with a goal:
      above it, within **30 m** across the ground, and the predicted
      landing is within **15 m**.
 
+**Turning as it comes in.** The port's hover drop holds its heading once
+within its arrival radius, and the drop on the move within 10 m
+(**Invented**, 2026-12-24: without it the last turn stays set and it
+spins; GAPS.md). Whether `HeliDeliver` sends a yaw there is not traced.
+
 **Pickup** (`TaskHeliPickup_Think` 0x822AFF88, re-read in round 65).
 Traced:
 

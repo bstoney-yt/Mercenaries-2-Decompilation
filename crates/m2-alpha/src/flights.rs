@@ -23,7 +23,7 @@
 use std::collections::HashMap;
 
 use m2_assets::vehicle::Rotor;
-use m2_engine::heli_pilot::{HeliPilot, Landing, PickUp, Sight, Slung};
+use m2_engine::heli_pilot::{HeliPilot, Landing, PickUp, PilotStick, Sight, Slung};
 use m2_engine::tuning::PilotTuning;
 use m2_engine::{
     CollisionShape, DebrisId, GpuModel, LoosePiece, Physics, StaticKey, VehicleId, VehicleSpec,
@@ -1575,7 +1575,6 @@ impl Flights {
                 if f.phase == Phase::Inbound
                     && (f.clock / every).floor() != ((f.clock - dt) / every).floor()
                 {
-                    let load = pilot.load;
                     let met = pilot.swept.map(|(o, turn, half, way, max, made)| {
                         let what = physics
                             .cast_box_pilot_met(o, turn, half, way, max, Some(id))
@@ -1590,18 +1589,10 @@ impl Flights {
                         pilot.steer_climb
                     );
                     eprintln!(
-                        "delivery: {} at {:.1} {:.1} s in, v {:.1}, {:.1} m across from {:.1}; load {:?} ({:.1} across), clearance {:.1}, careless {}, stick {:?}",
-                        f.pilot,
-                        f.at,
-                        f.clock,
-                        velocity,
-                        (f.to - f.at).with_y(0.0).length(),
-                        f.to,
-                        load.map(|l| l.at),
-                        load.map_or(f32::NAN, |l| (f.to - l.at).with_y(0.0).length()),
-                        pilot.clearance,
-                        f.careless,
-                        stick
+                        "{}",
+                        way_line(
+                            f.pilot, f.at, f.clock, velocity, f.to, f.careless, pilot, stick
+                        )
                     );
                 }
                 let late = f.clock > INBOUND_LONGEST && f.phase == Phase::Inbound;
@@ -2138,6 +2129,32 @@ impl Flights {
 }
 
 /// An angle in -π..π.
+/// A delivery's line on its way, for a play test's log: where it is and
+/// how fast, its pilot's goal (`to`) and load, the way it heads (degrees,
+/// 0 along +z, 90 along +x; read over successive lines, whether it turns
+/// on itself) and its stick.
+#[allow(clippy::too_many_arguments)]
+fn way_line(
+    number: u32,
+    at: Vec3,
+    clock: f32,
+    velocity: Vec3,
+    to: Vec3,
+    careless: bool,
+    pilot: &HeliPilot,
+    stick: PilotStick,
+) -> String {
+    let across = |p: Vec3| (to - p).with_y(0.0).length();
+    format!(
+        "delivery: {number} at {at:.1} {clock:.1} s in, v {velocity:.1}, {:.1} m across from {to:.1}; load {:?} ({:.1} across), clearance {:.1}, careless {careless}, heading {:.0}, stick {stick:?}",
+        across(at),
+        pilot.load.map(|l| l.at),
+        pilot.load.map_or(f32::NAN, |l| across(l.at)),
+        pilot.clearance,
+        pilot.heading.to_degrees(),
+    )
+}
+
 fn wrap(a: f32) -> f32 {
     let tau = std::f32::consts::TAU;
     (a + std::f32::consts::PI).rem_euclid(tau) - std::f32::consts::PI
@@ -3091,6 +3108,39 @@ mod tests {
         });
         assert_eq!(first.map(|p| p.from), Some(0));
         assert_eq!(seen.get(), MOST_IN_REACH);
+    }
+
+    // The play test reads the goal, the heading and the stick from it.
+    #[test]
+    fn a_delivery_s_line_has_its_goal_heading_and_stick() {
+        let mut pilot = HeliPilot::new(
+            PilotTuning::DEFAULT,
+            &m2_engine::tuning::FlightTuning::DEFAULT,
+        );
+        let turn = Quat::from_rotation_y(std::f32::consts::FRAC_PI_2);
+        pilot.sense(Vec3::new(1.0, 20.0, 2.0), turn, Vec3::ZERO, Some(0.0), 0.1);
+        let stick = PilotStick {
+            yaw: -0.75,
+            ..PilotStick::default()
+        };
+        let line = way_line(
+            7,
+            pilot.at,
+            3.0,
+            Vec3::ZERO,
+            Vec3::new(1.0, 0.0, 12.0),
+            false,
+            &pilot,
+            stick,
+        );
+        assert!(line.starts_with("delivery: 7 at "), "{line}");
+        for part in [
+            "10.0 m across from [1.0, 0.0, 12.0]",
+            "careless false, heading 90, stick PilotStick",
+            "yaw: -0.75",
+        ] {
+            assert!(line.contains(part), "{part}: {line}");
+        }
     }
 
     #[test]

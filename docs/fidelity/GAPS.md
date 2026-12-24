@@ -1711,6 +1711,40 @@ only a player's character.
 - (The load stick scale, `carry_scale`, in the same PR is from the 360 code: 0x822BCDC8 +0xC4.)
 - **Not ported, a careful drop's steadiness (2026-12-15):** the 360 brings its winch over the point, not the load, and lets go only while the load hangs steady: under 4 m/s against the helicopter and within 2 m of the winch across (0x822AFA18, 0x822BCDC8's flag 0x04; `heli_pilot.rs` `Slung`). The port brings the load over the point and lets go whatever its swing. Tried headless with the UH1 and a Listening Post (2.3 m tall, 5 m of cable) at OilCon002's post B: by the 360's rule the post touches the ground first, drags behind the winch and was never let go in 7 to 10 runs of 12; by the port's, 12 of 12 let go and rest 1.0 to 1.3 m off. Why the 360's doesn't stick (its load's contact with the ground or its chain's solver) is open.
 
+**A delivery spinning as it comes in (2026-12-24)**: Brendan saw VzaCon001's
+jeep delivery (build-20261224-f7e9276) fly erratically and still drop the
+jeep. What he saw is **not confirmed**: its start and drop type are not
+known. Headless, with stand-ins for the Alouette and the jeep:
+- **Spin near the point, fixed by an invented rule.** The final fly call of
+  a careful drop (and a careless one within 10 m) sends no turn, and a
+  stick message holds until the next, so the last turn of flying round
+  stayed set. It now holds its heading there, as the 360's pickup does in
+  the same place (0x822AFF88). Whether `HeliDeliver` (0x822AFA18) holds one,
+  or lets its sticks go first, is not traced. Only starts 20 to 70 m out
+  spun; from 150 and 300 m none did, before or after. The delivery's
+  periodic log line now has the heading, to tell in play. Tests
+  `coming_in_it_does_not_keep_an_old_turn`,
+  `a_careful_drop_does_not_spin_over_the_point`.
+- **Still open: chasing a swinging load.** A careful drop brings the load
+  over the point (the 360 brings the winch, below), so it can follow the
+  swing until the late release at 180 s. **With the heading hold alone some
+  starts that let go before no longer do** (16 of 240; 6 others now do; the
+  spin used to fling some loads into reach). Draft PR 1679 (steers by the
+  winch) cures this.
+
+The 240 careful-drop starts of `sweep_of_delivery_starts` (ignored test in
+`physics/delivery_tests.rs`: 24 headings, 20 to 300 m, 2 heights). The PR
+1679 columns are the same sweep on that branch with `pilot.winch` set to
+the helicopter's middle and `under` by `hangs_steady` in `fly_from`:
+
+| | before | heading hold | PR 1679 | PR 1679 and hold |
+|---|---|---|---|---|
+| never let go in 180 s | 41 | 51 | 0 | 0 |
+| turned over 90° within 7 m | 73 | 53 | 38 | 0 |
+| worst turn, degrees | 9453 | 899 | 444 | 49 |
+
+All 240 careless starts let go in each of the four.
+
 **The player's winch (2026-12-15)**:
 - A prop that breaks apart but whose intact body has mass (containers, barricades, PmcCon013's toolbox: 114 models, 5,188 placed in the state layers) stands fixed until it breaks, except near a helicopter's hook, where it becomes a sleeping body (`props.rs` `free_whole`). The 360 makes every such body a moving one from the start (0x8216A410), so cars and blasts still meet them as fixed here.
 - Invented (`physics/winch_cable.rs`): a rope from the winch to the load's attach point, as long as the links out, carries the load, and after each step next links are put back within their spacing (`space_links`). Stand-ins for Havok's chain solver (0x82637760), which Rapier lacks; neither has a strength to tune. The stretch test (0x82198308) is the 360's, unchanged.
