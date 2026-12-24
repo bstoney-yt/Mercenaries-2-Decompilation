@@ -1458,6 +1458,60 @@ own bold and italic face, so the text needs no per-run style.
    so check every movie's screenshot at the five resolutions for changed
    line breaks.
 
+## Rendering
+
+### R1
+
+**Distant roads draw white** (issue 1646) · Unknown pending investigation
+· P2
+
+Reported from play on 2026-12-17, with no place or recording time.
+**Cause not found** (2026-12-23): it was looked for without the game's
+data, and no game code changed. Line numbers are `main` at `2eceef15`.
+
+1. **Original:** *Unknown.* The roads keep their surface's look. The 360
+   has a road renderer of its own (`RoadRend_Draw` 0x821FBED0, shaders
+   `PgRoadVP` and `PgRoadShadowVP`), named but not read.
+2. **Ours:** Within `detail_radius` (1,000 m, invented,
+   `crates/m2-engine/src/stream.rs:473`), a road piece in a cell's mesh is
+   a `TerrainSurface::Surface` (`world.rs:3997` to `:4021`) drawn with
+   `overlay_material` (`stream.rs:2094`). Beyond it, the low-resolution
+   tile draws the first material's first texture over every range, at
+   island-wide coordinates (`world.rs:4132` to `:4153`).
+3. **Difference:** Roads far off look white.
+4. **Likely cause:** Not established. Candidates:
+   - **A road piece without its texture.** The material then takes a flat
+     (0.6, 0.6, 0.6) (`model.rs:723` to `:727`, invented), which an unlit
+     headless frame shows as 203 of 255. One way in: the loader thread
+     sends each texture once (`stream.rs:155`). A texture freed while a
+     cell that needs it waits to upload stays missing. Models are checked
+     for this and asked again (`stream.rs:1821` to `:1834`); terrain is
+     not (`stream.rs:1766` to `:1781`). Against it: the cells around share
+     road textures, so their holds seldom reach 0, and such a road stays
+     pale up close until its cell unloads.
+   - **The low-resolution tiles.** How many materials the data's tiles
+     carry, and what the island map holds under a road, haven't been
+     looked at here.
+   - **Highlight or reflection at a low angle** (`m2-render`
+     `gpu/shader.rs:1058` to `:1083`). It depends on the road materials'
+     constants and maps.
+   - **Ruled out on a synthetic texture:** mip generation and sampling. A
+     dark 1024×256 speckle, chain from `generate_mips`, drawn unlit
+     through an overlay material, read 56 of 255 at 3, 10, 40 and 90 m.
+     This says nothing of the data's own road textures or lit materials.
+5. **Evidence available:** Needs the PC: a screenshot and position;
+   whether the road stays white when she reaches it, and whether it is
+   past 1,000 m; `M2_LOG_TERRAIN=<cell or tile hash>` for what it draws,
+   `M2_MATERIAL_DUMP=<hash>` for a road material, and any `texture ...`
+   errors in the log; the low-resolution tiles' materials
+   (`m2-assets` `examples/materials.rs`).
+6. **Correction:** After the cause is known. The terrain texture check of
+   item 4 is a defect on its own reading, whatever draws these roads.
+7. **Verification:** The same view before and after, and a test of the
+   cause found.
+8. **Risk:** Texture loading is shared by everything drawn; draft PR 1637
+   changes its mip levels.
+
 ## AI
 
 ### I1
