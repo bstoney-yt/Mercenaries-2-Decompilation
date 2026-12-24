@@ -6680,7 +6680,25 @@ fn hold_goods_on_beds(
             mass: v.spec.mass,
             sound: 0,
         };
-        for e in standing_in_box(physics, props, place, v.model.bounds) {
+        let mut near = standing_in_box(physics, props, place, v.model.bounds);
+        // Goods that came in as bodies of their own too, or its hull's
+        // first step throws them out from under itself (issue 1642). Not
+        // for a vehicle going, which runs into what is in its way.
+        if physics.vehicle_velocity_before(id).length() < KNOCK_SPEED {
+            let (lo, hi) = v.model.bounds;
+            for e in props.bodies_standing_near(
+                physics,
+                place.transform_point3((lo + hi) * 0.5),
+                (hi - lo).length() * 0.5,
+            ) {
+                if on_bed(props, &standing, *b, e) && props.unbody_on_bed(physics, e) {
+                    near.push(e);
+                }
+            }
+        }
+        near.sort_unstable();
+        near.dedup();
+        for e in near {
             if props.is_cargo(e) || !on_bed(props, &standing, *b, e) {
                 continue;
             }
@@ -10035,6 +10053,79 @@ mod tests {
         assert!(!physics.has_static(StaticKey::Entity(1)));
         assert!(physics.has_static(StaticKey::Entity(2)));
         assert!(physics.has_static(StaticKey::Entity(3)));
+    }
+
+    // Goods that came in as bodies of their own before their vehicle
+    // (issue 1642) give them up as it is placed, where they were authored:
+    // left in play, its hull threw them out from under itself and they
+    // rode from there.
+    #[test]
+    fn body_goods_on_a_placed_vehicles_bed_stay_where_they_were_authored() {
+        use m2_engine::{CollisionShape, StaticKey};
+        use m2_math::glam::{Quat, Vec3};
+        let mut physics = m2_engine::Physics::new();
+        let ground = CollisionShape::cuboid(Vec3::new(50.0, 0.5, 50.0));
+        physics.add_static(
+            StaticKey::Cell(1),
+            &ground,
+            Vec3::new(0.0, -0.5, 0.0),
+            Quat::IDENTITY,
+        );
+        physics.step(1.0 / 60.0);
+        // On its bed, inside its hull: there before the vehicle is.
+        let authored = Vec3::new(0.3, 1.2, -1.0);
+        let mut props = Props::default();
+        props.show_body_for_test(&mut physics, 1, authored);
+        physics.step(1.0 / 60.0);
+        let mut model = crate::npc::tests::empty_model();
+        model.bounds = (Vec3::new(-1.0, 0.0, -2.5), Vec3::new(1.0, 2.0, 2.5));
+        let mut v = crate::scene::ParkedVehicle {
+            spec: crate::npc::tests::tank(m2_engine::tuning::VehicleTuning::default()),
+            model,
+            id: None,
+            wrecked: false,
+            guid: Some(0xfa056),
+            spot: None,
+            crew: Vec::new(),
+            turret: 0.0,
+            hijack_nodes: Vec::new(),
+            door_turns: Vec::new(),
+            gun: 0.0,
+            aims: Vec::new(),
+            rolled: 0.0,
+            fake_wheels: None,
+            fired: 0,
+            mg_fired: 0,
+            mount_fired: Vec::new(),
+            damage: 0.0,
+            hit: 0.0,
+            parts: None,
+            loose: Vec::new(),
+            debris_thrown: false,
+            gone: false,
+        };
+        assert!(super::place(
+            &mut physics,
+            &mut v,
+            Vec3::ZERO,
+            0.0,
+            super::Put::Authored(Quat::IDENTITY)
+        ));
+        let id = v.id.expect("placed");
+        let bed = Some(Vec3::new(0.0, 1.2, -1.0));
+        let vehicles = [v];
+        for _ in 0..60 {
+            hold_goods_on_beds(&mut physics, &mut props, &vehicles, &[bed]);
+            physics.step(1.0 / 60.0);
+        }
+        for e in props.bodies_standing_near(&physics, Vec3::ZERO, 20.0) {
+            props.follow_body(&physics, e);
+        }
+        let now = props.centre(1).expect("shown");
+        assert!(now.distance(authored) < 0.01, "moved to {now}");
+        assert!(props.load(&mut physics, 1, (0, id)));
+        let riding = props.cargo_riding_now(&physics);
+        assert!(riding[0].2.distance(authored) < 0.01, "{}", riding[0].2);
     }
 
     // A layer's parked vehicle is put as authored: where and as turned as

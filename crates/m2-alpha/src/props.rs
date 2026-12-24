@@ -1131,6 +1131,16 @@ impl Props {
             && self.fling(physics, entity, velocity, spin)
     }
 
+    /// Tests: [`show_loose_for_test`](Self::show_loose_for_test), then a
+    /// sleeping body of its own from the start, as the build queue puts up
+    /// one that comes loose whole.
+    #[cfg(test)]
+    pub(crate) fn show_body_for_test(&mut self, physics: &mut Physics, entity: u32, at: Vec3) {
+        self.show_loose_for_test(physics, entity, at);
+        physics.remove_static(StaticKey::Entity(entity));
+        self.make_body(physics, entity);
+    }
+
     /// Tests: `entity` shown at `at`, its model loaded (an empty one).
     #[cfg(test)]
     pub(crate) fn show_for_test(&mut self, entity: u32, at: Vec3) {
@@ -1192,6 +1202,25 @@ impl Props {
         }
         physics.remove_static(StaticKey::Entity(entity));
         true
+    }
+
+    /// A body of its own from the start still where it was authored gives
+    /// up its bodies, for [`hold_on_bed`](Self::hold_on_bed) to take it:
+    /// one already moved keeps them. True if it gave them up.
+    pub fn unbody_on_bed(&mut self, physics: &mut Physics, entity: u32) -> bool {
+        let unmoved = self.as_body.contains(&entity)
+            && (|| {
+                let ids = self.knocked.get(&entity)?;
+                let p = self.shown.get(&entity)?;
+                let placed = Mat4::from_rotation_translation(p.rotation, p.position);
+                let start = *self.loose(entity)?.starts(placed).first()?;
+                let now = physics.debris_place(*ids.first()?)?;
+                Some(now.w_axis.distance(start.w_axis) < 0.01)
+            })() == Some(true);
+        if unmoved {
+            self.drop_bodies(physics, entity);
+        }
+        unmoved
     }
 
     /// Puts `entity` loose on the load bed of vehicle `index` (placed as
