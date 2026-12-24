@@ -58,7 +58,7 @@ script state and reads each native's path without metatables:
 |---|---|
 | impl | The port writes a function for it. This says nothing about how faithful that function is. |
 | no-op | One of the 59 natives the 360 leaves empty; the port answers nothing too. |
-| alias | The port writes only the alias the scripts use (its own `tostring`, `import`, `Marker`). |
+| alias | The port writes only the alias the scripts use (its own `import`, `Marker`). |
 | stub | Its library is in the port, but this member is not written, so the stub metatable answers nil. |
 | missing | The library or sub-table itself is not in the port. |
 
@@ -72,10 +72,14 @@ Limits, all making the counts low, never high:
 - Calls through `import` and the other loaders are not counted, so the
   `_SYS` rows show `loader`.
 
-The status of the 15 alias rows was read from the port's source
+The status of the 14 alias rows was read from the port's source
 (`script.rs` for the loaders, `hud.rs` for `Marker`). The port's
-`tostring` is Lua's own. Open: whether `Sys.ToStringL` formats anything
-(a guid, a vector) differently.
+`tostring` is `Sys.ToStringL` (`api.rs`), with Lua's own kept as
+`_tostring`. From the 360 code (0x82344170): with no argument it gives
+`""`; a value that is not a table goes to `_tostring`; a table gives one
+line `"<key> - <value>\n"` per pair, each through `_tostring` and each
+put in front of the lines before it, or `"(empty)"`. So guids and
+vectors print as `_tostring` prints them.
 
 To run it again: build the native list as above into a TSV of path and
 address, then
@@ -89,10 +93,10 @@ cargo run --release -p m2-game --example lua_natives -- <vz.wad> <natives.tsv>
 | Library | Entry | Natives | impl | no-op | alias | stub | missing |
 |---|---|---:|---:|---:|---:|---:|---:|
 | `_SYS` | 0x82DE8680 | 6 | 0 | 0 | 6 | 0 | 0 |
-| `Sys` | 0x82DE868C | 62 | 51 | 1 | 1 | 9 | 0 |
+| `Sys` | 0x82DE868C | 62 | 52 | 1 | 0 | 9 | 0 |
 | `Pg` | 0x82DE8698 | 80 | 50 | 2 | 0 | 28 | 0 |
 | `Object` | 0x82DE86A4 | 87 | 69 | 0 | 0 | 18 | 0 |
-| `Player` | 0x82DE86B0 | 107 | 81 | 0 | 0 | 26 | 0 |
+| `Player` | 0x82DE86B0 | 107 | 82 | 0 | 0 | 25 | 0 |
 | `Event` | 0x82DE86BC | 4 | 4 | 0 | 0 | 0 | 0 |
 | `Ai` | 0x82DE86C8 | 66 | 24 | 18 | 0 | 24 | 0 |
 | `Human` | 0x82DE86D4 | 30 | 24 | 0 | 0 | 6 | 0 |
@@ -118,12 +122,12 @@ cargo run --release -p m2-game --example lua_natives -- <vz.wad> <natives.tsv>
 | `Report` | 0x82DE87C4 | 5 | 5 | 0 | 0 | 0 | 0 |
 | `Disguise` | 0x82DE87D0 | 1 | 1 | 0 | 0 | 0 | 0 |
 | `FactionZone` | 0x82DE87DC | 1 | 1 | 0 | 0 | 0 | 0 |
-| **All** | | **1020** | **721** | **59** | **15** | **218** | **7** |
+| **All** | | **1020** | **723** | **59** | **14** | **217** | **7** |
 
 The scripts make 10,943 call sites to natives (loaders aside):
 
-- 8,218 reach a native the port writes;
-- 717 go through an alias the port writes (666 of them are `tostring`);
+- 8,884 reach a native the port writes (666 of them are `tostring`);
+- 51 go through an alias the port writes;
 - 1,749 reach one of the 59 natives the 360 also leaves empty (1,675 of
   them are `print`);
 - **259 call sites, to 41 natives, reach nothing.** These are the gaps,
@@ -169,7 +173,7 @@ Ranked by call sites, then by scripts.
 | 32 | `Object.AddQualityRef` | 0x82333050 | impl | 1 | 1 |
 | 33 | `Pg.AchievementIsGranted` | 0x82338E50 | impl | 1 | 1 |
 | 34 | `Pg.ResetSingletonDone` | 0x82335B80 | impl | 1 | 1 |
-| 35 | `Player.SetAvailableCostumes` | 0x8233FD00 | stub | 1 | 1 |
+| 35 | `Player.SetAvailableCostumes` | 0x8233FD00 | impl | 1 | 1 |
 | 36 | `Sys.GetShellCode` | 0x82346310 | stub | 1 | 1 |
 | 37 | `Sys.StartSingleplayer` | 0x82344850 | stub | 1 | 1 |
 | 38 | `_GuiInternal.MinimapAnimateObjectiveAlpha` | 0x823213F0 | stub | 1 | 1 |
@@ -209,8 +213,8 @@ What the ranking says:
    these four natives. Nothing is left to port. See
    [Front end and radar](#front-end-and-radar).
 4. **Front end.** `Gui.OnShellLoaded`, `Gui.FindGuiLocation`,
-   `Sys.GetShellCode`, `Sys.StartSingleplayer` and
-   `Player.SetAvailableCostumes` belong to the UI thread's front end;
+   `Sys.GetShellCode` and `Sys.StartSingleplayer` belong to the UI
+   thread's front end;
    mapped in [Front end and radar](#front-end-and-radar).
    `Pg.AchievementIsGranted` is pure logic, so it is ported
    (`ported_sys.rs`, over `AchievementAddCount`'s counters).
@@ -255,9 +259,9 @@ What the ranking says:
      pass's gradient (0x821F6D60). Its only caller is the same non-`vz`
      default light, so it keeps nothing.
 
-   Every native called in single-player play is ported. The 18 stubs
+   Every native called in single-player play is ported. The 17 stubs
    left are the 9 online natives (point 2, on purpose), the front end's
-   5 (point 4, the UI thread) and the 4 radar animations `hud.rs`
+   4 (point 4, the UI thread) and the 4 radar animations `hud.rs`
    serves one level up (point 3).
 
 ## Front end and radar
@@ -271,8 +275,8 @@ Traced unless marked. Who calls each native is from the scripts.
 | `Gui.FindGuiLocation(owner, guid)` | 0x8231ABA8 | `MrxGuiSatellite`, `MrxGuiTutorial` | The object's place on screen in 640 by 480 units, or nothing when it is off the owner's view. The place is the object's position, raised 1 m for one kind of object (component 0xAD431BF0), else the middle of its bounding box. The view is the second player's when the owner's player slot is the second | none |
 | `Sys.GetShellCode()` | 0x82346310 | `MrxGuiShell` (build number box) | A hex code made from a checksum (0x82446968, seed 0x15F119BE, 0x12D bytes) folded to 16 bits, a profile byte (+0xCD) and a flag (0x82B7C952). The shell spaces its first characters out and shows them; with no answer it shows "3 9 2 1 4 0" | none; answering nothing gives the shell's own default |
 | `Sys.StartSingleplayer(level, script)` | 0x82344850 | `MrxGuiShell` new game | Starts a single-player game (0x8220D848): online, sends the two names as net message 8; else pushes the start state (0x822119E8) and posts event 0x20BC86EA | `m2-alpha` `shell.rs` stands in |
-| `Pg.AchievementIsGranted(name, index, count)` | 0x82338E50 | `MrxAchievements` | True when `name` is given, `index` is 0 to 49 and the profile's counter `index` (+0x348C, the one `AchievementAddCount` raises) is at least `count` | none; `ported_sys.rs` already keeps the counters |
-| `Player.SetAvailableCostumes(n)` | 0x8233FD00 | not found in the listings (the costume logic in `WifPmcInterior` keeps its own count and reads `Player.GetAvailableCostumes` only on a client) | Writes `n` to the profile's options byte +0x222, which `GetAvailableCostumes` reads | none |
+| `Pg.AchievementIsGranted(name, index, count)` | 0x82338E50 | `MrxAchievements` | True when `name` is given, `index` is 0 to 49 and the profile's counter `index` (+0x348C, the one `AchievementAddCount` raises) is at least `count` | ported (`ported_sys.rs`) |
+| `Player.SetAvailableCostumes(n)` | 0x8233FD00 | not found in the listings (the costume logic in `WifPmcInterior` keeps its own count and reads `Player.GetAvailableCostumes` only on a client) | Writes `n`'s low byte to the profile's byte +0x222 (options +0x1B2), which `GetAvailableCostumes` reads | ported (`ported_sys.rs`) |
 
 ## Port checklist
 
@@ -408,7 +412,7 @@ Calls are "call sites / scripts". Libraries are in registration order.
 | `Time` | 0x82345818 | **stub** | 0 |
 | `TimeStampGetElapsed` | 0x82345438 | impl | 5 / 4 |
 | `TimeStampMark` | 0x823453C0 | impl | 3 / 2 |
-| `ToStringL` | 0x82344170 | alias | 666 / 120 |
+| `ToStringL` | 0x82344170 | impl | 666 / 120 |
 | `TutorialsEnabled` | 0x82345B88 | impl | 6 / 3 |
 | `WriteToConsole` | 0x828280B0 | no-op | 0 |
 | `YAxisInverted` | 0x82345C50 | impl | 1 / 1 |
@@ -664,7 +668,7 @@ Calls are "call sites / scripts". Libraries are in registration order.
 | `RequestPDAMapModeCancel` | 0x8233C3E8 | impl | 1 / 1 |
 | `RequestPDAMapModeExit` | 0x8233C310 | impl | 1 / 1 |
 | `SetAimMode` | 0x8233FEE0 | impl | 17 / 3 |
-| `SetAvailableCostumes` | 0x8233FD00 | **stub** | 1 / 1 |
+| `SetAvailableCostumes` | 0x8233FD00 | impl | 1 / 1 |
 | `SetBoundaryCallback` | 0x8233D798 | impl | 1 / 1 |
 | `SetCash` | 0x8233F5C0 | impl | 5 / 2 |
 | `SetCinematicMode` | 0x8233CCC0 | impl | 6 / 4 |
