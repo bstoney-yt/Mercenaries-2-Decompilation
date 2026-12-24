@@ -16793,7 +16793,10 @@ impl Running {
             );
         }
         self.pad.stick_menu = dialog;
-        self.pad.paused = self.hud.menu;
+        // Each thing [`Self::tick`] holds the world for.
+        self.pad.paused = self.hud.menu
+            || self.game.photo.is_some()
+            || self.flow.as_ref().is_some_and(flow::Flow::holds);
         // The PDA open, or the shop's store screen up (and no menu over
         // either): their movies hear the pad as the 360's GUI layer hands
         // its movies the pad, as keys ([`pad::PDA_BUTTON_KEYS`]: the

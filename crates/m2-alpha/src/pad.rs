@@ -59,8 +59,9 @@
 //! On Linux the pad is read from evdev into the same [`PadState`]
 //! ([`m2_sys::evdev`]) and rumbled through it. There the motors are asked
 //! every frame they run, so they follow the shake's curve and stop by
-//! themselves once nothing asks, and the pause menu stills them. XInput is
-//! asked only as they start and stop.
+//! themselves once nothing asks, and they rest while the world is held (the
+//! pause menu, photo mode, a movie). XInput is asked only as they start and
+//! stop.
 //!
 //! On Android there is no XInput: a controller (an Xbox pad over
 //! Bluetooth, or any the phone takes as a gamepad) arrives as window
@@ -510,7 +511,8 @@ pub struct Pad {
     pub repeat: KeyRepeat,
     /// The motors are running.
     motors: bool,
-    /// The pause menu is up (Linux's motors rest under it).
+    /// The world is held: the pause menu, photo mode or a movie (Linux's
+    /// motors rest under it).
     pub paused: bool,
     /// The joystick table, once it differs from the pad's own layout.
     pub table: Option<PadTable>,
