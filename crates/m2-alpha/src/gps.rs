@@ -78,7 +78,9 @@ impl Gps {
     /// `log`.
     pub fn step(&mut self, f: &Frame, log: &mut Vec<String>) -> Vec<Call> {
         let mut calls = Vec::new();
-        if std::mem::take(&mut self.cleared) {
+        // With no map loaded there is no line to take away: the next map
+        // starts empty.
+        if std::mem::take(&mut self.cleared) && f.map {
             calls.push(Call::Clear);
         }
         self.wait -= f.dt;
@@ -256,6 +258,12 @@ pub(crate) mod tests {
             gps.step(&frame(&g, Some((7, 1)), true), &mut log),
             [Call::Clear]
         );
+        // Cleared with the PDA shut: nothing for a map that is not there
+        // (play's log had `removeGPS on undefined`).
+        gps.set(Some(DEST));
+        gps.step(&frame(&g, None, false), &mut log);
+        gps.set(None);
+        assert!(gps.step(&frame(&g, None, false), &mut log).is_empty());
         for _ in 0..200 {
             assert!(
                 gps.step(&frame(&g, Some((7, 1)), true), &mut log)

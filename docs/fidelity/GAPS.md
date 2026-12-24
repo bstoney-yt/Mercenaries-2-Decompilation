@@ -1959,6 +1959,14 @@ radio may take over from, and the next song as one ends. Not as the 360's:
   its colour (RGBA 255, 160, 0, 255), its width (a paved road's) and its
   layer (over the roads and zones, under the objective markers). Inferred:
   the route is worked out with the PDA shut.
+- **Unexplained: a shadow over the minimap** (playtest of 2026-12-24,
+  native Linux). The disc looked nearly black, the roads dull yellow. The
+  port draws one backdrop (`global_gui_hud_radar`, black at alpha 162 by
+  the module doc's reading of a copy), so the land shows 36% of the scene,
+  as fitted to PC footage (**Approximated**). Not known: whether something
+  else is drawn over or under it, or whether it is that 36% over a dark
+  scene. The log now says (`minimap: the disc's layers:`, `minimap: the
+  backdrop`).
 - **Not ported: GPS cleared on entering the game** (#1639). The 360's
   `PlayerSlot_OnFlowState` 0x82439348 clears the destination when the game
   flow enters `InGame` or three other states ([player-slot.md](player-slot.md)).
