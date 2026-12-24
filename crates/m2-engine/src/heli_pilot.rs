@@ -706,6 +706,15 @@ impl HeliPilot {
     /// unsteady, [`UNSTEADY_HOLD`] s in all: the count is kept while it
     /// drifts out of place and back, and starts again with nothing slung.
     ///
+    /// INVENTED: coming in (and, careless, within [`CARELESS_NEAR`] m) it
+    /// holds the heading it has. Its fly call sends no turn there, and a
+    /// message holds until the next, so the last turn of flying round could
+    /// spin it until it let go (reproduced in synthetic starts near the
+    /// point; not confirmed as what was seen in play). The 360
+    /// sends this hold in its pickup's same place (0x822AFF88) and in its
+    /// hover (0x822D35A0); whether `HeliDeliver` sends one, or lets its
+    /// sticks go first, is not traced.
+    ///
     /// `careless` (the order's flag, `Ai.Deliver`'s sixth value, the
     /// scripts' `bCareless`; 0x822DC468 sets the goal's +0x3C by it) drops
     /// it on the move instead ([`deliver_careless`](Self::deliver_careless)).
@@ -745,7 +754,9 @@ impl HeliPilot {
             }
             self.held_unsteady += dt;
         }
-        (self.fly_to_from(target, 1.0, false, from), false)
+        self.fly_to_from(target, 1.0, false, from);
+        self.hold_heading(self.heading);
+        (self.stick, false)
     }
 
     /// Picks up what lies with its middle at `aim` (the task
@@ -814,7 +825,11 @@ impl HeliPilot {
         let to = (target - self.at).with_y(0.0);
         let left = to.length();
         let stick = if left <= CARELESS_NEAR {
-            self.fly_to(target, 1.0, false)
+            self.fly_to(target, 1.0, false);
+            // As coming in to a careful drop: the yaw left from turning
+            // would spin it (invented, see [`deliver`](Self::deliver)).
+            self.hold_heading(self.heading);
+            self.stick
         } else {
             let ahead = (left * CARELESS_SHARE).min(CARELESS_AHEAD);
             let aim = self.at + to / left * ahead;
@@ -1822,6 +1837,35 @@ mod tests {
         assert!(!think(&mut p, 0.0, Some(load)));
         think(&mut p, 0.0, None);
         assert_eq!(thinks(&mut p), Some(all));
+    }
+
+    // Coming in careful, or within 10 m careless, its fly call sends no
+    // turn, so a turn left from flying round must not stay set.
+    #[test]
+    fn coming_in_it_does_not_keep_an_old_turn() {
+        for careless in [false, true] {
+            let mut p = pilot();
+            p.load = Some(Slung {
+                at: Vec3::new(0.0, 5.0, -3.0),
+                below: 5.0,
+                under: true,
+                velocity: Vec3::new(5.0, 0.0, 0.0),
+                mass: 150.0,
+            });
+            let at = Vec3::new(0.0, 10.0, -3.0);
+            p.sense(at, Quat::IDENTITY, Vec3::ZERO, Some(0.0), 1.0 / 60.0);
+            p.stick.yaw = -0.75;
+            let (stick, _) = p.deliver(
+                Vec3::ZERO,
+                0.5,
+                careless,
+                6.0,
+                (3.0, 12.0),
+                &mut Open,
+                1.0 / 60.0,
+            );
+            assert_eq!(stick.yaw, 0.0, "careless {careless}: {stick:?}");
+        }
     }
 
     // A careless delivery (0x822AFA18, the order's flag) lets go on the
