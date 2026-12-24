@@ -8471,6 +8471,90 @@ impl Delivery {
 mod tests {
     use super::*;
 
+    /// PmcCon013 is her lifting a toolbox with a helicopter's winch, which
+    /// the autoplay has no way to do: seated in a helicopter with no race
+    /// on, she never presses the winch's button and gets out after
+    /// [`FLY_SEATED_FOR`]. Not for good: a mark on it sends her back.
+    /// Pins known limits of the bot (docs/pmccon013-018-autoplay.md), not
+    /// behaviour of the game.
+    #[test]
+    fn a_helicopter_that_is_not_racing_is_left_with_its_winch_unused() {
+        let played = |objective: &str, marks: &[Mark]| {
+            let mut backend = m2_render::NullBackend::new();
+            let scene = crate::scene::Scene::new(&mut backend).unwrap();
+            let mut game = Game::new(
+                scene,
+                crate::camera::FlyCamera::looking_at(Vec3::ZERO, Vec3::Z),
+            );
+            let mut spec = crate::npc::tests::tank(Default::default());
+            spec.kind = m2_engine::vehicle::HELICOPTER.to_owned();
+            // A body's id, for a mark on it to be boarded.
+            let id = m2_engine::Physics::new().add_vehicle(&spec, Vec3::ZERO, 0.0);
+            game.scene.vehicles.push(crate::scene::ParkedVehicle {
+                spec,
+                model: crate::npc::tests::empty_model(),
+                id: Some(id),
+                wrecked: false,
+                guid: Some(0xf9a29),
+                spot: None,
+                crew: Vec::new(),
+                turret: 0.0,
+                hijack_nodes: Vec::new(),
+                door_turns: Vec::new(),
+                gun: 0.0,
+                aims: Vec::new(),
+                rolled: 0.0,
+                fake_wheels: None,
+                fired: 0,
+                mg_fired: 0,
+                mount_fired: Vec::new(),
+                damage: 0.0,
+                hit: 0.0,
+                parts: None,
+                loose: Vec::new(),
+                debris_thrown: false,
+                gone: false,
+            });
+            let mut p = Player::new(0.0, 0.0, 0.0, None);
+            p.driving = Some(0);
+            p.landed = true;
+            game.on_foot = true;
+            game.scene.player = Some(p);
+            let mut auto = Autoplay::default();
+            let objectives = [objective.to_owned()];
+            let mut pressed = false;
+            for _ in 0..600 {
+                let intent = auto.step(&mut game, marks, &objectives, &[], 1.0 / 60.0);
+                pressed |= intent.trigger.next_explosive;
+            }
+            let left = auto.left_rides.clone();
+            // Out of it (the game takes the use key; not run here).
+            if let Some(p) = game.scene.player.as_mut() {
+                p.driving = None;
+            }
+            auto.step(&mut game, marks, &objectives, &[], 1.0 / 60.0);
+            let back = matches!(auto.goal, Some(Goal::Board(0)));
+            (pressed, left, back)
+        };
+        assert_eq!(played("Lift it 5 m", &[]), (false, vec![0], false));
+        // Marked by the scripts, it is gone back to though she left it.
+        let mark = Mark {
+            target: 0xf9a29,
+            kind: "objective".into(),
+            name: "PmcCon013_Copter01".into(),
+            at: Vec3::ZERO,
+            alive: true,
+            mission: None,
+            secondary: false,
+        };
+        assert_eq!(played("Lift it 5 m", &[mark]), (false, vec![0], true));
+        // A race is the one thing she flies for.
+        assert_eq!(
+            played("Race to the checkpoint", &[]),
+            (false, Vec::new(), false)
+        );
+    }
+
     #[test]
     fn no_vehicle_is_for_a_place_with_nothing_named_to_bring() {
         let to = |dest, targets| Delivery {
