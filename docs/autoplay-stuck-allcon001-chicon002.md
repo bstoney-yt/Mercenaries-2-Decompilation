@@ -40,9 +40,10 @@ A `-` means the summary lists no result for that contract that night.
 
 - **The earlier issues as proof of a shared stall.** #1130 (ChiCon002) and
   #1410 (AllCon001) both say `timeout`: the run was stopped at a 902 s wall
-  limit after 981 and 1025 s of play. That is a run cut off, not a lack of
-  progress. #1326 (AllCon001) is a different kind: the scripts cancelled
-  the contract at 487.3 s.
+  limit after 981 and 1025 s of play. A `timeout` is filed only when the
+  run was not also `stuck` (`issue_kinds`), so neither shows a stall of
+  600 s or more. Neither rules out a shorter one. #1326 (AllCon001) is a
+  different kind: the scripts cancelled the contract at 487.3 s.
 - **A shared failure history.** Apart from `timeout`, the two have failed
   in different ways (table above).
 - **An open draft PR as a known fix.** #1422 (launcher with an empty
@@ -60,19 +61,49 @@ test could only replay a guess.
 
 From the night's folder, for each of the two contracts:
 `<id>\<id>.err` (whole, about 1-2 MB), `<id>\result.json` and
-`<id>\summary.txt`. They stay private; do not commit them.
+`<id>\summary.txt`. Also the mission script log, `m2-alpha-mission.log`,
+described below. They all stay private; do not commit them.
 
-If only an extract can be sent, run this in the night's folder:
+### The mission script log
+
+What the script host keeps in its own log, script callback errors included
+(`DangerousBuilding...`, subtitle cue callbacks, the retry load), goes only
+to `m2-alpha-mission.log`, not to `<id>.err` (`MissionLink::write` in
+`crates/m2-alpha/src/mission.rs`). Without it, a script fault the two share
+may not show at all.
+
+The file is written beside the settings file, or beside the executable if
+there is none; `<id>.err` names it in its `mission log:` line. Each run
+overwrites it, and `m2-nightly` does not copy it into the night's folder, so
+the logs of the 2026-12-23 runs are probably gone. Run each contract again
+and copy the file straight away, with no other `m2-alpha` from the same
+folder running. In an empty folder:
+
+```powershell
+$exe = '<path to m2-alpha.exe>'
+$install = '<install dir>'
+foreach ($id in 'AllCon001', 'ChiCon002') {
+  Start-Process -Wait -NoNewWindow $exe -ArgumentList "--install `"$install`" --mission --autoplay --contracts 1 --mission-seconds 1500 --size 640x360 --screenshot $id.ppm --skip-to $id" -RedirectStandardError "$id.err" -RedirectStandardOutput "$id.log"
+  Copy-Item '<folder named in mission log:>\m2-alpha-mission.log' "$id-mission.log"
+}
+```
+
+A rerun is a new run: check that it stalls too before reading it as the
+night's. Send its `.err` along with its mission log.
+
+### An extract
+
+If only an extract of `<id>.err` can be sent, run this in the night's folder:
 
 ```powershell
 foreach ($id in 'AllCon001', 'ChiCon002') {
-  Select-String -Path "$id\$id.err" -Pattern '^autoplay', '^mission: marker ', '^mission: she ', '^delivery: ', '^hijack: ', '^pace: ', 'panicked at', 'attempt to ' |
+  Select-String -Path "$id\$id.err" -Pattern '^autoplay', '^accept: ', '^mission', '^scripts: ', '^delivery: ', '^hijack: ', '^pace: ', 'panicked at', 'attempt to ' |
     ForEach-Object Line | Set-Content -Encoding utf8 "$id-extract.txt"
 }
 ```
 
 The extract carries game text (objective and marker names), so it stays
-private too.
+private too. Send the mission script log whole.
 
 What answers the question, for each contract:
 
@@ -84,6 +115,8 @@ What answers the question, for each contract:
 | `autoplay <t> s: at [...], ...; closest <n> m, ...; <n> hops...` (every 15 s) | where the bot stood, its goal, rounds left, whether it was getting nearer |
 | `autoplay tally <t> s:` and `autoplay checks <t> s:` | whether rounds were fired and hit, and why not |
 | `no headway`, `stalled`, `passing over`, `nowhere to fire at`, `no round of hers fired`, `struck short` | a way or a shot that is blocked |
+| `accept: <id> is active` | when the contract started, which counts as progress |
+| `<id>-mission.log`: `DangerousBuilding.`, `callback:`, `retry load:`, `attempt to` | a script callback or reload that failed |
 | `support turned down for` | the #1471 case |
 | `autoplay: contract cancelled (`, `autoplay: she takes Retry` | whether the stall follows a cancel and reload |
 | `pace:` | whether slow frames ate the run |
