@@ -11,11 +11,13 @@ use egui::{Align2, Color32, Id, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2}
 use super::{App, BAR, DIM, FAINT, GREEN, LINE, TEXT};
 use crate::assets::Role;
 use crate::builds::{self, Choice, INSTALLED, Kind};
+use crate::platform::Platform;
 use crate::update;
 
 impl App {
     fn build_choices(&self) -> Vec<Choice> {
         builds::list(
+            Platform::current(),
             &self.program_dir,
             update::BUILD_SHA,
             self.upd_found.as_ref().map(|f| &f.manifest),

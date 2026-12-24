@@ -11,6 +11,9 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::platform::Platform;
+use crate::report::LOG_FILE;
+
 pub const SETTINGS_FILE: &str = "m2-launcher.toml";
 /// The game's settings file (`config::FILE_NAME` in `m2-alpha`).
 pub const GAME_SETTINGS_FILE: &str = "m2-alpha.toml";
@@ -178,18 +181,34 @@ pub fn args(settings: &Settings, install: Option<&Path>, start: &Start) -> Vec<S
 }
 
 /// The game's program: the setting, else `m2-alpha` in `dir` (or the
-/// beta release's `m2-beta`, if only it is there).
-pub fn game_path(settings: &Settings, dir: &Path) -> PathBuf {
+/// beta release's `m2-beta`, if only it is there), named as `platform`
+/// names programs.
+pub fn game_path(platform: Platform, settings: &Settings, dir: &Path) -> PathBuf {
     settings.game.clone().unwrap_or_else(|| {
-        let exe = |name: &str| dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
-        let alpha = exe("m2-alpha");
-        let beta = exe("m2-beta");
+        let alpha = dir.join(platform.game());
+        let beta = dir.join(platform.beta_game());
         if !alpha.is_file() && beta.is_file() {
             beta
         } else {
             alpha
         }
     })
+}
+
+/// Where `platform` needs it, sends `cmd`'s output to the game's log in
+/// `dir`, so that why it stopped is kept when the launcher was not started
+/// from a terminal. A log that can't be made leaves the output as it was.
+fn keep_log(platform: Platform, cmd: &mut std::process::Command, dir: &Path) {
+    if !platform.launcher_keeps_the_log() {
+        return;
+    }
+    let log = std::fs::File::create(dir.join(LOG_FILE)).and_then(|f| Ok((f.try_clone()?, f)));
+    match log {
+        Ok((out, err)) => {
+            cmd.stdout(out).stderr(err);
+        }
+        Err(e) => eprintln!("launcher: no {LOG_FILE} in {}: {e}", dir.display()),
+    }
 }
 
 /// Starts the game, in its own folder (where it looks for its settings
@@ -199,6 +218,7 @@ pub fn spawn(game: &Path, args: &[String]) -> Result<std::process::Child, String
     cmd.args(args);
     if let Some(dir) = game.parent().filter(|d| !d.as_os_str().is_empty()) {
         cmd.current_dir(dir);
+        keep_log(Platform::current(), &mut cmd, dir);
     }
     cmd.spawn().map_err(|e| format!("{}: {e}", game.display()))
 }
@@ -274,16 +294,43 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         let s = Settings::default();
-        let name = |p: PathBuf| p.file_stem().unwrap().to_string_lossy().into_owned();
-        assert_eq!(name(game_path(&s, &d)), "m2-alpha");
-        let beta = d.join(format!("m2-beta{}", std::env::consts::EXE_SUFFIX));
-        std::fs::write(&beta, "").unwrap();
-        assert_eq!(game_path(&s, &d), beta);
+        for (platform, alpha, beta) in [
+            (Platform::Windows, "m2-alpha.exe", "m2-beta.exe"),
+            (Platform::Linux, "m2-alpha", "m2-beta"),
+        ] {
+            assert_eq!(game_path(platform, &s, &d), d.join(alpha));
+            std::fs::write(d.join(beta), "").unwrap();
+            assert_eq!(game_path(platform, &s, &d), d.join(beta));
+            std::fs::write(d.join(alpha), "").unwrap();
+            assert_eq!(game_path(platform, &s, &d), d.join(alpha));
+            std::fs::remove_file(d.join(alpha)).unwrap();
+            std::fs::remove_file(d.join(beta)).unwrap();
+        }
         let s = Settings {
             game: Some("elsewhere".into()),
             ..Settings::default()
         };
-        assert_eq!(game_path(&s, &d), PathBuf::from("elsewhere"));
+        assert_eq!(
+            game_path(Platform::Linux, &s, &d),
+            PathBuf::from("elsewhere")
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn the_games_output_is_kept_in_its_log_where_it_keeps_none() {
+        let d = std::env::temp_dir().join(format!("m2-launcher-log-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        // This test program, listing its tests, stands in for the game.
+        let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+        cmd.arg("--list");
+        keep_log(Platform::Windows, &mut cmd, &d);
+        assert!(!d.join(LOG_FILE).exists());
+        keep_log(Platform::Linux, &mut cmd, &d);
+        assert!(cmd.status().unwrap().success());
+        let log = std::fs::read_to_string(d.join(LOG_FILE)).unwrap();
+        assert!(log.contains("the_games_output_is_kept"), "{log}");
         let _ = std::fs::remove_dir_all(&d);
     }
 
