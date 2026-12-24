@@ -1637,7 +1637,7 @@ impl Flights {
                     // How far across from its point its load is as it lets
                     // go: read by the nightly's delivery detector. A careful
                     // drop's winch, which its pilot brings over the point
-                    // (0x822AFA18), is printed after it.
+                    // (0x822AFF58), is printed after it.
                     let off = |at: Vec3| (f.to - at).with_y(0.0).length();
                     let across = pilot.load.map_or(f32::NAN, |l| off(l.at));
                     if f.careless {
