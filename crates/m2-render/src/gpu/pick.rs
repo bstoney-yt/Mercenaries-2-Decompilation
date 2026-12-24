@@ -8,8 +8,15 @@
 //! VM's game checks pin each run to the GPU of the lock slot they hold
 //! (`m2-nightly`, `docs/game-check.md`).
 //!
-//! Provenance: tooling for running several checks at once (invented);
-//! nothing here is a game rule.
+//! The window has a say: an adapter that can't present to its surface is
+//! left out, and on Wayland a card can be offered by Vulkan yet be unable
+//! to present there while it can through XWayland (seen on a hybrid Intel
+//! and NVIDIA laptop). So every adapter left out is logged with why
+//! ([`report`]), and a card asked for by `--gpu` that the Wayland window
+//! can't have starts the game again on X11 ([`Choice::X11`]).
+//!
+//! Provenance: tooling for running several checks at once and for Linux
+//! (invented); nothing here is a game rule.
 
 use std::sync::OnceLock;
 
@@ -61,6 +68,8 @@ pub struct Candidate {
     pub backend: String,
     /// A software rasteriser: never picked by index.
     pub cpu: bool,
+    /// A discrete GPU, the kind the default pick prefers.
+    pub discrete: bool,
     /// Can draw to the window's surface (always true offscreen).
     pub usable: bool,
 }
@@ -140,6 +149,147 @@ pub fn pick(cands: &[Candidate], sel: &Selector) -> Result<usize, String> {
     })
 }
 
+/// The window system the surface to draw on belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowSystem {
+    /// Wayland; `x11` when an X server (XWayland) is there too
+    /// (`DISPLAY` is set).
+    Wayland { x11: bool },
+    /// Anything else (Windows, Android, X11), or no window.
+    Other,
+}
+
+impl WindowSystem {
+    fn window(self) -> &'static str {
+        match self {
+            Self::Wayland { .. } => "this Wayland window",
+            Self::Other => "this window",
+        }
+    }
+}
+
+/// What to do about a choice.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Choice {
+    /// This adapter, an index into the candidates.
+    Use(usize),
+    /// The Wayland window can't have the GPU asked for: start again on
+    /// X11. The text says why.
+    X11(String),
+    /// The Wayland window can't have the GPU asked for and there is no X
+    /// server: wgpu's own pick, saying why, so the game still starts.
+    Default(String),
+    /// No such adapter.
+    Fail(String),
+}
+
+/// What the choice `sel` comes to on a window of `system`. Off Wayland
+/// this is [`pick`].
+pub fn choose(cands: &[Candidate], sel: &Selector, system: WindowSystem) -> Choice {
+    let got = pick(cands, sel);
+    let WindowSystem::Wayland { x11 } = system else {
+        return got.map_or_else(Choice::Fail, Choice::Use);
+    };
+    // The adapter it would name if the window took every one.
+    let all: Vec<Candidate> = cands
+        .iter()
+        .map(|c| Candidate {
+            usable: true,
+            ..c.clone()
+        })
+        .collect();
+    let refused = pick(&all, sel).ok().filter(|&w| !cands[w].usable);
+    let why = match (&got, refused) {
+        (Ok(i), None) => return Choice::Use(*i),
+        (_, Some(w)) => format!(
+            "{} was asked for but cannot present to this Wayland window \
+             (its {} driver reports no support for the surface)",
+            cands[w].name, cands[w].backend
+        ),
+        (Err(e), None) => format!("on Wayland {e}"),
+    };
+    if x11 {
+        Choice::X11(why)
+    } else if refused.is_some() {
+        Choice::Default(format!(
+            "{why}, and there is no X server to fall back to (DISPLAY is not set): \
+             using the default GPU; install or enable XWayland to use that one"
+        ))
+    } else {
+        Choice::Fail(why)
+    }
+}
+
+/// Whether the window leaves out a hardware adapter.
+pub fn left_out(cands: &[Candidate]) -> bool {
+    cands.iter().any(|c| !c.cpu && !c.usable)
+}
+
+/// Every adapter wgpu offers, and why each is left out where it is, one
+/// line each, for the log. A card wgpu hides itself (a driver that isn't
+/// Vulkan conformant) or the Vulkan loader doesn't list can't be named.
+pub fn report(cands: &[Candidate], system: WindowSystem) -> Vec<String> {
+    let ord = order(cands);
+    let mut lines = vec![format!(
+        "adapters wgpu offers for {}:{}",
+        system.window(),
+        if cands.is_empty() { " none" } else { "" }
+    )];
+    lines.extend(cands.iter().enumerate().map(|(i, c)| {
+        let kind = if c.cpu {
+            "software"
+        } else if c.discrete {
+            "discrete"
+        } else {
+            "not discrete"
+        };
+        let bus = if c.pci_bus_id.is_empty() {
+            "?"
+        } else {
+            &c.pci_bus_id
+        };
+        let state = if c.cpu {
+            "left out: a software rasteriser".to_string()
+        } else if !c.usable {
+            format!(
+                "left out: cannot present to {} (no surface support from the {} driver)",
+                system.window(),
+                c.backend
+            )
+        } else if let Some(k) = ord.iter().position(|&o| o == i) {
+            format!("usable as --gpu {k}")
+        } else {
+            "left out: another entry for a card listed here".to_string()
+        };
+        format!("  {} ({}, {kind}, bus {bus}): {state}", c.name, c.backend)
+    }));
+    lines
+}
+
+/// With no GPU asked for: what to tell the player when the Wayland window
+/// left out a discrete GPU, which the default pick then drops.
+pub fn hint(cands: &[Candidate], system: WindowSystem) -> Option<String> {
+    let WindowSystem::Wayland { x11 } = system else {
+        return None;
+    };
+    // Not one that another backend's entry can still present with.
+    let dropped = cands.iter().find(|c| {
+        c.discrete && !c.cpu && !c.usable && !cands.iter().any(|o| o.usable && o.name == c.name)
+    })?;
+    let name = &dropped.name;
+    Some(if x11 {
+        format!(
+            "{name} cannot present to this Wayland window, so the default pick leaves it out; \
+             to use it start with M2_GPU=\"{name}\" (or --gpu), which runs the game through XWayland"
+        )
+    } else {
+        format!(
+            "{name} cannot present to this Wayland window, so the default pick leaves it out; \
+             it may work through XWayland (no X server now: DISPLAY is not set)"
+        )
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -150,8 +300,88 @@ mod tests {
             pci_bus_id: bus.into(),
             backend: backend.into(),
             cpu: false,
+            discrete: false,
             usable: true,
         }
+    }
+
+    /// The laptop: the Intel GPU and the RTX, which the window takes or
+    /// not.
+    fn laptop(rtx_usable: bool) -> Vec<Candidate> {
+        let mut rtx = c("NVIDIA RTX A3000", "0000:01:00.0", "Vulkan");
+        rtx.discrete = true;
+        rtx.usable = rtx_usable;
+        vec![c("Intel Iris Xe Graphics", "0000:00:02.0", "Vulkan"), rtx]
+    }
+
+    const WAYLAND: WindowSystem = WindowSystem::Wayland { x11: true };
+    const NO_X: WindowSystem = WindowSystem::Wayland { x11: false };
+
+    #[test]
+    fn a_discrete_gpu_the_window_takes_is_used() {
+        let l = laptop(true);
+        for sel in ["NVIDIA", "1"] {
+            for system in [WAYLAND, NO_X, WindowSystem::Other] {
+                assert_eq!(choose(&l, &Selector::parse(sel), system), Choice::Use(1));
+            }
+        }
+        assert!(!left_out(&l));
+        assert_eq!(hint(&l, WAYLAND), None);
+    }
+
+    #[test]
+    fn a_discrete_gpu_wayland_refuses_goes_to_x11() {
+        let l = laptop(false);
+        for sel in ["NVIDIA", "1"] {
+            let Choice::X11(why) = choose(&l, &Selector::parse(sel), WAYLAND) else {
+                panic!("{sel}");
+            };
+            assert!(why.contains("NVIDIA RTX A3000"), "{why}");
+            assert!(why.contains("cannot present"), "{why}");
+            assert!(matches!(
+                choose(&l, &Selector::parse(sel), NO_X),
+                Choice::Default(w) if w.contains("DISPLAY")
+            ));
+            // Elsewhere as before: an error naming what there is.
+            assert!(matches!(
+                choose(&l, &Selector::parse(sel), WindowSystem::Other),
+                Choice::Fail(e) if e.contains("0: Intel Iris Xe Graphics (Vulkan)")
+            ));
+        }
+        // The other GPU, asked for, stays on Wayland.
+        assert_eq!(
+            choose(&l, &Selector::parse("Intel"), WAYLAND),
+            Choice::Use(0)
+        );
+    }
+
+    #[test]
+    fn a_gpu_not_offered_on_wayland_is_tried_on_x11() {
+        let l = vec![laptop(true).remove(0)];
+        let sel = Selector::parse("NVIDIA");
+        assert!(matches!(choose(&l, &sel, WAYLAND), Choice::X11(_)));
+        assert!(matches!(choose(&l, &sel, NO_X), Choice::Fail(_)));
+    }
+
+    #[test]
+    fn the_report_names_every_adapter_and_why() {
+        let mut l = laptop(false);
+        let mut soft = c("llvmpipe", "", "Vulkan");
+        soft.cpu = true;
+        l.push(soft);
+        l.push(c("Intel Iris Xe Graphics", "", "Gl"));
+        assert!(left_out(&l));
+        let r = report(&l, WAYLAND);
+        assert_eq!(r.len(), 5, "{r:?}");
+        assert!(r[1].ends_with("usable as --gpu 0"), "{r:?}");
+        assert!(r[2].contains("RTX A3000 (Vulkan, discrete, bus 0000:01:00.0)"));
+        assert!(r[2].contains("cannot present to this Wayland window"));
+        assert!(r[3].contains("software rasteriser"), "{r:?}");
+        assert!(r[4].contains("another entry"), "{r:?}");
+        let h = hint(&l, WAYLAND).unwrap();
+        assert!(h.contains("M2_GPU=\"NVIDIA RTX A3000\""), "{h}");
+        assert!(hint(&l, NO_X).unwrap().contains("DISPLAY"));
+        assert_eq!(hint(&l, WindowSystem::Other), None);
     }
 
     /// The dev VM as wgpu lists it: Vulkan with bus ids (the display's
