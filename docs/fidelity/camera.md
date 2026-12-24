@@ -164,6 +164,22 @@ object's rider links (0x836540FC) is to a player's character
 (0x824675F0, the player pool 0x83657FA8). So a car's body is followed and
 in a tank, boat or helicopter she is. Ported: `camera_clear::follows_rider`.
 
+**Known issue, low severity (#1550), left open by the owner's decision of
+2026-12-18:** the easing above is kept. A view swung quickly under a floor,
+such as a tank camera looking up, therefore shows from below it until the
+pull catches up: about 0.33 s in the tests. Pinned by
+`a_tank_camera_dips_under_a_thin_floor_while_it_eases_in` and
+`a_tank_camera_dips_and_comes_back_on_a_slope`
+(`crates/m2-alpha/src/player.rs`). The unported hold (+0x4D0..+0x4DC) keeps
+an obstacle already struck, so by that description it would not act before
+the first strike (inferred: its code is not read in detail here).
+
+Also open: when the clearance follows her and she is drawn in her seat, the
+port sweeps from 1.5 m over the vehicle's origin, not over her seat, because
+`Player::chase` sets her position to the origin just before
+`Player::keep_chase_clear`. Otherwise (a car, or a driver hidden under a
+hatch) it sweeps from the point on the vehicle's box.
+
 ## Binoculars and scope
 
 The binocular camera (class 0x820EC8D8) is in
