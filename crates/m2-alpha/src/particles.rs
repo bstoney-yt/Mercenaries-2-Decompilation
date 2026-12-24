@@ -135,6 +135,22 @@ pub struct EffectObject {
     asked: u32,
 }
 
+#[cfg(test)]
+impl EffectObject {
+    /// An object of `template` at `at`, for the sound's tests.
+    pub(crate) fn still(id: u64, template: u32, at: Vec3) -> Self {
+        Self {
+            id,
+            template,
+            at,
+            age: 0.0,
+            end: EffectEnd::Held(0),
+            owner: None,
+            asked: 0,
+        }
+    }
+}
+
 /// When an effect object goes.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum EffectEnd {

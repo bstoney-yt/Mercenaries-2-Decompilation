@@ -217,8 +217,9 @@ Invented: the three nearest with a sound (the 360 takes the most mass), a
 key not yet read taking only a place left over, and breaks' own three and
 own pool of 10, apart from the vehicles' contacts.
 
-Effect objects' sounds (state effects, burning) still start one voice each,
-up to the 64 waves. For a play test the log gives, when breaks are left
+Effect objects' sounds (state effects, burning) start one voice each, up to
+the 64 waves, except fires', which are limited
+([gaps/fire-sound-stacking.md](gaps/fire-sound-stacking.md)). For a play test the log gives, when breaks are left
 out, how many broke and were played by key; and for the second after a
 blast or a break, the mix's peak before clipping, the most voices at once
 and the effect sounds started by cue.

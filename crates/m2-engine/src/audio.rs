@@ -18,6 +18,7 @@
 //! sound read from a cue record fades with distance ([`Falloff`]). The
 //! mixing and panning are ordinary game-audio practice, not the game's,
 //! and so is the fade of a sound with no record ([`Falloff::default`]).
+//! Invented: the fires' shared limit ([`FIRE_CEILING`]).
 
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -416,6 +417,9 @@ pub struct Play {
     /// Seconds it ramps in over as it starts, and out over once let go
     /// ([`Mixer::let_go`]; [`m2_assets::voice::Record::envelope`]).
     pub ramps: (f32, f32),
+    /// A fire's loop: the fires are summed apart and held together under
+    /// [`FIRE_CEILING`].
+    pub fire: bool,
 }
 
 impl Play {
@@ -430,6 +434,7 @@ impl Play {
             category: Category::World,
             wait: 0.0,
             ramps: (0.0, 0.0),
+            fire: false,
         }
     }
 
@@ -438,6 +443,11 @@ impl Play {
             position: Some(position),
             ..Self::flat(buffer)
         }
+    }
+
+    /// Marks it a fire's loop ([`FIRE_CEILING`]).
+    pub fn fire(self) -> Self {
+        Self { fire: true, ..self }
     }
 
     pub fn looped(self) -> Self {
@@ -658,6 +668,20 @@ pub fn ease_source(level: f32, target: f32, dt: f32) -> f32 {
 /// Output frames over which a gain change glides.
 const RAMP_FRAMES: usize = 64;
 
+/// The loudest all the fires' loops together may be, of full scale. A lone
+/// fire louder than this keeps its level: the ceiling is never under the
+/// loudest single fire's gain.
+///
+/// Invented: the 360 program bounds its mix by its [`WAVES`] and the
+/// levels alone (no limiter was found), and counts copies of a cue only
+/// for an object's item sounds, not for effects. The value leaves the rest
+/// of the mix about 3 dB.
+pub const FIRE_CEILING: f32 = 0.7;
+
+/// Seconds the fires' limiter takes to give most (63%) of a held-back
+/// level again (invented).
+const FIRE_RELEASE: f32 = 0.2;
+
 /// Mixes voices to interleaved stereo `f32`.
 #[derive(Debug)]
 pub struct Mixer {
@@ -692,6 +716,9 @@ pub struct Mixer {
     /// The highest sample mixed, before it was held to full scale
     /// ([`Self::take_peak`]).
     peak: f32,
+    /// The fires' own sum, and what their limiter leaves of it.
+    fire_bus: Vec<f32>,
+    fire_gain: f32,
 }
 
 impl Mixer {
@@ -713,6 +740,8 @@ impl Mixer {
             send: Vec::new(),
             holding: [false; Category::ALL],
             peak: 0.0,
+            fire_bus: Vec::new(),
+            fire_gain: 1.0,
         }
     }
 
@@ -917,6 +946,15 @@ impl Mixer {
         self.voices.len()
     }
 
+    /// The fires' loops being heard: those with a wave, past their wait
+    /// and not held.
+    pub fn fire_voices(&self) -> usize {
+        self.voices
+            .iter()
+            .filter(|v| v.play.fire && !v.waiting && !v.held && v.age >= v.play.wait)
+            .count()
+    }
+
     fn voice_mut(&mut self, id: VoiceId) -> Option<&mut Voice> {
         self.voices.iter_mut().find(|v| v.id == id)
     }
@@ -1047,6 +1085,10 @@ impl Mixer {
         let reverb = self.reverb.is_some();
         self.send.clear();
         self.send.resize(if reverb { frames } else { 0 }, 0.0);
+        self.fire_bus.clear();
+        self.fire_bus.resize(frames * 2, 0.0);
+        // The loudest single fire's gain in this buffer.
+        let mut loudest_fire = 0.0f32;
         for (v, target) in self.voices.iter_mut().zip(gains) {
             if v.waiting {
                 continue;
@@ -1081,6 +1123,11 @@ impl Mixer {
                 target
             };
             let (mut gl, mut gr) = v.current;
+            let fire = v.play.fire;
+            if fire {
+                loudest_fire = loudest_fire.max(gl).max(gr).max(target.0).max(target.1);
+            }
+            let bus = if fire { &mut self.fire_bus } else { &mut *out };
             // Gain changes glide over a few milliseconds instead of clicking.
             let ramp = frames.min(RAMP_FRAMES);
             let (dl, dr) = ((target.0 - gl) / ramp as f32, (target.1 - gr) / ramp as f32);
@@ -1108,9 +1155,9 @@ impl Mixer {
                     gr += dr;
                 }
                 let (sl, sr) = ((a.0 + (b.0 - a.0) * t) * gl, (a.1 + (b.1 - a.1) * t) * gr);
-                out[f * 2] += sl;
-                out[f * 2 + 1] += sr;
-                if sends {
+                bus[f * 2] += sl;
+                bus[f * 2 + 1] += sr;
+                if sends && !fire {
                     self.send[f] += (sl + sr) * 0.5;
                 }
                 v.cursor += step;
@@ -1119,12 +1166,36 @@ impl Mixer {
         }
         self.voices
             .retain(|v| v.play.looping || v.cursor < v.play.buffer.frames() as f64);
+        self.add_fires(out, loudest_fire);
         if let Some(r) = &mut self.reverb {
             r.process(&self.send, out);
         }
         for s in out.iter_mut() {
             self.peak = self.peak.max(s.abs());
             *s = s.clamp(-1.0, 1.0);
+        }
+    }
+
+    /// Adds the fires' sum into `out` (and the reverb's send), turned down
+    /// where it would pass their ceiling: at once, then back up over
+    /// [`FIRE_RELEASE`]. Below the ceiling nothing is changed.
+    fn add_fires(&mut self, out: &mut [f32], loudest: f32) {
+        let ceiling = FIRE_CEILING.max(loudest);
+        let release = 1.0 - (-1.0 / (FIRE_RELEASE * self.rate as f32)).exp();
+        let frames = out.chunks_exact_mut(2).zip(self.fire_bus.chunks_exact(2));
+        for (f, (o, bus)) in frames.enumerate() {
+            let peak = bus[0].abs().max(bus[1].abs());
+            if peak * self.fire_gain > ceiling {
+                self.fire_gain = ceiling / peak;
+            }
+            let (l, r) = (bus[0] * self.fire_gain, bus[1] * self.fire_gain);
+            o[0] += l;
+            o[1] += r;
+            // Fires are placed in the world, so they ring in it.
+            if let Some(s) = self.send.get_mut(f) {
+                *s += (l + r) * 0.5;
+            }
+            self.fire_gain += (1.0 - self.fire_gain) * release;
         }
     }
 }
@@ -3157,6 +3228,63 @@ mod tests {
         m.set_position(hum, far);
         m.mix(&mut out);
         assert!(m.is_playing(hum) && m.voices[0].waiting);
+    }
+
+    /// Many fires about the listener are held together under their
+    /// ceiling; a lone one and every other sound keep their level.
+    #[test]
+    fn many_fires_are_held_together_and_nothing_else_is() {
+        let buffer = SoundBuffer {
+            hash: 1,
+            channels: 1,
+            rate: 48_000,
+            samples: vec![i16::MAX; 4800].into(),
+        };
+        let mixed = |plays: &[Play]| {
+            let mut m = Mixer::new(48_000);
+            for p in plays {
+                m.play(p.clone());
+            }
+            let mut out = vec![0.0; 2 * 960];
+            m.mix(&mut out);
+            (m.fire_voices(), m.take_peak(), out)
+        };
+        let fire = Play::flat(buffer.clone()).gain(0.79).looped().fire();
+        let other = Play::flat(buffer.clone()).gain(0.2);
+        // A lone fire, above and below the ceiling, is as without it.
+        for gain in [0.3, 1.0] {
+            let one = fire.clone().gain(gain);
+            let plain = Play {
+                fire: false,
+                ..one.clone()
+            };
+            assert_eq!(mixed(&[one]).2, mixed(&[plain]).2);
+        }
+        // Thirty fires, each from its own side: no louder together than
+        // the ceiling, or the loudest of them alone.
+        let fires: Vec<Play> = (0..30)
+            .map(|i| {
+                let a = i as f32 * 0.4;
+                Play {
+                    position: Some(Vec3::new(a.cos(), 0.0, a.sin()) * 3.0),
+                    ..fire.clone()
+                }
+            })
+            .collect();
+        let loudest = fires
+            .iter()
+            .map(|f| mixed(std::slice::from_ref(f)).1)
+            .fold(0.0f32, f32::max);
+        let (voices, peak, _) = mixed(&fires);
+        assert_eq!(voices, 30);
+        assert!(peak <= FIRE_CEILING.max(loudest) + 1e-4, "{peak} {loudest}");
+        assert!(peak < 1.0, "clipped: {peak}");
+        // Another sound beside them is not turned down.
+        let mut with = fires.clone();
+        with.push(other.clone());
+        let (_, both, _) = mixed(&with);
+        let (_, alone, _) = mixed(&[other]);
+        assert!((both - peak - alone).abs() < 1e-3, "{both} {peak} {alone}");
     }
 
     #[test]
