@@ -7,7 +7,7 @@
 use egui::{Align2, Rect, Sense, Stroke, StrokeKind, Ui, UiBuilder, pos2, vec2};
 use serde::Deserialize;
 
-use super::{App, BAR, BG, DIM, FAINT, GREEN, LINE, PAD, TEXT};
+use super::{App, BAR, BG, DIM, FAINT, GREEN, LINE, PAD, TEXT, compact};
 use crate::assets::Role;
 
 /// The changelog as built in.
@@ -144,6 +144,7 @@ impl App {
             pos2(rect.left() + PAD, top.bottom() + 16.0),
             rect.max - vec2(PAD, 12.0),
         );
+        let small = compact(rect);
         let mut child = ui.new_child(UiBuilder::new().max_rect(list));
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
@@ -162,9 +163,34 @@ impl App {
                         &day_text(date).to_uppercase(),
                     );
                     for e in entries {
-                        let h = if e.summary.is_empty() { 34.0 } else { 52.0 };
-                        let (row, hover) =
-                            ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::hover());
+                        // Whole and wrapped on a small page, else one line
+                        // each, cut to fit, with the whole on hover.
+                        let width = ui.available_width();
+                        let room = (width - 90.0).max(40.0);
+                        let painter = ui.painter();
+                        let shown = |role, px: f32, text: &str| {
+                            if small {
+                                self.lines(painter, role, px, text, room)
+                            } else {
+                                vec![fit(text, room, |s| self.fonts.width(painter, role, px, s))]
+                            }
+                        };
+                        let titles = shown(Role::BodyBold, 15.0, &e.title);
+                        let summaries = if e.summary.is_empty() {
+                            Vec::new()
+                        } else {
+                            shown(Role::Body, 13.0, &e.summary)
+                        };
+                        let cut = !small
+                            && (titles[0].len() < e.title.len()
+                                || summaries.first().map_or(0, String::len) < e.summary.len());
+                        let below = 29.0 + 19.0 * (titles.len() - 1) as f32;
+                        let h = if summaries.is_empty() {
+                            34.0 + 19.0 * (titles.len() - 1) as f32
+                        } else {
+                            below + 6.0 + 17.0 * summaries.len() as f32
+                        };
+                        let (row, hover) = ui.allocate_exact_size(vec2(width, h), Sense::hover());
                         let p = ui.painter().clone();
                         p.rect_filled(row.shrink2(vec2(0.0, 2.0)), 6.0, BAR);
                         let number = format!("#{}", e.pr);
@@ -177,34 +203,24 @@ impl App {
                             FAINT,
                             &number,
                         );
-                        let room = (row.width() - 90.0).max(40.0);
-                        let title = fit(&e.title, room, |s| {
-                            self.fonts.width(&p, Role::BodyBold, 15.0, s)
-                        });
-                        self.fonts.text(
-                            &p,
-                            Role::BodyBold,
-                            row.left_top() + vec2(74.0, 8.0),
-                            Align2::LEFT_TOP,
-                            15.0,
-                            TEXT,
-                            &title,
-                        );
-                        let summary = fit(&e.summary, room, |s| {
-                            self.fonts.width(&p, Role::Body, 13.0, s)
-                        });
-                        if !e.summary.is_empty() {
+                        for (i, line) in titles.iter().enumerate() {
+                            let at = row.left_top() + vec2(74.0, 8.0 + 19.0 * i as f32);
                             self.fonts.text(
                                 &p,
-                                Role::Body,
-                                row.left_top() + vec2(74.0, 29.0),
+                                Role::BodyBold,
+                                at,
                                 Align2::LEFT_TOP,
-                                13.0,
-                                DIM,
-                                &summary,
+                                15.0,
+                                TEXT,
+                                line,
                             );
                         }
-                        if title.len() < e.title.len() || summary.len() < e.summary.len() {
+                        for (i, line) in summaries.iter().enumerate() {
+                            let at = row.left_top() + vec2(74.0, below + 17.0 * i as f32);
+                            self.fonts
+                                .text(&p, Role::Body, at, Align2::LEFT_TOP, 13.0, DIM, line);
+                        }
+                        if cut {
                             let full = if e.summary.is_empty() {
                                 e.title.clone()
                             } else {
