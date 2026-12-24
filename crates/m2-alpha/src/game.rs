@@ -257,6 +257,9 @@ pub struct Game {
     /// Money she has picked up since the scripts last heard: cash and
     /// fuel ([`crate::mission::MissionLink`] gives them to the scripts).
     pub earned: Vec<(u32, u32)>,
+    /// How many times the scripts have cleared her GPS (`Player.ClearGPS`,
+    /// 0x82439190), for the HUD, which keeps her destination.
+    pub gps_clears: u32,
     /// The soldier script's count of deaths and rolls: what the dead
     /// leave ([`crate::drops`]), and how many have.
     drops: Drops,
@@ -702,6 +705,7 @@ impl Game {
             support: Support::default(),
             shake_view: Default::default(),
             earned: Vec::new(),
+            gps_clears: 0,
             drops: Drops::default(),
             dropped: 0,
             refused: std::collections::HashSet::new(),
