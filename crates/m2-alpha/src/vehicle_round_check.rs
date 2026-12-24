@@ -69,7 +69,7 @@ pub fn run(install: &Install) -> anyhow::Result<bool> {
         let Some(spec) = VehicleSpec::from_model(&entry, &parsed)
             .map(|s| s.with_chassis(&parsed, &data.base))
             .map(|s| s.tuned(templates.tuning.get(&id).copied()))
-            .map(|s| s.armed_with(templates.armament_for(name, model), &templates.arms))
+            .map(|s| templates.arm(s))
         else {
             println!("vehicle-round-check: FAIL {name} is no vehicle");
             ok = false;

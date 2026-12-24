@@ -49,6 +49,7 @@ available, (6) Correction, (7) Verification and (8) Risk.
 | [P8](#p8) | Fast-mover sweep: the 360's rule (size, ×3.75, one call in three) now switches Rapier CCD per body; the cast's plane limit is still Rapier's | Behavioral | P3 | Ghidra, footage |
 | [P9](#p9) | A vehicle's first-step settle: the dock trailers ease back less than the 360's after their kick; an empty car's brakes not traced | Behavioral | P3 | Ghidra, Xenia |
 | [P10](#p10) | Goods can stay on a truck's bed in a hard crash (issue 1644): on the test truck none leave in half its crashes at 15 m/s and over, and most that do pass through the bed's wall; no rule of the 360's known that throws them | Unknown | P3 | Xenia, Ghidra |
+| [P11](#p11) | Every jeep armed (played 2026-12-24). Unverified candidate fix: a template with no weapon link no longer borrows another's gun or fires a stand-in | Functional bug | P1 | Data, play check |
 | [I1](#i1) | Layer `Anchor` component: `AnchorDist` ported; `AnchorResetDist` and the threat-release bits unread | Behavioral | P2 | Ghidra, data |
 | [U6](#u6) | Census done (2026-12-10): no string colours runs, no field has two colours, kerning set off, 2 px letter spacing applied; `<b>`/`<i>` only ever wrap a whole field drawn in its matching face | Visual | P3 | Done (census) |
 | [M4](#m4) | Swimming: entry, exit, velocity, float, turn, stroke pick, drawn height and where people swim to from the 360 | Animation/movement | P3 | Footage, Ghidra |
@@ -1148,6 +1149,19 @@ reported there.
 6. **Correction:** first get the original: in Xenia, drive a loaded truck (PirCon002's T300) into a wall at a known speed and log its goods' positions and velocities for 2 s; in Ghidra, follow 0x8218A138 past its rider loop and look for writers of a goods body's velocity. Change nothing until one of the two says what throws them.
 7. **Verification:** a new test on the same fixture with the truck, load, speed and count set from the recording. If goods stop passing through bed walls first, the full-speed test's count will need a new look.
 8. **Risk:** an invented throw would undo what holds goods on their bed in ordinary driving (PirCon002, OilCon020).
+
+### P11
+
+**Jeeps with no gun of their own showed one** (played 2026-12-24, build-20261224-f7e9276) · Functional bug · P1 · **open**: a candidate change, not verified on the game's data
+
+1. **Original:** a spawned template gets its own `PhysicalLink` children (360 code, 0x82408C30, traced for templates generally). That a vehicle's weapons are only those is **Inferred**. Which templates link which weapons is in the template database and has not been listed here.
+2. **Ours:** before, `Templates::armament_for` gave a template with no weapon link the armament of another template on the same model. Now (`crates/m2-engine/src/world.rs`) a named template has its own or none, and a label naming no template is armed only if every variant of its model is (the port's own rule). A vehicle left with none this way fires no stand-in machine gun, and without a main gun of its own nothing at all (`Templates::arm`, `VehicleSpec::unarmed`).
+3. **Difference:** every jeep carried a machine gun, the one delivered in the Carmona rescue (VzaCon001) too.
+4. **Likely cause:** that borrowing (soft-top and gun M151s share a model). **Not confirmed**: nobody has read whether the soft-top templates link a weapon of their own.
+5. **Evidence:** code read; soft-top M151 templates hide their gun-mount frame (from samples, `hijack::part_states`), and the island's M151 Softtop has no gunner's entrance (`main.rs`, the seat check). The delivered jeep: the delivery probe records VzaCon001's vehicle drop as an `M151 Softtop (VZ)` (`crates/m2-engine/examples/deliveryspot.rs`); the contract's script was not re-read for this change.
+6. **Correction:** candidate, as in 2.
+7. **Verification:** tests `a_vehicle_has_only_the_guns_its_own_template_links`, `a_soft_top_asked_for_is_not_armed_as_the_gun_jeep` and `a_vehicle_whose_template_links_no_weapon_fires_no_stand_in`, all synthetic. Needed to close: a play check, reading the `armament:` log lines (each vehicle's template and mounts).
+8. **Risk:** a variant that should be armed but links no weapon itself (a crew or child variant relying on another) loses its gun, and a texture-labelled parked vehicle loses it if any variant of its model links none. Its `armament:` line shows empty mounts.
 
 ## UI
 

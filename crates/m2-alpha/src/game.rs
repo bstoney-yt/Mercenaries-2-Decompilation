@@ -4368,7 +4368,8 @@ impl Game {
                         .vehicles
                         .get(i)
                         .filter(|v| {
-                            (v.spec.muzzle.is_some() || !v.spec.armed.is_empty()) && !v.wrecked
+                            let gun = v.spec.muzzle.is_some() && !v.spec.gunless();
+                            (gun || !v.spec.armed.is_empty()) && !v.wrecked
                         })
                         .map(|v| Combat::aim_point(&w.physics, &self.scene.people, p, v.id)),
                     None if self.on_foot && p.landed => {

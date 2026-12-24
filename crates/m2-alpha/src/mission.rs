@@ -14012,6 +14012,47 @@ mod tests {
         assert_eq!(models("M151 Softtop (GL)"), [(1, "truck".to_owned())]);
     }
 
+    /// The soft-top asked for by an object's name keeps that template, and
+    /// takes no gun from the gun jeep sharing its model.
+    #[test]
+    fn a_soft_top_asked_for_is_not_armed_as_the_gun_jeep() {
+        let info = TemplateInfo {
+            model: Some(0xabc),
+            vehicle: Some(VehicleKind::Car),
+            engine: None,
+            person: false,
+            human: false,
+        };
+        let mut db = Templates {
+            by_name: HashMap::from([
+                ("m151 softtop (vz)".to_owned(), info),
+                ("m151 .50cal (vz)".to_owned(), info),
+            ]),
+            names: HashMap::from([
+                (0x8000_0001, "M151 Softtop (VZ)".to_owned()),
+                (0x8000_0002, "M151 .50Cal (VZ)".to_owned()),
+            ]),
+            ..Templates::default()
+        };
+        db.arms.armaments.insert(
+            0x8000_0002,
+            m2_engine::weapons::Armament {
+                mounts: vec![m2_engine::weapons::Mount {
+                    link: 1,
+                    weapon: 2,
+                    hardpoint: 3,
+                }],
+                ..Default::default()
+            },
+        );
+        let armed = |asked: &str| {
+            let vehicle = &template_models(asked, &db, &[])[0];
+            db.armament_for(&vehicle.label, vehicle.model).is_some()
+        };
+        assert!(!armed("M151 Softtop (VZ) 0x0012abcd"));
+        assert!(armed("M151 .50Cal (VZ) 0x0012abcd"));
+    }
+
     #[test]
     fn markers_fade_from_near_to_far() {
         // The first contract's: 2 m over its target, fading 5 m to 175 m.
