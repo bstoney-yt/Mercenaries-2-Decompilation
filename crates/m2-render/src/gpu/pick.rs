@@ -183,34 +183,39 @@ pub enum Choice {
     Fail(String),
 }
 
-/// What the choice `sel` comes to on a window of `system`. Off Wayland
-/// this is [`pick`].
-pub fn choose(cands: &[Candidate], sel: &Selector, system: WindowSystem) -> Choice {
-    let got = pick(cands, sel);
-    let WindowSystem::Wayland { x11 } = system else {
-        return got.map_or_else(Choice::Fail, Choice::Use);
-    };
-    // The adapter it would name if the window took every one.
-    let all: Vec<Candidate> = cands
+/// The candidates as if the window took every one.
+fn all_usable(cands: &[Candidate]) -> Vec<Candidate> {
+    cands
         .iter()
         .map(|c| Candidate {
             usable: true,
             ..c.clone()
         })
-        .collect();
-    let refused = pick(&all, sel).ok().filter(|&w| !cands[w].usable);
-    let why = match (&got, refused) {
-        (Ok(i), None) => return Choice::Use(*i),
-        (_, Some(w)) => format!(
+        .collect()
+}
+
+/// What the choice `sel` comes to on a window of `system`. Off Wayland
+/// this is [`pick`]. On Wayland `sel` names a card among all offered,
+/// refused ones counted too, so an index means the same card before and
+/// after a start again on X11.
+pub fn choose(cands: &[Candidate], sel: &Selector, system: WindowSystem) -> Choice {
+    let WindowSystem::Wayland { x11 } = system else {
+        return pick(cands, sel).map_or_else(Choice::Fail, Choice::Use);
+    };
+    let wanted = pick(&all_usable(cands), sel);
+    let refused = wanted.is_ok();
+    let why = match wanted {
+        Ok(w) if cands[w].usable => return Choice::Use(w),
+        Ok(w) => format!(
             "{} was asked for but cannot present to this Wayland window \
              (its {} driver reports no support for the surface)",
             cands[w].name, cands[w].backend
         ),
-        (Err(e), None) => format!("on Wayland {e}"),
+        Err(e) => format!("on Wayland {e}"),
     };
     if x11 {
         Choice::X11(why)
-    } else if refused.is_some() {
+    } else if refused {
         Choice::Default(format!(
             "{why}, and there is no X server to fall back to (DISPLAY is not set): \
              using the default GPU; install or enable XWayland to use that one"
@@ -229,7 +234,11 @@ pub fn left_out(cands: &[Candidate]) -> bool {
 /// line each, for the log. A card wgpu hides itself (a driver that isn't
 /// Vulkan conformant) or the Vulkan loader doesn't list can't be named.
 pub fn report(cands: &[Candidate], system: WindowSystem) -> Vec<String> {
-    let ord = order(cands);
+    // Numbered as [`choose`] reads an index.
+    let ord = match system {
+        WindowSystem::Wayland { .. } => order(&all_usable(cands)),
+        WindowSystem::Other => order(cands),
+    };
     let mut lines = vec![format!(
         "adapters wgpu offers for {}:{}",
         system.window(),
@@ -353,6 +362,27 @@ mod tests {
             choose(&l, &Selector::parse("Intel"), WAYLAND),
             Choice::Use(0)
         );
+    }
+
+    #[test]
+    fn a_refused_card_earlier_on_the_bus_keeps_the_numbers() {
+        let mut l = vec![
+            c("GPU A", "0000:01:00.0", "Vulkan"),
+            c("GPU B", "0000:10:00.0", "Vulkan"),
+            c("GPU C", "0000:20:00.0", "Vulkan"),
+        ];
+        l[0].usable = false;
+        for system in [WAYLAND, NO_X] {
+            assert_eq!(choose(&l, &Selector::Index(1), system), Choice::Use(1));
+            assert_eq!(choose(&l, &Selector::Index(2), system), Choice::Use(2));
+        }
+        assert!(matches!(
+            choose(&l, &Selector::Index(0), WAYLAND),
+            Choice::X11(why) if why.contains("GPU A")
+        ));
+        let r = report(&l, WAYLAND);
+        assert!(r[2].ends_with("usable as --gpu 1"), "{r:?}");
+        assert!(r[3].ends_with("usable as --gpu 2"), "{r:?}");
     }
 
     #[test]
