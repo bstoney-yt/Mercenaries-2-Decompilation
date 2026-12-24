@@ -6,7 +6,9 @@
 //! Stats shows what each save says of the play and, apart and marked so,
 //! what the launcher itself counted; Achievements lists the game's
 //! single-player achievements and which a save shows earned; Options keeps the window and
-//! folders. Colours and sizes are invented.
+//! folders. Colours and sizes are invented. So is what a small window
+//! does: text is measured, and only where it would not fit is it wrapped,
+//! made smaller or moved (`ui/layout_tests.rs` checks every tab).
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -408,6 +410,18 @@ impl App {
 
     // ---- drawing ----
 
+    /// `text` wrapped to `room` in `role`'s font ([`wrap`]).
+    fn lines(&self, p: &Painter, role: Role, px: f32, text: &str, room: f32) -> Vec<String> {
+        wrap(text, room, |s| self.fonts.width(p, role, px, s))
+    }
+
+    /// The size for `text`: `px`, or smaller if it would be wider than
+    /// `room`.
+    fn fit_px(&self, p: &Painter, role: Role, px: f32, text: &str, room: f32) -> f32 {
+        let w = self.fonts.width(p, role, px, text);
+        if w > room { px * room / w } else { px }
+    }
+
     fn sidebar(&mut self, ui: &mut Ui, rect: Rect) {
         let p = ui.painter_at(rect);
         p.rect_filled(rect, 0.0, SIDEBAR);
@@ -482,12 +496,14 @@ impl App {
                 p.rect_filled(icon, 6.0, GREEN_EDGE);
             }
         }
+        let room = item.right() - 6.0 - (icon.right() + 12.0);
+        let name_px = self.fit_px(&p, Role::Heading, 19.0, "MERCENARIES 2", room);
         self.fonts.text(
             &p,
             Role::Heading,
             pos2(icon.right() + 12.0, item.center().y - 1.0),
             Align2::LEFT_BOTTOM,
-            19.0,
+            name_px,
             TEXT,
             "MERCENARIES 2",
         );
@@ -496,7 +512,7 @@ impl App {
             Role::Body,
             pos2(icon.right() + 12.0, item.center().y + 4.0),
             Align2::LEFT_TOP,
-            14.0,
+            self.fit_px(&p, Role::Body, 14.0, "World in Flames", room),
             DIM,
             "World in Flames",
         );
@@ -585,14 +601,21 @@ impl App {
         let p = ui.painter_at(rect);
         p.rect_filled(rect, 0.0, HEADER);
         p.hline(rect.x_range(), rect.bottom(), Stroke::new(1.0, LINE));
+        let title = "MERCENARIES 2: WORLD IN FLAMES";
+        // Clear of the corner's button, when it has one.
+        let corner = self
+            .corner_label()
+            .map_or(0.0, |l| self.corner_width(&p, l) + 12.0);
+        let room = rect.width() - 2.0 * PAD - corner;
+        let title_px = self.fit_px(&p, Role::Heading, 24.0, title, room);
         self.fonts.text(
             &p,
             Role::Heading,
             pos2(rect.left() + PAD, rect.top() + 16.0),
             Align2::LEFT_TOP,
-            24.0,
+            title_px,
             TEXT,
-            "MERCENARIES 2: WORLD IN FLAMES",
+            title,
         );
         let mut x = rect.left() + PAD;
         let tabs = [
@@ -605,8 +628,17 @@ impl App {
             (Some(Tab::WhatsNew), "WHAT'S NEW"),
             (Some(Tab::Gallery), "GALLERY"),
         ];
+        // Closer together, then smaller, where they would not all fit.
+        let room = rect.width() - 2.0 * PAD;
+        let words: f32 = tabs
+            .iter()
+            .map(|(_, name)| self.fonts.width(&p, Role::Heading, 19.0, name))
+            .sum();
+        let gaps = (tabs.len() - 1) as f32;
+        let gap = ((room - words) / gaps).clamp(16.0, 36.0);
+        let px = 19.0 * ((room - gap * gaps) / words).min(1.0);
         for (i, (tab, name)) in tabs.into_iter().enumerate() {
-            let w = self.fonts.width(&p, Role::Heading, 19.0, name);
+            let w = self.fonts.width(&p, Role::Heading, px, name);
             let hit = Rect::from_min_max(
                 pos2(x - 6.0, rect.bottom() - 44.0),
                 pos2(x + w + 6.0, rect.bottom()),
@@ -623,7 +655,7 @@ impl App {
                 Role::Heading,
                 pos2(x, rect.bottom() - 22.0),
                 Align2::LEFT_CENTER,
-                19.0,
+                px,
                 colour,
                 name,
             );
@@ -638,7 +670,7 @@ impl App {
                 self.tab = t;
                 self.picker_open = false;
             }
-            x += w + 36.0;
+            x += w + gap;
         }
     }
 
@@ -687,7 +719,7 @@ impl App {
                 Color32::from_black_alpha(110),
                 Color32::TRANSPARENT,
             );
-            self.fonts.text(
+            let caption = self.fonts.text(
                 &p,
                 Role::Heading,
                 pos2(hero.left() + PAD, hero.bottom() - 18.0),
@@ -697,12 +729,11 @@ impl App {
                 &art.caption.to_uppercase(),
             );
             // Its dots, and arrows to step through them.
+            // In the middle, or past the caption where that reaches it.
             let dots_w = count as f32 * 16.0;
+            let dots_left = (hero.center().x - dots_w / 2.0).max(caption.right() + 12.0);
             for i in 0..count {
-                let c = pos2(
-                    hero.center().x - dots_w / 2.0 + 8.0 + i as f32 * 16.0,
-                    hero.bottom() - 24.0,
-                );
+                let c = pos2(dots_left + 8.0 + i as f32 * 16.0, hero.bottom() - 24.0);
                 let r = ui.interact(
                     Rect::from_center_size(c, vec2(14.0, 14.0)),
                     Id::new(("dot", i)),
@@ -810,10 +841,23 @@ impl App {
         p.rect_filled(bar, 0.0, BAR);
         p.hline(bar.x_range(), bar.top(), Stroke::new(1.0, LINE));
 
-        // The save picker, at its left.
+        // The save picker, at its left, and Play in the middle; where the
+        // two would meet, Play is narrower and follows the picker.
+        let mut picker_w = 330.0_f32.min(bar.width() * 0.32);
+        let mut button = Rect::from_center_size(bar.center(), vec2(300.0, 68.0));
+        if bar.left() + PAD + picker_w + 12.0 > button.left() {
+            picker_w = 290.0_f32.min(bar.width() * 0.4);
+            button = Rect::from_min_size(
+                pos2(bar.left() + PAD + picker_w + 12.0, button.top()),
+                vec2(170.0, 68.0),
+            );
+        }
+        let (title, detail, who) = self.pick_lines(self.pick);
+        let detail = self.detail_lines(&p, &detail, picker_w - 92.0, compact(rect));
+        let picker_h = choice_height(60.0, detail.len());
         let picker = Rect::from_min_size(
-            pos2(bar.left() + PAD, bar.center().y - 30.0),
-            vec2(330.0_f32.min(bar.width() * 0.32), 60.0),
+            pos2(bar.left() + PAD, bar.center().y - picker_h / 2.0),
+            vec2(picker_w, picker_h),
         );
         let r = ui.interact(picker, Id::new("picker"), Sense::click());
         if r.clicked() {
@@ -828,8 +872,7 @@ impl App {
                 Color32::from_rgb(0x2a, 0x2a, 0x2a)
             },
         );
-        let (title, detail, who) = self.pick_lines(self.pick);
-        self.choice(&p, picker, &title, &detail, who.as_deref());
+        self.choice(&p, picker, 32.0, &title, &detail, who.as_deref());
         caret(
             &p,
             pos2(picker.right() - 18.0, picker.center().y),
@@ -837,8 +880,7 @@ impl App {
             self.picker_open,
         );
 
-        // Play, in the middle.
-        let button = Rect::from_center_size(bar.center(), vec2(300.0, 68.0));
+        // Play.
         let r = ui.interact(button, Id::new("play"), Sense::click());
         let fill = if r.hovered() { GREEN_HOVER } else { GREEN };
         p.rect_filled(button, 4.0, GREEN_EDGE);
@@ -870,38 +912,69 @@ impl App {
             None if !game.is_file() => (format!("{} not found", file_name(&game)), WARN),
             None => ("Ready to play".to_owned(), DIM),
         };
+        let name = saves::hero_name(match self.pick {
+            Pick::Slot(n) => self
+                .slot(n)
+                .and_then(|s| s.hero.as_deref())
+                .unwrap_or(self.hero()),
+            Pick::New => self.hero(),
+        });
+        let max = bar.right() - PAD - (button.right() + 12.0);
         self.fonts.text(
             &p,
             Role::BodyBold,
             right - vec2(0.0, 2.0),
             Align2::RIGHT_BOTTOM,
-            19.0,
+            self.fit_px(&p, Role::BodyBold, 19.0, name, max),
             TEXT,
-            saves::hero_name(match self.pick {
-                Pick::Slot(n) => self
-                    .slot(n)
-                    .and_then(|s| s.hero.as_deref())
-                    .unwrap_or(self.hero()),
-                Pick::New => self.hero(),
-            }),
+            name,
         );
-        let w = self.fonts.width(&p, Role::Body, 14.0, &line);
-        let max = bar.right() - PAD - (button.right() + 24.0);
-        let line = if w > max { ellipsis(&line, 48) } else { line };
-        self.fonts.text(
-            &p,
-            Role::Body,
-            right + vec2(0.0, 3.0),
-            Align2::RIGHT_TOP,
-            14.0,
-            colour,
-            &line,
-        );
+        self.status_lines(&p, hero, right, max, &line, colour, compact(rect));
 
         if self.picker_open {
-            self.picker_list(ui, picker);
+            self.picker_list(ui, picker, compact(rect));
         }
         self.build_chip(ui, picker_hero);
+    }
+
+    /// What is happening, under the player's name at the bar's right.
+    #[allow(clippy::too_many_arguments)]
+    fn status_lines(
+        &self,
+        p: &Painter,
+        hero: Rect,
+        right: Pos2,
+        max: f32,
+        line: &str,
+        colour: Color32,
+        small: bool,
+    ) {
+        let mut status = self.lines(p, Role::Body, 14.0, line, max);
+        if !small && status.len() > 1 {
+            let short = ellipsis(line, 48);
+            if self.fonts.width(p, Role::Body, 14.0, &short) <= max {
+                status = vec![short];
+            }
+        }
+        let mut at = if status.len() <= 3 {
+            right + vec2(0.0, 3.0)
+        } else {
+            // Too long for the bar (a long path): over the banner's top,
+            // under the build chip.
+            let w = 480.0_f32.min(hero.width() - 2.0 * PAD);
+            status = self.lines(p, Role::Body, 14.0, line, w - 24.0);
+            let note = Rect::from_min_size(
+                pos2(hero.right() - PAD - w, hero.top() + 56.0),
+                vec2(w, 16.0 * status.len() as f32 + 12.0),
+            );
+            p.rect_filled(note, 6.0, BAR);
+            note.right_top() + vec2(-12.0, 6.0)
+        };
+        for l in &status {
+            self.fonts
+                .text(p, Role::Body, at, Align2::RIGHT_TOP, 14.0, colour, l);
+            at.y += 16.0;
+        }
     }
 
     /// The picker's lines for `pick`: title, detail, whose.
@@ -927,8 +1000,28 @@ impl App {
         }
     }
 
-    /// One choice: a badge with the hero's initial, a title and a line.
-    fn choice(&self, p: &Painter, rect: Rect, title: &str, detail: &str, hero: Option<&str>) {
+    /// A choice's detail as its lines: cut short at 44 characters where
+    /// that fits `room`, else (and on a small page) whole and wrapped.
+    fn detail_lines(&self, p: &Painter, detail: &str, room: f32, small: bool) -> Vec<String> {
+        let short = ellipsis(detail, 44);
+        if !small && self.fonts.width(p, Role::Body, 13.0, &short) <= room {
+            vec![short]
+        } else {
+            self.lines(p, Role::Body, 13.0, detail, room)
+        }
+    }
+
+    /// One choice: a badge with the hero's initial, a title and its
+    /// detail's lines, the title kept `margin` short of the right edge.
+    fn choice(
+        &self,
+        p: &Painter,
+        rect: Rect,
+        margin: f32,
+        title: &str,
+        detail: &[String],
+        hero: Option<&str>,
+    ) {
         let badge =
             Rect::from_center_size(pos2(rect.left() + 30.0, rect.center().y), vec2(36.0, 36.0));
         p.rect_filled(badge, 4.0, hero_colour(hero));
@@ -944,27 +1037,34 @@ impl App {
             TEXT,
             &initial,
         );
+        let x = badge.right() + 12.0;
+        let px = self.fit_px(p, Role::BodyBold, 17.0, title, rect.right() - margin - x);
+        // One line of detail sits under the middle; with more, the block
+        // is centred.
+        let middle = rect.center().y - 8.0 * detail.len().saturating_sub(1) as f32;
         self.fonts.text(
             p,
             Role::BodyBold,
-            pos2(badge.right() + 12.0, rect.center().y),
+            pos2(x, middle),
             Align2::LEFT_BOTTOM,
-            17.0,
+            px,
             TEXT,
             title,
         );
-        self.fonts.text(
-            p,
-            Role::Body,
-            pos2(badge.right() + 12.0, rect.center().y + 3.0),
-            Align2::LEFT_TOP,
-            13.0,
-            DIM,
-            &ellipsis(detail, 44),
-        );
+        for (i, line) in detail.iter().enumerate() {
+            self.fonts.text(
+                p,
+                Role::Body,
+                pos2(x, middle + 3.0 + 16.0 * i as f32),
+                Align2::LEFT_TOP,
+                13.0,
+                DIM,
+                line,
+            );
+        }
     }
 
-    fn picker_list(&mut self, ui: &mut Ui, picker: Rect) {
+    fn picker_list(&mut self, ui: &mut Ui, picker: Rect, small: bool) {
         let mut picks = vec![Pick::New];
         picks.extend(
             self.slots
@@ -972,8 +1072,18 @@ impl App {
                 .filter(|s| s.problem.is_none())
                 .map(|s| Pick::Slot(s.number)),
         );
-        let row_h = 56.0;
-        let h = (picks.len() as f32 * row_h + 8.0).min(picker.top() - 120.0);
+        let width = picker.width() + 40.0;
+        let p = ui.painter().clone();
+        let rows: Vec<_> = picks
+            .into_iter()
+            .map(|pick| {
+                let (title, detail, who) = self.pick_lines(pick);
+                let detail = self.detail_lines(&p, &detail, width - 80.0, small);
+                (pick, title, detail, who)
+            })
+            .collect();
+        let all: f32 = rows.iter().map(|r| choice_height(56.0, r.2.len())).sum();
+        let h = (all + 8.0).min(picker.top() - 120.0);
         let area = Rect::from_min_max(
             pos2(picker.left(), picker.top() - 6.0 - h),
             pos2(picker.right() + 40.0, picker.top() - 6.0),
@@ -987,7 +1097,8 @@ impl App {
                 p.rect_stroke(area, 4.0, Stroke::new(1.0, LINE), StrokeKind::Inside);
                 ui.allocate_exact_size(area.size(), Sense::hover());
                 let mut y = area.top() + 4.0;
-                for (i, pick) in picks.into_iter().enumerate() {
+                for (i, (pick, title, detail, who)) in rows.into_iter().enumerate() {
+                    let row_h = choice_height(56.0, detail.len());
                     if y + row_h > area.bottom() {
                         break;
                     }
@@ -999,8 +1110,7 @@ impl App {
                     if r.hovered() || pick == self.pick {
                         p.rect_filled(row, 3.0, SIDEBAR_SELECTED);
                     }
-                    let (title, detail, who) = self.pick_lines(pick);
-                    self.choice(&p, row, &title, &detail, who.as_deref());
+                    self.choice(&p, row, 8.0, &title, &detail, who.as_deref());
                     if r.clicked() {
                         self.pick = pick;
                         self.picker_open = false;
@@ -1068,24 +1178,38 @@ impl App {
             }
             x += w + 8.0;
         }
-        self.fonts.text(
-            &p,
-            Role::Body,
-            pos2(tools.right(), new.center().y),
-            Align2::RIGHT_CENTER,
-            14.0,
-            FAINT,
-            &format!(
-                "{} of {} slots used  -  {}",
-                self.slots.iter().filter(|s| s.number > 0).count(),
-                saves::SLOTS,
-                self.paths.saves.display()
-            ),
+        let used = format!(
+            "{} of {} slots used  -  {}",
+            self.slots.iter().filter(|s| s.number > 0).count(),
+            saves::SLOTS,
+            self.paths.saves.display()
         );
+        // Beside the heroes where it fits, else on lines of its own.
+        let mut under = tools.bottom();
+        if self.fonts.width(&p, Role::Body, 14.0, &used) <= tools.right() - x - 8.0 {
+            self.fonts.text(
+                &p,
+                Role::Body,
+                pos2(tools.right(), new.center().y),
+                Align2::RIGHT_CENTER,
+                14.0,
+                FAINT,
+                &used,
+            );
+        } else {
+            let mut y = new.bottom() + 8.0;
+            for line in self.lines(&p, Role::Body, 14.0, &used, tools.width()) {
+                let at = pos2(tools.right(), y);
+                self.fonts
+                    .text(&p, Role::Body, at, Align2::RIGHT_TOP, 14.0, FAINT, &line);
+                y += 17.0;
+            }
+            under = under.max(y);
+        }
 
         // The list.
         let list = Rect::from_min_max(
-            pos2(rect.left() + PAD, tools.bottom() + 16.0),
+            pos2(rect.left() + PAD, under + 16.0),
             pos2(rect.right() - PAD, rect.bottom() - 12.0),
         );
         p.hline(list.x_range(), list.top() - 4.0, Stroke::new(1.0, LINE));
@@ -1108,8 +1232,27 @@ impl App {
             .auto_shrink([false, false])
             .show(&mut child, |ui| {
                 for s in &slots {
+                    // The detail wraps short of the buttons, and the row
+                    // grows with it.
+                    let has_copy = s.number > 0 || saves::free_slot(&self.paths.saves).is_some();
+                    let count = 1.0
+                        + f32::from(u8::from(s.problem.is_none()))
+                        + f32::from(u8::from(has_copy));
+                    // Of the row: 75 before the text, 104 a button.
+                    let room = ui.available_width() - 75.0 - 104.0 * count - 12.0;
+                    let (line, colour) = match &s.problem {
+                        Some(why) => (format!("Can't be loaded: {why}"), WARN),
+                        None => (self.detail(s, true), DIM),
+                    };
+                    let detail = self.lines(ui.painter(), Role::Body, 15.0, &line, room);
+                    let more = detail.len() > 1;
+                    let height = if more {
+                        76.0_f32.max(48.0 + 18.0 * detail.len() as f32)
+                    } else {
+                        76.0
+                    };
                     let (row, r) =
-                        ui.allocate_exact_size(vec2(ui.available_width(), 76.0), Sense::hover());
+                        ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
                     let p = ui.painter().clone();
                     if r.hovered() {
                         p.rect_filled(row, 4.0, Color32::from_rgb(0x2e, 0x2e, 0x2e));
@@ -1136,25 +1279,35 @@ impl App {
                     self.fonts.text(
                         &p,
                         Role::Heading,
-                        pos2(badge.right() + 16.0, row.center().y - 1.0),
+                        pos2(
+                            badge.right() + 16.0,
+                            if more {
+                                row.top() + 32.0
+                            } else {
+                                row.center().y - 1.0
+                            },
+                        ),
                         Align2::LEFT_BOTTOM,
                         21.0,
                         TEXT,
                         &s.title().to_uppercase(),
                     );
-                    let (line, colour) = match &s.problem {
-                        Some(why) => (format!("Can't be loaded: {why}"), WARN),
-                        None => (self.detail(s, true), DIM),
+                    let first = if more {
+                        row.top() + 36.0
+                    } else {
+                        row.center().y + 3.0
                     };
-                    self.fonts.text(
-                        &p,
-                        Role::Body,
-                        pos2(badge.right() + 16.0, row.center().y + 3.0),
-                        Align2::LEFT_TOP,
-                        15.0,
-                        colour,
-                        &line,
-                    );
+                    for (i, line) in detail.iter().enumerate() {
+                        self.fonts.text(
+                            &p,
+                            Role::Body,
+                            pos2(badge.right() + 16.0, first + 18.0 * i as f32),
+                            Align2::LEFT_TOP,
+                            15.0,
+                            colour,
+                            line,
+                        );
+                    }
                     // Its buttons, from the right.
                     let mut bx = row.right() - 8.0;
                     let confirm = self.confirm_delete == Some(s.number);
@@ -1262,37 +1415,6 @@ impl App {
         let now = SystemTime::now();
 
         // What the launcher counted itself, apart and marked so.
-        let own = Rect::from_min_size(
-            pos2(rect.left() + PAD, rect.top() + 20.0),
-            vec2(rect.width() - 2.0 * PAD, 112.0),
-        );
-        p.rect_filled(own, 6.0, BAR);
-        p.rect_stroke(own, 6.0, Stroke::new(1.0, LINE), StrokeKind::Inside);
-        self.fonts.text(
-            &p,
-            Role::Heading,
-            own.left_top() + vec2(18.0, 14.0),
-            Align2::LEFT_TOP,
-            20.0,
-            TEXT,
-            "ALL SAVES",
-        );
-        let tag = "LAUNCHER-TRACKED - counted by this launcher, not read from any save";
-        let tw = self.fonts.width(&p, Role::Body, 13.0, tag) + 20.0;
-        let chip = Rect::from_min_size(
-            pos2(own.right() - 18.0 - tw, own.top() + 12.0),
-            vec2(tw, 24.0),
-        );
-        p.rect_filled(chip, 12.0, Color32::from_rgb(0x30, 0x30, 0x30));
-        self.fonts.text(
-            &p,
-            Role::Body,
-            chip.center(),
-            Align2::CENTER_CENTER,
-            13.0,
-            WARN,
-            tag,
-        );
         let s = &self.launcher_stats;
         let last = s
             .last_played_at()
@@ -1308,15 +1430,55 @@ impl App {
             ("LONGEST SESSION", stats::duration_text(s.longest_seconds)),
             ("LAST PLAYED", format!("{last}{running}")),
         ];
-        let col = (own.width() - 36.0) / 4.0;
-        for (i, (label, value)) in figures.iter().enumerate() {
-            self.figure(
+        // Four abreast; two rows of two where one would not fit.
+        let width = rect.width() - 2.0 * PAD;
+        let fits = figures.iter().all(|(label, value)| {
+            self.figure_width(&p, label, value) <= (width - 36.0) / 4.0 - 8.0
+        });
+        let across = if fits { 4 } else { 2 };
+        let own = Rect::from_min_size(
+            pos2(rect.left() + PAD, rect.top() + 20.0),
+            vec2(width, if fits { 112.0 } else { 156.0 }),
+        );
+        p.rect_filled(own, 6.0, BAR);
+        p.rect_stroke(own, 6.0, Stroke::new(1.0, LINE), StrokeKind::Inside);
+        self.fonts.text(
+            &p,
+            Role::Heading,
+            own.left_top() + vec2(18.0, 14.0),
+            Align2::LEFT_TOP,
+            20.0,
+            TEXT,
+            "ALL SAVES",
+        );
+        let tag = "LAUNCHER-TRACKED - counted by this launcher, not read from any save";
+        let title = self.fonts.width(&p, Role::Heading, 20.0, "ALL SAVES");
+        let lines = self.lines(&p, Role::Body, 13.0, tag, width - 36.0 - title - 36.0);
+        let tw = lines
+            .iter()
+            .map(|l| self.fonts.width(&p, Role::Body, 13.0, l))
+            .fold(0.0, f32::max)
+            + 20.0;
+        let chip = Rect::from_min_size(
+            pos2(own.right() - 18.0 - tw, own.top() + 12.0),
+            vec2(tw, 8.0 + 16.0 * lines.len() as f32),
+        );
+        p.rect_filled(chip, 12.0, Color32::from_rgb(0x30, 0x30, 0x30));
+        for (i, line) in lines.iter().enumerate() {
+            self.fonts.text(
                 &p,
-                pos2(own.left() + 18.0 + col * i as f32, own.top() + 54.0),
-                label,
-                value,
-                TEXT,
+                Role::Body,
+                pos2(chip.center().x, chip.top() + 12.0 + 16.0 * i as f32),
+                Align2::CENTER_CENTER,
+                13.0,
+                WARN,
+                line,
             );
+        }
+        let col = (own.width() - 36.0) / across as f32;
+        for (i, (label, value)) in figures.iter().enumerate() {
+            let at = vec2(col * (i % across) as f32, 44.0 * (i / across) as f32);
+            self.figure(&p, own.min + vec2(18.0, 54.0) + at, label, value, TEXT);
         }
 
         // Each save, as its record and the scripts' data say.
@@ -1362,8 +1524,33 @@ impl App {
             .auto_shrink([false, false])
             .show(&mut child, |ui| {
                 for slot in &slots {
-                    let (row, _) =
-                        ui.allocate_exact_size(vec2(ui.available_width(), 118.0), Sense::hover());
+                    let stats = self
+                        .save_stats
+                        .iter()
+                        .find(|(n, _)| *n == slot.number)
+                        .map(|(_, s)| s);
+                    // The row is as tall as its figures need: lay them out
+                    // once without drawing. `190` in: past the badge (75)
+                    // and the name.
+                    let width = ui.available_width();
+                    let why = match stats {
+                        Some(Err(why)) => self.lines(
+                            ui.painter(),
+                            Role::Body,
+                            15.0,
+                            &format!("No stats: {why}"),
+                            width - 265.0 - 8.0,
+                        ),
+                        _ => Vec::new(),
+                    };
+                    let height = match stats {
+                        Some(Ok(st)) => {
+                            let dry = Rect::from_min_size(Pos2::ZERO, vec2(width, 0.0));
+                            self.save_row(ui.painter(), dry, 265.0, st, false)
+                        }
+                        _ => 118.0_f32.max(38.0 + 18.0 * why.len() as f32),
+                    };
+                    let (row, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
                     let p = ui.painter().clone();
                     let badge =
                         Rect::from_min_size(row.left_top() + vec2(13.0, 14.0), vec2(46.0, 46.0));
@@ -1403,26 +1590,20 @@ impl App {
                             .as_deref()
                             .map_or("Unknown mercenary", saves::hero_name),
                     );
-                    let stats = self
-                        .save_stats
-                        .iter()
-                        .find(|(n, _)| *n == slot.number)
-                        .map(|(_, s)| s);
                     let fx = x0 + 190.0;
-                    match stats {
-                        Some(Ok(st)) => self.save_row(&p, row, fx, st),
-                        Some(Err(why)) => {
-                            self.fonts.text(
-                                &p,
-                                Role::Body,
-                                pos2(fx, badge.top() + 6.0),
-                                Align2::LEFT_TOP,
-                                15.0,
-                                WARN,
-                                &format!("No stats: {why}"),
-                            );
-                        }
-                        None => {}
+                    if let Some(Ok(st)) = stats {
+                        self.save_row(&p, row, fx, st, true);
+                    }
+                    for (i, line) in why.iter().enumerate() {
+                        self.fonts.text(
+                            &p,
+                            Role::Body,
+                            pos2(fx, badge.top() + 6.0 + 18.0 * i as f32),
+                            Align2::LEFT_TOP,
+                            15.0,
+                            WARN,
+                            line,
+                        );
                     }
                     p.hline(
                         row.x_range(),
@@ -1433,8 +1614,16 @@ impl App {
             });
     }
 
-    /// One save's figures and standing, from `x` along `row`.
-    fn save_row(&self, p: &Painter, row: Rect, x: f32, st: &SaveStats) {
+    /// A figure's width: the wider of its label and value.
+    fn figure_width(&self, p: &Painter, label: &str, value: &str) -> f32 {
+        self.fonts
+            .width(p, Role::Heading, 13.0, label)
+            .max(self.fonts.width(p, Role::BodyBold, 19.0, value))
+    }
+
+    /// One save's figures and standing, from `x` along `row` (drawn if
+    /// `draw`); the height the row needs.
+    fn save_row(&self, p: &Painter, row: Rect, x: f32, st: &SaveStats, draw: bool) -> f32 {
         let played = st.played.map_or("-".to_owned(), |s| {
             let t = stats::duration_text(u64::from(s));
             match st.played_from {
@@ -1455,31 +1644,48 @@ impl App {
                 st.contracts.map_or("-".to_owned(), |c| c.to_string()),
             ),
         ];
-        let col = ((row.right() - x - 8.0) / figures.len() as f32).max(110.0);
+        let room = row.right() - x - 8.0;
+        let col = (room / figures.len() as f32).max(110.0);
+        let fits = figures.iter().enumerate().all(|(i, (label, value))| {
+            let end = if i + 1 < figures.len() {
+                col - 8.0
+            } else {
+                room - col * i as f32
+            };
+            self.figure_width(p, label, value) <= end
+        });
+        // Five abreast; three to a row where they would not fit.
+        let (across, col) = if fits {
+            (figures.len(), col)
+        } else {
+            (3, room / 3.0)
+        };
         for (i, (label, value)) in figures.iter().enumerate() {
-            self.figure(
-                p,
-                pos2(x + col * i as f32, row.top() + 12.0),
-                label,
-                value,
-                TEXT,
-            );
+            let at = vec2(col * (i % across) as f32, 44.0 * (i / across) as f32);
+            if draw {
+                self.figure(p, pos2(x, row.top() + 12.0) + at, label, value, TEXT);
+            }
         }
         // The factions' standing with her PMC.
-        let y = row.top() + 72.0;
+        let mut y = row.top() + 72.0 + 44.0 * ((figures.len() - 1) / across) as f32;
         let mut cx = x;
         if st.standing.is_empty() {
             let why = st.problem.as_deref().unwrap_or("not in this save");
             let note = format!("Faction standing: {why}");
-            self.fonts.text(
-                p,
-                Role::Body,
-                pos2(cx, y + 4.0),
-                Align2::LEFT_TOP,
-                14.0,
-                FAINT,
-                &note,
-            );
+            for (i, line) in self
+                .lines(p, Role::Body, 14.0, &note, room)
+                .iter()
+                .enumerate()
+            {
+                if i > 0 {
+                    y += 17.0;
+                }
+                if draw {
+                    let at = pos2(cx, y + 4.0);
+                    self.fonts
+                        .text(p, Role::Body, at, Align2::LEFT_TOP, 14.0, FAINT, line);
+                }
+            }
         }
         for &(abbrev, relation) in &st.standing {
             let name = save_stats::FACTIONS
@@ -1490,7 +1696,15 @@ impl App {
             let [r, g, b] = att.rgb();
             let text = format!("{name}  {} {}", att.label(), relation.round() as i64);
             let w = self.fonts.width(p, Role::Body, 14.0, &text) + 30.0;
+            if cx > x && cx + w > row.right() - 8.0 {
+                cx = x;
+                y += 34.0;
+            }
             let chip = Rect::from_min_size(pos2(cx, y), vec2(w, 28.0));
+            cx += w + 8.0;
+            if !draw {
+                continue;
+            }
             p.rect_filled(chip, 14.0, Color32::from_rgb(0x30, 0x30, 0x30));
             p.circle_filled(
                 pos2(chip.left() + 13.0, chip.center().y),
@@ -1506,19 +1720,22 @@ impl App {
                 TEXT,
                 &text,
             );
-            cx += w + 8.0;
         }
+        let mut height = y - row.top() + 46.0;
         if st.played_from == PlayedFrom::Scripts {
-            self.fonts.text(
-                p,
-                Role::Body,
-                pos2(row.right() - 8.0, row.bottom() - 6.0),
-                Align2::RIGHT_BOTTOM,
-                12.0,
-                FAINT,
-                "* the record says 0:00:00 (saved without the pause menu): the scripts' own clock",
-            );
+            let note =
+                "* the record says 0:00:00 (saved without the pause menu): the scripts' own clock";
+            let lines = self.lines(p, Role::Body, 12.0, note, room);
+            height += 15.0 * (lines.len() - 1) as f32;
+            for (i, line) in lines.iter().rev().enumerate() {
+                if draw {
+                    let at = pos2(row.right() - 8.0, row.bottom() - 6.0 - 15.0 * i as f32);
+                    self.fonts
+                        .text(p, Role::Body, at, Align2::RIGHT_BOTTOM, 12.0, FAINT, line);
+                }
+            }
         }
+        height
     }
 
     fn achievements_tab(&mut self, ui: &mut Ui, rect: Rect) {
@@ -1540,13 +1757,25 @@ impl App {
         if !slots.iter().any(|s| Some(s.number) == self.ach_slot) {
             self.ach_slot = slots.first().map(|s| s.number);
         }
+        // The count, at the chips' right where there is room for both on
+        // one row; else under the chips, which then wrap.
+        let summary = self.achievements_summary(self.ach_slot);
+        let right = rect.right() - PAD;
+        let chips: f32 = slots
+            .iter()
+            .map(|s| self.fonts.width(&p, Role::BodyBold, 15.0, &s.title()) + 34.0)
+            .sum();
+        let beside =
+            x + chips - 8.0 <= right - self.fonts.width(&p, Role::Body, 13.0, &summary) - 16.0;
+        let mut y = top.y;
         for s in &slots {
             let name = s.title();
             let w = self.fonts.width(&p, Role::BodyBold, 15.0, &name) + 26.0;
-            if x + w > rect.right() - PAD {
-                break;
+            if x + w > right {
+                x = top.x + 100.0;
+                y += 36.0;
             }
-            let chip = Rect::from_min_size(pos2(x, top.y + 2.0), vec2(w, 30.0));
+            let chip = Rect::from_min_size(pos2(x, y + 2.0), vec2(w, 30.0));
             let r = ui.interact(chip, Id::new(("ach-save", s.number)), Sense::click());
             let on = self.ach_slot == Some(s.number);
             p.rect_filled(
@@ -1585,39 +1814,21 @@ impl App {
                 "no save yet",
             );
         }
-        let earned: Option<Vec<&'static str>> = self.ach_slot.and_then(|n| {
-            self.save_stats
-                .iter()
-                .find(|(m, _)| *m == n)
-                .and_then(|(_, s)| s.as_ref().ok())
-                .and_then(|s| s.earned.clone())
-        });
+        let earned = self.earned(self.ach_slot);
 
+        let count_y = if beside { top.y } else { y + 34.0 };
         let list = Rect::from_min_max(
-            pos2(rect.left() + PAD, top.y + 52.0),
+            pos2(rect.left() + PAD, count_y + 52.0),
             pos2(rect.right() - PAD, rect.bottom() - 12.0),
         );
-        let count = self.achievements.len();
-        let tracked = self
-            .achievements
-            .iter()
-            .filter(|e| achievements::rule(&e.id).is_some())
-            .count();
-        let got = self
-            .achievements
-            .iter()
-            .filter(|e| achievements::state(&e.id, earned.as_deref()) == State::Earned)
-            .count();
         self.fonts.text(
             &p,
             Role::Body,
-            pos2(list.right(), top.y + 17.0),
+            pos2(list.right(), count_y + 17.0),
             Align2::RIGHT_CENTER,
             13.0,
             FAINT,
-            &format!(
-                "{got} earned of the {tracked} a save can show  -  {count} single-player in all"
-            ),
+            &summary,
         );
         p.hline(list.x_range(), list.top() - 4.0, Stroke::new(1.0, LINE));
         if self.achievements.is_empty() {
@@ -1643,12 +1854,6 @@ impl App {
             .auto_shrink([false, false])
             .show(&mut child, |ui| {
                 for e in &entries {
-                    let (row, r) =
-                        ui.allocate_exact_size(vec2(ui.available_width(), 58.0), Sense::hover());
-                    let p = ui.painter().clone();
-                    if r.hovered() {
-                        p.rect_filled(row, 4.0, Color32::from_rgb(0x2e, 0x2e, 0x2e));
-                    }
                     let state = achievements::state(&e.id, earned.as_deref());
                     let (mark, colour, label) = match state {
                         State::Earned => (GREEN, TEXT, "EARNED"),
@@ -1657,27 +1862,10 @@ impl App {
                             (Color32::from_rgb(0x30, 0x30, 0x30), FAINT, "NOT TRACKED")
                         }
                     };
-                    let badge = Rect::from_center_size(
-                        pos2(row.left() + 28.0, row.center().y),
-                        vec2(34.0, 34.0),
-                    );
-                    p.rect_filled(badge, 17.0, mark);
-                    if state == State::Earned {
-                        chevron(&p, badge.center(), 9.0, TEXT);
-                    }
                     let mut name = e.title().to_uppercase();
                     if e.required > 1 {
                         name = format!("{name}  (x{})", e.required);
                     }
-                    self.fonts.text(
-                        &p,
-                        Role::Heading,
-                        pos2(badge.right() + 14.0, row.center().y - 1.0),
-                        Align2::LEFT_BOTTOM,
-                        18.0,
-                        colour,
-                        &name,
-                    );
                     let how = match achievements::rule(&e.id) {
                         Some((_, how)) => how,
                         None => achievements::untracked_reason(&e.id, e.required),
@@ -1687,16 +1875,65 @@ impl App {
                         Some(o) => format!("{}  -  {how}", o.about),
                         None => format!("Not matched to the 360's list  -  {how}"),
                     };
-                    self.fonts.text(
-                        &p,
-                        Role::Body,
-                        pos2(badge.right() + 14.0, row.center().y + 3.0),
-                        Align2::LEFT_TOP,
-                        14.0,
-                        DIM,
-                        &line,
+                    // The words wrap short of the score and the pill, and
+                    // the row grows with them.
+                    let painter = ui.painter();
+                    let w = self.fonts.width(painter, Role::Heading, 13.0, label) + 22.0;
+                    let score = official.map_or(0.0, |o| {
+                        let g = format!("{}G", o.score);
+                        self.fonts.width(painter, Role::BodyBold, 16.0, &g) + 14.0
+                    });
+                    let width = ui.available_width();
+                    // The row less the badge (59), pill, score and gaps.
+                    let room = width - 59.0 - 10.0 - w - score - 12.0;
+                    let names = self.lines(painter, Role::Heading, 18.0, &name, room);
+                    let lines = self.lines(painter, Role::Body, 14.0, &line, room);
+                    let more = names.len() + lines.len() > 2;
+                    let height = if more {
+                        58.0_f32.max(14.0 + 21.0 * names.len() as f32 + 17.0 * lines.len() as f32)
+                    } else {
+                        58.0
+                    };
+                    let (row, r) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
+                    let p = ui.painter().clone();
+                    if r.hovered() {
+                        p.rect_filled(row, 4.0, Color32::from_rgb(0x2e, 0x2e, 0x2e));
+                    }
+                    let badge = Rect::from_center_size(
+                        pos2(row.left() + 28.0, row.center().y),
+                        vec2(34.0, 34.0),
                     );
-                    let w = self.fonts.width(&p, Role::Heading, 13.0, label) + 22.0;
+                    p.rect_filled(badge, 17.0, mark);
+                    if state == State::Earned {
+                        chevron(&p, badge.center(), 9.0, TEXT);
+                    }
+                    let middle = if more {
+                        row.top() + 7.0 + 21.0 * names.len() as f32
+                    } else {
+                        row.center().y - 1.0
+                    };
+                    for (i, name) in names.iter().rev().enumerate() {
+                        self.fonts.text(
+                            &p,
+                            Role::Heading,
+                            pos2(badge.right() + 14.0, middle - 21.0 * i as f32),
+                            Align2::LEFT_BOTTOM,
+                            18.0,
+                            colour,
+                            name,
+                        );
+                    }
+                    for (i, line) in lines.iter().enumerate() {
+                        self.fonts.text(
+                            &p,
+                            Role::Body,
+                            pos2(badge.right() + 14.0, middle + 4.0 + 17.0 * i as f32),
+                            Align2::LEFT_TOP,
+                            14.0,
+                            DIM,
+                            line,
+                        );
+                    }
                     let pill = Rect::from_min_size(
                         pos2(row.right() - 10.0 - w, row.center().y - 12.0),
                         vec2(w, 24.0),
@@ -1733,6 +1970,34 @@ impl App {
                     );
                 }
             });
+    }
+
+    /// What save slot `n` shows earned.
+    fn earned(&self, n: Option<u32>) -> Option<Vec<&'static str>> {
+        n.and_then(|n| {
+            self.save_stats
+                .iter()
+                .find(|(m, _)| *m == n)
+                .and_then(|(_, s)| s.as_ref().ok())
+                .and_then(|s| s.earned.clone())
+        })
+    }
+
+    /// The Achievements page's count, for slot `n`.
+    fn achievements_summary(&self, n: Option<u32>) -> String {
+        let earned = self.earned(n);
+        let count = self.achievements.len();
+        let tracked = self
+            .achievements
+            .iter()
+            .filter(|e| achievements::rule(&e.id).is_some())
+            .count();
+        let got = self
+            .achievements
+            .iter()
+            .filter(|e| achievements::state(&e.id, earned.as_deref()) == State::Earned)
+            .count();
+        format!("{got} earned of the {tracked} a save can show  -  {count} single-player in all")
     }
 
     // ---- updates ----
@@ -1876,20 +2141,31 @@ impl App {
         }
     }
 
+    /// What the header's corner button says, when there is one.
+    fn corner_label(&self) -> Option<&'static str> {
+        if self.restart_needed {
+            Some("RESTART TO UPDATE")
+        } else if self.upd_run.is_some() {
+            Some("UPDATING...")
+        } else if matches!(self.standing(), Some(Standing::Behind | Standing::Unknown)) {
+            Some("UPDATE AVAILABLE")
+        } else {
+            None
+        }
+    }
+
+    fn corner_width(&self, p: &Painter, label: &str) -> f32 {
+        self.fonts.width(p, Role::Heading, 15.0, label) + 28.0
+    }
+
     /// The header's corner: an update waiting, or a restart.
     fn update_corner(&mut self, ui: &mut Ui, rect: Rect) {
         let ctx = ui.ctx().clone();
-        let label = if self.restart_needed {
-            "RESTART TO UPDATE"
-        } else if self.upd_run.is_some() {
-            "UPDATING..."
-        } else if matches!(self.standing(), Some(Standing::Behind | Standing::Unknown)) {
-            "UPDATE AVAILABLE"
-        } else {
+        let Some(label) = self.corner_label() else {
             return;
         };
         let p = ui.painter_at(rect);
-        let w = self.fonts.width(&p, Role::Heading, 15.0, label) + 28.0;
+        let w = self.corner_width(&p, label);
         let b = Rect::from_min_size(
             pos2(rect.right() - PAD - w, rect.top() + 14.0),
             vec2(w, 32.0),
@@ -2005,6 +2281,10 @@ impl App {
         let top = Rect::from_min_max(inner.min, pos2(inner.right(), inner.bottom() - 180.0));
         let mut child = ui.new_child(UiBuilder::new().max_rect(top));
         let mut changed = false;
+        let small = compact(rect);
+        // Beside the folders' labels: what a line of them has.
+        let room = top.width() - 160.0;
+        let field = room.min(460.0);
         let fonts = &self.fonts;
         let heading = |ui: &mut Ui, text: &str| {
             let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::hover());
@@ -2022,7 +2302,7 @@ impl App {
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(&mut child, |ui| {
-                ui.set_max_width(720.0);
+                ui.set_max_width(720.0_f32.min(ui.available_width()));
                 heading(ui, "GAME WINDOW");
                 egui::Grid::new("window")
                     .num_columns(2)
@@ -2092,14 +2372,7 @@ impl App {
                             .install
                             .as_ref()
                             .map_or("Not found".to_owned(), |i| i.root.display().to_string());
-                        if ui
-                            .add(
-                                egui::TextEdit::singleline(&mut text)
-                                    .hint_text(hint)
-                                    .desired_width(460.0),
-                            )
-                            .changed()
-                        {
+                        if path_edit(ui, &mut text, &hint, field, small) {
                             self.settings.install =
                                 (!text.trim().is_empty()).then(|| text.trim().into());
                             changed = true;
@@ -2116,7 +2389,7 @@ impl App {
                                 WARN,
                             ),
                         };
-                        ui.colored_label(colour, line);
+                        ui.colored_label(colour, wrap_label(ui, &line, room));
                         ui.end_row();
                         ui.label("Game program");
                         let game =
@@ -2127,21 +2400,16 @@ impl App {
                             .as_ref()
                             .map(|p| p.display().to_string())
                             .unwrap_or_default();
-                        if ui
-                            .add(
-                                egui::TextEdit::singleline(&mut text)
-                                    .hint_text(game.display().to_string())
-                                    .desired_width(460.0),
-                            )
-                            .changed()
-                        {
+                        let hint = game.display().to_string();
+                        if path_edit(ui, &mut text, &hint, field, small) {
                             self.settings.game =
                                 (!text.trim().is_empty()).then(|| text.trim().into());
                             changed = true;
                         }
                         ui.end_row();
                         ui.label("Saves");
-                        ui.colored_label(DIM, self.paths.saves.display().to_string());
+                        let saves = self.paths.saves.display().to_string();
+                        ui.colored_label(DIM, wrap_label(ui, &saves, room));
                         ui.end_row();
                     });
                 ui.add_space(8.0);
@@ -2480,6 +2748,91 @@ fn ellipsis(s: &str, max: usize) -> String {
     }
 }
 
+/// Whether a page this wide is one of the small ones (a window of 1280
+/// or less), where lines that are otherwise cut short are wrapped.
+fn compact(page: Rect) -> bool {
+    page.width() <= 1280.0 - SIDEBAR_W + 0.5
+}
+
+/// `text` wrapped for one of egui's labels where it would not wrap by
+/// itself (in a grid).
+fn wrap_label(ui: &Ui, text: &str, room: f32) -> String {
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    wrap(text, room, |s| {
+        ui.painter()
+            .layout_no_wrap(s.to_owned(), font.clone(), Color32::WHITE)
+            .size()
+            .x
+    })
+    .join("\n")
+}
+
+/// A folder's or program's field, `width` wide; whether it was changed.
+/// On a small page a path too long for one line takes more.
+fn path_edit(ui: &mut Ui, text: &mut String, hint: &str, width: f32, small: bool) -> bool {
+    let shown = if text.is_empty() { hint } else { text.as_str() };
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    let long = ui
+        .painter()
+        .layout_no_wrap(shown.to_owned(), font, Color32::WHITE)
+        .size()
+        .x
+        > width - 8.0;
+    let edit = if small && long {
+        egui::TextEdit::multiline(text).desired_rows(1)
+    } else {
+        egui::TextEdit::singleline(text)
+    };
+    let changed = ui.add(edit.hint_text(hint).desired_width(width)).changed();
+    if changed {
+        text.retain(|c| c != '\n');
+    }
+    changed
+}
+
+/// A choice's height with `lines` of detail: `least`, or what they need.
+fn choice_height(least: f32, lines: usize) -> f32 {
+    least.max(28.0 + 16.0 * lines as f32)
+}
+
+/// `text` in lines no wider than `room` (by `width`): broken after a
+/// space or a path's separator, and inside a word only if the word alone
+/// is too wide. Text that fits stays as it is.
+fn wrap(text: &str, room: f32, width: impl Fn(&str) -> f32) -> Vec<String> {
+    if width(text) <= room {
+        return vec![text.to_owned()];
+    }
+    let mut lines = Vec::new();
+    let mut line = String::new();
+    for word in text.split_inclusive([' ', '/', '\\', '\n']) {
+        let longer = format!("{line}{word}");
+        if width(longer.trim_end()) <= room {
+            line = longer;
+        } else {
+            if !line.trim().is_empty() {
+                lines.push(line.trim_end().to_owned());
+            }
+            line.clear();
+            for c in word.chars() {
+                line.push(c);
+                if width(line.trim_end()) > room && line.chars().count() > 1 {
+                    line.pop();
+                    lines.push(std::mem::take(&mut line));
+                    line.push(c);
+                }
+            }
+        }
+        if line.ends_with('\n') {
+            lines.push(line.trim_end().to_owned());
+            line.clear();
+        }
+    }
+    if !line.trim().is_empty() {
+        lines.push(line.trim_end().to_owned());
+    }
+    lines
+}
+
 fn file_name(p: &std::path::Path) -> String {
     p.file_name().map_or_else(
         || p.display().to_string(),
@@ -2504,6 +2857,9 @@ fn write_png(path: &std::path::Path, image: &egui::ColorImage) -> Result<(), Str
         .collect();
     writer.write_image_data(&bytes).map_err(|e| e.to_string())
 }
+
+#[cfg(test)]
+mod layout_tests;
 
 #[cfg(test)]
 mod tests {

@@ -34,6 +34,15 @@ impl std::fmt::Debug for GalleryPage {
     }
 }
 
+#[cfg(test)]
+impl GalleryPage {
+    /// The page as showing the cut-scene list `list`.
+    pub(super) fn show_movies(&mut self, list: Vec<MovieItem>) {
+        self.movies = true;
+        self.movie_list = Some(list);
+    }
+}
+
 impl App {
     fn gallery_start_loading(&mut self, ctx: &egui::Context) {
         let g = &mut self.gallery;
@@ -141,15 +150,20 @@ impl App {
                 ),
             }
         };
-        self.fonts.text(
-            &p,
-            Role::Body,
-            top.right_center() - vec2(18.0, 0.0),
-            Align2::RIGHT_CENTER,
-            13.0,
-            FAINT,
-            &note,
-        );
+        // At the chips' right, on as many lines as that takes.
+        let lines = self.lines(&p, Role::Body, 13.0, &note, top.right() - 18.0 - x - 8.0);
+        let first = top.center().y - 8.0 * (lines.len() - 1) as f32;
+        for (i, line) in lines.iter().enumerate() {
+            self.fonts.text(
+                &p,
+                Role::Body,
+                pos2(top.right() - 18.0, first + 16.0 * i as f32),
+                Align2::RIGHT_CENTER,
+                13.0,
+                FAINT,
+                line,
+            );
+        }
         let list = Rect::from_min_max(
             pos2(rect.left() + PAD, top.bottom() + 16.0),
             rect.max - vec2(PAD, 12.0),
@@ -161,15 +175,19 @@ impl App {
         let music = match &self.gallery.music {
             Some(Ok(m)) => m,
             Some(Err(e)) => {
-                self.fonts.text(
-                    &p,
-                    Role::Body,
-                    list.center_top() + vec2(0.0, 40.0),
-                    Align2::CENTER_TOP,
-                    16.0,
-                    WARN,
-                    &format!("The music could not be read: {e}"),
-                );
+                let why = format!("The music could not be read: {e}");
+                let lines = self.lines(&p, Role::Body, 16.0, &why, list.width());
+                for (i, line) in lines.iter().enumerate() {
+                    self.fonts.text(
+                        &p,
+                        Role::Body,
+                        list.center_top() + vec2(0.0, 40.0 + 20.0 * i as f32),
+                        Align2::CENTER_TOP,
+                        16.0,
+                        WARN,
+                        line,
+                    );
+                }
                 return;
             }
             None => return,
@@ -273,15 +291,18 @@ impl App {
             }
         }
         if let Some((text, bad)) = &self.gallery.note {
-            self.fonts.text(
-                &p,
-                Role::Body,
-                rect.center_bottom() - vec2(0.0, 6.0),
-                Align2::CENTER_BOTTOM,
-                13.0,
-                if *bad { WARN } else { DIM },
-                text,
-            );
+            let lines = self.lines(&p, Role::Body, 13.0, text, list.width());
+            for (i, line) in lines.iter().rev().enumerate() {
+                self.fonts.text(
+                    &p,
+                    Role::Body,
+                    rect.center_bottom() - vec2(0.0, 6.0 + 16.0 * i as f32),
+                    Align2::CENTER_BOTTOM,
+                    13.0,
+                    if *bad { WARN } else { DIM },
+                    line,
+                );
+            }
         }
     }
 
@@ -355,21 +376,28 @@ impl App {
             return;
         }
         let ffmpeg = m2_engine::bink::ffmpeg();
+        // The room kept under the list for its note.
+        let mut foot = 26.0;
         if ffmpeg.is_none() {
-            self.fonts.text(
-                &p,
-                Role::Body,
-                list.center_bottom() - vec2(0.0, 6.0),
-                Align2::CENTER_BOTTOM,
-                13.0,
-                WARN,
-                "Cut-scenes need ffmpeg: put ffmpeg.exe beside the launcher or on the PATH, \
-                 or name it in M2_FFMPEG. Music plays without it.",
-            );
+            let why = "Cut-scenes need ffmpeg: put ffmpeg.exe beside the launcher or on the PATH, \
+                       or name it in M2_FFMPEG. Music plays without it.";
+            let lines = self.lines(&p, Role::Body, 13.0, why, list.width());
+            foot += 16.0 * (lines.len() - 1) as f32;
+            for (i, line) in lines.iter().rev().enumerate() {
+                self.fonts.text(
+                    &p,
+                    Role::Body,
+                    list.center_bottom() - vec2(0.0, 6.0 + 16.0 * i as f32),
+                    Align2::CENTER_BOTTOM,
+                    13.0,
+                    WARN,
+                    line,
+                );
+            }
         }
         let items = self.gallery.movie_list.clone().unwrap_or_default();
         let mut clicked: Option<String> = None;
-        let rows = list.with_max_y(list.bottom() - 26.0);
+        let rows = list.with_max_y(list.bottom() - foot);
         let mut child = ui.new_child(UiBuilder::new().max_rect(rows));
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])

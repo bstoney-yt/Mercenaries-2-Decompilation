@@ -93,6 +93,10 @@ impl GameFont {
 #[derive(Debug, Default)]
 pub struct Fonts {
     pub fonts: HashMap<Role, GameFont>,
+    /// What [`Fonts::text`] drew: the text, its box and the clip it was
+    /// drawn under, for the layout tests.
+    #[cfg(test)]
+    pub drawn: std::cell::RefCell<Vec<(String, Rect, Rect)>>,
 }
 
 impl Fonts {
@@ -122,7 +126,7 @@ impl Fonts {
         colour: Color32,
         text: &str,
     ) -> Rect {
-        match self.fonts.get(&role) {
+        let rect = match self.fonts.get(&role) {
             Some(f) => {
                 let (up, down) = f.metrics(px);
                 let size = vec2(f.width(text, px), up + down);
@@ -131,7 +135,12 @@ impl Fonts {
                 rect
             }
             None => painter.text(at, align, text, fallback(role, px), colour),
-        }
+        };
+        #[cfg(test)]
+        self.drawn
+            .borrow_mut()
+            .push((text.to_owned(), rect, painter.clip_rect()));
+        rect
     }
 }
 
