@@ -106,6 +106,23 @@ fn walker_cap(zone: Option<&m2_engine::population::DensityZone>, pursuit: bool) 
     }
 }
 
+/// A helicopter's own ahead and across for the movement stick `movement`
+/// seen from a camera turned `yaw`, the helicopter standing at `at`
+/// (0x824307C0).
+pub(crate) fn heli_sticks(movement: Vec2, yaw: f32, at: Mat4) -> (f32, f32) {
+    let cam_ahead = Vec3::new(yaw.sin(), 0.0, yaw.cos());
+    let cam_right = Vec3::new(-yaw.cos(), 0.0, yaw.sin());
+    let way = cam_ahead * movement.y + cam_right * movement.x;
+    let h = at.transform_vector3(Vec3::Z);
+    let h = h.x.atan2(h.z);
+    let own_ahead = Vec3::new(h.sin(), 0.0, h.cos());
+    let own_right = Vec3::new(-h.cos(), 0.0, h.sin());
+    (
+        way.dot(own_ahead).clamp(-1.0, 1.0),
+        way.dot(own_right).clamp(-1.0, 1.0),
+    )
+}
+
 #[derive(Debug)]
 pub struct Game {
     pub scene: Scene,
@@ -2067,20 +2084,9 @@ impl Game {
                     let heli = v.spec.tuning.flight.filter(|_| v.spec.is_helicopter());
                     let (ahead, across, steer) = match (heli, physics.vehicle_transform(id)) {
                         (Some(f), Some(at)) => {
-                            let yaw = player.yaw;
-                            let cam_ahead = Vec3::new(yaw.sin(), 0.0, yaw.cos());
-                            let cam_right = Vec3::new(-yaw.cos(), 0.0, yaw.sin());
-                            let way = cam_ahead * intent.movement.y + cam_right * intent.movement.x;
-                            let h = at.transform_vector3(Vec3::Z);
-                            let h = h.x.atan2(h.z);
-                            let own_ahead = Vec3::new(h.sin(), 0.0, h.cos());
-                            let own_right = Vec3::new(-h.cos(), 0.0, h.sin());
+                            let (ahead, across) = heli_sticks(intent.movement, player.yaw, at);
                             let turn = intent.look.x / dt.max(1e-3) / f.yaw.max(1e-3);
-                            (
-                                way.dot(own_ahead).clamp(-1.0, 1.0),
-                                way.dot(own_right).clamp(-1.0, 1.0),
-                                turn.clamp(-1.0, 1.0),
-                            )
+                            (ahead, across, turn.clamp(-1.0, 1.0))
                         }
                         _ => (intent.movement.y, intent.movement.x, -intent.movement.x),
                     };

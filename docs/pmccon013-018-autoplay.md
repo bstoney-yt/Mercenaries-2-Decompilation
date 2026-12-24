@@ -3,7 +3,8 @@
 Investigated 2026-12-23 on `main` at `2eceef15`, from the code and the
 public text of issues #885, #890 and #1598. No game data and no run logs
 were available. Line numbers are at that commit. A run log of PmcCon013
-was read on 2026-12-24 (last section).
+was read on 2026-12-24, and the autoplay then got its winch step (the last
+two sections, which replace what the earlier ones say it cannot do).
 
 ## Answer
 
@@ -208,3 +209,60 @@ also from where the exit put her. A mark of another kind still boards.
 - That nothing else moves her off the mark in the game. A rerun of
   PmcCon013 would show it: no "getting into ... standing by" after the
   "Stack the toolbox" objective.
+
+## 2026-12-24: the winch step
+
+The sections above that say the autoplay cannot winch describe it before
+this step.
+
+**What the objective checks.** The check is the contract script's
+`PollHeight` (`docs/BETA_READINESS.md` lists the function), which is game
+data and was not read here. The repository records it in three places:
+
+| Recorded | Where |
+|---|---|
+| Over 5 m up, still, and off the winch for 3 s | `crates/m2-alpha/src/winch_check.rs:12-13` |
+| Within 10 m (of what is not said) | `winch_check.rs:41` |
+| Over 5 m up and not moving at all, "as `PollHeight` asks" | `crates/m2-alpha/src/winches.rs:915` |
+
+Evidence level: Inferred. These are an earlier reading of the script, not
+checked again. So raising the toolbox is not enough: it has to lie on
+something, off the winch.
+
+**The step** (`crates/m2-alpha/src/winch_lift.rs`; all of it invented bot
+tuning, no game rule changes). With "Stack the toolbox" up
+(`autoplay.rs`, `Autoplay::stack`):
+
+1. On foot, she boards the nearest helicopter with a winch. Seated in one,
+   she stays in it.
+2. She hovers over the toolbox and presses the winch button. The magnet
+   hooks it.
+3. She looks for the nearest level place at least 5.3 m over where it lay,
+   within 8 m, on what stands fixed.
+4. She climbs, flies over the place, lowers the load onto it, presses the
+   button to drop it, presses again to reel in, and holds still.
+5. With no such place she holds the load up and logs
+   `nothing 5 m up within 8 m to set it on`. That does not complete the
+   objective.
+
+Her inputs are the move, climb, descend and winch button of `Intent`. The
+helicopter's stick mapping is now `game::heli_sticks`, unchanged, so that
+the test flies as the game does.
+
+Tests (`winch_lift`, headless: real winch, cable and flight physics, a
+block for the toolbox, a tank's body with the schema's default flight
+values): `she_winches_the_load_up_and_stacks_it_within_the_time_limit`
+(300 s, from the log: objective at 44.8 s, cancel at 344.7 s) and
+`with_nothing_high_to_set_it_on_she_holds_it_up`.
+
+**Not shown:**
+
+- That the island has a place for it: something fixed, level, 5.3 m over
+  the toolbox and within 8 m. `--winch-check` puts up a block of its own.
+  If there is none, stacking it needs containers winched there first, which
+  the autoplay does not do.
+- That the script accepts it, and what its 10 m is measured from.
+- That the UH1's own flight values and models fly and hang as the test's do.
+
+A bot rerun of PmcCon013 shows all three: the `autoplay: winch:` lines, the
+`winch:` lines of the game and the objective's change.

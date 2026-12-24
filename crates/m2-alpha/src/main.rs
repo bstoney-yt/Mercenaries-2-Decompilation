@@ -159,6 +159,7 @@ mod vehicle_round_check;
 mod walk_check;
 mod warmup;
 mod winch_check;
+mod winch_lift;
 mod winches;
 
 use crate::hero::Hero;
