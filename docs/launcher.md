@@ -52,6 +52,13 @@ points of interest). Nothing from the game is committed or cached on disk.
   the EA and Pandemic movies, keeping the launcher open, and the install,
   program and save folders. Kept in `m2-launcher.toml` beside it.
 
+The launcher's window can be as small as 960 x 600. Text is measured, and
+only where it would not fit is it changed: lines wrap (folder paths after a
+separator), the header's tabs close up and then shrink, the Play button is
+narrower and sits beside the save picker, and rows grow. At 1280 wide and
+under, What's New and Contracts show their lines whole; in a larger window
+they are cut to one line, with the whole on hover.
+
 ## Linux
 
 Built from source (`cargo build --release -p m2-launcher -p m2-alpha`);
@@ -78,14 +85,15 @@ What is missing:
 - Names are case-sensitive: the folder needs `data/vz.wad` spelled so,
   and the other files as the game asks for them. Not checked against a
   real install copied to Linux.
-- No sound, in the game or the gallery (`cpal` is built on Windows and
-  Android only).
-- No controller (XInput is Windows only): keyboard and mouse.
 - The game shows no error box when it cannot start: the launcher says it
   stopped, and `last-run.log` says why.
 - Pasting a co-op invite from the clipboard does not work.
 - Cut-scenes need `ffmpeg` on the `PATH` or beside the programs. The
   messages about it still say `ffmpeg.exe`.
+
+Sound and controller support on Linux are changes of their own, apart from
+the launcher's. A build made from source that does not have them yet is
+silent, or takes keyboard and mouse only.
 
 ## Updates
 

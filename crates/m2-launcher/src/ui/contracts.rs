@@ -9,7 +9,7 @@ use egui::{
 };
 use m2_tracker::{Status, Tracker, group};
 
-use super::{App, BAR, BG, DIM, FAINT, LINE, PAD, TEXT};
+use super::{App, BAR, BG, DIM, FAINT, LINE, PAD, TEXT, compact};
 use crate::assets::Role;
 
 /// The tracker as built in.
@@ -71,43 +71,74 @@ impl App {
         let counts = t.counts();
         let total = t.contracts.len().max(1);
 
-        // The progress panel.
+        // The progress panel. Its heading and date share a line where they
+        // fit, and its filter chips wrap, so its height is worked out
+        // first.
+        let playable = counts[&Status::Playable] + counts[&Status::PlayableWithGaps];
+        let heading = format!(
+            "{playable} OF {} CONTRACTS COMPLETE ({} WITHOUT GAPS)",
+            t.contracts.len(),
+            counts[&Status::Playable]
+        );
+        let updated = format!(
+            "Updated {} - from recorded autoplay and playtest runs",
+            t.updated
+        );
+        let width = rect.width() - 2.0 * PAD;
+        let inside = width - 36.0;
+        let heading_px = self.fit_px(&p, Role::Heading, 20.0, &heading, inside);
+        let beside = self.fonts.width(&p, Role::Heading, 20.0, &heading)
+            + self.fonts.width(&p, Role::Body, 13.0, &updated)
+            + 16.0
+            <= inside;
+        let down = if beside { 0.0 } else { 20.0 };
+        let chips: Vec<(Option<Status>, String)> =
+            std::iter::once((None, format!("All {}", t.contracts.len())))
+                .chain(
+                    Status::ALL
+                        .iter()
+                        .map(|&s| (Some(s), format!("{} {}", s.label(), counts[&s]))),
+                )
+                .collect();
+        let mut at = vec2(0.0, 0.0);
+        let places: Vec<(egui::Vec2, f32)> = chips
+            .iter()
+            .map(|(_, label)| {
+                let w = self.fonts.width(&p, Role::Body, 13.0, label) + 34.0;
+                if at.x > 0.0 && at.x + w > inside {
+                    at = vec2(0.0, at.y + 32.0);
+                }
+                let place = at;
+                at.x += w + 8.0;
+                (place, w)
+            })
+            .collect();
         let top = Rect::from_min_size(
             pos2(rect.left() + PAD, rect.top() + 20.0),
-            vec2(rect.width() - 2.0 * PAD, 118.0),
+            vec2(width, 118.0 + down + at.y),
         );
         p.rect_filled(top, 6.0, BAR);
         p.rect_stroke(top, 6.0, Stroke::new(1.0, LINE), StrokeKind::Inside);
-        let playable = counts[&Status::Playable] + counts[&Status::PlayableWithGaps];
         self.fonts.text(
             &p,
             Role::Heading,
             top.left_top() + vec2(18.0, 14.0),
             Align2::LEFT_TOP,
-            20.0,
+            heading_px,
             TEXT,
-            &format!(
-                "{playable} OF {} CONTRACTS COMPLETE ({} WITHOUT GAPS)",
-                t.contracts.len(),
-                counts[&Status::Playable]
-            ),
+            &heading,
         );
-        self.fonts.text(
-            &p,
-            Role::Body,
-            pos2(top.right() - 18.0, top.top() + 18.0),
-            Align2::RIGHT_TOP,
-            13.0,
-            FAINT,
-            &format!(
-                "Updated {} - from recorded autoplay and playtest runs",
-                t.updated
-            ),
-        );
-        let bar = Rect::from_min_size(
-            top.left_top() + vec2(18.0, 50.0),
-            vec2(top.width() - 36.0, 16.0),
-        );
+        let date = if beside {
+            (
+                pos2(top.right() - 18.0, top.top() + 18.0),
+                Align2::RIGHT_TOP,
+            )
+        } else {
+            (top.left_top() + vec2(18.0, 38.0), Align2::LEFT_TOP)
+        };
+        self.fonts
+            .text(&p, Role::Body, date.0, date.1, 13.0, FAINT, &updated);
+        let bar = Rect::from_min_size(top.left_top() + vec2(18.0, 50.0 + down), vec2(inside, 16.0));
         p.rect_filled(bar, 4.0, Color32::from_rgb(0x30, 0x30, 0x30));
         let mut x = bar.left();
         for s in Status::ALL {
@@ -125,18 +156,9 @@ impl App {
         // Legend chips double as filters.
         let key = Id::new("contracts-filter");
         let mut filter: Option<Status> = ui.ctx().data(|d| d.get_temp(key)).flatten();
-        let mut cx = bar.left();
-        let chips: Vec<(Option<Status>, String)> =
-            std::iter::once((None, format!("All {}", t.contracts.len())))
-                .chain(
-                    Status::ALL
-                        .iter()
-                        .map(|&s| (Some(s), format!("{} {}", s.label(), counts[&s]))),
-                )
-                .collect();
-        for (i, (f, label)) in chips.iter().enumerate() {
-            let w = self.fonts.width(&p, Role::Body, 13.0, label) + 34.0;
-            let chip = Rect::from_min_size(pos2(cx, bar.bottom() + 12.0), vec2(w, 26.0));
+        for (i, ((f, label), (place, w))) in chips.iter().zip(&places).enumerate() {
+            let at = pos2(bar.left(), bar.bottom() + 12.0) + *place;
+            let chip = Rect::from_min_size(at, vec2(*w, 26.0));
             let r = ui.interact(chip, Id::new(("contracts-chip", i)), Sense::click());
             let on = filter == *f;
             p.rect_filled(
@@ -165,7 +187,6 @@ impl App {
             if r.clicked() {
                 filter = *f;
             }
-            cx += w + 8.0;
         }
         ui.ctx().data_mut(|d| d.insert_temp(key, filter));
 
@@ -180,13 +201,37 @@ impl App {
             .filter(|c| shown(filter, c.status))
             .cloned()
             .collect();
+        let small = compact(rect);
         let mut child = ui.new_child(UiBuilder::new().max_rect(list));
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(&mut child, |ui| {
                 for c in &rows {
-                    let (row, hover) =
-                        ui.allocate_exact_size(vec2(ui.available_width(), 58.0), Sense::hover());
+                    let note = if c.note.is_empty() {
+                        "No recorded run yet."
+                    } else {
+                        c.note.as_str()
+                    };
+                    let mut refs: Vec<String> = c.issues.iter().map(|n| format!("#{n}")).collect();
+                    if let Some(d) = &c.checked {
+                        refs.push(format!("checked {d}"));
+                    }
+                    // The note: whole on a small page, else one line cut
+                    // to fit, with the whole on hover.
+                    let width = ui.available_width();
+                    let room = (width - 330.0 - 16.0).max(40.0);
+                    let painter = ui.painter();
+                    let notes = if small {
+                        self.lines(painter, Role::Body, 13.0, note, room)
+                    } else {
+                        vec![fit(note, room, |s| {
+                            self.fonts.width(painter, Role::Body, 13.0, s)
+                        })]
+                    };
+                    let refs = self.lines(painter, Role::Body, 12.0, &refs.join("  "), room);
+                    let under = 16.0 + 17.0 * notes.len() as f32;
+                    let height = 58.0_f32.max(under + 10.0 + 15.0 * refs.len() as f32);
+                    let (row, hover) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
                     let p = ui.painter().clone();
                     p.rect_filled(row.shrink2(vec2(0.0, 3.0)), 6.0, BAR);
                     p.rect_filled(
@@ -229,39 +274,19 @@ impl App {
                         TEXT,
                         pill_text,
                     );
-                    let note = if c.note.is_empty() {
-                        "No recorded run yet."
-                    } else {
-                        c.note.as_str()
-                    };
-                    let mut refs: Vec<String> = c.issues.iter().map(|n| format!("#{n}")).collect();
-                    if let Some(d) = &c.checked {
-                        refs.push(format!("checked {d}"));
-                    }
-                    // One line, cut to fit; the whole note on hover.
-                    let room = (row.width() - 330.0 - 16.0).max(40.0);
-                    let shown_note = fit(note, room, |s| self.fonts.width(&p, Role::Body, 13.0, s));
-                    if shown_note.len() < note.len() {
+                    if !small && notes[0].len() < note.len() {
                         hover.clone().on_hover_text(note);
                     }
-                    self.fonts.text(
-                        &p,
-                        Role::Body,
-                        row.left_top() + vec2(330.0, 11.0),
-                        Align2::LEFT_TOP,
-                        13.0,
-                        DIM,
-                        &shown_note,
-                    );
-                    self.fonts.text(
-                        &p,
-                        Role::Body,
-                        row.left_top() + vec2(330.0, 33.0),
-                        Align2::LEFT_TOP,
-                        12.0,
-                        FAINT,
-                        &refs.join("  "),
-                    );
+                    for (i, line) in notes.iter().enumerate() {
+                        let at = row.left_top() + vec2(330.0, 11.0 + 17.0 * i as f32);
+                        self.fonts
+                            .text(&p, Role::Body, at, Align2::LEFT_TOP, 13.0, DIM, line);
+                    }
+                    for (i, line) in refs.iter().enumerate() {
+                        let at = row.left_top() + vec2(330.0, under + 15.0 * i as f32);
+                        self.fonts
+                            .text(&p, Role::Body, at, Align2::LEFT_TOP, 12.0, FAINT, line);
+                    }
                 }
             });
     }
