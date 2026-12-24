@@ -2,13 +2,15 @@
 
 Investigated 2026-12-23 on `main` at `2eceef15`, from the code and the
 public text of issues #885, #890 and #1598. No game data and no run logs
-were available. Line numbers are at that commit.
+were available. Line numbers are at that commit. A run log of PmcCon013
+was read on 2026-12-24 (last section).
 
 ## Answer
 
-**No shared cause is shown.** One separate limit is shown, for PmcCon013
+**No shared cause is shown.** For PmcCon013 the autoplay's loop is shown
+and fixed (last section), and one separate limit is shown, for PmcCon013
 only: the autoplay cannot do its task. Two later runs of PmcCon013 report
-that a script timer cancelled it (see 2026-12-24 below); which rule
+that a script timer cancelled it; which rule
 started the timer is not known. Why the scripts cancelled PmcCon018, and
 why each run then stood still, is not known.
 
@@ -47,7 +49,8 @@ set it on a stack and hold still). That is a feature, all of it invented
 bot tuning, and it can only be checked in play; it was not attempted.
 This does **not** explain the cancel.
 
-The return to a marked helicopter was left as it is. It is not known to
+The return to a marked helicopter was left as it is. It is not what
+looped here (last section), it is not known to
 happen on this contract, stopping it would not let her complete, and the
 same branch serves every contract's marked vehicles, among them ones she
 left only because she could not reach their door.
@@ -146,74 +149,62 @@ From `run.err` in each nightly folder, `<12-23 night>/PmcCon013` and
 5. The last 200 lines before the run was stopped, for where she stood,
    the run's `stuck` detail ("from N s") and the runner's
    "stopping it (...)" line.
-6. PmcCon013: `winch:`, "which she doesn't fly: getting out",
-   "is wrecked", `death:`.
+6. PmcCon013 (one log read since, last section): `winch:`,
+   "which she doesn't fly: getting out", "is wrecked", `death:`.
 7. PmcCon018: "calling in", "support", "laser", "kept within", "outside a
    region", "the scripts wait for", and the scripts' own `print` lines
    near each strike (the score).
 
-## 2026-12-24: the loop in PmcCon013's two runs
+## 2026-12-24: the loop in PmcCon013, shown and fixed
 
-Added from a summary of two runs on `main` at `2eceef15`. The logs
-themselves were not read. Line numbers are at the same commit; no code
-has changed.
+Read from the run log of one of the two runs (`PmcCon013.err`, nightly
+12-23, `main` at `2eceef15`; not in the repository). Line numbers in this
+section are of `autoplay.rs` after the fix.
 
-Reported: the objective "Stack the toolbox at least 5m off the ground"
-open from about 61 s to 341 s; her position going back and forth between
-about (2673.7, -12.8, -981.8) and (2682.3, -13.7, -979.6), 8.9 m apart,
-77 times; 13 hops, about one each 21.4 s; then a script timer
-(`MrxTimer` line 234, `MrxTaskContract` line 417) cancelled the
-contract. So of the table of what can cancel, it was the script timer.
-The stall after Continue came later and is not looked at here.
+**Cause: the autoplay boarded a vehicle for a prompt that it takes on
+foot.** The mark `PmcCon013_Target` is a prompt (kind `action`), and a
+UH1 stood 15 m from it, no longer marked.
 
-**The loop's cause is not named.** The positions and counts do not say
-which goals she alternated between, and that decides it.
+1. Seated in the UH1 when the mark came up (44.8 s), she is within
+   `ACTION_GET_OUT` (15 m) of it and gets out (`autoplay.rs:2096-2101`:
+   "by 0xf9910's prompt in a vehicle: getting out").
+2. She walks to the mark. No prompt is offered (53.1 s), and the wait
+   there is noted (`autoplay.rs:1842-1846`).
+3. After 8 s the rule for a vehicle of the scripts' standing by a marker
+   takes the UH1 (`autoplay.rs:3383-3430`: "nothing at PmcCon013_Target:
+   getting into the UH1 Transport (GR) standing by", first at 61.1 s).
+4. Seated, the goal is the mark again, and step 1 puts her out, at
+   [2682.3, -13.7, -979.5].
+5. The wait is kept from step 2, so step 3 takes the UH1 again at once
+   (69.8 s). About every 7.4 s until the contract's cancel at 344.7 s:
+   40 boardings by that rule, 41 exits by step 1.
 
-### The candidate: back into the helicopter she left
+The hops are the 20 s walking hop: on foot between the exit and the door
+she comes no nearer the mark, 9 m off, and is hopped from
+[2682.3, -13.7, -979.5] to [2676.4, -13.8, -980.8] (13 times).
 
-She gets out of a helicopter she is not racing after 3 s and notes it as
-left (`autoplay.rs:1876-1917`). Two branches can send her back to it
-without looking at that note: the scripts' marked vehicle
-(`autoplay.rs:3170-3217`), and a vehicle of the scripts' standing by a
-marker where nothing has happened for 8 s (`autoplay.rs:3379-3430`).
+The candidate first written here, going back to a helicopter noted as
+left, is not what happened: "which she doesn't fly" is not in the log.
+She got out by the prompt's rule before the 3 s were up, so the UH1 was
+never noted, and passing over left helicopters would have changed
+nothing.
 
-It is not shown to be what happened:
+**Fix:** the standing-by rule passes over marks of kind `action`
+(`autoplay.rs:3389`). Such a mark is taken on foot, so a vehicle boarded
+for it is left again within 15 m. The rule is invented bot tuning; no
+game rule changes.
 
-- It needs script state that is not in the repository: a mark on the
-  helicopter, or one within 40 m of it.
-- It also needs a second thing to go to. Seated, with the helicopter the
-  only mark, she has no goal and never presses the use key to get out
-  (`autoplay.rs:2176`; seen for 10 s in the headless helicopter test with
-  a temporary print).
-- If "77 times" counts round trips, it cannot be this: each one takes at
-  least 4.5 s (3 s seated, `autoplay.rs:257`, then 1.5 s between presses,
-  `autoplay.rs:601`, `6422`), so 280 s holds at most 62. This assumes
-  she got in and out only by her own presses.
-- If it counts single crossings (about 38 round trips, 7.3 s each), it
-  stays possible.
+Test: `no_vehicle_standing_by_is_boarded_for_a_prompt_taken_on_foot`
+(headless, positions from the log). Before the fix it fails: after 8 s at
+the mark her goal is the helicopter. After it, her goal stays the mark,
+also from where the exit put her. A mark of another kind still boards.
 
-### The hops
+**Not shown:**
 
-13 hops at 21.4 s apart is close to the 20 s of the hop for walking and
-coming no nearer (`autoplay.rs:429`, `3776-3820`). Its clock runs on
-through a change of goal as long as the place walked to stays within
-5 m. The other headway hop takes 25 s, or 8 s on foot within 40 m of the
-goal (`autoplay.rs:397-398`). This is inferred from the spacing only.
-
-### Log lines needed
-
-From `run.err` of both runs, every line from 55 s to 345 s of play. What
-decides it:
-
-1. `autoplay <t> s: <what>, from [..]`: the goals she alternated between.
-2. `in the <name>, which she doesn't fly: getting out` and `getting out
-   at`: whether she was in and out of the helicopter.
-3. The 15 s `autoplay <t> s: at [..], on foot|driving the <name>, ...`
-   reports, and `objectives [..]`.
-4. `no nearer [..] in 20 s on foot` and `no headway for <n> s at ...:
-   hopped to [..]`: which hop, and toward what.
-
-If line 2 repeats with "getting into ..." between, the fix is for both
-branches above to pass over a helicopter she left because she does not
-fly it, outside a race. It would not complete the contract: she still
-cannot winch.
+- The bot still cannot complete the contract: it cannot use the winch (see
+  above). She should now stay by the mark until the script timer cancels,
+  as it did at 344.7 s (`MrxTimer` 234, `MrxTaskContract` 417).
+- What started that timer, and why no prompt is offered at the mark.
+- That nothing else moves her off the mark in the game. A rerun of
+  PmcCon013 would show it: no "getting into ... standing by" after the
+  "Stack the toolbox" objective.
