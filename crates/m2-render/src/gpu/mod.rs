@@ -952,6 +952,8 @@ pub struct WgpuBackend {
     started: std::time::Instant,
     /// Bloom, exposure and grade after the world.
     post: post::Post,
+    /// See [`WgpuBackend::set_repeated_frame`].
+    repeated_frame: bool,
     sky: wgpu::RenderPipeline,
     cloud_layout: wgpu::BindGroupLayout,
     /// The cascades the shadow map holds, as last drawn.
@@ -1607,6 +1609,7 @@ impl WgpuBackend {
             cascades: std::cell::Cell::new(None),
             started: std::time::Instant::now(),
             post,
+            repeated_frame: false,
             sky,
             cloud_layout,
             vertex_buffers: Slots::default(),
@@ -2155,6 +2158,14 @@ impl WgpuBackend {
     /// game).
     pub fn set_antialias(&mut self, on: bool) {
         self.post.set_antialias(on);
+    }
+
+    /// The frames from here on draw the step the last one drew (`true`), or
+    /// a new one: the motion blur then moves as it did on that frame
+    /// ([`DrawQueue::with_places`](crate::DrawQueue::with_places) for what
+    /// is drawn).
+    pub fn set_repeated_frame(&mut self, repeated: bool) {
+        self.repeated_frame = repeated;
     }
 
     /// Whether the anti-aliasing pass runs.
@@ -3142,7 +3153,8 @@ impl WgpuBackend {
         };
         self.post.set_projection(&view.projection);
         self.post.set_near_far(view.near, view.far);
-        self.post.set_view_projection(view.projection * view.view);
+        self.post
+            .set_view_projection(view.projection * view.view, self.repeated_frame);
         // The screen overlay: its texture, and the view it is laid out by.
         if let Some(o) = l.screen_overlay
             && let Ok(t) = self.textures.get(o.map.0)

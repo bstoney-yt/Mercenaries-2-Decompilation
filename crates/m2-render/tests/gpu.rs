@@ -1500,6 +1500,63 @@ fn a_turning_camera_blurs_the_frame() {
     assert!(mover < turning, "{mover} of {turning}");
 }
 
+/// The window draws more often than it steps. A frame that draws the last
+/// step again, seen the same way, is the same picture: its blur too.
+#[test]
+fn a_repeated_frame_keeps_the_blur() {
+    let Some(mut gpu) = backend() else {
+        return;
+    };
+    let b = &mut *gpu;
+    let (vb, ib) = quad(b);
+    b.set_material(
+        MaterialId(1),
+        &MaterialDesc {
+            color: [1.0, 1.0, 1.0, 1.0],
+            lit: false,
+            ..MaterialDesc::default()
+        },
+    )
+    .unwrap();
+    // The quad's right half covers the left of the screen at 10 m.
+    let world =
+        Mat4::from_translation(Vec3::new(5.0, 0.0, 10.0)) * Mat4::from_scale(Vec3::splat(5.0));
+    let mut frame = |yaw: f32, repeated: bool| -> Vec<u8> {
+        let mut v = View::perspective(
+            Vec3::ZERO,
+            Vec3::new(yaw, 0.0, 1.0).normalize(),
+            60f32.to_radians(),
+            1.0,
+            0.1,
+            100.0,
+        );
+        v.lighting.tone_map = Some(game_tone());
+        v.lighting.sky_color = Vec3::ZERO;
+        v.lighting.motion_blur = 2.5;
+        b.set_repeated_frame(repeated);
+        b.begin_frame(&v).unwrap();
+        b.draw(&draw(vb, ib, 1, world)).unwrap();
+        b.end_frame().unwrap();
+        let rgba = b.read_pixels().unwrap();
+        (0..SIZE).map(|x| pixel(&rgba, x, SIZE / 2)[0]).collect()
+    };
+    let soft = |row: &[u8]| {
+        let lo = i32::from(*row.iter().min().unwrap()) + 25;
+        let hi = i32::from(*row.iter().max().unwrap()) - 25;
+        row.iter()
+            .filter(|&&p| i32::from(p) > lo && i32::from(p) < hi)
+            .count()
+    };
+    frame(0.0, false);
+    let turned = soft(&frame(0.3, false));
+    let again = soft(&frame(0.3, true));
+    // A step on with the camera still: nothing blurs.
+    let still = soft(&frame(0.3, false));
+    eprintln!("soft edge pixels: turned {turned}, drawn again {again}, then still {still}");
+    assert!(turned >= still + 3, "{turned} {still}");
+    assert_eq!(again, turned);
+}
+
 /// The post pass's GPU time at 2560 x 1440 with the game's tone map, its
 /// motion blur off and on (`cargo test -p m2-render --features wgpu
 /// --release --test gpu -- --ignored post_cost --nocapture`).

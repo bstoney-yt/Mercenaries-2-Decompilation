@@ -1304,8 +1304,14 @@ impl Post {
     /// The frame's view and projection (`projection * view`): with the
     /// last frame's it makes the motion blur's constants
     /// ([`motion_blur_constants`]). The first frame has none to move
-    /// from, so nothing blurs.
-    pub fn set_view_projection(&self, view_projection: Mat4) {
+    /// from, so nothing blurs. `repeated`: nothing was stepped since the
+    /// last frame, so seen the same way it keeps that one's constants (ours:
+    /// the 360 draws one picture per update; without this the blur of a
+    /// turning camera was there on one of our frames and gone on the next).
+    pub fn set_view_projection(&self, view_projection: Mat4, repeated: bool) {
+        if repeated && self.last_view_projection.get() == Some(view_projection) {
+            return;
+        }
         let last = self.last_view_projection.replace(Some(view_projection));
         self.motion.set(motion_blur_constants(
             last.unwrap_or(view_projection),

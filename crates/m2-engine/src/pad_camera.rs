@@ -623,7 +623,8 @@ pub const CAR_LOOK_FADE: f32 = 0.5;
 /// it (a boat's `YawResetTime` 6: swung back about 6.7 s after the stick).
 ///
 /// **Inferred**: the spring stepped 30 times a second (the 360 steps it
-/// once an update, its velocity's change not scaled by the time), the
+/// once an update, its velocity's change not scaled by the time; between
+/// those steps the view turns on at the spring's rate, ours), the
 /// fade's compounding taken a step of ours at a time (the 360's an update),
 /// and the
 /// target as [`car_follow_target`] gives it; the air time that softens
@@ -723,11 +724,11 @@ impl CarFollow {
         } else {
             car_follow_target(self.reversed, yaw, heading, velocity)
         };
+        const STEP: f32 = 1.0 / 30.0;
         if self.timer > 1e-4 {
             self.velocity = 0.0;
             self.follow = target;
         } else {
-            const STEP: f32 = 1.0 / 30.0;
             self.carry += dt;
             while self.carry >= STEP {
                 self.carry -= STEP;
@@ -736,8 +737,13 @@ impl CarFollow {
                 self.follow = wrap(self.follow + self.velocity * STEP);
             }
         }
+        // Between the spring's steps the view goes on at its rate: the
+        // car turns every step of ours, and a view turned every other one
+        // shook it (and, with it, the motion blur) 30 times a second. Ours:
+        // the 360 draws one picture per update and has nothing between.
+        let follow = wrap(self.follow + self.velocity * self.carry);
         let k = (self.timer / CAR_LOOK_FADE).clamp(0.0, 1.0);
-        self.follow + wrap(yaw - self.follow) * k
+        follow + wrap(yaw - follow) * k
     }
 }
 
@@ -1674,6 +1680,59 @@ mod tests {
             );
         }
         assert!((yaw - 1.0).abs() < 1e-2, "{yaw}");
+    }
+
+    /// A car turning at a steady rate, stepped at the window's 60 Hz and
+    /// drawn at 144 Hz (each frame shows the last step, as the window
+    /// draws it): the screen column of its nose, 2.5 m ahead of what the
+    /// camera looks at, from the camera 8 m behind that.
+    #[test]
+    fn a_turning_car_stays_put_against_its_chase_camera() {
+        use m2_math::glam::{Mat4, Vec3};
+        let p = CarPreset {
+            yaw_reset_time: 2.0,
+            default_pitch: -0.2,
+            spring_strength: 1.5,
+            spring_dampening: 0.4,
+            first_person: None,
+        };
+        let (tick, frame) = (1.0f32 / 60.0, 1.0f32 / 144.0);
+        // 1 rad/s at 15 m/s.
+        let (omega, speed) = (1.0f32, 15.0f32);
+        let mut f = CarFollow::default();
+        let (mut heading, mut yaw, mut at) = (0.0f32, 0.0f32, Vec3::ZERO);
+        let (mut lag, mut column) = (0.0f32, 0.0f32);
+        let mut columns = Vec::new();
+        for n in 0..1440 {
+            lag += frame;
+            while lag >= tick {
+                lag -= tick;
+                heading += omega * tick;
+                let velocity = Vec3::new(heading.sin(), 0.0, heading.cos()) * speed;
+                at += velocity * tick;
+                yaw = f.step(&p, yaw, heading, [velocity.x, velocity.z], false, tick);
+                let target = at + Vec3::Y * 2.0;
+                let ahead = Vec3::new(yaw.sin(), 0.0, yaw.cos());
+                let view = Mat4::look_to_rh(target - ahead * 8.0, ahead, Vec3::Y);
+                let projection = Mat4::perspective_rh(0.9, 16.0 / 9.0, 0.1, 1000.0);
+                let nose = at + Vec3::new(heading.sin(), 0.0, heading.cos()) * 2.5;
+                let clip = projection * view * nose.extend(1.0);
+                column = (clip.x / clip.w + 1.0) * 960.0;
+            }
+            // Once the spring has settled.
+            if n >= 1200 {
+                columns.push(column);
+            }
+        }
+        let moved = columns
+            .windows(2)
+            .map(|w| (w[1] - w[0]).abs())
+            .fold(0.0, f32::max);
+        assert!(
+            moved < 0.5,
+            "its nose moves {moved} px between frames: {:?}",
+            &columns[..16]
+        );
     }
 
     #[test]
