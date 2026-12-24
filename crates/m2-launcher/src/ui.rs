@@ -331,7 +331,11 @@ impl App {
         });
         let install = self
             .pass_install
-            .then(|| self.install.as_ref().map(|i| i.root.clone()))
+            .then(|| {
+                self.install
+                    .as_ref()
+                    .map(|i| launch::install_to_pass(Platform::current(), i))
+            })
             .flatten()
             .or_else(|| self.install_arg.clone());
         let args = launch::args(&self.settings, install.as_deref(), &start);
@@ -2265,6 +2269,12 @@ impl eframe::App for App {
             self.game = None;
             self.launcher_stats = LauncherStats::read(&self.paths.stats);
             self.rescan();
+            // The status is on the Play tab: show it where the launcher
+            // stays for it.
+            let succeeded = status.as_ref().is_ok_and(|s| s.success());
+            if !Platform::current().closes_after_game(succeeded) {
+                self.tab = Tab::Play;
+            }
             self.status = Some(match status {
                 Ok(s) if s.success() => ("The game has closed.".to_owned(), false),
                 Ok(s) => (
@@ -2323,7 +2333,9 @@ fn put_away(ctx: &egui::Context) {
 /// Waits for the game the launcher started, on a thread of its own: counts
 /// the session in the launcher's stats file when it exits, then hands back
 /// how it ended. If the launcher should close then, it does (and, should
-/// its hidden window not get the close, ends the process a moment later).
+/// its hidden window not get the close, ends the process a moment later);
+/// unless the game failed where only the launcher can say so
+/// ([`Platform::closes_after_game`]), when it asks for its window back.
 fn watch(
     mut child: std::process::Child,
     stats_path: PathBuf,
@@ -2334,16 +2346,25 @@ fn watch(
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let status = child.wait().map_err(|e| e.to_string());
+        let succeeded = status.as_ref().is_ok_and(|s| s.success());
         if let Err(e) = stats::record_session(&stats_path, start, SystemTime::now()) {
             eprintln!("launcher: could not write {}: {e}", stats_path.display());
         }
         let _ = tx.send(status);
         ctx.request_repaint();
-        if exit_after.load(Ordering::SeqCst) {
+        if !exit_after.load(Ordering::SeqCst) {
+            return;
+        }
+        if Platform::current().closes_after_game(succeeded) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             std::thread::sleep(Duration::from_secs(5));
             std::process::exit(0);
         }
+        // The next game decides again. Wayland can't restore a minimised
+        // window: it stays in the taskbar, with the message.
+        exit_after.store(false, Ordering::SeqCst);
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
     });
     rx
 }

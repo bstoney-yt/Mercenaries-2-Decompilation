@@ -75,6 +75,14 @@ impl Platform {
         matches!(self, Platform::Windows)
     }
 
+    /// Whether a launcher put out of the way for the game closes once the
+    /// game exits. `m2-alpha` shows why it could not start only on
+    /// Windows (its `error_box`), so elsewhere a game that failed leaves
+    /// the launcher open to say so.
+    pub const fn closes_after_game(self, succeeded: bool) -> bool {
+        succeeded || matches!(self, Platform::Windows)
+    }
+
     /// Whether the launcher gives the game a file for its log. On Windows
     /// the game opens `last-run.log` itself; elsewhere it does not.
     pub const fn launcher_keeps_the_log(self) -> bool {
@@ -111,6 +119,14 @@ mod tests {
             Platform::Linux.no_updates_note(),
             Some("Updates are not available for Linux yet.")
         );
+    }
+
+    #[test]
+    fn only_linux_stays_open_after_a_game_that_failed() {
+        assert!(Platform::Windows.closes_after_game(true));
+        assert!(Platform::Windows.closes_after_game(false));
+        assert!(Platform::Linux.closes_after_game(true));
+        assert!(!Platform::Linux.closes_after_game(false));
     }
 
     #[test]
