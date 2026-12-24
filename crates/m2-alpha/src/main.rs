@@ -17110,6 +17110,12 @@ impl Running {
         if let Some(m) = &mut self.mission {
             m.set_options(o);
         }
+        if let Some(f) = &mut self.flow {
+            f.set_subtitles(o.subtitles);
+        }
+        // What the HUD's scripts are told, with the pause menu down too.
+        self.hud.keep_options(config);
+        eprintln!("subtitles: {}", if o.subtitles { "on" } else { "off" });
     }
 
     /// The SFX, music and dialog volumes, 0 to 100 (see

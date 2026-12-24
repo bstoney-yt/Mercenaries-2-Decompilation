@@ -226,6 +226,21 @@ impl Hud {
         }
     }
 
+    /// The player's options as the HUD's scripts are told them from now on
+    /// (`Sys.SubtitlesEnabled` and the rest), as the settings have them.
+    /// The window's items and the profile's name stay: the pause menu fills
+    /// them as it opens.
+    pub fn keep_options(&mut self, config: &Config) {
+        let s = &mut self.pause_settings;
+        *s = crate::pause::Settings {
+            profile: std::mem::take(&mut s.profile),
+            video: s.video,
+            modes: std::mem::take(&mut s.modes),
+            saves: std::mem::take(&mut s.saves),
+            ..config.menu_settings()
+        };
+    }
+
     /// Steps the game's HUD for this frame, if it runs.
     fn feed(&mut self, input: &RawInput, info: &HudInfo) {
         let (Some(game), Some(state)) = (&mut self.game, &info.game) else {
@@ -2031,6 +2046,20 @@ fn pause_menu(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// With the pause menu never opened, the HUD is still told what the
+    /// settings file says, and what a menu has kept since.
+    #[test]
+    fn the_huds_options_are_the_settings_with_the_menu_down() {
+        let mut hud = Hud::new();
+        let mut config = Config::default();
+        assert!(!config.options.subtitles, "a new English profile's");
+        for on in [true, false, true] {
+            config.options.subtitles = on;
+            hud.keep_options(&config);
+            assert_eq!(hud.pause_settings.subtitles, on);
+        }
+    }
 
     #[test]
     fn markers_in_front_land_on_screen() {

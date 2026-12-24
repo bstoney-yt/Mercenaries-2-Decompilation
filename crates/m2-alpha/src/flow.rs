@@ -155,6 +155,27 @@ impl Flow {
         }
     }
 
+    /// The player's subtitles option from now on (a menu kept it), for the
+    /// movies that start after.
+    pub fn set_subtitles(&mut self, on: bool) {
+        self.subtitles_on = on;
+    }
+
+    /// The scripted movie `name` has subtitles `lines`: those the player's
+    /// option lets show.
+    fn movie_lines(&mut self, name: &str, lines: Vec<m2_game::subtitles::Line>) {
+        let all = lines.len();
+        self.subtitles = MovieSubtitles::new(lines, self.subtitles_on);
+        eprintln!(
+            "subtitles: movie {name}: {all} lines, {}",
+            if self.subtitles_on {
+                "subtitles on"
+            } else {
+                "subtitles off: only its captions at the top show"
+            }
+        );
+    }
+
     /// Leaves the front end for play: the cover goes up at once, so the
     /// next frame draws the loading screen, not the world.
     fn enter_game(&mut self, mixer: &mut Mixer) {
@@ -518,11 +539,16 @@ impl Flow {
                                 let strings = mission.strings().cloned().unwrap_or_default();
                                 self.captions = Some(
                                     Captions::load(&self.install, strings)
-                                        .map_err(|e| eprintln!("subtitles: {e}"))
+                                        .map_err(|e| eprintln!("subtitles: cannot be shown: {e}"))
                                         .ok(),
                                 );
                             }
-                            self.subtitles = MovieSubtitles::new(lines, self.subtitles_on);
+                            if matches!(self.captions, Some(None)) {
+                                eprintln!(
+                                    "subtitles: movie {name}: cannot be shown: no font or text"
+                                );
+                            }
+                            self.movie_lines(&name, lines);
                         }
                     }
                     return;
@@ -760,6 +786,44 @@ fn flash_code(code: KeyCode) -> Option<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A flow over a made-up install: an empty world archive is all
+    /// [`Install::find`] looks for.
+    fn flow(subtitles: bool, dir: &str) -> Flow {
+        let root = std::env::temp_dir().join(format!("m2-flow-{dir}-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("data")).unwrap();
+        std::fs::write(root.join("data").join("vz.wad"), []).unwrap();
+        let install = Install::find(&root).unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+        Flow::new(install, false, false, Hero::default(), subtitles)
+    }
+
+    /// A line at the bottom a second in.
+    fn lines() -> Vec<m2_game::subtitles::Line> {
+        vec![m2_game::subtitles::Line {
+            time: 1.0,
+            text: "[made.up]".into(),
+            seconds: None,
+            top: false,
+        }]
+    }
+
+    #[test]
+    fn a_movies_subtitles_follow_the_option_as_changed_after_start() {
+        let mut f = flow(false, "on");
+        f.movie_lines("made_up", lines());
+        assert!(f.subtitles.is_none(), "off at start");
+        f.set_subtitles(true);
+        f.movie_lines("made_up", lines());
+        let s = f.subtitles.as_mut().expect("turned on since");
+        s.update(60);
+        assert_eq!(s.bottom(), Some("[made.up]"));
+
+        let mut f = flow(true, "off");
+        f.set_subtitles(false);
+        f.movie_lines("made_up", lines());
+        assert!(f.subtitles.is_none(), "turned off since");
+    }
 
     #[test]
     fn keys_go_to_the_menus_as_flash_codes() {

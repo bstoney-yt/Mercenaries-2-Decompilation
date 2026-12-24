@@ -301,6 +301,36 @@ impl PromptRow {
     }
 }
 
+/// What the Game options page's Subtitles row shows, on or off, while it
+/// has the highlight: the only time the player can change it. `None`
+/// otherwise, or while its boxes don't show one of the two.
+///
+/// From the movie, as the row is worked (see the module's notes): a box
+/// last sent to `_on` or `_default` is picked, one sent to `_off` isn't.
+pub fn subtitles_shown(rt: &Runtime) -> Option<bool> {
+    let holder = rt.player.child(rt.player.root, HOLDER)?;
+    if !over(rt, holder, LAST) {
+        return None;
+    }
+    let row = rt.player.child(holder, LAST)?;
+    let picked = |path: &str| {
+        let c = rt.player.clip(find(rt, row, path)?)?;
+        let t = c.timeline.as_ref()?;
+        let (_, label) = ["_on", "_off", "_default"]
+            .into_iter()
+            .filter_map(|l| Some((t.frame_of(l)?, l)))
+            .filter(|&(from, _)| from <= c.frame)
+            .max()?;
+        Some(label != "_off")
+    };
+    let (on_box, off_box) = boxes(true);
+    match (picked(on_box)?, picked(off_box)?) {
+        (true, false) => Some(true),
+        (false, true) => Some(false),
+        _ => None,
+    }
+}
+
 /// The boxes for a setting: the one picked, then the other.
 fn boxes(on: bool) -> (&'static str, &'static str) {
     if on {
@@ -374,6 +404,95 @@ fn over(rt: &Runtime, holder: ClipId, name: &str) -> bool {
 mod tests {
     use super::*;
 
+    /// A made-up movie laid out as the page's Subtitles row is: the
+    /// list's holder, the row, its text clip and two boxes.
+    fn page() -> Runtime {
+        use m2_assets::flash::player::{Control, Library, Place, Player, Timeline};
+        use std::rc::Rc;
+        let place = |depth, character, name: &str| {
+            Control::Place(Place {
+                depth,
+                character: Some(character),
+                name: Some(name.into()),
+                ..Place::default()
+            })
+        };
+        let timeline = |controls: Vec<Control>, frames: usize, labels: &[(&str, usize)]| {
+            let mut all = vec![controls];
+            all.resize(frames, Vec::new());
+            Rc::new(Timeline {
+                frames: all,
+                labels: labels.iter().map(|&(l, f)| (l.into(), f)).collect(),
+            })
+        };
+        let mut lib = Library::default();
+        lib.root = timeline(vec![place(1, 1, HOLDER)], 1, &[]);
+        lib.sprites
+            .insert(1, timeline(vec![place(1, 2, LAST)], 1, &[]));
+        lib.sprites.insert(
+            2,
+            timeline(
+                vec![place(1, 3, "text_mc")],
+                4,
+                &[("_over", 1), ("_out", 3)],
+            ),
+        );
+        lib.sprites.insert(
+            3,
+            timeline(
+                vec![place(1, 4, "crosshair_1_mc"), place(2, 4, "crosshair_2_mc")],
+                1,
+                &[],
+            ),
+        );
+        lib.sprites.insert(
+            4,
+            timeline(Vec::new(), 6, &[("_on", 1), ("_off", 3), ("_default", 5)]),
+        );
+        Runtime::new(Player::new(Rc::new(lib)))
+    }
+
+    /// Subtitles turned on on the page and the menu closed with no Accept:
+    /// the movie reports nothing, and play still gets the change.
+    #[test]
+    fn the_subtitles_row_is_read_and_kept() {
+        let mut rt = page();
+        let mut native = crate::pause::Native::default();
+        let off = crate::pause::Settings {
+            subtitles: false,
+            ..crate::pause::Settings::default()
+        };
+        native.calls(&off);
+        let go = |rt: &mut Runtime, path: &str, label: &str| {
+            rt.call(
+                &format!("{HOLDER}.{LAST}{path}.gotoAndStop"),
+                &[Value::Str(label.into())],
+            );
+        };
+        let shows = |rt: &mut Runtime, on: bool| {
+            let (chosen, other) = boxes(on);
+            go(rt, &format!(".{chosen}"), "_on");
+            go(rt, &format!(".{other}"), "_off");
+        };
+        shows(&mut rt, false);
+        assert_eq!(subtitles_shown(&rt), None, "not highlighted");
+        go(&mut rt, "", "_over");
+        assert_eq!(subtitles_shown(&rt), Some(false));
+        assert!(!native.subtitles_row(false), "as it was");
+        assert_eq!(native.take_news().settings, None);
+        shows(&mut rt, true);
+        assert_eq!(subtitles_shown(&rt), Some(true));
+        assert!(native.subtitles_row(true));
+        assert!(native.take_news().settings.expect("kept").subtitles);
+        shows(&mut rt, false);
+        assert!(native.subtitles_row(subtitles_shown(&rt).unwrap()));
+        assert!(!native.take_news().settings.expect("kept").subtitles);
+        // Off the row, whatever its boxes show is left alone.
+        go(&mut rt, "", "_out");
+        shows(&mut rt, true);
+        assert_eq!(subtitles_shown(&rt), None);
+    }
+
     #[test]
     fn the_boxes_follow_the_setting() {
         assert_eq!(boxes(true).0, "text_mc.crosshair_1_mc");
@@ -446,6 +565,12 @@ mod tests {
             step(&mut rt, &mut row, false, 3);
         }
         assert!(over(&rt, holder, LAST), "on Subtitles");
+        // Its own row, read as it is picked.
+        for (code, on) in [(LEFT, true), (RIGHT, false)] {
+            press(&mut rt, &mut row, code, false);
+            step(&mut rt, &mut row, false, 3);
+            assert_eq!(subtitles_shown(&rt), Some(on));
+        }
         assert_eq!(press(&mut rt, &mut row, DOWN, false), Key::Taken);
         step(&mut rt, &mut row, false, 3);
         assert!(!over(&rt, holder, LAST) && row.selected);
