@@ -294,6 +294,36 @@ After 10 quiet ticks the players are let go and the game pushes
 | Who asks for fine tiers | object models by distance (band table above), `Object.AddQualityRef`, parts following their owner; everything else Q3 | object models by band (`props.rs` `band_levels`), `Object.AddQualityRef` (2026-12-11), parts with their model; cells and tiles within the port's own radius at Q3 |
 | Limits | bytes in flight, reads in flight, free GPU heap | reads and bytes in flight (#935; invented values: 6 reads, 64 MB); no GPU-heap check |
 | Loading wait | 10 quiet ticks (above), then `WaitForStreaming` | ported in `cover.rs`, with the port's own "quiet" test |
+| Loading screen's wipe back | not traced for the scripts' take-down | waits for 10 quiet updates or 30 s (below) |
+
+### When the wipe back may start
+
+Issue 1547. The port's screen wiped back as soon as nothing asked for it:
+the cover dropping, the scripts' `Net.SetLoadingScreen(false)` or their
+`GlobalFadeFromBlack`. None of the three looked at what was still loading
+near her, and the cover's own `WaitForStreaming` counted its 10 frames
+whether or not anything loaded.
+
+Now (`m2-alpha` `loading.rs` `Cycle::update`) a screen that is no longer
+wanted stays up until 10 updates in a row find nothing loading
+(`streaming_busy`), or 30 s have passed since it was let go. A screen
+already quiet for 10 updates wipes back at once.
+
+A move of hers starts that count again, as a moved streaming focus does in
+the wait above, and it goes on only once streaming has run at the new place:
+the scripts' move and take-down run before the frame's streaming, so on that
+frame "nothing loading" still describes the old place.
+
+The cover's `WaitForStreaming` (`cover.rs`) ends once it has counted more
+than 10 updates and nothing is loading on that one, or past 30 s. The 10
+need not all be quiet ones; that is how the scripts' wait
+(`m2-game` `streamed_in`) already reads 0x8220F0D0.
+
+The count of 10, the 30 s limit and the reset on a moved focus are
+**recovered code** (above and [game-flow.md](game-flow.md)). Whether
+0x8220F0D0 wants its 10 updates quiet in a row is **Inferred** (that it does
+not). Applying the quiet count to the screen's wipe back whoever takes it
+down is **Inferred**.
 
 The PC port reads from a disk and has far more memory, so the read caps and
 heap checks don't need porting as they are. The parts that change what the
