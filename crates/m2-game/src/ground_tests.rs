@@ -128,3 +128,36 @@ fn with_no_terrain_loaded_the_height_is_over_her_feet() {
     world.borrow_mut().ground = Some(p.ground_snapshot());
     assert_point(&host, fallback);
 }
+
+/// The island's cells are 400 m square: one about the origin holds [`AT`],
+/// and one beside it, at (400, 0), does not.
+const KNOWN: [(u32, Vec3); 2] = [(1, Vec3::ZERO), (2, Vec3::new(400.0, 0.0, 0.0))];
+
+#[test]
+fn over_land_not_yet_loaded_beside_loaded_cells_the_height_is_over_her_feet() {
+    let (host, world) = setup();
+    let mut p = Physics::new();
+    p.set_terrain_cells(KNOWN);
+    cell(&mut p, 2, [400.0, 0.0], 80.0, 80.0);
+    p.set_water(-36.0);
+    world.borrow_mut().ground = Some(p.ground_snapshot());
+    assert_point(&host, HER[1] + 20.0);
+    // Once it is in, the hill there is taken.
+    cell(&mut p, 1, AT, 30.0, 80.0);
+    world.borrow_mut().ground = Some(p.ground_snapshot());
+    assert_point(&host, 100.0);
+}
+
+#[test]
+fn past_the_last_cell_the_height_is_over_the_water() {
+    let (host, world) = setup();
+    let mut p = Physics::new();
+    p.set_terrain_cells([KNOWN[1]]);
+    cell(&mut p, 2, [400.0, 0.0], 80.0, 80.0);
+    p.set_water(-36.0);
+    world.borrow_mut().ground = Some(p.ground_snapshot());
+    assert_point(
+        &host,
+        m2_engine::sea::surface(-36.0, AT[0], AT[1], 0.0) + 20.0,
+    );
+}

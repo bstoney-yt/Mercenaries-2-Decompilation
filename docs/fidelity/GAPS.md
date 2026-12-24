@@ -1732,12 +1732,17 @@ only a player's character.
   (0x821D15A0) there, from the snapshot the game feeds the scripts' world
   ([`ground_snapshot.rs`](../../crates/m2-engine/src/physics/ground_snapshot.rs),
   `ground_tests.rs` in m2-game; not checked against an emulator of the 360
-  functions, nor in play). Ours: the water is the level and the first five
-  waves, without `Water_HeightAt`'s refusal of a point more than 0.80 m
+  functions, nor in play). Invented: the water is the level and the first
+  five waves, without `Water_HeightAt`'s refusal of a point more than 0.80 m
   above the level (what height these two callers ask it from is not
-  read), and only loaded terrain cells are read. While no terrain is loaded,
-  or there is neither terrain nor water at the point, the height is over
-  her feet and the log says so (ours).
+  read), and only loaded terrain cells are read. Invented: the height is
+  over her feet, and the log says so, while no terrain is loaded; where a
+  terrain cell's 400 m square holds the point but that cell is not loaded
+  (the water alone could put it under the land still to come); or where
+  there is neither terrain nor water. What the 360 does over a cell that is
+  not in is Unknown. The 400 cells cover the whole 8 km square, so this
+  also takes her feet over sea whose cell is not loaded; only past the
+  grid, where there is no cell, is the water taken alone.
 
 **Vehicles**
 - `--gunner` puts her straight into the next armed seat (test shortcut, #716).

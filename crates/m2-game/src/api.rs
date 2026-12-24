@@ -2065,9 +2065,9 @@ pub struct ScriptWorld {
     /// The terrain and water as the game last fed them
     /// ([`Self::ahead_of_camera`]); `None` until it has.
     pub ground: Option<m2_engine::physics::GroundSnapshot>,
-    /// The last point ahead of the camera had neither to stand on, and
-    /// the log has said so.
-    ground_missed: bool,
+    /// Why the last point ahead of the camera had no height, as the log
+    /// has said; `None` when it had one.
+    ground_missed: Option<&'static str>,
     /// The light now and whether it is easing, as the game last told
     /// (`Graphics.Atmosphere.GetValue`, `IsInterpolating`).
     pub light_now: Option<(m2_engine::atmosphere::Atmosphere, bool)>,
@@ -2758,9 +2758,9 @@ impl ScriptWorld {
     /// ground, turned by `turn` radians, from the camera's own place
     /// ([`Self::camera_yaw`]'s 360 code). From the 360 code: `up` over the
     /// terrain (0x82194e20) or the water (0x821d15a0) at that point,
-    /// whichever is higher. INVENTED, only while no terrain is loaded or
-    /// there is neither at the point: `up` over her feet, and the log
-    /// says so.
+    /// whichever is higher. INVENTED, only while no terrain is loaded, the
+    /// cell at the point is not, or there is neither at the point: `up`
+    /// over her feet, and the log says so.
     fn ahead_of_camera(&mut self, distance: f32, up: f32, turn: f32) -> Option<[f32; 3]> {
         let her = self.objects.get(&self.player?)?;
         let eye = self.camera.map_or(*her.position, |c| c.eye);
@@ -2768,13 +2768,17 @@ impl ScriptWorld {
         let (s, c) = (self.camera_yaw()? + turn).sin_cos();
         let (x, z) = (eye[0] + s * distance, eye[2] + c * distance);
         let ground = self.ground.as_ref().and_then(|g| g.height(x, z));
-        if ground.is_none() && !self.ground_missed {
+        let missed = ground.is_none().then(|| match &self.ground {
+            Some(g) if g.cell_unloaded(x, z) => "the terrain cell is not loaded",
+            _ => "no terrain loaded",
+        });
+        if let Some(why) = missed.filter(|_| missed != self.ground_missed) {
             eprintln!(
-                "scripts: no terrain loaded for the point ahead of the camera at \
-                 ({x:.0}, {z:.0}); taken over her feet"
+                "scripts: {why} for the point ahead of the camera at ({x:.0}, {z:.0}); \
+                 taken over her feet"
             );
         }
-        self.ground_missed = ground.is_none();
+        self.ground_missed = missed;
         Some([x, ground.unwrap_or(feet) + up, z])
     }
 

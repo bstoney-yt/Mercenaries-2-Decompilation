@@ -4998,6 +4998,8 @@ pub struct Physics {
     /// The terrain cells' shapes, shared with the snapshots
     /// ([`Physics::ground_snapshot`]).
     cells: ground_snapshot::Cells,
+    /// Every terrain cell there is ([`Physics::set_terrain_cells`]).
+    known_cells: ground_snapshot::Known,
     /// What each static collider belongs to.
     keys: HashMap<r::ColliderHandle, StaticKey>,
     /// What each static's triangles are made of ([`CollisionShape::surfaces`]).
@@ -5142,6 +5144,7 @@ impl Physics {
             world,
             statics: HashMap::new(),
             cells: Default::default(),
+            known_cells: Default::default(),
             wheel_ease: None,
             keys: HashMap::new(),
             surfaces: HashMap::new(),

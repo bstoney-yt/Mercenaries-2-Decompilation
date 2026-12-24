@@ -8131,7 +8131,7 @@ impl SatBlipCheck {
 /// height it is first seen at in the scene. Two seconds into play it is
 /// asked for; prints `spawn-height-check: PASS` when it comes up within
 /// [`SPAWN_HEIGHT_SLACK`] of 100 m over the terrain or water at its point
-/// (where she stood while no terrain is loaded), else
+/// (where she stood while the terrain there is not loaded), else
 /// `spawn-height-check: FAIL <why>`. It waits [`SPAWN_HEIGHT_WAIT`] for
 /// the helicopter; a run that ends first fails.
 #[derive(Debug, Default)]
