@@ -154,9 +154,26 @@ fn reasons(path: &str, contents: &Contents) -> Vec<String> {
     reasons
 }
 
+/// Variables that point git at a repository, whatever `-C` says. Git sets
+/// them for hooks and for `git rebase --exec`.
+#[cfg(test)]
+const GIT_REPOSITORY_VARS: [&str; 5] = [
+    "GIT_DIR",
+    "GIT_INDEX_FILE",
+    "GIT_WORK_TREE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+];
+
 fn git(root: &Path) -> Command {
     let mut git = Command::new("git");
     git.arg("-C").arg(root);
+    // The tests' throwaway repositories must never reach a real one. The
+    // command itself keeps them, so a hook's index is the one checked.
+    #[cfg(test)]
+    for name in GIT_REPOSITORY_VARS {
+        git.env_remove(name);
+    }
     git
 }
 
@@ -331,6 +348,19 @@ mod tests {
     impl Drop for Repo {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn test_git_commands_drop_inherited_repository_variables() {
+        let command = git(Path::new("."));
+        for name in GIT_REPOSITORY_VARS {
+            assert!(
+                command
+                    .get_envs()
+                    .any(|(key, value)| key == name && value.is_none()),
+                "{name} is inherited"
+            );
         }
     }
 
