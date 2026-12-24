@@ -21,18 +21,24 @@ use m2_engine::audio::{
 use m2_engine::gun_sounds::GunCues;
 use m2_engine::{Category, Install, Mixer, SoundBuffer, Streams, VoiceId, Voices};
 
+#[cfg(any(target_os = "linux", test))]
+mod pipe;
+
 use crate::combat::{Blasted, Remark, Sound};
 use crate::hero::Hero;
 use crate::scene::Cue;
 use m2_assets::name_hash;
 use m2_math::glam::Vec3;
 
-/// The mixer, and the device stream playing it (none where there is no
-/// output: other platforms, or no sound device).
+/// The mixer, and what plays it: a device stream, or on Linux a player
+/// program fed by a thread (the `pipe` module). None where there is no
+/// output: other platforms, no sound device, or no player.
 pub struct AudioOut {
     pub mixer: Arc<Mutex<Mixer>>,
     #[cfg(any(windows, target_os = "android"))]
     _stream: Option<cpal::Stream>,
+    #[cfg(target_os = "linux")]
+    player: Option<pipe::Output>,
 }
 
 impl std::fmt::Debug for AudioOut {
@@ -59,7 +65,14 @@ impl AudioOut {
         }
     }
 
-    #[cfg(not(any(windows, target_os = "android")))]
+    #[cfg(target_os = "linux")]
+    pub fn start() -> Self {
+        let mixer = Arc::new(Mutex::new(Mixer::new(pipe::RATE)));
+        let player = pipe::Output::start(mixer.clone());
+        Self { mixer, player }
+    }
+
+    #[cfg(not(any(windows, target_os = "android", target_os = "linux")))]
     pub fn start() -> Self {
         eprintln!("sound: no output on this platform yet; playing silently");
         Self {
@@ -74,6 +87,8 @@ impl AudioOut {
             mixer: Arc::new(Mutex::new(Mixer::new(48_000))),
             #[cfg(any(windows, target_os = "android"))]
             _stream: None,
+            #[cfg(target_os = "linux")]
+            player: None,
         }
     }
 
@@ -95,7 +110,11 @@ impl AudioOut {
                 );
             }
         }
-        #[cfg(not(any(windows, target_os = "android")))]
+        #[cfg(target_os = "linux")]
+        if let Some(player) = &self.player {
+            player.set_paused(paused);
+        }
+        #[cfg(not(any(windows, target_os = "android", target_os = "linux")))]
         let _ = paused;
     }
 
