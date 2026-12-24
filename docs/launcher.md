@@ -52,6 +52,41 @@ points of interest). Nothing from the game is committed or cached on disk.
   the EA and Pandemic movies, keeping the launcher open, and the install,
   program and save folders. Kept in `m2-launcher.toml` beside it.
 
+## Linux
+
+Built from source (`cargo build --release -p m2-launcher -p m2-alpha`);
+nothing is published for it. Not yet compiled or played on Linux
+(2026-12-24). What differs ([`platform.rs`](../crates/m2-launcher/src/platform.rs)):
+
+- The programs are `m2-alpha` and `m2-launcher`, beside each other.
+- There are no updates: the releases hold Windows programs only. Options
+  says so, and the build picker offers only the installed build.
+- The launcher writes the game's output to `last-run.log` in the game's
+  folder.
+- While the game runs the launcher is minimised, not hidden (Wayland
+  cannot hide a window).
+- If the game stops with an error the launcher stays open and says so,
+  instead of closing with it. Under Wayland it cannot restore itself: open
+  it from the taskbar.
+
+What is missing:
+
+- The game folder is not found by itself (no registry, no Program Files)
+  and there is no folder dialog: type its full path in Options, under
+  **Game install** (`~` is not expanded). It is remembered in
+  `m2-launcher.toml`.
+- Names are case-sensitive: the folder needs `data/vz.wad` spelled so,
+  and the other files as the game asks for them. Not checked against a
+  real install copied to Linux.
+- No sound, in the game or the gallery (`cpal` is built on Windows and
+  Android only).
+- No controller (XInput is Windows only): keyboard and mouse.
+- The game shows no error box when it cannot start: the launcher says it
+  stopped, and `last-run.log` says why.
+- Pasting a co-op invite from the clipboard does not work.
+- Cut-scenes need `ffmpeg` on the `PATH` or beside the programs. The
+  messages about it still say `ffmpeg.exe`.
+
 ## Updates
 
 Each merge to `main` is published by `.github/workflows/release.yml` as a

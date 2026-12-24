@@ -18,6 +18,9 @@
 //! builds. A build made without them (a local `cargo build`) has no
 //! repository to look in and never checks.
 //!
+//! Releases hold Windows programs only, so elsewhere nothing is looked
+//! for, downloaded or swapped ([`Platform::updates`]).
+//!
 //! # Checking
 //!
 //! On open, one unauthenticated request to the public API lists the
@@ -44,8 +47,11 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-/// The files a build holds: our two programs, nothing else.
-pub const FILES: [&str; 2] = ["m2-alpha.exe", "m2-launcher.exe"];
+use crate::platform::Platform;
+
+/// The files a release's build holds: our two programs, nothing else.
+/// Releases are Windows builds only, whichever computer reads them.
+pub const FILES: [&str; 2] = [Platform::Windows.game(), Platform::Windows.launcher()];
 /// The manifest each release carries.
 pub const MANIFEST: &str = "manifest.toml";
 /// The release tags' prefix.
@@ -373,9 +379,27 @@ pub fn apply(dir: &Path, current: Option<&str>) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
+/// Refuses on a platform the releases have no build for.
+fn allowed_on(platform: Platform) -> Result<(), String> {
+    match platform.no_updates_note() {
+        None => Ok(()),
+        Some(note) => Err(note.to_owned()),
+    }
+}
+
+/// The repository to look in: none where there are no updates.
+fn repo_for(platform: Platform, repo: Option<&str>) -> Option<&str> {
+    repo.filter(|_| platform.updates())
+}
+
 /// Swaps the previous build back in; the one there now becomes the
 /// previous (so a rollback can itself be undone).
-pub fn rollback(dir: &Path, current: Option<&str>) -> Result<(Manifest, Vec<String>), String> {
+pub fn rollback(
+    platform: Platform,
+    dir: &Path,
+    current: Option<&str>,
+) -> Result<(Manifest, Vec<String>), String> {
+    allowed_on(platform)?;
     let m = previous(dir).ok_or("no previous build is kept")?;
     let now = current_manifest(dir, current);
     let back = dir.join(UPDATE_DIR).join("rolling-back");
@@ -434,9 +458,10 @@ pub struct Found {
     pub release: Release,
 }
 
-/// Looks for the latest build (needs [`RELEASE_REPO`]).
-pub fn check() -> Result<Option<Found>, String> {
-    let Some(repo) = RELEASE_REPO else {
+/// Looks for the latest build (needs [`RELEASE_REPO`], and a platform
+/// with updates).
+pub fn check(platform: Platform) -> Result<Option<Found>, String> {
+    let Some(repo) = repo_for(platform, RELEASE_REPO) else {
         return Ok(None);
     };
     let list = curl(
@@ -466,7 +491,8 @@ pub fn fetch_release_file(found: &Found, name: &str) -> Result<Vec<u8>, String> 
 }
 
 /// Downloads and swaps in `found` beside the launcher in `dir`.
-pub fn update(dir: &Path, found: &Found) -> Result<Vec<String>, String> {
+pub fn update(platform: Platform, dir: &Path, found: &Found) -> Result<Vec<String>, String> {
+    allowed_on(platform)?;
     stage(dir, &found.manifest, &mut |f| {
         let url = found
             .release
@@ -502,6 +528,35 @@ mod tests {
                 })
                 .collect(),
         }
+    }
+
+    #[test]
+    fn linux_looks_for_downloads_and_swaps_nothing() {
+        assert_eq!(repo_for(Platform::Windows, Some("o/r")), Some("o/r"));
+        assert_eq!(repo_for(Platform::Linux, Some("o/r")), None);
+        assert!(check(Platform::Linux).unwrap().is_none());
+
+        let d = dir("linux");
+        std::fs::write(d.join(FILES[0]), b"old").unwrap();
+        let new = manifest("2222222", &[(FILES[0], b"new")]);
+        stage(&d, &new, &mut |_| Ok(b"new".to_vec())).unwrap();
+        apply(&d, Some("1111111")).unwrap();
+        // A kept build is there, and is left alone.
+        let e = rollback(Platform::Linux, &d, Some("2222222")).unwrap_err();
+        assert_eq!(e, "Updates are not available for Linux yet.");
+        let found = Found {
+            manifest: new,
+            release: Release {
+                tag_name: "build-x".to_owned(),
+                draft: false,
+                published_at: None,
+                assets: Vec::new(),
+            },
+        };
+        assert_eq!(update(Platform::Linux, &d, &found).unwrap_err(), e);
+        assert_eq!(std::fs::read(d.join(FILES[0])).unwrap(), b"new");
+        assert!(previous(&d).is_some());
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     /// The start of a Windows program for `machine`.
@@ -651,7 +706,7 @@ mod tests {
             b"settings"
         );
         // Rolling back brings the old build back and keeps the new one.
-        let (back, _) = rollback(&d, Some("2222222")).unwrap();
+        let (back, _) = rollback(Platform::Windows, &d, Some("2222222")).unwrap();
         assert_eq!(back.sha, "1111111");
         assert_eq!(std::fs::read(d.join("m2-alpha.exe")).unwrap(), b"old alpha");
         assert_eq!(
@@ -660,7 +715,7 @@ mod tests {
         );
         assert_eq!(previous(&d).unwrap().sha, "2222222");
         // And forward again.
-        rollback(&d, Some("1111111")).unwrap();
+        rollback(Platform::Windows, &d, Some("1111111")).unwrap();
         assert_eq!(std::fs::read(d.join("m2-alpha.exe")).unwrap(), b"new alpha");
         assert_eq!(
             std::fs::read(d.join("m2-alpha-save1.sav")).unwrap(),
@@ -682,7 +737,7 @@ mod tests {
         .unwrap();
         assert!(apply(&d, None).is_err());
         assert_eq!(std::fs::read(d.join("m2-alpha.exe")).unwrap(), b"old");
-        assert!(rollback(&d, None).is_err());
+        assert!(rollback(Platform::Windows, &d, None).is_err());
         let _ = std::fs::remove_dir_all(&d);
     }
 

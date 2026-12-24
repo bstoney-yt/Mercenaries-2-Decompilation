@@ -23,6 +23,7 @@ use egui::{
 use crate::achievements::{self, Entry, State};
 use crate::assets::{self, Loaded, Role};
 use crate::launch::{self, GameSettings, Settings, Start};
+use crate::platform::Platform;
 use crate::save_stats::{self, Attitude, PlayedFrom, SaveStats};
 use crate::saves::{self, Slot};
 use crate::stats::{self, LauncherStats};
@@ -325,12 +326,16 @@ impl App {
         // The build picked on the Play tab ([`build_picker`]), else the
         // installed one; a pinned build no longer here says so.
         let (picked, note) = self.picked_game();
-        let game = picked
-            .clone()
-            .unwrap_or_else(|| launch::game_path(&self.settings, &self.paths.dir));
+        let game = picked.clone().unwrap_or_else(|| {
+            launch::game_path(Platform::current(), &self.settings, &self.paths.dir)
+        });
         let install = self
             .pass_install
-            .then(|| self.install.as_ref().map(|i| i.root.clone()))
+            .then(|| {
+                self.install
+                    .as_ref()
+                    .map(|i| launch::install_to_pass(Platform::current(), i))
+            })
             .flatten()
             .or_else(|| self.install_arg.clone());
         let args = launch::args(&self.settings, install.as_deref(), &start);
@@ -354,7 +359,7 @@ impl App {
                 if !self.settings.keep_open {
                     // Out of sight, but here to count the session.
                     self.exit_after_game.store(true, Ordering::SeqCst);
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                    put_away(ctx);
                 }
             }
             Err(e) => self.status = Some((format!("Could not start the game: {e}"), true)),
@@ -859,7 +864,7 @@ impl App {
 
         // Who plays, and what is happening, at its right.
         let right = pos2(bar.right() - PAD, bar.center().y);
-        let game = launch::game_path(&self.settings, &self.paths.dir);
+        let game = launch::game_path(Platform::current(), &self.settings, &self.paths.dir);
         let (line, colour) = match &self.status {
             Some((s, err)) => (s.clone(), if *err { WARN } else { DIM }),
             None if !game.is_file() => (format!("{} not found", file_name(&game)), WARN),
@@ -1735,13 +1740,14 @@ impl App {
     /// Starts looking for the latest build (only in a released build:
     /// one that knows its repository).
     fn start_check(&mut self, ctx: &egui::Context) {
-        if update::RELEASE_REPO.is_none() || self.upd_check.is_some() {
+        let platform = Platform::current();
+        if !platform.updates() || update::RELEASE_REPO.is_none() || self.upd_check.is_some() {
             return;
         }
         let (tx, rx) = std::sync::mpsc::channel();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(update::check());
+            let _ = tx.send(update::check(platform));
             ctx.request_repaint();
         });
         self.upd_check = Some(rx);
@@ -1779,7 +1785,7 @@ impl App {
         let (tx, rx) = std::sync::mpsc::channel();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(update::update(&dir, &found));
+            let _ = tx.send(update::update(Platform::current(), &dir, &found));
             ctx.request_repaint();
         });
         self.upd_run = Some(rx);
@@ -1791,7 +1797,7 @@ impl App {
             return;
         }
         self.upd_note = Some(
-            match update::rollback(&self.program_dir, update::BUILD_SHA) {
+            match update::rollback(Platform::current(), &self.program_dir, update::BUILD_SHA) {
                 Ok((m, names)) => {
                     if names.iter().any(|n| n == "m2-launcher.exe") {
                         self.restart_needed = true;
@@ -1805,9 +1811,7 @@ impl App {
 
     /// Starts the launcher's program again (the new one) and closes this.
     fn restart(&mut self, ctx: &egui::Context) {
-        let exe = self
-            .program_dir
-            .join(format!("m2-launcher{}", std::env::consts::EXE_SUFFIX));
+        let exe = self.program_dir.join(Platform::current().launcher());
         match std::process::Command::new(&exe)
             .args(std::env::args().skip(1))
             .spawn()
@@ -1912,6 +1916,10 @@ impl App {
 
     /// The Options tab's Updates part.
     fn updates_options(&mut self, ui: &mut Ui) -> bool {
+        if let Some(note) = Platform::current().no_updates_note() {
+            ui.colored_label(DIM, note);
+            return false;
+        }
         let ctx = ui.ctx().clone();
         let changed = ui
             .checkbox(
@@ -2101,14 +2109,18 @@ impl App {
                         let (line, colour) = match &self.install {
                             Some(i) => (format!("Found: {}", i.data.display()), DIM),
                             None => (
-                                "No install found (the folder holding data\\vz.wad).".to_owned(),
+                                format!(
+                                    "No install found (the folder holding {}).",
+                                    Platform::current().world_archive()
+                                ),
                                 WARN,
                             ),
                         };
                         ui.colored_label(colour, line);
                         ui.end_row();
                         ui.label("Game program");
-                        let game = launch::game_path(&self.settings, &self.paths.dir);
+                        let game =
+                            launch::game_path(Platform::current(), &self.settings, &self.paths.dir);
                         let mut text = self
                             .settings
                             .game
@@ -2257,6 +2269,12 @@ impl eframe::App for App {
             self.game = None;
             self.launcher_stats = LauncherStats::read(&self.paths.stats);
             self.rescan();
+            // The status is on the Play tab: show it where the launcher
+            // stays for it.
+            let succeeded = status.as_ref().is_ok_and(|s| s.success());
+            if !Platform::current().closes_after_game(succeeded) {
+                self.tab = Tab::Play;
+            }
             self.status = Some(match status {
                 Ok(s) if s.success() => ("The game has closed.".to_owned(), false),
                 Ok(s) => (
@@ -2270,7 +2288,7 @@ impl eframe::App for App {
         // session is still counted when the game exits.
         if self.game.is_some() && ctx.input(|i| i.viewport().close_requested()) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            put_away(&ctx);
             self.exit_after_game.store(true, Ordering::SeqCst);
         }
         let full = ui.max_rect();
@@ -2302,10 +2320,22 @@ impl eframe::App for App {
     }
 }
 
+/// Takes the window out of the way while the game runs
+/// ([`Platform::hides_windows`]).
+fn put_away(ctx: &egui::Context) {
+    ctx.send_viewport_cmd(if Platform::current().hides_windows() {
+        egui::ViewportCommand::Visible(false)
+    } else {
+        egui::ViewportCommand::Minimized(true)
+    });
+}
+
 /// Waits for the game the launcher started, on a thread of its own: counts
 /// the session in the launcher's stats file when it exits, then hands back
 /// how it ended. If the launcher should close then, it does (and, should
-/// its hidden window not get the close, ends the process a moment later).
+/// its hidden window not get the close, ends the process a moment later);
+/// unless the game failed where only the launcher can say so
+/// ([`Platform::closes_after_game`]), when it asks for its window back.
 fn watch(
     mut child: std::process::Child,
     stats_path: PathBuf,
@@ -2316,16 +2346,25 @@ fn watch(
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let status = child.wait().map_err(|e| e.to_string());
+        let succeeded = status.as_ref().is_ok_and(|s| s.success());
         if let Err(e) = stats::record_session(&stats_path, start, SystemTime::now()) {
             eprintln!("launcher: could not write {}: {e}", stats_path.display());
         }
         let _ = tx.send(status);
         ctx.request_repaint();
-        if exit_after.load(Ordering::SeqCst) {
+        if !exit_after.load(Ordering::SeqCst) {
+            return;
+        }
+        if Platform::current().closes_after_game(succeeded) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             std::thread::sleep(Duration::from_secs(5));
             std::process::exit(0);
         }
+        // The next game decides again. Wayland can't restore a minimised
+        // window: it stays in the taskbar, with the message.
+        exit_after.store(false, Ordering::SeqCst);
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
     });
     rx
 }

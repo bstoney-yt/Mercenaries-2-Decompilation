@@ -13,15 +13,19 @@
 //! Everything here is the launcher's own (**invented**); nothing is from
 //! the game. A kept build runs from the launcher's folder, so it reads the
 //! same settings and saves as the installed one.
+//!
+//! Kept and released builds are Windows programs, so where there are no
+//! updates ([`Platform::updates`]) only the installed build is offered.
 
 use std::path::{Path, PathBuf};
 
+use crate::platform::Platform;
 use crate::update::{MANIFEST, Manifest, UPDATE_DIR, sha256_hex, short};
 
 /// The folder beside the launcher that keeps builds, one per tag.
 pub const BUILDS_DIR: &str = "builds";
-/// The game's program in a build.
-pub const GAME: &str = "m2-alpha.exe";
+/// The game's program in a release's build (a Windows one).
+pub const GAME: &str = Platform::Windows.game();
 
 /// Where a build comes from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -80,8 +84,13 @@ fn read_manifest(dir: &Path) -> Option<Manifest> {
 /// The builds on offer in the launcher's folder `dir`: the installed one
 /// first (its commit `current`, if known), then the rollback build and the
 /// kept ones, newest built first, one per commit; then `latest` if it is
-/// none of them.
-pub fn list(dir: &Path, current: Option<&str>, latest: Option<&Manifest>) -> Vec<Choice> {
+/// none of them. Where `platform` has no updates, only the installed one.
+pub fn list(
+    platform: Platform,
+    dir: &Path,
+    current: Option<&str>,
+    latest: Option<&Manifest>,
+) -> Vec<Choice> {
     let mut out = vec![Choice {
         key: INSTALLED.to_owned(),
         tag: current.map_or_else(
@@ -91,8 +100,11 @@ pub fn list(dir: &Path, current: Option<&str>, latest: Option<&Manifest>) -> Vec
         sha: current.unwrap_or("").to_owned(),
         built: String::new(),
         kind: Kind::Installed,
-        exe: Some(dir.join(GAME)),
+        exe: Some(dir.join(platform.game())),
     }];
+    if !platform.updates() {
+        return out;
+    }
     let mut others = Vec::new();
     let previous = dir.join(UPDATE_DIR).join("previous");
     if let Some(m) = read_manifest(&previous)
@@ -297,7 +309,7 @@ mod tests {
     fn the_installed_build_comes_first_then_the_newest() {
         let d = store("list");
         let latest = manifest("eeeeeeeeeeee", "2026-11-26T02:00:00Z", b"latest");
-        let c = list(&d, Some("aaaaaaaaaaaa"), Some(&latest));
+        let c = list(Platform::Windows, &d, Some("aaaaaaaaaaaa"), Some(&latest));
         let kinds: Vec<(Kind, &str)> = c.iter().map(|c| (c.kind, c.built.as_str())).collect();
         assert_eq!(
             kinds,
@@ -319,15 +331,29 @@ mod tests {
             "build-20261126-eeeeeee - 2026-11-26 (latest release, not downloaded)"
         );
         // The latest is not offered again once it is the installed build.
-        let c = list(&d, Some("eeeeeeeeeeee"), Some(&latest));
+        let c = list(Platform::Windows, &d, Some("eeeeeeeeeeee"), Some(&latest));
         assert!(c.iter().all(|c| c.kind != Kind::Latest));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn linux_offers_only_the_installed_build() {
+        let d = store("linux");
+        let latest = manifest("eeeeeeeeeeee", "2026-11-26T02:00:00Z", b"latest");
+        let c = list(Platform::Linux, &d, None, Some(&latest));
+        assert_eq!(c.len(), 1);
+        assert_eq!(c[0].exe, Some(d.join("m2-alpha")));
+        // A pin brought over from Windows falls back, and says so.
+        let (pick, note) = resolve(&c, Some("build-20261125-ddddddd"));
+        assert_eq!(pick.kind, Kind::Installed);
+        assert!(note.unwrap().contains("no longer here"));
         let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
     fn a_pinned_build_starts_and_a_missing_one_falls_back() {
         let d = store("resolve");
-        let c = list(&d, None, None);
+        let c = list(Platform::Windows, &d, None, None);
         let (pick, note) = resolve(&c, None);
         assert_eq!((pick.kind, note), (Kind::Installed, None));
         let kept = c
@@ -377,7 +403,7 @@ mod tests {
         })
         .unwrap();
         assert_eq!(std::fs::read(&exe).unwrap(), b"the game");
-        let c = list(&d, None, Some(&m));
+        let c = list(Platform::Windows, &d, None, Some(&m));
         assert!(c.iter().any(|c| c.kind == Kind::Kept && c.key == m.tag));
         assert!(c.iter().all(|c| c.kind != Kind::Latest));
         // A tag that isn't a folder name is refused.

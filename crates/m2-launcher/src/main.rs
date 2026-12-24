@@ -33,6 +33,7 @@ mod builds;
 mod gallery;
 mod gallery_movies;
 mod launch;
+mod platform;
 mod report;
 mod save_stats;
 mod saves;
