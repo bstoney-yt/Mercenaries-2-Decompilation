@@ -2522,6 +2522,8 @@ struct Thread {
     fullscreen_seen: String,
     /// The solid quads over the screen last logged.
     covers_seen: String,
+    /// The minimap disc's layers as last logged ([`minimap_stack`]).
+    stack_seen: String,
     /// The reticle's widgets were listed in the log.
     reticle_logged: bool,
     /// Whether its script showed the PDA last frame (its movie drawn).
@@ -2738,6 +2740,7 @@ impl Thread {
             told: Told::default(),
             fullscreen_seen: String::new(),
             covers_seen: String::new(),
+            stack_seen: String::new(),
             reticle_logged: false,
             pda_shown: false,
             keys: Vec::new(),
@@ -3225,8 +3228,26 @@ impl Thread {
                 pda_prims(screens, state.size, &mut prims, &mut want);
             }
         }
+        let mut drew = Vec::new();
         for item in items.iter().filter(shown) {
+            let before = prims.len();
             self.prims(item, state, &mut prims, &mut want);
+            if prims.len() > before {
+                drew.push(item);
+            }
+        }
+        // For the report of a shadow over the minimap: what is drawn over
+        // or under its disc, in the order drawn, when that changes. A
+        // second minimap, or another backdrop, darkens it again.
+        let stack = minimap_stack(&drew);
+        if !stack.is_empty() {
+            let s = screen.borrow();
+            let stack: Vec<String> = stack.iter().map(|i| probe_line(&s, &names, i)).collect();
+            let stack = stack.join("; ");
+            if stack != self.stack_seen {
+                log.push(format!("minimap: the disc's layers: {stack}"));
+                self.stack_seen = stack;
+            }
         }
         self.log_flash_shown(&items, &shown, &mut log);
         // Solid quads over most of the screen (a fade), when they change.
@@ -3291,6 +3312,17 @@ impl Thread {
                     continue;
                 }
                 let image = self.decode(hash, &mut log);
+                if let Some(i) = image.as_ref().filter(|_| hash == name_hash(BORDER_TEXTURE)) {
+                    // Over the disc, halfway out from her marker.
+                    let [x, y] = [i.width / 2, i.height * 3 / 8];
+                    let at = (y * i.width + x) as usize * 4;
+                    log.push(format!(
+                        "minimap: the backdrop {}x{}, its disc {:?} (RGBA)",
+                        i.width,
+                        i.height,
+                        i.rgba.get(at..at + 4)
+                    ));
+                }
                 images.push((hash, image));
             }
         }
@@ -5332,6 +5364,25 @@ fn rect_of(item: &DrawItem) -> [f32; 4] {
 fn holds(item: &DrawItem, [x, y]: [f32; 2]) -> bool {
     let r = rect_of(item);
     (r[0]..=r[2]).contains(&x) && (r[1]..=r[3]).contains(&y)
+}
+
+/// Of the items `drew`, the minimaps and whatever else lies over the whole
+/// middle of one (the middle half of its box each way); empty with no
+/// minimap drawn.
+fn minimap_stack<'a>(drew: &[&'a DrawItem]) -> Vec<&'a DrawItem> {
+    let middles: Vec<[[f32; 2]; 2]> = drew
+        .iter()
+        .filter(|i| matches!(i, DrawItem::Minimap { .. }))
+        .map(|i| {
+            let [x0, y0, x1, y1] = rect_of(i);
+            let (w, h) = ((x1 - x0) / 4.0, (y1 - y0) / 4.0);
+            [[x0 + w, y0 + h], [x1 - w, y1 - h]]
+        })
+        .collect();
+    drew.iter()
+        .filter(|i| middles.iter().any(|m| holds(i, m[0]) && holds(i, m[1])))
+        .copied()
+        .collect()
 }
 
 /// The HUD probe's line for `item`: what it draws (the texture, or the
@@ -7643,6 +7694,37 @@ mod tests {
             movies,
             Mode::Hud,
         )
+    }
+
+    /// The log's account of the minimap's disc names a second minimap and a
+    /// backdrop over it, and nothing beside it.
+    #[test]
+    fn the_minimaps_layers_are_what_covers_its_middle() {
+        let map = |widget, rect| DrawItem::Minimap {
+            widget,
+            rect,
+            player: None,
+            rotation: 0.0,
+            range: None,
+        };
+        let fill = |widget, rect| DrawItem::Fill {
+            widget,
+            colour: [0.0, 0.0, 0.0, 0.5],
+            rect,
+        };
+        let disc = [100.0, 100.0, 300.0, 300.0];
+        let drew = [
+            fill(1, [0.0, 0.0, 1280.0, 720.0]),
+            map(2, disc),
+            map(3, disc),
+            // Beside the disc, and across only a part of it.
+            fill(4, [400.0, 100.0, 500.0, 300.0]),
+            fill(5, [100.0, 100.0, 300.0, 180.0]),
+        ];
+        let drew: Vec<&DrawItem> = drew.iter().collect();
+        let stack: Vec<u32> = minimap_stack(&drew).iter().map(|i| widget_of(i)).collect();
+        assert_eq!(stack, [1, 2, 3]);
+        assert!(minimap_stack(&drew[..1]).is_empty());
     }
 
     /// #1639: play's waypoint as the HUD runs it: on the minimap, and gone
