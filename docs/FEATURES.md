@@ -92,7 +92,7 @@ and a feature counts as done when the scripts get what they ask for.
 | Infractions: witnesses report her, standing drops | partial | `Ai.AddInfraction` and the pursuit clock run; who sees and reports is not audited against the 360 |
 | Pursuits and reinforcements | done | `pursuers.rs`, `reinforce.rs` from the 360 |
 | Bribes through Fiona | partial | The briefing's bribe option is wired; not run end to end in a recorded check |
-| Faction gates opening for friends, territory | partial | Gate rule and honk window in `api.rs`; territory is the scripts' |
+| Faction gates opening for friends, territory | partial | Gate rule and honk window in `api.rs` (honk asked only in a vehicle, inferred); each approach is logged; territory is the scripts' |
 | Soldier AI: planner, senses, cover, targeting | partial | Goal planner, senses and cover from the 360; Anchor component missing: GAPS I1 |
 
 ## Economy and the PMC

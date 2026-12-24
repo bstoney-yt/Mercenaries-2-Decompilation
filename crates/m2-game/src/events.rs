@@ -113,9 +113,18 @@ pub trait World {
         true
     }
     /// Whether `gate`, a friendly faction gate (`friendlygate`), doesn't
-    /// know `a` is there: the player, or the vehicle she rides, when she
-    /// hasn't honked lately (the gates' tutorial: "The faction won't know
-    /// who you are or open their gate unless you honk your horn").
+    /// know `a` is there: the player in a vehicle, or that vehicle, when
+    /// she hasn't honked lately (the gates' tutorial: "The faction won't
+    /// know who you are or open their gate unless you honk your horn").
+    ///
+    /// The 360's `ObjectProximity` test (0x823538A0) has no horn
+    /// condition; this filter is the port's, from that text. Inferred: the
+    /// text is about the horn, which only a vehicle has, so on foot she is
+    /// seen. Read the other way, the gate would never open to her on foot.
+    ///
+    /// Only a `<` test asks this: a `>` test, by which a gate sees her
+    /// gone, does not, or one opened would stay open as she drove off
+    /// (inferred).
     fn unheard_at_gate(&self, _a: u32, _gate: u32) -> bool {
         false
     }
@@ -2263,7 +2272,8 @@ fn check(
                     return false;
                 };
                 bb.iter()
-                    .filter(|&&b| !world.unheard_at_gate(a, b))
+                    // A gate need only hear her come, not go.
+                    .filter(|&&b| beyond || !world.unheard_at_gate(a, b))
                     .filter_map(|&b| world.position(b))
                     .any(|pb| {
                         let d2: f32 = [0, 1, 2]
