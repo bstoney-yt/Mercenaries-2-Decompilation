@@ -10926,7 +10926,7 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
                         // delivery's, set down): brought into play there.
                         if is_spawn(world, *guid) {
                             scene.people.put(*guid, at);
-                        } else if !scene.people.move_scripted(*guid, at)
+                        } else if (seated(mission, *guid) || !scene.people.move_scripted(*guid, at))
                             && let Some((template, model)) =
                                 scripted_person(mission, &world.index.template_db, *guid)
                         {
@@ -12325,6 +12325,13 @@ fn shot_actor(
         facing: forward.x.atan2(forward.z),
         hardpoint: node(&r.rig, r.frame),
     })
+}
+
+/// Whether the scripts have `guid` in a seat: a move of theirs doesn't
+/// stand them on foot.
+fn seated(mission: &Mission, guid: u32) -> bool {
+    let w = mission.world().borrow();
+    w.objects.get(&guid).is_some_and(|o| o.vehicle.is_some())
 }
 
 /// The feet of drawn character `guid` (as [`shot_actor`] finds them) and
