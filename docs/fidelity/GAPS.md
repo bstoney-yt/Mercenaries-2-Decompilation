@@ -49,6 +49,7 @@ available, (6) Correction, (7) Verification and (8) Risk.
 | [P8](#p8) | Fast-mover sweep: the 360's rule (size, ×3.75, one call in three) now switches Rapier CCD per body; the cast's plane limit is still Rapier's | Behavioral | P3 | Ghidra, footage |
 | [P9](#p9) | A vehicle's first-step settle: the dock trailers ease back less than the 360's after their kick; an empty car's brakes not traced | Behavioral | P3 | Ghidra, Xenia |
 | [P10](#p10) | Two cars crashing fast: contacts looked for ahead and pushed level, an invented stand-in (issue 1543). Open: throttle held on, a car rears up against what it pushes | Behavioral | P2 | Ghidra, Xenia, footage |
+| [R1](#r1) | Distant roads draw white (issue 1646): not reproduced without the game's data; cause not found | Unknown | P2 | Screenshot, position, logs |
 | [I1](#i1) | Layer `Anchor` component: `AnchorDist` ported; `AnchorResetDist` and the threat-release bits unread | Behavioral | P2 | Ghidra, data |
 | [U6](#u6) | Census done (2026-12-10): no string colours runs, no field has two colours, kerning set off, 2 px letter spacing applied; `<b>`/`<i>` only ever wrap a whole field drawn in its matching face | Visual | P3 | Done (census) |
 | [M4](#m4) | Swimming: entry, exit, velocity, float, turn, stroke pick, drawn height and where people swim to from the 360 | Animation/movement | P3 | Footage, Ghidra |
@@ -1460,6 +1461,71 @@ own bold and italic face, so the text needs no per-run style.
 8. **Risk:** Low to medium. Text metrics feed wrapping and line counts,
    so check every movie's screenshot at the five resolutions for changed
    line breaks.
+
+## Rendering
+
+### R1
+
+**Distant roads draw white** (issue 1646) · Unknown pending investigation
+· P2
+
+Reported from play on 2026-12-17, with no place or recording time.
+**Cause not found** (2026-12-23): it was looked for without the game's
+data, and no game code changed. Line numbers are `main` at `2eceef15`.
+
+1. **Original:** *Unknown.* The roads keep their surface's look. The 360
+   has a road renderer of its own (`RoadRend_Draw` 0x821FBED0, shaders
+   `PgRoadVP` and `PgRoadShadowVP`), named but not read.
+2. **Ours:** Within `detail_radius` (1,000 m, invented,
+   `crates/m2-engine/src/stream.rs:473`), a road piece in a cell's mesh is
+   a `TerrainSurface::Surface` (`world.rs:3997` to `:4021`) drawn with
+   `overlay_material` (`stream.rs:2094`). Beyond it, the low-resolution
+   tile draws the first material's first texture over every range, at
+   island-wide coordinates (`world.rs:4132` to `:4153`).
+3. **Difference:** Roads far off look white.
+4. **Likely cause:** Not established. Candidates:
+   - **A road piece without its texture.** The material then takes a flat
+     (0.6, 0.6, 0.6) (`model.rs:723` to `:727`, invented), which an unlit
+     headless frame shows as 203 of 255. One way in: the loader thread
+     sends each texture once (`stream.rs:155`). A texture freed while a
+     cell that needs it waits to upload stays missing. Models are checked
+     for this and asked again (`stream.rs:1821` to `:1834`); terrain is
+     not (`stream.rs:1766` to `:1781`). Such a road would stay pale up
+     close until its cell unloads. *Assumption, not checked against the
+     data:* cells around share road textures, which would make this rare.
+   - **The haze.** Every surface with `fog` set (the default) is taken
+     towards the air's colour by distance (`m2-render` `gpu/shader.rs:375`
+     to `:389`, `:503` to `:535`, applied at `:1140` to `:1147`), so it is
+     the plainest way to be pale only far off. It should pale the ground
+     beside the road too: a screenshot with both would show whether only
+     the road is white. Not looked at further.
+   - **The low-resolution tiles.** How many materials the data's tiles
+     carry, and what the island map holds under a road, haven't been
+     looked at here.
+   - **Highlight or reflection at a low angle** (`m2-render`
+     `gpu/shader.rs:1058` to `:1083`). It depends on the road materials'
+     constants and maps.
+   - **Tried, not reproduced:** mip generation and sampling. A made-up
+     dark 1024×256 texture with a `generate_mips` chain, drawn unlit
+     through an overlay material (opaque, cut out and blended, alpha
+     full), keeps its colour at 3, 10, 40 and 90 m
+     (`a_distant_overlay_keeps_its_textures_colour`,
+     `crates/m2-render/tests/gpu.rs`; `cargo test -p m2-render --features
+     wgpu --test gpu`, on a GPU). This says nothing of the data's own road
+     textures, their alpha, or lit materials.
+5. **Evidence available:** Needs the PC: a screenshot and position, with the
+   time of day and weather;
+   whether the road stays white when she reaches it, and whether it is
+   past 1,000 m; `M2_LOG_TERRAIN=<cell or tile hash>` for what it draws,
+   `M2_MATERIAL_DUMP=<hash>` for a road material, and any `texture ...`
+   errors in the log; the low-resolution tiles' materials
+   (`m2-assets` `examples/materials.rs`).
+6. **Correction:** After the cause is known. The terrain texture check of
+   item 4 is a defect on its own reading, whatever draws these roads.
+7. **Verification:** The same view before and after, and a test of the
+   cause found.
+8. **Risk:** Texture loading is shared by everything drawn; draft PR 1637
+   changes its mip levels.
 
 ## AI
 

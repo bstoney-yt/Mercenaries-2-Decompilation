@@ -1622,3 +1622,77 @@ fn lamps_light_a_wall_by_their_reach_and_eight_at_most() {
     many.extend([lamp(1.0, 0.05); 12]);
     near(lamp_lit(&mut b, &many), 0.4);
 }
+
+/// A surface laid over the ground keeps its texture's colour with distance,
+/// as its mips are sampled; one left without its texture draws the flat
+/// (0.6, 0.6, 0.6) m2-engine gives it, near-white, at every distance (R1 in
+/// docs/fidelity/GAPS.md, issue 1646; this is not a test of that fault's
+/// cause). Unlit, with a made-up texture and alpha full throughout.
+#[test]
+fn a_distant_overlay_keeps_its_textures_colour() {
+    let Some(mut b) = backend() else { return };
+    let (vb, ib) = quad(&mut b);
+    // A dark speckle, four times as wide as tall.
+    let (width, height) = (1024u32, 256u32);
+    let texels: Vec<u8> = (0..width * height)
+        .flat_map(|i| {
+            let grey = 40 + (i.wrapping_mul(2_654_435_761) >> 27) as u8;
+            [grey, grey, grey, 255]
+        })
+        .collect();
+    let mips = generate_mips(width, height, &texels);
+    let mips: Vec<&[u8]> = mips.iter().map(Vec::as_slice).collect();
+    let texture = b
+        .create_texture(
+            &TextureDesc {
+                width,
+                height,
+                format: TextureFormat::Rgba8Srgb,
+            },
+            &mips,
+        )
+        .unwrap();
+    let overlay = MaterialDesc {
+        texture: Some(texture),
+        lit: false,
+        depth_bias: true,
+        ..MaterialDesc::default()
+    };
+    let blends = [
+        BlendMode::Opaque,
+        BlendMode::Masked { cutoff: 0.3 },
+        BlendMode::Translucent,
+    ];
+    let untextured = MaterialDesc {
+        texture: None,
+        color: [0.6, 0.6, 0.6, 1.0],
+        ..overlay
+    };
+    let cases = blends
+        .map(|blend| (MaterialDesc { blend, ..overlay }, 56u8))
+        .into_iter()
+        .chain([(untextured, 203)]);
+    for (desc, grey) in cases {
+        b.set_material(MaterialId(1), &desc).unwrap();
+        for distance in [3.0, 10.0, 40.0, 90.0] {
+            let mut seen = View::perspective(
+                Vec3::new(0.0, 0.0, -distance),
+                Vec3::Z,
+                60f32.to_radians(),
+                1.0,
+                0.1,
+                200.0,
+            );
+            seen.lighting.sky_color = Vec3::new(0.0, 0.0, 1.0);
+            b.begin_frame(&seen).unwrap();
+            b.draw(&draw(vb, ib, 1, Mat4::IDENTITY)).unwrap();
+            b.end_frame().unwrap();
+            let got = pixel(&b.read_pixels().unwrap(), SIZE / 2, SIZE / 2);
+            assert!(
+                got[..3].iter().all(|&c| c.abs_diff(grey) <= 3),
+                "{:?} at {distance} m: {got:?}, not {grey}",
+                desc.blend
+            );
+        }
+    }
+}
