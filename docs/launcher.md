@@ -65,6 +65,9 @@ nothing is published for it. Not yet compiled or played on Linux
   folder.
 - While the game runs the launcher is minimised, not hidden (Wayland
   cannot hide a window).
+- If the game stops with an error the launcher stays open and says so,
+  instead of closing with it. Under Wayland it cannot restore itself: open
+  it from the taskbar.
 
 What is missing:
 
@@ -78,7 +81,8 @@ What is missing:
 - No sound, in the game or the gallery (`cpal` is built on Windows and
   Android only).
 - No controller (XInput is Windows only): keyboard and mouse.
-- The game shows no error box when it cannot start: read `last-run.log`.
+- The game shows no error box when it cannot start: the launcher says it
+  stopped, and `last-run.log` says why.
 - Pasting a co-op invite from the clipboard does not work.
 - Cut-scenes need `ffmpeg` on the `PATH` or beside the programs. The
   messages about it still say `ffmpeg.exe`.

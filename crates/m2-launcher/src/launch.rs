@@ -9,6 +9,7 @@
 
 use std::path::{Path, PathBuf};
 
+use m2_engine::Install;
 use serde::{Deserialize, Serialize};
 
 use crate::platform::Platform;
@@ -180,6 +181,18 @@ pub fn args(settings: &Settings, install: Option<&Path>, start: &Start) -> Vec<S
     out
 }
 
+/// The folder to name to the game (`--install`) for `install`. The game
+/// looks for `data` under the root, which a case-sensitive system does not
+/// match to a folder spelled `Data`: the data folder itself, which the
+/// game also takes, is named then. Windows is given the root.
+pub fn install_to_pass(platform: Platform, install: &Install) -> PathBuf {
+    if platform == Platform::Windows || install.data == install.root.join("data") {
+        install.root.clone()
+    } else {
+        install.data.clone()
+    }
+}
+
 /// The game's program: the setting, else `m2-alpha` in `dir` (or the
 /// beta release's `m2-beta`, if only it is there), named as `platform`
 /// names programs.
@@ -332,6 +345,22 @@ mod tests {
         let log = std::fs::read_to_string(d.join(LOG_FILE)).unwrap();
         assert!(log.contains("the_games_output_is_kept"), "{log}");
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_data_folder_spelled_otherwise_is_named_itself_on_linux() {
+        let install = |data: &str| Install {
+            root: "game".into(),
+            data: Path::new("game").join(data),
+        };
+        for (platform, data, passed) in [
+            (Platform::Windows, "data", PathBuf::from("game")),
+            (Platform::Windows, "Data", PathBuf::from("game")),
+            (Platform::Linux, "data", PathBuf::from("game")),
+            (Platform::Linux, "Data", Path::new("game").join("Data")),
+        ] {
+            assert_eq!(install_to_pass(platform, &install(data)), passed);
+        }
     }
 
     #[test]
