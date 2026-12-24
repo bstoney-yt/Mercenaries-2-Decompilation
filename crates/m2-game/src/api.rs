@@ -1574,7 +1574,8 @@ impl Pursuit {
     }
 }
 
-/// How long after a honk the friendly faction gates know she is there,
+/// How long after a honk the friendly faction gates know she is in her
+/// vehicle,
 /// seconds (invented: the gate script needs her within 20 m to judge
 /// her, and the game's text says only that she must honk).
 pub const HONK_HEARD: f32 = 3.0;
@@ -3163,9 +3164,11 @@ impl World for ScriptWorld {
         true
     }
     fn unheard_at_gate(&self, a: u32, gate: u32) -> bool {
+        // Only in a vehicle does she have a horn to sound (inferred;
+        // [`crate::events::World::unheard_at_gate`]).
         let hers = self
             .player
-            .is_some_and(|p| a == p || self.vehicle_of(p) == Some(a));
+            .is_some_and(|p| self.vehicle_of(p).is_some_and(|v| a == p || a == v));
         hers && self.gates.contains(&gate) && self.honk_heard <= 0.0
     }
     fn died(&self, guid: u32) -> bool {
@@ -10659,7 +10662,7 @@ mod tests {
     }
 
     #[test]
-    fn friendly_gates_know_her_only_as_she_honks() {
+    fn friendly_gates_know_her_in_a_vehicle_only_as_she_honks() {
         let (_host, world) = setup();
         let mut w = world.borrow_mut();
         w.gates.insert(70);
@@ -10670,6 +10673,34 @@ mod tests {
         assert!(!w.unheard_at_gate(1, 71) && !w.unheard_at_gate(99, 70));
         w.honk_heard = HONK_HEARD;
         assert!(!w.unheard_at_gate(1, 70) && !w.unheard_at_gate(50, 70));
+    }
+
+    /// The gate's script watches for the hero with `ObjectProximity`; on
+    /// foot she has no horn to sound, so the port must not hide her from it.
+    #[test]
+    fn a_friendly_gates_proximity_sees_her_on_foot_without_a_honk() {
+        let (host, world) = setup();
+        {
+            let mut w = world.borrow_mut();
+            w.edit_labels(1, |labels, _| labels.push("Hero".into()));
+            w.insert(70, Object::new("_ocoutpost_wallgate", [15.0, 0.0, 5.0]));
+            w.gates.insert(70);
+        }
+        let events = crate::events::Events::default();
+        events.install(host.lua()).unwrap();
+        host.lua()
+            .load(
+                r#"
+                local gate = Sys.StringToGuid('70')
+                Event.Create(Event.ObjectProximity, { "Hero", gate, "<", 20 },
+                    function() Object.OpenGate(gate) end)
+                "#,
+            )
+            .exec()
+            .unwrap();
+        events.update_shared(0.1, &world);
+        let commands = world.borrow_mut().take_commands();
+        assert!(commands.contains(&Command::OpenGate(70)), "{commands:?}");
     }
 
     #[test]

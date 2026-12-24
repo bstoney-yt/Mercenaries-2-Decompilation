@@ -985,6 +985,9 @@ pub struct Mission {
     /// When the current `WaitFor...` game state was asked for, and the
     /// game's streaming updates by then.
     waiting_since: Option<(f64, u32)>,
+    /// The friendly faction gates she is by, and how she stood as that was
+    /// last logged: in a vehicle, and honking heard ([`Self::log_gates`]).
+    gates_by: BTreeMap<u32, (bool, bool)>,
     /// The game's streaming updates so far and whether anything near the
     /// player still loads ([`Self::set_streaming`]); `None` without a
     /// world to stream, where each tick is an update with nothing loading.
@@ -1164,6 +1167,7 @@ impl Mission {
             started,
             now: 0.0,
             waiting_since: None,
+            gates_by: BTreeMap::new(),
             streaming: None,
             log,
             outbox: Vec::new(),
@@ -1644,6 +1648,7 @@ impl Mission {
             }
         }
         lap.mark("lua: deaths and waits");
+        self.log_gates();
         let scripted;
         {
             let mut w = self.world.borrow_mut();
@@ -2220,6 +2225,105 @@ impl Mission {
         if w.sunk.insert(guid) {
             w.queues.post(Message::Physics(guid, "vehiclesinking"));
         }
+    }
+
+    /// Logs what a friendly faction gate has to go on as she comes within
+    /// [`GATE_SEEN`] of it, and again as she gets in or out of a vehicle or
+    /// honks there: for a play test to tell why one stayed shut. The script
+    /// decides; `Object.OpenGate` is logged as the game carries it out.
+    fn log_gates(&mut self) {
+        let (guids, riding, heard) = {
+            let w = self.world.borrow();
+            let Some(her) = w.objects.get(&PLAYER) else {
+                return;
+            };
+            let at = Vec3::from(*her.position);
+            let near: Vec<u32> = (w.gates.iter())
+                .copied()
+                .filter(|g| {
+                    w.objects
+                        .get(g)
+                        .is_some_and(|o| at.distance(Vec3::from(*o.position)) <= GATE_SEEN)
+                })
+                .collect();
+            (near, her.vehicle.is_some(), w.honk_heard > 0.0)
+        };
+        self.gates_by.retain(|g, _| guids.contains(g));
+        for g in guids {
+            if self.gates_by.insert(g, (riding, heard)) == Some((riding, heard)) {
+                continue;
+            }
+            let line = self.gate_line(g, riding, heard);
+            self.log.push(line);
+        }
+    }
+
+    fn gate_line(&self, gate: u32, riding: bool, heard: bool) -> String {
+        let (name, faction, health, most, invincible) = {
+            let w = self.world.borrow();
+            let Some(o) = w.objects.get(&gate) else {
+                return format!("gate {gate:#x}: gone");
+            };
+            let labels: Vec<u32> = (o.labels().iter().map(|l| name_hash(l)))
+                .chain(o.label_hashes().iter().copied())
+                .collect();
+            let faction = GATE_FACTIONS
+                .iter()
+                .find(|(label, _)| labels.contains(&name_hash(label)));
+            let invincible: Vec<String> = (w.invincible.get(&gate))
+                .map(|r| r.iter().cloned().collect())
+                .unwrap_or_default();
+            (
+                o.name.clone(),
+                faction.copied(),
+                o.health,
+                o.max_health,
+                invincible,
+            )
+        };
+        let how = match (riding, heard) {
+            (false, _) => "on foot",
+            (true, false) => "in a vehicle, no honk heard (the gate does not see her)",
+            (true, true) => "in a vehicle, honk heard",
+        };
+        // Its script's instance, whatever it keeps there (its lock among
+        // it): the script's own field names, unread here.
+        let script = self
+            .lua()
+            .load(
+                r#"
+                local gate, abbrev = ...
+                local out = {}
+                local m = rawget(_G, "MrxFactionManager")
+                if type(m) == "table" and abbrev then
+                  local ok, a = pcall(m.GetAttitudeLabel, abbrev, "Pmc")
+                  if ok and type(a) == "table" then a = a.sLabel end
+                  local ok2, can = pcall(m.IsAttitudeMutable, abbrev)
+                  out[#out + 1] = "attitude to the PMC " .. tostring(ok and a)
+                    .. ", mutable " .. tostring(ok2 and can)
+                end
+                local s = rawget(_G, "friendlygate")
+                local t = type(s) == "table" and type(s._tGates) == "table" and s._tGates[gate]
+                if type(t) == "table" then
+                  local fields = {}
+                  for k, v in pairs(t) do
+                    fields[#fields + 1] = tostring(k) .. "=" .. tostring(v)
+                  end
+                  table.sort(fields)
+                  out[#out + 1] = "script's " .. table.concat(fields, " ")
+                else
+                  out[#out + 1] = "script's entry " .. tostring(t)
+                end
+                return table.concat(out, "; ")
+                "#,
+            )
+            .call::<String>((crate::events::guid_value(gate), faction.map(|f| f.1)))
+            .unwrap_or_else(|e| format!("script unread: {e}"));
+        format!(
+            "gate {gate:#x} ({name}): she is by it {how}; faction {}; health {health:.0} of \
+             {most:.0}; invincible {invincible:?}; {script}",
+            faction.map_or("none", |f| f.0),
+        )
     }
 
     /// She honked: the friendly faction gates hear it for
@@ -3894,8 +3998,9 @@ fn seat_crew(
 /// can change, at least `Neutral`), unless a script locked it (its
 /// `_TestAttitude`, `_EvaluateCandidates`, `LockGate`), and shut as the
 /// last goes 40 m off. Opening, a soldier of its faction within 25 m
-/// says his `GateYes01` line. The engine tells it of her only after she
-/// honks ([`crate::api::ScriptWorld::honk_heard`]).
+/// says his `GateYes01` line. In a vehicle the port tells it of her only
+/// after she honks ([`crate::api::ScriptWorld::honk_heard`]); on foot,
+/// where she has no horn, always (inferred).
 ///
 /// `Munitions` is the script of the munitions, cash and fuel lying about
 /// (the `Munitions (...)` templates, 0xf71e9491): near one she is
@@ -4184,6 +4289,20 @@ fn script_data(layer: &Layer) -> HashMap<u32, u32> {
         .filter_map(|(e, r)| Some((e, u32::from_le_bytes(r.get(4..8)?.try_into().ok()?))))
         .collect()
 }
+
+/// How near a friendly faction gate she is logged at, metres: its script's
+/// opening reach.
+const GATE_SEEN: f32 = 20.0;
+/// The faction labels a gate may carry, and the faction manager's
+/// abbreviation for each.
+const GATE_FACTIONS: [(&str, Option<&str>); 6] = [
+    ("Allied", Some("All")),
+    ("China", Some("Chi")),
+    ("Guerilla", Some("Gur")),
+    ("OC", Some("Oil")),
+    ("Pirate", Some("Pir")),
+    ("VZ", Some("Vza")),
+];
 
 /// `friendlygate`'s module hash.
 pub const FRIENDLY_GATE: u32 = 0x6d4f_9301;
@@ -5958,6 +6077,48 @@ mod tests {
         )));
         assert!(OBJECT_SCRIPTS.contains(&("pmcgate", PMC_GATE)));
         assert!(OBJECT_SCRIPTS.contains(&("repairpad", REPAIR_PAD)));
+    }
+
+    #[test]
+    fn a_gate_she_is_by_is_logged_once_and_again_as_she_changes() {
+        let mut m = Mission::new(GameData::default(), "Mattias", [0.0; 3]).unwrap();
+        m.lua()
+            .load(
+                "friendlygate = { _tGates = { [...] = { bLocked = true } } } \
+                 MrxFactionManager = { \
+                   GetAttitudeLabel = function() return 'Friendly' end, \
+                   IsAttitudeMutable = function() return true end }",
+            )
+            .call::<()>(crate::events::guid_value(70))
+            .unwrap();
+        {
+            let mut w = m.world.borrow_mut();
+            let gate = Object::new("_ocoutpost_wallgate", [8.0, 0.0, 0.0]).with_labels(["OC"]);
+            w.insert(70, gate);
+            w.gates.insert(70);
+        }
+        m.take_log();
+        let gate_lines = |m: &mut Mission| -> Vec<String> {
+            m.tick(0.25);
+            (m.take_log().into_iter())
+                .filter(|l| l.starts_with("gate "))
+                .collect()
+        };
+        let first = gate_lines(&mut m);
+        assert_eq!(first.len(), 1, "{first:?}");
+        for part in [
+            "on foot",
+            "faction OC",
+            "attitude to the PMC Friendly, mutable true",
+            "bLocked=true",
+        ] {
+            assert!(first[0].contains(part), "{part}: {}", first[0]);
+        }
+        assert!(gate_lines(&mut m).is_empty());
+        m.put_player([100.0, 0.0, 0.0]);
+        assert!(gate_lines(&mut m).is_empty());
+        m.put_player([0.0; 3]);
+        assert_eq!(gate_lines(&mut m).len(), 1);
     }
 
     #[test]
