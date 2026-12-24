@@ -35,8 +35,9 @@ m2-alpha.exe --install "C:\Program Files (x86)\EA Games\Mercenaries 2 World in F
 ```
 
 Use your own install folder, the one holding `data\vz.wad`. `--install` alone
-starts the whole game. The log goes to `play.log`; keep it. Each run
-overwrites it, so rename it between runs you want to keep.
+starts the whole game. There are two logs, both in that folder; keep both:
+`play.log` (the game's) and `m2-alpha-mission.log` (the mission scripts').
+Each run overwrites them, so rename them between runs you want to keep.
 
 Keys are the PC defaults: WASD, E get in/out, F1 PDA, 1 or Up support menu,
 Escape pause menu. A pad is needed for lines marked **pad**.
@@ -111,8 +112,9 @@ Escape pause menu. A pad is needed for lines marked **pad**.
   the prompt should show progress while held, and letting go early should
   fail it.
 - [ ] **Faction zone** (PR 1657). Walk or drive into a faction's restricted
-  area and out again. The log should have `trespass: entered faction zone …`
-  and `left faction zone …`, ending `callback called`. Note what the HUD shows.
+  area and out again. `m2-alpha-mission.log` (not `play.log`) should have
+  `trespass: entered faction zone …` and `left faction zone …`, ending
+  `callback called`. Note what the HUD shows.
 - [ ] **Cash and fuel** (PR 1657). Collect cash and fuel. Both should always
   read as whole numbers.
 - [ ] **White roads** (issue 1646, nothing fixed). From high ground, note any
