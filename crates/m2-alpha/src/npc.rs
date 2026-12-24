@@ -2855,6 +2855,27 @@ impl Npc {
         }
     }
 
+    /// The scripts put them at `at`, still doing what they were: onto the
+    /// ground there on their next tick, which is their post's spot now or
+    /// where they stroll about. What they had found out from the old place
+    /// (the way they took, how near their route's next point they got, that
+    /// they were stuck short of it) goes.
+    fn moved_to(&mut self, at: Vec3) {
+        self.character.position = at;
+        self.character.velocity = Vec3::ZERO;
+        self.landed = false;
+        self.post_at = None;
+        self.returning = false;
+        self.route = Route::default();
+        self.route_near = f32::INFINITY;
+        self.route_stall = 0.0;
+        self.through = false;
+        if let Brain::Wander { home, target, .. } = &mut self.brain {
+            *home = at;
+            *target = at;
+        }
+    }
+
     /// Whether they swim.
     pub fn swimming(&self) -> bool {
         self.swim.is_some()
@@ -7990,8 +8011,7 @@ impl People {
         at: Vec3,
     ) -> bool {
         if let Some(n) = self.npcs.iter_mut().find(|n| n.spawn == Some(guid)) {
-            n.character.position = at;
-            n.character.velocity = Vec3::ZERO;
+            n.moved_to(at);
             return true;
         }
         let Some(kind) = self.rider_kind(template, model) else {
@@ -10604,25 +10624,41 @@ impl People {
         out
     }
 
-    /// The scripts put the person of spawn `entity` at `at`: they stand
-    /// there, at a post facing the way they do, and there they stand
-    /// when they next come.
+    /// The scripts put the person a layer places, of spawn `entity`, at
+    /// `at`: they stand there, at a post facing the way they do, and there
+    /// they stand when they next come. One the scripts have following her
+    /// or on a route goes on with it from there, as they would coming into
+    /// play there ([`People::update`]); a move ends neither (inferred: the
+    /// scripts end them with `Ai.Role` and `Ai.RemoveGoal`).
     pub fn put(&mut self, entity: u32, at: Vec3) {
+        self.move_to(entity, at);
+        for n in self
+            .npcs
+            .iter_mut()
+            .filter(|n| n.spawn == Some(entity) && n.alive)
+        {
+            if !matches!(n.brain, Brain::Follow { .. } | Brain::Route { .. }) {
+                n.flee = None;
+                n.brain = Brain::Post { facing: n.facing };
+            }
+        }
+    }
+
+    /// Records `at` as the place of the person of spawn `entity`, and moves
+    /// them there if they are in play, still doing what they were
+    /// ([`Npc::moved_to`]).
+    fn move_to(&mut self, entity: u32, at: Vec3) {
         self.moved.insert(entity, at);
         if let Some(a) = self.asleep.get_mut(&entity) {
             a.at = at;
+            a.post_at = None;
         }
         for n in self
             .npcs
             .iter_mut()
             .filter(|n| n.spawn == Some(entity) && n.alive)
         {
-            n.character.position = at;
-            n.character.velocity = Vec3::ZERO;
-            n.landed = false;
-            n.flee = None;
-            n.through = false;
-            n.brain = Brain::Post { facing: n.facing };
+            n.moved_to(at);
         }
         eprintln!("people: the scripts put {entity:08x} at {at:.1}");
     }
@@ -10676,12 +10712,13 @@ impl People {
     /// The scripts moved `entity`. True when it is a person they made and
     /// [`People::update`] has their place from here: one still to come into
     /// play comes in there (their model may still be loading), one in play
-    /// is moved. False for anyone else, and for one of theirs riding.
+    /// is moved and goes on with what they were doing (following her, a
+    /// route, running off). False for anyone else, and for one of theirs riding.
     pub fn move_scripted(&mut self, entity: u32, at: Vec3) -> bool {
         if self.aboard.contains(&entity) || !self.made_by_scripts(entity) {
             return false;
         }
-        self.put(entity, at);
+        self.move_to(entity, at);
         true
     }
 
@@ -14495,6 +14532,102 @@ pub(crate) mod tests {
         assert!(people.move_scripted(guid, to));
         assert_eq!(people.npcs[0].character.position, to);
         assert!(!people.move_scripted(7, to));
+    }
+
+    /// One of the scripts' own, in play, on the test's ground.
+    fn scripted_in_play(guid: u32) -> (Physics, People) {
+        let mut physics = ground();
+        let mut people = People::default();
+        people.kinds.push(kind("vz_hum_soldier", false));
+        people.scripted_spawn(spawn(guid, "VZ Soldier 01", 0.0), None);
+        for _ in 0..30 {
+            people.update(&mut physics, &[], Vec3::ZERO, None, 1.0 / 60.0);
+        }
+        assert_eq!(people.npcs.len(), 1);
+        (physics, people)
+    }
+
+    /// `Object.SetPosition` or a hardpoint teleport of someone following
+    /// her: they are at the new place and follow on from there. Before,
+    /// they were left at a post where they were put.
+    #[test]
+    fn a_follower_the_scripts_move_still_follows() {
+        let flat = |p: Vec3| p.with_y(0.0).length();
+        let to = Vec3::new(30.0, 0.0, 5.0);
+        // One the scripts made, and one a layer places (a VIP released).
+        for guid in [m2_game::api::FIRST_SPAWNED + 5, 7] {
+            let made = guid >= m2_game::api::FIRST_SPAWNED;
+            let mut physics = ground();
+            let mut people = People::default();
+            people.kinds.push(kind("vz_hum_soldier", false));
+            let who = spawn(guid, "VZ Soldier 01", 0.0);
+            let layers = if made {
+                people.scripted_spawn(who, None);
+                vec![]
+            } else {
+                vec![who]
+            };
+            people.follow(guid, Some(3.0), None);
+            for _ in 0..30 {
+                people.update(&mut physics, &layers, Vec3::ZERO, None, 1.0 / 60.0);
+            }
+            assert_eq!(people.npcs[0].brain, Brain::Follow { near: 3.0 });
+            if made {
+                assert!(people.move_scripted(guid, to));
+            } else {
+                people.put(guid, to);
+            }
+            assert_eq!(people.npcs[0].character.position, to);
+            assert_eq!(people.put_at(guid), Some(to), "the new place is kept");
+            assert_eq!(people.npcs[0].brain, Brain::Follow { near: 3.0 });
+            for _ in 0..60 * 15 {
+                people.update(&mut physics, &layers, Vec3::ZERO, None, 1.0 / 60.0);
+            }
+            let left = flat(people.npcs[0].character.position);
+            assert!(left < 4.0, "{guid:#x} came after her: {left} m off");
+        }
+    }
+
+    /// One on a route goes on along it from where they are put, on foot
+    /// and not through what is in the way, though they were stuck before.
+    #[test]
+    fn a_runner_the_scripts_move_goes_on_along_their_route() {
+        let guid = m2_game::api::FIRST_SPAWNED + 5;
+        let (mut physics, mut people) = scripted_in_play(guid);
+        let end = Vec3::new(0.0, 0.0, 40.0);
+        people.walk(guid, vec![Vec3::new(0.0, 0.0, 20.0), end]);
+        people.update(&mut physics, &[], Vec3::ZERO, None, 1.0 / 60.0);
+        people.npcs[0].route_stall = 10.0;
+        people.npcs[0].through = true;
+        assert!(people.move_scripted(guid, Vec3::new(25.0, 0.0, 10.0)));
+        assert!(matches!(people.npcs[0].brain, Brain::Route { .. }));
+        for _ in 0..60 {
+            people.update(&mut physics, &[], Vec3::ZERO, None, 1.0 / 60.0);
+            assert!(!people.npcs[0].through);
+        }
+        for _ in 0..60 * 20 {
+            people.update(&mut physics, &[], Vec3::ZERO, None, 1.0 / 60.0);
+        }
+        let left = (people.npcs[0].character.position - end).with_y(0.0);
+        assert!(left.length() < 2.0, "{left} short of the end");
+    }
+
+    /// One standing at a post stands at the new place: they don't walk
+    /// back to the old spot, as one pushed off it would.
+    #[test]
+    fn one_at_a_post_stays_where_the_scripts_move_them() {
+        let guid = m2_game::api::FIRST_SPAWNED + 5;
+        let (mut physics, mut people) = scripted_in_play(guid);
+        assert!(people.npcs[0].post_at.is_some());
+        let to = Vec3::new(12.0, 0.0, 5.0);
+        assert!(people.move_scripted(guid, to));
+        for _ in 0..60 * 5 {
+            people.update(&mut physics, &[], Vec3::ZERO, None, 1.0 / 60.0);
+        }
+        let n = &people.npcs[0];
+        assert!(matches!(n.brain, Brain::Post { .. }));
+        let off = (n.character.position - to).with_y(0.0).length();
+        assert!(off < 0.1, "{off} m from where they were put");
     }
 
     #[test]
