@@ -15564,6 +15564,7 @@ mod tests {
             bomb_bay: None,
             node_parents: Vec::new(),
             aimers: Vec::new(),
+            unarmed: false,
             damage: None,
             chassis: None,
             shapes: Default::default(),
