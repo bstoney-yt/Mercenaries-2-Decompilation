@@ -698,8 +698,10 @@ impl HeliPilot {
     /// facing its way and not held over the ground (r6 1, r7 0); coming
     /// in, not facing and measured from its winch (r6 0, r7 1,
     /// [`fly_to_from`](Self::fly_to_from)). Its distances across are its
-    /// winch's ([`HeliPilot::winch`]), else its load's. An unsteady load
-    /// it holds over the point until it is steady, or (invented) until it
+    /// winch's ([`HeliPilot::winch`]), else its load's. INVENTED for the
+    /// release's 2 m: which position 0x822AFA18 measures there is not
+    /// proven, so a load up to 2 m off the winch may go further than 2 m
+    /// from the point (see GAPS). An unsteady load it holds over the point until it is steady, or (invented) until it
     /// has held it there, unsteady, [`UNSTEADY_HOLD`] s in all: the count
     /// is kept while it drifts out of place and back, and starts again
     /// with nothing slung.
@@ -1707,9 +1709,9 @@ mod tests {
         }
     }
 
-    // On a cable it lets go by where its winch is, not its load, and only
-    // while the load hangs steady; unsteady, it holds over the point
-    // (0x822AFA18).
+    // On a cable it lets go by where its winch is, not its load (invented,
+    // the 360's measured point is not proven), and only while the load
+    // hangs steady; unsteady, it holds over the point.
     #[test]
     fn it_brings_its_winch_over_and_holds_an_unsteady_load() {
         let target = Vec3::ZERO;
@@ -1732,6 +1734,8 @@ mod tests {
             );
             p.deliver(target, 0.5, false, 6.0, (3.0, 12.0), &mut Open, 1.0 / 60.0)
         };
+        // Steady over the point.
+        assert!(go(0.0, 0.0, true).1);
         assert!(go(1.9, 3.5, true).1);
         assert!(!go(2.1, 0.5, true).1);
         let (stick, gone) = go(0.0, 0.0, false);
@@ -1740,6 +1744,41 @@ mod tests {
             stick.right.abs() < 1e-3 && stick.ahead.abs() < 1e-3,
             "{stick:?}"
         );
+    }
+
+    // Invented: the load beside the point and the winch over it, as one
+    // VzaCon001 trial dropped it (load 2.2 m across, winch 0.3 m). The load
+    // is 1.9 m off the winch, so it hangs steady and is let go.
+    #[test]
+    fn a_load_beside_the_point_is_let_go_with_the_winch_over_it() {
+        let winch = Vec3::new(0.3, 5.0, 0.0);
+        let load = Vec3::new(2.2, 0.3, 0.0);
+        let mut p = pilot();
+        p.winch = Some(winch);
+        p.load = Some(Slung {
+            at: load,
+            below: 5.0,
+            under: hangs_steady(load, winch, Vec3::ZERO, Vec3::ZERO),
+            velocity: Vec3::ZERO,
+            mass: 150.0,
+        });
+        p.sense(
+            Vec3::new(0.3, 5.3, 0.0),
+            Quat::IDENTITY,
+            Vec3::ZERO,
+            Some(0.0),
+            1.0 / 60.0,
+        );
+        let (_, gone) = p.deliver(
+            Vec3::ZERO,
+            0.5,
+            false,
+            6.0,
+            (3.0, 12.0),
+            &mut Open,
+            1.0 / 60.0,
+        );
+        assert!(gone);
     }
 
     // Invented: an unsteady load is let go once it has been held in place
