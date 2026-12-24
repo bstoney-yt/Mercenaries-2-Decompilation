@@ -7,13 +7,15 @@ were available. Line numbers are at that commit.
 ## Answer
 
 **No shared cause is shown.** One separate limit is shown, for PmcCon013
-only: the autoplay cannot do its task. Why the scripts cancelled either
-contract, and why each run then stood still, is not known.
+only: the autoplay cannot do its task. Two later runs of PmcCon013 report
+that a script timer cancelled it (see 2026-12-24 below); which rule
+started the timer is not known. Why the scripts cancelled PmcCon018, and
+why each run then stood still, is not known.
 
 | | PmcCon013 (helicopter challenge) | PmcCon018 (airstrike challenge) |
 |---|---|---|
 | Latest cancel in the issues (12-18, `b88da57460`) | 330.9 s, 1 Continue (#885) | 71.6 s, 1 Continue (#1598) |
-| Cancel on 12-23 (`2eceef15`) | time and reason not known | time and reason not known |
+| Cancel on `2eceef15` | about 341 s, a script timer (two runs, reported 12-24); the rule that started it not known | time and reason not known |
 | Bot can do the task | **no** (below) | yes in part: it calls the strikes |
 
 ## Shown: the autoplay cannot complete PmcCon013
@@ -25,16 +27,19 @@ down (`crates/m2-alpha/src/winch_check.rs:1-14`).
   (`crates/m2-alpha/src/game.rs:2089-2096`).
 - The autoplay sets that in one place, on foot, to take up C4
   (`crates/m2-alpha/src/autoplay.rs:5190-5197`).
-- With no race on, it gets out of a helicopter after 3 s
+- With no race on, after 3 s in a helicopter it sets out to leave it
   (`autoplay.rs:1876-1917`). That is **not** for good: the branch that
   boards a vehicle the scripts mark does not look at the ones it left
-  (`autoplay.rs:3171-3217`). If the scripts mark PmcCon013's helicopter,
-  she gets out and goes straight back, over and over. Whether they do is
-  not known.
+  (`autoplay.rs:3171-3217`). She presses the use key to get out only with
+  somewhere else to go. So if the scripts mark PmcCon013's helicopter and
+  there is a second place to go to, she can get out and go back, over and
+  over. With no second place she stays seated, which is a stall of its
+  own. Which the contract's marks give is not known.
 
 Test: `a_helicopter_that_is_not_racing_is_left_with_its_winch_unused`
-(`autoplay.rs`), headless. It shows the winch button never pressed, her
-getting out, and her going back when the helicopter is marked.
+(`autoplay.rs`), headless. It shows the winch button never pressed, the
+helicopter noted as left, and, with her put out of it by the test, her
+going back when it is marked. It does not show her getting out.
 
 So PmcCon013 cannot complete in a nightly run whatever else is fixed.
 Closing this needs a new autoplay behaviour (fly to the load, winch it,
@@ -79,7 +84,7 @@ record, cannot be read without the game's data.
 | Path | Where |
 |---|---|
 | Leaves a helicopter it is not racing; never winches | `autoplay.rs:1876-1917` |
-| Goes back to a marked vehicle it left, so can loop: in, 3 s, out | `autoplay.rs:3171-3217` |
+| Goes back to a marked vehicle it left. With a second place to go to it can loop: in, 3 s, out; with none she stays seated | `autoplay.rs:3171-3217`, `3296` |
 | A ride not reached in 90 s is noted as left (a marked one is still gone back to) | `autoplay.rs:5896-5902` |
 | Waits up to 12 s for a new contract's bounds with a strike in hand | `autoplay.rs:1088-1097`, `2425-2441` |
 | Goal held at the edge of its bounds; steps back in | `autoplay.rs:1009-1043`, `2144-2174`, `3727-3735` |
