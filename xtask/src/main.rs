@@ -1,3 +1,5 @@
+mod game_files;
+
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail};
@@ -6,8 +8,23 @@ use m2_hook::{Status, SymbolTable};
 fn main() -> anyhow::Result<()> {
     match std::env::args().nth(1).as_deref() {
         Some("symbols") => symbols(),
-        _ => bail!("usage: cargo xtask symbols"),
+        Some("check-files") => check_files(),
+        _ => bail!("usage: cargo xtask <symbols|check-files>"),
     }
+}
+
+/// Fails when a tracked or staged file looks like original game data or is an
+/// oversized binary, naming each file and why.
+fn check_files() -> anyhow::Result<()> {
+    let problems = game_files::check(&repo_root())?;
+    for problem in &problems {
+        eprintln!("{problem}");
+    }
+    if !problems.is_empty() {
+        bail!("check-files: {} problem(s); see above", problems.len());
+    }
+    println!("check-files: no game data or oversized binaries");
+    Ok(())
 }
 
 fn repo_root() -> PathBuf {
