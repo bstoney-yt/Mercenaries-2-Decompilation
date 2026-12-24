@@ -13287,6 +13287,41 @@ mod tests {
 
     use super::*;
 
+    // A retry load ends the orders being carried out too: a pilot told to
+    // attack her would take its helicopter back the frame after.
+    #[test]
+    fn a_retry_load_ends_a_running_order() {
+        let mut backend = m2_render::NullBackend::new();
+        let scene = crate::scene::Scene::new(&mut backend).unwrap();
+        let camera = crate::camera::FlyCamera::looking_at(Vec3::ZERO, Vec3::Z);
+        let mut game = Game::new(scene, camera);
+        let mut mission = Mission::new(Default::default(), "Mattias", [0.0; 3]).unwrap();
+        let mut fleet = Fleet::default();
+        mission
+            .world()
+            .borrow_mut()
+            .insert(50, m2_game::api::Object::new("VZ Pilot", [0.0; 3]));
+        mission
+            .run(
+                "local g = Sys.StringToGuid('0x32') \
+                 Ai.Goal{ AIGuid = g, Goal = 'Attack', Target = g }",
+                "goal",
+            )
+            .unwrap();
+        let mut obey_all = |mission: &mut Mission, fleet: &mut Fleet| {
+            // Running nothing has the world's commands handed out.
+            mission.run("", "settle").unwrap();
+            for c in mission.take_commands() {
+                obey(&mut game, mission, fleet, &c);
+            }
+        };
+        obey_all(&mut mission, &mut fleet);
+        assert!(fleet.orders.way_ended(50), "the order runs");
+        mission.world().borrow_mut().reset_for_load();
+        obey_all(&mut mission, &mut fleet);
+        assert!(!fleet.orders.cancel(50));
+    }
+
     // A template the scripts named (the garage's `RTR (racing)`, at the
     // origin) is never loaded as a vehicle; a spawned or placed one is,
     // while alive.

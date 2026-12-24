@@ -3264,8 +3264,16 @@ impl ScriptWorld {
     /// agent and cancels their pending requests (0x822FA340). Inferred: an
     /// agent freed takes its goal with it, so no goal callback waiting on
     /// the AI may fire into the reloaded scripts. Then the transients go
-    /// ([`ScriptWorld::remove_transients`]).
+    /// ([`ScriptWorld::remove_transients`]). The pursuit goes back to its
+    /// defaults first (0x82236410): none under way, the level times 200
+    /// and 400, at most 700 s and level 2. What the scripts hold back
+    /// from being sent is left (not read).
     pub fn reset_for_load(&mut self) {
+        self.pursuit.clock = PursuitClock::default();
+        self.pursuit.times = None;
+        self.pursuit.level = 0;
+        self.pursuit.faction = None;
+        self.pursuit.custom = None;
         self.heli_waves.stop();
         self.reset_goals();
         self.remove_transients();
