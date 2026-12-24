@@ -13194,82 +13194,159 @@ mod tests {
         assert!(v.wrecked);
     }
 
+    /// Synthetic templates, no game data: (name, model, its main gun's
+    /// shots a minute if it has a tuning with one, whether it links a
+    /// weapon).
+    fn gun_templates(rows: &[(&str, u32, Option<f32>, bool)]) -> m2_engine::Templates {
+        use m2_engine::tuning::{GunTuning, VehicleTuning};
+        let mut db = m2_engine::Templates::default();
+        for (id, &(name, model, rate, links)) in (0x8000_0001..).zip(rows) {
+            let info = m2_engine::TemplateInfo {
+                model: Some(model),
+                vehicle: Some(m2_engine::VehicleKind::Car),
+                engine: None,
+                person: false,
+                human: false,
+            };
+            db.by_name.insert(name.to_ascii_lowercase(), info);
+            db.names.insert(id, name.to_owned());
+            if let Some(rate_of_fire) = rate {
+                let gun = Some(GunTuning {
+                    weapon: 1,
+                    rate_of_fire,
+                    rounds: 9,
+                    velocity: 72.0,
+                    max_velocity: 72.0,
+                    gravity_scale: 0.0,
+                    flash: None,
+                    sound_bank: None,
+                });
+                let tuning = VehicleTuning {
+                    gun,
+                    ..VehicleTuning::default()
+                };
+                db.tuning.insert(id, tuning);
+            }
+            if links {
+                let mount = m2_engine::weapons::Mount {
+                    link: 1,
+                    weapon: 1,
+                    hardpoint: 3,
+                };
+                let armament = m2_engine::weapons::Armament {
+                    mounts: vec![mount],
+                    ..Default::default()
+                };
+                db.arms.armaments.insert(id, armament);
+            }
+        }
+        db
+    }
+
+    /// A vehicle of `kind` with a muzzle, labelled `label` on `model`,
+    /// tuned and armed from `db` as the scene does it.
+    fn from_templates(
+        db: &m2_engine::Templates,
+        kind: &str,
+        label: &str,
+        model: u32,
+    ) -> m2_engine::VehicleSpec {
+        let mut spec = crate::npc::tests::tank(Default::default());
+        spec.kind = kind.to_owned();
+        spec.label = label.to_owned();
+        spec.model = model;
+        let tuning = db.tuning_for(label, model);
+        db.arm(spec.tuned(tuning))
+    }
+
+    /// What one press of fire (or aim, `coax`) in `spec` leaves: shells in
+    /// flight, shots heard, and whether a gun is reloading.
+    fn press_fire(spec: &m2_engine::VehicleSpec, coax: bool) -> (usize, bool, bool) {
+        let mut physics = ground();
+        let id = physics.add_vehicle(spec, Vec3::new(0.0, 0.1, 0.0), 0.0);
+        let mut vehicles = vec![crate::scene::tests::parked(None, None)];
+        vehicles[0].spec = spec.clone();
+        vehicles[0].id = Some(id);
+        let mut player = Player::new(500.0, 0.0, 0.0, None);
+        let mut people = People::default();
+        let arsenal = Arsenal::default();
+        let mut combat = Combat::default();
+        let mut field = Field {
+            physics: &mut physics,
+            player: &mut player,
+            people: &mut people,
+            vehicles: &mut vehicles,
+            arsenal: &arsenal,
+            explosives: &mut [],
+        };
+        combat.vehicle_fire(&mut field, 0, coax);
+        (
+            combat.projectiles.len(),
+            !combat.sounds.is_empty(),
+            combat.reload > 0.0 || combat.mg_reload > 0.0,
+        )
+    }
+
+    /// [`press_fire`] of a vehicle that fired nothing.
+    const NOTHING: (usize, bool, bool) = (0, false, false);
+
     /// A vehicle with a muzzle whose templates link it no weapon fires no
     /// stand-in from either button; one with a main gun of its own fires
-    /// that alone; one no template describes keeps the stand-in. Synthetic
-    /// templates, no game data.
+    /// that alone; one no template describes keeps the stand-in.
     #[test]
     fn a_vehicle_whose_template_links_no_weapon_fires_no_stand_in() {
-        use m2_engine::tuning::{GunTuning, VehicleTuning};
-        use m2_engine::{TemplateInfo, Templates, VehicleKind};
-        use std::collections::HashMap;
-        let info = TemplateInfo {
-            model: Some(1),
-            vehicle: Some(VehicleKind::Car),
-            engine: None,
-            person: false,
-            human: false,
+        let db = gun_templates(&[
+            ("Softtop", 1, None, false),
+            ("Main Gun", 2, Some(60.0), false),
+        ]);
+        let press = |label: &str, model: u32, coax: bool| {
+            press_fire(&from_templates(&db, "tank", label, model), coax)
         };
-        let db = Templates {
-            by_name: HashMap::from([("softtop".to_owned(), info)]),
-            names: HashMap::from([(0x8000_0001, "Softtop".to_owned())]),
-            ..Templates::default()
-        };
-        let gun = GunTuning {
-            weapon: 1,
-            rate_of_fire: 60.0,
-            rounds: 9,
-            velocity: 72.0,
-            max_velocity: 72.0,
-            gravity_scale: 0.0,
-            flash: None,
-            sound_bank: None,
-        };
-        // What one press of fire (or aim) leaves: shells in flight, shots
-        // heard, and whether a machine gun is reloading.
-        let press = |label: &str, model: u32, gun: Option<GunTuning>, coax: bool| {
-            let mut physics = ground();
-            let mut spec = crate::npc::tests::tank(VehicleTuning {
-                gun,
-                ..VehicleTuning::default()
-            });
-            spec.label = label.to_owned();
-            spec.model = model;
-            let spec = db.arm(spec);
-            let id = physics.add_vehicle(&spec, Vec3::new(0.0, 0.1, 0.0), 0.0);
-            let mut vehicles = vec![crate::scene::tests::parked(None, None)];
-            vehicles[0].spec = spec;
-            vehicles[0].id = Some(id);
-            let mut player = Player::new(500.0, 0.0, 0.0, None);
-            let mut people = People::default();
-            let arsenal = Arsenal::default();
-            let mut combat = Combat::default();
-            let mut field = Field {
-                physics: &mut physics,
-                player: &mut player,
-                people: &mut people,
-                vehicles: &mut vehicles,
-                arsenal: &arsenal,
-                explosives: &mut [],
-            };
-            combat.vehicle_fire(&mut field, 0, coax);
-            (
-                combat.projectiles.len(),
-                !combat.sounds.is_empty(),
-                combat.reload > 0.0 || combat.mg_reload > 0.0,
-            )
-        };
-        let nothing = (0, false, false);
         for coax in [false, true] {
-            assert_eq!(press("Softtop", 1, None, coax), nothing, "{coax}");
+            assert_eq!(press("Softtop", 1, coax), NOTHING, "{coax}");
             // A texture's label on a model whose variants were read.
-            assert_eq!(press("vz_veh_softtop", 1, None, coax), nothing, "{coax}");
+            assert_eq!(press("vz_veh_softtop", 1, coax), NOTHING, "{coax}");
         }
         // No template read at all: the stand-in, as before.
-        assert_ne!(press("vz_veh_other", 2, None, true), nothing);
+        assert_ne!(press("vz_veh_other", 3, true), NOTHING);
         // A main gun of its own still fires, with no machine gun beside it.
-        assert_eq!(press("Softtop", 1, Some(gun), false).0, 1);
-        assert_eq!(press("Softtop", 1, Some(gun), true), nothing);
+        assert_eq!(press("Main Gun", 2, false).0, 1);
+        assert_eq!(press("Main Gun", 2, true), NOTHING);
+    }
+
+    /// A soft-top and a gun jeep on one model: neither the soft-top (which
+    /// has no tuning of its own here) nor a jeep labelled by its texture
+    /// fires the gun of the tuning it borrows, be it a machine gun or slow
+    /// enough to count as a cannon. The gun jeep fires, and so does a tank
+    /// labelled by its texture whose every variant is armed.
+    #[test]
+    fn a_jeep_fires_no_gun_borrowed_with_its_models_tuning() {
+        for rate in [600.0, 60.0] {
+            let db = gun_templates(&[
+                ("Jeep Gun", 1, Some(rate), true),
+                ("Jeep Softtop", 1, None, false),
+                ("Tank (Driver)", 2, Some(45.0), true),
+                ("Tank (Full)", 2, Some(45.0), true),
+            ]);
+            for label in ["vz_veh_jeep", "Jeep Softtop"] {
+                let borrowed = db.tuning_for(label, 1).and_then(|t| t.gun);
+                assert!(borrowed.is_some(), "{label} borrows no gun to drop");
+                let jeep = from_templates(&db, "car", label, 1);
+                assert!(jeep.muzzle.is_some());
+                // No crosshair either (`Game`'s, by `gunless`).
+                assert!(jeep.gunless() && !jeep.cannon(), "{label} {rate}");
+                for coax in [false, true] {
+                    assert_eq!(press_fire(&jeep, coax), NOTHING, "{label} {rate} {coax}");
+                }
+            }
+            let armed = from_templates(&db, "car", "Jeep Gun", 1);
+            assert!(!armed.gunless());
+            assert_ne!(press_fire(&armed, false), NOTHING, "{rate}");
+            let tank = from_templates(&db, "tank", "vz_veh_tank", 2);
+            assert_eq!(tank.tuning.gun.map(|g| g.rate_of_fire), Some(45.0));
+            assert_eq!(press_fire(&tank, false).0, 1);
+            assert_ne!(press_fire(&tank, true), NOTHING);
+        }
     }
 
     /// What the satellite bomb's blast does to a vehicle `d` m off, whole

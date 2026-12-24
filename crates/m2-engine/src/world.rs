@@ -1313,11 +1313,21 @@ impl Templates {
     /// templates were read and give it none is marked
     /// [`unarmed`](crate::VehicleSpec::unarmed), so that no stand-in gun
     /// fires for it; one no template describes is not.
+    ///
+    /// An unarmed one also loses a main gun its label's own template did
+    /// not give: [`Self::tuning_for`] takes the tuning of another template
+    /// of the model when the label names none, or one with no tuning of
+    /// its own, and that may be a gun variant's.
     pub fn arm(&self, spec: crate::VehicleSpec) -> crate::VehicleSpec {
         let arm = self.armament_for(&spec.label, spec.model);
         let read = !self.ids(&spec.label).is_empty() || !self.variants(spec.model).is_empty();
         let mut spec = spec.armed_with(arm, &self.arms);
         spec.unarmed = arm.is_none() && read;
+        // The tuning `tuning_for` finds first, if it is the label's own.
+        let own = (self.ids(&spec.label).iter()).find_map(|id| self.tuning.get(id));
+        if spec.unarmed && own.is_none_or(|t| t.gun.is_none()) {
+            spec.tuning.gun = None;
+        }
         spec
     }
 
