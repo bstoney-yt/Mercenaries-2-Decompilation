@@ -40,9 +40,11 @@ spin, tail or autorotation names were found in the program's strings.
 `Boat_HighestWaterOnGrid` (0x82199D40), from the float step 0x82199548:
 over a grid of points laid from a corner along two edge steps (n × m), it
 probes the water at each with a 0.05 m probe and keeps the highest
-surface found. The float springs then ease toward that. Traced. Ported:
-`physics.rs` `float_water` keeps the highest `sea::surface` over each
-float's grid.
+surface found. The float springs then ease toward that. Traced. The grid
+and the five waves are ported on the sea only: `physics.rs` `float_water`
+keeps the highest `sea::surface` over each float's grid, from the sea level
+`float_boats` gives it. Reading inland water heights for the floats is not
+ported, so a river or pool above the sea gives a boat no float push.
 
 ## Strike planes (`AirstrikePlane_Step` 0x823927D8)
 
@@ -121,7 +123,8 @@ again, part by part, and named the step functions (tag
 `float_hull`, `boat_drag`) follows the 360 in everything below except
 where a part is marked not ported or Open. Round 79 found three gaps:
 the dunked rotor, the water each float stands in and the water's height.
-All three have been ported since ([GAPS.md](GAPS.md) rows 28 to 30).
+All three have been ported since ([GAPS.md](GAPS.md) rows 28 to 30), the
+two water ones on the sea only.
 Round 80 added another, the idle rotor's 5.0 lift, which is ported only
 in part (see below).
 
@@ -254,11 +257,12 @@ in part (see below).
   spans half the beam and half the length inward. The float takes the
   highest water found at any point (`Boat_HighestWaterOnGrid`
   0x82199D40, 0.05 m probe), then eases towards it
-  (`SpringWaterSmoothing`). Ported: each float samples its own grid, sized
-  by `tuning.rs` `BoatFloat::samples`, and eases towards the highest water
-  on it (`physics.rs` `float_water`; test
+  (`SpringWaterSmoothing`). Ported on the sea only: each float samples its
+  own grid, sized by `tuning.rs` `BoatFloat::samples`, and eases towards the
+  highest sea surface on it (`physics.rs` `float_water`; test
   `each_boat_float_stands_in_the_highest_water_of_its_own_grid`, which
-  compares it with `sea::surface`).
+  compares it with `sea::surface`). Reading inland water heights for the
+  floats is not ported.
 - **The water height itself** (`Water_HeightAt` 0x821D15A0, which
   the floats and the water action's hull points use).
   - It finds the water body under the point (0x821D28D8).
@@ -272,10 +276,13 @@ in part (see below).
     surface); boats and hull points do not.
 
   `Water_SampleHeight` 0x821D1498, with the first wave only, is just
-  the cheap gate of `Water_IsBelowSurface`. Traced. Ported: the boats'
-  floats read `sea.rs` `surface`, the first five waves (test
+  the cheap gate of `Water_IsBelowSurface`. Traced. Ported on the sea only:
+  the boats' floats read `sea.rs` `surface`, the first five waves (test
   `the_surface_adds_the_first_five_waves`); `height`, the first wave only,
-  stays for the gate.
+  stays for the gate. Reading inland water heights for the floats is not
+  ported: `physics.rs` `float_boats` passes the sea level alone, not
+  `water_at`, so a boat on a river or pool above the sea gets no float push
+  from that water.
 - The record's `ShallowDepth`, `ShallowLinDamp`, `fShallowAngDamp` and
   `FlipOnLandEnable` are read by the schema. Their consumers were not
   found this round (Open).
@@ -304,7 +311,7 @@ in part (see below).
 
 ## Port checklist
 
-1. Helicopters and boats (round 79): the water and dunked-rotor items are ported; see the port queue in [GAPS.md](GAPS.md) rows 28 to 30. Row 34 (round 80: the 5.0 lift) is ported only for a landed delivery, without the hold-entry case or the settle-height branch. No damage spin exists.
+1. Helicopters and boats (round 79): the water items (on the sea only) and the dunked-rotor item are ported; see the port queue in [GAPS.md](GAPS.md) rows 28 to 30. Row 34 (round 80: the 5.0 lift) is ported only for a landed delivery, without the hold-entry case or the settle-height branch. No damage spin exists.
 2. Strike planes:
    - fly the Hermite curve through the path, two segments at a time, at
      constant speed;
