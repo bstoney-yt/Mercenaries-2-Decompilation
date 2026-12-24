@@ -50,6 +50,7 @@ available, (6) Correction, (7) Verification and (8) Risk.
 | [P9](#p9) | A vehicle's first-step settle: the dock trailers ease back less than the 360's after their kick; an empty car's brakes not traced | Behavioral | P3 | Ghidra, Xenia |
 | [I1](#i1) | Layer `Anchor` component: `AnchorDist` ported; `AnchorResetDist` and the threat-release bits unread | Behavioral | P2 | Ghidra, data |
 | [U6](#u6) | Census done (2026-12-10): no string colours runs, no field has two colours, kerning set off, 2 px letter spacing applied; `<b>`/`<i>` only ever wrap a whole field drawn in its matching face | Visual | P3 | Done (census) |
+| [T1](#t1) | Mountains with wrong textures (#1645): a reused ground material id fixed (2026-12-24); not shown to be what was seen; left: a play check | Unknown | P2 | Play check |
 | [M4](#m4) | Swimming: entry, exit, velocity, float, turn, stroke pick, drawn height and where people swim to from the 360 | Animation/movement | P3 | Footage, Ghidra |
 
 Animation gaps A1 to A4 share one root cause. The game's animation tables
@@ -1461,6 +1462,78 @@ soldiers have combat and pursue speeds of 1.0 where their template has 0.3
 and 0.6. Two fields set to -1 on most of them (`4cdeb6a5`, `cf532e56`) are
 not decoded. Their own `AiBehavior`, `Perception` and `Stimulus` are read
 (`Own` in `crates/m2-engine/src/ai.rs`).
+
+## Terrain
+
+### T1
+**Mountains draw with the wrong textures (#1645)** · Unknown pending investigation · P2
+
+Reported from the 2026-12-17 playtest, with no place or recording time.
+One defect that draws ground with another material's textures was found
+and fixed (2026-12-24). **Whether it is what the player saw is not shown**:
+there was no game install, so no cell, material or texture could be read.
+
+1. **Original:** each cell material names a terrain shader, a colour map,
+   a detail map and up to four layers, each with its own UV matrix (from
+   samples, `m2-assets` `terrain.rs`). The 360's terrain vertex shader has
+   been read for its fades ([lod.md](lod.md)); which space the layer
+   matrices apply to, and their layout, are not traced.
+2. **Ours:**
+   - **Fixed.** `World` kept each ground material's id by its textures
+     (`crates/m2-engine/src/stream.rs` `ground_id`, line 2790). Dropping
+     the last cell using one freed the id (`MaterialCache::release`,
+     `model.rs`) but left the entry, and the next material defined took the
+     id. A cell loaded again then found `hold` succeeding and drew with
+     whatever held it now (another cell's ground, or a model's material),
+     without holding its own textures. `release_held` (line 2827) now
+     drops freed ids from the cache.
+   - Candidates left, none shown to happen with the game's data:
+   - A cell's ground is uploaded even when a texture it needs was freed
+     after the loader counted it as sent. `Loaded::Terrain` (`stream.rs`
+     line 1763) has no check, unlike `Loaded::Model` (line 1816), which
+     asks again. A missing layer also drops those after it (line 2878),
+     and the cell stays so until it is loaded again. Some releases never
+     tell the loader, so it does not send the texture again:
+     `crates/m2-alpha/src/props.rs:3206`,
+     `crates/m2-alpha/src/scene.rs:4283`,
+     `crates/m2-engine/src/model.rs:3383`. It takes a texture that terrain
+     shares with a model or prop, or a release while a cell is loading.
+   - `crates/m2-engine/src/world.rs:4006`: `cell_surface` leaves out a
+     layer slot with no texture, which would move later layers onto the
+     wrong vertex-colour weights. It takes a material with such a slot.
+   - The layer matrices are documented as from cell space
+     (`crates/m2-assets/src/terrain.rs:231`), but are applied to the world
+     position (`crates/m2-render/src/gpu/shader.rs:788`). Against cell
+     space this shifts a layer by its matrix times the cell's centre,
+     which shows only where that is not a whole number of repeats. Cells
+     with the same matrix still meet without a seam; whether the data's
+     matrices differ from cell to cell to suit cell space is not checked.
+   - `crates/m2-engine/src/world.rs:4135`: a low-resolution tile (the far
+     ground) draws every range with its first material's colour map. Wrong
+     only if a tile has materials with other maps.
+3. **Difference:** mountains show textures other than the game's. Whether
+   near, far or both is not reported. The fixed defect needs cells to be
+   dropped and loaded again (leaving a place and coming back).
+4. **Likely cause:** the fixed defect fits the report but is not shown to
+   be it. #1625 (ground fade) changed where the colour map takes over from
+   the layers, where the grain ends and how often it repeats (6 m to 2 m
+   on cells), not which textures a cell takes. Draft PR 1637 (mip levels)
+   changes the levels sampled, not which texture.
+5. **Evidence available:** the game's terrain cells and tiles; the 360's
+   terrain shaders (shader bank); a playtest recording.
+6. **Proposed correction:** none further until the play check.
+7. **Verification:** `a_freed_ground_material_is_not_reused_for_its_old_ground`
+   (`stream.rs`) fails without the fix and passes with it. **Play check:**
+   look at mountains near and far, leave far enough for their cells to
+   drop, and come back. If one still looks wrong, note its position; run
+   with `M2_LOG_TERRAIN=<cell hashes>` and `M2_TERRAIN_NEAR=x,z,r` for its
+   surfaces and ranges, and with `M2_GROUND=map` and `=nolayers` to tell
+   the colour map from the layers. Then, over all cells and tiles, count
+   zero layer slots within a technique's count, layer matrices whose period
+   does not divide 200 m, and tiles with more than one colour map; and log
+   ground materials uploaded with a texture missing.
+8. **Risk:** low. Only entries for freed ids are dropped; ground still held
+   is shared as before.
 
 ## Still invented (2026-12-01, refreshed 2026-12-08)
 

@@ -1651,10 +1651,7 @@ impl World {
         materials: &mut MaterialCache,
         held: Vec<MaterialId>,
     ) -> Result<(), BackendError> {
-        let mut freed = Vec::new();
-        for id in held {
-            freed.extend(materials.release(backend, id)?);
-        }
+        let freed = release_held(&mut self.terrain_materials, backend, materials, held)?;
         if !freed.is_empty() {
             self.loader.forget_textures(&freed);
         }
@@ -2092,41 +2089,13 @@ impl World {
         for surface in &mesh.surfaces {
             ids.push(match surface {
                 TerrainSurface::Surface(m) => materials.overlay_material(backend, m)?,
-                TerrainSurface::Ground {
-                    colour_map,
-                    detail_map,
-                    layers,
-                } => {
-                    let key = ground_key(*colour_map, *detail_map, layers, mesh.fade);
-                    match self.terrain_materials.get(&key) {
-                        Some(&m) if materials.hold(m) => m,
-                        _ => {
-                            self.terrain_materials.remove(&key);
-                            let textures: Vec<u32> =
-                                surface.textures().iter().map(|&(t, _, _)| t).collect();
-                            let m = materials.define_held(
-                                backend,
-                                &ground_material(
-                                    materials,
-                                    *colour_map,
-                                    *detail_map,
-                                    layers,
-                                    mesh.fade,
-                                ),
-                                &textures,
-                            )?;
-                            // Kept only once every texture is known.
-                            let known = surface
-                                .textures()
-                                .iter()
-                                .all(|&(t, _, _)| materials.has_texture(t));
-                            if known {
-                                self.terrain_materials.insert(key, m);
-                            }
-                            m
-                        }
-                    }
-                }
+                TerrainSurface::Ground { .. } => ground_id(
+                    &mut self.terrain_materials,
+                    backend,
+                    materials,
+                    surface,
+                    mesh.fade,
+                )?,
             });
         }
         Ok(TerrainGpu {
@@ -2815,6 +2784,60 @@ fn ground_key(
     key
 }
 
+/// The material for ground `surface` fading by `fade`, with one hold on
+/// it: the one in `cache` for the same textures and coordinates, else one
+/// newly defined, kept there once every texture is known.
+fn ground_id(
+    cache: &mut HashMap<Vec<u32>, MaterialId>,
+    backend: &mut dyn RenderBackend,
+    materials: &mut MaterialCache,
+    surface: &TerrainSurface,
+    fade: Option<world::TerrainFade>,
+) -> Result<MaterialId, BackendError> {
+    let TerrainSurface::Ground {
+        colour_map,
+        detail_map,
+        layers,
+    } = surface
+    else {
+        unreachable!("only ground is made here");
+    };
+    let key = ground_key(*colour_map, *detail_map, layers, fade);
+    if let Some(&m) = cache.get(&key)
+        && materials.hold(m)
+    {
+        return Ok(m);
+    }
+    cache.remove(&key);
+    let textures: Vec<u32> = surface.textures().iter().map(|&(t, _, _)| t).collect();
+    let m = materials.define_held(
+        backend,
+        &ground_material(materials, *colour_map, *detail_map, layers, fade),
+        &textures,
+    )?;
+    if textures.iter().all(|&t| materials.has_texture(t)) {
+        cache.insert(key, m);
+    }
+    Ok(m)
+}
+
+/// Gives back one hold on each of `held`, returning the textures freed.
+/// Ground whose material goes is dropped from `cache`: its id is handed to
+/// the next material defined, which `hold` would take for it (#1645).
+fn release_held(
+    cache: &mut HashMap<Vec<u32>, MaterialId>,
+    backend: &mut dyn RenderBackend,
+    materials: &mut MaterialCache,
+    held: Vec<MaterialId>,
+) -> Result<Vec<u32>, BackendError> {
+    let mut freed = Vec::new();
+    for id in held {
+        freed.extend(materials.release(backend, id)?);
+    }
+    cache.retain(|_, &mut m| materials.is_held(m));
+    Ok(freed)
+}
+
 /// How ground is drawn (see [`MaterialDesc::ground`]): the cell's colour
 /// map clamped over the cell, the detail map tiled up close, and the tiled
 /// layers. Textures not yet loaded are left out. A cell's `fade` sets
@@ -3318,6 +3341,54 @@ fn in_object_order<'a, S: std::hash::BuildHasher>(
 
 #[cfg(test)]
 mod tests {
+    // Issue 1645: a freed ground material's id is handed to the next
+    // material, so the cache must not give it out for the old ground again.
+    #[test]
+    fn a_freed_ground_material_is_not_reused_for_its_old_ground() {
+        use super::{ground_id, release_held};
+        let mut backend = m2_render::NullBackend::new();
+        let mut materials = crate::model::MaterialCache::new();
+        let mut cache = std::collections::HashMap::new();
+        let ground = |map| crate::world::TerrainSurface::Ground {
+            colour_map: Some(map),
+            detail_map: None,
+            layers: Vec::new(),
+        };
+        let texture = crate::assets::DecodedTexture {
+            width: 1,
+            height: 1,
+            mips: vec![vec![1, 2, 3, 255]],
+            alpha: false,
+            linear: false,
+            lod_bias: 0.0,
+            flags: 0,
+        };
+        let (mountain, other) = (ground(10), ground(11));
+
+        // A cell loads, then is dropped: its material and texture go.
+        materials
+            .add_texture(&mut backend, 10, Some(&texture))
+            .unwrap();
+        let first = ground_id(&mut cache, &mut backend, &mut materials, &mountain, None).unwrap();
+        let freed = release_held(&mut cache, &mut backend, &mut materials, vec![first]).unwrap();
+        assert_eq!(freed, vec![10]);
+        // Other ground takes the free id.
+        materials
+            .add_texture(&mut backend, 11, Some(&texture))
+            .unwrap();
+        let taken = ground_id(&mut cache, &mut backend, &mut materials, &other, None).unwrap();
+        assert_eq!(taken, first);
+        // The first cell loads again: a material of its own, holding its
+        // own texture.
+        materials
+            .add_texture(&mut backend, 10, Some(&texture))
+            .unwrap();
+        let again = ground_id(&mut cache, &mut backend, &mut materials, &mountain, None).unwrap();
+        assert_ne!(again, taken);
+        let freed = release_held(&mut cache, &mut backend, &mut materials, vec![again]).unwrap();
+        assert_eq!(freed, vec![10]);
+    }
+
     // 0x821EF2C0: a 200 m tree's stand-in starts at 150 m, is half there
     // at 175 m and whole from 200 m.
     #[test]
