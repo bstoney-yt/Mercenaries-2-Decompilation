@@ -5,6 +5,7 @@
 
 pub mod bink;
 pub mod clipboard;
+pub mod evdev;
 pub mod registry;
 pub mod stdio;
 pub mod xinput;
