@@ -67,7 +67,7 @@ tooling heuristic, changeable by option):
 | `stuck` | no objective or mission-state change for 600 s of play; checked live each minute, and the run stopped |
 | `fell-through` | autoplay's own `fell through` line, her position not a number, or a logged height under -150 m |
 | `fps-cliff` | 3 `pace:` lines in a row over 50 ms a tick (offscreen; healthy is about 10) or under 15 fps (windowed) |
-| `delivery-missed` | a helicopter delivery `lets go late` (not done in 180 s), or lets go out of the release rule its `lets go` line prints (careful: load within 2 m across; careless: helicopter within 30 m, reckoned landing within 15 m). A careful drop on a cable also prints its winch's distance, which is not judged: the port lets go with the winch within 2 m of the point and the load within 2 m of the winch (the 360's measured point is not proven, see [fidelity/GAPS.md](fidelity/GAPS.md)), so a load the port allows can still be flagged here |
+| `delivery-missed` | a helicopter delivery `lets go late` (not done in 180 s), or lets go out of the release limits its `lets go` line prints (careful: load within 2 m across; careless: helicopter within 30 m, reckoned landing within 15 m). A careful drop on a cable also prints its winch's distance, which is not judged: the port lets go with the winch within 2 m of the point and the load within 2 m of the winch (the 360's measured point is not proven, see [fidelity/GAPS.md](fidelity/GAPS.md)), so a load the port allows can still be flagged here |
 | `timeout` | past the 2700 s wall limit: the process is stopped |
 | `not-completed` | ended without the contract completed, nothing above explaining it |
 

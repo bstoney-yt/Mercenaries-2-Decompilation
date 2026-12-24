@@ -701,10 +701,10 @@ impl HeliPilot {
     /// winch's ([`HeliPilot::winch`]), else its load's. INVENTED for the
     /// release's 2 m: which position 0x822AFA18 measures there is not
     /// proven, so a load up to 2 m off the winch may go further than 2 m
-    /// from the point (see GAPS). An unsteady load it holds over the point until it is steady, or (invented) until it
-    /// has held it there, unsteady, [`UNSTEADY_HOLD`] s in all: the count
-    /// is kept while it drifts out of place and back, and starts again
-    /// with nothing slung.
+    /// from the point (see GAPS). An unsteady load it holds over the point
+    /// until it is steady, or (invented) until it has held it there,
+    /// unsteady, [`UNSTEADY_HOLD`] s in all: the count is kept while it
+    /// drifts out of place and back, and starts again with nothing slung.
     ///
     /// `careless` (the order's flag, `Ai.Deliver`'s sixth value, the
     /// scripts' `bCareless`; 0x822DC468 sets the goal's +0x3C by it) drops

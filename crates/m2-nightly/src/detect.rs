@@ -370,7 +370,7 @@ pub fn analyse(log: &str, exit: &Exit, th: &Thresholds) -> Analysis {
     let mut retries: Vec<f64> = Vec::new();
     let mut continues = 0usize;
     let mut last_racing: Option<f64> = None;
-    // Deliveries let go out of the 360's rule (time, what).
+    // Deliveries let go out of the release limits (time, what).
     let mut missed: Vec<(f64, String)> = Vec::new();
     for line in log.lines() {
         let line = line.trim_end_matches('\r');
@@ -509,7 +509,7 @@ pub fn analyse(log: &str, exit: &Exit, th: &Thresholds) -> Analysis {
             kind: Kind::DeliveryMissed,
             at: Some(*t),
             detail: format!(
-                "{} delivery let-go(s) out of the 360's rule, first at {t:.0} s of play: {what}",
+                "{} delivery let-go(s) out of the release limits, first at {t:.0} s of play: {what}",
                 missed.len()
             ),
         });
