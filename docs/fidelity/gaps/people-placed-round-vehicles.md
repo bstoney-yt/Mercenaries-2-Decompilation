@@ -32,7 +32,9 @@ None of this has been seen working in the game yet.
   vehicle's own fit; else the fit does: the hatch where the loop is the
   vehicle's own (as before, fitted to footage on two tanks), otherwise his
   first clip at the driver's seat. The fits are Inferred, the limits
-  Invented.
+  Invented. It is worked out once a hijack; with a loop of his own he waits,
+  undrawn, until the vehicle's clip has been searched for the hatch, or his
+  second clip starts (`awaits_hatch`).
 - Also found: the entrance field we called its point is `DoorName`
   (0xA8413DF8, matched by hash), so it names a door, not a place.
 
@@ -70,6 +72,13 @@ nothing in the log shows it wrong.
   tables' seated clip, gets out at that seat's exit, and is also offered it
   by the seat's own entrances (`UseDistance` + 1 m, 0x82440F30). The 4 m
   reach is kept as well. She has no getting-in clip there.
+- Her seat is the first free passenger's (Inferred, as for the scripts'
+  riders), picked once and kept until she gets out, whoever else comes or
+  goes. With none free she shares one (Invented).
+- The scripts taking her out (`Command::ExitVehicle`) use the same exit.
+- **Changed by being seated:** no weapon is drawn in her hands, so none
+  fires, aims or is thrown (Inferred; C4, support and the PDA still work),
+  and hits no longer stagger or knock her down, as in any other seat.
 - **Unproven:** which seat the 360 gives her, and that the UH-1's data has a
   usable passenger seat. The log says which seat and lists the entrances.
 
@@ -86,10 +95,15 @@ These fail with the old rules and pass now, all on made-up data:
 `a_hijacked_crewman_plays_at_his_seat_on_every_kind_of_vehicle`,
 `an_exit_clip_starts_at_its_entrances_height_not_the_seats`,
 `under_a_rotor_is_not_on_the_helicopter`,
-`a_passenger_boards_by_the_doors_and_sits_in_the_seat`.
+`a_passenger_boards_by_the_doors_and_sits_in_the_seat`,
+`one_more_passenger_takes_a_free_seat`,
+`she_keeps_her_seat_as_other_riders_come_and_go`,
+`seated_as_a_passenger_she_fires_nothing`,
+`a_crewman_with_his_own_loop_waits_for_the_hatch`.
 
 **Play check:** hijack two armoured vehicles and the bank truck; get in and
-out of an M113, a tank and a helicopter; ride in the contact's helicopter;
+out of an M113, a tank and a helicopter; ride in the contact's helicopter, pull the
+trigger there, and stay aboard while riders get out (she must not move);
 look at a manned gun. Log lines to keep: `hijack: the crewman's clips placed
 by`, `boarding: ... played from`, `mission: aboard`, `rider: ... on prop
 model`.

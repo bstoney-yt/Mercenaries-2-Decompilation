@@ -236,6 +236,15 @@ pub fn crew_fit(
         .or_else(|| seat.map(|s| (flat(s - first), CrewFit::Seat)))
 }
 
+/// Whether the crewman's place must wait for the vehicle's hatch: he has a
+/// struggle loop of the vehicle's own to be fitted to it (`own_loop`), it is
+/// not `known`, and the vehicle's clip that shows it has not been looked
+/// through (`sought`). His place is worked out once for the whole hijack, so
+/// without this a hatch known a moment late would leave him at the seat.
+pub fn awaits_hatch(own_loop: bool, known: bool, sought: bool) -> bool {
+    own_loop && !known && !sought
+}
+
 /// Where the origin of the crewman's clips goes, the vehicle's space: at
 /// the hijack entrance's hardpoint, with its turn, when that agrees with
 /// the `fit` ([`crew_fit`]) within [`ENTRANCE_NEAR`] at `first`, or there is
@@ -265,6 +274,14 @@ pub fn crew_frame(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_crewman_with_his_own_loop_waits_for_the_hatch() {
+        assert!(awaits_hatch(true, false, false));
+        assert!(!awaits_hatch(true, true, false), "the hatch is known");
+        assert!(!awaits_hatch(true, false, true), "it has none: the seat");
+        assert!(!awaits_hatch(false, false, false), "no loop: the seat");
+    }
 
     /// A truck and an APC with no struggle loop of their own, and a tank
     /// with one, on made-up numbers of the size the play log of 2026-12-24

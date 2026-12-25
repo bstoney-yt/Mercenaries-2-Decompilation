@@ -70,7 +70,7 @@ use m2_assets::WadArchive;
 use m2_assets::animation::{ANIMATION_TYPE, Clip};
 use m2_assets::animation_table;
 use m2_engine::Install;
-use m2_engine::hijack::{HijackEntrance, crew_fit, crew_frame};
+use m2_engine::hijack::{HijackEntrance, awaits_hatch, crew_fit, crew_frame};
 use m2_engine::seat_aim::{boarding_origin, hardpoint_place, seat_frame};
 use m2_engine::vehicle_door::{Door, Step, Swing};
 use m2_game::api::Command;
@@ -255,8 +255,12 @@ struct Active {
     /// of its own, and his clip sitting in the driver's seat.
     crew_loop: Option<u32>,
     crew_idle: Option<u32>,
-    /// His pelvis in the middle of his first clip, as it is cut.
+    /// His pelvis in the middle of his first clip, as it is cut, and how
+    /// many clips he has been given.
     crew_first: Option<Vec3>,
+    crew_clips: u32,
+    /// Whether the vehicle's clip has been looked through for its hatch.
+    hatch_sought: bool,
     /// The hijack entrance's hardpoint ([`Candidate::entrance_at`]).
     entrance_at: Option<(Vec3, Quat)>,
     /// Where his clips' origin goes, the vehicle's space ([`crew_frame`]).
@@ -1071,6 +1075,8 @@ impl Hijacks {
                 crew_loop,
                 crew_idle,
                 crew_first: None,
+                crew_clips: 0,
+                hatch_sought: false,
                 entrance_at: c.entrance_at,
                 crew_offset: None,
                 lift_known: None,
@@ -2648,7 +2654,7 @@ fn follow(
             // on its roof as she does holding the pistol there.
             if a.lift_known.is_none()
                 && let (Some(roof), Some(set)) = (a.roof, a.set)
-                && let Some(hash) = seat_action_clip(clips, None, set, "ActionHijackHijackerDLoopA")
+                && let Some((hash, _)) = clips.clip("InVehicle", "ActionHijackHijackerDLoopA", set)
                 && let Some(feet) = bind(game, hash).and_then(|i| her_feet(Some(i), game))
             {
                 a.lift = Some(roof - feet);
@@ -2658,6 +2664,7 @@ fn follow(
                     roof - feet
                 );
             }
+            a.hatch_sought = true;
             a.vehicle_started = now;
             started = true;
         }
@@ -3049,6 +3056,7 @@ fn hijackee(a: &mut Active, game: &mut Game, hash: u32, looping: bool) {
         pelvis.map(|p| p.to_array())
     );
     a.crew_first = a.crew_first.or(pelvis);
+    a.crew_clips += 1;
     if let (Some(m), Some(p)) = (a.crew_offset, pelvis) {
         eprintln!(
             "hijack: so he is at {:.2?} on the vehicle",
@@ -3083,8 +3091,11 @@ fn draw_hijackee(a: &mut Active, game: &mut Game, dt: f32) {
     let Some(h) = &mut a.hijackee else { return };
     h.rig.advance(dt);
     // His clips don't share hers' place in the vehicle: where they go is
-    // worked out once his first is known ([`crew_frame`]).
+    // worked out once his first is known ([`crew_frame`]), and the hatch
+    // looked for where he is to be fitted to it: undrawn till then.
+    let sought = a.hatch_sought || a.crew_clips > 1;
     if a.crew_offset.is_none()
+        && !awaits_hatch(a.crew_loop.is_some(), a.hatch.is_some(), sought)
         && let Some(first) = a.crew_first
     {
         let skeleton = game.scene.people.kinds[h.kind].rig.skeleton.clone();

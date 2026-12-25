@@ -3521,11 +3521,7 @@ impl Game {
                     self.combat.ammo_shown += 1;
                 }
                 let manning = self.combat.manned.is_some() && !field.player.swimming();
-                let trigger = if field.player.weapons_away() && !manning {
-                    intent.trigger.weapons_away()
-                } else {
-                    intent.trigger
-                };
+                let trigger = trigger_on_foot(field.player, manning, intent.trigger);
                 self.combat.step(&mut field, trigger, dt);
                 limp_camera(&mut field, intent.look, dt);
             });
@@ -9504,6 +9500,25 @@ fn seat_place(physics: &Physics, v: &ParkedVehicle, seat: Option<u32>) -> Option
     Some((at.transform_point3(local), ahead.x.atan2(ahead.z)))
 }
 
+/// What of `trigger` she may do while not driving: her weapons away, or
+/// seated, so that none is drawn in her hands (a passenger of the scripts'
+/// helicopter, [`Game::aboard_seat`]), only [`Trigger::weapons_away`]'s; on
+/// an emplaced gun she mans, all of it. That a passenger can't fire her own
+/// weapon from the seat is inferred from its not being drawn.
+///
+/// [`Trigger::weapons_away`]: crate::combat::Trigger::weapons_away
+fn trigger_on_foot(
+    player: &crate::player::Player,
+    manning: bool,
+    trigger: crate::combat::Trigger,
+) -> crate::combat::Trigger {
+    if (player.weapons_away() || player.seated) && !manning {
+        trigger.weapons_away()
+    } else {
+        trigger
+    }
+}
+
 /// Her seat in the scripts' helicopter she rides ([`Game::aboard`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AboardSeat {
@@ -10511,6 +10526,26 @@ mod tests {
         // A seat well clear of the box (a bike's, out over its side).
         spec.seat = Some(Vec3::new(2.0, 2.5, 0.0));
         assert!(!super::seat_in_hull(&none, None, Mat4::IDENTITY, &spec));
+    }
+
+    // Riding seated, no weapon is drawn in her hands: none fires either.
+    #[test]
+    fn seated_as_a_passenger_she_fires_nothing() {
+        let mut p = Player::new(0.0, 0.0, 0.0, None);
+        let pulled = crate::combat::Trigger {
+            fire: true,
+            throw: true,
+            support: true,
+            ..Default::default()
+        };
+        assert!(super::trigger_on_foot(&p, false, pulled).fire, "standing");
+        p.seated = true;
+        let t = super::trigger_on_foot(&p, false, pulled);
+        assert!(!t.fire && !t.throw && t.support);
+        assert!(
+            super::trigger_on_foot(&p, true, pulled).fire,
+            "an emplaced gun she mans fires"
+        );
     }
 
     // Play of 2026-12-24: her exit clip ended beside the helicopter, but

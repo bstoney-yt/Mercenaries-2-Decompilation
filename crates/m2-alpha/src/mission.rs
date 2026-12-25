@@ -4545,16 +4545,15 @@ impl MissionLink {
             // In a passenger's seat of it, once it is in the scene (else
             // at its origin).
             let seat = her_ride_seat(game, mission, &self.vehicles, g);
-            if game.aboard_seat != seat.map(|s| s.0) {
-                game.aboard_seat = seat.map(|s| s.0);
-                match seat {
-                    Some((s, at)) => eprintln!(
-                        "mission: aboard {g:#x} she has seat {:08x}, at {:.2?} in its space",
-                        s.seat,
-                        at.w_axis.truncate().to_array()
-                    ),
-                    None => eprintln!("mission: aboard {g:#x} no seat is known: at its origin"),
-                }
+            if let Some((s, at)) = seat
+                && game.aboard_seat != Some(s)
+            {
+                game.aboard_seat = Some(s);
+                eprintln!(
+                    "mission: aboard {g:#x} she has seat {:08x}, at {:.2?} in its space",
+                    s.seat,
+                    at.w_axis.truncate().to_array()
+                );
             }
             let at = at.map(|at| {
                 seat.and_then(|(_, local)| {
@@ -7196,12 +7195,23 @@ fn board_ride(game: &mut Game, mission: &mut Mission, g: u32) {
     game.aboard = Some(g);
 }
 
-/// Which passenger's seat of the scripts' helicopter `g` is hers: the one
-/// after those the scripts seated in it.
-fn her_ride_index(fleet: &Fleet, g: u32) -> usize {
-    (fleet.passengers.values())
-        .filter(|(v, s)| *v == g && matches!(s, Seated::Passenger(_)))
-        .count()
+/// Which seat of the scripts' helicopter `g`, a `spec`, is hers: the one
+/// she has (`held`), kept until she gets out whoever else comes or goes;
+/// else the next free passenger's ([`crate::flights::next_passenger_seat`]).
+fn her_ride_seat_name(
+    held: Option<crate::game::AboardSeat>,
+    spec: &m2_engine::VehicleSpec,
+    fleet: &Fleet,
+    g: u32,
+) -> Option<u32> {
+    if let Some(s) = held.filter(|s| s.copter == g) {
+        return Some(s.seat);
+    }
+    let taken: Vec<Seated> = (fleet.passengers.values())
+        .filter(|(v, _)| *v == g)
+        .map(|&(_, s)| s)
+        .collect();
+    crate::flights::next_passenger_seat(spec, &taken)
 }
 
 /// Her seat in the scripts' helicopter `g` and where it is in its model.
@@ -7213,7 +7223,8 @@ fn her_ride_seat(
     g: u32,
 ) -> Option<(crate::game::AboardSeat, m2_math::glam::Mat4)> {
     let (spec, _) = game.scene.flights.copter(g)?;
-    let (seat, at) = crate::flights::passenger_seat(spec, her_ride_index(fleet, g))?;
+    let seat = her_ride_seat_name(game.aboard_seat, spec, fleet, g)?;
+    let at = crate::flights::seat_hardpoint(spec, seat)?;
     let w = mission.world().borrow();
     let db = &game.scene.world.as_ref()?.index.template_db;
     let template = *db.ids(&w.objects.get(&g)?.name).first()?;
@@ -7231,7 +7242,8 @@ fn her_ride_seat(
 /// her seat in it is got in through.
 fn at_ride_door(game: &Game, fleet: &Fleet, g: u32, at: Vec3) -> bool {
     (game.scene.flights.copter(g)).is_some_and(|(spec, place)| {
-        crate::flights::at_passenger_entrance(spec, place, her_ride_index(fleet, g), at)
+        her_ride_seat_name(None, spec, fleet, g)
+            .is_some_and(|seat| crate::flights::at_seat_entrance(spec, place, seat, at))
     })
 }
 
@@ -7266,20 +7278,31 @@ fn log_held_apart(game: &Game, mission: &Mission, fleet: &Fleet, logged: &mut i6
     }
 }
 
-/// She gets out of the helicopter `g` she rode in: at her seat's exit
-/// ([`exit_point`]), else beside it (3 m off, invented), and the scripts
-/// are told.
+/// She gets out of the helicopter `g` she rode in ([`put_out_of_ride`]),
+/// and the scripts are told.
 fn leave_ride(game: &mut Game, mission: &mut Mission, g: u32) {
-    let exit = (game.aboard_seat.take())
-        .filter(|s| s.copter == g)
-        .and_then(|s| game.scene.flights.passenger_exit(g, Seated::Seat(s.seat)));
-    eprintln!("mission: she gets out of {g:#x}, at {exit:.2?}");
-    game.aboard = None;
+    eprintln!("mission: she gets out of {g:#x}");
+    put_out_of_ride(game, g);
     game.rode = Some(g);
     mission.ride(None);
+}
+
+/// Puts her out of the helicopter `g` she rides in, by the use key or by
+/// the scripts: at her seat's exit ([`crate::flights::exit_point`]), else
+/// beside where she is (3 m off, invented).
+fn put_out_of_ride(game: &mut Game, g: u32) {
+    let seat = game.aboard_seat.take().filter(|s| s.copter == g);
+    let exit = seat.and_then(|s| {
+        let flights = &game.scene.flights;
+        flights.passenger_exit(g, Seated::Seat(s.seat))
+    });
+    eprintln!(
+        "mission: she is put out of {g:#x} from seat {:08x?}, at {exit:.2?}",
+        seat.map(|s| s.seat)
+    );
+    game.aboard = None;
     if let Some(p) = game.scene.player.as_mut() {
-        let at = exit.unwrap_or(p.character.position + Vec3::new(3.0, 0.0, 0.0));
-        p.drop_at(at);
+        p.drop_at(exit.unwrap_or(p.character.position + Vec3::new(3.0, 0.0, 0.0)));
     }
 }
 
@@ -11056,12 +11079,10 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
         }
         Command::ExitVehicle(guid) if *guid == PLAYER => {
             fleet.reenter = None;
-            if let Some(g) = game.aboard.take() {
+            if let Some(g) = game.aboard {
                 eprintln!("mission: the scripts take her out of {g:#x}");
+                put_out_of_ride(game, g);
                 game.rode = None;
-                if let Some(p) = game.scene.player.as_mut() {
-                    p.drop_at(p.character.position + Vec3::new(3.0, 0.0, 0.0));
-                }
                 return false;
             }
             let (Some(world), Some(p)) = (&game.scene.world, game.scene.player.as_mut()) else {
@@ -13707,6 +13728,47 @@ mod tests {
         map.more = None;
         assert_eq!(map.autoplay_pick(&[zone(9000.0)], true), 1);
         assert_eq!(map.autoplay_pick(&[zone(510.0)], false), 0, "already out");
+    }
+
+    // Her seat in a helicopter is hers until she gets out: riders who get
+    // out, or in, while she is aboard don't move her to another.
+    #[test]
+    fn she_keeps_her_seat_as_other_riders_come_and_go() {
+        use crate::flights::Seated;
+        let heli = 0x4000_0299;
+        let spec = crate::flights::tests::cabin_of_three();
+        let mut fleet = super::Fleet::default();
+        fleet.passengers.insert(1, (heli, Seated::Passenger(0)));
+        fleet.passengers.insert(2, (heli, Seated::Seat(12)));
+        fleet.passengers.insert(3, (77, Seated::Seat(13)));
+        let seat = super::her_ride_seat_name(None, &spec, &fleet, heli);
+        assert_eq!(seat, Some(13), "the one free");
+        let held = seat.map(|seat| crate::game::AboardSeat {
+            copter: heli,
+            template: 0,
+            seat,
+        });
+        let now = |f: &super::Fleet| super::her_ride_seat_name(held, &spec, f, heli);
+        fleet.passengers.remove(&1);
+        assert_eq!(now(&fleet), Some(13), "a rider got out");
+        fleet.passengers.clear();
+        assert_eq!(now(&fleet), Some(13), "all of them did");
+        // A seat in another helicopter is not one in this.
+        assert_eq!(super::her_ride_seat_name(held, &spec, &fleet, 78), Some(11));
+    }
+
+    // The scripts take her out as the use key does, her seat let go.
+    #[test]
+    fn put_out_of_a_ride_her_seat_is_let_go() {
+        let mut game = test_game();
+        game.aboard = Some(5);
+        game.aboard_seat = Some(crate::game::AboardSeat {
+            copter: 5,
+            template: 0,
+            seat: 13,
+        });
+        super::put_out_of_ride(&mut game, 5);
+        assert_eq!((game.aboard, game.aboard_seat), (None, None));
     }
 
     // Out of the scripts' helicopter with its marker gone (OilCon002 takes
