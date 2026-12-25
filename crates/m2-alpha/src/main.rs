@@ -62,6 +62,7 @@ mod breakables;
 mod cache;
 mod camera;
 mod camera_check;
+mod camera_log;
 mod carry_check;
 mod cheats;
 mod combat;

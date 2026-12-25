@@ -14,8 +14,8 @@
 //! example, from samples): all are in the archive, 252 carry
 //! `CinematicStart` at 0 s and `CinematicEnd`, 806 `vo` events name lines,
 //! and `CameraA`/`CameraB` events (615) cut between two shots, not used
-//! here. The six without events are the hero chair's (one track, played
-//! with `Object.PlayAnimation`).
+//! here (the log says when they come). The six without events are the
+//! hero chair's (one track, played with `Object.PlayAnimation`).
 //!
 //! Here a clip is bound to the character's skeleton by node name and
 //! posed over whatever the character would otherwise play
@@ -183,6 +183,17 @@ impl Stage for Scene {
             .map(|e| (e.time, e.name.clone(), e.category == "vo"))
             .collect();
         events.sort_by(|a, b| a.0.total_cmp(&b.0));
+        // For the next play test: whether the camera's jumps
+        // ([`crate::camera_log`]) come at the clip's cuts.
+        let cuts: Vec<String> = clip
+            .events
+            .iter()
+            .filter(|e| e.category == "camera")
+            .map(|e| format!("{}@{:.2}", e.name, e.time))
+            .collect();
+        if !cuts.is_empty() {
+            eprintln!("raw-clip: {name}: camera events {}", cuts.join(" "));
+        }
         Ok(Timing {
             length: clip.header.duration,
             events,
@@ -216,6 +227,24 @@ impl Stage for Scene {
                 } else {
                     "does not move"
                 }
+            );
+            // Where the clip as made puts the camera's bone beside her, so
+            // what the pin takes out can be read.
+            let nodes = skeleton.model_matrices(&bound.sample(&skeleton, 0.0));
+            let at = |i: Option<usize>| Some(nodes.get(i?)?.w_axis.truncate());
+            let camera = skeleton
+                .name_hashes
+                .iter()
+                .position(|&h| h == CINEMATIC_BONE);
+            let parent = camera.and_then(|i| skeleton.parents[i]);
+            eprintln!(
+                "raw-clip: {name}: it starts with the root at {:.2?}, the pelvis at {:.2?}, \
+                 Bone_Attach_Root at {:.2?} under node {:08x?}; the root is pinned at {:.2}",
+                at(Some(skeleton.root())),
+                at(skeleton.pelvis()),
+                at(camera),
+                parent.map(|p| skeleton.name_hashes[p]),
+                bound.info.pin
             );
         }
         let rig = rig_of(self, guid).ok_or("no such character drawn")?;
