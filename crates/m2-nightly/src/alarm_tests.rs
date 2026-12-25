@@ -262,6 +262,65 @@ fn a_spawner_that_keeps_finding_no_room_is_an_alarm() {
     quiet(&many);
 }
 
+/// A spawner's line as PR 1721 words it.
+fn stands(id: &str, asked: u32, why: &str) -> String {
+    format!("spawner vehicle 0x{id} (Roadblock): keeps 1, asked for {asked}, made {asked}: {why}")
+}
+
+const STARVED: &str = "no room among the live spawners";
+
+// PR 1721 tells a spawner's reason once, when it changes, and not again.
+#[test]
+fn a_spawner_that_stands_without_room_is_an_alarm() {
+    let log = at(100.0, &stands("1a2b", 0, STARVED));
+    quiet(&(log.clone() + &at(399.0, "x")));
+    // Said once; the log's end is five minutes on.
+    alarm(
+        &(log.clone() + &at(400.0, "x")),
+        Kind::TrafficNoRoom,
+        100.0,
+        2,
+    );
+    // Told again with the same reason, or others told of: still it.
+    let log = log + &at(200.0, &stands("1a2b", 1, STARVED)) + &at(250.0, &stands("3c", 0, "sent"));
+    alarm(&(log + &at(400.0, "x")), Kind::TrafficNoRoom, 100.0, 2);
+}
+
+#[test]
+fn a_spawner_that_gets_room_or_sleeps_is_normal() {
+    for why in ["its one is loading", "its owner is asleep"] {
+        quiet(
+            &(at(100.0, &stands("1a2b", 0, STARVED))
+                + &at(390.0, &stands("1a2b", 1, why))
+                + &at(900.0, "x")),
+        );
+    }
+    // The time told and its end in one step of the log.
+    quiet(&format!(
+        "{}{}\n{}",
+        at(100.0, &stands("1a2b", 0, STARVED)),
+        "autoplay 399.0 s: at [1.0, -30.0, 4.0], on foot",
+        at(399.0, &stands("1a2b", 1, "its one is out")) + &at(900.0, "x")
+    ));
+    // Without room twice, neither for long; a load or a new world between.
+    let twice = |between: &str| {
+        at(100.0, &stands("1a2b", 0, STARVED))
+            + between
+            + &at(300.0, &stands("1a2b", 1, STARVED))
+            + &at(500.0, "x")
+    };
+    quiet(&twice(&at(200.0, &stands("1a2b", 1, "its one is out"))));
+    quiet(&twice("load reset: 0 pursuits given up\n"));
+    quiet(&(at(700.0, &stands("1a2b", 0, STARVED)) + AGAIN + &at(1100.0, "x")));
+    // Only a reason counts, and only the vehicles': the line for them all.
+    quiet(
+        &(at(
+            100.0,
+            "spawners vehicle: 9 seen, asked for 0, made 0; 9 no room among the live spawners",
+        ) + &at(900.0, "x")),
+    );
+}
+
 fn pace(t: f64, vehicles: u32) -> String {
     format!(
         "pace: autoplay {t:.0} s of play: 2.00 s of play a second, 10.0 ms a tick, 30 people, {vehicles} vehicles ({vehicles} placed), game alone 9.0 ms a tick; ms a tick: x 1\n"

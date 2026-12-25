@@ -125,6 +125,16 @@ fn spawner(line: &str) -> Option<(&str, &str)> {
     (n > 0).then(|| rest.split_at(n))
 }
 
+/// `spawner vehicle 0x<id> (<name>): keeps 1, asked for 0, made 0: <why>`:
+/// the spawner's id and why it has nothing out, told only when its tally or
+/// reason changes (PR 1721's crates/m2-alpha/src/spawn_log.rs, in place of
+/// `traffic 0x<id>: .. no room ..`).
+fn spawner_stands(line: &str) -> Option<(&str, &str)> {
+    let rest = line.strip_prefix("spawner vehicle 0x")?;
+    let (id, rest) = rest.split_once(' ')?;
+    Some((id, rest.rsplit_once(": ")?.1))
+}
+
 /// Whether a spawner's line places a vehicle: `traffic 0x<id> (<name>):
 /// <vehicle> as <model> at (x, y, z), crew [..]`.
 fn places_vehicle(rest: &str) -> bool {
@@ -243,6 +253,8 @@ pub fn scan(log: &str, th: &Thresholds) -> Vec<Failure> {
     let mut last_work: Option<Option<f64>> = None;
     let mut placed = Window::default();
     let mut no_room = Window::default();
+    // The spawners standing at `no room`, each since when.
+    let mut standing: HashMap<String, (f64, usize)> = HashMap::new();
     // The climb of the vehicle count: where it began, and its top so far.
     let mut climb: Option<(u32, Place)> = None;
     let mut top = 0u32;
@@ -262,6 +274,7 @@ pub fn scan(log: &str, th: &Thresholds) -> Vec<Failure> {
         if restarted || line.starts_with("load reset") {
             placed = Window::default();
             no_room = Window::default();
+            standing.clear();
             helicopters.clear();
             last_call = None;
             last_work = None;
@@ -277,6 +290,29 @@ pub fn scan(log: &str, th: &Thresholds) -> Vec<Failure> {
             (Some(t), Some(n)) => n - t <= seconds,
             _ => true,
         };
+
+        // Each has said nothing else since; the first by its line, so that
+        // the same log always tells the same one.
+        if let Some(t) = now
+            && let Some((id, &(from, n))) = standing
+                .iter()
+                .filter(|(_, s)| t - s.0 >= th.no_room_standing_seconds)
+                .min_by_key(|(_, s)| s.1)
+        {
+            // Its own line may be the one that ends it.
+            if spawner_stands(line).is_none_or(|(other, _)| other != id) {
+                let first = (Some(from), n);
+                raise(
+                    Kind::TrafficNoRoom,
+                    first,
+                    format!(
+                        "traffic spawner 0x{id} stood without room for {:.0}+ s of play, first {}",
+                        th.no_room_standing_seconds,
+                        place(first)
+                    ),
+                );
+            }
+        }
 
         // crates/m2-alpha/src/sound.rs, `say_from_bank`.
         if line.starts_with("voice: line ") {
@@ -364,6 +400,12 @@ pub fn scan(log: &str, th: &Thresholds) -> Vec<Failure> {
                     refused.push(at);
                     unexplained = true;
                 }
+            }
+        } else if let Some((id, why)) = spawner_stands(line) {
+            if !why.starts_with("no room") {
+                standing.remove(id);
+            } else if let Some(t) = now {
+                standing.entry(id.to_owned()).or_insert((t, i + 1));
             }
         } else if let Some((id, rest)) = spawner(line) {
             // Without a clock nothing can be said of a window of play.

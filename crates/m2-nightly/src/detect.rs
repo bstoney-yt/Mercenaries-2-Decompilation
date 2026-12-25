@@ -266,6 +266,9 @@ pub struct Thresholds {
     /// play that make an alarm.
     pub no_room_lines: usize,
     pub no_room_seconds: f64,
+    /// Seconds of play one spawner may stand at `no room`, where the log
+    /// tells its reason only as it changes, before it makes an alarm.
+    pub no_room_standing_seconds: f64,
     /// Vehicles a climb of the count must reach ...
     pub vehicle_ceiling: u32,
     /// ... and gain, from where it began, to make an alarm.
@@ -304,6 +307,7 @@ impl Default for Thresholds {
             call_seconds: 30.0,
             no_room_lines: 6,
             no_room_seconds: 600.0,
+            no_room_standing_seconds: 300.0,
             vehicle_ceiling: 100,
             vehicle_climb: 60,
             vehicle_fall: 10,
