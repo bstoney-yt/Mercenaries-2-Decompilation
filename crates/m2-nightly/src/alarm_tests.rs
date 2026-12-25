@@ -49,13 +49,74 @@ fn a_voice_line_not_found_is_one_alarm() {
 
 #[test]
 fn a_voice_line_asked_for_while_a_bank_loads_is_normal() {
-    let lost =
-        "voice: line A-Briefing-1 (#40) is in no voice set or bank read (0 banks: []): not heard";
-    let read = "voice bank: vo_a.english read: 1 tables, 9 lines, 9 sounds";
+    let (lost, read) = (LOST, READ);
     quiet(&(at(9.0, lost) + &at(12.0, read)));
     // Read before it, or long after: the line is in no bank.
     let log = at(5.0, read) + &at(9.0, lost) + &at(60.0, read);
     alarm(&log, Kind::VoiceMissing, 9.0, 4);
+    // The limit itself: 10 s after is still soon, 11 s is not.
+    quiet(&(at(9.0, lost) + &at(19.0, read)));
+    alarm(
+        &(at(9.0, lost) + &at(20.0, read)),
+        Kind::VoiceMissing,
+        9.0,
+        2,
+    );
+}
+
+const LOST: &str =
+    "voice: line A-Briefing-1 (#40) is in no voice set or bank read (0 banks: []): not heard";
+const READ: &str = "voice bank: vo_a.english read: 1 tables, 9 lines, 9 sounds";
+const AGAIN: &str = "start again: FrontEnd: the old world gone in 7.4s, the new one up in 13.5s\n";
+
+#[test]
+fn a_restart_keeps_the_voice_lines_missed_before_it() {
+    // By the time going back alone, by the line alone, and by both; the
+    // new world's banks are read at once, or past the old world's time.
+    for log in [
+        at(300.0, LOST) + &at(2.0, READ),
+        at(300.0, LOST) + AGAIN + READ + "\n",
+        at(300.0, LOST) + AGAIN + &at(2.0, READ),
+        at(300.0, LOST) + AGAIN + &at(305.0, READ),
+        at(300.0, LOST) + &at(2.0, "x") + &at(305.0, READ),
+    ] {
+        alarm(&log, Kind::VoiceMissing, 300.0, 2);
+    }
+    // Every world's misses are counted, the first one's place told.
+    let log = at(300.0, LOST) + AGAIN + &at(2.0, READ) + &at(50.0, LOST) + AGAIN + READ;
+    let fs = scan(&log, &Thresholds::default());
+    assert_eq!(fs.len(), 1);
+    assert!(
+        fs[0].detail.starts_with("2 voice line(s)"),
+        "{}",
+        fs[0].detail
+    );
+    assert_eq!(fs[0].at, Some(300.0));
+}
+
+#[test]
+fn a_bank_still_loading_after_a_restart_is_normal() {
+    quiet(&(at(300.0, "x") + AGAIN + LOST + "\n" + READ + "\n"));
+    quiet(&(at(300.0, "x") + AGAIN + &at(2.0, LOST) + &at(5.0, READ)));
+    // Excused before the restart, it stays so.
+    quiet(&(at(300.0, LOST) + &at(303.0, READ) + AGAIN + &at(2.0, READ)));
+}
+
+#[test]
+fn a_voice_line_missed_before_any_time_is_told() {
+    let missed = |log: &str| {
+        let fs = scan(log, &Thresholds::default());
+        assert_eq!(
+            fs.iter().map(|f| f.kind).collect::<Vec<_>>(),
+            [Kind::VoiceMissing]
+        );
+        assert_eq!(fs[0].at, None);
+        assert!(fs[0].detail.contains("at log line 1"), "{}", fs[0].detail);
+    };
+    missed(&format!("{LOST}\n{}", at(900.0, READ)));
+    missed(&format!("{LOST}\n{}", at(2.0, READ)));
+    // The bank read before any time too: it was loading.
+    quiet(&format!("{LOST}\n{READ}\n{}", at(5.0, "x")));
 }
 
 #[test]
