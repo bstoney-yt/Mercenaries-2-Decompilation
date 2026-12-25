@@ -5201,14 +5201,54 @@ impl Physics {
         self.inland = Some(heights);
     }
 
-    /// The water's surface over (`x`, `z`): the higher of the sea and the
-    /// water heights' surface there (a pool, a river), if either.
+    /// The sea's still level over (`x`, `z`), if it reaches there: nowhere
+    /// the game's water heights say there is no water at all, however low
+    /// the ground (an underpass in Maracaibo, #1751).
+    ///
+    /// From the 360 code: `Water_HeightAt` (0x821D15A0) takes its level off
+    /// the water heights at the point (0x821D28D8, between the four grid
+    /// points round it), so it knows no sea apart from them. From samples:
+    /// a point with no water reads -50 where the sea reads -36
+    /// ([`m2_assets::water`]). Inferred: the sea is absent only where all
+    /// four points are dry; a cell with any wet point keeps it.
+    pub fn sea_at(&self, x: f32, z: f32) -> Option<f32> {
+        self.water
+            .filter(|_| !self.inland.as_ref().is_some_and(|w| w.dry(x, z)))
+    }
+
+    /// The water's surface over (`x`, `z`): the higher of the sea
+    /// ([`Self::sea_at`]) and the water heights' surface there (a pool, a
+    /// river), if either.
     pub fn water_at(&self, x: f32, z: f32) -> Option<f32> {
         let inland = self.inland.as_ref().and_then(|w| w.surface(x, z));
-        match (self.water, inland) {
+        match (self.sea_at(x, z), inland) {
             (Some(a), Some(b)) => Some(a.max(b)),
             (a, b) => a.or(b),
         }
+    }
+
+    /// What decides the water over (`x`, `z`) ([`Self::water_at`]), for the
+    /// log: the sea's level and the water heights' four points round it.
+    pub fn water_reason(&self, x: f32, z: f32) -> String {
+        let Some(sea) = self.water else {
+            return "no sea set".to_owned();
+        };
+        let Some(w) = &self.inland else {
+            return format!("the sea's level {sea:.1} everywhere: no water heights read");
+        };
+        let Some((c, r)) = w.cell_at(x, z) else {
+            return format!("the sea's level {sea:.1}: outside the water heights");
+        };
+        let points = w.corners(c, r).unwrap_or_default();
+        let by = if w.cell_dry(c, r) {
+            "no water: all four points are dry".to_owned()
+        } else {
+            match w.surface(x, z).filter(|&h| h > sea) {
+                Some(h) => format!("the water heights' surface {h:.1}"),
+                None => format!("the sea's level {sea:.1}: a point round it has water"),
+            }
+        };
+        format!("{by} (water heights cell {c}, {r}: {points:.1?})")
     }
 
     /// Adds `shape` at `position` and `rotation` under `key`, replacing
@@ -6099,9 +6139,10 @@ impl Physics {
     /// bodies' gravity action (0x82180870) and sinks under its gravity
     /// scale, slowed by nothing but its body's own damping.
     fn float_boats(&mut self, dt: f32) {
-        let Some(water) = self.water else {
+        let Some(sea) = self.water else {
             return;
         };
+        let inland = self.inland.clone();
         let time = self.waves.then_some(self.time);
         for v in self.vehicles.iter_mut().flatten() {
             let held = v.held;
@@ -6128,6 +6169,12 @@ impl Physics {
             if v.wrecked {
                 continue;
             }
+            // Where the water heights have no water ([`Self::sea_at`]) their
+            // own level for none, far under the sea's.
+            let dry = inland
+                .as_ref()
+                .is_some_and(|w| w.dry(place.translation.x, place.translation.z));
+            let water = if dry { m2_assets::water::NO_WATER } else { sea };
             let wet = float_hull(hull, b, water, time, touched, dt);
             if wet == 0.0 {
                 continue;
@@ -12385,6 +12432,38 @@ mod tests {
         assert!(most >= crate::sea::surface(0.0, far.x, far.z, t));
     }
 
+    // #1751: the sea is not where the water heights have none; past the
+    // grid, and with no heights, it is everywhere.
+    #[test]
+    fn the_sea_is_only_where_the_water_heights_have_water() {
+        const DRY: f32 = m2_assets::water::NO_WATER;
+        let mut p = Physics::new();
+        assert_eq!(p.sea_at(0.0, 0.0), None);
+        p.set_water(-36.0);
+        assert_eq!(p.water_at(0.0, 0.0), Some(-36.0));
+        assert!(p.water_reason(0.0, 0.0).contains("no water heights read"));
+        // Points at x -48, -16, 16, 48: sea, dry, dry, a pool at -20.
+        p.set_inland(std::sync::Arc::new(m2_assets::water::WaterHeights {
+            columns: 4,
+            rows: 2,
+            cell: 32.0,
+            origin: [-48.0, -16.0],
+            heights: vec![-36.0, DRY, DRY, -20.0, -36.0, DRY, DRY, -20.0],
+            wet: Vec::new(),
+        }));
+        assert_eq!((p.sea_at(0.0, 0.0), p.water_at(0.0, 0.0)), (None, None));
+        assert!(p.water_reason(0.0, 0.0).contains("no water"));
+        // The cell the sea's points bound, and past the grid.
+        assert_eq!(p.water_at(-20.0, 0.0), Some(-36.0));
+        assert!(p.water_reason(-20.0, 0.0).contains("the sea's level -36.0"));
+        assert_eq!(p.water_at(-60.0, 0.0), Some(-36.0));
+        assert!(p.water_reason(-60.0, 0.0).contains("outside"));
+        // By the pool, its surface, and the sea under its lower end.
+        assert!(p.water_at(47.0, 0.0).is_some_and(|h| h > -22.0));
+        assert!(p.water_reason(47.0, 0.0).contains("surface"));
+        assert_eq!(p.water_at(17.0, 0.0), Some(-36.0));
+    }
+
     // GravityScale_ApplyForces (0x82299110): the world's 9.0 and
     // 9.8 x (scale - 1); at the default 2.0, 18.8.
     #[test]
@@ -16510,6 +16589,40 @@ mod tests {
         let wreck = run(true);
         assert!(afloat > -2.0, "the intact boat floats: {afloat}");
         assert!(wreck < -15.0, "the wreck sinks: {wreck}");
+    }
+
+    // #1751: with the water heights read, a boat where they have the sea
+    // floats just as without them; where they have none it lies on the bed.
+    #[test]
+    fn a_boat_floats_where_the_water_heights_have_the_sea() {
+        let run = |points: Option<f32>| {
+            let mut p = Physics::new();
+            p.set_water(-36.0);
+            if let Some(h) = points {
+                p.set_inland(std::sync::Arc::new(m2_assets::water::WaterHeights {
+                    columns: 2,
+                    rows: 2,
+                    cell: 200.0,
+                    origin: [-100.0, -100.0],
+                    heights: vec![h; 4],
+                    wet: Vec::new(),
+                }));
+            }
+            floor(&mut p, 1, 0.0, 0.0, -42.0, 90.0);
+            p.step(DT);
+            let id = p.add_vehicle(&boat(), Vec3::new(0.0, -36.3, 0.0), 0.0);
+            for _ in 0..240 {
+                p.step(DT);
+            }
+            let y = p.vehicle_transform(id).unwrap().w_axis.y;
+            (y, p.boat_in_water(id).unwrap())
+        };
+        let plain = run(None);
+        assert!(plain.0 > -37.5 && plain.1 > 0.9, "{plain:?}");
+        assert_eq!(run(Some(-36.0)), plain);
+        let dry = run(Some(m2_assets::water::NO_WATER));
+        assert!((-42.5..-39.0).contains(&dry.0), "{dry:?}");
+        assert!(dry.1 < 0.01, "{dry:?}");
     }
 
     #[test]

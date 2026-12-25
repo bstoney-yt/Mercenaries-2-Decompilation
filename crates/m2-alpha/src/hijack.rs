@@ -4112,6 +4112,11 @@ pub(crate) mod tests {
             grips: Vec::new(),
             vehicle_nodes: None,
             vehicle_started: 0.0,
+            crew_first: None,
+            crew_clips: 0,
+            hatch_sought: false,
+            crew_idle: None,
+            entrance_at: None,
         }
     }
 
