@@ -34,8 +34,20 @@ that made the change).
    | A bike with no `Bike*` fields gets the Scooter's (**Invented**, `BIKE`); one with no `_CarPhysicsV2` at all gets the 360's default steering | The second is sharp | Left; the log line shows either |
 
    Not the cause, by reading: the AI's sharper car handling (lock 1, no
-   loss) is taken off as she takes the wheel; the game steps at 60 Hz, so
-   the wheel is worked once a physics step.
+   loss) is taken off as she takes the wheel.
+
+   Nor is the frame rate. `Physics::drive` works the wheel and the balance
+   once a call, for one physics step's time, while `Physics::step_frame`
+   can run up to three steps; the 360 works them every substep
+   ([physics-frame.md](../physics-frame.md)). A caller that gave a longer
+   tick would so turn the bike less (a review measured 75 for 105 deg/s
+   with two steps to a call). Play never does: the window runs whole ticks
+   of 1/60 s however often it draws (`State::frame`,
+   `crates/m2-alpha/src/main.rs`; drawn at 30 fps, two ticks a picture,
+   each with its own `drive`), and such a tick is one step
+   (`a_tick_of_the_game_is_one_physics_step`). Below 4 pictures a second
+   the game slows down instead (`MAX_FRAME`). Left as it is; a change of
+   the tick would have to work both in the step.
 4. **Likely cause, open.** The mapped rule is sharp by itself on a bike.
    Measured headless on a made-up bike (1.45 m between its wheels, the
    Offroad Motorcycle's balance, springs and engine, default tyres, the
@@ -43,7 +55,7 @@ that made the change).
 
    | Stick | From 15 km/h | From 70 km/h | From 100 km/h |
    |---|---|---|---|
-   | 0.1 | 32 deg/s | 48 deg/s | 56 deg/s |
+   | 0.1 | 31 deg/s | 48 deg/s | 55 deg/s |
    | 0.25 | 72 deg/s | 105 deg/s | 120 deg/s |
    | 1.0 | 108 deg/s | 137 deg/s | 155 deg/s |
 
@@ -62,6 +74,6 @@ that made the change).
    `the_stick_steers_in_proportion_and_a_key_steers_fully`. In play, keep
    the lines that start `bike data:` (the record's values, as she gets on)
    and `bike steer:` (what was asked and by what, speed, wheel angle, turn
-   rate and lean, four times a second).
+   rate, lean and the tick's physics steps, four times a second).
 8. **Risk:** the corrected reading serves every wheeled vehicle: one whose
    `LowSpeedSteerSpeed` is 0 now cannot swing its wheels standing still.

@@ -3,6 +3,7 @@
 //! starts riding it, then a line four times a second while she steers it
 //! or it turns. Only a log: it changes nothing.
 
+use m2_engine::physics::frame_steps;
 use m2_engine::{Physics, VehicleId, VehicleSpec};
 use m2_math::glam::Vec3;
 
@@ -34,6 +35,9 @@ struct Moment {
     turn: f32,
     /// How far it leans, radians.
     lean: f32,
+    /// The game's tick, seconds: its wheel is worked once in each, for one
+    /// physics step ([`Physics::drive`]), so they must be one to one.
+    tick: f32,
 }
 
 impl Moment {
@@ -44,9 +48,11 @@ impl Moment {
             (true, true) => "stick and keys",
             (true, false) => "keys",
         };
+        let (steps, each) = frame_steps(self.tick);
         format!(
             "bike steer: asked {:+.2} by {by} (stick {:+.2}), throttle {:+.2}, {:.0} km/h, \
-             wheel {:+.1} deg, turning {:+.0} deg/s, leaning {:+.0} deg (right positive)",
+             wheel {:+.1} deg, turning {:+.0} deg/s, leaning {:+.0} deg (right positive), \
+             {steps} step of {:.1} ms",
             self.asked,
             self.stick,
             self.throttle,
@@ -54,11 +60,28 @@ impl Moment {
             self.wheel.to_degrees(),
             self.turn.to_degrees(),
             self.lean.to_degrees(),
+            each * 1000.0,
         )
     }
 }
 
 impl BikeLog {
+    /// She drives nothing: whatever she gets on next, the same bike too,
+    /// has its data told again.
+    pub fn leave(&mut self) {
+        self.on = None;
+    }
+
+    /// Whether she has just got on `id`.
+    fn gets_on(&mut self, id: VehicleId) -> bool {
+        let new = self.on != Some(id);
+        if new {
+            self.on = Some(id);
+            self.wait = 0.0;
+        }
+        new
+    }
+
     /// After a tick of `dt` seconds with her driving `id`, a `spec`,
     /// asked to steer `steer` (left positive) and `throttle`, `stick` the
     /// left stick's across (right positive).
@@ -71,12 +94,10 @@ impl BikeLog {
         dt: f32,
     ) {
         if !spec.is_bike() {
-            self.on = None;
+            self.leave();
             return;
         }
-        if self.on != Some(id) {
-            self.on = Some(id);
-            self.wait = 0.0;
+        if self.gets_on(id) {
             eprintln!("{}", data_line(spec, physics.ai_handling(id)));
         }
         self.wait -= dt;
@@ -96,6 +117,7 @@ impl BikeLog {
             turn: -physics.vehicle_spin(id).y,
             // Its +x is its left side: up as it leans right.
             lean: at.transform_vector3(Vec3::X).y.clamp(-1.0, 1.0).asin(),
+            tick: dt,
         };
         if self.wait <= 0.0 && (now.asked != 0.0 || now.turn.abs() > TURNING) {
             self.wait = EVERY;
@@ -153,6 +175,27 @@ mod tests {
         }
     }
 
+    /// Play runs in ticks of [`crate::TICK`] however often it draws, and a
+    /// tick is one physics step: the wheel and the balance, worked once a
+    /// tick for one step's time, miss none.
+    #[test]
+    fn a_tick_of_the_game_is_one_physics_step() {
+        let tick = crate::TICK.as_secs_f32();
+        assert_eq!(frame_steps(tick), (1, tick));
+    }
+
+    #[test]
+    fn getting_back_on_tells_the_data_again() {
+        let mut p = Physics::new();
+        let spec = crate::npc::tests::tank(Default::default());
+        let id = p.add_vehicle(&spec, Vec3::ZERO, 0.0);
+        let mut log = BikeLog::default();
+        assert!(log.gets_on(id));
+        assert!(!log.gets_on(id));
+        log.leave();
+        assert!(log.gets_on(id));
+    }
+
     #[test]
     fn a_line_says_who_asked_and_how_it_turns() {
         let m = Moment {
@@ -163,11 +206,13 @@ mod tests {
             wheel: 0.1,
             turn: 1.0,
             lean: -0.1,
+            tick: 1.0 / 60.0,
         };
         assert_eq!(
             m.line(),
             "bike steer: asked +0.10 by stick (stick +0.10), throttle +1.00, 72 km/h, \
-             wheel +5.7 deg, turning +57 deg/s, leaning -6 deg (right positive)"
+             wheel +5.7 deg, turning +57 deg/s, leaning -6 deg (right positive), \
+             1 step of 16.7 ms"
         );
         let by = |asked, stick| Moment { asked, stick, ..m }.line();
         assert!(by(1.0, 0.0).contains("by keys"));
