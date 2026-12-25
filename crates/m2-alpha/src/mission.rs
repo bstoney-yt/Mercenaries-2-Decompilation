@@ -13464,6 +13464,21 @@ mod tests {
         hud.load("return shown.options").eval().unwrap()
     }
 
+    // Autoplay asks `draws_box` of the kind it answers; the nightly's
+    // `undrawn-box` alarm goes off at a no. So it has to say yes of the box
+    // the scripts really put up here, and the HUD really draws that one.
+    #[test]
+    fn the_transit_map_is_named_among_the_boxes_the_hud_draws() {
+        let (_, link, hud) = transit_play();
+        lua_of(&link).load("ask(two_zones)").exec().unwrap();
+        let kind = link.open_dialog().expect("the map is up").method;
+        assert_eq!(kind, "Transit");
+        assert!(crate::gamehud::draws_box(&kind));
+        let call = hud_calls(lua_of(&link)).pop().unwrap();
+        assert!(crate::gamehud::draws_box(&call.method));
+        assert_eq!(show_box(&link, &hud).len(), 3);
+    }
+
     /// Presses pad buttons in the HUD's box, and hands its answer back.
     fn press(link: &mut super::MissionLink, hud: &mlua::Lua, buttons: &[&str]) {
         for b in buttons {

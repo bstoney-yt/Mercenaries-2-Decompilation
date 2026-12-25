@@ -68,8 +68,64 @@ tooling heuristic, changeable by option):
 | `fell-through` | autoplay's own `fell through` line, her position not a number, or a logged height under -150 m |
 | `fps-cliff` | 3 `pace:` lines in a row over 50 ms a tick (offscreen; healthy is about 10) or under 15 fps (windowed) |
 | `delivery-missed` | a helicopter delivery `lets go late` (not done in 180 s), or lets go out of the release limits its `lets go` line prints (careful: load within 2 m across; careless: helicopter within 30 m, reckoned landing within 15 m). A careful drop on a cable also prints its winch's distance, which is not judged: the port lets go with the winch within 2 m of the point and the load within 2 m of the winch (the 360's measured point is not proven, see [fidelity/gaps/helicopter-delivery.md](fidelity/gaps/helicopter-delivery.md)), so a load the port allows can still be flagged here |
+| `quit-hung` | the log stops after a quit to the front end (`back to the front end` with no `start again:` line after it) while the process runs on. The runner stops it after 60 s without output. Only the windowed game prints a quit, so this comes from a player's log (`analyse`), never from a night's autoplay |
 | `timeout` | past the 2700 s wall limit: the process is stopped |
 | `not-completed` | ended without the contract completed, nothing above explaining it |
+
+**Log alarms** (`crates/m2-nightly/src/alarms.rs`): faults seen in play that
+leave a trace in the log while the contract may still complete. Each is
+reported once a run, with the time of play and the log line where it was
+first seen. Every limit is invented, a first guess from the logs of the
+2026-12-24 play sessions, and a field of `Thresholds` (`detect.rs`).
+
+| kind | from | limit, and what is normal |
+|---|---|---|
+| `voice-missing` | `voice: line .. is in no voice set or bank read` | 1 line: one line is one not heard. Not counted when a `voice bank: .. read:` line follows 0 to 10 s of play after it: that bank was still loading (it is read on a thread by the wall clock, and an offscreen run plays faster). A miss before the log tells any time is excused only by a bank also read before then; one before play starts again (a `start again:` line, or the time going back) is never excused by a bank read after. Any bank's line excuses, and the start-up scripts have 28 read in turn (PR 1726), so a line truly missing in that stretch can go untold; its own `named nowhere in English.wad` line still says so in the log. Needs `--sound` |
+| `throw-check` | `throw-check: FAIL` | 1 throw |
+| `undrawn-box` | `autoplay: only autoplay answers this .. box`, or `hud: dialog box .. the HUD has no dialog box` | 1 box: a player is stuck at it. The first line is only printed while `gamehud::draws_box` finds no way to draw that kind of box; draw it some other way and that function has to say so (the transit map, put up as a `Display` box, is named there) |
+| `support-refused` | `mission: she calls in ..: false`, `mission: support .. called in: false` | 2 refusals. Not counted: with a delivery helicopter out (from `flies its helicopter by its AI pilot` to `flies out of sight on its way home`, 300 s at most), within 30 s of a call that was taken, where the line shows she can't pay, or where the next line about it says a recruit is out (`mission: the call is refused, she is told "..: Copter unavailable"`: the pilot rests after a flight) and one was at work in the last 300 s. Later than that the recruit is stuck, and it counts |
+| `traffic-no-room` | `spawner vehicle 0x.. (..): ..: no room among the live spawners`, said once when its reason changes and again after a load (`spawn_log.rs`); in logs from before PR 1721, `traffic 0x..: no room` | 300 s of play from a `spawner vehicle` line until that spawner gives another reason (it does when its owner sleeps), or 6 `traffic` lines of one spawner in 600 s; a load starts it afresh. Many spawners turned away once each are a busy place. People's spawners (`spawner people`) are not judged |
+| `vehicle-climb` | the vehicles in the `pace:` lines | 100 vehicles, 60 more than where the climb began. A fall of more than 10 ends a climb. PR 1721 took the limit of 8 standing and 8 moving traffic vehicles away: read the first night with it for whether 100 is now ordinary |
+| `spawner-runaway` | `traffic 0x.. (..): .. as .. at (..)` | more than 3 vehicles from one spawner in 60 s. `road traffic` lines don't count (their ids are reused), and a load starts the count afresh |
+| `mix-clipping` | `mix peak` in the blast and fire lines | 5 of those lines in a row over 1.0: single loud blasts do go over. Needs `--sound` |
+| `undrawn-character` | `raw-clip: .. cannot play ..: no such character drawn`, `raw-clip: .. plays .. not drawn yet` | 4 clips in a row for one character without being drawn. A model still loading, and one clip on a prop with no body, are normal |
+| `new-unported-native` | `script: unported native ..` at most 60 s before a scene (`cinematic mode on`) or in one | 1 native not on the list `KNOWN_UNPORTED` (the stubs of [lua-natives.md](fidelity/lua-natives.md) that scripts call). Port or judge a new one, then add it there |
+| `no-revive` | `death: no revive from the scripts in 30 s` | 1 death |
+
+A contract completed with nothing but alarms still counts as a pass; the
+report marks it `pass, ALARM ..` and each alarm files its own issue.
+`m2-nightly analyse` exits 1 for an alarm too. A player's log can be read
+the same way (`m2-nightly analyse <log>`): its times then come from the HUD's
+30 s lines, and it says `not-completed` whatever was played.
+
+Expect many issues the first night: `voice-missing` and `mix-clipping` went
+off in most of the 2026-12-24 play logs, and each contract files its own.
+
+The runner passes `--sound` (mixed with no device), without which the game
+prints no voice or mix line.
+
+**What `--sound` costs.** Mixing was measured without game files, on a Xeon
+Gold 6234 at 3.3 GHz, in a release build, three copies at once: for the
+1500 s of play a run lasts at most, 9 s of wall time with 8 sounds playing
+throughout, 21 s with 24, and 54 s with 64, the most the mixer plays
+(0.10, 0.23 and 0.60 ms a tick; a healthy tick is about 10 ms). To measure
+again: `cargo test --release -p m2-alpha what_mixing -- --ignored --nocapture`.
+
+So mixing alone should add under a minute to a contract. Over the 41
+contracts the bot plays, 3 at once, that is about 5 minutes a night with 24
+sounds and at most 13 with 64 (reckoned, not measured), on a night that took
+3 h 38 min of its 6 hours before `--sound`. A contract that already ran to
+within a minute of its 40 minutes could now be stopped by the limit.
+
+Not measured, as it needs the game's files: reading the sound tables and
+banks, decoding voices, music and ambience (mostly on threads of their own,
+beside the other two games), and choosing what plays. The first night tells:
+the `pace: autoplay` line has `sound <n>`, whole milliseconds a tick spent on
+sound in the game's own loop (1 ms is 90 s over a full run), without the
+threads. For those, compare each contract's wall time with the night before.
+If a night comes near its 6 hours, `--sound` is the first thing to take out
+(`alpha_args`, `crates/m2-nightly/src/contracts.rs`); `voice-missing` and
+`mix-clipping` then go quiet.
 
 **Not tested by the bot.** The timed races (AllCon008, ChiCon008, GurCon003,
 MecCon001, OilCon005, PirCon001, PmcCon015, PmcCon016) and the wagers
@@ -78,10 +134,10 @@ played by hand. The reports name them as not tested, not as failed.
 `m2-nightly run --only <id>` still plays one.
 
 One cause stands for the others it explains: a `panic`, `hang`,
-`contract-cancelled`, `retry-failed` or `stuck` run files no
+`contract-cancelled`, `retry-failed`, `quit-hung` or `stuck` run files no
 `not-completed` issue as well, and a stuck stretch that began after the
 contract was cancelled files under the cancel, not as `stuck`. An
-`fps-cliff` or `delivery-missed` always files its own, even in a run
+`fps-cliff`, `delivery-missed` or log alarm always files its own, even in a run
 that completes. A cancel in a run that still completes
 (a Retry that worked) is not a failure.
 
@@ -126,8 +182,8 @@ twice changes nothing. The pinned known-bugs issue #698 gets **one** index
 comment listing the open nightly issues, edited only when that list
 changes.
 
-Issue text is numbers, kinds, contract ids, commit ids and our own source
-locations only: no log lines, game text, pictures, footage or VM paths.
+Issue text is numbers, kinds, contract ids, commit ids, script natives'
+names and our own source locations only: no log lines, game text, pictures, footage or VM paths.
 `--dry-run` prints what would be posted; `--offline` also skips reading
 GitHub.
 

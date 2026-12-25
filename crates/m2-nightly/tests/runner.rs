@@ -75,6 +75,30 @@ fn a_night_of_fakes_is_judged_and_written() {
 }
 
 #[test]
+fn an_alarm_leaves_the_pass_and_a_hung_quit_is_stopped_early() {
+    let mut cfg = config("alarm", &["FakeAlarm", "FakeQuit"]);
+    cfg.thresholds.hang_seconds = 50.0;
+    cfg.thresholds.quit_seconds = 2.0;
+    let n = run_night(&cfg).expect("night");
+    // Completed: it counts as a pass, and its alarm is still filed.
+    let alarm = &n.results[0];
+    assert_eq!(alarm.outcome, Outcome::Pass);
+    assert_eq!(alarm.issue_kinds, vec![Kind::ThrowCheck]);
+    let filed = m2_nightly::issues::breaks(&n);
+    assert!(filed.iter().any(|b| b.contract == "FakeAlarm"));
+    let report = std::fs::read_to_string(cfg.out.join("report.md")).unwrap();
+    assert!(
+        report.contains("FakeAlarm pass, ALARM throw-check@2s"),
+        "{report}"
+    );
+    let quit = &n.results[1];
+    assert_eq!(quit.exit.killed, Some(Killed::Hang));
+    assert_eq!(quit.issue_kinds, vec![Kind::QuitHung]);
+    assert!(quit.exit.wall_seconds < 40.0);
+    let _ = std::fs::remove_dir_all(cfg.out.parent().unwrap());
+}
+
+#[test]
 fn a_held_lock_skips_the_night_at_its_deadline() {
     let mut cfg = config("held", &["FakePass"]);
     std::fs::create_dir_all(cfg.lock.parent().unwrap()).unwrap();

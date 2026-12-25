@@ -7338,6 +7338,11 @@ fn mission_for_screenshot(
                             "autoplay: at the transit map, of {} zones she picks option {pick}",
                             map.zones.len()
                         );
+                        if !gamehud::draws_box("Transit") {
+                            eprintln!(
+                                "autoplay: only autoplay answers this Transit box: the HUD can't draw it"
+                            );
+                        }
                         link.hud_choice(map.seq, pick);
                         transit_up = 0.0;
                     }
@@ -18887,6 +18892,55 @@ mod tests {
         assert!(audio.out.with(|m| m.is_playing(voice)));
         audio.run_silent(0.06);
         assert!(!audio.out.with(|m| m.is_playing(voice)));
+    }
+
+    /// What `--sound`'s mixing costs a nightly run
+    /// (docs/nightly-autoplay.md): 300 s of play in ticks of 1/60 s, told
+    /// for the 1500 s a run plays at most, at several counts of sounds at
+    /// once, 64 the most the mixer plays ([`m2_engine::audio::WAVES`]).
+    #[test]
+    #[ignore = "a measurement: run it in release with --nocapture"]
+    fn what_mixing_a_nightly_runs_sound_costs() {
+        use m2_math::glam::Vec3;
+        for (voices, reverb) in [(0, false), (8, true), (24, true), (64, true)] {
+            let mut audio = sound::GameAudio::silent(None);
+            audio.out.with(|m| {
+                if reverb {
+                    m.set_reverb(Some(
+                        m2_engine::reverb::ReverbPreset::city_light_reflections(),
+                    ));
+                }
+                for i in 0..voices {
+                    let samples: Vec<i16> = (0..88_200u32)
+                        .map(|s| (s.wrapping_mul(7919 + i) % 2000) as i16 - 1000)
+                        .collect();
+                    let sound = m2_engine::SoundBuffer {
+                        hash: i,
+                        channels: 2,
+                        rate: 44_100,
+                        samples: samples.into(),
+                    };
+                    m.play(m2_engine::Play {
+                        looping: true,
+                        gain: 0.05,
+                        ..m2_engine::Play::at(sound, Vec3::new(1.0 + i as f32 * 0.1, 0.0, 0.0))
+                    });
+                }
+            });
+            let tick = TICK.as_secs_f32();
+            let ticks = (300.0 / tick).round() as u32;
+            let since = Instant::now();
+            for _ in 0..ticks {
+                audio.run_silent(tick);
+            }
+            let took = since.elapsed().as_secs_f64();
+            let still = audio.out.with(|m| m.voice_count());
+            println!(
+                "{voices} sounds ({still} at the end), reverb {reverb}: {:.1} s for 1500 s of play, {:.3} ms a tick",
+                took * 5.0,
+                took * 1000.0 / f64::from(ticks)
+            );
+        }
     }
 
     #[test]

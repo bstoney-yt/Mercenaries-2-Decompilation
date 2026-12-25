@@ -151,6 +151,12 @@ struct Around<'a> {
 }
 
 impl Traffic {
+    /// A load begins ([`crate::game::Game::reset_for_load`]): the log says
+    /// again where each spawner stands ([`SpawnLog::tell_again`]).
+    pub fn tell_again(&mut self) {
+        self.log.tell_again();
+    }
+
     /// Whether a vehicle placed for `entity` is traffic.
     pub fn owns(&self, entity: u32) -> bool {
         self.points.contains_key(&entity)
@@ -1280,6 +1286,30 @@ mod tests {
         let why = |e| town.traffic.log.of(e).unwrap().2;
         assert_eq!(why(101), "held off by its data or the scripts");
         assert_eq!(why(105), "no room among the live spawners");
+    }
+
+    // The nightly's `traffic-no-room` alarm reads this very line
+    // (crates/m2-nightly/src/alarms.rs, `spawner_stands`) and starts its
+    // time afresh at a load: one still starved after it says so again.
+    #[test]
+    fn a_starved_spawner_is_told_of_again_after_a_load() {
+        let mut town = Town::new([gun_truck(0x1a, 0.0)]);
+        town.look(0.0, 2, &[], [100, 0, 0, 0]);
+        let starved = "spawner vehicle 0x1a (Roadblock): keeps 1, asked for 0, made 0: \
+                       no room among the live spawners";
+        assert_eq!(town.traffic.log.report("vehicle", 10.0)[0], starved);
+        town.look(0.0, 2, &[], [100, 0, 0, 0]);
+        assert!(town.traffic.log.report("vehicle", 10.0).is_empty());
+
+        let mut backend = m2_render::NullBackend::new();
+        let scene = crate::scene::Scene::new(&mut backend).unwrap();
+        let camera = crate::camera::FlyCamera::looking_at(Vec3::Y, Vec3::ZERO);
+        let mut game = crate::game::Game::new(scene, camera);
+        std::mem::swap(&mut game.traffic, &mut town.traffic);
+        game.reset_for_load();
+        std::mem::swap(&mut game.traffic, &mut town.traffic);
+        town.look(0.0, 2, &[], [100, 0, 0, 0]);
+        assert_eq!(town.traffic.log.report("vehicle", 10.0)[0], starved);
     }
 
     // She boards a spawner's vehicle and stays by it: at most one more is

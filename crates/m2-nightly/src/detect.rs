@@ -52,6 +52,32 @@ pub enum Kind {
     /// 360's, 0x822AFA18).
     /// m2-alpha's `delivery: ... lets go ...` lines. Always its own issue.
     DeliveryMissed,
+    /// A quit to the front end that never finished: the log stops after it
+    /// while the process runs on.
+    QuitHung,
+    /// A voice line in no voice set or bank read: not heard.
+    VoiceMissing,
+    /// A throw whose item was not in her hand as it should be.
+    ThrowCheck,
+    /// A box of the scripts that only autoplay answers: the HUD never draws
+    /// it, so a player is stuck at it.
+    UndrawnBox,
+    /// Support calls refused for no reason the log shows.
+    SupportRefused,
+    /// A traffic spawner that keeps finding no room.
+    TrafficNoRoom,
+    /// The vehicle count climbs and never falls.
+    VehicleClimb,
+    /// One traffic spawner placing vehicle after vehicle.
+    SpawnerRunaway,
+    /// The audio mix stays over full scale.
+    MixClipping,
+    /// A character of a scene who is never drawn.
+    UndrawnCharacter,
+    /// A native not known to be unported, called for a scene.
+    NewUnportedNative,
+    /// She died and the scripts did not revive her.
+    NoRevive,
     /// The run went past its wall-clock limit and was stopped.
     Timeout,
     /// The run ended without the contract completed (and nothing above
@@ -60,7 +86,7 @@ pub enum Kind {
 }
 
 impl Kind {
-    pub const ALL: [Kind; 12] = [
+    pub const ALL: [Kind; 24] = [
         Kind::Panic,
         Kind::Crash,
         Kind::Error,
@@ -71,6 +97,18 @@ impl Kind {
         Kind::Stuck,
         Kind::FpsCliff,
         Kind::DeliveryMissed,
+        Kind::QuitHung,
+        Kind::VoiceMissing,
+        Kind::ThrowCheck,
+        Kind::UndrawnBox,
+        Kind::SupportRefused,
+        Kind::TrafficNoRoom,
+        Kind::VehicleClimb,
+        Kind::SpawnerRunaway,
+        Kind::MixClipping,
+        Kind::UndrawnCharacter,
+        Kind::NewUnportedNative,
+        Kind::NoRevive,
         Kind::Timeout,
         Kind::NotCompleted,
     ];
@@ -88,6 +126,18 @@ impl Kind {
             Kind::Stuck => "stuck",
             Kind::FpsCliff => "fps-cliff",
             Kind::DeliveryMissed => "delivery-missed",
+            Kind::QuitHung => "quit-hung",
+            Kind::VoiceMissing => "voice-missing",
+            Kind::ThrowCheck => "throw-check",
+            Kind::UndrawnBox => "undrawn-box",
+            Kind::SupportRefused => "support-refused",
+            Kind::TrafficNoRoom => "traffic-no-room",
+            Kind::VehicleClimb => "vehicle-climb",
+            Kind::SpawnerRunaway => "spawner-runaway",
+            Kind::MixClipping => "mix-clipping",
+            Kind::UndrawnCharacter => "undrawn-character",
+            Kind::NewUnportedNative => "new-unported-native",
+            Kind::NoRevive => "no-revive",
             Kind::Timeout => "timeout",
             Kind::NotCompleted => "not-completed",
         }
@@ -109,6 +159,26 @@ impl Kind {
                 | Kind::RetryFailed
                 | Kind::ContractCancelled
                 | Kind::Stuck
+                | Kind::QuitHung
+        )
+    }
+
+    /// A log alarm ([`crate::alarms`]): a fault to file an issue for that
+    /// says nothing of whether the contract can be completed.
+    pub fn is_alarm(self) -> bool {
+        matches!(
+            self,
+            Kind::VoiceMissing
+                | Kind::ThrowCheck
+                | Kind::UndrawnBox
+                | Kind::SupportRefused
+                | Kind::TrafficNoRoom
+                | Kind::VehicleClimb
+                | Kind::SpawnerRunaway
+                | Kind::MixClipping
+                | Kind::UndrawnCharacter
+                | Kind::NewUnportedNative
+                | Kind::NoRevive
         )
     }
 }
@@ -120,7 +190,8 @@ pub struct Failure {
     /// Seconds of play where it began, when the log says.
     pub at: Option<f64>,
     /// Numbers and our own code locations only (it goes into issues):
-    /// never game text, log lines or paths on the VM.
+    /// never game text, log lines or paths on the VM. The one name it may
+    /// hold is a script native's (docs/fidelity/lua-natives.md).
     pub detail: String,
 }
 
@@ -169,6 +240,51 @@ pub struct Thresholds {
     pub slow_lines: usize,
     /// The run's `--mission-seconds`, to tell the time limit apart.
     pub mission_seconds: f64,
+    /// Wall seconds with no log output after a quit to the front end before
+    /// it counts as hung (quits that worked took up to 14 s).
+    pub quit_seconds: f64,
+    /// Voice lines not found that make an alarm: one is one not heard.
+    pub voice_lines: usize,
+    /// Seconds of play before a voice bank is read in which a line not found
+    /// is put down to the bank still loading, in the same world.
+    pub voice_bank_seconds: f64,
+    /// `throw-check: FAIL` lines that make an alarm.
+    pub throw_fails: usize,
+    /// Boxes the HUD can't draw that make an alarm: one stops a player.
+    pub undrawn_boxes: usize,
+    /// Support calls refused, helicopter in and cost in hand, that make an
+    /// alarm.
+    pub refused_calls: usize,
+    /// Seconds of play a delivery helicopter counts as out at most: its
+    /// delivery's own 180 s and its way home. One shot down never says it
+    /// has gone.
+    pub helicopter_seconds: f64,
+    /// Seconds of play after a call the scripts took in which another's
+    /// refusal is normal: its helicopter is not in the log yet.
+    pub call_seconds: f64,
+    /// `no room` lines of one spawner within [`Self::no_room_seconds`] of
+    /// play that make an alarm.
+    pub no_room_lines: usize,
+    pub no_room_seconds: f64,
+    /// Seconds of play one spawner may stand at `no room`, where the log
+    /// tells its reason only as it changes, before it makes an alarm.
+    pub no_room_standing_seconds: f64,
+    /// Vehicles a climb of the count must reach ...
+    pub vehicle_ceiling: u32,
+    /// ... and gain, from where it began, to make an alarm.
+    pub vehicle_climb: u32,
+    /// A fall of the count by more than this ends its climb.
+    pub vehicle_fall: u32,
+    /// More vehicles than this from one spawner within
+    /// [`Self::spawner_seconds`] of play make an alarm.
+    pub spawner_vehicles: usize,
+    pub spawner_seconds: f64,
+    /// Sound lines in a row with the mix's peak over 1.0 that make an alarm.
+    pub loud_lines: usize,
+    /// Clips in a row asked of one character not drawn that make an alarm.
+    pub undrawn_clips: usize,
+    /// Seconds of play from a new unported native to a scene it counts for.
+    pub native_scene_seconds: f64,
 }
 
 impl Default for Thresholds {
@@ -181,6 +297,25 @@ impl Default for Thresholds {
             fps_floor: 15.0,
             slow_lines: 3,
             mission_seconds: 1500.0,
+            quit_seconds: 60.0,
+            voice_lines: 1,
+            voice_bank_seconds: 10.0,
+            throw_fails: 1,
+            undrawn_boxes: 1,
+            refused_calls: 2,
+            helicopter_seconds: 300.0,
+            call_seconds: 30.0,
+            no_room_lines: 6,
+            no_room_seconds: 600.0,
+            no_room_standing_seconds: 300.0,
+            vehicle_ceiling: 100,
+            vehicle_climb: 60,
+            vehicle_fall: 10,
+            spawner_vehicles: 3,
+            spawner_seconds: 60.0,
+            loud_lines: 5,
+            undrawn_clips: 4,
+            native_scene_seconds: 60.0,
         }
     }
 }
@@ -201,7 +336,7 @@ pub struct Analysis {
 }
 
 /// `autoplay <t> s: <body>`.
-fn autoplay_line(line: &str) -> Option<(f64, &str)> {
+pub(crate) fn autoplay_line(line: &str) -> Option<(f64, &str)> {
     let rest = line.strip_prefix("autoplay ")?;
     let (num, after) = rest.split_once(' ')?;
     let t = num.parse::<f64>().ok()?;
@@ -248,7 +383,7 @@ fn triple(s: &str) -> Option<[f64; 3]> {
     it.next().is_none().then_some(p)
 }
 
-fn between<'a>(s: &'a str, start: &str, end: &str) -> Option<&'a str> {
+pub(crate) fn between<'a>(s: &'a str, start: &str, end: &str) -> Option<&'a str> {
     let i = s.find(start)? + start.len();
     let rest = &s[i..];
     Some(&rest[..rest.find(end)?])
@@ -454,8 +589,23 @@ pub fn analyse(log: &str, exit: &Exit, th: &Thresholds) -> Analysis {
         });
     }
 
+    // A quit under way as the log ends: a fault unless the process ended
+    // by itself. With no exit known (a player's log) the log's word stands:
+    // a quit that finishes says so.
+    let quit = crate::alarms::quit_pending(log).filter(|_| exit.code.is_none());
+    if let Some(at) = quit {
+        failures.push(Failure {
+            kind: Kind::QuitHung,
+            at: at.0,
+            detail: format!(
+                "a quit to the front end never finished: the log stops after it, {}",
+                crate::alarms::place(at)
+            ),
+        });
+    }
+
     match killed {
-        Some(Killed::Hang) => failures.push(Failure {
+        Some(Killed::Hang) if quit.is_none() => failures.push(Failure {
             kind: Kind::Hang,
             at: Some(summary.last_time),
             detail: format!(
@@ -514,6 +664,8 @@ pub fn analyse(log: &str, exit: &Exit, th: &Thresholds) -> Analysis {
             ),
         });
     }
+
+    failures.extend(crate::alarms::scan(log, th));
 
     let completed = !summary.completed.is_empty();
 
@@ -667,7 +819,8 @@ pub fn analyse(log: &str, exit: &Exit, th: &Thresholds) -> Analysis {
 /// `not-completed` and `timeout` are dropped then; `timeout` stands for
 /// `not-completed` too. A stretch stuck that began at or after the
 /// contract was cancelled is that cancel's doing, so `stuck` is dropped
-/// then. FPS cliffs always stand on their own.
+/// then. FPS cliffs, missed deliveries and the log alarms
+/// ([`Kind::is_alarm`]) always stand on their own.
 pub fn issue_kinds(failures: &[Failure]) -> Vec<Kind> {
     let first = |k: Kind| failures.iter().find(|f| f.kind == k).and_then(|f| f.at);
     let cancelled = first(Kind::ContractCancelled).or(first(Kind::RetryFailed));
