@@ -2285,23 +2285,15 @@ impl Mission {
     }
 
     fn gate_line(&self, gate: u32, how: AtGate) -> String {
-        let (name, faction, health, most, invincible, ride, places) = {
+        let (name, faction, health, most, invincible, ride, places, known) = {
             let w = self.world.borrow();
             let Some(o) = w.objects.get(&gate) else {
                 return format!("gate {gate:#x}: gone");
             };
-            let faction_of = |o: &Object| {
-                let labels: Vec<u32> = (o.labels().iter().map(|l| name_hash(l)))
-                    .chain(o.label_hashes().iter().copied())
-                    .collect();
-                GATE_FACTIONS
-                    .iter()
-                    .find(|(label, _)| labels.contains(&name_hash(label)))
-            };
             // What she rides, and how her disguise in it stands.
             let ride = how.riding.map(|v| {
                 let (name, faction) = w.objects.get(&v).map_or(("gone", None), |v| {
-                    (v.name.as_str(), faction_of(v).map(|f| f.0))
+                    (v.name.as_str(), gate_faction(v).map(|f| f.0))
                 });
                 let level = w.disguise.map_or(0.0, |d| d.0);
                 format!(
@@ -2324,18 +2316,21 @@ impl Mission {
                 .unwrap_or_default();
             (
                 o.name.clone(),
-                faction_of(o).copied(),
+                gate_faction(o),
                 o.health,
                 o.max_health,
                 invincible,
                 ride.unwrap_or_default(),
                 places,
+                w.disguised_for_gate(gate),
             )
         };
-        let how = match (how.riding.is_some(), how.heard, how.disguised) {
+        let how = match (how.riding.is_some(), how.heard, known) {
             (false, ..) => "on foot",
             (true, true, _) => "in a vehicle, honk heard",
-            (true, false, true) => "in a vehicle, disguised (the gate sees her without a honk)",
+            (true, false, true) => {
+                "in a vehicle, disguised as its faction (the gate sees her without a honk)"
+            }
             (true, false, false) => "in a vehicle, no honk heard (the gate does not see her)",
         };
         let layer = (self.layers.iter())
@@ -4060,9 +4055,9 @@ fn seat_crew(
 /// `_TestAttitude`, `_EvaluateCandidates`, `LockGate`), and shut as the
 /// last goes 40 m off. Opening, a soldier of its faction within 25 m
 /// says his `GateYes01` line. In a vehicle the port tells it of her only
-/// after she honks ([`crate::api::ScriptWorld::honk_heard`]) or while her
-/// disguise holds, which a honk would end; on foot, where she has no horn,
-/// always (inferred, [`crate::events::World::unheard_at_gate`]).
+/// after she honks ([`crate::api::ScriptWorld::honk_heard`]) or while she
+/// is disguised as its faction, which a honk would end; on foot, where she
+/// has no horn, always (inferred, [`crate::events::World::unheard_at_gate`]).
 ///
 /// `Munitions` is the script of the munitions, cash and fuel lying about
 /// (the `Munitions (...)` templates, 0xf71e9491): near one she is
@@ -4377,6 +4372,15 @@ const GATE_FACTIONS: [(&str, Option<&str>); 6] = [
     ("Pirate", Some("Pir")),
     ("VZ", Some("Vza")),
 ];
+
+/// The faction of a gate or vehicle by its labels, as [`GATE_FACTIONS`]
+/// has it.
+pub(crate) fn gate_faction(o: &Object) -> Option<(&'static str, Option<&'static str>)> {
+    let labels = o.all_labels();
+    (GATE_FACTIONS.iter())
+        .find(|(label, _)| labels.contains(&name_hash(label)))
+        .copied()
+}
 
 /// `friendlygate`'s module hash.
 pub const FRIENDLY_GATE: u32 = 0x6d4f_9301;
@@ -6197,7 +6201,8 @@ mod tests {
         // stands, and comes again as that changes.
         {
             let mut w = m.world.borrow_mut();
-            w.insert(50, Object::new("vz_jeep", [0.0; 3]).with_labels(["VZ"]));
+            w.insert(50, Object::new("oc_jeep", [0.0; 3]).with_labels(["OC"]));
+            w.insert(51, Object::new("vz_jeep", [0.0; 3]).with_labels(["VZ"]));
             *w.objects.get_mut(&PLAYER).unwrap().vehicle = Some(50);
             w.disguise = Some((60.0, false));
         }
@@ -6205,7 +6210,7 @@ mod tests {
         assert_eq!(off.len(), 1, "{off:?}");
         assert!(off[0].contains("the gate does not see her"), "{}", off[0]);
         assert!(
-            off[0].contains("her vehicle vz_jeep, faction VZ, disguise off at 60"),
+            off[0].contains("her vehicle oc_jeep, faction OC, disguise off at 60"),
             "{}",
             off[0]
         );
@@ -6214,6 +6219,16 @@ mod tests {
         assert_eq!(on.len(), 1, "{on:?}");
         assert!(on[0].contains("sees her without a honk"), "{}", on[0]);
         assert!(gate_lines(&mut m).is_empty());
+        // In another faction's, the disguise is nothing to this gate.
+        *(m.world.borrow_mut().objects.get_mut(&PLAYER).unwrap()).vehicle = Some(51);
+        let other = gate_lines(&mut m);
+        assert_eq!(other.len(), 1, "{other:?}");
+        assert!(other[0].contains("does not see her"), "{}", other[0]);
+        assert!(
+            other[0].contains("faction VZ, disguise holds"),
+            "{}",
+            other[0]
+        );
     }
 
     #[test]

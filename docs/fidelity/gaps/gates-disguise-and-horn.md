@@ -31,8 +31,14 @@ PMC's, whom this gate's faction is Hostile to.
 
 ## What changed
 
-- **A driver whose disguise holds is seen without a honk.** Inferred, from
-  the recovered parts above. The script still decides whether to open.
+- **A driver disguised as the gate's own faction is seen without a honk.**
+  Inferred, from the recovered parts above. The script still decides whether
+  to open.
+- **Disguised as another faction, the driver must still honk**, as before.
+  Without the horn filter the 360's test would show the script that driver
+  too. But the script would judge them as that faction, and might not judge
+  them again when a honk makes them the PMC's, so a gate friendly to the PMC
+  could stay shut. The port's choice, Inferred, until the script is read.
 - **Unchanged:** the horn drops the disguise (Recovered code). An
   undisguised driver must still honk (Inferred, from the text). On foot no
   horn is asked (Inferred, #1703).
