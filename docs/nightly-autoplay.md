@@ -80,7 +80,7 @@ first seen. Every limit is invented, a first guess from the logs of the
 
 | kind | from | limit, and what is normal |
 |---|---|---|
-| `voice-missing` | `voice: line .. is in no voice set or bank read` | 1 line: one line is one not heard. Not counted when a `voice bank: .. read:` line follows within 10 s of play: that bank was still loading (it is read on a thread by the wall clock, and an offscreen run plays faster). Needs `--sound` |
+| `voice-missing` | `voice: line .. is in no voice set or bank read` | 1 line: one line is one not heard. Not counted when a `voice bank: .. read:` line follows 0 to 10 s of play after it: that bank was still loading (it is read on a thread by the wall clock, and an offscreen run plays faster). A miss before the log tells any time is excused only by a bank also read before then; one before play starts again (a `start again:` line, or the time going back) is never excused by a bank read after. Needs `--sound` |
 | `throw-check` | `throw-check: FAIL` | 1 throw |
 | `undrawn-box` | `autoplay: only autoplay answers this .. box`, or `hud: dialog box .. the HUD has no dialog box` | 1 box: a player is stuck at it. The first line is only printed while `gamehud::draws_box` finds no way to draw that kind of box; draw it some other way and that function has to say so |
 | `support-refused` | `mission: she calls in ..: false`, `mission: support .. called in: false` | 2 refusals. Not counted: with a delivery helicopter out (from `flies its helicopter by its AI pilot` to `flies out of sight on its way home`, 300 s at most), within 30 s of a call that was taken, or where the line shows she can't pay |

@@ -51,8 +51,14 @@ struct Clock {
 }
 
 impl Clock {
-    /// Reads `line`; whether play began again (the time went back).
+    /// Reads `line`; whether play began again: the time went back, or a
+    /// `start again:` line (crates/m2-alpha/src/main.rs), after which no
+    /// time is known until the new world tells one.
     fn read(&mut self, line: &str) -> bool {
+        if line.starts_with("start again: ") {
+            self.now = None;
+            return true;
+        }
         let told = if let Some((t, _)) = autoplay_line(line) {
             self.autoplay = true;
             Some(t)
@@ -205,8 +211,10 @@ pub fn scan(log: &str, th: &Thresholds) -> Vec<Failure> {
 
     let mut clock = Clock::default();
 
-    // Voice lines not found, each until a bank read soon after excuses it.
+    // Voice lines not found: those a bank read soon after may yet excuse,
+    // and those of the worlds before this one, which none can.
     let mut missed: Vec<Place> = Vec::new();
+    let mut voices = Seen::default();
     let mut throws = Seen::default();
     let mut boxes = Seen::default();
     let mut refused = Seen::default();
@@ -234,7 +242,10 @@ pub fn scan(log: &str, th: &Thresholds) -> Vec<Failure> {
         let now = clock.now;
         let at: Place = (now, i + 1);
         let new_world = line.starts_with("start again: ");
-        if restarted || new_world || line.starts_with("load reset") {
+        if restarted {
+            missed.drain(..).for_each(|m| voices.add(m));
+        }
+        if restarted || line.starts_with("load reset") {
             placed = Window::default();
             no_room = Window::default();
             helicopters.clear();
@@ -258,10 +269,16 @@ pub fn scan(log: &str, th: &Thresholds) -> Vec<Failure> {
             }
         // A bank is read on a thread of its own, by the wall clock, while an
         // offscreen run plays faster: a line asked for meanwhile is the
-        // run's haste. crates/m2-alpha/src/sound.rs, `voice_bank`.
+        // run's haste. A line asked for before the log told any time is
+        // excused only by a bank read before it did.
+        // crates/m2-alpha/src/sound.rs, `voice_bank`.
         } else if line.starts_with("voice bank: ") {
             if line.contains(" read: ") {
-                missed.retain(|m| !since(m.0, th.voice_bank_seconds));
+                missed.retain(|m| match (m.0, now) {
+                    (Some(t), Some(n)) => !(0.0..=th.voice_bank_seconds).contains(&(n - t)),
+                    (None, None) => false,
+                    _ => true,
+                });
             }
         // crates/m2-alpha/src/combat.rs, `ThrowWatch::line`.
         } else if line.starts_with("throw-check: FAIL") {
@@ -427,10 +444,7 @@ pub fn scan(log: &str, th: &Thresholds) -> Vec<Failure> {
         }
     }
 
-    let mut voices = Seen::default();
-    for at in missed {
-        voices.add(at);
-    }
+    missed.into_iter().for_each(|m| voices.add(m));
     let mut counted = |kind, seen: &Seen, limit: usize, what: &str| {
         if let Some(first) = seen.first.filter(|_| seen.count >= limit.max(1)) {
             raise(
