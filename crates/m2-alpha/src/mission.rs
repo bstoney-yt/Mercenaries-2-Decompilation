@@ -178,6 +178,9 @@ pub struct MissionView {
     /// Whether she is trespassing in a faction's zone, and whose (`"Vz"`),
     /// as the zone's script last told the HUD (see [`TRESPASS`]).
     pub trespass: Trespass,
+    /// The faction of the vehicle she rides, as the scripts have it: its
+    /// template's guid. `None` on foot, and in a civilian's or the PMC's.
+    pub vehicle_faction: Option<u32>,
     /// Whether vehicle disguises work, as the scripts set it.
     pub vehicle_disguise: bool,
     /// Her disguise while one holds: how much is left and whether it holds.
@@ -1529,6 +1532,8 @@ pub struct MissionLink {
     unmarked: Vec<u32>,
     unmarked_for: f32,
     vehicles: Fleet,
+    /// The faction of the vehicle she rides ([`MissionView::vehicle_faction`]).
+    vehicle_faction: Option<&'static str>,
     /// Seconds she has been out of her vehicle with followers aboard
     /// ([`ride_along`]).
     out_for: f32,
@@ -1791,6 +1796,7 @@ impl MissionLink {
             unmarked: Vec::new(),
             unmarked_for: 0.0,
             vehicles: Fleet::default(),
+            vehicle_faction: None,
             out_for: 0.0,
             squads: None,
             pursuit_counts: None,
@@ -3789,6 +3795,7 @@ impl MissionLink {
         }
         let riding = game.scene.player.as_ref().and_then(|p| p.driving);
         let faction = riding.and_then(|_| vehicle_faction(mission));
+        self.vehicle_faction = faction;
         let her = game.scene.player.as_ref().map(|p| p.character.position);
         let car = riding.and_then(|i| game.scene.vehicles.get(i));
         let scale = car.and_then(|v| v.spec.tuning.disguise);
@@ -7037,6 +7044,7 @@ impl MissionLink {
             hud_calls: hud_calls(mission.lua()),
             pda_objectives: hud.mission.clone(),
             trespass: trespass(mission.lua()),
+            vehicle_faction: self.vehicle_faction.map(crate::npc::faction_guid),
             vehicle_disguise: w.vehicle_disguise,
             disguise: w.disguise,
             pickup_markers: hud.pickup_markers,
