@@ -911,10 +911,10 @@ pub struct HudState {
     /// Its cannon's shells, when they run out: left, and how many it
     /// carries (the AMX-30's 40, counted down in the gun box).
     pub cannon: Option<(u32, u32)>,
-    /// Its machine gun, while she has it chosen (the weapon switch, as
-    /// the game's tank controls have it): its `WeaponUI`, the rounds left
-    /// and how many it carries.
-    pub machine_gun: Option<(m2_engine::weapons::GunUi, u32, u32)>,
+    /// The weapon her seat fires, other than a tank's cannon: a tank's
+    /// machine gun while she has it chosen, a helicopter's guns or rocket
+    /// pods, a gunner's gun ([`seat_gun`]).
+    pub seat_gun: Option<SeatGun>,
     /// Which way the camera that draws the frame looks, degrees, growing
     /// as it turns left (`Player.GetCameraXZHeading`): hers in play, on
     /// foot or driving ([`crate::game::Game::view_heading`]). The radar's
@@ -1291,13 +1291,13 @@ impl HudState {
                 .and_then(|v| Some((v.rounds()?, v.spec.tuning.gun?.rounds))),
             // Elsewhere, her seat's own weapon's (the 360's HUD counts the
             // weapon her seat fires, in any seat: `EvGuiAmmo_Test`
-            // 0x8234D030), shown in the machine gun's place.
-            machine_gun: vehicle
-                .and_then(|v| match (game.combat.seat, game.combat.vehicle_gun) {
-                    (0, 1) if v.spec.cannon() => v.machine_gun(),
-                    (seat, gun) => v.seat_rounds(seat, gun),
-                })
-                .and_then(|(w, left)| Some((w.ui?, left, w.clip))),
+            // 0x8234D030).
+            seat_gun: vehicle.and_then(|v| {
+                let cones = game.scene.arms().map(|a| &a.lock_cones);
+                let gun = seat_gun(v, game.combat.seat, game.combat.vehicle_gun)?;
+                let cone = cones.and_then(|c| c.get(&gun.template).copied());
+                Some(SeatGun { cone, ..gun })
+            }),
             heading: game.view_heading().to_degrees(),
             target,
             position: at.map(|p| p.to_array()),
@@ -1373,6 +1373,47 @@ impl HudState {
             ..later
         };
     }
+}
+
+/// The weapon her seat in a vehicle fires, as the gun box shows it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SeatGun {
+    pub template: u32,
+    /// Its template's name, whose `LocalizedName` the box shows.
+    pub name: String,
+    /// Its `WeaponUI`: `None` where its template has none.
+    pub ui: Option<m2_engine::weapons::GunUi>,
+    /// The rounds the box counts.
+    pub left: u32,
+    /// Its lock cone, degrees, if it homes.
+    pub cone: Option<f32>,
+}
+
+/// The weapon vehicle `v`'s armed seat `seat` fires with the switch at
+/// `switch`. `None`: a tank's cannon (which the HUD shows from
+/// [`HudState::cannon`]), or a seat that fires nothing.
+///
+/// From the 360 code: in a seat the HUD takes the seat's weapon for the
+/// drawn one, whatever it fires (`EvGuiWeaponEquipped_Test` 0x8234F338,
+/// `Inventory_GetVehicleWeapon` 0x8228EAE8), and counts its clip and those
+/// of the weapons linked to it (0x8234D030). The port's launchers never
+/// run out ([`m2_engine::weapons::counts_rounds`]), so theirs is shown
+/// full: every pod's clip.
+fn seat_gun(v: &crate::scene::ParkedVehicle, seat: usize, switch: usize) -> Option<SeatGun> {
+    let (w, left) = if seat == 0 && switch == 1 && v.spec.cannon() {
+        v.machine_gun()?
+    } else {
+        let m = v.seat_mount(seat, switch)?;
+        let full = || m2_engine::weapons::AiClip::size(m);
+        (&m.weapon, v.rounds_of(&m.weapon).unwrap_or_else(full))
+    };
+    Some(SeatGun {
+        template: w.template,
+        name: w.name.clone(),
+        ui: w.ui,
+        left,
+        cone: None,
+    })
 }
 
 /// The bearing of `from` seen from `at`, as `GuiPlayerReceiveDamage`
@@ -2458,6 +2499,8 @@ struct Told {
     lasing: bool,
     /// The template of the gun in her rifle's place ([`HudState::gun`]).
     gun: Option<u32>,
+    /// The template of the weapon her seat fires ([`HudState::seat_gun`]).
+    seat_gun: Option<u32>,
     ammo: Option<[i64; 5]>,
     /// The icon the explosive box was told (`Some(None)`: the grenade's).
     explosive: Option<Option<u32>>,
@@ -4496,233 +4539,8 @@ impl Thread {
             let old = std::mem::replace(&mut self.told.action, s.action.clone());
             action_message(lua, old.as_ref(), s.action.as_ref())?;
         }
-        let holding = s.support.designator.is_some();
-        // In a tank, the gun chosen: its machine gun, else its cannon.
-        let mg = s.in_vehicle && s.machine_gun.is_some();
-        let cannon = s.in_vehicle && s.cannon.is_some() && !mg;
-        // Out of a vehicle, she has her gun in hand again, and the HUD is
-        // told so as for a change of gun, and her rounds after it: the
-        // gun box (shown by `GuiWeaponEquippedUpdate`) had been shown only
-        // once, on the boat at the start, and never again on foot, as no
-        // gun was changed after (PC playtest, 2026-10-08).
-        self.told.seat(s.in_vehicle);
-        let gun = s.gun.as_ref().map(|g| g.0);
-        // A homing launcher in her hands (not the designator, nor a
-        // vehicle's gun): its reticle is the lock-on one.
-        let homing_up = s.homing.is_some() && !holding && !cannon && !mg;
-        // The laser designator in her hands: its reticle is the laser's.
-        let laser_up = s
-            .support
-            .designator
-            .as_deref()
-            .is_some_and(|d| d.contains("Laser"));
-        if self.told.weapon != Some((s.weapon, holding, cannon, mg))
-            || self.told.gun != gun
-            || self.told.homing_up != homing_up
-            || self.told.laser_up != laser_up
-        {
-            self.told.weapon = Some((s.weapon, holding, cannon, mg));
-            self.told.homing_up = homing_up;
-            self.told.laser_up = laser_up;
-            // The switch itself puts the laser's reticle back to rest.
-            self.told.lasing = false;
-            self.told.gun = gun;
-            // The gun in her rifle's place shows as its `WeaponUI` says,
-            // and the gun box names it (playtest 4: her pistol showed the
-            // carbine's picture and name, her shotgun the bullets'
-            // reticle).
-            let (rifle_icon, rifle_reticle, rifle_cross) = match &s.gun {
-                Some((_, name, ui)) => {
-                    if let Some(o) = self
-                        .mission
-                        .world()
-                        .borrow_mut()
-                        .objects
-                        .get_mut(&RIFLE_GUID)
-                    {
-                        o.name.clone_from(name);
-                    }
-                    eprintln!(
-                        "hud: the gun box shows {name} (icon {:08x}, reticle {:08x}, crosshair {})",
-                        ui.icon, ui.reticle, ui.crosshair
-                    );
-                    (by_hash(ui.icon), by_hash(ui.reticle), ui.crosshair)
-                }
-                None => {
-                    if let Some(o) = self
-                        .mission
-                        .world()
-                        .borrow_mut()
-                        .objects
-                        .get_mut(&RIFLE_GUID)
-                    {
-                        RIFLE_NAME.clone_into(&mut o.name);
-                    }
-                    (RIFLE_ICON.to_owned(), RIFLE_RETICLE.to_owned(), true)
-                }
-            };
-            let (icon, guid, reticle, crosshair) = match s.weapon {
-                Weapon::Rifle => (rifle_icon, RIFLE_GUID, rifle_reticle, rifle_cross),
-                Weapon::Rpg => (RPG_ICON.to_owned(), RPG_GUID, RPG_RETICLE.to_owned(), true),
-                Weapon::GrenadeLauncher => (
-                    LAUNCHER_ICON.to_owned(),
-                    LAUNCHER_GUID,
-                    LAUNCHER_RETICLE.to_owned(),
-                    true,
-                ),
-            };
-            // The designator up in her hands: the gun box names it; the
-            // reticle stays the gun's. In a tank, its cannon.
-            let (icon, guid, reticle, crosshair) =
-                if let Some((ui, _, _)) = s.machine_gun.filter(|_| mg) {
-                    // The tank's machine gun as its own `WeaponUI` shows it
-                    // (playtest 5: chosen, the gun box still showed the
-                    // cannon).
-                    (
-                        by_hash(ui.icon),
-                        CANNON_GUID,
-                        by_hash(ui.reticle),
-                        ui.crosshair,
-                    )
-                } else if cannon {
-                    (
-                        CANNON_ICON.to_owned(),
-                        CANNON_GUID,
-                        CANNON_RETICLE.to_owned(),
-                        false,
-                    )
-                } else if holding {
-                    (
-                        DESIGNATOR_ICON.to_owned(),
-                        DESIGNATOR_GUID,
-                        reticle,
-                        crosshair,
-                    )
-                } else {
-                    (icon, guid, reticle, crosshair)
-                };
-            // The weapon's own reticle kinds, where it has a `WeaponUI`
-            // record here: the gun in her rifle's place, a tank's machine
-            // gun.
-            let ui_kind = if let Some((ui, _, _)) = s.machine_gun.filter(|_| mg) {
-                Some((ui.reticle_type, ui.health_type))
-            } else if cannon || holding || s.weapon != Weapon::Rifle {
-                None
-            } else {
-                s.gun
-                    .as_ref()
-                    .map(|(_, _, ui)| (ui.reticle_type, ui.health_type))
-            };
-            // What `MrxGuiHudReticle.HandleReticleGunSwitchEvent` reads:
-            // without a type it leaves the reticle as it was. No target
-            // health type: that bar shows only on a target. The crosshair
-            // for every gun but the cannon (inferred, as the textures are:
-            // the tank's none is its own template's).
-            let t = table(
-                lua,
-                [
-                    ("uNewCurrentGun", Value::String(lua.create_string(&icon)?)),
-                    ("uNewCurrentGunGuid", guid_value(guid)),
-                    (
-                        "sReticleType",
-                        Value::String(lua.create_string(reticle_type(
-                            homing_up,
-                            laser_up,
-                            ui_kind.map(|k| k.0),
-                        ))?),
-                    ),
-                    (
-                        "uReticleTexture",
-                        Value::String(lua.create_string(&reticle)?),
-                    ),
-                    ("bReticleCrosshair", Value::Boolean(crosshair)),
-                ],
-            )?;
-            // The lock-on frame's size, as wide as the launcher's cone.
-            if let (Value::Table(t), Some(cone)) = (&t, s.homing_cone.filter(|_| homing_up)) {
-                let [w, h] = stinger_frame(cone, s.size[0] / s.size[1].max(1.0));
-                t.raw_set("nStingerReticleWidth", w)?;
-                t.raw_set("nStingerReticleHeight", h)?;
-            }
-            // The target-health bar's shape, sent with the record's other
-            // fields (360 0x8234F458).
-            if let (Value::Table(t), Some((_, health))) = (&t, ui_kind) {
-                t.raw_set("sReticleHealthType", health_type(health))?;
-            }
-            fire(lua, "GuiWeaponEquippedUpdate", t)?;
-        }
-        // The lock-on reticle's word, every tick while a lock is coming
-        // on a target in view (the script hides it after a tick without).
-        if let Some(Some((share, at))) = s.homing.filter(|_| homing_up) {
-            let [x, y] = stinger_place(at, s.size[0] / s.size[1].max(1.0));
-            let t = table(
-                lua,
-                [
-                    ("nPercent", Value::Number(share.into())),
-                    ("nX", Value::Number(x.into())),
-                    ("nY", Value::Number(y.into())),
-                ],
-            )?;
-            fire(lua, STINGER_UPDATE, t)?;
-        }
-        // The laser coming on and going off before its mark is made.
-        let lasing = laser_up && s.support.lasing;
-        if lasing != self.told.lasing {
-            self.told.lasing = lasing;
-            fire(lua, LASER_STATE, laser_state(lua, lasing)?)?;
-        }
-        // Her explosive, as the engine's `GuiWeaponEquippedUpdate` carries it
-        // when the equipped explosive changes (360 0x8234F458: its
-        // `WeaponUI` icon as `uNewCurrentExplosive`). Until told, the
-        // explosive box has no weapon: it never times out and stays up for
-        // good, where the footage's sits hidden till the grenades change.
-        if self.told.explosive != Some(s.explosive_icon) {
-            self.told.explosive = Some(s.explosive_icon);
-            let t = explosive_equipped(lua, s.explosive_icon)?;
-            fire(lua, "GuiWeaponEquippedUpdate", t)?;
-        }
-        // Reload or a weapon switch pressed: both ammo boxes up, as the
-        // 360's on-foot input sends it (0x824333E0: `GuiShowAmmoCounter`
-        // with `bShowGun` and `bShowExplosive` true).
-        show_counters(lua, &mut self.told.counters_shown, s.counters_shown)?;
-        if s.ammo_shown != self.told.ammo_shown {
-            self.told.ammo_shown = s.ammo_shown;
-            let t = table(
-                lua,
-                [
-                    ("bShowGun", Value::Boolean(true)),
-                    ("bShowExplosive", Value::Boolean(true)),
-                ],
-            )?;
-            fire(lua, "GuiShowAmmoCounter", t)?;
-        }
-        let ammo = ammo(
-            s.weapon,
-            s.fired,
-            s.picked,
-            (s.rifle, s.rifle_clip),
-            s.launcher,
-            match s.machine_gun {
-                Some((_, left, carried)) if mg => Some((left, carried)),
-                _ => s.cannon,
-            },
-            s.grenades,
-        );
-        if self.told.ammo != Some(ammo) {
-            self.told.ammo = Some(ammo);
-            let names = [
-                "PrimaryClipSize",
-                "PrimaryCurrentAmmo",
-                "PrimaryStoredAmmo",
-                "ExplosivesCurrentAmmo",
-                "ExplosivesStoredAmmo",
-            ];
-            let t = lua.create_table()?;
-            for (k, v) in names.iter().zip(ammo) {
-                t.raw_set(*k, v)?;
-            }
-            fire(lua, "GuiAmmoUpdate", t)?;
-        }
+        self.feed_guns(s)?;
+        let lua = self.mission.lua();
         // The reticle sits where she aims, as the game's camera tells it.
         let moved = match (self.told.reticle, s.reticle) {
             (Some(Some(a)), Some(b)) => (a[0] - b[0]).abs() + (a[1] - b[1]).abs() > RETICLE_STEP,
@@ -4825,6 +4643,271 @@ impl Thread {
                 .call::<()>((r.name.as_str(), red, green, blue, alpha, r.invert))?;
         }
         self.told.regions = Some(s.radar_regions.clone());
+        Ok(())
+    }
+
+    /// Tells the gun and explosives boxes and the reticle what she holds,
+    /// or in a vehicle what her seat fires, and the rounds of it.
+    fn feed_guns(&mut self, s: &HudState) -> mlua::Result<()> {
+        let lua = self.mission.lua();
+        let holding = s.support.designator.is_some();
+        // In a vehicle, the weapon her seat fires, else its cannon. One
+        // with no `WeaponUI` has no picture to show: her own stays.
+        let aboard = s.seat_gun.as_ref().filter(|_| s.in_vehicle);
+        let seat_gun = aboard.and_then(|g| Some((g, g.ui?)));
+        let mg = seat_gun.is_some();
+        let cannon = s.in_vehicle && s.cannon.is_some() && !mg;
+        // Out of a vehicle, she has her gun in hand again, and the HUD is
+        // told so as for a change of gun, and her rounds after it: the
+        // gun box (shown by `GuiWeaponEquippedUpdate`) had been shown only
+        // once, on the boat at the start, and never again on foot, as no
+        // gun was changed after (PC playtest, 2026-10-08).
+        self.told.seat(s.in_vehicle);
+        let gun = s.gun.as_ref().map(|g| g.0);
+        // A homing launcher in her hands (not the designator, nor a
+        // vehicle's gun): its reticle is the lock-on one.
+        let homing_up = s.homing.is_some() && !holding && !cannon && !mg;
+        // The laser designator in her hands: its reticle is the laser's.
+        let laser_up = s
+            .support
+            .designator
+            .as_deref()
+            .is_some_and(|d| d.contains("Laser"));
+        if self.told.weapon != Some((s.weapon, holding, cannon, mg))
+            || self.told.gun != gun
+            || self.told.seat_gun != aboard.map(|g| g.template)
+            || self.told.homing_up != homing_up
+            || self.told.laser_up != laser_up
+        {
+            self.told.weapon = Some((s.weapon, holding, cannon, mg));
+            self.told.homing_up = homing_up;
+            self.told.laser_up = laser_up;
+            // The switch itself puts the laser's reticle back to rest.
+            self.told.lasing = false;
+            self.told.gun = gun;
+            self.told.seat_gun = aboard.map(|g| g.template);
+            // The vehicle's gun by its own template's name; a tank's cannon
+            // has none.
+            if let Some(o) = self
+                .mission
+                .world()
+                .borrow_mut()
+                .objects
+                .get_mut(&CANNON_GUID)
+            {
+                o.name = seat_gun.map_or_else(String::new, |(g, _)| g.name.clone());
+            }
+            match aboard {
+                Some(g) if g.ui.is_some() => eprintln!(
+                    "hud: aboard, the gun box shows {} ({:08x}), {} rounds",
+                    g.name, g.template, g.left
+                ),
+                Some(g) => eprintln!(
+                    "hud: aboard, {} ({:08x}) names no WeaponUI: the gun box keeps her own gun",
+                    g.name, g.template
+                ),
+                None if cannon => eprintln!("hud: aboard, the gun box shows the cannon"),
+                None => {}
+            }
+            // The gun in her rifle's place shows as its `WeaponUI` says,
+            // and the gun box names it (playtest 4: her pistol showed the
+            // carbine's picture and name, her shotgun the bullets'
+            // reticle).
+            let (rifle_icon, rifle_reticle, rifle_cross) = match &s.gun {
+                Some((_, name, ui)) => {
+                    if let Some(o) = self
+                        .mission
+                        .world()
+                        .borrow_mut()
+                        .objects
+                        .get_mut(&RIFLE_GUID)
+                    {
+                        o.name.clone_from(name);
+                    }
+                    // Not aboard with the vehicle's gun up (play of
+                    // 2026-12-24: the log named her rifle there).
+                    if !mg && !cannon {
+                        eprintln!(
+                            "hud: the gun box shows {name} (icon {:08x}, reticle {:08x}, crosshair {})",
+                            ui.icon, ui.reticle, ui.crosshair
+                        );
+                    }
+                    (by_hash(ui.icon), by_hash(ui.reticle), ui.crosshair)
+                }
+                None => {
+                    if let Some(o) = self
+                        .mission
+                        .world()
+                        .borrow_mut()
+                        .objects
+                        .get_mut(&RIFLE_GUID)
+                    {
+                        RIFLE_NAME.clone_into(&mut o.name);
+                    }
+                    (RIFLE_ICON.to_owned(), RIFLE_RETICLE.to_owned(), true)
+                }
+            };
+            let (icon, guid, reticle, crosshair) = match s.weapon {
+                Weapon::Rifle => (rifle_icon, RIFLE_GUID, rifle_reticle, rifle_cross),
+                Weapon::Rpg => (RPG_ICON.to_owned(), RPG_GUID, RPG_RETICLE.to_owned(), true),
+                Weapon::GrenadeLauncher => (
+                    LAUNCHER_ICON.to_owned(),
+                    LAUNCHER_GUID,
+                    LAUNCHER_RETICLE.to_owned(),
+                    true,
+                ),
+            };
+            // The designator up in her hands: the gun box names it; the
+            // reticle stays the gun's. In a tank, its cannon.
+            let (icon, guid, reticle, crosshair) = if let Some((_, ui)) = seat_gun {
+                // The seat's weapon as its own `WeaponUI` shows it
+                // (playtest 5: a tank's machine gun chosen, the gun box
+                // still showed the cannon).
+                (
+                    by_hash(ui.icon),
+                    CANNON_GUID,
+                    by_hash(ui.reticle),
+                    ui.crosshair,
+                )
+            } else if cannon {
+                (
+                    CANNON_ICON.to_owned(),
+                    CANNON_GUID,
+                    CANNON_RETICLE.to_owned(),
+                    false,
+                )
+            } else if holding {
+                (
+                    DESIGNATOR_ICON.to_owned(),
+                    DESIGNATOR_GUID,
+                    reticle,
+                    crosshair,
+                )
+            } else {
+                (icon, guid, reticle, crosshair)
+            };
+            // The weapon's own reticle kinds, where it has a `WeaponUI`
+            // record here: the gun in her rifle's place, her seat's weapon.
+            let ui_kind = if let Some((_, ui)) = seat_gun {
+                Some((ui.reticle_type, ui.health_type))
+            } else if cannon || holding || s.weapon != Weapon::Rifle {
+                None
+            } else {
+                s.gun
+                    .as_ref()
+                    .map(|(_, _, ui)| (ui.reticle_type, ui.health_type))
+            };
+            // What `MrxGuiHudReticle.HandleReticleGunSwitchEvent` reads:
+            // without a type it leaves the reticle as it was. No target
+            // health type: that bar shows only on a target. The crosshair
+            // for every gun but the cannon (inferred, as the textures are:
+            // the tank's none is its own template's).
+            let t = table(
+                lua,
+                [
+                    ("uNewCurrentGun", Value::String(lua.create_string(&icon)?)),
+                    ("uNewCurrentGunGuid", guid_value(guid)),
+                    (
+                        "sReticleType",
+                        Value::String(lua.create_string(reticle_type(
+                            homing_up,
+                            laser_up,
+                            ui_kind.map(|k| k.0),
+                        ))?),
+                    ),
+                    (
+                        "uReticleTexture",
+                        Value::String(lua.create_string(&reticle)?),
+                    ),
+                    ("bReticleCrosshair", Value::Boolean(crosshair)),
+                ],
+            )?;
+            // The lock-on frame's size, as wide as the launcher's cone.
+            let cone = match seat_gun {
+                Some((g, _)) => g.cone,
+                None => s.homing_cone.filter(|_| homing_up),
+            };
+            if let (Value::Table(t), Some(cone)) = (&t, cone) {
+                let [w, h] = stinger_frame(cone, s.size[0] / s.size[1].max(1.0));
+                t.raw_set("nStingerReticleWidth", w)?;
+                t.raw_set("nStingerReticleHeight", h)?;
+            }
+            // The target-health bar's shape, sent with the record's other
+            // fields (360 0x8234F458).
+            if let (Value::Table(t), Some((_, health))) = (&t, ui_kind) {
+                t.raw_set("sReticleHealthType", health_type(health))?;
+            }
+            fire(lua, "GuiWeaponEquippedUpdate", t)?;
+        }
+        // The lock-on reticle's word, every tick while a lock is coming
+        // on a target in view (the script hides it after a tick without).
+        if let Some(Some((share, at))) = s.homing.filter(|_| homing_up) {
+            let [x, y] = stinger_place(at, s.size[0] / s.size[1].max(1.0));
+            let t = table(
+                lua,
+                [
+                    ("nPercent", Value::Number(share.into())),
+                    ("nX", Value::Number(x.into())),
+                    ("nY", Value::Number(y.into())),
+                ],
+            )?;
+            fire(lua, STINGER_UPDATE, t)?;
+        }
+        // The laser coming on and going off before its mark is made.
+        let lasing = laser_up && s.support.lasing;
+        if lasing != self.told.lasing {
+            self.told.lasing = lasing;
+            fire(lua, LASER_STATE, laser_state(lua, lasing)?)?;
+        }
+        // Her explosive, as the engine's `GuiWeaponEquippedUpdate` carries it
+        // when the equipped explosive changes (360 0x8234F458: its
+        // `WeaponUI` icon as `uNewCurrentExplosive`). Until told, the
+        // explosive box has no weapon: it never times out and stays up for
+        // good, where the footage's sits hidden till the grenades change.
+        if self.told.explosive != Some(s.explosive_icon) {
+            self.told.explosive = Some(s.explosive_icon);
+            let t = explosive_equipped(lua, s.explosive_icon)?;
+            fire(lua, "GuiWeaponEquippedUpdate", t)?;
+        }
+        // Reload or a weapon switch pressed: both ammo boxes up, as the
+        // 360's on-foot input sends it (0x824333E0: `GuiShowAmmoCounter`
+        // with `bShowGun` and `bShowExplosive` true).
+        show_counters(lua, &mut self.told.counters_shown, s.counters_shown)?;
+        if s.ammo_shown != self.told.ammo_shown {
+            self.told.ammo_shown = s.ammo_shown;
+            let t = table(
+                lua,
+                [
+                    ("bShowGun", Value::Boolean(true)),
+                    ("bShowExplosive", Value::Boolean(true)),
+                ],
+            )?;
+            fire(lua, "GuiShowAmmoCounter", t)?;
+        }
+        let ammo = ammo(
+            s.weapon,
+            s.fired,
+            s.picked,
+            (s.rifle, s.rifle_clip),
+            s.launcher,
+            seat_gun.map(|(g, _)| g.left).or(s.cannon.map(|c| c.0)),
+            s.grenades,
+        );
+        if self.told.ammo != Some(ammo) {
+            self.told.ammo = Some(ammo);
+            let names = [
+                "PrimaryClipSize",
+                "PrimaryCurrentAmmo",
+                "PrimaryStoredAmmo",
+                "ExplosivesCurrentAmmo",
+                "ExplosivesStoredAmmo",
+            ];
+            let t = lua.create_table()?;
+            for (k, v) in names.iter().zip(ammo) {
+                t.raw_set(*k, v)?;
+            }
+            fire(lua, "GuiAmmoUpdate", t)?;
+        }
         Ok(())
     }
 
@@ -5462,7 +5545,7 @@ fn probe_line(
 /// flashes red, playtest 5). Rockets picked up add to their store; they count
 /// down from that and, run out, start again full. The grenade launcher's
 /// are its own (`launcher`: in the clip, stored). In
-/// a vehicle whose cannon runs out, its shells (`cannon`: left, carried)
+/// a vehicle, the rounds of its cannon or of her seat's weapon (`aboard`)
 /// count down alone: no clip (0) and no store (-1), as the engine sends a
 /// gun without either, for which the gun box shows the one number (its
 /// `Unreloadable Ammo`, as the footage's "40").
@@ -5472,10 +5555,10 @@ fn ammo(
     picked: Picked,
     (rifle, rifle_clip): (Rounds, u32),
     launcher: Option<Rounds>,
-    cannon: Option<(u32, u32)>,
+    aboard: Option<u32>,
     grenades: u32,
 ) -> [i64; 5] {
-    if let Some((left, _)) = cannon {
+    if let Some(left) = aboard {
         return [0, i64::from(left), -1, i64::from(grenades), 0];
     }
     let ammo = match weapon {
@@ -7417,7 +7500,7 @@ mod tests {
                 none,
                 (full, RIFLE_CLIP),
                 None,
-                Some((37, 40)),
+                Some(37),
                 0
             )[..3],
             [0, 37, -1]
@@ -7814,6 +7897,80 @@ mod tests {
             .unwrap();
         hud.frame(&cleared);
         assert_eq!(hud.gps.dest(), None);
+    }
+
+    /// #1747: aboard a helicopter the gun box shows the weapon the switch
+    /// has chosen, her pods too though their rounds aren't counted down,
+    /// and out of it her own again.
+    #[test]
+    fn the_gun_box_shows_the_vehicles_weapon_aboard_and_hers_after() {
+        let heli = crate::combat::tests::gunship(0.0);
+        let own = m2_engine::weapons::GunUi {
+            icon: 0x30,
+            reticle: 0x31,
+            crosshair: true,
+            reticle_type: 0,
+            health_type: 0,
+        };
+        let state = |seat_gun: Option<SeatGun>, in_vehicle| HudState {
+            dt: 0.1,
+            in_vehicle,
+            seat_gun,
+            gun: Some((9, "Assault Rifle".into(), own)),
+            rifle: Rounds::of(120, 30),
+            rifle_clip: 30,
+            ..HudState::default()
+        };
+        let mut hud = bare_hud();
+        hud.mission
+            .run(
+                "Event.__m2_fire = function(kind, t) \
+                 if kind == 'GuiWeaponEquippedUpdate' and t.uNewCurrentGun then \
+                 gunIcon = t.uNewCurrentGun; gunTold = (gunTold or 0) + 1 end \
+                 if kind == 'GuiAmmoUpdate' then \
+                 gunRounds = t.PrimaryCurrentAmmo; gunStored = t.PrimaryStoredAmmo end \
+                 return 1 end",
+                "listen",
+            )
+            .unwrap();
+        for guid in [RIFLE_GUID, CANNON_GUID] {
+            let mut world = hud.mission.world().borrow_mut();
+            world.insert(guid, Object::new("", [0.0; 3]));
+        }
+        let mut shown = |s: HudState, guid: u32| {
+            hud.feed_guns(&s).unwrap();
+            let globals = hud.mission.lua().globals();
+            let name = hud.mission.world().borrow().objects[&guid].name.clone();
+            (
+                globals.get::<String>("gunIcon").unwrap(),
+                name,
+                globals.get::<i64>("gunRounds").unwrap(),
+                globals.get::<i64>("gunStored").unwrap(),
+                globals.get::<u32>("gunTold").unwrap(),
+            )
+        };
+        let hers = |told| (by_hash(0x30), "Assault Rifle".to_owned(), 30, 90, told);
+        assert_eq!(shown(state(None, false), RIFLE_GUID), hers(1));
+        // The machine gun, its 300 rounds; then both pods' 8 rockets each.
+        let mg = seat_gun(&heli, 0, 0);
+        let pods = seat_gun(&heli, 0, 1);
+        assert_eq!(
+            shown(state(mg.clone(), true), CANNON_GUID),
+            (by_hash(0x10), "gun 1".to_owned(), 300, -1, 2)
+        );
+        assert_eq!(
+            shown(state(pods.clone(), true), CANNON_GUID),
+            (by_hash(0x20), "gun 2".to_owned(), 16, -1, 3)
+        );
+        // Told once a change, not every frame.
+        assert_eq!(shown(state(pods, true), CANNON_GUID).4, 3);
+        // Out: her own gun and rounds.
+        assert_eq!(shown(state(None, false), RIFLE_GUID), hers(4));
+        // A passenger fires nothing: hers aboard too.
+        assert_eq!(seat_gun(&heli, crate::combat::NO_GUN, 0), None);
+        // A weapon with no `WeaponUI` has no picture: hers stays.
+        let bare = mg.map(|g| SeatGun { ui: None, ..g });
+        assert_eq!(shown(state(bare, true), RIFLE_GUID), hers(5));
     }
 
     /// The map movie's beacon commands reach the GUI as the engine's GPS
