@@ -68,8 +68,38 @@ tooling heuristic, changeable by option):
 | `fell-through` | autoplay's own `fell through` line, her position not a number, or a logged height under -150 m |
 | `fps-cliff` | 3 `pace:` lines in a row over 50 ms a tick (offscreen; healthy is about 10) or under 15 fps (windowed) |
 | `delivery-missed` | a helicopter delivery `lets go late` (not done in 180 s), or lets go out of the release limits its `lets go` line prints (careful: load within 2 m across; careless: helicopter within 30 m, reckoned landing within 15 m). A careful drop on a cable also prints its winch's distance, which is not judged: the port lets go with the winch within 2 m of the point and the load within 2 m of the winch (the 360's measured point is not proven, see [fidelity/gaps/helicopter-delivery.md](fidelity/gaps/helicopter-delivery.md)), so a load the port allows can still be flagged here |
+| `quit-hung` | the log stops after a quit to the front end (`back to the front end` with no `start again:` line after it) while the process runs on. The runner stops it after 60 s without output |
 | `timeout` | past the 2700 s wall limit: the process is stopped |
 | `not-completed` | ended without the contract completed, nothing above explaining it |
+
+**Log alarms** (`crates/m2-nightly/src/alarms.rs`): faults seen in play that
+leave a trace in the log while the contract may still complete. Each is
+reported once a run, with the time of play and the log line where it was
+first seen. Every limit is invented, a first guess from the logs of the
+2026-12-24 play sessions, and a field of `Thresholds` (`detect.rs`).
+
+| kind | from | limit, and what is normal |
+|---|---|---|
+| `voice-missing` | `voice: line .. is in no voice set or bank read` | 1 line: one line is one not heard. Needs `--sound` |
+| `throw-check` | `throw-check: FAIL` | 1 throw |
+| `undrawn-box` | `autoplay: only autoplay answers this .. box`, or `hud: dialog box .. the HUD has no dialog box` | 1 box: a player is stuck at it. The first line is only printed while `gamehud::draws_box` finds no way to draw that kind of box; draw it some other way and that function has to say so |
+| `support-refused` | `mission: she calls in ..: false`, `mission: support .. called in: false` | 2 refusals. Not counted: with a delivery helicopter out (from `flies its helicopter by its AI pilot` to `flies out of sight on its way home`, 300 s at most), within 30 s of a call that was taken, or where the line shows she can't pay |
+| `traffic-no-room` | `traffic 0x..: no room`, said when a spawner is first turned away and again every 60 s while it still is | 6 lines of one spawner in 600 s (five minutes without room). Many spawners turned away once each are a busy place |
+| `vehicle-climb` | the vehicles in the `pace:` lines | 100 vehicles, 60 more than where the climb began. A fall of more than 10 ends a climb |
+| `spawner-runaway` | `traffic 0x.. (..): .. as .. at (..)` | more than 3 vehicles from one spawner in 60 s. `road traffic` lines don't count (their ids are reused), and a load starts the count afresh |
+| `mix-clipping` | `mix peak` in the blast and fire lines | 5 of those lines in a row over 1.0: single loud blasts do go over. Needs `--sound` |
+| `undrawn-character` | `raw-clip: .. cannot play ..: no such character drawn`, `raw-clip: .. plays .. not drawn yet` | 4 clips in a row for one character without being drawn. A model still loading, and one clip on a prop with no body, are normal |
+| `new-unported-native` | `script: unported native ..` at most 60 s before a scene (`cinematic mode on`) or in one | 1 native not on the list `KNOWN_UNPORTED` (the stubs of [lua-natives.md](fidelity/lua-natives.md) that scripts call). Port or judge a new one, then add it there |
+| `no-revive` | `death: no revive from the scripts in 30 s` | 1 death |
+
+A contract completed with nothing but alarms still counts as a pass; the
+report marks it `pass, ALARM ..` and each alarm files its own issue.
+`m2-nightly analyse` exits 1 for an alarm too. A player's log can be read
+the same way (`m2-nightly analyse <log>`): its times then come from the HUD's
+30 s lines, and it says `not-completed` whatever was played.
+
+The runner passes `--sound` (mixed with no device), without which the game
+prints no voice or mix line.
 
 **Not tested by the bot.** The timed races (AllCon008, ChiCon008, GurCon003,
 MecCon001, OilCon005, PirCon001, PmcCon015, PmcCon016) and the wagers
@@ -78,10 +108,10 @@ played by hand. The reports name them as not tested, not as failed.
 `m2-nightly run --only <id>` still plays one.
 
 One cause stands for the others it explains: a `panic`, `hang`,
-`contract-cancelled`, `retry-failed` or `stuck` run files no
+`contract-cancelled`, `retry-failed`, `quit-hung` or `stuck` run files no
 `not-completed` issue as well, and a stuck stretch that began after the
 contract was cancelled files under the cancel, not as `stuck`. An
-`fps-cliff` or `delivery-missed` always files its own, even in a run
+`fps-cliff`, `delivery-missed` or log alarm always files its own, even in a run
 that completes. A cancel in a run that still completes
 (a Retry that worked) is not a failure.
 
@@ -126,8 +156,8 @@ twice changes nothing. The pinned known-bugs issue #698 gets **one** index
 comment listing the open nightly issues, edited only when that list
 changes.
 
-Issue text is numbers, kinds, contract ids, commit ids and our own source
-locations only: no log lines, game text, pictures, footage or VM paths.
+Issue text is numbers, kinds, contract ids, commit ids, script natives'
+names and our own source locations only: no log lines, game text, pictures, footage or VM paths.
 `--dry-run` prints what would be posted; `--offline` also skips reading
 GitHub.
 
