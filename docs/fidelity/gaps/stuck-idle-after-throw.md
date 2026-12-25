@@ -63,6 +63,9 @@ A difference from the 360 found on the way, not the reported fault.
   that shuts the menu was dropped too, so it took a second press.
 - **Ours, now:** `support::left_by_menu` leaves the look, the aim, the throw
   and the switch. The walk and fire stay the menu's, as on the 360.
+- In cinematic mode (a menu open as a scene starts stays open) she gets
+  nothing: that layer (priority 0x12, mask 0x7FFFFE) lies between the menu's
+  (0x15) and the on-foot one (0x0E) (recovered code, player-slot.md).
 - PR 1717 made the open menu visible.
 - **Unknown:** what the scripts' menu does with fire and B, and whether it
   times out. In the port fire and B do nothing there. To settle it,
@@ -109,6 +112,7 @@ reads `controls hers, throw none, clips none` rules all of these out.
 
 Synthetic data only:
 `an_open_support_menu_leaves_her_what_the_360s_does`,
+`a_scene_under_an_open_support_menu_leaves_her_nothing`,
 `a_call_made_or_refused_gives_her_controls_back_at_once`,
 `a_load_leaves_no_call_or_smoke_behind`,
 `a_smoke_throw_cut_short_leaves_the_smoke_hers_and_nothing_under_way`,
@@ -122,5 +126,6 @@ Synthetic data only:
 and switching weapons at once each time. Call an item while the helicopter is
 out (refused) and do the same. Open the menu and look about, aim, and switch
 weapons once: it shuts and the weapon changes. Jump into deep water while
-holding the smoke, climb out and throw it. If the hero sticks, keep the
-log's last `hands-check:` lines.
+holding the smoke, climb out and throw it. Have the menu open as a cutscene
+starts: she neither looks about, aims nor throws in it. If the hero sticks,
+keep the log's last `hands-check:` lines.

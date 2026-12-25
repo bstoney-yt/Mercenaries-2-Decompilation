@@ -4110,10 +4110,11 @@ impl Game {
         if before || self.support.busy() {
             // The designator in her hands or looking through the satellite,
             // she stands, and fire is the satellite's. The menu takes its
-            // own buttons and leaves her the rest. Lasing, she still looks
-            // and aims about.
+            // own buttons and leaves her the rest, but for a scene, whose
+            // layer (0x12, mask 0x7FFFFE) lies between the menu's and hers
+            // and takes it. Lasing, she still looks and aims about.
             let (look, aim) = (intent.look, intent.trigger.aim);
-            intent = if menu {
+            intent = if menu && !self.cinematic {
                 support::left_by_menu(intent)
             } else {
                 Intent::default()
@@ -9926,6 +9927,27 @@ mod tests {
         let left = game.call_support(asks_all(), 0.1);
         assert_eq!(left.walking(), m2_math::glam::Vec2::X);
         assert!(left.trigger.fire);
+    }
+
+    /// A scene that starts with the menu open leaves the menu its keys and
+    /// her none: the cinematic layer (0x12) lies under the menu's (0x15)
+    /// and over hers (0x0E), and claims every button.
+    #[test]
+    fn a_scene_under_an_open_support_menu_leaves_her_nothing() {
+        let mut game = game_with_a_smoke_item();
+        let mut open = Intent::default();
+        open.trigger.support = true;
+        game.call_support(open, 0.1);
+        game.cinematic = true;
+        let mut asked = asks_all();
+        asked.trigger.select = None;
+        let left = game.call_support(asked, 0.1);
+        assert_eq!(game.support.phase, crate::support::Phase::Menu);
+        assert_eq!(left, Intent::default());
+        // Nor by the press that shuts it.
+        let left = game.call_support(asks_all(), 0.1);
+        assert_eq!(game.support.phase, crate::support::Phase::Idle);
+        assert_eq!(left, Intent::default());
     }
 
     /// An item picked in the menu, whether the scripts then take the call

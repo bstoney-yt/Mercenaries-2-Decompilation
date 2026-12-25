@@ -5215,6 +5215,8 @@ impl Combat {
                 self.throw_in = None;
             }
         }
+        // A grab cut short this step still holds off the switch below.
+        let grabbed = self.grab_pending;
         self.end_cut_throw(f.player, on_foot);
         // The detonate clip's weapon event fires the detonator, which sets
         // the charges off (0x82280930 fires the weapon in use on
@@ -5291,7 +5293,7 @@ impl Combat {
             }
             // Not between the grab and the throw: what she grabbed is what
             // goes (invented; the 360's test is not traced).
-            if trigger.next_explosive && !self.grab_pending && self.throwables.len() > 1 {
+            if trigger.next_explosive && !grabbed && self.throwables.len() > 1 {
                 self.next_explosive();
             }
             if trigger.detonate && !self.detonate_pending {
