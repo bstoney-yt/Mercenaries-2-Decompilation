@@ -56,6 +56,9 @@ use std::f32::consts::{PI, TAU};
 use m2_math::glam::{Mat4, Vec2, Vec3};
 use m2_render::View;
 
+use crate::combat::Trigger;
+use crate::player::Intent;
+
 /// The satellite looks down from this high over the ground she stands on
 /// (metres); near and far planes (metres).
 const SAT_HEIGHT: f32 = 170.0;
@@ -467,6 +470,32 @@ impl Impact {
         match self {
             Impact::Bomb(at) | Impact::Final(at) => at,
         }
+    }
+}
+
+/// What of `intent` an open support menu leaves her: looking about, the
+/// aim, her throw and the weapon switch. The walk, the jump, the use key,
+/// fire and the rest are the menu's.
+///
+/// From the 360 code: the menu's layer claims pad bits 1 to 12 and 20 (mask
+/// 0x101FFE, 0x82374E98) and the on-foot layer under it gets only the rest
+/// (0x824386F0). In 0x8285A0E8's order those are the d-pad, Y, A, X and B,
+/// the left stick's halves and the right trigger. Left to her are the right
+/// stick (13 to 16), the left trigger (17, the aim), the left bumper (18,
+/// the throw), the right bumper (21, the weapon switch) and the sticks'
+/// presses.
+pub fn left_by_menu(intent: Intent) -> Intent {
+    Intent {
+        look: intent.look,
+        look_stick: intent.look_stick,
+        trigger: Trigger {
+            aim: intent.trigger.aim,
+            throw: intent.trigger.throw,
+            throw_held: intent.trigger.throw_held,
+            select: intent.trigger.select,
+            ..Trigger::default()
+        },
+        ..Intent::default()
     }
 }
 

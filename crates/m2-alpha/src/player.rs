@@ -428,7 +428,7 @@ impl Intent {
 
 /// A melee bash she is in: seconds into it, its clip, and whether it is
 /// the low one.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Bash {
     pub time: f32,
     clip: usize,
@@ -843,6 +843,11 @@ impl Player {
     /// Whether she swims.
     pub fn swimming(&self) -> bool {
         self.swim.is_some()
+    }
+
+    /// How she stands still: the idle, the second idle or the fidget.
+    pub fn standing(&self) -> m2_engine::stand_idle::Standing {
+        self.stand.state
     }
 
     /// Whether her weapons are away: swimming, or put away by the scripts
@@ -2679,6 +2684,7 @@ impl Player {
                     && self.picking.is_none()
                     && self.subduing.is_none()
                     && self.throwing.is_none()
+                    && self.grabbing.is_none()
                     && self.switching.is_none()
                     && self.reloading.is_none()
                     && self.stopping.is_none();
@@ -5306,6 +5312,30 @@ mod tests {
         assert!(p.start_grab());
         p.update(&physics, Intent::default(), dt);
         assert!(heard(&p));
+        // Holding it ready she does not go into the second idle; standing
+        // with her hands free she does, 3 s on, and walks out of it.
+        use m2_engine::stand_idle::Standing;
+        p.moves.held[0].settled = Some(0);
+        for _ in 0..240 {
+            p.update(&physics, Intent::default(), dt);
+        }
+        assert!(p.grabbing.is_some());
+        assert_eq!(p.standing(), Standing::Idle);
+        p.grabbing = None;
+        for _ in 0..240 {
+            p.update(&physics, Intent::default(), dt);
+        }
+        assert_eq!(p.standing(), Standing::Settled);
+        let walk = Intent {
+            movement: Vec2::Y,
+            ..Intent::default()
+        };
+        let from = p.character.position;
+        for _ in 0..60 {
+            p.update(&physics, walk, dt);
+        }
+        assert_eq!(p.standing(), Standing::Idle);
+        assert!(p.character.position.distance(from) > 1.0);
     }
 
     #[test]
