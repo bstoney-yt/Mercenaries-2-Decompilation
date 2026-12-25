@@ -333,6 +333,13 @@ pub(crate) fn put_up_box(lua: &Lua, c: &HudCall, log: &mut Vec<String>) {
             log.push(format!("dialog box {}: not left: {e}", c.seq));
         }
     }
+    if matches!(done, Ok(false)) {
+        // On stderr too: the nightly reads it (`undrawn-box`).
+        eprintln!(
+            "hud: dialog box {} {}: the HUD has no dialog box",
+            c.seq, c.method
+        );
+    }
     log.push(match done {
         Ok(true) => format!("dialog box {} {}: {:?}", c.seq, c.method, c.data),
         Ok(false) => format!(
@@ -341,6 +348,13 @@ pub(crate) fn put_up_box(lua: &Lua, c: &HudCall, log: &mut Vec<String>) {
         ),
         Err(e) => format!("dialog box {} {}: {e}", c.seq, c.method),
     });
+}
+
+/// Whether [`DIALOG_CALL`] can put up a box of `method`: for the log only.
+/// A box drawn some other way has to be named here too, or the nightly's
+/// `undrawn-box` alarm goes on.
+pub fn draws_box(method: &str) -> bool {
+    DIALOG_CALL.contains(&format!("method == \"{method}\""))
 }
 
 /// The pause menu's Medevac (`MrxGuiPauseScreen` asks
@@ -7018,6 +7032,12 @@ fn text(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_boxes_the_hud_can_draw_are_known() {
+        assert!(draws_box("Display") && draws_box("Scroll") && draws_box("Numeric"));
+        assert!(!draws_box("NoSuchBox"));
+    }
 
     #[test]
     fn shift_held_reaches_the_movies_as_key_16_down_then_up() {

@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Context;
 
+use crate::alarms::quit_pending;
 use crate::contracts::alpha_args;
 use crate::detect::{Exit, Killed, Thresholds, analyse, issue_kinds, stuck_now};
 use crate::gpu;
@@ -149,6 +150,7 @@ pub fn run_one(cfg: &NightConfig, id: &str) -> anyhow::Result<RunResult> {
     let t0 = Instant::now();
     let mut grown = Instant::now();
     let mut last_len = 0u64;
+    let mut quit_looked = false;
     let mut last_stuck_check = Instant::now();
     let poll = Duration::from_secs(cfg.poll_seconds.max(1));
     let mut killed: Option<Killed> = None;
@@ -160,6 +162,7 @@ pub fn run_one(cfg: &NightConfig, id: &str) -> anyhow::Result<RunResult> {
         if len != last_len {
             last_len = len;
             grown = Instant::now();
+            quit_looked = false;
         }
         let why = if t0.elapsed().as_secs() >= cfg.wall_seconds {
             Some(Killed::Wall)
@@ -167,11 +170,13 @@ pub fn run_one(cfg: &NightConfig, id: &str) -> anyhow::Result<RunResult> {
             Some(Killed::Deadline)
         } else if grown.elapsed().as_secs_f64() >= cfg.thresholds.hang_seconds {
             Some(Killed::Hang)
+        } else if !quit_looked && grown.elapsed().as_secs_f64() >= cfg.thresholds.quit_seconds {
+            // Quiet this long: normal in a slow load, not in a quit.
+            quit_looked = true;
+            quit_pending(&read_log(&err_path)).map(|_| Killed::Hang)
         } else if last_stuck_check.elapsed().as_secs() >= cfg.stuck_check_seconds {
             last_stuck_check = Instant::now();
-            let text =
-                String::from_utf8_lossy(&std::fs::read(&err_path).unwrap_or_default()).into_owned();
-            stuck_now(&text, &cfg.thresholds).map(|_| Killed::Stuck)
+            stuck_now(&read_log(&err_path), &cfg.thresholds).map(|_| Killed::Stuck)
         } else {
             None
         };
@@ -189,12 +194,13 @@ pub fn run_one(cfg: &NightConfig, id: &str) -> anyhow::Result<RunResult> {
         killed,
         wall_seconds: t0.elapsed().as_secs_f64(),
     };
-    let text = String::from_utf8_lossy(&std::fs::read(&err_path).unwrap_or_default()).into_owned();
+    let text = read_log(&err_path);
     let text = text.trim_start_matches('\u{feff}');
     let a = analyse(text, &exit, &cfg.thresholds);
     let outcome = if killed == Some(Killed::Deadline) {
         Outcome::Aborted
-    } else if a.failures.is_empty() {
+    } else if a.completed && a.failures.iter().all(|f| f.kind.is_alarm()) {
+        // Log alarms are filed, but the contract was completed.
         Outcome::Pass
     } else {
         Outcome::Fail
@@ -202,7 +208,7 @@ pub fn run_one(cfg: &NightConfig, id: &str) -> anyhow::Result<RunResult> {
     let result = RunResult {
         contract: id.into(),
         outcome,
-        issue_kinds: if outcome == Outcome::Fail {
+        issue_kinds: if outcome != Outcome::Aborted {
             issue_kinds(&a.failures)
         } else {
             Vec::new()
@@ -241,7 +247,7 @@ pub fn run_one(cfg: &NightConfig, id: &str) -> anyhow::Result<RunResult> {
         }
         let _ = std::fs::remove_dir_all(&rec);
     }
-    if outcome == Outcome::Pass && !cfg.keep_pictures {
+    if a.failures.is_empty() && outcome == Outcome::Pass && !cfg.keep_pictures {
         for e in std::fs::read_dir(&dir)?.flatten() {
             if e.path().extension().is_some_and(|x| x == "ppm") {
                 let _ = std::fs::remove_file(e.path());
@@ -249,6 +255,11 @@ pub fn run_one(cfg: &NightConfig, id: &str) -> anyhow::Result<RunResult> {
         }
     }
     Ok(result)
+}
+
+/// A run's log so far.
+fn read_log(path: &Path) -> String {
+    String::from_utf8_lossy(&std::fs::read(path).unwrap_or_default()).into_owned()
 }
 
 /// Reads the turn-taking state (empty when missing or unreadable).

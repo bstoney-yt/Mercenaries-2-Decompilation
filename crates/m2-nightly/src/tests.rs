@@ -386,6 +386,8 @@ fn the_first_contract_plays_without_skip_to() {
     let a = alpha_args("PirCon001", i, p, 1500);
     assert_eq!(&a[a.len() - 2..], ["--skip-to", "PirCon001"]);
     assert!(a.windows(2).any(|w| w == ["--mission-seconds", "1500"]));
+    // The voice and mix alarms read the sound's lines.
+    assert!(a.contains(&"--sound".to_string()));
 }
 
 // ---- GPU lock ----------------------------------------------------------------

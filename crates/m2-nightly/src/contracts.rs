@@ -112,6 +112,9 @@ pub fn alpha_args(id: &str, install: &Path, picture: &Path, mission_seconds: u32
         "--autoplay".into(),
         "--contracts".into(),
         "1".into(),
+        // The game's sound, mixed with no device: without it the log has no
+        // voice line nor mix peak for the alarms ([`crate::alarms`]).
+        "--sound".into(),
         "--mission-seconds".into(),
         mission_seconds.to_string(),
         "--size".into(),
