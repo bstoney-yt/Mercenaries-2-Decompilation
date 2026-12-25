@@ -49,6 +49,8 @@
 //! `POSITIONAL` and `RADIO`). Which table belongs to which character is
 //! named only by hash. No bytes from the archives are committed.
 
+use std::collections::HashMap;
+
 use crate::bytes::{OutOfBounds, Reader};
 use crate::ucfx::{Ucfx, UcfxError};
 
@@ -661,6 +663,171 @@ impl CueTable {
         let g = self.groups.iter().find(|g| g.cue == cue)?;
         Some(g.streams.iter().map(|s| s.0).collect())
     }
+}
+
+/// One sound a start of a cue plays.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Part {
+    /// The bank it is in; `None` for a line's or a group's, whose bank
+    /// word is not kept: the voice stream for a resident set's, its own
+    /// sound bank for a mission table's.
+    pub bank: Option<u32>,
+    /// Its place in that bank.
+    pub sound: u32,
+    /// Seconds from the cue's start.
+    pub start: f32,
+    /// What its samples are scaled by, besides the cue's level.
+    pub level: f32,
+}
+
+/// How a cue's name was found ([`start_cue`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NamedBy {
+    /// A record's own first word.
+    Record,
+    /// A plain cue of a table's cue list.
+    CueList,
+    /// A mixed cue of a table's cue list.
+    Mix,
+}
+
+/// What one start of a cue plays.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CueStart {
+    pub parts: Vec<Part>,
+    pub volume: f32,
+    pub min_distance: f32,
+    pub max_distance: f32,
+    /// Heard from where it is said, else flat (the radio).
+    pub positional: bool,
+    pub named_by: NamedBy,
+    /// The table it was found in.
+    pub table: u32,
+}
+
+/// What a start of voice cue `cue` plays, looked for in `tables`: a
+/// record (line or group) of that name, else a plain cue of a cue list
+/// (its record picks the sound), else a mixed cue (each track's record
+/// picks one). `memory` is kept between starts for the records that
+/// remember their last pick ([`pick_variant`]).
+///
+/// Recovered code: the 360 looks a cue's name up in the loaded banks, in
+/// order (`PalGlobalTable_FindCue` 0x82835EC8), through each bank's rows
+/// that lead from a cue to its record (`PalBankTable_FindCue`
+/// 0x82835BF8), and a cue may start several waves in time
+/// (`PalCue_StepTimeline` 0x82844A20). Inferred: that those rows are the
+/// table's cue list, as the world's and the music's cues bear out. A
+/// record's own first word is tried first only because every voice line
+/// heard so far was found by it.
+///
+/// Invented: a mix's tracks all pick with the one `draw`, and their curves
+/// and loops are not applied.
+pub fn start_cue(
+    tables: &[CueTable],
+    cue: u32,
+    memory: &mut HashMap<(u32, u32), VariantMemory>,
+    draw: f32,
+) -> Option<CueStart> {
+    if cue == 0 {
+        return None;
+    }
+    let by_record = |t: &CueTable, memory: &mut HashMap<_, VariantMemory>| {
+        let one = |sound| {
+            vec![Part {
+                bank: None,
+                sound,
+                start: 0.0,
+                level: 1.0,
+            }]
+        };
+        if let Some(l) = t.lines.iter().find(|l| l.cue == cue) {
+            return Some(CueStart {
+                parts: one(l.stream),
+                volume: l.volume,
+                min_distance: l.min_distance,
+                max_distance: l.max_distance,
+                positional: l.is_positional(),
+                named_by: NamedBy::Record,
+                table: t.hash,
+            });
+        }
+        let g = t.groups.iter().find(|g| g.cue == cue)?;
+        let sound = g.pick_stream(memory.entry((t.hash, cue)).or_default(), draw)?;
+        Some(CueStart {
+            parts: one(sound),
+            volume: g.volume,
+            min_distance: g.min_distance,
+            max_distance: g.max_distance,
+            positional: g.is_positional(),
+            named_by: NamedBy::Record,
+            table: t.hash,
+        })
+    };
+    let by_list = |t: &CueTable, memory: &mut HashMap<_, VariantMemory>| {
+        let r = t.cue_record(cue)?;
+        let i = r.pick_variant(memory.entry((t.hash, cue)).or_default(), draw)?;
+        let &(bank, sound, _) = r.variants.get(i)?;
+        Some(CueStart {
+            parts: vec![Part {
+                bank: Some(bank),
+                sound,
+                start: 0.0,
+                level: 1.0,
+            }],
+            volume: r.volume,
+            min_distance: r.min_distance,
+            max_distance: r.max_distance,
+            positional: r.positional,
+            named_by: NamedBy::CueList,
+            table: t.hash,
+        })
+    };
+    let by_mix = |t: &CueTable, memory: &mut HashMap<_, VariantMemory>| {
+        let mix = t.mix(cue)?;
+        // As far as its farthest-carrying record, as the world's mixes.
+        let (mut near, mut far, mut positional) = (0.0_f32, 0.0_f32, false);
+        let mut parts = Vec::new();
+        for track in &mix.tracks {
+            let Some(r) = tables
+                .iter()
+                .find(|c| c.hash == track.table)
+                .and_then(|c| c.records.get(track.record as usize))
+            else {
+                continue;
+            };
+            // A record's place stands for its name in the memory's key.
+            let kept = memory.entry((track.table, track.record)).or_default();
+            let Some(&(bank, sound, _)) =
+                r.pick_variant(kept, draw).and_then(|i| r.variants.get(i))
+            else {
+                continue;
+            };
+            if r.max_distance > far {
+                (near, far) = (r.min_distance, r.max_distance);
+            }
+            positional |= r.positional;
+            parts.push(Part {
+                bank: Some(bank),
+                sound,
+                start: track.start,
+                level: r.volume * track.level,
+            });
+        }
+        (!parts.is_empty()).then_some(CueStart {
+            parts,
+            volume: 1.0,
+            min_distance: near,
+            max_distance: far,
+            positional,
+            named_by: NamedBy::Mix,
+            table: t.hash,
+        })
+    };
+    tables
+        .iter()
+        .find_map(|t| by_record(t, memory))
+        .or_else(|| tables.iter().find_map(|t| by_list(t, memory)))
+        .or_else(|| tables.iter().find_map(|t| by_mix(t, memory)))
 }
 
 /// Where a group's variants start.
@@ -1285,6 +1452,75 @@ mod tests {
             (0.7, &[(0, 16, 0.0)][..])
         );
         assert!(t.cue_record(0x77).is_none());
+    }
+
+    /// Table 0xabcd of two lines named 1 and 2 and of cue 0x55, which only
+    /// the cue list names: as `list`'s words, or not at all.
+    fn listed(list: &[u32]) -> CueTable {
+        let mut d = table(&[
+            line(1, RADIO, 10.0, 1000.0, 15),
+            line(2, RADIO, 20.0, 900.0, 16),
+        ]);
+        let at = d.len() as u32;
+        d.extend(list.iter().flat_map(|w| w.to_le_bytes()));
+        let end = d.len() as u32;
+        d[0x18..0x1c].copy_from_slice(&at.to_le_bytes());
+        d[0x1c..0x20].copy_from_slice(&end.to_le_bytes());
+        CueTable::parse_data(&d).unwrap()
+    }
+
+    // A made-up voice table: whether the game's support lines are named
+    // this way is not known.
+    #[test]
+    fn a_voice_cue_only_the_cue_list_names_is_found() {
+        let half = 0.5f32.to_bits();
+        let t = listed(&[0x55, 0, half, 2.0f32.to_bits(), 0xabcd, 1]);
+        // No record is named so, which is all that was looked at before.
+        assert_eq!(t.streams(0x55), None);
+        let tables = [listed(&[]), t];
+        let mut memory = HashMap::new();
+        let s = start_cue(&tables, 0x55, &mut memory, 0.3).unwrap();
+        assert_eq!(s.named_by, NamedBy::CueList);
+        assert_eq!((s.parts.len(), s.parts[0].sound), (1, 16));
+        assert_eq!(
+            (s.volume, s.min_distance, s.max_distance),
+            (0.7, 20.0, 900.0)
+        );
+        assert!(!s.positional);
+        // A record of the name is still found by it, and no name is none.
+        let s = start_cue(&tables, 1, &mut memory, 0.3).unwrap();
+        assert_eq!((s.named_by, s.parts[0].sound), (NamedBy::Record, 15));
+        assert!(start_cue(&tables, 0x56, &mut memory, 0.3).is_none());
+        assert!(start_cue(&tables, 0, &mut memory, 0.3).is_none());
+    }
+
+    #[test]
+    fn a_mixed_voice_cue_starts_each_tracks_sound_in_its_time() {
+        let mut t = listed(&[]);
+        let track = |record, start, level| Track {
+            table: 0xabcd,
+            record,
+            start,
+            weight: 1.0,
+            level,
+            looping: TrackLoop::ONCE,
+        };
+        t.mixes = vec![MixedCue {
+            cue: 0x0012_0055,
+            seconds: 3.0,
+            // The last track's record is not there: the others still play.
+            tracks: vec![track(0, 0.0, 1.0), track(1, 0.25, 0.5), track(9, 0.0, 1.0)],
+            curves: vec![Vec::new(); 3],
+        }];
+        let s = start_cue(&[t], 0x0012_0055, &mut HashMap::new(), 0.3).unwrap();
+        assert_eq!(s.named_by, NamedBy::Mix);
+        let parts: Vec<_> = s
+            .parts
+            .iter()
+            .map(|p| (p.sound, p.start, p.level))
+            .collect();
+        assert_eq!(parts, [(15, 0.0, 0.7), (16, 0.25, 0.35)]);
+        assert_eq!((s.min_distance, s.max_distance), (10.0, 1000.0));
     }
 
     // A mixed cue as the assault rifle's table lays its shot out (words

@@ -27,7 +27,7 @@ now given to these functions in the project's Ghidra database
 | Music groups, faction locks, regions | 0x82362750, `MusicRegion_Test` 0x8236DA30 | `music.rs`, `sound_regions` | ported |
 | Crossfade between cues (decks, markers, transitions) | `MusicDeck_Switch` 0x8282F230 | `m2-engine` `music_decks.rs` | ported (#1014) |
 | Radios | `MusicSources_Update` 0x82362E30 | `music_source.rs`, `mission.rs` | ported; songs drawn at random, never the last (#1014) |
-| Voice lines and subtitles | 0x82277B38 and its family | `vo.rs` | ported from the 360 code |
+| Voice lines and subtitles | 0x82277B38 and its family | `vo.rs` | ported from the 360 code; how a line is found in its bank: [gaps/support-pilot-lines.md](gaps/support-pilot-lines.md) |
 | Distance fade | 0x828424A0, 0x828375F8 | `audio.rs` `Falloff` | ported |
 | Bank requests and residency | `SoundBanks_*`, `ResReg*_Load` | banks read by name when needed | not needed as such (below) |
 | One-shot pools, cue limit, variations | 0x8235EEB8, 0x82362470, 0x82361AE8 | `m2-engine` `sound_limits.rs`, `m2-alpha` `sound.rs` | ported (2026-12-02) |
