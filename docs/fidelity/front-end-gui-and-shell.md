@@ -115,8 +115,13 @@ game's states in [game-flow.md](game-flow.md).
   the start, with (x + 35, z + 40) applied; `topbar` passes them to its
   map on `_level1` (`removeGPS`, `GPSsystem`). It then waits **15 s**
   (0x820B7B44) and works the route out and sends it again, changed or
-  not, so a map loaded meanwhile gets it. The points are the road route's ([road-routes.md](road-routes.md)).
-  Open: why 35 and 40.
+  not, so a map loaded meanwhile gets it. `SetPlayerPDAWidget`
+  (0x82321D40), which the scripts call as the PDA opens, calls the sending
+  (0x82260278) too, so an opened map does not wait for the step. The
+  minimap draws the trail as well (0x82388DC0). The points are the road route's ([road-routes.md](road-routes.md)).
+  Open: why 35 and 40; the trail's colour, width and place among the
+  minimap's layers (the port's are **invented**: orange, a paved road's
+  width, over the zones and under the blips).
 - Traced: **partner tags** (`Hud_AddPartnerTag` 0x823772A0). A partner's
   tag is placed **2 m above** their position, and when they are more than
   **50 m away** (on the ground plane) it shows the distance in whole
@@ -186,7 +191,7 @@ game's states in [game-flow.md](game-flow.md).
 | What | 360 | Rust |
 |---|---|---|
 | Alarm message | 0 on, 1 off, 2 flip, then `OnUse` | same (`alarm.rs`) |
-| GPS line | 256 points, one under 30 m from the last skipped, road points only, joined by `IntersectionToIntersection` links | ported (`m2-engine` `gps_route.rs`, `gamehud.rs` `gps_line`) |
+| GPS line | 256 points, one under 30 m from the last skipped, road points only, joined by `IntersectionToIntersection` links | ported (`m2-engine` `gps_route.rs`, `m2-alpha` `gps.rs`); on the minimap too, its look there invented |
 | Partner tag | 2 m up, distance shown past 50 m | none |
 | Menu key repeat | held arrows and left stick letters repeat every frame after 0.25 s | ported for the PDA's movies (`pad.rs` `KeyRepeat`) |
 | Airstrike plane placement | clamped to world box less 1.5 × radius | not checked |

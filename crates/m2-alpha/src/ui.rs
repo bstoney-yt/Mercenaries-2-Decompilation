@@ -573,6 +573,9 @@ impl Hud {
             return;
         };
         let renderer = self.renderer.get_or_insert_with(|| {
+            // An sRGB format blends the HUD's see-through parts (the
+            // minimap's backdrop) lighter than a plain one.
+            eprintln!("ui: the HUD is drawn in {:?}", t.format);
             let mut r = Renderer::new(t.device, t.format, RendererOptions::default());
             crate::multiply::Resources::install(&mut r.callback_resources, t.device, t.format);
             r
