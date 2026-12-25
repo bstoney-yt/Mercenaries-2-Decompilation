@@ -2558,7 +2558,8 @@ impl GameAudio {
     /// Plays cue `cue` where `at` is: found in any resident voice set
     /// (from samples, a chatter table's line ids are cues of its people's
     /// voice set: `VZ Soldier`'s in set 0x467AAAD8), one of a group's
-    /// variants at random. Whether it was found.
+    /// variants at random. Whether it plays: not if it is not found, nor
+    /// if none of its sounds is a voice stream.
     fn play_cue(&mut self, cue: u32, at: Vec3) -> bool {
         let Some(voices) = self.voices.clone() else {
             return false;
@@ -2567,8 +2568,7 @@ impl GameAudio {
             return false;
         };
         let falloff = line_falloff(&start);
-        self.speak(voices, start, Some(at), falloff, None);
-        true
+        self.speak(voices, start, Some(at), falloff, None)
     }
 
     /// The hero says something about `remark`, now and then: a line of her
@@ -2671,23 +2671,39 @@ impl GameAudio {
         let Some((voices, start, seconds)) = resident else {
             return self.say_from_bank(id, cue, hash, at);
         };
+        self.say_streamed(id, cue, at, voices, start, seconds, "");
+        Some(seconds)
+    }
+
+    /// Plays line `cue` as `start` has it, from the voice stream; `from`
+    /// says for the log which bank named it.
+    #[allow(clippy::too_many_arguments)]
+    fn say_streamed(
+        &mut self,
+        id: u32,
+        cue: &str,
+        at: Option<Vec3>,
+        voices: Arc<Voices>,
+        start: CueStart,
+        seconds: f32,
+        from: &str,
+    ) {
         // Jennifer keeps quiet while she is spoken to.
         let now = Instant::now();
         self.quiet_until = self
             .quiet_until
             .max(now + Duration::from_secs_f32(seconds + REMARK_GAP));
         eprintln!(
-            "voice: line {cue} (#{id}), stream {}, {seconds:.1} s{}",
+            "voice: line {cue} (#{id}), stream {}, {seconds:.1} s{}{from}",
             start.parts[0].sound,
             named_how(&start)
         );
         let (at, falloff) = (at.filter(|_| start.positional), line_falloff(&start));
         self.speak(voices, start, at, falloff, Some(id));
-        Some(seconds)
     }
 
     /// Plays line `cue` (hash `hash`) from a voice bank the scripts
-    /// loaded ([`GameAudio::voice_bank`]): the HQ's briefing lines are
+    /// loaded ([`GameAudio::voice_banks`]): the HQ's briefing lines are
     /// only there (`Fiona-Briefing-Contract-Oil020-01` in `vo_job_pmc`).
     /// Its sound is decoded in the bank already, so it is handed straight
     /// to [`GameAudio::update`] to start. `None`, and logged, if no bank
@@ -2695,6 +2711,20 @@ impl GameAudio {
     fn say_from_bank(&mut self, id: u32, cue: &str, hash: u32, at: Option<Vec3>) -> Option<f32> {
         self.take_voice_banks();
         let draw = self.random();
+        let memory = &mut self.voice_memory;
+        // A bank may only name streams of the voice stream, as the
+        // resident sets do.
+        let streamed = self.voices.clone().and_then(|v| {
+            self.voice_banks.values().find_map(|b| {
+                let start = b.streamed(hash, v.index.hash, memory, draw)?;
+                let seconds = v.seconds(&start)?;
+                Some((v.clone(), start, seconds, format!(", bank {}", b.name)))
+            })
+        });
+        if let Some((voices, start, seconds, from)) = streamed {
+            self.say_streamed(id, cue, at, voices, start, seconds, &from);
+            return Some(seconds);
+        }
         let memory = &mut self.voice_memory;
         let Some((bank, buffer, start)) = self.voice_banks.values().find_map(|b| {
             let (sound, start) = b.take(hash, memory, draw)?;
@@ -2759,10 +2789,19 @@ impl GameAudio {
             }
             None => ("the voice sets are not read".to_owned(), String::new()),
         };
+        let named: Vec<String> = self
+            .voice_banks
+            .values()
+            .filter(|b| {
+                m2_assets::voice::start_cue(&b.sets, hash, &mut HashMap::new(), 0.0).is_some()
+            })
+            .map(|b| format!("; bank {} names it but not a sound we have", b.name))
+            .collect();
         eprintln!(
-            "voice: line {cue} (#{id}, {hash:08x}) is in no voice set or bank read ({} banks: {:?}): not heard; {sets}; {listing}",
+            "voice: line {cue} (#{id}, {hash:08x}) is in no voice set or bank read ({} banks: {:?}): not heard; {sets}; {listing}{}",
             self.voice_banks.len(),
-            self.voice_banks.keys().collect::<Vec<_>>()
+            self.voice_banks.keys().collect::<Vec<_>>(),
+            named.concat()
         );
         let Some(install) = self
             .install
@@ -2787,38 +2826,47 @@ impl GameAudio {
         );
     }
 
-    /// Reads voice bank `name` (`vo_job_pmc.english`) on a thread when the
-    /// scripts load it, and lets it go when they unload it.
-    pub fn voice_bank(&mut self, name: &str, load: bool) {
-        let key = name.to_ascii_lowercase();
-        if !load {
-            if self.voice_banks.remove(&key).is_some() {
-                eprintln!("voice bank: {key} let go");
+    /// Reads the voice banks the scripts load (`vo_job_pmc.english`) and
+    /// lets go of those they unload, in the order asked. What one call
+    /// asks for is read in turn on one thread: the start-up script asks
+    /// for 28 at once, and each bank is asked for twice (its cues, its
+    /// sounds).
+    pub fn voice_banks(&mut self, asked: Vec<(String, bool)>) {
+        let mut wanted: Vec<String> = Vec::new();
+        for (name, load) in asked {
+            let key = name.to_ascii_lowercase();
+            if !load {
+                wanted.retain(|k| *k != key);
+                if self.voice_banks.remove(&key).is_some() {
+                    eprintln!("voice bank: {key} let go");
+                }
+            } else if !self.voice_banks.contains_key(&key) && !wanted.contains(&key) {
+                wanted.push(key);
             }
-            return;
         }
-        if self.voice_banks.contains_key(&key) {
-            return;
-        }
-        let Some(install) = self.install.clone() else {
+        let Some(install) = self.install.clone().filter(|_| !wanted.is_empty()) else {
             return;
         };
         let tx = self.voice_banks_loading.0.clone();
-        std::thread::spawn(move || match VoiceBank::load(&install, &key) {
-            Ok(b) => {
-                eprintln!(
-                    "voice bank: {} read: {} tables, {} lines, {} sounds",
-                    b.name,
-                    b.sets.len(),
-                    b.sets
-                        .iter()
-                        .map(|t| t.lines.len() + t.groups.len())
-                        .sum::<usize>(),
-                    b.sounds.len()
-                );
-                let _ = tx.send(b);
+        std::thread::spawn(move || {
+            for key in wanted {
+                match VoiceBank::load(&install, &key) {
+                    Ok(b) => {
+                        eprintln!(
+                            "voice bank: {} read: {} tables, {} lines, {} sounds",
+                            b.name,
+                            b.sets.len(),
+                            b.sets
+                                .iter()
+                                .map(|t| t.lines.len() + t.groups.len())
+                                .sum::<usize>(),
+                            b.sounds.len()
+                        );
+                        let _ = tx.send(b);
+                    }
+                    Err(e) => eprintln!("voice bank: {key}: {e}"),
+                }
             }
-            Err(e) => eprintln!("voice bank: {key}: {e}"),
         });
     }
 
@@ -2848,7 +2896,7 @@ impl GameAudio {
     }
 
     /// Decodes the voice streams `start` plays on a thread and plays them
-    /// at `at`.
+    /// at `at`. False, and nothing done, if none is a voice stream.
     fn speak(
         &mut self,
         voices: Arc<Voices>,
@@ -2856,9 +2904,9 @@ impl GameAudio {
         at: Option<Vec3>,
         falloff: Falloff,
         line: Option<u32>,
-    ) {
+    ) -> bool {
         let Some(seconds) = voices.seconds(&start) else {
-            return;
+            return false;
         };
         self.speaking
             .push(Instant::now() + Duration::from_secs_f32(seconds + 0.3));
@@ -2867,6 +2915,7 @@ impl GameAudio {
             Ok(b) => drop(tx.send((b, at, falloff, start.volume.clamp(0.0, 2.0), line))),
             Err(e) => eprintln!("voice line {}: {e}", start.parts[0].sound),
         });
+        true
     }
 
     fn random(&mut self) -> f32 {
@@ -5184,6 +5233,57 @@ mod tests {
             audio.voices = Some(voices.clone());
             assert_eq!(audio.say(99, &format!("{who}-None-Lost-1"), None), None);
         }
+        let _ = std::fs::remove_file(path);
+    }
+
+    // The start-up banks (`vo_ewan`): a line only a loaded bank names is
+    // heard, from the voice stream when that is the bank its record names.
+    #[test]
+    fn a_line_a_loaded_bank_names_in_the_voice_stream_is_heard() {
+        let path = std::env::temp_dir().join(format!("m2-bank-{}.pws", std::process::id()));
+        let mut voices = pilots_voices(&path);
+        let sets = std::mem::take(&mut voices.sets);
+        let mut audio = GameAudio::silent(None);
+        audio.voices = Some(Arc::new(voices));
+        assert_eq!(audio.say(1, "Ewan-In-Mission-1", None), None);
+        let bank = VoiceBank {
+            name: "vo_ewan.english".into(),
+            hash: None,
+            sets,
+            sounds: Vec::new(),
+        };
+        audio.voice_banks_loading.0.send(bank).unwrap();
+        for (id, line) in [
+            (2, "Ewan-In-Mission-1"),
+            (3, "Ewan-None-Freeplay-Support-1"),
+        ] {
+            assert!(audio.say(id, line, None).is_some(), "{line}");
+            let asked = Instant::now();
+            while !audio.lines.contains_key(&id) && asked.elapsed().as_secs() < 20 {
+                std::thread::sleep(Duration::from_millis(5));
+                audio.update(Vec3::ZERO, Vec3::Z);
+            }
+            assert!(audio.lines.contains_key(&id), "{line} did not start");
+        }
+        let _ = std::fs::remove_file(path);
+    }
+
+    // Chatter whose sound is in no bank we have must not count as said:
+    // its speaker would hold the talker's place in silence.
+    #[test]
+    fn a_chatter_cue_with_no_voice_stream_does_not_count_as_said() {
+        let path = std::env::temp_dir().join(format!("m2-chatter-{}.pws", std::process::id()));
+        let mut voices = pilots_voices(&path);
+        let cue = name_hash("Ewan-None-Freeplay-Support-1");
+        let mut audio = GameAudio::silent(None);
+        audio.voices = Some(Arc::new(voices.clone()));
+        assert!(audio.play_cue(cue, Vec3::ZERO));
+        for r in voices.sets.iter_mut().flat_map(|t| &mut t.records) {
+            r.variants[0].0 ^= 1;
+        }
+        audio.voices = Some(Arc::new(voices));
+        assert!(!audio.play_cue(cue, Vec3::ZERO));
+        // The first is being read on a thread still.
         let _ = std::fs::remove_file(path);
     }
 

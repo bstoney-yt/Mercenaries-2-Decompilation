@@ -5804,6 +5804,12 @@ impl MissionLink {
                 }
                 let lines = mission.take_log();
                 for c in mission.take_commands() {
+                    // The start-up script loads the characters' voice banks
+                    // (`vo_Ewan.english` and 27 more, from a mission log):
+                    // the sound reads them as it does any later one.
+                    if let Command::VoiceBank { name, load } = &c {
+                        self.voice_banks.push((name.clone(), *load));
+                    }
                     if obey(game, &mission, &mut self.vehicles, &c) {
                         self.ashore = ASHORE_TRIES;
                     }
@@ -13266,6 +13272,11 @@ mod tests {
     /// registers in the bootstrap's `Init`; a save's here only in its
     /// `LoadSingleton`, so the join is the one inside the scripts' start.
     fn linked(game: &mut crate::game::Game, load: bool) -> super::MissionLink {
+        linked_with(game, load, "")
+    }
+
+    /// [`linked`], with `more` run in the bootstrap's `Init`.
+    fn linked_with(game: &mut crate::game::Game, load: bool, more: &str) -> super::MissionLink {
         let install = m2_engine::Install {
             root: "nowhere".into(),
             data: "nowhere".into(),
@@ -13279,7 +13290,7 @@ mod tests {
             "{SYNTHETIC_MRX_PLAYER}
              Scripts = Scripts or {{}}
              Scripts['{:08x}'] = {{
-                 Init = function() {init} end,
+                 Init = function() {init} {more} end,
                  LoadSingleton = function()
                      {on_load}
                      Object.SetHealth(Player.GetCharacter(1), 60)
@@ -13305,6 +13316,27 @@ mod tests {
         };
         assert!(mission.player_joined());
         link
+    }
+
+    // The scripts load the pilots' voice banks as they start, before the
+    // first tick: those requests were dropped (play test of 2026-12-24,
+    // Ewan silent on support deliveries).
+    #[test]
+    fn the_voice_banks_the_scripts_load_at_start_reach_the_sound() {
+        let mut game = test_game();
+        let mut link = linked_with(
+            &mut game,
+            false,
+            r#"Sound.LoadBankWithCallback("vo_Ewan.english", "soundbank", nil)
+               Sound.LoadBankWithCallback("vo_Misha.english", "soundbank", nil)"#,
+        );
+        assert_eq!(
+            link.take_voice_banks(),
+            [
+                ("vo_Ewan.english".to_owned(), true),
+                ("vo_Misha.english".to_owned(), true)
+            ]
+        );
     }
 
     /// As the lethal hit leaves her ([`crate::combat`]), then a few ticks.

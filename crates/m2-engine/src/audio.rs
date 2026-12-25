@@ -2635,6 +2635,8 @@ fn cue_places(type_hash: u32, data: &[u8], cue: u32) -> Option<String> {
 #[derive(Debug)]
 pub struct VoiceBank {
     pub name: String,
+    /// Its sound bank's own hash, if it has one.
+    pub hash: Option<u32>,
     pub sets: Vec<CueTable>,
     pub sounds: Vec<SoundBuffer>,
 }
@@ -2663,7 +2665,7 @@ impl VoiceBank {
                 ))
             })?;
         let decoded = source.block(block)?;
-        let (mut sets, mut sounds) = (Vec::new(), Vec::new());
+        let (mut hash, mut sets, mut sounds) = (None, Vec::new(), Vec::new());
         for (e, data) in BlockContents::parse(&decoded)?.iter() {
             match e.type_hash {
                 CUE_TABLE_TYPE => {
@@ -2673,6 +2675,7 @@ impl VoiceBank {
                 }
                 SOUND_BANK_TYPE => {
                     if let Ok(b) = SoundBank::parse(data) {
+                        hash = Some(b.hash);
                         sounds = b.sounds.iter().map(buffer).collect();
                     }
                 }
@@ -2681,6 +2684,7 @@ impl VoiceBank {
         }
         Ok(Self {
             name: name.to_ascii_lowercase(),
+            hash,
             sets,
             sounds,
         })
@@ -2722,8 +2726,9 @@ impl VoiceBank {
         draw: f32,
     ) -> Option<(SoundBuffer, CueStart)> {
         let start = start_cue(&self.sets, cue, memory, draw)?;
-        // The bank's own sounds go by its tables' hash.
-        let ours = |b: u32| self.sets.iter().any(|t| t.hash == b);
+        // The bank's own sounds go by its sound bank's hash; from samples
+        // (`vo_job_pmc`) that is its cue table's hash too.
+        let ours = |b: u32| self.hash == Some(b) || self.sets.iter().any(|t| t.hash == b);
         let sounds = start
             .parts
             .iter()
@@ -2734,6 +2739,31 @@ impl VoiceBank {
             })
             .collect();
         Some((layered(sounds)?, start))
+    }
+
+    /// What a start of cue `cue` plays if its records' bank words name the
+    /// voice stream (`stream`, its index's hash) and not a bank of this
+    /// block: from samples, the resident sets' lines are so, and a start-up
+    /// bank (`vo_ewan`) may hold a table with no sounds of its own.
+    pub fn streamed(
+        &self,
+        cue: u32,
+        stream: u32,
+        memory: &mut HashMap<(u32, u32), VariantMemory>,
+        draw: f32,
+    ) -> Option<CueStart> {
+        let named = |p: &m2_assets::voice::Part| {
+            p.bank.or_else(|| {
+                let records = self.sets.iter().flat_map(|t| &t.records);
+                records
+                    .filter(|r| r.cue == cue)
+                    .flat_map(|r| &r.variants)
+                    .find(|v| v.1 == p.sound)
+                    .map(|v| v.0)
+            })
+        };
+        start_cue(&self.sets, cue, memory, draw)
+            .filter(|s| s.parts.iter().any(|p| named(p) == Some(stream)))
     }
 }
 
@@ -3058,6 +3088,7 @@ mod tests {
         };
         let bank = VoiceBank {
             name: "vo_test".into(),
+            hash: None,
             sets: vec![table],
             sounds: vec![sound(100), sound(200)],
         };
@@ -3100,6 +3131,7 @@ mod tests {
         };
         let bank = VoiceBank {
             name: "vo_test".into(),
+            hash: None,
             sets: vec![CueTable {
                 hash: 7,
                 lines: Vec::new(),
@@ -3115,6 +3147,15 @@ mod tests {
         assert_eq!((sound.hash, start.volume), (200, 0.5));
         assert_eq!(start.named_by, NamedBy::CueList);
         assert!(bank.take(10, &mut memory, 0.0).is_none());
+        // Its record names bank 8: the block's own sound bank, or the
+        // voice stream.
+        assert!(bank.streamed(9, 8, &mut memory, 0.0).is_none());
+        assert!(bank.streamed(10, 8, &mut memory, 0.0).is_some());
+        let bank = VoiceBank {
+            hash: Some(8),
+            ..bank
+        };
+        assert_eq!(bank.take(10, &mut memory, 0.0).unwrap().0.hash, 200);
     }
 
     #[test]
