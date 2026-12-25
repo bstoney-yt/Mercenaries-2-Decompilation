@@ -384,6 +384,8 @@ pub struct Game {
     /// flying it (PmcCon003's Lucky Lady): not one of hers to fly, so she is
     /// kept where the scripts have it ([`crate::mission`]).
     pub aboard: Option<u32>,
+    /// The one she last got out of by the use key, hers to board again.
+    pub rode: Option<u32>,
     /// The scripts' camera shot for a scene (the HQ's briefings), while
     /// it lasts: the frame is seen from it ([`Shot::view`]).
     pub shot: Option<Shot>,
@@ -752,6 +754,7 @@ impl Game {
             context: None,
             context_taken: None,
             aboard: None,
+            rode: None,
             shot: None,
             script_view: None,
             save_icon: 0.0,
