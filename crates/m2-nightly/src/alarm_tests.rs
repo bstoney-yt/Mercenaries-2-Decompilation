@@ -48,6 +48,17 @@ fn a_voice_line_not_found_is_one_alarm() {
 }
 
 #[test]
+fn a_voice_line_asked_for_while_a_bank_loads_is_normal() {
+    let lost =
+        "voice: line A-Briefing-1 (#40) is in no voice set or bank read (0 banks: []): not heard";
+    let read = "voice bank: vo_a.english read: 1 tables, 9 lines, 9 sounds";
+    quiet(&(at(9.0, lost) + &at(12.0, read)));
+    // Read before it, or long after: the line is in no bank.
+    let log = at(5.0, read) + &at(9.0, lost) + &at(60.0, read);
+    alarm(&log, Kind::VoiceMissing, 9.0, 4);
+}
+
+#[test]
 fn a_failed_throw_check_is_an_alarm() {
     let line = |word: &str| {
         format!(

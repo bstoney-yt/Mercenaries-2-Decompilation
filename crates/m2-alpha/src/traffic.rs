@@ -265,9 +265,6 @@ impl Traffic {
             MOST_STANDING.saturating_sub(standing),
             MOST_OUT.saturating_sub(moving),
         ];
-        if room == [0, 0] {
-            return;
-        }
         let mut due: Vec<(f32, u32)> = Vec::new();
         let mut skip: Vec<(u32, &'static str)> = Vec::new();
         for t in self.points.values() {
@@ -288,9 +285,8 @@ impl Traffic {
         }
         due.sort_by(|a, b| a.0.total_cmp(&b.0));
         for (_, entity) in due {
-            if room == [0, 0] {
-                break;
-            }
+            // With both shares taken too, each one due is told apart: the
+            // log has to show who is turned away.
             let share = usize::from(self.points[&entity].route.len() >= 2);
             if room[share] == 0 {
                 skip.push((entity, NO_ROOM));
@@ -1013,6 +1009,45 @@ mod tests {
         fn drive_away(&mut self, i: usize, to: f32) {
             let id = self.vehicles[i].id.unwrap();
             self.places.insert(id, Vec3::new(to, 0.0, 0.0));
+        }
+    }
+
+    // Both limits full: every spawner due is still turned away by name, and
+    // timed from then on; none asks for a vehicle.
+    #[test]
+    fn a_spawner_met_with_both_limits_full_is_told_it_has_no_room() {
+        let mut r = Roadblock::new(0, None, false);
+        let new = r.traffic.points[&7].clone();
+        let route = vec![Vec3::ZERO, Vec3::new(0.0, 0.0, 50.0)];
+        for i in 0..(MOST_STANDING + MOST_OUT) as u32 {
+            let mut p = new.clone();
+            p.entity = 100 + i;
+            if i as usize >= MOST_STANDING {
+                p.route = route.clone();
+            }
+            r.traffic.loading.insert(p.entity, (0.0, 0));
+            r.traffic.points.insert(p.entity, p);
+        }
+        // Two she has only now come to: one standing, one with a path.
+        for (entity, route) in [(200, Vec::new()), (201, route)] {
+            let mut p = new.clone();
+            (p.entity, p.route) = (entity, route);
+            r.traffic.points.insert(entity, p);
+        }
+        for _ in 0..3 {
+            r.traffic.pass(
+                &[],
+                |_| 0,
+                |_| None,
+                Vec3::ZERO,
+                |_| true,
+                1.0,
+                |_, _, _| panic!("no room for any"),
+            );
+        }
+        for entity in [200, 201] {
+            assert_eq!(r.traffic.skipped.get(&entity), Some(&NO_ROOM));
+            assert_eq!(r.traffic.no_room.get(&entity), Some(&2.0));
         }
     }
 
