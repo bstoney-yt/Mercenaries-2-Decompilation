@@ -10397,7 +10397,7 @@ impl Combat {
                 // it would lie there for good.
                 // Gone out of the world ([`in_world`]), or in the sea
                 // (0x82296940 strikes it).
-                in_world(next) && !f.physics.water().is_some_and(|w| at.y < w)
+                in_world(next) && !f.physics.sea_at(at.x, at.z).is_some_and(|w| at.y < w)
             }
             Projectile::Army {
                 at,
@@ -10441,7 +10441,7 @@ impl Combat {
                 // Gone out of the world ([`in_world`]), or in the sea, as
                 // hers: a soldier's round has no reach of its own either
                 // (0x82296660).
-                in_world(next) && !f.physics.water().is_some_and(|w| at.y < w)
+                in_world(next) && !f.physics.sea_at(at.x, at.z).is_some_and(|w| at.y < w)
             }
             Projectile::Round {
                 at,
@@ -10477,7 +10477,7 @@ impl Combat {
                 *flown += len;
                 // Into the sea: it bursts there. Out of the world: gone,
                 // without a burst ([`in_world`]).
-                if f.physics.water().is_some_and(|w| at.y < w) {
+                if f.physics.sea_at(at.x, at.z).is_some_and(|w| at.y < w) {
                     blasts.push((*at, *blast, None));
                     return false;
                 }

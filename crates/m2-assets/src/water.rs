@@ -158,6 +158,32 @@ impl WaterHeights {
         ])
     }
 
+    /// Whether the grid says there is no water at all in the cell
+    /// (`column`, `row`): it is inside the grid and none of its four points
+    /// has any. False at the grid's last row or column.
+    pub fn cell_dry(&self, column: usize, row: usize) -> bool {
+        self.corners(column, row)
+            .is_some_and(|c| c.iter().all(|&h| h <= NO_WATER + 1.0))
+    }
+
+    /// The cell holding world (`x`, `z`), if inside the grid.
+    pub fn cell_at(&self, x: f32, z: f32) -> Option<(usize, usize)> {
+        let c = ((x - self.origin[0]) / self.cell).floor();
+        let r = ((z - self.origin[1]) / self.cell).floor();
+        if !(c >= 0.0 && r >= 0.0) {
+            return None;
+        }
+        let (c, r) = (c as usize, r as usize);
+        (c + 1 < self.columns && r + 1 < self.rows).then_some((c, r))
+    }
+
+    /// Whether the grid says there is no water, the sea's included, over
+    /// world (`x`, `z`) ([`Self::cell_dry`]). False outside the grid: past
+    /// it is open sea.
+    pub fn dry(&self, x: f32, z: f32) -> bool {
+        self.cell_at(x, z).is_some_and(|(c, r)| self.cell_dry(c, r))
+    }
+
     /// The water's surface over world (`x`, `z`), the points taken as the
     /// corners of a surface running between them (bilinear across each
     /// cell), dry points and the sea's included: where one corner has a
@@ -262,10 +288,31 @@ mod tests {
         assert!((w.surface(-16.0, -16.0).unwrap() - -25.45).abs() < 1e-4);
         // Between a pool's point and a dry one, under both.
         assert!(w.surface(16.0, 0.0).unwrap() < -30.0);
+        // Dry only where no corner has water, never outside the grid.
+        assert!(!w.dry(16.0, 0.0) && !w.dry(-16.0, 0.0));
+        assert!(!w.dry(-40.0, 0.0) && !w.dry(40.0, 0.0) && !w.dry(f32::NAN, 0.0));
         // The last row and column bound no cell.
         assert_eq!(w.corners(2, 0), None);
         assert_eq!(w.surface(40.0, 0.0), None);
         assert_eq!(w.surface(-40.0, 0.0), None);
+    }
+
+    #[test]
+    fn a_cell_is_dry_only_with_four_dry_points() {
+        let d = NO_WATER;
+        // Columns at x -48, -16, 16, 48: water at the first only.
+        let w = WaterHeights::parse_section(&section(
+            4,
+            2,
+            32.0,
+            &[-36.0, d, d, d, /**/ -36.0, d, d, d],
+        ))
+        .unwrap();
+        assert!(!w.cell_dry(0, 0) && w.cell_dry(1, 0) && w.cell_dry(2, 0));
+        assert!(!w.dry(-17.0, 0.0) && w.dry(-15.0, 0.0) && w.dry(47.0, 0.0));
+        assert_eq!(w.cell_at(-15.0, 0.0), Some((1, 0)));
+        // Past the last column there is no cell to be dry.
+        assert!(!w.cell_dry(3, 0) && !w.dry(48.0, 0.0) && !w.dry(0.0, 17.0));
     }
 
     #[test]

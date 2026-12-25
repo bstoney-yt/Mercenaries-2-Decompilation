@@ -833,6 +833,9 @@ pub struct Player {
     pub holstered: bool,
     /// In the water, out of her depth: she swims ([`Swim`]).
     pub swim: Option<Swim>,
+    /// Under the sea's level where there is no water
+    /// ([`Physics::sea_at`]): logged once as she goes under it.
+    dry_below_sea: bool,
 }
 
 /// Swimming: how long she has been in, for the stroke's start.
@@ -883,6 +886,21 @@ impl Player {
         self.swimming() || self.holstered
     }
 
+    /// Logs, once as she goes under it, a place below the sea's level that
+    /// has no `water` over it, with what says so (an underpass, #1751).
+    fn note_dry_below_sea(&mut self, physics: &Physics, at: Vec3, water: Option<f32>) {
+        let under = physics.water().map_or(0.0, |sea| sea - at.y);
+        if water.is_some() || under <= 0.0 {
+            self.dry_below_sea = false;
+        } else if under > 1.0 && !self.dry_below_sea {
+            self.dry_below_sea = true;
+            eprintln!(
+                "water: none at {at:.1}, {under:.1} m under the sea's level: {}",
+                physics.water_reason(at.x, at.z)
+            );
+        }
+    }
+
     /// Swims her when the water under her is out of her depth
     /// ([`SWIM_START`]), `direction` the way she is told to go: she floats
     /// at the surface, drawn there ([`Player::model_matrix`]), goes at her swimming speed for her pace ([`Player::swim_speeds`]) and plays
@@ -902,8 +920,17 @@ impl Player {
     /// [`Physics::water_at`]).
     fn update_swim(&mut self, physics: &Physics, direction: Vec3, speed: f32, dt: f32) -> bool {
         let at = self.character.position;
-        let Some(water) = physics.water_at(at.x, at.z) else {
-            self.swim = None;
+        let water = physics.water_at(at.x, at.z);
+        self.note_dry_below_sea(physics, at, water);
+        let Some(water) = water else {
+            // Swum past the water's edge: back to her standing shape.
+            if let Some(s) = self.swim.take() {
+                eprintln!(
+                    "player: out of the water at {at:.1}: {}",
+                    physics.water_reason(at.x, at.z)
+                );
+                self.character.height = s.stand;
+            }
             return false;
         };
         let top = at.y.max(water) + 1.0;
@@ -918,6 +945,10 @@ impl Player {
                 && self.leap == Leap::No =>
             {
                 eprintln!("player: out of her depth ({depth:.1} m) at {at:.1}: she swims");
+                eprintln!(
+                    "water: at {at:.1} decided by {}",
+                    physics.water_reason(at.x, at.z)
+                );
                 // The swim shape: a ball of her radius from her position up
                 // to 2r + 0.1 (shape 3, 0x82177340).
                 let stand = self.character.height;
@@ -1146,6 +1177,7 @@ impl Player {
             reloading: None,
             binoculars: None,
             swim: None,
+            dry_below_sea: false,
             holstered: false,
         }
     }
@@ -4678,6 +4710,62 @@ mod tests {
             p.update(&physics, Intent::default(), dt);
         }
         assert!((p.character.position.y - 12.0).abs() < 0.05);
+    }
+
+    // #1751: an underpass in Maracaibo below the sea's level was swum in.
+    // The ground at y 10, the sea at 12.
+    #[test]
+    fn below_the_seas_level_she_swims_only_where_the_heights_have_water() {
+        const DRY: f32 = m2_assets::water::NO_WATER;
+        let mut physics = ground();
+        physics.set_water(12.0);
+        let heights = |heights: Vec<f32>| {
+            std::sync::Arc::new(m2_assets::water::WaterHeights {
+                columns: 3,
+                rows: 2,
+                cell: 8.0,
+                origin: [-8.0, -4.0],
+                heights,
+                wet: Vec::new(),
+            })
+        };
+        let dt = 1.0 / 60.0;
+        let start = |physics: &Physics| {
+            let mut p = Player::new(0.0, 0.0, std::f32::consts::FRAC_PI_2, None);
+            p.swim_speeds = [1.0, 2.0, 3.0, 5.0];
+            for _ in 0..usize::from(SETTLED) + 30 {
+                p.update(physics, Intent::default(), dt);
+            }
+            p
+        };
+        // No water at any point round her: she stands on the ground.
+        physics.set_inland(heights(vec![DRY; 6]));
+        let p = start(&physics);
+        assert!(!p.swimming());
+        assert!((p.character.position.y - 10.0).abs() < 0.2);
+        assert!(p.dry_below_sea);
+        assert!(physics.water_reason(0.0, 0.0).contains("no water"));
+        // The sea at the points west of her only: she swims in the cell
+        // they bound (x -8..0), and stands once past it.
+        physics.set_inland(heights(vec![12.0, DRY, DRY, 12.0, DRY, DRY]));
+        let mut p = start(&physics);
+        let tall = p.character.height;
+        p.swim_at(Vec3::new(-6.0, 12.0, 0.0));
+        p.update(&physics, Intent::default(), dt);
+        assert!(p.swimming());
+        assert!(p.character.height < tall);
+        let forward = Intent {
+            movement: Vec2::Y,
+            ..Intent::default()
+        };
+        for _ in 0..90 {
+            // By where she is as the step starts.
+            let wet = p.character.position.x < 0.0;
+            p.update(&physics, forward, dt);
+            assert_eq!(p.swimming(), wet);
+        }
+        assert!(p.character.position.x > 0.0, "{}", p.character.position);
+        assert_eq!(p.character.height, tall);
     }
 
     // Out of the water onto a ledge under a quay too low to stand under

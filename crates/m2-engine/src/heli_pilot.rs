@@ -403,8 +403,7 @@ impl PilotWorld for Sight<'_> {
     }
 
     fn water(&mut self, at: Vec3) -> Option<f32> {
-        let _ = at;
-        self.physics.water()
+        self.physics.sea_at(at.x, at.z)
     }
 }
 

@@ -2615,7 +2615,7 @@ impl Game {
                     } else if far < hold - HOLD_SLACK
                         && world.physics.vehicle_held(id)
                         // A boat floats on the sea, whatever is under it.
-                        && ((v.spec.is_boat() && world.physics.water().is_some())
+                        && ((v.spec.is_boat() && world.physics.sea_at(at.x, at.z).is_some())
                             || world
                                 .physics
                                 .cast_ray_past(at + Vec3::Y, Vec3::NEG_Y, HOLD_GROUND, id)
@@ -5298,9 +5298,9 @@ impl Game {
             // the sea (no ground hit, or ground under the sea level) the
             // water twin at the surface (inferred: the 360 sets its water
             // flag when its ground query finds no ground).
-            let sea = world.settings.sea_level;
-            let water = hit.is_none() || ground.y < sea;
-            let surface = if water { ground.y.max(sea) } else { ground.y };
+            let sea = world.physics.sea_at(ground.x, ground.z);
+            let water = hit.is_none() || sea.is_some_and(|s| ground.y < s);
+            let surface = sea.map_or(ground.y, |s| ground.y.max(s));
             if let Some((template, radius)) =
                 m2_engine::particles::rotor_wash(at.y - surface, spin, water)
             {
@@ -8322,7 +8322,7 @@ pub(crate) fn place(
     };
     // Level, as deep as it floats, where the seabed is under its keel (or
     // hasn't loaded).
-    let float = physics.water().filter(|&water| {
+    let float = physics.sea_at(at.x, at.z).filter(|&water| {
         let keel = water - float_depth(&v.spec) + v.spec.hull.0.y;
         v.spec.is_boat() && ground(at).is_none_or(|h| h < keel)
     });
@@ -9028,7 +9028,7 @@ fn height_above(physics: &Physics, v: &ParkedVehicle) -> Option<f32> {
         physics
             .cast_ray_fixed(at, Vec3::NEG_Y, GROUND_PROBE)
             .map(|(d, _)| at.y - d),
-        physics.water(),
+        physics.sea_at(at.x, at.z),
         at.y,
         physics
             .cast_ray_past(at, Vec3::NEG_Y, HEIGHT_RAY, id)
@@ -9067,13 +9067,16 @@ fn entrance_place(physics: &Physics, v: &ParkedVehicle, entrance: Option<u32>) -
 }
 
 pub(crate) fn can_get_out(physics: &Physics, v: &ParkedVehicle) -> bool {
-    let (Some(water), Some(id)) = (physics.water(), v.id.filter(|_| v.spec.is_boat())) else {
+    let Some(id) = v.id.filter(|_| v.spec.is_boat()) else {
         return true;
     };
     let Some(at) = physics.vehicle_transform(id) else {
         return true;
     };
     let out = door_out(at, &v.spec);
+    let Some(water) = physics.sea_at(out.x, out.z) else {
+        return true;
+    };
     let top = Vec3::new(out.x, water + 2.0, out.z);
     physics
         .cast_ray_past(top, Vec3::NEG_Y, 2.0 + WADE, id)
