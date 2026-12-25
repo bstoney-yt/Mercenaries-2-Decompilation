@@ -5030,9 +5030,7 @@ impl MissionLink {
                 if denials > self.denials
                     && let Some(why) = silent
                 {
-                    let line = support::refusal(&why, None);
-                    eprintln!("mission: her mark is refused, she is told {line:?}");
-                    tell(&mut self.support_notice, line);
+                    tell_denied(&mut self.support_notice, &why);
                 }
                 self.denials = denials;
                 self.stock_counts = game
@@ -7922,6 +7920,14 @@ fn support_denials(lua: &mlua::Lua) -> (u32, Option<String>) {
 /// Puts `line` up as her next support notice ([`MissionView::support_notice`]).
 fn tell(notice: &mut Option<(u32, String)>, line: String) {
     *notice = Some((notice.as_ref().map_or(1, |n| n.0 + 1), line));
+}
+
+/// Tells her a mark is turned down. `why` is the scripts' key for the
+/// reason ("basic"), not words for her: it is only logged
+/// ([`support::DENIED`]).
+fn tell_denied(notice: &mut Option<(u32, String)>, why: &str) {
+    eprintln!("mission: the scripts refuse her mark ({why:?}), and she is told so");
+    tell(notice, support::DENIED.to_owned());
 }
 
 const CONTRACT_DELIVERIES: &str = r#"
@@ -13463,6 +13469,17 @@ mod tests {
             .exec()
             .unwrap();
         assert_eq!(support_denials(&lua), (1, None));
+    }
+
+    // The play test of 2026-12-24's OilCon002 marks were denied as "basic".
+    #[test]
+    fn a_denied_marks_reason_key_is_not_shown_to_her() {
+        let mut notice = None;
+        for (n, why) in ["basic", "medium", "jammer", "nodrop"].iter().enumerate() {
+            tell_denied(&mut notice, why);
+            let line = "[red][PDA.Support.denied.denied]".to_owned();
+            assert_eq!(notice, Some((n as u32 + 1, line)));
+        }
     }
 
     #[test]

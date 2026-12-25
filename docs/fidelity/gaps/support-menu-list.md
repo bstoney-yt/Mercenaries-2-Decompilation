@@ -32,6 +32,8 @@ nothing in it, so support could only be picked blind. The mapped notes are
 - **Costs:** `nCashCost` and `nFuelCost` as the catalogue has them; a free
   item says `FREE`. An item from her stockpile takes only fuel when called
   (economy.md), so its cash figure is what it is sold for.
+  `FREE` is of cash only: a free use still takes the item's fuel, and is used
+  up before any other (economy.md, From samples), so its fuel is shown too.
 - **Unknown:** how the scripts' menu orders and steers several items. To
   settle it, read the listing of the menu's module on a machine with the
   game (`cargo run -p m2-game --example support -- <vz.wad> --listing
@@ -49,15 +51,22 @@ nothing in it, so support could only be picked blind. The mapped notes are
   **Unknown**.
 - **Ours, now:** such an item is grey in the list and says "Copter
   unavailable" (the recruit's name is the scripts'). **Inferred:** a state
-  of `true` in `_tRecruitStates` is free and anything else is out. The item
-  can still be picked; the scripts decide.
+  of `true` in `_tRecruitStates` is free (the shop check frees recruits by
+  setting it). For any other state `IsRecruitAvailable` is asked, and an item
+  it finds free is not greyed. The item can still be picked; the scripts
+  decide.
 - **Invented:** a refused call puts a red line in the HUD's message box, in
   the wording of the scripts' other denials
   (`[red][PDA.Support.denied.denied]`), with the item and who is out.
 - **A mark turned down where it lies** (`MrxSupport.DenialMessage`): in the
   same log it reached the port as a `print` only; the HUD got no message box
-  call for it. The port now shows the line with the scripts'
-  reason, unless the scripts made a HUD call for it.
+  call for it. The port now shows the red "denied" line, unless the
+  scripts made a HUD call for it.
+- **Invented:** that line gives no reason. The scripts pass a key for it
+  (`basic` in this log; `medium`, `jammer`, `nodrop`), which is no text for
+  the player, so it goes to the console only. **Unknown:** how, or whether,
+  the scripts turn the key into words. To settle it, read `DenialMessage` in
+  the listing of `MrxSupport` and look its strings up in the string table.
 
 ## The smoke has no count and is not in the hand (behavioral discrepancy)
 
@@ -82,7 +91,8 @@ Synthetic data only: `the_open_menu_lists_every_item_as_they_are_given_and_taken
 `the_satellite_bomb_alone_is_left_to_the_games_own_box`,
 `the_support_menus_list_is_drawn_around_the_chosen_line`,
 `a_refused_call_names_the_item_and_who_is_out`,
-`a_refused_call_is_told_once_each`, `the_scripts_support_denials_are_counted`,
+`a_refused_call_is_told_once_each`,
+`a_denied_marks_reason_key_is_not_shown_to_her`, `the_scripts_support_denials_are_counted`,
 `a_recruit_out_on_a_call_is_named_for_the_items_that_need_them` and
 `a_throw_without_a_grab_puts_the_grenade_in_her_hand_as_it_begins`.
 

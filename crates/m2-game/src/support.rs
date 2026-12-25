@@ -148,8 +148,9 @@ return o:Commence() ~= false
 /// From the scripts: the support manager keeps each recruit's state in
 /// `_tRecruitStates`, by the name's hash (`MrxSupportManager.
 /// IsRecruitAvailable`). Inferred: `true` there means free, as the shop
-/// check has long set it so; anything else, out. A recruit with no state
-/// counts as free here.
+/// check has long set it so. Of any other state `IsRecruitAvailable`
+/// itself, which the scripts' menu greys by, is asked, and what it finds
+/// free is not named here. A recruit with no state counts as free.
 pub fn busy_recruit(lua: &Lua, key: &str) -> mlua::Result<Option<String>> {
     let code = r#"
 local key = ...
@@ -162,6 +163,10 @@ if type(who) ~= "string" or type(states) ~= "table" then return nil end
 local state = states[String.GetHash(who)]
 if state == nil then state = states[who] end
 if state == nil or state == true then return nil end
+if type(m.IsRecruitAvailable) == "function" then
+    local ok, free = pcall(m.IsRecruitAvailable, who)
+    if ok and free then return nil end
+end
 return who
 "#;
     lua.load(code).set_name("=busy recruit").call(key)
@@ -300,6 +305,23 @@ mod tests {
             .exec()
             .unwrap();
         assert_eq!(busy("crate"), None);
+        // Free by a state that is not `true`: the scripts' own answer holds.
+        lua.load(
+            r#"
+            local m = MrxSupportManager
+            m._tRecruitStates["hash of Copter"] = "ready"
+            function m.IsRecruitAvailable(who)
+                return m._tRecruitStates[String.GetHash(who)] == "ready"
+            end
+            "#,
+        )
+        .exec()
+        .unwrap();
+        assert_eq!(busy("crate"), None);
+        lua.load(r#"MrxSupportManager._tRecruitStates["hash of Copter"] = "out""#)
+            .exec()
+            .unwrap();
+        assert_eq!(busy("crate").as_deref(), Some("Copter"));
     }
 
     #[test]

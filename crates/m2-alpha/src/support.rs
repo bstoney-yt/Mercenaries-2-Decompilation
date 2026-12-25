@@ -260,17 +260,25 @@ pub struct Stocked {
     pub busy: Option<String>,
 }
 
-/// What the message box says of a support call turned down: the game's own
-/// "denied" line in the red the scripts give it, then what for.
+/// The game's own "denied" line, in the red the scripts give it
+/// (`MrxSupport.DenialMessage`): all the message box says of a mark turned
+/// down where it lies.
 ///
-/// From the scripts: `MrxSupport.DenialMessage` words its line
-/// `[red][PDA.Support.denied.denied]` and the reason. Invented: that a call
-/// refused before it starts, `what` the item and `busy` the recruit who is
-/// out, says so in the same way. The port's scripts only `print` that
-/// ("Copter unavailable!", whose words are taken here); what the 360 shows
-/// is not known.
+/// Invented: that the reason is left out. The scripts hand
+/// `DenialMessage` a key for it ("basic", "medium", "jammer"), and how, or
+/// whether, they word that for the player has not been read; the key itself
+/// is no text for her, so it goes to the console only.
+pub const DENIED: &str = "[red][PDA.Support.denied.denied]";
+
+/// What the message box says of a support call refused before it starts,
+/// `what` the item's name and `busy` the recruit who is out.
+///
+/// Invented: that it is said, in the way of the scripts' own denials
+/// ([`DENIED`]). The port's scripts only `print` it ("Copter
+/// unavailable!", whose words are taken here); what the 360 shows is not
+/// known.
 pub fn refusal(what: &str, busy: Option<&str>) -> String {
-    let line = format!("[red][PDA.Support.denied.denied] {what}");
+    let line = format!("{DENIED} {what}");
     match busy {
         Some(who) => format!("{line}: {who} unavailable"),
         None => line,
@@ -1993,8 +2001,8 @@ mod tests {
             "[red][PDA.Support.denied.denied] Listening Post: Copter unavailable"
         );
         assert_eq!(
-            refusal("basic", None),
-            "[red][PDA.Support.denied.denied] basic"
+            refusal("Listening Post", None),
+            "[red][PDA.Support.denied.denied] Listening Post"
         );
     }
 
