@@ -190,6 +190,26 @@ mod tests {
         }
     }
 
+    /// A honk is heard at a faction gate for `HONK_HEARD` seconds, and the
+    /// disguise it drops is not back within them: she can't have both.
+    #[test]
+    fn a_disguise_a_honk_drops_is_not_back_while_a_gate_hears_it() {
+        let mut d = Disguise::default();
+        run(&mut d, &tick(Some("Vza")), 10.5);
+        assert_eq!(d.holds(), Some("Vza"));
+        let honk = Tick {
+            honks: 1,
+            ..tick(Some("Vza"))
+        };
+        d.update(honk, 1.0 / 60.0);
+        let steps = (m2_game::api::HONK_HEARD * 60.0).ceil() as usize;
+        for _ in 0..steps {
+            assert_eq!(d.holds(), None);
+            d.update(tick(Some("Vza")), 1.0 / 60.0);
+        }
+        assert_eq!(d.holds(), None);
+    }
+
     #[test]
     fn someone_watching_within_the_radius_drains_it_over_forty_seconds() {
         let mut d = Disguise::default();

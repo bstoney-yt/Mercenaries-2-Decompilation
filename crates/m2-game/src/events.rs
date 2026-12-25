@@ -122,6 +122,12 @@ pub trait World {
     /// text is about the horn, which only a vehicle has, so on foot she is
     /// seen. Read the other way, the gate would never open to her on foot.
     ///
+    /// Nor is it asked while her disguise holds. From the 360 code: one
+    /// press of the horn drops the disguise at once (0x8242E7A0 ->
+    /// 0x824457F8). From the scripts: a gate takes her for the faction she
+    /// is disguised as. Inferred: so were a honk needed, no gate could ever
+    /// take her for it.
+    ///
     /// Only a `<` test asks this: a `>` test, by which a gate sees her
     /// gone, does not, or one opened would stay open as she drove off
     /// (inferred).

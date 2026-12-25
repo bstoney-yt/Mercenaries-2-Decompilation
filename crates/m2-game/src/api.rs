@@ -1575,9 +1575,9 @@ impl Pursuit {
 }
 
 /// How long after a honk the friendly faction gates know she is in her
-/// vehicle,
-/// seconds (invented: the gate script needs her within 20 m to judge
-/// her, and the game's text says only that she must honk).
+/// vehicle, seconds (invented: the gate script needs her within 20 m to
+/// judge her, and the game's text says only that she must honk). Disguised,
+/// she needs none ([`crate::events::World::unheard_at_gate`]).
 pub const HONK_HEARD: f32 = 3.0;
 
 /// The reserve that stands for infinite ammunition
@@ -2095,6 +2095,12 @@ pub enum Localized<'a> {
 }
 
 impl ScriptWorld {
+    /// Whether her vehicle disguise holds, as `Object.IsDisguised` answers
+    /// the scripts (0x823309B0).
+    pub fn is_disguised(&self) -> bool {
+        self.disguise.is_some_and(|(_, held)| held)
+    }
+
     /// What the game calls `guid`: by its own `LocalizedName` record, else
     /// its template's (0x823DAF68); `None` when neither has one (the game
     /// shows nothing then).
@@ -3169,7 +3175,7 @@ impl World for ScriptWorld {
         let hers = self
             .player
             .is_some_and(|p| self.vehicle_of(p).is_some_and(|v| a == p || a == v));
-        hers && self.gates.contains(&gate) && self.honk_heard <= 0.0
+        hers && self.gates.contains(&gate) && self.honk_heard <= 0.0 && !self.is_disguised()
     }
     fn died(&self, guid: u32) -> bool {
         !self.is_alive(guid) && !self.removed_alive.contains(&guid)
@@ -4751,9 +4757,7 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
     // manager then takes the vehicle's faction for hers).
     add(&object, "IsDisguised", |w, _, a| {
         let her = id(a.first()).is_some_and(|g| Some(g) == w.player);
-        values([Value::Boolean(
-            her && w.disguise.is_some_and(|(_, held)| held),
-        )])
+        values([Value::Boolean(her && w.is_disguised())])
     })?;
     add(&object, "GetPosition", |w, _, a| {
         match id(a.first()).and_then(|g| w.objects.get(&g)) {
@@ -10755,6 +10759,64 @@ mod tests {
         events.update_shared(0.1, &world);
         let commands = world.borrow_mut().take_commands();
         assert!(commands.contains(&Command::CloseGate(70)), "{commands:?}");
+    }
+
+    /// A Venezuelan gate, hostile to the PMC, and her at it in a Venezuelan
+    /// jeep: whether its script came to judge her, and whether it opened.
+    /// The script is a stand-in for `friendlygate`, which is the game's: it
+    /// takes her for her vehicle's faction while `Object.IsDisguised`, else
+    /// for the PMC's, and opens to its own.
+    fn hostile_gate(disguise: Option<(f32, bool)>, honked: bool) -> (bool, bool) {
+        let (host, world) = setup();
+        {
+            let mut w = world.borrow_mut();
+            w.edit_labels(1, |labels, _| labels.push("Hero".into()));
+            w.edit_labels(50, |labels, _| labels.push("VZ".into()));
+            *w.objects.get_mut(&1).unwrap().vehicle = Some(50);
+            w.insert(70, Object::new("_vzoutpost_wallgate", [15.0, 0.0, 5.0]));
+            w.gates.insert(70);
+            w.disguise = disguise;
+            w.honk_heard = if honked { HONK_HEARD } else { 0.0 };
+        }
+        let events = crate::events::Events::default();
+        events.install(host.lua()).unwrap();
+        host.lua()
+            .load(
+                r#"
+                local gate = Sys.StringToGuid('70')
+                judged = false
+                Event.Create(Event.ObjectProximity, { "Hero", gate, "<", 20 }, function(near)
+                    judged = true
+                    local her = near[1]
+                    if Object.IsDisguised(her)
+                      and Object.HasLabel(Vehicle.GetFromRider(her), "VZ") then
+                        Object.OpenGate(gate)
+                    end
+                end)
+                "#,
+            )
+            .exec()
+            .unwrap();
+        events.update_shared(0.1, &world);
+        let opened = (world.borrow_mut().take_commands()).contains(&Command::OpenGate(70));
+        (host.lua().globals().get("judged").unwrap(), opened)
+    }
+
+    #[test]
+    fn a_hostile_gate_opens_to_her_disguised_without_the_horn() {
+        assert_eq!(hostile_gate(Some((100.0, true)), false), (true, true));
+        // Draining, but it still holds.
+        assert_eq!(hostile_gate(Some((40.0, true)), false), (true, true));
+    }
+
+    #[test]
+    fn a_hostile_gate_stays_shut_to_her_undisguised_with_or_without_the_horn() {
+        // Not in disguise yet, or in none: no honk, not seen.
+        assert_eq!(hostile_gate(Some((60.0, false)), false), (false, false));
+        assert_eq!(hostile_gate(None, false), (false, false));
+        // The honk that lets it see her has dropped her disguise
+        // (0x824457F8), so it judges her as the PMC.
+        assert_eq!(hostile_gate(Some((0.0, false)), true), (true, false));
     }
 
     #[test]
