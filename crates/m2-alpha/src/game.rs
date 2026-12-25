@@ -344,6 +344,13 @@ pub struct Game {
     /// The seat (its `SeatLink` name) she sat down in before she slid over
     /// to the one she has, until the scripts are told of it.
     pub slid_from: Option<u32>,
+    /// The seats (vehicle guid, `SeatLink` name) the scripts sat someone
+    /// of theirs in ([`crate::ride::split_script_seats`]).
+    pub script_seats: HashSet<(u32, u32)>,
+    /// The vehicle (guid) she has just taken and those of its seats whose
+    /// riders, the scripts' own, she put out: for the mission to bring
+    /// them out, and any other foe of the scripts' aboard.
+    pub taken: Option<(u32, Vec<u32>)>,
     /// The vehicle and turret ([`m2_engine::vehicle::VehicleSpec::aimers`])
     /// her seat aimed last frame; let go, it turns back to centre.
     pub aimed: Option<(usize, usize)>,
@@ -754,6 +761,8 @@ impl Game {
             slid_from: None,
             aimed: None,
             stow: None,
+            script_seats: Default::default(),
+            taken: None,
             boarding: None,
             hands: Default::default(),
             exit_confirm: Default::default(),
@@ -2038,7 +2047,14 @@ impl Game {
                             if let Some((i, b, _)) = boarding {
                                 player.landed = true;
                                 let v = &mut scene.vehicles[i];
-                                let out = crate::ride::empty_seats(&mut v.crew, &b.out);
+                                let (ours, scripts) = crate::ride::split_script_seats(
+                                    crate::ride::Ride::of(v),
+                                    v.guid,
+                                    &self.script_seats,
+                                    b.out,
+                                );
+                                self.taken = v.guid.map(|g| (g, scripts));
+                                let out = crate::ride::empty_seats(&mut v.crew, &ours);
                                 if !out.is_empty() {
                                     eprintln!(
                                         "hijack: she takes the {} from {} rider(s)",
@@ -4717,6 +4733,51 @@ impl Game {
         };
         let db = &world.index.template_db;
         let out = take_seat(&mut self.scene.vehicles[i])
+            .into_iter()
+            .map(|who| {
+                let model = db.get(&who).and_then(|t| t.model);
+                (who, model)
+            })
+            .collect();
+        put_out(
+            &mut self.scene.people,
+            &self.scene.riders,
+            &self.scene.vehicles[i],
+            &world.physics,
+            i,
+            out,
+            player.character.position,
+        );
+    }
+
+    /// She has hijacked vehicle `i`: the foes still in its other seats get
+    /// out ([`crate::ride::foes_aboard`]), as they do when she takes one by
+    /// the use key. The hijack's scripts see to its driver alone. Those the
+    /// contract's scripts seated are left to the mission ([`Self::taken`]).
+    pub(crate) fn foes_get_out(&mut self, i: usize) {
+        let Some(v) = self.scene.vehicles.get_mut(i) else {
+            return;
+        };
+        let ride = crate::ride::Ride::of(v);
+        let foes = crate::ride::foes_aboard(ride, &self.scene.people);
+        let foes = foes.into_iter().map(Some).collect();
+        let (seats, scripts) =
+            crate::ride::split_script_seats(ride, v.guid, &self.script_seats, foes);
+        self.taken = v.guid.map(|g| (g, scripts));
+        let out = crate::ride::empty_seats(&mut v.crew, &seats);
+        if out.is_empty() {
+            return;
+        }
+        eprintln!(
+            "hijack: {} foe(s) get out of the {}: {out:?}",
+            out.len(),
+            v.spec.label
+        );
+        let (Some(world), Some(player)) = (&self.scene.world, &self.scene.player) else {
+            return;
+        };
+        let db = &world.index.template_db;
+        let out = out
             .into_iter()
             .map(|who| {
                 let model = db.get(&who).and_then(|t| t.model);
@@ -8647,8 +8708,9 @@ fn vehicle_words(kind: &str, mass: f32) -> Vec<u32> {
 
 /// Those put out of vehicle `v`'s (`vehicles[i]`) seats (`out`, by
 /// template and its own model) stand by its door, in the looks they had
-/// seated, and run from her (at `her`): in playtest 6 the driver she took
-/// a car from was gone.
+/// seated, and fight her or run from her (at `her`;
+/// [`crate::npc::People::put_out`]): in playtest 6 the driver she took a car
+/// from was gone.
 fn put_out(
     people: &mut crate::npc::People,
     riders: &[crate::hijack::Rider],
@@ -10892,6 +10954,34 @@ mod tests {
             Some(Switched::Hands(Weapon::Rifle))
         );
         assert_eq!(switch_weapon(false, true, Weapon::Rifle, 0), None);
+    }
+
+    // Put out, they stand beside the vehicle: a foe to fight, others to run.
+    #[test]
+    fn those_put_out_stand_beside_the_vehicle() {
+        let mut physics = Physics::new();
+        let mut v = crate::hijack::tests::truck(0x50, &[]);
+        let id = physics.add_vehicle(&v.spec, Vec3::new(10.0, 0.0, 5.0), 0.0);
+        physics.step(1.0 / 60.0);
+        v.id = Some(id);
+        let mut people = crate::npc::People::default();
+        people.set_hostile(["Vza"].into_iter().collect());
+        for who in ["VZ Heavy", "Civ Driver"] {
+            people.add_kind(crate::npc::tests::kind(who, true));
+        }
+        let out = ["VZ Heavy", "Civ Driver"].map(|who| (who.to_owned(), Some(1)));
+        let her = Vec3::new(10.0, 0.0, 5.0);
+        super::put_out(&mut people, &[], &v, &physics, 0, out.into(), her);
+        assert_eq!(people.npcs.len(), 2);
+        let at = physics.vehicle_transform(id).unwrap();
+        for n in &people.npcs {
+            let p = at.inverse().transform_point3(n.character.position);
+            let (lo, hi) = v.spec.bounds;
+            assert!(p.x < lo.x || p.x > hi.x, "outside its hull: {p}");
+            assert!(p.length() < 10.0, "beside it: {p}");
+        }
+        assert!(people.npcs[0].soldier && !people.npcs[0].flees());
+        assert!(!people.npcs[1].soldier && people.npcs[1].flees());
     }
 
     #[test]

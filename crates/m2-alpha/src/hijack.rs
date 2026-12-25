@@ -239,6 +239,8 @@ struct Active {
     first: Option<usize>,
     /// Whether the scripts last showed or hid her (`SetVisible`).
     shown: Option<bool>,
+    /// The vehicle, as the scripts know it.
+    vehicle_guid: u32,
     /// The crewman, as the scripts know him, and his template.
     crewman: u32,
     crew: String,
@@ -1066,6 +1068,7 @@ impl Hijacks {
             );
             self.active = Some(Active {
                 pistol_parent,
+                vehicle_guid: vehicle,
                 crewman,
                 crew: c.crew.clone(),
                 hijackee: None,
@@ -2686,6 +2689,18 @@ fn follow(
             // The template the script spawns, its own effects.
             game.combat.show_fx(what, Vec3::from(*position));
         }
+        // The scripts hold her, the vehicle and its crewman invincible
+        // from start to end (reason "Hijack"). The crewman is only drawn,
+        // nothing hits him.
+        if let Command::Invincible { guid, on } = c {
+            if guid == a.hero {
+                eprintln!("hijack: the scripts hold her invincible: {on}");
+                game.combat.hijack_invincible = on;
+            } else if guid == a.vehicle_guid {
+                game.combat.hijack_vehicle = on.then_some(a.vehicle);
+            }
+            continue;
+        }
         let Command::Hijack(h) = c else {
             continue;
         };
@@ -2751,6 +2766,7 @@ fn follow(
                     p.driving = Some(a.vehicle);
                     p.landed = true;
                 }
+                game.foes_get_out(a.vehicle);
                 over = true;
             }
             // Whether the scripts hide her (gone in through the hatch)
@@ -2825,6 +2841,12 @@ fn follow(
     a.actions = left;
     for (g, _) in done {
         mission.action_finished(g);
+    }
+    // Over, these scripts run no more: a hold they left on ends here.
+    if over {
+        game.combat.hijack_invincible = false;
+        game.combat.hijack_vehicle = None;
+        mission.world().borrow_mut().invincible.clear();
     }
     // Over, the vehicle's parts are its own again.
     if over && let Some(v) = game.scene.vehicles.get_mut(a.vehicle) {
@@ -3843,7 +3865,7 @@ fn play(game: &mut Game, hash: u32, action: u32) -> Option<usize> {
 /// A seat's name hash: the name the population table gives
 /// ([`m2_engine::population::seat_name`]), or its hash when that name is
 /// unknown and so written in hex.
-fn seat_hash(seat: &str) -> u32 {
+pub(crate) fn seat_hash(seat: &str) -> u32 {
     if seat.len() == 8
         && let Ok(h) = u32::from_str_radix(seat, 16)
     {
@@ -3979,7 +4001,7 @@ fn request_door(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     // `Vehicle.OpenDoor(target, "pivot")` (PmcCon033's targets pop up):
     // the door swings open over its `TimeToOpen` and stays; `CloseDoor`
     // swings it shut again, and then it is let go.
@@ -4060,6 +4082,192 @@ mod tests {
         // No Die clip: the Dead from the start.
         assert_eq!(seated_death(None, true, 0.0), Some((1, false)));
         assert_eq!(seated_death(None, false, 0.0), None);
+    }
+
+    /// A hijack under way of vehicle 0, by her (guid 1), its scripts' own
+    /// commands to follow.
+    fn under_way() -> Active {
+        Active {
+            vehicle: 0,
+            hero: 1,
+            set: None,
+            actions: Vec::new(),
+            held: Vec::new(),
+            clip: None,
+            pistol_parent: None,
+            vehicle_clip: None,
+            lift: None,
+            first: None,
+            shown: None,
+            vehicle_guid: 80,
+            crewman: 2,
+            crew: "VZ Soldier".into(),
+            hijackee: None,
+            pending: None,
+            roof: None,
+            hatch: None,
+            crew_loop: None,
+            crew_offset: None,
+            lift_known: None,
+            grips: Vec::new(),
+            vehicle_nodes: None,
+            vehicle_started: 0.0,
+        }
+    }
+
+    pub(crate) fn truck(guid: u32, crew: &[(&str, &str)]) -> crate::scene::ParkedVehicle {
+        crate::scene::ParkedVehicle {
+            spec: crate::npc::tests::tank(m2_engine::tuning::VehicleTuning::default()),
+            model: crate::npc::tests::empty_model(),
+            id: None,
+            wrecked: false,
+            guid: Some(guid),
+            spot: None,
+            crew: crew
+                .iter()
+                .map(|&(s, w)| (s.to_owned(), w.to_owned()))
+                .collect(),
+            turret: 0.0,
+            hijack_nodes: Vec::new(),
+            door_turns: Vec::new(),
+            gun: 0.0,
+            aims: Vec::new(),
+            rolled: 0.0,
+            fake_wheels: None,
+            fired: 0,
+            mg_fired: 0,
+            mount_fired: Vec::new(),
+            damage: 0.0,
+            hit: 0.0,
+            parts: None,
+            loose: Vec::new(),
+            debris_thrown: false,
+            gone: false,
+        }
+    }
+
+    /// A game with one crewed vehicle, a hijack of it under way, and what
+    /// [`follow`] makes of the Lua `lines` its scripts run next.
+    struct Play {
+        game: Game,
+        mission: Mission,
+        active: Option<Active>,
+    }
+
+    impl Play {
+        fn new(crew: &[(&str, &str)]) -> Self {
+            let mut backend = m2_render::NullBackend::new();
+            let scene = crate::scene::Scene::new(&mut backend).unwrap();
+            let camera = crate::camera::FlyCamera::looking_at(Vec3::ZERO, Vec3::Z);
+            let mut game = Game::new(scene, camera);
+            game.scene.player = Some(crate::player::Player::new(0.0, 0.0, 0.0, None));
+            game.scene.vehicles.push(truck(0x50, crew));
+            (game.scene.people).set_hostile(["Vza"].into_iter().collect());
+            Self {
+                game,
+                mission: Mission::new(GameData::default(), "Jennifer", [0.0; 3]).unwrap(),
+                active: Some(under_way()),
+            }
+        }
+
+        fn run(&mut self, lines: &str) -> bool {
+            self.mission.run(lines, "test").unwrap();
+            let commands = self.mission.take_commands();
+            follow(
+                &mut self.active,
+                &mut HashMap::new(),
+                &ClipTimes::default(),
+                &mut self.mission,
+                commands,
+                &mut self.game,
+            )
+        }
+
+        /// A lethal round at her: the health she lost.
+        fn shot(&mut self) -> f32 {
+            let mut physics = m2_engine::Physics::new();
+            let arsenal = crate::combat::Arsenal::default();
+            let scene = &mut self.game.scene;
+            let mut field = crate::combat::Field {
+                physics: &mut physics,
+                player: scene.player.as_mut().unwrap(),
+                people: &mut scene.people,
+                vehicles: &mut scene.vehicles,
+                arsenal: &arsenal,
+                explosives: &mut [],
+            };
+            (self.game.combat).hurt_player_crushed(&mut field, 1.0e6, Vec3::X)
+        }
+    }
+
+    // Play test of 2026-12-24 (Scorpion90): the hijack's scripts made her
+    // invincible in their own host, the rounds hurt her all the same and
+    // she died in it.
+    #[test]
+    fn nothing_hurts_her_while_the_hijack_holds_her_invincible() {
+        let mut p = Play::new(&[]);
+        assert!(p.run(
+            r#"Object.SetInvincible(2, true, "Hijack")
+               Object.SetInvincible(1, true, "Hijack")
+               Object.SetInvincible(80, true, "Hijack")"#
+        ));
+        assert_eq!(p.shot(), 0.0);
+        assert!(!p.game.scene.player.as_ref().unwrap().down);
+        assert_eq!(p.game.combat.hijack_vehicle, Some(0));
+        // The contract's scripts, in their host, let go of a hold of
+        // theirs (survival mode's 3 s): the hijack's stands.
+        p.game.combat.invincible = true;
+        p.game.combat.invincible = false;
+        assert_eq!(p.shot(), 0.0);
+        // Theirs over, she can be hurt.
+        assert!(p.run(
+            r#"Object.SetInvincible(1, false, "Hijack")
+               Object.SetInvincible(80, false, "Hijack")"#
+        ));
+        assert_eq!(p.game.combat.hijack_vehicle, None);
+        assert!(p.shot() > 0.0);
+        // A hold on something else isn't the vehicle's.
+        assert!(p.run(r#"Object.SetInvincible(7, true, "Hijack")"#));
+        assert_eq!(p.game.combat.hijack_vehicle, None);
+    }
+
+    #[test]
+    fn a_hold_the_hijack_leaves_on_ends_with_it() {
+        for end in ["HijackComplete", "HijackAbortDone"] {
+            let mut p = Play::new(&[]);
+            assert!(p.run(r#"Object.SetInvincible(1, true, "Hijack")"#));
+            assert!(!p.run(&format!("Vehicle.{end}(1)")), "{end}: over");
+            assert!(!p.game.combat.untouchable(), "{end}");
+            // The next one's hold is told again.
+            p.active = Some(under_way());
+            assert!(p.run(r#"Object.SetInvincible(1, true, "Hijack")"#));
+            assert!(p.game.combat.untouchable(), "{end}");
+        }
+    }
+
+    // Play test of 2026-12-24 (OilCon002's bank truck): its VZ gunner sat
+    // on in the back. A friend stays. One the scripts seated is left to the
+    // mission, which knows who he is.
+    #[test]
+    fn a_hijack_puts_every_foe_out_of_the_vehicle() {
+        let mut p = Play::new(&[
+            ("seat_driver", "VZ Soldier"),
+            ("47c8bcd3", "VZ Heavy (Light MG)"),
+            ("seat_front_right", "OC Executive"),
+            ("seat_rear", "VZ Officer"),
+        ]);
+        let rear = (0x50, seat_hash("seat_rear"));
+        p.game.script_seats.insert(rear);
+        assert!(!p.run("Vehicle.HijackComplete(1)"));
+        let left: Vec<&str> = (p.game.scene.vehicles[0].crew.iter())
+            .map(|c| c.1.as_str())
+            .collect();
+        assert_eq!(left, ["OC Executive", "VZ Officer"]);
+        assert_eq!(p.game.taken, Some((0x50, vec![rear.1])));
+        // Failed, all of them stay, the driver too.
+        let mut p = Play::new(&[("seat_driver", "VZ Soldier"), ("47c8bcd3", "VZ Heavy")]);
+        assert!(!p.run("Vehicle.HijackAbortDone(1)"));
+        assert_eq!(p.game.scene.vehicles[0].crew.len(), 2);
     }
 
     #[test]
