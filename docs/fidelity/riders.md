@@ -295,6 +295,10 @@ factor) and claims seats (100 / (d² + 100), 20.0); the port has no seat
 claims. Not ported yet; both are listed in the port checklist sent with
 this page.
 
+Where the port places people in hijacks, exits and as passengers, and what
+is still open there, is in
+[gaps/people-placed-round-vehicles.md](gaps/people-placed-round-vehicles.md).
+
 ## Open
 
 - The names of rider states 5 to 15, and what listeners of rider events

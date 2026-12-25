@@ -402,9 +402,48 @@ pub fn seat_frame(at: Vec3, turn: Quat, offset: Vec3) -> Mat4 {
     Mat4::from_rotation_translation(turn, at + turn * offset)
 }
 
+/// Where the clips of getting in or out play from, model space: getting
+/// in, her seat, turned as it is; getting out, the entrance she leaves by,
+/// at the entrance's own height.
+///
+/// From the 360 code: 0x822A2298 puts her at the entrance for the exit
+/// clip. From a play log of 2026-12-24: the entrances are on the ground
+/// (y 0.00 on the Alouette III, the AMX30 and the Scorpion 90) while the
+/// driver's seats are not (0.86, 2.00 and 1.48 m up), so the seat's
+/// height, which this used, raised the whole clip by that much. The cars'
+/// seats are at 0, which hid it. That the exit isn't turned with the
+/// entrance is measured (the Valiant).
+pub fn boarding_origin(exiting: bool, seat: (Vec3, Quat), entrance: Option<Vec3>) -> (Vec3, Quat) {
+    entrance
+        .filter(|_| exiting)
+        .map_or(seat, |e| (e, Quat::IDENTITY))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Play test of 2026-12-24: out of the helicopter she started about
+    /// 3 feet over it, out of the APC she floated over its roof.
+    #[test]
+    fn an_exit_clip_starts_at_its_entrances_height_not_the_seats() {
+        let turn = Quat::from_rotation_y(0.4);
+        // A helicopter's, an APC's and a car's seat and entrance.
+        for (seat, entrance) in [
+            (Vec3::new(-0.4, 0.86, 2.0), Vec3::new(-1.75, 0.0, 1.6)),
+            (Vec3::new(0.7, 1.54, 1.1), Vec3::new(1.9, 0.0, 1.1)),
+            (Vec3::new(0.4, 0.0, -0.1), Vec3::new(1.5, 0.07, -0.5)),
+        ] {
+            let out = boarding_origin(true, (seat, turn), Some(entrance));
+            assert_eq!(out, (entrance, Quat::IDENTITY));
+            // Getting in, and with no entrance known, the seat.
+            assert_eq!(
+                boarding_origin(false, (seat, turn), Some(entrance)),
+                (seat, turn)
+            );
+            assert_eq!(boarding_origin(true, (seat, turn), None), (seat, turn));
+        }
+    }
 
     /// Playtest of build-20261217: Fiona sat in the PMC HQ facing along the
     /// room, 79 degrees off her desk: only her seat's place was used.

@@ -12,23 +12,30 @@
 //! values the hijackable vehicles give (round H2): the script field holds
 //! the name hash of a script in `vz.wad`, the point field a hardpoint name
 //! hash, the radius metres (1 at a tank's hatch, 2-5 at a helicopter's
-//! door).
+//! door). Their names were matched by hash later: `HijackScript`,
+//! `DoorName`, `UseDistance` and `bHijackOnly`. So the "point" is the
+//! entrance's door, not where the entrance is: that is its link's
+//! `Hardpoint`.
+//!
+//! Where the crewman's clips play is [`crew_fit`] and [`crew_frame`].
 
 use std::collections::HashMap;
 
 use m2_assets::{Layer, name_hash};
+use m2_math::glam::{Mat4, Quat, Vec3};
 
 use crate::tuning::Table;
 
 /// `EntranceLink`'s field naming the entrance template (the same key as
 /// `PhysicalLink`'s link field; its name is unknown).
 const LINK: u32 = 0x5470_4554;
-/// `EntranceParameters`' fields (names unknown).
+/// `EntranceParameters`' fields: `HijackScript`, `DoorName` and
+/// `UseDistance` (names matched by hash).
 const SCRIPT: u32 = 0x2c5d_34dc;
 const POINT: u32 = 0xa841_3df8;
 const RADIUS: u32 = 0xffc5_4ecf;
-/// 0 on the helicopters' entrances (the AH-1Z's, Mi-35's, ...), 1 on the
-/// rest; meaning unknown.
+/// `bHijackOnly` (name matched by hash): 0 on the helicopters' entrances
+/// (the AH-1Z's, Mi-35's, ...), 1 on the rest.
 const FLAG: u32 = 0x2920_51f3;
 
 /// A way to hijack a vehicle.
@@ -39,8 +46,8 @@ pub struct HijackEntrance {
     /// The name hash of the script that plays it (`hijack_m1a2`): its
     /// global `StartHijack(hijacker, hijackee, seat, vehicle)` starts it.
     pub script: u32,
-    /// The name hash of the hardpoint the hijacker goes to
-    /// (`DriverHatch`), when it gives one (the bank truck's doesn't).
+    /// Its `DoorName` (`DriverHatch`), when it gives one (the bank
+    /// truck's doesn't): the door it opens, whose name is also a node's.
     pub point: Option<u32>,
     /// How near the hijacker must be, metres.
     pub radius: f32,
@@ -185,9 +192,152 @@ pub fn seat_link_fields(db: &Layer<'_>) -> HashMap<u32, Vec<Vec<(u32, u32)>>> {
     out
 }
 
+/// How near (flat, metres) his struggle loop's pelvis must be to his first
+/// clip's for the loop to share its space (Invented). In the play log of
+/// 2026-12-24 the Scorpion 90's own loop is 0.1 m from it; the M113 and the
+/// bank truck have none, and the tables' catch-all idle they fall back on
+/// is 2.0 and 3.6 m from it.
+pub const LOOP_NEAR: f32 = 1.5;
+/// How near (metres) the entrance must put his first clip to where the
+/// vehicle's own fit puts it to be taken (Invented).
+pub const ENTRANCE_NEAR: f32 = 1.0;
+
+/// What places a hijacked crewman's clips.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CrewFit {
+    /// The hijack entrance's hardpoint.
+    Entrance,
+    /// His struggle loop's pelvis at the hatch.
+    Hatch,
+    /// His first clip's pelvis over the driver's seat.
+    Seat,
+}
+
+/// How far the crewman's clips are moved, the vehicle's space, to have him
+/// where the vehicle's own data has him. All his clips share one space,
+/// which is not the vehicle's: `first` is his pelvis in the middle of his
+/// first clip, `hatch` where the hatch hinges and his pelvis in his struggle
+/// loop there, `seat` his pelvis as he sits in the driver's seat.
+///
+/// By the hatch where the loop is of the same space ([`LOOP_NEAR`]; fitted
+/// to the footage on the M1A2 and the AMX30). Else by the seat, flat:
+/// Inferred from a play log of 2026-12-24, where in his first clips on the
+/// M113, the bank truck and the Scorpion 90 he is within 0.03 m of the seat
+/// across and at its height, and off it along the vehicle only.
+pub fn crew_fit(
+    first: Vec3,
+    hatch: Option<(Vec3, Vec3)>,
+    seat: Option<Vec3>,
+) -> Option<(Vec3, CrewFit)> {
+    let flat = |v: Vec3| v.with_y(0.0);
+    hatch
+        .filter(|&(_, pelvis)| flat(pelvis - first).length() <= LOOP_NEAR)
+        .map(|(hatch, pelvis)| (hatch - pelvis, CrewFit::Hatch))
+        .or_else(|| seat.map(|s| (flat(s - first), CrewFit::Seat)))
+}
+
+/// Where the origin of the crewman's clips goes, the vehicle's space: at
+/// the hijack entrance's hardpoint, with its turn, when that agrees with
+/// the `fit` ([`crew_fit`]) within [`ENTRANCE_NEAR`] at `first`, or there is
+/// no fit; else by the fit.
+///
+/// From the 360 code: a hijack's start (0x822A3098) links the hijacked
+/// rider to the vehicle with the entrance's id, in the table whose rows are
+/// placed by their hardpoint (0x83656008). That the id leads to the
+/// entrance link's `Hardpoint` is Inferred, and nobody has seen where that
+/// lies on a vehicle: hence the check against the fit.
+pub fn crew_frame(
+    entrance: Option<(Vec3, Quat)>,
+    fit: Option<(Vec3, CrewFit)>,
+    first: Vec3,
+) -> Option<(Mat4, CrewFit)> {
+    entrance
+        .map(|(at, turn)| Mat4::from_rotation_translation(turn, at))
+        .filter(|m| {
+            fit.is_none_or(|(by, _)| {
+                (m.transform_point3(first) - (first + by)).length() <= ENTRANCE_NEAR
+            })
+        })
+        .map(|m| (m, CrewFit::Entrance))
+        .or_else(|| fit.map(|(by, how)| (Mat4::from_translation(by), how)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A truck and an APC with no struggle loop of their own, and a tank
+    /// with one, on made-up numbers of the size the play log of 2026-12-24
+    /// gave: (first clip's pelvis, hatch, loop's pelvis, seated pelvis).
+    const TRUCK: [Vec3; 4] = [
+        Vec3::new(0.6, 1.2, 3.5),
+        Vec3::new(-0.9, 1.3, 1.2),
+        Vec3::new(0.0, 1.0, -0.1),
+        Vec3::new(0.6, 1.2, 0.4),
+    ];
+    const APC: [Vec3; 4] = [
+        Vec3::new(0.7, 1.9, -1.9),
+        Vec3::new(0.7, 2.0, 0.8),
+        Vec3::new(0.0, 1.0, -0.1),
+        Vec3::new(0.7, 2.5, 1.0),
+    ];
+    const TANK: [Vec3; 4] = [
+        Vec3::new(0.4, 1.8, -4.2),
+        Vec3::new(0.4, 2.5, -2.0),
+        Vec3::new(0.4, 2.5, -4.3),
+        Vec3::new(0.4, 2.5, -1.7),
+    ];
+
+    #[test]
+    fn a_hijacked_crewman_plays_at_his_seat_on_every_kind_of_vehicle() {
+        for ([first, hatch, pelvis, seat], how) in [
+            (TRUCK, CrewFit::Seat),
+            (APC, CrewFit::Seat),
+            (TANK, CrewFit::Hatch),
+        ] {
+            let fit = crew_fit(first, Some((hatch, pelvis)), Some(seat));
+            let (m, by) = crew_frame(None, fit, first).unwrap();
+            assert_eq!(by, how);
+            let off = (m.transform_point3(first) - seat).with_y(0.0);
+            // Before, moved by the catch-all idle: 4.6 m off on the truck,
+            // 1.9 m on the APC.
+            assert!(off.length() < 0.5, "{how:?}: {off}");
+        }
+    }
+
+    #[test]
+    fn the_hijack_entrance_places_him_when_it_agrees_with_his_seat() {
+        let [first, hatch, pelvis, seat] = APC;
+        let fit = crew_fit(first, Some((hatch, pelvis)), Some(seat));
+        // In front of the hull, on the ground: his clips' origin.
+        let bow = (Vec3::new(0.0, 0.0, 2.7), Quat::IDENTITY);
+        let (m, how) = crew_frame(Some(bow), fit, first).unwrap();
+        assert_eq!((how, m), (CrewFit::Entrance, Mat4::from_translation(bow.0)));
+        // Turned about, or at the side door, it is not where he is.
+        let turned = (bow.0, Quat::from_rotation_y(std::f32::consts::PI));
+        let side = (Vec3::new(1.9, 0.0, 1.0), Quat::IDENTITY);
+        for e in [turned, side] {
+            assert_eq!(crew_frame(Some(e), fit, first).unwrap().1, CrewFit::Seat);
+        }
+        // Alone, it is all there is.
+        assert_eq!(
+            crew_frame(Some(side), None, first).unwrap().1,
+            CrewFit::Entrance
+        );
+        assert_eq!(crew_frame(None, None, first), None);
+    }
+
+    #[test]
+    fn the_entrance_fields_have_names() {
+        for (name, key) in [
+            ("HijackScript", SCRIPT),
+            ("DoorName", POINT),
+            ("UseDistance", RADIUS),
+            ("bHijackOnly", FLAG),
+        ] {
+            assert_eq!(name_hash(name), key, "{name}");
+        }
+    }
 
     #[test]
     fn the_hijack_scripts_and_points_are_name_hashes() {

@@ -4542,6 +4542,27 @@ impl MissionLink {
                 .get(&g)
                 .filter(|o| o.alive)
                 .map(|o| Vec3::from(o.position));
+            // In a passenger's seat of it, once it is in the scene (else
+            // at its origin).
+            let seat = her_ride_seat(game, mission, &self.vehicles, g);
+            if game.aboard_seat != seat.map(|s| s.0) {
+                game.aboard_seat = seat.map(|s| s.0);
+                match seat {
+                    Some((s, at)) => eprintln!(
+                        "mission: aboard {g:#x} she has seat {:08x}, at {:.2?} in its space",
+                        s.seat,
+                        at.w_axis.truncate().to_array()
+                    ),
+                    None => eprintln!("mission: aboard {g:#x} no seat is known: at its origin"),
+                }
+            }
+            let at = at.map(|at| {
+                seat.and_then(|(_, local)| {
+                    let (_, place) = game.scene.flights.copter(g)?;
+                    Some((place * local).w_axis.truncate())
+                })
+                .unwrap_or(at)
+            });
             match (at, game.scene.player.as_mut()) {
                 (Some(at), Some(p)) => {
                     p.character.position = at;
@@ -4575,9 +4596,10 @@ impl MissionLink {
                     let at = on_foot?;
                     rides(game, mission)
                         .into_iter()
-                        .find(|(_, p)| {
-                            p.with_y(0.0).distance(at.with_y(0.0)) <= RIDE_REACH
-                                && (p.y - at.y).abs() <= CONTEXT_RISE
+                        .find(|(g, p)| {
+                            (p.with_y(0.0).distance(at.with_y(0.0)) <= RIDE_REACH
+                                && (p.y - at.y).abs() <= CONTEXT_RISE)
+                                || at_ride_door(game, &self.vehicles, *g, at)
                         })
                         .map(|(g, _)| (g, RIDE_IN.to_owned()))
                 }),
@@ -7155,8 +7177,62 @@ fn rides(game: &Game, mission: &Mission) -> Vec<(u32, Vec3)> {
 /// hers: the alpha shows it only while it flies a delivery.
 fn board_ride(game: &mut Game, mission: &mut Mission, g: u32) {
     eprintln!("mission: she boards {g:#x} as a passenger");
+    if let (Some((spec, place)), Some(p)) =
+        (game.scene.flights.copter(g), game.scene.player.as_ref())
+    {
+        eprintln!(
+            "mission: she stood at {:.2?} in its space; its entrances {:.2?}",
+            place
+                .inverse()
+                .transform_point3(p.character.position)
+                .to_array(),
+            spec.entrances
+                .iter()
+                .map(|(e, at)| (e.name, at.to_array()))
+                .collect::<Vec<_>>()
+        );
+    }
     mission.ride_as_passenger(g);
     game.aboard = Some(g);
+}
+
+/// Which passenger's seat of the scripts' helicopter `g` is hers: the one
+/// after those the scripts seated in it.
+fn her_ride_index(fleet: &Fleet, g: u32) -> usize {
+    (fleet.passengers.values())
+        .filter(|(v, s)| *v == g && matches!(s, Seated::Passenger(_)))
+        .count()
+}
+
+/// Her seat in the scripts' helicopter `g` and where it is in its model.
+/// `None` until it flies in the scene, or with no passenger's seat.
+fn her_ride_seat(
+    game: &Game,
+    mission: &Mission,
+    fleet: &Fleet,
+    g: u32,
+) -> Option<(crate::game::AboardSeat, m2_math::glam::Mat4)> {
+    let (spec, _) = game.scene.flights.copter(g)?;
+    let (seat, at) = crate::flights::passenger_seat(spec, her_ride_index(fleet, g))?;
+    let w = mission.world().borrow();
+    let db = &game.scene.world.as_ref()?.index.template_db;
+    let template = *db.ids(&w.objects.get(&g)?.name).first()?;
+    Some((
+        crate::game::AboardSeat {
+            copter: g,
+            template,
+            seat,
+        },
+        at,
+    ))
+}
+
+/// Whether she, at `at`, is by a door of the scripts' helicopter `g` that
+/// her seat in it is got in through.
+fn at_ride_door(game: &Game, fleet: &Fleet, g: u32, at: Vec3) -> bool {
+    (game.scene.flights.copter(g)).is_some_and(|(spec, place)| {
+        crate::flights::at_passenger_entrance(spec, place, her_ride_index(fleet, g), at)
+    })
 }
 
 /// How far the scripts' place for her may lie from where she is before
@@ -7190,15 +7266,19 @@ fn log_held_apart(game: &Game, mission: &Mission, fleet: &Fleet, logged: &mut i6
     }
 }
 
-/// She gets out of the helicopter `g` she rode in: onto the floor beside
-/// it (3 m off, invented), and the scripts are told.
+/// She gets out of the helicopter `g` she rode in: at her seat's exit
+/// ([`exit_point`]), else beside it (3 m off, invented), and the scripts
+/// are told.
 fn leave_ride(game: &mut Game, mission: &mut Mission, g: u32) {
-    eprintln!("mission: she gets out of {g:#x}");
+    let exit = (game.aboard_seat.take())
+        .filter(|s| s.copter == g)
+        .and_then(|s| game.scene.flights.passenger_exit(g, Seated::Seat(s.seat)));
+    eprintln!("mission: she gets out of {g:#x}, at {exit:.2?}");
     game.aboard = None;
     game.rode = Some(g);
     mission.ride(None);
     if let Some(p) = game.scene.player.as_mut() {
-        let at = p.character.position + Vec3::new(3.0, 0.0, 0.0);
+        let at = exit.unwrap_or(p.character.position + Vec3::new(3.0, 0.0, 0.0));
         p.drop_at(at);
     }
 }

@@ -291,6 +291,41 @@ pub fn exit_point(spec: Option<&VehicleSpec>, place: Mat4, seated: Seated) -> Ve
     place.transform_point3(local)
 }
 
+/// The passenger's seat `k` of a vehicle ([`exit_point`]'s `Passenger(k)`):
+/// its `SeatLink` `Name` and its hardpoint in the model.
+pub fn passenger_seat(spec: &VehicleSpec, k: usize) -> Option<(u32, Mat4)> {
+    let seats = spec.seating.as_ref()?;
+    let seat = &seats.seats[seats.passenger_seat(k)?];
+    let node = spec
+        .node_names
+        .iter()
+        .position(|&n| Some(n) == seat.hardpoint)?;
+    Some((seat.name, *spec.rest.get(node)?))
+}
+
+/// Whether someone at `her` (world space) is in reach of an entrance
+/// passenger seat `k` of a vehicle placed by `place` is got in through: an
+/// entrance's `UseDistance` and [`m2_engine::seats::SEARCH_PAD`], as the
+/// vehicles she gets into herself (0x82440F30).
+pub fn at_passenger_entrance(spec: &VehicleSpec, place: Mat4, k: usize, her: Vec3) -> bool {
+    let Some(seats) = spec.seating.as_ref() else {
+        return false;
+    };
+    let Some(seat) = seats.passenger_seat(k) else {
+        return false;
+    };
+    seats.seats[seat]
+        .rows
+        .iter()
+        .filter(|r| r.can_enter)
+        .filter_map(|r| spec.entrances.iter().find(|(e, _)| e.name == r.link_name))
+        .filter(|(e, _)| !e.params.hijack_only && e.params.use_distance > 0.0)
+        .any(|(e, at)| {
+            place.transform_point3(*at).distance(her)
+                < e.params.use_distance + m2_engine::seats::SEARCH_PAD
+        })
+}
+
 /// A delivery's helicopter: the scripts' object and its pilot, its model
 /// and the sound bank its template names, if known.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -2331,6 +2366,64 @@ mod tests {
     }
 
     use super::*;
+
+    // Play of 2026-12-24: aboard the contact's helicopter she stood at its
+    // origin, inside its body, and could get in only near that.
+    #[test]
+    fn a_passenger_boards_by_the_doors_and_sits_in_the_seat() {
+        use m2_engine::seats::{Entrance, EntranceParams, EntranceToSeatRow, Seat, VehicleSeats};
+        let door = |name: u32, node: u32| Entrance {
+            name,
+            hardpoint: Some(node),
+            params: EntranceParams::default(),
+        };
+        let seat = |name: u32, driver: bool, node: u32, way: u32| Seat {
+            name,
+            hardpoint: Some(node),
+            driver,
+            gunner: false,
+            hijackable: false,
+            player_use: true,
+            toss_speed: 0.0,
+            min_ditch_speed: 0.0,
+            rows: vec![EntranceToSeatRow {
+                link_name: way,
+                can_enter: true,
+                can_exit: true,
+            }],
+            links: Vec::new(),
+            turret: None,
+            flags: Default::default(),
+            camera: None,
+        };
+        let mut spec = crate::npc::tests::tank(m2_engine::tuning::VehicleTuning::default());
+        // Nodes: the pilot's seat and door, the cabin's seat and door.
+        spec.node_names = vec![1, 2, 3, 4];
+        let (cabin, side) = (Vec3::new(-0.6, 0.8, 0.5), Vec3::new(-1.6, 0.0, 4.5));
+        spec.rest = [
+            Vec3::new(0.4, 0.8, 2.0),
+            Vec3::new(1.6, 0.0, 2.0),
+            cabin,
+            side,
+        ]
+        .map(Mat4::from_translation)
+        .to_vec();
+        let spec = spec.with_seating(Some(std::sync::Arc::new(VehicleSeats {
+            seats: vec![seat(10, true, 1, 20), seat(11, false, 3, 21)],
+            entrances: vec![door(20, 2), door(21, 4)],
+            ..Default::default()
+        })));
+        assert_eq!(
+            passenger_seat(&spec, 0),
+            Some((11, Mat4::from_translation(cabin)))
+        );
+        let place = Mat4::from_translation(Vec3::new(50.0, 0.0, 0.0));
+        let near = |p: Vec3| at_passenger_entrance(&spec, place, 0, place.transform_point3(p));
+        // By her own door, further than 4 m from its origin.
+        assert!(near(side + Vec3::new(-0.8, 0.0, 0.2)));
+        assert!(!near(Vec3::new(2.0, 0.0, 2.0)), "the pilot's door");
+        assert!(!near(side + Vec3::X * -2.5), "out of reach");
+    }
 
     // With no exit entrance known, riders get out beside the vehicle:
     // passengers on alternate sides, a pair a metre further back, turned

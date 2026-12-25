@@ -27,8 +27,9 @@
 //! play from the driver's seat's point, all in one place: from the ground
 //! in front, up over the gun barrel (the line's caption: "climbing up
 //! tank barrel"), to the roof the hatch hinges in. The crewman (drawn as a rider is, on his kind's
-//! skeleton) plays his so that in his struggle loop his pelvis is at the
-//! hatch: half out of it. The camera sits close at her chest, from her
+//! skeleton) plays his in the driver's seat, and in his struggle loop, where the
+//! vehicle has one, his pelvis is at the hatch: half out of it
+//! ([`m2_engine::hijack::crew_frame`]). The camera sits close at her chest, from her
 //! side of the vehicle, as the footage's does. The scripts' own calls
 //! to the HUD (the buttons to press) go to the game's HUD
 //! ([`Hijacks::take_gui_calls`]).
@@ -43,9 +44,14 @@
 //! 0.05 m of the fit to the footage, 0.9 m under that roof on the M1A2,
 //! 2.1 m on the AMX30), where the vehicle's origin had her first clip
 //! 0.5 m (M1A1) and 1.8 m (AMX30) underground. The 360 code's placing
-//! of a seated character was not traced. The crewman's clips play some
-//! 6 m behind the tank, moved so his loop's pelvis lands within 0.1 m of
-//! the hatch (both tanks; inferred against the footage). The camera's
+//! of a seated character was not traced. The crewman's clips are not cut
+//! about the vehicle's origin (they play some 6 m behind a tank, 2.7 m
+//! behind the M113, 3 m ahead of the bank truck): the 360 links him to
+//! the hijack entrance (0x822A3098), whose hardpoint places them when it
+//! agrees with the vehicle's own fit; else that fit does: his loop's
+//! pelvis at the hatch (within 0.1 m on both tanks; inferred against the
+//! footage), or without a loop of its own his first clip at the driver's
+//! seat (inferred from the play log of 2026-12-24). The camera's
 //! distance and angle are from the footage.
 //!
 //! [`ParkedVehicle::crew`]: crate::scene::ParkedVehicle::crew
@@ -64,8 +70,8 @@ use m2_assets::WadArchive;
 use m2_assets::animation::{ANIMATION_TYPE, Clip};
 use m2_assets::animation_table;
 use m2_engine::Install;
-use m2_engine::hijack::HijackEntrance;
-use m2_engine::seat_aim::{hardpoint_place, seat_frame};
+use m2_engine::hijack::{HijackEntrance, crew_fit, crew_frame};
+use m2_engine::seat_aim::{boarding_origin, hardpoint_place, seat_frame};
 use m2_engine::vehicle_door::{Door, Step, Swing};
 use m2_game::api::Command;
 use m2_game::hijack::{ClipTimes, HijackCommand, Minigame};
@@ -201,8 +207,11 @@ struct Candidate {
     template: String,
     entrance: HijackEntrance,
     crew: String,
-    /// The entrance's hardpoint, in the world.
+    /// The entrance's door ([`HijackEntrance::point`]), in the world.
     at: Vec3,
+    /// The entrance's own hardpoint ([`HijackEntrance::hardpoint`]), the
+    /// vehicle's space.
+    entrance_at: Option<(Vec3, Quat)>,
 }
 
 /// A hijack under way.
@@ -242,10 +251,16 @@ struct Active {
     roof: Option<f32>,
     /// Where that hatch hinges (the vehicle's space).
     hatch: Option<Vec3>,
-    /// The crewman's struggle loop, and how far his clips are moved to
-    /// put him half out of the hatch there.
+    /// The crewman's struggle loop, where the tables give the vehicle one
+    /// of its own, and his clip sitting in the driver's seat.
     crew_loop: Option<u32>,
-    crew_offset: Option<Vec3>,
+    crew_idle: Option<u32>,
+    /// His pelvis in the middle of his first clip, as it is cut.
+    crew_first: Option<Vec3>,
+    /// The hijack entrance's hardpoint ([`Candidate::entrance_at`]).
+    entrance_at: Option<(Vec3, Quat)>,
+    /// Where his clips' origin goes, the vehicle's space ([`crew_frame`]).
+    crew_offset: Option<Mat4>,
     /// The lift worked out ahead from her pistol loop, once.
     lift_known: Option<f32>,
     /// The lifts that put her feet on the hatch's roof in her clips holding
@@ -941,6 +956,10 @@ impl Hijacks {
                     .or(v.spec.door)
                     .unwrap_or(Vec3::ZERO);
                 let spot = at.transform_point3(local);
+                let entrance_at = e.hardpoint.and_then(|h| {
+                    let source = game.scene.source.as_mut();
+                    point(&mut self.points, source, v.spec.model, h)
+                });
                 // In reach of the hull; of its entrances, the nearest.
                 let mine = at.inverse().transform_point3(here);
                 let (lo, hi) = v.spec.bounds;
@@ -955,6 +974,7 @@ impl Hijacks {
                             entrance: *e,
                             crew: crew.clone(),
                             at: spot,
+                            entrance_at,
                         },
                     ));
                 }
@@ -1024,16 +1044,22 @@ impl Hijacks {
                 .and_then(|source| vehicle_nodes(source, model));
             // The crewman's struggle at the hatch, by the driver's seat.
             let set = l.clips.sets.get(&c.template.to_ascii_lowercase()).copied();
-            let crew_loop = set.and_then(|s| {
-                l.clips
-                    .seat_clip(
-                        "InVehicle",
-                        "ActionHijackHijackeeBLoopA",
-                        s,
-                        m2_assets::name_hash("seat_driver"),
-                    )
-                    .map(|c| c.0)
-            });
+            // Only a loop of the vehicle's own: the M113 and the bank truck
+            // have none, and the tables fall back on a standing idle.
+            let driver = Some(m2_assets::name_hash("seat_driver"));
+            let crew_idle = set.and_then(|s| l.clips.seated(s, driver));
+            let crew_loop = set
+                .and_then(|s| seat_action_clip(&l.clips, driver, s, "ActionHijackHijackeeBLoopA"))
+                .filter(|&c| Some(c) != crew_idle);
+            eprintln!(
+                "hijack: entrance {:08x} hardpoint {:08x?} at {:.2?}, door {:08x?} at {:.2?}, driver's seat {:.2?}, the crewman's own loop {crew_loop:08x?}, seated clip {crew_idle:08x?}",
+                c.entrance.entrance,
+                c.entrance.hardpoint,
+                c.entrance_at,
+                c.entrance.point,
+                at.inverse().transform_point3(c.at),
+                v.spec.seat,
+            );
             self.active = Some(Active {
                 pistol_parent,
                 crewman,
@@ -1043,6 +1069,9 @@ impl Hijacks {
                 roof: None,
                 hatch: None,
                 crew_loop,
+                crew_idle,
+                crew_first: None,
+                entrance_at: c.entrance_at,
                 crew_offset: None,
                 lift_known: None,
                 grips: Vec::new(),
@@ -1243,16 +1272,12 @@ impl Hijacks {
         // the lift fitted to the hatch's roof, the first clip on the
         // ground (the old way).
         let seat = scene.vehicles[a.vehicle].spec.seat;
-        let origin = at.transform_point3(seat.unwrap_or(Vec3::ZERO));
+        let lift = a.lift.filter(|_| a.clip != a.first);
+        let origin = at.transform_point3(her_origin(seat, lift));
         let off = m2_math::glam::Quat::from_rotation_y(yaw)
             * Vec3::new(root.x - c.info.pin.x, 0.0, root.z - c.info.pin.y);
         p.facing = yaw + model_yaw;
-        let lift = if seat.is_some() || a.clip == a.first {
-            0.0
-        } else {
-            a.lift.unwrap_or(0.0)
-        };
-        p.character.position = origin + off + Vec3::Y * lift;
+        p.character.position = origin + off;
         // The vehicle seat's camera, as when she drives it (0x8243EAC0;
         // see the note above `UNKNOWN_CLIP`).
         let chase = crate::player::ChaseRig::of(&scene.vehicles[a.vehicle].spec);
@@ -1654,7 +1679,12 @@ impl Hijacks {
                 }
             };
             let r = &mut riders[index];
+            // Just sat down (its frame not set yet).
+            let fresh = r.frame == Mat4::IDENTITY;
             r.frame = at * rider_place(&mut r.rig, r.seat_idle.as_mut(), seat, None, dt);
+            if fresh {
+                log_prop_rider(game, model, &r.rig, at.inverse() * r.frame, seat, &who);
+            }
             let ahead = r.frame.transform_vector3(Vec3::Z);
             spots.push((
                 rider,
@@ -1692,10 +1722,11 @@ impl Hijacks {
             return;
         }
         let Some(i) = game.scene.player.as_ref().and_then(|p| p.driving) else {
-            let manning = self.seat_manned(game, dt);
-            if !manning {
+            let manned = self.seat_manned(game, dt);
+            if !manned {
                 self.manned_idle = None;
             }
+            let manning = manned || self.seat_aboard(game, dt);
             if let Some(p) = &mut game.scene.player {
                 p.manning = manning;
                 if !manning {
@@ -1981,6 +2012,55 @@ impl Hijacks {
         true
     }
 
+    /// Seats her in the scripts' helicopter she rides in as a passenger
+    /// ([`Game::aboard_seat`]), as riders are seated: her clip's origin on
+    /// the seat's hardpoint, playing the tables' `InVehicle` `Idle` clip
+    /// for it. Whether she could be (else she stands there).
+    fn seat_aboard(&mut self, game: &mut Game, dt: f32) -> bool {
+        let State::Ready(loaded) = &self.state else {
+            return false;
+        };
+        let Some(s) = game.aboard_seat.filter(|s| game.aboard == Some(s.copter)) else {
+            return false;
+        };
+        let Some((spec, at)) = game.scene.flights.copter(s.copter) else {
+            return false;
+        };
+        let key = (spec.model, s.template, s.seat);
+        if !self.prop_seats.contains_key(&key) {
+            let (points, clips) = (&mut self.points, &loaded.clips);
+            let seat = find_prop_seat(game, points, clips, key.0, key.1, key.2);
+            eprintln!("seat: she rides in {:#x}: {seat:?}", s.copter);
+            self.prop_seats.insert(key, seat);
+        }
+        let Some(seat) = self.prop_seats[&key] else {
+            return false;
+        };
+        let Some(index) = bind(game, seat.clip) else {
+            return false;
+        };
+        let Some(p) = game.scene.player.as_mut() else {
+            return false;
+        };
+        let Some((_, rig)) = p.model.as_mut() else {
+            return false;
+        };
+        rig.animator.play(index);
+        rig.animator.advance(dt);
+        let forward = rig
+            .locomotion
+            .as_ref()
+            .map_or(m2_math::glam::Vec2::Y, |l| l.forward);
+        let frame = at * seat_frame(seat.at, seat.turn, seat_offset(rig, index));
+        let ahead = frame.transform_vector3(Vec3::Z);
+        p.facing = ahead.x.atan2(ahead.z) + forward.x.atan2(forward.y);
+        p.seat_frame = Some(frame);
+        p.character.position = frame.transform_point3(Vec3::ZERO);
+        p.character.velocity = Vec3::ZERO;
+        p.seated = true;
+        true
+    }
+
     /// The doors the scripts open or shut (`Vehicle.OpenDoor`,
     /// `CloseDoor`) start to swing. From the 360 code (0x82347EE0,
     /// 0x82347F80): the door named is sent the same open or shut message
@@ -2232,7 +2312,8 @@ impl Hijacks {
             return false;
         };
         self.door_events_between(game, &b, Some(hash), prev, b.t);
-        if b.step != Some(s) || begun {
+        let fresh = b.step != Some(s) || begun;
+        if fresh {
             if let Some((_, rig)) = game.scene.player.as_mut().and_then(|p| p.model.as_mut()) {
                 // `SwimToEnterBoat` loops (its `Complete` starts it again).
                 let once = s != Step::SwimToBoat;
@@ -2249,9 +2330,7 @@ impl Hijacks {
         game.boarding = Some(b);
         // Her clip at the seat, as she sits there.
         let scene = &mut game.scene;
-        let exit_point = entrance
-            .and_then(|e| scene.vehicles[i].spec.entrance_at(e))
-            .map(|p| Vec3::new(p.x, seat.at.y, p.z));
+        let entrance_at = entrance.and_then(|e| scene.vehicles[i].spec.entrance_at(e));
         let Some(at) = scene
             .world
             .as_ref()
@@ -2276,9 +2355,7 @@ impl Hijacks {
         // clip). Measured on the Valiant: so placed, her first entry frame
         // stands 0.08 m from the entrance's hardpoint and her first exit
         // frame within 0.02 m of where her seated loop has her.
-        let (origin, turn) = exit_point
-            .filter(|_| s.exiting())
-            .map_or((seat.at, seat.turn), |e| (e, Quat::IDENTITY));
+        let (origin, turn) = boarding_origin(s.exiting(), (seat.at, seat.turn), entrance_at);
         let ahead = at.transform_vector3(turn * Vec3::Z);
         p.facing = ahead.x.atan2(ahead.z) + forward.x.atan2(forward.y);
         let mut frame = at * seat_frame(origin, turn, seat_offset(rig, index));
@@ -2289,10 +2366,25 @@ impl Hijacks {
         // from the seat it ended 2.4 m off.
         if dived
             && s == Step::Enter
-            && let Some(e) = exit_point
+            && let Some(e) = entrance_at.map(|p| p.with_y(seat.at.y))
         {
             let from_start = seat_offset(rig, index) - clip_start_offset(rig, index);
             frame = at * Mat4::from_translation(e + from_start);
+        }
+        if fresh {
+            // Where she is as the clip starts, for checking its placing.
+            let pelvis = rig.skeleton.pelvis().map(|k| {
+                let node = rig.posed().0[k].w_axis.truncate();
+                at.inverse().transform_point3(frame.transform_point3(node))
+            });
+            eprintln!(
+                "boarding: {} played from {:.2?} (seat {:.2?}, entrance {:.2?}); her pelvis starts at {:.2?} in the vehicle's space",
+                s.action(),
+                origin.to_array(),
+                seat.at.to_array(),
+                entrance_at.map(|p| p.to_array()),
+                pelvis.map(|p| p.to_array()),
+            );
         }
         // Diving, she stays where she swam while `Dive` plays, then glides
         // evenly to the entrance over what is left of the dive's time
@@ -2403,11 +2495,11 @@ impl Hijacks {
         // 0x8229A8D8, which also fails her standing on a vehicle all round:
         // a tank's exit clips leave her on its hull); then the clear point
         // search's first place she fits (0x822A13D0, 0x8239F440). Here
-        // "on the vehicle" is within its footprint and "fits" is a clear
+        // "on the vehicle" is its body under her feet
+        // ([`crate::game::on_vehicle`]) and "fits" is a clear
         // ray from the vehicle's middle at chest height; with none, she
         // gets out as without the clips.
-        let (lo, hi) = v.spec.bounds;
-        let inside = (lo.x..=hi.x).contains(&local.x) && (lo.z..=hi.z).contains(&local.z);
+        let inside = crate::game::on_vehicle(&world.physics, v, at, place);
         let clear = || {
             crate::game::clear_point_indexed(&world.physics, v, at)
                 .map(|(k, q)| (k, q.with_y(place.y)))
@@ -2556,7 +2648,7 @@ fn follow(
             // on its roof as she does holding the pistol there.
             if a.lift_known.is_none()
                 && let (Some(roof), Some(set)) = (a.roof, a.set)
-                && let Some((hash, _)) = clips.clip("InVehicle", "ActionHijackHijackerDLoopA", set)
+                && let Some(hash) = seat_action_clip(clips, None, set, "ActionHijackHijackerDLoopA")
                 && let Some(feet) = bind(game, hash).and_then(|i| her_feet(Some(i), game))
             {
                 a.lift = Some(roof - feet);
@@ -2718,7 +2810,9 @@ fn follow(
         }
     }
     if started && let Some(g) = feet_over_hull(a, game) {
-        eprintln!("hijack: her feet {g:.2} m over the hull under them");
+        eprintln!(
+            "hijack: her feet {g:.2} m over the hull under them (below 0: under its top), as she is placed"
+        );
     }
     let (done, left): (Vec<_>, Vec<_>) = a.actions.iter().partition(|x| x.1 <= now);
     a.actions = left;
@@ -2954,6 +3048,13 @@ fn hijackee(a: &mut Active, game: &mut Game, hash: u32, looping: bool) {
         game.scene.people.kinds[kind].role,
         pelvis.map(|p| p.to_array())
     );
+    a.crew_first = a.crew_first.or(pelvis);
+    if let (Some(m), Some(p)) = (a.crew_offset, pelvis) {
+        eprintln!(
+            "hijack: so he is at {:.2?} on the vehicle",
+            m.transform_point3(p).to_array()
+        );
+    }
     a.hijackee = Some(Hijackee {
         kind,
         outfit,
@@ -2963,8 +3064,7 @@ fn hijackee(a: &mut Active, game: &mut Game, hash: u32, looping: bool) {
 }
 
 /// Draws the crewman (unless the scripts hide him) where his clip has
-/// him: cut in the vehicle's space as hers are, from its origin, lifted
-/// as hers are.
+/// him, from the place [`crew_frame`] gives all his clips.
 fn draw_hijackee(a: &mut Active, game: &mut Game, dt: f32) {
     // His clip waiting on his model: taken up as far in as it has got.
     if let Some((hash, looping, waited)) = a.pending {
@@ -2982,37 +3082,42 @@ fn draw_hijackee(a: &mut Active, game: &mut Game, dt: f32) {
     }
     let Some(h) = &mut a.hijackee else { return };
     h.rig.advance(dt);
-    // His clips don't share hers' place in the vehicle (his pelvis plays
-    // some 6.5 m behind the tank, M1A2 and AMX30 alike): in his struggle
-    // loop his pelvis goes to the hatch, half out of it as the footage
-    // has him.
+    // His clips don't share hers' place in the vehicle: where they go is
+    // worked out once his first is known ([`crew_frame`]).
     if a.crew_offset.is_none()
-        && let (Some(hatch), Some(hash)) = (a.hatch, a.crew_loop)
-        && let Some(clip) = load(game, hash)
+        && let Some(first) = a.crew_first
     {
-        let skeleton = &game.scene.people.kinds[h.kind].rig.skeleton;
-        let pelvis = m2_engine::BoundClip::bind(hash, clip.clone(), skeleton)
-            .or_else(|| m2_engine::BoundClip::bind_family(hash, clip, skeleton))
-            .and_then(|c| {
-                let i = skeleton.pelvis()?;
-                let mut at: Vec<Vec3> = (0..8)
-                    .map(|k| {
-                        let pose = c.sample(skeleton, c.info.duration * k as f32 / 7.0);
-                        skeleton.model_matrices(&pose)[i].w_axis.truncate()
-                    })
-                    .collect();
-                at.sort_by(|p, q| p.y.total_cmp(&q.y));
-                Some(at[at.len() / 2])
-            });
-        if let Some(p) = pelvis {
-            a.crew_offset = Some(hatch - p);
-            eprintln!(
-                "hijack: the crewman's clips moved {:.2?} (his loop's pelvis {:.2?} to the hatch {:.2?})",
-                (hatch - p).to_array(),
-                p.to_array(),
-                hatch.to_array()
-            );
-        }
+        let skeleton = game.scene.people.kinds[h.kind].rig.skeleton.clone();
+        // His pelvis in a clip of his, the median by height.
+        let mut pelvis_in = |hash: u32| -> Option<Vec3> {
+            let clip = load(game, hash)?;
+            let c = m2_engine::BoundClip::bind(hash, clip.clone(), &skeleton)
+                .or_else(|| m2_engine::BoundClip::bind_family(hash, clip, &skeleton))?;
+            let i = skeleton.pelvis()?;
+            let mut at: Vec<Vec3> = (0..8)
+                .map(|k| {
+                    let pose = c.sample(&skeleton, c.info.duration * k as f32 / 7.0);
+                    skeleton.model_matrices(&pose)[i].w_axis.truncate()
+                })
+                .collect();
+            at.sort_by(|p, q| p.y.total_cmp(&q.y));
+            Some(at[at.len() / 2])
+        };
+        let hatch = a.hatch.zip(a.crew_loop.and_then(&mut pelvis_in));
+        let idle = a.crew_idle.and_then(&mut pelvis_in);
+        let seat = (game.scene.vehicles.get(a.vehicle))
+            .and_then(|v| v.spec.seat)
+            .map(|at| at + idle.unwrap_or(Vec3::ZERO));
+        let fit = crew_fit(first, hatch, seat);
+        let placed = crew_frame(a.entrance_at, fit, first);
+        eprintln!(
+            "hijack: the crewman's clips placed by {:?}, origin at {:.2?}; he is at {:.2?} mid first clip (hatch and his loop's pelvis {hatch:.2?}, seated he is at {seat:.2?}, fit {fit:.2?}, entrance {:.2?})",
+            placed.map(|p| p.1),
+            placed.map(|p| p.0.w_axis.truncate().to_array()),
+            placed.map(|p| p.0.transform_point3(first).to_array()),
+            a.entrance_at,
+        );
+        a.crew_offset = placed.map(|p| p.0);
     }
     let Some(offset) = a.crew_offset else {
         return;
@@ -3041,14 +3146,14 @@ fn draw_hijackee(a: &mut Active, game: &mut Game, dt: f32) {
     let Some(root) = pose.0.get(h.rig.skeleton.root()).map(|l| l.translation) else {
         return;
     };
-    let off = Vec3::new(root.x - c.info.pin.x, 0.0, root.z - c.info.pin.y) + offset;
+    let off = Vec3::new(root.x - c.info.pin.x, 0.0, root.z - c.info.pin.y);
     scene.riders.push(Rider {
         vehicle: a.vehicle,
         seat: 0,
         kind: h.kind,
         rig: h.rig.clone(),
         outfit: h.outfit.clone(),
-        frame: at * Mat4::from_translation(off),
+        frame: at * offset * Mat4::from_translation(off),
         body: m2_engine::weapons::SeatedBody::READ,
         prop: None,
         guid: None,
@@ -3226,10 +3331,17 @@ fn her_feet(clip: Option<usize>, game: &Game) -> Option<f32> {
     lows.get(lows.len() / 2).copied()
 }
 
+/// Where her hijack clips' origin is, the vehicle's space: the driver's
+/// `seat`, else the vehicle's origin, `lift` up.
+fn her_origin(seat: Option<Vec3>, lift: Option<f32>) -> Vec3 {
+    seat.unwrap_or(Vec3::Y * lift.unwrap_or(0.0))
+}
+
 /// How far her lowest point (her feet, mostly) is above the vehicle
-/// under it, metres, at the middle of her clip as she is placed: the
-/// median of a few frames of it that are over the vehicle. For the log:
-/// standing on the hull it is about 0.
+/// under it, metres, at the middle of her clip as [`Hijacks::place`]
+/// places her: the median of a few frames of it that are over the
+/// vehicle. For the log: standing on the hull it is about 0, below it
+/// under 0.
 fn feet_over_hull(a: &Active, game: &Game) -> Option<f32> {
     let scene = &game.scene;
     let world = scene.world.as_ref()?;
@@ -3237,11 +3349,8 @@ fn feet_over_hull(a: &Active, game: &Game) -> Option<f32> {
     let at = world.physics.vehicle_transform(id)?;
     let (_, rig) = scene.player.as_ref()?.model.as_ref()?;
     let hers = rig.clips.get(a.clip?)?;
-    let lift = if a.clip == a.first {
-        0.0
-    } else {
-        a.lift.unwrap_or(0.0)
-    };
+    let seat = scene.vehicles[a.vehicle].spec.seat;
+    let origin = her_origin(seat, a.lift.filter(|_| a.clip != a.first));
     let mut gaps: Vec<f32> = (1..8)
         .filter_map(|k| {
             let pose = hers.sample(&rig.skeleton, hers.info.duration * k as f32 / 8.0);
@@ -3251,12 +3360,12 @@ fn feet_over_hull(a: &Active, game: &Game) -> Option<f32> {
                 .iter()
                 .map(|m| m.w_axis.truncate())
                 .min_by(|p, q| p.y.total_cmp(&q.y))?;
-            let foot = at.transform_point3(low + Vec3::Y * lift);
+            let foot = at.transform_point3(low + origin);
             let (d, hit) =
                 world
                     .physics
                     .cast_ray_vehicle(foot + Vec3::Y * 5.0, -Vec3::Y, 10.0, None)?;
-            (hit == Some(id)).then_some(5.0 - d)
+            (hit == Some(id)).then_some(d - 5.0)
         })
         .collect();
     gaps.sort_by(f32::total_cmp);
@@ -3575,6 +3684,36 @@ fn find_prop_seat(
         death: [None; 2],
         aims,
     })
+}
+
+/// Logs where someone sat on a prop is in its space: their seat, pelvis
+/// and hands, and the prop's node nearest their hands (a mounted gun's
+/// grips, were they on them). Play of 2026-12-24: a gunner stood a metre
+/// behind his gun; why is not known.
+fn log_prop_rider(
+    game: &mut Game,
+    model: u32,
+    rig: &crate::scene::Rig,
+    frame: Mat4,
+    seat: Seat,
+    who: &str,
+) {
+    let posed = rig.posed().0;
+    let at = |i: usize| frame.transform_point3(posed[i].w_axis.truncate());
+    let hands = crate::combat::hands(&rig.skeleton).map(|(r, l)| (at(r) + at(l)) * 0.5);
+    let nearest = hands
+        .zip(game.scene.source.as_mut())
+        .and_then(|(h, source)| {
+            nodes(source, model)
+                .into_iter()
+                .map(|(name, p)| (name, p, p.distance(h)))
+                .min_by(|a, b| a.2.total_cmp(&b.2))
+        });
+    eprintln!(
+        "rider: {who} on prop model {model:08x}: seat {:.2?}, pelvis {:.2?}, hands {hands:.2?}, nearest node {nearest:08x?} (the prop's space, at rest)",
+        seat.at,
+        rig.skeleton.pelvis().map(at),
+    );
 }
 
 /// Where her seated loop (clip `clip`, an index into her rig's clips)
