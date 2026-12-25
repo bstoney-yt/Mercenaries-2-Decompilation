@@ -20,13 +20,14 @@
 //! and so is the fade of a sound with no record ([`Falloff::default`]).
 //! Invented: the fires' shared limit ([`FIRE_CEILING`]).
 
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use m2_assets::sound::{SOUND_BANK_TYPE, decode_xbox_adpcm};
-use m2_assets::voice::CUE_TABLE_TYPE;
+use m2_assets::voice::{CUE_TABLE_TYPE, CueStart, VariantMemory, start_cue};
 use m2_assets::{BlockContents, CueTable, SoundBank, StreamIndex, name_hash};
 use m2_math::glam::Vec3;
 
@@ -2465,10 +2466,158 @@ impl Voices {
         self.sets.iter().find(|t| t.hash == hash)
     }
 
+    /// Voices of an index and sets already read, their streams in the
+    /// file at `path`.
+    pub fn new(path: PathBuf, index: StreamIndex, sets: Vec<CueTable>) -> Self {
+        Self { path, index, sets }
+    }
+
     /// Reads and decodes voice stream `i`.
     pub fn decode(&self, i: usize) -> Result<SoundBuffer, AssetError> {
         decode_stream(&self.path, &self.index, i)
     }
+
+    /// What a start of cue `cue` plays, from any of the sets
+    /// ([`start_cue`]).
+    pub fn start(
+        &self,
+        cue: u32,
+        memory: &mut HashMap<(u32, u32), VariantMemory>,
+        draw: f32,
+    ) -> Option<CueStart> {
+        start_cue(&self.sets, cue, memory, draw)
+    }
+
+    /// How long `start` lasts, seconds: to the end of its last sound.
+    /// `None` when none of its sounds is a voice stream.
+    pub fn seconds(&self, start: &CueStart) -> Option<f32> {
+        start
+            .parts
+            .iter()
+            .filter(|p| p.bank.is_none_or(|b| b == self.index.hash))
+            .filter_map(|p| Some(p.start + self.index.streams.get(p.sound as usize)?.seconds()))
+            .reduce(f32::max)
+    }
+
+    /// Reads and decodes `start`'s sounds, layered if there are several.
+    /// Those in another bank than the voice stream are left out.
+    pub fn decode_start(&self, start: &CueStart) -> Result<SoundBuffer, AssetError> {
+        let mut sounds = Vec::new();
+        for p in &start.parts {
+            if p.bank.is_none_or(|b| b == self.index.hash) {
+                sounds.push((self.decode(p.sound as usize)?, p.start, p.level));
+            }
+        }
+        layered(sounds).ok_or_else(|| AssetError::Io {
+            path: self.path.clone(),
+            source: std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "none of the cue's sounds is a voice stream",
+            ),
+        })
+    }
+}
+
+/// The sounds one start of a voice cue plays (each with its start and
+/// level) as one: a lone one as it is.
+fn layered(mut sounds: Vec<(SoundBuffer, f32, f32)>) -> Option<SoundBuffer> {
+    if let [(_, start, level)] = sounds[..]
+        && start <= 0.0
+        && level == 1.0
+    {
+        return sounds.pop().map(|s| s.0);
+    }
+    let hash = sounds.first()?.0.hash;
+    let layers: Vec<_> = sounds.iter().map(|(s, at, by)| (s, *at, *by)).collect();
+    mix_layers(hash, &layers)
+}
+
+/// The resident voice set a scripted line's speaker has, by its name's
+/// first word: `vo_ewan` for `Ewan-None-Freeplay-Support-73`. Inferred
+/// from the sets' names in the scripts' start-up requests (`vo_Ewan`,
+/// `vo_Misha`, `vo_Fiona`) beside the lines' names; for the log only.
+pub fn speakers_set(cue: &str) -> String {
+    let speaker = cue.split(['-', '.']).next().unwrap_or(cue);
+    format!("vo_{}", speaker.to_ascii_lowercase())
+}
+
+/// Every place `English.wad` names cue `cue`, for the log of a line that
+/// was not found: one entry a place ([`cue_places`]), and how many blocks
+/// were read. Reads the whole archive: call it on a thread.
+pub fn find_voice_cue(install: &Install, cue: u32) -> Result<(Vec<String>, usize), AssetError> {
+    let wad = install.data.join("English.wad");
+    let file = File::open(&wad).map_err(|source| AssetError::Io { path: wad, source })?;
+    let mut source = AssetSource::new(std::io::BufReader::new(file))?;
+    let paths: Vec<String> = source
+        .archive()
+        .index()
+        .blocks()
+        .iter()
+        .map(|b| b.path.clone())
+        .collect();
+    let (mut places, mut read) = (Vec::new(), 0);
+    for (b, path) in paths.iter().enumerate() {
+        // One block that does not read must not hide the others.
+        let Ok(decoded) = source.block(b) else {
+            places.push(format!("{path}: not read"));
+            continue;
+        };
+        let Ok(contents) = BlockContents::parse(&decoded) else {
+            places.push(format!("{path}: not read"));
+            continue;
+        };
+        read += 1;
+        let file = path.rsplit(['\\', '/']).next().unwrap_or(path);
+        for (e, data) in contents.iter() {
+            places.extend(
+                cue_places(e.type_hash, data, cue)
+                    .map(|p| format!("{file}, asset {:08x}: {p}", e.name_hash)),
+            );
+        }
+    }
+    Ok((places, read))
+}
+
+/// How an asset of type `type_hash` names cue `cue`: the word offsets its
+/// hash stands at (the first few), the six words after the first (a plain
+/// cue's entry, to read by eye if ours is not made of it) and, for a cue table, what our reader
+/// makes of it ([`cue_listing`]). `None` when it does not hold the hash.
+fn cue_places(type_hash: u32, data: &[u8], cue: u32) -> Option<String> {
+    let at: Vec<String> = data
+        .chunks_exact(4)
+        .enumerate()
+        .filter(|(_, w)| **w == cue.to_le_bytes())
+        .map(|(i, _)| format!("{:#x}", i * 4))
+        .take(LISTED_RECORDS)
+        .collect();
+    if at.is_empty() {
+        return None;
+    }
+    let after: Vec<String> = data
+        .chunks_exact(4)
+        .skip_while(|w| **w != cue.to_le_bytes())
+        .skip(1)
+        .take(6)
+        .map(|w| format!("{:08x}", u32::from_le_bytes([w[0], w[1], w[2], w[3]])))
+        .collect();
+    let kind = match type_hash {
+        CUE_TABLE_TYPE => match CueTable::parse(data) {
+            Ok(t) => {
+                let listing = cue_listing(std::slice::from_ref(&t), cue);
+                format!("cue table {:08x}, {listing}", t.hash)
+            }
+            Err(e) => format!("cue table that does not read ({e})"),
+        },
+        SOUND_BANK_TYPE => "sound bank".to_owned(),
+        // `SoundDb` (docs/fidelity/audio-system.md, Banks).
+        0xe527_3c14 => "sound database".to_owned(),
+        t => format!("asset type {t:08x}"),
+    };
+    Some(format!(
+        "{kind}, at {}, then {}",
+        at.join(", "),
+        after.join(" ")
+    ))
 }
 
 /// A voice bank the scripts load for a while (`Sound.LoadTempBank`, by
@@ -2486,6 +2635,8 @@ impl Voices {
 #[derive(Debug)]
 pub struct VoiceBank {
     pub name: String,
+    /// Its sound bank's own hash, if it has one.
+    pub hash: Option<u32>,
     pub sets: Vec<CueTable>,
     pub sounds: Vec<SoundBuffer>,
 }
@@ -2514,7 +2665,7 @@ impl VoiceBank {
                 ))
             })?;
         let decoded = source.block(block)?;
-        let (mut sets, mut sounds) = (Vec::new(), Vec::new());
+        let (mut hash, mut sets, mut sounds) = (None, Vec::new(), Vec::new());
         for (e, data) in BlockContents::parse(&decoded)?.iter() {
             match e.type_hash {
                 CUE_TABLE_TYPE => {
@@ -2524,6 +2675,7 @@ impl VoiceBank {
                 }
                 SOUND_BANK_TYPE => {
                     if let Ok(b) = SoundBank::parse(data) {
+                        hash = Some(b.hash);
                         sounds = b.sounds.iter().map(buffer).collect();
                     }
                 }
@@ -2532,6 +2684,7 @@ impl VoiceBank {
         }
         Ok(Self {
             name: name.to_ascii_lowercase(),
+            hash,
             sets,
             sounds,
         })
@@ -2562,40 +2715,55 @@ impl VoiceBank {
         })
     }
 
-    /// The take line `cue` plays for a draw of 0 to 1, with its volume,
-    /// falloff distances and whether it is heard from where it is said: a
-    /// line's one sound, a group's by its record's mode
-    /// ([`m2_assets::voice::Group::pick_stream`]: in order, at random by
-    /// weight, or shuffled), with `memory` kept per (voice set, cue)
-    /// between starts as the 360's sound engine keeps one word a cue.
+    /// The take line `cue` plays for a draw of 0 to 1 ([`start_cue`]):
+    /// its sound (a mixed cue's layered) and how it is played. `memory`
+    /// is kept per (voice set, cue) between starts as the 360's sound
+    /// engine keeps one word a cue. Sounds in another bank are left out.
     pub fn take(
         &self,
         cue: u32,
-        memory: &mut std::collections::HashMap<(u32, u32), m2_assets::voice::VariantMemory>,
+        memory: &mut HashMap<(u32, u32), VariantMemory>,
         draw: f32,
-    ) -> Option<(&SoundBuffer, f32, f32, f32, bool)> {
-        self.sets.iter().find_map(|t| {
-            if let Some(l) = t.lines.iter().find(|l| l.cue == cue) {
-                let sound = self.sounds.get(l.stream as usize)?;
-                return Some((
-                    sound,
-                    l.volume,
-                    l.min_distance,
-                    l.max_distance,
-                    l.is_positional(),
-                ));
-            }
-            let g = t.groups.iter().find(|g| g.cue == cue)?;
-            let stream = g.pick_stream(memory.entry((t.hash, cue)).or_default(), draw)?;
-            let sound = self.sounds.get(stream as usize)?;
-            Some((
-                sound,
-                g.volume,
-                g.min_distance,
-                g.max_distance,
-                g.is_positional(),
-            ))
-        })
+    ) -> Option<(SoundBuffer, CueStart)> {
+        let start = start_cue(&self.sets, cue, memory, draw)?;
+        // The bank's own sounds go by its sound bank's hash; from samples
+        // (`vo_job_pmc`) that is its cue table's hash too.
+        let ours = |b: u32| self.hash == Some(b) || self.sets.iter().any(|t| t.hash == b);
+        let sounds = start
+            .parts
+            .iter()
+            .filter(|p| p.bank.is_none_or(ours))
+            .filter_map(|p| {
+                let s = self.sounds.get(p.sound as usize)?;
+                Some((s.clone(), p.start, p.level))
+            })
+            .collect();
+        Some((layered(sounds)?, start))
+    }
+
+    /// What a start of cue `cue` plays if its records' bank words name the
+    /// voice stream (`stream`, its index's hash) and not a bank of this
+    /// block: from samples, the resident sets' lines are so, and a start-up
+    /// bank (`vo_ewan`) may hold a table with no sounds of its own.
+    pub fn streamed(
+        &self,
+        cue: u32,
+        stream: u32,
+        memory: &mut HashMap<(u32, u32), VariantMemory>,
+        draw: f32,
+    ) -> Option<CueStart> {
+        let named = |p: &m2_assets::voice::Part| {
+            p.bank.or_else(|| {
+                let records = self.sets.iter().flat_map(|t| &t.records);
+                records
+                    .filter(|r| r.cue == cue)
+                    .flat_map(|r| &r.variants)
+                    .find(|v| v.1 == p.sound)
+                    .map(|v| v.0)
+            })
+        };
+        start_cue(&self.sets, cue, memory, draw)
+            .filter(|s| s.parts.iter().any(|p| named(p) == Some(stream)))
     }
 }
 
@@ -2920,6 +3088,7 @@ mod tests {
         };
         let bank = VoiceBank {
             name: "vo_test".into(),
+            hash: None,
             sets: vec![table],
             sounds: vec![sound(100), sound(200)],
         };
@@ -2929,6 +3098,85 @@ mod tests {
             .collect();
         assert_eq!(said, [100, 200, 100]);
         assert!(bank.take(8, &mut memory, 0.0).is_none());
+    }
+
+    // Made-up table: a line only the cue list names, over the bank's
+    // second sound, and one in a bank that is not there.
+    #[test]
+    fn a_script_banks_line_only_its_cue_list_names_is_taken() {
+        use m2_assets::voice::{NamedBy, PlainCue, Record, StartDraw, Variation};
+        let record = |bank| Record {
+            cue: 0,
+            volume: 0.5,
+            min_distance: 10.0,
+            max_distance: 50.0,
+            start: StartDraw::FLAT,
+            positional: false,
+            exponent: 1.0,
+            envelope: None,
+            wait: (0.0, 0.0),
+            loops: false,
+            variants: vec![(bank, 1, 1.0)],
+            variation: Variation::Single,
+        };
+        let plain = |cue, record| PlainCue {
+            cue,
+            record,
+            a: 0.5,
+            seconds: 1.0,
+        };
+        let sound = |hash| SoundBuffer {
+            hash,
+            ..tone(22050, 10)
+        };
+        let bank = VoiceBank {
+            name: "vo_test".into(),
+            hash: None,
+            sets: vec![CueTable {
+                hash: 7,
+                lines: Vec::new(),
+                groups: Vec::new(),
+                records: vec![record(7), record(8)],
+                cues: vec![plain(9, 0), plain(10, 1)],
+                mixes: Vec::new(),
+            }],
+            sounds: vec![sound(100), sound(200)],
+        };
+        let mut memory = HashMap::new();
+        let (sound, start) = bank.take(9, &mut memory, 0.0).unwrap();
+        assert_eq!((sound.hash, start.volume), (200, 0.5));
+        assert_eq!(start.named_by, NamedBy::CueList);
+        assert!(bank.take(10, &mut memory, 0.0).is_none());
+        // Its record names bank 8: the block's own sound bank, or the
+        // voice stream.
+        assert!(bank.streamed(9, 8, &mut memory, 0.0).is_none());
+        assert!(bank.streamed(10, 8, &mut memory, 0.0).is_some());
+        let bank = VoiceBank {
+            hash: Some(8),
+            ..bank
+        };
+        assert_eq!(bank.take(10, &mut memory, 0.0).unwrap().0.hash, 200);
+    }
+
+    #[test]
+    fn a_lost_lines_places_and_its_speakers_set_are_named() {
+        let cue = name_hash("Ewan-None-Freeplay-Support-73");
+        assert_eq!(speakers_set("Ewan-None-Freeplay-Support-73"), "vo_ewan");
+        assert_eq!(speakers_set("Fiona.PMC.Greeting06"), "vo_fiona");
+        let data: Vec<u8> = [1, cue, 2, cue, 3]
+            .iter()
+            .flat_map(|w: &u32| w.to_le_bytes())
+            .collect();
+        assert_eq!(
+            cue_places(0xe527_3c14, &data, cue),
+            Some(format!(
+                "sound database, at 0x4, 0xc, then 00000002 {cue:08x} 00000003"
+            ))
+        );
+        // A table our reader cannot take is said so, not passed over.
+        let found = cue_places(CUE_TABLE_TYPE, &data, cue).unwrap();
+        assert!(found.starts_with("cue table that does not read"), "{found}");
+        assert_eq!(cue_places(CUE_TABLE_TYPE, &data, cue ^ 1), None);
     }
 
     #[test]

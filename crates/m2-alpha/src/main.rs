@@ -17857,9 +17857,7 @@ impl Running {
 /// reverb and ambience. The window and the offscreen runs (`--sound`)
 /// alike.
 fn mission_sounds(audio: &mut sound::GameAudio, m: &mut mission::MissionLink) {
-    for (name, load) in m.take_voice_banks() {
-        audio.voice_bank(&name, load);
-    }
+    audio.voice_banks(m.take_voice_banks());
     let (lines, hushed) = m.take_lines();
     for (id, cue, at) in lines {
         if let Some(seconds) = audio.say(id, &cue, at) {
