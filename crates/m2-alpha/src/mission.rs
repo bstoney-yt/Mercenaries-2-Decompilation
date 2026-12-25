@@ -785,36 +785,65 @@ local function close(box)
 end
 __m2_dialog_wrapped[close] = true
 -- The transit map: `MrxTransit.OpenInterface` asks the PDA, a widget of the
--- HUD's, to `OpenTransitInterface(zones, callback, data)`. Here it is a box
--- of method `Transit` with the zones offered by number; the answer is the
--- zone picked (0: shut), and the callback runs as the PDA's
--- `_InvokeCallback` runs it: callback(zone, picked, unpack(data)).
+-- HUD's, to `OpenTransitInterface(zones, callback, data)`. On the 360 the
+-- PDA's map shows the zones to pick from. INVENTED: here they are a list,
+-- in the dialog box the HUD already draws and hears the pad and keys for
+-- (`Display`), each option a zone by name and the last one leaving
+-- (docs/fidelity/gaps/transit-map.md). The callback runs as the PDA's
+-- `_InvokeCallback` runs it: callback(zone, picked, unpack(data)), with
+-- (0, false) for leaving.
+-- As many zones as a box shows at once (invented); past them, `More`.
+local TRANSIT_PAGE = 7
 local function transit(pda, zones, callback, data)
     -- One map at a time, as the PDA's own `bActive` has it: OilCon002's
     -- seat event asks again each time it fires.
     if __m2_transit_box and __m2_hud_callbacks[__m2_transit_box] then return end
-    local offered, list = {}, {}
+    local list = {}
     if type(zones) == "table" then
         for k, z in pairs(zones) do
             if type(z) == "table" and type(k) == "number" then
-                offered[k] = { sName = plain(z.sName), nX = plain(z.nX), nY = plain(z.nY),
-                    nSortOrder = plain(z.nSortOrder) }
-                table.insert(list, k)
+                table.insert(list, { nZone = k, nSort = tonumber(plain(z.nSortOrder)) or 0,
+                    sName = plain(z.sName) or ("Landing zone " .. tostring(k)) })
             end
         end
     end
-    table.sort(list)
-    local function answer(v)
-        local call, n = { v, v ~= 0 }, 2
+    table.sort(list, function(a, b)
+        if a.nSort ~= b.nSort then return a.nSort < b.nSort end
+        return a.nZone < b.nZone
+    end)
+    local function tell(zone)
+        local call, n = { zone, zone ~= 0 }, 2
         if type(data) == "table" then
             for i = 1, table.maxn(data) do call[i + 2] = data[i] end
             n = n + table.maxn(data)
         end
         if type(callback) == "function" then callback(unpack(call, 1, n)) end
     end
-    local box = open("Transit", { tZones = offered, tOffered = list }, answer, {})
-    __m2_hud_callbacks[box.__m2_dialog].transit = list
-    __m2_transit_box = box.__m2_dialog
+    local function show(first)
+        local options, picks, more = {}, {}, nil
+        for i = first, math.min(first + TRANSIT_PAGE - 1, #list) do
+            table.insert(options, tostring(list[i].sName))
+            table.insert(picks, list[i].nZone)
+        end
+        if first + TRANSIT_PAGE <= #list then
+            table.insert(options, "More...")
+            more = #options
+        end
+        table.insert(options, "[Generic.Exit]")
+        -- The sixth value after the arguments is the option B picks
+        -- (inferred from a play log: the root menu's box had 3 of 3
+        -- there, and B answered 3).
+        local box = open("Display", { sTitle = "Choose a landing zone", tOptions = options,
+            nDefault = 1, tRest = { 48, 36, "left", "bottom", false, #options },
+            bTransit = true },
+            function(picked)
+                if more and picked == more then return show(first + TRANSIT_PAGE) end
+                tell(picks[picked] or 0)
+            end, {})
+        __m2_transit_box = box.__m2_dialog
+        __m2_hud_callbacks[__m2_transit_box].transit = { tZones = picks, nMore = more }
+    end
+    show(1)
 end
 -- The PDA as the scripts find it (`MrxGui.GetWidgetByNameAndOwner("PDA",
 -- player)`): the HUD's, in its own Lua state (on the 360 one state holds
@@ -847,6 +876,9 @@ local pda = setmetatable({ OpenTransitInterface = transit }, {
 -- support page) is passed on to the HUD's PDA as the stand-in's calls are,
 -- then runs as it would (q736i: the laptop's `PickupMunitions` ran, its
 -- call went to the scripts' own PDA, and the HUD never heard it).
+-- Its `OpenTransitInterface` is the stand-in's, instead of its own: that
+-- opened the map in this state, which nobody draws or hands the pad, hid
+-- the HUD and set the game state `PDA` for good (play of 2026-12-24).
 local __m2_pda_passed = setmetatable({}, { __mode = "k" })
 local function pass_on(w)
     if type(w) ~= "table" or __m2_pda_passed[w] then return w end
@@ -858,6 +890,7 @@ local function pass_on(w)
             return own(self, ...)
         end
     end
+    w.OpenTransitInterface = transit
     return w
 end
 local function lookup(original)
@@ -1283,6 +1316,56 @@ fn tell_object_deeds(game: &mut Game, mission: &Mission, deeds: Vec<ObjectDeed>)
             witnesses: 0,
         });
     }
+}
+
+/// The transit map as the scripts have it up: a dialog box of the HUD's
+/// ([`DIALOG_BOXES`]' `transit`), answered by option as any other.
+pub struct TransitOpen {
+    /// Its call's number, for [`MissionLink::hud_choice`].
+    pub seq: u64,
+    /// Where the zones it lists have their landing places
+    /// (`MrxTransit._tLandingZones`' `uLocation1`), in its options' order:
+    /// the first is option 1.
+    pub zones: Vec<Vec3>,
+    /// The option that shows the next zones, if there are more.
+    pub more: Option<i64>,
+}
+
+impl TransitOpen {
+    /// The option autoplay picks: the zone one of the scripts' markers
+    /// stands at (where the contract sends her), else the next zones, else
+    /// the first here (invented: how she chooses). Out of the helicopter
+    /// by now (its transit done), she leaves the map: 0.
+    pub fn autoplay_pick(&self, marked: &[Vec3], aboard: bool) -> i64 {
+        if !aboard {
+            return 0;
+        }
+        let near = |at: Vec3| {
+            marked
+                .iter()
+                .map(|m| m.distance(at))
+                .fold(f32::MAX, f32::min)
+        };
+        (1i64..)
+            .zip(&self.zones)
+            .map(|(option, &at)| (option, near(at)))
+            .filter(|z| z.1 < 50.0)
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|z| z.0)
+            .or(self.more)
+            .unwrap_or(i64::from(!self.zones.is_empty()))
+    }
+}
+
+/// The transit map's dialog box waiting for a pick, if one is up.
+fn transit_box(lua: &mlua::Lua) -> Option<u64> {
+    lua.load(
+        "if __m2_transit_box and __m2_hud_callbacks[__m2_transit_box] then \
+           return __m2_transit_box end",
+    )
+    .eval::<Option<u64>>()
+    .ok()
+    .flatten()
 }
 
 /// Runs the callback of dialog box `seq` ([`DIALOG_BOXES`]) for option
@@ -2293,13 +2376,40 @@ impl MissionLink {
         let State::Running(m) = &mut self.state else {
             return;
         };
+        let transit = transit_box(m.lua()) == Some(seq);
         let code = choice_code(seq, picked);
         let line = match m.run(&code, "hud choice") {
             Ok(_) => format!("hud choice {seq}: option {picked}"),
             Err(e) => format!("hud choice {seq}: {e}"),
         };
         eprintln!("mission: dialog box {seq}: option {picked} picked");
+        // The transit map is gone, picked in or left: play is not left in
+        // the PDA's game state, should the scripts have asked for it (from
+        // the play log: shutting their own PDA asks for `ingame`).
+        if transit && transit_box(m.lua()).is_none() {
+            let in_pda = m.world().borrow().game_state.eq_ignore_ascii_case("PDA");
+            if in_pda && let Err(e) = m.run("Sys.RequestGameState('ingame')", "transit map shut") {
+                eprintln!("mission: the transit map shut, but not the PDA's state: {e}");
+            }
+        }
         self.write([line]);
+    }
+
+    /// Whether the transit map is up ([`transit_open`](Self::transit_open)).
+    pub fn transit_up(&self) -> bool {
+        matches!(&self.state, State::Running(m) if transit_box(m.lua()).is_some())
+    }
+
+    /// Leaves the transit map, if one is up ([`transit_open`](Self::transit_open)):
+    /// what B does, for when no HUD is there to show it.
+    pub fn leave_transit(&mut self) {
+        let State::Running(m) = &self.state else {
+            return;
+        };
+        if let Some(seq) = transit_box(m.lua()) {
+            eprintln!("mission: no game HUD to show the transit map: left");
+            self.hud_choice(seq, 0);
+        }
     }
 
     /// What the pause menu's Medevac reads (`MrxPlayer.CanMedEvac` and
@@ -2365,7 +2475,8 @@ impl MissionLink {
     }
 
     /// The dialog box the scripts have up and waiting for a pick
-    /// ([`DIALOG_BOXES`]): its call's number, its kind (`Display` for a
+    /// ([`DIALOG_BOXES`]): its call's number, its kind (`Transit` for the
+    /// transit map, [`transit_open`](Self::transit_open); `Display` for a
     /// menu, `Scroll` for a contract's terms with Accept), its title or
     /// text, and its options as text ids.
     pub fn open_dialog(&self) -> Option<OpenDialog> {
@@ -2379,7 +2490,7 @@ impl MissionLink {
                    if type(t) == 'table' and t.dialog and type(t.data) == 'table' then \
                      local o = {} \
                      for i, v in ipairs(t.data.tOptions or {}) do o[i] = tostring(v) end \
-                     return seq, t.method or '', t.data.sTitle or t.data.sText or '', o \
+                     return seq, t.transit and 'Transit' or t.method or '', t.data.sTitle or t.data.sText or '', o \
                    end \
                  end",
             )
@@ -2538,48 +2649,38 @@ impl MissionLink {
         }
     }
 
-    /// The transit map the scripts have open ([`DIALOG_BOXES`]' `Transit`
-    /// box), if any: its call's number and the zones it offers, each by
-    /// number with where its landing zone is (`MrxTransit`'s
-    /// `_tLandingZones`, its `uLocation1`).
-    pub fn transit_open(&self) -> Option<(u64, Vec<(i64, Vec3)>)> {
+    /// The transit map the scripts have open ([`DIALOG_BOXES`]'
+    /// `transit`), if any.
+    pub fn transit_open(&self) -> Option<TransitOpen> {
         let State::Running(m) = &self.state else {
             return None;
         };
-        let (seq, zones) = m
+        let (seq, zones, more) = m
             .lua()
             .load(
-                "for seq, t in pairs(__m2_hud_callbacks or {}) do \
-                   if type(t) == 'table' and type(t.transit) == 'table' then \
-                     local m = rawget(_G, 'MrxTransit') \
-                     local all = type(m) == 'table' and type(m._tLandingZones) == 'table' \
-                       and m._tLandingZones or {} \
-                     local out = {} \
-                     for _, k in ipairs(t.transit) do \
-                       local z, x, y, w = all[k], 0, 0, 0 \
-                       if type(z) == 'table' and z.uLocation1 then \
-                         x, y, w = Object.GetPosition(z.uLocation1) \
-                       end \
-                       table.insert(out, { k, x or 0, y or 0, w or 0 }) \
-                     end \
-                     return seq, out \
+                "local seq = __m2_transit_box \
+                 local t = seq and (__m2_hud_callbacks or {})[seq] \
+                 if type(t) ~= 'table' or type(t.transit) ~= 'table' then return end \
+                 local m = rawget(_G, 'MrxTransit') \
+                 local all = type(m) == 'table' and type(m._tLandingZones) == 'table' \
+                   and m._tLandingZones or {} \
+                 local out = {} \
+                 for _, k in ipairs(t.transit.tZones) do \
+                   local z, x, y, w = all[k], 0, 0, 0 \
+                   if type(z) == 'table' and z.uLocation1 then \
+                     x, y, w = Object.GetPosition(z.uLocation1) \
                    end \
-                 end",
+                   table.insert(out, { x or 0, y or 0, w or 0 }) \
+                 end \
+                 return seq, out, t.transit.nMore",
             )
-            .eval::<(Option<u64>, Option<Vec<Vec<f32>>>)>()
+            .eval::<(Option<u64>, Option<Vec<[f32; 3]>>, Option<i64>)>()
             .ok()?;
-        Some((
-            seq?,
-            zones?
-                .into_iter()
-                .filter_map(|z| {
-                    Some((
-                        *z.first()? as i64,
-                        Vec3::new(*z.get(1)?, *z.get(2)?, *z.get(3)?),
-                    ))
-                })
-                .collect(),
-        ))
+        Some(TransitOpen {
+            seq: seq?,
+            zones: zones?.into_iter().map(Vec3::from).collect(),
+            more,
+        })
     }
 
     /// Where the scripts' object named `name` stands (a layer entity's
@@ -6963,7 +7064,11 @@ const RIDE_OUT: &str = "Get out";
 
 /// The scripts' helicopters with their own pilot ([`ai_flown`]) that an
 /// action objective's marker is over, and where they are: hers to board
-/// as a passenger ([`board_ride`]).
+/// as a passenger ([`board_ride`]). And the one she last got out of
+/// herself, marked or not: the scripts take OilCon002's marker off as she
+/// boards and only put it back once she is 20 m away, so by the helicopter
+/// she could not get in again (play of 2026-12-24). No model or objective is asked
+/// of it: it was hers to board before.
 fn rides(game: &Game, mission: &Mission) -> Vec<(u32, Vec3)> {
     let Some(catalogue) = &game.scene.catalogue else {
         return Vec::new();
@@ -6976,7 +7081,9 @@ fn rides(game: &Game, mission: &Mission) -> Vec<(u32, Vec3)> {
         .values()
         .filter(|m| m.icon == "HUD_objective_action")
         .filter_map(|m| m.target)
-        .filter_map(|g| {
+        .map(|g| (g, true))
+        .chain(game.rode.map(|g| (g, false)))
+        .filter_map(|(g, marked)| {
             let o = w.objects.get(&g).filter(|o| o.alive)?;
             let placed = w.placed_as.get(&g).map(String::as_str);
             let models = object_models(g, &o.name, placed, island, &catalogue.vehicles);
@@ -6991,7 +7098,8 @@ fn rides(game: &Game, mission: &Mission) -> Vec<(u32, Vec3)> {
                 .any(|m| m.kind == m2_engine::vehicle::HELICOPTER)
                 || enter.contains(&g);
             let hers = game.scene.vehicles.iter().any(|v| v.guid == Some(g));
-            (ai_flown(&w, g, &models) || (heli && !hers)).then(|| (g, Vec3::from(o.position)))
+            (ai_flown(&w, g, &models) || ((heli || !marked) && !hers))
+                .then(|| (g, Vec3::from(o.position)))
         })
         .collect()
 }
@@ -7042,6 +7150,7 @@ fn log_held_apart(game: &Game, mission: &Mission, fleet: &Fleet, logged: &mut i6
 fn leave_ride(game: &mut Game, mission: &mut Mission, g: u32) {
     eprintln!("mission: she gets out of {g:#x}");
     game.aboard = None;
+    game.rode = Some(g);
     mission.ride(None);
     if let Some(p) = game.scene.player.as_mut() {
         let at = p.character.position + Vec3::new(3.0, 0.0, 0.0);
@@ -10786,6 +10895,7 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
             fleet.reenter = None;
             if let Some(g) = game.aboard.take() {
                 eprintln!("mission: the scripts take her out of {g:#x}");
+                game.rode = None;
                 if let Some(p) = game.scene.player.as_mut() {
                     p.drop_at(p.character.position + Vec3::new(3.0, 0.0, 0.0));
                 }
@@ -13157,6 +13267,299 @@ mod tests {
     #[test]
     fn her_death_fails_the_contract_after_loading_a_save() {
         dies_in_a_contract(true);
+    }
+
+    /// The scripts' PDA as play has it: one of their own, in their own
+    /// state, whose map nobody can see or work. It counts its openings and
+    /// asks for the PDA's game state, as the play log has it.
+    const SYNTHETIC_PDA: &str = r#"
+        own_opened = 0
+        local own = { OpenTransitInterface = function()
+            own_opened = own_opened + 1
+            Sys.RequestGameState("PDA")
+        end }
+        MrxGui = MrxGui or {}
+        MrxGui.GetWidgetByNameAndOwner = function(name)
+            if name == "PDA" then return own end
+        end
+        function ask(zones)
+            Sys.RequestGameState("PDA")
+            MrxGui.GetWidgetByNameAndOwner("PDA", 1):OpenTransitInterface(zones,
+                function(zone, picked, who) told = { zone, picked, who } end, { "Ewan" })
+        end
+        two_zones = { [4] = { sName = "[0x36fc76c1]", nSortOrder = 2 },
+            [9] = { sName = "[0x00000009]", nSortOrder = 1 } }
+    "#;
+
+    /// The HUD's own dialog box, by its log: up and down step it, A takes
+    /// the option it is on, B the option its sixth value after the
+    /// arguments names.
+    const SYNTHETIC_BOX: &str = r#"
+        MrxGuiDialogBox = { DisplayDialogBox = function(owner, title, options, default,
+                callback, args, x, y, h, v, flag, back)
+            shown = { title = title, options = options }
+            local at = default
+            press = function(button)
+                if button == "BUTTON_PAD1_D" then at = math.min(at + 1, #options)
+                elseif button == "BUTTON_PAD1_U" then at = math.max(at - 1, 1)
+                elseif button == "BUTTON_PAD2_D" then callback(at)
+                elseif button == "BUTTON_PAD2_R" then callback(back) end
+            end
+            return {}
+        end }
+        Player = { GetLocalPlayer = function() return 1 end }
+    "#;
+
+    /// Play with no autoplay: a link whose scripts have a PDA of their own,
+    /// and the HUD's state.
+    fn transit_play() -> (crate::game::Game, super::MissionLink, mlua::Lua) {
+        let mut game = test_game();
+        let mut link = linked(&mut game, false);
+        lua_of(&link).load(SYNTHETIC_PDA).exec().unwrap();
+        link.tick(&mut game, 0.1);
+        let hud = mlua::Lua::new();
+        hud.load(SYNTHETIC_BOX).exec().unwrap();
+        (game, link, hud)
+    }
+
+    fn lua_of(link: &super::MissionLink) -> &mlua::Lua {
+        let super::State::Running(m) = &link.state else {
+            panic!("the scripts run");
+        };
+        m.lua()
+    }
+
+    fn game_state(link: &super::MissionLink) -> String {
+        let super::State::Running(m) = &link.state else {
+            panic!("the scripts run");
+        };
+        m.world().borrow().game_state.clone()
+    }
+
+    /// The box the scripts have up, put up by the HUD: its options.
+    fn show_box(link: &super::MissionLink, hud: &mlua::Lua) -> Vec<String> {
+        let call = hud_calls(lua_of(link))
+            .into_iter()
+            .rfind(|c| c.group == "DialogBox")
+            .expect("a box for the HUD to draw");
+        assert!(call.callback);
+        let up: bool = hud
+            .load(crate::gamehud::DIALOG_CALL)
+            .call((
+                call.method.as_str(),
+                call.data.to_lua(hud).unwrap(),
+                call.seq,
+            ))
+            .unwrap();
+        assert!(up, "the HUD draws it");
+        hud.load("return shown.options").eval().unwrap()
+    }
+
+    /// Presses pad buttons in the HUD's box, and hands its answer back.
+    fn press(link: &mut super::MissionLink, hud: &mlua::Lua, buttons: &[&str]) {
+        for b in buttons {
+            hud.load("press(...)").call::<()>(*b).unwrap();
+        }
+        let choices: Vec<Vec<i64>> = hud
+            .load("local c = __m2_hud_choices or {} __m2_hud_choices = nil return c")
+            .eval()
+            .unwrap();
+        for c in choices {
+            link.hud_choice(c[0] as u64, c[1]);
+        }
+    }
+
+    fn told(link: &super::MissionLink) -> (i64, bool, String) {
+        lua_of(link)
+            .load("return told[1], told[2], told[3]")
+            .eval()
+            .unwrap()
+    }
+
+    fn not_told(link: &super::MissionLink) -> bool {
+        lua_of(link).load("return told == nil").eval().unwrap()
+    }
+
+    // OilCon002's ride home (play of 2026-12-24): the map was opened on the
+    // scripts' own PDA, unseen, and play was left without HUD or input.
+    // With no autoplay, the pad and the keyboard each pick a zone in a box
+    // the HUD draws.
+    #[test]
+    fn a_player_picks_where_to_fly_with_the_pad_and_the_keyboard() {
+        use crate::pad::MenuKey;
+        use winit::keyboard::KeyCode;
+        let pad = [MenuKey::Down, MenuKey::Enter].map(|k| crate::dialog_pad_button(k).unwrap());
+        let keys = [KeyCode::ArrowDown, KeyCode::Enter].map(|k| crate::dialog_button(k).unwrap());
+        for buttons in [pad, keys] {
+            let (_, mut link, hud) = transit_play();
+            lua_of(&link).load("ask(two_zones)").exec().unwrap();
+            assert!(link.dialog_open(), "the menu keys go to it");
+            assert_eq!(
+                lua_of(&link)
+                    .load("return own_opened")
+                    .eval::<i64>()
+                    .unwrap(),
+                0,
+                "not opened where nobody sees it"
+            );
+            // In the scripts' order, by name.
+            assert_eq!(
+                show_box(&link, &hud),
+                ["[0x00000009]", "[0x36fc76c1]", "[Generic.Exit]"]
+            );
+            press(&mut link, &hud, &buttons);
+            assert_eq!(told(&link), (4, true, "Ewan".into()));
+            assert!(!link.dialog_open(), "her input is hers again");
+            assert_eq!(game_state(&link), "ingame", "not left in the PDA's");
+        }
+    }
+
+    #[test]
+    fn a_player_leaves_the_transit_map_with_b_back_escape_or_its_exit_and_can_ask_again() {
+        use winit::keyboard::KeyCode;
+        // The pad's buttons as play reads them with the map up.
+        let pad = |buttons| {
+            let mut pad = crate::pad::Pad::default();
+            pad.stick_menu = true;
+            pad.transit_map = true;
+            let now = m2_sys::xinput::PadState {
+                buttons,
+                ..Default::default()
+            };
+            let keys = pad.keys(&now, 0.016);
+            keys.into_iter()
+                .filter_map(crate::dialog_pad_button)
+                .collect::<Vec<_>>()
+        };
+        let (b, back) = (
+            pad(m2_sys::xinput::buttons::B),
+            pad(m2_sys::xinput::buttons::BACK),
+        );
+        let escape = crate::dialog_button(KeyCode::Escape).unwrap();
+        let (down, a) = ("BUTTON_PAD1_D", "BUTTON_PAD2_D");
+        for buttons in [b, back, vec![escape], vec![down, down, a]] {
+            let (_, mut link, hud) = transit_play();
+            for _ in 0..2 {
+                lua_of(&link)
+                    .load("told = nil ask(two_zones)")
+                    .exec()
+                    .unwrap();
+                assert!(link.transit_up());
+                show_box(&link, &hud);
+                press(&mut link, &hud, &buttons);
+                assert_eq!(told(&link), (0, false, "Ewan".into()));
+                assert!(!link.dialog_open() && !link.transit_up());
+                assert_eq!(game_state(&link), "ingame");
+            }
+        }
+    }
+
+    // More zones than a box holds come in turn; each option is its zone.
+    #[test]
+    fn many_landing_zones_are_shown_a_box_at_a_time() {
+        let (_, mut link, hud) = transit_play();
+        lua_of(&link)
+            .load("local z = {} for i = 1, 9 do z[i] = { sName = 'z' .. i } end ask(z)")
+            .exec()
+            .unwrap();
+        let first = show_box(&link, &hud);
+        assert_eq!(first.len(), 9);
+        assert_eq!(first[6..], ["z7", "More...", "[Generic.Exit]"]);
+        assert_eq!(link.transit_open().unwrap().more, Some(8));
+        hud.load("press('BUTTON_PAD1_D')").exec().unwrap();
+        press(&mut link, &hud, &["BUTTON_PAD1_D"; 6]);
+        press(&mut link, &hud, &["BUTTON_PAD2_D"]);
+        assert!(not_told(&link), "nothing picked yet");
+        assert!(link.dialog_open());
+        assert_eq!(show_box(&link, &hud), ["z8", "z9", "[Generic.Exit]"]);
+        press(&mut link, &hud, &["BUTTON_PAD1_D", "BUTTON_PAD2_D"]);
+        assert_eq!(told(&link), (9, true, "Ewan".into()));
+        assert!(!link.dialog_open());
+    }
+
+    // With no HUD to show it, the map is left rather than hold her input.
+    #[test]
+    fn a_transit_map_nothing_can_show_is_left() {
+        let (_, mut link, hud) = transit_play();
+        lua_of(&link).load("ask(two_zones)").exec().unwrap();
+        link.leave_transit();
+        assert_eq!(told(&link), (0, false, "Ewan".into()));
+        assert!(!link.dialog_open());
+        // The HUD's own word that a box isn't up: left, too.
+        lua_of(&link)
+            .load("told = nil ask(two_zones)")
+            .exec()
+            .unwrap();
+        hud.load("MrxGuiDialogBox = nil").exec().unwrap();
+        let call = hud_calls(lua_of(&link)).pop().unwrap();
+        let mut log = Vec::new();
+        crate::gamehud::put_up_box(&hud, &call, &mut log);
+        assert!(log[0].contains("the HUD has no dialog box"), "{log:?}");
+        press(&mut link, &hud, &[]);
+        assert_eq!(told(&link), (0, false, "Ewan".into()));
+        assert!(!link.dialog_open());
+    }
+
+    // Autoplay answers by the options a player has, and no other way.
+    #[test]
+    fn autoplay_picks_an_option_of_the_transit_map_a_player_sees() {
+        let zone = |x: f32| Vec3::new(x, 0.0, 0.0);
+        let mut map = super::TransitOpen {
+            seq: 1,
+            zones: vec![zone(0.0), zone(500.0)],
+            more: Some(3),
+        };
+        assert_eq!(map.autoplay_pick(&[zone(510.0)], true), 2);
+        assert_eq!(
+            map.autoplay_pick(&[zone(9000.0)], true),
+            3,
+            "the next zones"
+        );
+        map.more = None;
+        assert_eq!(map.autoplay_pick(&[zone(9000.0)], true), 1);
+        assert_eq!(map.autoplay_pick(&[zone(510.0)], false), 0, "already out");
+    }
+
+    // Out of the scripts' helicopter with its marker gone (OilCon002 takes
+    // it off as she boards), she is still offered it.
+    #[test]
+    fn she_can_board_the_helicopter_she_got_out_of_again() {
+        use m2_game::api::Object;
+        let heli = 0x4000_0299;
+        let mut game = test_game();
+        let mut link = linked(&mut game, false);
+        game.scene.catalogue = Some(m2_engine::vehicle::Catalogue {
+            vehicles: vec![entry(4, "helicopter", "pmc_veh_helicopter_uh1")],
+            ..Default::default()
+        });
+        let super::State::Running(mission) = &mut link.state else {
+            panic!("the scripts run");
+        };
+        {
+            let mut w = mission.world().borrow_mut();
+            w.insert(heli, Object::new("UH1 Transport (PMC) (Driver)", [0.0; 3]));
+            let mut pilot = Object::new("Pilot", [0.0; 3]);
+            *pilot.vehicle = Some(heli);
+            w.insert(0x4000_029a, pilot);
+        }
+        let offered = |game: &crate::game::Game, m: &Mission| {
+            super::rides(game, m).iter().any(|r| r.0 == heli)
+        };
+        assert!(!offered(&game, mission), "never boarded, nor marked");
+        super::board_ride(&mut game, mission, heli);
+        super::leave_ride(&mut game, mission, heli);
+        assert!(offered(&game, mission), "hers to board again");
+        super::board_ride(&mut game, mission, heli);
+        assert_eq!(game.aboard, Some(heli));
+        assert_eq!(
+            *mission.world().borrow().objects[&m2_game::mission::PLAYER].vehicle,
+            Some(heli),
+            "the scripts are told"
+        );
+        // Gone, it is offered no more.
+        super::leave_ride(&mut game, mission, heli);
+        mission.world().borrow_mut().objects.remove(&heli);
+        assert!(!offered(&game, mission));
     }
 
     // With no game HUD to show the fail fanfare, Enter answers it: the

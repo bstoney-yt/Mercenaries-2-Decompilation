@@ -245,7 +245,7 @@ w[method](w, unpack(args, 1, args.n or #args))
 return true
 "##;
 
-const DIALOG_CALL: &str = r##"
+pub(crate) const DIALOG_CALL: &str = r##"
 local method, data, seq = ...
 __m2_dialog_boxes = __m2_dialog_boxes or {}
 local m = rawget(_G, "MrxGuiDialogBox")
@@ -304,6 +304,43 @@ elseif method == "Close" then
 end
 return false
 "##;
+
+/// Answers a mission's dialog box that is not up as left (option 0).
+const LEAVE_BOX: &str = r#"
+__m2_hud_choices = __m2_hud_choices or {}
+table.insert(__m2_hud_choices, { (...), 0 })
+"#;
+
+/// Puts the mission's dialog box call `c` to the HUD ([`DIALOG_CALL`]).
+pub(crate) fn put_up_box(lua: &Lua, c: &HudCall, log: &mut Vec<String>) {
+    let done = c.data.to_lua(lua).and_then(|data| {
+        lua.load(DIALOG_CALL)
+            .set_name("=m2-dialog call")
+            .call::<bool>((c.method.as_str(), data, c.seq))
+    });
+    // A transit map that could not be put up is left: unseen, it
+    // would hold her input for good.
+    if !matches!(done, Ok(true))
+        && let Plain::Table(data) = &c.data
+        && data.contains(&(Plain::Text("bTransit".into()), Plain::Bool(true)))
+    {
+        let left = lua
+            .load(LEAVE_BOX)
+            .set_name("=m2-dialog leave")
+            .call::<()>(c.seq);
+        if let Err(e) = left {
+            log.push(format!("dialog box {}: not left: {e}", c.seq));
+        }
+    }
+    log.push(match done {
+        Ok(true) => format!("dialog box {} {}: {:?}", c.seq, c.method, c.data),
+        Ok(false) => format!(
+            "dialog box {} {}: the HUD has no dialog box",
+            c.seq, c.method
+        ),
+        Err(e) => format!("dialog box {} {}: {e}", c.seq, c.method),
+    });
+}
 
 /// The pause menu's Medevac (`MrxGuiPauseScreen` asks
 /// `MrxPlayer.CanMedEvac` to enable it, `GetMedEvacCost` for its message,
@@ -4086,19 +4123,7 @@ impl Thread {
             });
         }
         for c in s.hud_calls.iter().filter(|c| c.group == "DialogBox") {
-            let done = c.data.to_lua(lua).and_then(|data| {
-                lua.load(DIALOG_CALL)
-                    .set_name("=m2-dialog call")
-                    .call::<bool>((c.method.as_str(), data, c.seq))
-            });
-            log.push(match done {
-                Ok(true) => format!("dialog box {} {}: {:?}", c.seq, c.method, c.data),
-                Ok(false) => format!(
-                    "dialog box {} {}: the HUD has no dialog box",
-                    c.seq, c.method
-                ),
-                Err(e) => format!("dialog box {} {}: {e}", c.seq, c.method),
-            });
+            put_up_box(lua, c, log);
         }
         for &key in &s.dialog_keys {
             let fired = lua

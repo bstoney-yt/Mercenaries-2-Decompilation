@@ -7322,35 +7322,20 @@ fn mission_for_screenshot(
                 accepting = None;
             }
         }
-        // At the scripts' transit map, autoplay picks after a moment the
-        // zone a marker of theirs stands at (where the contract sends her),
-        // else the first offered (invented: how she chooses).
+        // At the scripts' transit map, autoplay picks after a moment, by
+        // the same options a player has
+        // ([`mission::TransitOpen::autoplay_pick`]).
         if auto.is_some() {
             match link.transit_open() {
-                Some((seq, zones)) => {
+                Some(map) => {
                     transit_up += tick;
                     if transit_up > 3.0 {
-                        let marked = link.marked_places();
-                        let near = |at: m2_math::glam::Vec3| {
-                            marked
-                                .iter()
-                                .map(|m| m.distance(at))
-                                .fold(f32::MAX, f32::min)
-                        };
-                        let pick = zones
-                            .iter()
-                            .filter(|z| near(z.1) < 50.0)
-                            .min_by(|a, b| near(a.1).total_cmp(&near(b.1)))
-                            .or(zones.first())
-                            .map_or(0, |z| z.0);
-                        // Out of the helicopter by now (its transit done),
-                        // she shuts the map: 0.
-                        let pick = if game.aboard.is_some() { pick } else { 0 };
+                        let pick = map.autoplay_pick(&link.marked_places(), game.aboard.is_some());
                         eprintln!(
-                            "autoplay: at the transit map, of zones {:?} she picks {pick}",
-                            zones.iter().map(|z| z.0).collect::<Vec<_>>()
+                            "autoplay: at the transit map, of {} zones she picks option {pick}",
+                            map.zones.len()
                         );
-                        link.hud_choice(seq, pick);
+                        link.hud_choice(map.seq, pick);
                         transit_up = 0.0;
                     }
                 }
@@ -9246,6 +9231,19 @@ fn dialog_button(code: KeyCode) -> Option<&'static str> {
         KeyCode::Escape | KeyCode::Backspace => "BUTTON_PAD2_R",
         _ => return None,
     })
+}
+
+/// The pad button a menu key read from the pad stands for in a dialog box
+/// ([`dialog_button`]'s, for the pad).
+fn dialog_pad_button(key: pad::MenuKey) -> Option<&'static str> {
+    use pad::MenuKey;
+    match key {
+        MenuKey::Up => Some("BUTTON_PAD1_U"),
+        MenuKey::Down => Some("BUTTON_PAD1_D"),
+        MenuKey::Enter => Some("BUTTON_PAD2_D"),
+        MenuKey::Escape => Some("BUTTON_PAD2_R"),
+        MenuKey::Left | MenuKey::Right => None,
+    }
 }
 
 /// `--grapple` with `--screenshot --drive --hijack`: puts her 40 m from
@@ -16662,6 +16660,13 @@ impl Running {
                 m.hud_post(&name, &numbers(&data));
             }
         }
+        // With no game HUD to show the transit map, it is left rather than
+        // hold her input for good.
+        if !self.hud.game.as_ref().is_some_and(gamehud::GameHud::ready)
+            && let Some(m) = &mut self.mission
+        {
+            m.leave_transit();
+        }
         // With no game HUD to show the contract's fanfare (`--old-hud`,
         // its scripts not up or broken, or the fanfare's call failed in
         // them), Enter closes it as the fanfare's own Enter does, and the
@@ -16839,6 +16844,11 @@ impl Running {
             );
         }
         self.pad.stick_menu = dialog;
+        self.pad.transit_map = dialog
+            && self
+                .mission
+                .as_ref()
+                .is_some_and(mission::MissionLink::transit_up);
         // Each thing [`Self::tick`] holds the world for.
         self.pad.paused = self.hud.menu
             || self.game.photo.is_some()
@@ -16983,7 +16993,7 @@ impl Running {
                 continue;
             }
             // A dialog box the scripts put up takes the pad's d-pad, A
-            // and B ([`dialog_button`]).
+            // and B ([`dialog_pad_button`]).
             if !self.hud.menu
                 && self.game.support.looking().is_none()
                 && self
@@ -16991,14 +17001,7 @@ impl Running {
                     .as_ref()
                     .is_some_and(mission::MissionLink::dialog_open)
             {
-                let b = match key {
-                    MenuKey::Up => Some("BUTTON_PAD1_U"),
-                    MenuKey::Down => Some("BUTTON_PAD1_D"),
-                    MenuKey::Enter => Some("BUTTON_PAD2_D"),
-                    MenuKey::Escape => Some("BUTTON_PAD2_R"),
-                    MenuKey::Left | MenuKey::Right => None,
-                };
-                self.dialog_keys.extend(b);
+                self.dialog_keys.extend(dialog_pad_button(key));
                 continue;
             }
             // Our pause menu's buttons are egui's: up and down step its
