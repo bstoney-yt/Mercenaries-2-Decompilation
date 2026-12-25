@@ -59,6 +59,14 @@ impl<'a> Ride<'a> {
             .map(|(_, who)| who.as_str())
     }
 
+    /// Whether seat `name` is the driver's.
+    pub fn drives(&self, name: u32) -> bool {
+        match self.seating.and_then(|s| Some(&s.seats[s.seat(name)?])) {
+            Some(s) => s.role() == Role::Driver,
+            None => name == m2_assets::name_hash("seat_driver"),
+        }
+    }
+
     /// The role of seat `seat` (`None`, or without seat data: the
     /// driver's).
     pub fn role(&self, seat: Option<u32>) -> Role {
@@ -185,13 +193,7 @@ pub fn foes_aboard(ride: Ride<'_>, people: &People) -> Vec<u32> {
         .iter()
         .filter(|(_, who)| faction_of(who).is_some_and(|f| people.fights_for(f)))
         .map(|(seat, _)| (seat, seat_hash(seat)))
-        .filter(|&(seat, name)| {
-            !seat.to_ascii_lowercase().contains("driver")
-                && !ride
-                    .seating
-                    .and_then(|s| Some(&s.seats[s.seat(name)?]))
-                    .is_some_and(|s| s.role() == Role::Driver)
-        })
+        .filter(|&(seat, name)| !seat.to_ascii_lowercase().contains("driver") && !ride.drives(name))
         .map(|(_, name)| name)
         .collect()
 }
@@ -205,6 +207,25 @@ fn hostile_riders_get_out(ride: Ride<'_>, people: &People, b: &mut Boarding) {
             b.out.push(Some(seat));
         }
     }
+}
+
+/// The seats `out` she empties taking `ride`, of guid `guid`: those whose
+/// riders are the game's to put out, and those the scripts sat someone of
+/// theirs in (`script_seats`: vehicle guid, seat), whom the mission brings
+/// out as the person the scripts know ([`crate::mission::bring_out`]). A
+/// driver is always the game's.
+pub fn split_script_seats(
+    ride: Ride<'_>,
+    guid: Option<u32>,
+    script_seats: &std::collections::HashSet<(u32, u32)>,
+    out: Vec<Option<u32>>,
+) -> (Vec<Option<u32>>, Vec<u32>) {
+    let theirs = |seat: &Option<u32>| {
+        guid.zip(*seat)
+            .is_some_and(|at| script_seats.contains(&at) && !ride.drives(at.1))
+    };
+    let (scripts, ours): (Vec<_>, Vec<_>) = out.into_iter().partition(theirs);
+    (ours, scripts.into_iter().flatten().collect())
 }
 
 /// Whether getting into `ride` by `entrance` only puts her aboard: the
@@ -444,6 +465,29 @@ mod tests {
         ]);
         let b = enter(&m151(), &mixed, "entrance_driver").unwrap();
         assert_eq!(b.out, [Some(name_hash("seat_driver"))]);
+    }
+
+    // Whom she empties a vehicle of: the scripts' own riders are left to
+    // the mission, but not a driver, nor one aboard another vehicle.
+    #[test]
+    fn the_scripts_own_riders_are_theirs_to_bring_out() {
+        let riders = crew(&[("seat_driver", "VZ Soldier")]);
+        let ride = Ride {
+            seating: None,
+            crew: &riders,
+        };
+        let [driver, gunner, rear] =
+            ["seat_driver", "47c8bcd3", "seat_rear_left"].map(crate::hijack::seat_hash);
+        let theirs = [(80, driver), (80, gunner), (81, rear)]
+            .into_iter()
+            .collect();
+        let out = vec![None, Some(driver), Some(gunner), Some(rear)];
+        let (ours, scripts) = split_script_seats(ride, Some(80), &theirs, out.clone());
+        assert_eq!(ours, [None, Some(driver), Some(rear)]);
+        assert_eq!(scripts, [gunner]);
+        // Traffic, unknown to the scripts.
+        let none = split_script_seats(ride, None, &theirs, out.clone());
+        assert_eq!(none, (out, vec![]));
     }
 
     // OilCon002's bank truck: its gunner's seat has a name nobody knows,

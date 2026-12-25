@@ -9619,7 +9619,8 @@ impl People {
     /// data says what a driver does). One of a faction that fights her
     /// fights her instead (inferred: from the 360 code their goal is only
     /// `exit`, with her percept held, 0x822D8F10; out, they are a hostile
-    /// mind like any other). False when their kind isn't in.
+    /// mind like any other; a soldier pulled from the wheel too, though that
+    /// code is only for passengers and gunners). False when their kind isn't in.
     pub(crate) fn put_out(
         &mut self,
         template: &str,
@@ -15496,7 +15497,7 @@ pub(crate) mod tests {
 
     /// A kind of `role`: in a template's own model (`named`), or the
     /// catalogue's.
-    fn kind(role: &str, named: bool) -> PersonKind {
+    pub(crate) fn kind(role: &str, named: bool) -> PersonKind {
         PersonKind {
             role: role.into(),
             named,

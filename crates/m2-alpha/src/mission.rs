@@ -4502,12 +4502,7 @@ impl MissionLink {
         }
         let props = &game.scene.props;
         game.scene.prop_crews = mission.crews_aboard_of(|g| props.get(g).is_some());
-        game.script_seats = (self.vehicles.passengers.values())
-            .filter_map(|&(v, s)| match s {
-                Seated::Seat(seat) => Some((v, seat)),
-                _ => None,
-            })
-            .collect();
+        game.script_seats = self.vehicles.script_seats();
         lap.mark("scripts: crews aboard");
         // Out of their seats (a starter at her briefing spot), they stand
         // where the scripts have them; back in, they sit again.
@@ -4786,6 +4781,7 @@ impl MissionLink {
                 mission,
                 self.job.as_ref().map_or(&[][..], |j| j.bounty_quarry()),
             );
+            scripts_foes_get_out(game, mission, &mut self.vehicles);
             ride_along(game, mission, &mut self.vehicles, &mut self.out_for, STEP);
             // Those she killed die by her hand: a job's hero-only bounty
             // counts them.
@@ -7436,6 +7432,16 @@ fn radar_views(
 }
 
 impl Fleet {
+    /// The vehicles' seats the scripts sat someone in ([`Game::script_seats`]).
+    fn script_seats(&self) -> HashSet<(u32, u32)> {
+        (self.passengers.values())
+            .filter_map(|&(v, s)| match s {
+                Seated::Seat(seat) => Some((v, seat)),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// `guid`'s goal cannot be carried out, for `why`: it fails, and the
     /// next of theirs starts.
     fn refuse(&mut self, guid: u32, why: &str) {
@@ -8777,6 +8783,38 @@ pub(crate) fn bring_out(game: &mut Game, mission: &mut Mission, fleet: &mut Flee
     if !is_spawn(world, guid) {
         let model = world.index.template_db.get(&name).and_then(|t| t.model);
         game.scene.people.bring_scripted(guid, &name, model, at);
+    }
+}
+
+/// She has taken a vehicle ([`Game::taken`]): the people the scripts seated
+/// in it who are her foes get out at their seats' exits, drawn aboard or
+/// not, and so do those whose seats she emptied. From the 360 code
+/// (0x822D8F10): a passenger or gunner with a hostile boarder leaves,
+/// however he came to sit there. A driver is the hijack's own.
+fn scripts_foes_get_out(game: &mut Game, mission: &mut Mission, fleet: &mut Fleet) {
+    let Some((vehicle, seats)) = game.taken.take() else {
+        return;
+    };
+    let mut out: Vec<u32> = {
+        let w = mission.world().borrow();
+        (fleet.passengers.iter())
+            .filter(|(_, at)| at.0 == vehicle)
+            .filter(|&(g, &(_, seated))| {
+                let emptied = matches!(seated, Seated::Seat(s) if seats.contains(&s));
+                let foe = w.objects.get(g).is_some_and(|o| {
+                    o.not_driving
+                        && crate::npc::faction_of(&o.name)
+                            .is_some_and(|f| game.scene.people.fights_for(f))
+                });
+                emptied || foe
+            })
+            .map(|(&g, _)| g)
+            .collect()
+    };
+    out.sort_unstable();
+    for g in out {
+        eprintln!("hijack: the scripts' {g:#x} gets out of {vehicle:#x}");
+        bring_out(game, mission, fleet, g);
     }
 }
 
@@ -13349,6 +13387,79 @@ mod tests {
                 ("vo_Misha.english".to_owned(), true)
             ]
         );
+    }
+
+    // The scripts put a VZ gunner and the hostage in a vehicle she then
+    // takes: he gets out as any foe does, known to the scripts; the hostage
+    // and their driver (the hijack's to deal with) don't.
+    #[test]
+    fn a_foe_the_scripts_seated_gets_out_of_a_vehicle_she_takes() {
+        let mut game = test_game();
+        let hostile = ["Vza"].into_iter().collect();
+        game.scene.people.set_hostile(hostile);
+        let data = m2_game::mission::GameData::default();
+        let mut mission = super::Mission::new(data, "Jennifer", [0.0; 3]).unwrap();
+        let mut fleet = super::Fleet::default();
+        let car = mission.spawn("Truck", [0.0; 3]).unwrap();
+        let seat = |name: &str, driver, gunner| {
+            let params = m2_game::vehicle_seats::SeatParams {
+                driver,
+                gunner,
+                ..Default::default()
+            };
+            (crate::hijack::seat_hash(name), params, false, vec![])
+        };
+        let seats = [
+            seat("seat_driver", true, false),
+            seat("47c8bcd3", false, true),
+            seat("seat_front_right", false, false),
+            seat("seat_rear_left", false, false),
+        ];
+        mission.world().borrow_mut().seats.add(car, seats);
+        let mut v = crate::hijack::tests::truck(car, &[("seat_driver", "VZ Soldier")]);
+        let mut seated = Vec::new();
+        for (who, kind, seat) in [
+            ("VZ Soldier", "d", "seat_driver"),
+            ("VZ Heavy", "g", "47c8bcd3"),
+            ("OC Executive", "p", "seat_front_right"),
+        ] {
+            let g = mission.spawn(who, [0.0; 3]).unwrap();
+            let enter = format!("Vehicle.Enter({car}, {g}, {kind:?})");
+            mission.run(&enter, "test").unwrap();
+            assert_eq!(mission.world().borrow().vehicle_of(g), Some(car), "{who}");
+            let seat_name = crate::hijack::seat_hash(seat);
+            let at = (car, super::Seated::Seat(seat_name));
+            fleet.passengers.insert(g, at);
+            if kind != "d" {
+                v.crew.push((seat.into(), who.into()));
+            }
+            seated.push(g);
+        }
+        // One aboard a vehicle that wasn't in yet: his seat isn't known.
+        let unseen = mission.spawn("VZ Officer", [0.0; 3]).unwrap();
+        let enter = format!("Vehicle.Enter({car}, {unseen}, \"p\")");
+        mission.run(&enter, "test").unwrap();
+        let at = (car, super::Seated::Passenger(0));
+        fleet.passengers.insert(unseen, at);
+        game.scene.vehicles.push(v);
+        game.script_seats = fleet.script_seats();
+        assert_eq!(game.script_seats.len(), 3);
+
+        game.foes_get_out(0);
+        assert_eq!(game.scene.vehicles[0].crew.len(), 3, "left to the mission");
+        super::scripts_foes_get_out(&mut game, &mut mission, &mut fleet);
+        let crew: Vec<&str> = (game.scene.vehicles[0].crew.iter())
+            .map(|c| c.1.as_str())
+            .collect();
+        assert_eq!(crew, ["VZ Soldier", "OC Executive"]);
+        let aboard = |g: u32| mission.world().borrow().vehicle_of(g) == Some(car);
+        assert_eq!(
+            seated.iter().map(|&g| aboard(g)).collect::<Vec<_>>(),
+            [true, false, true]
+        );
+        assert!(!aboard(unseen));
+        // Once for each vehicle taken: they may be seated in it again.
+        assert!(game.taken.is_none());
     }
 
     /// As the lethal hit leaves her ([`crate::combat`]), then a few ticks.
