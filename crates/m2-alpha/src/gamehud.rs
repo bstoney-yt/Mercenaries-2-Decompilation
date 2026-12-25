@@ -333,8 +333,9 @@ pub(crate) fn put_up_box(lua: &Lua, c: &HudCall, log: &mut Vec<String>) {
             log.push(format!("dialog box {}: not left: {e}", c.seq));
         }
     }
-    if matches!(done, Ok(false)) {
-        // On stderr too: the nightly reads it (`undrawn-box`).
+    if matches!(done, Ok(false)) && c.method != "Close" {
+        // On stderr too: the nightly reads it (`undrawn-box`). A `Close`
+        // leaves nothing undrawn.
         eprintln!(
             "hud: dialog box {} {}: the HUD has no dialog box",
             c.seq, c.method
@@ -350,10 +351,18 @@ pub(crate) fn put_up_box(lua: &Lua, c: &HudCall, log: &mut Vec<String>) {
     });
 }
 
-/// Whether [`DIALOG_CALL`] can put up a box of `method`: for the log only.
+/// Whether [`DIALOG_CALL`] can put up a box of `method`, a kind as
+/// [`crate::mission::OpenDialog::method`] names it: for the log only.
 /// A box drawn some other way has to be named here too, or the nightly's
 /// `undrawn-box` alarm goes on.
 pub fn draws_box(method: &str) -> bool {
+    // The transit map comes to the HUD as a `Display` box
+    // (`mission::DIALOG_BOXES`, its `transit`).
+    let method = if method == "Transit" {
+        "Display"
+    } else {
+        method
+    };
     DIALOG_CALL.contains(&format!("method == \"{method}\""))
 }
 
@@ -7036,6 +7045,7 @@ mod tests {
     #[test]
     fn the_boxes_the_hud_can_draw_are_known() {
         assert!(draws_box("Display") && draws_box("Scroll") && draws_box("Numeric"));
+        assert!(draws_box("Transit"), "PR 1716's list of landing zones");
         assert!(!draws_box("NoSuchBox"));
     }
 
