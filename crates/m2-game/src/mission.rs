@@ -2577,6 +2577,12 @@ impl Mission {
         }
     }
 
+    /// The recruit support item `key` waits for, if they are out
+    /// ([`crate::support::busy_recruit`]).
+    pub fn busy_recruit(&self, key: &str) -> Option<String> {
+        crate::support::busy_recruit(self.host.lua(), key).unwrap_or(None)
+    }
+
     /// Calls support item `key` in for the player, as the PDA and the
     /// support menu do ([`crate::support::CALL_IN`]): her designator for
     /// it comes as [`Command::EquipDesignator`]. Whether the scripts took

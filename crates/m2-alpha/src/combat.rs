@@ -2565,6 +2565,37 @@ fn touch(velocity: Vec3, normal: Vec3) -> Vec3 {
     along * ((speed + THROWN_FRICTION * into).max(0.0) / speed)
 }
 
+/// A thrown designator handed her (a smoke grenade): what she holds and
+/// what the HUD's explosives box says of it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Smoke {
+    /// Its weapon template's name (`"Smoke Designator"`).
+    pub name: String,
+    /// In her hand from the grab to the release: its ammunition's model,
+    /// on its `bCook` hand's attach point, as every thrown weapon's
+    /// (`Thrown_SpawnInHand` 0x8227F1C8).
+    pub item: HeldItem,
+    /// Its `WeaponUI` icon.
+    pub icon: Option<u32>,
+    /// How many the scripts gave her with it (`Weapon.SetReserveAmmo`).
+    pub rounds: u32,
+}
+
+impl Smoke {
+    /// Designator weapon `name`, as its template `t` says.
+    pub fn of(name: &str, t: Option<&Throwable>) -> Self {
+        Self {
+            name: name.to_owned(),
+            item: HeldItem {
+                what: Flying::Charge(t.and_then(|t| t.ammo.model.or(t.model))),
+                left: t.is_some_and(|t| t.cook),
+            },
+            icon: t.and_then(|t| t.icon),
+            rounds: 1,
+        }
+    }
+}
+
 /// A designator she threw: thrown as a grenade is, it lands, slides to
 /// rest, and never goes off.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -2871,6 +2902,9 @@ pub struct Combat {
     /// Her C4 lying out as objects of the scripts' world: guid by its
     /// number ([`Combat::charges_lying`]).
     pub charge_guids: std::collections::HashMap<u32, u32>,
+    /// The thrown designator the scripts last handed her
+    /// ([`Self::to_throw`]).
+    pub smoke: Option<Smoke>,
     /// The next throw is the designator's.
     throwing_designator: bool,
     /// The explosive in her hand, from her clip's `createexplosiveprop`
@@ -3446,6 +3480,7 @@ impl Default for Combat {
             detonate_pending: false,
             thrown: Vec::new(),
             charge_guids: std::collections::HashMap::new(),
+            smoke: None,
             throwing_designator: false,
             held_item: None,
             throw_watch: None,
@@ -9620,10 +9655,10 @@ impl Combat {
     }
 
     /// What `createexplosiveprop` puts in her hand: the explosive she
-    /// throws now (none for the designator, which is drawn as a weapon).
+    /// throws now, or the smoke the scripts handed her.
     fn item_to_hold(&self) -> Option<HeldItem> {
         if self.throwing_designator {
-            return None;
+            return self.smoke.as_ref().map(|s| s.item);
         }
         let t = self.throwables.get(self.explosive)?.as_ref()?;
         let what = if t.detonator.is_some() || t.planted.is_some() {
@@ -9740,6 +9775,29 @@ impl Combat {
             .and_then(Option::as_ref)
             .map_or("Grenade", |t| &t.name);
         (name, n)
+    }
+
+    /// What the HUD's explosives box shows: its name, how many, and its
+    /// icon where it isn't the grenade's. The smoke while it is hers to
+    /// throw, else the explosive she throws now.
+    ///
+    /// From the 360 code: a designator is a temporary secondary weapon in
+    /// the place of hers (`Weapon_AttachInHand` 0x82291020, list flag
+    /// 0x40), and the box counts the secondary in use (`EvGuiAmmo_Test`
+    /// 0x8234D030). As it appears in her hand it is taken from the count,
+    /// as every thrown weapon is.
+    pub fn explosive_shown(&self) -> (&str, u32, Option<u32>) {
+        let throwing = self.throwing_designator && (self.grab_pending || self.throw_in.is_some());
+        match &self.smoke {
+            Some(s) if self.to_throw || throwing => {
+                let left = s.rounds - u32::from(throwing && self.held_item.is_some()).min(s.rounds);
+                (&s.name, left, s.icon)
+            }
+            _ => {
+                let (name, n) = self.explosive_left();
+                (name, n, None)
+            }
+        }
     }
 
     /// Hands her the game's thrown weapons, as their templates say: the
@@ -16325,6 +16383,7 @@ mod tests {
             detonator_model: None,
             planted: None,
             gravity_scale: m2_engine::weapons::DEFAULT_GRAVITY_SCALE,
+            icon: None,
         };
         let mut combat = Combat::default();
         combat.set_thrown(
@@ -16347,7 +16406,7 @@ mod tests {
                 left: true
             })
         );
-        // The designator is drawn as a weapon, not an item in hand.
+        // A designator nobody described shows nothing.
         combat.throwing_designator = true;
         assert_eq!(combat.item_to_hold(), None);
         // Her C4's detonator model is the one held up to set it off.
@@ -16434,6 +16493,7 @@ mod tests {
             detonator_model: None,
             planted: None,
             gravity_scale: m2_engine::weapons::DEFAULT_GRAVITY_SCALE,
+            icon: None,
         };
         combat.set_thrown(grenade, None, None);
         combat.grenades = 3;
@@ -16472,7 +16532,35 @@ mod tests {
                 left: false,
             })
         );
-        // The designator's throw holds nothing.
+        // The scripts' smoke is in her hand too, its own model on its own
+        // hand, and the explosives box counts it: one until it is in her
+        // hand, none then, her grenades again once it has gone.
+        let mut smoke = combat.throwables[0].clone().unwrap();
+        smoke.name = "Smoke Designator".into();
+        smoke.ammo.model = Some(77);
+        smoke.icon = Some(5);
+        let mut calling = Combat {
+            smoke: Some(Smoke::of("Smoke Designator", Some(&smoke))),
+            to_throw: true,
+            grenades: 0,
+            ..Combat::default()
+        };
+        assert_eq!(calling.explosive_shown(), ("Smoke Designator", 1, Some(5)));
+        calling.to_throw = false;
+        calling.throwing_designator = true;
+        calling.throw_started(0.4);
+        assert_eq!(
+            calling.held_item(),
+            Some(HeldItem {
+                what: Flying::Charge(Some(77)),
+                left: true,
+            })
+        );
+        assert_eq!(calling.explosive_shown().1, 0);
+        calling.throwing_designator = false;
+        calling.throw_in = None;
+        assert_eq!(calling.explosive_shown(), ("Grenade", 0, None));
+        // One nobody described holds nothing.
         let mut designator = Combat {
             throwing_designator: true,
             ..Combat::default()
@@ -16526,6 +16614,7 @@ mod tests {
                 detonator_model: None,
                 planted: None,
                 gravity_scale: m2_engine::weapons::DEFAULT_GRAVITY_SCALE,
+                icon: None,
             },
             None,
             None,

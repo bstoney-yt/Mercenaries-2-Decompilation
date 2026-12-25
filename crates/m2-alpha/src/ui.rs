@@ -286,6 +286,7 @@ impl Hud {
             .as_ref()
             .map_or_else(Vec::new, |m| m.radar_regions.clone());
         state.tutorial = info.mission.as_ref().and_then(|m| m.game_tutorial.clone());
+        state.support_notice = info.mission.as_ref().and_then(|m| m.support_notice.clone());
         state.action = info.action.clone();
         if let Some(m) = &info.mission {
             state.hud_calls = game.hud_calls(&m.hud_calls);
@@ -373,6 +374,7 @@ impl Hud {
             .as_ref()
             .map_or_else(Vec::new, |m| m.radar_regions.clone());
         state.tutorial = info.mission.as_ref().and_then(|m| m.game_tutorial.clone());
+        state.support_notice = info.mission.as_ref().and_then(|m| m.support_notice.clone());
         state.action = info.action.clone();
         if let Some(m) = &info.mission {
             state.hud_calls = game.hud_calls(&m.hud_calls);
@@ -910,6 +912,7 @@ fn hud(ui: &mut egui::Ui, info: &HudInfo, game: Option<&GameHud>, covered: bool)
     // either.
     if info.driving.is_none() {
         support(screen, &info.support, game.is_none(), &text);
+        support_list(&painter, screen, &info.support, &text);
     }
 }
 
@@ -1050,6 +1053,75 @@ fn stand_in<T: Fn(egui::Pos2, Align2, &str, f32, Color32)>(
     }
 }
 
+/// The support menu's lines on screen at once, at most.
+const MENU_LINES: usize = 7;
+
+/// The lines of a menu of `n` with `selected` chosen that are on screen:
+/// [`MENU_LINES`] of them about the chosen one.
+fn menu_window(n: usize, selected: usize) -> std::ops::Range<usize> {
+    let first = selected
+        .saturating_sub(MENU_LINES / 2)
+        .min(n.saturating_sub(MENU_LINES));
+    first..n.min(first + MENU_LINES)
+}
+
+/// The open support menu's list ([`SupportHud::list`]) at the left of the
+/// screen: each item's name, over its count, cost and how it is called in;
+/// the chosen one bright on a bar, one that would be refused grey.
+///
+/// Invented: the layout, and that the port draws it. The game's own menu is
+/// its scripts' (`"Support Menu"`), which grey such an item too
+/// (`docs/fidelity/gaps/support-menu-list.md`).
+fn support_list<T: Fn(egui::Pos2, Align2, &str, f32, Color32)>(
+    painter: &egui::Painter,
+    screen: egui::Rect,
+    s: &SupportHud,
+    text: &T,
+) {
+    const ROW: f32 = 42.0;
+    let shown = menu_window(s.list.len(), s.selected);
+    if shown.is_empty() {
+        return;
+    }
+    let height = ROW * shown.len() as f32;
+    let top = screen.left_center() + vec2(24.0, -height / 2.0);
+    let panel = egui::Rect::from_min_size(top, vec2(420.0, height));
+    painter.rect_filled(panel.expand(6.0), 4.0, Color32::from_black_alpha(150));
+    for (row, i) in shown.enumerate() {
+        let line = &s.list[i];
+        let at = top + vec2(0.0, ROW * row as f32);
+        let chosen = i == s.selected;
+        if chosen {
+            let bar = egui::Rect::from_min_size(at, vec2(panel.width(), ROW));
+            painter.rect_filled(bar, 3.0, Color32::from_white_alpha(40));
+        }
+        let name = match (line.busy.is_some(), chosen) {
+            (true, _) => Color32::from_gray(130),
+            (false, true) => Color32::WHITE,
+            (false, false) => Color32::from_gray(200),
+        };
+        let details = if line.busy.is_some() {
+            Color32::from_gray(130)
+        } else {
+            Color32::from_rgb(110, 220, 110)
+        };
+        text(
+            at + vec2(8.0, 3.0),
+            Align2::LEFT_TOP,
+            &line.name,
+            16.0,
+            name,
+        );
+        text(
+            at + vec2(8.0, 22.0),
+            Align2::LEFT_TOP,
+            &line.details(),
+            13.0,
+            details,
+        );
+    }
+}
+
 /// The support box above the health bar (if `boxed`: the game's HUD has
 /// its own): the item ready to call (its name, how many, whether free,
 /// how it is called in) and the keys for the step the call is at.
@@ -1067,6 +1139,8 @@ fn support<T: Fn(egui::Pos2, Align2, &str, f32, Color32)>(
     if s.pda && boxed {
         pda(screen, s, text);
     }
+    // The open menu's list says it all.
+    let boxed = boxed && s.list.is_empty();
     let Some((name, method, count, free)) = s.item.as_ref().filter(|_| boxed) else {
         return;
     };
@@ -2247,6 +2321,49 @@ mod tests {
             Some("Take Ammo")
         );
         assert_eq!(fallback_prompt(&worded, true), None);
+    }
+
+    /// The open menu's list is drawn, more of it with more items, and the
+    /// chosen line is always among those on screen.
+    #[test]
+    fn the_support_menus_list_is_drawn_around_the_chosen_line() {
+        for n in 0..20 {
+            for chosen in 0..n {
+                let shown = menu_window(n, chosen);
+                assert!(shown.contains(&chosen) && shown.end <= n);
+                assert_eq!(shown.len(), n.min(MENU_LINES));
+            }
+        }
+        let line = |name: &str| crate::support::MenuLine {
+            name: name.into(),
+            count: Some(2),
+            ..Default::default()
+        };
+        let texts = |names: &[&str]| {
+            let ctx = egui::Context::default();
+            let said = std::cell::RefCell::new(Vec::new());
+            let s = SupportHud {
+                menu: true,
+                list: names.iter().map(|n| line(n)).collect(),
+                ..SupportHud::default()
+            };
+            let screen = egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
+            let painter = ctx.debug_painter();
+            support_list(&painter, screen, &s, &|_, _, t: &str, _, _| {
+                said.borrow_mut().push(t.to_owned());
+            });
+            said.into_inner()
+        };
+        assert!(texts(&[]).is_empty());
+        assert_eq!(
+            texts(&["Cluster Bomb", "Listening Post"]),
+            [
+                "Cluster Bomb",
+                "x2   ·   $0",
+                "Listening Post",
+                "x2   ·   $0"
+            ]
+        );
     }
 
     #[test]
