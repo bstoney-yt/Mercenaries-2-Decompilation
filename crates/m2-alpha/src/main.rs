@@ -16000,10 +16000,10 @@ impl App {
         event_loop: &ActiveEventLoop,
     ) -> anyhow::Result<(Arc<Window>, display::Display)> {
         let w = &self.config.window;
-        let monitor = event_loop.primary_monitor();
+        let monitor = display::first_monitor(event_loop);
         // Windowed, no larger than the monitor; fullscreen as the
         // settings keep it ([`display`]).
-        let (full, how) =
+        let (full, put) =
             display::fullscreen_for(monitor.clone(), w.mode, (w.width, w.height), w.refresh);
         let mut attributes = Window::default_attributes()
             .with_title("Mercenaries 2 (beta)")
@@ -16022,7 +16022,7 @@ impl App {
         }
         let window = Arc::new(event_loop.create_window(attributes)?);
         let mut display = display::Display::new(w);
-        eprintln!("{}", display.start(&window, &how, w));
+        eprintln!("{}", display.start(&*window, &put, w));
         Ok((window, display))
     }
 

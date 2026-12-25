@@ -2190,8 +2190,8 @@ impl WgpuBackend {
 
     /// Draws the world at `size` pixels, stretched to the window by the last
     /// pass (as [`set_render_scale`](Self::set_render_scale), which still
-    /// takes its share of it); `None`: the window's own size. No more than
-    /// the window has either way. The HUD stays at the window's size.
+    /// takes its share of it); `None`, or a size that doesn't fit the
+    /// window: the window's own. The HUD stays at the window's size.
     pub fn set_world_size(&mut self, size: Option<(u32, u32)>) {
         if size == self.asked_world {
             return;

@@ -186,7 +186,7 @@ fn a_chosen_resolution_resizes_the_worlds_images() {
     }
     // Larger than the window: the window's. Then its own again.
     b.set_world_size(Some((SIZE * 2, 24)));
-    assert_eq!(b.world_size(), (SIZE, 24));
+    assert_eq!(b.world_size(), (SIZE, SIZE));
     b.set_world_size(None);
     assert_eq!(b.world_size(), (SIZE, SIZE));
 }
