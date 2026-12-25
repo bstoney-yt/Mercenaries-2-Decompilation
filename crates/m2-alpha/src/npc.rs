@@ -9645,6 +9645,29 @@ impl People {
         true
     }
 
+    /// A gunner of template `template` killed on an emplaced gun: his body
+    /// goes down where he sat, `at`, facing `facing`, in his looks. Ours in
+    /// how it falls (limp at once); that a dead rider leaves the seat is
+    /// the 360's (0x822A5D98). His death is told apart
+    /// ([`crate::scene::Scene::gunners_killed`]).
+    pub(crate) fn fall_dead(
+        &mut self,
+        template: &str,
+        model: Option<u32>,
+        outfit: Vec<bool>,
+        at: Vec3,
+        facing: f32,
+    ) -> bool {
+        let made = self.put_out(template, model, Some(outfit), at, at);
+        if let Some(n) = self.npcs.last_mut().filter(|_| made) {
+            n.facing = facing;
+            n.hurt(n.hp + 1.0, Vec3::ZERO);
+            n.killed_by_her = false;
+            n.hurt_by_her = false;
+        }
+        made
+    }
+
     /// Template `template`'s own model `model` won't do (it didn't load,
     /// or the clips don't fit its skeleton): its soldiers stand as their
     /// name's role instead, the rest not at all.
@@ -17787,6 +17810,18 @@ pub(crate) mod tests {
         let far = her + Vec3::X * 400.0;
         people.update(&mut physics, &[], far, None, 1.0 / 60.0);
         assert!(people.npcs.is_empty());
+    }
+
+    #[test]
+    fn a_dead_gunners_body_lies_by_his_gun() {
+        let mut people = People::default();
+        people.add_kind(kind("VZ Soldier", true));
+        let at = Vec3::new(2.0, 1.0, 0.0);
+        assert!(people.fall_dead("VZ Soldier", Some(1), vec![true], at, 0.5));
+        let n = &people.npcs[0];
+        assert!(!n.alive && !n.killed_by_her && n.spawn.is_none());
+        assert_eq!(n.character.position, at);
+        assert!(people.all_killed().is_empty());
     }
 
     /// A wall `half` metres either way along x, 3 m high, at z.

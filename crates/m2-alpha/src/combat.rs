@@ -2636,7 +2636,10 @@ pub struct Thrown {
 /// A rider of an AI vehicle her rounds can strike ([`Combat::rider_spots`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RiderSpot {
+    /// Index into the scene's vehicles; `usize::MAX` on a prop.
     pub vehicle: usize,
+    /// A gunner on an emplaced gun: the gun's entity and his guid.
+    pub prop: Option<(u32, u32)>,
     pub seat: u32,
     /// Their seat clip's origin on the seat, with the vehicle's turn: taken
     /// as their phantom's frame (inferred).
@@ -3019,6 +3022,9 @@ pub struct Combat {
     /// Riders her rounds killed since the seating last read them: vehicle
     /// and seat. Their seat empties ([`crate::hijack::Hijacks::seat`]).
     pub rider_kills: Vec<(usize, u32)>,
+    /// Gunners of emplaced guns killed since then: his guid, and whether
+    /// she did it.
+    pub gunner_kills: Vec<(u32, bool)>,
     /// A homing launcher's lock: on which vehicle, and for how long.
     pub lock: Option<(VehicleId, f32)>,
     /// In a vehicle: which of its seats with weapons she rides in (0 the
@@ -3541,6 +3547,7 @@ impl Default for Combat {
             into_her_car: 0,
             rider_spots: Vec::new(),
             rider_kills: Vec::new(),
+            gunner_kills: Vec::new(),
             lock: None,
             seat: 0,
             vehicle_gun: 0,
@@ -6551,26 +6558,99 @@ impl Combat {
     /// Rider `rider_spots[k]` struck by her round of `DamageKey` `round`:
     /// `damage` times the damage table's `Human` cell for it (inferred:
     /// their row is `Human`); brought to 0, killed, and their seat
-    /// empties.
+    /// empties ([`wear_rider`](Self::wear_rider)).
     fn hurt_rider(&mut self, k: usize, damage: f32, round: u32, how: &str) {
-        let cell = self
-            .damage_table
-            .as_ref()
-            .and_then(|tb| tb.scale(m2_assets::name_hash("Human"), round))
+        self.hits += 1;
+        let r = &self.rider_spots[k];
+        let on = match r.prop {
+            Some((gun, _)) => format!("strikes the gunner of emplaced gun {gun:#x}"),
+            None => format!("{how} {} and hits its {:08x} rider", r.vehicle, r.seat),
+        };
+        self.wear_rider(k, damage, Some(round), &format!("her round {on}"));
+    }
+
+    /// Rider `rider_spots[k]` takes `damage` of `DamageKey` `key` (all of
+    /// it without one) times the table's `Human` cell; brought to 0,
+    /// killed. By her, unless [`Blame::NotHers`].
+    fn wear_rider(&mut self, k: usize, damage: f32, key: Option<u32>, how: &str) {
+        let cell = key
+            .and_then(|key| {
+                let table = self.damage_table.as_ref()?;
+                table.scale(m2_assets::name_hash("Human"), key)
+            })
             .unwrap_or(1.0);
         let r = &mut self.rider_spots[k];
-        let i = r.vehicle;
         r.hp -= damage * cell;
-        self.hits += 1;
-        eprintln!(
-            "combat: her round {how} {i} and hits its {:08x} rider ({:.1} left)",
-            r.seat,
-            r.hp.max(0.0)
-        );
-        if r.hp <= 0.0 {
-            self.rider_kills.push((i, r.seat));
+        eprintln!("combat: {how} ({:.1} left)", r.hp.max(0.0));
+        if r.hp > 0.0 {
+            return;
+        }
+        let hers = self.blame != Blame::NotHers;
+        match r.prop {
+            Some((_, rider)) => self.gunner_kills.push((rider, hers)),
+            None => self.rider_kills.push((r.vehicle, r.seat)),
+        }
+        if hers {
             self.tally.kills += 1;
             self.remarks.push(Remark::Kill(Vec::new()));
+        }
+    }
+
+    /// A blast at `at`, `radius` metres out, reaches the gunners on
+    /// emplaced guns as it does people on foot: found by its box search
+    /// (0x82291B88) where their seated bodies are, hurt by `damage` at
+    /// their middle's distance times the share of its rays that get
+    /// through ([`m2_engine::blast_cover`]; without `rays` all of it within
+    /// `radius`). Inferred: their own gun, which they stand up against,
+    /// stops no ray. Vehicles' riders are not reached here (as before).
+    fn blast_gunners(
+        &mut self,
+        physics: &Physics,
+        (at, radius): (Vec3, f32),
+        damage: impl Fn(f32) -> f32,
+        reached: impl Fn(Vec3) -> bool,
+        (key, rays): (Option<u32>, Option<m2_engine::blast_cover::Rays>),
+    ) {
+        for k in 0..self.rider_spots.len() {
+            let r = &self.rider_spots[k];
+            let Some((gun, _)) = r.prop.filter(|_| r.hp > 0.0) else {
+                continue;
+            };
+            let (a, way, thick) = r.body.at(r.frame);
+            let feet = r.frame.transform_point3(Vec3::ZERO);
+            let (b, middle) = (a + way, a + way * 0.5);
+            let d = middle.distance(at);
+            let lo = a.min(b) - Vec3::splat(thick);
+            let hi = a.max(b) + Vec3::splat(thick);
+            let found = match rays {
+                Some(_) => m2_engine::blast_cover::found(at, radius, lo.min(feet), hi),
+                None => d < radius,
+            };
+            if !found || !reached(feet) {
+                continue;
+            }
+            let ahead = r.frame.transform_vector3(Vec3::Z);
+            let share = rays.map_or(1.0, |mode| {
+                let clear: Vec<bool> =
+                    m2_engine::blast_cover::rays(mode, at, feet, ahead.x.atan2(ahead.z))
+                        .into_iter()
+                        .map(|(from, to)| {
+                            let way = to - from;
+                            let len = way.length();
+                            len < 1e-3
+                                || match physics.cast_ray_keyed(from, way / len, len) {
+                                    None => true,
+                                    Some((.., hit)) => hit == Some(StaticKey::Entity(gun)),
+                                }
+                        })
+                        .collect();
+                m2_engine::blast_cover::share(mode, &clear)
+            });
+            let hurt = damage(d) * share;
+            if hurt > 0.0 {
+                let how = format!("a blast {d:.1} m off hits the gunner of emplaced gun {gun:#x}");
+                self.wear_rider(k, hurt, key, &how);
+            }
         }
     }
 
@@ -10285,7 +10365,8 @@ impl Combat {
                     exposed_rider_hit(&exposed, *at, dir, cast.map_or(len, |(d, _)| d))
                 {
                     let spot = &exposed[rider];
-                    rider_hits.push((spot.vehicle, spot.seat, *flown + s, *shot));
+                    let who = (spot.vehicle, spot.seat, spot.prop);
+                    rider_hits.push((who, *flown + s, *shot));
                     return false;
                 }
                 if let Some((d, who)) = cast {
@@ -10481,7 +10562,7 @@ impl Combat {
         for hit in rocket_hits {
             self.rocket_strikes(f, hit);
         }
-        for (vehicle, seat, flown, shot) in rider_hits {
+        for (who, flown, shot) in rider_hits {
             let damage = shot.ammo.map_or(shot.damage, |a| a.damage_at(flown));
             let hero = shot.ammo.map_or(1.0, |a| a.hero);
             let round = shot
@@ -10491,7 +10572,7 @@ impl Combat {
             if let Some(k) = self
                 .rider_spots
                 .iter()
-                .position(|r| r.vehicle == vehicle && r.seat == seat && r.hp > 0.0)
+                .position(|r| (r.vehicle, r.seat, r.prop) == who && r.hp > 0.0)
             {
                 self.firing = shot.firing;
                 self.hurt_rider(
@@ -10889,6 +10970,7 @@ impl Combat {
                 n.panic(at);
             }
         }
+        self.blast_gunners(f.physics, (at, reach), hit_by, in_cone, (b.key, Some(mode)));
         self.blast_explosives(
             (f.explosives, f.physics),
             at,
@@ -11319,6 +11401,15 @@ impl Combat {
             let n = &mut f.people.npcs[j];
             killed |= n.hurt_by_blast(hurt * own, Vec3::ZERO, key, at) && n.soldier;
         }
+        let by = |d| if mode.is_some() { found_d(d) } else { at_d(d) };
+        // Without its `Detail`, what stands between shields them whole.
+        self.blast_gunners(
+            physics,
+            (at, radius),
+            by,
+            |feet| mode.is_some() || !shielded(feet + Vec3::Y),
+            (key, mode),
+        );
         // A blast finds what its box search of the physics world meets
         // (0x82291B88: ±radius about it, 0x82153988): her body is there on
         // foot, and seated only in a `bIsRiderVulnerable` seat (getting in
@@ -16041,6 +16132,7 @@ pub(crate) mod tests {
         // The rider sits just inside the side the round strikes.
         combat.rider_spots.push(RiderSpot {
             vehicle: 0,
+            prop: None,
             seat,
             frame: Mat4::from_translation(Vec3::new(8.0 - t - 1.0, 0.0, 0.0)),
             body: m2_engine::weapons::SeatedBody::READ,
@@ -16078,6 +16170,7 @@ pub(crate) mod tests {
     fn her_round_meets_an_exposed_rider_only() {
         let spot = |seat: u32, x: f32, exposed: bool, hp: f32| RiderSpot {
             vehicle: 0,
+            prop: None,
             seat,
             frame: Mat4::from_translation(Vec3::new(x, 0.0, 0.0)),
             body: m2_engine::weapons::SeatedBody::READ,
@@ -16124,6 +16217,7 @@ pub(crate) mod tests {
         let seat = 0xb7b9_67d0;
         combat.rider_spots.push(RiderSpot {
             vehicle: 0,
+            prop: None,
             seat,
             frame: Mat4::from_translation(Vec3::new(0.0, 2.0, 30.0)),
             body: m2_engine::weapons::SeatedBody::READ,
@@ -16165,6 +16259,81 @@ pub(crate) mod tests {
         }
         assert_eq!(combat.rider_kills, vec![(0, seat)]);
         assert!(combat.rider_spots[0].hp <= 0.0);
+    }
+
+    /// A gunner on emplaced gun 7, standing at `x`, of `hp` health.
+    fn gunner(x: f32, hp: f32) -> RiderSpot {
+        RiderSpot {
+            vehicle: usize::MAX,
+            prop: Some((7, 0x4000_0211)),
+            seat: 0x3a7f_35d1,
+            frame: Mat4::from_translation(Vec3::new(x, 0.0, 0.0)),
+            body: m2_engine::weapons::SeatedBody::READ,
+            hp,
+            exposed: true,
+        }
+    }
+
+    // Play of 2026-12-24: the soldier at an outpost's heavy MG was drawn
+    // only, so nothing could hit him and he stood through an explosion.
+    #[test]
+    fn a_blast_kills_the_gunner_of_an_emplaced_gun() {
+        let mut physics = ground();
+        let mut player = Player::new(0.0, 0.0, 60.0, None);
+        let mut people = People::default();
+        let arsenal = Arsenal::default();
+        let mut combat = Combat::default();
+        // His gun's box about him stops no ray of the blast.
+        physics.add_static(
+            StaticKey::Entity(7),
+            &m2_engine::CollisionShape::cuboid(Vec3::splat(0.6)),
+            Vec3::new(0.0, 0.9, 0.0),
+            Quat::IDENTITY,
+        );
+        physics.step(1.0 / 60.0);
+        let near = Vec3::new(2.0, 0.5, 0.0);
+        let mut blast = |combat: &mut Combat, at: Vec3| {
+            let mut field = Field {
+                physics: &mut physics,
+                player: &mut player,
+                people: &mut people,
+                vehicles: &mut Vec::new(),
+                arsenal: &arsenal,
+                explosives: &mut [],
+            };
+            combat.explode_keyed(&mut field, at, Some(test_blast()), test_blast().key);
+        };
+        combat.rider_spots = vec![gunner(0.0, 50.0)];
+        blast(&mut combat, Vec3::new(40.0, 0.5, 0.0));
+        assert_eq!(combat.rider_spots[0].hp, 50.0, "out of its reach");
+        blast(&mut combat, near);
+        assert_eq!(combat.gunner_kills, [(0x4000_0211, true)]);
+        assert!(combat.rider_kills.is_empty());
+        // Dead, he doesn't die again; a soldier's blast isn't hers.
+        blast(&mut combat, near);
+        assert_eq!(combat.gunner_kills.len(), 1);
+        combat.rider_spots = vec![gunner(0.0, 50.0)];
+        combat.blame = Blame::NotHers;
+        let kills = combat.tally.kills;
+        blast(&mut combat, near);
+        assert_eq!(combat.gunner_kills[1], (0x4000_0211, false));
+        assert_eq!(combat.tally.kills, kills);
+    }
+
+    // Her rounds meet him as they do a rider in an exposed seat.
+    #[test]
+    fn her_rounds_kill_the_gunner_of_an_emplaced_gun() {
+        let mut combat = Combat {
+            rider_spots: vec![gunner(0.0, 10.0)],
+            ..Combat::default()
+        };
+        let from = Vec3::new(-10.0, 1.3, -0.2428);
+        let hit = exposed_rider_hit(&combat.rider_spots, from, Vec3::X, 50.0);
+        assert_eq!(hit.map(|h| h.0), Some(0));
+        for _ in 0..2 {
+            combat.hurt_rider(0, 6.0, m2_assets::name_hash("Bullet"), "strikes");
+        }
+        assert_eq!(combat.gunner_kills, [(0x4000_0211, true)]);
     }
 
     // A round whose step takes it out of the world is gone with that step

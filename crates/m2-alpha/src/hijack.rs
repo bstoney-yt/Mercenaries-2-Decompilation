@@ -324,6 +324,8 @@ pub struct Hijacks {
     /// The seats of props' riders ([`Hijacks::seat_prop_riders`]), by
     /// the prop's model, its template and the seat.
     prop_seats: HashMap<(u32, u32, u32), Option<Seat>>,
+    /// Gunners of emplaced guns killed, until the scripts have them dead.
+    dead_gunners: std::collections::HashSet<u32>,
     /// Her seat idle on the emplaced gun she mans, by the gun's seat key
     /// ([`Hijacks::seat_manned`]).
     manned_idle: Option<((u32, u32, u32), m2_engine::seat_aim::SeatIdle)>,
@@ -416,6 +418,13 @@ fn rider_place(
             seat_frame(seat.at, seat.turn, seat_offset(rig, 0))
         }
     }
+}
+
+/// The health gunner `rider` of an emplaced gun had left when last seated,
+/// if he was.
+fn health_left(before: &[crate::combat::RiderSpot], rider: u32) -> Option<f32> {
+    let his = |s: &&crate::combat::RiderSpot| s.prop.is_some_and(|p| p.1 == rider);
+    before.iter().find(his).map(|s| s.hp)
 }
 
 /// The body of a rider in the pose `rig` has now
@@ -706,6 +715,7 @@ impl Hijacks {
             rider_unbound: Default::default(),
             rider_looks: HashMap::new(),
             prop_seats: HashMap::new(),
+            dead_gunners: Default::default(),
             manned_idle: None,
             prop_looks: HashMap::new(),
             riders: RiderTally::default(),
@@ -1511,6 +1521,7 @@ impl Hijacks {
                 .unwrap_or(false);
             spots.push(crate::combat::RiderSpot {
                 vehicle: r.vehicle,
+                prop: None,
                 seat: r.seat,
                 frame: r.frame,
                 body: r.body,
@@ -1518,6 +1529,13 @@ impl Hijacks {
                 exposed,
             });
         }
+        // Those on props are [`seat_prop_riders`](Self::seat_prop_riders)'s.
+        spots.extend(
+            game.combat
+                .rider_spots
+                .drain(..)
+                .filter(|s| s.prop.is_some()),
+        );
         game.combat.rider_spots = spots;
         game.scene.riders = riders;
         self.riders = tally;
@@ -1543,6 +1561,14 @@ impl Hijacks {
     /// her `Talk` by where she is: where she sits goes back to them
     /// ([`Scene::prop_rider_spots`]).
     ///
+    /// A gunner on an emplaced gun is there to be hit
+    /// ([`crate::combat::RiderSpot::prop`]) and keeps the gun from her
+    /// ([`crate::placed::Placed::taken`]); killed, his body falls there and
+    /// the seat empties. From the 360 code: a rider's body stays in the
+    /// world in a `bIsRiderVulnerable` seat (0x822A0958). Inferred: every
+    /// emplaced gun's seat is one (the flag it has is logged). Not ported:
+    /// he neither turns nor fires the gun.
+    ///
     /// [`Scene::prop_crews`]: crate::scene::Scene::prop_crews
     /// [`Scene::prop_rider_spots`]: crate::scene::Scene::prop_rider_spots
     fn seat_prop_riders(&mut self, game: &mut Game, dt: f32) {
@@ -1551,8 +1577,27 @@ impl Hijacks {
         }
         let here = game.focus();
         let mut riders = std::mem::take(&mut game.scene.riders);
+        // Gunners killed: their bodies fall where they sat, and the scripts
+        // hear of it. Until those have them dead they are kept from their
+        // seats here.
+        for (rider, hers) in std::mem::take(&mut game.combat.gunner_kills) {
+            if let Some(i) = riders.iter().position(|r| r.guid == Some(rider)) {
+                let r = riders.remove(i);
+                self.gunner_falls(game, rider, &r);
+            }
+            game.scene.gunners_killed.push((rider, hers));
+            self.dead_gunners.insert(rider);
+        }
+        let crews = &game.scene.prop_crews;
+        self.dead_gunners
+            .retain(|d| crews.iter().any(|(_, crew)| crew.iter().any(|c| c.1 == *d)));
+        let hers = game.combat.manned.as_ref().map(|m| m.entity);
         let mut wanted: Vec<(u32, u32, u32, String, Mat4, u32)> = Vec::new();
         for (g, crew) in &game.scene.prop_crews {
+            // She has it already (its gunner's model came in late).
+            if hers == Some(*g) {
+                continue;
+            }
             let Some((p, _)) = game.scene.props.get(*g) else {
                 continue;
             };
@@ -1561,6 +1606,9 @@ impl Hijacks {
             }
             let at = Mat4::from_rotation_translation(p.rotation, p.position);
             for (seat, rider, who) in crew {
+                if self.dead_gunners.contains(rider) {
+                    continue;
+                }
                 wanted.push((*g, *rider, seat_hash(seat), who.clone(), at, p.model));
             }
         }
@@ -1568,8 +1616,23 @@ impl Hijacks {
             r.prop.is_none() || wanted.iter().any(|w| Some(w.0) == r.prop && w.2 == r.seat)
         });
         let mut spots = Vec::new();
+        let before = std::mem::take(&mut game.combat.rider_spots);
+        let (before, vehicles): (Vec<_>, Vec<_>) =
+            before.into_iter().partition(|s| s.prop.is_some());
+        game.combat.rider_spots = vehicles;
+        game.placed.taken.clear();
         for (g, rider, hash, who, at, model) in wanted {
             let template = game.scene.props.get(g).map_or(0, |(p, _)| p.template);
+            // An emplaced gun's gunner: his health to start, and whether his
+            // seat is `bIsRiderVulnerable`.
+            let gunner = game.scene.world.as_ref().and_then(|w| {
+                let db = &w.index.template_db;
+                let seats = db.vehicle_seats.get(&template);
+                let flag = seats.and_then(|s| Some(s.seats[s.seat(hash)?].flags.rider_vulnerable));
+                let health = db.id(&who).and_then(|id| db.ai.get(&id));
+                let health = health.map_or(m2_engine::AiProfile::default().health, |a| a.health);
+                db.emplaced(template).then_some((health, flag))
+            });
             let key = (model, template, hash);
             if !self.prop_seats.contains_key(&key) {
                 let State::Ready(loaded) = &self.state else {
@@ -1634,8 +1697,11 @@ impl Hijacks {
                         }
                     };
                     eprintln!(
-                        "rider: {who} ({rider:#x}) sits on prop {g:#x}, clip {:08x}",
-                        seat.clip
+                        "rider: {who} ({rider:#x}) sits on prop {g:#x}, clip {:08x}{}",
+                        seat.clip,
+                        gunner.map_or(String::new(), |(health, flag)| format!(
+                            ", its gunner: {health} health, bIsRiderVulnerable {flag:?}"
+                        ))
                     );
                     riders.retain(|r| !(r.prop == Some(g) && r.seat == hash));
                     riders.push(Rider {
@@ -1661,9 +1727,49 @@ impl Hijacks {
                 r.frame.transform_point3(Vec3::ZERO),
                 ahead.x.atan2(ahead.z),
             ));
+            if let Some((health, _)) = gunner {
+                r.body = seated_body(&r.rig);
+                game.placed.taken.insert(g);
+                game.combat.rider_spots.push(crate::combat::RiderSpot {
+                    vehicle: usize::MAX,
+                    prop: Some((g, rider)),
+                    seat: hash,
+                    frame: r.frame,
+                    body: r.body,
+                    hp: health_left(&before, rider).unwrap_or(health),
+                    exposed: true,
+                });
+            }
         }
         game.scene.riders = riders;
         game.scene.prop_rider_spots = spots;
+    }
+
+    /// The body of gunner `rider` (drawn as `r`), killed on his emplaced
+    /// gun, goes down where he sat.
+    fn gunner_falls(&self, game: &mut Game, rider: u32, r: &Rider) {
+        let who = game
+            .scene
+            .prop_crews
+            .iter()
+            .flat_map(|(_, crew)| crew)
+            .find(|c| c.1 == rider)
+            .map(|c| c.2.clone());
+        let at = r.frame.transform_point3(Vec3::ZERO);
+        let ahead = r.frame.transform_vector3(Vec3::Z);
+        let fell = who.as_ref().is_some_and(|who| {
+            let world = game.scene.world.as_ref();
+            let model = world.and_then(|w| w.index.template_db.get(who)?.model);
+            let facing = ahead.x.atan2(ahead.z);
+            let people = &mut game.scene.people;
+            people.fall_dead(who, model, r.outfit.clone(), at, facing)
+        });
+        eprintln!(
+            "rider: {} ({rider:#x}), gunner of emplaced gun {:#x}, is killed at {at:.1}; the gun \
+             is free (body {fell})",
+            who.as_deref().unwrap_or("?"),
+            r.prop.unwrap_or(0)
+        );
     }
 
     /// While she drives (and no hijack plays), she sits in the driver's
