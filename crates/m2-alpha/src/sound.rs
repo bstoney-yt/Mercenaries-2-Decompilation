@@ -3726,7 +3726,7 @@ impl GameAudio {
         let (gain, pitch) = found.started(self.random(), self.random());
         let mut play = Play {
             pitch,
-            fire,
+            fire: fire.then_some(o.id),
             looping: found.plays_on(),
             ..Play::at(buffer, o.at).gain(gain)
         };
@@ -5600,9 +5600,13 @@ mod tests {
             let at = Vec3::new((i % 6) as f32 * 2.0, 0.0, (i / 6) as f32 * 2.0);
             crate::particles::EffectObject::still(i, FIRE, at)
         };
-        audio.burning(&[fire(1)], Some(&db));
-        peak_of(&mut audio);
+        audio.burning(&[fire(0)], Some(&db));
+        let lone = peak_of(&mut audio);
         assert_eq!(audio.out.with(|m| m.fire_voices()), 4);
+        // Not turned down as many fires are: its four tracks, each of 0.79
+        // under the mixer's own master.
+        let master = audio.out.with(|m| m.master);
+        assert!((lone - 4.0 * 0.79 * master).abs() < 0.01, "{lone}");
         let field: Vec<_> = (0..30).map(fire).collect();
         audio.burning(&field, Some(&db));
         let shot = one.sounds[0].0.clone();

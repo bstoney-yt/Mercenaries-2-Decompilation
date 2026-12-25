@@ -421,8 +421,9 @@ pub struct Play {
     /// ([`Mixer::let_go`]; [`m2_assets::voice::Record::envelope`]).
     pub ramps: (f32, f32),
     /// A fire's loop: the fires are summed apart and held together under
-    /// [`FIRE_CEILING`].
-    pub fire: bool,
+    /// [`FIRE_CEILING`]. The number is the fire's own, which the voices of
+    /// its tracks share.
+    pub fire: Option<u64>,
 }
 
 impl Play {
@@ -437,7 +438,7 @@ impl Play {
             category: Category::World,
             wait: 0.0,
             ramps: (0.0, 0.0),
-            fire: false,
+            fire: None,
         }
     }
 
@@ -448,9 +449,12 @@ impl Play {
         }
     }
 
-    /// Marks it a fire's loop ([`FIRE_CEILING`]).
-    pub fn fire(self) -> Self {
-        Self { fire: true, ..self }
+    /// Marks it a loop of fire number `id` ([`FIRE_CEILING`]).
+    pub fn fire(self, id: u64) -> Self {
+        Self {
+            fire: Some(id),
+            ..self
+        }
     }
 
     pub fn looped(self) -> Self {
@@ -677,8 +681,8 @@ pub fn ease_source(level: f32, target: f32, dt: f32) -> f32 {
 const RAMP_FRAMES: usize = 64;
 
 /// The loudest all the fires' loops together may be, of full scale. A lone
-/// fire louder than this keeps its level: the ceiling is never under the
-/// loudest single fire's gain.
+/// fire louder than this keeps its level, all its tracks together: the
+/// ceiling is never under the peak of the loudest single fire.
 ///
 /// Invented: the 360 program bounds its mix by its [`WAVES`] and the
 /// levels alone (no limiter was found), and counts copies of a cue only
@@ -750,7 +754,9 @@ pub struct Mixer {
     peaks: (f32, f32),
     /// What the whole mix's limiter leaves of it.
     mix_gain: f32,
-    /// The fires' own sum, and what their limiter leaves of it.
+    /// Each fire's own sum in this buffer (its number, its tracks'
+    /// samples), all of theirs, and what their limiter leaves of it.
+    fires: Vec<(u64, Vec<f32>)>,
     fire_bus: Vec<f32>,
     fire_gain: f32,
 }
@@ -775,6 +781,7 @@ impl Mixer {
             holding: [false; Category::ALL],
             peaks: (0.0, 0.0),
             mix_gain: 1.0,
+            fires: Vec::new(),
             fire_bus: Vec::new(),
             fire_gain: 1.0,
         }
@@ -879,7 +886,7 @@ impl Mixer {
             return false;
         }
         // The fires' own share first: one over it only takes another's.
-        (!play.fire || self.has_wave(play, FIRE_WAVES, |v| v.play.fire))
+        (play.fire.is_none() || self.has_wave(play, FIRE_WAVES, |v| v.play.fire.is_some()))
             && self.has_wave(play, self.max_voices, |_| true)
     }
 
@@ -994,7 +1001,7 @@ impl Mixer {
     pub fn fire_voices(&self) -> usize {
         self.voices
             .iter()
-            .filter(|v| v.play.fire && v.heard())
+            .filter(|v| v.play.fire.is_some() && v.heard())
             .count()
     }
 
@@ -1141,10 +1148,8 @@ impl Mixer {
         let reverb = self.reverb.is_some();
         self.send.clear();
         self.send.resize(if reverb { frames } else { 0 }, 0.0);
-        self.fire_bus.clear();
-        self.fire_bus.resize(frames * 2, 0.0);
-        // The loudest single fire's gain in this buffer.
-        let mut loudest_fire = 0.0f32;
+        // How many of the fires' sums this buffer uses.
+        let mut fires = 0;
         for (v, target) in self.voices.iter_mut().zip(gains) {
             if v.waiting {
                 continue;
@@ -1180,10 +1185,24 @@ impl Mixer {
             };
             let (mut gl, mut gr) = v.current;
             let fire = v.play.fire;
-            if fire {
-                loudest_fire = loudest_fire.max(gl).max(gr).max(target.0).max(target.1);
-            }
-            let bus = if fire { &mut self.fire_bus } else { &mut *out };
+            let bus = match fire {
+                Some(id) => {
+                    let known = self.fires[..fires].iter().position(|f| f.0 == id);
+                    let k = known.unwrap_or_else(|| {
+                        if fires == self.fires.len() {
+                            self.fires.push((id, Vec::new()));
+                        }
+                        let (of, sum) = &mut self.fires[fires];
+                        *of = id;
+                        sum.clear();
+                        sum.resize(frames * 2, 0.0);
+                        fires += 1;
+                        fires - 1
+                    });
+                    &mut self.fires[k].1[..]
+                }
+                None => &mut *out,
+            };
             // Gain changes glide over a few milliseconds instead of clicking.
             let ramp = frames.min(RAMP_FRAMES);
             let (dl, dr) = ((target.0 - gl) / ramp as f32, (target.1 - gr) / ramp as f32);
@@ -1213,7 +1232,7 @@ impl Mixer {
                 let (sl, sr) = ((a.0 + (b.0 - a.0) * t) * gl, (a.1 + (b.1 - a.1) * t) * gr);
                 bus[f * 2] += sl;
                 bus[f * 2 + 1] += sr;
-                if sends && !fire {
+                if sends && fire.is_none() {
                     self.send[f] += (sl + sr) * 0.5;
                 }
                 v.cursor += step;
@@ -1222,7 +1241,7 @@ impl Mixer {
         }
         self.voices
             .retain(|v| v.play.looping || v.cursor < v.play.buffer.frames() as f64);
-        self.add_fires(out, loudest_fire);
+        self.add_fires(out, fires);
         if let Some(r) = &mut self.reverb {
             r.process(&self.send, out);
         }
@@ -1239,10 +1258,20 @@ impl Mixer {
         }
     }
 
-    /// Adds the fires' sum into `out` (and the reverb's send), turned down
+    /// Adds the sum of the first `fires` of [`Self::fires`] into `out` (and the reverb's send), turned down
     /// where it would pass their ceiling: at once, then back up over
     /// [`LIMIT_RELEASE`]. Below the ceiling nothing is changed.
-    fn add_fires(&mut self, out: &mut [f32], loudest: f32) {
+    fn add_fires(&mut self, out: &mut [f32], fires: usize) {
+        self.fire_bus.clear();
+        self.fire_bus.resize(out.len(), 0.0);
+        // The peak of the loudest single fire in this buffer.
+        let mut loudest = 0.0f32;
+        for (_, sum) in &self.fires[..fires] {
+            for (all, s) in self.fire_bus.iter_mut().zip(sum) {
+                *all += s;
+                loudest = loudest.max(s.abs());
+            }
+        }
         let ceiling = FIRE_CEILING.max(loudest);
         let release = limit_release(self.rate);
         let frames = out.chunks_exact_mut(2).zip(self.fire_bus.chunks_exact(2));
@@ -1591,7 +1620,7 @@ pub struct Layer {
     /// Seconds from the cue's start.
     pub start: f32,
     /// Its record's sounds; the volume is the record's level times the
-    /// track's.
+    /// track's, on dry ground ([`level_at`]).
     pub sounds: KeySounds,
 }
 
@@ -1613,18 +1642,23 @@ impl MixTrack {
     /// [`EngineCue::mix`] has them). Curves of other parameters are passed
     /// over.
     fn gain_at(&self, water: f32) -> f32 {
-        use m2_assets::voice::CURVE_VOLUME;
-        let mut moved = self
-            .curves
-            .iter()
-            .filter(|c| c.param == PARAM_WATER && c.kind == CURVE_VOLUME)
-            .map(|c| c.at(water))
-            .peekable();
-        if moved.peek().is_none() {
-            return self.gain;
-        }
-        (self.gain * moved.product::<f32>()).clamp(0.0, 1.0)
+        level_at(self.gain, &self.curves, water)
     }
+}
+
+/// `gain` as a track's `curves` move it with `water` of the person under
+/// water ([`MixTrack::gain_at`]).
+fn level_at(gain: f32, curves: &[m2_assets::voice::Curve], water: f32) -> f32 {
+    use m2_assets::voice::CURVE_VOLUME;
+    let mut moved = curves
+        .iter()
+        .filter(|c| c.param == PARAM_WATER && c.kind == CURVE_VOLUME)
+        .map(|c| c.at(water))
+        .peekable();
+    if moved.peek().is_none() {
+        return gain;
+    }
+    (gain * moved.product::<f32>()).clamp(0.0, 1.0)
 }
 
 /// Take `k` of a mixed cue with `water` of the person under water: each
@@ -1738,7 +1772,8 @@ impl KeySounds {
         })
     }
 
-    /// What cue `key` plays by one `record` of table `t`.
+    /// What cue `key` plays by one `record` of table `t`, at the record's
+    /// level: 0 is silent, as the 360 has it (0x82842E40).
     fn plain(
         tables: &[CueTable],
         t: &CueTable,
@@ -1748,9 +1783,6 @@ impl KeySounds {
     ) -> Option<Self> {
         let names = banks_of([record]);
         let mut found = Self::of_record(&banks(&names), record)?;
-        if found.volume <= 0.0 {
-            found.volume = 1.0;
-        }
         found.how = format!(
             "cue of table {:08x}: {} of its {} variants ({:?}; banks {}), volume {:.2}, heard {:.0} to {:.0} m; {}",
             t.hash,
@@ -1786,7 +1818,7 @@ impl KeySounds {
             .collect();
         (!sounds.is_empty()).then(|| Self {
             sounds,
-            volume: record.volume,
+            volume: record.volume.max(0.0),
             start: Some(record.start),
             falloff: Falloff::of(record),
             variants: Some(Variants {
@@ -1897,15 +1929,15 @@ impl KeySounds {
             .any(|t| t.curves.iter().any(|c| c.param == PARAM_WATER));
         let plays_on = mix.seconds < 0.0 && records.iter().any(|(r, _, _)| r.loops);
         let voices = plays_on.then(|| {
-            let of = |(r, track, _): &(&m2_assets::voice::Record, &m2_assets::voice::Track, _)| {
+            let layers = records.iter().filter_map(|(r, track, curves)| {
                 let mut sounds = Self::of_record(&library, r)?;
-                sounds.volume = r.volume.max(0.0) * track.level;
+                sounds.volume = level_at(sounds.volume * track.level, curves, 0.0);
                 Some(Layer {
                     start: track.start,
                     sounds,
                 })
-            };
-            Arc::new(records.iter().filter_map(of).collect())
+            });
+            Arc::new(layers.collect())
         });
         (!sounds.is_empty()).then(|| Self {
             start: None,
@@ -3954,13 +3986,13 @@ mod tests {
             m.mix(&mut out);
             (m.fire_voices(), m.take_peaks().1, out)
         };
-        let fire = Play::flat(buffer.clone()).gain(0.79).looped().fire();
+        let fire = Play::flat(buffer.clone()).gain(0.79).looped().fire(0);
         let other = Play::flat(buffer.clone()).gain(0.2);
         // A lone fire, above and below the ceiling, is as without it.
         for gain in [0.3, 1.0] {
             let one = fire.clone().gain(gain);
             let plain = Play {
-                fire: false,
+                fire: None,
                 ..one.clone()
             };
             assert_eq!(mixed(&[one]).2, mixed(&[plain]).2);
@@ -3972,7 +4004,7 @@ mod tests {
                 let a = i as f32 * 0.4;
                 Play {
                     position: Some(Vec3::new(a.cos(), 0.0, a.sin()) * 3.0),
-                    ..fire.clone()
+                    ..fire.clone().fire(i)
                 }
             })
             .collect();
@@ -3992,17 +4024,77 @@ mod tests {
         assert!((both - peak - alone).abs() < 1e-3, "{both} {peak} {alone}");
     }
 
+    /// One fire of four tracks, together over the fires' ceiling though
+    /// none is alone, is as without the ceiling; two of them share it.
+    #[test]
+    fn a_lone_fire_of_several_tracks_keeps_its_level() {
+        let buffer = SoundBuffer {
+            hash: 1,
+            channels: 1,
+            rate: 48_000,
+            samples: vec![i16::MAX; 960].into(),
+        };
+        let mixed = |fires: &[Option<u64>]| {
+            let mut m = Mixer::new(48_000);
+            m.master = 1.0;
+            for &fire in fires {
+                for gain in [0.3, 0.25, 0.2, 0.15] {
+                    m.play(Play {
+                        fire,
+                        ..Play::flat(buffer.clone()).gain(gain).looped()
+                    });
+                }
+            }
+            let mut out = vec![0.0; 2 * 960];
+            m.mix(&mut out);
+            (m.take_peaks().1, out)
+        };
+        let (lone, fire) = mixed(&[Some(7)]);
+        assert!((lone - 0.9).abs() < 1e-3 && lone > FIRE_CEILING, "{lone}");
+        assert_eq!(fire, mixed(&[None]).1);
+        let (two, _) = mixed(&[Some(7), Some(8)]);
+        assert!((two - lone).abs() < 1e-3, "{two}");
+    }
+
+    /// A plain cue's level of 0 is silent, not full.
+    #[test]
+    fn a_record_of_level_0_is_silent() {
+        let key = name_hash("silent");
+        let records = [(0.0, key, false)];
+        let (table, banks) = cue_table(&records, 1, 1.0, &[]);
+        let found = KeySounds::of_cue(&[table], key, banks).expect("the record");
+        assert_eq!(found.started(0.5, 0.5).0, 0.0);
+    }
+
+    /// An endless mix's track the water moves has its dry ground level.
+    #[test]
+    fn an_endless_mixs_wet_track_is_silent_on_dry_ground() {
+        use m2_assets::voice::{CURVE_VOLUME, Curve};
+        let key = name_hash("fire");
+        let records = [(0.8, 0, true), (0.5, 0, true)];
+        let (mut table, banks) = cue_table(&records, key, -1.0, &[0, 1]);
+        table.mixes[0].curves[1] = vec![Curve {
+            kind: CURVE_VOLUME,
+            param: PARAM_WATER,
+            points: vec![(0.0, 0.0), (1.0, 1.0)],
+        }];
+        let found = KeySounds::of_cue(&[table], key, banks).expect("the cue");
+        let layers = found.layers.expect("its tracks");
+        let levels: Vec<f32> = layers.iter().map(|l| l.sounds.volume).collect();
+        assert_eq!(levels, [0.8, 0.0]);
+    }
+
     /// Fires hold half the waves at most, the loudest of them; the rest
     /// wait, and other sounds find waves free.
     #[test]
     fn fires_leave_half_the_waves_to_the_rest() {
         let mut m = Mixer::new(100);
-        for i in 0..100 {
+        for i in 0..100u64 {
             m.play(
                 Play::flat(tone(100, 100))
                     .gain(0.3 + 0.005 * i as f32)
                     .looped()
-                    .fire(),
+                    .fire(i),
             );
         }
         m.mix(&mut [0.0; 20]);
@@ -4027,8 +4119,8 @@ mod tests {
             samples: vec![i16::MAX; 960].into(),
         };
         let mut m = Mixer::new(48_000);
-        for _ in 0..28 {
-            m.play(Play::flat(loud(1)).gain(0.79).looped().fire());
+        for i in 0..28 {
+            m.play(Play::flat(loud(1)).gain(0.79).looped().fire(i));
         }
         m.play(Play::flat(loud(2)).gain(0.8));
         // The gains glide in: over full scale by the second half.

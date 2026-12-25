@@ -48,7 +48,7 @@ many copies stacked, and the shotgun is almost silent beside the RPD. Follows
    - The cue list first, plain or mixed, a table at a time; a record by its
      name only for a cue in no list (`KeySounds::of_cue`).
    - A mix's track plays at its record's level times its own; a level of 0
-     is silent (it was played at full), and a track recorded at another rate
+     is silent, in a plain cue too (it was played at full), and a track recorded at another rate
      is heard (it was left out).
    - An endless mix with looping records plays a voice a track, each with its
      own loop, ramps, wait and distances (`KeySounds::layers`,
@@ -58,13 +58,19 @@ many copies stacked, and the shotgun is almost silent beside the RPD. Follows
    - **Invented**: a limiter on the whole mix (at once, back over 0.2 s) in
      place of the cut at full scale (`Mixer::take_peaks`). A mix that fits is
      not touched.
-   - Kept, **Invented**: fires' 0.7 ceiling and three copies within 1 m; the
+   - The fires' 0.7 ceiling (**Invented**) is raised to the peak of the
+     loudest single fire, its tracks summed, so a lone fire of several tracks
+     is not turned down by it.
+   - Kept, **Invented**: three copies within 1 m; the
      levelling of a gun's shot by up to 6 dB (`gun_sounds::shot_gain`); a
      mix's sum scaled down where it passes 16 bits (`mix_layers`).
 7. **Verification**: made-up sounds only.
    `a_mixed_shot_is_all_its_tracks_not_the_record_of_its_name`,
    `a_record_of_a_listed_cues_name_is_not_what_it_plays`,
    `an_endless_mix_plays_on_track_by_track`,
+   `a_lone_fire_of_several_tracks_keeps_its_level`,
+   `a_record_of_level_0_is_silent`,
+   `an_endless_mixs_wet_track_is_silent_on_dry_ground`,
    `fires_leave_half_the_waves_to_the_rest`,
    `a_mix_over_full_scale_is_turned_down_not_clipped`,
    `a_field_of_fires_keeps_to_its_waves_and_does_not_clip`.
@@ -73,6 +79,7 @@ many copies stacked, and the shotgun is almost silent beside the RPD. Follows
    blast lines give the peak after and before the limiter, and the fires'
    waves.
 8. **Risk**
+   - A plain cue whose record's level is 0 is now silent.
    - Every listed mix that shared a name with a record changes, not only
      these: other guns, blasts, some interface and contact sounds. Some will
      be louder.
