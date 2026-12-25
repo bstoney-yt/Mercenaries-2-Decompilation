@@ -222,8 +222,8 @@ pub struct Placed {
     known: HashMap<u32, (Kind, u32)>,
     /// Crates' health left.
     hp: HashMap<u32, f32>,
-    /// The emplaced guns someone living sits at, as drawn
-    /// ([`crate::hijack`]'s seating keeps it): not hers to man. From the
+    /// The emplaced guns someone living sits at
+    /// ([`keep_taken`](Self::keep_taken)): not hers to man. From the
     /// 360 code: a seat with a rider is taken (0x8229CD10), and its
     /// entrance unusable (0x8229E040).
     pub taken: HashSet<u32>,
@@ -253,6 +253,41 @@ impl Placed {
                 (p.rotation * Vec3::Y).y >= m2_engine::seats::UPRIGHT_MIN_Y
                     && props.knocked_loose(*e) != Some(true)
             })
+    }
+
+    /// Works out which guns are [`taken`](Self::taken): by the scripts'
+    /// crews (`spots`, [`crate::hijack`]'s seating) and by the people whom
+    /// the guns' own spawners seated at them, each told their gun
+    /// ([`at_gun`](crate::npc::Npc::at_gun)).
+    pub fn keep_taken(
+        &mut self,
+        spots: &[crate::combat::RiderSpot],
+        people: &mut crate::npc::People,
+    ) {
+        self.taken.clear();
+        for s in spots.iter().filter(|s| s.hp > 0.0) {
+            self.taken.extend(s.prop.map(|(gun, _)| gun));
+        }
+        for n in &mut people.npcs {
+            let gun = n
+                .sits_in()
+                .filter(|e| self.known.get(e).is_some_and(|k| k.0 == Kind::Emplaced));
+            if gun != n.at_gun {
+                match (gun, n.at_gun) {
+                    (Some(g), _) => eprintln!("placed: emplaced gun {g:#x} has a soldier at it"),
+                    (None, Some(g)) => eprintln!("placed: emplaced gun {g:#x}'s soldier is off it"),
+                    (None, None) => {}
+                }
+                n.at_gun = gun;
+            }
+            self.taken.extend(gun);
+        }
+    }
+
+    /// Emplaced gun `entity` as one in play.
+    #[cfg(test)]
+    pub(crate) fn stand_gun_for_test(&mut self, entity: u32) {
+        self.known.insert(entity, (Kind::Emplaced, 0x8000_855a));
     }
 
     /// Puts each emplaced gun's prop where its body has got to, if a blast
@@ -832,10 +867,21 @@ mod tests {
             assert_eq!(near.is_some(), placed.guns(&props).count() == 1);
             near.is_some()
         };
+        // One of the scripts' crew at the gun, as the seating has him.
+        let gunner = |hp| crate::combat::RiderSpot {
+            vehicle: usize::MAX,
+            prop: Some((1, 0x4000_0211)),
+            seat: 0x3a7f_35d1,
+            frame: m2_math::glam::Mat4::IDENTITY,
+            body: m2_engine::weapons::SeatedBody::READ,
+            hp,
+            exposed: true,
+        };
+        let mut people = crate::npc::People::default();
         assert!(offered(&placed));
-        placed.taken.insert(1);
+        placed.keep_taken(&[gunner(50.0)], &mut people);
         assert!(!offered(&placed));
-        placed.taken.clear();
+        placed.keep_taken(&[gunner(0.0)], &mut people);
         assert!(offered(&placed), "free once he is dead");
     }
 

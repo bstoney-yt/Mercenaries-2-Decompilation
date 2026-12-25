@@ -24,10 +24,32 @@ line gives no place).
 | Every upright gun was offered to her | A seat with a rider is taken (`Seat_IsTaken` 0x8229CD10), its entrance not usable (0x8229E040) | Recovered code | Not offered, by prompt, use key or autoplay, while a living gunner sits there |
 
 Inferred: that an emplaced gun's seat is `bIsRiderVulnerable`. The log now
-says what the data has (`rider: ... its gunner`). His own gun stops no ray
-of a blast.
+says what the data has (`rider: ... its gunner`). Also Inferred: his own
+gun stops no ray of a blast, with or without the blast's `Detail` (the
+satellite bomb's frag has none).
 
 Ours: he falls limp at once where he sat.
+
+## The other kind of gunner
+
+A gun can also seat a soldier by a seat spawner of its own
+(`PopulationSimpleSpawner`, [spawners.md](../spawners.md)). He is a full
+person, not a crewman drawn at the seat: he looks about and fights with his
+own rifle. The log has one: `Emplaced MG DB` 0xd0686, "one is seated",
+later "looks about". He too could be the soldier seen; the log doesn't say.
+Nor does it say whether that gun stood there for her to man.
+
+| Port before | The 360 | Level | Now |
+|---|---|---|---|
+| Rounds and blasts hurt him, but his own gun could stop a blast's rays | As for a crewman | Inferred | His gun stops none of them |
+| His gun was offered to her | `SpawnerD_Update` 0x822418A8 puts him in the owner's seat (Recovered code), and a seat with a rider is taken (0x8229CD10) | Recovered code | Not offered until he is dead, knocked down or out of the seat |
+| With her at the gun, its spawner sent the next one into her | What the spawner does while the seat is hers is not traced | Inferred | It waits until she is off the gun |
+
+A rise-in spawner's one on a gun counts the same (on the 360 his seat is a
+helper object's; none is known on a gun).
+
+The log says `placed: emplaced gun 0x... has a soldier at it`, and when he
+is off it.
 
 ## The missing gun
 
@@ -78,4 +100,7 @@ this gun.
 Tests: `a_blast_kills_the_gunner_of_an_emplaced_gun`,
 `her_rounds_kill_the_gunner_of_an_emplaced_gun`,
 `a_dead_gunners_body_lies_by_his_gun`, `a_gun_with_a_gunner_is_not_offered`,
-`a_crewed_emplaced_gun_stands_and_is_no_person`.
+`a_crewed_emplaced_gun_stands_and_is_no_person`,
+`a_gun_a_spawner_seats_a_soldier_at_is_his_until_he_dies`,
+`a_blast_and_her_rounds_kill_a_soldier_seated_at_a_gun`. Not tested: that
+`seat_prop_riders` makes the crewman's spot (it needs the game's clips).
