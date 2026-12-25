@@ -205,7 +205,8 @@ pub fn scan(log: &str, th: &Thresholds) -> Vec<Failure> {
 
     let mut clock = Clock::default();
 
-    let mut voices = Seen::default();
+    // Voice lines not found, each until a bank read soon after excuses it.
+    let mut missed: Vec<Place> = Vec::new();
     let mut throws = Seen::default();
     let mut boxes = Seen::default();
     let mut refused = Seen::default();
@@ -253,7 +254,14 @@ pub fn scan(log: &str, th: &Thresholds) -> Vec<Failure> {
         // crates/m2-alpha/src/sound.rs, `say_from_bank`.
         if line.starts_with("voice: line ") {
             if line.contains(" is in no voice set or bank read (") {
-                voices.add(at);
+                missed.push(at);
+            }
+        // A bank is read on a thread of its own, by the wall clock, while an
+        // offscreen run plays faster: a line asked for meanwhile is the
+        // run's haste. crates/m2-alpha/src/sound.rs, `voice_bank`.
+        } else if line.starts_with("voice bank: ") {
+            if line.contains(" read: ") {
+                missed.retain(|m| !since(m.0, th.voice_bank_seconds));
             }
         // crates/m2-alpha/src/combat.rs, `ThrowWatch::line`.
         } else if line.starts_with("throw-check: FAIL") {
@@ -419,6 +427,10 @@ pub fn scan(log: &str, th: &Thresholds) -> Vec<Failure> {
         }
     }
 
+    let mut voices = Seen::default();
+    for at in missed {
+        voices.add(at);
+    }
     let mut counted = |kind, seen: &Seen, limit: usize, what: &str| {
         if let Some(first) = seen.first.filter(|_| seen.count >= limit.max(1)) {
             raise(

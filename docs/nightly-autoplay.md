@@ -68,7 +68,7 @@ tooling heuristic, changeable by option):
 | `fell-through` | autoplay's own `fell through` line, her position not a number, or a logged height under -150 m |
 | `fps-cliff` | 3 `pace:` lines in a row over 50 ms a tick (offscreen; healthy is about 10) or under 15 fps (windowed) |
 | `delivery-missed` | a helicopter delivery `lets go late` (not done in 180 s), or lets go out of the release limits its `lets go` line prints (careful: load within 2 m across; careless: helicopter within 30 m, reckoned landing within 15 m). A careful drop on a cable also prints its winch's distance, which is not judged: the port lets go with the winch within 2 m of the point and the load within 2 m of the winch (the 360's measured point is not proven, see [fidelity/gaps/helicopter-delivery.md](fidelity/gaps/helicopter-delivery.md)), so a load the port allows can still be flagged here |
-| `quit-hung` | the log stops after a quit to the front end (`back to the front end` with no `start again:` line after it) while the process runs on. The runner stops it after 60 s without output |
+| `quit-hung` | the log stops after a quit to the front end (`back to the front end` with no `start again:` line after it) while the process runs on. The runner stops it after 60 s without output. Only the windowed game prints a quit, so this comes from a player's log (`analyse`), never from a night's autoplay |
 | `timeout` | past the 2700 s wall limit: the process is stopped |
 | `not-completed` | ended without the contract completed, nothing above explaining it |
 
@@ -80,7 +80,7 @@ first seen. Every limit is invented, a first guess from the logs of the
 
 | kind | from | limit, and what is normal |
 |---|---|---|
-| `voice-missing` | `voice: line .. is in no voice set or bank read` | 1 line: one line is one not heard. Needs `--sound` |
+| `voice-missing` | `voice: line .. is in no voice set or bank read` | 1 line: one line is one not heard. Not counted when a `voice bank: .. read:` line follows within 10 s of play: that bank was still loading (it is read on a thread by the wall clock, and an offscreen run plays faster). Needs `--sound` |
 | `throw-check` | `throw-check: FAIL` | 1 throw |
 | `undrawn-box` | `autoplay: only autoplay answers this .. box`, or `hud: dialog box .. the HUD has no dialog box` | 1 box: a player is stuck at it. The first line is only printed while `gamehud::draws_box` finds no way to draw that kind of box; draw it some other way and that function has to say so |
 | `support-refused` | `mission: she calls in ..: false`, `mission: support .. called in: false` | 2 refusals. Not counted: with a delivery helicopter out (from `flies its helicopter by its AI pilot` to `flies out of sight on its way home`, 300 s at most), within 30 s of a call that was taken, or where the line shows she can't pay |
@@ -97,6 +97,9 @@ report marks it `pass, ALARM ..` and each alarm files its own issue.
 `m2-nightly analyse` exits 1 for an alarm too. A player's log can be read
 the same way (`m2-nightly analyse <log>`): its times then come from the HUD's
 30 s lines, and it says `not-completed` whatever was played.
+
+Expect many issues the first night: `voice-missing` and `mix-clipping` went
+off in most of the 2026-12-24 play logs, and each contract files its own.
 
 The runner passes `--sound` (mixed with no device), without which the game
 prints no voice or mix line.

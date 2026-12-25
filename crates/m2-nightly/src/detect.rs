@@ -245,6 +245,9 @@ pub struct Thresholds {
     pub quit_seconds: f64,
     /// Voice lines not found that make an alarm: one is one not heard.
     pub voice_lines: usize,
+    /// Seconds of play before a voice bank is read in which a line not found
+    /// is put down to the bank still loading.
+    pub voice_bank_seconds: f64,
     /// `throw-check: FAIL` lines that make an alarm.
     pub throw_fails: usize,
     /// Boxes the HUD can't draw that make an alarm: one stops a player.
@@ -293,6 +296,7 @@ impl Default for Thresholds {
             mission_seconds: 1500.0,
             quit_seconds: 60.0,
             voice_lines: 1,
+            voice_bank_seconds: 10.0,
             throw_fails: 1,
             undrawn_boxes: 1,
             refused_calls: 2,
