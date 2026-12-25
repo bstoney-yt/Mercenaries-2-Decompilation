@@ -3604,6 +3604,35 @@ impl Player {
         self.chase_point = point;
     }
 
+    /// Pulls a hijack's camera ([`crate::hijack_camera`]) in toward what it
+    /// looks at (her chest), clear of all but `vehicle`, as
+    /// [`keep_chase_clear`](Self::keep_chase_clear) does; at once on a `cut`.
+    /// Inferred: her body as its radius round that point, for her clips
+    /// carry her off where her capsule is (0x824BCDE8 has rays at her shape).
+    pub fn keep_hijack_clear(&mut self, physics: &Physics, vehicle: VehicleId, cut: bool, dt: f32) {
+        use m2_engine::camera_clear::{Axes, BODY, ease, near, sweep};
+        let Some((at, distance)) = self.chase_target else {
+            return;
+        };
+        if self.frustum == (0.0, 0.0) {
+            self.keep_lens(m2_engine::projection::FOV.to_degrees(), 16.0 / 9.0);
+        }
+        let forward = self.camera_forward();
+        let eye = at - forward * distance;
+        let body = self.character.radius + BODY;
+        let axes = Axes::looking(forward);
+        let s = sweep(at, eye, axes, self.frustum, body, |a, b| {
+            physics.strike_camera_past(a, b, vehicle)
+        });
+        self.chase_pull = if cut {
+            s.blocked()
+        } else {
+            ease(self.chase_pull, s.blocked(), s.pressed, dt)
+        };
+        self.camera_near = near(&s, self.chase_pull);
+        self.chase_point = at;
+    }
+
     pub fn eye(&self) -> Vec3 {
         match self.chase_target {
             Some((at, distance)) => {

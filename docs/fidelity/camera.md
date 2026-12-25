@@ -14,12 +14,14 @@ program is committed.
 - The human mode (0x82443AC8) answers the seat-entering message (kind 2,
   unless the vehicle's flag 0x40000000 holds it) by switching to the
   enter-seat mode (0x82443D00). That mode builds the seat's own camera from
-  the vehicle's records (0x8243EAC0: the seat's camera, table 0x83652FE8;
-  the car or tank preset, 0x83652EF0; the turret camera, 0x83652F6C). The
-  seated mode (0x824440B0) keeps the same camera. A hijack is an entering,
-  so its camera is the seat's from the start. The hijack script
-  (`MrxActionHijack`) only sets depth of field and field of view per
-  section. Ported: #923.
+  the vehicle's records (0x8243EAC0: the tank seat's camera, table 0x83652FE8;
+  the helicopter's, 0x83652EF0; the car preset's link, 0x83652E74; the turret
+  camera, 0x83652F6C). The
+  seated mode (0x824440B0) keeps the same camera. **Inferred:**
+  a hijack is an entering, so its camera is the seat's from the start (#923).
+  The hijack script's (`MrxActionHijack`) focus, blurred past 6 m, speaks
+  against that; which camera a hijack has is open:
+  [gaps/hijack-camera.md](gaps/hijack-camera.md).
 
 ## The rig
 

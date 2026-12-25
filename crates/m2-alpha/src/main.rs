@@ -97,6 +97,7 @@ mod held;
 mod held_watch;
 mod hero;
 mod hijack;
+mod hijack_camera;
 mod homing;
 mod input;
 mod jobs;
@@ -7519,7 +7520,7 @@ fn mission_for_screenshot(
             }
             h.tick(game, &mut hijack_input, tick);
             hijack_input.button(Action::Use, false);
-            h.place(game);
+            h.place(game, tick);
             h.seat(game, tick);
             hijack_t += tick;
             let on_foot = game
@@ -9148,7 +9149,7 @@ fn hijack_for_screenshot(
         hijacks.tick(game, &mut input, tick);
         input.button(Action::Use, false);
         game.step(Intent::default(), tick);
-        hijacks.place(game);
+        hijacks.place(game, tick);
         hijacks.seat(game, tick);
         t += tick;
         if hud.game.is_some() {
@@ -17826,7 +17827,7 @@ impl Running {
             c.tick(&mut self.game, &mut self.backend, TICK.as_secs_f32());
         }
         if let Some(h) = &mut self.hijacks {
-            h.place(&mut self.game);
+            h.place(&mut self.game, TICK.as_secs_f32());
             h.seat(&mut self.game, TICK.as_secs_f32());
         }
         if let Some(m) = &mut self.mission {

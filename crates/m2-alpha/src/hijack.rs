@@ -29,8 +29,8 @@
 //! tank barrel"), to the roof the hatch hinges in. The crewman (drawn as a rider is, on his kind's
 //! skeleton) plays his in the driver's seat, and in his struggle loop, where the
 //! vehicle has one, his pelvis is at the hatch: half out of it
-//! ([`m2_engine::hijack::crew_frame`]). The camera sits close at her chest, from her
-//! side of the vehicle, as the footage's does. The scripts' own calls
+//! ([`m2_engine::hijack::crew_frame`]). The camera is
+//! [`crate::hijack_camera`]'s. The scripts' own calls
 //! to the HUD (the buttons to press) go to the game's HUD
 //! ([`Hijacks::take_gui_calls`]).
 //!
@@ -51,8 +51,7 @@
 //! agrees with the vehicle's own fit; else that fit does: his loop's
 //! pelvis at the hatch (within 0.1 m on both tanks; inferred against the
 //! footage), or without a loop of its own his first clip at the driver's
-//! seat (inferred from the play log of 2026-12-24). The camera's
-//! distance and angle are from the footage.
+//! seat (inferred from the play log of 2026-12-24).
 //!
 //! [`ParkedVehicle::crew`]: crate::scene::ParkedVehicle::crew
 //!
@@ -87,19 +86,6 @@ const STEP: f32 = 0.1;
 /// Reach beyond the entrance's radius, metres, measured flat from the
 /// hull.
 pub const SLACK: f32 = 2.0;
-/// The camera during a hijack is the vehicle seat's own.
-///
-/// From the 360 code: a hijack is an entering, and her player's human mode
-/// (0x82443AC8) answers the seat-entering message (kind 2, unless the
-/// vehicle's flag 0x40000000 holds it) by switching to the enter-seat
-/// mode, which builds the seat's camera from the vehicle's camera records
-/// (0x82443D00 -> 0x8243EAC0: the seat's own, the car or tank preset, or
-/// the turret camera), the same camera the seated mode (0x824440B0) keeps
-/// once she sits. The hijack script (`MrxActionHijack`) only sets that
-/// camera's depth of field and field of view per section
-/// (`Graphics.Camera.SetFocusParams`, `SetFovParams`); it never places it.
-/// So the alpha's chase rig for the vehicle ([`crate::player::ChaseRig`])
-/// is the hijack's camera from its start, as when she drives it.
 /// How long an action lasts when its clip is unknown, seconds.
 const UNKNOWN_CLIP: f64 = 2.0;
 /// What the keyboard does for a hijack prompt ("E", "hold Space", "R and
@@ -277,6 +263,8 @@ struct Active {
     /// started (seconds, the scripts' time).
     vehicle_nodes: Option<VehicleNodes>,
     vehicle_started: f64,
+    /// The camera on her ([`crate::hijack_camera`]).
+    camera: crate::hijack_camera::HijackCamera,
 }
 
 /// The crewman a hijack throws out, drawn as a rider of the vehicle is.
@@ -1096,34 +1084,14 @@ impl Hijacks {
                 actions: Vec::new(),
                 held: Vec::new(),
                 clip: None,
+                camera: Default::default(),
             });
             // Her clips move her from here on (`down` keeps her own
             // moves and gaits from playing over them, and what she did on
-            // foot stops: her weapon's pose would lie over the clips);
-            // the camera looks across the vehicle from its side.
-            let rig = game
-                .scene
-                .vehicles
-                .get(c.vehicle)
-                .map(|v| crate::player::ChaseRig::of(&v.spec));
-            if let (Some(p), Some(rig)) = (&mut game.scene.player, rig) {
+            // foot stops: her weapon's pose would lie over the clips).
+            if let Some(p) = &mut game.scene.player {
                 p.down = true;
                 p.off_foot();
-                // The seat's camera from the start (0x82443AC8): as she
-                // would drive it, its pitch the rig's.
-                p.pitch = rig
-                    .pitch
-                    .unwrap_or(p.pitch)
-                    .clamp(rig.pitch_range.0, rig.pitch_range.1);
-                if rig.follows_aim {
-                    let f = at.transform_vector3(Vec3::Z);
-                    p.yaw = f.x.atan2(f.z);
-                }
-                p.chase_target = Some((at.transform_point3(rig.pivot), rig.distance));
-                eprintln!(
-                    "hijack: camera is the seat's own from the start: {:.2} m back from {:.2} m up, pitch {:.2} rad",
-                    rig.distance, rig.pivot.y, p.pitch
-                );
             }
         } else {
             eprintln!("hijack: {}'s script did not start", c.template);
@@ -1232,8 +1200,31 @@ impl Hijacks {
     /// Runs after the game's tick: while her hijack clip plays, she is
     /// where it carries her. Inferred: the people's hijack clips are cut
     /// in the vehicle's space (they start from its origin, facing its
-    /// way), as the vehicle's own are.
-    pub fn place(&self, game: &mut Game) {
+    /// way), as the vehicle's own are. Then the camera is put on her
+    /// ([`crate::hijack_camera`]), with a clip or without.
+    pub fn place(&mut self, game: &mut Game, dt: f32) {
+        self.carry(game);
+        let Some(a) = &mut self.active else { return };
+        let scene = &mut game.scene;
+        let (Some(world), Some(p)) = (&scene.world, &mut scene.player) else {
+            return;
+        };
+        let vehicle = &scene.vehicles[a.vehicle];
+        let Some(id) = vehicle.id else { return };
+        let s = crate::hijack_camera::Scene {
+            physics: &world.physics,
+            vehicle,
+            id,
+            chest: chest(p),
+            shown: a.shown != Some(false),
+        };
+        if let Some(shot) = a.camera.step(p, &s, dt) {
+            eprintln!("hijack camera: {shot}");
+        }
+    }
+
+    /// Her place, and the vehicle's parts, as their clips have them now.
+    fn carry(&self, game: &mut Game) {
         let Some(a) = &self.active else { return };
         // The vehicle's hijack clip moves its own parts (the hatch).
         if let (State::Ready(l), Some(clip), Some(nodes)) =
@@ -1247,7 +1238,6 @@ impl Hijacks {
         let (Some(world), Some(p)) = (&scene.world, &mut scene.player) else {
             return;
         };
-        // The seat's camera (0x8243EAC0) about the vehicle, set below.
         let Some(clip) = a.clip else { return };
         let Some(at) = scene.vehicles[a.vehicle]
             .id
@@ -1287,11 +1277,6 @@ impl Hijacks {
             * Vec3::new(root.x - c.info.pin.x, 0.0, root.z - c.info.pin.y);
         p.facing = yaw + model_yaw;
         p.character.position = origin + off;
-        // The vehicle seat's camera, as when she drives it (0x8243EAC0;
-        // see the note above `UNKNOWN_CLIP`).
-        let chase = crate::player::ChaseRig::of(&scene.vehicles[a.vehicle].spec);
-        p.chase_target = Some((at.transform_point3(chase.pivot), chase.distance));
-        p.pitch = p.pitch.clamp(chase.pitch_range.0, chase.pitch_range.1);
         p.character.velocity = Vec3::ZERO;
     }
 
@@ -2723,6 +2708,9 @@ fn follow(
                 if guid == a.crewman && clip.is_none() {
                     eprintln!("hijack: no clip for the crewman's {state} {action}");
                 }
+                if guid == a.hero {
+                    a.camera.stage(&action);
+                }
                 if guid == a.hero
                     && let Some((hash, _)) = clip
                 {
@@ -2745,6 +2733,8 @@ fn follow(
                 eprintln!("hijack: done");
                 if let Some(p) = &mut game.scene.player {
                     p.down = false;
+                    // The seat's camera starts afresh as she drives.
+                    p.chase_target = None;
                 }
                 // Seen in the seat or not as the scripts left her (gone in
                 // through the hatch, hidden).
@@ -3362,6 +3352,20 @@ fn her_feet(clip: Option<usize>, game: &Game) -> Option<f32> {
         .collect();
     lows.sort_by(f32::total_cmp);
     lows.get(lows.len() / 2).copied()
+}
+
+/// Her chest as she is drawn, in the world: over her pelvis, as her clip
+/// has it, else over where she stands (both heights invented).
+fn chest(p: &crate::player::Player) -> Vec3 {
+    let pelvis = p.model.as_ref().and_then(|(_, rig)| {
+        let pose = rig.animator.pose(&rig.skeleton, &rig.clips);
+        let at = rig.skeleton.model_matrices(&pose);
+        Some(at.get(rig.skeleton.pelvis()?)?.w_axis.truncate())
+    });
+    match pelvis {
+        Some(at) => p.model_matrix().transform_point3(at) + Vec3::Y * 0.35,
+        None => p.character.position + Vec3::Y * 1.3,
+    }
 }
 
 /// Where her hijack clips' origin is, the vehicle's space: the driver's
@@ -4107,11 +4111,17 @@ pub(crate) mod tests {
             roof: None,
             hatch: None,
             crew_loop: None,
+            crew_idle: None,
+            crew_first: None,
+            crew_clips: 0,
+            hatch_sought: false,
+            entrance_at: None,
             crew_offset: None,
             lift_known: None,
             grips: Vec::new(),
             vehicle_nodes: None,
             vehicle_started: 0.0,
+            camera: Default::default(),
         }
     }
 
@@ -4268,6 +4278,19 @@ pub(crate) mod tests {
         let mut p = Play::new(&[("seat_driver", "VZ Soldier"), ("47c8bcd3", "VZ Heavy")]);
         assert!(!p.run("Vehicle.HijackAbortDone(1)"));
         assert_eq!(p.game.scene.vehicles[0].crew.len(), 2);
+    }
+
+    // Done, the seat's camera starts from its own place as she drives, not
+    // from the hijack's; failed, she is on foot again.
+    #[test]
+    fn the_hijacks_camera_ends_with_it() {
+        for end in ["HijackComplete", "HijackAbortDone"] {
+            let mut p = Play::new(&[("seat_driver", "VZ Soldier")]);
+            p.game.scene.player.as_mut().unwrap().chase_target = Some((Vec3::ONE, 4.0));
+            assert!(!p.run(&format!("Vehicle.{end}(1)")));
+            let player = p.game.scene.player.as_ref().unwrap();
+            assert_eq!(player.chase_target, None, "{end}");
+        }
     }
 
     #[test]
