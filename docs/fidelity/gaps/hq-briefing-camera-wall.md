@@ -51,9 +51,10 @@ Refs #1735. Follows [U7](U7-hq-briefings.md); evidence levels are those of
    `a_camera_bone_over_the_hips_is_not_pinned_for_them`. Not fixed until a play
    test: take both UP HQ briefings and watch the picture. Then read:
    - `camera: on ...'s node ...`: now at each clip, each jump (`cut`) and every
-     5 s, with who is how far off the middle of the view and how far ahead
-     something solid is. Everyone far off the middle while someone is about
-     90 or 180 degrees off means the axis is wrong.
+     5 s, with the node's place and its three axes, where each person is by
+     those axes, and what is solid along each, both ways. The camera is taken
+     to look down +z. If over the shots the one speaking is near 1 or -1 on
+     another axis, or near -1 on z, that is the one it looks down.
    - `raw-clip: ... it starts with the root at ...`: the camera bone's parent
      and place as the clip was made, which settles the second fault and what
      the pin takes out.
@@ -61,3 +62,9 @@ Refs #1735. Follows [U7](U7-hq-briefings.md); evidence levels are those of
 8. **Risk:** every actor and hero put on a prop's hardpoint now faces its way:
    all the HQ briefings, and arriving in an HQ or the PMC
    (`hp_playerA_enter`). Check she faces into the room there.
+   The pelvis change reaches every clip bound to a skeleton, not only the
+   briefings'. Where another child of the root starts over the pelvis (a
+   lying or a death pose might), the clip's `pin`, `hips` and `turn` change:
+   where the body stands over its place, and which clips count as standing
+   when an idle or a gait is chosen. How many clips do is unknown without the
+   game's data. Check people lying, dying and getting up, and idles.

@@ -4368,17 +4368,21 @@ impl MissionLink {
                         return;
                     };
                     match at {
-                        Ok(b) => eprintln!(
+                        Ok(node) => eprintln!(
                             "camera: on {object:#x}'s node {bone:08x} (clip {clip:08x?} at \
-                             {:.2?} s, {why}): at {:.2}, {:.2} from its origin, looking {:.2}; \
-                             in view: {}; solid ahead at {:.1?} m",
+                             {:.2?} s, {why}): at {:.2}, {:.2} from its origin, looking {:.2} \
+                             (its z); its x {:.2}, y {:.2}; who, by its own axes: {}; solid \
+                             along them (m): {}",
                             held.map(|(_, t)| t),
-                            b.position,
-                            b.position - origin,
-                            b.forward,
-                            crate::camera_log::in_view(&b, &cast()),
-                            scene.world.as_ref().and_then(|w| {
-                                Some(w.physics.cast_ray(b.position, b.forward, 50.0)?.0)
+                            node.position,
+                            node.position - origin,
+                            node.axes[2],
+                            node.axes[0],
+                            node.axes[1],
+                            node.cast(&cast()),
+                            node.solids(|from, along| {
+                                let world = scene.world.as_ref()?;
+                                Some(world.physics.cast_ray(from, along, 50.0)?.0)
                             }),
                         ),
                         Err(why) => eprintln!(
@@ -12697,7 +12701,7 @@ fn place_camera_bones(
     w: &mut m2_game::api::ScriptWorld,
     find: impl Fn(u32, u32) -> Option<(Vec3, Option<m2_math::glam::Mat4>)>,
     vehicle: impl Fn(u32) -> bool,
-    mut tell: impl FnMut(u32, u32, Vec3, Result<m2_game::script_camera::BoneAt, &'static str>),
+    mut tell: impl FnMut(u32, u32, Vec3, Result<crate::camera_log::Node, &'static str>),
 ) -> bool {
     let one_node = w.script_camera.as_ref().is_some_and(|c| {
         let (eye, look) = (c.camera.eye, c.camera.look);
@@ -12718,7 +12722,14 @@ fn place_camera_bones(
             Some((origin, node)) => camera_bone(bone, node, origin),
             None => Err("it isn't drawn"),
         };
-        tell(object, bone, origin, at);
+        // The log hears the whole node: which axis is the view's is inferred.
+        let whole = found.and_then(|f| f.1).map(crate::camera_log::Node::new);
+        tell(
+            object,
+            bone,
+            origin,
+            at.and_then(|_| whole.ok_or("its model has no such node")),
+        );
         keep_hers |= one_node && at.is_err();
         w.place_camera_bone(object, bone, at.ok());
     }
