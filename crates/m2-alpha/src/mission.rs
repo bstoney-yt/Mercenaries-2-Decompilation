@@ -7214,6 +7214,27 @@ fn her_ride_seat_name(
     crate::flights::next_passenger_seat(spec, &taken)
 }
 
+/// The passenger's seat of `vehicle` one more rider the scripts seat there
+/// takes: the next free one ([`crate::flights::next_passenger`]), not the
+/// one she has ([`crate::game::Game::aboard_seat`]). Not in the scene yet,
+/// its seats aren't known (nor has she one): by how many ride it.
+fn next_rider_seat(game: &Game, fleet: &Fleet, vehicle: u32) -> Seated {
+    let taken: Vec<Seated> = (fleet.passengers.values())
+        .filter(|(v, _)| *v == vehicle)
+        .map(|&(_, s)| s)
+        .collect();
+    let hers = (game.aboard_seat)
+        .filter(|s| s.copter == vehicle && game.aboard == Some(vehicle))
+        .map(|s| s.seat);
+    let k = (game.scene.flights.copter(vehicle))
+        .and_then(|(spec, _)| crate::flights::next_passenger(spec, &taken, hers))
+        .unwrap_or_else(|| {
+            let by_count = |s: &&Seated| matches!(s, Seated::Passenger(_));
+            taken.iter().filter(by_count).count()
+        });
+    Seated::Passenger(k)
+}
+
 /// Her seat in the scripts' helicopter `g` and where it is in its model.
 /// `None` until it flies in the scene, or with no passenger's seat.
 fn her_ride_seat(
@@ -8935,11 +8956,7 @@ fn seat_aboard(
             crew.push(("seat_driver".into(), name));
             Seated::Seat(name_hash("seat_driver"))
         }
-        None => {
-            let before =
-                |&&(v, s): &&(u32, Seated)| v == vehicle && matches!(s, Seated::Passenger(_));
-            Seated::Passenger(fleet.passengers.values().filter(before).count())
-        }
+        None => next_rider_seat(game, fleet, vehicle),
     };
     fleet.passengers.insert(guid, (vehicle, seated));
     eprintln!("people: {guid:08x} rides {vehicle:#x} ({seated:x?})");
@@ -11194,12 +11211,7 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
             let seated = if seat.eq_ignore_ascii_case("d") {
                 Seated::Driver
             } else {
-                let k = fleet
-                    .passengers
-                    .values()
-                    .filter(|(v, s)| *v == *vehicle && matches!(s, Seated::Passenger(_)))
-                    .count();
-                Seated::Passenger(k)
+                next_rider_seat(game, fleet, *vehicle)
             };
             fleet.passengers.insert(*guid, (*vehicle, seated));
             eprintln!("people: {guid:08x} made in their seat ({seated:?}) in {vehicle:#x}");
@@ -13755,6 +13767,43 @@ mod tests {
         assert_eq!(now(&fleet), Some(13), "all of them did");
         // A seat in another helicopter is not one in this.
         assert_eq!(super::her_ride_seat_name(held, &spec, &fleet, 78), Some(11));
+    }
+
+    // Riders the scripts seat after she boards don't get her seat; once she
+    // is out it is theirs again.
+    #[test]
+    fn riders_seated_after_her_leave_her_seat() {
+        use crate::flights::Seated;
+        let heli = 0x4000_0299;
+        let mut game = test_game();
+        let mut fleet = super::Fleet::default();
+        // Not in the scene yet: by count, as they come.
+        assert_eq!(
+            super::next_rider_seat(&game, &fleet, heli),
+            Seated::Passenger(0)
+        );
+        fleet.passengers.insert(1, (heli, Seated::Passenger(0)));
+        assert_eq!(
+            super::next_rider_seat(&game, &fleet, heli),
+            Seated::Passenger(1)
+        );
+        let spec = crate::flights::tests::cabin_of_three();
+        game.scene.flights = crate::flights::tests::in_flight(heli, spec);
+        // She has the second passenger's seat, 12.
+        game.aboard = Some(heli);
+        game.aboard_seat = Some(crate::game::AboardSeat {
+            copter: heli,
+            template: 0,
+            seat: 12,
+        });
+        let next = super::next_rider_seat(&game, &fleet, heli);
+        assert_eq!(next, Seated::Passenger(2));
+        fleet.passengers.insert(2, (heli, next));
+        super::put_out_of_ride(&mut game, heli);
+        assert_eq!(
+            super::next_rider_seat(&game, &fleet, heli),
+            Seated::Passenger(1)
+        );
     }
 
     // The scripts take her out as the use key does, her seat let go.

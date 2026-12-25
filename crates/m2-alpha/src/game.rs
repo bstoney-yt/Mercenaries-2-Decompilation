@@ -3521,7 +3521,8 @@ impl Game {
                     self.combat.ammo_shown += 1;
                 }
                 let manning = self.combat.manned.is_some() && !field.player.swimming();
-                let trigger = trigger_on_foot(field.player, manning, intent.trigger);
+                let trigger =
+                    trigger_allowed(field.player, manning, self.aboard.is_some(), intent.trigger);
                 self.combat.step(&mut field, trigger, dt);
                 limp_camera(&mut field, intent.look, dt);
             });
@@ -9500,19 +9501,23 @@ fn seat_place(physics: &Physics, v: &ParkedVehicle, seat: Option<u32>) -> Option
     Some((at.transform_point3(local), ahead.x.atan2(ahead.z)))
 }
 
-/// What of `trigger` she may do while not driving: her weapons away, or
-/// seated, so that none is drawn in her hands (a passenger of the scripts'
-/// helicopter, [`Game::aboard_seat`]), only [`Trigger::weapons_away`]'s; on
-/// an emplaced gun she mans, all of it. That a passenger can't fire her own
-/// weapon from the seat is inferred from its not being drawn.
+/// What of `trigger` she may do: her weapons away, or seated as a passenger
+/// of the scripts' helicopter (`aboard`, [`Game::aboard`]), where none is
+/// drawn in her hands, only [`Trigger::weapons_away`]'s; on an emplaced gun
+/// she mans, all of it. That a passenger can't fire her own weapon from the
+/// seat is inferred from its not being drawn. In a vehicle of the scene, at
+/// its wheel or its guns, she is seated too: there the trigger is its
+/// weapons' and is let through.
 ///
 /// [`Trigger::weapons_away`]: crate::combat::Trigger::weapons_away
-fn trigger_on_foot(
+pub(crate) fn trigger_allowed(
     player: &crate::player::Player,
     manning: bool,
+    aboard: bool,
     trigger: crate::combat::Trigger,
 ) -> crate::combat::Trigger {
-    if (player.weapons_away() || player.seated) && !manning {
+    let passenger = aboard && player.seated && player.driving.is_none();
+    if (player.weapons_away() || passenger) && !manning {
         trigger.weapons_away()
     } else {
         trigger
@@ -10538,13 +10543,18 @@ mod tests {
             support: true,
             ..Default::default()
         };
-        assert!(super::trigger_on_foot(&p, false, pulled).fire, "standing");
+        assert!(super::trigger_allowed(&p, false, true, pulled).fire);
         p.seated = true;
-        let t = super::trigger_on_foot(&p, false, pulled);
+        let t = super::trigger_allowed(&p, false, true, pulled);
         assert!(!t.fire && !t.throw && t.support);
         assert!(
-            super::trigger_on_foot(&p, true, pulled).fire,
+            super::trigger_allowed(&p, true, true, pulled).fire,
             "an emplaced gun she mans fires"
+        );
+        p.driving = Some(0);
+        assert!(
+            super::trigger_allowed(&p, false, true, pulled).fire,
+            "driving"
         );
     }
 

@@ -300,22 +300,42 @@ pub fn seat_hardpoint(spec: &VehicleSpec, name: u32) -> Option<Mat4> {
     spec.rest.get(node).copied()
 }
 
-/// The passenger's seat (its `SeatLink` `Name`) one more rider takes with
-/// `taken` seated already: the first free one in link order, as the 360
-/// seats them (inferred, [`m2_engine::seats::VehicleSeats::passenger_seat`]).
-/// With none free, the one that rule goes round to, shared (invented).
-pub fn next_passenger_seat(spec: &VehicleSpec, taken: &[Seated]) -> Option<u32> {
+/// Which passenger one more rider is ([`Seated::Passenger`]) with `taken`
+/// seated already and the seat named `hers` kept for her: the one of the
+/// first free seat in link order, as the 360 seats them (inferred,
+/// [`m2_engine::seats::VehicleSeats::passenger_seat`]). With none free, the
+/// one that rule goes round to, shared, but not hers unless it is the only
+/// one (invented). `None` with no passenger's seat.
+pub fn next_passenger(spec: &VehicleSpec, taken: &[Seated], hers: Option<u32>) -> Option<usize> {
     let seats = spec.seating.as_ref()?;
     let index = |s: &Seated| match *s {
         Seated::Driver => seats.driver(),
         Seated::Passenger(k) => seats.passenger_seat(k),
         Seated::Seat(name) => seats.seat(name),
     };
-    let taken_seats: Vec<usize> = taken.iter().filter_map(index).collect();
-    let seat = (0..seats.seats.len())
-        .filter_map(|k| seats.passenger_seat(k))
-        .find(|i| !taken_seats.contains(i))
-        .or_else(|| seats.passenger_seat(taken.len()))?;
+    let taken: Vec<usize> = taken.iter().filter_map(index).collect();
+    let hers = hers.and_then(|name| seats.seat(name));
+    // The passengers' seats in order, once each.
+    let first = seats.passenger_seat(0)?;
+    let mut cabin = vec![first];
+    cabin.extend(
+        (1..)
+            .map_while(|k| seats.passenger_seat(k))
+            .take_while(|&i| i != first),
+    );
+    let not_hers = |k: &usize| Some(cabin[k % cabin.len()]) != hers;
+    let riders = taken.iter().filter(|i| cabin.contains(i)).count();
+    (0..cabin.len())
+        .filter(not_hers)
+        .find(|&k| !taken.contains(&cabin[k]))
+        .or_else(|| (riders..riders + cabin.len()).find(not_hers))
+        .or(Some(riders))
+}
+
+/// The seat (its `SeatLink` `Name`) of the [`next_passenger`], none kept.
+pub fn next_passenger_seat(spec: &VehicleSpec, taken: &[Seated]) -> Option<u32> {
+    let seats = spec.seating.as_ref()?;
+    let seat = seats.passenger_seat(next_passenger(spec, taken, None)?)?;
     Some(seats.seats[seat].name)
 }
 
@@ -2480,6 +2500,38 @@ pub(crate) mod tests {
         assert_eq!(next(&[Seated::Passenger(1)]), Some(11), "the first left");
         let full = [Seated::Seat(11), Seated::Seat(12), Seated::Seat(13)];
         assert_eq!(next(&full), Some(11), "none free: round again");
+    }
+
+    // The seat kept for her is passed over, the others go round without it.
+    #[test]
+    fn riders_are_not_put_in_the_seat_kept_for_her() {
+        let spec = cabin_of_three();
+        let next = |taken: &[Seated]| next_passenger(&spec, taken, Some(12));
+        let p = Seated::Passenger;
+        assert_eq!(next(&[]), Some(0));
+        assert_eq!(next(&[p(0)]), Some(2), "seat 12 is hers");
+        assert_eq!(next(&[p(2)]), Some(0), "the first left");
+        // None free: shared with another rider, not with her.
+        let mut taken = vec![p(0), p(2)];
+        for _ in 0..6 {
+            let k = next(&taken).expect("a seat to share");
+            assert_ne!(k % 3, 1, "{taken:?}");
+            taken.push(p(k));
+        }
+    }
+
+    /// `copter`, a `spec`, in flight at the origin.
+    pub(crate) fn in_flight(copter: u32, spec: VehicleSpec) -> Flights {
+        let mut flights = Flights::default();
+        let it = Copter {
+            guid: copter,
+            pilot: 0,
+            model: Some(1),
+            bank: None,
+        };
+        flights.start(it, Vec::new(), Vec3::ZERO, Vec3::ZERO);
+        flights.specs.insert(1, spec);
+        flights
     }
 
     // With no exit entrance known, riders get out beside the vehicle:

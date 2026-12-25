@@ -75,10 +75,16 @@ nothing in the log shows it wrong.
 - Her seat is the first free passenger's (Inferred, as for the scripts'
   riders), picked once and kept until she gets out, whoever else comes or
   goes. With none free she shares one (Invented).
+- Riders the scripts seat after her take the next free seat but hers
+  (`flights::next_passenger`). Counting the riders alone gave them hers.
+  With none free they share with another rider, not her (Invented). Before
+  the helicopter's model is in, its seats aren't known and the count stands.
 - The scripts taking her out (`Command::ExitVehicle`) use the same exit.
 - **Changed by being seated:** no weapon is drawn in her hands, so none
   fires, aims or is thrown (Inferred; C4, support and the PDA still work),
-  and hits no longer stagger or knock her down, as in any other seat.
+  and hits no longer stagger or knock her down, as in any other seat. This
+  is for that ride only (`game::trigger_allowed`): at a vehicle's wheel or
+  its guns she is seated too, and there the trigger fires its weapons.
 - **Unproven:** which seat the 360 gives her, and that the UH-1's data has a
   usable passenger seat. The log says which seat and lists the entrances.
 
@@ -99,11 +105,15 @@ These fail with the old rules and pass now, all on made-up data:
 `one_more_passenger_takes_a_free_seat`,
 `she_keeps_her_seat_as_other_riders_come_and_go`,
 `seated_as_a_passenger_she_fires_nothing`,
+`seated_at_the_wheel_or_a_gun_she_fires_the_vehicles_weapons`,
+`riders_are_not_put_in_the_seat_kept_for_her`,
+`riders_seated_after_her_leave_her_seat`,
 `a_crewman_with_his_own_loop_waits_for_the_hatch`.
 
 **Play check:** hijack two armoured vehicles and the bank truck; get in and
 out of an M113, a tank and a helicopter; ride in the contact's helicopter, pull the
 trigger there, and stay aboard while riders get out (she must not move);
-look at a manned gun. Log lines to keep: `hijack: the crewman's clips placed
+fire from a driver's seat (a tank's cannon and machine gun) and a gunner's
+seat; look at a manned gun. Log lines to keep: `hijack: the crewman's clips placed
 by`, `boarding: ... played from`, `mission: aboard`, `rider: ... on prop
 model`.
