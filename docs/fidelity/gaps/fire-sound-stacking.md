@@ -1,5 +1,7 @@
 # Fire sounds stack (functional bug, P2)
 
+Still heard after this change: see [mixed-cues-and-levels.md](mixed-cues-and-levels.md).
+
 Reported 2026-12-24: fire on grass or the ground seemed to make sounds loud
 enough to clip the speakers. That is what was heard, not a confirmed cause.
 

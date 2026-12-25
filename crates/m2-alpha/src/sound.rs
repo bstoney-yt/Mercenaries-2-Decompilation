@@ -476,9 +476,13 @@ fn is_fire(name: &str) -> bool {
 }
 
 /// An effect object's looping sound.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct Burning {
-    voice: VoiceId,
+    /// Its voices: one for a record's sound, one a track for a mix's
+    /// ([`KeySounds::layers`]).
+    voices: Vec<VoiceId>,
+    /// Whether its template is a fire's ([`is_fire`]).
+    fire: bool,
     cue: u32,
     at: Vec3,
 }
@@ -487,10 +491,11 @@ struct Burning {
 #[derive(Debug)]
 struct FireWatch {
     since: Instant,
-    /// The mix's highest sample before it was held to full scale.
-    peak: f32,
-    /// The most fires' voices at once, and copies held back.
-    voices: usize,
+    /// The mix's highest samples ([`Mixer::take_peaks`]).
+    peaks: (f32, f32),
+    /// The most fires heard at once, their waves, and copies held back.
+    fires: usize,
+    waves: usize,
     held_back: usize,
 }
 
@@ -499,8 +504,8 @@ struct FireWatch {
 #[derive(Debug)]
 struct BlastWatch {
     opened: Instant,
-    /// The mix's highest sample before it was held to full scale.
-    peak: f32,
+    /// The mix's highest samples ([`Mixer::take_peaks`]).
+    peaks: (f32, f32),
     /// The most voices at once.
     voices: usize,
     /// Effect objects' sounds started, by cue; this frame's, and the most
@@ -3363,12 +3368,13 @@ impl GameAudio {
                     | Sound::Break { .. }
             )
         });
-        let (peak, voices) = self.out.with(|m| (m.take_peak(), m.voice_count()));
+        let (peaks, voices) = self.out.with(|m| (m.take_peaks(), m.voice_count()));
+        let most = |a: (f32, f32)| (a.0.max(peaks.0), a.1.max(peaks.1));
         if let Some(w) = &mut self.fire_watch {
-            w.peak = w.peak.max(peak);
+            w.peaks = most(w.peaks);
         }
         if let Some(w) = &mut self.blast_watch {
-            w.peak = w.peak.max(peak);
+            w.peaks = most(w.peaks);
             w.voices = w.voices.max(voices);
             w.frame = 0;
             if w.opened.elapsed() >= BLAST_WATCH {
@@ -3379,8 +3385,9 @@ impl GameAudio {
                     .collect();
                 eprintln!(
                     "sound: the second after a blast or a break: mix peak {:.2} (over 1 clips), \
-                     most voices {}, effect sounds started {} (most {} in a frame): {}",
-                    w.peak,
+                     {:.2} before the limiter, most voices {}, effect sounds started {} (most {} in a frame): {}",
+                    w.peaks.0,
+                    w.peaks.1,
                     w.voices,
                     w.effects.values().sum::<u32>(),
                     w.most_in_frame,
@@ -3392,7 +3399,7 @@ impl GameAudio {
         if loud && self.blast_watch.is_none() {
             self.blast_watch = Some(BlastWatch {
                 opened: Instant::now(),
-                peak: 0.0,
+                peaks: (0.0, 0.0),
                 voices,
                 effects: BTreeMap::new(),
                 frame: 0,
@@ -3630,7 +3637,8 @@ impl GameAudio {
     /// [`CUE_COPIES`](m2_engine::sound_limits::CUE_COPIES) copies of one
     /// cue within [`SAME_PLACE`], a further one waiting until one of those
     /// goes; and the fires share a ceiling
-    /// ([`m2_engine::audio::FIRE_CEILING`]). The 360 counts three copies
+    /// ([`m2_engine::audio::FIRE_CEILING`]) and half of the waves
+    /// ([`m2_engine::audio::FIRE_WAVES`]). The 360 counts three copies
     /// only of an object's item sounds (0x82362470), and each effect is an
     /// object of its own, so it would play them all.
     pub fn burning(
@@ -3641,7 +3649,7 @@ impl GameAudio {
         let gone: Vec<VoiceId> = {
             let there: HashSet<u64> = objects.iter().map(|o| o.id).collect();
             let gone = self.burning.extract_if(|id, _| !there.contains(id));
-            gone.map(|(_, b)| b.voice).collect()
+            gone.flat_map(|(_, b)| b.voices).collect()
         };
         if !gone.is_empty() {
             self.out
@@ -3652,8 +3660,9 @@ impl GameAudio {
         for o in objects {
             if let Some(b) = self.burning.get_mut(&o.id) {
                 b.at = o.at;
-                let voice = b.voice;
-                self.out.with(|m| m.set_position(voice, o.at));
+                let voices = &b.voices;
+                self.out
+                    .with(|m| voices.iter().for_each(|&v| m.set_position(v, o.at)));
                 continue;
             }
             let spawn = db.spawn_sounds.get(&o.template);
@@ -3674,31 +3683,26 @@ impl GameAudio {
                 held_back += 1;
                 continue;
             }
-            let Some(buffer) = found.start(self.random()).cloned() else {
+            // A mix's tracks each on their own, as the 360 starts a wave
+            // for each.
+            let voices: Vec<VoiceId> = match &found.layers {
+                Some(layers) => layers
+                    .iter()
+                    .filter_map(|l| self.start_effect(o, cue, &l.sounds, l.start, fire))
+                    .collect(),
+                None => self
+                    .start_effect(o, cue, &found, 0.0, fire)
+                    .into_iter()
+                    .collect(),
+            };
+            if voices.is_empty() {
                 continue;
-            };
-            let (gain, pitch) = found.started(self.random(), self.random());
-            let mut play = Play {
-                pitch,
-                fire,
-                ..Play::at(buffer, o.at).gain(gain).looped()
-            };
-            if let Some(f) = found.falloff {
-                play = play.falloff(f);
             }
-            if let Some(r) = found.record() {
-                play = play.as_recorded(r, self.random());
-            }
-            eprintln!(
-                "sound: effect {} ({:08x}) sounds at {:.1}: cue {cue:08x}, level {gain:.2}, \
-                 after {:.2} s, in over {:.1} s, out over {:.1} s",
-                o.id, o.template, o.at, play.wait, play.ramps.0, play.ramps.1
-            );
-            let voice = self.out.with(|m| m.play(play));
             self.burning.insert(
                 o.id,
                 Burning {
-                    voice,
+                    voices,
+                    fire,
                     cue,
                     at: o.at,
                 },
@@ -3708,29 +3712,80 @@ impl GameAudio {
         self.watch_fires(held_back);
     }
 
+    /// Starts one record's sound of effect object `o`'s cue `cue`, `after`
+    /// seconds from now and its own wait: looping where its record does.
+    fn start_effect(
+        &mut self,
+        o: &crate::particles::EffectObject,
+        cue: u32,
+        found: &KeySounds,
+        after: f32,
+        fire: bool,
+    ) -> Option<VoiceId> {
+        let buffer = found.start(self.random()).cloned()?;
+        let (gain, pitch) = found.started(self.random(), self.random());
+        let mut play = Play {
+            pitch,
+            fire,
+            looping: found.plays_on(),
+            ..Play::at(buffer, o.at).gain(gain)
+        };
+        if let Some(f) = found.falloff {
+            play = play.falloff(f);
+        }
+        if let Some(r) = found.record() {
+            play = play.as_recorded(r, self.random());
+        }
+        play.wait += after;
+        eprintln!(
+            "sound: effect {} ({:08x}) sounds at {:.1}: cue {cue:08x}, sound {:08x}{}, level \
+             {gain:.2}, after {:.2} s, in over {:.1} s, out over {:.1} s",
+            o.id,
+            o.template,
+            o.at,
+            play.buffer.hash,
+            if play.looping { "" } else { " (once)" },
+            play.wait,
+            play.ramps.0,
+            play.ramps.1
+        );
+        Some(self.out.with(|m| m.play(play)))
+    }
+
     /// For a play test: while fires are heard, logs every [`FIRE_LOG`] how
-    /// many played at once and the whole mix's peak before clipping, and
-    /// once more as the last goes out.
+    /// many played at once, on how many waves, and the whole mix's peaks
+    /// after and before its limiter, and once more as the last goes out.
     fn watch_fires(&mut self, held_back: usize) {
-        let voices = self.out.with(|m| m.fire_voices());
-        if voices > 0 && self.fire_watch.is_none() {
+        let burning = &self.burning;
+        let (fires, waves) = self.out.with(|m| {
+            let heard = |b: &&Burning| b.fire && b.voices.iter().any(|&v| m.is_heard(v));
+            (burning.values().filter(heard).count(), m.fire_voices())
+        });
+        if waves > 0 && self.fire_watch.is_none() {
             self.fire_watch = Some(FireWatch {
                 since: Instant::now(),
-                peak: 0.0,
-                voices: 0,
+                peaks: (0.0, 0.0),
+                fires: 0,
+                waves: 0,
                 held_back: 0,
             });
         }
         let Some(w) = &mut self.fire_watch else {
             return;
         };
-        w.voices = w.voices.max(voices);
+        w.fires = w.fires.max(fires);
+        w.waves = w.waves.max(waves);
         w.held_back = w.held_back.max(held_back);
-        if voices == 0 || w.since.elapsed() >= FIRE_LOG {
+        if waves == 0 || w.since.elapsed() >= FIRE_LOG {
             eprintln!(
                 "sound: fires: most {} playing at once ({} copies held back), mix peak {:.2} \
-                 (over 1 clips)",
-                w.voices, w.held_back, w.peak
+                 (over 1 clips), {:.2} before the limiter, most waves {} of {}",
+                w.fires,
+                w.held_back,
+                w.peaks.0,
+                w.peaks.1,
+                w.waves,
+                m2_engine::audio::FIRE_WAVES
             );
             self.fire_watch = None;
         }
@@ -5233,7 +5288,7 @@ mod tests {
                 assert!(audio.lines.contains_key(&id), "{cue} did not start");
                 let peak = audio.out.with(|m| {
                     m.mix(&mut vec![0.0; 9600]);
-                    m.take_peak()
+                    m.take_peaks().1
                 });
                 assert!(peak > 0.1, "{cue} is silent ({peak})");
             }
@@ -5317,6 +5372,7 @@ mod tests {
                 looped: None,
                 variants: None,
                 tracks: None,
+                layers: None,
             })),
         );
         audio.out.with(|m| m.set_listener(Vec3::ZERO, Vec3::Z));
@@ -5453,6 +5509,7 @@ mod tests {
                     memory: Default::default(),
                 }),
                 tracks: None,
+                layers: None,
             })),
         );
         let mut db = m2_engine::world::Templates::default();
@@ -5478,9 +5535,9 @@ mod tests {
     fn peak_of(audio: &mut GameAudio) -> f32 {
         audio.out.with(|m| {
             let mut out = vec![0.0; 2 * 4800];
-            m.take_peak();
+            m.take_peaks();
             m.mix(&mut out);
-            m.take_peak()
+            m.take_peaks().1
         })
     }
 
@@ -5515,6 +5572,50 @@ mod tests {
         );
         audio.burning(&two, Some(&db));
         assert_eq!(audio.out.with(|m| m.fire_voices()), 6);
+    }
+
+    /// Much grass alight: thirty fires apart from each other, each cue of
+    /// four looping tracks (the box flame's shape), beside a loud shot. A
+    /// fire plays a voice a track, all go with it, and thirty neither take
+    /// more than the fires' waves nor clip the mix.
+    #[test]
+    fn a_field_of_fires_keeps_to_its_waves_and_does_not_clip() {
+        use m2_engine::audio::{FIRE_WAVES, Layer};
+        let (mut audio, db) = audio_with_fire();
+        let one = audio.keys[&FIRE_CUE].clone().expect("the fire's cue");
+        let layers = (0..4)
+            .map(|i| Layer {
+                start: 0.01 * i as f32,
+                sounds: KeySounds::clone(&one),
+            })
+            .collect();
+        let mix = KeySounds {
+            sounds: one.sounds.clone(),
+            volume: 1.0,
+            layers: Some(Arc::new(layers)),
+            ..Default::default()
+        };
+        audio.keys.insert(FIRE_CUE, Some(Arc::new(mix)));
+        let fire = |i: u64| {
+            let at = Vec3::new((i % 6) as f32 * 2.0, 0.0, (i / 6) as f32 * 2.0);
+            crate::particles::EffectObject::still(i, FIRE, at)
+        };
+        audio.burning(&[fire(1)], Some(&db));
+        peak_of(&mut audio);
+        assert_eq!(audio.out.with(|m| m.fire_voices()), 4);
+        let field: Vec<_> = (0..30).map(fire).collect();
+        audio.burning(&field, Some(&db));
+        let shot = one.sounds[0].0.clone();
+        audio.out.with(|m| m.play(Play::flat(shot)));
+        audio.out.with(|m| m.take_peaks());
+        audio.out.with(|m| m.mix(&mut vec![0.0; 2 * 4800]));
+        let waves = audio.out.with(|m| m.fire_voices());
+        assert_eq!(waves, FIRE_WAVES);
+        let (given, mixed) = audio.out.with(|m| m.take_peaks());
+        assert!(given <= 1.0 + 1e-6 && mixed > 1.0, "{given} of {mixed}");
+        audio.burning(&[], Some(&db));
+        peak_of(&mut audio);
+        assert_eq!(audio.out.with(|m| m.fire_voices()), 0);
     }
 
     #[test]
