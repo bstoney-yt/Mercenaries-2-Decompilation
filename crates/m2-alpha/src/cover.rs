@@ -36,8 +36,12 @@
 //!   ([`QUIET_TICKS`]) it lets the players go (`0x8243A7E0(player, 0)`)
 //!   and asks for WaitForStreaming (`0x7E289119`; enter `0x8220EE80`,
 //!   exit `0x8220EFD8`, update `0x8220F0D0`), which asks for InGame
-//!   (`0x57B5E35A`) after 10 quiet frames ([`STREAM_TICKS`]) or once
-//!   its time passes `*0x82B7CBA4` = 30.0 s ([`STREAM_CAP`]). The same
+//!   (`0x57B5E35A`) after 10 frames ([`STREAM_TICKS`]) with the resource
+//!   manager's counters at 0 or once
+//!   its time passes `*0x82B7CBA4` = 30.0 s ([`STREAM_CAP`]). Read here,
+//!   as [`m2_game`]'s wait for the scripts reads it, as more than 10
+//!   frames counted and the counters at 0 on that one: that the 10 need not
+//!   all be quiet is inferred. The same
 //!   10-tick / 30 s rule is in the update (`0x8220F8B8`) of state
 //!   `0x53056C27` (name not yet matched). So the players
 //!   are let go, and fall and settle, for those last ticks while the
@@ -335,7 +339,7 @@ impl Cover {
             }
             Phase::Streaming { ticks, secs } => {
                 let (ticks, secs) = (ticks + 1, secs + dt);
-                if ticks > STREAM_TICKS || secs > STREAM_CAP {
+                if (ticks > STREAM_TICKS && !i.busy) || secs > STREAM_CAP || capped {
                     Phase::Settling
                 } else {
                     Phase::Streaming { ticks, secs }
@@ -531,6 +535,32 @@ mod tests {
             placements: 1,
             pipelines_left: 0,
         }
+    }
+
+    #[test]
+    fn streaming_waits_for_the_world_up_to_the_cap() {
+        let streaming = State::Covered(Phase::Streaming {
+            ticks: 0,
+            secs: 0.0,
+        });
+        let busy = Inputs {
+            busy: true,
+            ..ready()
+        };
+        let mut c = Cover {
+            state: streaming,
+            ..Cover::raise()
+        };
+        for _ in 0..STREAM_TICKS * 3 {
+            c.tick(busy, DT);
+        }
+        assert!(matches!(c.state, State::Covered(Phase::Streaming { .. })));
+        // The frames are counted already: the first quiet one ends it.
+        c.tick(ready(), DT);
+        assert_eq!(c.state, State::Covered(Phase::Settling));
+        c.state = streaming;
+        c.tick(busy, STREAM_CAP + 1.0);
+        assert_eq!(c.state, State::Covered(Phase::Settling));
     }
 
     /// Ticks until the phase is no longer `Loading`/`Streaming`, counting.

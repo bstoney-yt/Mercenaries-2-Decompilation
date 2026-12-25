@@ -4608,6 +4608,11 @@ impl Game {
             crosshair: crosshair.filter(|_| self.support.looking().is_none()),
             can_enter: can_enter.map(|c| c.0).filter(|_| !self.support.busy()),
             loading,
+            scene: crate::loading::Scene {
+                busy: self.streaming_busy(),
+                placements: self.placements,
+                updates: self.scene.updates,
+            },
             support: self
                 .support
                 .hud(player.map_or(self.camera.position.y, |p| p.character.position.y)),
