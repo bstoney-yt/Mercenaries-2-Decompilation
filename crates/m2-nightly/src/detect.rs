@@ -246,7 +246,7 @@ pub struct Thresholds {
     /// Voice lines not found that make an alarm: one is one not heard.
     pub voice_lines: usize,
     /// Seconds of play before a voice bank is read in which a line not found
-    /// is put down to the bank still loading.
+    /// is put down to the bank still loading, in the same world.
     pub voice_bank_seconds: f64,
     /// `throw-check: FAIL` lines that make an alarm.
     pub throw_fails: usize,
