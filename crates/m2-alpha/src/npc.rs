@@ -5040,6 +5040,7 @@ impl Npc {
         // ([`m2_engine::ai_mover::ASK_AGAIN`]).
         self.cover_retry -= dt;
         if beyond
+            && self.armed()
             && !hiding
             && self.cover_spot.is_none()
             && self.cover_ask.is_none()
@@ -5166,6 +5167,7 @@ impl Npc {
                         .is_none()
                 })
             });
+            let armed = self.armed();
             let sense = Sense {
                 dt,
                 at,
@@ -5176,14 +5178,16 @@ impl Npc {
                 busy: self.striking > 0.0,
                 one_shot: self.step.is_some() || self.cover_clip > 0.0,
                 // Not traced: the area's flags (+0xC bits 3, 4) and mind
-                // +0x70F bit 3 taken as clear.
-                may_crouch: true,
-                may_lie: true,
+                // +0x70F bit 3 taken as clear. The crouched, lying and
+                // cover clips are the rifle's: with no weapon he stands
+                // (invented: what the 360 has him do is not traced).
+                may_crouch: armed,
+                may_lie: armed,
                 held: false,
                 combat_speed: self.ai.combat_speed,
                 pursue_speed: self.ai.pursue_speed,
                 sides,
-                spot: self.cover_spot.map(|at| Spot {
+                spot: self.cover_spot.filter(|_| armed).map(|at| Spot {
                     at,
                     animation: self.cover_kind,
                     clips: self.cover_clips,
@@ -5195,10 +5199,14 @@ impl Npc {
                     self.cover_ask = None;
                     false
                 },
-                // Inferred: every soldier may ask (mind +0x7F0 bit 4).
-                may_cover: true,
+                // Inferred: every armed soldier may ask (mind +0x7F0 bit 4).
+                may_cover: armed,
                 firing: self.fire_cycle.burst > 0.0,
-                has_grenade: self.ai.grenades && !self.ai.flags.no_grenades,
+                // `grenades` is true where no `Ai` record was read, so it
+                // is no word that the data hands him any: someone with no
+                // gun or launcher throws none (a template handed grenades
+                // alone would be wronged by this).
+                has_grenade: armed && self.ai.grenades && !self.ai.flags.no_grenades,
                 grenade_pause_out: self.grenade_pause <= 0.0,
             };
             let mut roll = || rng.range(0.0, 1.0);
@@ -15354,6 +15362,65 @@ pub(crate) mod tests {
         assert_eq!(shots(None), 0);
     }
 
+    // Facing her 25 m off for a minute, five ways the dice fall, an armed
+    // soldier throws grenades, crouches and lies down. One the data hands
+    // nothing does none of it, nor takes the cover spot he is offered or
+    // asks for one, near or beyond a rifle's reach: those poses are a
+    // rifle's.
+    #[test]
+    fn someone_empty_handed_throws_nothing_and_stays_standing() {
+        let physics = ground();
+        let dt = 1.0 / 60.0;
+        let minute = |gun: Option<HandGun>, seed: u64, spot: bool, away: f32| {
+            let mut rng = Rng(seed);
+            let post = Brain::Post { facing: 0.0 };
+            let mut n = Npc::new(0, &rig(), Vec3::Y, 0.0, post, Some(1));
+            n.soldier = true;
+            n.gun = gun;
+            assert!(n.ai.grenades, "as with no `Ai` record read");
+            n.update(&physics, &mut rng, None, dt);
+            n.alert = true;
+            // Throws, and ticks low, at a cover spot, and asking for one.
+            let mut did = [0u32; 4];
+            for _ in 0..60 * 60 {
+                let at = n.character.position;
+                if spot {
+                    n.cover_spot = Some(at);
+                    n.cover_kind = m2_engine::ai_mover::POPUP;
+                }
+                n.update(&physics, &mut rng, Some(at + Vec3::Z * away), dt);
+                did[0] += u32::from(n.throws.take().is_some());
+                if let Some(m) = n.mover {
+                    did[1] += u32::from(
+                        m.stance != MoverStance::Stand
+                            || matches!(m.state(), MoverState::Crouch | MoverState::Lie),
+                    );
+                    did[2] += u32::from(matches!(
+                        m.state(),
+                        MoverState::ToSpot | MoverState::AtSpot | MoverState::Popup
+                    ));
+                }
+                did[3] += u32::from(n.cover_ask.is_some());
+                if gun.is_none() {
+                    assert!(!n.rig.crouched && !n.rig.prone && !n.rig.two_handed);
+                }
+            }
+            did
+        };
+        let mut armed = [0u32; 4];
+        for seed in 1..=5u64 {
+            let seed = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            for (spot, away) in [(false, 25.0), (true, 25.0), (false, 75.0)] {
+                assert_eq!(minute(None, seed, spot, away), [0; 4], "{spot} {away}");
+                let did = minute(Some(rifle()), seed, spot, away);
+                for (sum, k) in armed.iter_mut().zip(did) {
+                    *sum += k;
+                }
+            }
+        }
+        assert!(armed.iter().all(|&k| k > 0), "{armed:?}");
+    }
+
     // A soldier whose own model won't do stands in the catalogue's, still
     // with what his own template hands him.
     #[test]
@@ -17117,6 +17184,7 @@ pub(crate) mod tests {
             let mut n = Npc::new(0, &rig(), Vec3::new(0.0, 1.0, 0.0), 0.0, post, Some(id));
             n.ai.pursue_speed = 0.0;
             n.ai.combat_speed = 0.0;
+            n.gun = Some(rifle());
             n.ai.flags.no_grenades = no_grenades;
             n.update(&physics, rng, None, dt);
             n

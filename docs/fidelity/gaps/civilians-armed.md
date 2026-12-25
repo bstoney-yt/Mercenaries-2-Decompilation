@@ -35,7 +35,8 @@ Class: Functional bug. Priority: P1.
 | `Arsenal::npc_gun` gave the AK47 to anyone without a gun, or whose gun's model was not loaded; the scene drew it for everyone who fights or has a faction | `Arsenal::in_persons_hand`: the template's own gun, else its launcher, else nothing |
 | Whoever a spawner's list sent out took the faction of the list's **first** entry. A civilian from a list starting with a soldier counted as that army's, so was drawn armed | The faction of the template picked |
 | Someone with no gun fired the "Assault Rifle": 9 a round, 450 a minute | Their gun is worth 0 and is never taken up |
-| Someone with no gun who fights, or goes for a foe, held the rifle poses | Their own gaits, hands empty |
+| Someone with no gun who fights, or goes for a foe, held the rifle poses | Their own gaits, hands empty. They don't crouch, lie down or take cover in a fight: those clips are the rifle's |
+| Someone with no gun threw grenades: `AiProfile::grenades` is true where no `Ai` record was read, and one sent by a list has the spawner's record, not their own | With no gun or launcher, no grenades |
 | A soldier in the catalogue's model, sent by a list or the scripts, relied on the AK47 | He has his own template's gun, or its launcher if it hands no gun |
 
 That a faction from the first entry is what armed the civilians in the play
@@ -47,8 +48,8 @@ Without a faction the port drew them no gun.
 - `STAND_IN` in `npc.rs`: the "Assault Rifle"'s `WeaponHint`, now only for
   the distances an unarmed person (or one whose gun has no hint) keeps in
   a fight. It is never drawn and fires nothing. What the 360 has an
-  unarmed person do against a target is not traced; the port has them come
-  on and strike.
+  unarmed person do against a target is not traced; the port has them stay
+  upright, come on when they lose sight of her, and strike within reach.
 - `HER_ON_FOOT` uses the same hint to rate her as a target.
 
 ## Still different
@@ -61,6 +62,10 @@ Without a faction the port drew them no gun.
   people (the HQ's) have none either.
 - No weapon is drawn slung or holstered on a person.
 - A soldier with only a launcher is posed by the unarmed rows.
+- An empty-handed person's blow plays the same clip as a soldier's, a
+  one-handed overhead smash picked for the rifle's butt.
+- A template handed grenades and nothing else would throw none. Whether the
+  data has one is not checked.
 
 ## Verification
 
@@ -69,6 +74,7 @@ Tests in `npc.rs`, synthetic data only:
 `a_soldier_from_a_list_with_civilians_holds_his_own_gun`,
 `only_the_weapon_the_data_hands_them_is_drawn`,
 `someone_empty_handed_never_fires`,
+`someone_empty_handed_throws_nothing_and_stays_standing`,
 `a_picked_soldier_in_the_catalogues_model_keeps_his_weapon`.
 
 Play check: walk and drive through the city. Civilians, `OC Executive`s and
