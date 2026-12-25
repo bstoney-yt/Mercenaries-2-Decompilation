@@ -1459,11 +1459,9 @@ pub struct MissionLink {
     /// ([`m2_engine::lip_sync`]).
     faces: m2_engine::lip_sync::Library,
     /// The nodes of the models of props with hardpoints the scripts use,
-    /// by model: name hash and place in the model ([`prop_hardpoints`]).
-    prop_nodes: HashMap<u32, Vec<(u32, Vec3)>>,
-    /// The same nodes with their transforms, for the models the scripts'
-    /// camera is put on.
-    camera_nodes: HashMap<u32, Vec<(u32, m2_math::glam::Mat4)>>,
+    /// and of those the scripts' camera is put on, by model: name hash and
+    /// transform in the model ([`prop_hardpoints`]).
+    prop_nodes: HashMap<u32, Vec<(u32, m2_math::glam::Mat4)>>,
     /// The contract's unmarked action targets last logged
     /// ([`contract_marks`](Self::contract_marks)).
     acts_logged: std::cell::RefCell<Vec<u32>>,
@@ -1493,9 +1491,8 @@ pub struct MissionLink {
     /// The ten-second mark at which the scripts' place for her was last
     /// logged as apart from hers ([`log_held_apart`]).
     apart_logged: i64,
-    /// What the log has said of the scripts' camera's nodes, each once:
-    /// object, node, the clip it is held in, and why it won't do.
-    camera_told: HashSet<(u32, u32, Option<u32>, Option<&'static str>)>,
+    /// What the log has said of the scripts' camera's nodes.
+    camera_log: crate::camera_log::CameraLog,
     /// Her own camera is kept in place of the scripts' view.
     camera_kept: bool,
     log: Option<BufWriter<File>>,
@@ -1762,7 +1759,6 @@ impl MissionLink {
             spawn_height_check: None,
             credits_check: None,
             prop_nodes: HashMap::new(),
-            camera_nodes: HashMap::new(),
             faces: Default::default(),
             movies: false,
             acts_logged: Default::default(),
@@ -1776,7 +1772,7 @@ impl MissionLink {
             },
             lag: 0.0,
             apart_logged: -1,
-            camera_told: HashSet::new(),
+            camera_log: crate::camera_log::CameraLog::default(),
             camera_kept: false,
             log,
             message: None,
@@ -4314,7 +4310,7 @@ impl MissionLink {
                     continue;
                 };
                 if let Some(source) = game.scene.source.as_mut() {
-                    self.camera_nodes
+                    self.prop_nodes
                         .entry(model)
                         .or_insert_with(|| crate::hijack::node_frames(source, model));
                 }
@@ -4336,11 +4332,23 @@ impl MissionLink {
                 people.kinds.get(n.kind).map(|k| tall(k.model.bounds))
             };
             let mut w = mission.world().borrow_mut();
+            // Who the log says the camera sees: her and the people the
+            // scripts made, where they stand.
+            let cast = || -> Vec<(u32, Vec3)> {
+                let people = scene.people.npcs.iter().filter_map(|n| {
+                    let g = n.spawn.filter(|&g| scene.people.made_by_scripts(g))?;
+                    Some((g, n.character.position))
+                });
+                let her = scene.player.iter();
+                her.map(|p| (PLAYER, p.character.position))
+                    .chain(people)
+                    .collect()
+            };
             // The bones and hardpoints the camera is put on, where their
             // models have them now.
-            let her = scene.player.as_ref().map(|p| p.character.position);
-            let camera_nodes = &self.camera_nodes;
-            let camera_told = &mut self.camera_told;
+            let camera_nodes = &self.prop_nodes;
+            let camera_log = &mut self.camera_log;
+            camera_log.tick(dt);
             let keep_hers = place_camera_bones(
                 &mut w,
                 |object, bone| {
@@ -4354,18 +4362,24 @@ impl MissionLink {
                 },
                 |object| scene.vehicles.iter().any(|v| v.guid == Some(object)),
                 |object, bone, origin, at| {
-                    let clip = actor_clip(scene, object);
-                    if !camera_told.insert((object, bone, clip, at.err())) {
+                    let held = actor_clip(scene, object);
+                    let clip = held.map(|(clip, _)| clip);
+                    let Some(why) = camera_log.due((object, bone), clip, at) else {
                         return;
-                    }
+                    };
                     match at {
                         Ok(b) => eprintln!(
-                            "camera: on {object:#x}'s node {bone:08x} (clip {clip:08x?}): at \
-                             {:.2}, {:.2} from its origin, looking {:.2}; she is {:.2?} from it",
+                            "camera: on {object:#x}'s node {bone:08x} (clip {clip:08x?} at \
+                             {:.2?} s, {why}): at {:.2}, {:.2} from its origin, looking {:.2}; \
+                             in view: {}; solid ahead at {:.1?} m",
+                            held.map(|(_, t)| t),
                             b.position,
                             b.position - origin,
                             b.forward,
-                            her.map(|h| h - b.position)
+                            crate::camera_log::in_view(&b, &cast()),
+                            scene.world.as_ref().and_then(|w| {
+                                Some(w.physics.cast_ray(b.position, b.forward, 50.0)?.0)
+                            }),
                         ),
                         Err(why) => eprintln!(
                             "camera: {object:#x}'s node {bone:08x} (clip {clip:08x?}, origin \
@@ -4616,8 +4630,9 @@ impl MissionLink {
                 prop_hardpoints(game, &mut self.prop_nodes, |g| w.objects.contains_key(&g))
             };
             for (g, at) in told {
-                for (name, place) in at {
+                for (name, place, yaw) in at {
                     mission.set_hardpoint(g, name, place);
+                    mission.set_hardpoint_yaw(g, name, yaw);
                 }
             }
             // Soldiers running to raise their alarms, and the alarms they
@@ -12439,8 +12454,9 @@ pub fn exit_pick(dialog: &OpenDialog) -> Option<i64> {
     i64::try_from(i + 1).ok()
 }
 
-/// A prop's hardpoints where it stands: name hash, place.
-type Hardpoints = Vec<(u32, [f32; 3])>;
+/// A prop's hardpoints where it stands: name hash, place, and the way it
+/// faces (its z axis as a yaw), if not straight up or down.
+type Hardpoints = Vec<(u32, [f32; 3], Option<f32>)>;
 
 /// The props whose hardpoints the scripts are told: every prop they
 /// spawned (`Pg.Spawn`: a faction HQ's interior, which `MrxUtil.SpawnActor`
@@ -12466,7 +12482,7 @@ fn hardpoint_props(
 /// (`nodes`, by model).
 fn prop_hardpoints(
     game: &mut Game,
-    nodes: &mut HashMap<u32, Vec<(u32, Vec3)>>,
+    nodes: &mut HashMap<u32, Vec<(u32, m2_math::glam::Mat4)>>,
     scripts_have: impl Fn(u32) -> bool,
 ) -> Vec<(u32, Hardpoints)> {
     let scene = &game.scene;
@@ -12493,7 +12509,7 @@ fn prop_hardpoints(
                     .scene
                     .source
                     .as_mut()
-                    .map(|s| crate::hijack::nodes(s, model))
+                    .map(|s| crate::hijack::node_frames(s, model))
                     .unwrap_or_default();
                 let enter = found
                     .iter()
@@ -12519,7 +12535,7 @@ fn prop_hardpoints(
 /// [`faction_of`]: crate::npc::faction_of
 fn alarm_towers(
     game: &mut Game,
-    nodes: &mut HashMap<u32, Vec<(u32, Vec3)>>,
+    nodes: &mut HashMap<u32, Vec<(u32, m2_math::glam::Mat4)>>,
     alarms: &m2_game::alarm::Alarms,
 ) -> Vec<crate::npc::AlarmTower> {
     let mut out = Vec::new();
@@ -12536,14 +12552,14 @@ fn alarm_towers(
             game.scene
                 .source
                 .as_mut()
-                .map(|s| crate::hijack::nodes(s, model))
+                .map(|s| crate::hijack::node_frames(s, model))
                 .unwrap_or_default()
         });
         let placed = hardpoints_at(known, at);
         let hardpoints = m2_engine::alarm_goal::HARDPOINTS
             .iter()
-            .filter_map(|h| placed.iter().find(|(n, _)| n == h))
-            .map(|(_, p)| Vec3::from_array(*p))
+            .filter_map(|h| placed.iter().find(|p| p.0 == *h))
+            .map(|p| Vec3::from_array(p.1))
             .collect();
         out.push(crate::npc::AlarmTower {
             guid,
@@ -12645,8 +12661,8 @@ fn actor_node(
     Some((r.frame.w_axis.truncate(), node(&r.rig, r.frame)))
 }
 
-/// The clip the scripts hold `guid` in, by hash.
-fn actor_clip(scene: &crate::scene::Scene, guid: u32) -> Option<u32> {
+/// The clip the scripts hold `guid` in, by hash, and how far in (s).
+fn actor_clip(scene: &crate::scene::Scene, guid: u32) -> Option<(u32, f32)> {
     let rig = if guid == PLAYER {
         &scene.player.as_ref()?.model.as_ref()?.1
     } else {
@@ -12657,7 +12673,7 @@ fn actor_clip(scene: &crate::scene::Scene, guid: u32) -> Option<u32> {
             .find(|n| n.spawn == Some(guid))?
             .rig
     };
-    rig.scripted.as_ref().map(|(c, _)| c.hash)
+    rig.scripted.as_ref().map(|(c, at)| (c.hash, *at))
 }
 
 /// Node `name` of a prop's model (`nodes`) with the prop standing at `at`.
@@ -12734,12 +12750,17 @@ fn camera_bone(
     })
 }
 
-/// Where a model's `nodes` (name hash, place in the model) stand with the
-/// model placed at `at`.
-fn hardpoints_at(nodes: &[(u32, Vec3)], at: m2_math::glam::Mat4) -> Hardpoints {
+/// Where a model's `nodes` (name hash, transform in the model) stand, and
+/// the way they face, with the model placed at `at`.
+fn hardpoints_at(nodes: &[(u32, m2_math::glam::Mat4)], at: m2_math::glam::Mat4) -> Hardpoints {
     nodes
         .iter()
-        .map(|&(name, local)| (name, at.transform_point3(local).to_array()))
+        .map(|&(name, local)| {
+            let m = at * local;
+            let ahead = m.z_axis.truncate().normalize_or_zero();
+            let yaw = (ahead.with_y(0.0).length() > 1e-3).then(|| ahead.x.atan2(ahead.z));
+            (name, m.w_axis.truncate().to_array(), yaw)
+        })
         .collect()
 }
 
@@ -13821,7 +13842,15 @@ mod tests {
     fn a_props_hardpoints_turn_and_move_with_it() {
         use m2_math::glam::{Mat4, Quat};
         let enter = name_hash("hp_playerA_enter");
-        let nodes = [(enter, Vec3::new(40.0, 0.0, -8.0))];
+        // Itself turned the other way by a third of a turn in the model.
+        let third = std::f32::consts::TAU / 3.0;
+        let nodes = [(
+            enter,
+            Mat4::from_rotation_translation(
+                Quat::from_rotation_y(-third),
+                Vec3::new(40.0, 0.0, -8.0),
+            ),
+        )];
         let at = Mat4::from_rotation_translation(
             Quat::from_rotation_y(std::f32::consts::FRAC_PI_2),
             Vec3::new(3750.0, 450.0, -3840.0),
@@ -13831,6 +13860,79 @@ mod tests {
         assert_eq!(placed[0].0, enter);
         let p = Vec3::from(placed[0].1);
         assert!(p.distance(Vec3::new(3742.0, 450.0, -3880.0)) < 1e-3, "{p}");
+        let yaw = placed[0].2.unwrap();
+        let want = std::f32::consts::FRAC_PI_2 - third;
+        assert!((yaw - want).abs() < 1e-4, "{yaw}");
+        // One facing straight up has no heading.
+        let up = Mat4::from_rotation_x(-std::f32::consts::FRAC_PI_2);
+        assert_eq!(hardpoints_at(&[(enter, up)], at)[0].2, None);
+    }
+
+    /// An HQ briefing, made up: a set standing unturned, its two actors on
+    /// hardpoints turned to face each other, and the shot, on a bone of
+    /// hers, over her shoulder at the other. Before, both kept the set's
+    /// yaw, so it looked past them.
+    #[test]
+    fn a_briefings_shot_frames_the_actors_on_a_sets_turned_hardpoints() {
+        use super::place_camera_bones;
+        use m2_game::api::{Object, Shared, install};
+        use m2_game::script::ScriptHost;
+        use m2_game::script_camera::CINEMATIC_BONE;
+        use m2_math::glam::{Mat4, Quat};
+        let host = ScriptHost::new().unwrap();
+        let world = Shared::default();
+        let set = Vec3::new(3750.0, 450.0, -3840.0);
+        let spot =
+            |yaw: f32, at: Vec3| Mat4::from_rotation_translation(Quat::from_rotation_y(yaw), at);
+        let nodes = [
+            (
+                name_hash("hp_oc02_player"),
+                spot(1.77, Vec3::new(-8.2, 0.0, -3.0)),
+            ),
+            (
+                name_hash("hp_oc02_starter"),
+                spot(-1.37, Vec3::new(-7.2, 0.0, -3.2)),
+            ),
+        ];
+        {
+            let mut w = world.borrow_mut();
+            w.insert(1, Object::new("Chris", [0.0; 3]));
+            w.insert(7, Object::new("Starter", [0.0; 3]));
+            w.insert(50, Object::new("OilHq_Interior", set.to_array()));
+            w.player = Some(1);
+            for (name, at, yaw) in hardpoints_at(&nodes, Mat4::from_translation(set)) {
+                w.hijack.set_hardpoint(50, name, at);
+                w.hijack.set_hardpoint_yaw(50, name, yaw);
+            }
+        }
+        install(host.lua(), &world).unwrap();
+        host.lua()
+            .load(
+                "Object.SetTransformToObject(1, 50, 'hp_oc02_player')
+                 Object.SetTransformToObject(7, 50, 'hp_oc02_starter')
+                 Player.SetCinematicMode(true)
+                 local cam = Player.GetCamera()
+                 Camera.SetPosition(cam, 1, 'Bone_Attach_Root')
+                 Camera.SetLookAt(cam, 1, 'Bone_Attach_Root', true)",
+            )
+            .exec()
+            .unwrap();
+        let w = &mut world.borrow_mut();
+        // In her own space the starter is 1 m ahead of her.
+        let bone = spot(-0.2, Vec3::new(0.5, 1.5, -1.0));
+        let feet = |w: &m2_game::api::ScriptWorld, g: u32| Vec3::from(*w.objects[&g].position);
+        let her = spot(w.objects[&1].yaw, feet(w, 1));
+        let at = feet(w, 1);
+        assert!(!place_camera_bones(
+            w,
+            |g, b| ((g, b) == (1, CINEMATIC_BONE)).then_some((at, Some(her * bone))),
+            |_| false,
+            |_, _, _, _| {},
+        ));
+        w.update_script_camera(0.1, &|_| None);
+        let v = w.script_view().unwrap();
+        let to = (feet(w, 7) + Vec3::Y * 1.5 - v.eye).normalize();
+        assert!(v.forward().dot(to) > 0.95, "{} to {to}", v.forward());
     }
 
     use std::collections::HashMap;
