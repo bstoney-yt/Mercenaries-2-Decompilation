@@ -133,7 +133,8 @@ pub struct Game {
     pub photo: Option<crate::photo::PhotoMode>,
     /// The menus' Brightness and shadows ([`Picture`]).
     pub picture: Picture,
-    /// Playing as Jennifer rather than flying the camera.
+    /// Playing as Jennifer rather than flying the camera: on in a vehicle
+    /// too (that is [`Player::driving`](crate::player::Player::driving)).
     pub on_foot: bool,
     /// Seconds to the next look for parking spots.
     park_wait: f32,
@@ -1477,7 +1478,8 @@ impl Game {
                 );
             }
             // The layers' vehicle spawners, once theirs are known to hold
-            // off or not.
+            // off or not. While she plays, walking or in a vehicle
+            // ([`Game::on_foot`] is off only for the free camera).
             if self.on_foot {
                 let assaults = &self.assaults;
                 self.traffic

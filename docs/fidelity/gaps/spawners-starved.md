@@ -21,6 +21,13 @@ Class: Known deviation. Priority: P1.
 | Spawners of layers not in took pool places, and could be used up before the layer came in | An object not streamed in has no live spawners (0x82243BB0) | Recovered code | Only layers that are in |
 | One used up and freed stayed so for the session, and its chance was rolled once | Each start is from the record, with a new roll (0x822457B8, 0x82241C38) | Recovered code | As the 360 |
 
+Keeping the one it sent has a limit: a building's or seat's spawner is
+freed as soon as its owner is destroyed (the first test of 0x82240918 and
+0x822418A8, Recovered code), and one sent but not yet in does not come. All
+of a path group are picked by the record's pick mode from the one deck, as
+its first is (Inferred: the 360 makes every one through 0x82243CA0, which
+picks). One of them who can't be drawn is left out.
+
 The first row is what kept the vehicles in: shown by the log. How much each
 of the people's rows cost at the HQ and the outposts is not known: no log
 said what was asked for. The next one will.
@@ -33,6 +40,9 @@ said what was asked for. The next one will.
   spawner's owner sleeps. The 360 takes those that joined traffic at 160 m
   (0x82263318 kind 1); what becomes of the rest is not traced.
 - One vehicle out for each spawner, whatever its type.
+- Vehicle spawners run while she plays, on foot or in a vehicle, and stop
+  while the port's free camera flies (`Game::on_foot`, which means just
+  that).
 
 Inferred: a `SpawnerType` 6 spawner counts in the free-standing list too.
 
@@ -46,11 +56,14 @@ Inferred: a `SpawnerType` 6 spawner counts in the free-standing list too.
 
 ## The red X
 
-The game's own scripts put it there. As contract OilCon002 begins they
-change the marker on `Starter_Oil0_Entrance` from `HUD_HQ_OC` to
-`HUD_HQ_OC_locked`, and the contract was still active when the X was seen
-(the save lines list it as active). Before it began the marker was
-`HUD_HQ_OC`. So it marks an HQ closed during a contract, not hostility,
+The game's own scripts put it there. The X was noted at 21:17 on
+2026-12-24, in the hijack session, whose log ends at 21:30. In that log, as
+contract OilCon002 begins, the scripts change the marker on
+`Starter_Oil0_Entrance` from `HUD_HQ_OC` to `HUD_HQ_OC_locked`, and the save
+lines after it list the contract as active. That it still was at the moment
+of the note is Inferred: the log's lines carry no clock. The evening
+session's log keeps `HUD_HQ_OC` throughout and is no evidence for the X.
+So it marks an HQ closed during a contract, not hostility,
 and the port draws what it is told. From samples; that the `_locked`
 picture is the one with the red X is Inferred from its name.
 
@@ -76,4 +89,7 @@ Tests: `far_vehicles_do_not_keep_the_near_ones_in`,
 `a_once_spawner_sends_its_one_though_their_model_loads_late`,
 `a_once_spawner_s_one_waits_for_her_to_come_nearer`,
 `a_layer_not_in_has_no_live_spawners`,
-`a_path_group_makes_all_its_people_along_its_path`.
+`a_path_group_makes_all_its_people_along_its_path`,
+`nobody_comes_out_on_a_destroyed_owner`,
+`a_path_group_s_people_are_all_picked_by_its_mode`,
+`a_path_group_goes_on_without_one_who_can_t_be_drawn`.

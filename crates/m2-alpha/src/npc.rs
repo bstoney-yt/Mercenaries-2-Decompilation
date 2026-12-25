@@ -345,6 +345,17 @@ fn is_group_member(entity: u32) -> bool {
     entity & 0xff00_0000 == GROUP_BASE
 }
 
+/// Whose one of a path group's people after its first is.
+#[derive(Debug)]
+struct GroupPlace {
+    /// The spawner.
+    leader: u32,
+    /// The waypoint they walk to first.
+    next: usize,
+    /// The spawner's rules, which pick them as they do the first.
+    rules: Option<m2_engine::spawner_look::Rules>,
+}
+
 /// The most live spawners of each of the 360's four lists:
 /// free-standing (100), rise-in hardpoint (200), seat (200) and path
 /// group (64) (the lists' bounds checked by `SpawnerB_Start` 0x82244E58,
@@ -7082,10 +7093,9 @@ pub struct People {
     /// The vehicles' live spawners in each list of the pool they share
     /// with the people's ([`crate::traffic`]).
     pub vehicle_pool: [usize; 4],
-    /// The path groups' people after their first, each with the waypoint
-    /// they walk to first and the spawner they are of.
+    /// The path groups' people after their first, and what each is of.
     group: Vec<SpawnPoint>,
-    group_of: HashMap<u32, (u32, usize)>,
+    group_of: HashMap<u32, GroupPlace>,
     groups_made: u32,
     /// Spawners whose one waits only for a model.
     loading_model: HashSet<u32>,
@@ -9654,7 +9664,9 @@ impl People {
             // One the scripts have following her (a VIP released) stands.
             // Nor one the scripts made themselves: they asked for them (the
             // HQ's "OC Boss (phone)", a many-worded story character).
-            let theirs = s.entity >= m2_game::api::FIRST_SPAWNED && !is_walker(s.entity);
+            let theirs = s.entity >= m2_game::api::FIRST_SPAWNED
+                && !is_walker(s.entity)
+                && !is_group_member(s.entity);
             if left_out(s, target) && !theirs && !self.following.contains_key(&s.entity) {
                 return Who::Nobody;
             }
@@ -9705,7 +9717,13 @@ impl People {
         for (template, model, _) in &s.list {
             self.own(template, *model);
         }
-        let i = if let Some(rules) = s.rules {
+        // One of a path group after its first is picked by its spawner's
+        // rules, from its spawner's deck.
+        let (spawner, rules) = match self.group_of.get(&s.entity) {
+            Some(place) => (place.leader, place.rules),
+            None => (s.entity, s.rules),
+        };
+        let i = if let Some(rules) = rules {
             // The 360's pick by the record's mode (field 72,
             // [`m2_engine::spawner_look::pick`]), drawn once per send: one
             // still waiting for its model keeps its draw.
@@ -9716,19 +9734,14 @@ impl People {
                     // Modes 5 to 8 go by the owner's health (1 for a
                     // free-standing spawner).
                     let fraction = if rules.attached {
-                        let owner = self.owner_of(s.entity);
+                        let owner = self.owner_of(spawner);
                         Owner::of(self.owners.get(&owner).copied().flatten()).fraction
                     } else {
                         1.0
                     };
                     let key = match rules.looks.pick {
                         4 => (true, rules.list),
-                        _ => (
-                            false,
-                            self.spawner_slots
-                                .get(&s.entity)
-                                .map_or(s.entity, |x| x.owner),
-                        ),
+                        _ => (false, self.owner_of(spawner)),
                     };
                     let list: Vec<f32> = s.list.iter().map(|(_, _, w)| *w).collect();
                     let (decks, rng) = (&mut self.decks, &mut self.rng);
@@ -9742,7 +9755,10 @@ impl People {
                         }
                         Pick::Nothing => return Who::Nobody,
                         Pick::UsedUp => {
-                            self.used_up.insert(s.entity);
+                            // A path group's is, once it has fired.
+                            if spawner == s.entity {
+                                self.used_up.insert(s.entity);
+                            }
                             return Who::Nobody;
                         }
                     }
@@ -10127,6 +10143,11 @@ impl People {
             let group = std::mem::take(&mut self.group);
             self.populate(physics, &group, focus);
             self.group = group;
+            // Those let go meanwhile.
+            let of = &self.group_of;
+            self.group.retain(|m| of.contains_key(&m.entity));
+            self.picks
+                .retain(|e, _| !is_group_member(*e) || of.contains_key(e));
         }
         for line in self.spawn_log.report("people", dt) {
             eprintln!("{line}");
@@ -10741,6 +10762,7 @@ impl People {
     fn say_undrawn(&mut self, s: &SpawnPoint, why: &str) {
         if s.entity >= m2_game::api::FIRST_SPAWNED
             && !is_walker(s.entity)
+            && !is_group_member(s.entity)
             && self.scripted_undrawn.insert(s.entity)
         {
             eprintln!(
@@ -11610,7 +11632,7 @@ impl People {
     fn group_lives(&self, leader: u32) -> bool {
         self.group_of
             .iter()
-            .filter(|(_, (of, _))| *of == leader)
+            .filter(|(_, of)| of.leader == leader)
             .any(|(e, _)| {
                 self.asleep.contains_key(e)
                     || (!self.killed.contains(e)
@@ -11626,7 +11648,7 @@ impl People {
     fn make_group(&mut self, s: &SpawnPoint, t: f32) {
         // The last group's places go, with any whose layer went.
         let of = &mut self.group_of;
-        of.retain(|_, (l, _)| *l != s.entity);
+        of.retain(|_, p| p.leader != s.entity);
         self.group.retain(|m| of.contains_key(&m.entity));
         let n = s.path_count.min(GROUP_MOST);
         for i in 1..n {
@@ -11634,8 +11656,16 @@ impl People {
             let (position, piece) = route_point(&s.route, along);
             self.groups_made += 1;
             let entity = GROUP_BASE | (self.groups_made & 0x00ff_ffff);
-            self.group_of
-                .insert(entity, (s.entity, (piece + 1).min(s.route.len() - 1)));
+            self.group_of.insert(
+                entity,
+                GroupPlace {
+                    leader: s.entity,
+                    next: (piece + 1).min(s.route.len() - 1),
+                    rules: s.rules,
+                },
+            );
+            // No rules of their own: they are no spawner, and send nobody
+            // after them.
             self.group.push(SpawnPoint {
                 entity,
                 position,
@@ -11714,7 +11744,7 @@ impl People {
                 self.forget_rolls(&[id]);
                 if near {
                     // Its people went with the layer: no group is left.
-                    self.group_of.retain(|_, (of, _)| *of != id);
+                    self.group_of.retain(|_, of| of.leader != id);
                 } else {
                     self.log_stands(s, "its owner is asleep");
                 }
@@ -11744,6 +11774,20 @@ impl People {
                 }
                 self.stop_spawner(id);
                 self.log_stands(s, "held off by its data or the scripts");
+                continue;
+            }
+            // Its owner destroyed, it is freed, whatever else it waits for
+            // (the first test of `SpawnerA_Update` 0x82240918 and
+            // `SpawnerD_Update` 0x822418A8): one it sent who is still to
+            // come in doesn't come.
+            let owner = owners.get(&self.owner_of(id)).copied().flatten();
+            if rules.attached && Owner::of(owner).fraction <= 0.0 {
+                if let Some(k) = self.live_kind.get(&id) {
+                    running[*k] -= 1;
+                }
+                self.used_up.insert(id);
+                self.stop_spawner(id);
+                self.log_stands(s, "its owner is destroyed");
                 continue;
             }
             // One whose owner's hardpoint the game can't tell yet (its
@@ -11819,7 +11863,7 @@ impl People {
                 }
                 continue;
             }
-            let mut owner = Owner::of(owners.get(&self.owner_of(id)).copied().flatten());
+            let mut owner = Owner::of(owner);
             // `SpawnerType` 3: one of its owner's squads with room.
             let squad = (rules.kind == 3).then(|| self.squad_for(id)).flatten();
             owner.squad = rules.kind != 3 || squad.is_some();
@@ -12393,6 +12437,10 @@ impl People {
                             "people: {:08x} ({}) sent one who can't be drawn: nobody comes",
                             s.entity, s.name
                         );
+                    } else if is_group_member(s.entity) {
+                        // One of a path group's is over for good: the
+                        // group goes on without them.
+                        self.group_of.remove(&s.entity);
                     }
                     continue;
                 }
@@ -12428,7 +12476,7 @@ impl People {
                 (p, (seg + 1).min(s.route.len() - 1))
             } else {
                 // One of a path group's people starts on the path too.
-                let next = self.group_of.get(&s.entity).map_or(0, |&(_, next)| next);
+                let next = self.group_of.get(&s.entity).map_or(0, |p| p.next);
                 (at, next)
             };
             // A hardpoint or seat spawner's one comes at its owner's
@@ -12465,7 +12513,7 @@ impl People {
             };
             self.active.insert(s.entity);
             self.loading_model.remove(&s.entity);
-            if let Some(&(leader, _)) = self.group_of.get(&s.entity)
+            if let Some(leader) = self.group_of.get(&s.entity).map(|p| p.leader)
                 && slept.is_none()
             {
                 self.spawn_log.made(leader);
@@ -14355,6 +14403,122 @@ pub(crate) mod tests {
             people.update(&mut physics, &spawns, Vec3::ZERO, None, dt);
         }
         assert_eq!(alive(&people), 4);
+    }
+
+    // One sent while she was still far, whose owner (a guard tower) is
+    // destroyed before she comes near, doesn't come: the owner's health is
+    // looked at before anything else (`SpawnerA_Update` 0x82240918,
+    // `SpawnerD_Update` 0x822418A8). Nor does one whose model loads late.
+    #[test]
+    fn nobody_comes_out_on_a_destroyed_owner() {
+        let dt = 1.0 / 30.0;
+        for loaded in [true, false] {
+            let mut physics = ground();
+            let mut people = People::default();
+            if loaded {
+                people.add_kind(kind("VZ Soldier", true));
+            }
+            let mut s = sends(9, 200.0, 2);
+            s.owner_distance = 250.0;
+            if let Some(r) = &mut s.rules {
+                r.attached = true;
+                r.looks.free_standing = false;
+                r.looks.hardpoint = 0xebbf_5043;
+            }
+            let top = Vec3::new(200.0, 8.0, 0.0);
+            let place = Some((top, Quat::IDENTITY));
+            people.hardpoints.insert((9, 0xebbf_5043), place);
+            let spawns = [s];
+            let far = Vec3::new(if loaded { 0.0 } else { 100.0 }, 0.0, 0.0);
+            for _ in 0..(10.0 / dt) as usize {
+                people.owners.insert(9, Some((1000.0, 1000.0)));
+                people.update(&mut physics, &spawns, far, None, dt);
+            }
+            assert!(people.npcs.is_empty());
+            assert!(people.ready.contains(&9), "sent, still to come");
+            if !loaded {
+                people.add_kind(kind("VZ Soldier", true));
+            }
+            for _ in 0..(5.0 / dt) as usize {
+                people.owners.insert(9, Some((1000.0, 0.0)));
+                people.update(&mut physics, &spawns, Vec3::X * 100.0, None, dt);
+            }
+            assert!(people.npcs.is_empty(), "on a destroyed tower");
+            assert_eq!(people.spawner_pool(), [0; 4], "still live");
+        }
+    }
+
+    /// A path group of four from a list of four, by the owner's deck (pick
+    /// mode 2: each entry once before any comes again).
+    fn deck_group() -> SpawnPoint {
+        let mut s = sends(9, 0.0, 0);
+        s.path_count = 4;
+        s.route = vec![Vec3::ZERO, Vec3::new(40.0, 0.0, 0.0)];
+        s.list = ["VZ A", "VZ B", "VZ C", "VZ D"]
+            .map(|t| (t.into(), 0x45cc, 1.0))
+            .to_vec();
+        if let Some(r) = &mut s.rules {
+            r.looks.free_standing = false;
+            r.looks.pick = 2;
+        }
+        s
+    }
+
+    // All of a path group are picked by its record's mode, from the one
+    // deck (0x82243CA0), and one whose model loads late is still the one
+    // drawn. Nor are they said to be the scripts'.
+    #[test]
+    fn a_path_group_s_people_are_all_picked_by_its_mode() {
+        let mut physics = ground();
+        let mut people = People::default();
+        for t in ["VZ A", "VZ B", "VZ C"] {
+            people.add_kind(kind(t, true));
+        }
+        let spawns = [deck_group()];
+        let dt = 1.0 / 30.0;
+        for _ in 0..(5.0 / dt) as usize {
+            people.update(&mut physics, &spawns, Vec3::ZERO, None, dt);
+        }
+        assert!(people.npcs.len() < 4, "one waits for their model");
+        assert!(people.scripted_undrawn.is_empty(), "not the scripts'");
+        people.add_kind(kind("VZ D", true));
+        for _ in 0..(5.0 / dt) as usize {
+            people.update(&mut physics, &spawns, Vec3::ZERO, None, dt);
+        }
+        let mut out: Vec<&str> = (people.npcs.iter())
+            .map(|n| people.kinds[n.kind].role.as_str())
+            .collect();
+        out.sort_unstable();
+        assert_eq!(out, ["VZ A", "VZ B", "VZ C", "VZ D"]);
+        assert!(people.picks.is_empty());
+    }
+
+    // One of a path group who can't be drawn is let go: they don't keep
+    // the spawner live once the rest are dead.
+    #[test]
+    fn a_path_group_goes_on_without_one_who_can_t_be_drawn() {
+        let mut physics = ground();
+        let mut people = People::default();
+        for t in ["VZ A", "VZ B", "VZ C"] {
+            people.add_kind(kind(t, true));
+        }
+        let mut s = deck_group();
+        s.list[3].0 = "Nobody".into();
+        people.refuse(0x45cc, "Nobody".into());
+        let spawns = [s];
+        let dt = 1.0 / 30.0;
+        for _ in 0..(10.0 / dt) as usize {
+            people.update(&mut physics, &spawns, Vec3::ZERO, None, dt);
+        }
+        assert_eq!(people.npcs.len(), 3);
+        assert_eq!(people.spawner_pool().iter().sum::<usize>(), 1);
+        for n in &mut people.npcs {
+            assert!(n.hurt(1000.0, Vec3::ZERO));
+        }
+        for _ in 0..(10.0 / dt) as usize {
+            people.update(&mut physics, &spawns, Vec3::ZERO, None, dt);
+        }
+        assert_eq!(people.spawner_pool(), [0; 4], "used up");
     }
 
     // `SpawnerType` 2 sends once (0x82241F10): with its one killed, no
