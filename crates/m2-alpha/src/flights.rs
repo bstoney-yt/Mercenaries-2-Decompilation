@@ -23,7 +23,7 @@
 use std::collections::HashMap;
 
 use m2_assets::vehicle::Rotor;
-use m2_engine::heli_pilot::{HeliPilot, Landing, PickUp, Sight, Slung};
+use m2_engine::heli_pilot::{HeliPilot, Landing, PickUp, PilotStick, Sight, Slung};
 use m2_engine::tuning::PilotTuning;
 use m2_engine::{
     CollisionShape, DebrisId, GpuModel, LoosePiece, Physics, StaticKey, VehicleId, VehicleSpec,
@@ -449,9 +449,10 @@ pub struct Flights {
     flights: Vec<Flight>,
     /// Each delivery helicopter's winch `Length` (its template's
     /// `Winch`), by its body: what its pilot reckons a slung load's
-    /// underside by ([`m2_engine::heli_pilot::slung_below`]). Set by the
-    /// game each frame from its winches.
-    pub winch_lengths: HashMap<VehicleId, f32>,
+    /// underside by ([`m2_engine::heli_pilot::slung_below`]); with it the
+    /// winch's bone in the helicopter's space. Set by the game each frame
+    /// from its winches.
+    pub winch_lengths: HashMap<VehicleId, (f32, Vec3)>,
     /// Where each flown helicopter's hook hangs, its cable out.
     pub hooks: HashMap<VehicleId, Vec3>,
     /// What pickups hooked, and the pickups ended
@@ -1393,7 +1394,7 @@ impl Flights {
             // 0.75 of the load's largest side. With no winch known, where
             // its underside is.
             let below = match (f.body.and_then(|b| self.winch_lengths.get(&b)), bounds) {
-                (Some(&length), Some((lo, hi))) => {
+                (Some(&(length, _)), Some((lo, hi))) => {
                     m2_engine::heli_pilot::slung_below(length, hi - lo)
                 }
                 _ => {
@@ -1435,6 +1436,22 @@ impl Flights {
         let velocity = physics.vehicle_velocity(id);
         let ground = physics.ground_under(id, at);
         let airborne = physics.helicopter_airborne(id).unwrap_or(true);
+        // The first load on the cable: where its body is and how it goes,
+        // and where the winch is, for whether it hangs steady.
+        let hung = slung.and_then(|_| {
+            let guid = self.flights[i].loads.first()?.guid;
+            let (load, going) = if let Some(&v) = self.cabled.get(&guid) {
+                let load = physics.vehicle_transform(v)?.w_axis.truncate();
+                (load, physics.vehicle_velocity(v))
+            } else {
+                let &c = self.cabled_crates.get(&guid)?;
+                let load = physics.debris_place(c)?.w_axis.truncate();
+                (load, physics.debris_velocity(c)?.0)
+            };
+            let winch = m.transform_point3(self.winch_lengths.get(&id)?.1);
+            let steady = m2_engine::heli_pilot::hangs_steady(load, winch, going, velocity);
+            Some((winch, steady))
+        });
         let f = &mut self.flights[i];
         f.clock += dt;
         f.rotor_speed = physics.rotor_speed(id).unwrap_or(1.0);
@@ -1448,11 +1465,16 @@ impl Flights {
         let Some(pilot) = f.pilot_ai.as_mut() else {
             return false;
         };
-        // The load hangs fixed under it (invented, above): it goes as
-        // the helicopter goes.
-        pilot.load = slung.map(|s| Slung { velocity, ..s });
+        // The careless drop reckons with the helicopter's velocity. A load
+        // on no cable hangs fixed under it (invented, above): steady.
+        pilot.load = slung.map(|s| Slung {
+            velocity,
+            under: hung.is_none_or(|(_, steady)| steady),
+            ..s
+        });
+        pilot.winch = hung.map(|(winch, _)| winch);
         // A pickup's hook, its cable out and empty.
-        let length = self.winch_lengths.get(&id).copied();
+        let length = self.winch_lengths.get(&id).map(|w| w.0);
         pilot.cable = (f.taking.as_ref())
             .filter(|t| !t.held)
             .and_then(|_| Some((*self.hooks.get(&id)?, length?)));
@@ -1575,7 +1597,6 @@ impl Flights {
                 if f.phase == Phase::Inbound
                     && (f.clock / every).floor() != ((f.clock - dt) / every).floor()
                 {
-                    let load = pilot.load;
                     let met = pilot.swept.map(|(o, turn, half, way, max, made)| {
                         let what = physics
                             .cast_box_pilot_met(o, turn, half, way, max, Some(id))
@@ -1590,34 +1611,26 @@ impl Flights {
                         pilot.steer_climb
                     );
                     eprintln!(
-                        "delivery: {} at {:.1} {:.1} s in, v {:.1}, {:.1} m across from {:.1}; load {:?} ({:.1} across), clearance {:.1}, careless {}, stick {:?}",
-                        f.pilot,
-                        f.at,
-                        f.clock,
-                        velocity,
-                        (f.to - f.at).with_y(0.0).length(),
-                        f.to,
-                        load.map(|l| l.at),
-                        load.map_or(f32::NAN, |l| (f.to - l.at).with_y(0.0).length()),
-                        pilot.clearance,
-                        f.careless,
-                        stick
+                        "{}",
+                        way_line(
+                            f.pilot, f.at, f.clock, velocity, f.to, f.careless, pilot, stick
+                        )
                     );
                 }
                 let late = f.clock > INBOUND_LONGEST && f.phase == Phase::Inbound;
                 if (gone || late) && !f.released {
                     if late {
                         eprintln!(
-                            "delivery: {} lets go late, its pilot not over the point",
+                            "delivery: {} lets go late, its delivery not done in {INBOUND_LONGEST} s",
                             f.pilot
                         );
                     }
-                    // How far across from its point the load goes, by the
-                    // 360's limits for its kind of drop (0x822AFA18): read
-                    // by the nightly's delivery detector.
-                    let across = pilot
-                        .load
-                        .map_or(f32::NAN, |l| (f.to - l.at).with_y(0.0).length());
+                    // How far across from its point its load is as it lets
+                    // go: read by the nightly's delivery detector. A careful
+                    // drop's winch, which its pilot brings over the point
+                    // (0x822AFF58), is printed after it.
+                    let off = |at: Vec3| (f.to - at).with_y(0.0).length();
+                    let across = pilot.load.map_or(f32::NAN, |l| off(l.at));
                     if f.careless {
                         let (reach, landing) = m2_engine::heli_pilot::CARELESS_REACH;
                         let lands = pilot.load.map_or(f32::NAN, |l| {
@@ -1631,8 +1644,11 @@ impl Flights {
                             (f.to - f.at).with_y(0.0).length(),
                         );
                     } else {
+                        let winch = pilot.winch.map_or(String::new(), |at| {
+                            format!(", its winch {:.1} m across", off(at))
+                        });
                         eprintln!(
-                            "delivery: {} lets go {across:.1} m across from its point (careful, limit 2)",
+                            "delivery: {} lets go {across:.1} m across from its point (careful, limit 2){winch}",
                             f.pilot,
                         );
                     }
@@ -2135,6 +2151,32 @@ impl Flights {
             .fold(0.0, f32::max);
         f.to.y + DROP + tallest + CABLE - self.hook(f).y
     }
+}
+
+/// A delivery's line on its way, for a play test's log: where it is and
+/// how fast, its pilot's goal (`to`) and load, the way it heads (degrees,
+/// 0 along +z, 90 along +x; read over successive lines, whether it turns
+/// on itself) and its stick.
+#[allow(clippy::too_many_arguments)]
+fn way_line(
+    number: u32,
+    at: Vec3,
+    clock: f32,
+    velocity: Vec3,
+    to: Vec3,
+    careless: bool,
+    pilot: &HeliPilot,
+    stick: PilotStick,
+) -> String {
+    let across = |p: Vec3| (to - p).with_y(0.0).length();
+    format!(
+        "delivery: {number} at {at:.1} {clock:.1} s in, v {velocity:.1}, {:.1} m across from {to:.1}; load {:?} ({:.1} across), clearance {:.1}, careless {careless}, heading {:.0}, stick {stick:?}",
+        across(at),
+        pilot.load.map(|l| l.at),
+        pilot.load.map_or(f32::NAN, |l| across(l.at)),
+        pilot.clearance,
+        pilot.heading.to_degrees(),
+    )
 }
 
 /// An angle in -π..π.
@@ -3091,6 +3133,39 @@ mod tests {
         });
         assert_eq!(first.map(|p| p.from), Some(0));
         assert_eq!(seen.get(), MOST_IN_REACH);
+    }
+
+    // The play test reads the goal, the heading and the stick from it.
+    #[test]
+    fn a_delivery_s_line_has_its_goal_heading_and_stick() {
+        let mut pilot = HeliPilot::new(
+            PilotTuning::DEFAULT,
+            &m2_engine::tuning::FlightTuning::DEFAULT,
+        );
+        let turn = Quat::from_rotation_y(std::f32::consts::FRAC_PI_2);
+        pilot.sense(Vec3::new(1.0, 20.0, 2.0), turn, Vec3::ZERO, Some(0.0), 0.1);
+        let stick = PilotStick {
+            yaw: -0.75,
+            ..PilotStick::default()
+        };
+        let line = way_line(
+            7,
+            pilot.at,
+            3.0,
+            Vec3::ZERO,
+            Vec3::new(1.0, 0.0, 12.0),
+            false,
+            &pilot,
+            stick,
+        );
+        assert!(line.starts_with("delivery: 7 at "), "{line}");
+        for part in [
+            "10.0 m across from [1.0, 0.0, 12.0]",
+            "careless false, heading 90, stick PilotStick",
+            "yaw: -0.75",
+        ] {
+            assert!(line.contains(part), "{part}: {line}");
+        }
     }
 
     #[test]

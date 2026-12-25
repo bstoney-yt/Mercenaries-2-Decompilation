@@ -10,7 +10,10 @@
 //! Softtop (VZ)` (its hull box, 1000 kg). No game data is read.
 
 use super::*;
-use crate::heli_pilot::{CARELESS_REACH, HeliPilot, PilotStick, Sight, Slung, careless_landing};
+use crate::heli_pilot::{
+    CARELESS_REACH, HeliPilot, PilotStick, Sight, Slung, careless_landing, hangs_steady,
+    slung_below,
+};
 use crate::tuning::{FlightTuning, PilotTuning};
 
 const DT: f32 = 1.0 / 60.0;
@@ -119,7 +122,33 @@ struct Drop {
     least: f32,
     /// How far it had come after 5 s, m.
     after_5_s: f32,
+    /// How far it turned, in all, while within 7 m of the point, degrees.
+    turned_near: f32,
 }
+
+/// Where a flight starts from and what its pilot is told of its load.
+#[derive(Clone, Copy, Debug)]
+struct From {
+    /// The heading it starts at, degrees (0 facing the point).
+    yaw: f32,
+    /// How far ahead of its start the point is, m.
+    ahead: f32,
+    /// As m2-alpha tells it: the underside reckoned by the winch and the
+    /// load's size ([`slung_below`]), the winch's place (the cable hangs
+    /// from the helicopter's origin here) and the load steady by
+    /// [`hangs_steady`]. Else no winch is told, the load's underside is
+    /// where it is, and it is steady while under the helicopter.
+    as_the_game: bool,
+    /// How long it is flown before it is given up, s.
+    longest: f32,
+}
+
+const FACING: From = From {
+    yaw: 0.0,
+    ahead: 150.0,
+    as_the_game: false,
+    longest: LONGEST,
+};
 
 /// Ground at 0 up to `z` 100, then `lower` m under it; the helicopter at
 /// `start` over the origin facing +z, `cargo` on 7 links of cable; the
@@ -130,6 +159,18 @@ fn fly(cargo: Cargo, careless: bool, lower: f32, start: f32) -> Drop {
 
 /// [`fly`] with `links` of cable out.
 fn fly_on(links: usize, cargo: Cargo, careless: bool, lower: f32, start: f32) -> Drop {
+    fly_from(FACING, links, cargo, careless, lower, start)
+}
+
+/// [`fly_on`] starting as `from` says.
+fn fly_from(
+    from: From,
+    links: usize,
+    cargo: Cargo,
+    careless: bool,
+    lower: f32,
+    start: f32,
+) -> Drop {
     let mut p = Physics::new();
     for (key, top, z0, z1) in [(1, 0.0, -500.0, 100.0), (2, -lower, 100.0, 800.0)] {
         p.add_static(
@@ -142,7 +183,8 @@ fn fly_on(links: usize, cargo: Cargo, careless: bool, lower: f32, start: f32) ->
     p.step(DT);
     let ground_at = |z: f32| if z < 100.0 { 0.0 } else { -lower };
     let spec = alouette();
-    let heli = p.add_vehicle_turned(&spec, Vec3::new(0.0, start, 0.0), Quat::IDENTITY);
+    let turn = Quat::from_rotation_y(from.yaw.to_radians());
+    let heli = p.add_vehicle_turned(&spec, Vec3::new(0.0, start, 0.0), turn);
     p.set_ai_pilot(heli, true);
     p.start_rotor(heli);
     let mut pilot = HeliPilot::new(spec.tuning.pilot.unwrap(), &spec.tuning.flight_ai.unwrap());
@@ -168,7 +210,7 @@ fn fly_on(links: usize, cargo: Cargo, careless: bool, lower: f32, start: f32) ->
         Cargo::Vehicle => {
             let car = m151();
             let at = hook - Vec3::Y * (car.hull.1.y + 0.4);
-            let v = p.add_vehicle_turned(&car, at, Quat::IDENTITY);
+            let v = p.add_vehicle_turned(&car, at, turn);
             assert!(p.cable_attach(cable, v, Vec3::Y * car.hull.1.y));
             (Hung::Vehicle(v), 0.0, car.mass)
         }
@@ -177,14 +219,17 @@ fn fly_on(links: usize, cargo: Cargo, careless: bool, lower: f32, start: f32) ->
     for _ in 0..30 {
         p.step(DT);
     }
-    let target = Vec3::new(0.0, -lower, 150.0);
+    let target = Vec3::new(0.0, -lower, from.ahead);
+    let reckoned = slung_below(5.0, m151().hull.1 - m151().hull.0);
     let mut drop = Drop {
         let_go: None,
         lands: None,
         least: f32::INFINITY,
         after_5_s: 0.0,
+        turned_near: 0.0,
     };
-    for i in 0..(LONGEST / DT) as usize {
+    let mut heading = None;
+    for i in 0..(from.longest / DT) as usize {
         let m = p.vehicle_transform(heli).unwrap();
         let (_, turn, at) = m.to_scale_rotation_translation();
         let v = p.vehicle_velocity(heli);
@@ -192,10 +237,23 @@ fn fly_on(links: usize, cargo: Cargo, careless: bool, lower: f32, start: f32) ->
             Hung::Crate(d) => p.debris_place(d).unwrap().w_axis.truncate(),
             Hung::Vehicle(c) => p.vehicle_transform(c).unwrap().w_axis.truncate(),
         };
+        let going = match hung {
+            Hung::Crate(d) => p.debris_velocity(d).unwrap().0,
+            Hung::Vehicle(c) => p.vehicle_velocity(c),
+        };
+        pilot.winch = from.as_the_game.then_some(at);
         let load = Slung {
             at: load_at,
-            below: at.y - (load_at.y - under),
-            under: (load_at - at).with_y(0.0).length() < 2.0,
+            below: if from.as_the_game {
+                reckoned
+            } else {
+                at.y - (load_at.y - under)
+            },
+            under: if from.as_the_game {
+                hangs_steady(load_at, at, going, v)
+            } else {
+                (load_at - at).with_y(0.0).length() < 2.0
+            },
             velocity: v,
             mass,
         };
@@ -203,6 +261,13 @@ fn fly_on(links: usize, cargo: Cargo, careless: bool, lower: f32, start: f32) ->
         pilot.airborne = p.helicopter_airborne(heli).unwrap_or(true);
         let ground = p.ground_under(heli, at);
         pilot.sense(at, turn, v, ground, DT);
+        if let Some(h) = heading
+            && (target - at).with_y(0.0).length() < 7.0
+        {
+            let turned: f32 = pilot.heading - h;
+            drop.turned_near += turned.sin().asin().abs().to_degrees();
+        }
+        heading = Some(pilot.heading);
         if i as f32 * DT <= 5.0 {
             drop.after_5_s = at.z;
         }
@@ -310,6 +375,73 @@ fn a_delivery_from_the_ground_lifts_its_crate() {
 fn a_delivery_from_the_ground_lifts_its_vehicle() {
     let d = fly(Cargo::Vehicle, false, 69.0, 0.5);
     careful_kept(&d);
+}
+
+// Coming in without a heading to face, it was sent no more turns and kept
+// the last one, spinning as it came down (without the hold, these starts,
+// 20 m from the point, turn 144 to 195 degrees within 7 m of it). Reproduced in
+// synthetic starts only: not confirmed as what Brendan saw of the
+// VzaCon001 jeep delivery (2026-12-24), whose start is not known.
+#[test]
+fn a_careful_drop_does_not_spin_over_the_point() {
+    let links = crate::winch::Winch::new(&Default::default()).max_links;
+    for yaw in [105.0, 120.0, 195.0, 210.0, 225.0] {
+        let from = From {
+            yaw,
+            ahead: 20.0,
+            as_the_game: true,
+            longest: LONGEST,
+        };
+        let d = fly_from(from, links, Cargo::Vehicle, false, 0.0, 30.0);
+        assert!(d.let_go.is_some(), "{from:?}: {d:?}");
+        assert!(d.turned_near < 90.0, "{from:?}: {d:?}");
+    }
+}
+
+/// Every 15 degrees of starting heading, five distances and two heights,
+/// the jeep on its whole cable, flown to m2-alpha's late release: how many
+/// starts never let go, how many turned over 90 degrees within 7 m of the
+/// point and the most any turned, by distance. It asserts nothing: the
+/// figures in docs/fidelity/gaps/helicopter-delivery.md come from it (`cargo test -p m2-engine
+/// --release sweep_of_delivery_starts -- --ignored --nocapture`).
+#[test]
+#[ignore = "a measurement: 480 flights"]
+fn sweep_of_delivery_starts() {
+    let links = crate::winch::Winch::new(&Default::default()).max_links;
+    for careless in [false, true] {
+        let (mut all_never, mut all_over, mut all_worst) = (0, 0, 0.0f32);
+        for ahead in [20.0, 40.0, 70.0, 150.0, 300.0] {
+            let (mut never, mut over, mut worst) = (0, 0, 0.0f32);
+            for k in 0..24 {
+                for start in [30.0, 60.0] {
+                    let from = From {
+                        yaw: k as f32 * 15.0,
+                        ahead,
+                        as_the_game: true,
+                        longest: 180.0,
+                    };
+                    let d = fly_from(from, links, Cargo::Vehicle, careless, 0.0, start);
+                    let t = d.let_go.map_or(-1.0, |l| l.0);
+                    eprintln!(
+                        "start careless {careless} yaw {} ahead {ahead} height {start}: let go {t:.1}, turned {:.0}",
+                        from.yaw, d.turned_near
+                    );
+                    never += u32::from(d.let_go.is_none());
+                    over += u32::from(d.turned_near > 90.0);
+                    worst = worst.max(d.turned_near);
+                }
+            }
+            eprintln!(
+                "sum careless {careless} ahead {ahead}: of 48, never {never}, over 90 {over}, worst {worst:.0}"
+            );
+            all_never += never;
+            all_over += over;
+            all_worst = all_worst.max(worst);
+        }
+        eprintln!(
+            "sum careless {careless} all: of 240, never {all_never}, over 90 {all_over}, worst {all_worst:.0}"
+        );
+    }
 }
 
 // A hung vehicle is passed whole by its helicopter's own sweep: its
@@ -573,5 +705,93 @@ fn a_pickup_takes_what_it_came_for_up() {
         let (held, done) = pick_up(start, stands);
         let (t, up) = done.unwrap_or_else(|| panic!("to {stands}: held {held:?}, never done"));
         assert!(t < 60.0 && up > 3.0, "to {stands}: {t} s, {up} m up");
+    }
+}
+
+/// A Huey brings a 5 t load 2.3 m tall on its whole cable, its winch half
+/// a metre under it, from `start` to a point 150 m ahead on flat ground, as
+/// m2-alpha flies it ([`crate::heli_pilot::hangs_steady`],
+/// [`crate::heli_pilot::slung_below`]): when it let go, s, and whether the
+/// load hung steady then.
+fn tall_drop(start: Vec3) -> Option<(f32, bool)> {
+    use crate::winch::{Winch, WinchParams};
+    let mut p = Physics::new();
+    p.add_static(
+        StaticKey::Cell(1),
+        &CollisionShape::cuboid(Vec3::new(500.0, 5.0, 500.0)),
+        Vec3::new(0.0, -5.0, 150.0),
+        Quat::IDENTITY,
+    );
+    p.step(DT);
+    let spec = huey();
+    let heli = p.add_vehicle_turned(&spec, start, Quat::IDENTITY);
+    p.set_ai_pilot(heli, true);
+    p.start_rotor(heli);
+    let mut pilot = HeliPilot::new(spec.tuning.pilot.unwrap(), &spec.tuning.flight_ai.unwrap());
+    let (lo, hi) = spec.hull;
+    let size = (hi.y - lo.y, (hi.x - lo.x).max(hi.z - lo.z));
+    let params = WinchParams::default();
+    let bone = Vec3::new(0.0, -0.5, 0.0);
+    let cable = p.add_cable(heli, bone, LINK_RADIUS).unwrap();
+    p.cable_pay_out(cable, Winch::new(&params).max_links);
+    let hook = p.cable_hook(cable).unwrap();
+    let half = Vec3::new(0.5, 1.15, 0.5);
+    let piece = LoosePiece::block(None, Vec3::ZERO, half, 5000.0);
+    let at = hook - Vec3::Y * (half.y + 0.1);
+    let load = p.add_prop_body(&piece, Mat4::from_translation(at), false);
+    assert!(p.cable_attach_debris(cable, load, Vec3::Y * half.y));
+    for _ in 0..30 {
+        p.step(DT);
+    }
+    let target = Vec3::new(0.0, 0.0, 150.0);
+    for i in 0..(LONGEST / DT) as usize {
+        let m = p.vehicle_transform(heli).unwrap();
+        let (_, turn, at) = m.to_scale_rotation_translation();
+        let v = p.vehicle_velocity(heli);
+        let load_at = p.debris_place(load).unwrap().w_axis.truncate();
+        let going = p.debris_velocity(load).unwrap().0;
+        let winch = m.transform_point3(bone);
+        let under = hangs_steady(load_at, winch, going, v);
+        pilot.load = Some(Slung {
+            at: load_at,
+            below: slung_below(params.length, half * 2.0),
+            under,
+            velocity: v,
+            mass: 5000.0,
+        });
+        pilot.winch = Some(winch);
+        pilot.airborne = p.helicopter_airborne(heli).unwrap_or(true);
+        let ground = p.ground_under(heli, at);
+        pilot.sense(at, turn, v, ground, DT);
+        let (stick, gone) = {
+            let mut sight = Sight {
+                physics: &p,
+                own: heli,
+                trees: None,
+            };
+            pilot.deliver(target, 0.5, false, size.1 * 0.5, size, &mut sight, DT)
+        };
+        if gone {
+            return Some((i as f32 * DT, under));
+        }
+        p.pilot_helicopter(heli, stick);
+        p.step(DT);
+    }
+    None
+}
+
+// A tall load grounds before the drop height and drags behind the winch,
+// never steady again: it is let go once it has been held so long (invented,
+// `UNSTEADY_HOLD`). Without that bound it is never let go here.
+#[test]
+fn a_careful_drop_of_a_load_that_never_hangs_steady_still_lets_go() {
+    // Two of twelve approaches from 100 m round the point that stall.
+    for i in [6, 10] {
+        let a = i as f32 * std::f32::consts::FRAC_PI_6;
+        let height = 35.0 + 7.0 * (i % 4) as f32;
+        let start = Vec3::new(a.sin() * 100.0, height, 150.0 - a.cos() * 100.0);
+        let (t, under) = tall_drop(start).unwrap_or_else(|| panic!("from {start}: never let go"));
+        assert!(!under, "from {start}: the load hung steady at {t} s");
+        assert!(t < 30.0, "from {start}: {t} s");
     }
 }

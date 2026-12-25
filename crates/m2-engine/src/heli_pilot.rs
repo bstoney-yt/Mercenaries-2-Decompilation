@@ -76,6 +76,10 @@ pub struct HeliPilot {
     pub airborne: bool,
     /// What it carries slung under it, if anything ([`Slung`]).
     pub load: Option<Slung>,
+    /// Where its winch is while the load hangs on its cable (+0xB0): a
+    /// careful delivery brings this over its point. `None`: there is no
+    /// cable (invented, a load fixed under it), and it brings the load.
+    pub winch: Option<Vec3>,
     /// Its winch's cable hanging out with nothing on it: where its hook is
     /// (+0xB0) and the winch's `Length`, m (+0xC0). Set for a pickup
     /// ([`pick_up`](Self::pick_up)); its height is then the hook's
@@ -89,6 +93,9 @@ pub struct HeliPilot {
     pub orbit: f32,
     pub cross_in: f32,
     pub run_fire: f32,
+    /// How long, in all, its delivery has held an unsteady load where it
+    /// would let a steady one go, s ([`UNSTEADY_HOLD`], invented).
+    held_unsteady: f32,
     /// Its idle (the task `HeliIdle`, [`HeliPilot::idle`]): which part of
     /// it (+0x0: moving, circling, hovering), the point it faces as it
     /// hovers (+0x20), how long it hovers yet (+0x90) and how long to its
@@ -141,7 +148,7 @@ pub const IDLE_NUDGE: f32 = 0.5;
 pub struct Slung {
     /// Where the load is. The 360 brings its winch over the point, not the
     /// load: +0xB0 is the winch's +0x1DC, its bone carried with the
-    /// helicopter (0x82198638). Not ported, see GAPS.
+    /// helicopter (0x82198638), here [`HeliPilot::winch`].
     pub at: Vec3,
     /// How far its underside hangs under the helicopter's origin as the
     /// pilot reckons it, m ([`slung_below`]).
@@ -149,8 +156,8 @@ pub struct Slung {
     /// It hangs steady under the winch: within 2 m of it across, and under
     /// 4 m/s against the helicopter (0x822BCDC8's flag 0x04: its place
     /// +0x3C off +0xB0, squared, under 0x820B7B6C's 4; its velocity +0x4C
-    /// less the pilot's +0x37C, squared, under 0x820BB2F0's 16). The alpha
-    /// always says it does, see GAPS.
+    /// less the pilot's +0x37C, squared, under 0x820BB2F0's 16): see
+    /// [`hangs_steady`].
     pub under: bool,
     /// How fast it goes, m/s (its object's velocity, 0x822AFA18 through
     /// the object's +0x4C).
@@ -159,6 +166,30 @@ pub struct Slung {
     /// 0x822BCDC8), for [`carry_scale`].
     pub mass: f32,
 }
+
+/// A slung load hangs steady within this of its winch across, m
+/// (0x820B7B6C: 4, squared).
+pub const STEADY_ACROSS: f32 = 2.0;
+/// ... and under this speed against the helicopter, m/s (0x820BB2F0: 16,
+/// squared).
+pub const STEADY_SPEED: f32 = 4.0;
+
+/// Whether a load at `load` going at `load_velocity` hangs steady under the
+/// winch at `winch` of a helicopter going at `velocity` (0x822BCDC8's flag
+/// 0x04, [`Slung::under`]): under [`STEADY_ACROSS`] off it across and under
+/// [`STEADY_SPEED`] against the helicopter. Inferred: the speed is of all
+/// three axes, and the load's place is its body's origin.
+pub fn hangs_steady(load: Vec3, winch: Vec3, load_velocity: Vec3, velocity: Vec3) -> bool {
+    (load - winch).with_y(0.0).length_squared() < STEADY_ACROSS * STEADY_ACROSS
+        && (load_velocity - velocity).length_squared() < STEADY_SPEED * STEADY_SPEED
+}
+
+/// How long in all a careful delivery holds an unsteady load where it
+/// would let a steady one go (winch within 2 m, underside within the drop
+/// height) before it lets it go anyway, s. INVENTED: the 360 holds it until
+/// steady, but here a load that grounds behind the winch may never be (see
+/// the delivery gap note, docs/fidelity/gaps/helicopter-delivery.md).
+pub const UNSTEADY_HOLD: f32 = 4.0;
 
 /// Of a slung load's largest side, the share the pilot reckons it hangs
 /// under its cable's end (0x822BCDC8 with 0x820CAF1C: 0.75).
@@ -403,11 +434,13 @@ impl HeliPilot {
             carry: 1.0,
             airborne: false,
             load: None,
+            winch: None,
             cable: None,
             attack_part: 0,
             orbit: 0.0,
             cross_in: 0.0,
             run_fire: 0.0,
+            held_unsteady: 0.0,
             idle_part: IdlePart::Move,
             idle_point: Vec3::ZERO,
             hover_left: 0.0,
@@ -598,7 +631,7 @@ impl HeliPilot {
 
     /// As [`fly_to`](Self::fly_to), with the level offset measured from
     /// `from` instead of its own middle: 0x822D39F0's last flag, set by
-    /// the delivery so its load, not the helicopter, comes over the point
+    /// the delivery so its winch, not its middle, comes over the point
     /// (the 360 takes the offset from its winch's x and z, +0xB0 and +0xB8
     /// of the mind's record; its height is still its own).
     pub fn fly_to_from(
@@ -654,16 +687,33 @@ impl HeliPilot {
     /// Delivers its load to `target` (the task `HeliDeliver`, 0x822AFA18,
     /// for the scripts' `Ai.Deliver`, request 0x1A whose goal bit 40 only
     /// it gives): over `half_wide` (0x2C0, half its wider side) away
-    /// across, it flies round things to the point; within 2 m across and
-    /// its load's underside within `drop` m over the ground (the order's
-    /// value, 0.5 when none, 0x822DC468), it lets go (`true`; the message
-    /// 0xB422F25E) and hovers its `MinAltitude` up; else it comes down
+    /// across, it flies round things to the point; within 2 m across, its
+    /// load hanging steady ([`Slung::under`]) and its underside within
+    /// `drop` m over the ground (the order's value, 0.5 when none,
+    /// 0x822DC468), it lets go (`true`; the message 0xB422F25E) and hovers
+    /// its `MinAltitude` up; else it comes down
     /// onto the point. With nothing slung it flies on 1000 m ahead the
     /// way it heads (0x822AF900). The task never ends of itself. The flags
     /// it hands on (0x822AFE9C, 0x822AFF58): flying round to the point,
     /// facing its way and not held over the ground (r6 1, r7 0); coming
-    /// in, not facing and measured from its load (r6 0, r7 1,
-    /// [`fly_to_from`](Self::fly_to_from)).
+    /// in, not facing and measured from its winch (r6 0, r7 1,
+    /// [`fly_to_from`](Self::fly_to_from)). Its distances across are its
+    /// winch's ([`HeliPilot::winch`]), else its load's. INVENTED for the
+    /// release's 2 m: which position 0x822AFA18 measures there is not
+    /// proven, so a load up to 2 m off the winch may go further than 2 m
+    /// from the point (see the delivery gap note). An unsteady load it holds over the point
+    /// until it is steady, or (invented) until it has held it there,
+    /// unsteady, [`UNSTEADY_HOLD`] s in all: the count is kept while it
+    /// drifts out of place and back, and starts again with nothing slung.
+    ///
+    /// INVENTED: coming in (and, careless, within [`CARELESS_NEAR`] m) it
+    /// holds the heading it has. Its fly call sends no turn there, and a
+    /// message holds until the next, so the last turn of flying round could
+    /// spin it until it let go (reproduced in synthetic starts near the
+    /// point; not confirmed as what was seen in play). The 360
+    /// sends this hold in its pickup's same place (0x822AFF88) and in its
+    /// hover (0x822D35A0); whether `HeliDeliver` sends one, or lets its
+    /// sticks go first, is not traced.
     ///
     /// `careless` (the order's flag, `Ai.Deliver`'s sixth value, the
     /// scripts' `bCareless`; 0x822DC468 sets the goal's +0x3C by it) drops
@@ -680,6 +730,7 @@ impl HeliPilot {
         dt: f32,
     ) -> (PilotStick, bool) {
         let Some(load) = self.load else {
+            self.held_unsteady = 0.0;
             let ahead = Vec3::new(self.heading.sin(), 0.0, self.heading.cos());
             let away = self.at + ahead * 1000.0;
             let stick = self.fly_round_to(away, 1.0, true, true, size, world, dt);
@@ -688,17 +739,24 @@ impl HeliPilot {
         if careless {
             return self.deliver_careless(target, load, size, world, dt);
         }
-        let across = (target - load.at).with_y(0.0).length();
+        let from = self.winch.unwrap_or(load.at);
+        let across = (target - from).with_y(0.0).length();
         if across > half_wide {
             self.face = self.heading;
             let stick = self.fly_round_to(target, 1.0, true, false, size, world, dt);
             return (stick, false);
         }
-        if load.under && across <= 2.0 && self.clearance <= drop {
-            let stick = self.hover(self.tuning.min_altitude, true);
-            return (stick, true);
+        if across <= 2.0 && self.clearance <= drop {
+            if load.under || self.held_unsteady >= UNSTEADY_HOLD {
+                self.held_unsteady = 0.0;
+                let stick = self.hover(self.tuning.min_altitude, true);
+                return (stick, true);
+            }
+            self.held_unsteady += dt;
         }
-        (self.fly_to_from(target, 1.0, false, load.at), false)
+        self.fly_to_from(target, 1.0, false, from);
+        self.hold_heading(self.heading);
+        (self.stick, false)
     }
 
     /// Picks up what lies with its middle at `aim` (the task
@@ -767,7 +825,11 @@ impl HeliPilot {
         let to = (target - self.at).with_y(0.0);
         let left = to.length();
         let stick = if left <= CARELESS_NEAR {
-            self.fly_to(target, 1.0, false)
+            self.fly_to(target, 1.0, false);
+            // As coming in to a careful drop: the yaw left from turning
+            // would spin it (invented, see [`deliver`](Self::deliver)).
+            self.hold_heading(self.heading);
+            self.stick
         } else {
             let ahead = (left * CARELESS_SHARE).min(CARELESS_AHEAD);
             let aim = self.at + to / left * ahead;
@@ -1613,7 +1675,7 @@ mod tests {
         assert!(!gone && stick.ahead > 0.9, "{stick:?}");
     }
 
-    // Coming in to drop (0x822AFF58), it lines its load up over the point,
+    // Coming in to drop (0x822AFF58) with no winch, it lines its load up,
     // not itself: with its load hung 3 m to its side over the point, it
     // holds there instead of sliding across.
     #[test]
@@ -1641,6 +1703,169 @@ mod tests {
             "{stick:?}"
         );
         assert!(stick.lift < 0.0, "it comes down: {stick:?}");
+    }
+
+    // 0x822BCDC8's flag 0x04: under 2 m off the winch across, whatever the
+    // height, and under 4 m/s against the helicopter on any axis.
+    #[test]
+    fn a_load_hangs_steady_within_2_m_and_under_4_m_a_second() {
+        let winch = Vec3::new(10.0, 30.0, -5.0);
+        let going = Vec3::new(20.0, 1.0, 0.0);
+        let steady =
+            |off: Vec3, against: Vec3| hangs_steady(winch + off, winch, going + against, going);
+        assert!(steady(Vec3::new(0.0, -7.0, 0.0), Vec3::ZERO));
+        assert!(steady(Vec3::new(1.99, -7.0, 0.0), Vec3::ZERO));
+        assert!(!steady(Vec3::new(2.01, -7.0, 0.0), Vec3::ZERO));
+        // Across is both level axes together.
+        assert!(!steady(Vec3::new(1.5, -7.0, 1.5), Vec3::ZERO));
+        for axis in [Vec3::X, Vec3::NEG_Y, Vec3::Z] {
+            assert!(steady(Vec3::ZERO, axis * 3.99), "{axis}");
+            assert!(!steady(Vec3::ZERO, axis * 4.01), "{axis}");
+        }
+    }
+
+    // On a cable it lets go by where its winch is, not its load (invented,
+    // the 360's measured point is not proven), and only while the load
+    // hangs steady; unsteady, it holds over the point.
+    #[test]
+    fn it_brings_its_winch_over_and_holds_an_unsteady_load() {
+        let target = Vec3::ZERO;
+        let go = |winch_x: f32, load_x: f32, under: bool| {
+            let mut p = pilot();
+            p.winch = Some(Vec3::new(winch_x, 5.0, 0.0));
+            p.load = Some(Slung {
+                at: Vec3::new(load_x, 0.3, 0.0),
+                below: 5.0,
+                under,
+                velocity: Vec3::ZERO,
+                mass: 150.0,
+            });
+            p.sense(
+                Vec3::new(winch_x, 5.3, 0.0),
+                Quat::IDENTITY,
+                Vec3::ZERO,
+                Some(0.0),
+                1.0 / 60.0,
+            );
+            p.deliver(target, 0.5, false, 6.0, (3.0, 12.0), &mut Open, 1.0 / 60.0)
+        };
+        // Steady over the point.
+        assert!(go(0.0, 0.0, true).1);
+        assert!(go(1.9, 3.5, true).1);
+        assert!(!go(2.1, 0.5, true).1);
+        let (stick, gone) = go(0.0, 0.0, false);
+        assert!(!gone);
+        assert!(
+            stick.right.abs() < 1e-3 && stick.ahead.abs() < 1e-3,
+            "{stick:?}"
+        );
+    }
+
+    // Invented: the load beside the point and the winch over it, as one
+    // VzaCon001 trial dropped it (load 2.2 m across, winch 0.3 m). The load
+    // is 1.9 m off the winch, so it hangs steady and is let go.
+    #[test]
+    fn a_load_beside_the_point_is_let_go_with_the_winch_over_it() {
+        let winch = Vec3::new(0.3, 5.0, 0.0);
+        let load = Vec3::new(2.2, 0.3, 0.0);
+        let mut p = pilot();
+        p.winch = Some(winch);
+        p.load = Some(Slung {
+            at: load,
+            below: 5.0,
+            under: hangs_steady(load, winch, Vec3::ZERO, Vec3::ZERO),
+            velocity: Vec3::ZERO,
+            mass: 150.0,
+        });
+        p.sense(
+            Vec3::new(0.3, 5.3, 0.0),
+            Quat::IDENTITY,
+            Vec3::ZERO,
+            Some(0.0),
+            1.0 / 60.0,
+        );
+        let (_, gone) = p.deliver(
+            Vec3::ZERO,
+            0.5,
+            false,
+            6.0,
+            (3.0, 12.0),
+            &mut Open,
+            1.0 / 60.0,
+        );
+        assert!(gone);
+    }
+
+    // Invented: an unsteady load is let go once it has been held in place
+    // UNSTEADY_HOLD s in all, time out of place neither counting nor
+    // starting it again; nothing slung does.
+    #[test]
+    fn an_unsteady_load_is_held_only_so_long_in_all() {
+        let mut p = pilot();
+        let load = Slung {
+            at: Vec3::new(0.0, 0.3, 0.0),
+            below: 5.0,
+            under: false,
+            velocity: Vec3::ZERO,
+            mass: 150.0,
+        };
+        let think = |p: &mut HeliPilot, x: f32, load: Option<Slung>| {
+            p.load = load;
+            p.winch = Some(Vec3::new(x, 5.0, 0.0));
+            p.sense(
+                Vec3::new(x, 5.3, 0.0),
+                Quat::IDENTITY,
+                Vec3::ZERO,
+                Some(0.0),
+                0.5,
+            );
+            p.deliver(Vec3::ZERO, 0.5, false, 6.0, (3.0, 12.0), &mut Open, 0.5)
+                .1
+        };
+        // How many thinks in place until it lets go.
+        let thinks = |p: &mut HeliPilot| (1..100).find(|_| think(p, 0.0, Some(load)));
+        let all = (UNSTEADY_HOLD / 0.5) as usize + 1;
+        for _ in 0..3 {
+            assert!(!think(&mut p, 0.0, Some(load)));
+        }
+        for _ in 0..20 {
+            assert!(!think(&mut p, 3.0, Some(load)));
+        }
+        assert_eq!(thinks(&mut p), Some(all - 3));
+        // Having let go it starts again, as it does with nothing slung.
+        assert_eq!(thinks(&mut p), Some(all));
+        assert!(!think(&mut p, 0.0, Some(load)));
+        think(&mut p, 0.0, None);
+        assert_eq!(thinks(&mut p), Some(all));
+    }
+
+    // Coming in careful, or within 10 m careless, its fly call sends no
+    // turn, so a turn left from flying round must not stay set.
+    #[test]
+    fn coming_in_it_does_not_keep_an_old_turn() {
+        for careless in [false, true] {
+            let mut p = pilot();
+            p.load = Some(Slung {
+                at: Vec3::new(0.0, 5.0, -3.0),
+                below: 5.0,
+                under: true,
+                velocity: Vec3::new(5.0, 0.0, 0.0),
+                mass: 150.0,
+            });
+            let at = Vec3::new(0.0, 10.0, -3.0);
+            p.sense(at, Quat::IDENTITY, Vec3::ZERO, Some(0.0), 1.0 / 60.0);
+            p.stick.yaw = -0.75;
+            let (stick, _) = p.deliver(
+                Vec3::ZERO,
+                0.5,
+                careless,
+                6.0,
+                (3.0, 12.0),
+                &mut Open,
+                1.0 / 60.0,
+            );
+            assert_eq!(stick.yaw, 0.0, "careless {careless}: {stick:?}");
+        }
     }
 
     // A careless delivery (0x822AFA18, the order's flag) lets go on the

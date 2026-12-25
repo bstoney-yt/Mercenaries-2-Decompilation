@@ -229,7 +229,10 @@ think, for a helicopter mind with a goal:
    - within 2 m, with the cable out (flag 4) and the load's hanging
      height at or under the point's: press the winch button twice
      (`Heli_PressWinch` 0x822D3238, action 0xB422F25E) to let go, and
-     settle at its cruise height (+0x58);
+     settle at its cruise height (+0x58). Which position the 2 m is
+     measured from is not recorded (see [the delivery gap note](gaps/helicopter-delivery.md)). The port reads
+     flag 0x04 as the load hanging steady, not the cable out; the two
+     readings are still to be settled;
    - otherwise hover over the point (`Heli_HoverAt` 0x822D39F0).
 4. **Drop on the move** (+0x3C set, the careless drop):
    - aim at a point ahead: 0.75 × the distance left, at most **50 m**;
@@ -241,6 +244,11 @@ think, for a helicopter mind with a goal:
      within **5 m**; or when it is heading at the point, under **20 m**
      above it, within **30 m** across the ground, and the predicted
      landing is within **15 m**.
+
+**Turning as it comes in.** The port's hover drop holds its heading once
+within its arrival radius, and the drop on the move within 10 m
+(**Invented**, 2026-12-24: without it the last turn stays set and it
+spins; [gap note](gaps/helicopter-delivery.md)). Whether `HeliDeliver` sends a yaw there is not traced.
 
 **Pickup** (`TaskHeliPickup_Think` 0x822AFF88, re-read in round 65).
 Traced:
@@ -456,7 +464,8 @@ slowing curve (0x822D3CB0, 0x822D40E0).
 every bomblet's speed is within 34..46 m/s and its tilt within
 25.5..34.5°, and they go round evenly (one per 36°, ± a third of that).
 Today's port reads it as 40 bomblets at 10 m/s. And a hover-drop test:
-the helicopter lets go only within 2 m of the point.
+the helicopter lets go only within 2 m of the point (measured from which
+position is not recorded; the port takes its winch, invented).
 
 ## Function index
 
