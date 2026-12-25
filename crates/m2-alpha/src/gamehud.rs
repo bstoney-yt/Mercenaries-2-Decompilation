@@ -874,7 +874,7 @@ pub struct HudState {
     /// (grenades, C4 or mines), or the smoke a support call handed her: the
     /// explosives box's count.
     pub grenades: u32,
-    /// That smoke's icon ([`crate::combat::Combat::explosive_shown`]).
+    /// That explosive's icon, where not the grenade's ([`crate::combat::Combat::explosive_shown`]).
     pub explosive_icon: Option<u32>,
     /// The label of the vehicle she is in.
     pub vehicle: Option<String>,
@@ -5674,7 +5674,7 @@ fn show_notice(lua: &Lua, told: &mut u32, notice: Option<&(u32, String)>) -> mlu
 /// `MrxGuiHudAmmoCountersNew.HandleExplosiveSwitchEvent` gives the box a
 /// weapon for a string here; from then its counter shows 3 s after each
 /// change and fades over 1 s (`_SetUpFadeBehavior`, `_ShowForDuration`).
-/// `icon`: the smoke's own; `None`, the grenade's.
+/// `icon`: the C4's, the mine's or the smoke's own; `None`, the grenade's.
 fn explosive_equipped(lua: &Lua, icon: Option<u32>) -> mlua::Result<Value> {
     let icon = icon.map_or_else(|| GRENADE_ICON.to_owned(), by_hash);
     table(
