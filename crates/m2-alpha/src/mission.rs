@@ -1618,6 +1618,8 @@ pub struct MissionLink {
     marked: HashMap<u32, Vec3>,
     /// The markers logged, by handle.
     markers_logged: HashSet<u32>,
+    /// The radar's blips as last logged.
+    blips_logged: BlipLog,
     /// Whether each object `ObjectIsVisible` events wait for was on
     /// screen at the last look, for the log.
     sighted: HashMap<u32, bool>,
@@ -1830,6 +1832,7 @@ impl MissionLink {
             ashore_for: 0.0,
             marked: HashMap::new(),
             markers_logged: HashSet::new(),
+            blips_logged: BlipLog::default(),
             sighted: HashMap::new(),
             saves: Vec::new(),
             stock_look: 0,
@@ -5684,6 +5687,14 @@ impl MissionLink {
             }
             crate::spans::time("scripts: markers", || {
                 follow_markers(game, mission, &mut self.marked, &mut self.markers_logged);
+                let w = mission.world().borrow();
+                let place = |g: u32| {
+                    let o = w.objects.get(&g)?;
+                    Some((o.name.clone(), Vec3::from(o.position)))
+                };
+                for line in (self.blips_logged).look(&w.hud.radar, place, game.focus(), STEP) {
+                    eprintln!("{line}");
+                }
             });
             if let Some(job) = &mut self.job {
                 for line in job.update(mission, game.focus(), STEP) {
@@ -6949,42 +6960,14 @@ impl MissionLink {
         let w = mission.world().borrow();
         let hud = &w.hud;
         let objectives = objective_texts(mission, hud);
-        let markers = hud
-            .markers
-            .iter()
-            .filter_map(|(handle, m)| {
-                let g = m.target?;
-                let o = w.objects.get(&g)?;
-                let at = self
-                    .marked
-                    .get(&g)
-                    .copied()
-                    .unwrap_or_else(|| Vec3::from(o.position));
-                Some(MarkerView {
-                    at: at + Vec3::Y * m.height,
-                    icon: m.icon.clone(),
-                    colour: m.colour,
-                    near: m.near,
-                    far: m.far,
-                    flat: m.flat,
-                    size: m.size,
-                    edge: m.edge,
-                    group: m.group.clone(),
-                    pulse: hud.pulses.get(handle).copied(),
-                })
-            })
-            .collect();
-        let models = self.marker_models(&w);
-        let radar = radar_views(mission.lua(), &hud.radar, |g| {
+        let place = |g: u32| {
             let o = w.objects.get(&g)?;
-            Some((
-                self.marked
-                    .get(&g)
-                    .copied()
-                    .unwrap_or_else(|| Vec3::from(o.position)),
-                o.yaw,
-            ))
-        });
+            let at = self.marked.get(&g).copied();
+            Some((at.unwrap_or_else(|| Vec3::from(o.position)), o.yaw))
+        };
+        let markers = marker_views(hud, place);
+        let models = self.marker_models(&w);
+        let radar = radar_views(mission.lua(), &hud.radar, place);
         MissionView {
             status: None,
             black: mission.black(),
@@ -7363,6 +7346,33 @@ fn radar_regions(lua: &mlua::Lua) -> Vec<RadarRegion> {
         .collect();
     out.sort_by(|a, b| a.name.cmp(&b.name));
     out
+}
+
+/// The markers the scripts have up as the HUD shows them: each over its
+/// target's place (`place`). One whose target isn't in the world is kept
+/// and shows once it is.
+fn marker_views(
+    hud: &m2_game::hud::Hud,
+    place: impl Fn(u32) -> Option<(Vec3, f32)>,
+) -> Vec<MarkerView> {
+    hud.markers
+        .iter()
+        .filter_map(|(handle, m)| {
+            let (at, _) = place(m.target?)?;
+            Some(MarkerView {
+                at: at + Vec3::Y * m.height,
+                icon: m.icon.clone(),
+                colour: m.colour,
+                near: m.near,
+                far: m.far,
+                flat: m.flat,
+                size: m.size,
+                edge: m.edge,
+                group: m.group.clone(),
+                pulse: hud.pulses.get(handle).copied(),
+            })
+        })
+        .collect()
 }
 
 /// The radar's blips `radar` as the minimap shows them: each at its
@@ -9398,6 +9408,68 @@ fn follow_markers(
                 }
             );
         }
+    }
+}
+
+/// The radar's blips on an object as last logged: each one's target,
+/// whether that was in the world, and the seconds it has been up. For
+/// play checks: which object the scripts blip, whether there was anything
+/// to put the blip on, and for how long.
+#[derive(Debug, Default)]
+struct BlipLog(HashMap<String, (u32, bool, f32)>);
+
+impl BlipLog {
+    /// `dt` on, with `radar` up and her at `her`: a line for each blip
+    /// put up, whose target has come into the world, or taken off.
+    /// `place` gives an object's name and place, if it is in the world.
+    fn look(
+        &mut self,
+        radar: &std::collections::BTreeMap<String, m2_game::hud::Blip>,
+        place: impl Fn(u32) -> Option<(String, Vec3)>,
+        her: Vec3,
+        dt: f32,
+    ) -> Vec<String> {
+        let mut lines = Vec::new();
+        self.0.retain(|name, (target, _, up)| {
+            let on = radar.get(name).is_some_and(|b| b.target == Some(*target));
+            if !on {
+                lines.push(format!(
+                    "mission: radar blip {name:?} on {target:#x} off after {up:.1} s"
+                ));
+            }
+            *up += dt;
+            on
+        });
+        lines.sort_unstable();
+        for (name, b) in radar {
+            let Some(g) = b.target else { continue };
+            let known = self.0.get(name).map(|k| k.1);
+            if known == Some(true) {
+                continue;
+            }
+            let at = place(g);
+            match &at {
+                Some((object, at)) => lines.push(format!(
+                    "mission: radar blip {name:?} on {object:?} ({g:#x}) {} at {at:.1}, {:.0} m \
+                     from her, kept on the rim {}",
+                    if known.is_none() {
+                        "put up"
+                    } else {
+                        "now has its object,"
+                    },
+                    at.with_y(0.0).distance(her.with_y(0.0)),
+                    b.sticky
+                )),
+                None if known.is_none() => lines.push(format!(
+                    "mission: radar blip {name:?} put up on {g:#x}, which isn't in the world yet: \
+                     shown once it is"
+                )),
+                None => {}
+            }
+            let entry = self.0.entry(name.clone()).or_insert((g, false, 0.0));
+            entry.1 = at.is_some();
+        }
+        lines
     }
 }
 
@@ -12932,6 +13004,71 @@ mod tests {
         );
         assert_eq!(explosive_end(false, false, true), ExplosiveEnd::Stands);
         assert_eq!(explosive_end(false, false, false), ExplosiveEnd::TakenAway);
+    }
+
+    // A contract that blips its trucks one at a time, then marks one (as
+    // OilCon002's scripts are logged to), with made-up trucks: each blip and
+    // the marker are kept while their truck isn't in the world, and show
+    // on it once it is; only the ones up are shown.
+    #[test]
+    fn a_blip_and_a_marker_put_up_before_their_truck_show_once_it_is_there() {
+        use m2_game::mission::{GameData, Mission};
+        let m = Mission::new(GameData::default(), "Mattias", [0.0; 3]).unwrap();
+        let run = |s: &str| m.lua().load(s).exec().unwrap();
+        run(r#"
+            Hud.Radar:AddObjective({ sName = "truck_4", uGuid = 0x71, nX = 0, nY = 0, nZ = 0 })
+            Hud.Radar:AddObjective({ sName = "truck_14", uGuid = 0x72, nX = 0, nY = 0, nZ = 0 })
+            Hud.Radar:RemoveObjective({ sName = "truck_4" })
+            __h = Marker.AddBlip(0x72, "HUD_objective_action", 32, 255, 200, 0, 255, 0,
+                5, 175, 32, "Test", false)"#);
+        let w = m.world().borrow();
+        let radar = |there: &[u32]| {
+            super::radar_views(m.lua(), &w.hud.radar, |g| {
+                there.contains(&g).then(|| (Vec3::X * g as f32, 0.0))
+            })
+        };
+        let marks = |there: &[u32]| {
+            super::marker_views(&w.hud, |g| {
+                there.contains(&g).then(|| (Vec3::X * g as f32, 0.0))
+            })
+        };
+        assert!(radar(&[]).is_empty() && marks(&[]).is_empty());
+        let up = radar(&[0x71, 0x72]);
+        assert_eq!(up.len(), 1);
+        assert_eq!(up[0].at, Vec3::X * 0x72 as f32);
+        let up = marks(&[0x71, 0x72]);
+        assert_eq!(up.len(), 1);
+        assert_eq!(up[0].at, Vec3::X * 0x72 as f32);
+    }
+
+    #[test]
+    fn the_log_follows_each_blip() {
+        use m2_game::mission::{GameData, Mission};
+        let m = Mission::new(GameData::default(), "Mattias", [0.0; 3]).unwrap();
+        let run = |s: &str| m.lua().load(s).exec().unwrap();
+        run(r#"Hud.Radar:AddObjective({ sName = "truck_4", uGuid = 0x71 })"#);
+        let mut log = super::BlipLog::default();
+        let mut look = |there: bool| {
+            let place = |_| there.then(|| ("Truck 1".to_owned(), Vec3::new(30.0, 5.0, 40.0)));
+            log.look(&m.world().borrow().hud.radar, place, Vec3::ZERO, 0.5)
+        };
+        let lines = look(false);
+        assert_eq!(lines.len(), 1);
+        assert!(
+            lines[0].contains("0x71, which isn't in the world yet"),
+            "{lines:?}"
+        );
+        assert!(look(false).is_empty(), "said once");
+        let lines = look(true);
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].contains("now has its object") && lines[0].contains("50 m from her"));
+        assert!(look(true).is_empty(), "said once");
+        run(r#"Hud.Radar:RemoveObjective({ sName = "truck_4" })"#);
+        assert_eq!(
+            look(true),
+            [r#"mission: radar blip "truck_4" on 0x71 off after 1.5 s"#]
+        );
+        assert!(look(true).is_empty());
     }
 
     /// A Retry unloads the contract's layer and loads it again: its

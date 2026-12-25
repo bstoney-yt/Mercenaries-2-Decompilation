@@ -1889,6 +1889,27 @@ impl TrafficPoint {
     }
 }
 
+/// The patrol order a layer gives a car or a tank it places: the entity's
+/// own `AiPatrol` record, as a boat's (a [`TrafficPoint`] that is
+/// `placed`). The vehicle itself is put out by the layers or the scripts;
+/// this only says where it drives.
+///
+/// From the 360 code: a mind takes its patrol from the `AiPatrol` store
+/// (0x83652584, `Goals_SetPatrol` 0x822D0AD0;
+/// docs/fidelity/ai-vehicle-following.md). Inferred: a car's or a tank's
+/// record is used as a boat's is; the read on a vehicle's own entity isn't
+/// traced. From samples: PmcCon003's `PMC003_AMX_01`, an
+/// `AMX30 Elite (Driver)`, carries one.
+#[derive(Clone, Debug, PartialEq)]
+pub struct VehiclePatrol {
+    /// The path entity it names (0: none, its own `Path` then).
+    pub path: u32,
+    /// Its path in the world; empty when none was found.
+    pub route: Vec<Vec3>,
+    /// Its `Haste`.
+    pub haste: f32,
+}
+
 /// A person a layer places: a soldier at a post or on a patrol route,
 /// from the `PopulationSimpleSpawner`, `Ai` and `AiPatrol` components.
 #[derive(Clone, Debug, PartialEq)]
@@ -2047,6 +2068,9 @@ pub struct WorldIndex {
     /// Spawners of vehicles the layers place (`PointTraffic_*`,
     /// `PathSpawner_*`).
     pub traffic: Vec<TrafficPoint>,
+    /// The patrol orders of the cars and tanks the layers place
+    /// ([`VehiclePatrol`]), by entity.
+    pub vehicle_patrols: HashMap<u32, VehiclePatrol>,
     /// The road network: every `Road` the layers place, with its path.
     pub roads: Vec<Road>,
     /// Where roads meet (`RoadIntersection`).
@@ -2258,6 +2282,18 @@ struct Routes {
     placed: HashMap<u32, (Vec3, Quat)>,
 }
 
+impl Routes {
+    /// `entity`'s route in the world: the path entity its patrol names,
+    /// else its own path (a path spawner's), in that entity's space;
+    /// `points` reads a path asset's. `None` when there is neither.
+    fn route(&self, entity: u32, points: &mut impl FnMut(u32) -> Vec<Vec3>) -> Option<Vec<Vec3>> {
+        let owner = self.patrol_of.get(&entity).copied().unwrap_or(entity);
+        let &(at, q) = self.placed.get(&owner)?;
+        let &asset = self.path_of.get(&owner)?;
+        Some(points(asset).iter().map(|&p| at + q * p).collect())
+    }
+}
+
 fn rotation(q: [f32; 4]) -> Quat {
     let r = Quat::from_array(q);
     if r.is_finite() && r.length() > 0.5 {
@@ -2418,6 +2454,7 @@ impl WorldIndex {
                     &assets.templates,
                 );
                 world.add_traffic(&layer, e.name_hash, is_static, &assets.templates);
+                world.add_vehicle_patrols(&layer, &assets.templates);
             }
         }
         world.add_roads(source, &roads, &assets.templates);
@@ -2449,35 +2486,20 @@ impl WorldIndex {
                 })
                 .clone()
         };
-        // A spawner's route: the path entity its patrol names, else its
-        // own path, each in its entity's space.
         for point in &mut world.traffic {
-            let owner = routes
-                .patrol_of
-                .get(&point.entity)
-                .copied()
-                .unwrap_or(point.entity);
-            let (Some(&(at, q)), Some(&asset)) =
-                (routes.placed.get(&owner), routes.path_of.get(&owner))
-            else {
-                continue;
-            };
-            point.route = path_points(asset).iter().map(|&p| at + q * p).collect();
+            if let Some(route) = routes.route(point.entity, &mut path_points) {
+                point.route = route;
+            }
+        }
+        for (&entity, patrol) in &mut world.vehicle_patrols {
+            if let Some(route) = routes.route(entity, &mut path_points) {
+                patrol.route = route;
+            }
         }
         for spawn in &mut world.spawns {
-            // Its patrol's path entity, else its own path (a path
-            // spawner's).
-            let target = routes
-                .patrol_of
-                .get(&spawn.entity)
-                .copied()
-                .unwrap_or(spawn.entity);
-            let (Some(&(at, q)), Some(&asset)) =
-                (routes.placed.get(&target), routes.path_of.get(&target))
-            else {
-                continue;
-            };
-            spawn.route = path_points(asset).iter().map(|&p| at + q * p).collect();
+            if let Some(route) = routes.route(spawn.entity, &mut path_points) {
+                spawn.route = route;
+            }
         }
         Ok(world)
     }
@@ -3007,6 +3029,40 @@ impl WorldIndex {
                 route: Vec::new(),
                 haste: Some(haste),
             });
+        }
+    }
+
+    /// The cars and tanks a layer places with an `AiPatrol` of their own
+    /// ([`VehiclePatrol`]); a boat's is a [`TrafficPoint`]
+    /// ([`add_traffic`](Self::add_traffic)).
+    fn add_vehicle_patrols(&mut self, layer: &Layer<'_>, templates: &Templates) {
+        let Some(c) = layer.component("AiPatrol") else {
+            return;
+        };
+        let haste = crate::population::haste(c);
+        let placements = layer.placements();
+        let names = layer.names();
+        for (entity, r) in c.records().unwrap_or_default() {
+            let Some(p) = placements.get(&entity) else {
+                continue;
+            };
+            let stem = member_stem(names.get(&entity).copied().unwrap_or(""));
+            let kind = entity_template(templates, stem, p.parent).and_then(|(_, t)| t.vehicle);
+            if !matches!(kind, Some(VehicleKind::Car | VehicleKind::Tank)) {
+                continue;
+            }
+            let at = crate::population::PATROL_PATH_AT;
+            let path =
+                (r.get(at..at + 4)).map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+            let haste = haste.get(&entity).copied();
+            self.vehicle_patrols.insert(
+                entity,
+                VehiclePatrol {
+                    path,
+                    route: Vec::new(),
+                    haste: haste.unwrap_or(crate::path_move::PATROL_HASTE),
+                },
+            );
         }
     }
 
@@ -5299,6 +5355,113 @@ mod road_tests {
         assert!(roads.near(-2.0, 0.0, ROAD_CLEAR));
         assert!(!roads.near(50.0, 5.0, ROAD_CLEAR));
         assert!(!roads.near(110.0, 0.0, ROAD_CLEAR));
+    }
+}
+
+#[cfg(test)]
+mod vehicle_patrol_tests {
+    use super::*;
+    use m2_assets::layer::Component;
+
+    /// A component's table of `count` records, `data`.
+    fn component<'a>(name: &'a str, count: u32, data: &'a [u8]) -> Component<'a> {
+        Component {
+            name,
+            hash: m2_assets::name_hash(name),
+            version: 1,
+            count,
+            flags: 0,
+            record_size: 0,
+            fields: Vec::new(),
+            data,
+            grouped: false,
+        }
+    }
+
+    // A made-up layer, as a contract's trucks would be placed: a truck, a
+    // boat and a soldier, each with an `AiPatrol` naming the same path
+    // entity, and a truck without one. The truck's order is kept with its
+    // path in the world; the boat's stays the traffic's and the soldier's
+    // his spawn's.
+    #[test]
+    fn a_placed_trucks_own_patrol_is_its_order() {
+        const TRUCK: u32 = 0x100;
+        const BOAT: u32 = 0x101;
+        const SOLDIER: u32 = 0x102;
+        const PARKED: u32 = 0x103;
+        const PATH: u32 = 0x200;
+        let ids = |n: u32| TEMPLATE_BIT | n;
+        let mut transforms = Vec::new();
+        for (id, x, parent) in [
+            (TRUCK, 5.0f32, ids(1)),
+            (BOAT, 6.0, ids(2)),
+            (SOLDIER, 7.0, ids(3)),
+            (PARKED, 8.0, ids(1)),
+            (PATH, 100.0, 0),
+        ] {
+            transforms.extend(id.to_le_bytes());
+            for v in [x, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0] {
+                transforms.extend(v.to_le_bytes());
+            }
+            transforms.extend(parent.to_le_bytes());
+            transforms.extend(0u16.to_le_bytes());
+        }
+        let mut patrols = Vec::new();
+        for id in [TRUCK, BOAT, SOLDIER] {
+            for w in [id, 0, 0, PATH, 0.3f32.to_bits(), 0, 0] {
+                patrols.extend(w.to_le_bytes());
+            }
+        }
+        let path: Vec<u8> = [PATH, 0xabc].iter().flat_map(|w| w.to_le_bytes()).collect();
+        let layer = Layer {
+            header: [0; 2],
+            enums: &[],
+            components: vec![
+                component("Transform", 5, &transforms),
+                component("AiPatrol", 3, &patrols),
+                component("Path", 1, &path),
+            ],
+            flgt: 0,
+            flags: &[],
+            uniq: &[],
+        };
+        let mut templates = Templates::default();
+        for (n, name, vehicle) in [
+            (1, "A Truck", Some(VehicleKind::Car)),
+            (2, "A Boat", Some(VehicleKind::Boat)),
+            (3, "A Soldier", None),
+        ] {
+            templates.names.insert(ids(n), name.to_owned());
+            templates.infos.insert(
+                ids(n),
+                TemplateInfo {
+                    model: None,
+                    vehicle,
+                    engine: None,
+                    person: vehicle.is_none(),
+                    human: vehicle.is_none(),
+                },
+            );
+        }
+        let mut world = WorldIndex::default();
+        let mut routes = Routes::default();
+        world.add_people(&layer, 1, &mut routes, false, &templates);
+        world.add_vehicle_patrols(&layer, &templates);
+        assert_eq!(world.vehicle_patrols.keys().collect::<Vec<_>>(), [&TRUCK]);
+        let order = &world.vehicle_patrols[&TRUCK];
+        assert_eq!((order.path, order.haste), (PATH, 0.3));
+        let route = routes.route(TRUCK, &mut |asset| {
+            assert_eq!(asset, 0xabc);
+            vec![Vec3::ZERO, Vec3::new(0.0, 0.0, 50.0)]
+        });
+        assert_eq!(
+            route,
+            Some(vec![
+                Vec3::new(100.0, 0.0, 0.0),
+                Vec3::new(100.0, 0.0, 50.0)
+            ])
+        );
+        assert_eq!(routes.route(PARKED, &mut |_| Vec::new()), None);
     }
 }
 
