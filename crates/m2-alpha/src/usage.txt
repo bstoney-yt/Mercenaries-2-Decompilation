@@ -57,7 +57,7 @@ m2-alpha [options]
                          started from it, PASS if as asked (the save read and
                          its hero up; a new game as the --hero), else FAIL
   --quit-check           the whole game: New Game, Quit to the front end and
-                         again, twice, then play, save and load that save;
+                         again, 4 times, then play, save and load that save;
                          PASS if it all stays in one window, else FAIL
   --save-check <slot>    with --screenshot --mission: 20 s in, saves to that
                          slot in the 360's record layout, reads it back and

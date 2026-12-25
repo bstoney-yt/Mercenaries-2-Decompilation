@@ -157,6 +157,7 @@ mod touch;
 mod touch_break;
 mod traffic;
 mod ui;
+mod unload;
 mod vehicle_round_check;
 mod walk_check;
 mod warmup;
@@ -15820,6 +15821,8 @@ struct Running {
     /// Play is to start again ([`App::start_again`]): the pause menu's
     /// Quit, or a load that starts the scripts again.
     again: Option<Again>,
+    /// The unloading that `again` leads to, watched.
+    unload: Option<unload::Unload>,
     /// The save play starts from once the front end is up
     /// ([`Once::start_save`]).
     start_save: Option<PathBuf>,
@@ -15952,8 +15955,9 @@ enum Again {
     Save(PathBuf),
 }
 
-/// `--quit-check`: play, Quit, the front end, play again and Quit once
-/// more, then play, save and load that save, all in the one window.
+/// `--quit-check`: play, Quit, the front end and play again, four Quits in
+/// all (the third hung on 2026-12-24, [`unload`]), then play, save and load
+/// that save, all in the one window.
 #[derive(Clone, Copy, Debug)]
 struct QuitCheck {
     /// Quits taken so far.
@@ -15979,7 +15983,7 @@ impl Default for QuitCheck {
 
 /// `--quit-check`'s Quits, and how long each step may take (both invented:
 /// a check's).
-const QUIT_CHECK_QUITS: u32 = 2;
+const QUIT_CHECK_QUITS: u32 = 4;
 const QUIT_CHECK_LIMIT: Duration = Duration::from_secs(240);
 
 impl App {
@@ -16024,15 +16028,21 @@ impl App {
             return;
         };
         let began = Instant::now();
+        let unload = old
+            .unload
+            .take()
+            .unwrap_or_else(|| unload::Unload::start("starting again"));
+        unload.step("letting the mouse go");
         old.set_mouse_look(false);
         self.quit_check = old.quit_check;
         let menus = old.flow.is_some();
-        let window = (Arc::clone(&old.window), old.display);
         // The world and the GPU go first: a window has one swap chain.
-        drop(old);
+        let window = old.let_go(&unload);
         let dropped = began.elapsed();
         self.once.again(what, menus);
-        match self.start(window) {
+        let started = unload.run("the new world starting", || self.start(window));
+        unload.finish();
+        match started {
             Ok(state) => {
                 eprintln!(
                     "start again: {what:?}: the old world gone in {dropped:.1?}, the new one \
@@ -16191,6 +16201,7 @@ impl App {
             cheat_code: cheats::CodeWatch::default(),
             cheat_typed: false,
             again: None,
+            unload: None,
             start_save: self.once.start_save.take(),
             quit_check: self.quit_check,
             sound_held: false,
@@ -16258,6 +16269,51 @@ impl App {
 }
 
 impl Running {
+    /// Play is to start again: [`App::start_again`] takes it up at the
+    /// window's next event. The unloading is watched from here on, so a
+    /// frame that never ends is seen too.
+    fn go_again(&mut self, what: Again) {
+        self.again = Some(what);
+        self.unload
+            .get_or_insert_with(|| unload::Unload::start("the last frame"));
+    }
+
+    /// Drops play a step at a time, each said in the log ([`unload`]), in
+    /// the order the fields stand in (the order it all went in before).
+    /// The window and how it is shown are kept.
+    fn let_go(self, unload: &unload::Unload) -> (Arc<Window>, display::Display) {
+        let Self {
+            window,
+            backend,
+            mut game,
+            mut audio,
+            coop,
+            pad,
+            display,
+            mut hud,
+            egui,
+            mission,
+            hijacks,
+            flow,
+            // Plain values: nothing to wait for.
+            ..
+        } = self;
+        unload.run("the renderer", || drop(backend));
+        unload.run("the streamed island and its loader", || {
+            drop(game.scene.world.take());
+        });
+        unload.run("the rest of the game", || drop(game));
+        unload.run("the sound's output", || audio.out.close());
+        unload.run("the rest of the sound", || drop(audio));
+        unload.run("co-op and the pad", || drop((coop, pad)));
+        hud.let_go(unload);
+        unload.run("the window's interface state", || drop((hud, egui)));
+        unload.run("the mission's scripts", || drop(mission));
+        unload.run("the hijack scripts", || drop(hijacks));
+        unload.run("the front end and movies", || drop(flow));
+        (window, display)
+    }
+
     fn set_mouse_look(&mut self, on: bool) {
         // winit has no grab on Android: the activity captures the pointer.
         #[cfg(target_os = "android")]
@@ -16409,7 +16465,7 @@ impl Running {
             if check.quits < QUIT_CHECK_QUITS {
                 check.quits += 1;
                 eprintln!("quit-check: in play; Quit {}", check.quits);
-                self.again = Some(Again::FrontEnd);
+                self.go_again(Again::FrontEnd);
                 return;
             }
             check.loading = true;
@@ -17202,7 +17258,7 @@ impl Running {
             // it; without, it closes.
             if self.flow.is_some() {
                 eprintln!("pause: Quit: back to the front end");
-                self.again = Some(Again::FrontEnd);
+                self.go_again(Again::FrontEnd);
             } else {
                 eprintln!("pause: Quit: the beta closes (it has no front end up)");
                 event_loop.exit();
@@ -17399,7 +17455,7 @@ impl Running {
                     "load: {} has the scripts' data: the game starts again from it",
                     path.display()
                 );
-                self.again = Some(Again::Save(path));
+                self.go_again(Again::Save(path));
             }
             Ok(mut s) => {
                 let pmc = s.pmc.take();
@@ -17777,7 +17833,7 @@ impl Running {
         {
             if self.flow.is_some() {
                 eprintln!("mission: the scripts leave play: back to the front end");
-                self.again = Some(Again::FrontEnd);
+                self.go_again(Again::FrontEnd);
             } else {
                 eprintln!("mission: the scripts leave play (no front end up: play goes on)");
             }
