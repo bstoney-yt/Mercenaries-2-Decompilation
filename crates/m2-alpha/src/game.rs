@@ -344,6 +344,10 @@ pub struct Game {
     /// The seat (its `SeatLink` name) she sat down in before she slid over
     /// to the one she has, until the scripts are told of it.
     pub slid_from: Option<u32>,
+    /// The seats (vehicle guid, `SeatLink` name) the scripts sat someone
+    /// of theirs in: a hijack leaves those to them
+    /// ([`Self::foes_get_out`]).
+    pub script_seats: HashSet<(u32, u32)>,
     /// The vehicle and turret ([`m2_engine::vehicle::VehicleSpec::aimers`])
     /// her seat aimed last frame; let go, it turns back to centre.
     pub aimed: Option<(usize, usize)>,
@@ -750,6 +754,7 @@ impl Game {
             slid_from: None,
             aimed: None,
             stow: None,
+            script_seats: Default::default(),
             boarding: None,
             exit_confirm: Default::default(),
             seat_locks: [true; 3],
@@ -4690,6 +4695,53 @@ impl Game {
         };
         let db = &world.index.template_db;
         let out = take_seat(&mut self.scene.vehicles[i])
+            .into_iter()
+            .map(|who| {
+                let model = db.get(&who).and_then(|t| t.model);
+                (who, model)
+            })
+            .collect();
+        put_out(
+            &mut self.scene.people,
+            &self.scene.riders,
+            &self.scene.vehicles[i],
+            &world.physics,
+            i,
+            out,
+            player.character.position,
+        );
+    }
+
+    /// She has hijacked vehicle `i`: the foes still in its other seats get
+    /// out ([`crate::ride::foes_aboard`]), as they do when she takes one by
+    /// the use key. The hijack's scripts see to its driver alone. Those the
+    /// scripts seated stay (invented: the script's own person would be left
+    /// aboard and a second one stand outside).
+    pub(crate) fn foes_get_out(&mut self, i: usize) {
+        let Some(v) = self.scene.vehicles.get_mut(i) else {
+            return;
+        };
+        let theirs = |seat| (v.guid).is_some_and(|g| self.script_seats.contains(&(g, seat)));
+        let seats: Vec<Option<u32>> =
+            crate::ride::foes_aboard(crate::ride::Ride::of(v), &self.scene.people)
+                .into_iter()
+                .filter(|&seat| !theirs(seat))
+                .map(Some)
+                .collect();
+        let out = crate::ride::empty_seats(&mut v.crew, &seats);
+        if out.is_empty() {
+            return;
+        }
+        eprintln!(
+            "hijack: {} foe(s) get out of the {}: {out:?}",
+            out.len(),
+            v.spec.label
+        );
+        let (Some(world), Some(player)) = (&self.scene.world, &self.scene.player) else {
+            return;
+        };
+        let db = &world.index.template_db;
+        let out = out
             .into_iter()
             .map(|who| {
                 let model = db.get(&who).and_then(|t| t.model);

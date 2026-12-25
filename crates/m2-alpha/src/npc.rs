@@ -9616,7 +9616,10 @@ impl People {
     /// A rider of template `template` (its own model `model`) put out of
     /// their seat at `at`: they stand there, in the looks their seat had
     /// (`outfit`), and run from `from` (invented: no car hijack in the
-    /// data says what a driver does). False when their kind isn't in.
+    /// data says what a driver does). One of a faction that fights her
+    /// fights her instead (inferred: from the 360 code their goal is only
+    /// `exit`, with her percept held, 0x822D8F10; out, they are a hostile
+    /// mind like any other). False when their kind isn't in.
     pub(crate) fn put_out(
         &mut self,
         template: &str,
@@ -9640,6 +9643,11 @@ impl People {
         );
         n.outfit = outfit.unwrap_or_else(|| self.dress_as(kind, template));
         n.put_out = true;
+        if let Some(f) = faction_of(template).filter(|f| self.fights_for(f)) {
+            n.faction = Some(f);
+            n.soldier = true;
+            n.gun = self.kinds[kind].gun;
+        }
         n.panic(from);
         self.npcs.push(n);
         true
@@ -17787,6 +17795,23 @@ pub(crate) mod tests {
         let far = her + Vec3::X * 400.0;
         people.update(&mut physics, &[], far, None, 1.0 / 60.0);
         assert!(people.npcs.is_empty());
+    }
+
+    // A foe put out of a vehicle she took fights her; he doesn't run.
+    #[test]
+    fn a_foe_put_out_stays_to_fight() {
+        let mut people = People::default();
+        people.add_kind(kind("VZ Heavy", true));
+        people.set_hostile(["Vza"].into_iter().collect());
+        let (door, her) = (Vec3::X * 2.0, Vec3::ZERO);
+        assert!(people.put_out("VZ Heavy", Some(1), None, door, her));
+        let n = &people.npcs[0];
+        assert!(n.soldier && n.put_out && !n.flees());
+        assert_eq!(n.faction, Some("Vza"));
+        // At peace with her he runs, as before.
+        people.set_hostile(Default::default());
+        assert!(people.put_out("VZ Heavy", Some(1), None, door, her));
+        assert!(!people.npcs[1].soldier && people.npcs[1].flees());
     }
 
     /// A wall `half` metres either way along x, 3 m high, at z.

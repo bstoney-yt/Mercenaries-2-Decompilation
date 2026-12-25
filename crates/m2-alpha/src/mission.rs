@@ -4502,6 +4502,12 @@ impl MissionLink {
         }
         let props = &game.scene.props;
         game.scene.prop_crews = mission.crews_aboard_of(|g| props.get(g).is_some());
+        game.script_seats = (self.vehicles.passengers.values())
+            .filter_map(|&(v, s)| match s {
+                Seated::Seat(seat) => Some((v, seat)),
+                _ => None,
+            })
+            .collect();
         lap.mark("scripts: crews aboard");
         // Out of their seats (a starter at her briefing spot), they stand
         // where the scripts have them; back in, they sit again.
@@ -8753,7 +8759,7 @@ pub(crate) fn bring_out(game: &mut Game, mission: &mut Mission, fleet: &mut Flee
     if let Some(i) = crate::orders::vehicle_index(&game.scene.vehicles, vehicle) {
         let crew = &mut game.scene.vehicles[i].crew;
         let his = |c: &(String, String)| match seat {
-            Some(s) => name_hash(&c.0) == s,
+            Some(s) => crate::hijack::seat_hash(&c.0) == s,
             None => drove && c.0.to_ascii_lowercase().contains("driver"),
         };
         if let Some(k) = crew.iter().position(his) {

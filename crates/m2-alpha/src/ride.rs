@@ -32,6 +32,7 @@
 
 use m2_engine::seats::{self, DriverRider, Role, SlideOver, VehicleSeats};
 
+use crate::hijack::seat_hash;
 use crate::npc::{People, faction_of};
 
 /// A vehicle's seats as she gets in and moves about them: its template's
@@ -54,7 +55,7 @@ impl<'a> Ride<'a> {
     pub fn rider(&self, name: u32) -> Option<&'a str> {
         self.crew
             .iter()
-            .find(|(seat, _)| m2_assets::name_hash(seat) == name)
+            .find(|(seat, _)| seat_hash(seat) == name)
             .map(|(_, who)| who.as_str())
     }
 
@@ -145,7 +146,7 @@ pub fn board(
         stayed: None,
     };
     if b.role == Role::Driver {
-        hostile_riders_get_out(ride, s, people, &mut b);
+        hostile_riders_get_out(ride, people, &mut b);
         return Some(b);
     }
     let driver = s
@@ -168,31 +169,40 @@ pub fn board(
         }
         SlideOver::Stay(why) => b.stayed = Some(why),
     }
-    hostile_riders_get_out(ride, s, people, &mut b);
+    hostile_riders_get_out(ride, people, &mut b);
     Some(b)
 }
 
-/// From the 360 code (`Mind_RefreshVehicleState` 0x822D8F10, each
-/// think): a passenger or a gunner (mind states 6 and 7) with a hostile
-/// boarder (0x822C2560) takes goal `exit` (0x1D) at priority 9.0 and holds
-/// the boarder's percept for 3 s. Here the riders of the other passengers'
-/// and gunners' seats of a faction that fights her are put out as she sits
-/// down (the crew keeps no minds; inferred: the 9.0 `exit` beats whatever
-/// else a rider holds, so they get out at once).
-fn hostile_riders_get_out(ride: Ride<'_>, s: &VehicleSeats, people: &People, b: &mut Boarding) {
-    for seat in &s.seats {
-        if Some(seat.name) == b.seat || b.out.contains(&Some(seat.name)) {
-            continue;
-        }
-        if seat.role() == Role::Driver {
-            continue;
-        }
-        let hostile = ride
-            .rider(seat.name)
-            .and_then(faction_of)
-            .is_some_and(|f| people.fights_for(f));
-        if hostile {
-            b.out.push(Some(seat.name));
+/// The seats (`SeatLink` names) of `ride` whose riders get out of it with
+/// her aboard: from the 360 code (`Mind_RefreshVehicleState` 0x822D8F10,
+/// each think), a passenger or a gunner (mind states 6 and 7) with a
+/// hostile boarder (0x822C2560) takes goal `exit` (0x1D) at priority 9.0
+/// and holds the boarder's percept for 3 s. Here those of a faction that
+/// fights her. Drivers aren't among them: whoever has the wheel is
+/// hijacked, not left to get out.
+pub fn foes_aboard(ride: Ride<'_>, people: &People) -> Vec<u32> {
+    ride.crew
+        .iter()
+        .filter(|(_, who)| faction_of(who).is_some_and(|f| people.fights_for(f)))
+        .map(|(seat, _)| (seat, seat_hash(seat)))
+        .filter(|&(seat, name)| {
+            !seat.to_ascii_lowercase().contains("driver")
+                && !ride
+                    .seating
+                    .and_then(|s| Some(&s.seats[s.seat(name)?]))
+                    .is_some_and(|s| s.role() == Role::Driver)
+        })
+        .map(|(_, name)| name)
+        .collect()
+}
+
+/// [`foes_aboard`], put out as she sits down (the crew keeps no minds;
+/// inferred: the 9.0 `exit` beats whatever else a rider holds, so they get
+/// out at once).
+fn hostile_riders_get_out(ride: Ride<'_>, people: &People, b: &mut Boarding) {
+    for seat in foes_aboard(ride, people) {
+        if Some(seat) != b.seat && !b.out.contains(&Some(seat)) {
+            b.out.push(Some(seat));
         }
     }
 }
@@ -218,7 +228,7 @@ pub fn boards_onto_deck(ride: Ride<'_>, entrance: Option<u32>) -> bool {
 pub fn empty_seats(crew: &mut Vec<(String, String)>, seats: &[Option<u32>]) -> Vec<String> {
     let goes = |seat: &str| {
         seats.iter().any(|s| match s {
-            Some(name) => m2_assets::name_hash(seat) == *name,
+            Some(name) => seat_hash(seat) == *name,
             None => seat.to_ascii_lowercase().contains("driver"),
         })
     };
@@ -434,6 +444,25 @@ mod tests {
         ]);
         let b = enter(&m151(), &mixed, "entrance_driver").unwrap();
         assert_eq!(b.out, [Some(name_hash("seat_driver"))]);
+    }
+
+    // OilCon002's bank truck: its gunner's seat has a name nobody knows,
+    // so the crew has it in hex. He is found in it and gets out.
+    #[test]
+    fn a_foe_in_a_seat_known_by_its_hash_gets_out_too() {
+        let mut s = m151();
+        s.seats[1].name = 0x47c8_bcd3;
+        let mut foes = crew(&[("seat_driver", "VZ Soldier"), ("47c8bcd3", "VZ Heavy")]);
+        let ride = Ride {
+            seating: Some(&s),
+            crew: &foes,
+        };
+        assert_eq!(ride.rider(0x47c8_bcd3), Some("VZ Heavy"));
+        assert_eq!(foes_aboard(ride, &hostile_vz()), [0x47c8_bcd3]);
+        let b = enter(&s, &foes, "entrance_driver").unwrap();
+        assert!(b.out.contains(&Some(0x47c8_bcd3)), "{:?}", b.out);
+        assert_eq!(empty_seats(&mut foes, &b.out).len(), 2);
+        assert!(foes.is_empty());
     }
 
     // A prisoner is stowed only in a seat no one holds (`Entrance_FreeSeat`
