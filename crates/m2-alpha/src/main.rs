@@ -55,6 +55,7 @@ mod autoplay;
 mod autoplay_check;
 mod beam_check;
 mod bench;
+mod bike_log;
 mod binoculars;
 mod blip;
 mod boarding;
