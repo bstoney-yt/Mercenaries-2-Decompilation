@@ -1349,6 +1349,8 @@ pub struct Throwable {
     /// ([`crate::physics::thrown_gravity`]); [`DEFAULT_GRAVITY_SCALE`]
     /// unless the record says.
     pub gravity_scale: f32,
+    /// Its `WeaponUI` record's `texture`: the HUD's icon for it.
+    pub icon: Option<u32>,
 }
 
 /// `WeaponThrown`'s `GravityScale` where a record has none (kit.md).
@@ -1950,6 +1952,7 @@ pub fn read(db: &Layer<'_>) -> Arms {
                         .float(r, name_hash("GravityScale"))
                         .filter(|g| g.is_finite() && *g > 0.0)
                         .unwrap_or(DEFAULT_GRAVITY_SCALE),
+                    icon: Parts::first(&ui, id, name_hash("texture")).filter(|&t| t != 0),
                 },
             ))
         })
@@ -2626,6 +2629,7 @@ mod tests {
             detonator_model: None,
             planted: None,
             gravity_scale: DEFAULT_GRAVITY_SCALE,
+            icon: None,
         };
         assert_eq!(t.speed_at(-90.0), 9.0);
         assert_eq!(t.speed_at(0.0), 13.0);

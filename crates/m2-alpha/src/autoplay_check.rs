@@ -326,6 +326,7 @@ fn call_again(
             method: "Smoke".into(),
             count: 1,
             free: true,
+            ..Default::default()
         }];
         let intent = auto.step(game, &marks, &[], &[], tick);
         step(game, intent)?;

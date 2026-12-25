@@ -140,6 +140,38 @@ o:SetCashCost(s:GetCashCost())
 return o:Commence() ~= false
 "#;
 
+/// The recruit item `key` needs who is not free now (`"Copter"`: the
+/// helicopter pilot, out on another delivery or resting after it), if any:
+/// the scripts then refuse the call (`Commence` answers false) and say so
+/// only in a `print`.
+///
+/// From the scripts: the support manager keeps each recruit's state in
+/// `_tRecruitStates`, by the name's hash (`MrxSupportManager.
+/// IsRecruitAvailable`). Inferred: `true` there means free, as the shop
+/// check has long set it so. Of any other state `IsRecruitAvailable`
+/// itself, which the scripts' menu greys by, is asked, and what it finds
+/// free is not named here. A recruit with no state counts as free.
+pub fn busy_recruit(lua: &Lua, key: &str) -> mlua::Result<Option<String>> {
+    let code = r#"
+local key = ...
+local d, m = rawget(_G, "MrxSupportData"), rawget(_G, "MrxSupportManager")
+local item = d and ((d.tSupportData or {})[key] or (d.tFreebieData or {})[key])
+local s = item and item.oSupport
+local who = s and s.GetRecruit and s:GetRecruit()
+local states = m and m._tRecruitStates
+if type(who) ~= "string" or type(states) ~= "table" then return nil end
+local state = states[String.GetHash(who)]
+if state == nil then state = states[who] end
+if state == nil or state == true then return nil end
+if type(m.IsRecruitAvailable) == "function" then
+    local ok, free = pcall(m.IsRecruitAvailable, who)
+    if ok and free then return nil end
+end
+return who
+"#;
+    lua.load(code).set_name("=busy recruit").call(key)
+}
+
 /// Who has joined her PMC, as the scripts hold it: the support
 /// catalogue's requirements (`MrxSupportData.tRequirementsObtained`:
 /// `Copter` for Ewan the helicopter pilot, `Mechanic` for Eva, `Pilot`
@@ -239,6 +271,57 @@ mod tests {
                 refused: 1,
             }
         );
+    }
+
+    /// The pilot out on a delivery keeps back what he flies, sold or given
+    /// free, and nothing else; free again, he keeps back nothing.
+    #[test]
+    fn a_recruit_out_on_a_call_is_named_for_the_items_that_need_them() {
+        let lua = Lua::new();
+        assert_eq!(busy_recruit(&lua, "crate").unwrap(), None, "no modules");
+        lua.load(
+            r#"
+            String = { GetHash = function(s) return "hash of " .. s end }
+            local function item(r)
+                return { oSupport = { GetRecruit = function() return r end } }
+            end
+            MrxSupportData = {
+                tSupportData = { mig = item("Pilot"), flare = item(nil) },
+                tFreebieData = { crate = item("Copter") },
+            }
+            MrxSupportManager = { _tRecruitStates = {
+                ["hash of Copter"] = { "out" }, ["hash of Pilot"] = true } }
+            "#,
+        )
+        .exec()
+        .unwrap();
+        let busy = |key: &str| busy_recruit(&lua, key).unwrap();
+        assert_eq!(busy("crate").as_deref(), Some("Copter"));
+        assert_eq!(
+            [busy("mig"), busy("flare"), busy("none")],
+            [None, None, None]
+        );
+        lua.load(r#"MrxSupportManager._tRecruitStates["hash of Copter"] = true"#)
+            .exec()
+            .unwrap();
+        assert_eq!(busy("crate"), None);
+        // Free by a state that is not `true`: the scripts' own answer holds.
+        lua.load(
+            r#"
+            local m = MrxSupportManager
+            m._tRecruitStates["hash of Copter"] = "ready"
+            function m.IsRecruitAvailable(who)
+                return m._tRecruitStates[String.GetHash(who)] == "ready"
+            end
+            "#,
+        )
+        .exec()
+        .unwrap();
+        assert_eq!(busy("crate"), None);
+        lua.load(r#"MrxSupportManager._tRecruitStates["hash of Copter"] = "out""#)
+            .exec()
+            .unwrap();
+        assert_eq!(busy("crate").as_deref(), Some("Copter"));
     }
 
     #[test]

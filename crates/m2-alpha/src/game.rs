@@ -4558,10 +4558,10 @@ impl Game {
             rifle: self.combat.rifle.name.clone(),
             second: self.combat.second,
             launcher: self.combat.launcher.name.clone(),
-            grenades: self.combat.explosive_left().1,
-            explosive: match self.combat.explosive {
-                0 => String::new(),
-                _ => self.combat.explosive_left().0.to_owned(),
+            grenades: self.combat.explosive_shown().1,
+            explosive: match self.combat.explosive_shown().0 {
+                "Grenade" => String::new(),
+                name => name.to_owned(),
             },
             // At an emplaced gun, its rounds.
             rounds: match (&self.combat.manned, self.combat.weapon) {

@@ -239,7 +239,7 @@ impl Kind {
 /// free ([`m2_game::support::SupportItem`]): the support menu lists them
 /// after her own [`Item`]s, and calling one in is the scripts' to carry
 /// out (they hand her its designator).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Stocked {
     /// Its key in the catalogue (`"clusterbomb"`).
     pub key: String,
@@ -249,6 +249,40 @@ pub struct Stocked {
     pub method: String,
     pub count: u32,
     pub free: bool,
+    /// The scripts hold no count for it (`AddFreebie` found "no quantity to
+    /// add"): `count` is then 1, only to keep it on the menu.
+    pub uncounted: bool,
+    /// `nCashCost` and `nFuelCost`, as the catalogue has them.
+    pub cash: u32,
+    pub fuel: u32,
+    /// The recruit it needs is out (`"Copter"`): the scripts will refuse it
+    /// ([`m2_game::support::busy_recruit`]).
+    pub busy: Option<String>,
+}
+
+/// The game's own "denied" line, in the red the scripts give it
+/// (`MrxSupport.DenialMessage`): all the message box says of a mark turned
+/// down where it lies.
+///
+/// Invented: that the reason is left out. The scripts hand
+/// `DenialMessage` a key for it ("basic", "medium", "jammer"), and how, or
+/// whether, they word that for the player has not been read; the key itself
+/// is no text for her, so it goes to the console only.
+pub const DENIED: &str = "[red][PDA.Support.denied.denied]";
+
+/// What the message box says of a support call refused before it starts,
+/// `what` the item's name and `busy` the recruit who is out.
+///
+/// Invented: that it is said, in the way of the scripts' own denials
+/// ([`DENIED`]). The port's scripts only `print` it ("Copter
+/// unavailable!", whose words are taken here); what the 360 shows is not
+/// known.
+pub fn refusal(what: &str, busy: Option<&str>) -> String {
+    let line = format!("{DENIED} {what}");
+    match busy {
+        Some(who) => format!("{line}: {who} unavailable"),
+        None => line,
+    }
 }
 
 /// How a designator the scripts hand her is aimed, rather than thrown.
@@ -453,6 +487,56 @@ pub struct WheelHud {
     pub size: f32,
 }
 
+/// A line of the support menu, as the HUD lists it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MenuLine {
+    pub name: String,
+    /// How it is called in (`"Smoke"`).
+    pub method: String,
+    /// How many she holds, where the scripts keep a count.
+    pub count: Option<u32>,
+    pub free: bool,
+    /// Its price in cash and what a call takes in fuel.
+    pub cash: u32,
+    pub fuel: u32,
+    /// The recruit it needs, while they are out.
+    pub busy: Option<String>,
+}
+
+impl MenuLine {
+    /// Its count, cost and how it is called in, as one line.
+    pub fn details(&self) -> String {
+        let mut parts = Vec::new();
+        parts.extend(self.count.map(|n| format!("x{n}")));
+        if self.free {
+            parts.push("FREE".to_owned());
+        } else {
+            parts.push(format!("${}", thousands(self.cash)));
+        }
+        if self.fuel > 0 {
+            parts.push(format!("{} fuel", thousands(self.fuel)));
+        }
+        if !self.method.is_empty() {
+            parts.push(self.method.clone());
+        }
+        parts.extend(self.busy.iter().map(|who| format!("{who} unavailable")));
+        parts.join("   ·   ")
+    }
+}
+
+/// `n` with a comma between its thousands.
+fn thousands(n: u32) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, d) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(d);
+    }
+    out
+}
+
 /// What the HUD shows of the support.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SupportHud {
@@ -461,6 +545,13 @@ pub struct SupportHud {
     pub item: Option<(String, String, u32, bool)>,
     /// The support menu is open.
     pub menu: bool,
+    /// The Satellite Guided Bomb is all she holds (how many, whether
+    /// free): the game's own support box shows it.
+    pub satellite_only: Option<(u32, bool)>,
+    /// The open menu's lines, and the one chosen, where the game's own box
+    /// does not show them ([`satellite_only`](Self::satellite_only)).
+    pub list: Vec<MenuLine>,
+    pub selected: usize,
     /// She holds the designator: its name.
     pub designator: Option<String>,
     /// Fire is held on the laser designator's spot (the laser is on).
@@ -541,6 +632,30 @@ pub struct Support {
 pub enum Entry<'a> {
     Own(Item),
     Stocked(&'a Stocked),
+}
+
+impl Entry<'_> {
+    /// As the menu lists it.
+    fn line(&self) -> MenuLine {
+        match self {
+            Entry::Own(i) => MenuLine {
+                name: i.kind.name().to_owned(),
+                method: i.kind.method().to_owned(),
+                count: Some(i.count),
+                free: i.free,
+                ..MenuLine::default()
+            },
+            Entry::Stocked(s) => MenuLine {
+                name: s.name.clone(),
+                method: s.method.clone(),
+                count: (!s.uncounted).then_some(s.count),
+                free: s.free,
+                cash: s.cash,
+                fuel: s.fuel,
+                busy: s.busy.clone(),
+            },
+        }
+    }
 }
 
 /// The wedge of the wheel the needle at `angle` (radians clockwise from
@@ -624,6 +739,25 @@ impl Support {
                     .map(Entry::Stocked),
             )
             .collect()
+    }
+
+    /// The scripts' items she holds now. The line chosen stays on its item
+    /// as others come and go (OilCon002 gives and takes back a delivery as
+    /// she enters and leaves a circle); its own item gone, on the line in
+    /// its place.
+    pub fn set_stock(&mut self, stock: Vec<Stocked>) {
+        let chosen = match self.chosen() {
+            Some(Entry::Stocked(s)) => Some(s.key.clone()),
+            _ => None,
+        };
+        self.stock = stock;
+        let entries = self.entries();
+        let at = chosen.and_then(|key| {
+            entries
+                .iter()
+                .position(|e| matches!(e, Entry::Stocked(s) if s.key == key))
+        });
+        self.selected = at.unwrap_or(self.selected.min(entries.len().saturating_sub(1)));
     }
 
     /// The menu's line chosen, if there are any.
@@ -1140,6 +1274,18 @@ impl Support {
             )),
             None => None,
         };
+        let entries = self.entries();
+        let satellite_only = match entries[..] {
+            [Entry::Own(i)] => Some((i.count, i.free)),
+            [Entry::Stocked(s)] if Kind::from_freebie(&s.key).is_some() => Some((s.count, s.free)),
+            _ => None,
+        };
+        let menu = self.phase == Phase::Menu;
+        let list: Vec<MenuLine> = if menu && satellite_only.is_none() {
+            entries.iter().map(Entry::line).collect()
+        } else {
+            Vec::new()
+        };
         let designator = match self.phase {
             Phase::Idle | Phase::Menu => None,
             Phase::Designating { aim, .. } => Some(aim.designator().to_owned()),
@@ -1152,7 +1298,10 @@ impl Support {
         };
         SupportHud {
             item,
-            menu: self.phase == Phase::Menu,
+            menu,
+            satellite_only,
+            selected: self.selected.min(list.len().saturating_sub(1)),
+            list,
             designator,
             lasing: matches!(
                 self.phase,
@@ -1663,6 +1812,7 @@ mod tests {
             method: "Satellite".into(),
             count: 1,
             free: true,
+            ..Stocked::default()
         });
         assert!(!s.fallback(Kind::SatelliteBomb, true, FALLBACK_AFTER * 2.0));
     }
@@ -1738,7 +1888,122 @@ mod tests {
             method: method.into(),
             count: 1,
             free: false,
+            ..Stocked::default()
         }
+    }
+
+    /// Every item she holds is listed with its name, count and cost, and
+    /// the line chosen keeps to its item as others are given and taken
+    /// back: what is picked is what is shown.
+    #[test]
+    fn the_open_menu_lists_every_item_as_they_are_given_and_taken_back() {
+        let her = Vec3::ZERO;
+        let mut posts = Vec::new();
+        let mut s = Support::default();
+        let bomb = Stocked {
+            count: 2,
+            cash: 75_000,
+            fuel: 220,
+            ..stocked("OC_ClusterBomb", "Smoke")
+        };
+        let post = Stocked {
+            free: true,
+            uncounted: true,
+            busy: Some("Copter".into()),
+            ..stocked("OilCon002_Delivery", "Smoke")
+        };
+        let crates = Stocked {
+            free: true,
+            ..stocked("OilCon002_OC", "Smoke")
+        };
+        s.set_stock(vec![bomb.clone(), crates.clone()]);
+        assert!(s.hud(0.0).list.is_empty(), "the menu is shut");
+        let menu = Call {
+            menu: true,
+            ..Call::default()
+        };
+        let down = Call {
+            menu_down: true,
+            ..Call::default()
+        };
+        let pick = Call {
+            use_pressed: true,
+            ..Call::default()
+        };
+        step(&mut s, menu, her, &mut posts);
+        step(&mut s, down, her, &mut posts);
+        let shown = |s: &Support| {
+            let hud = s.hud(0.0);
+            assert_eq!(hud.satellite_only, None);
+            let lines: Vec<String> = hud
+                .list
+                .iter()
+                .map(|l| format!("{} {}", l.name, l.details()))
+                .collect();
+            (lines, hud.selected)
+        };
+        let bomb_line = "OC_ClusterBomb x2   ·   $75,000   ·   220 fuel   ·   Smoke".to_owned();
+        let crates_line = "OilCon002_OC x1   ·   FREE   ·   Smoke".to_owned();
+        assert_eq!(shown(&s), (vec![bomb_line.clone(), crates_line.clone()], 1));
+        // Given one that sorts before the one chosen: still on hers.
+        s.set_stock(vec![bomb.clone(), post, crates.clone()]);
+        assert_eq!(
+            shown(&s),
+            (
+                vec![
+                    bomb_line,
+                    "OilCon002_Delivery FREE   ·   Smoke   ·   Copter unavailable".into(),
+                    crates_line.clone()
+                ],
+                2
+            )
+        );
+        // Taken back, and another with it.
+        s.set_stock(vec![crates.clone()]);
+        assert_eq!(shown(&s), (vec![crates_line], 0));
+        step(&mut s, pick, her, &mut posts);
+        assert_eq!(s.call_in.take().as_deref(), Some("OilCon002_OC"));
+        // The chosen one taken back: the line in its place.
+        s.set_stock(vec![bomb.clone(), crates]);
+        s.selected = 1;
+        s.set_stock(vec![bomb]);
+        assert_eq!(s.selected, 0);
+        s.set_stock(Vec::new());
+        assert_eq!(s.chosen(), None);
+    }
+
+    /// The Satellite Guided Bomb alone is the game's own box's to show,
+    /// whatever its name in the player's language; with anything else, the
+    /// list has it too.
+    #[test]
+    fn the_satellite_bomb_alone_is_left_to_the_games_own_box() {
+        let mut s = Support::default();
+        let bomb = Stocked {
+            name: "Bombe".into(),
+            free: true,
+            ..stocked("VzaCon01_SatBomb", "Satellite")
+        };
+        s.phase = Phase::Menu;
+        s.set_stock(vec![bomb.clone()]);
+        let hud = s.hud(0.0);
+        assert_eq!(hud.satellite_only, Some((1, true)));
+        assert!(hud.list.is_empty());
+        s.set_stock(vec![stocked("OC_ClusterBomb", "Smoke"), bomb]);
+        let hud = s.hud(0.0);
+        assert_eq!(hud.satellite_only, None);
+        assert_eq!(hud.list.len(), 2);
+    }
+
+    #[test]
+    fn a_refused_call_names_the_item_and_who_is_out() {
+        assert_eq!(
+            refusal("Listening Post", Some("Copter")),
+            "[red][PDA.Support.denied.denied] Listening Post: Copter unavailable"
+        );
+        assert_eq!(
+            refusal("Listening Post", None),
+            "[red][PDA.Support.denied.denied] Listening Post"
+        );
     }
 
     #[test]

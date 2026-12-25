@@ -135,6 +135,9 @@ pub struct MissionView {
     /// The same line with its key tokens (`[pda]`) as the scripts' text
     /// has them, for the game's own tutorial box to draw as glyphs.
     pub game_tutorial: Option<String>,
+    /// The last support call turned down, numbered: the line the HUD's
+    /// message box shows for it once ([`support::refusal`]).
+    pub support_notice: Option<(u32, String)>,
     /// The keys bound to those tokens (`("pda", "P")`), for the game's own
     /// HUD to name those its fonts have no picture for.
     pub key_names: Vec<(String, String)>,
@@ -1633,6 +1636,10 @@ pub struct MissionLink {
     homing_rounds: HashMap<u32, u32>,
     /// Her support stock by item key, as last looked at.
     stock_counts: Vec<(String, u32)>,
+    /// The last support call refused, for the HUD
+    /// ([`MissionView::support_notice`]), and the scripts' denials so far.
+    support_notice: Option<(u32, String)>,
+    denials: u32,
     /// Aimed designators' marks (guid, where) waiting to settle, and the
     /// scripts' time they do.
     aimed: Vec<(u32, Vec3, f64)>,
@@ -1830,6 +1837,8 @@ impl MissionLink {
             events_counted: 0,
             homing_rounds: HashMap::new(),
             stock_counts: Vec::new(),
+            support_notice: None,
+            denials: 0,
             aimed: Vec::new(),
             landed: HashSet::new(),
             resources: None,
@@ -5064,6 +5073,18 @@ impl MissionLink {
                 eprintln!(
                     "mission: she calls in {key}: {took} (she has cash {cash:.0}, fuel {fuel:.0}; it costs {cost:?})"
                 );
+                if !took {
+                    let busy = mission.busy_recruit(&key);
+                    let name = game
+                        .support
+                        .stock
+                        .iter()
+                        .find(|s| s.key == key)
+                        .map_or(key.as_str(), |s| s.name.as_str());
+                    let line = support::refusal(name, busy.as_deref());
+                    eprintln!("mission: the call is refused, she is told {line:?}");
+                    tell(&mut self.support_notice, line);
+                }
                 self.stock_look = 0;
             }
             // Her laser on: its target object on the beam's end, and the
@@ -5103,7 +5124,16 @@ impl MissionLink {
             }
             // Her stock, cash and fuel as the scripts hold them.
             if self.stock_look == 0 {
-                game.support.stock = crate::spans::time("scripts: stock", || stocked(mission));
+                let stock = crate::spans::time("scripts: stock", || stocked(mission));
+                game.support.set_stock(stock);
+                // A mark the scripts turned down once it lay there.
+                let (denials, silent) = support_denials(mission.lua());
+                if denials > self.denials
+                    && let Some(why) = silent
+                {
+                    tell_denied(&mut self.support_notice, &why);
+                }
+                self.denials = denials;
                 self.stock_counts = game
                     .support
                     .stock
@@ -5493,6 +5523,13 @@ impl MissionLink {
                             game.combat.grenades = (*rounds).min(combat::MAX_GRENADES);
                         } else if weapon.eq_ignore_ascii_case("C4") {
                             game.combat.charges = *rounds;
+                        } else if let Some(s) = game
+                            .combat
+                            .smoke
+                            .as_mut()
+                            .filter(|s| s.name.eq_ignore_ascii_case(weapon))
+                        {
+                            s.rounds = *rounds;
                         } else if weapon.eq_ignore_ascii_case(&game.combat.rifle.name)
                             && !weapon.eq_ignore_ascii_case(CARBINE)
                         {
@@ -6749,12 +6786,7 @@ impl MissionLink {
         let State::Running(mission) = &self.state else {
             return 0;
         };
-        mission
-            .lua()
-            .load(SUPPORT_DENIALS)
-            .set_name("=support denials")
-            .eval::<u32>()
-            .unwrap_or(0)
+        support_denials(mission.lua()).0
     }
 
     /// The names of the events the scripts wait for the game to post
@@ -6960,6 +6992,7 @@ impl MissionLink {
             cash: self.resources.map(|r| r.0),
             fuel: self.resources.map(|r| r.1),
             stock: self.stock_counts.clone(),
+            support_notice: self.support_notice.clone(),
             fanfare_waiting: (self.failed || self.completed.is_some())
                 && waiting_fanfare(mission.lua()).is_some(),
             fanfare_failed: self.failed,
@@ -7962,7 +7995,10 @@ fn player_target(g: u32, her: Option<u32>) -> Option<u32> {
 
 /// Counts the scripts' support denials ([`MissionLink::support_denials`]):
 /// wraps `MrxSupport.DenialMessage` once (the module's functions find it in
-/// the module's table, their environment) and returns the count.
+/// the module's table, their environment) and returns the count, then the
+/// last one's reason if the scripts showed nothing of it: their
+/// `DenialMessage` reaches the port only as a `print`, with no call to the
+/// HUD's message box (play test of 2026-12-24).
 const SUPPORT_DENIALS: &str = r#"
 local s = rawget(_G, "MrxSupport")
 if type(s) ~= "table" or type(s.DenialMessage) ~= "function" then return 0 end
@@ -7971,11 +8007,37 @@ if not rawget(s, "__m2_denials") then
     rawset(s, "__m2_denials", 0)
     s.DenialMessage = function(...)
         rawset(s, "__m2_denials", rawget(s, "__m2_denials") + 1)
-        return f(...)
+        local calls = rawget(_G, "__m2_hud_call_count")
+        local why = tostring((...) or "")
+        rawset(s, "__m2_denied", why)
+        local r = f(...)
+        if rawget(_G, "__m2_hud_call_count") ~= calls then rawset(s, "__m2_denied", nil) end
+        return r
     end
 end
-return rawget(s, "__m2_denials")
+return rawget(s, "__m2_denials"), rawget(s, "__m2_denied")
 "#;
+
+/// [`SUPPORT_DENIALS`]'s count and reason.
+fn support_denials(lua: &mlua::Lua) -> (u32, Option<String>) {
+    lua.load(SUPPORT_DENIALS)
+        .set_name("=support denials")
+        .eval()
+        .unwrap_or((0, None))
+}
+
+/// Puts `line` up as her next support notice ([`MissionView::support_notice`]).
+fn tell(notice: &mut Option<(u32, String)>, line: String) {
+    *notice = Some((notice.as_ref().map_or(1, |n| n.0 + 1), line));
+}
+
+/// Tells her a mark is turned down. `why` is the scripts' key for the
+/// reason ("basic"), not words for her: it is only logged
+/// ([`support::DENIED`]).
+fn tell_denied(notice: &mut Option<(u32, String)>, why: &str) {
+    eprintln!("mission: the scripts refuse her mark ({why:?}), and she is told so");
+    tell(notice, support::DENIED.to_owned());
+}
 
 const CONTRACT_DELIVERIES: &str = r#"
 local ps = rawget(_G, "MrxPlayState")
@@ -9361,12 +9423,17 @@ fn strike(game: &mut Game, c: &Command) {
             } else {
                 None
             };
+            game.combat.smoke = thrown.then(|| {
+                let t = game.scene.arms().and_then(|a| a.thrown(kind));
+                combat::Smoke::of(kind, t)
+            });
             let aimed = !thrown && game.support.equip(kind);
             eprintln!("mission: the scripts hand her a {kind} (thrown: {thrown}, aimed: {aimed})");
             game.combat.to_throw = thrown;
         }
         Command::RemoveDesignator { who } if *who == PLAYER => {
             game.combat.to_throw = false;
+            game.combat.smoke = None;
             game.support.unequip();
         }
         Command::DirectedEffect { what, at, .. } => {
@@ -9826,6 +9893,10 @@ fn stocked(m: &Mission) -> Vec<support::Stocked> {
                 .unwrap_or(0)
                 .max(u32::from(i.active)),
             free: i.free > 0 || i.active,
+            uncounted: i.stock <= 0 && i.free <= 0,
+            cash: i.cash.round() as u32,
+            fuel: i.fuel.round() as u32,
+            busy: m.busy_recruit(&i.key),
             key: i.key,
         })
         .collect()
@@ -13783,6 +13854,35 @@ mod tests {
         assert_eq!(count(&lua), 3);
         let said: Vec<String> = lua.load("return said").eval::<Vec<String>>().unwrap();
         assert_eq!(said, ["medium", "jammer", "medium"]);
+        // Shown nowhere by the scripts: the reason is there to tell her.
+        assert_eq!(support_denials(&lua), (3, Some("medium".to_owned())));
+        // One the scripts put in the message box themselves is not told
+        // a second time.
+        lua.load(
+            r#"
+            __m2_hud_call_count = 4
+            function show() __m2_hud_call_count = __m2_hud_call_count + 1 end
+            MrxSupport = { DenialMessage = show }
+            "#,
+        )
+        .exec()
+        .unwrap();
+        assert_eq!(support_denials(&lua), (0, None));
+        lua.load(r#"MrxSupport.DenialMessage("jammer")"#)
+            .exec()
+            .unwrap();
+        assert_eq!(support_denials(&lua), (1, None));
+    }
+
+    // The play test of 2026-12-24's OilCon002 marks were denied as "basic".
+    #[test]
+    fn a_denied_marks_reason_key_is_not_shown_to_her() {
+        let mut notice = None;
+        for (n, why) in ["basic", "medium", "jammer", "nodrop"].iter().enumerate() {
+            tell_denied(&mut notice, why);
+            let line = "[red][PDA.Support.denied.denied]".to_owned();
+            assert_eq!(notice, Some((n as u32 + 1, line)));
+        }
     }
 
     #[test]

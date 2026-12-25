@@ -859,8 +859,11 @@ pub struct HudState {
     /// The grenade launcher's rounds, while she carries one.
     pub launcher: Option<Rounds>,
     /// What she has left of the explosive she has chosen to throw
-    /// (grenades, C4 or mines): the explosives box's count.
+    /// (grenades, C4 or mines), or the smoke a support call handed her: the
+    /// explosives box's count.
     pub grenades: u32,
+    /// That smoke's icon ([`crate::combat::Combat::explosive_shown`]).
+    pub explosive_icon: Option<u32>,
     /// The label of the vehicle she is in.
     pub vehicle: Option<String>,
     /// The templates that vehicle may be, its own first: their labels
@@ -923,6 +926,9 @@ pub struct HudState {
     /// The tutorial line the mission has up (`Net.SetTutorialMessage`), for
     /// the HUD's own tutorial box.
     pub tutorial: Option<String>,
+    /// The last support call turned down, numbered
+    /// ([`crate::mission::MissionView::support_notice`]).
+    pub support_notice: Option<(u32, String)>,
     /// The mission's calls to the HUD's interface (`Hud.Fanfare:Create`...)
     /// not yet passed on.
     pub hud_calls: Vec<HudCall>,
@@ -1223,7 +1229,8 @@ impl HudState {
             launcher: game.combat.launcher_rounds,
             rifle: game.combat.rifle_rounds,
             rifle_clip: game.combat.rifle.clip,
-            grenades: game.combat.explosive_left().1,
+            grenades: game.combat.explosive_shown().1,
+            explosive_icon: game.combat.explosive_shown().2,
             vehicle: vehicle.map(|v| v.spec.label.clone()),
             vehicle_templates: vehicle
                 .zip(game.scene.world.as_ref())
@@ -2397,8 +2404,10 @@ struct Told {
     /// The template of the gun in her rifle's place ([`HudState::gun`]).
     gun: Option<u32>,
     ammo: Option<[i64; 5]>,
-    /// Whether the explosive box has been told her explosive.
-    explosive: bool,
+    /// The icon the explosive box was told (`Some(None)`: the grenade's).
+    explosive: Option<Option<u32>>,
+    /// The support notice last shown ([`HudState::support_notice`]).
+    support_notice: u32,
     /// The ammo-box requests passed on ([`HudState::ammo_shown`]).
     ammo_shown: u32,
     /// The all-counters requests passed on.
@@ -2418,6 +2427,8 @@ struct Told {
     /// The support item ready (how many, whether free), and the menu.
     support_item: Option<Option<(u32, bool)>>,
     menu: Option<bool>,
+    /// The game's own support box is open.
+    menu_box: bool,
     /// The satellite's view is open.
     satellite: bool,
     /// What the binocular screen was last told (None: down).
@@ -4586,9 +4597,10 @@ impl Thread {
         // `WeaponUI` icon as `uNewCurrentExplosive`). Until told, the
         // explosive box has no weapon: it never times out and stays up for
         // good, where the footage's sits hidden till the grenades change.
-        if !self.told.explosive {
-            self.told.explosive = true;
-            fire(lua, "GuiWeaponEquippedUpdate", explosive_equipped(lua)?)?;
+        if self.told.explosive != Some(s.explosive_icon) {
+            self.told.explosive = Some(s.explosive_icon);
+            let t = explosive_equipped(lua, s.explosive_icon)?;
+            fire(lua, "GuiWeaponEquippedUpdate", t)?;
         }
         // Reload or a weapon switch pressed: both ammo boxes up, as the
         // 360's on-foot input sends it (0x824333E0: `GuiShowAmmoCounter`
@@ -4710,6 +4722,11 @@ impl Thread {
             )?;
             fire(lua, "TextBufferAddMessage", t)?;
         }
+        show_notice(
+            lua,
+            &mut self.told.support_notice,
+            s.support_notice.as_ref(),
+        )?;
         // The mission's radar regions, put on this radar as the mission
         // put them on its own (`Hud.Radar:AddLineRegion`): the radar's
         // script keeps them (`tRegions`), and they are drawn from there.
@@ -4833,12 +4850,12 @@ impl Thread {
     fn feed_support(&mut self, s: &HudState, step: f64) -> mlua::Result<()> {
         let lua = self.mission.lua();
         let sup = &s.support;
-        // Only the Satellite Guided Bomb is called in yet.
-        let item = sup
-            .item
-            .as_ref()
-            .filter(|i| i.0 == support::Kind::SatelliteBomb.name())
-            .map(|i| (i.2, i.3));
+        // Its own box shows the Satellite Guided Bomb when that is all she
+        // holds. Anything else she holds is listed by `crate::ui`
+        // ([`SupportHud::list`], invented): the box's order and chosen line
+        // with several items are its script's, not read yet, and it could
+        // point at another item than the one a press calls in.
+        let item = sup.satellite_only;
         if self.told.support_item != Some(item) {
             self.told.support_item = Some(item);
             match item {
@@ -4855,9 +4872,6 @@ impl Thread {
         if self.told.menu != Some(sup.menu) {
             // Closed as it starts: no need to close it.
             if self.told.menu.is_some() || sup.menu {
-                lua.load(SUPPORT_MENU)
-                    .set_name("=m2-hud support menu")
-                    .call::<()>(sup.menu)?;
                 // From the 360 code: the states bus's `SupportMenu` state
                 // for her fires `GuiSupportMenuEnter` on `Enter`
                 // (0x8234F998) and `GuiGameStateChange` with the state
@@ -4869,6 +4883,13 @@ impl Thread {
                 fire(lua, "GuiGameStateChange", ("SupportMenu", phase))?;
             }
             self.told.menu = Some(sup.menu);
+        }
+        let boxed = sup.menu && item.is_some();
+        if self.told.menu_box != boxed {
+            self.told.menu_box = boxed;
+            lua.load(SUPPORT_MENU)
+                .set_name("=m2-hud support menu")
+                .call::<()>(boxed)?;
         }
         let open = sup.satellite.is_some();
         if open && !self.told.satellite {
@@ -5534,18 +5555,45 @@ fn show_counters(lua: &Lua, told: &mut u32, asked: u32) -> mlua::Result<()> {
     Ok(())
 }
 
+/// Puts a support call's refusal in the message box once (`told`: the last
+/// shown). Unlike an objective's message it clears nothing out of the box:
+/// a contract may be waiting for the message there to end.
+fn show_notice(lua: &Lua, told: &mut u32, notice: Option<&(u32, String)>) -> mlua::Result<()> {
+    let Some((n, line)) = notice.filter(|(n, _)| *n != *told) else {
+        // A new game counts its refusals from the start again.
+        if notice.is_none() {
+            *told = 0;
+        }
+        return Ok(());
+    };
+    *told = *n;
+    let t = table(
+        lua,
+        [
+            ("sMessage", Value::String(lua.create_string(line)?)),
+            ("nPriority", Value::Integer(1)),
+            ("nDuration", Value::Number(MESSAGE_SECONDS)),
+            ("bClearBuffer", Value::Boolean(false)),
+            ("bAllowsAppends", Value::Boolean(false)),
+        ],
+    )?;
+    fire(lua, "TextBufferAddMessage", t)
+}
+
 /// The explosive half of `GuiWeaponEquippedUpdate` (360 0x8234F458, its
 /// flag 0x20): the explosive's icon alone, so the gun box and the reticle,
 /// which find no `uNewCurrentGun`, are left as they were.
 /// `MrxGuiHudAmmoCountersNew.HandleExplosiveSwitchEvent` gives the box a
 /// weapon for a string here; from then its counter shows 3 s after each
 /// change and fades over 1 s (`_SetUpFadeBehavior`, `_ShowForDuration`).
-fn explosive_equipped(lua: &Lua) -> mlua::Result<Value> {
+/// `icon`: the smoke's own; `None`, the grenade's.
+fn explosive_equipped(lua: &Lua, icon: Option<u32>) -> mlua::Result<Value> {
+    let icon = icon.map_or_else(|| GRENADE_ICON.to_owned(), by_hash);
     table(
         lua,
         [(
             "uNewCurrentExplosive",
-            Value::String(lua.create_string(GRENADE_ICON)?),
+            Value::String(lua.create_string(icon)?),
         )],
     )
 }
@@ -6972,7 +7020,7 @@ mod tests {
     #[test]
     fn the_explosive_box_is_given_her_grenades_alone() {
         let lua = Lua::new();
-        let t = explosive_equipped(&lua).unwrap();
+        let t = explosive_equipped(&lua, None).unwrap();
         lua.globals().set("e", t).unwrap();
         // What the box's switch handler takes for a weapon (a string or
         // userdata), and nothing the gun box or reticle would act on.
@@ -7616,6 +7664,41 @@ mod tests {
             .exec()
             .unwrap();
         lua.load(SATELLITE_DONE).exec().unwrap();
+    }
+
+    /// A refused call goes to the message box once, and the next, worded
+    /// alike, again; it clears no other message.
+    #[test]
+    fn a_refused_call_is_told_once_each() {
+        let lua = Lua::new();
+        lua.load(
+            r#"
+            fired = {}
+            MrxGuiBase = { ProcessEventImmediate = function(t)
+                table.insert(fired, t)
+            end }
+            "#,
+        )
+        .exec()
+        .unwrap();
+        let mut told = 0;
+        let line = support::refusal("Listening Post", Some("Copter"));
+        show_notice(&lua, &mut told, None).unwrap();
+        for n in [1, 1, 2] {
+            show_notice(&lua, &mut told, Some(&(n, line.clone()))).unwrap();
+        }
+        let fired: Vec<Table> = lua.globals().get("fired").unwrap();
+        assert_eq!(fired.len(), 2);
+        assert_eq!(told, 2);
+        // None yet in a new game: its first is told too.
+        show_notice(&lua, &mut told, None).unwrap();
+        assert_eq!(told, 0);
+        for t in fired {
+            assert_eq!(
+                t.get::<String>("EventType").unwrap(),
+                "TextBufferAddMessage"
+            );
+        }
     }
 
     /// A request to show every counter fires the event once, and not again until the next request.

@@ -10525,6 +10525,7 @@ mod tests {
             method: "Smoke".to_owned(),
             count: 1,
             free: true,
+            ..Stocked::default()
         };
         let bomb = Item {
             kind: Kind::SatelliteBomb,
@@ -10544,6 +10545,7 @@ mod tests {
             method: "Satellite".to_owned(),
             count: 1,
             free: true,
+            ..Stocked::default()
         };
         assert_eq!(
             strike_line(&[Entry::Stocked(&c4), Entry::Stocked(&theirs)]),
