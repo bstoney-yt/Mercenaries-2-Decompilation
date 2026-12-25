@@ -1468,7 +1468,11 @@ fn mission<T: Fn(egui::Pos2, Align2, &str, f32, Color32)>(
         text(
             screen.center() + vec2(0.0, -60.0),
             Align2::CENTER_CENTER,
-            "Contract complete",
+            if m.fanfare_waiting && m.fanfare_failed {
+                "Contract failed"
+            } else {
+                "Contract complete"
+            },
             40.0,
             gold,
         );

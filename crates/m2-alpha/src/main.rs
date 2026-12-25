@@ -250,11 +250,12 @@ struct Options {
     /// skips the fade before the villa's closing movie and the move into
     /// the PMC HQ, and Fiona's Talk never comes.
     skip_mode_off: bool,
-    /// The scripts' "player joined" callback is called for her
-    /// (`--script-join`; [`m2_game::mission::Mission::set_script_join`]).
-    /// Off by default: with it on the scripts make her interface and
-    /// watch for her death themselves.
-    script_join: bool,
+    /// The scripts' "player joined" callback is not called for her
+    /// (`--no-script-join`; [`m2_game::mission::Mission::set_script_join`]).
+    /// It is by default, as the 360 does: the scripts make her interface
+    /// and watch for her death in it, so without it her death reaches no
+    /// script. `--script-join` asks for the default.
+    no_script_join: bool,
     /// With `--mission`: the story skipped to this contract the game's
     /// developer way, and whether to its briefing (`--skip-to <id>[,briefing]`).
     skip_to: Option<(String, bool)>,
@@ -1090,7 +1091,8 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
             // The default since round 25; kept so old launch lines work.
             "--skip-mode-off" => o.skip_mode_off = true,
             "--skip-mode-on" => o.skip_mode_off = false,
-            "--script-join" => o.script_join = true,
+            "--script-join" => o.no_script_join = false,
+            "--no-script-join" => o.no_script_join = true,
             "--skip-to" => {
                 let v = value()?;
                 o.skip_to = Some(match v.split_once(',') {
@@ -1736,7 +1738,7 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
     }
     // Launched plainly (only where the game is, the window and settings
     // named): the whole game, as `--alpha`.
-    const PLAIN: [&str; 25] = [
+    const PLAIN: [&str; 26] = [
         "--install",
         "--config",
         "--gpu",
@@ -1753,6 +1755,7 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
         "--skip-mode-off",
         "--skip-mode-on",
         "--script-join",
+        "--no-script-join",
         // The launcher's Play.
         "--new-game",
         "--load-slot",
@@ -2559,7 +2562,7 @@ fn run(
         alpha: options.alpha,
         no_boot: options.no_boot,
         skip_mode_off: options.skip_mode_off,
-        script_join: options.script_join,
+        script_join: !options.no_script_join,
         skip_to: options.skip_to.clone(),
         guns: options.guns.clone(),
         once: Once {
@@ -6469,7 +6472,7 @@ fn mission_for_screenshot(
         .with_support(options.support.clone())
         .with_movies(options.movies)
         .with_skip_mode_off(options.skip_mode_off)
-        .with_script_join(options.script_join)
+        .with_script_join(!options.no_script_join)
         .with_skip_to(options.skip_to.clone())
         .with_job_near(options.job_near)
         .with_mine_check(options.mine_check)
@@ -15885,7 +15888,7 @@ struct App {
     /// `--skip-mode-on`).
     skip_mode_off: bool,
     /// The scripts' "player joined" callback is called for her
-    /// (`--script-join`).
+    /// (not `--no-script-join`).
     script_join: bool,
     /// The story skipped to this contract (`--skip-to`).
     skip_to: Option<(String, bool)>,
@@ -16662,7 +16665,7 @@ impl Running {
         // With no game HUD to show the contract's fanfare (`--old-hud`,
         // its scripts not up or broken, or the fanfare's call failed in
         // them), Enter closes it as the fanfare's own Enter does, and the
-        // flow goes on to the next contract.
+        // flow goes on; a failed contract's is answered Continue.
         let no_fanfare = self
             .hud
             .game
@@ -16672,14 +16675,8 @@ impl Running {
             && selected
             && no_fanfare
             && !self.hud.menu
-            && m.completed()
-            && let Some(seq) = m.waiting_fanfare()
         {
-            eprintln!(
-                "mission: Enter closes the contract's fanfare (HUD call {seq}), which the \
-                 game's HUD can't show"
-            );
-            m.hud_callback(seq);
+            m.close_fanfare_without_hud();
         }
         if config.window.vsync != vsync {
             self.backend.set_vsync(config.window.vsync);

@@ -3637,8 +3637,7 @@ impl Game {
                 None => false,
             };
             if player.driving.is_none()
-                && self.combat.manned.is_none()
-                && take
+                && may_take(&self.combat, take)
                 && let Some(p) = chosen_key.and_then(|k| scene.flights.take(k))
             {
                 let walked = near.is_some_and(|n| n.0 != Offer::Equip);
@@ -3698,7 +3697,8 @@ impl Game {
             // repair mends it fully while hurt, a vehicle's ammunition
             // fills its weapons; then the pickup is gone (from the 360
             // code, 0x82290430; no pickup of the PC data is either).
-            if let Some(i) = player.driving
+            if may_take(&self.combat, true)
+                && let Some(i) = player.driving
                 && let Some(v) = scene.vehicles.get(i)
                 && let Some(at) = v.id.and_then(|id| world.physics.vehicle_transform(id))
             {
@@ -4291,6 +4291,20 @@ impl Game {
     /// Not ported: the hidden list's reset (0x8220A6E8; the alpha hides no
     /// dead objects that way). Logs what went.
     pub fn reset_for_load(&mut self) {
+        // Dead or down, she is up as the load begins (inferred: a Retry
+        // plays on with her alive; how the 360 gets there is not traced).
+        if self.combat.down > 0.0 {
+            self.combat.down = 0.0;
+            self.combat.hp = self.combat.max_hp;
+            self.combat.died = false;
+            if let Some(player) = &mut self.scene.player {
+                player.down = false;
+                player.aiming = false;
+                player.firing = false;
+            }
+        }
+        self.combat.revive_hp = None;
+        self.combat.fanfare_waiting = false;
         // The scripts that put it up are gone with the load.
         self.arrival = None;
         self.stopped = false;
@@ -4451,7 +4465,9 @@ impl Game {
         };
         // What the use key takes, as the game words it.
         let prompt = match (&self.scene.world, player) {
-            (Some(w), Some(p)) if p.driving.is_none() && p.landed && self.on_foot => {
+            (Some(w), Some(p))
+                if p.driving.is_none() && p.landed && self.on_foot && self.combat.down <= 0.0 =>
+            {
                 use crate::action_prompt::Action as Prompt;
                 use crate::mission::Offer;
                 let db = &w.index.template_db;
@@ -9561,6 +9577,13 @@ fn taken_effect(templates: &m2_engine::Templates, template: u32) -> Option<u32> 
     templates.leavings.pickups.get(&template)?.effect
 }
 
+/// Whether she takes what `take` says she would, on foot: not dead or
+/// down (invented), nor manning a gun. A vehicle's pickup asks with her in
+/// the seat, where no gun is manned.
+fn may_take(combat: &Combat, take: bool) -> bool {
+    combat.down <= 0.0 && combat.manned.is_none() && take
+}
+
 /// How far down the pickups she stands at `p` comes
 /// ([`crate::flights::Flights::within_by`]): 0 for what she would take
 /// (walked over or with the use key, given room for it, or a weapon to
@@ -9718,6 +9741,14 @@ pub fn scope_next(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_dead_hero_takes_nothing() {
+        let mut combat = super::Combat::default();
+        assert!(super::may_take(&combat, true));
+        combat.down = 30.0;
+        assert!(!super::may_take(&combat, true));
+    }
+
     // #1551: the moat before the villa stands over the sea's level, and a
     // tank under it is as deep in water as one in the sea.
     #[test]

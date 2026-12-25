@@ -160,9 +160,11 @@ pub struct MissionView {
     /// the PDA's stockpile counts).
     pub fuel: Option<f64>,
     pub stock: Vec<(String, u32)>,
-    /// The contract is completed and its fanfare waits for Enter to
-    /// close it ([`MissionLink::waiting_fanfare`]).
+    /// The contract's fanfare waits for Enter to close it
+    /// ([`MissionLink::close_fanfare_without_hud`]).
     pub fanfare_waiting: bool,
+    /// That fanfare is a failed contract's.
+    pub fanfare_failed: bool,
     /// The regions the scripts have on the radar (see [`RADAR_REGIONS`]).
     pub radar_regions: Vec<RadarRegion>,
     /// The scripts' latest calls to the HUD's interface (see [`HUD_CALLS`]).
@@ -1389,8 +1391,8 @@ pub struct MissionLink {
     /// sequences with it, the PMC HQ its interior. Both contracts' flows
     /// were seen to finish with it off.
     end_skip: bool,
-    /// The scripts' "player joined" callback is called for her
-    /// (`--script-join`; [`Mission::set_script_join`]). The callback then
+    /// The scripts' "player joined" callback is called for her, unless
+    /// `--no-script-join` ([`Mission::set_script_join`]). The callback then
     /// makes her interface itself, so the stand-in call is left out.
     script_join: bool,
     /// The player has subtitles on.
@@ -1461,6 +1463,8 @@ pub struct MissionLink {
     paradrop_check: Option<crate::paradrop_check::Check>,
     /// The scripts' drop zone tests being searched ([`crate::drop_zones`]).
     drop_zones: crate::drop_zones::DropZones,
+    /// The scripts' latest word on a contract was that it was cancelled.
+    failed: bool,
     /// Seconds since the scripts said the contract was completed.
     completed: Option<f32>,
     /// How many times the scripts have said a contract was completed.
@@ -1673,7 +1677,7 @@ impl MissionLink {
             movies: false,
             acts_logged: Default::default(),
             end_skip: false,
-            script_join: false,
+            script_join: true,
             subtitles: true,
             tutorials: true,
             profile_options: {
@@ -1707,6 +1711,7 @@ impl MissionLink {
             reinforcements: crate::reinforce::Reinforcements::default(),
             paradrop_check: None,
             drop_zones: crate::drop_zones::DropZones::default(),
+            failed: false,
             completed: None,
             contracts: 0,
             cancelled: 0,
@@ -2209,6 +2214,29 @@ impl MissionLink {
             )]),
             Err(e) => self.write([format!("fanfare answer {seq}: {e}")]),
         }
+    }
+
+    /// Enter on a contract's fanfare that the game's HUD can't show: a
+    /// completed contract's closes; a failed one's is answered Continue
+    /// (Invented: no Retry is offered without the game's HUD), on which
+    /// the scripts take her to the sickbay if she is dead. Whether there
+    /// was one.
+    pub fn close_fanfare_without_hud(&mut self) -> bool {
+        let Some(seq) = self.waiting_fanfare() else {
+            return false;
+        };
+        if self.failed {
+            self.answer_fanfare(seq, false);
+        } else if self.completed() {
+            self.hud_callback(seq);
+        } else {
+            return false;
+        }
+        eprintln!(
+            "mission: Enter closes the contract's fanfare (HUD call {seq}), which the \
+             game's HUD can't show"
+        );
+        true
     }
 
     /// Whether fail fanfare `seq` lets a Retry retry ([`allows_retry`]).
@@ -4879,10 +4907,24 @@ impl MissionLink {
             // Dead with the clamp off: her object dies, and the scripts'
             // `PlayerDied` takes it from there ([`crate::death`]).
             if std::mem::take(&mut game.combat.died) {
-                eprintln!("death: she died: the scripts' PlayerDied runs");
+                // Said before the kill, which spends a one-off watch: a
+                // play test's log shows whether any script will hear it.
+                eprintln!(
+                    "death: she died (player joined: {}; a script watches her death: {})",
+                    mission.player_joined(),
+                    mission.deaths_watched().contains(&PLAYER)
+                );
                 mission.kill(PLAYER);
             }
             mission.set_health(PLAYER, game.combat.hp);
+            // The failed contract's fanfare waits for her answer, and she
+            // lies where she fell until the scripts move her: the alpha's
+            // own stand-up must not come first ([`crate::death`]).
+            // Only one Enter can close without the game's HUD
+            // ([`Self::close_fanfare_without_hud`]): else she would lie
+            // there for good.
+            game.combat.fanfare_waiting = (self.failed || self.completed.is_some())
+                && waiting_fanfare(mission.lua()).is_some();
             mission.set_player_reserve(GRENADE, game.combat.grenades);
             // Called on foot, on land, as the support menu is.
             let on_land = game.on_foot
@@ -5468,6 +5510,7 @@ impl MissionLink {
                 }
                 if c == Command::Notify("Pg.ContractCompleted".into()) {
                     self.completed = Some(0.0);
+                    self.failed = false;
                     self.contracts += 1;
                     // The contract's locked pursuits end with it, and so do
                     // the helicopters they sent (invented: they landed in
@@ -5481,6 +5524,7 @@ impl MissionLink {
                 }
                 if c == Command::Notify("Pg.ContractCancelled".into()) {
                     self.cancelled += 1;
+                    self.failed = true;
                     eprintln!("mission: contract cancelled ({} so far)", self.cancelled);
                     // Who cancelled it: the scripts' call stack.
                     let from = std::mem::take(&mut mission.world().borrow_mut().cancelled_from);
@@ -5514,8 +5558,8 @@ impl MissionLink {
         self.write(lines);
     }
 
-    /// Has the scripts' "player joined" callback called for her
-    /// (`--script-join`).
+    /// Whether the scripts' "player joined" callback is called for her
+    /// (it is unless `--no-script-join`).
     pub fn with_script_join(self, script_join: bool) -> Self {
         Self {
             script_join,
@@ -5602,7 +5646,7 @@ impl MissionLink {
                 // updates the PDA's support page, and without one it
                 // stopped ("No PDA found") and JetCon001's bunker busters
                 // never counted.
-                // With `--script-join` the joined callback has made it
+                // The joined callback has made it
                 // (`MrxPlayer.OnPlayerJoined`), unless no callback was
                 // registered by now.
                 if mission.player_joined() {
@@ -6815,7 +6859,9 @@ impl MissionLink {
             cash: self.resources.map(|r| r.0),
             fuel: self.resources.map(|r| r.1),
             stock: self.stock_counts.clone(),
-            fanfare_waiting: self.completed.is_some() && waiting_fanfare(mission.lua()).is_some(),
+            fanfare_waiting: (self.failed || self.completed.is_some())
+                && waiting_fanfare(mission.lua()).is_some(),
+            fanfare_failed: self.failed,
             radar_regions: radar_regions(mission.lua()),
             hud_calls: hud_calls(mission.lua()),
             pda_objectives: hud.mission.clone(),
@@ -13001,6 +13047,180 @@ mod tests {
         let view = link.view();
         assert_eq!(view.black, 1.0);
         assert!(view.status.is_some());
+    }
+
+    /// Stands in for `MrxPlayer`: the joined callback sets the watch on
+    /// her death (`OnPlayerJoined`), which cancels the contract and puts
+    /// up its fanfare (`PlayerDied` -> `mission:Cancel()`). Continue takes
+    /// her to the sickbay's revive, Retry loads the retry save.
+    const SYNTHETIC_MRX_PLAYER: &str = r#"
+        function join_her()
+            Player.SetPlayerJoinedCallback(function()
+                Event.Create(Event.ObjectDeath, { Player.GetCharacter(1) }, function()
+                    Pg.ContractCancelled()
+                    __m2_hud_callbacks = { [1] = { sType = "contract", fCallback = function(cont)
+                        if cont then
+                            Object.Revive(Player.GetCharacter(1))
+                        else
+                            Pg.LoadGame("retry")
+                        end
+                    end } }
+                    __m2_fanfare = 1
+                end, {})
+            end)
+        end
+    "#;
+
+    fn test_game() -> crate::game::Game {
+        let mut backend = m2_render::NullBackend::new();
+        let scene = crate::scene::Scene::new(&mut backend).unwrap();
+        crate::game::Game::new(
+            scene,
+            crate::camera::FlyCamera::looking_at(Vec3::ZERO, Vec3::Z),
+        )
+    }
+
+    /// The alpha's link as it is made (no switch asked for), started with
+    /// no game files and the stand-in's scripts. A new game's `MrxPlayer`
+    /// registers in the bootstrap's `Init`; a save's here only in its
+    /// `LoadSingleton`, so the join is the one inside the scripts' start.
+    fn linked(game: &mut crate::game::Game, load: bool) -> super::MissionLink {
+        let install = m2_engine::Install {
+            root: "nowhere".into(),
+            data: "nowhere".into(),
+        };
+        let (init, on_load) = if load {
+            ("", "join_her()")
+        } else {
+            ("join_her()", "")
+        };
+        let bootstrap = format!(
+            "{SYNTHETIC_MRX_PLAYER}
+             Scripts = Scripts or {{}}
+             Scripts['{:08x}'] = {{
+                 Init = function() {init} end,
+                 LoadSingleton = function()
+                     {on_load}
+                     Object.SetHealth(Player.GetCharacter(1), 60)
+                 end,
+             }}",
+            m2_game::mission::BOOTSTRAP
+        );
+        let mut link =
+            super::MissionLink::start(&install, vec![("stand-in".to_owned(), bootstrap)]);
+        if load {
+            assert!(link.set_save(crate::save::SaveGame {
+                version: 0,
+                hero: None,
+                pmc: None,
+                scripts: Some("{}".into()),
+                info: Default::default(),
+            }));
+        }
+        link.begin(m2_game::mission::GameData::default(), game);
+        // The join inside the scripts' start, not a later tick's.
+        let super::State::Running(mission) = &link.state else {
+            panic!("the scripts run");
+        };
+        assert!(mission.player_joined());
+        link
+    }
+
+    /// As the lethal hit leaves her ([`crate::combat`]), then a few ticks.
+    fn die(link: &mut super::MissionLink, game: &mut crate::game::Game) {
+        game.combat.hp = 0.0;
+        game.combat.down = crate::death::SCRIPTS_WAIT;
+        game.combat.died = true;
+        for _ in 0..3 {
+            link.tick(game, 0.1);
+        }
+    }
+
+    // She dies with the clamp off: the scripts hear of it, the contract is
+    // cancelled, and the 30 s stand-up waits for the fanfare's answer.
+    fn dies_in_a_contract(load: bool) {
+        let mut game = test_game();
+        let mut link = linked(&mut game, load);
+        link.tick(&mut game, 0.1);
+        assert_eq!(link.contracts_cancelled(), 0);
+        die(&mut link, &mut game);
+        assert_eq!(link.contracts_cancelled(), 1, "the contract fails");
+        assert!(link.waiting_fanfare().is_some());
+        assert!(game.combat.fanfare_waiting, "she waits for her answer");
+    }
+
+    #[test]
+    fn her_death_fails_the_contract_in_a_new_game() {
+        dies_in_a_contract(false);
+    }
+
+    #[test]
+    fn her_death_fails_the_contract_after_loading_a_save() {
+        dies_in_a_contract(true);
+    }
+
+    // With no game HUD to show the fail fanfare, Enter answers it: the
+    // scripts go on to revive her, so the held stand-up strands nobody.
+    #[test]
+    fn enter_answers_the_fail_fanfare_without_the_game_hud() {
+        let mut game = test_game();
+        let mut link = linked(&mut game, false);
+        link.tick(&mut game, 0.1);
+        die(&mut link, &mut game);
+        let view = link.view();
+        assert!(view.fanfare_waiting && view.fanfare_failed);
+        assert!(link.close_fanfare_without_hud());
+        link.tick(&mut game, 0.1);
+        assert!(game.combat.revive_hp.is_some(), "the scripts revive her");
+        assert!(!game.combat.fanfare_waiting);
+        assert!(!link.close_fanfare_without_hud(), "answered once");
+    }
+
+    // A fanfare nothing but the game's HUD can close doesn't hold the
+    // stand-up: no contract was cancelled or completed.
+    #[test]
+    fn a_fanfare_enter_cannot_close_does_not_hold_her_down() {
+        let mut game = test_game();
+        let mut link = linked(&mut game, false);
+        let super::State::Running(mission) = &mut link.state else {
+            panic!("the scripts run");
+        };
+        mission
+            .run(
+                "__m2_hud_callbacks = { [1] = {} } __m2_fanfare = 1",
+                "fanfare",
+            )
+            .unwrap();
+        link.tick(&mut game, 0.1);
+        assert!(!game.combat.fanfare_waiting);
+    }
+
+    // Retry loads the retry save in place: she is up as the load begins,
+    // what the load sets of her health holds, and her next death waits for
+    // the scripts again.
+    #[test]
+    fn retry_after_her_death_stands_her_up() {
+        let mut game = test_game();
+        let mut link = linked(&mut game, false);
+        link.tick(&mut game, 0.1);
+        let super::State::Running(mission) = &mut link.state else {
+            panic!("the scripts run");
+        };
+        mission.world().borrow_mut().retry_save = Some("{}".into());
+        die(&mut link, &mut game);
+        // As a revive the scripts asked while she was still up leaves it.
+        game.combat.revive_hp = Some(100.0);
+        link.answer_fanfare(1, true);
+        for _ in 0..3 {
+            link.tick(&mut game, 0.1);
+        }
+        assert_eq!(game.combat.down, 0.0, "on her feet");
+        assert_eq!(game.combat.hp, 60.0, "the load's health holds");
+        assert!(game.combat.revive_hp.is_none() && !game.combat.revived);
+        let super::State::Running(mission) = &link.state else {
+            panic!("the scripts run");
+        };
+        assert!(mission.world().borrow().objects[&m2_game::mission::PLAYER].alive);
     }
 
     // The scripts read how fast their objects move as one number.

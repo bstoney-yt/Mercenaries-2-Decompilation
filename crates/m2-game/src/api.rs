@@ -3272,6 +3272,14 @@ impl ScriptWorld {
         self.heli_waves.stop();
         self.reset_goals();
         self.remove_transients();
+        // Her object lives again, ahead of the load's scripts: what they
+        // set of her health then holds (inferred, not traced).
+        if let Some(o) = self.player.and_then(|p| self.objects.get_mut(&p))
+            && !o.alive
+        {
+            o.alive = true;
+            o.health = o.max_health;
+        }
     }
 
     /// Takes away every object made since the level was laid out, as the
@@ -5005,6 +5013,12 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
         let Some(o) = w.objects.get_mut(&guid) else {
             return values([Value::Nil]);
         };
+        // A dead player is not healed back: the scripts' regeneration
+        // timers run on past her death. Invented: the native writes the
+        // health, and what it does for a dead object is not traced.
+        if Some(guid) == w.player && !o.alive {
+            return values([Value::Boolean(true)]);
+        }
         // Most objects' most health isn't read here yet (100 stands in), so
         // only the player's, which the game sets, caps it.
         let capped = if Some(guid) == w.player {
@@ -12752,6 +12766,23 @@ mod tests {
             Value::Boolean(true)
         );
         assert!(ask("return Sys.SetAssetRequestMax()").is_nil());
+    }
+
+    // Her regeneration runs on past her death: it doesn't heal her
+    // (invented), and it does again once she is revived.
+    #[test]
+    fn set_health_does_not_heal_the_dead_player() {
+        let (host, world) = setup();
+        let lua = host.lua();
+        let her = world.borrow().player.unwrap();
+        lua.load("local h = Player.GetLocalCharacter() Object.Kill(h) Object.SetHealth(h, 40)")
+            .exec()
+            .unwrap();
+        assert_eq!(world.borrow().objects[&her].health, 0.0);
+        lua.load("local h = Player.GetLocalCharacter() Object.Revive(h) Object.SetHealth(h, 40)")
+            .exec()
+            .unwrap();
+        assert_eq!(world.borrow().objects[&her].health, 40.0);
     }
 
     #[test]

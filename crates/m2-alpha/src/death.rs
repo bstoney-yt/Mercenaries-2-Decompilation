@@ -43,6 +43,12 @@
 //! object's death spawns, out of her seat, its death event to the
 //! scripts on 0x831B21C0), which is what fires the scripts' `ObjectDeath`.
 //!
+//! Step 1's watch is set only by the joined callback, which the 360 calls
+//! as she joins (0x8220EC98, 0x82466F28, 0x82467230), so the alpha calls
+//! it too ([`m2_game::mission::Mission::set_script_join`]). Until
+//! 2026-12-24 that was behind `--script-join`, and her death reached no
+//! script: no contract cancel, no fanfare, no sickbay.
+//!
 //! The port runs those scripts as they are; the alpha's part is step 1's
 //! engine side: her death goes to the scripts ([`crate::combat::Combat::died`]
 //! to `m2_game::Mission::kill` of the player), she stays down
@@ -52,7 +58,13 @@
 //! Invented: without the scripts the alpha's stand-up stays (2.5 s, full
 //! health, where she fell); with them, should no revive come
 //! ([`SCRIPTS_WAIT`]: the PMC interior's own path, a script error) she
-//! gets up after 30 s as she did before.
+//! gets up after 30 s as she did before. The 30 s stand still while a
+//! contract's fanfare waits for her answer (without the game's HUD, Enter
+//! answers a failed one Continue). A load, Retry's included, stands her up
+//! at once (inferred). Also invented: while she is dead the
+//! scripts' `Object.SetHealth` leaves her at nothing and she takes no
+//! pickup (the 360's native, 0x8232E6A8, only writes the health; what it
+//! does for a dead object, and what stops her pickups, are not traced).
 
 /// Her health under which she is dead: the 360's health change kills an
 /// object whose health falls under this (0x822889F8, its 0.01 at
