@@ -170,7 +170,7 @@ after "issue" or "draft" are the project's public issues and pull requests.
 | 7 | Invincible people and things | natives ported (coverage.md 250) | `Object.SetInvincible` (23 script sites) acts only on the player. For anyone else it is written to a log | `crates/m2-alpha/src/mission.rs` 5446-5452; GAPS.md 1165 |
 | 8 | Camera | ported (coverage.md 240) | Not ported: turret aim assist, the car camera's own drift back, the helicopter camera's yaw lag. `Camera.SetYaw` has no effect | `crates/m2-engine/src/pad_camera.rs` 493, 1090, 1219; `crates/m2-game/src/api.rs` 3914 |
 | 9 | Helicopter orders | AI ported (coverage.md 245) | A helicopter told to follow a path is refused, so JetCon001's attack helicopter fails that order at once | `crates/m2-alpha/src/mission.rs` 11341-11343; GAPS.md 1902 |
-| 10 | Pursuits | ported (coverage.md 246) | Gunners' lead and line-of-fire checks are not ported. The rule that removes waiting pursuers out of sight is not wired in | `crates/m2-alpha/src/pursuers.rs` 45; GAPS.md 90 |
+| 10 | Pursuits | ported (coverage.md 246) | Gunners' lead and line-of-fire checks are not ported. The rule that removes waiting pursuers out of sight acts only on those she puts out of a pursuit's car or tank ([gap note](fidelity/gaps/unseen-waiting-pursuers.md)) | `crates/m2-alpha/src/pursuers.rs` 45; GAPS.md 90 |
 | 11 | Vehicle weapons | ported (coverage.md 243) | Vehicle launchers, missile pods and cannons, other than a tank's, never run out | GAPS.md 2003-2006 |
 | 12 | Vehicle smoke and fire | renderer effects ported (coverage.md 255) | Emitters on the meshes of vehicles and people are not done, by the same row's own words | coverage.md 255; draft 1652 |
 

@@ -2106,6 +2106,12 @@ pub struct Npc {
     /// Put out of a vehicle's seat ([`People::put_out`]): no spawn keeps
     /// them, so they go once out of range.
     put_out: bool,
+    /// The placed vehicle (its entity) they were just put out of, until
+    /// [`People::prune_waiting`] asks whether a pursuit sent it.
+    pub out_of: Option<u32>,
+    /// On the pursuit's waiting list, as sent in this kind of unit
+    /// ([`m2_engine::pursuit_units`]).
+    waiting: Option<m2_engine::pursuit_units::Kind>,
     /// Down on the ground, subdued or carried ([`Down`]): none stands.
     pub down: Option<Down>,
     /// Carried: the carrier's gait (`CarryMove*`, set by whoever carries
@@ -2831,6 +2837,8 @@ impl Npc {
             anchor_reset: None,
             alarm: None,
             put_out: false,
+            out_of: None,
+            waiting: None,
             death_posted: false,
             down: None,
             carried_gait: m2_engine::blend::LocoGait::Still,
@@ -9652,6 +9660,66 @@ impl People {
         self.refused.insert((model, template));
     }
 
+    /// The pursuit tick's step for its people on foot. From the 360 code:
+    /// one sent in a car or a tank and out of it waits (0x82236588,
+    /// `sent_as` telling what the vehicle of an entity was sent as), and
+    /// waiting ones no player sees go past 100 m, or at any distance once
+    /// 64 of their kind wait (0x82236D40, 0x82236E08,
+    /// [`m2_engine::pursuit_units::pruned`]). Returns how many went.
+    ///
+    /// Inferred: seen is in the view last drawn, walls or not, as for the
+    /// passers-by (with no view yet, all are seen); a dead one no longer
+    /// waits. Only those put out of a seat come here: nobody else sent
+    /// leaves his vehicle in the port.
+    pub fn prune_waiting(
+        &mut self,
+        mut physics: Option<&mut Physics>,
+        sent_as: impl Fn(u32) -> Option<m2_engine::pursuit_units::Kind>,
+        her: Vec3,
+    ) -> usize {
+        use m2_engine::pursuit_units::{SEEN_BALL, Waiting, pruned, waits};
+        for n in &mut self.npcs {
+            if let Some(vehicle) = n.out_of.take() {
+                n.waiting = sent_as(vehicle).filter(|&k| waits(k));
+            }
+            if !n.alive {
+                n.waiting = None;
+            }
+        }
+        let view = self.view.as_ref();
+        let waiting: Vec<Waiting> = self
+            .npcs
+            .iter()
+            .filter_map(|n| {
+                let at = n.character.position;
+                Some(Waiting {
+                    kind: n.waiting?,
+                    seen: view.is_none_or(|v| v.sees(at + Vec3::Y * 0.9, SEEN_BALL)),
+                    distance: at.distance(her),
+                })
+            })
+            .collect();
+        let mut gone = pruned(&waiting).into_iter();
+        let before = self.npcs.len();
+        self.npcs.retain(|n| {
+            let Some(kind) = n.waiting else {
+                return true;
+            };
+            if !gone.next().unwrap_or(false) {
+                return true;
+            }
+            eprintln!(
+                "pursuers: one out of a pursuit's {kind:?} waits unseen, {:.0} m from her: removed",
+                n.character.position.distance(her)
+            );
+            if let (Some(doll), Some(physics)) = (n.ragdoll, physics.as_deref_mut()) {
+                physics.remove_ragdoll(doll);
+            }
+            false
+        });
+        before - self.npcs.len()
+    }
+
     /// Who spawn `s` stands as: their template's own model, once it is in;
     /// a spawner's pick from its list; else (no model of their own, or one
     /// that won't do) the catalogue's model for the role their name asks
@@ -15488,7 +15556,7 @@ pub(crate) mod tests {
 
     /// A kind of `role`: in a template's own model (`named`), or the
     /// catalogue's.
-    fn kind(role: &str, named: bool) -> PersonKind {
+    pub(crate) fn kind(role: &str, named: bool) -> PersonKind {
         PersonKind {
             role: role.into(),
             named,

@@ -3138,6 +3138,15 @@ impl Game {
             }
         }
         split("game: vehicles");
+        // The pursuit's people on foot, pursuit or not as its leash.
+        if let Some(p) = self.scene.player.as_ref() {
+            let her = p.character.position;
+            self.scene.people.prune_waiting(
+                self.scene.world.as_mut().map(|w| &mut w.physics),
+                |e| self.pursuers.sent_as(e),
+                her,
+            );
+        }
         let threat = self
             .scene
             .player
@@ -8674,6 +8683,9 @@ fn put_out(
             .find(|r| r.prop.is_none() && r.vehicle == i && Some(r.kind) == kind)
             .map(|r| r.outfit.clone());
         let stood = people.put_out(&who, model, outfit, door, her);
+        if stood && let Some(n) = people.npcs.last_mut() {
+            n.out_of = v.spot.map(|s| s.0);
+        }
         if stood && !first_said {
             first_said = true;
             people.say_hijacked(people.npcs.len() - 1);
@@ -10899,6 +10911,99 @@ mod tests {
         let seat = |s: &str| (s.to_owned(), "VZ Tank Commander".to_owned());
         assert!(super::has_driver(&[seat("Gunner"), seat("seat_driver")]));
         assert!(!super::has_driver(&[seat("Gunner")]));
+    }
+
+    /// Someone put out of a vehicle of each of `entities`, all standing
+    /// together at `at`, she at the origin.
+    fn game_with_people_put_out(entities: &[u32], at: Vec3) -> Game {
+        let mut backend = m2_render::NullBackend::new();
+        let scene = Scene::new(&mut backend).unwrap();
+        let mut game = Game::new(scene, FlyCamera::looking_at(Vec3::ZERO, Vec3::Z));
+        game.scene.player = Some(crate::player::Player::new(0.0, 0.0, 0.0, None));
+        let people = &mut game.scene.people;
+        people.add_kind(crate::npc::tests::kind("VZ Heavy", true));
+        let mut physics = Physics::new();
+        for &e in entities {
+            let spec = crate::npc::tests::tank(Default::default());
+            let id = physics.add_vehicle(&spec, at, 0.0);
+            let mut v = crate::traffic::tests::parked(spec, id, e);
+            v.spot = Some((e, at, 0.0));
+            let out = vec![("VZ Heavy".to_owned(), Some(1))];
+            super::put_out(people, &[], &v, &physics, 0, out, at);
+        }
+        for n in &mut people.npcs {
+            n.character.position = at;
+        }
+        game
+    }
+
+    fn sent(game: &mut Game, kind: crate::pursuers::Kind) -> u32 {
+        let arrival = m2_engine::road_ring::Arrival {
+            at: Vec3::ZERO,
+            facing: Vec3::Z,
+            velocity: Vec3::ZERO,
+        };
+        game.pursuers.send(kind, "Vza", "x".into(), arrival)
+    }
+
+    /// The view from the origin along `ahead`.
+    fn seen_along(ahead: Vec3) -> Option<m2_engine::Frustum> {
+        let lens = Mat4::perspective_rh(1.0, 1.0, 0.1, 1000.0);
+        let view = Mat4::look_at_rh(Vec3::ZERO, ahead, Vec3::Y);
+        Some(m2_engine::Frustum::from_view_proj(lens * view))
+    }
+
+    // The game's own step runs the 360's prune (0x82236D40): the pursuit
+    // car's driver, waiting on foot, goes once unseen past 100 m; nearer,
+    // or seen, he stays, and so do a boat's, another car's, and the units
+    // still in play.
+    #[test]
+    fn the_games_step_prunes_a_pursuits_unseen_waiting_people() {
+        use crate::pursuers::Kind;
+        const TRAFFIC: u32 = 0x77;
+        let first = crate::pursuers::FIRST_ENTITY;
+        let all = [first, first + 1, first + 2, TRAFFIC];
+        let left = |far: f32, ahead: Vec3| {
+            let mut game = game_with_people_put_out(&all, Vec3::Z * far);
+            for (kind, e) in [Kind::Car, Kind::Tank, Kind::Boat].into_iter().zip(all) {
+                assert_eq!(sent(&mut game, kind), e);
+            }
+            assert_eq!(game.scene.people.npcs.len(), 4);
+            // A soldier sent on foot or placed: in play, never waiting.
+            let rig = crate::npc::tests::rig();
+            let brain = crate::npc::Brain::Post { facing: 0.0 };
+            let at = Vec3::Z * far;
+            let man = crate::npc::Npc::new(0, &rig, at, 0.0, brain, Some(7));
+            game.scene.people.npcs.push(man);
+            game.scene.people.view = seen_along(ahead);
+            for _ in 0..3 {
+                game.step(Intent::default(), 1.0 / 60.0);
+            }
+            for kind in [Kind::Car, Kind::Tank, Kind::Boat] {
+                assert_eq!(game.pursuers.out("Vza", kind), 1, "{kind:?} in play");
+            }
+            game.scene.people.npcs.len()
+        };
+        assert_eq!(left(150.0, Vec3::Z), 5, "seen, all stay");
+        assert_eq!(left(90.0, Vec3::NEG_Z), 5, "unseen but near, all stay");
+        assert_eq!(left(110.0, Vec3::NEG_Z), 3, "the car's and the tank's go");
+    }
+
+    // One who waits in sight goes when she looks away; one put out of a
+    // car a soldier took to chase her was not sent, and stays.
+    #[test]
+    fn a_waiting_pursuer_goes_once_she_looks_away() {
+        let first = crate::pursuers::FIRST_ENTITY;
+        let mut game = game_with_people_put_out(&[first, 0x77], Vec3::Z * 120.0);
+        sent(&mut game, crate::pursuers::Kind::Car);
+        game.pursuers
+            .commandeer(0x77, "Vza", "x".into(), Vec3::ZERO);
+        game.scene.people.view = seen_along(Vec3::Z);
+        game.step(Intent::default(), 1.0 / 60.0);
+        assert_eq!(game.scene.people.npcs.len(), 2);
+        game.scene.people.view = seen_along(Vec3::NEG_Z);
+        game.step(Intent::default(), 1.0 / 60.0);
+        assert_eq!(game.scene.people.npcs.len(), 1);
     }
 
     #[test]
