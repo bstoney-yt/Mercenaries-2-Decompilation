@@ -555,6 +555,18 @@ impl Hud {
         output.platform_output
     }
 
+    /// Lets the HUD's parts go a step at a time ([`crate::unload`]), in
+    /// the order the fields stand in. With the backend gone the renderer's
+    /// textures should be the last hold on the graphics device (inferred),
+    /// which then goes with them.
+    pub fn let_go(&mut self, unload: &crate::unload::Unload) {
+        unload.run("the HUD's renderer and the graphics device", || {
+            drop(self.renderer.take());
+        });
+        unload.run("the HUD's scripts", || drop(self.game.take()));
+        unload.run("the loading screen", || drop(self.loading.take()));
+    }
+
     /// Paints what [`build`](Self::build) laid out.
     pub fn paint(&mut self, t: OverlayTarget<'_>) {
         let Some((shapes, mut delta, ppp)) = self.frame.take() else {

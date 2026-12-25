@@ -118,6 +118,15 @@ impl AudioOut {
         let _ = paused;
     }
 
+    /// Lets the device go, and the thread feeding it with it; what is
+    /// asked of the mixer afterwards is not heard.
+    pub fn close(&mut self) {
+        #[cfg(any(windows, target_os = "android"))]
+        drop(self._stream.take());
+        #[cfg(target_os = "linux")]
+        drop(self.player.take());
+    }
+
     /// Runs `f` on the mixer (a poisoned lock is taken anyway: the mixer
     /// holds no invariants a panic could break).
     pub fn with<T>(&self, f: impl FnOnce(&mut Mixer) -> T) -> T {
