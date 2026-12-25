@@ -71,7 +71,7 @@ pub struct Hang {
 
 /// The carbine's and the RPG's: down her back ([`SLUNG_LEAN`],
 /// [`SLUNG_TOP`]).
-const HANG_DOWN: Hang = Hang {
+pub const HANG_DOWN: Hang = Hang {
     muzzle_up: false,
     lean: SLUNG_LEAN,
     drop: SLUNG_DROP,
@@ -644,7 +644,7 @@ fn shot_loudness(d: f32) -> f32 {
     let l = 30.0 / (d + 30.0);
     if l <= 0.2 { 0.0 } else { l }
 }
-/// A soldier's hit on her when his template names no gun (the AK47
+/// A soldier's hit on her when his gun isn't read (the AK47
 /// stands in; the rest hit as their own gun's round does,
 /// [`Combat::npc_round`]): the "Assault Rifle Bullet" template's Damage
 /// (the VZ soldiers' rifle, 9, `DamageKey` `Bullet`) times the game's
@@ -1435,19 +1435,44 @@ impl Arsenal {
         .or(self.rifle.as_ref())
     }
 
-    /// The model a soldier holds: his template's gun's own, else the AK47
-    /// that stands in (for templates naming no gun, or whose gun's model
-    /// isn't loaded).
+    /// The weapon model of hash `h`, if it is loaded.
+    fn of_model(&self, h: u32) -> Option<&WeaponModel> {
+        self.by_model.get(&h).or_else(|| {
+            [
+                &self.rifle,
+                &self.carbine,
+                &self.bullpup,
+                &self.rpg,
+                &self.launcher,
+            ]
+            .into_iter()
+            .flatten()
+            .find(|w| w.model.hash == h)
+        })
+    }
+
+    /// The model of a person's gun: its template's own. None for no gun,
+    /// or while its model isn't loaded: no other weapon stands in.
     pub fn npc_gun(&self, gun: Option<m2_engine::tuning::HandGun>) -> Option<&WeaponModel> {
-        let own = gun.and_then(|g| g.model).and_then(|h| {
-            self.by_model.get(&h).or_else(|| {
-                [&self.rifle, &self.carbine, &self.bullpup]
-                    .into_iter()
-                    .flatten()
-                    .find(|w| w.model.hash == h)
-            })
-        });
-        own.or(self.rifle.as_ref())
+        gun.and_then(|g| g.model).and_then(|h| self.of_model(h))
+    }
+
+    /// The weapon drawn in person `n`'s hands: the gun their template's
+    /// `EquipmentLink`s hand them, else the launcher; none for someone
+    /// handed neither. From the 360 code: a person's weapons are the list
+    /// they carry (store 0x83656B58), attached when they are made
+    /// (`RuntimeInventory_Create` 0x823F9FE8); an empty list attaches
+    /// nothing. Swimming, it is away (as hers is). The port's own: only
+    /// an army's people and those who fight show theirs, and one with
+    /// both shows the gun even with the launcher up.
+    pub fn in_persons_hand(&self, n: &crate::npc::Npc) -> Option<&WeaponModel> {
+        if !(n.soldier || n.faction.is_some()) || !n.alive || n.swimming() {
+            return None;
+        }
+        match n.gun {
+            Some(_) => self.npc_gun(n.gun),
+            None => self.of_model(n.launcher?.model?),
+        }
     }
 
     /// Weapon to world for `weapon` slung on the back of a character

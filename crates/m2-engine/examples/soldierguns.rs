@@ -2,7 +2,7 @@
 //! by the first gun their `EquipmentLink`s hand them: one that fires
 //! while the trigger is held (`FireType` 0, what play gives them), one
 //! shot a pull that fires rounds (a pistol, the shotgun, a sniper rifle),
-//! a launcher, or none (play hands those the Assault Rifle).
+//! a launcher, or none (play leaves those empty-handed).
 //!
 //! ```text
 //! cargo run --release -p m2-engine --example soldierguns -- "<install dir>"
@@ -39,7 +39,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let equipment = m2_engine::tuning::equipment(&db);
     let ai = m2_engine::ai::read(&db);
     // Per armour class (none, light, medium, heavy), the people whose gun
-    // (their own, else the Assault Rifle that stands in) rates it 0 in
+    // (their own, else the Assault Rifle's hint) rates it 0 in
     // its `WeaponHint`: they hold their fire at her in such a vehicle.
     let rifle = arms
         .weapons
@@ -91,9 +91,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .or_default() += 1;
             "one shot a pull, rounds (played as its own since the gap-list sweep; the Assault Rifle before)"
         } else if list.iter().any(|t| arms.weapons.contains_key(t)) {
-            "launcher only (played as the Assault Rifle)"
+            "launcher only (played with it alone)"
         } else {
-            "no gun (played as the Assault Rifle)"
+            "no gun (played empty-handed)"
         };
         *kinds.entry(kind).or_default() += 1;
     }
