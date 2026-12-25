@@ -428,7 +428,7 @@ impl Intent {
 
 /// A melee bash she is in: seconds into it, its clip, and whether it is
 /// the low one.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Bash {
     pub time: f32,
     clip: usize,

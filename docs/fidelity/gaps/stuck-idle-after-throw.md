@@ -2,9 +2,11 @@
 
 Functional bug, P1. Reported from play on 2026-12-24 (OilCon002): the hero
 stood in an idle, rifle hanging down, the weapon and grenade boxes gone,
-"until fire was pressed"; perhaps after a smoke throw. The most likely cause
-is changed here. **That it is what the player saw is Inferred**: nobody has
-seen it happen since. The mapped notes are
+"until fire was pressed"; perhaps after a smoke throw.
+
+**The cause is Unknown, and nothing here is claimed to fix it.** Looking for
+it turned up other faults, which are fixed below, and the port now logs what
+is needed to find it. The mapped notes are
 [player-slot.md](../player-slot.md#who-gets-the-pad-and-the-support-menu),
 [camera.md](../camera.md) (the pad's bits),
 [support-strikes.md](../support-strikes.md#designators),
@@ -34,7 +36,21 @@ Ten smoke throws, all let go.
   the nine good ones too: the smoke had no model in the hand. PR 1717 mended
   that. They are not the cause.
 
+### An open menu does not explain it
+
+It fits the 5 s after the second throw, but not the report:
+
+- **Fire does not shut the menu in the port**, before this change or after:
+  `Phase::Menu` (`crates/m2-alpha/src/support.rs`) ends by a pick, a weapon
+  switch, or the hero no longer being free on foot, and never reads fire. In the log it was the
+  pick that shut it; the shot came with it.
+- With the menu open the hero still cannot walk or fire, still settles into
+  the second idle, and the ammo boxes still fade. The change below alters none
+  of that.
+
 ## An open menu took everything (behavioral discrepancy)
+
+A difference from the 360 found on the way, not the reported fault.
 
 - **Original:** the menu claims pad bits 1 to 12 and 20 (mask 0x101FFE,
   0x82374E98) and the on-foot layer gets the rest (0x824386F0) (recovered
@@ -47,9 +63,9 @@ Ten smoke throws, all let go.
   that shuts the menu was dropped too, so it took a second press.
 - **Ours, now:** `support::left_by_menu` leaves the look, the aim, the throw
   and the switch. The walk and fire stay the menu's, as on the 360.
-- PR 1717 did the other half: the open menu is drawn, so it can be seen.
+- PR 1717 made the open menu visible.
 - **Unknown:** what the scripts' menu does with fire and B, and whether it
-  times out. In the port it ends by a pick or a weapon switch. To settle it,
+  times out. In the port fire and B do nothing there. To settle it,
   read the menu's module (support-menu-list.md says how).
 
 ## Throws cut short (functional bugs, not seen in the log)
@@ -82,7 +98,12 @@ leaves the hero on the 360.
 `hands-check:` (`crates/m2-alpha/src/hands.rs`), a diagnostic of the port's:
 one line each time what holds the hero's controls, the throw, the smoke or the
 weapons' being away changes, with the pose and how long the last state held.
-If it happens again, the last such line names what held them.
+It also names the clips under way on the hero (grab, throw, bash, detonate,
+switch, reload, pick up, subdue), read from the player and not from the
+fight, so a clip left running shows with `throw none`.
+
+If it happens again, the last such line names what held the hero. One that
+reads `controls hers, throw none, clips none` rules all of these out.
 
 ## Verification
 
@@ -93,8 +114,9 @@ Synthetic data only:
 `a_smoke_throw_cut_short_leaves_the_smoke_hers_and_nothing_under_way`,
 `a_smoke_thrown_is_not_given_back`,
 `weapons_put_away_mid_throw_leave_no_throw_behind`,
-`a_grabs_first_event_is_met_on_its_first_step` and
-`what_holds_her_is_told_as_it_changes_and_for_how_long`.
+`a_grabs_first_event_is_met_on_its_first_step`,
+`what_holds_her_is_told_as_it_changes_and_for_how_long` and
+`a_clip_left_running_is_named_though_the_fight_has_no_throw`.
 
 **Play check needed:** throw support smoke and grenades several times, walking
 and switching weapons at once each time. Call an item while the helicopter is
