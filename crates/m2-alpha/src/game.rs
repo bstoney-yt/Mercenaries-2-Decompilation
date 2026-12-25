@@ -2177,6 +2177,9 @@ impl Game {
                 for (part, took) in physics.take_step_parts() {
                     crate::spans::add(part, took);
                 }
+                if id.is_none() || gunner {
+                    self.bikes.leave();
+                }
                 match id.and_then(|(id, v)| Some((physics.vehicle_transform(id)?, v, id))) {
                     Some((at, v, id)) => {
                         let speed = physics.vehicle_speed(id);
