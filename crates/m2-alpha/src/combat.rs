@@ -779,6 +779,9 @@ const THROW_GAP: f32 = RPG_RELOAD * 0.5;
 /// her hero template starts her with them, and the hero script fills
 /// every weapon she holds to its most.
 pub const MAX_GRENADES: u32 = 9;
+/// Whether she carries the C4 and the mines where nothing names her
+/// weapons ([`Combat::carry_thrown`]).
+const CARRIED: [bool; 2] = [true, false];
 /// A melee bash: how far ahead of her it reaches (from her chest, or her
 /// knees for a low one at something on the ground), how wide (the cosine
 /// of its half-angle), how much it hurts what of the world's it meets (a
@@ -2153,12 +2156,34 @@ impl Picked {
 
 /// What an ammunition pickup's `Pickup` records give her, by the weapons
 /// she carries now ([`Combat::refill`]): rounds for her rifle and for the
-/// gun in the launcher's place, and grenades.
+/// gun in the launcher's place, grenades, C4 and mines.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Refill {
     pub rifle: u32,
     pub launcher: u32,
     pub grenades: u32,
+    pub charges: u32,
+    pub mines: u32,
+}
+
+impl Refill {
+    /// Whether a weapon of hers takes any of it, with room for it or not.
+    pub fn any(self) -> bool {
+        self != Self::default()
+    }
+
+    /// How many of explosive `i` (0 grenades, 1 C4, 2 mines).
+    fn explosives_mut(&mut self, i: usize) -> &mut u32 {
+        match i {
+            1 => &mut self.charges,
+            2 => &mut self.mines,
+            _ => &mut self.grenades,
+        }
+    }
+
+    fn explosives(mut self, i: usize) -> u32 {
+        *self.explosives_mut(i)
+    }
 }
 
 /// An explosive in her hand, to draw: what it is, and whether on her
@@ -2969,6 +2994,9 @@ pub struct Combat {
     pub explosive: usize,
     pub charges: u32,
     pub mines: u32,
+    /// The C4 and the mines are among her weapons, with any left or none
+    /// ([`Combat::carry_thrown`]).
+    carried: [bool; 2],
     /// The last charge's number ([`Combat::charges_lying`]).
     charges_thrown: u32,
     /// Her armed mines are the scripts' (`proximitymine` sets them off):
@@ -3505,6 +3533,7 @@ impl Default for Combat {
             explosive: 0,
             charges: 0,
             mines: 0,
+            carried: CARRIED,
             charges_thrown: 0,
             scripted_mines: false,
             mine_guids: std::collections::HashMap::new(),
@@ -4019,6 +4048,7 @@ impl Combat {
         self.grenades = 0;
         self.charges = 0;
         self.mines = 0;
+        self.carried = CARRIED;
         self.explosive = 0;
         self.weapon = Weapon::Rifle;
     }
@@ -4109,30 +4139,46 @@ impl Combat {
 
     /// What an ammunition pickup's `Pickup` records (each its ammunition
     /// template and amount) give her: each record goes to the first of her
-    /// rifle, the gun in the launcher's place and her grenades that
-    /// `takes` it (asked with the weapon's template, the ammunition it
-    /// fires and the record's). A gun's amount counts its clips (the
-    /// crate launcher's 3 are the footage's "6 2"); a thrown weapon's
-    /// counts itself.
+    /// rifle, the gun in the launcher's place and the thrown weapons she
+    /// carries ([`carries_thrown`](Self::carries_thrown)) that `takes` it
+    /// (asked with the weapon's template, the ammunition it fires and the
+    /// record's). A gun's amount counts its clips (the crate launcher's 3
+    /// are the footage's "6 2"); a thrown weapon's counts itself.
+    ///
+    /// From the 360 code (0x8228F5E8 -> 0x82285C98): a record goes to a
+    /// weapon she carries that fires it, whatever that weapon has left, so
+    /// her C4 takes a charge with none in reserve.
     pub fn refill(
         &self,
         records: &[(u32, u32)],
         takes: impl Fn(Option<u32>, Option<u32>, u32) -> bool,
     ) -> Refill {
         let gun = |g: &Rifle, ammo| takes(g.template, g.ammo.map(|a| a.template), ammo);
-        let grenade = self.throwables.first().and_then(Option::as_ref);
         let mut out = Refill::default();
         for &(ammo, n) in records {
             if gun(&self.rifle, ammo) {
                 out.rifle += n * self.rifle.clip.max(1);
             } else if self.second.is_some() && gun(&self.launcher, ammo) {
                 out.launcher += n * self.launcher.clip.max(1);
-            } else if grenade.is_some_and(|g| takes(Some(g.template), Some(g.ammo.template), ammo))
-            {
-                out.grenades += n;
+            } else if let Some(i) = self.thrown_taking(ammo, &takes) {
+                *out.explosives_mut(i) += n;
             }
         }
         out
+    }
+
+    /// The first of the thrown weapons she carries that `takes` the
+    /// ammunition `ammo` ([`refill`](Self::refill)).
+    fn thrown_taking(
+        &self,
+        ammo: u32,
+        takes: &impl Fn(Option<u32>, Option<u32>, u32) -> bool,
+    ) -> Option<usize> {
+        self.throwables.iter().enumerate().position(|(i, t)| {
+            self.carries_thrown(i)
+                && t.as_ref()
+                    .is_some_and(|t| takes(Some(t.template), Some(t.ammo.template), ammo))
+        })
     }
 
     /// What a pickup gives her ([`refill`](Self::refill)), and its health:
@@ -4144,7 +4190,13 @@ impl Combat {
         if let Some(w) = self.second.filter(|_| refill.launcher > 0) {
             self.take_ammo(w, refill.launcher);
         }
-        self.grenades = (self.grenades + refill.grenades).min(MAX_GRENADES);
+        for i in 0..3 {
+            // Over its most already (the scripts' endless reserve), it
+            // keeps what it has.
+            let most = self.most_explosives(i);
+            let n = self.explosives_mut(i);
+            *n = n.saturating_add(refill.explosives(i)).min(most).max(*n);
+        }
         self.hp = (self.hp + health).min(self.max_hp);
     }
 
@@ -4159,7 +4211,8 @@ impl Combat {
                 .is_some_and(|r| r.stored < self.launcher.spare);
         rifle
             || launcher
-            || (refill.grenades > 0 && self.grenades < MAX_GRENADES)
+            || (0..3)
+                .any(|i| refill.explosives(i) > 0 && self.explosives(i) < self.most_explosives(i))
             || (health > 0.0 && self.hp < self.max_hp)
     }
 
@@ -4167,8 +4220,9 @@ impl Combat {
     /// amount) and `health` give her nothing she has room for leaves it
     /// lying, for the log: each record a weapon of hers takes (as
     /// [`refill`](Self::refill) asks `takes`) with that weapon's rounds and
-    /// room, how many records none of hers takes and what hers fire, and
-    /// her health against the most. `name` names a template.
+    /// room, the records that give none (an amount of 0: the `Ammo Pickup
+    /// (1xC4)`'s grenades), how many none of hers takes and what hers fire,
+    /// and her health against the most. `name` names a template.
     pub fn refusal(
         &self,
         records: &[(u32, u32)],
@@ -4177,11 +4231,12 @@ impl Combat {
         name: impl Fn(u32) -> String,
     ) -> String {
         let gun = |g: &Rifle, ammo| takes(g.template, g.ammo.map(|a| a.template), ammo);
-        let grenade = self.throwables.first().and_then(Option::as_ref);
         let mut why = Vec::new();
         let mut none = 0;
         for &(ammo, n) in records {
-            if gun(&self.rifle, ammo) {
+            if n == 0 {
+                why.push(format!("its {} record gives none", name(ammo)));
+            } else if gun(&self.rifle, ammo) {
                 let r = self.rifle_rounds;
                 why.push(format!(
                     "{} {n} to her {}, full at {}+{} of {} spare",
@@ -4201,12 +4256,13 @@ impl Combat {
                     r.stored,
                     self.launcher.spare
                 ));
-            } else if grenade.is_some_and(|g| takes(Some(g.template), Some(g.ammo.template), ammo))
-            {
+            } else if let Some(i) = self.thrown_taking(ammo, &takes) {
                 why.push(format!(
-                    "{} {n} to her grenades, full at {} of {MAX_GRENADES}",
+                    "{} {n} to her {}, at {} of {}",
                     name(ammo),
-                    self.grenades
+                    self.throwables[i].as_ref().map_or("?", |t| &t.name),
+                    self.explosives(i),
+                    self.most_explosives(i)
                 ));
             } else {
                 none += 1;
@@ -4214,6 +4270,11 @@ impl Combat {
         }
         if none > 0 {
             let fires = |g: &Rifle| g.ammo.map_or_else(|| "?".to_owned(), |a| name(a.template));
+            let thrown: Vec<String> = (0..self.throwables.len())
+                .filter(|&i| self.carries_thrown(i))
+                .filter_map(|i| self.throwables[i].as_ref())
+                .map(|t| format!(", her {} is {}", t.name, name(t.ammo.template)))
+                .collect();
             why.push(format!(
                 "{none} of {} records for no weapon of hers (her {} fires {}{}{})",
                 records.len(),
@@ -4227,9 +4288,10 @@ impl Combat {
                     ),
                     None => String::new(),
                 },
-                match grenade {
-                    Some(g) => format!(", her grenades are {}", name(g.ammo.template)),
-                    None => ", no grenades".to_owned(),
+                if thrown.is_empty() {
+                    ", nothing to throw".to_owned()
+                } else {
+                    thrown.concat()
                 }
             ));
         }
@@ -5226,13 +5288,10 @@ impl Combat {
                     Weapon::GrenadeLauncher => self.lob(f),
                 }
             }
-            if trigger.next_explosive && self.throwables.len() > 1 {
-                // The next she carries any of, round to the grenades.
-                let (n, at) = (self.throwables.len(), self.explosive);
-                self.explosive = (1..=n)
-                    .map(|k| (at + k) % n)
-                    .find(|&i| self.throwables[i].is_some() && self.explosives(i) > 0)
-                    .unwrap_or(0);
+            // Not between the grab and the throw: what she grabbed is what
+            // goes (invented; the 360's test is not traced).
+            if trigger.next_explosive && !self.grab_pending && self.throwables.len() > 1 {
+                self.next_explosive();
             }
             if trigger.detonate && !self.detonate_pending {
                 if f.player.start_detonate() {
@@ -9757,6 +9816,61 @@ impl Combat {
         }
     }
 
+    /// The most of explosive `i` she can have (its `MaxAmmoReserve`).
+    fn most_explosives(&self, i: usize) -> u32 {
+        match i {
+            0 => MAX_GRENADES,
+            _ => (self.throwables.get(i).and_then(Option::as_ref)).map_or(0, |t| t.max),
+        }
+    }
+
+    /// Whether explosive `i` is among her weapons, with any left or none.
+    ///
+    /// Always for the grenades: a loadout without them has no way back to
+    /// them here, as a grenade lying there is not taken up as the weapon
+    /// it is (invented). One she has any of is hers, however she got it
+    /// (the cheats).
+    fn carries_thrown(&self, i: usize) -> bool {
+        self.throwables.get(i).is_some_and(Option::is_some)
+            && (i == 0 || self.carried[i - 1] || self.explosives(i) > 0)
+    }
+
+    /// Her weapons are now `names` (her template's, or the scripts'
+    /// loadout): the C4 and the mines are hers if named, each a weapon in
+    /// her list whatever its reserve.
+    ///
+    /// With none named, the grenades and C4 (invented, as is the carbine
+    /// she then has: a loaded save has given an empty loadout, playtest
+    /// 2026-12-24). Every hero's start and the sickbay's loadout have both.
+    pub fn carry_thrown<'a>(&mut self, names: impl IntoIterator<Item = &'a str>) {
+        let mut names = names.into_iter().peekable();
+        if names.peek().is_none() {
+            self.carried = CARRIED;
+            return;
+        }
+        self.carried = [false; 2];
+        for name in names {
+            self.carried[0] |= name.eq_ignore_ascii_case("C4");
+            self.carried[1] |= name.eq_ignore_ascii_case("Proximity Mine");
+        }
+    }
+
+    /// The next thrown weapon she carries is the one she throws, with any
+    /// left or none.
+    ///
+    /// Inferred from the 360 code: the secondary in use and the stowed one
+    /// (inventory +0x04 and +0x10) are weapons, and none of the traced
+    /// inventory moves reads a reserve; what is left counts only as one is
+    /// taken in hand (`Thrown_SpawnInHand` 0x8227F1C8). The button's own
+    /// code is not traced.
+    fn next_explosive(&mut self) {
+        let (n, at) = (self.throwables.len(), self.explosive);
+        self.explosive = (1..=n)
+            .map(|k| (at + k) % n)
+            .find(|&i| self.carries_thrown(i))
+            .unwrap_or(0);
+    }
+
     /// How many of explosive `i` she has.
     fn explosives(&self, i: usize) -> u32 {
         match i {
@@ -9778,8 +9892,9 @@ impl Combat {
     }
 
     /// What the HUD's explosives box shows: its name, how many, and its
-    /// icon where it isn't the grenade's. The smoke while it is hers to
-    /// throw, else the explosive she throws now.
+    /// icon where it isn't the grenade's (its `WeaponUI` texture, as
+    /// 0x8234F458 sends it). The smoke while it is hers to throw, else the
+    /// explosive she throws now.
     ///
     /// From the 360 code: a designator is a temporary secondary weapon in
     /// the place of hers (`Weapon_AttachInHand` 0x82291020, list flag
@@ -9795,7 +9910,10 @@ impl Combat {
             }
             _ => {
                 let (name, n) = self.explosive_left();
-                (name, n, None)
+                let icon = (self.throwables.get(self.explosive))
+                    .filter(|_| self.explosive > 0)
+                    .and_then(|t| t.as_ref()?.icon);
+                (name, n, icon)
             }
         }
     }
@@ -11837,7 +11955,7 @@ pub fn survival_check() -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     /// From the 360 code (0x8234E060): the reticle's spread is the gun's
     /// cone, made radians, times 1.8; the rifle's as its shots widen it.
     #[test]
@@ -16629,8 +16747,8 @@ mod tests {
             refill,
             Refill {
                 rifle: 90,
-                launcher: 0,
-                grenades: 2
+                grenades: 2,
+                ..Refill::default()
             }
         );
         assert!(combat.can_use(refill, 0.0));
@@ -16660,6 +16778,127 @@ mod tests {
         combat.rifle_rounds.stored = combat.rifle.spare;
         let rifle_only = combat.refill(&[(11, 1)], fires);
         assert!(!combat.can_use(rifle_only, 0.0));
+    }
+
+    /// A made-up thrown weapon: `template`, firing `template + 1`.
+    pub(crate) fn thrown_weapon(template: u32, name: &str, max: u32, icon: u32) -> Throwable {
+        Throwable {
+            template,
+            name: name.to_owned(),
+            model: None,
+            ammo: Ammo {
+                template: template + 1,
+                velocity: 0.0,
+                max_velocity: 0.0,
+                human_boost: 1.0,
+                gravity: 0.0,
+                damage: 0.0,
+                damage_min: 0.0,
+                falloff: (0.0, 0.0),
+                dropoff: 1.0,
+                hero: 1.0,
+                key: None,
+                blast: None,
+                timer: None,
+                timer_blast: None,
+                homing: None,
+                model: None,
+                sticky: false,
+                noise: None,
+            },
+            max,
+            speeds: [10.0; 3],
+            pitches: [-45.0, 0.0, 45.0],
+            throw_angle: 0.0,
+            cook: false,
+            detonator: (name == "C4").then_some(99),
+            detonator_model: None,
+            planted: None,
+            gravity_scale: m2_engine::weapons::DEFAULT_GRAVITY_SCALE,
+            icon: Some(icon),
+        }
+    }
+
+    // Playtest 2026-12-24: with no grenades and no C4 the switch did
+    // nothing, and the HUD kept the grenade's icon with C4 chosen. The C4
+    // is a weapon she carries, none left or not.
+    #[test]
+    fn she_switches_between_grenades_and_c4_with_none_and_throws_each() {
+        let mut physics = ground();
+        let dt = 1.0 / 60.0;
+        let mut player = Player::new(0.0, 0.0, 0.0, None);
+        for _ in 0..3 {
+            player.update(&physics, Default::default(), dt);
+        }
+        let mut people = People::default();
+        let arsenal = Arsenal::default();
+        let mut vehicles = Vec::new();
+        let mut combat = Combat::default();
+        combat.set_thrown(
+            thrown_weapon(20, "Grenade", 9, 1),
+            Some(thrown_weapon(30, "C4", 5, 2)),
+            Some(thrown_weapon(40, "Proximity Mine", 5, 3)),
+        );
+        combat.carbine_only();
+        combat.carry_thrown(["Carbine", "Grenade", "C4"]);
+        let mut step = |combat: &mut Combat, trigger: Trigger| {
+            let mut field = Field {
+                physics: &mut physics,
+                player: &mut player,
+                people: &mut people,
+                vehicles: &mut vehicles,
+                arsenal: &arsenal,
+                explosives: &mut [],
+            };
+            combat.step(&mut field, trigger, dt);
+        };
+        let switch = Trigger {
+            next_explosive: true,
+            ..Trigger::default()
+        };
+        let throw = Trigger {
+            throw: true,
+            ..Trigger::default()
+        };
+        let charges = |c: &Combat| c.charges_lying().count();
+        let grenades = |c: &Combat| {
+            c.projectiles
+                .iter()
+                .filter(|p| matches!(p, Projectile::Grenade { .. }))
+                .count()
+        };
+        // None of either: the switch still goes round the two she carries
+        // (not the mines), and nothing is thrown.
+        assert_eq!(combat.explosive_shown(), ("Grenade", 0, None));
+        step(&mut combat, switch);
+        assert_eq!(combat.explosive_shown(), ("C4", 0, Some(2)));
+        step(&mut combat, throw);
+        assert_eq!(charges(&combat), 0);
+        step(&mut combat, switch);
+        assert_eq!(combat.explosive_shown().0, "Grenade");
+        // One of each: each thrown as itself, the count down by one.
+        combat.grenades = 1;
+        combat.charges = 1;
+        step(&mut combat, throw);
+        assert_eq!((grenades(&combat), charges(&combat)), (1, 0));
+        assert_eq!((combat.grenades, combat.charges), (0, 1));
+        step(&mut combat, switch);
+        assert_eq!(combat.explosive_shown(), ("C4", 1, Some(2)));
+        combat.reload = 0.0;
+        step(&mut combat, throw);
+        assert_eq!(charges(&combat), 1);
+        assert_eq!((combat.grenades, combat.charges), (0, 0));
+        step(&mut combat, switch);
+        assert_eq!(combat.explosive_shown().0, "Grenade");
+        // A grenade grabbed is a grenade thrown: no switch in between.
+        combat.grab_pending = true;
+        step(&mut combat, switch);
+        assert_eq!(combat.explosive_shown().0, "Grenade");
+        // Without C4 among her weapons there is nothing to switch to.
+        combat.grab_pending = false;
+        combat.carry_thrown(["Carbine", "Grenade"]);
+        step(&mut combat, switch);
+        assert_eq!(combat.explosive_shown().0, "Grenade");
     }
 
     // `Human.SetFireLock` (the shooting gallery, PmcCon031-034, before its

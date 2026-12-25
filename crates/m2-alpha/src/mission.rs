@@ -5510,6 +5510,7 @@ impl MissionLink {
                             }
                             None => game.combat.carbine_only(),
                         }
+                        game.combat.carry_thrown(weapons.iter().map(String::as_str));
                         game.combat.scripted_loadout = true;
                     }
                     Command::Reserve {

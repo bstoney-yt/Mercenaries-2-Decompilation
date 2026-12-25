@@ -563,6 +563,7 @@ fn own_explosives(combat: &mut Combat, explosives: Vec<(String, u32)>) {
     combat.grenades = fresh.grenades;
     combat.charges = fresh.charges;
     combat.mines = fresh.mines;
+    combat.carry_thrown(explosives.iter().map(|(name, _)| name.as_str()));
     for (name, n) in explosives {
         match name.to_ascii_lowercase().as_str() {
             "grenade" => combat.grenades = n,
@@ -5605,7 +5606,8 @@ fn take_up(
         combat.take_supplies(refill, p.what.health);
         eprintln!(
             "pickup: she takes {} ({:#x}) at {:.1}: {} rounds for her {}, {} for her {}, \
-             {} grenades, {} health; she has {}+{}, {:?}, {} grenades",
+             {} grenades, {} C4, {} mines, {} health; she has {}+{}, {:?}, {} grenades, \
+             {} C4, {} mines",
             templates.by_id(p.what.template).map_or("?", |t| t.0),
             p.what.template,
             p.at,
@@ -5616,11 +5618,15 @@ fn take_up(
                 .second
                 .map_or("nothing", |_| combat.launcher.name.as_str()),
             refill.grenades,
+            refill.charges,
+            refill.mines,
             p.what.health,
             combat.rifle_rounds.clip,
             combat.rifle_rounds.stored,
             combat.launcher_rounds.map(|r| (r.clip, r.stored)),
-            combat.grenades
+            combat.grenades,
+            combat.charges,
+            combat.mines
         );
         return;
     };
@@ -9620,11 +9626,10 @@ fn usable_pickup(
         .pickups
         .get(&what.template)
         .is_some_and(|t| t.walked.is_empty() && t.kind != m2_engine::pickup::EQUIPMENT);
-    let matches = refill.rifle > 0 || refill.launcher > 0 || refill.grenades > 0;
     let health_only = no_ammo && what.weapon.is_none();
     // A pickup with ammunition records is taken only so, its health
     // records or not (0x8228F5E8 counts a `Type` 1 match alone).
-    what.is_money() || health_only || matches
+    what.is_money() || health_only || refill.any()
 }
 
 /// What a press of the weapon switch picks.
@@ -10701,6 +10706,99 @@ mod tests {
             ..Default::default()
         };
         assert!(usable_pickup(&templates, &coilgun_ammo, full));
+    }
+
+    // Playtest 2026-12-24, on the roof in OilCon002, with synthetic data
+    // of the shapes its log shows: the C4 crate (a grenade record of 0 and
+    // a C4 one of 1) goes to the C4 she carries none of; the grenades to
+    // hers at 0; the rockets stay with no launcher.
+    #[test]
+    fn a_c4_crate_is_taken_with_no_c4_left_and_rockets_are_not() {
+        use crate::combat::{Refill, tests::thrown_weapon};
+        use m2_engine::pickup::{AMMUNITION, PickupInfo};
+        let (grenade, c4, rocket) = (21, 31, 51);
+        let (one_c4, box_of, rockets) = (1, 2, 3);
+        let mut templates = m2_engine::Templates::default();
+        for (id, gives) in [
+            (one_c4, vec![(grenade, 0), (c4, 1)]),
+            (box_of, vec![(grenade, 20), (c4, 0)]),
+            (rockets, vec![(rocket, 20)]),
+        ] {
+            templates.leavings.pickups.insert(
+                id,
+                PickupInfo {
+                    kind: AMMUNITION,
+                    radius: 1.0,
+                    ammo: Some(gives[0].0),
+                    rounds: gives[0].1,
+                    walked: gives.clone(),
+                    gives,
+                    heals: 0,
+                    icon: None,
+                    effect: None,
+                },
+            );
+        }
+        let mut combat = Combat::default();
+        combat.set_thrown(
+            thrown_weapon(20, "Grenade", 9, 1),
+            Some(thrown_weapon(30, "C4", 5, 2)),
+            None,
+        );
+        // The scripts' loadout: both, with nothing in reserve.
+        combat.carbine_only();
+        combat.carry_thrown(["Carbine", "Grenade", "C4"]);
+        let mut flights = crate::flights::Flights::default();
+        let mut player = Player::new(0.0, 0.0, 0.0, None);
+        let lying = |template| crate::flights::Leaves {
+            template,
+            ..Default::default()
+        };
+        let mut take = |combat: &mut Combat, template| {
+            let what = lying(template);
+            let refill = crate::mission::refill(&templates, combat, &what);
+            let usable = usable_pickup(&templates, &what, refill);
+            if usable {
+                let p = crate::flights::Pickup {
+                    from: 0,
+                    what,
+                    at: Vec3::ZERO,
+                    yaw: 0.0,
+                };
+                take_up(combat, &mut flights, &templates, &mut player, p, true);
+            }
+            usable
+        };
+        assert!(take(&mut combat, one_c4));
+        assert_eq!((combat.grenades, combat.charges), (0, 1));
+        assert!(take(&mut combat, box_of));
+        assert_eq!((combat.grenades, combat.charges), (9, 1));
+        // To her most and no further; full, it is still taken (no room
+        // test in 0x82285C98).
+        for _ in 0..5 {
+            assert!(take(&mut combat, one_c4));
+        }
+        assert_eq!(combat.charges, 5);
+        assert!(!take(&mut combat, rockets));
+        // An empty loadout (a loaded save's) leaves her the C4 too; one
+        // that names other weapons does not, and the crate stays.
+        combat.carbine_only();
+        combat.carry_thrown([]);
+        assert!(take(&mut combat, one_c4));
+        combat.carbine_only();
+        combat.carry_thrown(["Carbine", "Grenade"]);
+        assert!(!take(&mut combat, one_c4));
+        assert_eq!(combat.charges, 0);
+        let refill = crate::mission::refill(&templates, &combat, &lying(one_c4));
+        assert_eq!(refill, Refill::default());
+        // The log says the grenade record gives none, not that she is full.
+        let why = crate::mission::refusal(&templates, &combat, &lying(one_c4));
+        assert!(why.contains("0x15 record gives none"), "{why}");
+        assert!(!why.contains("to her Grenade"), "{why}");
+        assert!(
+            why.contains("1 of 2 records for no weapon of hers"),
+            "{why}"
+        );
     }
 
     #[test]
