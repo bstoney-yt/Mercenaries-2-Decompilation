@@ -187,7 +187,7 @@ used.
 ## Gap record
 
 Each gap in [GAPS.md](GAPS.md) has an id (`A` animation, `M` character
-movement, `P` physics, `U` UI), a class, a priority and these eight fields:
+movement, `P` physics, `U` UI, `T` terrain), a class, a priority and these eight fields:
 
 1. **Original**: what the original game does, with its evidence level
    (or Unknown), naming which step above each claim has reached.

@@ -910,6 +910,12 @@ impl MaterialCache {
         }
     }
 
+    /// Whether material `id` is held: defined, and not yet given back for
+    /// the last time.
+    pub fn is_held(&self, id: MaterialId) -> bool {
+        self.held.contains_key(&id)
+    }
+
     /// Holds texture `hash` for good: one drawn by something other than a
     /// model material (the ground, the sea's foam), never freed by
     /// [`release`](Self::release).
