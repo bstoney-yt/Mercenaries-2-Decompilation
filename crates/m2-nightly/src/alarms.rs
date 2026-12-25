@@ -347,7 +347,10 @@ pub fn scan(log: &str, th: &Thresholds) -> Vec<Failure> {
             unrevived.add(at);
         // crates/m2-alpha/src/sound.rs, `watch_blasts` and `watch_fires`.
         } else if line.starts_with("sound: ") {
-            if let Some(peak) = between(line, "mix peak ", " (over 1 clips)")
+            // The figure before the mix's limiter, where the line has it:
+            // the other can't pass 1.0 then.
+            if let Some(peak) = between(line, "(over 1 clips), ", " before the limiter")
+                .or_else(|| between(line, "mix peak ", " (over 1 clips)"))
                 .and_then(|p| p.trim().parse::<f64>().ok())
             {
                 if peak > 1.0 {

@@ -1,4 +1,7 @@
-# Shotgun shot nearly silent (open, cause unknown)
+# Shotgun shot nearly silent
+
+The next log showed the second open point below, a record taken where the
+cue list layers several: see [mixed-cues-and-levels.md](mixed-cues-and-levels.md).
 
 Seen 2026-12-24, native Linux build 7e3e0886, not tried on Windows: the
 shotgun sounds almost silent when fired, as if suppressed. Not fixed. The
