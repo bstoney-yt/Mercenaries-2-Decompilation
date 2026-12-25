@@ -7,7 +7,7 @@ It reads your own installed copy of the PC game and brings none of the game's fi
 
 [![CI](https://github.com/bstoney-yt/Mercenaries-2-Decompilation/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/bstoney-yt/Mercenaries-2-Decompilation/actions/workflows/ci.yml)
 ![Status: the Beta in progress](https://img.shields.io/badge/status-the%20Beta%20in%20progress-orange)
-![Platform: Windows](https://img.shields.io/badge/platform-Windows-0078D6)
+![Platforms: Windows, Linux, Android](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20Android-0078D6)
 ![Language: Rust](https://img.shields.io/badge/language-Rust-B7410E)
 ![Renderer: wgpu (D3D12 / Vulkan)](https://img.shields.io/badge/renderer-wgpu%20(D3D12%20%2F%20Vulkan)-5C2D91)
 ![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)
@@ -48,8 +48,15 @@ be established, we reproduce it; where it can't yet, the code says so.
 
 ## Where it stands
 
-The current milestone is **the Beta**: single-player, Windows-only, and the whole
-story playable from start to finish without skips.
+The current milestone is **the Beta**: single-player, and the whole
+story playable from start to finish without skips. The platforms are not equally far along:
+
+- **Windows:** the only platform with published downloads (see [Play it](#play-it)).
+- **Linux:** no download; build it from source. CI lints and tests it, and it has been
+  played on one laptop, with an Xbox controller and sound.
+- **Android:** no download; build the app yourself, following
+  [`android/README.md`](android/README.md). It is for arm64 phones and tablets with
+  Vulkan. CI does not build it.
 
 | Area | State |
 |---|---|

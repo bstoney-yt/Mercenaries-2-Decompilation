@@ -1442,8 +1442,10 @@ def build_join(d: dict) -> str:
   <ol class="need">
     <li><strong>Your own copy of the game, for PC, installed.</strong> The Beta reads its data from your install at run time.
     Nothing from the game is in the repository or on this site.</li>
-    <li><strong>Windows and Rust.</strong> The toolchain is pinned in the repository and installs itself through rustup.
-    Crates that don't touch Windows also build on Linux and macOS.</li>
+    <li><strong>Rust, on Windows or Linux.</strong> The toolchain is pinned in the repository and installs itself through rustup.
+    Only Windows has published downloads. Linux builds from source, is linted and tested in CI, and has been played on one laptop.
+    Android (arm64 with Vulkan) is an app you build yourself, following
+    <a href="{repo}/blob/main/android/README.md">its guide</a>; CI does not build it.</li>
     <li><strong>For mapping work: Ghidra and your own copy of the Xbox 360 version.</strong> Optional. That's where the
     original behavior is traced from. Findings need no Rust.</li>
     <li><strong>An AI coding agent and a GitHub account.</strong> Any agent that can run a shell and git works.</li>

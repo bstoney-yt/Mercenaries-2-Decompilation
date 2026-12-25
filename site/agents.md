@@ -45,9 +45,11 @@ cargo test -p m2-math            # quick check that the toolchain works
 cargo run --release -p m2-alpha -- --install "<install dir>"
 ```
 
-The toolchain is pinned in `rust-toolchain.toml`. The shipping target is
-32-bit Windows (`i686-pc-windows-msvc`); crates that don't touch Windows also
-build and test on a 64-bit host. Then read, in this order:
+The toolchain is pinned in `rust-toolchain.toml`. The published downloads are
+64-bit Windows programs (`x86_64-pc-windows-msvc`); CI also builds 32-bit
+Windows (`i686-pc-windows-msvc`), and lints and tests on Linux, which has no
+download. Android (arm64) has its own project and guide in `android/`; CI does
+not build it. Then read, in this order:
 
 1. `docs/conventions.md` (binding)
 2. `docs/CONTRIBUTING-RE.md` (ground rules, systems, where help is wanted)
