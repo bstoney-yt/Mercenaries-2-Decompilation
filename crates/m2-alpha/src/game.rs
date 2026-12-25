@@ -241,6 +241,8 @@ pub struct Game {
     pub steer: f32,
     /// What stops her vehicle dead, for the log ([`crate::halt`]).
     halts: crate::halt::Halts,
+    /// How her motorbike steers, for the log ([`crate::bike_log`]).
+    bikes: crate::bike_log::BikeLog,
     /// Seconds until vehicles' held effects are next asked for.
     held_fx_wait: f32,
     /// The light of the atmosphere region the player is in.
@@ -722,6 +724,7 @@ impl Game {
             camera_drive: Default::default(),
             steer: 0.0,
             halts: crate::halt::Halts::default(),
+            bikes: crate::bike_log::BikeLog::default(),
             held_fx_wait: 0.0,
             sky: AtmosphereMix::default(),
             screen_scroll: Default::default(),
@@ -2169,6 +2172,10 @@ impl Game {
                 match id.and_then(|(id, v)| Some((physics.vehicle_transform(id)?, v, id))) {
                     Some((at, v, id)) => {
                         let speed = physics.vehicle_speed(id);
+                        if !gunner {
+                            let asked = (self.steer, intent.steer_stick, self.throttle);
+                            self.bikes.watch(physics, id, &v.spec, asked, dt);
+                        }
                         if let Some(i) = player.driving {
                             self.halts.watch(
                                 physics,
