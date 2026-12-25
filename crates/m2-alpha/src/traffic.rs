@@ -39,8 +39,12 @@
 //! A car or a tank a layer places with a patrol of its own
 //! ([`m2_engine::world::VehiclePatrol`]) drives that path the same way
 //! while it has a driver aboard. It is put out by the layers or the
-//! scripts, never here. What each of the scripts' vehicles is ordered to
-//! do is logged once as it comes into play ([`Traffic::order`]).
+//! scripts, never here. Once the scripts order its driver to go somewhere,
+//! to stop or to idle, or clear their goals, its patrol is over for good
+//! ([`Traffic::take_orders`]; the port's own rule: whether the 360's goes
+//! back to it isn't traced). What each of the scripts' vehicles is ordered
+//! to do is logged as it comes into play, and again when a driver comes or
+//! goes or the scripts take it over ([`Traffic::order`]).
 //!
 //! Each spawner has one vehicle out at a time. A vehicle the player takes
 //! over is still that one, from the 360 code (`Spawner_OccupantGone`
@@ -114,8 +118,12 @@ pub struct Traffic {
     /// The body each of those last drove with: another one (its layer
     /// loaded again) sets out afresh.
     bodies: HashMap<u32, VehicleId>,
-    /// The scripts' vehicles whose order has been logged.
-    told: HashSet<VehicleId>,
+    /// The placed vehicles whose driver the scripts have given orders: off
+    /// their patrol.
+    scripted: HashSet<u32>,
+    /// The scripts' vehicles whose order has been logged: whether each then
+    /// had a driver and was under the scripts' orders.
+    told: HashMap<VehicleId, (bool, bool)>,
     indexed: bool,
     /// Per spawner: seconds before it may spawn again.
     wait: HashMap<u32, f32>,
@@ -462,6 +470,21 @@ impl Traffic {
         }
     }
 
+    /// The scripts have given the driver of `vehicle` orders of their own:
+    /// a placed car or tank leaves its patrol, and stays off it when they
+    /// are done.
+    pub fn take_orders(&mut self, vehicle: u32) {
+        self.scripted.insert(vehicle);
+    }
+
+    /// `vehicles` went out with their layer: loaded again, they are under
+    /// nobody's orders.
+    pub fn release(&mut self, vehicles: &[u32]) {
+        for v in vehicles {
+            self.scripted.remove(v);
+        }
+    }
+
     /// Whether vehicle `v` drives a path here.
     pub fn patrols(&self, v: &ParkedVehicle) -> bool {
         let Some(e) = v.spot.map(|(e, _, _)| e).or(v.guid) else {
@@ -470,7 +493,9 @@ impl Traffic {
         match self.points.get(&e) {
             Some(p) => p.route.len() >= 2,
             None => {
-                v.exhausting(false) && (self.patrols.get(&e)).is_some_and(|p| p.route.len() >= 2)
+                v.exhausting(false)
+                    && !self.scripted.contains(&v.guid.unwrap_or(e))
+                    && (self.patrols.get(&e)).is_some_and(|p| p.route.len() >= 2)
             }
         }
     }
@@ -483,12 +508,17 @@ impl Traffic {
         } else {
             "no driver aboard"
         };
-        let patrol = match (self.points.get(&guid), self.patrols.get(&guid)) {
+        // Looked up as [`drive`](Self::drive) does.
+        let entity = v.spot.map_or(guid, |(e, _, _)| e);
+        let patrol = match (self.points.get(&entity), self.patrols.get(&entity)) {
             (Some(p), _) => Some((None, &p.route, p.haste)),
             (None, Some(p)) => Some((Some(p.path), &p.route, Some(p.haste))),
             (None, None) => None,
         };
         let order = match patrol {
+            Some((Some(_), ..)) if self.scripted.contains(&guid) => {
+                "the scripts have given its driver orders: off its patrol".into()
+            }
             None => "no patrol of its own in its layer: it stands until the scripts send it".into(),
             Some((path, route, _)) if route.len() < 2 => format!(
                 "a patrol with no path to drive (path entity {:#x}, {} points): it stands",
@@ -530,10 +560,11 @@ impl Traffic {
             if self.indexed
                 && let Some(guid) = v.guid
                 && !v.spec.is_helicopter()
-                && !self.told.contains(&id)
+                && let now = (v.exhausting(false), self.scripted.contains(&guid))
+                && self.told.get(&id) != Some(&now)
                 && let Some(at) = physics.vehicle_transform(id)
             {
-                self.told.insert(id);
+                self.told.insert(id, now);
                 eprintln!("{}", self.order(v, guid, at.w_axis.truncate()));
             }
             // Its spawner's (or its boat's) patrol, else its own, which
@@ -551,6 +582,18 @@ impl Traffic {
             }
             if !self.points.contains_key(&entity) {
                 if !v.exhausting(false) {
+                    continue;
+                }
+                // The scripts' now: it parks, unless a move of theirs
+                // drives it after this ([`crate::paths`]).
+                if self.scripted.contains(&v.guid.unwrap_or(entity)) {
+                    if self.bodies.get(&entity) == Some(&id) {
+                        let parked = VehicleControls {
+                            parked: true,
+                            ..VehicleControls::default()
+                        };
+                        drive_ai(physics, id, parked);
+                    }
                     continue;
                 }
                 if self.bodies.insert(entity, id) != Some(id) {
@@ -1704,6 +1747,67 @@ mod tests {
         assert!(far < 1.0, "hers, went {far:.1} m");
     }
 
+    // A truck on its patrol told by the scripts to stop, sent somewhere, or
+    // its driver's goals cleared, comes to rest and stays: its patrol does
+    // not take it up again. Its layer loaded afresh, it drives it.
+    #[test]
+    fn the_scripts_orders_end_a_placed_trucks_patrol() {
+        use crate::paths::PathMoves;
+        use m2_game::path_order::PathMode;
+        fn stopped(paths: &mut PathMoves) {
+            paths.brake(7, 1);
+        }
+        fn sent(paths: &mut PathMoves) {
+            let to = vec![Vec3::new(0.0, 0.0, 45.0)];
+            paths.start(7, 1, to.clone(), to, PathMode::Oneway, Some(0.2), 0.0);
+        }
+        fn cleared(paths: &mut PathMoves) {
+            assert!(!paths.stop(7), "on no path of the scripts'");
+        }
+        fn cleared_on_the_way(paths: &mut PathMoves) {
+            sent(paths);
+            assert!(paths.stop(7));
+        }
+        type Told = fn(&mut PathMoves);
+        let orders: [(&str, Told); 4] = [
+            ("stopped", stopped),
+            ("sent", sent),
+            ("cleared", cleared),
+            ("cleared on the way", cleared_on_the_way),
+        ];
+        for (what, order) in orders {
+            let (mut t, mut p, v) = truck_on_patrol(7, &["seat_driver"]);
+            let far = goes(&mut t, &mut p, &v, None, 3.0);
+            assert!(far > 5.0, "{what}: on patrol went {far:.1} m");
+            let mut paths = PathMoves::default();
+            order(&mut paths);
+            t.take_orders(7);
+            assert!(!t.patrols(&v[0]), "{what}");
+            let id = v[0].id.unwrap();
+            let at = |p: &Physics| p.vehicle_transform(id).unwrap().w_axis.truncate();
+            let mut run = |p: &mut Physics, seconds: f32| {
+                let from = at(p);
+                for _ in 0..(seconds / TICK) as u32 {
+                    p.drive(id, VehicleControls::default());
+                    let none = crate::pursuers::Assaults::default();
+                    t.drive(p, &v, None, &none, TICK);
+                    paths.drive(p, &v, None, &|_| Vec::new(), TICK);
+                    p.step(TICK);
+                }
+                flat(at(p) - from).length()
+            };
+            // The patrol's end is at 180 m; the stand-in brakes at some 0.5 m/s2.
+            run(&mut p, 25.0);
+            let z = at(&p).z;
+            assert!(z < 150.0, "{what}: came to {z:.1}");
+            assert!(what != "sent" || z > 40.0, "came to {z:.1}");
+            let far = run(&mut p, 5.0);
+            assert!(far < 0.5, "{what}: then went {far:.1} m");
+            t.release(&[7]);
+            assert!(t.patrols(&v[0]), "{what}");
+        }
+    }
+
     // The spawners don't take a placed truck for theirs: nothing is sent
     // for it, and it isn't theirs to take away.
     #[test]
@@ -1728,6 +1832,21 @@ mod tests {
         assert!(!t.next[&7].1 && t.next[&7].0 <= 1, "{:?}", t.next[&7]);
     }
 
+    // A driver seated once it is in play: its order is logged again.
+    #[test]
+    fn a_trucks_order_is_logged_again_when_its_driver_comes() {
+        let (mut t, mut p, mut v) = truck_on_patrol(7, &[]);
+        let id = v[0].id.unwrap();
+        goes(&mut t, &mut p, &v, None, 0.1);
+        assert_eq!(t.told[&id], (false, false));
+        v[0].crew = vec![("seat_driver".to_owned(), "A Soldier".to_owned())];
+        goes(&mut t, &mut p, &v, None, 0.1);
+        assert_eq!(t.told[&id], (true, false));
+        t.take_orders(7);
+        goes(&mut t, &mut p, &v, None, 0.1);
+        assert_eq!(t.told[&id], (true, true));
+    }
+
     // What the log says of each of the scripts' vehicles' orders.
     #[test]
     fn the_log_names_each_trucks_order() {
@@ -1742,6 +1861,14 @@ mod tests {
             line.contains("5 points (path entity 0x200, one way)"),
             "{line}"
         );
+        t.take_orders(7);
+        assert!(said(&t, &v[0]).contains("off its patrol"));
+        t.release(&[7]);
+        // Under the scripts' guid, one of the layers' own by its entity.
+        v[0].spot = Some((7, Vec3::ZERO, 0.0));
+        let line = t.order(&v[0], 9, Vec3::ZERO);
+        assert!(line.contains("0x9") && line.contains("5 points"), "{line}");
+        v[0].spot = None;
         t.patrols.get_mut(&7).unwrap().route.clear();
         assert!(said(&t, &v[0]).contains("no path to drive (path entity 0x200, 0 points)"));
         t.patrols.clear();

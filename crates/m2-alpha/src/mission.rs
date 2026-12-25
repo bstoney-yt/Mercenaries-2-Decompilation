@@ -10542,6 +10542,47 @@ fn explosive_end(gone: bool, blew_up: bool, exists: bool) -> ExplosiveEnd {
     }
 }
 
+/// The vehicle command `c` takes off the patrol its layer gave it
+/// ([`crate::traffic::Traffic::take_orders`]): the one whose driver is
+/// given somewhere to go, told to stop, idle, attack or get out, or has
+/// their goals cleared. Not for a passenger's goals, an order to speak or
+/// turn, or a move with nowhere to go (it fails). The port's own rule: the
+/// scripts' order has the last word, as before placed cars and tanks had
+/// patrols.
+fn ordered_off_patrol(mission: &Mission, c: &Command) -> Option<u32> {
+    use m2_game::ai_order::Order;
+    let w = mission.world().borrow();
+    match c {
+        Command::Goal {
+            guid,
+            goal,
+            location,
+            target,
+            ..
+        } => {
+            let goes = match goal.as_str() {
+                "MoveTo" => {
+                    location.is_some() || target.is_some_and(|t| w.objects.contains_key(&t))
+                }
+                // Along a path whoever aboard is sent, their vehicle goes.
+                "PathMove" => {
+                    return w
+                        .vehicle_of(*guid)
+                        .filter(|_| target.is_some_and(|t| !mission.path(t).is_empty()));
+                }
+                "Idle" => true,
+                _ => false,
+            };
+            w.driven_by(*guid).filter(|_| goes)
+        }
+        Command::Order { guid, order } => w
+            .driven_by(*guid)
+            .filter(|_| !matches!(order, Order::Speak(_) | Order::Face(_))),
+        Command::ClearGoals { guid } => w.driven_by(*guid),
+        _ => None,
+    }
+}
+
 /// Takes the vehicles of a layer going out of the world (`entities`, the
 /// layer's guids) away with it: their bodies out of the physics, the
 /// scripts' guid and the layers' spot off them, and their guids forgotten
@@ -10567,6 +10608,7 @@ fn explosive_end(gone: bool, blew_up: bool, exists: bool) -> ExplosiveEnd {
 /// (nightly 2026-12-14: OilCon020, PirCon003, PirCon004 cancelled eight
 /// times in a row).
 fn drop_layer_vehicles(game: &mut Game, fleet: &mut Fleet, entities: &[u32]) -> usize {
+    game.traffic.release(entities);
     let driving = game.scene.player.as_ref().and_then(|p| p.driving);
     let gone = layer_vehicles_gone(&mut game.scene.vehicles, driving, entities);
     if let Some(world) = game.scene.world.as_mut() {
@@ -10633,6 +10675,9 @@ fn layer_vehicles_gone(
 }
 
 fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> bool {
+    if let Some(v) = ordered_off_patrol(mission, c) {
+        game.traffic.take_orders(v);
+    }
     // A goal, or none, in place of an order being carried out
     // ([`crate::orders`]).
     if let Command::Goal { guid, .. }
@@ -13004,6 +13049,47 @@ mod tests {
         );
         assert_eq!(explosive_end(false, false, true), ExplosiveEnd::Stands);
         assert_eq!(explosive_end(false, false, false), ExplosiveEnd::TakenAway);
+    }
+
+    // Which of the scripts' commands take a placed truck off its layer's
+    // patrol: its driver's moves, stops and cleared goals, not its
+    // gunner's, a word spoken, or a move to nowhere.
+    #[test]
+    fn a_drivers_orders_take_their_truck_off_its_patrol() {
+        use m2_game::ai_order::{Aim, Order};
+        use m2_game::api::{Command, Object};
+        use m2_game::mission::{GameData, Mission};
+        let m = Mission::new(GameData::default(), "Mattias", [0.0; 3]).unwrap();
+        {
+            let mut w = m.world().borrow_mut();
+            w.insert(0x70, Object::new("A Truck", [0.0; 3]));
+            for (guid, gunner) in [(0x71, false), (0x72, true)] {
+                let mut o = Object::new("A Soldier", [0.0; 3]);
+                *o.vehicle = Some(0x70);
+                o.not_driving = gunner;
+                w.insert(guid, o);
+            }
+        }
+        let off = |c: Command| super::ordered_off_patrol(&m, &c);
+        let goal = |guid, goal: &str, location| Command::Goal {
+            guid,
+            goal: goal.into(),
+            location,
+            target: None,
+            haste: None,
+            path: None,
+        };
+        let order = |guid, order| Command::Order { guid, order };
+        let truck = Some(0x70);
+        assert_eq!(off(order(0x71, Order::Stop)), truck);
+        assert_eq!(off(Command::ClearGoals { guid: 0x71 }), truck);
+        assert_eq!(off(goal(0x71, "MoveTo", Some([9.0; 3]))), truck);
+        assert_eq!(off(goal(0x71, "Idle", None)), truck);
+        assert_eq!(off(goal(0x71, "MoveTo", None)), None);
+        assert_eq!(off(goal(0x71, "PathMove", None)), None);
+        assert_eq!(off(order(0x71, Order::Speak(Aim::Object(0x72)))), None);
+        assert_eq!(off(order(0x72, Order::Stop)), None);
+        assert_eq!(off(Command::ClearGoals { guid: 0x72 }), None);
     }
 
     // A contract that blips its trucks one at a time, then marks one (as

@@ -70,8 +70,15 @@ rim only when the script asks for that (Recovered code: 0x823879D0,
 
 Inferred: a land vehicle's record is used as a boat's is. The port's own, as
 for its other patrols: a path whose ends are apart is driven once and the
-vehicle parks at its end; the patrol goes on when a script's order to the
-driver ends; and an armed one leaves its path for a foe.
+vehicle parks at its end, and an armed one leaves its path for a foe.
+
+Invented: once the scripts send the driver somewhere, tell them to stop,
+idle, attack or get out, or clear their goals, the layer's patrol is over
+until the layer is loaded again (`traffic.rs` `take_orders`, `mission.rs`
+`ordered_off_patrol`). Such a vehicle stays where the order leaves it, as
+placed cars and tanks did before they had patrols. Whether the 360's goes
+back to its patrol is **Unknown**: to settle it, find what the mind does with
+the mode at +0x730 when its goal list empties (0x822CEE48, 0x822CF020).
 
 This reaches every contract with such a vehicle, not OilCon002 alone.
 
@@ -88,8 +95,9 @@ and `Haste`, or `-` when it has no patrol.
 
 ## What the log says now
 
-- `mission vehicle 0x...`: once for each of the scripts' vehicles as it comes
-  into play: whether a driver is aboard, and its patrol, or that it has none.
+- `mission vehicle 0x...`: for each of the scripts' vehicles as it comes into
+  play: whether a driver is aboard, and its patrol, or that it has none. Again
+  when a driver comes or goes or the scripts take it off its patrol.
 - `mission: radar blip ...`: each blip put up on an object, where that is, how
   far from her, whether it is kept on the rim, and when it comes off and after
   how long; or that its object isn't in the world yet.
@@ -112,7 +120,12 @@ Whether the parked trucks are why is not known.
 - `a_placed_truck_drives_its_own_patrol_while_it_has_a_driver`,
   `a_placed_trucks_patrol_is_no_spawner`,
   `a_truck_put_out_again_starts_its_patrol_afresh`,
-  `the_log_names_each_trucks_order` (`m2-alpha` `traffic.rs`)
+  `the_scripts_orders_end_a_placed_trucks_patrol`,
+  `the_log_names_each_trucks_order`,
+  `a_trucks_order_is_logged_again_when_its_driver_comes` (`m2-alpha`
+  `traffic.rs`)
+- `a_drivers_orders_take_their_truck_off_its_patrol` (`m2-alpha`
+  `mission.rs`)
 - `a_blip_and_a_marker_put_up_before_their_truck_show_once_it_is_there`,
   `the_log_follows_each_blip` (`m2-alpha` `mission.rs`)
 
