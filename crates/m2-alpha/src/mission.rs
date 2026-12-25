@@ -11678,6 +11678,9 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
                 p.holstered = !on;
                 if !*on {
                     game.combat.put_weapons_away();
+                    // Her hands are empty at once: no grab or throw plays on.
+                    p.grabbing = None;
+                    p.throwing = None;
                 }
                 eprintln!(
                     "mission: her weapons {}",

@@ -353,6 +353,8 @@ pub struct Game {
     pub stow: Option<(usize, u32)>,
     /// Her getting in or out by the clips, under way ([`crate::boarding`]).
     pub boarding: Option<crate::boarding::Boarding>,
+    /// What has her hands and her controls, for the log.
+    hands: crate::hands::HandsWatch,
     /// A helicopter's bail-out prompt ([`crate::action_prompt::ExitConfirm`]).
     pub exit_confirm: crate::action_prompt::ExitConfirm,
     /// `Player.SetSeatMovementLocks`' three locks (the player record's
@@ -751,6 +753,7 @@ impl Game {
             aimed: None,
             stow: None,
             boarding: None,
+            hands: Default::default(),
             exit_confirm: Default::default(),
             seat_locks: [true; 3],
             onto_deck: None,
@@ -1505,6 +1508,9 @@ impl Game {
                 .spawn(&mut self.scene, focus, Some(viewer), layer_in, dt);
         }
         let intent = self.call_support(intent, dt);
+        if let Some(line) = crate::hands::Hands::of(self).and_then(|now| self.hands.step(now, dt)) {
+            eprintln!("{line}");
+        }
         split("game: arrival");
         // The use key at what lies within reach: taken with the fight's.
         let mut taking = false;
@@ -4075,6 +4081,7 @@ impl Game {
         };
         self.support_hp = hp;
         let before = self.support.busy();
+        let was_menu = self.support.phase == support::Phase::Menu;
         // In a vehicle, down or flying the camera, a call is dropped; down
         // or flying the camera the PDA is shut as well.
         if her.is_none() && self.support.phase != support::Phase::Idle {
@@ -4093,12 +4100,24 @@ impl Game {
                 .shake_step(dt, p.eye(), p.camera_forward(), 1.0);
         }
         self.combat.designator = self.support.holding() || self.support.looking().is_some();
+        // The menu open, or shut by this very press.
+        let menu = !self.support.pda
+            && match self.support.phase {
+                support::Phase::Menu => true,
+                support::Phase::Idle => was_menu,
+                _ => false,
+            };
         if before || self.support.busy() {
-            // At the menu, the designator in her hands or looking through
-            // the satellite, she stands, and fire is the satellite's.
-            // Lasing, she still looks and aims about.
+            // The designator in her hands or looking through the satellite,
+            // she stands, and fire is the satellite's. The menu takes its
+            // own buttons and leaves her the rest. Lasing, she still looks
+            // and aims about.
             let (look, aim) = (intent.look, intent.trigger.aim);
-            intent = Intent::default();
+            intent = if menu {
+                support::left_by_menu(intent)
+            } else {
+                Intent::default()
+            };
             if self.support.lasing() {
                 intent.look = look;
                 intent.trigger.aim = aim;
@@ -4315,6 +4334,13 @@ impl Game {
         }
         self.combat.revive_hp = None;
         self.combat.fanfare_waiting = false;
+        // The scripts that handed her a smoke, or had a call of hers under
+        // way, are gone with the load: a throw or a menu begun before it is
+        // no longer hers (inferred: a designator is an object spawned for
+        // her, 0x82290898, and the load takes the transients).
+        self.combat.put_weapons_away();
+        self.combat.smoke = None;
+        self.support.phase = support::Phase::Idle;
         // The scripts that put it up are gone with the load.
         self.arrival = None;
         self.stopped = false;
@@ -9834,6 +9860,106 @@ mod tests {
         game.teleported();
         assert_eq!(game.arrival, None);
         assert_eq!(game.placements, before + 1);
+    }
+
+    /// Her on foot in an empty world, with a smoke item to call in.
+    fn game_with_a_smoke_item() -> Game {
+        let mut backend = m2_render::NullBackend::new();
+        let scene = Scene::new(&mut backend).unwrap();
+        let mut game = Game::new(scene, FlyCamera::looking_at(Vec3::ZERO, Vec3::Z));
+        let mut p = crate::player::Player::new(0.0, 0.0, 0.0, None);
+        p.landed = true;
+        game.scene.player = Some(p);
+        game.on_foot = true;
+        game.support.set_stock(vec![crate::support::Stocked {
+            key: "crates".into(),
+            name: "Crates".into(),
+            method: "Smoke".into(),
+            count: 1,
+            ..Default::default()
+        }]);
+        game
+    }
+
+    /// Everything she could ask at once.
+    fn asks_all() -> Intent {
+        Intent {
+            movement: m2_math::glam::Vec2::X,
+            look: m2_math::glam::Vec2::new(0.1, 0.2),
+            jump: false,
+            trigger: crate::combat::Trigger {
+                fire: true,
+                aim: true,
+                throw: true,
+                throw_held: true,
+                select: Some(crate::combat::Weapon::Rifle),
+                ..Default::default()
+            },
+            ..Intent::default()
+        }
+    }
+
+    /// The open support menu claims pad bits 1 to 12 and 20 (0x82374E98):
+    /// the look, the aim, the throw and the weapon switch are still hers,
+    /// and the switch that shuts it is not lost.
+    #[test]
+    fn an_open_support_menu_leaves_her_what_the_360s_does() {
+        let mut game = game_with_a_smoke_item();
+        let mut open = Intent::default();
+        open.trigger.support = true;
+        game.call_support(open, 0.1);
+        assert_eq!(game.support.phase, crate::support::Phase::Menu);
+        let mut asked = asks_all();
+        asked.trigger.select = None;
+        let left = game.call_support(asked, 0.1);
+        assert_eq!(game.support.phase, crate::support::Phase::Menu);
+        assert_eq!(left.look, asked.look);
+        assert!(left.trigger.aim && left.trigger.throw && left.trigger.throw_held);
+        // The left stick and the right trigger are the menu's.
+        assert_eq!(left.walking(), m2_math::glam::Vec2::ZERO);
+        assert!(!left.trigger.fire);
+        let left = game.call_support(asks_all(), 0.1);
+        assert_eq!(game.support.phase, crate::support::Phase::Idle);
+        assert_eq!(left.trigger.select, Some(crate::combat::Weapon::Rifle));
+        assert!(!left.trigger.fire);
+        // Shut, all of it is hers again.
+        let left = game.call_support(asks_all(), 0.1);
+        assert_eq!(left.walking(), m2_math::glam::Vec2::X);
+        assert!(left.trigger.fire);
+    }
+
+    /// An item picked in the menu, whether the scripts then take the call
+    /// or refuse it, keeps none of her controls.
+    #[test]
+    fn a_call_made_or_refused_gives_her_controls_back_at_once() {
+        let mut game = game_with_a_smoke_item();
+        let mut open = Intent::default();
+        open.trigger.support = true;
+        game.call_support(open, 0.1);
+        let pick = Intent {
+            use_pressed: true,
+            ..Intent::default()
+        };
+        game.call_support(pick, 0.1);
+        assert_eq!(game.support.call_in.take().as_deref(), Some("crates"));
+        let left = game.call_support(asks_all(), 0.1);
+        assert_eq!(left.walking(), m2_math::glam::Vec2::X);
+        assert!(left.trigger.fire && left.trigger.throw);
+        assert_eq!(left.trigger.select, Some(crate::combat::Weapon::Rifle));
+    }
+
+    /// A load takes the scripts that handed her a smoke or waited on a
+    /// call: neither holds her after it.
+    #[test]
+    fn a_load_leaves_no_call_or_smoke_behind() {
+        let mut game = game_with_a_smoke_item();
+        game.support.phase = crate::support::Phase::Menu;
+        game.combat.smoke = Some(crate::combat::Smoke::of("Smoke Designator", None));
+        game.combat.to_throw = true;
+        game.reset_for_load();
+        assert_eq!(game.support.phase, crate::support::Phase::Idle);
+        assert!(!game.combat.to_throw && game.combat.smoke.is_none());
+        assert_eq!(game.combat.explosive_shown().0, "Grenade");
     }
 
     /// 0x83133EEB: while the scripts wait for the streaming no game time

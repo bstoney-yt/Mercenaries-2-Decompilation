@@ -5215,6 +5215,7 @@ impl Combat {
                 self.throw_in = None;
             }
         }
+        self.end_cut_throw(f.player, on_foot);
         // The detonate clip's weapon event fires the detonator, which sets
         // the charges off (0x82280930 fires the weapon in use on
         // `fireweapon` or `releasegrenade`; `Weapon_Fire` 0x82284678 posts
@@ -9804,7 +9805,52 @@ impl Combat {
     /// weapons being stowed.
     pub fn put_weapons_away(&mut self) {
         self.to_throw = false;
+        self.throwing_designator = false;
+        self.grab_pending = false;
         self.throw_in = None;
+        self.held_item = None;
+        self.ammo_due = false;
+    }
+
+    /// Where a throw of hers stands, for the log ([`crate::hands`]).
+    pub fn throw_state(&self) -> &'static str {
+        match (self.grab_pending, self.throw_in.is_some()) {
+            (true, _) if self.throwing_designator => "smoke in hand",
+            (true, _) => "explosive in hand",
+            (_, true) if self.throwing_designator => "throwing the smoke",
+            (_, true) => "throwing",
+            _ => "none",
+        }
+    }
+
+    /// Ends what is left of a throw cut short: her clips stopped under it
+    /// (into the water or a vehicle, knocked down, a new body), or ended
+    /// without letting go. Nothing of it is left to hold her pose or to go
+    /// into her next throw.
+    ///
+    /// Invented: a smoke cut short is hers to throw again, so the call the
+    /// scripts wait on can still be marked. On the 360 it is an object in
+    /// her inventory (0x82290898) whose count is taken as it appears in her
+    /// hand (0x8227F1C8); what a throw cut short after that leaves her is
+    /// not traced.
+    fn end_cut_throw(&mut self, player: &mut Player, on_foot: bool) {
+        if !on_foot || player.grabbing.is_none() {
+            self.grab_pending = false;
+        }
+        // The hold is looped until this fight lets it go: with no grab of
+        // its own left, nothing would.
+        if !self.grab_pending {
+            player.grabbing = None;
+        }
+        if self.throwing_designator && !self.grab_pending && self.throw_in.is_none() {
+            self.throwing_designator = false;
+            self.held_item = None;
+            self.to_throw = self.smoke.is_some();
+            eprintln!(
+                "throw: cut short; the smoke is {}",
+                if self.to_throw { "still hers" } else { "gone" }
+            );
+        }
     }
 
     /// How many of explosive `i` she has (0 grenades, 1 C4, 2 mines).
@@ -16685,6 +16731,103 @@ pub(crate) mod tests {
         };
         designator.throw_started(0.4);
         assert_eq!(designator.held_item(), None);
+    }
+
+    /// A step of the fight with her on foot (or not) in an empty world.
+    fn step_alone(combat: &mut Combat, player: &mut Player, trigger: Trigger) {
+        let mut physics = crate::npc::tests::ground();
+        let mut people = People::default();
+        let arsenal = Arsenal::default();
+        let mut vehicles: Vec<ParkedVehicle> = Vec::new();
+        let mut field = Field {
+            physics: &mut physics,
+            player,
+            people: &mut people,
+            vehicles: &mut vehicles,
+            arsenal: &arsenal,
+            explosives: &mut [],
+        };
+        combat.step(&mut field, trigger, 1.0 / 60.0);
+    }
+
+    /// A smoke whose throw is cut short, in the grab or in the throw, is
+    /// hers to throw again at once: it neither goes out as her next
+    /// grenade nor stays half thrown.
+    #[test]
+    fn a_smoke_throw_cut_short_leaves_the_smoke_hers_and_nothing_under_way() {
+        for (grab, knocked) in [(true, false), (true, true), (false, false), (false, true)] {
+            let mut player = Player::new(0.0, 0.0, 0.0, None);
+            player.landed = true;
+            let mut combat = Combat {
+                smoke: Some(Smoke::of("Smoke Designator", None)),
+                throwing_designator: true,
+                grab_pending: grab,
+                throw_in: (!grab).then_some(0.4),
+                ..Combat::default()
+            };
+            // Her clips stopped under it (the water does, getting in too);
+            // knocked down, a grab still loops.
+            if knocked {
+                combat.down = 1.0;
+                player.grabbing = grab.then_some(0.2);
+            }
+            step_alone(&mut combat, &mut player, Trigger::default());
+            assert_eq!(combat.throw_state(), "none", "{grab} {knocked}");
+            assert_eq!(player.grabbing, None);
+            assert!(!combat.throwing_designator);
+            assert!(combat.to_throw);
+            assert_eq!(combat.explosive_shown().0, "Smoke Designator");
+            assert_eq!(combat.held_item(), None);
+            assert!(combat.thrown.is_empty());
+        }
+    }
+
+    /// Thrown for good, the smoke is not hers again: the box counts her
+    /// grenades and the next throw is a grenade's.
+    #[test]
+    fn a_smoke_thrown_is_not_given_back() {
+        let mut player = Player::new(0.0, 0.0, 0.0, None);
+        player.landed = true;
+        let mut combat = Combat {
+            smoke: Some(Smoke::of("Smoke Designator", None)),
+            to_throw: true,
+            ..Combat::default()
+        };
+        // No clips here: it goes at the press.
+        let throw = Trigger {
+            throw: true,
+            ..Trigger::default()
+        };
+        step_alone(&mut combat, &mut player, throw);
+        assert_eq!(combat.thrown.len(), 1);
+        for _ in 0..5 {
+            step_alone(&mut combat, &mut player, Trigger::default());
+        }
+        assert!(!combat.to_throw && !combat.throwing_designator);
+        assert_eq!(combat.throw_state(), "none");
+        assert_eq!(combat.explosive_shown().0, "Grenade");
+    }
+
+    /// Her weapons put away mid-throw (0x823252E0 clears her thrown
+    /// choice): no grab, throw or smoke is left for when they come back.
+    #[test]
+    fn weapons_put_away_mid_throw_leave_no_throw_behind() {
+        let mut player = Player::new(0.0, 0.0, 0.0, None);
+        player.landed = true;
+        player.grabbing = Some(0.2);
+        let mut combat = Combat {
+            smoke: Some(Smoke::of("Smoke Designator", None)),
+            throwing_designator: true,
+            grab_pending: true,
+            ammo_due: true,
+            ..Combat::default()
+        };
+        combat.put_weapons_away();
+        step_alone(&mut combat, &mut player, Trigger::default());
+        assert_eq!(player.grabbing, None);
+        assert_eq!(combat.throw_state(), "none");
+        assert!(!combat.throwing_designator && !combat.ammo_due && !combat.to_throw);
+        assert_eq!(combat.explosive_shown().0, "Grenade");
     }
 
     #[test]
