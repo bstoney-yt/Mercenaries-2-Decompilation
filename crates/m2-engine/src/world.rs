@@ -1858,6 +1858,13 @@ pub struct TrafficPoint {
     /// Its layer is one of `layers_static`'s, not a mission's state layer.
     pub static_layer: bool,
     pub spawner: crate::population::Spawner,
+    /// The `HibernationControl` `Distance` the spawner's own entity wakes
+    /// by, metres: the 360 starts a spawner as its owner wakes and stops it
+    /// as it sleeps (`Spawners_FrameStep` 0x82243BB0).
+    pub owner_distance: f32,
+    /// A vehicle the layer places on its own patrol, not a spawner's: it
+    /// is in no spawner list.
+    pub placed: bool,
     /// What it spawns: template names that drive, with their weights.
     pub vehicles: Vec<(String, f32)>,
     /// Its patrol path in the world (the path entity its `AiPatrol`
@@ -1865,6 +1872,21 @@ pub struct TrafficPoint {
     pub route: Vec<Vec3>,
     /// `AiPatrol`'s `Haste` (0.175 to 0.35 on the install).
     pub haste: Option<f32>,
+}
+
+impl TrafficPoint {
+    /// How near the player must be for it to send, flat metres: within
+    /// 1.2 x its owner's `Distance` (its owner is asleep beyond that), and
+    /// within its `ActiveRadius` where its radius type asks that (1 to 4,
+    /// [`crate::spawner_look::in_radius`]). Field 56 is no reach: it is
+    /// the leash (`Spawner_OccupantGone` 0x82243320).
+    pub fn reach(&self) -> f32 {
+        let wake = self.owner_distance * crate::population::HIBERNATION_WAKE;
+        match self.spawner.looks.radius_type {
+            1..=4 => wake.min(self.spawner.active_radius),
+            _ => wake,
+        }
+    }
 }
 
 /// A person a layer places: a soldier at a post or on a patrol route,
@@ -2883,6 +2905,10 @@ impl WorldIndex {
             .component("AiPatrol")
             .map(crate::population::haste)
             .unwrap_or_default();
+        let own_sleep = layer
+            .component("HibernationControl")
+            .map(crate::population::hibernation)
+            .unwrap_or_default();
         let population = &templates.population;
         let names = layer.names();
         for &(entity, ref p) in &in_entity_order(&layer.placements()) {
@@ -2920,6 +2946,11 @@ impl WorldIndex {
                 layer: Some(layer_hash),
                 static_layer: is_static,
                 spawner,
+                owner_distance: own_sleep
+                    .get(&entity)
+                    .copied()
+                    .unwrap_or_else(|| templates.distance_of(p.parent)),
+                placed: false,
                 vehicles,
                 route: Vec::new(),
                 haste: own_haste
@@ -2934,10 +2965,6 @@ impl WorldIndex {
         // respawned; while a player is within 1.2 x its `HibernationControl`
         // `Distance` (its own, else its template's, else 100 m), as the 360
         // code wakes objects ([`crate::population::hibernation`]).
-        let own_sleep = layer
-            .component("HibernationControl")
-            .map(crate::population::hibernation)
-            .unwrap_or_default();
         for &(entity, ref p) in &in_entity_order(&layer.placements()) {
             let Some(&haste) = own_haste.get(&entity) else {
                 continue;
@@ -2953,6 +2980,10 @@ impl WorldIndex {
             if info.vehicle != Some(VehicleKind::Boat) || info.model.is_none() {
                 continue;
             }
+            let distance = own_sleep
+                .get(&entity)
+                .copied()
+                .unwrap_or_else(|| templates.distance_of(p.parent));
             self.traffic.push(TrafficPoint {
                 entity,
                 name: stem.to_owned(),
@@ -2963,18 +2994,15 @@ impl WorldIndex {
                 spawner: crate::population::Spawner {
                     list: 0,
                     seconds_per_cycle: f32::INFINITY,
-                    active_radius: own_sleep
-                        .get(&entity)
-                        .or_else(|| templates.hibernation.get(&p.parent))
-                        .copied()
-                        .unwrap_or(crate::population::HIBERNATION_DEFAULT)
-                        * crate::population::HIBERNATION_WAKE,
+                    active_radius: distance * crate::population::HIBERNATION_WAKE,
                     kind: 0,
                     far: None,
                     path_count: 0,
                     path_spacing: 0.0,
                     looks: Default::default(),
                 },
+                owner_distance: distance,
+                placed: true,
                 vehicles: vec![(name.to_owned(), 1.0)],
                 route: Vec::new(),
                 haste: Some(haste),

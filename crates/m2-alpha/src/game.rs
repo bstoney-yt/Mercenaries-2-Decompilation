@@ -912,7 +912,7 @@ impl Game {
     /// vehicle catalogue is known, and places the ones that have loaded
     /// where the layers park them.
     fn fetch_world_vehicles(&mut self, dt: f32) {
-        let roads = &self.roads;
+        let (roads, traffic) = (&self.roads, &self.traffic);
         let scene = &mut self.scene;
         let (Some(world), Some(player)) = (&mut scene.world, &scene.player) else {
             return;
@@ -921,10 +921,11 @@ impl Game {
             // A gunship is put in the air where it comes in
             // ([`crate::gunships::Gunships::fly`]), a pursuit's car on the
             // road ([`crate::pursuers::Pursuers::drive`]), or is gone.
-            // Nor is road traffic taken away ([`RoadTraffic::resting`]).
-            if v.spot
-                .is_some_and(|(e, _, _)| e >= crate::pursuers::FIRST_ENTITY || roads.resting(e))
-            {
+            // Nor is traffic taken away ([`RoadTraffic::resting`],
+            // [`Traffic::resting`](crate::traffic::Traffic::resting)).
+            if v.spot.is_some_and(|(e, _, _)| {
+                e >= crate::pursuers::FIRST_ENTITY || roads.resting(e) || traffic.resting(e)
+            }) {
                 continue;
             }
             if let Some((entity, at, yaw)) = v.spot
@@ -1443,14 +1444,6 @@ impl Game {
         } else {
             intent
         };
-        if self.on_foot
-            && let Some(p) = self.scene.player.as_ref().filter(|p| p.landed)
-        {
-            let focus = p.character.position;
-            let people = &self.scene.people;
-            self.traffic
-                .spawn(&self.scene, focus, |l| people.layer_in(l), dt);
-        }
         // The road traffic comes on foot and at the wheel alike, as the
         // traffic zone there says, as do the passers-by.
         if self.scene.player.as_ref().is_some_and(|p| p.landed) {
@@ -1482,6 +1475,13 @@ impl Game {
                     m2_engine::population::zone_at(zones, focus.x, focus.z),
                     pursuit,
                 );
+            }
+            // The layers' vehicle spawners, once theirs are known to hold
+            // off or not.
+            if self.on_foot {
+                let assaults = &self.assaults;
+                self.traffic
+                    .spawn(&mut self.scene, focus, |i| assaults.holds(i), dt);
             }
             // Her camera, as the upkeep measures and sees from it.
             let (fov, aspect) = self.lens;

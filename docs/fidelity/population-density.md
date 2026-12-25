@@ -191,7 +191,7 @@ port's `pursuers.rs` already follows it.
 | People wanted | Zone +0x28; 2 outside; 0 during a pursuit | `walker_cap` = zone count (2 outside), 0 during a pursuit; at most 24 (invented) |
 | Where people come out | 62 to 70 m every 0.1 s, 8 m every 0.5 s | Fixed points every `WALKER_EVERY` m along roads (invented), in play within 70 m, beyond 50 m only in view (inferred) |
 | Where people go | Kept within 50 m, taken beyond 100 m, unseen between | Same for walkers (`population::person_goes`, two a pass); others by their `HibernationControl` `Distance` (144 m, asleep past 151 m) |
-| Soldiers out | Spawners and pursuit, no global cap found | No cap |
+| Soldiers out | Spawners and pursuit, no global cap found | No cap (live spawners as [spawners.md](spawners.md) has them, vehicles' too) |
 | Pursuit sends | One a type every 5 s, by her state | Ported (`pursuers.rs`; men not sent: no table asks) |
 | Pursuer leash | 200 m, 400 m air and sea | `VANISH` 900 m (invented) |
 

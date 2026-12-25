@@ -166,6 +166,18 @@ pub const LOOK_WAIT: (f32, f32) = (0.1, 3.0);
 /// A leash this short or less is none (0x820B7A44).
 pub const NO_LEASH: f32 = 1e-4;
 
+/// The radius test (`Spawner_InRadius` 0x82243200): whether a spawner of
+/// radius type `kind` and `ActiveRadius` `radius` may send with the player
+/// `player` metres from it: 0 always, 5 and 6 at or beyond the radius, the
+/// rest within it.
+pub fn in_radius(kind: u8, radius: f32, player: f32) -> bool {
+    match kind {
+        0 => true,
+        5 | 6 => radius * radius <= player * player,
+        _ => player * player <= radius * radius,
+    }
+}
+
 /// The one a spawner sent, as it stands at a look.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Occupant {
@@ -337,15 +349,9 @@ impl Live {
             return Look::Freed;
         }
         // The radius test.
-        let within = player * player <= rules.radius * rules.radius;
-        let beyond = rules.radius * rules.radius <= player * player;
-        let in_radius = match rules.looks.radius_type {
-            0 => true,
-            5 | 6 => beyond,
-            _ => within,
-        };
+        let near = in_radius(rules.looks.radius_type, rules.radius, player);
         // The damage gate; then for `SpawnerType` 3 a squad with room.
-        if !in_radius || self.held(owner) || (rules.kind == 3 && !owner.squad) {
+        if !near || self.held(owner) || (rules.kind == 3 && !owner.squad) {
             return Look::Wait;
         }
         // The start delay.
@@ -389,6 +395,26 @@ impl Live {
             self.state = 5;
         }
         Look::Spawn
+    }
+
+    /// What keeps it from sending with none out, in words for the log, in
+    /// the order a look tests them.
+    pub fn waits_for(&self, rules: &Rules, player: f32, owner: Owner) -> &'static str {
+        if self.state == 5 {
+            "used up"
+        } else if !in_radius(rules.looks.radius_type, rules.radius, player) {
+            "she isn't in its radius"
+        } else if self.held(owner) {
+            "held by its owner's health"
+        } else if rules.kind == 3 && !owner.squad {
+            "its squad has no room"
+        } else if self.delay > 0.0 {
+            "its start delay"
+        } else if self.cycle > 0.0 {
+            "its cycle"
+        } else {
+            "its next look"
+        }
     }
 
     /// The damage gate: whether the owner's health holds it back.

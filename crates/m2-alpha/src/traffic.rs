@@ -2,10 +2,29 @@
 //! ([`TrafficPoint`]) in a layer that is in (a state layer, or a static
 //! sub-layer the game loaded: `layers_static` holds many, and the game
 //! loads only some) spawns a vehicle from its list while the player is
-//! within its `ActiveRadius`, again `SecondsPerCycle` after the last one
+//! within its radius, again `SecondsPerCycle` after the last one
 //! is wrecked. A vehicle with a patrol path drives it; one without stands
 //! where its spawner is (the roadblocks' gun trucks). The player can take
 //! any of them over.
+//!
+//! **How many.** From the 360 code (docs/fidelity/spawners.md): no limit
+//! on the vehicles out was found, only on the *live spawners*. One is live
+//! while its owner is awake (1.2 x its `Distance`, 7 m more to sleep;
+//! `Spawners_FrameStep` 0x82243BB0), and the people's and the vehicles'
+//! share one pool of 256 in four lists (`Spawner_PoolInit` 0x82241D60,
+//! [`SPAWNER_CAPS`]), 33 at most of `SpawnerType` 6
+//! (`Spawner_StartRoadVehicle` 0x82244D40; inferred: counted in the
+//! free-standing list too). So what stands far off never holds the place of
+//! what is near. A spawner starts only by the start test the people's do
+//! (`Spawner_StartTest` 0x82241C38, [`crate::npc::spawner_starts`]).
+//!
+//! **Invented** (the port's own): spawners start nearest first (the 360
+//! takes them as their owners wake); at most [`MOST_LOADING`] vehicles
+//! are read from disc at once, nearest first; and one left alone past
+//! [`TAKEN_BEYOND`] with its spawner's owner asleep is taken away, so
+//! they don't pile up over a session (the 360 takes those that joined
+//! traffic, field 108, at 160 m, `Population_KeepTest` 0x82263318 kind 1;
+//! what becomes of the rest isn't traced).
 //!
 //! A patrol drives as the 360's `MindPathMove` (0x822B4538) has its
 //! drivers do: a car by 0x822AC008, a tank by 0x822B5B98, a boat by
@@ -24,29 +43,35 @@
 //! which lets it go, and then `SecondsPerCycle` on. One a `TrafficSpawner`
 //! (field 108) sent is never let go, and `SpawnerType` 2 and 5 send once.
 //! Inferred: the leash's distance is taken in three dimensions. The port's
-//! own: the leash is only run on a vehicle the player has driven; what she
-//! holds doesn't count against [`MOST_OUT`] and [`MOST_STANDING`]; and a
+//! own: the leash is only run on a vehicle the player has driven; and a
 //! wreck frees its spawner whatever its type.
 
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 
 use m2_engine::car_driver::{CarDriver, CarInputs, CarState};
 use m2_engine::path_follower::{self, Follower};
 use m2_engine::path_move::Mover;
-use m2_engine::spawner_look::NO_LEASH;
+use m2_engine::population::hibernation_awake;
+use m2_engine::spawner_look::{NO_LEASH, in_radius};
 use m2_engine::world::TrafficPoint;
 use m2_engine::{Catalogue, Driver, Physics, VehicleControls, VehicleId, WorldIndex};
 use m2_engine::{path_search, tank_attack};
 use m2_math::glam::{Vec2, Vec3};
 
+use crate::npc::{SPAWNER_CAPS, SPAWNER_POOL, spawner_list};
 use crate::scene::{ParkedVehicle, Scene};
+use crate::spawn_log::SpawnLog;
 
-/// Traffic vehicles out at once, at most, of those that drive a path and
-/// of those that stand (the alpha's limits, for the frame rate; the
-/// game's own aren't known). Apart, so a place full of standing vehicles
-/// (the guerrilla HQ) doesn't keep its driving traffic in.
-const MOST_OUT: usize = 8;
-const MOST_STANDING: usize = 8;
+/// The most vehicles being read for the spawners at once (invented: a
+/// place's spawners all start together, each read on a thread of its own).
+const MOST_LOADING: usize = 8;
+/// The most live spawners of `SpawnerType` 6 (0x82244D40).
+const MOST_ROAD_SPAWNERS: usize = 33;
+/// A spawner's vehicle left alone goes this far from her, metres, once
+/// its spawner's owner sleeps (invented for these; the 360's own distance
+/// for road traffic, 0x82263318 kind 3).
+const TAKEN_BEYOND: f32 = m2_engine::road_population::KEEP_FAR;
 /// A waypoint is reached this near, metres.
 const ARRIVE: f32 = 7.0;
 /// A path whose ends are this near is driven round and round.
@@ -99,9 +124,30 @@ pub struct Traffic {
     drivers: HashMap<u32, (CarDriver, CarInputs)>,
     /// Each patrol's path follower, with the point it was started for.
     followers: HashMap<u32, (usize, Follower)>,
-    /// Why a spawner in reach sent nothing out, said once each.
-    skipped: HashMap<u32, &'static str>,
+    /// The spawners whose owner is awake and whose layer is in.
+    awake: HashSet<u32>,
+    /// The live ones of those, each with its list of the pool.
+    live: HashMap<u32, usize>,
+    /// Those that stopped since last asked
+    /// ([`People::forget_rolls`](crate::npc::People::forget_rolls)).
+    slept: Vec<u32>,
+    /// Spawners whose vehicle was taken away: its slot waits for the next.
+    resting: HashSet<u32>,
+    /// What each asked for, had made, and why nothing is out.
+    log: SpawnLog,
     rng: u32,
+}
+
+/// What a look at the spawners goes by besides the vehicles.
+struct Around<'a> {
+    /// Whether a layer (a state layer, or a static sub-layer) is in.
+    layer_in: &'a dyn Fn(Option<u32>) -> bool,
+    /// Whether the data or the scripts hold a spawner off.
+    held: &'a dyn Fn(u32) -> bool,
+    /// The people's live spawners in each list of the pool.
+    others: [usize; 4],
+    /// Whether vehicle `i` is in use: not to be taken away.
+    busy: &'a dyn Fn(usize) -> bool,
 }
 
 impl Traffic {
@@ -138,20 +184,30 @@ impl Traffic {
         (x >> 8) as f32 / (1u32 << 24) as f32
     }
 
-    /// Spawns what is due near `focus`; `layer_in` says whether a layer
-    /// (a state layer, or a static sub-layer) is in.
-    pub fn spawn(
-        &mut self,
-        scene: &Scene,
-        focus: Vec3,
-        layer_in: impl Fn(Option<u32>) -> bool,
-        dt: f32,
-    ) {
+    /// Whether `entity`'s vehicle was taken away and its next hasn't come
+    /// (not to be put back where it stood).
+    pub fn resting(&self, entity: u32) -> bool {
+        self.resting.contains(&entity)
+    }
+
+    /// The live spawners in each list of the 360's pool.
+    fn pool(&self) -> [usize; 4] {
+        let mut n = [0; 4];
+        for &k in self.live.values() {
+            n[k] += 1;
+        }
+        n
+    }
+
+    /// Spawns what is due near `focus`, and takes away what was left
+    /// behind; `busy` says whether vehicle `i` is in use.
+    pub fn spawn(&mut self, scene: &mut Scene, focus: Vec3, busy: impl Fn(usize) -> bool, dt: f32) {
         let (Some(world), Some(catalogue)) = (&scene.world, &scene.catalogue) else {
             return;
         };
         self.index(&world.index);
-        self.pass(
+        let people = &scene.people;
+        let gone = self.pass(
             &scene.vehicles,
             |e| scene.world_loads.get(&e).copied().unwrap_or(0),
             |id| {
@@ -161,7 +217,12 @@ impl Traffic {
                     .map(|m| m.w_axis.truncate())
             },
             focus,
-            layer_in,
+            &Around {
+                layer_in: &|l| people.layer_in(l),
+                held: &|e| people.spawner_held(e),
+                others: people.spawner_pool(),
+                busy: &busy,
+            },
             dt,
             |entity, t, name| {
                 let models = models(name, world, catalogue);
@@ -178,12 +239,25 @@ impl Traffic {
                 true
             },
         );
+        for line in self.log.report("vehicle", dt) {
+            eprintln!("{line}");
+        }
+        for i in gone {
+            if let Some(id) = scene.vehicles[i].id.take()
+                && let Some(world) = &mut scene.world
+            {
+                world.physics.remove_vehicle(id);
+            }
+        }
+        scene.people.vehicle_pool = self.pool();
+        scene.people.forget_rolls(&std::mem::take(&mut self.slept));
     }
 
     /// One look at every spawner: what became of the vehicles it has
     /// sent, and which spawners ask for one now. `loads` is how many
     /// vehicles have arrived for a spawner, `place` where a vehicle is,
     /// and `request` asks for one of a name (false: it has no model).
+    /// Returns the vehicles to take away.
     #[allow(clippy::too_many_arguments)]
     fn pass(
         &mut self,
@@ -191,10 +265,10 @@ impl Traffic {
         loads: impl Fn(u32) -> u32,
         place: impl Fn(VehicleId) -> Option<Vec3>,
         focus: Vec3,
-        layer_in: impl Fn(Option<u32>) -> bool,
+        around: &Around<'_>,
         dt: f32,
         mut request: impl FnMut(u32, &TrafficPoint, &str) -> bool,
-    ) {
+    ) -> Vec<usize> {
         for w in self.wait.values_mut() {
             *w -= dt;
         }
@@ -214,19 +288,28 @@ impl Traffic {
             eprintln!("traffic {e:#x}: its vehicle never loaded; left be");
         }
         // What was asked for has come.
-        self.loading
-            .retain(|&e, &mut (_, before)| loads(e) <= before);
-        // The spawners whose vehicle is out, and of those the ones still
-        // the traffic's own; a wreck frees its spawner.
+        self.loading.retain(|&e, &mut (_, before)| {
+            let coming = loads(e) <= before;
+            if !coming {
+                self.log.made(e);
+                self.resting.remove(&e);
+            }
+            coming
+        });
+        self.wake(focus, around.layer_in);
+        // The spawners whose vehicle is out; a wreck frees its spawner.
         let mut out: HashSet<u32> = HashSet::new();
-        let mut ours: HashSet<u32> = HashSet::new();
-        for v in vehicles {
+        let mut gone = Vec::new();
+        for (i, v) in vehicles.iter().enumerate() {
             // Its own, or one of the scripts' that is one of its placed
             // patrol boats (loaded for them first).
             if let Some(e) = v.spot.map(|(e, _, _)| e).or(v.guid)
                 && let Some(point) = self.points.get(&e)
             {
-                if v.id.is_some_and(|id| self.let_go.contains(&id)) {
+                // Hers and let go, or a slot whose vehicle was taken away.
+                if v.id
+                    .map_or(self.resting.contains(&e), |id| self.let_go.contains(&id))
+                {
                     continue;
                 }
                 let cycle = point.spawner.seconds_per_cycle;
@@ -239,78 +322,125 @@ impl Traffic {
                     self.let_go.insert(id);
                     self.wait.insert(e, cycle);
                     eprintln!("traffic {e:#x}: hers is past its leash: let go");
+                } else if let Some(id) = v.id
+                    && gone.len() < m2_engine::road_population::MOST_TAKEN
+                    && !point.placed
+                    && !self.awake.contains(&e)
+                    && v.guid.is_none()
+                    && hers.is_none()
+                    && !(around.busy)(i)
+                    && place(id).is_some_and(|at| flat(at - focus).length() > TAKEN_BEYOND)
+                {
+                    gone.push(i);
+                    self.resting.insert(e);
                 } else {
                     out.insert(e);
-                    if hers.is_none() {
-                        ours.insert(e);
-                    }
                 }
             }
         }
-        let moves = |e: &u32| self.points[e].route.len() >= 2;
-        let busy = ours.iter().chain(self.loading.keys());
-        let moving = busy.clone().filter(|e| moves(e)).count();
-        let standing = busy.count() - moving;
-        let mut room = [
-            MOST_STANDING.saturating_sub(standing),
-            MOST_OUT.saturating_sub(moving),
-        ];
-        if room == [0, 0] {
-            return;
+        let mut running = self.pool();
+        for (n, others) in running.iter_mut().zip(around.others) {
+            *n += others;
         }
-        let mut due: Vec<(f32, u32)> = Vec::new();
-        let mut skip: Vec<(u32, &'static str)> = Vec::new();
-        for t in self.points.values() {
-            let d = flat(t.position - focus).length();
-            if d > t.spawner.reach()
-                || out.contains(&t.entity)
-                || self.loading.contains_key(&t.entity)
-                || self.failed.contains(&t.entity)
-                || self.wait.get(&t.entity).is_some_and(|&w| w > 0.0)
-            {
-                continue;
-            }
-            if layer_in(t.layer) {
-                due.push((d, t.entity));
-            } else {
-                skip.push((t.entity, "its layer isn't in"));
-            }
-        }
-        due.sort_by(|a, b| a.0.total_cmp(&b.0));
-        for (_, entity) in due {
-            if room == [0, 0] {
-                break;
-            }
-            let share = usize::from(self.points[&entity].route.len() >= 2);
-            if room[share] == 0 {
-                skip.push((entity, "no room"));
-                continue;
-            }
-            let roll = self.roll();
-            let t = &self.points[&entity];
-            let Some(name) = pick(&t.vehicles, roll) else {
-                skip.push((entity, "nothing on its list"));
-                continue;
-            };
-            if !request(entity, t, name) {
-                skip.push((entity, "no model for what it picked"));
-                continue;
-            }
-            self.loading.insert(entity, (0.0, loads(entity)));
-            self.skipped.remove(&entity);
-            self.wait.remove(&entity);
-            self.next.remove(&entity);
-            self.drivers.remove(&entity);
-            self.followers.remove(&entity);
-            room[share] -= 1;
-        }
-        for (entity, why) in skip {
-            if self.skipped.insert(entity, why) != Some(why) {
+        let mut road = self
+            .live
+            .keys()
+            .filter(|e| self.points[e].spawner.kind == 6)
+            .count();
+        let mut near: Vec<(f32, u32)> = self
+            .awake
+            .iter()
+            .map(|&e| (flat(self.points[&e].position - focus).length(), e))
+            .collect();
+        near.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        for (d, entity) in near {
+            let why = 'why: {
                 let t = &self.points[&entity];
-                eprintln!(
-                    "traffic {entity:#x} ({}) in reach but not out: {why}; list {:?}",
-                    t.name, t.vehicles
-                );
+                let rules = &t.spawner;
+                if !t.placed {
+                    if (around.held)(entity) {
+                        if let Some(k) = self.live.remove(&entity) {
+                            running[k] -= 1;
+                            road -= usize::from(rules.kind == 6);
+                        }
+                        break 'why "held off by its data or the scripts";
+                    }
+                    if let Entry::Vacant(live) = self.live.entry(entity) {
+                        let k = spawner_list(&rules.rules(), rules.path_count);
+                        if running[k] >= SPAWNER_CAPS[k]
+                            || running.iter().sum::<usize>() >= SPAWNER_POOL
+                            || (rules.kind == 6 && road >= MOST_ROAD_SPAWNERS)
+                        {
+                            break 'why "no room among the live spawners";
+                        }
+                        running[k] += 1;
+                        road += usize::from(rules.kind == 6);
+                        live.insert(k);
+                    }
+                }
+                if out.contains(&entity) {
+                    break 'why "its one is out";
+                }
+                if self.loading.contains_key(&entity) {
+                    break 'why "its one is loading";
+                }
+                if self.failed.contains(&entity) {
+                    break 'why "its one never loaded";
+                }
+                let radius = rules.active_radius;
+                if !in_radius(rules.looks.radius_type, radius, d) || (t.placed && d > radius) {
+                    break 'why "she isn't in its radius";
+                }
+                if self.wait.get(&entity).is_some_and(|&w| w > 0.0) {
+                    break 'why "its cycle";
+                }
+                if self.loading.len() >= MOST_LOADING {
+                    break 'why "nearer ones are loading first";
+                }
+                let roll = self.roll();
+                let t = &self.points[&entity];
+                let Some(name) = pick(&t.vehicles, roll) else {
+                    break 'why "nothing on its list";
+                };
+                if !request(entity, t, name) {
+                    break 'why "no model for what it picked";
+                }
+                self.loading.insert(entity, (0.0, loads(entity)));
+                self.log.asked(entity, 1);
+                self.wait.remove(&entity);
+                self.next.remove(&entity);
+                self.drivers.remove(&entity);
+                self.followers.remove(&entity);
+                "its one is loading"
+            };
+            self.log.stands(entity, &self.points[&entity].name, 1, why);
+        }
+        gone
+    }
+
+    /// Which spawners' owners are awake with her at `focus`
+    /// ([`hibernation_awake`]) and their layers in. One whose owner goes
+    /// to sleep, or whose layer goes, stops, to start afresh.
+    fn wake(&mut self, focus: Vec3, layer_in: &dyn Fn(Option<u32>) -> bool) {
+        for (&e, t) in &self.points {
+            let d = flat(t.position - focus).length();
+            let was = self.awake.contains(&e);
+            let near = hibernation_awake(was, d, t.owner_distance);
+            if near && layer_in(t.layer) {
+                self.awake.insert(e);
+                continue;
+            }
+            if near {
+                self.log.stands(e, &t.name, 1, "its layer isn't in");
+            }
+            if was {
+                self.awake.remove(&e);
+                self.live.remove(&e);
+                self.failed.remove(&e);
+                self.slept.push(e);
+                if !near {
+                    self.log.stands(e, &t.name, 1, "its owner is asleep");
+                }
             }
         }
     }
@@ -578,7 +708,7 @@ impl Traffic {
             })
             .map(|t| {
                 let (at, forward) = start_of(t);
-                (t.entity, t.name.clone(), at, forward, t.spawner.reach())
+                (t.entity, t.name.clone(), at, forward, t.reach())
             });
         (best, rejects)
     }
@@ -652,14 +782,14 @@ impl Traffic {
                     (Some(l), false) => format!("{l:08x}"),
                     (None, _) => "none".to_owned(),
                 },
-                t.spawner.reach(),
+                t.reach(),
                 t.spawner.seconds_per_cycle,
                 t.route.len(),
                 t.haste,
                 t.vehicles,
             ));
-            if let Some(why) = self.skipped.get(&t.entity) {
-                lines.push(format!("    not out: {why}"));
+            if let Some(why) = self.log.why(t.entity) {
+                lines.push(format!("    {why}"));
             }
         }
         lines
@@ -918,6 +1048,8 @@ mod tests {
                     vehicles: vec![("EXT".into(), 1.0)],
                     route: Vec::new(),
                     haste: None,
+                    owner_distance: 200.0,
+                    placed: false,
                 },
             );
             let mut r = Self {
@@ -955,7 +1087,12 @@ mod tests {
                     |_| loads,
                     |id| places.get(&id).copied(),
                     Vec3::ZERO,
-                    |_| true,
+                    &Around {
+                        layer_in: &|_| true,
+                        held: &|_| false,
+                        others: [0; 4],
+                        busy: &|_| false,
+                    },
                     TICK,
                     |_, _, _| {
                         coming.push(LOAD);
@@ -977,6 +1114,172 @@ mod tests {
             let id = self.vehicles[i].id.unwrap();
             self.places.insert(id, Vec3::new(to, 0.0, 0.0));
         }
+    }
+
+    /// A standing gun truck's spawner at `x`, its owner waking within 1.2
+    /// x 100 m.
+    fn gun_truck(entity: u32, x: f32) -> TrafficPoint {
+        TrafficPoint {
+            entity,
+            name: "Roadblock".into(),
+            position: Vec3::new(x, 0.0, 0.0),
+            rotation: m2_math::glam::Quat::IDENTITY,
+            layer: None,
+            static_layer: false,
+            spawner: m2_engine::population::Spawner {
+                list: 0,
+                seconds_per_cycle: 5.0,
+                active_radius: 0.0,
+                kind: 2,
+                far: Some(1500.0),
+                path_count: 0,
+                path_spacing: 0.0,
+                looks: m2_engine::population::Looks {
+                    free_standing: true,
+                    ..Default::default()
+                },
+            },
+            owner_distance: 100.0,
+            placed: false,
+            vehicles: vec![("Guntruck".into(), 1.0)],
+            route: Vec::new(),
+            haste: None,
+        }
+    }
+
+    /// The spawners `points` and what they have out, loads coming at the
+    /// next look.
+    struct Town {
+        traffic: Traffic,
+        physics: Physics,
+        vehicles: Vec<ParkedVehicle>,
+        loads: HashMap<u32, u32>,
+    }
+
+    impl Town {
+        fn new(points: impl IntoIterator<Item = TrafficPoint>) -> Self {
+            let mut traffic = Traffic {
+                indexed: true,
+                rng: 1,
+                ..Traffic::default()
+            };
+            traffic
+                .points
+                .extend(points.into_iter().map(|p| (p.entity, p)));
+            Self {
+                traffic,
+                physics: Physics::new(),
+                vehicles: Vec::new(),
+                loads: HashMap::new(),
+            }
+        }
+
+        /// `looks` looks with her at `x`; `held` spawners held off, `others`
+        /// people's spawners live.
+        fn look(&mut self, x: f32, looks: usize, held: &[u32], others: [usize; 4]) {
+            for _ in 0..looks {
+                let mut asked: Vec<(u32, Vec3)> = Vec::new();
+                let gone = self.traffic.pass(
+                    &self.vehicles,
+                    |e| self.loads.get(&e).copied().unwrap_or(0),
+                    |id| {
+                        self.physics
+                            .vehicle_transform(id)
+                            .map(|m| m.w_axis.truncate())
+                    },
+                    Vec3::new(x, 0.0, 0.0),
+                    &Around {
+                        layer_in: &|_| true,
+                        held: &|e| held.contains(&e),
+                        others,
+                        busy: &|_| false,
+                    },
+                    TICK,
+                    |e, t, _| {
+                        asked.push((e, t.position));
+                        true
+                    },
+                );
+                for i in gone {
+                    let id = self.vehicles[i].id.take().unwrap();
+                    self.physics.remove_vehicle(id);
+                }
+                // As the scene does: into the slot of one taken away.
+                for (e, at) in asked {
+                    let spec = spec("car");
+                    let id = self.physics.add_vehicle(&spec, at, 0.0);
+                    let mut v = parked(spec, id, e);
+                    (v.guid, v.spot) = (None, Some((e, at, 0.0)));
+                    *self.loads.entry(e).or_default() += 1;
+                    match self
+                        .vehicles
+                        .iter()
+                        .position(|v| v.id.is_none() && v.spot.is_some_and(|s| s.0 == e))
+                    {
+                        Some(i) => self.vehicles[i] = v,
+                        None => self.vehicles.push(v),
+                    }
+                }
+            }
+        }
+
+        fn out(&self) -> Vec<u32> {
+            let mut out: Vec<u32> = self
+                .vehicles
+                .iter()
+                .filter(|v| v.id.is_some())
+                .filter_map(|v| v.spot.map(|s| s.0))
+                .collect();
+            out.sort_unstable();
+            out
+        }
+    }
+
+    // The play test of 2026-12-24: eight roadblock gun trucks left standing
+    // across the city held every place, and none of the pickups by the UP
+    // HQ came out. What stands far off holds no place now, and a place of
+    // more than eight standing vehicles fills.
+    #[test]
+    fn far_vehicles_do_not_keep_the_near_ones_in() {
+        let far = (0..10).map(|i| gun_truck(100 + i, i as f32));
+        let near = (0..12).map(|i| gun_truck(200 + i, 200.0 + i as f32));
+        let mut town = Town::new(far.chain(near));
+        town.look(0.0, 10, &[], [0; 4]);
+        assert_eq!(town.out(), (100..110).collect::<Vec<u32>>());
+        town.look(205.0, 10, &[], [0; 4]);
+        let near: Vec<u32> = town.out().into_iter().filter(|&e| e >= 200).collect();
+        assert_eq!(near, (200..212).collect::<Vec<u32>>());
+        assert_eq!(town.traffic.log.of(200), Some((1, 1, "its one is out")));
+    }
+
+    // Left alone far behind, they are taken away, and stand there again
+    // when she comes back, each in its own slot.
+    #[test]
+    fn what_is_left_far_behind_goes_and_comes_again() {
+        let mut town = Town::new((0..5).map(|i| gun_truck(100 + i, i as f32)));
+        town.look(0.0, 5, &[], [0; 4]);
+        town.look(200.0, 10, &[], [0; 4]);
+        assert_eq!(town.out().len(), 5, "asleep, not gone");
+        town.look(1000.0, 10, &[], [0; 4]);
+        assert!(town.out().is_empty());
+        assert!(town.traffic.resting(100));
+        town.look(0.0, 10, &[], [0; 4]);
+        assert_eq!(town.out(), (100..105).collect::<Vec<u32>>());
+        assert_eq!(town.vehicles.len(), 5);
+        assert!(!town.traffic.resting(100));
+    }
+
+    // The 360's pool: 100 free-standing spawners live at most, the
+    // people's counted, the nearest first; and one held off by its data or
+    // the scripts sends nothing.
+    #[test]
+    fn the_pool_and_the_start_test_hold_vehicles_as_they_do_people() {
+        let mut town = Town::new((0..6).map(|i| gun_truck(100 + i, i as f32)));
+        town.look(0.0, 5, &[101], [97, 0, 0, 0]);
+        assert_eq!(town.out(), [100, 102, 103]);
+        let why = |e| town.traffic.log.of(e).unwrap().2;
+        assert_eq!(why(101), "held off by its data or the scripts");
+        assert_eq!(why(105), "no room among the live spawners");
     }
 
     // She boards a spawner's vehicle and stays by it: at most one more is
@@ -1025,6 +1328,8 @@ mod tests {
                 Vec3::new(50.0, 0.0, 50.0),
             ],
             haste: None,
+            owner_distance: 100.0,
+            placed: false,
         };
         let (at, forward) = start_of(&t);
         assert_eq!(at, Vec3::new(0.0, 0.0, 0.0));
@@ -1056,7 +1361,10 @@ mod tests {
                     far: None,
                     path_count: 0,
                     path_spacing: 0.0,
-                    looks: Default::default(),
+                    looks: m2_engine::population::Looks {
+                        radius_type: 1,
+                        ..Default::default()
+                    },
                 },
                 vehicles: if list {
                     vec![("Taxi".to_owned(), 1.0)]
@@ -1067,6 +1375,8 @@ mod tests {
                     .map(|k| Vec3::new(x, 0.0, k as f32 * 30.0))
                     .collect(),
                 haste: None,
+                owner_distance: 200.0,
+                placed: false,
             };
         let mut t = Traffic::default();
         assert!(t.nearest_road(Vec3::ZERO, |_| true).0.is_none());
@@ -1197,6 +1507,8 @@ mod tests {
                 },
                 vehicles: vec![("MarkV (Full) (Allied)".into(), 1.0)],
                 route,
+                owner_distance: 100.0,
+                placed: true,
                 haste: Some(0.5),
             },
         );

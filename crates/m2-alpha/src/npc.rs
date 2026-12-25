@@ -328,20 +328,34 @@ pub const HORN_SEEN_FROM: f32 = 40.0;
 const LOWEST: f32 = -50.0;
 
 /// The live spawner pool's size (`Spawner_PoolInit` 0x82241D60: 256
-/// records of 0x94 bytes).
-const SPAWNER_POOL: usize = 256;
+/// records of 0x94 bytes), the people's and the vehicles' together.
+pub(crate) const SPAWNER_POOL: usize = 256;
+
+/// The most people a path group makes: its live spawner's occupant array
+/// has eight places (`Spawner_PoolInit` 0x82241D60).
+const GROUP_MOST: u8 = 8;
+
+/// The first entity given a path group's people after its first, the
+/// port's own: past the traffic's, the walkers' and the extra spawners',
+/// under the pursuers'.
+const GROUP_BASE: u32 = 0xf400_0000;
+
+/// Whether `entity` is one of a path group's people after its first.
+fn is_group_member(entity: u32) -> bool {
+    entity & 0xff00_0000 == GROUP_BASE
+}
 
 /// The most live spawners of each of the 360's four lists:
 /// free-standing (100), rise-in hardpoint (200), seat (200) and path
 /// group (64) (the lists' bounds checked by `SpawnerB_Start` 0x82244E58,
 /// `SpawnerA_Start` 0x82244B18, `SpawnerD_Start` 0x82245188 and
 /// `SpawnerC_Start` 0x82244FF0).
-const SPAWNER_CAPS: [usize; 4] = [100, 200, 200, 64];
+pub(crate) const SPAWNER_CAPS: [usize; 4] = [100, 200, 200, 64];
 
 /// Which of the four lists a spawner of `rules` with `path_count` is in
 /// (`Spawner_GatherRecords` 0x82242BD8): 0 free-standing, 1 rise-in, 2
 /// seat, 3 path group.
-fn spawner_list(rules: &m2_engine::spawner_look::Rules, path_count: u8) -> usize {
+pub(crate) fn spawner_list(rules: &m2_engine::spawner_look::Rules, path_count: u8) -> usize {
     if rules.looks.free_standing {
         0
     } else if rules.looks.rise_in {
@@ -393,6 +407,17 @@ fn come_within(entity: u32, distance: f32) -> f32 {
         distance * m2_engine::population::HIBERNATION_WAKE
     }
 }
+
+/// How many people spawner `s` keeps out: a path group's `PathCount`, else
+/// one.
+fn wants(s: &SpawnPoint) -> u32 {
+    if s.route.len() >= 2 {
+        u32::from(s.path_count.clamp(1, GROUP_MOST))
+    } else {
+        1
+    }
+}
+
 /// Whether a spawner sends anyone, by its record in the data (`slot`), the
 /// scripts' changes to its object's spawners if any (`record`) and its
 /// roll (0 to 1). From the 360 code (the spawners' start test, 82241C38):
@@ -7050,8 +7075,22 @@ pub struct People {
     looks: HashMap<u32, m2_engine::spawner_look::Live>,
     /// Spawners whose last look sent one, waiting for [People::populate].
     ready: HashSet<u32>,
-    /// Spawners done for good (off or used up).
+    /// Spawners done until their owner wakes again (off or used up).
     used_up: HashSet<u32>,
+    /// The spawners whose owner is awake and whose layer is in.
+    awake: HashSet<u32>,
+    /// The vehicles' live spawners in each list of the pool they share
+    /// with the people's ([`crate::traffic`]).
+    pub vehicle_pool: [usize; 4],
+    /// The path groups' people after their first, each with the waypoint
+    /// they walk to first and the spawner they are of.
+    group: Vec<SpawnPoint>,
+    group_of: HashMap<u32, (u32, usize)>,
+    groups_made: u32,
+    /// Spawners whose one waits only for a model.
+    loading_model: HashSet<u32>,
+    /// What each spawner asked for, had made, and why nothing is out.
+    spawn_log: crate::spawn_log::SpawnLog,
     /// Those asleep out of her reach, by spawn entity ([`Asleep`]).
     asleep: HashMap<u32, Asleep>,
     /// How many have woken again where they slept, for the log.
@@ -10083,6 +10122,15 @@ impl People {
         }
         self.refill(spawns, focus, dt);
         self.populate(physics, spawns, focus);
+        // The rest of each path group its first person was made with.
+        if !self.group.is_empty() {
+            let group = std::mem::take(&mut self.group);
+            self.populate(physics, &group, focus);
+            self.group = group;
+        }
+        for line in self.spawn_log.report("people", dt) {
+            eprintln!("{line}");
+        }
         // Passers-by the placer put out come in as any spawn does. One
         // taken or killed is let go (the 360's placer makes each afresh),
         // as is one not in within PLACED_WAIT.
@@ -11528,6 +11576,76 @@ impl People {
             .retain(|e, _| slots.get(e).is_none_or(|s| s.owner != owner));
     }
 
+    /// The people's live spawners in each of the pool's lists.
+    pub fn spawner_pool(&self) -> [usize; 4] {
+        let mut n = [0; 4];
+        for &k in self.live_kind.values() {
+            n[k] += 1;
+        }
+        n
+    }
+
+    /// Whether spawner `entity` is held off by its data or the scripts
+    /// ([`spawner_starts`]), as [`refill`](Self::refill) last rolled for
+    /// it; held while it has not.
+    pub fn spawner_held(&self, entity: u32) -> bool {
+        self.spawner_slots.get(&entity).is_some_and(|slot| {
+            self.spawner_rolls.get(&entity).is_none_or(|&roll| {
+                !spawner_starts(slot, self.spawner_records.get(&slot.owner), roll)
+            })
+        })
+    }
+
+    /// These spawners stopped: they roll their chance of staying out anew
+    /// when they start again (the start test is run at every start,
+    /// `Spawner_StartTest` 0x82241C38).
+    pub fn forget_rolls(&mut self, spawners: &[u32]) {
+        for e in spawners {
+            self.spawner_rolls.remove(e);
+        }
+    }
+
+    /// Whether one of path group `leader`'s people after its first lives,
+    /// about or asleep.
+    fn group_lives(&self, leader: u32) -> bool {
+        self.group_of
+            .iter()
+            .filter(|(_, (of, _))| *of == leader)
+            .any(|(e, _)| {
+                self.asleep.contains_key(e)
+                    || (!self.killed.contains(e)
+                        && !self.npcs.iter().any(|n| n.spawn == Some(*e) && !n.alive))
+            })
+    }
+
+    /// The people of path group `s` after its first, who was made `t` of
+    /// the way along: `PathCount` in all (at most [`GROUP_MOST`]), each
+    /// `1 / PathCount` of the path on, wrapping round (0x822413A0). Not
+    /// ported: `PathSpacing` where that is shorter (0, none, on every
+    /// template).
+    fn make_group(&mut self, s: &SpawnPoint, t: f32) {
+        // The last group's places go, with any whose layer went.
+        let of = &mut self.group_of;
+        of.retain(|_, (l, _)| *l != s.entity);
+        self.group.retain(|m| of.contains_key(&m.entity));
+        let n = s.path_count.min(GROUP_MOST);
+        for i in 1..n {
+            let along = (t + f32::from(i) / f32::from(n)).fract();
+            let (position, piece) = route_point(&s.route, along);
+            self.groups_made += 1;
+            let entity = GROUP_BASE | (self.groups_made & 0x00ff_ffff);
+            self.group_of
+                .insert(entity, (s.entity, (piece + 1).min(s.route.len() - 1)));
+            self.group.push(SpawnPoint {
+                entity,
+                position,
+                path_count: 0,
+                rules: None,
+                ..s.clone()
+            });
+        }
+    }
+
     /// The spawn entities whose spawner sends nobody now
     /// ([`spawner_starts`]).
     fn spawners_held(&mut self) -> HashSet<u32> {
@@ -11565,31 +11683,67 @@ impl People {
     fn refill(&mut self, spawns: &[SpawnPoint], focus: Vec3, dt: f32) {
         use m2_engine::spawner_look::{Live, Look, Occupant, Owner};
         let owners = std::mem::take(&mut self.owners);
-        // The live spawners in each of the 360's four lists.
-        let mut running = [0usize; 4];
-        for &k in self.live_kind.values() {
-            running[k] += 1;
-        }
-        let held = self.spawners_held();
+        // Those whose owner is awake and whose layer is in, nearest first
+        // (the port's own order: the 360 starts them as their owners
+        // wake). A layer not in has no objects, so no spawners: neither
+        // takes a place in the pool nor is used up meanwhile.
+        let mut awake: Vec<(f32, &SpawnPoint, m2_engine::spawner_look::Rules)> = Vec::new();
         for s in spawns {
-            let Some(mut rules) = s.rules.filter(|_| !s.list.is_empty()) else {
+            let Some(rules) = s.rules.filter(|_| !s.list.is_empty()) else {
                 continue;
             };
             let id = s.entity;
+            let far = Vec2::new(s.position.x - focus.x, s.position.z - focus.z).length();
+            let was = self.awake.contains(&id);
+            let near = m2_engine::population::hibernation_awake(was, far, self.owner_distance(s));
+            if near && self.layer_in(s.layer) {
+                self.awake.insert(id);
+                awake.push((far, s, rules));
+                continue;
+            }
+            if near {
+                self.log_stands(s, "its layer isn't in");
+            }
             // Its owner goes to sleep: it stops (`Spawner_StopOwner`
             // 0x822457B8 from `Spawners_FrameStep` 0x82243BB0), to start
             // afresh, from its record, when it wakes.
-            let far = Vec2::new(s.position.x - focus.x, s.position.z - focus.z).length();
-            let owner_distance = self.owner_distance(s);
-            if !m2_engine::population::hibernation_awake(true, far, owner_distance) {
-                if let Some(k) = self.live_kind.get(&id) {
-                    running[*k] -= 1;
-                    self.stop_spawner(id);
-                    self.used_up.remove(&id);
+            if was {
+                self.awake.remove(&id);
+                self.stop_spawner(id);
+                self.used_up.remove(&id);
+                self.forget_rolls(&[id]);
+                if near {
+                    // Its people went with the layer: no group is left.
+                    self.group_of.retain(|_, (of, _)| *of != id);
+                } else {
+                    self.log_stands(s, "its owner is asleep");
                 }
+            }
+        }
+        awake.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.entity.cmp(&b.1.entity)));
+        // The live spawners in each of the 360's four lists.
+        let mut running = self.spawner_pool();
+        for (n, vehicles) in running.iter_mut().zip(self.vehicle_pool) {
+            *n += vehicles;
+        }
+        let held = self.spawners_held();
+        for (_, s, mut rules) in awake {
+            let id = s.entity;
+            if self.mission_soldiers.contains(&id) {
                 continue;
             }
-            if self.mission_soldiers.contains(&id) || self.used_up.contains(&id) {
+            if self.used_up.contains(&id) {
+                self.log_stands(s, "used up");
+                continue;
+            }
+            // Held off by the data or the scripts: not started (a start
+            // later takes the record afresh).
+            if held.contains(&id) {
+                if let Some(k) = self.live_kind.get(&id) {
+                    running[*k] -= 1;
+                }
+                self.stop_spawner(id);
+                self.log_stands(s, "held off by its data or the scripts");
                 continue;
             }
             // One whose owner's hardpoint the game can't tell yet (its
@@ -11607,28 +11761,31 @@ impl People {
                 && !s.list.is_empty()
                 && !self.moved.contains_key(&id)
             {
+                self.log_stands(s, "its owner's model isn't in yet");
                 continue;
             }
-            // Not yet live: it starts within reach, while its list of the
-            // pool has room ([`SPAWNER_CAPS`]; `SpawnerA/B/C/D_Start`).
-            if let std::collections::hash_map::Entry::Vacant(e) = self.live_kind.entry(id) {
+            // Not yet live: it starts while its list of the pool has room
+            // ([`SPAWNER_CAPS`]; `SpawnerA/B/C/D_Start`).
+            if !self.live_kind.contains_key(&id) {
                 let k = spawner_list(&rules, s.path_count);
-                if !m2_engine::population::hibernation_awake(false, far, owner_distance)
-                    || running[k] >= SPAWNER_CAPS[k]
-                    || running.iter().sum::<usize>() >= SPAWNER_POOL
-                {
+                if running[k] >= SPAWNER_CAPS[k] || running.iter().sum::<usize>() >= SPAWNER_POOL {
+                    self.log_stands(s, "no room among the live spawners");
                     continue;
                 }
                 running[k] += 1;
-                e.insert(k);
+                self.live_kind.insert(id, k);
             }
-            // Held off by the data or the scripts: not started (a start
-            // later takes the record afresh).
-            if held.contains(&id) {
-                if let Some(k) = self.live_kind.get(&id) {
-                    running[*k] -= 1;
-                }
-                self.stop_spawner(id);
+            // Its look sent one that is still to come in (their model
+            // loading, or she not yet within their `Distance`): on the 360
+            // they are made there and then, so it has its one. Looked at
+            // meanwhile, one that sends once was freed with nobody sent.
+            if self.ready.contains(&id) {
+                let why = if self.loading_model.contains(&id) {
+                    "sent, the model still loading"
+                } else {
+                    "sent, asleep until she is nearer"
+                };
+                self.log_stands(s, why);
                 continue;
             }
             if let Some(slot) = self.spawner_slots.get(&id) {
@@ -11657,6 +11814,9 @@ impl People {
                     rules.looks.hardpoint
                 );
                 self.used_up.insert(id);
+                if let Some(k) = self.live_kind.remove(&id) {
+                    running[k] -= 1;
+                }
                 continue;
             }
             let mut owner = Owner::of(owners.get(&self.owner_of(id)).copied().flatten());
@@ -11682,31 +11842,44 @@ impl People {
                 },
                 (None, None) => Occupant::None,
             };
+            // A path group waits for all of its people (0x822413A0).
+            let occupant = match occupant {
+                Occupant::Out { alive: true, .. } => occupant,
+                _ if s.path_count > 0 && self.group_lives(id) => Occupant::Out {
+                    alive: true,
+                    distance: 0.0,
+                },
+                _ => occupant,
+            };
             let player = Vec2::new(place.x - focus.x, place.z - focus.z).length();
             let (looks, rng) = (&mut self.looks, &mut self.rng);
             let live = looks
                 .entry(id)
                 .or_insert_with(|| Live::new(&rules, rng.range(0.0, 1.0)));
-            let look = live.look(
-                &rules,
-                dt,
-                (
-                    occupant,
-                    player,
-                    if rules.attached {
-                        owner
-                    } else {
-                        Owner {
-                            squad: owner.squad,
-                            ..Owner::default()
-                        }
-                    },
-                ),
-                &mut || rng.range(0.0, 1.0),
-            );
-            if std::mem::take(&mut live.to_squad)
-                && let Some(j) = out
-            {
+            let owner = if rules.attached {
+                owner
+            } else {
+                Owner {
+                    squad: owner.squad,
+                    ..Owner::default()
+                }
+            };
+            let look = live.look(&rules, dt, (occupant, player, owner), &mut || {
+                rng.range(0.0, 1.0)
+            });
+            // A path group is used up once it has fired (state 5).
+            let group = s.path_count > 0 && s.route.len() >= 2;
+            if look == Look::Spawn && group {
+                live.state = 5;
+            }
+            let why = match (look, occupant) {
+                (Look::Spawn, _) => "sent",
+                (_, Occupant::Out { alive: true, .. }) => "its one is out",
+                _ => live.waits_for(&rules, player, owner),
+            };
+            let to_squad = std::mem::take(&mut live.to_squad);
+            self.log_stands(s, why);
+            if to_squad && let Some(j) = out {
                 self.join_squad(id, j);
             }
             if look == Look::Spawn
@@ -11729,6 +11902,7 @@ impl People {
                     }
                     if look == Look::Spawn {
                         self.ready.insert(id);
+                        self.spawn_log.asked(id, wants(s));
                     }
                 }
                 Look::Freed => {
@@ -11830,9 +12004,16 @@ impl People {
         }
         self.looks.remove(&id);
         self.live_kind.remove(&id);
+        self.loading_model.remove(&id);
         self.ready.remove(&id);
         self.picks.remove(&id);
         self.squad_picks.remove(&id);
+    }
+
+    /// Spawner `s` stands as `why` says, for the log.
+    fn log_stands(&mut self, s: &SpawnPoint, why: &'static str) {
+        let name = s.template.as_deref().unwrap_or(&s.name);
+        self.spawn_log.stands(s.entity, name, wants(s), why);
     }
 
     /// The `Distance` spawn `s`'s person wakes by: the scripts', else the
@@ -12195,17 +12376,30 @@ impl People {
                 // spawns further off don't take it meanwhile.
                 Who::Waiting => {
                     walker_room = walker_room.saturating_sub(usize::from(walks));
+                    if self.ready.contains(&s.entity) {
+                        self.loading_model.insert(s.entity);
+                    }
                     self.say_undrawn(s, "their model is still loading");
                     continue;
                 }
                 Who::Nobody => {
                     self.say_undrawn(s, "no model to draw them in");
+                    // A spawner's pick that comes to nobody is over: it
+                    // draws again after its cycle.
+                    if self.ready.remove(&s.entity) {
+                        self.picks.remove(&s.entity);
+                        self.loading_model.remove(&s.entity);
+                        eprintln!(
+                            "people: {:08x} ({}) sent one who can't be drawn: nobody comes",
+                            s.entity, s.name
+                        );
+                    }
                     continue;
                 }
             };
             walker_room = walker_room.saturating_sub(usize::from(walks));
             self.asleep.remove(&s.entity);
-            if s.entity >= m2_game::api::FIRST_SPAWNED && !walks {
+            if s.entity >= m2_game::api::FIRST_SPAWNED && !walks && !is_group_member(s.entity) {
                 eprintln!(
                     "people: the scripts' {:?} ({:08x}) comes into play as {:?}",
                     s.template.as_deref().unwrap_or(&s.name),
@@ -12230,9 +12424,12 @@ impl People {
                     s.entity,
                     t * 100.0
                 );
+                self.make_group(s, t);
                 (p, (seg + 1).min(s.route.len() - 1))
             } else {
-                (at, 0)
+                // One of a path group's people starts on the path too.
+                let next = self.group_of.get(&s.entity).map_or(0, |&(_, next)| next);
+                (at, next)
             };
             // A hardpoint or seat spawner's one comes at its owner's
             // hardpoint, facing as it does ([`Self::spawn_place`]).
@@ -12267,7 +12464,14 @@ impl People {
                 Brain::Post { facing }
             };
             self.active.insert(s.entity);
+            self.loading_model.remove(&s.entity);
+            if let Some(&(leader, _)) = self.group_of.get(&s.entity)
+                && slept.is_none()
+            {
+                self.spawn_log.made(leader);
+            }
             if self.ready.remove(&s.entity) {
+                self.spawn_log.made(s.entity);
                 let owner = self.owner_of(s.entity);
                 // Kept for the mission to take; not past 256 without one.
                 if self.spawned_by.len() >= 256 {
@@ -14013,6 +14217,144 @@ pub(crate) mod tests {
         assert!(!people.live_kind.contains_key(&9));
         people.update(&mut physics, &spawns, Vec3::ZERO, None, dt);
         assert_eq!(sent(&people), 1);
+    }
+
+    /// A spawner of `rules`' sends, for the tests below: one VZ soldier
+    /// from its list, `x` metres off.
+    fn sends(entity: u32, x: f32, kind: u32) -> SpawnPoint {
+        SpawnPoint {
+            list: vec![("VZ Soldier".into(), 0x45cc, 1.0)],
+            rules: Some(m2_engine::spawner_look::Rules {
+                looks: m2_engine::population::Looks {
+                    state: 1,
+                    free_standing: true,
+                    ..Default::default()
+                },
+                kind,
+                cycle: 1.0,
+                radius: 0.0,
+                leash: None,
+                list: 0,
+                attached: false,
+            }),
+            ..spawn(entity, "PopulationSpawner", x)
+        }
+    }
+
+    // A spawner that sends once (`SpawnerType` 2) keeps the one it sent
+    // while their model loads: on the 360 they are made at that look.
+    // Until 2026-12-25 its next look freed it and nobody ever came.
+    #[test]
+    fn a_once_spawner_sends_its_one_though_their_model_loads_late() {
+        let mut physics = ground();
+        let mut people = People::default();
+        let spawns = [sends(9, 40.0, 2)];
+        let dt = 1.0 / 30.0;
+        for _ in 0..(10.0 / dt) as usize {
+            people.update(&mut physics, &spawns, Vec3::ZERO, None, dt);
+        }
+        assert!(people.npcs.is_empty(), "no model yet");
+        people.add_kind(kind("VZ Soldier", true));
+        for _ in 0..(5.0 / dt) as usize {
+            people.update(&mut physics, &spawns, Vec3::ZERO, None, dt);
+        }
+        assert_eq!(people.npcs.len(), 1);
+    }
+
+    // Nor is one lost whose spawner sends before she is near enough for
+    // the one sent to wake (its owner's `Distance` the longer).
+    #[test]
+    fn a_once_spawner_s_one_waits_for_her_to_come_nearer() {
+        let mut physics = ground();
+        let mut people = People::default();
+        people.add_kind(kind("VZ Soldier", true));
+        let mut s = sends(9, 200.0, 2);
+        s.owner_distance = 250.0;
+        let spawns = [s];
+        let dt = 1.0 / 30.0;
+        for _ in 0..(10.0 / dt) as usize {
+            people.update(&mut physics, &spawns, Vec3::ZERO, None, dt);
+        }
+        assert!(people.npcs.is_empty(), "she is past 1.2 x 120 m");
+        let nearer = Vec3::new(100.0, 0.0, 0.0);
+        for _ in 0..(5.0 / dt) as usize {
+            people.update(&mut physics, &spawns, nearer, None, dt);
+        }
+        assert_eq!(people.npcs.len(), 1);
+    }
+
+    // Spawners of a layer that isn't in take no place in the pool (100
+    // free-standing) and are not used up before it comes in.
+    #[test]
+    fn a_layer_not_in_has_no_live_spawners() {
+        let mut physics = ground();
+        let mut people = People::default();
+        people.add_kind(kind("VZ Soldier", true));
+        let (here, later) = (0x11, 0x22);
+        let mut spawns: Vec<SpawnPoint> = (0..150)
+            .map(|i| SpawnPoint {
+                layer: Some(later),
+                ..sends(1000 + i, 30.0, 2)
+            })
+            .collect();
+        spawns.push(SpawnPoint {
+            layer: Some(here),
+            ..sends(9, 40.0, 2)
+        });
+        people.state_layers = Some([here].into_iter().collect());
+        let dt = 1.0 / 30.0;
+        for _ in 0..(10.0 / dt) as usize {
+            people.update(&mut physics, &spawns, Vec3::ZERO, None, dt);
+        }
+        let about = |p: &People, e: u32| p.npcs.iter().any(|n| n.spawn == Some(e));
+        assert!(about(&people, 9), "starved by a layer that isn't in");
+        assert_eq!(people.npcs.len(), 1);
+        people.state_layers = Some([here, later].into_iter().collect());
+        for _ in 0..(1.0 / dt) as usize {
+            people.update(&mut physics, &spawns, Vec3::ZERO, None, dt);
+        }
+        assert!(about(&people, 1000), "used up before its layer came in");
+    }
+
+    // A path group makes its `PathCount` people at once, each that share
+    // of the path on from the last (0x822413A0), then is used up.
+    #[test]
+    fn a_path_group_makes_all_its_people_along_its_path() {
+        let mut physics = ground();
+        let mut people = People::default();
+        people.add_kind(kind("VZ Soldier", true));
+        let mut s = sends(9, 0.0, 0);
+        s.path_count = 4;
+        s.route = vec![Vec3::new(0.0, 0.0, 0.0), Vec3::new(40.0, 0.0, 0.0)];
+        if let Some(r) = &mut s.rules {
+            r.looks.free_standing = false;
+        }
+        let spawns = [s];
+        let dt = 1.0 / 30.0;
+        people.update(&mut physics, &spawns, Vec3::ZERO, None, dt);
+        assert_eq!(people.npcs.len(), 4);
+        let mut x: Vec<f32> = people.npcs.iter().map(|n| n.character.position.x).collect();
+        x.sort_by(f32::total_cmp);
+        assert!(x.windows(2).all(|w| w[1] - w[0] > 5.0), "{x:?}");
+        for i in 0..4 {
+            assert!(people.npcs[i].hurt(1000.0, Vec3::ZERO));
+        }
+        for _ in 0..(10.0 / dt) as usize {
+            people.update(&mut physics, &spawns, Vec3::ZERO, None, dt);
+        }
+        assert_eq!(people.npcs.iter().filter(|n| n.alive).count(), 0, "used up");
+        // Afresh once its owner has slept and woken.
+        let alive = |p: &People| p.npcs.iter().filter(|n| n.alive).count();
+        people.update(&mut physics, &spawns, Vec3::X * 2000.0, None, dt);
+        people.update(&mut physics, &spawns, Vec3::ZERO, None, dt);
+        assert_eq!(alive(&people), 4);
+        // Alive as she goes and comes back: those four, no second group.
+        people.update(&mut physics, &spawns, Vec3::X * 2000.0, None, dt);
+        assert_eq!(alive(&people), 0);
+        for _ in 0..(5.0 / dt) as usize {
+            people.update(&mut physics, &spawns, Vec3::ZERO, None, dt);
+        }
+        assert_eq!(alive(&people), 4);
     }
 
     // `SpawnerType` 2 sends once (0x82241F10): with its one killed, no

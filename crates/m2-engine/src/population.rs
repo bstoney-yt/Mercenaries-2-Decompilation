@@ -18,7 +18,7 @@
 //! (64, 0 on every template), `SpawnerRadiusType` (76), `SpawnerGroup`
 //! (88), the bytes `SkipPercentChance` (92), `ChanceNotActive` (95),
 //! `ChanceToDeactivate` (96) and `PathCount` (99), and `TrafficSpawner`
-//! (108). Still unnamed, so unused: 56 (`d192b18a`, read as [`Spawner::far`]),
+//! (108). Still unnamed: 56 (`d192b18a`, the leash, [`Spawner::far`]),
 //! 68 (a template, on 7 records), 72 (`87f967e5`: 1 on 1,368 of 1,411
 //! records, 4, 0, 5, 7, 9 or 2 on the rest), 80 (`a57afeeb`: 0 to 4), the
 //! bytes at 93, 94, 97 and 98, and the flags at 100 and 104. Which of
@@ -43,9 +43,9 @@ pub struct Spawner {
     /// `SpawnerType`: 2 at the roadblocks' point traffic, 0 on the path
     /// spawners (meaning not known yet).
     pub kind: u32,
-    /// The field named only by its hash d192b18a: 1500 on the path
-    /// spawners, whose `ActiveRadius` is 0. Taken as how near the player
-    /// must be for those (unverified).
+    /// The field named only by its hash d192b18a (56 -> +0x70): the
+    /// leash, how far the one sent may get before the spawner lets it go
+    /// (`Spawner_OccupantGone` 0x82243320). 1500 on the path spawners.
     pub far: Option<f32>,
     /// `PathCount` (byte 99) and `PathSpacing` (64): over 0, the spawner
     /// puts what it spawns on its path, not at its own place.
@@ -118,16 +118,6 @@ impl Spawner {
             leash: self.far,
             list: self.list,
             attached: !self.looks.free_standing && self.path_count == 0,
-        }
-    }
-
-    /// How near the player must be for it to spawn: its `ActiveRadius`,
-    /// or where that is 0, the d192b18a field.
-    pub fn reach(&self) -> f32 {
-        if self.active_radius > 0.0 {
-            self.active_radius
-        } else {
-            self.far.unwrap_or(0.0)
         }
     }
 }
@@ -1479,21 +1469,40 @@ mod tests {
         assert_eq!(spawn_entities(&[0x40, 0x40], 3), [0x40, EXTRA_SPAWNERS + 3]);
     }
 
+    // Its owner's wake radius, less where its radius type asks its
+    // `ActiveRadius`; never the leash (field 56, 1500 m on the path
+    // spawners, which the port read as a reach until 2026-12-25).
     #[test]
-    fn a_spawner_without_a_radius_reaches_as_far_as_its_other_field() {
-        let mut s = Spawner {
-            list: 1,
-            seconds_per_cycle: 10.0,
-            active_radius: 250.0,
-            kind: 2,
-            far: Some(1500.0),
-            path_count: 0,
-            path_spacing: 0.0,
-            looks: Looks::default(),
+    fn a_vehicle_spawner_reaches_as_far_as_its_owner_is_awake() {
+        let mut t = crate::world::TrafficPoint {
+            entity: 1,
+            name: String::new(),
+            position: Vec3::ZERO,
+            rotation: Quat::IDENTITY,
+            layer: None,
+            static_layer: false,
+            spawner: Spawner {
+                list: 1,
+                seconds_per_cycle: 10.0,
+                active_radius: 0.0,
+                kind: 0,
+                far: Some(1500.0),
+                path_count: 0,
+                path_spacing: 0.0,
+                looks: Looks::default(),
+            },
+            owner_distance: 200.0,
+            placed: false,
+            vehicles: Vec::new(),
+            route: Vec::new(),
+            haste: None,
         };
-        assert_eq!(s.reach(), 250.0);
-        s.active_radius = 0.0;
-        assert_eq!(s.reach(), 1500.0);
+        assert_eq!(t.reach(), 200.0 * HIBERNATION_WAKE);
+        t.spawner.looks.radius_type = 1;
+        t.spawner.active_radius = 90.0;
+        assert_eq!(t.reach(), 90.0);
+        t.spawner.active_radius = 900.0;
+        assert_eq!(t.reach(), 200.0 * HIBERNATION_WAKE);
     }
 
     #[test]
