@@ -2395,6 +2395,11 @@ impl MissionLink {
         self.write([line]);
     }
 
+    /// Whether the transit map is up ([`transit_open`](Self::transit_open)).
+    pub fn transit_up(&self) -> bool {
+        matches!(&self.state, State::Running(m) if transit_box(m.lua()).is_some())
+    }
+
     /// Leaves the transit map, if one is up ([`transit_open`](Self::transit_open)):
     /// what B does, for when no HUD is there to show it.
     pub fn leave_transit(&mut self) {
@@ -13410,23 +13415,40 @@ mod tests {
     }
 
     #[test]
-    fn a_player_leaves_the_transit_map_with_b_escape_or_its_exit_and_can_ask_again() {
-        use crate::pad::MenuKey;
+    fn a_player_leaves_the_transit_map_with_b_back_escape_or_its_exit_and_can_ask_again() {
         use winit::keyboard::KeyCode;
-        let b = crate::dialog_pad_button(MenuKey::Escape).unwrap();
+        // The pad's buttons as play reads them with the map up.
+        let pad = |buttons| {
+            let mut pad = crate::pad::Pad::default();
+            pad.stick_menu = true;
+            pad.transit_map = true;
+            let now = m2_sys::xinput::PadState {
+                buttons,
+                ..Default::default()
+            };
+            let keys = pad.keys(&now, 0.016);
+            keys.into_iter()
+                .filter_map(crate::dialog_pad_button)
+                .collect::<Vec<_>>()
+        };
+        let (b, back) = (
+            pad(m2_sys::xinput::buttons::B),
+            pad(m2_sys::xinput::buttons::BACK),
+        );
         let escape = crate::dialog_button(KeyCode::Escape).unwrap();
         let (down, a) = ("BUTTON_PAD1_D", "BUTTON_PAD2_D");
-        for buttons in [vec![b], vec![escape], vec![down, down, a]] {
+        for buttons in [b, back, vec![escape], vec![down, down, a]] {
             let (_, mut link, hud) = transit_play();
             for _ in 0..2 {
                 lua_of(&link)
                     .load("told = nil ask(two_zones)")
                     .exec()
                     .unwrap();
+                assert!(link.transit_up());
                 show_box(&link, &hud);
                 press(&mut link, &hud, &buttons);
                 assert_eq!(told(&link), (0, false, "Ewan".into()));
-                assert!(!link.dialog_open());
+                assert!(!link.dialog_open() && !link.transit_up());
                 assert_eq!(game_state(&link), "ingame");
             }
         }
@@ -13468,8 +13490,11 @@ mod tests {
             .load("told = nil ask(two_zones)")
             .exec()
             .unwrap();
-        let seq = link.transit_open().unwrap().seq;
-        hud.load(crate::gamehud::LEAVE_BOX).call::<()>(seq).unwrap();
+        hud.load("MrxGuiDialogBox = nil").exec().unwrap();
+        let call = hud_calls(lua_of(&link)).pop().unwrap();
+        let mut log = Vec::new();
+        crate::gamehud::put_up_box(&hud, &call, &mut log);
+        assert!(log[0].contains("the HUD has no dialog box"), "{log:?}");
         press(&mut link, &hud, &[]);
         assert_eq!(told(&link), (0, false, "Ewan".into()));
         assert!(!link.dialog_open());

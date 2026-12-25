@@ -30,7 +30,9 @@ neither covers its landing zones.
      its title and "More...", seven zones at a time, the zones' order from
      `nSortOrder` (a field of the zones; that it orders a list is inferred),
      and `Exit` as the last option.
-   - B, Backspace or Escape leaves it, with `callback(0, false)`. Inferred from
+   - B, Back, Backspace or Escape leaves it, with `callback(0, false)`. Back is
+     the PDA's own button on the 360; that it shuts this map there is inferred,
+     and it leaves no other box here. Inferred from
      the log: the box's sixth value after its arguments is the option B picks
      (3 of 3 in the villa's menu, where B answered 3).
    - Once it is answered, a game state still `PDA` goes to `ingame`, which the
@@ -44,7 +46,8 @@ neither covers its landing zones.
    check that its movie draws them and answers a pick.
 6. **Verification:** synthetic tests only, without autoplay:
    `a_player_picks_where_to_fly_with_the_pad_and_the_keyboard`,
-   `a_player_leaves_the_transit_map_with_b_escape_or_its_exit_and_can_ask_again`,
+   `a_player_leaves_the_transit_map_with_b_back_escape_or_its_exit_and_can_ask_again`,
+   `back_leaves_the_transit_map_and_no_other_box`,
    `many_landing_zones_are_shown_a_box_at_a_time`,
    `a_transit_map_nothing_can_show_is_left`,
    `she_can_board_the_helicopter_she_got_out_of_again`.

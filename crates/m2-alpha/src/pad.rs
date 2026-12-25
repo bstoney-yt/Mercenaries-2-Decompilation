@@ -498,6 +498,10 @@ pub struct Pad {
     /// The left stick's pushes up and down step a menu as the d-pad
     /// does ([`Pad::stick_steps`]): set while a dialog box is up.
     pub stick_menu: bool,
+    /// The scripts' transit map is up, for which a list stands in: Back,
+    /// the PDA's own button, leaves it as B does (that it does on the 360
+    /// is inferred).
+    pub transit_map: bool,
     /// The PDA is open: the buttons and the sticks' pushes go to its
     /// movies as keys ([`Pad::pda_keys`], gathered in `pda_keys`) and
     /// not as menu keys.
@@ -601,7 +605,7 @@ impl Pad {
     /// The menu keys reading `s` presses, the stick's steps too while a
     /// dialog box is up; while the PDA is open, none: its keys are
     /// gathered in `pda_keys` instead.
-    fn keys(&mut self, s: &PadState, dt: f32) -> Vec<MenuKey> {
+    pub(crate) fn keys(&mut self, s: &PadState, dt: f32) -> Vec<MenuKey> {
         if self.capture {
             if self.captured.is_none() {
                 self.captured = Self::pressed(&self.last, s);
@@ -622,6 +626,13 @@ impl Pad {
         let mut keys = Self::menu_keys(&self.last, s);
         if self.stick_menu {
             keys.extend(Self::stick_steps(&self.last, s));
+        }
+        if self.transit_map
+            && Button::Back.held(s)
+            && !Button::Back.held(&self.last)
+            && !keys.contains(&MenuKey::Escape)
+        {
+            keys.push(MenuKey::Escape);
         }
         keys
     }
@@ -1445,6 +1456,27 @@ mod tests {
         assert!(input.held(Action::Sprint));
         pad.feed(&mut input, PadState::default(), Mode::OnFoot, 0.016);
         assert!(!input.held(Action::Sprint));
+    }
+
+    // Back leaves the transit map, once a press, and is no menu key
+    // otherwise (the HQ's boxes, the menus).
+    #[test]
+    fn back_leaves_the_transit_map_and_no_other_box() {
+        let mut pad = Pad {
+            stick_menu: true,
+            ..Pad::default()
+        };
+        assert!(pad.keys(&press(xb::BACK), 0.016).is_empty());
+        pad.transit_map = true;
+        assert_eq!(pad.keys(&press(xb::BACK), 0.016), [MenuKey::Escape]);
+        assert_eq!(
+            pad.keys(&press(xb::BACK | xb::B), 0.016),
+            [MenuKey::Escape],
+            "both at once leave it once"
+        );
+        let mut input = Input::default();
+        pad.feed(&mut input, press(xb::BACK), Mode::OnFoot, 0.016);
+        assert!(pad.keys(&press(xb::BACK), 0.016).is_empty(), "held");
     }
 
     #[test]

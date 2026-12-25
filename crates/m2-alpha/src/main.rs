@@ -16844,6 +16844,11 @@ impl Running {
             );
         }
         self.pad.stick_menu = dialog;
+        self.pad.transit_map = dialog
+            && self
+                .mission
+                .as_ref()
+                .is_some_and(mission::MissionLink::transit_up);
         // Each thing [`Self::tick`] holds the world for.
         self.pad.paused = self.hud.menu
             || self.game.photo.is_some()
