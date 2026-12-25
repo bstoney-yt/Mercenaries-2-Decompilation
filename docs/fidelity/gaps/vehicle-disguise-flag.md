@@ -17,34 +17,49 @@ mapped notes, the port's code and the log lines quoted in the report. Changed
    - That the flag stands in the tip's text: the text's `[flagvz]` tag
      (recovered data, from the log). Which picture the 360's text draw uses
      for it is **Unknown**.
-2. **Ours, before**: two separate faults.
-   - `Screen::expand` (`m2-game` `gui_runtime.rs`) filled a text's `%s` with
-     the plain text of each argument. A flag, an icon or a pad button given as
-     an argument has no text, so it was dropped.
+2. **Ours, before**: two separate faults, the tip's in two places.
+   - The tip, on its way from `Net.SetTutorialMessage`: `tutorial`
+     (`m2-alpha` `mission.rs`) put the line through `hud::render` (`m2-game`
+     `hud.rs`), which drops icon tags. A flag given as an argument was gone,
+     and the HUD was handed "Disguised as .", what the player saw.
+   - The tip, as the HUD draws a text: `Screen::expand` (`m2-game`
+     `gui_runtime.rs`) also filled `%s` with each argument's plain text, so a
+     line sent unrendered (`Hud.Tutorial:SetText`) lost the flag there.
    - The vehicle box's faction was guessed from the vehicle's label (a texture
      name, `vz_veh_...`; `vehicle_name`, `m2-alpha` `gamehud.rs`). The Puma's
      label gave none. The disguise asks the scripts (`vehicle_faction`,
      `mission.rs`), which did know.
 3. **Difference**: no flag in either place.
-4. **Likely cause**: as above. That the tag came as the text's argument
+4. **Likely cause**: as above. Which of the two calls the game's scripts make
+   for this tip is **Unknown** here; both are corrected. That the tag came as the text's argument
    (`[Tutorial.VehicleDisguise.Key1:[flagvz]]`) is **inferred** from the
    report's log and from the empty place before the full stop.
 5. **Evidence available**: the log lines in the issue. The disguise filled to
    100, which the port's `Disguise::update` allows only with a faction from
    the scripts.
 6. **Correction**:
-   - An argument that holds a picture is put in as written, and the filled
-     text's own reading makes the picture. Other arguments are unchanged.
+   - The tip's line keeps the tags the game's box draws as pictures
+     (`hud::render_for_box`: flags, objective icons, buttons). Other texts
+     still go through `hud::render`, and the plain fallback box leaves flags
+     and icons out (`hud::without_pictures`).
+   - In `Screen::expand` an argument that holds a picture is put in as
+     written, and the filled text's own reading makes the picture. Other
+     arguments are unchanged.
    - The vehicle box is told the faction the scripts give the vehicle. The
      label's is used only where they give none (a civilian's or the PMC's
      vehicle, or before the scripts run).
    - It is told again if that faction changes. **Invented**: the port may
      learn it a frame after the player sits down.
-7. **Verification**: `a_picture_given_as_an_argument_stays_a_picture`
-   (`gui_runtime.rs`), `the_vehicle_box_is_told_the_faction_the_scripts_give`,
+7. **Verification**: the tip from `Net.SetTutorialMessage` to the picture
+   drawn, `the_disguise_tip_the_scripts_ask_for_draws_its_flag`
+   (`gamehud.rs`, on made-up texts). The parts:
+   `a_text_for_the_games_box_keeps_its_pictures` (`hud.rs`),
+   `a_picture_given_as_an_argument_stays_a_picture` (`gui_runtime.rs`), `the_vehicle_box_is_told_the_faction_the_scripts_give`,
    `the_disguise_tips_flag_is_drawn` and
    `a_factions_guid_is_the_one_the_hud_keys_its_flag_by` (`gamehud.rs`).
-   Two log lines tell the rest in play:
+   Log lines tell the rest in play:
+   - `mission: tutorial line [...]` (the first call) or
+     `hud call Tutorial.SetText` (the second): which one the tip came by.
    - `hud flags: the vehicle box is told ... faction VZ (from the scripts)`
    - `hud flags: drawn: HUD_faction_VZ (picture of ...)`, on every change,
      with `its texture not read` if the archive did not give the picture.

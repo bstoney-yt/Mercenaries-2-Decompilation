@@ -7020,10 +7020,7 @@ impl MissionLink {
         MissionView {
             status: None,
             black: mission.black(),
-            tutorial: self
-                .tutorial
-                .as_ref()
-                .map(|t| crate::input::name_keys(t, &self.keys)),
+            tutorial: self.tutorial(),
             game_tutorial: self.tutorial.clone(),
             key_names: crate::input::token_keys(&self.keys),
             objectives,
@@ -7072,14 +7069,15 @@ impl MissionLink {
         }
     }
 
-    /// [`view`](Self::view)'s tutorial text alone, its keys named.
+    /// [`view`](Self::view)'s tutorial text alone, its keys named and its
+    /// flags left out.
     pub fn tutorial(&self) -> Option<String> {
         if !matches!(self.state, State::Running(_)) {
             return None;
         }
         self.tutorial
             .as_ref()
-            .map(|t| crate::input::name_keys(t, &self.keys))
+            .map(|t| crate::input::name_keys(&m2_game::hud::without_pictures(t), &self.keys))
     }
 }
 
@@ -9665,15 +9663,17 @@ impl BlipLog {
 }
 
 /// The scripts' newest tutorial line since the last call, if they asked
-/// for one: its text, its key tokens kept (`[pda] Open PDA`), or none if
-/// they cleared it. Each call is logged with its arguments.
-fn tutorial(mission: &Mission) -> Option<Option<String>> {
+/// for one: its text, the tokens the game's box draws as pictures kept
+/// (`[pda] Open PDA`, `Disguised as [flagvz].`), or none if they cleared
+/// it. Each call is logged with its arguments.
+pub(crate) fn tutorial(mission: &Mission) -> Option<Option<String>> {
     let calls = std::mem::take(&mut mission.world().borrow_mut().hud.tutorials);
     for args in &calls {
         eprintln!("mission: tutorial line {args:?}");
     }
     let args = calls.last()?;
-    Some(m2_game::hud::tutorial_text(args).map(|t| mission.text(t)))
+    let strings = mission.strings();
+    Some(m2_game::hud::tutorial_text(args).map(|t| m2_game::hud::render_for_box(t, strings)))
 }
 
 /// What the scripts' strike modules fly (`Airstrike`): the aircraft and

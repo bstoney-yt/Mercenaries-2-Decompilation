@@ -1493,6 +1493,17 @@ pub fn pad_picture(word: &str) -> Option<&'static str> {
     })
 }
 
+/// Whether `word` is a token the text draw shows as a picture: a flag, an
+/// objective icon or a button.
+pub(crate) fn is_picture(word: &str) -> bool {
+    is_plain_picture(word) || pad_picture(word).is_some() || button_glyph(word).is_some()
+}
+
+/// Whether `word` is a flag or an objective icon, which stand for no key.
+pub(crate) fn is_plain_picture(word: &str) -> bool {
+    inline_icon(word).is_some()
+}
+
 /// The texture an inline icon word stands for (`MrxUtil.tInlineIcons`:
 /// `[objdeliver]`, and `[objdeliver2]` for secondary objectives), by the
 /// objective icon textures' names (`HUD_objective_deliverable`...).

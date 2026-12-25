@@ -7683,6 +7683,65 @@ mod tests {
         );
     }
 
+    /// Issue 1748, the whole way: from the play's scripts asking for the
+    /// disguise tip (`Net.SetTutorialMessage`), through the line the play
+    /// hands the HUD and the HUD's tutorial box, to the flag drawn.
+    #[test]
+    fn the_disguise_tip_the_scripts_ask_for_draws_its_flag() {
+        let mut data = m2_game::mission::GameData::default();
+        data.strings.strings.insert(
+            name_hash("Tutorial.VehicleDisguise.Key1"),
+            "Disguised as %s.".to_owned(),
+        );
+        let mut play = Mission::new(data, "Mattias", [0.0; 3]).unwrap();
+        play.run(
+            "Net.SetTutorialMessage(nil, '[Tutorial.VehicleDisguise.Key1:[flagvz]]', 8, true)",
+            "tip",
+        )
+        .unwrap();
+        let line = crate::mission::tutorial(&play).expect("a line was asked for");
+        assert_eq!(line.as_deref(), Some("Disguised as [flagvz]."));
+
+        let mut hud = bare_hud();
+        hud.mission
+            .run(
+                "local G = _GuiInternal \
+                 local t = G.CreateTextWidget() \
+                 G.SetWidgetLocation(t, 0, 0, 600, 20) \
+                 G.ActivateWidget(t, true) \
+                 local box = {SetText = function(_, s) G.SetTextText(t, s or '') end} \
+                 MrxGui = {GetWidgetByNameAndOwner = function(name) \
+                   return name == 'tutorial' and box or nil end}",
+                "box",
+            )
+            .unwrap();
+        let told = HudState {
+            tutorial: line,
+            ..HudState::default()
+        };
+        hud.feed_support(&told, 0.1).unwrap();
+        let screen = gui_runtime::screen(hud.mission.lua()).unwrap();
+        let items = screen.borrow().draw_list(1280.0, 720.0);
+        let item = items
+            .iter()
+            .find(|i| matches!(i, DrawItem::Text { .. }))
+            .expect("the box's text");
+        let DrawItem::Text { font, .. } = item else {
+            unreachable!()
+        };
+        // A font of no glyphs, its lines 16 high.
+        let info = [&[0u8; 8][..], &[16, 0, 16, 0], &[0; 4]].concat();
+        hud.fonts.insert(
+            font.to_ascii_lowercase(),
+            Font::parse_sections(&info, &[], &[]).unwrap(),
+        );
+        let (mut out, mut want) = (Vec::new(), Vec::new());
+        hud.prims(item, &HudState::default(), &mut out, &mut want);
+        let flag = name_hash("HUD_faction_VZ");
+        assert!(want.contains(&flag), "its texture is asked for");
+        assert!(out.iter().any(|p| p.texture == Some(flag)), "{out:?}");
+    }
+
     #[test]
     fn the_minimap_turns_with_the_camera() {
         // Looking down +x (heading 90): +x is up the map and +z, which
