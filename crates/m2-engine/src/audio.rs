@@ -1630,7 +1630,7 @@ impl KeySounds {
             }
             let falloff = Falloff::of(record);
             let how = format!(
-                "cue of table {:08x}: {} of its {} variants ({:?}; banks {}), volume {:.2}, heard {:.0} to {:.0} m",
+                "cue of table {:08x}: {} of its {} variants ({:?}; banks {}), volume {:.2}, heard {:.0} to {:.0} m; {}",
                 t.hash,
                 sounds.len(),
                 record.variants.len(),
@@ -1642,7 +1642,8 @@ impl KeySounds {
                     .join(", "),
                 record.volume,
                 record.min_distance,
-                record.max_distance
+                record.max_distance,
+                cue_listing(tables, key)
             );
             let volume = if record.volume > 0.0 {
                 record.volume
@@ -1672,41 +1673,46 @@ impl KeySounds {
         {
             return Some(found);
         }
-        let alike = |list: &[SoundBuffer], how: String| {
-            let sounds: Vec<(SoundBuffer, f32)> = list
-                .iter()
-                .filter(|s| s.frames() > 0)
-                .map(|s| (s.clone(), 1.0))
-                .collect();
-            (!sounds.is_empty()).then(|| Self {
-                start: None,
-                variants: None,
-                tracks: None,
-                how: format!(
-                    "{how}: {} sounds ({}), each alike",
-                    sounds.len(),
-                    sounds
-                        .iter()
-                        .map(|(s, _)| format!("{:08x} {:.2} s", s.hash, s.seconds()))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                ),
-                sounds,
-                volume: 1.0,
-                falloff: None,
-                looped: None,
-            })
-        };
         let library = SoundLibrary::load_banks(source, &[key]);
         if let Some(found) = library
             .bank_hash(key)
-            .and_then(|(_, list)| alike(list, "the bank named so".to_owned()))
+            .and_then(|(_, list)| Self::alike(list, "the bank named so".to_owned(), tables, key))
         {
             return Some(found);
         }
         let library = SoundLibrary::load_hashes(source, &[key]).ok()?;
         let (name, list) = library.bank_hash(key)?;
-        alike(list, format!("the banks of block {name}"))
+        Self::alike(list, format!("the banks of block {name}"), tables, key)
+    }
+
+    /// The sounds of a bank or block named after cue `key`, each alike,
+    /// found as `how` says. The log also gets how the cue `tables` name the
+    /// cue ([`cue_listing`]): a mix there with no sound to layer ends here.
+    fn alike(list: &[SoundBuffer], how: String, tables: &[CueTable], key: u32) -> Option<Self> {
+        let sounds: Vec<(SoundBuffer, f32)> = list
+            .iter()
+            .filter(|s| s.frames() > 0)
+            .map(|s| (s.clone(), 1.0))
+            .collect();
+        (!sounds.is_empty()).then(|| Self {
+            start: None,
+            variants: None,
+            tracks: None,
+            how: format!(
+                "{how}: {} sounds ({}), each alike; {}",
+                sounds.len(),
+                sounds
+                    .iter()
+                    .map(|(s, _)| format!("{:08x} {:.2} s", s.hash, s.seconds()))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                cue_listing(tables, key)
+            ),
+            sounds,
+            volume: 1.0,
+            falloff: None,
+            looped: None,
+        })
     }
 
     /// A mixed cue's sounds: its tracks' records layered, each from its
@@ -1856,6 +1862,80 @@ impl KeySounds {
         }
         self.sounds.last().map(|s| &s.0)
     }
+}
+
+/// The most records named after a cue [`cue_listing`] writes out.
+const LISTED_RECORDS: usize = 8;
+
+/// Every way the cue `tables` name cue `key`, for the log: its cue list
+/// entries, plain or mixed (a mix's tracks each by table, record, start
+/// and level), and the records whose own first word it is.
+///
+/// [`KeySounds::resolve`] takes the first record it finds, a table at a
+/// time, so a cue the list also mixes is heard as that record alone; this
+/// says whether that happened.
+pub fn cue_listing(tables: &[CueTable], key: u32) -> String {
+    let mut listed = Vec::new();
+    let mut named = Vec::new();
+    for t in tables {
+        if let Some(c) = t.plain_cue(key) {
+            listed.push(format!(
+                "plain in {:08x} (record {}, {:.2} s)",
+                t.hash, c.record, c.seconds
+            ));
+        }
+        if let Some(m) = t.mix(key) {
+            let tracks: Vec<String> = m
+                .tracks
+                .iter()
+                .map(|k| {
+                    format!(
+                        "{:08x}#{} at {:.2} s x{:.2}",
+                        k.table, k.record, k.start, k.level
+                    )
+                })
+                .collect();
+            listed.push(format!(
+                "mixed in {:08x} ({:.2} s: {})",
+                t.hash,
+                m.seconds,
+                tracks.join(", ")
+            ));
+        }
+        named.extend(
+            t.records
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| r.cue == key && key != 0)
+                .map(|(i, r)| {
+                    format!(
+                        "{:08x}#{i} level {:.2}, {} variants",
+                        t.hash,
+                        r.volume,
+                        r.variants.len()
+                    )
+                }),
+        );
+    }
+    let more = named.len().saturating_sub(LISTED_RECORDS);
+    named.truncate(LISTED_RECORDS);
+    let or_none = |v: Vec<String>| {
+        if v.is_empty() {
+            "none".to_owned()
+        } else {
+            v.join("; ")
+        }
+    };
+    format!(
+        "cue list: {}; records named so: {}{}",
+        or_none(listed),
+        or_none(named),
+        if more > 0 {
+            format!("; and {more} more")
+        } else {
+            String::new()
+        }
+    )
 }
 
 /// Most takes a mixed cue is pre-mixed into (each a different pick of
@@ -2532,6 +2612,94 @@ fn bank_block_is(path: &str, name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // A shot's cue the list mixes, whose name one record also has: the
+    // record is what is taken, and the log says the mix is there too.
+    // Made-up records under the shotgun's cue name; the game's own are
+    // not known.
+    #[test]
+    fn a_cues_listing_names_the_mix_a_record_of_its_name_stands_for() {
+        use m2_assets::voice::{MixedCue, Record, StartDraw, Track, TrackLoop, Variation};
+        let key = name_hash("wpn_shotgun_fire");
+        let record = |cue: u32, volume: f32| Record {
+            cue,
+            volume,
+            min_distance: 10.0,
+            max_distance: 1000.0,
+            start: StartDraw::FLAT,
+            positional: true,
+            exponent: 1.0,
+            envelope: None,
+            wait: (0.0, 0.0),
+            loops: false,
+            variants: vec![(1, 0, 1.0)],
+            variation: Variation::Single,
+        };
+        let track = |record: u32, level: f32| Track {
+            table: 0xabcd,
+            record,
+            start: 0.0,
+            weight: 1.0,
+            level,
+            looping: TrackLoop::ONCE,
+        };
+        let table = CueTable {
+            hash: 0xabcd,
+            lines: Vec::new(),
+            groups: Vec::new(),
+            records: vec![record(key, 0.25), record(0, 1.0)],
+            cues: Vec::new(),
+            mixes: vec![MixedCue {
+                cue: key,
+                seconds: 1.5,
+                tracks: vec![track(0, 1.0), track(1, 0.5)],
+                curves: vec![Vec::new(), Vec::new()],
+            }],
+        };
+        assert_eq!(table.record_of(key).map(|r| r.volume), Some(0.25));
+        assert_eq!(
+            cue_listing(std::slice::from_ref(&table), key),
+            "cue list: mixed in 0000abcd (1.50 s: 0000abcd#0 at 0.00 s x1.00, \
+             0000abcd#1 at 0.00 s x0.50); records named so: 0000abcd#0 level 0.25, 1 variants"
+        );
+        assert_eq!(
+            cue_listing(&[table], 7),
+            "cue list: none; records named so: none"
+        );
+    }
+
+    // A bank named after a cue the list also mixes: the log says both.
+    #[test]
+    fn a_banks_sounds_are_logged_with_the_cues_listing() {
+        use m2_assets::voice::MixedCue;
+        let key = name_hash("wpn_shotgun_fire");
+        let table = CueTable {
+            hash: 0xabcd,
+            lines: Vec::new(),
+            groups: Vec::new(),
+            records: Vec::new(),
+            cues: Vec::new(),
+            mixes: vec![MixedCue {
+                cue: key,
+                seconds: 1.5,
+                tracks: Vec::new(),
+                curves: Vec::new(),
+            }],
+        };
+        let sound = SoundBuffer {
+            hash: 0x12,
+            channels: 1,
+            rate: 10,
+            samples: vec![1; 5].into(),
+        };
+        let found = KeySounds::alike(&[sound], "the bank named so".to_owned(), &[table], key)
+            .expect("a sound");
+        assert_eq!(
+            found.how,
+            "the bank named so: 1 sounds (00000012 0.50 s), each alike; \
+             cue list: mixed in 0000abcd (1.50 s: ); records named so: none"
+        );
+    }
 
     #[test]
     fn voice_banks_are_found_by_their_block_name() {
