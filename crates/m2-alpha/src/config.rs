@@ -220,6 +220,10 @@ pub struct WindowConfig {
     /// Refresh Rate); 0 is the monitor's own rate.
     pub refresh: u32,
     pub vsync: bool,
+    /// The game's motion blur (on, as the game has it). Ours, for a play
+    /// test: `false` leaves every frame sharp and changes nothing else, so
+    /// what the blur does can be told from what moves.
+    pub motion_blur: bool,
     /// The video screen's Aspect Ratio: wide, or 4:3 (the world seen as
     /// on a 4:3 screen, filling the window).
     pub wide: bool,
@@ -257,6 +261,7 @@ impl Default for WindowConfig {
             mode: DisplayMode::Windowed,
             refresh: 0,
             vsync: true,
+            motion_blur: true,
             wide: true,
             render_scale: RENDER_SCALE,
             max_fps: MAX_FPS,

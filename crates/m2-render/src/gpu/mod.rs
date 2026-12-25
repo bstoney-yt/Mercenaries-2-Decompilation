@@ -2160,6 +2160,12 @@ impl WgpuBackend {
         self.post.set_antialias(on);
     }
 
+    /// The motion blur ([`Lighting::motion_blur`](crate::Lighting)) run or
+    /// not; on until told otherwise.
+    pub fn set_motion_blur(&mut self, on: bool) {
+        self.post.set_motion_blur(on);
+    }
+
     /// The frames from here on draw the step the last one drew (`true`), or
     /// a new one: the motion blur then moves as it did on that frame
     /// ([`DrawQueue::with_places`](crate::DrawQueue::with_places) for what

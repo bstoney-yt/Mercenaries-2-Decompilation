@@ -1521,7 +1521,7 @@ fn a_repeated_frame_keeps_the_blur() {
     // The quad's right half covers the left of the screen at 10 m.
     let world =
         Mat4::from_translation(Vec3::new(5.0, 0.0, 10.0)) * Mat4::from_scale(Vec3::splat(5.0));
-    let mut frame = |yaw: f32, repeated: bool| -> Vec<u8> {
+    let frame = |b: &mut WgpuBackend, yaw: f32, repeated: bool| -> Vec<u8> {
         let mut v = View::perspective(
             Vec3::ZERO,
             Vec3::new(yaw, 0.0, 1.0).normalize(),
@@ -1547,14 +1547,20 @@ fn a_repeated_frame_keeps_the_blur() {
             .filter(|&&p| i32::from(p) > lo && i32::from(p) < hi)
             .count()
     };
-    frame(0.0, false);
-    let turned = soft(&frame(0.3, false));
-    let again = soft(&frame(0.3, true));
+    frame(b, 0.0, false);
+    let turned = soft(&frame(b, 0.3, false));
+    let again = soft(&frame(b, 0.3, true));
     // A step on with the camera still: nothing blurs.
-    let still = soft(&frame(0.3, false));
+    let still = soft(&frame(b, 0.3, false));
     eprintln!("soft edge pixels: turned {turned}, drawn again {again}, then still {still}");
     assert!(turned >= still + 3, "{turned} {still}");
     assert_eq!(again, turned);
+    // The play test's switch turns the blur alone off.
+    b.set_motion_blur(false);
+    let off = soft(&frame(b, 0.6, false));
+    b.set_motion_blur(true);
+    let on = soft(&frame(b, 0.3, false));
+    assert!(off <= still + 2 && on >= still + 3, "off {off}, on {on}");
 }
 
 /// The post pass's GPU time at 2560 x 1440 with the game's tone map, its

@@ -16056,6 +16056,10 @@ impl App {
         eprintln!("adapter: {adapter:?}");
         warmup::start(&mut backend, false);
         backend.set_render_scale(w.render_scale);
+        backend.set_motion_blur(w.motion_blur);
+        if !w.motion_blur {
+            eprintln!("motion blur: off ([window] motion_blur in the settings)");
+        }
         backend.set_light_shadows(cfg!(target_os = "android"));
         if w.render_scale < 1.0 {
             eprintln!(

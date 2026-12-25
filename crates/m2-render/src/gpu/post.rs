@@ -778,6 +778,7 @@ pub struct Post {
     /// Whether the anti-aliasing runs (it does in the game), and the
     /// frame's near and far planes for it.
     antialias_on: Cell<bool>,
+    motion_blur_on: Cell<bool>,
     near_far: Cell<[f32; 2]>,
     /// The sun flare's texture group (black until one is set), which
     /// texture it holds, the flare's four turnings and its clock.
@@ -1078,6 +1079,7 @@ impl Post {
             merge: pipeline("fs_merge", HDR_FORMAT),
             antialias: pipeline("fs_antialias", HDR_FORMAT),
             antialias_on: Cell::new(true),
+            motion_blur_on: Cell::new(true),
             near_far: Cell::new([0.0; 2]),
             layout,
             flare_layout,
@@ -1294,6 +1296,11 @@ impl Post {
     /// Runs the 360's anti-aliasing or not (it always runs in the game).
     pub fn set_antialias(&self, on: bool) {
         self.antialias_on.set(on);
+    }
+
+    /// Runs the motion blur or not (it always runs in the game).
+    pub fn set_motion_blur(&self, on: bool) {
+        self.motion_blur_on.set(on);
     }
 
     /// Whether the anti-aliasing runs.
@@ -1536,7 +1543,16 @@ impl Post {
                 mb_x: self.motion.get()[0],
                 mb_y: self.motion.get()[1],
                 mb_w: self.motion.get()[2],
-                mb_scale: [lighting.motion_blur, 0.0, 0.0, 0.0],
+                mb_scale: [
+                    if self.motion_blur_on.get() {
+                        lighting.motion_blur
+                    } else {
+                        0.0
+                    },
+                    0.0,
+                    0.0,
+                    0.0,
+                ],
                 aa: {
                     let [near, far] = self.near_far.get();
                     if self.antialias_on.get() && far > near {
