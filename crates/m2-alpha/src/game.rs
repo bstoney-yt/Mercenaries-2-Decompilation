@@ -235,7 +235,7 @@ pub struct Game {
     pub throttle: f32,
     /// The drive axis a tank's camera heard of last tick, not the left stick's
     /// ([`crate::drive_controls::Asked::camera_drive`]).
-    pub camera_drive: f32,
+    pub camera_drive: crate::drive_controls::CameraDrive,
     /// Her steering last tick, -1 to 1, positive to the left (the
     /// seated driver's pose follows it: [`crate::hijack`]).
     pub steer: f32,
@@ -708,7 +708,7 @@ impl Game {
             placements: 0,
             props_up: false,
             throttle: 0.0,
-            camera_drive: 0.0,
+            camera_drive: Default::default(),
             steer: 0.0,
             halts: crate::halt::Halts::default(),
             held_fx_wait: 0.0,
@@ -2066,7 +2066,7 @@ impl Game {
                     .and_then(|i| scene.vehicles.get(i))
                     .and_then(|v| v.id.map(|id| (id, v)));
                 self.throttle = 0.0;
-                self.camera_drive = 0.0;
+                self.camera_drive = Default::default();
                 let was_honking = std::mem::take(&mut self.honking);
                 // In a gunner's or passenger's seat (any but the driver's
                 // armed seat 0) nobody drives: its inputs are cleared, as
@@ -2181,13 +2181,7 @@ impl Game {
                             rig.pitch_range = (low + base_pitch, high + base_pitch);
                         }
                         let velocity = physics.vehicle_velocity(id);
-                        let tank = crate::player::ChaseDrive {
-                            drive: self.camera_drive,
-                            stick: intent.tank_stick,
-                            reset: intent.camera_reset,
-                            view_switch: intent.view_switch,
-                            look_back: intent.look_back,
-                        };
+                        let tank = crate::player::ChaseDrive::of(&intent, self.camera_drive);
                         player.chase(at, rig, intent.look, velocity, tank, dt);
                         if let Some((t, (base_yaw, _))) = camera {
                             player.yaw =

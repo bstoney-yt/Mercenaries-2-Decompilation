@@ -210,6 +210,20 @@ pub struct ChaseDrive {
     pub look_back: bool,
 }
 
+impl ChaseDrive {
+    /// What `intent` and the drive axis it asked for
+    /// ([`crate::drive_controls::asked`]) tell the camera.
+    pub fn of(intent: &Intent, drive: crate::drive_controls::CameraDrive) -> Self {
+        Self {
+            drive: drive.axis(),
+            stick: intent.tank_stick,
+            reset: intent.camera_reset,
+            view_switch: intent.view_switch,
+            look_back: intent.look_back,
+        }
+    }
+}
+
 impl ChaseRig {
     /// `spec`'s: its template's tank camera (above the turret ring, as
     /// far back as the template says, looking a little down, staying

@@ -674,6 +674,25 @@ impl Pad {
         self.last.right
     }
 
+    /// The tank she drives, before a reading: its seat camera's look (none:
+    /// no tank), and what reaches that look (0x824C8AD0): the drive axis its
+    /// camera heard of last tick and the hold at `player`'s pitch limits.
+    pub fn drives_tank(
+        &mut self,
+        look: Option<m2_engine::pad_camera::TankLookTuning>,
+        drive: crate::drive_controls::CameraDrive,
+        player: Option<&mut crate::player::Player>,
+    ) {
+        if look != self.tank_tuning {
+            self.tank_camera = Default::default();
+        }
+        self.tank_tuning = look;
+        self.tank_drive = look.map_or(0.0, |_| drive.axis());
+        if let Some(p) = player {
+            self.tank_pitch_held |= std::mem::take(&mut p.tank_pitch_held);
+        }
+    }
+
     /// Feeds one reading `s` to `input`.
     pub fn feed(&mut self, input: &mut Input, s: PadState, mode: Mode, dt: f64) {
         let driving = mode.driving();

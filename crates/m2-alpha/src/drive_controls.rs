@@ -14,16 +14,32 @@
 //!   ([`m2_engine::pad_camera::HeliFollow`]). So the right stick across
 //!   turns the view by turning the helicopter.
 //!
-//! Inferred: the keys that drive a tank stand for the left stick, not for A
-//! and X, as far as the camera goes, so that the mouse's look stays while
-//! they are held; the helicopter's turn is the right stick's across after
-//! its dead zone ([`m2_engine::pad_camera::stick`]), straight; and the mouse
-//! turns the helicopter by its turn this tick over the fastest turn.
+//! **Invented** (what the original does is unknown,
+//! `docs/fidelity/gaps/look-while-steering.md`):
+//! - The keys that drive a tank stand for the left stick, not for A and X, as
+//!   far as the camera goes, so that the mouse's look stays while they are
+//!   held.
+//! - How the right stick's across becomes the helicopter's turn: the camera's
+//!   dead zone ([`m2_engine::pad_camera::stick`]), then straight.
+//! - The mouse turns the helicopter by its turn this tick over the fastest
+//!   turn.
 
 use m2_engine::tuning::FlightTuning;
 use m2_math::glam::Mat4;
 
 use crate::player::Intent;
+
+/// The drive axis a tank's camera hears of (message 0x35924710), -1..=1.
+/// Only [`asked`] makes one other than none, so that the throttle, which the
+/// left stick is in, can't be handed to the camera in its place.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct CameraDrive(f32);
+
+impl CameraDrive {
+    pub fn axis(self) -> f32 {
+        self.0
+    }
+}
 
 /// What the vehicle is asked, each -1..=1.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -36,8 +52,8 @@ pub struct Asked {
     pub steer: f32,
     /// The throttle the engine's sound and the rest of the game go by.
     pub throttle: f32,
-    /// The drive axis a tank's camera hears of (message 0x35924710).
-    pub camera_drive: f32,
+    /// What a tank's camera hears of it.
+    pub camera_drive: CameraDrive,
 }
 
 /// What `intent` asks this tick of `dt` seconds: of a helicopter (`heli`,
@@ -60,7 +76,7 @@ pub fn asked(
             across: right,
             steer: (mouse - intent.heli_turn).clamp(-1.0, 1.0),
             throttle: along,
-            camera_drive: 0.0,
+            camera_drive: CameraDrive::default(),
         };
     }
     if let Some([stick, pedals]) = intent.pedals.filter(|_| tracked) {
@@ -70,7 +86,7 @@ pub fn asked(
             across,
             steer: -across,
             throttle: ahead,
-            camera_drive: intent.pad_pedals,
+            camera_drive: CameraDrive(intent.pad_pedals),
         };
     }
     Asked {
@@ -78,7 +94,7 @@ pub fn asked(
         across,
         steer: -across,
         throttle: along,
-        camera_drive: along,
+        camera_drive: CameraDrive(along),
     }
 }
 
@@ -104,8 +120,9 @@ mod tests {
         input: Input,
         player: Player,
         rig: ChaseRig,
+        look: TankLookTuning,
         heading: f32,
-        camera_drive: f32,
+        camera_drive: CameraDrive,
         throttle: f32,
     }
 
@@ -126,15 +143,14 @@ mod tests {
                 pitch_range: (-0.4, 0.45),
                 look: Some(look),
             });
-            let mut pad = Pad::default();
-            pad.tank_tuning = Some(look);
             let mut t = Self {
-                pad,
+                pad: Pad::default(),
                 input: Input::default(),
                 player: Player::new(0.0, 0.0, 0.0, None),
                 rig: ChaseRig::of(&spec),
+                look,
                 heading: 0.0,
-                camera_drive: 0.0,
+                camera_drive: CameraDrive::default(),
                 throttle: 0.0,
             };
             t.tick(PadState::default(), (0.0, 0.0), false, DT);
@@ -149,30 +165,25 @@ mod tests {
 
         /// A frame's reading of the pad.
         fn read(&mut self, s: PadState, dt: f32) {
-            self.pad.tank_drive = self.camera_drive;
-            self.pad.tank_pitch_held |= std::mem::take(&mut self.player.tank_pitch_held);
+            self.pad
+                .drives_tank(Some(self.look), self.camera_drive, Some(&mut self.player));
             self.pad.feed(&mut self.input, s, Mode::Tank, f64::from(dt));
         }
 
         /// A tick of the game.
         fn step(&mut self, reset: bool, dt: f32) {
-            let intent = Intent::from_input(&mut self.input, &CameraConfig::default(), true);
+            let mut intent = Intent::from_input(&mut self.input, &CameraConfig::default(), true);
+            intent.camera_reset = reset;
             let a = asked(&intent, None, true, self.player.yaw, dt);
             self.camera_drive = a.camera_drive;
             self.throttle = a.throttle;
             self.heading += a.steer * 0.8 * dt;
-            let drive = ChaseDrive {
-                drive: a.camera_drive,
-                stick: intent.tank_stick,
-                reset,
-                ..ChaseDrive::default()
-            };
             self.player.chase(
                 Mat4::from_rotation_y(self.heading),
                 self.rig,
                 intent.look,
                 Vec3::ZERO,
-                drive,
+                ChaseDrive::of(&intent, self.camera_drive),
                 dt,
             );
         }
@@ -373,7 +384,7 @@ mod tests {
                     self.rig,
                     intent.look,
                     self.physics.vehicle_velocity(self.id),
-                    ChaseDrive::default(),
+                    ChaseDrive::of(&intent, a.camera_drive),
                     DT,
                 );
                 let f = at.transform_vector3(Vec3::Z);
@@ -427,7 +438,7 @@ mod tests {
         for tracked in [false, true] {
             let a = asked(&intent, None, tracked, 0.0, DT);
             assert_eq!((a.ahead, a.steer, a.throttle), (1.0, -0.5, 1.0));
-            assert_eq!(a.camera_drive, 1.0);
+            assert_eq!(a.camera_drive.axis(), 1.0);
         }
     }
 }

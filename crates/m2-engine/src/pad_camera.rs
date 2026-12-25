@@ -1007,7 +1007,8 @@ impl TankView {
     /// along a yaw given by `hull_pitch`. Returns the new yaw and pitch,
     /// and whether the pitch is at or past a limit (its eased input goes
     /// to 0). With no stick (a mouse) any turn ends a line-up and the
-    /// pitch is held to its limits (inferred: the PC's mouse).
+    /// pitch is held to its limits (invented: the 360 has no mouse, and
+    /// what the PC's does is unknown).
     pub fn step(
         &mut self,
         yaw: f32,
