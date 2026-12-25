@@ -305,6 +305,13 @@ end
 return false
 "##;
 
+/// Whether [`DIALOG_CALL`] can put up a box of `method`: for the log only.
+/// A box drawn some other way has to be named here too, or the nightly's
+/// `undrawn-box` alarm goes on.
+pub fn draws_box(method: &str) -> bool {
+    DIALOG_CALL.contains(&format!("method == \"{method}\""))
+}
+
 /// The pause menu's Medevac (`MrxGuiPauseScreen` asks
 /// `MrxPlayer.CanMedEvac` to enable it, `GetMedEvacCost` for its message,
 /// and calls `MrxPlayer.MedEvac` once confirmed): here the player module
@@ -4091,6 +4098,13 @@ impl Thread {
                     .set_name("=m2-dialog call")
                     .call::<bool>((c.method.as_str(), data, c.seq))
             });
+            if matches!(done, Ok(false)) {
+                // On stderr too: the nightly reads it (`undrawn-box`).
+                eprintln!(
+                    "hud: dialog box {} {}: the HUD has no dialog box",
+                    c.seq, c.method
+                );
+            }
             log.push(match done {
                 Ok(true) => format!("dialog box {} {}: {:?}", c.seq, c.method, c.data),
                 Ok(false) => format!(
@@ -6845,6 +6859,12 @@ fn text(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_boxes_the_hud_can_draw_are_known() {
+        assert!(draws_box("Display") && draws_box("Scroll") && draws_box("Numeric"));
+        assert!(!draws_box("NoSuchBox"));
+    }
 
     #[test]
     fn shift_held_reaches_the_movies_as_key_16_down_then_up() {

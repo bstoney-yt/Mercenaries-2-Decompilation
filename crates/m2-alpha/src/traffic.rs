@@ -64,6 +64,12 @@ const BOAT_SPEED_FACTOR: f32 = 0.4;
 const BOAT_REFERENCE_SPEED: f32 = 25.0;
 /// A vehicle not loaded after this many seconds never will be.
 const GIVE_UP: f32 = 30.0;
+/// A spawner still without room says so again each time this many seconds
+/// pass (the nightly's `traffic-no-room` alarm counts the lines).
+const NO_ROOM_LOG: f32 = 60.0;
+
+/// Why a spawner sends nothing out: its share of the limits is taken.
+const NO_ROOM: &str = "no room";
 
 /// How many spawners [`Traffic::nearest_road`] turned away, by why: no
 /// route (it stands), nothing on its list, its layer not in.
@@ -101,6 +107,9 @@ pub struct Traffic {
     followers: HashMap<u32, (usize, Follower)>,
     /// Why a spawner in reach sent nothing out, said once each.
     skipped: HashMap<u32, &'static str>,
+    /// Per spawner in reach with no room: for how long, seconds, for the
+    /// log ([`Self::tell_no_room`]).
+    no_room: HashMap<u32, f32>,
     rng: u32,
 }
 
@@ -251,6 +260,7 @@ impl Traffic {
         let busy = ours.iter().chain(self.loading.keys());
         let moving = busy.clone().filter(|e| moves(e)).count();
         let standing = busy.count() - moving;
+        self.tell_no_room(focus, &out, [standing, moving], dt);
         let mut room = [
             MOST_STANDING.saturating_sub(standing),
             MOST_OUT.saturating_sub(moving),
@@ -283,7 +293,7 @@ impl Traffic {
             }
             let share = usize::from(self.points[&entity].route.len() >= 2);
             if room[share] == 0 {
-                skip.push((entity, "no room"));
+                skip.push((entity, NO_ROOM));
                 continue;
             }
             let roll = self.roll();
@@ -310,6 +320,33 @@ impl Traffic {
                 eprintln!(
                     "traffic {entity:#x} ({}) in reach but not out: {why}; list {:?}",
                     t.name, t.vehicles
+                );
+            }
+        }
+    }
+
+    /// For the log: each spawner turned away for want of room that is still
+    /// in reach (`focus`) with nothing out or loading says so again every
+    /// [`NO_ROOM_LOG`]. `busy` is how many stand and drive.
+    fn tell_no_room(&mut self, focus: Vec3, out: &HashSet<u32>, busy: [usize; 2], dt: f32) {
+        let (points, loading, skipped) = (&self.points, &self.loading, &self.skipped);
+        let waits = |e: &u32| {
+            skipped.get(e) == Some(&NO_ROOM)
+                && !out.contains(e)
+                && !loading.contains_key(e)
+                && points
+                    .get(e)
+                    .is_some_and(|t| flat(t.position - focus).length() <= t.spawner.reach())
+        };
+        self.no_room.retain(|e, _| waits(e));
+        for &e in skipped.keys().filter(|e| waits(e)) {
+            let t = self.no_room.entry(e).or_insert(0.0);
+            let before = (*t / NO_ROOM_LOG).floor();
+            *t += dt;
+            if (*t / NO_ROOM_LOG).floor() > before {
+                eprintln!(
+                    "traffic {e:#x}: still no room after {t:.0} s: {} standing and {} moving out",
+                    busy[0], busy[1]
                 );
             }
         }
@@ -977,6 +1014,25 @@ mod tests {
             let id = self.vehicles[i].id.unwrap();
             self.places.insert(id, Vec3::new(to, 0.0, 0.0));
         }
+    }
+
+    // For the nightly's log: how long a spawner has gone without room is
+    // kept while it waits in reach, and no longer.
+    #[test]
+    fn the_wait_for_room_is_timed_while_it_lasts() {
+        let mut r = Roadblock::new(0, None, false);
+        let none = HashSet::new();
+        r.traffic.skipped.insert(7, NO_ROOM);
+        for _ in 0..3 {
+            r.traffic.tell_no_room(Vec3::ZERO, &none, [8, 0], 25.0);
+        }
+        assert_eq!(r.traffic.no_room.get(&7), Some(&75.0));
+        let far = Vec3::new(5_000.0, 0.0, 0.0);
+        r.traffic.tell_no_room(far, &none, [8, 0], 25.0);
+        assert!(r.traffic.no_room.is_empty(), "out of reach");
+        let out = HashSet::from([7]);
+        r.traffic.tell_no_room(Vec3::ZERO, &out, [8, 0], 25.0);
+        assert!(r.traffic.no_room.is_empty(), "its vehicle is out");
     }
 
     // She boards a spawner's vehicle and stays by it: at most one more is

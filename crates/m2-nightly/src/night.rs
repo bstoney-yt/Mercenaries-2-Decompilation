@@ -131,24 +131,17 @@ pub fn report(n: &Night, limit: usize) -> String {
         let what = if r.outcome == Outcome::Aborted {
             "ABORTED at the window's end".to_string()
         } else {
-            "FAIL ".to_string()
-                + r.issue_kinds
-                    .iter()
-                    .map(|k| {
-                        let at = r
-                            .failures
-                            .iter()
-                            .find(|f| f.kind == *k)
-                            .and_then(|f| f.at)
-                            .map(|t| format!("@{t:.0}s"))
-                            .unwrap_or_default();
-                        format!("{}{at}", k.name())
-                    })
-                    .collect::<Vec<_>>()
-                    .join(", ")
-                    .as_str()
+            format!("FAIL {}", kinds_at(r))
         };
         lines.push(format!("- {} {what}\n", r.contract));
+    }
+    // Completed, with a log alarm on the way.
+    for r in n
+        .results
+        .iter()
+        .filter(|r| r.outcome == Outcome::Pass && !r.issue_kinds.is_empty())
+    {
+        lines.push(format!("- {} pass, ALARM {}\n", r.contract, kinds_at(r)));
     }
     let passes: Vec<&str> = n
         .results
@@ -191,6 +184,21 @@ pub fn report(n: &Night, limit: usize) -> String {
     }
     out.push_str(tail);
     out
+}
+
+/// A run's issue kinds, each with when it was first seen: `stuck@600s`.
+fn kinds_at(r: &RunResult) -> String {
+    let one = |k: &Kind| {
+        let at = r
+            .failures
+            .iter()
+            .find(|f| f.kind == *k)
+            .and_then(|f| f.at)
+            .map(|t| format!("@{t:.0}s"))
+            .unwrap_or_default();
+        format!("{}{at}", k.name())
+    };
+    r.issue_kinds.iter().map(one).collect::<Vec<_>>().join(", ")
 }
 
 /// The first 10 characters of a commit id.

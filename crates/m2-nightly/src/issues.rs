@@ -86,10 +86,15 @@ pub struct Break {
     pub detail: String,
 }
 
-/// The night's distinct breaks, one per contract and issue kind.
+/// The night's distinct breaks, one per contract and issue kind: a run
+/// that passed has some when a log alarm went off in it.
 pub fn breaks(n: &Night) -> Vec<Break> {
     let mut out: Vec<Break> = Vec::new();
-    for r in n.results.iter().filter(|r| r.outcome == Outcome::Fail) {
+    for r in n
+        .results
+        .iter()
+        .filter(|r| matches!(r.outcome, Outcome::Fail | Outcome::Pass))
+    {
         for &kind in &r.issue_kinds {
             if out
                 .iter()
@@ -137,6 +142,30 @@ fn meaning(kind: Kind) -> &'static str {
         Kind::FpsCliff => "The frame time stayed over its ceiling for a sustained stretch.",
         Kind::DeliveryMissed => {
             "A helicopter delivery let its load go late or further from its point than the release limits allow."
+        }
+        Kind::QuitHung => {
+            "A quit to the front end never finished: the log stopped while the process ran on."
+        }
+        Kind::VoiceMissing => {
+            "Voice lines the scripts asked for are in no voice set or bank read: not heard."
+        }
+        Kind::ThrowCheck => "What she throws was not in her hand as it should be.",
+        Kind::UndrawnBox => {
+            "The scripts put up a box that only autoplay answers: the HUD never draws it, so a player is stuck at it."
+        }
+        Kind::SupportRefused => {
+            "The scripts refused support calls with no delivery helicopter out and the cost in hand."
+        }
+        Kind::TrafficNoRoom => "A traffic spawner kept finding no room to send a vehicle out.",
+        Kind::VehicleClimb => "The vehicle count climbed and never fell.",
+        Kind::SpawnerRunaway => "One traffic spawner placed vehicle after vehicle.",
+        Kind::MixClipping => "The audio mix stayed over full scale: it clips.",
+        Kind::UndrawnCharacter => "A scene played clips on a character who was never drawn.",
+        Kind::NewUnportedNative => {
+            "A scene met a native the port lacks that is not one of the known ones."
+        }
+        Kind::NoRevive => {
+            "She died and the scripts did not revive her: the port's own fallback stood her up."
         }
         Kind::Timeout => "The run went past its wall-clock limit.",
         Kind::NotCompleted => "The run ended without the contract completed.",

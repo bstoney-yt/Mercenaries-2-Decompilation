@@ -7350,6 +7350,11 @@ fn mission_for_screenshot(
                             "autoplay: at the transit map, of zones {:?} she picks {pick}",
                             zones.iter().map(|z| z.0).collect::<Vec<_>>()
                         );
+                        if !gamehud::draws_box("Transit") {
+                            eprintln!(
+                                "autoplay: only autoplay answers this Transit box: the HUD can't draw it"
+                            );
+                        }
                         link.hud_choice(seq, pick);
                         transit_up = 0.0;
                     }
