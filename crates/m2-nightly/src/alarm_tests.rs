@@ -132,7 +132,7 @@ fn a_failed_throw_check_is_an_alarm() {
 
 #[test]
 fn a_box_the_hud_cannot_draw_is_an_alarm() {
-    let map = "autoplay: at the transit map, of zones [1, 2] she picks 2";
+    let map = "autoplay: at the transit map, of 2 zones she picks option 2";
     let only = "autoplay: only autoplay answers this Transit box: the HUD can't draw it";
     alarm(&(at(700.0, map) + only + "\n"), Kind::UndrawnBox, 700.0, 3);
     alarm(
@@ -181,6 +181,65 @@ fn support_refused_for_a_reason_is_normal() {
     quiet(&(at(10.0, poor) + &at(20.0, poor) + &at(30.0, poor)));
     // A single one, and calls taken.
     quiet(&(at(10.0, REFUSED) + &at(60.0, TAKEN) + &at(120.0, TAKEN)));
+}
+
+const RESTING: &str = r#"mission: the call is refused, she is told "[red][PDA.Support.denied.denied] Crate: Copter unavailable""#;
+const NO_REASON: &str =
+    r#"mission: the call is refused, she is told "[red][PDA.Support.denied.denied] Crate""#;
+
+#[test]
+fn support_refused_while_the_pilot_rests_is_normal() {
+    let refused = |t: f64, why: &str| at(t, REFUSED) + why + "\n";
+    let flown = at(10.0, TAKEN) + &at(20.0, OUT) + &at(90.0, HOME);
+    quiet(&(flown.clone() + &refused(100.0, RESTING) + &refused(110.0, RESTING)));
+    // No reason given: counted, and one good reason clears one refusal only.
+    alarm(
+        &(flown.clone() + &refused(100.0, NO_REASON) + &refused(110.0, NO_REASON)),
+        Kind::SupportRefused,
+        100.0,
+        8,
+    );
+    alarm(
+        &(flown.clone()
+            + &refused(100.0, NO_REASON)
+            + &refused(105.0, RESTING)
+            + &refused(110.0, NO_REASON)),
+        Kind::SupportRefused,
+        100.0,
+        8,
+    );
+    // Out long after anyone flew, or with nobody ever having: stuck.
+    alarm(
+        &(flown + &refused(400.0, RESTING) + &refused(410.0, RESTING)),
+        Kind::SupportRefused,
+        400.0,
+        8,
+    );
+    alarm(
+        &(refused(100.0, RESTING) + &refused(110.0, RESTING)),
+        Kind::SupportRefused,
+        100.0,
+        2,
+    );
+}
+
+// What PRs 1716 and 1717 say in ordinary play, each more than any limit.
+#[test]
+fn the_transit_map_and_support_menus_lines_are_normal() {
+    let mut log = String::new();
+    for i in 0..20 {
+        for line in [
+            "autoplay: at the transit map, of 3 zones she picks option 2",
+            "mission: dialog box 12: option 2 picked",
+            "mission: no game HUD to show the transit map: left",
+            r#"mission: the scripts refuse her mark ("basic"), and she is told so"#,
+            RESTING,
+            NO_REASON,
+        ] {
+            log += &at(100.0 + f64::from(i), line);
+        }
+    }
+    quiet(&log);
 }
 
 #[test]

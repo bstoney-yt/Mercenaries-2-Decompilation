@@ -175,6 +175,14 @@ fn cannot_pay(line: &str) -> bool {
     short().unwrap_or(false)
 }
 
+/// Whether the line after a refused call says a recruit it needs is out:
+/// `mission: the call is refused, she is told ".. Crate: Copter unavailable"`
+/// (crates/m2-alpha/src/mission.rs, `support::refusal`).
+fn recruit_out(line: &str) -> bool {
+    line.starts_with("mission: the call is refused, she is told ")
+        && line.ends_with(" unavailable\"")
+}
+
 /// Whether the log ends in a quit that never finished: the scripts or the
 /// pause menu went `back to the front end`, and no `start again:` line
 /// came after (both crates/m2-alpha/src/main.rs; the old world gone and
@@ -217,7 +225,10 @@ pub fn scan(log: &str, th: &Thresholds) -> Vec<Failure> {
     let mut voices = Seen::default();
     let mut throws = Seen::default();
     let mut boxes = Seen::default();
-    let mut refused = Seen::default();
+    // Support calls refused, and whether the last line about one may yet
+    // say why.
+    let mut refused: Vec<Place> = Vec::new();
+    let mut unexplained = false;
     let mut unrevived = Seen::default();
     // Lines in a row with the mix over full scale, and the loudest.
     let mut loud = Seen::default();
@@ -227,6 +238,9 @@ pub fn scan(log: &str, th: &Thresholds) -> Vec<Failure> {
     // Delivery helicopters out, and the last call the scripts took.
     let mut helicopters: HashMap<String, Option<f64>> = HashMap::new();
     let mut last_call: Option<Option<f64>> = None;
+    // When a recruit was last seen at work: a call taken, a helicopter
+    // leaving or home.
+    let mut last_work: Option<Option<f64>> = None;
     let mut placed = Window::default();
     let mut no_room = Window::default();
     // The climb of the vehicle count: where it began, and its top so far.
@@ -250,6 +264,8 @@ pub fn scan(log: &str, th: &Thresholds) -> Vec<Failure> {
             no_room = Window::default();
             helicopters.clear();
             last_call = None;
+            last_work = None;
+            unexplained = false;
             undrawn.clear();
             if new_world {
                 natives.clear();
@@ -321,19 +337,32 @@ pub fn scan(log: &str, th: &Thresholds) -> Vec<Failure> {
         } else if let Some(rest) = line.strip_prefix("delivery: ") {
             if let Some(pilot) = rest.strip_suffix(" flies its helicopter by its AI pilot") {
                 helicopters.insert(pilot.to_owned(), now);
+                last_work = Some(now);
             } else if let Some(pilot) = rest.strip_suffix(" flies out of sight on its way home") {
                 helicopters.remove(pilot);
+                last_work = Some(now);
+            }
+        // The recruit rests after a flight, with no helicopter out: normal,
+        // unless none has been at work for so long that one is stuck.
+        } else if recruit_out(line) {
+            if std::mem::take(&mut unexplained)
+                && last_work.is_some_and(|t| since(t, th.helicopter_seconds))
+            {
+                refused.pop();
             }
         } else if let Some(took) = support_call(line) {
+            unexplained = false;
             if took {
                 last_call = Some(now);
+                last_work = Some(now);
             } else {
                 let out = helicopters
                     .values()
                     .any(|&t| since(t, th.helicopter_seconds))
                     || last_call.is_some_and(|t| since(t, th.call_seconds));
                 if !out && !cannot_pay(line) {
-                    refused.add(at);
+                    refused.push(at);
+                    unexplained = true;
                 }
             }
         } else if let Some((id, rest)) = spawner(line) {
@@ -445,6 +474,10 @@ pub fn scan(log: &str, th: &Thresholds) -> Vec<Failure> {
     }
 
     missed.into_iter().for_each(|m| voices.add(m));
+    let refused = Seen {
+        count: refused.len(),
+        first: refused.first().copied(),
+    };
     let mut counted = |kind, seen: &Seen, limit: usize, what: &str| {
         if let Some(first) = seen.first.filter(|_| seen.count >= limit.max(1)) {
             raise(

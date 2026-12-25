@@ -82,8 +82,8 @@ first seen. Every limit is invented, a first guess from the logs of the
 |---|---|---|
 | `voice-missing` | `voice: line .. is in no voice set or bank read` | 1 line: one line is one not heard. Not counted when a `voice bank: .. read:` line follows 0 to 10 s of play after it: that bank was still loading (it is read on a thread by the wall clock, and an offscreen run plays faster). A miss before the log tells any time is excused only by a bank also read before then; one before play starts again (a `start again:` line, or the time going back) is never excused by a bank read after. Needs `--sound` |
 | `throw-check` | `throw-check: FAIL` | 1 throw |
-| `undrawn-box` | `autoplay: only autoplay answers this .. box`, or `hud: dialog box .. the HUD has no dialog box` | 1 box: a player is stuck at it. The first line is only printed while `gamehud::draws_box` finds no way to draw that kind of box; draw it some other way and that function has to say so |
-| `support-refused` | `mission: she calls in ..: false`, `mission: support .. called in: false` | 2 refusals. Not counted: with a delivery helicopter out (from `flies its helicopter by its AI pilot` to `flies out of sight on its way home`, 300 s at most), within 30 s of a call that was taken, or where the line shows she can't pay |
+| `undrawn-box` | `autoplay: only autoplay answers this .. box`, or `hud: dialog box .. the HUD has no dialog box` | 1 box: a player is stuck at it. The first line is only printed while `gamehud::draws_box` finds no way to draw that kind of box; draw it some other way and that function has to say so (the transit map, put up as a `Display` box, is named there) |
+| `support-refused` | `mission: she calls in ..: false`, `mission: support .. called in: false` | 2 refusals. Not counted: with a delivery helicopter out (from `flies its helicopter by its AI pilot` to `flies out of sight on its way home`, 300 s at most), within 30 s of a call that was taken, where the line shows she can't pay, or where the next line about it says a recruit is out (`mission: the call is refused, she is told "..: Copter unavailable"`: the pilot rests after a flight) and one was at work in the last 300 s. Later than that the recruit is stuck, and it counts |
 | `traffic-no-room` | `traffic 0x..: no room`, said when a spawner is first turned away and again every 60 s while it still is | 6 lines of one spawner in 600 s (five minutes without room). Many spawners turned away once each are a busy place |
 | `vehicle-climb` | the vehicles in the `pace:` lines | 100 vehicles, 60 more than where the climb began. A fall of more than 10 ends a climb |
 | `spawner-runaway` | `traffic 0x.. (..): .. as .. at (..)` | more than 3 vehicles from one spawner in 60 s. `road traffic` lines don't count (their ids are reused), and a load starts the count afresh |
@@ -103,6 +103,29 @@ off in most of the 2026-12-24 play logs, and each contract files its own.
 
 The runner passes `--sound` (mixed with no device), without which the game
 prints no voice or mix line.
+
+**What `--sound` costs.** Mixing was measured without game files, on a Xeon
+Gold 6234 at 3.3 GHz, in a release build, three copies at once: for the
+1500 s of play a run lasts at most, 9 s of wall time with 8 sounds playing
+throughout, 21 s with 24, and 54 s with 64, the most the mixer plays
+(0.10, 0.23 and 0.60 ms a tick; a healthy tick is about 10 ms). To measure
+again: `cargo test --release -p m2-alpha what_mixing -- --ignored --nocapture`.
+
+So mixing alone should add under a minute to a contract. Over the 41
+contracts the bot plays, 3 at once, that is about 5 minutes a night with 24
+sounds and at most 13 with 64 (reckoned, not measured), on a night that took
+3 h 38 min of its 6 hours before `--sound`. A contract that already ran to
+within a minute of its 40 minutes could now be stopped by the limit.
+
+Not measured, as it needs the game's files: reading the sound tables and
+banks, decoding voices, music and ambience (mostly on threads of their own,
+beside the other two games), and choosing what plays. The first night tells:
+the `pace: autoplay` line has `sound <n>`, whole milliseconds a tick spent on
+sound in the game's own loop (1 ms is 90 s over a full run), without the
+threads. For those, compare each contract's wall time with the night before.
+If a night comes near its 6 hours, `--sound` is the first thing to take out
+(`alpha_args`, `crates/m2-nightly/src/contracts.rs`); `voice-missing` and
+`mix-clipping` then go quiet.
 
 **Not tested by the bot.** The timed races (AllCon008, ChiCon008, GurCon003,
 MecCon001, OilCon005, PirCon001, PmcCon015, PmcCon016) and the wagers
