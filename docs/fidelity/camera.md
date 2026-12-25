@@ -144,7 +144,7 @@ read yet.
   `YawLag`. There is no look to the side apart from the helicopter's.
 - Ported: `m2_engine::pad_camera` (`TankLook`, `TankView`, `HeliLook`,
   `HeliFollow`) and `crates/m2-alpha/src/drive_controls.rs`. What was wrong,
-  and what is inferred for the keys and the mouse:
+  and what is invented for the keys and the mouse:
   [gaps/look-while-steering.md](gaps/look-while-steering.md).
 
 ## Clearance
