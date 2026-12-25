@@ -1036,6 +1036,10 @@ impl World {
                 .map(m2_assets::name_hash)
                 .collect(),
         };
+        // A point's height is not taken from the water alone over a cell
+        // still to come in.
+        let cells = world.index.cells.iter().map(|(&h, &c)| (h, c));
+        world.physics.set_terrain_cells(cells);
         // People keep out of the deep water the heights give (pools,
         // rivers), as out of the sea's.
         if let Some(h) = heights {

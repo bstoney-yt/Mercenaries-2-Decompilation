@@ -41,6 +41,8 @@ use crate::tuning::{
 use crate::vehicle::VehicleSpec;
 use rapier3d::prelude as r;
 
+mod ground_snapshot;
+pub use ground_snapshot::GroundSnapshot;
 mod winch_cable;
 pub use winch_cable::{CARGO_TILT, CableId, HALF_LINK, LINK_RADIUS, MIN_LINKS_TO_HOOK};
 
@@ -4995,6 +4997,11 @@ pub struct Physics {
     wheel_ease: Option<f32>,
     world: r::PhysicsWorld,
     statics: HashMap<StaticKey, r::ColliderHandle>,
+    /// The terrain cells' shapes, shared with the snapshots
+    /// ([`Physics::ground_snapshot`]).
+    cells: ground_snapshot::Cells,
+    /// Every terrain cell there is ([`Physics::set_terrain_cells`]).
+    known_cells: ground_snapshot::Known,
     /// What each static collider belongs to.
     keys: HashMap<r::ColliderHandle, StaticKey>,
     /// What each static's triangles are made of ([`CollisionShape::surfaces`]).
@@ -5138,6 +5145,8 @@ impl Physics {
         Self {
             world,
             statics: HashMap::new(),
+            cells: Default::default(),
+            known_cells: Default::default(),
             wheel_ease: None,
             keys: HashMap::new(),
             surfaces: HashMap::new(),
@@ -5233,6 +5242,10 @@ impl Physics {
         let handle = insert_collider(&mut self.world, collider, None);
         self.statics.insert(key, handle);
         self.keys.insert(handle, key);
+        if let StaticKey::Cell(h) = key {
+            let cell = (shape.shape.clone(), pose(position, rotation));
+            Arc::make_mut(&mut self.cells).insert(h, cell);
+        }
         if !shape.surfaces.is_empty() {
             self.surfaces.insert(handle, shape.clone());
         }
@@ -5308,6 +5321,11 @@ impl Physics {
         let ghost = self.ghosts.remove(&key);
         let leaves = self.leaf_colliders.remove(&key);
         self.boxes.remove(&key);
+        if let StaticKey::Cell(h) = key
+            && self.cells.contains_key(&h)
+        {
+            Arc::make_mut(&mut self.cells).remove(&h);
+        }
         if let Some(h) = self.statics.remove(&key) {
             for h in std::iter::once(h).chain(ghost).chain(leaves) {
                 self.keys.remove(&h);

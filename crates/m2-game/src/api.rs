@@ -2063,6 +2063,12 @@ pub struct ScriptWorld {
     pub honk_heard: f32,
     /// The player's camera as the game last fed it; `None` until it has.
     pub camera: Option<Camera>,
+    /// The terrain and water as the game last fed them
+    /// ([`Self::ahead_of_camera`]); `None` until it has.
+    pub ground: Option<m2_engine::physics::GroundSnapshot>,
+    /// Why the last point ahead of the camera had no height, as the log
+    /// has said; `None` when it had one.
+    ground_missed: Option<&'static str>,
     /// The light now and whether it is easing, as the game last told
     /// (`Graphics.Atmosphere.GetValue`, `IsInterpolating`).
     pub light_now: Option<(m2_engine::atmosphere::Atmosphere, bool)>,
@@ -2750,19 +2756,31 @@ impl ScriptWorld {
     }
 
     /// The point `distance` ahead of the player's camera across the
-    /// ground, turned by `turn` radians, and `up` over her feet: from the
-    /// camera's own place ([`Self::camera_yaw`]'s 360 code). INVENTED: the
-    /// height is over hers, where the 360 takes the terrain's or the
-    /// water's at that point, whichever is higher (0x82194e20, 0x821d15a0).
-    fn ahead_of_camera(&self, distance: f32, up: f32, turn: f32) -> Option<[f32; 3]> {
+    /// ground, turned by `turn` radians, from the camera's own place
+    /// ([`Self::camera_yaw`]'s 360 code). From the 360 code: `up` over the
+    /// terrain (0x82194e20) or the water (0x821d15a0) at that point,
+    /// whichever is higher. INVENTED, only while no terrain is loaded, the
+    /// cell at the point is not, or there is neither at the point: `up`
+    /// over her feet, and the log says so.
+    fn ahead_of_camera(&mut self, distance: f32, up: f32, turn: f32) -> Option<[f32; 3]> {
         let her = self.objects.get(&self.player?)?;
         let eye = self.camera.map_or(*her.position, |c| c.eye);
+        let feet = her.position[1];
         let (s, c) = (self.camera_yaw()? + turn).sin_cos();
-        Some([
-            eye[0] + s * distance,
-            her.position[1] + up,
-            eye[2] + c * distance,
-        ])
+        let (x, z) = (eye[0] + s * distance, eye[2] + c * distance);
+        let ground = self.ground.as_ref().and_then(|g| g.height(x, z));
+        let missed = ground.is_none().then(|| match &self.ground {
+            Some(g) if g.cell_unloaded(x, z) => "the terrain cell is not loaded",
+            _ => "no terrain loaded",
+        });
+        if let Some(why) = missed.filter(|_| missed != self.ground_missed) {
+            eprintln!(
+                "scripts: {why} for the point ahead of the camera at ({x:.0}, {z:.0}); \
+                 taken over her feet"
+            );
+        }
+        self.ground_missed = missed;
+        Some([x, ground.unwrap_or(feet) + up, z])
     }
 
     /// Gives `who` a weapon of each of `templates` (guids) in place of
@@ -4667,8 +4685,8 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
     // supply drops make their cargo: template, distance, height, then
     // flags. From the 360 code (0x82336e58): distance 10 and height 1 when
     // left out (0x820baeec, 0x820baee8), the height over the ground there.
-    // INVENTED: the ground is taken at her height, and the flags, the
-    // player and the lift clear of what stands there aren't used.
+    // The ground is [`ScriptWorld::ahead_of_camera`]'s. Not used: the
+    // flags, the player and the lift clear of what stands there.
     add(&pg, "SpawnFromCamera", |w, _, a| {
         let what = match a.first() {
             Some(Value::String(s)) => s.to_string_lossy(),
@@ -4695,8 +4713,8 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
     // out); the angle is degrees (x 0.01745, 0x820f8c74); the ground is
     // the terrain (0x82194e20) or the sea over it (0x821d15a0) and, for a
     // radius over 0, the point is lifted clear of what stands within it
-    // (0x82336528). INVENTED: the ground is taken at her height, and the
-    // radius isn't used.
+    // (0x82336528). The ground is [`ScriptWorld::ahead_of_camera`]'s. Not
+    // used: the radius.
     add(&pg, "FindPointFromCamera", |w, _, a| {
         let at = w.ahead_of_camera(
             num(a.first()).unwrap_or(10.0),
