@@ -73,6 +73,7 @@ mod decal_draw;
 mod destruct;
 mod disguise;
 mod display;
+mod drive_controls;
 mod drop_zones;
 mod drops;
 mod drown_check;
@@ -16997,7 +16998,7 @@ impl Running {
         self.pad.tank_tuning = tank;
         // Its drive and pitch hold reach the camera's look (0x824C8AD0).
         self.pad.tank_drive = if tank.is_some() {
-            self.game.throttle
+            self.game.camera_drive
         } else {
             0.0
         };

@@ -455,9 +455,9 @@ pub struct Pad {
     /// `CameraTank`) and its state ([`Mode::Tank`]).
     pub tank_tuning: Option<m2_engine::pad_camera::TankLookTuning>,
     pub tank_camera: m2_engine::pad_camera::TankLook,
-    /// The tank's drive axis now (its throttle; pushed, the camera lines
-    /// up and its eased inputs go to 0, 0x824C8AD0), and its pitch at or
-    /// past a limit last update (the eased pitch input to 0, 0x824C86E0).
+    /// The tank's drive axis now (A less X, not the left stick, 0x82430CD8;
+    /// pushed, the camera lines up and its eased inputs go to 0,
+    /// 0x824C8AD0), and its pitch at or past a limit last update (the eased pitch input to 0, 0x824C86E0).
     pub tank_drive: f32,
     pub tank_pitch_held: bool,
     /// An emplaced gun's: its turret camera's tuning while she mans one
@@ -701,6 +701,10 @@ impl Pad {
                 self.holding.push((b, a));
             }
         }
+        let drives = |a| i8::from(self.holding.iter().any(|&(_, h)| h == a));
+        input.pad_pedals = f32::from(drives(Action::MoveForward) - drives(Action::MoveBack));
+        input.heli_turn = 0.0;
+        input.set_tank_stick(None);
         // Sprint: L3 latches it on foot, until the stick rests.
         let [lx, ly] = s.left;
         let tilt = lx.hypot(ly);
@@ -760,10 +764,12 @@ impl Pad {
             input.pad_turn(yaw, pitch);
         } else if let (Mode::Helicopter, Some(t)) = (mode, self.heli_tuning) {
             // As the 360's helicopter camera: pitch only, slowed into its
-            // limits ([`m2_engine::pad_camera::HeliLook`]).
+            // limits ([`m2_engine::pad_camera::HeliLook`]). The stick's
+            // across turns the helicopter (0x824307C0), and the view by it.
             let [x, y] = s.right_raw;
             let y = if self.invert { -y } else { y };
             let stick = m2_engine::pad_camera::stick(x, y);
+            input.heli_turn = stick[0];
             let pitch = self.heli_camera.step(stick, self.pitch, &t, dt as f32);
             self.pitch += pitch;
             input.pad_turn(0.0, f64::from(pitch));
@@ -773,8 +779,8 @@ impl Pad {
             let [x, y] = s.right_raw;
             let y = if self.invert { -y } else { y };
             let stick = m2_engine::pad_camera::stick(x, y);
-            // Driving, or R3's camera reset (posted as it is let go,
-            // 0x8242E7A0; here as it is pressed), lines it up.
+            // Driving on A or X, or R3's camera reset (posted as it is let
+            // go, 0x8242E7A0; here as it is pressed), lines it up.
             let reset = Button::RightStick.held(&s) && !Button::RightStick.held(&self.last);
             if reset || self.tank_drive * self.tank_drive >= m2_engine::pad_camera::TANK_DRIVE_HELD
             {
@@ -785,11 +791,11 @@ impl Pad {
             }
             let (yaw, pitch) = self.tank_camera.step(stick, &t, dt as f32);
             input.pad_turn(f64::from(yaw), f64::from(pitch));
-            input.set_tank_stick([
+            input.set_tank_stick(Some([
                 self.tank_camera.yaw.value,
                 self.tank_camera.pitch.value,
                 stick[1],
-            ]);
+            ]));
         } else if mode == Mode::Car {
             // As the 360's car camera turns: the camera's own dead zone,
             // eased, linear ([`m2_engine::pad_camera::CarLook`]).

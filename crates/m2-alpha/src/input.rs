@@ -450,6 +450,12 @@ pub struct Input {
     /// In a tank: its camera's eased look inputs and the pitch stick
     /// ([`crate::player::ChaseDrive::stick`]).
     tank_stick: Option<[f32; 3]>,
+    /// The pad's drive buttons, forward less back (A less X): the drive axis
+    /// a tank's camera hears of ([`crate::drive_controls`]).
+    pub pad_pedals: f32,
+    /// The right stick across after its dead zone, right positive, while the
+    /// pad flies a helicopter: its turn ([`crate::drive_controls`]).
+    pub heli_turn: f32,
 }
 
 impl Input {
@@ -542,14 +548,15 @@ impl Input {
     }
 
     /// The pad drives a tank camera: its eased yaw and pitch inputs and
-    /// the pitch stick.
-    pub fn set_tank_stick(&mut self, stick: [f32; 3]) {
-        self.tank_stick = Some(stick);
+    /// the pitch stick (none: it drives no tank).
+    pub fn set_tank_stick(&mut self, stick: Option<[f32; 3]>) {
+        self.tank_stick = stick;
     }
 
-    /// The tank camera's stick as last set since the last call.
-    pub fn take_tank_stick(&mut self) -> Option<[f32; 3]> {
-        self.tank_stick.take()
+    /// The tank camera's stick as last read: the same for every tick of a
+    /// frame, as the left stick.
+    pub fn tank_stick(&self) -> Option<[f32; 3]> {
+        self.tank_stick
     }
 
     /// The pad's turn since the last call ([`pad_turn`](Self::pad_turn)).
@@ -602,6 +609,9 @@ impl Input {
         self.pad_look = (0.0, 0.0);
         self.pad_turn = (0.0, 0.0);
         self.look_stick = 0.0;
+        self.tank_stick = None;
+        self.pad_pedals = 0.0;
+        self.heli_turn = 0.0;
     }
 
     pub fn held(&self, action: Action) -> bool {
