@@ -623,7 +623,8 @@ pub const CAR_LOOK_FADE: f32 = 0.5;
 /// it (a boat's `YawResetTime` 6: swung back about 6.7 s after the stick).
 ///
 /// **Inferred**: the spring stepped 30 times a second (the 360 steps it
-/// once an update, its velocity's change not scaled by the time), the
+/// once an update, its velocity's change not scaled by the time; between
+/// those steps the view turns on towards the next one, ours), the
 /// fade's compounding taken a step of ours at a time (the 360's an update),
 /// and the
 /// target as [`car_follow_target`] gives it; the air time that softens
@@ -635,6 +636,9 @@ pub struct CarFollow {
     velocity: f32,
     primed: bool,
     carry: f32,
+    /// How far the view last given was turned on past the spring's last
+    /// step (ours, see [`CarFollow::step`]).
+    lead: f32,
     /// +0x644 clear: the camera was made (or reset) while the car went
     /// backwards ([`CAR_REVERSED_AT_RESET`]).
     pub reversed: bool,
@@ -704,6 +708,10 @@ impl CarFollow {
         use std::f32::consts::{PI, TAU};
         let wrap = |a: f32| (a + PI).rem_euclid(TAU) - PI;
         let speed = velocity[0].hypot(velocity[1]);
+        // The view as the 360's update would have it: neither the spring's
+        // target nor the look's fade sees what was added below. With the
+        // stick held the view she sees is hers, so it goes on from there.
+        let yaw = if held { yaw } else { yaw - self.lead };
         if !self.primed {
             self.reset_to(heading, velocity);
         }
@@ -723,11 +731,11 @@ impl CarFollow {
         } else {
             car_follow_target(self.reversed, yaw, heading, velocity)
         };
+        const STEP: f32 = 1.0 / 30.0;
         if self.timer > 1e-4 {
             self.velocity = 0.0;
             self.follow = target;
         } else {
-            const STEP: f32 = 1.0 / 30.0;
             self.carry += dt;
             while self.carry >= STEP {
                 self.carry -= STEP;
@@ -737,7 +745,22 @@ impl CarFollow {
             }
         }
         let k = (self.timer / CAR_LOOK_FADE).clamp(0.0, 1.0);
-        self.follow + wrap(yaw - self.follow) * k
+        let view = self.follow + wrap(yaw - self.follow) * k;
+        // Between the spring's steps the view goes on towards where its
+        // next one will take it: the car turns every step of ours, and a
+        // view turned every other one shook it (and, with it, the motion
+        // blur) 30 times a second. The next step changes the velocity
+        // before it moves, so that is the velocity taken (the last one's
+        // still shook it as a turn began or changed). Ours: the 360 draws
+        // one picture per update and has nothing between.
+        self.lead = if self.timer > 1e-4 {
+            0.0
+        } else {
+            let off = wrap(target - self.follow);
+            let next = self.velocity + p.spring_strength * off - p.spring_dampening * self.velocity;
+            next * self.carry
+        };
+        view + self.lead
     }
 }
 
@@ -1676,6 +1699,107 @@ mod tests {
         assert!((yaw - 1.0).abs() < 1e-2, "{yaw}");
     }
 
+    /// The screen column of a turning car's nose on each drawn frame,
+    /// 2.5 m ahead of what the camera looks at, from the camera 8 m behind
+    /// that (1920 wide). Stepped at the window's 60 Hz and drawn every
+    /// `frame` seconds, each frame showing the last step as the window
+    /// draws it; at 15 m/s, turning at `omega` rad/s of the step's number.
+    fn nose_columns(frames: usize, frame: f32, omega: impl Fn(usize) -> f32) -> Vec<f32> {
+        use m2_math::glam::{Mat4, Vec3};
+        let p = CarPreset {
+            yaw_reset_time: 2.0,
+            default_pitch: -0.2,
+            spring_strength: 1.5,
+            spring_dampening: 0.4,
+            first_person: None,
+        };
+        let (tick, speed) = (1.0f32 / 60.0, 15.0f32);
+        let mut f = CarFollow::default();
+        let (mut heading, mut yaw, mut at) = (0.0f32, 0.0f32, Vec3::ZERO);
+        let (mut lag, mut column, mut ticks) = (0.0f32, 960.0f32, 0);
+        let mut columns = Vec::new();
+        for _ in 0..frames {
+            lag += frame;
+            while lag >= tick {
+                lag -= tick;
+                heading += omega(ticks) * tick;
+                ticks += 1;
+                let velocity = Vec3::new(heading.sin(), 0.0, heading.cos()) * speed;
+                at += velocity * tick;
+                yaw = f.step(&p, yaw, heading, [velocity.x, velocity.z], false, tick);
+                let target = at + Vec3::Y * 2.0;
+                let ahead = Vec3::new(yaw.sin(), 0.0, yaw.cos());
+                let view = Mat4::look_to_rh(target - ahead * 8.0, ahead, Vec3::Y);
+                let projection = Mat4::perspective_rh(0.9, 16.0 / 9.0, 0.1, 1000.0);
+                let nose = at + Vec3::new(heading.sin(), 0.0, heading.cos()) * 2.5;
+                let clip = projection * view * nose.extend(1.0);
+                column = (clip.x / clip.w + 1.0) * 960.0;
+            }
+            columns.push(column);
+        }
+        columns
+    }
+
+    /// A car turning at a steady rate, drawn at 144 Hz.
+    #[test]
+    fn a_turning_car_stays_put_against_its_chase_camera() {
+        // 1 rad/s, once the spring has settled.
+        let columns = nose_columns(1440, 1.0 / 144.0, |_| 1.0).split_off(1200);
+        let moved = columns
+            .windows(2)
+            .map(|w| (w[1] - w[0]).abs())
+            .fold(0.0, f32::max);
+        assert!(
+            moved < 0.5,
+            "its nose moves {moved} px between frames: {:?}",
+            &columns[..16]
+        );
+    }
+
+    /// Turning into a bend from straight ahead, before the spring has
+    /// settled: the nose slides across the screen as the camera catches
+    /// up, but its pace changes smoothly, step to step.
+    #[test]
+    fn a_car_turning_in_does_not_shake_against_its_camera() {
+        let columns = nose_columns(90, 1.0 / 60.0, |_| 1.0);
+        let jerk = columns
+            .windows(3)
+            .map(|w| (w[2] - 2.0 * w[1] + w[0]).abs())
+            .fold(0.0, f32::max);
+        assert!(jerk < 0.6, "its nose's pace changes by {jerk} px in a step");
+    }
+
+    /// What the view is turned between the spring's steps is not what the
+    /// spring pulls from: creeping, where its target takes the view's own
+    /// way, it goes as it does stepped only when it steps.
+    #[test]
+    fn the_car_cameras_spring_does_not_pull_from_the_view_between_its_steps() {
+        let p = CarPreset {
+            yaw_reset_time: 2.0,
+            default_pitch: -0.2,
+            spring_strength: 1.5,
+            spring_dampening: 0.4,
+            first_person: None,
+        };
+        // Creeping at 0.5 m/s, heading 1 rad from where the camera was made.
+        let creep = [0.5 * 1f32.sin(), 0.5 * 1f32.cos()];
+        let (mut ours, mut stepped) = (CarFollow::default(), CarFollow::default());
+        let mut a = ours.step(&p, 0.0, 0.0, [0.0; 2], false, 0.0);
+        let mut b = stepped.step(&p, 0.0, 0.0, [0.0; 2], false, 0.0);
+        for n in 0..120 {
+            a = ours.step(&p, a, 1.0, creep, false, 1.0 / 60.0);
+            a = ours.step(&p, a, 1.0, creep, false, 1.0 / 60.0);
+            b = stepped.step(&p, b, 1.0, creep, false, 1.0 / 30.0);
+            assert!(
+                (ours.follow - stepped.follow).abs() < 1e-5,
+                "step {n}: {} against {} ({a}, {b})",
+                ours.follow,
+                stepped.follow
+            );
+        }
+        assert!(stepped.follow > 0.1, "{}", stepped.follow);
+    }
+
     #[test]
     fn the_car_camera_stays_behind_a_reversing_car_unless_reset_going_back() {
         use std::f32::consts::PI;
@@ -1716,8 +1840,11 @@ mod tests {
         let back = [0.5f32.sin() * -3.0, 0.5f32.cos() * -3.0];
         let mut r = CarFollow::default();
         let first = r.step(&p, 0.5, 0.5, back, false, 1.0 / 60.0);
+        // Half a step on, the view is half way to the spring's first
+        // step (ours, between its steps).
+        let off = 0.5 - PI - -0.5;
         assert!(
-            r.reversed && near(r.follow, -0.5) && near(first, -0.5),
+            r.reversed && near(r.follow, -0.5) && near(first, -0.5 + 1.5 * off / 60.0),
             "{first}"
         );
         let ahead = [0.5f32.sin() * 3.0, 0.5f32.cos() * 3.0];

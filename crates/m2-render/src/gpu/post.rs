@@ -778,6 +778,7 @@ pub struct Post {
     /// Whether the anti-aliasing runs (it does in the game), and the
     /// frame's near and far planes for it.
     antialias_on: Cell<bool>,
+    motion_blur_on: Cell<bool>,
     near_far: Cell<[f32; 2]>,
     /// The sun flare's texture group (black until one is set), which
     /// texture it holds, the flare's four turnings and its clock.
@@ -1078,6 +1079,7 @@ impl Post {
             merge: pipeline("fs_merge", HDR_FORMAT),
             antialias: pipeline("fs_antialias", HDR_FORMAT),
             antialias_on: Cell::new(true),
+            motion_blur_on: Cell::new(true),
             near_far: Cell::new([0.0; 2]),
             layout,
             flare_layout,
@@ -1296,6 +1298,11 @@ impl Post {
         self.antialias_on.set(on);
     }
 
+    /// Runs the motion blur or not (it always runs in the game).
+    pub fn set_motion_blur(&self, on: bool) {
+        self.motion_blur_on.set(on);
+    }
+
     /// Whether the anti-aliasing runs.
     pub fn antialias(&self) -> bool {
         self.antialias_on.get()
@@ -1304,8 +1311,14 @@ impl Post {
     /// The frame's view and projection (`projection * view`): with the
     /// last frame's it makes the motion blur's constants
     /// ([`motion_blur_constants`]). The first frame has none to move
-    /// from, so nothing blurs.
-    pub fn set_view_projection(&self, view_projection: Mat4) {
+    /// from, so nothing blurs. `repeated`: nothing was stepped since the
+    /// last frame, so seen the same way it keeps that one's constants (ours:
+    /// the 360 draws one picture per update; without this the blur of a
+    /// turning camera was there on one of our frames and gone on the next).
+    pub fn set_view_projection(&self, view_projection: Mat4, repeated: bool) {
+        if repeated && self.last_view_projection.get() == Some(view_projection) {
+            return;
+        }
         let last = self.last_view_projection.replace(Some(view_projection));
         self.motion.set(motion_blur_constants(
             last.unwrap_or(view_projection),
@@ -1530,7 +1543,16 @@ impl Post {
                 mb_x: self.motion.get()[0],
                 mb_y: self.motion.get()[1],
                 mb_w: self.motion.get()[2],
-                mb_scale: [lighting.motion_blur, 0.0, 0.0, 0.0],
+                mb_scale: [
+                    if self.motion_blur_on.get() {
+                        lighting.motion_blur
+                    } else {
+                        0.0
+                    },
+                    0.0,
+                    0.0,
+                    0.0,
+                ],
                 aa: {
                     let [near, far] = self.near_far.get();
                     if self.antialias_on.get() && far > near {

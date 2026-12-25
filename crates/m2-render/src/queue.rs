@@ -55,17 +55,25 @@ pub struct SubmitStats {
 /// since the last frame ([`DrawQueue::place`]). The 360 stamps a placement
 /// each time it is set and compares the stamps (0x821BFF70); this compares
 /// the placements themselves, so one set again to the same place counts
-/// as still.
+/// as still. A frame that draws the last one's step over again (`repeated`
+/// to [`DrawQueue::with_places`]) says of each thing what that one said.
 #[derive(Debug, Default)]
 pub struct Places {
     frame: u64,
-    /// Each thing's place and the frame it was given in.
-    last: crate::fasthash::FastMap<(&'static str, u64), (u64, u64)>,
+    repeated: bool,
+    /// Each thing's place, the frame it was given in and whether it had
+    /// moved.
+    last: crate::fasthash::FastMap<(&'static str, u64), (u64, u64, bool)>,
 }
 
 impl Places {
-    /// Opens a frame, forgetting what was not drawn in the last one.
-    fn next_frame(&mut self) {
+    /// Opens a frame, forgetting what was not drawn in the last one; a
+    /// `repeated` one carries the last frame on.
+    fn next_frame(&mut self, repeated: bool) {
+        self.repeated = repeated;
+        if repeated {
+            return;
+        }
         let frame = self.frame;
         self.last.retain(|_, p| p.1 == frame);
         self.frame += 1;
@@ -78,8 +86,12 @@ impl Places {
             h.write_u32(v.to_bits());
         }
         let now = h.finish();
-        let before = self.last.insert(what, (now, self.frame));
-        before.is_none_or(|b| b.0 != now)
+        let moved = match self.last.get(&what) {
+            Some(&(was, _, moved)) if was == now => self.repeated && moved,
+            _ => true,
+        };
+        self.last.insert(what, (now, self.frame, moved));
+        moved
     }
 }
 
@@ -134,8 +146,10 @@ impl DrawQueue {
 
     /// Takes the last frame's places for this one ([`place`](Self::place));
     /// [`take_places`](Self::take_places) gives them back for the next.
-    pub fn with_places(&mut self, mut places: Places) {
-        places.next_frame();
+    /// `repeated`: nothing was stepped since that frame, so this one draws
+    /// it over again.
+    pub fn with_places(&mut self, mut places: Places, repeated: bool) {
+        places.next_frame(repeated);
         self.places = places;
     }
 
@@ -268,7 +282,7 @@ mod place_tests {
         let mut seen = Vec::new();
         for (car, crate_) in [(here, here), (there, here), (there, here)] {
             let mut q = DrawQueue::new();
-            q.with_places(places);
+            q.with_places(places, false);
             q.place("car", 1, &[car]);
             let a = q.moved;
             q.place("crate", 1, &[crate_]);
@@ -276,5 +290,32 @@ mod place_tests {
             places = q.take_places();
         }
         assert_eq!(seen, [(true, true), (true, false), (false, false)]);
+    }
+
+    /// The window draws more often than it steps: a frame with no step
+    /// shows the last one's picture, and what moved in that one has still
+    /// moved (else it blurs on every other frame).
+    #[test]
+    fn a_repeated_frame_keeps_what_had_moved() {
+        let there = Mat4::from_translation(Vec3::X);
+        let mut places = Places::default();
+        let mut seen = Vec::new();
+        // Frames: a step, a step that moved it, no step twice, a still step,
+        // no step.
+        for (at, repeated) in [
+            (Mat4::IDENTITY, false),
+            (there, false),
+            (there, true),
+            (there, true),
+            (there, false),
+            (there, true),
+        ] {
+            let mut q = DrawQueue::new();
+            q.with_places(places, repeated);
+            q.place("car", 1, &[at]);
+            seen.push(q.moved);
+            places = q.take_places();
+        }
+        assert_eq!(seen, [true, true, true, true, false, false]);
     }
 }

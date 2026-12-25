@@ -3572,6 +3572,7 @@ fn render_around(
     warmup::step(backend);
     spans::time("stream", || game.scene.update(backend, focus))?;
     log_gpu_memory(backend, game);
+    backend.set_repeated_frame(game.scene.repeated_frame);
     let mut queue = DrawQueue::new();
     spans::time("draw", || -> anyhow::Result<()> {
         backend.begin_frame(&view)?;
@@ -16055,6 +16056,10 @@ impl App {
         eprintln!("adapter: {adapter:?}");
         warmup::start(&mut backend, false);
         backend.set_render_scale(w.render_scale);
+        backend.set_motion_blur(w.motion_blur);
+        if !w.motion_blur {
+            eprintln!("motion blur: off ([window] motion_blur in the settings)");
+        }
         backend.set_light_shadows(cfg!(target_os = "android"));
         if w.render_scale < 1.0 {
             eprintln!(
@@ -16432,6 +16437,9 @@ impl Running {
         }
         self.lag += (now - self.last).min(MAX_FRAME);
         self.last = now;
+        // With no tick due this frame draws the last one's step again, and
+        // the motion blur keeps to it.
+        self.game.scene.repeated_frame = self.lag < TICK;
         while self.lag >= TICK {
             self.lag -= TICK;
             spans::time("ticks", || self.tick(config, event_loop));

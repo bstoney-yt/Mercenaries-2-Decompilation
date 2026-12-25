@@ -1877,6 +1877,9 @@ pub struct Scene {
     /// Where what moves was last frame: the motion blur leaves out what
     /// changed place.
     places: m2_render::Places,
+    /// The frame being drawn shows the step the last one showed: the
+    /// window drew again before the next tick was due.
+    pub repeated_frame: bool,
     /// Her face on the GPU ([`crate::player::Player::face`]).
     hero_face: m2_engine::MorphedFace,
     /// Frames drawn.
@@ -3016,6 +3019,7 @@ impl Scene {
             ruins: Default::default(),
             faces: HashMap::new(),
             places: Default::default(),
+            repeated_frame: false,
             hero_face: Default::default(),
             frame: 0,
             mission_crews: Default::default(),
@@ -4725,7 +4729,7 @@ impl Scene {
         fight: &combat::Combat,
     ) -> anyhow::Result<()> {
         let eye = view.eye();
-        queue.with_places(std::mem::take(&mut self.places));
+        queue.with_places(std::mem::take(&mut self.places), self.repeated_frame);
         // Faces of people not drawn for a while are let go.
         self.frame += 1;
         if self.frame.is_multiple_of(FACE_KEPT) {
