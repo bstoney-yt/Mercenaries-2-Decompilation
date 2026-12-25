@@ -262,14 +262,14 @@ fn a_spawner_that_keeps_finding_no_room_is_an_alarm() {
     quiet(&many);
 }
 
-/// A spawner's line as PR 1721 words it.
+/// A spawner's line as m2-alpha's spawn_log.rs words it since PR 1721.
 fn stands(id: &str, asked: u32, why: &str) -> String {
     format!("spawner vehicle 0x{id} (Roadblock): keeps 1, asked for {asked}, made {asked}: {why}")
 }
 
 const STARVED: &str = "no room among the live spawners";
 
-// PR 1721 tells a spawner's reason once, when it changes, and not again.
+// A spawner's reason is told once, when it changes, and again after a load.
 #[test]
 fn a_spawner_that_stands_without_room_is_an_alarm() {
     let log = at(100.0, &stands("1a2b", 0, STARVED));
@@ -318,6 +318,61 @@ fn a_spawner_that_gets_room_or_sleeps_is_normal() {
             100.0,
             "spawners vehicle: 9 seen, asked for 0, made 0; 9 no room among the live spawners",
         ) + &at(900.0, "x")),
+    );
+}
+
+// A retry or a loaded save: the time starts afresh, from the line the game
+// says again after it.
+#[test]
+fn a_spawner_still_starved_after_a_load_is_an_alarm() {
+    let log = at(100.0, &stands("1a2b", 0, STARVED))
+        + &at(200.0, "load reset: 0 pursuits given up")
+        + &at(210.0, &stands("1a2b", 0, STARVED));
+    quiet(&(log.clone() + &at(509.0, "x")));
+    alarm(&(log + &at(510.0, "x")), Kind::TrafficNoRoom, 210.0, 6);
+}
+
+// What PRs 1724, 1725 and 1726 say in ordinary play, each more than any
+// limit: the beacon's route, C4 taken up, voice lines found by other ways
+// and the start's banks.
+#[test]
+fn the_beacons_c4s_and_voice_banks_lines_are_normal() {
+    let mut log = String::new();
+    for i in 0..20 {
+        for line in [
+            "gps: the beacon set at [2788, -384]",
+            "gps: the scripts told of the beacon: runtime error: no widget",
+            "gps: the minimap draws 0 pieces of the route's 12 points, 150 m to the rim, her at [1, 2], heading 90",
+            "minimap: the disc's layers: none",
+            "pickup: she takes Ammo Pickup (1xC4) (0x3): 0 rounds for her Carbine, 0 for her nothing, 0 grenades, 1 C4, 0 mines, 0 health; she has 30+90, None, 0 grenades, 1 C4, 0 mines",
+            "sound: voice group 0000abcd of set 0000ef01: 3 variants (Random), plays stream 7",
+            "voice: line Ewan-Lost-1 (#4), stream 7, 1.2 s, by the cue list of set 0000ef01",
+            "voice: line Ewan-Lost-2 (#5), bank vo_ewan.english, 1.2 s, 2 sounds mixed by set 0000ef01",
+            "voice bank: vo_ewan.english read: 1 tables, 40 lines, 40 sounds",
+            "voice bank: vo_ewan.english let go",
+        ] {
+            log += &at(100.0 + f64::from(i), line);
+        }
+    }
+    quiet(&log);
+}
+
+// PR 1726's longer line for one not found, and what its search of the whole
+// file adds later: one line missed, not three.
+#[test]
+fn a_voice_line_sought_in_the_whole_file_is_missed_once() {
+    let log = at(
+        100.0,
+        "voice: line Ewan-Lost-1 (#4, 0000abcd) is in no voice set or bank read (1 banks: [\"vo_ewan.english\"]): not heard; 30 voice sets read; its speaker's, vo_ewan (inferred from its name), not among them; no cue list names it",
+    ) + &at(
+        101.0,
+        "voice: line Ewan-Lost-1: named nowhere in English.wad (900 blocks read)",
+    ) + &at(102.0, "voice: line Ewan-Lost-1: in English.wad, a block");
+    alarm(&log, Kind::VoiceMissing, 100.0, 2);
+    assert!(
+        scan(&log, &Thresholds::default())[0]
+            .detail
+            .starts_with("1 voice line(s)")
     );
 }
 

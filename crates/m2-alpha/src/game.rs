@@ -4351,6 +4351,7 @@ impl Game {
         // The vehicles may be taken out below: their turrets' motion goes
         // with them (it is kept by their index).
         self.combat.turret_motion.clear();
+        self.traffic.tell_again();
         let rounds = self.combat.drop_rounds();
         let effects = self
             .scene

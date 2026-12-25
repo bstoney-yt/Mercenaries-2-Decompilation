@@ -61,6 +61,16 @@ impl SpawnLog {
         self.rows.get(&id).map(|r| (r.asked, r.made, r.why))
     }
 
+    /// A load begins: each spawner is reported once more at the next
+    /// report, changed or not. The nightly's `traffic-no-room` alarm
+    /// (crates/m2-nightly/src/alarms.rs) times each afresh from the load's
+    /// line, so one still without room has to say so again.
+    pub fn tell_again(&mut self) {
+        for row in self.rows.values_mut() {
+            row.said = None;
+        }
+    }
+
     /// The lines due after `dt` more seconds: a line for each spawner
     /// whose tally changed since the last, by id, then one for them all.
     /// `what` heads each.
@@ -132,5 +142,12 @@ mod tests {
             log.report("vehicle", EVERY)[0],
             "spawner vehicle 0x10 (Roadblock): keeps 1, asked for 1, made 1: out"
         );
+        // A load: told again as it stands, once.
+        log.tell_again();
+        assert_eq!(
+            log.report("vehicle", EVERY)[0],
+            "spawner vehicle 0x10 (Roadblock): keeps 1, asked for 1, made 1: out"
+        );
+        assert!(log.report("vehicle", EVERY).is_empty(), "once");
     }
 }

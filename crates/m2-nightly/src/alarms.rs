@@ -126,9 +126,10 @@ fn spawner(line: &str) -> Option<(&str, &str)> {
 }
 
 /// `spawner vehicle 0x<id> (<name>): keeps 1, asked for 0, made 0: <why>`:
-/// the spawner's id and why it has nothing out, told only when its tally or
-/// reason changes (PR 1721's crates/m2-alpha/src/spawn_log.rs, in place of
-/// `traffic 0x<id>: .. no room ..`).
+/// the spawner's id and where it stands, told only when its tally or reason
+/// changes, and once more after a load (crates/m2-alpha/src/spawn_log.rs; the
+/// reasons are traffic.rs's). Logs from before PR 1721 have
+/// `traffic 0x<id>: .. no room ..` in its place.
 fn spawner_stands(line: &str) -> Option<(&str, &str)> {
     let rest = line.strip_prefix("spawner vehicle 0x")?;
     let (id, rest) = rest.split_once(' ')?;
@@ -314,7 +315,7 @@ pub fn scan(log: &str, th: &Thresholds) -> Vec<Failure> {
             }
         }
 
-        // crates/m2-alpha/src/sound.rs, `say_from_bank`.
+        // crates/m2-alpha/src/sound.rs, `line_not_found`.
         if line.starts_with("voice: line ") {
             if line.contains(" is in no voice set or bank read (") {
                 missed.push(at);
@@ -323,7 +324,7 @@ pub fn scan(log: &str, th: &Thresholds) -> Vec<Failure> {
         // offscreen run plays faster: a line asked for meanwhile is the
         // run's haste. A line asked for before the log told any time is
         // excused only by a bank read before it did.
-        // crates/m2-alpha/src/sound.rs, `voice_bank`.
+        // crates/m2-alpha/src/sound.rs, `voice_banks`.
         } else if line.starts_with("voice bank: ") {
             if line.contains(" read: ") {
                 missed.retain(|m| match (m.0, now) {
