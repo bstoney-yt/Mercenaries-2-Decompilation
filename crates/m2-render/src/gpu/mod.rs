@@ -889,6 +889,9 @@ pub struct WgpuBackend {
     /// it): the world and its post passes draw that much smaller and are
     /// stretched to the window ([`set_render_scale`](Self::set_render_scale)).
     scale: f32,
+    /// The size the player asked the world to be drawn at, where the window
+    /// may be larger ([`set_world_size`](Self::set_world_size)).
+    asked_world: Option<(u32, u32)>,
     /// Which shadow cascades are drawn again each frame ([`ShadowSchedule`]):
     /// all four, as the game, unless a phone's lighter schedule is set.
     shadow_schedule: ShadowSchedule,
@@ -1577,6 +1580,7 @@ impl WgpuBackend {
             width,
             height,
             scale: 1.0,
+            asked_world: None,
             shadow_schedule: ShadowSchedule::Every,
             depth,
             scene_layout,
@@ -2184,15 +2188,30 @@ impl WgpuBackend {
         self.shadow_schedule
     }
 
-    /// The world's drawing size: the window's at the render scale.
-    fn world_size(&self) -> (u32, u32) {
-        let scaled = |n: u32| ((n as f32 * self.scale).round() as u32).max(1);
-        (scaled(self.width), scaled(self.height))
+    /// Draws the world at `size` pixels, stretched to the window by the last
+    /// pass (as [`set_render_scale`](Self::set_render_scale), which still
+    /// takes its share of it); `None`: the window's own size. No more than
+    /// the window has either way. The HUD stays at the window's size.
+    pub fn set_world_size(&mut self, size: Option<(u32, u32)>) {
+        if size == self.asked_world {
+            return;
+        }
+        self.asked_world = size;
+        let window = (self.width, self.height);
+        if crate::world_size(window, size, self.scale) != self.world_size() {
+            self.land();
+            self.size_world();
+        }
     }
 
-    /// Remakes the world's targets at [`Self::world_size`].
+    /// The size of the images the world is drawn into now.
+    pub fn world_size(&self) -> (u32, u32) {
+        self.post.size()
+    }
+
+    /// Remakes the world's targets at the size [`crate::world_size`] says.
     fn size_world(&mut self) {
-        let (w, h) = self.world_size();
+        let (w, h) = crate::world_size((self.width, self.height), self.asked_world, self.scale);
         self.depth = Self::depth_targets(&self.device, &self.scene_layout, w, h);
         self.post.resize(&self.device, w, h, &self.depth.view);
     }
