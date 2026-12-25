@@ -3888,6 +3888,12 @@ impl Thread {
             if m.swf == PAUSE_MOVIE {
                 let on = self.pause_native.key_prompts();
                 self.prompt_row.sync(&mut m.rt, on);
+                // The movie never reports its Subtitles row: read it.
+                if let Some(shown) = crate::prompt_row::subtitles_shown(&m.rt)
+                    && self.pause_native.subtitles_row(shown)
+                {
+                    log.push(format!("pause: Subtitles {shown}"));
+                }
             }
             m.rt.sync_text();
             for line in m.rt.avm.log.drain(..) {
@@ -4139,7 +4145,7 @@ impl Thread {
                     c.seq,
                 ))
             });
-            log.push(match done {
+            log.push(match &done {
                 // The tutorial box's: with what it says, as the box has
                 // another writer too (`Net.SetTutorialMessage`, [`TUTORIAL`]).
                 Ok(true) if c.group == "Tutorial" => format!("hud call {name} {:?}", c.data),
@@ -4147,6 +4153,13 @@ impl Thread {
                 Ok(false) => format!("hud call {name}: the HUD has no such method"),
                 Err(e) => format!("hud call {name}: {e}"),
             });
+            // In the console's log too, for a play test.
+            if c.group == "SubtitleBuffer"
+                && !matches!(done, Ok(true))
+                && let Some(line) = log.last()
+            {
+                eprintln!("subtitles: cannot be shown: {line}");
+            }
         }
     }
 

@@ -24,6 +24,9 @@
 //!   reports each as `name=value` and then `pauseSave`; dropped,
 //!   `pauseCancel`. The volume sliders also say their level as they move
 //!   (`audioSetSFXVolume`...), for the player to hear.
+//!   Its Game page's Subtitles row is the exception: `applyChanges` compares
+//!   no subtitle variable (seen in a play session's traces of it), so the
+//!   engine reads the row itself ([`Native::subtitles_row`]).
 //! - Its question boxes: its Save Game, Load Game, Cancel Contract and
 //!   Quit buttons ask the engine to put up their box
 //!   (`messageQuitGame`...), with the title, text and buttons the
@@ -477,6 +480,22 @@ impl Native {
     pub fn set_key_prompts(&mut self, on: bool) {
         self.settings.key_prompts = on;
         self.news.settings = Some(self.settings.clone());
+    }
+
+    /// The Game page's Subtitles row shows `on`
+    /// ([`crate::prompt_row::subtitles_shown`]): kept at once if that is
+    /// new, and whether it was. The movie itself never reports the row:
+    /// its `applyChanges` compares no subtitle variable.
+    ///
+    /// **Invented**: keeping it at once, not on the menu's Accept, as the
+    /// movie doesn't count it among its changes.
+    pub fn subtitles_row(&mut self, on: bool) -> bool {
+        if !self.set_up || self.settings.subtitles == on {
+            return false;
+        }
+        self.settings.subtitles = on;
+        self.news.settings = Some(self.settings.clone());
+        true
     }
 
     /// A movie (re)started: it is set up again.

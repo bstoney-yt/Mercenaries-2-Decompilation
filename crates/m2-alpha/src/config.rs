@@ -552,7 +552,8 @@ semi_engine_gain = 1.0
             s.mouse,
             crate::pause::mouse_slider(config.camera.mouse_sensitivity)
         );
-        (s.subtitles, s.vsync, s.music, s.view_distance) = (false, false, 30.0, 40.0);
+        // Subtitles turned on, which is not the default.
+        (s.subtitles, s.vsync, s.music, s.view_distance) = (true, false, 30.0, 40.0);
         (s.invert_mouse, s.pad, s.rumble, s.detail) = (true, 80.0, false, 1.0);
         s.advanced[7] = 0.0;
         config.keep_menu_settings(&s);
@@ -565,7 +566,7 @@ semi_engine_gain = 1.0
                 again.music,
                 again.view_distance
             ),
-            (false, false, 30.0, 40.0)
+            (true, false, 30.0, 40.0)
         );
         assert_eq!(
             (again.invert_mouse, again.pad, again.rumble),

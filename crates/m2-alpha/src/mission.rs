@@ -1625,6 +1625,13 @@ impl std::fmt::Debug for MissionLink {
     }
 }
 
+/// A line of the mission's log about a subtitle: one put up, one that
+/// cannot be shown, or a movie's.
+fn is_subtitle_line(line: &str) -> bool {
+    let line = line.trim_start();
+    line.starts_with("subtitles:") || (line.starts_with("t=") && line.contains(" subtitle "))
+}
+
 impl MissionLink {
     /// Starts reading the scripts and layers from `install` in the
     /// background; play goes on meanwhile. `drivers` (a name for errors,
@@ -2665,6 +2672,11 @@ impl MissionLink {
     fn write(&mut self, lines: impl IntoIterator<Item = String>) {
         if let Some(log) = &mut self.log {
             for line in lines {
+                // Subtitles put up, or not to be had, in the console's log
+                // too, for a play test.
+                if is_subtitle_line(&line) {
+                    eprintln!("mission: {}", line.trim_start());
+                }
                 let _ = writeln!(log, "{line}");
             }
             let _ = log.flush();
