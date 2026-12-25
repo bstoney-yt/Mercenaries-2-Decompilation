@@ -390,6 +390,8 @@ pub struct Game {
     /// flying it (PmcCon003's Lucky Lady): not one of hers to fly, so she is
     /// kept where the scripts have it ([`crate::mission`]).
     pub aboard: Option<u32>,
+    /// The seat she has there, once its helicopter flies in the scene.
+    pub aboard_seat: Option<AboardSeat>,
     /// The one she last got out of by the use key, hers to board again.
     pub rode: Option<u32>,
     /// The scripts' camera shot for a scene (the HQ's briefings), while
@@ -763,6 +765,7 @@ impl Game {
             context: None,
             context_taken: None,
             aboard: None,
+            aboard_seat: None,
             rode: None,
             shot: None,
             script_view: None,
@@ -3524,11 +3527,8 @@ impl Game {
                     self.combat.ammo_shown += 1;
                 }
                 let manning = self.combat.manned.is_some() && !field.player.swimming();
-                let trigger = if field.player.weapons_away() && !manning {
-                    intent.trigger.weapons_away()
-                } else {
-                    intent.trigger
-                };
+                let trigger =
+                    trigger_allowed(field.player, manning, self.aboard.is_some(), intent.trigger);
                 self.combat.step(&mut field, trigger, dt);
                 limp_camera(&mut field, intent.look, dt);
             });
@@ -9240,6 +9240,34 @@ pub(crate) fn clear_point_indexed(
         .map(|(k, q)| (k, above_ground(physics, q.with_y(base))))
 }
 
+/// Whether someone standing at `place` (world space, feet) by `v`, which
+/// stands at `at`, is on or in it: the ground looked for from
+/// [`m2_engine::seats::SPOT_RISE`] over their feet is `v` itself. The 360
+/// tests the spot she is at with the vehicle left out and then what the
+/// ground under it is (0x8229A8D8). The model's box alone won't do: a
+/// helicopter's takes in its rotor, so all the ground under the blades
+/// counted (play of 2026-12-24: out of the Alouette III she was put 7.5 m
+/// from it).
+pub(crate) fn on_vehicle(physics: &Physics, v: &ParkedVehicle, at: Mat4, place: Vec3) -> bool {
+    use m2_engine::seats::SPOT_RISE;
+    let local = at.inverse().transform_point3(place);
+    let (lo, hi) = v.spec.bounds;
+    if !(lo.x..=hi.x).contains(&local.x) || !(lo.z..=hi.z).contains(&local.z) {
+        return false;
+    }
+    let Some(id) = v.id else {
+        return true;
+    };
+    physics
+        .cast_ray_vehicle(
+            place + Vec3::Y * SPOT_RISE,
+            Vec3::NEG_Y,
+            SPOT_RISE + 0.1,
+            None,
+        )
+        .is_some_and(|(_, hit)| hit == Some(id))
+}
+
 fn clear_point(physics: &Physics, v: &ParkedVehicle, at: Mat4) -> Option<Vec3> {
     clear_point_indexed(physics, v, at).map(|(_, q)| q)
 }
@@ -9499,6 +9527,40 @@ fn seat_place(physics: &Physics, v: &ParkedVehicle, seat: Option<u32>) -> Option
     let at = physics.vehicle_transform(v.id?)?;
     let ahead = at.transform_vector3(Vec3::Z);
     Some((at.transform_point3(local), ahead.x.atan2(ahead.z)))
+}
+
+/// What of `trigger` she may do: her weapons away, or seated as a passenger
+/// of the scripts' helicopter (`aboard`, [`Game::aboard`]), where none is
+/// drawn in her hands, only [`Trigger::weapons_away`]'s; on an emplaced gun
+/// she mans, all of it. That a passenger can't fire her own weapon from the
+/// seat is inferred from its not being drawn. In a vehicle of the scene, at
+/// its wheel or its guns, she is seated too: there the trigger is its
+/// weapons' and is let through.
+///
+/// [`Trigger::weapons_away`]: crate::combat::Trigger::weapons_away
+pub(crate) fn trigger_allowed(
+    player: &crate::player::Player,
+    manning: bool,
+    aboard: bool,
+    trigger: crate::combat::Trigger,
+) -> crate::combat::Trigger {
+    let passenger = aboard && player.seated && player.driving.is_none();
+    if (player.weapons_away() || passenger) && !manning {
+        trigger.weapons_away()
+    } else {
+        trigger
+    }
+}
+
+/// Her seat in the scripts' helicopter she rides ([`Game::aboard`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AboardSeat {
+    /// The helicopter, as the scripts know it.
+    pub copter: u32,
+    /// Its template's id.
+    pub template: u32,
+    /// The seat's `SeatLink` `Name`, hashed.
+    pub seat: u32,
 }
 
 /// Gets her out of `v` at the end of her exit clips: as [`get_out`],
@@ -10618,6 +10680,104 @@ mod tests {
         // A seat well clear of the box (a bike's, out over its side).
         spec.seat = Some(Vec3::new(2.0, 2.5, 0.0));
         assert!(!super::seat_in_hull(&none, None, Mat4::IDENTITY, &spec));
+    }
+
+    // Riding seated, no weapon is drawn in her hands: none fires either.
+    #[test]
+    fn seated_as_a_passenger_she_fires_nothing() {
+        let mut p = Player::new(0.0, 0.0, 0.0, None);
+        let pulled = crate::combat::Trigger {
+            fire: true,
+            throw: true,
+            support: true,
+            ..Default::default()
+        };
+        assert!(super::trigger_allowed(&p, false, true, pulled).fire);
+        p.seated = true;
+        let t = super::trigger_allowed(&p, false, true, pulled);
+        assert!(!t.fire && !t.throw && t.support);
+        assert!(
+            super::trigger_allowed(&p, true, true, pulled).fire,
+            "an emplaced gun she mans fires"
+        );
+        p.driving = Some(0);
+        assert!(
+            super::trigger_allowed(&p, false, true, pulled).fire,
+            "driving"
+        );
+    }
+
+    // Play of 2026-12-24: her exit clip ended beside the helicopter, but
+    // under its rotor, so she was put 7.5 m off. The rotor is in the
+    // model's box, not in its body.
+    #[test]
+    fn under_a_rotor_is_not_on_the_helicopter() {
+        use m2_math::glam::Vec3;
+        let corners = |lo: Vec3, hi: Vec3| -> Vec<Vec3> {
+            (0..8)
+                .map(|k| {
+                    let pick = |bit: usize, a: f32, b: f32| if k & bit == 0 { a } else { b };
+                    Vec3::new(
+                        pick(1, lo.x, hi.x),
+                        pick(2, lo.y, hi.y),
+                        pick(4, lo.z, hi.z),
+                    )
+                })
+                .collect()
+        };
+        let parked = |spec, id| crate::scene::ParkedVehicle {
+            spec,
+            model: crate::npc::tests::empty_model(),
+            id: Some(id),
+            wrecked: false,
+            guid: None,
+            spot: None,
+            crew: Vec::new(),
+            turret: 0.0,
+            hijack_nodes: Vec::new(),
+            door_turns: Vec::new(),
+            gun: 0.0,
+            aims: Vec::new(),
+            rolled: 0.0,
+            fake_wheels: None,
+            fired: 0,
+            mg_fired: 0,
+            mount_fired: Vec::new(),
+            damage: 0.0,
+            hit: 0.0,
+            parts: None,
+            loose: Vec::new(),
+            debris_thrown: false,
+            gone: false,
+        };
+        let put_up = |kind: &str, body: (Vec3, Vec3), bounds: (Vec3, Vec3)| {
+            let mut spec = crate::npc::tests::tank(m2_engine::tuning::VehicleTuning::default());
+            spec.kind = kind.into();
+            spec.bounds = bounds;
+            spec.shapes = vec![corners(body.0, body.1)].into();
+            let mut physics = m2_engine::Physics::new();
+            let id = physics.add_vehicle(&spec, Vec3::ZERO, 0.0);
+            physics.step(1.0 / 600.0);
+            let v = parked(spec, id);
+            let at = physics.vehicle_transform(id).unwrap();
+            (physics, v, at)
+        };
+        let rotor = (Vec3::new(-5.5, 0.0, -6.0), Vec3::new(5.5, 3.0, 5.5));
+        let cabin = (Vec3::new(-1.0, 0.3, -3.0), Vec3::new(1.0, 2.2, 3.0));
+        let (physics, v, at) = put_up(m2_engine::vehicle::HELICOPTER, cabin, rotor);
+        let on = |p: Vec3| super::on_vehicle(&physics, &v, at, at.transform_point3(p));
+        assert!(!on(Vec3::new(-1.5, 0.0, 1.4)), "beside it, under the rotor");
+        assert!(on(Vec3::new(0.3, 0.0, 1.4)), "in its cabin");
+        assert!(!on(Vec3::new(-9.0, 0.0, 1.4)), "well away");
+        // A tank's exit clips end over its hull: still on it.
+        let hull = (Vec3::new(-1.5, 0.3, -3.3), Vec3::new(1.5, 1.8, 3.3));
+        let (physics, v, at) = put_up("tank", hull, (hull.0.with_y(0.0), hull.1));
+        assert!(super::on_vehicle(
+            &physics,
+            &v,
+            at,
+            at.transform_point3(Vec3::new(0.5, 0.0, 0.2))
+        ));
     }
 
     #[test]

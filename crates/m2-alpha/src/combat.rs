@@ -14430,11 +14430,11 @@ pub(crate) mod tests {
         }
     }
 
-    #[test]
-    fn the_gunner_seat_counts_its_guns_rounds_and_stops_when_dry() {
-        use m2_engine::tuning::VehicleTuning;
-        use m2_engine::weapons::{Ammo, Mounted, WeaponSpec};
-        let gun = |template: u32, clip: u32, blast: bool| WeaponSpec {
+    /// A vehicle's gun of `template`, `clip` rounds in it; with
+    /// `blast`, a launcher whose rounds burst (and are not counted).
+    fn gun(template: u32, clip: u32, blast: bool) -> m2_engine::weapons::WeaponSpec {
+        use m2_engine::weapons::{Ammo, WeaponSpec};
+        WeaponSpec {
             template,
             name: format!("gun {template}"),
             model: None,
@@ -14486,7 +14486,105 @@ pub(crate) mod tests {
             assist: None,
             camera: None,
             scope: None,
+        }
+    }
+
+    // Seated at the wheel or at a vehicle's gun she fires it: only a
+    // passenger of the scripts' helicopter has the trigger taken from her
+    // (review of 2026-12-25: every vehicle's guns had stopped).
+    #[test]
+    fn seated_at_the_wheel_or_a_gun_she_fires_the_vehicles_weapons() {
+        use m2_engine::weapons::Mounted;
+        let dt = 1.0 / 60.0;
+        let mut physics = ground();
+        let mut spec = crate::npc::tests::tank(m2_engine::tuning::VehicleTuning::default());
+        spec.kind = "car".into();
+        let mounted = |seat: &str, weapon| Mounted {
+            seat: m2_assets::name_hash(seat),
+            priority: 0,
+            weapon,
+            nodes: Vec::new(),
         };
+        spec.armed = vec![
+            mounted("seat_driver", gun(1, 50, false)),
+            mounted("seat_gunner", gun(2, 50, false)),
+        ];
+        spec.bomb_bay = Some(m2_engine::vehicle::BombBay {
+            at: Vec3::ZERO,
+            blast: None,
+            gap: 1.0,
+        });
+        assert!(!spec.cannon(), "its driver's gun is a mounted one");
+        let guns: Vec<_> = spec.armed.iter().map(|m| m.weapon.clone()).collect();
+        let id = physics.add_vehicle(&spec, Vec3::new(0.0, 0.1, 0.0), 0.0);
+        physics.step(dt);
+        let mut vehicles = vec![ParkedVehicle {
+            spec,
+            model: crate::npc::tests::empty_model(),
+            id: Some(id),
+            wrecked: false,
+            guid: None,
+            spot: None,
+            crew: Vec::new(),
+            turret: 0.0,
+            hijack_nodes: Vec::new(),
+            door_turns: Vec::new(),
+            gun: 0.0,
+            aims: Vec::new(),
+            rolled: 0.0,
+            fake_wheels: None,
+            fired: 0,
+            mg_fired: 0,
+            mount_fired: Vec::new(),
+            damage: 0.0,
+            hit: 0.0,
+            parts: None,
+            loose: Vec::new(),
+            debris_thrown: false,
+            gone: false,
+        }];
+        let mut player = Player::new(0.0, 0.0, 0.0, None);
+        player.driving = Some(0);
+        player.seated = true;
+        let mut people = People::default();
+        let arsenal = Arsenal::default();
+        // Rounds left in the driver's and the gunner's gun, and bombs let
+        // go, after a frame of `pulled` in armed seat `seat`.
+        let mut after = |seat: usize, pulled: Trigger| {
+            let mut combat = Combat {
+                seat,
+                ..Combat::default()
+            };
+            let mut field = Field {
+                physics: &mut physics,
+                player: &mut player,
+                people: &mut people,
+                vehicles: &mut vehicles,
+                arsenal: &arsenal,
+                explosives: &mut [],
+            };
+            let t = crate::game::trigger_allowed(field.player, false, false, pulled);
+            combat.step(&mut field, t, dt);
+            let left = |g: usize| vehicles[0].rounds_of(&guns[g]);
+            (left(0), left(1), combat.bombs_dropped)
+        };
+        let fire = Trigger {
+            fire: true,
+            ..Trigger::default()
+        };
+        let throw = Trigger {
+            throw: true,
+            ..Trigger::default()
+        };
+        assert_eq!(after(0, fire), (Some(49), Some(50), 0), "driving");
+        assert_eq!(after(1, fire), (Some(49), Some(49), 0), "at the gun");
+        assert_eq!(after(0, throw), (Some(49), Some(49), 1), "the bomb bay");
+    }
+
+    #[test]
+    fn the_gunner_seat_counts_its_guns_rounds_and_stops_when_dry() {
+        use m2_engine::tuning::VehicleTuning;
+        use m2_engine::weapons::Mounted;
         let gunner = m2_assets::name_hash("seat_gunner");
         let mounted = |seat, priority, weapon| Mounted {
             seat,
@@ -14628,6 +14726,8 @@ pub(crate) mod tests {
         assert_eq!(vehicles[0].rounds(), Some(2));
         let mut player = Player::new(0.0, 0.0, 0.0, None);
         player.driving = Some(0);
+        // Drawn at the controls (`Hijacks::update`), as she is in play.
+        player.seated = true;
         let mut people = People::default();
         let arsenal = Arsenal::default();
         let mut combat = Combat::default();
@@ -14657,6 +14757,7 @@ pub(crate) mod tests {
                 arsenal: &arsenal,
                 explosives: &mut [],
             };
+            let fire = crate::game::trigger_allowed(field.player, false, false, fire);
             combat.step(&mut field, fire, dt);
             flashes.append(&mut combat.game_fx);
             let sounds = combat.take_sounds();

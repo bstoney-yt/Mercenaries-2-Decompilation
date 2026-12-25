@@ -291,6 +291,77 @@ pub fn exit_point(spec: Option<&VehicleSpec>, place: Mat4, seated: Seated) -> Ve
     place.transform_point3(local)
 }
 
+/// Where the seat of `SeatLink` `Name` `name` is in the model: its
+/// hardpoint.
+pub fn seat_hardpoint(spec: &VehicleSpec, name: u32) -> Option<Mat4> {
+    let seats = spec.seating.as_ref()?;
+    let hardpoint = seats.seats[seats.seat(name)?].hardpoint?;
+    let node = spec.node_names.iter().position(|&n| n == hardpoint)?;
+    spec.rest.get(node).copied()
+}
+
+/// Which passenger one more rider is ([`Seated::Passenger`]) with `taken`
+/// seated already and the seat named `hers` kept for her: the one of the
+/// first free seat in link order, as the 360 seats them (inferred,
+/// [`m2_engine::seats::VehicleSeats::passenger_seat`]). With none free, the
+/// one that rule goes round to, shared, but not hers unless it is the only
+/// one (invented). `None` with no passenger's seat.
+pub fn next_passenger(spec: &VehicleSpec, taken: &[Seated], hers: Option<u32>) -> Option<usize> {
+    let seats = spec.seating.as_ref()?;
+    let index = |s: &Seated| match *s {
+        Seated::Driver => seats.driver(),
+        Seated::Passenger(k) => seats.passenger_seat(k),
+        Seated::Seat(name) => seats.seat(name),
+    };
+    let taken: Vec<usize> = taken.iter().filter_map(index).collect();
+    let hers = hers.and_then(|name| seats.seat(name));
+    // The passengers' seats in order, once each.
+    let first = seats.passenger_seat(0)?;
+    let mut cabin = vec![first];
+    cabin.extend(
+        (1..)
+            .map_while(|k| seats.passenger_seat(k))
+            .take_while(|&i| i != first),
+    );
+    let not_hers = |k: &usize| Some(cabin[k % cabin.len()]) != hers;
+    let riders = taken.iter().filter(|i| cabin.contains(i)).count();
+    (0..cabin.len())
+        .filter(not_hers)
+        .find(|&k| !taken.contains(&cabin[k]))
+        .or_else(|| (riders..riders + cabin.len()).find(not_hers))
+        .or(Some(riders))
+}
+
+/// The seat (its `SeatLink` `Name`) of the [`next_passenger`], none kept.
+pub fn next_passenger_seat(spec: &VehicleSpec, taken: &[Seated]) -> Option<u32> {
+    let seats = spec.seating.as_ref()?;
+    let seat = seats.passenger_seat(next_passenger(spec, taken, None)?)?;
+    Some(seats.seats[seat].name)
+}
+
+/// Whether someone at `her` (world space) is in reach of an entrance
+/// the seat named `seat` of a vehicle placed by `place` is got in through: an
+/// entrance's `UseDistance` and [`m2_engine::seats::SEARCH_PAD`], as the
+/// vehicles she gets into herself (0x82440F30).
+pub fn at_seat_entrance(spec: &VehicleSpec, place: Mat4, seat: u32, her: Vec3) -> bool {
+    let Some(seats) = spec.seating.as_ref() else {
+        return false;
+    };
+    let Some(seat) = seats.seat(seat) else {
+        return false;
+    };
+    seats.seats[seat]
+        .rows
+        .iter()
+        .filter(|r| r.can_enter)
+        .filter_map(|r| spec.entrances.iter().find(|(e, _)| e.name == r.link_name))
+        .filter(|(e, _)| !e.params.hijack_only && e.params.use_distance > 0.0)
+        .any(|(e, at)| {
+            place.transform_point3(*at).distance(her)
+                < e.params.use_distance + m2_engine::seats::SEARCH_PAD
+        })
+}
+
 /// A delivery's helicopter: the scripts' object and its pilot, its model
 /// and the sound bank its template names, if known.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -2268,7 +2339,7 @@ fn floor_under(physics: &Physics, was: Vec3, fall: f32) -> Option<f32> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     /// The `Supply Drop (...)` templates' `Health` (from samples).
     const SUPPLY_DROP_HP: f32 = 100.0;
 
@@ -2331,6 +2402,137 @@ mod tests {
     }
 
     use super::*;
+
+    /// A vehicle with a driver's seat (10) and three passengers' (11 to 13).
+    pub(crate) fn cabin_of_three() -> VehicleSpec {
+        use m2_engine::seats::{Seat, VehicleSeats};
+        let seat = |name: u32| Seat {
+            name,
+            hardpoint: Some(name),
+            driver: name == 10,
+            gunner: false,
+            hijackable: false,
+            player_use: true,
+            toss_speed: 0.0,
+            min_ditch_speed: 0.0,
+            rows: Vec::new(),
+            links: Vec::new(),
+            turret: None,
+            flags: Default::default(),
+            camera: None,
+        };
+        crate::npc::tests::tank(m2_engine::tuning::VehicleTuning::default()).with_seating(Some(
+            std::sync::Arc::new(VehicleSeats {
+                seats: (10..14).map(seat).collect(),
+                ..Default::default()
+            }),
+        ))
+    }
+
+    // Play of 2026-12-24: aboard the contact's helicopter she stood at its
+    // origin, inside its body, and could get in only near that.
+    #[test]
+    fn a_passenger_boards_by_the_doors_and_sits_in_the_seat() {
+        use m2_engine::seats::{Entrance, EntranceParams, EntranceToSeatRow, Seat, VehicleSeats};
+        let door = |name: u32, node: u32| Entrance {
+            name,
+            hardpoint: Some(node),
+            params: EntranceParams::default(),
+        };
+        let seat = |name: u32, driver: bool, node: u32, way: u32| Seat {
+            name,
+            hardpoint: Some(node),
+            driver,
+            gunner: false,
+            hijackable: false,
+            player_use: true,
+            toss_speed: 0.0,
+            min_ditch_speed: 0.0,
+            rows: vec![EntranceToSeatRow {
+                link_name: way,
+                can_enter: true,
+                can_exit: true,
+            }],
+            links: Vec::new(),
+            turret: None,
+            flags: Default::default(),
+            camera: None,
+        };
+        let mut spec = crate::npc::tests::tank(m2_engine::tuning::VehicleTuning::default());
+        // Nodes: the pilot's seat and door, the cabin's seat and door.
+        spec.node_names = vec![1, 2, 3, 4];
+        let (cabin, side) = (Vec3::new(-0.6, 0.8, 0.5), Vec3::new(-1.6, 0.0, 4.5));
+        spec.rest = [
+            Vec3::new(0.4, 0.8, 2.0),
+            Vec3::new(1.6, 0.0, 2.0),
+            cabin,
+            side,
+        ]
+        .map(Mat4::from_translation)
+        .to_vec();
+        let spec = spec.with_seating(Some(std::sync::Arc::new(VehicleSeats {
+            seats: vec![seat(10, true, 1, 20), seat(11, false, 3, 21)],
+            entrances: vec![door(20, 2), door(21, 4)],
+            ..Default::default()
+        })));
+        assert_eq!(next_passenger_seat(&spec, &[]), Some(11));
+        assert_eq!(
+            seat_hardpoint(&spec, 11),
+            Some(Mat4::from_translation(cabin))
+        );
+        let place = Mat4::from_translation(Vec3::new(50.0, 0.0, 0.0));
+        let near = |p: Vec3| at_seat_entrance(&spec, place, 11, place.transform_point3(p));
+        // By her own door, further than 4 m from its origin.
+        assert!(near(side + Vec3::new(-0.8, 0.0, 0.2)));
+        assert!(!near(Vec3::new(2.0, 0.0, 2.0)), "the pilot's door");
+        assert!(!near(side + Vec3::X * -2.5), "out of reach");
+    }
+
+    // One more passenger takes a seat nobody has, however those in it were
+    // seated.
+    #[test]
+    fn one_more_passenger_takes_a_free_seat() {
+        let spec = cabin_of_three();
+        let next = |taken: &[Seated]| next_passenger_seat(&spec, taken);
+        assert_eq!(next(&[Seated::Driver]), Some(11));
+        assert_eq!(next(&[Seated::Passenger(0)]), Some(12));
+        assert_eq!(next(&[Seated::Seat(11)]), Some(12), "seated by name");
+        assert_eq!(next(&[Seated::Passenger(1)]), Some(11), "the first left");
+        let full = [Seated::Seat(11), Seated::Seat(12), Seated::Seat(13)];
+        assert_eq!(next(&full), Some(11), "none free: round again");
+    }
+
+    // The seat kept for her is passed over, the others go round without it.
+    #[test]
+    fn riders_are_not_put_in_the_seat_kept_for_her() {
+        let spec = cabin_of_three();
+        let next = |taken: &[Seated]| next_passenger(&spec, taken, Some(12));
+        let p = Seated::Passenger;
+        assert_eq!(next(&[]), Some(0));
+        assert_eq!(next(&[p(0)]), Some(2), "seat 12 is hers");
+        assert_eq!(next(&[p(2)]), Some(0), "the first left");
+        // None free: shared with another rider, not with her.
+        let mut taken = vec![p(0), p(2)];
+        for _ in 0..6 {
+            let k = next(&taken).expect("a seat to share");
+            assert_ne!(k % 3, 1, "{taken:?}");
+            taken.push(p(k));
+        }
+    }
+
+    /// `copter`, a `spec`, in flight at the origin.
+    pub(crate) fn in_flight(copter: u32, spec: VehicleSpec) -> Flights {
+        let mut flights = Flights::default();
+        let it = Copter {
+            guid: copter,
+            pilot: 0,
+            model: Some(1),
+            bank: None,
+        };
+        flights.start(it, Vec::new(), Vec3::ZERO, Vec3::ZERO);
+        flights.specs.insert(1, spec);
+        flights
+    }
 
     // With no exit entrance known, riders get out beside the vehicle:
     // passengers on alternate sides, a pair a metre further back, turned
