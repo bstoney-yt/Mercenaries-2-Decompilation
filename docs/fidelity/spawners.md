@@ -310,8 +310,19 @@ From samples (`population.rs`): mode 1 is on 1,368 of 1,411 records; 0,
   scripts' table (the alpha's `Npc::squad` counts them); the placed
   squads have no `SquadSource`, so no spawner room changes.
 - No cap on soldiers (2026-12-15); they wake by their own `Distance`.
-- Path groups place `PathCount` people along the path (the 360's rule).
-- Traffic spawners still use field 56 as a reach (`Spawner::reach`).
+- Path groups place `PathCount` people along the path at once, at most
+  8, and are then used up (2026-12-25; until then the port made one).
+  Not done: `PathSpacing`, and a vehicle path group's `PathCount`.
+- Only spawners whose layer is in are live, nearest first where the pool
+  is short (the order is the port's own), and one that sent someone whose
+  model still loads has its one (2026-12-25,
+  [gaps/spawners-starved.md](gaps/spawners-starved.md)). The start test's
+  chance is rolled anew at each start.
+- Vehicle spawners share the pool and its caps with the people's, live
+  while their owner is awake; field 56 is only their leash (2026-12-25).
+  The invented 8 standing and 8 driving vehicles are gone. The log's
+  `spawner people` and `spawner vehicle` lines give, for each, how many it
+  keeps, asked for and had made, and why none is out.
 - Vehicle spawners (`m2-alpha` `traffic.rs`, 2026-12-24) keep one out each.
   One she takes is still its one, as `Spawner_OccupantGone` has it: held
   until past the leash (never for `TrafficSpawner`, nor `SpawnerType` 2 and

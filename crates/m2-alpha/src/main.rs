@@ -146,6 +146,7 @@ mod social;
 mod soldier_round_check;
 mod sound;
 mod spans;
+mod spawn_log;
 mod spray_check;
 mod startup;
 mod strikes;
