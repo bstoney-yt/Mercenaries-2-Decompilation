@@ -53,14 +53,19 @@ such a share, the wheel's real angles agree. **Inferred.**
 Picking one by which looks nearest would be fitting, not a finding. The drawn
 bars have the same question: ours turn by the wheel's angle.
 
-## The scale alone does not explain the pictures
+## The share reading alone does not explain the pictures
 
 Read by eye off the pictures, so rough: against the bike's own lean, the line
 through the mirrors tips about 15° in the original on a full push and about 3°
-in ours. The largest scale in question, 1 / 0.7, makes 3° about 4°. The frames
+in ours. The wheel's share for its angle, 1 / 0.7, makes 3° about 4°. The frames
 are not at the same moment of the push, which may be part of it.
 
-Another candidate is the **axis**. Ours turns the fork and bars about the
+That does not rule scale out. The stick reading would hold the clip at 45°
+where the wheel's angle has 18.9°, 2.4 times as far, and `SteerMaxVisualAngle`,
+which may set how far the bars are drawn turned, has no known value here. So
+the largest scale possible is not known.
+
+Another candidate, beside the scale, is the **axis**. Ours turns the fork and bars about the
 vertical through the axle. Seen from behind and above, bars turned by a small
 angle about an axis leaning back by the fork's rake tip by angle × sin(camera's
 downward pitch + rake), against angle × sin(pitch) about the vertical, and to
@@ -79,8 +84,9 @@ the log only (`crates/m2-alpha/src/bars.rs`):
   it, how far the clip has her hands turned there, and `SteerMaxVisualAngle`.
 - `bike data:` gives `SteerMaxVisualAngle` too.
 
-If the clip's hands and the bars differ in that line, her hands are off the
-grips whatever the scale: the clip's own reach is not in the notes.
+If the clip's hands and the bars differ in that line, they are apart as drawn
+now. That does not rule the scale out as the cause: the hands are read where
+the clip is held, so another scale would move them.
 
 ## Verification
 
@@ -91,8 +97,21 @@ above), `one_line_tells_what_her_hands_are_held_at`,
 
 **To settle it:** in the 360 program, find what writes the +0x84 that
 0x8229BC50 reads, and read `CarPhysTrack_*` for the bones, axis and
-`SteerMaxVisualAngle`. Or, in Xenia, record that +0x84 beside the wheel's angle
-on a full push: 0.33 is radians, 0.47 the share.
+`SteerMaxVisualAngle`. Or measure it in Xenia:
+
+1. Check the unit of the value taken for the front wheel's angle, since the
+   27.0 above is in doubt. Standing still on the Chopper, hold a full push until
+   it stops rising. By the mapped rule (0x821A020C) an angle ends at the lock,
+   0.7 rad (40°), and a share of the lock at 1.
+2. Riding, record +0x84 and that value at the same moments, through the push and
+   after letting go, and turn the value into radians by step 1.
+3. Compare the two at each moment, by size: equal, +0x84 is the wheel's angle;
+   the angle / 0.7, its share of the lock; another steady ratio, some other
+   scale (perhaps `SteerMaxVisualAngle`); at its end at once, before the wheel
+   has swung, the stick.
+
+One reading of +0x84 alone settles nothing: 0.47 on a full push from 21 km/h is
+the share if the wheel is at 18.9°, as ours, but the angle if it is at 27°.
 
 **Play check:** sit on the Chopper and a sport bike, steer fully left and right
 at about 20 and 50 km/h, and keep the lines starting `bike data:`,
