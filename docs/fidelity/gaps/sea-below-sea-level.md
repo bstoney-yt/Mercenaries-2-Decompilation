@@ -27,13 +27,19 @@ underpass**, because the grid's points there have not been read.
    it, and `sea_with_gaps` (`crates/m2-engine/src/stream.rs`) leaves the same
    cells out of the drawn sea. Unchanged: cells with any wet point, rivers
    and pools, the sea past the grid, and everything where the heights can't
-   be read.
+   be read. A boat asks at every point its floats sample (`float_water`,
+   `crates/m2-engine/src/physics.rs`), not once at its middle, as
+   `Boat_HighestWaterOnGrid` (0x82199D40) probes the water at each point of
+   each float's grid (recovered code, as recorded in flight.md): over the
+   edge of a dry cell only the floats that reach the sea hold it up.
 5. **Inferred**: that a cell is dry only when all four points are. In a cell
    with both, the 360's level runs between them, down towards -50; how it
    treats the dry points there is not recorded, so the sea keeps its level
    over the whole cell, and its edge is the cell's.
 6. **Verification**: tests `the_sea_is_only_where_the_water_heights_have_water`,
    `a_boat_floats_where_the_water_heights_have_the_sea`,
+   `a_boat_over_the_edge_of_a_dry_cell_floats_at_its_sea_end_only`,
+   `a_floats_grid_reads_the_sea_at_each_of_its_points`,
    `the_sea_is_drawn_once_everywhere_but_in_the_dry_cells`,
    `below_the_seas_level_she_swims_only_where_the_heights_have_water`.
 7. **Risk**: if the grid calls a cell dry that holds visible sea (a narrow

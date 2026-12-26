@@ -4343,14 +4343,14 @@ fn stand(v: &mut VehicleBody, bodies: &mut r::RigidBodySet, dt: f32) {
 
 /// Floats an intact boat on its four springs as the 360 code does
 /// ([`BoatFloat`]; 0x82199548, 0x8219A390 and 0x82199EA8) on the sea of
-/// still level `water` after `time` seconds (`None`: a still sea, for
-/// tests). Each spring eases toward the highest water it samples
-/// ([`float_water`]). Returns the share of
-/// its springs whose bottoms are under the water.
+/// still level `water` at each world (x, z), after `time` seconds
+/// (`None`: a still sea, for tests). Each spring eases toward the highest
+/// water it samples at its own points ([`float_water`]). Returns the
+/// share of its springs whose bottoms are under the water.
 fn float_hull(
     hull: &mut Hull,
     b: &mut r::RigidBody,
-    water: f32,
+    water: impl Fn(f32, f32) -> f32,
     time: Option<f32>,
     touched: bool,
     dt: f32,
@@ -4488,9 +4488,7 @@ fn float_hull(
     let mut deeps = 0.0;
     for (i, &(corner, lean, lift)) in hull.springs.iter().enumerate() {
         let bottom = (at + turn * corner.with_y(spring.start)).y - up.y * length;
-        let under = time.map_or(water, |t| {
-            float_water(&hull.springs, i, f.samples, at, turn, water, t)
-        });
+        let under = float_water(&hull.springs, i, f.samples, at, turn, &water, time);
         let stood = hull.wet[i].map_or(under, |w| ease(w, under, f.smoothing, dt));
         hull.wet[i] = Some(stood);
         let over = stood + lean * hull.lean + lift * hull.lift - bottom;
@@ -4548,21 +4546,24 @@ fn float_hull(
 }
 
 /// The water float `i` of `springs` ([`Hull`]) stands in, its boat at
-/// `at` turned `turn`, on the sea of still level `level` after `time`
-/// seconds, as `Boat_HighestWaterOnGrid` (0x82199D40, from 0x82199548)
-/// finds it: the highest [`crate::sea::surface`] over a grid of `samples`
+/// `at` turned `turn`, on the sea of still level `level` at each world
+/// (x, z), after `time` seconds (`None`: a still sea), as
+/// `Boat_HighestWaterOnGrid` (0x82199D40, from 0x82199548) finds it:
+/// the highest [`crate::sea::surface`] over a grid of `samples`
 /// points across and along, from the float inward, each step of the
 /// boat's own across and along a half of its beam or length over one
-/// fewer than the points (one point: the float's own place). Every
-/// probe is 100 m under the float, so none is refused as above the sea.
+/// fewer than the points (one point: the float's own place). The level is
+/// asked for at each point, as each probe there asks `Water_HeightAt`
+/// (0x821D15A0) for its own. Every probe is 100 m under the float, so
+/// none is refused as above the sea.
 fn float_water(
     springs: &[(Vec3, f32, f32); 4],
     i: usize,
     samples: (u32, u32),
     at: Vec3,
     turn: Quat,
-    level: f32,
-    time: f32,
+    level: impl Fn(f32, f32) -> f32,
+    time: Option<f32>,
 ) -> f32 {
     let corner = springs[i].0;
     let beam = springs[1].0.x - springs[0].0.x;
@@ -4588,7 +4589,8 @@ fn float_water(
     for a in 0..n {
         for c in 0..m {
             let p = origin + dx * a as f32 + dz * c as f32;
-            highest = highest.max(crate::sea::surface(level, p.x, p.z, time));
+            let still = level(p.x, p.z);
+            highest = highest.max(time.map_or(still, |t| crate::sea::surface(still, p.x, p.z, t)));
         }
     }
     highest
@@ -6142,7 +6144,18 @@ impl Physics {
         let Some(sea) = self.water else {
             return;
         };
+        // Where the water heights have no water ([`Self::sea_at`]) their own
+        // level for none, far under the sea's: each float asks at its own
+        // points ([`float_water`]), so a hull over the edge of a dry cell
+        // floats at one end only.
         let inland = self.inland.clone();
+        let water = |x: f32, z: f32| {
+            if inland.as_ref().is_some_and(|w| w.dry(x, z)) {
+                m2_assets::water::NO_WATER
+            } else {
+                sea
+            }
+        };
         let time = self.waves.then_some(self.time);
         for v in self.vehicles.iter_mut().flatten() {
             let held = v.held;
@@ -6169,12 +6182,6 @@ impl Physics {
             if v.wrecked {
                 continue;
             }
-            // Where the water heights have no water ([`Self::sea_at`]) their
-            // own level for none, far under the sea's.
-            let dry = inland
-                .as_ref()
-                .is_some_and(|w| w.dry(place.translation.x, place.translation.z));
-            let water = if dry { m2_assets::water::NO_WATER } else { sea };
             let wet = float_hull(hull, b, water, time, touched, dt);
             if wet == 0.0 {
                 continue;
@@ -12406,7 +12413,7 @@ mod tests {
         let mut heights = [0.0; 4];
         for (i, h) in heights.iter_mut().enumerate() {
             let p = at + turn * springs[i].0;
-            *h = float_water(&springs, i, (1, 1), at, turn, 0.0, t);
+            *h = float_water(&springs, i, (1, 1), at, turn, |_, _| 0.0, Some(t));
             assert_eq!(*h, crate::sea::surface(0.0, p.x, p.z, t));
         }
         // The floats stand in different water, not one height for all.
@@ -12418,7 +12425,7 @@ mod tests {
         // and reaches half the beam and half the length inward.
         let p = at + turn * springs[0].0;
         let own = crate::sea::surface(0.0, p.x, p.z, t);
-        let grid = float_water(&springs, 0, (3, 3), at, turn, 0.0, t);
+        let grid = float_water(&springs, 0, (3, 3), at, turn, |_, _| 0.0, Some(t));
         assert!(grid >= own);
         let far = at + turn * Vec3::new(0.0, 0.0, 0.0);
         let mut most = f32::MIN;
@@ -12430,6 +12437,44 @@ mod tests {
         }
         assert_eq!(grid, most);
         assert!(most >= crate::sea::surface(0.0, far.x, far.z, t));
+    }
+
+    // #1751: each point of a float's grid has its own level, the highest
+    // of them taken: a bow float over a dry place still stands in the sea
+    // its grid reaches aft.
+    #[test]
+    fn a_floats_grid_reads_the_sea_at_each_of_its_points() {
+        let springs = [
+            (Vec3::new(-1.0, 0.0, 3.0), 0.0, 0.0),
+            (Vec3::new(1.0, 0.0, 3.0), 0.0, 0.0),
+            (Vec3::new(-1.0, 0.0, -3.0), 0.0, 0.0),
+            (Vec3::new(1.0, 0.0, -3.0), 0.0, 0.0),
+        ];
+        // Dry from z 1 on: the floats' own places at z 3 and -3, the three
+        // points of a bow float's grid at 3, 1.5 and 0.
+        let level = |_: f32, z: f32| if z >= 1.0 { -50.0 } else { -36.0 };
+        let stands = |i: usize, along: u32| {
+            let grid = (1, along);
+            float_water(&springs, i, grid, Vec3::ZERO, Quat::IDENTITY, level, None)
+        };
+        assert_eq!(
+            [0, 1, 2, 3].map(|i| stands(i, 1)),
+            [-50.0, -50.0, -36.0, -36.0]
+        );
+        assert_eq!([0, 1, 2, 3].map(|i| stands(i, 2)), [-36.0; 4]);
+        assert_eq!([0, 1, 2, 3].map(|i| stands(i, 3)), [-36.0; 4]);
+        // With the waves, the sea's point still, its own wave on it.
+        let t = 2.5;
+        let waved = float_water(
+            &springs,
+            0,
+            (1, 3),
+            Vec3::ZERO,
+            Quat::IDENTITY,
+            level,
+            Some(t),
+        );
+        assert_eq!(waved, crate::sea::surface(-36.0, -1.0, 0.0, t));
     }
 
     // #1751: the sea is not where the water heights have none; past the
@@ -16623,6 +16668,73 @@ mod tests {
         let dry = run(Some(m2_assets::water::NO_WATER));
         assert!((-42.5..-39.0).contains(&dry.0), "{dry:?}");
         assert!(dry.1 < 0.01, "{dry:?}");
+    }
+
+    // #1751: a hull over the edge of a dry cell floats at the end over the
+    // sea and not at the other, whichever side its middle is on.
+    #[test]
+    fn a_boat_over_the_edge_of_a_dry_cell_floats_at_its_sea_end_only() {
+        const DRY: f32 = m2_assets::water::NO_WATER;
+        // The sea south of z 16, none north of it.
+        const EDGE: f32 = 16.0;
+        let run = |middle: f32, yaw: f32| {
+            let mut p = Physics::new();
+            p.waves = false;
+            p.set_water(-36.0);
+            p.set_inland(std::sync::Arc::new(m2_assets::water::WaterHeights {
+                columns: 2,
+                rows: 4,
+                cell: 32.0,
+                origin: [-16.0, -48.0],
+                heights: vec![-36.0, -36.0, -36.0, -36.0, DRY, DRY, DRY, DRY],
+                wet: Vec::new(),
+            }));
+            floor(&mut p, 1, 0.0, 0.0, -42.0, 90.0);
+            p.step(DT);
+            let id = p.add_vehicle(&boat(), Vec3::new(0.0, -36.3, EDGE + middle), yaw);
+            p.step(DT);
+            let m = p.vehicle_transform(id).unwrap();
+            let hull = p.vehicles[id.0].as_ref().unwrap().hull.as_ref().unwrap();
+            let mut wet = 0;
+            for (&(corner, ..), stood) in hull.springs.iter().zip(hull.wet) {
+                let z = m.transform_point3(corner).z;
+                let own = if z >= EDGE { DRY } else { -36.0 };
+                assert_eq!(
+                    stood,
+                    Some(own),
+                    "float at z {z}, middle {middle}, yaw {yaw}"
+                );
+                wet += usize::from(own != DRY);
+            }
+            assert_eq!(wet, 2, "middle {middle}, yaw {yaw}");
+            // Half a second on, its dry side hangs lower; the sea holds the
+            // other, so it is still in the water.
+            for _ in 0..30 {
+                p.step(DT);
+            }
+            let m = p.vehicle_transform(id).unwrap();
+            let (mut sea, mut dry) = (0.0, 0.0);
+            let hull = p.vehicles[id.0].as_ref().unwrap().hull.as_ref().unwrap();
+            for &(corner, ..) in &hull.springs {
+                let at = m.transform_point3(corner);
+                if at.z >= EDGE {
+                    dry += at.y * 0.5;
+                } else {
+                    sea += at.y * 0.5;
+                }
+            }
+            assert!(
+                sea > dry + 0.2,
+                "{sea} and {dry}, middle {middle}, yaw {yaw}"
+            );
+            assert!(p.boat_in_water(id).unwrap() > 0.5);
+        };
+        // Bow on, stern on and side on, its middle just either side.
+        for yaw in [0.0, std::f32::consts::PI, std::f32::consts::FRAC_PI_2] {
+            for middle in [-0.3, 0.3] {
+                run(middle, yaw);
+            }
+        }
     }
 
     #[test]
