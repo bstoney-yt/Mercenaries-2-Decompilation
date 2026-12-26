@@ -56,3 +56,35 @@ pub use texture::{
     BlendMode, DepthFade, DetailMap, Emissive, GroundFade, MaterialDesc, NormalMap, Reflection,
     Specular, TerrainLayer, TextureDesc, TextureFormat, generate_mips,
 };
+
+/// The size the world is drawn at in a window of `window` pixels: `asked`
+/// if the player chose one that fits the window whole, else the window's own
+/// (never a mix of the two, which nobody chose); times the render scale. Ours: the original's way with a
+/// size the screen doesn't take isn't read.
+pub fn world_size(window: (u32, u32), asked: Option<(u32, u32)>, scale: f32) -> (u32, u32) {
+    let (w, h) = asked
+        .filter(|&(w, h)| w <= window.0 && h <= window.1)
+        .unwrap_or(window);
+    let scaled = |n: u32| ((n as f32 * scale).round() as u32).max(1);
+    (scaled(w), scaled(h))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::world_size;
+
+    #[test]
+    fn the_world_is_drawn_at_the_size_asked_for_up_to_the_windows() {
+        let window = (1920, 1200);
+        assert_eq!(world_size(window, None, 1.0), window);
+        assert_eq!(world_size(window, Some((1280, 720)), 1.0), (1280, 720));
+        assert_eq!(world_size(window, Some((2560, 1440)), 1.0), window);
+        // Too large one way only: the window's own, not a mix.
+        let square = (1280, 1024);
+        assert_eq!(world_size(square, Some((1600, 900)), 1.0), square);
+        // The render scale takes its share of either.
+        assert_eq!(world_size(window, None, 0.5), (960, 600));
+        assert_eq!(world_size(window, Some((1280, 720)), 0.5), (640, 360));
+        assert_eq!(world_size((1, 1), Some((0, 0)), 0.25), (1, 1));
+    }
+}

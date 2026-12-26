@@ -99,6 +99,7 @@ mod held;
 mod held_watch;
 mod hero;
 mod hijack;
+mod hijack_camera;
 mod homing;
 mod input;
 mod jobs;
@@ -2679,6 +2680,13 @@ fn build_scene(
 /// reaches the longest).
 const AUTOPLAY_RETRIES: u32 = 8;
 
+/// The most tries at one contract that may end in her death, the first
+/// included: at the third the play ends there (the owner's rule for the
+/// nightly, 2026-12-26; a tooling limit, not the game's). Cancels by the
+/// scripts (a race's timer) don't count: only [`AUTOPLAY_RETRIES`] holds
+/// those. The play's time limit (`--mission-seconds`) ends it sooner.
+const AUTOPLAY_DEATH_TRIES: u32 = 3;
+
 /// How soon after her Retry the failed contract must be on again to count
 /// as the retry's doing (the nightly's `retry-failed` rule), seconds.
 const RETRY_BACK_SECONDS: f32 = 30.0;
@@ -2691,8 +2699,36 @@ const RETRY_HOLD_SECONDS: f32 = 120.0;
 /// retry save is kept for it, the fanfare lets a Retry retry (`allowed`,
 /// [`mission::MissionLink::fanfare_allows_retry`]: not a wager's) and she
 /// has retried fewer than [`AUTOPLAY_RETRIES`] times; otherwise Continue.
-fn retry_or_continue(kept: bool, allowed: bool, retries: u32) -> bool {
-    kept && allowed && retries < AUTOPLAY_RETRIES
+/// `deaths`: where her death cancelled it, the tries at this contract her
+/// deaths have ended, this one among them; at [`AUTOPLAY_DEATH_TRIES`] she
+/// has had them all.
+fn retry_or_continue(kept: bool, allowed: bool, retries: u32, deaths: Option<u32>) -> bool {
+    kept && allowed && retries < AUTOPLAY_RETRIES && !out_of_tries(deaths)
+}
+
+/// Whether her deaths have used up her tries at the contract (`deaths` as
+/// for [`retry_or_continue`]).
+fn out_of_tries(deaths: Option<u32>) -> bool {
+    deaths.is_some_and(|n| n >= AUTOPLAY_DEATH_TRIES)
+}
+
+/// The tries her deaths have ended, counted for one contract at a time.
+#[derive(Default)]
+struct DeathTries {
+    contract: Option<String>,
+    ended: u32,
+}
+
+impl DeathTries {
+    /// Her death ended a try at `contract`: how many have at it by now.
+    fn end_one(&mut self, contract: Option<&str>) -> u32 {
+        if self.contract.as_deref() != contract {
+            self.contract = contract.map(str::to_owned);
+            self.ended = 0;
+        }
+        self.ended += 1;
+        self.ended
+    }
 }
 
 /// Free roam: the island's vehicles, people and state layers are those
@@ -6579,6 +6615,10 @@ fn mission_for_screenshot(
     let (mut cancels_seen, mut continue_due): (u32, Option<u32>) = (0, None);
     // The fail fanfares she has answered with Retry.
     let mut retries = 0u32;
+    // Cancels her deaths made so far, the tries they ended at the contract
+    // she is on, and that count where the cancel to answer is one of them.
+    let (mut death_cancels, mut death_tries) = (0u32, DeathTries::default());
+    let mut cancel_deaths: Option<u32> = None;
     // Timed fanfares waiting, by HUD call, and the tick each was first seen.
     let mut timed_seen: std::collections::HashMap<u64, u32> = Default::default();
     let mut late_hud: Option<(ui::Hud, Config)> = None;
@@ -7527,7 +7567,7 @@ fn mission_for_screenshot(
             }
             h.tick(game, &mut hijack_input, tick);
             hijack_input.button(Action::Use, false);
-            h.place(game);
+            h.place(game, tick);
             h.seat(game, tick);
             hijack_t += tick;
             let on_foot = game
@@ -8479,14 +8519,31 @@ fn mission_for_screenshot(
         // scripts load the retry save taken as the contract started,
         // `Pg.LoadGame("retry")`, and it starts again), or Continue (the
         // contract is cancelled and goes back on offer, and she goes to
-        // take it again as a player would).
+        // take it again as a player would). Her deaths get fewer Retries
+        // than the scripts' own cancels, and once her tries are up she
+        // stops there ([`AUTOPLAY_DEATH_TRIES`]) rather than take the
+        // contract again from its offer.
         if auto.is_some() && link.contracts_cancelled() > cancels_seen {
             cancels_seen = link.contracts_cancelled();
             failed_contract = on_contract.as_ref().map(|(c, _)| c.clone());
+            let died = link.cancelled_by_death() > death_cancels;
+            death_cancels = link.cancelled_by_death();
+            if died {
+                cancel_deaths = Some(death_tries.end_one(failed_contract.as_deref()));
+            } else if continue_due.is_none() {
+                // One more cancel before she has answered a death's leaves
+                // it a death's.
+                cancel_deaths = None;
+            }
             continue_due = Some(i + (3.0 / tick).round() as u32);
             eprintln!(
-                "autoplay: contract cancelled ({cancels_seen} so far) after {:.1} s of play",
-                i as f32 * tick
+                "autoplay: contract cancelled ({cancels_seen} so far) after {:.1} s of play{}",
+                i as f32 * tick,
+                if died {
+                    ": by her death"
+                } else {
+                    ": by the scripts, not her death"
+                }
             );
         }
         if auto.is_some()
@@ -8495,7 +8552,7 @@ fn mission_for_screenshot(
         {
             continue_due = None;
             let allowed = link.fanfare_allows_retry(seq);
-            if retry_or_continue(link.has_retry(), allowed, retries) {
+            if retry_or_continue(link.has_retry(), allowed, retries, cancel_deaths) {
                 retries += 1;
                 eprintln!(
                     "autoplay: she takes Retry on the failed contract's fanfare (HUD call {seq}, retry {retries})"
@@ -8512,6 +8569,14 @@ fn mission_for_screenshot(
                     }
                 );
                 link.answer_fanfare(seq, false);
+                // m2-nightly reads this line (`stopped_by`, its tries.rs).
+                if out_of_tries(cancel_deaths) && play_done.is_none() {
+                    eprintln!(
+                        "autoplay: out of tries: her deaths ended {AUTOPLAY_DEATH_TRIES} tries at the contract, she stops after {:.1} s of play",
+                        i as f32 * tick
+                    );
+                    play_done = Some(i);
+                }
             }
         }
         // A timed fanfare the scripts wait on (an outpost contact's
@@ -9156,7 +9221,7 @@ fn hijack_for_screenshot(
         hijacks.tick(game, &mut input, tick);
         input.button(Action::Use, false);
         game.step(Intent::default(), tick);
-        hijacks.place(game);
+        hijacks.place(game, tick);
         hijacks.seat(game, tick);
         t += tick;
         if hud.game.is_some() {
@@ -16068,10 +16133,10 @@ impl App {
         event_loop: &ActiveEventLoop,
     ) -> anyhow::Result<(Arc<Window>, display::Display)> {
         let w = &self.config.window;
-        let monitor = event_loop.primary_monitor();
+        let monitor = display::first_monitor(event_loop);
         // Windowed, no larger than the monitor; fullscreen as the
         // settings keep it ([`display`]).
-        let (full, how) =
+        let (full, put) =
             display::fullscreen_for(monitor.clone(), w.mode, (w.width, w.height), w.refresh);
         let mut attributes = Window::default_attributes()
             .with_title("Mercenaries 2 (beta)")
@@ -16090,7 +16155,7 @@ impl App {
         }
         let window = Arc::new(event_loop.create_window(attributes)?);
         let mut display = display::Display::new(w);
-        eprintln!("{}", display.start(&window, &how));
+        eprintln!("{}", display.start(&*window, &put, w));
         Ok((window, display))
     }
 
@@ -16144,6 +16209,7 @@ impl App {
         eprintln!("adapter: {adapter:?}");
         warmup::start(&mut backend, false);
         backend.set_render_scale(w.render_scale);
+        backend.set_world_size(display.picture());
         backend.set_motion_blur(w.motion_blur);
         if !w.motion_blur {
             eprintln!("motion blur: off ([window] motion_blur in the settings)");
@@ -16639,6 +16705,11 @@ impl Running {
             errlog::exit(if ok { 0 } else { 1 });
         }
         self.keep_mouse();
+        // What the video screens have to say, while a menu is up.
+        self.hud.note = (self.hud.menu || self.flow.as_ref().is_some_and(flow::Flow::in_menus))
+            .then(|| self.display.note(now))
+            .flatten()
+            .map(str::to_owned);
         let vsync = config.window.vsync;
         let input = self.egui.take_egui_input(&self.window);
         let frame_dt = dt as f32;
@@ -17219,7 +17290,7 @@ impl Running {
     fn pause_settings(&self, config: &Config) -> pause::Settings {
         pause::Settings {
             profile: self.game.scene.hero.full_name().into(),
-            video: display::current(&self.window),
+            video: self.display.video(&*self.window),
             modes: display::modes(self.window.current_monitor().as_ref()),
             saves: pause_saves(self.game.scene.hero),
             ..config.menu_settings()
@@ -17229,11 +17300,13 @@ impl Running {
     /// The window as a video screen kept it (`menu`'s: the pause menu's
     /// or the front end's), into the settings: a size, or fullscreen at
     /// a mode.
-    fn keep_video(window: &Window, menu: &str, v: pause::Video, config: &mut Config) {
-        if v == display::current(window) {
+    fn keep_video(&mut self, menu: &str, v: pause::Video, config: &mut Config) {
+        if v == self.display.video(&*self.window) {
             return;
         }
-        let how = display::apply(window, v, &mut config.window);
+        let how = self
+            .display
+            .apply(&*self.window, menu, v, &mut config.window);
         eprintln!(
             "{menu}: video kept: {}, {}: {how}",
             v.resolution_text(),
@@ -17370,11 +17443,20 @@ impl Running {
         menu: &str,
         config: &mut Config,
     ) {
+        let vsync = config.window.vsync;
         config.keep_menu_settings(s);
+        // At once, from the front end too: only the pause menu's was.
+        if config.window.vsync != vsync {
+            self.backend.set_vsync(config.window.vsync);
+            eprintln!(
+                "{menu}: vertical sync {}",
+                if config.window.vsync { "on" } else { "off" }
+            );
+        }
         // The video screen's Resolution and Refresh Rate, as kept (only on
         // keeping: dropped changes leave the window be).
         if let Some(v) = video {
-            Self::keep_video(&self.window, menu, v, config);
+            self.keep_video(menu, v, config);
         }
         self.apply_options(config);
         config.save(menu);
@@ -17416,7 +17498,7 @@ impl Running {
         if let Some(s) = news.settings {
             self.keep_settings(&s, news.video, "front end", config);
         } else if let Some(v) = news.video {
-            Self::keep_video(&self.window, "front end", v, config);
+            self.keep_video("front end", v, config);
             config.save("front end");
         }
         if let Some(n) = news.delete {
@@ -17666,7 +17748,7 @@ impl Running {
             if let Some(s) = settings {
                 flow.settings(s);
             }
-            flow.window(display::current(&self.window));
+            flow.window(self.display.video(&*self.window));
             if let Ok(mut mixer) = self.audio.out.mixer.lock() {
                 flow.tick(self.mission.as_mut(), &mut mixer);
             }
@@ -17905,7 +17987,7 @@ impl Running {
             c.tick(&mut self.game, &mut self.backend, TICK.as_secs_f32());
         }
         if let Some(h) = &mut self.hijacks {
-            h.place(&mut self.game);
+            h.place(&mut self.game, TICK.as_secs_f32());
             h.seat(&mut self.game, TICK.as_secs_f32());
         }
         if let Some(m) = &mut self.mission {
@@ -18222,8 +18304,9 @@ impl ApplicationHandler for App {
                 state.pad.touch.resize(size.width, size.height);
                 state.display.resized(&state.window, size);
                 let (sw, sh) = state.backend.size();
+                let (ww, wh) = state.backend.world_size();
                 eprintln!(
-                    "display: resized: {}, swapchain {sw}x{sh}",
+                    "display: resized: {}, swapchain {sw}x{sh}, world drawn at {ww}x{wh}",
                     display::describe(&state.window)
                 );
             }
@@ -18384,10 +18467,22 @@ impl ApplicationHandler for App {
                 if (size.width, size.height) != state.backend.size() {
                     state.backend.resize(size.width, size.height);
                 }
+                // And the world at the resolution chosen, whatever window
+                // the window system gave for it.
+                state.backend.set_world_size(state.display.picture());
                 if let Err(e) = state.frame(&mut self.config, event_loop) {
                     self.fail(event_loop, e);
-                } else if let Some(line) = state.display.drawn(&state.window) {
-                    eprintln!("{line}");
+                } else {
+                    let line = state.display.drawn(&state.window);
+                    let settled = state.display.settled(
+                        &*state.window,
+                        state.backend.size(),
+                        state.backend.world_size(),
+                        Instant::now(),
+                    );
+                    for line in line.into_iter().chain(settled) {
+                        eprintln!("{line}");
+                    }
                 }
             }
             _ => {}
@@ -18790,17 +18885,47 @@ mod tests {
 
     #[test]
     fn autoplay_retries_a_failed_contract_only_with_a_retry_save_and_not_forever() {
-        assert!(retry_or_continue(true, true, 0));
-        assert!(retry_or_continue(true, true, AUTOPLAY_RETRIES - 1));
-        assert!(!retry_or_continue(true, true, AUTOPLAY_RETRIES));
+        assert!(retry_or_continue(true, true, 0, None));
+        assert!(retry_or_continue(true, true, AUTOPLAY_RETRIES - 1, None));
+        assert!(!retry_or_continue(true, true, AUTOPLAY_RETRIES, None));
         assert!(
-            !retry_or_continue(false, true, 0),
+            !retry_or_continue(false, true, 0, None),
             "no retry save: Continue"
         );
         assert!(
-            !retry_or_continue(true, false, 0),
+            !retry_or_continue(true, false, 0, None),
             "a wager's fanfare: Continue"
         );
+    }
+
+    // The owner's rule for the nightly (2026-12-26): three tries at a
+    // contract may end in her death; the scripts' own cancels keep the
+    // longer count, whatever her deaths before them.
+    #[test]
+    fn autoplay_has_three_tries_at_a_contract_when_she_dies() {
+        let mut tries = DeathTries::default();
+        let mut die = |c: &str, retries| {
+            let deaths = Some(tries.end_one(Some(c)));
+            (
+                retry_or_continue(true, true, retries, deaths),
+                out_of_tries(deaths),
+            )
+        };
+        assert_eq!(die("PmcCon001", 0), (true, false));
+        assert_eq!(die("PmcCon001", 1), (true, false));
+        assert_eq!(die("PmcCon001", 2), (false, true), "the third is the last");
+        // Another contract starts its own count.
+        assert_eq!(die("PmcCon002", 2), (true, false));
+        // A race's timer: up to the longer count, and never out of tries.
+        for retries in 0..AUTOPLAY_RETRIES {
+            assert!(retry_or_continue(true, true, retries, None));
+        }
+        assert!(!out_of_tries(None));
+        // The longer count holds her deaths too.
+        assert!(!retry_or_continue(true, true, AUTOPLAY_RETRIES, Some(1)));
+        // A wager offers no Retry, but her tries at it still run out.
+        assert!(!retry_or_continue(true, false, 0, Some(1)));
+        assert!(!out_of_tries(Some(1)));
     }
 
     #[test]

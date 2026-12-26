@@ -53,8 +53,8 @@ impl PilotWorld for Ground<'_> {
             .is_some()
     }
 
-    fn water(&mut self, _: Vec3) -> Option<f32> {
-        self.physics.water()
+    fn water(&mut self, at: Vec3) -> Option<f32> {
+        self.physics.sea_at(at.x, at.z)
     }
 }
 

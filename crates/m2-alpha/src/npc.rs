@@ -2160,6 +2160,11 @@ pub struct Npc {
     /// stay there, turning and firing, until the spawner stops and asks
     /// them out (`Spawner_EjectHeldRider` 0x822424B0).
     pub seat: Option<m2_engine::spawner_look::Seat>,
+    /// Whose seat that is: the spawner's owner.
+    seat_of: Option<u32>,
+    /// The emplaced gun they sit at, alive ([`crate::placed::Placed`]
+    /// keeps it).
+    pub at_gun: Option<u32>,
     /// Knocked down and limp: seconds the body has lain still, and
     /// seconds it has been limp ([`LIMP_STILL`], [`LIMP_LONGEST`]).
     limp: LimpTimers,
@@ -2700,6 +2705,8 @@ impl Npc {
             launch: None,
             rise: false,
             seat: None,
+            seat_of: None,
+            at_gun: None,
             limp: LimpTimers::default(),
             last_hit: None,
             dying: None,
@@ -2991,7 +2998,10 @@ impl Npc {
         }
         let at = self.character.position;
         let Some(water) = physics.water_at(at.x, at.z) else {
-            self.swim = None;
+            // Swum past the water's edge: back to their standing shape.
+            if let Some(s) = self.swim.take() {
+                self.character.height = s.stand;
+            }
             return false;
         };
         let (depth, ground) = depth_under(physics, at, water);
@@ -4254,6 +4264,13 @@ impl Npc {
         let v = self.character.velocity;
         let speed = Vec2::new(v.x, v.z).length();
         self.lean.step(dt, speed, turned, self.rig.aim.is_some());
+    }
+
+    /// The entity whose seat their spawner put them in, while they are
+    /// alive and in it.
+    pub fn sits_in(&self) -> Option<u32> {
+        self.seat_of
+            .filter(|_| self.alive && self.down.is_none() && self.seat.is_some())
     }
 
     /// The way his feet point: his model turns to it.
@@ -7169,6 +7186,9 @@ pub struct People {
     /// model has loaded without one of that name (the 360's start fails);
     /// absent while the port can't tell.
     pub hardpoints: HashMap<(u32, u32), Option<(Vec3, Quat)>>,
+    /// The emplaced gun she mans: its spawner sends nobody into the seat
+    /// she is in.
+    pub her_gun: Option<u32>,
     /// The owners of the spawners that sent someone since last taken, for
     /// `DangerousBuilding.OccupiedBuildingSpawnCallback`
     /// (`m2_game::mission::Mission::spawner_sent`).
@@ -9750,6 +9770,33 @@ impl People {
         true
     }
 
+    /// A gunner of template `template` killed on an emplaced gun: his body
+    /// goes down where he sat, `at`, facing `facing`, in his looks. Ours in
+    /// how it falls (limp at once); that a dead rider leaves the seat is
+    /// the 360's (0x822A5D98). His death is told apart
+    /// ([`crate::scene::Scene::gunners_killed`]).
+    /// A foe counts as a soldier here ([`put_out`](Self::put_out)), but his is
+    /// no death of [`take_deaths`](Self::take_deaths): one killed in a seat
+    /// leaves no pickup ([`crate::drops`], from the game's `Soldier` script).
+    pub(crate) fn fall_dead(
+        &mut self,
+        template: &str,
+        model: Option<u32>,
+        outfit: Vec<bool>,
+        at: Vec3,
+        facing: f32,
+    ) -> bool {
+        let made = self.put_out(template, model, Some(outfit), at, at);
+        if let Some(n) = self.npcs.last_mut().filter(|_| made) {
+            n.facing = facing;
+            n.hurt(n.hp + 1.0, Vec3::ZERO);
+            n.killed_by_her = false;
+            n.hurt_by_her = false;
+            n.died = false;
+        }
+        made
+    }
+
     /// Template `template`'s own model `model` won't do (it didn't load,
     /// or the clips don't fit its skeleton): its soldiers stand as their
     /// name's role instead, the rest not at all.
@@ -11984,6 +12031,13 @@ impl People {
                 running[k] += 1;
                 self.live_kind.insert(id, k);
             }
+            // She is in the seat it fills: it waits until she is out of it
+            // (inferred: the 360's seat holds one rider; what its spawner
+            // does meanwhile isn't traced).
+            if rules.attached && self.her_gun == Some(self.owner_of(id)) {
+                self.log_stands(s, "she is in its seat");
+                continue;
+            }
             // Its look sent one that is still to come in (their model
             // loading, or she not yet within their `Distance`): on the 360
             // they are made there and then, so it has its one. Looked at
@@ -12562,6 +12616,13 @@ impl People {
             if listed && !target && !sent && slept.is_none() && !self.ready.contains(&s.entity) {
                 continue;
             }
+            // Nor into the seat she is in ([`People::refill`]).
+            if listed
+                && s.rules.is_some_and(|r| r.attached)
+                && self.her_gun == Some(self.owner_of(s.entity))
+            {
+                continue;
+            }
             let walks = is_walker(s.entity);
             if walks && walker_room == 0 && !target && !sent {
                 continue;
@@ -12794,6 +12855,7 @@ impl People {
                     .map_or(rules.kind, |slot| slot.kind);
                 npc.seat =
                     m2_engine::spawner_look::seated(spawner_list(&rules, s.path_count), kind, at);
+                npc.seat_of = npc.seat.map(|_| self.owner_of(s.entity));
                 if let Some(seat) = &npc.seat {
                     npc.character.position = seat.place();
                     eprintln!(
@@ -14228,6 +14290,70 @@ pub(crate) mod tests {
         for e in [9, 10] {
             assert!(one(&people, e).is_none_or(|(_, s)| s.is_none()), "{e}");
         }
+    }
+
+    // A gun whose own spawner seats a soldier at it (`Emplaced MG DB`
+    // 0xd0686 in the play of 2026-12-24): not offered to her while he
+    // lives, hers once he is dead; and nobody is sent into her lap.
+    #[test]
+    fn a_gun_a_spawner_seats_a_soldier_at_is_his_until_he_dies() {
+        use crate::placed::{MAN_REACH, Placed};
+        let mut physics = ground();
+        let mut people = People::default();
+        people.add_kind(kind("VZ Soldier", true));
+        let mut s = sends(9, 40.0, 0);
+        if let Some(r) = &mut s.rules {
+            r.attached = true;
+            r.looks.free_standing = false;
+            r.looks.hardpoint = 0x3a7f_35d1;
+        }
+        // The spawner's record on the gun, entity 7.
+        people.spawner_slots.insert(
+            9,
+            SpawnerSlot {
+                owner: 7,
+                group: 0,
+                state: 1,
+                chance_not_active: 0,
+                kind: 0,
+                name: 0,
+                template: false,
+            },
+        );
+        let at = Vec3::new(40.0, 0.0, 0.0);
+        let seat = Some((at - Vec3::Z * 0.85, Quat::IDENTITY));
+        people.hardpoints.insert((7, 0x3a7f_35d1), seat);
+        let mut props = crate::props::Props::default();
+        props.show_loose_for_test(&mut physics, 7, at);
+        let mut placed = Placed::default();
+        placed.stand_gun_for_test(7);
+        let spawns = [s];
+        let dt = 1.0 / 30.0;
+        let mut run = |people: &mut People, placed: &mut Placed, seconds: f32| {
+            for _ in 0..(seconds / dt) as usize {
+                people.update(&mut physics, &spawns, Vec3::ZERO, None, dt);
+                placed.keep_taken(&[], people);
+            }
+            placed
+                .emplacement_for(&props, at, at, MAN_REACH, MAN_REACH, |_| true)
+                .is_some()
+        };
+        assert!(!run(&mut people, &mut placed, 5.0), "he is at it");
+        assert_eq!(people.npcs[0].at_gun, Some(7));
+        assert!(people.npcs[0].hurt(1000.0, Vec3::ZERO));
+        assert!(run(&mut people, &mut placed, 0.05), "free: he is dead");
+        assert_eq!(people.npcs[0].at_gun, None);
+        // She takes it: well past the cycle nobody comes.
+        people.her_gun = Some(7);
+        run(&mut people, &mut placed, 10.0);
+        assert!(people.npcs.iter().all(|n| !n.alive));
+        // She is off it: the next one comes, and it is his.
+        people.her_gun = None;
+        assert!(!run(&mut people, &mut placed, 10.0));
+        // Asked out of the seat, he leaves it free.
+        people.stop_spawner(9);
+        placed.keep_taken(&[], &mut people);
+        assert!(placed.taken.is_empty());
     }
 
     #[test]
@@ -18210,6 +18336,36 @@ pub(crate) mod tests {
         people.set_hostile(Default::default());
         assert!(people.put_out("VZ Heavy", Some(1), None, door, her));
         assert!(!people.npcs[1].soldier && people.npcs[1].flees());
+    }
+
+    #[test]
+    fn a_dead_gunners_body_lies_by_his_gun() {
+        let mut people = People::default();
+        people.add_kind(kind("VZ Soldier", true));
+        let at = Vec3::new(2.0, 1.0, 0.0);
+        assert!(people.fall_dead("VZ Soldier", Some(1), vec![true], at, 0.5));
+        let n = &people.npcs[0];
+        assert!(!n.alive && !n.killed_by_her && n.spawn.is_none());
+        assert_eq!(n.character.position, at);
+        assert!(people.all_killed().is_empty());
+    }
+
+    // A foe put out of a seat is an armed soldier (`put_out`). A gunner
+    // killed at his gun goes through it too, but only his body is left: no
+    // soldier who died on foot, who leaves a pickup, and none of the living.
+    #[test]
+    fn a_foe_gunner_killed_at_his_gun_leaves_only_his_body() {
+        let mut people = People::default();
+        people.add_kind(kind("VZ Soldier", true));
+        people.kinds[0].gun = Some(rifle());
+        people.set_hostile(["Vza"].into_iter().collect());
+        let at = Vec3::new(2.0, 1.0, 0.0);
+        assert!(people.fall_dead("VZ Soldier", Some(1), vec![true], at, 0.5));
+        assert_eq!(people.npcs.len(), 1);
+        let n = &people.npcs[0];
+        assert!(!n.alive && !n.flees() && !n.alert);
+        assert!(arsenal().in_persons_hand(n).is_none());
+        assert!(people.take_deaths().is_empty());
     }
 
     /// A wall `half` metres either way along x, 3 m high, at z.

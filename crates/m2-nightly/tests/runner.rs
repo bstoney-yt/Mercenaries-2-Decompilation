@@ -99,6 +99,37 @@ fn an_alarm_leaves_the_pass_and_a_hung_quit_is_stopped_early() {
 }
 
 #[test]
+fn the_files_say_how_each_contract_ended() {
+    let cfg = config("tries", &["FakePass", "FakeDies", "FakePanic"]);
+    run_night(&cfg).expect("night");
+    let read = |p: PathBuf| -> serde_json::Value {
+        serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap()
+    };
+    let night = read(cfg.out.join("night.json"));
+    for (i, (id, completed, ended, deaths, retries, stopped)) in [
+        ("FakePass", true, "finished-first-try", 0, 0, "completed"),
+        ("FakeDies", true, "finished-after-dying", 1, 1, "completed"),
+        ("FakePanic", false, "never-finished", 0, 0, "panic"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for r in [
+            &night["results"][i],
+            &read(cfg.out.join(id).join("result.json")),
+        ] {
+            assert_eq!(r["contract"], id);
+            assert_eq!(r["completed"], completed, "{id}");
+            assert_eq!(r["how_ended"], ended, "{id}");
+            assert_eq!(r["deaths"], deaths, "{id}");
+            assert_eq!(r["retries"], retries, "{id}");
+            assert_eq!(r["stopped_by"], stopped, "{id}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(cfg.out.parent().unwrap());
+}
+
+#[test]
 fn a_held_lock_skips_the_night_at_its_deadline() {
     let mut cfg = config("held", &["FakePass"]);
     std::fs::create_dir_all(cfg.lock.parent().unwrap()).unwrap();

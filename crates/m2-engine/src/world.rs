@@ -628,6 +628,25 @@ impl Templates {
         self.by_name.get(&member_stem(name).to_ascii_lowercase())
     }
 
+    /// Whether template `id` is an emplaced gun: it has the
+    /// `Emplacedweapon` label (from samples, PC data 2026-10-10).
+    pub fn emplaced(&self, id: u32) -> bool {
+        self.leavings
+            .labels
+            .get(&id)
+            .is_some_and(|l| l.contains(&name_hash("Emplacedweapon")))
+    }
+
+    /// [`emplaced`](Self::emplaced) for a gun to be put up as a prop: one
+    /// no vehicle physics drives and no person's body walks, whatever AI
+    /// its template carries (a crewed one's may: inferred).
+    fn emplaced_prop(&self, id: u32) -> bool {
+        self.emplaced(id)
+            && self
+                .by_id(id)
+                .is_some_and(|(_, t)| t.vehicle.is_none() && !t.human)
+    }
+
     /// How an entity named `name` (its template's name and an id), an
     /// instance of template `parent`, moves on its own: its name's
     /// template's motion, else its parent's.
@@ -784,7 +803,8 @@ impl Templates {
         let (_, info) = self.by_id(id)?;
         let model = info
             .model
-            .filter(|_| info.vehicle.is_none() && !info.person && !info.human)?;
+            .filter(|_| info.vehicle.is_none() && !info.human)
+            .filter(|_| !info.person || self.emplaced(id))?;
         Some(ObjectPlacement {
             entity,
             model,
@@ -1785,6 +1805,12 @@ fn engine_banks(db: &Layer<'_>) -> HashMap<u32, u32> {
 /// leave to the game.
 const NOT_PROPS: [&str; 5] = ["Ai", "AiPatrol", "Rider", "_TankPhysics", "PopulationFlow"];
 
+/// Of [`NOT_PROPS`], those a crewed emplaced gun may carry and still be a
+/// thing that stands there. From the 360 code: the layer loader makes each
+/// entity once with its template's physics (0x823E6AB8 -> 0x82408C30), its
+/// other components on top; a crew or a mind takes no body from it.
+const CREW: [&str; 3] = ["Ai", "AiPatrol", "Rider"];
+
 /// The scripts keep what they don't need yet about 40 km under the island:
 /// below this height it isn't placed.
 const HIDDEN_BELOW: f32 = -1000.0;
@@ -1818,6 +1844,16 @@ const NOT_TEMPLATES: [&str; 15] = [
     "AtmosphereBase",
     "LandingZone",
 ];
+
+/// Whether an entity named `stem` or its template `id` is an emplaced gun
+/// going by its name (`Emplaced ZU23 (Driver)`): for the log only.
+fn is_emplaced_name(templates: &Templates, stem: &str, id: u32) -> bool {
+    let named = |n: &str| {
+        n.get(..9)
+            .is_some_and(|s| s.eq_ignore_ascii_case("emplaced "))
+    };
+    named(stem) || templates.by_id(id).is_some_and(|(n, _)| named(n))
+}
 
 /// Whether a state layer's entity with component `c` (one of
 /// [`NOT_TEMPLATES`] or [`NOT_PROPS`]) is left out of its models for it:
@@ -2046,6 +2082,11 @@ pub struct WorldIndex {
     /// what stands while the layer is in, such as a mission's gates.
     /// Vehicles and people are left out (the alpha places those itself).
     pub state_objects: HashMap<u32, ObjectPlacement>,
+    /// What became of each emplaced gun of the state layers that is not
+    /// simply one of [`state_objects`](Self::state_objects), by entity, in
+    /// words for the log: left out and why, a vehicle, or put up though it
+    /// has a crew's components.
+    pub emplaced_notes: HashMap<u32, String>,
     /// Vehicles the state layers place, by entity, with the template each
     /// is an instance of: what a renamed entity's name
     /// (`VzaCon001_StartingBoat`) no longer says.
@@ -2823,7 +2864,8 @@ impl WorldIndex {
                 // of the layer's, not a person standing in for it.
                 let vehicle = templates
                     .by_id(p.parent)
-                    .is_some_and(|(_, t)| t.vehicle.is_some());
+                    .is_some_and(|(_, t)| t.vehicle.is_some())
+                    || templates.emplaced_prop(p.parent);
                 if component != "PopulationSimpleSpawner" && vehicle {
                     continue;
                 }
@@ -2901,6 +2943,7 @@ impl WorldIndex {
                 !seen.contains(*id)
                     && p.position[1] > HIDDEN_BELOW
                     && templates.by_id(p.parent).is_some_and(|(_, t)| t.person)
+                    && !templates.emplaced_prop(p.parent)
             })
             .map(|(&id, p)| (id, p))
             .collect();
@@ -3310,7 +3353,8 @@ impl WorldIndex {
     /// A state layer's models: by `ModelName`, by a name that is a model,
     /// or by a template with a model and no physics (not a vehicle).
     /// People, vehicles and what the scripts keep far under the island
-    /// are left out.
+    /// are left out. An emplaced gun stands whatever crew or AI it has
+    /// ([`CREW`]).
     fn add_state_objects(&mut self, layer: &Layer<'_>, assets: &Assets) {
         let placements = layer.placements();
         let models = layer.hashes("ModelName");
@@ -3326,27 +3370,47 @@ impl WorldIndex {
             .into_iter()
             .map(|(entity, _)| entity)
             .collect();
-        let not_props: HashSet<u32> = NOT_TEMPLATES
-            .iter()
-            .chain(&NOT_PROPS)
-            .filter_map(|c| layer.component(c).map(|r| (*c, r)))
-            .flat_map(|(c, r)| {
-                r.records()
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(move |(entity, _)| (c, entity))
-            })
-            .filter(|&(c, entity)| leaves_out(c, destructible.contains(&entity)))
-            .map(|(_, entity)| entity)
-            .collect();
+        // What leaves each entity out, the crew's components last.
+        let mut not_props: HashMap<u32, Vec<&str>> = HashMap::new();
+        for c in NOT_TEMPLATES.iter().chain(&NOT_PROPS) {
+            let records = layer.component(c).and_then(|r| r.records());
+            for (entity, _) in records.unwrap_or_default() {
+                if leaves_out(c, destructible.contains(&entity)) {
+                    let why = not_props.entry(entity).or_default();
+                    if !why.contains(c) {
+                        why.push(c);
+                    }
+                }
+            }
+        }
         // In entity order (see `add_layer`).
         let mut placed: Vec<(&u32, &m2_assets::layer::Placement)> = placements.iter().collect();
         placed.sort_unstable_by_key(|&(e, _)| *e);
         for (&entity, p) in placed {
-            if not_props.contains(&entity) || p.position[1] < HIDDEN_BELOW {
+            let stem = names.get(&entity).map_or("", |n| member_stem(n));
+            let own = not_props.get(&entity).map_or(&[][..], Vec::as_slice);
+            // The template its name says, else its own, as the model's is
+            // found below.
+            let id = assets.templates.id(stem).unwrap_or(p.parent);
+            let gun = assets.templates.emplaced_prop(id);
+            // For the log, by name too: a gun without the label.
+            let told =
+                assets.templates.emplaced(id) || is_emplaced_name(&assets.templates, stem, id);
+            let mut note = |what: String| {
+                if told {
+                    self.emplaced_notes
+                        .insert(entity, format!("{stem:?}: {what}"));
+                }
+            };
+            if p.position[1] < HIDDEN_BELOW {
                 continue;
             }
-            let stem = names.get(&entity).map_or("", |n| member_stem(n));
+            if own.iter().any(|c| !(gun && CREW.contains(c))) {
+                note(format!(
+                    "left out: it has {own:?}, emplaced gun's label {gun}"
+                ));
+                continue;
+            }
             // One whose template drives is the state layer's vehicle
             // (`add_state_vehicles`), not also a prop: the 360's layer loader
             // makes each entity once, with its template's physics
@@ -3355,9 +3419,10 @@ impl WorldIndex {
             // no static of its model. q769: Fuel Trailer 0x94b0f, named by its
             // model (`_oc_veh_semi_fueltrailer`), stood as a prop's static
             // and a vehicle's body at once and touched itself.
-            if entity_template(&assets.templates, stem, p.parent)
-                .is_some_and(|(_, t)| t.vehicle.is_some())
+            if let Some((_, t)) = entity_template(&assets.templates, stem, p.parent)
+                && let Some(kind) = t.vehicle
             {
+                note(format!("a vehicle ({kind:?}), model {:08x?}", t.model));
                 continue;
             }
             // A prop's template: one with a model, that neither drives
@@ -3366,9 +3431,9 @@ impl WorldIndex {
                 &TemplateInfo {
                     model: Some(m),
                     vehicle: None,
-                    person: false,
+                    person,
                     ..
-                } => Some(m),
+                } => (!person || gun).then_some(m),
                 _ => None,
             };
             let model = models.get(&entity).copied().or_else(|| {
@@ -3383,6 +3448,16 @@ impl WorldIndex {
                     None => assets.templates.by_id(p.parent).and_then(|(_, t)| prop(t)),
                 }
             });
+            if model.is_none() {
+                note(format!(
+                    "left out: no model (template {id:08x}: {:?})",
+                    assets.templates.by_id(id)
+                ));
+            } else if !own.is_empty() {
+                note(format!("put up, with {own:?} of its own"));
+            } else if assets.templates.by_id(id).is_some_and(|(_, t)| t.person) {
+                note("put up, its template with AI".to_owned());
+            }
             if let Some(model) = model {
                 let ruined = &assets.templates.ruined;
                 if ruined.contains(&p.parent)
@@ -4549,6 +4624,143 @@ mod tests {
         assert!(!left_out("PopulationSimpleSpawner"));
         assert!(left_out("Ai"));
         assert!(left_out("PopulationDensity"));
+    }
+
+    /// A state layer placing entities `placed` (id, name, template), each
+    /// of `components` with a record for the entities listed; made-up data.
+    fn state_layer<R>(
+        placed: &[(u32, &str, u32)],
+        components: &[(&str, &[u32])],
+        f: impl FnOnce(&Layer<'_>) -> R,
+    ) -> R {
+        use m2_assets::layer::Component;
+        let mut names = Vec::new();
+        let mut transforms = Vec::new();
+        for &(id, name, template) in placed {
+            names.extend(id.to_le_bytes());
+            names.extend(name.as_bytes());
+            names.extend([0, 0]);
+            transforms.extend(id.to_le_bytes());
+            for v in [5.0f32, 6.0, 7.0, 0.0, 0.0, 0.0, 0.0, 1.0] {
+                transforms.extend(v.to_le_bytes());
+            }
+            transforms.extend(template.to_le_bytes());
+            transforms.extend([0, 0]);
+        }
+        let records: Vec<(&str, u32, Vec<u8>)> = components
+            .iter()
+            .map(|&(c, ids)| {
+                let data = ids.iter().flat_map(|e| [*e, 0]).flat_map(u32::to_le_bytes);
+                (c, ids.len() as u32, data.collect())
+            })
+            .collect();
+        let n = placed.len() as u32;
+        let table = [("Name", n, names), ("Transform", n, transforms)]
+            .into_iter()
+            .chain(records)
+            .collect::<Vec<_>>();
+        f(&Layer {
+            header: [0; 2],
+            enums: &[],
+            components: table
+                .iter()
+                .map(|(name, count, data)| Component {
+                    name,
+                    hash: name_hash(name),
+                    version: 1,
+                    count: *count,
+                    flags: 0,
+                    record_size: 0,
+                    fields: Vec::new(),
+                    data,
+                    grouped: false,
+                })
+                .collect(),
+            flgt: 0,
+            flags: &[],
+            uniq: &[],
+        })
+    }
+
+    /// Assets whose templates are an emplaced gun (its template with AI, as
+    /// a crewed one's may be), a soldier and a crate.
+    fn gun_assets() -> Assets {
+        let mut templates = Templates::default();
+        for (id, name, person, human) in [
+            (0x8000_0001, "Emplaced Gun (Driver)", true, false),
+            (0x8000_0002, "Soldier", true, true),
+            (0x8000_0003, "Crate", false, false),
+            (0x8000_0004, "Emplaced Thing", false, false),
+        ] {
+            let t = TemplateInfo {
+                model: (id != 0x8000_0004).then_some(id & 0xff),
+                vehicle: None,
+                engine: None,
+                person,
+                human,
+            };
+            templates.names.insert(id, name.to_owned());
+            templates.infos.insert(id, t);
+            templates.by_name.insert(name.to_ascii_lowercase(), t);
+        }
+        templates
+            .leavings
+            .labels
+            .insert(0x8000_0001, vec![name_hash("Emplacedweapon")]);
+        Assets {
+            models: HashSet::new(),
+            any: HashSet::new(),
+            types: HashMap::new(),
+            templates,
+        }
+    }
+
+    // OilCon002's `Emplaced ZU23 (Driver)` had its marker over an empty
+    // ring (play of 2026-12-24): a gun with a crew or AI of its own was
+    // taken for a person and stood nowhere. That its own records are these
+    // is inferred, not read.
+    #[test]
+    fn a_crewed_emplaced_gun_stands_and_is_no_person() {
+        let assets = gun_assets();
+        let placed = [
+            (10, "Emplaced Gun (Driver) 0x0000000a", 0x8000_0001),
+            (11, "renamed_gun", 0x8000_0001),
+            (12, "Soldier 0x0000000c", 0x8000_0002),
+            (13, "Crate 0x0000000d", 0x8000_0003),
+            (14, "Crate 0x0000000e", 0x8000_0003),
+            (15, "Emplaced Thing 0x0000000f", 0x8000_0004),
+            (16, "Emplaced Gun (Driver) 0x00000010", 0x8000_0001),
+        ];
+        let own: [(&str, &[u32]); 3] = [
+            ("Rider", &[10, 14]),
+            ("Ai", &[10, 12]),
+            ("PopulationFlow", &[16]),
+        ];
+        let w = state_layer(&placed, &own, |layer| {
+            let mut w = WorldIndex::default();
+            w.add_state_objects(layer, &assets);
+            w.add_people(layer, 1, &mut Routes::default(), false, &assets.templates);
+            w
+        });
+        let mut up: Vec<u32> = w.state_objects.keys().copied().collect();
+        up.sort_unstable();
+        // The guns and the plain crate; not the soldier, nor any other
+        // thing with a crew's records.
+        assert_eq!(up, [10, 11, 13]);
+        assert_eq!(w.state_objects[&10].model, 1);
+        let people: Vec<u32> = w.spawns.iter().map(|s| s.entity).collect();
+        assert_eq!(people, [12]);
+        // The log says what became of each gun but the plain ones.
+        assert!(w.emplaced_notes[&10].contains("put up, with"));
+        assert!(w.emplaced_notes[&15].contains("no model"));
+        assert!(w.emplaced_notes[&16].contains("PopulationFlow"));
+        assert!(!w.emplaced_notes.contains_key(&13));
+        // One the scripts make stands too.
+        let made = |name: &str| {
+            let db = &assets.templates;
+            db.scripted_prop(99, name, Vec3::ZERO, 0.0).is_some()
+        };
+        assert!(made("Emplaced Gun (Driver)") && !made("Soldier"));
     }
 
     #[test]

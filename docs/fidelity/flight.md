@@ -43,8 +43,10 @@ probes the water at each with a 0.05 m probe and keeps the highest
 surface found. The float springs then ease toward that. Traced. The grid
 and the five waves are ported on the sea only: `physics.rs` `float_water`
 keeps the highest `sea::surface` over each float's grid, from the sea level
-`float_boats` gives it. Reading inland water heights for the floats is not
-ported, so a river or pool above the sea gives a boat no float push.
+`float_boats` gives it at each point: none in a cell the water heights call
+dry ([gap note](gaps/sea-below-sea-level.md), that rule inferred). Reading
+inland water heights for the floats is not ported, so a river or pool above
+the sea gives a boat no float push.
 
 ## Strike planes (`AirstrikePlane_Step` 0x823927D8)
 
@@ -280,9 +282,9 @@ in part (see below).
   the boats' floats read `sea.rs` `surface`, the first five waves (test
   `the_surface_adds_the_first_five_waves`); `height`, the first wave only,
   stays for the gate. Reading inland water heights for the floats is not
-  ported: `physics.rs` `float_boats` passes the sea level alone, not
-  `water_at`, so a boat on a river or pool above the sea gets no float push
-  from that water.
+  ported: `physics.rs` `float_boats` passes the sea level alone (none in
+  dry cells), not `water_at`, so a boat on a river or pool above the sea gets
+  no float push from that water.
 - The record's `ShallowDepth`, `ShallowLinDamp`, `fShallowAngDamp` and
   `FlipOnLandEnable` are read by the schema. Their consumers were not
   found this round (Open).

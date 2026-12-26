@@ -17,7 +17,7 @@
 //! a crate of it (`Cash (Large)`) breaks open to leave it (PC data,
 //! 2026-10-14).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use m2_engine::{Physics, StaticKey, Templates};
 use m2_math::glam::{Quat, Vec3};
@@ -73,12 +73,7 @@ pub fn kind(templates: &Templates, t: u32) -> Option<Kind> {
     if templates.leavings.pickups.contains_key(&t) {
         return Some(Kind::Pickup);
     }
-    let emplaced = templates
-        .leavings
-        .labels
-        .get(&t)
-        .is_some_and(|l| l.contains(&m2_assets::name_hash("Emplacedweapon")));
-    if emplaced && templates.arms.armaments.contains_key(&t) {
+    if templates.emplaced(t) && templates.arms.armaments.contains_key(&t) {
         return Some(Kind::Emplaced);
     }
     templates
@@ -227,6 +222,11 @@ pub struct Placed {
     known: HashMap<u32, (Kind, u32)>,
     /// Crates' health left.
     hp: HashMap<u32, f32>,
+    /// The emplaced guns someone living sits at
+    /// ([`keep_taken`](Self::keep_taken)): not hers to man. From the
+    /// 360 code: a seat with a rider is taken (0x8229CD10), and its
+    /// entrance unusable (0x8229E040).
+    pub taken: HashSet<u32>,
     /// Seconds to the next look over the props ([`SYNC_EVERY`]).
     wait: f32,
 }
@@ -237,7 +237,8 @@ const SYNC_EVERY: f32 = 0.5;
 
 impl Placed {
     /// The emplaced guns she could man: entity, template and prop. Not
-    /// one broken into its pieces, nor one lying over: the pick takes
+    /// one with a gunner ([`taken`](Self::taken)), nor one broken into its
+    /// pieces, nor one lying over: the pick takes
     /// entrances of upright vehicles only (0x82299E48, its up axis at
     /// least [`UPRIGHT_MIN_Y`](m2_engine::seats::UPRIGHT_MIN_Y) high).
     fn guns<'a>(
@@ -246,12 +247,47 @@ impl Placed {
     ) -> impl Iterator<Item = (u32, u32, &'a crate::props::Prop)> + 'a {
         self.known
             .iter()
-            .filter(|(_, k)| k.0 == Kind::Emplaced)
+            .filter(|(e, k)| k.0 == Kind::Emplaced && !self.taken.contains(e))
             .filter_map(|(&e, &(_, t))| Some((e, t, props.get(e)?.0)))
             .filter(|(e, _, p)| {
                 (p.rotation * Vec3::Y).y >= m2_engine::seats::UPRIGHT_MIN_Y
                     && props.knocked_loose(*e) != Some(true)
             })
+    }
+
+    /// Works out which guns are [`taken`](Self::taken): by the scripts'
+    /// crews (`spots`, [`crate::hijack`]'s seating) and by the people whom
+    /// the guns' own spawners seated at them, each told their gun
+    /// ([`at_gun`](crate::npc::Npc::at_gun)).
+    pub fn keep_taken(
+        &mut self,
+        spots: &[crate::combat::RiderSpot],
+        people: &mut crate::npc::People,
+    ) {
+        self.taken.clear();
+        for s in spots.iter().filter(|s| s.hp > 0.0) {
+            self.taken.extend(s.prop.map(|(gun, _)| gun));
+        }
+        for n in &mut people.npcs {
+            let gun = n
+                .sits_in()
+                .filter(|e| self.known.get(e).is_some_and(|k| k.0 == Kind::Emplaced));
+            if gun != n.at_gun {
+                match (gun, n.at_gun) {
+                    (Some(g), _) => eprintln!("placed: emplaced gun {g:#x} has a soldier at it"),
+                    (None, Some(g)) => eprintln!("placed: emplaced gun {g:#x}'s soldier is off it"),
+                    (None, None) => {}
+                }
+                n.at_gun = gun;
+            }
+            self.taken.extend(gun);
+        }
+    }
+
+    /// Emplaced gun `entity` as one in play.
+    #[cfg(test)]
+    pub(crate) fn stand_gun_for_test(&mut self, entity: u32) {
+        self.known.insert(entity, (Kind::Emplaced, 0x8000_855a));
     }
 
     /// Puts each emplaced gun's prop where its body has got to, if a blast
@@ -814,6 +850,39 @@ mod tests {
         }
         placed.follow(&mut props, &physics);
         assert_eq!(gun(&placed, &props), []);
+    }
+
+    // Play of 2026-12-24: "Use Heavy MG" with a soldier at the gun.
+    #[test]
+    fn a_gun_with_a_gunner_is_not_offered() {
+        let mut physics = Physics::new();
+        let mut props = Props::default();
+        let mut placed = Placed::default();
+        let at = Vec3::new(0.0, 50.0, 0.0);
+        props.show_loose_for_test(&mut physics, 1, at);
+        placed.known.insert(1, (Kind::Emplaced, 0x8000_855a));
+        // The prompt, the use key and autoplay all pick from these.
+        let offered = |placed: &Placed| {
+            let near = placed.emplacement_for(&props, at, at, MAN_REACH, MAN_REACH, |_| true);
+            assert_eq!(near.is_some(), placed.guns(&props).count() == 1);
+            near.is_some()
+        };
+        // One of the scripts' crew at the gun, as the seating has him.
+        let gunner = |hp| crate::combat::RiderSpot {
+            vehicle: usize::MAX,
+            prop: Some((1, 0x4000_0211)),
+            seat: 0x3a7f_35d1,
+            frame: m2_math::glam::Mat4::IDENTITY,
+            body: m2_engine::weapons::SeatedBody::READ,
+            hp,
+            exposed: true,
+        };
+        let mut people = crate::npc::People::default();
+        assert!(offered(&placed));
+        placed.keep_taken(&[gunner(50.0)], &mut people);
+        assert!(!offered(&placed));
+        placed.keep_taken(&[gunner(0.0)], &mut people);
+        assert!(offered(&placed), "free once he is dead");
     }
 
     fn info(kind: u32, heals: u32, gives: Vec<(u32, u32)>) -> PickupInfo {

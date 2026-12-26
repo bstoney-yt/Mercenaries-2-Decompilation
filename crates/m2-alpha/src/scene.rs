@@ -1915,6 +1915,9 @@ pub struct Scene {
     /// place, yaw), for the mission to tell the scripts (a starter's
     /// `Talk` is offered by where she is).
     pub prop_rider_spots: Vec<(u32, Vec3, f32)>,
+    /// Gunners killed on their emplaced guns, for the scripts to hear of:
+    /// his guid, and whether she did it.
+    pub gunners_killed: Vec<(u32, bool)>,
     pub world: Option<World>,
     pub models: Vec<Placed>,
     pub materials: MaterialCache,
@@ -3040,6 +3043,7 @@ impl Scene {
             world_loads: Default::default(),
             prop_crews: Vec::new(),
             prop_rider_spots: Vec::new(),
+            gunners_killed: Vec::new(),
             ground,
             world: None,
             models: Vec::new(),

@@ -1281,6 +1281,11 @@ impl Post {
         self.size = (width, height);
     }
 
+    /// The size of the images the world is drawn into.
+    pub fn size(&self) -> (u32, u32) {
+        self.size
+    }
+
     /// The frame's projection `p` (its z row's scale and offset), which
     /// the depth of field turns depth back into distance with.
     pub fn set_projection(&self, p: &m2_math::glam::Mat4) {

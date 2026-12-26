@@ -216,6 +216,10 @@ pub fn run_one(cfg: &NightConfig, id: &str) -> anyhow::Result<RunResult> {
         failures: a.failures.clone(),
         exit,
         completed: a.completed,
+        how_ended: Some(a.tries.how_ended),
+        deaths: a.tries.deaths,
+        retries: a.tries.retries,
+        stopped_by: Some(a.tries.stopped_by),
         played_seconds: a.summary.end.played.or(Some(a.summary.last_time)),
         hops: a.summary.end.hops,
         lua_errors: a.summary.lua_errors.len(),
@@ -231,7 +235,7 @@ pub fn run_one(cfg: &NightConfig, id: &str) -> anyhow::Result<RunResult> {
         dir.join("result.json"),
         serde_json::to_string_pretty(&result)?,
     )?;
-    let mut summary = format!("{id}: {:?}\n", result.outcome);
+    let mut summary = format!("{id}: {:?}\n  {}\n", result.outcome, a.tries.line());
     for f in &result.failures {
         summary.push_str(&format!("  {}: {}\n", f.kind.name(), f.detail));
     }
