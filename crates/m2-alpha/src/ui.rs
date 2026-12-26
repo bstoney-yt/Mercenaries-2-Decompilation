@@ -294,6 +294,7 @@ impl Hud {
             state.pda_objectives = m.pda_objectives.clone();
             state.trespass = m.trespass.clone();
             state.context_action = info.context_action.clone();
+            state.vehicle_faction = m.vehicle_faction;
             state.vehicle_disguise = m.vehicle_disguise;
             state.disguise = m.disguise;
         }
@@ -382,6 +383,7 @@ impl Hud {
             state.pda_objectives = m.pda_objectives.clone();
             state.trespass = m.trespass.clone();
             state.context_action = info.context_action.clone();
+            state.vehicle_faction = m.vehicle_faction;
             state.vehicle_disguise = m.vehicle_disguise;
             state.disguise = m.disguise;
         }

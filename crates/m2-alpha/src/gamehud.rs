@@ -1029,6 +1029,9 @@ pub struct HudState {
     /// how much is left (0..=100) and whether it holds.
     pub vehicle_disguise: bool,
     pub disguise: Option<(f32, bool)>,
+    /// The faction of the vehicle she rides, as the scripts have it
+    /// ([`crate::mission::MissionView::vehicle_faction`]).
+    pub vehicle_faction: Option<u32>,
     /// The keys bound to the texts' control words (`("support", "T")`,
     /// [`crate::input::token_keys`]), for those the fonts have no picture
     /// for ([`gui_runtime::Screen::set_key_names`]).
@@ -1415,6 +1418,65 @@ fn vehicle_name(label: &str) -> (String, Option<u32>) {
         _ => None,
     };
     (name.replace('_', " "), guid)
+}
+
+/// The faction the vehicle box is told: the one the scripts give the vehicle
+/// she rides, as the 360 passes the vehicle's own (0x82350678). A label need
+/// not name one (the Puma's was told as none, playtest 2026-12-24), so the
+/// label's is only for where the scripts give none.
+fn vehicle_flag(s: &HudState) -> Option<u32> {
+    let label = s.vehicle.as_deref()?;
+    s.vehicle_faction.or_else(|| vehicle_name(label).1)
+}
+
+/// A faction's guid as its template's name, for the log.
+fn flag_name(guid: Option<u32>) -> String {
+    guid.map_or("none".to_owned(), |g| {
+        m2_game::api::FACTIONS
+            .into_iter()
+            .find(|n| name_hash(n) == g)
+            .map_or_else(|| format!("{g:#x}"), str::to_owned)
+    })
+}
+
+/// The factions' flag pictures in `items`, for the log: each with the
+/// widget it is in, by id and name, and whether it is that widget's own
+/// picture or stands in its text. One seen through (alpha 0) says so.
+fn flags_drawn(items: &[&DrawItem], names: &BTreeMap<u32, String>) -> Vec<(u32, String)> {
+    let mut out = Vec::new();
+    for item in items {
+        let (widget, pictures, how, alpha) = match item {
+            DrawItem::Quad {
+                widget,
+                texture,
+                colour,
+                ..
+            } => (*widget, vec![texture_hash(texture)], "picture", colour[3]),
+            DrawItem::Text {
+                widget,
+                spans,
+                colour,
+                ..
+            } => {
+                let icons = spans.iter().filter_map(|s| s.icon.as_deref());
+                (
+                    *widget,
+                    icons.map(texture_hash).collect(),
+                    "text",
+                    colour[3],
+                )
+            }
+            _ => continue,
+        };
+        let name = names.get(&widget).map_or("", String::as_str);
+        let seen = if alpha > 0.0 { "" } else { ", alpha 0" };
+        for hash in pictures {
+            if let Some(flag) = crate::binoculars::marker_texture(hash) {
+                out.push((hash, format!("{flag} ({how} of {widget} {name:?}{seen})")));
+            }
+        }
+    }
+    out
 }
 
 /// A textured (or, without texture, plain) quad in points: corners
@@ -2477,7 +2539,8 @@ struct Told {
     cash: Option<i64>,
     /// Her cash, fuel and stock as last mirrored into `MrxPmc` ([`PMC_MIRROR`]).
     pmc: Option<Pmc>,
-    vehicle: Option<Option<String>>,
+    /// The vehicle and its faction ([`vehicle_flag`]) as last told.
+    vehicle: Option<(Option<String>, Option<u32>)>,
     vehicle_templates: Option<Vec<String>>,
     reticle: Option<Option<[f32; 2]>>,
     regions: Option<Vec<RadarRegion>>,
@@ -2547,6 +2610,10 @@ struct Thread {
     covers_seen: String,
     /// The minimap disc's layers as last logged ([`minimap_stack`]).
     stack_seen: String,
+    /// The faction flags drawn, as last logged ([`flags_drawn`]), and those
+    /// whose texture could not be read.
+    flags_seen: String,
+    flags_unread: HashSet<u32>,
     /// The reticle's widgets were listed in the log.
     reticle_logged: bool,
     /// Whether its script showed the PDA last frame (its movie drawn).
@@ -2764,6 +2831,8 @@ impl Thread {
             fullscreen_seen: String::new(),
             covers_seen: String::new(),
             stack_seen: String::new(),
+            flags_seen: String::new(),
+            flags_unread: HashSet::new(),
             reticle_logged: false,
             pda_shown: false,
             keys: Vec::new(),
@@ -3272,6 +3341,7 @@ impl Thread {
                 self.stack_seen = stack;
             }
         }
+        let flags = flags_drawn(&drew, &names);
         self.log_flash_shown(&items, &shown, &mut log);
         // Solid quads over most of the screen (a fade), when they change.
         let [sw, sh] = state.size;
@@ -3346,8 +3416,27 @@ impl Thread {
                         i.rgba.get(at..at + 4)
                     ));
                 }
+                if image.is_none() {
+                    self.flags_unread.insert(hash);
+                }
                 images.push((hash, image));
             }
+        }
+        // The faction flags on the screen, when they change (#1748).
+        let flags: Vec<String> = flags
+            .into_iter()
+            .map(|(hash, line)| match self.flags_unread.contains(&hash) {
+                true => format!("{line}, its texture not read"),
+                false => line,
+            })
+            .collect();
+        let flags = flags.join("; ");
+        if flags != self.flags_seen {
+            eprintln!(
+                "hud flags: drawn: {}",
+                if flags.is_empty() { "none" } else { &flags }
+            );
+            self.flags_seen = flags;
         }
         // Taken out, not emptied: mlua's `Table::clear` (Lua 5.1) leaves the
         // table on the Lua stack, one slot a frame, until every call into
@@ -4442,11 +4531,17 @@ impl Thread {
         // Before the vehicle box hears of the vehicle: it shows the gauge
         // then if disguises work.
         self.mission.world().borrow_mut().vehicle_disguise = s.vehicle_disguise;
-        if self.told.vehicle.as_ref() != Some(&s.vehicle) {
-            self.told.vehicle = Some(s.vehicle.clone());
+        // Told again should its faction change: the scripts may have it
+        // only after she is in (ours; the 360 tells it once, as she sits
+        // down).
+        let vehicle = (s.vehicle.clone(), vehicle_flag(s));
+        if self.told.vehicle.as_ref() != Some(&vehicle) {
+            let flag = vehicle.1;
+            self.told.vehicle = Some(vehicle);
+            let mut shown = String::new();
             let (name, faction) = match &s.vehicle {
                 Some(label) => {
-                    let (name, faction) = vehicle_name(label);
+                    let (name, _) = vehicle_name(label);
                     // The name the game shows, its template's
                     // `LocalizedName` string ("Chopper"), where the
                     // strings hold one; else the label's.
@@ -4456,9 +4551,10 @@ impl Thread {
                         .iter()
                         .find_map(|k| strings.get(k).cloned())
                         .unwrap_or(name);
+                    shown = format!("{name:?} (label {label:?})");
                     (
                         Value::String(lua.create_string(name)?),
-                        faction.map_or(Value::Nil, guid_value),
+                        flag.map_or(Value::Nil, guid_value),
                     )
                 }
                 None => (Value::Boolean(false), Value::Nil),
@@ -4466,7 +4562,19 @@ impl Thread {
             // From the 360 code (0x82350678): third, whether disguises
             // work for her (disguises on, and her disguise flag 0x40).
             let disguises = s.vehicle_disguise && s.disguise.is_some_and(|d| d.1);
-            fire(lua, "GuiVehicleNameUpdate", (name, faction, disguises))?;
+            let heard = gui_runtime::fire(lua, "GuiVehicleNameUpdate", (name, faction, disguises))?;
+            if s.vehicle.is_some() {
+                let from = match (s.vehicle_faction, flag) {
+                    (Some(_), _) => "the scripts",
+                    (None, Some(_)) => "its label",
+                    (None, None) => "nowhere",
+                };
+                eprintln!(
+                    "hud flags: the vehicle box is told {shown}, faction {} (from {from}), \
+                     {heard} handlers",
+                    flag_name(flag)
+                );
+            }
         }
         // The disguise gauge in the vehicle box shows only while disguises
         // work (`Player.GetVehicleDisguise`); the engine tells it how much
@@ -7434,6 +7542,204 @@ mod tests {
             vehicle_name("global_veh_68valiant"),
             ("68valiant".to_owned(), None)
         );
+    }
+
+    /// The factions' guids the port hands on are the ones the HUD's own
+    /// scripts key their flag pictures by.
+    #[test]
+    fn a_factions_guid_is_the_one_the_hud_keys_its_flag_by() {
+        for (f, label) in [
+            ("All", "al_veh_x"),
+            ("Chi", "ch_veh_x"),
+            ("Gur", "gr_veh_x"),
+            ("Oil", "oc_veh_x"),
+            ("Pir", "pr_veh_x"),
+            ("Vza", "vz_veh_x"),
+        ] {
+            let guid = crate::npc::faction_guid(f);
+            assert_eq!(Some(guid), vehicle_name(label).1, "{f}");
+            assert_eq!(flag_name(Some(guid)), crate::npc::faction_label(f));
+        }
+    }
+
+    /// Issue 1748: in a Puma, whose label names no faction, the vehicle box
+    /// was told none. It is told the one the scripts give the vehicle, also
+    /// when that comes a frame late, and once: the disguise filling up is
+    /// the gauge's own event.
+    #[test]
+    fn the_vehicle_box_is_told_the_faction_the_scripts_give() {
+        let mut hud = bare_hud();
+        hud.mission
+            .run(
+                "names = {} levels = {} \
+                 MrxGuiInterface = {_GetWidgetsForPlayers = function() return {} end} \
+                 MrxGuiBase = {ProcessEventImmediate = function() end} \
+                 Event.CreatePersistent(Event.GuiVehicleNameUpdate, {Player.GetLocalPlayer()}, \
+                   function(name, faction, works) \
+                     table.insert(names, tostring(name) .. ' ' .. \
+                       (faction and Sys.GuidToString(faction) or 'none')) end) \
+                 Event.CreatePersistent(Event.GuiVehicleDisguiseUpdate, {Player.GetLocalPlayer()}, \
+                   function(level, held) \
+                     table.insert(levels, level .. ' ' .. tostring(held)) end)",
+                "listen",
+            )
+            .unwrap();
+        let read =
+            |hud: &Thread, t: &str| -> Vec<String> { hud.mission.lua().globals().get(t).unwrap() };
+        let vz = crate::npc::faction_guid("Vza");
+        let boarded = HudState {
+            dt: 0.1,
+            in_vehicle: true,
+            vehicle: Some("global_veh_puma".into()),
+            vehicle_disguise: true,
+            disguise: Some((0.0, false)),
+            ..HudState::default()
+        };
+        hud.feed(&boarded).unwrap();
+        assert_eq!(read(&hud, "names").last().unwrap(), "puma none");
+        let known = HudState {
+            vehicle_faction: Some(vz),
+            ..boarded
+        };
+        hud.feed(&known).unwrap();
+        let disguised = HudState {
+            disguise: Some((100.0, true)),
+            ..known
+        };
+        hud.feed(&disguised).unwrap();
+        hud.feed(&disguised).unwrap();
+        let names = read(&hud, "names");
+        let last = names.last().unwrap().to_ascii_lowercase();
+        assert!(last.contains(&format!("{vz:08x}")), "{names:?}");
+        assert_eq!(names.len(), 2, "{names:?}");
+        assert!(read(&hud, "levels").last().unwrap().ends_with("true"));
+        // A label's own faction only where the scripts give none.
+        let truck = HudState {
+            vehicle: Some("ch_veh_truck".into()),
+            ..HudState::default()
+        };
+        assert_eq!(vehicle_flag(&truck), Some(crate::npc::faction_guid("Chi")));
+        let taken = HudState {
+            vehicle_faction: Some(vz),
+            ..truck
+        };
+        assert_eq!(vehicle_flag(&taken), Some(vz));
+        // On foot, none, whatever is left over.
+        assert_eq!(
+            vehicle_flag(&HudState {
+                vehicle: None,
+                ..taken
+            }),
+            None
+        );
+    }
+
+    /// Issue 1748: the disguise tip's flag, its text's argument, is drawn
+    /// as a picture and its texture asked for.
+    #[test]
+    fn the_disguise_tips_flag_is_drawn() {
+        let mut strings = m2_assets::StringTable::default();
+        strings.strings.insert(
+            name_hash("Tutorial.VehicleDisguise.Key1"),
+            "Disguised as %s.".to_owned(),
+        );
+        let mut screen = gui_runtime::Screen::default();
+        screen.set_strings(strings);
+        let spans = screen.spans("[Tutorial.VehicleDisguise.Key1:[flagvz]]");
+        let flag = name_hash("HUD_faction_VZ");
+        let look = Look {
+            colour: [1.0; 4],
+            justify: Anchor::Start,
+            reveal: None,
+        };
+        let (mut out, mut want) = (Vec::new(), Vec::new());
+        // A font of no glyphs, its lines 16 high.
+        let info = [&[0u8; 8][..], &[16, 0, 16, 0], &[0; 4]].concat();
+        let font = Font::parse_sections(&info, &[], &[]).unwrap();
+        let rect = [10.0, 20.0, 300.0, 60.0];
+        text(&font, &spans, rect, 1.0, look, &mut out, &mut want);
+        assert!(want.contains(&flag), "its texture is asked for");
+        let drawn: Vec<_> = out.iter().filter(|p| p.texture == Some(flag)).collect();
+        assert_eq!(drawn.len(), 1, "{out:?}");
+        let [a, _, c, _] = drawn[0].corners;
+        assert_eq!([c[0] - a[0], c[1] - a[1]], [16.0, 16.0], "a line high");
+        assert_eq!(drawn[0].colour, [1.0; 4]);
+        // And the log says so.
+        let item = DrawItem::Text {
+            widget: 7,
+            font: "f".into(),
+            text: String::new(),
+            spans,
+            rect,
+            size: 1.0,
+            colour: [1.0; 4],
+            justification: Anchor::Start,
+            reveal: None,
+        };
+        let names = BTreeMap::from([(7, "tutorial".to_owned())]);
+        assert_eq!(
+            flags_drawn(&[&item], &names),
+            [(flag, "HUD_faction_VZ (text of 7 \"tutorial\")".to_owned())]
+        );
+    }
+
+    /// Issue 1748, the whole way: from the play's scripts asking for the
+    /// disguise tip (`Net.SetTutorialMessage`), through the line the play
+    /// hands the HUD and the HUD's tutorial box, to the flag drawn.
+    #[test]
+    fn the_disguise_tip_the_scripts_ask_for_draws_its_flag() {
+        let mut data = m2_game::mission::GameData::default();
+        data.strings.strings.insert(
+            name_hash("Tutorial.VehicleDisguise.Key1"),
+            "Disguised as %s.".to_owned(),
+        );
+        let mut play = Mission::new(data, "Mattias", [0.0; 3]).unwrap();
+        play.run(
+            "Net.SetTutorialMessage(nil, '[Tutorial.VehicleDisguise.Key1:[flagvz]]', 8, true)",
+            "tip",
+        )
+        .unwrap();
+        let line = crate::mission::tutorial(&play).expect("a line was asked for");
+        assert_eq!(line.as_deref(), Some("Disguised as [flagvz]."));
+
+        let mut hud = bare_hud();
+        hud.mission
+            .run(
+                "local G = _GuiInternal \
+                 local t = G.CreateTextWidget() \
+                 G.SetWidgetLocation(t, 0, 0, 600, 20) \
+                 G.ActivateWidget(t, true) \
+                 local box = {SetText = function(_, s) G.SetTextText(t, s or '') end} \
+                 MrxGui = {GetWidgetByNameAndOwner = function(name) \
+                   return name == 'tutorial' and box or nil end}",
+                "box",
+            )
+            .unwrap();
+        let told = HudState {
+            tutorial: line,
+            ..HudState::default()
+        };
+        hud.feed_support(&told, 0.1).unwrap();
+        let screen = gui_runtime::screen(hud.mission.lua()).unwrap();
+        let items = screen.borrow().draw_list(1280.0, 720.0);
+        let item = items
+            .iter()
+            .find(|i| matches!(i, DrawItem::Text { .. }))
+            .expect("the box's text");
+        let DrawItem::Text { font, .. } = item else {
+            unreachable!()
+        };
+        // A font of no glyphs, its lines 16 high.
+        let info = [&[0u8; 8][..], &[16, 0, 16, 0], &[0; 4]].concat();
+        hud.fonts.insert(
+            font.to_ascii_lowercase(),
+            Font::parse_sections(&info, &[], &[]).unwrap(),
+        );
+        let (mut out, mut want) = (Vec::new(), Vec::new());
+        hud.prims(item, &HudState::default(), &mut out, &mut want);
+        let flag = name_hash("HUD_faction_VZ");
+        assert!(want.contains(&flag), "its texture is asked for");
+        assert!(out.iter().any(|p| p.texture == Some(flag)), "{out:?}");
     }
 
     #[test]

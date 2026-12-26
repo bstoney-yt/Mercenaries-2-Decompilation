@@ -7799,6 +7799,12 @@ pub fn faction_label(f: &str) -> &'static str {
     }
 }
 
+/// The guid of the faction [`faction_of`] abbreviates, as the scripts know
+/// it: its template's name hash ([`m2_game::api::FACTIONS`]).
+pub fn faction_guid(f: &str) -> u32 {
+    m2_assets::name_hash(faction_label(f))
+}
+
 /// The faction a faction template names (`OC`, as `Pg.GetGuidByName`
 /// takes it, in any case: templates are kept in lower case),
 /// the other way from [`faction_label`].
