@@ -275,6 +275,7 @@ mod tests {
             Some(m2_engine::DecodedTexture {
                 width: 2,
                 height: 2,
+                finest: (2, 2),
                 mips: vec![rgba],
                 alpha: true,
                 linear: false,
