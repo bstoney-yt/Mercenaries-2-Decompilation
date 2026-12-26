@@ -1,6 +1,7 @@
 //! What the log says of the scripts' camera: where the node it is on
 //! stands, which way it looks and who is in view. For play tests, as no
 //! test here has the game's clips; nothing acts on it.
+//! A hijack's camera has a line of its own ([`HijackShot`]).
 //!
 //! A line comes when the camera is put on a node or its clip changes,
 //! when the node jumps (a cut inside a clip) and every few seconds
@@ -128,6 +129,69 @@ impl Node {
             })
             .collect();
         told.join(", ")
+    }
+}
+
+/// One line of a hijack's camera ([`crate::hijack_camera`]): where it is
+/// and where she is, in the world and on the vehicle, and where the seat's
+/// own camera would be.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HijackShot {
+    /// Which of her actions this is, from 1, and its name.
+    pub stage: u32,
+    pub action: String,
+    /// `start`, `later` or `cut`.
+    pub why: &'static str,
+    pub eye: Vec3,
+    pub look: Vec3,
+    /// Her chest, and whether the scripts show her.
+    pub chest: Vec3,
+    pub shown: bool,
+    /// Degrees round from the seat's camera; its pitch, radians up.
+    pub turn: f32,
+    pub pitch: f32,
+    /// Metres of the line to her behind something, from it and from the
+    /// seat's camera ([`crate::hijack_camera::lost`]).
+    pub lost: f32,
+    pub seat_eye: Vec3,
+    pub seat_look: Vec3,
+    pub seat_lost: f32,
+    /// The vehicle's place.
+    pub vehicle: Mat4,
+}
+
+impl std::fmt::Display for HijackShot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let on = self.vehicle.inverse();
+        let on = |p: Vec3| on.transform_point3(p);
+        write!(
+            f,
+            "stage {} ({}) {}: eye {:.2}, looks at {:.2}, her chest {:.2}{}; on the vehicle: \
+             eye {:.2}, chest {:.2}; {:.2} m off, {:.0} deg round from the seat's, pitch {:.2}, \
+             {:.2} m of the line hidden; the seat's own: eye {:.2} looks at {:.2}, {:.2} m off, \
+             {:.2} m hidden",
+            self.stage,
+            self.action,
+            self.why,
+            self.eye,
+            self.look,
+            self.chest,
+            if self.shown {
+                ""
+            } else {
+                " (hidden by the scripts)"
+            },
+            on(self.eye),
+            on(self.chest),
+            self.eye.distance(self.chest),
+            self.turn,
+            self.pitch,
+            self.lost,
+            self.seat_eye,
+            self.seat_look,
+            self.seat_eye.distance(self.chest),
+            self.seat_lost,
+        )
     }
 }
 
