@@ -1049,7 +1049,7 @@ fn models(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// A small vehicle of `kind`, for the tests.
@@ -1105,7 +1105,11 @@ mod tests {
     }
 
     /// `spec` standing as `id`, the scripts' or a spawner's `entity`.
-    fn parked(spec: m2_engine::VehicleSpec, id: VehicleId, entity: u32) -> ParkedVehicle {
+    pub(crate) fn parked(
+        spec: m2_engine::VehicleSpec,
+        id: VehicleId,
+        entity: u32,
+    ) -> ParkedVehicle {
         ParkedVehicle {
             spec,
             model: crate::npc::tests::empty_model(),

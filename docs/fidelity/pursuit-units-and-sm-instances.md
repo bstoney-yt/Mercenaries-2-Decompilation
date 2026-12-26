@@ -94,8 +94,8 @@ pursuit send is `crates/m2-alpha/src/reinforce.rs`.
 
 | What | 360 | Rust |
 |---|---|---|
-| Pursuer leash | 200 m, 400 m for boats and helicopters | in draft #1041 |
-| Unseen pursuers | cleared beyond 100 m when no player sees them | in draft #1041 |
+| Pursuer leash | 200 m, 400 m for boats and helicopters | ported (#1041) |
+| Unseen pursuers | cleared beyond 100 m when no player sees them | ported for those she puts out of a pursuit's car or tank ([gap note](gaps/unseen-waiting-pursuers.md)) |
 | Hunt order | goal 0x15 at the player, feeling -100 | scripts only |
 | Spawn points | 125 m ground, 200 m air, fanned | 350 m for air (`gunships.rs`) |
 | Death queue | 1,024 a frame | no limit |

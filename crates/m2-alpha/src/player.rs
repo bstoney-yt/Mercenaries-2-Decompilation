@@ -193,9 +193,10 @@ pub struct ChaseRig {
 }
 
 /// What a vehicle's camera takes besides the turn: the drive axis (the
-/// throttle, -1..=1) and, on the pad, a tank camera's eased look inputs
-/// and pitch stick ([`m2_engine::pad_camera::TankView`]); and the camera
-/// reset (R3, the layouts' `reset camera`: the seat controls 0x8242E7A0
+/// pad's A less X, not the left stick, -1..=1,
+/// [`crate::drive_controls::Asked::camera_drive`]) and, on the pad, a tank
+/// camera's eased look inputs and pitch stick
+/// ([`m2_engine::pad_camera::TankView`]); and the camera reset (R3, the layouts' `reset camera`: the seat controls 0x8242E7A0
 /// post 0x5D4C76BF to the camera as button 22 is let go).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct ChaseDrive {
@@ -207,6 +208,20 @@ pub struct ChaseDrive {
     /// looks back), [`m2_engine::pad_camera::FirstPerson`].
     pub view_switch: bool,
     pub look_back: bool,
+}
+
+impl ChaseDrive {
+    /// What `intent` and the drive axis it asked for
+    /// ([`crate::drive_controls::asked`]) tell the camera.
+    pub fn of(intent: &Intent, drive: crate::drive_controls::CameraDrive) -> Self {
+        Self {
+            drive: drive.axis(),
+            stick: intent.tank_stick,
+            reset: intent.camera_reset,
+            view_switch: intent.view_switch,
+            look_back: intent.look_back,
+        }
+    }
 }
 
 impl ChaseRig {
@@ -347,6 +362,10 @@ pub struct Intent {
     /// On the pad in a tank: its camera's eased yaw and pitch inputs and
     /// the pitch stick ([`ChaseDrive::stick`]).
     pub tank_stick: Option<[f32; 3]>,
+    /// The pad's A less X, and in a helicopter its right stick across
+    /// (right positive; [`crate::drive_controls`]).
+    pub pad_pedals: f32,
+    pub heli_turn: f32,
     /// Driving: the camera reset (R3, or the binoculars' key) was pressed
     /// ([`ChaseDrive::reset`]), held, and the camera mode pressed.
     pub camera_reset: bool,
@@ -397,7 +416,14 @@ impl Intent {
             } else {
                 0.0
             },
-            tank_stick: input.take_tank_stick(),
+            // None while the pad rests and the keys or the mouse are used: a
+            // mouse has no stick to hold the view by
+            // ([`m2_engine::pad_camera::TankView::step`]).
+            tank_stick: input
+                .tank_stick()
+                .filter(|_| input.pad() && dx == 0.0 && dy == 0.0),
+            pad_pedals: input.pad_pedals,
+            heli_turn: input.heli_turn,
             camera_reset: false,
             look_back: false,
             view_switch: false,

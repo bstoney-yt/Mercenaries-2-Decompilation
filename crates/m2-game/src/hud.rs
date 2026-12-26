@@ -16,7 +16,7 @@ use mlua::{Lua, MultiValue, Table, Value};
 
 use crate::api::Shared;
 use crate::events::{as_guid, guid_value};
-use crate::gui_runtime::{bracket_len, fill, split_top};
+use crate::gui_runtime::{bracket_len, fill, is_picture, is_plain_picture, split_top};
 use crate::script::safe_function;
 
 /// An objective on the map (the PDA) or radar.
@@ -300,27 +300,63 @@ const FIRST_MARKER: u32 = 0x5000_0000;
 /// (`[VzaCon001.Objectives.003] (0/4)` as `Secure the beach (0/4)`), and
 /// ids the table lacks made [`readable`].
 pub fn render(text: &str, table: &StringTable) -> String {
-    render_with(text, |id| {
-        // `[0x8c4d842e]`: a text by its key hash.
-        id.strip_prefix("0x")
-            .and_then(|h| u32::from_str_radix(h, 16).ok())
-            .and_then(|k| table.get(k))
-            .or_else(|| table.lookup(id))
-            .map(str::to_owned)
-    })
+    render_with(text, |id| find(id, table), |_| false)
+}
+
+/// [`render`], for a text the game's own box then draws: the tokens the
+/// box draws as pictures (`[flagvz]`, `[pfire]`) stay as written. Without
+/// them a picture given as an argument was lost
+/// (`[Tutorial.VehicleDisguise.Key1:[flagvz]]` as `Disguised as .`,
+/// playtest 2026-12-24).
+pub fn render_for_box(text: &str, table: &StringTable) -> String {
+    render_with(text, |id| find(id, table), is_picture)
+}
+
+/// The text `id`, or `0x` and its key hash, names in `table`.
+fn find(id: &str, table: &StringTable) -> Option<String> {
+    // `[0x8c4d842e]`: a text by its key hash.
+    id.strip_prefix("0x")
+        .and_then(|h| u32::from_str_radix(h, 16).ok())
+        .and_then(|k| table.get(k))
+        .or_else(|| table.lookup(id))
+        .map(str::to_owned)
+}
+
+/// A line of [`render_for_box`] for plain text, which has no pictures: its
+/// flags and objective icons left out, its key tokens kept.
+pub fn without_pictures(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+    while let Some(open) = rest.find('[') {
+        out.push_str(&rest[..open]);
+        rest = &rest[open..];
+        let Some(len) = bracket_len(rest) else {
+            break;
+        };
+        if !is_plain_picture(&rest[1..len - 1]) {
+            out.push_str(&rest[..len]);
+        }
+        rest = &rest[len..];
+    }
+    out.push_str(rest);
+    out
 }
 
 /// A text id made readable without the string table: icon tags dropped,
 /// `[VzaCon001.Objectives.003] (0/4)` as `VzaCon001 objective 3 (0/4)`.
 pub fn readable(text: &str) -> String {
-    render_with(text, |_| None)
+    render_with(text, |_| None, |_| false)
 }
 
 /// Line by line: the scripts join texts with line breaks, and the table's
 /// own texts break with `[n]`. Lines left empty go.
-fn render_with(text: &str, lookup: impl Fn(&str) -> Option<String>) -> String {
+fn render_with(
+    text: &str,
+    lookup: impl Fn(&str) -> Option<String>,
+    keep: fn(&str) -> bool,
+) -> String {
     text.split('\n')
-        .map(|line| render_line(line, &lookup))
+        .map(|line| render_line(line, &lookup, keep))
         .filter(|line| !line.is_empty())
         .collect::<Vec<_>>()
         .join("\n")
@@ -330,8 +366,13 @@ fn render_with(text: &str, lookup: impl Fn(&str) -> Option<String>) -> String {
 /// `%d`, `%s`... filled from the arguments in order, each argument a text
 /// of its own that may hold tokens
 /// (`[Tutorial.OutpostCapture.Key1:[Generic.Factions.Oil.Short]]`), as the
-/// GUI's text markup reads them ([`crate::gui_runtime`]).
-fn render_line(text: &str, lookup: &impl Fn(&str) -> Option<String>) -> String {
+/// GUI's text markup reads them ([`crate::gui_runtime`]). Icon tags are
+/// dropped but for those `keep` says yes to.
+fn render_line(
+    text: &str,
+    lookup: &impl Fn(&str) -> Option<String>,
+    keep: fn(&str) -> bool,
+) -> String {
     let mut out = Vec::new();
     let mut rest = text;
     while let Some(open) = rest.find('[') {
@@ -347,7 +388,7 @@ fn render_line(text: &str, lookup: &impl Fn(&str) -> Option<String>) -> String {
         rest = &rest[open + len..];
         let parts = split_top(inner);
         let (id, args) = (parts[0], &parts[1..]);
-        let args: Vec<String> = args.iter().map(|a| render_line(a, lookup)).collect();
+        let args: Vec<String> = args.iter().map(|a| render_line(a, lookup, keep)).collect();
         if let Some(found) = lookup(id) {
             let found = fill(found.trim(), &args);
             if !found.is_empty() {
@@ -357,6 +398,7 @@ fn render_line(text: &str, lookup: &impl Fn(&str) -> Option<String>) -> String {
         }
         let parts: Vec<&str> = id.split('.').collect();
         match parts.as_slice() {
+            [word] if args.is_empty() && keep(word) => out.push(format!("[{word}]")),
             // An icon tag: `[objdeliver]`.
             [_] if args.is_empty() => {}
             [mission, "Objectives", n] => {
@@ -1061,6 +1103,31 @@ mod tests {
         assert_eq!(readable("[pmccon013.objective.short:5]"), "short 5");
         // A token that never closes stays as written.
         assert_eq!(readable("Go [Test.Open:[x]"), "Go [Test.Open:[x]");
+    }
+
+    /// Issue 1748: for the game's box, a picture stays, an argument or not;
+    /// plain texts have none.
+    #[test]
+    fn a_text_for_the_games_box_keeps_its_pictures() {
+        let mut table = StringTable::default();
+        for (id, text) in [
+            ("T.Key", "[green]Disguised as %s.[n]%s"),
+            ("T.Horn", "Horn"),
+        ] {
+            table
+                .strings
+                .insert(m2_assets::name_hash(id), text.to_owned());
+        }
+        let line = "[T.Key:[flagvz]:[honk] [T.Horn]]";
+        let kept = render_for_box(line, &table);
+        assert_eq!(kept, "[green]Disguised as [flagvz].\n[honk] Horn");
+        assert_eq!(
+            without_pictures(&kept),
+            "[green]Disguised as .\n[honk] Horn"
+        );
+        assert_eq!(render(line, &table), "[green]Disguised as .\nHorn");
+        assert_eq!(render_for_box("[flagvz] VZ", &table), "[flagvz] VZ");
+        assert_eq!(render("[flagvz] VZ", &table), "VZ");
     }
 
     #[test]

@@ -59,6 +59,10 @@ On spawn, a person's inventory record is cleared (keeping the top
 flags) and every carried weapon is attached again; on a reset, the
 weapons' models are shown again too (`RuntimeInventory_Create`).
 
+The port draws a person with their own template's gun, or launcher, and
+nothing for one handed neither
+([gaps/civilians-armed.md](gaps/civilians-armed.md)).
+
 `Human.EnableWeapons` / `DisableWeapons` (`Human_SetWeaponsEnabled`,
 0x823252E0): disabling clears the thrown choice, sets flag 0x10 and puts
 the guns away; enabling clears the flag and brings the secondary back if
