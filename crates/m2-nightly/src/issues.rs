@@ -167,6 +167,9 @@ fn meaning(kind: Kind) -> &'static str {
         Kind::NoRevive => {
             "She died and the scripts did not revive her: the port's own fallback stood her up."
         }
+        Kind::DiedInvincible => {
+            "She died while the scripts held her invincible: nothing should have hurt her."
+        }
         Kind::Timeout => "The run went past its wall-clock limit.",
         Kind::NotCompleted => "The run ended without the contract completed.",
     }

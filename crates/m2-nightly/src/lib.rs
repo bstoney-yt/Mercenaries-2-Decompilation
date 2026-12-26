@@ -25,6 +25,7 @@ pub mod night;
 pub mod run;
 pub mod sheets;
 pub mod summary;
+pub mod tries;
 
 #[cfg(test)]
 mod alarm_tests;

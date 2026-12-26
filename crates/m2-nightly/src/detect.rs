@@ -10,6 +10,8 @@ use serde::{Deserialize, Serialize};
 
 use m2_runsum::{Config, Summary, summarize};
 
+use crate::tries::{Tries, death_cancels, judge};
+
 /// Seconds of play a Retry has to bring the contract back (the retry
 /// save's reload: about 5 s in the nightly trial) before it counts as
 /// failed. Invented, with room to spare.
@@ -78,6 +80,9 @@ pub enum Kind {
     NewUnportedNative,
     /// She died and the scripts did not revive her.
     NoRevive,
+    /// She died while the scripts held her invincible: a fault of the
+    /// port's, whatever became of the contract.
+    DiedInvincible,
     /// The run went past its wall-clock limit and was stopped.
     Timeout,
     /// The run ended without the contract completed (and nothing above
@@ -86,7 +91,7 @@ pub enum Kind {
 }
 
 impl Kind {
-    pub const ALL: [Kind; 24] = [
+    pub const ALL: [Kind; 25] = [
         Kind::Panic,
         Kind::Crash,
         Kind::Error,
@@ -109,6 +114,7 @@ impl Kind {
         Kind::UndrawnCharacter,
         Kind::NewUnportedNative,
         Kind::NoRevive,
+        Kind::DiedInvincible,
         Kind::Timeout,
         Kind::NotCompleted,
     ];
@@ -138,6 +144,7 @@ impl Kind {
             Kind::UndrawnCharacter => "undrawn-character",
             Kind::NewUnportedNative => "new-unported-native",
             Kind::NoRevive => "no-revive",
+            Kind::DiedInvincible => "died-invincible",
             Kind::Timeout => "timeout",
             Kind::NotCompleted => "not-completed",
         }
@@ -179,6 +186,7 @@ impl Kind {
                 | Kind::UndrawnCharacter
                 | Kind::NewUnportedNative
                 | Kind::NoRevive
+                | Kind::DiedInvincible
         )
     }
 }
@@ -333,6 +341,8 @@ pub struct Analysis {
     /// The longest stretch without progress, seconds of play, and where it
     /// began.
     pub longest_gap: (f64, f64),
+    /// How the contract ended, over her tries at it.
+    pub tries: Tries,
 }
 
 /// `autoplay <t> s: <body>`.
@@ -674,11 +684,15 @@ pub fn analyse(log: &str, exit: &Exit, th: &Thresholds) -> Analysis {
     // it); one whose next contract state is none put it back on offer.
     if !completed && let Some(&(t, racing)) = cancels.first() {
         let times: Vec<String> = cancels.iter().map(|(t, _)| format!("{t:.1}")).collect();
+        let died = match death_cancels(log) {
+            0 => String::new(),
+            n => format!("; {n} of them by her death"),
+        };
         failures.push(Failure {
             kind: Kind::ContractCancelled,
             at: Some(t),
             detail: format!(
-                "the scripts cancelled the contract {} time(s), at {} s of play{}; answered with {} Retry and {} Continue",
+                "the scripts cancelled the contract {} time(s), at {} s of play{}; answered with {} Retry and {} Continue{died}",
                 cancels.len(),
                 times.join(", "),
                 if racing { ", the first while racing" } else { "" },
@@ -802,7 +816,9 @@ pub fn analyse(log: &str, exit: &Exit, th: &Thresholds) -> Analysis {
         });
     }
 
+    let tries = judge(log, exit, &summary);
     Analysis {
+        tries,
         completed,
         failures,
         fell_through_lines: fell.len(),

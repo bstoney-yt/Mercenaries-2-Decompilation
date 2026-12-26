@@ -1,7 +1,7 @@
 //! A stand-in for m2-alpha in the runner's tests: it writes a synthetic
 //! autoplay log to stderr and behaves by the `--skip-to` contract id
 //! (`FakePass`, `FakePanic`, `FakeHang`, `FakeStuck`, `FakeCrash`, `FakeAlarm`,
-//! `FakeQuit`). It
+//! `FakeQuit`, `FakeDies`). It
 //! reads no game data and draws nothing. Its first line says which wgpu
 //! backend it was told to use and whether it was pinned to a GPU. With
 //! `--scenes <file>` it plays each line's run in turn, between m2-alpha's
@@ -29,6 +29,22 @@ fn play(id: &str) -> Option<i32> {
             let _ = writeln!(e, "autoplay 30.0 s: objectives []");
             let _ = writeln!(e, "autoplay: contract 1 completed after 30.0 s of play");
             let _ = writeln!(e, "autoplay: 31.0 s played, 0 hops;");
+        }
+        // Dies once, takes Retry and finishes.
+        "FakeDies" => {
+            let _ = writeln!(
+                e,
+                "death: she died (player joined: true; a script watches her death: true)"
+            );
+            let _ = writeln!(
+                e,
+                "autoplay: contract cancelled (1 so far) after 2.5 s of play: by her death"
+            );
+            let _ = writeln!(
+                e,
+                "autoplay: she takes Retry on the failed contract's fanfare (HUD call 7, retry 1)"
+            );
+            return play("FakePass");
         }
         "FakePanic" => {
             let _ = writeln!(
