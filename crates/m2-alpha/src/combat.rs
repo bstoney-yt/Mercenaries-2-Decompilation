@@ -1423,6 +1423,21 @@ impl Arsenal {
         self.neck = node(s, NECK);
     }
 
+    /// The model `what` flies as: a rocket or lobbed round its own where
+    /// its template names one and it has loaded, else the RPG rocket or
+    /// the 40 mm round. `None`: nothing to draw ([`Flying::Shot`]'s own
+    /// model is drawn by its hash).
+    pub fn flying(&self, what: Flying) -> Option<&WeaponModel> {
+        let own = |m: Option<u32>| m.and_then(|m| self.by_model.get(&m));
+        match what {
+            Flying::Charge(m) => own(m),
+            Flying::Rocket(m) => own(m).or(self.rocket.as_ref()),
+            Flying::Grenade => self.grenade.as_ref(),
+            Flying::Round(m) => own(m).or(self.round.as_ref()).or(self.grenade.as_ref()),
+            Flying::Shot(_) => None,
+        }
+    }
+
     /// The model of her rifle `rifle`: else the carbine's, else the
     /// AK47's.
     pub fn hers(&self, rifle: &Rifle) -> Option<&WeaponModel> {
@@ -2292,9 +2307,11 @@ pub fn left_attach(skeleton: &Skeleton) -> Option<usize> {
 /// What flies, to draw: a rocket, a thrown grenade or a launched round.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Flying {
-    Rocket,
+    /// A rocket: its own model's name hash, where its round names one.
+    Rocket(Option<u32>),
     Grenade,
-    Round,
+    /// A lobbed round, and its own model as a rocket's.
+    Round(Option<u32>),
     /// C4 or a mine: its model's name hash.
     Charge(Option<u32>),
     /// A gun's round: its own model's name hash ([`Tracer`]).
@@ -2395,6 +2412,26 @@ fn passes_her(at: Vec3, dir: Vec3, len: f32, hit: Option<f32>, her: Vec3) -> Opt
     (closest.distance(her) < 0.45 && hit.is_none_or(|d| d >= s - 1.0)).then_some((s, closest))
 }
 
+/// How a round from a vehicle's mount looks in flight, as its own template
+/// has it. From samples: a projectile's template names its model
+/// (`ModelName`) and carries its trail itself, as `RPG Rocket`
+/// ([`fx::ROCKET`]) does.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Look {
+    /// Its ammunition's template, whose effects trail it.
+    template: u32,
+    model: Option<u32>,
+    /// Its number among the rounds so launched: its trail stays its own
+    /// when another of the salvo bursts.
+    id: u32,
+}
+
+/// The held effect's key for the trail of the round numbered `id`
+/// ([`Look::id`]), apart from the hand launchers' rockets'.
+fn trail_key(id: u32) -> u64 {
+    (2 << 32) | (1 << 31) | u64::from(id & 0x7fff_ffff)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Projectile {
     /// A rocket, or a tank's shell (no smoke trail, its own model),
@@ -2432,6 +2469,9 @@ enum Projectile {
         /// launched ([`m2_engine::ordnance::step_wobbling`]).
         noise: Option<m2_engine::ordnance::FlightNoise>,
         wobble: Option<m2_engine::ordnance::Wobble>,
+        /// A vehicle's mount's: its own model and trail. `None`: the RPG
+        /// rocket's stand in.
+        look: Option<Look>,
     },
     Grenade {
         at: Vec3,
@@ -2471,6 +2511,8 @@ enum Projectile {
         /// bay, which falls freely (inferred: the bay's `Bomb` template has
         /// a scale of 0 and no speed, so the step would hold it still).
         gravity: Option<f32>,
+        /// As a rocket's; `None`: the 40 mm round's model, no trail.
+        look: Option<Look>,
     },
     /// A thrown charge or mine: it sticks where it lands (C4) or lies
     /// there; C4 waits for the detonator (or its timer), a mine arms after
@@ -3064,6 +3106,8 @@ pub struct Combat {
     /// (`Switch_Primary`).
     pub vehicle_gun: usize,
     ripple: usize,
+    /// Rounds launched from vehicles' mounts so far ([`Look::id`]).
+    mount_launches: u32,
     /// Seconds until each gunner riding with her fires again
     /// ([`Combat::gunners_fire`]).
     /// The armies' vehicles' armed seats ([`crews_fire`](Self::crews_fire)),
@@ -3580,6 +3624,7 @@ impl Default for Combat {
             seat: 0,
             vehicle_gun: 0,
             ripple: 0,
+            mount_launches: 0,
             crews: std::collections::HashMap::new(),
             crew_firing: false,
             crew_homing: None,
@@ -3889,9 +3934,13 @@ impl Combat {
                 round,
                 ..
             } => Some((Flying::Shot(round.gun?.round_model?), at, velocity)),
-            Projectile::Rocket { at, velocity, .. } => Some((Flying::Rocket, at, velocity)),
+            Projectile::Rocket {
+                at, velocity, look, ..
+            } => Some((Flying::Rocket(look.and_then(|l| l.model)), at, velocity)),
             Projectile::Grenade { at, velocity, .. } => Some((Flying::Grenade, at, velocity)),
-            Projectile::Round { at, velocity, .. } => Some((Flying::Round, at, velocity)),
+            Projectile::Round {
+                at, velocity, look, ..
+            } => Some((Flying::Round(look.and_then(|l| l.model)), at, velocity)),
             Projectile::Charge {
                 at,
                 velocity,
@@ -5697,6 +5746,7 @@ impl Combat {
                 let speed = ammo.human_speed().max(1.0);
                 let velocity = lob_round(from, goal, speed, ammo.gravity).unwrap_or(aim * speed);
                 self.projectiles.push(Projectile::Round {
+                    look: None,
                     at: from,
                     velocity,
                     flown: 0.0,
@@ -5729,6 +5779,7 @@ impl Combat {
                     gravity: ammo.gravity,
                     noise: ammo.noise,
                     wobble: None,
+                    look: None,
                 });
                 if !self.flash_fx(Some(feel), from, fx_turn(aim)) {
                     self.effect(
@@ -6084,6 +6135,7 @@ impl Combat {
             gravity: l.ammo.gravity,
             noise: l.ammo.noise,
             wobble: None,
+            look: None,
         });
         if !self.flash_fx(Some(l.feel), from, fx_turn(dir)) {
             self.effect(
@@ -7403,6 +7455,7 @@ impl Combat {
             gravity: self.launcher.ammo.map_or(0.0, |a| a.gravity),
             noise: self.launcher.ammo.and_then(|a| a.noise),
             wobble: None,
+            look: None,
         });
         // Its flash, and the back-blast that links, in the barrel's frame:
         // its emitter gives off along +Z, out of the muzzle. The alpha's
@@ -7466,6 +7519,7 @@ impl Combat {
         let velocity =
             lob_round(from, goal, speed, scale).unwrap_or_else(|| farthest(goal - from, speed));
         self.projectiles.push(Projectile::Round {
+            look: None,
             at: from,
             velocity,
             flown: 0.0,
@@ -7504,6 +7558,7 @@ impl Combat {
         self.bombs_dropped += 1;
         let at = body.transform_point3(bay.at);
         self.projectiles.push(Projectile::Round {
+            look: None,
             at,
             velocity: f.physics.vehicle_velocity(id),
             flown: 0.0,
@@ -7615,10 +7670,8 @@ impl Combat {
             .filter(|_| hers)
             .and_then(|n| v.spec.barrel_of(n, v.turret, &v.aims))
             .map(|d| body.transform_vector3(d).normalize_or(forward));
-        let aim = match barrel {
-            Some(b) if to_goal.angle_between(b) > LAID => b,
-            _ => to_goal,
-        };
+        let along_barrel = barrel.filter(|b| to_goal.angle_between(*b) > LAID);
+        let aim = along_barrel.unwrap_or(to_goal);
         let flash_turn = flash_turn.or_else(|| fx_turn(aim));
         let w = &m.weapon;
         if self.ripple == 1 {
@@ -7650,6 +7703,36 @@ impl Combat {
         let mount = (i, seat_ix, priority);
         let stray = |c: &mut Self| c.mount_stray(mount, &feel, gap, aim);
         let one = stray(self);
+        let look = (w.flight() != m2_engine::weapons::Flight::Round).then(|| {
+            self.mount_launches = self.mount_launches.wrapping_add(1);
+            Look {
+                template: ammo.template,
+                model: ammo.model,
+                id: self.mount_launches,
+            }
+        });
+        if let Some(l) = look.filter(|_| hers) {
+            eprintln!(
+                "vehicle launch {}: {} ({:?}) from node {node:?} at {from:.1}, ammo {:08x} at {speed:.0} m/s, model {}, {:.1} deg off the nose, {}",
+                l.id,
+                w.name,
+                w.flight(),
+                l.template,
+                match l.model {
+                    Some(m) if f.arsenal.by_model.contains_key(&m) => format!("{m:08x}"),
+                    Some(m) => format!("{m:08x} not loaded (a stand-in drawn)"),
+                    None => "not named (a stand-in drawn)".to_owned(),
+                },
+                aim.angle_between(forward).to_degrees(),
+                match along_barrel {
+                    Some(b) => format!(
+                        "along its barrel, {:.1} deg off the crosshair's point {goal:.1}",
+                        b.angle_between(to_goal).to_degrees()
+                    ),
+                    None => format!("at the crosshair's point {goal:.1}"),
+                },
+            );
+        }
         match w.flight() {
             m2_engine::weapons::Flight::Round => {
                 for k in 0..w.pellets.max(1) {
@@ -7727,6 +7810,7 @@ impl Combat {
                 let velocity = lob_round(from, goal, speed, ammo.gravity).unwrap_or(aim * speed);
                 let velocity = Quat::from_rotation_arc(aim, one) * velocity;
                 self.projectiles.push(Projectile::Round {
+                    look,
                     at: from,
                     velocity,
                     flown: 0.0,
@@ -7773,6 +7857,7 @@ impl Combat {
                     gravity: ammo.gravity,
                     noise: ammo.noise,
                     wobble: None,
+                    look,
                 });
                 if !self.flash_fx(Some(w.feel), from, flash_turn) {
                     self.effect(
@@ -8525,6 +8610,7 @@ impl Combat {
                 gravity,
                 noise: None,
                 wobble: None,
+                look: None,
             });
             if let Some(v) = f.vehicles.get_mut(i) {
                 v.fired += 1;
@@ -9210,6 +9296,7 @@ impl Combat {
             gravity: ammo.gravity,
             noise: ammo.noise,
             wobble: None,
+            look: None,
         });
     }
 
@@ -10227,6 +10314,7 @@ impl Combat {
                 noise,
                 wobble,
                 model: _,
+                look,
             } => {
                 // Turning after the vehicle it locked on, no faster than its
                 // turn rate; one gone, or too far off its nose, is lost and
@@ -10350,7 +10438,7 @@ impl Combat {
                     return false;
                 }
                 if !*shell {
-                    puffs.push((*at, *velocity));
+                    puffs.push((*at, *velocity, *look));
                 }
                 *at += step;
                 *velocity = bent;
@@ -10449,7 +10537,11 @@ impl Combat {
                 flown,
                 blast,
                 gravity,
+                look,
             } => {
+                if look.is_some() {
+                    puffs.push((*at, *velocity, *look));
+                }
                 let (step, bent) = match *gravity {
                     Some(scale) => {
                         let (next, bent) = m2_engine::ordnance::step(
@@ -10560,15 +10652,23 @@ impl Combat {
         });
         self.seed = seed;
         self.homing_bursts += proximity_bursts;
-        for (k, (at, velocity)) in puffs.into_iter().enumerate() {
+        for (k, (at, velocity, look)) in puffs.into_iter().enumerate() {
             self.effect(Effect::Smoke { at, size: 0.4 }, 0.8);
-            // Rockets have no id: the k-th in flight (one at a time, as a
-            // rule). Its smoke in the rocket's frame: the trail's emitter
-            // points along -Z, out of the tail.
+            // A vehicle's rocket by its number, with its own template's
+            // trail. A hand launcher's have no id: the k-th in flight (one
+            // at a time, as a rule). Its smoke in the rocket's frame: the
+            // trail's emitter points along -Z, out of the tail.
+            let (template, key) = match look {
+                Some(l) => (FxTemplate::Id(l.template), trail_key(l.id)),
+                None => (
+                    FxTemplate::Name(fx::ROCKET.to_owned()),
+                    (2 << 32) | k as u64,
+                ),
+            };
             self.game_fx.push(GameFx {
-                template: FxTemplate::Name(fx::ROCKET.to_owned()),
+                template,
                 at,
-                hold: Some((2 << 32) | k as u64),
+                hold: Some(key),
                 turn: fx_turn(velocity),
                 owner: None,
                 surface: None,
@@ -14747,6 +14847,164 @@ pub(crate) mod tests {
         assert_eq!(v.rounds_of(&mg), Some(3));
         assert_eq!(v.rounds_of(&second), Some(2));
         assert!(v.take_round(&second));
+    }
+
+    /// An attack helicopter as her play had one (2026-12-24): a turret
+    /// with a gun on it, and in the driver's seat a machine gun, then two
+    /// rocket pods, the slowest weapon it mounts. Its rockets fall by
+    /// `gravity` and are drawn as model 77.
+    pub(crate) fn gunship(gravity: f32) -> ParkedVehicle {
+        use m2_engine::tuning::{GunTuning, VehicleTuning};
+        use m2_engine::weapons::{GunUi, Mounted};
+        let ui = |icon| {
+            Some(GunUi {
+                icon,
+                reticle: icon + 1,
+                crosshair: true,
+                reticle_type: 0,
+                health_type: 0,
+            })
+        };
+        let mut pods = gun(2, 8, true);
+        pods.rate_of_fire = 60.0;
+        pods.ui = ui(0x20);
+        pods.ammo.velocity = 60.0;
+        pods.ammo.gravity = gravity;
+        pods.ammo.model = Some(77);
+        let mut mg = gun(1, 300, false);
+        mg.ui = ui(0x10);
+        let mut spec = crate::npc::tests::tank(VehicleTuning {
+            gun: Some(GunTuning {
+                weapon: 2,
+                rate_of_fire: 60.0,
+                rounds: 8,
+                velocity: 60.0,
+                max_velocity: 60.0,
+                gravity_scale: gravity,
+                flash: None,
+                sound_bank: None,
+            }),
+            ..VehicleTuning::default()
+        });
+        spec.kind = m2_engine::vehicle::HELICOPTER.into();
+        spec.tracked = false;
+        spec.armed = [mg, pods]
+            .into_iter()
+            .enumerate()
+            .map(|(priority, weapon)| Mounted {
+                seat: m2_assets::name_hash("seat_driver"),
+                priority,
+                nodes: vec![None; weapon.template as usize],
+                weapon,
+            })
+            .collect();
+        ParkedVehicle {
+            spec,
+            model: crate::npc::tests::empty_model(),
+            id: None,
+            wrecked: false,
+            guid: None,
+            spot: None,
+            crew: Vec::new(),
+            turret: 0.0,
+            hijack_nodes: Vec::new(),
+            door_turns: Vec::new(),
+            gun: 0.0,
+            aims: Vec::new(),
+            rolled: 0.0,
+            fake_wheels: None,
+            fired: 0,
+            mg_fired: 0,
+            mount_fired: Vec::new(),
+            damage: 0.0,
+            hit: 0.0,
+            parts: None,
+            loose: Vec::new(),
+            debris_thrown: false,
+            gone: false,
+        }
+    }
+
+    // #1747: her helicopter's rockets went as a tank's shells: along the
+    // turret, with no trail, and (a shell with no model) unseen. They leave
+    // as the seat's mount: for the crosshair however far off the nose
+    // (0x82298208), as their own template's model with its trail.
+    #[test]
+    fn a_helicopters_rockets_are_seen_and_make_for_the_crosshair() {
+        for gravity in [0.0, 1.0] {
+            let dt = 1.0 / 60.0;
+            let mut physics = ground();
+            let mut heli = gunship(gravity);
+            assert!(!heli.spec.cannon(), "its pods are no tank's cannon");
+            let id = physics.add_vehicle(&heli.spec, Vec3::Y * 60.0, 0.0);
+            heli.id = Some(id);
+            let mut vehicles = vec![heli];
+            // She looks 40 degrees to the side of its nose, a little down.
+            let mut player = Player::new(0.0, 60.0, 0.0, None);
+            player.character.position = Vec3::Y * 60.0;
+            player.driving = Some(0);
+            player.seated = true;
+            player.yaw = 40f32.to_radians();
+            player.pitch = -0.3;
+            let mut people = People::default();
+            let mut arsenal = Arsenal::default();
+            let model = || crate::npc::tests::empty_model();
+            arsenal.add_model(77, model(), (Vec3::Z, None), None);
+            arsenal.add("rocket", model(), (Vec3::Z, None), None);
+            let mut combat = Combat {
+                vehicle_gun: 1,
+                ..Combat::default()
+            };
+            let fire = Trigger {
+                fire: true,
+                ..Trigger::default()
+            };
+            let mut trails = std::collections::HashSet::new();
+            let mut first = None;
+            // Long enough for a second rocket, a second after the first.
+            for _ in 0..70 {
+                let mut field = Field {
+                    physics: &mut physics,
+                    player: &mut player,
+                    people: &mut people,
+                    vehicles: &mut vehicles,
+                    arsenal: &arsenal,
+                    explosives: &mut [],
+                };
+                let goal = Combat::aim_point(field.physics, field.people, field.player, Some(id));
+                combat.step(&mut field, fire, dt);
+                first = first.or_else(|| {
+                    let (what, at, velocity) = combat.projectiles().next()?;
+                    Some((what, at, velocity, goal))
+                });
+                for fx in combat.game_fx.drain(..) {
+                    if fx.template == FxTemplate::Id(102) {
+                        assert!(fx.turn.is_some());
+                        trails.insert(fx.hold.expect("held as it flies"));
+                    }
+                }
+            }
+            let (what, at, velocity, goal) = first.expect("a rocket in flight");
+            let own = if gravity > 0.0 {
+                Flying::Round(Some(77))
+            } else {
+                Flying::Rocket(Some(77))
+            };
+            assert_eq!(what, own);
+            let drawn = arsenal.flying(what).expect("drawn");
+            assert!(std::ptr::eq(drawn, &arsenal.by_model[&77]));
+            // One whose model is not loaded has the RPG's stand in.
+            assert!(arsenal.flying(Flying::Rocket(Some(5))).is_some());
+            // For the crosshair, not down the nose (a lobbed one across).
+            let flat = |v: Vec3| v.with_y(0.0).normalize();
+            assert!(flat(velocity).angle_between(flat(goal - at)) < 0.02);
+            assert!(flat(velocity).angle_between(Vec3::Z) > 0.5);
+            if gravity == 0.0 {
+                assert!(velocity.angle_between(goal - at) < 0.02);
+            }
+            // Two rockets, each with a trail of its own.
+            assert_eq!(trails.len(), 2, "{trails:?}");
+        }
     }
 
     #[test]

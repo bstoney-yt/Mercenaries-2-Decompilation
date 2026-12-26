@@ -55,6 +55,7 @@ mod autoplay;
 mod autoplay_check;
 mod beam_check;
 mod bench;
+mod bike_log;
 mod binoculars;
 mod blip;
 mod boarding;
@@ -11475,7 +11476,7 @@ fn describe_vehicle_fire(game: &Game) {
             game.combat.shells(),
             game.combat
                 .projectiles()
-                .filter(|(what, ..)| *what == combat::Flying::Rocket)
+                .filter(|(what, ..)| matches!(what, combat::Flying::Rocket(_)))
                 .count()
         ),
         // The game's own flash leaves none of the alpha's to place.

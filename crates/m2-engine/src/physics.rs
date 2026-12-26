@@ -16055,6 +16055,113 @@ mod tests {
         assert!(end > 0.9986, "back up within 3 degrees in 10 s ({end})");
     }
 
+    /// A two-wheeled bike on the Offroad's record, steering by `handling`,
+    /// brought up to `kmh` and then steered `stick` left with the throttle
+    /// open for `seconds`: its front wheel's angle, radians, and how fast
+    /// it turns, degrees a second, both left positive.
+    fn bike_turn(
+        handling: crate::tuning::Handling,
+        kmh: f32,
+        stick: f32,
+        seconds: f32,
+    ) -> (f32, f32) {
+        let mut p = Physics::new();
+        floor(&mut p, 1, 0.0, 0.0, 0.0, 2000.0);
+        let wheel = |z: f32| crate::vehicle::WheelSpec {
+            centre: Vec3::new(0.0, 0.3, z),
+            radius: 0.3,
+            width: 0.15,
+            steers: z > 0.0,
+        };
+        let hull = (Vec3::new(-0.45, 0.0, -1.1), Vec3::new(0.45, 1.3, 1.1));
+        let mut bike = VehicleSpec {
+            wheels: vec![wheel(0.7), wheel(-0.75)],
+            bounds: hull,
+            hull,
+            mass: 300.0,
+            ..car()
+        };
+        bike.tuning.bike = Some(OFFROAD);
+        bike.tuning.springs = Some(OFFROAD_SPRINGS);
+        bike.tuning.engine = Some(OFFROAD_ENGINE);
+        bike.tuning.max_speed = Some(110.0 / 3.6);
+        bike.tuning.handling = Some(handling);
+        assert!(bike.is_bike());
+        let id = p.add_vehicle(&bike, Vec3::new(0.0, 0.2, -1500.0), 0.0);
+        let ride = |p: &mut Physics, steer: f32| {
+            p.drive(
+                id,
+                VehicleControls {
+                    throttle: 1.0,
+                    steer,
+                    ..Default::default()
+                },
+            );
+            p.step(DT);
+        };
+        for _ in 0..3600 {
+            if p.vehicle_speed(id) >= kmh / 3.6 {
+                break;
+            }
+            ride(&mut p, 0.0);
+        }
+        assert!(p.vehicle_speed(id) >= kmh / 3.6, "reached {kmh} km/h");
+        assert!(p.vehicle_spin(id).y.abs() < 0.01, "straight up to it");
+        for _ in 0..(seconds / DT).round() as usize {
+            ride(&mut p, stick);
+        }
+        (p.vehicle_wheels(id)[0].0, p.vehicle_spin(id).y.to_degrees())
+    }
+
+    /// Issue 1752. A bike's front wheel goes by the 360's rule for every
+    /// `_CarPhysicsV2` (0x821A020C, [`crate::tuning::Handling`]), slow and
+    /// fast: the stick's share of the lock, less by `HighSpeedSteerLoss`
+    /// towards its top speed, reached at the record's swing speed.
+    ///
+    /// The M151's steering record stands in for a bike's (none of theirs
+    /// is written down). The turn rates are what the port does with it,
+    /// not measurements of the original.
+    #[test]
+    fn a_bikes_turn_follows_the_stick_and_its_record_slow_and_fast() {
+        let m151 = crate::tuning::Handling {
+            steer_lock: 0.7,
+            steer_speed: 0.6,
+            low_speed: 35.0 / 3.6,
+            low_steer_speed: 0.9,
+            ..crate::tuning::Handling::DEFAULT
+        };
+        for (kmh, turns) in [(15.0, 32.0), (70.0, 48.0)] {
+            let (wheel, turn) = bike_turn(m151, kmh, 0.1, 0.5);
+            // A tenth of the lock, less a tenth at most of that by speed.
+            assert!((0.063..=0.07).contains(&wheel), "{kmh}: {wheel}");
+            assert!((turn - turns).abs() < 6.0, "{kmh}: {turn} deg/s");
+            // More stick, more turn; the other way, the other way.
+            let (_, more) = bike_turn(m151, kmh, 0.25, 0.5);
+            assert!(more > turn * 1.7, "{kmh}: {turn} then {more}");
+            let (_, right) = bike_turn(m151, kmh, -0.1, 0.5);
+            assert!((right + turn).abs() < 1.0, "{kmh}: {turn}, {right}");
+            // Full stick can't outrun the swing speed: 0.9 rad/s at most
+            // slow, 0.6 fast.
+            let (wheel, _) = bike_turn(m151, kmh, 1.0, 0.25);
+            let most = if kmh > 35.0 { 0.6 } else { 0.9 } * 0.25;
+            assert!(wheel > most * 0.6 && wheel <= most, "{kmh}: {wheel}");
+        }
+        // A record that loses more of its lock with speed turns less for
+        // the same stick at speed, and hardly less slow.
+        let eased = crate::tuning::Handling {
+            high_speed_loss: 0.7,
+            ..m151
+        };
+        let share = |kmh| bike_turn(eased, kmh, 0.1, 0.5).1 / bike_turn(m151, kmh, 0.1, 0.5).1;
+        let (slow, fast) = (share(15.0), share(100.0));
+        assert!(fast < 0.5 && slow > fast + 0.2, "{slow} slow, {fast} fast");
+        // The defaults, which a record with a 0 or missing field used to
+        // fall back to, are far sharper.
+        let (_, own) = bike_turn(m151, 70.0, 0.25, 0.25);
+        let (_, default) = bike_turn(crate::tuning::Handling::DEFAULT, 70.0, 0.25, 0.25);
+        assert!(default > own * 2.0, "{own} and {default}");
+    }
+
     /// A body for [`hold_bike`] alone: its spin and velocity, turned by
     /// angular impulses per kilogram over its inertia per kilogram
     /// (upright and heading +z, so its own axes are the world's).

@@ -805,6 +805,31 @@ impl Handling {
         diff_sign_inertia: 0.9,
     };
 
+    /// A `_CarPhysicsV2` record's, `field` its value by name: each as the
+    /// record gives it, 0 too, and the 360 code's default (0x823EB210) for
+    /// one it leaves out.
+    ///
+    /// Before, a 0 or missing `LowSpeedSteerSpeed` dropped the low speed
+    /// (`SteerSpeed` from a standstill), and a 0 or missing `SteerSpeed` or
+    /// `SteerMaxAngle` dropped the whole record for the defaults (1 rad, at
+    /// up to 10 rad/s).
+    pub fn read(field: impl Fn(&str) -> Option<f32>) -> Self {
+        let d = Self::DEFAULT;
+        let or = |name, or: f32| field(name).unwrap_or(or);
+        Self {
+            steer_lock: or("SteerMaxAngle", d.steer_lock),
+            steer_speed: or("SteerSpeed", d.steer_speed),
+            low_speed: field("LowSpeedLimit").map_or(d.low_speed, |v| v / 3.6),
+            low_steer_speed: or("LowSpeedSteerSpeed", d.low_steer_speed),
+            high_speed_loss: or("HighSpeedSteerLoss", d.high_speed_loss),
+            loss_braking: or("HighSpeedSteerLossBrakeMulti", d.loss_braking),
+            loss_coasting: or("HighSpeedSteerLossNoThrottleMulti", d.loss_coasting),
+            inertia: or("SteeringInertia", d.inertia),
+            no_input_inertia: or("SteerNoInputInertia", d.no_input_inertia),
+            diff_sign_inertia: or("SteerDiffSignInertia", d.diff_sign_inertia),
+        }
+    }
+
     /// Its lock's (and swing's) share left at `fast` (its speed's share
     /// of its `MaxSpeed`), with the throttle open or the brake on.
     pub fn range(&self, fast: f32, throttle: f32, brake: f32) -> f32 {
@@ -2406,22 +2431,7 @@ pub fn read(db: &Layer<'_>, damage: Option<&DamageTable>) -> HashMap<u32, Vehicl
                 })(),
                 handling: (|| {
                     let r = *car.of_template(id).first()?;
-                    let f = |name| car.float(r, name_hash(name)).filter(|v| *v > 0.0);
-                    let low = (|| Some((f("LowSpeedLimit")? / 3.6, f("LowSpeedSteerSpeed")?)))();
-                    let d = Handling::DEFAULT;
-                    let or = |name, or: f32| car.float(r, name_hash(name)).unwrap_or(or);
-                    Some(Handling {
-                        steer_lock: f("SteerMaxAngle").filter(|a| *a < 1.5)?,
-                        steer_speed: f("SteerSpeed")?,
-                        low_speed: low.map_or(0.0, |l| l.0),
-                        low_steer_speed: low.map_or(0.0, |l| l.1),
-                        high_speed_loss: or("HighSpeedSteerLoss", d.high_speed_loss),
-                        loss_braking: or("HighSpeedSteerLossBrakeMulti", d.loss_braking),
-                        loss_coasting: or("HighSpeedSteerLossNoThrottleMulti", d.loss_coasting),
-                        inertia: or("SteeringInertia", d.inertia),
-                        no_input_inertia: or("SteerNoInputInertia", d.no_input_inertia),
-                        diff_sign_inertia: or("SteerDiffSignInertia", d.diff_sign_inertia),
-                    })
+                    Some(Handling::read(|name| car.float(r, name_hash(name))))
                 })(),
                 springs: (|| {
                     let r = *car.of_template(id).first()?;
@@ -3332,6 +3342,34 @@ mod tests {
         close(ease(1.0, 0.0, 0.9, 1.5 / 60.0), 0.9 - 0.5 * 0.09);
         close(ease(1.0, 0.0, 0.0, 1.0 / 60.0), 0.0);
         close(ease(1.0, 0.0, 0.5, 20.0), 0.0);
+    }
+
+    // A steering record is taken field by field: a 0 is a 0, and only a
+    // missing field takes the 360's default.
+    #[test]
+    fn a_steering_record_keeps_its_zeros_and_its_other_fields() {
+        let close = |a: f32, b: f32| assert!((a - b).abs() < 1e-5, "{a} {b}");
+        assert_eq!(Handling::read(|_| None), Handling::DEFAULT);
+        // No swing at a standstill and half of `SteerSpeed` halfway to its
+        // limit, not `SteerSpeed` from the start.
+        let still = Handling::read(|name| match name {
+            "SteerMaxAngle" => Some(0.5),
+            "SteerSpeed" => Some(2.0),
+            "LowSpeedLimit" => Some(36.0),
+            "LowSpeedSteerSpeed" => Some(0.0),
+            _ => None,
+        });
+        close(still.swing(0.0), 0.0);
+        close(still.swing(5.0), 1.0);
+        close(still.swing(10.0), 2.0);
+        // One field missing leaves the others the record's.
+        let partial = Handling::read(|name| match name {
+            "SteerMaxAngle" => Some(0.5),
+            "HighSpeedSteerLoss" => Some(0.7),
+            _ => None,
+        });
+        assert_eq!((partial.steer_lock, partial.high_speed_loss), (0.5, 0.7));
+        assert_eq!(partial.steer_speed, Handling::DEFAULT.steer_speed);
     }
 
     // An axle's slowing as the 360 code works it out (0x8219FB08).
