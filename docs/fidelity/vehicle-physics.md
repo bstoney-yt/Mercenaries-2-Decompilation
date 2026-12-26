@@ -471,6 +471,10 @@ The water action (0x820C95BC) holds a set of hull points (+0x2A8 of them,
   Still invented: a car held against another while closing keeps
   restarting the timer (the 360 tests only new contact points); a
   wrecked or held car neither strikes nor is struck.
+- **Two cars meeting head-on at speed.** How the original parts them is
+  not recovered. The port's rule is **invented** (`physics.rs`
+  `Physics::watch_for_crashes`): see
+  [gaps/head-on-crashes.md](gaps/head-on-crashes.md).
 - **Record offsets.** The port reads fields by name hash, so the offsets
   above are for reference only.
 

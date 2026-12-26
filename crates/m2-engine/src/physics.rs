@@ -163,7 +163,11 @@ fn insert_collider(
 /// And a vehicle's bumper shapes ([`VehicleSpec::bumpers`]) meet no
 /// terrain and no building ([`collision_layers::BUMPER_LAYER`]), only the
 /// fixed models that are props.
+///
+/// And two cars crashing into each other push each other level
+/// ([`level_push`]; invented).
 struct HavokFriction<'a> {
+    crashing: &'a Crashing,
     off_ragdoll: &'a HashMap<r::ColliderHandle, Arc<[(u32, u32)]>>,
     keys: &'a HashMap<r::ColliderHandle, StaticKey>,
     links: &'a [r::ColliderHandle],
@@ -231,6 +235,23 @@ impl r::PhysicsHooks for HavokFriction<'_> {
         } else {
             None
         };
+        let (body_a, body_b) = (context.rigid_body1, context.rigid_body2);
+        let crash = body_a
+            .zip(body_b)
+            .filter(|&(x, y)| self.crashing.pair(x, y));
+        // Both cars of a crash: the way from the first's to the second's, and
+        // up from the ground they stand on.
+        let apart = crash.and_then(|(x, y)| {
+            let (x, y) = (context.bodies.get(x)?, context.bodies.get(y)?);
+            let way = vec3(y.center_of_mass() - x.center_of_mass());
+            Some((way, crash_up(top_of(x), top_of(y))))
+        });
+        // What else a car about to crash is near is met as ever.
+        let near_only = crash.is_none()
+            && [body_a, body_b]
+                .iter()
+                .flatten()
+                .any(|h| self.crashing.ahead.contains(h));
         if let Some(m) = context.rigid_mut() {
             if let Some((side, least)) = link_side
                 && m.normal.y * side <= least
@@ -245,6 +266,12 @@ impl r::PhysicsHooks for HavokFriction<'_> {
                 return;
             }
             *m.friction = mixed;
+            if near_only {
+                m.solver_contacts.retain(|c| c.dist < COLLISION_TOLERANCE);
+            }
+            if let Some(way) = apart.and_then(|(way, up)| level_push(vec3(*m.normal), way, up)) {
+                *m.normal = vector(way);
+            }
         }
     }
 }
@@ -3551,6 +3578,111 @@ const FAKE_STILL: f32 = 0.25;
 /// the 360 code; that it scales inverse mass is inferred.
 pub const CAR_MASS_CHANGE: f32 = 2.0;
 
+/// Two wheeled vehicles closing on each other faster than this (m/s,
+/// across the ground) may be about to crash
+/// ([`Physics::watch_for_crashes`]). Invented: under the 35 m/s the
+/// slowest throw was measured at.
+const CRASH_CLOSING: f32 = 25.0;
+/// Both must move faster than this too (m/s, across the ground): a car
+/// that runs into a standing or slow one was never thrown, and is left as
+/// it was. Invented: between the 5 m/s with no throw and the 10 with one.
+const CRASH_MOVING: f32 = 5.0;
+/// How near (m, centre to centre) such a pair's hulls are looked at: past
+/// any two vehicles' lengths. Invented.
+const CRASH_REACH: f32 = 30.0;
+/// How many steps off the hulls' meeting is seen. Invented: Rapier's broad
+/// phase takes the wider look ([`CRASH_AHEAD`]) at the end of a step for
+/// the next, so with one step's notice some pairs still met deep.
+const CRASH_STEPS: f32 = 2.0;
+/// How long (s) a pair stays crashing after its hulls were last about to
+/// meet so, while they push apart. Invented.
+const CRASH_TIME: f32 = 0.5;
+/// How far ahead (m) the contacts of a car about to crash are looked for,
+/// so they are met face to face before the hulls overlap: past what a car
+/// moves in a step. Invented.
+const CRASH_AHEAD: f32 = 2.0;
+/// The least upward share of a crashing car's own up for the ground to be
+/// taken from it ([`crash_up`]): 45 degrees. Invented.
+const CRASH_LEAN: f32 = std::f32::consts::FRAC_1_SQRT_2;
+/// The most (m) two crashing cars' centres of mass may differ in height for
+/// their push to be levelled: past it one is on top of the other. Invented.
+const CRASH_LEVEL_WITHIN: f32 = 1.0;
+
+/// The cars crashing into one another ([`Physics::watch_for_crashes`]).
+#[derive(Default)]
+struct Crashing {
+    /// Each pair, by chassis body and both ways round: the seconds it has
+    /// left.
+    pairs: HashMap<(r::RigidBodyHandle, r::RigidBodyHandle), f32>,
+    /// The cars whose hulls are about to meet another's: only these look
+    /// [`CRASH_AHEAD`].
+    ahead: HashSet<r::RigidBodyHandle>,
+}
+
+impl Crashing {
+    fn pair(&self, a: r::RigidBodyHandle, b: r::RigidBodyHandle) -> bool {
+        self.pairs.contains_key(&(a, b))
+    }
+}
+
+/// A body's own up axis, in the world.
+fn top_of(b: &r::RigidBody) -> Vec3 {
+    Quat::from_array(b.position().rotation.to_array()) * Vec3::Y
+}
+
+/// Up from the ground two crashing cars stand on: midway between their own
+/// ups `a` and `b`, so a crash on a hill is levelled along the hill; the
+/// world's up if either leans past [`CRASH_LEAN`]. Invented.
+fn crash_up(a: Vec3, b: Vec3) -> Vec3 {
+    if a.y.min(b.y) < CRASH_LEAN {
+        return Vec3::Y;
+    }
+    (a + b).normalize()
+}
+
+/// The way two crashing cars' hulls push each other: `normal` (from the
+/// first to the second) with its part along `up` taken out, or the level
+/// way from the first to the second (`apart`, their centres of mass) where
+/// `normal` is mostly along `up`. `None` leaves it as it is: one car is on
+/// top of the other. Invented ([`Physics::watch_for_crashes`]).
+fn level_push(normal: Vec3, apart: Vec3, up: Vec3) -> Option<Vec3> {
+    let over = apart.dot(up).abs();
+    let across = apart.reject_from_normalized(up);
+    if over >= CRASH_LEVEL_WITHIN || across.length() <= over {
+        return None;
+    }
+    let level = normal.reject_from_normalized(up);
+    let way = if level.length() < 0.5 { across } else { level };
+    Some(way.normalize())
+}
+
+/// Whether two bodies' solid shapes meet within `dt` as they move now,
+/// their spin aside.
+fn hulls_meet(all: &r::ColliderSet, a: &r::RigidBody, b: &r::RigidBody, dt: f32) -> bool {
+    let options = rapier3d::parry::query::ShapeCastOptions::with_max_time_of_impact(dt);
+    let solid = |body: &r::RigidBody| -> Vec<&r::Collider> {
+        (body.colliders().iter())
+            .filter_map(|&h| all.get(h).filter(|c| !c.is_sensor()))
+            .collect()
+    };
+    let theirs = solid(b);
+    solid(a).iter().any(|x| {
+        theirs.iter().any(|y| {
+            x.collision_groups().test(y.collision_groups())
+                && rapier3d::parry::query::cast_shapes(
+                    x.position(),
+                    a.linvel(),
+                    x.shape(),
+                    y.position(),
+                    b.linvel(),
+                    y.shape(),
+                    options,
+                )
+                .is_ok_and(|hit| hit.is_some())
+        })
+    })
+}
+
 /// The collision group of a model's leaves ([`CollisionShape::leaves`]):
 /// sensors that only a path search's queries and AI sight lines see.
 const LEAVES: r::Group = r::Group::GROUP_9;
@@ -4992,6 +5124,8 @@ pub struct Physics {
     car_mass_change: f32,
     /// The bodies of fake physics props ([`Physics::set_debris_fake`]).
     fakes: HashSet<r::RigidBodyHandle>,
+    /// The cars crashing into one another.
+    crashing: Crashing,
     /// The wheels' easing, one for the whole game ([`ease_axles`]): unset
     /// until the first wheeled vehicle drives.
     wheel_ease: Option<f32>,
@@ -5140,6 +5274,7 @@ impl Physics {
         Self {
             world,
             statics: HashMap::new(),
+            crashing: Crashing::default(),
             wheel_ease: None,
             keys: HashMap::new(),
             surfaces: HashMap::new(),
@@ -5759,9 +5894,11 @@ impl Physics {
             .filter_map(|&h| self.world.bodies.get(h))
             .flat_map(|b| b.colliders().iter().copied())
             .collect();
+        self.watch_for_crashes(dt);
         let lightened = self.lighten_fakes(dt);
         self.world.step_with_events(
             &HavokFriction {
+                crashing: &self.crashing,
                 off_ragdoll: &self.off_ragdoll,
                 keys: &self.keys,
                 links: &links,
@@ -5922,6 +6059,69 @@ impl Physics {
             if let Some(b) = self.world.bodies.get_mut(h) {
                 let v = b.linvel() + dv;
                 b.set_linvel(v, true);
+            }
+        }
+    }
+
+    /// Finds the wheeled vehicles whose hulls are about to crash into one
+    /// another: as they meet ([`CRASH_STEPS`]), their contact is looked
+    /// for ahead ([`CRASH_AHEAD`]), and for [`CRASH_TIME`] it pushes them
+    /// level ([`level_push`]). A near miss is none, and what else either
+    /// car touches is met as ever ([`HavokFriction`]).
+    ///
+    /// At 35 m/s each, two cars close 1.17 m in a step, so their hulls were
+    /// first found well inside each other, where the shortest way out of a
+    /// sloped hull is up: one car was thrown tens of metres (issue 1543).
+    /// Only pairs that threw each other so are taken: both moving
+    /// ([`CRASH_MOVING`]) and closing fast ([`CRASH_CLOSING`]).
+    ///
+    /// Invented: the 360's sweep meets only the world's layers 2 to 7
+    /// ([`Sweep`]), and how its Havok meets two fast cars is not traced
+    /// (docs/fidelity/gaps/head-on-crashes.md).
+    fn watch_for_crashes(&mut self, dt: f32) {
+        self.crashing.pairs.retain(|_, left| {
+            *left -= dt;
+            *left > 0.0
+        });
+        let before = std::mem::take(&mut self.crashing.ahead);
+        let level = |b: &r::RigidBody| vec3(b.linvel()).with_y(0.0);
+        let cars: Vec<(&r::RigidBody, r::RigidBodyHandle)> = self
+            .vehicles
+            .iter()
+            .flatten()
+            .filter(|v| v.car_hull && !v.tracked && !v.held)
+            .filter_map(|v| {
+                let h = v.controller.chassis;
+                Some((self.world.bodies.get(h)?, h))
+            })
+            .filter(|(b, _)| level(b).length() > CRASH_MOVING)
+            .collect();
+        for (i, &(a, ha)) in cars.iter().enumerate() {
+            for &(b, hb) in &cars[i + 1..] {
+                let apart = vec3(b.center_of_mass() - a.center_of_mass());
+                let closing = (level(a) - level(b)).dot(apart.with_y(0.0).normalize_or_zero());
+                if closing > CRASH_CLOSING
+                    && apart.length() < CRASH_REACH
+                    && hulls_meet(&self.world.colliders, a, b, CRASH_STEPS * dt)
+                {
+                    for (x, y) in [(ha, hb), (hb, ha)] {
+                        self.crashing.pairs.insert((x, y), CRASH_TIME);
+                        self.crashing.ahead.insert(x);
+                    }
+                }
+            }
+        }
+        // Only on a change: a touched body is looked at again. In order, so
+        // a run repeats.
+        let mut changed: Vec<_> = before
+            .symmetric_difference(&self.crashing.ahead)
+            .copied()
+            .collect();
+        changed.sort_unstable_by_key(|h| h.into_raw_parts());
+        for h in changed {
+            if let Some(b) = self.world.bodies.get_mut(h) {
+                let ahead = self.crashing.ahead.contains(&h);
+                b.set_soft_ccd_prediction(if ahead { CRASH_AHEAD } else { 0.0 });
             }
         }
     }
@@ -18100,6 +18300,236 @@ mod tests {
             }
         }
         panic!("they never met");
+    }
+
+    /// [`car`] with a jeep's shape for its hull: a low nose under a cab
+    /// (a box's flat ends don't show a throw as a sloped hull does).
+    fn jeep() -> VehicleSpec {
+        let mut hull = Vec::new();
+        for x in [-1.0, 1.0] {
+            for (y, z) in [(0.4, -2.2), (0.4, 2.2), (0.7, -2.2), (0.7, 2.2)] {
+                hull.push(Vec3::new(x, y, z));
+            }
+            hull.extend([Vec3::new(x, 1.3, -2.0), Vec3::new(x, 1.3, 0.5)]);
+        }
+        VehicleSpec {
+            shapes: vec![hull].into(),
+            ..car()
+        }
+    }
+
+    /// Two jeeps sent at each other at `speed` m/s each, `aside` metres off
+    /// line, with one `standing` still if asked: over 12 starting gaps (where
+    /// in a step they first meet), the most either rose and the least either
+    /// stayed upright. They coast, or with `throttle` the moving ones hold
+    /// theirs wide open and only the second from their first contact counts:
+    /// held on, a jeep then rears up against what it pushes
+    /// (docs/fidelity/gaps/head-on-crashes.md).
+    fn head_on(speed: f32, aside: f32, standing: bool, throttle: bool) -> (f32, f32) {
+        let go = VehicleControls {
+            throttle: 1.0,
+            ..Default::default()
+        };
+        let (mut rose, mut upright) = (0.0f32, 1.0f32);
+        for k in 0..12 {
+            let mut p = Physics::new();
+            floor(&mut p, 1, 0.0, 0.0, 0.0, 500.0);
+            p.step(DT);
+            let a = p.add_vehicle(&jeep(), Vec3::new(0.0, 0.1, 0.0), 0.0);
+            let gap = 20.0 + k as f32 * 0.1;
+            let back = std::f32::consts::PI;
+            let b = p.add_vehicle(&jeep(), Vec3::new(aside, 0.1, gap), back);
+            for _ in 0..120 {
+                p.step(DT);
+            }
+            let rest = p.vehicle_transform(a).unwrap().w_axis.y;
+            p.set_vehicle_velocity(a, Vec3::Z * speed);
+            if !standing {
+                p.set_vehicle_velocity(b, -Vec3::Z * speed);
+            }
+            let mut met = None;
+            for i in 0..180 {
+                if throttle {
+                    p.drive(a, go);
+                    if !standing {
+                        p.drive(b, go);
+                    }
+                }
+                p.step(DT);
+                if !p.vehicle_bumps(a).is_empty() {
+                    met.get_or_insert(i);
+                }
+                if throttle && met.is_some_and(|first| i > first + 60) {
+                    break;
+                }
+                for id in [a, b] {
+                    let at = p.vehicle_transform(id).unwrap();
+                    rose = rose.max(at.w_axis.y - rest);
+                    upright = upright.min(at.y_axis.y);
+                }
+            }
+            assert!(met.is_some(), "they never met");
+        }
+        (rose, upright)
+    }
+
+    // Issue 1543: a jeep hit head-on flew over palm height.
+    #[test]
+    fn jeeps_meeting_head_on_at_speed_stay_on_the_ground() {
+        for speed in [17.75, 35.0] {
+            let (rose, upright) = head_on(speed, 0.0, false, false);
+            assert!(rose < 0.5, "at {speed} m/s each one rose {rose} m");
+            assert!(upright > 0.9, "at {speed} m/s each one tipped: {upright}");
+        }
+    }
+
+    #[test]
+    fn jeeps_meeting_off_line_at_speed_stay_on_the_ground() {
+        for aside in [0.9, 1.6] {
+            let (rose, upright) = head_on(35.0, aside, false, false);
+            assert!(rose < 0.5, "{aside} m off line one rose {rose} m");
+            assert!(upright > 0.9, "{aside} m off line one tipped: {upright}");
+        }
+    }
+
+    #[test]
+    fn jeeps_meeting_at_full_throttle_are_not_thrown_by_the_hit() {
+        for speed in [17.75, 35.0] {
+            for aside in [0.0, 0.9, 1.6] {
+                let (rose, upright) = head_on(speed, aside, false, true);
+                assert!(rose < 0.5, "{speed} m/s, {aside} m off: rose {rose} m");
+                assert!(upright > 0.9, "{speed} m/s, {aside} m off: {upright}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_jeep_driven_into_a_standing_one_at_speed_stays_on_the_ground() {
+        let (rose, upright) = head_on(35.0, 0.0, true, false);
+        assert!(rose < 0.5, "one rose {rose} m");
+        assert!(upright > 0.9, "one tipped: {upright}");
+    }
+
+    // A crash is its pair's alone: near misses, slower and standing cars and
+    // whatever else the cars touch are met as they were without the rule.
+    #[test]
+    fn only_a_fast_meeting_of_two_moving_cars_is_a_crash() {
+        let crashes = |a_speed: f32, b_speed: f32, aside: f32| {
+            let mut p = Physics::new();
+            floor(&mut p, 1, 0.0, 0.0, 0.0, 500.0);
+            let a = p.add_vehicle(&jeep(), Vec3::new(0.0, 0.1, 0.0), 0.0);
+            let back = std::f32::consts::PI;
+            let b = p.add_vehicle(&jeep(), Vec3::new(aside, 0.1, 12.0), back);
+            for _ in 0..60 {
+                p.step(DT);
+            }
+            p.set_vehicle_velocity(a, Vec3::Z * a_speed);
+            p.set_vehicle_velocity(b, -Vec3::Z * b_speed);
+            let (mut crashed, mut met) = (false, false);
+            for _ in 0..60 {
+                p.step(DT);
+                crashed |= !p.crashing.pairs.is_empty();
+                met |= !p.vehicle_bumps(a).is_empty();
+            }
+            (crashed, met)
+        };
+        assert_eq!(crashes(35.0, 35.0, 0.0), (true, true));
+        assert_eq!(crashes(35.0, 35.0, 2.3), (false, false), "a near miss");
+        assert_eq!(crashes(35.0, 0.0, 0.0), (false, true), "a standing car");
+        assert_eq!(crashes(12.0, 12.0, 0.0), (false, true), "a slower hit");
+    }
+
+    #[test]
+    fn a_car_beside_an_oncoming_one_meets_a_wall_as_it_did() {
+        // Into a wall across half its lane, with an oncoming jeep in the
+        // next lane, or none: the same to the last bit. Looking ahead for
+        // every contact near an oncoming car (the first cut of the fix) had
+        // it stop up to a step sooner.
+        let run = |oncoming: bool, k: usize| {
+            let mut p = Physics::new();
+            floor(&mut p, 1, 0.0, 0.0, 0.0, 500.0);
+            let wall = CollisionShape::cuboid(Vec3::new(3.0, 1.0, 1.0));
+            let at = Vec3::new(-2.0, 0.0, 25.0);
+            p.add_static(StaticKey::Cell(2), &wall, at, Quat::IDENTITY);
+            let a = p.add_vehicle(&jeep(), Vec3::new(0.0, 0.1, 0.0), 0.0);
+            let gap = if oncoming { 30.0 + k as f32 } else { 300.0 };
+            let back = std::f32::consts::PI;
+            let b = p.add_vehicle(&jeep(), Vec3::new(4.5, 0.1, gap), back);
+            for _ in 0..60 {
+                p.step(DT);
+            }
+            p.set_vehicle_velocity(a, Vec3::Z * 35.0);
+            p.set_vehicle_velocity(b, -Vec3::Z * 35.0);
+            let mut path = Vec::new();
+            for _ in 0..60 {
+                p.step(DT);
+                path.push(p.vehicle_transform(a).unwrap().w_axis);
+            }
+            path
+        };
+        let alone = run(false, 0);
+        for k in 0..8 {
+            assert_eq!(run(true, k), alone, "the oncoming car {k} m on");
+        }
+    }
+
+    // What each takes of a crash goes by the closing speed along the contact's
+    // normal (`vehicle_crashes` in the alpha): head-on, nearly all of it.
+    #[test]
+    fn a_head_on_crash_is_felt_at_its_closing_speed() {
+        for k in 0..12 {
+            let mut p = Physics::new();
+            floor(&mut p, 1, 0.0, 0.0, 0.0, 500.0);
+            let a = p.add_vehicle(&jeep(), Vec3::new(0.0, 0.1, 0.0), 0.0);
+            let at = Vec3::new(0.0, 0.1, 20.0 + k as f32 * 0.1);
+            let b = p.add_vehicle(&jeep(), at, std::f32::consts::PI);
+            for _ in 0..60 {
+                p.step(DT);
+            }
+            p.set_vehicle_velocity(a, Vec3::Z * 35.0);
+            p.set_vehicle_velocity(b, -Vec3::Z * 35.0);
+            let felt = (0..60).find_map(|_| {
+                p.step(DT);
+                let (_, _, normal) = *p.vehicle_bumps(a).first()?;
+                let closing = p.vehicle_velocity_before(a) - p.vehicle_velocity_before(b);
+                Some(closing.dot(normal).abs())
+            });
+            let felt = felt.expect("they never met");
+            assert!(felt > 60.0, "gap {k}: felt at {felt} m/s");
+        }
+    }
+
+    #[test]
+    fn a_crash_on_a_hill_is_levelled_along_the_hill() {
+        let (sin, cos) = 15f32.to_radians().sin_cos();
+        let up = Vec3::new(0.0, cos, -sin);
+        let along = Vec3::new(0.0, sin, cos);
+        assert!((crash_up(up, up) - up).length() < 1e-6);
+        // 4.4 m apart up the hill is 1.1 m of height, and none is on top.
+        let way = level_push(up * 0.9 + along * 0.44, along * 4.4, up).unwrap();
+        assert!((way - along).length() < 1e-5, "{way}");
+        // One on its side says nothing of the ground.
+        assert_eq!(crash_up(up, Vec3::X), Vec3::Y);
+    }
+
+    #[test]
+    fn crashing_cars_push_level_unless_one_is_on_top() {
+        // Met deep, a sloped hull's push is mostly up: level along the line
+        // between them instead.
+        let up = Vec3::new(0.0, 0.94, 0.33).normalize();
+        assert_eq!(
+            level_push(up, Vec3::new(0.0, 0.2, 3.0), Vec3::Y),
+            Some(Vec3::Z)
+        );
+        // A side's push keeps its own level way.
+        let side = Vec3::new(0.8, 0.6, 0.0);
+        assert_eq!(
+            level_push(side, Vec3::new(1.6, 0.0, 3.0), Vec3::Y),
+            Some(Vec3::X)
+        );
+        // One on top of the other: left as it is.
+        assert_eq!(level_push(Vec3::Y, Vec3::new(0.0, 1.2, 0.5), Vec3::Y), None);
+        assert_eq!(level_push(Vec3::Y, Vec3::new(0.0, 0.6, 0.2), Vec3::Y), None);
     }
 
     #[test]
