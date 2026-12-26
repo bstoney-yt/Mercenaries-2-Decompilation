@@ -177,4 +177,4 @@ pub use stream::{Frustum, World, WorldSettings, WorldStats};
 pub use technique::Technique;
 pub use tuning::VehicleTuning;
 pub use vehicle::{Catalogue, CatalogueEntry, PersonModel, Rest, VehicleSpec};
-pub use world::{TemplateInfo, TemplatePlacement, Templates, VehicleKind, WorldIndex};
+pub use world::{Arming, TemplateInfo, TemplatePlacement, Templates, VehicleKind, WorldIndex};

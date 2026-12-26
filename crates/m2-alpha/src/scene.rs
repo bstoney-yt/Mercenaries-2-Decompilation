@@ -4190,7 +4190,6 @@ impl Scene {
                 return spec.tuned(None);
             };
             let t = db.tuning_for(&spec.label, spec.model);
-            let arm = db.armament_for(&spec.label, spec.model);
             let driver = db.driver_points_for(&spec.label, spec.model);
             let markers = (spec.seat, spec.door);
             let has = |h: u32| spec.node_names.contains(&h);
@@ -4205,7 +4204,7 @@ impl Scene {
                 "driver: {}: seat {:?} door {:?} (seat data {driver:x?}, nodes found {found:?}; fixed markers {:?} {:?})",
                 spec.label, spec.seat, spec.door, markers.0, markers.1,
             );
-            let mut spec = spec.tuned(t).armed_with(arm, &db.arms);
+            let mut spec = db.arm(spec.tuned(t));
             // The Osprey drops the bombing run's bombs from its bay.
             if m2_engine::osprey::is_osprey(spec.model) {
                 let blast = m2_engine::standin::bomb_blast(db);

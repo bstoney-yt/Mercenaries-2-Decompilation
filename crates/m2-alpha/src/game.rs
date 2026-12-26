@@ -335,6 +335,8 @@ pub struct Game {
     /// The vehicle she last got into: the use key sticks to its entrances
     /// ([`entrance_pick`]).
     pub last_vehicle: Option<usize>,
+    /// The vehicles whose guns the log has told of ([`first_seat_line`]).
+    seats_logged: std::collections::HashSet<(u32, String)>,
     /// The island's ladders ([`crate::ladders`]).
     pub ladders: crate::ladders::Ladders,
     /// The island's benches, chairs and the like, calling people over
@@ -761,6 +763,7 @@ impl Game {
             use_picked: None,
             unusable: HashSet::new(),
             last_vehicle: None,
+            seats_logged: Default::default(),
             ladders: Default::default(),
             social: Default::default(),
             climb: None,
@@ -3032,6 +3035,12 @@ impl Game {
             // parts where they met.
             split("vehicles: cargo carried");
             self.combat.driven = self.scene.player.as_ref().and_then(|p| p.driving);
+            if let Some(v) = (self.combat.driven).and_then(|i| self.scene.vehicles.get(i))
+                && let Some(line) =
+                    first_seat_line(&mut self.seats_logged, &world.index.template_db, &v.spec)
+            {
+                eprintln!("{line}");
+            }
             let crashes = crate::spans::time("vehicles: crashes", || {
                 self.combat
                     .vehicle_crashes(&mut world.physics, &mut self.scene.vehicles)
@@ -4476,20 +4485,13 @@ impl Game {
                     && !self.aim_off
                     && !self.cinematic =>
             {
-                match p.driving {
-                    Some(i) => self
-                        .scene
-                        .vehicles
-                        .get(i)
-                        .filter(|v| {
-                            (v.spec.muzzle.is_some() || !v.spec.armed.is_empty()) && !v.wrecked
-                        })
-                        .map(|v| Combat::aim_point(&w.physics, &self.scene.people, p, v.id)),
-                    None if self.on_foot && p.landed => {
-                        Some(Combat::aim_point(&w.physics, &self.scene.people, p, None))
-                    }
-                    None => None,
-                }
+                crosshair_point(
+                    &w.physics,
+                    &self.scene.people,
+                    &self.scene.vehicles,
+                    p,
+                    self.on_foot,
+                )
             }
             _ => None,
         };
@@ -8686,6 +8688,37 @@ fn has_driver(crew: &[(String, String)]) -> bool {
         .any(|(seat, _)| seat.to_ascii_lowercase().contains("driver"))
 }
 
+/// The point the crosshair is on: on foot, or aboard a vehicle with a gun
+/// ([`m2_engine::VehicleSpec::has_gun`]) that is no wreck.
+fn crosshair_point(
+    physics: &Physics,
+    people: &crate::npc::People,
+    vehicles: &[ParkedVehicle],
+    p: &Player,
+    on_foot: bool,
+) -> Option<Vec3> {
+    match p.driving {
+        Some(i) => vehicles
+            .get(i)
+            .filter(|v| v.spec.has_gun() && !v.wrecked)
+            .map(|v| Combat::aim_point(physics, people, p, v.id)),
+        None if on_foot && p.landed => Some(Combat::aim_point(physics, people, p, None)),
+        None => None,
+    }
+}
+
+/// The log's line on the guns of the vehicle she sits in, the first time
+/// for its model and label (`told`): variants share a model, so a soft-top
+/// is told of apart from the gun jeep.
+fn first_seat_line(
+    told: &mut std::collections::HashSet<(u32, String)>,
+    db: &m2_engine::Templates,
+    spec: &m2_engine::VehicleSpec,
+) -> Option<String> {
+    told.insert((spec.model, spec.label.clone()))
+        .then(|| db.arming_report(spec))
+}
+
 /// She gets into `v`'s driver's seat: whoever drove it is put out (its
 /// crew forgets them: playtest 4, no car could be taken from traffic).
 /// The templates of those put out.
@@ -10761,6 +10794,76 @@ mod tests {
         // A seat well clear of the box (a bike's, out over its side).
         spec.seat = Some(Vec3::new(2.0, 2.5, 0.0));
         assert!(!super::seat_in_hull(&none, None, Mat4::IDENTITY, &spec));
+    }
+
+    /// A covered jeep she drives has no crosshair, by the way the HUD
+    /// picks it; a gun jeep, a tank under a texture's label with a bare
+    /// variant, and a vehicle no template describes have theirs, while
+    /// they stand. Synthetic templates.
+    #[test]
+    fn a_vehicle_without_a_gun_has_no_crosshair() {
+        let db = crate::combat::tests::gun_templates(&[
+            ("Jeep Gun", 1, Some(600.0), true),
+            ("Jeep Softtop", 1, None, false),
+            ("Tank (Bare)", 2, None, false),
+            ("Tank (Full)", 2, Some(45.0), true),
+        ]);
+        for (kind, label, model, shown) in [
+            ("car", "Jeep Softtop", 1, false),
+            ("car", "Jeep Gun", 1, true),
+            ("tank", "Tank (Full)", 2, true),
+            ("tank", "vz_veh_tank", 2, true),
+            ("tank", "vz_veh_other", 3, true),
+        ] {
+            let spec = crate::combat::tests::from_templates(&db, kind, label, model);
+            assert!(spec.muzzle.is_some(), "{label}: a muzzle alone is no gun");
+            let mut physics = m2_engine::Physics::default();
+            let id = physics.add_vehicle(&spec, Vec3::new(0.0, 0.1, 0.0), 0.0);
+            physics.step(1.0 / 60.0);
+            let mut vehicles = vec![crate::scene::tests::parked(None, None)];
+            vehicles[0].spec = spec;
+            vehicles[0].id = Some(id);
+            let mut p = Player::new(0.0, 0.0, 0.0, None);
+            let people = crate::npc::People::default();
+            let at = |v: &[ParkedVehicle], p: &Player, on_foot| {
+                super::crosshair_point(&physics, &people, v, p, on_foot)
+            };
+            p.landed = true;
+            assert!(at(&vehicles, &p, true).is_some(), "on foot");
+            assert!(at(&vehicles, &p, false).is_none(), "flying the camera");
+            p.driving = Some(0);
+            assert_eq!(at(&vehicles, &p, true).is_some(), shown, "{label}");
+            vehicles[0].wrecked = true;
+            assert!(at(&vehicles, &p, true).is_none(), "{label} wrecked");
+        }
+    }
+
+    /// The log tells of a vehicle's guns the first time she takes a seat:
+    /// once a label and model, the soft-top's apart from the gun jeep's.
+    #[test]
+    fn the_log_names_a_vehicles_guns_once() {
+        let db = crate::combat::tests::gun_templates(&[
+            ("Jeep Gun", 1, Some(600.0), true),
+            ("Jeep Softtop", 1, None, false),
+        ]);
+        let mut told = std::collections::HashSet::new();
+        let mut line = |label: &str| {
+            let spec = crate::combat::tests::from_templates(&db, "car", label, 1);
+            super::first_seat_line(&mut told, &db, &spec)
+        };
+        let gun = line("Jeep Gun").unwrap();
+        assert!(gun.contains("template Jeep Gun (80000001); given"), "{gun}");
+        assert!(gun.ends_with("crosshair: yes"), "{gun}");
+        let bare = line("Jeep Softtop").unwrap();
+        assert!(
+            bare.contains("template Jeep Softtop (80000002); refused"),
+            "{bare}"
+        );
+        assert!(bare.ends_with("crosshair: no"), "{bare}");
+        let texture = line("vz_veh_jeep").unwrap();
+        assert!(texture.contains("none of that name; refused"), "{texture}");
+        assert_eq!(line("Jeep Gun"), None);
+        assert_eq!(line("Jeep Softtop"), None);
     }
 
     // Riding seated, no weapon is drawn in her hands: none fires either.
