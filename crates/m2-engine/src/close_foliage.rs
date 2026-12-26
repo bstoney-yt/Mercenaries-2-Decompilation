@@ -30,6 +30,10 @@ const EVERY: Duration = Duration::from_secs(2);
 /// How long the same thing is not named again.
 const AGAIN: Duration = Duration::from_secs(30);
 
+/// How many of each kind are named a look, the largest first; how many more
+/// there were goes on the last one's line.
+const EACH: usize = 3;
+
 /// What draws the foliage.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Kind {
@@ -45,8 +49,9 @@ pub enum Kind {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Close {
     pub kind: Kind,
-    /// Its model, or a scatter's texture.
-    pub what: u32,
+    /// Which one it is: its entity, or a scatter instance's place
+    /// ([`place_id`]).
+    pub id: u64,
     /// How large it is ([`fill`]).
     pub fill: f32,
     pub line: String,
@@ -56,6 +61,11 @@ pub struct Close {
 /// (`distance`, metres; counted from 0.1).
 pub fn fill(size: f32, distance: f32) -> f32 {
     size / distance.max(0.1)
+}
+
+/// Which scatter instance stands at `at`.
+pub fn place_id(at: Vec3) -> u64 {
+    u64::from(at.x.to_bits()) << 32 | u64::from(at.z.to_bits())
 }
 
 /// How far `eye` is from the box `lo`..`hi` placed by `at` (0 inside it),
@@ -81,7 +91,7 @@ pub fn has_wind_sets(model: &GpuModel) -> bool {
 #[derive(Debug, Default)]
 pub struct CloseLog {
     looked: Option<Instant>,
-    named: HashMap<(Kind, u32), Instant>,
+    named: HashMap<(Kind, u64), Instant>,
 }
 
 impl CloseLog {
@@ -94,19 +104,25 @@ impl CloseLog {
         due
     }
 
-    /// The lines to log of `found`: the largest of each kind not named
-    /// lately.
+    /// The lines to log of `found`: the largest [`EACH`] of each kind not
+    /// named lately.
     pub fn lines(&mut self, mut found: Vec<Close>, now: Instant) -> Vec<String> {
         (self.named).retain(|_, t| now.duration_since(*t) < AGAIN);
-        found.retain(|c| !self.named.contains_key(&(c.kind, c.what)));
+        found.retain(|c| !self.named.contains_key(&(c.kind, c.id)));
         found.sort_by(|a, b| a.kind.cmp(&b.kind).then(b.fill.total_cmp(&a.fill)));
-        found.dedup_by_key(|c| c.kind);
-        (found.into_iter())
-            .map(|c| {
-                self.named.insert((c.kind, c.what), now);
-                c.line
-            })
-            .collect()
+        let mut out = Vec::new();
+        for of_kind in found.chunk_by(|a, b| a.kind == b.kind) {
+            for (k, c) in of_kind.iter().take(EACH).enumerate() {
+                self.named.insert((c.kind, c.id), now);
+                let more = of_kind.len() - (k + 1);
+                out.push(if k + 1 == EACH && more > 0 {
+                    format!("{} (and {more} more of this kind, not named)", c.line)
+                } else {
+                    c.line.clone()
+                });
+            }
+        }
+        out
     }
 }
 
@@ -129,27 +145,31 @@ mod tests {
     }
 
     #[test]
-    fn the_largest_of_each_kind_is_named_and_not_again_for_a_while() {
-        let of = |kind, what, fill| Close {
+    fn the_largest_of_each_kind_are_named_and_not_again_for_a_while() {
+        let of = |kind, id, fill| Close {
             kind,
-            what,
+            id,
             fill,
-            line: format!("{what}"),
+            line: format!("{id}"),
         };
         let found = || {
             vec![
                 of(Kind::Model, 1, 3.0),
                 of(Kind::Model, 2, 9.0),
                 of(Kind::StandIn, 3, 4.0),
+                of(Kind::Model, 4, 5.0),
+                of(Kind::Model, 5, 2.5),
+                of(Kind::Model, 6, 2.0),
             ]
         };
         let mut log = CloseLog::default();
         let start = Instant::now();
-        assert_eq!(log.lines(found(), start), ["3", "2"]);
+        let first = ["3", "2", "4", "1 (and 2 more of this kind, not named)"];
+        assert_eq!(log.lines(found(), start), first);
         let next = start + EVERY;
-        assert_eq!(log.lines(found(), next), ["1"]);
+        assert_eq!(log.lines(found(), next), ["5", "6"]);
         assert!(log.lines(found(), next + EVERY).is_empty());
-        assert_eq!(log.lines(found(), start + AGAIN), ["3", "2"]);
+        assert_eq!(log.lines(found(), next + AGAIN), first);
     }
 
     #[test]

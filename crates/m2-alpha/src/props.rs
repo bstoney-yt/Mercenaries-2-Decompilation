@@ -3447,16 +3447,23 @@ impl Props {
             {
                 continue;
             }
+            // As `draw` has it: a wreck, or one posed otherwise, takes no
+            // push.
+            let swaying = m.wind.is_some()
+                && self.pushed.contains(e)
+                && !p.wrecked
+                && !self.turned.contains_key(e)
+                && !self.poses.contains_key(e);
             let leaves = match self.sways.get(e) {
-                Some((_, push)) if self.pushed.contains(e) => {
+                Some((_, push)) if swaying && *push > 0.0 => {
                     format!(", its swaying leaves turned by a push of {push:.2}")
                 }
-                _ if self.pushed.contains(e) => ", its swaying leaves shown, not turned".into(),
+                _ if swaying => ", its swaying leaves shown, not turned".into(),
                 _ => String::new(),
             };
             out.push(Close {
                 kind: close_foliage::Kind::Model,
-                what: p.model,
+                id: u64::from(*e),
                 fill,
                 line: format!(
                     "foliage close: model {:08x} of prop {e:08x}{} at [{:.0}, {:.0}] {d:.1} m off its box, {size:.1} m across{leaves}",
@@ -4936,11 +4943,26 @@ mod tests {
         let line = "foliage close: model 7e570001 of prop 00000001 at [2, 0] 1.0 m off its box, \
                     3.0 m across";
         assert_eq!(named(&props, Vec3::Y), [line]);
+        // Pushed, but without wind parts.
         props.pushed.insert(1);
+        assert_eq!(named(&props, Vec3::Y), [line]);
+        let m = props.models.get_mut(&model).unwrap().as_mut().unwrap();
+        m.wind = Some(Wind {
+            rest: Vec::new(),
+            pushed: Vec::new(),
+            skeleton: None,
+        });
         assert_eq!(
             named(&props, Vec3::Y),
             [format!("{line}, its swaying leaves shown, not turned")]
         );
+        // Its wreck takes no push.
+        props.shown.get_mut(&1).unwrap().wrecked = true;
+        assert_eq!(
+            named(&props, Vec3::Y),
+            [line.replace("00000001 at", "00000001 (wrecked) at")]
+        );
+        props.shown.get_mut(&1).unwrap().wrecked = false;
         assert!(named(&props, Vec3::new(-2.0, 1.0, 0.0)).is_empty());
     }
 

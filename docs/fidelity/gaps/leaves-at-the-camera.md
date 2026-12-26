@@ -27,7 +27,7 @@ is noted does not show that there is none.
 | Scrub size | each instance's matrix, a turn and an even scale | Recovered data, `crates/m2-assets/src/scatter.rs` |
 | Scrub with distance | whole, then gone by view depth at the mesh's first fade distance; the factor stays 1 from there in to the eye | Recovered code, 0x821F8460 and 0x821F8878, and read from the running game ([notes](../renderer-water-trees-terrain-and-ui.md)) |
 | Leaves pushed by people, rotors, blasts | a plant with wind parts shows its still leaves at rest and its swaying ones only while pushed | Recovered code, `WindTrack_BindBones` 0x82414218, `WindTrack_Update` 0x82414440 |
-| Leaf particles | fade out from 2.25 to 1.25 m in front of the camera | Recovered code, 0x821E3440; that the shader takes it as alpha is Inferred |
+| Particles, of any kind | while `Graphics.Effect.CameraFade` is on (as the image starts) they fade out from 2.25 to 1.25 m in front of the camera; off, only within the last 0.1 m. The hijack turns it off and on again | Recovered code, 0x821E3440 and 0x8231A488 (`crates/m2-game/src/script_effects.rs`); that the shader takes it as alpha is Inferred. Nothing about leaf particles as such is noted |
 | The camera among leaves | its clearance query sets no layer mask, so leaves stop it | Recovered code, 0x82168828; that the cast meets them is Inferred |
 
 The renderer notes list the shaders (`PgBillboardTreeVP/FP`, `PgScrubVP`)
@@ -58,7 +58,8 @@ cited is not read in full, as the Unknown rows show.
   recovered code. It makes them leafier than they should be; that it makes a
   leaf huge is not shown.
 - **The same as the notes:** the scrub's size and its far fade, the
-  stand-ins' far fade, the particles' fade, the camera's clearance. The scrub
+  stand-ins' far fade, the particles' fade by `CameraFade` (so during a hijack
+  a particle can stay whole to 0.1 m), the camera's clearance. The scrub
   has no fade near the eye in either. `CLUMP_RADIUS` (4 m) and the scatter
   reach (150 m) are the port's own limits for leaving it out of view.
 
@@ -104,19 +105,33 @@ three seconds, take a screenshot and keep the log. The lines start with
   `failed to load`): A.
 - `tree stand-in ... is loaded, its fade distance 12 m now of 200 m`: B.
 - `(felled)` after either: a tree already down.
-- `model ... of placed object ..., its still and its swaying leaves both
-  drawn`: the tree's own model, with C.
+- `model ... of placed object ..., it has still and swaying leaves, not
+  swapped`: the tree's own model, with C. The log goes by the names of the
+  model's nodes, not by the pieces drawn.
 - `model ... of prop ..., its swaying leaves turned by a push of ...`: a
   mission's plant being pushed.
 - `ground scatter ... at scale ...`: grass or a bush, its size and scale.
 
 A line alone is not a fault: a bush the camera stands in is named too. What
-counts is the line logged as the leaf is seen. No line beside one means that
-it is something the log leaves out: particles, plants knocked loose or in
-pieces, vehicles' and people's own parts.
+counts is the line logged as the leaf is seen.
+
+**No line at that moment does not show what the leaf was, nor rule out A, B
+or C.** It can mean any of these:
+
+- That very tree, plant or clump was named in the 30 seconds before: look
+  back that far. It is not named again even if why it is drawn has changed.
+- It came and went between two looks, 2 seconds apart, as when driving.
+- There were more than three of its kind: the third line then ends
+  `(and N more of this kind, not named)`.
+- It was less than twice as large as it was far off, or more than 20 m off
+  (that limit is not on stand-ins).
+- It is something the log never names: particles, merged batches, trees and
+  plants knocked loose or in pieces, plants neither labelled as trees nor
+  having both sets of leaves, and vehicles' and people's own parts.
 
 ## 8. Risk
 
-The log looks every 2 seconds, names at most one thing of each kind each
-time, and the same one again after 30 seconds. What it calls large, twice as
-wide or high as it is far off, is invented, as are these times.
+The log looks every 2 seconds, names at most three things of each kind each
+time (nine lines), and the same one again after 30 seconds. In thick scrub
+that is a steady run of lines. What it calls large, twice as wide or high as
+it is far off, is invented, as are these numbers.

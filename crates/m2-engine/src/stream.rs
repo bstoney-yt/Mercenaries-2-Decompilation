@@ -2723,7 +2723,8 @@ impl World {
     /// to it ([`crate::close_foliage`]): the trees' stand-ins, the ground
     /// scatter (all of it: which is leaves is not known here, so the line
     /// says whether it is a cut-out) and the trees' and plants' own models.
-    /// Those knocked loose and the merged batches are left out.
+    /// Those knocked loose, the merged batches, and placed plants neither
+    /// labelled as trees nor with both sets of leaves are left out.
     pub fn close_foliage(
         &self,
         materials: &MaterialCache,
@@ -2753,7 +2754,7 @@ impl World {
                 let felled = self.knocked.contains_key(&i) || self.taken.contains(&i);
                 out.push(Close {
                     kind: Kind::StandIn,
-                    what: o.model,
+                    id: o.entity.into(),
                     fill,
                     line: format!(
                         "foliage close: tree stand-in (a flat card facing the camera) of {:08x}{} at [{:.0}, {:.0}] {d:.1} m off, {:.1} m wide, {:.1} m high, opacity {opacity:.2}; its model {:08x} is {model}, its fade distance {:.0} m now of {:.0} m",
@@ -2776,8 +2777,10 @@ impl World {
                 if self.hide_grass && c.cut_out {
                     continue;
                 }
-                // The largest of the mesh's instances.
-                let largest = (c.instances.chunks(CLUMP_RUN).zip(&c.bounds))
+                let texture = (materials.material_textures_held(c.material).first())
+                    .copied()
+                    .unwrap_or(0);
+                let large = (c.instances.chunks(CLUMP_RUN).zip(&c.bounds))
                     .filter(|(_, (centre, r))| centre.distance(eye) <= close_foliage::REACH + r)
                     .flat_map(|(run, _)| run)
                     .filter(|m| {
@@ -2790,17 +2793,10 @@ impl World {
                         let (d, size) = close_foliage::box_from(*m, c.size, eye);
                         (close_foliage::fill(size, d), d, size, m)
                     })
-                    .max_by(|a, b| a.0.total_cmp(&b.0));
-                let Some((fill, d, size, m)) = largest.filter(|l| l.0 >= close_foliage::LARGE)
-                else {
-                    continue;
-                };
-                let texture = (materials.material_textures_held(c.material).first())
-                    .copied()
-                    .unwrap_or(0);
-                out.push(Close {
+                    .filter(|l| l.0 >= close_foliage::LARGE);
+                out.extend(large.map(|(fill, d, size, m)| Close {
                     kind: Kind::Scatter,
-                    what: texture,
+                    id: close_foliage::place_id(m.w_axis.truncate()),
                     fill,
                     line: format!(
                         "foliage close: ground scatter of cell {cell:08x}, texture {texture:08x} ({}), at [{:.0}, {:.0}] {d:.1} m off, {size:.1} m across at scale {:.2}",
@@ -2809,7 +2805,7 @@ impl World {
                         m.w_axis.z,
                         m.x_axis.truncate().length(),
                     ),
-                });
+                }));
             }
         }
         for (i, _) in self.near(eye, close_foliage::REACH) {
@@ -2842,7 +2838,7 @@ impl World {
             }
             out.push(Close {
                 kind: Kind::Model,
-                what: o.model,
+                id: o.entity.into(),
                 fill,
                 line: format!(
                     "foliage close: model {:08x} of placed object {:08x}{} at [{:.0}, {:.0}] {d:.1} m off its box, {size:.1} m across{}",
@@ -2851,8 +2847,10 @@ impl World {
                     if destroyed { " (destroyed)" } else { "" },
                     o.position.x,
                     o.position.z,
-                    if sets {
-                        ", its still and its swaying leaves both drawn"
+                    // By its nodes' names: which pieces hang on them is
+                    // not looked at. A wreck is other pieces.
+                    if sets && !destroyed {
+                        ", it has still and swaying leaves, not swapped"
                     } else {
                         ""
                     },
@@ -4715,10 +4713,34 @@ mod tests {
             [(
                 Kind::Model,
                 "foliage close: model 00000005 of placed object f0000000 at [0, 0] 1.0 m off its \
-                 box, 9.0 m across, its still and its swaying leaves both drawn"
+                 box, 9.0 m across, it has still and swaying leaves, not swapped"
                     .to_owned()
             )]
         );
+        // Its wreck is other pieces: nothing is said of its leaves.
+        if let Some(Slot::Ready(m)) = world.models.get_mut(&5) {
+            *m = {
+                let mut wreck = model_with(5, 7);
+                wreck.bounds = m.bounds;
+                wreck.hardpoints = m.hardpoints.clone();
+                wreck.hidden = [vec![false, true], vec![true, false]];
+                GpuModel::upload(&mut NullBackend::new(), &mut MaterialCache::new(), &wreck)
+                    .unwrap()
+            };
+        }
+        world.destroyed.insert(0);
+        let lines: Vec<String> = (world.close_foliage(&MaterialCache::new(), near, &everything))
+            .into_iter()
+            .map(|c| c.line)
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                "foliage close: model 00000005 of placed object f0000000 (destroyed) at [0, 0] \
+              1.0 m off its box, 9.0 m across"
+            ]
+        );
+        world.destroyed.clear();
         // Its cell's fade distance still under how far it stands: its
         // stand-in again.
         world.tree_cells.insert((0, 0), 1.0);
@@ -4732,7 +4754,7 @@ mod tests {
         );
     }
 
-    /// Ground scatter is named by its nearest instance, at its own scale.
+    /// Ground scatter is named by each large instance, at its own scale.
     #[test]
     fn scatter_large_at_the_camera_is_named() {
         let mut backend = NullBackend::new();
@@ -4759,7 +4781,7 @@ mod tests {
                     ..road_material(7)
                 },
                 fade: [50.0, 70.0],
-                instances: vec![twice(10.0), twice(1.0)],
+                instances: vec![twice(10.0), twice(1.0), twice(1.25)],
             }],
         };
         send.send(Loaded::Scatter(5, Ok(found))).unwrap();
@@ -4768,7 +4790,8 @@ mod tests {
         let everything = Frustum::everything();
         let eye = Vec3::new(0.5, 1.0, 0.0);
         let found = world.close_foliage(&materials, eye, &everything);
-        assert_eq!(found.len(), 1);
+        assert_eq!(found.len(), 2);
+        assert_ne!(found[0].id, found[1].id);
         assert_eq!(
             found[0].line,
             "foliage close: ground scatter of cell 00000005, texture 00000007 (a cut-out), \
