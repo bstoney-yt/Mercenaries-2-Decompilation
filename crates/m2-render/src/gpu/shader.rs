@@ -288,7 +288,7 @@ struct Varyings {
     @location(6) tint: vec4<f32>,
     // Its beams shine whatever the hour (see `Draw`)
     // 1: its beams shine whatever the hour, 2: it changed place since the
-    // last frame
+    // last frame, 4: it blends on display values
     @location(7) @interpolate(flat) flags: f32,
     // The draw's material values in place of its material's (see `Draw`)
     @location(8) @interpolate(flat) over_direct: vec4<f32>,
@@ -1133,6 +1133,12 @@ fn fs_solid(v: Varyings) -> @location(0) vec4<f32> {
     return vec4<f32>(shaded(v).rgb, blurs);
 }
 
+// Whether it blends on display values, its own light going into the glow
+// layer: a beam, or a draw that asks for it.
+fn on_display(v: Varyings) -> bool {
+    return materials[material_at].direct.w > 0.5 || (u32(v.flags) & 4u) != 0u;
+}
+
 fn shaded(v: Varyings) -> vec4<f32> {
     material_at = v.material;
     let s = surface(v);
@@ -1146,8 +1152,8 @@ fn shaded(v: Varyings) -> vec4<f32> {
             rgb = through_air(rgb, v.haze);
         }
     }
-    if materials[material_at].direct.w > 0.5 {
-        // A beam blends as the game's frame does, on display values: here
+    if on_display(v) {
+        // It blends as the game's frame does, on display values: here
         // it dims what is behind it by its alpha, and its own light goes
         // into the glow layer (`fs_cover`).
         return vec4<f32>(0.0, 0.0, 0.0, 1.0 - pow(1.0 - s.a, 2.2));
@@ -1199,14 +1205,14 @@ fn fs_glow(v: Varyings) -> @location(0) vec4<f32> {
 }
 
 // A translucent surface over the glow layer: it hides what lies behind it
-// by its alpha, as it does the frame. A beam adds its own light to it, by
-// its alpha, in display values.
+// by its alpha, as it does the frame. A beam, or any other that blends on
+// display values, adds its own light to it, by its alpha.
 @fragment
 fn fs_cover(v: Varyings) -> @location(0) vec4<f32> {
     material_at = v.material;
     let s = surface(v);
     var rgb = vec3<f32>(0.0);
-    if materials[material_at].direct.w > 0.5 {
+    if on_display(v) {
         rgb = s.rgb;
         if materials[material_at].params.w > 0.5 {
             rgb = through_air(rgb, v.haze);
@@ -1611,8 +1617,8 @@ mod tests {
 
     /// Glows draw in display values: a particle's texture as stored times
     /// its vertex colour, what the air keeps and nothing scattered in; a
-    /// translucent surface covers them by its alpha, and a beam adds its
-    /// light to them.
+    /// translucent surface covers them by its alpha, and a beam, or a draw
+    /// that blends on display values, adds its light to them.
     #[test]
     fn glows_draw_in_display_values() {
         let layout =
@@ -1626,11 +1632,15 @@ mod tests {
             )
         );
         assert!(src.contains("var keep = vec3<f32>(v.haze.a);"));
-        // It adds no light of its own, unless it is a beam.
+        // It adds no light of its own, unless it is a beam or a draw that
+        // blends on display values.
         let cover = src.split("fn fs_cover").nth(1).unwrap();
         let (cover, _) = cover.split_once("\n}").unwrap();
         assert!(cover.contains("var rgb = vec3<f32>(0.0);"));
-        assert!(cover.contains("if materials[material_at].direct.w > 0.5 {"));
+        assert!(cover.contains("if on_display(v) {"));
+        assert!(src.contains(
+            "return materials[material_at].direct.w > 0.5 || (u32(v.flags) & 4u) != 0u;"
+        ));
         let glow = src.split("fn fs_glow").nth(1).unwrap();
         let glow = glow.split("fn fs_cover").next().unwrap();
         assert!(!glow.contains("through_air"));

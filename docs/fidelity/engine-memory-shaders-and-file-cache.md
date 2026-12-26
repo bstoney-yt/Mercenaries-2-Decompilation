@@ -55,8 +55,9 @@ Traced.
   `RenderBackend::set_reflection_map`, added to the lit colour in display
   values as the shaders add it. A clear reflective layer blends as on the
   game's display-value frame (`over_display`: exact over black and white,
-  approximate between, since our frame holds linear light). Other blended
-  surfaces (smoke, unshiny glass) still blend in linear light.
+  approximate between, since our frame holds linear light). Marker models blend
+  on display values too ([gap note](gaps/objective-circle-opacity.md));
+  other blended surfaces (smoke, unshiny glass) still blend in linear light.
 - Traced: **file cache.** Reads go through a DVD cache (`DvdCache`)
   that can copy files to the `cache:` partition (`cache:\$cache$\spc`,
   `cache:\$cache$\dir`); `Install_CacheFile` 0x8257EA08 is called by

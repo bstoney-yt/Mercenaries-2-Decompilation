@@ -110,6 +110,12 @@ pub struct SurfaceOverride {
     /// Its texture coordinates' transform, two rows: `u' = r0 . (u, v, 1)`,
     /// `v' = r1 . (u, v, 1)`, before any scroll ([`DrawCall::uv_offset`]).
     pub uv: Option<[[f32; 3]; 2]>,
+    /// A [`BlendMode::Translucent`](crate::BlendMode::Translucent) surface
+    /// blends on display values, as the game's frame holds them
+    /// (`own * a + behind * (1 - a)`), rather than in linear light, where
+    /// a bright one hides more of what is behind it. Nothing on any other blend; a
+    /// beam ([`MaterialDesc::beam`](crate::MaterialDesc::beam)) always does.
+    pub display_blend: bool,
 }
 
 impl SurfaceOverride {
@@ -121,6 +127,7 @@ impl SurfaceOverride {
         ambient: None,
         emissive: None,
         uv: None,
+        display_blend: false,
     };
 }
 

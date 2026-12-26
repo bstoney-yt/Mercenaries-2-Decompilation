@@ -35,6 +35,15 @@
 //! yaw, its yaw for one with (the record's flag 0x80; 82855CE8 sets the
 //! rotation, it does not add to it).
 //!
+//! # How they blend
+//!
+//! The game's frame holds display values, and a blended surface mixes with
+//! those (`docs/fidelity/engine-memory-shaders-and-file-cache.md`, the
+//! primitive draw list). Ours holds linear light, where a bright surface of
+//! the same alpha hides more of what is behind it, so a marker asks to blend on display values
+//! ([`m2_render::SurfaceOverride::display_blend`], #1757,
+//! `docs/fidelity/gaps/objective-circle-opacity.md`).
+//!
 //! # Not established
 //!
 //! - How the colour is applied in the game's shaders: here it multiplies
@@ -50,7 +59,10 @@
 //!   bounds for its objects, so the pin stands its offset over the
 //!   target's place only.
 
+use m2_engine::model::{CpuModel, flags};
+use m2_engine::technique::Technique;
 use m2_math::glam::{Mat4, Quat, Vec3};
+use m2_render::{MaterialDesc, VertexFormat, VertexSemantic};
 
 /// `global_tripwire`'s name hash: the model a tripwire draws.
 pub const TRIPWIRE_MODEL: u32 = 0xC2DC_97E1;
@@ -92,6 +104,52 @@ impl MarkerModel {
         [r, g, b, 1.0]
     }
 
+    /// The log's line on what it is drawn with, to tell why it looks as
+    /// solid as it does (#1757): the scripts' values, then per material of
+    /// its model the record's own and what they are drawn as (`descs`, in
+    /// their order).
+    pub fn drawn_with(&self, cpu: &CpuModel, descs: &[Option<MaterialDesc>]) -> String {
+        let [r, g, b, a] = self.tint();
+        let colours = match vertex_alpha(cpu) {
+            Some((low, high)) => format!("vertex colour alpha {low}..{high}"),
+            None => "no vertex colour".to_owned(),
+        };
+        let mut line = format!(
+            "marker drawn: model {:08x}, colour {r:.2} {g:.2} {b:.2}, alpha {a:.2}, scale {:.2}, \
+             {colours}, depth tested, no fade by distance or time",
+            self.model, self.scale
+        );
+        for (m, desc) in cpu.materials.iter().zip(descs) {
+            let technique = Technique::from_hash(m.technique).map_or("unknown", |t| t.name);
+            let base = m.textures.first().copied().unwrap_or(0);
+            let texture = cpu.textures.iter().find(|t| t.0 == base);
+            let alpha = match texture.and_then(|t| t.1.as_ref()) {
+                Some(t) => row_alphas(t.width, t.height, t.mips.first().map_or(&[], |m| m)),
+                None => "not read".to_owned(),
+            };
+            line += &format!(
+                "; material {:08x}: {technique} ({:08x}), flags {:04x} (two-sided {}), \
+                 textures {:08x?}, base alpha {alpha}, opacity {}, emitted {:?}",
+                m.name_hash,
+                m.technique,
+                m.flags,
+                m.flags & flags::TWO_SIDED != 0,
+                m.textures,
+                m.constants[12],
+                &m.constants[9..12],
+            );
+            line += &match desc {
+                Some(d) => format!(
+                    ", drawn {:?} on display values, two-sided {}, lit {}, beam {}, \
+                     vertex colour used {}",
+                    d.blend, d.double_sided, d.lit, d.beam, d.vertex_color
+                ),
+                None => ", not drawn".to_owned(),
+            };
+        }
+        line
+    }
+
     /// The model-space move of each of the model's nodes (by their name
     /// hashes, in order): a tripwire's ends out to half its width either
     /// side; nothing for any other node or marker.
@@ -109,9 +167,107 @@ impl MarkerModel {
     }
 }
 
+/// The least and most alpha of a model's vertex colours, 0..255; `None`
+/// where it has none (or none stored as bytes).
+fn vertex_alpha(cpu: &CpuModel) -> Option<(u8, u8)> {
+    let alphas = cpu.pieces.iter().flat_map(|p| {
+        let layout = &p.vertex_desc.layout;
+        // Alpha is the last byte in either order.
+        let at = layout.elements().iter().find(|e| {
+            e.semantic == VertexSemantic::Color
+                && matches!(e.format, VertexFormat::Bgra8 | VertexFormat::UNorm4x8)
+        });
+        let vertices = p.vertices.chunks_exact(layout.stride() as usize);
+        at.into_iter()
+            .flat_map(move |e| vertices.clone().map(move |v| v[e.offset as usize + 3]))
+    });
+    alphas.fold(None, |range, a| {
+        let (low, high) = range.unwrap_or((a, a));
+        Some((low.min(a), high.max(a)))
+    })
+}
+
+/// An RGBA8 image's alpha, 0..255: the mean of its first, middle and last
+/// rows (a fade up a marker's side) and its most.
+fn row_alphas(width: u32, height: u32, rgba: &[u8]) -> String {
+    let row = |y: u32| {
+        let (from, len) = ((y * width * 4) as usize, (width * 4) as usize);
+        let texels = rgba.get(from..from + len).unwrap_or(&[]);
+        let sum: u32 = texels
+            .iter()
+            .skip(3)
+            .step_by(4)
+            .map(|&a| u32::from(a))
+            .sum();
+        sum / width.max(1)
+    };
+    let most = rgba.iter().skip(3).step_by(4).max().copied().unwrap_or(0);
+    format!(
+        "{} top row, {} middle, {} bottom, {most} most",
+        row(0),
+        row(height / 2),
+        row(height.saturating_sub(1))
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The one log line a play test sends back names what the marker is
+    /// drawn with: the scripts' colour, the record and what it became.
+    #[test]
+    fn the_log_line_names_what_a_marker_is_drawn_with() {
+        let mut cpu = m2_engine::osprey::model();
+        let mut constants = [0.0; m2_assets::model::MATERIAL_CONSTANTS];
+        constants[12] = 0.4;
+        cpu.materials = vec![m2_assets::model::Material {
+            name_hash: 0x1234,
+            constants,
+            flags: flags::BLENDED,
+            textures: vec![7],
+            technique: m2_assets::name_hash("PgDiffFP"),
+            surface: 0,
+        }];
+        // Two texels wide, clear at the top and solid at the bottom.
+        let rgba = [[9, 9, 9, 0], [9, 9, 9, 0], [9, 9, 9, 200], [9, 9, 9, 100]].concat();
+        cpu.textures = vec![(
+            7,
+            Some(m2_engine::DecodedTexture {
+                width: 2,
+                height: 2,
+                mips: vec![rgba],
+                alpha: true,
+                linear: false,
+                lod_bias: 0.0,
+                flags: 0,
+            }),
+        )];
+        let disc = MarkerModel {
+            model: DISC_MODEL,
+            at: Vec3::ZERO,
+            yaw: None,
+            scale: 4.0,
+            width: None,
+            colour: [255, 255, 0],
+        };
+        let desc = MaterialDesc {
+            blend: m2_render::BlendMode::Translucent,
+            double_sided: true,
+            ..MaterialDesc::default()
+        };
+        let line = disc.drawn_with(&cpu, &[Some(desc)]);
+        for part in [
+            "model f84aeb3c, colour 1.00 1.00 0.00, alpha 1.00, scale 4.00",
+            "material 00001234: PgDiffFP",
+            "flags 0001 (two-sided false)",
+            "base alpha 0 top row, 150 middle, 150 bottom, 200 most, opacity 0.4",
+            "drawn Translucent on display values, two-sided true, lit true, beam false",
+        ] {
+            assert!(line.contains(part), "no {part:?} in {line}");
+        }
+        assert!(!line.contains('\n'));
+    }
 
     #[test]
     fn model_hashes_are_the_names() {

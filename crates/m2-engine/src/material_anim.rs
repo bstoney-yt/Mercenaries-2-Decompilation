@@ -119,6 +119,7 @@ pub fn surface(base: &[f32; MATERIAL_CONSTANTS], over: &Constants) -> SurfaceOve
             .iter()
             .any(Option::is_some)
             .then(|| uv_rows(value(20), value(21), value(22), value(23), value(24))),
+        display_blend: false,
     }
 }
 

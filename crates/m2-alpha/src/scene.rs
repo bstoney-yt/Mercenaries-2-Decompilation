@@ -4336,8 +4336,13 @@ impl Scene {
                     None => self.vehicles.push(vehicle),
                 }
             }
-            Loaded::Marker(hash, _, nodes) => {
+            Loaded::Marker(hash, cpu, nodes) => {
                 eprintln!("marker model {hash:08x} up ({} nodes)", nodes.len());
+                // Several alike may be up: the first stands for them.
+                if let Some(m) = self.marker_models.iter().find(|m| m.model == hash) {
+                    let descs = model.material_descs(&self.materials);
+                    eprintln!("{}", m.drawn_with(&cpu, &descs));
+                }
                 self.marker_meshes.insert(hash, Some((model, nodes)));
             }
             Loaded::Chunk(hash, _) => {
@@ -5191,6 +5196,8 @@ impl Scene {
             model.tint = m.tint();
             // A ring's material is a beam's: lit by day too.
             model.beams_lit = true;
+            // Seen through as on the game's frame (#1757).
+            model.display_blend = true;
             if m.width.is_none() {
                 // In its bind pose: nothing of it moves.
                 model.draw(queue, m.world());
