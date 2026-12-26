@@ -40,6 +40,7 @@ use m2_assets::{Model, Ucfx};
 use m2_assets::model::MODEL_TYPE;
 
 use crate::assets::{AssetError, DecodedTexture, Install};
+use crate::coarse_log::{self, Coarse};
 use crate::model::{CpuModel, GpuModel, MaterialCache, MemberShape, flags};
 use crate::physics::{CollisionShape, DebrisId, Loose, Physics, StaticKey};
 use crate::scatter::{self, CellScatter};
@@ -1358,6 +1359,99 @@ impl World {
         out
     }
 
+    /// What the island draws below its finest level close to `at`: its
+    /// placed objects' models and textures, and its ground scatter's
+    /// textures ([`crate::coarse_log`]).
+    pub fn coarse_near(&self, materials: &MaterialCache, at: Vec3) -> Vec<Coarse> {
+        let mut out = Vec::new();
+        for (i, d) in self.near(at, coarse_log::CLOSE) {
+            let o = &self.index.objects[i];
+            let Some(m) = self.object_model(i) else {
+                continue;
+            };
+            let destroyed = self.destroyed.contains(&i);
+            if self.hidden.contains(&o.model) || destroyed && !m.has_wreck() {
+                continue;
+            }
+            // A merged batch whose members all draw by their own models.
+            if !m.tiny_members.is_empty()
+                && (m.tiny_members.iter()).all(|e| {
+                    (self.by_entity.get(e)).is_some_and(|&j| j != i && self.member_drawn(j, at))
+                })
+            {
+                continue;
+            }
+            let owner = format!(
+                "placed object {:08x}{} at [{:.0}, {:.0}] {d:.0} m off, read whole",
+                o.entity,
+                if destroyed { " (destroyed)" } else { "" },
+                o.position.x,
+                o.position.z
+            );
+            out.extend(coarse_log::of_model(&owner, m, materials));
+        }
+        // Those that are loose bodies, from the start or knocked loose,
+        // where they lie, as `draw` has them.
+        for i in self.knocked_near(at, coarse_log::CLOSE + BUCKET) {
+            let o = &self.index.objects[i];
+            let (Some(m), Some(loose), Some(pieces)) = (
+                self.object_model(i),
+                self.loose.get(&o.model),
+                self.knocked.get(&i),
+            ) else {
+                continue;
+            };
+            let destroyed = self.destroyed.contains(&i);
+            let places: Vec<Mat4> = (pieces.iter())
+                .filter_map(|&d| self.physics.debris_place(d))
+                .collect();
+            if destroyed && !m.has_wreck() || places.len() != pieces.len() {
+                continue;
+            }
+            let placed = Mat4::from_rotation_translation(o.rotation, o.position);
+            let nearest = m.nearest_piece(
+                at,
+                placed,
+                &loose.posed(placed, &places),
+                m.hidden_as(loose.breaks || destroyed),
+                loose.flying(),
+            );
+            let Some((d, lies)) = nearest.filter(|n| n.0 <= coarse_log::CLOSE) else {
+                continue;
+            };
+            let owner = format!(
+                "placed object {:08x} (a loose body{}) at [{:.0}, {:.0}] {d:.0} m off, read whole",
+                o.entity,
+                if destroyed { ", destroyed" } else { "" },
+                lies.x,
+                lies.z
+            );
+            out.extend(coarse_log::of_model(&owner, m, materials));
+        }
+        for (&cell, slot) in &self.scatter {
+            let Slot::Ready(clumps) = slot else { continue };
+            for c in clumps {
+                if self.hide_grass && c.cut_out {
+                    continue;
+                }
+                let runs = c.instances.chunks(CLUMP_RUN).zip(&c.bounds);
+                let close = runs
+                    .filter(|(_, (centre, r))| centre.distance(at) <= coarse_log::CLOSE + r)
+                    .flat_map(|(run, _)| run)
+                    .any(|m| m.w_axis.truncate().distance(at) <= coarse_log::CLOSE);
+                if close {
+                    out.extend(coarse_log::of_textures(
+                        &format!("ground scatter of cell {cell:08x}"),
+                        None,
+                        materials.material_textures_held(c.material),
+                        materials,
+                    ));
+                }
+            }
+        }
+        out
+    }
+
     /// Placed objects loaded and standing that a blast at `at` reaching
     /// `reach` metres hits, with how far each is from it
     /// ([`crate::durability::blast_distance`]).
@@ -1780,9 +1874,11 @@ impl World {
                 Loaded::Terrain(request, mesh) => {
                     if let Ok(m) = &mesh {
                         let drawn = m.surfaces.iter().flat_map(TerrainSurface::textures);
-                        if self.read_again_if_freed(materials, request, drawn.map(|t| t.0)) {
+                        let drawn: Vec<u32> = drawn.map(|t| t.0).collect();
+                        if self.read_again_if_freed(materials, request, drawn.iter().copied()) {
                             continue;
                         }
+                        materials.want_whole(drawn);
                     }
                     self.in_flight.remove(&request);
                     let collision = mesh
@@ -1855,6 +1951,9 @@ impl World {
                             self.models.remove(&hash);
                             continue;
                         }
+                        // One sent before, freed and read again by a prop
+                        // at a coarser level did not come with it (#1754).
+                        materials.want_whole(m.texture_requests().iter().map(|&(t, _)| t));
                     }
                     let collide = self.collided.insert(hash);
                     self.model_seen.insert(hash, std::time::Instant::now());
@@ -1988,13 +2087,11 @@ impl World {
                             .meshes
                             .iter()
                             .filter(|m| m.material.flags & flags::HIDDEN == 0);
-                        if self.read_again_if_freed(
-                            materials,
-                            request,
-                            drawn.filter_map(|m| m.texture()),
-                        ) {
+                        let drawn: Vec<u32> = drawn.filter_map(|m| m.texture()).collect();
+                        if self.read_again_if_freed(materials, request, drawn.iter().copied()) {
                             continue;
                         }
+                        materials.want_whole(drawn);
                     }
                     self.in_flight.remove(&request);
                     let slot = match found {
@@ -3507,6 +3604,7 @@ mod tests {
         let texture = crate::assets::DecodedTexture {
             width: 1,
             height: 1,
+            finest: (1, 1),
             mips: vec![vec![1, 2, 3, 255]],
             alpha: false,
             linear: false,
@@ -3648,6 +3746,7 @@ mod tests {
         crate::assets::DecodedTexture {
             width: 1,
             height: 1,
+            finest: (1, 1),
             mips: vec![vec![255; 4]],
             alpha: false,
             linear: false,
@@ -3895,6 +3994,311 @@ mod tests {
         assert_eq!(first, second);
         assert!(first.windows(2).all(|w| w[0] < w[1]));
         assert_eq!(first.len(), 400);
+    }
+
+    /// A texture 4 wide of one `finest` wide, as the level it was read at
+    /// left it.
+    fn texture_of(finest: u32) -> crate::assets::DecodedTexture {
+        crate::assets::DecodedTexture {
+            width: 4,
+            height: 4,
+            finest: (finest, finest),
+            mips: vec![vec![255; 64]],
+            ..plain_texture()
+        }
+    }
+
+    /// A model drawn with `texture` alone, in place of the osprey's own
+    /// materials.
+    fn model_with(hash: u32, texture: u32) -> CpuModel {
+        let mut m = crate::osprey::model();
+        m.hash = hash;
+        for material in &mut m.materials {
+            *material = road_material(texture);
+        }
+        m
+    }
+
+    /// Puts the island's one object, of model 5, at the origin, and has the
+    /// loader send texture 7 whole and then the model.
+    fn stand_one(
+        world: &mut World,
+        send: &Sender<Loaded>,
+        backend: &mut NullBackend,
+        materials: &mut MaterialCache,
+        model: CpuModel,
+    ) {
+        let whole = crate::assets::DecodedTexture {
+            finest: (4, 4),
+            ..texture_of(4)
+        };
+        send.send(Loaded::Texture(7, Some(whole))).unwrap();
+        stand_unsent(world, send, backend, materials, model);
+    }
+
+    /// As [`stand_one`], the loader sending the model alone.
+    fn stand_unsent(
+        world: &mut World,
+        send: &Sender<Loaded>,
+        backend: &mut NullBackend,
+        materials: &mut MaterialCache,
+        model: CpuModel,
+    ) {
+        let object = ObjectPlacement {
+            entity: 0x99,
+            model: 5,
+            position: Vec3::ZERO,
+            rotation: Quat::IDENTITY,
+            named: false,
+            fade: None,
+            template: 0,
+        };
+        world.index = Arc::new(WorldIndex {
+            objects: vec![object],
+            ..Default::default()
+        });
+        world.objects.insert(bucket(0.0, 0.0), vec![0]);
+        world.by_model.insert(5, vec![0]);
+        world.models.insert(5, Slot::Loading);
+        world.model_asked.insert(5, 0);
+        send.send(Loaded::Model(5, Ok(Box::new(model)))).unwrap();
+        world.receive(backend, materials).unwrap();
+        assert!(matches!(world.models.get(&5), Some(Slot::Ready(_))));
+    }
+
+    /// Has a far prop's model bring texture 7 in at `level` and hold it, its
+    /// own material drawing with it.
+    fn a_prop_holds_seven(
+        backend: &mut NullBackend,
+        materials: &mut MaterialCache,
+        level: u8,
+    ) -> GpuModel {
+        let read = if level == 0 {
+            whole_seven()
+        } else {
+            texture_of(16)
+        };
+        materials
+            .add_texture_at(backend, 7, Some(&read), level)
+            .unwrap();
+        let mut prop = GpuModel::upload(backend, materials, &model_with(6, 7)).unwrap();
+        prop.hold_texture_level(materials, level);
+        prop
+    }
+
+    /// Texture 7 as level 0 has it: 16 wide.
+    fn whole_seven() -> crate::assets::DecodedTexture {
+        crate::assets::DecodedTexture {
+            width: 16,
+            height: 16,
+            mips: vec![vec![255; 16 * 16 * 4]],
+            ..texture_of(16)
+        }
+    }
+
+    // Issue 1754: a far prop's model read texture 7 at level 3 and the
+    // island's object close by, sharing it, wants it whole. The finest level
+    // any holder asks for wins (`Res_AddLevelRef` 0x82847D98): it is read
+    // again whole and both draw with that one. Until it is in, the log names
+    // the object.
+    #[test]
+    fn a_shared_texture_a_far_model_left_coarse_is_read_whole() {
+        // The loader sends the texture with the object, or had sent it
+        // before (it was freed since, and the prop read it).
+        for sent in [true, false] {
+            let mut backend = NullBackend::new();
+            let mut materials = MaterialCache::new();
+            let (mut world, _asked, send) = bare_world(&mut backend, &mut materials);
+            let prop = a_prop_holds_seven(&mut backend, &mut materials, 3);
+            let coarse = materials.texture(7).unwrap().0;
+            let model = model_with(5, 7);
+            if sent {
+                stand_one(&mut world, &send, &mut backend, &mut materials, model);
+            } else {
+                stand_unsent(&mut world, &send, &mut backend, &mut materials, model);
+            }
+
+            assert_eq!(materials.texture_level(7), Some(3));
+            let found = world.coarse_near(&materials, Vec3::ZERO);
+            assert_eq!(found.len(), 1);
+            assert_eq!((found[0].model, found[0].texture), (Some(5), Some(7)));
+            assert_eq!(
+                found[0].line,
+                "coarse: placed object 00000099 at [0, 0] 0 m off, read whole, model 00000005: \
+                 texture 00000007 is 4x4 of 16x16, read at level 3, level 0 asked for"
+            );
+            // Far from it, nothing is said.
+            assert!(world.coarse_near(&materials, Vec3::X * 150.0).is_empty());
+
+            let asked = materials.relevel_with(&mut backend, |_| whole_seven());
+            assert_eq!(asked, [(7, 0)]);
+            assert_eq!(materials.texture_level(7), Some(0));
+            assert!(world.coarse_near(&materials, Vec3::ZERO).is_empty());
+            let whole = materials.texture(7).unwrap().0;
+            assert_ne!(whole, coarse);
+            let Some(Slot::Ready(object)) = world.models.get(&5) else {
+                panic!("the object is not up");
+            };
+            for &id in object.material_ids().iter().chain(prop.material_ids()) {
+                assert_eq!(backend.material(id).texture, Some(whole));
+            }
+        }
+    }
+
+    // The other way round: the prop was close and had read the texture at
+    // level 0, then goes off. The island's object still wants it whole.
+    #[test]
+    fn a_shared_texture_stays_whole_as_the_other_model_goes_off() {
+        let mut backend = NullBackend::new();
+        let mut materials = MaterialCache::new();
+        let (mut world, _asked, send) = bare_world(&mut backend, &mut materials);
+        let mut prop = a_prop_holds_seven(&mut backend, &mut materials, 0);
+        stand_unsent(
+            &mut world,
+            &send,
+            &mut backend,
+            &mut materials,
+            model_with(5, 7),
+        );
+        prop.hold_texture_level(&mut materials, 3);
+        let asked = materials.relevel_with(&mut backend, |_| texture_of(16));
+        assert_eq!(asked, []);
+        assert_eq!(materials.texture_level(7), Some(0));
+        assert!(world.coarse_near(&materials, Vec3::ZERO).is_empty());
+    }
+
+    // Held by props alone it still follows them, down as well as up.
+    #[test]
+    fn a_texture_of_props_alone_follows_their_level() {
+        let mut backend = NullBackend::new();
+        let mut materials = MaterialCache::new();
+        let mut prop = a_prop_holds_seven(&mut backend, &mut materials, 0);
+        prop.hold_texture_level(&mut materials, 3);
+        let asked = materials.relevel_with(&mut backend, |_| texture_of(16));
+        assert_eq!(asked, [(7, 3)]);
+        assert_eq!(materials.texture_level(7), Some(3));
+    }
+
+    // An object that comes loose whole is a body of its own as soon as its
+    // model is in, with nothing having hit it, and `near` leaves it out: it
+    // is named where it lies, and no longer where it was placed.
+    #[test]
+    fn a_loose_objects_coarse_model_is_named_where_it_lies() {
+        let mut backend = NullBackend::new();
+        let mut materials = MaterialCache::new();
+        let (mut world, _asked, send) = bare_world(&mut backend, &mut materials);
+        let mut model = model_with(5, 7);
+        model.lods = (1, 0);
+        let nodes = model.pieces.iter().map(|p| usize::from(p.at) + 1).max();
+        let mut rest = vec![Mat4::IDENTITY; nodes.unwrap()];
+        for p in &model.pieces {
+            rest[usize::from(p.at)] = p.local;
+        }
+        let piece = crate::LoosePiece::block(None, Vec3::ZERO, Vec3::splat(0.5), 50.0);
+        let loose = Loose::on_nodes(&vec![None; rest.len()], vec![piece], false, rest);
+        let mut shape = CollisionShape::cuboid(Vec3::splat(0.5));
+        shape.loose = loose.map(Arc::new);
+        model.collision = Some(shape);
+        stand_one(&mut world, &send, &mut backend, &mut materials, model);
+        assert_eq!(world.as_bodies().count(), 1);
+        assert!(world.near(Vec3::ZERO, coarse_log::CLOSE).is_empty());
+
+        let named = world.coarse_near(&materials, Vec3::ZERO);
+        assert_eq!(named.len(), 1);
+        assert!(
+            named[0].line.contains("00000099 (a loose body)"),
+            "{}",
+            named[0].line
+        );
+        let away = Vec3::new(150.0, 0.0, 0.0);
+        assert!(world.coarse_near(&materials, away).is_empty());
+        let body = world.knocked[&0][0];
+        (world.physics).move_debris(body, Mat4::from_translation(away));
+        assert!(world.coarse_near(&materials, Vec3::ZERO).is_empty());
+        let named = world.coarse_near(&materials, away);
+        assert_eq!(named.len(), 1);
+        assert!(named[0].line.contains("at [15"), "{}", named[0].line);
+    }
+
+    // The same scatter texture in two cells is one entry to name.
+    #[test]
+    fn a_scatter_texture_is_named_once_whatever_the_cell() {
+        let mut backend = NullBackend::new();
+        let mut materials = MaterialCache::new();
+        let (mut world, _asked, send) = bare_world(&mut backend, &mut materials);
+        materials
+            .add_texture(&mut backend, 7, Some(&texture_of(16)))
+            .unwrap();
+        for cell in [5, 6] {
+            world.scatter.insert(cell, Slot::Loading);
+            let found = crate::scatter::CellScatter {
+                meshes: vec![crate::scatter::ClumpMesh {
+                    vertices: vec![0; 3 * world::SIMPLE_STRIDE],
+                    indices: vec![0, 1, 2],
+                    material: road_material(7),
+                    fade: [0.0; 2],
+                    instances: vec![Mat4::IDENTITY],
+                }],
+            };
+            send.send(Loaded::Scatter(cell, Ok(found))).unwrap();
+        }
+        world.receive(&mut backend, &mut materials).unwrap();
+        let found = world.coarse_near(&materials, Vec3::ZERO);
+        assert_eq!(found.len(), 2);
+        let mut log = coarse_log::CoarseLog::default();
+        assert!(log.lines(found.clone()).is_empty());
+        assert_eq!(log.lines(found).len(), 1);
+    }
+
+    // With no other holder the same object's texture is whole.
+    #[test]
+    fn a_texture_read_whole_is_not_named() {
+        let mut backend = NullBackend::new();
+        let mut materials = MaterialCache::new();
+        let (mut world, _asked, send) = bare_world(&mut backend, &mut materials);
+        stand_one(
+            &mut world,
+            &send,
+            &mut backend,
+            &mut materials,
+            model_with(5, 7),
+        );
+        assert_eq!(materials.texture_level(7), Some(0));
+        assert!(world.coarse_near(&materials, Vec3::ZERO).is_empty());
+    }
+
+    // A destroyed object is drawn with its wrecked parts, at the level of
+    // detail its model is at: a coarser one than its finest is named; one
+    // with no wreck draws nothing and is not.
+    #[test]
+    fn a_ruins_coarse_geometry_is_named() {
+        let mut backend = NullBackend::new();
+        let mut materials = MaterialCache::new();
+        let (mut world, _asked, send) = bare_world(&mut backend, &mut materials);
+        let mut model = model_with(5, 7);
+        model.lods = (1, 0);
+        model.hidden = [vec![false, true], vec![true, false]];
+        stand_one(&mut world, &send, &mut backend, &mut materials, model);
+        world.destroyed.insert(0);
+        let lines: Vec<String> = (world.coarse_near(&materials, Vec3::ZERO).into_iter())
+            .map(|c| c.line)
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                "coarse: placed object 00000099 (destroyed) at [0, 0] 0 m off, read whole, \
+                 model 00000005: geometry is LOD 1, finest 0"
+            ]
+        );
+        if let Some(Slot::Ready(m)) = world.models.get_mut(&5) {
+            *m = GpuModel::upload(&mut backend, &mut materials, &{
+                let mut m = model_with(5, 7);
+                m.lods = (1, 0);
+                m
+            })
+            .unwrap();
+        }
+        assert!(world.coarse_near(&materials, Vec3::ZERO).is_empty());
     }
 
     /// Depth is along the view, not the distance, as the 360's fade is.

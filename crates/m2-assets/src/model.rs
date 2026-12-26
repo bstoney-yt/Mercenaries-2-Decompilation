@@ -2917,6 +2917,47 @@ mod tests {
         assert_eq!(tris, vec![[0, 1, 2], [2, 1, 3]]);
     }
 
+    // A damaged state is nodes of the same model, so it is drawn at the
+    // model's own level of detail: LOD 1 from the resident chunk alone, LOD
+    // 0 once the streamed ones are in. With one of them missing
+    // `has_lod` turns LOD 0 down for the whole model, both states.
+    #[test]
+    fn a_damaged_state_follows_its_models_level_of_detail() {
+        // Node 0 stands intact, node 1 damaged; slots 0 and 1 are their
+        // LOD 1, resident, and 2 and 3 their LOD 0, streamed.
+        let mesh = || kind(b"MESH", vec![mesh_group()]);
+        let mut four = info(4);
+        // Its segment count, 2 as `info` gives it.
+        four[0x28..0x2c].copy_from_slice(&4u32.to_le_bytes());
+        let base = ucfx(&[
+            leaf(b"INFO", four),
+            leaf(b"HIER", hier()),
+            leaf(b"MTRL", {
+                let mut m = material(1, &[7]);
+                m.extend(material(2, &[8]));
+                m
+            }),
+            leaf(
+                b"SEGM",
+                vec![0, 0, 0, 2, 1, 0, 1, 2, 0, 0, 2, 1, 1, 0, 3, 1],
+            ),
+            leaf(b"BSHP", le(&[0x5151_5151, 0])),
+            geom(&[0, 1], vec![mesh(), mesh()]),
+        ]);
+        let intact = ucfx(&[geom(&[2], vec![mesh()])]);
+        let damaged = ucfx(&[geom(&[3], vec![mesh()])]);
+
+        let mut m = Model::parse(&base).unwrap();
+        let nodes = |m: &Model<'_>, lod| m.lod(lod).map(|(s, _)| s.node).collect::<Vec<_>>();
+        assert!(!m.has_lod(0) && m.has_lod(1));
+        assert_eq!(nodes(&m, 1), [0, 1]);
+        m.add_streamed(&intact).unwrap();
+        assert!(!m.has_lod(0));
+        m.add_streamed(&damaged).unwrap();
+        assert!(m.has_lod(0));
+        assert_eq!(nodes(&m, 0), [0, 1]);
+    }
+
     #[test]
     fn adds_streamed_geometry() {
         let (base, chunk) = model_parts();

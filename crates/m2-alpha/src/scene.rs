@@ -1957,6 +1957,8 @@ pub struct Scene {
     pub explosives: Vec<crate::combat::Explosive>,
     /// What the loaded state layers place (a mission's gates).
     pub props: Props,
+    /// Names what is drawn below its finest level beside her (#1754).
+    coarse_log: m2_engine::coarse_log::CoarseLog,
     /// The mission scripts' deliveries by helicopter.
     pub flights: Flights,
     /// Air strikes' aircraft and ordnance in flight.
@@ -3060,6 +3062,7 @@ impl Scene {
             arsenal: Arsenal::default(),
             explosives: Vec::new(),
             props: Props::default(),
+            coarse_log: Default::default(),
             flights: Flights::default(),
             strikes: crate::strikes::Strikes::default(),
             effects,
@@ -4063,6 +4066,17 @@ impl Scene {
             // finest level still held.
             self.materials
                 .relevel_textures(backend, source, TEXTURE_RELEVEL_BUDGET)?;
+            // What is still below its finest beside her (#1754).
+            if self.coarse_log.due(Instant::now()) {
+                let mut found = world.coarse_near(&self.materials, viewer);
+                found.extend(
+                    self.props
+                        .coarse_near(&self.materials, &world.physics, viewer),
+                );
+                for line in self.coarse_log.lines(found) {
+                    eprintln!("{line}");
+                }
+            }
         }
         split(2, &mut self.streamed);
         Ok(())

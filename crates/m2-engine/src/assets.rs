@@ -144,6 +144,10 @@ impl ModelData {
 pub struct DecodedTexture {
     pub width: u32,
     pub height: u32,
+    /// The size of the texture's own largest mip (its header's): larger than
+    /// the one decoded when a coarser level, a width cap or a tier not found
+    /// left mips out.
+    pub finest: (u32, u32),
     /// Top mip first, each half the size of the one before.
     pub mips: Vec<Vec<u8>>,
     /// The stored format has an alpha channel.
@@ -489,6 +493,7 @@ impl<R: Read + Seek> AssetSource<R> {
         Ok(DecodedTexture {
             width,
             height,
+            finest: (u32::from(tex.info.width), u32::from(tex.info.height)),
             mips,
             alpha,
             linear: false,
