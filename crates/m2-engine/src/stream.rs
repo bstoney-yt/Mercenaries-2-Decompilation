@@ -802,6 +802,10 @@ pub struct World {
     /// ([`ground_key`]).
     terrain_materials: HashMap<Vec<u32>, MaterialId>,
     sea: (VertexBufferHandle, IndexBufferHandle, MaterialId),
+    /// The sea with the water heights' dry cells left out
+    /// ([`sea_with_gaps`]), and its index count: drawn in place of the
+    /// plane where the heights have such cells.
+    sea_gaps: Option<(VertexBufferHandle, IndexBufferHandle, u32)>,
     /// The rivers, pools and lakes above the sea, from the game's water
     /// heights ([`inland_water`]), and their index count.
     inland: Option<(VertexBufferHandle, IndexBufferHandle, u32)>,
@@ -978,6 +982,7 @@ impl World {
         materials.pin(foam);
         let foam = materials.texture(foam).map(|(t, _)| t);
         let sea = sea_plane(backend, materials, settings.sea_level, foam)?;
+        let sea_gaps = sea_gaps(backend, heights.as_ref(), settings.sea_level)?;
         let mut world = Self {
             index,
             settings,
@@ -1007,6 +1012,7 @@ impl World {
             by_entity,
             terrain_materials: HashMap::new(),
             sea,
+            sea_gaps,
             inland,
             cloud_noise,
             sun_flare,
@@ -2416,6 +2422,16 @@ impl World {
         let (vb, ib, material) = self.sea;
         // Follows the camera so its edge is never in view.
         let centre = Vec3::new(eye.x, self.settings.sea_level, eye.z);
+        // With gaps it stays where the gaps are, wide enough past the map.
+        let (vb, ib, count, world) = match self.sea_gaps {
+            Some((vb, ib, count)) => (vb, ib, count, Mat4::IDENTITY),
+            None => (
+                vb,
+                ib,
+                6,
+                Mat4::from_translation(Vec3::new(eye.x, 0.0, eye.z)),
+            ),
+        };
         queue.push(Primitive {
             call: DrawCall {
                 material,
@@ -2424,10 +2440,10 @@ impl World {
                 geometry: Geometry::Indexed {
                     buffer: ib,
                     first: 0,
-                    count: 6,
+                    count,
                     base_vertex: 0,
                 },
-                world: Mat4::from_translation(Vec3::new(eye.x, 0.0, eye.z)),
+                world,
                 skin: None,
                 instances: None,
                 uv_offset: [0.0; 2],
@@ -3279,6 +3295,15 @@ fn inland_water(
     if indices.is_empty() {
         return Ok(None);
     }
+    water_mesh(backend, &vertices, &indices).map(Some)
+}
+
+/// Uploads a water surface in the simple layout, and its index count.
+fn water_mesh(
+    backend: &mut dyn RenderBackend,
+    vertices: &[f32],
+    indices: &[u32],
+) -> Result<(VertexBufferHandle, IndexBufferHandle, u32), BackendError> {
     let vertex_count = (vertices.len() / 8) as u32;
     let bytes: Vec<u8> = vertices.iter().flat_map(|v| v.to_le_bytes()).collect();
     let vb = backend.create_vertex_buffer(
@@ -3299,7 +3324,95 @@ fn inland_water(
         },
         Some(&bytes),
     )?;
-    Ok(Some((vb, ib, count)))
+    Ok((vb, ib, count))
+}
+
+/// How far the sea reaches past the water heights' edge, metres: as far as
+/// the plane that follows the camera reaches ([`sea_plane`]).
+const SEA_REACH: f32 = 10_000.0;
+
+/// The sea without the cells the water heights call dry
+/// ([`WaterHeights::cell_dry`]), as points (x, z) and triangles wound as
+/// [`sea_plane`]'s; `None` where no cell is dry (the plane does). A cell
+/// with any wet point keeps its whole square of sea, and past the grid it
+/// is all sea ([`Physics::sea_at`] holds the same for swimmers and boats).
+///
+/// Every edge is shared by whole triangles, round the grid too, so no
+/// cracks show between them.
+fn sea_with_gaps(water: &WaterHeights) -> Option<(Vec<[f32; 2]>, Vec<u32>)> {
+    let (columns, rows) = (water.columns, water.rows);
+    let cells = || (0..rows.saturating_sub(1)).flat_map(|r| (0..columns - 1).map(move |c| (c, r)));
+    if !cells().any(|(c, r)| water.cell_dry(c, r)) {
+        return None;
+    }
+    let place = |c: usize, r: usize| {
+        [
+            water.origin[0] + c as f32 * water.cell,
+            water.origin[1] + r as f32 * water.cell,
+        ]
+    };
+    let mut points: Vec<[f32; 2]> = (0..rows)
+        .flat_map(|r| (0..columns).map(move |c| place(c, r)))
+        .collect();
+    let at = |c: usize, r: usize| (r * columns + c) as u32;
+    let mut indices = Vec::new();
+    for (c, r) in cells().filter(|&(c, r)| !water.cell_dry(c, r)) {
+        let [a, b, d, e] = [at(c, r), at(c, r + 1), at(c + 1, r + 1), at(c + 1, r)];
+        indices.extend([a, b, d, a, d, e]);
+    }
+    // Round the grid: from each outer corner a fan to the side after it,
+    // and one triangle on to the next corner.
+    let (low, high) = (place(0, 0), place(columns - 1, rows - 1));
+    let first = points.len() as u32;
+    points.extend([
+        [low[0] - SEA_REACH, low[1] - SEA_REACH],
+        [low[0] - SEA_REACH, high[1] + SEA_REACH],
+        [high[0] + SEA_REACH, high[1] + SEA_REACH],
+        [high[0] + SEA_REACH, low[1] - SEA_REACH],
+    ]);
+    let sides: [Vec<u32>; 4] = [
+        (0..rows).map(|r| at(0, r)).collect(),
+        (0..columns).map(|c| at(c, rows - 1)).collect(),
+        (0..rows).rev().map(|r| at(columns - 1, r)).collect(),
+        (0..columns).rev().map(|c| at(c, 0)).collect(),
+    ];
+    for (i, side) in sides.iter().enumerate() {
+        let (corner, next) = (first + i as u32, first + (i as u32 + 1) % 4);
+        for edge in side.windows(2) {
+            indices.extend([corner, edge[1], edge[0]]);
+        }
+        indices.extend([corner, next, side[side.len() - 1]]);
+    }
+    Some((points, indices))
+}
+
+/// Uploads [`sea_with_gaps`] at `level`, and its index count; `None`
+/// without the heights or a dry cell in them.
+fn sea_gaps(
+    backend: &mut dyn RenderBackend,
+    water: Option<&WaterHeights>,
+    level: f32,
+) -> Result<Option<(VertexBufferHandle, IndexBufferHandle, u32)>, BackendError> {
+    let Some(water) = water else {
+        eprintln!("sea: no water heights read: drawn everywhere at {level:.1}");
+        return Ok(None);
+    };
+    let Some((points, indices)) = sea_with_gaps(water) else {
+        eprintln!("sea: no dry cell in the water heights: drawn everywhere at {level:.1}");
+        return Ok(None);
+    };
+    let cells = (water.columns - 1) * (water.rows - 1);
+    // The triangles round the grid: one a side's edge, and four.
+    let round = 2 * (water.columns + water.rows - 2) + 4;
+    eprintln!(
+        "sea: at {level:.1}, left out of the {} of {cells} cells the water heights call dry",
+        cells - (indices.len() / 3 - round) / 2
+    );
+    let vertices: Vec<f32> = points
+        .iter()
+        .flat_map(|&[x, z]| [x, level, z, 0.0, 1.0, 0.0, 0.0, 0.0])
+        .collect();
+    water_mesh(backend, &vertices, &indices).map(Some)
 }
 
 /// Water once added by hand where the grid, read two points early, had
@@ -3625,6 +3738,7 @@ mod tests {
             by_entity: HashMap::new(),
             terrain_materials: HashMap::new(),
             sea,
+            sea_gaps: None,
             inland: None,
             cloud_noise: None,
             sun_flare: None,
@@ -3642,6 +3756,89 @@ mod tests {
             hidden: FastSet::default(),
         };
         (world, asked, send)
+    }
+
+    fn heights(columns: usize, rows: usize, dry: &[(usize, usize)]) -> WaterHeights {
+        let mut heights = vec![-36.0; columns * rows];
+        for &(c, r) in dry {
+            heights[r * columns + c] = m2_assets::water::NO_WATER;
+        }
+        WaterHeights {
+            columns,
+            rows,
+            cell: 32.0,
+            origin: [-64.0, -48.0],
+            heights,
+            wet: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn the_sea_is_drawn_once_everywhere_but_in_the_dry_cells() {
+        // Five points by four; the four round cell (1, 1) are dry, and one
+        // more, which alone dries no cell.
+        let w = heights(5, 4, &[(1, 1), (2, 1), (1, 2), (2, 2), (4, 0)]);
+        let (points, indices) = sea_with_gaps(&w).unwrap();
+        let twice_area = |[a, b, c]: [[f32; 2]; 3]| {
+            f64::from(b[0] - a[0]) * f64::from(c[1] - a[1])
+                - f64::from(b[1] - a[1]) * f64::from(c[0] - a[0])
+        };
+        let triangles: Vec<[[f32; 2]; 3]> = indices
+            .chunks(3)
+            .map(|t| [t[0], t[1], t[2]].map(|i| points[i as usize]))
+            .collect();
+        // Wound as the sea plane's own two: (-h, h), (h, h), (h, -h).
+        assert!(twice_area([[-1.0, 1.0], [1.0, 1.0], [1.0, -1.0]]) < 0.0);
+        assert!(triangles.iter().all(|&t| twice_area(t) < 0.0));
+        // As much as the whole square less the one dry cell.
+        let sum: f64 = triangles.iter().map(|&t| -twice_area(t) / 2.0).sum();
+        let whole = (128.0 + 20_000.0) * (96.0 + 20_000.0) - 32.0 * 32.0;
+        assert!((sum - whole).abs() < 1.0, "{sum} {whole}");
+        // And each place under just one triangle, or none where dry.
+        let mut p = Physics::new();
+        p.set_water(-36.0);
+        p.set_inland(Arc::new(w));
+        for (x, z) in [
+            (-15.0, 1.3),
+            (-31.0, -15.0),
+            (-33.0, 1.3),
+            (1.7, 1.3),
+            (60.3, -47.1),
+            (-63.1, 47.3),
+            (70.3, 5.1),
+            (-500.3, 41.7),
+            (3.1, 900.7),
+            (9_000.3, -9_500.7),
+        ] {
+            let over = triangles
+                .iter()
+                .filter(|&&[a, b, c]| {
+                    let q = [x, z];
+                    [[a, b, q], [b, c, q], [c, a, q]]
+                        .iter()
+                        .all(|&t| twice_area(t) < 0.0)
+                })
+                .count();
+            let dry = (-32.0..0.0).contains(&x) && (-16.0..16.0).contains(&z);
+            assert_eq!(over, usize::from(!dry), "at {x}, {z}");
+            // Swimmers and boats go by the same.
+            assert_eq!(p.sea_at(x, z), (!dry).then_some(-36.0), "at {x}, {z}");
+        }
+    }
+
+    #[test]
+    fn without_a_dry_cell_the_sea_stays_the_plane() {
+        let mut backend = NullBackend::default();
+        assert!(sea_with_gaps(&heights(3, 3, &[(1, 1)])).is_none());
+        for w in [None, Some(&heights(3, 3, &[(1, 1)]))] {
+            assert!(sea_gaps(&mut backend, w, -36.0).unwrap().is_none());
+        }
+        let all: Vec<_> = (0..9).map(|i| (i % 3, i / 3)).collect();
+        let (_, _, count) = sea_gaps(&mut backend, Some(&heights(3, 3, &all)), -36.0)
+            .unwrap()
+            .unwrap();
+        // Only what lies round the grid: 8 edges and 4 corners.
+        assert_eq!(count, 12 * 3);
     }
 
     fn plain_texture() -> crate::assets::DecodedTexture {
