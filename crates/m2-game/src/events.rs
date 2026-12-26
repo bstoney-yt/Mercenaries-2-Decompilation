@@ -63,10 +63,10 @@ pub trait World {
     fn killer(&self, _guid: u32) -> Option<u32> {
         None
     }
-    /// Whether the player was charged for this civilian as a casualty
-    /// already: watchers of civilians' deaths then hear of no killer, so
-    /// one civilian costs her once.
-    fn casualty_charged(&self, _guid: u32) -> bool {
+    /// Whether the faction manager was told of this civilian as a casualty
+    /// already: its own watch on civilians' deaths then hears of no killer,
+    /// so one civilian is judged, and costs her, once.
+    fn casualty_told(&self, _guid: u32) -> bool {
         false
     }
     /// The vehicle an object rides in, if any.
@@ -1860,6 +1860,19 @@ fn watches_civilians(params: &Table) -> bool {
     expr.is_some_and(|e| class_alternatives(&e).iter().any(|a| a.contains(&civ)))
 }
 
+/// Whether `callback` is the faction manager's: a function whose
+/// environment holds `ResolveCivCasualty`. The host runs each module, and
+/// so every function made in it, in the module's own table
+/// (`Script_MakeModuleEnv`, `Script_RunModule`: script-modules.md).
+fn is_faction_managers(callback: &Value) -> bool {
+    let Value::Function(f) = callback else {
+        return false;
+    };
+    f.environment()
+        .and_then(|env| env.raw_get::<Value>("ResolveCivCasualty").ok())
+        .is_some_and(|v| v.is_function())
+}
+
 enum Check {
     /// Fire now with these values after the callback's data.
     Fire(Vec<Value>),
@@ -2242,10 +2255,10 @@ fn check(
         // `ResolveCivCasualty` the engine calls for a casualty (0x822D9990),
         // so a labelled civilian she killed would be charged by both.
         // Whether the 360 charges twice is not traced. The port charges
-        // once (its own rule): a watcher of civilians hears of no killer
-        // for one charged already.
+        // once (its own rule): the faction manager's own watch hears of no
+        // killer for one it was told of already. Any other does.
         "ObjectDeath" => {
-            let civilians = watches_civilians(&h.params);
+            let manager = watches_civilians(&h.params) && is_faction_managers(&h.callback);
             let hits = messages.iter().filter_map(|m| match m {
                 Message::Died(d)
                     if admits(&h.params, 1, Some(d.object), world)
@@ -2256,8 +2269,8 @@ fn check(
                     if d.with.is_some() || d.killer.is_some() {
                         pass.push(d.with.map_or(Value::Nil, id));
                     }
-                    let charged = civilians && world.casualty_charged(d.object);
-                    pass.extend(d.killer.filter(|_| !charged).map(id));
+                    let told = manager && world.casualty_told(d.object);
+                    pass.extend(d.killer.filter(|_| !told).map(id));
                     Some(pass)
                 }
                 _ => None,

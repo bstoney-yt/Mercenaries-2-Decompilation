@@ -46,8 +46,10 @@ Why the penalty never came, each enough alone:
 - **Port's rule:** one person costs her once. The scripts' watch on
   `ObjectDeath` of `"civ && human"` has the same `ResolveCivCasualty` as its
   handler, so a labelled civilian could be charged by both. Whether the 360
-  charges twice is **Unknown**. Here a watch on civilians hears of no killer
-  for one she was charged for (`m2-game` `events.rs`).
+  charges twice is **Unknown**. Here the faction
+  manager's own watch, known by the module its function runs in, hears of no
+  killer for one it was told of already (`m2-game` `events.rs`). Other
+  scripts' watches on civilians still hear who did it.
 - **Inferred:** one who dies while down counts as they die. The meter stands
   still while limp (0x822D9990), but the scripts' own watch charges for the
   death. Spawned people have no labelled object of their own to die, so the
@@ -64,7 +66,9 @@ Why the penalty never came, each enough alone:
   a civilian's speaker tag is `Civ`; the shot's line carries 50 m.
 - **Inferred:** those within 10 m of a casualty run at once, as before. They
   are now flagged for the long flee as well, with its 60% a choice.
-- **Port's rule:** a casualty by fire, a collapse or a moving prop is nobody's.
+- **Port's rule:** a casualty by fire, a collapse or a moving prop is nobody's,
+  labelled or not, and costs nothing, even where she lit the fire. Other
+  scripts' watches still hear her as the killer, as before.
   The port doesn't keep who caused those. The 360's attacker for them is not
   traced here.
 - **Invented, kept:** the stand-in scream as someone starts to run
@@ -103,7 +107,8 @@ Tests, synthetic data only. `npc.rs`:
 `the_scripts_people_and_soldiers_are_no_casualties`,
 `civilians_cry_out_from_their_own_tables`,
 `a_seated_civilian_who_panics_gets_up_and_runs`. `combat.rs`:
-`a_round_that_kills_a_civilian_is_the_shooters_casualty`. `mission.rs`:
+`a_round_that_kills_a_civilian_is_the_shooters_casualty`,
+`a_labelled_civilian_no_one_killed_costs_nothing`. `mission.rs`:
 `a_civilian_she_kills_costs_her_once`, on a stand-in faction manager.
 
 Play check: in the city, shoot one civilian from close by and one from over

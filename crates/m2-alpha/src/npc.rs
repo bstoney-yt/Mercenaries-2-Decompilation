@@ -545,7 +545,9 @@ pub struct Casualty {
 pub struct Account {
     hurt: bool,
     killed: bool,
-    casualty: bool,
+    /// Whose their casualty not yet told of was, if one was made.
+    casualty: Option<bool>,
+    cry: Option<bool>,
 }
 
 /// How far a civilian casualty's panic spreads, metres
@@ -3350,6 +3352,11 @@ impl Npc {
         if let Some(c) = &mut self.casualty {
             c.killed |= killed;
             if killed {
+                // Worn down by another and killed by this hit, all in one
+                // frame: the kill's, hers until [`Npc::not_hers`].
+                if !c.by_her {
+                    (c.by_her, c.how) = (true, how);
+                }
                 self.casualty_down = false;
                 self.fake_dead = None;
             }
@@ -3392,7 +3399,8 @@ impl Npc {
         Account {
             hurt: self.hurt_by_her,
             killed: self.killed_by_her,
-            casualty: self.casualty.is_some(),
+            casualty: self.casualty.as_ref().map(|c| c.by_her),
+            cry: self.cry,
         }
     }
 
@@ -3404,17 +3412,14 @@ impl Npc {
         self.casualty_not_hers(was);
     }
 
-    /// A casualty they were made since `was` ([`Npc::account`]) is not to
-    /// her account.
+    /// A casualty made of them since `was` ([`Npc::account`]) is not to her
+    /// account; one made before is whose it was.
     pub fn casualty_not_hers(&mut self, was: Account) {
-        if was.casualty {
-            return;
-        }
         if let Some(c) = &mut self.casualty {
-            c.by_her = false;
+            c.by_her = was.casualty == Some(true);
         }
         if let Some(hers) = &mut self.cry {
-            *hers = false;
+            *hers = was.cry == Some(true);
         }
     }
 
@@ -19708,6 +19713,26 @@ pub(crate) mod tests {
         n.hurt(5.0, Vec3::ZERO);
         n.casualty_not_hers(was);
         assert!(n.casualty.is_some_and(|c| c.by_her));
+        // Worn down by a soldier and killed in the same frame: whose the
+        // killing hit is.
+        for hers in [true, false] {
+            let mut n = civ_at(0.0, 150.0);
+            n.shot_by_army(120.0, Vec3::ZERO, 9);
+            if hers {
+                n.how = How::Blow;
+                assert!(n.hurt(100.0, Vec3::ZERO));
+            } else {
+                assert!(n.shot_by_army(100.0, Vec3::ZERO, 9));
+            }
+            let c = n.casualty.expect("a casualty");
+            assert_eq!((c.by_her, c.killed), (hers, true));
+            assert_eq!(c.how, if hers { How::Blow } else { How::Shot });
+        }
+        // Worn down by her and killed by a soldier: hers still.
+        let mut n = civ_at(0.0, 150.0);
+        n.hurt(120.0, Vec3::ZERO);
+        assert!(n.shot_by_army(100.0, Vec3::ZERO, 9));
+        assert!(n.casualty.is_some_and(|c| c.by_her && c.killed));
     }
 
     // Worn down and told once; the death after it is not told again. One

@@ -13255,20 +13255,19 @@ fn resolve_civ_casualty(mission: &Mission, hers: bool) -> mlua::Result<bool> {
     mission.lua().load(call).eval::<bool>()
 }
 
-/// Tells the scripts of casualty `c`, once: their object remembers that
-/// she was charged, so that its `ObjectDeath` doesn't charge her again
-/// ([`m2_game::api::Object::casualty_charged`]). Its log line: who, how,
-/// the penalty and what reacted.
-fn tell_casualty(mission: &Mission, c: &crate::npc::Casualty) -> String {
+/// Tells the scripts of casualty `c`, once: their object remembers it, so
+/// that the faction manager doesn't judge its `ObjectDeath` again
+/// ([`m2_game::api::Object::casualty_told`]), hers or nobody's. Its log
+/// line: who, how, the penalty and what reacted.
+pub(crate) fn tell_casualty(mission: &Mission, c: &crate::npc::Casualty) -> String {
     let before = mission.resources().0;
     let told = resolve_civ_casualty(mission, c.by_her);
     let after = mission.resources().0;
-    if c.by_her
-        && matches!(told, Ok(true))
+    if matches!(told, Ok(true))
         && let Some(g) = c.spawn
         && let Some(o) = mission.world().borrow_mut().objects.get_mut(&g)
     {
-        o.casualty_charged = true;
+        o.casualty_told = true;
     }
     let penalty = match told {
         Ok(true) => format!(
@@ -13293,6 +13292,46 @@ fn tell_casualty(mission: &Mission, c: &crate::npc::Casualty) -> String {
     )
 }
 
+/// A mission with civilians `labelled` and a stand-in for the faction
+/// manager, its functions in their module's own table as the host runs
+/// them: it charges 5,000 for a player's kill, the penalty economy.md gives,
+/// and watches the deaths of `"civ && human"` through a function of its own.
+/// Another script watches the same deaths (`seen_by_her`).
+#[cfg(test)]
+pub(crate) fn stand_in_faction_manager(labelled: &[u32]) -> Mission {
+    let m = Mission::new(GameData::default(), "Mattias", [0.0; 3]).unwrap();
+    for &g in labelled {
+        let o = m2_game::api::Object::new("civ", [0.0; 3])
+            .with_label_hashes(["Civ", "Human"].map(m2_assets::name_hash));
+        m.world().borrow_mut().insert(g, o);
+    }
+    m.lua()
+        .load(
+            r#"cash, calls, seen_by_her = 100000, 0, 0
+             MrxPmc = { GetCashQty = function() return cash end }
+             MrxFactionManager = setmetatable({}, { __index = _G })
+             setfenv(function()
+                 function ResolveCivCasualty(target, with, killer)
+                     _G.calls = _G.calls + 1
+                     if killer ~= nil and killer == Player.GetLocalCharacter() then
+                         _G.cash = _G.cash - 5000
+                     end
+                 end
+                 Event.CreatePersistent(Event.ObjectDeath, { "civ && human" },
+                     function(...) ResolveCivCasualty(...) end, {})
+             end, MrxFactionManager)()
+             Event.CreatePersistent(Event.ObjectDeath, { "civ && human" },
+                 function(target, with, killer)
+                     if killer == Player.GetLocalCharacter() then
+                         seen_by_her = seen_by_her + 1
+                     end
+                 end, {})"#,
+        )
+        .exec()
+        .unwrap();
+    m
+}
+
 #[cfg(test)]
 mod tests {
 
@@ -13305,28 +13344,8 @@ mod tests {
     fn a_civilian_she_kills_costs_her_once() {
         const LABELLED: u32 = 0x40;
         const HIS: u32 = 0x41;
-        let mut m = Mission::new(GameData::default(), "Mattias", [0.0; 3]).unwrap();
+        let mut m = super::stand_in_faction_manager(&[LABELLED, HIS]);
         let hero = m.world().borrow().player.unwrap();
-        for g in [LABELLED, HIS] {
-            let o = m2_game::api::Object::new("civ", [0.0; 3])
-                .with_label_hashes(["Civ", "Human"].map(m2_assets::name_hash));
-            m.world().borrow_mut().insert(g, o);
-        }
-        m.lua()
-            .load(
-                r#"cash, calls = 100000, 0
-                 MrxPmc = { GetCashQty = function() return cash end }
-                 MrxFactionManager = { ResolveCivCasualty = function(target, with, killer)
-                     calls = calls + 1
-                     if killer ~= nil and killer == Player.GetLocalCharacter() then
-                         cash = cash - 5000
-                     end
-                 end }
-                 Event.CreatePersistent(Event.ObjectDeath, { "civ && human" },
-                     MrxFactionManager.ResolveCivCasualty, {})"#,
-            )
-            .exec()
-            .unwrap();
         let mut c = crate::npc::Casualty {
             uid: 7,
             spawn: Some(LABELLED),
@@ -13352,7 +13371,10 @@ mod tests {
         m.kill_by(LABELLED, hero);
         m.tick(0.1);
         assert_eq!(m.resources().0, 95_000.0);
-        assert_eq!(m.lua().globals().get::<u32>("calls").unwrap(), 2);
+        let globals = m.lua().globals();
+        assert_eq!(globals.get::<u32>("calls").unwrap(), 2);
+        // Another script's watch on civilians hears who did it.
+        assert_eq!(globals.get::<u32>("seen_by_her").unwrap(), 1);
         // A labelled one the meter never told (a rider): the watch's own.
         m.kill_by(HIS, hero);
         m.tick(0.1);

@@ -18434,6 +18434,78 @@ pub(crate) mod tests {
         }
     }
 
+    // Whose fire, collapse or moving prop it was is not kept, so such a
+    // casualty is nobody's: the line says so and the cash stays, through to
+    // the scripts' watch on the death, though her kills still hold them for
+    // other watches as before.
+    #[test]
+    fn a_labelled_civilian_no_one_killed_costs_nothing() {
+        use crate::npc::How;
+        for how in [How::Fire, How::Collapse, How::Prop] {
+            let mut physics = crate::npc::tests::ground();
+            let mut player = Player::new(60.0, 0.0, 0.0, None);
+            let mut people = People::default();
+            let post = crate::npc::Brain::Post { facing: 0.0 };
+            let rig = crate::npc::tests::rig();
+            let mut n = crate::npc::Npc::new(0, &rig, Vec3::ZERO, 0.0, post, Some(1));
+            n.hp = 5.0;
+            n.soldier = false;
+            n.civ_label = Some(true);
+            people.npcs.push(n);
+            let mut combat = Combat::default();
+            let mut field = Field {
+                physics: &mut physics,
+                player: &mut player,
+                people: &mut people,
+                vehicles: &mut Vec::new(),
+                arsenal: &Arsenal::default(),
+                explosives: &mut [],
+            };
+            match how {
+                How::Fire => {
+                    let fire = m2_engine::fire::FireTemplate {
+                        ignitor: m2_engine::fire::Ignitor {
+                            radius: 2.0,
+                            least: 100.0,
+                            most: 150.0,
+                        },
+                        life: Some((5.0, 0.0)),
+                    };
+                    combat.ignitors.start(7, &fire, Vec3::Y, None, None, 0.5);
+                    combat.burn(&mut field, 0.5);
+                }
+                How::Collapse => {
+                    let (lo, hi) = (Vec3::new(-1.0, 0.0, -1.0), Vec3::new(1.0, 4.0, 1.0));
+                    combat.collapse_catches(super::CollapseBox {
+                        world: (lo, hi),
+                        model: (Mat4::IDENTITY, lo, hi),
+                        shape: None,
+                    });
+                    combat.collapse_step(&mut field);
+                }
+                _ => {
+                    let event = m2_engine::run_over::Event {
+                        size: 1e5,
+                        closing: 20.0,
+                    };
+                    combat.bumped_person(field.people, 0, (event, 20.0), 0, Vec3::X);
+                }
+            }
+            assert!(!people.npcs[0].alive, "{how:?}");
+            let mut m = crate::mission::stand_in_faction_manager(&[1]);
+            let hero = m.world().borrow().player.unwrap();
+            let got = people.take_casualties();
+            assert_eq!(got.len(), 1, "{how:?}");
+            assert_eq!((got[0].how, got[0].by_her), (how, false));
+            let line = crate::mission::tell_casualty(&m, &got[0]);
+            assert!(line.contains("not hers; penalty 0"), "{line}");
+            assert!(people.her_kills().contains(&1));
+            m.kill_by(1, hero);
+            m.tick(0.1);
+            assert_eq!(m.resources().0, 100_000.0, "{how:?}");
+        }
+    }
+
     #[test]
     fn a_crew_keeps_its_aim_point_five_seconds_unseen() {
         // Looked for every 0.2 s: it lets go once 5 s have gone by.
