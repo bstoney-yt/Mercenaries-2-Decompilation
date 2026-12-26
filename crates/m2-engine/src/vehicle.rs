@@ -374,6 +374,8 @@ pub fn close_aim(want: f32, pitch: f32, ahead: f32) -> f32 {
 /// How to build and draw one vehicle model.
 #[derive(Clone, Debug, PartialEq)]
 pub struct VehicleSpec {
+    /// Its templates were read and link it no weapon ([`crate::Templates::arm`]).
+    pub unarmed: bool,
     pub model: u32,
     pub kind: String,
     pub label: String,
@@ -1243,6 +1245,7 @@ impl VehicleSpec {
             bomb_bay: None,
             node_parents: model.nodes.iter().map(|x| x.parent).collect(),
             aimers: Vec::new(),
+            unarmed: false,
         })
     }
 
@@ -2016,6 +2019,18 @@ impl VehicleSpec {
         })
     }
 
+    /// Whether it has no gun to fire at all: no weapon linked and no main
+    /// gun of its own, whatever muzzle its model has.
+    pub fn gunless(&self) -> bool {
+        self.unarmed && self.tuning.gun.is_none()
+    }
+
+    /// Whether it shows a gun's crosshair: a seat of it fires a weapon, or
+    /// it has a muzzle and a gun for it ([`Self::gunless`]).
+    pub fn has_gun(&self) -> bool {
+        !self.armed.is_empty() || (self.muzzle.is_some() && !self.gunless())
+    }
+
     /// Where the muzzle is, and which way the gun points, model space,
     /// with the turret turned `turret` and the gun raised `gun` radians.
     pub fn muzzle_pose(&self, turret: f32, gun: f32) -> Option<(Vec3, Vec3)> {
@@ -2534,6 +2549,7 @@ mod tests {
             bomb_bay: None,
             node_parents: Vec::new(),
             aimers: Vec::new(),
+            unarmed: false,
             damage: None,
             chassis: None,
             shapes: Default::default(),

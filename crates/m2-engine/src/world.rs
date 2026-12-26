@@ -329,6 +329,24 @@ impl std::fmt::Debug for NameIndex {
     }
 }
 
+/// Whose weapons a vehicle has ([`Templates::arming`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Arming<'a> {
+    /// Its own template's.
+    Own(&'a crate::weapons::Armament),
+    /// Its own template links none.
+    OwnNone,
+    /// Its label names no template: this variant of its model's.
+    Variant(u32, &'a crate::weapons::Armament),
+    /// Its label names no template, and no variant of its model is armed.
+    VariantsNone,
+    /// Its label names no template, and a variant of its model has neither
+    /// weapon nor a seat to fire the others' from.
+    VariantsDiffer,
+    /// No vehicle template of its name or model was read.
+    Unknown,
+}
+
 /// The template database: what it says of each template by name (lower
 /// case), and the names by template id.
 #[derive(Clone, Debug, Default)]
@@ -1273,34 +1291,177 @@ impl Templates {
         ids.iter().find_map(|(_, id)| self.part_healths.get(id))
     }
 
-    /// The armament of template `name` (a vehicle's own), else of the
-    /// first by name of `model`'s templates whose driver fires something,
-    /// else that mounts anything.
+    /// The armament of the vehicle labelled `name`, on `model`
+    /// ([`Self::arming`]).
     pub fn armament_for(&self, name: &str, model: u32) -> Option<&crate::weapons::Armament> {
-        if let Some(a) = self
-            .ids(name)
-            .iter()
-            .find_map(|id| self.arms.armaments.get(id))
-        {
-            return Some(a);
+        match self.arming(name, model) {
+            Arming::Own(a) | Arming::Variant(_, a) => Some(a),
+            Arming::OwnNone | Arming::VariantsNone | Arming::VariantsDiffer | Arming::Unknown => {
+                None
+            }
         }
+    }
+
+    /// Whose weapons the vehicle labelled `name`, on `model`, has.
+    ///
+    /// A `name` that names a template has that template's own weapons, or
+    /// none: variants share a model (the soft-top M151 and the gun
+    /// ones), so a gun is never taken from another of them. A `name` that
+    /// names no template (a model's texture label) could be any of
+    /// `model`'s variants: it is given the armament of the first by name
+    /// whose driver fires something, else of the first armed. A variant
+    /// with no weapon speaks against that only if it has no seat that
+    /// armament is fired from (a jeep without the gunner's seat); one
+    /// that has such a seat, as every variant has the driver's, does not
+    /// take a tank's cannon from the whole model.
+    /// The variants are the templates with seats, ruins aside (those
+    /// without seats too, if none has any).
+    ///
+    /// Inferred: a template's weapons are its own `PhysicalLink`s (the
+    /// 360 code links a spawned template's children by its records,
+    /// 0x82408C30; no borrowing from a model's other templates has been
+    /// traced). Invented: everything about a label with no template, which
+    /// the original does not have.
+    pub fn arming(&self, name: &str, model: u32) -> Arming<'_> {
+        let own = self.ids(name);
+        if !own.is_empty() {
+            return own
+                .iter()
+                .find_map(|id| self.arms.armaments.get(id))
+                .map_or(Arming::OwnNone, Arming::Own);
+        }
+        let variants = self.variants(model);
+        if variants.is_empty() {
+            return Arming::Unknown;
+        }
+        let armament = |id: &u32| self.arms.armaments.get(id);
+        let armed = || variants.iter().filter_map(|id| Some((*id, armament(id)?)));
+        let driver = name_hash("seat_driver");
+        let Some((id, pick)) = armed()
+            .find(|(_, a)| !a.of_seat(driver).is_empty())
+            .or_else(|| armed().next())
+        else {
+            return Arming::VariantsNone;
+        };
+        let could_fire = |id: &u32| {
+            let seats = self.vehicle_seats.get(id);
+            pick.seats.iter().any(|(seat, links)| {
+                !links.is_empty()
+                    && (*seat == driver || seats.is_some_and(|s| s.seat(*seat).is_some()))
+            })
+        };
+        if variants
+            .iter()
+            .all(|id| armament(id).is_some() || could_fire(id))
+        {
+            Arming::Variant(id, pick)
+        } else {
+            Arming::VariantsDiffer
+        }
+    }
+
+    /// The templates a vehicle on `model` with no template of its own may
+    /// be, by name: the model's vehicle templates with seats, ruins aside
+    /// (those without seats too, if none has any).
+    fn variants(&self, model: u32) -> Vec<u32> {
         let mut ids: Vec<(String, u32)> = self
             .names
             .iter()
-            .filter(|(_, n)| self.get(n).is_some_and(|t| t.model == Some(model)))
+            .filter(|(id, n)| {
+                !self.ruined.contains(id)
+                    && self
+                        .get(n)
+                        .is_some_and(|t| t.model == Some(model) && t.vehicle.is_some())
+            })
             .map(|(&id, n)| (n.to_ascii_lowercase(), id))
             .collect();
         ids.sort();
-        let found: Vec<&crate::weapons::Armament> = ids
+        let seated = |id: &u32| self.vehicle_seats.contains_key(id);
+        if ids.iter().any(|(_, id)| seated(id)) {
+            ids.retain(|(_, id)| seated(id));
+        }
+        ids.into_iter().map(|(_, id)| id).collect()
+    }
+
+    /// `spec` with the weapons [`Self::arming`] gives it. One whose
+    /// templates were read and give it none is marked
+    /// [`unarmed`](crate::VehicleSpec::unarmed), so that no stand-in gun
+    /// fires for it; one no template describes is not.
+    ///
+    /// An unarmed one also loses a main gun its label's own template did
+    /// not give: [`Self::tuning_for`] takes the tuning of another template
+    /// of the model when the label names none, or one with no tuning of
+    /// its own, and that may be a gun variant's.
+    pub fn arm(&self, spec: crate::VehicleSpec) -> crate::VehicleSpec {
+        let arming = self.arming(&spec.label, spec.model);
+        let arm = self.armament_for(&spec.label, spec.model);
+        let mut spec = spec.armed_with(arm, &self.arms);
+        spec.unarmed = arm.is_none() && !matches!(arming, Arming::Unknown);
+        // The tuning `tuning_for` finds first, if it is the label's own.
+        let own = (self.ids(&spec.label).iter()).find_map(|id| self.tuning.get(id));
+        if spec.unarmed && own.is_none_or(|t| t.gun.is_none()) {
+            spec.tuning.gun = None;
+        }
+        spec
+    }
+
+    /// One log line on `spec`'s guns: its template, whose armament it was
+    /// given or why it was refused one, and what it can fire.
+    pub fn arming_report(&self, spec: &crate::VehicleSpec) -> String {
+        let name = |id: &u32| match self.names.get(id) {
+            Some(n) => format!("{n} ({id:08x})"),
+            None => format!("{id:08x}"),
+        };
+        let list = |ids: &[u32]| ids.iter().map(name).collect::<Vec<_>>().join(", ");
+        let own = self.ids(&spec.label);
+        let template = if own.is_empty() {
+            "none of that name".to_owned()
+        } else {
+            list(&own)
+        };
+        let variants = || {
+            let (armed, bare): (Vec<u32>, Vec<u32>) = self
+                .variants(spec.model)
+                .into_iter()
+                .partition(|id| self.arms.armaments.contains_key(id));
+            format!("armed: [{}], not: [{}]", list(&armed), list(&bare))
+        };
+        let verdict = match self.arming(&spec.label, spec.model) {
+            Arming::Own(_) => "given its template's own".to_owned(),
+            Arming::OwnNone => format!(
+                "refused, its template links no weapon (its model's templates {})",
+                variants()
+            ),
+            Arming::Variant(id, _) => {
+                format!(
+                    "given that of {} (its model's templates {})",
+                    name(&id),
+                    variants()
+                )
+            }
+            Arming::VariantsNone | Arming::VariantsDiffer => {
+                format!("refused (its model's templates {})", variants())
+            }
+            Arming::Unknown => {
+                "no template of its model read, stand-in gun if it has a muzzle".into()
+            }
+        };
+        let mounts: Vec<String> = spec
+            .armed
             .iter()
-            .filter_map(|(_, id)| self.arms.armaments.get(id))
+            .map(|m| format!("{} (seat {:08x})", m.weapon.name, m.seat))
             .collect();
-        let driver = name_hash("seat_driver");
-        found
-            .iter()
-            .find(|a| !a.of_seat(driver).is_empty())
-            .or_else(|| found.iter().find(|a| !a.mounts.is_empty()))
-            .copied()
+        let main = spec.tuning.gun.map_or("none".to_owned(), |g| {
+            let weapon = self.arms.weapons.get(&g.weapon);
+            weapon.map_or_else(|| format!("{:08x}", g.weapon), |w| w.name.clone())
+        });
+        format!(
+            "armament: {} (model {:08x}): template {template}; {verdict}; mounts [{}], main gun {main}; gun and crosshair: {}",
+            spec.label,
+            spec.model,
+            mounts.join(", "),
+            if spec.has_gun() { "yes" } else { "no" }
+        )
     }
 
     /// The tuning of a template of `model`: a model's templates are
@@ -4919,6 +5080,170 @@ mod tests {
         );
         assert_eq!(db.names_for("vz_veh_m151", 2), ["m151"]);
         assert!(db.names_for("nothing", 3).is_empty());
+    }
+
+    /// Synthetic templates, one of each kind: a soft-top jeep with no
+    /// weapon link and a gun jeep on the same model, a tank with its
+    /// cannon and MG, and two ruins and a seatless base template that must
+    /// not count as variants. No game data is read.
+    #[test]
+    fn a_vehicle_has_only_the_guns_its_own_template_links() {
+        use crate::weapons::{Armament, Mount};
+        let (jeep, tank, gunboat) = (1, 2, 3);
+        let templates = [
+            (1, "M151 Softtop (VZ)", jeep),
+            (2, "M151 .50Cal (VZ)", jeep),
+            (3, "M151 (Base)", jeep),
+            (4, "AMX30 (Full)", tank),
+            (5, "AMX30 (Driver)", tank),
+            (6, "AMX30 (Base)", tank),
+            (7, "AMX30_RUIN", tank),
+            (8, "Boat (Gun)", gunboat),
+            (9, "Boat (Other Gun)", gunboat),
+        ];
+        let info = |model| TemplateInfo {
+            model: Some(model),
+            vehicle: Some(VehicleKind::Car),
+            engine: None,
+            person: false,
+            human: false,
+        };
+        let id = |n: u32| 0x8000_0000 + n;
+        let driver = name_hash("seat_driver");
+        let gunner = name_hash("seat_gunner");
+        let arm = |seat: u32, links: &[u32]| Armament {
+            mounts: links
+                .iter()
+                .map(|&link| Mount {
+                    link,
+                    weapon: 100 + link,
+                    hardpoint: 200 + link,
+                })
+                .collect(),
+            couplings: Vec::new(),
+            seats: vec![(seat, links.to_vec())],
+        };
+        let mut db = Templates {
+            by_name: templates
+                .iter()
+                .map(|&(_, n, m)| (n.to_ascii_lowercase(), info(m)))
+                .collect(),
+            names: templates
+                .iter()
+                .map(|&(n, name, _)| (id(n), name.to_owned()))
+                .collect(),
+            vehicle_seats: [1, 2, 4, 5, 7, 8, 9]
+                .into_iter()
+                .map(|n| (id(n), Default::default()))
+                .collect(),
+            ruined: HashSet::from([id(7)]),
+            ..Templates::default()
+        };
+        let jeep_mg = arm(gunner, &[1]);
+        let tank_guns = arm(driver, &[2, 3]);
+        db.arms.armaments.insert(id(2), jeep_mg.clone());
+        db.arms.armaments.insert(id(4), tank_guns.clone());
+        db.arms.armaments.insert(id(5), tank_guns.clone());
+        db.arms.armaments.insert(id(8), arm(gunner, &[4]));
+        db.arms.armaments.insert(id(9), arm(driver, &[5]));
+
+        // The soft-top, however it is named, borrows no gun.
+        assert_eq!(db.armament_for("M151 Softtop (VZ)", jeep), None);
+        assert_eq!(db.armament_for("m151 softtop (vz) 0x0012abcd", jeep), None);
+        // The gun jeep and the tank keep their own.
+        assert_eq!(db.armament_for("M151 .50Cal (VZ)", jeep), Some(&jeep_mg));
+        assert_eq!(db.armament_for("AMX30 (Full)", tank), Some(&tank_guns));
+        // A label that names no template: a jeep that may be either gets
+        // none; a tank or boat armed in every variant keeps its guns, the
+        // driver's first.
+        assert_eq!(db.armament_for("vz_veh_truck_m151", jeep), None);
+        assert_eq!(db.armament_for("vz_veh_tank_amx30", tank), Some(&tank_guns));
+        assert_eq!(
+            db.armament_for("boat", gunboat).map(|a| a.mounts[0].link),
+            Some(5)
+        );
+        assert_eq!(db.armament_for("nothing", 99), None);
+        assert_eq!(db.arming("nothing", 99), Arming::Unknown);
+        assert_eq!(db.arming("M151 Softtop (VZ)", jeep), Arming::OwnNone);
+        assert_eq!(db.arming("vz_veh_truck_m151", jeep), Arming::VariantsDiffer);
+    }
+
+    /// A tank or an APC keeps its guns under a texture's label though one
+    /// variant of its model has no armament, since that variant has the
+    /// seat they are fired from; a jeep whose soft-top has no such seat is
+    /// given none. Synthetic templates.
+    #[test]
+    fn one_variant_without_weapons_disarms_no_tank() {
+        use crate::weapons::{Armament, Mount};
+        let (driver, gunner) = (name_hash("seat_driver"), name_hash("seat_gunner"));
+        let seat = |name| crate::seats::Seat {
+            name,
+            hardpoint: None,
+            driver: name == driver,
+            gunner: name == gunner,
+            hijackable: false,
+            player_use: true,
+            toss_speed: -1.0,
+            min_ditch_speed: 0.0,
+            rows: Vec::new(),
+            links: Vec::new(),
+            turret: None,
+            flags: Default::default(),
+            camera: None,
+        };
+        // (model, armed variant's firing seats, the bare variant's seats)
+        let cases: [(u32, &[u32], &[u32], bool); 4] = [
+            (1, &[driver, gunner], &[driver], true),
+            (2, &[gunner], &[driver, gunner], true),
+            (3, &[gunner], &[driver], false),
+            // Weapons no seat fires say nothing of a mixed model.
+            (4, &[], &[driver], false),
+        ];
+        let mut db = Templates::default();
+        for (model, fires, bare, _) in cases {
+            for (n, name, seats) in [
+                (0, "Bare", bare),
+                (1, "Gun", [&[driver][..], fires].concat().as_slice()),
+            ] {
+                let id = 0x8000_0000 + model * 2 + n;
+                let name = format!("M{model} ({name})");
+                let info = TemplateInfo {
+                    model: Some(model),
+                    vehicle: Some(VehicleKind::Car),
+                    engine: None,
+                    person: false,
+                    human: false,
+                };
+                db.by_name.insert(name.to_ascii_lowercase(), info);
+                db.names.insert(id, name);
+                let seats = crate::seats::VehicleSeats {
+                    seats: seats.iter().map(|&s| seat(s)).collect(),
+                    ..Default::default()
+                };
+                db.vehicle_seats.insert(id, seats.into());
+                if n == 1 {
+                    let arm = Armament {
+                        mounts: vec![Mount {
+                            link: 1,
+                            weapon: 2,
+                            hardpoint: 3,
+                        }],
+                        couplings: Vec::new(),
+                        seats: fires.iter().map(|&s| (s, vec![1])).collect(),
+                    };
+                    db.arms.armaments.insert(id, arm);
+                }
+            }
+        }
+        for (model, _, _, kept) in cases {
+            let gun = db.armament_for(&format!("M{model} (Gun)"), model);
+            assert!(gun.is_some());
+            let found = db.armament_for("vz_veh_texture", model);
+            assert_eq!(found, gun.filter(|_| kept), "{model}");
+            // The variant itself, asked for by name, has its own: none.
+            let bare = db.armament_for(&format!("M{model} (Bare)"), model);
+            assert_eq!(bare, None, "{model}");
+        }
     }
 
     #[test]

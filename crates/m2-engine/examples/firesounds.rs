@@ -120,10 +120,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let Some(spec) = VehicleSpec::from_model(&entry, &m) else {
             continue;
         };
-        let spec = spec
-            .tuned(db.tuning_for(name, model))
-            .armed_with(db.armament_for(name, model), &db.arms);
-        if spec.muzzle.is_none() && spec.armed.is_empty() {
+        let spec = db.arm(spec.tuned(db.tuning_for(name, model)));
+        if !spec.has_gun() {
             continue;
         }
         vehicles += 1;
