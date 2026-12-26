@@ -49,6 +49,7 @@
 #![cfg_attr(all(windows, feature = "windowed"), windows_subsystem = "windows")]
 
 mod action_prompt;
+mod alarm_log;
 #[cfg(target_os = "android")]
 mod android;
 mod autoplay;
@@ -7319,6 +7320,13 @@ fn mission_for_screenshot(
                 played_cues = Some(world_sounds(audio, game, &mut was_driving, tick));
                 audio.run_silent(tick);
             });
+        } else {
+            for raised in link.take_alarms_raised() {
+                eprintln!(
+                    "{}",
+                    raised.line(game.listener().0, Some("no sound in this run"))
+                );
+            }
         }
         lap.mark("loop: step and scripts");
         // In a starter's box (her menu, then a contract's terms), autoplay
@@ -17962,6 +17970,9 @@ fn mission_sounds(audio: &mut sound::GameAudio, m: &mut mission::MissionLink) {
     }
     for (guid, cue, stop, at) in m.take_object_sounds() {
         audio.object_sound(guid, &cue, at, stop);
+    }
+    for raised in m.take_alarms_raised() {
+        audio.alarm_raised(raised);
     }
     audio.follow_objects(|g| m.object_at(g));
     if audio.take_music_ended() {

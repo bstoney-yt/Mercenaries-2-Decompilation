@@ -72,6 +72,9 @@ pub struct Alarms {
     pub factions: HashMap<u32, String>,
     /// Messages posted and not yet taken, in order: (object, mode).
     pub queue: Vec<(u32, u32)>,
+    /// The alarms a message left on since last taken, for the log
+    /// ([`Self::take_raised`]).
+    pub raised: Vec<u32>,
 }
 
 impl Alarms {
@@ -117,7 +120,16 @@ impl Alarms {
             TOGGLE => !*on,
             _ => return None,
         };
-        Some(*on)
+        let on = *on;
+        if on && !self.raised.contains(&object) {
+            self.raised.push(object);
+        }
+        Some(on)
+    }
+
+    /// The alarms raised since last asked, each once.
+    pub fn take_raised(&mut self) -> Vec<u32> {
+        std::mem::take(&mut self.raised)
     }
 }
 
@@ -139,8 +151,12 @@ mod tests {
         // An object with no alarm: nothing.
         assert_eq!(a.apply(8, ON), None);
         assert!(!a.on.contains_key(&8));
+        // Raised twice, told once; the lowering is not told.
+        assert_eq!(a.take_raised(), [7]);
+        assert!(a.take_raised().is_empty());
         a.remove(7);
         assert_eq!(a.apply(7, ON), None);
+        assert!(a.take_raised().is_empty());
     }
 
     #[test]

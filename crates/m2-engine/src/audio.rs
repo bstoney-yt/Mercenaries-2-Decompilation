@@ -615,6 +615,19 @@ impl MasterFade {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct VoiceId(u64);
 
+/// Whether a voice is being heard, and if not, why ([`Mixer::voice_state`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum VoiceState {
+    /// It has a wave, is past its wait and is not held.
+    Heard,
+    /// It has a wave and starts in this many seconds ([`Play::wait`]).
+    Delayed(f32),
+    /// Held with its category ([`Mixer::hold`]).
+    Held,
+    /// A loop waiting for a wave: too faint yet, or none is free.
+    NoWave,
+}
+
 #[derive(Debug)]
 struct Voice {
     id: VoiceId,
@@ -640,7 +653,19 @@ struct Voice {
 impl Voice {
     /// Whether it has a wave, is past its wait and is not held.
     fn heard(&self) -> bool {
-        !self.waiting && !self.held && self.age >= self.play.wait
+        self.state() == VoiceState::Heard
+    }
+
+    fn state(&self) -> VoiceState {
+        if self.waiting {
+            VoiceState::NoWave
+        } else if self.held {
+            VoiceState::Held
+        } else if self.age < self.play.wait {
+            VoiceState::Delayed(self.play.wait - self.age)
+        } else {
+            VoiceState::Heard
+        }
     }
 
     /// What its ramps leave of its level, 0 to 1. From the 360 code
@@ -1011,6 +1036,11 @@ impl Mixer {
         self.voices.iter().any(|v| v.id == id && v.heard())
     }
 
+    /// How voice `id` stands; `None` for one that is over or was refused.
+    pub fn voice_state(&self, id: VoiceId) -> Option<VoiceState> {
+        self.voices.iter().find(|v| v.id == id).map(Voice::state)
+    }
+
     fn voice_mut(&mut self, id: VoiceId) -> Option<&mut Voice> {
         self.voices.iter_mut().find(|v| v.id == id)
     }
@@ -1080,17 +1110,22 @@ impl Mixer {
         self.right = Vec3::new(-f.z, 0.0, f.x);
     }
 
-    /// Left and right gain for `play` from the listener.
-    fn gains(&self, play: &Play) -> (f32, f32) {
+    /// The master levels on `category`'s sounds: the mixer's own and the
+    /// scripts'.
+    pub fn master_level(&self, category: Category) -> f32 {
         // The movies' sound is Bink's own, outside the sound engine whose
         // master level the scripts set ([`Category::Movie`]).
-        let script_master = match play.category {
+        let script_master = match category {
             Category::Movie => 1.0,
             _ => self.script_master.level(),
         };
+        self.master * script_master
+    }
+
+    /// Left and right gain for `play` from the listener.
+    fn gains(&self, play: &Play) -> (f32, f32) {
         let g = play.gain
-            * self.master
-            * script_master
+            * self.master_level(play.category)
             * self.level(play.category)
             * self.volume(play.category);
         let Some(at) = play.position else {
@@ -1589,7 +1624,8 @@ pub struct KeySounds {
     pub falloff: Option<Falloff>,
     pub how: String,
     /// Whether it loops, as its cue says (a cue list entry's seconds,
-    /// negative for a loop, [`m2_assets::voice::PlainCue::seconds`]);
+    /// negative for a loop, [`m2_assets::voice::PlainCue::seconds`],
+    /// [`m2_assets::MixedCue::seconds`]);
     /// `None` where no cue list entry says (a bank's or a block's sounds).
     pub looped: Option<bool>,
     /// For a cue record's sounds: how its starts pick among them
@@ -1941,7 +1977,7 @@ impl KeySounds {
         });
         (!sounds.is_empty()).then(|| Self {
             start: None,
-            looped: None,
+            looped: Some(mix.seconds < 0.0),
             variants: None,
             layers: voices,
             how: format!(
@@ -3117,6 +3153,7 @@ mod tests {
         assert!((gain * sample - 0.74).abs() < 1e-3, "{gain} x {sample}");
         assert_eq!(found.falloff.map(|f| f.far), Some(99.0));
         assert!(found.layers.is_none() && !found.plays_on());
+        assert_eq!(found.looped, Some(false));
         assert!(
             found.how.contains("0000abcd#1 0.10 x 1.00"),
             "{}",
@@ -3154,6 +3191,19 @@ mod tests {
             .map(|l| (l.sounds.volume, l.sounds.plays_on()))
             .collect();
         assert_eq!(of, [(0.79, true), (0.3, true), (0.5, false)]);
+    }
+
+    /// A cue of several tracks loops as its cue list entry says, whether
+    /// its tracks' records loop or not.
+    #[test]
+    fn a_mixed_cues_seconds_say_whether_it_loops() {
+        let key = name_hash("siren");
+        for (seconds, record_loops) in [(-1.0, true), (-1.0, false), (2.0, false)] {
+            let records = [(0.5, 0, record_loops); 2];
+            let (table, banks) = cue_table(&records, key, seconds, &[0, 1]);
+            let found = KeySounds::of_cue(&[table], key, banks).expect("the cue");
+            assert_eq!(found.looped, Some(seconds < 0.0));
+        }
     }
 
     // A bank named after a cue the list also mixes: the log says both.
