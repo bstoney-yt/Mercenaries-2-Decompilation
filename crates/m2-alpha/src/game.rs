@@ -233,6 +233,9 @@ pub struct Game {
     props_up: bool,
     /// The driver's throttle last tick, -1 (reverse) to 1.
     pub throttle: f32,
+    /// The drive axis a tank's camera heard of last tick, not the left stick's
+    /// ([`crate::drive_controls::Asked::camera_drive`]).
+    pub camera_drive: crate::drive_controls::CameraDrive,
     /// Her steering last tick, -1 to 1, positive to the left (the
     /// seated driver's pose follows it: [`crate::hijack`]).
     pub steer: f32,
@@ -716,6 +719,7 @@ impl Game {
             placements: 0,
             props_up: false,
             throttle: 0.0,
+            camera_drive: Default::default(),
             steer: 0.0,
             halts: crate::halt::Halts::default(),
             held_fx_wait: 0.0,
@@ -2087,6 +2091,7 @@ impl Game {
                     .and_then(|i| scene.vehicles.get(i))
                     .and_then(|v| v.id.map(|id| (id, v)));
                 self.throttle = 0.0;
+                self.camera_drive = Default::default();
                 let was_honking = std::mem::take(&mut self.honking);
                 // In a gunner's or passenger's seat (any but the driver's
                 // armed seat 0) nobody drives: its inputs are cleared, as
@@ -2108,33 +2113,20 @@ impl Game {
                     if physics.set_driver(id, Some(m2_engine::Driver::Player)) {
                         eprintln!("ai handling: {id:?} back on its own handling");
                     }
-                    self.throttle = intent.movement.y;
-                    // A helicopter flies as the 360 code's pad maps it
-                    // (0x824307C0): the movement stick, seen from the camera,
-                    // turned into its own ahead and across (its forward and
-                    // strafe), and its turn from the camera's turn (the right
-                    // stick's across there; here the mouse's turn this frame
-                    // over the helicopter's fastest turn, inferred for a
-                    // mouse).
-                    let heli = v.spec.tuning.flight.filter(|_| v.spec.is_helicopter());
-                    let (ahead, across, steer) = match (heli, physics.vehicle_transform(id)) {
-                        (Some(f), Some(at)) => {
-                            let (ahead, across) = heli_sticks(intent.movement, player.yaw, at);
-                            let turn = intent.look.x / dt.max(1e-3) / f.yaw.max(1e-3);
-                            (ahead, across, turn.clamp(-1.0, 1.0))
-                        }
-                        _ => match intent.pedals.filter(|_| v.spec.tracked) {
-                            // A tank from the pad or keys (0x82430CD8).
-                            Some([along, pedals]) => {
-                                let (ahead, across) =
-                                    crate::tank_pad::drive(intent.movement.x, along, pedals);
-                                self.throttle = ahead;
-                                (ahead, across, -across)
-                            }
-                            None => (intent.movement.y, intent.movement.x, -intent.movement.x),
-                        },
-                    };
-                    if heli.is_some() {
+                    // What her controls ask of it, as the 360's pad
+                    // handlers map them ([`crate::drive_controls`]).
+                    let flight = v.spec.tuning.flight.filter(|_| v.spec.is_helicopter());
+                    let heli = flight.zip(physics.vehicle_transform(id));
+                    let crate::drive_controls::Asked {
+                        ahead,
+                        across,
+                        steer,
+                        throttle,
+                        camera_drive,
+                    } = crate::drive_controls::asked(&intent, heli, v.spec.tracked, player.yaw, dt);
+                    self.throttle = throttle;
+                    self.camera_drive = camera_drive;
+                    if flight.is_some() {
                         physics.strafe(id, across);
                         // Her winch's one button (0x824307C0), the
                         // secondary weapon's switch: `[Tutorial.Winch]`,
@@ -2214,13 +2206,7 @@ impl Game {
                             rig.pitch_range = (low + base_pitch, high + base_pitch);
                         }
                         let velocity = physics.vehicle_velocity(id);
-                        let tank = crate::player::ChaseDrive {
-                            drive: self.throttle,
-                            stick: intent.tank_stick,
-                            reset: intent.camera_reset,
-                            view_switch: intent.view_switch,
-                            look_back: intent.look_back,
-                        };
+                        let tank = crate::player::ChaseDrive::of(&intent, self.camera_drive);
                         player.chase(at, rig, intent.look, velocity, tank, dt);
                         if let Some((t, (base_yaw, _))) = camera {
                             player.yaw =
@@ -3154,6 +3140,15 @@ impl Game {
             }
         }
         split("game: vehicles");
+        // The pursuit's people on foot, pursuit or not as its leash.
+        if let Some(p) = self.scene.player.as_ref() {
+            let her = p.character.position;
+            self.scene.people.prune_waiting(
+                self.scene.world.as_mut().map(|w| &mut w.physics),
+                |e| self.pursuers.sent_as(e),
+                her,
+            );
+        }
         let threat = self
             .scene
             .player
@@ -8736,6 +8731,9 @@ fn put_out(
             .find(|r| r.prop.is_none() && r.vehicle == i && Some(r.kind) == kind)
             .map(|r| r.outfit.clone());
         let stood = people.put_out(&who, model, outfit, door, her);
+        if stood && let Some(n) = people.npcs.last_mut() {
+            n.out_of = v.spot.map(|s| s.0);
+        }
         if stood && !first_said {
             first_said = true;
             people.say_hijacked(people.npcs.len() - 1);
@@ -10989,6 +10987,99 @@ mod tests {
         let seat = |s: &str| (s.to_owned(), "VZ Tank Commander".to_owned());
         assert!(super::has_driver(&[seat("Gunner"), seat("seat_driver")]));
         assert!(!super::has_driver(&[seat("Gunner")]));
+    }
+
+    /// Someone put out of a vehicle of each of `entities`, all standing
+    /// together at `at`, she at the origin.
+    fn game_with_people_put_out(entities: &[u32], at: Vec3) -> Game {
+        let mut backend = m2_render::NullBackend::new();
+        let scene = Scene::new(&mut backend).unwrap();
+        let mut game = Game::new(scene, FlyCamera::looking_at(Vec3::ZERO, Vec3::Z));
+        game.scene.player = Some(crate::player::Player::new(0.0, 0.0, 0.0, None));
+        let people = &mut game.scene.people;
+        people.add_kind(crate::npc::tests::kind("VZ Heavy", true));
+        let mut physics = Physics::new();
+        for &e in entities {
+            let spec = crate::npc::tests::tank(Default::default());
+            let id = physics.add_vehicle(&spec, at, 0.0);
+            let mut v = crate::traffic::tests::parked(spec, id, e);
+            v.spot = Some((e, at, 0.0));
+            let out = vec![("VZ Heavy".to_owned(), Some(1))];
+            super::put_out(people, &[], &v, &physics, 0, out, at);
+        }
+        for n in &mut people.npcs {
+            n.character.position = at;
+        }
+        game
+    }
+
+    fn sent(game: &mut Game, kind: crate::pursuers::Kind) -> u32 {
+        let arrival = m2_engine::road_ring::Arrival {
+            at: Vec3::ZERO,
+            facing: Vec3::Z,
+            velocity: Vec3::ZERO,
+        };
+        game.pursuers.send(kind, "Vza", "x".into(), arrival)
+    }
+
+    /// The view from the origin along `ahead`.
+    fn seen_along(ahead: Vec3) -> Option<m2_engine::Frustum> {
+        let lens = Mat4::perspective_rh(1.0, 1.0, 0.1, 1000.0);
+        let view = Mat4::look_at_rh(Vec3::ZERO, ahead, Vec3::Y);
+        Some(m2_engine::Frustum::from_view_proj(lens * view))
+    }
+
+    // The game's own step runs the 360's prune (0x82236D40): the pursuit
+    // car's driver, waiting on foot, goes once unseen past 100 m; nearer,
+    // or seen, he stays, and so do a boat's, another car's, and the units
+    // still in play.
+    #[test]
+    fn the_games_step_prunes_a_pursuits_unseen_waiting_people() {
+        use crate::pursuers::Kind;
+        const TRAFFIC: u32 = 0x77;
+        let first = crate::pursuers::FIRST_ENTITY;
+        let all = [first, first + 1, first + 2, TRAFFIC];
+        let left = |far: f32, ahead: Vec3| {
+            let mut game = game_with_people_put_out(&all, Vec3::Z * far);
+            for (kind, e) in [Kind::Car, Kind::Tank, Kind::Boat].into_iter().zip(all) {
+                assert_eq!(sent(&mut game, kind), e);
+            }
+            assert_eq!(game.scene.people.npcs.len(), 4);
+            // A soldier sent on foot or placed: in play, never waiting.
+            let rig = crate::npc::tests::rig();
+            let brain = crate::npc::Brain::Post { facing: 0.0 };
+            let at = Vec3::Z * far;
+            let man = crate::npc::Npc::new(0, &rig, at, 0.0, brain, Some(7));
+            game.scene.people.npcs.push(man);
+            game.scene.people.view = seen_along(ahead);
+            for _ in 0..3 {
+                game.step(Intent::default(), 1.0 / 60.0);
+            }
+            for kind in [Kind::Car, Kind::Tank, Kind::Boat] {
+                assert_eq!(game.pursuers.out("Vza", kind), 1, "{kind:?} in play");
+            }
+            game.scene.people.npcs.len()
+        };
+        assert_eq!(left(150.0, Vec3::Z), 5, "seen, all stay");
+        assert_eq!(left(90.0, Vec3::NEG_Z), 5, "unseen but near, all stay");
+        assert_eq!(left(110.0, Vec3::NEG_Z), 3, "the car's and the tank's go");
+    }
+
+    // One who waits in sight goes when she looks away; one put out of a
+    // car a soldier took to chase her was not sent, and stays.
+    #[test]
+    fn a_waiting_pursuer_goes_once_she_looks_away() {
+        let first = crate::pursuers::FIRST_ENTITY;
+        let mut game = game_with_people_put_out(&[first, 0x77], Vec3::Z * 120.0);
+        sent(&mut game, crate::pursuers::Kind::Car);
+        game.pursuers
+            .commandeer(0x77, "Vza", "x".into(), Vec3::ZERO);
+        game.scene.people.view = seen_along(Vec3::Z);
+        game.step(Intent::default(), 1.0 / 60.0);
+        assert_eq!(game.scene.people.npcs.len(), 2);
+        game.scene.people.view = seen_along(Vec3::NEG_Z);
+        game.step(Intent::default(), 1.0 / 60.0);
+        assert_eq!(game.scene.people.npcs.len(), 1);
     }
 
     #[test]
