@@ -1560,6 +1560,10 @@ pub struct MissionLink {
     /// How many times they have said one was cancelled
     /// (`Pg.ContractCancelled`: failed, its fanfare up for Retry or not).
     cancelled: u32,
+    /// How many of those her death made, and whether a script heard her
+    /// last death with no cancel since ([`Self::cancelled_by_death`]).
+    cancelled_by_death: u32,
+    death_heard: bool,
     /// The speed of the vehicle she drives, held a little (m/s).
     speed: f32,
     /// The keys tutorial lines name.
@@ -1809,6 +1813,8 @@ impl MissionLink {
             completed: None,
             contracts: 0,
             cancelled: 0,
+            cancelled_by_death: 0,
+            death_heard: false,
             speed: 0.0,
             keys: Default::default(),
             lines: Vec::new(),
@@ -5071,11 +5077,17 @@ impl MissionLink {
             if std::mem::take(&mut game.combat.died) {
                 // Said before the kill, which spends a one-off watch: a
                 // play test's log shows whether any script will hear it.
+                self.death_heard = mission.deaths_watched().contains(&PLAYER);
                 eprintln!(
                     "death: she died (player joined: {}; a script watches her death: {})",
                     mission.player_joined(),
-                    mission.deaths_watched().contains(&PLAYER)
+                    self.death_heard
                 );
+                // Before the scripts' next tick, so what they held as she
+                // was hurt.
+                if let Some(line) = died_invincible(mission) {
+                    eprintln!("{line}");
+                }
                 mission.kill(PLAYER);
             }
             mission.set_health(PLAYER, game.combat.hp);
@@ -5720,6 +5732,9 @@ impl MissionLink {
                 }
                 if c == Command::Notify("Pg.ContractCancelled".into()) {
                     self.cancelled += 1;
+                    if std::mem::take(&mut self.death_heard) && game.combat.down > 0.0 {
+                        self.cancelled_by_death += 1;
+                    }
                     self.failed = true;
                     eprintln!("mission: contract cancelled ({} so far)", self.cancelled);
                     // Who cancelled it: the scripts' call stack.
@@ -6883,6 +6898,15 @@ impl MissionLink {
     /// How many contracts the scripts have said are cancelled.
     pub fn contracts_cancelled(&self) -> u32 {
         self.cancelled
+    }
+
+    /// How many of those her death made: a script's `ObjectDeath` watch
+    /// heard her die, and she still lay dead at the cancel
+    /// (`MrxPlayer.PlayerDied`, [`crate::death`]). The rest are the
+    /// scripts' own (a timer up, a target lost). Told by the two together,
+    /// not by who called the cancel (inferred).
+    pub fn cancelled_by_death(&self) -> u32 {
+        self.cancelled_by_death
     }
 
     /// The kilobytes the scripts' Lua state holds, while they run: logged
@@ -9958,6 +9982,20 @@ fn ground_under(game: &Game, at: Vec3) -> Vec3 {
         .as_ref()
         .and_then(|w| w.physics.cast_ray(top, Vec3::NEG_Y, ABOVE * 2.0))
         .map_or(at, |(d, _)| top - Vec3::Y * d)
+}
+
+/// A death that can't be right, for the log: she died while the scripts
+/// hold her invincible (`Object.SetInvincible`, any reason enough: from
+/// the 360 code she then takes nothing, 0x822889F8). [`crate::combat`]
+/// hurts her by its own copy of that hold, so this says the two parted.
+/// The hijack's scripts run in a host of their own and are not asked.
+fn died_invincible(mission: &Mission) -> Option<String> {
+    let w = mission.world().borrow();
+    let reasons = w.invincible.get(&PLAYER).filter(|r| !r.is_empty())?;
+    // m2-nightly reads this line's start (`Kind::DiedInvincible`).
+    Some(format!(
+        "death: FAULT: she died while the scripts hold her invincible (for {reasons:?})"
+    ))
 }
 
 /// Logs who has joined her PMC and what they let her call in
@@ -13841,6 +13879,64 @@ mod tests {
         assert!(game.taken.is_none());
     }
 
+    // A cancel of the scripts' own, she alive, is no death's; nor is one
+    // after she was revived from a death that cancelled nothing.
+    #[test]
+    fn a_cancel_while_she_lives_is_not_her_deaths() {
+        for died_before in [false, true] {
+            let mut game = test_game();
+            let mut link = linked(&mut game, false);
+            link.tick(&mut game, 0.1);
+            link.death_heard = died_before;
+            assert_eq!(game.combat.down, 0.0);
+            run_script(&mut link, "Pg.ContractCancelled()");
+            link.tick(&mut game, 0.1);
+            assert_eq!(link.contracts_cancelled(), 1);
+            assert_eq!(link.cancelled_by_death(), 0, "died before: {died_before}");
+        }
+    }
+
+    /// Runs `code` in the link's scripts, as in play.
+    fn run_script(link: &mut super::MissionLink, code: &str) {
+        let super::State::Running(mission) = &mut link.state else {
+            panic!("the scripts run");
+        };
+        mission.run(code, "test").unwrap();
+    }
+
+    fn fault(link: &super::MissionLink) -> Option<String> {
+        let super::State::Running(mission) = &link.state else {
+            panic!("the scripts run");
+        };
+        super::died_invincible(mission)
+    }
+
+    // Dead though the scripts hold her invincible is a fault of the port:
+    // the log says so. Once no reason holds, a death is a death.
+    #[test]
+    fn a_death_while_the_scripts_hold_her_invincible_is_a_fault() {
+        let mut game = test_game();
+        let mut link = linked(&mut game, false);
+        assert_eq!(fault(&link), None);
+        run_script(
+            &mut link,
+            r#"Object.SetInvincible(Player.GetCharacter(1), true, "Test")"#,
+        );
+        link.tick(&mut game, 0.1);
+        assert!(game.combat.invincible);
+        let line = fault(&link).expect("held");
+        assert!(
+            line.starts_with("death: FAULT: she died while the scripts hold her invincible"),
+            "{line}"
+        );
+        assert!(line.contains("Test"), "{line}");
+        run_script(
+            &mut link,
+            r#"Object.SetInvincible(Player.GetCharacter(1), false, "Test")"#,
+        );
+        assert_eq!(fault(&link), None);
+    }
+
     /// As the lethal hit leaves her ([`crate::combat`]), then a few ticks.
     fn die(link: &mut super::MissionLink, game: &mut crate::game::Game) {
         game.combat.hp = 0.0;
@@ -13860,6 +13956,7 @@ mod tests {
         assert_eq!(link.contracts_cancelled(), 0);
         die(&mut link, &mut game);
         assert_eq!(link.contracts_cancelled(), 1, "the contract fails");
+        assert_eq!(link.cancelled_by_death(), 1, "by her death");
         assert!(link.waiting_fanfare().is_some());
         assert!(game.combat.fanfare_waiting, "she waits for her answer");
     }

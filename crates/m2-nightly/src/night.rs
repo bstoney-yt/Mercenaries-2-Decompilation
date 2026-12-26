@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::detect::{Exit, Failure, Kind};
+use crate::tries::{HowEnded, StoppedBy};
 
 /// How one contract's run came out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -26,6 +27,19 @@ pub struct RunResult {
     pub issue_kinds: Vec<Kind>,
     pub exit: Exit,
     pub completed: bool,
+    /// Whether she finished, and whether it took a death or a cancel on the
+    /// way. Always written; `None` only from a night before this field.
+    #[serde(default)]
+    pub how_ended: Option<HowEnded>,
+    /// Times she died (0 from a night before this field).
+    #[serde(default)]
+    pub deaths: usize,
+    /// Failed contract fanfares answered with Retry, for a death or not.
+    #[serde(default)]
+    pub retries: usize,
+    /// What ended the play. Always written, as `how_ended`.
+    #[serde(default)]
+    pub stopped_by: Option<StoppedBy>,
     pub played_seconds: Option<f64>,
     /// Autoplay's hops ahead (test shortcuts past where she was blocked).
     pub hops: Option<usize>,
@@ -50,6 +64,10 @@ impl RunResult {
             issue_kinds: Vec::new(),
             exit: Exit::default(),
             completed: false,
+            how_ended: Some(HowEnded::NotJudged),
+            deaths: 0,
+            retries: 0,
+            stopped_by: Some(StoppedBy::NotRun),
             played_seconds: None,
             hops: None,
             lua_errors: 0,
@@ -100,7 +118,50 @@ pub fn utc_stamp(unix: u64) -> String {
     )
 }
 
-/// The short report, kept under `limit` bytes: counts, then one line per
+/// How the contracts ended: a count of each group, then a line of ids for
+/// each that has any. Empty for a night from before [`RunResult::how_ended`].
+fn groups(n: &Night) -> (String, Vec<String>) {
+    if n.results.iter().all(|r| r.how_ended.is_none()) {
+        return (String::new(), Vec::new());
+    }
+    let (mut counts, mut lines) = (Vec::new(), Vec::new());
+    for g in HowEnded::ALL {
+        let of: Vec<&RunResult> = (n.results.iter())
+            .filter(|r| r.how_ended == Some(g))
+            .collect();
+        counts.push(format!("{} {}", g.words(), of.len()));
+        // Those not judged are in the lines for skipped and aborted ones.
+        if of.is_empty() || g == HowEnded::NotJudged {
+            continue;
+        }
+        let ids: Vec<String> = of
+            .iter()
+            .map(|r| match r.deaths {
+                0 => r.contract.clone(),
+                d => format!("{} (died {d}x)", r.contract),
+            })
+            .collect();
+        lines.push(format!("{}: {}\n", g.words(), ids.join(", ")));
+    }
+    lines.push("\n".into());
+    (format!("{}\n\n", counts.join(" | ")), lines)
+}
+
+/// What a contract that never finished was stopped by, with her tries.
+fn stop_note(r: &RunResult) -> String {
+    match r.stopped_by {
+        Some(s) if r.how_ended == Some(HowEnded::NeverFinished) => format!(
+            "; stopped by {} ({} deaths, {} retries)",
+            s.name(),
+            r.deaths,
+            r.retries
+        ),
+        _ => String::new(),
+    }
+}
+
+/// The short report, kept under `limit` bytes: counts, how the contracts
+/// ended (first try, after dying, never..), then one line per
 /// failed or aborted contract (most issue kinds first), then the passes
 /// as a list of ids; whatever doesn't fit is counted.
 pub fn report(n: &Night, limit: usize) -> String {
@@ -120,7 +181,8 @@ pub fn report(n: &Night, limit: usize) -> String {
         count(Outcome::Skipped),
         n.finished_unix.saturating_sub(n.started_unix) as f64 / 60.0,
     );
-    let mut lines: Vec<String> = Vec::new();
+    let (counts, mut lines) = groups(n);
+    out.push_str(&counts);
     let mut bad: Vec<&RunResult> = n
         .results
         .iter()
@@ -131,7 +193,7 @@ pub fn report(n: &Night, limit: usize) -> String {
         let what = if r.outcome == Outcome::Aborted {
             "ABORTED at the window's end".to_string()
         } else {
-            format!("FAIL {}", kinds_at(r))
+            format!("FAIL {}{}", kinds_at(r), stop_note(r))
         };
         lines.push(format!("- {} {what}\n", r.contract));
     }
