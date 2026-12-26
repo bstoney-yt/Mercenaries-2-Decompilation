@@ -4687,6 +4687,7 @@ impl Game {
                 loads: self.loads_left(),
                 placements: self.placements,
                 updates: self.scene.updates,
+                paused: self.photo.is_some(),
             },
             support: self
                 .support

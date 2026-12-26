@@ -44,15 +44,21 @@
 //!
 //! # Provenance
 //!
-//! - From the 360 code (recovered): the count of 10 (state `0x6D19FA15`'s
-//!   update `0x8220FEC8`) and the 30 s limit (`WaitForStreaming`'s,
-//!   `0x8220F0D0`); see [`crate::cover`] and `docs/fidelity/streaming.md`.
+//! - From the 360 code (recovered): the count of 10 is `Loading`'s
+//!   (`0x96FB0F27`, update `0x8220EAA0`: 10 frames counted with the
+//!   resource manager and the scripts' imports idle), the 30 s limit
+//!   `WaitForStreaming`'s (`0x8220F0D0`); see `docs/fidelity/game-flow.md`.
 //!   In the original both are game states' waits, not the movie's.
+//! - Inferred: that the 10 are in a row, which is not recorded for
+//!   `Loading` (state `0x6D19FA15`, `0x8220FEC8`, counts so and starts over
+//!   on a move, but no shipped script reaches it); that a move of hers
+//!   starts them over here.
 //! - Inferred: that the wipe back waits on them whoever takes the screen
 //!   down (the cover, the scripts' `Net.SetLoadingScreen(false)` or
 //!   `GlobalFadeFromBlack`). Whether the 360 holds it for the last two was
 //!   not read (`docs/fidelity/gaps/loading-wipe-early.md`).
 //! - Invented: [`LOADING_CAP`], for a load and the scripts' fade alike;
+//!   that no limit counts while the game is paused ([`Scene::paused`]);
 //!   [`LONGEST_STEP`]; the log line.
 //! - From the game's data: the movie, its frames, labels and commands
 //!   (`Loading.wad`); the fade's steps (`MrxGui` in `vz.wad`); the hints'
@@ -207,6 +213,9 @@ pub struct Scene {
     /// How many times streaming has run
     /// ([`crate::scene::Scene::updates`]).
     pub updates: u32,
+    /// The world waits for the pause menu or photo mode: its scripts
+    /// cannot end their fade, so no limit counts meanwhile.
+    pub paused: bool,
 }
 
 /// What a screen's time is put down to, in [`Spent`]'s order.
@@ -298,8 +307,8 @@ struct Up {
     quiet: u32,
     /// Nothing wanted it at the last update.
     let_go: bool,
-    /// Seconds nothing has wanted it, all told: a load that asks again and
-    /// again cannot start [`STREAM_CAP`] over.
+    /// Seconds nothing has wanted it, all told, the game not paused: a load
+    /// that asks again does not start [`STREAM_CAP`] over.
     held: f32,
     held_for: Spent,
     /// Seconds it has been up, and what loaded meanwhile.
@@ -377,6 +386,22 @@ impl Cycle {
         asking.is_some() && self.overdue.is_none()
     }
 
+    /// Runs it `dt` seconds on: what asks for the screen
+    /// ([`wanted`](Self::wanted), whose limit waits while the game is
+    /// paused), then the steps for it ([`update`](Self::update)).
+    pub fn run(
+        &mut self,
+        loading: bool,
+        black: f32,
+        scene: Scene,
+        dt: f32,
+        first: bool,
+    ) -> Vec<Step> {
+        let counted = if scene.paused { 0.0 } else { dt };
+        let wanted = self.wanted(loading, black, counted);
+        self.update(wanted, scene, dt, first)
+    }
+
     /// Whether the screen was taken from a load or a fade that asked past
     /// [`LOADING_CAP`] and still does.
     pub fn overdue(&self) -> bool {
@@ -433,7 +458,7 @@ impl Cycle {
         };
         up.shown += dt;
         up.shown_for.add(causes(false), dt);
-        if !wanted && up.let_go {
+        if !wanted && up.let_go && !scene.paused {
             up.held += dt;
             up.held_for.add(causes(!unread && !loads.any()), dt);
         }
@@ -606,9 +631,8 @@ impl LoadingScreen {
         let dt = self.time.map_or(0.0, |t| (time - t).max(0.0) as f32);
         self.time = Some(time);
         let waited = dt.min(LONGEST_STEP);
-        let wanted = self.cycle.wanted(loading, black, waited);
         let why = format!("island loading {loading}, fade {black:.2}, t {time:.1}");
-        for step in self.cycle.update(wanted, scene, waited, first) {
+        for step in self.cycle.run(loading, black, scene, waited, first) {
             self.apply(step, &why);
         }
 
@@ -877,6 +901,7 @@ mod tests {
         },
         placements: 0,
         updates: 0,
+        paused: false,
     };
     /// Two world pieces and a prop's model to go.
     const BUSY: Scene = Scene {
@@ -1190,6 +1215,44 @@ mod tests {
             assert!(!c.overdue());
             assert!(c.wanted(loading, black, 1.0));
         }
+    }
+
+    /// Paused, no limit counts: neither the fade's nor the held wipe's.
+    /// Back in play each goes on from where it was.
+    #[test]
+    fn a_pause_does_not_use_up_the_limits() {
+        let paused = Scene {
+            paused: true,
+            ..BUSY
+        };
+        let long = LOADING_CAP as u32 * 3;
+        // The scripts hold the screen black.
+        let mut c = Cycle::default();
+        c.run(false, 1.0, BUSY, 0.0, true);
+        for _ in 0..LOADING_CAP as u32 - 1 {
+            c.run(false, 1.0, BUSY, 1.0, false);
+        }
+        for _ in 0..long {
+            c.run(false, 1.0, paused, 1.0, false);
+            assert!(c.up() && !c.overdue());
+        }
+        assert!(c.run(false, 1.0, BUSY, 1.0, false).contains(&Step::FadeOut));
+        assert!(c.overdue());
+
+        // Let go, the wipe held.
+        let mut c = up();
+        c.run(false, 0.0, BUSY, 1.0, false);
+        for _ in 0..long {
+            assert!(
+                !c.run(false, 0.0, paused, 1.0, false)
+                    .contains(&Step::FadeOut)
+            );
+        }
+        assert!(
+            !c.run(false, 0.0, BUSY, STREAM_CAP, false)
+                .contains(&Step::FadeOut)
+        );
+        assert!(c.run(false, 0.0, BUSY, 0.1, false).contains(&Step::FadeOut));
     }
 
     #[test]

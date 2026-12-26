@@ -45,7 +45,11 @@
 //!   10-tick / 30 s rule is in the update (`0x8220F8B8`) of state
 //!   `0x53056C27` (name not yet matched). So the players
 //!   are let go, and fall and settle, for those last ticks while the
-//!   screen is still up.
+//!   screen is still up. A New Game never reaches `0x6D19FA15`: only
+//!   `Sys.FlushAssets` asks for it. Its own `Loading` moves on after 10
+//!   frames counted with the resource manager and the scripts' imports
+//!   idle, holds no player and looks at no move of hers
+//!   (`docs/fidelity/game-flow.md`): the cover's first wait differs there.
 //! - From samples: the loading movie, its wipe back (`fadeOut`) when it
 //!   goes ([`crate::loading`]).
 //! - Port-side mapping (inferred): the 360's "nothing changed" is, here,
@@ -362,8 +366,9 @@ impl Cover {
         if matches!(next, Phase::Intro { .. }) && self.intro_taken {
             self.state = State::Clear;
             return Some(format!(
-                "cover: down after the skipped intro at {:.1} s (the loading screen wipes back)",
-                self.age
+                "cover: down after the skipped intro at {:.1} s (the loading screen wipes back){}",
+                self.age,
+                self.not_ready_text(next, i)
             ));
         }
         if let Phase::Intro { waited } = next
@@ -389,15 +394,14 @@ impl Cover {
                 },
                 self.age,
                 if capped { " (capped)" } else { "" },
-                self.not_ready(next, i)
-                    .map_or_else(String::new, |left| format!("; NOT READY: {left}"))
+                self.not_ready_text(next, i)
             )
         })
     }
 
-    /// What the phase before `next` waited for and did not get: only a
-    /// limit moves it on without.
-    fn not_ready(&self, next: Phase, i: Inputs) -> Option<String> {
+    /// For the log: what the phase before `next` waited for and did not
+    /// get (only a limit moves it on without), or nothing.
+    fn not_ready_text(&self, next: Phase, i: Inputs) -> String {
         let mut left = Vec::new();
         if i.loads.any() && matches!(next, Phase::Streaming { .. } | Phase::Settling) {
             left.push(i.loads.to_string());
@@ -416,7 +420,11 @@ impl Cover {
         if matches!(next, Phase::Intro { .. }) && i.pipelines_left > 0 {
             left.push(format!("{} pipelines", i.pipelines_left));
         }
-        (!left.is_empty()).then(|| left.join(", "))
+        if left.is_empty() {
+            String::new()
+        } else {
+            format!("; NOT READY: {}", left.join(", "))
+        }
     }
 
     /// A short name of the state, for the check's log.
@@ -772,6 +780,41 @@ mod tests {
         };
         run(&mut c, stuck, ((CAP + 1.0) / DT) as u32);
         assert!(!c.holds_movies());
+    }
+
+    /// An intro that could not play: the line that takes the cover down
+    /// at the cap says what it went without; with all ready it says none.
+    #[test]
+    fn the_cover_down_after_a_skipped_intro_names_what_was_not_ready() {
+        let last = |i: Inputs| {
+            let mut c = Cover {
+                state: State::Covered(Phase::Intro { waited: 0.0 }),
+                placed: true,
+                ..Cover::raise()
+            };
+            assert!(c.movie_skipped(Skip::OpenError).is_some());
+            let mut said = None;
+            for _ in 0..((CAP + 1.0) / DT) as u32 {
+                said = c.tick(i, DT).or(said);
+            }
+            assert_eq!(c.state, State::Clear);
+            said.unwrap_or_default()
+        };
+        let line = last(Inputs {
+            standing: false,
+            pipelines_left: 3,
+            ..ready()
+        });
+        assert!(
+            line.contains("skipped intro")
+                && line.ends_with("; NOT READY: she does not stand, 3 pipelines"),
+            "{line}"
+        );
+        let line = last(ready());
+        assert!(
+            line.contains("skipped intro") && !line.contains("NOT READY"),
+            "{line}"
+        );
     }
 
     /// Past the cap even moves of hers without end do not keep it up, and
