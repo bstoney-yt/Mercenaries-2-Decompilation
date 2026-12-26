@@ -2998,7 +2998,10 @@ impl Npc {
         }
         let at = self.character.position;
         let Some(water) = physics.water_at(at.x, at.z) else {
-            self.swim = None;
+            // Swum past the water's edge: back to their standing shape.
+            if let Some(s) = self.swim.take() {
+                self.character.height = s.stand;
+            }
             return false;
         };
         let (depth, ground) = depth_under(physics, at, water);

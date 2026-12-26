@@ -241,6 +241,7 @@ pub fn scan(log: &str, th: &Thresholds) -> Vec<Failure> {
     let mut refused: Vec<Place> = Vec::new();
     let mut unexplained = false;
     let mut unrevived = Seen::default();
+    let mut died_held = Seen::default();
     // Lines in a row with the mix over full scale, and the loudest.
     let mut loud = Seen::default();
     let mut loudest = 0.0f64;
@@ -345,6 +346,9 @@ pub fn scan(log: &str, th: &Thresholds) -> Vec<Failure> {
         // crates/m2-alpha/src/combat.rs, the alpha's own stand-up.
         } else if line.starts_with("death: no revive from the scripts in ") {
             unrevived.add(at);
+        // crates/m2-alpha/src/mission.rs, `died_invincible`.
+        } else if line.starts_with("death: FAULT: she died while the scripts hold her invincible") {
+            died_held.add(at);
         // crates/m2-alpha/src/sound.rs, `watch_blasts` and `watch_fires`.
         } else if line.starts_with("sound: ") {
             // The figure before the mix's limiter, where the line has it:
@@ -562,6 +566,12 @@ pub fn scan(log: &str, th: &Thresholds) -> Vec<Failure> {
         &unrevived,
         1,
         "death(s) the scripts did not revive her from",
+    );
+    counted(
+        Kind::DiedInvincible,
+        &died_held,
+        1,
+        "death(s) while the scripts held her invincible",
     );
     out.sort_by_key(|f| f.kind);
     out

@@ -68,6 +68,7 @@ Traced.
 |---|---|---|
 | Sea waves | 20 fixed waves (table below), g = 9.18 | 8 invented waves, g = 9.81 (`m2-render/src/gpu/shader.rs` `WAVES`) |
 | Sea height for physics | level + first wave only | not checked against this |
+| Where there is sea | the level comes off the water heights at each point (0x821D28D8) | the same grid says where there is none, by whole 32 m cells ([gap note](gaps/sea-below-sea-level.md)) |
 
 The 20 waves (angle in radians, wavelength and amplitude in metres):
 

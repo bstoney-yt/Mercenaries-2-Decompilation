@@ -165,6 +165,9 @@ pub struct Hud {
     /// names F5/F9 for saving and loading, and loads while the mission
     /// scripts run, though a load puts the world back without their state.
     pub dev: bool,
+    /// What the open menu says of the resolution last chosen in it
+    /// ([`crate::display::Display::note`]), over everything.
+    pub note: Option<String>,
     /// The player's settings and saves for the game's own pause menu
     /// ([`crate::pause`]), set as it opens.
     pub pause_settings: crate::pause::Settings,
@@ -219,6 +222,7 @@ impl Hud {
             profile: false,
             hint_taken: false,
             dev: true,
+            note: None,
             pause_settings: crate::pause::Settings::default(),
             pause_captured: Vec::new(),
             pause_pad: crate::pause::PadReport::default(),
@@ -490,6 +494,7 @@ impl Hud {
             }
         }
         let blackout = self.blackout;
+        let note = self.note.as_deref();
         let covered = blackout
             || loading
                 .as_deref()
@@ -521,6 +526,7 @@ impl Hud {
             } else if menu {
                 action = pause_menu(ui.ctx(), config, info.hero, dev, load, own);
             }
+            paint_note(ui.ctx(), note);
         });
         let ppp = output.pixels_per_point;
         let shapes = self.ctx.tessellate(output.shapes, ppp);
@@ -541,9 +547,13 @@ impl Hud {
     pub fn build_screen(
         &mut self,
         input: RawInput,
-        screen: impl FnMut(&mut egui::Ui),
+        mut screen: impl FnMut(&mut egui::Ui),
     ) -> egui::PlatformOutput {
-        let output = self.ctx.run_ui(input, screen);
+        let note = self.note.as_deref();
+        let output = self.ctx.run_ui(input, |ui| {
+            screen(ui);
+            paint_note(ui.ctx(), note);
+        });
         let ppp = output.pixels_per_point;
         let shapes = self.ctx.tessellate(output.shapes, ppp);
         let delta = match self.frame.take() {
@@ -756,6 +766,30 @@ fn blips(info: &HudInfo) -> Vec<crate::mission::RadarView> {
     info.mission
         .as_ref()
         .map_or_else(Vec::new, |m| m.radar.clone())
+}
+
+/// [`Hud::note`], in a box near the top of the screen (ours: the game's
+/// video screens have no place for it).
+fn paint_note(ctx: &egui::Context, note: Option<&str>) {
+    let Some(note) = note else { return };
+    let screen = ctx.content_rect();
+    let painter = ctx.layer_painter(egui::LayerId::new(
+        egui::Order::Tooltip,
+        "display note".into(),
+    ));
+    let text = painter.layout(
+        note.to_owned(),
+        FontId::proportional((screen.height() / 45.0).max(12.0)),
+        Color32::from_gray(235),
+        screen.width() * 0.6,
+    );
+    let at = egui::pos2(
+        screen.center().x - text.size().x / 2.0,
+        screen.top() + screen.height() * 0.04,
+    );
+    let behind = egui::Rect::from_min_size(at, text.size()).expand(10.0);
+    painter.rect_filled(behind, 4.0, Color32::from_black_alpha(220));
+    painter.galley(at, text, Color32::WHITE);
 }
 
 /// The HUD for `info`; `covered`: the game's loading screen is up, in

@@ -168,6 +168,29 @@ fn a_world_drawn_at_half_scale_fills_the_whole_frame() {
     }
 }
 
+/// A resolution chosen in the menu where the window stays as it is (issue
+/// 1750): the world's images take that size, the frame keeps the window's.
+#[test]
+fn a_chosen_resolution_resizes_the_worlds_images() {
+    let Some(mut b) = backend() else { return };
+    assert_eq!(b.world_size(), (SIZE, SIZE));
+    b.set_world_size(Some((40, 24)));
+    assert_eq!(b.world_size(), (40, 24));
+    assert_eq!(b.size(), (SIZE, SIZE));
+    b.begin_frame(&view()).unwrap();
+    b.end_frame().unwrap();
+    let rgba = b.read_pixels().unwrap();
+    assert_eq!(rgba.len(), (SIZE * SIZE * 4) as usize);
+    for (x, y) in [(1, 1), (SIZE - 2, 1), (1, SIZE - 2), (SIZE - 2, SIZE - 2)] {
+        assert_eq!(pixel(&rgba, x, y), [0, 0, 255, 255], "({x}, {y})");
+    }
+    // Larger than the window: the window's. Then its own again.
+    b.set_world_size(Some((SIZE * 2, 24)));
+    assert_eq!(b.world_size(), (SIZE, SIZE));
+    b.set_world_size(None);
+    assert_eq!(b.world_size(), (SIZE, SIZE));
+}
+
 #[test]
 fn draws_a_textured_unlit_quad() {
     let Some(mut b) = backend() else { return };

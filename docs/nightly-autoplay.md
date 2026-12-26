@@ -53,6 +53,30 @@ findings plus the `m2-runsum` summary). Pictures of passing runs are
 deleted (`--keep-pictures` keeps them). The night writes `night.json` and
 `report.md` (under 3 KB) as it goes, so a night cut short leaves results.
 
+**Tries** (`crates/m2-nightly/src/tries.rs`). The bot can die, so that real
+faults show. Autoplay answers a failed contract's fanfare with the game's
+Retry, which loads the save taken as the contract started. Three tries at a
+contract may end in her death: at the third she stops
+(`autoplay: out of tries: ..`). The play limit (`--mission-seconds`) covers
+all the tries together and ends the run sooner. Cancels by the scripts
+themselves (a race's timer) keep the higher limit of 8 Retries in a run
+(`AUTOPLAY_DEATH_TRIES` and `AUTOPLAY_RETRIES`, `m2-alpha`'s `main.rs`; both
+tooling limits). A cancel is her death's when she died with a script
+watching for it (`death: she died (.. a script watches her death: true)`)
+and was not revived since.
+
+Each result in `night.json`, and each `result.json`, says how it went:
+
+| field | values |
+|---|---|
+| `how_ended` | `finished-first-try`; `finished-after-dying` (she died at least once before); `finished-after-cancel` (the scripts cancelled it at least once, she never died); `never-finished`; `not-judged` (not started, or the window closed first) |
+| `deaths` | whole number: times she died before the contract was completed, whether or not it cancelled the contract |
+| `retries` | whole number: fail fanfares answered with Retry, for a death or a script's cancel |
+| `stopped_by` | `completed`, `death-tries` (three tries ended in her death), `window-closed`, `wall-limit`, `hang`, `stuck`, `panic`, `error`, `crash`, `time-limit` (the play limit), `ended-early` (none of these in the log), `not-run`. Where several fit, the first in this order |
+
+`completed` and `outcome` mean what they did: a contract finished after a
+Retry is `completed: true`. `report.md` counts and lists each group.
+
 **Detectors** (`crates/m2-nightly/src/detect.rs`; every threshold is a
 tooling heuristic, changeable by option):
 
@@ -91,6 +115,7 @@ first seen. Every limit is invented, a first guess from the logs of the
 | `undrawn-character` | `raw-clip: .. cannot play ..: no such character drawn`, `raw-clip: .. plays .. not drawn yet` | 4 clips in a row for one character without being drawn. A model still loading, and one clip on a prop with no body, are normal |
 | `new-unported-native` | `script: unported native ..` at most 60 s before a scene (`cinematic mode on`) or in one | 1 native not on the list `KNOWN_UNPORTED` (the stubs of [lua-natives.md](fidelity/lua-natives.md) that scripts call). Port or judge a new one, then add it there |
 | `no-revive` | `death: no revive from the scripts in 30 s` | 1 death |
+| `died-invincible` | `death: FAULT: she died while the scripts hold her invincible` | 1 death: nothing should hurt her then |
 
 A contract completed with nothing but alarms still counts as a pass; the
 report marks it `pass, ALARM ..` and each alarm files its own issue.

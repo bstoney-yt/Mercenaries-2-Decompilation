@@ -186,6 +186,7 @@ fn run() -> anyhow::Result<ExitCode> {
                     "completed {} | longest gap {:.0} s from {:.0} s | lowest y {:?} | worst tick {:?} ms",
                     r.completed, r.longest_gap.0, r.longest_gap.1, r.lowest_y, r.worst_tick_ms
                 );
+                println!("{}", r.tries.line());
                 for f in &r.failures {
                     println!("  {}: {}", f.kind.name(), f.detail);
                 }
