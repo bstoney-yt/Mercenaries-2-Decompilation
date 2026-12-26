@@ -12770,6 +12770,125 @@ pub(crate) mod tests {
         assert!(people.watch.followed.is_empty(), "followed for good");
     }
 
+    /// #1760: a person of the scripts' in a cage 1.9 m high, a satellite
+    /// bomb beside it. The blast knocks him down and throws him about in
+    /// the cage, and he gets up in it; the roof holds. When she has been
+    /// away and he wakes, he is in the cage still, not on top of it.
+    #[test]
+    fn a_caged_prisoner_stays_in_the_cage_after_a_bomb_beside_it() {
+        const HIGH: f32 = 1.9;
+        const DT: f32 = 1.0 / 60.0;
+        // Feet, hips, spine, chest, head, then the legs and arms.
+        let bones: [(u32, Option<u16>, [f32; 3]); 12] = [
+            (1, None, [0.0, 0.0, 0.0]),
+            (m2_assets::ragdoll::HIPS, Some(0), [0.0, 1.0, 0.0]),
+            (m2_assets::ragdoll::CHEST, Some(1), [0.0, 0.2, 0.0]),
+            (4, Some(2), [0.0, 0.35, 0.0]),
+            (5, Some(1), [0.1, -0.05, 0.0]),
+            (6, Some(4), [0.02, -0.45, 0.0]),
+            (7, Some(1), [-0.1, -0.05, 0.0]),
+            (8, Some(6), [-0.02, -0.45, 0.0]),
+            (9, Some(2), [0.2, 0.25, 0.0]),
+            (10, Some(8), [0.05, -0.28, 0.0]),
+            (11, Some(2), [-0.2, 0.25, 0.0]),
+            (12, Some(10), [-0.05, -0.28, 0.0]),
+        ];
+        let nodes = bones.map(|(name_hash, parent, at)| {
+            let mut n = m2_assets::model::Node {
+                name_hash,
+                parent,
+                ..Default::default()
+            };
+            n.local.m = Mat4::from_translation(at.into()).to_cols_array_2d();
+            n.inverse_bind.m = Mat4::IDENTITY.to_cols_array_2d();
+            n
+        });
+        let skeleton = std::sync::Arc::new(m2_engine::Skeleton::from_nodes(&nodes));
+        for bomb in [
+            Vec3::new(1.7, 0.0, 1.1),
+            Vec3::new(-3.8, 0.0, 1.3),
+            Vec3::new(2.3, 0.0, -6.6),
+        ] {
+            let mut physics = crate::npc::tests::ground();
+            let mut people = People::default();
+            let mut kind = crate::npc::tests::kind("Carmona", true);
+            kind.rig.skeleton = skeleton.clone();
+            people.add_kind(kind);
+            let spawns = [m2_engine::world::SpawnPoint {
+                template: Some("Carmona".into()),
+                model: Some(0xbf83),
+                ..crate::npc::tests::spawn(7, "Carmona_VzaCon001", 0.0)
+            }];
+            // He comes into play before the cage's collision is in.
+            people.update(&mut physics, &spawns, Vec3::ZERO, None, DT);
+            assert!(people.npcs[0].held);
+            people.set_unkillable(7, true);
+            // Bars 0.25 m apart round 2 m by 2 m, and a roof.
+            let thin = 0.03;
+            let mut parts = vec![(Vec3::Y * (HIGH + thin), Vec3::new(1.0, thin, 1.0))];
+            for k in 0..=8 {
+                let o = -1.0 + 0.25 * k as f32;
+                for at in [[1.0, o], [-1.0, o], [o, 1.0], [o, -1.0]] {
+                    parts.push((
+                        Vec3::new(at[0], HIGH * 0.5, at[1]),
+                        Vec3::new(thin, HIGH * 0.5, thin),
+                    ));
+                }
+            }
+            for (k, (at, half)) in parts.into_iter().enumerate() {
+                physics.add_static(
+                    StaticKey::Entity(100 + k as u32),
+                    &m2_engine::CollisionShape::cuboid(half),
+                    at,
+                    Quat::IDENTITY,
+                );
+            }
+            physics.step(DT);
+            let mut player = Player::new(150.0, 0.0, 0.0, None);
+            let mut vehicles: Vec<ParkedVehicle> = Vec::new();
+            let mut field = Field {
+                physics: &mut physics,
+                player: &mut player,
+                people: &mut people,
+                vehicles: &mut vehicles,
+                arsenal: &Arsenal::default(),
+                explosives: &mut [],
+            };
+            let push = m2_engine::durability::BlastPush {
+                at: bomb,
+                radius: BOMB.0,
+                force: 500.0,
+            };
+            Combat::default().bomb(&mut field, bomb, Some(push));
+            let mut rng = m2_game::script_math::EngineRng::default();
+            let caged = |p: Vec3| p.x.abs() < 1.0 && p.z.abs() < 1.0 && (-0.1..HIGH).contains(&p.y);
+            let (mut limp, mut highest) = (false, 0.0f32);
+            for _ in 0..(12.0 / DT) as usize {
+                people.casualties_down(&mut rng);
+                people.update(&mut physics, &spawns, Vec3::ZERO, None, DT);
+                physics.step(DT);
+                let n = &people.npcs[0];
+                let body = n.watch_body(&physics);
+                assert!(caged(body), "bomb {bomb}: out of the cage at {body}");
+                limp |= n.ragdoll.is_some();
+                highest = highest.max(body.y);
+            }
+            let him = &people.npcs[0];
+            assert!(limp && highest > 1.1, "knocked down and thrown: {highest}");
+            assert!(him.ragdoll.is_none() && him.down.is_none(), "up again");
+            assert!(caged(him.character.position));
+            // She goes past his wake radius, and comes back.
+            people.update(&mut physics, &spawns, Vec3::X * 200.0, None, DT);
+            assert!(people.npcs.is_empty(), "asleep");
+            for _ in 0..60 {
+                people.update(&mut physics, &spawns, Vec3::X * 20.0, None, DT);
+                physics.step(DT);
+            }
+            let at = people.npcs[0].character.position;
+            assert!(caged(at) && at.y < 0.1, "bomb {bomb}: woke at {at}");
+        }
+    }
+
     /// Someone limp is written down where their body is: their position
     /// stands still until they get up.
     #[test]
