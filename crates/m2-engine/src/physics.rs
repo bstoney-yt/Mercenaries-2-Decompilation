@@ -252,6 +252,7 @@ impl r::PhysicsHooks for HavokFriction<'_> {
                 .iter()
                 .flatten()
                 .any(|h| self.crashing.ahead.contains(h));
+        let places = (*a.position(), *b.position());
         if let Some(m) = context.rigid_mut() {
             if let Some((side, least)) = link_side
                 && m.normal.y * side <= least
@@ -268,6 +269,9 @@ impl r::PhysicsHooks for HavokFriction<'_> {
             *m.friction = mixed;
             if near_only {
                 m.solver_contacts.retain(|c| c.dist < COLLISION_TOLERANCE);
+            }
+            if apart.is_some() {
+                meet_in_the_middle(m.manifold, places, m.solver_contacts);
             }
             if let Some(way) = apart.and_then(|(way, up)| level_push(vec3(*m.normal), way, up)) {
                 *m.normal = vector(way);
@@ -3591,13 +3595,18 @@ pub const CAR_MASS_CHANGE: f32 = 2.0;
 
 /// Two wheeled vehicles closing on each other faster than this (m/s,
 /// across the ground) may be about to crash
-/// ([`Physics::watch_for_crashes`]). Invented: under the 35 m/s the
-/// slowest throw was measured at.
-const CRASH_CLOSING: f32 = 25.0;
+/// ([`Physics::watch_for_crashes`]). Invented: a jeep and a tall vehicle
+/// sent at each other at 26 m/s, a little less as they met, threw one
+/// another, at 24 they didn't; two jeeps did from 34.
+const CRASH_CLOSING: f32 = 22.0;
 /// Both must move faster than this too (m/s, across the ground): a car
 /// that runs into a standing or slow one was never thrown, and is left as
 /// it was. Invented: between the 5 m/s with no throw and the 10 with one.
 const CRASH_MOVING: f32 = 5.0;
+/// The cosine between their ways must be under this too: within 45 degrees of
+/// straight at each other. One that runs into another from behind or in the
+/// side is left as it was. Invented.
+const CRASH_OPPOSED: f32 = -std::f32::consts::FRAC_1_SQRT_2;
 /// How near (m, centre to centre) such a pair's hulls are looked at: past
 /// any two vehicles' lengths. Invented.
 const CRASH_REACH: f32 = 30.0;
@@ -3628,6 +3637,9 @@ struct Crashing {
     /// The cars whose hulls are about to meet another's: only these look
     /// [`CRASH_AHEAD`].
     ahead: HashSet<r::RigidBodyHandle>,
+    /// Without the rule, for a test to compare with.
+    #[cfg(test)]
+    off: bool,
 }
 
 impl Crashing {
@@ -3665,6 +3677,50 @@ fn level_push(normal: Vec3, apart: Vec3, up: Vec3) -> Option<Vec3> {
     let level = normal.reject_from_normalized(up);
     let way = if level.length() < 0.5 { across } else { level };
     Some(way.normalize())
+}
+
+/// Makes a contact two crashing cars look for ahead one push at the middle
+/// of the faces that meet: of their points within [`COLLISION_TOLERANCE`]
+/// of the nearest, the middle of the box round them. Once all those are
+/// that near the contact is left to Rapier. Invented.
+///
+/// Rapier keeps, of more than four points, the nearest and only such others
+/// as are within its prediction distance: two flat noses a step apart met on
+/// one corner alone, which spun both cars round. All four corners still
+/// did, less: it solves them in turn, and at such a speed doesn't settle.
+fn meet_in_the_middle(
+    manifold: &r::ContactManifold,
+    places: (r::Pose, r::Pose),
+    contacts: &mut rapier3d::geometry::SolverContacts,
+) {
+    let Some(&like) = contacts.first() else {
+        return;
+    };
+    let (mut nearest, mut least) = (0, f32::MAX);
+    for (i, p) in manifold.points.iter().enumerate() {
+        if p.dist < least {
+            (nearest, least) = (i, p.dist);
+        }
+    }
+    let meeting =
+        || (manifold.points.iter()).filter(move |p| p.dist <= least + COLLISION_TOLERANCE);
+    if meeting().all(|p| p.dist < COLLISION_TOLERANCE) {
+        return;
+    }
+    let place = |whole: r::Pose, part: Option<&r::Pose>| part.map_or(whole, |p| whole * *p);
+    let one = place(places.0, manifold.subshape_pos1());
+    let two = place(places.1, manifold.subshape_pos2());
+    let middle = |points: &mut dyn Iterator<Item = Vec3>| {
+        let (lo, hi) = points.fold((Vec3::MAX, Vec3::MIN), |(lo, hi), p| (lo.min(p), hi.max(p)));
+        vector((lo + hi) * 0.5)
+    };
+    let mut c = like;
+    c.contact_id = [nearest as u32 | rapier3d::geometry::NEW_CONTACT_BIT];
+    c.anchor1 = middle(&mut meeting().map(|p| vec3(one * p.local_p1)));
+    c.anchor2 = middle(&mut meeting().map(|p| vec3(two * p.local_p2)));
+    c.dist = least;
+    contacts.clear();
+    contacts.push(c);
 }
 
 /// Whether two bodies' solid shapes meet within `dt` as they move now,
@@ -6144,15 +6200,18 @@ impl Physics {
 
     /// Finds the wheeled vehicles whose hulls are about to crash into one
     /// another: as they meet ([`CRASH_STEPS`]), their contact is looked
-    /// for ahead ([`CRASH_AHEAD`]), and for [`CRASH_TIME`] it pushes them
+    /// for ahead ([`CRASH_AHEAD`]) and pushes at the middle of the faces that
+    /// meet ([`meet_in_the_middle`]), and for [`CRASH_TIME`] it pushes them
     /// level ([`level_push`]). A near miss is none, and what else either
     /// car touches is met as ever ([`HavokFriction`]).
     ///
     /// At 35 m/s each, two cars close 1.17 m in a step, so their hulls were
     /// first found well inside each other, where the shortest way out of a
     /// sloped hull is up: one car was thrown tens of metres (issue 1543).
-    /// Only pairs that threw each other so are taken: both moving
-    /// ([`CRASH_MOVING`]) and closing fast ([`CRASH_CLOSING`]).
+    /// Only cars driving at each other ([`CRASH_OPPOSED`]) are taken, both
+    /// moving ([`CRASH_MOVING`]) and closing fast ([`CRASH_CLOSING`]): one
+    /// rammed from behind or in the side is left as it was, though those
+    /// too can throw a car at the highest speeds.
     ///
     /// Invented: the 360's sweep meets only the world's layers 2 to 7
     /// ([`Sweep`]), and how its Havok meets two fast cars is not traced
@@ -6162,6 +6221,10 @@ impl Physics {
             *left -= dt;
             *left > 0.0
         });
+        #[cfg(test)]
+        if self.crashing.off {
+            return;
+        }
         let before = std::mem::take(&mut self.crashing.ahead);
         let level = |b: &r::RigidBody| vec3(b.linvel()).with_y(0.0);
         let cars: Vec<(&r::RigidBody, r::RigidBodyHandle)> = self
@@ -6178,8 +6241,10 @@ impl Physics {
         for (i, &(a, ha)) in cars.iter().enumerate() {
             for &(b, hb) in &cars[i + 1..] {
                 let apart = vec3(b.center_of_mass() - a.center_of_mass());
-                let closing = (level(a) - level(b)).dot(apart.with_y(0.0).normalize_or_zero());
+                let (va, vb) = (level(a), level(b));
+                let closing = (va - vb).length();
                 if closing > CRASH_CLOSING
+                    && va.dot(vb) < CRASH_OPPOSED * va.length() * vb.length()
                     && apart.length() < CRASH_REACH
                     && hulls_meet(&self.world.colliders, a, b, CRASH_STEPS * dt)
                 {
@@ -18753,7 +18818,7 @@ mod tests {
     /// stayed upright. They coast, or with `throttle` the moving ones hold
     /// theirs wide open and only the second from their first contact counts:
     /// held on, a jeep then rears up against what it pushes
-    /// (docs/fidelity/gaps/head-on-crashes.md).
+    /// ([`jeeps_held_at_full_throttle_after_a_square_hit_still_rear_up`]).
     fn head_on(speed: f32, aside: f32, standing: bool, throttle: bool) -> (f32, f32) {
         let go = VehicleControls {
             throttle: 1.0,
@@ -18839,6 +18904,156 @@ mod tests {
         assert!(upright > 0.9, "one tipped: {upright}");
     }
 
+    /// What became of a jeep going `va` m/s up z and another (`other`) going
+    /// `vb`, turned `turn` from it, that meet `aside` metres off line.
+    #[derive(Default)]
+    struct Met {
+        /// The most either rose (m) and the most either had turned half a
+        /// second after they met (degrees), over all starts.
+        rose: f32,
+        turned: f32,
+        /// Where both were each step of each start.
+        paths: Vec<[Mat4; 2]>,
+    }
+
+    /// Runs it from six starts to 3 s after they meet, `throttle` wide open
+    /// or coasting, with the rule for crashes or, if `off`, without.
+    fn met(
+        (va, vb): (f32, f32),
+        turn: f32,
+        aside: f32,
+        other: &VehicleSpec,
+        throttle: bool,
+        off: bool,
+    ) -> Met {
+        let mut out = Met::default();
+        for k in 0..6 {
+            let mut p = Physics::new();
+            p.crashing.off = off;
+            floor(&mut p, 1, 0.0, 0.0, 0.0, 800.0);
+            let way = Quat::from_rotation_y(turn.to_radians()) * Vec3::Z;
+            // Along the road, 15 m on; across it, timed to be hit.
+            let on = 10.0 + k as f32 * 0.2;
+            let late = if way.x.abs() > 0.5 { on / va } else { 0.0 };
+            let at = Vec3::new(aside, 0.1, 5.0 + on) - way * vb * late;
+            let a = p.add_vehicle(&jeep(), Vec3::new(0.0, 0.1, 0.0), 0.0);
+            let b = p.add_vehicle(other, at, turn.to_radians());
+            for _ in 0..60 {
+                p.step(DT);
+            }
+            let was = [a, b].map(|id| p.vehicle_transform(id).unwrap());
+            p.set_vehicle_velocity(a, Vec3::Z * va);
+            p.set_vehicle_velocity(b, way * vb);
+            let mut hit = None;
+            for i in 0..400 {
+                if throttle {
+                    let go = VehicleControls {
+                        throttle: 1.0,
+                        ..Default::default()
+                    };
+                    p.drive(a, go);
+                    p.drive(b, go);
+                }
+                p.step(DT);
+                if !p.vehicle_bumps(a).is_empty() {
+                    hit.get_or_insert(i);
+                }
+                let now = [a, b].map(|id| p.vehicle_transform(id).unwrap());
+                for (m, w) in now.iter().zip(&was) {
+                    out.rose = out.rose.max(m.w_axis.y - w.w_axis.y);
+                    if hit == Some(i - 30) {
+                        let by = m
+                            .z_axis
+                            .truncate()
+                            .angle_between(w.z_axis.truncate())
+                            .to_degrees();
+                        out.turned = out.turned.max(by);
+                    }
+                }
+                out.paths.push(now);
+                if hit.is_some_and(|h| i > h + 180) {
+                    break;
+                }
+            }
+            assert!(hit.is_some(), "they never met");
+        }
+        out
+    }
+
+    // Ramming a car from behind or in the side, moving or not, and a slower
+    // head-on go as they did without the rule for crashes, to the last bit.
+    #[test]
+    fn ramming_is_as_it_was_without_the_crash_rule() {
+        let rams = [
+            ((35.0, 8.0), 0.0),
+            ((40.0, 12.0), 0.0),
+            ((30.0, 10.0), 0.0),
+            ((35.0, 10.0), 90.0),
+            ((35.0, 20.0), 90.0),
+            ((25.0, 25.0), 90.0),
+            ((35.0, 10.0), 60.0),
+            ((35.0, 0.0), 0.0),
+            ((35.0, 0.0), 90.0),
+            ((10.0, 10.0), 180.0),
+        ];
+        std::thread::scope(|s| {
+            for (speeds, turn) in rams {
+                s.spawn(move || {
+                    for aside in [0.0, 0.9] {
+                        let run = |off| met(speeds, turn, aside, &jeep(), false, off);
+                        assert!(
+                            run(false).paths == run(true).paths,
+                            "{speeds:?} m/s, turned {turn}, {aside} m off line"
+                        );
+                    }
+                });
+            }
+        });
+    }
+
+    // Two noses that met square on one corner spun both cars half round.
+    #[test]
+    fn a_square_head_on_stops_both_cars_without_a_spin() {
+        for speed in [17.75, 25.0, 35.0] {
+            let m = met((speed, speed), 180.0, 0.0, &jeep(), false, false);
+            assert!(m.rose < 0.3, "{speed} m/s: rose {}", m.rose);
+            assert!(m.turned < 30.0, "{speed} m/s: turned {}", m.turned);
+        }
+    }
+
+    #[test]
+    fn a_tall_heavy_vehicle_met_head_on_throws_nobody() {
+        let mut hull = Vec::new();
+        for x in [-1.2, 1.2] {
+            let side = [(0.5, -3.0), (0.5, 3.0), (1.4, 3.0), (2.4, 2.0), (2.4, -3.0)];
+            hull.extend(side.map(|(y, z)| Vec3::new(x, y, z)));
+        }
+        let tall = VehicleSpec {
+            shapes: vec![hull].into(),
+            mass: jeep().mass * 4.0,
+            ..jeep()
+        };
+        // From where such a pair is first thrown without the rule.
+        for speed in [13.0, 17.5, 35.0] {
+            for aside in [0.0, 0.9] {
+                let rose = |off| met((speed, speed), 180.0, aside, &tall, false, off).rose;
+                assert!(rose(true) > 2.0, "{speed} m/s, {aside} m: no throw to stop");
+                let with = rose(false);
+                assert!(with < 0.8, "{speed} m/s, {aside} m off: rose {with}");
+            }
+        }
+    }
+
+    // Not good yet, and not the hit's doing: with both throttles held wide
+    // open after a square hit the jeeps rear up against each other. It
+    // records how high (docs/fidelity/gaps/head-on-crashes.md); lower the
+    // bounds when that is mended.
+    #[test]
+    fn jeeps_held_at_full_throttle_after_a_square_hit_still_rear_up() {
+        let rose = met((35.0, 35.0), 180.0, 0.0, &jeep(), true, false).rose;
+        assert!((1.0..3.5).contains(&rose), "rose {rose} m");
+    }
+
     // A crash is its pair's alone: near misses, slower and standing cars and
     // whatever else the cars touch are met as they were without the rule.
     #[test]
@@ -18865,7 +19080,7 @@ mod tests {
         assert_eq!(crashes(35.0, 35.0, 0.0), (true, true));
         assert_eq!(crashes(35.0, 35.0, 2.3), (false, false), "a near miss");
         assert_eq!(crashes(35.0, 0.0, 0.0), (false, true), "a standing car");
-        assert_eq!(crashes(12.0, 12.0, 0.0), (false, true), "a slower hit");
+        assert_eq!(crashes(10.0, 10.0, 0.0), (false, true), "a slower hit");
     }
 
     #[test]
