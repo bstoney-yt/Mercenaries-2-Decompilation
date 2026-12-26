@@ -17,6 +17,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use m2_assets::model::ModelInfo;
+use m2_engine::close_foliage::{self, Close};
 use m2_engine::coarse_log::{self, Coarse};
 use m2_engine::disposer::{Admit, Pool, pool_for};
 use m2_engine::durability::BlastPush;
@@ -3420,6 +3421,55 @@ impl Props {
         out
     }
 
+    /// The standing trees and plants [`draw`](Self::draw) draws large close
+    /// to `eye` ([`m2_engine::close_foliage`]); those in pieces are left
+    /// out.
+    pub fn close_foliage(&self, physics: &Physics, eye: Vec3, frustum: &Frustum) -> Vec<Close> {
+        let mut out = Vec::new();
+        for (e, p) in &self.shown {
+            let Some(Some(m)) = self.models.get(&p.model) else {
+                continue;
+            };
+            if m.wind.is_none() && !self.trees.contains(&p.template) {
+                continue;
+            }
+            let at = Mat4::from_rotation_translation(p.rotation, p.position);
+            let (lo, hi) = m.gpu.bounds;
+            let (d, size) = close_foliage::box_from(at, m.gpu.bounds, eye);
+            let fill = close_foliage::fill(size, d);
+            if fill < close_foliage::LARGE
+                || !frustum.sees(
+                    at.transform_point3((lo + hi) * 0.5),
+                    (hi - lo).length() * 0.5,
+                )
+                || self.left_out(*e, m)
+                || self.in_pieces(physics, *e, m).is_some()
+            {
+                continue;
+            }
+            let leaves = match self.sways.get(e) {
+                Some((_, push)) if self.pushed.contains(e) => {
+                    format!(", its swaying leaves turned by a push of {push:.2}")
+                }
+                _ if self.pushed.contains(e) => ", its swaying leaves shown, not turned".into(),
+                _ => String::new(),
+            };
+            out.push(Close {
+                kind: close_foliage::Kind::Model,
+                what: p.model,
+                fill,
+                line: format!(
+                    "foliage close: model {:08x} of prop {e:08x}{} at [{:.0}, {:.0}] {d:.1} m off its box, {size:.1} m across{leaves}",
+                    p.model,
+                    if p.wrecked { " (wrecked)" } else { "" },
+                    p.position.x,
+                    p.position.z,
+                ),
+            });
+        }
+        out
+    }
+
     /// Whether [`draw`](Self::draw) leaves prop `e` out: the one skipped,
     /// or a merged batch whose members stand (or lie broken) as props of
     /// their own, which would draw them whole a second time.
@@ -4863,6 +4913,35 @@ mod tests {
         let all: usize = (1..=5).map(|p| props.part_effects(1, p, BURNS).len()).sum();
         assert_eq!(all, 5);
         assert_eq!(props.state_effects(1, BURNS).len(), 5);
+    }
+
+    /// A plant at the camera is named, with its leaves pushed or not; what
+    /// is no plant, or stands off, is not.
+    #[test]
+    fn a_plant_large_at_the_camera_is_named() {
+        let physics = Physics::new();
+        let mut props = Props::default();
+        props.show_for_test(1, Vec3::new(2.0, 0.0, 0.0));
+        let model = props.shown[&1].model;
+        let m = props.models.get_mut(&model).unwrap().as_mut().unwrap();
+        m.gpu.bounds = (Vec3::new(-1.0, 0.0, -1.0), Vec3::new(1.0, 3.0, 1.0));
+        let everything = Frustum::everything();
+        let named = |props: &Props, eye| -> Vec<String> {
+            (props.close_foliage(&physics, eye, &everything).into_iter())
+                .map(|c| c.line)
+                .collect()
+        };
+        assert!(named(&props, Vec3::Y).is_empty());
+        props.trees.insert(0);
+        let line = "foliage close: model 7e570001 of prop 00000001 at [2, 0] 1.0 m off its box, \
+                    3.0 m across";
+        assert_eq!(named(&props, Vec3::Y), [line]);
+        props.pushed.insert(1);
+        assert_eq!(
+            named(&props, Vec3::Y),
+            [format!("{line}, its swaying leaves shown, not turned")]
+        );
+        assert!(named(&props, Vec3::new(-2.0, 1.0, 0.0)).is_empty());
     }
 
     /// A palm with wind parts shows its still set until a helicopter's

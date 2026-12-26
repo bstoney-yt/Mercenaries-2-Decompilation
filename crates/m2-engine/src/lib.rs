@@ -50,6 +50,7 @@ pub mod car_driver;
 pub mod chatter;
 pub mod chatter_lines;
 pub mod civ_panic;
+pub mod close_foliage;
 pub mod coarse_log;
 pub mod collision_layers;
 pub mod crush;

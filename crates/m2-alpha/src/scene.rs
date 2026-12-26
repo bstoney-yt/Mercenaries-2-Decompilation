@@ -1962,6 +1962,8 @@ pub struct Scene {
     pub props: Props,
     /// Names what is drawn below its finest level beside her (#1754).
     coarse_log: m2_engine::coarse_log::CoarseLog,
+    /// Names foliage drawn large close to the camera (#1554).
+    close_foliage_log: m2_engine::close_foliage::CloseLog,
     /// The mission scripts' deliveries by helicopter.
     pub flights: Flights,
     /// Air strikes' aircraft and ordnance in flight.
@@ -3067,6 +3069,7 @@ impl Scene {
             explosives: Vec::new(),
             props: Props::default(),
             coarse_log: Default::default(),
+            close_foliage_log: Default::default(),
             flights: Flights::default(),
             strikes: crate::strikes::Strikes::default(),
             effects,
@@ -4800,6 +4803,15 @@ impl Scene {
                 &frustum,
                 world.settings.object_distance,
             )?;
+            // Leaves over the view (#1554).
+            let now = Instant::now();
+            if self.close_foliage_log.due(now) {
+                let mut found = world.close_foliage(&self.materials, eye, &frustum);
+                found.extend(self.props.close_foliage(&world.physics, eye, &frustum));
+                for line in self.close_foliage_log.lines(found, now) {
+                    eprintln!("{line}");
+                }
+            }
         } else {
             self.draw_ground(queue);
         }

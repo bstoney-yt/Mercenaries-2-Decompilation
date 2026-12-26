@@ -40,6 +40,7 @@ use m2_assets::{Model, Ucfx};
 use m2_assets::model::MODEL_TYPE;
 
 use crate::assets::{AssetError, DecodedTexture, Install};
+use crate::close_foliage::{self, Close, Kind};
 use crate::coarse_log::{self, Coarse};
 use crate::model::{CpuModel, GpuModel, MaterialCache, MemberShape, flags};
 use crate::physics::{CollisionShape, DebrisId, Loose, Physics, StaticKey};
@@ -510,6 +511,9 @@ struct ClumpGpu {
     /// What an opaque mesh's instances are drawn with where they fade:
     /// blended. A cut-out's `material` thins out by itself.
     fading: Option<MaterialId>,
+    /// The mesh's box, in its own space, for the log of foliage close by
+    /// ([`World::close_foliage`]).
+    size: (Vec3, Vec3),
     instances: Vec<Mat4>,
     /// A sphere round the places of each [`CLUMP_RUN`] instances in turn:
     /// centre, radius.
@@ -564,6 +568,9 @@ struct FarTreeGpu {
     /// culling.
     middle: f32,
     radius: f32,
+    /// How far its parts and cap reach to a side, and up or down from the
+    /// middle.
+    half: (f32, f32),
 }
 
 impl FarTreeGpu {
@@ -682,6 +689,7 @@ impl FarTreeGpu {
             ranges,
             middle: (lo + hi) / 2.0,
             radius: reach.hypot((hi - lo) / 2.0),
+            half: (reach, (hi - lo) / 2.0),
         }))
     }
 }
@@ -789,6 +797,9 @@ pub struct World {
     scatter: HashMap<u32, Slot<Vec<ClumpGpu>>>,
     /// Each tree species' far stand-in, by species.
     far_trees: Vec<Option<FarTreeGpu>>,
+    /// The trees that went to their stand-ins last frame, in view or not,
+    /// and each stand-in's opacity, by species.
+    stood_in: Vec<Vec<(usize, f32)>>,
     /// Each tree cell's fade distance while it grows in
     /// ([`CELL_FADE_GROWTH`]), by bucket: the buckets stand for the 360's
     /// tree cells.
@@ -1007,6 +1018,7 @@ impl World {
             collided: HashSet::new(),
             scatter: HashMap::new(),
             far_trees,
+            stood_in: Vec::new(),
             tree_cells: FastMap::default(),
             objects,
             by_model,
@@ -2171,6 +2183,7 @@ impl World {
                                     cut_out: m.material.flags & flags::CUT_OUT != 0,
                                     fade,
                                     fading,
+                                    size: simple_bounds(&m.vertices),
                                     bounds: m
                                         .instances
                                         .chunks(CLUMP_RUN)
@@ -2514,6 +2527,7 @@ impl World {
         queue.moved(false);
         self.stats.objects_drawn = drawn;
         self.stats.far_trees_drawn = self.draw_far_trees(backend, queue, eye, frustum, &far)?;
+        self.stood_in = far;
         self.stats.scatter_drawn = self.draw_scatter(backend, queue, eye, frustum)?;
 
         let (vb, ib, material) = self.sea;
@@ -2705,6 +2719,156 @@ impl World {
         }
     }
 
+    /// The foliage last [drawn](Self::draw) from `eye` that is large close
+    /// to it ([`crate::close_foliage`]): the trees' stand-ins, the ground
+    /// scatter (all of it: which is leaves is not known here, so the line
+    /// says whether it is a cut-out) and the trees' and plants' own models.
+    /// Those knocked loose and the merged batches are left out.
+    pub fn close_foliage(
+        &self,
+        materials: &MaterialCache,
+        eye: Vec3,
+        frustum: &Frustum,
+    ) -> Vec<Close> {
+        let mut out = Vec::new();
+        for (trees, gpu) in self.stood_in.iter().zip(&self.far_trees) {
+            let Some(gpu) = gpu else { continue };
+            for &(i, opacity) in trees {
+                let o = &self.index.objects[i];
+                let middle = o.position + Vec3::Y * gpu.middle;
+                // Its card faces the eye, upright through its base.
+                let side = (eye.x - middle.x).hypot(eye.z - middle.z);
+                let up = ((eye.y - middle.y).abs() - gpu.half.1).max(0.0);
+                let d = side.hypot(up);
+                let fill = close_foliage::fill(2.0 * gpu.half.0.max(gpu.half.1), d);
+                if fill < close_foliage::LARGE || !frustum.sees(middle, gpu.radius) {
+                    continue;
+                }
+                let model = match self.models.get(&o.model) {
+                    Some(Slot::Ready(_)) => "loaded",
+                    Some(Slot::Loading) => "loading",
+                    Some(Slot::Failed) => "failed to load",
+                    None => "not asked for",
+                };
+                let felled = self.knocked.contains_key(&i) || self.taken.contains(&i);
+                out.push(Close {
+                    kind: Kind::StandIn,
+                    what: o.model,
+                    fill,
+                    line: format!(
+                        "foliage close: tree stand-in (a flat card facing the camera) of {:08x}{} at [{:.0}, {:.0}] {d:.1} m off, {:.1} m wide, {:.1} m high, opacity {opacity:.2}; its model {:08x} is {model}, its fade distance {:.0} m now of {:.0} m",
+                        o.entity,
+                        if felled { " (felled)" } else { "" },
+                        o.position.x,
+                        o.position.z,
+                        2.0 * gpu.half.0,
+                        2.0 * gpu.half.1,
+                        o.model,
+                        self.tree_fade(o),
+                        self.settings.reach_limit(o),
+                    ),
+                });
+            }
+        }
+        for (cell, slot) in &self.scatter {
+            let Slot::Ready(clumps) = slot else { continue };
+            for c in clumps {
+                if self.hide_grass && c.cut_out {
+                    continue;
+                }
+                // The largest of the mesh's instances.
+                let largest = (c.instances.chunks(CLUMP_RUN).zip(&c.bounds))
+                    .filter(|(_, (centre, r))| centre.distance(eye) <= close_foliage::REACH + r)
+                    .flat_map(|(run, _)| run)
+                    .filter(|m| {
+                        let at = m.w_axis.truncate();
+                        at.distance(eye) <= self.settings.scatter_distance
+                            && frustum.sees(at, CLUMP_RADIUS)
+                            && clump_fades(frustum.depth(at), c.fade).is_some()
+                    })
+                    .map(|m| {
+                        let (d, size) = close_foliage::box_from(*m, c.size, eye);
+                        (close_foliage::fill(size, d), d, size, m)
+                    })
+                    .max_by(|a, b| a.0.total_cmp(&b.0));
+                let Some((fill, d, size, m)) = largest.filter(|l| l.0 >= close_foliage::LARGE)
+                else {
+                    continue;
+                };
+                let texture = (materials.material_textures_held(c.material).first())
+                    .copied()
+                    .unwrap_or(0);
+                out.push(Close {
+                    kind: Kind::Scatter,
+                    what: texture,
+                    fill,
+                    line: format!(
+                        "foliage close: ground scatter of cell {cell:08x}, texture {texture:08x} ({}), at [{:.0}, {:.0}] {d:.1} m off, {size:.1} m across at scale {:.2}",
+                        if c.cut_out { "a cut-out" } else { "not a cut-out" },
+                        m.w_axis.x,
+                        m.w_axis.z,
+                        m.x_axis.truncate().length(),
+                    ),
+                });
+            }
+        }
+        for (i, _) in self.near(eye, close_foliage::REACH) {
+            let o = &self.index.objects[i];
+            let Some(m) = self.object_model(i) else {
+                continue;
+            };
+            let tree = world::tree_species(o.entity).is_some();
+            let sets = close_foliage::has_wind_sets(m);
+            let destroyed = self.destroyed.contains(&i);
+            if !(tree || sets || self.index.is_tree(StaticKey::Object(i)))
+                || self.hidden.contains(&o.model)
+                || destroyed && !m.has_wreck()
+                || !m.tiny_members.is_empty()
+                || tree && o.position.distance(eye) > self.tree_fade(o)
+            {
+                continue;
+            }
+            let at = Mat4::from_rotation_translation(o.rotation, o.position);
+            let (lo, hi) = m.bounds;
+            let (d, size) = close_foliage::box_from(at, m.bounds, eye);
+            let fill = close_foliage::fill(size, d);
+            if fill < close_foliage::LARGE
+                || !frustum.sees(
+                    at.transform_point3((lo + hi) * 0.5),
+                    (hi - lo).length() * 0.5,
+                )
+            {
+                continue;
+            }
+            out.push(Close {
+                kind: Kind::Model,
+                what: o.model,
+                fill,
+                line: format!(
+                    "foliage close: model {:08x} of placed object {:08x}{} at [{:.0}, {:.0}] {d:.1} m off its box, {size:.1} m across{}",
+                    o.model,
+                    o.entity,
+                    if destroyed { " (destroyed)" } else { "" },
+                    o.position.x,
+                    o.position.z,
+                    if sets {
+                        ", its still and its swaying leaves both drawn"
+                    } else {
+                        ""
+                    },
+                ),
+            });
+        }
+        out
+    }
+
+    /// The fade distance tree `o` is drawn by now: its species', or its
+    /// cell's while that grows in ([`CELL_FADE_GROWTH`]).
+    fn tree_fade(&self, o: &ObjectPlacement) -> f32 {
+        let limit = self.settings.reach_limit(o);
+        (self.tree_cells.get(&bucket(o.position.x, o.position.z))).map_or(limit, |f| f.min(limit))
+    }
+
     /// Whether placed object `i` is drawn by its own model from `eye` (in
     /// range and loaded), whether or not it is in view.
     fn member_drawn(&self, i: usize, eye: Vec3) -> bool {
@@ -2892,6 +3056,20 @@ impl World {
         }
         Ok(drawn)
     }
+}
+
+/// The box of `vertices` in the simple layout (position first).
+fn simple_bounds(vertices: &[u8]) -> (Vec3, Vec3) {
+    let at = |v: &[u8]| {
+        let f = |k: usize| f32::from_le_bytes([v[k], v[k + 1], v[k + 2], v[k + 3]]);
+        Vec3::new(f(0), f(4), f(8))
+    };
+    vertices
+        .chunks_exact(world::SIMPLE_STRIDE)
+        .map(at)
+        .fold((Vec3::INFINITY, Vec3::NEG_INFINITY), |(lo, hi), p| {
+            (lo.min(p), hi.max(p))
+        })
 }
 
 /// How many of a clump mesh's instances are culled together.
@@ -3796,6 +3974,7 @@ mod tests {
             collided: HashSet::new(),
             scatter: HashMap::new(),
             far_trees: Vec::new(),
+            stood_in: Vec::new(),
             tree_cells: FastMap::default(),
             objects: FastMap::default(),
             by_model: HashMap::new(),
@@ -4462,6 +4641,141 @@ mod tests {
             .unwrap();
         }
         assert!(world.coarse_near(&materials, Vec3::ZERO).is_empty());
+    }
+
+    /// A tree's stand-in is named with why it stands so near: its model
+    /// not in yet, or its cell's fade distance still growing. Drawn by its
+    /// model, that is named and the stand-in is not.
+    #[test]
+    fn foliage_large_at_the_camera_is_named_as_it_is_drawn() {
+        let mut backend = NullBackend::new();
+        let mut materials = MaterialCache::new();
+        let (mut world, _asked, send) = bare_world(&mut backend, &mut materials);
+        let mut model = model_with(5, 7);
+        model.bounds = (Vec3::new(-3.0, 0.0, -3.0), Vec3::new(3.0, 9.0, 3.0));
+        model.hardpoints = Arc::new(vec![
+            (crate::foliage_push::STILL, Mat4::IDENTITY),
+            (crate::foliage_push::SWAYING, Mat4::IDENTITY),
+        ]);
+        stand_one(&mut world, &send, &mut backend, &mut materials, model);
+        world.index = Arc::new(WorldIndex {
+            objects: vec![ObjectPlacement {
+                entity: world::TREE_ENTITIES,
+                fade: Some(200.0),
+                ..world.index.objects[0]
+            }],
+            ..Default::default()
+        });
+        world.far_trees = vec![Some(FarTreeGpu {
+            vertex_buffer: world.sea.0,
+            index_buffer: world.sea.1,
+            ranges: vec![(0, 6, world.sea.2, false)],
+            middle: 5.0,
+            radius: 5.0f32.hypot(4.0),
+            half: (4.0, 5.0),
+        })];
+        let ready = world.models.insert(5, Slot::Loading).unwrap();
+        let everything = Frustum::everything();
+        let mut look = |world: &mut World, eye: Vec3, f: &Frustum| -> Vec<(Kind, String)> {
+            backend.begin_frame(&Default::default()).unwrap();
+            let mut queue = DrawQueue::default();
+            world.draw(&mut backend, &mut queue, eye, f).unwrap();
+            backend.end_frame().unwrap();
+            (world.close_foliage(&materials, eye, f).into_iter())
+                .map(|c| (c.kind, c.line))
+                .collect()
+        };
+
+        let near = Vec3::new(4.0, 2.0, 0.0);
+        let found = look(&mut world, near, &everything);
+        assert_eq!(
+            found,
+            [(
+                Kind::StandIn,
+                "foliage close: tree stand-in (a flat card facing the camera) of f0000000 at [0, 0] \
+                 4.0 m off, 8.0 m wide, 10.0 m high, opacity 1.00; its model 00000005 is loading, \
+                 its fade distance 200 m now of 200 m"
+                    .to_owned()
+            )]
+        );
+        // Drawn, but not large from here.
+        assert!(look(&mut world, Vec3::new(6.0, 2.0, 0.0), &everything).is_empty());
+        // Behind the camera.
+        let view = Mat4::look_to_rh(near + Vec3::X * 5.0, Vec3::X, Vec3::Y);
+        let proj = Mat4::perspective_rh(1.0, 1.0, 0.1, 100.0);
+        let away = Frustum::from_view_proj(proj * view);
+        assert!(look(&mut world, near + Vec3::X * 0.5, &away).is_empty());
+
+        // Its model in: that is drawn, and named.
+        world.models.insert(5, ready);
+        world.tree_cells.insert((0, 0), 200.0);
+        let found = look(&mut world, near, &everything);
+        assert_eq!(
+            found,
+            [(
+                Kind::Model,
+                "foliage close: model 00000005 of placed object f0000000 at [0, 0] 1.0 m off its \
+                 box, 9.0 m across, its still and its swaying leaves both drawn"
+                    .to_owned()
+            )]
+        );
+        // Its cell's fade distance still under how far it stands: its
+        // stand-in again.
+        world.tree_cells.insert((0, 0), 1.0);
+        let found = look(&mut world, near, &everything);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].0, Kind::StandIn);
+        assert!(
+            found[0]
+                .1
+                .contains("is loaded, its fade distance 1 m now of 200 m")
+        );
+    }
+
+    /// Ground scatter is named by its nearest instance, at its own scale.
+    #[test]
+    fn scatter_large_at_the_camera_is_named() {
+        let mut backend = NullBackend::new();
+        let mut materials = MaterialCache::new();
+        let (mut world, _asked, send) = bare_world(&mut backend, &mut materials);
+        materials
+            .add_texture(&mut backend, 7, Some(&texture_of(16)))
+            .unwrap();
+        world.scatter.insert(5, Slot::Loading);
+        let mut vertices = Vec::new();
+        for p in [[0.0f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]] {
+            for f in p.into_iter().chain([0.0; 5]) {
+                vertices.extend(f.to_le_bytes());
+            }
+        }
+        let twice =
+            |x: f32| Mat4::from_translation(Vec3::X * x) * Mat4::from_scale(Vec3::splat(2.0));
+        let found = crate::scatter::CellScatter {
+            meshes: vec![crate::scatter::ClumpMesh {
+                vertices,
+                indices: vec![0, 1, 2],
+                material: m2_assets::model::Material {
+                    flags: flags::CUT_OUT,
+                    ..road_material(7)
+                },
+                fade: [50.0, 70.0],
+                instances: vec![twice(10.0), twice(1.0)],
+            }],
+        };
+        send.send(Loaded::Scatter(5, Ok(found))).unwrap();
+        world.receive(&mut backend, &mut materials).unwrap();
+
+        let everything = Frustum::everything();
+        let eye = Vec3::new(0.5, 1.0, 0.0);
+        let found = world.close_foliage(&materials, eye, &everything);
+        assert_eq!(found.len(), 1);
+        assert_eq!(
+            found[0].line,
+            "foliage close: ground scatter of cell 00000005, texture 00000007 (a cut-out), \
+             at [1, 0] 0.5 m off, 2.0 m across at scale 2.00"
+        );
+        let off = Vec3::new(-0.5, 1.0, 0.0);
+        assert!(world.close_foliage(&materials, off, &everything).is_empty());
     }
 
     /// Depth is along the view, not the distance, as the 360's fade is.
