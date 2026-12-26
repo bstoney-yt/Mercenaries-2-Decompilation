@@ -90,6 +90,10 @@ pub struct VehicleTuning {
     /// What steadies and turns a wheeled vehicle a player's character is
     /// aboard (`_CarPhysicsV2`).
     pub player_car: Option<PlayerCar>,
+    /// `_CarPhysicsV2`'s `SteerMaxVisualAngle` (+0x008) as its record gives
+    /// it. What the original does with it is not known, so nothing is drawn
+    /// or steered by it: only the log tells it (issue 1758).
+    pub visual_lock: Option<f32>,
     /// A car's PIT manoeuvre gains (`_CarPhysicsV2`'s last four fields).
     pub pit: Option<PitTuning>,
     /// How far behind a helicopter its pilot's camera sits, metres, and
@@ -2754,6 +2758,8 @@ pub fn read(db: &Layer<'_>, damage: Option<&DamageTable>) -> HashMap<u32, Vehicl
                     let r = *car.of_template(id).first()?;
                     Some(PlayerCar::read(|name| car.float(r, name_hash(name))))
                 })(),
+                visual_lock: (car.of_template(id).first())
+                    .and_then(|r| car.float(r, name_hash("SteerMaxVisualAngle"))),
                 pit: (|| {
                     let r = *car.of_template(id).first()?;
                     let d = PitTuning::DEFAULT;
