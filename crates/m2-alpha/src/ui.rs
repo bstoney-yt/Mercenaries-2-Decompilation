@@ -82,6 +82,8 @@ pub struct HudInfo {
     /// Nothing of ours is written over the world for it: the game shows
     /// only its loading screen.
     pub loading: bool,
+    /// What a loading screen that is up waits for before it wipes back.
+    pub scene: crate::loading::Scene,
     /// The mission's objectives and markers (`--mission`).
     pub mission: Option<MissionView>,
     /// World to clip, for placing markers.
@@ -481,7 +483,7 @@ impl Hud {
             }
             let was_up = screen.showing();
             let black = info.mission.as_ref().map_or(0.0, |m| m.black);
-            screen.update(info.loading, black, input.time.unwrap_or(0.0));
+            screen.update(info.loading, info.scene, black, input.time.unwrap_or(0.0));
             crate::warmup::screen(screen.showing());
             let counter = screen.cycle.counter();
             if self.profile && counter != config.options.loading_hint && !screen.showing() && was_up
@@ -499,8 +501,11 @@ impl Hud {
             || loading
                 .as_deref()
                 .is_some_and(crate::loading::LoadingScreen::showing);
+        // A fade held black past the screen's limit goes with the screen:
+        // drawn on, it would hide the game all the same.
+        let no_fade = covered || loading.as_deref().is_some_and(|s| s.cycle.overdue());
         let output = self.ctx.run_ui(input, |ui| {
-            hud(ui, info, game, covered);
+            hud(ui, info, game, no_fade);
             if let (false, false, Some(touch)) = (menu, covered, &info.touch) {
                 let ctx = ui.ctx().clone();
                 let painter = ctx.layer_painter(egui::LayerId::new(
@@ -792,8 +797,8 @@ fn paint_note(ctx: &egui::Context, note: Option<&str>) {
     painter.galley(at, text, Color32::WHITE);
 }
 
-/// The HUD for `info`; `covered`: the game's loading screen is up, in
-/// place of the fade and the loading line.
+/// The HUD for `info`; `covered`: the game's loading screen is up in
+/// place of the fade, or held it past its limit.
 fn hud(ui: &mut egui::Ui, info: &HudInfo, game: Option<&GameHud>, covered: bool) {
     let ctx = ui.ctx().clone();
     let screen = ctx.content_rect();

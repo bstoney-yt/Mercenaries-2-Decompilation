@@ -4973,6 +4973,8 @@ fn screenshot_scene(
     if let Some((up, out_seconds)) = options.loading_wipe {
         let every = std::env::var_os("M2_WIPE_EVERY").is_some();
         info.loading = false;
+        // It pictures the wipe, not the wait: the scene counts as ready.
+        info.scene = loading::Scene::default();
         let _ = hud.build(ui::headless_input(w, h, 0.0), &info, &mut settings);
         info.loading = true;
         let frames_up = (up * 30.0).round() as u32;
@@ -7699,7 +7701,10 @@ fn mission_for_screenshot(
         }
         if late_hud.is_none() {
             let wanted = screen_cycle.wanted(game.arrival.is_some(), link.black(), tick);
-            for step in screen_cycle.update(wanted, tick, false) {
+            // No frames here to uncover, and little streams between
+            // pictures: nothing for the wipe back to wait for.
+            let still = loading::Scene::default();
+            for step in screen_cycle.update(wanted, still, tick, false) {
                 eprintln!("loading screen: {step:?} at {:.1} s", i as f32 * tick);
             }
             warmup::screen(screen_cycle.up());
@@ -7780,6 +7785,8 @@ fn mission_for_screenshot(
                 (hud, Config::default())
             });
             let mut info = hud_info(game, Some(&link), fov, aspect);
+            // As for `screen_cycle`: nothing for the wipe back to wait for.
+            info.scene = loading::Scene::default();
             let mut state = gamehud::HudState::of(game);
             // She presses Enter every four seconds, as a player would to
             // close the contract's fanfare.
@@ -16651,7 +16658,7 @@ impl Running {
         // Loading and WaitForStreaming count their updates ([`cover`]).
         if let Some(flow) = self.flow.as_mut().filter(|f| f.cover.covered()) {
             let inputs = cover::Inputs {
-                busy: self.game.streaming_busy(),
+                loads: self.game.loads_left(),
                 scripts: self
                     .mission
                     .as_ref()

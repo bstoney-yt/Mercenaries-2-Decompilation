@@ -227,7 +227,8 @@ pub struct Game {
     /// ([`m2_game::mission::Mission::world_stopped`]).
     pub stopped: bool,
     /// How many times the scripts (or the start) have put her somewhere,
-    /// for the new game's cover ([`crate::cover`]).
+    /// for the new game's cover ([`crate::cover`]) and the loading screen's
+    /// wipe back ([`crate::loading`]).
     pub placements: u32,
     /// The start-up's state layers have their models up.
     props_up: bool,
@@ -1318,16 +1319,23 @@ impl Game {
         self.placements = self.placements.wrapping_add(1);
     }
 
-    /// Whether anything near her is still loading: the island-wide tiles,
-    /// its vehicles, the props near her or the world's pieces (the new
-    /// game's cover waits for none, [`crate::cover`]).
-    pub fn streaming_busy(&self) -> bool {
+    /// What near her is still loading: the island-wide tiles, its
+    /// vehicles, the props near her and the world's pieces (the new game's
+    /// cover and the loading screen's wipe back wait for none,
+    /// [`crate::cover`], [`crate::loading`]).
+    pub fn loads_left(&self) -> crate::loading::Loads {
         let counts = self.scene.props.counts();
-        let world = self.scene.world.as_ref().is_some_and(|w| {
+        let (tiles, pieces) = self.scene.world.as_ref().map_or((0, 0), |w| {
             let s = w.stats();
-            s.tiles + s.failed < w.index.tiles.len() || s.pending > 0
+            let tiles = w.index.tiles.len().saturating_sub(s.tiles + s.failed);
+            (tiles, s.pending)
         });
-        world || self.scene.vehicles_loading() || counts.loading + counts.waiting_near > 0
+        crate::loading::Loads {
+            tiles,
+            vehicles: self.scene.vehicles_loading(),
+            pieces,
+            props: counts.loading + counts.waiting_near,
+        }
     }
 
     /// She stands (landed, or seated in a vehicle), for the cover.
@@ -4675,6 +4683,11 @@ impl Game {
             crosshair: crosshair.filter(|_| self.support.looking().is_none()),
             can_enter: can_enter.map(|c| c.0).filter(|_| !self.support.busy()),
             loading,
+            scene: crate::loading::Scene {
+                loads: self.loads_left(),
+                placements: self.placements,
+                updates: self.scene.updates,
+            },
             support: self
                 .support
                 .hud(player.map_or(self.camera.position.y, |p| p.character.position.y)),
