@@ -49,7 +49,9 @@
 //! [`m2_engine::pursuit_units`]). The leash is run whether a pursuit is
 //! under way or not (0x822371F8 calls the check each tick its units'
 //! resources are in), so it is also what takes them out of play once the
-//! pursuit is over. Invented: once the pursuit is over a car stops
+//! pursuit is over. Those she put out of a pursuit's car or tank wait on
+//! foot, and go unseen past 100 m (`PursuitWaiting_Prune` 0x82236D40,
+//! [`crate::npc::People::prune_waiting`]). Invented: once the pursuit is over a car stops
 //! (0x822AA568).
 
 use std::collections::HashSet;
@@ -685,6 +687,16 @@ impl Pursuers {
             .iter()
             .filter(|p| p.faction == faction && p.kind == kind && !p.leaving)
             .count()
+    }
+
+    /// The spawn type of the pursuit's unit placed for `entity`, whoever
+    /// got out of it ([`crate::npc::People::prune_waiting`]). Not one a
+    /// soldier took to chase her: he was not sent (inferred).
+    pub fn sent_as(&self, entity: u32) -> Option<m2_engine::pursuit_units::Kind> {
+        self.out
+            .iter()
+            .find(|p| p.entity == entity && !p.commandeered)
+            .map(|p| p.kind.unit())
     }
 
     /// A random number, 0..1 (the alpha's own: the 360's is 0x8215E260).

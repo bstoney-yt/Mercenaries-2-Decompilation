@@ -8,8 +8,9 @@
 //! cargo run -p m2-game --example gates -- <vz.wad> [--disguise <faction>]
 //! ```
 //!
-//! Only in a vehicle is a honk asked of her, so on foot (no `--disguise`)
-//! the counts before and after the honk don't test the horn.
+//! On foot (no `--disguise`) no honk is asked of her, nor at a gate of the
+//! faction she is disguised as, so the counts before and after the honk don't
+//! test the horn there.
 //!
 //! `--disguise` puts her in a vehicle of that faction (`Allied`, `China`,
 //! ...) with her disguise holding first. Prints names, counts and the

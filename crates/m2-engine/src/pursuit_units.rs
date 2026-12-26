@@ -8,7 +8,10 @@
 //! - **Unseen** (`PursuitWaiting_Prune` 0x82236D40, `Pursuer_CanDespawn`
 //!   0x82236718): a waiting pursuer no player sees is cleared beyond
 //!   [`UNSEEN_CLEAR`]; at any distance when its list (of
-//!   [`WAITING_LIST`]) is full (0x82236E08).
+//!   [`WAITING_LIST`]) is full (0x82236E08): [`pruned`]. Who waits: a
+//!   car's or a tank's own who is out of it ([`waits`], 0x82236588).
+//!   Inferred: the five lists are one a spawn type, so a full one clears
+//!   its own kind only.
 //! - **Hunt** (`Pursuers_Tick` 0x82236F80): each pursuer in range gets the
 //!   goal [`HUNT_GOAL`] (`attack`) at the pursued player, its feeling
 //!   toward them [`HUNT_FEELING`].
@@ -31,6 +34,9 @@ pub const LEASH: f32 = 200.0;
 pub const LEASH_FAR: f32 = 400.0;
 pub const UNSEEN_CLEAR: f32 = 100.0;
 pub const WAITING_LIST: usize = 64;
+/// The ball round a waiting pursuer a player must see, metres (0x82236718).
+/// Inferred: 5 m is its radius.
+pub const SEEN_BALL: f32 = 5.0;
 /// The goal kind `attack` (0x15).
 pub const HUNT_GOAL: u32 = 0x15;
 pub const HUNT_FEELING: f32 = -100.0;
@@ -54,6 +60,31 @@ pub fn off_leash(kind: Kind, distance: f32) -> bool {
 /// [`UNSEEN_CLEAR`] or its list full.
 pub fn cleared_unseen(seen: bool, distance: f32, list_full: bool) -> bool {
     !seen && (distance > UNSEEN_CLEAR || list_full)
+}
+
+/// Whether a person sent as `kind`, on foot and in range, waits: from the
+/// 360 code (0x82236588), those of a car or a tank do.
+pub fn waits(kind: Kind) -> bool {
+    matches!(kind, Kind::Car | Kind::Tank)
+}
+
+/// One pursuer on a waiting list.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Waiting {
+    pub kind: Kind,
+    /// Whether a player sees them ([`SEEN_BALL`]).
+    pub seen: bool,
+    /// Metres from the nearest player.
+    pub distance: f32,
+}
+
+/// Which of all those waiting are cleared this tick, in their order.
+pub fn pruned(waiting: &[Waiting]) -> Vec<bool> {
+    let full = |kind| waiting.iter().filter(|w| w.kind == kind).count() >= WAITING_LIST;
+    waiting
+        .iter()
+        .map(|w| cleared_unseen(w.seen, w.distance, full(w.kind)))
+        .collect()
 }
 
 /// The turning direction new pursuers are placed along: a value up 0.1
@@ -110,6 +141,42 @@ mod tests {
         assert!(!units::cleared_unseen(false, 99.0, false));
         assert!(units::cleared_unseen(false, 10.0, true));
         assert!(!units::cleared_unseen(true, 500.0, true));
+    }
+
+    // Only a car's and a tank's crews wait on foot (0x82236588).
+    #[test]
+    fn a_cars_and_a_tanks_own_wait() {
+        assert!(units::waits(Kind::Car) && units::waits(Kind::Tank));
+        for kind in [Kind::Human, Kind::Boat, Kind::Heli] {
+            assert!(!units::waits(kind), "{kind:?}");
+        }
+    }
+
+    // 0x82236D40 past 100 m; 0x82236E08 at any distance once 64 wait.
+    #[test]
+    fn a_full_list_clears_its_unseen_near_ones_too() {
+        let one = |kind, seen, distance| units::Waiting {
+            kind,
+            seen,
+            distance,
+        };
+        let mut all = vec![one(Kind::Car, false, 10.0); units::WAITING_LIST - 2];
+        all.push(one(Kind::Car, true, 500.0));
+        all.push(one(Kind::Tank, false, 10.0));
+        all.push(one(Kind::Tank, false, 100.5));
+        let gone = units::pruned(&all);
+        assert_eq!(gone.iter().filter(|g| **g).count(), 1, "63 cars' men: room");
+        assert_eq!(gone.last(), Some(&true), "unseen past 100 m");
+        // The 64th: the cars' list is full, the tanks' is not.
+        all.insert(0, one(Kind::Car, false, 10.0));
+        let gone = units::pruned(&all);
+        assert!(gone[..63].iter().all(|g| *g), "the unseen go, however near");
+        assert_eq!(
+            gone[63..],
+            [false, false, true],
+            "seen, tank near, tank far"
+        );
+        assert!(units::pruned(&[]).is_empty());
     }
 
     // The 360's sine table: x' = x cos a - z sin a, z' = x sin a + z cos a.

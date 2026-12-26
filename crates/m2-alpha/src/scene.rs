@@ -2690,11 +2690,23 @@ impl ParkedVehicle {
         if seat == 0 && self.spec.cannon() {
             return None;
         }
+        let m = self.seat_mount(seat, switch)?;
+        Some((&m.weapon, self.rounds_of(&m.weapon)?))
+    }
+
+    /// The weapon armed seat `seat` fires with the switch at `switch`,
+    /// counted or not ([`Self::seat_rounds`]): what the HUD's gun box
+    /// shows aboard, as the 360's takes the seat's weapon for the drawn
+    /// one (0x8234F338, `Inventory_GetVehicleWeapon` 0x8228EAE8). `None`
+    /// for a tank driver, and a seat that fires nothing.
+    pub fn seat_mount(&self, seat: usize, switch: usize) -> Option<&m2_engine::weapons::Mounted> {
+        if seat == 0 && self.spec.cannon() {
+            return None;
+        }
         let &name = crate::combat::armed_seats(self).get(seat)?;
         let priority = self.switched_gun(seat, switch);
         let mut mounts = self.spec.armed.iter();
-        let m = mounts.find(|m| m.seat == name && m.priority == priority)?;
-        Some((&m.weapon, self.rounds_of(&m.weapon)?))
+        mounts.find(|m| m.seat == name && m.priority == priority)
     }
 }
 
@@ -5111,17 +5123,7 @@ impl Scene {
         }
         queue.moved(true);
         for (what, at, velocity) in fight.projectiles() {
-            let model = match what {
-                combat::Flying::Charge(m) => m.and_then(|m| self.arsenal.by_model.get(&m)),
-                combat::Flying::Rocket => self.arsenal.rocket.as_ref(),
-                combat::Flying::Grenade => self.arsenal.grenade.as_ref(),
-                combat::Flying::Round => self
-                    .arsenal
-                    .round
-                    .as_ref()
-                    .or(self.arsenal.grenade.as_ref()),
-                combat::Flying::Shot(_) => None,
-            };
+            let model = self.arsenal.flying(what);
             if let combat::Flying::Shot(m) = what {
                 // Its model's streak along its flight. Its material is a
                 // beam's, lit by day too, as a marker's ring is.
