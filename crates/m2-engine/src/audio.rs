@@ -1589,7 +1589,8 @@ pub struct KeySounds {
     pub falloff: Option<Falloff>,
     pub how: String,
     /// Whether it loops, as its cue says (a cue list entry's seconds,
-    /// negative for a loop, [`m2_assets::voice::PlainCue::seconds`]);
+    /// negative for a loop, [`m2_assets::voice::PlainCue::seconds`],
+    /// [`m2_assets::MixedCue::seconds`]);
     /// `None` where no cue list entry says (a bank's or a block's sounds).
     pub looped: Option<bool>,
     /// For a cue record's sounds: how its starts pick among them
@@ -1941,7 +1942,7 @@ impl KeySounds {
         });
         (!sounds.is_empty()).then(|| Self {
             start: None,
-            looped: None,
+            looped: Some(mix.seconds < 0.0),
             variants: None,
             layers: voices,
             how: format!(
@@ -3117,6 +3118,7 @@ mod tests {
         assert!((gain * sample - 0.74).abs() < 1e-3, "{gain} x {sample}");
         assert_eq!(found.falloff.map(|f| f.far), Some(99.0));
         assert!(found.layers.is_none() && !found.plays_on());
+        assert_eq!(found.looped, Some(false));
         assert!(
             found.how.contains("0000abcd#1 0.10 x 1.00"),
             "{}",
@@ -3154,6 +3156,19 @@ mod tests {
             .map(|l| (l.sounds.volume, l.sounds.plays_on()))
             .collect();
         assert_eq!(of, [(0.79, true), (0.3, true), (0.5, false)]);
+    }
+
+    /// A cue of several tracks loops as its cue list entry says, whether
+    /// its tracks' records loop or not.
+    #[test]
+    fn a_mixed_cues_seconds_say_whether_it_loops() {
+        let key = name_hash("siren");
+        for (seconds, record_loops) in [(-1.0, true), (-1.0, false), (2.0, false)] {
+            let records = [(0.5, 0, record_loops); 2];
+            let (table, banks) = cue_table(&records, key, seconds, &[0, 1]);
+            let found = KeySounds::of_cue(&[table], key, banks).expect("the cue");
+            assert_eq!(found.looped, Some(seconds < 0.0));
+        }
     }
 
     // A bank named after a cue the list also mixes: the log says both.

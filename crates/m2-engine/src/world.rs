@@ -406,6 +406,9 @@ pub struct Templates {
     pub vehicle_classes: HashMap<u32, u8>,
     /// Each template's exhausts, by id ([`crate::vehicle_parts`]).
     pub exhausts: HashMap<u32, Vec<crate::vehicle_parts::Exhaust>>,
+    /// Each alarm tower template's `VehiclePart`s, by id
+    /// ([`crate::vehicle_parts::alarm_parts`]).
+    pub alarm_parts: HashMap<u32, Vec<crate::vehicle_parts::Part>>,
     /// Each template's effects shown as it moves through water, by id
     /// ([`crate::water_effects`]).
     pub water_effects: HashMap<u32, Vec<crate::water_effects::WaterEffect>>,
@@ -1606,6 +1609,7 @@ impl Templates {
             sound_gears,
             vehicle_classes: crate::vehicle_class::read(&db),
             exhausts: crate::vehicle_parts::read(&db),
+            alarm_parts: crate::vehicle_parts::alarm_parts(&db),
             water_effects: crate::water_effects::read(&db),
             winches: crate::winch::read(&db),
             connect_points: crate::winch::connect_points(&db),

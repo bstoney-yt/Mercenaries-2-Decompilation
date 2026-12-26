@@ -49,6 +49,7 @@
 #![cfg_attr(all(windows, feature = "windowed"), windows_subsystem = "windows")]
 
 mod action_prompt;
+mod alarm_log;
 #[cfg(target_os = "android")]
 mod android;
 mod autoplay;
@@ -17880,6 +17881,9 @@ fn mission_sounds(audio: &mut sound::GameAudio, m: &mut mission::MissionLink) {
     }
     for (guid, cue, stop, at) in m.take_object_sounds() {
         audio.object_sound(guid, &cue, at, stop);
+    }
+    for raised in m.take_alarms_raised() {
+        audio.alarm_raised(raised);
     }
     audio.follow_objects(|g| m.object_at(g));
     if audio.take_music_ended() {

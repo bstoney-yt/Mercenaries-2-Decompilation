@@ -24,6 +24,7 @@ use m2_engine::{Category, Install, Mixer, SoundBuffer, Streams, VoiceId, Voices}
 #[cfg(any(target_os = "linux", test))]
 mod pipe;
 
+use crate::alarm_log::AlarmRaised;
 use crate::combat::{Blasted, Remark, Sound};
 use crate::hero::Hero;
 use crate::scene::Cue;
@@ -346,9 +347,12 @@ pub struct GameAudio {
     /// in the whole of `English.wad` once ([`GameAudio::line_not_found`]).
     lines_sought: HashSet<u32>,
     /// The sounds playing on objects ([`GameAudio::object_sound`]): by
-    /// object and cue hash, the voice (none for a cue not read yet: it
-    /// starts once it is, if still wanted).
-    on_objects: HashMap<(u32, u32), Option<VoiceId>>,
+    /// object and cue hash (a cue not read yet starts once it is, if still
+    /// wanted).
+    on_objects: HashMap<(u32, u32), OnObject>,
+    /// Alarms raised, their lines waiting for their cues to be read
+    /// ([`GameAudio::alarm_raised`]).
+    alarms_raised: Vec<AlarmRaised>,
     key_loads: (Sender<KeyLoad>, Receiver<KeyLoad>),
     /// Keys whose reading has started.
     key_asked: HashSet<u32>,
@@ -720,16 +724,72 @@ impl ShotHeard<'_> {
     }
 }
 
-/// Whether an object's cue loops: as its cue data says (a cue list
-/// entry's negative seconds, [`KeySounds::looped`]); for a cue
-/// no cue list entry covers, as its name says ([`named_loop`], inferred).
+/// A sound cued on an object ([`GameAudio::object_sound`]).
+#[derive(Clone, Debug)]
+enum OnObject {
+    /// Its cue, by name, is not read yet.
+    Waiting(String),
+    Playing(ObjectVoices),
+}
+
+/// An object's cue started.
+#[derive(Clone, Debug)]
+struct ObjectVoices {
+    /// Its voices: one, or one a track for a mix that plays on
+    /// ([`KeySounds::layers`]).
+    voices: Vec<VoiceId>,
+    /// Each voice's level at no distance, and how far it carries.
+    levels: Vec<(f32, Falloff)>,
+    /// What says it loops; `None` for one that plays once.
+    loops: Option<LoopSaid>,
+}
+
+impl ObjectVoices {
+    /// Its loudest voice `distance` metres away: its level there, its level
+    /// at no distance, and how far it carries.
+    fn level_at(&self, distance: f32) -> Option<(f32, f32, Falloff)> {
+        self.levels
+            .iter()
+            .map(|&(gain, falloff)| (gain * falloff.gain(distance), gain, falloff))
+            .max_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)))
+    }
+}
+
+/// What says an object's cue loops ([`object_cue_loops`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LoopSaid {
+    CueList,
+    Record,
+    Name,
+}
+
+impl LoopSaid {
+    fn text(self) -> &'static str {
+        match self {
+            Self::CueList => "its cue list entry says so",
+            Self::Record => "its record says so",
+            Self::Name => "inferred from its name",
+        }
+    }
+}
+
+/// Whether an object's cue loops, and what says so: its cue list entry's
+/// negative seconds ([`KeySounds::looped`]); for a cue no cue list entry
+/// covers, its record ([`KeySounds::plays_on`], from the 360 code: the
+/// repeats 0x82837D90 gives its wave), else its name ([`named_loop`],
+/// inferred). Inferred: that an entry with a length plays once whatever its
+/// record says.
 /// From the 360 code: the cue starts in the sound middleware
 /// (0x82366AC0 -> 0x82366D10 -> 0x828316F8, with its end callback
 /// 0x823667A0), which plays it as its data says; neither the request
 /// (0x82340F08) nor the pump (0x8235ED50, 0x8236C0D8, 0x8236C1F0) carries
 /// a loop flag of its own.
-fn object_cue_loops(found: &KeySounds, cue: &str) -> bool {
-    found.looped.unwrap_or_else(|| named_loop(cue))
+fn object_cue_loops(found: &KeySounds, cue: &str) -> Option<LoopSaid> {
+    match found.looped {
+        Some(listed) => listed.then_some(LoopSaid::CueList),
+        None if found.plays_on() => Some(LoopSaid::Record),
+        None => named_loop(cue).then_some(LoopSaid::Name),
+    }
 }
 
 /// Whether a cue's name says it loops (`ui_SatDes_BG_Loop`,
@@ -1834,6 +1894,7 @@ impl GameAudio {
             voice_memory: HashMap::new(),
             lines_sought: HashSet::new(),
             on_objects: HashMap::new(),
+            alarms_raised: Vec::new(),
             key_loads: channel(),
             key_asked: HashSet::new(),
             key_tables: Arc::default(),
@@ -2244,43 +2305,67 @@ impl GameAudio {
     /// as a cue plays once per emitter.
     pub fn object_sound(&mut self, guid: u32, cue: &str, at: Vec3, stop: bool) {
         let key = m2_assets::name_hash(cue);
-        if let Some(Some(voice)) = self.on_objects.remove(&(guid, key)) {
-            self.out.with(|m| m.stop(voice));
+        if let Some(OnObject::Playing(old)) = self.on_objects.remove(&(guid, key)) {
+            self.out
+                .with(|m| old.voices.iter().for_each(|&v| m.stop(v)));
         }
         if stop {
             return;
         }
-        let found = match self.keys.get(&key) {
-            Some(Some(found)) => found.clone(),
-            Some(None) => {
-                eprintln!("object sound: {cue}: nothing found for it, silent");
-                return;
-            }
+        match self.keys.get(&key).cloned() {
+            Some(Some(found)) => self.start_on_object(guid, cue, &found, at),
+            Some(None) => eprintln!("object sound: {cue}: nothing found for it, silent"),
             None => {
                 if self.install.is_some() {
                     self.ask_key(key);
-                    self.on_objects.insert((guid, key), None);
+                    self.on_objects
+                        .insert((guid, key), OnObject::Waiting(cue.to_owned()));
                 }
-                return;
             }
-        };
-        let pick = self.random();
-        let Some(buffer) = found.start(pick).cloned() else {
-            return;
-        };
-        let (gain, pitch) = found.started(self.random(), self.random());
-        let mut play = Play {
-            pitch,
-            ..Play::at(buffer, at).gain(gain)
-        };
-        if let Some(f) = found.falloff {
-            play = play.falloff(f);
         }
-        if object_cue_loops(&found, cue) {
-            play = play.looped();
+    }
+
+    /// Starts cue `cue`, read as `found`, on object `guid` at `at`: a voice,
+    /// or for a mix that plays on one for each track, as the 360 starts a
+    /// wave for each ([`m2_engine::audio::Layer`]).
+    fn start_on_object(&mut self, guid: u32, cue: &str, found: &KeySounds, at: Vec3) {
+        let loops = object_cue_loops(found, cue);
+        let layers = found.layers.as_ref().filter(|_| loops.is_some());
+        let parts: Vec<(&KeySounds, f32, bool)> = match layers {
+            Some(l) => l
+                .iter()
+                .map(|l| (&l.sounds, l.start, l.sounds.plays_on()))
+                .collect(),
+            None => vec![(found, 0.0, loops.is_some())],
+        };
+        let mut started = ObjectVoices {
+            voices: Vec::new(),
+            levels: Vec::new(),
+            loops,
+        };
+        for (sounds, wait, looping) in parts {
+            let pick = self.random();
+            let Some(buffer) = sounds.start(pick).cloned() else {
+                continue;
+            };
+            let (gain, pitch) = sounds.started(self.random(), self.random());
+            let falloff = sounds.falloff.unwrap_or_default();
+            let play = Play {
+                pitch,
+                looping,
+                wait,
+                falloff,
+                ..Play::at(buffer, at).gain(gain)
+            };
+            started.voices.push(self.out.with(|m| m.play(play)));
+            started.levels.push((gain, falloff));
         }
-        let voice = self.out.with(|m| m.play(play));
-        self.on_objects.insert((guid, key), Some(voice));
+        if !started.voices.is_empty() {
+            self.on_objects.insert(
+                (guid, m2_assets::name_hash(cue)),
+                OnObject::Playing(started),
+            );
+        }
     }
 
     /// Moves each sound playing on an object to where `at` says it is;
@@ -2289,48 +2374,110 @@ impl GameAudio {
     /// in the frame's list of objects, and stops them all
     /// (0x82366C28(emitter, 0, 0, 1)) when its object isn't in that list
     /// (destroyed, or streamed out). Those whose cue was not read
-    /// when cued start once it is.
+    /// when cued start once it is, as they would have then.
     pub fn follow_objects(&mut self, at: impl Fn(u32) -> Option<Vec3>) {
-        let waiting: Vec<(u32, u32)> = self
+        let read: Vec<(u32, u32, String)> = self
             .on_objects
             .iter()
-            .filter(|(k, v)| v.is_none() && self.keys.contains_key(&k.1))
-            .map(|(k, _)| *k)
+            .filter_map(|(k, v)| match v {
+                OnObject::Waiting(cue) if self.keys.contains_key(&k.1) => {
+                    Some((k.0, k.1, cue.clone()))
+                }
+                _ => None,
+            })
             .collect();
-        for (guid, key) in waiting {
+        for (guid, key, cue) in read {
             self.on_objects.remove(&(guid, key));
-            if let (Some(Some(found)), Some(place)) = (self.keys.get(&key).cloned(), at(guid))
-                && let Some(buffer) = found.start(self.random()).cloned()
-            {
-                let (gain, pitch) = found.started(self.random(), self.random());
-                let mut play = Play {
-                    pitch,
-                    ..Play::at(buffer, place).gain(gain)
-                };
-                if let Some(f) = found.falloff {
-                    play = play.falloff(f);
-                }
-                if found.looped == Some(true) {
-                    play = play.looped();
-                }
-                let voice = self.out.with(|m| m.play(play));
-                self.on_objects.insert((guid, key), Some(voice));
+            match (self.keys.get(&key).cloned().flatten(), at(guid)) {
+                (Some(found), Some(place)) => self.start_on_object(guid, &cue, &found, place),
+                (None, _) => eprintln!("object sound: {cue}: nothing found for it, silent"),
+                (_, None) => {}
             }
         }
-        let playing: Vec<((u32, u32), VoiceId)> = self
-            .on_objects
-            .iter()
-            .filter_map(|(k, v)| Some((*k, (*v)?)))
-            .collect();
-        for (k, voice) in playing {
-            match at(k.0) {
-                Some(p) => self.out.with(|m| m.set_position(voice, p)),
-                None => {
-                    self.out.with(|m| m.stop(voice));
-                    self.on_objects.remove(&k);
+        let out = &self.out;
+        self.on_objects.retain(|k, v| {
+            let OnObject::Playing(playing) = v else {
+                return true;
+            };
+            let place = at(k.0);
+            out.with(|m| {
+                for &voice in &playing.voices {
+                    match place {
+                        Some(p) => m.set_position(voice, p),
+                        None => m.stop(voice),
+                    }
                 }
+            });
+            place.is_some()
+        });
+        self.log_alarms(at);
+    }
+
+    /// An alarm was raised: its line is logged once its cue is read
+    /// ([`AlarmRaised::line`]).
+    pub fn alarm_raised(&mut self, raised: AlarmRaised) {
+        self.alarms_raised.push(raised);
+    }
+
+    /// Logs the alarms raised whose cues are read (or never will be).
+    fn log_alarms(&mut self, at: impl Fn(u32) -> Option<Vec3>) {
+        for raised in std::mem::take(&mut self.alarms_raised) {
+            let on = raised
+                .cue()
+                .map(|(guid, cue)| (guid, m2_assets::name_hash(cue)));
+            if on.is_some_and(|k| matches!(self.on_objects.get(&k), Some(OnObject::Waiting(_)))) {
+                self.alarms_raised.push(raised);
+                continue;
             }
+            let ear = self.out.with(|m| m.listener());
+            let heard = on.map(|k| match self.on_objects.get(&k) {
+                Some(OnObject::Playing(p)) => {
+                    let away = at(k.0).map_or(0.0, |a| a.distance(ear));
+                    self.siren_text(p, away)
+                }
+                _ if self.keys.get(&k.1).is_some_and(Option::is_none) => {
+                    "nothing found for it, silent".to_owned()
+                }
+                _ => "not started".to_owned(),
+            });
+            eprintln!("{}", raised.line(ear, heard.as_deref()));
         }
+    }
+
+    /// How a siren `away` metres from the listener is heard, for the log.
+    fn siren_text(&self, siren: &ObjectVoices, away: f32) -> String {
+        let loops = siren.loops.map_or_else(
+            || "plays once".to_owned(),
+            |l| format!("loops ({})", l.text()),
+        );
+        let Some((level, gain, falloff)) = siren.level_at(away) else {
+            return loops;
+        };
+        let (category, playing, heard) = self.out.with(|m| {
+            (
+                m.level(Category::World) * m.volume(Category::World),
+                siren.voices.iter().any(|&v| m.is_playing(v)),
+                siren.voices.iter().any(|&v| m.is_heard(v)),
+            )
+        });
+        format!(
+            "{loops}, volume {:.3} at her position (level {gain:.3}, x{:.3} for {away:.1} m on \
+             {:.0} to {:.0} m{}, x{category:.2} world sounds){}",
+            level * category,
+            falloff.gain(away),
+            falloff.near,
+            falloff.far,
+            if falloff.exponent.is_some() {
+                ""
+            } else {
+                " (default)"
+            },
+            match (playing, heard) {
+                (_, true) => "",
+                (true, _) => ", waiting: too faint yet or no free wave",
+                _ => ", refused: too faint or no free wave",
+            },
+        )
     }
 
     /// Stops interface sound `cue` if it plays (`Sound.StopSound`).
@@ -5019,14 +5166,103 @@ mod tests {
             ..Default::default()
         };
         // Its cue list entry says, whatever the name.
-        assert!(object_cue_loops(
-            &cue(Some(true)),
-            "wpn_bomb_timer_01_armed"
-        ));
-        assert!(!object_cue_loops(&cue(Some(false)), "sfx_alarm_lp"));
-        // No entry: the name.
-        assert!(object_cue_loops(&cue(None), "sfx_alarm_lp"));
-        assert!(!object_cue_loops(&cue(None), "wpn_bomb_timer_01_armed"));
+        let once = "wpn_bomb_timer_01_armed";
+        assert_eq!(
+            object_cue_loops(&cue(Some(true)), once),
+            Some(LoopSaid::CueList)
+        );
+        assert_eq!(object_cue_loops(&cue(Some(false)), "sfx_alarm_lp"), None);
+        // No entry: its record, else the name.
+        assert_eq!(
+            object_cue_loops(&cue(None), "sfx_alarm_lp"),
+            Some(LoopSaid::Name)
+        );
+        assert_eq!(object_cue_loops(&cue(None), once), None);
+        let on = KeySounds {
+            layers: Some(Arc::new(Vec::new())),
+            ..cue(None)
+        };
+        assert_eq!(object_cue_loops(&on, once), Some(LoopSaid::Record));
+    }
+
+    /// A siren cued before its cue was read, out of earshot, loops once it
+    /// is read and is heard as she comes near. Before, it was started to
+    /// play once, was refused as too faint, and never came.
+    #[test]
+    fn a_siren_read_late_loops_and_is_heard_on_coming_near() {
+        const TOWER: u32 = 0x5150;
+        let at = Vec3::new(0.0, 0.0, 400.0);
+        for (cue, looped) in [("made_up_siren", Some(true)), ("made_up_siren_lp", None)] {
+            let key = name_hash(cue);
+            let mut audio = audio_with_key(key);
+            let mut found = KeySounds::clone(audio.keys[&key].as_ref().unwrap());
+            found.looped = looped;
+            audio.keys.insert(key, Some(Arc::new(found)));
+            audio
+                .on_objects
+                .insert((TOWER, key), OnObject::Waiting(cue.into()));
+            audio.follow_objects(|_| Some(at));
+            let Some(OnObject::Playing(p)) = audio.on_objects.get(&(TOWER, key)).cloned() else {
+                panic!("not started");
+            };
+            assert!(p.loops.is_some());
+            let mut out = vec![0.0; 9600];
+            audio.out.with(|m| {
+                assert!(m.is_playing(p.voices[0]) && !m.is_heard(p.voices[0]));
+                m.set_listener(at, Vec3::Z);
+                // Past the sound's tenth of a second, twice over.
+                for _ in 0..3 {
+                    m.mix(&mut out);
+                }
+                assert!(m.is_heard(p.voices[0]));
+            });
+            audio.object_sound(TOWER, cue, at, true);
+            assert!(!audio.out.with(|m| m.is_playing(p.voices[0])));
+        }
+    }
+
+    /// A mix that plays on sounds a voice a track, all stopped together.
+    #[test]
+    fn a_siren_of_two_tracks_is_two_voices_stopped_as_one() {
+        let cue = "made_up_siren";
+        let key = name_hash(cue);
+        let mut audio = audio_with_key(key);
+        let one = KeySounds::clone(audio.keys[&key].as_ref().unwrap());
+        let layer = |start| m2_engine::audio::Layer {
+            start,
+            sounds: one.clone(),
+        };
+        let mix = KeySounds {
+            looped: Some(true),
+            layers: Some(Arc::new(vec![layer(0.0), layer(0.5)])),
+            ..one.clone()
+        };
+        audio.keys.insert(key, Some(Arc::new(mix)));
+        audio.object_sound(7, cue, Vec3::Z, false);
+        assert_eq!(audio.out.with(|m| m.voice_count()), 2);
+        audio.object_sound(7, cue, Vec3::Z, true);
+        assert_eq!(audio.out.with(|m| m.voice_count()), 0);
+    }
+
+    #[test]
+    fn a_sirens_log_text_gives_its_level_where_she_stands() {
+        let audio = GameAudio::silent(None);
+        let siren = |loops| ObjectVoices {
+            voices: Vec::new(),
+            levels: vec![(0.8, Falloff::of_record(10.0, 110.0, 1.0).unwrap())],
+            loops,
+        };
+        assert_eq!(
+            audio.siren_text(&siren(Some(LoopSaid::CueList)), 60.0),
+            "loops (its cue list entry says so), volume 0.400 at her position (level 0.800, \
+             x0.500 for 60.0 m on 10 to 110 m, x1.00 world sounds), refused: too faint or no \
+             free wave"
+        );
+        assert!(
+            audio
+                .siren_text(&siren(None), 200.0)
+                .starts_with("plays once, volume 0.000 ")
+        );
     }
 
     /// The grenade's blast as the data has it: set `701d113d`, whose
