@@ -896,19 +896,33 @@ impl Inertia3 {
 /// The line-up (+0x640) and the return inside the limits are
 /// [`TankView`]'s.
 ///
+/// While A or X is held the handler puts both eased inputs to 0 every frame
+/// ([`TankLook::line_up`]), so a look gets no further than what one frame
+/// eases in: at the 360's 30 frames a second enough to end the line-up
+/// ([`TANK_LOOK_HELD`]) and turn the view slowly, above 60 it would not be.
+/// So the update after a drop eases for at least [`TANK_FRAME`]
+/// (**inferred**: that the camera is updated once a frame at that rate).
+///
 /// **Inferred**: the pitch's sign (the stick's up looks up, as on foot).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct TankLook {
     pub yaw: Inertia3,
     pub pitch: Inertia3,
+    /// Its inputs were just put to 0 ([`TankLook::line_up`]).
+    dropped: bool,
 }
 
 impl TankLook {
     /// A step of `dt` seconds with the stick at `stick` (after
     /// [`stick`]): the yaw turned and the pitch moved, radians.
     pub fn step(&mut self, stick: [f32; 2], t: &TankLookTuning, dt: f32) -> (f32, f32) {
-        self.yaw.step(stick[0], &t.keep, dt);
-        self.pitch.step(stick[1], &t.keep, dt);
+        let ease = if std::mem::take(&mut self.dropped) {
+            dt.max(TANK_FRAME)
+        } else {
+            dt
+        };
+        self.yaw.step(stick[0], &t.keep, ease);
+        self.pitch.step(stick[1], &t.keep, ease);
         (
             t.yaw_speed * self.yaw.value * dt * TANK_RATE_SCALE,
             t.pitch_speed * self.pitch.value * dt * TANK_RATE_SCALE,
@@ -920,13 +934,18 @@ impl TankLook {
     pub fn line_up(&mut self) {
         self.yaw.value = 0.0;
         self.pitch.value = 0.0;
+        self.dropped = true;
     }
 }
 
+/// The 360's frame, seconds: its game step at 30 Hz, as
+/// [`crate::physics::HOLD_STEP`].
+pub const TANK_FRAME: f32 = crate::physics::HOLD_STEP;
+
 /// The tank camera's handler lines the view up on the drive axis (message
-/// 0x35924710, the A/X axis `TankInputCtl_PostPadInput` 0x82430CD8 posts)
-/// when its square is at least this (0x820B7A44), and on a camera reset
-/// (0xAA535A9F, 0x5D4C76BF) always (0x824C8AD0).
+/// 0x35924710, the A/X axis `TankInputCtl_PostPadInput` 0x82430CD8 posts;
+/// the left stick, which drives as well, is not in it) when its square is at
+/// least this (0x820B7A44), and on a camera reset (0xAA535A9F, 0x5D4C76BF) always (0x824C8AD0).
 pub const TANK_DRIVE_HELD: f32 = 1e-4;
 /// Either eased look input squared over this ends a line-up
 /// (0x820B7AE0, in 0x824C86E0).
@@ -942,8 +961,8 @@ pub const TANK_RETURN_KEEP: f32 = 0.99;
 /// [`TankLook::step`]).
 ///
 /// From the 360 code:
-/// - **Line-up** (+0x640, set by the handler 0x824C8AD0 while she drives
-///   or on a camera reset, cleared on activation 0x824C8638): unless
+/// - **Line-up** (+0x640, set by the handler 0x824C8AD0 while A or X is
+///   held or on a camera reset, cleared on activation 0x824C8638): unless
 ///   either eased look input squared is over [`TANK_LOOK_HELD`] (which
 ///   ends it), the yaw eases the short way round to the hull's heading
 ///   and the pitch to `DefaultPitch` (+0x654), each keeping
@@ -988,7 +1007,8 @@ impl TankView {
     /// along a yaw given by `hull_pitch`. Returns the new yaw and pitch,
     /// and whether the pitch is at or past a limit (its eased input goes
     /// to 0). With no stick (a mouse) any turn ends a line-up and the
-    /// pitch is held to its limits (inferred: the PC's mouse).
+    /// pitch is held to its limits (invented: the 360 has no mouse, and
+    /// what the PC's does is unknown).
     pub fn step(
         &mut self,
         yaw: f32,
@@ -1209,15 +1229,14 @@ impl HeliLookTuning {
 ///
 /// From the 360 code: its handler (0x824C2480) takes the look-pitch
 /// input only (the stick's y after [`stick`], +0x600); the stick's x
-/// turns nothing, the camera's yaw following the helicopter's (`YawLag`).
+/// does not turn the camera. It turns the helicopter (its pad handler
+/// 0x824307C0), and the camera's yaw follows that ([`HeliFollow`]).
 /// Within `PitchLimitCushion` of a limit, an input pushing toward it is
 /// scaled down by the distance left over the cushion; the input is then
 /// eased through [`Inertia3`] and the pitch (+0x604, positive down) moves
 /// by `-PitchSpeed` times it times the time, held to `MinPitch` ..
-/// `MaxPitch`: no curve.
-///
-/// **Not ported**: the yaw's lag behind the helicopter (`YawLag`) and the
-/// roll and pitch amplitudes and lags (`RollAmp`, `PitchAmp`...).
+/// `MaxPitch`: no curve. The yaw's lag (`YawLag`) and the roll and pitch
+/// amplitudes and lags are [`HeliFollow`]'s.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct HeliLook {
     pub pitch: Inertia3,
@@ -2017,6 +2036,27 @@ mod tests {
         assert_eq!(preset(0.0, PITCH), PRESETS[0][PITCH]);
         assert_eq!(preset(1.0, YAW), PRESETS[2][YAW]);
         assert!((preset(0.75, YAW).base - 1.5).abs() < 1e-6);
+    }
+
+    // 0x824C8AD0 with A held, every frame: the eased input is what one of
+    // the 360's 30 frames a second eases in, however often it is stepped.
+    #[test]
+    fn a_tank_look_dropped_every_frame_still_ends_the_line_up() {
+        let t = TankLookTuning {
+            yaw_speed: 0.1,
+            pitch_speed: 0.1,
+            keep: [0.975, 0.9, 0.8],
+        };
+        for rate in [30.0, 60.0, 144.0, 240.0] {
+            let mut c = TankLook::default();
+            for _ in 0..10 {
+                c.line_up();
+                c.step([1.0, 0.0], &t, 1.0 / rate);
+                let v = c.yaw.value;
+                assert!((v - 0.19).abs() < 1e-3, "{rate}: {v}");
+                assert!(v * v > TANK_LOOK_HELD);
+            }
+        }
     }
 
     #[test]

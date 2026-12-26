@@ -233,6 +233,9 @@ pub struct Game {
     props_up: bool,
     /// The driver's throttle last tick, -1 (reverse) to 1.
     pub throttle: f32,
+    /// The drive axis a tank's camera heard of last tick, not the left stick's
+    /// ([`crate::drive_controls::Asked::camera_drive`]).
+    pub camera_drive: crate::drive_controls::CameraDrive,
     /// Her steering last tick, -1 to 1, positive to the left (the
     /// seated driver's pose follows it: [`crate::hijack`]).
     pub steer: f32,
@@ -716,6 +719,7 @@ impl Game {
             placements: 0,
             props_up: false,
             throttle: 0.0,
+            camera_drive: Default::default(),
             steer: 0.0,
             halts: crate::halt::Halts::default(),
             held_fx_wait: 0.0,
@@ -2087,6 +2091,7 @@ impl Game {
                     .and_then(|i| scene.vehicles.get(i))
                     .and_then(|v| v.id.map(|id| (id, v)));
                 self.throttle = 0.0;
+                self.camera_drive = Default::default();
                 let was_honking = std::mem::take(&mut self.honking);
                 // In a gunner's or passenger's seat (any but the driver's
                 // armed seat 0) nobody drives: its inputs are cleared, as
@@ -2108,33 +2113,20 @@ impl Game {
                     if physics.set_driver(id, Some(m2_engine::Driver::Player)) {
                         eprintln!("ai handling: {id:?} back on its own handling");
                     }
-                    self.throttle = intent.movement.y;
-                    // A helicopter flies as the 360 code's pad maps it
-                    // (0x824307C0): the movement stick, seen from the camera,
-                    // turned into its own ahead and across (its forward and
-                    // strafe), and its turn from the camera's turn (the right
-                    // stick's across there; here the mouse's turn this frame
-                    // over the helicopter's fastest turn, inferred for a
-                    // mouse).
-                    let heli = v.spec.tuning.flight.filter(|_| v.spec.is_helicopter());
-                    let (ahead, across, steer) = match (heli, physics.vehicle_transform(id)) {
-                        (Some(f), Some(at)) => {
-                            let (ahead, across) = heli_sticks(intent.movement, player.yaw, at);
-                            let turn = intent.look.x / dt.max(1e-3) / f.yaw.max(1e-3);
-                            (ahead, across, turn.clamp(-1.0, 1.0))
-                        }
-                        _ => match intent.pedals.filter(|_| v.spec.tracked) {
-                            // A tank from the pad or keys (0x82430CD8).
-                            Some([along, pedals]) => {
-                                let (ahead, across) =
-                                    crate::tank_pad::drive(intent.movement.x, along, pedals);
-                                self.throttle = ahead;
-                                (ahead, across, -across)
-                            }
-                            None => (intent.movement.y, intent.movement.x, -intent.movement.x),
-                        },
-                    };
-                    if heli.is_some() {
+                    // What her controls ask of it, as the 360's pad
+                    // handlers map them ([`crate::drive_controls`]).
+                    let flight = v.spec.tuning.flight.filter(|_| v.spec.is_helicopter());
+                    let heli = flight.zip(physics.vehicle_transform(id));
+                    let crate::drive_controls::Asked {
+                        ahead,
+                        across,
+                        steer,
+                        throttle,
+                        camera_drive,
+                    } = crate::drive_controls::asked(&intent, heli, v.spec.tracked, player.yaw, dt);
+                    self.throttle = throttle;
+                    self.camera_drive = camera_drive;
+                    if flight.is_some() {
                         physics.strafe(id, across);
                         // Her winch's one button (0x824307C0), the
                         // secondary weapon's switch: `[Tutorial.Winch]`,
@@ -2214,13 +2206,7 @@ impl Game {
                             rig.pitch_range = (low + base_pitch, high + base_pitch);
                         }
                         let velocity = physics.vehicle_velocity(id);
-                        let tank = crate::player::ChaseDrive {
-                            drive: self.throttle,
-                            stick: intent.tank_stick,
-                            reset: intent.camera_reset,
-                            view_switch: intent.view_switch,
-                            look_back: intent.look_back,
-                        };
+                        let tank = crate::player::ChaseDrive::of(&intent, self.camera_drive);
                         player.chase(at, rig, intent.look, velocity, tank, dt);
                         if let Some((t, (base_yaw, _))) = camera {
                             player.yaw =
