@@ -702,7 +702,12 @@ impl Pad {
             .table
             .map_or(Some(Button::LeftStick), |t| t.sprint())
             .filter(|b| b.held(&s) && !b.held(&self.last));
-        let active = s != PadState::default();
+        // A resting stick's raw axes are seldom quite 0: not a use of it.
+        let used = PadState {
+            left_raw: [0.0; 2],
+            ..s
+        };
+        let active = used != PadState::default();
         if active && !input.pad() {
             input.set_pad(true);
         }
@@ -724,6 +729,8 @@ impl Pad {
         input.pad_pedals = f32::from(drives(Action::MoveForward) - drives(Action::MoveBack));
         input.heli_turn = 0.0;
         input.set_tank_stick(None);
+        input.car_steer =
+            (mode == Mode::Car).then(|| crate::car_pad::steer(s.left_raw[0], s.left_raw[1]));
         // Sprint: L3 latches it on foot, until the stick rests.
         let [lx, ly] = s.left;
         let tilt = lx.hypot(ly);
@@ -1067,6 +1074,10 @@ impl Events {
             buttons,
             left: stick(axis::X, axis::Y, LEFT_DEAD_ZONE),
             right: stick(axis::Z, axis::RZ, RIGHT_DEAD_ZONE),
+            left_raw: [
+                f32::from(raw(a(axis::X))) / 32767.0,
+                f32::from(raw(-a(axis::Y))) / 32767.0,
+            ],
             right_raw: [
                 f32::from(raw(a(axis::Z))) / 32767.0,
                 f32::from(raw(-a(axis::RZ))) / 32767.0,
@@ -1232,6 +1243,19 @@ mod tests {
         pad.feed(&mut input, PadState::default(), Mode::Car, 0.016);
         pad.feed(&mut input, press(xb::X), Mode::Car, 0.016);
         assert!(input.held(Action::MoveBack));
+    }
+
+    #[test]
+    fn a_resting_sticks_drift_is_not_a_use_of_the_pad() {
+        let mut pad = Pad::default();
+        let mut input = Input::default();
+        let drift = PadState {
+            left_raw: [0.03, -0.02],
+            ..PadState::default()
+        };
+        pad.feed(&mut input, drift, Mode::Car, 0.016);
+        assert!(!input.pad());
+        assert_eq!(input.steering(), Some(0.0));
     }
 
     #[test]

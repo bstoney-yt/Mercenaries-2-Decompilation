@@ -282,6 +282,8 @@ impl Touch {
                     let len = x.hypot(y);
                     let scale = if len > 1.0 { 1.0 / len } else { 1.0 };
                     s.left = [x * scale, y * scale];
+                    // A car steers by the raw stick ([`crate::car_pad`]).
+                    s.left_raw = s.left;
                 }
                 Role::Stick { .. } | Role::Look => {}
             }
@@ -318,6 +320,7 @@ pub fn merge(s: PadState, t: PadState) -> PadState {
         buttons: s.buttons | t.buttons,
         left: bigger(s.left, t.left),
         right: bigger(s.right, t.right),
+        left_raw: bigger(s.left_raw, t.left_raw),
         right_raw: bigger(s.right_raw, t.right_raw),
         left_trigger: s.left_trigger.max(t.left_trigger),
         right_trigger: s.right_trigger.max(t.right_trigger),
@@ -475,6 +478,10 @@ mod tests {
         t.moved(7, [360.0, 580.0]);
         let [x, y] = t.state().left;
         assert!(y > 0.8 && x > 0.4 && x.hypot(y) <= 1.0 + 1e-6, "{x} {y}");
+        // The raw stick too, which steers a car.
+        t.moved(7, [600.0, 700.0]);
+        let s = merge(PadState::default(), t.state());
+        assert!(crate::car_pad::steer(s.left_raw[0], s.left_raw[1]) > 0.999);
     }
 
     #[test]

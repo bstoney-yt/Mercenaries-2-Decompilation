@@ -2105,6 +2105,7 @@ impl Game {
                     && gunner
                 {
                     physics.set_driver(id, None);
+                    physics.set_player_aboard(id, true);
                     physics.drive(id, driverless_controls());
                     physics.strafe(id, 0.0);
                     physics.fly(id, 0.0);
@@ -2116,6 +2117,7 @@ impl Game {
                     if physics.set_driver(id, Some(m2_engine::Driver::Player)) {
                         eprintln!("ai handling: {id:?} back on its own handling");
                     }
+                    physics.set_player_aboard(id, true);
                     // What her controls ask of it, as the 360's pad
                     // handlers map them ([`crate::drive_controls`]).
                     let flight = v.spec.tuning.flight.filter(|_| v.spec.is_helicopter());
@@ -2126,7 +2128,13 @@ impl Game {
                         steer,
                         throttle,
                         camera_drive,
-                    } = crate::drive_controls::asked(&intent, heli, v.spec.tracked, player.yaw, dt);
+                    } = crate::drive_controls::asked(
+                        &intent,
+                        heli,
+                        crate::drive_controls::Kind::of(&v.spec),
+                        player.yaw,
+                        dt,
+                    );
                     self.throttle = throttle;
                     self.camera_drive = camera_drive;
                     if flight.is_some() {
@@ -2654,6 +2662,7 @@ impl Game {
                 // is let go.
                 if driven != Some(i) {
                     world.physics.set_driver(id, None);
+                    world.physics.set_player_aboard(id, false);
                     world.physics.drive(id, driverless_controls());
                     world.physics.fly(id, 0.0);
                 }

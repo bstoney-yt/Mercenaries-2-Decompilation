@@ -22,7 +22,8 @@ pub struct BikeLog {
 /// One moment of a ride. Right is positive throughout.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct Moment {
-    /// The steering asked for, -1..=1.
+    /// The steering asked for, -1..=1, as the pad's handler posts it: the
+    /// physics shapes it once more ([`m2_engine::tuning::PlayerCar::steering`]).
     asked: f32,
     /// The left stick's part of it; the rest is the keys'.
     stick: f32,
@@ -130,12 +131,13 @@ impl BikeLog {
 fn data_line(spec: &VehicleSpec, ai: bool) -> String {
     let t = &spec.tuning;
     format!(
-        "bike data: {}: on the {} handling, {:?}, {:?}, {:?}, top {:?} m/s, wheels at {:?}",
+        "bike data: {}: on the {} handling, {:?}, {:?}, {:?}, {:?}, top {:?} m/s, wheels at {:?}",
         spec.label,
         if ai { "AI" } else { "player's" },
         t.handling,
         t.tyres,
         t.bike,
+        t.player_car,
         t.max_speed,
         (spec.ground_wheels().iter())
             .map(|w| (w.centre.z, w.steers))
@@ -152,26 +154,38 @@ mod tests {
     use crate::player::Intent;
     use m2_sys::xinput::PadState;
 
-    /// The stick's across reaches the steering as it is pushed, with no
-    /// curve of its own; a key asks for the whole of it at once.
+    /// The stick's across reaches a car's steering as the original's pad
+    /// handler gives it ([`crate::car_pad`]), a boat's as it is pushed; a
+    /// key asks for the whole of it at once.
     #[test]
-    fn the_stick_steers_in_proportion_and_a_key_steers_fully() {
+    fn the_stick_steers_as_the_pad_handler_has_it_and_a_key_steers_fully() {
+        use crate::drive_controls::{Kind, asked};
+        let steer = |i: &Intent, kind| -asked(i, None, kind, 0.0, 0.016).steer;
         let config = CameraConfig::default();
         for push in [-1.0f32, -0.5, -0.1, 0.0, 0.1, 0.25, 0.5, 1.0] {
             let (mut pad, mut input) = (Pad::default(), Input::default());
             let s = PadState {
                 left: [push, 0.0],
+                left_raw: [push, 0.0],
                 ..PadState::default()
             };
             pad.feed(&mut input, s, Mode::Car, 0.016);
             let i = Intent::from_input(&mut input, &config, false);
-            assert_eq!((i.movement.x, i.steer_stick), (push, push));
+            let car = crate::car_pad::steer(push, 0.0);
+            assert_eq!((i.car_steer, i.steer_stick), (Some(car), car));
+            assert_eq!((steer(&i, Kind::Car), steer(&i, Kind::Boat)), (car, push));
         }
         for (key, way) in [(Action::MoveLeft, -1.0), (Action::MoveRight, 1.0)] {
-            let mut input = Input::default();
-            input.button(key, true);
-            let i = Intent::from_input(&mut input, &config, false);
-            assert_eq!((i.movement.x, i.steer_stick), (way, 0.0));
+            // With a pad there or not.
+            for pad in [false, true] {
+                let mut input = Input::default();
+                if pad {
+                    Pad::default().feed(&mut input, PadState::default(), Mode::Car, 0.016);
+                }
+                input.button(key, true);
+                let i = Intent::from_input(&mut input, &config, false);
+                assert_eq!((steer(&i, Kind::Car), i.steer_stick), (way, 0.0));
+            }
         }
     }
 

@@ -64,6 +64,7 @@ mod cache;
 mod camera;
 mod camera_check;
 mod camera_log;
+mod car_pad;
 mod carry_check;
 mod cheats;
 mod combat;
@@ -21180,7 +21181,8 @@ fn prop_bodies_check(
             .and_then(|w| w.physics.vehicle_transform(car))
             .map_or(0.0, |t| steer_at(t, at));
         let intent = Intent {
-            movement: Vec2::new(steer, throttle),
+            // Her car shapes the stick; this steering is meant as it is.
+            movement: Vec2::new(m2_engine::tuning::PlayerCar::push_for(steer), throttle),
             ..Intent::default()
         };
         // Each quarter second: where it is and what its body touches
