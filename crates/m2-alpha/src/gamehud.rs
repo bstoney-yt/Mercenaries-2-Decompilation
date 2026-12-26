@@ -8095,7 +8095,11 @@ mod tests {
         for chunk in [b"INDX", b"DATA", b"CSUM", b"ASET", b"PTHS"] {
             wad.extend([*chunk, end, zero].concat());
         }
-        let path = std::env::temp_dir().join(format!("m2-empty-{}.wad", std::process::id()));
+        // A file of its own: these tests run at once, and one read the file
+        // another had just emptied to write it again.
+        static MADE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let nth = MADE.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("m2-empty-{}-{nth}.wad", std::process::id()));
         std::fs::write(&path, wad).unwrap();
         let open = || AssetSource::new(BufReader::new(File::open(&path).unwrap())).unwrap();
         let data = m2_game::mission::GameData::default();
