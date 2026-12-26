@@ -636,8 +636,9 @@ run; up/down through it, left/right a setting, Enter): resume, save,
 options (game, video, audio, controls) and quit. Video's Resolution and
 Refresh Rate step through the monitor's modes; a rate is fullscreen at
 that mode (exclusive; the monitor's own mode keeps the fullscreen kind in
-use), Windowed a window of that size. Its kept settings go to the
-settings file. The alpha's own settings (hero, field of view, mouse,
+use), Windowed a window of that size. Fullscreen, the world is drawn at the
+resolution chosen even where the screen keeps its own size, and the menu
+says when one can't be had. Its kept settings go to the settings file. The alpha's own settings (hero, field of view, mouse,
 vsync, quit to desktop) fold in the top right. Escape closes it.
 An Xbox pad (One, Series or 360) plays as the game's own layout has it:
 left stick move (L3 sprint), right stick look, A jump, B melee, X reload,

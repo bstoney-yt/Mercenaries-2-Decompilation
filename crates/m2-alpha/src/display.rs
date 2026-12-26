@@ -23,9 +23,20 @@
 //! or, at the monitor's own size and rate, the fullscreen kind in use
 //! (borderless from a window).
 //!
+//! The window system may take a mode and leave the window at its size, as
+//! XWayland did in play (issue 1750: 1280 x 720 kept, the picture still
+//! 1920 x 1200). The surface always has the window's size, so in exclusive
+//! the size of the mode taken is also the world's drawing size
+//! ([`Display::picture`]), stretched to whatever window comes. Where a size can't be had (one
+//! larger than the screen kept, or a window the system sizes itself), the
+//! menus say so ([`Display::note`]), and the log says what was asked for and
+//! what came ([`Display::settled`]).
+//!
 //! All of it is invented: the game's executable, which did this on the
 //! PC, isn't read; the movie only shows the texts it is given (see
 //! [`crate::pause`]).
+
+use std::time::{Duration, Instant};
 
 use winit::dpi::PhysicalSize;
 use winit::monitor::{MonitorHandle, VideoModeHandle};
@@ -148,6 +159,47 @@ fn pick(offers: &[Offer], want: (u32, u32, u32), own: (u32, u32, u32)) -> Option
     best(&|o| (o.width, o.height, o.hz) == own, &|o| (0, o.depth)).map(|i| (i, Found::Own))
 }
 
+/// The size of the mode [`pick`] took of `offers`, which the world is drawn
+/// at: not the size asked for, where the monitor doesn't offer it. `None`:
+/// no mode taken (borderless), the window's own size.
+fn picture_of(offers: &[Offer], picked: Option<(usize, Found)>) -> Option<(u32, u32)> {
+    picked.map(|(i, _)| (offers[i].width, offers[i].height))
+}
+
+/// What was asked of the window.
+#[derive(Clone, Debug, Default)]
+pub struct Put {
+    /// It in words, for the log.
+    pub how: String,
+    /// Exclusive's size, as taken ([`picture_of`]).
+    picture: Option<(u32, u32)>,
+    /// A window's size.
+    window: Option<(u32, u32)>,
+}
+
+impl Put {
+    fn new(how: impl Into<String>) -> Self {
+        Self {
+            how: how.into(),
+            ..Self::default()
+        }
+    }
+}
+
+/// The monitor to open the window on: the primary. winit's X11 gives a
+/// stand-in that lists no modes where none is marked primary, which a kept
+/// exclusive mode can't be found on: the first real one, then.
+pub fn first_monitor(event_loop: &winit::event_loop::ActiveEventLoop) -> Option<MonitorHandle> {
+    let primary = event_loop.primary_monitor()?;
+    if primary.video_modes().next().is_some() {
+        return Some(primary);
+    }
+    let real = event_loop
+        .available_monitors()
+        .find(|m| m.video_modes().next().is_some());
+    Some(real.unwrap_or(primary))
+}
+
 /// The monitor's own mode: its size and rate now.
 fn own_mode(m: &MonitorHandle) -> (u32, u32, u32) {
     let s = m.size();
@@ -155,24 +207,24 @@ fn own_mode(m: &MonitorHandle) -> (u32, u32, u32) {
 }
 
 /// The fullscreen `mode` asks for on `monitor` (exclusive at `size` and
-/// `rate`, see [`pick`]), `None` windowed; and what it is, for the log.
+/// `rate`, see [`pick`]), `None` windowed; and what it is.
 pub fn fullscreen_for(
     monitor: Option<MonitorHandle>,
     mode: DisplayMode,
     size: (u32, u32),
     rate: u32,
-) -> (Option<Fullscreen>, String) {
+) -> (Option<Fullscreen>, Put) {
     match mode {
-        DisplayMode::Windowed => (None, "windowed".into()),
+        DisplayMode::Windowed => (None, Put::new("windowed")),
         DisplayMode::Borderless => (
             Some(Fullscreen::Borderless(monitor)),
-            "borderless fullscreen at the monitor's own mode".into(),
+            Put::new("borderless fullscreen at the monitor's own mode"),
         ),
         DisplayMode::Exclusive => {
             let Some(m) = monitor else {
                 return (
                     Some(Fullscreen::Borderless(None)),
-                    "borderless fullscreen (no monitor to change the mode of)".into(),
+                    Put::new("borderless fullscreen (no monitor to change the mode of)"),
                 );
             };
             let handles: Vec<VideoModeHandle> = m.video_modes().collect();
@@ -185,7 +237,9 @@ pub fn fullscreen_for(
                     depth: v.bit_depth(),
                 })
                 .collect();
-            match pick(&offers, (size.0, size.1, rate), own_mode(&m)) {
+            let picked = pick(&offers, (size.0, size.1, rate), own_mode(&m));
+            let picture = picture_of(&offers, picked);
+            match picked {
                 Some((i, found)) => {
                     let o = offers[i];
                     let how = match found {
@@ -198,15 +252,18 @@ pub fn fullscreen_for(
                     };
                     (
                         Some(Fullscreen::Exclusive(handles[i].clone())),
-                        format!(
-                            "exclusive fullscreen at {}x{} {} Hz{how}",
-                            o.width, o.height, o.hz
-                        ),
+                        Put {
+                            picture,
+                            ..Put::new(format!(
+                                "exclusive fullscreen at {}x{} {} Hz{how}",
+                                o.width, o.height, o.hz
+                            ))
+                        },
                     )
                 }
                 None => (
                     Some(Fullscreen::Borderless(Some(m))),
-                    "borderless fullscreen (the monitor lists no mode to switch to)".into(),
+                    Put::new("borderless fullscreen (the monitor lists no mode to switch to)"),
                 ),
             }
         }
@@ -222,8 +279,8 @@ pub fn mode(window: &Window) -> DisplayMode {
     }
 }
 
-/// How `window` is shown now.
-pub fn current(window: &Window) -> Video {
+/// How `window` is shown now, by its own size.
+fn current(window: &Window) -> Video {
     let size = window.inner_size();
     let fullscreen = match window.fullscreen() {
         Some(Fullscreen::Exclusive(mode)) => Some(hz(mode.refresh_rate_millihertz())),
@@ -274,39 +331,40 @@ fn mode_of_video(v: Video, own: (u32, u32, u32), now: DisplayMode) -> DisplayMod
     }
 }
 
-/// Puts `window` into the `video` a menu kept, and the settings with it;
-/// what it did, for the log. The swapchain follows the `Resized` that
-/// comes of it.
-pub fn apply(window: &Window, video: Video, config: &mut WindowConfig) -> String {
-    let monitor = window.current_monitor();
-    let own = monitor.as_ref().map_or((0, 0, 0), own_mode);
-    let mode = mode_of_video(video, own, self::mode(window));
-    let rate = video.fullscreen.unwrap_or(0);
-    config.mode = mode;
-    (config.width, config.height) = (video.width, video.height);
-    config.refresh = if mode == DisplayMode::Exclusive {
-        rate
-    } else {
-        0
-    };
-    show(window, mode, (video.width, video.height), rate).0
+/// The window, as putting a choice into it needs it: the tests stand one
+/// in that keeps its size.
+pub trait Screen {
+    /// Its size, and fullscreen's rate.
+    fn current(&self) -> Video;
+    fn shown(&self) -> Shown;
+    /// Asks for `mode` at `size` and `rate` ([`show`]); what was asked.
+    fn ask(&self, mode: DisplayMode, size: (u32, u32), rate: u32) -> Put;
+}
+
+impl Screen for Window {
+    fn current(&self) -> Video {
+        current(self)
+    }
+
+    fn shown(&self) -> Shown {
+        Shown::of(self)
+    }
+
+    fn ask(&self, mode: DisplayMode, size: (u32, u32), rate: u32) -> Put {
+        show(self, mode, size, rate)
+    }
 }
 
 /// Puts `window` into `mode` (a window of `size`, or exclusive at `size`
-/// and `rate`); what it did, for the log, and the window's size asked.
-fn show(
-    window: &Window,
-    mode: DisplayMode,
-    size: (u32, u32),
-    rate: u32,
-) -> (String, Option<(u32, u32)>) {
+/// and `rate`); what it asked for.
+fn show(window: &Window, mode: DisplayMode, size: (u32, u32), rate: u32) -> Put {
     let monitor = window.current_monitor();
-    let (full, how) = fullscreen_for(monitor.clone(), mode, size, rate);
+    let (full, put) = fullscreen_for(monitor.clone(), mode, size, rate);
     match full {
         Some(full) => {
             set_pending(None);
             window.set_fullscreen(Some(full));
-            (how, None)
+            put
         }
         None => {
             // Out of exclusive, the monitor is still at its mode, not
@@ -322,7 +380,10 @@ fn show(
             window.set_maximized(false);
             let _ = window.request_inner_size(PhysicalSize::new(size.0, size.1));
             set_pending(Some((size, 3)));
-            (format!("a {}x{} window", size.0, size.1), Some(size))
+            Put {
+                window: Some(size),
+                ..Put::new(format!("a {}x{} window", size.0, size.1))
+            }
         }
     }
 }
@@ -341,7 +402,7 @@ fn set_pending(p: Option<((u32, u32), u8)>) {
 
 /// What a window reports of itself.
 #[derive(Clone, Copy, Debug)]
-struct Shown {
+pub struct Shown {
     mode: DisplayMode,
     size: (u32, u32),
     /// The monitor's mode; `None` while the window system hasn't said which
@@ -392,9 +453,70 @@ fn late_start(shown: Shown, frames: u8) -> Option<String> {
     (shown.monitor.is_some() || frames == 0).then(|| format!("display: start: {}", shown.text()))
 }
 
-/// What F11 and Alt+Enter go back and forth between.
-#[derive(Clone, Copy, Debug)]
+/// How long the window system is given to settle before what came of a
+/// choice is said (invented: a mode change can take most of a second).
+const SETTLE: Duration = Duration::from_secs(1);
+
+/// How long the menus show [`Display::note`] (invented).
+const NOTE: Duration = Duration::from_secs(12);
+
+/// A choice asked of the window, until what came of it is said.
+#[derive(Clone, Debug)]
+struct Asked {
+    /// Who asked, for the log.
+    who: String,
+    mode: DisplayMode,
+    size: (u32, u32),
+    /// Hertz; 0 is the monitor's own.
+    rate: u32,
+    /// A menu asked, which says it if it can't be had.
+    menu: bool,
+    /// When to say what came of it.
+    due: Instant,
+}
+
+/// What a menu says of `size` asked for in `mode`, the window having come to
+/// `window` and the world being drawn at `drawn`; `None` if it was had, or
+/// needs no saying.
+fn note_for(
+    mode: DisplayMode,
+    size: (u32, u32),
+    window: (u32, u32),
+    drawn: (u32, u32),
+) -> Option<String> {
+    let text = |(w, h): (u32, u32)| format!("{w} x {h}");
+    if size == window {
+        return None;
+    }
+    let (asked, window_text) = (text(size), text(window));
+    match mode {
+        DisplayMode::Borderless => None,
+        DisplayMode::Windowed => Some(format!(
+            "A {asked} window can't be had here: the window is {window_text}, and the game is \
+             drawn at that size."
+        )),
+        DisplayMode::Exclusive if drawn == size => Some(format!(
+            "The game world is now drawn at {asked}. This display keeps the screen at \
+             {window_text}, so the picture is stretched to it."
+        )),
+        DisplayMode::Exclusive => Some(format!(
+            "{asked} can't be shown here: this display keeps the screen at {window_text}. The \
+             game world is drawn at {}.",
+            text(drawn)
+        )),
+    }
+}
+
+/// How the window is shown and drawn to: what F11 and Alt+Enter go back and
+/// forth between, the size the world is drawn at, and what was last asked.
+#[derive(Clone, Debug)]
 pub struct Display {
+    /// The size of the exclusive mode taken, which the world is drawn at
+    /// whether or not the window takes it.
+    picture: Option<(u32, u32)>,
+    asked: Option<Asked>,
+    /// What the menus say, and until when.
+    note: Option<(String, Instant)>,
     /// The window's size to come back to (its place winit keeps).
     windowed: (u32, u32),
     /// The fullscreen kind to go to from a window.
@@ -409,6 +531,9 @@ impl Display {
     pub fn new(config: &WindowConfig) -> Self {
         let size = (config.width, config.height);
         Self {
+            picture: None,
+            asked: None,
+            note: None,
             unreported: None,
             windowed: size,
             full: match config.mode {
@@ -422,12 +547,15 @@ impl Display {
         }
     }
 
-    /// The start line for the window just made, asked for `how`. Where the
+    /// The start line for the window just made, asked for `put`. Where the
     /// window doesn't know its monitor yet, [`Self::drawn`] reports again.
-    pub fn start(&mut self, window: &Window, how: &str) -> String {
-        let shown = Shown::of(window);
+    pub fn start(&mut self, screen: &impl Screen, put: &Put, config: &WindowConfig) -> String {
+        self.picture = put.picture;
+        let shown = screen.shown();
         self.unreported = shown.monitor.is_none().then_some(START_FRAMES);
-        format!("display: start {how}: {}", shown.text())
+        let size = (config.width, config.height);
+        self.expect("start", (config.mode, size, config.refresh), false);
+        format!("display: start {}: {}", put.how, shown.text())
     }
 
     /// After a frame: the start line still owed, once it can be told.
@@ -436,6 +564,110 @@ impl Display {
         let line = late_start(Shown::of(window), frames);
         self.unreported = line.is_none().then(|| frames - 1);
         line
+    }
+
+    /// The size to draw the world at, if the player chose one the window may
+    /// not have; the window's own otherwise.
+    pub fn picture(&self) -> Option<(u32, u32)> {
+        self.picture
+    }
+
+    /// How the game is shown now, for the video screens: the window's size
+    /// and rate, or the size the world is drawn at in it.
+    pub fn video(&self, screen: &impl Screen) -> Video {
+        let v = screen.current();
+        let (width, height) = m2_render::world_size((v.width, v.height), self.picture, 1.0);
+        Video { width, height, ..v }
+    }
+
+    /// Puts `screen` into the `video` a menu (`who`) kept, and the settings
+    /// with it; what it asked for, for the log. The surface follows the
+    /// window; the world takes [`Self::picture`] at the next frame.
+    pub fn apply(
+        &mut self,
+        screen: &impl Screen,
+        who: &str,
+        video: Video,
+        config: &mut WindowConfig,
+    ) -> String {
+        let shown = screen.shown();
+        let mode = mode_of_video(video, shown.monitor.unwrap_or((0, 0, 0)), shown.mode);
+        let size = (video.width, video.height);
+        let rate = match mode {
+            DisplayMode::Exclusive => video.fullscreen.unwrap_or(0),
+            _ => 0,
+        };
+        config.mode = mode;
+        (config.width, config.height) = size;
+        config.refresh = rate;
+        let put = screen.ask(mode, size, rate);
+        self.picture = put.picture;
+        self.expect(who, (mode, size, rate), true);
+        put.how
+    }
+
+    /// `asked` (mode, size, rate) was asked of the window by `who`:
+    /// [`Self::settled`] says what came of it.
+    fn expect(
+        &mut self,
+        who: &str,
+        (mode, size, rate): (DisplayMode, (u32, u32), u32),
+        menu: bool,
+    ) {
+        self.note = None;
+        self.asked = Some(Asked {
+            who: who.to_owned(),
+            mode,
+            size,
+            rate,
+            menu,
+            due: Instant::now() + SETTLE,
+        });
+    }
+
+    /// After a frame: once the window has had time to settle, the log line
+    /// that says what was asked for and what came: the window, the surface
+    /// and the images the world is drawn into.
+    pub fn settled(
+        &mut self,
+        screen: &impl Screen,
+        surface: (u32, u32),
+        world: (u32, u32),
+        now: Instant,
+    ) -> Option<String> {
+        let a = self.asked.take_if(|a| a.due <= now)?;
+        let shown = screen.shown();
+        if a.menu {
+            let drawn = m2_render::world_size(shown.size, self.picture, 1.0);
+            self.note = note_for(a.mode, a.size, shown.size, drawn).map(|n| (n, now + NOTE));
+        }
+        let rate = match (a.mode, a.rate) {
+            (DisplayMode::Exclusive, 1..) => format!(" {} Hz", a.rate),
+            (DisplayMode::Exclusive, 0) => " at the monitor's own rate".into(),
+            _ => String::new(),
+        };
+        Some(format!(
+            "display: {}: asked for {}{}{rate}; got {}, surface {}x{}, world drawn at {}x{}",
+            a.who,
+            a.mode.text(),
+            match a.mode {
+                // The monitor's own size: none was asked for.
+                DisplayMode::Borderless => String::new(),
+                _ => format!(" {}x{}", a.size.0, a.size.1),
+            },
+            shown.text(),
+            surface.0,
+            surface.1,
+            world.0,
+            world.1,
+        ))
+    }
+
+    /// What the menus have to say of the last size chosen in them, for a
+    /// while: that the screen didn't take it, and what is drawn instead.
+    pub fn note(&self, now: Instant) -> Option<&str> {
+        let (text, until) = self.note.as_ref()?;
+        (now < *until).then_some(text)
     }
 
     /// The window was resized: as a plain window (not fullscreen,
@@ -511,25 +743,255 @@ impl Display {
             DisplayMode::Borderless => (self.windowed, 0),
             DisplayMode::Exclusive => ((self.exclusive.0, self.exclusive.1), self.exclusive.2),
         };
-        let (how, _) = show(window, mode, size, rate);
+        let put = show(window, mode, size, rate);
+        self.picture = put.picture;
+        self.expect("window", (mode, put.window.unwrap_or(size), rate), false);
         config.mode = mode;
         if mode == DisplayMode::Exclusive {
             // The mode it took (a size it asked for may not be offered).
             if let Some(Fullscreen::Exclusive(m)) = window.fullscreen() {
                 (config.width, config.height) = (m.size().width, m.size().height);
                 config.refresh = hz(m.refresh_rate_millihertz());
-                return how;
+                let took = (config.width, config.height);
+                self.expect("window", (mode, took, config.refresh), false);
+                return put.how;
             }
         }
         (config.width, config.height) = size;
         config.refresh = rate;
-        how
+        put.how
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::{Cell, RefCell};
+
+    /// A mode, size and rate.
+    type Ask = (DisplayMode, (u32, u32), u32);
+
+    /// A window on a 1920 x 1200 monitor: `takes` a size asked for, or keeps
+    /// its own whatever the mode, as XWayland did in play.
+    struct Stub {
+        takes: bool,
+        /// The modes its monitor lists.
+        offers: Vec<Offer>,
+        now: Cell<Ask>,
+        asked: RefCell<Vec<Ask>>,
+    }
+
+    impl Stub {
+        fn new(takes: bool, mode: DisplayMode) -> Self {
+            Self {
+                takes,
+                offers: [(1920, 1200), (1280, 720), (2560, 1440), (1600, 900)]
+                    .map(|(w, h)| offer(w, h, 60, 32))
+                    .into(),
+                now: Cell::new((mode, (1920, 1200), 60)),
+                asked: RefCell::default(),
+            }
+        }
+    }
+
+    impl Screen for Stub {
+        fn current(&self) -> Video {
+            let (mode, (width, height), rate) = self.now.get();
+            Video {
+                width,
+                height,
+                fullscreen: mode.is_fullscreen().then_some(rate),
+            }
+        }
+
+        fn shown(&self) -> Shown {
+            let (mode, size, _) = self.now.get();
+            Shown {
+                mode,
+                size,
+                monitor: Some((1920, 1200, 60)),
+            }
+        }
+
+        fn ask(&self, mode: DisplayMode, size: (u32, u32), rate: u32) -> Put {
+            self.asked.borrow_mut().push((mode, size, rate));
+            let took = if self.takes && mode != DisplayMode::Borderless {
+                size
+            } else {
+                (1920, 1200)
+            };
+            self.now
+                .set((mode, took, if rate == 0 { 60 } else { rate }));
+            Put {
+                picture: (mode == DisplayMode::Exclusive)
+                    .then(|| pick(&self.offers, (size.0, size.1, rate), (1920, 1200, 60)))
+                    .and_then(|picked| picture_of(&self.offers, picked)),
+                ..Put::default()
+            }
+        }
+    }
+
+    fn video(width: u32, height: u32, fullscreen: Option<u32>) -> Video {
+        Video {
+            width,
+            height,
+            fullscreen,
+        }
+    }
+
+    /// The size the renderer makes the world's images at (`frame`'s calls).
+    fn world(d: &Display, s: &Stub) -> (u32, u32) {
+        m2_render::world_size(s.shown().size, d.picture(), 1.0)
+    }
+
+    fn settle(d: &mut Display, s: &Stub) -> (Option<String>, Option<String>) {
+        let size = s.shown().size;
+        assert_eq!(d.settled(s, size, world(d, s), Instant::now()), None);
+        let later = Instant::now() + SETTLE;
+        let line = d.settled(s, size, world(d, s), later);
+        (line, d.note(later).map(str::to_owned))
+    }
+
+    /// Issue 1750: exclusive fullscreen on a window system that takes the
+    /// mode and leaves the window as it was.
+    #[test]
+    fn a_resolution_is_drawn_at_once_where_the_window_keeps_its_size() {
+        let mut config = WindowConfig {
+            width: 1920,
+            height: 1200,
+            mode: DisplayMode::Exclusive,
+            refresh: 60,
+            ..WindowConfig::default()
+        };
+        let s = Stub::new(false, DisplayMode::Exclusive);
+        let mut d = started(&config, &s);
+        assert_eq!(world(&d, &s), (1920, 1200));
+        let v = video(1280, 720, Some(60));
+        d.apply(&s, "pause", v, &mut config);
+        assert_eq!(
+            *s.asked.borrow(),
+            [(DisplayMode::Exclusive, (1280, 720), 60)]
+        );
+        assert_eq!(world(&d, &s), (1280, 720));
+        // The menu goes on from the choice, not from the window.
+        assert_eq!(d.video(&s), v);
+        let (line, note) = settle(&mut d, &s);
+        assert_eq!(
+            line.unwrap(),
+            "display: pause: asked for Fullscreen 1280x720 60 Hz; got Fullscreen, window \
+             1920x1200, monitor 1920x1200 60 Hz, surface 1920x1200, world drawn at 1280x720"
+        );
+        assert!(note.unwrap().contains("drawn at 1280 x 720"));
+        // Said once, and the note goes.
+        let much_later = Instant::now() + SETTLE + NOTE + NOTE;
+        assert_eq!(d.settled(&s, (1, 1), (1, 1), much_later), None);
+        assert_eq!(d.note(much_later), None);
+
+        // After a restart, from the settings file.
+        let kept = crate::config::Config {
+            window: config,
+            ..Default::default()
+        };
+        let back: crate::config::Config = toml::from_str(&kept.to_toml()).unwrap();
+        let again = started(&back.window, &s);
+        assert_eq!(back.window.mode, DisplayMode::Exclusive);
+        assert_eq!(world(&again, &s), (1280, 720));
+    }
+
+    /// The game started with `config` in a window that comes up as `s`.
+    fn started(config: &WindowConfig, s: &Stub) -> Display {
+        let mut d = Display::new(config);
+        let put = s.ask(config.mode, (config.width, config.height), config.refresh);
+        s.asked.borrow_mut().clear();
+        d.start(s, &put, config);
+        d
+    }
+
+    /// A settings file from another monitor, or the default size: the world
+    /// is drawn at the mode taken, not at the size refused.
+    #[test]
+    fn a_kept_size_the_monitor_lacks_starts_at_its_own() {
+        let config = WindowConfig {
+            width: 1366,
+            height: 768,
+            mode: DisplayMode::Exclusive,
+            ..WindowConfig::default()
+        };
+        let mut s = Stub::new(false, DisplayMode::Exclusive);
+        assert_eq!(started(&config, &s).picture(), Some((1920, 1200)));
+        // No mode to switch to at all: borderless, at the window's size.
+        s.offers.clear();
+        let d = started(&config, &s);
+        assert_eq!(d.picture(), None);
+        assert_eq!(world(&d, &s), (1920, 1200));
+    }
+
+    /// A choice too large for the window one way only: the video screen
+    /// shows a size the monitor lists, with its rates to step through.
+    #[test]
+    fn the_video_screen_never_mixes_two_sizes() {
+        let mut config = WindowConfig::default();
+        let mut d = Display::new(&config);
+        let s = Stub::new(false, DisplayMode::Exclusive);
+        d.apply(&s, "pause", video(1600, 900, Some(60)), &mut config);
+        s.now.set((DisplayMode::Exclusive, (1280, 1024), 60));
+        assert_eq!(world(&d, &s), (1280, 1024));
+        let v = d.video(&s);
+        assert_eq!(v, video(1280, 1024, Some(60)));
+        let modes = [Mode {
+            width: 1280,
+            height: 1024,
+            hz: 60,
+        }];
+        assert_eq!(
+            crate::pause::rates(&modes, (v.width, v.height)),
+            [Some(60), None]
+        );
+    }
+
+    #[test]
+    fn a_resolution_the_window_takes_needs_no_note() {
+        for (v, mode) in [
+            (video(1280, 720, Some(60)), DisplayMode::Exclusive),
+            (video(1280, 720, None), DisplayMode::Windowed),
+            (video(1920, 1200, Some(60)), DisplayMode::Borderless),
+        ] {
+            let mut config = WindowConfig::default();
+            let mut d = Display::new(&config);
+            let s = Stub::new(true, DisplayMode::Windowed);
+            d.apply(&s, "front end", v, &mut config);
+            assert_eq!(config.mode, mode);
+            assert_eq!(world(&d, &s), (v.width, v.height));
+            assert_eq!(d.video(&s), v);
+            let (line, note) = settle(&mut d, &s);
+            assert!(line.is_some());
+            assert_eq!(note, None, "{v:?}");
+        }
+    }
+
+    #[test]
+    fn a_size_that_cannot_be_had_is_said_plainly() {
+        let mut config = WindowConfig::default();
+        let mut d = Display::new(&config);
+        let s = Stub::new(false, DisplayMode::Borderless);
+        // Larger than the screen kept.
+        d.apply(&s, "pause", video(2560, 1440, Some(60)), &mut config);
+        assert_eq!(world(&d, &s), (1920, 1200));
+        let note = settle(&mut d, &s).1.unwrap();
+        assert!(
+            note.starts_with("2560 x 1440 can't be shown here"),
+            "{note}"
+        );
+        assert!(note.ends_with("drawn at 1920 x 1200."), "{note}");
+        // A window the window system sizes itself: drawn at the size it has.
+        d.apply(&s, "pause", video(1280, 720, None), &mut config);
+        assert_eq!(world(&d, &s), (1920, 1200));
+        let note = settle(&mut d, &s).1.unwrap();
+        assert!(
+            note.starts_with("A 1280 x 720 window can't be had"),
+            "{note}"
+        );
+    }
 
     fn offer(width: u32, height: u32, hz: u32, depth: u16) -> Offer {
         Offer {

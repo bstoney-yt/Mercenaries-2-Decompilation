@@ -16002,10 +16002,10 @@ impl App {
         event_loop: &ActiveEventLoop,
     ) -> anyhow::Result<(Arc<Window>, display::Display)> {
         let w = &self.config.window;
-        let monitor = event_loop.primary_monitor();
+        let monitor = display::first_monitor(event_loop);
         // Windowed, no larger than the monitor; fullscreen as the
         // settings keep it ([`display`]).
-        let (full, how) =
+        let (full, put) =
             display::fullscreen_for(monitor.clone(), w.mode, (w.width, w.height), w.refresh);
         let mut attributes = Window::default_attributes()
             .with_title("Mercenaries 2 (beta)")
@@ -16024,7 +16024,7 @@ impl App {
         }
         let window = Arc::new(event_loop.create_window(attributes)?);
         let mut display = display::Display::new(w);
-        eprintln!("{}", display.start(&window, &how));
+        eprintln!("{}", display.start(&*window, &put, w));
         Ok((window, display))
     }
 
@@ -16078,6 +16078,7 @@ impl App {
         eprintln!("adapter: {adapter:?}");
         warmup::start(&mut backend, false);
         backend.set_render_scale(w.render_scale);
+        backend.set_world_size(display.picture());
         backend.set_motion_blur(w.motion_blur);
         if !w.motion_blur {
             eprintln!("motion blur: off ([window] motion_blur in the settings)");
@@ -16570,6 +16571,11 @@ impl Running {
             errlog::exit(if ok { 0 } else { 1 });
         }
         self.keep_mouse();
+        // What the video screens have to say, while a menu is up.
+        self.hud.note = (self.hud.menu || self.flow.as_ref().is_some_and(flow::Flow::in_menus))
+            .then(|| self.display.note(now))
+            .flatten()
+            .map(str::to_owned);
         let vsync = config.window.vsync;
         let input = self.egui.take_egui_input(&self.window);
         let frame_dt = dt as f32;
@@ -17134,7 +17140,7 @@ impl Running {
     fn pause_settings(&self, config: &Config) -> pause::Settings {
         pause::Settings {
             profile: self.game.scene.hero.full_name().into(),
-            video: display::current(&self.window),
+            video: self.display.video(&*self.window),
             modes: display::modes(self.window.current_monitor().as_ref()),
             saves: pause_saves(self.game.scene.hero),
             ..config.menu_settings()
@@ -17144,11 +17150,13 @@ impl Running {
     /// The window as a video screen kept it (`menu`'s: the pause menu's
     /// or the front end's), into the settings: a size, or fullscreen at
     /// a mode.
-    fn keep_video(window: &Window, menu: &str, v: pause::Video, config: &mut Config) {
-        if v == display::current(window) {
+    fn keep_video(&mut self, menu: &str, v: pause::Video, config: &mut Config) {
+        if v == self.display.video(&*self.window) {
             return;
         }
-        let how = display::apply(window, v, &mut config.window);
+        let how = self
+            .display
+            .apply(&*self.window, menu, v, &mut config.window);
         eprintln!(
             "{menu}: video kept: {}, {}: {how}",
             v.resolution_text(),
@@ -17285,11 +17293,20 @@ impl Running {
         menu: &str,
         config: &mut Config,
     ) {
+        let vsync = config.window.vsync;
         config.keep_menu_settings(s);
+        // At once, from the front end too: only the pause menu's was.
+        if config.window.vsync != vsync {
+            self.backend.set_vsync(config.window.vsync);
+            eprintln!(
+                "{menu}: vertical sync {}",
+                if config.window.vsync { "on" } else { "off" }
+            );
+        }
         // The video screen's Resolution and Refresh Rate, as kept (only on
         // keeping: dropped changes leave the window be).
         if let Some(v) = video {
-            Self::keep_video(&self.window, menu, v, config);
+            self.keep_video(menu, v, config);
         }
         self.apply_options(config);
         config.save(menu);
@@ -17331,7 +17348,7 @@ impl Running {
         if let Some(s) = news.settings {
             self.keep_settings(&s, news.video, "front end", config);
         } else if let Some(v) = news.video {
-            Self::keep_video(&self.window, "front end", v, config);
+            self.keep_video("front end", v, config);
             config.save("front end");
         }
         if let Some(n) = news.delete {
@@ -17581,7 +17598,7 @@ impl Running {
             if let Some(s) = settings {
                 flow.settings(s);
             }
-            flow.window(display::current(&self.window));
+            flow.window(self.display.video(&*self.window));
             if let Ok(mut mixer) = self.audio.out.mixer.lock() {
                 flow.tick(self.mission.as_mut(), &mut mixer);
             }
@@ -18137,8 +18154,9 @@ impl ApplicationHandler for App {
                 state.pad.touch.resize(size.width, size.height);
                 state.display.resized(&state.window, size);
                 let (sw, sh) = state.backend.size();
+                let (ww, wh) = state.backend.world_size();
                 eprintln!(
-                    "display: resized: {}, swapchain {sw}x{sh}",
+                    "display: resized: {}, swapchain {sw}x{sh}, world drawn at {ww}x{wh}",
                     display::describe(&state.window)
                 );
             }
@@ -18299,10 +18317,22 @@ impl ApplicationHandler for App {
                 if (size.width, size.height) != state.backend.size() {
                     state.backend.resize(size.width, size.height);
                 }
+                // And the world at the resolution chosen, whatever window
+                // the window system gave for it.
+                state.backend.set_world_size(state.display.picture());
                 if let Err(e) = state.frame(&mut self.config, event_loop) {
                     self.fail(event_loop, e);
-                } else if let Some(line) = state.display.drawn(&state.window) {
-                    eprintln!("{line}");
+                } else {
+                    let line = state.display.drawn(&state.window);
+                    let settled = state.display.settled(
+                        &*state.window,
+                        state.backend.size(),
+                        state.backend.world_size(),
+                        Instant::now(),
+                    );
+                    for line in line.into_iter().chain(settled) {
+                        eprintln!("{line}");
+                    }
                 }
             }
             _ => {}
