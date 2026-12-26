@@ -358,12 +358,17 @@ impl Device {
             }
         }
 
+        let [lx, ly] = [across(ABS_X), up(ABS_Y)];
         let [rx, ry] = [across(self.layout.right[0]), up(self.layout.right[1])];
         let [lt, rt] = self.layout.triggers;
         PadState {
             buttons,
-            left: stick(across(ABS_X), up(ABS_Y), LEFT_DEAD_ZONE),
+            left: stick(lx, ly, LEFT_DEAD_ZONE),
             right: stick(rx, ry, RIGHT_DEAD_ZONE),
+            left_raw: [
+                (f32::from(lx) / 32767.0).max(-1.0),
+                (f32::from(ly) / 32767.0).max(-1.0),
+            ],
             right_raw: [
                 (f32::from(rx) / 32767.0).max(-1.0),
                 (f32::from(ry) / 32767.0).max(-1.0),

@@ -766,6 +766,76 @@ fn a_faint_shiny_film_keeps_what_is_dark_behind_it_dark() {
     }
 }
 
+/// A half-clear yellow draw (an objective's circle, #1757) over dark and
+/// over light. On display values, as the game's frame holds them, half of
+/// what is behind it shows: 31 and 80 of 62 and 159, on top of its own
+/// 127. In linear light the two come out half as far apart in red and
+/// green, so an edge behind it is lost. Drawn opaque, asking for it changes nothing.
+#[test]
+fn a_marker_shows_what_is_behind_it_as_the_games_frame_does() {
+    let Some(mut b) = backend() else { return };
+    let (vb, ib) = quad(&mut b);
+    let mut texture = |rgba: [u8; 4]| {
+        let desc = TextureDesc {
+            width: 1,
+            height: 1,
+            format: TextureFormat::Rgba8Srgb,
+        };
+        b.create_texture(&desc, &[&rgba]).unwrap()
+    };
+    let white = texture([255, 255, 255, 127]);
+    let behind = [texture([60, 60, 60, 255]), texture([160, 160, 160, 255])];
+    let mut shown = |blend: BlendMode, display_blend: bool, back: TextureHandle| {
+        for (id, texture, blend) in [(1, white, blend), (2, back, BlendMode::Opaque)] {
+            let desc = MaterialDesc {
+                texture: Some(texture),
+                blend,
+                lit: false,
+                fog: false,
+                ..MaterialDesc::default()
+            };
+            b.set_material(MaterialId(id), &desc).unwrap();
+        }
+        b.begin_frame(&view()).unwrap();
+        let far = Mat4::from_translation(Vec3::new(0.0, 0.0, 0.5));
+        b.draw(&draw(vb, ib, 2, far)).unwrap();
+        b.draw(&DrawCall {
+            tint: [1.0, 1.0, 0.0, 1.0],
+            surface: m2_render::SurfaceOverride {
+                display_blend,
+                ..m2_render::SurfaceOverride::NONE
+            },
+            ..draw(vb, ib, 1, Mat4::IDENTITY)
+        })
+        .unwrap();
+        b.end_frame().unwrap();
+        // The target holds sRGB bytes; the frame's display values are its
+        // light to the 1/2.2 (the post pass's). 60 and 160 are 62 and 159.
+        pixel(&b.read_pixels().unwrap(), 32, 32).map(|c| {
+            let s = f32::from(c) / 255.0;
+            let light = if s <= 0.04045 {
+                s / 12.92
+            } else {
+                ((s + 0.055) / 1.055).powf(2.4)
+            };
+            (light.powf(1.0 / 2.2) * 255.0).round() as i32
+        })
+    };
+    let dark = shown(BlendMode::Translucent, true, behind[0]);
+    let light = shown(BlendMode::Translucent, true, behind[1]);
+    for (got, want) in [(dark, [158, 158, 31]), (light, [207, 207, 80])] {
+        for (g, w) in got.into_iter().zip(want) {
+            assert!((g - w).abs() <= 2, "{got:?}, not {want:?}");
+        }
+    }
+    let linear = behind.map(|t| shown(BlendMode::Translucent, false, t));
+    let apart = linear[1][0] - linear[0][0];
+    eprintln!("on display values: {dark:?} {light:?}, linear: {linear:?}");
+    assert!(apart * 3 < (light[0] - dark[0]) * 2, "linear: {linear:?}");
+    let opaque = shown(BlendMode::Opaque, true, behind[0]);
+    assert_eq!(opaque[..3], [255, 255, 0]);
+}
+
 /// A draw's tint multiplies its surface's colour.
 #[test]
 fn a_tint_colours_the_draw() {

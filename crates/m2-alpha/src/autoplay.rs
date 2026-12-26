@@ -4380,6 +4380,10 @@ impl Autoplay {
             );
             return self.press(speed);
         }
+        // Her car shapes the stick; this steering is meant as it is.
+        if game.scene.vehicles[i].spec.is_car() {
+            steer = m2_engine::tuning::PlayerCar::push_for(steer);
+        }
         Intent {
             movement: Vec2::new(steer, throttle),
             ..Intent::default()

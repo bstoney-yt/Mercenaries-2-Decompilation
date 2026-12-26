@@ -4394,4 +4394,73 @@ mod tests {
         assert_eq!(rects[1], [640.0 - 30.0, 330.0, 640.0 + 30.0, 390.0]);
         assert_eq!(rects[2], [256.0, 102.0, 316.0, 132.0]);
     }
+
+    /// Issue 1548: "Saving", at 128, 68, ends left of 396 of 1280, where
+    /// the objective box starts, at 1280 x 720 and at the playtest's
+    /// 2560 x 1440. Its width of 40 is assumed.
+    #[test]
+    fn saving_ends_left_of_where_the_objective_box_starts() {
+        let (host, screen) = host();
+        run(
+            &host,
+            r#"
+            local G = _GuiInternal
+            saving = G.CreateImageWidget()
+            G.SetWidgetLocation(saving, 128, 68, 168, 88)
+            "#,
+        );
+        added(&screen);
+        for (w, h) in [(1280.0, 720.0), (2560.0, 1440.0)] {
+            let items = screen.borrow().draw_list(w, h);
+            let [DrawItem::Fill { rect, .. }] = items.as_slice() else {
+                panic!("{items:?}");
+            };
+            assert!(rect[2] < 396.0 / 1280.0 * w, "{rect:?}");
+        }
+    }
+
+    /// The placement arithmetic only: where a line at 164 of 640 starts on
+    /// a 16:9 screen, by how it is made. Neither the game's layout nor its
+    /// scripts are read, so this does not say which way a real subtitle
+    /// goes, nor that one is clear of anything (issue 1548, open:
+    /// `docs/fidelity/gaps/hud-text-areas-and-pickup-icons.md`).
+    #[test]
+    fn a_lines_left_edge_depends_on_its_parent() {
+        let (host, screen) = host();
+        run(
+            &host,
+            r#"
+            local G = _GuiInternal
+            -- Assumed: a box anchored at the middle, the line its child.
+            box = G.CreateWidget()
+            G.SetWidgetLocation(box, 164, 368, 464, 438)
+            G.SetWidgetAnchoring(box, 0, 1)
+            G.CorrectWidgetForResolution(box)
+            child = G.CreateTextWidget()
+            G.SetTextText(child, "a line")
+            G.SetWidgetLocation(child, 164, 368, 464, 388)
+            G.AddWidgetChild(box, child)
+            -- As `SplitText` leaves a line: no parent, no anchors.
+            loose = G.SplitText(child)
+            G.SetWidgetLocation(loose, 164, 388, 464, 408)
+            "#,
+        );
+        added(&screen);
+        for (w, h) in [(1280.0, 720.0), (2560.0, 1440.0)] {
+            let lefts: Vec<f32> = screen
+                .borrow()
+                .draw_list(w, h)
+                .iter()
+                .map(|i| match i {
+                    DrawItem::Text { rect, .. } => rect[0] / w,
+                    other => panic!("{other:?}"),
+                })
+                .collect();
+            let [child, loose] = lefts[..] else {
+                panic!("{lefts:?}");
+            };
+            assert!((child - 0.3148).abs() < 0.001, "{child}");
+            assert!((loose - 0.25625).abs() < 0.001, "{loose}");
+        }
+    }
 }

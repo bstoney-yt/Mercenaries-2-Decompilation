@@ -82,6 +82,8 @@ pub struct HudInfo {
     /// Nothing of ours is written over the world for it: the game shows
     /// only its loading screen.
     pub loading: bool,
+    /// What a loading screen that is up waits for before it wipes back.
+    pub scene: crate::loading::Scene,
     /// The mission's objectives and markers (`--mission`).
     pub mission: Option<MissionView>,
     /// World to clip, for placing markers.
@@ -481,7 +483,9 @@ impl Hud {
             }
             let was_up = screen.showing();
             let black = info.mission.as_ref().map_or(0.0, |m| m.black);
-            screen.update(info.loading, black, input.time.unwrap_or(0.0));
+            let mut scene = info.scene;
+            scene.paused |= menu;
+            screen.update(info.loading, scene, black, input.time.unwrap_or(0.0));
             crate::warmup::screen(screen.showing());
             let counter = screen.cycle.counter();
             if self.profile && counter != config.options.loading_hint && !screen.showing() && was_up
@@ -499,8 +503,11 @@ impl Hud {
             || loading
                 .as_deref()
                 .is_some_and(crate::loading::LoadingScreen::showing);
+        // A fade held black past the screen's limit goes with the screen:
+        // drawn on, it would hide the game all the same.
+        let no_fade = covered || loading.as_deref().is_some_and(|s| s.cycle.overdue());
         let output = self.ctx.run_ui(input, |ui| {
-            hud(ui, info, game, covered);
+            hud(ui, info, game, no_fade);
             if let (false, false, Some(touch)) = (menu, covered, &info.touch) {
                 let ctx = ui.ctx().clone();
                 let painter = ctx.layer_painter(egui::LayerId::new(
@@ -792,8 +799,8 @@ fn paint_note(ctx: &egui::Context, note: Option<&str>) {
     painter.galley(at, text, Color32::WHITE);
 }
 
-/// The HUD for `info`; `covered`: the game's loading screen is up, in
-/// place of the fade and the loading line.
+/// The HUD for `info`; `covered`: the game's loading screen is up in
+/// place of the fade, or held it past its limit.
 fn hud(ui: &mut egui::Ui, info: &HudInfo, game: Option<&GameHud>, covered: bool) {
     let ctx = ui.ctx().clone();
     let screen = ctx.content_rect();
@@ -1748,6 +1755,28 @@ fn world_markers(
     }
 }
 
+/// Where the simple-icon renderer draws a marker and how opaque, seen from
+/// `eye`; `None` if it doesn't: past its reach, or its point off the
+/// screen. Nothing standing in front of it is asked for. From the 360
+/// code: neither the queue (0x82378890) nor, in what is mapped of it, the
+/// renderer (0x82375590) has a wall test. Whether the renderer's draw state
+/// tests depth is not known
+/// (`docs/fidelity/gaps/hud-text-areas-and-pickup-icons.md`).
+fn icon_shown(
+    marker: &PickupMarker,
+    eye: Vec3,
+    reach: f32,
+    view_proj: Mat4,
+    screen: egui::Rect,
+) -> Option<(egui::Pos2, f32)> {
+    let fade = marker.alpha_from(eye, reach);
+    if fade <= 0.0 {
+        return None;
+    }
+    let at = project(view_proj, marker.at, screen).filter(|at| screen.contains(*at))?;
+    Some((at, fade))
+}
+
 /// The engine's markers over pickups ([`crate::pickup_marker`]): for each
 /// within reach of the camera (play's: `style`'s first view), the backing
 /// and over it the pickup's icon, white at its fade, sized as on the 360's
@@ -1769,11 +1798,7 @@ fn pickup_markers(
     let unit = screen.height() / 720.0;
     let backing = m2_assets::name_hash(crate::pickup_marker::BACKGROUND);
     for p in pickups {
-        let fade = p.alpha_from(eye, style.reach[view]);
-        if fade <= 0.0 {
-            continue;
-        }
-        let Some(at) = project(view_proj, p.at, screen).filter(|at| screen.contains(*at)) else {
+        let Some((at, fade)) = icon_shown(p, eye, style.reach[view], view_proj, screen) else {
             continue;
         };
         let (under, over) = crate::pickup_marker::squares(at, style.size[view], unit);
@@ -1800,16 +1825,12 @@ fn entrance_markers(
     };
     let unit = screen.height() / 720.0;
     for m in markers {
-        let fade = PickupMarker {
+        let icon = PickupMarker {
             at: m.at,
             icon: 0,
             flat: false,
-        }
-        .alpha_from(eye, reach(binoculars));
-        if fade <= 0.0 {
-            continue;
-        }
-        let Some(at) = project(view_proj, m.at, screen).filter(|at| screen.contains(*at)) else {
+        };
+        let Some((at, fade)) = icon_shown(&icon, eye, reach(binoculars), view_proj, screen) else {
             continue;
         };
         let colour = Color32::from_white_alpha((fade * 255.0).round() as u8);
@@ -2225,6 +2246,33 @@ mod tests {
         assert_eq!(marker.alpha_from(her), 1.0);
         assert!(marker.alpha_from(found) < 1.0);
         assert!(camera_position(Mat4::orthographic_rh(-1.0, 1.0, -1.0, 1.0, 0.1, 10.0)).is_none());
+    }
+
+    /// Issue 1548: a pickup's icon shows by its distance and its place on
+    /// the screen alone, by what is mapped of the 360's queue and renderer.
+    #[test]
+    fn a_pickups_icon_shows_by_its_reach_and_its_place_on_the_screen() {
+        let screen = egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
+        let vp = Mat4::perspective_rh(1.0, 1280.0 / 720.0, 0.1, 1000.0);
+        let shown = |at: Vec3, reach: f32| {
+            let marker = PickupMarker {
+                at,
+                icon: 1,
+                flat: false,
+            };
+            icon_shown(&marker, Vec3::ZERO, reach, vp, screen)
+        };
+        let ahead = |d: f32| Vec3::new(0.0, 0.0, -d);
+        let (at, fade) = shown(ahead(10.0), 20.0).expect("in reach, in view");
+        assert!(at.distance(pos2(640.0, 360.0)) < 0.1, "{at}");
+        assert_eq!(fade, 1.0);
+        let (_, fade) = shown(ahead(19.0), 20.0).expect("fading");
+        assert!(fade > 0.0 && fade < 1.0, "{fade}");
+        assert_eq!(shown(ahead(20.0), 20.0), None, "at its reach");
+        assert!(shown(ahead(20.0), 100.0).is_some(), "the binoculars'");
+        // Off the side of the screen, and behind the camera.
+        assert_eq!(shown(Vec3::new(12.0, 0.0, -5.0), 20.0), None);
+        assert_eq!(shown(ahead(-10.0), 20.0), None);
     }
 
     #[test]
