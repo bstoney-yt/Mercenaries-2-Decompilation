@@ -2660,6 +2660,9 @@ pub struct GpuModel {
     /// The quality level it holds its textures at, and those textures
     /// ([`hold_texture_level`](Self::hold_texture_level)).
     texture_level: Option<(u8, Vec<u32>)>,
+    /// What of its records it was made without, for the log of signs
+    /// ([`crate::sign_log`]).
+    pub left_out: Vec<crate::sign_log::LeftOut>,
 }
 
 /// Which of a vehicle's lamps are lit ([`GpuModel::lamps`]).
@@ -2908,6 +2911,7 @@ impl GpuModel {
             lamp_nodes: cpu.lamp_nodes.clone(),
             unloaded: false,
             texture_level: None,
+            left_out: crate::sign_log::left_out(cpu, materials),
         })
     }
 
@@ -3489,6 +3493,7 @@ impl GpuModel {
         self.material_names = fresh.material_names;
         self.material_constants = fresh.material_constants;
         self.lods = fresh.lods;
+        self.left_out = fresh.left_out;
         self.unloaded = false;
         Ok(true)
     }
@@ -3516,6 +3521,7 @@ impl GpuModel {
         self.material_names = fresh.material_names;
         self.material_constants = fresh.material_constants;
         self.lods = fresh.lods;
+        self.left_out = fresh.left_out;
         for p in old_pieces {
             backend.destroy_vertex_buffer(p.vertex_buffer)?;
             backend.destroy_index_buffer(p.index_buffer)?;
