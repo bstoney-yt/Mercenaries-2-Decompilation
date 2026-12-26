@@ -90,12 +90,11 @@ pub struct EntranceToSeatRow {
 /// vehicle's entrances (`entrances`: each `EntranceLink`'s name and
 /// hardpoint). `None` when no seat is a driver's.
 ///
-/// A name the vehicle's `EntranceLink` records give twice is the last
-/// record's (inferred from samples: the Valiant's and the Pony's records
-/// read `entrance_driver` first at the front right door node `688c4858`,
-/// then at `8869e876`, the side its `EntranceDirection` Left and the
-/// on-screen driver are on; how the 360 flattens a template's inherited
-/// links was not traced).
+/// A name the vehicle's `EntranceLink` records give twice is at the last
+/// record's hardpoint, as the 360's table keeps it ([`links_of`]). From
+/// samples: the Valiant's and the Pony's records read `entrance_driver`
+/// first at the front right door node `688c4858`, then at `8869e876`, the
+/// side its `EntranceDirection` Left and the on-screen driver are on.
 pub fn choose(
     seats: &[SeatLinkRow],
     is_driver: impl Fn(u32) -> bool,
@@ -119,61 +118,99 @@ pub fn choose(
     })
 }
 
+/// A `SeatLink` or `EntranceLink` of a vehicle template as the 360's table
+/// holds it ([`links_of`]).
+pub(crate) struct Link {
+    pub name: u32,
+    /// The seat's or the entrance's template.
+    pub template: Option<u32>,
+    pub hardpoint: Option<u32>,
+}
+
+/// Vehicle template `vehicle`'s links in `table` (`SeatLink` or
+/// `EntranceLink`), one a name.
+///
+/// From the 360 code: both tables are keyed (made with flags 3 by
+/// 0x829089A0 and 0x82908A40), and their loaders (0x823A3330, 0x823A3408)
+/// give the insert (`CompStore_Insert` 0x823D9E10) the link's `Name` as the
+/// key. A second record of the same object and name goes over the first in
+/// its place: the record (`Hardpoint`, `Name`) becomes the later one's,
+/// while the linked template, kept in an index of its own (+0x60), is
+/// written only for a new row and so stays the first one's.
+pub(crate) fn links_of(table: &Table<'_>, vehicle: u32) -> Vec<Link> {
+    let nonzero = |v: Option<u32>| v.filter(|&v| v != 0);
+    let mut out: Vec<Link> = Vec::new();
+    for r in table.of_template(vehicle) {
+        let name = table.word(r, name_hash("Name")).unwrap_or(0);
+        let hardpoint = nonzero(table.word(r, name_hash("Hardpoint")));
+        match out.iter_mut().find(|l| l.name == name) {
+            Some(l) => l.hardpoint = hardpoint,
+            None => out.push(Link {
+                name,
+                template: nonzero(table.word(r, LINK)),
+                hardpoint,
+            }),
+        }
+    }
+    out
+}
+
+/// Seat template `seat`'s `EntranceToSeat` rows, one an entrance. From the
+/// 360 code: keyed by `EntranceLinkName` (loader 0x823A34E0, table made
+/// with flags 1 by 0x82908AE0), so a second row for an entrance goes over
+/// the first in its place (0x823D9E10).
+fn rows_of(to_seat: &Table<'_>, seat: u32) -> Vec<EntranceToSeatRow> {
+    let bit = |r: &[u8], f: &str| to_seat.word(r, name_hash(f)).is_some_and(|b| b != 0);
+    let mut out: Vec<EntranceToSeatRow> = Vec::new();
+    for r in to_seat.of_template(seat) {
+        let Some(link_name) = to_seat
+            .word(r, name_hash("EntranceLinkName"))
+            .filter(|&n| n != 0)
+        else {
+            continue;
+        };
+        let row = EntranceToSeatRow {
+            link_name,
+            can_enter: bit(r, "CanEnter"),
+            can_exit: bit(r, "CanExit"),
+        };
+        match out.iter_mut().find(|x| x.link_name == link_name) {
+            Some(x) => *x = row,
+            None => out.push(row),
+        }
+    }
+    out
+}
+
 /// Every vehicle template's driver points, by template id.
 pub fn read(db: &Layer<'_>) -> HashMap<u32, DriverPoints> {
     let seat_links = Table::new(db, "SeatLink");
     let entrance_links = Table::new(db, "EntranceLink");
     let params = Table::new(db, "SeatParameters");
     let to_seat = Table::new(db, "EntranceToSeat");
-    let (hardpoint, name) = (name_hash("Hardpoint"), name_hash("Name"));
     let driver_bit = name_hash("bIsDriverSeat");
-    let (link_name, can_enter, can_exit) = (
-        name_hash("EntranceLinkName"),
-        name_hash("CanEnter"),
-        name_hash("CanExit"),
-    );
-    let nonzero = |v: Option<u32>| v.filter(|&v| v != 0);
     let is_driver = |seat: u32| {
         params
-            .of_template(seat)
-            .first()
+            .kept(seat)
             .and_then(|r| params.word(r, driver_bit))
             .is_some_and(|b| b != 0)
     };
-    let entrances_of = |seat: u32| {
-        to_seat
-            .of_template(seat)
-            .iter()
-            .filter_map(|r| {
-                Some(EntranceToSeatRow {
-                    link_name: nonzero(to_seat.word(r, link_name))?,
-                    can_enter: to_seat.word(r, can_enter).is_some_and(|b| b != 0),
-                    can_exit: to_seat.word(r, can_exit).is_some_and(|b| b != 0),
-                })
-            })
-            .collect()
-    };
+    let entrances_of = |seat: u32| rows_of(&to_seat, seat);
     let mut out = HashMap::new();
     for vehicle in seat_links.templates() {
-        let seats: Vec<SeatLinkRow> = seat_links
-            .of_template(vehicle)
+        let seats: Vec<SeatLinkRow> = links_of(&seat_links, vehicle)
             .iter()
-            .filter_map(|r| {
+            .filter_map(|l| {
                 Some(SeatLinkRow {
-                    seat_template: nonzero(seat_links.word(r, LINK))?,
-                    hardpoint: nonzero(seat_links.word(r, hardpoint)),
+                    seat_template: l.template?,
+                    hardpoint: l.hardpoint,
                 })
             })
             .collect();
-        let entrances: Vec<(u32, Option<u32>)> = entrance_links
-            .of_template(vehicle)
+        let entrances: Vec<(u32, Option<u32>)> = links_of(&entrance_links, vehicle)
             .iter()
-            .filter_map(|r| {
-                Some((
-                    nonzero(entrance_links.word(r, name))?,
-                    nonzero(entrance_links.word(r, hardpoint)),
-                ))
-            })
+            .filter(|l| l.name != 0)
+            .map(|l| (l.name, l.hardpoint))
             .collect();
         if let Some(points) = choose(&seats, is_driver, entrances_of, &entrances) {
             out.insert(vehicle, points);
@@ -393,8 +430,8 @@ pub struct TurretCoupling {
     pub copies: bool,
 }
 
-/// A vehicle template's seats and entrances, in link order. An entrance
-/// name given twice keeps the last record (as [`choose`]).
+/// A vehicle template's seats and entrances, in link order, one of each
+/// name ([`links_of`]).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct VehicleSeats {
     pub seats: Vec<Seat>,
@@ -993,25 +1030,12 @@ pub fn read_vehicles(db: &Layer<'_>) -> HashMap<u32, VehicleSeats> {
     let camera_turret = Table::new(db, "CameraTurret");
     let coupling = Table::new(db, "TurretCoupling");
     let h = name_hash;
-    let (hardpoint, name) = (h("Hardpoint"), h("Name"));
+    let name = h("Name");
     let nonzero = |v: Option<u32>| v.filter(|&v| v != 0);
     let bit = |t: &Table<'_>, r: &[u8], f: &str| t.word(r, h(f)).is_some_and(|b| b != 0);
-    let rows_of = |seat: u32| -> Vec<EntranceToSeatRow> {
-        to_seat
-            .of_template(seat)
-            .iter()
-            .filter_map(|r| {
-                Some(EntranceToSeatRow {
-                    link_name: nonzero(to_seat.word(r, h("EntranceLinkName")))?,
-                    can_enter: bit(&to_seat, r, "CanEnter"),
-                    can_exit: bit(&to_seat, r, "CanExit"),
-                })
-            })
-            .collect()
-    };
     let params_of = |entrance: u32| {
         let d = EntranceParams::default();
-        let Some(r) = entrance_params.of_template(entrance).first() else {
+        let Some(r) = entrance_params.kept(entrance) else {
             return d;
         };
         EntranceParams {
@@ -1029,15 +1053,14 @@ pub fn read_vehicles(db: &Layer<'_>) -> HashMap<u32, VehicleSeats> {
     };
     let mut out = HashMap::new();
     for vehicle in seat_links.templates() {
-        let seats = seat_links
-            .of_template(vehicle)
-            .iter()
-            .filter_map(|r| {
-                let template = nonzero(seat_links.word(r, LINK))?;
-                let p = seat_params.of_template(template).first().copied();
+        let seats = links_of(&seat_links, vehicle)
+            .into_iter()
+            .filter_map(|link| {
+                let template = link.template?;
+                let p = seat_params.kept(template);
                 let float =
                     |f: &str, d: f32| p.and_then(|p| seat_params.float(p, h(f))).unwrap_or(d);
-                let seat_name = seat_links.word(r, name).unwrap_or(0);
+                let seat_name = link.name;
                 let camera = camera_turret
                     .of_template(vehicle)
                     .iter()
@@ -1057,7 +1080,7 @@ pub fn read_vehicles(db: &Layer<'_>) -> HashMap<u32, VehicleSeats> {
                 Some(Seat {
                     name: seat_name,
                     camera,
-                    hardpoint: nonzero(seat_links.word(r, hardpoint)),
+                    hardpoint: link.hardpoint,
                     driver: p.is_some_and(|p| bit(&seat_params, p, "bIsDriverSeat")),
                     gunner: p.is_some_and(|p| bit(&seat_params, p, "bIsGunnerSeat")),
                     hijackable: p.is_some_and(|p| bit(&seat_params, p, "bIsHijackable")),
@@ -1068,7 +1091,7 @@ pub fn read_vehicles(db: &Layer<'_>) -> HashMap<u32, VehicleSeats> {
                     }),
                     toss_speed: float("TossSpeedChange", -1.0),
                     min_ditch_speed: float("MinDitchSpeed", DEFAULT_DITCH_SPEED),
-                    rows: rows_of(template),
+                    rows: rows_of(&to_seat, template),
                     links: seat_to_seat
                         .of_template(template)
                         .iter()
@@ -1094,23 +1117,15 @@ pub fn read_vehicles(db: &Layer<'_>) -> HashMap<u32, VehicleSeats> {
                 })
             })
             .collect();
-        let mut entrances: Vec<Entrance> = Vec::new();
-        for r in entrance_links.of_template(vehicle) {
-            let Some(n) = nonzero(entrance_links.word(r, name)) else {
-                continue;
-            };
-            let e = Entrance {
-                name: n,
-                hardpoint: nonzero(entrance_links.word(r, hardpoint)),
-                params: nonzero(entrance_links.word(r, LINK))
-                    .map(params_of)
-                    .unwrap_or_default(),
-            };
-            match entrances.iter_mut().find(|x| x.name == n) {
-                Some(x) => *x = e,
-                None => entrances.push(e),
-            }
-        }
+        let entrances = links_of(&entrance_links, vehicle)
+            .into_iter()
+            .filter(|l| l.name != 0)
+            .map(|l| Entrance {
+                name: l.name,
+                hardpoint: l.hardpoint,
+                params: l.template.map(params_of).unwrap_or_default(),
+            })
+            .collect();
         let deg = |r: &[u8], f: &str| turret_angle(turret.float(r, h(f)), f);
         let turrets = turret
             .of_template(vehicle)
@@ -1781,6 +1796,231 @@ mod tests {
             flags: Default::default(),
             camera: None,
         }
+    }
+
+    /// A component of a synthetic template database: each of `records`, in
+    /// file order, a template and the words of `fields`.
+    fn component<'a>(
+        name: &'a str,
+        fields: &[u32],
+        records: &[(u32, Vec<u32>)],
+        data: &'a mut Vec<u8>,
+    ) -> m2_assets::layer::Component<'a> {
+        for (template, words) in records {
+            assert_eq!(words.len(), fields.len());
+            // A group of one template and its record.
+            for w in [1, *template].iter().chain(words) {
+                data.extend(w.to_le_bytes());
+            }
+        }
+        m2_assets::layer::Component {
+            name,
+            hash: name_hash(name),
+            version: 1,
+            count: records.len() as u32,
+            flags: 0,
+            record_size: 4 * fields.len() as u32,
+            fields: fields
+                .iter()
+                .enumerate()
+                .map(|(i, &name_hash)| m2_assets::layer::Field {
+                    ty: 5,
+                    name_hash,
+                    unk_0x08: 0,
+                    offset: 4 * i as u16,
+                    bit_shift: 0,
+                    bit_width: 0,
+                })
+                .collect(),
+            data,
+            grouped: true,
+        }
+    }
+
+    const BIKE: u32 = 0x8000_0001;
+    const RIDER_SEAT: u32 = 0x8000_0002;
+    const PILLION_SEAT: u32 = 0x8000_0003;
+    /// A seat template whose rider she may not be.
+    const BARRED_SEAT: u32 = 0x8000_0004;
+    const SIDE: u32 = 0x8000_0005;
+    /// An entrance template nobody walks in by.
+    const HIJACK_SIDE: u32 = 0x8000_0006;
+
+    /// The records of a made-up bike with a side to get on by each way: the
+    /// rider's seat by `entrance_driver` on the left, the pillion's by
+    /// `entrance_passenger_b` on the right, linked over to the rider's.
+    struct Bike {
+        seat_links: Vec<(u32, Vec<u32>)>,
+        entrance_links: Vec<(u32, Vec<u32>)>,
+        /// `bIsDriverSeat`, `bCanPlayerUse`.
+        seats: Vec<(u32, Vec<u32>)>,
+        /// `UseDistance` (a float's bits), `bHijackOnly`.
+        entrances: Vec<(u32, Vec<u32>)>,
+        /// `EntranceLinkName`, `CanEnter`, `CanExit`.
+        rows: Vec<(u32, Vec<u32>)>,
+    }
+
+    impl Bike {
+        fn new() -> Self {
+            let h = name_hash;
+            let near = 1.0f32.to_bits();
+            Self {
+                seat_links: vec![
+                    (BIKE, vec![RIDER_SEAT, h("seat_driver"), 1]),
+                    (BIKE, vec![PILLION_SEAT, h("seat_passenger"), 2]),
+                ],
+                entrance_links: vec![
+                    (BIKE, vec![SIDE, h("entrance_driver"), 3]),
+                    (BIKE, vec![SIDE, h("entrance_passenger_b"), 4]),
+                ],
+                seats: vec![
+                    (RIDER_SEAT, vec![1, 1]),
+                    (PILLION_SEAT, vec![0, 1]),
+                    (BARRED_SEAT, vec![0, 0]),
+                ],
+                entrances: vec![(SIDE, vec![near, 0]), (HIJACK_SIDE, vec![near, 1])],
+                rows: vec![
+                    (RIDER_SEAT, vec![h("entrance_driver"), 1, 1]),
+                    (PILLION_SEAT, vec![h("entrance_passenger_b"), 1, 1]),
+                    (BARRED_SEAT, vec![h("entrance_passenger_b"), 1, 1]),
+                ],
+            }
+        }
+
+        fn with<T>(&self, read: impl FnOnce(&Layer<'_>) -> T) -> T {
+            let h = name_hash;
+            let mut data: [Vec<u8>; 6] = Default::default();
+            let [a, b, c, d, e, f] = &mut data;
+            let link = [LINK, h("Name"), h("Hardpoint")];
+            read(&Layer {
+                header: [0, 0],
+                enums: &[],
+                components: vec![
+                    component("SeatLink", &link, &self.seat_links, a),
+                    component("EntranceLink", &link, &self.entrance_links, b),
+                    component(
+                        "SeatParameters",
+                        &[h("bIsDriverSeat"), h("bCanPlayerUse")],
+                        &self.seats,
+                        c,
+                    ),
+                    component(
+                        "EntranceParameters",
+                        &[h("UseDistance"), h("bHijackOnly")],
+                        &self.entrances,
+                        d,
+                    ),
+                    component(
+                        "EntranceToSeat",
+                        &[h("EntranceLinkName"), h("CanEnter"), h("CanExit")],
+                        &self.rows,
+                        e,
+                    ),
+                    component(
+                        "SeatToSeat",
+                        &[h("SeatLinkName")],
+                        &[(PILLION_SEAT, vec![h("seat_driver")])],
+                        f,
+                    ),
+                ],
+                flgt: 0,
+                flags: &[],
+                uniq: &[],
+            })
+        }
+
+        fn read(&self) -> VehicleSeats {
+            self.with(|db| read_vehicles(db).remove(&BIKE).unwrap())
+        }
+    }
+
+    /// Whether she drives `v` in the end, got on by its left and its right:
+    /// the seat the entrance gives, then the slide over to the bars.
+    fn rides_from(v: &VehicleSeats) -> [bool; 2] {
+        ["entrance_driver", "entrance_passenger_b"].map(|e| {
+            let open = v
+                .entrance(name_hash(e))
+                .is_some_and(|e| offered(&e.params, true));
+            open && seat_for_entrance(&v.seats, name_hash(e), |_| false).is_some_and(|i| {
+                Some(i) == v.driver()
+                    || matches!(
+                        slide_over(&v.seats, i, false, None, false),
+                        SlideOver::Slide { to, .. } if Some(to) == v.driver()
+                    )
+            })
+        })
+    }
+
+    /// The play log's name for the Chopper's right side (2026-12-26).
+    #[test]
+    fn the_choppers_right_side_is_the_pillions_second_entrance() {
+        assert_eq!(name_hash("entrance_passenger_b"), 0x28cc_a449);
+    }
+
+    #[test]
+    fn a_two_sided_bike_is_got_on_from_either_side() {
+        assert_eq!(rides_from(&Bike::new().read()), [true, true]);
+    }
+
+    // The store behind `SeatParameters` (0x823DB988) keeps an object's last
+    // record. Read by its first, the pillion's seat was barred to her and
+    // the bike's right side gave her no seat.
+    #[test]
+    fn a_seats_last_parameters_say_whether_she_may_use_it() {
+        let mut b = Bike::new();
+        b.seats.insert(0, (PILLION_SEAT, vec![0, 0]));
+        assert_eq!(rides_from(&b.read()), [true, true]);
+        // The other way round she may not.
+        let mut b = Bike::new();
+        b.seats.push((PILLION_SEAT, vec![0, 0]));
+        assert_eq!(rides_from(&b.read()), [true, false]);
+    }
+
+    // 0x823D9E10: a `SeatLink` named again moves its seat but keeps the
+    // template first linked, and the bike has one seat of the name.
+    #[test]
+    fn a_seat_linked_again_keeps_its_first_template() {
+        let mut b = Bike::new();
+        b.seat_links
+            .push((BIKE, vec![BARRED_SEAT, name_hash("seat_passenger"), 9]));
+        let v = b.read();
+        assert_eq!(v.seats.len(), 2);
+        assert_eq!(v.seats[1].hardpoint, Some(9));
+        assert!(v.seats[1].player_use);
+        assert_eq!(rides_from(&v), [true, true]);
+        let drawn = b.with(|db| crate::hijack::seat_links(db).remove(&BIKE).unwrap());
+        assert_eq!(drawn[1], (name_hash("seat_passenger"), Some(9)));
+        assert_eq!(drawn.len(), 2);
+    }
+
+    // The same of an entrance: placed by its last record (the Valiant's
+    // doors), with its first template's parameters.
+    #[test]
+    fn an_entrance_linked_again_moves_and_keeps_its_first_template() {
+        let mut b = Bike::new();
+        let right = name_hash("entrance_passenger_b");
+        b.entrance_links.push((BIKE, vec![HIJACK_SIDE, right, 8]));
+        let v = b.read();
+        assert_eq!(v.entrances.len(), 2);
+        assert_eq!(v.entrance(right).unwrap().hardpoint, Some(8));
+        assert_eq!(rides_from(&v), [true, true]);
+    }
+
+    // `EntranceParameters` are the last record's, and an `EntranceToSeat`
+    // row given again for an entrance replaces the first.
+    #[test]
+    fn an_entrances_last_parameters_and_row_stand() {
+        let mut b = Bike::new();
+        b.entrances.insert(0, (SIDE, vec![0, 1]));
+        assert_eq!(rides_from(&b.read()), [true, true]);
+        let mut b = Bike::new();
+        let left = name_hash("entrance_driver");
+        b.rows.push((RIDER_SEAT, vec![left, 0, 1]));
+        let v = b.read();
+        assert_eq!(v.seats[0].rows.len(), 1);
+        assert_eq!(rides_from(&v), [false, true]);
+        let p = b.with(|db| read(db)[&BIKE]);
+        assert_eq!((p.seat, p.door), (1, Some(3)));
     }
 
     #[test]

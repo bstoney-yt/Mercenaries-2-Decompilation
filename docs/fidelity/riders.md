@@ -299,6 +299,9 @@ Where the port places people in hijacks, exits and as passengers, and what
 is still open there, is in
 [gaps/people-placed-round-vehicles.md](gaps/people-placed-round-vehicles.md).
 
+What happens to a seat or entrance record given twice, and which one stands, is
+in [gaps/entrance-to-seat-records.md](gaps/entrance-to-seat-records.md).
+
 ## Open
 
 - The names of rider states 5 to 15, and what listeners of rider events
