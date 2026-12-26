@@ -14,6 +14,9 @@
 //! - Inferred: that our front wheel's angle, as it has swung, stands for that
 //!   one. What sets +0x84 is not in the notes: it could be on another scale,
 //!   or follow the stick.
+//!   The notes don't settle the scale, and it is left as it was: the log
+//!   tells the values that could ([`Held`],
+//!   `docs/fidelity/gaps/motorbike-hands-scale.md`).
 //! - Inferred: which end of the clip is a left turn, since the notes don't
 //!   agree on the angle's sign: the same function's banded clips have
 //!   positive to the left, the bike's balance (0x8219D800) to the right. So
@@ -21,6 +24,7 @@
 //!   have the bars turned left is the left turn's.
 
 use m2_engine::hand_ik;
+use m2_engine::tuning::Handling;
 use m2_engine::{BoundClip, Physics, Pose, Skeleton, VehicleId, VehicleSpec};
 use m2_math::glam::Vec3;
 use std::f32::consts::FRAC_PI_4;
@@ -41,6 +45,11 @@ pub fn front_wheel(physics: &Physics, id: VehicleId) -> f32 {
 /// `a` to pose `b`, radians, left positive (as the wheels'); `None` without
 /// both hands, or if it hardly turns.
 fn turn_between(skeleton: &Skeleton, a: &Pose, b: &Pose) -> Option<f32> {
+    hands_between(skeleton, a, b).filter(|t| t.abs() >= LEAST_TURN)
+}
+
+/// [`turn_between`], however little it turns.
+fn hands_between(skeleton: &Skeleton, a: &Pose, b: &Pose) -> Option<f32> {
     let hand = |arm: [u32; 3]| hand_ik::arm(skeleton, arm).map(|a| a[2]);
     let (left, right) = (hand(hand_ik::LEFT)?, hand(hand_ik::RIGHT)?);
     let across = |p: &Pose| {
@@ -49,8 +58,7 @@ fn turn_between(skeleton: &Skeleton, a: &Pose, b: &Pose) -> Option<f32> {
         v.with_y(0.0).try_normalize()
     };
     let (a, b) = (across(a)?, across(b)?);
-    let turn = a.cross(b).y.atan2(a.dot(b));
-    (turn.abs() >= LEAST_TURN).then_some(turn)
+    Some(a.cross(b).y.atan2(a.dot(b)))
 }
 
 /// [`turn_between`] a `SteerSweep` clip's first and last frames.
@@ -82,6 +90,126 @@ pub fn hands_at(
     match ridden.filter(|_| !spec.is_boat()) {
         Some((physics, id)) => sweep_at(front_wheel(physics, id), turn),
         None => crate::hijack::sweep_weight(steer),
+    }
+}
+
+/// How far a `SteerSweep` clip has her hands turned at `at` through it (0 to
+/// 1) from where its middle has them, radians, left positive.
+pub fn hands_from_middle(skeleton: &Skeleton, clip: &BoundClip, at: f32) -> Option<f32> {
+    let pose = |at: f32| clip.sample(skeleton, at * clip.info.duration);
+    hands_between(skeleton, &pose(0.5), &pose(at))
+}
+
+/// How far a bike's handlebars are drawn turned about the vertical, radians,
+/// left positive: the highest node that steers with the front wheel without
+/// rolling (taken to be the bars, or the fork they are part of), posed as it
+/// is drawn. `None` if only the wheel itself steers.
+pub fn bars_drawn(spec: &VehicleSpec, wheels: &[(f32, f32)]) -> Option<f32> {
+    let bars = (spec.steered_nodes().into_iter())
+        .filter(|&i| !spec.spins(i))
+        .max_by(|&a, &b| spec.rest[a].w_axis.y.total_cmp(&spec.rest[b].w_axis.y))?;
+    let turn = spec.posed_nodes(wheels, 0.0, 0.0, 0.0)[bars] * spec.rest[bars].inverse();
+    let ahead = turn.transform_vector3(Vec3::Z);
+    Some(ahead.x.atan2(ahead.z))
+}
+
+/// What her hands and the handlebars are held at, and the values that could
+/// settle the scale. Angles in radians; left is positive, as the wheels'.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Held {
+    /// What she asks, -1 to 1.
+    steer: f32,
+    /// Its speed ahead, m/s.
+    speed: f32,
+    /// Its front wheel's angle, and that over its record's `SteerMaxAngle`.
+    wheel: f32,
+    share: f32,
+    /// How far the bars are drawn turned ([`bars_drawn`]).
+    bars: Option<f32>,
+    /// How far through the clip she is held, and where she would be if the
+    /// original's +0x84 were that share, not the angle. The second is only
+    /// told.
+    at: f32,
+    at_by_share: f32,
+    /// How far the clip has her hands turned there ([`hands_from_middle`]).
+    hands: Option<f32>,
+    /// The record's `SteerMaxVisualAngle`, as it stands there.
+    visual_lock: Option<f32>,
+}
+
+impl Held {
+    /// For her on `id`, a `spec`, held `at` through a clip that turns her
+    /// hands `turn` over it, which has them at `hands`.
+    pub fn now(
+        spec: &VehicleSpec,
+        physics: &Physics,
+        id: VehicleId,
+        steer: f32,
+        (at, turn): (f32, Option<f32>),
+        hands: Option<f32>,
+    ) -> Self {
+        let wheel = front_wheel(physics, id);
+        let lock = (spec.tuning.handling.unwrap_or(Handling::DEFAULT)).steer_lock;
+        let share = if lock > 0.0 { wheel / lock } else { 0.0 };
+        Self {
+            steer,
+            speed: physics.vehicle_speed(id),
+            wheel,
+            share,
+            bars: bars_drawn(spec, &physics.vehicle_wheels(id)),
+            at,
+            at_by_share: sweep_at(share, turn),
+            hands,
+            visual_lock: spec.tuning.visual_lock,
+        }
+    }
+
+    /// One line, right positive as the `bike steer:` lines are.
+    pub fn line(&self) -> String {
+        let deg = |a: Option<f32>| match a {
+            Some(a) => format!("{:+.1} deg", -a.to_degrees()),
+            None => "not known".to_owned(),
+        };
+        let visual = match self.visual_lock {
+            Some(v) => format!("{v:.3}"),
+            None => "not in its record".to_owned(),
+        };
+        format!(
+            "bike hands: asked {:+.2}, {:.0} km/h, wheel {} ({:+.2} of its lock), \
+             bars drawn {}, SteerSweep held {:.2} through by the wheel's angle \
+             ({:.2} if by its share), hands {} from its middle (right positive), \
+             SteerMaxVisualAngle {visual}",
+            -self.steer,
+            self.speed * 3.6,
+            deg(Some(self.wheel)),
+            -self.share,
+            deg(self.bars),
+            self.at,
+            self.at_by_share,
+            deg(self.hands),
+        )
+    }
+}
+
+/// Seconds between two [`Held`] lines.
+const EVERY: f32 = 0.25;
+
+/// When to tell [`Held`]: four times a second while she steers or the front
+/// wheel is turned. Only a log: it changes nothing.
+#[derive(Debug, Default)]
+pub struct HandsLog {
+    wait: f32,
+}
+
+impl HandsLog {
+    /// Whether a line is due, `dt` seconds after the last time asked.
+    pub fn due(&mut self, physics: &Physics, id: VehicleId, steer: f32, dt: f32) -> bool {
+        self.wait -= dt;
+        let due = self.wait <= 0.0 && (steer != 0.0 || front_wheel(physics, id).abs() > 0.01);
+        if due {
+            self.wait = EVERY;
+        }
+        due
     }
 }
 
@@ -333,6 +461,109 @@ mod tests {
         let mut boat = bike();
         boat.kind = m2_engine::vehicle::BOAT.into();
         assert_eq!(hands_at(&boat, Some((&p, id)), -1.0, Some(1.0)), 0.0);
+    }
+
+    /// The Chopper's steering, as read from the original's memory (`physics.rs`
+    /// has the same values), on the made-up bike with a player aboard, held at
+    /// `kmh`: `asked` (left positive) for a second.
+    fn chopper(kmh: f32, asked: f32) -> Held {
+        let mut spec = bike();
+        spec.tuning.max_speed = Some(110.0 / 3.6);
+        spec.tuning.handling = Some(Handling {
+            steer_lock: 0.7,
+            steer_speed: 0.75,
+            low_speed: 40.0 / 3.6,
+            low_steer_speed: 2.0,
+            high_speed_loss: 0.73,
+            loss_braking: 0.5,
+            loss_coasting: 0.72,
+            inertia: 0.985,
+            no_input_inertia: 0.95,
+            diff_sign_inertia: 0.86,
+        });
+        let mut p = Physics::new();
+        let id = p.add_vehicle(&spec, Vec3::new(0.0, 0.2, 0.0), 0.0);
+        p.set_player_aboard(id, true);
+        for _ in 0..60 {
+            p.set_vehicle_velocity(id, Vec3::Z * (kmh / 3.6));
+            let c = VehicleControls {
+                throttle: 1.0,
+                steer: asked,
+                ..Default::default()
+            };
+            p.drive(id, c);
+        }
+        let at = hands_at(&spec, Some((&p, id)), asked, Some(1.0));
+        Held::now(&spec, &p, id, asked, (at, Some(1.0)), None)
+    }
+
+    /// Where a stick and a speed hold her, and the bars with it. The wheel by
+    /// hand: 1 - 0.985^60 = 0.596 of the way to the stick's share of 0.7 rad
+    /// (0.2444, the pad's half push, asks 0.1222), less 0.73 x the speed's
+    /// share of 110 km/h. It holds the port as it is: where the original held
+    /// the hands was not measured.
+    #[test]
+    fn a_stick_and_a_speed_hold_her_hands_and_the_bars_so_far() {
+        for (kmh, asked, wheel, at) in [
+            (21.0, 1.0, 20.6, 0.729),
+            (50.0, 1.0, 16.0, 0.678),
+            (21.0, 0.2444, 2.5, 0.528),
+            (50.0, 0.2444, 1.95, 0.522),
+            (21.0, 0.0, 0.0, 0.5),
+        ] {
+            for side in [1.0, -1.0] {
+                let h = chopper(kmh, asked * side);
+                let off = (h.wheel.to_degrees() * side - wheel).abs();
+                assert!(off < 0.2, "{kmh}, {asked}: {h:?}");
+                let bars = h.bars.expect("it has bars");
+                assert!((bars.to_degrees() * side - wheel).abs() < 0.2, "{h:?}");
+                let want = 0.5 + (at - 0.5) * side;
+                assert!((h.at - want).abs() < 0.004, "{kmh}, {asked}: {h:?}");
+                // By the wheel's share of its 0.7 rad she would be further
+                // over: the other reading, told but not drawn.
+                assert!(((h.at_by_share - 0.5) * 0.7 - (h.at - 0.5)).abs() < 1e-4);
+            }
+        }
+    }
+
+    #[test]
+    fn one_line_tells_what_her_hands_are_held_at() {
+        let mut h = Held {
+            steer: -1.0,
+            speed: 10.0,
+            wheel: -0.35,
+            share: -0.5,
+            bars: Some(-0.35),
+            at: 0.28,
+            at_by_share: 0.18,
+            hands: Some(-0.2),
+            visual_lock: Some(0.9),
+        };
+        assert_eq!(
+            h.line(),
+            "bike hands: asked +1.00, 36 km/h, wheel +20.1 deg (+0.50 of its lock), \
+             bars drawn +20.1 deg, SteerSweep held 0.28 through by the wheel's angle \
+             (0.18 if by its share), hands +11.5 deg from its middle (right positive), \
+             SteerMaxVisualAngle 0.900"
+        );
+        (h.bars, h.visual_lock) = (None, None);
+        assert!(h.line().contains("bars drawn not known"));
+        assert!(h.line().ends_with("SteerMaxVisualAngle not in its record"));
+        let (skeleton, clip) = rider(-0.6, 0.6, 1.0);
+        let at = |at| hands_from_middle(&skeleton, &clip, at).unwrap();
+        assert!((at(1.0) - 0.6).abs() < 0.01 && (at(0.0) + 0.6).abs() < 0.01);
+        assert!(at(0.5).abs() < 1e-3);
+    }
+
+    /// Four lines a second while she steers, none with the wheel straight.
+    #[test]
+    fn the_hands_line_is_told_only_while_it_steers() {
+        let mut p = Physics::new();
+        let id = p.add_vehicle(&bike(), Vec3::new(0.0, 0.2, 0.0), 0.0);
+        let mut log = HandsLog::default();
+        let mut told = |steer: f32| (0..60).filter(|_| log.due(&p, id, steer, DT)).count();
+        assert_eq!(told(0.0), 0);
+        assert!((3..=4).contains(&told(1.0)));
     }
 
     #[test]
