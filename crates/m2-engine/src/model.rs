@@ -47,6 +47,10 @@ pub struct Uploaded {
     pub flags: u16,
     /// It holds data rather than colour ([`DecodedTexture::linear`]).
     pub linear: bool,
+    /// The size it was read at, and the texture's own
+    /// ([`DecodedTexture::finest`]).
+    pub size: (u32, u32),
+    pub finest: (u32, u32),
 }
 
 /// What a model material is cached by.
@@ -200,7 +204,8 @@ impl MaterialCache {
     }
 
     /// Uploads a decoded texture under `hash`, or records that it could not
-    /// be read (`None`). Does nothing if `hash` is already known.
+    /// be read (`None`). One already known is kept, and wanted whole from
+    /// now on ([`want_whole`](Self::want_whole)).
     pub fn add_texture(
         &mut self,
         backend: &mut dyn RenderBackend,
@@ -208,11 +213,26 @@ impl MaterialCache {
         texture: Option<&DecodedTexture>,
     ) -> Result<(), BackendError> {
         if self.has_texture(hash) {
+            self.want_whole([hash]);
             return Ok(());
         }
         self.insert_texture(backend, hash, texture)?;
         self.whole.insert(hash);
         Ok(())
+    }
+
+    /// Something that reads its textures whole draws with `textures`: those
+    /// known are kept whole until freed, and one a model read at a coarser
+    /// level is read again by [`relevel_textures`](Self::relevel_textures).
+    /// On the 360 a resource is at the finest level anyone asks for
+    /// (`Res_AddLevelRef` 0x82847D98). Ours: this wish lasts until the
+    /// texture is freed, not until the one who had it goes.
+    pub fn want_whole(&mut self, textures: impl IntoIterator<Item = u32>) {
+        for t in textures {
+            if self.has_texture(t) && self.whole.insert(t) {
+                self.relevel.insert(t);
+            }
+        }
     }
 
     /// As [`add_texture`](Self::add_texture), for `texture` read at quality
@@ -249,6 +269,8 @@ impl MaterialCache {
                     lod_bias: t.lod_bias,
                     flags: t.flags,
                     linear: t.linear,
+                    size: (t.width, t.height),
+                    finest: t.finest,
                 })
             }
             _ => None,
@@ -482,6 +504,47 @@ impl MaterialCache {
         Ok(done)
     }
 
+    /// For tests: [`relevel_textures`](Self::relevel_textures) with a
+    /// reading thread that answers each (texture, level) asked for with
+    /// `read`. Returns what was asked for.
+    #[cfg(test)]
+    pub(crate) fn relevel_with(
+        &mut self,
+        backend: &mut dyn RenderBackend,
+        read: impl Fn(u8) -> DecodedTexture,
+    ) -> Vec<(u32, u8)> {
+        // An archive of a header alone: the thread reads, not this source.
+        let (end, zero) = (0x48u32.to_le_bytes(), 0u32.to_le_bytes());
+        let mut wad = [*b"FFCS", 2u32.to_le_bytes(), zero].concat();
+        for chunk in [b"INDX", b"DATA", b"CSUM", b"ASET", b"PTHS"] {
+            wad.extend([*chunk, end, zero].concat());
+        }
+        let mut source = AssetSource::new(std::io::Cursor::new(wad)).unwrap();
+        let (ask, asks) = channel();
+        let (done, answers) = channel();
+        self.reader = Some(TextureReader {
+            ask,
+            read: answers,
+            asked: HashSet::new(),
+        });
+        let long = std::time::Duration::from_secs(60);
+        self.relevel_textures(backend, &mut source, long).unwrap();
+        let mut asked = Vec::new();
+        for Ask { hash, level, .. } in asks.try_iter() {
+            asked.push((hash, level));
+            let texture = Some(read(level));
+            let answer = LevelRead {
+                hash,
+                level,
+                texture,
+            };
+            done.send(answer).unwrap();
+        }
+        self.relevel_textures(backend, &mut source, long).unwrap();
+        self.reader = None;
+        asked
+    }
+
     /// What to read of texture `hash`, when it is uploaded at another
     /// level than its holders ask for.
     fn ask_for(&self, hash: u32) -> Option<Ask> {
@@ -540,7 +603,15 @@ impl MaterialCache {
         backend.destroy_texture(old.handle)?;
         // Its cut-out and swizzle stay as first read, so its materials
         // draw the same way.
-        self.textures.insert(hash, Some(Uploaded { handle, ..old }));
+        let size = (t.width, t.height);
+        self.textures.insert(
+            hash,
+            Some(Uploaded {
+                handle,
+                size,
+                ..old
+            }),
+        );
         self.texture_levels.insert(hash, level);
         Ok(())
     }
@@ -1251,6 +1322,8 @@ pub struct CpuPiece {
     pub members: Vec<u16>,
     /// Model-space centre, for sorting.
     pub centre: Vec3,
+    /// How far its geometry reaches from there (half its box's diagonal).
+    pub radius: f32,
     /// For skinned geometry, the node each blend index names; empty for
     /// rigid geometry.
     pub bones: Vec<u16>,
@@ -1687,6 +1760,11 @@ impl StateMessage {
     }
 }
 
+/// The finest level of detail any of `model`'s segments is drawn at.
+fn finest_lod(model: &Model<'_>) -> Option<u32> {
+    (0..model.info.lod_count).find(|&l| model.segments.iter().any(|s| s.in_lod(l)))
+}
+
 /// A model's geometry at one level of detail, decoded but not uploaded.
 #[derive(Clone, Debug)]
 pub struct CpuModel {
@@ -1697,6 +1775,10 @@ pub struct CpuModel {
     pub bounds: (Vec3, Vec3),
     /// Groups left out because their vertex format isn't supported.
     pub skipped_groups: usize,
+    /// The model's level of detail its geometry is, and the finest it has:
+    /// a coarser one is taken when a finer one's geometry isn't all there
+    /// (not in the level read, or missing).
+    pub lods: (u32, u32),
     /// Static collision in model space; [`from_data`](Self::from_data)
     /// builds it, [`build`](Self::build) does not. A merged batch has none
     /// of its own: its buildings' are in `members`.
@@ -2231,7 +2313,7 @@ impl CpuModel {
                 } else {
                     (ranges, group.index_bytes(), TOPOLOGY, Vec::new())
                 };
-                let mut centre = Vec3::ZERO;
+                let (mut centre, mut radius) = (Vec3::ZERO, 0.0);
                 if let Some(pos) = group
                     .decl
                     .find(DeclUsage::Position, 0)
@@ -2253,6 +2335,7 @@ impl CpuModel {
                         .or_insert((Vec3::splat(f32::MAX), Vec3::splat(f32::MIN)));
                     *b = (b.0.min(plo), b.1.max(phi));
                     centre = (plo + phi) * 0.5;
+                    radius = (phi - plo).length() * 0.5;
                 }
                 pieces.push(CpuPiece {
                     vertex_desc,
@@ -2267,6 +2350,7 @@ impl CpuModel {
                     topology,
                     members,
                     centre,
+                    radius,
                     bones: if skinned {
                         group.info.bone_nodes()
                     } else {
@@ -2305,6 +2389,7 @@ impl CpuModel {
             materials: model.materials.clone(),
             bounds: (lo, hi),
             skipped_groups,
+            lods: (lod, finest_lod(model).unwrap_or(lod)),
             collision: None,
             members: Vec::new(),
             hidden,
@@ -2476,6 +2561,8 @@ struct Piece {
     /// material isn't drawn with them.
     track: Vec<[f32; 2]>,
     centre: Vec3,
+    /// Its [`CpuPiece::radius`].
+    radius: f32,
     bones: Vec<u16>,
     node: Option<u16>,
     at: u16,
@@ -2501,6 +2588,10 @@ pub struct GpuModel {
     pub bounds: (Vec3, Vec3),
     /// Groups left out because their vertex format isn't supported.
     pub skipped_groups: usize,
+    /// The model's level of detail its geometry is, and the finest it has:
+    /// a coarser one is taken when a finer one's geometry isn't all there
+    /// (not in the level read, or missing).
+    pub lods: (u32, u32),
     /// Per node, hidden intact and wrecked ([`CpuModel::hidden`]).
     hidden: [Vec<bool>; 2],
     /// Per node, whether the collapse animation sinks it
@@ -2767,6 +2858,7 @@ impl GpuModel {
                     .collect(),
                 // Kept in geometry space, so any transform places it.
                 centre: p.local.inverse().transform_point3(p.centre),
+                radius: p.radius,
                 morph: p.morph.as_ref().map(|m| PieceFace {
                     morph: m.clone(),
                     desc: VertexBufferDesc {
@@ -2791,6 +2883,7 @@ impl GpuModel {
             pieces,
             bounds: cpu.bounds,
             skipped_groups: cpu.skipped_groups,
+            lods: cpu.lods,
             hidden: cpu.hidden.clone(),
             sinks: cpu.sinks.clone(),
             wrecked: false,
@@ -2910,6 +3003,36 @@ impl GpuModel {
                 _ => self.push(queue, piece, world, None),
             }
         }
+    }
+
+    /// How far from `from` the nearest piece [`draw_moved`](Self::draw_moved)
+    /// draws is (its bounding sphere), and its middle: the pieces on nodes
+    /// `flying` marks and those `hidden` doesn't, each at its node's place in
+    /// `nodes` (at rest without one). `None` when none is drawn.
+    pub fn nearest_piece(
+        &self,
+        from: Vec3,
+        world: Mat4,
+        nodes: &[Mat4],
+        hidden: &[bool],
+        flying: &[bool],
+    ) -> Option<(f32, Vec3)> {
+        let at = |p: &Piece, marks: &[bool]| marks.get(usize::from(p.at)).copied().unwrap_or(false);
+        (self.pieces.iter())
+            .filter(|p| at(p, flying) || !at(p, hidden))
+            .filter_map(|p| {
+                let place = match p.node.and_then(|n| nodes.get(usize::from(n))) {
+                    Some(&m) if p.bones.is_empty() => m,
+                    _ => p.local,
+                };
+                // A piece that is gone is squashed to a point.
+                if place.determinant() == 0.0 {
+                    return None;
+                }
+                let middle = (world * place).transform_point3(p.centre);
+                Some(((middle.distance(from) - p.radius).max(0.0), middle))
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0))
     }
 
     /// Whether the model has parts its collapse animation sinks (a
@@ -3349,6 +3472,7 @@ impl GpuModel {
         self.material_ids = fresh.material_ids;
         self.material_names = fresh.material_names;
         self.material_constants = fresh.material_constants;
+        self.lods = fresh.lods;
         self.unloaded = false;
         Ok(true)
     }
@@ -3375,6 +3499,7 @@ impl GpuModel {
         let old_ids = std::mem::replace(&mut self.material_ids, fresh.material_ids);
         self.material_names = fresh.material_names;
         self.material_constants = fresh.material_constants;
+        self.lods = fresh.lods;
         for p in old_pieces {
             backend.destroy_vertex_buffer(p.vertex_buffer)?;
             backend.destroy_index_buffer(p.index_buffer)?;
@@ -3507,6 +3632,7 @@ mod tests {
         let t = DecodedTexture {
             width: 4,
             height: 4,
+            finest: (4, 4),
             mips: vec![vec![0; 64]],
             alpha: false,
             linear: false,
@@ -3890,6 +4016,7 @@ mod tests {
         let t = DecodedTexture {
             width: 4,
             height: 4,
+            finest: (4, 4),
             mips: vec![vec![255; 64]],
             alpha: true,
             linear: false,
@@ -3912,6 +4039,7 @@ mod tests {
         let t = DecodedTexture {
             width: 1,
             height: 1,
+            finest: (1, 1),
             mips: vec![vec![1, 2, 3, 255]],
             alpha: false,
             linear: false,
@@ -3955,6 +4083,7 @@ mod tests {
         let t = DecodedTexture {
             width: 1,
             height: 1,
+            finest: (1, 1),
             mips: vec![vec![1, 2, 3, 255]],
             alpha: false,
             linear: false,
@@ -3989,6 +4118,7 @@ mod tests {
         let opaque = DecodedTexture {
             width: 1,
             height: 1,
+            finest: (1, 1),
             mips: vec![vec![1, 2, 3, 255]],
             alpha: false,
             linear: false,
@@ -4124,6 +4254,7 @@ mod complete_mips_tests {
         DecodedTexture {
             width,
             height,
+            finest: (width, height),
             mips,
             alpha: false,
             linear: false,

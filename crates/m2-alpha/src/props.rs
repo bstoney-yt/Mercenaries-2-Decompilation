@@ -17,6 +17,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use m2_assets::model::ModelInfo;
+use m2_engine::coarse_log::{self, Coarse};
 use m2_engine::disposer::{Admit, Pool, pool_for};
 use m2_engine::durability::BlastPush;
 use m2_engine::gate::Gate;
@@ -3389,6 +3390,135 @@ impl Props {
         wanted
     }
 
+    /// What the props draw below its finest level close to `at`
+    /// ([`m2_engine::coarse_log`]).
+    pub fn coarse_near(
+        &self,
+        materials: &MaterialCache,
+        physics: &Physics,
+        at: Vec3,
+    ) -> Vec<Coarse> {
+        let mut out = Vec::new();
+        for (e, p) in &self.shown {
+            let Some(Some(m)) = self.models.get(&p.model) else {
+                continue;
+            };
+            let nearest = self.nearest_drawn(physics, *e, p, m, at);
+            let Some((d, lies)) = nearest.filter(|n| n.0 <= coarse_log::CLOSE) else {
+                continue;
+            };
+            let owner = format!(
+                "prop {e:08x}{} at [{:.0}, {:.0}] {d:.0} m off, read at level {}, level {} asked for",
+                if p.wrecked { " (wrecked)" } else { "" },
+                lies.x,
+                lies.z,
+                self.levels.get(&p.model).copied().unwrap_or(0),
+                self.wanted_level(p.model)
+            );
+            out.extend(coarse_log::of_model(&owner, &m.gpu, materials));
+        }
+        out
+    }
+
+    /// Whether [`draw`](Self::draw) leaves prop `e` out: the one skipped,
+    /// or a merged batch whose members stand (or lie broken) as props of
+    /// their own, which would draw them whole a second time.
+    fn left_out(&self, e: u32, m: &PropModel) -> bool {
+        self.skip == Some(e) || m.members.iter().any(|x| self.shown.contains_key(x))
+    }
+
+    /// Prop `e`'s pieces and where they are (`None` for one deleted) when
+    /// it is knocked loose or broken: the inner `None` when it is not
+    /// drawn so.
+    #[allow(clippy::type_complexity)]
+    fn in_pieces<'a>(
+        &'a self,
+        physics: &Physics,
+        e: u32,
+        m: &'a PropModel,
+    ) -> Option<Option<(&'a Loose, Vec<Option<Mat4>>)>> {
+        let (loose, pieces) = match (self.broken.get(&e), self.knocked.get(&e)) {
+            (Some(pieces), _) => (m.breakup.as_deref().map(|b| &b.pieces), pieces),
+            (None, Some(pieces)) => (self.loose(e), pieces),
+            (None, None) => return None,
+        };
+        let places: Vec<Option<Mat4>> = pieces.iter().map(|&d| physics.debris_place(d)).collect();
+        // A piece deleted as it hibernated is drawn as nothing (its nodes
+        // squashed to a point); one knocked loose has all of its pieces
+        // until it is put back.
+        let whole = self.broken.contains_key(&e) || places.iter().all(Option::is_some);
+        Some(loose.filter(|_| whole).map(|l| (l, places)))
+    }
+
+    /// The parts of prop `entity` gone off as objects of their own: each
+    /// one's place, and the model's nodes and which of them go with it.
+    fn sent_parts(
+        &self,
+        physics: &Physics,
+        entity: u32,
+        p: &Prop,
+        m: &PropModel,
+    ) -> Vec<(usize, Mat4, Vec<Mat4>, Vec<bool>)> {
+        let Some(so) = m.sent_off.as_deref() else {
+            return Vec::new();
+        };
+        let at = Mat4::from_rotation_translation(p.rotation, p.position);
+        let bodies = (self.sent.get(&entity).into_iter().flatten())
+            .filter_map(|&(_, i, id)| Some((i, physics.debris_place(id)?)));
+        let points = (self.points.get(&entity).into_iter().flatten()).map(|&(_, i, at, _)| (i, at));
+        (bodies.chain(points))
+            .map(|(i, now)| {
+                let (nodes, flying) = so.posed(i, at, now);
+                (i, now, nodes, flying)
+            })
+            .collect()
+    }
+
+    /// How far from `at` the nearest part [`draw`](Self::draw) draws of
+    /// prop `e` is, and its middle: standing, or its pieces where they lie
+    /// and what is left standing of it, and its parts gone off. `None` when
+    /// nothing of it is drawn.
+    fn nearest_drawn(
+        &self,
+        physics: &Physics,
+        e: u32,
+        p: &Prop,
+        m: &PropModel,
+        at: Vec3,
+    ) -> Option<(f32, Vec3)> {
+        if self.left_out(e, m) {
+            return None;
+        }
+        let placed = Mat4::from_rotation_translation(p.rotation, p.position);
+        let mut found = Vec::new();
+        let mut gone: Vec<bool> = Vec::new();
+        for (_, _, nodes, flying) in self.sent_parts(physics, e, p, m) {
+            let rest: Vec<bool> = flying.iter().map(|f| !f).collect();
+            found.extend(m.gpu.nearest_piece(at, placed, &nodes, &rest, &[]));
+            gone = either(&gone, Some(&flying));
+        }
+        match self.in_pieces(physics, e, m) {
+            Some(Some((loose, places))) => {
+                let places: Vec<Mat4> = (places.iter()).map(|p| p.unwrap_or(Mat4::ZERO)).collect();
+                found.extend(m.gpu.nearest_piece(
+                    at,
+                    placed,
+                    &loose.posed(placed, &places),
+                    m.gpu.hidden_as(loose.breaks || p.wrecked),
+                    loose.flying(),
+                ));
+            }
+            Some(None) => {}
+            None => {
+                let down = self.parts_down.get(&e).filter(|_| !p.wrecked);
+                let hidden = down.map_or(m.gpu.hidden_as(p.wrecked), |d| &d.hidden);
+                let hidden = either(hidden, Some(&gone));
+                found.extend(m.gpu.nearest_piece(at, placed, &[], &hidden, &[]));
+            }
+        }
+        found.into_iter().min_by(|a, b| a.0.total_cmp(&b.0))
+    }
+
     /// The scripts' quality references now: `(object, level)` pairs; an
     /// object held more than once takes the finest.
     pub fn set_quality_holds(&mut self, holds: impl IntoIterator<Item = (u32, u8)>) {
@@ -4138,12 +4268,7 @@ impl Props {
             let Some(Some(m)) = self.models.get(&p.model) else {
                 continue;
             };
-            if self.skip == Some(*e) {
-                continue;
-            }
-            // A merged batch whose members stand (or lie broken) as props
-            // of their own would draw them whole a second time.
-            if m.members.iter().any(|x| self.shown.contains_key(x)) {
+            if self.left_out(*e, m) {
                 continue;
             }
             // Its material animation's values, or its materials as they
@@ -4156,30 +4281,20 @@ impl Props {
                     .unwrap_or_default();
                 m.gpu.set_surfaces(&surfaces);
             }
-            let moved = match (self.broken.get(e), self.knocked.get(e)) {
-                (Some(pieces), _) => Some((m.breakup.as_deref().map(|b| &b.pieces), pieces)),
-                (None, Some(pieces)) => Some((self.loose(*e), pieces)),
-                (None, None) => None,
-            };
+            let moved = self.in_pieces(physics, *e, m);
             // Its parts gone off as objects of their own: drawn where their
             // bodies are, and not on it.
             let gone = self.draw_sent(queue, physics, (*e, p, m), (eye, limit));
             queue.moved(false);
-            if let Some((loose, pieces)) = moved {
-                let Some(loose) = loose else {
+            if let Some(moved) = moved {
+                let Some((loose, places)) = moved else {
                     continue;
                 };
-                // A piece deleted as it hibernated is drawn as nothing (its
-                // nodes squashed to a point); one knocked loose has all of
-                // its pieces until it is put back.
-                let places: Vec<Option<Mat4>> =
-                    pieces.iter().map(|&d| physics.debris_place(d)).collect();
                 let near = places
                     .iter()
                     .flatten()
                     .any(|at| at.w_axis.truncate().distance(eye) <= limit);
-                let whole = self.broken.contains_key(e) || places.iter().all(Option::is_some);
-                if near && whole {
+                if near {
                     let places: Vec<Mat4> =
                         places.iter().map(|p| p.unwrap_or(Mat4::ZERO)).collect();
                     let placed = Mat4::from_rotation_translation(p.rotation, p.position);
@@ -4275,14 +4390,9 @@ impl Props {
         (entity, p, m): (u32, &Prop, &PropModel),
         (eye, limit): (Vec3, f32),
     ) -> Option<Vec<bool>> {
-        let so = m.sent_off.as_deref()?;
         let at = Mat4::from_rotation_translation(p.rotation, p.position);
         let mut gone: Option<Vec<bool>> = None;
-        let bodies = (self.sent.get(&entity).into_iter().flatten())
-            .filter_map(|&(_, i, id)| Some((i, physics.debris_place(id)?)));
-        let points = (self.points.get(&entity).into_iter().flatten()).map(|&(_, i, at, _)| (i, at));
-        for (i, now) in bodies.chain(points) {
-            let (nodes, flying) = so.posed(i, at, now);
+        for (i, now, nodes, flying) in self.sent_parts(physics, entity, p, m) {
             if now.w_axis.truncate().distance(eye) <= limit {
                 queue.place("prop part", u64::from(entity) << 32 | i as u64, &[now]);
                 m.gpu.draw_flying(queue, at, &nodes, &flying);
@@ -5050,6 +5160,145 @@ mod tests {
         // Whole models (A/B): every model read at level 0.
         props.whole_models = true;
         assert_eq!(props.wanted_level(8), 0);
+    }
+
+    /// The log of what is coarse goes by what `draw` draws: a prop knocked
+    /// loose or broken where its pieces lie, a broken one's wreck where it
+    /// stands too, and nothing for the one skipped or a merged batch whose
+    /// members stand as their own props.
+    #[test]
+    fn what_is_coarse_is_named_where_it_is_drawn() {
+        let mut backend = m2_render::NullBackend::default();
+        let mut materials = MaterialCache::new();
+        let mut physics = Physics::new();
+        let mut props = Props::default();
+        // Two pieces of geometry: node 0 stands, node 1 is what comes off.
+        let mut cpu = m2_engine::osprey::model();
+        cpu.pieces.truncate(2);
+        for (n, p) in cpu.pieces.iter_mut().enumerate() {
+            (p.at, p.node) = (n as u16, Some(n as u16));
+            (p.local, p.centre, p.radius) = (Mat4::IDENTITY, Vec3::ZERO, 1.0);
+        }
+        cpu.lods = (1, 0);
+        let block = |node| LoosePiece::block(node, Vec3::ZERO, Vec3::splat(0.5), 50.0);
+        let on = |node, breaks| {
+            Loose::on_nodes(
+                &[None, None],
+                vec![block(Some(node))],
+                breaks,
+                vec![Mat4::IDENTITY; 2],
+            )
+            .unwrap()
+        };
+        let away = Vec3::new(150.0, 0.0, 0.0);
+        let flown = physics.add_debris(
+            &block(None),
+            Mat4::from_translation(away),
+            Vec3::ZERO,
+            Vec3::ZERO,
+        );
+        props.show_for_test(1, Vec3::ZERO);
+        let hash = props.shown[&1].model;
+        cpu.hash = hash;
+        let gpu =
+            |backend: &mut m2_render::NullBackend,
+             materials: &mut MaterialCache,
+             cpu: &CpuModel| { GpuModel::upload(backend, materials, cpu).unwrap() };
+        let m = props.models.get_mut(&hash).unwrap().as_mut().unwrap();
+        m.gpu = gpu(&mut backend, &mut materials, &cpu);
+        m.breakup = Some(Arc::new(Breakup {
+            pieces: on(1, true),
+            points: Vec::new(),
+        }));
+        let named = |props: &Props, physics: &Physics, at| {
+            // Its geometry alone is coarse: no textures are looked at.
+            let lines = props.coarse_near(&MaterialCache::new(), physics, at);
+            assert!(lines.len() < 2);
+            lines.len() == 1
+        };
+        // Standing.
+        assert!(named(&props, &physics, Vec3::ZERO));
+        assert!(!named(&props, &physics, away));
+        // Broken: its wreck where it stood, its piece where it flew.
+        props.broken.insert(1, vec![flown]);
+        assert!(named(&props, &physics, Vec3::ZERO));
+        assert!(named(&props, &physics, away));
+        // One that leaves no wreck is only where its piece is.
+        cpu.hidden = [vec![false, true], vec![true, true]];
+        props.models.get_mut(&hash).unwrap().as_mut().unwrap().gpu =
+            gpu(&mut backend, &mut materials, &cpu);
+        assert!(!named(&props, &physics, Vec3::ZERO));
+        assert!(named(&props, &physics, away));
+        // Its piece gone, nothing of it is drawn.
+        physics.remove_debris(flown);
+        assert!(!named(&props, &physics, Vec3::ZERO));
+        assert!(!named(&props, &physics, away));
+
+        // Knocked loose whole.
+        props.broken.clear();
+        cpu.hidden = Default::default();
+        let mut shape = CollisionShape::cuboid(Vec3::splat(0.5));
+        shape.loose = Loose::on_nodes(
+            &[None, Some(0)],
+            vec![block(Some(0))],
+            false,
+            vec![Mat4::IDENTITY; 2],
+        )
+        .map(Arc::new);
+        let m = props.models.get_mut(&hash).unwrap().as_mut().unwrap();
+        m.gpu = gpu(&mut backend, &mut materials, &cpu);
+        m.collision = Some(shape);
+        let body = physics.add_debris(
+            &block(None),
+            Mat4::from_translation(away),
+            Vec3::ZERO,
+            Vec3::ZERO,
+        );
+        props.knocked.insert(1, vec![body]);
+        assert!(!named(&props, &physics, Vec3::ZERO));
+        assert!(named(&props, &physics, away));
+
+        // Not drawn: skipped, or a batch whose member is shown itself.
+        props.knocked.clear();
+        assert!(named(&props, &physics, Vec3::ZERO));
+        props.skip = Some(1);
+        assert!(!named(&props, &physics, Vec3::ZERO));
+        props.skip = None;
+        props.show_for_test(2, away);
+        let m = props.models.get_mut(&hash).unwrap().as_mut().unwrap();
+        m.members = vec![2];
+        assert!(!named(&props, &physics, Vec3::ZERO));
+    }
+
+    /// A wrecked prop asks for its model at the level its distance gives,
+    /// as one standing does (from the 360 code: the band goes by distance
+    /// alone, 0x8285B030), and a far prop of the same model does not hold
+    /// it coarser.
+    #[test]
+    fn a_wreck_close_by_asks_for_the_finest_level() {
+        let mut props = Props {
+            reach: 900.0,
+            ..Props::default()
+        };
+        for (e, x, wrecked) in [(1, 10.0, true), (2, 300.0, false)] {
+            props.shown.insert(
+                e,
+                Prop {
+                    model: 7,
+                    position: Vec3::new(x, 0.0, 0.0),
+                    rotation: Quat::IDENTITY,
+                    wrecked,
+                    template: 0,
+                    named: false,
+                    preset: Default::default(),
+                },
+            );
+        }
+        assert_eq!(props.band_levels(Vec3::ZERO)[&7].0, 0);
+        // From beside the standing one the wreck is 290 m off.
+        assert_eq!(props.band_levels(Vec3::new(300.0, 0.0, 0.0))[&7].0, 0);
+        // Far from both: the coarsest.
+        assert_eq!(props.band_levels(Vec3::new(600.0, 0.0, 0.0))[&7].0, 3);
     }
 
     /// A gate the scripts open swings open over its time and stands in
