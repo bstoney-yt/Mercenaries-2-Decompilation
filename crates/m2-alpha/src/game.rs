@@ -2651,11 +2651,17 @@ impl Game {
                 // Nobody at the wheel: its inputs are cleared, as the
                 // 360's are when its driver leaves ([`driverless_controls`]):
                 // it rolls on, slowed by its tyres, and a helicopter's lift
-                // is let go.
-                if driven != Some(i) {
+                // is let go. A vehicle an AI drove since last frame keeps
+                // its inputs: the AI drives it again after this, and
+                // clearing them first would straighten its front wheels
+                // every frame ([`m2_engine::Physics::take_driven`]). One
+                // whose AI stops driving it is cleared a frame later.
+                let drove = world.physics.take_driven(id);
+                if driven != Some(i) && !drove {
                     world.physics.set_driver(id, None);
                     world.physics.drive(id, driverless_controls());
                     world.physics.fly(id, 0.0);
+                    world.physics.take_driven(id);
                 }
             }
             // The armies' patrols with a foe leave their paths for it.
