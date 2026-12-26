@@ -90,6 +90,10 @@ pub struct VehicleTuning {
     /// What steadies and turns a wheeled vehicle a player's character is
     /// aboard (`_CarPhysicsV2`).
     pub player_car: Option<PlayerCar>,
+    /// `_CarPhysicsV2`'s `SteerMaxVisualAngle` (+0x008) as its record gives
+    /// it. What the original does with it is not known, so nothing is drawn
+    /// or steered by it: only the log tells it (issue 1758).
+    pub visual_lock: Option<f32>,
     /// A car's PIT manoeuvre gains (`_CarPhysicsV2`'s last four fields).
     pub pit: Option<PitTuning>,
     /// How far behind a helicopter its pilot's camera sits, metres, and
@@ -1934,6 +1938,15 @@ impl<'a> Table<'a> {
         self.records.get(&id).map_or(&[], Vec::as_slice)
     }
 
+    /// The record template `id` has of a component an object holds one of
+    /// (`SeatParameters`, `EntranceParameters`): the last in the data. From
+    /// the 360 code: the layer reader (0x823E6AB8) hands each record to the
+    /// component's loader in file order, and the table's store
+    /// (0x823DB988) writes a second one for the same object over the first.
+    pub(crate) fn kept(&self, id: u32) -> Option<&'a [u8]> {
+        self.of_template(id).last().copied()
+    }
+
     /// Field `field`'s word in `record`, its bits if it is a bit field.
     pub(crate) fn word(&self, record: &[u8], field: u32) -> Option<u32> {
         let &(at, shift, width) = self.fields.get(&field)?;
@@ -2745,6 +2758,8 @@ pub fn read(db: &Layer<'_>, damage: Option<&DamageTable>) -> HashMap<u32, Vehicl
                     let r = *car.of_template(id).first()?;
                     Some(PlayerCar::read(|name| car.float(r, name_hash(name))))
                 })(),
+                visual_lock: (car.of_template(id).first())
+                    .and_then(|r| car.float(r, name_hash("SteerMaxVisualAngle"))),
                 pit: (|| {
                     let r = *car.of_template(id).first()?;
                     let d = PitTuning::DEFAULT;

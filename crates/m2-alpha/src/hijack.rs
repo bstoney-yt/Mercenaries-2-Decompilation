@@ -354,6 +354,8 @@ pub struct Hijacks {
     /// The bike (index) whose steering parts were told last
     /// ([`crate::bars::line`]), while she is on it.
     told_bike: Option<usize>,
+    /// Tells what her hands and a bike's bars are held at.
+    bike_hands: crate::bars::HandsLog,
 }
 
 /// Riders are drawn in vehicles this near her, metres (as far as people
@@ -741,6 +743,7 @@ impl Hijacks {
             door_events: HashMap::new(),
             sweep_turns: HashMap::new(),
             told_bike: None,
+            bike_hands: Default::default(),
             active: None,
         }
     }
@@ -1923,6 +1926,18 @@ impl Hijacks {
             self.told_bike = None;
         } else if spec.is_bike() && self.told_bike.replace(i) != Some(i) {
             eprintln!("{}", crate::bars::line(spec, sweep, turn, banded));
+        }
+        if let (Some(clip), Some((physics, id)), true) = (sweep, ridden, spec.is_bike())
+            && self.bike_hands.due(physics, id, game.steer, dt)
+        {
+            let rig = (game.scene.player.as_ref()).and_then(|p| p.model.as_ref().map(|m| &m.1));
+            let hands = rig.and_then(|r| {
+                let clip = r.clips.iter().find(|c| c.hash == clip)?;
+                crate::bars::hands_from_middle(&r.skeleton, clip, sweep_to)
+            });
+            let at = (sweep_to, turn);
+            let held = crate::bars::Held::now(spec, physics, id, game.steer, at, hands);
+            eprintln!("{}", held.line());
         }
         // Killed seated: how long since, for her death clips.
         let down = game.scene.player.as_ref().is_some_and(|p| p.down);
