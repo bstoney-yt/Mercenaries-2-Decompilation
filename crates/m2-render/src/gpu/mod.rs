@@ -23,6 +23,7 @@ mod shader;
 mod shadow;
 mod submit;
 pub mod timer;
+pub mod work;
 
 use std::collections::HashMap;
 
@@ -38,6 +39,7 @@ use crate::buffer::{
     IndexBufferDesc, IndexBufferHandle, IndexFormat, RawHandle, SkinHandle, VertexBufferDesc,
     VertexBufferHandle, VertexFormat, VertexLayout,
 };
+use crate::frustum::Frustum;
 use crate::key::MaterialId;
 use crate::texture::{BlendMode, MaterialDesc, TextureDesc, TextureFormat, TextureHandle};
 
@@ -805,6 +807,8 @@ type Spare = (Vec<RecordedDraw>, Vec<u8>, Vec<[u32; 2]>, Vec<[f32; 16]>);
 #[derive(Debug)]
 struct OpenFrame {
     view: View,
+    /// The view's sides, for the draws out of it.
+    frustum: Frustum,
     draws: Vec<RecordedDraw>,
     /// Per-draw uniforms, [`DRAW_UNIFORM_SIZE`] bytes each.
     uniforms: Vec<u8>,
@@ -828,6 +832,8 @@ struct RecordedDraw {
     caster: Option<Caster>,
     /// Its material is a beam ([`MaterialDesc::beam`]).
     beam: bool,
+    /// Any of it may be in view; if not, it only casts shadows.
+    seen: bool,
 }
 
 /// The depth buffer and its copy for water, with a copy of the colour
@@ -940,6 +946,12 @@ pub struct WgpuBackend {
     /// Whether opaque surfaces' depth is laid first, so each pixel is shaded
     /// once ([`Prepass`]).
     prepass: Prepass,
+    /// Whether draws out of view are left out of all but the shadow
+    /// passes ([`set_view_cull`](Self::set_view_cull)).
+    view_cull: bool,
+    /// What the frames drew: since last taken, and in the last one.
+    work: std::cell::Cell<(work::DrawWork, work::DrawWork)>,
+    waits: work::Waits,
     shadow_pipelines: FastMap<ShadowKey, wgpu::RenderPipeline>,
     /// The pipelines made on first use and the time that took
     /// ([`take_pipeline_work`](Self::take_pipeline_work)).
@@ -1603,6 +1615,9 @@ impl WgpuBackend {
             depth_pipelines: FastMap::default(),
             equal_pipelines: FastMap::default(),
             prepass: Prepass::new(),
+            view_cull: std::env::var("M2_VIEW_CULL").map_or(true, |v| v != "off"),
+            work: std::cell::Cell::default(),
+            waits: work::Waits::default(),
             shadow_pipelines: FastMap::default(),
             pipeline_work: crate::PipelineWork::default(),
             pipeline_cache: None,
@@ -2179,6 +2194,14 @@ impl WgpuBackend {
         self.post.antialias()
     }
 
+    /// Leaves draws wholly out of view out of the depth, world, water and
+    /// glow passes (the default), as the game draws what its view sees
+    /// (docs/fidelity/lod.md); they still cast into view. Off, or with
+    /// `M2_VIEW_CULL=off`, every draw goes through every pass, to compare.
+    pub fn set_view_cull(&mut self, on: bool) {
+        self.view_cull = on;
+    }
+
     /// The shadow cascades' schedule now.
     pub fn shadow_schedule(&self) -> ShadowSchedule {
         self.shadow_schedule
@@ -2603,6 +2626,7 @@ impl WgpuBackend {
         cascades: &shadow::Cascades,
         refresh: [bool; shadow::CASCADES],
         draws: &[RecordedDraw],
+        work: &mut work::DrawWork,
     ) -> Result<(), BackendError> {
         for (i, (target, buffer, group)) in self.shadow_layers.iter().enumerate() {
             if !refresh[i] {
@@ -2642,6 +2666,7 @@ impl WgpuBackend {
                 if !cascades.casts_into(i, caster.sphere) {
                     continue;
                 }
+                work.passes[work::SHADOWS].count(d);
                 if pipeline_now != Some(&caster.pipeline) {
                     self.flush(&mut pass, &mut run);
                     pass.set_pipeline(&self.shadow_pipelines[&caster.pipeline]);
@@ -2694,6 +2719,7 @@ impl WgpuBackend {
         &self,
         encoder: &mut wgpu::CommandEncoder,
         draws: &[RecordedDraw],
+        work: &mut work::DrawWork,
     ) -> Result<(), BackendError> {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("glows"),
@@ -2735,12 +2761,13 @@ impl WgpuBackend {
         for d in draws {
             // Skips the look-up for the many draws with no glow-layer
             // pipeline.
-            if !in_glow_layer(d.pipeline.blend) {
+            if !in_glow_layer(d.pipeline.blend) || !d.seen {
                 continue;
             }
             let Some(pipeline) = self.glow_pipelines.get(&d.pipeline) else {
                 continue;
             };
+            work.passes[work::GLOWS].count(d);
             if pipeline_now != Some(&d.pipeline) {
                 self.flush(&mut pass, &mut run);
                 pass.set_pipeline(pipeline);
@@ -2762,6 +2789,7 @@ impl WgpuBackend {
         clouds: Option<TextureHandle>,
         draws: &[RecordedDraw],
         clear: bool,
+        work: &mut work::DrawWork,
     ) -> Result<(), BackendError> {
         // The first pass lays the opaque surfaces' depth first, so their
         // shading runs once a pixel: each is drawn again where its depth is
@@ -2770,7 +2798,7 @@ impl WgpuBackend {
         // translucent ones draw as before, tested against it.
         let prepass = clear && self.prepass.now();
         if prepass {
-            self.encode_depth(encoder, draws)?;
+            self.encode_depth(encoder, draws, work)?;
         }
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("world"),
@@ -2829,9 +2857,10 @@ impl WgpuBackend {
         let mut run = batch::Run::default();
         for d in draws {
             // Glows draw into the glow layer instead (`encode_glows`).
-            if d.pipeline.blend == BlendKind::Additive {
+            if d.pipeline.blend == BlendKind::Additive || !d.seen {
                 continue;
             }
+            work.passes[if clear { work::WORLD } else { work::WATER }].count(d);
             if pipeline_now != Some(&d.pipeline) {
                 let pipeline = match self.equal_pipelines.get(&d.pipeline) {
                     Some(equal) if prepass => equal,
@@ -2854,6 +2883,7 @@ impl WgpuBackend {
         &self,
         encoder: &mut wgpu::CommandEncoder,
         draws: &[RecordedDraw],
+        work: &mut work::DrawWork,
     ) -> Result<(), BackendError> {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("depth"),
@@ -2878,9 +2908,13 @@ impl WgpuBackend {
         let mut pipeline_now: Option<&PipelineKey> = None;
         let mut run = batch::Run::default();
         for d in draws {
+            if !d.seen {
+                continue;
+            }
             let Some(pipeline) = self.depth_pipelines.get(&d.pipeline) else {
                 continue;
             };
+            work.passes[work::DEPTH].count(d);
             if pipeline_now != Some(&d.pipeline) {
                 self.flush(&mut pass, &mut run);
                 pass.set_pipeline(pipeline);
@@ -3082,12 +3116,17 @@ impl WgpuBackend {
             .write_buffer(&self.frame_buffer, 0, bytemuck::bytes_of(&frame));
 
         let mut encoder = self.device.create_command_encoder(&Default::default());
+        let mut work = work::DrawWork {
+            frames: 1,
+            unseen: draws.iter().filter(|d| !d.seen).count() as u64,
+            ..work::DrawWork::default()
+        };
         let timer = self.timer.as_ref();
         if let Some(t) = timer {
             t.begin(&mut encoder);
         }
         if let Some(cascades) = &cascades {
-            self.encode_shadows(&mut encoder, &frame, cascades, refresh, draws)?;
+            self.encode_shadows(&mut encoder, &frame, cascades, refresh, draws, &mut work)?;
         }
         let mark = |encoder: &mut wgpu::CommandEncoder, stage: usize| {
             if let Some(t) = timer {
@@ -3113,6 +3152,7 @@ impl WgpuBackend {
             l.clouds.noise,
             &draws[..split],
             true,
+            &mut work,
         )?;
         mark(&mut encoder, 1);
         if split < draws.len() {
@@ -3126,10 +3166,20 @@ impl WgpuBackend {
                 self.depth.color.as_image_copy(),
                 self.depth.color.size(),
             );
-            self.encode_world(&mut encoder, l.sky_color, None, &draws[split..], false)?;
+            self.encode_world(
+                &mut encoder,
+                l.sky_color,
+                None,
+                &draws[split..],
+                false,
+                &mut work,
+            )?;
         }
         mark(&mut encoder, 2);
-        self.encode_glows(&mut encoder, draws)?;
+        self.encode_glows(&mut encoder, draws, &mut work)?;
+        let (mut all, _) = self.work.get();
+        all.add(&work);
+        self.work.set((all, work));
         mark(&mut encoder, 3);
         // The sun flare: its texture, and where its point (the sun's way
         // times SUN_FLARE_DISTANCE, as the game's code places it) lands
@@ -3797,6 +3847,7 @@ impl RenderBackend for WgpuBackend {
         let (draws, uniforms, slots, palette) = self.spare.take().unwrap_or_default();
         self.frame = Some(OpenFrame {
             view: *view,
+            frustum: Frustum::from_view_proj(view.projection * view.view),
             draws,
             uniforms,
             slots,
@@ -3875,6 +3926,18 @@ impl RenderBackend for WgpuBackend {
         }
         self.ensure_pipeline(&key)?;
         let caster = self.caster(call, &key, instance_first, instances)?;
+        // Skinned vertices go where their bones do, and instances were
+        // chosen by who drew them: those two always draw.
+        let round = self.vertex_buffers.get(call.vertex_buffer.0)?.bounds;
+        let seen = match (round, &self.frame) {
+            (Some(round), Some(frame))
+                if self.view_cull && call.skin.is_none() && call.instances.is_none() =>
+            {
+                let (centre, radius) = work::placed(call.world, round);
+                frame.frustum.sees(centre, radius)
+            }
+            _ => true,
+        };
         let material_slot = self.material_slot(call.material);
         let beam = self
             .materials
@@ -3926,6 +3989,7 @@ impl RenderBackend for WgpuBackend {
             first_slot,
             caster,
             beam,
+            seen,
         });
         Ok(())
     }
@@ -4094,6 +4158,29 @@ impl WgpuBackend {
         self.timer.as_ref().map(timer::GpuTimer::take)
     }
 
+    /// The GPU's milliseconds in each stage of the newest frame read back,
+    /// and how many frames ago that was.
+    pub fn last_gpu_times(&self) -> Option<([f64; timer::STAGES.len()], u64)> {
+        self.timer.as_ref().and_then(timer::GpuTimer::last)
+    }
+
+    /// What each pass drew, summed over the frames since last taken.
+    pub fn take_draw_work(&self) -> work::DrawWork {
+        let (all, last) = self.work.get();
+        self.work.set((work::DrawWork::default(), last));
+        all
+    }
+
+    /// What each pass of the last frame drew.
+    pub fn last_draw_work(&self) -> work::DrawWork {
+        self.work.get().1
+    }
+
+    /// The time spent waiting at the ends of the frames since last taken.
+    pub fn take_waits(&mut self) -> work::Waits {
+        std::mem::take(&mut self.waits)
+    }
+
     /// Ends the frame as [`RenderBackend::end_frame`] does, letting
     /// `overlay` draw over the world first.
     pub fn end_frame_with(
@@ -4121,6 +4208,7 @@ impl WgpuBackend {
     ) -> Result<(), BackendError> {
         let OpenFrame {
             view,
+            frustum: _,
             draws,
             uniforms,
             slots,
@@ -4129,7 +4217,9 @@ impl WgpuBackend {
             .frame
             .take()
             .ok_or(BackendError::NotInFrame("end_frame"))?;
+        let waited = std::time::Instant::now();
         self.land();
+        self.waits.submit += waited.elapsed();
         // Counted even if the frame is skipped below, so palettes set for it
         // are never accepted by the next.
         self.frames += 1;
@@ -4221,7 +4311,10 @@ impl WgpuBackend {
                 config,
                 ..
             } => {
-                let frame = match surface.get_current_texture() {
+                let waited = std::time::Instant::now();
+                let given = surface.get_current_texture();
+                self.waits.window += waited.elapsed();
+                let frame = match given {
                     wgpu::CurrentSurfaceTexture::Success(f)
                     | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
                     other => match on_missed_frame(&other) {

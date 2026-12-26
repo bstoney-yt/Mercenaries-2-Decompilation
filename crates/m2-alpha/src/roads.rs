@@ -143,6 +143,8 @@ pub struct RoadTraffic {
     /// with where (their new model loading).
     resting: HashSet<u32>,
     reloading: HashMap<u32, Vec3>,
+    /// How many were wanted out when last looked at.
+    wanted: usize,
     /// Her place last frame, for her speed.
     last_focus: Option<Vec3>,
     /// Each one's wanted lane (the one it came out in) and its
@@ -164,6 +166,16 @@ impl RoadTraffic {
     /// Whether vehicle `v` is road traffic.
     pub fn owns(&self, v: &ParkedVehicle) -> bool {
         v.spot.is_some_and(|(e, _, _)| self.cars.contains_key(&e))
+    }
+
+    /// How many are out, but for those she took.
+    fn live(&self) -> usize {
+        self.cars.keys().filter(|e| !self.taken.contains(e)).count()
+    }
+
+    /// How many are out and how many were last wanted, for the log.
+    pub fn tally(&self) -> (usize, usize) {
+        (self.live(), self.wanted)
     }
 
     fn index(&mut self, roads: &[Road], junctions: &[Junction]) {
@@ -301,6 +313,7 @@ impl RoadTraffic {
         // inferred to be the 360's pursuit flag 0x82F0BF08): no doubling.
         let pursuit = !scene.people.pursuit.is_empty();
         let wanted = road_population::wanted(zone.map(|z| z.vehicles), mode, in_vehicle, pursuit);
+        self.wanted = wanted;
 
         // Those that go (0x82263590): a rotating few looked at a frame,
         // at most two taken.
@@ -348,7 +361,7 @@ impl RoadTraffic {
         };
 
         // Those that come (0x8226ADB0).
-        let live = self.cars.keys().filter(|e| !self.taken.contains(e)).count();
+        let live = self.live();
         let room = road_population::MOST_A_FRAME.min(wanted.saturating_sub(live));
         let Some(flood) = self.flood(focus, viewer.look) else {
             return;
