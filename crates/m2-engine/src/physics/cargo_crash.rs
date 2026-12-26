@@ -5,16 +5,18 @@
 //! crash is Unknown: nothing traced there reads or sets a good's velocity
 //! for a crash, and no recording of one was made. Known of the 360, and
 //! kept: goods are bodies of their own, added asleep (0x82165A18), on a bed
-//! that is the truck's own body at friction 0.0 (Xenia cargo4). So only the
-//! bed's walls and gravity hold them, and they keep their speed when the
-//! truck loses its own. The port has that too, but on Rapier the bed's front
-//! wall then stopped them dead, or let them through where it is thin.
+//! that is the truck's own body at friction 0.0 (Xenia cargo4). Inferred from
+//! that: only the bed's walls and gravity hold them, and they keep their own
+//! speed when the truck loses its. The port has them so too, but on Rapier
+//! the bed's front wall then stopped them dead, or let them through where it
+//! is thin.
 //!
 //! The rule: when what a vehicle hits changes its velocity across its bed by
 //! [`CRASH_THROWS`] or more in one 360 update, each good aboard keeps the
-//! speed it had: part of it lifts the good inside the bed's walls, and once
-//! over them it goes on along the bed with the rest. Against the truck, whose
-//! bed may be rearing up under it, it gets no more speed than it had. What is
+//! speed it had: part of it lifts the good inside the bed's walls, slowing
+//! under gravity, and once over them it goes on along the bed with the rest.
+//! That is all against the bed, which may itself be rearing up under it, and
+//! no speed against it is added. What is
 //! under a roof stays. The update (1/30 s, two steps here) is how the 360's car
 //! physics takes a crash's change for its riders (0x8218A138); that it does
 //! so for goods is not known.
@@ -36,8 +38,8 @@ pub const CRASH_NOTED: f32 = 5.0;
 /// that time is one crash. Invented; for the log.
 const CRASH_LASTS: f32 = 1.0;
 
-/// How far over the top of the bed's collision a thrown good's bottom is
-/// sent, metres. Invented.
+/// How far over the top of the vehicle's own collision (its cab too) a
+/// thrown good's bottom rises, metres, against the bed. Invented.
 const CLEARANCE: f32 = 0.25;
 
 /// How long a good may take to rise over the bed, seconds; one that hasn't
@@ -98,13 +100,22 @@ struct Past {
 struct Rising {
     good: r::RigidBodyHandle,
     chassis: r::RigidBodyHandle,
-    /// How fast it rises off the bed, m/s, along the bed's up.
+    /// How fast it rises off the bed now, m/s, along the bed's up, and what
+    /// that loses a second.
     up: f32,
+    gravity: f32,
     /// What it goes on with once over the bed, m/s, in the vehicle's space.
     on: Vec3,
     left: f32,
     /// The steps it was held up for ([`HELD_STEPS`]).
     held: u32,
+}
+
+/// A good sent off its bed that has touched nothing yet but other goods.
+struct Flying {
+    good: r::RigidBodyHandle,
+    /// Continuous collision is on for it: not while it is in a bed's box.
+    swept: bool,
 }
 
 #[derive(Default)]
@@ -114,6 +125,7 @@ pub(super) struct CargoCrashes {
     goods: HashMap<r::RigidBodyHandle, Past>,
     open: Vec<Open>,
     rising: Vec<Rising>,
+    flying: Vec<Flying>,
     done: Vec<CargoCrash>,
 }
 
@@ -175,6 +187,7 @@ impl Physics {
             self.cargo_crashes.goods.clear();
             self.cargo_crashes.changes.clear();
             self.cargo_crashes.rising.clear();
+            self.cargo_crashes.flying.clear();
             self.cargo_crashes.open.clear();
             return;
         }
@@ -249,10 +262,15 @@ impl Physics {
 
         crashes.rising.retain_mut(|rise| {
             rise.left -= dt;
+            rise.up -= rise.gravity * dt;
             let over = self.over_bed(rise);
             if !self.carry_off(rise, over) || !over {
-                return rise.left > 0.0 && rise.held <= HELD_STEPS;
+                return rise.left > 0.0 && rise.up > 0.0 && rise.held <= HELD_STEPS;
             }
+            crashes.flying.push(Flying {
+                good: rise.good,
+                swept: false,
+            });
             if let Some(open) = (crashes.open.iter_mut()).find(|o| o.chassis == rise.chassis) {
                 let left = self.world.bodies.get(rise.good);
                 let speed = left.map_or(0.0, |b| vec3(b.linvel()).length());
@@ -262,6 +280,8 @@ impl Physics {
             }
             false
         });
+
+        self.sweep_flying(&mut crashes.flying);
 
         let mut goods = HashMap::new();
         for &h in &self.cargo_bodies {
@@ -338,6 +358,7 @@ impl Physics {
             good,
             chassis,
             up,
+            gravity,
             on: turn.inverse() * on,
             left: RISES_FOR,
             held: 0,
@@ -382,13 +403,61 @@ impl Physics {
         }
         if let Some(b) = self.world.bodies.get_mut(rise.good) {
             b.set_linvel(vector(v), true);
-            if over {
-                // Swept, as any loose piece is: the reason goods aren't
-                // ([`Physics::add_cargo`]) is the bed they are now off.
-                b.enable_ccd(true);
-            }
         }
         true
+    }
+
+    /// Goods in the air are swept (Rapier's continuous collision), as any
+    /// loose piece is, so they don't pass through what the vehicle hit. Never
+    /// in a bed's box, and no more once they touch anything but other goods:
+    /// swept, a good pressed on by a bed's walls goes through them
+    /// ([`Physics::add_cargo`]), and one may come down on a bed again.
+    fn sweep_flying(&mut self, flying: &mut Vec<Flying>) {
+        if flying.is_empty() {
+            return;
+        }
+        let beds: Vec<_> = (self.vehicles.iter().flatten())
+            .filter(|v| v.bed)
+            .filter_map(|v| Some((v.controller.chassis, self.bed_box(v.controller.chassis)?)))
+            .collect();
+        flying.retain_mut(|f| {
+            let landed = self.touches_other_than_goods(f.good);
+            let on_bed = beds.iter().any(|&(chassis, bed)| {
+                self.good_box(f.good, chassis)
+                    .is_some_and(|g| g.0.cmple(bed.1).all() && bed.0.cmple(g.1).all())
+            });
+            let sweep = !landed && !on_bed;
+            if sweep != f.swept {
+                f.swept = sweep;
+                if let Some(b) = self.world.bodies.get_mut(f.good) {
+                    b.enable_ccd(sweep);
+                }
+                // Without it the fast movers' sweep leaves it alone again.
+                if !sweep {
+                    self.sweeps.remove(&f.good);
+                }
+            }
+            !landed
+        });
+    }
+
+    /// Whether `good` touches anything but goods (or is gone).
+    fn touches_other_than_goods(&self, good: r::RigidBodyHandle) -> bool {
+        let Some(b) = self.world.bodies.get(good) else {
+            return true;
+        };
+        b.colliders().iter().any(|&c| {
+            self.world.narrow_phase.contact_pairs_with(c).any(|pair| {
+                let other = if pair.collider1 == c {
+                    pair.collider2
+                } else {
+                    pair.collider1
+                };
+                let other = self.world.colliders.get(other).and_then(|o| o.parent());
+                pair.has_any_active_contact()
+                    && !other.is_some_and(|o| self.cargo_bodies.contains(&o))
+            })
+        })
     }
 }
 

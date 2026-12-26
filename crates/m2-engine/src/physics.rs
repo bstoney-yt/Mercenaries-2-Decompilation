@@ -15460,18 +15460,19 @@ mod tests {
     /// A parked truck added asleep with six crates loaded asleep on its bed
     /// (walls 0.5 m).
     fn loaded_truck() -> (Physics, VehicleId, Vec<DebrisId>) {
-        loaded_truck_with(false)
+        loaded_truck_with(false, 0.0)
     }
 
-    /// [`loaded_truck`], with a roof on its bed's walls if asked.
-    fn loaded_truck_with(roof: bool) -> (Physics, VehicleId, Vec<DebrisId>) {
+    /// [`loaded_truck`], with a roof on its bed's walls if asked, and a cab's
+    /// back rising `cab` metres over the front one.
+    fn loaded_truck_with(roof: bool, cab: f32) -> (Physics, VehicleId, Vec<DebrisId>) {
         let mut p = ready();
         let id = p.add_vehicle(&car(), Vec3::new(0.0, 0.1, 0.0), 0.0);
         for _ in 0..120 {
             p.step(DT);
         }
         let corners = [[-1.0, -2.2], [1.0, -2.2], [1.0, -0.2], [-1.0, -0.2]];
-        let v: Vec<Vec3> = [1.0, 1.5]
+        let mut v: Vec<Vec3> = [1.0, 1.5]
             .iter()
             .flat_map(|&y| corners.map(|[x, z]| Vec3::new(x, y, z)))
             .collect();
@@ -15479,6 +15480,10 @@ mod tests {
         for i in 0..4u32 {
             let j = (i + 1) % 4;
             faces.extend([[i, j, j + 4], [i, j + 4, i + 4]]);
+        }
+        if cab > 0.0 {
+            v.extend([1.0, -1.0].map(|x| Vec3::new(x, 1.5 + cab, -0.2)));
+            faces.extend([[6, 7, 9], [6, 9, 8]]);
         }
         if roof {
             faces.extend([[4, 5, 6], [4, 6, 7], [4, 6, 5], [4, 7, 6]]);
@@ -15514,6 +15519,11 @@ mod tests {
     /// body touches the wall, and off for the 6 s after that. It has 30 s to
     /// get there.
     fn loaded_truck_into_a_wall(cap: f32, wall: f32) -> LoadedCrash {
+        loaded_truck_crash(cap, wall).0
+    }
+
+    /// [`loaded_truck_into_a_wall`], and the world, truck and crates after.
+    fn loaded_truck_crash(cap: f32, wall: f32) -> (LoadedCrash, Physics, VehicleId, Vec<DebrisId>) {
         let (mut p, id, goods) = loaded_truck();
         let key = StaticKey::Object(7);
         p.add_static(
@@ -15563,7 +15573,7 @@ mod tests {
             .iter()
             .map(|&g| p.debris_place(g).unwrap().w_axis.z)
             .fold(f32::MAX, f32::min);
-        LoadedCrash {
+        let seen = LoadedCrash {
             met_at,
             jolt,
             aboard,
@@ -15575,7 +15585,8 @@ mod tests {
                 .filter(|&&g| p.debris_place(g).unwrap().w_axis.y < 0.5)
                 .count(),
             crashes: p.take_cargo_crashes(),
-        }
+        };
+        (seen, p, id, goods)
     }
 
     // Issue 1644: goods loaded asleep wake with their truck and ride it. A
@@ -15669,12 +15680,116 @@ mod tests {
         println!("fastest {fastest:.1} m/s, roughest {roughest:.2} m/s in an update");
     }
 
+    // Thrown goods rise to [`cargo_crash`]'s clearance over the top of the
+    // vehicle's collision, low walls or a cab's back, and not on past it.
+    #[test]
+    fn thrown_goods_rise_just_over_the_bed_or_the_cab() {
+        for (cab, speed) in [(0.0, 12.0), (0.0, 20.0), (1.5, 12.0), (1.5, 20.0)] {
+            let (mut p, id, goods) = loaded_truck_with(false, cab);
+            p.add_static(
+                StaticKey::Object(7),
+                &CollisionShape::cuboid(Vec3::new(10.0, 8.0, 1.0)),
+                Vec3::new(0.0, 8.0, 40.0),
+                Quat::IDENTITY,
+            );
+            let top = 1.5 + cab;
+            let mut highest = vec![f32::MIN; goods.len()];
+            let (mut apex, mut rest) = (f32::MIN, 0.0);
+            let (mut hit, mut crashes) = (false, Vec::new());
+            for _ in 0..1800 {
+                let v = p.vehicle_velocity(id);
+                p.drive(
+                    id,
+                    VehicleControls {
+                        throttle: if !hit && v.z < speed { 1.0 } else { 0.0 },
+                        ..VehicleControls::default()
+                    },
+                );
+                if !hit {
+                    rest = p.vehicle_transform(id).unwrap().w_axis.y;
+                }
+                p.step(DT);
+                hit |= (p.vehicle_velocity(id) - v).length() > 5.0;
+                // Against the bed, over it: a crate's bottom.
+                for (&g, most) in goods.iter().zip(&mut highest) {
+                    let place = p.vehicle_transform(id).unwrap();
+                    let at = (place.inverse() * p.debris_place(g).unwrap()).w_axis;
+                    if hit && at.z < 0.0 {
+                        *most = most.max(at.y - 0.2 - top);
+                    }
+                    // In the world, over where the top was before the crash.
+                    if hit {
+                        let y = p.debris_place(g).unwrap().w_axis.y;
+                        apex = apex.max(y - 0.2 - top - rest);
+                    }
+                }
+                crashes.extend(p.take_cargo_crashes());
+                if !crashes.is_empty() {
+                    break;
+                }
+            }
+            println!("cab {cab}, {speed} m/s: {highest:.2?} over it, {apex:.2} in the world");
+            assert_eq!(crashes[0].thrown.len(), 6, "cab {cab}: {crashes:?}");
+            assert!((0.0..0.35).contains(&apex), "cab {cab}, {speed}: {apex}");
+            for most in highest {
+                assert!((0.0..0.35).contains(&most), "cab {cab}, {speed}: {most}");
+            }
+        }
+    }
+
+    // Goods thrown out that come down on a bed again ride it as before the
+    // crash: not swept, so its walls hold them as the truck drives on.
+    #[test]
+    fn goods_back_on_the_bed_after_a_crash_stay_as_it_drives_on() {
+        let (_, mut p, id, goods) = loaded_truck_crash(100.0, 39.0);
+        let swept = |p: &Physics| {
+            (goods.iter()).any(|&g| {
+                p.ccd_on(p.debris[g.0].unwrap()) || p.sweeps.contains_key(&p.debris[g.0].unwrap())
+            })
+        };
+        assert!(!swept(&p), "still swept where they landed");
+        p.remove_static(StaticKey::Object(7));
+        // Back in the middle of the floor, the crates put on the bed.
+        p.set_vehicle_velocity(id, Vec3::ZERO);
+        p.place_vehicle(id, Vec3::new(0.0, 0.1, -40.0), Quat::IDENTITY);
+        p.set_vehicle_spin(id, Vec3::ZERO);
+        let place = p.vehicle_transform(id).unwrap();
+        for (k, &g) in goods.iter().enumerate() {
+            let at = Vec3::new((k % 3) as f32 * 0.6 - 0.6, 1.25, (k / 3) as f32 * 0.6 - 1.4);
+            p.move_debris(g, place * Mat4::from_translation(at));
+        }
+        let mut fastest = 0.0f32;
+        for _ in 0..420 {
+            let v = p.vehicle_velocity(id).z;
+            fastest = fastest.max(v);
+            let braking = p.vehicle_transform(id).unwrap().w_axis.z > 0.0;
+            p.drive(
+                id,
+                VehicleControls {
+                    throttle: match (braking, v > 1.0) {
+                        (false, _) => 1.0,
+                        (true, true) => -1.0,
+                        (true, false) => 0.0,
+                    },
+                    ..VehicleControls::default()
+                },
+            );
+            p.step(DT);
+            assert!(!swept(&p), "swept again at {v} m/s");
+        }
+        assert!(fastest > 14.0, "{fastest}");
+        for &g in &goods {
+            let (on, at) = on_loaded_bed(&p, id, g);
+            assert!(on, "a crate left the bed: {at}");
+        }
+    }
+
     // Goods under a roof are not thrown, and lifting them doesn't send the
     // truck up.
     #[test]
     fn a_crash_leaves_goods_under_a_roof() {
         let highest = |roof: bool| {
-            let (mut p, id, _) = loaded_truck_with(roof);
+            let (mut p, id, _) = loaded_truck_with(roof, 0.0);
             p.add_static(
                 StaticKey::Object(7),
                 &CollisionShape::cuboid(Vec3::new(10.0, 4.0, 1.0)),
@@ -15791,7 +15906,8 @@ mod tests {
             let at = hit.met_at.expect("it never touched the wall");
             assert!(at > 20.0, "not at full speed: {hit:?}");
             assert!(hit.jolt > 15.0, "not a hard crash: {hit:?}");
-            assert!(hit.back > 30.0, "left behind: {hit:?}");
+            // Some bounce back off the wall ahead, 16 m at most so far.
+            assert!(hit.back > 10.0, "left behind: {hit:?}");
         }
         for hit in &hits {
             let [crash] = &hit.crashes[..] else {

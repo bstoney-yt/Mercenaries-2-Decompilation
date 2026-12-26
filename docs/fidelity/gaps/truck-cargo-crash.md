@@ -53,10 +53,15 @@ A hard crash now throws the goods out. **The rule is invented**: what the
      A change along the bed's up (a landing), a blast's push and a velocity
      the game sets don't count.
    - The good keeps the speed it had against the truck. Part of it lifts
-     the good inside the walls to 0.25 m over the top of the vehicle's own
-     collision (its cab too), never more than would send it off at 45
-     degrees; the rest carries it on. It gets no more speed against the
-     truck than it had. One held down by a roof stays.
+     the good inside the walls, slowing under gravity, to rise about 0.25 m
+     over the top of the vehicle's own collision (its cab too), never more
+     than would send it off at 45 degrees; the rest carries it on. No speed
+     against the truck is added; the truck's own rearing up comes on top.
+     One held down by a roof stays.
+   - In the air it has continuous collision, so it does not pass through
+     what the truck hit. That ends when it touches anything but other
+     goods, and is off inside a bed's box: with it on, goods pressed on by
+     a bed's walls go through them (`Physics::add_cargo`).
    - 10 m/s: over anything measured in rough driving here, under the
      Chopper seat's 15. No figure for goods is known.
    - One log line for each crash of 5 m/s or more (invented, log only),
@@ -64,6 +69,10 @@ A hard crash now throws the goods out. **The rule is invented**: what the
      `cargo-crash: the <truck>, going <v> m/s, changed by <v> m/s in an
      update: <n> of <n> goods thrown out at <v> m/s, <n> kept; <n> of <n>
      asleep woken (thrown from 10 m/s, invented)`, or `all <n> goods kept`.
+   - Under 5 m/s nothing is logged, even if the knock wakes a parked load:
+     so gentle a knock is not taken for a crash. The limit is a choice, not
+     a finding; driving over the ridges here gave at most 1.3 m/s and the
+     gentle bump 2.5 (P10), so it could be lowered to about 3.
    - When goods sleep and wake, their friction and the bed's are unchanged.
 7. **Verification** (synthetic only), the truck driven into a wall, 29 runs
    of `loaded_truck_crash_speed_sweep`:
@@ -73,7 +82,7 @@ A hard crash now throws the goods out. **The rule is invented**: what the
    | 3.5 to 7.9 m/s | 3 | none | 0 |
    | 10.0 to 24.8 m/s | 26 | all six in every run | 0 |
 
-   In 10 of the 26 one or two crates bounced off the 8 m wall ahead and came
+   In 2 of the 26 one or two crates bounced off the 8 m wall ahead and came
    down on the bed again.
    - `a_crash_at_full_speed_takes_some_goods_off_the_bed`,
      `a_middling_crash_keeps_the_goods_and_says_so`,
@@ -84,6 +93,13 @@ A hard crash now throws the goods out. **The rule is invented**: what the
      velocity by more than 1.3 m/s) and
      `a_hard_landing_keeps_the_goods` (off the ground at 9 m/s): every crate
      stays and nothing counts as a crash.
+   - `thrown_goods_rise_just_over_the_bed_or_the_cab`: at 12 and 20 m/s,
+     over 0.5 m walls and over a panel 2 m above the bed floor, the crates
+     peak 0.07 to 0.18 m over the top against the truck, and 0.08 to 0.27 m
+     over where it was in the world.
+   - `goods_back_on_the_bed_after_a_crash_stay_as_it_drives_on`: thrown
+     crates put back on the bed have no continuous collision and stay while
+     the truck drives off, past 14 m/s, and brakes.
    - `a_crash_leaves_goods_under_a_roof`, `a_loaded_vehicles_crash_is_one_log_line`.
    - **Play check needed:** load a truck, drive over rough ground, then
      crash hard into a wall. Watch the goods, and keep the `cargo-crash:`,
