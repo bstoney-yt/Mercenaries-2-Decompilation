@@ -478,6 +478,76 @@ const PANIC_CHOICE: f32 = 0.5;
 /// the 8 s block can pass and a part be drawn.
 const PANIC_FROM_TIME: f32 = 10.0;
 
+/// The chatter events of a fright (`docs/fidelity/civilians.md`, "What
+/// makes them panic"): `Impact`, said by everyone within 20 m of a round's
+/// or blast's impact (`AIPed_OnImpact` 0x823052A0), and the one everyone
+/// within 20 m of a shot's shooter posts (`AIPed_OnFireShot` 0x82305438;
+/// its word is not known).
+pub const IMPACT_CHATTER: u32 = 0xa9fc_5f87;
+pub const SHOT_CHATTER: u32 = 0x937a_b3bb;
+
+/// What hurt someone, for the casualty log line.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum How {
+    Shot,
+    Blast,
+    RunOver,
+    Blow,
+    Fire,
+    Collapse,
+    Prop,
+    Fall,
+    #[default]
+    Other,
+}
+
+impl How {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Shot => "a shot",
+            Self::Blast => "a blast",
+            Self::RunOver => "a vehicle",
+            Self::Blow => "a blow",
+            Self::Fire => "fire",
+            Self::Collapse => "a collapse",
+            Self::Prop => "a moving prop",
+            Self::Fall => "a fall",
+            Self::Other => "something else",
+        }
+    }
+}
+
+/// A civilian casualty ([`Npc::civilian_casualty`]), for the scripts'
+/// faction manager and the log.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Casualty {
+    /// Their number and, for one the world placed, their spawn entity.
+    pub uid: u64,
+    pub spawn: Option<u32>,
+    pub at: Vec3,
+    pub how: How,
+    /// The hit that did it was hers.
+    pub by_her: bool,
+    /// The scripts are told of it: false for a character of their own who
+    /// may be no civilian ([`Npc::is_civilian`]).
+    pub told: bool,
+    /// It killed them (else they are knocked down).
+    pub killed: bool,
+    /// Their own line for it was posted ([`People::cry_out`]).
+    pub cried: bool,
+    /// How many within [`CASUALTY_PANIC`] run from it.
+    pub fled: usize,
+}
+
+/// What of someone's hurts was hers before a hit that may not be
+/// ([`Npc::account`], [`Npc::not_hers`]).
+#[derive(Clone, Copy, Debug)]
+pub struct Account {
+    hurt: bool,
+    killed: bool,
+    casualty: bool,
+}
+
 /// How far a civilian casualty's panic spreads, metres
 /// (`AIPed_FakeDead_Enter` 0x82301990).
 pub const CASUALTY_PANIC: f32 = 10.0;
@@ -2188,9 +2258,16 @@ pub struct Npc {
     /// A civilian's casualty meter ([`CIV_METER`]): what hits take from
     /// it, a knockdown once it runs low ([`Npc::hurt`]).
     civ_meter: f32,
-    /// A civilian casualty for the scripts' faction manager, since last
-    /// taken ([`Npc::civilian_casualty`]).
-    pub casualty: bool,
+    /// Made a civilian casualty since the panic last spread
+    /// ([`Npc::civilian_casualty`], [`People::spread_casualty_panic`]).
+    casualty: Option<Casualty>,
+    /// Counted as a casualty already: whether to her account.
+    counted: Option<bool>,
+    /// What the next hit is, for the log; [`Npc::hurt`] takes it.
+    pub how: How,
+    /// A civilian hurt since they last cried out ([`People::cry_out`]):
+    /// whether by her.
+    cry: Option<bool>,
     /// Stopped to chat with another walker ([`m2_engine::ped_chat`]), its
     /// step this tick, and how long till they may chat again, s.
     chat: Option<m2_engine::ped_chat::Chat>,
@@ -2199,9 +2276,6 @@ pub struct Npc {
     /// Down as a civilian casualty (`FakeDead`): where the hit came from,
     /// to run from as they get up (`AIPed_FakeDead` exit, 0x82301990).
     fake_dead: Option<Vec3>,
-    /// A casualty just now, here: those within [`CASUALTY_PANIC`] panic
-    /// ([`People::spread_casualty_panic`]).
-    casualty_at: Option<Vec3>,
     /// Worn down to a casualty and not yet knocked down for it: the
     /// controller's request (+0x17DD bit 3) its next update acts on
     /// ([`People::casualties_down`]).
@@ -2727,12 +2801,14 @@ impl Npc {
             uid,
             face_seed: uid.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1,
             civ_meter: CIV_METER,
-            casualty: false,
+            casualty: None,
+            counted: None,
+            how: How::Other,
+            cry: None,
             chat: None,
             chat_step: None,
             chat_ready: 0.0,
             fake_dead: None,
-            casualty_at: None,
             casualty_down: false,
             civ_label: None,
             scared: None,
@@ -3068,7 +3144,7 @@ impl Npc {
             // The kill the scripts' `Object.Kill` posts, each step they
             // are in the swimming state: nobody's doing.
             self.last_hit = None;
-            if self.hurt_by_nobody(f32::INFINITY) {
+            if self.no_casualty(|n| n.hurt_by_nobody(f32::INFINITY)) {
                 eprintln!(
                     "people: {:08x} dies in water out of their depth at {at:.1}",
                     self.spawn.unwrap_or(u32::MAX)
@@ -3208,11 +3284,11 @@ impl Npc {
             &format!("falls {distance:.1} m for {} damage", fell.damage),
             true,
         );
-        let (by_her, killed_by_her, alert) = (self.hurt_by_her, self.killed_by_her, self.alert);
+        let (was, alert) = (self.account(), self.alert);
         self.last_hit = None;
+        self.how = How::Fall;
         let killed = self.hurt(fell.damage, Vec3::ZERO);
-        self.hurt_by_her = by_her;
-        self.killed_by_her = killed_by_her;
+        self.not_hers(was);
         self.alert = alert;
         killed
     }
@@ -3235,37 +3311,121 @@ impl Npc {
     /// raised and the faction manager's script (`MrxFactionManager`, hash
     /// 0xB2CEC5F5) gets `ResolveCivCasualty(nil, nil, attacker)`
     /// (0x823094F0; two nils pushed, then the damage's attacker,
-    /// 0x822F1FB0). The call is made by the mission ([`Npc::casualty`]).
+    /// 0x822F1FB0). The call is made by the mission
+    /// ([`People::take_casualties`]).
     /// The meter is theirs whose object's labels hold `Civ` as the 360
-    /// finds it (the object's labels, table 0x83653C4C; [`Npc::civ_label`]);
-    /// where the scripts' world has not told, the people of no faction
-    /// who are not soldiers (inferred). +0xFF4 is not modelled. The call
-    /// is made by the mission ([`Npc::casualty`]).
+    /// finds it (the object's labels, table 0x83653C4C;
+    /// [`Npc::is_civilian`]).
+    ///
+    /// The damage handler runs the meter before it takes the health
+    /// (0x82289650: 0x82289A24, then 0x82289CE0; read for PR 1654), so a
+    /// hit that kills counts too. One who dies while limp, whose meter
+    /// stood still, counts as they die: the faction manager's own watch on
+    /// `ObjectDeath` of `"civ && human"` charges for that with the same
+    /// script function, and the brain's `FakeDead` meter (0x82301C00) runs
+    /// on; ours have no labelled object to die, so the death is told the
+    /// same way (inferred). Each person counts once to her account (the
+    /// port's rule). Only the living are knocked down
+    /// (inferred: whether `FakeDead` still starts on the hit that killed
+    /// them is not traced).
     ///
     /// From the 360 code, the pedestrian brain's `FakeDead`
     /// (`AIPed_FakeDead_Enter` 0x82301990): on entry it spreads panic to
     /// those within 10 m ([`CASUALTY_PANIC`]); on exit the person panics.
     /// Here they run from where the hit came from (`push` back from them;
     /// inferred: the 360's `AIPed_Panic` takes no source).
-    fn civilian_casualty(&mut self, damage: f32, push: Vec3) {
-        let civ = self
-            .civ_label
-            .unwrap_or(!self.soldier && self.faction.is_none());
-        if !civ || self.down.is_some() || self.ragdoll.is_some() {
+    fn civilian_casualty(&mut self, damage: f32, push: Vec3, how: How) {
+        // A character of the scripts' own with no label told is worn down
+        // and knocked down as before (inferred), but not charged for.
+        let told = self.is_civilian();
+        if !told && (self.civ_label.is_some() || self.soldier || self.faction.is_some()) {
             return;
         }
-        if self.civ_meter < 1.0 {
+        let limp = self.down.is_some() || self.ragdoll.is_some();
+        let worn = !limp && self.civ_meter >= 1.0 && self.civ_meter - damage < 1.0;
+        if !limp && self.civ_meter >= 1.0 {
+            self.civ_meter -= damage;
+        }
+        let killed = self.hp <= 0.0;
+        if let Some(c) = &mut self.casualty {
+            c.killed |= killed;
+            if killed {
+                self.casualty_down = false;
+                self.fake_dead = None;
+            }
             return;
         }
-        self.civ_meter -= damage;
-        if self.civ_meter >= 1.0 || self.hp <= 0.0 {
+        // Once a person to her account; one worn down by another may
+        // still die by her ([`People::spread_casualty_panic`]).
+        if !(worn || killed) || self.counted == Some(true) {
             return;
         }
-        self.casualty_down = true;
-        self.casualty = true;
         let at = self.character.position;
-        self.casualty_at = Some(at);
-        self.fake_dead = Some(at - push.with_y(0.0).normalize_or_zero());
+        self.casualty = Some(Casualty {
+            uid: self.uid,
+            spawn: self.spawn,
+            at,
+            how,
+            by_her: true,
+            told,
+            killed,
+            cried: false,
+            fled: 0,
+        });
+        if !killed {
+            self.casualty_down = true;
+            self.fake_dead = Some(at - push.with_y(0.0).normalize_or_zero());
+        }
+    }
+
+    /// Whether they are a civilian: their object's labels hold `Civ`;
+    /// where the scripts' world has not told, one of no faction who is no
+    /// soldier and not the scripts' own placed character (inferred).
+    fn is_civilian(&self) -> bool {
+        self.civ_label
+            .unwrap_or(!self.soldier && self.faction.is_none() && !self.held)
+    }
+
+    /// What of their hurts is hers so far, before a hit that may be
+    /// another's ([`Npc::not_hers`]).
+    pub fn account(&self) -> Account {
+        Account {
+            hurt: self.hurt_by_her,
+            killed: self.killed_by_her,
+            casualty: self.casualty.is_some(),
+        }
+    }
+
+    /// The hits since `was` ([`Npc::account`]) were not hers: nor is a
+    /// casualty they made.
+    pub fn not_hers(&mut self, was: Account) {
+        self.hurt_by_her = was.hurt;
+        self.killed_by_her = was.killed;
+        self.casualty_not_hers(was);
+    }
+
+    /// A casualty they were made since `was` ([`Npc::account`]) is not to
+    /// her account.
+    pub fn casualty_not_hers(&mut self, was: Account) {
+        if was.casualty {
+            return;
+        }
+        if let Some(c) = &mut self.casualty {
+            c.by_her = false;
+        }
+        if let Some(hers) = &mut self.cry {
+            *hers = false;
+        }
+    }
+
+    /// Runs `kill`, a death with no damage event (the scripts' kill, a body
+    /// put out dead): no casualty and no cry come of it. The 360's
+    /// casualty comes of the damage handler alone (0x82289650).
+    fn no_casualty(&mut self, kill: impl FnOnce(&mut Self) -> bool) -> bool {
+        let had = (self.casualty.take(), self.cry.take());
+        let killed = kill(self);
+        (self.casualty, self.cry) = had;
+        killed
     }
 
     /// Takes `damage`; at no health left, falls: true if it killed.
@@ -3278,11 +3438,9 @@ impl Npc {
     /// event names the piece, not her): as [`Npc::hurt`], leaving who hurt
     /// them, their alert and their hit as they were.
     pub fn hurt_by_nobody(&mut self, damage: f32) -> bool {
-        let (by_her, killed_by_her, alert, hit) =
-            (self.hurt_by_her, self.killed_by_her, self.alert, self.hit);
+        let (was, alert, hit) = (self.account(), self.alert, self.hit);
         let killed = self.hurt(damage, Vec3::ZERO);
-        self.hurt_by_her = by_her;
-        self.killed_by_her = killed_by_her;
+        self.not_hers(was);
         self.alert = alert;
         self.hit = hit;
         killed
@@ -3292,6 +3450,7 @@ impl Npc {
         let by = std::panic::Location::caller();
         let clips = self.clips;
         let last_hit = self.last_hit.take();
+        let how = std::mem::take(&mut self.how);
         if !self.alive {
             // Hit again in the clip they die in: limp now.
             let kept = self.dying.take().map_or(Vec3::ZERO, |d| d.1);
@@ -3305,7 +3464,10 @@ impl Npc {
         self.hurt_by_her = true;
         self.alert = self.soldier;
         self.hit = true;
-        self.civilian_casualty(damage, push);
+        if damage > 0.0 && self.is_civilian() {
+            self.cry = Some(true);
+        }
+        self.civilian_casualty(damage, push, how);
         if self.hp <= 0.0 {
             self.alive = false;
             self.died = true;
@@ -3368,6 +3530,7 @@ impl Npc {
     /// is taken as from the blast to them (inferred).
     pub fn hurt_by_blast(&mut self, damage: f32, push: Vec3, key: Option<u32>, from: Vec3) -> bool {
         self.last_hit = None;
+        self.how = How::Blast;
         let killed = self.hurt(damage, push);
         if self.alive {
             self.stagger_from(&m2_engine::stagger::Event {
@@ -3771,9 +3934,10 @@ impl Npc {
     /// A round from `by`, of another army, takes `damage`, as
     /// [`hurt`](Self::hurt) but not to her account.
     pub fn shot_by_army(&mut self, damage: f32, push: Vec3, by: u32) -> bool {
-        let hers = (self.hurt_by_her, self.killed_by_her);
+        let was = self.account();
+        self.how = How::Shot;
         let killed = self.hurt(damage, push);
-        (self.hurt_by_her, self.killed_by_her) = hers;
+        self.not_hers(was);
         self.shot_by = Some(by);
         killed
     }
@@ -4156,8 +4320,11 @@ impl Npc {
             *t += dt;
         }
         // Knocked down or killed, they fall out of it (inferred: the
-        // 360's seated ragdoll isn't traced).
-        if !self.alive || self.down.is_some() {
+        // 360's seated ragdoll isn't traced). Fleeing, they get up and
+        // run (inferred, as [`Npc::use_disturbed`]: how the 360 gets a
+        // seated pedestrian out on a panic is not traced; held in the
+        // seat they never ran, #1641).
+        if !self.alive || self.down.is_some() || self.flee.is_some() {
             self.seat = None;
         }
         if let Some(seat) = &mut self.seat {
@@ -7308,6 +7475,12 @@ pub struct People {
     deaths: HashMap<u32, Destroyed>,
     /// Answers said, since the start (log).
     pub answers_said: u64,
+    /// Each kind's own chatter table, by its place in `kinds`: civilians'
+    /// voices ([`People::set_chatter`]).
+    kind_chatter: Vec<Option<m2_assets::chatter::ChatterTable>>,
+    /// The civilian casualties not yet told to the scripts
+    /// ([`People::take_casualties`]).
+    casualties: Vec<Casualty>,
     /// Each army's chatter table ([`People::set_chatter`]).
     chatter: HashMap<&'static str, m2_assets::chatter::ChatterTable>,
     /// Her hero's word for the chatter keys (`Jen`, `Chris`, `Mattias`).
@@ -8545,12 +8718,60 @@ impl People {
             return;
         }
         for n in &mut self.npcs {
-            if n.can_panic() && n.panic_run.is_none() && n.character.position.distance(at) < reach {
+            // On the ground plane (0x82304D28).
+            let far = (n.character.position - at).with_y(0.0).length();
+            if n.can_panic() && n.panic_run.is_none() && far < reach {
                 n.panic_flag = Some(at);
             }
         }
         if forced {
             self.panic_block = m2_engine::civ_panic::FORCED_BLOCK;
+        }
+    }
+
+    /// A shot fired at `at` or an impact there (`event` its chatter,
+    /// [`SHOT_CHATTER`] or [`IMPACT_CHATTER`]): civilians within 20 m are
+    /// flagged to panic, by force, and each posts the event (0x82305438,
+    /// 0x823052A0). `Impact` is heard within 50 m; the shot's reach is
+    /// inferred to be the chatter's own 50 m, and what the 360 names as
+    /// either's target is not traced, so lines that test one are not said.
+    pub fn fright(&mut self, at: Vec3, event: u32) {
+        let reach = m2_engine::civ_panic::SHOT_REACH;
+        self.alert_civilians(at, reach, true);
+        for i in 0..self.npcs.len() {
+            let n = &self.npcs[i];
+            if n.can_panic() && (n.character.position - at).with_y(0.0).length() < reach {
+                let facts = m2_engine::chatter_lines::Facts {
+                    speaker_tag: self.speaker_tag(i),
+                    ..Default::default()
+                };
+                self.post(i, event, &facts, None, m2_engine::chatter::RADIUS, 0);
+            }
+        }
+    }
+
+    /// The civilians hurt since the last call each post a line about
+    /// themselves: `Damage` alive, `Destroy` killed, heard within 50 m
+    /// (the damage's own chatter, 0x822882C0, read for PR 1654; the dying's
+    /// `Destroy` set also in `Chatter_OnDeaths` 0x82253040). She is the
+    /// second object where the hit was hers (inferred, as
+    /// [`People::remark_struck`]).
+    fn cry_out(&mut self) {
+        use m2_engine::chatter_lines::{DAMAGE, DESTROY};
+        for i in 0..self.npcs.len() {
+            let Some(hers) = self.npcs[i].cry.take() else {
+                continue;
+            };
+            let (me, alive) = (self.npcs[i].shooter, self.npcs[i].alive);
+            let mut facts = self.chatter_facts(i, Some(me));
+            if hers {
+                facts.second = self.her_words();
+            }
+            let event = if alive { DAMAGE } else { DESTROY };
+            let said = self.post_line(i, event, &facts, Some(me), m2_engine::chatter::RADIUS, 0);
+            if let Some(c) = &mut self.npcs[i].casualty {
+                c.cried = said;
+            }
         }
     }
 
@@ -8607,8 +8828,9 @@ impl People {
                     let seconds = cp::flee_seconds(self.rng.next());
                     self.npcs[i].start_panic_run(from, seconds);
                     eprintln!(
-                        "people: civilian {} panics and flees for {seconds:.1} s",
-                        self.npcs[i].uid
+                        "people: civilian {} panics and flees for {seconds:.1} s, {:.1} m from what frightened them",
+                        self.npcs[i].uid,
+                        self.npcs[i].character.position.distance(from)
                     );
                 }
             }
@@ -8756,8 +8978,24 @@ impl People {
     /// Takes each army's chatter table from the templates' `ChatterSet`s
     /// (once): the table of the army's soldier template (`VZ Soldier`,
     /// `Allied Soldier`, ...; inferred: the port keeps no template for
-    /// each person, so his army's soldier stands for him).
+    /// each person, so his army's soldier stands for him). A civilian has
+    /// their own template's, where they stand in its model.
     pub fn set_chatter(&mut self, templates: &m2_engine::world::Templates) {
+        // Each template's own table, for its civilians, as its kind comes.
+        while let Some(kind) = self.kinds.get(self.kind_chatter.len()) {
+            let table = templates
+                .chatter_of
+                .get(&kind.role.to_ascii_lowercase())
+                .filter(|_| kind.named)
+                .and_then(|h| templates.chatter_tables.get(h))
+                .cloned();
+            eprintln!(
+                "voice: {:?}'s own chatter table: {} sets",
+                kind.role,
+                table.as_ref().map_or(0, |t| t.sets.len())
+            );
+            self.kind_chatter.push(table);
+        }
         if !self.chatter.is_empty() {
             return;
         }
@@ -8826,18 +9064,37 @@ impl People {
         words
     }
 
+    /// Person `i`'s tag as a speaker: his army's, or `Civ` (inferred: it
+    /// is a civilian's label, and key 5 tests the speaker's tags).
+    fn speaker_tag(&self, i: usize) -> Option<u32> {
+        let n = &self.npcs[i];
+        match n.faction {
+            Some(f) => CHATTER_TAGS
+                .iter()
+                .find(|t| t.0 == f)
+                .map(|t| m2_assets::name_hash(t.1)),
+            None => n.is_civilian().then(|| m2_assets::name_hash("Civ")),
+        }
+    }
+
+    /// The chatter table person `i` speaks from: his army's, or a
+    /// civilian's own template's.
+    fn table_of(&self, i: usize) -> Option<&m2_assets::chatter::ChatterTable> {
+        let n = &self.npcs[i];
+        match n.faction {
+            Some(f) => self.chatter.get(f),
+            None if n.is_civilian() => self.kind_chatter.get(n.kind)?.as_ref(),
+            None => None,
+        }
+    }
+
     /// What person `i`'s chatter keys see of `who` as the target
     /// (0x821AC6F8): her words, or a person's ([`People::person_words`]);
     /// how he stands to them; his army's tag.
     fn chatter_facts(&self, i: usize, who: Option<u32>) -> m2_engine::chatter_lines::Facts {
         use m2_engine::chatter_lines::Facts;
         let n = &self.npcs[i];
-        let speaker_tag = n.faction.and_then(|f| {
-            CHATTER_TAGS
-                .iter()
-                .find(|t| t.0 == f)
-                .map(|t| m2_assets::name_hash(t.1))
-        });
+        let speaker_tag = self.speaker_tag(i);
         let (target, hostile) = match who {
             Some(HER) => (
                 self.her_words(),
@@ -8871,15 +9128,27 @@ impl People {
         radius: f32,
         mode: u8,
     ) -> bool {
+        self.npcs[i].alive && self.post_line(i, event, facts, who, radius, mode)
+    }
+
+    /// As [`post`](Self::post), the dying too.
+    fn post_line(
+        &mut self,
+        i: usize,
+        event: u32,
+        facts: &m2_engine::chatter_lines::Facts,
+        who: Option<u32>,
+        radius: f32,
+        mode: u8,
+    ) -> bool {
         let n = &self.npcs[i];
-        if !n.alive
-            || self
-                .her_now
-                .is_none_or(|h| h.distance(n.character.position) > radius)
+        if self
+            .her_now
+            .is_none_or(|h| h.distance(n.character.position) > radius)
         {
             return false;
         }
-        let Some(table) = n.faction.and_then(|f| self.chatter.get(f)) else {
+        let Some(table) = self.table_of(i) else {
             return false;
         };
         let sets = m2_engine::chatter_lines::matching(table, event, facts);
@@ -8988,7 +9257,12 @@ impl People {
             }
             facts.third = vec![TargetWord::Vehicle.hash()];
             let me = self.npcs[j].shooter;
-            self.post(j, DAMAGE, &facts, Some(me), 50.0, 0);
+            // This line for the hit, not another ([`People::cry_out`]).
+            self.npcs[j].cry = None;
+            let said = self.post(j, DAMAGE, &facts, Some(me), 50.0, 0);
+            if let Some(c) = &mut self.npcs[j].casualty {
+                c.cried = said;
+            }
         }
     }
 
@@ -9843,7 +10117,7 @@ impl People {
         let made = self.put_out(template, model, Some(outfit), at, at);
         if let Some(n) = self.npcs.last_mut().filter(|_| made) {
             n.facing = facing;
-            n.hurt(n.hp + 1.0, Vec3::ZERO);
+            n.no_casualty(|n| n.hurt(n.hp + 1.0, Vec3::ZERO));
             n.killed_by_her = false;
             n.hurt_by_her = false;
             n.died = false;
@@ -10225,21 +10499,45 @@ impl People {
 
     /// Those within [`CASUALTY_PANIC`] of a civilian just made a casualty
     /// panic, away from them (`AIPed_FakeDead_Enter` 0x82301990 spreads
-    /// panic within 10 m).
+    /// panic within 10 m). They run at once and are flagged for the long
+    /// flee ([`People::panic_step`]) as any alert flags them (0x82304DE8);
+    /// running at once is the port's (inferred). Each casualty is then
+    /// kept for the scripts ([`People::take_casualties`]).
     pub fn spread_casualty_panic(&mut self) {
-        let spots: Vec<(usize, Vec3)> = self
+        self.cry_out();
+        let made: Vec<(usize, Casualty)> = self
             .npcs
             .iter_mut()
             .enumerate()
-            .filter_map(|(i, n)| Some((i, n.casualty_at.take()?)))
+            .filter_map(|(i, n)| Some((i, n.casualty.take()?)))
             .collect();
-        for (i, at) in spots {
+        for (i, mut c) in made {
+            // Told already, and this death is not hers either.
+            if self.npcs[i].counted.is_some() && !c.by_her {
+                continue;
+            }
+            self.npcs[i].counted = Some(c.by_her);
             for (j, n) in self.npcs.iter_mut().enumerate() {
-                if j != i && n.alive && n.character.position.distance(at) <= CASUALTY_PANIC {
-                    n.panic(at);
+                if j != i && n.can_panic() && n.character.position.distance(c.at) <= CASUALTY_PANIC
+                {
+                    n.panic(c.at);
+                    if n.panic_run.is_none() {
+                        n.panic_flag = Some(c.at);
+                    }
+                    c.fled += usize::from(n.flee.is_some());
                 }
             }
+            if c.told {
+                self.casualties.push(c);
+            }
         }
+    }
+
+    /// The civilian casualties since the last call, their panic spread,
+    /// for the scripts' faction manager.
+    pub fn take_casualties(&mut self) -> Vec<Casualty> {
+        self.spread_casualty_panic();
+        std::mem::take(&mut self.casualties)
     }
 
     /// A blast at `at` reaching `reach` metres is about to hurt people:
@@ -10852,10 +11150,11 @@ impl People {
                     // of hers follow (AllCon001, nightly 2026-12-12: an
                     // Allied vehicle's hit at the Allied HQ became her
                     // `DestroyPerson` and the contract was cancelled).
-                    let hers = (n.hurt_by_her, n.killed_by_her);
+                    let was = n.account();
+                    n.how = How::RunOver;
                     let dead = n.hurt(damage, push);
                     if her_car != Some(car) {
-                        (n.hurt_by_her, n.killed_by_her) = hers;
+                        n.not_hers(was);
                     }
                     if dead {
                         killed += usize::from(n.soldier);
@@ -11733,7 +12032,7 @@ impl People {
             });
         } else if let Some(n) = self.npcs.iter_mut().find(|n| n.spawn == Some(entity)) {
             let hers = n.killed_by_her;
-            n.hurt(f32::INFINITY, Vec3::ZERO);
+            n.no_casualty(|n| n.hurt(f32::INFINITY, Vec3::ZERO));
             // The scripts' doing, not hers.
             n.killed_by_her = hers;
         }
@@ -12936,7 +13235,7 @@ impl People {
             }
             // Killed in their seat: their body lies at the exit.
             if self.dead_in.remove(&s.entity) {
-                npc.hurt(f32::INFINITY, Vec3::ZERO);
+                npc.no_casualty(|n| n.hurt(f32::INFINITY, Vec3::ZERO));
                 eprintln!("people: {:08x} comes in dead at {at:.1}", s.entity);
             }
             self.tell(s, &npc);
@@ -19316,11 +19615,11 @@ pub(crate) mod tests {
         n.soldier = false;
         n.faction = None;
         n.hurt(60.0, Vec3::ZERO);
-        assert!(n.down.is_none() && !n.casualty);
+        assert!(n.down.is_none() && n.casualty.is_none());
         n.hurt(39.5, Vec3::ZERO);
         // A casualty at once; knocked down on the next update, by the
         // engine's stream.
-        assert!(n.casualty && n.casualty_down && n.down.is_none());
+        assert!(n.casualty.is_some() && n.casualty_down && n.down.is_none());
         let mut people = People::default();
         people.npcs.push(n);
         let mut rng = m2_game::script_math::EngineRng::default();
@@ -19340,6 +19639,234 @@ pub(crate) mod tests {
         s.soldier = true;
         s.hurt(200.0, Vec3::ZERO);
         assert!(s.down.is_none() && !s.casualty_down);
+    }
+
+    /// A standing civilian at `x` with `hp` health, spawn `x`.
+    fn civ_at(x: f32, hp: f32) -> Npc {
+        let post = Brain::Post { facing: 0.0 };
+        let at = Vec3::new(x, 0.0, 0.0);
+        let mut n = Npc::new(0, &rig(), at, 0.0, post, Some(x as u32 + 1));
+        n.landed = true;
+        n.soldier = false;
+        n.faction = None;
+        n.hp = hp;
+        n.last_hp = hp;
+        n
+    }
+
+    // #1641: the 360 runs the casualty meter before it takes the health
+    // (0x82289A24, then 0x82289CE0), so a civilian killed is a casualty
+    // and those within 10 m panic (0x82301990). The dead are not knocked
+    // down and count once.
+    #[test]
+    fn a_civilian_killed_is_one_casualty_and_those_near_panic() {
+        let mut people = People {
+            npcs: vec![civ_at(0.0, 100.0), civ_at(6.0, 100.0), civ_at(25.0, 100.0)],
+            ..Default::default()
+        };
+        people.npcs[0].shot_by_army(0.0, Vec3::ZERO, 9);
+        people.npcs[0].hurt(30.0, Vec3::ZERO);
+        assert_eq!(people.npcs[0].civ_meter, 70.0);
+        assert!(people.take_casualties().is_empty(), "only hurt");
+        people.npcs[0].how = How::Shot;
+        assert!(people.npcs[0].hurt(80.0, Vec3::new(0.0, 0.0, 3.0)));
+        let got = people.take_casualties();
+        assert_eq!(got.len(), 1);
+        let c = &got[0];
+        assert!(c.by_her && c.killed && c.how == How::Shot);
+        assert_eq!((c.spawn, c.fled), (Some(1), 1));
+        assert!(people.npcs[1].flees() && !people.npcs[2].flees());
+        people.casualties_down(&mut m2_game::script_math::EngineRng::default());
+        assert!(people.npcs[0].down.is_none());
+        people.npcs[0].hurt(50.0, Vec3::ZERO);
+        assert!(people.take_casualties().is_empty(), "hit again dead");
+    }
+
+    // The attacker is the hit's (0x822F1FB0), not whoever hurt them
+    // before: a soldier's kill of one she grazed is not hers. Nor is a
+    // scripts' kill a casualty at all: it makes no damage event.
+    #[test]
+    fn a_casualty_is_to_the_account_of_the_hit_that_made_it() {
+        let mut people = People {
+            npcs: vec![civ_at(0.0, 100.0), civ_at(30.0, 100.0), civ_at(60.0, 100.0)],
+            ..Default::default()
+        };
+        people.npcs[0].hurt(10.0, Vec3::ZERO);
+        assert!(people.npcs[0].shot_by_army(500.0, Vec3::ZERO, 9));
+        people.npcs[1].how = How::Blast;
+        assert!(people.npcs[1].hurt_by_nobody(500.0));
+        people.script_kill(&mut ground(), 61, false);
+        assert!(!people.npcs[2].alive);
+        let got: Vec<_> = people.take_casualties();
+        let got: Vec<_> = got.iter().map(|c| (c.spawn, c.by_her)).collect();
+        assert_eq!(got, [(Some(1), false), (Some(31), false)]);
+        // Her kill stays hers when something else strikes the body in the
+        // same frame.
+        let mut n = civ_at(0.0, 100.0);
+        n.hurt(200.0, Vec3::ZERO);
+        let was = n.account();
+        n.hurt(5.0, Vec3::ZERO);
+        n.casualty_not_hers(was);
+        assert!(n.casualty.is_some_and(|c| c.by_her));
+    }
+
+    // Worn down and told once; the death after it is not told again. One
+    // a soldier wore down and she then killed is hers. One down whose
+    // meter stands still (0x822D9990's limp test) is told as they die.
+    #[test]
+    fn a_civilian_costs_her_once_however_they_die() {
+        let mut people = People {
+            npcs: vec![civ_at(0.0, 150.0), civ_at(30.0, 150.0), civ_at(60.0, 100.0)],
+            ..Default::default()
+        };
+        people.npcs[0].hurt(120.0, Vec3::ZERO);
+        people.npcs[1].shot_by_army(120.0, Vec3::ZERO, 9);
+        people.npcs[2].hurt(40.0, Vec3::ZERO);
+        people.npcs[2].knock_down_for(5.0, Vec3::ZERO);
+        let got = people.take_casualties();
+        let got: Vec<_> = got.iter().map(|c| (c.spawn, c.by_her, c.killed)).collect();
+        assert_eq!(got, [(Some(1), true, false), (Some(31), false, false)]);
+        for n in &mut people.npcs {
+            assert!(n.hurt(500.0, Vec3::ZERO));
+        }
+        let got = people.take_casualties();
+        let got: Vec<_> = got.iter().map(|c| (c.spawn, c.by_her, c.killed)).collect();
+        assert_eq!(got, [(Some(31), true, true), (Some(61), true, true)]);
+    }
+
+    // Each way of being struck, by the game's own path for it: her car
+    // (knocked down, then killed), another's car, a blast.
+    #[test]
+    fn a_run_over_and_a_blast_make_casualties_too() {
+        let bounds = (Vec3::new(-1.0, 0.0, -2.0), Vec3::new(1.0, 1.5, 2.0));
+        let car = (Mat4::IDENTITY, Vec3::new(0.0, 0.0, 10.0), bounds, 1000.0);
+        for hers in [true, false] {
+            let mut people = People {
+                npcs: vec![civ_at(0.0, 100.0), civ_at(8.0, 100.0)],
+                ..Default::default()
+            };
+            people.npcs[0].character.position = Vec3::new(0.3, 0.0, 1.5);
+            people.her_car = hers.then_some(0);
+            people.traffic(&[car], None);
+            assert!(!people.npcs[0].alive);
+            let got = people.take_casualties();
+            assert_eq!(got.len(), 1);
+            assert_eq!((got[0].how, got[0].by_her), (How::RunOver, hers));
+            assert!(people.npcs[1].flees());
+        }
+        let mut n = civ_at(0.0, 100.0);
+        n.hurt_by_blast(200.0, Vec3::ZERO, None, Vec3::X);
+        let c = n.casualty.expect("a casualty");
+        assert_eq!((c.how, c.by_her, c.killed), (How::Blast, true, true));
+    }
+
+    // The scripts' placed characters are no civilians without a label to
+    // say so; nor is a soldier.
+    #[test]
+    fn the_scripts_people_and_soldiers_are_no_casualties() {
+        let mut held = civ_at(0.0, 100.0);
+        held.held = true;
+        let mut soldier = civ_at(5.0, 100.0);
+        soldier.soldier = true;
+        let mut labelled = civ_at(10.0, 100.0);
+        labelled.held = true;
+        labelled.civ_label = Some(true);
+        for (n, made) in [(held, false), (soldier, false), (labelled, true)] {
+            let mut people = People {
+                npcs: vec![n],
+                ..Default::default()
+            };
+            assert!(people.npcs[0].hurt(150.0, Vec3::ZERO));
+            assert_eq!(!people.take_casualties().is_empty(), made);
+        }
+    }
+
+    // civilians.md: everyone within 20 m of an impact says `Impact` and of
+    // a shot 0x937AB3BB (0x823052A0, 0x82305438), from their own
+    // template's table; one hurt says `Damage` of themselves, one killed
+    // `Destroy`; all within 50 m of her.
+    #[test]
+    fn civilians_cry_out_from_their_own_tables() {
+        use m2_assets::chatter::{ChatterLine, ChatterSet, ChatterTable, NO_KEY};
+        use m2_engine::chatter_lines::{DAMAGE, DESTROY, TargetWord};
+        let me = TargetWord::Myself.hash();
+        let n = NO_KEY;
+        let set = |event, target, id| ChatterSet {
+            keys: [event, target, n, n, n, n],
+            lines: vec![ChatterLine {
+                id,
+                weight: 1.0,
+                missions: [0; 3],
+                flags: 0x19,
+                second: 100.0,
+            }],
+        };
+        let mut people = People {
+            npcs: vec![civ_at(0.0, 100.0), civ_at(10.0, 100.0), civ_at(30.0, 100.0)],
+            kind_chatter: vec![Some(ChatterTable {
+                version: 3,
+                sets: vec![
+                    set(SHOT_CHATTER, n, 1),
+                    set(IMPACT_CHATTER, n, 2),
+                    set(DAMAGE, me, 3),
+                    set(DESTROY, me, 4),
+                ],
+            })],
+            her_now: Some(Vec3::ZERO),
+            ..Default::default()
+        };
+        people.fright(Vec3::ZERO, SHOT_CHATTER);
+        assert_eq!(
+            posted(&mut people),
+            [(0, SHOT_CHATTER, vec![1]), (1, SHOT_CHATTER, vec![1])]
+        );
+        // An impact by the far one, however far the shooter.
+        people.fright(Vec3::new(35.0, 40.0, 0.0), IMPACT_CHATTER);
+        assert_eq!(posted(&mut people), [(2, IMPACT_CHATTER, vec![2])]);
+        assert!(people.npcs[2].panic_flag.is_some());
+        people.npcs[0].hurt(20.0, Vec3::ZERO);
+        people.npcs[1].hurt(200.0, Vec3::ZERO);
+        let c = people.take_casualties();
+        assert_eq!(
+            posted(&mut people),
+            [(0, DAMAGE, vec![3]), (1, DESTROY, vec![4])]
+        );
+        assert!(c.len() == 1 && c[0].cried);
+        // Struck by a car: one line, the contact's.
+        people.npcs[0].hurt(1.0, Vec3::ZERO);
+        people.remark_struck(&[(0, 0)]);
+        people.take_casualties();
+        assert_eq!(posted(&mut people), [(0, DAMAGE, vec![3])]);
+        people.her_now = Some(Vec3::new(0.0, 0.0, 60.0));
+        people.fright(Vec3::ZERO, SHOT_CHATTER);
+        assert!(posted(&mut people).is_empty(), "out of her hearing");
+    }
+
+    // Inferred: held in the seat, one who panicked never ran (PR 1654).
+    #[test]
+    fn a_seated_civilian_who_panics_gets_up_and_runs() {
+        let physics = ground();
+        let seat = m2_engine::spawner_look::Seat {
+            at: Vec3::new(0.0, 1.0, 0.0),
+            turn: Quat::IDENTITY,
+            progress: 1.0,
+        };
+        let mut n = civ_at(0.0, 100.0);
+        n.character.position.y = 1.0;
+        n.seat = Some(seat);
+        let mut rng = Rng::default();
+        for _ in 0..30 {
+            n.update(&physics, &mut rng, None, 1.0 / 30.0);
+        }
+        assert!(n.seat.is_some(), "calm: still seated");
+        let sat = n.character.position;
+        n.start_panic_run(Vec3::new(-5.0, 1.0, 0.0), 30.0);
+        for _ in 0..30 {
+            n.update(&physics, &mut rng, None, 1.0 / 30.0);
+        }
+        assert!(n.seat.is_none());
+        let moved = (n.character.position - sat).with_y(0.0);
+        assert!(moved.length() > 1.0 && moved.x > 0.0, "{moved}");
     }
 
     /// A path spawner's person starts on its route's curve: at the ends

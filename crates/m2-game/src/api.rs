@@ -358,6 +358,10 @@ pub struct Object {
     /// shots, blasts and rams kill): `ObjectDeath` passes it on
     /// ([`crate::events::World::killer`]).
     pub killer: Option<u32>,
+    /// She was charged for this civilian as a casualty already
+    /// (`ResolveCivCasualty`): their death is not charged again
+    /// ([`crate::events::World::casualty_charged`]).
+    pub casualty_charged: bool,
 }
 
 impl Object {
@@ -3110,6 +3114,9 @@ impl World for ScriptWorld {
     fn killer(&self, guid: u32) -> Option<u32> {
         self.objects.get(&guid)?.killer
     }
+    fn casualty_charged(&self, guid: u32) -> bool {
+        self.objects.get(&guid).is_some_and(|o| o.casualty_charged)
+    }
     fn vehicle_of(&self, guid: u32) -> Option<u32> {
         *self.objects.get(&guid)?.vehicle
     }
@@ -3795,6 +3802,7 @@ fn install_ported(
         let health = (o.max_health * fraction).min(o.max_health).max(0.0);
         o.health = health;
         o.alive = true;
+        o.casualty_charged = false;
         // From the 360 code (0x8222C9B8, which the native calls): every
         // node's health back to its most.
         if let Some(t) = w.node_tables.get_mut(&guid) {

@@ -3625,45 +3625,32 @@ impl MissionLink {
         // `CollateralDamage` event, the tutorial and the heroes' lines).
         // The engine pushes two nils and then the damage's attacker
         // (0x822D9990, 0x822F1FB0); the script reads only the third, and
-        // only whether it is a player's character. So it is her when she
-        // hurt them, else nil: run on the game's own script, a soldier's
-        // guid and nil do the same, nothing, and hers charges her.
+        // only whether it is a player's character. So it is her handle
+        // when the hit was hers, else nil, which charges nothing
+        // ([`resolve_civ_casualty`]).
         {
             let civ = m2_assets::name_hash("Civ");
+            let human = m2_assets::name_hash("Human");
             let w = mission.world().borrow();
             for n in &mut game.scene.people.npcs {
                 if n.civ_label.is_none()
                     && let Some(o) = n.spawn.and_then(|g| w.objects.get(&g))
                 {
-                    n.civ_label = Some(o.all_labels().contains(&civ));
+                    // Only a person's object answers: a spawner's person
+                    // stands on the spawner's own (MERCS2-DEV,
+                    // 2026-12-18, PR 1654: those have neither `Civ` nor
+                    // `Human`), and so read as no civilian.
+                    let labels = o.all_labels();
+                    if labels.contains(&civ) {
+                        n.civ_label = Some(true);
+                    } else if labels.contains(&human) {
+                        n.civ_label = Some(false);
+                    }
                 }
             }
         }
-        let casualties: Vec<(u32, bool)> = game
-            .scene
-            .people
-            .npcs
-            .iter_mut()
-            .filter_map(|n| std::mem::take(&mut n.casualty).then_some((n.spawn?, n.hurt_by_her)))
-            .collect();
-        for (g, hers) in casualties {
-            let killer = if hers {
-                PLAYER.to_string()
-            } else {
-                "nil".to_owned()
-            };
-            let call = format!(
-                "local m = rawget(_G, 'MrxFactionManager')                  if type(m) == 'table' and type(m.ResolveCivCasualty) == 'function' then                      m.ResolveCivCasualty(nil, nil, {killer}) return true end return false"
-            );
-            match mission.lua().load(call).eval::<bool>() {
-                Ok(ran) => eprintln!(
-                    "scripts: civilian casualty {g:#x}: ResolveCivCasualty {}",
-                    if ran { "ran" } else { "not loaded" }
-                ),
-                Err(e) => {
-                    eprintln!("scripts: civilian casualty {g:#x}: ResolveCivCasualty failed: {e}")
-                }
-            }
+        for c in game.scene.people.take_casualties() {
+            eprintln!("{}", tell_casualty(mission, &c));
         }
         // The placed people's human states, as they change, for the
         // scripts' `HumanStateTransition` events.
@@ -13247,8 +13234,143 @@ fn send_pursuit_car(
     );
 }
 
+/// The faction manager's `ResolveCivCasualty(nil, nil, attacker)` for a
+/// civilian casualty: false if the scripts have no faction manager. The
+/// attacker is her character as the scripts know it (the guid's handle,
+/// `Player.GetLocalCharacter()`) when the hit was hers, else nil: the
+/// script charges only a player's character, and a bare number is none
+/// (MERCS2-DEV, 2026-12-18, PR 1654: passing 1 left the cash as it was,
+/// her handle took 5,000 off).
+fn resolve_civ_casualty(mission: &Mission, hers: bool) -> mlua::Result<bool> {
+    let killer = if hers {
+        "Player.GetLocalCharacter()"
+    } else {
+        "nil"
+    };
+    let call = format!(
+        "local m = rawget(_G, 'MrxFactionManager') \
+         if type(m) == 'table' and type(m.ResolveCivCasualty) == 'function' then \
+         m.ResolveCivCasualty(nil, nil, {killer}) return true end return false"
+    );
+    mission.lua().load(call).eval::<bool>()
+}
+
+/// Tells the scripts of casualty `c`, once: their object remembers that
+/// she was charged, so that its `ObjectDeath` doesn't charge her again
+/// ([`m2_game::api::Object::casualty_charged`]). Its log line: who, how,
+/// the penalty and what reacted.
+fn tell_casualty(mission: &Mission, c: &crate::npc::Casualty) -> String {
+    let before = mission.resources().0;
+    let told = resolve_civ_casualty(mission, c.by_her);
+    let after = mission.resources().0;
+    if c.by_her
+        && matches!(told, Ok(true))
+        && let Some(g) = c.spawn
+        && let Some(o) = mission.world().borrow_mut().objects.get_mut(&g)
+    {
+        o.casualty_charged = true;
+    }
+    let penalty = match told {
+        Ok(true) => format!(
+            "penalty {:.0} (cash {before:.0} -> {after:.0})",
+            before - after
+        ),
+        Ok(false) => "no penalty: faction manager not loaded".to_owned(),
+        Err(e) => format!("no penalty: ResolveCivCasualty failed: {e}"),
+    };
+    format!(
+        "casualty: civilian {} ({}) at {:.1} {} by {}, {}; {penalty}; own line {}; {} within {:.0} m run",
+        c.uid,
+        c.spawn
+            .map_or_else(|| "no spawn".to_owned(), |g| format!("{g:#x}")),
+        c.at,
+        if c.killed { "killed" } else { "knocked down" },
+        c.how.name(),
+        if c.by_her { "hers" } else { "not hers" },
+        if c.cried { "posted" } else { "none" },
+        c.fled,
+        crate::npc::CASUALTY_PANIC,
+    )
+}
+
 #[cfg(test)]
 mod tests {
+
+    /// #1641, on a stand-in faction manager that charges as economy.md has
+    /// it (5,000, only for a player's character) and watches the deaths of
+    /// `"civ && human"` with the same function: a civilian she kills costs
+    /// her once, whether or not the scripts' object is labelled, another's
+    /// kill nothing; the line says who, how, the penalty and what reacted.
+    #[test]
+    fn a_civilian_she_kills_costs_her_once() {
+        const LABELLED: u32 = 0x40;
+        const HIS: u32 = 0x41;
+        let mut m = Mission::new(GameData::default(), "Mattias", [0.0; 3]).unwrap();
+        let hero = m.world().borrow().player.unwrap();
+        for g in [LABELLED, HIS] {
+            let o = m2_game::api::Object::new("civ", [0.0; 3])
+                .with_label_hashes(["Civ", "Human"].map(m2_assets::name_hash));
+            m.world().borrow_mut().insert(g, o);
+        }
+        m.lua()
+            .load(
+                r#"cash, calls = 100000, 0
+                 MrxPmc = { GetCashQty = function() return cash end }
+                 MrxFactionManager = { ResolveCivCasualty = function(target, with, killer)
+                     calls = calls + 1
+                     if killer ~= nil and killer == Player.GetLocalCharacter() then
+                         cash = cash - 5000
+                     end
+                 end }
+                 Event.CreatePersistent(Event.ObjectDeath, { "civ && human" },
+                     MrxFactionManager.ResolveCivCasualty, {})"#,
+            )
+            .exec()
+            .unwrap();
+        let mut c = crate::npc::Casualty {
+            uid: 7,
+            spawn: Some(LABELLED),
+            at: Vec3::ZERO,
+            how: crate::npc::How::Shot,
+            by_her: true,
+            told: true,
+            killed: true,
+            cried: true,
+            fled: 3,
+        };
+        let line = tell_casualty(&m, &c);
+        for part in [
+            "civilian 7 (0x40)",
+            "killed by a shot, hers",
+            "penalty 5000 (cash 100000 -> 95000)",
+            "own line posted",
+            "3 within 10 m run",
+        ] {
+            assert!(line.contains(part), "{line}");
+        }
+        // Their death reaches the watch, with nobody to charge.
+        m.kill_by(LABELLED, hero);
+        m.tick(0.1);
+        assert_eq!(m.resources().0, 95_000.0);
+        assert_eq!(m.lua().globals().get::<u32>("calls").unwrap(), 2);
+        // A labelled one the meter never told (a rider): the watch's own.
+        m.kill_by(HIS, hero);
+        m.tick(0.1);
+        assert_eq!(m.resources().0, 90_000.0);
+        // No object at all, by her; then another's kill.
+        (c.spawn, c.how) = (None, crate::npc::How::RunOver);
+        assert!(tell_casualty(&m, &c).contains("a vehicle, hers; penalty 5000"));
+        c.by_her = false;
+        assert!(tell_casualty(&m, &c).contains("not hers; penalty 0"));
+        assert_eq!(m.resources().0, 85_000.0);
+        // The bare number the port used to pass is not her.
+        m.lua()
+            .load("MrxFactionManager.ResolveCivCasualty(nil, nil, 1)")
+            .exec()
+            .unwrap();
+        assert_eq!(m.resources().0, 85_000.0);
+    }
+
     /// The intercom scene and the Rubin scene's menu: the script puts eye
     /// and look on a hardpoint of the set ("Position - 0x4000024c::
     /// hp_camera_a"). Before, the view stood at the set's origin looking

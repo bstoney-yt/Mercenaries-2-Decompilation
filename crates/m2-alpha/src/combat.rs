@@ -4644,7 +4644,12 @@ impl Combat {
                     self.hurt_player(f, amount, Some(at));
                 }
                 Who::Person(j) => {
-                    f.people.npcs[j].hurt(amount, Vec3::ZERO);
+                    // Whose fire it is is not kept: a casualty is nobody's.
+                    let n = &mut f.people.npcs[j];
+                    n.how = crate::npc::How::Fire;
+                    let was = n.account();
+                    n.hurt(amount, Vec3::ZERO);
+                    n.casualty_not_hers(was);
                 }
                 Who::Vehicle(i) => {
                     let v = &mut f.vehicles[i];
@@ -4991,7 +4996,11 @@ impl Combat {
                     n.spawn.unwrap_or(0),
                     COLLAPSE_DAMAGE * own
                 );
+                // Who brought it down is not kept: nobody's casualty.
+                n.how = crate::npc::How::Collapse;
+                let was = n.account();
                 n.hurt(COLLAPSE_DAMAGE * own, Vec3::ZERO);
+                n.casualty_not_hers(was);
                 n.knock_down_for(seconds, Vec3::ZERO);
             }
             let her = f.player.character.position;
@@ -6871,7 +6880,12 @@ impl Combat {
         let n = &mut people.npcs[j];
         let push = (n.character.position - at).with_y(0.0);
         eprintln!("bump: a prop hit person {j} for {damage:.1}");
-        n.hurt(damage, push)
+        // Who set it moving is not kept: nobody's casualty.
+        n.how = crate::npc::How::Prop;
+        let was = n.account();
+        let killed = n.hurt(damage, push);
+        n.casualty_not_hers(was);
+        killed
     }
 
     /// Knocks her down for `seconds` (0x82423848's time down): the state
@@ -8805,6 +8819,7 @@ impl Combat {
             self.gun_fired(None, (from, None), (aim, None), MG_FLASH, None);
             if let Some((_, Some(j))) = hit {
                 let soldier = f.people.npcs[j].soldier;
+                f.people.npcs[j].how = crate::npc::How::Shot;
                 if f.people.npcs[j].hurt(MG_DAMAGE, aim * SHOT_PUSH) && soldier {
                     self.remarks.push(Remark::Kill(f.people.victim_words(j)));
                 }
@@ -9397,12 +9412,7 @@ impl Combat {
         let at = from + dir * d;
         match who {
             Some(i) => {
-                let hers: Vec<_> = f
-                    .people
-                    .npcs
-                    .iter()
-                    .map(|n| (n.hurt_by_her, n.killed_by_her))
-                    .collect();
+                let hers: Vec<_> = f.people.npcs.iter().map(crate::npc::Npc::account).collect();
                 let killed = self.round_on_person(
                     f.people,
                     i,
@@ -9412,8 +9422,8 @@ impl Combat {
                     Some(at),
                 );
                 if army {
-                    for (n, (hurt, killed)) in f.people.npcs.iter_mut().zip(hers) {
-                        (n.hurt_by_her, n.killed_by_her) = (hurt, killed);
+                    for (n, was) in f.people.npcs.iter_mut().zip(hers) {
+                        n.not_hers(was);
                     }
                 } else if killed {
                     self.remarks.push(Remark::Kill(Vec::new()));
@@ -9468,17 +9478,12 @@ impl Combat {
         } = hit;
         let at = from + dir * d;
         if let Some(i) = who {
-            let hers: Vec<_> = f
-                .people
-                .npcs
-                .iter()
-                .map(|n| (n.hurt_by_her, n.killed_by_her))
-                .collect();
+            let hers: Vec<_> = f.people.npcs.iter().map(crate::npc::Npc::account).collect();
             let killed =
                 self.round_on_person(f.people, i, (damage, 1.0), key, Vec3::ZERO, Some(at));
             if army {
-                for (n, (hurt, killed)) in f.people.npcs.iter_mut().zip(hers) {
-                    (n.hurt_by_her, n.killed_by_her) = (hurt, killed);
+                for (n, was) in f.people.npcs.iter_mut().zip(hers) {
+                    n.not_hers(was);
                 }
             } else if killed {
                 self.remarks.push(Remark::Kill(Vec::new()));
@@ -9788,6 +9793,7 @@ impl Combat {
                 BASH_DAMAGE * cell
             };
             let soldier = n.soldier;
+            n.how = crate::npc::How::Blow;
             if n.hurt(taken, push) && soldier {
                 self.remarks.push(Remark::Kill(crate::npc::victim_words(n)));
             }
@@ -10788,20 +10794,15 @@ impl Combat {
         for (at, blast, key) in blasts {
             // A soldier's blast isn't to her account.
             let army = armies.contains(&at);
-            let hers: Vec<_> = f
-                .people
-                .npcs
-                .iter()
-                .map(|n| (n.hurt_by_her, n.killed_by_her))
-                .collect();
+            let hers: Vec<_> = f.people.npcs.iter().map(crate::npc::Npc::account).collect();
             if army {
                 self.blame = Blame::NotHers;
             }
             self.explode_keyed(f, at, blast, key);
             self.blame = Blame::Hers;
             if army {
-                for (n, (hurt, killed)) in f.people.npcs.iter_mut().zip(hers) {
-                    (n.hurt_by_her, n.killed_by_her) = (hurt, killed);
+                for (n, was) in f.people.npcs.iter_mut().zip(hers) {
+                    n.not_hers(was);
                 }
             }
         }
@@ -10913,6 +10914,7 @@ impl Combat {
         }
         let n = &mut people.npcs[j];
         let counts = n.alive && n.soldier;
+        n.how = crate::npc::How::Shot;
         let killed = n.hurt(taken, push) && n.soldier;
         self.hits += 1;
         if counts {
@@ -12049,7 +12051,7 @@ fn alarm(people: &mut People, at: Vec3) {
     }
     // A shot frightens civilians within 20 m of it, forced (the 360's
     // AIPed shot message, 0x82305438).
-    people.alert_civilians(at, m2_engine::civ_panic::SHOT_REACH, true);
+    people.fright(at, crate::npc::SHOT_CHATTER);
 }
 
 /// A blast's `Audibility`: the `Explosion` template's (from samples; most
@@ -12068,7 +12070,7 @@ fn alarm_within(people: &mut People, at: Vec3, audibility: f32) {
         }
     }
     // An impact frightens civilians within 20 m of it, forced (0x823052A0).
-    people.alert_civilians(at, m2_engine::civ_panic::SHOT_REACH, true);
+    people.fright(at, crate::npc::IMPACT_CHATTER);
 }
 
 /// What a shot from `origin` along `dir` hits first within `far`: the
@@ -18386,6 +18388,50 @@ pub(crate) mod tests {
         alarm(&mut people, Vec3::ZERO);
         assert!(people.npcs[0].panic_flag.is_some(), "15 m: flagged");
         assert!(people.npcs[1].panic_flag.is_none(), "25 m: not");
+    }
+
+    // Her round and a soldier's through the game's own path for a round:
+    // the casualty says a shot and whose.
+    #[test]
+    fn a_round_that_kills_a_civilian_is_the_shooters_casualty() {
+        for army in [false, true] {
+            let mut physics = crate::npc::tests::ground();
+            let mut player = Player::new(60.0, 0.0, 0.0, None);
+            let mut people = People::default();
+            let post = crate::npc::Brain::Post { facing: 0.0 };
+            let at = Vec3::new(0.0, 0.0, 10.0);
+            let rig = crate::npc::tests::rig();
+            let mut n = crate::npc::Npc::new(0, &rig, at, 0.0, post, Some(1));
+            n.hp = 100.0;
+            n.soldier = false;
+            people.npcs.push(n);
+            let mut field = Field {
+                physics: &mut physics,
+                player: &mut player,
+                people: &mut people,
+                vehicles: &mut Vec::new(),
+                arsenal: &Arsenal::default(),
+                explosives: &mut [],
+            };
+            let mut combat = Combat::default();
+            combat.round_strikes(
+                &mut field,
+                super::DirectHit {
+                    from: Vec3::Y,
+                    dir: Vec3::Z,
+                    d: 10.0,
+                    who: Some(0),
+                    damage: 200.0,
+                    key: None,
+                    owner: None,
+                    army,
+                },
+            );
+            let got = people.take_casualties();
+            assert_eq!(got.len(), 1);
+            assert_eq!(got[0].how, crate::npc::How::Shot);
+            assert_eq!((got[0].by_her, got[0].killed), (!army, true));
+        }
     }
 
     #[test]
