@@ -16545,6 +16545,20 @@ pub(crate) mod tests {
         blast(&mut combat, near);
         assert_eq!(combat.gunner_kills[1], (0x4000_0211, false));
         assert_eq!(combat.tally.kills, kills);
+        // Held invincible by either scripts' host she takes nothing; he
+        // does all the same.
+        for hijack in [false, true] {
+            let mut combat = Combat {
+                invincible: !hijack,
+                hijack_invincible: hijack,
+                hijack_vehicle: hijack.then_some(0),
+                rider_spots: vec![gunner(0.0, 50.0)],
+                ..Combat::default()
+            };
+            blast(&mut combat, near);
+            assert_eq!(combat.gunner_kills, [(0x4000_0211, true)]);
+            assert_eq!(combat.hp, combat.max_hp);
+        }
     }
 
     // A soldier whose gun's own spawner seated him at it (`Emplaced MG DB`)

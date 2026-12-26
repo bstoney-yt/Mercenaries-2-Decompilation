@@ -30,6 +30,16 @@ satellite bomb's frag has none).
 
 Ours: he falls limp at once where he sat.
 
+He leaves no pickup: the game's `Soldier` script has one killed in a seat
+leave nothing (recovered data, `crates/m2-alpha/src/drops.rs`). The script
+also counts his death towards every third soldier's pickup; ours does not.
+
+`Object.SetInvincible` on a gunner is only logged, as for anyone but her
+([hijack-invincibility-and-occupants.md](hijack-invincibility-and-occupants.md)),
+so he can be killed while the scripts hold him. While the scripts hold *her*
+invincible, blasts and her rounds still reach gunners. The rule that foes
+get out of a vehicle she takes is for vehicles; it does not empty a gun.
+
 ## The other kind of gunner
 
 A gun can also seat a soldier by a seat spawner of its own
@@ -80,13 +90,16 @@ this gun.
 - An AI gunner does not turn or fire his gun. The 360's gunners do
   ([soldier-fire-control.md](../soldier-fire-control.md)).
 - His hands looked short of the grips in the picture. The seat, clip and
-  hardpoint are the ones the data names; why is not known. PR 1763 logs
-  where the hands and the gun's nodes are.
+  hardpoint are the ones the data names; why is not known. The log says
+  where the hands and the gun's nodes are
+  ([people-placed-round-vehicles.md](people-placed-round-vehicles.md)).
 - Soldiers' rounds, her blows and vehicles don't hit him. Blasts still
   don't reach the riders in vehicles' open seats.
 - Killing a friendly faction's gunner is not witnessed as a deed.
 - A gun with a gunner whose model is not in yet is offered.
 - A gun turned over keeps its gunner.
+- A gun with both a crewman of its own and a seat spawner would get two
+  soldiers: the spawner waits only for her. No such gun is known.
 
 ## Play check
 
@@ -99,7 +112,9 @@ this gun.
 
 Tests: `a_blast_kills_the_gunner_of_an_emplaced_gun`,
 `her_rounds_kill_the_gunner_of_an_emplaced_gun`,
-`a_dead_gunners_body_lies_by_his_gun`, `a_gun_with_a_gunner_is_not_offered`,
+`a_dead_gunners_body_lies_by_his_gun`,
+`a_foe_gunner_killed_at_his_gun_leaves_only_his_body`,
+`a_gun_with_a_gunner_is_not_offered`,
 `a_crewed_emplaced_gun_stands_and_is_no_person`,
 `a_gun_a_spawner_seats_a_soldier_at_is_his_until_he_dies`,
 `a_blast_and_her_rounds_kill_a_soldier_seated_at_a_gun`. Not tested: that

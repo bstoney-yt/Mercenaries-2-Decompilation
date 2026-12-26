@@ -9764,6 +9764,9 @@ impl People {
     /// how it falls (limp at once); that a dead rider leaves the seat is
     /// the 360's (0x822A5D98). His death is told apart
     /// ([`crate::scene::Scene::gunners_killed`]).
+    /// A foe counts as a soldier here ([`put_out`](Self::put_out)), but his is
+    /// no death of [`take_deaths`](Self::take_deaths): one killed in a seat
+    /// leaves no pickup ([`crate::drops`], from the game's `Soldier` script).
     pub(crate) fn fall_dead(
         &mut self,
         template: &str,
@@ -9778,6 +9781,7 @@ impl People {
             n.hurt(n.hp + 1.0, Vec3::ZERO);
             n.killed_by_her = false;
             n.hurt_by_her = false;
+            n.died = false;
         }
         made
     }
@@ -18273,6 +18277,24 @@ pub(crate) mod tests {
         assert!(!n.alive && !n.killed_by_her && n.spawn.is_none());
         assert_eq!(n.character.position, at);
         assert!(people.all_killed().is_empty());
+    }
+
+    // A foe put out of a seat is an armed soldier (`put_out`). A gunner
+    // killed at his gun goes through it too, but only his body is left: no
+    // soldier who died on foot, who leaves a pickup, and none of the living.
+    #[test]
+    fn a_foe_gunner_killed_at_his_gun_leaves_only_his_body() {
+        let mut people = People::default();
+        people.add_kind(kind("VZ Soldier", true));
+        people.kinds[0].gun = Some(rifle());
+        people.set_hostile(["Vza"].into_iter().collect());
+        let at = Vec3::new(2.0, 1.0, 0.0);
+        assert!(people.fall_dead("VZ Soldier", Some(1), vec![true], at, 0.5));
+        assert_eq!(people.npcs.len(), 1);
+        let n = &people.npcs[0];
+        assert!(!n.alive && !n.flees() && !n.alert);
+        assert!(arsenal().in_persons_hand(n).is_none());
+        assert!(people.take_deaths().is_empty());
     }
 
     /// A wall `half` metres either way along x, 3 m high, at z.
