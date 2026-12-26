@@ -6646,7 +6646,7 @@ impl Combat {
         physics: &Physics,
         (at, radius): (Vec3, f32),
         damage: impl Fn(f32) -> f32,
-        reached: impl Fn(Vec3) -> bool,
+        reached: impl Fn(Vec3, u32) -> bool,
         (key, rays): (Option<u32>, Option<m2_engine::blast_cover::Rays>),
     ) {
         for k in 0..self.rider_spots.len() {
@@ -6664,7 +6664,7 @@ impl Combat {
                 Some(_) => m2_engine::blast_cover::found(at, radius, lo.min(feet), hi),
                 None => d < radius,
             };
-            if !found || !reached(feet) {
+            if !found || !reached(feet, gun) {
                 continue;
             }
             let ahead = r.frame.transform_vector3(Vec3::Z);
@@ -6672,15 +6672,7 @@ impl Combat {
                 let clear: Vec<bool> =
                     m2_engine::blast_cover::rays(mode, at, feet, ahead.x.atan2(ahead.z))
                         .into_iter()
-                        .map(|(from, to)| {
-                            let way = to - from;
-                            let len = way.length();
-                            len < 1e-3
-                                || match physics.cast_ray_keyed(from, way / len, len) {
-                                    None => true,
-                                    Some((.., hit)) => hit == Some(StaticKey::Entity(gun)),
-                                }
-                        })
+                        .map(|(from, to)| way_clear(physics, from, to, Some(gun)))
                         .collect();
                 m2_engine::blast_cover::share(mode, &clear)
             });
@@ -11011,14 +11003,10 @@ impl Combat {
             + usize::from(boxed(f.player.character.position));
         let mode = m2_engine::blast_cover::mode(b.detail, targets);
         let physics: &Physics = f.physics;
-        let through = |feet: Vec3, facing: f32| {
+        let through = |feet: Vec3, facing: f32, gun: Option<u32>| {
             let clear: Vec<bool> = m2_engine::blast_cover::rays(mode, at, feet, facing)
                 .into_iter()
-                .map(|(from, to)| {
-                    let way = to - from;
-                    let d = way.length();
-                    d < 1e-3 || physics.cast_ray(from, way / d, d).is_none()
-                })
+                .map(|(from, to)| way_clear(physics, from, to, gun))
                 .collect();
             m2_engine::blast_cover::share(mode, &clear)
         };
@@ -11048,7 +11036,7 @@ impl Combat {
                 (
                     is_found,
                     if is_found {
-                        through(c.position, n.feet())
+                        through(c.position, n.feet(), n.at_gun)
                     } else {
                         1.0
                     },
@@ -11069,7 +11057,13 @@ impl Combat {
                 n.panic(at);
             }
         }
-        self.blast_gunners(f.physics, (at, reach), hit_by, in_cone, (b.key, Some(mode)));
+        self.blast_gunners(
+            f.physics,
+            (at, reach),
+            hit_by,
+            |feet, _| in_cone(feet),
+            (b.key, Some(mode)),
+        );
         self.blast_explosives(
             (f.explosives, f.physics),
             at,
@@ -11114,7 +11108,7 @@ impl Combat {
                 let before = self.hp;
                 // Her feet: where she stands, or her open seat's place.
                 let feet = her_at.map_or(f.player.character.position, |p| p - Vec3::Y);
-                let cover = through(feet, f.player.facing);
+                let cover = through(feet, f.player.facing, None);
                 if cover < 1.0 {
                     eprintln!(
                         "blast: {:08x}: {cover:.1} of it gets past what is between",
@@ -11454,20 +11448,16 @@ impl Combat {
         let key = Some(m2_assets::name_hash(key));
         f.people.watch_blast(f.physics, at, radius);
         let physics: &Physics = f.physics;
-        let shielded = |to: Vec3| {
+        let shielded = |to: Vec3, gun: Option<u32>| {
             let way = to - at;
             let d = way.length();
-            cover && d > 1.0 && physics.cast_ray(at, way / d, d - 0.5).is_some()
+            cover && d > 1.0 && !way_clear(physics, at, at + way * ((d - 0.5) / d), gun)
         };
-        let through = |feet: Vec3, facing: f32| {
+        let through = |feet: Vec3, facing: f32, gun: Option<u32>| {
             let Some(mode) = mode else { return 1.0 };
             let clear: Vec<bool> = m2_engine::blast_cover::rays(mode, at, feet, facing)
                 .into_iter()
-                .map(|(from, to)| {
-                    let way = to - from;
-                    let len = way.length();
-                    len < 1e-3 || physics.cast_ray(from, way / len, len).is_none()
-                })
+                .map(|(from, to)| way_clear(physics, from, to, gun))
                 .collect();
             m2_engine::blast_cover::share(mode, &clear)
         };
@@ -11483,9 +11473,9 @@ impl Combat {
                 let c = &n.character;
                 let (lo, hi) = body(c.position, c.radius, c.height);
                 m2_engine::blast_cover::found(at, radius, lo, hi)
-                    .then(|| found_d(d) * through(c.position, n.feet()))
+                    .then(|| found_d(d) * through(c.position, n.feet(), n.at_gun))
             } else {
-                (d < radius && !shielded(chest)).then(|| at_d(d))
+                (d < radius && !shielded(chest, f.people.npcs[j].at_gun)).then(|| at_d(d))
             };
             let Some(hurt) = hurt else { continue };
             let own = self.on_person(&f.people.npcs[j], key);
@@ -11506,7 +11496,7 @@ impl Combat {
             physics,
             (at, radius),
             by,
-            |feet| mode.is_some() || !shielded(feet + Vec3::Y),
+            |feet, gun| mode.is_some() || !shielded(feet + Vec3::Y, Some(gun)),
             (key, mode),
         );
         // A blast finds what its box search of the physics world meets
@@ -11523,9 +11513,9 @@ impl Combat {
                 let feet = p - Vec3::Y;
                 let (lo, hi) = body(feet, c.radius, c.height);
                 m2_engine::blast_cover::found(at, radius, lo, hi)
-                    .then(|| found_d(d) * through(feet, f.player.facing) * hers)
+                    .then(|| found_d(d) * through(feet, f.player.facing, None) * hers)
             } else {
-                (d < radius && !shielded(p)).then(|| at_d(d) * hers)
+                (d < radius && !shielded(p, None)).then(|| at_d(d) * hers)
             }
         });
         let mut wrecking = Vec::new();
@@ -11556,7 +11546,7 @@ impl Combat {
                 }
                 _ => 1.0,
             };
-            if d < radius && !shielded(centre) && share > 0.0 {
+            if d < radius && !shielded(centre, None) && share > 0.0 {
                 wrecking.push((i, centre, 1.0 - d / radius, d, share));
             }
         }
@@ -12010,6 +12000,19 @@ fn cast_shot(
         best = Some((t, None));
     }
     best
+}
+
+/// Whether nothing stands between `from` and `to`, bar emplaced gun `gun`:
+/// a blast's rays at the one who sits at it (inferred: he stands up
+/// against it).
+fn way_clear(physics: &Physics, from: Vec3, to: Vec3, gun: Option<u32>) -> bool {
+    let way = to - from;
+    let len = way.length();
+    len < 1e-3
+        || match physics.cast_ray_keyed(from, way / len, len) {
+            None => true,
+            Some((.., hit)) => gun.is_some_and(|g| hit == Some(StaticKey::Entity(g))),
+        }
 }
 
 /// Distance along the ray (unit `dir`) to where it passes within `radius`
@@ -16542,6 +16545,100 @@ pub(crate) mod tests {
         blast(&mut combat, near);
         assert_eq!(combat.gunner_kills[1], (0x4000_0211, false));
         assert_eq!(combat.tally.kills, kills);
+    }
+
+    // A soldier whose gun's own spawner seated him at it (`Emplaced MG DB`)
+    // dies to a blast and to her rounds as any other; his gun, between him
+    // and the blast, stops none of it, though it would for a passer-by.
+    #[test]
+    fn a_blast_and_her_rounds_kill_a_soldier_seated_at_a_gun() {
+        let mut physics = ground();
+        let dt = 1.0 / 60.0;
+        let mut people = People::default();
+        people.npcs.push(Npc::new(
+            0,
+            &rig(),
+            Vec3::new(0.0, 1.0, 0.0),
+            0.0,
+            Brain::Post { facing: 0.0 },
+            Some(1),
+        ));
+        for _ in 0..30 {
+            people.update(&mut physics, &[], Vec3::ZERO, None, dt);
+        }
+        let fresh = people.npcs.remove(0);
+        physics.add_static(
+            StaticKey::Entity(7),
+            &m2_engine::CollisionShape::cuboid(Vec3::new(2.0, 2.0, 0.3)),
+            Vec3::new(0.0, 1.0, 0.85),
+            Quat::IDENTITY,
+        );
+        physics.step(dt);
+        let mut player = Player::new(0.0, 0.0, 60.0, None);
+        let arsenal = Arsenal::default();
+        // Health left to him of 50, at gun `at_gun`.
+        let mut left = |at_gun, act: &dyn Fn(&mut Combat, &mut Field<'_>)| {
+            let mut people = People::default();
+            let mut n = Npc::new(
+                0,
+                &rig(),
+                fresh.character.position,
+                0.0,
+                Brain::Post { facing: 0.0 },
+                Some(1),
+            );
+            n.landed = true;
+            n.hp = 50.0;
+            n.at_gun = at_gun;
+            people.npcs.push(n);
+            let mut combat = Combat::default();
+            let mut field = Field {
+                physics: &mut physics,
+                player: &mut player,
+                people: &mut people,
+                vehicles: &mut Vec::new(),
+                arsenal: &arsenal,
+                explosives: &mut [],
+            };
+            act(&mut combat, &mut field);
+            let n = &people.npcs[0];
+            assert_eq!(n.alive, n.hp > 0.0);
+            n.hp
+        };
+        let near = Vec3::new(0.0, 1.0, 2.5);
+        let blast = |c: &mut Combat, f: &mut Field<'_>| {
+            c.explode_keyed(f, near, Some(test_blast()), test_blast().key);
+        };
+        // The satellite bomb's frag: no `Detail`, what stands between
+        // stops it.
+        let frag = |c: &mut Combat, f: &mut Field<'_>| {
+            let hers = (1.0, "BulletLarge", None);
+            c.harm(f, near, (20.0, 100.0), 0.0, (true, None), hers);
+        };
+        assert!(left(Some(7), &blast) <= 0.0);
+        assert!(left(Some(7), &frag) <= 0.0);
+        assert_eq!(left(None, &frag), 50.0, "the gun is cover to others");
+        // Her rounds, from behind him.
+        let chest = fresh.chest();
+        let rounds = |c: &mut Combat, f: &mut Field<'_>| {
+            for _ in 0..2 {
+                c.projectiles.push(Projectile::Bullet {
+                    at: chest - Vec3::Z * 5.0,
+                    velocity: Vec3::Z * 300.0,
+                    flown: 0.0,
+                    shot: Shot {
+                        ammo: None,
+                        damage: 30.0,
+                        firing: 0,
+                        round: Round::Bullet,
+                    },
+                });
+            }
+            for _ in 0..5 {
+                c.fly(f, dt);
+            }
+        };
+        assert!(left(Some(7), &rounds) <= 0.0);
     }
 
     // Her rounds meet him as they do a rider in an exposed seat.

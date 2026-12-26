@@ -3404,6 +3404,7 @@ impl Game {
                 &mut world.physics,
                 her.and_then(|p| solid_hero(p, &self.boarding)),
             );
+            self.scene.people.her_gun = self.combat.manned.as_ref().map(|m| m.entity);
             self.scene.people.update_with_hints(
                 &mut world.physics,
                 &world.index.spawns,
@@ -3777,6 +3778,8 @@ impl Game {
                 );
             }
         }
+        let spots = &self.combat.rider_spots;
+        self.placed.keep_taken(spots, &mut self.scene.people);
         split("game: pickups");
         self.support_impacts();
         self.strike_impacts(dt);

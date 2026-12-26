@@ -1597,7 +1597,7 @@ impl Hijacks {
     ///
     /// A gunner on an emplaced gun is there to be hit
     /// ([`crate::combat::RiderSpot::prop`]) and keeps the gun from her
-    /// ([`crate::placed::Placed::taken`]); killed, his body falls there and
+    /// ([`crate::placed::Placed::keep_taken`]); killed, his body falls there and
     /// the seat empties. From the 360 code: a rider's body stays in the
     /// world in a `bIsRiderVulnerable` seat (0x822A0958). Inferred: every
     /// emplaced gun's seat is one (the flag it has is logged). Not ported:
@@ -1654,7 +1654,6 @@ impl Hijacks {
         let (before, vehicles): (Vec<_>, Vec<_>) =
             before.into_iter().partition(|s| s.prop.is_some());
         game.combat.rider_spots = vehicles;
-        game.placed.taken.clear();
         for (g, rider, hash, who, at, model) in wanted {
             let template = game.scene.props.get(g).map_or(0, |(p, _)| p.template);
             // An emplaced gun's gunner: his health to start, and whether his
@@ -1768,7 +1767,6 @@ impl Hijacks {
             ));
             if let Some((health, _)) = gunner {
                 r.body = seated_body(&r.rig);
-                game.placed.taken.insert(g);
                 game.combat.rider_spots.push(crate::combat::RiderSpot {
                     vehicle: usize::MAX,
                     prop: Some((g, rider)),
