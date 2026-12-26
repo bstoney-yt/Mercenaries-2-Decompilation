@@ -6062,6 +6062,21 @@ impl Npc {
                     physics
                         .cast_ray(Vec3::new(p.x, 3000.0, p.z), -Vec3::Y, 6000.0)
                         .map(|(d, _)| 3000.0 - d)
+                })
+                // Of something over their feet, the floor under it if they
+                // stand below it: a cage's roof is not ground they are in.
+                .map(|y| {
+                    if y <= p.y + FLOOR_BY_FEET {
+                        return y;
+                    }
+                    let Some(floor) = floor_under_roof(physics, p, self.character.height) else {
+                        return y;
+                    };
+                    eprintln!(
+                        "spawn-roof: {:08x} placed at {p:.1} stays under what is over them (its top at {y:.2}), on the floor at {floor:.2}",
+                        self.spawn.unwrap_or(0)
+                    );
+                    floor
                 });
             // Never onto the sea bed: placed on a dock or deck whose
             // collision isn't in yet, they wait for it (not drawn while
@@ -6074,9 +6089,18 @@ impl Npc {
                 // from there (0x8217C4A8), the fall from that height
                 // counting as any other ([`m2_engine::on_foot::FallWatch`]).
                 // Only one placed into the ground is lifted onto it
-                // (invented: the capsule would drop through).
+                // (invented: the capsule would drop through), and
+                // one under a roof they fit under is not in the ground
+                // ([`floor_under_roof`]).
                 let above = p.y - y;
                 if above < 0.0 {
+                    if above <= -SPAWN_LIFT_LOG {
+                        eprintln!(
+                            "spawn-lift: {:08x} placed at {p:.1} is lifted {:.2} m onto what is over them",
+                            self.spawn.unwrap_or(0),
+                            -above
+                        );
+                    }
                     self.character.position.y = y + 0.05;
                 }
                 let above = above.max(0.0);
@@ -7441,6 +7465,35 @@ pub const SPAWN_WATCH: f32 = 10.0;
 /// Placed this high above the ground or more, m, a person's drop is logged
 /// (`spawn-drop:`). Invented, for checking only.
 pub const SPAWN_DROP_LOG: f32 = 0.5;
+
+/// Placed this far under the surface they are put on or more, m, a
+/// person's lift onto it is logged (`spawn-lift:`): onto the top of
+/// something they were in or under. Invented, for checking only.
+const SPAWN_LIFT_LOG: f32 = 0.5;
+
+/// How far over or under their feet the floor a person is placed on may
+/// lie, m, for [`floor_under_roof`] (invented).
+const FLOOR_BY_FEET: f32 = 0.5;
+
+/// The floor by the feet of someone `height` tall placed at `p`, if they
+/// have room to stand on it: then what is over them is a roof, not ground
+/// they were placed into.
+///
+/// From the 360 code: a person is made where they are put, with no look
+/// for the ground (0x823FE2A0, 0x82176F38, 0x821831B0), so one in a cage
+/// stays in it. The port's look starts 2 m over their feet, to lift those
+/// placed into the ground (invented), and took a lower roof for the ground:
+/// Carmona, waking in his cage, was stood on top of it (#1760).
+fn floor_under_roof(physics: &Physics, p: Vec3, height: f32) -> Option<f32> {
+    let from = p + Vec3::Y * FLOOR_BY_FEET;
+    let (d, _) = physics.cast_ray(from, -Vec3::Y, 2.0 * FLOOR_BY_FEET)?;
+    let floor = from.y - d;
+    // From just over the floor, so as not to meet it.
+    physics
+        .cast_ray(p.with_y(floor + 0.05), Vec3::Y, (height - 0.05).max(0.0))
+        .is_none()
+        .then_some(floor)
+}
 
 /// Over the run: everyone placed, those placed [`SPAWN_DROP_LOG`] or more
 /// up, the highest placed (cm), and the people a fall hurt or killed
@@ -16028,7 +16081,7 @@ pub(crate) mod tests {
     }
 
     /// A spawn named `name` at (x, 0, 0), of no template, model or layer.
-    fn spawn(entity: u32, name: &str, x: f32) -> SpawnPoint {
+    pub(crate) fn spawn(entity: u32, name: &str, x: f32) -> SpawnPoint {
         SpawnPoint {
             entity,
             name: name.into(),
@@ -19119,6 +19172,40 @@ pub(crate) mod tests {
         let (first, npc) = placed(-0.5);
         assert!((0.0..0.1).contains(&first), "{first}");
         assert_eq!(npc.hp, 100.0);
+    }
+
+    // Placed with something over them within the 2 m the look for the
+    // ground starts from: under a roof they can stand under they stay on
+    // the floor; what leaves no room to stand is ground they were placed
+    // into, and they are lifted onto it, as before.
+    #[test]
+    fn someone_placed_under_a_roof_stays_under_it() {
+        let placed = |under: f32, y: f32| {
+            let mut physics = ground();
+            physics.add_static(
+                StaticKey::Entity(5),
+                &CollisionShape::cuboid(Vec3::new(2.0, 0.03, 2.0)),
+                Vec3::Y * (under + 0.03),
+                Quat::IDENTITY,
+            );
+            physics.step(1.0 / 60.0);
+            let mut rng = Rng::default();
+            let post = Brain::Post { facing: 0.0 };
+            let mut npc = Npc::new(0, &rig(), Vec3::Y * y, 0.0, post, Some(1));
+            for _ in 0..120 {
+                npc.update(&physics, &mut rng, None, 1.0 / 60.0);
+            }
+            assert!(npc.landed && npc.hp == 100.0);
+            npc.character.position.y
+        };
+        for y in [-0.3, 0.0, 0.02, 0.05, 0.4] {
+            for under in [1.85, 1.9, 1.93, 2.5] {
+                let at = placed(under, y);
+                assert!((-0.01..0.1).contains(&at), "roof {under}, put at {y}: {at}");
+            }
+            let on = placed(0.8, y);
+            assert!((0.8..1.0).contains(&on), "no room, put at {y}: {on}");
+        }
     }
 
     // 0x82302D90: two strollers coming at each other within 2 m stop and
