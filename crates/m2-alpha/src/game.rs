@@ -2129,7 +2129,13 @@ impl Game {
                         steer,
                         throttle,
                         camera_drive,
-                    } = crate::drive_controls::asked(&intent, heli, v.spec.tracked, player.yaw, dt);
+                    } = crate::drive_controls::asked(
+                        &intent,
+                        heli,
+                        crate::drive_controls::Kind::of(&v.spec),
+                        player.yaw,
+                        dt,
+                    );
                     self.throttle = throttle;
                     self.camera_drive = camera_drive;
                     if flight.is_some() {
@@ -2596,6 +2602,8 @@ impl Game {
                 .as_ref()
                 .filter(|_| self.on_foot)
                 .and_then(|p| p.driving);
+            // Before any AI drives one she has got out of.
+            tell_aboard(&mut world.physics, &self.scene.vehicles, driven);
             let hold = world.settings.detail_radius;
             for (i, v) in self.scene.vehicles.iter_mut().enumerate() {
                 let Some(id) = v.id else { continue };
@@ -11146,6 +11154,51 @@ mod tests {
         game.pursuers.send(kind, "Vza", "x".into(), arrival)
     }
 
+    /// A pursuit's car she takes and leaves is steered by its AI as it was
+    /// before, though the pursuit owns it all along (the review of issue
+    /// 1752: it kept the player's halved steering).
+    #[test]
+    fn a_pursuits_car_she_took_and_left_is_its_ais_again() {
+        let mut game = game_with_people_put_out(&[], Vec3::ZERO);
+        let taken = sent(&mut game, crate::pursuers::Kind::Car);
+        game.pursuers
+            .commandeer(0x77, "Vza", "x".into(), Vec3::ZERO);
+        let mut physics = Physics::new();
+        let mut spec = crate::npc::tests::tank(Default::default());
+        (spec.kind, spec.tracked) = ("car".to_owned(), false);
+        for (k, e) in [taken, 0x77].into_iter().enumerate() {
+            let at = Vec3::X * 20.0 * k as f32;
+            let id = physics.add_vehicle(&spec, at, 0.0);
+            let mut v = crate::traffic::tests::parked(spec.clone(), id, e);
+            v.spot = Some((e, at, 0.0));
+            assert!(game.pursuers.owns(e));
+            game.scene.vehicles.push(v);
+        }
+        let vehicles = &game.scene.vehicles;
+        let aboard = |p: &Physics| [0, 1].map(|i| p.player_aboard(vehicles[i].id.unwrap()));
+        let steer = m2_engine::VehicleControls {
+            steer: 0.4,
+            ..Default::default()
+        };
+        for (i, hers) in [[true, false], [false, true]].into_iter().enumerate() {
+            super::tell_aboard(&mut physics, vehicles, Some(i));
+            assert_eq!(aboard(&physics), hers);
+            super::tell_aboard(&mut physics, vehicles, None);
+            assert_eq!(aboard(&physics), [false, false]);
+            // Its AI's steering reaches the wheel whole: as that of a car
+            // she never sat in.
+            let mut fresh = Physics::new();
+            let never = fresh.add_vehicle(&spec, Vec3::ZERO, 0.0);
+            crate::traffic::drive_ai(&mut fresh, never, steer);
+            let id = vehicles[i].id.unwrap();
+            crate::traffic::drive_ai(&mut physics, id, steer);
+            let wheels = |p: &Physics, id| -> Vec<f32> {
+                p.vehicle_wheels(id).iter().map(|w| w.0).collect()
+            };
+            assert_eq!(wheels(&physics, id), wheels(&fresh, never));
+        }
+    }
+
     /// The view from the origin along `ahead`.
     fn seen_along(ahead: Vec3) -> Option<m2_engine::Frustum> {
         let lens = Mat4::perspective_rh(1.0, 1.0, 0.1, 1000.0);
@@ -12334,6 +12387,22 @@ fn step_fake_wheels(
 /// and hold, even on a hill).
 pub fn driverless_controls() -> VehicleControls {
     VehicleControls::default()
+}
+
+/// Tells every vehicle whether she rides it, in any seat: `hers` alone
+/// ([`Physics::set_player_aboard`]; the 360 sets it as a vehicle's riders
+/// change, 0x82185408). Whoever drives the others: a pursuit's car she took
+/// and left is its AI's again, with none of what a player aboard adds.
+fn tell_aboard(
+    physics: &mut Physics,
+    vehicles: &[crate::scene::ParkedVehicle],
+    hers: Option<usize>,
+) {
+    for (i, v) in vehicles.iter().enumerate() {
+        if let Some(id) = v.id {
+            physics.set_player_aboard(id, hers == Some(i));
+        }
+    }
 }
 
 /// Her body, while others can't walk through it

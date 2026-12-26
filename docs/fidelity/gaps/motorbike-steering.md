@@ -2,7 +2,9 @@
 
 Issue 1752, seen 2026-12-24 on bikes in the city, OilCon021's Devastator
 among them: a small push of the stick threw the bike hard to one side.
-**The cause is not established.** The steering code follows the mapped
+**The cause was found on 2026-12-26:
+[player-aboard-steering.md](player-aboard-steering.md)**; what follows is the
+earlier state. The steering code follows the mapped
 rule; one departure in how its record was read is corrected, and whether
 any bike's record met it is not known here (no game data on the machine
 that made the change).
@@ -28,7 +30,7 @@ that made the change).
    | What | Effect | State |
    |---|---|---|
    | A 0 or missing `LowSpeedSteerSpeed` dropped the low speed, so the wheel swung at `SteerSpeed` from a standstill; a 0 or missing `SteerSpeed` or `SteerMaxAngle` (or a lock of 1.5 or more) dropped the whole record for the defaults: 1 rad at 5 to 10 rad/s | Sharper | Corrected: each field as the record has it, the 360's default (0x823EB210) only for one it lacks. An earlier note gives `LowSpeedSteerSpeed` a range from 0 over the records; which have 0 is not known |
-   | No stick-to-circle remap: half a push asks 0.5 | Gentler, so not the cause | Left |
+   | No stick-to-circle remap: half a push asks 0.5 | Gentler, so not the cause | Ported since, with the shaping after it that makes the original's half push far gentler |
    | The stick's along is not passed to the balance (`BikeFooting::stick` is 0) | No wheelies; the wheelie's yaw never runs | Left |
    | Keys ask for full lock at once; the wheel still swings at the record's speed. What the PC game did is Unknown | Sharp on keys if `SteerSpeed` is high | Left |
    | A bike with no `Bike*` fields gets the Scooter's (**Invented**, `BIKE`); one with no `_CarPhysicsV2` at all gets the 360's default steering | The second is sharp | Left; the log line shows either |

@@ -41,6 +41,27 @@ impl CameraDrive {
     }
 }
 
+/// What kind she drives, as the original's pad handlers part them (a
+/// helicopter goes by its flight tuning instead).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Car,
+    Boat,
+    Tank,
+}
+
+impl Kind {
+    pub fn of(spec: &m2_engine::VehicleSpec) -> Self {
+        if spec.tracked {
+            Kind::Tank
+        } else if spec.is_boat() {
+            Kind::Boat
+        } else {
+            Kind::Car
+        }
+    }
+}
+
 /// What the vehicle is asked, each -1..=1.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Asked {
@@ -48,7 +69,8 @@ pub struct Asked {
     pub ahead: f32,
     /// Across to the right: a helicopter's slide.
     pub across: f32,
-    /// The steering, left positive.
+    /// The steering, left positive; a car's as the original's pad handler
+    /// posts it ([`crate::car_pad`]).
     pub steer: f32,
     /// The throttle the engine's sound and the rest of the game go by.
     pub throttle: f32,
@@ -58,11 +80,12 @@ pub struct Asked {
 
 /// What `intent` asks this tick of `dt` seconds: of a helicopter (`heli`,
 /// its flight tuning and where it is) with the view turned to `yaw`, of a
-/// tank (`tracked`), else of a car or a boat.
+/// `kind` otherwise. Only a car, motorbikes too, takes the stick through
+/// the car's pad handler; a boat takes it as it is (0x824301A0).
 pub fn asked(
     intent: &Intent,
     heli: Option<(FlightTuning, Mat4)>,
-    tracked: bool,
+    kind: Kind,
     yaw: f32,
     dt: f32,
 ) -> Asked {
@@ -79,7 +102,7 @@ pub fn asked(
             camera_drive: CameraDrive::default(),
         };
     }
-    if let Some([stick, pedals]) = intent.pedals.filter(|_| tracked) {
+    if let Some([stick, pedals]) = intent.pedals.filter(|_| kind == Kind::Tank) {
         let (ahead, across) = crate::tank_pad::drive(across, stick, pedals);
         return Asked {
             ahead,
@@ -89,10 +112,14 @@ pub fn asked(
             camera_drive: CameraDrive(intent.pad_pedals),
         };
     }
+    let steer = match (kind, intent.car_steer) {
+        (Kind::Car, Some(s)) => s,
+        _ => across,
+    };
     Asked {
         ahead: along,
         across,
-        steer: -across,
+        steer: -steer,
         throttle: along,
         camera_drive: CameraDrive(along),
     }
@@ -174,7 +201,7 @@ mod tests {
         fn step(&mut self, reset: bool, dt: f32) {
             let mut intent = Intent::from_input(&mut self.input, &CameraConfig::default(), true);
             intent.camera_reset = reset;
-            let a = asked(&intent, None, true, self.player.yaw, dt);
+            let a = asked(&intent, None, Kind::Tank, self.player.yaw, dt);
             self.camera_drive = a.camera_drive;
             self.throttle = a.throttle;
             self.heading += a.steer * 0.8 * dt;
@@ -364,7 +391,7 @@ mod tests {
                 let intent = Intent::from_input(&mut self.input, &CameraConfig::default(), true);
                 let at = self.physics.vehicle_transform(self.id).unwrap();
                 let heli = Some((FlightTuning::DEFAULT, at));
-                let a = asked(&intent, heli, false, self.player.yaw, DT);
+                let a = asked(&intent, heli, Kind::Car, self.player.yaw, DT);
                 self.physics.strafe(self.id, a.across);
                 self.physics.drive(
                     self.id,
@@ -435,8 +462,8 @@ mod tests {
             movement: m2_math::glam::Vec2::new(0.5, 1.0),
             ..Intent::default()
         };
-        for tracked in [false, true] {
-            let a = asked(&intent, None, tracked, 0.0, DT);
+        for kind in [Kind::Car, Kind::Boat, Kind::Tank] {
+            let a = asked(&intent, None, kind, 0.0, DT);
             assert_eq!((a.ahead, a.steer, a.throttle), (1.0, -0.5, 1.0));
             assert_eq!(a.camera_drive.axis(), 1.0);
         }

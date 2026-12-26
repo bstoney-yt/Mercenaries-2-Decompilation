@@ -335,8 +335,11 @@ pub struct Intent {
     /// back), apart, for a tank's throttle ([`crate::tank_pad`]); none in
     /// an intent not read from [`Input`], whose tank goes by `movement`.
     pub pedals: Option<[f32; 2]>,
-    /// The left stick's part of `movement`'s across, right positive, for
-    /// the log ([`crate::bike_log`]).
+    /// How a car is steered, right positive ([`Input::steering`]); none
+    /// in an intent that drives no car on the pad, whose car goes by
+    /// `movement`.
+    pub car_steer: Option<f32>,
+    /// The left stick's part of that, for the log ([`crate::bike_log`]).
     pub steer_stick: f32,
     pub sprint: bool,
     pub walk: bool,
@@ -400,7 +403,8 @@ impl Intent {
                 input.axis(Action::MoveBack, Action::MoveForward),
             ),
             pedals: Some(input.pedals()),
-            steer_stick: input.stick()[0],
+            car_steer: input.steering(),
+            steer_stick: input.car_steer.unwrap_or(0.0),
             sprint: input.held(Action::Sprint),
             walk: input.held(Action::Walk),
             jump: input.take_pressed(Action::MoveUp),

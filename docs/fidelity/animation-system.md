@@ -49,9 +49,9 @@ now given to these functions in the project's Ghidra database
   `Pad_StickToCircle` 0x8242DED8). The helicopter mapping (0x824307C0)
   uses the same remap.
 - The port moves every animated thing every frame, with no distance
-  order or budget, and its pad scales the sticks into a circle, so a
+  order or budget. Its pad scales the sticks into a circle, so a
   diagonal stick gives about 0.71 on each axis where the 360 gives up
-  to 1.
+  to 1; a car's steering is remapped as the 360's (`car_pad.rs`).
 
 ## The animation system (recovered code)
 
@@ -186,13 +186,13 @@ weapon to move to: the next seat number above the current one (below
 | Who animates | the nearest N of up to 1,024, at most 191 a frame | every animated object, every frame |
 | Time budget | 1 ms evaluate, 5 ms with apply, when on | none |
 | Sway joints | damped spring per joint, gain x 0.033 | none found |
-| Stick shape while driving a car | remapped to reach ±1 on diagonals (√2) | scaled into a circle (`pad.rs`), about 0.71 each on a diagonal |
+| Stick shape while driving a car | remapped to reach ±1 on diagonals (√2) | the same for the steering (`car_pad.rs`) |
 | Throttle and brake | A and X, byte / 255; left trigger handbrake | the same buttons (`pad.rs` layout) |
 
 ## Port checklist
 
-1. Steer a car from the left stick through the stick-to-circle remap
-   (√2, clamped to ±1) instead of the circle scaling. The buttons
+1. Done (`car_pad.rs`): steer a car from the left stick through the
+   stick-to-circle remap (√2, clamped to ±1). The buttons
    (A forward, X reverse, left trigger handbrake) already match.
 2. Add sway joints: per joint, drive = acceleration x gain x 0.033
    clamped to the limit, damped, output -1..1, as a rotation or slide.

@@ -440,6 +440,9 @@ pub struct Input {
     stick_pushes: HashSet<Action>,
     /// The left stick, -1..=1 right and forward.
     stick: [f32; 2],
+    /// The left stick across as a car's steering takes it, right positive
+    /// ([`crate::car_pad`]), while the pad drives a car or a boat.
+    pub car_steer: Option<f32>,
     /// The right stick's turn since the last tick, in mouse counts.
     pad_look: (f64, f64),
     /// The pad's on-foot camera turn, radians (yaw right, pitch up).
@@ -606,6 +609,7 @@ impl Input {
         self.pad_holds.clear();
         self.stick_pushes.clear();
         self.stick = [0.0; 2];
+        self.car_steer = None;
         self.pad_look = (0.0, 0.0);
         self.pad_turn = (0.0, 0.0);
         self.look_stick = 0.0;
@@ -642,6 +646,15 @@ impl Input {
         let held = |a| i8::from(self.held.contains(&a));
         let buttons = held(Action::MoveForward) - held(Action::MoveBack);
         [self.stick[1], f32::from(buttons)]
+    }
+
+    /// How a car is steered, right positive, -1..=1: the keys' left and
+    /// right and the left stick as a car's pad handler gives it
+    /// ([`car_steer`](Self::car_steer)); none while the pad drives no car.
+    pub fn steering(&self) -> Option<f32> {
+        let held = |a| i8::from(self.held.contains(&a));
+        let keys = f32::from(held(Action::MoveRight) - held(Action::MoveLeft));
+        self.car_steer.map(|s| (keys + s).clamp(-1.0, 1.0))
     }
 
     /// -1..=1 from a pair of opposing actions: their keys' -1, 0 or 1,

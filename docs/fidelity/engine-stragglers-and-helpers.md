@@ -26,7 +26,7 @@ here is decompiler output.
 | 0x8218B4F0 | `PhysDamage_SpawnEffectTemplate` | builds a transform, spawns a template (Template_Spawn) and posts a damage event |
 | 0x8218F178 | `PhysActor_ApplyImpulseX10` | vec3 x10.0 then 0x8216DCC8 on body index (Havok units) |
 | 0x82198E80 | `PhysAction820C93E8_DeletingDtor` | deleting destructor for a Havok action (vtables 0x820C93E8/0x820C93FC) |
-| 0x8219D0B8 | `PhysVmx_BatchStep8219D0B8` | VMX batch over 0x208 entries of a physics world record; decompile truncated by VMX128 |
+| 0x8219D0B8 | `PhysVmx_BatchStep8219D0B8` | the car step's extra part with a player's character aboard: damping, low-speed steering boost, extra gravity (the count at +0x208 is the car's wheels); corrected 2026-12-26, see [gaps/player-aboard-steering.md](gaps/player-aboard-steering.md) |
 | 0x821A9BA0 | `Obj820C96C8_DeletingDtor` | deleting destructor, vtable 0x820C96C8 |
 | 0x821AD720 | `Ptr_Plus4` | returns p+4 (locomotion node helper) |
 | 0x821ADD88 | `Trees_FreeAllSets` | frees the 0x550-byte tree set array at 0x83133E9C |

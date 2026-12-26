@@ -36,7 +36,7 @@ use crate::durability::FAKE_TO_REAL;
 use crate::people_solid::{SolidPerson, walk_among};
 use crate::tuning::{
     BikeTuning, BoatFloat, BoatTuning, EngineTuning, FlightTuning, Gearbox, Handling, PitTuning,
-    Springs, TankTuning, Tyres,
+    PlayerCar, Springs, TankTuning, Tyres,
 };
 use crate::vehicle::VehicleSpec;
 use rapier3d::prelude as r;
@@ -2748,6 +2748,17 @@ struct VehicleBody {
     own_handling: Option<CarHandling>,
     /// On the AI handling (the 360's flag at the car's +0x15C).
     ai_handling: bool,
+    /// What a player's character aboard adds ([`steady_player_car`]);
+    /// `None` for anything but a car or motorbike.
+    player_car: Option<PlayerCar>,
+    /// A player's character rides it, in any seat
+    /// ([`Physics::set_player_aboard`]).
+    player_aboard: bool,
+    /// What its driver asks of it now, for [`steady_player_car`].
+    asked: PlayerAsked,
+    /// Its steering boost as it eases ([`PlayerCar::boost`]; the 360's
+    /// +0x4C), left positive.
+    boost: f32,
     /// Each wheel's damper as the 360's wheel step runs it ([`Damper`]),
     /// in wheel order; empty for a tank.
     dampers: Vec<Damper>,
@@ -4770,6 +4781,73 @@ fn drive_axles(v: &VehicleBody, bodies: &mut r::RigidBodySet, dt: f32) {
     }
 }
 
+/// What [`steady_player_car`] reads of a car's inputs, as its axles have
+/// them: its steering (left positive), throttle, brake (0 to 1 each) and
+/// handbrake.
+#[derive(Clone, Copy, Debug, Default)]
+struct PlayerAsked {
+    steer: f32,
+    open: f32,
+    pressed: f32,
+    held: bool,
+}
+
+/// Steadies and turns a car or motorbike a player's character is aboard, a
+/// step `dt`, after its axles have pushed it (from the 360 code,
+/// 0x8219D0B8; [`PlayerCar`]). With at least half its wheels on the ground:
+///
+/// - braking hard (over 0.9) in a forward gear, its spin about the vertical
+///   gains its steering x its speed (at most 20 km/h) x 0.025 a second;
+/// - it is slowed along its ahead axis and its spin is damped about each of
+///   its own axes;
+/// - its boost turns it about the ground's normal the way it is steered.
+///
+/// Not here: what the 360 code does in it while it slides on the handbrake
+/// (its +0x50 over 0.1: pushes, a turn, and less damping about its up
+/// axis), as the port has no such slide; and its `GravityFactor`, which the
+/// step adds for every car.
+fn steady_player_car(v: &mut VehicleBody, bodies: &mut r::RigidBodySet, dt: f32) {
+    let Some(t) = v.player_car.filter(|_| v.player_aboard) else {
+        return;
+    };
+    let Some(body) = bodies.get_mut(v.controller.chassis) else {
+        return;
+    };
+    let wheels = v.controller.wheels();
+    let normals: Vec<Vec3> = wheels
+        .iter()
+        .filter(|w| w.raycast_info().is_in_contact)
+        .map(|w| vec3(w.raycast_info().contact_normal_ws))
+        .collect();
+    if normals.is_empty() || normals.len() < wheels.len() / 2 {
+        return;
+    }
+    let speed = level_speed(body);
+    let quick = t.quick(speed);
+    let forward = v.gearbox.gear != 0;
+    if v.asked.pressed > 0.9 && forward {
+        let gain = v.asked.steer * (speed * 3.6).min(20.0) * 0.025 * dt;
+        body.set_angvel(body.angvel() + r::Vector::Y * gain, true);
+    }
+    let turn = Quat::from_array(body.position().rotation.to_array());
+    let (side, up, ahead) = (turn * Vec3::X, turn * Vec3::Y, turn * Vec3::Z);
+    let slow = ahead * -(t.ahead_damp * vec3(body.linvel()).dot(ahead));
+    body.apply_impulse(vector(slow * v.mass * dt), true);
+    let spin = vec3(body.angvel());
+    let [x, y, z] = t.spin_damp;
+    let damp =
+        side * (x * spin.dot(side)) + up * (y * spin.dot(up)) + ahead * (z * spin.dot(ahead));
+    let on = forward
+        && !v.asked.held
+        && v.asked.pressed == 0.0
+        && normals.len() == wheels.len()
+        && v.footing >= 1.0;
+    v.boost = t.boost(v.boost, on, v.asked.open * v.asked.steer, speed, dt);
+    let normal = normals.iter().sum::<Vec3>() / normals.len() as f32;
+    let push = normal * (t.steer_boost * v.boost) - damp * quick;
+    body.apply_torque_impulse(vector(push * v.mass * dt), true);
+}
+
 /// Queries that see everything but ragdolls, rubble and vehicles' own
 /// shapes (their hulls stand for them).
 fn solid<'a>() -> r::QueryFilter<'a> {
@@ -5698,6 +5776,7 @@ impl Physics {
                 }
                 push_axles(v, &mut w.bodies, dt);
                 drive_axles(v, &mut w.bodies, dt);
+                steady_player_car(v, &mut w.bodies, dt);
             }
             if v.car_hull
                 && !v.wrecked
@@ -7940,6 +8019,10 @@ impl Physics {
             held: false,
             own_handling: car_hull.then_some(own),
             ai_handling: false,
+            player_car: car_hull.then(|| spec.tuning.player_car.unwrap_or(PlayerCar::DEFAULT)),
+            player_aboard: false,
+            asked: PlayerAsked::default(),
+            boost: 0.0,
             dampers,
             rest: (hull.is_none() && rotor.is_none()).then(Rest::default),
             before: Vec3::ZERO,
@@ -7974,7 +8057,10 @@ impl Physics {
     /// Sets a vehicle's throttle (-1 reverse to 1 full ahead), steering
     /// (-1 left to 1 right) and handbrake. Throttle against the way the
     /// vehicle rolls brakes it; with no throttle it rolls to a stop.
-    pub fn drive(&mut self, id: VehicleId, controls: VehicleControls) {
+    ///
+    /// A car's or motorbike's steering is shaped first while a player's
+    /// character is aboard ([`PlayerCar::steering`]).
+    pub fn drive(&mut self, id: VehicleId, mut controls: VehicleControls) {
         if !controls.parked && (controls.throttle != 0.0 || controls.steer != 0.0 || controls.brake)
         {
             self.let_go_vehicle(id);
@@ -7997,6 +8083,9 @@ impl Physics {
         if let Some(rotor) = &mut v.rotor {
             rotor.controls = controls;
             return;
+        }
+        if v.player_car.is_some() && v.player_aboard {
+            controls.steer = PlayerCar::steering(controls.steer);
         }
         // A sleeping tank's tracks don't run; any input wakes it (see
         // [`Rest`]).
@@ -8071,6 +8160,16 @@ impl Physics {
         v.braking = !controls.parked && (controls.brake || pressed > 0.0);
         v.backing = !controls.parked && throttle < 0.0;
         v.pulling = !controls.parked && !controls.brake && open > 0.0;
+        v.asked = if controls.parked {
+            PlayerAsked::default()
+        } else {
+            PlayerAsked {
+                steer: controls.steer.clamp(-1.0, 1.0),
+                open,
+                pressed,
+                held: controls.brake,
+            }
+        };
         // Its engine drives its wheels as the 360 code's does
         // ([`EngineTuning::step`]; the drive path at 0x8219C9EC): with at
         // least half its wheels down, its torque through the gear it is in
@@ -8646,6 +8745,26 @@ impl Physics {
             v.gearbox.rpm = e.rpm.0;
         }
         true
+    }
+
+    /// Says whether a player's character rides a vehicle, in any seat (the
+    /// 360's byte at the vehicle's +0x40, set by 0x8217DC38 as its riders
+    /// change). A car or motorbike with one aboard has its steering shaped
+    /// and is steadied and turned as [`PlayerCar`] tells; one an AI drives
+    /// alone is not. Nothing else goes by it here.
+    pub fn set_player_aboard(&mut self, id: VehicleId, aboard: bool) {
+        if let Some(v) = self.vehicles.get_mut(id.0).and_then(Option::as_mut) {
+            v.player_aboard = aboard;
+        }
+    }
+
+    /// Whether a player's character rides a vehicle, as last told
+    /// ([`Physics::set_player_aboard`]).
+    pub fn player_aboard(&self, id: VehicleId) -> bool {
+        self.vehicles
+            .get(id.0)
+            .and_then(Option::as_ref)
+            .is_some_and(|v| v.player_aboard)
     }
 
     /// Whether a car is on the AI handling ([`Physics::set_driver`]).
@@ -16161,6 +16280,316 @@ mod tests {
         let (_, own) = bike_turn(m151, 70.0, 0.25, 0.25);
         let (_, default) = bike_turn(crate::tuning::Handling::DEFAULT, 70.0, 0.25, 0.25);
         assert!(default > own * 2.0, "{own} and {default}");
+    }
+
+    /// The Chopper's `_CarPhysicsV2` as its running car held it in the
+    /// original (read from its memory while it was ridden, 2026-12-26, issue
+    /// 1752). What was not read is a [`StandIn`].
+    const CHOPPER_CAR: PlayerCar = PlayerCar {
+        ahead_damp: 0.01,
+        spin_damp: [2.0, 3.0, 2.0],
+        steer_boost: 5.0,
+        low_speed: 40.0 / 3.6,
+    };
+    const CHOPPER_STEERING: Handling = Handling {
+        steer_lock: 0.7,
+        steer_speed: 0.75,
+        low_speed: 40.0 / 3.6,
+        low_steer_speed: 2.0,
+        high_speed_loss: 0.73,
+        loss_braking: 0.5,
+        loss_coasting: 0.72,
+        inertia: 0.985,
+        no_input_inertia: 0.95,
+        diff_sign_inertia: 0.86,
+    };
+    const CHOPPER_BALANCE: BikeTuning = BikeTuning {
+        roll_rate: 0.7,
+        roll_angle: (0.6, 0.3),
+        roll_input: 0.1,
+        roll: 20.0,
+        wheelie: 0.5,
+        pitch_strength: (6.0, 100.0),
+        pitch_high_speed: 1.0,
+        wheelie_steer: 2.0,
+        side_damp: 10.0,
+        damp: [10.0, 10.0, 0.5],
+        air: (5.0, 1.5),
+        low_speed: 40.0 / 3.6,
+        inertia: [1.5, 0.5, 1.5],
+        centre_of_mass: [0.0; 3],
+    };
+
+    /// What of the Chopper was not read: how far ahead of and behind its
+    /// centre of mass its wheels are, metres, its back wheel's sideways grip
+    /// and its engine's torque.
+    #[derive(Clone, Copy, Debug)]
+    struct StandIn {
+        front: f32,
+        back: f32,
+        back_grip: f32,
+        torque: f32,
+    }
+
+    impl StandIn {
+        /// Chosen to ride as our own build of 2026-12-26 was measured to,
+        /// before a player's character aboard changed anything
+        /// ([`RIDES`]); the original's turns were not used for it.
+        const CHOPPER: StandIn = StandIn {
+            front: 0.9,
+            back: 0.5,
+            back_grip: 2.8,
+            torque: 47.0,
+        };
+    }
+
+    /// The measured rides, side by side with the same raw stick (issue
+    /// 1752): how fast it went, km/h, how far the stick was pushed, and its
+    /// most turn, degrees a second, in our build of then and in the
+    /// original.
+    const RIDES: [(f32, f32, f32, f32); 4] = [
+        (21.0, 0.5, 36.0, 9.0),
+        (21.0, 1.0, 88.0, 59.0),
+        (50.0, 0.5, 36.0, 9.0),
+        (50.0, 1.0, 96.0, 57.0),
+    ];
+
+    /// One push of the stick on the Chopper's stand-in.
+    #[derive(Clone, Copy, Debug, Default)]
+    struct Push {
+        /// Its most turn, degrees a second to the right, the mean of each
+        /// third of a second as the original's were measured.
+        turn: f32,
+        /// The same a second after letting go.
+        after: f32,
+        /// Its front wheel's most angle and its most lean, degrees.
+        wheel: f32,
+        lean: f32,
+        /// Its speed as the stick is pushed and let go, km/h.
+        speed: (f32, f32),
+    }
+
+    /// Rides it from a standstill, throttle open, with the steering `asked`
+    /// (right positive) for a second from `kmh` on, then let go: with a
+    /// player's character `aboard`, or not, as an AI's.
+    fn chopper_push(s: StandIn, kmh: f32, asked: f32, aboard: bool) -> Push {
+        let mut p = Physics::new();
+        floor(&mut p, 1, 0.0, 0.0, 0.0, 2000.0);
+        let wheel = |z: f32| crate::vehicle::WheelSpec {
+            centre: Vec3::new(0.0, 0.36, z),
+            radius: 0.36,
+            width: 0.15,
+            steers: z > 0.0,
+        };
+        let hull = (Vec3::new(-0.45, 0.1, -1.1), Vec3::new(0.45, 1.3, 1.1));
+        let mut bike = VehicleSpec {
+            wheels: vec![wheel(s.front), wheel(-s.back)],
+            bounds: hull,
+            hull,
+            mass: 300.0,
+            ..car()
+        };
+        let t = &mut bike.tuning;
+        t.max_speed = Some(110.0 / 3.6);
+        t.handling = Some(CHOPPER_STEERING);
+        t.player_car = Some(CHOPPER_CAR);
+        t.bike = Some(BikeTuning {
+            centre_of_mass: [0.0, 0.0, (s.back - s.front) * 0.5],
+            ..CHOPPER_BALANCE
+        });
+        t.springs = Some(Springs {
+            strength: (25.0, 25.0),
+            damping: (3.0, 3.0),
+            stretch: (0.3, 0.3),
+            squeeze: (0.3, 0.3),
+            extra: 0.0,
+            gravity_factor: 1.5,
+            radius: (0.36, 0.36),
+        });
+        t.tyres = Some(Tyres {
+            rolling: (0.1, 0.1),
+            brake: (5.0, 5.0),
+            emergency: (0.1, 0.1),
+            side: (1.4, s.back_grip),
+            low_speed: 40.0 / 3.6,
+            high_speed_grip: 1.5,
+            sway: 0.9,
+            max_slope: std::f32::consts::FRAC_PI_4,
+        });
+        t.engine = Some(EngineTuning {
+            torque: s.torque,
+            rpm: (1000.0, 5000.0, 8000.0),
+            upshift: 7000.0,
+            downshift: 4000.0,
+            clutch_delay: 0.2,
+            primary: 3.5,
+            gears: [2.0, 1.35, 0.9, 0.6, 0.4],
+            reverse: 1.0,
+            radius: 0.36,
+            front_radius: 0.36,
+            torque_at: (1.0, 1.0),
+            reverse_speed: 50.0 / 3.6,
+            slip: 2000.0,
+            split: 1.0,
+        });
+        let id = p.add_vehicle(&bike, Vec3::new(0.0, 0.1, -900.0), 0.0);
+        p.set_player_aboard(id, aboard);
+        let ride = |p: &mut Physics, right: f32| {
+            p.drive(
+                id,
+                VehicleControls {
+                    throttle: 1.0,
+                    steer: -right,
+                    ..Default::default()
+                },
+            );
+            p.step(DT);
+        };
+        for _ in 0..1200 {
+            if p.vehicle_speed(id) * 3.6 >= kmh {
+                break;
+            }
+            ride(&mut p, 0.0);
+        }
+        let speed = |p: &Physics| p.vehicle_speed(id) * 3.6;
+        let mut out = Push {
+            speed: (speed(&p), 0.0),
+            ..Push::default()
+        };
+        let mut turns = Vec::new();
+        for k in 0..120 {
+            if k == 60 {
+                out.speed.1 = speed(&p);
+            }
+            ride(&mut p, if k < 60 { asked } else { 0.0 });
+            turns.push(-p.vehicle_spin(id).y.to_degrees());
+            out.wheel = out.wheel.max(-p.vehicle_wheels(id)[0].0.to_degrees());
+            let side = p.vehicle_transform(id).unwrap().transform_vector3(Vec3::X);
+            out.lean = out.lean.max(side.y.asin().to_degrees());
+        }
+        let mean = |w: &[f32]| w.iter().sum::<f32>() / w.len() as f32;
+        let means: Vec<f32> = turns.windows(20).map(mean).collect();
+        out.turn = means.iter().copied().fold(0.0, f32::max);
+        out.after = mean(&turns[110..]);
+        out
+    }
+
+    /// The stand-in without what a player's character aboard adds, asked
+    /// what our build then asked for half a push (0.34, XInput's dead zone
+    /// alone): it turns as that build was measured to.
+    #[test]
+    fn the_choppers_stand_in_rides_as_our_build_was_measured() {
+        for (kmh, push, ours, _) in RIDES {
+            let asked = if push < 1.0 { 0.34 } else { 1.0 };
+            let r = chopper_push(StandIn::CHOPPER, kmh, asked, false);
+            assert!((r.turn / ours - 1.0).abs() < 0.15, "{kmh}, {push}: {r:?}");
+        }
+    }
+
+    /// The same stand-in with a player's character aboard, against the
+    /// original: 0x82189AC8's shaping and 0x8219D0B8's damping and boost.
+    ///
+    /// A full push comes within 15% of the original's turn. Half a push
+    /// comes to 7.0 and 7.5 of its 9 deg/s, 17 to 22% low. Rounding the
+    /// original's to a whole degree can't explain that; the cause is not known
+    /// (`docs/fidelity/gaps/player-aboard-steering.md`), so that is held to
+    /// 25%. The pad's half push asks 0.2444 and its quarter push 0
+    /// (`m2_alpha`'s `car_pad`).
+    #[test]
+    fn a_player_on_the_chopper_turns_it_as_the_original() {
+        for (kmh, push, _, original) in RIDES {
+            let (asked, within) = if push < 1.0 {
+                (0.2444, 0.25)
+            } else {
+                (1.0, 0.15)
+            };
+            let r = chopper_push(StandIn::CHOPPER, kmh, asked, true);
+            let off = r.turn / original - 1.0;
+            assert!(off.abs() < within, "{kmh}, {push}: {r:?}");
+            // Its lean on a full push was 18 and 20 degrees, on half 3.
+            let lean = if push < 1.0 { 0.0..5.0 } else { 16.0..23.0 };
+            assert!(lean.contains(&r.lean), "{kmh}, {push}: {r:?}");
+            // Let go, it is near straight in about a second: 11 deg/s after
+            // the full push from 21 km/h, where our build still turned 28.
+            assert!(r.after < 16.0, "{kmh}, {push}: {r:?}");
+        }
+        let r = chopper_push(StandIn::CHOPPER, 21.0, 0.0, true);
+        assert!(r.turn < 0.5, "a quarter push: {r:?}");
+    }
+
+    /// Both sides alike, and a stick held all the way asks the wheel for all
+    /// it can turn, as a key does.
+    #[test]
+    fn a_player_steers_both_sides_alike_and_a_full_push_whole() {
+        let mut car = car();
+        car.tuning.player_car = Some(CHOPPER_CAR);
+        let turn = |steer: f32, aboard: bool| {
+            let mut p = Physics::new();
+            floor(&mut p, 1, 0.0, 0.0, 0.0, 2000.0);
+            let id = p.add_vehicle(&car, Vec3::new(0.0, 0.5, -900.0), 0.0);
+            p.set_player_aboard(id, aboard);
+            for k in 0..240 {
+                p.drive(
+                    id,
+                    VehicleControls {
+                        throttle: 1.0,
+                        steer: if k < 180 { 0.0 } else { steer },
+                        ..Default::default()
+                    },
+                );
+                p.step(DT);
+            }
+            (p.vehicle_wheels(id)[0].0, p.vehicle_spin(id).y)
+        };
+        let (left, right) = (turn(1.0, true), turn(-1.0, true));
+        assert!((left.0 + right.0).abs() < 0.01, "{left:?} {right:?}");
+        assert!((left.1 + right.1).abs() < 0.05, "{left:?} {right:?}");
+        // A car with four wheels goes by it too, only with a player aboard.
+        let (alone, whole) = (turn(0.5, false), turn(1.0, false));
+        let half = turn(0.5, true);
+        assert!(half.0 < alone.0 * 0.6, "{half:?} {alone:?}");
+        assert!((left.0 / whole.0 - 1.0).abs() < 0.1, "{left:?} {whole:?}");
+    }
+
+    /// What it damps, by hand: at its low speed and over, a car's spin
+    /// loses its `AngDampening` over its inertia a second, and with nobody
+    /// of the player's aboard none of it.
+    #[test]
+    fn a_players_car_loses_its_spin_by_its_record() {
+        let spun = |aboard: bool, spin_damp: f32| {
+            let mut spec = car();
+            spec.tuning.player_car = Some(PlayerCar {
+                spin_damp: [0.0, spin_damp, 0.0],
+                low_speed: 1.0,
+                ..PlayerCar::DEFAULT
+            });
+            spec.tuning.body = Some(crate::tuning::CarBody {
+                inertia: [2.0, 1.0, 1.5],
+                centre_of_mass: [0.0; 3],
+            });
+            let mut p = Physics::new();
+            floor(&mut p, 1, 0.0, 0.0, 0.0, 2000.0);
+            let id = p.add_vehicle(&spec, Vec3::new(0.0, 0.5, -900.0), 0.0);
+            p.set_player_aboard(id, aboard);
+            let ahead = VehicleControls {
+                throttle: 1.0,
+                ..Default::default()
+            };
+            for _ in 0..180 {
+                p.drive(id, ahead);
+                p.step(DT);
+            }
+            let body = p.vehicles[id.0].as_ref().unwrap().controller.chassis;
+            p.world.bodies[body].set_angvel(r::Vector::Y * 0.5, true);
+            p.drive(id, ahead);
+            p.step(DT);
+            p.vehicle_spin(id).y
+        };
+        let none = spun(true, 0.0);
+        let lost = none - spun(true, 6.0);
+        // 6 a second of about 0.5 rad/s for a sixtieth.
+        assert!((lost - 0.05).abs() < 0.005, "{lost}");
+        assert_eq!(spun(false, 6.0), spun(false, 0.0));
     }
 
     /// A body for [`hold_bike`] alone: its spin and velocity, turned by

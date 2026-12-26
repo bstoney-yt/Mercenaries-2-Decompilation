@@ -252,6 +252,14 @@ other code reads the applied copy is Open; the copy lives on the stack.
 
 Bikes run the same class (vtable 0x820C8560), so they switch too.
 
+### A player's character aboard
+
+With one in any seat the car's input handler shapes its steering
+(0x82189AC8) and its step (0x8219EBF0) adds damping and a low-speed steering
+boost (0x8219D0B8), from `LinearDampening`, `AngDampeningX` to `Z` and
+`LowSpeedSteerBoost`. (Traced) Ported, but for its handbrake slide:
+[gaps/player-aboard-steering.md](gaps/player-aboard-steering.md).
+
 ### Other car slots
 
 - `CarPhys_UpdateUpsideDown` (0x8218A560, from 0x8218ABA0, +0xC8): when

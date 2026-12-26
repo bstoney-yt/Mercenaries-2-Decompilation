@@ -87,6 +87,9 @@ pub struct VehicleTuning {
     /// A wheeled vehicle's inertia and centre of mass (`_CarPhysicsV2`),
     /// as the 360 code sets every car's body (0x8219BA08, 0x8219BABC).
     pub body: Option<CarBody>,
+    /// What steadies and turns a wheeled vehicle a player's character is
+    /// aboard (`_CarPhysicsV2`).
+    pub player_car: Option<PlayerCar>,
     /// A car's PIT manoeuvre gains (`_CarPhysicsV2`'s last four fields).
     pub pit: Option<PitTuning>,
     /// How far behind a helicopter its pilot's camera sits, metres, and
@@ -608,6 +611,110 @@ pub struct CarBody {
     /// Where its centre of mass sits from the middle of its wheels, model
     /// space, metres (`CenterOfMassOffset`).
     pub centre_of_mass: [f32; 3],
+}
+
+/// What the 360 code adds to a `_CarPhysicsV2`, car or motorbike, while a
+/// player's character is one of its riders, from its record (names from
+/// 0x823EB210; copied into the running car at 0x8219B774, to its +0x1B8..
+/// +0x1C4 and +0x1FC). From the 360 code, 0x8219D0B8, which the car's step
+/// 0x8219EBF0 runs only then (the car's vtable +0x30, 0x8217DC30); an AI's
+/// car gets none of it. Each is per kilogram of the car's mass, so against
+/// its inertia per kilogram ([`CarBody::inertia`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PlayerCar {
+    /// What slows it along its own ahead axis, per second
+    /// (`LinearDampening`).
+    pub ahead_damp: f32,
+    /// What damps its turning about its own sideways, up and ahead axes,
+    /// per rad/s (`AngDampeningX`, `Y`, `Z`), in full from
+    /// [`low_speed`](Self::low_speed) up and by its speed's share of that
+    /// below.
+    pub spin_damp: [f32; 3],
+    /// What turns it the way it is steered at low speed with the throttle
+    /// open (`LowSpeedSteerBoost`), gone at [`low_speed`](Self::low_speed).
+    pub steer_boost: f32,
+    /// m/s (`LowSpeedLimit`, km/h).
+    pub low_speed: f32,
+}
+
+impl PlayerCar {
+    /// The 360 record's defaults (0x823EB210).
+    pub const DEFAULT: PlayerCar = PlayerCar {
+        ahead_damp: 0.0,
+        spin_damp: [0.5; 3],
+        steer_boost: 0.0,
+        low_speed: 30.0 / 3.6,
+    };
+
+    /// A `_CarPhysicsV2` record's, `field` its value by name: the default
+    /// only for one it leaves out.
+    pub fn read(field: impl Fn(&str) -> Option<f32>) -> Self {
+        let d = Self::DEFAULT;
+        let or = |name, or: f32| field(name).unwrap_or(or);
+        Self {
+            ahead_damp: or("LinearDampening", d.ahead_damp),
+            spin_damp: [
+                or("AngDampeningX", d.spin_damp[0]),
+                or("AngDampeningY", d.spin_damp[1]),
+                or("AngDampeningZ", d.spin_damp[2]),
+            ],
+            steer_boost: or("LowSpeedSteerBoost", d.steer_boost),
+            low_speed: field("LowSpeedLimit").map_or(d.low_speed, |v| v / 3.6),
+        }
+    }
+
+    /// Its level speed's (m/s) share of the low speed, at most 1; 0 with no
+    /// low speed, which so has no damping at all, as in the 360 code.
+    pub fn quick(&self, speed: f32) -> f32 {
+        if self.low_speed > 0.0 {
+            (speed.abs() / self.low_speed).min(1.0)
+        } else {
+            0.0
+        }
+    }
+
+    /// Its steering boost, -1 to 1, `dt` s after `boost`: it eases to
+    /// throttle x steering x (1 - [`quick`](Self::quick) squared), keeping
+    /// 0.975 of the way each 1/60 s as it grows and 0.9 as it falls. `on`:
+    /// it is in a forward gear, off both brakes, all its wheels on ground
+    /// no steeper than it stands on in full; else it falls to none.
+    pub fn boost(&self, boost: f32, on: bool, drive: f32, speed: f32, dt: f32) -> f32 {
+        let quick = self.quick(speed);
+        let want = if on {
+            (1.0 - quick * quick) * drive
+        } else {
+            0.0
+        };
+        let keep = if want.abs() > boost.abs() { 0.975 } else { 0.9 };
+        ease(boost, want, keep, dt)
+    }
+
+    /// What the stick's `steer` (-1 to 1) asks of a car a player's
+    /// character is aboard: from the 360 code, its input handler
+    /// 0x82189AC8. Under 0.6 of a push, half of it; from there on from 0.3
+    /// up to 1 at a full push. So a key, a full push, asks for all of it.
+    pub fn steering(steer: f32) -> f32 {
+        let s = steer.abs().min(1.0);
+        let asked = if s < 0.6 {
+            s * 0.5
+        } else {
+            0.3 + (s - 0.6) * 2.5 * 0.7
+        };
+        asked.copysign(steer)
+    }
+
+    /// The push that [`steering`](Self::steering) turns into `asked`: for
+    /// the port's own drivers of her car (the autoplay and the checks), who
+    /// have an angle in mind and no stick.
+    pub fn push_for(asked: f32) -> f32 {
+        let a = asked.abs().min(1.0);
+        let push = if a < 0.3 {
+            a * 2.0
+        } else {
+            0.6 + (a - 0.3) / (2.5 * 0.7)
+        };
+        push.copysign(asked)
+    }
 }
 
 /// How a motorbike holds itself up, from its `_CarPhysicsV2`'s `Bike*`
@@ -2634,6 +2741,10 @@ pub fn read(db: &Layer<'_>, damage: Option<&DamageTable>) -> HashMap<u32, Vehicl
                             .unwrap_or([0.0; 3]),
                     })
                 })(),
+                player_car: (|| {
+                    let r = *car.of_template(id).first()?;
+                    Some(PlayerCar::read(|name| car.float(r, name_hash(name))))
+                })(),
                 pit: (|| {
                     let r = *car.of_template(id).first()?;
                     let d = PitTuning::DEFAULT;
@@ -3342,6 +3453,53 @@ mod tests {
         close(ease(1.0, 0.0, 0.9, 1.5 / 60.0), 0.9 - 0.5 * 0.09);
         close(ease(1.0, 0.0, 0.0, 1.0 / 60.0), 0.0);
         close(ease(1.0, 0.0, 0.5, 20.0), 0.0);
+    }
+
+    #[test]
+    fn a_players_car_is_read_with_its_zeros_and_the_codes_defaults() {
+        assert_eq!(PlayerCar::read(|_| None), PlayerCar::DEFAULT);
+        let t = PlayerCar::read(|name| match name {
+            "AngDampeningY" => Some(3.0),
+            "AngDampeningZ" => Some(0.0),
+            "LowSpeedSteerBoost" => Some(5.0),
+            "LowSpeedLimit" => Some(36.0),
+            _ => None,
+        });
+        assert_eq!((t.spin_damp, t.steer_boost), ([0.5, 3.0, 0.0], 5.0));
+        assert!((t.low_speed - 10.0).abs() < 1e-5);
+        assert!((t.quick(5.0) - 0.5).abs() < 1e-5 && t.quick(50.0) == 1.0);
+        let none = PlayerCar {
+            low_speed: 0.0,
+            ..t
+        };
+        assert_eq!(none.quick(5.0), 0.0);
+    }
+
+    // 0x82189AC8: half under 0.6, then up to all of it at a full push.
+    #[test]
+    fn a_players_steering_is_halved_up_to_six_tenths() {
+        let s = PlayerCar::steering;
+        for (push, asked) in [(0.0, 0.0), (0.2, 0.1), (0.5, 0.25), (0.8, 0.65), (1.0, 1.0)] {
+            assert!((s(push) - asked).abs() < 1e-5, "{push}: {}", s(push));
+            assert_eq!(s(-push), -s(push));
+            assert!((PlayerCar::push_for(asked) - push).abs() < 1e-5, "{push}");
+        }
+        assert!((s(0.599_99) - s(0.600_01)).abs() < 1e-3);
+    }
+
+    // 0x8219D0B8: it grows slowly, falls faster, and is gone at speed.
+    #[test]
+    fn a_players_steering_boost_eases_up_slowly_and_off_faster() {
+        let t = PlayerCar {
+            steer_boost: 5.0,
+            low_speed: 10.0,
+            ..PlayerCar::DEFAULT
+        };
+        let dt = 1.0 / 60.0;
+        assert!((t.boost(0.0, true, 1.0, 0.0, dt) - 0.025).abs() < 1e-5);
+        assert!((t.boost(0.0, true, -1.0, 5.0, dt) + 0.025 * 0.75).abs() < 1e-5);
+        assert!((t.boost(0.5, false, 1.0, 0.0, dt) - 0.45).abs() < 1e-5);
+        assert_eq!(t.boost(0.0, true, 1.0, 10.0, dt), 0.0);
     }
 
     // A steering record is taken field by field: a 0 is a 0, and only a
