@@ -7280,6 +7280,13 @@ fn mission_for_screenshot(
                 played_cues = Some(world_sounds(audio, game, &mut was_driving, tick));
                 audio.run_silent(tick);
             });
+        } else {
+            for raised in link.take_alarms_raised() {
+                eprintln!(
+                    "{}",
+                    raised.line(game.listener().0, Some("no sound in this run"))
+                );
+            }
         }
         lap.mark("loop: step and scripts");
         // In a starter's box (her menu, then a contract's terms), autoplay

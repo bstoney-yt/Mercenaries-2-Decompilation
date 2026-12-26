@@ -56,17 +56,27 @@ shown.**
    - Both starts are now one (`start_on_object`). A cue loops as its cue list
      entry says, for several tracks too; with no entry, as its record says;
      else by its name (inferred).
-   - A mix that plays on has a voice for each track, as the effects' sounds
-     already had.
-   - No level or distance was changed.
+   - A mix that plays on has a voice for each track, as the 360 starts a wave
+     for each. **This changes such a cue's levels and distances**: each track
+     now has its own level draw and its own record's distances (4 to 250 m, the
+     port's own, where the record gives none). Before, a mix was one voice
+     that carried as far as its farthest track, so some tracks now fade
+     sooner. The levels and distances of every other cue are unchanged.
+   - Unlike the effects' sounds, an object's cue still leaves out its record's
+     wait and its ramps in and out, as before this change.
 7. **Verification**: `a_siren_read_late_loops_and_is_heard_on_coming_near`,
    `a_siren_of_two_tracks_is_two_voices_stopped_as_one`,
    `an_object_cue_loops_as_its_cue_says_else_as_its_name_does` (`sound.rs`),
-   `a_mixed_cues_seconds_say_whether_it_loops` (`audio.rs`), and the log
-   line's tests (`alarm_log.rs`). All on made-up data.
+   `a_mixed_cues_seconds_say_whether_it_loops` (`audio.rs`), and for the log
+   line `a_raised_alarms_line_says_why_its_siren_is_not_heard`,
+   `a_sirens_log_text_gives_its_level_where_she_stands` (`sound.rs`) and the
+   tests in `alarm_log.rs`. All on made-up data. The gathering of a raised
+   tower's name, place and lamps (`alarm_raised`, `mission.rs`) has no test.
 8. **Risk**: every cue on an object goes the same way, so others that played
    once the first time (a beep, a warning) now loop until their script stops
-   them, if their data says so.
+   them, if their data says so. A siren that loops stops only if the script's
+   mute after 60 s is a `Sound.StopSound` of that cue on that object; how it
+   mutes is not noted.
 
 ## Not settled: the lights
 
@@ -80,11 +90,18 @@ a turning light; nothing here shows it.
 One line for each alarm raised, once its cue is read:
 
 `alarm tower: NAME GUID at PLACE raised, D m from her; siren CUE: loops (why),
-volume V at her position (level, distance fade, range, world sounds' level);
+volume V at her position (level, distance fade, range, world sounds' level,
+master level);
 lights: the script asked for PART on (node, shown or hidden, effect), not
 applied; ...`
 
-- `on another object` after the cue: the script sounds it elsewhere.
+- The volume is all of those multiplied, as the mixer has it. For a siren of
+  several tracks it is its loudest track's there.
+- `none asked for on it as it was raised`: the script cued nothing on the
+  tower in that step. Another cue named after it was only asked for in the
+  same step and may have nothing to do with the alarm.
+- `its first track starts in S s`: it has a wave and its data starts it later.
+- `held with the world's sounds`: the world is paused under a menu.
 - `refused: too faint or no free wave`: nothing played.
 - `waiting: too faint yet or no free wave`: a loop not heard yet, which is
   heard as she comes near.
@@ -94,7 +111,7 @@ applied; ...`
 
 ## Play check
 
-Trigger an outpost alarm, stand close to the tower, listen for a minute and
-watch the lights. Then raise one from far off and walk up to it. Send the
+Trigger an outpost alarm, stand close to the tower, listen for a minute and a
+half (the siren should stop after about 60 s) and watch the lights. Then raise one from far off and walk up to it. Send the
 `alarm tower:` and `object sound:` lines, and say whether the light moves or
 flashes in the original at the same tower, if that can be compared.

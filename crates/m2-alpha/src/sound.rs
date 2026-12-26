@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use m2_engine::ambience::{AmbiencePlan, Layers};
 use m2_engine::ambience_stack::{AmbienceStack, Change, Entry, Inside};
 use m2_engine::audio::{
-    EngineCue, EngineSounds, Falloff, KeySounds, Play, SoundLibrary, VoiceBank,
+    EngineCue, EngineSounds, Falloff, KeySounds, Play, SoundLibrary, VoiceBank, VoiceState,
 };
 use m2_engine::gun_sounds::GunCues;
 use m2_engine::{Category, Install, Mixer, SoundBuffer, Streams, VoiceId, Voices};
@@ -2410,7 +2410,9 @@ impl GameAudio {
             });
             place.is_some()
         });
-        self.log_alarms(at);
+        for line in self.alarm_lines(at) {
+            eprintln!("{line}");
+        }
     }
 
     /// An alarm was raised: its line is logged once its cue is read
@@ -2419,8 +2421,10 @@ impl GameAudio {
         self.alarms_raised.push(raised);
     }
 
-    /// Logs the alarms raised whose cues are read (or never will be).
-    fn log_alarms(&mut self, at: impl Fn(u32) -> Option<Vec3>) {
+    /// The lines of the alarms raised whose cues are read (or never will
+    /// be); the others wait.
+    fn alarm_lines(&mut self, at: impl Fn(u32) -> Option<Vec3>) -> Vec<String> {
+        let mut lines = Vec::new();
         for raised in std::mem::take(&mut self.alarms_raised) {
             let on = raised
                 .cue()
@@ -2440,8 +2444,9 @@ impl GameAudio {
                 }
                 _ => "not started".to_owned(),
             });
-            eprintln!("{}", raised.line(ear, heard.as_deref()));
+            lines.push(raised.line(ear, heard.as_deref()));
         }
+        lines
     }
 
     /// How a siren `away` metres from the listener is heard, for the log.
@@ -2453,17 +2458,40 @@ impl GameAudio {
         let Some((level, gain, falloff)) = siren.level_at(away) else {
             return loops;
         };
-        let (category, playing, heard) = self.out.with(|m| {
+        let (master, category, states) = self.out.with(|m| {
+            let states: Vec<VoiceState> = siren
+                .voices
+                .iter()
+                .filter_map(|&v| m.voice_state(v))
+                .collect();
             (
+                m.master_level(Category::World),
                 m.level(Category::World) * m.volume(Category::World),
-                siren.voices.iter().any(|&v| m.is_playing(v)),
-                siren.voices.iter().any(|&v| m.is_heard(v)),
+                states,
             )
         });
+        let soonest = states
+            .iter()
+            .filter_map(|s| match s {
+                VoiceState::Delayed(left) => Some(*left),
+                _ => None,
+            })
+            .reduce(f32::min);
+        let state = if states.contains(&VoiceState::Heard) {
+            String::new()
+        } else if states.contains(&VoiceState::Held) {
+            ", held with the world's sounds".to_owned()
+        } else if let Some(left) = soonest {
+            format!(", its first track starts in {left:.2} s")
+        } else if states.is_empty() {
+            ", refused: too faint or no free wave".to_owned()
+        } else {
+            ", waiting: too faint yet or no free wave".to_owned()
+        };
         format!(
             "{loops}, volume {:.3} at her position (level {gain:.3}, x{:.3} for {away:.1} m on \
-             {:.0} to {:.0} m{}, x{category:.2} world sounds){}",
-            level * category,
+             {:.0} to {:.0} m{}, x{category:.2} world sounds, x{master:.2} master){state}",
+            level * category * master,
             falloff.gain(away),
             falloff.near,
             falloff.far,
@@ -2471,11 +2499,6 @@ impl GameAudio {
                 ""
             } else {
                 " (default)"
-            },
-            match (playing, heard) {
-                (_, true) => "",
-                (true, _) => ", waiting: too faint yet or no free wave",
-                _ => ", refused: too faint or no free wave",
             },
         )
     }
@@ -5244,6 +5267,63 @@ mod tests {
         assert_eq!(audio.out.with(|m| m.voice_count()), 0);
     }
 
+    /// A raised alarm's line waits for its cue to be read, then says how the
+    /// siren stands just as it starts: heard, its tracks still to come, held
+    /// with the world, or without a wave.
+    #[test]
+    fn a_raised_alarms_line_says_why_its_siren_is_not_heard() {
+        const TOWER: u32 = 0x5150;
+        let cue = "made_up_siren";
+        let key = name_hash(cue);
+        let near = Vec3::new(0.0, 0.0, 2.0);
+        let line = |start: f32, at: Vec3, held: bool| {
+            let mut audio = audio_with_key(key);
+            let one = KeySounds::clone(audio.keys[&key].as_ref().unwrap());
+            let layer = |start| m2_engine::audio::Layer {
+                start,
+                sounds: KeySounds {
+                    looped: Some(true),
+                    layers: Some(Arc::new(Vec::new())),
+                    ..one.clone()
+                },
+            };
+            let mix = KeySounds {
+                looped: Some(true),
+                layers: Some(Arc::new(vec![layer(start), layer(start + 0.5)])),
+                ..one.clone()
+            };
+            if held {
+                audio.out.with(|m| m.hold(&[], &[Category::World]));
+            }
+            let read = audio.keys.remove(&key);
+            assert!(read.is_some());
+            audio
+                .on_objects
+                .insert((TOWER, key), OnObject::Waiting(cue.into()));
+            audio.alarm_raised(AlarmRaised {
+                tower: TOWER,
+                name: "tower".into(),
+                at,
+                cues: vec![(TOWER, cue.into())],
+                lights: String::new(),
+            });
+            assert!(audio.alarm_lines(|_| Some(at)).is_empty());
+            audio.start_on_object(TOWER, cue, &mix, at);
+            let lines = audio.alarm_lines(|_| Some(at));
+            assert!(audio.alarms_raised.is_empty());
+            let [line] = lines.as_slice() else {
+                panic!("{lines:?}");
+            };
+            assert!(line.contains("siren made_up_siren: loops"), "{line}");
+            line.clone()
+        };
+        assert!(line(0.0, near, false).contains("master); lights"));
+        assert!(line(0.25, near, false).contains("master), its first track starts in 0.25 s;"));
+        assert!(line(0.0, near, true).contains("master), held with the world's sounds;"));
+        let far = Vec3::new(0.0, 0.0, 400.0);
+        assert!(line(0.25, far, false).contains("master), waiting: too faint yet"));
+    }
+
     #[test]
     fn a_sirens_log_text_gives_its_level_where_she_stands() {
         let audio = GameAudio::silent(None);
@@ -5254,9 +5334,16 @@ mod tests {
         };
         assert_eq!(
             audio.siren_text(&siren(Some(LoopSaid::CueList)), 60.0),
-            "loops (its cue list entry says so), volume 0.400 at her position (level 0.800, \
-             x0.500 for 60.0 m on 10 to 110 m, x1.00 world sounds), refused: too faint or no \
-             free wave"
+            "loops (its cue list entry says so), volume 0.320 at her position (level 0.800, \
+             x0.500 for 60.0 m on 10 to 110 m, x1.00 world sounds, x0.80 master), refused: too \
+             faint or no free wave"
+        );
+        // The scripts' own master level counts too.
+        audio.out.with(|m| m.script_master.set(0.0, 0.0));
+        assert!(
+            audio
+                .siren_text(&siren(None), 60.0)
+                .starts_with("plays once, volume 0.000 ")
         );
         assert!(
             audio

@@ -26,8 +26,9 @@ pub struct AlarmRaised {
 }
 
 impl AlarmRaised {
-    /// The cue the line is about, and the object it sounds on: the tower's
-    /// own, else the first asked for with it.
+    /// The cue the line tells how is heard, and the object it sounds on: the
+    /// tower's own, its siren, else the first asked for with it, which may
+    /// have nothing to do with the alarm.
     pub fn cue(&self) -> Option<(u32, &str)> {
         self.cues.first().map(|(g, c)| (*g, c.as_str()))
     }
@@ -35,16 +36,18 @@ impl AlarmRaised {
     /// The line, for her ears at `ear` and the cue `heard` so.
     pub fn line(&self, ear: Vec3, heard: Option<&str>) -> String {
         let siren = match self.cue() {
-            Some((g, cue)) => format!(
-                "{cue}{}: {}",
+            Some((g, cue)) => {
+                let heard = heard.unwrap_or("not started");
                 if g == self.tower {
-                    String::new()
+                    format!("{cue}: {heard}")
                 } else {
-                    format!(" on another object, {g:#x}")
-                },
-                heard.unwrap_or("not started")
-            ),
-            None => "none asked for as it was raised".to_owned(),
+                    format!(
+                        "none asked for on it as it was raised (another cue in that step, \
+                         maybe not the alarm's: {cue} on object {g:#x}: {heard})"
+                    )
+                }
+            }
+            None => "none asked for on it as it was raised".to_owned(),
         };
         format!(
             "alarm tower: {} {:#x} at {:.1} raised, {:.1} m from her; siren {siren}; lights: {}",
@@ -174,16 +177,15 @@ mod tests {
              lamps by it burn steadily"
         );
         raised.cues = cues(7, &commands[..1]);
-        assert!(
-            raised
-                .line(Vec3::ZERO, None)
-                .contains("siren made_up_door on another object, 0x9: not started")
-        );
+        assert!(raised.line(Vec3::ZERO, None).contains(
+            "siren none asked for on it as it was raised (another cue in that step, \
+                     maybe not the alarm's: made_up_door on object 0x9: not started); lights"
+        ));
         raised.cues.clear();
         assert!(
             raised
                 .line(Vec3::ZERO, None)
-                .contains("siren none asked for as it was raised")
+                .contains("siren none asked for on it as it was raised; lights")
         );
     }
 
