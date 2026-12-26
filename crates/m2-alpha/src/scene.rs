@@ -2006,6 +2006,8 @@ pub struct Scene {
     /// Their models by hash, with their nodes' name hashes (`None` while
     /// loading or when one could not be read).
     marker_meshes: HashMap<u32, Option<MarkerMesh>>,
+    /// What the log has said the markers are drawn with.
+    marker_log: crate::marker_models::DrawnLog,
     /// What each vehicle (by model and label) shows over its exhausts
     /// while it has a driver: (node, the effect), read once.
     hazes: HashMap<(u32, String), Vec<(usize, m2_engine::vehicle_parts::ModelEmitter)>>,
@@ -3086,6 +3088,7 @@ impl Scene {
             chunk_models: HashMap::new(),
             marker_models: Vec::new(),
             marker_meshes: HashMap::new(),
+            marker_log: Default::default(),
             hazes: HashMap::new(),
             smokes: HashMap::new(),
             splashes: HashMap::new(),
@@ -4338,11 +4341,8 @@ impl Scene {
             }
             Loaded::Marker(hash, cpu, nodes) => {
                 eprintln!("marker model {hash:08x} up ({} nodes)", nodes.len());
-                // Several alike may be up: the first stands for them.
-                if let Some(m) = self.marker_models.iter().find(|m| m.model == hash) {
-                    let descs = model.material_descs(&self.materials);
-                    eprintln!("{}", m.drawn_with(&cpu, &descs));
-                }
+                let descs = model.material_descs(&self.materials);
+                self.marker_log.model_up(hash, &cpu, &descs);
                 self.marker_meshes.insert(hash, Some((model, nodes)));
             }
             Loaded::Chunk(hash, _) => {
@@ -5193,6 +5193,9 @@ impl Scene {
             let Some(Some((model, nodes))) = self.marker_meshes.get_mut(&m.model) else {
                 continue;
             };
+            if let Some(line) = self.marker_log.drawn(m) {
+                eprintln!("{line}");
+            }
             model.tint = m.tint();
             // A ring's material is a beam's: lit by day too.
             model.beams_lit = true;

@@ -12,7 +12,7 @@ whether it is the cause of the report is **not shown**. Needs a play check.
 |---|---|---|
 | Model | A disc marker draws 0xF84AEB3C (**Traced**, `Marker_AddDisc` 0x823817E0, [hud-markers.md](../hud-markers.md)); the hash is of `global_locationmarker` | The same (`m2-alpha` `marker_models.rs`) |
 | Colour | `Marker.AddDisc(target, radius, r, g, b, lift)`, over 255 (0x8231B410, 0x820CB628). The call has no alpha | The same, alpha 1. It multiplies the surface (**Inferred**: how the shader applies it is not traced) |
-| Frame it blends on | Holds display values ([engine-memory-shaders-and-file-cache.md](../engine-memory-shaders-and-file-cache.md), primitive draw list) | Linear light: **differed**, corrected for markers |
+| Frame it blends on | Holds display values: particle shaders 346 and 344 add to them and composite 526 clips them (**Recovered code**, the shaders: module doc of `crates/m2-render/src/gpu/post.rs`). That a blended model material mixes with that frame directly is **Inferred**: its blend state was not traced | Linear light: **differed**, corrected for markers |
 | Texture, its alpha, opacity, blend, sides | **Unknown here:** in the model's material record, in the game's data | Read from that record (`MaterialCache::material`) |
 | Fade with height | **Unknown:** only the texture's or the vertices' alpha could give one | The texture's alpha. Vertex alpha only where the technique has `AmbOcc` |
 | Fade with distance | The record has near and far distances (+0x14, +0x18). **Traced** only for blips (0x82375DB0), **Unknown** for the disc's model | None |
@@ -24,8 +24,9 @@ whether it is the cause of the report is **not shown**. Needs a play check.
 
 ## Corrected: blending on display values
 
-- **Original:** own × a + behind × (1 − a), on display values. The port did
-  this already for searchlight beams (#1048) and shiny films (#1532).
+- **Original:** own × a + behind × (1 − a), on display values (**Inferred**,
+  from the frame holding them). The port did this already for searchlight
+  beams (#1048) and shiny films (#1532).
 - **Ours, before:** the same sum on linear light, as every other blended
   surface. In the test, half-clear yellow over greys of 60 and 160 came out 23
   apart in red and green, where the original's sum has them 48 apart: an edge
@@ -37,6 +38,14 @@ whether it is the cause of the report is **not shown**. Needs a play check.
 - **Limits:** it matters only if the disc's material has the plain blend flag
   (0x0001) and is not a beam. If it is additive, a beam or cut out, the port's
   picture of it is unchanged and the report has another cause.
+- **Side effect, from reading the code (not run):** a marker's own colour now
+  goes into the glow layer, merged after the world is drawn. The copy of the
+  frame that refracting surfaces (heat haze, shockwaves) and the water's
+  reflections of the scene sample is taken before that (`gpu/mod.rs`, where
+  the world's draws are split), and holds only the marker's dimming. So a
+  marker behind heat haze, or mirrored in water, is likely to look dark there.
+  Water looked straight through is blended and does not read the copy. Beams
+  already behaved so; markers did not before this change.
 - **Verification:** `a_marker_shows_what_is_behind_it_as_the_games_frame_does`
   (`m2-render` `tests/gpu.rs`), synthetic.
 
@@ -51,9 +60,12 @@ whether it is the cause of the report is **not shown**. Needs a play check.
 
 ## To settle it
 
-The log has one line a marker model, `marker drawn: model f84aeb3c, ...`: the
+The log has a line for each model, colour and scale of marker, the first time
+one is drawn: `marker drawn: model f84aeb3c at ...`. It names the place, the
 colour, alpha and scale, vertex alpha, then per material the technique, flags,
 textures, the base texture's alpha by row, the opacity, and what it is drawn
-as. Send it with a screenshot by day beside the circle and one of the
-original. `two-sided false` in the record beside `two-sided true` as drawn, or
-a vertex alpha range that is not used, names the next cause.
+as. `on display values` is there only if this correction, or a beam's own
+blending, applies. Send the yellow one's line with a screenshot by day beside
+the circle and one of the original. `two-sided false` in the record beside
+`two-sided true` as drawn, or a vertex alpha range that is not used, names the
+next cause.
