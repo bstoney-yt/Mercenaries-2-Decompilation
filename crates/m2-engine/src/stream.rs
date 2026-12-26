@@ -25,7 +25,7 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread::JoinHandle;
 
-use m2_math::glam::{Mat4, Quat, Vec3, Vec4, Vec4Swizzles};
+use m2_math::glam::{Mat4, Quat, Vec3};
 use m2_render::{
     BackendError, BlendMode, BufferUsage, DepthFade, DetailMap, DrawCall, DrawQueue, Geometry,
     IndexBufferDesc, IndexBufferHandle, IndexFormat, Layer, MaterialDesc, MaterialId, Primitive,
@@ -3527,41 +3527,7 @@ pub fn sea_plane(
     Ok((vb, ib, material))
 }
 
-/// The four side planes of a view's frustum, facing in. Near and far are
-/// left out: distance limits what is drawn already, and so the planes
-/// hold for either depth convention.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Frustum([Vec4; 4]);
-
-impl Frustum {
-    /// The frustum of `view_proj` (projection times view).
-    pub fn from_view_proj(m: Mat4) -> Self {
-        let (r0, r1, r3) = (m.row(0), m.row(1), m.row(3));
-        Self([r3 + r0, r3 - r0, r3 + r1, r3 - r1].map(|p| p / p.xyz().length().max(1e-6)))
-    }
-
-    /// Everything is in view.
-    pub fn everything() -> Self {
-        Self([Vec4::new(0.0, 0.0, 0.0, 1.0); 4])
-    }
-
-    /// Whether any of the sphere at `centre` of `radius` may be in view.
-    pub fn sees(&self, centre: Vec3, radius: f32) -> bool {
-        self.0.iter().all(|p| p.xyz().dot(centre) + p.w >= -radius)
-    }
-
-    /// How far in front of the eye `p` is along the view (0 for
-    /// [`everything`](Self::everything)).
-    pub fn depth(&self, p: Vec3) -> f32 {
-        // The left and right planes lean alike either side of the view.
-        let ahead = self.0[0] + self.0[1];
-        let length = ahead.xyz().length();
-        if length < 1e-4 {
-            return 0.0;
-        }
-        (ahead.xyz().dot(p) + ahead.w) / length
-    }
-}
+pub use m2_render::Frustum;
 
 /// The placed objects of models `models` (by `by_model`), in object
 /// order whatever order the models come in: a `HashMap`'s iteration

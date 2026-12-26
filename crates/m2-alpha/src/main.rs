@@ -3633,6 +3633,11 @@ fn render_around(
         Some(hud) => backend.end_frame_with(&mut |t| hud.paint(t)),
         None => backend.end_frame(),
     })?;
+    // Within `present`: the frame waiting on the last one's submit, and on
+    // the window's next picture (the GPU behind, or vsync).
+    let waits = backend.take_waits();
+    spans::add("present: submit wait", waits.submit);
+    spans::add("present: window wait", waits.window);
     Ok(())
 }
 
@@ -5124,6 +5129,7 @@ fn run_bench(
             let gpu = backend.take_gpu_times().unwrap_or_default();
             gpu_all.frames += gpu.frames;
             gpu_all.cpu_frames += gpu.cpu_frames;
+            gpu_all.keep_slowest(gpu.slowest);
             for (a, b) in gpu_all.stages.iter_mut().zip(gpu.stages) {
                 *a += b;
             }
@@ -15735,8 +15741,70 @@ fn demolish_for_screenshot(
     Ok(())
 }
 
-/// A frame this long logs a `hitch:` line with its parts' times.
-const HITCH: Duration = Duration::from_millis(100);
+/// A frame this long always logs a `hitch:` line with its parts' times.
+const HITCH_MS: f32 = 100.0;
+/// One this long does when it also took [`HITCH_OVER`] times what frames
+/// lately take: a stutter shows, and a steady 17 frames a second doesn't
+/// log every one of them.
+const HITCH_LEAST_MS: f32 = 50.0;
+const HITCH_OVER: f32 = 1.5;
+
+/// Tells the frames that log a `hitch:` line from the rest. Invented, as
+/// all the log is.
+#[derive(Debug, Default)]
+struct Hitches {
+    /// Milliseconds a frame lately, as a running average.
+    usual: f32,
+}
+
+impl Hitches {
+    /// Takes in a frame of `ms`: what frames usually took before it, when
+    /// it is a hitch.
+    fn note(&mut self, ms: f32) -> Option<f32> {
+        let usual = self.usual;
+        self.usual = if usual > 0.0 {
+            usual * 0.9 + ms * 0.1
+        } else {
+            ms
+        };
+        (ms >= HITCH_MS || (ms >= HITCH_LEAST_MS && ms >= usual * HITCH_OVER)).then_some(usual)
+    }
+}
+
+/// The spans a frame is made of, none within another.
+const FRAME_PARTS: [&str; 5] = ["ticks", "hud", "stream", "draw", "present"];
+
+/// Milliseconds of a frame of `ms` in none of [`FRAME_PARTS`].
+fn untimed(ms: f32, spent: &[(&'static str, Duration)]) -> f32 {
+    let timed: f32 = spent
+        .iter()
+        .filter(|(name, _)| FRAME_PARTS.contains(name))
+        .map(|(_, t)| t.as_secs_f32() * 1000.0)
+        .sum();
+    (ms - timed).max(0.0)
+}
+
+/// The vehicles there are, for the log: all, those with a body in the
+/// world, wrecks, and the road traffic out against the most its zone
+/// wants (0x82266090).
+fn vehicle_line(vehicles: &[scene::ParkedVehicle], (out, wanted): (usize, usize)) -> String {
+    format!(
+        "{} vehicles ({} in the world, {} wrecked, road traffic {out} of {wanted} wanted)",
+        vehicles.len(),
+        vehicles.iter().filter(|v| v.id.is_some()).count(),
+        vehicles.iter().filter(|v| v.wrecked).count(),
+    )
+}
+
+/// The GPU's milliseconds in each stage, by name.
+fn stage_line(stages: &[f64]) -> String {
+    m2_render::gpu::timer::STAGES
+        .iter()
+        .zip(stages)
+        .map(|(name, ms)| format!("{name} {ms:.2}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
 
 /// Seconds between the frame-rate lines play logs ([`Pace`]).
 const PACE_EVERY: f32 = 30.0;
@@ -15809,11 +15877,7 @@ impl Pace {
 /// CPU's milliseconds encoding each stage and finishing the submit.
 fn gpu_line(g: &m2_render::gpu::timer::GpuTimes) -> String {
     let n = f64::from(g.frames.max(1));
-    let stages: Vec<String> = m2_render::gpu::timer::STAGES
-        .iter()
-        .zip(g.stages)
-        .map(|(name, ms)| format!("{name} {:.2}", ms / n))
-        .collect();
+    let stages = stage_line(&g.stages.map(|ms| ms / n));
     let c = f64::from(g.cpu_frames.max(1));
     let cpu: Vec<String> = m2_render::gpu::timer::STAGES
         .iter()
@@ -15822,10 +15886,11 @@ fn gpu_line(g: &m2_render::gpu::timer::GpuTimes) -> String {
         .map(|(name, ms)| format!("{name} {:.2}", ms / c))
         .collect();
     format!(
-        "ms a frame {:.2} over {} frames ({}); encode cpu ms a frame ({})",
+        "ms a frame {:.2} over {} frames ({stages}), slowest {:.2} ({}); encode cpu ms a frame ({})",
         g.per_frame(),
         g.frames,
-        stages.join(", "),
+        g.slowest.iter().sum::<f64>(),
+        stage_line(&g.slowest),
         cpu.join(", ")
     )
 }
@@ -15865,6 +15930,7 @@ struct Running {
     fps: (Instant, u32),
     /// The frame rate as logged ([`Pace`]).
     pace: Pace,
+    hitches: Hitches,
     title: String,
     hud: ui::Hud,
     egui: egui_winit::State,
@@ -16234,6 +16300,7 @@ impl App {
             lag: Duration::ZERO,
             fps: (Instant::now(), 0),
             pace: Pace::default(),
+            hitches: Hitches::default(),
             egui,
             hud,
             mission: match (&self.install, &self.mode) {
@@ -16574,8 +16641,10 @@ impl Running {
         // With no tick due this frame draws the last one's step again, and
         // the motion blur keeps to it.
         self.game.scene.repeated_frame = self.lag < TICK;
+        let mut ticks = 0;
         while self.lag >= TICK {
             self.lag -= TICK;
+            ticks += 1;
             spans::time("ticks", || self.tick(config, event_loop));
         }
         // The new game's cover is updated once a frame, as the 360's
@@ -16893,13 +16962,27 @@ impl Running {
         }
         // A hitch's frame logs what it spent its time on, which the
         // pace line's sums over its span can't tell apart.
-        let took = now.elapsed();
+        let took = now.elapsed().as_secs_f32() * 1000.0;
         let parts = spans::take_frame();
-        if took >= HITCH {
+        if let Some(usual) = self.hitches.note(took) {
+            let s = &self.game.scene;
+            // The GPU runs behind: the newest frame it has given times for.
+            let gpu = match self.backend.last_gpu_times() {
+                Some((stages, ago)) => format!(
+                    "{:.1} ms {ago} frames before ({})",
+                    stages.iter().sum::<f64>(),
+                    stage_line(&stages)
+                ),
+                None => "not timed".to_owned(),
+            };
             eprintln!(
-                "hitch: {:.0} ms frame; ms: {}",
-                took.as_secs_f32() * 1000.0,
-                spans::describe(&parts, 1.0, 10)
+                "hitch: {took:.0} ms frame, usually {usual:.0}, {ticks} ticks; ms: {}, untimed {:.0}; gpu {gpu}; {}; {}, {} people, {} chunks",
+                spans::describe(&parts, 1.0, 14),
+                untimed(took, &parts),
+                self.backend.last_draw_work().line(),
+                vehicle_line(&s.vehicles, self.game.roads.tally()),
+                s.people.npcs.len(),
+                s.chunks.len(),
             );
         }
         if let Some((line, span)) = self.pace.frame(now, (w, h)) {
@@ -16918,17 +17001,19 @@ impl Running {
             let gpu = self
                 .backend
                 .take_gpu_times()
-                .map(|g| format!("; gpu {}", gpu_line(&g)))
-                .unwrap_or_default();
+                .map_or("; gpu not timed".to_owned(), |g| {
+                    format!("; gpu {}", gpu_line(&g))
+                });
+            let work = self.backend.take_draw_work().line();
             eprintln!(
-                "{line}; at ({:.0}, {:.0}), {} vehicles, {} people, {} riders{objects}, {} draws a frame; ms a second: {}{lua}{gpu}",
+                "{line}; at ({:.0}, {:.0}), {}, {} people, {} riders{objects}, {} draws a frame; {work}; ms a second: {}{lua}{gpu}",
                 p.x,
                 p.z,
-                s.vehicles.len(),
+                vehicle_line(&s.vehicles, self.game.roads.tally()),
                 s.people.npcs.len(),
                 s.riders.len(),
                 spans::take_draws(),
-                spans::describe(&spans::take(), span, 12)
+                spans::describe(&spans::take(), span, 16)
             );
         }
         Ok(())
@@ -19099,6 +19184,56 @@ mod tests {
         let mut once = launch;
         once.again(&Again::Save(path), false);
         assert!(!once.to_front_end && once.start_save.is_none() && once.load.is_none());
+    }
+
+    #[test]
+    fn a_stutter_logs_and_a_steady_slow_frame_rate_does_not() {
+        let mut h = Hitches::default();
+        // A steady 17 frames a second (#1759's city), once it is usual.
+        assert!(h.note(59.0).is_some(), "nothing was usual yet");
+        assert!((0..100).all(|_| h.note(59.0).is_none()));
+        let usual = h.note(95.0).expect("half as long again");
+        assert!((usual - 59.0).abs() < 0.1, "{usual}");
+        // A quick game's stutter under the limit is let be; one past 100 ms
+        // always logs.
+        let mut h = Hitches::default();
+        assert!((0..100).all(|_| h.note(8.0).is_none()));
+        assert!(h.note(40.0).is_none());
+        assert!(h.note(60.0).is_some());
+        let mut h = Hitches::default();
+        assert!((0..100).all(|_| h.note(110.0).is_some()));
+    }
+
+    #[test]
+    fn a_hitch_s_untimed_rest_leaves_out_what_is_within_other_spans() {
+        let ms = Duration::from_millis;
+        let spent = [
+            ("ticks", ms(60)),
+            ("strike: harm", ms(50)),
+            ("present", ms(20)),
+            ("present: window wait", ms(15)),
+        ];
+        assert!((untimed(100.0, &spent) - 20.0).abs() < 1e-3);
+        assert_eq!(untimed(70.0, &spent), 0.0);
+    }
+
+    #[test]
+    fn the_logs_name_the_gpu_s_slowest_frame_and_the_vehicles() {
+        let mut g = m2_render::gpu::timer::GpuTimes {
+            frames: 2,
+            stages: [4.0, 40.0, 2.0, 0.0, 10.0],
+            ..Default::default()
+        };
+        g.keep_slowest([3.0, 30.0, 1.0, 0.0, 5.0]);
+        let line = gpu_line(&g);
+        assert!(line.starts_with(
+            "ms a frame 28.00 over 2 frames (shadows 2.00, world 20.00, water 1.00, glows 0.00, \
+             post 5.00), slowest 39.00 (shadows 3.00, world 30.00,"
+        ));
+        assert_eq!(
+            vehicle_line(&[], (12, 16)),
+            "0 vehicles (0 in the world, 0 wrecked, road traffic 12 of 16 wanted)"
+        );
     }
 
     #[test]

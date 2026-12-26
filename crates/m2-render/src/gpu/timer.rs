@@ -45,6 +45,8 @@ pub struct GpuTimes {
     /// The CPU's milliseconds encoding each of [`STAGES`], then
     /// [`CPU_FINISH`] and [`CPU_SUBMIT`], summed over `cpu_frames`.
     pub cpu: [f64; STAGES.len() + 2],
+    /// Milliseconds in each of [`STAGES`] of the slowest frame.
+    pub slowest: [f64; STAGES.len()],
 }
 
 impl GpuTimes {
@@ -62,16 +64,30 @@ impl GpuTimes {
         if marks.windows(2).any(|w| w[1] < w[0]) {
             return;
         }
-        for (i, w) in marks.windows(2).enumerate() {
-            self.stages[i] += (w[1] - w[0]) as f64 * period / 1.0e6;
+        let mut one = [0.0; STAGES.len()];
+        for (ms, w) in one.iter_mut().zip(marks.windows(2)) {
+            *ms = (w[1] - w[0]) as f64 * period / 1.0e6;
         }
+        for (sum, ms) in self.stages.iter_mut().zip(one) {
+            *sum += ms;
+        }
+        self.keep_slowest(one);
         self.frames += 1;
+    }
+
+    /// Keeps `stages` as the slowest frame's if it took longer.
+    pub fn keep_slowest(&mut self, stages: [f64; STAGES.len()]) {
+        if stages.iter().sum::<f64>() > self.slowest.iter().sum::<f64>() {
+            self.slowest = stages;
+        }
     }
 }
 
 struct Slot {
     buffer: wgpu::Buffer,
     state: Arc<AtomicU8>,
+    /// The frame whose times it holds ([`Inner::frame`]).
+    frame: std::cell::Cell<u64>,
 }
 
 struct Inner {
@@ -83,6 +99,10 @@ struct Inner {
     /// A running average of the whole frame's GPU milliseconds, kept when
     /// the times are read back (0 before the first frame).
     smoothed: f32,
+    /// Frames begun so far.
+    frame: u64,
+    /// The newest frame read back: its number and stages' milliseconds.
+    last: Option<(u64, [f64; STAGES.len()])>,
 }
 
 /// Times a frame's stages on the GPU (see the module docs).
@@ -138,6 +158,7 @@ impl GpuTimer {
                     mapped_at_creation: false,
                 }),
                 state: Arc::new(AtomicU8::new(FREE)),
+                frame: std::cell::Cell::new(0),
             })
             .collect();
         Some(Self {
@@ -150,6 +171,8 @@ impl GpuTimer {
                 times: GpuTimes::default(),
                 lap: None,
                 smoothed: 0.0,
+                frame: 0,
+                last: None,
             }),
         })
     }
@@ -163,6 +186,10 @@ impl GpuTimer {
             .position(|s| s.state.load(Ordering::Acquire) == FREE);
         let mut inner = self.inner.borrow_mut();
         inner.current = free;
+        inner.frame += 1;
+        if let Some(i) = free {
+            self.slots[i].frame.set(inner.frame);
+        }
         inner.lap = Some(Instant::now());
         drop(inner);
         if free.is_some() {
@@ -232,6 +259,12 @@ impl GpuTimer {
                                 ms
                             };
                         }
+                        let mut one = GpuTimes::default();
+                        one.add(&marks, self.period);
+                        let frame = s.frame.get();
+                        if one.frames > 0 && inner.last.is_none_or(|(f, _)| f < frame) {
+                            inner.last = Some((frame, one.stages));
+                        }
                         inner.times.add(&marks, self.period);
                     }
                     s.buffer.unmap();
@@ -262,6 +295,13 @@ impl GpuTimer {
         self.inner.borrow().smoothed
     }
 
+    /// The stages' milliseconds of the newest frame read back, and how
+    /// many frames ago it was begun.
+    pub fn last(&self) -> Option<([f64; STAGES.len()], u64)> {
+        let inner = self.inner.borrow();
+        inner.last.map(|(f, stages)| (stages, inner.frame - f))
+    }
+
     /// The times summed since last taken.
     pub fn take(&self) -> GpuTimes {
         std::mem::take(&mut self.inner.borrow_mut().times)
@@ -284,8 +324,16 @@ mod tests {
         assert!((t.stages[0] - 1.0).abs() < 1e-9);
         assert!((t.stages[4] - 3.0).abs() < 1e-9);
         assert!((t.per_frame() - 6.5).abs() < 1e-9);
+        // A slower frame's stages are kept whole, a quicker one's not.
+        t.add(&[0, 0, 9_000_000, 9_000_000, 9_000_000, 9_000_000], 1.0);
+        t.add(
+            &[0, 1_000_000, 1_000_000, 1_000_000, 1_000_000, 1_000_000],
+            1.0,
+        );
+        assert_eq!(t.slowest, [0.0, 9.0, 0.0, 0.0, 0.0]);
+        assert_eq!(t.frames, 3);
         // A counter that ran backwards is left out.
         t.add(&[5, 4, 6, 7, 8, 9], 1.0);
-        assert_eq!(t.frames, 1);
+        assert_eq!(t.frames, 3);
     }
 }

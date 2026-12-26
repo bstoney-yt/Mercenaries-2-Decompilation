@@ -1012,6 +1012,66 @@ fn objects_shadow_what_the_sun_lights_behind_them() {
     assert!(s.abs_diff(l) <= 2, "unshadowed {s}, {l}");
 }
 
+/// Draws out of view leave the depth, world and glow passes but not the
+/// shadows': the picture is the same to the byte for fewer draws.
+#[test]
+fn draws_out_of_view_only_cast_and_the_picture_stays() {
+    let Some(mut b) = backend() else { return };
+    let (vb, ib) = quad(&mut b);
+    b.set_material(MaterialId(1), &MaterialDesc::default())
+        .unwrap();
+    b.set_material(
+        MaterialId(2),
+        &MaterialDesc {
+            blend: BlendMode::Additive,
+            ..MaterialDesc::default()
+        },
+    )
+    .unwrap();
+    let mut v = View::perspective(
+        Vec3::new(0.0, 6.0, -6.0),
+        Vec3::new(0.0, -1.0, 1.0),
+        60f32.to_radians(),
+        1.0,
+        0.1,
+        100.0,
+    );
+    // Low sun along +x: a wall standing off to the left of the view
+    // shades the ground in the middle of it.
+    v.lighting.sun_direction = Vec3::new(1.0, -0.5, 0.0);
+    let flat = Mat4::from_rotation_x(std::f32::consts::FRAC_PI_2);
+    let ground = Mat4::from_scale(Vec3::splat(10.0)) * flat;
+    let wall = Mat4::from_translation(Vec3::new(-14.0, 6.0, 0.0))
+        * Mat4::from_rotation_y(std::f32::consts::FRAC_PI_2)
+        * Mat4::from_scale(Vec3::splat(2.0));
+    let behind = Mat4::from_translation(Vec3::new(0.0, 6.0, -40.0));
+    // On the view's edge: part of it shows.
+    let edge = Mat4::from_translation(Vec3::new(-4.0, 1.0, 0.0));
+    let mut frame = |cull: bool, with_wall: bool| {
+        b.set_view_cull(cull);
+        let _ = b.take_draw_work();
+        b.begin_frame(&v).unwrap();
+        for (material, at) in [(1, ground), (1, edge), (1, behind), (2, behind)] {
+            b.draw(&draw(vb, ib, material, at)).unwrap();
+        }
+        if with_wall {
+            b.draw(&draw(vb, ib, 1, wall)).unwrap();
+        }
+        b.end_frame().unwrap();
+        (b.read_pixels().unwrap(), b.take_draw_work())
+    };
+    let (all, before) = frame(false, true);
+    let (fewer, after) = frame(true, true);
+    assert!(all == fewer, "the pictures differ");
+    assert_ne!(all, frame(true, false).0, "the wall's shadow is in view");
+    let draws = |w: &m2_render::gpu::work::DrawWork| w.passes.map(|p| p.draws);
+    let ([s0, _, w0, _, g0], [s1, _, w1, _, g1]) = (draws(&before), draws(&after));
+    assert_eq!((before.unseen, after.unseen), (0, 3));
+    assert_eq!((w0, w1), (4, 2), "the ground and the edge one left");
+    assert_eq!((g0, g1), (1, 0));
+    assert_eq!(s0, s1, "every caster still casts");
+}
+
 #[test]
 fn exposure_grade_and_bloom_finish_the_frame() {
     let Some(mut b) = backend() else { return };

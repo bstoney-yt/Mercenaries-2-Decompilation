@@ -3800,7 +3800,7 @@ impl Game {
         let spots = &self.combat.rider_spots;
         self.placed.keep_taken(spots, &mut self.scene.people);
         split("game: pickups");
-        self.support_impacts();
+        crate::spans::time("strike: support lands", || self.support_impacts());
         self.strike_impacts(dt);
         self.run_particles(dt);
         split("game: effects");
@@ -4233,7 +4233,9 @@ impl Game {
             return;
         };
         let before = scene.strikes.burst.len();
+        let mut lap = crate::spans::Lap::new();
         scene.strikes.step(&world.physics, dt);
+        lap.mark("strike: flight");
         let fresh: Vec<_> = scene.strikes.burst[before..].to_vec();
         for (_, template, at) in fresh {
             let ordnance = &world.index.template_db.ordnance;
@@ -4284,6 +4286,7 @@ impl Game {
                 self.combat
                     .harm_at(&mut field, at, radius, damage, least, (id, Some(detail)));
             }
+            lap.mark("strike: harm");
             scene
                 .people
                 .watch
@@ -4291,6 +4294,7 @@ impl Game {
             if let (Some(reach), Some(push)) = (blasts.iter().map(|b| b.0).reduce(f32::max), push) {
                 blast_loose(world, &mut scene.props, &[push], reach >= combat::BOMB.0);
             }
+            lap.mark("strike: thrown loose");
             // They wear down what they reach here: the fight's own look at
             // what went off ([`hit_world`]) is already over this step, and
             // the next starts without them.
@@ -4309,6 +4313,7 @@ impl Game {
                     .filter(|e| e.gone && e.entity.is_none())
                     .map(|e| e.object),
             );
+            lap.mark("strike: worn down");
         }
     }
 
