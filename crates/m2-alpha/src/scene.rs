@@ -263,8 +263,8 @@ fn hero_clips(source: &AssetSource<BufReader<File>>, hero: Hero) -> (HashSet<u32
 
 /// The class (`PrimaryEquipmentClass`) a person of template `role` asks
 /// the on-foot table for: their gun's `Equipment` carry class, a rifle's
-/// where it names none or for a catalogue role (the AK47 they stand in
-/// with); with no weapon at all, the table's unarmed class, as the 360's
+/// where it names none or for a catalogue role (whose rig is every VZ
+/// soldier's); with no weapon at all, the table's unarmed class, as the 360's
 /// query fills in (828011C0). Which of several weapons is the primary
 /// one is inferred: the gun the alpha hands them
 /// ([`m2_engine::world::Templates::rifle_of`]).
@@ -3250,6 +3250,7 @@ impl Scene {
         self.props.crushers = world.index.template_db.crushers.clone();
         self.props.whole_models = std::env::var_os("M2_WHOLE_PROP_MODELS").is_some();
         self.people.mixer_profiles = world.index.template_db.mixer_profiles.clone();
+        self.people.carried = npc::carried(&world.index.template_db);
         self.world = Some(world);
 
         // The hero, to walk the island as.
@@ -3292,6 +3293,16 @@ impl Scene {
                 let arms = &w.index.template_db.arms;
                 let mut m = arms.hand_models();
                 m.extend(arms.mounted_models());
+                // And every weapon a person is handed: no other is drawn
+                // for one whose model is missing.
+                m.extend(self.people.carried.values().flat_map(|c| {
+                    [
+                        c.gun.and_then(|g| g.model),
+                        c.launcher.and_then(|l| l.model),
+                    ]
+                    .into_iter()
+                    .flatten()
+                }));
                 m.sort_unstable();
                 m.dedup();
                 m
@@ -5072,11 +5083,8 @@ impl Scene {
                 }
             }
             model.draw_posed_face(backend, queue, body, &nodes, &skin, outfit, face)?;
-            // Swimming, their gun is away (as hers is).
-            if (n.soldier || n.faction.is_some())
-                && n.alive
-                && !n.swimming()
-                && let Some(w) = self.arsenal.npc_gun(n.gun)
+            // Only what their template hands them.
+            if let Some(w) = self.arsenal.in_persons_hand(n)
                 && let Some(at) =
                     self.arsenal
                         .in_hand(w, body, &nodes, (n.hand, n.attach), n.rig.two_handed)
