@@ -193,9 +193,15 @@ should match them.
 
 Traced. Ported: `Mixer` in `m2-engine` `audio.rs` (`WAVES`).
 
+Differs: the port's fires hold at most 32 of the 64 (`FIRE_WAVES`,
+invented), and a mixed cue takes one wave where the 360 takes one a track,
+except an endless mix on an effect, which plays a voice a track
+([gaps/mixed-cues-and-levels.md](gaps/mixed-cues-and-levels.md)).
+
 The master voice 0x8283D5C8 makes carries one effect with 48 bytes of
 settings (the reverb's size; which effect is inferred). No limiter or
 compressor was found: the 64 waves and the levels are what bound the mix.
+The port turns its whole mix down where it would pass full scale (invented).
 
 ### Things breaking (port)
 
@@ -221,7 +227,7 @@ Effect objects' sounds (state effects, burning) start one voice each, up to
 the 64 waves, except fires', which are limited
 ([gaps/fire-sound-stacking.md](gaps/fire-sound-stacking.md)). For a play test the log gives, when breaks are left
 out, how many broke and were played by key; and for the second after a
-blast or a break, the mix's peak before clipping, the most voices at once
+blast or a break, the mix's peak after and before its limiter, the most voices at once
 and the effect sounds started by cue.
 
 ### Mix level (`PalSoundWave_UpdateMixVolumes`, 0x828439E8)

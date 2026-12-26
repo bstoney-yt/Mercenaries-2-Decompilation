@@ -96,7 +96,7 @@ minds and goals in [ai-minds.md](ai-minds.md); sensing in `m2-engine`
   ratings (0x82175F70).
 - The port: `m2-engine` `ai.rs` reads the switches by name, so the field
   order does not matter to it. It has no loudest-sound pick with
-  distance bands, and passengers do not get out when a hostile boards.
+  distance bands (passengers with a hostile boarder: the table below).
 
 ## The mind (recovered code)
 
@@ -129,7 +129,7 @@ minds and goals in [ai-minds.md](ai-minds.md); sensing in `m2-engine`
 | What | 360 | Rust |
 |---|---|---|
 | Loudest sound | strength × 1 / 0.75 / 0.5 / 0.25 by 2, 5, 10 m; 5 s hold | `stimulus::Loudest` (2026-12-09): minds scan toward the pick; strength is the sense record's hearing (inferred), no kind doubled |
-| Passenger with a hostile boarder | goal `exit` at 9.0 | put out as she sits down (`ride::board`, 2026-12-09; the crew keeps no minds) |
+| Passenger with a hostile boarder | goal `exit` at 9.0 | put out as she sits down (`ride::board`, 2026-12-09; the crew keeps no minds), and as a scripted hijack completes ([gap note](gaps/hijack-invincibility-and-occupants.md)) |
 | `VIP`, `NoCover`, bit 0x1 | script-only | not read |
 
 ## Port checklist

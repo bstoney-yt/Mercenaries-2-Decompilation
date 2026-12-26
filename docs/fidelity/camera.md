@@ -128,6 +128,25 @@ camera aimed into and under its body. The 2 m height is still the port's
 own; the 360's comes from the seat's preset link (0x8243EAC0) and is not
 read yet.
 
+## Looking while steering: tanks and helicopters
+
+- **Tank** (class 0x820F0338, update 0x824C86E0, handler 0x824C8AD0). The
+  right stick turns the view on both axes, whatever the left stick does. The
+  view lines up behind the hull only on message 0x35924710, which
+  `TankInputCtl_PostPadInput` (0x82430CD8) posts with the A/X axis alone
+  ([player-slot.md](player-slot.md)); the left stick drives too and is not in
+  it. While A or X is held the handler also drops the eased look inputs every
+  frame, so the stick then turns the view slowly, and letting it go lines the
+  view up again.
+- **Helicopter** (class 0x820F0240, update 0x824C1EB0, handler 0x824C2480).
+  The camera takes the right stick's up and down only. Its across goes to the
+  helicopter's turn (0x824307C0), and the camera's yaw trails the heading by
+  `YawLag`. There is no look to the side apart from the helicopter's.
+- Ported: `m2_engine::pad_camera` (`TankLook`, `TankView`, `HeliLook`,
+  `HeliFollow`) and `crates/m2-alpha/src/drive_controls.rs`. What was wrong,
+  and what is invented for the keys and the mouse:
+  [gaps/look-while-steering.md](gaps/look-while-steering.md).
+
 ## Clearance
 
 0x824BDE40 keeps the camera clear of what lies between it and her: nine

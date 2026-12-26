@@ -190,6 +190,8 @@ can start as soon as the last one's action ends.
 | Wrong button in a tap or alternate test | Fails | Fails (pad codes 1 to 24) — matches |
 | Hold test | Running updates; fails on release | Success only |
 | Stick-turn test `r` | Present | Missing (no shipped hijack found using it) |
+| Invincible while it lasts (hijacker, crewman, vehicle) | Until it ends, reason "Hijack" | Her and the vehicle, not yet play-checked ([gap note](gaps/hijack-invincibility-and-occupants.md)) |
+| Passengers and gunners | Hostile ones get out by themselves (goal `exit`, 0x822D8F10) | Put out as it completes, not yet play-checked (same note) |
 | Bash repeat | Refused only during a bash action | Same (`takes_bash`) |
 | Bash damage, shove, knockdown | Damage table, `Bash` record, 0x82423848 | Ported (`melee.rs`) |
 

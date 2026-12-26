@@ -71,7 +71,7 @@ pub struct Hang {
 
 /// The carbine's and the RPG's: down her back ([`SLUNG_LEAN`],
 /// [`SLUNG_TOP`]).
-const HANG_DOWN: Hang = Hang {
+pub const HANG_DOWN: Hang = Hang {
     muzzle_up: false,
     lean: SLUNG_LEAN,
     drop: SLUNG_DROP,
@@ -644,7 +644,7 @@ fn shot_loudness(d: f32) -> f32 {
     let l = 30.0 / (d + 30.0);
     if l <= 0.2 { 0.0 } else { l }
 }
-/// A soldier's hit on her when his template names no gun (the AK47
+/// A soldier's hit on her when his gun isn't read (the AK47
 /// stands in; the rest hit as their own gun's round does,
 /// [`Combat::npc_round`]): the "Assault Rifle Bullet" template's Damage
 /// (the VZ soldiers' rifle, 9, `DamageKey` `Bullet`) times the game's
@@ -1450,19 +1450,44 @@ impl Arsenal {
         .or(self.rifle.as_ref())
     }
 
-    /// The model a soldier holds: his template's gun's own, else the AK47
-    /// that stands in (for templates naming no gun, or whose gun's model
-    /// isn't loaded).
+    /// The weapon model of hash `h`, if it is loaded.
+    fn of_model(&self, h: u32) -> Option<&WeaponModel> {
+        self.by_model.get(&h).or_else(|| {
+            [
+                &self.rifle,
+                &self.carbine,
+                &self.bullpup,
+                &self.rpg,
+                &self.launcher,
+            ]
+            .into_iter()
+            .flatten()
+            .find(|w| w.model.hash == h)
+        })
+    }
+
+    /// The model of a person's gun: its template's own. None for no gun,
+    /// or while its model isn't loaded: no other weapon stands in.
     pub fn npc_gun(&self, gun: Option<m2_engine::tuning::HandGun>) -> Option<&WeaponModel> {
-        let own = gun.and_then(|g| g.model).and_then(|h| {
-            self.by_model.get(&h).or_else(|| {
-                [&self.rifle, &self.carbine, &self.bullpup]
-                    .into_iter()
-                    .flatten()
-                    .find(|w| w.model.hash == h)
-            })
-        });
-        own.or(self.rifle.as_ref())
+        gun.and_then(|g| g.model).and_then(|h| self.of_model(h))
+    }
+
+    /// The weapon drawn in person `n`'s hands: the gun their template's
+    /// `EquipmentLink`s hand them, else the launcher; none for someone
+    /// handed neither. From the 360 code: a person's weapons are the list
+    /// they carry (store 0x83656B58), attached when they are made
+    /// (`RuntimeInventory_Create` 0x823F9FE8); an empty list attaches
+    /// nothing. Swimming, it is away (as hers is). The port's own: only
+    /// an army's people and those who fight show theirs, and one with
+    /// both shows the gun even with the launcher up.
+    pub fn in_persons_hand(&self, n: &crate::npc::Npc) -> Option<&WeaponModel> {
+        if !(n.soldier || n.faction.is_some()) || !n.alive || n.swimming() {
+            return None;
+        }
+        match n.gun {
+            Some(_) => self.npc_gun(n.gun),
+            None => self.of_model(n.launcher?.model?),
+        }
     }
 
     /// Weapon to world for `weapon` slung on the back of a character
@@ -2743,6 +2768,14 @@ pub struct Combat {
     /// The scripts made her invincible (while the screen fades, at the
     /// fanfare): nothing hurts her.
     pub invincible: bool,
+    /// The hijack scripts hold her invincible (`Object.SetInvincible`,
+    /// reason "Hijack"). They run in a script host of their own
+    /// ([`crate::hijack`]), so theirs is kept apart from
+    /// [`Self::invincible`]: neither host's release ends the other's
+    /// hold, as the 360 keeps a bit a reason (0x8228C880).
+    pub hijack_invincible: bool,
+    /// The vehicle (its place among the scene's) they hold so too.
+    pub hijack_vehicle: Option<usize>,
     /// The seat she rides in is `bIsPlayerVulnerable`: riding, she is hurt
     /// only then ([`Combat::seat_shields_her`]). Set by the game each step.
     pub her_seat_vulnerable: bool,
@@ -3467,6 +3500,8 @@ impl Default for Combat {
             weapon: Weapon::Rifle,
             down: 0.0,
             invincible: false,
+            hijack_invincible: false,
+            hijack_vehicle: None,
             her_seat_vulnerable: false,
             knocked: None,
             collapses: Vec::new(),
@@ -4564,7 +4599,7 @@ impl Combat {
             for area in &self.ignitors.areas {
                 let c = area.at;
                 let mut bodies: Vec<(Who, Body, Vec3)> = Vec::new();
-                if f.player.driving.is_none() && !self.invincible {
+                if f.player.driving.is_none() && !self.untouchable() {
                     let p = f.player.character.position;
                     bodies.push((Who::Her, Body::Human, along(p, p + Vec3::Y * 1.8, c)));
                 }
@@ -7024,7 +7059,7 @@ impl Combat {
                 melee: false,
                 key,
             },
-            self.invincible,
+            self.untouchable(),
         );
     }
 
@@ -7102,6 +7137,14 @@ impl Combat {
         let amount = missing * HEAL_SHARE * if seated { 2.0 } else { 1.0 };
         self.hp = (self.hp + amount.max(1.0)).min(self.max_hp);
         self.heal_wait = (HEAL_PACE / amount).max(HEAL_SOONEST);
+    }
+
+    /// Whether scripts of either host hold her invincible: from the 360
+    /// code, any reason that holds is enough and she takes nothing
+    /// (`DamageFlags_IsInvincible` 0x8228CA80, `Damage_ApplyToHealth`
+    /// 0x822889F8).
+    pub fn untouchable(&self) -> bool {
+        self.invincible || self.hijack_invincible
     }
 
     fn survival_damage(&mut self, damage: f32, attacked: bool, crushed: bool) -> f32 {
@@ -7235,7 +7278,7 @@ impl Combat {
         from: Option<Vec3>,
         crushed: bool,
     ) -> f32 {
-        if self.down > 0.0 || self.invincible {
+        if self.down > 0.0 || self.untouchable() {
             return 0.0;
         }
         // Riding, only a crusher or a `bIsPlayerVulnerable` seat lets a hit
@@ -8767,7 +8810,11 @@ impl Combat {
             let Some(below) = v.spec.tuning.burns_below else {
                 continue;
             };
-            if !v.wrecked && v.damage > 0.0 && v.most_health() - v.damage <= below {
+            if self.hijack_vehicle != Some(i)
+                && !v.wrecked
+                && v.damage > 0.0
+                && v.most_health() - v.damage <= below
+            {
                 self.blame = Blame::Keep;
                 self.hurt_vehicle(f.physics, v, i, BURN_DOWN * dt);
                 self.blame = Blame::Hers;
@@ -8791,6 +8838,9 @@ impl Combat {
     /// sat still in the sinking car for over 4 s, she healed 25 x 1/60 =
     /// 0.42 on the very next step (q760: 3.42 against Xenia's 3.00).
     pub fn sank_out(&mut self) {
+        if self.untouchable() {
+            return;
+        }
         if self.hurts.len() >= MAX_HURTS {
             self.hurts.remove(0);
         }
@@ -9130,7 +9180,8 @@ impl Combat {
         i: usize,
         damage: f32,
     ) {
-        if v.wrecked {
+        // Held invincible it takes nothing (0x822889F8).
+        if v.wrecked || self.hijack_vehicle == Some(i) {
             return;
         }
         if let Some(id) = v.id {
@@ -10871,7 +10922,7 @@ impl Combat {
                 melee: true,
                 key: None,
             },
-            self.invincible,
+            self.untouchable(),
         );
     }
 
@@ -13625,8 +13676,32 @@ pub(crate) mod tests {
         assert!(!v.wrecked);
         assert!((most - v.damage - crate::npc::UNKILLABLE_FLOOR).abs() < 1e-3);
         combat.unkillable.clear();
+        // Held invincible by a hijack's scripts it takes nothing.
+        combat.hijack_vehicle = Some(0);
+        combat.hurt_vehicle(&mut physics, &mut v, 0, most * 10.0);
+        assert!(!v.wrecked);
+        combat.hijack_vehicle = None;
         combat.hurt_vehicle(&mut physics, &mut v, 0, 5.0);
         assert!(v.wrecked);
+    }
+
+    // The vehicle sinking under her is a hit too: none while either
+    // scripts' host holds her invincible.
+    #[test]
+    fn sinking_does_not_hurt_her_held_invincible() {
+        for hijack in [false, true] {
+            let mut combat = Combat {
+                invincible: !hijack,
+                hijack_invincible: hijack,
+                ..Combat::default()
+            };
+            combat.sank_out();
+            assert_eq!(combat.hp, combat.max_hp);
+            assert!(!combat.sank_dead);
+        }
+        let mut combat = Combat::default();
+        combat.sank_out();
+        assert!(combat.hp < combat.max_hp);
     }
 
     /// What the satellite bomb's blast does to a vehicle `d` m off, whole
