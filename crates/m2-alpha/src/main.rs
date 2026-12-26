@@ -54,6 +54,7 @@ mod alarm_log;
 mod android;
 mod autoplay;
 mod autoplay_check;
+mod bars;
 mod beam_check;
 mod bench;
 mod bike_log;

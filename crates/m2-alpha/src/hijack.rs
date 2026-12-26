@@ -348,6 +348,12 @@ pub struct Hijacks {
     doors: HashMap<(usize, u32), (Door, Swing)>,
     /// Clips' door events (seconds in, open or shut), by clip hash.
     door_events: HashMap<u32, Vec<(f32, bool)>>,
+    /// Which way `SteerSweep` clips turn her hands
+    /// ([`crate::bars::hands_turn`]), by clip hash.
+    sweep_turns: HashMap<u32, Option<f32>>,
+    /// The bike (index) whose steering parts were told last
+    /// ([`crate::bars::line`]), while she is on it.
+    told_bike: Option<usize>,
 }
 
 /// Riders are drawn in vehicles this near her, metres (as far as people
@@ -661,7 +667,9 @@ pub fn sweeps(kind: &str, set: (u32, u32)) -> bool {
 /// degrees either way (0x82DE2F3C x 0x82B7C5EC), over 45 degrees, plus
 /// 1, halved, set on the person's node (0x82287350). The angle is the
 /// boat's (its physics' slot 0x13C) or the car's steering wheel's
-/// (+0x84); here the steer's share of 45 degrees (inferred).
+/// (+0x84). Both are inferred here: for a car's (a motorbike's) our front
+/// wheel's angle is taken ([`crate::bars::hands_at`]), for a boat's the
+/// steer's share of 45 degrees.
 pub fn sweep_weight(s: f32) -> f32 {
     (s.clamp(-1.0, 1.0) + 1.0) * 0.5
 }
@@ -731,6 +739,8 @@ impl Hijacks {
             told_riders: RiderTally::default(),
             doors: HashMap::new(),
             door_events: HashMap::new(),
+            sweep_turns: HashMap::new(),
+            told_bike: None,
             active: None,
         }
     }
@@ -1820,6 +1830,7 @@ impl Hijacks {
             return;
         }
         let Some(i) = game.scene.player.as_ref().and_then(|p| p.driving) else {
+            self.told_bike = None;
             let manned = self.seat_manned(game, dt);
             if !manned {
                 self.manned_idle = None;
@@ -1899,7 +1910,20 @@ impl Hijacks {
         let steering = ride.is_none() && !game.scene.vehicles[i].spec.is_helicopter();
         let band = steer_band(game.steer).filter(|_| steering);
         let steer_clip = |seat: &Seat| band.and_then(|b| seat.steer[b]);
-        let steer = game.steer;
+        // How far through a sweeping seat's clip her hands are.
+        let sweep = her_seat.and_then(|s| s.sweep).filter(|_| steering);
+        let turn = sweep.and_then(|c| sweep_turn(&mut self.sweep_turns, game, c));
+        let (spec, id) = (&game.scene.vehicles[i].spec, game.scene.vehicles[i].id);
+        let ridden = (game.scene.world.as_ref())
+            .zip(id)
+            .map(|(w, id)| (&w.physics, id));
+        let sweep_to = crate::bars::hands_at(spec, ridden, game.steer, turn);
+        let banded = her_seat.map_or([None; 4], |s| s.steer);
+        if !steering {
+            self.told_bike = None;
+        } else if spec.is_bike() && self.told_bike.replace(i) != Some(i) {
+            eprintln!("{}", crate::bars::line(spec, sweep, turn, banded));
+        }
         // Killed seated: how long since, for her death clips.
         let down = game.scene.player.as_ref().is_some_and(|p| p.down);
         self.seated_dead = down.then(|| self.seated_dead.map_or(0.0, |t| t + dt));
@@ -1961,7 +1985,7 @@ impl Hijacks {
                     rig.animator
                         .play_action(s, true, m2_assets::name_hash("SteerSweep"));
                     let length = rig.clips[s].info.duration;
-                    rig.animator.seek(sweep_weight(steer) * length);
+                    rig.animator.seek(sweep_to * length);
                 }
                 (None, Some(b), Some(s)) => {
                     rig.animator
@@ -3934,6 +3958,19 @@ fn bind(game: &mut Game, hash: u32) -> Option<usize> {
         }
     };
     Some(index)
+}
+
+/// Which way `SteerSweep` clip `clip` turns her hands
+/// ([`crate::bars::hands_turn`]), measured once and kept in `turns`.
+fn sweep_turn(turns: &mut HashMap<u32, Option<f32>>, game: &mut Game, clip: u32) -> Option<f32> {
+    if let Some(&turn) = turns.get(&clip) {
+        return turn;
+    }
+    let index = bind(game, clip)?;
+    let (_, rig) = game.scene.player.as_ref()?.model.as_ref()?;
+    let turn = crate::bars::hands_turn(&rig.skeleton, &rig.clips[index]);
+    turns.insert(clip, turn);
+    turn
 }
 
 /// A rider's seat clip on the skeleton of their kind (`role`, for the

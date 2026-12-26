@@ -104,10 +104,7 @@ impl BikeLog {
         let Some(at) = physics.vehicle_transform(id) else {
             return;
         };
-        let wheel = (physics.vehicle_wheels(id).iter())
-            .map(|w| w.0)
-            .find(|a| *a != 0.0)
-            .unwrap_or(0.0);
+        let wheel = crate::bars::front_wheel(physics, id);
         let now = Moment {
             asked: -steer,
             stick,
