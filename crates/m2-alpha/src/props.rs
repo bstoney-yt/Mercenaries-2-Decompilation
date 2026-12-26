@@ -841,6 +841,10 @@ impl Props {
     ) -> usize {
         let mut added = 0;
         for e in entities {
+            // What became of an emplaced gun that isn't put up plainly.
+            if let Some(what) = index.emplaced_notes.get(&e) {
+                eprintln!("emplaced gun {e:#x} {what}");
+            }
             let Some(o) = index.state_objects.get(&e) else {
                 continue;
             };

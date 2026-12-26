@@ -4843,6 +4843,14 @@ impl MissionLink {
             for (guid, hp) in game.scene.people.take_health_changes() {
                 mission.set_health(guid, hp);
             }
+            // Gunners killed on their emplaced guns: their seats empty
+            // (the crews' are of the living).
+            for (guid, hers) in std::mem::take(&mut game.scene.gunners_killed) {
+                match hero.filter(|_| hers) {
+                    Some(h) => mission.kill_by(guid, h),
+                    None => mission.kill(guid),
+                }
+            }
             for guid in game.scene.people.all_killed() {
                 match hero.filter(|_| hers.contains(&guid)) {
                     Some(h) => mission.kill_by(guid, h),
@@ -9580,7 +9588,7 @@ fn follow_markers(
         }
         if logged.insert(handle) {
             eprintln!(
-                "mission: marker {} on {:?} ({g:#x}) for {}: colour {:?}, {} m up, fades {}..{} m, sizes {:?}, 2D only {}{}",
+                "mission: marker {} on {:?} ({g:#x}) for {}: colour {:?}, {} m up, fades {}..{} m, sizes {:?}, 2D only {}{}{}",
                 m.icon,
                 w.objects.get(&g).map_or("?", |o| o.name.as_str()),
                 m.mission,
@@ -9594,7 +9602,8 @@ fn follow_markers(
                     ", over the soldier it placed"
                 } else {
                     ""
-                }
+                },
+                emplaced_marked(game, g, w.objects.get(&g).map_or("", |o| &o.name))
             );
         }
     }
@@ -9660,6 +9669,33 @@ impl BlipLog {
         }
         lines
     }
+}
+
+/// For a marker's log line: what stands of emplaced gun `g`, by its name
+/// (`Emplaced ZU23 (Driver)`, whose marker was seen over nothing in the play
+/// of 2026-12-24); empty for anything else.
+fn emplaced_marked(game: &Game, g: u32, name: &str) -> String {
+    if !name.to_ascii_lowercase().starts_with("emplaced ") {
+        return String::new();
+    }
+    let scene = &game.scene;
+    let index = scene.world.as_ref().map(|w| &w.index);
+    let layers = index.map_or("no world", |i| {
+        if i.state_objects.contains_key(&g) {
+            "a layer's model"
+        } else if i.state_vehicles.contains_key(&g) {
+            "a layer's vehicle"
+        } else {
+            "in no layer's models or vehicles"
+        }
+    });
+    format!(
+        "; emplaced gun: stands {}, {layers}{}",
+        scene.props.get(g).is_some() || scene.vehicles.iter().any(|v| v.guid == Some(g)),
+        index
+            .and_then(|i| i.emplaced_notes.get(&g))
+            .map_or(String::new(), |n| format!(", {n}"))
+    )
 }
 
 /// The scripts' newest tutorial line since the last call, if they asked
