@@ -9,7 +9,9 @@
 //! **Invented:** which models count as signs ([`is_sign`]). How near, how
 //! often and how many times one is named are [`crate::coarse_log`]'s.
 
-use crate::model::{CpuModel, GpuModel, MaterialCache, base_texture, flags, material_textures};
+use crate::model::{
+    CpuModel, GpuModel, MaterialCache, base_texture, flags, glow_colour, material_textures,
+};
 use crate::technique::Technique;
 
 /// Something of a model's records the port draws it without.
@@ -23,6 +25,8 @@ pub enum LeftOut {
     Base { material: u32, texture: u32 },
     /// Another map `material`'s technique draws with, not read.
     Map { material: u32, texture: u32 },
+    /// `material`'s emissive map: its colour is 0 ([`glow_colour`]).
+    Glow { material: u32, texture: u32 },
     /// The texture in a slot the port doesn't draw with.
     Slot {
         material: u32,
@@ -55,6 +59,10 @@ impl std::fmt::Display for LeftOut {
             Self::Map { material, texture } => {
                 write!(f, "material {material:08x} without map {texture:08x}")
             }
+            Self::Glow { material, texture } => write!(
+                f,
+                "material {material:08x} skips glow map {texture:08x} (its colour is 0)"
+            ),
             Self::Slot {
                 material,
                 technique,
@@ -101,7 +109,9 @@ pub fn left_out(cpu: &CpuModel, materials: &MaterialCache) -> Vec<LeftOut> {
             out.push(LeftOut::Base { material, texture });
         }
         let told = flags::CUT_OUT | flags::BLENDED | flags::ADDITIVE;
-        let refracts = Technique::from_hash(m.technique).is_some_and(|t| t.refraction);
+        let technique = Technique::from_hash(m.technique);
+        let refracts = technique.is_some_and(|t| t.refraction);
+        let dark = technique.is_some_and(|t| t.emissive) && glow_colour(m).is_none();
         if let Some(texture) = base
             && uploaded.is_some_and(|u| u.alpha)
             && m.flags & told == 0
@@ -111,7 +121,15 @@ pub fn left_out(cpu: &CpuModel, materials: &MaterialCache) -> Vec<LeftOut> {
         }
         let reads = material_textures(m);
         for (slot, &texture) in m.textures.iter().enumerate().skip(1) {
-            if texture == 0 || base == Some(texture) {
+            if texture == 0 {
+                continue;
+            }
+            // Even one that is the base texture again: the face lit by itself.
+            if dark && slot == 1 {
+                out.push(LeftOut::Glow { material, texture });
+                continue;
+            }
+            if base == Some(texture) {
                 continue;
             }
             if !reads.iter().any(|r| r.0 == texture) {
@@ -131,14 +149,28 @@ pub fn left_out(cpu: &CpuModel, materials: &MaterialCache) -> Vec<LeftOut> {
 
 /// Whether a template named `name` is taken for a sign: its name holds
 /// `sign` or `billboard`, whatever the case, `sign` not as part of
-/// `signal`, `design` or `assign`. The words are guessed, not read from the
-/// game's data.
+/// `signal` nor of a word starting `design` or `assign` (`GuideSign` and
+/// `gassign` are signs). Words start after anything but a letter and at a
+/// capital after a small letter. In doubt it is a sign: a line too many is
+/// better than one missing. The words are guessed, not read from the game's
+/// data.
 pub fn is_sign(name: &str) -> bool {
+    let text = name.as_bytes();
+    let starts = |at: usize| {
+        at == 0
+            || !text[at - 1].is_ascii_alphabetic()
+            || text[at - 1].is_ascii_lowercase() && text.get(at).is_some_and(u8::is_ascii_uppercase)
+    };
     let name = name.to_ascii_lowercase();
     name.contains("billboard")
         || name.match_indices("sign").any(|(at, word)| {
-            let (before, after) = (&name[..at], &name[at + word.len()..]);
-            !after.starts_with("al") && !before.ends_with("de") && !before.ends_with("as")
+            let end = at + word.len();
+            let signal = name[end..].starts_with("al") && !starts(end);
+            let other = !starts(at)
+                && at >= 2
+                && starts(at - 2)
+                && matches!(name.as_bytes()[at - 2..at], [b'd', b'e'] | [b'a', b's']);
+            !signal && !other
         })
 }
 
@@ -210,10 +242,14 @@ mod tests {
             (1, Some(texture(false))),
             (2, None),
             (3, Some(texture(true))),
+            (4, Some(texture(false))),
         ] {
             cache.add_texture(&mut backend, hash, t.as_ref()).unwrap();
         }
-        let (plain, bumpy) = (0x343a_f931, 0xcaef_e1fe); // PgDiffFP, PgDiffSpecNormFP
+        // PgDiffFP, PgDiffSpecNormFP, PgDiffEmisFP
+        let (plain, bumpy, glowing) = (0x343a_f931, 0xcaef_e1fe, 0x7ed2_de27);
+        let mut lit = material(0x14, 0, glowing, &[1, 4]);
+        lit.constants[10] = 2.0;
         let mut cpu = sign_of(vec![
             material(0xa, 0, plain, &[1]),
             material(0xb, 0, plain, &[2]),
@@ -223,6 +259,9 @@ mod tests {
             material(0xf, 0, plain, &[3]),
             material(0x10, flags::CUT_OUT, plain, &[3]),
             material(0x11, flags::HIDDEN, plain, &[1]),
+            material(0x12, 0, glowing, &[1, 4]),
+            material(0x13, 0, glowing, &[1, 1]),
+            lit,
         ]);
         cpu.skipped_groups = 2;
         let model = GpuModel::upload(&mut backend, &mut cache, &cpu).unwrap();
@@ -235,8 +274,13 @@ mod tests {
              material 0000000d (technique 343af931, PgDiffFP) skips texture 00000009 in slot 3; \
              material 0000000e without map 00000002; \
              material 0000000f cut out by texture 00000003's alpha, not by its flags; \
-             material 00000011 not drawn (flag 0x0800)"
+             material 00000011 not drawn (flag 0x0800); \
+             material 00000012 skips glow map 00000004 (its colour is 0); \
+             material 00000013 skips glow map 00000001 (its colour is 0)"
         );
+        // As the materials drawn have it: a glow only where it has a colour.
+        let glows = |i: usize| (backend.material(model.material_ids()[i]).emissive).is_some();
+        assert_eq!([8, 9, 10].map(glows), [false, false, true]);
         // Another object of the same faults is not a sign.
         assert_eq!(line("prop 1", "_fence01", &model), None);
         // A sign with all of its layers is not named.
@@ -261,10 +305,34 @@ mod tests {
 
     #[test]
     fn signs_go_by_a_word_of_their_templates_name() {
-        for sign in ["StopSign", "_vz_roadsign02", "Sign", "BILLBOARD_a"] {
+        for sign in [
+            "StopSign",
+            "_vz_roadsign02",
+            "Sign",
+            "BILLBOARD_a",
+            "RoadsideSign",
+            "GasSign",
+            "GuideSign",
+            "SideSign",
+            "roadsidesign01",
+            "gassign",
+            "GUIDESIGN",
+            "side_sign",
+            "SignAlley",
+            "signal_sign",
+        ] {
             assert!(is_sign(sign), "{sign}");
         }
-        for other in ["TrafficSignal", "designer_box", "assigned", "_fence", ""] {
+        for other in [
+            "TrafficSignal",
+            "designer_box",
+            "BoxDesign",
+            "assigned",
+            "_DESIGN",
+            "_fence",
+            "é",
+            "",
+        ] {
             assert!(!is_sign(other), "{other}");
         }
     }

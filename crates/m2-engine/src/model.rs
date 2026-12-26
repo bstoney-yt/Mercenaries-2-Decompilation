@@ -711,19 +711,14 @@ impl MaterialCache {
                 .and_then(|t| self.uploaded(t))
                 .map(|t| t.handle),
         });
-        // Emis techniques: slot 1 is the emissive map, constants 9-11 its
-        // colour (lamps 2 to 4, everything else 0).
-        let emissive = technique.filter(|t| t.emissive).and_then(|_| {
-            let color = [
-                material.constants[9],
-                material.constants[10],
-                material.constants[11],
-            ];
-            (color.iter().any(|&c| c > 0.0)).then(|| Emissive {
+        // Emis techniques: slot 1 is the emissive map.
+        let emissive = technique
+            .filter(|t| t.emissive)
+            .and_then(|_| glow_colour(material))
+            .map(|color| Emissive {
                 color,
                 map: slot(1).and_then(|t| self.uploaded(t)).map(|t| t.handle),
-            })
-        });
+            });
         // Refl and Metal techniques mirror the surroundings, scaled by
         // constant 14 (the shaders' constant0.x) and the specular map.
         // Metal also weights it by Schlick's Fresnel. Its reflectance facing
@@ -1173,6 +1168,14 @@ fn debug_tint(material: &Material, textured: bool) -> bool {
     material.flags & s.mask != 0
         || s.names.contains(&material.name_hash)
         || (s.untextured && !textured)
+}
+
+/// What an `Emis` material's emissive map is coloured by, constants 9-11
+/// (lamps 2 to 4, everything else 0): `None` where it is all 0, and the map
+/// is not drawn.
+pub fn glow_colour(material: &Material) -> Option<[f32; 3]> {
+    let c = &material.constants;
+    Some([c[9], c[10], c[11]]).filter(|c| c.iter().any(|&c| c > 0.0))
 }
 
 /// A material record's base-colour texture (slot 0).

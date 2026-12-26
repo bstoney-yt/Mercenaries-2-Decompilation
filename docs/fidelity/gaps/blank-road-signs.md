@@ -22,12 +22,13 @@ changed.
    No note covers which of a material's texture slots, or which material
    flags, the 360 reads. The port's flags are inferred from which materials
    carry them.
-2. **Ours, now.** `main` can still draw a board blank. The merged changes:
+2. **Ours, now.** `main` can still draw a board blank. These were all merged after
+   the report:
    - #1708 and #1711 are about ground and scatter: textures freed, material
      ids reused. A placed model already asked again for a freed texture.
    - #1784 reads a coarse shared texture again whole. That is a blurred face,
      not a missing one, and it does not reach a texture that failed to read.
-   - #1785 leaves out draws outside the view. It came after the report.
+   - #1785 leaves out draws outside the view.
 3. **Difference:** boards with nothing on them.
 4. **Likely cause:** not known. None of these is shown to happen to a sign:
    - a. The base texture is not in: plain grey (R1).
@@ -42,9 +43,11 @@ changed.
      grey for the rest of the run. A test shows this in the port; a read that
      fails at one level and works at another needs a texture with no resident
      mips or a passing file error, and neither has been seen.
-   - e. A texture in a slot the port does not draw with. It uses slot 0, and
-     1 and 2 as the technique's name says (`material_textures`). Whether any
-     sign has more is not known.
+   - e. A texture the port does not draw with. It reads slot 0, and 1 and 2
+     as the technique's name says (`material_textures`). Slot 1 of an `Emis`
+     technique is read but drawn only where its colour, constants 9-11, is
+     above 0 (`glow_colour`). Whether any sign has such a texture is not
+     known.
    - f. A primitive group left out for its vertex format, or a material left
      out for flag 0x0800 (`CpuModel::build`).
    - g. The face hangs on a node that the model's states hide.
@@ -69,7 +72,8 @@ changed.
      the props' reader gives none.
    - `... cut out by texture ...'s alpha, not by its flags`: c. It also
      names a sign that looks right, if its texture is like that.
-   - `... skips texture ... in slot ...`: e. The 360 may skip it too.
+   - `... skips texture ... in slot ...`, `... skips glow map ...`: e. The 360
+     may show nothing of it either.
    - `... groups of unknown vertices not drawn`,
      `... not drawn (flag 0x0800)`: f. By the survey of materials, those
      with the flag are coloured with the default normal map.
