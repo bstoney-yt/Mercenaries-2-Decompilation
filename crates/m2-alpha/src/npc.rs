@@ -396,7 +396,8 @@ struct Asleep {
     /// Whom they were made as ([`People::who`]).
     kind: usize,
     soldier: bool,
-    listed: bool,
+    /// Which of their spawner's list they are ([`Who::Kind`]).
+    listed: Option<usize>,
     post_at: Option<Vec3>,
     /// Subdued where they lie: still so when they wake (inferred).
     subdued: bool,
@@ -556,10 +557,16 @@ const COVER_PROGRESS: f32 = 0.1;
 /// meanwhile, then a pause between `BurstOffCloseLength` and
 /// `BurstOffLength` the same way, doubled while she doesn't have him in
 /// view (within 90 degrees of her camera's heading, 0x822EC720); no
-/// jitter. Those whose template names
-/// no gun fire as the "Assault Rifle" does (the AK47 stands in): 450 a
-/// minute, its `WeaponHint` below (gap round 13's dump).
+/// jitter. Those whose template names no gun fire nothing: the 360 rates
+/// the weapons a person carries (0x822EE488, 0x822EF4C0) and takes up none
+/// of none.
+///
+/// This is only the gap of a gun whose `RateOfFire` is not over 0.
 const BURST_GAP: f32 = 60.0 / 450.0;
+/// **Invented**: the `WeaponHint` of the "Assault Rifle" (gap round 13's
+/// dump), for the distances only: how near someone with no weapon at all
+/// (or a gun with no hint) comes in a fight. It arms nobody, and no
+/// weapon is drawn or fired for it.
 const STAND_IN: FireHint = FireHint {
     min_range: 1.0,
     range: FIRE_RANGE,
@@ -734,7 +741,8 @@ pub struct PersonKind {
     /// In a template's own model: `role` is the template.
     pub named: bool,
     /// The gun the template's `EquipmentLink`s hand them; `None` for a
-    /// role's, or a template naming none (the AK47 stands in).
+    /// template naming none (empty-handed), and for a role's (whose people
+    /// carry their own template's: [`People::carried`]).
     pub gun: Option<HandGun>,
     pub model: GpuModel,
     pub rig: Rig,
@@ -1949,7 +1957,7 @@ pub struct Npc {
     /// to sleep ([`m2_engine::population::hibernation_awake`]).
     distance: f32,
     /// Sent from a spawner's list.
-    listed_spawn: bool,
+    listed_spawn: Option<usize>,
     /// Their death was taken as an infraction already.
     pub reported_dead: bool,
     /// Hurt since the last look ([`People::pursue`]).
@@ -1963,8 +1971,8 @@ pub struct Npc {
     /// A story character (placed by a layer, not fighting: `Carmona`):
     /// the scripts', they stay where they are put and never run.
     pub held: bool,
-    /// The gun their template hands them (`None`: the AK47's "Assault
-    /// Rifle" stands in): what they draw, and how fast and hard it fires.
+    /// The gun their template hands them (`None`: they are
+    /// empty-handed): what is drawn, and how fast and hard it fires.
     pub gun: Option<HandGun>,
     /// A launcher their template hands them as well (the AT soldiers'):
     /// they reach for it when it rates what she is in higher than their
@@ -2768,7 +2776,7 @@ impl Npc {
             post_at: None,
             returning: false,
             distance: PERSON_DISTANCE,
-            listed_spawn: false,
+            listed_spawn: None,
             hurt_by_her: false,
             tally: m2_engine::infractions::Tally::default(),
             killed_by_her: false,
@@ -5032,6 +5040,7 @@ impl Npc {
         // ([`m2_engine::ai_mover::ASK_AGAIN`]).
         self.cover_retry -= dt;
         if beyond
+            && self.armed()
             && !hiding
             && self.cover_spot.is_none()
             && self.cover_ask.is_none()
@@ -5158,6 +5167,7 @@ impl Npc {
                         .is_none()
                 })
             });
+            let armed = self.armed();
             let sense = Sense {
                 dt,
                 at,
@@ -5168,14 +5178,16 @@ impl Npc {
                 busy: self.striking > 0.0,
                 one_shot: self.step.is_some() || self.cover_clip > 0.0,
                 // Not traced: the area's flags (+0xC bits 3, 4) and mind
-                // +0x70F bit 3 taken as clear.
-                may_crouch: true,
-                may_lie: true,
+                // +0x70F bit 3 taken as clear. The crouched, lying and
+                // cover clips are the rifle's: with no weapon he stands
+                // (invented: what the 360 has him do is not traced).
+                may_crouch: armed,
+                may_lie: armed,
                 held: false,
                 combat_speed: self.ai.combat_speed,
                 pursue_speed: self.ai.pursue_speed,
                 sides,
-                spot: self.cover_spot.map(|at| Spot {
+                spot: self.cover_spot.filter(|_| armed).map(|at| Spot {
                     at,
                     animation: self.cover_kind,
                     clips: self.cover_clips,
@@ -5187,10 +5199,14 @@ impl Npc {
                     self.cover_ask = None;
                     false
                 },
-                // Inferred: every soldier may ask (mind +0x7F0 bit 4).
-                may_cover: true,
+                // Inferred: every armed soldier may ask (mind +0x7F0 bit 4).
+                may_cover: armed,
                 firing: self.fire_cycle.burst > 0.0,
-                has_grenade: self.ai.grenades && !self.ai.flags.no_grenades,
+                // `grenades` is true where no `Ai` record was read, so it
+                // is no word that the data hands him any: someone with no
+                // gun or launcher throws none (a template handed grenades
+                // alone would be wronged by this).
+                has_grenade: armed && self.ai.grenades && !self.ai.flags.no_grenades,
                 grenade_pause_out: self.grenade_pause <= 0.0,
             };
             let mut roll = || rng.range(0.0, 1.0);
@@ -5473,7 +5489,8 @@ impl Npc {
         // +180 and -180 degrees tick by tick, so soldiers she drove round
         // stood flipping about (playtest 8, his clip at 14:00). Behind him,
         // he turns round with the rifle ready first.
-        let ahead = seen && off < AIM_ARC;
+        // Empty-handed, he has nothing to aim.
+        let ahead = seen && off < AIM_ARC && self.armed();
         let carry = if ahead { Carry::Aim } else { Carry::Ready };
         // Aiming, his legs go forwards or backwards by the way he moves
         // from the way he faces, as the 360's locomotion node picks
@@ -5501,7 +5518,7 @@ impl Npc {
             _ if self.rig.crouched => [None; 2],
             _ => clips.aim_shuffles,
         };
-        let shuffles = if self.rig.sweep_clips().is_some() {
+        let shuffles = if self.armed() && self.rig.sweep_clips().is_some() {
             shuffle_clips.map(|c| c.map(|c| (c, self.rig.clips[c].info.duration)))
         } else {
             [None; 2]
@@ -5589,7 +5606,7 @@ impl Npc {
                     self.rig.play_gait(c);
                 }
                 (Some((c, fresh, _)), None) => self.rig.shuffle_legs(c, fresh, &clips),
-                (None, None) => self.rig.hold_rifle(gait, &clips, carry),
+                (None, None) => self.hold(gait, &clips, carry),
             }
         }
         // A turn round not aimed is the clip alone, no aim over it.
@@ -5640,7 +5657,10 @@ impl Npc {
                 }
                 self.launcher_wait = pause.max(LAUNCHER_GAP);
             }
-        } else if let Some(b) = self.blocker.filter(|b| b.cleared && !seen) {
+        } else if let Some(b) = self
+            .blocker
+            .filter(|b| b.cleared && !seen && self.gun.is_some())
+        {
             // A blocker cleared as worth it: he shoots it, with his gun's
             // rhythm, as at her.
             if self.cooldown <= 0.0 {
@@ -5698,24 +5718,21 @@ impl Npc {
 
     /// What his gun and his launcher are worth against his target
     /// `distance` metres off ([`m2_engine::ai_target::weapon_worth`]):
-    /// a launcher he lacks, nothing.
+    /// one he lacks, nothing (0x822EF4C0 goes over those he carries).
     pub fn weapon_worths(&self, distance: f32) -> [f32; 2] {
         use m2_engine::ai_target::weapon_worth;
         let to = self.target_hint;
-        // One whose template names no gun fires the "Assault Rifle"'s:
-        // 450 a minute, 9 a round.
-        let (damage, rate) = self.gun.map_or((9.0, 60.0 / BURST_GAP), |g| {
-            (g.damage * g.pellets.max(1) as f32, g.rate_of_fire)
-        });
         let hint = self.fire_hint();
-        let gun = weapon_worth(
-            damage * self.target_takes[0],
-            rate,
-            &hint,
-            to,
-            distance,
-            self.weapon == Some(0),
-        );
+        let gun = self.gun.map_or(0.0, |g| {
+            weapon_worth(
+                g.damage * g.pellets.max(1) as f32 * self.target_takes[0],
+                g.rate_of_fire,
+                &hint,
+                to,
+                distance,
+                self.weapon == Some(0),
+            )
+        });
         let launcher = self.launcher.map_or(0.0, |l| {
             let blast = l.ammo.blast.map_or(0.0, |b| b.damage);
             let damage = l.ammo.damage.max(blast) * self.target_takes[1];
@@ -5762,21 +5779,42 @@ impl Npc {
         }
     }
 
-    /// How he fires his gun: its `WeaponHint`, else the "Assault
-    /// Rifle"'s ([`STAND_IN`]).
+    /// Whether their template hands them a gun or a launcher.
+    pub fn armed(&self) -> bool {
+        self.gun.is_some() || self.launcher.is_some()
+    }
+
+    /// Holds what they carry at `gait` ([`crate::scene::Rig::hold_rifle`]);
+    /// with nothing to carry, the gait alone, their hands empty.
+    fn hold(&mut self, gait: Gait, clips: &FightClips, carry: Carry) {
+        if self.armed() {
+            self.rig.hold_rifle(gait, clips, carry);
+            return;
+        }
+        self.rig.shuffling = false;
+        self.rig.aim_legs = false;
+        self.rig.two_handed = false;
+        self.rig.aim = None;
+        self.rig.animator.set_upper(None);
+        self.rig.set_gait(gait);
+    }
+
+    /// The distances he fights at: his gun's `WeaponHint`, or his
+    /// launcher's if that is all he has; else [`STAND_IN`]'s (invented).
     fn fire_hint(&self) -> FireHint {
-        self.gun.and_then(|g| g.hint).unwrap_or(STAND_IN)
+        match (self.gun, self.launcher) {
+            (Some(g), _) => g.hint.unwrap_or(STAND_IN),
+            (None, Some(l)) => l.hint,
+            (None, None) => STAND_IN,
+        }
     }
 
     /// The hint his fire control runs on (0x822C95D8): his gun's
     /// `WeaponHint`; `None` for a gun without one (the 360's 80 m reach and
-    /// 2 s bursts and pauses); with no gun read, [`STAND_IN`]'s (the
-    /// port's stand-in rifle).
+    /// 2 s bursts and pauses). With no gun he fires none
+    /// ([`Self::weapon_worths`]).
     fn control_hint(&self) -> Option<FireHint> {
-        match self.gun {
-            Some(g) => g.hint,
-            None => Some(STAND_IN),
-        }
+        self.gun.and_then(|g| g.hint)
     }
 
     /// How far off his facing he fires, radians: his gun's
@@ -6523,7 +6561,7 @@ impl Npc {
             self.rig.play_gait(c);
             self.rig.animator.set_upper(None);
             // Both hands on it, as his ready idle (a pistol in one).
-            self.rig.two_handed = self.rig.barrel;
+            self.rig.two_handed = self.rig.barrel && self.armed();
             if fresh {
                 self.rig.animator.restart();
                 if STAND_LOGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 20 {
@@ -6535,7 +6573,7 @@ impl Npc {
             }
         } else if self.soldier || self.foe_at.is_some() {
             let clips = self.clips;
-            self.rig.hold_rifle(gait, &clips, Carry::Ready);
+            self.hold(gait, &clips, Carry::Ready);
         } else if let Some(c) = standing {
             // Calm and standing: the second idle or the fidget, a clip of
             // the locomotion node's as its gaits are, from its start.
@@ -7241,6 +7279,9 @@ pub struct People {
     /// Each person template's mixer profile, by name, lower case
     /// ([`m2_engine::world::Templates::mixer_profiles`]).
     pub mixer_profiles: HashMap<String, u32>,
+    /// What each template that is handed a weapon carries, by its name in
+    /// lower case ([`carried`]).
+    pub carried: HashMap<String, Carried>,
     /// The looks spawned so far, each by kind and parts picked (for
     /// checking: each new one is said once).
     pub looks_seen: HashSet<(usize, Vec<usize>)>,
@@ -7607,14 +7648,41 @@ impl Checks {
     }
 }
 
+/// The weapons a template's `EquipmentLink`s hand its people.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Carried {
+    pub gun: Option<HandGun>,
+    pub launcher: Option<NpcLauncher>,
+}
+
+/// Every template that hands its people a gun or a launcher, by its name
+/// in lower case (the lowest id's, where several share one). A template
+/// not here hands them neither.
+pub fn carried(db: &m2_engine::world::Templates) -> HashMap<String, Carried> {
+    let mut ids: Vec<(&u32, &String)> = db.names.iter().collect();
+    ids.sort_unstable();
+    let mut out: HashMap<String, Carried> = HashMap::new();
+    for (&id, name) in ids {
+        let gun = db.rifle_of(id).map(|(_, g)| g);
+        let launcher = db.launcher_of(id);
+        if gun.is_some() || launcher.is_some() {
+            let own = out.entry(name.to_ascii_lowercase()).or_default();
+            own.gun = own.gun.or(gun);
+            own.launcher = own.launcher.or(launcher);
+        }
+    }
+    out
+}
+
 /// Who a spawn stands as.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Who {
-    /// A kind; whether they fight; sent out by a spawner's list.
+    /// A kind; whether they fight; which of a spawner's list they are, if
+    /// sent out by one.
     Kind {
         kind: usize,
         fights: bool,
-        listed: bool,
+        listed: Option<usize>,
     },
     /// Their model (or a spawner's pick's) is loading.
     Waiting,
@@ -7729,6 +7797,12 @@ pub fn faction_label(f: &str) -> &'static str {
         "Pir" => "Pirate",
         _ => "VZ",
     }
+}
+
+/// The guid of the faction [`faction_of`] abbreviates, as the scripts know
+/// it: its template's name hash ([`m2_game::api::FACTIONS`]).
+pub fn faction_guid(f: &str) -> u32 {
+    m2_assets::name_hash(faction_label(f))
 }
 
 /// The faction a faction template names (`OC`, as `Pg.GetGuidByName`
@@ -7965,6 +8039,20 @@ impl People {
         self.kinds.iter().position(|k| !k.named && k.role == role)
     }
 
+    /// What template `template`, drawn as kind `kind`, is handed: its gun,
+    /// or, with no gun, its launcher (the "VZ Deathsquad (Mook) w/ RPG").
+    /// Nothing where the data names neither. That a launcher beside a gun
+    /// is left out here is the port's own limit, as before.
+    fn weapons_of(&self, kind: usize, template: &str) -> (Option<HandGun>, Option<NpcLauncher>) {
+        let own = self
+            .carried
+            .get(&template.to_ascii_lowercase())
+            .copied()
+            .unwrap_or_default();
+        let gun = self.kinds[kind].gun.or(own.gun);
+        (gun, own.launcher.filter(|_| gun.is_none()))
+    }
+
     /// Whether `npcs[i]` is a woman (her model's role or template says
     /// so: `civ_hum_*female`).
     pub fn is_woman(&self, i: usize) -> bool {
@@ -8038,7 +8126,7 @@ impl People {
         n.outfit = outfit.unwrap_or_else(|| self.dress_as(kind, template));
         n.held = true;
         // Unarmed and not fighting (inferred: the scripts give the HQ's
-        // starters no weapon; a soldier is drawn with the stand-in AK47).
+        // starters no weapon).
         n.soldier = false;
         n.gun = None;
         eprintln!("people: {template} ({guid:#x}) stands at {at:.1}, as the scripts have them");
@@ -8078,7 +8166,7 @@ impl People {
         n.outfit = self.dress_as(kind, template);
         n.soldier = true;
         n.faction = faction_of(template);
-        n.gun = self.kinds[kind].gun;
+        (n.gun, n.launcher) = self.weapons_of(kind, template);
         eprintln!("people: the scripts' {template} ({guid:#x}) comes into play at {at:.1}");
         self.npcs.push(n);
         true
@@ -9616,7 +9704,11 @@ impl People {
     /// A rider of template `template` (its own model `model`) put out of
     /// their seat at `at`: they stand there, in the looks their seat had
     /// (`outfit`), and run from `from` (invented: no car hijack in the
-    /// data says what a driver does). False when their kind isn't in.
+    /// data says what a driver does). One of a faction that fights her
+    /// fights her instead (inferred: from the 360 code their goal is only
+    /// `exit`, with her percept held, 0x822D8F10; out, they are a hostile
+    /// mind like any other; a soldier pulled from the wheel too, though that
+    /// code is only for passengers and gunners). False when their kind isn't in.
     pub(crate) fn put_out(
         &mut self,
         template: &str,
@@ -9640,6 +9732,11 @@ impl People {
         );
         n.outfit = outfit.unwrap_or_else(|| self.dress_as(kind, template));
         n.put_out = true;
+        if let Some(f) = faction_of(template).filter(|f| self.fights_for(f)) {
+            n.faction = Some(f);
+            n.soldier = true;
+            n.gun = self.kinds[kind].gun;
+        }
         n.panic(from);
         self.npcs.push(n);
         true
@@ -9679,7 +9776,7 @@ impl People {
                 return Who::Kind {
                     kind,
                     fights,
-                    listed: false,
+                    listed: None,
                 };
             }
             if !self.refused.contains(&(model, template.to_owned())) {
@@ -9697,7 +9794,7 @@ impl People {
             Some(kind) => Who::Kind {
                 kind,
                 fights: true,
-                listed: false,
+                listed: None,
             },
             None => Who::Nobody,
         }
@@ -9777,7 +9874,7 @@ impl People {
             return Who::Kind {
                 kind,
                 fights,
-                listed: true,
+                listed: Some(i as usize),
             };
         }
         if !self.refused.contains(&(*model, template.clone())) {
@@ -9787,7 +9884,7 @@ impl People {
             Some(kind) => Who::Kind {
                 kind,
                 fights: true,
-                listed: true,
+                listed: Some(i as usize),
             },
             None => Who::Nobody,
         }
@@ -12566,24 +12663,29 @@ impl People {
                 }
             }
             npc.soldier = fights;
-            // An army's soldier (by their template's name, else their
-            // spawner's list's first): they fight as their faction does.
-            npc.faction = [s.template.as_deref(), Some(s.name.as_str())]
-                .into_iter()
-                .flatten()
-                .chain(s.list.first().map(|(t, _, _)| t.as_str()))
-                .find_map(faction_of);
+            // An army's soldier (by their template's name): they fight as
+            // their faction does.
+            // One of a list is whom the pick made them: a civilian from a
+            // list with soldiers in it is no soldier (before, all were of
+            // the first entry's army).
+            let pick = listed.and_then(|i| s.list.get(i)).map(|p| p.0.as_str());
+            npc.faction = match pick {
+                Some(t) => faction_of(t),
+                None => [s.template.as_deref(), Some(s.name.as_str())]
+                    .into_iter()
+                    .flatten()
+                    .chain(s.list.first().map(|(t, _, _)| t.as_str()))
+                    .find_map(faction_of),
+            };
             // A story character the layers place is the scripts': where
             // they are put, they stay.
-            npc.held = !fights && !listed && npc.faction.is_none();
+            npc.held = !fights && listed.is_none() && npc.faction.is_none();
             // Their own template's gun (in the catalogue's model too); a
-            // spawner's pick's, by the kind of their template.
-            npc.gun = if listed {
-                self.kinds[kind].gun
-            } else {
-                s.gun.or(self.kinds[kind].gun)
+            // spawner's pick's, by their template. None: empty-handed.
+            (npc.gun, npc.launcher) = match pick {
+                Some(t) => self.weapons_of(kind, t),
+                None => (s.gun.or(self.kinds[kind].gun), s.launcher),
             };
-            npc.launcher = if listed { None } else { s.launcher };
             npc.outfit = self.dress(kind, s);
             // Anchored by the scripts before they stood, else by their
             // spawner if it is of the type that anchors whom it sends
@@ -12723,14 +12825,14 @@ impl People {
             (false, true) => "a story character: stays where put",
             (false, false) => "doesn't fight",
         };
-        let gun = npc
-            .gun
-            .map_or("none of its own (the AK47 stands in)".to_owned(), |g| {
-                format!(
-                    "{:#x} ({:.0} a minute, {} a round)",
-                    g.template, g.rate_of_fire, g.damage
-                )
-            });
+        let gun = match (npc.gun, npc.launcher) {
+            (Some(g), _) => format!(
+                "{:#x} ({:.0} a minute, {} a round)",
+                g.template, g.rate_of_fire, g.damage
+            ),
+            (None, Some(l)) => format!("none, launcher {:#x}", l.template),
+            (None, None) => "none: empty-handed".to_owned(),
+        };
         eprintln!(
             "people: {:?} (template {template:?}, as {:?}) stands in {model}, {what}, gun {gun}",
             s.name, k.role
@@ -15136,6 +15238,230 @@ pub(crate) mod tests {
         assert!(off < 0.1, "{off} m from where they were put");
     }
 
+    /// An arsenal with the AK47 loaded (what used to stand in), and the
+    /// models of [`rifle`] and of launcher model 0x99.
+    fn arsenal() -> crate::combat::Arsenal {
+        let model = || crate::combat::WeaponModel {
+            model: empty_model(),
+            muzzle: Vec3::Z,
+            eject: None,
+            grip: Mat4::IDENTITY,
+            grip_hand: None,
+            grip_front: None,
+            carry: None,
+            hang: crate::combat::HANG_DOWN,
+            round: Vec::new(),
+        };
+        let mut arsenal = crate::combat::Arsenal {
+            rifle: Some(model()),
+            rpg: Some(model()),
+            ..Default::default()
+        };
+        arsenal.by_model.insert(0x98, model());
+        arsenal.by_model.insert(0x99, model());
+        arsenal
+    }
+
+    /// Whom a passers-by's list of `first` (never picked) and `sent` sends
+    /// out, with `carried` as the data's weapons.
+    fn sent_by_a_list(first: &str, sent: PersonKind, carried: HashMap<String, Carried>) -> People {
+        let mut physics = ground();
+        let name = sent.role.clone();
+        let mut people = People {
+            carried,
+            ..Default::default()
+        };
+        people.add_kind(kind(first, true));
+        people.add_kind(sent);
+        let walker = SpawnPoint {
+            list: vec![(first.into(), 1, 0.0), (name, 2, 1.0)],
+            ..spawn(5, "walker of LineRegion", 10.0)
+        };
+        for _ in 0..3 {
+            people.update(
+                &mut physics,
+                std::slice::from_ref(&walker),
+                Vec3::ZERO,
+                None,
+                1.0 / 60.0,
+            );
+        }
+        assert_eq!(people.npcs.len(), 1);
+        people
+    }
+
+    // Play test of 2026-12-24: civilians stood holding an AK47. Their list
+    // began with an army's soldier, whose side they took, and the AK47
+    // stood in for the gun they don't have.
+    #[test]
+    fn a_civilian_from_a_list_with_soldiers_is_empty_handed() {
+        let civ = kind("Civ Casual (male)", true);
+        let people = sent_by_a_list("OC Soldier", civ, HashMap::new());
+        let him = &people.npcs[0];
+        assert_eq!(people.kinds[him.kind].role, "Civ Casual (male)");
+        assert_eq!((him.faction, him.soldier), (None, false));
+        assert!(!him.armed());
+        assert!(arsenal().in_persons_hand(him).is_none());
+    }
+
+    // The other way round, the soldier keeps his side and his own gun.
+    #[test]
+    fn a_soldier_from_a_list_with_civilians_holds_his_own_gun() {
+        let soldier = PersonKind {
+            gun: Some(rifle()),
+            ..kind("OC Soldier", true)
+        };
+        let people = sent_by_a_list("Civ Casual (male)", soldier, HashMap::new());
+        let him = &people.npcs[0];
+        assert_eq!((him.faction, him.gun), (Some("Oil"), Some(rifle())));
+        let arsenal = arsenal();
+        let held = arsenal.in_persons_hand(him).expect("armed");
+        assert!(std::ptr::eq(held, &arsenal.by_model[&0x98]));
+    }
+
+    // An executive is the army's but is handed nothing: nothing is drawn,
+    // even when he fights. One handed only a launcher holds that, and a gun
+    // whose model isn't in is not drawn as another.
+    #[test]
+    fn only_the_weapon_the_data_hands_them_is_drawn() {
+        let arsenal = arsenal();
+        let post = Brain::Post { facing: 0.0 };
+        let mut n = Npc::new(0, &rig(), Vec3::ZERO, 0.0, post, Some(1));
+        n.faction = Some("Oil");
+        for soldier in [false, true] {
+            n.soldier = soldier;
+            assert!(arsenal.in_persons_hand(&n).is_none());
+        }
+        n.launcher = Some(NpcLauncher {
+            model: Some(0x99),
+            ..soldier_launcher()
+        });
+        let held = arsenal.in_persons_hand(&n).expect("his launcher");
+        assert!(std::ptr::eq(held, &arsenal.by_model[&0x99]));
+        n.gun = Some(HandGun {
+            model: Some(0x1234),
+            ..rifle()
+        });
+        assert!(arsenal.in_persons_hand(&n).is_none());
+        n.gun = Some(rifle());
+        assert!(arsenal.in_persons_hand(&n).is_some());
+        n.alive = false;
+        assert!(arsenal.in_persons_hand(&n).is_none());
+    }
+
+    // With her 20 m in front of them for ten seconds, an armed soldier
+    // fires; one the data hands nothing never does, nor holds a rifle.
+    #[test]
+    fn someone_empty_handed_never_fires() {
+        let physics = ground();
+        let dt = 1.0 / 60.0;
+        let shots = |gun: Option<HandGun>| {
+            let mut rng = Rng::default();
+            let post = Brain::Post { facing: 0.0 };
+            let mut n = Npc::new(0, &rig(), Vec3::Y, 0.0, post, Some(1));
+            n.soldier = true;
+            n.gun = gun;
+            n.update(&physics, &mut rng, None, dt);
+            n.alert = true;
+            let mut shots = 0;
+            for _ in 0..600 {
+                let her = n.character.position + Vec3::Z * 20.0;
+                n.update(&physics, &mut rng, Some(her), dt);
+                shots += u32::from(std::mem::take(&mut n.fires));
+                assert!(!n.launches);
+                assert!(gun.is_some() || !n.rig.two_handed);
+            }
+            shots
+        };
+        assert!(shots(Some(rifle())) > 0);
+        assert_eq!(shots(None), 0);
+    }
+
+    // Facing her 25 m off for a minute, five ways the dice fall, an armed
+    // soldier throws grenades, crouches and lies down. One the data hands
+    // nothing does none of it, nor takes the cover spot he is offered or
+    // asks for one, near or beyond a rifle's reach: those poses are a
+    // rifle's.
+    #[test]
+    fn someone_empty_handed_throws_nothing_and_stays_standing() {
+        let physics = ground();
+        let dt = 1.0 / 60.0;
+        let minute = |gun: Option<HandGun>, seed: u64, spot: bool, away: f32| {
+            let mut rng = Rng(seed);
+            let post = Brain::Post { facing: 0.0 };
+            let mut n = Npc::new(0, &rig(), Vec3::Y, 0.0, post, Some(1));
+            n.soldier = true;
+            n.gun = gun;
+            assert!(n.ai.grenades, "as with no `Ai` record read");
+            n.update(&physics, &mut rng, None, dt);
+            n.alert = true;
+            // Throws, and ticks low, at a cover spot, and asking for one.
+            let mut did = [0u32; 4];
+            for _ in 0..60 * 60 {
+                let at = n.character.position;
+                if spot {
+                    n.cover_spot = Some(at);
+                    n.cover_kind = m2_engine::ai_mover::POPUP;
+                }
+                n.update(&physics, &mut rng, Some(at + Vec3::Z * away), dt);
+                did[0] += u32::from(n.throws.take().is_some());
+                if let Some(m) = n.mover {
+                    did[1] += u32::from(
+                        m.stance != MoverStance::Stand
+                            || matches!(m.state(), MoverState::Crouch | MoverState::Lie),
+                    );
+                    did[2] += u32::from(matches!(
+                        m.state(),
+                        MoverState::ToSpot | MoverState::AtSpot | MoverState::Popup
+                    ));
+                }
+                did[3] += u32::from(n.cover_ask.is_some());
+                if gun.is_none() {
+                    assert!(!n.rig.crouched && !n.rig.prone && !n.rig.two_handed);
+                }
+            }
+            did
+        };
+        let mut armed = [0u32; 4];
+        for seed in 1..=5u64 {
+            let seed = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            for (spot, away) in [(false, 25.0), (true, 25.0), (false, 75.0)] {
+                assert_eq!(minute(None, seed, spot, away), [0; 4], "{spot} {away}");
+                let did = minute(Some(rifle()), seed, spot, away);
+                for (sum, k) in armed.iter_mut().zip(did) {
+                    *sum += k;
+                }
+            }
+        }
+        assert!(armed.iter().all(|&k| k > 0), "{armed:?}");
+    }
+
+    // A soldier whose own model won't do stands in the catalogue's, still
+    // with what his own template hands him.
+    #[test]
+    fn a_picked_soldier_in_the_catalogues_model_keeps_his_weapon() {
+        let mut physics = ground();
+        let rocket = soldier_launcher();
+        for (gun, launcher) in [(Some(rifle()), None), (None, Some(rocket))] {
+            let mut people = People::default();
+            people.kinds.push(kind("vz_hum_soldier", false));
+            people
+                .carried
+                .insert("vz soldier".into(), Carried { gun, launcher });
+            people.refuse(0x45cc, "VZ Soldier".into());
+            let sender = SpawnPoint {
+                list: vec![("VZ Soldier".into(), 0x45cc, 1.0)],
+                ..spawn(5, "spawner", 10.0)
+            };
+            people.update(&mut physics, &[sender], Vec3::ZERO, None, 1.0 / 60.0);
+            let [him] = &people.npcs[..] else {
+                panic!("{} stand", people.npcs.len());
+            };
+            assert_eq!(him.faction, Some("Vza"));
+            assert_eq!((him.gun, him.launcher), (gun, launcher));
+        }
+    }
+
     #[test]
     fn a_model_that_wont_do_leaves_soldiers_their_names_role() {
         let mut physics = ground();
@@ -15468,6 +15794,15 @@ pub(crate) mod tests {
         assert_eq!(locking_launcher([rocket, tow, at], none()), Some(at));
     }
 
+    /// [`rifle`] at the "Assault Rifle"'s rate and `WeaponHint`.
+    fn assault_rifle() -> HandGun {
+        HandGun {
+            rate_of_fire: 450.0,
+            hint: Some(STAND_IN),
+            ..rifle()
+        }
+    }
+
     fn rifle() -> HandGun {
         HandGun {
             template: 0x8000_0456,
@@ -15488,7 +15823,7 @@ pub(crate) mod tests {
 
     /// A kind of `role`: in a template's own model (`named`), or the
     /// catalogue's.
-    fn kind(role: &str, named: bool) -> PersonKind {
+    pub(crate) fn kind(role: &str, named: bool) -> PersonKind {
         PersonKind {
             role: role.into(),
             named,
@@ -15566,7 +15901,7 @@ pub(crate) mod tests {
         assert!(reaches(None, 79.0) && !reaches(None, 80.0));
     }
 
-    // The assault rifle's cycle (his stand-in hint) at 35.5 m: bursts of
+    // The assault rifle's cycle at 35.5 m: bursts of
     // 0.8 s, then 5.25 s pauses, the same each time; out of her view the
     // pause doubles (0x822F0098). Before: 9 s +-25% from 15 m on.
     #[test]
@@ -15578,6 +15913,7 @@ pub(crate) mod tests {
             let post = Brain::Post { facing: 0.0 };
             let at = Vec3::new(0.0, 1.0, 0.0);
             let mut soldier = Npc::new(0, &rig(), at, 0.0, post, Some(1));
+            soldier.gun = Some(assault_rifle());
             soldier.update(&physics, &mut rng, None, dt);
             soldier.alert = true;
             soldier.in_view = seen;
@@ -15686,6 +16022,7 @@ pub(crate) mod tests {
         let dt = 1.0 / 60.0;
         let post = Brain::Post { facing: 0.0 };
         let mut soldier = Npc::new(0, &rig(), Vec3::new(0.0, 1.0, 0.0), 0.0, post, Some(1));
+        soldier.gun = Some(assault_rifle());
         soldier.update(&physics, &mut rng, None, dt);
         soldier.alert = true;
         // The player off to +x: he turns that way and fires.
@@ -16862,6 +17199,7 @@ pub(crate) mod tests {
             let mut n = Npc::new(0, &rig(), Vec3::new(0.0, 1.0, 0.0), 0.0, post, Some(id));
             n.ai.pursue_speed = 0.0;
             n.ai.combat_speed = 0.0;
+            n.gun = Some(rifle());
             n.ai.flags.no_grenades = no_grenades;
             n.update(&physics, rng, None, dt);
             n
@@ -17787,6 +18125,23 @@ pub(crate) mod tests {
         let far = her + Vec3::X * 400.0;
         people.update(&mut physics, &[], far, None, 1.0 / 60.0);
         assert!(people.npcs.is_empty());
+    }
+
+    // A foe put out of a vehicle she took fights her; he doesn't run.
+    #[test]
+    fn a_foe_put_out_stays_to_fight() {
+        let mut people = People::default();
+        people.add_kind(kind("VZ Heavy", true));
+        people.set_hostile(["Vza"].into_iter().collect());
+        let (door, her) = (Vec3::X * 2.0, Vec3::ZERO);
+        assert!(people.put_out("VZ Heavy", Some(1), None, door, her));
+        let n = &people.npcs[0];
+        assert!(n.soldier && n.put_out && !n.flees());
+        assert_eq!(n.faction, Some("Vza"));
+        // At peace with her he runs, as before.
+        people.set_hostile(Default::default());
+        assert!(people.put_out("VZ Heavy", Some(1), None, door, her));
+        assert!(!people.npcs[1].soldier && people.npcs[1].flees());
     }
 
     /// A wall `half` metres either way along x, 3 m high, at z.
@@ -19178,6 +19533,7 @@ pub(crate) mod tests {
             Some(3),
         );
         npc.soldier = true;
+        npc.gun = Some(assault_rifle());
         npc.update(&physics, &mut rng, None, 1.0 / 60.0);
         assert!(npc.landed);
         npc.alert = true;

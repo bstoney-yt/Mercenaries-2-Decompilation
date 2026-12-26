@@ -4829,6 +4829,14 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
     // their `..._BriefingLoc` locators, the sickbay its hero at a respawn
     // point, the teleport helper its hero at an object's hardpoint (where
     // the game knows that hardpoint, else at the object itself).
+    //
+    // From the 360 code (0x8232F510): it finds the hardpoint
+    // (`Hardpoint_Find` 0x8241E3D0), takes the world transform (0x823F8370)
+    // and writes a transform to the object (0x823F8178). Inferred from
+    // those calls, the name and the separate `SetPositionToObject`
+    // (0x8232F390): one put on a hardpoint is turned as the hardpoint is,
+    // not as the object that has it. Here by its heading alone; where the
+    // game has not said it, the object's (a stand-in).
     add(&object, "SetTransformToObject", |w, _, a| {
         let target = match a.get(1) {
             Some(Value::String(s)) => w.by_name(&s.to_string_lossy()),
@@ -4841,12 +4849,15 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
             return values([]);
         };
         let hardpoint = match a.get(2) {
-            Some(Value::String(s)) => w
-                .hijack
-                .hardpoint(t, m2_assets::name_hash(&s.to_string_lossy())),
+            Some(Value::String(s)) => {
+                let name = m2_assets::name_hash(&s.to_string_lossy());
+                w.hijack
+                    .hardpoint(t, name)
+                    .map(|at| (at, w.hijack.hardpoint_yaw(t, name).unwrap_or(to.1)))
+            }
             _ => None,
         };
-        let (position, yaw) = (hardpoint.unwrap_or(to.0), to.1);
+        let (position, yaw) = hardpoint.unwrap_or(to);
         if let Some(o) = w.objects.get_mut(&guid) {
             *o.position = position;
             o.rotation = None;
@@ -9327,6 +9338,40 @@ mod tests {
             .exec()
             .unwrap();
         assert_eq!(world.borrow().objects[&1].position, [7.0, 8.0, 9.0]);
+    }
+
+    /// An HQ briefing puts its two actors on hardpoints of the set, each
+    /// turned its own way. Before, both faced as the set did.
+    #[test]
+    fn one_put_on_a_hardpoint_faces_as_the_hardpoint_does() {
+        let (host, world) = setup();
+        let (player, seat) = (
+            m2_assets::name_hash("hp_oc02_player"),
+            m2_assets::name_hash("hp_seat"),
+        );
+        {
+            let mut w = world.borrow_mut();
+            w.objects.get_mut(&50).unwrap().yaw = 0.25;
+            w.hijack.set_hardpoint(50, player, [7.0, 8.0, 9.0]);
+            w.hijack.set_hardpoint_yaw(50, player, Some(1.75));
+            w.hijack.set_hardpoint(50, seat, [1.0, 2.0, 3.0]);
+        }
+        let put =
+            |name: &str| {
+                host.lua()
+                    .load(format!("Object.SetTransformToObject(1, 50, '{name}')"))
+                    .exec()
+                    .unwrap();
+                let mut w = world.borrow_mut();
+                assert!(w.take_commands().iter().any(
+                    |c| matches!(c, Command::Turn { guid: 1, yaw } if *yaw == w.objects[&1].yaw)
+                ));
+                (*w.objects[&1].position, w.objects[&1].yaw)
+            };
+        assert_eq!(put("hp_oc02_player"), ([7.0, 8.0, 9.0], 1.75));
+        // A hardpoint whose heading the game has not said, and none.
+        assert_eq!(put("hp_seat"), ([1.0, 2.0, 3.0], 0.25));
+        assert_eq!(put("hp_nowhere").1, 0.25);
     }
 
     /// A contract's cancel is logged with the scripts' frames above it,

@@ -195,6 +195,9 @@ pub struct HijackWorld {
     presses: Vec<(f64, u32)>,
     /// Hardpoints' places the game knows, by object and name hash.
     hardpoints: HashMap<(u32, u32), [f32; 3]>,
+    /// The way those face (radians, as an object's yaw), where the game
+    /// has said.
+    hardpoint_yaws: HashMap<(u32, u32), f32>,
     /// Aircraft in the air (helicopters are hijacked only in flight).
     flying: std::collections::BTreeSet<u32>,
     /// Buttons held down, and since when (game seconds).
@@ -243,6 +246,20 @@ impl HijackWorld {
     /// world.
     pub fn set_hardpoint(&mut self, guid: u32, name: u32, at: [f32; 3]) {
         self.hardpoints.insert((guid, name), at);
+    }
+
+    /// The way `guid`'s hardpoint `name` faces now (radians, as an
+    /// object's yaw), or `None` when it faces straight up or down.
+    pub fn set_hardpoint_yaw(&mut self, guid: u32, name: u32, yaw: Option<f32>) {
+        match yaw {
+            Some(yaw) => self.hardpoint_yaws.insert((guid, name), yaw),
+            None => self.hardpoint_yaws.remove(&(guid, name)),
+        };
+    }
+
+    /// The way `guid`'s hardpoint `name` was last said to face.
+    pub fn hardpoint_yaw(&self, guid: u32, name: u32) -> Option<f32> {
+        self.hardpoint_yaws.get(&(guid, name)).copied()
     }
 
     /// Where `guid`'s hardpoint `name` (by name hash) was last said to be

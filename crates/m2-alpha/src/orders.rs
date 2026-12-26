@@ -430,7 +430,7 @@ fn taken(game: &Game, mission: &Mission, g: u32) -> Vec<u32> {
         .collect();
     if let Some(i) = vehicle_index(&game.scene.vehicles, g) {
         let crew = &game.scene.vehicles[i].crew;
-        out.extend(crew.iter().map(|c| m2_assets::name_hash(&c.0)));
+        out.extend(crew.iter().map(|c| crate::hijack::seat_hash(&c.0)));
     }
     out
 }
@@ -485,7 +485,7 @@ pub fn leave_crew(vehicles: &mut [ParkedVehicle], g: u32, seat: u32) {
     if let Some(i) = vehicle_index(vehicles, g) {
         vehicles[i]
             .crew
-            .retain(|c| m2_assets::name_hash(&c.0) != seat);
+            .retain(|c| crate::hijack::seat_hash(&c.0) != seat);
     }
 }
 

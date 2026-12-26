@@ -178,6 +178,9 @@ pub struct MissionView {
     /// Whether she is trespassing in a faction's zone, and whose (`"Vz"`),
     /// as the zone's script last told the HUD (see [`TRESPASS`]).
     pub trespass: Trespass,
+    /// The faction of the vehicle she rides, as the scripts have it: its
+    /// template's guid. `None` on foot, and in a civilian's or the PMC's.
+    pub vehicle_faction: Option<u32>,
     /// Whether vehicle disguises work, as the scripts set it.
     pub vehicle_disguise: bool,
     /// Her disguise while one holds: how much is left and whether it holds.
@@ -1459,11 +1462,9 @@ pub struct MissionLink {
     /// ([`m2_engine::lip_sync`]).
     faces: m2_engine::lip_sync::Library,
     /// The nodes of the models of props with hardpoints the scripts use,
-    /// by model: name hash and place in the model ([`prop_hardpoints`]).
-    prop_nodes: HashMap<u32, Vec<(u32, Vec3)>>,
-    /// The same nodes with their transforms, for the models the scripts'
-    /// camera is put on.
-    camera_nodes: HashMap<u32, Vec<(u32, m2_math::glam::Mat4)>>,
+    /// and of those the scripts' camera is put on, by model: name hash and
+    /// transform in the model ([`prop_hardpoints`]).
+    prop_nodes: HashMap<u32, Vec<(u32, m2_math::glam::Mat4)>>,
     /// The contract's unmarked action targets last logged
     /// ([`contract_marks`](Self::contract_marks)).
     acts_logged: std::cell::RefCell<Vec<u32>>,
@@ -1493,9 +1494,8 @@ pub struct MissionLink {
     /// The ten-second mark at which the scripts' place for her was last
     /// logged as apart from hers ([`log_held_apart`]).
     apart_logged: i64,
-    /// What the log has said of the scripts' camera's nodes, each once:
-    /// object, node, the clip it is held in, and why it won't do.
-    camera_told: HashSet<(u32, u32, Option<u32>, Option<&'static str>)>,
+    /// What the log has said of the scripts' camera's nodes.
+    camera_log: crate::camera_log::CameraLog,
     /// Her own camera is kept in place of the scripts' view.
     camera_kept: bool,
     log: Option<BufWriter<File>>,
@@ -1532,6 +1532,8 @@ pub struct MissionLink {
     unmarked: Vec<u32>,
     unmarked_for: f32,
     vehicles: Fleet,
+    /// The faction of the vehicle she rides ([`MissionView::vehicle_faction`]).
+    vehicle_faction: Option<&'static str>,
     /// Seconds she has been out of her vehicle with followers aboard
     /// ([`ride_along`]).
     out_for: f32,
@@ -1764,7 +1766,6 @@ impl MissionLink {
             spawn_height_check: None,
             credits_check: None,
             prop_nodes: HashMap::new(),
-            camera_nodes: HashMap::new(),
             faces: Default::default(),
             movies: false,
             acts_logged: Default::default(),
@@ -1778,7 +1779,7 @@ impl MissionLink {
             },
             lag: 0.0,
             apart_logged: -1,
-            camera_told: HashSet::new(),
+            camera_log: crate::camera_log::CameraLog::default(),
             camera_kept: false,
             log,
             message: None,
@@ -1795,6 +1796,7 @@ impl MissionLink {
             unmarked: Vec::new(),
             unmarked_for: 0.0,
             vehicles: Fleet::default(),
+            vehicle_faction: None,
             out_for: 0.0,
             squads: None,
             pursuit_counts: None,
@@ -3793,6 +3795,7 @@ impl MissionLink {
         }
         let riding = game.scene.player.as_ref().and_then(|p| p.driving);
         let faction = riding.and_then(|_| vehicle_faction(mission));
+        self.vehicle_faction = faction;
         let her = game.scene.player.as_ref().map(|p| p.character.position);
         let car = riding.and_then(|i| game.scene.vehicles.get(i));
         let scale = car.and_then(|v| v.spec.tuning.disguise);
@@ -4317,7 +4320,7 @@ impl MissionLink {
                     continue;
                 };
                 if let Some(source) = game.scene.source.as_mut() {
-                    self.camera_nodes
+                    self.prop_nodes
                         .entry(model)
                         .or_insert_with(|| crate::hijack::node_frames(source, model));
                 }
@@ -4339,11 +4342,23 @@ impl MissionLink {
                 people.kinds.get(n.kind).map(|k| tall(k.model.bounds))
             };
             let mut w = mission.world().borrow_mut();
+            // Who the log says the camera sees: her and the people the
+            // scripts made, where they stand.
+            let cast = || -> Vec<(u32, Vec3)> {
+                let people = scene.people.npcs.iter().filter_map(|n| {
+                    let g = n.spawn.filter(|&g| scene.people.made_by_scripts(g))?;
+                    Some((g, n.character.position))
+                });
+                let her = scene.player.iter();
+                her.map(|p| (PLAYER, p.character.position))
+                    .chain(people)
+                    .collect()
+            };
             // The bones and hardpoints the camera is put on, where their
             // models have them now.
-            let her = scene.player.as_ref().map(|p| p.character.position);
-            let camera_nodes = &self.camera_nodes;
-            let camera_told = &mut self.camera_told;
+            let camera_nodes = &self.prop_nodes;
+            let camera_log = &mut self.camera_log;
+            camera_log.tick(dt);
             let keep_hers = place_camera_bones(
                 &mut w,
                 |object, bone| {
@@ -4357,18 +4372,28 @@ impl MissionLink {
                 },
                 |object| scene.vehicles.iter().any(|v| v.guid == Some(object)),
                 |object, bone, origin, at| {
-                    let clip = actor_clip(scene, object);
-                    if !camera_told.insert((object, bone, clip, at.err())) {
+                    let held = actor_clip(scene, object);
+                    let clip = held.map(|(clip, _)| clip);
+                    let Some(why) = camera_log.due((object, bone), clip, at) else {
                         return;
-                    }
+                    };
                     match at {
-                        Ok(b) => eprintln!(
-                            "camera: on {object:#x}'s node {bone:08x} (clip {clip:08x?}): at \
-                             {:.2}, {:.2} from its origin, looking {:.2}; she is {:.2?} from it",
-                            b.position,
-                            b.position - origin,
-                            b.forward,
-                            her.map(|h| h - b.position)
+                        Ok(node) => eprintln!(
+                            "camera: on {object:#x}'s node {bone:08x} (clip {clip:08x?} at \
+                             {:.2?} s, {why}): at {:.2}, {:.2} from its origin, looking {:.2} \
+                             (its z); its x {:.2}, y {:.2}; who, by its own axes: {}; solid \
+                             along them (m): {}",
+                            held.map(|(_, t)| t),
+                            node.position,
+                            node.position - origin,
+                            node.axes[2],
+                            node.axes[0],
+                            node.axes[1],
+                            node.cast(&cast()),
+                            node.solids(|from, along| {
+                                let world = scene.world.as_ref()?;
+                                Some(world.physics.cast_ray(from, along, 50.0)?.0)
+                            }),
                         ),
                         Err(why) => eprintln!(
                             "camera: {object:#x}'s node {bone:08x} (clip {clip:08x?}, origin \
@@ -4505,6 +4530,7 @@ impl MissionLink {
         }
         let props = &game.scene.props;
         game.scene.prop_crews = mission.crews_aboard_of(|g| props.get(g).is_some());
+        game.script_seats = self.vehicles.script_seats();
         lap.mark("scripts: crews aboard");
         // Out of their seats (a starter at her briefing spot), they stand
         // where the scripts have them; back in, they sit again.
@@ -4640,8 +4666,9 @@ impl MissionLink {
                 prop_hardpoints(game, &mut self.prop_nodes, |g| w.objects.contains_key(&g))
             };
             for (g, at) in told {
-                for (name, place) in at {
+                for (name, place, yaw) in at {
                     mission.set_hardpoint(g, name, place);
+                    mission.set_hardpoint_yaw(g, name, yaw);
                 }
             }
             // Soldiers running to raise their alarms, and the alarms they
@@ -4804,6 +4831,7 @@ impl MissionLink {
                 mission,
                 self.job.as_ref().map_or(&[][..], |j| j.bounty_quarry()),
             );
+            scripts_foes_get_out(game, mission, &mut self.vehicles);
             ride_along(game, mission, &mut self.vehicles, &mut self.out_for, STEP);
             // Those she killed die by her hand: a job's hero-only bounty
             // counts them.
@@ -6992,10 +7020,7 @@ impl MissionLink {
         MissionView {
             status: None,
             black: mission.black(),
-            tutorial: self
-                .tutorial
-                .as_ref()
-                .map(|t| crate::input::name_keys(t, &self.keys)),
+            tutorial: self.tutorial(),
             game_tutorial: self.tutorial.clone(),
             key_names: crate::input::token_keys(&self.keys),
             objectives,
@@ -7016,6 +7041,7 @@ impl MissionLink {
             hud_calls: hud_calls(mission.lua()),
             pda_objectives: hud.mission.clone(),
             trespass: trespass(mission.lua()),
+            vehicle_faction: self.vehicle_faction.map(crate::npc::faction_guid),
             vehicle_disguise: w.vehicle_disguise,
             disguise: w.disguise,
             pickup_markers: hud.pickup_markers,
@@ -7043,14 +7069,15 @@ impl MissionLink {
         }
     }
 
-    /// [`view`](Self::view)'s tutorial text alone, its keys named.
+    /// [`view`](Self::view)'s tutorial text alone, its keys named and its
+    /// flags left out.
     pub fn tutorial(&self) -> Option<String> {
         if !matches!(self.state, State::Running(_)) {
             return None;
         }
         self.tutorial
             .as_ref()
-            .map(|t| crate::input::name_keys(t, &self.keys))
+            .map(|t| crate::input::name_keys(&m2_game::hud::without_pictures(t), &self.keys))
     }
 }
 
@@ -7564,6 +7591,16 @@ fn radar_views(
 }
 
 impl Fleet {
+    /// The vehicles' seats the scripts sat someone in ([`Game::script_seats`]).
+    fn script_seats(&self) -> HashSet<(u32, u32)> {
+        (self.passengers.values())
+            .filter_map(|&(v, s)| match s {
+                Seated::Seat(seat) => Some((v, seat)),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// `guid`'s goal cannot be carried out, for `why`: it fails, and the
     /// next of theirs starts.
     fn refuse(&mut self, guid: u32, why: &str) {
@@ -8887,7 +8924,7 @@ pub(crate) fn bring_out(game: &mut Game, mission: &mut Mission, fleet: &mut Flee
     if let Some(i) = crate::orders::vehicle_index(&game.scene.vehicles, vehicle) {
         let crew = &mut game.scene.vehicles[i].crew;
         let his = |c: &(String, String)| match seat {
-            Some(s) => name_hash(&c.0) == s,
+            Some(s) => crate::hijack::seat_hash(&c.0) == s,
             None => drove && c.0.to_ascii_lowercase().contains("driver"),
         };
         if let Some(k) = crew.iter().position(his) {
@@ -8905,6 +8942,38 @@ pub(crate) fn bring_out(game: &mut Game, mission: &mut Mission, fleet: &mut Flee
     if !is_spawn(world, guid) {
         let model = world.index.template_db.get(&name).and_then(|t| t.model);
         game.scene.people.bring_scripted(guid, &name, model, at);
+    }
+}
+
+/// She has taken a vehicle ([`Game::taken`]): the people the scripts seated
+/// in it who are her foes get out at their seats' exits, drawn aboard or
+/// not, and so do those whose seats she emptied. From the 360 code
+/// (0x822D8F10): a passenger or gunner with a hostile boarder leaves,
+/// however he came to sit there. A driver is the hijack's own.
+fn scripts_foes_get_out(game: &mut Game, mission: &mut Mission, fleet: &mut Fleet) {
+    let Some((vehicle, seats)) = game.taken.take() else {
+        return;
+    };
+    let mut out: Vec<u32> = {
+        let w = mission.world().borrow();
+        (fleet.passengers.iter())
+            .filter(|(_, at)| at.0 == vehicle)
+            .filter(|&(g, &(_, seated))| {
+                let emptied = matches!(seated, Seated::Seat(s) if seats.contains(&s));
+                let foe = w.objects.get(g).is_some_and(|o| {
+                    o.not_driving
+                        && crate::npc::faction_of(&o.name)
+                            .is_some_and(|f| game.scene.people.fights_for(f))
+                });
+                emptied || foe
+            })
+            .map(|(&g, _)| g)
+            .collect()
+    };
+    out.sort_unstable();
+    for g in out {
+        eprintln!("hijack: the scripts' {g:#x} gets out of {vehicle:#x}");
+        bring_out(game, mission, fleet, g);
     }
 }
 
@@ -9594,15 +9663,17 @@ impl BlipLog {
 }
 
 /// The scripts' newest tutorial line since the last call, if they asked
-/// for one: its text, its key tokens kept (`[pda] Open PDA`), or none if
-/// they cleared it. Each call is logged with its arguments.
-fn tutorial(mission: &Mission) -> Option<Option<String>> {
+/// for one: its text, the tokens the game's box draws as pictures kept
+/// (`[pda] Open PDA`, `Disguised as [flagvz].`), or none if they cleared
+/// it. Each call is logged with its arguments.
+pub(crate) fn tutorial(mission: &Mission) -> Option<Option<String>> {
     let calls = std::mem::take(&mut mission.world().borrow_mut().hud.tutorials);
     for args in &calls {
         eprintln!("mission: tutorial line {args:?}");
     }
     let args = calls.last()?;
-    Some(m2_game::hud::tutorial_text(args).map(|t| mission.text(t)))
+    let strings = mission.strings();
+    Some(m2_game::hud::tutorial_text(args).map(|t| m2_game::hud::render_for_box(t, strings)))
 }
 
 /// What the scripts' strike modules fly (`Airstrike`): the aircraft and
@@ -12672,8 +12743,9 @@ pub fn exit_pick(dialog: &OpenDialog) -> Option<i64> {
     i64::try_from(i + 1).ok()
 }
 
-/// A prop's hardpoints where it stands: name hash, place.
-type Hardpoints = Vec<(u32, [f32; 3])>;
+/// A prop's hardpoints where it stands: name hash, place, and the way it
+/// faces (its z axis as a yaw), if not straight up or down.
+type Hardpoints = Vec<(u32, [f32; 3], Option<f32>)>;
 
 /// The props whose hardpoints the scripts are told: every prop they
 /// spawned (`Pg.Spawn`: a faction HQ's interior, which `MrxUtil.SpawnActor`
@@ -12699,7 +12771,7 @@ fn hardpoint_props(
 /// (`nodes`, by model).
 fn prop_hardpoints(
     game: &mut Game,
-    nodes: &mut HashMap<u32, Vec<(u32, Vec3)>>,
+    nodes: &mut HashMap<u32, Vec<(u32, m2_math::glam::Mat4)>>,
     scripts_have: impl Fn(u32) -> bool,
 ) -> Vec<(u32, Hardpoints)> {
     let scene = &game.scene;
@@ -12726,7 +12798,7 @@ fn prop_hardpoints(
                     .scene
                     .source
                     .as_mut()
-                    .map(|s| crate::hijack::nodes(s, model))
+                    .map(|s| crate::hijack::node_frames(s, model))
                     .unwrap_or_default();
                 let enter = found
                     .iter()
@@ -12752,7 +12824,7 @@ fn prop_hardpoints(
 /// [`faction_of`]: crate::npc::faction_of
 fn alarm_towers(
     game: &mut Game,
-    nodes: &mut HashMap<u32, Vec<(u32, Vec3)>>,
+    nodes: &mut HashMap<u32, Vec<(u32, m2_math::glam::Mat4)>>,
     alarms: &m2_game::alarm::Alarms,
 ) -> Vec<crate::npc::AlarmTower> {
     let mut out = Vec::new();
@@ -12769,14 +12841,14 @@ fn alarm_towers(
             game.scene
                 .source
                 .as_mut()
-                .map(|s| crate::hijack::nodes(s, model))
+                .map(|s| crate::hijack::node_frames(s, model))
                 .unwrap_or_default()
         });
         let placed = hardpoints_at(known, at);
         let hardpoints = m2_engine::alarm_goal::HARDPOINTS
             .iter()
-            .filter_map(|h| placed.iter().find(|(n, _)| n == h))
-            .map(|(_, p)| Vec3::from_array(*p))
+            .filter_map(|h| placed.iter().find(|p| p.0 == *h))
+            .map(|p| Vec3::from_array(p.1))
             .collect();
         out.push(crate::npc::AlarmTower {
             guid,
@@ -12878,8 +12950,8 @@ fn actor_node(
     Some((r.frame.w_axis.truncate(), node(&r.rig, r.frame)))
 }
 
-/// The clip the scripts hold `guid` in, by hash.
-fn actor_clip(scene: &crate::scene::Scene, guid: u32) -> Option<u32> {
+/// The clip the scripts hold `guid` in, by hash, and how far in (s).
+fn actor_clip(scene: &crate::scene::Scene, guid: u32) -> Option<(u32, f32)> {
     let rig = if guid == PLAYER {
         &scene.player.as_ref()?.model.as_ref()?.1
     } else {
@@ -12890,7 +12962,7 @@ fn actor_clip(scene: &crate::scene::Scene, guid: u32) -> Option<u32> {
             .find(|n| n.spawn == Some(guid))?
             .rig
     };
-    rig.scripted.as_ref().map(|(c, _)| c.hash)
+    rig.scripted.as_ref().map(|(c, at)| (c.hash, *at))
 }
 
 /// Node `name` of a prop's model (`nodes`) with the prop standing at `at`.
@@ -12914,7 +12986,7 @@ fn place_camera_bones(
     w: &mut m2_game::api::ScriptWorld,
     find: impl Fn(u32, u32) -> Option<(Vec3, Option<m2_math::glam::Mat4>)>,
     vehicle: impl Fn(u32) -> bool,
-    mut tell: impl FnMut(u32, u32, Vec3, Result<m2_game::script_camera::BoneAt, &'static str>),
+    mut tell: impl FnMut(u32, u32, Vec3, Result<crate::camera_log::Node, &'static str>),
 ) -> bool {
     let one_node = w.script_camera.as_ref().is_some_and(|c| {
         let (eye, look) = (c.camera.eye, c.camera.look);
@@ -12935,7 +13007,14 @@ fn place_camera_bones(
             Some((origin, node)) => camera_bone(bone, node, origin),
             None => Err("it isn't drawn"),
         };
-        tell(object, bone, origin, at);
+        // The log hears the whole node: which axis is the view's is inferred.
+        let whole = found.and_then(|f| f.1).map(crate::camera_log::Node::new);
+        tell(
+            object,
+            bone,
+            origin,
+            at.and_then(|_| whole.ok_or("its model has no such node")),
+        );
         keep_hers |= one_node && at.is_err();
         w.place_camera_bone(object, bone, at.ok());
     }
@@ -12967,12 +13046,17 @@ fn camera_bone(
     })
 }
 
-/// Where a model's `nodes` (name hash, place in the model) stand with the
-/// model placed at `at`.
-fn hardpoints_at(nodes: &[(u32, Vec3)], at: m2_math::glam::Mat4) -> Hardpoints {
+/// Where a model's `nodes` (name hash, transform in the model) stand, and
+/// the way they face, with the model placed at `at`.
+fn hardpoints_at(nodes: &[(u32, m2_math::glam::Mat4)], at: m2_math::glam::Mat4) -> Hardpoints {
     nodes
         .iter()
-        .map(|&(name, local)| (name, at.transform_point3(local).to_array()))
+        .map(|&(name, local)| {
+            let m = at * local;
+            let ahead = m.z_axis.truncate().normalize_or_zero();
+            let yaw = (ahead.with_y(0.0).length() > 1e-3).then(|| ahead.x.atan2(ahead.z));
+            (name, m.w_axis.truncate().to_array(), yaw)
+        })
         .collect()
 }
 
@@ -13684,6 +13768,79 @@ mod tests {
         );
     }
 
+    // The scripts put a VZ gunner and the hostage in a vehicle she then
+    // takes: he gets out as any foe does, known to the scripts; the hostage
+    // and their driver (the hijack's to deal with) don't.
+    #[test]
+    fn a_foe_the_scripts_seated_gets_out_of_a_vehicle_she_takes() {
+        let mut game = test_game();
+        let hostile = ["Vza"].into_iter().collect();
+        game.scene.people.set_hostile(hostile);
+        let data = m2_game::mission::GameData::default();
+        let mut mission = super::Mission::new(data, "Jennifer", [0.0; 3]).unwrap();
+        let mut fleet = super::Fleet::default();
+        let car = mission.spawn("Truck", [0.0; 3]).unwrap();
+        let seat = |name: &str, driver, gunner| {
+            let params = m2_game::vehicle_seats::SeatParams {
+                driver,
+                gunner,
+                ..Default::default()
+            };
+            (crate::hijack::seat_hash(name), params, false, vec![])
+        };
+        let seats = [
+            seat("seat_driver", true, false),
+            seat("47c8bcd3", false, true),
+            seat("seat_front_right", false, false),
+            seat("seat_rear_left", false, false),
+        ];
+        mission.world().borrow_mut().seats.add(car, seats);
+        let mut v = crate::hijack::tests::truck(car, &[("seat_driver", "VZ Soldier")]);
+        let mut seated = Vec::new();
+        for (who, kind, seat) in [
+            ("VZ Soldier", "d", "seat_driver"),
+            ("VZ Heavy", "g", "47c8bcd3"),
+            ("OC Executive", "p", "seat_front_right"),
+        ] {
+            let g = mission.spawn(who, [0.0; 3]).unwrap();
+            let enter = format!("Vehicle.Enter({car}, {g}, {kind:?})");
+            mission.run(&enter, "test").unwrap();
+            assert_eq!(mission.world().borrow().vehicle_of(g), Some(car), "{who}");
+            let seat_name = crate::hijack::seat_hash(seat);
+            let at = (car, super::Seated::Seat(seat_name));
+            fleet.passengers.insert(g, at);
+            if kind != "d" {
+                v.crew.push((seat.into(), who.into()));
+            }
+            seated.push(g);
+        }
+        // One aboard a vehicle that wasn't in yet: his seat isn't known.
+        let unseen = mission.spawn("VZ Officer", [0.0; 3]).unwrap();
+        let enter = format!("Vehicle.Enter({car}, {unseen}, \"p\")");
+        mission.run(&enter, "test").unwrap();
+        let at = (car, super::Seated::Passenger(0));
+        fleet.passengers.insert(unseen, at);
+        game.scene.vehicles.push(v);
+        game.script_seats = fleet.script_seats();
+        assert_eq!(game.script_seats.len(), 3);
+
+        game.foes_get_out(0);
+        assert_eq!(game.scene.vehicles[0].crew.len(), 3, "left to the mission");
+        super::scripts_foes_get_out(&mut game, &mut mission, &mut fleet);
+        let crew: Vec<&str> = (game.scene.vehicles[0].crew.iter())
+            .map(|c| c.1.as_str())
+            .collect();
+        assert_eq!(crew, ["VZ Soldier", "OC Executive"]);
+        let aboard = |g: u32| mission.world().borrow().vehicle_of(g) == Some(car);
+        assert_eq!(
+            seated.iter().map(|&g| aboard(g)).collect::<Vec<_>>(),
+            [true, false, true]
+        );
+        assert!(!aboard(unseen));
+        // Once for each vehicle taken: they may be seated in it again.
+        assert!(game.taken.is_none());
+    }
+
     /// As the lethal hit leaves her ([`crate::combat`]), then a few ticks.
     fn die(link: &mut super::MissionLink, game: &mut crate::game::Game) {
         game.combat.hp = 0.0;
@@ -14238,7 +14395,15 @@ mod tests {
     fn a_props_hardpoints_turn_and_move_with_it() {
         use m2_math::glam::{Mat4, Quat};
         let enter = name_hash("hp_playerA_enter");
-        let nodes = [(enter, Vec3::new(40.0, 0.0, -8.0))];
+        // Itself turned the other way by a third of a turn in the model.
+        let third = std::f32::consts::TAU / 3.0;
+        let nodes = [(
+            enter,
+            Mat4::from_rotation_translation(
+                Quat::from_rotation_y(-third),
+                Vec3::new(40.0, 0.0, -8.0),
+            ),
+        )];
         let at = Mat4::from_rotation_translation(
             Quat::from_rotation_y(std::f32::consts::FRAC_PI_2),
             Vec3::new(3750.0, 450.0, -3840.0),
@@ -14248,6 +14413,79 @@ mod tests {
         assert_eq!(placed[0].0, enter);
         let p = Vec3::from(placed[0].1);
         assert!(p.distance(Vec3::new(3742.0, 450.0, -3880.0)) < 1e-3, "{p}");
+        let yaw = placed[0].2.unwrap();
+        let want = std::f32::consts::FRAC_PI_2 - third;
+        assert!((yaw - want).abs() < 1e-4, "{yaw}");
+        // One facing straight up has no heading.
+        let up = Mat4::from_rotation_x(-std::f32::consts::FRAC_PI_2);
+        assert_eq!(hardpoints_at(&[(enter, up)], at)[0].2, None);
+    }
+
+    /// An HQ briefing, made up: a set standing unturned, its two actors on
+    /// hardpoints turned to face each other, and the shot, on a bone of
+    /// hers, over her shoulder at the other. Before, both kept the set's
+    /// yaw, so it looked past them.
+    #[test]
+    fn a_briefings_shot_frames_the_actors_on_a_sets_turned_hardpoints() {
+        use super::place_camera_bones;
+        use m2_game::api::{Object, Shared, install};
+        use m2_game::script::ScriptHost;
+        use m2_game::script_camera::CINEMATIC_BONE;
+        use m2_math::glam::{Mat4, Quat};
+        let host = ScriptHost::new().unwrap();
+        let world = Shared::default();
+        let set = Vec3::new(3750.0, 450.0, -3840.0);
+        let spot =
+            |yaw: f32, at: Vec3| Mat4::from_rotation_translation(Quat::from_rotation_y(yaw), at);
+        let nodes = [
+            (
+                name_hash("hp_oc02_player"),
+                spot(1.77, Vec3::new(-8.2, 0.0, -3.0)),
+            ),
+            (
+                name_hash("hp_oc02_starter"),
+                spot(-1.37, Vec3::new(-7.2, 0.0, -3.2)),
+            ),
+        ];
+        {
+            let mut w = world.borrow_mut();
+            w.insert(1, Object::new("Chris", [0.0; 3]));
+            w.insert(7, Object::new("Starter", [0.0; 3]));
+            w.insert(50, Object::new("OilHq_Interior", set.to_array()));
+            w.player = Some(1);
+            for (name, at, yaw) in hardpoints_at(&nodes, Mat4::from_translation(set)) {
+                w.hijack.set_hardpoint(50, name, at);
+                w.hijack.set_hardpoint_yaw(50, name, yaw);
+            }
+        }
+        install(host.lua(), &world).unwrap();
+        host.lua()
+            .load(
+                "Object.SetTransformToObject(1, 50, 'hp_oc02_player')
+                 Object.SetTransformToObject(7, 50, 'hp_oc02_starter')
+                 Player.SetCinematicMode(true)
+                 local cam = Player.GetCamera()
+                 Camera.SetPosition(cam, 1, 'Bone_Attach_Root')
+                 Camera.SetLookAt(cam, 1, 'Bone_Attach_Root', true)",
+            )
+            .exec()
+            .unwrap();
+        let w = &mut world.borrow_mut();
+        // In her own space the starter is 1 m ahead of her.
+        let bone = spot(-0.2, Vec3::new(0.5, 1.5, -1.0));
+        let feet = |w: &m2_game::api::ScriptWorld, g: u32| Vec3::from(*w.objects[&g].position);
+        let her = spot(w.objects[&1].yaw, feet(w, 1));
+        let at = feet(w, 1);
+        assert!(!place_camera_bones(
+            w,
+            |g, b| ((g, b) == (1, CINEMATIC_BONE)).then_some((at, Some(her * bone))),
+            |_| false,
+            |_, _, _, _| {},
+        ));
+        w.update_script_camera(0.1, &|_| None);
+        let v = w.script_view().unwrap();
+        let to = (feet(w, 7) + Vec3::Y * 1.5 - v.eye).normalize();
+        assert!(v.forward().dot(to) > 0.95, "{} to {to}", v.forward());
     }
 
     use std::collections::HashMap;

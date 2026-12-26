@@ -462,6 +462,27 @@ fn a_mix_that_stays_over_full_scale_is_an_alarm() {
     alarm(&log, Kind::MixClipping, 20.0, 4);
 }
 
+/// Builds with the mix's limiter give the peak after it and before it: the
+/// one before it says how loud the mix was.
+#[test]
+fn a_limited_mix_is_judged_by_its_peak_before_the_limiter() {
+    let log = |before: &str| -> String {
+        [10.0, 20.0, 30.0, 40.0, 50.0]
+            .map(|t| {
+                at(
+                    t,
+                    &format!(
+                        "sound: fires: most 3 playing at once (0 copies held back), mix peak \
+                         1.00 (over 1 clips), {before} before the limiter, most waves 12 of 32"
+                    ),
+                )
+            })
+            .concat()
+    };
+    alarm(&log("1.40"), Kind::MixClipping, 10.0, 2);
+    quiet(&log("0.95"));
+}
+
 #[test]
 fn a_few_loud_blasts_are_normal() {
     let log: String = [

@@ -1,5 +1,7 @@
 # Fire sounds stack (functional bug, P2)
 
+Still heard after this change: see [mixed-cues-and-levels.md](mixed-cues-and-levels.md).
+
 Reported 2026-12-24: fire on grass or the ground seemed to make sounds loud
 enough to clip the speakers. That is what was heard, not a confirmed cause.
 
@@ -30,7 +32,7 @@ enough to clip the speakers. That is what was heard, not a confirmed cause.
    - At most 3 voices of one cue within 1 m; a further one starts when one
      of those goes. The number is borrowed from the 360's item-sound limit.
    - All fires are summed apart and limited to 0.7 of full scale, or to the
-     loudest single fire's gain where that is higher, so a lone fire is
+     loudest single fire's peak, its tracks together, where that is higher, so a lone fire is
      untouched. Instant attack, 0.2 s release. Other sounds are not turned
      down (`FIRE_CEILING`, `crates/m2-engine/src/audio.rs`).
 7. **Verification**: `identical_fires_at_one_place_do_not_stack` (before: 8

@@ -382,11 +382,11 @@ impl BoundClip {
         let a = first.0[root].translation;
         let b = last.0[root].translation;
         let travel = Vec2::new(b.x - a.x, b.z - a.z);
-        // The pelvis: the root's child that sits highest.
+        // The pelvis by the skeleton, not by which of the root's children
+        // the clip starts highest: a cinematic's camera bone may stand
+        // over it, and would be pinned to the origin in its place.
         let models = skeleton.model_matrices(&first);
-        let pelvis = (0..skeleton.len())
-            .filter(|&i| skeleton.parents[i] == Some(root))
-            .max_by(|&a, &b| models[a].w_axis.y.total_cmp(&models[b].w_axis.y));
+        let pelvis = skeleton.pelvis();
         let hips = pelvis.map_or(f32::MIN, |i| models[i].w_axis.y);
         let pelvis_xz = pelvis.map_or(Vec2::new(a.x, a.z), |i| {
             Vec2::new(models[i].w_axis.x, models[i].w_axis.z)
@@ -1615,6 +1615,37 @@ mod tests {
         assert_eq!(a.0[0].translation, Vec3::new(1.0, 0.0, 2.0));
         a.strip_root_motion(0, Vec2::ZERO);
         assert_eq!(a.0[0].translation, Vec3::ZERO);
+    }
+
+    /// A briefing's clip carries its camera on a bone of its own: placed
+    /// off to the side and over the hips, it must not be taken for them
+    /// (that put the camera over her feet, and her off to the side).
+    #[test]
+    fn a_camera_bone_over_the_hips_is_not_pinned_for_them() {
+        let mut s = skeleton();
+        s.name_hashes.push(13);
+        s.parents.push(Some(0));
+        s.rest.push(s.rest[0]);
+        s.inverse_bind.push(Mat4::IDENTITY);
+        let at = |x: f32, y: f32, z: f32| {
+            let mut t = m2_assets::Transform::default();
+            (t.translation.x, t.translation.y, t.translation.z) = (x, y, z);
+            t
+        };
+        // The hips 0.1 m off the root, the camera 3 m to the side of it.
+        let frame = vec![at(0.1, 1.0, 0.0), at(3.0, 1.6, -2.0)];
+        let clip = Clip::from_frames(1.0, vec![11, 13], &[frame.clone(), frame]);
+        let clip = BoundClip::bind(1, clip, &s).expect("binds");
+        let mut pose = clip.sample(&s, 0.0);
+        pose.strip_root_motion(s.root(), clip.info.pin);
+        let models = s.model_matrices(&pose);
+        let (hips, camera) = (models[1].w_axis.truncate(), models[3].w_axis.truncate());
+        assert!(hips.distance(Vec3::new(0.0, 1.0, 0.0)) < 1e-5, "{hips}");
+        assert!(
+            camera.distance(Vec3::new(2.9, 1.6, -2.0)) < 1e-5,
+            "{camera}"
+        );
+        assert_eq!(clip.info.hips, 1.0);
     }
 
     /// Clips that hold the spine turned by each of `turns`, 1 s long.
