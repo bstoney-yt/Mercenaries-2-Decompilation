@@ -41,6 +41,9 @@ use crate::tuning::{
 use crate::vehicle::VehicleSpec;
 use rapier3d::prelude as r;
 
+mod cargo_crash;
+pub use cargo_crash::{CRASH_NOTED, CRASH_THROWS, CargoCrash};
+
 mod winch_cable;
 pub use winch_cable::{CARGO_TILT, CableId, HALF_LINK, LINK_RADIUS, MIN_LINKS_TO_HOOK};
 
@@ -5158,6 +5161,8 @@ pub struct Physics {
     /// dynamic body's collision pairs with it (Havok wakes an inactive
     /// island an active body reaches; inferred from Havok's islands).
     cargo_bodies: Vec<r::RigidBodyHandle>,
+    /// Crashes of loaded vehicles, and what they threw out.
+    cargo_crashes: cargo_crash::CargoCrashes,
     /// How long the last [`step`](Self::step) took, milliseconds.
     pub last_step_ms: f32,
     /// What each part of the steps since the last
@@ -5251,6 +5256,7 @@ impl Physics {
             prop_sleep: Vec::new(),
             cargo_sleep: Vec::new(),
             cargo_bodies: Vec::new(),
+            cargo_crashes: Default::default(),
             last_step_ms: 0.0,
             step_parts: Vec::new(),
             water: None,
@@ -5611,6 +5617,7 @@ impl Physics {
                 b.wake_up(true);
             }
         }
+        self.crash_cargo(dt);
         self.part("physics: after (sleep, cargo)", after);
         self.last_step_ms = started.elapsed().as_secs_f32() * 1000.0;
     }
@@ -6728,7 +6735,8 @@ impl Physics {
     /// on a vehicle's load bed ([`CARGO`]): it lies on the bed's own shapes
     /// ([`add_bed`](Self::add_bed)) and slides, tips and falls off as the
     /// vehicle turns, brakes and hits, held there by friction alone (its
-    /// [`LoosePiece::material`] and the bed's).
+    /// [`LoosePiece::material`] and the bed's). A hard crash throws it out
+    /// ([`CRASH_THROWS`]; invented).
     pub fn add_cargo(&mut self, piece: &LoosePiece, at: Mat4) -> DebrisId {
         let id = self.add_piece(
             piece,
@@ -15445,14 +15453,18 @@ mod tests {
         through: usize,
         /// How many crates end on the ground.
         down: usize,
+        /// What was reported of it, for the log.
+        crashes: Vec<CargoCrash>,
     }
 
     /// A parked truck added asleep with six crates loaded asleep on its bed
-    /// (walls 0.5 m), then driven by the pad at a wall whose face is at
-    /// `wall`, world z. The throttle is on whenever it is under `cap` m/s,
-    /// until its body touches the wall, and off for the 6 s after that. It
-    /// has 30 s to get there.
-    fn loaded_truck_into_a_wall(cap: f32, wall: f32) -> LoadedCrash {
+    /// (walls 0.5 m).
+    fn loaded_truck() -> (Physics, VehicleId, Vec<DebrisId>) {
+        loaded_truck_with(false)
+    }
+
+    /// [`loaded_truck`], with a roof on its bed's walls if asked.
+    fn loaded_truck_with(roof: bool) -> (Physics, VehicleId, Vec<DebrisId>) {
         let mut p = ready();
         let id = p.add_vehicle(&car(), Vec3::new(0.0, 0.1, 0.0), 0.0);
         for _ in 0..120 {
@@ -15468,6 +15480,9 @@ mod tests {
             let j = (i + 1) % 4;
             faces.extend([[i, j, j + 4], [i, j + 4, i + 4]]);
         }
+        if roof {
+            faces.extend([[4, 5, 6], [4, 6, 7], [4, 6, 5], [4, 7, 6]]);
+        }
         let bed = CollisionShape::mesh(&v, &faces).unwrap();
         p.sleep_vehicle(id);
         assert!(p.add_bed(id, &bed));
@@ -15480,6 +15495,26 @@ mod tests {
                 p.add_cargo(&piece, place * Mat4::from_translation(at))
             })
             .collect();
+        (p, id, goods)
+    }
+
+    /// Whether `good` is on [`loaded_truck`]'s bed, and where it is in the
+    /// truck's space.
+    fn on_loaded_bed(p: &Physics, id: VehicleId, good: DebrisId) -> (bool, Vec3) {
+        let place = p.vehicle_transform(id).unwrap();
+        let at = (place.inverse() * p.debris_place(good).unwrap())
+            .w_axis
+            .truncate();
+        let on = at.x.abs() < 1.0 && at.z > -2.2 && at.z < -0.2 && at.y > 1.0;
+        (on, at)
+    }
+
+    /// [`loaded_truck`] driven by the pad at a wall whose face is at `wall`,
+    /// world z. The throttle is on whenever it is under `cap` m/s, until its
+    /// body touches the wall, and off for the 6 s after that. It has 30 s to
+    /// get there.
+    fn loaded_truck_into_a_wall(cap: f32, wall: f32) -> LoadedCrash {
+        let (mut p, id, goods) = loaded_truck();
         let key = StaticKey::Object(7);
         p.add_static(
             key,
@@ -15493,14 +15528,7 @@ mod tests {
         for &g in &goods {
             assert_eq!(p.debris_asleep(g), Some(true));
         }
-        let on_bed = |p: &Physics, g: DebrisId| {
-            let place = p.vehicle_transform(id).unwrap();
-            let at = (place.inverse() * p.debris_place(g).unwrap())
-                .w_axis
-                .truncate();
-            let on = at.x.abs() < 1.0 && at.z > -2.2 && at.z < -0.2 && at.y > 1.0;
-            (on, at)
-        };
+        let on_bed = |p: &Physics, g: DebrisId| on_loaded_bed(p, id, g);
         let (mut met_at, mut jolt) = (None, 0.0f32);
         let mut left_at = vec![None; goods.len()];
         let mut left = (30.0 / DT) as usize;
@@ -15546,6 +15574,7 @@ mod tests {
                 .iter()
                 .filter(|&&g| p.debris_place(g).unwrap().w_axis.y < 0.5)
                 .count(),
+            crashes: p.take_cargo_crashes(),
         }
     }
 
@@ -15559,6 +15588,178 @@ mod tests {
         assert!(hit.jolt > 1.5, "no real impact: {hit:?}");
         assert_eq!(hit.aboard, 6, "{hit:?}");
         assert!(hit.back > 30.0, "left behind: {hit:?}");
+        assert_eq!(hit.crashes, [], "too gentle to report");
+    }
+
+    // Under [`CRASH_THROWS`] (invented) a crash is reported, once, and the
+    // goods stay.
+    #[test]
+    fn a_middling_crash_keeps_the_goods_and_says_so() {
+        let hit = loaded_truck_into_a_wall(8.0, 39.0);
+        let [crash] = &hit.crashes[..] else {
+            panic!("not one report: {hit:?}");
+        };
+        assert!(
+            (CRASH_NOTED..CRASH_THROWS).contains(&crash.change),
+            "{crash:?}"
+        );
+        assert!((7.0..9.0).contains(&crash.speed), "{crash:?}");
+        assert_eq!((crash.aboard, crash.thrown.len()), (6, 0), "{crash:?}");
+        assert_eq!(hit.aboard, 6, "{hit:?}");
+    }
+
+    // Normal driving keeps every crate: flat out over ridges under one side
+    // and then the other, turning, and braking hard to a stop. None of it
+    // counts as a crash.
+    #[test]
+    fn rough_ground_turns_and_hard_braking_keep_the_goods() {
+        let (mut p, id, goods) = loaded_truck();
+        // More floor ahead, to stop on.
+        p.add_static(
+            StaticKey::Object(99),
+            &CollisionShape::cuboid(Vec3::new(50.0, 0.5, 50.0)),
+            Vec3::new(0.0, -0.5, 99.9),
+            Quat::IDENTITY,
+        );
+        for k in 0..8usize {
+            let side = if k % 2 == 0 { -1.0 } else { 1.0 };
+            p.add_static(
+                StaticKey::Object(100 + k),
+                &CollisionShape::cuboid(Vec3::new(1.0, 0.08, 0.3)),
+                Vec3::new(side, 0.0, 4.0 + 2.5 * k as f32),
+                Quat::IDENTITY,
+            );
+        }
+        let (mut fastest, mut roughest) = (0.0f32, 0.0f32);
+        let mut past = [Vec3::ZERO; 2];
+        for k in 0..600 {
+            let z = p.vehicle_transform(id).unwrap().w_axis.z;
+            let braking = z > 26.0 || fastest > 12.0 && p.vehicle_velocity(id).z < 1.0;
+            let v = p.vehicle_velocity(id);
+            p.drive(
+                id,
+                VehicleControls {
+                    // Against the way it rolls: full brakes.
+                    throttle: match (braking, v.z > 1.0) {
+                        (false, _) => 1.0,
+                        (true, true) => -1.0,
+                        (true, false) => 0.0,
+                    },
+                    steer: if z > 22.0 && !braking { 0.3 } else { 0.0 },
+                    ..VehicleControls::default()
+                },
+            );
+            p.step(DT);
+            let now = p.vehicle_velocity(id);
+            fastest = fastest.max(now.length());
+            if k > 1 {
+                roughest = roughest.max((now - past[1]).length());
+            }
+            past = [now, v];
+        }
+        assert!(fastest > 12.0, "never got going: {fastest}");
+        assert!(roughest > 0.5, "not rough: {roughest}");
+        let end = p.vehicle_velocity(id);
+        assert!(end.length() < 1.0, "never stopped: {end}");
+        for &g in &goods {
+            let (on, at) = on_loaded_bed(&p, id, g);
+            assert!(on, "a crate left the bed: {at}");
+        }
+        assert_eq!(p.take_cargo_crashes(), []);
+        println!("fastest {fastest:.1} m/s, roughest {roughest:.2} m/s in an update");
+    }
+
+    // Goods under a roof are not thrown, and lifting them doesn't send the
+    // truck up.
+    #[test]
+    fn a_crash_leaves_goods_under_a_roof() {
+        let highest = |roof: bool| {
+            let (mut p, id, _) = loaded_truck_with(roof);
+            p.add_static(
+                StaticKey::Object(7),
+                &CollisionShape::cuboid(Vec3::new(10.0, 4.0, 1.0)),
+                Vec3::new(0.0, 4.0, 21.0),
+                Quat::IDENTITY,
+            );
+            let (mut high, mut crashes) = (0.0f32, Vec::new());
+            for _ in 0..600 {
+                let v = p.vehicle_velocity(id);
+                let go = crashes.is_empty() && v.z < 12.0 && high < 0.3;
+                p.drive(
+                    id,
+                    VehicleControls {
+                        throttle: if go { 1.0 } else { 0.0 },
+                        ..VehicleControls::default()
+                    },
+                );
+                p.step(DT);
+                high = high.max(p.vehicle_transform(id).unwrap().w_axis.y);
+                crashes.extend(p.take_cargo_crashes());
+            }
+            let [crash] = &crashes[..] else {
+                panic!("not one crash: {crashes:?}");
+            };
+            assert!(crash.change > CRASH_THROWS, "{crash:?}");
+            (high, crash.thrown.len())
+        };
+        let ((open, thrown), (roofed, held)) = (highest(false), highest(true));
+        assert_eq!((thrown, held), (6, 0));
+        assert!(roofed < open + 0.3, "sent up: {roofed} m, {open} m open");
+    }
+
+    // A drop onto its wheels, however hard, is no crash: what it takes off
+    // the truck's velocity is along the bed's up.
+    #[test]
+    fn a_hard_landing_keeps_the_goods() {
+        let (mut p, id, goods) = loaded_truck();
+        for _ in 0..30 {
+            p.step(DT);
+        }
+        p.set_vehicle_velocity(id, Vec3::Y * 9.0);
+        for &g in &goods {
+            p.push_debris(g, Vec3::Y * 9.0);
+        }
+        let mut top = 0.0f32;
+        for _ in 0..360 {
+            p.step(DT);
+            top = top.max(p.vehicle_transform(id).unwrap().w_axis.y);
+        }
+        assert!(top > 3.0, "never left the ground: {top}");
+        assert_eq!(p.take_cargo_crashes(), []);
+        for &g in &goods {
+            assert!(on_loaded_bed(&p, id, g).0);
+        }
+    }
+
+    // Goods asleep on a parked truck wake as another car runs into it, and
+    // the report says so. This one is not hard enough to throw them.
+    #[test]
+    fn a_car_hitting_a_parked_loaded_truck_wakes_its_goods() {
+        let (mut p, _, goods) = loaded_truck();
+        for _ in 0..30 {
+            p.step(DT);
+        }
+        assert!(goods.iter().all(|&g| p.debris_asleep(g) == Some(true)));
+        let ram = p.add_vehicle(&car(), Vec3::new(0.0, 0.1, -14.0), 0.0);
+        for _ in 0..30 {
+            p.step(DT);
+        }
+        p.set_vehicle_velocity(ram, Vec3::Z * 18.0);
+        let mut crashes = Vec::new();
+        for _ in 0..180 {
+            p.step(DT);
+            crashes.extend(p.take_cargo_crashes());
+        }
+        let first = crashes.first().expect("no crash reported");
+        assert_eq!(
+            (first.aboard, first.asleep, first.woken),
+            (6, 6, 6),
+            "{crashes:?}"
+        );
+        assert!(
+            first.change < CRASH_THROWS && first.thrown.is_empty(),
+            "{crashes:?}"
+        );
     }
 
     /// [`loaded_truck_into_a_wall`] for each `(cap, wall)`, eight at once.
@@ -15578,11 +15779,11 @@ mod tests {
             .collect()
     }
 
-    // The same at full speed, from three run-ups, as how many go is not
-    // steady (at 40 m none did when this was written): none is left asleep
-    // where it was loaded, and in some run some leave. The port's current
-    // behaviour, not a rule of the 360's, and no throw: most of those that
-    // leave pass through the bed's thin front wall (GAPS P10).
+    // The same at full speed, from three run-ups: every crate is thrown out
+    // over the bed's walls, in every run. Before the throw
+    // ([`CRASH_THROWS`]), how many left was not steady (at 40 m none did) and
+    // most of those went through the bed's thin front wall (GAPS P10). An
+    // invented rule, not known to be the 360's.
     #[test]
     fn a_crash_at_full_speed_takes_some_goods_off_the_bed() {
         let hits = loaded_truck_crashes(&[(100.0, 38.0), (100.0, 39.0), (100.0, 40.0)]);
@@ -15592,10 +15793,26 @@ mod tests {
             assert!(hit.jolt > 15.0, "not a hard crash: {hit:?}");
             assert!(hit.back > 30.0, "left behind: {hit:?}");
         }
-        assert!(hits.iter().any(|h| h.aboard < 6), "all stayed: {hits:?}");
+        for hit in &hits {
+            let [crash] = &hit.crashes[..] else {
+                panic!("not one report: {hit:?}");
+            };
+            assert_eq!((crash.aboard, crash.thrown.len()), (6, 6), "{hit:?}");
+            assert!(crash.change >= CRASH_THROWS, "{hit:?}");
+            // At about the speed they rode at.
+            assert!(
+                (crash.thrown_at - crash.speed).abs() < crash.speed * 0.25,
+                "{hit:?}"
+            );
+            // All over the walls, none through them; a crate or two may bounce
+            // off the wall ahead and back onto the bed.
+            assert_eq!((hit.over, hit.through), (6, 0), "{hit:?}");
+            assert!(hit.down >= 4, "{hit:?}");
+        }
     }
 
-    // Prints the figures in GAPS P10 (run with `--ignored --nocapture`).
+    // Prints the figures in docs/fidelity/gaps/truck-cargo-crash.md (run with
+    // `--ignored --nocapture`); those in GAPS P10 are from before the throw.
     #[test]
     #[ignore = "prints the crash speed sweep; checks only that each run hits"]
     fn loaded_truck_crash_speed_sweep() {
@@ -15611,12 +15828,17 @@ mod tests {
             .into_iter()
             .chain(walls.map(|wall| (100.0, wall)))
             .collect();
-        println!("cap, wall: met at, jolt | aboard, over, through, down");
+        println!("cap, wall: met at, jolt | aboard, over, through, down | thrown");
         for ((cap, wall), h) in runs.iter().zip(loaded_truck_crashes(&runs)) {
             let at = h.met_at.expect("it never touched the wall");
             println!(
-                "{cap}, {wall}: {at:.1}, {:.1} | {}, {}, {}, {}",
-                h.jolt, h.aboard, h.over, h.through, h.down
+                "{cap}, {wall}: {at:.1}, {:.1} | {}, {}, {}, {} | {}",
+                h.jolt,
+                h.aboard,
+                h.over,
+                h.through,
+                h.down,
+                h.crashes.iter().map(|c| c.thrown.len()).sum::<usize>()
             );
         }
     }

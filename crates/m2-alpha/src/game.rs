@@ -2951,6 +2951,13 @@ impl Game {
                 );
                 false
             });
+            // What each crash of a loaded vehicle did to its goods.
+            for crash in world.physics.take_cargo_crashes() {
+                let label = (self.scene.vehicles.iter())
+                    .find(|v| v.id == Some(crash.vehicle))
+                    .map_or("vehicle gone since", |v| v.spec.label.as_str());
+                eprintln!("{}", cargo_crash_line(label, &crash));
+            }
             // What rides loose on a vehicle goes where its body went; what
             // slid or tipped off the bed is noted.
             let vehicles = &self.scene.vehicles;
@@ -5824,6 +5831,29 @@ fn take_up(
         at: player.character.position + right * LEFT_BESIDE,
         yaw: player.facing,
     });
+}
+
+/// The log line of a crash of the loaded vehicle `label`.
+fn cargo_crash_line(label: &str, c: &m2_engine::physics::CargoCrash) -> String {
+    let what = if c.thrown.is_empty() {
+        format!("all {} goods kept", c.aboard)
+    } else {
+        format!(
+            "{} of {} goods thrown out at {:.1} m/s, {} kept",
+            c.thrown.len(),
+            c.aboard,
+            c.thrown_at,
+            c.aboard.saturating_sub(c.thrown.len())
+        )
+    };
+    format!(
+        "cargo-crash: the {label}, going {:.1} m/s, changed by {:.1} m/s in an update: {what}; {} of {} asleep woken (thrown from {:.0} m/s, invented)",
+        c.speed,
+        c.change,
+        c.woken,
+        c.asleep,
+        m2_engine::physics::CRASH_THROWS
+    )
 }
 
 /// For checks: the distances driven with goods aboard at which how many
@@ -10367,6 +10397,41 @@ mod tests {
             super::walker_cap(None, false),
             m2_engine::road_population::DEFAULT_WANTED as usize
         );
+    }
+
+    // One line for a crash, with its speeds, whether the load went or stayed.
+    #[test]
+    fn a_loaded_vehicles_crash_is_one_log_line() {
+        let mut physics = m2_engine::Physics::new();
+        let block = m2_engine::LoosePiece::block(None, Vec3::ZERO, Vec3::ONE, 1.0);
+        let piece = physics.add_cargo(&block, Mat4::IDENTITY);
+        let mut crash = m2_engine::physics::CargoCrash {
+            vehicle: physics.add_vehicle(
+                &crate::npc::tests::tank(m2_engine::tuning::VehicleTuning::default()),
+                Vec3::ZERO,
+                0.0,
+            ),
+            speed: 18.0,
+            change: 7.25,
+            aboard: 6,
+            asleep: 0,
+            woken: 0,
+            thrown: Vec::new(),
+            thrown_at: 0.0,
+        };
+        assert_eq!(
+            cargo_crash_line("T300", &crash),
+            "cargo-crash: the T300, going 18.0 m/s, changed by 7.2 m/s in an update: all 6 goods kept; 0 of 0 asleep woken (thrown from 10 m/s, invented)"
+        );
+        crash.change = 17.5;
+        crash.thrown = vec![piece; 5];
+        crash.thrown_at = 16.9;
+        let line = cargo_crash_line("T300", &crash);
+        assert!(
+            line.contains("5 of 6 goods thrown out at 16.9 m/s, 1 kept"),
+            "{line}"
+        );
+        assert!(!line.contains('\n'));
     }
 
     // The bed test's log line says where a load stands in the vehicle's
