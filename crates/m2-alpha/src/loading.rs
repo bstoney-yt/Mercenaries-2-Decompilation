@@ -31,8 +31,35 @@
 //! `SHELL.LoadingHints.ActionLoading`. Turning hints off clears the
 //! line and the slots.
 //!
+//! When nothing wants the screen any more, its wipe back still waits for
+//! the scene: [`QUIET_TICKS`] updates in a row with nothing near her loading
+//! ([`crate::game::Game::loads_left`]), or [`STREAM_CAP`] seconds of
+//! waiting ([`Cycle::update`]). A move of hers
+//! ([`crate::game::Game::placements`]) starts the count again, and it does
+//! not go on until streaming has run at the new place ([`Scene`]): the
+//! scripts move her and take the screen down before that frame's
+//! streaming, so what is loading is still read round the old place. As the
+//! wipe back starts, one log line says how long it was held and for what
+//! ([`Wait`]).
+//!
 //! # Provenance
 //!
+//! - From the 360 code (recovered): the count of 10 is `Loading`'s
+//!   (`0x96FB0F27`, update `0x8220EAA0`: 10 frames counted with the
+//!   resource manager and the scripts' imports idle), the 30 s limit
+//!   `WaitForStreaming`'s (`0x8220F0D0`); see `docs/fidelity/game-flow.md`.
+//!   In the original both are game states' waits, not the movie's.
+//! - Inferred: that the 10 are in a row, which is not recorded for
+//!   `Loading` (state `0x6D19FA15`, `0x8220FEC8`, counts so and starts over
+//!   on a move, but no shipped script reaches it); that a move of hers
+//!   starts them over here.
+//! - Inferred: that the wipe back waits on them whoever takes the screen
+//!   down (the cover, the scripts' `Net.SetLoadingScreen(false)` or
+//!   `GlobalFadeFromBlack`). Whether the 360 holds it for the last two was
+//!   not read (`docs/fidelity/gaps/loading-wipe-early.md`).
+//! - Invented: [`LOADING_CAP`], for a load and the scripts' fade alike;
+//!   that no limit counts while the game is paused ([`Scene::paused`]);
+//!   [`LONGEST_STEP`]; the log line.
 //! - From the game's data: the movie, its frames, labels and commands
 //!   (`Loading.wad`); the fade's steps (`MrxGui` in `vz.wad`); the hints'
 //!   text and stored order (`shell.wad`). The wipe's edge is the mask's
@@ -80,6 +107,7 @@ use m2_assets::strings::{STRINGS_TYPE, StringTable};
 use m2_assets::{BlockContents, WadArchive, name_hash};
 use m2_engine::AssetSource;
 
+use crate::cover::{QUIET_TICKS, STREAM_CAP};
 use crate::multiply::{Multiply, Pixels, Vertex};
 
 /// The loading screens' archive beside `vz.wad`.
@@ -106,9 +134,15 @@ pub const HINT_SECONDS: f32 = 10.0;
 pub const FIRST_HINT: f32 = 3.0;
 pub const HINTS_A_SCREEN: u32 = 7;
 
-/// Seconds the island's loading keeps the screen up at most (invented: a
-/// load that never ends must not hide the game for good).
+/// Seconds a load or the scripts' fade keeps the screen up at most, asking
+/// for it without a break (invented: a load that never ends must not hide
+/// the game for good).
 pub const LOADING_CAP: f32 = 90.0;
+
+/// The most seconds one update counts for (invented): the HUD is not built
+/// while a movie of the flow's plays, and the first update after it must
+/// not take the whole movie for time spent waiting.
+const LONGEST_STEP: f32 = 1.0;
 
 /// The action line's text in the English table:
 /// `SHELL.LoadingHints.ActionLoading` (from the 360 code: the string the
@@ -123,6 +157,131 @@ pub const HINTS: usize = 52;
 /// The key of hint `n` (0 the first) in the English table.
 pub fn hint_key(n: usize) -> u32 {
     name_hash(&format!("Loading.Set1.{:03}", n + 6))
+}
+
+/// What near her is still loading ([`crate::game::Game::loads_left`]):
+/// what the wipe back and the new game's cover wait for, by name.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Loads {
+    /// The island-wide tiles not in yet (nor failed).
+    pub tiles: usize,
+    /// The island's vehicles are still coming in.
+    pub vehicles: bool,
+    /// The world's pieces asked for and not in yet.
+    pub pieces: usize,
+    /// The models of the props near her, loading or waiting to.
+    pub props: usize,
+}
+
+impl Loads {
+    /// Whether anything is.
+    pub fn any(&self) -> bool {
+        *self != Self::default()
+    }
+}
+
+impl std::fmt::Display for Loads {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut parts = Vec::new();
+        if self.tiles > 0 {
+            parts.push(format!("{} island tiles", self.tiles));
+        }
+        if self.vehicles {
+            parts.push("vehicles".to_owned());
+        }
+        if self.pieces > 0 {
+            parts.push(format!("{} world pieces", self.pieces));
+        }
+        if self.props > 0 {
+            parts.push(format!("{} prop models", self.props));
+        }
+        if parts.is_empty() {
+            parts.push("nothing".to_owned());
+        }
+        f.write_str(&parts.join(", "))
+    }
+}
+
+/// What the wipe back looks at, as of this update.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Scene {
+    /// What was still loading as of the last streaming.
+    pub loads: Loads,
+    /// How many times she has been put somewhere
+    /// ([`crate::game::Game::placements`]).
+    pub placements: u32,
+    /// How many times streaming has run
+    /// ([`crate::scene::Scene::updates`]).
+    pub updates: u32,
+    /// The world waits for the pause menu or photo mode: its scripts
+    /// cannot end their fade, so no limit counts meanwhile.
+    pub paused: bool,
+}
+
+/// What a screen's time is put down to, in [`Spent`]'s order.
+const CAUSES: [&str; 6] = [
+    "island tiles",
+    "vehicles",
+    "world pieces",
+    "prop models",
+    "streaming where she was moved to",
+    "quiet updates in a row",
+];
+
+/// Seconds put down to each of [`CAUSES`]; several can run at once, so
+/// they need not add up.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Spent([f32; CAUSES.len()]);
+
+impl Spent {
+    fn add(&mut self, on: [bool; CAUSES.len()], dt: f32) {
+        for (secs, _) in self.0.iter_mut().zip(on).filter(|(_, on)| *on) {
+            *secs += dt;
+        }
+    }
+}
+
+impl std::fmt::Display for Spent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let parts: Vec<String> = CAUSES
+            .iter()
+            .zip(self.0)
+            .filter(|&(_, secs)| secs > 0.0)
+            .map(|(name, secs)| format!("{name} {secs:.1} s"))
+            .collect();
+        if parts.is_empty() {
+            f.write_str("nothing")
+        } else {
+            f.write_str(&parts.join(", "))
+        }
+    }
+}
+
+/// How a screen's wait went, said once as its wipe back starts.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Wait {
+    /// Seconds the wipe back was held once nothing wanted the screen.
+    pub held: f32,
+    held_for: Spent,
+    /// Seconds the screen was up in all, and what loaded under it.
+    up: f32,
+    up_for: Spent,
+    /// It opened at a limit: which, and what was not ready.
+    pub late: Option<String>,
+}
+
+impl std::fmt::Display for Wait {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "wipe held {:.1} s for: {}; up {:.1} s, loading under it: {}; ",
+            self.held, self.held_for, self.up, self.up_for
+        )?;
+        match &self.late {
+            Some(why) => write!(f, "NOT READY, {why}"),
+            None => f.write_str("ready"),
+        }
+    }
 }
 
 /// What the screen does next, for the movie.
@@ -144,6 +303,17 @@ struct Up {
     age: f32,
     /// Hints shown on this screen.
     hints: u32,
+    /// Updates in a row with nothing near her loading.
+    quiet: u32,
+    /// Nothing wanted it at the last update.
+    let_go: bool,
+    /// Seconds nothing has wanted it, all told, the game not paused: a load
+    /// that asks again does not start [`STREAM_CAP`] over.
+    held: f32,
+    held_for: Spent,
+    /// Seconds it has been up, and what loaded meanwhile.
+    shown: f32,
+    shown_for: Spent,
 }
 
 /// When the screen is up and which hint it shows: the engine's side of
@@ -158,12 +328,21 @@ pub struct Cycle {
     black: f32,
     /// The fade was last seen going darker.
     rising: bool,
-    /// Seconds the island has been loading.
-    loading_for: f32,
+    /// Seconds a load or the fade has asked for the screen without a break.
+    asked_for: f32,
+    /// What asks for it past [`LOADING_CAP`], which no longer gets it.
+    overdue: Option<&'static str>,
+    /// Her placements as last seen.
+    placements: Option<u32>,
+    /// The streaming count when she was last moved, until it goes on: what
+    /// is loading has not been read at the new place yet.
+    moved_at: Option<u32>,
     /// Screens started, for the log.
     pub shown: u32,
     /// Hints shown, for the log.
     pub hints: u32,
+    /// How the last screen's wait went, for the log.
+    pub wait: Wait,
 }
 
 impl Cycle {
@@ -180,9 +359,9 @@ impl Cycle {
     }
 
     /// Whether a load wants the screen, `dt` seconds on: the island still
-    /// loading (for up to [`LOADING_CAP`] seconds at a time), or the
-    /// mission's fade going to (or held at) black. Its fade back lets the
-    /// screen go.
+    /// loading, or the mission's fade going to (or held at) black, for up
+    /// to [`LOADING_CAP`] seconds at a time. Its fade back lets the screen
+    /// go.
     pub fn wanted(&mut self, loading: bool, black: f32, dt: f32) -> bool {
         // Rising or held: an unchanged value keeps the way it was going.
         if black > self.black {
@@ -192,16 +371,62 @@ impl Cycle {
         }
         let darker = black > 0.0 && (self.rising || black >= 1.0);
         self.black = black;
-        self.loading_for = if loading { self.loading_for + dt } else { 0.0 };
-        (loading && self.loading_for < LOADING_CAP) || darker
+        let asking = match (loading, darker) {
+            (true, true) => Some("a load and the scripts' fade still ask for the screen"),
+            (true, false) => Some("a load still asks for the screen"),
+            (false, true) => Some("the scripts' fade still holds the screen black"),
+            (false, false) => None,
+        };
+        self.asked_for = if asking.is_some() {
+            self.asked_for + dt
+        } else {
+            0.0
+        };
+        self.overdue = asking.filter(|_| self.asked_for >= LOADING_CAP);
+        asking.is_some() && self.overdue.is_none()
     }
+
+    /// Runs it `dt` seconds on: what asks for the screen
+    /// ([`wanted`](Self::wanted), whose limit waits while the game is
+    /// paused), then the steps for it ([`update`](Self::update)).
+    pub fn run(
+        &mut self,
+        loading: bool,
+        black: f32,
+        scene: Scene,
+        dt: f32,
+        first: bool,
+    ) -> Vec<Step> {
+        let counted = if scene.paused { 0.0 } else { dt };
+        let wanted = self.wanted(loading, black, counted);
+        self.update(wanted, scene, dt, first)
+    }
+
+    /// Whether the screen was taken from a load or a fade that asked past
+    /// [`LOADING_CAP`] and still does.
+    pub fn overdue(&self) -> bool {
+        self.overdue.is_some()
+    }
+
     /// Up for `wanted`, `dt` seconds on: the steps for the movie.
+    /// `scene` holds the wipe back of a screen no longer wanted while
+    /// something near her loads (see the module docs).
     /// `first` says the screen is black already (nothing drawn yet).
-    pub fn update(&mut self, wanted: bool, dt: f32, first: bool) -> Vec<Step> {
+    pub fn update(&mut self, wanted: bool, scene: Scene, dt: f32, first: bool) -> Vec<Step> {
+        let moved = self
+            .placements
+            .replace(scene.placements)
+            .is_some_and(|p| p != scene.placements);
+        if moved {
+            self.moved_at = Some(scene.updates);
+        } else if self.moved_at.is_some_and(|u| u != scene.updates) {
+            self.moved_at = None;
+        }
+        let unread = self.moved_at.is_some();
         let wipe = WIPE_FRAMES as f32 / FRAME_RATE;
         let mut steps = Vec::new();
-        match (self.up, wanted) {
-            (None, true) => {
+        let Some(mut up) = self.up else {
+            if wanted {
                 self.shown += 1;
                 // At the start the screen is black already: no wipe, so
                 // its hint comes at once.
@@ -213,16 +438,64 @@ impl Cycle {
                 steps.push(Step::Start { covered: first });
                 steps.extend(self.due());
             }
-            (Some(mut up), true) => {
-                up.age += dt;
-                self.up = Some(up);
-                steps.extend(self.due());
+            return steps;
+        };
+        let loads = scene.loads;
+        up.quiet = if unread || loads.any() {
+            0
+        } else {
+            up.quiet.saturating_add(1)
+        };
+        let kinds = [
+            loads.tiles > 0,
+            loads.vehicles,
+            loads.pieces > 0,
+            loads.props > 0,
+        ];
+        let causes = |counting| {
+            let [tiles, vehicles, pieces, props] = kinds;
+            [tiles, vehicles, pieces, props, unread, counting]
+        };
+        up.shown += dt;
+        up.shown_for.add(causes(false), dt);
+        if !wanted && up.let_go && !scene.paused {
+            up.held += dt;
+            up.held_for.add(causes(!unread && !loads.any()), dt);
+        }
+        up.let_go = !wanted;
+        let ready = up.quiet >= QUIET_TICKS;
+        let late = match self.overdue {
+            Some(asking) => Some(format!(
+                "opened at the {LOADING_CAP:.0} s limit: {asking}; still loading: {loads}"
+            )),
+            None if ready || up.held <= STREAM_CAP => None,
+            None => {
+                let why = if loads.any() {
+                    loads.to_string()
+                } else if unread {
+                    CAUSES[4].to_owned()
+                } else {
+                    format!("only {} of {QUIET_TICKS} quiet updates in a row", up.quiet)
+                };
+                Some(format!(
+                    "opened at the {STREAM_CAP:.0} s limit without: {why}"
+                ))
             }
-            (Some(_), false) => {
-                self.up = None;
-                steps.push(Step::FadeOut);
-            }
-            (None, false) => {}
+        };
+        if !wanted && (ready || late.is_some()) {
+            self.wait = Wait {
+                held: up.held,
+                held_for: up.held_for,
+                up: up.shown,
+                up_for: up.shown_for,
+                late,
+            };
+            self.up = None;
+            steps.push(Step::FadeOut);
+        } else {
+            up.age += dt;
+            self.up = Some(up);
+            steps.extend(self.due());
         }
         steps
     }
@@ -351,14 +624,15 @@ impl LoadingScreen {
     }
 
     /// Runs the screen to `time` (seconds, the input's clock), up if
-    /// the island is `loading` or the mission's fade (`black`, 0 to 1) wants it.
-    pub fn update(&mut self, loading: bool, black: f32, time: f64) {
+    /// the island is `loading` or the mission's fade (`black`, 0 to 1) wants
+    /// it; once unwanted, its wipe back waits for the `scene`.
+    pub fn update(&mut self, loading: bool, scene: Scene, black: f32, time: f64) {
         let first = self.time.is_none();
         let dt = self.time.map_or(0.0, |t| (time - t).max(0.0) as f32);
         self.time = Some(time);
-        let wanted = self.cycle.wanted(loading, black, dt);
+        let waited = dt.min(LONGEST_STEP);
         let why = format!("island loading {loading}, fade {black:.2}, t {time:.1}");
-        for step in self.cycle.update(wanted, dt, first) {
+        for step in self.cycle.run(loading, black, scene, waited, first) {
             self.apply(step, &why);
         }
 
@@ -416,7 +690,8 @@ impl LoadingScreen {
                 }
             }
             Step::FadeOut => {
-                self.log.push(format!("loading screen: fading out ({why})"));
+                self.log
+                    .push(format!("loading screen: {} ({why})", self.cycle.wait));
                 if let Some(rt) = &mut self.rt {
                     rt.call("fadeOut", &[]);
                 }
@@ -615,6 +890,50 @@ mod tests {
 
     const WIPE: f32 = WIPE_FRAMES as f32 / FRAME_RATE;
 
+    /// A frame.
+    const DT: f32 = 1.0 / 60.0;
+    const STILL: Scene = Scene {
+        loads: Loads {
+            tiles: 0,
+            vehicles: false,
+            pieces: 0,
+            props: 0,
+        },
+        placements: 0,
+        updates: 0,
+        paused: false,
+    };
+    /// Two world pieces and a prop's model to go.
+    const BUSY: Scene = Scene {
+        loads: Loads {
+            tiles: 0,
+            vehicles: false,
+            pieces: 2,
+            props: 1,
+        },
+        ..STILL
+    };
+
+    /// Lets a screen go once the scene has been quiet long enough.
+    fn let_go(c: &mut Cycle) -> Vec<Step> {
+        for _ in 0..QUIET_TICKS {
+            c.update(true, STILL, 0.0, false);
+        }
+        c.update(false, STILL, 0.1, false)
+    }
+
+    /// A screen up over a scene still loading.
+    fn up() -> Cycle {
+        let mut c = Cycle::default();
+        c.update(true, BUSY, 0.0, true);
+        c
+    }
+
+    /// Whether the wipe back starts on this update, the screen unwanted.
+    fn opens(c: &mut Cycle, scene: Scene, dt: f32) -> bool {
+        c.update(false, scene, dt, false).contains(&Step::FadeOut)
+    }
+
     /// The hints are the table's `Loading.Set1.006` and on, and the action
     /// line `SHELL.LoadingHints.ActionLoading`, by the names the 360 looks
     /// them up by.
@@ -647,27 +966,33 @@ mod tests {
     #[test]
     fn the_start_is_covered_and_its_first_hint_comes_three_seconds_on() {
         let mut c = Cycle::default();
-        assert_eq!(c.update(true, 0.0, true), [Step::Start { covered: true }]);
-        assert!(c.update(true, FIRST_HINT - 0.1, false).is_empty());
-        assert_eq!(c.update(true, 0.2, false), [Step::Hint(0)]);
+        assert_eq!(
+            c.update(true, STILL, 0.0, true),
+            [Step::Start { covered: true }]
+        );
+        assert!(c.update(true, STILL, FIRST_HINT - 0.1, false).is_empty());
+        assert_eq!(c.update(true, STILL, 0.2, false), [Step::Hint(0)]);
         // The next after its time.
-        assert!(c.update(true, HINT_SECONDS - 0.5, false).is_empty());
-        assert_eq!(c.update(true, 1.0, false), [Step::Hint(1)]);
-        assert_eq!(c.update(false, 0.1, false), [Step::FadeOut]);
+        assert!(c.update(true, STILL, HINT_SECONDS - 0.5, false).is_empty());
+        assert_eq!(c.update(true, STILL, 1.0, false), [Step::Hint(1)]);
+        assert_eq!(let_go(&mut c), [Step::FadeOut]);
         assert!(!c.up());
     }
 
     #[test]
     fn a_fade_shows_the_next_hint_three_seconds_after_its_wipe() {
         let mut c = Cycle::default();
-        c.update(true, 0.0, true);
-        c.update(true, FIRST_HINT, false);
-        c.update(false, 0.1, false);
-        assert_eq!(c.update(true, 0.1, false), [Step::Start { covered: false }]);
-        assert!(c.update(true, WIPE - 0.2, false).is_empty());
-        assert!(c.update(true, FIRST_HINT, false).is_empty());
-        assert_eq!(c.update(true, 0.3, false), [Step::Hint(1)]);
-        assert!(c.update(true, 1.0, false).is_empty());
+        c.update(true, STILL, 0.0, true);
+        c.update(true, STILL, FIRST_HINT, false);
+        let_go(&mut c);
+        assert_eq!(
+            c.update(true, STILL, 0.1, false),
+            [Step::Start { covered: false }]
+        );
+        assert!(c.update(true, STILL, WIPE - 0.2, false).is_empty());
+        assert!(c.update(true, STILL, FIRST_HINT, false).is_empty());
+        assert_eq!(c.update(true, STILL, 0.3, false), [Step::Hint(1)]);
+        assert!(c.update(true, STILL, 1.0, false).is_empty());
         assert_eq!((c.shown, c.hints), (2, 2));
     }
 
@@ -677,9 +1002,12 @@ mod tests {
             next: HINTS - 1,
             ..Cycle::default()
         };
-        c.update(true, 0.0, true);
-        assert_eq!(c.update(true, FIRST_HINT, false), [Step::Hint(HINTS - 1)]);
-        assert_eq!(c.update(true, HINT_SECONDS, false), [Step::Hint(0)]);
+        c.update(true, STILL, 0.0, true);
+        assert_eq!(
+            c.update(true, STILL, FIRST_HINT, false),
+            [Step::Hint(HINTS - 1)]
+        );
+        assert_eq!(c.update(true, STILL, HINT_SECONDS, false), [Step::Hint(0)]);
     }
 
     /// The profile's counter: a new run starts where it was kept, and after
@@ -689,13 +1017,13 @@ mod tests {
         let mut c = Cycle::default();
         c.show_next(usize::from(10u8));
         assert_eq!(c.counter(), 10);
-        c.update(true, 0.0, true);
-        assert_eq!(c.update(true, FIRST_HINT, false), [Step::Hint(10)]);
+        c.update(true, STILL, 0.0, true);
+        assert_eq!(c.update(true, STILL, FIRST_HINT, false), [Step::Hint(10)]);
         assert_eq!(c.counter(), 11);
         let mut last = Cycle::default();
         last.show_next(HINTS - 1);
-        last.update(true, 0.0, true);
-        last.update(true, FIRST_HINT, false);
+        last.update(true, STILL, 0.0, true);
+        last.update(true, STILL, FIRST_HINT, false);
         assert_eq!(last.counter(), 0);
     }
 
@@ -703,10 +1031,10 @@ mod tests {
     #[test]
     fn a_screen_shows_seven_hints_at_most() {
         let mut c = Cycle::default();
-        c.update(true, 0.0, true);
+        c.update(true, STILL, 0.0, true);
         let mut at = Vec::new();
         for tick in 1..=2000 {
-            if !c.update(true, 0.1, false).is_empty() {
+            if !c.update(true, STILL, 0.1, false).is_empty() {
                 at.push((tick as f32 * 0.1).round() as u32);
             }
         }
@@ -737,6 +1065,194 @@ mod tests {
         // A new load starts the count again.
         assert!(!c.wanted(false, 0.0, 1.0));
         assert!(c.wanted(true, 0.0, 1.0));
+    }
+
+    /// Issue 1547: nothing wants the screen any more, but the world near
+    /// her still loads: the wipe back is held, a quiet spell shorter than
+    /// the count starts over, and it opens on the tenth quiet update.
+    #[test]
+    fn the_wipe_is_held_until_the_scene_is_ready() {
+        let mut c = up();
+        for _ in 0..600 {
+            assert!(!opens(&mut c, BUSY, DT));
+        }
+        for _ in 0..QUIET_TICKS - 1 {
+            assert!(!opens(&mut c, STILL, DT));
+        }
+        assert!(!opens(&mut c, BUSY, DT));
+        for _ in 0..QUIET_TICKS - 1 {
+            assert!(!opens(&mut c, STILL, DT));
+        }
+        assert!(c.up());
+        assert!(opens(&mut c, STILL, DT));
+        assert!(!c.up());
+        assert_eq!(c.wait.late, None);
+        assert!((c.wait.held - 619.0 * DT).abs() < 1e-2, "{}", c.wait);
+        let line = c.wait.to_string();
+        assert!(
+            line.starts_with("wipe held 10.3 s for: world pieces 10.0 s, prop models 10.0 s"),
+            "{line}"
+        );
+        assert!(line.ends_with("ready") && !line.contains("NOT"), "{line}");
+    }
+
+    /// Quiet for that long before it is let go: no wait at all.
+    #[test]
+    fn a_ready_scene_is_not_held() {
+        let mut c = up();
+        assert_eq!(let_go(&mut c), [Step::FadeOut]);
+        assert_eq!((c.wait.held, &c.wait.late), (0.0, &None));
+    }
+
+    /// She is moved and the screen taken down in one update, long quiet at
+    /// the old place: the wipe back waits for streaming to run at the new
+    /// one, then for the count.
+    #[test]
+    fn a_move_with_the_take_down_starts_the_count_again() {
+        let at = |placements, updates| Scene {
+            placements,
+            updates,
+            ..STILL
+        };
+        let mut c = up();
+        for n in 1..=QUIET_TICKS * 2 {
+            c.update(true, at(0, n), DT, false);
+        }
+        let n = QUIET_TICKS * 2 + 1;
+        // No streaming since the move: however often it is asked.
+        for _ in 0..QUIET_TICKS * 2 {
+            assert!(!opens(&mut c, at(1, n), DT));
+        }
+        for k in 1..QUIET_TICKS {
+            assert!(!opens(&mut c, at(1, n + k), DT));
+        }
+        assert!(opens(&mut c, at(1, n + QUIET_TICKS), DT));
+        let line = c.wait.to_string();
+        assert!(line.contains("streaming where she was moved to"), "{line}");
+    }
+
+    /// The limit: it opens past 30 s of waiting whatever still loads, and
+    /// says what did.
+    #[test]
+    fn the_wipe_opens_at_the_limit_and_names_what_was_not_ready() {
+        let mut c = up();
+        // Time the screen is wanted does not count.
+        c.update(true, BUSY, STREAM_CAP * 2.0, false);
+        assert!(!opens(&mut c, BUSY, 1.0));
+        assert!(!opens(&mut c, BUSY, STREAM_CAP));
+        assert!(opens(&mut c, BUSY, 0.1));
+        assert_eq!(
+            c.wait.late.as_deref(),
+            Some("opened at the 30 s limit without: 2 world pieces, 1 prop models")
+        );
+        let line = c.wait.to_string();
+        assert!(line.contains("NOT READY"), "{line}");
+
+        // Streaming that never runs again after a move.
+        let mut c = up();
+        let moved = Scene {
+            placements: 1,
+            ..STILL
+        };
+        assert!(!opens(&mut c, moved, 0.0));
+        assert!(opens(&mut c, moved, STREAM_CAP + 0.1));
+        let late = c.wait.late.unwrap_or_default();
+        assert!(late.contains("streaming where she was moved to"), "{late}");
+
+        // Quiet spells that never last.
+        let mut c = up();
+        let frames = ((STREAM_CAP + 1.0) / DT) as u32;
+        let opened = (0..frames).any(|n| {
+            let scene = if n % 5 == 0 { BUSY } else { STILL };
+            opens(&mut c, scene, DT)
+        });
+        assert!(opened && c.wait.late.is_some());
+    }
+
+    /// Asked for again and again, the wait does not start over: what it
+    /// has waited adds up to the one limit.
+    #[test]
+    fn asking_again_does_not_start_the_limit_over() {
+        let mut c = up();
+        let mut waited = 0.0;
+        while c.up() {
+            c.update(true, BUSY, DT, false);
+            assert!(!opens(&mut c, BUSY, DT) || waited > STREAM_CAP - 1.0);
+            if c.up() {
+                opens(&mut c, BUSY, 1.0);
+                waited += 1.0;
+            }
+            assert!(waited < STREAM_CAP + 2.0);
+        }
+        assert!(c.wait.late.is_some());
+    }
+
+    /// A load, or a fade held black, that never ends: the screen opens at
+    /// [`LOADING_CAP`] at once, with no wait for the scene on top.
+    #[test]
+    fn a_load_or_a_fade_that_never_ends_opens_the_wipe() {
+        for (loading, black, who) in [
+            (true, 0.0, "a load still"),
+            (false, 1.0, "the scripts' fade"),
+        ] {
+            let mut c = Cycle::default();
+            let mut opened = None;
+            for n in 0..=(LOADING_CAP as u32 + 1) {
+                let wanted = c.wanted(loading, black, 1.0);
+                if c.update(wanted, BUSY, 1.0, n == 0).contains(&Step::FadeOut) {
+                    opened = Some(n);
+                }
+            }
+            assert_eq!(opened, Some(LOADING_CAP as u32 - 1));
+            assert!(c.overdue() && !c.up());
+            let late = c.wait.late.clone().unwrap_or_default();
+            assert!(
+                late.contains(who) && late.contains("2 world pieces"),
+                "{late}"
+            );
+            // Let go, then asked for again: a screen as ever.
+            assert!(!c.wanted(false, 0.0, 1.0));
+            assert!(!c.overdue());
+            assert!(c.wanted(loading, black, 1.0));
+        }
+    }
+
+    /// Paused, no limit counts: neither the fade's nor the held wipe's.
+    /// Back in play each goes on from where it was.
+    #[test]
+    fn a_pause_does_not_use_up_the_limits() {
+        let paused = Scene {
+            paused: true,
+            ..BUSY
+        };
+        let long = LOADING_CAP as u32 * 3;
+        // The scripts hold the screen black.
+        let mut c = Cycle::default();
+        c.run(false, 1.0, BUSY, 0.0, true);
+        for _ in 0..LOADING_CAP as u32 - 1 {
+            c.run(false, 1.0, BUSY, 1.0, false);
+        }
+        for _ in 0..long {
+            c.run(false, 1.0, paused, 1.0, false);
+            assert!(c.up() && !c.overdue());
+        }
+        assert!(c.run(false, 1.0, BUSY, 1.0, false).contains(&Step::FadeOut));
+        assert!(c.overdue());
+
+        // Let go, the wipe held.
+        let mut c = up();
+        c.run(false, 0.0, BUSY, 1.0, false);
+        for _ in 0..long {
+            assert!(
+                !c.run(false, 0.0, paused, 1.0, false)
+                    .contains(&Step::FadeOut)
+            );
+        }
+        assert!(
+            !c.run(false, 0.0, BUSY, STREAM_CAP, false)
+                .contains(&Step::FadeOut)
+        );
+        assert!(c.run(false, 0.0, BUSY, 0.1, false).contains(&Step::FadeOut));
     }
 
     #[test]

@@ -36,17 +36,25 @@
 //!   ([`QUIET_TICKS`]) it lets the players go (`0x8243A7E0(player, 0)`)
 //!   and asks for WaitForStreaming (`0x7E289119`; enter `0x8220EE80`,
 //!   exit `0x8220EFD8`, update `0x8220F0D0`), which asks for InGame
-//!   (`0x57B5E35A`) after 10 quiet frames ([`STREAM_TICKS`]) or once
-//!   its time passes `*0x82B7CBA4` = 30.0 s ([`STREAM_CAP`]). The same
+//!   (`0x57B5E35A`) after 10 frames ([`STREAM_TICKS`]) with the resource
+//!   manager's counters at 0 or once
+//!   its time passes `*0x82B7CBA4` = 30.0 s ([`STREAM_CAP`]). Read here,
+//!   as [`m2_game`]'s wait for the scripts reads it, as more than 10
+//!   frames counted and the counters at 0 on that one: that the 10 need not
+//!   all be quiet is inferred. The same
 //!   10-tick / 30 s rule is in the update (`0x8220F8B8`) of state
 //!   `0x53056C27` (name not yet matched). So the players
 //!   are let go, and fall and settle, for those last ticks while the
-//!   screen is still up.
+//!   screen is still up. A New Game never reaches `0x6D19FA15`: only
+//!   `Sys.FlushAssets` asks for it. Its own `Loading` moves on after 10
+//!   frames counted with the resource manager and the scripts' imports
+//!   idle, holds no player and looks at no move of hers
+//!   (`docs/fidelity/game-flow.md`): the cover's first wait differs there.
 //! - From samples: the loading movie, its wipe back (`fadeOut`) when it
 //!   goes ([`crate::loading`]).
 //! - Port-side mapping (inferred): the 360's "nothing changed" is, here,
 //!   the island's tiles all in, no vehicle, prop or world piece still
-//!   loading near her ([`crate::game::Game::streaming_busy`]), the
+//!   loading near her ([`crate::game::Game::loads_left`]), the
 //!   scripts running and her standing; a move of hers by the scripts
 //!   ([`crate::game::Game::placements`]) is a change (the 360's moved
 //!   streaming focus), and starts the wait's count again.
@@ -148,8 +156,8 @@ pub enum State {
 /// What the cover looks at each tick.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Inputs {
-    /// Something near her (or the island's tiles) is still loading.
-    pub busy: bool,
+    /// What near her (and of the island's tiles) is still loading.
+    pub loads: crate::loading::Loads,
     /// The scripts run.
     pub scripts: bool,
     /// She stands (on the ground or in a seat), not falling.
@@ -319,10 +327,11 @@ impl Cover {
         }
         let capped = self.age >= CAP;
         let next = match phase {
-            // A move of hers starts Loading over, wherever it was.
-            _ if moved => Phase::Loading { quiet: 0 },
+            // A move of hers starts Loading over, wherever it was (not
+            // past the cap: moves must not hold it up for good).
+            _ if moved && !capped => Phase::Loading { quiet: 0 },
             Phase::Loading { quiet } => {
-                let still = !i.busy && i.scripts && i.standing && self.placed;
+                let still = !i.loads.any() && i.scripts && i.standing && self.placed;
                 let quiet = if still { quiet + 1 } else { 0 };
                 if quiet >= QUIET_TICKS || capped {
                     Phase::Streaming {
@@ -335,7 +344,7 @@ impl Cover {
             }
             Phase::Streaming { ticks, secs } => {
                 let (ticks, secs) = (ticks + 1, secs + dt);
-                if ticks > STREAM_TICKS || secs > STREAM_CAP {
+                if (ticks > STREAM_TICKS && !i.loads.any()) || secs > STREAM_CAP || capped {
                     Phase::Settling
                 } else {
                     Phase::Streaming { ticks, secs }
@@ -357,8 +366,9 @@ impl Cover {
         if matches!(next, Phase::Intro { .. }) && self.intro_taken {
             self.state = State::Clear;
             return Some(format!(
-                "cover: down after the skipped intro at {:.1} s (the loading screen wipes back)",
-                self.age
+                "cover: down after the skipped intro at {:.1} s (the loading screen wipes back){}",
+                self.age,
+                self.not_ready_text(next, i)
             ));
         }
         if let Phase::Intro { waited } = next
@@ -374,7 +384,7 @@ impl Cover {
         let changed = std::mem::discriminant(&phase) != std::mem::discriminant(&next);
         changed.then(|| {
             format!(
-                "cover: {} at {:.1} s{}",
+                "cover: {} at {:.1} s{}{}",
                 match next {
                     Phase::Loading { .. } => "Loading again (she was moved)",
                     Phase::Streaming { .. } => "WaitForStreaming",
@@ -383,9 +393,38 @@ impl Cover {
                     Phase::Handover { .. } => "waiting for the intro's first frame",
                 },
                 self.age,
-                if capped { " (capped)" } else { "" }
+                if capped { " (capped)" } else { "" },
+                self.not_ready_text(next, i)
             )
         })
+    }
+
+    /// For the log: what the phase before `next` waited for and did not
+    /// get (only a limit moves it on without), or nothing.
+    fn not_ready_text(&self, next: Phase, i: Inputs) -> String {
+        let mut left = Vec::new();
+        if i.loads.any() && matches!(next, Phase::Streaming { .. } | Phase::Settling) {
+            left.push(i.loads.to_string());
+        }
+        if matches!(next, Phase::Streaming { .. }) && !i.scripts {
+            left.push("the scripts do not run".to_owned());
+        }
+        if matches!(next, Phase::Streaming { .. } | Phase::Intro { .. }) {
+            if !self.placed {
+                left.push("she was not put at her start".to_owned());
+            }
+            if !i.standing {
+                left.push("she does not stand".to_owned());
+            }
+        }
+        if matches!(next, Phase::Intro { .. }) && i.pipelines_left > 0 {
+            left.push(format!("{} pipelines", i.pipelines_left));
+        }
+        if left.is_empty() {
+            String::new()
+        } else {
+            format!("; NOT READY: {}", left.join(", "))
+        }
     }
 
     /// A short name of the state, for the check's log.
@@ -520,17 +559,53 @@ impl Check {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::loading::Loads;
+
+    /// Two world pieces to go.
+    const PIECES: Loads = Loads {
+        tiles: 0,
+        vehicles: false,
+        pieces: 2,
+        props: 0,
+    };
 
     const DT: f32 = 1.0 / 60.0;
 
     fn ready() -> Inputs {
         Inputs {
-            busy: false,
+            loads: Loads::default(),
             scripts: true,
             standing: true,
             placements: 1,
             pipelines_left: 0,
         }
+    }
+
+    #[test]
+    fn streaming_waits_for_the_world_up_to_the_cap() {
+        let streaming = State::Covered(Phase::Streaming {
+            ticks: 0,
+            secs: 0.0,
+        });
+        let busy = Inputs {
+            loads: PIECES,
+            ..ready()
+        };
+        let mut c = Cover {
+            state: streaming,
+            ..Cover::raise()
+        };
+        for _ in 0..STREAM_TICKS * 3 {
+            c.tick(busy, DT);
+        }
+        assert!(matches!(c.state, State::Covered(Phase::Streaming { .. })));
+        // The frames are counted already: the first quiet one ends it.
+        c.tick(ready(), DT);
+        assert_eq!(c.state, State::Covered(Phase::Settling));
+        c.state = streaming;
+        let line = c.tick(busy, STREAM_CAP + 1.0).unwrap_or_default();
+        assert!(line.contains("NOT READY: 2 world pieces"), "{line}");
+        assert_eq!(c.state, State::Covered(Phase::Settling));
     }
 
     /// Ticks until the phase is no longer `Loading`/`Streaming`, counting.
@@ -595,7 +670,7 @@ mod tests {
         run(&mut c, ready(), 6);
         c.tick(
             Inputs {
-                busy: true,
+                loads: PIECES,
                 ..ready()
             },
             DT,
@@ -700,11 +775,69 @@ mod tests {
     fn the_cap_lets_it_go() {
         let mut c = Cover::raise();
         let stuck = Inputs {
-            busy: true,
+            loads: PIECES,
             ..ready()
         };
         run(&mut c, stuck, ((CAP + 1.0) / DT) as u32);
         assert!(!c.holds_movies());
+    }
+
+    /// An intro that could not play: the line that takes the cover down
+    /// at the cap says what it went without; with all ready it says none.
+    #[test]
+    fn the_cover_down_after_a_skipped_intro_names_what_was_not_ready() {
+        let last = |i: Inputs| {
+            let mut c = Cover {
+                state: State::Covered(Phase::Intro { waited: 0.0 }),
+                placed: true,
+                ..Cover::raise()
+            };
+            assert!(c.movie_skipped(Skip::OpenError).is_some());
+            let mut said = None;
+            for _ in 0..((CAP + 1.0) / DT) as u32 {
+                said = c.tick(i, DT).or(said);
+            }
+            assert_eq!(c.state, State::Clear);
+            said.unwrap_or_default()
+        };
+        let line = last(Inputs {
+            standing: false,
+            pipelines_left: 3,
+            ..ready()
+        });
+        assert!(
+            line.contains("skipped intro")
+                && line.ends_with("; NOT READY: she does not stand, 3 pipelines"),
+            "{line}"
+        );
+        let line = last(ready());
+        assert!(
+            line.contains("skipped intro") && !line.contains("NOT READY"),
+            "{line}"
+        );
+    }
+
+    /// Past the cap even moves of hers without end do not keep it up, and
+    /// each step past it says what it went without.
+    #[test]
+    fn the_cap_holds_against_endless_moves() {
+        let mut c = Cover::raise();
+        let mut said = Vec::new();
+        for n in 0..((CAP + INTRO_WAIT + 2.0) / DT) as u32 {
+            let i = Inputs {
+                loads: PIECES,
+                standing: false,
+                placements: n,
+                pipelines_left: 3,
+                ..ready()
+            };
+            said.extend(c.tick(i, DT));
+        }
+        assert_eq!(c.state, State::Clear);
+        let all = said.join("\n");
+        for left in ["2 world pieces", "she does not stand", "3 pipelines"] {
+            assert!(all.contains(left), "{all}");
+        }
     }
 
     #[test]
