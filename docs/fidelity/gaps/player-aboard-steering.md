@@ -46,6 +46,9 @@ their own records. An AI's car is not, nor is a tank, a boat (its handler
 `crates/m2-engine/src/tuning.rs` (2), `steady_player_car` in
 `crates/m2-engine/src/physics.rs` (3), switched by
 `Physics::set_player_aboard` from her seat, a gunner's or passenger's too.
+Every vehicle is told each tick, before any AI drives (`tell_aboard`,
+`crates/m2-alpha/src/game.rs`), so one she leaves loses it at once, a
+pursuit's car too.
 
 A key asks for a full push, which neither (1) nor (2) lessens. What the PC
 game did with keys is unknown; (3) steadies the bike on keys as well.
@@ -72,17 +75,27 @@ turns.
 | full, 50 km/h | 57 | 96 | 54.6 | -4% |
 
 One second after letting go (full, 21 km/h): the original 11 deg/s, before 28,
-now 13. Lean on a full push: 18 and 20 degrees in the original, 19 and 21 now.
+now 13.
+
+| Push | Most wheel angle, deg: original / before / now | Most lean, deg: original / before / now |
+|---|---|---|
+| quarter, 21 km/h | 0.0 / 0.2 / 0.0 | 0 / 0 / 0 |
+| half, 21 km/h | 3.1 / 5.6 / 2.3 | 3 / 16 / 2 |
+| full, 21 km/h | 27.0 / 15.9 / 18.9 | 18 / 22 / 19 |
+| half, 50 km/h | 2.5 / 4.2 / 1.7 | 3 / 17 / 2 |
+| full, 50 km/h | 20.5 / 12.2 / 14.5 | 20 / 28 / 21 |
+
 Without the damping the full pushes come to 97 and 96; without the boost the
 one from 21 km/h comes to 42.
 
 ## Open
 
 - **The half push is still 17 to 22% low** in the headless ride. Not
-  explained: the stand-in's guessed values, or the original's low rate, given
-  to a whole degree and smoothed over a third of a second.
+  explained. Rounding the original's 9 to a whole degree covers at most 0.5
+  of the 1.5 to 2 deg/s; the stand-in's guessed values may hold the rest.
 - **The original's wheel angle** was reported as 27.0 and 20.5 degrees on the
-  full pushes against 18.9 and 14.5 now. The recorded curve fits the port's
+  full pushes against 18.9 and 14.5 now (the half pushes the same way). The
+  recorded curve fits the port's
   own easing, 1.4 times larger, about 1 / `SteerMaxAngle`: what was recorded
   looks to be the wheel's share of its lock, not radians. **Inferred.** If so
   the angles agree and the wheel never turned further.

@@ -8758,6 +8758,15 @@ impl Physics {
         }
     }
 
+    /// Whether a player's character rides a vehicle, as last told
+    /// ([`Physics::set_player_aboard`]).
+    pub fn player_aboard(&self, id: VehicleId) -> bool {
+        self.vehicles
+            .get(id.0)
+            .and_then(Option::as_ref)
+            .is_some_and(|v| v.player_aboard)
+    }
+
     /// Whether a car is on the AI handling ([`Physics::set_driver`]).
     pub fn ai_handling(&self, id: VehicleId) -> bool {
         self.vehicles
@@ -16480,8 +16489,8 @@ mod tests {
     /// original: 0x82189AC8's shaping and 0x8219D0B8's damping and boost.
     ///
     /// A full push comes within 15% of the original's turn. Half a push
-    /// comes to 7.0 and 7.5 of its 9 deg/s, more than 15% low; the original's
-    /// is rounded to a whole degree and what the stand-in lacks is not known
+    /// comes to 7.0 and 7.5 of its 9 deg/s, 17 to 22% low. Rounding the
+    /// original's to a whole degree can't explain that; the cause is not known
     /// (`docs/fidelity/gaps/player-aboard-steering.md`), so that is held to
     /// 25%. The pad's half push asks 0.2444 and its quarter push 0
     /// (`m2_alpha`'s `car_pad`).
