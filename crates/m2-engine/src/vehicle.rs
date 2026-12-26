@@ -1932,8 +1932,16 @@ impl VehicleSpec {
 
     /// Whether its turret's gun fires shells: a tank's, or one its
     /// template fires slower than [`CANNON_RATE`] (the Stryker's), not a
-    /// machine gun.
+    /// machine gun. Not a helicopter whose driver's seat has mounts of its
+    /// own: its slowest gun is its rocket pods, which leave their own
+    /// hardpoints as every mount does (inferred: the 360's HUD and trigger
+    /// take the weapon her seat names, 0x8228EAE8, 0x8242E7A0; that a
+    /// turret and a slow weapon make a cannon is the port's own rule).
     pub fn cannon(&self) -> bool {
+        let driver = m2_assets::name_hash("seat_driver");
+        if self.is_helicopter() && self.armed.iter().any(|m| m.seat == driver) {
+            return false;
+        }
         self.muzzle.is_some()
             && (self.kind == "tank"
                 || self

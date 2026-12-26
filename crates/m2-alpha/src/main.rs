@@ -11475,7 +11475,7 @@ fn describe_vehicle_fire(game: &Game) {
             game.combat.shells(),
             game.combat
                 .projectiles()
-                .filter(|(what, ..)| *what == combat::Flying::Rocket)
+                .filter(|(what, ..)| matches!(what, combat::Flying::Rocket(_)))
                 .count()
         ),
         // The game's own flash leaves none of the alpha's to place.
