@@ -1934,6 +1934,15 @@ impl<'a> Table<'a> {
         self.records.get(&id).map_or(&[], Vec::as_slice)
     }
 
+    /// The record template `id` has of a component an object holds one of
+    /// (`SeatParameters`, `EntranceParameters`): the last in the data. From
+    /// the 360 code: the layer reader (0x823E6AB8) hands each record to the
+    /// component's loader in file order, and the table's store
+    /// (0x823DB988) writes a second one for the same object over the first.
+    pub(crate) fn kept(&self, id: u32) -> Option<&'a [u8]> {
+        self.of_template(id).last().copied()
+    }
+
     /// Field `field`'s word in `record`, its bits if it is a bit field.
     pub(crate) fn word(&self, record: &[u8], field: u32) -> Option<u32> {
         let &(at, shift, width) = self.fields.get(&field)?;

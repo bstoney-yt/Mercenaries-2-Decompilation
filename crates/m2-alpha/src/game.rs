@@ -8997,7 +8997,11 @@ fn log_entry(
                 .map_or(String::new(), |f| format!(", slid over from {f:08x}")),
             b.stayed.map_or(String::new(), |w| format!(", stays: {w}"))
         ),
-        None => eprintln!("seat: the {}'s entrance gives her no seat", v.spec.label),
+        None => eprintln!(
+            "seat: the {}'s entrance gives her no seat: {}",
+            v.spec.label,
+            crate::ride::no_seat(crate::ride::Ride::of(v), entrance)
+        ),
     }
     let her = at.inverse().transform_point3(player.character.position);
     let Some(e) = entrance else {
