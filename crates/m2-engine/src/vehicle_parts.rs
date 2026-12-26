@@ -99,6 +99,37 @@ pub fn read(db: &Layer<'_>) -> HashMap<u32, Vec<Exhaust>> {
         .collect()
 }
 
+/// A `VehiclePart` record of any type, for the log of what a script turns
+/// on or off with `Vehicle.SetParts`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Part {
+    /// Its `VehiclePartType` (3 `LightFront`, 4 `SpinnyThing`).
+    pub kind: u32,
+    /// The model's node it names, by name hash (0: none).
+    pub node: u32,
+    /// The effect template it names, by name hash (0: none).
+    pub effect: u32,
+}
+
+/// The parts of each template with an `Alarm` (the alarm towers), by
+/// template id.
+pub fn alarm_parts(db: &Layer<'_>) -> HashMap<u32, Vec<Part>> {
+    let t = Table::new(db, "VehiclePart");
+    Table::new(db, "Alarm")
+        .templates()
+        .map(|id| {
+            let parts = t.of_template(id).iter().filter_map(|r| {
+                Some(Part {
+                    kind: t.word(r, TYPE)?,
+                    node: t.word(r, NODE).unwrap_or(0),
+                    effect: t.word(r, EFFECT).unwrap_or(0),
+                })
+            });
+            (id, parts.collect())
+        })
+        .collect()
+}
+
 /// An emitter whose particles are drawn as a model.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ModelEmitter {

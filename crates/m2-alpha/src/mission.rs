@@ -1589,6 +1589,8 @@ pub struct MissionLink {
     /// cue)`: her C4's `wpn_bomb_timer_01_armed`), whether each is to stop
     /// instead, and where the object is ([`Self::take_object_sounds`]).
     object_sounds: Vec<(u32, String, bool, Vec3)>,
+    /// Alarms raised, for the log ([`crate::alarm_log`]).
+    alarms_raised: Vec<crate::alarm_log::AlarmRaised>,
     /// `--object-sound-check` ([`ObjectSoundCheck`]).
     object_sound_check: Option<ObjectSoundCheck>,
     /// Sound category fades and pitches the scripts asked for.
@@ -1825,6 +1827,7 @@ impl MissionLink {
             sounds: Vec::new(),
             mine_check: None,
             object_sounds: Vec::new(),
+            alarms_raised: Vec::new(),
             object_sound_check: None,
             fades: Vec::new(),
             music: None,
@@ -5357,6 +5360,11 @@ impl MissionLink {
                 }
             }
             let commands = mission.take_commands();
+            let raised = mission.world().borrow_mut().alarms.take_raised();
+            for tower in raised {
+                let r = alarm_raised(game, mission, &self.prop_nodes, tower, &commands);
+                self.alarms_raised.push(r);
+            }
             if let Some(h) = &mut self.hijack
                 && !h.follow(game, mission, &commands)
             {
@@ -5984,6 +5992,11 @@ impl MissionLink {
     /// object, the cue, whether it is to stop, and where the object is.
     pub fn take_object_sounds(&mut self) -> Vec<(u32, String, bool, Vec3)> {
         std::mem::take(&mut self.object_sounds)
+    }
+
+    /// The alarms raised since last asked, for the log.
+    pub fn take_alarms_raised(&mut self) -> Vec<crate::alarm_log::AlarmRaised> {
+        std::mem::take(&mut self.alarms_raised)
     }
 
     /// Where object `guid` of the scripts' world is now.
@@ -12937,6 +12950,53 @@ fn alarm_towers(
     }
     out.sort_by_key(|t| t.guid);
     out
+}
+
+/// Lamps the layers place this near a tower are told in its line, metres
+/// (invented).
+const LAMPS_BY: f32 = 15.0;
+
+/// What the log tells of `tower`'s alarm, raised in the step that asked for
+/// `commands` ([`crate::alarm_log`]).
+fn alarm_raised(
+    game: &Game,
+    mission: &m2_game::mission::Mission,
+    nodes: &HashMap<u32, Vec<(u32, m2_math::glam::Mat4)>>,
+    tower: u32,
+    commands: &[Command],
+) -> crate::alarm_log::AlarmRaised {
+    let (name, at) = {
+        let w = mission.world().borrow();
+        w.objects.get(&tower).map_or_else(
+            || ("(gone)".to_owned(), Vec3::ZERO),
+            |o| (o.name.clone(), Vec3::from_array(*o.position)),
+        )
+    };
+    let props = &game.scene.props;
+    let index = game.scene.world.as_ref().map(|w| &w.index);
+    let parts = props
+        .template_of(tower)
+        .and_then(|t| index?.template_db.alarm_parts.get(&t));
+    let hidden = props.hidden_now(tower).unwrap_or_default();
+    let known = props.placed(tower).and_then(|(model, _)| nodes.get(&model));
+    let node = |name: u32| {
+        let i = known?.iter().position(|n| n.0 == name)?;
+        Some(hidden.get(i).copied().unwrap_or(false))
+    };
+    let lamps = index.map_or(0, |i| {
+        let people = &game.scene.people;
+        i.lamps
+            .iter()
+            .filter(|l| l.at.distance(at) <= LAMPS_BY && people.layer_in(l.layer))
+            .count()
+    });
+    crate::alarm_log::AlarmRaised {
+        tower,
+        name,
+        at,
+        cues: crate::alarm_log::cues(tower, commands),
+        lights: crate::alarm_log::lights(tower, commands, parts.map(Vec::as_slice), node, lamps),
+    }
 }
 
 /// Where the scripts' character `guid` stands for a camera shot: the
