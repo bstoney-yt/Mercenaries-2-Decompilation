@@ -2041,6 +2041,13 @@ impl Mission {
         self.world.borrow_mut().hijack.set_hardpoint(guid, name, at);
     }
 
+    /// The way that hardpoint faces (radians, as an object's yaw), for
+    /// what the scripts put on it (`Object.SetTransformToObject`).
+    pub fn set_hardpoint_yaw(&mut self, guid: u32, name: u32, yaw: Option<f32>) {
+        let mut w = self.world.borrow_mut();
+        w.hijack.set_hardpoint_yaw(guid, name, yaw);
+    }
+
     /// `guid`'s mass as its physics reports it, kg (`Object.GetMass`),
     /// or `None` once it has none.
     pub fn set_mass(&mut self, guid: u32, mass: Option<f32>) {

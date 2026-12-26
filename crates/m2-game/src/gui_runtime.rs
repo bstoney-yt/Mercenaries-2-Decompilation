@@ -908,6 +908,12 @@ impl Screen {
                     .map(|a| {
                         let mut sub = vec![TextSpan::default()];
                         self.expand(a, &mut sub, depth + 1);
+                        // A picture is no text: its word stays as written,
+                        // for the filled text's own reading below
+                        // (`[Tutorial.VehicleDisguise.Key1:[flagvz]]`).
+                        if sub.iter().any(|s| s.icon.is_some()) {
+                            return (*a).to_owned();
+                        }
                         sub.into_iter().map(|s| s.text).collect()
                     })
                     .collect();
@@ -1485,6 +1491,17 @@ pub fn pad_picture(word: &str) -> Option<&'static str> {
         "dpad right" => "button_dpad_right",
         _ => return None,
     })
+}
+
+/// Whether `word` is a token the text draw shows as a picture: a flag, an
+/// objective icon or a button.
+pub(crate) fn is_picture(word: &str) -> bool {
+    is_plain_picture(word) || pad_picture(word).is_some() || button_glyph(word).is_some()
+}
+
+/// Whether `word` is a flag or an objective icon, which stand for no key.
+pub(crate) fn is_plain_picture(word: &str) -> bool {
+    inline_icon(word).is_some()
 }
 
 /// The texture an inline icon word stands for (`MrxUtil.tInlineIcons`:
@@ -3699,6 +3716,46 @@ mod tests {
             "{spans:?}"
         );
         assert_eq!(s.display_text("Faction: [flagpmc] PMC"), "Faction:  PMC");
+    }
+
+    /// Issue 1748: a flag given as a text's argument was dropped with
+    /// everything of it that was no text ("Disguised as .").
+    #[test]
+    fn a_picture_given_as_an_argument_stays_a_picture() {
+        let mut s = Screen::default();
+        let mut strings = StringTable::default();
+        for (id, text) in [
+            ("T.Key", "[green]Disguised as %s."),
+            ("T.Two", "%s and %s"),
+            ("T.Name", "VZ"),
+        ] {
+            strings
+                .strings
+                .insert(m2_assets::name_hash(id), text.to_owned());
+        }
+        s.set_strings(strings);
+        let spans = s.spans("[T.Key:[flagvz]]");
+        let parts: Vec<_> = spans
+            .iter()
+            .map(|p| (p.text.as_str(), p.icon.as_deref()))
+            .collect();
+        assert_eq!(
+            parts,
+            [
+                ("Disguised as ", None),
+                ("", Some("HUD_faction_VZ")),
+                (".", None)
+            ]
+        );
+        let green = colour_name("green");
+        assert!(spans.iter().all(|p| p.colour == green), "{spans:?}");
+        // Text arguments are filled in as before, beside a picture too.
+        assert_eq!(s.display_text("[T.Key:[T.Name]]"), "Disguised as VZ.");
+        assert_eq!(s.display_text("[T.Two:[T.Name]:4]"), "VZ and 4");
+        let spans = s.spans("[T.Two:[flagvz] [T.Name]:[flagoil]]");
+        let icons: Vec<_> = spans.iter().filter_map(|p| p.icon.as_deref()).collect();
+        assert_eq!(icons, ["HUD_faction_VZ", "HUD_faction_OC"]);
+        assert_eq!(s.display_text("[T.Two:[flagvz] [T.Name]:4]"), " VZ and 4");
     }
 
     #[test]
