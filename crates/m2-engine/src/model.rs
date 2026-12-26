@@ -1050,13 +1050,14 @@ impl MaterialCache {
         self.translucent.contains(&id)
     }
 
+    /// What material `id` draws with.
+    pub fn desc(&self, id: MaterialId) -> Option<&MaterialDesc> {
+        self.defined.iter().rev().find(|d| d.0 == id).map(|d| &d.1)
+    }
+
     /// Whether `id` is neither blended nor cut out.
     pub fn is_opaque(&self, id: MaterialId) -> bool {
-        self.defined
-            .iter()
-            .rev()
-            .find(|d| d.0 == id)
-            .is_some_and(|d| d.1.blend == BlendMode::Opaque)
+        self.desc(id).is_some_and(|d| d.blend == BlendMode::Opaque)
     }
 
     /// Redefines every material, and defines later ones, drawing both faces
@@ -2649,6 +2650,10 @@ pub struct GpuModel {
     /// Its beam materials shine whatever the hour
     /// ([`DrawCall::beams_lit`]): a marker model's.
     pub beams_lit: bool,
+    /// Its blended surfaces blend on display values
+    /// ([`display_blend`](m2_render::SurfaceOverride::display_blend)): a
+    /// marker model's.
+    pub display_blend: bool,
     /// Its buffers and material holds are given back while its object
     /// sleeps ([`unload`](Self::unload)); everything else is kept.
     unloaded: bool,
@@ -2879,6 +2884,7 @@ impl GpuModel {
             surfaces: Default::default(),
             tint: [1.0; 4],
             beams_lit: false,
+            display_blend: false,
             hash: cpu.hash,
             pieces,
             bounds: cpu.bounds,
@@ -3357,12 +3363,15 @@ impl GpuModel {
                     tint: self.tint,
                     beams_lit: self.beams_lit,
                     moved: false,
-                    surface: self
-                        .surfaces
-                        .borrow()
-                        .iter()
-                        .find(|(m, _)| *m == material)
-                        .map_or(m2_render::SurfaceOverride::NONE, |s| s.1),
+                    surface: m2_render::SurfaceOverride {
+                        display_blend: self.display_blend,
+                        ..self
+                            .surfaces
+                            .borrow()
+                            .iter()
+                            .find(|(m, _)| *m == material)
+                            .map_or(m2_render::SurfaceOverride::NONE, |s| s.1)
+                    },
                 },
                 layer: Layer::WORLD,
                 translucent,
@@ -3370,6 +3379,13 @@ impl GpuModel {
                 user: 0,
             });
         }
+    }
+
+    /// What each of its records' materials draws with, in the order of
+    /// [`CpuModel::materials`].
+    pub fn material_descs(&self, materials: &MaterialCache) -> Vec<Option<MaterialDesc>> {
+        let ids = self.material_ids.iter();
+        ids.map(|&id| materials.desc(id).copied()).collect()
     }
 
     /// Draws its materials named in `by_name` (material name hash) with
