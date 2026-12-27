@@ -76,14 +76,18 @@ fn cars() -> [(&'static str, VehicleSpec); 3] {
     ]
 }
 
-/// How two cars meet: their speeds (m/s), whether both hold the throttle
-/// wide open, how far the second is off line (m), how far it is turned from
-/// the first and how far its nose is up (degrees).
+/// How two cars meet, seen from the first's facing: their speeds (m/s) at
+/// contact and the courses they hold them on (degrees), whether both hold the
+/// throttle wide open from the start (as in the original's hits), where the
+/// second is to the side (m) and how far ahead some 0.15 s before contact,
+/// how far it is turned and how far its nose is up (degrees).
 #[derive(Clone, Copy, Debug)]
 struct Way {
     speeds: [f32; 2],
+    courses: [f32; 2],
     held: bool,
     aside: f32,
+    ahead: f32,
     turn: f32,
     nose: f32,
 }
@@ -92,15 +96,75 @@ struct Way {
 fn square(v: f32, held: bool) -> Way {
     Way {
         speeds: [v / 2.0; 2],
+        courses: [0.0, 180.0],
         held,
         aside: 0.0,
+        ahead: 15.0,
         turn: 180.0,
         nose: 0.0,
     }
 }
 
-/// A flat floor and the two cars on it, settled and set going.
-fn sent(spec: &VehicleSpec, way: Way, start: usize, off: bool) -> (Physics, [VehicleId; 2]) {
+/// One of the original's hits off line: the cars `aside` and `ahead` of each
+/// other the step before they touched, taken back 0.15 s along their courses.
+fn measured(speeds: [f32; 2], courses: [f32; 2], at: [f32; 2], turn: f32, held: bool) -> Way {
+    let back = |i: usize| course(courses[i]) * speeds[i] * 0.15;
+    let from = Vec3::new(at[0], 0.0, at[1]) + back(0) - back(1);
+    Way {
+        speeds,
+        courses,
+        held,
+        aside: from.x,
+        ahead: from.z,
+        turn,
+        nose: 0.0,
+    }
+}
+
+/// The original's five level hits off line, all traffic cars: closing speed
+/// (m/s), how far off line (m), how high one rose (m), and how they met.
+fn off_line() -> [(f32, f32, f32, Way); 5] {
+    [
+        (
+            9.8,
+            2.05,
+            0.04,
+            measured([11.1, 7.8], [0.0, 133.6], [2.05, 2.73], 127.1, false),
+        ),
+        (
+            22.0,
+            1.92,
+            0.15,
+            measured([11.4, 11.7], [-2.8, 170.9], [-1.92, 4.54], 172.3, false),
+        ),
+        (
+            31.6,
+            1.77,
+            0.21,
+            measured([15.9, 16.5], [-5.9, 150.8], [-1.77, 4.26], 146.4, false),
+        ),
+        (
+            31.5,
+            2.84,
+            0.33,
+            measured([16.5, 16.7], [-5.4, 153.5], [-2.84, 4.67], 149.9, false),
+        ),
+        (
+            31.0,
+            2.96,
+            0.79,
+            measured([16.1, 17.7], [10.1, -148.1], [2.96, 3.25], -147.3, true),
+        ),
+    ]
+}
+
+/// The way of this many degrees from the first car's facing.
+fn course(degrees: f32) -> Vec3 {
+    Quat::from_rotation_y(degrees.to_radians()) * Vec3::Z
+}
+
+/// A flat floor and the two cars on it, settled.
+fn placed(spec: &VehicleSpec, way: Way, start: usize, off: bool) -> (Physics, [VehicleId; 2]) {
     let mut p = Physics::new();
     p.head_ons.off = off;
     let h = 800.0;
@@ -110,7 +174,7 @@ fn sent(spec: &VehicleSpec, way: Way, start: usize, off: bool) -> (Physics, [Veh
     let on = start as f32 * way.speeds.iter().sum::<f32>() * DT / STARTS as f32;
     let turn = way.turn.to_radians();
     let a = p.add_vehicle(spec, Vec3::new(0.0, 0.1, 0.0), 0.0);
-    let b = p.add_vehicle(spec, Vec3::new(way.aside, 0.1, 15.0 + on), turn);
+    let b = p.add_vehicle(spec, Vec3::new(way.aside, 0.1, way.ahead + on), turn);
     for _ in 0..90 {
         p.step(DT);
     }
@@ -128,42 +192,58 @@ fn sent(spec: &VehicleSpec, way: Way, start: usize, off: bool) -> (Physics, [Veh
             q * Quat::from_rotation_x(-up),
         );
     }
-    p.set_vehicle_velocity(a, Vec3::Z * way.speeds[0]);
-    let ahead = Quat::from_rotation_y(turn) * Vec3::Z;
-    p.set_vehicle_velocity(b, ahead * way.speeds[1]);
     (p, [a, b])
+}
+
+/// A step of the two cars before they touch: kept to their speeds and courses,
+/// so that they meet at them, throttle held or not.
+fn step_together(p: &mut Physics, ids: [VehicleId; 2], way: Way) {
+    for (i, id) in ids.into_iter().enumerate() {
+        let fall = p.vehicle_velocity(id).y;
+        let on = course(way.courses[i]) * way.speeds[i];
+        p.set_vehicle_velocity(id, on.with_y(fall));
+    }
+    step_on(p, ids, way);
+}
+
+/// A step of the two cars, the throttle held or not.
+fn step_on(p: &mut Physics, ids: [VehicleId; 2], way: Way) {
+    let go = VehicleControls {
+        throttle: if way.held { 1.0 } else { 0.0 },
+        ..Default::default()
+    };
+    for id in ids {
+        p.drive(id, go);
+    }
+    p.step(DT);
 }
 
 /// The most either car rose (m) in the 4 s after they touched, from where it
 /// was the step before.
 fn rise(spec: &VehicleSpec, way: Way, start: usize, off: bool) -> f32 {
-    let (mut p, ids) = sent(spec, way, start, off);
+    let (mut p, ids) = placed(spec, way, start, off);
     let heights = |p: &Physics| ids.map(|id| p.vehicle_transform(id).unwrap().w_axis.y);
-    let (mut before, mut rose, mut left) = (heights(&p), 0.0f32, None);
-    for _ in 0..500 {
-        for id in ids {
-            let throttle = if way.held { 1.0 } else { 0.0 };
-            p.drive(
-                id,
-                VehicleControls {
-                    throttle,
-                    ..Default::default()
-                },
-            );
+    for _ in 0..200 {
+        let before = heights(&p);
+        step_together(&mut p, ids, way);
+        if p.vehicle_bumps(ids[0]).is_empty() {
+            continue;
         }
-        p.step(DT);
-        let now = heights(&p);
-        if left.is_none() && !p.vehicle_bumps(ids[0]).is_empty() {
-            left = Some(240);
+        // They met at the speed asked for, not at one the throttle or the
+        // tyres made of it on the way.
+        let [a, b] = ids.map(|id| p.vehicle_velocity_before(id).with_y(0.0));
+        let want = [0, 1].map(|i| course(way.courses[i]) * way.speeds[i]);
+        assert!(
+            (a - b).distance(want[0] - want[1]) < 0.5,
+            "{way:?}: {a} {b}"
+        );
+        let mut rose = 0.0f32;
+        for _ in 0..240 {
+            let now = heights(&p);
+            rose = rose.max(now[0] - before[0]).max(now[1] - before[1]);
+            step_on(&mut p, ids, way);
         }
-        match &mut left {
-            None => before = now,
-            Some(0) => return rose,
-            Some(n) => {
-                *n -= 1;
-                rose = rose.max(now[0] - before[0]).max(now[1] - before[1]);
-            }
-        }
+        return rose;
     }
     panic!("they never met: {way:?} from {start}");
 }
@@ -219,9 +299,15 @@ fn level_square_hits_up_to_37_stay_down_with_the_throttles_held() {
     stay_under(1.0, &[18.0, 25.0, 35.0, 37.0].map(|v| square(v, true)));
 }
 
-// The original's rose 0.04 to 0.79 m.
+// The original's rose 0.04 to 0.79 m, 1.8 to 3 m off line and at an angle.
 #[test]
-fn hits_off_line_up_to_37_stay_down() {
+fn the_originals_hits_off_line_stay_down() {
+    stay_under(1.0, &off_line().map(|(.., way)| way));
+}
+
+// Not measured in the original: nearer to square than its hits off line.
+#[test]
+fn hits_a_little_off_line_up_to_37_stay_down() {
     let ways = [18.0, 35.0].map(|v| {
         [0.4, 0.9, 1.6].map(|aside| Way {
             aside,
@@ -231,30 +317,44 @@ fn hits_off_line_up_to_37_stay_down() {
     stay_under(1.0, ways.as_flattened());
 }
 
-// The original's were all thrown from 45 m/s: 4 to 26 m.
+// The original's were all thrown from 45 m/s: 4 to 26 m. The port's are as
+// often and as high as before the rule and the wheels, to the last bit.
 #[test]
-fn hits_at_49_and_69_still_throw_a_car() {
+fn hits_from_45_throw_a_car_as_they_did() {
     let cars = cars();
-    let (_, sloped) = &cars[2];
-    let ways = [
-        square(49.0, false),
-        square(49.0, true),
-        square(69.0, false),
-        square(69.0, true),
-    ];
-    for (r, way) in rises(&ways.map(|w| (sloped, w, false))).iter().zip(ways) {
-        assert!(r[STARTS - 1] > 10.0, "{way:?}: {r:?}");
+    let ways = [45.0, 49.0, 69.0].map(|v| {
+        let aside = Way {
+            aside: 0.9,
+            ..square(v, false)
+        };
+        [square(v, false), square(v, true), aside]
+    });
+    let ways = ways.as_flattened();
+    let mut hits = Vec::new();
+    for (_, spec) in &cars {
+        for &way in ways {
+            hits.extend([(spec, way, false), (spec, way, true)]);
+        }
+    }
+    let rises = rises(&hits);
+    for (pair, hit) in rises.chunks(2).zip(hits.chunks(2)) {
+        assert_eq!(pair[0], pair[1], "{:?}", hit[0].1);
+    }
+    // The low nose, which stands for the traffic cars measured, and the sloped
+    // hull each throw one.
+    for (r, hit) in rises.iter().zip(&hits).skip(ways.len() * 2) {
+        assert!(r[STARTS - 1] > 1.0, "{:?}: {r:?}", hit.1);
     }
 }
 
-// Coasting, neither the rule nor the wheels change a hit too fast for it, nor
-// one with a nose up or into a parked car at 35: the same to the last bit.
+// Coasting, neither the rule nor the wheels change a hit with a nose up or into a parked car at 35: the same to the last bit.
 #[test]
-fn faster_hits_noses_up_and_rams_are_as_they_were() {
+fn noses_up_and_rams_are_as_they_were() {
     let cars = cars();
     let parked = |turn| Way {
         speeds: [35.0, 0.0],
         turn,
+        courses: [0.0; 2],
         ..square(0.0, false)
     };
     let nose = |nose| Way {
@@ -264,6 +364,7 @@ fn faster_hits_noses_up_and_rams_are_as_they_were() {
     let overtaken = Way {
         speeds: [35.0, 10.0],
         turn: 0.0,
+        courses: [0.0; 2],
         ..square(0.0, false)
     };
     let ways = [nose(8.0), nose(16.0), parked(180.0), parked(0.0), overtaken];
@@ -288,23 +389,36 @@ fn faster_hits_noses_up_and_rams_are_as_they_were() {
 fn only_two_level_cars_driving_at_each_other_meet_head_on() {
     let (_, spec) = &cars()[0];
     let marked = |way: Way| {
-        let (mut p, _) = sent(spec, way, 0, false);
-        (0..90).any(|_| {
-            p.step(DT);
-            !p.head_ons.pairs.is_empty()
-        })
+        let (mut p, ids) = placed(spec, way, 0, false);
+        let mut how = None;
+        for _ in 0..60 {
+            step_together(&mut p, ids, way);
+            how = how.or(p.head_ons.pairs.values().next().map(|h| h.0));
+            if !p.vehicle_bumps(ids[0]).is_empty() {
+                break;
+            }
+        }
+        how
     };
-    assert!(marked(square(35.0, false)));
-    assert!(!marked(square(49.0, false)), "too fast");
-    assert!(!marked(square(9.0, false)), "too slow");
+    assert_eq!(marked(square(35.0, false)), Some(HeadOn::Level));
+    assert_eq!(marked(square(49.0, false)), Some(HeadOn::Fast));
+    assert_eq!(marked(square(9.0, false)), None, "too slow");
     let way = square(35.0, false);
-    assert!(!marked(Way { nose: 8.0, ..way }), "a nose up");
-    assert!(!marked(Way { turn: 90.0, ..way }), "across");
+    assert_eq!(marked(Way { nose: 8.0, ..way }), None, "a nose up");
+    assert_eq!(
+        marked(Way {
+            courses: [0.0, 90.0],
+            turn: 90.0,
+            ..way
+        }),
+        None,
+        "across"
+    );
     let parked = Way {
         speeds: [35.0, 0.0],
         ..way
     };
-    assert!(!marked(parked), "a parked car");
+    assert_eq!(marked(parked), None, "a parked car");
 }
 
 // Two cars a lane apart, one over a ridge: as without the rule.
@@ -316,7 +430,7 @@ fn a_ridge_is_driven_over_as_it_was_beside_an_oncoming_car() {
             aside: 4.0,
             ..square(36.0, false)
         };
-        let (mut p, ids) = sent(spec, way, 0, off);
+        let (mut p, ids) = placed(spec, way, 0, off);
         let v = [(0.0, 8.0), (0.5, 11.0), (0.0, 14.0)];
         let v: Vec<Vec3> = (v.iter())
             .flat_map(|&(y, z)| [-1.8, 1.8].map(|x| Vec3::new(x, y, z)))
@@ -326,7 +440,7 @@ fn a_ridge_is_driven_over_as_it_was_beside_an_oncoming_car() {
         p.add_static(StaticKey::Cell(2), &ridge, Vec3::ZERO, Quat::IDENTITY);
         let mut path = Vec::new();
         for _ in 0..120 {
-            p.step(DT);
+            step_together(&mut p, ids, way);
             path.push(ids.map(|id| p.vehicle_transform(id).unwrap()));
         }
         path
@@ -343,9 +457,10 @@ fn a_ridge_is_driven_over_as_it_was_beside_an_oncoming_car() {
 fn a_head_on_is_felt_at_its_closing_speed() {
     for (name, spec) in &cars() {
         for start in 0..STARTS {
-            let (mut p, [a, b]) = sent(spec, square(35.0, false), start, false);
+            let way = square(35.0, false);
+            let (mut p, [a, b]) = placed(spec, way, start, false);
             let felt = (0..90).find_map(|_| {
-                p.step(DT);
+                step_together(&mut p, [a, b], way);
                 let (_, _, normal) = *p.vehicle_bumps(a).first()?;
                 let closing = p.vehicle_velocity_before(a) - p.vehicle_velocity_before(b);
                 Some(closing.dot(normal).abs())
@@ -362,7 +477,7 @@ fn a_head_on_is_felt_at_its_closing_speed() {
 fn a_wheel_inside_another_car_does_not_stand_on_it() {
     let (_, spec) = &cars()[0];
     let up = |off: bool| {
-        let (mut p, [a, b]) = sent(spec, square(0.0, false), 0, off);
+        let (mut p, [a, b]) = placed(spec, square(0.0, false), 0, off);
         // Its left wheels 0.2 m into the other's side.
         let at = p.vehicle_transform(b).unwrap().w_axis;
         let wheel = (spec.wheels.iter()).fold(0.0f32, |x, w| x.max(w.centre.x.abs()));
@@ -412,19 +527,51 @@ fn cars_push_level_unless_one_is_on_top() {
     assert_eq!(level_push(Vec3::Y, Vec3::new(0.0, 0.6, 0.2), Vec3::Y), None);
 }
 
-/// The port's side of the table in docs/fidelity/gaps/head-on-crashes.md:
+/// The port's side of the tables in docs/fidelity/gaps/head-on-crashes.md:
 /// for each hit, without the fix and with it, the starts of twelve that lift
 /// a car over 1 m, the middle rise and the most.
 #[test]
 #[ignore = "prints a table"]
 fn table() {
     let cars = cars();
+    let [jeep, traffic, _] = &cars;
     let mut hits = Vec::new();
+    // Each level hit measured in the original, by its own pair.
+    for (held, speeds) in [
+        (
+            false,
+            &[16.4, 17.8, 32.9, 34.1, 45.4, 49.0, 68.7, 68.9, 69.1][..],
+        ),
+        (true, &[31.3, 34.2, 35.8]),
+    ] {
+        for &v in speeds {
+            let name = format!("original's traffic {v} held {held}");
+            hits.push((name, &traffic.1, square(v, held)));
+        }
+    }
+    for (held, speeds) in [(false, &[20.3, 24.8, 34.3, 35.1][..]), (true, &[36.5])] {
+        for &v in speeds {
+            let name = format!("original's jeeps {v} held {held}");
+            hits.push((name, &jeep.1, square(v, held)));
+        }
+    }
+    for (v, held, nose) in [(36.0, true, 8.0), (35.3, false, 16.0)] {
+        let way = Way {
+            nose,
+            ..square(v, held)
+        };
+        hits.push((format!("original's jeeps {v} nose {nose} up"), &jeep.1, way));
+    }
+    for (v, aside, _, way) in off_line() {
+        let name = format!("original's traffic {v}, {aside} m aside");
+        hits.push((name, &traffic.1, way));
+    }
     for (name, spec) in &cars {
         for v in [18.0, 25.0, 35.0, 37.0, 41.0, 45.0, 49.0, 69.0] {
             let way = square(v, false);
-            let into = |turn| Way {
+            let into = |turn: f32| Way {
                 speeds: [v, 0.0],
+                courses: [0.0, turn],
                 turn,
                 ..way
             };

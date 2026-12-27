@@ -238,7 +238,7 @@ impl r::PhysicsHooks for HavokFriction<'_> {
         // Two cars that met head on: the way from the first's to the
         // second's, and up from the ground they stand on.
         let head_on = (context.rigid_body1.zip(context.rigid_body2))
-            .filter(|&(x, y)| self.head_ons.pair(x, y))
+            .filter(|&(x, y)| self.head_ons.meet(x, y, HeadOn::Level))
             .and_then(|(x, y)| {
                 let (x, y) = (context.bodies.get(x)?, context.bodies.get(y)?);
                 let way = vec3(y.center_of_mass() - x.center_of_mass());
@@ -3640,11 +3640,20 @@ const GROUND_LEAN: f32 = std::f32::consts::FRAC_1_SQRT_2;
 /// to be levelled: past it one is on top of the other. Invented.
 const HEAD_ON_LEVEL_WITHIN: f32 = 1.0;
 
-/// The pairs of cars meeting head on, level ([`Physics::watch_head_ons`]).
+/// How two cars meet head on ([`Physics::watch_head_ons`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HeadOn {
+    /// Level and under [`HEAD_ON_THROWS`]: they push each other level.
+    Level,
+    /// At [`HEAD_ON_THROWS`] or over: left to the solver.
+    Fast,
+}
+
+/// The pairs of cars meeting head on ([`Physics::watch_head_ons`]).
 #[derive(Default)]
 struct HeadOns {
-    /// By chassis body, both ways round, and whether they have met.
-    pairs: HashMap<(r::RigidBodyHandle, r::RigidBodyHandle), bool>,
+    /// By chassis body, both ways round: how, and whether they have met.
+    pairs: HashMap<(r::RigidBodyHandle, r::RigidBodyHandle), (HeadOn, bool)>,
     /// Without the rule and [`hulls_around_wheels`], for a test to compare
     /// with.
     #[cfg(test)]
@@ -3652,8 +3661,8 @@ struct HeadOns {
 }
 
 impl HeadOns {
-    fn pair(&self, a: r::RigidBodyHandle, b: r::RigidBodyHandle) -> bool {
-        self.pairs.contains_key(&(a, b))
+    fn meet(&self, a: r::RigidBodyHandle, b: r::RigidBodyHandle, how: HeadOn) -> bool {
+        self.pairs.get(&(a, b)).is_some_and(|&(h, _)| h == how)
     }
 }
 
@@ -5067,8 +5076,8 @@ fn ground<'a>() -> r::QueryFilter<'a> {
     ))
 }
 
-/// The hulls of other vehicles (bodies in `chassis`) that the start of one
-/// of `car`'s wheel rays is inside. Its wheels don't stand on them.
+/// The hulls of other vehicles (bodies that are `vehicle`) that the start of
+/// one of `car`'s wheel rays is inside. Its wheels don't stand on them.
 ///
 /// From the 360 code: a wheel's ray (0x8219F2D0) is cast against other cars
 /// too (its layer 26 meets their 8, 9 and 11, table 0x82164A58), but the cast
@@ -5078,22 +5087,24 @@ fn ground<'a>() -> r::QueryFilter<'a> {
 /// were pushed 2 to 3 m off the ground.
 ///
 /// Approximated: a hull around one wheel's start is left out for all of the
-/// car's wheels, as Rapier casts them with one filter.
+/// car's wheels, as Rapier casts them with one filter. Invented: two cars that
+/// met head on too fast for the level push ([`HeadOn::Fast`]) still stand on
+/// each other so. The original threw a car in every such hit and the port's
+/// solver only in some, fewer without this push.
 fn hulls_around_wheels(
     w: &r::PhysicsWorld,
     car: &DynamicRayCastVehicleController,
-    chassis: &[r::RigidBodyHandle],
+    vehicle: impl Fn(r::RigidBodyHandle) -> bool,
 ) -> Vec<r::ColliderHandle> {
     let Some(pose) = w.bodies.get(car.chassis).map(|b| *b.position()) else {
         return Vec::new();
     };
-    let vehicle =
-        |_: r::ColliderHandle, c: &r::Collider| c.parent().is_some_and(|b| chassis.contains(&b));
+    let theirs = |_: r::ColliderHandle, c: &r::Collider| c.parent().is_some_and(&vehicle);
     let queries = w.broad_phase.as_query_pipeline(
         w.narrow_phase.query_dispatcher(),
         &w.bodies,
         &w.colliders,
-        ground().exclude_rigid_body(car.chassis).predicate(&vehicle),
+        ground().exclude_rigid_body(car.chassis).predicate(&theirs),
     );
     let starts = (car.wheels().iter()).map(|x| pose * x.chassis_connection_point_cs);
     let mut around: Vec<_> = starts
@@ -5936,7 +5947,10 @@ impl Physics {
                 let still = rest.step(vec3(b.center_of_mass()), now);
                 rest_hand_off(b, still);
             }
-            let around = hulls_around_wheels(w, &v.controller, &chassis);
+            let me = v.controller.chassis;
+            let around = hulls_around_wheels(w, &v.controller, |b| {
+                chassis.contains(&b) && !self.head_ons.meet(me, b, HeadOn::Fast)
+            });
             let outside = |h: r::ColliderHandle, _: &r::Collider| !around.contains(&h);
             let filter = ground()
                 .exclude_rigid_body(v.controller.chassis)
@@ -6291,8 +6305,9 @@ impl Physics {
         }
     }
 
-    /// Finds the cars about to meet head on, level: until they part
-    /// ([`HEAD_ON_REACH`]) they push each other level ([`level_push`]).
+    /// Finds the cars about to meet head on. Until they part
+    /// ([`HEAD_ON_REACH`]) those that met level push each other level
+    /// ([`level_push`]).
     ///
     /// Approximated, from hits measured in the original (Xenia, 2026-12-26,
     /// docs/fidelity/gaps/head-on-crashes.md): two cars level on four wheels
@@ -6302,12 +6317,12 @@ impl Physics {
     /// at 35 m/s. (What lifted cars that drove on into each other afterwards
     /// was their wheels: [`hulls_around_wheels`].)
     ///
-    /// Left to the solver as they were: faster hits ([`HEAD_ON_THROWS`]) and
-    /// cars nose-up, which are thrown in the original too; and cars with a
-    /// wheel off the ground, and rams of standing or slow cars, from behind and
-    /// in the side, which weren't measured. How the
-    /// original's Havok comes to this is not read, so the rule itself is
-    /// invented.
+    /// Left to the solver as they were: faster hits ([`HEAD_ON_THROWS`], marked
+    /// so that their wheels are left alone too) and cars nose-up, which are
+    /// thrown in the original too; and cars with a wheel off the ground, and
+    /// rams of standing or slow cars, from behind and in the side, which weren't
+    /// measured. How the original's Havok comes to this is not read, so the
+    /// rule itself is invented.
     fn watch_head_ons(&mut self) {
         #[cfg(test)]
         if self.head_ons.off {
@@ -6330,21 +6345,26 @@ impl Physics {
                 }
                 let (ha, hb) = (va.controller.chassis, vb.controller.chassis);
                 let known = was.get(&(ha, hb)).copied();
-                let met = if self.bodies_touch(a, hb) {
-                    known.map(|_| true)
+                let how = if self.bodies_touch(a, hb) {
+                    known.map(|(how, _)| (how, true))
+                } else if let Some((how, true)) = known {
+                    Some((how, true))
                 } else {
                     let (x, y) = (across(a), across(b));
-                    let about_to = x.length().min(y.length()) > HEAD_ON_MOVING
-                        && x.dot(y) < HEAD_ON_OPPOSED * x.length() * y.length()
-                        && (x - y).length() < HEAD_ON_THROWS
-                        && top_of(a).dot(top_of(b)) > HEAD_ON_LEVEL
-                        && stands(va)
-                        && stands(vb);
-                    known.filter(|&met| met).or(about_to.then_some(false))
+                    let opposed = x.length().min(y.length()) > HEAD_ON_MOVING
+                        && x.dot(y) < HEAD_ON_OPPOSED * x.length() * y.length();
+                    let level = top_of(a).dot(top_of(b)) > HEAD_ON_LEVEL;
+                    if !opposed {
+                        None
+                    } else if (x - y).length() >= HEAD_ON_THROWS {
+                        Some((HeadOn::Fast, false))
+                    } else {
+                        (level && stands(va) && stands(vb)).then_some((HeadOn::Level, false))
+                    }
                 };
-                if let Some(met) = met {
-                    self.head_ons.pairs.insert((ha, hb), met);
-                    self.head_ons.pairs.insert((hb, ha), met);
+                if let Some(how) = how {
+                    self.head_ons.pairs.insert((ha, hb), how);
+                    self.head_ons.pairs.insert((hb, ha), how);
                 }
             }
         }

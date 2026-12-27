@@ -484,7 +484,8 @@ The water action (0x820C95BC) holds a set of hull points (+0x2A8 of them,
   decides it is not read. The port's rule for it is **invented**
   (`physics.rs` `Physics::watch_head_ons`). From the code (0x8260B550): a
   wheel's ray that starts inside another car's hull doesn't hit it
-  (`hulls_around_wheels`). See
+  (`hulls_around_wheels`; from 41 m/s head on it still stands there,
+  **invented**, to keep the throws). See
   [gaps/head-on-crashes.md](gaps/head-on-crashes.md).
 - **Record offsets.** The port reads fields by name hash, so the offsets
   above are for reference only.

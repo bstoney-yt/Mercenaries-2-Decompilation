@@ -18,7 +18,8 @@ either car rose:
 - Not level: jeeps with one nose 8 and 16 degrees up rose 4.65 and 13.66 m at
   35 to 36 m/s. Traffic cars still settling on their springs at 34 to 35 rose
   0.02 to 2.77 m.
-- 1.8 to 3 m off line, 10 to 32 m/s: 0.04 to 0.79 m.
+- Off line by 1.8 to 3 m and at an angle, 10 to 32 m/s: 0.04 to 0.79 m (five
+  hits, traffic cars).
 
 **Unknown**: anything between 37 and 45 m/s, so also whether there is a
 threshold; jeeps at 45 and above; rams of parked cars; how often a speed
@@ -48,7 +49,7 @@ Two causes, both established in the port:
 
 1. **The throw.** Cars closing at 35 m/s come 0.6 m nearer a step. Once the
    hulls are about 0.45 m into each other, the shortest way out of a sloped
-   one is up. One start in twelve threw a car 19 m.
+   one is up. Two starts in twelve threw a car 19 m.
 2. **The climb with the throttles held.** The cars bounce apart, turned, come
    back slowly and slide along each other. A wheel's ray then started inside
    the other car's side. Rapier calls that a hit at 0 m, so the spring read as
@@ -68,83 +69,133 @@ Two causes, both established in the port:
    other's level and all wheels down. 41 is only the middle of the unknown 37
    to 45. The other limits are invented too, to leave alone what was not
    measured.
-
-The two are apart: the wheels are right by the code at any speed and for any
-hit, the rule stands in for a solver difference that isn't known.
+3. **Head on at 41 m/s or over, both are left out**, until the cars are 12 m
+   apart (`HeadOn::Fast`). **Invented**, and against the code read for part 1:
+   there the original's wheels don't stand inside the other car either. But it
+   threw a car in every hit from 45, and the port's solver does so only in
+   some. Part 1 alone took more of those away: the flat nose at 49 m/s,
+   throttle held, went from 11 starts of 12 over 1 m to none. To be dropped
+   once the solver throws as the original's does.
 
 ## Port beside original
 
-Highest rise, metres. The original's is each hit measured near that speed. The
-port's is, over twelve starts a share of a step apart, how many lift a car
-over 1 m and the most. "None" is without the old rule or this change, "old
-rule" is PR 1797's. Port speeds are as sent, some 10 m before the cars meet.
+Highest rise in metres of either car in the 4 s after they touch. The port's
+is, over twelve starts a share of a step apart, how many lift a car over 1 m
+and the most. "None" is without the old rule or this change, "old rule" is PR
+1797's. The port's cars are held to the original's speed until they touch, and
+with the throttle "held" it is held from before the hit, as measured there.
 The port's cars are made up and only shaped like the pair.
 
-**Traffic cars (port: low sloped nose, 4.7 m, 1050 kg)**
+**Every level hit measured on traffic cars** (port: low sloped nose, 4.7 m,
+1050 kg)
 
 | Closing, throttle | Original | None | Old rule | Now |
 |---|---|---|---|---|
-| 18, off | 0.06 (16.4), 0.11 (17.8) | 0, 0.00 | 0, 0.00 | 0, 0.00 |
-| 18, held | not measured | 6, 2.02 | 0, 0.00 | 0, 0.00 |
-| 35, off | 0.35 (32.9), 0.65 (34.1) | 1, 1.77 | 0, 0.00 | 0, 0.00 |
-| 35, held | 0.56 (31.3), 0.59 (34.2), 0.80 (35.8) | 10, 2.11 | 1, 1.14 | 0, 0.00 |
-| 45, off | 14.24 (45.4) | 2, 1.81 | 0, 0.01 | 2, 1.81 |
-| 49, off | 4.10 (49.0) | 2, 1.64 | 0, 0.00 | 3, 1.64 |
-| 49, held | not measured | 7, 2.99 | 1, 1.01 | 3, 2.99 |
-| 69, off | 9.69, 22.32, 25.82 | 6, 2.92 | 0, 0.22 | 5, 2.56 |
-| 69, held | not measured | 8, 3.30 | 0, 0.22 | 3, 3.30 |
+| 16.4, off | 0.06 | 0, 0.00 | 0, 0.00 | 0, 0.00 |
+| 17.8, off | 0.11 | 0, 0.00 | 0, 0.00 | 0, 0.00 |
+| 32.9, off | 0.35 | 1, 1.75 | 0, 0.00 | 0, 0.00 |
+| 34.1, off | 0.65 | 0, 0.33 | 0, 0.00 | 0, 0.00 |
+| 31.3, held | 0.56 | 4, 1.66 | 0, 0.30 | 0, 0.00 |
+| 34.2, held | 0.59 | 8, 2.01 | 1, 1.17 | 0, 0.00 |
+| 35.8, held | 0.80 | 6, 1.44 | 1, 1.06 | 0, 0.00 |
+| 45.4, off | 14.24 | 2, 1.78 | 0, 0.00 | 2, 1.78 |
+| 49.0, off | 4.10 | 3, 1.97 | 0, 0.00 | 3, 1.97 |
+| 68.7, off | 22.32 | 6, 2.53 | 0, 0.00 | 6, 2.53 |
+| 68.9, off | 25.82 | 6, 2.58 | 0, 0.00 | 6, 2.58 |
+| 69.1, off | 9.69 | 7, 2.98 | 0, 0.21 | 7, 2.98 |
 
-**Jeeps (port: flat nose, 3.9 m, 1000 kg)**
+**The same off line**: the port's cars meet at the angle, courses and place
+each hit was measured at (8 to 53 degrees off straight at each other).
+
+| Closing, off line, throttle | Original | None | Old rule | Now |
+|---|---|---|---|---|
+| 9.8, 2.05 m, off | 0.04 | 0, 0.96 | 0, 0.96 | 0, 0.00 |
+| 22.0, 1.92 m, off | 0.15 | 5, 2.39 | 0, 0.00 | 0, 0.00 |
+| 31.6, 1.77 m, off | 0.21 | 0, 0.01 | 0, 0.01 | 0, 0.01 |
+| 31.5, 2.84 m, off | 0.33 | 4, 2.56 | 0, 0.01 | 0, 0.01 |
+| 31.0, 2.96 m, held | 0.79 | 3, 1.93 | 0, 0.72 | 0, 0.00 |
+
+**Jeeps** (port: flat nose, 3.9 m, 1000 kg). The two with a nose up had a
+wheel or two off the ground.
 
 | Closing, throttle | Original | None | Old rule | Now |
 |---|---|---|---|---|
-| 18, off | 0.09 (20.3) | 0, 0.00 | 0, 0.00 | 0, 0.00 |
-| 18, held | not measured | 7, 2.93 | 0, 0.23 | 0, 0.00 |
-| 25, off | 2.38 (24.8) | 0, 0.02 | 0, 0.00 | 0, 0.01 |
-| 35, off | 0.10 (35.1), 0.11 (34.3) | 0, 0.09 | 0, 0.14 | 0, 0.07 |
-| 35 to 37, held | 0.09 (36.5) | 10, 3.09 | 1, 2.40 (at 35) | 0, 0.47 |
-| 49, off | not measured | 1, 2.38 | 0, 0.35 | 1, 1.78 |
-| 69, off | not measured | 1, 1.25 | 0, 0.86 | 0, 0.89 |
-| 35, one nose 8 up | 4.65 (36.0) | 3, 1.71 | 12, 1.52 | 3, 1.71 |
-| 35, one nose 16 up | 13.66 (35.3) | 12, 9.59 | 12, 3.47 | 12, 9.59 |
+| 20.3, off | 0.09 | 0, 0.00 | 0, 0.00 | 0, 0.00 |
+| 24.8, off | 2.38 | 0, 0.01 | 0, 0.01 | 0, 0.01 |
+| 34.3, off | 0.11 | 0, 0.04 | 0, 0.14 | 0, 0.01 |
+| 35.1, off | 0.10 | 0, 0.10 | 0, 0.15 | 0, 0.09 |
+| 36.5, held | 0.09 | 9, 2.21 | 1, 1.88 | 0, 0.32 |
+| 36.0, held, one nose 8 up | 4.65 | 8, 2.09 | 12, 1.66 | 4, 1.77 |
+| 35.3, off, one nose 16 up | 13.66 | 12, 9.73 | 12, 3.55 | 12, 9.73 |
 
-**One hull sloped from bonnet to roof (4.4 m, 1400 kg), the port's worst**; no
+**Speeds not measured on that pair**, square: no original to compare with.
+
+| Port's car, closing | Throttle | None | Old rule | Now |
+|---|---|---|---|---|
+| Low nose, 18 | held | 2, 1.28 | 2, 1.28 | 0, 0.00 |
+| Low nose, 45 | held | 4, 1.94 | 0, 0.01 | 4, 1.94 |
+| Low nose, 49 | held | 7, 2.71 | 0, 0.18 | 7, 2.71 |
+| Low nose, 69 | held | 10, 3.43 | 0, 0.22 | 10, 3.43 |
+| Flat nose, 18 | held | 5, 2.41 | 5, 2.41 | 0, 0.08 |
+| Flat nose, 45 | off | 0, 0.19 | 0, 0.29 | 0, 0.19 |
+| Flat nose, 45 | held | 9, 2.41 | 1, 1.23 | 9, 2.41 |
+| Flat nose, 49 | off | 2, 2.56 | 0, 0.37 | 2, 2.56 |
+| Flat nose, 49 | held | 12, 2.39 | 1, 2.06 | 12, 2.39 |
+| Flat nose, 69 | off | 0, 0.44 | 0, 0.69 | 0, 0.44 |
+| Flat nose, 69 | held | 7, 2.78 | 2, 2.61 | 7, 2.78 |
+
+**One hull sloped from bonnet to roof** (4.4 m, 1400 kg), the port's worst: no
 pair of the original's stands beside it.
 
-| Closing, throttle | None | Old rule | Now |
-|---|---|---|---|
-| 18, off / held | 0, 0.00 / 0, 0.74 | 0, 0.00 / 0, 0.00 | 0, 0.00 / 0, 0.00 |
-| 35, off / held | 1, 18.81 / 2, 17.00 | 0, 0.00 / 0, 0.82 | 0, 0.00 / 0, 0.00 |
-| 49, off / held | 4, 27.23 / 7, 26.68 | 0, 0.09 / 0, 0.00 | 4, 29.72 / 5, 30.00 |
-| 69, off / held | 6, 31.68 / 6, 32.02 | 0, 0.00 / 0, 0.00 | 6, 39.37 / 6, 43.83 |
+| Closing | Throttle | None | Old rule | Now |
+|---|---|---|---|---|
+| 18 | off | 0, 0.00 | 0, 0.00 | 0, 0.00 |
+| 18 | held | 0, 0.74 | 0, 0.74 | 0, 0.00 |
+| 35 | off | 2, 19.25 | 0, 0.00 | 0, 0.00 |
+| 35 | held | 2, 19.81 | 0, 0.82 | 0, 0.00 |
+| 45 | off | 4, 25.93 | 0, 0.00 | 4, 25.93 |
+| 45 | held | 5, 28.16 | 1, 1.25 | 5, 28.16 |
+| 49 | off | 4, 15.71 | 0, 0.00 | 4, 15.71 |
+| 49 | held | 7, 26.72 | 0, 0.00 | 7, 26.72 |
+| 69 | off | 6, 31.37 | 0, 0.01 | 6, 31.37 |
+| 69 | held | 7, 32.00 | 0, 0.01 | 7, 32.00 |
 
-**Also run:** off line by 0.4, 0.9 and 1.6 m at 18 to 37 m/s nothing rises
-over 0.42 m (up to 11.9 before). Coasting hits with a nose up at
-35, into a parked car's nose or tail, and into a slower car from behind are the
-same to the last bit. Into a parked car's side the highest at 37 falls from
-1.86 to 0.32 m, by the wheels. A car on a ridge beside an oncoming one drives
-as before; alone, neither part can act.
+**Other cases, port only.** Square but 0.4, 0.9 and 1.6 m off line at 18 to 37
+m/s nothing rises over 0.44 m. From 45 m/s every head-on run, square, off line
+or with a nose up, is the same with the change as without. So is, at 35, a
+coasting hit with a nose up, one into a parked car's nose or tail, and one into
+a slower car from behind. Into a parked car's side, at any speed, the wheels
+(part 1) lower the rise: at 37 the highest falls from 1.95 to 0.01 m, at 69
+from 2.11 to 0.47 m. A car on a ridge beside an oncoming one drives as before;
+alone, no part can act.
 
 ## Where the numbers still differ
 
-- **From 45 m/s the port throws too seldom, and shaped like the original's
-  cars not high enough**: 2 to 5 of 12 starts and up to 3 m for the low nose,
-  against every hit and 4 to 26 m. The flat nose hardly throws at all. This
-  was so without any rule; the change neither causes nor cures it. Some rises
-  of 1 to 3 m there were the wheels' false push, and are gone.
+- **From 45 m/s the port throws too seldom and not high enough.** The low
+  nose, coasting, goes over 1 m in 2 to 7 of 12 starts and never over 3 m,
+  against every hit and 4 to 26 m. The flat nose does so in 0 to 2 starts. Neither
+  is new: these runs are the same without the change.
+- **Some of the port's rises there are for the wrong reason**, the wheels' push
+  that part 3 leaves in.
 - **Low hits are flatter than the original's**: 0.00 to 0.09 m coasting,
-  against up to 0.65.
+  against up to 0.65, and 0.00 to 0.32 held, against up to 0.80.
 - **The one climb at 24.8 m/s isn't reproduced.** Not known if it is common.
-- **The original's cars still settling on their springs** weren't compared.
+- **A jeep with its nose 8 degrees up at 36.0, held**, rises less often than
+  before (4 starts, not 8) and less high than the original's 4.65 m (1.77,
+  before 2.09). What went is the wheels' push.
+- **Not compared**: the original's cars still settling on their springs; how
+  far the cars spin, slide or bounce back; small sideways and angle errors of
+  the hits called square (up to 0.64 m).
 - **A car with no engine record** gets the 360 code's default engine, four
   times as strong in first gear as the one AI drivers get. Two such cars held
-  nose to nose still shove each other up: up to 2.7 m at 18 to 37 m/s. The
-  game's own cars are taken to have records; not checked for all.
+  nose to nose still shove each other up: up to 2.7 m, sent at 18 to 37 m/s.
+  The game's own cars are taken to have records; not checked for all.
 
 ## Still open
 
-- Read the solver: what of the original's hits decides between 37 and 45 m/s.
-  Or record more there, jeeps from 45, and parked cars.
+- Read the solver: what of the original's hits decides between 37 and 45 m/s,
+  and why it throws from 45 every time. Or record more there, jeeps from 45,
+  and parked cars.
 - The 360 also caps a car's body at 132 m/s and three pi rad/s (0x8216A400);
   the port caps only loose pieces. Tried here: it changes no rise, so it is
   left out.
@@ -154,11 +205,18 @@ as before; alone, neither part can act.
 
 ## Tests
 
-`crates/m2-engine/src/physics/head_on_tests.rs`, made-up cars only: 18, 25, 35
-and 37 m/s coasting and held under 1 m, 49 and 69 coasting and held still
-throw, off line, noses up, rams, a ridge, what counts as a head-on, the wheel
-inside another car, and the closing speed felt as damage. The ignored test
-`table` prints the "None" and "Now" columns.
+`crates/m2-engine/src/physics/head_on_tests.rs`, made-up cars only, each hit
+checked to meet at the speed asked for:
+
+- 18, 25, 35 and 37 m/s, throttle off and held, and the original's five hits
+  off line: under 1 m.
+- 45, 49 and 69 m/s, off, held and 0.9 m off line, all three cars: the same
+  rises as without the change, to the last bit, and the low nose over 1 m in
+  each.
+- Noses up, rams, a ridge, what counts as a head-on, a wheel inside another
+  car, and the closing speed felt as damage.
+
+The ignored test `table` prints the "None" and "Now" columns.
 
 ## Play check
 
