@@ -247,6 +247,24 @@ pace: 41 fps over 30 s, slowest frame 120 ms, 3 over 50 ms, 1280x720
     assert_eq!(s.slowest_frame_ms.unwrap().max, 120.0);
 }
 
+/// Of the game's `memory` lines only the scripts' `Lua` entry is Lua memory:
+/// not another size on that line, nor the HUD's Lua.
+#[test]
+fn lua_memory_in_the_memory_lines_is_the_scripts_own() {
+    let others = "\
+memory: process 1000 MB resident; heap 400 MB in use in 402 blocks (by size up to: 256 B 0 MB in 0)
+memory of the HUD's thread: 9.0 MB: objects 0.5 MB in 10, Lua 6.0 MB in 1, movies, fonts and data as read 2.5 MB in 1
+memory claimed by owners: 150 MB; heap in use no owner claims: 250 MB
+";
+    assert!(run(others).lua_memory_kb.is_none());
+    let scripts = "\
+memory of the scripts: 25.0 MB: objects 1.5 MB in 900, queues and lines to log 0.5 MB in 7, Lua 22.0 MB in 1, game data as read 1.0 MB in 1
+memory of the scripts: 27.0 MB: objects 1.5 MB in 900, queues and lines to log 0.5 MB in 7, Lua 24.0 MB in 1, game data as read 1.0 MB in 1
+";
+    let m = run(&format!("{others}{scripts}")).lua_memory_kb.unwrap();
+    assert_eq!((m.min, m.max, m.count), (22528.0, 24576.0, 2));
+}
+
 #[test]
 fn json_is_well_formed_enough() {
     let s = run("autoplay 1.0 s: objectives [\"Say \\\"hi\\\"\tnow\"]\n");
