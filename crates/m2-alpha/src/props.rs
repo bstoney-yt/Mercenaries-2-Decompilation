@@ -22,6 +22,7 @@ use m2_engine::coarse_log::{self, Coarse};
 use m2_engine::disposer::{Admit, Pool, pool_for};
 use m2_engine::durability::BlastPush;
 use m2_engine::gate::Gate;
+use m2_engine::memory::{Held, Seen};
 use m2_engine::model::MODEL_TEXTURE_WIDTH;
 use m2_engine::stream::PROP_SIZES;
 use m2_engine::world::ObjectPlacement;
@@ -764,6 +765,29 @@ impl Props {
     }
 
     /// The state layers' models on the GPU.
+    /// What the props hold in memory, for the memory log
+    /// ([`crate::mem_log`]). Count what stands in the physics first: the
+    /// models' collision here is then only what no static uses.
+    pub fn memory(&self, seen: &mut Seen) -> Vec<Held> {
+        let (mut collision, mut broken, mut models) = (0, 0, 0);
+        for m in self.models.values().flatten() {
+            models += 1;
+            collision += m.collision.as_ref().map_or(0, |c| c.memory(seen));
+            collision += m.wreck.as_ref().map_or(0, |c| c.memory(seen));
+            let open = m.gate.as_ref().and_then(|g| g.open.as_ref());
+            collision += open.map_or(0, |c| c.memory(seen));
+            broken += m.breakup.as_ref().map_or(0, |b| b.pieces.memory(seen));
+        }
+        let waiting = self.decoded.iter().filter_map(|(_, _, d)| d.as_ref().ok());
+        let waiting = waiting.map(|(m, ..)| m.bytes()).sum();
+        vec![
+            Held::new("models' collision not standing", models, collision),
+            Held::new("models' pieces", models, broken),
+            Held::new("read, not yet uploaded", self.decoded.len(), waiting),
+            Held::new("shown", self.shown.len(), 0),
+        ]
+    }
+
     pub fn gpu_models(&self) -> impl Iterator<Item = &GpuModel> {
         self.models.values().flatten().map(|m| &m.gpu)
     }
@@ -4866,7 +4890,9 @@ impl Loaders {
         for _ in 0..LOADERS {
             let (install, asked, tx) = (install.clone(), asked.clone(), tx.clone());
             std::thread::spawn(move || {
-                let mut source = install.open_world().map_err(|e| e.to_string());
+                let mut source = (install.open_world())
+                    .map(|s| s.named("prop loaders"))
+                    .map_err(|e| e.to_string());
                 loop {
                     // Held only while waiting for the next ask.
                     let next = match asked.lock() {

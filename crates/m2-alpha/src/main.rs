@@ -113,6 +113,7 @@ mod ladders;
 mod loading;
 mod low_roof_check;
 mod marker_models;
+mod mem_log;
 mod mines;
 mod mission;
 mod movie;
@@ -182,6 +183,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, bail};
+use m2_engine::memory::Held;
 use m2_engine::physics::PLANE_SPEED;
 use m2_engine::{Gait, Install, WorldSettings};
 use m2_render::gpu::WgpuBackend;
@@ -3446,6 +3448,28 @@ fn log_gpu_memory(backend: &WgpuBackend, game: &Game) {
     eprintln!("gpu memory by owner: {}", gpu_owners(backend, &game.scene));
 }
 
+/// What the scene and the renderer hold, for the memory log: on the heap,
+/// then not. The buffers' pages are the GPU's, but for the `noop`
+/// backend's, which the playtest bot runs: those are plain heap.
+fn memory_held(backend: &WgpuBackend, game: &Game) -> (Vec<(&'static str, Vec<Held>)>, Vec<Held>) {
+    let mut owners = game.scene.memory();
+    let m = backend.memory();
+    let pages = Held::new("buffer pages", m.pages, m.page_bytes);
+    let mut renderer = vec![Held::new(
+        "index copies",
+        m.index_buffers,
+        m.index_copy_bytes,
+    )];
+    let mut outside = vec![Held::new("textures", m.textures, m.texture_bytes)];
+    if backend.is_noop() {
+        renderer.push(pages);
+    } else {
+        outside.push(pages);
+    }
+    owners.push(("the renderer", renderer));
+    (owners, outside)
+}
+
 /// Whose models hold the textures on the GPU: per owner its models, and
 /// the textures they hold and those textures' MB (a texture two owners
 /// share counts in both), then the textures no model holds.
@@ -3621,6 +3645,7 @@ fn render_around(
     warmup::step(backend);
     spans::time("stream", || game.scene.update(backend, focus))?;
     log_gpu_memory(backend, game);
+    mem_log::log(|| memory_held(backend, game));
     backend.set_repeated_frame(game.scene.repeated_frame);
     let mut queue = DrawQueue::new();
     spans::time("draw", || -> anyhow::Result<()> {

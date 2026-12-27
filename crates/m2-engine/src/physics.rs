@@ -20,7 +20,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use m2_assets::Model;
 use m2_assets::model::GeometryKind;
@@ -33,6 +33,7 @@ use rapier3d::control::{
 
 use crate::collision_layers::{self, Preset, layer_of, seen_by};
 use crate::durability::FAKE_TO_REAL;
+use crate::memory::{Held, Seen};
 use crate::people_solid::{SolidPerson, walk_among};
 use crate::tuning::{
     BikeTuning, BoatFloat, BoatTuning, EngineTuning, FlightTuning, Gearbox, Handling, PitTuning,
@@ -574,6 +575,50 @@ impl ShapeSource {
     }
 }
 
+/// Models' collision split by a preset other than the building's, made
+/// once for each model and preset ([`Physics::add_static_as`]).
+///
+/// Each is kept while its model's own collision is held somewhere (the
+/// loaded model's, or a static standing on it), and let go after: a model
+/// read again, at another level or after being freed, is a new
+/// [`ShapeSource`], and its old split would never be asked for again. (Kept
+/// for good, they grew by a triangle mesh and a source at every re-read
+/// for as long as the game ran.)
+///
+/// The entry holds its source weakly, which also keeps the source's address
+/// from being given to another model while the entry is there.
+#[derive(Default)]
+struct PresetShapes(HashMap<(usize, Preset), PresetShape>);
+
+/// One of [`PresetShapes`].
+struct PresetShape {
+    of: Weak<ShapeSource>,
+    /// The split, its own `source` left out (it would hold `of` for good);
+    /// `None` when the preset splits it no other way.
+    made: Option<CollisionShape>,
+}
+
+impl PresetShapes {
+    /// [`CollisionShape::as_preset`] of `shape`, from those made before if
+    /// it is there.
+    fn of(&mut self, shape: &CollisionShape, preset: Preset) -> Option<CollisionShape> {
+        let source = shape.source.as_ref()?;
+        let id = (Arc::as_ptr(source) as usize, preset);
+        if !self.0.contains_key(&id) {
+            self.0.retain(|_, e| e.of.strong_count() > 0);
+            let made = shape.as_preset(preset).map(|mut made| {
+                made.source = None;
+                made
+            });
+            let of = Arc::downgrade(source);
+            self.0.insert(id, PresetShape { of, made });
+        }
+        let mut made = self.0.get(&id)?.made.clone()?;
+        made.source = Some(source.clone());
+        Some(made)
+    }
+}
+
 /// A model's shapes split by what meets them under a preset.
 #[derive(Default)]
 struct Split {
@@ -730,6 +775,17 @@ pub struct Loose {
     /// For each node, whether it is drawn with its piece whatever the
     /// model's state shows (a broken prop's pieces).
     flying: Vec<bool>,
+}
+
+impl Loose {
+    /// The bytes of its pieces not met before, for the memory log.
+    pub fn memory(&self, seen: &mut Seen) -> u64 {
+        let pieces: u64 = self.pieces.iter().map(|p| seen.shape(&p.shape)).sum();
+        let own = self.pieces.capacity() * size_of::<LoosePiece>()
+            + self.rest.capacity() * size_of::<Mat4>()
+            + self.owner.capacity() * size_of::<Option<usize>>();
+        pieces + own as u64 + self.intact.as_ref().map_or(0, |l| l.memory(seen))
+    }
 }
 
 impl fmt::Debug for Loose {
@@ -1905,6 +1961,27 @@ impl CollisionShape {
     pub fn segment_meets(&self, from: Vec3, d: Vec3) -> bool {
         let ray = r::Ray::new(vector(from), vector(d));
         self.shape.intersects_local_ray(&ray, 1.0)
+    }
+
+    /// The bytes of its shapes and source not met before, for the memory
+    /// log ([`crate::memory`]).
+    pub fn memory(&self, seen: &mut Seen) -> u64 {
+        let path = |p: &PathSolid, seen: &mut Seen| match p {
+            PathSolid::Part(s) => seen.shape(s),
+            PathSolid::All | PathSolid::Nothing => 0,
+        };
+        let mut bytes = seen.shape(&self.shape) + path(&self.path, seen);
+        if let Some(g) = &self.ghost {
+            bytes += seen.shape(&g.shape) + path(&g.path, seen);
+        }
+        bytes += self.leaves.as_ref().map_or(0, |s| seen.shape(s));
+        for l in self.loose.iter().chain(&self.whole) {
+            bytes += l.memory(seen);
+        }
+        if let Some(s) = self.source.as_ref().filter(|s| seen.first(s)) {
+            bytes += s.bytes() as u64;
+        }
+        bytes
     }
 
     /// The box the shape fills, in its own space.
@@ -5138,7 +5215,7 @@ pub struct Physics {
     leaf_colliders: HashMap<StaticKey, r::ColliderHandle>,
     /// Models' collision split by a preset other than the building's
     /// ([`Physics::add_static_as`]), by their source and preset.
-    preset_shapes: HashMap<(usize, Preset), Option<CollisionShape>>,
+    preset_shapes: PresetShapes,
     controller: KinematicCharacterController,
     vehicles: Vec<Option<VehicleBody>>,
     ragdolls: Vec<Option<Ragdoll>>,
@@ -5270,7 +5347,7 @@ impl Physics {
             ghosts: HashMap::new(),
             boxes: HashMap::new(),
             debris_groups: HashMap::new(),
-            preset_shapes: HashMap::new(),
+            preset_shapes: PresetShapes::default(),
             leaf_colliders: HashMap::new(),
             controller,
             vehicles: Vec::new(),
@@ -5440,7 +5517,7 @@ impl Physics {
     /// [`add_static`](Self::add_static) for a body of `preset` (its
     /// template's, [`Preset`]): `shape` split by that preset's layers
     /// ([`CollisionShape::as_preset`]), made once for each model and
-    /// preset and kept.
+    /// preset and kept while the model is ([`PresetShapes`]).
     pub fn add_static_as(
         &mut self,
         key: StaticKey,
@@ -5452,13 +5529,7 @@ impl Physics {
         if preset == Preset::Building {
             return self.add_static(key, shape, position, rotation);
         }
-        let made = shape.source.as_ref().and_then(|src| {
-            let id = (Arc::as_ptr(src) as usize, preset);
-            self.preset_shapes
-                .entry(id)
-                .or_insert_with(|| shape.as_preset(preset))
-                .clone()
-        });
+        let made = self.preset_shapes.of(shape, preset);
         self.add_static(key, made.as_ref().unwrap_or(shape), position, rotation);
         self.fixed_props.extend(self.statics.get(&key));
     }
@@ -5504,6 +5575,27 @@ impl Physics {
             Some(p) => p.1 += took,
             None => self.step_parts.push((name, took)),
         }
+    }
+
+    /// What the simulation holds, for the memory log ([`crate::memory`]).
+    pub fn memory(&self, seen: &mut Seen) -> Vec<Held> {
+        let colliders = &self.world.colliders;
+        let standing = colliders.iter().map(|(_, c)| seen.shape(c.shared_shape()));
+        let standing = standing.sum();
+        let surfaces = self.surfaces.values().map(|s| s.memory(seen)).sum();
+        let presets = &self.preset_shapes.0;
+        let splits = presets.values().filter_map(|e| e.made.as_ref());
+        let splits = splits.map(|s| s.memory(seen)).sum();
+        vec![
+            Held::new("collider shapes", colliders.len(), standing),
+            Held::new("statics' other shapes", self.surfaces.len(), surfaces),
+            Held::new("preset splits", presets.len(), splits),
+            Held::new(
+                "bodies",
+                self.world.bodies.len(),
+                (self.world.bodies.len() * size_of::<r::RigidBody>()) as u64,
+            ),
+        ]
     }
 
     /// What each part of the steps since the last call took, by part:
@@ -20639,6 +20731,68 @@ mod tests {
             runs,
         }));
         shape
+    }
+
+    // Quality levels read a prop's model again and again as she comes and
+    // goes, each time as a new model. The splits made for the old ones go
+    // with them.
+    #[test]
+    fn a_model_read_again_leaves_no_split_behind() {
+        let mut p = Physics::new();
+        let mut old = Vec::new();
+        let mut bytes = Vec::new();
+        for _ in 0..200 {
+            let model = two_box_model();
+            old.push(Arc::downgrade(model.source.as_ref().unwrap()));
+            for (key, preset) in [(1, Preset::Prop), (2, Preset::LooseProp)] {
+                p.remove_static(StaticKey::Entity(key));
+                p.add_static_as(
+                    StaticKey::Entity(key),
+                    &model,
+                    Vec3::ZERO,
+                    Quat::IDENTITY,
+                    preset,
+                );
+            }
+            // This model's two, and at most the last one's.
+            assert!(p.preset_shapes.0.len() <= 4, "{}", p.preset_shapes.0.len());
+            let held = p.memory(&mut Seen::default());
+            bytes.push(held.iter().map(|h| h.bytes).sum::<u64>());
+        }
+        let held = old.iter().filter(|w| w.strong_count() > 0).count();
+        assert!(held <= 1, "{held} old models' collision still held");
+        // What it all takes is level from the second reading on.
+        assert!(bytes[0] > 0);
+        assert!(bytes[1..].iter().all(|&b| b == bytes[1]), "{bytes:?}");
+        assert_eq!(p.static_count(), 2);
+    }
+
+    // While its model is held the split is made once and shared, and is the
+    // one the preset makes.
+    #[test]
+    fn a_models_split_is_made_once_while_it_is_held() {
+        let model = two_box_model();
+        let mut made = PresetShapes::default();
+        let first = made.of(&model, Preset::Prop).unwrap();
+        for _ in 0..3 {
+            // Others come and go meanwhile.
+            made.of(&two_box_model(), Preset::Prop).unwrap();
+        }
+        let again = made.of(&model, Preset::Prop).unwrap();
+        assert!(Arc::ptr_eq(&first.shape.0, &again.shape.0));
+        let source = model.source.as_ref().unwrap();
+        assert!(Arc::ptr_eq(again.source.as_ref().unwrap(), source));
+        let fresh = model.as_preset(Preset::Prop).unwrap();
+        assert_eq!(again.triangles, fresh.triangles);
+        assert_eq!(again.bounds(), fresh.bounds());
+        assert_eq!(again.ghost.is_some(), fresh.ghost.is_some());
+        assert_eq!(again.surfaces, fresh.surfaces);
+        assert_eq!(again.off_ragdoll, fresh.off_ragdoll);
+        // No source, no split: the shape stands as it is.
+        assert!(
+            made.of(&CollisionShape::cuboid(Vec3::ONE), Preset::Prop)
+                .is_none()
+        );
     }
 
     // A loose prop's solid shapes are on layer 18 (0x82155328, 0x8218EBF8),
