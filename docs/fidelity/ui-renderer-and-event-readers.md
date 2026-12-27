@@ -51,7 +51,9 @@ are in [hud.md](hud.md) and [hud-markers.md](hud-markers.md); this page is the d
   placeholder pattern written straight into compressed blocks
   (`UiTexture_FillPlaceholder` 0x82203D80, format 0x1A200152).
   `SolidTexture_Get` 0x822047F0 keeps six cached 4x4 solid textures:
-  black or mid grey (0.5, 0.5, 1.0) for three formats.
+  black or mid grey (0.5, 0.5, 1.0) for three formats. They stand in for
+  specular and normal maps at the coarsest level
+  ([gaps/road-sign-faces.md](gaps/road-sign-faces.md)).
 - Traced: **kill volume** (`KillVolume_Apply` 0x82205468): for every
   object in store 0x836513E8 flagged 1 (and then 2), if its place is
   inside the volume, the object and anyone riding it are killed

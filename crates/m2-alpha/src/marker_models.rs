@@ -339,6 +339,7 @@ mod tests {
                 linear: false,
                 lod_bias: 0.0,
                 flags: 0,
+                solid: false,
             }),
         )];
         cpu

@@ -161,6 +161,8 @@ pub struct DecodedTexture {
     /// Its header's flags (`INFO` 0x08), which set its sampler when the
     /// 360 binds it (0x82203958).
     pub flags: u16,
+    /// One colour in place of its own pixels ([`Texture::solid_at`]).
+    pub solid: bool,
 }
 
 /// A cube texture's faces, each a mip chain of RGBA8 images.
@@ -374,7 +376,8 @@ impl<R: Read + Seek> AssetSource<R> {
     /// resident mips. From the 360 code, as for [`model_at`](Self::model_at):
     /// a texture's ASET record's four blocks are its levels'
     /// (`Archive_MakeReadReq` 0x828486B0), and a request at a level holds
-    /// the coarser ones. Level 3 is the resident mips alone.
+    /// the coarser ones. Level 3 is the resident mips alone, or one colour
+    /// for a shading map without them ([`Texture::solid_at`]).
     pub fn texture_at(
         &mut self,
         hash: u32,
@@ -444,8 +447,28 @@ impl<R: Read + Seek> AssetSource<R> {
             kind: "texture",
             hash,
         })?;
+        let tex = Texture::parse(&base).map_err(|source| AssetError::Texture { hash, source })?;
+        let chunks = [
+            tiers[0].as_deref(),
+            tiers[1].as_deref(),
+            tiers[2].as_deref(),
+        ];
+        DecodedTexture::of(hash, &tex, chunks, max_width, level)
+    }
+}
+
+impl DecodedTexture {
+    /// Texture `hash`, `tex` with its streamed tiers `chunks`, as
+    /// [`AssetSource::texture`] (`level` `None`) or
+    /// [`AssetSource::texture_at`] gives it.
+    fn of(
+        hash: u32,
+        tex: &Texture,
+        chunks: [Option<&[u8]>; 3],
+        max_width: u32,
+        level: Option<u8>,
+    ) -> Result<Self, AssetError> {
         let err = |source| AssetError::Texture { hash, source };
-        let tex = Texture::parse(&base).map_err(err)?;
         let format = tex.info.format;
         let lod_bias = tex.info.lod_bias;
         let flags = tex.info.flags;
@@ -453,11 +476,21 @@ impl<R: Read + Seek> AssetSource<R> {
             format,
             PixelFormat::Dxt3 | PixelFormat::Dxt5 | PixelFormat::A8R8G8B8
         );
-        let chunks = [
-            tiers[0].as_deref(),
-            tiers[1].as_deref(),
-            tiers[2].as_deref(),
-        ];
+        let finest = (u32::from(tex.info.width), u32::from(tex.info.height));
+        if let Some(colour) = level.and_then(|l| tex.solid_at(usize::from(l))) {
+            return Ok(DecodedTexture {
+                width: 4,
+                height: 4,
+                finest,
+                mips: vec![colour.repeat(16)],
+                // Its own pixels are not in, so nothing says it cuts out.
+                alpha: false,
+                linear: false,
+                lod_bias,
+                flags,
+                solid: true,
+            });
+        }
         // The whole chain, read whole; at a level, the tiers from it on.
         let chain = level.is_none().then(|| tex.assemble(chunks).ok()).flatten();
         let all = match (level, &chain) {
@@ -493,12 +526,13 @@ impl<R: Read + Seek> AssetSource<R> {
         Ok(DecodedTexture {
             width,
             height,
-            finest: (u32::from(tex.info.width), u32::from(tex.info.height)),
+            finest,
             mips,
             alpha,
             linear: false,
             lod_bias,
             flags,
+            solid: false,
         })
     }
 }
@@ -537,6 +571,52 @@ mod tests {
     }
 
     use super::*;
+
+    /// A specular map with nothing resident is black at level 3, where it
+    /// used to be missing, and its own mips from level 2 on. A picture keeps
+    /// its resident mips.
+    #[test]
+    fn a_shading_map_with_nothing_resident_is_solid_at_level_3() {
+        use m2_assets::texture::{FLAG_SPECULAR, TextureInfo, TextureKind};
+        let mut tex = Texture {
+            name: None,
+            info: TextureInfo {
+                width: 8,
+                height: 8,
+                depth: 1,
+                mip_count: 2,
+                flags: FLAG_SPECULAR,
+                kind: TextureKind::Texture2d,
+                unk_0x0c: 1,
+                format: PixelFormat::A8R8G8B8,
+                lod_bias: -1.0,
+                chain_len: (64 + 16) * 4,
+                tier_masks: [0, 0, 3, 0],
+            },
+            body: &[],
+        };
+        let (large, small) = ([200u8; 64 * 4], [90u8; 16 * 4]);
+        let both = [&large[..], &small[..]].concat();
+        let read = |tex: &Texture, chunk, level| {
+            DecodedTexture::of(7, tex, [None, None, chunk], 2048, Some(level)).unwrap()
+        };
+        let far = read(&tex, None, 3);
+        assert!(far.solid && !far.alpha);
+        assert_eq!((far.width, far.height, far.finest), (4, 4, (8, 8)));
+        assert_eq!(far.mips, [vec![0; 64]]);
+        assert_eq!((far.lod_bias, far.flags), (-1.0, FLAG_SPECULAR));
+        let near = read(&tex, Some(&both), 2);
+        assert!(!near.solid);
+        assert_eq!((near.width, near.mips.len()), (8, 2));
+        assert_eq!(near.mips[0], large);
+
+        tex.info.flags = 0;
+        tex.info.tier_masks = [0, 0, 1, 2];
+        tex.body = &small;
+        let picture = read(&tex, None, 3);
+        assert!(!picture.solid);
+        assert_eq!((picture.width, picture.mips), (4, vec![small.to_vec()]));
+    }
 
     /// A level reads its own block and the coarser ones, skipping levels
     /// the asset has no block at; level 3 is the one block every asset has.
