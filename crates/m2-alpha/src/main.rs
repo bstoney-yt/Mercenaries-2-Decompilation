@@ -162,6 +162,7 @@ mod strikes;
 mod subtitles;
 mod support;
 mod support_press;
+mod tank_camera_log;
 mod tank_pad;
 mod touch;
 mod touch_break;
@@ -904,6 +905,9 @@ struct Options {
     /// With `--mission --autoplay --screenshot`: seconds to play on after
     /// the contract is done.
     after_contract: f32,
+    /// Each step aboard a tank writes where its camera is
+    /// (`--tank-camera-log`, [`tank_camera_log`]).
+    tank_camera_log: bool,
     /// Our stand-in HUD instead of the game's own.
     old_hud: bool,
     /// Fire and smoke as the old spheres, not the game's own effects (to
@@ -1252,6 +1256,7 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
             }
             "--after-contract" => o.after_contract = value()?.parse()?,
             "--old-hud" => o.old_hud = true,
+            "--tank-camera-log" => o.tank_camera_log = true,
             "--old-fx" => o.old_fx = true,
             "--no-fx" => o.no_fx = true,
             "--hijack-crew" => o.hijack_crew = Some(value()?),
@@ -1754,7 +1759,7 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
     }
     // Launched plainly (only where the game is, the window and settings
     // named): the whole game, as `--alpha`.
-    const PLAIN: [&str; 27] = [
+    const PLAIN: [&str; 28] = [
         "--install",
         "--config",
         "--gpu",
@@ -1772,6 +1777,8 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
         "--skip-mode-on",
         "--script-join",
         "--no-script-join",
+        // Only a log: the launch stays what it is without it.
+        "--tank-camera-log",
         // The launcher's Play.
         "--new-game",
         "--load-slot",
@@ -2575,6 +2582,7 @@ fn run(
         mission_drivers: options.mission_drivers.clone(),
         coop: options.coop.clone(),
         old_hud: options.old_hud,
+        tank_camera_log: options.tank_camera_log,
         hijack_crew: options.hijack_crew.clone(),
         support: options.support.clone(),
         alpha: options.alpha,
@@ -4025,6 +4033,8 @@ fn screenshot_scene(
     let (mut backend, mut game) = (backend, game);
     give_guns(&mut game, &options.guns);
     game.roads.log_to(options.traffic_log.as_deref())?;
+    // Each scene of `--scenes` by its own arguments.
+    game.tank_camera_log = options.tank_camera_log;
     if options.fly {
         game.on_foot = false;
     }
@@ -16045,6 +16055,9 @@ struct App {
     mission_drivers: Vec<(String, String)>,
     /// Online co-op to host or join (`--host`, `--join`).
     coop: Option<coop::Setup>,
+    /// Each step aboard a tank writes where its camera is
+    /// (`--tank-camera-log`, [`tank_camera_log`]).
+    tank_camera_log: bool,
     /// Our stand-in HUD instead of the game's own.
     old_hud: bool,
     hijack_crew: Option<String>,
@@ -16272,6 +16285,7 @@ impl App {
         );
         game.scene.people.smarter = self.config.enhanced.smarter_ai;
         game.semi_gain = self.config.enhanced.semi_engine_gain;
+        game.tank_camera_log = self.tank_camera_log;
         give_guns(&mut game, &self.guns);
         game.roads.keep_log(self.traffic_log_kept.take());
         game.roads.log_to(self.traffic_log.as_deref())?;
@@ -18990,6 +19004,36 @@ mod tests {
         let o = parse_args(&args(&["--autoplay-avoid", "OilCon020,PmcCon031"])).unwrap();
         assert_eq!(o.autoplay_avoid, ["OilCon020", "PmcCon031"]);
         assert!(parse_args(&args(&[])).unwrap().autoplay_avoid.is_empty());
+    }
+
+    #[test]
+    fn the_tank_camera_log_is_off_unless_asked_and_changes_no_launch() {
+        let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(
+            !parse_args(&args(&["--install", "x"]))
+                .unwrap()
+                .tank_camera_log
+        );
+        // Alone it is still the whole game; it works in the window too.
+        let o = parse_args(&args(&["--tank-camera-log"])).unwrap();
+        assert!(o.tank_camera_log && o.alpha && o.mission);
+        assert!(screenshot_only_ignored(&args(&["--tank-camera-log"])).is_empty());
+        let o = parse_args(&args(&["--tank-camera-log", "--drive"])).unwrap();
+        assert!(o.tank_camera_log && !o.alpha);
+    }
+
+    #[test]
+    fn the_tank_camera_and_traffic_logs_can_be_asked_for_together() {
+        let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let o = parse_args(&args(&["--tank-camera-log", "--traffic-log", "cars.txt"])).unwrap();
+        assert!(o.tank_camera_log);
+        assert_eq!(o.traffic_log, Some("cars.txt".into()));
+        assert!(o.alpha && o.mission, "still the whole game");
+        // Neither turns the other on.
+        let o = parse_args(&args(&["--traffic-log", "cars.txt"])).unwrap();
+        assert!(!o.tank_camera_log);
+        let o = parse_args(&args(&["--tank-camera-log"])).unwrap();
+        assert_eq!(o.traffic_log, None);
     }
 
     #[test]
