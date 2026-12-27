@@ -12,24 +12,53 @@ still open. The next long run's `memory:` lines are to settle it.**
    item 3's split: Unknown.
 2. **Ours** differs from those notes ([streaming.md](../streaming.md), "The
    port today") in three ways that bear on memory:
-   - loading still takes every quality level: the island's own models and
-     vehicles are read whole at any distance (`AssetSource::model`), where
-     the original holds the level asked for and the coarser ones. Props'
-     models are the exception, read at the level their band asks
-     (`model_at`). This may be much of what is held (inferred, not
-     measured);
+   - much is still read at every quality level: the island's own models at
+     any distance, people, weapons, deliveries, and a vehicle the first time
+     (`AssetSource::model`), where the original holds the level asked for
+     and the coarser ones. Props' models, and vehicles read again as they
+     wake or change band, come at the level their band asks (`model_at`).
+     This may be much of what is held (inferred, not measured);
    - a texture the island's loader wants is kept whole until it is freed;
      the original lets it go coarser as that holder goes. On the bot this
      costs no memory of the game's (item 5), on a real GPU it costs the
      GPU's;
    - nothing asks whether there is room before a read is taken in (no
-     GPU-heap check): only distance bounds what is held.
+     GPU-heap check).
 
-   Beside that, models, textures and ground are freed by distance, and the
-   port holds things of its own (invented, with no counterpart found): a
-   cache of decoded archive blocks in every archive reader, up to 256 MB
-   each, every animation clip that fits the hero, decoded, and sounds kept
-   once read.
+   What goes and what stays (read in the port's code; that the original
+   frees what the port keeps is not checked, model by model):
+
+   | Freed | When |
+   |---|---|
+   | detailed ground cells and scatter | out of range (`stream.rs` `World::update`) |
+   | the island's own models | none of their objects in range (`free_unseen_models`) |
+   | props' models | none shown in range, nor knocked loose or otherwise in play (`props.rs` `free_far_models`) |
+   | a vehicle's buffers and hold on its materials | it sleeps (`scene.rs` `hibernate_vehicles`); its entry, parts and spec stay |
+   | textures and materials | their last holder lets go (`MaterialCache::release`) |
+
+   | Never freed while the game is played | Where |
+   |---|---|
+   | models of wrecks' chunks and exhaust haze | `Scene::chunk_models` |
+   | models of the scripts' markers | `Scene::marker_meshes` |
+   | models of deliveries and air strikes, and what the helicopters fly by | `Flights::models`, `specs` |
+   | hand weapons' models (all read at the start) | `Scene::arsenal` |
+   | each kind of person met: model and clips | `People::kinds` |
+   | entries of vehicles, also of those taken away (a slot may be used again) | `Scene::vehicles` |
+   | the island's coarse ground tiles | `World::tiles` |
+   | collision of the island's placed objects once their model was read, till they are destroyed or taken; and the pieces of those that come loose | `World::physics`, `World::loose` |
+   | every animation clip that fits Jennifer, decoded; another hero's own set beside it, until the hero is changed | `Scene::people_rig`, `Player::model` |
+   | sounds once read (item 6), but for the scripts' voice banks, let go when they ask, and music | `sound.rs` |
+
+   A body that is replaced (another hero or outfit, another partner) is
+   dropped without giving back its buffers and materials (`load_hero`,
+   `load_puppet`): those stay too. Found by reading, not changed here.
+
+   In the three rescued logs the count of chunk and haze models only rises,
+   to 7 to 9, and that of deliveries and strikes, to 12 to 14; markers are
+   not in those lines. Their textures stay with them. The archive readers' caches of
+   decoded blocks, up to 256 MB each, go by size, not distance. These
+   caches, the decoded clips and the sounds are the port's own (invented,
+   no counterpart found).
 3. **Fixed**: a prop's collision is split by its template's preset once a
    model and kept (`physics.rs`, `PresetShapes`). It was kept for good,
    with the model it was made from, though a model read again (at another
@@ -39,12 +68,12 @@ still open. The next long run's `memory:` lines are to settle it.**
    stands, and how it is met, is as before. This is housekeeping of the
    port's own, not a behaviour of the original.
 4. **How much that was**: Unknown in bytes. The three rescued logs show 554,
-   177 and 314 models freed with distance in some 13 to 23 minutes; changes
+   177 and 314 props' models freed with distance in some 13 to 23 minutes; changes
    of level are not logged. It is from 2026-11-10, so it is not new, and it
    cannot be most of 5 GB: a game about one minute old was among the three
    that held 5.0 to 5.6 GB.
 5. **What the evidence says of the rest**
-   - Most is held from the start or nearly (verified from the ages above;
+   - Most is held from the start or nearly (inferred from the ages above;
      which figure was which game is not recorded).
    - The `gpu memory` lines' textures (0.9 to 2.0 GB) are not in the
      bot's memory: its graphics backend draws nothing and keeps no texture
@@ -53,6 +82,10 @@ still open. The next long run's `memory:` lines are to settle it.**
      the island's loader, and three of props) may hold 256 MB each and the
      texture reader 64 MB: 1.3 GB. The HUD's and loading screen's readers
      have the same limit each. How full they get: Unknown.
+   - The clips are there from the start: 3903 of them (logged), 40 bytes a
+     track and frame. What that comes to is Unknown: the logs don't say,
+     and the archive at hand is the 360's, which the port can't read. It is
+     a suspect (inferred) beside the readers.
    - Lua (12 to 26 MB), people, bodies and debris show no trend. Vehicles
      do: 11 to 139 in 23 minutes, nearly all asleep with their models
      off the GPU. What one keeps then: Unknown, and measured from now on
@@ -102,7 +135,9 @@ in the bot's runs. It changes nothing that is seen or heard.
 Owners measured: archive readers, physics (loose pieces, ragdolls, vehicles'
 and other bodies, contacts, shapes, splits), the island (models, ground,
 scatter, world index, reads waiting), props, animation clips, vehicles (models
-awake and asleep, specs, states), people's kinds and records, material tables,
+awake and asleep, specs, states), people's kinds and records, the hero's and
+the co-op partner's model and clips, the models kept once read (hand weapons,
+deliveries and air strikes, chunks and haze, markers), material tables,
 particle effects, the fight (shots, decals, queues), the renderer's index
 copies and pages, sound, the scripts (objects, queues, Lua, game data), the
 HUD (pictures, Lua, its data as read).
@@ -111,6 +146,11 @@ HUD (pictures, Lua, its data as read).
 
 - what a person's record points at (their AI, paths and pose), and the props'
   smaller tables;
+- the hero's and the partner's records beside model and clips (moves, skeleton,
+  tables of clips by name), and people's faces as blended (`Scene::faces`);
+- the deliveries' and strikes' own lists (crates, pickups), the wrecks' chunks
+  in flight, and the tables of effects by vehicle (`hazes`, `smokes`,
+  `splashes`);
 - the physics engine's own trees, islands and solver work space;
 - what is waiting in the channels between threads (reads done and not yet
   taken, sounds decoded, the HUD's frames, the log's lines);
