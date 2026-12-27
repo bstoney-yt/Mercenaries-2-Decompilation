@@ -340,6 +340,8 @@ m2-alpha [options]
   --log-check            testing: 5 numbered lines and log-check: RESULT PASS
                          to standard error, then exit at once, as a check
                          ends; all must reach a piped standard error
+  --quit-limit-check     testing: a quit whose first step never ends; the
+                         process must end by itself after 1 s, the step named
   --pipelines-check      check: with --screenshot, the first frame drawn
                          must make the render pipelines it meets (logged as
                          pipelines: +N (total M) in X ms); prints

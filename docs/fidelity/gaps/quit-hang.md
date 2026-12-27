@@ -1,12 +1,15 @@
 # U: The third Quit of one run never came back (reported 2026-12-24)
 
-Functional bug, P2. **Open: narrowed down, cause not found, not fixed.**
+Functional bug, P2 (issue 1730). **Open: not reproduced, cause not found. A
+stuck quit now ends the program instead of standing for ever.**
 
 1. **Original**: Quit leaves play through a game-flow state of its own,
    `Unloading` (0x7D0B162C: Enter 0x822101F8, Exit 0x822102A0, Update
    0x82210480), recovered code. Its Enter shows the loading movie and unloads
-   (inferred, [game-flow.md](../game-flow.md)). What it does step by step,
-   and any limit on its time: Unknown.
+   (inferred, [game-flow.md](../game-flow.md)). One of its waits has a limit
+   (traced): its third step goes on without the loading movie after 2.0 s
+   (0x820C77A4) on the state's clock. The other steps' waits were not
+   traced. Whether it ever ends the program instead: Unknown.
 2. **Ours**: no such state. `App::start_again` (`main.rs`) drops all of play
    on the main thread in one go, then builds it again in the same window.
    Nothing is drawn meanwhile, so the last frame (the pause menu) stays up
@@ -44,14 +47,50 @@ Functional bug, P2. **Open: narrowed down, cause not found, not fixed.**
    the threads with their processor time. It does not end the hang.
    **Next**: from a log that shows the step, or a stack trace taken while it
    is stuck, fix that step.
-7. **Verification**: `unload.rs`'s tests (a stuck step is named, a quick one
-   is not; the renderer, HUD renderer and sound made and let go five times in
+
+   **Waits without end on the quit path** (read in the code, 2026-12-27;
+   none is shown to be the reported one):
+
+   | Step in the log | Where it waits | Limit of its own |
+   |---|---|---|
+   | the last frame, the renderer | `Submitter` joins the thread that submits and presents (`submit.rs`) | none |
+   | the renderer, the HUD's renderer and the graphics device | wgpu 30 waits for the device to be idle as the swap chain and the queue go: Vulkan's `vkDeviceWaitIdle` and `vkQueueWaitIdle`; on DX12 the queue's wait is `INFINITE` | none |
+   | the streamed island and its loader | `Loader` joins its thread, which first works off what was asked of it (`stream.rs`) | none |
+   | the sound's output | Windows: cpal joins the device's thread. Linux: the player is killed and waited for, its thread left after 0.5 s (`pipe.rs`) | Linux's thread only |
+   | the front end and movies | the killed `ffmpeg`s are waited for (`movie.rs`) | none |
+   | the log and the process's end | Windows: `errlog::finish` waited for the log's writer. **Shown to block**, below | 5 s now |
+
+   Not waited for: the scripts', HUD's, co-op's, pad's, texture and other
+   loading threads; they end by themselves or with the process.
+
+   **Changed 2026-12-27** (all **invented**):
+   - `errlog::finish` leaves the rest of the log unwritten once the log has
+     taken nothing for 5 s. Before, a standard error nobody reads kept the
+     process for good. Only Windows has that writer, and the report is from
+     Linux: it is a fault of its own.
+   - Closing the program (the front end's Exit, the window's close button,
+     Quit without a front end) is said step by step too; it was not logged
+     at all. After 15 s the process is ended from another thread, the log
+     naming the step (`GIVEN UP at`), with exit code 0.
+   - Quit to the front end: after 180 s of unloading the program ends the
+     same way with exit code 1, so the launcher says it stopped. The 180 s
+     are not evidence that a longer unloading never ends. Loading a save in
+     play is logged but has no limit.
+7. **Verification**: `tests/quit_ends.rs` runs the program with a step that
+   never ends, with a log that takes nothing, and with both; without the
+   change the process never ended in any of the three. `unload.rs`'s tests
+   (a stuck step is named, a quick one is not; the renderer, HUD renderer and sound made and let go five times in
    one process). They use no game files, window or island, and do not
    reproduce the hang. `--quit-check` now quits four times (it was two); it
    needs the game's files and was not run.
    **Play check**: start a game and quit to the menu four times in one run,
-   at least once after an hour of play. If it hangs, keep the log's `unload:`
-   lines.
+   at least once after an hour of play, then Exit from the front end. If a
+   Quit stands still, wait 3 minutes: the program must end by itself. Keep
+   the log's `unload:` lines, above all `STUCK?` and `GIVEN UP`.
 8. **Risk**: the parts drop in the order they did before, except that the
    island goes just ahead of the rest of the game. A slow but healthy step
    over 10 s is reported as `STUCK?` too.
+   A quit that would have ended after its limit is cut short: when closing,
+   only the clean-up is lost (saves and settings are written as they are
+   made); on the way to the front end, the program closes instead of
+   showing it. Linux was not built or run.
