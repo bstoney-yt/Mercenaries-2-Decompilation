@@ -600,6 +600,53 @@ mod tests {
         }
     }
 
+    // What let goods out through the tailgate ([`Physics::add_cargo`]):
+    // pulled away with the load against the gate, then cruising over bumps
+    // while steering. Once with the truck's continuous collision on by then
+    // and once with it off all along, as on a truck too big to count as fast
+    // at that speed. Goods swept against a truck that isn't fail the second.
+    #[test]
+    fn a_load_stays_behind_its_tailgate_pulling_away_and_cruising() {
+        let both = [Load::Heavy, Load::Light].map(|l| [(l, true), (l, false)]);
+        for (load, fast) in both.into_iter().flatten() {
+            let mut t = Truck::new(load);
+            let truck = t.p.vehicles[t.id.0].as_ref().unwrap().controller.chassis;
+            if !fast {
+                t.p.sweeps.get_mut(&truck).unwrap().size = 100.0;
+            }
+            let start = t.z();
+            for k in 0..60 {
+                let side = if k % 2 == 0 { -1.1 } else { 1.1 };
+                t.bump(k, side, start + 30.0 + 5.0 * k as f32, 0.08);
+            }
+            let mut swept = 0;
+            for k in 0..1800 {
+                // 6 m/s² for 2 s, then on at about 11 m/s, weaving about
+                // the middle of the road.
+                if k < 120 {
+                    let up = t.p.vehicle_velocity(t.id).y;
+                    let speed = 6.0 * k as f32 * DT;
+                    t.p.set_vehicle_velocity(t.id, Vec3::new(0.0, up, speed));
+                    t.p.step(DT);
+                } else {
+                    let on = t.p.vehicle_velocity(t.id).z < 11.0;
+                    let (x, ahead) = (t.place().w_axis.x, t.place().z_axis.x);
+                    let steer = 0.05 * (k as f32 * 0.05).sin() - 0.03 * x - 0.6 * ahead;
+                    t.drive(if on { 1.0 } else { 0.0 }, false, steer);
+                }
+                swept += (t.goods.iter())
+                    .filter(|g| t.p.ccd_on(t.p.debris[g.0].unwrap()))
+                    .count();
+            }
+            let (x, went) = (t.place().w_axis.x, t.z() - start);
+            println!("{load:?}, truck swept {fast}: {swept} good steps swept, {went:.0} m on");
+            assert!(x.abs() < 3.0, "left the road: {x}");
+            assert!(went > 200.0, "never got going");
+            assert_eq!(t.lost().len(), 0, "{load:?}, {fast} lost");
+            assert_eq!(swept > 1000, fast, "good steps swept: {swept}");
+        }
+    }
+
     // Off a drop of about 4 m onto its wheels.
     #[test]
     fn a_hard_landing_keeps_the_load() {
