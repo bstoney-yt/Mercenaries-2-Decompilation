@@ -63,6 +63,12 @@ pub trait World {
     fn killer(&self, _guid: u32) -> Option<u32> {
         None
     }
+    /// Whether the faction manager was told of this civilian as a casualty
+    /// already: its own watch on civilians' deaths then hears of no killer,
+    /// so one civilian is judged, and costs her, once.
+    fn casualty_told(&self, _guid: u32) -> bool {
+        false
+    }
     /// The vehicle an object rides in, if any.
     fn vehicle_of(&self, guid: u32) -> Option<u32>;
     /// The player's character (scripts write it `"hero"`).
@@ -1838,6 +1844,35 @@ pub(crate) fn class_terms(expr: &str) -> Vec<(u32, bool)> {
         .collect()
 }
 
+/// Whether an `ObjectDeath`'s first parameter asks for civilians: a class
+/// expression, or a filter's label, that names `Civ`.
+fn watches_civilians(params: &Table) -> bool {
+    let expr = match params.raw_get::<Value>(1) {
+        Ok(Value::String(s)) => Some(s.to_string_lossy()),
+        Ok(Value::Table(t)) => t
+            .raw_get::<Option<mlua::String>>("label")
+            .ok()
+            .flatten()
+            .map(|s| s.to_string_lossy()),
+        _ => None,
+    };
+    let civ = (m2_assets::name_hash("Civ"), false);
+    expr.is_some_and(|e| class_alternatives(&e).iter().any(|a| a.contains(&civ)))
+}
+
+/// Whether `callback` is the faction manager's: a function whose
+/// environment holds `ResolveCivCasualty`. The host runs each module, and
+/// so every function made in it, in the module's own table
+/// (`Script_MakeModuleEnv`, `Script_RunModule`: script-modules.md).
+fn is_faction_managers(callback: &Value) -> bool {
+    let Value::Function(f) = callback else {
+        return false;
+    };
+    f.environment()
+        .and_then(|env| env.raw_get::<Value>("ResolveCivCasualty").ok())
+        .is_some_and(|v| v.is_function())
+}
+
 enum Check {
     /// Fire now with these values after the callback's data.
     Fire(Vec<Value>),
@@ -2215,7 +2250,15 @@ fn check(
         // `MrxTaskObjectiveDestroy._TargetDestroyed(self, target, _,
         // killer)` checks the last against the players' characters for a
         // hero-only bounty. No script in vz.wad gives a second filter.
+        //
+        // The faction manager watches `"civ && human"` with the same
+        // `ResolveCivCasualty` the engine calls for a casualty (0x822D9990),
+        // so a labelled civilian she killed would be charged by both.
+        // Whether the 360 charges twice is not traced. The port charges
+        // once (its own rule): the faction manager's own watch hears of no
+        // killer for one it was told of already. Any other does.
         "ObjectDeath" => {
+            let manager = watches_civilians(&h.params) && is_faction_managers(&h.callback);
             let hits = messages.iter().filter_map(|m| match m {
                 Message::Died(d)
                     if admits(&h.params, 1, Some(d.object), world)
@@ -2226,7 +2269,8 @@ fn check(
                     if d.with.is_some() || d.killer.is_some() {
                         pass.push(d.with.map_or(Value::Nil, id));
                     }
-                    pass.extend(d.killer.map(id));
+                    let told = manager && world.casualty_told(d.object);
+                    pass.extend(d.killer.filter(|_| !told).map(id));
                     Some(pass)
                 }
                 _ => None,

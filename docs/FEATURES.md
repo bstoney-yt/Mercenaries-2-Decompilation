@@ -100,7 +100,7 @@ and a feature counts as done when the scripts get what they ask for.
 | Feature | Status | Evidence and what is left |
 |---|---|---|
 | Cash and fuel, pickups, payouts | done | Pickups in play; kept in the save |
-| Penalty for killing civilians | done in code | The faction manager charges it on `Event.ObjectDeath` "civ && human" when her character is the killer (`ResolveCivCasualty`, `ChargeCivCasualty`); the port passes her as the killer (`Mission::kill_by`). Not yet seen in a recorded run |
+| Penalty for killing civilians | done in code | The faction manager charges it on `Event.ObjectDeath` "civ && human" when her character is the killer (`ResolveCivCasualty`, `ChargeCivCasualty`); the port passes her as the killer (`Mission::kill_by`), and makes the engine's own call for a casualty (0x822D9990), one charge a person: [civilians-struck.md](fidelity/gaps/civilians-struck.md). Not yet seen in a recorded run |
 | Faction shops, stock growing with contracts | done | `--shop-check` |
 | PMC HQ and its moves | partial | PMC HQ proven; HQ moves only reached with `--skip-to` (BETA_ROADMAP R11) |
 | Recruits: Ewan (pilot), Eva (mechanic), Misha (jet pilot) | partial | Recruit contracts run; MecCon001 and JetCon001 fail in the nightly |
