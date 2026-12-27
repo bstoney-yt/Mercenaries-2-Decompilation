@@ -3107,6 +3107,12 @@ impl Game {
             // `SoundKey`s, three a frame.
             split("vehicles: crashes and hits");
             let hits = std::mem::take(&mut self.combat.hit_events);
+            // The pedestrians read the same hits (queue 0x83175048,
+            // 0x823052A0): a round's impact frightens those near it, far
+            // from the shooter too.
+            for h in &hits {
+                self.scene.people.fright(h.at, crate::npc::IMPACT_CHATTER);
+            }
             let hero = self.scene.hero.template().to_owned();
             for (at, cue, cell) in hit_cues(
                 &world.index,

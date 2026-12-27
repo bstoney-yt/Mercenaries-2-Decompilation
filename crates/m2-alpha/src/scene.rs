@@ -4078,13 +4078,16 @@ impl Scene {
             // finest level still held.
             self.materials
                 .relevel_textures(backend, source, TEXTURE_RELEVEL_BUDGET)?;
-            // What is still below its finest beside her (#1754).
+            // What is still below its finest beside her (#1754), and the
+            // signs drawn without a layer (#1647).
             if self.coarse_log.due(Instant::now()) {
                 let mut found = world.coarse_near(&self.materials, viewer);
-                found.extend(
-                    self.props
-                        .coarse_near(&self.materials, &world.physics, viewer),
-                );
+                found.extend(self.props.coarse_near(
+                    &self.materials,
+                    &world.index.template_db.names,
+                    &world.physics,
+                    viewer,
+                ));
                 for line in self.coarse_log.lines(found) {
                     eprintln!("{line}");
                 }
