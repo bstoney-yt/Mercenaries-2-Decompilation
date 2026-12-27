@@ -238,7 +238,8 @@ pub struct Summary {
     pub stalls: Vec<Still>,
     pub loops: Vec<Loop>,
     pub lua_errors: Vec<LuaError>,
-    /// Lua memory in KB, from any line naming Lua memory with a size.
+    /// The scripts' Lua memory in KB, from any line naming Lua memory with a
+    /// size (of the `memory of` lines, the scripts' own: [`lua_kb`]).
     pub lua_memory_kb: Option<Range>,
     /// Frames a second from `pace:` lines.
     pub fps: Option<Range>,
@@ -349,6 +350,16 @@ fn size_kb(s: &str) -> Option<f64> {
         return Some(v * scale);
     }
     None
+}
+
+/// The Lua memory `line` gives, in KB. The game's `memory of <owner>: ` lines
+/// (`docs/fidelity/gaps/memory-growth.md`) list many sizes: of those only the
+/// `Lua` entry of the scripts' line is it (the HUD has a Lua of its own).
+fn lua_kb(line: &str) -> Option<f64> {
+    let Some(of) = line.strip_prefix("memory of ") else {
+        return size_kb(line);
+    };
+    size_kb(of.strip_prefix("the scripts: ")?.split_once(", Lua ")?.1)
 }
 
 #[derive(Default)]
@@ -467,7 +478,7 @@ impl Parser {
         let lower = line.to_ascii_lowercase();
         if lower.contains("lua")
             && (lower.contains("memory") || lower.contains(" mem") || lower.contains("heap"))
-            && let Some(kb) = size_kb(line)
+            && let Some(kb) = lua_kb(line)
         {
             Range::add(&mut s.lua_memory_kb, kb);
         }

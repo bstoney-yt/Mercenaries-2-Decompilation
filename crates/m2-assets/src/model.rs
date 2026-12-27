@@ -962,6 +962,34 @@ pub const DEBRIS_TEMPLATE: u32 = 0x31eb_7ea2;
 pub const SET_STATE_LATER: u32 = 0xbd34_03a0;
 
 impl PartStates {
+    /// About how many bytes of heap it takes, for the memory log.
+    pub fn heap_bytes(&self) -> usize {
+        fn vec<T>(v: &Vec<T>) -> usize {
+            v.capacity() * size_of::<T>()
+        }
+        let acts = |a: &StateActs| {
+            vec(&a.on)
+                + vec(&a.sets)
+                + vec(&a.emitters)
+                + vec(&a.detaches)
+                + vec(&a.sends)
+                + vec(&a.stops)
+                + vec(&a.messages)
+                + vec(&a.told)
+        };
+        let machine = |m: &PartMachine| {
+            vec(&m.states)
+                + m.states.iter().map(|s| vec(&s.1)).sum::<usize>()
+                + vec(&m.acts)
+                + m.acts.iter().map(acts).sum::<usize>()
+        };
+        vec(&self.switchable)
+            + vec(&self.machines)
+            + vec(&self.points)
+            + vec(&self.collapsing)
+            + self.machines.iter().map(machine).sum::<usize>()
+    }
+
     fn parse(u: &Ucfx<'_>, stam: usize, nodes: &[Node]) -> Self {
         let (show, hide) = (crate::name_hash("show"), crate::name_hash("hide"));
         let (start_anim, collapse_anim) = (

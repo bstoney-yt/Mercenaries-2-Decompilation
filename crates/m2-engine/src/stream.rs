@@ -43,6 +43,7 @@ use m2_assets::model::MODEL_TYPE;
 use crate::assets::{AssetError, DecodedTexture, Install};
 use crate::close_foliage::{self, Close, Kind};
 use crate::coarse_log::{self, Coarse};
+use crate::memory::{Held, Seen, map, vec};
 use crate::model::{CpuModel, GpuModel, MaterialCache, MemberShape, flags};
 use crate::physics::{CollisionShape, DebrisId, Loose, Physics, StaticKey};
 use crate::population::{QualityDistances, quality_band, quality_level};
@@ -145,7 +146,7 @@ impl Loader {
         index: Arc<WorldIndex>,
         limits: TextureLimits,
     ) -> Result<Self, AssetError> {
-        let mut source = install.open_world()?;
+        let mut source = install.open_world()?.named("asset loader");
         let (req_tx, req_rx) = channel::<Request>();
         let (res_tx, res_rx) = channel::<Loaded>();
         let sent_textures: Arc<std::sync::Mutex<HashSet<u32>>> = Arc::default();
@@ -839,6 +840,8 @@ pub struct World {
     /// Models in from the loader before an earlier-asked one.
     held_models: Vec<Loaded>,
     pub index: Arc<WorldIndex>,
+    /// The bytes the index took as it was built, for the memory log.
+    index_bytes: u64,
     pub settings: WorldSettings,
     loader: Loader,
     pending: Vec<Loaded>,
@@ -993,7 +996,12 @@ impl World {
         settings: WorldSettings,
     ) -> Result<Self, AssetError> {
         let mut source = install.open_world()?;
+        let building = crate::memory::Building::start();
+        let cached = source.cached_bytes();
         let index = Arc::new(WorldIndex::build(&mut source)?);
+        // Less the blocks its reading left in the reader's cache.
+        let read = source.cached_bytes().saturating_sub(cached) as u64;
+        let index_bytes = building.kept().saturating_sub(read);
         let read_keys = crate::read_order::keys(source.archive().index());
         // The sea's shore foam, the one texture the game's water shader
         // takes.
@@ -1099,6 +1107,7 @@ impl World {
             far_trees,
             stood_in: Vec::new(),
             tree_fades: FastMap::default(),
+            index_bytes,
             objects,
             by_model,
             by_entity,
@@ -1151,6 +1160,58 @@ impl World {
             world.loader.request(Request::Tile(t));
         }
         Ok(world)
+    }
+
+    /// What the island holds besides its physics, for the memory log
+    /// ([`crate::memory`]).
+    pub fn memory(&self, seen: &mut Seen) -> Vec<Held> {
+        let waiting = || self.pending.iter().chain(&self.held_models);
+        let loose = self.loose.values().map(|l| l.memory(seen)).sum();
+        let models = self.gpu_models().map(|m| m.memory(seen)).sum();
+        let cell = |s: &Slot<TerrainGpu>| match s {
+            Slot::Ready(t) => {
+                vec(&t.ranges) + vec(&t.held) + vec(&t.level.patches) + vec(&t.level.textures)
+            }
+            Slot::Loading | Slot::Failed => 0,
+        };
+        let ground = self.cells.values().chain(self.tiles.values());
+        let ground = ground.map(cell).sum::<u64>() + map(&self.cells) + map(&self.tiles);
+        let clumps = |s: &Slot<Vec<ClumpGpu>>| match s {
+            Slot::Ready(c) => {
+                let own = c.iter().map(|c| vec(&c.instances) + vec(&c.bounds));
+                vec(c) + own.sum::<u64>()
+            }
+            Slot::Loading | Slot::Failed => 0,
+        };
+        let scatter = self.scatter.values().map(clumps).sum::<u64>() + map(&self.scatter);
+        let tables = map(&self.objects)
+            + self.objects.values().map(vec).sum::<u64>()
+            + map(&self.by_model)
+            + self.by_model.values().map(vec).sum::<u64>()
+            + map(&self.by_entity)
+            + map(&self.read_keys)
+            + map(&self.member_of)
+            + map(&self.member_object)
+            + map(&self.tree_fades);
+        vec![
+            Held::new(
+                "read, not yet uploaded",
+                waiting().count(),
+                waiting().map(|l| l.size() as u64).sum(),
+            ),
+            // Not its bytes now: what the reads will come to.
+            Held::new("reads asked for", self.in_flight.len(), 0),
+            Held::new("models that come loose", self.loose.len(), loose),
+            Held::new("models up", self.gpu_models().count(), models),
+            Held::new(
+                "ground cells and tiles",
+                self.cells.len() + self.tiles.len(),
+                ground,
+            ),
+            Held::new("scatter cells", self.scatter.len(), scatter),
+            Held::new("world index", self.index.objects.len(), self.index_bytes),
+            Held::new("tables of placed objects", self.by_entity.len(), tables),
+        ]
     }
 
     pub fn stats(&self) -> WorldStats {
@@ -4085,6 +4146,7 @@ mod tests {
             next_model: 0,
             held_models: Vec::new(),
             index: Arc::default(),
+            index_bytes: 0,
             settings: WorldSettings::default(),
             loader,
             pending: Vec::new(),
@@ -4131,6 +4193,60 @@ mod tests {
             hidden: FastSet::default(),
         };
         (world, asked, send)
+    }
+
+    #[test]
+    fn the_memory_log_has_the_grounds_and_scatters_bytes() {
+        let mut backend = NullBackend::default();
+        let mut materials = MaterialCache::new();
+        let (mut world, _asked, _send) = bare_world(&mut backend, &mut materials);
+        let held = |world: &World, name: &str| {
+            let all = world.memory(&mut Seen::default());
+            let h = all.into_iter().find(|h| h.name == name).unwrap();
+            (h.count, h.bytes)
+        };
+        let (vertex_buffer, index_buffer, material) = world.sea;
+        assert_eq!(held(&world, "scatter cells"), (0, 0));
+        let clump = ClumpGpu {
+            vertex_buffer,
+            index_buffer,
+            count: 3,
+            material,
+            translucent: false,
+            cut_out: true,
+            fade: None,
+            fading: None,
+            size: (Vec3::ZERO, Vec3::ONE),
+            instances: vec![Mat4::IDENTITY; 1000],
+            bounds: Vec::new(),
+        };
+        world.scatter.insert(1, Slot::Ready(vec![clump]));
+        let (n, bytes) = held(&world, "scatter cells");
+        assert!(n == 1 && bytes > 64_000, "{bytes}");
+        let ground = TerrainGpu {
+            vertex_buffer,
+            index_buffer,
+            ranges: vec![(0, 3, material, false); 100],
+            origin: Vec3::ZERO,
+            held: vec![material; 100],
+            level: CellLevel::default(),
+        };
+        world.cells.insert(2, Slot::Ready(ground));
+        let (n, bytes) = held(&world, "ground cells and tiles");
+        assert!(n == 1 && bytes > 1600, "{bytes}");
+        // The patches and shading maps a cell goes by for its level.
+        let Some(Slot::Ready(ground)) = world.cells.get_mut(&2) else {
+            panic!("it is up");
+        };
+        ground.level.patches = vec![(Vec3::ZERO, 70.0, 0); 100];
+        ground.level.textures = vec![11; 100];
+        let more = (100 * size_of::<(Vec3, f32, u8)>() + 400) as u64;
+        assert_eq!(held(&world, "ground cells and tiles"), (1, bytes + more));
+        // Each tree whose model is in has a fade distance of its own.
+        let (_, bytes) = held(&world, "tables of placed objects");
+        world.tree_fades.extend((0..1000).map(|i| (i, 90.0)));
+        let (_, grown) = held(&world, "tables of placed objects");
+        assert!(grown >= bytes + 12_000, "{bytes}, then {grown}");
     }
 
     fn heights(columns: usize, rows: usize, dry: &[(usize, usize)]) -> WaterHeights {

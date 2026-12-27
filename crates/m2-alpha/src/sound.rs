@@ -13,12 +13,14 @@ use std::sync::{Arc, Mutex};
 
 use std::time::{Duration, Instant};
 
+use crate::mem_log::{Every, SAY_EVERY};
 use m2_engine::ambience::{AmbiencePlan, Layers};
 use m2_engine::ambience_stack::{AmbienceStack, Change, Entry, Inside};
 use m2_engine::audio::{
     EngineCue, EngineSounds, Falloff, KeySounds, Play, SoundLibrary, VoiceBank, VoiceState,
 };
 use m2_engine::gun_sounds::GunCues;
+use m2_engine::memory::{self, Held};
 use m2_engine::{Category, Install, Mixer, SoundBuffer, Streams, VoiceId, Voices};
 
 #[cfg(any(target_os = "linux", test))]
@@ -4995,8 +4997,49 @@ impl GameAudio {
         }
     }
 
+    /// The decoded sounds it holds, for the memory log
+    /// ([`crate::mem_log`]).
+    fn memory(&self) -> Vec<Held> {
+        let mut seen = memory::Seen::default();
+        let keys = self.keys.values().flatten().flat_map(|k| k.buffers());
+        let engines = self.engines.values().flatten().flat_map(|e| e.buffers());
+        let cues = self.engine_cues.values().flatten();
+        let cues = cues.flat_map(|c| c.tracks.iter().map(|t| &t.sound));
+        let banks = self.voice_banks.values().flat_map(|b| &b.sounds);
+        let zones = self.zone_sounds.iter().flat_map(|z| z.banks.values());
+        let clips = self.clip_sounds.iter().flat_map(|c| c.by_hash.values());
+        let ui = self
+            .ui
+            .iter()
+            .flat_map(|u| u.sounds.iter().chain(&u.shell_sounds));
+        let fight = self.fight.iter().flatten();
+        let fight = fight.chain(self.ambient.iter().flatten());
+        let mut held = vec![
+            seen.sounds("keys and guns", keys),
+            seen.sounds("engine banks", engines),
+            seen.sounds("engine cues", cues),
+            seen.sounds("voice banks", banks),
+            seen.sounds("region ambience", zones.flatten()),
+            seen.sounds("clips' sounds", clips),
+            seen.sounds("interface", ui),
+            seen.sounds("fight and town", fight),
+            seen.sounds("music decks", self.deck_buffers.iter().flatten()),
+        ];
+        // The voices: what only they still hold.
+        held.push(self.out.with(|m| {
+            let mut playing = seen.sounds("only playing", m.buffers());
+            playing.count = m.buffers().count();
+            playing
+        }));
+        held
+    }
+
     /// Starts what finished decoding and moves the listener.
     pub fn update(&mut self, listener: Vec3, forward: Vec3) {
+        static SAID: Every = Every::new(SAY_EVERY);
+        if SAID.due() {
+            memory::publish("sound", self.memory());
+        }
         if let Some(rx) = &self.voices_loading
             && let Ok(v) = rx.try_recv()
         {

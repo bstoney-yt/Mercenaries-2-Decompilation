@@ -85,6 +85,7 @@ pub mod lights;
 pub mod lip_sync;
 pub mod material_anim;
 pub mod melee;
+pub mod memory;
 pub mod mind_timers;
 pub mod model;
 pub mod motion;

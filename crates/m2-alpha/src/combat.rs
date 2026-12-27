@@ -1287,6 +1287,28 @@ pub struct Arsenal {
 }
 
 impl Arsenal {
+    /// The weapon models' bytes in memory, for the memory log
+    /// ([`crate::mem_log`]).
+    pub fn memory(&self, seen: &mut m2_engine::memory::Seen) -> m2_engine::memory::Held {
+        let named = [
+            &self.rifle,
+            &self.rpg,
+            &self.rocket,
+            &self.grenade,
+            &self.launcher,
+            &self.round,
+            &self.carbine,
+            &self.designator,
+            &self.bullpup,
+        ];
+        let mut held = m2_engine::memory::Held::new("hand weapons", 0, 0);
+        for w in named.into_iter().flatten().chain(self.by_model.values()) {
+            held.count += 1;
+            held.bytes += w.model.memory(seen) + m2_engine::memory::vec(&w.round);
+        }
+        held
+    }
+
     /// Adds weapon `name`, gripped in `rig`'s right hand, with its muzzle
     /// and case node.
     pub fn add(
@@ -3921,6 +3943,43 @@ pub fn explosive(
 }
 
 impl Combat {
+    /// What the fight holds and queues, for the memory log
+    /// ([`crate::mem_log`]).
+    pub fn memory(&self) -> Vec<m2_engine::memory::Held> {
+        use m2_engine::memory::{Held, vec};
+        let shots = self.projectiles.len() + self.tracers.len() + self.effects.len();
+        let shot_bytes = vec(&self.projectiles) + vec(&self.tracers) + vec(&self.effects);
+        let decals = [&self.decals.small, &self.decals.large];
+        let own = |d: &m2_engine::decals::Decal| vec(&d.vertices);
+        let cut = |list: &&Vec<_>| vec(list) + list.iter().map(own).sum::<u64>();
+        // Lists some other part of the game is to empty.
+        let queued = [
+            (self.game_fx.len(), vec(&self.game_fx)),
+            (self.sounds.len(), vec(&self.sounds)),
+            (self.wrecks.len(), vec(&self.wrecks)),
+            (self.remarks.len(), vec(&self.remarks)),
+            (self.collapses.len(), vec(&self.collapses)),
+            (self.foliage_blasts.len(), vec(&self.foliage_blasts)),
+            (self.part_blasts_fired.len(), vec(&self.part_blasts_fired)),
+            (self.muzzle_blasts.len(), vec(&self.muzzle_blasts)),
+            (self.explosive_states.len(), vec(&self.explosive_states)),
+            (self.struck.len(), vec(&self.struck)),
+        ];
+        vec![
+            Held::new("shots and effects", shots, shot_bytes),
+            Held::new(
+                "decals",
+                decals.iter().map(|d| d.len()).sum(),
+                decals.iter().map(cut).sum(),
+            ),
+            Held::new(
+                "queues",
+                queued.iter().map(|q| q.0).sum(),
+                queued.iter().map(|q| q.1).sum(),
+            ),
+        ]
+    }
+
     /// Drops every round, rocket and grenade in flight, as a load does
     /// (from the 360 code: the reset 0x8230C740 sends the round pool's
     /// list, `World_ClearRemovalList` 0x822975E0, to removal): how many.
