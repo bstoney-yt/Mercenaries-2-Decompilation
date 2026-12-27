@@ -74,7 +74,7 @@ Two causes, both established in the port:
    there the original's wheels don't stand inside the other car either. But it
    threw a car in every hit from 45, and the port's solver does so only in
    some. Part 1 alone took more of those away: the flat nose at 49 m/s,
-   throttle held, went from 11 starts of 12 over 1 m to none. To be dropped
+   throttle held, went from 12 starts of 12 over 1 m to none. To be dropped
    once the solver throws as the original's does.
 
 ## Port beside original
@@ -96,8 +96,8 @@ The port's cars are made up and only shaped like the pair.
 | 32.9, off | 0.35 | 1, 1.75 | 0, 0.00 | 0, 0.00 |
 | 34.1, off | 0.65 | 0, 0.33 | 0, 0.00 | 0, 0.00 |
 | 31.3, held | 0.56 | 4, 1.66 | 0, 0.30 | 0, 0.00 |
-| 34.2, held | 0.59 | 8, 2.01 | 1, 1.17 | 0, 0.00 |
-| 35.8, held | 0.80 | 6, 1.44 | 1, 1.06 | 0, 0.00 |
+| 34.2, held | 0.59 | 8, 2.01 | 1, 1.19 | 0, 0.00 |
+| 35.8, held | 0.80 | 6, 1.44 | 1, 1.09 | 0, 0.00 |
 | 45.4, off | 14.24 | 2, 1.78 | 0, 0.00 | 2, 1.78 |
 | 49.0, off | 4.10 | 3, 1.97 | 0, 0.00 | 3, 1.97 |
 | 68.7, off | 22.32 | 6, 2.53 | 0, 0.00 | 6, 2.53 |
@@ -115,8 +115,8 @@ each hit was measured at (8 to 53 degrees off straight at each other).
 | 31.5, 2.84 m, off | 0.33 | 4, 2.56 | 0, 0.01 | 0, 0.01 |
 | 31.0, 2.96 m, held | 0.79 | 3, 1.93 | 0, 0.72 | 0, 0.00 |
 
-**Jeeps** (port: flat nose, 3.9 m, 1000 kg). The two with a nose up had a
-wheel or two off the ground.
+**Jeeps** (port: flat nose, 3.9 m, 1000 kg). In the original's two hits
+with a nose up, that jeep had only one wheel on the ground.
 
 | Closing, throttle | Original | None | Old rule | Now |
 |---|---|---|---|---|
@@ -124,7 +124,7 @@ wheel or two off the ground.
 | 24.8, off | 2.38 | 0, 0.01 | 0, 0.01 | 0, 0.01 |
 | 34.3, off | 0.11 | 0, 0.04 | 0, 0.14 | 0, 0.01 |
 | 35.1, off | 0.10 | 0, 0.10 | 0, 0.15 | 0, 0.09 |
-| 36.5, held | 0.09 | 9, 2.21 | 1, 1.88 | 0, 0.32 |
+| 36.5, held | 0.09 | 9, 2.20 | 1, 1.85 | 0, 0.32 |
 | 36.0, held, one nose 8 up | 4.65 | 8, 2.09 | 12, 1.66 | 4, 1.77 |
 | 35.3, off, one nose 16 up | 13.66 | 12, 9.73 | 12, 3.55 | 12, 9.73 |
 
@@ -132,9 +132,9 @@ wheel or two off the ground.
 
 | Port's car, closing | Throttle | None | Old rule | Now |
 |---|---|---|---|---|
-| Low nose, 18 | held | 2, 1.28 | 2, 1.28 | 0, 0.00 |
-| Low nose, 45 | held | 4, 1.94 | 0, 0.01 | 4, 1.94 |
-| Low nose, 49 | held | 7, 2.71 | 0, 0.18 | 7, 2.71 |
+| Low nose, 18 | held | 2, 1.29 | 2, 1.29 | 0, 0.00 |
+| Low nose, 45 | held | 4, 1.92 | 0, 0.01 | 4, 1.92 |
+| Low nose, 49 | held | 6, 2.71 | 0, 0.18 | 6, 2.71 |
 | Low nose, 69 | held | 10, 3.43 | 0, 0.22 | 10, 3.43 |
 | Flat nose, 18 | held | 5, 2.41 | 5, 2.41 | 0, 0.08 |
 | Flat nose, 45 | off | 0, 0.19 | 0, 0.29 | 0, 0.19 |
@@ -150,7 +150,7 @@ pair of the original's stands beside it.
 | Closing | Throttle | None | Old rule | Now |
 |---|---|---|---|---|
 | 18 | off | 0, 0.00 | 0, 0.00 | 0, 0.00 |
-| 18 | held | 0, 0.74 | 0, 0.74 | 0, 0.00 |
+| 18 | held | 0, 0.98 | 0, 0.98 | 0, 0.00 |
 | 35 | off | 2, 19.25 | 0, 0.00 | 0, 0.00 |
 | 35 | held | 2, 19.81 | 0, 0.82 | 0, 0.00 |
 | 45 | off | 4, 25.93 | 0, 0.00 | 4, 25.93 |
@@ -158,16 +158,17 @@ pair of the original's stands beside it.
 | 49 | off | 4, 15.71 | 0, 0.00 | 4, 15.71 |
 | 49 | held | 7, 26.72 | 0, 0.00 | 7, 26.72 |
 | 69 | off | 6, 31.37 | 0, 0.01 | 6, 31.37 |
-| 69 | held | 7, 32.00 | 0, 0.01 | 7, 32.00 |
+| 69 | held | 8, 32.00 | 0, 0.01 | 8, 32.00 |
 
 **Other cases, port only.** Square but 0.4, 0.9 and 1.6 m off line at 18 to 37
 m/s nothing rises over 0.44 m. From 45 m/s every head-on run, square, off line
 or with a nose up, is the same with the change as without. So is, at 35, a
 coasting hit with a nose up, one into a parked car's nose or tail, and one into
-a slower car from behind. Into a parked car's side, at any speed, the wheels
-(part 1) lower the rise: at 37 the highest falls from 1.95 to 0.01 m, at 69
-from 2.11 to 0.47 m. A car on a ridge beside an oncoming one drives as before;
-alone, no part can act.
+a slower car from behind. Into a parked car's side the wheels (part 1)
+lower the highest rise or leave it: the flat nose's falls from 1.95 to 0.01 m at
+37 and from 2.11 to 0.47 m at 69, but stays 0.66 m at 41, and the sloped hull's
+stays the same at every speed. A car on a ridge beside an oncoming one drives as
+before; alone, no part can act.
 
 ## Where the numbers still differ
 
@@ -187,9 +188,11 @@ alone, no part can act.
   far the cars spin, slide or bounce back; small sideways and angle errors of
   the hits called square (up to 0.64 m).
 - **A car with no engine record** gets the 360 code's default engine, four
-  times as strong in first gear as the one AI drivers get. Two such cars held
-  nose to nose still shove each other up: up to 2.7 m, sent at 18 to 37 m/s.
-  The game's own cars are taken to have records; not checked for all.
+  times as strong in first gear as the one AI drivers get. Two such cars with
+  the throttles held still shove each other up: at 18 to 37 m/s closing 1 to 8
+  of 12 starts rise over 1 m, the most 2.7 m. Coasting none does. No test
+  covers this; it was measured by itself. The game's own cars are taken to
+  have records; not checked for all.
 
 ## Still open
 
