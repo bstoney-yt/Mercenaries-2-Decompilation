@@ -758,10 +758,12 @@ pub enum Command {
     /// Play the clip named `clip` once on character `guid`, holding them
     /// in it (`Human.PlayRawAnimation`: the faction HQs' animated
     /// briefings); the game reports the clip's events back
-    /// ([`crate::mission::Mission::animation_event`]).
+    /// ([`crate::mission::Mission::animation_event`]). `driven`: the
+    /// clip's root moves them off their place, as it was made to.
     RawClip {
         guid: u32,
         clip: String,
+        driven: bool,
     },
     /// Character `guid` wears model `model` from now on
     /// (`Player.SetOutfit`: the wardrobe's pick, `pmc_hum_jen_v3`).
@@ -3527,6 +3529,19 @@ pub fn role_ended(world: &Shared, lua: &Lua, guid: u32, reason: &str) -> Vec<mlu
     errors
 }
 
+/// Whether `Human.PlayRawAnimation`'s optional arguments (after the clip)
+/// have the clip's root drive the character: two booleans, a number, then
+/// the boolean asked for, each taken only if the next argument is of its
+/// type (0x82324990). A nil is a boolean, false (0x82308230).
+fn driven_clip(rest: &[Value]) -> bool {
+    let mut rest = rest.iter().peekable();
+    let is_bool = |v: &&Value| matches!(v, Value::Boolean(_) | Value::Nil);
+    rest.next_if(is_bool);
+    rest.next_if(is_bool);
+    rest.next_if(|v| matches!(v, Value::Integer(_) | Value::Number(_)));
+    matches!(rest.next(), Some(Value::Boolean(true)))
+}
+
 fn id(v: Option<&Value>) -> Option<u32> {
     crate::events::as_guid(v?)
 }
@@ -5287,15 +5302,19 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
         }
         values([Value::Boolean(carrying)])
     })?;
-    // Human.PlayRawAnimation(character, clip, false, false, -1, true,
-    // true): the one call site (WifHq._NextCinematicFrame) plays each
-    // actor's clip of a briefing frame by name; the other five arguments
-    // are the same every time and not read.
+    // Human.PlayRawAnimation(character, clip, bool, bool, number, driven,
+    // ...): from the 360 code (0x82324C60, 0x82324990), the optional ones
+    // are taken in turn, one of another type being passed over for the
+    // next to try. The last, off when not given, has the clip's root drive
+    // the character ([`driven_clip`]). The briefings' frames
+    // (WifHq._NextCinematicFrame) are the scripts' only calls with it on.
+    // The three before it are not used here.
     add(&human, "PlayRawAnimation", |w, _, a| {
         if let (Some(guid), Some(Value::String(clip))) = (id(a.first()), a.get(1)) {
             let clip = clip.to_string_lossy();
+            let driven = driven_clip(a.get(2..).unwrap_or_default());
             w.raw_clips.insert(guid, None);
-            w.commands.push(Command::RawClip { guid, clip });
+            w.commands.push(Command::RawClip { guid, clip, driven });
         }
         values([])
     })?;
@@ -9333,10 +9352,41 @@ mod tests {
                 },
                 Command::RawClip {
                     guid: 1,
-                    clip: "ALL01_Contract_Briefing_Jennifer".into()
+                    clip: "ALL01_Contract_Briefing_Jennifer".into(),
+                    driven: true
                 },
             ]
         );
+    }
+
+    /// The scripts' own calls: only a briefing's frame has the clip's root
+    /// drive its actor. An argument left out doesn't hold up the rest
+    /// (0x82324C60).
+    #[test]
+    fn only_a_briefings_frames_drive_their_actor_by_the_clips_root() {
+        let (host, world) = setup();
+        for (rest, want) in [
+            (", false, false, -1, true, true", true),
+            (", true, true, 0.5, false, true", false),
+            (", true", false),
+            ("", false),
+            (", false, false, true", true),
+            // A nil is taken as a boolean, false (0x82308230).
+            (", nil, nil, -1, true", true),
+            (", nil, nil, -1, nil, true", false),
+        ] {
+            host.lua()
+                .load(format!(
+                    "Human.PlayRawAnimation(Player.GetLocalCharacter(), 'clip'{rest})"
+                ))
+                .exec()
+                .unwrap();
+            let told = world.borrow_mut().take_commands();
+            assert!(
+                matches!(told[..], [Command::RawClip { driven, .. }] if driven == want),
+                "{rest}: {told:?}"
+            );
+        }
     }
 
     #[test]

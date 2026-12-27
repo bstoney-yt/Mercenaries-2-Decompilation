@@ -19,8 +19,11 @@
 //!
 //! Here a clip is bound to the character's skeleton by node name and
 //! posed over whatever the character would otherwise play
-//! ([`crate::scene::Rig::scripted`]), its root motion taken out (the
-//! scripts put each actor at a hardpoint of the HQ first). After its end
+//! ([`crate::scene::Rig::scripted`]). The scripts put each actor at a
+//! hardpoint of the HQ first, and a briefing frame's clip then drives them
+//! by its root ([`Scripted::driven`]): each stands, walks and has the
+//! camera's bone where the clip was made, off the hardpoint. Any other
+//! clip has its root pinned instead. After its end
 //! the last frame is held (the scripts' hold flag, read as such: inferred)
 //! until the scripts' next clip for that character or the end of their
 //! scene (`Player.SetCinematicMode(false)`: inferred, the release is not
@@ -35,11 +38,42 @@
 use std::sync::Arc;
 
 use m2_assets::animation::{ANIMATION_TYPE, Clip};
-use m2_engine::anim::{BoundClip, Skeleton};
+use m2_engine::anim::{BoundClip, Pose as Posture, Skeleton};
 use m2_game::mission::PLAYER;
 use m2_game::script_camera::CINEMATIC_BONE;
 
 use crate::scene::{Rig, Scene};
+
+/// A clip a character is held in.
+#[derive(Clone, Debug)]
+pub struct Scripted {
+    pub clip: Arc<BoundClip>,
+    /// How far in, seconds.
+    pub at: f32,
+    /// The clip's root moves the character off its place. From the 360
+    /// code: the flag `Human.PlayRawAnimation` (0x82324990) puts in the
+    /// animation's parameters reaches the driver (0x82420a00, asked by
+    /// 0x824216d8), and 0x824204b8 then gives the root's transform to the
+    /// attached actor's place on its hardpoint. That it is the whole
+    /// transform, not what it moved since the clip began, is inferred: only
+    /// so do the hero's clips, whose roots start metres apart, open on the
+    /// same view of the set. Here the body is drawn there and its place in
+    /// the game stays the hardpoint (approximated).
+    pub driven: bool,
+}
+
+impl Scripted {
+    /// Their pose now: the root where the clip has it, or pinned so that
+    /// they start over their place (invented).
+    pub fn pose(&self, skeleton: &Skeleton) -> Posture {
+        let clip = &self.clip;
+        let mut pose = clip.sample(skeleton, self.at.min(clip.info.duration));
+        if !self.driven {
+            pose.strip_root_motion(skeleton.root(), clip.info.pin);
+        }
+        pose
+    }
+}
 
 /// What a held clip met, for the scripts.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -63,8 +97,9 @@ pub trait Stage {
     fn timing(&mut self, name: &str) -> Result<Timing, String>;
     /// Whether `guid` is drawn.
     fn drawn(&mut self, guid: u32) -> bool;
-    /// Holds `guid`, drawn, in the clip named `name`; or why not.
-    fn hold(&mut self, guid: u32, name: &str) -> Result<(), String>;
+    /// Holds `guid`, drawn, in the clip named `name`, `driven` by its
+    /// root or not; or why not.
+    fn hold(&mut self, guid: u32, name: &str, driven: bool) -> Result<(), String>;
     /// Moves their held pose to `time`; false once they are gone or
     /// someone else has taken it off.
     fn seek(&mut self, guid: u32, time: f32) -> bool;
@@ -87,6 +122,7 @@ enum Pose {
 struct Play {
     guid: u32,
     pose: Pose,
+    driven: bool,
     time: f32,
     /// Its events in time order: (seconds, name, a voice line).
     events: Vec<(f32, String, bool)>,
@@ -204,7 +240,7 @@ impl Stage for Scene {
         rig_of(self, guid).is_some()
     }
 
-    fn hold(&mut self, guid: u32, name: &str) -> Result<(), String> {
+    fn hold(&mut self, guid: u32, name: &str, driven: bool) -> Result<(), String> {
         let skeleton = Arc::clone(
             &rig_of(self, guid)
                 .ok_or("no such character drawn")?
@@ -228,8 +264,8 @@ impl Stage for Scene {
                     "does not move"
                 }
             );
-            // Where the clip as made puts the camera's bone beside her, so
-            // what the pin takes out can be read.
+            // Where the clip as made puts the camera's bone beside her, and
+            // whether she is drawn there or pinned.
             let nodes = skeleton.model_matrices(&bound.sample(&skeleton, 0.0));
             let at = |i: Option<usize>| Some(nodes.get(i?)?.w_axis.truncate());
             let camera = skeleton
@@ -239,24 +275,32 @@ impl Stage for Scene {
             let parent = camera.and_then(|i| skeleton.parents[i]);
             eprintln!(
                 "raw-clip: {name}: it starts with the root at {:.2?}, the pelvis at {:.2?}, \
-                 Bone_Attach_Root at {:.2?} under node {:08x?}; the root is pinned at {:.2}",
+                 Bone_Attach_Root at {:.2?} under node {:08x?}; {}",
                 at(Some(skeleton.root())),
                 at(skeleton.pelvis()),
                 at(camera),
                 parent.map(|p| skeleton.name_hashes[p]),
-                bound.info.pin
+                if driven {
+                    "it drives her".to_owned()
+                } else {
+                    format!("the root is pinned at {:.2}", bound.info.pin)
+                }
             );
         }
         let rig = rig_of(self, guid).ok_or("no such character drawn")?;
-        rig.scripted = Some((Arc::new(bound), 0.0));
+        rig.scripted = Some(Scripted {
+            clip: Arc::new(bound),
+            at: 0.0,
+            driven,
+        });
         Ok(())
     }
 
     fn seek(&mut self, guid: u32, time: f32) -> bool {
-        let Some((_, at)) = rig_of(self, guid).and_then(|r| r.scripted.as_mut()) else {
+        let Some(held) = rig_of(self, guid).and_then(|r| r.scripted.as_mut()) else {
             return false;
         };
-        *at = time;
+        held.at = time;
         true
     }
 
@@ -268,7 +312,8 @@ impl Stage for Scene {
 }
 
 impl RawClips {
-    /// Plays clip `name` once on character `guid`, from its start: its
+    /// Plays clip `name` once on character `guid`, from its start and
+    /// `driven` by its root or not ([`Scripted::driven`]): its
     /// length and whether they are drawn in it yet, or why not. One not
     /// drawn is taken only when `person` (a clip on anything else, the HQ
     /// exterior's intercom, meets nothing).
@@ -277,6 +322,7 @@ impl RawClips {
         stage: &mut impl Stage,
         guid: u32,
         name: &str,
+        driven: bool,
         person: bool,
     ) -> Result<(f32, bool), String> {
         let drawn = stage.drawn(guid);
@@ -285,7 +331,7 @@ impl RawClips {
         }
         let Timing { length, events } = stage.timing(name)?;
         let pose = if drawn {
-            stage.hold(guid, name)?;
+            stage.hold(guid, name, driven)?;
             Pose::Held
         } else {
             Pose::Waiting(name.to_owned())
@@ -294,6 +340,7 @@ impl RawClips {
         self.plays.push(Play {
             guid,
             pose,
+            driven,
             time: 0.0,
             events,
             next: 0,
@@ -309,7 +356,7 @@ impl RawClips {
             if let Pose::Waiting(name) = &p.pose
                 && stage.drawn(p.guid)
             {
-                p.pose = match stage.hold(p.guid, name) {
+                p.pose = match stage.hold(p.guid, name, p.driven) {
                     Ok(()) => {
                         eprintln!(
                             "raw-clip: {:#x} drawn {:.1} s into {name}: posed in it",
@@ -367,6 +414,7 @@ mod tests {
         let mut p = Play {
             guid: 1,
             pose: Pose::Held,
+            driven: true,
             time: 0.0,
             events: vec![
                 (0.0, "CinematicStart".into(), false),
@@ -392,11 +440,60 @@ mod tests {
         assert!(p.due().is_empty());
     }
 
+    /// A briefing, made up: her clip's root is 2 m off her hardpoint, the
+    /// camera's bone beside her. Driven, she and the camera are where the
+    /// clip has them, now and as it walks her on; else she is over her
+    /// place, the camera carried with her.
+    #[test]
+    fn a_driven_clip_keeps_its_root_off_her_place() {
+        use m2_assets::Transform;
+        use m2_assets::animation::Clip;
+        use m2_engine::anim::Local;
+        use m2_math::glam::{Mat4, Quat, Vec3};
+        let rest = |y: f32| Local {
+            translation: Vec3::Y * y,
+            rotation: Quat::IDENTITY,
+            scale: Vec3::ONE,
+        };
+        let skeleton = Skeleton {
+            name_hashes: vec![10, 11, CINEMATIC_BONE],
+            parents: vec![None, Some(0), Some(0)],
+            rest: vec![rest(0.0), rest(1.0), rest(0.0)],
+            inverse_bind: vec![Mat4::IDENTITY; 3],
+        };
+        let at = |x: f32, y: f32, z: f32| {
+            let mut t = Transform::default();
+            (t.translation.x, t.translation.y, t.translation.z) = (x, y, z);
+            t
+        };
+        let frame = |x: f32| vec![at(x, 0.0, 1.0), at(0.0, 1.0, 0.0), at(3.0, 1.5, 0.0)];
+        let tracks = vec![10, 11, CINEMATIC_BONE];
+        let clip = Clip::from_frames(1.0, tracks, &[frame(2.0), frame(4.0)]);
+        let clip = Arc::new(BoundClip::bind(1, clip, &skeleton).expect("binds"));
+        let places = |driven: bool, at: f32| {
+            let clip = Arc::clone(&clip);
+            let pose = Scripted { clip, at, driven }.pose(&skeleton);
+            let nodes = skeleton.model_matrices(&pose);
+            [1, 2].map(|i| nodes[i].w_axis.truncate())
+        };
+        let near = |[body, camera]: [Vec3; 2], b: Vec3, c: Vec3| {
+            assert!(body.distance(b) < 1e-3, "{body}");
+            assert!(camera.distance(c) < 1e-3, "{camera}");
+        };
+        let v = Vec3::new;
+        near(places(true, 0.0), v(2.0, 1.0, 1.0), v(5.0, 1.5, 1.0));
+        near(places(true, 9.0), v(4.0, 1.0, 1.0), v(7.0, 1.5, 1.0));
+        near(places(false, 0.0), v(0.0, 1.0, 0.0), v(3.0, 1.5, 0.0));
+        near(places(false, 9.0), v(0.0, 1.0, 0.0), v(3.0, 1.5, 0.0));
+    }
+
     /// A stage with no game files: who is drawn, and who is held where.
     #[derive(Default)]
     struct Cast {
         drawn: Vec<u32>,
         held: Vec<(u32, f32)>,
+        /// Who was held in a clip that drives them.
+        driven: Vec<u32>,
     }
 
     impl Stage for Cast {
@@ -415,8 +512,9 @@ mod tests {
             self.drawn.contains(&guid)
         }
 
-        fn hold(&mut self, guid: u32, _: &str) -> Result<(), String> {
+        fn hold(&mut self, guid: u32, _: &str, driven: bool) -> Result<(), String> {
             self.held.push((guid, 0.0));
+            self.driven.extend(driven.then_some(guid));
             Ok(())
         }
 
@@ -433,7 +531,10 @@ mod tests {
     #[test]
     fn a_person_not_yet_drawn_says_their_lines_and_is_posed_when_drawn() {
         let (mut cast, mut raw) = (Cast::default(), RawClips::default());
-        assert_eq!(raw.start(&mut cast, 7, "Starter", true), Ok((10.0, false)));
+        assert_eq!(
+            raw.start(&mut cast, 7, "Starter", true, true),
+            Ok((10.0, false))
+        );
         raw.tick(&mut cast, 3.0);
         assert_eq!(
             raw.take_met(),
@@ -446,6 +547,7 @@ mod tests {
         cast.drawn.push(7);
         raw.tick(&mut cast, 1.0);
         assert_eq!(cast.held, [(7, 4.0)]);
+        assert_eq!(cast.driven, [7], "by its root, drawn late or not");
         raw.tick(&mut cast, 6.0);
         assert_eq!(raw.take_met(), [(7, Met::Event("CinematicEnd".into()))]);
         raw.release(&mut cast);
@@ -455,7 +557,7 @@ mod tests {
     #[test]
     fn a_clip_on_no_person_meets_nothing() {
         let (mut cast, mut raw) = (Cast::default(), RawClips::default());
-        assert!(raw.start(&mut cast, 7, "Intercom", false).is_err());
+        assert!(raw.start(&mut cast, 7, "Intercom", true, false).is_err());
         raw.tick(&mut cast, 3.0);
         assert!(raw.take_met().is_empty());
     }
