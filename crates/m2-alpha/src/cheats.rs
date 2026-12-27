@@ -425,7 +425,8 @@ pub fn apply(
                 Some(ahead(from, yaw, AHEAD))
             } else {
                 let markers = mission.map(|m| m.view().markers).unwrap_or_default();
-                nearest(from, markers.iter().map(|m| m.at))
+                // At a building's foot, not where its marker stands.
+                nearest(from, markers.iter().map(|m| m.at - Vec3::Y * m.lift))
             };
             match to {
                 Some(to) if on_foot => {

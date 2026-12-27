@@ -53,7 +53,7 @@ The record:
 |---|---|
 | +0x00 | flags: bits 2–3 kind (1 disc, 2 tripwire); 0x10 model made; 0x20 pulse; 0x40 made by `Pulse`; 0x80 has a yaw |
 | +0x04 | width (tripwire) or radius (disc) |
-| +0x08 | lift; −1 means "from the top of the followed object's body" |
+| +0x08 | lift; −1 means "from the top of the followed object's body" ([gap note](gaps/bounty-markers.md)) |
 | +0x0C | size on screen |
 | +0x10 | yaw |
 | +0x14, +0x18 | near and far fade distances |
