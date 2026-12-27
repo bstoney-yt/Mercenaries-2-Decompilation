@@ -9,7 +9,7 @@
 //! Then the cars and tanks the state layers give a patrol of their own (with
 //! a layer named, all of its cars and tanks): their path entity, how many
 //! points it has and the `Haste`. For OilCon002's armoured trucks the layer
-//! to name is `vz_state_oilcon002_objectives02`
+//! to name is `vz_state_oilcon002_objectives`
 //! (docs/fidelity/gaps/oilcon002-armoured-trucks.md).
 //!
 //! Prints names, hashes and positions only.
