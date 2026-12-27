@@ -3907,6 +3907,7 @@ mod tests {
             linear: false,
             lod_bias: 0.0,
             flags: 0,
+            solid: false,
         };
         let (mountain, other) = (ground(10), ground(11));
 
@@ -4134,6 +4135,7 @@ mod tests {
             linear: false,
             lod_bias: 0.0,
             flags: 0,
+            solid: false,
         }
     }
 

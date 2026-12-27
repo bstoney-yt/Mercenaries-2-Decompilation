@@ -1,5 +1,10 @@
 # Blank road signs (R1, #1647)
 
+**Update 2026-12-27:** the sign records have been read since. Path d below
+is shown, for specular and normal maps rather than the picture, and
+corrected; b, c, e, f and g are ruled out for the signs looked at:
+[road-sign-faces.md](road-sign-faces.md). The rest is as it stood before.
+
 Unknown pending investigation · P3. Reported from the 2026-12-17 playtest:
 the sign boards show no text or picture. No place, time or screenshot.
 [R1](../GAPS.md#r1) lists three paths that could do it; this adds what has
