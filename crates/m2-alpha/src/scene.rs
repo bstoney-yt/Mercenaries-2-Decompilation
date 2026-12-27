@@ -4861,7 +4861,7 @@ impl Scene {
                 }
                 v.model.lamps = lamps;
                 let mut nodes = v.spec.posed_nodes_aimed(
-                    &world.physics.vehicle_wheels(id),
+                    &crate::bars::wheels_drawn(&v.spec, &world.physics, id),
                     v.rolled,
                     v.turret,
                     v.gun,

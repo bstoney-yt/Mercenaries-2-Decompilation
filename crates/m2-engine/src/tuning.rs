@@ -997,6 +997,33 @@ impl Handling {
         let most = self.swing(speed) * range * dt;
         angle + (want - angle).clamp(-most, most)
     }
+
+    /// The angle its front wheels are drawn at after `dt` s from `drawn`,
+    /// radians, with them really at `angle` ([`steer`](Self::steer)); the
+    /// rest as [`range`](Self::range) takes it.
+    ///
+    /// From the 360 code, at the end of the same wheel step
+    /// (0x821A0330..0x821A0368, the wheel's +0x84): it goes 5 (0x820BAF84)
+    /// x `dt` of the way left, all of it at most, towards the lock times the
+    /// wheel's share of the lock its speed leaves it. So standing it ends at
+    /// the wheel's angle, and at speed it goes past it, by 1 over the range.
+    /// The original's bone track (0x824157E0) and its riders' hands
+    /// (0x822A6538) read this one, never the wheel's own. Here nothing drives by
+    /// it.
+    pub fn steer_drawn(
+        &self,
+        drawn: f32,
+        angle: f32,
+        fast: f32,
+        throttle: f32,
+        brake: f32,
+        dt: f32,
+    ) -> f32 {
+        const RATE: f32 = 5.0;
+        let limit = self.steer_lock * self.range(fast, throttle, brake);
+        let share = if limit == 0.0 { 0.0 } else { angle / limit };
+        drawn + (self.steer_lock * share - drawn) * (RATE * dt).min(1.0)
+    }
 }
 
 /// Eases `from` towards `to` over `dt` s as the 360 code does (from the
@@ -3515,6 +3542,51 @@ mod tests {
         assert!((t.boost(0.0, true, -1.0, 5.0, dt) + 0.025 * 0.75).abs() < 1e-5);
         assert!((t.boost(0.5, false, 1.0, 0.0, dt) - 0.45).abs() < 1e-5);
         assert_eq!(t.boost(0.0, true, 1.0, 10.0, dt), 0.0);
+    }
+
+    /// The drawn front wheel (0x821A0368) on the Chopper's record as read
+    /// from the original's memory: at a steady wheel it ends past it by as
+    /// much as was worked out from recordings in Xenia (issue 1758), within
+    /// 6%, at the middle of each band of speed measured. Standing it ends at
+    /// the wheel's angle.
+    #[test]
+    fn a_front_wheel_is_drawn_past_its_angle_at_speed() {
+        let h = Handling {
+            steer_lock: 0.7,
+            high_speed_loss: 0.73,
+            loss_braking: 0.5,
+            loss_coasting: 0.72,
+            ..Handling::DEFAULT
+        };
+        let settle = |kmh: f32, angle: f32, step: f32| {
+            (0..(3.0 / step) as usize).fold(0.0, |drawn, _| {
+                h.steer_drawn(drawn, angle, kmh / 110.0, 1.0, 0.0, step)
+            })
+        };
+        let tick = 1.0 / 60.0;
+        for (kmh, factor) in [
+            (0.0, 1.0),
+            (27.5, 1.17),
+            (37.5, 1.31),
+            (42.5, 1.38),
+            (57.5, 1.54),
+            (62.5, 1.70),
+            (67.5, 1.76),
+        ] {
+            for angle in [0.2, -0.2] {
+                let past = settle(kmh, angle, tick) / angle;
+                assert!((past / factor - 1.0).abs() < 0.06, "{kmh}: {past}");
+            }
+        }
+        // 5 x dt of the way a step: 1/12 in 1/60 s, all of it past 1/5 s.
+        assert!((h.steer_drawn(0.0, 0.6, 0.0, 1.0, 0.0, tick) - 0.05).abs() < 1e-6);
+        assert!((h.steer_drawn(0.0, 0.6, 0.0, 1.0, 0.0, 0.5) - 0.6).abs() < 1e-6);
+        // No lock, nowhere to go.
+        let none = Handling {
+            steer_lock: 0.0,
+            ..h
+        };
+        assert_eq!(none.steer_drawn(0.0, 0.0, 0.5, 1.0, 0.0, tick), 0.0);
     }
 
     // A steering record is taken field by field: a 0 is a 0, and only a

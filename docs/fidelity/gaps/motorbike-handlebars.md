@@ -15,8 +15,8 @@ game's data was at hand, so nothing was read in them again.
      A14A4912 holds its `SteerSweep` clip at (angle + 45°) / 90°, the angle
      the car's steering wheel's (+0x84), held to 45° either way. Other seats
      take one of four banded clips (`SteerLeft45` and so on) by the steer.
-   - **What sets that +0x84 angle: Unknown.** No note says whether it is a
-     front wheel's, on what scale it is, or whether it follows the stick.
+   - **What sets that +0x84 angle:** the front wheel's step (0x821A0368),
+     found since: [motorbike-hands-scale.md](motorbike-hands-scale.md).
    - **Which end of that clip is left: Unknown.** The notes disagree on the
      sign: the same function's bands have positive to the left; the bike's
      balance (0x8219D800) was read as positive to the right.
@@ -47,9 +47,9 @@ game's data was at hand, so nothing was read in them again.
    repository), the notes above. No footage or recording of a bike steering.
 6. **Correction**, drawn only:
    - Hands are held by the 360's formula, with our front wheel's angle for
-     its +0x84 one (`hands_at`, `crates/m2-alpha/src/bars.rs`; its scale, still
-     open: [motorbike-hands-scale.md](motorbike-hands-scale.md)). That the one
-     stands for the other is **inferred**; the scale could differ.
+     its +0x84 one (`hands_at`, `crates/m2-alpha/src/bars.rs`). Since then
+     hands and bars go by that one itself:
+     [motorbike-hands-scale.md](motorbike-hands-scale.md).
    - Which end is left is measured from the clip: the end at which the line
      through her hands is turned left. **Inferred**: that the original's
      hands go with its handlebars. **Invented**: a clip turning them less than
