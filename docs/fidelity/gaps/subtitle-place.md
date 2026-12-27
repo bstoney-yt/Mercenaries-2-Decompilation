@@ -22,8 +22,9 @@ open. No 360 picture was measured, and it is not play checked.
      and the parent's corrected box, by its own anchors (`0x82390550`, the
      parent set by `0x823904E0`). `AddWidgetChild` (`0x8231E000`) corrects
      nothing, but the script activates each line after joining it to the
-     buffer, and a text's first activation (`0x82380448`, `0x8238A660`)
-     corrects it again. `SplitText` (`0x8231FF68`) copies the font, scale,
+     buffer, and a text's first activation corrects it again: `0x82380448`
+     calls `0x8238A660`, which jumps through slot +0x60 of the text's table
+     (`0x820DB268`), and that holds `0x82390550`. `SplitText` (`0x8231FF68`) copies the font, scale,
      anchors, box, justification, colour and viewport; the text buffer then
      sets the box itself, so a split line lands where a whole one does.
    - From these, at 16:9 a subtitle's left edge is at 403 of 1280, **31.5%**
@@ -39,7 +40,7 @@ open. No 360 picture was measured, and it is not play checked.
 
    | At 1280 x 720 | Left, right | Top, bottom of the lines |
    |---|---|---|
-   | Prompt | 420, 824 | 516, 555 (its box ends at 540) |
+   | Prompt | 420, 824 | 516, 555 (its text box ends at 540) |
    | Subtitle, one line | 403, 853 | 552, 586 |
    | Subtitle, three lines | 403, 853 | 552, 654 |
    | A split one, three lines shown | 403, 853 | 552, 654 |
@@ -53,7 +54,32 @@ open. No 360 picture was measured, and it is not play checked.
      prompt;
    - the mission message's picture is laid out at 192, 276 to 448, 404, and a
      subtitle begins at 368. Whether both are ever up together was not
-     followed.
+     followed;
+   - at **4:3 only**, the vehicle's name (next table).
+
+   The other HUD texts, by their boxes in the same layout script (recovered
+   data), against the subtitle's 164, 368 to 464, 438. Compared as boxes with
+   the correction worked out by hand, not run in the port as the prompt was:
+
+   | Text | Box, anchors of its group | Against the subtitle |
+   |---|---|---|
+   | `Vehicle Name` | 90, 360 to 184, 376, left bottom | **4:3: overlaps** by 20 across and 8 down. 16:9: clear, it ends at 276 of 1280 and the subtitle starts at 403 |
+   | `MessageBox` | 160, 30 to 460, 104, middle top | clear, far above |
+   | `Tutorial Text` | 385, 240 to 585, 300, right bottom | clear, above |
+   | Radar's `Map Label` | 484, 304 to 586, 320, right bottom | clear, above; the radar's own box, from 460, 300 to 586, 436, shares 4 across at 4:3 |
+   | Health `Counter` | 111, 403 to 141, 421, left bottom | clear, left |
+   | Support menu's texts | within 107, 258 to 250, 304, left top | clear, above |
+   | Faction `Timer` and `mood` | 463, 179 to 548, 195, middle | clear, above |
+   | Money, fuel and their reasons | within 65, 97 to 334, 172, left top | clear, above |
+   | Ammunition, weapon name, explosives | above 104 | clear, above |
+   | Objective tray | 464, 112 to 584, 148, right top | clear by the box; its texts are made by `MrxGuiHudObjectiveTray` and their size was not followed |
+
+   The name shows in a vehicle, which is the player's case. It is one line,
+   left-aligned and not wrapped, so a long one runs past its box: at 16:9 it
+   would need 268 of 1280, against a box of 141, to reach a subtitle. No real
+   name was measured. **Not compared**: texts whose place the calling script
+   gives or animates (the mission message's, the event and text fanfares, the
+   "classy" text over the whole screen) and the Flash movies.
 
    The box is low in the middle, where the player's car also is. No rule that
    moves it for a car was found in the scripts read.
@@ -71,7 +97,8 @@ open. No 360 picture was measured, and it is not play checked.
 ## Play check
 
 Subtitles on, 16:9. Get into a car, drive during talk, and take a screenshot
-with a subtitle up and one with a use prompt up as well. The subtitle should
+with a subtitle up, one with a use prompt up as well, and one just after
+getting in, while the vehicle's name shows at the lower left. The subtitle should
 start at about 31.5% of the width (806 of 2560) and 77% of the height, with
 the prompt just above it. A start at about 26% would be wrong. Keep the lines
 `subtitle ...: put up` of the console log, and `hud call

@@ -59,7 +59,8 @@ read is right is not settled, so it stays.
 
 ## Play check
 
-Subtitles on, 16:9, screenshots:
+16:9, screenshots (the subtitles' own check is in
+[subtitle-place.md](subtitle-place.md)):
 
 - Save with an objective box shown: "Saving" stays clear of it.
 - Stand within 20 m of a pickup behind a wall: its icon shows, as now.
