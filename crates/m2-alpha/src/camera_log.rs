@@ -21,8 +21,8 @@ const CUT_WAIT: f32 = 0.25;
 /// What is looked for of a person: this far over their feet.
 const CHEST: f32 = 1.3;
 
-/// A node in the world: its place and all three of its axes, as which one
-/// the camera looks down is inferred (z).
+/// A node in the world: its place and all three of its axes. The camera
+/// looks against its z ([`m2_game::script_camera`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Node {
     pub position: Vec3,
@@ -97,8 +97,7 @@ impl Node {
     }
 
     /// Each of `cast` (guid and feet) within 30 m: how far, and which way
-    /// by the node's own x, y and z. The axis the camera truly looks down
-    /// is the one near 1 (or -1) for whoever a shot is of.
+    /// by the node's own x, y and z: near -1 on z for whoever a shot is of.
     pub fn cast(&self, cast: &[(u32, Vec3)]) -> String {
         let seen: Vec<String> = cast
             .iter()

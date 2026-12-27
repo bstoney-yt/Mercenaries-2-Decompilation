@@ -4339,16 +4339,23 @@ impl MissionLink {
             };
             let mut w = mission.world().borrow_mut();
             // Who the log says the camera sees: her and the people the
-            // scripts made, where they stand.
+            // scripts made, where they are drawn (a briefing's clip drives
+            // them off their places).
             let cast = || -> Vec<(u32, Vec3)> {
                 let people = scene.people.npcs.iter().filter_map(|n| {
                     let g = n.spawn.filter(|&g| scene.people.made_by_scripts(g))?;
-                    Some((g, n.character.position))
+                    Some((
+                        g,
+                        drawn_feet(&n.rig, n.model_matrix(), n.character.position),
+                    ))
                 });
-                let her = scene.player.iter();
-                her.map(|p| (PLAYER, p.character.position))
-                    .chain(people)
-                    .collect()
+                let her = scene.player.iter().map(|p| {
+                    let feet = p.character.position;
+                    let rig = p.model.as_ref().map(|(_, rig)| rig);
+                    let drawn = rig.map(|r| drawn_feet(r, p.model_matrix(), feet));
+                    (PLAYER, drawn.unwrap_or(feet))
+                });
+                her.chain(people).collect()
             };
             // The bones and hardpoints the camera is put on, where their
             // models have them now.
@@ -4377,12 +4384,12 @@ impl MissionLink {
                         Ok(node) => eprintln!(
                             "camera: on {object:#x}'s node {bone:08x} (clip {clip:08x?} at \
                              {:.2?} s, {why}): at {:.2}, {:.2} from its origin, looking {:.2} \
-                             (its z); its x {:.2}, y {:.2}; who, by its own axes: {}; solid \
-                             along them (m): {}",
+                             (against its z); its x {:.2}, y {:.2}; who, by its own axes: {}; \
+                             solid along them (m): {}",
                             held.map(|(_, t)| t),
                             node.position,
                             node.position - origin,
-                            node.axes[2],
+                            -node.axes[2],
                             node.axes[0],
                             node.axes[1],
                             node.cast(&cast()),
@@ -11332,14 +11339,17 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
         // A briefing frame's clip for one of its actors, by name.
         // The scripts hear how long it runs, drawn or not (`Event.
         // HumanAnimationNearlyCompleted`: the briefings' spiel lines).
-        Command::RawClip { guid, clip } => {
+        Command::RawClip { guid, clip, driven } => {
             let person = game.scene.people.made_by_scripts(*guid)
                 || game
                     .scene
                     .world
                     .as_ref()
                     .is_some_and(|w| is_spawn(w, *guid));
-            let length = match game.raw.start(&mut game.scene, *guid, clip, person) {
+            let started = game
+                .raw
+                .start(&mut game.scene, *guid, clip, *driven, person);
+            let length = match started {
                 Ok((length, drawn)) => {
                     let yet = if drawn { "" } else { ", not drawn yet" };
                     eprintln!("raw-clip: {guid:#x} plays {clip} ({length:.2} s{yet})");
@@ -13099,7 +13109,15 @@ fn actor_clip(scene: &crate::scene::Scene, guid: u32) -> Option<(u32, f32)> {
             .find(|n| n.spawn == Some(guid))?
             .rig
     };
-    rig.scripted.as_ref().map(|(c, at)| (c.hash, *at))
+    rig.scripted.as_ref().map(|held| (held.clip.hash, held.at))
+}
+
+/// Where `rig`'s body stands as drawn by `to_world`: under its pelvis in
+/// a clip the scripts hold it in, else its own place `feet`.
+fn drawn_feet(rig: &crate::scene::Rig, to_world: m2_math::glam::Mat4, feet: Vec3) -> Vec3 {
+    let pelvis = rig.scripted.as_ref().and(rig.skeleton.pelvis());
+    let node = pelvis.and_then(|i| rig.posed().0.get(i).copied());
+    node.map_or(feet, |m| (to_world * m).w_axis.truncate().with_y(feet.y))
 }
 
 /// Node `name` of a prop's model (`nodes`) with the prop standing at `at`.
@@ -13144,7 +13162,7 @@ fn place_camera_bones(
             Some((origin, node)) => camera_bone(bone, node, origin),
             None => Err("it isn't drawn"),
         };
-        // The log hears the whole node: which axis is the view's is inferred.
+        // The log hears the whole node.
         let whole = found.and_then(|f| f.1).map(crate::camera_log::Node::new);
         tell(
             object,
@@ -13163,8 +13181,8 @@ fn place_camera_bones(
 const CAMERA_BONE_LOWEST: f32 = 0.5;
 
 /// Where the scripts' camera stands on bone or hardpoint `bone`, at `node`
-/// in the world (its object standing at `feet`), looking down its z axis
-/// (inferred), or why it can't. The height is asked only of the cinematic
+/// in the world (its object standing at `feet`), looking against its z axis
+/// (from the 360 code: 0x824c77e8 negates it), or why it can't. The height is asked only of the cinematic
 /// state's bone, which a briefing frames its shot with (invented: the
 /// 360's camera takes the bone wherever it is).
 fn camera_bone(
@@ -13179,7 +13197,7 @@ fn camera_bone(
     }
     Ok(m2_game::script_camera::BoneAt {
         position,
-        forward: m.z_axis.truncate().normalize_or(Vec3::Z),
+        forward: (-m.z_axis.truncate()).normalize_or(Vec3::Z),
     })
 }
 
@@ -13461,7 +13479,7 @@ mod tests {
         let v = w.script_view().unwrap();
         let want = turned * local;
         assert!(v.eye.distance(want.w_axis.truncate()) < 1e-2, "{}", v.eye);
-        assert!(v.forward().distance(want.z_axis.truncate()) < 1e-3);
+        assert!(v.forward().distance(-want.z_axis.truncate()) < 1e-3);
         // A model without it: her own camera, not the set's origin.
         assert!(place(&[], w));
     }
@@ -13514,7 +13532,7 @@ mod tests {
         assert!(shot.position.distance(feet + Vec3::Y * 1.6) < 1e-3);
         assert!(
             shot.forward
-                .distance(Vec3::new(1.0f32.sin(), 0.0, 1.0f32.cos()))
+                .distance(-Vec3::new(1.0f32.sin(), 0.0, 1.0f32.cos()))
                 < 1e-5
         );
         assert!(camera_bone(CINEMATIC_BONE, Some(posed(0.0)), feet).is_err());
@@ -14824,8 +14842,9 @@ mod tests {
             .exec()
             .unwrap();
         let w = &mut world.borrow_mut();
-        // In her own space the starter is 1 m ahead of her.
-        let bone = spot(-0.2, Vec3::new(0.5, 1.5, -1.0));
+        // In her own space the starter is 1 m ahead of her; the bone's back
+        // is to them, as a camera looks against its z.
+        let bone = spot(std::f32::consts::PI - 0.2, Vec3::new(0.5, 1.5, -1.0));
         let feet = |w: &m2_game::api::ScriptWorld, g: u32| Vec3::from(*w.objects[&g].position);
         let her = spot(w.objects[&1].yaw, feet(w, 1));
         let at = feet(w, 1);
