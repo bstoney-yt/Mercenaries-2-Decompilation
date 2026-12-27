@@ -62,8 +62,12 @@ Inferred:
 
 - The part struck is told by the place, the port's building being one body.
 - A part's blast distance is to its shapes' box along the model's axes.
+
+The port's own, not the original's (Invented):
+
 - A building none of whose shapes stands on a part with health is worn whole,
-  as before.
+  as before this change. On the 360 a hit on a named node the object's table
+  lacks does nothing, to the node or to the object (0x82289020, 0x82187C10).
 
 ## The layer taken down and put back
 
