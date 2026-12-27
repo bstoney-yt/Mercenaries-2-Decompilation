@@ -1,6 +1,9 @@
 //! Parts a script switches on an object (`Vehicle.SetParts`): lamps, whose
 //! nodes are shown and hidden, and bones that turn on their own
-//! (`BoneCtrlLocalRotation`). An alarm tower's lights are both (#1756).
+//! (`BoneCtrlLocalRotation`). An alarm tower's script asks for both as its
+//! alarm is raised (#1756). Inferred: that its template has both, and so that
+//! its light turns this way; no tower's records have been seen, and the alarm
+//! log line tells.
 //!
 //! From the 360 code:
 //! - `Vehicle.SetParts` (0x82348AF8) goes to 0x82276828, which walks the

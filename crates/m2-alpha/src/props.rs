@@ -736,6 +736,12 @@ impl Props {
             .set(parts, kind, on);
     }
 
+    /// Tests: the lamp nodes switched on `entity`.
+    #[cfg(test)]
+    pub(crate) fn lamps_for_test(&self, entity: u32) -> &[(u32, bool)] {
+        self.switched.get(&entity).map_or(&[], |s| &s.lamps)
+    }
+
     /// The switched parts `dt` seconds on: the bones turning turn.
     pub fn step_switched(&mut self, dt: f32) {
         let ready: Vec<u32> = (self.switch_asks.keys().copied())
@@ -4487,7 +4493,7 @@ impl Props {
                                 .draw_posed_as(backend, queue, at, &nodes, &skin, Some(&hide))?;
                         }
                         _ => match switched.and_then(|(s, k)| Some((k, s.pose(k)?))) {
-                            // A bone of its own turning (a tower's light):
+                            // A bone turning on its own (a tower's):
                             // in another place each frame.
                             Some((skel, pose)) => {
                                 queue.moved(true);

@@ -129,8 +129,10 @@ The rule for vehicles of physics kind 3 uses the throttle at +0x28 of the
 drive (dead zone 0.1) and the forward speed. Open: what it means exactly.
 
 The scripts switch parts by the same kinds (`Vehicle.SetParts`, 0x82276828).
-Kind 4, `CtrlRotation`, is no lamp: it turns a bone on its own, as an alarm
-tower's light does ([gaps/alarm-tower-lights.md](gaps/alarm-tower-lights.md)).
+Kind 4, `CtrlRotation`, is no lamp: it switches a bone that turns on its own.
+Inferred: that an alarm tower's light turns so; its script asks for it, but no
+tower's records have been seen
+([gaps/alarm-tower-lights.md](gaps/alarm-tower-lights.md)).
 
 `VehLights_UpdateHead` 0x82276A90 switches a vehicle's kind 5 lamps
 (list 0x78CF19B9) on when a value (+0x160 or +0x158) is at most 5. Open:

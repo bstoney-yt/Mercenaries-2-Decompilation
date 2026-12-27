@@ -24,7 +24,7 @@
 //! The `Alarm` script does the rest: `OnUse` with `true` raises the alarm
 //! (`AlarmActivated`: it turns on the spawners of the buildings labelled
 //! `Occupied` within 100 m, `DangerousBuilding.TurnOn(buildings, true,
-//! false, true)`, sounds the siren, lights the lamp and sets it turning
+//! false, true)`, sounds the siren, asks for the lamp and a turning bone
 //! (`Vehicle.SetParts` of `LightFront` and `CtrlRotation`), mutes the siren
 //! after 60 s, and checks every 8 s whether one of those buildings is
 //! still standing, lowering the alarm when none is); with `false` it

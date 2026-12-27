@@ -23,8 +23,12 @@ has not been played.
 | A track without both rates turns at full speed while on, and stops where it is when off | none read | Inferred |
 | Each tower's nodes, bone, axis and speed | the player's own data, not seen here | Unknown until logged |
 
-So a raised tower's light turns because the script switches on a bone
-controller. It is not a flash, a material animation or an effect.
+**Inferred**: that a raised tower's light turns by such a bone controller. The
+script asks for it, but `Vehicle.SetParts` does nothing for a part the
+template lacks, and no tower's `VehiclePart` or `BoneCtrlLocalRotation` record
+has been seen. A material animation or an effect on the light is not ruled
+out. The `alarm tower:` line from the play check settles whether the records
+are there: it names the bone, or says that there is no controller.
 
 ## Port before
 
@@ -33,14 +37,17 @@ controller. It is not a flash, a material animation or an effect.
 - [turrets-and-lights.md](../turrets-and-lights.md) maps the lamp switch
   (0x82276610) for a driver's lamps only; its kind 4 was not noted.
 - [animation-tables-and-bone-tracks.md](../animation-tables-and-bone-tracks.md)
-  maps the local rotation track and lists it as not ported.
+  maps the local rotation track; its port table did not name it.
+- [coverage.md](../../coverage.md) lists the lamps, the bone tracks and the
+  outpost alerts as mapped. It says nothing of what drives a tower's light.
 
 ## Port now
 
 `m2_engine::bone_spin` holds the lamp nodes and the turning bones, and
-`Props::switch_part` keeps them for each shown tower. The lamp shows only while
-its script has it on, and the bone turns while `CtrlRotation` is on, by the
-values in the tower's own record.
+`Props::switch_part` keeps them for each shown tower. If the tower's template
+has the records, its lamp shows only while its script has it on, and its bone
+turns while `CtrlRotation` is on, by the record's own values. Without them
+nothing changes from before.
 
 Limits:
 
@@ -71,12 +78,15 @@ here: it is the siren half.
 
 Made-up data only: the three tests in `bone_spin.rs`,
 `a_towers_switched_parts_wait_for_it_and_go_with_it` (`props.rs`) and the tests
-in `alarm_log.rs`. Reading the two records out of a layer has no test.
+in `alarm_log.rs`, and `a_scripts_set_parts_reaches_the_tower` (`mission.rs`).
+The step made each frame (`game.rs`) and the handing over of the records
+(`scene.rs`) have no test. Reading the two records out of a layer has no test.
 
 ## Play check
 
-By day and again by night, find an outpost with an alarm tower. Before the
-alarm its red light should be out. Raise the alarm and stand near: the light
-should come on and turn. Lower it: the light should go out. Keep the
+By day and again by night, find an outpost with an alarm tower. If its template
+has the records, its red light is out before the alarm, comes on and turns as
+it is raised, and goes out as it is lowered. If the light stays steady, the
+line says which record or node is missing. Keep the
 `alarm tower:` lines. If the original can be compared, time ten turns of the
 light in both, which settles the inferred step.

@@ -80,7 +80,8 @@ shown.**
 
 ## The lights
 
-Found and changed since: [alarm-tower-lights.md](alarm-tower-lights.md). What
+Traced further and changed since, though what a tower's own records hold is
+still not seen: [alarm-tower-lights.md](alarm-tower-lights.md). What
 this note says of them, here and in the log line, is as it stood before.
 
 ## The log line

@@ -3,7 +3,7 @@
 //! what drives its lights. It only reports.
 //!
 //! From samples (`m2_game::alarm`): the tower's `Alarm` script sounds the
-//! siren (`Sound.CueSound`), shows the lamp and sets it turning
+//! siren (`Sound.CueSound`) and asks for its lamp and a turning bone
 //! (`Vehicle.SetParts` of `LightFront` and `CtrlRotation`) as its `OnUse`
 //! hears `true`, so what it asked is among the commands of the step the
 //! alarm was raised in.
