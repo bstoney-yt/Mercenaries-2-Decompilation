@@ -4348,6 +4348,11 @@ impl Scene {
             }
             Loaded::Marker(hash, cpu, nodes) => {
                 eprintln!("marker model {hash:08x} up ({} nodes)", nodes.len());
+                if hash == crate::marker_models::DISC_MODEL
+                    && !nodes.iter().any(|n| n.0 == crate::marker_models::DISC_TOP)
+                {
+                    eprintln!("marker model {hash:08x}: no top node, as high as it is wide");
+                }
                 let descs = model.material_descs(&self.materials);
                 self.marker_log.model_up(hash, &cpu, &descs);
                 self.marker_meshes.insert(hash, Some((model, nodes)));
@@ -5212,18 +5217,22 @@ impl Scene {
             if let Some(line) = self.marker_log.drawn(m) {
                 eprintln!("{line}");
             }
+            let Some(fade) = m.fade(&view.view) else {
+                continue;
+            };
             model.tint = m.tint();
+            model.tint[3] *= fade;
             // A ring's material is a beam's: lit by day too.
             model.beams_lit = true;
             // Seen through as on the game's frame (#1757).
             model.display_blend = true;
-            if m.width.is_none() {
+            if !m.moves_nodes() {
                 // In its bind pose: nothing of it moves.
                 model.draw(queue, m.world());
                 continue;
             }
-            // Each node moved in model space (a tripwire's ends): its
-            // place and its skinning both shift by the move.
+            // Each node moved in model space (a tripwire's ends, a disc's
+            // top): its place and its skinning both shift by the move.
             let hashes: Vec<u32> = nodes.iter().map(|n| n.0).collect();
             let moves = m.node_moves(&hashes);
             let skin: Vec<Mat4> = moves.iter().map(|&d| Mat4::from_translation(d)).collect();

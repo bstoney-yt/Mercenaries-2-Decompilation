@@ -836,6 +836,60 @@ fn a_marker_shows_what_is_behind_it_as_the_games_frame_does() {
     assert_eq!(opaque[..3], [255, 255, 0]);
 }
 
+/// A marker's fade is its tint's alpha: a searchlight-beam material, as the
+/// objective circle's is, at half of it is half as solid on display values,
+/// and at none shows only what is behind it.
+#[test]
+fn a_fading_beam_marker_shows_more_of_what_is_behind_it() {
+    let Some(mut b) = backend() else { return };
+    let (vb, ib) = quad(&mut b);
+    let mut texture = |rgba: [u8; 4]| {
+        let desc = TextureDesc {
+            width: 1,
+            height: 1,
+            format: TextureFormat::Rgba8Srgb,
+        };
+        b.create_texture(&desc, &[&rgba]).unwrap()
+    };
+    let (white, grey) = (texture([255, 255, 255, 255]), texture([160, 160, 160, 255]));
+    for (id, texture, blend, beam) in [
+        (1, white, BlendMode::Translucent, true),
+        (2, grey, BlendMode::Opaque, false),
+    ] {
+        let desc = MaterialDesc {
+            texture: Some(texture),
+            blend,
+            beam,
+            lit: false,
+            fog: false,
+            ..MaterialDesc::default()
+        };
+        b.set_material(MaterialId(id), &desc).unwrap();
+    }
+    let mut shown = |fade: f32| {
+        b.begin_frame(&view()).unwrap();
+        let far = Mat4::from_translation(Vec3::new(0.0, 0.0, 0.5));
+        b.draw(&draw(vb, ib, 2, far)).unwrap();
+        b.draw(&DrawCall {
+            tint: [1.0, 1.0, 0.0, fade],
+            beams_lit: true,
+            ..draw(vb, ib, 1, Mat4::IDENTITY)
+        })
+        .unwrap();
+        b.end_frame().unwrap();
+        pixel(&b.read_pixels().unwrap(), 32, 32)
+    };
+    let near = |got: [u8; 4], want: [i32; 3]| {
+        for (g, w) in got.into_iter().zip(want) {
+            assert!((i32::from(g) - w).abs() <= 3, "{got:?}, not {want:?}");
+        }
+    };
+    near(shown(1.0), [255, 255, 0]);
+    // Half of its 255 and of the grey's 160; none of its own in blue.
+    near(shown(0.5), [207, 207, 79]);
+    near(shown(0.0), [160, 160, 160]);
+}
+
 /// A draw's tint multiplies its surface's colour.
 #[test]
 fn a_tint_colours_the_draw() {

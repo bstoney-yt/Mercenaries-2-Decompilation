@@ -51,6 +51,8 @@ pub struct Uploaded {
     /// ([`DecodedTexture::finest`]).
     pub size: (u32, u32),
     pub finest: (u32, u32),
+    /// One colour in place of its own pixels ([`DecodedTexture::solid`]).
+    pub solid: bool,
 }
 
 /// What a model material is cached by.
@@ -271,6 +273,7 @@ impl MaterialCache {
                     linear: t.linear,
                     size: (t.width, t.height),
                     finest: t.finest,
+                    solid: t.solid,
                 })
             }
             _ => None,
@@ -599,16 +602,23 @@ impl MaterialCache {
             return Ok(());
         };
         let (handle, _) = upload_texture(backend, t)?;
-        self.replace_texture(backend, old.handle, handle)?;
-        backend.destroy_texture(old.handle)?;
         // Its cut-out and swizzle stay as first read, so its materials
-        // draw the same way.
+        // draw the same way; but one colour doesn't tell the swizzle.
+        let alpha_x = if old.solid || t.solid {
+            alpha_holds_x(t)
+        } else {
+            old.alpha_x
+        };
+        self.replace_texture(backend, old.handle, handle, alpha_x)?;
+        backend.destroy_texture(old.handle)?;
         let size = (t.width, t.height);
         self.textures.insert(
             hash,
             Some(Uploaded {
                 handle,
                 size,
+                alpha_x,
+                solid: t.solid,
                 ..old
             }),
         );
@@ -616,15 +626,20 @@ impl MaterialCache {
         Ok(())
     }
 
-    /// Puts texture `new` in place of `old` in every material defined.
+    /// Puts texture `new` in place of `old` in every material defined; as
+    /// a normal map it has x in alpha if `alpha_x`.
     fn replace_texture(
         &mut self,
         backend: &mut dyn RenderBackend,
         old: TextureHandle,
         new: TextureHandle,
+        alpha_x: bool,
     ) -> Result<(), BackendError> {
         for (id, desc) in &mut self.defined {
             if swap_handle(desc, old, new) {
+                if let Some(n) = desc.normal_map.as_mut().filter(|n| n.texture == new) {
+                    n.alpha_x = alpha_x;
+                }
                 backend.set_material(
                     *id,
                     &MaterialDesc {
@@ -3646,6 +3661,71 @@ mod tests {
         assert!(!m.swap(&mut backend, &mut cache, &cpu).unwrap());
     }
 
+    use super::complete_mips_tests::texture as mips_of;
+
+    fn small_texture(side: u32) -> DecodedTexture {
+        mips_of(side, side, 1)
+    }
+
+    /// A far model brought a sign's specular and normal maps in as solid
+    /// colours. As it comes close they are read again: its material draws
+    /// with the real ones, the normal map's x now found in alpha, and goes
+    /// back to the solid ones as it goes off.
+    #[test]
+    fn a_solid_map_gives_way_to_its_own_pixels() {
+        let mut backend = NullBackend::new();
+        let mut cache = MaterialCache::new();
+        let solid = |colour: [u8; 4]| DecodedTexture {
+            finest: (16, 16),
+            solid: true,
+            linear: true,
+            mips: vec![colour.repeat(16)],
+            ..small_texture(4)
+        };
+        let flat = solid([128, 128, 255, 128]);
+        (cache.add_texture_at(&mut backend, 11, Some(&solid([0; 4])), 3)).unwrap();
+        (cache.add_texture_at(&mut backend, 12, Some(&flat), 3)).unwrap();
+        let mut m = material(1, 10);
+        m.textures = vec![10, 11, 12];
+        m.technique = m2_assets::hash::name_hash("PgDiffSpecNormFP");
+        cache
+            .add_texture(&mut backend, 10, Some(&small_texture(4)))
+            .unwrap();
+        let id = cache.material(&mut backend, &m).unwrap();
+        // Not a missing map, which shines whole.
+        let map = |b: &NullBackend| b.material(id).specular.unwrap().map.unwrap();
+        let normal = |b: &NullBackend| b.material(id).normal_map.unwrap();
+        assert_eq!(map(&backend), cache.uploaded(11).unwrap().handle);
+        assert!(!normal(&backend).alpha_x);
+
+        // Red constant, alpha varying: x is in alpha.
+        let own = |_| DecodedTexture {
+            linear: true,
+            mips: vec![(0..=255u8).flat_map(|i| [255, 128, 128, i]).collect()],
+            ..small_texture(16)
+        };
+        cache.hold_levels(&[11, 12], 0);
+        let mut asked = cache.relevel_with(&mut backend, own);
+        asked.sort_unstable();
+        assert_eq!(asked, [(11, 0), (12, 0)]);
+        for t in [11, 12] {
+            let up = cache.uploaded(t).unwrap();
+            assert!(!up.solid);
+            assert_eq!(up.size, (16, 16));
+        }
+        assert_eq!(map(&backend), cache.uploaded(11).unwrap().handle);
+        assert_eq!(normal(&backend).texture, cache.uploaded(12).unwrap().handle);
+        assert!(normal(&backend).alpha_x);
+
+        cache.hold_levels(&[12], 3);
+        cache.drop_levels(&[12], 0);
+        let asked = cache.relevel_with(&mut backend, |_| flat.clone());
+        assert_eq!(asked, [(12, 3)]);
+        assert!(cache.uploaded(12).unwrap().solid);
+        assert_eq!(normal(&backend).texture, cache.uploaded(12).unwrap().handle);
+        assert!(!normal(&backend).alpha_x);
+    }
+
     /// A texture is held at the finest level its models ask for; a new
     /// hold comes before the old one goes, so it never drops coarser
     /// between; one something reads whole stays whole; a texture read
@@ -3663,6 +3743,7 @@ mod tests {
             linear: false,
             lod_bias: 0.0,
             flags: 0,
+            solid: false,
         };
         cache.add_texture_at(&mut backend, 7, Some(&t), 3).unwrap();
         assert_eq!(cache.texture_level(7), Some(3));
@@ -3701,7 +3782,9 @@ mod tests {
             )
             .unwrap();
         let (new, _) = upload_texture(&mut backend, &t).unwrap();
-        cache.replace_texture(&mut backend, old, new).unwrap();
+        cache
+            .replace_texture(&mut backend, old, new, false)
+            .unwrap();
         let desc = cache.defined.iter().find(|d| d.0 == id).unwrap().1;
         assert_eq!(desc.texture, Some(new));
         assert_eq!(desc.normal_map.map(|n| n.texture), Some(new));
@@ -4047,6 +4130,7 @@ mod tests {
             linear: false,
             lod_bias: 0.0,
             flags: 0,
+            solid: false,
         };
         let (handle, alpha) = upload_texture(&mut backend, &t).unwrap();
         assert!(alpha);
@@ -4070,6 +4154,7 @@ mod tests {
             linear: false,
             lod_bias: 0.0,
             flags: 0,
+            solid: false,
         };
         cache.add_texture(&mut backend, 10, Some(&t)).unwrap();
         cache.add_texture(&mut backend, 11, Some(&t)).unwrap();
@@ -4114,6 +4199,7 @@ mod tests {
             linear: false,
             lod_bias: 0.0,
             flags: 0,
+            solid: false,
         };
         for h in [20, 21, 22] {
             cache.add_texture(&mut backend, h, Some(&t)).unwrap();
@@ -4149,6 +4235,7 @@ mod tests {
             linear: false,
             lod_bias: 0.0,
             flags: 0,
+            solid: false,
         };
         let cutout = DecodedTexture {
             alpha: true,
@@ -4265,7 +4352,7 @@ mod tests {
 mod complete_mips_tests {
     use super::*;
 
-    fn texture(width: u32, height: u32, levels: usize) -> DecodedTexture {
+    pub(super) fn texture(width: u32, height: u32, levels: usize) -> DecodedTexture {
         let mut mips = Vec::new();
         let (mut w, mut h) = (width, height);
         for i in 0..levels {
@@ -4285,6 +4372,7 @@ mod complete_mips_tests {
             linear: false,
             lod_bias: 0.0,
             flags: 0,
+            solid: false,
         }
     }
 
