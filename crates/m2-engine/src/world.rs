@@ -166,8 +166,9 @@ pub fn tree_species(entity: u32) -> Option<usize> {
 /// What stands for a species' tree beyond its fade distance, from the tree
 /// table: upright parts turned to face the eye (the trunk and crown, cut
 /// from one picture of the tree), and a cap over the crown, seen from
-/// above. Inferred, not decoded: that the parts turn about the vertical to
-/// face the eye and the cap turns with the tree.
+/// above. The parts stand upright and turn about the vertical to face the
+/// eye (recovered code: the vertex shader `PgBillboardTreeVP` in
+/// `shaders.bin`). Inferred, not decoded: that the cap turns with the tree.
 #[derive(Clone, Debug)]
 pub struct FarTree {
     pub fade: f32,
