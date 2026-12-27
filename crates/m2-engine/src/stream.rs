@@ -3274,10 +3274,11 @@ fn tiles_under() -> bool {
 
 /// Names each piece of cell or tile `hash`, drawn with the materials
 /// `ids` (one per surface), that is put up without one of its textures (one
-/// that could not be read), or whose ground draws with a material that
-/// doesn't hold its textures (an id freed and taken by another material,
-/// issue 1645), so a wrong patch of ground seen in play can be found in the
-/// log.
+/// that could not be read), a road or pavement piece with no base texture at
+/// all or without the map its highlight goes by (issue 1646), or whose ground
+/// draws with a material that doesn't hold its textures (an id freed and
+/// taken by another material, issue 1645), so a wrong patch of ground seen in
+/// play can be found in the log.
 fn suspect_pieces(
     hash: u32,
     mesh: &TerrainMesh,
@@ -3286,6 +3287,10 @@ fn suspect_pieces(
 ) -> Vec<String> {
     let mut out = Vec::new();
     for (i, (surface, &id)) in mesh.surfaces.iter().zip(ids).enumerate() {
+        // A cell repeats records; the repeats draw nothing.
+        if !mesh.ranges.iter().any(|r| r.2 == i) {
+            continue;
+        }
         let at = format!(
             "terrain {hash:08x} at [{:.0}, {:.0}]: piece {i}",
             mesh.origin.x, mesh.origin.z
@@ -3316,6 +3321,31 @@ fn suspect_pieces(
         if !missing.is_empty() {
             out.push(format!(
                 "{at} ({what}) draws without textures {missing:08x?}"
+            ));
+        }
+        let (TerrainSurface::Surface(m), Some(drawn)) = (surface, materials.desc(id)) else {
+            continue;
+        };
+        // By its record: a debug tint draws a textured one without its own.
+        if crate::model::base_texture(m).is_none() {
+            out.push(format!(
+                "{at} ({what}) draws with no base texture; its record names {:08x?}",
+                m.textures
+            ));
+        }
+        // Without its map its highlight and reflection, if it has any, are
+        // unmasked.
+        let shines = drawn.reflection.is_some()
+            || drawn
+                .specular
+                .is_some_and(|s| s.color.iter().any(|&c| c != 0.0));
+        if shines
+            && let Some(&map) = m.textures.get(1).filter(|&&t| t != 0)
+            && drawn.specular.is_some_and(|s| s.map.is_none())
+            && materials.texture(map).is_none()
+        {
+            out.push(format!(
+                "{at} ({what}) draws without its highlight map {map:08x}"
             ));
         }
     }
@@ -4265,6 +4295,120 @@ mod tests {
         let lines = suspect_pieces(5, &mesh, &[road, own], &materials);
         assert_eq!(lines.len(), 1, "{lines:?}");
         assert!(lines[0].contains("draws without textures"), "{lines:?}");
+    }
+
+    // A road can still be put up pale (issue 1646): one whose texture could
+    // not be read is not read again, and draws the flat grey at any distance.
+    #[test]
+    fn a_road_whose_texture_cannot_be_read_draws_flat_grey_and_is_named() {
+        let mut backend = NullBackend::new();
+        let mut materials = MaterialCache::new();
+        let (mut world, asked, send) = bare_world(&mut backend, &mut materials);
+        let request = Request::Cell(5);
+        world.cells.insert(5, Slot::Loading);
+        world.in_flight.insert(request);
+        send.send(Loaded::Texture(7, None)).unwrap();
+        send.send(Loaded::Texture(8, Some(plain_texture())))
+            .unwrap();
+        send.send(Loaded::Terrain(request, Ok(road_and_ground(7, 8))))
+            .unwrap();
+        world.receive(&mut backend, &mut materials).unwrap();
+
+        assert_eq!(asked.try_iter().count(), 0);
+        let Some(Slot::Ready(cell)) = world.cells.get(&5) else {
+            panic!("the cell is not up");
+        };
+        let road = backend.material(cell.ranges[0].2);
+        assert!(road.texture.is_none());
+        assert_eq!(road.color[..3], [0.6; 3]);
+        let lines = suspect_pieces(5, &road_and_ground(7, 8), &cell.held, &materials);
+        assert_eq!(
+            lines,
+            [
+                "terrain 00000005 at [0, 0]: piece 0 (road or pavement material 00000001) draws without textures [00000007]"
+            ]
+        );
+    }
+
+    // Two pale roads the log used to pass over: a record that names no base
+    // texture, and one whose highlight map could not be read.
+    #[test]
+    fn a_road_with_no_base_texture_or_highlight_map_is_named() {
+        let mut backend = NullBackend::new();
+        let mut materials = MaterialCache::new();
+        materials
+            .add_texture(&mut backend, 7, Some(&plain_texture()))
+            .unwrap();
+        materials.add_texture(&mut backend, 9, None).unwrap();
+        let mut lines = |record: &m2_assets::model::Material| {
+            let id = materials.overlay_material(&mut backend, record).unwrap();
+            let mesh = TerrainMesh {
+                surfaces: vec![TerrainSurface::Surface(record.clone())],
+                ranges: vec![(0, 3, 0)],
+                ..TerrainMesh::default()
+            };
+            suspect_pieces(5, &mesh, &[id], &materials)
+        };
+
+        let mut bare = road_material(0);
+        for textures in [vec![], vec![0, 7]] {
+            bare.textures = textures;
+            let named = lines(&bare);
+            assert_eq!(named.len(), 1, "{named:?}");
+            assert!(named[0].contains("draws with no base texture"), "{named:?}");
+        }
+
+        let mut shiny = road_material(7);
+        shiny.technique = m2_assets::name_hash("PgDiffSpecFP");
+        shiny.textures = vec![7, 9];
+        shiny.constants[3] = 1.0;
+        let named = lines(&shiny);
+        assert_eq!(named.len(), 1, "{named:?}");
+        assert!(
+            named[0].contains("draws without its highlight map 00000009"),
+            "{named:?}"
+        );
+
+        // Nor is one with its maps, that names none for its highlight, or
+        // whose highlight is black.
+        for textures in [vec![7, 7], vec![7]] {
+            shiny.textures = textures;
+            assert!(lines(&shiny).is_empty());
+        }
+        shiny.textures = vec![7, 9];
+        shiny.constants[3] = 0.0;
+        assert!(lines(&shiny).is_empty());
+        // But its reflection goes by the map too.
+        shiny.technique = m2_assets::name_hash("PgDiffSpecReflFP");
+        shiny.constants[14] = 0.5;
+        assert_eq!(lines(&shiny).len(), 1);
+    }
+
+    // A debug tint draws a textured road without its texture, and a cell
+    // repeats records that draw nothing: neither is a road gone pale.
+    #[test]
+    fn a_tinted_road_and_a_record_not_drawn_are_not_named() {
+        let mut backend = NullBackend::new();
+        let mut materials = MaterialCache::new();
+        materials
+            .add_texture(&mut backend, 7, Some(&plain_texture()))
+            .unwrap();
+        let untextured = materials
+            .define(&mut backend, &MaterialDesc::default())
+            .unwrap();
+        let mut mesh = TerrainMesh {
+            surfaces: vec![TerrainSurface::Surface(road_material(7))],
+            ranges: vec![(0, 3, 0)],
+            ..TerrainMesh::default()
+        };
+        assert!(suspect_pieces(5, &mesh, &[untextured], &materials).is_empty());
+
+        mesh.surfaces
+            .push(TerrainSurface::Surface(road_material(0)));
+        let ids = [untextured; 2];
+        assert!(suspect_pieces(5, &mesh, &ids, &materials).is_empty());
+        mesh.ranges.push((3, 3, 1));
+        assert_eq!(suspect_pieces(5, &mesh, &ids, &materials).len(), 1);
     }
 
     // What is a loose body is found where it lies now, by the piece's
