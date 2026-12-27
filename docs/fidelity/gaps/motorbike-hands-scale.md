@@ -67,7 +67,7 @@ wheel's own angle, which hands and bars went by:
 | standing | 7.0 | left | 40.0 | 40.0 | 40.0 | 0.0 |
 | 22 to 42 | 1.22 | left | 25.7 | 20.9 | 26.1 | +0.4 |
 | 22 to 40 | 1.28 | right | 28.0 | 21.7 | 26.6 | -1.4 |
-| 29 to 45 | 0.95 | right | 24.0 | 17.4 | 21.1 | -2.9 |
+| 29 to 45 | 0.95 | right | 24.0 | 17.4 | 21.2 | -2.8 |
 | 56 to 63 | 0.93 | left | 23.1 | 13.8 | 20.4 | -2.7 |
 | 55 to 65 | 0.93 | left | 23.1 | 13.6 | 20.6 | -2.5 |
 | 52 to 65 | 1.23 | right | 25.3 | 16.3 | 25.8 | +0.5 |
@@ -80,7 +80,16 @@ Over time, the first of each:
 | standing, original | 13.3 | 23.0 | 33.2 | 39.0 | 27.8 | 15.8 | 4.0 |
 | standing, ours | 10.1 | 20.7 | 32.3 | 38.8 | 30.1 | 17.1 | 4.3 |
 | 22 to 42, original | 10.7 | 22.1 | | | 19.4 | 11.2 | 2.9 |
-| 22 to 42, ours | 10.3 | 21.7 | | | 20.9 | 12.1 | 3.1 |
+| 22 to 42, ours | 10.3 | 21.7 | | | 21.1 | 12.5 | 3.3 |
+
+Ours is worked with the speed rising evenly through the push and then through
+the original's speeds 0.25, 0.5 and 1 s after letting go, throttle open. Those
+rose from about 21 km/h (42 to 55 in the ride above) and fell in three of the
+four from about 50 (63 to 44 half a second on, for one).
+
+The original's let go is timed midway between the last row recorded pushed and
+the first not, 14 to 32 ms apart. So its angles after it are uncertain by up to
+1.0° either way: counted from the first row not pushed they are up to 1.0° less.
 
 **Tolerance the tests hold:** the most within 0.2° standing and 3° riding, each
 moment within 4.5°. The same at 30, 60 and 144 frames a second: play runs in
@@ -96,9 +105,11 @@ here. One known part: the original's stick is followed over some steps first
 - **Every car in the original is drawn so,** its driver's hands too where the
   class sweeps. Ours does it for motorbikes only (two drawn wheels), to leave
   other vehicles as they were. The Sidecar Motorcycle, with four, is left out.
-- **Speeds not measured** (45 to 55 km/h, over 70) and other bikes' records: the
-  rule is the code's; that ours agrees there with the original is **inferred**.
-  So is braking and coasting, which no recording has.
+- **Speeds with no factor worked out from the recordings:** between standing
+  and 25 km/h, 30 to 35, 45 to 55, and over 70. No push was recorded at all
+  between standing and about 21, or over 70. The rule there is the code's; that
+  ours agrees with the original there is **inferred**. So it is on other bikes'
+  records, and braking and coasting, which were not compared.
 - The axis. Ours turns the fork about the vertical through the axle. Whether the
   original's is raked, which would also change how far the bars look to tip, is
   not known. A picture from behind could still differ for that reason.

@@ -510,20 +510,33 @@ mod tests {
     /// as the game does (a tick of [`crate::TICK`] whenever one is due), from
     /// `side` (1 left, -1 right) pushed fully for `push` seconds and then let
     /// go for one more. The throttle is open and its speed goes evenly from
-    /// `kmh.0` to `kmh.1` over the push, as measured, and stays there.
+    /// `kmh.0` to `kmh.1` over the push, then through `after` 0.25, 0.5 and
+    /// 1 s from letting go, as measured.
     /// Gives each frame drawn, and the wheel's own most angle.
-    fn push(kmh: (f32, f32), push: f32, side: f32, fps: f32) -> (Vec<Frame>, f32) {
+    fn push(kmh: (f32, f32), after: [f32; 3], push: f32, side: f32, fps: f32) -> (Vec<Frame>, f32) {
         let spec = chopper();
         let mut p = Physics::new();
         let id = p.add_vehicle(&spec, Vec3::new(0.0, 0.2, 0.0), 0.0);
         p.set_player_aboard(id, true);
         let (tick, mut ticks, mut wheel) = (crate::TICK.as_secs_f64(), 0, 0.0f32);
+        let speeds = [
+            (0.0, kmh.0),
+            (push, kmh.1),
+            (push + 0.25, after[0]),
+            (push + 0.5, after[1]),
+            (push + 1.0, after[2]),
+        ];
         let mut frames = Vec::new();
         for frame in 1..=((push + 1.0) * fps) as u32 {
             let now = f64::from(frame) / f64::from(fps);
             while f64::from(ticks + 1) * tick <= now + 1e-6 {
                 let t = f64::from(ticks) as f32 * DT;
-                let v = kmh.0 + (kmh.1 - kmh.0) * (t / push).min(1.0);
+                let v = speeds
+                    .windows(2)
+                    .find(|w| t < w[1].0)
+                    .map_or(after[2], |w| {
+                        w[0].1 + (w[1].1 - w[0].1) * (t - w[0].0) / (w[1].0 - w[0].0)
+                    });
                 p.set_vehicle_velocity(id, Vec3::Z * (v / 3.6));
                 let c = VehicleControls {
                     throttle: 1.0,
@@ -555,11 +568,17 @@ mod tests {
 
     /// The pushes measured on the Chopper in the original (issue 1758,
     /// `docs/fidelity/gaps/motorbike-hands-scale.md`): its speed as the stick
-    /// is pushed and let go, km/h, for how long, seconds, which way (1 left),
-    /// the front wheel's +0x84 at its most, and at moments (seconds from the
+    /// is pushed and let go, km/h, and 0.25, 0.5 and 1 s after, for how long
+    /// it is pushed, seconds, which way (1 left), the front wheel's +0x84 at
+    /// its most, and at moments (seconds from the
     /// push, or from letting go), degrees the way pushed.
+    ///
+    /// Letting go is timed midway between the last row recorded pushed and
+    /// the first not. They are 14 to 32 ms apart, so the angles after it are
+    /// uncertain by up to 1 degree either way.
     struct Measured {
         kmh: (f32, f32),
+        after: [f32; 3],
         push: f32,
         side: f32,
         most: f32,
@@ -569,6 +588,7 @@ mod tests {
 
     const fn measured(
         kmh: (f32, f32),
+        after: [f32; 3],
         push: f32,
         side: f32,
         most: f32,
@@ -578,6 +598,7 @@ mod tests {
         let let_go = [(0.25, a), (0.5, b), (1.0, c)];
         Measured {
             kmh,
+            after,
             push,
             side,
             most,
@@ -589,6 +610,7 @@ mod tests {
     const STANDING: [Measured; 2] = [
         measured(
             (0.0, 0.0),
+            [0.0; 3],
             6.97,
             -1.0,
             40.0,
@@ -597,6 +619,7 @@ mod tests {
         ),
         measured(
             (0.0, 0.0),
+            [0.0; 3],
             6.98,
             1.0,
             40.0,
@@ -608,6 +631,7 @@ mod tests {
     const RIDING: [Measured; 7] = [
         measured(
             (22.3, 41.9),
+            [45.0, 48.0, 55.0],
             1.22,
             1.0,
             25.7,
@@ -616,6 +640,7 @@ mod tests {
         ),
         measured(
             (21.5, 39.8),
+            [43.0, 47.0, 55.0],
             1.28,
             -1.0,
             28.0,
@@ -624,6 +649,7 @@ mod tests {
         ),
         measured(
             (29.1, 44.5),
+            [48.0, 52.0, 60.0],
             0.946,
             -1.0,
             24.0,
@@ -632,6 +658,7 @@ mod tests {
         ),
         measured(
             (55.5, 63.1),
+            [63.0, 44.0, 53.0],
             0.934,
             1.0,
             23.1,
@@ -640,6 +667,7 @@ mod tests {
         ),
         measured(
             (55.2, 65.3),
+            [62.0, 44.0, 51.0],
             0.93,
             1.0,
             23.1,
@@ -648,6 +676,7 @@ mod tests {
         ),
         measured(
             (52.1, 65.3),
+            [63.0, 61.0, 64.0],
             1.228,
             -1.0,
             25.3,
@@ -656,6 +685,7 @@ mod tests {
         ),
         measured(
             (55.6, 63.3),
+            [65.0, 49.0, 56.0],
             0.914,
             -1.0,
             19.3,
@@ -675,7 +705,7 @@ mod tests {
     fn compare(m: &Measured, most: f32) -> (f32, f32) {
         let mut last = (0.0, 0.0);
         for fps in [30.0, 60.0, 144.0] {
-            let (frames, wheel) = push(m.kmh, m.push, m.side, fps);
+            let (frames, wheel) = push(m.kmh, m.after, m.push, m.side, fps);
             for &(t, bars, hands) in &frames {
                 assert!(
                     (bars - hands).abs() < 0.01,

@@ -3544,8 +3544,6 @@ mod tests {
         assert_eq!(t.boost(0.0, true, 1.0, 10.0, dt), 0.0);
     }
 
-    // A steering record is taken field by field: a 0 is a 0, and only a
-    // missing field takes the 360's default.
     /// The drawn front wheel (0x821A0368) on the Chopper's record as read
     /// from the original's memory: at a steady wheel it ends past it by as
     /// much as was worked out from recordings in Xenia (issue 1758), within
@@ -3591,6 +3589,8 @@ mod tests {
         assert_eq!(none.steer_drawn(0.0, 0.0, 0.5, 1.0, 0.0, tick), 0.0);
     }
 
+    // A steering record is taken field by field: a 0 is a 0, and only a
+    // missing field takes the 360's default.
     #[test]
     fn a_steering_record_keeps_its_zeros_and_its_other_fields() {
         let close = |a: f32, b: f32| assert!((a - b).abs() < 1e-5, "{a} {b}");
