@@ -20,7 +20,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use m2_assets::Model;
 use m2_assets::model::GeometryKind;
@@ -33,6 +33,7 @@ use rapier3d::control::{
 
 use crate::collision_layers::{self, Preset, layer_of, seen_by};
 use crate::durability::FAKE_TO_REAL;
+use crate::memory::{Held, Seen};
 use crate::people_solid::{SolidPerson, walk_among};
 use crate::tuning::{
     BikeTuning, BoatFloat, BoatTuning, EngineTuning, FlightTuning, Gearbox, Handling, PitTuning,
@@ -591,6 +592,50 @@ impl ShapeSource {
     }
 }
 
+/// Models' collision split by a preset other than the building's, made
+/// once for each model and preset ([`Physics::add_static_as`]).
+///
+/// Each is kept while its model's own collision is held somewhere (the
+/// loaded model's, or a static standing on it), and let go after: a model
+/// read again, at another level or after being freed, is a new
+/// [`ShapeSource`], and its old split would never be asked for again. (Kept
+/// for good, they grew by a triangle mesh and a source at every re-read
+/// for as long as the game ran.)
+///
+/// The entry holds its source weakly, which also keeps the source's address
+/// from being given to another model while the entry is there.
+#[derive(Default)]
+struct PresetShapes(HashMap<(usize, Preset), PresetShape>);
+
+/// One of [`PresetShapes`].
+struct PresetShape {
+    of: Weak<ShapeSource>,
+    /// The split, its own `source` left out (it would hold `of` for good);
+    /// `None` when the preset splits it no other way.
+    made: Option<CollisionShape>,
+}
+
+impl PresetShapes {
+    /// [`CollisionShape::as_preset`] of `shape`, from those made before if
+    /// it is there.
+    fn of(&mut self, shape: &CollisionShape, preset: Preset) -> Option<CollisionShape> {
+        let source = shape.source.as_ref()?;
+        let id = (Arc::as_ptr(source) as usize, preset);
+        if !self.0.contains_key(&id) {
+            self.0.retain(|_, e| e.of.strong_count() > 0);
+            let made = shape.as_preset(preset).map(|mut made| {
+                made.source = None;
+                made
+            });
+            let of = Arc::downgrade(source);
+            self.0.insert(id, PresetShape { of, made });
+        }
+        let mut made = self.0.get(&id)?.made.clone()?;
+        made.source = Some(source.clone());
+        Some(made)
+    }
+}
+
 /// A model's shapes split by what meets them under a preset.
 #[derive(Default)]
 struct Split {
@@ -747,6 +792,17 @@ pub struct Loose {
     /// For each node, whether it is drawn with its piece whatever the
     /// model's state shows (a broken prop's pieces).
     flying: Vec<bool>,
+}
+
+impl Loose {
+    /// The bytes of its pieces not met before, for the memory log.
+    pub fn memory(&self, seen: &mut Seen) -> u64 {
+        let pieces: u64 = self.pieces.iter().map(|p| seen.shape(&p.shape)).sum();
+        let own = self.pieces.capacity() * size_of::<LoosePiece>()
+            + self.rest.capacity() * size_of::<Mat4>()
+            + self.owner.capacity() * size_of::<Option<usize>>();
+        pieces + own as u64 + self.intact.as_ref().map_or(0, |l| l.memory(seen))
+    }
 }
 
 impl fmt::Debug for Loose {
@@ -1444,6 +1500,11 @@ impl fmt::Debug for SentOff {
 }
 
 impl SentOff {
+    /// The bytes of its pieces not met before, for the memory log.
+    pub fn memory(&self, seen: &mut Seen) -> u64 {
+        self.pieces.memory(seen)
+    }
+
     /// `model`'s parts sent off, `None` unless it has any.
     pub fn of(model: &Model<'_>, phy2: Option<&Phy2>, lod: u32) -> Option<Self> {
         let states = model.states.as_ref()?;
@@ -1946,6 +2007,27 @@ impl CollisionShape {
     pub fn segment_meets(&self, from: Vec3, d: Vec3) -> bool {
         let ray = r::Ray::new(vector(from), vector(d));
         self.shape.intersects_local_ray(&ray, 1.0)
+    }
+
+    /// The bytes of its shapes and source not met before, for the memory
+    /// log ([`crate::memory`]).
+    pub fn memory(&self, seen: &mut Seen) -> u64 {
+        let path = |p: &PathSolid, seen: &mut Seen| match p {
+            PathSolid::Part(s) => seen.shape(s),
+            PathSolid::All | PathSolid::Nothing => 0,
+        };
+        let mut bytes = seen.shape(&self.shape) + path(&self.path, seen);
+        if let Some(g) = &self.ghost {
+            bytes += seen.shape(&g.shape) + path(&g.path, seen);
+        }
+        bytes += self.leaves.as_ref().map_or(0, |s| seen.shape(s));
+        for l in self.loose.iter().chain(&self.whole) {
+            bytes += l.memory(seen);
+        }
+        if let Some(s) = self.source.as_ref().filter(|s| seen.first(s)) {
+            bytes += s.bytes() as u64;
+        }
+        bytes
     }
 
     /// The box the shape fills, in its own space.
@@ -5308,7 +5390,7 @@ pub struct Physics {
     leaf_colliders: HashMap<StaticKey, r::ColliderHandle>,
     /// Models' collision split by a preset other than the building's
     /// ([`Physics::add_static_as`]), by their source and preset.
-    preset_shapes: HashMap<(usize, Preset), Option<CollisionShape>>,
+    preset_shapes: PresetShapes,
     controller: KinematicCharacterController,
     vehicles: Vec<Option<VehicleBody>>,
     ragdolls: Vec<Option<Ragdoll>>,
@@ -5441,7 +5523,7 @@ impl Physics {
             ghosts: HashMap::new(),
             boxes: HashMap::new(),
             debris_groups: HashMap::new(),
-            preset_shapes: HashMap::new(),
+            preset_shapes: PresetShapes::default(),
             leaf_colliders: HashMap::new(),
             controller,
             vehicles: Vec::new(),
@@ -5611,7 +5693,7 @@ impl Physics {
     /// [`add_static`](Self::add_static) for a body of `preset` (its
     /// template's, [`Preset`]): `shape` split by that preset's layers
     /// ([`CollisionShape::as_preset`]), made once for each model and
-    /// preset and kept.
+    /// preset and kept while the model is ([`PresetShapes`]).
     pub fn add_static_as(
         &mut self,
         key: StaticKey,
@@ -5623,13 +5705,7 @@ impl Physics {
         if preset == Preset::Building {
             return self.add_static(key, shape, position, rotation);
         }
-        let made = shape.source.as_ref().and_then(|src| {
-            let id = (Arc::as_ptr(src) as usize, preset);
-            self.preset_shapes
-                .entry(id)
-                .or_insert_with(|| shape.as_preset(preset))
-                .clone()
-        });
+        let made = self.preset_shapes.of(shape, preset);
         self.add_static(key, made.as_ref().unwrap_or(shape), position, rotation);
         self.fixed_props.extend(self.statics.get(&key));
     }
@@ -5675,6 +5751,86 @@ impl Physics {
             Some(p) => p.1 += took,
             None => self.step_parts.push((name, took)),
         }
+    }
+
+    /// What the simulation holds, for the memory log ([`crate::memory`]).
+    pub fn memory(&self, seen: &mut Seen) -> Vec<Held> {
+        use crate::memory::{map, set, vec};
+        let (bodies, colliders) = (&self.world.bodies, &self.world.colliders);
+        let each = size_of::<r::RigidBody>() as u64;
+        // A body with its colliders' shapes, first counted for who owns it.
+        let mut body = |h: &r::RigidBodyHandle| {
+            let shapes = bodies.get(*h).map_or(&[][..], |b| b.colliders());
+            let shapes = shapes.iter().filter_map(|c| colliders.get(*c));
+            each + shapes.map(|c| seen.shape(c.shared_shape())).sum::<u64>()
+        };
+        let debris = self.debris.iter().flatten();
+        let debris = Held::new(
+            "loose pieces",
+            debris.clone().count(),
+            debris.map(&mut body).sum::<u64>() + vec(&self.debris),
+        );
+        let dolls: Vec<&Ragdoll> = self.ragdolls.iter().flatten().collect();
+        let doll = |d: &&Ragdoll| {
+            let own = vec(&d.parents) + vec(&d.locals) + vec(&d.bodies) + vec(&d.rests);
+            own + d.bodies.iter().flatten().map(&mut body).sum::<u64>()
+                + vec(&d.joint_handles)
+                + vec(&d.offsets)
+        };
+        let ragdolls = dolls.iter().map(doll).sum::<u64>() + vec(&self.ragdolls);
+        let ragdolls = Held::new("ragdolls", dolls.len(), ragdolls);
+        let vehicles: Vec<&VehicleBody> = self.vehicles.iter().flatten().collect();
+        let vehicle = |v: &&VehicleBody| body(&v.controller.chassis);
+        let of_vehicles = vehicles.iter().map(vehicle).sum::<u64>() + vec(&self.vehicles);
+        let of_vehicles = Held::new("vehicles' bodies", vehicles.len(), of_vehicles);
+        let named = debris.count
+            + vehicles.len()
+            + dolls.iter().flat_map(|d| d.bodies.iter().flatten()).count();
+        let others = bodies.len().saturating_sub(named);
+        let pairs = self.world.narrow_phase.contact_pairs();
+        let pairs = pairs.fold(Held::new("contact pairs", 0, 0), |mut held, p| {
+            held.count += 1;
+            held.bytes += (size_of_val(p) + size_of_val(p.manifolds())) as u64;
+            held
+        });
+        let tables = map(&self.statics)
+            + map(&self.keys)
+            + map(&self.surfaces)
+            + map(&self.path_solid)
+            + map(&self.off_ragdoll)
+            + set(&self.fixed_props)
+            + map(&self.ghosts)
+            + map(&self.boxes)
+            + map(&self.debris_groups)
+            + map(&self.leaf_colliders)
+            + map(&self.sweeps)
+            + map(&self.velocity_before)
+            + map(&self.prop_rest)
+            + map(&self.prop_before)
+            + set(&self.fakes)
+            + set(&self.fake_goods)
+            + vec(&self.cargo_bodies);
+        let standing = colliders.iter().map(|(_, c)| seen.shape(c.shared_shape()));
+        let standing = standing.sum::<u64>() + (colliders.len() * size_of::<r::Collider>()) as u64;
+        let surfaces = self.surfaces.values().map(|s| s.memory(seen)).sum();
+        let presets = &self.preset_shapes.0;
+        let splits = presets.values().filter_map(|e| e.made.as_ref());
+        let splits = splits.map(|s| s.memory(seen)).sum();
+        vec![
+            debris,
+            ragdolls,
+            of_vehicles,
+            Held::new("other bodies", others, others as u64 * each),
+            pairs,
+            Held::new(
+                "colliders and their other shapes",
+                colliders.len(),
+                standing,
+            ),
+            Held::new("tables of statics", self.statics.len(), tables),
+            Held::new("statics' other shapes", self.surfaces.len(), surfaces),
+            Held::new("preset splits", presets.len(), splits),
+        ]
     }
 
     /// What each part of the steps since the last call took, by part:
@@ -7992,8 +8148,8 @@ impl Physics {
         // body (0x8219BA08), and its centre of mass the middle of its
         // wheels plus its template's offset (0x8219BABC). The point it
         // takes of each wheel (its 0xE0) is its hardpoint raised by its
-        // axle's `SuspCmpLength` (0x8219EF90): the top of its spring
-        // here, its squeeze above the model's wheel.
+        // axle's `SuspCmpLength` (0x8219EF90), along its node's own up:
+        // the top of its spring here, its squeeze from the model's wheel.
         let bike = spec.is_bike().then(|| spec.tuning.bike.unwrap_or(BIKE));
         let car_body = bike
             .map(|b| crate::tuning::CarBody {
@@ -8009,7 +8165,7 @@ impl Physics {
                 let mid = spec
                     .ground_wheels()
                     .iter()
-                    .map(|w| w.centre + Vec3::Y * springs.axle(w.steers).3)
+                    .map(|w| w.centre + w.up * springs.axle(w.steers).3)
                     .sum::<Vec3>()
                     / spec.ground_wheels().len() as f32;
                 mid + Vec3::from(b.centre_of_mass) - centre
@@ -8341,8 +8497,8 @@ impl Physics {
                 },
             };
             controller.add_wheel(
-                vector(w.centre + Vec3::Y * top),
-                -r::Vector::Y,
+                vector(w.centre + w.up * top),
+                vector(-w.up),
                 // Forward = up x axle = +z.
                 -r::Vector::X,
                 rest,
@@ -9390,8 +9546,15 @@ impl Physics {
 
     /// How far each of a vehicle's wheels sits above where its model has
     /// it, chassis space, metres, in spec order: up as its spring squeezes
-    /// over a bump, down as it hangs off a ledge or in the air. Draw the
-    /// wheel this far up and its tyre stays on the ground it touches.
+    /// over a bump, down as it hangs off a ledge or in the air. That
+    /// puts its centre a radius short of what its ray hit, along its spring,
+    /// as the original's (`CarWheel_Place`, 0x8219F7C0). A leaning wheel's
+    /// centre so stands less than its template's radius over the ground:
+    /// the Chopper's front one 0.307 m, where its model has it at 0.319.
+    ///
+    /// Not done: the original draws a wheel no further down than its spring
+    /// without `ExtraInvisibleSpringLength`, and no further up than a tenth
+    /// of its radius over the spring's top.
     pub fn vehicle_wheel_lift(&self, id: VehicleId) -> Vec<f32> {
         self.vehicles
             .get(id.0)
@@ -10053,7 +10216,7 @@ impl Physics {
         // How low the rims reach, chassis space.
         let mut rims = f32::INFINITY;
         for (w, top) in v.controller.wheels_mut().iter_mut().zip(&v.tops) {
-            let centre = w.chassis_connection_point_cs.y - top;
+            let centre = (w.chassis_connection_point_cs + w.direction_cs * *top).y;
             rims = rims.min(centre - w.radius * WRECK_RIM);
             w.max_suspension_force = 0.0;
             w.friction_slip = 0.0;
@@ -16512,6 +16675,7 @@ mod tests {
             radius: 0.35,
             width: 0.25,
             steers: z > 0.0,
+            up: Vec3::Y,
         };
         VehicleSpec {
             model: 1,
@@ -16725,6 +16889,7 @@ mod tests {
             radius: 0.3,
             width: 0.15,
             steers: z > 0.0,
+            up: Vec3::Y,
         };
         let hull = (Vec3::new(-0.45, 0.0, -1.1), Vec3::new(0.45, 1.3, 1.1));
         let bike = VehicleSpec {
@@ -16858,6 +17023,7 @@ mod tests {
             radius: 0.3,
             width: 0.15,
             steers: z > 0.0,
+            up: Vec3::Y,
         };
         let hull = (Vec3::new(-0.45, 0.0, -1.1), Vec3::new(0.45, 1.3, 1.1));
         let mut bike = VehicleSpec {
@@ -16917,6 +17083,7 @@ mod tests {
             radius: 0.3,
             width: 0.15,
             steers: z > 0.0,
+            up: Vec3::Y,
         };
         let hull = (Vec3::new(-0.45, 0.0, -1.1), Vec3::new(0.45, 1.3, 1.1));
         let mut bike = VehicleSpec {
@@ -17009,7 +17176,7 @@ mod tests {
 
     /// The Chopper's `_CarPhysicsV2` as its running car held it in the
     /// original (read from its memory while it was ridden, 2026-12-26, issue
-    /// 1752). What was not read is a [`StandIn`].
+    /// 1752).
     const CHOPPER_CAR: PlayerCar = PlayerCar {
         ahead_damp: 0.01,
         spin_damp: [2.0, 3.0, 2.0],
@@ -17045,70 +17212,32 @@ mod tests {
         centre_of_mass: [0.0; 3],
     };
 
-    /// What of the Chopper was not read: how far ahead of and behind its
-    /// centre of mass its wheels are, metres, its back wheel's sideways grip
-    /// and its engine's torque.
-    #[derive(Clone, Copy, Debug)]
-    struct StandIn {
-        front: f32,
-        back: f32,
-        back_grip: f32,
-        torque: f32,
-    }
-
-    impl StandIn {
-        /// Chosen to ride as our own build of 2026-12-26 was measured to,
-        /// before a player's character aboard changed anything
-        /// ([`RIDES`]); the original's turns were not used for it.
-        const CHOPPER: StandIn = StandIn {
-            front: 0.9,
-            back: 0.5,
-            back_grip: 2.8,
-            torque: 47.0,
+    /// The rest of its record and its two wheel nodes, as its template and
+    /// its model have them (the user's own copy of the 360 disc; the fields
+    /// that were seen in the original's memory agree). `raked`: with its
+    /// front spring along its fork, 31.5 degrees back, as the node's up is
+    /// and as the original's running wheel held it; else straight up, as our
+    /// builds had it before.
+    fn chopper(raked: bool) -> VehicleSpec {
+        let fork = if raked {
+            Vec3::new(0.0, 0.8528, -0.5222)
+        } else {
+            Vec3::Y
         };
-    }
-
-    /// The measured rides, side by side with the same raw stick (issue
-    /// 1752): how fast it went, km/h, how far the stick was pushed, and its
-    /// most turn, degrees a second, in our build of then and in the
-    /// original.
-    const RIDES: [(f32, f32, f32, f32); 4] = [
-        (21.0, 0.5, 36.0, 9.0),
-        (21.0, 1.0, 88.0, 59.0),
-        (50.0, 0.5, 36.0, 9.0),
-        (50.0, 1.0, 96.0, 57.0),
-    ];
-
-    /// One push of the stick on the Chopper's stand-in.
-    #[derive(Clone, Copy, Debug, Default)]
-    struct Push {
-        /// Its most turn, degrees a second to the right, the mean of each
-        /// third of a second as the original's were measured.
-        turn: f32,
-        /// The same a second after letting go.
-        after: f32,
-        /// Its front wheel's most angle and its most lean, degrees.
-        wheel: f32,
-        lean: f32,
-        /// Its speed as the stick is pushed and let go, km/h.
-        speed: (f32, f32),
-    }
-
-    /// Rides it from a standstill, throttle open, with the steering `asked`
-    /// (right positive) for a second from `kmh` on, then let go: with a
-    /// player's character `aboard`, or not, as an AI's.
-    fn chopper_push(s: StandIn, kmh: f32, asked: f32, aboard: bool) -> Push {
-        let mut p = Physics::new();
-        floor(&mut p, 1, 0.0, 0.0, 0.0, 2000.0);
-        let wheel = |z: f32| crate::vehicle::WheelSpec {
-            centre: Vec3::new(0.0, 0.36, z),
-            radius: 0.36,
+        let wheel = |y: f32, z: f32, radius: f32, up: Vec3| crate::vehicle::WheelSpec {
+            centre: Vec3::new(0.0, y, z),
+            radius,
             width: 0.15,
             steers: z > 0.0,
+            up,
         };
-        let hull = (Vec3::new(-0.45, 0.1, -1.1), Vec3::new(0.45, 1.3, 1.1));
+        // A box clear of the ground, in place of its body's shapes.
+        let hull = (Vec3::new(-0.45, 0.25, -1.1), Vec3::new(0.45, 1.3, 1.3));
         let mut bike = VehicleSpec {
-            wheels: vec![wheel(s.front), wheel(-s.back)],
+            wheels: vec![
+                wheel(0.319, 1.034, 0.36, fork),
+                wheel(0.323, -0.746, 0.32, Vec3::Y),
+            ],
             bounds: hull,
             hull,
             mass: 300.0,
@@ -17118,31 +17247,28 @@ mod tests {
         t.max_speed = Some(110.0 / 3.6);
         t.handling = Some(CHOPPER_STEERING);
         t.player_car = Some(CHOPPER_CAR);
-        t.bike = Some(BikeTuning {
-            centre_of_mass: [0.0, 0.0, (s.back - s.front) * 0.5],
-            ..CHOPPER_BALANCE
-        });
+        t.bike = Some(CHOPPER_BALANCE);
         t.springs = Some(Springs {
             strength: (25.0, 25.0),
             damping: (3.0, 3.0),
-            stretch: (0.3, 0.3),
+            stretch: (0.1, 0.1),
             squeeze: (0.3, 0.3),
-            extra: 0.0,
+            extra: 0.2,
             gravity_factor: 1.5,
-            radius: (0.36, 0.36),
+            radius: (0.36, 0.32),
         });
         t.tyres = Some(Tyres {
             rolling: (0.1, 0.1),
             brake: (5.0, 5.0),
             emergency: (0.1, 0.1),
-            side: (1.4, s.back_grip),
+            side: (1.4, 1.4),
             low_speed: 40.0 / 3.6,
             high_speed_grip: 1.5,
             sway: 0.9,
             max_slope: std::f32::consts::FRAC_PI_4,
         });
         t.engine = Some(EngineTuning {
-            torque: s.torque,
+            torque: 50.0,
             rpm: (1000.0, 5000.0, 8000.0),
             upshift: 7000.0,
             downshift: 4000.0,
@@ -17150,96 +17276,246 @@ mod tests {
             primary: 3.5,
             gears: [2.0, 1.35, 0.9, 0.6, 0.4],
             reverse: 1.0,
-            radius: 0.36,
+            radius: 0.32,
             front_radius: 0.36,
             torque_at: (1.0, 1.0),
-            reverse_speed: 50.0 / 3.6,
+            reverse_speed: 10.0 / 3.6,
             slip: 2000.0,
-            split: 1.0,
+            split: 0.5,
         });
-        let id = p.add_vehicle(&bike, Vec3::new(0.0, 0.1, -900.0), 0.0);
-        p.set_player_aboard(id, aboard);
-        let ride = |p: &mut Physics, right: f32| {
-            p.drive(
-                id,
-                VehicleControls {
-                    throttle: 1.0,
-                    steer: -right,
-                    ..Default::default()
-                },
-            );
-            p.step(DT);
-        };
-        for _ in 0..1200 {
-            if p.vehicle_speed(id) * 3.6 >= kmh {
-                break;
-            }
-            ride(&mut p, 0.0);
+        bike
+    }
+
+    /// The measured rides, side by side with the same raw stick (issue
+    /// 1752): how fast it went, km/h, how far the stick was pushed, and its
+    /// most turn, degrees a second, in our build of 2026-12-26 and in the
+    /// original.
+    const RIDES: [(f32, f32, f32, f32); 4] = [
+        (21.0, 0.5, 36.0, 9.0),
+        (21.0, 1.0, 88.0, 59.0),
+        (50.0, 0.5, 36.0, 9.0),
+        (50.0, 1.0, 96.0, 57.0),
+    ];
+
+    /// What the pad's half push asks (`m2_alpha`'s `car_pad`); a quarter
+    /// push asks 0 and a full one 1.
+    const HALF_PUSH: f32 = 0.2444;
+
+    /// One push of the stick on the Chopper.
+    #[derive(Clone, Debug, Default)]
+    struct Push {
+        /// Its most turn, degrees a second to the right, the mean of each
+        /// third of a second as the original's were measured.
+        turn: f32,
+        /// The same a second after letting go.
+        after: f32,
+        /// Its most lean, degrees.
+        lean: f32,
+        /// How far it has turned and how far it leans, degrees, after each
+        /// 1/60 s from the push on (the first as it is pushed).
+        track: Vec<(f32, f32)>,
+    }
+
+    impl Push {
+        /// Its turn and lean `t` seconds after the push.
+        fn at(&self, t: f32) -> (f32, f32) {
+            self.track[(t * 60.0).round() as usize]
         }
-        let speed = |p: &Physics| p.vehicle_speed(id) * 3.6;
-        let mut out = Push {
-            speed: (speed(&p), 0.0),
-            ..Push::default()
-        };
+    }
+
+    /// Rides `bike` from a standstill, throttle open, with the steering
+    /// `asked` (right positive) for a second from `kmh` on, then let go:
+    /// with a player's character `aboard`, or not, as an AI's. The game
+    /// draws `fps` frames a second and reads the stick once in each; what
+    /// time they bring is stepped in whole ticks of 1/60 s, as `m2_alpha`'s
+    /// main loop does.
+    fn chopper_push(bike: &VehicleSpec, kmh: f32, asked: f32, aboard: bool, fps: f64) -> Push {
+        let mut p = Physics::new();
+        floor(&mut p, 1, 0.0, 0.0, 0.0, 2000.0);
+        let id = p.add_vehicle(bike, Vec3::new(0.0, 0.1, -900.0), 0.0);
+        p.set_player_aboard(id, aboard);
+        let (mut lag, mut ticks) = (0.0f64, 0);
+        let mut out = Push::default();
         let mut turns = Vec::new();
-        for k in 0..120 {
-            if k == 60 {
-                out.speed.1 = speed(&p);
+        let (mut turned, mut pushed) = (0.0, None);
+        while turns.len() < 120 {
+            // Read with the frame: speed, and how long it has been pushed.
+            if pushed.is_none() && p.vehicle_speed(id) * 3.6 >= kmh {
+                pushed = Some(ticks);
             }
-            ride(&mut p, if k < 60 { asked } else { 0.0 });
-            turns.push(-p.vehicle_spin(id).y.to_degrees());
-            out.wheel = out.wheel.max(-p.vehicle_wheels(id)[0].0.to_degrees());
-            let side = p.vehicle_transform(id).unwrap().transform_vector3(Vec3::X);
-            out.lean = out.lean.max(side.y.asin().to_degrees());
+            let right = match pushed {
+                Some(from) if ticks - from < 60 => asked,
+                _ => 0.0,
+            };
+            lag += 1.0 / fps;
+            while lag >= 1.0 / 60.0 - 1e-9 {
+                lag -= 1.0 / 60.0;
+                ticks += 1;
+                assert!(ticks < 1200, "it never reached {kmh} km/h");
+                let side = p.vehicle_transform(id).unwrap().transform_vector3(Vec3::X);
+                let lean = side.y.asin().to_degrees();
+                p.drive(
+                    id,
+                    VehicleControls {
+                        throttle: 1.0,
+                        steer: -right,
+                        ..Default::default()
+                    },
+                );
+                p.step(DT);
+                if pushed.is_some() {
+                    out.track.push((turned, lean));
+                    out.lean = out.lean.max(lean);
+                    let turn = -p.vehicle_spin(id).y.to_degrees();
+                    turned += turn * DT;
+                    turns.push(turn);
+                }
+            }
         }
         let mean = |w: &[f32]| w.iter().sum::<f32>() / w.len() as f32;
-        let means: Vec<f32> = turns.windows(20).map(mean).collect();
-        out.turn = means.iter().copied().fold(0.0, f32::max);
-        out.after = mean(&turns[110..]);
+        out.turn = turns.windows(20).map(mean).fold(0.0, f32::max);
+        out.after = mean(&turns[110..120]);
         out
     }
 
-    /// The stand-in without what a player's character aboard adds, asked
-    /// what our build then asked for half a push (0.34, XInput's dead zone
-    /// alone): it turns as that build was measured to.
+    /// The Chopper by its record rides as our build of 2026-12-26 did, when
+    /// it is ridden as that build did it: nothing for a player's character
+    /// aboard, half a push asked as 0.34 (XInput's dead zone alone) and its
+    /// front spring straight up. So the headless ride stands for the game's.
     #[test]
-    fn the_choppers_stand_in_rides_as_our_build_was_measured() {
+    fn the_chopper_rides_as_our_old_build_was_measured() {
         for (kmh, push, ours, _) in RIDES {
             let asked = if push < 1.0 { 0.34 } else { 1.0 };
-            let r = chopper_push(StandIn::CHOPPER, kmh, asked, false);
-            assert!((r.turn / ours - 1.0).abs() < 0.15, "{kmh}, {push}: {r:?}");
+            let r = chopper_push(&chopper(false), kmh, asked, false, 60.0);
+            assert!(
+                (r.turn / ours - 1.0).abs() < 0.15,
+                "{kmh}, {push}: {}",
+                r.turn
+            );
         }
     }
 
-    /// The same stand-in with a player's character aboard, against the
-    /// original: 0x82189AC8's shaping and 0x8219D0B8's damping and boost.
-    ///
-    /// A full push comes within 15% of the original's turn. Half a push
-    /// comes to 7.0 and 7.5 of its 9 deg/s, 17 to 22% low. Rounding the
-    /// original's to a whole degree can't explain that; the cause is not known
-    /// (`docs/fidelity/gaps/player-aboard-steering.md`), so that is held to
-    /// 25%. The pad's half push asks 0.2444 and its quarter push 0
-    /// (`m2_alpha`'s `car_pad`).
+    /// Issue 1752: half and full pushes on the Chopper against the original
+    /// (recorded in Xenia, 2026-12-26), drawn at 30, 60 and 144 frames a
+    /// second. Its most turn comes within a tenth of the original's, half a
+    /// push as well as a full one: with the front spring straight up half a
+    /// push came 20 to 25% short.
     #[test]
-    fn a_player_on_the_chopper_turns_it_as_the_original() {
-        for (kmh, push, _, original) in RIDES {
-            let (asked, within) = if push < 1.0 {
-                (0.2444, 0.25)
-            } else {
-                (1.0, 0.15)
-            };
-            let r = chopper_push(StandIn::CHOPPER, kmh, asked, true);
-            let off = r.turn / original - 1.0;
-            assert!(off.abs() < within, "{kmh}, {push}: {r:?}");
-            // Its lean on a full push was 18 and 20 degrees, on half 3.
-            let lean = if push < 1.0 { 0.0..5.0 } else { 16.0..23.0 };
-            assert!(lean.contains(&r.lean), "{kmh}, {push}: {r:?}");
-            // Let go, it is near straight in about a second: 11 deg/s after
-            // the full push from 21 km/h, where our build still turned 28.
-            assert!(r.after < 16.0, "{kmh}, {push}: {r:?}");
+    fn a_player_on_the_chopper_turns_it_as_the_original_at_any_frame_rate() {
+        for fps in [30.0, 60.0, 144.0] {
+            for (kmh, push, _, original) in RIDES {
+                let asked = if push < 1.0 { HALF_PUSH } else { 1.0 };
+                let r = chopper_push(&chopper(true), kmh, asked, true, fps);
+                let off = r.turn / original - 1.0;
+                assert!(off.abs() < 0.1, "{fps} fps, {kmh}, {push}: {}", r.turn);
+                // Its lean on a full push was 18 and 20 degrees, on half 3.
+                let lean = if push < 1.0 { 2.3..3.5 } else { 16.5..21.5 };
+                assert!(lean.contains(&r.lean), "{fps}, {kmh}, {push}: {}", r.lean);
+                // Let go, it is near straight in about a second: 11 deg/s
+                // after the full push from 21 km/h.
+                assert!(r.after < 16.0, "{fps}, {kmh}, {push}: {}", r.after);
+            }
+            let r = chopper_push(&chopper(true), 21.0, 0.0, true, fps);
+            assert!(r.turn < 0.5, "a quarter push: {}", r.turn);
         }
-        let r = chopper_push(StandIn::CHOPPER, 21.0, 0.0, true);
-        assert!(r.turn < 0.5, "a quarter push: {r:?}");
+    }
+
+    /// The same rides as they go: how far it had turned and how far it
+    /// leaned at times after the push, in the original and here. Left out
+    /// of the recordings: the half push from 21 km/h between 0.9 and 1.2 s
+    /// (the recording stalled) and the rides from 50 past 1.3 s (it struck
+    /// a step).
+    #[test]
+    fn the_choppers_turn_and_lean_grow_as_the_originals() {
+        // Speed and push, then each time, turned and lean.
+        type Ride = (f32, f32, [(f32, f32, f32); 3]);
+        let rides: [Ride; 4] = [
+            (
+                21.0,
+                HALF_PUSH,
+                [(0.6, 1.9, 0.9), (0.8, 3.5, 1.6), (1.4, 7.3, 2.8)],
+            ),
+            (
+                21.0,
+                1.0,
+                [(0.6, 16.1, 7.5), (0.8, 27.4, 11.4), (1.0, 39.0, 14.5)],
+            ),
+            (
+                50.0,
+                HALF_PUSH,
+                [(0.6, 1.5, 0.7), (0.8, 2.9, 1.4), (1.0, 4.6, 2.2)],
+            ),
+            (
+                50.0,
+                1.0,
+                [(0.6, 12.7, 6.6), (0.8, 22.5, 11.2), (1.0, 33.6, 15.5)],
+            ),
+        ];
+        for fps in [30.0, 60.0, 144.0] {
+            for (kmh, asked, marks) in rides {
+                let r = chopper_push(&chopper(true), kmh, asked, true, fps);
+                for (t, turned, lean) in marks {
+                    let ours = r.at(t);
+                    // The larger of an eighth and half a degree of turn; a
+                    // degree and a half of lean, half a degree on half.
+                    let most = (turned * 0.125).max(0.5);
+                    let off = (ours.0 - turned).abs();
+                    assert!(off <= most, "{fps}, {kmh}, {asked} at {t}: {ours:?}");
+                    let most = if asked < 1.0 { 0.5 } else { 1.5 };
+                    let off = (ours.1 - lean).abs();
+                    assert!(off <= most, "{fps}, {kmh}, {asked} at {t}: {ours:?}");
+                }
+            }
+        }
+    }
+
+    /// The top of its front spring and its centre of mass, against the
+    /// original's: the running front wheel held its spring's top at y
+    /// 0.5747, z 0.877 (its +0xE4 and +0xE8), and the body's centre is the
+    /// middle of the two wheels' tops (0x8219BABC).
+    #[test]
+    fn a_choppers_front_spring_lies_along_its_fork() {
+        let mut p = Physics::new();
+        let id = p.add_vehicle(&chopper(true), Vec3::ZERO, 0.0);
+        let v = p.vehicles[id.0].as_ref().unwrap();
+        let body = &p.world.bodies[v.controller.chassis];
+        let origin = vec3(body.position().translation);
+        let top = vec3(v.controller.wheels()[0].chassis_connection_point_cs);
+        let ours = p.vehicle_transform(id).unwrap().transform_point3(top);
+        assert!((ours.y - 0.5747).abs() < 0.001, "{ours}");
+        assert!((ours.z - 0.877).abs() < 0.001, "{ours}");
+        let centre = vec3(body.center_of_mass()) - origin;
+        let middle = Vec3::new(0.0, (0.5747 + 0.623) * 0.5, (0.877 - 0.746) * 0.5);
+        assert!((centre - middle).length() < 0.002, "{centre}");
+    }
+
+    /// Where its front wheel is drawn as it stands: a template's radius
+    /// (0.36 m) short of the ground along the fork (0x8219F7C0), so 0.307 m
+    /// over it. Its model has that wheel's centre at 0.319 m, the tyre's own
+    /// radius: it is drawn about a centimetre into the ground, not the 5 cm
+    /// that the template's radius would make it.
+    #[test]
+    fn a_choppers_front_tyre_is_drawn_at_the_ground() {
+        let spec = chopper(true);
+        let mut p = Physics::new();
+        floor(&mut p, 1, 0.0, 0.0, 0.0, 500.0);
+        p.step(DT);
+        let id = p.add_vehicle(&spec, Vec3::new(0.0, 0.05, -400.0), 0.0);
+        for _ in 0..240 {
+            p.step(DT);
+        }
+        let at = p.vehicle_transform(id).unwrap();
+        let lift = p.vehicle_wheel_lift(id);
+        let height = |i: usize| {
+            let w = &spec.wheels[i];
+            at.transform_point3(w.centre + w.up * lift[i]).y
+        };
+        let front = &spec.wheels[0];
+        assert!(front.steers && front.up.y < 0.9);
+        let want = 0.36 * at.transform_vector3(front.up).y;
+        assert!((height(0) - want).abs() < 0.003, "{} {want}", height(0));
+        assert!((height(0) - 0.319).abs() < 0.015, "{}", height(0));
+        assert!((height(1) - 0.323).abs() < 0.01, "{}", height(1));
     }
 
     /// Both sides alike, and a stick held all the way asks the wheel for all
@@ -18244,6 +18520,7 @@ mod tests {
             radius: 0.45,
             width: 0.5,
             steers: z > 0.0,
+            up: Vec3::Y,
         };
         let hull = (Vec3::new(-1.6, 0.0, -3.3), Vec3::new(1.6, 1.6, 3.3));
         VehicleSpec {
@@ -18843,6 +19120,7 @@ mod tests {
                     radius: 0.45,
                     width: 0.5,
                     steers: false,
+                    up: Vec3::Y,
                 })
             })
             .collect();
@@ -19828,6 +20106,7 @@ mod tests {
             radius: 0.35,
             width: 0.2,
             steers,
+            up: Vec3::Y,
         };
         spec.wheels = vec![
             wheel(0.0, 0.83, true),
@@ -19908,7 +20187,26 @@ mod tests {
                 back: !w.steers,
             })
             .collect();
-        assert!(own.with_car_wheels(&same).spring_wheels.is_none());
+        assert!(own.clone().with_car_wheels(&same).spring_wheels.is_none());
+        // A raked fork's node: its wheel stays the model's own and in its
+        // place, its spring along the node's up (0x8219EF90), and it is
+        // drawn moving along it.
+        let rake = 31.5f32.to_radians();
+        let front = own.wheels.iter().position(|w| w.steers).unwrap();
+        let back = own.wheels.iter().position(|w| !w.steers).unwrap();
+        own.rest[front] *= Mat4::from_rotation_x(-rake);
+        let raked = own.with_car_wheels(&same);
+        assert!(raked.spring_wheels.is_none());
+        let up = Vec3::new(0.0, rake.cos(), -rake.sin());
+        assert!(raked.wheels[front].up.distance(up) < 1e-5);
+        assert_eq!(raked.wheels[back].up, Vec3::Y);
+        assert_eq!(raked.wheels[front].centre, spec.wheels[front].centre);
+        let mut lifted = raked.clone();
+        lifted.node_wheel = vec![Some(front), Some(back)];
+        let mut nodes = [Mat4::IDENTITY; 2];
+        lifted.lift_wheels(&mut nodes, &vec![0.1; lifted.wheels.len()]);
+        assert!(nodes[0].w_axis.truncate().distance(up * 0.1) < 1e-5);
+        assert!(nodes[1].w_axis.truncate().distance(Vec3::Y * 0.1) < 1e-5);
         // None: no change.
         assert!(spec.with_car_wheels(&[]).spring_wheels.is_none());
     }
@@ -19974,6 +20272,7 @@ mod tests {
             radius: r,
             width: 0.3,
             steers,
+            up: Vec3::Y,
         };
         spec.spring_wheels = Some(
             vec![
@@ -20048,6 +20347,7 @@ mod tests {
             radius: r,
             width: 0.3,
             steers,
+            up: Vec3::Y,
         };
         spec.spring_wheels = Some(
             vec![
@@ -20955,6 +21255,95 @@ mod tests {
             runs,
         }));
         shape
+    }
+
+    // Quality levels read a prop's model again and again as she comes and
+    // goes, each time as a new model. The splits made for the old ones go
+    // with them.
+    #[test]
+    fn a_model_read_again_leaves_no_split_behind() {
+        let mut p = Physics::new();
+        let mut old = Vec::new();
+        let mut bytes = Vec::new();
+        for _ in 0..200 {
+            let model = two_box_model();
+            old.push(Arc::downgrade(model.source.as_ref().unwrap()));
+            for (key, preset) in [(1, Preset::Prop), (2, Preset::LooseProp)] {
+                p.remove_static(StaticKey::Entity(key));
+                p.add_static_as(
+                    StaticKey::Entity(key),
+                    &model,
+                    Vec3::ZERO,
+                    Quat::IDENTITY,
+                    preset,
+                );
+            }
+            // This model's two, and at most the last one's.
+            assert!(p.preset_shapes.0.len() <= 4, "{}", p.preset_shapes.0.len());
+            let held = p.memory(&mut Seen::default());
+            bytes.push(held.iter().map(|h| h.bytes).sum::<u64>());
+        }
+        let held = old.iter().filter(|w| w.strong_count() > 0).count();
+        assert!(held <= 1, "{held} old models' collision still held");
+        // What it all takes is level from the second reading on.
+        assert!(bytes[0] > 0);
+        assert!(bytes[1..].iter().all(|&b| b == bytes[1]), "{bytes:?}");
+        assert_eq!(p.static_count(), 2);
+    }
+
+    #[test]
+    fn the_memory_log_has_loose_pieces_bytes_while_they_lie() {
+        let mut p = Physics::new();
+        let held = |p: &Physics, name: &str| {
+            let all = p.memory(&mut Seen::default());
+            let h = all.into_iter().find(|h| h.name == name).unwrap();
+            (h.count, h.bytes)
+        };
+        assert_eq!(held(&p, "loose pieces"), (0, 0));
+        let piece = LoosePiece::block(None, Vec3::ZERO, Vec3::splat(0.5), 30.0);
+        let mut ids = Vec::new();
+        for i in 0..10 {
+            let at = Mat4::from_translation(Vec3::new(i as f32 * 5.0, 1.0, 0.0));
+            ids.push(p.add_debris(&piece, at, Vec3::ZERO, Vec3::ZERO));
+        }
+        let (n, ten) = held(&p, "loose pieces");
+        assert_eq!(n, 10);
+        assert!(ten >= 10 * size_of::<r::RigidBody>() as u64);
+        // Each is counted for its owner, not again among the others.
+        assert_eq!(held(&p, "other bodies").0, p.world.bodies.len() - 10);
+        for id in ids {
+            p.remove_debris(id);
+        }
+        let (n, none) = held(&p, "loose pieces");
+        assert!(n == 0 && none < 1000, "{none}");
+    }
+
+    // While its model is held the split is made once and shared, and is the
+    // one the preset makes.
+    #[test]
+    fn a_models_split_is_made_once_while_it_is_held() {
+        let model = two_box_model();
+        let mut made = PresetShapes::default();
+        let first = made.of(&model, Preset::Prop).unwrap();
+        for _ in 0..3 {
+            // Others come and go meanwhile.
+            made.of(&two_box_model(), Preset::Prop).unwrap();
+        }
+        let again = made.of(&model, Preset::Prop).unwrap();
+        assert!(Arc::ptr_eq(&first.shape.0, &again.shape.0));
+        let source = model.source.as_ref().unwrap();
+        assert!(Arc::ptr_eq(again.source.as_ref().unwrap(), source));
+        let fresh = model.as_preset(Preset::Prop).unwrap();
+        assert_eq!(again.triangles, fresh.triangles);
+        assert_eq!(again.bounds(), fresh.bounds());
+        assert_eq!(again.ghost.is_some(), fresh.ghost.is_some());
+        assert_eq!(again.surfaces, fresh.surfaces);
+        assert_eq!(again.off_ragdoll, fresh.off_ragdoll);
+        // No source, no split: the shape stands as it is.
+        assert!(
+            made.of(&CollisionShape::cuboid(Vec3::ONE), Preset::Prop)
+                .is_none()
+        );
     }
 
     // A loose prop's solid shapes are on layer 18 (0x82155328, 0x8218EBF8),

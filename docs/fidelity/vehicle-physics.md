@@ -211,6 +211,15 @@ wheel's 2 x (1 - it) over theirs), `GearRatioPrimary`, `GearRatioReverse`
 clutch timer (+0x0) at 0, first gear (+0x4) and the engine at
 `GearMinRPM` (+0xC), as the engine step 0x821A0528 reads them.
 
+### Where a wheel's spring runs
+
+The wheel set-up (0x8219EF90) moves the wheel node's matrix by the axle's
+`*WheelSuspCmpLength` along the node's own up, and the wheel casts and springs
+down that line (0x8219F2D0, 0x8219F510). The mean of those tops, plus
+`CenterOfMassOffset`, is the car's centre of mass (0x8219BABC). (Traced) It
+matters where a node leans: a motorbike's front one, with its fork
+([gaps/motorbike-half-push.md](gaps/motorbike-half-push.md)).
+
 ### Who drives decides the handling
 
 `CarPhys_PostStep` (0x8218A6F0, vtable +0xD0) runs for every car after

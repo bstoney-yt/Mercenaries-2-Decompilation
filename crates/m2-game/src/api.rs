@@ -2100,6 +2100,42 @@ pub enum Localized<'a> {
 }
 
 impl ScriptWorld {
+    /// What the scripts' side of the world holds and queues, for the
+    /// memory log ([`m2_engine::memory`]).
+    pub fn memory(&self) -> Vec<m2_engine::memory::Held> {
+        use m2_engine::memory::{Held, map, vec};
+        let own = |o: &Object| {
+            let labels = o.labels.iter().map(String::capacity).sum::<usize>();
+            (o.name.capacity() + labels) as u64 + vec(&o.labels) + vec(&o.label_hashes)
+        };
+        let objects = map(&self.objects) + self.objects.values().map(own).sum::<u64>();
+        let text = |lines: &Vec<String>| {
+            vec(lines) + lines.iter().map(|l| l.capacity() as u64).sum::<u64>()
+        };
+        // Lists the game or the log is to empty.
+        let queued = [
+            (self.commands.len(), vec(&self.commands)),
+            (self.printed.len(), text(&self.printed)),
+            (self.cancelled_from.len(), text(&self.cancelled_from)),
+            (self.wreck_damage.len(), vec(&self.wreck_damage)),
+            (self.fresh.len(), vec(&self.fresh)),
+            (self.asset_loads.len(), vec(&self.asset_loads)),
+            (self.drop_tests.len(), vec(&self.drop_tests)),
+            (self.vo_sequences.len(), vec(&self.vo_sequences)),
+            (self.script_spawns.len(), vec(&self.script_spawns)),
+            (self.script_removals.len(), vec(&self.script_removals)),
+            (self.script_killed.len(), vec(&self.script_killed)),
+        ];
+        vec![
+            Held::new("objects", self.objects.len(), objects),
+            Held::new(
+                "queues and lines to log",
+                queued.iter().map(|q| q.0).sum(),
+                queued.iter().map(|q| q.1).sum(),
+            ),
+        ]
+    }
+
     /// Whether her vehicle disguise holds, as `Object.IsDisguised` answers
     /// the scripts (0x823309B0).
     pub fn is_disguised(&self) -> bool {
@@ -3946,13 +3982,14 @@ fn install_ported(
 
     let state = lib("ObjectState")?;
     // ObjectState.StartEmitter / StopEmitter(object, state, emitter)
-    // (0x823341f0, 0x82334298): the two names as hashes; nothing back,
-    // nil for bad arguments.
+    // (0x823341f0, 0x82334298): the two names as hashes, light userdata
+    // as `String.GetHash` and `Sys.StringToGuid` give them (0x823089b8
+    // reads both); nothing back, nil for bad arguments.
     fn emitter(w: &mut ScriptWorld, a: &[Value], on: bool) -> mlua::Result<MultiValue> {
         let hash = |v: Option<&Value>| match v {
             Some(Value::String(s)) => Some(m2_assets::name_hash(&s.to_string_lossy())),
             Some(Value::Integer(i)) => Some(*i as u32),
-            _ => None,
+            v => id(v),
         };
         let (Some(guid), Some(hardpoint), Some(effect)) =
             (id(a.first()), hash(a.get(1)), hash(a.get(2)))
@@ -13041,6 +13078,48 @@ mod tests {
                 ..
             }
         )));
+    }
+
+    /// The scripts name an emitter's hardpoint and effect by their hashes
+    /// as light userdata (0x823089B8), from `Sys.StringToGuid` (the smoke
+    /// designator's colours) or `String.GetHash`.
+    #[test]
+    fn an_emitter_is_named_by_its_hashes_as_userdata() {
+        let (host, world) = setup();
+        let started = |code: &str| {
+            host.lua().load(code).exec().unwrap();
+            let commands = world.borrow_mut().take_commands();
+            commands.into_iter().find_map(|c| match c {
+                Command::Emitter {
+                    guid,
+                    hardpoint,
+                    effect,
+                    on,
+                } => Some((guid, hardpoint, effect, on)),
+                _ => None,
+            })
+        };
+        assert_eq!(
+            started(
+                "ObjectState.StartEmitter(50, StringToGuid('0x16516bb1'), \
+                 StringToGuid('0x41675d0b'))"
+            ),
+            Some((
+                50,
+                0x1651_6bb1,
+                m2_assets::name_hash("global_particle_flaresmoke_green"),
+                true
+            ))
+        );
+        assert_eq!(
+            started("ObjectState.StopEmitter(50, String.GetHash('hp_a'), String.GetHash('smoke'))"),
+            Some((
+                50,
+                m2_assets::name_hash("hp_a"),
+                m2_assets::name_hash("smoke"),
+                false
+            ))
+        );
     }
 
     #[test]

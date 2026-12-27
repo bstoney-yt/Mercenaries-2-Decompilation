@@ -193,6 +193,11 @@ pub struct WheelSpec {
     pub width: f32,
     /// On the front axle, which steers.
     pub steers: bool,
+    /// The way its spring runs, model space, a unit: straight up, or its
+    /// node's own up where its template names the node
+    /// ([`VehicleSpec::with_car_wheels`]): a chopper's front spring lies
+    /// along its raked fork.
+    pub up: Vec3,
 }
 
 /// A turret of a vehicle besides its main one, as its template's `Turret`
@@ -939,11 +944,59 @@ fn stand_ins(road: &[(Vec3, f32)], hull: (Vec3, Vec3)) -> Vec<WheelSpec> {
             radius: r,
             width: 0.5,
             steers: z == z1,
+            up: Vec3::Y,
         })
         .collect()
 }
 
 impl VehicleSpec {
+    /// The bytes it takes with what it points at, for the memory log
+    /// ([`crate::memory`]).
+    pub fn memory(&self, seen: &mut crate::memory::Seen) -> u64 {
+        use crate::memory::vec;
+        let mut bytes = size_of::<Self>() as u64
+            + (self.kind.capacity() + self.label.capacity()) as u64
+            + vec(&self.wheels)
+            + vec(&self.entrances)
+            + vec(&self.road_wheels)
+            + vec(&self.rest)
+            + vec(&self.node_names)
+            + vec(&self.armed)
+            + self.armed.iter().map(|m| vec(&m.nodes)).sum::<u64>()
+            + vec(&self.node_wheel)
+            + vec(&self.node_rolls)
+            + vec(&self.turret)
+            + vec(&self.gun)
+            + vec(&self.rotors)
+            + vec(&self.tilts)
+            + vec(&self.node_parents)
+            + vec(&self.aimers)
+            + (self.aimers.iter())
+                .map(|a| vec(&a.yaw_nodes) + vec(&a.pitch_nodes))
+                .sum::<u64>();
+        let shapes = [&self.shapes, &self.turret_shapes].into_iter();
+        let shapes = shapes.chain(self.wreck.iter().map(|w| &w.shapes));
+        for s in shapes.chain(self.gun_body.iter().map(|g| &g.shapes)) {
+            if seen.first(s) {
+                bytes += size_of_val(&**s) as u64 + s.iter().map(vec).sum::<u64>();
+            }
+        }
+        if let Some(s) = self.seating.as_ref().filter(|s| seen.first(s)) {
+            bytes += vec(&s.seats) + vec(&s.entrances) + vec(&s.turrets);
+            bytes += vec(&s.couplings) + vec(&s.doors);
+        }
+        if let Some(d) = self.damage.as_ref().filter(|d| seen.first(d)) {
+            bytes += d.states.heap_bytes() as u64 + vec(&d.nodes);
+            bytes += vec(&d.rest) + vec(&d.boxes);
+        }
+        if seen.first(&self.walk) {
+            let deck = |d: &(Vec<Vec3>, Vec<[u32; 3]>)| vec(&d.0) + vec(&d.1);
+            bytes += vec(&self.walk.through) + vec(&self.walk.decks);
+            bytes += self.walk.decks.iter().map(deck).sum::<u64>();
+        }
+        bytes
+    }
+
     /// Reads `model`'s wheels and markers. `None` for a ground vehicle
     /// whose wheels can't be found.
     pub fn from_model(entry: &CatalogueEntry, model: &Model<'_>) -> Option<Self> {
@@ -1010,6 +1063,7 @@ impl VehicleSpec {
                     radius: w.radius,
                     width: w.width,
                     steers: w.centre[2] >= steering,
+                    up: Vec3::Y,
                 })
                 .collect()
         } else if tracked {
@@ -1176,6 +1230,7 @@ impl VehicleSpec {
                         radius: 0.45,
                         width: 0.5,
                         steers: i < 2,
+                        up: Vec3::Y,
                     })
                     .collect(),
                 None => stand_ins(&road_wheels, hull),
@@ -1730,7 +1785,10 @@ impl VehicleSpec {
 
     /// With its springs at its template's `_CarWheel` nodes (0x8219B5A0,
     /// 0x8219EF90): each at its node's place, on the front axle unless its
-    /// record says the back. A record whose node the model hasn't is left
+    /// record says the back. Its spring runs along the node's own up (the code
+    /// raises the node by the squeeze length along its matrix's second row,
+    /// and casts and springs along that row, 0x8219F510): a chopper's front
+    /// one is raked like its fork. A record whose node the model hasn't is left
     /// out; with none (or no records, or a tracked or wheelless vehicle)
     /// the model's wheels stay. Each takes the nearest model wheel's radius
     /// and width (the cast uses the template's radius, [`Springs`]).
@@ -1742,7 +1800,8 @@ impl VehicleSpec {
             .iter()
             .filter_map(|r| {
                 let i = self.node_names.iter().position(|&h| h == r.node)?;
-                let centre = self.rest.get(i)?.w_axis.truncate();
+                let rest = self.rest.get(i)?;
+                let centre = rest.w_axis.truncate();
                 let near = self.wheels.iter().min_by(|a, b| {
                     a.centre
                         .distance_squared(centre)
@@ -1753,6 +1812,7 @@ impl VehicleSpec {
                     radius: near.radius,
                     width: near.width,
                     steers: !r.back,
+                    up: rest.y_axis.truncate().normalize_or(Vec3::Y),
                 })
             })
             .collect();
@@ -1762,7 +1822,17 @@ impl VehicleSpec {
                     .iter()
                     .any(|m| m.steers == w.steers && m.centre.distance(w.centre) < 0.05)
             });
-        if !wheels.is_empty() && !same {
+        if same {
+            for m in &mut self.wheels {
+                let own = wheels.iter().filter(|w| w.steers == m.steers);
+                if let Some(w) = own.min_by(|a, b| {
+                    (a.centre.distance_squared(m.centre))
+                        .total_cmp(&b.centre.distance_squared(m.centre))
+                }) {
+                    m.up = w.up;
+                }
+            }
+        } else if !wheels.is_empty() {
             self.spring_wheels = Some(wheels.into());
         }
         self
@@ -2258,17 +2328,19 @@ impl VehicleSpec {
     }
 
     /// Moves each wheel's nodes (from [`posed_nodes`](Self::posed_nodes))
-    /// up its spring by `lift` metres, model space, in wheel order
-    /// (`Physics::vehicle_wheel_lift`), so its tyre stays on the ground
-    /// as the body rides up and down on its springs. A tracked vehicle's
+    /// up its spring ([`WheelSpec::up`]) by `lift` metres, in wheel order
+    /// (`Physics::vehicle_wheel_lift`), so it follows the ground as the
+    /// body rides up and down on its springs. The original's drawn wheel
+    /// moves along the same line (`CarWheel_Place`, 0x8219F7C0), a leaning
+    /// one too. A tracked vehicle's
     /// road wheels stay put: its made-up wheels aren't drawn.
     pub fn lift_wheels(&self, nodes: &mut [Mat4], lift: &[f32]) {
         if self.tracked {
             return;
         }
         for (n, w) in nodes.iter_mut().zip(&self.node_wheel) {
-            if let Some(&up) = w.and_then(|i| lift.get(i)) {
-                *n = Mat4::from_translation(Vec3::Y * up) * *n;
+            if let Some((&by, w)) = w.and_then(|i| lift.get(i).zip(self.wheels.get(i))) {
+                *n = Mat4::from_translation(w.up * by) * *n;
             }
         }
     }
@@ -2561,6 +2633,7 @@ mod tests {
             radius: 0.35,
             width: 0.25,
             steers: z > 0.0,
+            up: Vec3::Y,
         };
         VehicleSpec {
             model: 1,
@@ -3052,6 +3125,7 @@ mod tests {
             radius: 0.3,
             width: 0.15,
             steers,
+            up: Vec3::Y,
         };
         let (front, back) = ((0.4, 1.0), (0.0, 2.0));
         s.wheels = vec![wheel(0.7, true), wheel(-0.75, false)];

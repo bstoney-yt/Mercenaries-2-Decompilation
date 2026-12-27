@@ -10137,6 +10137,7 @@ mod tests {
             radius: 0.35,
             width: 0.25,
             steers: z > 0.0,
+            up: Vec3::Y,
         };
         let hull = (Vec3::new(-1.0, 0.0, -2.2), Vec3::new(1.0, 1.5, 2.2));
         let spec = VehicleSpec {

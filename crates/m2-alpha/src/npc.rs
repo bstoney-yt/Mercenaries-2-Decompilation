@@ -13866,6 +13866,7 @@ pub(crate) mod tests {
             radius: 0.4,
             width: 0.4,
             steers: false,
+            up: Vec3::Y,
         };
         let hull = (Vec3::new(-1.5, 0.0, -3.0), Vec3::new(1.5, 2.0, 3.0));
         VehicleSpec {
