@@ -47,7 +47,8 @@ game's data was at hand, so nothing was read in them again.
    repository), the notes above. No footage or recording of a bike steering.
 6. **Correction**, drawn only:
    - Hands are held by the 360's formula, with our front wheel's angle for
-     its +0x84 one (`hands_at`, `crates/m2-alpha/src/bars.rs`). That the one
+     its +0x84 one (`hands_at`, `crates/m2-alpha/src/bars.rs`; its scale, still
+     open: [motorbike-hands-scale.md](motorbike-hands-scale.md)). That the one
      stands for the other is **inferred**; the scale could differ.
    - Which end is left is measured from the clip: the end at which the line
      through her hands is turned left. **Inferred**: that the original's

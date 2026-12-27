@@ -69,7 +69,7 @@ pub fn read(db: &Layer<'_>) -> HashMap<u32, Vec<HijackEntrance>> {
             let Some(entrance) = links.word(r, LINK) else {
                 continue;
             };
-            let Some(p) = params.of_template(entrance).first() else {
+            let Some(p) = params.kept(entrance) else {
                 continue;
             };
             let Some(script) = nonzero(params.word(p, SCRIPT)) else {
@@ -105,7 +105,7 @@ pub fn entrance_points(db: &Layer<'_>) -> HashMap<u32, Vec<u32>> {
         for r in links.of_template(vehicle) {
             let point = links
                 .word(r, LINK)
-                .and_then(|e| params.of_template(e).first())
+                .and_then(|e| params.kept(e))
                 .and_then(|p| params.word(p, POINT))
                 .filter(|&p| p != 0)
                 .or_else(|| links.word(r, hardpoint).filter(|&h| h != 0));
@@ -156,16 +156,15 @@ pub fn part_states(db: &Layer<'_>) -> HashMap<u32, Vec<(u32, u32)>> {
 /// Every template's seats, by template id: each `SeatLink`'s `Name` (the
 /// seat's, `seat_driver`) and `Hardpoint` (the node of the vehicle's
 /// model it is at), as name hashes. Inferred: the same field names as
-/// `EntranceLink`'s.
+/// `EntranceLink`'s. One of each name, as the 360's table holds them
+/// (0x823D9E10, [`crate::seats`]).
 pub fn seat_links(db: &Layer<'_>) -> HashMap<u32, Vec<(u32, Option<u32>)>> {
     let links = Table::new(db, "SeatLink");
-    let (name, point) = (name_hash("Name"), name_hash("Hardpoint"));
     let mut out: HashMap<u32, Vec<(u32, Option<u32>)>> = HashMap::new();
     for t in links.templates() {
-        for r in links.of_template(t) {
-            if let Some(n) = links.word(r, name).filter(|&n| n != 0) {
-                let p = links.word(r, point).filter(|&p| p != 0);
-                out.entry(t).or_default().push((n, p));
+        for l in crate::seats::links_of(&links, t) {
+            if l.name != 0 {
+                out.entry(t).or_default().push((l.name, l.hardpoint));
             }
         }
     }

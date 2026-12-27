@@ -55,10 +55,6 @@ pub fn class_of(has: impl Fn(&str) -> bool) -> u8 {
         .map_or(OTHER, |c| c.1)
 }
 
-/// `SeatLink`'s field naming the seat's template (as in
-/// [`crate::seats`]).
-const LINK: u32 = 0x5470_4554;
-
 /// Every seat template with a controller component, by id, and its
 /// class.
 pub fn read_seats(db: &Layer<'_>) -> HashMap<u32, u8> {
@@ -83,14 +79,16 @@ pub fn read(db: &Layer<'_>) -> HashMap<u32, u8> {
     links
         .templates()
         .filter_map(|vehicle| {
-            links.of_template(vehicle).iter().find_map(|r| {
-                let seat = links.word(r, LINK).filter(|&s| s != 0)?;
-                let p = *params.of_template(seat).first()?;
-                params
-                    .word(p, is_driver)
-                    .is_some_and(|b| b != 0)
-                    .then(|| (vehicle, seats.get(&seat).copied().unwrap_or(OTHER)))
-            })
+            crate::seats::links_of(&links, vehicle)
+                .iter()
+                .find_map(|l| {
+                    let seat = l.template?;
+                    let p = params.kept(seat)?;
+                    params
+                        .word(p, is_driver)
+                        .is_some_and(|b| b != 0)
+                        .then(|| (vehicle, seats.get(&seat).copied().unwrap_or(OTHER)))
+                })
         })
         .collect()
 }

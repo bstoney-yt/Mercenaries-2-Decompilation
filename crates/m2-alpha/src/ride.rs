@@ -181,6 +181,35 @@ pub fn board(
     Some(b)
 }
 
+/// Why [`board`] gives her no seat by `entrance`, for the log: each seat
+/// with a row for that entrance and what bars it, or that none has one.
+pub fn no_seat(ride: Ride<'_>, entrance: Option<u32>) -> String {
+    let (Some(e), Some(s)) = (entrance, ride.seating) else {
+        return "no seat data".to_owned();
+    };
+    let rows: Vec<String> = s
+        .seats
+        .iter()
+        .filter_map(|x| {
+            let row = x.rows.iter().find(|r| r.link_name == e)?;
+            Some(format!(
+                "seat {:08x} ({:?}): enter {}, usable {}, hijackable {}, rider {:?}",
+                x.name,
+                x.role(),
+                row.can_enter,
+                x.player_use,
+                x.hijackable,
+                ride.rider(x.name)
+            ))
+        })
+        .collect();
+    if rows.is_empty() {
+        format!("none of its {} seats has a row for it", s.seats.len())
+    } else {
+        rows.join("; ")
+    }
+}
+
 /// The seats (`SeatLink` names) of `ride` whose riders get out of it with
 /// her aboard: from the 360 code (`Mind_RefreshVehicleState` 0x822D8F10,
 /// each think), a passenger or a gunner (mind states 6 and 7) with a
@@ -385,6 +414,47 @@ mod tests {
             crew: riders,
         };
         board(ride, Some(name_hash(e)), true, &hostile_vz())
+    }
+
+    // A bike's right side leads to the pillion's seat, linked over to the
+    // rider's (hero.lua): she drives, got on by either side. Barred to her
+    // it gives no seat, and the log says why.
+    #[test]
+    fn a_two_sided_bike_seats_her_from_either_side() {
+        let mut s = VehicleSeats {
+            seats: vec![
+                seat("seat_driver", "entrance_driver", true, false, &[]),
+                seat(
+                    "seat_passenger",
+                    "entrance_passenger_b",
+                    false,
+                    false,
+                    &["seat_driver"],
+                ),
+            ],
+            ..Default::default()
+        };
+        let on = |s: &VehicleSeats, e: &str| {
+            let ride = Ride {
+                seating: Some(s),
+                crew: &[],
+            };
+            board(ride, Some(name_hash(e)), false, &hostile_vz())
+        };
+        for side in ["entrance_driver", "entrance_passenger_b"] {
+            let b = on(&s, side).unwrap();
+            assert_eq!(b.seat, Some(name_hash("seat_driver")), "{side}");
+            assert_eq!(b.role, Role::Driver);
+        }
+        s.seats[1].player_use = false;
+        assert_eq!(on(&s, "entrance_passenger_b"), None);
+        let ride = Ride {
+            seating: Some(&s),
+            crew: &[],
+        };
+        let why = |e: &str| no_seat(ride, Some(name_hash(e)));
+        assert!(why("entrance_passenger_b").contains("usable false"));
+        assert_eq!(why("exit_driver"), "none of its 2 seats has a row for it");
     }
 
     // Only a `bBoarding` entrance puts her aboard to be put out on deck.

@@ -128,13 +128,15 @@ impl BikeLog {
 fn data_line(spec: &VehicleSpec, ai: bool) -> String {
     let t = &spec.tuning;
     format!(
-        "bike data: {}: on the {} handling, {:?}, {:?}, {:?}, {:?}, top {:?} m/s, wheels at {:?}",
+        "bike data: {}: on the {} handling, {:?}, {:?}, {:?}, {:?}, SteerMaxVisualAngle {:?}, \
+         top {:?} m/s, wheels at {:?}",
         spec.label,
         if ai { "AI" } else { "player's" },
         t.handling,
         t.tyres,
         t.bike,
         t.player_car,
+        t.visual_lock,
         t.max_speed,
         (spec.ground_wheels().iter())
             .map(|w| (w.centre.z, w.steers))
