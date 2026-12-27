@@ -1548,12 +1548,17 @@ impl Destruction {
                 continue;
             }
             let key = StaticKey::Entity(e);
+            let most = self.health_of(world, props, key).map_or(0.0, |h| h.0);
             let sent = self.by_part(world, props, key, (0, 1.0), |b, table, _| {
-                Some(b.sent(table, node, share))
+                Some(b.sent(table, node, share, most))
             });
             if let Some(worn) = sent {
+                let damage = worn.nodes.first().map_or(worn.passed, |n| n.1);
+                eprintln!(
+                    "destruct: {key:?}'s falling part sends {node:08x} {share} of its most health"
+                );
                 let cause = Cause::Blast(BlastPush::none(props.centre(e).unwrap_or(Vec3::ZERO)));
-                self.deal(world, props, install, key, (share, 0, 1.0), worn, cause);
+                self.deal(world, props, install, key, (damage, 0, 1.0), worn, cause);
             }
         }
         self.fall_linked(world, props, install);
@@ -1830,6 +1835,202 @@ mod tests {
         assert_eq!(blast.heard(Some(&t), 2), 0xc0e);
         assert_eq!(blast.heard(None, 2), 2);
         assert_eq!(m2_assets::name_hash(GROUND_SOUND), 0x19fc_10ac);
+    }
+
+    const SLAB: [u32; 2] = [0x11, 0x12];
+    const SIGN: u32 = 0x13;
+    const SHELL: u32 = 0x5e11;
+    const HOTEL: StaticKey = StaticKey::Entity(9);
+
+    /// A building as the contracts' hotel is made, stood 100 m out: two
+    /// slabs of 100 health passing all on, a sign of 50 passing none, 250
+    /// for the whole. A slab struck down collapses, and a while on brings
+    /// the other down; the sign just falls.
+    fn hotel() -> (World, Props, Destruction, Combat) {
+        use m2_assets::model::{PartMachine, PartStates, STATE_INTACT, StateActs};
+        use m2_engine::durability::Durability;
+        use m2_engine::node_health::NodeRecord;
+        const TEMPLATE: u32 = 0x7e;
+        const SENDS: u32 = 0x3cc4_e770;
+        let [left, right] = SLAB;
+        let (whole, sign) = (0x21, 0x22);
+        let mut index = m2_engine::WorldIndex::default();
+        let db = &mut index.template_db;
+        db.durability.insert(
+            TEMPLATE,
+            Durability {
+                health: 250.0,
+                invincible: false,
+                collapse: None,
+                burn: None,
+            },
+        );
+        let rec = |node, health, pass_through| NodeRecord {
+            node,
+            health,
+            pass_through,
+            threshold: 0.0,
+        };
+        db.node_health.insert(
+            TEMPLATE,
+            vec![
+                rec(left, 100.0, 1.0),
+                rec(right, 100.0, 1.0),
+                rec(SIGN, 50.0, 0.0),
+            ],
+        );
+        let labels = &mut db.leavings.labels;
+        labels.insert(TEMPLATE, vec![part_wear::BUILDING]);
+        db.modifiers.insert(TEMPLATE, whole);
+        let keys = &mut db.part_healths.entry(TEMPLATE).or_default().keys;
+        keys.push((SIGN, sign));
+        db.damage = Some(m2_engine::tuning::DamageTable::from_cells(
+            vec![whole, sign],
+            vec![SHELL, route::EXPLOSION],
+            vec![0.4, 0.0, 1.0, 0.5],
+        ));
+        let boxes = [
+            (Vec3::new(-10.0, 0.0, 0.0), Vec3::new(0.0, 20.0, 0.0)),
+            (Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 20.0, 0.0)),
+            (Vec3::new(-6.0, 4.0, -1.0), Vec3::new(-4.0, 6.0, -1.0)),
+        ];
+        let mesh = |(k, &(lo, hi)): (usize, &(Vec3, Vec3))| {
+            let v = vec![
+                lo,
+                Vec3::new(hi.x, lo.y, lo.z),
+                Vec3::new(hi.x, hi.y, lo.z),
+                Vec3::new(lo.x, hi.y, lo.z),
+            ];
+            (Some(k), v, vec![[0, 1, 2], [0, 2, 3]], true)
+        };
+        let meshes = boxes.iter().enumerate().map(mesh).collect();
+        let parts = m2_engine::ModelParts::by_hand(&[left, right, SIGN], &boxes, meshes);
+        let machine = |node: u16, sends: Vec<(f32, u32)>| {
+            let down = vec![
+                (route::DESTROY_MSG, route::COLLAPSE),
+                (route::FIRE_DESTROY_MSG, route::COLLAPSE),
+            ];
+            let acts = vec![
+                StateActs {
+                    on: down,
+                    ..Default::default()
+                },
+                StateActs {
+                    delayed: vec![(SENDS, node, 0.75, 1.5)],
+                    ..Default::default()
+                },
+                StateActs {
+                    sends,
+                    ..Default::default()
+                },
+            ];
+            PartMachine {
+                node: Some(node),
+                states: [STATE_INTACT, route::COLLAPSE, SENDS]
+                    .map(|s| (s, Vec::new()))
+                    .to_vec(),
+                starts: [Some(STATE_INTACT), None],
+                acts,
+            }
+        };
+        let states = PartStates {
+            machines: vec![
+                machine(1, vec![(1.0, right)]),
+                machine(2, vec![(1.0, left)]),
+                machine(3, Vec::new()),
+            ],
+            ..Default::default()
+        };
+        let mut props = Props::default();
+        let names = vec![0, left, right, SIGN];
+        let at = Vec3::new(100.0, 0.0, 0.0);
+        props.show_parts_for_test(9, at, TEMPLATE, parts, (states, names));
+        let world = World::by_hand(index).expect("a world");
+        (world, props, Destruction::default(), Combat::default())
+    }
+
+    #[test]
+    fn shells_on_one_slab_of_the_hotel_bring_it_all_down() {
+        let (mut world, mut props, mut d, mut combat) = hotel();
+        // On the right slab, 5 m along from the middle.
+        let at = Vec3::new(105.0, 10.0, 0.0);
+        let mut shell = |d: &mut Destruction, props: &mut Props| {
+            d.wear(&mut world, props, None, HOTEL, (100.0, SHELL, 0.0), at)
+        };
+        for _ in 0..2 {
+            assert!(!shell(&mut d, &mut props));
+            assert!(d.take_state_changes().is_empty());
+        }
+        // The third takes the last of its 100: it falls, alone.
+        assert!(!shell(&mut d, &mut props));
+        assert_eq!(d.take_state_changes(), [(9, SLAB[1], route::COLLAPSE)]);
+        let tick = |d: &mut Destruction, props: &mut Props, world: &mut World, c: &mut Combat| {
+            d.update(world, props, c, None);
+            props.advance(0.1);
+        };
+        for _ in 0..7 {
+            tick(&mut d, &mut props, &mut world, &mut combat);
+        }
+        assert_eq!(d.nodes[&9].health(SLAB[0]), 100.0);
+        assert!(d.brought_down.is_empty());
+        // Its later state brings the other down; the two and the shells'
+        // share (1.02 of 120 and of 100) leave the whole 26.
+        for _ in 0..10 {
+            tick(&mut d, &mut props, &mut world, &mut combat);
+        }
+        let changes = d.take_state_changes();
+        assert!(
+            changes.contains(&(9, SLAB[0], route::COLLAPSE)),
+            "{changes:?}"
+        );
+        let (_, left) = d.health_of(&world, &props, HOTEL).unwrap();
+        assert!((left - 25.6).abs() < 0.1, "{left}");
+        assert_eq!(d.nodes[&9].health(SIGN), 50.0);
+        // The sign, the last with health, goes: the whole dies.
+        let sign = Vec3::new(95.0, 5.0, -1.0);
+        assert!(d.wear(
+            &mut world,
+            &mut props,
+            None,
+            HOTEL,
+            (100.0, SHELL, 0.0),
+            sign
+        ));
+        assert!(d.brought_down.contains(&9));
+    }
+
+    #[test]
+    fn the_hotels_death_takes_its_standing_parts() {
+        let (mut world, mut props, mut d, _) = hotel();
+        let at = Vec3::new(105.0, 10.0, 0.0);
+        let hit = (100.0, SHELL, 0.0);
+        for _ in 0..3 {
+            d.wear(&mut world, &mut props, None, HOTEL, hit, at);
+        }
+        d.take_state_changes();
+        // The last of the whole's health goes with a hit on the other.
+        d.worn.insert(HOTEL, 240.0);
+        let left = Vec3::new(98.0, 15.0, 0.0);
+        assert!(d.wear(&mut world, &mut props, None, HOTEL, hit, left));
+        let fell = [SLAB[0], SIGN].map(|n| (9, n, route::COLLAPSE));
+        assert_eq!(d.take_state_changes(), fell);
+    }
+
+    #[test]
+    fn a_shells_blast_at_the_hotel_breaks_its_sign_alone() {
+        let (mut world, mut props, mut d, _) = hotel();
+        let at = Vec3::new(95.0, 5.0, -2.0);
+        let blast = Blast {
+            at,
+            radius: 5.0,
+            damage: 200.0,
+            least: 0.0,
+            kind: route::EXPLOSION,
+            push: BlastPush::none(at),
+        };
+        d.blast(&mut world, &mut props, None, blast);
+        assert_eq!(d.take_state_changes(), [(9, SIGN, route::COLLAPSE)]);
+        assert_eq!(d.health_of(&world, &props, HOTEL), Some((250.0, 250.0)));
     }
 
     /// A jeep: 4.4 m long along z, 2 m wide, 1.6 m high, standing at
