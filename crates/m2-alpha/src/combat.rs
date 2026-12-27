@@ -10054,8 +10054,10 @@ impl Combat {
     /// Invented: a smoke cut short is hers to throw again, so the call the
     /// scripts wait on can still be marked. On the 360 it is an object in
     /// her inventory (0x82290898) whose count is taken as it appears in her
-    /// hand (0x8227F1C8); what a throw cut short after that leaves her is
-    /// not traced.
+    /// hand (0x8227F1C8). Leaving the grab or the throw for a
+    /// state that is neither lets a player's item go (0x82280FF8,
+    /// 0x8227E758), and a state that allows no weapons removes it
+    /// (0x82282B48): not ported.
     fn end_cut_throw(&mut self, player: &mut Player, on_foot: bool) {
         if !on_foot || player.grabbing.is_none() {
             self.grab_pending = false;

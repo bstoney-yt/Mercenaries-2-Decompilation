@@ -88,8 +88,8 @@ Found by reading every way out of a throw (`crates/m2-alpha/src/combat.rs`):
 | Standing 3 s with a grenade held ready | Settled into the second idle under it | Stays in the idle (**Inferred**, as for the throw) |
 | A refused call | Controls came back at once | The same, now tested |
 
-**Unknown:** what a throw cut short after `Thrown_SpawnInHand` (0x8227F1C8)
-leaves the hero on the 360.
+What the 360 does with a throw cut short was read later:
+[support-menu-holds-her.md](support-menu-holds-her.md#how-the-original-ends-a-throw).
 
 ## Still different
 

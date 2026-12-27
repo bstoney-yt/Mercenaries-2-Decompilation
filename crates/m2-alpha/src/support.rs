@@ -654,7 +654,9 @@ pub struct Support {
     /// Bombs on their way, and final strikes to come: where, seconds left.
     inbound: Vec<(Vec2, f32)>,
     finals: Vec<(Vec2, f32)>,
-    /// Fire was held last tick: a press is fire going down.
+    /// Fire was held last tick, or counts as held
+    /// ([`controls_withheld`](Self::controls_withheld)): a press is fire
+    /// going down.
     fire_was: bool,
     /// The camera's shake ([`m2_engine::camera_shake`]), and the bombs
     /// that landed since it last stepped (where, to start their shakes).
@@ -682,7 +684,8 @@ pub struct Support {
     ///
     /// [`stock`]: Self::stock
     pub selected: usize,
-    /// The left stick's halves pressed last tick ([`stick_halves`]).
+    /// The left stick's halves pressed last tick ([`stick_halves`]), or
+    /// counted so ([`controls_withheld`](Self::controls_withheld)).
     stick_was: [bool; 4],
     /// An item of [`stock`](Self::stock) she chose in the menu, for the
     /// scripts to call in.
@@ -984,6 +987,20 @@ impl Support {
     pub fn wheel_ready(&self) -> bool {
         matches!(self.phase, Phase::Timing { turned, hit, .. }
             if needle(turned).and_then(|n| sector(n.1)).is_some_and(|i| !hit[i]))
+    }
+
+    /// Something else had her controls this tick: whatever she holds down
+    /// as they come back counts as held since before, so only what she lets
+    /// go and pushes again is a press.
+    ///
+    /// From the 360 code: a press is a bit up last frame and down this one
+    /// in the pad's own words (`PadInput_Update` 0x8225D188), whichever
+    /// layer has the pad. The port can't see all of the pad meanwhile (a
+    /// dialog box reads it apart), so a press in the very tick the controls
+    /// come back is missed (invented).
+    pub fn controls_withheld(&mut self) {
+        self.fire_was = true;
+        self.stick_was = [true; 4];
     }
 
     /// One tick of `dt` seconds with her at `her`.

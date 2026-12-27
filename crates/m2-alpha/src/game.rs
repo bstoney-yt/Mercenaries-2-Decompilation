@@ -1467,6 +1467,7 @@ impl Game {
         // The place she was put in streams in: no game time passes
         // (0x83133EEB), for her or anyone.
         if self.stopped {
+            self.support.controls_withheld();
             return;
         }
         // What she is asked before anything takes it from her, for the log
@@ -1475,6 +1476,7 @@ impl Game {
         // In a scene an open support menu or view still has its keys
         // ([`Support::keeps_keys`]); `call_support` leaves her none.
         let scene = self.cinematic && !self.support.keeps_keys();
+        let withheld = self.input_locked || self.dialog_up || scene || self.boarding.is_some();
         let intent = if self.input_locked || self.dialog_up || scene {
             Intent::default()
         } else {
@@ -1541,6 +1543,9 @@ impl Game {
                 .spawn(&mut self.scene, focus, Some(viewer), layer_in, dt);
         }
         let intent = self.call_support(intent, dt);
+        if withheld {
+            self.support.controls_withheld();
+        }
         if let Some(now) = crate::hands::Hands::of(self) {
             let still = asks_to_walk
                 .then(|| crate::hands::Still::of(self))
@@ -4167,7 +4172,13 @@ impl Game {
                 .shake_step(dt, p.eye(), p.camera_forward(), 1.0);
         }
         self.combat.designator = self.support.holding() || self.support.looking().is_some();
-        // The menu open, or shut by this very press.
+        // The menu open, or shut by this very press. The press alone is the
+        // menu's: fire or the stick held on is hers from the next tick, so
+        // a trigger that used an item and is still down then fires her gun.
+        // From the 360 code: the on-foot handler starts a gun on the held
+        // word of the trigger under its own mask (0x824352F8, 0x824354D0),
+        // needs no fresh press for it, and the menu's claim goes with its
+        // layer (0x824386F0, 0x8243A398).
         let menu = !self.support.pda
             && match self.support.phase {
                 support::Phase::Menu => true,
@@ -10257,6 +10268,65 @@ mod tests {
         assert!(!left.trigger.fire, "the press was the menu's");
         assert_eq!(game.support.phase, crate::support::Phase::Idle);
         assert_eq!(game.support.call_in.take().as_deref(), Some("crates"));
+        // Held on, it is her gun's from the next tick, as on the 360: the
+        // on-foot handler fires on the held button (0x824352F8). It uses
+        // no second item.
+        for _ in 0..5 {
+            let left = game.call_support(fire, 0.1);
+            assert!(left.trigger.fire);
+            assert_eq!(game.support.phase, crate::support::Phase::Idle);
+            assert_eq!(game.support.call_in, None);
+        }
+    }
+
+    /// What was down while a dialog box, the scripts or the streaming had
+    /// the controls is no fresh press once they are back: the menu under it
+    /// stays open and uses nothing until the stick or the trigger is let go
+    /// and pushed again. With a box up the pad's readings never reach the
+    /// step (`main.rs` feeds them to an input of the box's own), so what
+    /// was held shows only as it ends.
+    #[test]
+    fn what_was_held_through_a_dialog_is_no_press_of_the_menus() {
+        let tick = 1.0 / 60.0;
+        let walk = Intent {
+            movement: m2_math::glam::Vec2::Y,
+            ..Intent::default()
+        };
+        let mut fire = Intent::default();
+        fire.trigger.fire = true;
+        type Take = fn(&mut Game, bool);
+        let dialog: Take = |g, on| g.dialog_up = on;
+        let locked: Take = |g, on| g.input_locked = on;
+        let stopped: Take = |g, on| g.stopped = on;
+        for (held, used) in [(walk, None), (fire, Some("crates"))] {
+            for (what, take, seen) in [
+                ("dialog", dialog, Intent::default()),
+                ("locked", locked, held),
+                ("stopped", stopped, held),
+            ] {
+                let mut game = game_with_a_smoke_item();
+                let mut open = Intent::default();
+                open.trigger.support = true;
+                game.step(open, tick);
+                assert_eq!(game.support.phase, crate::support::Phase::Menu);
+                take(&mut game, true);
+                for _ in 0..3 {
+                    game.step(seen, tick);
+                }
+                take(&mut game, false);
+                for _ in 0..3 {
+                    game.step(held, tick);
+                    let phase = game.support.phase;
+                    assert_eq!(phase, crate::support::Phase::Menu, "{what} {used:?}");
+                    assert_eq!(game.support.call_in, None);
+                }
+                game.step(Intent::default(), tick);
+                assert_eq!(game.support.phase, crate::support::Phase::Menu);
+                game.step(held, tick);
+                assert_eq!(game.support.phase, crate::support::Phase::Idle);
+                assert_eq!(game.support.call_in.as_deref(), used);
+            }
+        }
     }
 
     /// The laser designator is a gun (0x823911F0): she walks about with it

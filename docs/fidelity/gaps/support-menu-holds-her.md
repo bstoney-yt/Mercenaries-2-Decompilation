@@ -50,6 +50,37 @@ or jump), and fire held shoots on the next step. That "pressing fire" was
 both pressed together is a guess. The log also cannot say whether the stick
 was pushed.
 
+### Fire held on after the pick
+
+- **Original (recovered code):** only the fresh press goes to the menu. The
+  on-foot handler starts a gun on the trigger's *held* word, under the mask
+  the layers above leave it (0x824352F8 to 0x824354D0). On the frame of a
+  fresh press it does not even start one (0x824354C4). The masks are made
+  anew each frame from the layers still there (0x824386F0, 0x8243A398), and
+  no latch on a button held since before was found. `Weapon_CanUse`
+  (0x822836A8) and `Weapon_StartFire` (0x82283070) ask for none.
+- **So** a trigger that uses an item and stays down then fires her gun, or
+  works a laser put in her hands, there too (**Inferred** from the code, not
+  seen in play). How many frames lie between the script shutting the menu and
+  its layer going was not measured; nor was how long the scripts take to hand
+  the designator over.
+- **Ours:** the same, from the tick after the press. A semi-automatic gun
+  fires once.
+
+### Held through a dialog box
+
+- **Original (recovered code):** a press is a bit that was up the frame
+  before, in the pad's own words (0x8225D188), whichever layer has the pad.
+- **Ours, before:** while a dialog box or the scripts' lock had the controls,
+  the stick and fire were taken as let go. Still held as they came back, they
+  counted as pressed: the menu shut, or used its item.
+- **Ours, now:** they count as held until let go
+  (`Support::controls_withheld`); the same while the place streams in, in a
+  scene, and getting in or out. A press in the very tick the controls come
+  back is missed (**Invented**: the port cannot see the pad under a box).
+- **Left:** a box also makes the port forget the keys that are down. A walk
+  key the system repeats after it counts as pressed anew.
+
 ### Still different
 
 - **Y uses the item.** On the 360 Y shuts the menu. Here Y and the keyboard's
@@ -81,24 +112,69 @@ was pushed.
   **Unknown**.
 - None was handed out in the reported play, so this is not its cause.
 
+## How the original ends a throw
+
+Recovered code, read for this. The names are the states' and events' own,
+confirmed by hashing.
+
+- **The throw goes by two ways.** The clip's `releasegrenade` fires the item
+  (0x82280930). If that never comes, the state does it:
+  `WeaponUser_OnState` (0x82280FF8), on her leaving `ThrowGrenadeIdle`,
+  `ThrowGrenadeRun` or `GrabGrenade` for a state that is none of the grab's,
+  the hold's or the throw's, lets a player's item go (0x8227E758), once a
+  timer of hers is out (read as the cook timer, Inferred).
+- **The weapon comes back with it.** The same state change stops the item's
+  fire (0x822832F8) and clears the "weapon in use" word (+0x20), which is
+  what keeps a gun from starting (0x82283070). It waits for no event. The
+  rifle stays the primary (+0x00) all through; the throw's code does not
+  stow it.
+- **The rifle's model** is shown or hidden at each state change, by a flag of
+  the state (0x82280EF0, 0x822906E0). Which states have the flag is data that
+  was not read.
+- **A hold** (`HoldGrenade`) has no such way out in that function: it ends by
+  the button coming up (0x822832F8), or by a state that allows no weapons,
+  which removes the item (0x82282B48).
+- **Ours differs:** a grenade whose throw is cut short is not let go, and a
+  smoke is given back (Invented). Neither holds her. Left as it is: not shown
+  to be the report's cause.
+
+## How the original brings the HUD's boxes back
+
+- **Recovered code:** two events, tested against her inventory and fired on
+  any change, wait for no clip: `GuiAmmoUpdate` (0x8234D030) and
+  `GuiWeaponEquippedUpdate` (0x8234F338). The engine has no HUD timer
+  ([hud.md](../hud.md)).
+- **Recovered data:** the ammo boxes' script puts a box up when its count
+  changes, when the gun changes, or when reload or the weapon switch asks for
+  both. It takes it down after a set time, 3 s, but leaves it up while the
+  clip is empty or under a third.
+- **So** no throw hides the boxes and nothing has to restore them after one:
+  gone 3 s after the last change is their normal rest, and the next shot
+  brings the gun's back. That fits "gone until fire was pressed".
+- **Ours:** the same script runs unchanged, and both events are sent on change
+  (`crates/m2-alpha/src/gamehud.rs`). When a grenade is grabbed its count is
+  taken as it appears in her hand, as there (0x8227F1C8).
+- **Not compared:** what the explosive's box shows while she has a smoke
+  handed out.
+
 ## Every other way she could be left waiting
 
-Read in the port. Each has another end than its event, but for the two the
-scripts own (weapons put away, controls off), as on the 360.
+"Ends by" is what ends the state besides its own event.
 
-| State | What ends it besides its event |
-|---|---|
-| Grab, hold | the throw button up; a cut grab clears both (PR 1762). All input is let go when the window loses focus |
-| Throw, no `releasegrenade` | its clip's end |
-| Stow and take-up, no event | each clip's length |
-| Reload, bash, pick up, subdue, detonate | their clip's length |
-| Weapons put away | the scripts' `EnableWeapons` only, as on the 360 (0x823252E0) |
-| Smoke handed out | holds nothing: she walks, fires and switches meanwhile |
-| Satellite coming up | 0.5 s |
-| Controls off, dialog box | the scripts only |
-
-Not compared again: what a throw cut short after `Thrown_SpawnInHand`
-(0x8227F1C8) leaves her on the 360 (Unknown).
+| State | Original | Ours ends by |
+|---|---|---|
+| Grab, hold | above (recovered code) | the throw button up; a cut grab clears both (PR 1762). All input is let go when the window loses focus |
+| Throw, no `releasegrenade` | leaving the state, above (recovered code) | its clip's end |
+| Stow, take-up | a flag set on entering `StowRight...`, `StowLeft...`, `EquipRight...`, `EquipLeft...` keeps her from firing and reloading, and goes on leaving them, event or not (0x82280FF8, 0x82283070, 0x82285548; recovered code). Which gun she has if the event never came: **not compared** | each clip's length |
+| Reload | leaving `ReloadIdle` or `ReloadRun` clears the gun's busy bit and, with the trigger up, the weapon in use (0x82280FF8, recovered code) | its clip's length |
+| Detonate | leaving `TriggerDetonator` stops the detonator and clears the weapon in use (0x82280FF8, recovered code) | its clip's length |
+| Bash | lands on its clip's event (0x8222B1A0); what ends it without one: **not compared** | its clip's length |
+| Pick up | taken on `PickupWeapon` (0x82280930); without it: **not compared** | its clip's length |
+| Subdue | a paired action ([contract-flow-and-hvt-capture.md](../contract-flow-and-hvt-capture.md)); its end if cut short: **not compared** | its clip's length |
+| Weapons put away | the scripts' `EnableWeapons` clears the flag (0x823252E0, recovered code); no other way out was looked for | the same |
+| Smoke handed out | an object put in her hands (0x82290898, recovered code); whether it holds her: **not compared** | holds nothing: she walks, fires and switches meanwhile |
+| Satellite coming up | **not compared**; the port's 0.5 s is from videos | 0.5 s |
+| Controls off, dialog box | **not compared** | the scripts only |
 
 ## Logging
 
@@ -115,7 +191,9 @@ Synthetic data only. These fail on the old code:
 `only_a_fresh_push_past_half_way_shuts_the_menu`,
 `fire_uses_the_support_menus_item`,
 `a_menu_left_with_no_items_shuts` and
-`she_walks_with_the_laser_designator_in_her_hands`. New with the log line:
+`she_walks_with_the_laser_designator_in_her_hands`.
+`what_was_held_through_a_dialog_is_no_press_of_the_menus` fails without its
+change. New with the log line:
 `standing_still_though_asked_to_walk_names_what_holds_her_once`.
 
 **Play check needed**, pad and keys:
@@ -123,7 +201,9 @@ Synthetic data only. These fail on the old code:
 1. Throw support smoke several times, then ordinary grenades; after each, walk
    and switch weapons at once.
 2. Open the support menu standing still, then walk: it shuts and she goes.
-   Open it again and press fire: the item is called in.
+   Open it again and press fire: the item is called in. With the trigger kept
+   down her gun then fires, as on the 360 by its code; let go at once, it
+   does not.
 3. Move the line with the support keys (the stick no longer does).
 4. With a laser designator in hand, walk about, then hold fire on a target.
 
