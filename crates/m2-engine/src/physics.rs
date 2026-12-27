@@ -258,6 +258,32 @@ fn mass_changed(j: f32, a: f32, b: f32, k: f32) -> (f32, f32) {
     (changed * a, changed * k * b)
 }
 
+/// The share of the mass of goods of `good` kg that a truck of `truck` kg
+/// carrying them feels, by the mass changer the 360 puts on their contacts.
+///
+/// From the 360 code:
+/// - Goods that are a fake physics prop: the truck's side of the contact is
+///   scaled by `min(1, ratio x truck / good)`, theirs by 1 (0x82163308,
+///   0x821620F0), so the truck feels their own mass, up to `ratio`
+///   ([`FAKE_TO_REAL`]) of its own. It is put on whatever that comes to, over
+///   the car's own changer.
+/// - Real ones: the car's own, 1 on its side and [`CAR_MASS_CHANGE`] on
+///   theirs (0x8219B1F8), so it feels half their mass.
+///   Only from a `car`: the changer is its contact listener's (0x8219B038).
+///   Another vehicle feels all of it (not traced: left as Rapier has it).
+///
+/// That a factor scales its body's inverse mass is inferred
+/// ([`crate::durability::FakeMass`]).
+fn goods_felt(truck: f32, good: f32, fake: bool, car: bool) -> f32 {
+    if fake {
+        (FAKE_TO_REAL * truck / good.max(1e-3)).min(1.0)
+    } else if car {
+        1.0 / CAR_MASS_CHANGE
+    } else {
+        1.0
+    }
+}
+
 /// A car body's level speed (m/s): how fast its origin moves across the
 /// ground, x and z only, with no sign (the 360's +0x174, there in km/h).
 fn level_speed(b: &r::RigidBody) -> f32 {
@@ -2794,6 +2820,15 @@ struct VehicleBody {
     rotor: Option<Rotorcraft>,
 }
 
+impl VehicleBody {
+    /// Whether it hears its contacts as the 360's car does (0x8219B038): a
+    /// car, not wrecked. Inferred: a wreck's body is rebuilt without the
+    /// car's set-up (0x821831B0), so without its listener.
+    fn listens(&self) -> bool {
+        self.car_hull && !self.wrecked
+    }
+}
+
 /// How hard a helicopter's turbulence pushes it, m/s² a radian of its
 /// shake ([`turbulence`]): the 360 code's 0.5 (its object's 0xD0, set at
 /// 0x821A3278) x 30 (0x821A2F00).
@@ -5070,6 +5105,9 @@ pub struct Physics {
     car_mass_change: f32,
     /// The bodies of fake physics props ([`Physics::set_debris_fake`]).
     fakes: HashSet<r::RigidBodyHandle>,
+    /// Those of fake physics props riding as goods
+    /// ([`Physics::set_cargo_fake`]).
+    fake_goods: HashSet<r::RigidBodyHandle>,
     /// The wheels' easing, one for the whole game ([`ease_axles`]): unset
     /// until the first wheeled vehicle drives.
     wheel_ease: Option<f32>,
@@ -5228,6 +5266,7 @@ impl Physics {
             fixed_props: HashSet::new(),
             car_mass_change: CAR_MASS_CHANGE,
             fakes: HashSet::new(),
+            fake_goods: HashSet::new(),
             ghosts: HashMap::new(),
             boxes: HashMap::new(),
             debris_groups: HashMap::new(),
@@ -5599,6 +5638,8 @@ impl Physics {
         // are woken here, once the bed under them is awake.
         self.cargo_bodies
             .retain(|h| self.world.bodies.get(*h).is_some());
+        self.fake_goods
+            .retain(|h| self.world.bodies.get(*h).is_some());
         let wake: Vec<r::RigidBodyHandle> = self
             .cargo_bodies
             .iter()
@@ -5838,6 +5879,7 @@ impl Physics {
             .filter_map(|&h| self.world.bodies.get(h))
             .flat_map(|b| b.colliders().iter().copied())
             .collect();
+        self.lighten_goods();
         let lightened = self.lighten_fakes(dt);
         self.world.step_with_events(
             &HavokFriction {
@@ -5981,6 +6023,11 @@ impl Physics {
                     let Some(tb) = w.bodies.get(them).filter(|b| b.is_dynamic()) else {
                         continue;
                     };
+                    // Goods on its bed have their own
+                    // ([`lighten_goods`](Self::lighten_goods)).
+                    if self.goods_on_bed(c, them) {
+                        continue;
+                    }
                     let b = 1.0 / tb.mass().max(1e-3);
                     for m in pair.manifolds() {
                         let j: f32 = m.points.iter().map(|p| p.data.impulse).sum();
@@ -6001,6 +6048,99 @@ impl Physics {
             if let Some(b) = self.world.bodies.get_mut(h) {
                 let v = b.linvel() + dv;
                 b.set_linvel(v, true);
+            }
+        }
+    }
+
+    /// Whether `bed`, a collider of a vehicle's, is its load bed's and `body`
+    /// goods lying on it.
+    fn goods_on_bed(&self, bed: r::ColliderHandle, body: r::RigidBodyHandle) -> bool {
+        (self.world.colliders.get(bed)).is_some_and(|c| c.collision_groups().memberships == BED)
+            && self.cargo_bodies.contains(&body)
+    }
+
+    /// A truck feels the goods on its bed as the mass changer on their
+    /// contacts has it ([`goods_felt`]): real ones at half their mass, a fake
+    /// physics prop at its own up to a fiftieth of the truck's. That is what
+    /// presses its springs down and tips it back, and what it has to pull
+    /// away, stop and turn.
+    ///
+    /// Rapier solves these at the goods' full mass and has no per-contact
+    /// mass scale, so before each step the truck is given back the share it
+    /// shouldn't have felt of each contact's push in the step before, at the
+    /// contact (invented). At rest or at a steady pull that push stays the
+    /// same, so the truck stands and moves as if the goods had the mass it
+    /// feels; a knock's comes off a step late. Given back after the solve
+    /// instead, as [`change_masses_at_cars`](Self::change_masses_at_cars)
+    /// does, it left a parked truck and its goods moving, never asleep. The
+    /// goods are pushed as Rapier solved it. Friction is left alone: a bed
+    /// has none while its car is upright ([`car_hull_friction`]).
+    ///
+    /// The pushes are those of `solver_manifolds`: a bed is a mesh, whose
+    /// contacts Rapier merges before it solves them, and `manifolds` then
+    /// holds none.
+    fn lighten_goods(&mut self) {
+        if self.cargo_bodies.is_empty() || self.car_mass_change == 1.0 {
+            return;
+        }
+        // Each truck's push back, and its turn about its centre of mass.
+        let mut back: Vec<(r::RigidBodyHandle, Vec3, Vec3)> = Vec::new();
+        let w = &self.world;
+        for v in self.vehicles.iter().flatten().filter(|v| v.bed) {
+            let truck = v.controller.chassis;
+            let Some(body) = (w.bodies.get(truck)).filter(|b| b.is_dynamic() && !b.is_sleeping())
+            else {
+                continue;
+            };
+            let (mut push, mut turn) = (Vec3::ZERO, Vec3::ZERO);
+            for &c in body.colliders() {
+                for pair in w.narrow_phase.contact_pairs_with(c) {
+                    let first = pair.collider1 == c;
+                    let other = if first {
+                        pair.collider2
+                    } else {
+                        pair.collider1
+                    };
+                    let Some(them) = w.colliders.get(other).and_then(|o| o.parent()) else {
+                        continue;
+                    };
+                    if !pair.has_any_active_contact() || !self.goods_on_bed(c, them) {
+                        continue;
+                    }
+                    let Some(good) = w.bodies.get(them) else {
+                        continue;
+                    };
+                    let fake = self.fake_goods.contains(&them);
+                    let felt = goods_felt(body.mass(), good.mass(), fake, v.listens());
+                    if felt >= 1.0 {
+                        continue;
+                    }
+                    for m in pair.solver_manifolds() {
+                        // The normal runs from collider 1 to collider 2: the
+                        // contact pushes the truck against it as the first,
+                        // and this pushes it the other way.
+                        let n = vec3(m.data.normal) * if first { 1.0 } else { -1.0 };
+                        for p in &m.points {
+                            let arm = if first {
+                                p.data.solver_dp1
+                            } else {
+                                p.data.solver_dp2
+                            };
+                            let j = n * (p.data.impulse.max(0.0) * (1.0 - felt));
+                            push += j;
+                            turn += vec3(arm).cross(j);
+                        }
+                    }
+                }
+            }
+            if push != Vec3::ZERO || turn != Vec3::ZERO {
+                back.push((truck, push, turn));
+            }
+        }
+        for (h, push, turn) in back {
+            if let Some(b) = self.world.bodies.get_mut(h) {
+                b.apply_impulse(vector(push), false);
+                b.apply_torque_impulse(vector(turn), false);
             }
         }
     }
@@ -6575,23 +6715,32 @@ impl Physics {
     pub fn set_debris_fake(&mut self, id: DebrisId) {
         if let Some(h) = self.debris.get(id.0).copied().flatten() {
             self.fakes.insert(h);
+            self.slide_as_fake(h);
         }
-        self.set_cargo_fake(id);
     }
 
     /// Marks a fake physics prop riding a vehicle's bed as goods
     /// ([`add_cargo`](Self::add_cargo)): it slides at
-    /// [`FAKE_PROP_FRICTION`], whatever its `PHY2` record gave, and meets
-    /// the bed at its own mass.
+    /// [`FAKE_PROP_FRICTION`], whatever its `PHY2` record gave, and its
+    /// truck feels it as `min(m_prop, 0.02 x m_truck)`
+    /// ([`goods_felt`]): its own mass for light goods (PirCon002's
+    /// crates: 6 kg on 2600 kg).
     ///
     /// Not one of the fakes a standing one is
-    /// ([`set_debris_fake`](Self::set_debris_fake)): the mass changer has
-    /// the truck feel it as `min(m_prop, 0.02 x m_truck)`, which is its
-    /// own mass for goods this light (PirCon002's crates: 6 kg on 2600 kg).
+    /// ([`set_debris_fake`](Self::set_debris_fake)), whose mass is changed
+    /// for the step: goods keep theirs, against each other too.
     pub fn set_cargo_fake(&mut self, id: DebrisId) {
         let Some(h) = self.debris.get(id.0).copied().flatten() else {
             return;
         };
+        if self.cargo_bodies.contains(&h) {
+            self.fake_goods.insert(h);
+        }
+        self.slide_as_fake(h);
+    }
+
+    /// Fake physics prop's body `h` slides at [`FAKE_PROP_FRICTION`].
+    fn slide_as_fake(&mut self, h: r::RigidBodyHandle) {
         let colliders = match self.world.bodies.get(h) {
             Some(b) => b.colliders().to_vec(),
             None => return,
@@ -6601,6 +6750,22 @@ impl Physics {
                 c.set_friction(FAKE_PROP_FRICTION);
             }
         }
+    }
+
+    /// What goods `id` weigh and what vehicle `on` carrying them feels of
+    /// that, kg ([`goods_felt`]), and whether they are a fake physics
+    /// prop. For the log.
+    pub fn goods_weight(&self, id: DebrisId, on: VehicleId) -> Option<(f32, f32, bool)> {
+        let h = (*self.debris.get(id.0)?)?;
+        let good = self.world.bodies.get(h)?.mass();
+        let v = self.vehicles.get(on.0)?.as_ref()?;
+        let truck = self.world.bodies.get(v.controller.chassis)?.mass();
+        let fake = self.fake_goods.contains(&h);
+        Some((
+            good,
+            good * goods_felt(truck, good, fake, v.listens()),
+            fake,
+        ))
     }
 
     /// Whether `id` is a fake physics prop's body
@@ -15199,6 +15364,250 @@ mod tests {
         assert!(back < -3.0 && on > 5.0, "driven {back} to {on}");
     }
 
+    /// How a truck stands and drives ([`drive_loaded`]).
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    struct TruckRun {
+        /// At rest: what its front and back springs hold up, as a mass (kg at
+        /// the world's gravity), how high its origin stands, metres, and how
+        /// far its nose points up, radians.
+        front: f32,
+        back: f32,
+        height: f32,
+        pitch: f32,
+        /// Its speed after 2 s at full throttle, m/s.
+        speed: f32,
+        /// How far it has turned after 1 s more of full lock, radians.
+        turned: f32,
+        /// How far it goes braking from 10 m/s to 1 m/s, metres.
+        stop: f32,
+        /// The hardest its springs push over a kerb 0.1 m high at 5 m/s, as
+        /// `front`.
+        kerb: f32,
+        /// How many goods end on the bed.
+        aboard: usize,
+    }
+
+    /// The test car with a walled bed over its back axle and `goods` pieces
+    /// of `kg` awake on its floor (fake physics props or real ones), once
+    /// still; `change` as [`Physics::car_mass_change`].
+    fn loaded_truck(
+        kg: f32,
+        goods: usize,
+        fake: bool,
+        change: f32,
+    ) -> (Physics, VehicleId, Vec<DebrisId>) {
+        let mut p = ready();
+        p.car_mass_change = change;
+        let id = p.add_vehicle(&car(), Vec3::new(0.0, 0.1, 0.0), 0.0);
+        for _ in 0..120 {
+            p.step(DT);
+        }
+        // A floor 2 m square with walls 0.8 m high all round.
+        let corners = [[-1.0, -2.2], [1.0, -2.2], [1.0, -0.2], [-1.0, -0.2]];
+        let v: Vec<Vec3> = [1.0, 1.8]
+            .iter()
+            .flat_map(|&y| corners.map(|[x, z]| Vec3::new(x, y, z)))
+            .collect();
+        let mut faces = vec![[0, 2, 1], [0, 3, 2]];
+        for i in 0..4u32 {
+            let j = (i + 1) % 4;
+            faces.extend([[i, j, j + 4], [i, j + 4, i + 4]]);
+        }
+        assert!(p.add_bed(id, &CollisionShape::mesh(&v, &faces).unwrap()));
+        let place = p.vehicle_transform(id).unwrap();
+        let piece = LoosePiece::block(None, Vec3::ZERO, Vec3::splat(0.2), kg);
+        let goods = (0..goods)
+            .map(|k| {
+                let (x, z) = ((k % 3) as f32 - 1.0, (k / 3) as f32 - 1.0);
+                let at = Vec3::new(x * 0.6, 1.21, z * 0.6 - 1.2);
+                let d = p.add_cargo(&piece, place * Mat4::from_translation(at));
+                if fake {
+                    p.set_cargo_fake(d);
+                }
+                p.wake_debris(d);
+                d
+            })
+            .collect();
+        for _ in 0..300 {
+            step_with(&mut p, id, 0.0, false, 0.0);
+        }
+        (p, id, goods)
+    }
+
+    fn step_with(p: &mut Physics, id: VehicleId, throttle: f32, brake: bool, steer: f32) {
+        p.drive(
+            id,
+            VehicleControls {
+                throttle,
+                brake,
+                steer,
+                parked: throttle == 0.0 && !brake,
+            },
+        );
+        p.step(DT);
+    }
+
+    /// [`loaded_truck`] stood still, pulled away and turned, and, each from
+    /// the same rest, braked and driven over a kerb.
+    fn drive_loaded(kg: f32, goods: usize, fake: bool, change: f32) -> TruckRun {
+        let held = |p: &Physics, id| {
+            let s = p.vehicle_spring_steps(id);
+            let kg = |i: usize| s[i].2 / (DT * p.world.gravity.y.abs());
+            (kg(0) + kg(1), kg(2) + kg(3))
+        };
+        let forward = |p: &Physics, id: VehicleId| {
+            let m = p.vehicle_transform(id).unwrap();
+            m.transform_vector3(Vec3::Z)
+        };
+        let get_going = |p: &mut Physics, id, goods: &[DebrisId], speed: f32| {
+            let v = Vec3::Z * speed;
+            p.set_vehicle_velocity(id, v);
+            for &g in goods {
+                p.push_debris(g, v);
+            }
+        };
+
+        let (mut p, id, goods_ids) = loaded_truck(kg, goods, fake, change);
+        let (front, back) = held(&p, id);
+        let height = p.vehicle_transform(id).unwrap().w_axis.y;
+        let pitch = forward(&p, id).y.asin();
+        for _ in 0..120 {
+            step_with(&mut p, id, 1.0, false, 0.0);
+        }
+        let speed = p.vehicle_velocity(id).dot(forward(&p, id));
+        for _ in 0..60 {
+            step_with(&mut p, id, 1.0, false, 1.0);
+        }
+        let f = forward(&p, id);
+        let turned = f.x.atan2(f.z).abs();
+        let place = p.vehicle_transform(id).unwrap();
+        let aboard = (goods_ids.iter())
+            .filter(|&&g| {
+                let on = (place.inverse() * p.debris_place(g).unwrap()).w_axis;
+                on.x.abs() < 1.0 && on.z > -2.2 && on.z < -0.2 && on.y > 1.0
+            })
+            .count();
+
+        let (mut p, id, goods_ids) = loaded_truck(kg, goods, fake, change);
+        get_going(&mut p, id, &goods_ids, 10.0);
+        let from = p.vehicle_transform(id).unwrap().w_axis.z;
+        let mut steps = 0;
+        while p.vehicle_velocity(id).z > 1.0 {
+            step_with(&mut p, id, 0.0, true, 0.0);
+            steps += 1;
+            assert!(steps < 1200, "it never stopped");
+        }
+        let stop = p.vehicle_transform(id).unwrap().w_axis.z - from;
+
+        let (mut p, id, goods_ids) = loaded_truck(kg, goods, fake, change);
+        p.add_static(
+            StaticKey::Object(7),
+            &CollisionShape::cuboid(Vec3::new(10.0, 0.1, 10.0)),
+            Vec3::new(0.0, 0.0, 14.0),
+            Quat::IDENTITY,
+        );
+        get_going(&mut p, id, &goods_ids, 5.0);
+        let mut kerb = 0.0f32;
+        for _ in 0..120 {
+            step_with(&mut p, id, 0.3, false, 0.0);
+            let (f, b) = held(&p, id);
+            kerb = kerb.max(f + b);
+        }
+        TruckRun {
+            front,
+            back,
+            height,
+            pitch,
+            speed,
+            turned,
+            stop,
+            kerb,
+            aboard,
+        }
+    }
+
+    /// [`drive_loaded`] for each load, at once.
+    fn drive_each<const N: usize>(loads: [(f32, usize, bool, f32); N]) -> [TruckRun; N] {
+        std::thread::scope(|s| {
+            loads
+                .map(|(kg, n, fake, k)| s.spawn(move || drive_loaded(kg, n, fake, k)))
+                .map(|run| run.join().unwrap())
+        })
+    }
+
+    // 0x8219B1F8 and 0x82163308 -> 0x821620F0: real goods are felt at half
+    // their mass, a fake physics prop at its own up to a fiftieth of the
+    // truck's.
+    #[test]
+    fn a_truck_feels_its_goods_as_the_mass_changer_has_them() {
+        assert_eq!(goods_felt(2600.0, 100.0, false, true), 0.5);
+        assert_eq!(goods_felt(2600.0, 100.0, false, false), 1.0);
+        assert_eq!(goods_felt(2600.0, 6.0, true, true), 1.0);
+        assert_eq!(goods_felt(2600.0, 52.0, true, true), 1.0);
+        let felt = goods_felt(2600.0, 520.0, true, true) * 520.0;
+        assert!((felt - 52.0).abs() < 1e-3, "{felt}");
+    }
+
+    // Issue 1643. A truck carrying real goods stands, pulls away, brakes,
+    // turns and takes a kerb as one carrying half their mass would with no
+    // mass changer; before, it felt all of it.
+    #[test]
+    fn a_loaded_truck_handles_by_half_its_real_goods_mass() {
+        let [empty, loaded, half, full] = drive_each([
+            (100.0, 0, false, CAR_MASS_CHANGE),
+            (100.0, 6, false, CAR_MASS_CHANGE),
+            (50.0, 6, false, 1.0),
+            (100.0, 6, false, 1.0),
+        ]);
+        println!("empty {empty:?}\nloaded {loaded:?}\nhalf {half:?}\nfull {full:?}");
+        let kg = |h: &TruckRun| h.front + h.back - empty.front - empty.back;
+        assert!((kg(&loaded) - 300.0).abs() < 20.0, "{}", kg(&loaded));
+        assert!((kg(&full) - 600.0).abs() < 20.0, "{}", kg(&full));
+        // Each against the empty truck: changed by the load, and as far as
+        // half the mass changes it, not as all of it does.
+        for (what, of) in [
+            ("back springs", (|h| h.back) as fn(&TruckRun) -> f32),
+            ("height", |h| h.height),
+            ("pitch", |h| h.pitch),
+            ("speed", |h| h.speed),
+            ("turned", |h| h.turned),
+            ("stop", |h| h.stop),
+            ("kerb", |h| h.kerb),
+        ] {
+            let [e, l, h, f] = [&empty, &loaded, &half, &full].map(of);
+            assert!((l - e).abs() > 0.0, "{what}: the load does nothing");
+            assert!(
+                (l - h).abs() < 0.35 * (f - h).abs(),
+                "{what}: {l} loaded, {h} by half, {f} by all, {e} empty"
+            );
+        }
+        assert_eq!(loaded.aboard, 6);
+    }
+
+    // An empty truck is as it is without the mass changer; so is one carrying
+    // light fake props (PirCon002's crates), felt at their own mass; and a
+    // heavy fake prop is felt as a fiftieth of the truck: 28 kg of 300.
+    #[test]
+    fn an_empty_truck_and_light_fake_goods_are_felt_as_they_are() {
+        let [empty, plain, light, light_plain] = drive_each([
+            (6.0, 0, true, CAR_MASS_CHANGE),
+            (6.0, 0, true, 1.0),
+            (6.0, 9, true, CAR_MASS_CHANGE),
+            (6.0, 9, true, 1.0),
+        ]);
+        assert_eq!(empty, plain);
+        assert_eq!(light, light_plain);
+        let kg = |h: &TruckRun| h.front + h.back - empty.front - empty.back;
+        assert!((kg(&light) - 54.0).abs() < 4.0, "{}", kg(&light));
+        assert!(light.height < empty.height);
+        let [heavy, real] = drive_each([
+            (300.0, 1, true, CAR_MASS_CHANGE),
+            (300.0, 1, false, CAR_MASS_CHANGE),
+        ]);
+        assert!((kg(&heavy) - 28.0).abs() < 3.0, "{}", kg(&heavy));
+        assert!((kg(&real) - 150.0).abs() < 8.0, "{}", kg(&real));
+        assert_eq!((heavy.aboard, real.aboard), (1, 1));
+    }
     #[test]
     fn a_body_slides_by_its_record_s_friction_and_damps_by_the_game_s_floor() {
         let body = |unk: [f32; 4]| Body {

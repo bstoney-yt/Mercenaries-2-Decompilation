@@ -1318,6 +1318,12 @@ impl Props {
         if self.fake_masses.get(&template).is_some_and(|f| f.fake) {
             physics.set_cargo_fake(piece);
         }
+        if let Some((kg, felt, fake)) = physics.goods_weight(piece, id) {
+            eprintln!(
+                "cargo: {entity:#x} weighs {kg:.1} kg ({} prop), the vehicle feels {felt:.1} kg",
+                if fake { "fake physics" } else { "real" }
+            );
+        }
         let loaded = physics
             .vehicle_transform(id)
             .map(|place| place.inverse() * at);
