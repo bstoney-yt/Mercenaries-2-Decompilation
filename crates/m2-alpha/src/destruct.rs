@@ -509,9 +509,24 @@ impl Destruction {
         let (_, durability) = self.wearable(world, props, key)?;
         let taken = match key {
             StaticKey::Object(i) => self.damage(i),
+            StaticKey::Entity(e) if props.was_taken_down(e) => 0.0,
             _ => self.worn.get(&key).copied().unwrap_or(0.0),
         };
         Some((durability.health, (durability.health - taken).max(0.0)))
+    }
+
+    /// Forgets the damage to the props taken down since last time, before
+    /// any more is dealt: one shown again (its layer reloaded) stands as
+    /// new. From the 360 code: an object placed gets its template's
+    /// `Health` in full and a new node table (0x8222D850). Inferred: nor
+    /// does it burn on.
+    fn forget_taken_down(&mut self, props: &mut Props) {
+        for e in props.take_taken_down() {
+            let key = StaticKey::Entity(e);
+            self.nodes.remove(&e);
+            self.worn.remove(&key);
+            self.burning.remove(&key);
+        }
     }
 
     /// Burns the state layers' props alight on by `dt` seconds: each
@@ -525,6 +540,7 @@ impl Destruction {
         install: Option<&Install>,
         dt: f32,
     ) {
+        self.forget_taken_down(props);
         let keys: Vec<StaticKey> = self.burning.keys().copied().collect();
         for key in keys {
             let StaticKey::Entity(e) = key else {
@@ -595,11 +611,13 @@ impl Destruction {
     fn by_part(
         &mut self,
         world: &World,
-        props: &Props,
+        props: &mut Props,
         key: StaticKey,
         (kind, unrowed): (u32, f32),
         hit: impl FnOnce(&Standing<'_>, &mut NodeTable, Mat4) -> Option<Worn>,
     ) -> Option<Worn> {
+        self.forget_taken_down(props);
+        let props = &*props;
         let StaticKey::Entity(e) = key else {
             return None;
         };
@@ -787,6 +805,7 @@ impl Destruction {
         (damage, kind, unrowed): (f32, u32, f32),
         cause: Cause,
     ) -> bool {
+        self.forget_taken_down(props);
         let Some((template, _)) = self.wearable(world, props, key) else {
             return false;
         };
@@ -1540,6 +1559,7 @@ impl Destruction {
         combat: &mut Combat,
         install: Option<&Install>,
     ) {
+        self.forget_taken_down(props);
         // What a falling slice's states send its neighbours; only the
         // buildings worn by part here (the scripts keep their own nodes'
         // health, [`m2_game::node_damage`]).
@@ -1997,6 +2017,68 @@ mod tests {
             sign
         ));
         assert!(d.brought_down.contains(&9));
+    }
+
+    fn show_again(world: &mut World, props: &mut Props) {
+        let db = &world.index.template_db;
+        props.reload_for_test(&mut world.physics, db, 9);
+    }
+
+    /// The contract's layer taken out and put back in one go
+    /// (`Pg.ReloadLayer`): the hotel stands whole again, and the same
+    /// quarter takes as many shells as the first time.
+    #[test]
+    fn the_hotel_shown_again_takes_its_shells_from_the_start() {
+        let (mut world, mut props, mut d, mut combat) = hotel();
+        let at = Vec3::new(105.0, 10.0, 0.0);
+        let hit = (100.0, SHELL, 0.0);
+        let falls = |world: &mut World, props: &mut Props, d: &mut Destruction| {
+            for _ in 0..2 {
+                assert!(!d.wear(world, props, None, HOTEL, hit, at));
+                assert_eq!(d.take_state_changes(), []);
+            }
+            assert!(!d.wear(world, props, None, HOTEL, hit, at));
+            assert_eq!(d.take_state_changes(), [(9, SLAB[1], route::COLLAPSE)]);
+            let (_, left) = d.health_of(world, props, HOTEL).unwrap();
+            assert!((left - 127.6).abs() < 0.1, "{left}");
+        };
+        falls(&mut world, &mut props, &mut d);
+        // Its later state is due to bring the other slab down, but the
+        // layer goes first.
+        d.update(&mut world, &mut props, &mut combat, None);
+        props.advance(0.1);
+        show_again(&mut world, &mut props);
+        assert_eq!(d.health_of(&world, &props, HOTEL), Some((250.0, 250.0)));
+        falls(&mut world, &mut props, &mut d);
+        assert_eq!(d.nodes[&9].health(SLAB[0]), 100.0);
+    }
+
+    /// A slab fallen before the layer went brings nothing of the hotel
+    /// shown again down: neither its later state nor damage it had sent.
+    #[test]
+    fn a_slab_fallen_before_the_reload_hurts_no_new_one() {
+        // The layer goes before the damage is sent, and after.
+        for before in [0.1, 2.0] {
+            let (mut world, mut props, mut d, mut combat) = hotel();
+            let at = Vec3::new(105.0, 10.0, 0.0);
+            let hit = (100.0, SHELL, 0.0);
+            for _ in 0..3 {
+                d.wear(&mut world, &mut props, None, HOTEL, hit, at);
+            }
+            d.take_state_changes();
+            props.advance(before);
+            show_again(&mut world, &mut props);
+            // One hit: a building worn by part again.
+            d.wear(&mut world, &mut props, None, HOTEL, hit, at);
+            for _ in 0..20 {
+                d.update(&mut world, &mut props, &mut combat, None);
+                props.advance(0.1);
+            }
+            assert_eq!(d.take_state_changes(), [], "{before}");
+            assert!(!props.part_down(9, 1), "{before}");
+            let left = SLAB.map(|n| d.nodes[&9].health(n));
+            assert_eq!(left, [100.0, 60.0], "{before}");
+        }
     }
 
     #[test]
