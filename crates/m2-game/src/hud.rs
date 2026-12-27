@@ -70,6 +70,9 @@ pub struct Blip {
     pub alpha: u8,
     /// Its animations.
     pub anims: crate::radar_anim::Anims,
+    /// A script put it up on the minimap itself, not through the HUD's
+    /// interface ([`crate::minimap_calls`]).
+    pub direct: bool,
 }
 
 impl Hud {
@@ -451,7 +454,7 @@ pub fn tutorial_text(args: &[String]) -> Option<&str> {
         .find(|a| a.starts_with('[') && a.contains(']'))
 }
 
-fn number(v: Option<&Value>) -> Option<f64> {
+pub(crate) fn number(v: Option<&Value>) -> Option<f64> {
     match v? {
         Value::Integer(i) => Some(*i as f64),
         Value::Number(n) => Some(*n),
@@ -462,7 +465,7 @@ fn number(v: Option<&Value>) -> Option<f64> {
 /// A radar objective's name as its key: a text or a number as it is, an
 /// object's guid (the object scripts name their blip by their object) as
 /// `guid 0x...`.
-fn blip_name(v: Option<&Value>) -> Option<String> {
+pub(crate) fn blip_name(v: Option<&Value>) -> Option<String> {
     let v = v?;
     match as_guid(v) {
         Some(g) if !matches!(v, Value::Integer(_) | Value::Number(_) | Value::String(_)) => {
@@ -568,6 +571,7 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
                 oriented: matches!(a.get(13), Some(Value::Boolean(true))),
                 alpha: 255,
                 anims: Default::default(),
+                direct: false,
             },
         );
         Ok(MultiValue::new())
@@ -661,6 +665,7 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
                 oriented: flag("bOriented"),
                 alpha: 255,
                 anims: Default::default(),
+                direct: false,
             },
         );
         Ok(MultiValue::new())

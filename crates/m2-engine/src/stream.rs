@@ -18,6 +18,7 @@
 //! goes where the entity stands. A building whose model isn't found
 //! collides through its own triangles of the batch.
 
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 
 use m2_render::fasthash::{FastMap, FastSet};
@@ -44,6 +45,7 @@ use crate::close_foliage::{self, Close, Kind};
 use crate::coarse_log::{self, Coarse};
 use crate::model::{CpuModel, GpuModel, MaterialCache, MemberShape, flags};
 use crate::physics::{CollisionShape, DebrisId, Loose, Physics, StaticKey};
+use crate::population::{QualityDistances, quality_band, quality_level};
 use crate::scatter::{self, CellScatter};
 use crate::world::{self, ObjectPlacement, TerrainMesh, TerrainSurface, WorldIndex};
 
@@ -188,6 +190,8 @@ impl Loader {
                                     .map(|mut m| {
                                         let fade = index.cell_fades.get(&h).copied();
                                         m.fade = Some(fade.unwrap_or_default());
+                                        let quality = index.cell_quality.get(&h).copied();
+                                        m.quality = quality.unwrap_or_default();
                                         m
                                     }),
                                 _ => world::low_res_tile(&mut source, h, centre),
@@ -495,6 +499,80 @@ struct TerrainGpu {
     /// The materials it holds, one hold each, given back when it goes
     /// ([`World::free_terrain`]).
     held: Vec<MaterialId>,
+    /// The level a cell's road shading maps are held at.
+    level: CellLevel,
+}
+
+/// The quality level of a terrain cell, and the textures it holds at it.
+///
+/// On the 360 each of a cell's 16 patches is an object of its own
+/// (`TerrainObject_Create` 0x82402200) with a quality band by the distance
+/// to its bounding sphere's centre (`Hib_GetBounds` 0x82278A50,
+/// `HibGrid_TestCellSlots` 0x8285B030). Each asks for the cell at level
+/// 4 - band (`ObjModel_SetLevelTree` 0x8226D6B0), the cell is kept at the
+/// finest (`Res_AddLevelRef` 0x82847D98), and its materials' textures follow
+/// it (`ResParts_SetLevel` 0x8256E970).
+///
+/// Ours: only the specular and normal maps of roads and pavements follow
+/// it. The 360 lowers the cell's other textures too; ours stay whole.
+#[derive(Debug, Default)]
+struct CellLevel {
+    /// Each patch's sphere in the world (centre, radius) and its band.
+    patches: Vec<(Vec3, f32, u8)>,
+    quality: QualityDistances,
+    textures: Vec<u32>,
+    /// What they are held at; `None` before the first [`Self::update`].
+    held: Option<u8>,
+}
+
+impl CellLevel {
+    fn of(mesh: &TerrainMesh) -> Self {
+        Self {
+            patches: (mesh.patches.iter())
+                .map(|&(c, r)| (mesh.origin + c, r, 0))
+                .collect(),
+            quality: mesh.quality,
+            textures: mesh.textures_by_use().1,
+            held: None,
+        }
+    }
+
+    /// Holds its textures at the level for a player at `eye`.
+    fn update(&mut self, materials: &mut MaterialCache, eye: Vec3) {
+        if self.textures.is_empty() {
+            return;
+        }
+        let mut finest = 1;
+        for (centre, radius, band) in &mut self.patches {
+            let to = *centre - eye;
+            let flat = to.with_y(0.0).length();
+            // Awake while it is loaded: the 360's terrain wakes within
+            // 10,000 m (`HibGrid_InsertObject` 0x82279920).
+            let next = quality_band(
+                *band,
+                flat,
+                to.length(),
+                f32::INFINITY,
+                *radius,
+                self.quality,
+            );
+            *band = next;
+            finest = finest.max(next);
+        }
+        let level = quality_level(finest).unwrap_or(3);
+        if self.held != Some(level) {
+            materials.hold_levels(&self.textures, level);
+            self.let_go(materials);
+            self.held = Some(level);
+        }
+    }
+
+    /// Gives back its hold.
+    fn let_go(&mut self, materials: &mut MaterialCache) {
+        if let Some(level) = self.held.take() {
+            materials.drop_levels(&self.textures, level);
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -527,12 +605,14 @@ struct ClumpGpu {
 /// with that, at most 1 (0x820baee8), as its opacity, and the start is
 /// the fade times 0.75 (0x820caf1c, in `Trees_UpdateVisible` 0x821F0938).
 pub const STAND_IN_FROM: f32 = 0.75;
-/// How a tree cell's fade distance grows each frame after the cell comes
-/// in, from [`STAND_IN_FROM`] times the eye's distance from the cell then
-/// up to its trees' own: 360 code, `Trees_UpdateVisible` (0x821F0938,
-/// 1.01 at 0x820f96dc), once a frame. So a cell's near trees come in from
-/// near to far rather than all at once.
-pub const CELL_FADE_GROWTH: f32 = 1.01;
+/// How a tree's fade distance grows each frame after its model comes in,
+/// from [`STAND_IN_FROM`] times the eye's distance from that tree then, up
+/// to its species' own: 360 code, `Trees_UpdateVisible` (0x821F0938, 1.01
+/// at 0x820f96dc), once a frame. Its records are one a tree, not one a cell
+/// of trees: `0x821EFF60` makes one with the tree's own object, and the
+/// distance is to that object's place. So any tree swaps its stand-in for
+/// its model 29 frames after the model comes in, however near it is.
+pub const TREE_FADE_GROWTH: f32 = 1.01;
 
 /// A tree's stand-in's opacity at `d` metres, its fade distance being
 /// `fade`; 0 draws none.
@@ -544,15 +624,15 @@ pub fn stand_in_opacity(d: f32, fade: f32) -> f32 {
     ((d - start) / (fade - start)).clamp(0.0, 1.0)
 }
 
-/// A tree cell's fade distance when it comes in at `d` metres from the
-/// eye ([`CELL_FADE_GROWTH`]).
-pub fn cell_fade_start(d: f32) -> f32 {
+/// A tree's fade distance when its model comes in with the tree `d` metres
+/// from the eye ([`TREE_FADE_GROWTH`]).
+pub fn tree_fade_start(d: f32) -> f32 {
     d * STAND_IN_FROM
 }
 
-/// A tree cell's fade distance a frame after `fade`, at most `most`.
-pub fn cell_fade_grown(fade: f32, most: f32) -> f32 {
-    (fade * CELL_FADE_GROWTH).min(most)
+/// A tree's fade distance a frame after `fade`, at most `most`.
+pub fn tree_fade_grown(fade: f32, most: f32) -> f32 {
+    (fade * TREE_FADE_GROWTH).min(most)
 }
 
 /// A species' far stand-in on the GPU ([`world::FarTree`]): its parts,
@@ -800,10 +880,9 @@ pub struct World {
     /// The trees that went to their stand-ins last frame, in view or not,
     /// and each stand-in's opacity, by species.
     stood_in: Vec<Vec<(usize, f32)>>,
-    /// Each tree cell's fade distance while it grows in
-    /// ([`CELL_FADE_GROWTH`]), by bucket: the buckets stand for the 360's
-    /// tree cells.
-    tree_cells: FastMap<(i32, i32), f32>,
+    /// The fade distance now of each tree whose model is in and which is
+    /// within its species' own ([`TREE_FADE_GROWTH`]), by object.
+    tree_fades: FastMap<usize, f32>,
     objects: FastMap<(i32, i32), Vec<usize>>,
     /// Placed objects by model hash.
     by_model: HashMap<u32, Vec<usize>>,
@@ -1019,7 +1098,7 @@ impl World {
             scatter: HashMap::new(),
             far_trees,
             stood_in: Vec::new(),
-            tree_cells: FastMap::default(),
+            tree_fades: FastMap::default(),
             objects,
             by_model,
             by_entity,
@@ -1549,6 +1628,11 @@ impl World {
         eye: Vec3,
     ) -> Result<(), BackendError> {
         self.receive(backend, materials)?;
+        for slot in self.cells.values_mut() {
+            if let Slot::Ready(t) = slot {
+                t.level.update(materials, eye);
+            }
+        }
         if logging_foliage() && self.foliage_logged.elapsed().as_secs_f32() >= 5.0 {
             self.foliage_logged = std::time::Instant::now();
             self.log_foliage(eye);
@@ -1763,8 +1847,9 @@ impl World {
         &mut self,
         backend: &mut dyn RenderBackend,
         materials: &mut MaterialCache,
-        t: TerrainGpu,
+        mut t: TerrainGpu,
     ) -> Result<(), BackendError> {
+        t.level.let_go(materials);
         backend.destroy_vertex_buffer(t.vertex_buffer)?;
         backend.destroy_index_buffer(t.index_buffer)?;
         self.give_back(backend, materials, t.held)
@@ -1900,15 +1985,19 @@ impl World {
         let batch: Vec<Loaded> = self.pending.drain(..taken).collect();
         for l in batch {
             match l {
-                Loaded::Texture(hash, t) => materials.add_texture(backend, hash, t.as_ref())?,
+                // Read whole; what draws with it comes after it, and says
+                // whether it is to stay so.
+                Loaded::Texture(hash, t) => {
+                    materials.add_texture_at(backend, hash, t.as_ref(), 0)?;
+                }
                 Loaded::Terrain(request, mesh) => {
                     if let Ok(m) = &mesh {
-                        let drawn = m.surfaces.iter().flat_map(TerrainSurface::textures);
-                        let drawn: Vec<u32> = drawn.map(|t| t.0).collect();
-                        if self.read_again_if_freed(materials, request, drawn.iter().copied()) {
+                        let (whole, levelled) = m.textures_by_use();
+                        let drawn = whole.iter().chain(&levelled).copied();
+                        if self.read_again_if_freed(materials, request, drawn) {
                             continue;
                         }
-                        materials.want_whole(drawn);
+                        materials.want_whole(whole);
                     }
                     self.in_flight.remove(&request);
                     let collision = mesh
@@ -2100,7 +2189,11 @@ impl World {
                                     m.tiny_members.len()
                                 );
                             }
-                            Slot::Ready(GpuModel::upload(backend, materials, &m)?)
+                            let mut gpu = GpuModel::upload(backend, materials, &m)?;
+                            // A tree's or plant's swaying leaves show only
+                            // while something pushes them (0x82414218).
+                            gpu.hide(&m.wind_rest);
+                            Slot::Ready(gpu)
                         }
                         Ok(_) => Slot::Failed,
                         Err(e) => {
@@ -2321,6 +2414,7 @@ impl World {
                 .collect(),
             origin: mesh.origin,
             held: ids,
+            level: CellLevel::of(mesh),
         })
     }
 
@@ -2396,38 +2490,16 @@ impl World {
         // Trees past their fade (or whose model hasn't loaded) within the
         // prop distance, by species.
         let mut far: Vec<Vec<(usize, f32)>> = vec![Vec::new(); self.far_trees.len()];
-        // A cell out of reach comes in afresh, as the 360's do when it
-        // loads them again.
-        self.tree_cells
-            .retain(|&(bx, bz), _| (b0.0..=b1.0).contains(&bx) && (b0.1..=b1.1).contains(&bz));
+        // A tree out of reach comes in afresh: the 360 lets its object go
+        // and shows its billboard again (0x821F0D30).
+        let (index, settings) = (&self.index, &self.settings);
+        self.tree_fades.retain(|&i, _| {
+            let o = &index.objects[i];
+            o.position.distance(eye) <= settings.reach_limit(o)
+        });
         for bx in b0.0..=b1.0 {
             for bz in b0.1..=b1.1 {
                 let placed = self.objects.get(&(bx, bz)).map_or(&[][..], Vec::as_slice);
-                // The cell's fade distance, grown since its first tree's
-                // model came in.
-                let cell_fade = match self.tree_cells.get_mut(&(bx, bz)) {
-                    Some(f) => {
-                        *f = cell_fade_grown(*f, self.settings.prop_distance);
-                        Some(*f)
-                    }
-                    None => {
-                        let came = placed.iter().any(|&i| {
-                            let o = &self.index.objects[i];
-                            world::tree_species(o.entity).is_some()
-                                && matches!(self.models.get(&o.model), Some(Slot::Ready(_)))
-                        });
-                        came.then(|| {
-                            let centre = Vec3::new(
-                                (bx as f32 + 0.5) * BUCKET,
-                                eye.y,
-                                (bz as f32 + 0.5) * BUCKET,
-                            );
-                            let f = cell_fade_start(centre.distance(eye));
-                            self.tree_cells.insert((bx, bz), f);
-                            f
-                        })
-                    }
-                };
                 for &i in placed {
                     let o = &self.index.objects[i];
                     let d = o.position.distance(eye);
@@ -2436,16 +2508,31 @@ impl World {
                         && !self.hidden.contains(&o.model)
                     {
                         let limit = self.settings.reach_limit(o);
-                        let fade = cell_fade.map_or(limit, |f| f.min(limit));
                         let ready = matches!(self.models.get(&o.model), Some(Slot::Ready(_)));
-                        let gone = self.knocked.contains_key(&i) || self.taken.contains(&i);
+                        let fade = if !ready {
+                            self.tree_fades.remove(&i);
+                            limit
+                        } else if d > limit {
+                            limit
+                        } else {
+                            match self.tree_fades.entry(i) {
+                                Entry::Occupied(mut f) => {
+                                    *f.get_mut() = tree_fade_grown(*f.get(), limit);
+                                    *f.get()
+                                }
+                                Entry::Vacant(f) => *f.insert(tree_fade_start(d)),
+                            }
+                        };
                         // Its stand-in fades in as it nears its fade
                         // distance, over the model; whole where the model
-                        // isn't drawn.
-                        let opacity = if !ready || d > fade {
-                            1.0
-                        } else if gone {
+                        // isn't drawn. One brought down has none, near or
+                        // far: the 360 takes its billboard away with its
+                        // health and gives it none back (0x821F1038,
+                        // 0x821F0938, 0x821F0D30).
+                        let opacity = if self.felled_tree(i) {
                             0.0
+                        } else if !ready || d > fade {
+                            1.0
                         } else {
                             stand_in_opacity(d, fade)
                         };
@@ -2763,21 +2850,19 @@ impl World {
                     Some(Slot::Failed) => "failed to load",
                     None => "not asked for",
                 };
-                let felled = self.knocked.contains_key(&i) || self.taken.contains(&i);
                 out.push(Close {
                     kind: Kind::StandIn,
                     id: o.entity.into(),
                     fill,
                     line: format!(
-                        "foliage close: tree stand-in (a flat card facing the camera) of {:08x}{} at [{:.0}, {:.0}] {d:.1} m off, {:.1} m wide, {:.1} m high, opacity {opacity:.2}; its model {:08x} is {model}, its fade distance {:.0} m now of {:.0} m",
+                        "foliage close: tree stand-in (a flat card facing the camera) of {:08x} at [{:.0}, {:.0}] {d:.1} m off, {:.1} m wide, {:.1} m high, opacity {opacity:.2}; its model {:08x} is {model}, its fade distance {:.0} m now of {:.0} m",
                         o.entity,
-                        if felled { " (felled)" } else { "" },
                         o.position.x,
                         o.position.z,
                         2.0 * gpu.half.0,
                         2.0 * gpu.half.1,
                         o.model,
-                        self.tree_fade(o),
+                        self.tree_fade(i),
                         self.settings.reach_limit(o),
                     ),
                 });
@@ -2832,7 +2917,7 @@ impl World {
                 || self.hidden.contains(&o.model)
                 || destroyed && !m.has_wreck()
                 || !m.tiny_members.is_empty()
-                || tree && o.position.distance(eye) > self.tree_fade(o)
+                || tree && o.position.distance(eye) > self.tree_fade(i)
             {
                 continue;
             }
@@ -2862,7 +2947,7 @@ impl World {
                     // By its nodes' names: which pieces hang on them is
                     // not looked at. A wreck is other pieces.
                     if sets && !destroyed {
-                        ", it has still and swaying leaves, not swapped"
+                        ", its swaying leaves hidden"
                     } else {
                         ""
                     },
@@ -2872,11 +2957,17 @@ impl World {
         out
     }
 
-    /// The fade distance tree `o` is drawn by now: its species', or its
-    /// cell's while that grows in ([`CELL_FADE_GROWTH`]).
-    fn tree_fade(&self, o: &ObjectPlacement) -> f32 {
-        let limit = self.settings.reach_limit(o);
-        (self.tree_cells.get(&bucket(o.position.x, o.position.z))).map_or(limit, |f| f.min(limit))
+    /// The fade distance tree `i` is drawn by now: its species', or its
+    /// own while that grows in ([`TREE_FADE_GROWTH`]).
+    fn tree_fade(&self, i: usize) -> f32 {
+        (self.tree_fades.get(&i).copied())
+            .unwrap_or_else(|| self.settings.reach_limit(&self.index.objects[i]))
+    }
+
+    /// Whether tree `i` was brought down: knocked loose, destroyed, or what
+    /// was left of it taken away.
+    fn felled_tree(&self, i: usize) -> bool {
+        self.knocked.contains_key(&i) || self.taken.contains(&i) || self.destroyed.contains(&i)
     }
 
     /// Whether placed object `i` is drawn by its own model from `eye` (in
@@ -3947,18 +4038,18 @@ mod tests {
         assert_eq!(stand_in_opacity(400.0, 200.0), 1.0);
     }
 
-    // 0x821F0938: a cell coming in 120 m off starts at 90 m and grows 1%
-    // a frame, to its trees' own distance and no further.
+    // 0x821F0938: a tree coming in 120 m off starts at 90 m and grows 1%
+    // a frame, to its species' own distance and no further.
     #[test]
-    fn a_tree_cells_fade_grows_in_from_three_quarters_of_its_distance() {
-        use super::{cell_fade_grown, cell_fade_start};
-        let mut f = cell_fade_start(120.0);
+    fn a_trees_fade_grows_in_from_three_quarters_of_its_distance() {
+        use super::{tree_fade_grown, tree_fade_start};
+        let mut f = tree_fade_start(120.0);
         assert_eq!(f, 90.0);
-        f = cell_fade_grown(f, 200.0);
+        f = tree_fade_grown(f, 200.0);
         assert!((f - 90.9).abs() < 1e-4);
         let mut frames = 1;
         while f < 200.0 {
-            f = cell_fade_grown(f, 200.0);
+            f = tree_fade_grown(f, 200.0);
             frames += 1;
         }
         assert_eq!(f, 200.0);
@@ -4016,7 +4107,7 @@ mod tests {
             scatter: HashMap::new(),
             far_trees: Vec::new(),
             stood_in: Vec::new(),
-            tree_cells: FastMap::default(),
+            tree_fades: FastMap::default(),
             objects: FastMap::default(),
             by_model: HashMap::new(),
             by_entity: HashMap::new(),
@@ -4396,6 +4487,195 @@ mod tests {
         shiny.technique = m2_assets::name_hash("PgDiffSpecReflFP");
         shiny.constants[14] = 0.5;
         assert_eq!(lines(&shiny).len(), 1);
+    }
+
+    /// A road with a highlight: base 7, specular 11, normal 12, over ground
+    /// coloured by 8. Its one patch is 70 m round, at the origin.
+    fn shiny_road() -> (m2_assets::model::Material, Box<TerrainMesh>) {
+        let mut road = road_material(7);
+        road.technique = m2_assets::name_hash("PgDiffSpecNormFP");
+        road.textures = vec![7, 11, 12];
+        road.constants[3] = 1.0;
+        let mut mesh = road_and_ground(7, 8);
+        mesh.surfaces[0] = TerrainSurface::Surface(road.clone());
+        mesh.patches = vec![(Vec3::ZERO, 70.0)];
+        (road, mesh)
+    }
+
+    /// A shading map read at `level`: one black colour at level 3, as
+    /// `Texture::solid_at` gives it, else pixels of its own.
+    fn shading_map(level: u8) -> crate::assets::DecodedTexture {
+        let solid = level == 3;
+        crate::assets::DecodedTexture {
+            mips: vec![vec![if solid { 0 } else { 99 }; 4]],
+            solid,
+            linear: true,
+            ..plain_texture()
+        }
+    }
+
+    /// A world with [`shiny_road`]'s cell, 5, at the origin, sent with its
+    /// textures but not yet received.
+    fn world_with_a_shiny_road(
+        backend: &mut NullBackend,
+        materials: &mut MaterialCache,
+    ) -> (World, Sender<Loaded>) {
+        let (mut world, _, send) = bare_world(backend, materials);
+        world.index = Arc::new(WorldIndex {
+            cells: HashMap::from([(5, Vec3::ZERO)]),
+            ..WorldIndex::default()
+        });
+        world.cells.insert(5, Slot::Loading);
+        world.in_flight.insert(Request::Cell(5));
+        for t in [7, 8] {
+            (send.send(Loaded::Texture(t, Some(plain_texture())))).unwrap();
+        }
+        for t in [11, 12] {
+            (send.send(Loaded::Texture(t, Some(shading_map(0))))).unwrap();
+        }
+        send.send(Loaded::Terrain(Request::Cell(5), Ok(shiny_road().1)))
+            .unwrap();
+        (world, send)
+    }
+
+    fn road_of(world: &World, backend: &NullBackend) -> MaterialDesc {
+        let Some(Slot::Ready(cell)) = world.cells.get(&5) else {
+            panic!("the cell is not up");
+        };
+        backend.material(cell.ranges[0].2)
+    }
+
+    // Distant roads (issue 1646): a road's specular and normal maps go by
+    // the quality level of its cell, solid at the coarsest, and are its own
+    // again up close. Its picture and the ground's stay whole.
+    #[test]
+    fn a_far_roads_shading_maps_go_solid_and_come_back() {
+        let mut backend = NullBackend::new();
+        let mut materials = MaterialCache::new();
+        let (mut world, _send) = world_with_a_shiny_road(&mut backend, &mut materials);
+        // Q2, Q1 and Q0 (160, 60 and 20 m) plus the patch's 70 m, and 7 m
+        // more to go coarser.
+        for (x, level, read) in [
+            (900.0, 3, true),
+            (231.0, 3, false),
+            (229.0, 2, true),
+            (236.0, 2, false),
+            (129.0, 1, true),
+            (89.0, 0, true),
+            (96.0, 0, false),
+            (98.0, 1, true),
+            (238.0, 3, true),
+        ] {
+            let eye = Vec3::new(x, 0.0, 0.0);
+            world.update(&mut backend, &mut materials, eye).unwrap();
+            let mut asked = materials.relevel_with(&mut backend, shading_map);
+            asked.sort_unstable();
+            let expected: &[_] = &[(11, level), (12, level)];
+            assert_eq!(asked, if read { expected } else { &[] }, "at {x} m");
+
+            let road = road_of(&world, &backend);
+            let map = materials.uploaded(11).unwrap();
+            assert_eq!(map.solid, level == 3, "at {x} m");
+            // Never without its map, which shines whole.
+            assert_eq!(road.specular.unwrap().map, Some(map.handle));
+            let normal = materials.uploaded(12).unwrap().handle;
+            assert_eq!(road.normal_map.unwrap().texture, normal);
+            for t in [7, 8] {
+                assert_eq!(materials.wanted_level(t), Some(0));
+                assert_eq!(materials.texture_level(t), Some(0));
+            }
+        }
+
+        // The cell gives its holds back as it goes.
+        materials.hold_levels(&[11], 3);
+        let Some(Slot::Ready(cell)) = world.cells.remove(&5) else {
+            panic!("the cell is not up");
+        };
+        world
+            .free_terrain(&mut backend, &mut materials, cell)
+            .unwrap();
+        for t in [7, 8, 11, 12] {
+            assert!(!materials.has_texture(t));
+        }
+    }
+
+    // A cell is at the finest level any of its patches asks for, and a map
+    // two cells draw with at the finer cell's.
+    #[test]
+    fn a_cell_is_as_fine_as_its_nearest_patch() {
+        let mut materials = MaterialCache::new();
+        let mut backend = NullBackend::new();
+        for t in [11, 12] {
+            (materials.add_texture_at(&mut backend, t, Some(&shading_map(0)), 0)).unwrap();
+        }
+        let (_, mut mesh) = shiny_road();
+        mesh.origin = Vec3::new(1000.0, 0.0, 0.0);
+        mesh.patches = vec![
+            (Vec3::new(150.0, 0.0, 0.0), 70.0),
+            (Vec3::new(-150.0, 0.0, 0.0), 70.0),
+        ];
+        let mut near = CellLevel::of(&mesh);
+        mesh.origin.x = 1400.0;
+        let mut far = CellLevel::of(&mesh);
+        for (x, level) in [(850.0, 0), (1000.0, 2), (0.0, 3)] {
+            let eye = Vec3::new(x, 0.0, 0.0);
+            near.update(&mut materials, eye);
+            far.update(&mut materials, eye);
+            assert_eq!(materials.wanted_level(11), Some(level), "at {x}");
+        }
+        near.let_go(&mut materials);
+        far.let_go(&mut materials);
+        assert_eq!(materials.wanted_level(11), None);
+    }
+
+    // The fault of the far signs (issue 1647) reached roads that share a
+    // map with a prop: read at level 3 for the far prop it was kept as
+    // missing, and the road drawn with a whole highlight, near or far. As
+    // a solid colour it gives way to the road's own map.
+    #[test]
+    fn a_road_gets_its_own_map_after_a_far_prop_brought_in_a_solid_one() {
+        let mut backend = NullBackend::new();
+        let mut materials = MaterialCache::new();
+        for t in [11, 12] {
+            (materials.add_texture_at(&mut backend, t, Some(&shading_map(3)), 3)).unwrap();
+        }
+        materials.hold_levels(&[11, 12], 3);
+        let (mut world, _send) = world_with_a_shiny_road(&mut backend, &mut materials);
+        world
+            .update(&mut backend, &mut materials, Vec3::ZERO)
+            .unwrap();
+        let shown = |world: &World, materials: &MaterialCache, backend: &NullBackend| {
+            let map = road_of(world, backend).specular.unwrap().map;
+            assert_eq!(map, materials.uploaded(11).map(|t| t.handle));
+            materials.uploaded(11).unwrap().solid
+        };
+        assert!(shown(&world, &materials, &backend));
+        let mut asked = materials.relevel_with(&mut backend, shading_map);
+        asked.sort_unstable();
+        assert_eq!(asked, [(11, 0), (12, 0)]);
+        assert!(!shown(&world, &materials, &backend));
+    }
+
+    // What reads its textures whole keeps them so: a model of the world's,
+    // a low-resolution tile, and a cell that uses one as its picture too.
+    #[test]
+    fn a_road_map_something_reads_whole_stays_whole() {
+        let mut materials = MaterialCache::new();
+        let mut backend = NullBackend::new();
+        (materials.add_texture_at(&mut backend, 11, Some(&shading_map(0)), 0)).unwrap();
+        materials.want_whole([11]);
+        let (_, mut mesh) = shiny_road();
+        let mut level = CellLevel::of(&mesh);
+        assert_eq!(level.textures, [11, 12]);
+        level.update(&mut materials, Vec3::new(900.0, 0.0, 0.0));
+        assert_eq!(materials.wanted_level(11), Some(0));
+        assert_eq!(materials.wanted_level(12), Some(3));
+
+        mesh.surfaces
+            .push(TerrainSurface::Surface(road_material(11)));
+        assert_eq!(CellLevel::of(&mesh).textures, [12]);
+        mesh.patches.clear();
+        assert!(CellLevel::of(&mesh).textures.is_empty());
     }
 
     // A debug tint draws a textured road without its texture, and a cell
@@ -4838,7 +5118,7 @@ mod tests {
     }
 
     /// A tree's stand-in is named with why it stands so near: its model
-    /// not in yet, or its cell's fade distance still growing. Drawn by its
+    /// not in yet, or its fade distance still growing. Drawn by its
     /// model, that is named and the stand-in is not.
     #[test]
     fn foliage_large_at_the_camera_is_named_as_it_is_drawn() {
@@ -4902,14 +5182,14 @@ mod tests {
 
         // Its model in: that is drawn, and named.
         world.models.insert(5, ready);
-        world.tree_cells.insert((0, 0), 200.0);
+        world.tree_fades.insert(0, 200.0);
         let found = look(&mut world, near, &everything);
         assert_eq!(
             found,
             [(
                 Kind::Model,
                 "foliage close: model 00000005 of placed object f0000000 at [0, 0] 1.0 m off its \
-                 box, 9.0 m across, it has still and swaying leaves, not swapped"
+                 box, 9.0 m across, its swaying leaves hidden"
                     .to_owned()
             )]
         );
@@ -4937,9 +5217,9 @@ mod tests {
             ]
         );
         world.destroyed.clear();
-        // Its cell's fade distance still under how far it stands: its
+        // Its fade distance still under how far it stands: its
         // stand-in again.
-        world.tree_cells.insert((0, 0), 1.0);
+        world.tree_fades.insert(0, 1.0);
         let found = look(&mut world, near, &everything);
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].0, Kind::StandIn);
@@ -4948,6 +5228,156 @@ mod tests {
                 .1
                 .contains("is loaded, its fade distance 1 m now of 200 m")
         );
+    }
+
+    /// A world of trees of one species (fade 200 m) at `places`, its model
+    /// (5) in, `wind_rest` the nodes of its swaying leaves.
+    fn grove(
+        backend: &mut NullBackend,
+        materials: &mut MaterialCache,
+        places: &[Vec3],
+        wind_rest: Vec<bool>,
+    ) -> World {
+        let (mut world, _asked, send) = bare_world(backend, materials);
+        let mut model = model_with(5, 7);
+        model.wind_rest = wind_rest;
+        stand_one(&mut world, &send, backend, materials, model);
+        let one = world.index.objects[0];
+        world.index = Arc::new(WorldIndex {
+            objects: (places.iter().zip(0..))
+                .map(|(&position, k)| ObjectPlacement {
+                    entity: world::TREE_ENTITIES | k,
+                    fade: Some(200.0),
+                    position,
+                    ..one
+                })
+                .collect(),
+            ..Default::default()
+        });
+        world.objects.clear();
+        for (i, p) in places.iter().enumerate() {
+            (world.objects.entry(bucket(p.x, p.z)).or_default()).push(i);
+        }
+        world.far_trees = vec![Some(FarTreeGpu {
+            vertex_buffer: world.sea.0,
+            index_buffer: world.sea.1,
+            ranges: vec![(0, 6, world.sea.2, false)],
+            middle: 5.0,
+            radius: 5.0f32.hypot(4.0),
+            half: (4.0, 5.0),
+        })];
+        world
+    }
+
+    /// Draws a frame from `eye`: each stand-in drawn (tree, opacity), and
+    /// how many models were.
+    fn trees_from(
+        world: &mut World,
+        backend: &mut NullBackend,
+        eye: Vec3,
+    ) -> (Vec<(usize, f32)>, usize) {
+        backend.begin_frame(&Default::default()).unwrap();
+        let mut queue = DrawQueue::default();
+        let everything = Frustum::everything();
+        world.draw(backend, &mut queue, eye, &everything).unwrap();
+        backend.end_frame().unwrap();
+        (world.stood_in[0].clone(), world.stats.objects_drawn)
+    }
+
+    // Issue 1554, 0x821F0938: each tree has its own fade distance, from
+    // 0.75 of its own distance as its model comes in, so one by the eye
+    // gives its flat stand-in up as soon as any other. With one for a 200 m
+    // bucket, from its middle, an eye at the middle kept them all flat.
+    #[test]
+    fn a_tree_by_the_eye_gives_up_its_stand_in_in_its_own_time() {
+        let mut backend = NullBackend::new();
+        let mut materials = MaterialCache::new();
+        // The middle of a bucket.
+        let eye = Vec3::new(100.0, 0.0, 100.0);
+        let places = [
+            eye + Vec3::X * 3.0,
+            eye + Vec3::X * 60.0,
+            eye + Vec3::X * 250.0,
+        ];
+        let mut world = grove(&mut backend, &mut materials, &places, Vec::new());
+        let mut see = |world: &mut World, eye| trees_from(world, &mut backend, eye);
+        let far = (2, 1.0);
+        assert_eq!(see(&mut world, eye), (vec![(0, 1.0), (1, 1.0), far], 0));
+        // 1.01^29 is the first over 1 / 0.75.
+        for _ in 0..28 {
+            assert_eq!(see(&mut world, eye).1, 0);
+        }
+        assert_eq!(see(&mut world, eye).1, 2);
+        // 1.01^58 is the first over 1 / 0.75^2: the stand-ins are gone.
+        for _ in 0..28 {
+            assert_eq!(see(&mut world, eye).0.len(), 3);
+        }
+        assert_eq!(see(&mut world, eye), (vec![far], 2));
+        // Settled (from 2.25 m to 200 m in 451 frames), a tree is drawn as
+        // its species' distance has it.
+        for _ in 0..400 {
+            see(&mut world, eye);
+        }
+        assert_eq!(see(&mut world, eye - Vec3::X * 115.0).0, [(1, 0.5), far]);
+        // Out of its reach it is a stand-in, and comes in afresh.
+        assert_eq!(see(&mut world, eye - Vec3::X * 210.0).0.len(), 3);
+        assert!(world.tree_fades.is_empty());
+        assert_eq!(see(&mut world, eye), (vec![(0, 1.0), (1, 1.0), far], 0));
+        // So does one whose model went.
+        world.models.insert(5, Slot::Loading);
+        assert_eq!(see(&mut world, eye).0.len(), 3);
+        assert!(world.tree_fades.is_empty());
+    }
+
+    // 0x821F1038, 0x821F0938, 0x821F0D30: a tree brought down has no
+    // stand-in: near, far, or its model not in.
+    #[test]
+    fn a_tree_brought_down_has_no_stand_in() {
+        let mut backend = NullBackend::new();
+        let mut materials = MaterialCache::new();
+        let places = [Vec3::ZERO, Vec3::X, Vec3::Z, Vec3::NEG_X];
+        let mut world = grove(&mut backend, &mut materials, &places, Vec::new());
+        world.taken.insert(0);
+        world.knocked.insert(1, Vec::new());
+        world.destroyed.insert(2);
+        let standing = [(3, 1.0)];
+        let mut see = |world: &mut World, eye| trees_from(world, &mut backend, eye).0;
+        assert_eq!(see(&mut world, Vec3::Y), standing);
+        assert_eq!(see(&mut world, Vec3::X * 300.0), standing);
+        world.models.insert(5, Slot::Loading);
+        assert_eq!(see(&mut world, Vec3::Y), standing);
+    }
+
+    // Issue 1554, 0x82414218: the island's own trees show one set of
+    // leaves at rest, not both; what is on other nodes draws as before.
+    #[test]
+    fn an_island_trees_swaying_leaves_are_not_drawn_at_rest() {
+        let mut backend = NullBackend::new();
+        let mut materials = MaterialCache::new();
+        let model = model_with(5, 7);
+        let swaying = usize::from(model.pieces[0].at);
+        let rest: Vec<bool> = (0..=swaying).map(|n| n == swaying).collect();
+        let drawn = |world: &World, flying: &[bool]| {
+            let Some(Slot::Ready(m)) = world.models.get(&5) else {
+                panic!("the model is not up");
+            };
+            let mut standing = DrawQueue::default();
+            m.draw_as(&mut standing, Mat4::IDENTITY, false);
+            let mut down = DrawQueue::default();
+            m.draw_moved(&mut down, Mat4::IDENTITY, &[], false, flying);
+            (standing.len(), down.len())
+        };
+        let on = |p: &&crate::model::CpuPiece| usize::from(p.at) == swaying;
+        let of = model.pieces.iter().filter(on).count();
+        assert!(of > 0 && of < model.pieces.len());
+        let flying = vec![true; swaying + 1];
+        let whole = grove(&mut backend, &mut materials, &[Vec3::ZERO], Vec::new());
+        let both = drawn(&whole, &flying);
+        let still = grove(&mut backend, &mut materials, &[Vec3::ZERO], rest);
+        let one = drawn(&still, &flying);
+        assert!(one.0 < both.0 && one.0 > 0);
+        assert!(one.1 < both.1 && one.1 > 0);
+        assert_eq!(both.0 - one.0, both.1 - one.1);
     }
 
     /// Ground scatter is named by each large instance, at its own scale.

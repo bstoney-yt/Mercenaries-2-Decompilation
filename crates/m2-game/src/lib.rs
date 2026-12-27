@@ -26,6 +26,7 @@ pub mod jobs;
 pub mod layers;
 pub mod library;
 pub mod links;
+pub mod minimap_calls;
 pub mod mission;
 pub mod music;
 pub mod music_machine;

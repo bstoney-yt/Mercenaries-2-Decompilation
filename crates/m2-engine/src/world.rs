@@ -166,8 +166,9 @@ pub fn tree_species(entity: u32) -> Option<usize> {
 /// What stands for a species' tree beyond its fade distance, from the tree
 /// table: upright parts turned to face the eye (the trunk and crown, cut
 /// from one picture of the tree), and a cap over the crown, seen from
-/// above. Inferred, not decoded: that the parts turn about the vertical to
-/// face the eye and the cap turns with the tree.
+/// above. The parts stand upright and turn about the vertical to face the
+/// eye (recovered code: the vertex shader `PgBillboardTreeVP` in
+/// `shaders.bin`). Inferred, not decoded: that the cap turns with the tree.
 #[derive(Clone, Debug)]
 pub struct FarTree {
     pub fade: f32,
@@ -2196,6 +2197,9 @@ pub struct WorldIndex {
     /// Terrain cell asset hash to its object's `TerrainFade` (its
     /// template's, or the 360's defaults).
     pub cell_fades: HashMap<u32, TerrainFade>,
+    /// Terrain cell asset hash to its object's quality distances (its
+    /// template's `HibernationControl`, or the 360's defaults).
+    pub cell_quality: HashMap<u32, crate::population::QualityDistances>,
     /// The radios ([`crate::music_source`]): placed with a record of their
     /// own, or as a template that has one (the HQ's `Dance Radio`).
     pub music_sources: Vec<crate::music_source::MusicSource>,
@@ -3337,6 +3341,9 @@ impl WorldIndex {
                 let fade = assets.templates.terrain_fades.get(&p.parent);
                 self.cell_fades
                     .insert(asset, fade.copied().unwrap_or_default());
+                let quality = assets.templates.quality.get(&p.parent);
+                self.cell_quality
+                    .insert(asset, quality.copied().unwrap_or_default());
             }
         }
         for (entity, asset) in layer.hashes("LowResTerrainObject") {
@@ -3909,6 +3916,12 @@ pub struct TerrainMesh {
     /// How its ground fades with distance: a cell's `TerrainFade`; `None`
     /// for low-resolution tiles, which the renderer fades by its own.
     pub fade: Option<TerrainFade>,
+    /// The bounding sphere of each of a cell's patches (centre relative to
+    /// `origin`, radius), which its quality level goes by
+    /// ([`crate::population::quality_band`]); none for low-resolution tiles.
+    pub patches: Vec<(Vec3, f32)>,
+    /// The quality distances those go by.
+    pub quality: crate::population::QualityDistances,
 }
 
 /// Where a vertex's texture coordinate comes from.
@@ -3923,6 +3936,28 @@ enum UvSource {
 }
 
 impl TerrainMesh {
+    /// The textures its surfaces name: those to be kept whole, and those
+    /// held at the cell's quality level, the specular and normal maps of a
+    /// cell's roads and pavements (none for a tile). One used both ways is
+    /// whole.
+    pub fn textures_by_use(&self) -> (Vec<u32>, Vec<u32>) {
+        let (mut whole, mut levelled) = (Vec::new(), Vec::new());
+        for s in &self.surfaces {
+            let road = matches!(s, TerrainSurface::Surface(_)) && !self.patches.is_empty();
+            for (t, data, _) in s.textures() {
+                if road && data {
+                    levelled.push(t);
+                } else {
+                    whole.push(t);
+                }
+            }
+        }
+        levelled.retain(|t| !whole.contains(t));
+        levelled.sort_unstable();
+        levelled.dedup();
+        (whole, levelled)
+    }
+
     pub fn layout() -> VertexLayout {
         VertexLayout::packed(&[
             (VertexSemantic::Position, VertexFormat::Float3),
@@ -4416,6 +4451,9 @@ pub fn terrain_cell<R: Read + Seek>(
     let mut seen = HashSet::new();
     for patch in &cell.patches {
         let offset = Vec3::from(patch.offset);
+        let sphere = patch.sphere;
+        mesh.patches
+            .push((offset + Vec3::from(sphere.center), sphere.radius));
         for g in &patch.groups {
             mesh.add_group(
                 g,
