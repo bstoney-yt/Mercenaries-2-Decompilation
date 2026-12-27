@@ -1186,8 +1186,8 @@ const PERCH_ARRIVE: f32 = 1.0;
 /// the count begun anew each time, a spot she couldn't get to held her for
 /// good. The nightly of 12-26: ChiCon051's tower guard stood down 14.0 s
 /// into each of 36 fights and fought again 1.0 s later; AllCon053's stood
-/// at [`DEFEND`]'s edge and she stepped over it every 7 s, 59 times. No
-/// fight came to [`HOP_AFTER`], and she stood by the outposts 540 and 430 s.
+/// at [`DEFEND`]'s edge and she stepped over it every 7 s, 62 times. No
+/// fight came to [`HOP_AFTER`], and she stood by the outposts 544 and 454 s.
 /// Bot tuning, not behaviour of the game.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct BrokenOff {
