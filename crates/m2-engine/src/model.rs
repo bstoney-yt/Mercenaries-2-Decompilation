@@ -178,6 +178,29 @@ impl Default for MaterialCache {
 }
 
 impl MaterialCache {
+    /// What its tables take in memory (not the textures, which are the
+    /// GPU's), for the memory log ([`crate::memory`]).
+    pub fn memory(&self) -> crate::memory::Held {
+        use crate::memory::{map, set, vec};
+        let key = |k: &MaterialKey| vec(&k.textures);
+        let bytes = map(&self.textures)
+            + map(&self.materials)
+            + self.materials.keys().map(key).sum::<u64>()
+            + vec(&self.defined)
+            + set(&self.translucent)
+            + vec(&self.free_ids)
+            + map(&self.held)
+            + (self.held.values())
+                .map(|h| vec(&h.textures) + h.key.as_ref().map_or(0, key))
+                .sum::<u64>()
+            + map(&self.texture_holds)
+            + map(&self.texture_levels)
+            + set(&self.whole)
+            + map(&self.level_refs)
+            + set(&self.relevel);
+        crate::memory::Held::new("material tables", self.defined.len(), bytes)
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -2801,6 +2824,61 @@ fn track_scroll(piece: &CpuPiece, first: u32, count: u32) -> [f32; 2] {
 }
 
 impl GpuModel {
+    /// The bytes it keeps in memory beside its buffers on the GPU, asleep
+    /// ([`unload`](Self::unload)) or not, for the memory log
+    /// ([`crate::memory`]).
+    pub fn memory(&self, seen: &mut crate::memory::Seen) -> u64 {
+        use crate::memory::vec;
+        let mut bytes = size_of::<Self>() as u64
+            + vec(&self.pieces)
+            + self.hidden.iter().map(vec).sum::<u64>()
+            + vec(&self.sinks)
+            + vec(&self.tiny_members)
+            + self.parts_hidden.as_ref().map_or(0, vec)
+            + vec(&self.forced)
+            + self.lamp_nodes.iter().map(vec).sum::<u64>()
+            + vec(&self.material_ids)
+            + vec(&self.material_names)
+            + vec(&self.material_constants)
+            + vec(&self.surfaces.borrow())
+            + self.texture_level.as_ref().map_or(0, |t| vec(&t.1))
+            + vec(&self.left_out);
+        for p in &self.pieces {
+            bytes += vec(&p.ranges) + vec(&p.members) + vec(&p.track) + vec(&p.bones);
+            let Some(face) = &p.morph else { continue };
+            if seen.first(&face.vertices) {
+                bytes += vec(&face.vertices);
+            }
+            if seen.first(&face.morph) {
+                let shapes = &face.morph.shapes;
+                bytes += vec(&face.morph.base) + vec(shapes);
+                bytes += shapes.iter().map(|s| vec(&s.1)).sum::<u64>();
+            }
+        }
+        if let Some(p) = self.parts.as_ref().filter(|p| seen.first(p)) {
+            bytes += p.states.heap_bytes() as u64 + vec(&p.nodes) + vec(&p.shows);
+            bytes += p.shows.iter().map(vec).sum::<u64>() + vec(&p.boxes) + vec(&p.meshes);
+            let mesh = |m: &PartMesh| vec(&m.1) + vec(&m.2);
+            bytes += p.meshes.iter().map(mesh).sum::<u64>();
+        }
+        if let Some(s) = self.part_states.as_ref().filter(|s| seen.first(s)) {
+            bytes += s.0.heap_bytes() as u64 + vec(&s.1);
+        }
+        if let Some(l) = self.looks.as_ref().filter(|l| seen.first(l)) {
+            bytes += l.mixer.heap_bytes() as u64 + vec(&l.nodes);
+        }
+        if seen.first(&self.hardpoints) {
+            bytes += vec(&self.hardpoints);
+        }
+        if seen.first(&self.state_fx) {
+            bytes += vec(&self.state_fx);
+        }
+        if seen.first(&self.state_messages) {
+            bytes += vec(&self.state_messages);
+        }
+        bytes
+    }
+
     /// Uploads `cpu`. Its textures should already be in `materials`.
     pub fn upload(
         backend: &mut dyn RenderBackend,

@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
 use m2_engine::anim::load_clips;
-use m2_engine::memory::{Held, Seen};
+use m2_engine::memory::{Held, Seen, vec};
 use m2_engine::model::MODEL_TEXTURE_WIDTH;
 use m2_engine::vehicle::{DRIVABLE, catalogue};
 use m2_engine::vehicle_damage::PartDamage;
@@ -3025,8 +3025,6 @@ fn load_cast(install: Install, hand: Vec<u32>, park: bool) -> Receiver<Loaded> {
 }
 
 impl Scene {
-    /// The models of what moves (people, vehicles, pickups, wrecks) on
-    /// the GPU.
     /// What the scene holds in memory by owner, for the memory log
     /// ([`crate::mem_log`]).
     pub fn memory(&self) -> Vec<(&'static str, Vec<Held>)> {
@@ -3061,19 +3059,53 @@ impl Scene {
             clips("riders'", &mut self.riders.iter().map(|r| &r.rig)),
         ];
         out.push(("animation clips", clips));
-        let asleep = self.vehicles.iter().filter(|v| v.model.is_unloaded());
-        out.push((
-            "things counted only",
-            vec![
-                Held::new("people", people.npcs.len(), 0),
-                Held::new("kinds of person", people.kinds.len(), 0),
-                Held::new("vehicles", self.vehicles.len(), 0),
-                Held::new("vehicles asleep", asleep.count(), 0),
-            ],
-        ));
+        let mut awake = Held::new("models awake", 0, 0);
+        let mut asleep = Held::new("models asleep", 0, 0);
+        let mut specs = Held::new("specs", self.vehicles.len(), 0);
+        let mut states = Held::new("states", self.vehicles.len(), 0);
+        for v in &self.vehicles {
+            let model = if v.model.is_unloaded() {
+                &mut asleep
+            } else {
+                &mut awake
+            };
+            model.count += 1;
+            model.bytes += v.model.memory(&mut seen);
+            specs.bytes += v.spec.memory(&mut seen);
+            // The rest of it: its two parts above are counted there.
+            states.bytes += (size_of::<ParkedVehicle>()
+                - size_of::<GpuModel>()
+                - size_of::<VehicleSpec>()) as u64
+                + vec(&v.crew)
+                + vec(&v.hijack_nodes)
+                + vec(&v.door_turns)
+                + vec(&v.aims)
+                + v.fake_wheels.as_ref().map_or(0, vec)
+                + vec(&v.mount_fired)
+                + vec(&v.loose)
+                + v.loose.iter().map(|l| vec(&l.hidden)).sum::<u64>();
+        }
+        out.push(("vehicles", vec![awake, asleep, specs, states]));
+        let kinds = people.kinds.iter().map(|k| k.model.memory(&mut seen));
+        let kinds = Held::new("kinds of person", people.kinds.len(), kinds.sum());
+        let mut others = Held::new("other models", 0, 0);
+        let placed = self.models.iter().map(|p| &p.model);
+        for m in placed.chain(self.moving_gpu_models()) {
+            others.count += 1;
+            others.bytes += m.memory(&mut seen);
+        }
+        // A person's own record alone: what it points at is not added up.
+        let npcs = Held::new("people's records", people.npcs.len(), vec(&people.npcs));
+        out.push(("people and other models", vec![kinds, npcs, others]));
+        out.push(("materials", vec![self.materials.memory()]));
+        if let Some(p) = &self.particles {
+            out.push(("effects", p.memory()));
+        }
         out
     }
 
+    /// The models of what moves (people, vehicles, pickups, wrecks) on
+    /// the GPU.
     pub fn moving_gpu_models(&self) -> impl Iterator<Item = &GpuModel> {
         self.chunk_models.values().flatten()
     }
@@ -6265,6 +6297,44 @@ pub(crate) mod tests {
         assert_eq!(loco_gait(jen, 0.1), Gait::Idle);
         assert_eq!(loco_gait(jen, 0.11), Gait::Walk);
         assert_eq!(loco_gait(jen, 0.2), Gait::Walk);
+    }
+
+    // Vehicles grew all run in the night of 2026-12-27, most asleep: the
+    // memory log has their bytes, awake or asleep.
+    #[test]
+    fn the_memory_log_has_each_vehicles_bytes() {
+        let mut backend = m2_render::NullBackend::new();
+        let mut scene = Scene::new(&mut backend).unwrap();
+        let held = |scene: &Scene, name: &str| {
+            let owners = scene.memory();
+            let (_, held) = owners.into_iter().find(|o| o.0 == "vehicles").unwrap();
+            let h = held.into_iter().find(|h| h.name == name).unwrap();
+            (h.count, h.bytes)
+        };
+        let made = || {
+            let mut v = crate::combat::tests::gunship(1.0);
+            v.model = crate::npc::tests::model_hiding([vec![false; 1000], vec![true; 1000]]);
+            v
+        };
+        assert_eq!(held(&scene, "models awake"), (0, 0));
+        scene.vehicles.push(made());
+        let one = ["models awake", "specs", "states"].map(|n| held(&scene, n));
+        assert!(one.iter().all(|h| h.0 == 1 && h.1 > 0), "{one:?}");
+        // Its two lists of nodes at least.
+        assert!(one[0].1 > 2000);
+        scene.vehicles.push(made());
+        let two = ["models awake", "specs", "states"].map(|n| held(&scene, n));
+        for (one, two) in one.iter().zip(two) {
+            assert_eq!(two.0, 2);
+            assert!(two.1 > one.1, "{one:?} {two:?}");
+        }
+        // Asleep it keeps all but its buffers, and is counted so.
+        let mut materials = MaterialCache::new();
+        let model = &mut scene.vehicles[1].model;
+        model.unload(&mut backend, &mut materials).unwrap();
+        let (n, asleep) = held(&scene, "models asleep");
+        assert!(n == 1 && asleep > 2000, "{asleep}");
+        assert_eq!(held(&scene, "models awake").0, 1);
     }
 
     #[test]

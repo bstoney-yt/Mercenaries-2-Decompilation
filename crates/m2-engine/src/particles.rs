@@ -1472,6 +1472,15 @@ pub struct Particles {
 }
 
 impl Particles {
+    /// The effects playing and their particles, for the memory log
+    /// ([`crate::memory`]).
+    pub fn memory(&self) -> crate::memory::Held {
+        use crate::memory::{Held, vec};
+        let own = |i: &Instance| vec(&i.owed) + vec(&i.particles);
+        let bytes = vec(&self.instances) + self.instances.iter().map(own).sum::<u64>();
+        Held::new("particle effects", self.instances.len(), bytes)
+    }
+
     /// The foliage-push pool's sources for the next steps: the effects
     /// with a wind force take the nearest of them ([`pick_push_sources`])
     /// and their particles are pushed ([`source_push`]).

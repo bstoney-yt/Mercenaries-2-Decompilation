@@ -7,10 +7,26 @@ still open. The next long run's `memory:` lines are to settle it.**
    streamed resource has a count of its users per quality level. When the last
    one lets go (`ResMgr_Release` 0x82846D48), it is unloaded and freed; a
    level is let go by itself (`Res_DropLevelRef` 0x82847E50). Finished reads
-   are taken in when the GPU heaps have room, so the whole lives in fixed
-   heaps. Whether it keeps anything like item 3's split: Unknown.
-2. **Ours**: models, textures and ground are freed by distance. Beside them
-   the port holds things of its own (invented, with no counterpart found): a
+   are taken in when the GPU heaps have room. How large those heaps are, and
+   what else lives in them: Unknown here. Whether it keeps anything like
+   item 3's split: Unknown.
+2. **Ours** differs from those notes ([streaming.md](../streaming.md), "The
+   port today") in three ways that bear on memory:
+   - loading still takes every quality level: the island's own models and
+     vehicles are read whole at any distance (`AssetSource::model`), where
+     the original holds the level asked for and the coarser ones. Props'
+     models are the exception, read at the level their band asks
+     (`model_at`). This may be much of what is held (inferred, not
+     measured);
+   - a texture the island's loader wants is kept whole until it is freed;
+     the original lets it go coarser as that holder goes. On the bot this
+     costs no memory of the game's (item 5), on a real GPU it costs the
+     GPU's;
+   - nothing asks whether there is room before a read is taken in (no
+     GPU-heap check): only distance bounds what is held.
+
+   Beside that, models, textures and ground are freed by distance, and the
+   port holds things of its own (invented, with no counterpart found): a
    cache of decoded archive blocks in every archive reader, up to 256 MB
    each, every animation clip that fits the hero, decoded, and sounds kept
    once read.
@@ -39,7 +55,8 @@ still open. The next long run's `memory:` lines are to settle it.**
      have the same limit each. How full they get: Unknown.
    - Lua (12 to 26 MB), people, bodies and debris show no trend. Vehicles
      do: 11 to 139 in 23 minutes, nearly all asleep with their models
-     off the GPU. What one keeps then: Unknown.
+     off the GPU. What one keeps then: Unknown, and measured from now on
+     (`memory of vehicles`).
 6. **Sound (`--sound`)**: relayed: VzaCon001 peaked at 3.8 GB on ebb675b7
    (2026-12-24), before the bot ran with it.
    - Kept once read, never let go: 30.4 MB of gun cues (logged), 51 to 57
@@ -66,15 +83,37 @@ in the bot's runs. It changes nothing that is seen or heard.
 | Line | What it says |
 |---|---|
 | `memory: process ...; heap ...` | what the system counts, and the heap in use, by the size of its blocks |
-| `memory of <owner>` | what each owner holds, MB and how many. What two share is counted for the first only. `0.0 MB` beside a count is a count alone |
+| `memory of <owner>` | what each owner holds, MB and how many. What two share is counted for the first only. Sizes are of what the lists and tables take, near enough, not to the byte |
 | `memory of archive readers at most ...` | the most their caches and indexes held at once since the last line, so readers that came and went show |
 | `memory not counted as heap` | the GPU's textures and, on a real GPU, its buffers |
 | `memory claimed by owners ...` | heap no owner claims, and the process less its heap |
 
 - An owner that rises line by line is the growth.
-- Heap no owner claims that is large or rises: something not listed yet
-  (the world index, the scripts' data, the HUD's movies and pictures, models'
-  parts kept by sleeping vehicles). The size classes narrow it down.
+- Heap no owner claims that is large or rises: something the lines don't
+  measure (below). The size classes narrow it down.
 - A process far above its heap: the allocator keeps freed memory, or files
   and drivers. No owner's fault, and no cache size mends it by itself.
-- Sound and Lua figures are up to 20 seconds old.
+- The figures of sound, the scripts and the HUD are up to 20 seconds old.
+- "as read" and "world index" are measured once, as they were built: what the
+  building thread left on the heap. They don't show later growth.
+- "reads asked for" is a count alone: their bytes come under "read, not yet
+  uploaded" once they are in.
+
+Owners measured: archive readers, physics (loose pieces, ragdolls, vehicles'
+and other bodies, contacts, shapes, splits), the island (models, ground,
+scatter, world index, reads waiting), props, animation clips, vehicles (models
+awake and asleep, specs, states), people's kinds and records, material tables,
+particle effects, the fight (shots, decals, queues), the renderer's index
+copies and pages, sound, the scripts (objects, queues, Lua, game data), the
+HUD (pictures, Lua, its data as read).
+
+**Not measured**, and so in "heap no owner claims":
+
+- what a person's record points at (their AI, paths and pose), and the props'
+  smaller tables;
+- the physics engine's own trees, islands and solver work space;
+- what is waiting in the channels between threads (reads done and not yet
+  taken, sounds decoded, the HUD's frames, the log's lines);
+- the HUD's movies and Flash state after the start, the `egui` painter, and the
+  graphics library's own records;
+- the effect library, catalogue, cue tables and other tables read once.

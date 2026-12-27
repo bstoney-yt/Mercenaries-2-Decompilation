@@ -212,6 +212,11 @@ impl<R: Read + Seek> AssetSource<R> {
         &self.wad
     }
 
+    /// The bytes of decoded blocks its cache holds.
+    pub fn cached_bytes(&self) -> usize {
+        self.cached_bytes
+    }
+
     /// Names this reader in the memory log ([`crate::memory`]), which
     /// otherwise calls it after the thread that opened it.
     pub fn named(self, name: &str) -> Self {

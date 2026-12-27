@@ -2257,6 +2257,7 @@ const PROPS_CHECK_AFTER: f32 = 20.0;
 const AUTOPLAY_LAP: &str = "loop: autoplay and what it reads";
 
 fn main() -> anyhow::Result<()> {
+    mem_log::start();
     keep_crash_reports();
     errlog::start();
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -3467,6 +3468,7 @@ fn memory_held(backend: &WgpuBackend, game: &Game) -> (Vec<(&'static str, Vec<He
         outside.push(pages);
     }
     owners.push(("the renderer", renderer));
+    owners.push(("the fight", game.combat.memory()));
     (owners, outside)
 }
 

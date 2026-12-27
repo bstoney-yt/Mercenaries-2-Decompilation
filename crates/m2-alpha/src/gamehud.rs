@@ -38,6 +38,7 @@ use m2_assets::minimap::{self, Heights, Road, RoadRecord};
 use m2_assets::path::PATH_TYPE;
 use m2_assets::terrain::LOW_RES_TYPE;
 use m2_assets::{BlockContents, Font, Layer, LowResTile, Path, Placement, WadArchive, name_hash};
+use m2_engine::memory::{self, Held};
 use m2_engine::world::{ISLAND, WorldIndex};
 use m2_engine::{AssetSource, Install, WorldSettings};
 use m2_game::api::Object;
@@ -66,6 +67,7 @@ use crate::game::Game;
 use crate::gps::{Call, Gps};
 use crate::hero::Hero;
 use crate::hijack::GuiCall;
+use crate::mem_log::{Every, SAY_EVERY};
 use crate::support::{self, SupportHud};
 
 /// The pause menu's movie (`MrxGuiPauseScreen._Initialize`'s `sFile`).
@@ -2087,6 +2089,18 @@ impl GameHud {
     }
 
     fn upload(&mut self, ctx: &egui::Context) {
+        static SAID: Every = Every::new(SAY_EVERY);
+        if SAID.due() {
+            let kept = self.pixels.values().map(|p| p.rgba.capacity() as u64);
+            let waiting = self.pending.iter().filter_map(|(_, i)| i.as_ref());
+            let waiting = waiting.map(|i| i.rgba.capacity() as u64);
+            let held = vec![
+                Held::new("pictures' pixels", self.pixels.len(), kept.sum()),
+                Held::new("pictures to upload", self.pending.len(), waiting.sum()),
+                Held::new("shapes drawn", self.prims.len(), memory::vec(&self.prims)),
+            ];
+            memory::publish("the HUD's pictures", held);
+        }
         // Gradients' textures are clamped at their edges (the game's
         // Scaleform pads them), the rest tile.
         let clamped: HashSet<u32> = self
@@ -2499,6 +2513,7 @@ fn run(
     rx: Receiver<HudState>,
     tx: Sender<Output>,
 ) {
+    let building = memory::Building::start();
     let mut hud = match Thread::start(data, mode, hero) {
         Ok(h) => h,
         Err(e) => {
@@ -2506,10 +2521,23 @@ fn run(
             return;
         }
     };
+    // Its movies, fonts and game data: less its archive readers and its
+    // Lua, which the memory log has by themselves.
+    let lua = |hud: &Thread| hud.mission.lua().used_memory() as u64;
+    let thread = std::thread::current();
+    let readers = memory::reader_bytes(thread.name().unwrap_or_default());
+    let started = building.kept().saturating_sub(readers + lua(&hud));
     while let Ok(mut state) = rx.recv() {
         // Behind: fold everything waiting into one step.
         while let Ok(later) = rx.try_recv() {
             state.merge(later);
+        }
+        static SAID: Every = Every::new(SAY_EVERY);
+        if SAID.due() {
+            let mut held = hud.mission.world().borrow().memory();
+            held.push(Held::new("Lua", 1, lua(&hud)));
+            held.push(Held::new("movies, fonts and data as read", 1, started));
+            memory::publish("the HUD's thread", held);
         }
         let out = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| hud.frame(&state)))
         {
