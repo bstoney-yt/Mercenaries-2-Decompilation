@@ -45,6 +45,7 @@ use crate::close_foliage::{self, Close, Kind};
 use crate::coarse_log::{self, Coarse};
 use crate::model::{CpuModel, GpuModel, MaterialCache, MemberShape, flags};
 use crate::physics::{CollisionShape, DebrisId, Loose, Physics, StaticKey};
+use crate::population::{QualityDistances, quality_band, quality_level};
 use crate::scatter::{self, CellScatter};
 use crate::world::{self, ObjectPlacement, TerrainMesh, TerrainSurface, WorldIndex};
 
@@ -189,6 +190,8 @@ impl Loader {
                                     .map(|mut m| {
                                         let fade = index.cell_fades.get(&h).copied();
                                         m.fade = Some(fade.unwrap_or_default());
+                                        let quality = index.cell_quality.get(&h).copied();
+                                        m.quality = quality.unwrap_or_default();
                                         m
                                     }),
                                 _ => world::low_res_tile(&mut source, h, centre),
@@ -496,6 +499,80 @@ struct TerrainGpu {
     /// The materials it holds, one hold each, given back when it goes
     /// ([`World::free_terrain`]).
     held: Vec<MaterialId>,
+    /// The level a cell's road shading maps are held at.
+    level: CellLevel,
+}
+
+/// The quality level of a terrain cell, and the textures it holds at it.
+///
+/// On the 360 each of a cell's 16 patches is an object of its own
+/// (`TerrainObject_Create` 0x82402200) with a quality band by the distance
+/// to its bounding sphere's centre (`Hib_GetBounds` 0x82278A50,
+/// `HibGrid_TestCellSlots` 0x8285B030). Each asks for the cell at level
+/// 4 - band (`ObjModel_SetLevelTree` 0x8226D6B0), the cell is kept at the
+/// finest (`Res_AddLevelRef` 0x82847D98), and its materials' textures follow
+/// it (`ResParts_SetLevel` 0x8256E970).
+///
+/// Ours: only the specular and normal maps of roads and pavements follow
+/// it. The 360 lowers the cell's other textures too; ours stay whole.
+#[derive(Debug, Default)]
+struct CellLevel {
+    /// Each patch's sphere in the world (centre, radius) and its band.
+    patches: Vec<(Vec3, f32, u8)>,
+    quality: QualityDistances,
+    textures: Vec<u32>,
+    /// What they are held at; `None` before the first [`Self::update`].
+    held: Option<u8>,
+}
+
+impl CellLevel {
+    fn of(mesh: &TerrainMesh) -> Self {
+        Self {
+            patches: (mesh.patches.iter())
+                .map(|&(c, r)| (mesh.origin + c, r, 0))
+                .collect(),
+            quality: mesh.quality,
+            textures: mesh.textures_by_use().1,
+            held: None,
+        }
+    }
+
+    /// Holds its textures at the level for a player at `eye`.
+    fn update(&mut self, materials: &mut MaterialCache, eye: Vec3) {
+        if self.textures.is_empty() {
+            return;
+        }
+        let mut finest = 1;
+        for (centre, radius, band) in &mut self.patches {
+            let to = *centre - eye;
+            let flat = to.with_y(0.0).length();
+            // Awake while it is loaded: the 360's terrain wakes within
+            // 10,000 m (`HibGrid_InsertObject` 0x82279920).
+            let next = quality_band(
+                *band,
+                flat,
+                to.length(),
+                f32::INFINITY,
+                *radius,
+                self.quality,
+            );
+            *band = next;
+            finest = finest.max(next);
+        }
+        let level = quality_level(finest).unwrap_or(3);
+        if self.held != Some(level) {
+            materials.hold_levels(&self.textures, level);
+            self.let_go(materials);
+            self.held = Some(level);
+        }
+    }
+
+    /// Gives back its hold.
+    fn let_go(&mut self, materials: &mut MaterialCache) {
+        if let Some(level) = self.held.take() {
+            materials.drop_levels(&self.textures, level);
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -1551,6 +1628,11 @@ impl World {
         eye: Vec3,
     ) -> Result<(), BackendError> {
         self.receive(backend, materials)?;
+        for slot in self.cells.values_mut() {
+            if let Slot::Ready(t) = slot {
+                t.level.update(materials, eye);
+            }
+        }
         if logging_foliage() && self.foliage_logged.elapsed().as_secs_f32() >= 5.0 {
             self.foliage_logged = std::time::Instant::now();
             self.log_foliage(eye);
@@ -1765,8 +1847,9 @@ impl World {
         &mut self,
         backend: &mut dyn RenderBackend,
         materials: &mut MaterialCache,
-        t: TerrainGpu,
+        mut t: TerrainGpu,
     ) -> Result<(), BackendError> {
+        t.level.let_go(materials);
         backend.destroy_vertex_buffer(t.vertex_buffer)?;
         backend.destroy_index_buffer(t.index_buffer)?;
         self.give_back(backend, materials, t.held)
@@ -1902,15 +1985,19 @@ impl World {
         let batch: Vec<Loaded> = self.pending.drain(..taken).collect();
         for l in batch {
             match l {
-                Loaded::Texture(hash, t) => materials.add_texture(backend, hash, t.as_ref())?,
+                // Read whole; what draws with it comes after it, and says
+                // whether it is to stay so.
+                Loaded::Texture(hash, t) => {
+                    materials.add_texture_at(backend, hash, t.as_ref(), 0)?;
+                }
                 Loaded::Terrain(request, mesh) => {
                     if let Ok(m) = &mesh {
-                        let drawn = m.surfaces.iter().flat_map(TerrainSurface::textures);
-                        let drawn: Vec<u32> = drawn.map(|t| t.0).collect();
-                        if self.read_again_if_freed(materials, request, drawn.iter().copied()) {
+                        let (whole, levelled) = m.textures_by_use();
+                        let drawn = whole.iter().chain(&levelled).copied();
+                        if self.read_again_if_freed(materials, request, drawn) {
                             continue;
                         }
-                        materials.want_whole(drawn);
+                        materials.want_whole(whole);
                     }
                     self.in_flight.remove(&request);
                     let collision = mesh
@@ -2327,6 +2414,7 @@ impl World {
                 .collect(),
             origin: mesh.origin,
             held: ids,
+            level: CellLevel::of(mesh),
         })
     }
 
@@ -4399,6 +4487,195 @@ mod tests {
         shiny.technique = m2_assets::name_hash("PgDiffSpecReflFP");
         shiny.constants[14] = 0.5;
         assert_eq!(lines(&shiny).len(), 1);
+    }
+
+    /// A road with a highlight: base 7, specular 11, normal 12, over ground
+    /// coloured by 8. Its one patch is 70 m round, at the origin.
+    fn shiny_road() -> (m2_assets::model::Material, Box<TerrainMesh>) {
+        let mut road = road_material(7);
+        road.technique = m2_assets::name_hash("PgDiffSpecNormFP");
+        road.textures = vec![7, 11, 12];
+        road.constants[3] = 1.0;
+        let mut mesh = road_and_ground(7, 8);
+        mesh.surfaces[0] = TerrainSurface::Surface(road.clone());
+        mesh.patches = vec![(Vec3::ZERO, 70.0)];
+        (road, mesh)
+    }
+
+    /// A shading map read at `level`: one black colour at level 3, as
+    /// `Texture::solid_at` gives it, else pixels of its own.
+    fn shading_map(level: u8) -> crate::assets::DecodedTexture {
+        let solid = level == 3;
+        crate::assets::DecodedTexture {
+            mips: vec![vec![if solid { 0 } else { 99 }; 4]],
+            solid,
+            linear: true,
+            ..plain_texture()
+        }
+    }
+
+    /// A world with [`shiny_road`]'s cell, 5, at the origin, sent with its
+    /// textures but not yet received.
+    fn world_with_a_shiny_road(
+        backend: &mut NullBackend,
+        materials: &mut MaterialCache,
+    ) -> (World, Sender<Loaded>) {
+        let (mut world, _, send) = bare_world(backend, materials);
+        world.index = Arc::new(WorldIndex {
+            cells: HashMap::from([(5, Vec3::ZERO)]),
+            ..WorldIndex::default()
+        });
+        world.cells.insert(5, Slot::Loading);
+        world.in_flight.insert(Request::Cell(5));
+        for t in [7, 8] {
+            (send.send(Loaded::Texture(t, Some(plain_texture())))).unwrap();
+        }
+        for t in [11, 12] {
+            (send.send(Loaded::Texture(t, Some(shading_map(0))))).unwrap();
+        }
+        send.send(Loaded::Terrain(Request::Cell(5), Ok(shiny_road().1)))
+            .unwrap();
+        (world, send)
+    }
+
+    fn road_of(world: &World, backend: &NullBackend) -> MaterialDesc {
+        let Some(Slot::Ready(cell)) = world.cells.get(&5) else {
+            panic!("the cell is not up");
+        };
+        backend.material(cell.ranges[0].2)
+    }
+
+    // Distant roads (issue 1646): a road's specular and normal maps go by
+    // the quality level of its cell, solid at the coarsest, and are its own
+    // again up close. Its picture and the ground's stay whole.
+    #[test]
+    fn a_far_roads_shading_maps_go_solid_and_come_back() {
+        let mut backend = NullBackend::new();
+        let mut materials = MaterialCache::new();
+        let (mut world, _send) = world_with_a_shiny_road(&mut backend, &mut materials);
+        // Q2, Q1 and Q0 (160, 60 and 20 m) plus the patch's 70 m, and 7 m
+        // more to go coarser.
+        for (x, level, read) in [
+            (900.0, 3, true),
+            (231.0, 3, false),
+            (229.0, 2, true),
+            (236.0, 2, false),
+            (129.0, 1, true),
+            (89.0, 0, true),
+            (96.0, 0, false),
+            (98.0, 1, true),
+            (238.0, 3, true),
+        ] {
+            let eye = Vec3::new(x, 0.0, 0.0);
+            world.update(&mut backend, &mut materials, eye).unwrap();
+            let mut asked = materials.relevel_with(&mut backend, shading_map);
+            asked.sort_unstable();
+            let expected: &[_] = &[(11, level), (12, level)];
+            assert_eq!(asked, if read { expected } else { &[] }, "at {x} m");
+
+            let road = road_of(&world, &backend);
+            let map = materials.uploaded(11).unwrap();
+            assert_eq!(map.solid, level == 3, "at {x} m");
+            // Never without its map, which shines whole.
+            assert_eq!(road.specular.unwrap().map, Some(map.handle));
+            let normal = materials.uploaded(12).unwrap().handle;
+            assert_eq!(road.normal_map.unwrap().texture, normal);
+            for t in [7, 8] {
+                assert_eq!(materials.wanted_level(t), Some(0));
+                assert_eq!(materials.texture_level(t), Some(0));
+            }
+        }
+
+        // The cell gives its holds back as it goes.
+        materials.hold_levels(&[11], 3);
+        let Some(Slot::Ready(cell)) = world.cells.remove(&5) else {
+            panic!("the cell is not up");
+        };
+        world
+            .free_terrain(&mut backend, &mut materials, cell)
+            .unwrap();
+        for t in [7, 8, 11, 12] {
+            assert!(!materials.has_texture(t));
+        }
+    }
+
+    // A cell is at the finest level any of its patches asks for, and a map
+    // two cells draw with at the finer cell's.
+    #[test]
+    fn a_cell_is_as_fine_as_its_nearest_patch() {
+        let mut materials = MaterialCache::new();
+        let mut backend = NullBackend::new();
+        for t in [11, 12] {
+            (materials.add_texture_at(&mut backend, t, Some(&shading_map(0)), 0)).unwrap();
+        }
+        let (_, mut mesh) = shiny_road();
+        mesh.origin = Vec3::new(1000.0, 0.0, 0.0);
+        mesh.patches = vec![
+            (Vec3::new(150.0, 0.0, 0.0), 70.0),
+            (Vec3::new(-150.0, 0.0, 0.0), 70.0),
+        ];
+        let mut near = CellLevel::of(&mesh);
+        mesh.origin.x = 1400.0;
+        let mut far = CellLevel::of(&mesh);
+        for (x, level) in [(850.0, 0), (1000.0, 2), (0.0, 3)] {
+            let eye = Vec3::new(x, 0.0, 0.0);
+            near.update(&mut materials, eye);
+            far.update(&mut materials, eye);
+            assert_eq!(materials.wanted_level(11), Some(level), "at {x}");
+        }
+        near.let_go(&mut materials);
+        far.let_go(&mut materials);
+        assert_eq!(materials.wanted_level(11), None);
+    }
+
+    // The fault of the far signs (issue 1647) reached roads that share a
+    // map with a prop: read at level 3 for the far prop it was kept as
+    // missing, and the road drawn with a whole highlight, near or far. As
+    // a solid colour it gives way to the road's own map.
+    #[test]
+    fn a_road_gets_its_own_map_after_a_far_prop_brought_in_a_solid_one() {
+        let mut backend = NullBackend::new();
+        let mut materials = MaterialCache::new();
+        for t in [11, 12] {
+            (materials.add_texture_at(&mut backend, t, Some(&shading_map(3)), 3)).unwrap();
+        }
+        materials.hold_levels(&[11, 12], 3);
+        let (mut world, _send) = world_with_a_shiny_road(&mut backend, &mut materials);
+        world
+            .update(&mut backend, &mut materials, Vec3::ZERO)
+            .unwrap();
+        let shown = |world: &World, materials: &MaterialCache, backend: &NullBackend| {
+            let map = road_of(world, backend).specular.unwrap().map;
+            assert_eq!(map, materials.uploaded(11).map(|t| t.handle));
+            materials.uploaded(11).unwrap().solid
+        };
+        assert!(shown(&world, &materials, &backend));
+        let mut asked = materials.relevel_with(&mut backend, shading_map);
+        asked.sort_unstable();
+        assert_eq!(asked, [(11, 0), (12, 0)]);
+        assert!(!shown(&world, &materials, &backend));
+    }
+
+    // What reads its textures whole keeps them so: a model of the world's,
+    // a low-resolution tile, and a cell that uses one as its picture too.
+    #[test]
+    fn a_road_map_something_reads_whole_stays_whole() {
+        let mut materials = MaterialCache::new();
+        let mut backend = NullBackend::new();
+        (materials.add_texture_at(&mut backend, 11, Some(&shading_map(0)), 0)).unwrap();
+        materials.want_whole([11]);
+        let (_, mut mesh) = shiny_road();
+        let mut level = CellLevel::of(&mesh);
+        assert_eq!(level.textures, [11, 12]);
+        level.update(&mut materials, Vec3::new(900.0, 0.0, 0.0));
+        assert_eq!(materials.wanted_level(11), Some(0));
+        assert_eq!(materials.wanted_level(12), Some(3));
+
+        mesh.surfaces
+            .push(TerrainSurface::Surface(road_material(11)));
+        assert_eq!(CellLevel::of(&mesh).textures, [12]);
+        mesh.patches.clear();
+        assert!(CellLevel::of(&mesh).textures.is_empty());
     }
 
     // A debug tint draws a textured road without its texture, and a cell

@@ -324,7 +324,9 @@ and the GPU-heap check can stay generous (invented values, to be listed).
   belong to.
 - What the viewer flag 0x83632230 tests on the player record.
 - The type handlers registered in the table at +0x408, one by one.
-- Terrain: its renderer types ask for Q3 only, so its finer blocks
-  (`..._P003_Q0`) must come through an owner's level or an object's band.
-  Which one is not traced (`TerrainMeshRenderable`, 0x821F5270).
+- Terrain: its renderer types ask for Q3 only. Its finer blocks
+  (`..._P003_Q0`) come by the band of each patch's object, which asks for the
+  cell (type 0x7C569307) at 4 - band
+  ([road-shading-levels.md](gaps/road-shading-levels.md)). That the patches
+  enter the grid like any placed object is inferred, not traced.
 - Where the player's streaming focus (+0x200) is set.
