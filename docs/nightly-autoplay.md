@@ -52,6 +52,9 @@ game's stderr and stdout), `result.json` and `summary.txt` (the detectors'
 findings plus the `m2-runsum` summary). Pictures of passing runs are
 deleted (`--keep-pictures` keeps them). The night writes `night.json` and
 `report.md` (under 3 KB) as it goes, so a night cut short leaves results.
+The `.err` also says every minute what the game's memory is and who holds it
+(`memory` lines; how to read them:
+[memory-growth.md](fidelity/gaps/memory-growth.md)).
 
 **Tries** (`crates/m2-nightly/src/tries.rs`). The bot can die, so that real
 faults show. Autoplay answers a failed contract's fanfare with the game's

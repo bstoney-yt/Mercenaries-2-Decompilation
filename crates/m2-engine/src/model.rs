@@ -2279,6 +2279,14 @@ pub struct MemberShape {
 }
 
 impl CpuModel {
+    /// The bytes of its geometry and textures, for the memory log.
+    pub fn bytes(&self) -> u64 {
+        let pieces = self.pieces.iter();
+        let pieces: usize = pieces.map(|p| p.vertices.len() + p.indices.len()).sum();
+        let textures = self.textures.iter().filter_map(|(_, t)| t.as_ref());
+        pieces as u64 + textures.map(DecodedTexture::bytes).sum::<u64>()
+    }
+
     /// The geometry of `model` at the finest level of detail at or after
     /// `lod` that is present (streamed levels may be missing).
     pub fn build(hash: u32, model: &Model<'_>, lod: u32) -> Self {

@@ -877,6 +877,11 @@ impl Mixer {
         self.volumes[category.index()]
     }
 
+    /// The sounds its voices play, for the memory log ([`crate::memory`]).
+    pub fn buffers(&self) -> impl Iterator<Item = &SoundBuffer> {
+        self.voices.iter().map(|v| &v.play.buffer)
+    }
+
     pub fn play(&mut self, play: Play) -> VoiceId {
         let id = VoiceId(self.next);
         self.next += 1;
@@ -1718,6 +1723,18 @@ pub struct Variants {
 }
 
 impl KeySounds {
+    /// Every decoded sound it holds, for the memory log
+    /// ([`crate::memory`]).
+    pub fn buffers(&self) -> Vec<&SoundBuffer> {
+        let mut out: Vec<_> = self.sounds.iter().map(|(s, _)| s).collect();
+        let tracks = self.tracks.iter().flat_map(|t| t.iter());
+        out.extend(tracks.flat_map(|t| &t.sounds));
+        for layer in self.layers.iter().flat_map(|l| l.iter()) {
+            out.extend(layer.sounds.buffers());
+        }
+        out
+    }
+
     /// What a start plays for someone with `water` of them under water
     /// (0 to 1), for `draw` evenly in 0 to 1: one of its takes with its
     /// tracks at that water's levels. `None` on dry ground and for a cue
@@ -2412,6 +2429,13 @@ pub struct EngineSounds {
 }
 
 impl EngineSounds {
+    /// Every decoded sound it holds, for the memory log
+    /// ([`crate::memory`]).
+    pub fn buffers(&self) -> impl Iterator<Item = &SoundBuffer> {
+        let loops = self.loops.iter().map(|(s, _)| s);
+        loops.chain(&self.start).chain(&self.stop).chain(&self.horn)
+    }
+
     /// The engine sounds of `sounds`, bank `bank` (see [`Self::engine`]),
     /// and the bank's horn ([`Self::horn_of`]).
     pub fn pick(bank: &str, sounds: &[SoundBuffer]) -> Self {

@@ -309,6 +309,17 @@ fn check_table(
 }
 
 impl WadIndex {
+    /// About how many bytes of heap it takes, for the memory log.
+    pub fn heap_bytes(&self) -> usize {
+        let paths: usize = self.blocks.iter().map(|b| b.path.capacity()).sum();
+        self.type_hashes.capacity() * 4
+            + self.blocks.capacity() * size_of::<Block>()
+            + self.assets.capacity() * size_of::<Asset>()
+            // The paths again as the lookup's keys.
+            + self.by_path.capacity() * size_of::<(String, usize)>()
+            + paths * 2
+    }
+
     /// Parses the header and tables from the start of an archive. `tables`
     /// must cover at least the bytes before the data offset.
     pub fn parse(tables: &[u8]) -> Result<Self, WadError> {

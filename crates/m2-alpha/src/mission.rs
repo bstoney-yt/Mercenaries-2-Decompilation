@@ -32,7 +32,9 @@ use std::fs::File;
 use std::io::{BufReader, BufWriter, Write as _};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
+use crate::mem_log::{Every, SAY_EVERY};
 use m2_assets::{WadArchive, name_hash};
+use m2_engine::memory::{self, Held};
 use m2_engine::vehicle::DRIVABLE;
 use m2_engine::winch::WinchState;
 use m2_engine::world::member_stem;
@@ -2860,6 +2862,13 @@ impl MissionLink {
     /// player is and who died, and carries out what they ask of the
     /// player.
     pub fn tick(&mut self, game: &mut Game, dt: f32) {
+        static SAID: Every = Every::new(SAY_EVERY);
+        if SAID.due()
+            && let Some(kb) = self.lua_kb()
+        {
+            let lua = Held::new("Lua", 1, kb as u64 * 1024);
+            memory::publish("scripts", vec![lua]);
+        }
         game.in_hq = self.in_hq();
         // The markers drawn as models, as the scripts left them last tick.
         game.scene.marker_models = match &self.state {

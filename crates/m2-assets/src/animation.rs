@@ -437,6 +437,13 @@ pub struct Clip {
 }
 
 impl Clip {
+    /// About how many bytes of heap it takes, for the memory log.
+    pub fn heap_bytes(&self) -> usize {
+        self.transforms.capacity() * size_of::<Transform>()
+            + self.track_nodes.capacity() * 4
+            + self.events.capacity() * size_of::<Event>()
+    }
+
     /// A clip made of `frames`, each a transform for every node of
     /// `track_nodes`, evenly spaced over `duration` seconds (for tests).
     pub fn from_frames(duration: f32, track_nodes: Vec<u32>, frames: &[Vec<Transform>]) -> Self {

@@ -43,6 +43,7 @@ use m2_assets::model::MODEL_TYPE;
 use crate::assets::{AssetError, DecodedTexture, Install};
 use crate::close_foliage::{self, Close, Kind};
 use crate::coarse_log::{self, Coarse};
+use crate::memory::{Held, Seen};
 use crate::model::{CpuModel, GpuModel, MaterialCache, MemberShape, flags};
 use crate::physics::{CollisionShape, DebrisId, Loose, Physics, StaticKey};
 use crate::population::{QualityDistances, quality_band, quality_level};
@@ -145,7 +146,7 @@ impl Loader {
         index: Arc<WorldIndex>,
         limits: TextureLimits,
     ) -> Result<Self, AssetError> {
-        let mut source = install.open_world()?;
+        let mut source = install.open_world()?.named("asset loader");
         let (req_tx, req_rx) = channel::<Request>();
         let (res_tx, res_rx) = channel::<Loaded>();
         let sent_textures: Arc<std::sync::Mutex<HashSet<u32>>> = Arc::default();
@@ -1151,6 +1152,30 @@ impl World {
             world.loader.request(Request::Tile(t));
         }
         Ok(world)
+    }
+
+    /// What the island holds besides its physics, for the memory log
+    /// ([`crate::memory`]).
+    pub fn memory(&self, seen: &mut Seen) -> Vec<Held> {
+        let waiting = || self.pending.iter().chain(&self.held_models);
+        let loose = self.loose.values().map(|l| l.memory(seen)).sum();
+        vec![
+            Held::new(
+                "read, not yet uploaded",
+                waiting().count(),
+                waiting().map(|l| l.size() as u64).sum(),
+            ),
+            // Not its bytes now: what the reads will come to.
+            Held::new("reads asked for", self.in_flight.len(), 0),
+            Held::new("models that come loose", self.loose.len(), loose),
+            Held::new("models up", self.gpu_models().count(), 0),
+            Held::new(
+                "ground cells and tiles",
+                self.cells.len() + self.tiles.len(),
+                0,
+            ),
+            Held::new("scatter cells", self.scatter.len(), 0),
+        ]
     }
 
     pub fn stats(&self) -> WorldStats {

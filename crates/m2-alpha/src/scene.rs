@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
 use m2_engine::anim::load_clips;
+use m2_engine::memory::{Held, Seen};
 use m2_engine::model::MODEL_TEXTURE_WIDTH;
 use m2_engine::vehicle::{DRIVABLE, catalogue};
 use m2_engine::vehicle_damage::PartDamage;
@@ -3026,6 +3027,53 @@ fn load_cast(install: Install, hand: Vec<u32>, park: bool) -> Receiver<Loaded> {
 impl Scene {
     /// The models of what moves (people, vehicles, pickups, wrecks) on
     /// the GPU.
+    /// What the scene holds in memory by owner, for the memory log
+    /// ([`crate::mem_log`]).
+    pub fn memory(&self) -> Vec<(&'static str, Vec<Held>)> {
+        let mut seen = Seen::default();
+        let mut out = Vec::new();
+        if let Some(w) = &self.world {
+            out.push(("physics", w.physics.memory(&mut seen)));
+            out.push(("the island", w.memory(&mut seen)));
+        }
+        out.push(("props", self.props.memory(&mut seen)));
+        let mut clips = |name: &str, rigs: &mut dyn Iterator<Item = &Rig>| {
+            let mut held = Held::new(name, 0, 0);
+            for rig in rigs.filter(|r| seen.first(&r.clips)) {
+                held.count += rig.clips.len();
+                let bytes: usize = rig.clips.iter().map(|c| c.clip.heap_bytes()).sum();
+                held.bytes += bytes as u64;
+            }
+            held
+        };
+        let people = &self.people;
+        let kinds = people.kinds.iter().map(|k| &k.rig);
+        let clips = vec![
+            clips("the people's whole set", &mut self.people_rig.iter()),
+            clips(
+                "the hero and other models",
+                &mut self.models.iter().filter_map(|m| m.rig.as_ref()),
+            ),
+            clips(
+                "each kind of person's",
+                &mut kinds.chain(people.npcs.iter().map(|n| &n.rig)),
+            ),
+            clips("riders'", &mut self.riders.iter().map(|r| &r.rig)),
+        ];
+        out.push(("animation clips", clips));
+        let asleep = self.vehicles.iter().filter(|v| v.model.is_unloaded());
+        out.push((
+            "things counted only",
+            vec![
+                Held::new("people", people.npcs.len(), 0),
+                Held::new("kinds of person", people.kinds.len(), 0),
+                Held::new("vehicles", self.vehicles.len(), 0),
+                Held::new("vehicles asleep", asleep.count(), 0),
+            ],
+        ));
+        out
+    }
+
     pub fn moving_gpu_models(&self) -> impl Iterator<Item = &GpuModel> {
         self.chunk_models.values().flatten()
     }
@@ -3106,10 +3154,10 @@ impl Scene {
         let source = install
             .open_world()
             .with_context(|| format!("opening {}", install.world_archive().display()))?;
-        self.source = Some(source);
+        self.source = Some(source.named("the game's own"));
         // Textures read again as models' levels change are read on a
         // thread with its own archive: up to 9 ms each on this one.
-        let mut levels = install.open_world()?;
+        let mut levels = install.open_world()?.named("texture levels");
         levels.set_cache_budget(TEXTURE_READER_CACHE);
         self.materials.read_on_thread(levels)?;
         Ok(())
