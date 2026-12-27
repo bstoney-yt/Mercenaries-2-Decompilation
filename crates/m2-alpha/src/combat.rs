@@ -4592,8 +4592,13 @@ impl Combat {
                     .map(|(k, at, turn)| (k, at + turn * offset));
                 let hold = fx.hold.map(|k| k ^ u64::from(child));
                 let rand = self.random() + 0.5;
-                self.ignitors
+                let area = self
+                    .ignitors
                     .start(child, fire, fx.at + offset, owner, hold, rand);
+                // A script stops it by what it was started on and as.
+                if let (Some((on, _, _)), FxTemplate::Hash(h)) = (fx.owner, &fx.template) {
+                    area.from = Some((on, *h));
+                }
             }
         }
     }
@@ -4964,7 +4969,10 @@ impl Combat {
 
     /// The scripts take her thrown marker `guid` away (10 s after its smoke
     /// starts, or at once where the call is refused): the smoke started on
-    /// it, to be stopped.
+    /// it, to be stopped. In the 360 code the removal takes the smoke's
+    /// object, linked to the marker, along (0x82259B78, 0x82409E30); its
+    /// effect's record goes with it (0x82404390), and an effect gives off
+    /// only in a frame in which its record is there (0x8240ADF8).
     pub fn marker_gone(&mut self, guid: u32) -> Option<u32> {
         let i = self.thrown.iter().position(|t| t.guid == Some(guid))?;
         self.thrown.remove(i).smoking

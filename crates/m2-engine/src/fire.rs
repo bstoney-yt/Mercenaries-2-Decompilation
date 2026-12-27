@@ -164,6 +164,9 @@ pub struct FireArea {
     pub held: Option<(u64, f32)>,
     /// What it rides on and where on it (an effect started on a vehicle).
     pub owner: Option<(u64, Vec3)>,
+    /// The object a script started its effect on and that effect's name
+    /// hash, for [`FireAreas::stop`].
+    pub from: Option<(u64, u32)>,
 }
 
 /// The fires burning.
@@ -176,7 +179,8 @@ impl FireAreas {
     /// An object of fire template `t` (`template`) comes into being at
     /// `at` (`RuntimeIgnitor_Create`); held by source `hold`, only when
     /// that source isn't keeping one of this template already, which it
-    /// then moves to `at`. `rand` is a draw from 0 to 1 for its life.
+    /// then moves to `at`. `rand` is a draw from 0 to 1 for its life. The
+    /// fire, so started or moved.
     pub fn start(
         &mut self,
         template: u32,
@@ -185,16 +189,17 @@ impl FireAreas {
         owner: Option<(u64, Vec3)>,
         hold: Option<u64>,
         rand: f32,
-    ) {
+    ) -> &mut FireArea {
         if let Some(key) = hold
-            && let Some(a) = self
+            && let Some(i) = self
                 .areas
-                .iter_mut()
-                .find(|a| a.template == template && a.held.is_some_and(|(k, _)| k == key))
+                .iter()
+                .position(|a| a.template == template && a.held.is_some_and(|(k, _)| k == key))
         {
+            let a = &mut self.areas[i];
             a.at = at;
             a.held = Some((key, 0.0));
-            return;
+            return a;
         }
         if self.areas.len() >= MOST_AREAS {
             self.areas.remove(0);
@@ -209,7 +214,26 @@ impl FireAreas {
                 .map(|(d, var)| (d + (0.5 - rand) * 2.0 * var).max(0.0)),
             held: hold.map(|k| (k, 0.0)),
             owner,
+            from: None,
         });
+        let last = self.areas.len() - 1;
+        &mut self.areas[last]
+    }
+
+    /// The effect named `effect` that a script started on object `owner`
+    /// is stopped, or with none every one on it, the object being taken
+    /// away: its fires go at once, and those of what it links. In the 360
+    /// code `StopEmitter` (0x8222FD78) queues the effect's object for
+    /// removal, the removal takes what is linked to it along (0x82409E30),
+    /// and each one's ignitor goes with it (`RuntimeIgnitor_Remove`
+    /// 0x824048C0). How many went.
+    pub fn stop(&mut self, owner: u64, effect: Option<u32>) -> usize {
+        let before = self.areas.len();
+        self.areas.retain(|a| {
+            a.from
+                .is_none_or(|(o, e)| o != owner || effect.is_some_and(|x| x != e))
+        });
+        before - self.areas.len()
     }
 
     /// Runs on by `dt`: those whose life is up go (`RuntimeIgnitor_Remove`),
@@ -318,6 +342,7 @@ mod tests {
             left: None,
             held: None,
             owner: None,
+            from: None,
         };
         let bodies = [
             (1, Body::Human, Vec3::new(1.0, 0.0, 0.0)),

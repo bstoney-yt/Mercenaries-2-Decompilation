@@ -11042,7 +11042,10 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
                     .particles
                     .as_mut()
                     .map_or(0, |p| p.stop(owner, *effect));
-                eprintln!("emitter: {guid:#x} stops {effect:08x}: {stopped} running");
+                let fires = game.combat.ignitors.stop(owner, Some(*effect));
+                eprintln!(
+                    "emitter: {guid:#x} stops {effect:08x}: {stopped} running, {fires} burning"
+                );
             } else if let Some(((local, turn), (place, rotation))) =
                 game.scene.props.hardpoint(*guid, *hardpoint)
             {
@@ -11082,6 +11085,10 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
             {
                 p.stop(crate::combat::prop_owner(*guid), smoke);
             }
+            // So do the fires of the effects started on it.
+            game.combat
+                .ignitors
+                .stop(crate::combat::prop_owner(*guid), None);
             game.scene.people.priority.remove(guid);
             game.scene
                 .people
@@ -13611,6 +13618,80 @@ mod tests {
             assert_eq!(game.combat.thrown.len(), usize::from(!denied));
             obey(&mut game, &m, &mut fleet, &Command::Remove(77));
             assert!(game.combat.thrown.is_empty());
+        }
+    }
+
+    /// An effect that burns, started on a prop by a script (the oil rig
+    /// tower's flame, with a second fire linked to it), burns no more once
+    /// the script stops it or takes the prop away. Neither fire has an end
+    /// of its own. Another prop's burns on.
+    #[test]
+    fn a_stopped_emitters_fires_go_out() {
+        use crate::combat::{FxTemplate, GameFx, prop_owner};
+        let mut backend = m2_render::NullBackend::new();
+        let scene = crate::Scene::new(&mut backend).unwrap();
+        let mut game = Game::new(scene, crate::FlyCamera::looking_at(Vec3::ZERO, Vec3::Z));
+        let m = Mission::new(GameData::default(), "Mattias", [0.0; 3]).unwrap();
+        let mut fleet = Fleet::default();
+        let (flame, linked) = (0x8000_0001, 0x8000_0002);
+        let mut t = m2_engine::world::Templates::default();
+        t.names.insert(flame, "Tower Flame".into());
+        for id in [flame, linked] {
+            let ignitor = m2_engine::fire::Ignitor {
+                radius: 1.0,
+                least: 10.0,
+                most: 50.0,
+            };
+            t.fires.insert(
+                id,
+                m2_engine::fire::FireTemplate {
+                    ignitor,
+                    life: None,
+                },
+            );
+        }
+        t.links.insert(
+            flame,
+            vec![m2_engine::lights::Link {
+                child: linked,
+                offset: Vec3::Y,
+                turn: Quat::IDENTITY,
+            }],
+        );
+        let effect = m2_assets::name_hash("Tower Flame");
+        for by_removal in [false, true] {
+            game.combat.ignitors.areas.clear();
+            let asked = [77, 78].map(|guid| GameFx {
+                template: FxTemplate::Hash(effect),
+                at: Vec3::ZERO,
+                hold: None,
+                turn: None,
+                owner: Some((prop_owner(guid), Vec3::ZERO, Quat::IDENTITY)),
+                surface: None,
+            });
+            game.combat.start_fires(&asked, &t);
+            assert_eq!(game.combat.ignitors.areas.len(), 4);
+            let stop = |effect| Command::Emitter {
+                guid: 77,
+                hardpoint: 1,
+                effect,
+                on: false,
+            };
+            // Another effect's stop leaves them.
+            obey(&mut game, &m, &mut fleet, &stop(effect ^ 1));
+            assert_eq!(game.combat.ignitors.areas.len(), 4);
+            let c = if by_removal {
+                Command::Remove(77)
+            } else {
+                stop(effect)
+            };
+            obey(&mut game, &m, &mut fleet, &c);
+            let left = &game.combat.ignitors.areas;
+            assert_eq!(left.len(), 2, "by removal: {by_removal}");
+            assert!(
+                left.iter()
+                    .all(|a| a.from == Some((prop_owner(78), effect)))
+            );
         }
     }
 
