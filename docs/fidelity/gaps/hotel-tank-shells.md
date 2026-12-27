@@ -65,6 +65,42 @@ Inferred:
 - A building none of whose shapes stands on a part with health is worn whole,
   as before.
 
+## The layer taken down and put back
+
+Found in review: the damage held for the hotel's parts outlived the hotel, so
+one hidden and shown again was still damaged, and a quarter that had been
+brought down wore the whole with every further hit while passing for standing.
+
+| Claim | Level | Source |
+|---|---|---|
+| An object placed gets its template's `Health` in full, a new node table and new part state machines, unless it is flagged dead | Recovered code | 0x8222D850, called as the object's model is built (0x823FCB98) |
+| Damage to an object or to one of its parts marks its layer as changed | Recovered code | 0x823F8670, from 0x822889F8, 0x82289020 and 0x82289F40 |
+| `Pg.ReloadLayer` may keep a layer that is unmarked; a marked one is read again | Recovered code | 0x82335FC8, 0x82336170, 0x8230AD60 |
+| Reading a layer again places its objects anew | Inferred | the call that frees each object was not followed |
+
+Now `Props::hide` drops the parts' state machines with all they had under
+way, and `Destruction` forgets the damage to the parts and to the whole
+(`forget_taken_down`). A prop that was burning down is no longer burning when
+it is shown again: that part is inferred.
+
+**Does an `OilJob008` retry do this?** From the scripts, read and not run:
+
+- `OilJob008` has no Retry of its own. It is a job (`MrxTaskJobDestroySet`,
+  `MrxTaskJob`, `MrxTaskMission`); Retry belongs to `MrxTaskContract`.
+- Yes for a contract's Retry, or any save loaded, with the job under way. The
+  load starts the saved missions again (`WifMissionFlow.LoadSingleton`), the
+  job asks for the layers of each target not yet destroyed
+  (`MrxTaskJob.LoadAssets`), and `MrxLayerManager` sends
+  `Pg.ReloadLayer` for one that is in already. The hotel's layer is in from
+  the start of the game, so the job's first start does the same.
+- Also yes if the hotel fell since the retry save: its layer is marked for
+  removal, taken out before the load (`ProcessMarkedLayers`), and put back
+  from the save's list of layers.
+
+The port runs these scripts and answers a reload by hiding the layer's props
+and showing them in one go (`Command::Layer` in `m2-alpha` `mission.rs`), so
+the fault was within reach in play. It was reproduced by test, not in play.
+
 ## Still different
 
 - **Direct hits of her tank's shells** are dealt without the range dropoff
@@ -72,6 +108,10 @@ Inferred:
   changed here: it would change every tank fight.
 - The island's own placed buildings (no state layer) are still worn whole.
   So are state layer objects not labelled `Building`.
+- A state layer's `Building` that explodes (its template leaves a blast on
+  dying, `SpawnOnDeath`) is worn whole too, and so is one none of whose shapes
+  stands on a part with health. The 360 asks neither: what it wears by part is
+  any object with `NodeHealth` records (0x8222D850, 0x82289020).
 - The shell's linked explosion (`Bullet`, 300 to 40 over 15 m) is not dealt
   to the world. A `Building` takes nothing of it; a `PropFragile` part would.
 - Vehicles ramming a building do not damage its parts.
@@ -80,6 +120,10 @@ Inferred:
 - `SendDamage` from a slice is dealt only in a building a weapon has hit. If a
   script brings a slice of an untouched one down, its neighbours stay up: the
   two accounts of the nodes' health would count the fallen slice twice.
+- The scripts' own account of a building's parts (`node_tables` in
+  `m2_game::api`, what `Object.GetNodeHealth` reads) is not cleared when its
+  layer goes, so it can be out of date after a reload. Seen in the code while
+  fixing the reload above, not changed.
 - The rumble of a collapse is not played for a single slice.
 - The verb 0x03e481c0, which passes `DestroyMsg` on to linked objects
   (0x82230840), is not done.
@@ -111,6 +155,10 @@ destruct: Entity(<id>) part <node> takes 40 (100 of kind <key>): 0 of its 40 hea
 If a shell on the hotel gives no `destruct:` line, the part struck has no
 health in the PC data.
 
+For the reload: wear one corner of the hotel down, then load a save or fail
+and retry a contract while `OilJob008` is under way. The next shell on that
+corner should again read `560 of its 600 health left`.
+
 ## Tests
 
 By hand-made parts and state machines, no game data.
@@ -118,7 +166,9 @@ By hand-made parts and state machines, no game data.
 - `m2-alpha` `destruct.rs`, through the calls the game makes:
   `shells_on_one_slab_of_the_hotel_bring_it_all_down`,
   `the_hotels_death_takes_its_standing_parts`,
-  `a_shells_blast_at_the_hotel_breaks_its_sign_alone`
+  `a_shells_blast_at_the_hotel_breaks_its_sign_alone`,
+  `the_hotel_shown_again_takes_its_shells_from_the_start`,
+  `a_slab_fallen_before_the_reload_hurts_no_new_one`
 - `m2-alpha` `part_wear.rs`: `a_shell_wears_the_slice_it_strikes_until_it_falls`,
   `a_shells_blast_breaks_only_the_small_part_near_it`,
   `a_fallen_slice_brings_its_neighbour_and_the_whole_down`,

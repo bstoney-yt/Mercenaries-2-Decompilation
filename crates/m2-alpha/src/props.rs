@@ -264,6 +264,8 @@ pub struct Props {
     part_hurts: Vec<(u32, f32, u32)>,
     /// Their changes since last asked: (entity, change).
     part_changes: Vec<(u32, m2_engine::part_runner::Change)>,
+    /// Those taken down since [`take_taken_down`](Self::take_taken_down).
+    taken_down: HashSet<u32>,
     /// The step [`apply_states`](Self::apply_states) is on (one a call,
     /// a game step).
     steps: u32,
@@ -1081,13 +1083,23 @@ impl Props {
     }
 
     /// Takes down those of `entities` that are shown (their loose pieces
-    /// too).
+    /// too), with the state machines of their parts and all those had under
+    /// way: shown again, one stands as new. From the 360 code: an object
+    /// placed has its part machines made for it (0x8222D850).
     pub fn hide(&mut self, physics: &mut Physics, entities: impl IntoIterator<Item = u32>) {
         for e in entities {
             self.as_body.remove(&e);
             if self.shown.remove(&e).is_some() {
                 physics.remove_static(StaticKey::Entity(e));
                 self.changed();
+            }
+            self.taken_down.insert(e);
+            if self.part_runners.remove(&e).is_some() | self.kept_runners.remove(&e) {
+                self.part_hurts.retain(|h| h.0 != e);
+                self.part_changes.retain(|c| c.0 != e);
+                self.due_states.retain(|d| d.0 != e);
+                self.due_fx.retain(|d| d.0 != e);
+                self.due_sent.retain(|d| d.0 != e);
             }
             self.parts_down.remove(&e);
             self.swings.remove(&e);
@@ -1273,6 +1285,25 @@ impl Props {
             m.gpu.parts = Some(Arc::new(parts));
             m.gpu.part_states = Some(Arc::new(states));
         }
+    }
+
+    /// Tests: `entity` taken down and put up again as it was placed, as
+    /// its layer read afresh does ([`hide`](Self::hide),
+    /// [`show`](Self::show)).
+    #[cfg(test)]
+    pub(crate) fn reload_for_test(&mut self, physics: &mut Physics, db: &Templates, entity: u32) {
+        let p = &self.shown[&entity];
+        let o = ObjectPlacement {
+            entity,
+            model: p.model,
+            position: p.position,
+            rotation: p.rotation,
+            named: p.named,
+            fade: None,
+            template: p.template,
+        };
+        self.hide(physics, [entity]);
+        assert!(self.put_up(db, &o, false));
     }
 
     /// Tests: `entity` shown at `at` as a box 1 m across of 100 kg that
@@ -4149,6 +4180,17 @@ impl Props {
     /// hash). A building's slice coming down takes its neighbours with it.
     pub fn take_part_hurts(&mut self) -> Vec<(u32, f32, u32)> {
         std::mem::take(&mut self.part_hurts)
+    }
+
+    /// The props taken down ([`hide`](Self::hide)) since last asked, shown
+    /// again or not: what they had been worn down by went with them.
+    pub fn take_taken_down(&mut self) -> HashSet<u32> {
+        std::mem::take(&mut self.taken_down)
+    }
+
+    /// Whether `entity` was taken down since that was last asked.
+    pub fn was_taken_down(&self, entity: u32) -> bool {
+        self.taken_down.contains(&entity)
     }
 
     /// Whether `entity`'s parts take messages one at a time
