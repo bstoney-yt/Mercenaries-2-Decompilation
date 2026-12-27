@@ -41,6 +41,7 @@ use crate::tuning::{
 use crate::vehicle::VehicleSpec;
 use rapier3d::prelude as r;
 
+mod cargo_bed;
 mod winch_cable;
 pub use winch_cable::{CARGO_TILT, CableId, HALF_LINK, LINK_RADIUS, MIN_LINKS_TO_HOOK};
 
@@ -1825,6 +1826,30 @@ impl CollisionShape {
             source: None,
             leaves: None,
         }
+    }
+
+    /// Solid convex pieces, each the hull of its points (as a vehicle's
+    /// `PHY2` hull set is); `None` if none has a hull.
+    pub fn solids(pieces: &[Vec<Vec3>]) -> Option<Self> {
+        let hulls: Vec<_> = (pieces.iter())
+            .filter_map(|p| {
+                let points: Vec<_> = p.iter().map(|&v| vector(v)).collect();
+                r::SharedShape::convex_hull(&points)
+            })
+            .map(|hull| (r::Pose::IDENTITY, hull))
+            .collect();
+        if hulls.is_empty() {
+            return None;
+        }
+        let triangles = (hulls.iter())
+            .filter_map(|(_, h)| h.as_convex_polyhedron())
+            .map(|h| h.to_trimesh().1.len())
+            .sum();
+        Some(Self {
+            shape: r::SharedShape::compound(hulls),
+            triangles,
+            ..Self::cuboid(Vec3::ONE)
+        })
     }
 
     /// A triangle mesh; `None` if it has no valid triangle.
@@ -5866,6 +5891,7 @@ impl Physics {
         self.part("physics: turrets, boats, helis, ragdolls", mark);
         let mark = std::time::Instant::now();
         self.sweep_fast_movers(dt);
+        let riding = self.goods_riding();
         self.part("physics: fast movers swept", mark);
         let mark = std::time::Instant::now();
         // Only AI pilots' helicopters and their cables (the player's flies
@@ -5892,6 +5918,7 @@ impl Physics {
             },
             &(),
         );
+        self.hold_goods_out_of_beds(&riding);
         self.weigh_fakes_again(lightened);
         self.space_cables();
         self.part("physics: rapier step", mark);
@@ -6309,7 +6336,7 @@ impl Physics {
         let w = &mut self.world;
         self.sweeps.retain(|&h, _| w.bodies.get(h).is_some());
         for (h, b) in w.bodies.iter_mut() {
-            if !b.is_dynamic() {
+            if !b.is_dynamic() || self.cargo_bodies.contains(&h) {
                 continue;
             }
             let sweep = match self.sweeps.get_mut(&h) {
@@ -7050,7 +7077,9 @@ impl Physics {
 
     /// Puts vehicle `id`'s own collision, `shape` (its `PHY2`, model
     /// space), on it for the goods riding it to lie on ([`BED`]): a
-    /// pickup's bed floor and sides, which its hull's box doesn't have.
+    /// pickup's bed floor and sides, solid where its model has solid ones
+    /// ([`crate::vehicle::load_bed`]). No good crosses them
+    /// ([`hold_goods_out_of_beds`](Self::hold_goods_out_of_beds)).
     /// Nothing but goods meets it, and it adds nothing to the mass. Once a
     /// vehicle; false if it isn't placed.
     ///
@@ -7083,18 +7112,28 @@ impl Physics {
             } else {
                 bed.friction
             };
-            let collider = r::ColliderBuilder::new(shape.shape.clone())
-                .density(0.0)
-                .friction(friction)
-                .friction_combine_rule(r::CoefficientCombineRule::Min)
-                .restitution(bed.restitution)
-                .collision_groups(r::InteractionGroups::new(
-                    BED,
-                    CARGO,
-                    r::InteractionTestMode::And,
-                ));
+            // Solid pieces each as a collider of their own, as the chassis's
+            // are: Rapier sizes a body by its colliders' bounding spheres, so
+            // one round them all would change how an empty truck is swept.
+            let pieces = match shape.shape.as_compound() {
+                Some(all) => all.shapes().to_vec(),
+                None => vec![(r::Pose::IDENTITY, shape.shape.clone())],
+            };
             let chassis = v.controller.chassis;
-            insert_collider(&mut self.world, collider, Some(chassis));
+            for (at, piece) in pieces {
+                let collider = r::ColliderBuilder::new(piece)
+                    .position(at)
+                    .density(0.0)
+                    .friction(friction)
+                    .friction_combine_rule(r::CoefficientCombineRule::Min)
+                    .restitution(bed.restitution)
+                    .collision_groups(r::InteractionGroups::new(
+                        BED,
+                        CARGO,
+                        r::InteractionTestMode::And,
+                    ));
+                insert_collider(&mut self.world, collider, Some(chassis));
+            }
             // The bed is the 360 truck's own collision from the start, so
             // adding it here wakes nothing: Rapier wakes a body at the step
             // after a collider is added to it, and an asleep truck goes back
@@ -15988,18 +16027,18 @@ mod tests {
     }
 
     // The same at full speed, from three run-ups, as how many go is not
-    // steady (at 40 m none did when this was written): none is left asleep
-    // where it was loaded, and in some run some leave. The port's current
-    // behaviour, not a rule of the 360's, and no throw: most of those that
-    // leave pass through the bed's thin front wall (GAPS P10).
+    // steady: none is left asleep where it was loaded, some leave, and all of
+    // those over the bed's thin walls, not through them (GAPS P10 had most
+    // through: [`cargo_bed`]). No throw; a solid bed's figures are there.
     #[test]
     fn a_crash_at_full_speed_takes_some_goods_off_the_bed() {
-        let hits = loaded_truck_crashes(&[(100.0, 38.0), (100.0, 39.0), (100.0, 40.0)]);
+        let hits = loaded_truck_crashes(&[(100.0, 39.0), (100.0, 42.0), (100.0, 48.0)]);
         for hit in &hits {
             let at = hit.met_at.expect("it never touched the wall");
             assert!(at > 20.0, "not at full speed: {hit:?}");
             assert!(hit.jolt > 15.0, "not a hard crash: {hit:?}");
             assert!(hit.back > 30.0, "left behind: {hit:?}");
+            assert_eq!(hit.through, 0, "through the bed: {hit:?}");
         }
         assert!(hits.iter().any(|h| h.aboard < 6), "all stayed: {hits:?}");
     }

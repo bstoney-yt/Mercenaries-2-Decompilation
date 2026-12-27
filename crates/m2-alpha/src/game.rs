@@ -6505,15 +6505,20 @@ const CARGO_WAKE_LOG: u32 = 90;
 /// "HP_Truckbed")`).
 pub(crate) const BED_NODE: &str = "HP_Truckbed";
 
-/// Vehicle model `model`'s own collision, its `PHY2` shapes (model space):
+/// What goods on vehicle model `model` lie on: its solid pieces, or, without
+/// those, all its `PHY2` shapes as a hollow mesh (model space):
 /// a pickup's bed floor and sides, for the goods on it to lie on.
 fn bed_shape(
     source: &mut m2_engine::AssetSource<std::io::BufReader<std::fs::File>>,
     model: u32,
 ) -> Option<std::sync::Arc<m2_engine::CollisionShape>> {
     let data = source.model(model).ok()?;
-    let cpu = m2_engine::CpuModel::from_data(&data, 0).ok()?;
-    cpu.collision.map(std::sync::Arc::new)
+    let solid = (data.parse().ok()).and_then(|m| m2_engine::vehicle::load_bed(&m, &data.base));
+    let bed = match solid {
+        Some(bed) => bed,
+        None => m2_engine::CpuModel::from_data(&data, 0).ok()?.collision?,
+    };
+    Some(std::sync::Arc::new(bed))
 }
 
 /// The props within this of a scripts' vehicle's load bed are logged
