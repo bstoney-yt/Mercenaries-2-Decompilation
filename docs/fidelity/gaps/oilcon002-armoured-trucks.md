@@ -3,12 +3,48 @@
 Seen in the play test of 2026-12-24 (hostage part of the contract): the
 armoured trucks stood parked near each other, and only one had a yellow
 marker. The player remembers all three driving, with markers, while guessing
-which one holds the hostage. Found by reading the logs and the port's code;
-no game files were at hand. Changed 2026-12-25; not yet played.
+which one holds the hostage. First looked at from the logs and the port's
+code alone (changed 2026-12-25); then from the contract's script and the
+layer's data (2026-12-27), which corrected this note. Not yet played.
 
 Class: Functional bug. Priority: P2.
 
-## Markers: what the scripts ask for
+## What the original asks for
+
+From the contract's script (vz_e11703e1; line numbers are of the listing in
+the research folder) and the 360 disc's layer data.
+
+| Step | Script | In the port |
+|---|---|---|
+| The trucks' layers come in | `LoadVansLayer`, 358 | works (seen in the log) |
+| 2 s later one of the **four** trucks is picked at random as the hostage's | `StartVansMoving`, 379 | works |
+| The posts blink while the search starts | `NetSafeStartHack`, 1204 | the blips show; their pulsing does not (see "Left as it is") |
+| 12 s into the search **all four trucks are blipped at once**, for 10 s: orange (255, 200, 0), size 8, kept on the minimap's rim, fading in and out | `HackVans`, 1299 | **was lost; now works** |
+| Then one truck at random each second, up for 0.9 s, till 40 s | `HackRand`, 1322 | **was lost; now works** |
+| Then every such blip goes and the one picked truck gets the objective's marker | `StartHijackObjective`, 496 | works: the one marker that was seen |
+| The trucks drive | **no script call**: the layer's own `AiPatrol` | taken since 2026-12-25, not yet seen in play |
+
+**Why the blips were lost.** The script calls the minimap widget itself
+(`Minimap:AddObjectiveWithGuid`, `:DeleteObjective`). The widget hands that
+to its native (`_GuiInternal.MinimapAddObjective`, 0x82320DF0), which puts
+the blip on the radar (Recovered code: 0x82388580). In the port the
+contracts' widgets draw nothing, and a blip reaches the drawn radar only by
+the copy the HUD's interface sends for co-op
+(`Net.SendEvent_AddRadarObjective`). These calls send none. The log lines
+below are the script's calls, not blips that were drawn.
+
+**Now** (`m2-game` `minimap_calls.rs`): what a script adds to the widget
+itself goes on the drawn radar, and the widget's `DeleteObjective`,
+`AnimateObjectiveSize` and `AnimateObjectiveAlpha` (0x82321168, 0x823213F0)
+act on such blips, and on no others. Of the scripts only this one adds blips
+so. Run with the original's scripts, without the game around them: none of
+the four trucks was on the radar before; now all four are from 12 s, one at a
+time from 22 s, none at 41 s.
+
+So "all marked while guessing, one marked after" is what the original does.
+All four are marked together for 10 s, not for the whole search.
+
+## The first look, from the log
 
 Read from the mission log of that session (what the game's own script
 printed and called), so this is seen, not guessed:
@@ -19,7 +55,7 @@ printed and called), so this is seen, not guessed:
   truck a second**, 19 times, in an order that looks random, each time under
   a new name (the truck and a number: 4, 14, 24 ... 184).
 - At t = 2293.5 it marks **one** truck, Target04, as the objective. That is
-  the yellow marker that was seen. No marker for the others is asked for.
+  the yellow marker that was seen.
 
 | Truck | Numbers it was blipped with |
 |---|---|
@@ -28,10 +64,6 @@ printed and called), so this is seen, not guessed:
 | Target03 0xd4ecf | 104, 184 |
 | Target04 0xd4ed0 | 14, 24, 124, 134, 154 |
 
-So one marker on the minimap after the guessing is what the scripts ask for.
-Whether several trucks' blips should be up at once during it depends on how
-long the script leaves each up, which the log did not say.
-
 **"Set before its object exists": not the cause.** The trucks' models were
 read later, as the player came near, but the scripts' world had the trucks
 from the moment their layer came in, 24 s before the first blip: the script
@@ -39,18 +71,15 @@ found each by name, which the port answers only for objects of a layer that is
 in. A blip or marker goes where that object is, drawn or not, and one on an
 object that isn't there at all is kept and shows once it is
 (`m2-alpha` `mission.rs` `radar_views`, `marker_views`). That already held; a
-test now pins it. Why the blips were not noticed is **Unknown**. She had just
-had the third post delivered, near [2088, 1784], and Target04 stood near
-[2558, 1164], some 780 m off. A blip out of the minimap's range is kept on its
-rim only when the script asks for that (Recovered code: 0x823879D0,
-0x82389090), and the log did not say whether it did.
+test now pins it. The blips were not seen because they were never on
+the drawn radar (above).
 
 ## Driving
 
-- **Original:** what orders these trucks have is **Unknown** without the
-  game's files. No script command for any of them is in the log, so if they
-  drive, the order is most likely in their layer (Inferred; a script call the
-  log does not show is not ruled out). A mind takes its patrol from the
+- **Original:** the contract's script gives the trucks' drivers no order to
+  drive. Recovered data: each truck has an `AiPatrol` of its own in
+  `vz_state_oilcon002_objectives`, and two riders, one of them the driver
+  (table below). A mind takes its patrol from the
   `AiPatrol` store (Recovered code: 0x83652584, `Goals_SetPatrol` 0x822D0AD0,
   [ai-vehicle-following.md](../ai-vehicle-following.md)) and drives it with
   `MindPathMove` (0x822B4538). Recovered data: placed vehicles do carry
@@ -64,9 +93,22 @@ rim only when the script asks for that (Recovered code: 0x823879D0,
   its `Haste`, while a driver is aboard (`world.rs` `VehiclePatrol`,
   `m2-alpha` `traffic.rs`). It is still put out by the layers or the scripts,
   once.
-- **Not shown:** that the four trucks carry an `AiPatrol`. If they do not,
-  this does not move them, and the fault is still open. **No fix is claimed
-  for the trucks until a play or the check below shows it.**
+- **Not shown:** the trucks driving in play. The data is what the code
+  above takes, and tests on made-up data drive such a truck, but nobody has
+  watched these four since.
+
+| Truck | Path entity | Points | Length | Gap between its ends | Truck to path |
+|---|---|---|---|---|---|
+| Target01 0xd4ecd | 0xd4ec9 | 169 | 4.0 km | 10.8 m | 5.0 m |
+| Target02 0xd4ece | 0xd4eca | 137 | 2.8 km | 7.5 m | 3.7 m |
+| Target03 0xd4ecf | 0xd4ecb | 166 | 4.5 km | 7.2 m | 2.7 m |
+| Target04 0xd4ed0 | 0xd4ecc | 107 | 3.0 km | 10.9 m | 14.0 m |
+
+Each `Haste` is 0.175, which the port makes 8.75 m/s. The gaps are inside
+the port's 20 m for a closed path, so each goes round and round. The trucks'
+`HibernationControl` distance is 425 m, so the original has them awake from
+510 m off (1.2 times that) and nearer. The port's `drive` has no such limit;
+whether that shows for these trucks was not looked into.
 
 Inferred: a land vehicle's record is used as a boat's is. The port's own, as
 for its other patrols: a path whose ends are apart is driven once and the
@@ -87,11 +129,28 @@ This reaches every contract with such a vehicle, not OilCon002 alone.
 With an install:
 
 ```text
-cargo run --release -p m2-engine --example stateboats -- "<install dir>" vz_state_oilcon002_objectives02
+cargo run --release -p m2-engine --example stateboats -- "<install dir>" vz_state_oilcon002_objectives
 ```
 
 The `land` lines list the layer's trucks, each with its path entity, points
-and `Haste`, or `-` when it has no patrol.
+and `Haste`, or `-` when it has no patrol. (`..._objectives02` holds only
+paths and places.) It reads the PC's archives only; the figures above were
+read from the 360's, so the PC's are not compared.
+
+## Left as it is
+
+Found on the way. Each reaches other contracts, so none was changed here:
+
+- Blips the HUD's interface adds with `bDontNetSync` set (the ones objects
+  such as tanks, helicopters and AA guns ask for) send no co-op copy, so they
+  never reach the drawn radar.
+- `Hud.Radar:AnimateObjectiveSize`, `...Alpha` and `...Sonar` on the
+  interface's blips do nothing in play: the scripts' interface takes the
+  place of the port's `Hud.Radar`, and its widget calls lead nowhere.
+  `hud-markers.md`, `lua-natives.md` and `coverage.md` count these
+  animations as served; that holds only where the scripts' HUD is not loaded.
+- Two scripts take an interface blip off with `Minimap:DeleteObjective`
+  (vz_b2cec5f5 "Reporter", vz_19e7552d "Enter office"); it stays up.
 
 ## What the log says now
 
@@ -104,10 +163,10 @@ and `Haste`, or `-` when it has no patrol.
 
 ## Play check
 
-Reach the hostage part (three listening posts delivered). While the line
-about the trucks plays, watch the minimap for a blip jumping from truck to
-truck, then for one marker staying. Go to the trucks: all four should be
-driving. Send the log either way.
+Reach the hostage part (three listening posts delivered). During the search,
+watch the minimap: from about 12 s four orange blips together for 10 s, then
+one jumping from truck to truck, then one marker staying. Blips of far trucks
+sit on the rim. Go to the trucks: all four should be driving. Send the log either way.
 
 ## Not looked into
 
@@ -116,6 +175,11 @@ Whether the parked trucks are why is not known.
 
 ## Tests
 
+- `a_script_blips_several_trucks_at_once_and_takes_them_off`,
+  `what_a_call_leaves_out_takes_the_widgets_defaults`,
+  `a_blip_added_again_keeps_its_animation`,
+  `the_interfaces_blips_are_left_as_they_were`,
+  `with_no_minimap_class_nothing_is_followed` (`m2-game` `minimap_calls.rs`)
 - `a_placed_trucks_own_patrol_is_its_order` (`m2-engine` `world.rs`)
 - `a_placed_truck_drives_its_own_patrol_while_it_has_a_driver`,
   `a_placed_trucks_patrol_is_no_spawner`,

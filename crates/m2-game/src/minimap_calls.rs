@@ -1,0 +1,317 @@
+//! Blips a script puts on the minimap itself, not through the HUD's
+//! interface: `Minimap:AddObjectiveWithGuid(...)`.
+//!
+//! From the scripts (no executable read): the HUD's manager
+//! (`MrxGuiManager`, vz_73962eb2 line 108) keeps the player's `Minimap`
+//! widget as the global of that name, and `MrxGuiBase`'s `MinimapWidget`
+//! hands the widget's calls to the engine's natives. OilCon002
+//! (vz_e11703e1) is the one script that adds blips this way: its
+//! `HackVans` puts one on each of the four armoured trucks at once and
+//! `HackRand` one on a truck at random, over and over.
+//!
+//! From the 360 code: the native (`_GuiInternal.MinimapAddObjective`,
+//! 0x82320DF0) puts the blip straight on the radar (0x82388580). Here the
+//! contracts run in a Lua state of their own whose widgets draw nothing:
+//! what the HUD's interface adds reaches the radar by the copy it sends for
+//! co-op (`Net.SendEvent_AddRadarObjective`), and these calls send none, so
+//! they were lost. [`FOLLOW_MINIMAP`] passes them on.
+//!
+//! Only the blips put up this way ([`Blip::direct`]) are taken off and
+//! animated by it. The interface's own blips stay as they were: that their
+//! animations, and those kept from the network copy (`bDontNetSync`), do
+//! not reach the radar is a gap of its own
+//! (docs/fidelity/gaps/oilcon002-armoured-trucks.md).
+
+use mlua::{Lua, MultiValue, Table, Value};
+
+use crate::api::Shared;
+use crate::events::as_guid;
+use crate::hud::{Blip, NO_ICON, blip_name, number};
+use crate::radar_anim::{AlphaAnim, SizeAnim};
+use crate::script::safe_function;
+
+/// Follows the minimap widget's own calls, each before the widget has
+/// it. Run before the scripts make their widgets. As the widget's
+/// `AddObjectiveWithGuid` does, one whose object is no guid is dropped.
+pub const FOLLOW_MINIMAP: &str = r#"
+local gui = rawget(_G, "MrxGuiBase")
+local widget = type(gui) == "table" and rawget(gui, "MinimapWidget")
+if type(widget) ~= "table" or rawget(widget, "__m2_followed") then return end
+rawset(widget, "__m2_followed", true)
+local function follow(name, tell)
+    local own = widget[name]
+    if type(own) ~= "function" then return end
+    widget[name] = function(self, ...)
+        tell(...)
+        return own(self, ...)
+    end
+end
+follow("AddObjectiveWithGuid", function(name, guid, ...)
+    if type(guid) == "userdata" then __m2_minimap.Add(name, guid, ...) end
+end)
+follow("DeleteObjective", __m2_minimap.Remove)
+follow("AnimateObjectiveSize", __m2_minimap.AnimateSize)
+follow("AnimateObjectiveAlpha", __m2_minimap.AnimateAlpha)
+"#;
+
+/// Installs what [`FOLLOW_MINIMAP`] calls, as the global `__m2_minimap`.
+pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
+    let table: Table = lua.create_table()?;
+    let add = |name: &str, f: fn(&mut crate::hud::Hud, &[Value])| -> mlua::Result<()> {
+        let w = std::rc::Rc::clone(world);
+        table.set(
+            name,
+            safe_function(lua, move |_, args| {
+                let args: Vec<Value> = args.into_iter().collect();
+                f(&mut w.borrow_mut().hud, &args);
+                Ok(MultiValue::new())
+            })?,
+        )
+    };
+    // (name, guid, x, y, z, r, g, b, width, height, texture, sticky,
+    // rotate, oriented, sort order). The place and the colour left out are
+    // the widget's (0, 2, 0 and 255, 255, 0), the size the native's
+    // (3 each, 0x820C7A20); the sort order's is the port's own (its one
+    // caller always gives one).
+    add("Add", |hud, a| {
+        let Some(name) = name_of(a) else { return };
+        let f = |i: usize, default: f32| float(a, i).unwrap_or(default);
+        let c = |i: usize, default: f32| f(i, default).clamp(0.0, 255.0) as u8;
+        let on = |i: usize| matches!(a.get(i), Some(Value::Boolean(true)));
+        // One already there by this name is written over and keeps its
+        // animations (0x82388580).
+        let anims = match hud.radar.remove(&name) {
+            Some(old) if old.direct => old.anims,
+            _ => Default::default(),
+        };
+        hud.radar.insert(
+            name,
+            Blip {
+                target: a.get(1).and_then(as_guid),
+                offset: [f(2, 0.0), f(3, 2.0), f(4, 0.0)],
+                colour: [c(5, 255.0), c(6, 255.0), c(7, 0.0)],
+                icon: NO_ICON,
+                sticky: on(11),
+                sort: (f(14, 5.0) as i64).clamp(1, 7),
+                texture: text(a.get(10)),
+                size: [f(8, 3.0), f(9, 3.0)],
+                rotate: on(12),
+                oriented: on(13),
+                alpha: 255,
+                anims,
+                direct: true,
+            },
+        );
+    })?;
+    add("Remove", |hud, a| {
+        if let Some(name) = name_of(a)
+            && hud.radar.get(&name).is_some_and(|b| b.direct)
+        {
+            hud.radar.remove(&name);
+        }
+    })?;
+    // (name, duration, least width and height, most width and height, one
+    // way, the speeds): nothing without the first five (0x82321168); the
+    // speeds are the widget's 10 unless given.
+    add("AnimateSize", |hud, a| {
+        let f = |i: usize| float(a, i);
+        let (Some(left), Some(min_w), Some(min_h), Some(max_w), Some(max_h)) =
+            (f(1), f(2), f(3), f(4), f(5))
+        else {
+            return;
+        };
+        if let Some(b) = direct(hud, a) {
+            b.anims.remove("size", &mut b.size, &mut b.alpha);
+            b.anims.size = Some(SizeAnim {
+                left,
+                min: [min_w, min_h],
+                max: [max_w, max_h],
+                speed: [f(7).unwrap_or(10.0), f(8).unwrap_or(10.0)],
+                one_way: matches!(a.get(6), Some(Value::Boolean(true))),
+                original: b.size,
+            });
+        }
+    })?;
+    // (name, duration, least, most, one way, speed): nothing without the
+    // first three (0x823213F0); the speed is the widget's 0.5 unless given.
+    add("AnimateAlpha", |hud, a| {
+        let f = |i: usize| float(a, i);
+        let (Some(left), Some(min), Some(max)) = (f(1), f(2), f(3)) else {
+            return;
+        };
+        if let Some(b) = direct(hud, a) {
+            b.anims.remove("alpha", &mut b.size, &mut b.alpha);
+            b.anims.alpha = Some(AlphaAnim {
+                left,
+                min,
+                max,
+                speed: f(5).unwrap_or(0.5),
+                one_way: matches!(a.get(4), Some(Value::Boolean(true))),
+                value: f32::from(b.alpha) / 255.0,
+                original: b.alpha,
+            });
+        }
+    })?;
+    lua.globals().raw_set("__m2_minimap", table)
+}
+
+/// The blip a call names, if a script put it up itself.
+fn direct<'a>(hud: &'a mut crate::hud::Hud, a: &[Value]) -> Option<&'a mut Blip> {
+    hud.radar.get_mut(&name_of(a)?).filter(|b| b.direct)
+}
+
+fn name_of(a: &[Value]) -> Option<String> {
+    blip_name(a.first())
+}
+
+fn float(a: &[Value], i: usize) -> Option<f32> {
+    number(a.get(i)).map(|n| n as f32)
+}
+
+fn text(v: Option<&Value>) -> Option<String> {
+    match v {
+        Some(Value::String(s)) => Some(s.to_string_lossy()).filter(|s| !s.is_empty()),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::events::guid_value;
+    use crate::mission::{GameData, Mission};
+
+    /// A made-up widget class and HUD interface, shaped as the scripts'
+    /// are: the interface calls the widget, and a blip's network copy
+    /// follows unless told not to.
+    const GUI: &str = r#"
+        MrxGuiBase = { MinimapWidget = {} }
+        local W = MrxGuiBase.MinimapWidget
+        W.__index = W
+        seen = {}
+        for _, name in ipairs({ "AddObjective", "AddObjectiveWithGuid", "DeleteObjective",
+            "AnimateObjectiveSize", "AnimateObjectiveAlpha" }) do
+            W[name] = function(self, blip) table.insert(seen, name .. " " .. tostring(blip)) end
+        end
+    "#;
+
+    /// A contract state with the widget made after the calls are followed.
+    fn contract() -> Mission {
+        let mut m = Mission::new(GameData::default(), "Mattias", [0.0; 3]).unwrap();
+        m.run(GUI, "gui").unwrap();
+        m.run(super::FOLLOW_MINIMAP, "follow").unwrap();
+        // Twice is as once.
+        m.run(super::FOLLOW_MINIMAP, "follow").unwrap();
+        m.run(
+            "Minimap = setmetatable({}, MrxGuiBase.MinimapWidget)",
+            "hud",
+        )
+        .unwrap();
+        for i in 1..=3 {
+            let g = guid_value(0x70 + i);
+            m.lua().globals().set(format!("truck{i}"), g).unwrap();
+        }
+        m
+    }
+
+    fn names(m: &Mission) -> Vec<String> {
+        m.world().borrow().hud.radar.keys().cloned().collect()
+    }
+
+    #[test]
+    fn a_script_blips_several_trucks_at_once_and_takes_them_off() {
+        let mut m = contract();
+        m.run(
+            r#"for i, g in ipairs({ truck1, truck2, truck3 }) do
+                Minimap:AddObjectiveWithGuid("van" .. i, g, 0, 0, 0, 255, 200, 0,
+                    7, 6, "made_up_icon", true, nil, nil, 6)
+                Minimap:AnimateObjectiveAlpha("van" .. i, 30, 0.1, 0.5, false, 4)
+            end"#,
+            "blips",
+        )
+        .unwrap();
+        assert_eq!(names(&m), ["van1", "van2", "van3"]);
+        {
+            let w = m.world().borrow();
+            let b = &w.hud.radar["van2"];
+            assert_eq!(b.target, Some(0x72));
+            assert_eq!((b.offset, b.colour), ([0.0; 3], [255, 200, 0]));
+            assert_eq!((b.size, b.sort), ([7.0, 6.0], 6));
+            assert_eq!(b.texture.as_deref(), Some("made_up_icon"));
+            assert!(b.sticky && !b.rotate && !b.oriented);
+        }
+        // Each fades between its limits.
+        m.tick(0.25);
+        let alpha = m.world().borrow().hud.radar["van3"].alpha;
+        assert_eq!(alpha, 127);
+        m.run(r#"Minimap:DeleteObjective("van1")"#, "off").unwrap();
+        assert_eq!(names(&m), ["van2", "van3"]);
+        // The widget still had every call, once.
+        let seen: usize = m.lua().load("return #seen").eval().unwrap();
+        assert_eq!(seen, 7);
+    }
+
+    #[test]
+    fn what_a_call_leaves_out_takes_the_widgets_defaults() {
+        let mut m = contract();
+        m.run(
+            r#"Minimap:AddObjectiveWithGuid("post", truck1)
+               Minimap:AddObjectiveWithGuid("no object", nil)
+               Minimap:AddObjectiveWithGuid("no guid", 0x71)
+               Minimap:AnimateObjectiveSize("post", 60, 2, 2, 10, 10)
+               -- Without its limits: nothing.
+               Minimap:AnimateObjectiveAlpha("post", 60)"#,
+            "blips",
+        )
+        .unwrap();
+        assert_eq!(names(&m), ["post"]);
+        let w = m.world().borrow();
+        let b = &w.hud.radar["post"];
+        assert_eq!((b.offset, b.size), ([0.0, 2.0, 0.0], [3.0, 3.0]));
+        assert_eq!((b.colour, b.texture.clone()), ([255, 255, 0], None));
+        assert_eq!(b.anims.size.unwrap().speed, [10.0, 10.0]);
+        assert!(b.anims.alpha.is_none() && !b.sticky);
+    }
+
+    #[test]
+    fn a_blip_added_again_keeps_its_animation() {
+        let mut m = contract();
+        m.run(
+            r#"Minimap:AddObjectiveWithGuid("van", truck1)
+               Minimap:AnimateObjectiveAlpha("van", 30, 0, 1)
+               Minimap:AddObjectiveWithGuid("van", truck2)"#,
+            "blips",
+        )
+        .unwrap();
+        let w = m.world().borrow();
+        let b = &w.hud.radar["van"];
+        assert_eq!(b.target, Some(0x72));
+        assert_eq!(b.anims.alpha.unwrap().speed, 0.5);
+    }
+
+    // The rest of the radar is as before: what the interface puts up is
+    // neither taken off nor animated by the widget's calls, nor doubled.
+    #[test]
+    fn the_interfaces_blips_are_left_as_they_were() {
+        let mut m = contract();
+        m.run(
+            r#"Minimap:AddObjective("quiet", 0, 0, 0)
+               Net.SendEvent_AddRadarObjective("objective", 0, 2, 0, 255, 200, 0, 8, 8, 2,
+                   truck1, true, false, false, 5)
+               Minimap:AnimateObjectiveSize("objective", 2, 2, 2, 6, 6)
+               Minimap:AnimateObjectiveAlpha("objective", 2, 0, 1)
+               Minimap:DeleteObjective("objective")"#,
+            "blips",
+        )
+        .unwrap();
+        assert_eq!(names(&m), ["objective"]);
+        let w = m.world().borrow();
+        assert!(w.hud.radar["objective"].anims.is_empty());
+    }
+
+    // The scripts' HUD is not always there (no such class): nothing breaks.
+    #[test]
+    fn with_no_minimap_class_nothing_is_followed() {
+        let mut m = Mission::new(GameData::default(), "Mattias", [0.0; 3]).unwrap();
+        m.run(super::FOLLOW_MINIMAP, "follow").unwrap();
+    }
+}

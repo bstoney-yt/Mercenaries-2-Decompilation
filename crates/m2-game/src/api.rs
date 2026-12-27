@@ -7927,6 +7927,7 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
         })?,
     )?;
     crate::hud::install(lua, world)?;
+    crate::minimap_calls::install(lua, world)?;
     crate::layers::install(lua, world)?;
     // Last, so the port's own versions (`Debug.Printf`) stay.
     crate::script_noops::install(lua)?;
