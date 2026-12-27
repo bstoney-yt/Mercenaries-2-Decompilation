@@ -63,6 +63,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             continue;
         }
         for level in 0..4u8 {
+            // One colour stands in for its mips there.
+            if tex.solid_at(usize::from(level)).is_some() {
+                continue;
+            }
             // The largest mip held at the level: the first in its tiers.
             let first = (usize::from(level)..4)
                 .filter_map(|t| info.tier_masks.get(t).copied())

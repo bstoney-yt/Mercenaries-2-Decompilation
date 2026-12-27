@@ -30,7 +30,8 @@
 //! filtering with no mips, 0x80 anisotropic with no mips, otherwise linear
 //! with linear mips (0x40: nearest mip); 0x02, 0x04 and 0x08 clamp u, v
 //! and w; 0x10 is passed to a device state for one format only; and the
-//! bias goes into the fetch constant as is.
+//! bias goes into the fetch constant as is. 0x10 and 0x20 also choose what
+//! stands in for a texture at the coarsest level ([`Texture::solid_at`]).
 //!
 //! # Streamed mips
 //!
@@ -56,6 +57,10 @@ use crate::ucfx::{Ucfx, UcfxError};
 
 /// Length of the `INFO` section.
 pub const INFO_LEN: usize = 0x22;
+/// `INFO` 0x08: a normal map ([`Texture::solid_at`]).
+pub const FLAG_NORMAL: u16 = 0x10;
+/// `INFO` 0x08: a specular map ([`Texture::solid_at`]).
+pub const FLAG_SPECULAR: u16 = 0x20;
 /// Section holding the header.
 pub const INFO: [u8; 4] = *b"INFO";
 /// Section holding pixel data.
@@ -457,6 +462,34 @@ impl<'a> Texture<'a> {
         Ok(mips)
     }
 
+    /// The one colour (RGBA8) the 360 draws in place of this texture at
+    /// quality `level`; `None` when it draws the texture's own mips. From
+    /// the 360 code (the loader 0x82202EC8, and `UiTexture_DropMips`
+    /// 0x822034D8 on the way down): at level 3, a 2D texture whose resident
+    /// mips don't start at its full size asks `SolidTexture_Get` 0x822047F0
+    /// for a shared solid one. That has a flat normal for a normal map
+    /// ([`FLAG_NORMAL`], looked at first), black for a specular map
+    /// ([`FLAG_SPECULAR`]) and nothing for any other. A normal's alpha is
+    /// 0.5 in DXT3 and DXT5, which keep x there, and 1 in the rest.
+    ///
+    /// Left out: the 360 gives no solid to a texture whose resident size is
+    /// over a limit (0x82B7CDDC) whose value has not been read.
+    pub fn solid_at(&self, level: usize) -> Option<[u8; 4]> {
+        let whole = self.info.tier_masks[RESIDENT_TIER] & 1 != 0;
+        if level != RESIDENT_TIER || whole || self.info.kind != TextureKind::Texture2d {
+            return None;
+        }
+        if self.info.flags & FLAG_NORMAL != 0 {
+            let alpha = match self.info.format {
+                PixelFormat::Dxt3 | PixelFormat::Dxt5 => 128,
+                _ => 255,
+            };
+            Some([128, 128, 255, alpha])
+        } else {
+            (self.info.flags & FLAG_SPECULAR != 0).then_some([0; 4])
+        }
+    }
+
     /// Splits a whole chain from [`Texture::assemble`] into mips.
     pub fn chain_mips<'c>(&self, chain: &'c [u8]) -> Result<Vec<Mip<'c>>, TextureError> {
         let all = mask_below(self.info.mip_count);
@@ -628,6 +661,41 @@ mod tests {
         assert_eq!(info.mip_size(3), Ok((8, 4)));
         assert_eq!(info.mip_len(3), Ok(16));
         assert!(info.mip_size(4).is_err());
+    }
+
+    /// At level 3 a normal or specular map without its full size is one
+    /// colour; at a finer level, whole, or unflagged it is its own mips.
+    #[test]
+    fn the_coarsest_level_of_a_shading_map_is_solid() {
+        let mut h = Header::dxt1(16, 16, 3);
+        h.tiers = [0, 1, 6, 0];
+        let bytes = asset(&h, &[]);
+        let mut t = Texture::parse(&bytes).unwrap();
+        let mut at = |flags, format, level| {
+            (t.info.flags, t.info.format) = (flags, format);
+            t.solid_at(level)
+        };
+        use PixelFormat::{Dxt1, Dxt3, Dxt5};
+        assert_eq!(at(0x20, Dxt1, 3), Some([0; 4]));
+        assert_eq!(at(0x20, Dxt5, 3), Some([0; 4]));
+        assert_eq!(at(0x10, Dxt1, 3), Some([128, 128, 255, 255]));
+        assert_eq!(at(0x10, Dxt3, 3), Some([128, 128, 255, 128]));
+        assert_eq!(at(0x10, Dxt5, 3), Some([128, 128, 255, 128]));
+        // Both flags: the normal map's is looked at first.
+        assert_eq!(at(0x30, Dxt1, 3), Some([128, 128, 255, 255]));
+        // Neither (0x80 is the sampler's), or a finer level.
+        assert_eq!(at(0x80, Dxt1, 3), None);
+        for level in 0..3 {
+            assert_eq!(at(0x20, Dxt1, level), None);
+        }
+        // Some resident mips, but not the largest: solid still.
+        h.tiers = [0, 0, 1, 6];
+        let bytes = asset(&h, &[0; 40]);
+        assert_eq!(Texture::parse(&bytes).unwrap().solid_at(3), Some([0; 4]));
+        // Resident whole: its own.
+        h.tiers = [0, 0, 0, 7];
+        let bytes = asset(&h, &[0; 168]);
+        assert_eq!(Texture::parse(&bytes).unwrap().solid_at(3), None);
     }
 
     #[test]

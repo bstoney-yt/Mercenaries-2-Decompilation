@@ -164,7 +164,11 @@ fn insert_collider(
 /// And a vehicle's bumper shapes ([`VehicleSpec::bumpers`]) meet no
 /// terrain and no building ([`collision_layers::BUMPER_LAYER`]), only the
 /// fixed models that are props.
+///
+/// And two cars that met head on, level, push each other level
+/// ([`Physics::watch_head_ons`]; fitted to measured hits).
 struct HavokFriction<'a> {
+    head_ons: &'a HeadOns,
     off_ragdoll: &'a HashMap<r::ColliderHandle, Arc<[(u32, u32)]>>,
     keys: &'a HashMap<r::ColliderHandle, StaticKey>,
     links: &'a [r::ColliderHandle],
@@ -232,6 +236,15 @@ impl r::PhysicsHooks for HavokFriction<'_> {
         } else {
             None
         };
+        // Two cars that met head on: the way from the first's to the
+        // second's, and up from the ground they stand on.
+        let head_on = (context.rigid_body1.zip(context.rigid_body2))
+            .filter(|&(x, y)| self.head_ons.meet(x, y, HeadOn::Level))
+            .and_then(|(x, y)| {
+                let (x, y) = (context.bodies.get(x)?, context.bodies.get(y)?);
+                let way = vec3(y.center_of_mass() - x.center_of_mass());
+                Some((way, up_from_ground(top_of(x), top_of(y))))
+            });
         if let Some(m) = context.rigid_mut() {
             if let Some((side, least)) = link_side
                 && m.normal.y * side <= least
@@ -246,6 +259,9 @@ impl r::PhysicsHooks for HavokFriction<'_> {
                 return;
             }
             *m.friction = mixed;
+            if let Some(way) = head_on.and_then(|(way, up)| level_push(vec3(*m.normal), way, up)) {
+                *m.normal = vector(way);
+            }
         }
     }
 }
@@ -2778,6 +2794,10 @@ struct VehicleBody {
     /// Where its front wheels point now, radians (left positive): they
     /// swing towards where the driver steers as its `handling` says.
     steering: f32,
+    /// Where they are drawn pointing, which follows that
+    /// ([`Handling::steer_drawn`](crate::tuning::Handling::steer_drawn)).
+    /// Only drawn: nothing drives by it.
+    steering_drawn: f32,
     /// Wrecked: nothing drives it any more.
     wrecked: bool,
     /// A car or motorbike (the game's `_CarPhysicsV2`): its hull's
@@ -3621,6 +3641,90 @@ const FAKE_STILL: f32 = 0.25;
 /// touches (0x820C77A4, stored by 0x8219B1F8; 1.0 on the car's side). From
 /// the 360 code; that it scales inverse mass is inferred.
 pub const CAR_MASS_CHANGE: f32 = 2.0;
+
+/// Two cars that meet closing faster than this (m/s, across the ground)
+/// are left to the solver, which can throw one ([`Physics::watch_head_ons`]).
+/// In the original (Xenia, 2026-12-26) no level car was thrown up to 37 m/s
+/// and one was in every hit from 45. Between them is unknown; the middle is
+/// invented.
+const HEAD_ON_THROWS: f32 = 41.0;
+/// Both must move faster than this too (m/s, across the ground), so that a
+/// car running into a standing or slow one is left as it was. Invented.
+const HEAD_ON_MOVING: f32 = 5.0;
+/// The cosine between their ways must be under this too: within 45 degrees of
+/// straight at each other. One that runs into another from behind or in the
+/// side is left as it was. Invented.
+const HEAD_ON_OPPOSED: f32 = -std::f32::consts::FRAC_1_SQRT_2;
+/// And that between their up axes over this: within 5 degrees. In the
+/// original, jeeps that met with one nose 8 and 16 degrees up were thrown at
+/// 36 m/s (Xenia, 2026-12-26); between level and 8 the limit is invented.
+const HEAD_ON_LEVEL: f32 = 0.996_194_7;
+/// How far apart (m, centre to centre) two cars have parted, and how near
+/// they are looked at: past any two cars' lengths. Invented.
+const HEAD_ON_REACH: f32 = 12.0;
+/// The least upward share of a car's own up for the ground to be taken from
+/// it ([`up_from_ground`]): 45 degrees. Invented.
+const GROUND_LEAN: f32 = std::f32::consts::FRAC_1_SQRT_2;
+/// The most (m) two cars' centres of mass may differ in height for their push
+/// to be levelled: past it one is on top of the other. Invented.
+const HEAD_ON_LEVEL_WITHIN: f32 = 1.0;
+
+/// How two cars meet head on ([`Physics::watch_head_ons`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HeadOn {
+    /// Level and under [`HEAD_ON_THROWS`]: they push each other level.
+    Level,
+    /// At [`HEAD_ON_THROWS`] or over: left to the solver.
+    Fast,
+}
+
+/// The pairs of cars meeting head on ([`Physics::watch_head_ons`]).
+#[derive(Default)]
+struct HeadOns {
+    /// By chassis body, both ways round: how, and whether they have met.
+    pairs: HashMap<(r::RigidBodyHandle, r::RigidBodyHandle), (HeadOn, bool)>,
+    /// Without the rule and [`hulls_around_wheels`], for a test to compare
+    /// with.
+    #[cfg(test)]
+    off: bool,
+}
+
+impl HeadOns {
+    fn meet(&self, a: r::RigidBodyHandle, b: r::RigidBodyHandle, how: HeadOn) -> bool {
+        self.pairs.get(&(a, b)).is_some_and(|&(h, _)| h == how)
+    }
+}
+
+/// A body's own up axis, in the world.
+fn top_of(b: &r::RigidBody) -> Vec3 {
+    Quat::from_array(b.position().rotation.to_array()) * Vec3::Y
+}
+
+/// Up from the ground two cars stand on: midway between their own ups `a`
+/// and `b`, so a hit on a hill is levelled along the hill; the world's up if
+/// either leans past [`GROUND_LEAN`]. Invented.
+fn up_from_ground(a: Vec3, b: Vec3) -> Vec3 {
+    if a.y.min(b.y) < GROUND_LEAN {
+        return Vec3::Y;
+    }
+    (a + b).normalize()
+}
+
+/// The way two cars that met head on push each other: `normal` (from the
+/// first to the second) with its part along `up` taken out, or the level
+/// way from the first to the second (`apart`, their centres of mass) where
+/// `normal` is mostly along `up`. `None` leaves it as it is: one car is on
+/// top of the other. Invented ([`Physics::watch_head_ons`]).
+fn level_push(normal: Vec3, apart: Vec3, up: Vec3) -> Option<Vec3> {
+    let over = apart.dot(up).abs();
+    let across = apart.reject_from_normalized(up);
+    if over >= HEAD_ON_LEVEL_WITHIN || across.length() <= over {
+        return None;
+    }
+    let level = normal.reject_from_normalized(up);
+    let way = if level.length() < 0.5 { across } else { level };
+    Some(way.normalize())
+}
 
 /// The collision group of a model's leaves ([`CollisionShape::leaves`]):
 /// sensors that only a path search's queries and AI sight lines see.
@@ -5001,6 +5105,45 @@ fn ground<'a>() -> r::QueryFilter<'a> {
     ))
 }
 
+/// The hulls of other vehicles (bodies that are `vehicle`) that the start of
+/// one of `car`'s wheel rays is inside. Its wheels don't stand on them.
+///
+/// From the 360 code: a wheel's ray (0x8219F2D0) is cast against other cars
+/// too (its layer 26 meets their 8, 9 and 11, table 0x82164A58), but the cast
+/// against a convex hull (0x8260B550) only takes a side the ray comes in by,
+/// so one that starts inside doesn't hit. Rapier's gives a hit at 0 m, which
+/// pressed the spring right up: cars that had driven into each other's sides
+/// were pushed 2 to 3 m off the ground.
+///
+/// Approximated: a hull around one wheel's start is left out for all of the
+/// car's wheels, as Rapier casts them with one filter. Invented: two cars that
+/// met head on too fast for the level push ([`HeadOn::Fast`]) still stand on
+/// each other so. The original threw a car in every such hit and the port's
+/// solver only in some, fewer without this push.
+fn hulls_around_wheels(
+    w: &r::PhysicsWorld,
+    car: &DynamicRayCastVehicleController,
+    vehicle: impl Fn(r::RigidBodyHandle) -> bool,
+) -> Vec<r::ColliderHandle> {
+    let Some(pose) = w.bodies.get(car.chassis).map(|b| *b.position()) else {
+        return Vec::new();
+    };
+    let theirs = |_: r::ColliderHandle, c: &r::Collider| c.parent().is_some_and(&vehicle);
+    let queries = w.broad_phase.as_query_pipeline(
+        w.narrow_phase.query_dispatcher(),
+        &w.bodies,
+        &w.colliders,
+        ground().exclude_rigid_body(car.chassis).predicate(&theirs),
+    );
+    let starts = (car.wheels().iter()).map(|x| pose * x.chassis_connection_point_cs);
+    let mut around: Vec<_> = starts
+        .flat_map(|at| queries.intersect_point(at))
+        .map(|(h, _)| h)
+        .collect();
+    around.dedup();
+    around
+}
+
 /// Shortest bone a ragdoll gives a limb, metres (fingers and face bones
 /// are shorter and ride along).
 const RAGDOLL_BONE: (f32, f32) = (0.07, 0.7);
@@ -5133,6 +5276,8 @@ pub struct Physics {
     /// Those of fake physics props riding as goods
     /// ([`Physics::set_cargo_fake`]).
     fake_goods: HashSet<r::RigidBodyHandle>,
+    /// The cars meeting head on.
+    head_ons: HeadOns,
     /// The wheels' easing, one for the whole game ([`ease_axles`]): unset
     /// until the first wheeled vehicle drives.
     wheel_ease: Option<f32>,
@@ -5281,6 +5426,7 @@ impl Physics {
         Self {
             world,
             statics: HashMap::new(),
+            head_ons: HeadOns::default(),
             wheel_ease: None,
             keys: HashMap::new(),
             surfaces: HashMap::new(),
@@ -5771,6 +5917,15 @@ impl Physics {
         self.time += dt;
         let now = self.time;
         let w = &mut self.world;
+        let chassis: Vec<r::RigidBodyHandle> = (self.vehicles.iter().flatten())
+            .map(|v| v.controller.chassis)
+            .collect();
+        #[cfg(test)]
+        let chassis = if self.head_ons.off {
+            Vec::new()
+        } else {
+            chassis
+        };
         for v in self.vehicles.iter_mut().flatten() {
             v.before = w
                 .bodies
@@ -5821,7 +5976,14 @@ impl Physics {
                 let still = rest.step(vec3(b.center_of_mass()), now);
                 rest_hand_off(b, still);
             }
-            let filter = ground().exclude_rigid_body(v.controller.chassis);
+            let me = v.controller.chassis;
+            let around = hulls_around_wheels(w, &v.controller, |b| {
+                chassis.contains(&b) && !self.head_ons.meet(me, b, HeadOn::Fast)
+            });
+            let outside = |h: r::ColliderHandle, _: &r::Collider| !around.contains(&h);
+            let filter = ground()
+                .exclude_rigid_body(v.controller.chassis)
+                .predicate(&outside);
             let queries = w.broad_phase.as_query_pipeline_mut(
                 w.narrow_phase.query_dispatcher(),
                 &mut w.bodies,
@@ -5906,9 +6068,11 @@ impl Physics {
             .flat_map(|b| b.colliders().iter().copied())
             .collect();
         self.lighten_goods();
+        self.watch_head_ons();
         let lightened = self.lighten_fakes(dt);
         self.world.step_with_events(
             &HavokFriction {
+                head_ons: &self.head_ons,
                 off_ragdoll: &self.off_ragdoll,
                 keys: &self.keys,
                 links: &links,
@@ -6171,6 +6335,86 @@ impl Physics {
                 b.apply_torque_impulse(vector(turn), false);
             }
         }
+    }
+
+    /// Finds the cars about to meet head on. Until they part
+    /// ([`HEAD_ON_REACH`]) those that met level push each other level
+    /// ([`level_push`]).
+    ///
+    /// Approximated, from hits measured in the original (Xenia, 2026-12-26,
+    /// docs/fidelity/gaps/head-on-crashes.md): two cars level on four wheels
+    /// at contact rose at most 0.8 m up to 37 m/s closing but once (2.4 m at
+    /// 25), throttle held or not. Here the shortest way out of a sloped hull
+    /// is up once the hulls are some 0.4 m into each other, which threw one 19 m
+    /// at 35 m/s. (What lifted cars that drove on into each other afterwards
+    /// was their wheels: [`hulls_around_wheels`].)
+    ///
+    /// Left to the solver as they were: faster hits ([`HEAD_ON_THROWS`], marked
+    /// so that their wheels are left alone too) and cars nose-up, which are
+    /// thrown in the original too; and cars with a wheel off the ground, and
+    /// rams of standing or slow cars, from behind and in the side, which weren't
+    /// measured. How the original's Havok comes to this is not read, so the
+    /// rule itself is invented.
+    fn watch_head_ons(&mut self) {
+        #[cfg(test)]
+        if self.head_ons.off {
+            return;
+        }
+        let was = std::mem::take(&mut self.head_ons.pairs);
+        let across = |b: &r::RigidBody| vec3(b.linvel()).with_y(0.0);
+        let cars: Vec<(&r::RigidBody, &VehicleBody)> = (self.vehicles.iter().flatten())
+            .filter(|v| v.car_hull && !v.tracked && !v.held)
+            .filter_map(|v| Some((self.world.bodies.get(v.controller.chassis)?, v)))
+            .collect();
+        let stands = |v: &VehicleBody| {
+            (v.controller.wheels().iter()).all(|w| w.raycast_info().is_in_contact)
+        };
+        for (i, &(a, va)) in cars.iter().enumerate() {
+            for &(b, vb) in &cars[i + 1..] {
+                let apart = vec3(b.center_of_mass() - a.center_of_mass());
+                if apart.length() > HEAD_ON_REACH {
+                    continue;
+                }
+                let (ha, hb) = (va.controller.chassis, vb.controller.chassis);
+                let known = was.get(&(ha, hb)).copied();
+                let how = if self.bodies_touch(a, hb) {
+                    known.map(|(how, _)| (how, true))
+                } else if let Some((how, true)) = known {
+                    Some((how, true))
+                } else {
+                    let (x, y) = (across(a), across(b));
+                    let opposed = x.length().min(y.length()) > HEAD_ON_MOVING
+                        && x.dot(y) < HEAD_ON_OPPOSED * x.length() * y.length();
+                    let level = top_of(a).dot(top_of(b)) > HEAD_ON_LEVEL;
+                    if !opposed {
+                        None
+                    } else if (x - y).length() >= HEAD_ON_THROWS {
+                        Some((HeadOn::Fast, false))
+                    } else {
+                        (level && stands(va) && stands(vb)).then_some((HeadOn::Level, false))
+                    }
+                };
+                if let Some(how) = how {
+                    self.head_ons.pairs.insert((ha, hb), how);
+                    self.head_ons.pairs.insert((hb, ha), how);
+                }
+            }
+        }
+    }
+
+    /// Whether any of `a`'s colliders touched one of `b`'s in the last step.
+    fn bodies_touch(&self, a: &r::RigidBody, b: r::RigidBodyHandle) -> bool {
+        a.colliders().iter().any(|&c| {
+            (self.world.narrow_phase.contact_pairs_with(c)).any(|pair| {
+                let other = if pair.collider1 == c {
+                    pair.collider2
+                } else {
+                    pair.collider1
+                };
+                pair.has_any_active_contact()
+                    && self.world.colliders.get(other).and_then(|o| o.parent()) == Some(b)
+            })
+        })
     }
 
     /// The fake props that may meet a real body this step weigh, for the
@@ -8218,6 +8462,7 @@ impl Physics {
             backing: false,
             handling: own.handling,
             steering: 0.0,
+            steering_drawn: 0.0,
             wreck: spec.wreck.clone(),
             wrecked: false,
             car_hull,
@@ -8523,6 +8768,16 @@ impl Physics {
                 dt,
             )
         };
+        if !v.tracked {
+            v.steering_drawn = v.handling.unwrap_or(Handling::DEFAULT).steer_drawn(
+                v.steering_drawn,
+                v.steering,
+                fast,
+                open,
+                pressed,
+                dt,
+            );
+        }
         let steer = v.steering;
         let tracked = v
             .tracked
@@ -9080,6 +9335,18 @@ impl Physics {
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    /// [`vehicle_wheels`](Self::vehicle_wheels), but with its front wheels
+    /// at the angle the 360 draws them at
+    /// ([`Handling::steer_drawn`](crate::tuning::Handling::steer_drawn)).
+    pub fn vehicle_wheels_drawn(&self, id: VehicleId) -> Vec<(f32, f32)> {
+        let Some(v) = self.vehicles.get(id.0).and_then(Option::as_ref) else {
+            return Vec::new();
+        };
+        (v.controller.wheels().iter().zip(&v.steers))
+            .map(|(w, &front)| (if front { v.steering_drawn } else { 0.0 }, w.rotation))
+            .collect()
     }
 
     /// How far each of a vehicle's springs is compressed from its rest
@@ -12693,6 +12960,8 @@ pub fn solved_walk(walk: Vec3, walls: &[Vec3]) -> Vec3 {
 
 #[cfg(test)]
 mod delivery_tests;
+#[cfg(test)]
+mod head_on_tests;
 
 #[cfg(test)]
 mod tests {

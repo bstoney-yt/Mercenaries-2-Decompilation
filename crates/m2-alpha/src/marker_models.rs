@@ -22,7 +22,9 @@
 //! - `Marker.AddDisc` (`_MarkerAddDisc`, 8231B410 into 823817E0) draws
 //!   `global_locationmarker` (`0xF84AEB3C`, a unit disc: radius 1, 1 m
 //!   high) at its target's place (or its point) lifted by its lift,
-//!   scaled by its radius; its arguments are `(target, radius, r, g, b,
+//!   scaled by its radius but always 1 m high: the update puts its top node
+//!   (`0x08D14BA6`, which the top rim is skinned to) at 1 over the radius
+//!   (82382794..823827F4); its arguments are `(target, radius, r, g, b,
 //!   lift)` with radius 1, colour 255 each and lift 0 where left out, the
 //!   colour over 255 (0x820CB628) as the others'.
 //! - `Marker.Add` draws `global_objectivemarker` (`0x40FF196A`) at its
@@ -46,17 +48,25 @@
 //! ([`m2_render::SurfaceOverride::display_blend`], #1757,
 //! `docs/fidelity/gaps/objective-circle-opacity.md`).
 //!
+//! A disc's one material (`0xD99125AE`, in the 360's `vz.wad`) is blended by
+//! alpha and two-sided (flags 0x11, read at 8256DD60, set at 8256D998), with
+//! one texture for its colour and its glow: a beam here
+//! ([`MaterialDesc::beam`]), which blends on display values with or without
+//! the above.
+//!
+//! # How a disc fades
+//!
+//! With its texture's alpha: nearly solid at the ground, nearly clear at the
+//! top. And with distance: whole to 50 m, gone at 60 m ([`MarkerModel::fade`]).
+//!
 //! # Not established
 //!
 //! - How the colour is applied in the game's shaders: here it multiplies
 //!   the surface's colour ([`m2_render::DrawCall::tint`]), inferred.
-//! - Whether the models fade with distance as the icon markers do (the
-//!   records carry 200 m and 300 m as `Marker.Add`'s icons do): they are
-//!   drawn at any distance here.
-//! - A disc's scale: its one scale is the radius, applied to its height as
-//!   well here (the model's top and bottom nodes are left where they are);
-//!   and whether it follows its target (the 360 takes the target's place
-//!   when it is called; here it follows, as a pin does).
+//! - Whether the models but the disc fade with distance: they are drawn at
+//!   any distance here.
+//! - A disc stays where its target stood when it was called (its record
+//!   names nothing to follow, 823817E0); here it follows, as a pin does.
 //! - A pin's lift by its target's height: the scripts' world here has no
 //!   bounds for its objects, so the pin stands its offset over the
 //!   target's place only.
@@ -77,6 +87,16 @@ pub const DISC_MODEL: u32 = 0xF84A_EB3C;
 /// A tripwire model's end nodes: the one 1 m to the model's -x side and
 /// the one 1 m to its +x side.
 pub const TRIPWIRE_ENDS: [u32; 2] = [0xAB81_4FE1, 0x98EF_01C8];
+/// A disc model's top node, 1 m up: its upper rim hangs from it.
+pub const DISC_TOP: u32 = 0x08D1_4BA6;
+/// How high a disc stands whatever its radius, metres (0x820BAEE8).
+const DISC_HEIGHT: f32 = 1.0;
+/// Where a disc starts to fade, metres from the view (0x820B7FB8), and how
+/// much further on it is gone (0x820BAEEC): what every renderable starts
+/// with (0x821BFE10), which the marker update leaves as they are.
+const DISC_FADE: (f32, f32) = (50.0, 10.0);
+/// The least fade a model is drawn at (0x820B7A44, in 0x821C4498).
+const LEAST_FADE: f32 = 0.0001;
 /// The turn a marker without a yaw takes (radians about the vertical).
 const QUARTER_TURN: f32 = std::f32::consts::FRAC_PI_2;
 
@@ -108,14 +128,47 @@ impl MarkerModel {
         [r, g, b, 1.0]
     }
 
+    /// How much of it shows from `view` (world to view), 0..1; `None`
+    /// where it is not drawn. Only a disc fades: 1 to 50 m, 0 from 60 m,
+    /// evenly between, by the view depth of the nearest corner of its
+    /// model's box (0x821C0960 with the model's flag 0x80, which the disc's
+    /// 0xA90 has; the depth 0x821C7878).
+    pub fn fade(&self, view: &Mat4) -> Option<f32> {
+        if self.model != DISC_MODEL {
+            return Some(1.0);
+        }
+        // The box of the model as stored: its top node's move is not in it.
+        let to_view = *view * self.world();
+        let depth = (0..8)
+            .map(|i| {
+                let side = |bit: u32| if i & bit != 0 { 1.0 } else { -1.0 };
+                let up = if i & 2 != 0 { 1.0 } else { 0.0 };
+                // The camera looks down view-space -z.
+                -to_view.transform_point3(Vec3::new(side(1), up, side(4))).z
+            })
+            .fold(f32::MAX, f32::min);
+        let (start, range) = DISC_FADE;
+        let fade = (1.0 - (depth - start) / range).clamp(0.0, 1.0);
+        (fade >= LEAST_FADE).then_some(fade)
+    }
+
+    /// Whether some of its nodes are moved ([`node_moves`](Self::node_moves)).
+    pub fn moves_nodes(&self) -> bool {
+        self.width.is_some() || self.model == DISC_MODEL
+    }
+
     /// The model-space move of each of the model's nodes (by their name
     /// hashes, in order): a tripwire's ends out to half its width either
-    /// side; nothing for any other node or marker.
+    /// side, a disc's top to where its scale leaves it 1 m up; nothing for
+    /// any other node or marker.
     pub fn node_moves(&self, nodes: &[u32]) -> Vec<Vec3> {
         let out = self.width.map_or(0.0, |w| w * 0.5 - 1.0);
         nodes
             .iter()
             .map(|&h| match h {
+                DISC_TOP if self.model == DISC_MODEL && self.scale > 0.0 => {
+                    Vec3::Y * (DISC_HEIGHT / self.scale - 1.0)
+                }
                 _ if self.width.is_none() => Vec3::ZERO,
                 h if h == TRIPWIRE_ENDS[0] => Vec3::new(-out, 0.0, 0.0),
                 h if h == TRIPWIRE_ENDS[1] => Vec3::new(out, 0.0, 0.0),
@@ -150,9 +203,14 @@ impl DrawnLog {
             return None;
         }
         let [r, g, b, a] = m.tint();
+        let fades = if m.model == DISC_MODEL {
+            "1 m high, fades out from 50 to 60 m"
+        } else {
+            "no fade by distance"
+        };
         Some(format!(
             "marker drawn: model {:08x} at {:.1}, colour {r:.2} {g:.2} {b:.2}, alpha {a:.2}, \
-             scale {:.2}, depth tested, no fade by distance or time, {}",
+             scale {:.2}, depth tested, {fades}, {}",
             m.model,
             m.at,
             m.scale,
@@ -281,6 +339,7 @@ mod tests {
                 linear: false,
                 lod_bias: 0.0,
                 flags: 0,
+                solid: false,
             }),
         )];
         cpu
@@ -311,6 +370,7 @@ mod tests {
         let line = log.drawn(&disc([255, 255, 0], 4.0)).unwrap();
         for part in [
             "model f84aeb3c at [1.0, 2.0, 3.0], colour 1.00 1.00 0.00, alpha 1.00, scale 4.00",
+            "1 m high, fades out from 50 to 60 m",
             "material 00001234: PgDiffFP",
             "flags 0001 (two-sided false)",
             "base alpha 0 top row, 150 middle, 150 bottom, 200 most, opacity 0.4",
@@ -384,11 +444,71 @@ mod tests {
         assert!((rim.with_y(0.0).distance(centre.with_y(0.0)) - 4.0).abs() < 1e-4);
         assert!((rim.y - centre.y).abs() < 1e-5);
         assert_eq!(disc.tint(), [0.0, 1.0, 0.0, 1.0]);
-        assert!(
-            disc.node_moves(&[DISC_MODEL])
-                .iter()
-                .all(|m| *m == Vec3::ZERO)
-        );
+        assert!(disc.moves_nodes());
+    }
+
+    /// Whatever its radius a disc stands 1 m high, as the 360's: an
+    /// OilCon002 delivery ring is 10 m in radius, a person's half a metre.
+    /// Its foot and its width stay.
+    #[test]
+    fn a_disc_stands_a_metre_high_whatever_its_radius() {
+        for radius in [0.5, 1.0, 10.0, 15.0] {
+            let disc = disc([255, 200, 0], radius);
+            // The root, the top and the bottom node.
+            let moves = disc.node_moves(&[DISC_MODEL, DISC_TOP, 0xAF88_ED71]);
+            assert_eq!((moves[0], moves[2]), (Vec3::ZERO, Vec3::ZERO));
+            let rim = |p: Vec3, moved: Vec3| disc.world().transform_point3(p + moved) - disc.at;
+            let top = rim(Vec3::new(1.0, 1.0, 0.0), moves[1]);
+            let foot = rim(Vec3::X, moves[2]);
+            assert!((top.y - 1.0).abs() < 1e-5, "{radius}: {top}");
+            assert!(foot.y.abs() < 1e-5, "{radius}: {foot}");
+            for p in [top, foot] {
+                let out = p.with_y(0.0).length();
+                assert!((out - radius).abs() < 1e-4, "{radius}: {p}");
+            }
+        }
+        // No other marker's node of that name moves.
+        let pin = MarkerModel {
+            model: PIN_MODEL,
+            ..disc([255; 3], 4.0)
+        };
+        assert!(!pin.moves_nodes());
+        assert_eq!(pin.node_moves(&[DISC_TOP]), vec![Vec3::ZERO]);
+    }
+
+    /// A disc is whole to 50 m, half there at 55 and gone at 60, measured to
+    /// its near side; no other marker fades.
+    #[test]
+    fn a_disc_fades_out_from_fifty_to_sixty_metres() {
+        // Looking along -z from the origin, the disc's near side `d` off.
+        let at = |d: f32, radius: f32| MarkerModel {
+            at: Vec3::new(0.0, 0.0, -d - radius),
+            ..disc([255, 200, 0], radius)
+        };
+        let seen = |m: MarkerModel| m.fade(&Mat4::IDENTITY);
+        for radius in [0.5, 10.0] {
+            for (d, want) in [
+                (5.0, 1.0),
+                (49.9, 1.0),
+                (52.5, 0.75),
+                (55.0, 0.5),
+                (59.0, 0.1),
+            ] {
+                let got = seen(at(d, radius)).unwrap();
+                assert!((got - want).abs() < 1e-3, "{radius} at {d}: {got}");
+            }
+            assert_eq!(seen(at(60.1, radius)), None);
+            assert_eq!(seen(at(500.0, radius)), None);
+        }
+        // Stood in, and behind the camera, it is not faded.
+        assert_eq!(seen(at(-10.0, 10.0)), Some(1.0));
+        for model in [PIN_MODEL, TRIPWIRE_MODEL] {
+            let other = MarkerModel {
+                model,
+                ..at(500.0, 1.0)
+            };
+            assert_eq!(seen(other), Some(1.0));
+        }
     }
 
     #[test]
