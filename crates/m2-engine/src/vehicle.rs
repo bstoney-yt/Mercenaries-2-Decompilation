@@ -646,6 +646,24 @@ fn chassis_shapes(
         )
 }
 
+/// What the goods on vehicle `model` (resident asset `base`) lie on and are
+/// walled in by: its intact chassis body's vehicle hull set, solid pieces as
+/// the 360 builds that body from them (0x8216A290, which keeps the shapes
+/// outside the set aside, 0x8216BC08). `None` for one without a hull set.
+///
+/// Inferred: that goods meet the same pieces as everything else does. The
+/// records hold no other collision for a bed.
+pub fn load_bed(model: &Model<'_>, base: &[u8]) -> Option<crate::CollisionShape> {
+    let (shapes, hull, material) = chassis_shapes(model, base);
+    if !hull {
+        return None;
+    }
+    let pieces: Vec<Vec<Vec3>> = shapes.into_iter().map(|(points, _)| points).collect();
+    let mut bed = crate::CollisionShape::solids(&pieces)?;
+    bed.material = material;
+    Some(bed)
+}
+
 /// How a person meets `model`'s chassis body's shapes built as a boat's
 /// ([`Walk`]), in [`chassis_shapes`]' order.
 fn chassis_walk(model: &Model<'_>, base: &[u8]) -> Walk {
