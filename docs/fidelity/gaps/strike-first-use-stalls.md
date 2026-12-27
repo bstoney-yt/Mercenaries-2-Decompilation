@@ -1,10 +1,14 @@
 # What an air strike builds on first use (#1759)
 
-Follows [city-frame-rate.md](city-frame-rate.md). One stall inside the frame
-was shown by measurement and moved to before play. The player's stutters
-during bombing were **not reproduced**, so this is not known to be their
-cause: it can only happen where the graphics driver has not built the
-pipelines before.
+Follows [city-frame-rate.md](city-frame-rate.md). One piece of work was
+shown to be done by the draw (a test) and to be costly (single calls timed
+outside the game), and was moved to before play. No frame was timed: that it
+stalled one by as much is **Inferred**.
+
+The player's stutters during bombing were **not reproduced**, and this is
+unlikely to explain them. It comes once, with the first smoke or glow of any
+kind (a shot, dust, a fire), usually well before an air strike, and it is
+slow only where the graphics driver has not built the pipelines before.
 
 1. **Original**: the particle renderer gets its shaders as it is made, not
    at the first particle: the effects manager's load (`EffectsMgr_Load`
@@ -19,7 +23,9 @@ pipelines before.
    unless a list from an earlier run named it (`warmup.rs`). A first run has
    no list, so its first smoke and its first glow (fire, flashes, sparks)
    were built inside the frame that drew them.
-3. **Difference**: a stall on that frame. Measured, below.
+3. **Difference**: the frame that first draws smoke, and the one that first
+   draws glow, wait for the build. The builds are measured below; their cost
+   inside a frame is **Inferred**.
 4. **Likely cause of the reported stutters**: **Unknown**.
 5. **Evidence**: the timings below.
 6. **Correction**: the particles' two draw pipelines (each with its glow
@@ -28,7 +34,7 @@ pipelines before.
    frame, in a window under the start or loading screens. The time is spent
    there instead, so a first run may load that much longer. What is drawn is
    the same.
-7. **Verification**: `a_first_runs_first_explosion_builds_no_pipeline` draws
+7. **Verification**: `a_first_runs_first_smoke_and_glow_build_no_pipeline` draws
    one smoke and one glow particle on the GPU with no list (before: the two
    draws built 4 pipelines; after: 0; skipped where there is no GPU), and
    `the_particles_pipelines_are_built_ahead_with_or_without_a_list`.
@@ -51,12 +57,48 @@ Building the particles' pipelines, milliseconds:
 
 One first time for each card: the driver keeps what it built, so it can't be
 repeated as it was. Six more builds with a made-up vertex layout, each new to
-that card, took 12 to 110 (smoke) and 6 to 72 (glow): the first time is the
-slow one, and how slow varies.
+that card, took 12 to 110 (smoke) and 6 to 72 (glow). So a build new to the
+driver took anywhere from 12 to 1,956 ms (smoke) and 6 to 758 (glow). The
+1,956 is the least like play: nothing had been built before it, where a game
+has usually built its models' pipelines first. The 1,273 came after a
+model's, so a slow one is still possible then.
+
+## Against the mapped notes
+
+[coverage.md](../../coverage.md) has no row for building pipelines or loading
+shaders. Its rows for what a strike does, and where the port differs in when
+the work is done:
+
+- **Explosions and destruction** (ported): damage lands in the same step as
+  the blast's rays, where the 360 waits one, so the port has more to do in
+  that step.
+- **Economy, shops, support, strikes** (partial): what is left there (fuses,
+  the flyby's speed and path) is not load on the frame.
+- **Renderer effects** (ported): what is left there (ramp alpha, emitters on
+  meshes) is not about when shaders are made ready.
+- **World streaming** (ported): models are read ahead or on other threads;
+  see below for their upload.
+
+A blast's marks also differ, and are left as they are. On the 360
+`Explosion_GroundMarks` (0x82292AE8) has two branches
+([vfx.md](../vfx.md#decals)): it cuts the explosion's own decal into the
+object under it (`Decal_Project` 0x821E59A8), or it lays three marks
+(0x821D2E60). The port does neither: `make_decals` (`game.rs`) cuts only
+window spawners' decals. Two things in the notes don't agree with that code:
+
+- `vfx.md` calls the three "ground marks". Their height is taken from the
+  water (`Water_HeightAt` 0x821D15A0), and 0x821D2E60 reads the water
+  surface's height and is otherwise called only by a vehicle check
+  (0x82188660). That they are rings on water is **Inferred**.
+- `m2-engine` `decals.rs` says no explosion function cuts a decal. The caller,
+  0x82292E30, also runs the blast's rays and damage (0x82292778, 0x82291B88),
+  so it is one. The same file records that in Xenia a grenade left the decal
+  lists empty. Which holds in play is **Unknown**.
 
 ## Looked at and left
 
-- **Decals' pipeline**: 5 to 9 ms, and a blast makes no decal here.
+- **Decals' pipeline**: 5 to 9 ms, and in the port no blast draws a decal
+  (the 360 differs, above).
 - **Collision meshes built in the step.** A prop that loses some of its parts
   gets a new mesh of the rest (`ModelParts::collision`), and one that is not
   a building gets its own split on first use (`Physics::add_static_as`).

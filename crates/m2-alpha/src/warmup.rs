@@ -22,18 +22,19 @@
 //! game's models bring, known only once they load: those it builds as
 //! before and leaves in the list for the next. The particles' are the
 //! port's own and always the same, so they are built ahead on every run,
-//! list or not ([`ahead`]): the first explosion may draw the first glow,
-//! and where the driver had never built it that took 0.6 to 0.8 s (the
-//! first smoke 1.3 to 2.0 s) inside the frame
-//! (`docs/fidelity/gaps/strike-first-use-stalls.md`).
+//! list or not ([`ahead`]). Timed as single calls outside the game, a
+//! build new to the driver took 12 to 1,956 ms for smoke and 6 to 758 ms
+//! for glow; no frame was timed, so what one cost the frame that first
+//! drew smoke or glow (a shot's or dust's as well as a blast's) is
+//! inferred (`docs/fidelity/gaps/strike-first-use-stalls.md`).
 //!
 //! Provenance: port-side and invented throughout. The 360 ships its
 //! shaders precompiled and builds nothing at draw time; this changes when
-//! the port's pipelines are built, never what is drawn. That the
-//! particles' are ready before play is as the 360 has it: its effects
-//! manager's load makes the particle renderer, which asks for its shaders
-//! there and then (from the 360 code: 0x821D89C8 -> 0x821E2F00 ->
-//! 0x821E3AC8).
+//! the port's pipelines are built, never what is drawn. From the
+//! 360 code: its effects manager's load makes the particle renderer,
+//! which asks for its shaders there and then, not at the first particle
+//! (0x821D89C8 -> 0x821E2F00 -> 0x821E3AC8). Inferred: that this load
+//! runs before play (its caller is not traced).
 //! `--pipeline-warm-check` ([`verdict`]) is the check: no pipeline built
 //! by a draw once the scripts have given her the controls, whatever is on
 //! screen, nor once a loading screen has closed with the screen down.

@@ -75,7 +75,7 @@ const TOPOLOGY: Topology = Topology::TriangleList;
 
 /// The pipelines every particle draw needs, one for each of [`BLENDS`]:
 /// the port's own vertices, so known before any of the game's files are
-/// read ([`crate::warmup`] builds them ahead of the first explosion).
+/// read ([`crate::warmup`] builds them ahead of the first draw).
 pub fn pipelines() -> Vec<PipelineSpec> {
     let Ok(layout) = layout() else {
         return Vec::new();
@@ -1150,11 +1150,11 @@ mod tests {
     use super::*;
 
     /// The first smoke and the first glow a run draws build no pipeline:
-    /// with no list from an earlier run, they were built ahead. (Built as
-    /// drawn, the driver's first time took 0.6 to 2.0 s each,
+    /// with no list from an earlier run, they were built ahead. (What a
+    /// build took, timed outside the game:
     /// `docs/fidelity/gaps/strike-first-use-stalls.md`.)
     #[test]
-    fn a_first_runs_first_explosion_builds_no_pipeline() {
+    fn a_first_runs_first_smoke_and_glow_build_no_pipeline() {
         use m2_render::gpu::WgpuBackend;
         let mut backend = match WgpuBackend::headless(64, 64) {
             Ok(b) => b,
@@ -1163,7 +1163,7 @@ mod tests {
                 return;
             }
         };
-        let dir = std::env::temp_dir().join(format!("m2-first-blast-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("m2-first-sprites-{}", std::process::id()));
         crate::warmup::set_dir(dir.clone());
         crate::warmup::start(&mut backend, true);
         let texture = backend
