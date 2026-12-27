@@ -132,6 +132,9 @@ profiler tags. Those tags name the property types (From the 360 code):
   `change_masses_at_cars`, `mass_changed`): linear normal impulse
   only, invented; friction and spin stay as Rapier solved them. An
   80 kg crate hit at 6 m/s: 5.43 m/s top without, 5.61 with.
+  Goods on a truck's bed were missed by it, and have their own
+  (`lighten_goods`):
+  [gaps/loaded-truck-handling.md](gaps/loaded-truck-handling.md).
 - Still unread: how the solver turns 0.003 and 10.0 into a soft
   response. The solver's constraint build is vector code. I searched
   0x82600000-0x82700000 for compares with 0x17: the 22 hits are either
