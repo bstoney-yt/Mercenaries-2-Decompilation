@@ -2264,8 +2264,10 @@ impl VehicleSpec {
 
     /// Moves each wheel's nodes (from [`posed_nodes`](Self::posed_nodes))
     /// up its spring ([`WheelSpec::up`]) by `lift` metres, in wheel order
-    /// (`Physics::vehicle_wheel_lift`), so its tyre stays on the ground
-    /// as the body rides up and down on its springs. A tracked vehicle's
+    /// (`Physics::vehicle_wheel_lift`), so it follows the ground as the
+    /// body rides up and down on its springs. The original's drawn wheel
+    /// moves along the same line (`CarWheel_Place`, 0x8219F7C0), a leaning
+    /// one too. A tracked vehicle's
     /// road wheels stay put: its made-up wheels aren't drawn.
     pub fn lift_wheels(&self, nodes: &mut [Mat4], lift: &[f32]) {
         if self.tracked {

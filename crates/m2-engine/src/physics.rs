@@ -9076,8 +9076,15 @@ impl Physics {
 
     /// How far each of a vehicle's wheels sits above where its model has
     /// it, chassis space, metres, in spec order: up as its spring squeezes
-    /// over a bump, down as it hangs off a ledge or in the air. Draw the
-    /// wheel this far up and its tyre stays on the ground it touches.
+    /// over a bump, down as it hangs off a ledge or in the air. That
+    /// puts its centre a radius short of what its ray hit, along its spring,
+    /// as the original's (`CarWheel_Place`, 0x8219F7C0). A leaning wheel's
+    /// centre so stands less than its template's radius over the ground:
+    /// the Chopper's front one 0.307 m, where its model has it at 0.319.
+    ///
+    /// Not done: the original draws a wheel no further down than its spring
+    /// without `ExtraInvisibleSpringLength`, and no further up than a tenth
+    /// of its radius over the spring's top.
     pub fn vehicle_wheel_lift(&self, id: VehicleId) -> Vec<f32> {
         self.vehicles
             .get(id.0)
@@ -17008,6 +17015,35 @@ mod tests {
         let centre = vec3(body.center_of_mass()) - origin;
         let middle = Vec3::new(0.0, (0.5747 + 0.623) * 0.5, (0.877 - 0.746) * 0.5);
         assert!((centre - middle).length() < 0.002, "{centre}");
+    }
+
+    /// Where its front wheel is drawn as it stands: a template's radius
+    /// (0.36 m) short of the ground along the fork (0x8219F7C0), so 0.307 m
+    /// over it. Its model has that wheel's centre at 0.319 m, the tyre's own
+    /// radius: it is drawn about a centimetre into the ground, not the 5 cm
+    /// that the template's radius would make it.
+    #[test]
+    fn a_choppers_front_tyre_is_drawn_at_the_ground() {
+        let spec = chopper(true);
+        let mut p = Physics::new();
+        floor(&mut p, 1, 0.0, 0.0, 0.0, 500.0);
+        p.step(DT);
+        let id = p.add_vehicle(&spec, Vec3::new(0.0, 0.05, -400.0), 0.0);
+        for _ in 0..240 {
+            p.step(DT);
+        }
+        let at = p.vehicle_transform(id).unwrap();
+        let lift = p.vehicle_wheel_lift(id);
+        let height = |i: usize| {
+            let w = &spec.wheels[i];
+            at.transform_point3(w.centre + w.up * lift[i]).y
+        };
+        let front = &spec.wheels[0];
+        assert!(front.steers && front.up.y < 0.9);
+        let want = 0.36 * at.transform_vector3(front.up).y;
+        assert!((height(0) - want).abs() < 0.003, "{} {want}", height(0));
+        assert!((height(0) - 0.319).abs() < 0.015, "{}", height(0));
+        assert!((height(1) - 0.323).abs() < 0.01, "{}", height(1));
     }
 
     /// Both sides alike, and a stick held all the way asks the wheel for all
