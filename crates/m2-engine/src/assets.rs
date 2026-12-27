@@ -191,12 +191,16 @@ pub struct AssetSource<R> {
     cached_bytes: usize,
     budget: usize,
     clock: u64,
+    /// What the cache holds, for the memory log ([`crate::memory`]).
+    meter: Arc<crate::memory::Meter>,
 }
 
 impl<R: Read + Seek> AssetSource<R> {
     pub fn new(reader: R) -> Result<Self, AssetError> {
+        let wad = WadArchive::open(reader)?;
         Ok(Self {
-            wad: WadArchive::open(reader)?,
+            meter: crate::memory::Meter::new(wad.index().heap_bytes() as u64),
+            wad,
             cache: HashMap::new(),
             cached_bytes: 0,
             budget: 256 << 20,
@@ -206,6 +210,18 @@ impl<R: Read + Seek> AssetSource<R> {
 
     pub fn archive(&self) -> &WadArchive<R> {
         &self.wad
+    }
+
+    /// The bytes of decoded blocks its cache holds.
+    pub fn cached_bytes(&self) -> usize {
+        self.cached_bytes
+    }
+
+    /// Names this reader in the memory log ([`crate::memory`]), which
+    /// otherwise calls it after the thread that opened it.
+    pub fn named(self, name: &str) -> Self {
+        self.meter.rename(name);
+        self
     }
 
     /// Caps the decoded-block cache (default 256 MiB).
@@ -233,6 +249,7 @@ impl<R: Read + Seek> AssetSource<R> {
                 self.cached_bytes -= evicted.len();
             }
         }
+        self.meter.set(self.cache.len(), self.cached_bytes);
         Ok(data)
     }
 

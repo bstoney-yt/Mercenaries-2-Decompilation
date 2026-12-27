@@ -64,6 +64,14 @@ pub struct Mixer {
 }
 
 impl Mixer {
+    /// About how many bytes of heap it takes, for the memory log.
+    pub fn heap_bytes(&self) -> usize {
+        self.parts.capacity() * size_of::<MixerPart>()
+            + self.together.capacity()
+            + self.profiles.capacity() * size_of::<(u32, Vec<bool>)>()
+            + self.profiles.iter().map(|p| p.1.capacity()).sum::<usize>()
+    }
+
     /// Reads the `MIXR` container at section `mixr` of `u`, naming parts by
     /// `nodes`. `None` when a piece is missing or the sizes don't agree.
     pub fn parse(u: &Ucfx<'_>, mixr: usize, nodes: &[Node]) -> Option<Self> {

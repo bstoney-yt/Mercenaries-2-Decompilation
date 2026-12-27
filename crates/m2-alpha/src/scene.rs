@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
 use m2_engine::anim::load_clips;
+use m2_engine::memory::{Held, Seen, vec};
 use m2_engine::model::MODEL_TEXTURE_WIDTH;
 use m2_engine::vehicle::{DRIVABLE, catalogue};
 use m2_engine::vehicle_damage::PartDamage;
@@ -3024,6 +3025,121 @@ fn load_cast(install: Install, hand: Vec<u32>, park: bool) -> Receiver<Loaded> {
 }
 
 impl Scene {
+    /// What the scene holds in memory by owner, for the memory log
+    /// ([`crate::mem_log`]).
+    pub fn memory(&self) -> Vec<(&'static str, Vec<Held>)> {
+        let mut seen = Seen::default();
+        let mut out = Vec::new();
+        if let Some(w) = &self.world {
+            out.push(("physics", w.physics.memory(&mut seen)));
+            out.push(("the island", w.memory(&mut seen)));
+        }
+        out.push(("props", self.props.memory(&mut seen)));
+        let mut clips = |name: &str, rigs: &mut dyn Iterator<Item = &Rig>| {
+            let mut held = Held::new(name, 0, 0);
+            for rig in rigs.filter(|r| seen.first(&r.clips)) {
+                held.count += rig.clips.len();
+                let bytes: usize = rig.clips.iter().map(|c| c.clip.heap_bytes()).sum();
+                // Beside the clip, a track and a rotation for each node.
+                let nodes = size_of::<Option<usize>>() + size_of::<Quat>();
+                let bound = rig.clips.len() * rig.skeleton.len() * nodes;
+                held.bytes += (bytes + bound) as u64 + vec(&*rig.clips);
+            }
+            held
+        };
+        let people = &self.people;
+        let kinds = people.kinds.iter().map(|k| &k.rig);
+        let hero = self.player.as_ref().and_then(|p| p.model.as_ref());
+        let partner = self.puppet.as_ref().and_then(|p| p.body.as_ref());
+        let clips = vec![
+            // First: Jennifer's own rig shares its clips with it.
+            clips("the people's whole set", &mut self.people_rig.iter()),
+            clips("the hero's own set", &mut hero.iter().map(|b| &b.1)),
+            clips(
+                "the co-op partner's own set",
+                &mut partner.iter().map(|b| &b.1),
+            ),
+            clips(
+                "other models'",
+                &mut self.models.iter().filter_map(|m| m.rig.as_ref()),
+            ),
+            clips(
+                "each kind of person's",
+                &mut kinds.chain(people.npcs.iter().map(|n| &n.rig)),
+            ),
+            clips("riders'", &mut self.riders.iter().map(|r| &r.rig)),
+        ];
+        out.push(("animation clips", clips));
+        let mut awake = Held::new("models awake", 0, 0);
+        let mut asleep = Held::new("models asleep", 0, 0);
+        let mut specs = Held::new("specs", self.vehicles.len(), 0);
+        let mut states = Held::new("states", self.vehicles.len(), 0);
+        for v in &self.vehicles {
+            let model = if v.model.is_unloaded() {
+                &mut asleep
+            } else {
+                &mut awake
+            };
+            model.count += 1;
+            model.bytes += v.model.memory(&mut seen);
+            specs.bytes += v.spec.memory(&mut seen);
+            // The rest of it: its two parts above are counted there.
+            states.bytes += (size_of::<ParkedVehicle>()
+                - size_of::<GpuModel>()
+                - size_of::<VehicleSpec>()) as u64
+                + vec(&v.crew)
+                + vec(&v.hijack_nodes)
+                + vec(&v.door_turns)
+                + vec(&v.aims)
+                + v.fake_wheels.as_ref().map_or(0, vec)
+                + vec(&v.mount_fired)
+                + vec(&v.loose)
+                + v.loose.iter().map(|l| vec(&l.hidden)).sum::<u64>();
+        }
+        out.push(("vehicles", vec![awake, asleep, specs, states]));
+        let kinds = people.kinds.iter().map(|k| k.model.memory(&mut seen));
+        let kinds = Held::new("kinds of person", people.kinds.len(), kinds.sum());
+        // A person's own record alone: what it points at is not added up.
+        let npcs = Held::new("people's records", people.npcs.len(), vec(&people.npcs));
+        let mut models = |name: &str, models: &mut dyn Iterator<Item = &GpuModel>| {
+            let mut held = Held::new(name, 0, 0);
+            for m in models {
+                held.count += 1;
+                held.bytes += m.memory(&mut seen);
+            }
+            held
+        };
+        let one = vec![
+            kinds,
+            npcs,
+            models("the hero's model", &mut hero.iter().map(|b| &b.0)),
+            models(
+                "the co-op partner's model",
+                &mut partner.iter().map(|b| &b.0),
+            ),
+            models("other models", &mut self.models.iter().map(|p| &p.model)),
+        ];
+        // What is only ever added to until the game is left: a model read
+        // once stays, wherever she goes.
+        let chunks = models("wrecks' chunks and hazes", &mut self.moving_gpu_models());
+        let up = || self.marker_meshes.values().flatten();
+        let mut markers = models("markers", &mut up().map(|m| &m.0));
+        markers.bytes += up().map(|m| vec(&m.1)).sum::<u64>();
+        let kept = vec![
+            self.arsenal.memory(&mut seen),
+            self.flights.memory(&mut seen),
+            chunks,
+            markers,
+        ];
+        out.push(("people and other models", one));
+        out.push(("models kept once read", kept));
+        out.push(("materials", vec![self.materials.memory()]));
+        if let Some(p) = &self.particles {
+            out.push(("effects", p.memory()));
+        }
+        out
+    }
+
     /// The models of what moves (people, vehicles, pickups, wrecks) on
     /// the GPU.
     pub fn moving_gpu_models(&self) -> impl Iterator<Item = &GpuModel> {
@@ -3106,10 +3222,10 @@ impl Scene {
         let source = install
             .open_world()
             .with_context(|| format!("opening {}", install.world_archive().display()))?;
-        self.source = Some(source);
+        self.source = Some(source.named("the game's own"));
         // Textures read again as models' levels change are read on a
         // thread with its own archive: up to 9 ms each on this one.
-        let mut levels = install.open_world()?;
+        let mut levels = install.open_world()?.named("texture levels");
         levels.set_cache_budget(TEXTURE_READER_CACHE);
         self.materials.read_on_thread(levels)?;
         Ok(())
@@ -6217,6 +6333,168 @@ pub(crate) mod tests {
         assert_eq!(loco_gait(jen, 0.1), Gait::Idle);
         assert_eq!(loco_gait(jen, 0.11), Gait::Walk);
         assert_eq!(loco_gait(jen, 0.2), Gait::Walk);
+    }
+
+    // Vehicles grew all run in the night of 2026-12-27, most asleep: the
+    // memory log has their bytes, awake or asleep.
+    #[test]
+    fn the_memory_log_has_each_vehicles_bytes() {
+        let mut backend = m2_render::NullBackend::new();
+        let mut scene = Scene::new(&mut backend).unwrap();
+        let held = |scene: &Scene, name: &str| {
+            let owners = scene.memory();
+            let (_, held) = owners.into_iter().find(|o| o.0 == "vehicles").unwrap();
+            let h = held.into_iter().find(|h| h.name == name).unwrap();
+            (h.count, h.bytes)
+        };
+        let made = || {
+            let mut v = crate::combat::tests::gunship(1.0);
+            v.model = crate::npc::tests::model_hiding([vec![false; 1000], vec![true; 1000]]);
+            v
+        };
+        assert_eq!(held(&scene, "models awake"), (0, 0));
+        scene.vehicles.push(made());
+        let one = ["models awake", "specs", "states"].map(|n| held(&scene, n));
+        assert!(one.iter().all(|h| h.0 == 1 && h.1 > 0), "{one:?}");
+        // Its two lists of nodes at least.
+        assert!(one[0].1 > 2000);
+        scene.vehicles.push(made());
+        let two = ["models awake", "specs", "states"].map(|n| held(&scene, n));
+        for (one, two) in one.iter().zip(two) {
+            assert_eq!(two.0, 2);
+            assert!(two.1 > one.1, "{one:?} {two:?}");
+        }
+        // Asleep it keeps all but its buffers, and is counted so.
+        let mut materials = MaterialCache::new();
+        let model = &mut scene.vehicles[1].model;
+        model.unload(&mut backend, &mut materials).unwrap();
+        let (n, asleep) = held(&scene, "models asleep");
+        assert!(n == 1 && asleep > 2000, "{asleep}");
+        assert_eq!(held(&scene, "models awake").0, 1);
+    }
+
+    /// What the memory log says of `owner`'s `name`: how many, and bytes.
+    fn logged(scene: &Scene, owner: &str, name: &str) -> (usize, u64) {
+        let (_, held) = (scene.memory().into_iter())
+            .find(|o| o.0 == owner)
+            .unwrap_or_else(|| panic!("no {owner}"));
+        let h = held.into_iter().find(|h| h.name == name);
+        let h = h.unwrap_or_else(|| panic!("no {name} of {owner}"));
+        (h.count, h.bytes)
+    }
+
+    /// A model of at least 2000 bytes: its two lists of nodes.
+    fn model_of_2000() -> GpuModel {
+        crate::npc::tests::model_hiding([vec![false; 1000], vec![true; 1000]])
+    }
+
+    /// A rig of `clips` clips, each of 100 frames of one node.
+    fn rig_of(clips: u32) -> Rig {
+        use m2_assets::animation::{Clip, Transform};
+        let mut rig = crate::npc::tests::rig();
+        let skeleton = Skeleton {
+            name_hashes: vec![1],
+            parents: vec![None],
+            rest: vec![m2_engine::anim::Local {
+                translation: Vec3::ZERO,
+                rotation: Quat::IDENTITY,
+                scale: Vec3::ONE,
+            }],
+            inverse_bind: vec![Mat4::IDENTITY],
+        };
+        let bound = (0..clips).map(|hash| {
+            let clip = Clip::from_frames(1.0, vec![1], &vec![vec![Transform::IDENTITY]; 100]);
+            BoundClip::bind(hash, clip, &skeleton).unwrap()
+        });
+        rig.clips = Arc::new(bound.collect());
+        rig.skeleton = Arc::new(skeleton);
+        rig
+    }
+
+    const FRAMES_OF_A_CLIP: u64 = 100 * size_of::<m2_assets::animation::Transform>() as u64;
+
+    #[test]
+    fn the_memory_log_has_the_heros_body_and_clips() {
+        let mut backend = m2_render::NullBackend::new();
+        let mut scene = Scene::new(&mut backend).unwrap();
+        let model = |s: &Scene| logged(s, "people and other models", "the hero's model");
+        let clips = |s: &Scene| logged(s, "animation clips", "the hero's own set");
+        assert_eq!((model(&scene), clips(&scene)), ((0, 0), (0, 0)));
+        let rig = rig_of(3);
+        let body = Some((model_of_2000(), rig.clone()));
+        scene.player = Some(Player::new(0.0, 0.0, 0.0, body));
+        assert!(model(&scene).0 == 1 && model(&scene).1 > 2000);
+        let (n, bytes) = clips(&scene);
+        assert!(n == 3 && bytes > 3 * FRAMES_OF_A_CLIP, "{bytes}");
+        // Jennifer's are the people's too: counted once, as theirs.
+        scene.people_rig = Some(rig.shared());
+        assert_eq!(clips(&scene), (0, 0));
+        let theirs = logged(&scene, "animation clips", "the people's whole set");
+        assert_eq!(theirs, (n, bytes));
+    }
+
+    #[test]
+    fn the_memory_log_has_the_partners_body_and_clips() {
+        let mut backend = m2_render::NullBackend::new();
+        let mut scene = Scene::new(&mut backend).unwrap();
+        let model = |s: &Scene| logged(s, "people and other models", "the co-op partner's model");
+        let clips = |s: &Scene| logged(s, "animation clips", "the co-op partner's own set");
+        assert_eq!((model(&scene), clips(&scene)), ((0, 0), (0, 0)));
+        let body = Some((model_of_2000(), rig_of(2)));
+        scene.puppet = Some(crate::puppet::Puppet::new(
+            Hero::Mattias,
+            "partner".to_owned(),
+            body,
+            npc::FightClips::default(),
+        ));
+        assert!(model(&scene).0 == 1 && model(&scene).1 > 2000);
+        let (n, bytes) = clips(&scene);
+        assert!(n == 2 && bytes > 2 * FRAMES_OF_A_CLIP, "{bytes}");
+    }
+
+    // Read once and only added to: each has its own line.
+    #[test]
+    fn the_memory_log_has_the_models_kept_once_read() {
+        let mut backend = m2_render::NullBackend::new();
+        let mut scene = Scene::new(&mut backend).unwrap();
+        let held = |s: &Scene, name: &str| logged(s, "models kept once read", name);
+        let names = [
+            "hand weapons",
+            "deliveries and air strikes",
+            "wrecks' chunks and hazes",
+            "markers",
+        ];
+        // One still loading holds nothing yet.
+        scene.chunk_models.insert(9, None);
+        scene.marker_meshes.insert(9, None);
+        scene.flights.want(9);
+        assert_eq!(names.map(|n| held(&scene, n)), [(0, 0); 4]);
+        let points = || (Vec3::Z, None);
+        scene.arsenal.add("rpg", model_of_2000(), points(), None);
+        scene.arsenal.add_model(1, model_of_2000(), points(), None);
+        let (n, two) = held(&scene, names[0]);
+        assert!(n == 2 && two > 4000, "{two}");
+        let flown = |rest| crate::flights::FlightModel {
+            gpu: model_of_2000(),
+            rest: vec![Mat4::IDENTITY; rest],
+            rotors: Vec::new(),
+        };
+        scene.flights.loaded(1, flown(100), None);
+        let (n, one) = held(&scene, names[1]);
+        assert!(n == 1 && one > 2000 + 100 * 64, "{one}");
+        let spec = crate::combat::tests::gunship(1.0).spec;
+        scene.flights.loaded(2, flown(100), Some(spec));
+        let (n, two) = held(&scene, names[1]);
+        assert!(n == 2 && two > 2 * one, "{one} {two}");
+        scene.chunk_models.insert(1, Some(model_of_2000()));
+        let (n, bytes) = held(&scene, names[2]);
+        assert!(n == 1 && bytes > 2000, "{bytes}");
+        let nodes = vec![(1, Mat4::IDENTITY); 100];
+        scene
+            .marker_meshes
+            .insert(1, Some((model_of_2000(), nodes)));
+        let (n, bytes) = held(&scene, names[3]);
+        assert!(n == 1 && bytes > 2000 + 100 * 64, "{bytes}");
     }
 
     #[test]

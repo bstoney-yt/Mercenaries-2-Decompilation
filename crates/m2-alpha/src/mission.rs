@@ -32,7 +32,9 @@ use std::fs::File;
 use std::io::{BufReader, BufWriter, Write as _};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
+use crate::mem_log::{Every, SAY_EVERY};
 use m2_assets::{WadArchive, name_hash};
+use m2_engine::memory::{self, Held};
 use m2_engine::vehicle::DRIVABLE;
 use m2_engine::winch::WinchState;
 use m2_engine::world::member_stem;
@@ -1736,6 +1738,10 @@ fn is_subtitle_line(line: &str) -> bool {
     line.starts_with("subtitles:") || (line.starts_with("t=") && line.contains(" subtitle "))
 }
 
+/// The bytes the scripts' game data took as it was last read, for the
+/// memory log.
+static DATA_READ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 impl MissionLink {
     /// Starts reading the scripts and layers from `install` in the
     /// background; play goes on meanwhile. `drivers` (a name for errors,
@@ -1745,10 +1751,12 @@ impl MissionLink {
         let wad = install.data.join("vz.wad");
         let (tx, rx) = channel();
         std::thread::spawn(move || {
+            let building = memory::Building::start();
             let data = File::open(&wad)
                 .map_err(|e| format!("{}: {e}", wad.display()))
                 .and_then(|f| WadArchive::open(BufReader::new(f)).map_err(|e| e.to_string()))
                 .and_then(|mut w| GameData::read(&mut w).map_err(|e| e.to_string()));
+            DATA_READ.store(building.kept(), std::sync::atomic::Ordering::Relaxed);
             // The game may have quit meanwhile.
             let _ = tx.send(data);
         });
@@ -2860,6 +2868,18 @@ impl MissionLink {
     /// player is and who died, and carries out what they ask of the
     /// player.
     pub fn tick(&mut self, game: &mut Game, dt: f32) {
+        static SAID: Every = Every::new(SAY_EVERY);
+        if SAID.due()
+            && let State::Running(m) = &self.state
+        {
+            let mut held = m.world().borrow().memory();
+            let lua = m.lua().used_memory() as u64;
+            held.push(Held::new("Lua", 1, lua));
+            // Mostly kept for good, so its size as it was read stands.
+            let data = DATA_READ.load(std::sync::atomic::Ordering::Relaxed);
+            held.push(Held::new("game data as read", 1, data));
+            memory::publish("the scripts", held);
+        }
         game.in_hq = self.in_hq();
         // The markers drawn as models, as the scripts left them last tick.
         game.scene.marker_models = match &self.state {
