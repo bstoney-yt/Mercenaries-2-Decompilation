@@ -2,70 +2,79 @@
 
 Visual discrepancy, P2. Reported in #1757: on a rooftop in OilCon002 the
 yellow objective cylinder was almost opaque at the bottom and hid the roof's
-edge. That the original was more see-through is from memory, **unconfirmed**.
-One known difference from the original's blending is corrected for markers;
-whether it is the cause of the report is **not shown**. Needs a play check.
+edge. That the original was more see-through is from memory.
 
-## What the mapped notes say, and the port
+**Cause found:** the port drew the cylinder as high as its radius. That one
+was 10 m high; the original's is always 1 m. Corrected, with the distance
+fade the port lacked. **Not yet compared with a picture of the original.**
+
+## What draws it
+
+- **Traced (scripts).** OilCon002 gives its deliveries `fDist` 10 and
+  `bUseDestRing` (lines 338-339, 1825-1826 and 1906-1907 of its script). The
+  deliver objective then calls `Marker.AddDisc` with that distance as the
+  radius, a lift of 0.02 and `GetPrimaryObjectiveRgb`'s colour, 255, 200, 0
+  (line 486 of its script; an optional one is 51, 204, 153). The other discs
+  are 0.5 m in radius, under a person or a portal, and `PmcCon013`'s.
+- **Traced.** `Marker_AddDisc` 0x823817E0 draws model 0xF84AEB3C,
+  `global_locationmarker`.
+
+## The original and the port
+
+The model, material and texture were read from the 360's `vz.wad`; the flag
+bits' meaning from the material reader (0x8256DD60) and the draw state
+(0x8256D998).
 
 | | Original | Port |
 |---|---|---|
-| Model | A disc marker draws 0xF84AEB3C (**Traced**, `Marker_AddDisc` 0x823817E0, [hud-markers.md](../hud-markers.md)); the hash is of `global_locationmarker` | The same (`m2-alpha` `marker_models.rs`) |
-| Colour | `Marker.AddDisc(target, radius, r, g, b, lift)`, over 255 (0x8231B410, 0x820CB628). The call has no alpha | The same, alpha 1. It multiplies the surface (**Inferred**: how the shader applies it is not traced) |
-| Frame it blends on | Holds display values: particle shaders 346 and 344 add to them and composite 526 clips them (**Recovered code**, the shaders: module doc of `crates/m2-render/src/gpu/post.rs`). That a blended model material mixes with that frame directly is **Inferred**: its blend state was not traced | Linear light: **differed**, corrected for markers |
-| Texture, its alpha, opacity, blend, sides | **Unknown here:** in the model's material record, in the game's data | Read from that record (`MaterialCache::material`) |
-| Fade with height | **Unknown:** only the texture's or the vertices' alpha could give one | The texture's alpha. Vertex alpha only where the technique has `AmbOcc` |
-| Fade with distance | The record has near and far distances (+0x14, +0x18). **Traced** only for blips (0x82375DB0), **Unknown** for the disc's model | None |
-| Fade with time | The record's pulse is **Traced** for blips only | None |
-| Depth | **Unknown** for this model | Tested, not written, when blended |
+| Shape | A 20-sided wall, no floor or lid. Radius 1, height 1, the top rim skinned to node 0x08D14BA6, the bottom to 0xAF88ED71 | The same |
+| Width | The renderable's one scale is the radius (0x823826F8) | The same |
+| Height | **Always 1 m:** `Marker_Update` 0x82382578 puts the top node at 1 ÷ radius (0x82382794 to 0x823827F4) | **Differed:** the radius. Corrected |
+| Material | One, 0xD99125AE: `PgDiffEmisFP`, flags 0x11, opacity 1, diffuse and emitted colour 1, `global_locationmarker` as both its maps | Read from the record; drawn as a "beam" (`MaterialCache::material`) |
+| Blend | Source alpha, one minus source alpha (flags' low three bits 1; factors 6 and 7). The operation comes from a table not read here, taken as add | The same |
+| Sides | Both (flag 0x10 turns culling off): the far wall shows through the near one | The same |
+| Fade with height | The texture's alpha, as sampled: about 254 of 255 at the ground, 128 half way, 3 at the top. No vertex colour | The same |
+| Fade with distance | Whole to 50 m, gone at 60 m, evenly between, by the view depth of the nearest corner of the model's box: the defaults of 0x821BFE10, which the marker update does not change, read by `Renderable_LodFade` 0x821C0960. The model's flags, 0xA90, have the bit (0x80) that makes it gradual | **Differed:** none. Corrected |
+| Fade with time | None: the pulse is for blips | None |
+| Colour | The call's over 255, alpha left at the renderable's 1 | The same. That it multiplies the surface is **Inferred** |
+| Colour space | The frame holds display values (module doc of `crates/m2-render/src/gpu/post.rs`). That a model blends on it directly is **Inferred** | Display values, as for every beam |
 
-**Inferred:** that the yellow cylinder is a disc marker. Its model is a round
-1 m high, scaled by the radius; the scripts were not at hand to read the call.
+So near the ground the original's is almost solid too. It hides much less
+because it is 1 m high: at 10 m high the port's was over half solid up to
+5 m, above a person's head.
 
-## Corrected: blending on display values
+The earlier correction here (display-value blending for markers,
+`SurfaceOverride::display_blend`) did nothing for this cylinder: its material
+is a beam, which already blended so. Nor does it for the tripwire
+(0x533B1906, flags 0x12) or the pin (0xE3A27E8D, flags 0x82), both additive.
+It is left as it was.
 
-- **Original:** own × a + behind × (1 − a), on display values (**Inferred**,
-  from the frame holding them). The port did this already for searchlight
-  beams (#1048) and shiny films (#1532).
-- **Ours, before:** the same sum on linear light, as every other blended
-  surface. In the test, half-clear yellow over greys of 60 and 160 came out 23
-  apart in red and green, where the original's sum has them 48 apart: an edge
-  behind the marker lost half its contrast there. In blue, which yellow lacks,
-  it went the other way (71 against 49).
-- **Ours, now:** a marker's blended surfaces are summed on display values
-  (`SurfaceOverride::display_blend`). Only markers: smoke and unshiny glass
-  still blend in linear light.
-- **Limits:** it matters only if the disc's material has the plain blend flag
-  (0x0001) and is not a beam. If it is additive, a beam or cut out, the port's
-  picture of it is unchanged and the report has another cause.
-- **Side effect, from reading the code (not run):** a marker's own colour now
-  goes into the glow layer, merged after the world is drawn. The copy of the
-  frame that refracting surfaces (heat haze, shockwaves) and the water's
-  reflections of the scene sample is taken before that (`gpu/mod.rs`, where
-  the world's draws are split), and holds only the marker's dimming. So a
-  marker behind heat haze, or mirrored in water, is likely to look dark there.
-  Water looked straight through is blended and does not read the copy. Beams
-  already behaved so; markers did not before this change.
-- **Verification:** `a_marker_shows_what_is_behind_it_as_the_games_frame_does`
-  (`m2-render` `tests/gpu.rs`), synthetic.
+## Limits
 
-## Suspects left alone, for want of evidence
+- The records are the 360's. The PC install's copy was not at hand. If its
+  model lacks the top node the log says `no top node, as high as it is wide`.
+- That nothing else changes the fade's 50 and 10 for a marker is from a
+  search of every function's stores to those two fields; a store through
+  another base would be missed.
+- The box is taken scaled by the radius all round, as the matrix has it:
+  **Inferred**. It moves the fade by a few metres at most, looking down.
+- The original draws a fading model in two passes with two dither keys
+  (0x821C4498). The port scales its alpha.
+- The same defaults may fade the tripwire and the pin (flags 0xA90 and
+  0x290). Not changed here: out of scope.
+- The original's disc stays where its target stood when called: its record
+  names nothing to follow (0x823817E0). Ours follows. Not changed.
+- Beyond its `HibernationControl` distance (100, set by the maker) what
+  happens to a marker is not traced; it has faded out by then.
 
-- **Its far wall.** A material whose texture has alpha is drawn from both
-  sides even where its record lacks the two-sided flag (0x0010), so a
-  see-through cylinder would show two walls. The flag's meaning is itself
-  from a survey of the materials, not from code.
-- **Vertex alpha** is not used unless the technique has `AmbOcc`.
-- **Distance fade** of the disc's model.
+## Verification
 
-## To settle it
-
-The log has a line for each model, colour and scale of marker, the first time
-one is drawn: `marker drawn: model f84aeb3c at ...`. It names the place, the
-colour, alpha and scale, vertex alpha, then per material the technique, flags,
-textures, the base texture's alpha by row, the opacity, and what it is drawn
-as. `on display values` is there only if this correction, or a beam's own
-blending, applies. Send the yellow one's line with a screenshot by day beside
-the circle and one of the original. `two-sided false` in the record beside
-`two-sided true` as drawn, or a vertex alpha range that is not used, names the
-next cause.
+- `m2-alpha` `marker_models.rs`:
+  `a_disc_stands_a_metre_high_whatever_its_radius`,
+  `a_disc_fades_out_from_fifty_to_sixty_metres`.
+- `m2-render` `tests/gpu.rs`:
+  `a_fading_beam_marker_shows_more_of_what_is_behind_it`.
+- **Play check:** by day, on the OilCon002 rooftop, the ring is a low wall
+  about 1 m high and 20 m across; the roof's edge shows over it. Walk away:
+  it is gone 60 m from its near side. The picture that would confirm it is
+  the original's same rooftop ring, with a person beside it for height.

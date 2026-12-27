@@ -71,6 +71,10 @@ The record:
 removes one; `Marker_SetPosition` 0x82381BD8 and `Marker_SetFollow`
 0x82381C58 move an existing one.
 
+**Disc.** Once its model is loaded `Marker_Update` scales it by the radius and
+puts its top node (0x08D14BA6) at 1 ÷ radius, so a disc is always 1 m high.
+It fades out from 50 to 60 m ([gap note](gaps/objective-circle-opacity.md)).
+
 **Pulse.** `Marker_Pulse` 0x82381EB0 on an object that has no marker makes
 a blip for it: size 16, near 200, far 300, edge −1, flag 0x40.
 `Marker_HaltPulse` 0x82382068 clears the pulse on up to 16 markers that
