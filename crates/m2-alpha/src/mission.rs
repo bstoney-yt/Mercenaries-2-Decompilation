@@ -10963,6 +10963,10 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
             position,
             yaw,
         } => {
+            // The smoke a refused call leaves (its designator's `OnDeny`).
+            if game.combat.smoke_spawned(what, Vec3::from(*position)) {
+                eprintln!("mission: {what} at {position:.1?}");
+            }
             // One whose template scales gravity (a paratrooper) falls from
             // where it was made.
             if let Some((s, scale)) = game.scene.world.as_ref().and_then(|w| {
@@ -11030,7 +11034,9 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
             on,
         } => {
             let owner = crate::combat::prop_owner(*guid);
-            if !*on {
+            if *on && game.combat.marker_smokes(*guid, *effect) {
+                eprintln!("emitter: her marker {guid:#x} starts {effect:08x}");
+            } else if !*on {
                 let stopped = game
                     .scene
                     .particles
@@ -11070,6 +11076,12 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
             }
         }
         Command::Remove(guid) => {
+            // Her smoke grenade goes with the smoke started on it.
+            if let Some(smoke) = game.combat.marker_gone(*guid)
+                && let Some(p) = game.scene.particles.as_mut()
+            {
+                p.stop(crate::combat::prop_owner(*guid), smoke);
+            }
             game.scene.people.priority.remove(guid);
             game.scene
                 .people
@@ -13543,6 +13555,63 @@ mod tests {
         );
         assert_eq!(explosive_end(false, false, true), ExplosiveEnd::Stands);
         assert_eq!(explosive_end(false, false, false), ExplosiveEnd::TakenAway);
+    }
+
+    /// A call taken: the scripts start its colour on her smoke grenade and
+    /// take both away 10 s later. One refused: the grenade goes at once,
+    /// its colour's fainter smoke left where it lay.
+    #[test]
+    fn the_scripts_smoke_starts_on_her_marker_and_goes_with_it() {
+        use crate::combat::{FxTemplate, Thrown};
+        let mut backend = m2_render::NullBackend::new();
+        let scene = crate::Scene::new(&mut backend).unwrap();
+        let mut game = Game::new(scene, crate::FlyCamera::looking_at(Vec3::ZERO, Vec3::Z));
+        let m = Mission::new(GameData::default(), "Mattias", [0.0; 3]).unwrap();
+        let mut fleet = Fleet::default();
+        let at = Vec3::new(4.0, 1.0, 2.0);
+        let shown = |game: &mut Game| -> Vec<(u32, Vec3)> {
+            game.combat
+                .game_fx
+                .drain(..)
+                .map(|fx| match fx.template {
+                    FxTemplate::Hash(h) => (h, fx.at),
+                    other => panic!("{other:?}"),
+                })
+                .collect()
+        };
+        for denied in [false, true] {
+            game.combat.thrown.push(Thrown::lying(77, at));
+            let commands = if denied {
+                vec![
+                    Command::Remove(77),
+                    Command::Spawn {
+                        guid: 78,
+                        what: "global_particle_flaresmoke_green_fail".into(),
+                        position: at.to_array(),
+                        yaw: 0.0,
+                    },
+                ]
+            } else {
+                vec![Command::Emitter {
+                    guid: 77,
+                    hardpoint: 0x1651_6bb1,
+                    effect: m2_assets::name_hash("global_particle_flaresmoke_green"),
+                    on: true,
+                }]
+            };
+            for c in &commands {
+                obey(&mut game, &m, &mut fleet, c);
+            }
+            let name = if denied {
+                "global_particle_flaresmoke_green_fail"
+            } else {
+                "global_particle_flaresmoke_green"
+            };
+            assert_eq!(shown(&mut game), [(m2_assets::name_hash(name), at)]);
+            assert_eq!(game.combat.thrown.len(), usize::from(!denied));
+            obey(&mut game, &m, &mut fleet, &Command::Remove(77));
+            assert!(game.combat.thrown.is_empty());
+        }
     }
 
     // Which of the scripts' commands take a placed truck off its layer's
