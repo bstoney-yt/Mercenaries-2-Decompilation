@@ -2753,6 +2753,10 @@ struct VehicleBody {
     /// Where its front wheels point now, radians (left positive): they
     /// swing towards where the driver steers as its `handling` says.
     steering: f32,
+    /// Where they are drawn pointing, which follows that
+    /// ([`Handling::steer_drawn`](crate::tuning::Handling::steer_drawn)).
+    /// Only drawn: nothing drives by it.
+    steering_drawn: f32,
     /// Wrecked: nothing drives it any more.
     wrecked: bool,
     /// A car or motorbike (the game's `_CarPhysicsV2`): its hull's
@@ -8171,6 +8175,7 @@ impl Physics {
             backing: false,
             handling: own.handling,
             steering: 0.0,
+            steering_drawn: 0.0,
             wreck: spec.wreck.clone(),
             wrecked: false,
             car_hull,
@@ -8476,6 +8481,16 @@ impl Physics {
                 dt,
             )
         };
+        if !v.tracked {
+            v.steering_drawn = v.handling.unwrap_or(Handling::DEFAULT).steer_drawn(
+                v.steering_drawn,
+                v.steering,
+                fast,
+                open,
+                pressed,
+                dt,
+            );
+        }
         let steer = v.steering;
         let tracked = v
             .tracked
@@ -9033,6 +9048,18 @@ impl Physics {
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    /// [`vehicle_wheels`](Self::vehicle_wheels), but with its front wheels
+    /// at the angle the 360 draws them at
+    /// ([`Handling::steer_drawn`](crate::tuning::Handling::steer_drawn)).
+    pub fn vehicle_wheels_drawn(&self, id: VehicleId) -> Vec<(f32, f32)> {
+        let Some(v) = self.vehicles.get(id.0).and_then(Option::as_ref) else {
+            return Vec::new();
+        };
+        (v.controller.wheels().iter().zip(&v.steers))
+            .map(|(w, &front)| (if front { v.steering_drawn } else { 0.0 }, w.rotation))
+            .collect()
     }
 
     /// How far each of a vehicle's springs is compressed from its rest

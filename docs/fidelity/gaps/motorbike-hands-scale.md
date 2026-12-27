@@ -1,121 +1,121 @@
-# A Chopper rider's hands and bars move less than the original's (animation discrepancy, P2)
+# A Chopper rider's hands and bars moved less than the original's (animation discrepancy, P2)
 
-Refs issue 1758. Seen 2026-12-26 in pictures of the Chopper side by side with
-the original in Xenia, the stick pushed fully left and right: the lean matched,
-the hands and handlebars moved much less in ours. This follows
-[motorbike-handlebars.md](motorbike-handlebars.md) (which value holds the
-hands) and [player-aboard-steering.md](player-aboard-steering.md) (how the
-front wheel turns).
+Refs issue 1758. Seen 2026-12-26 in pictures of the Chopper beside the original
+in Xenia: on a full push the lean matched, the hands and handlebars moved much
+less in ours. This follows [motorbike-handlebars.md](motorbike-handlebars.md)
+(which way they turn) and [player-aboard-steering.md](player-aboard-steering.md)
+(how the front wheel turns).
 
-**The scale cannot be settled from the notes, so what is drawn is unchanged.**
-A log line now gives the values that could settle it. Neither the 360 program
-nor the game's data was at hand; the addresses are from earlier rounds.
+**Cause:** the original draws a front wheel at an angle of its own (+0x84), not
+at the one it steers by (+0x90). At speed the drawn one goes further. Ours drew
+the one it steers by. Now a motorbike's hands, bars and front wheel go by the
+drawn one. In ours nothing steers by it.
 
 ## Original
 
 | What | Source | Level |
 |---|---|---|
-| The seat's `SteerSweep` clip is held at (angle + 45°) / 90°, the angle (the car's +0x84) held to 45° either way | 0x8229BC50 with the sweep flag, 0x822A6538 | Recovered code |
-| What writes that +0x84, and on what scale | none | Unknown |
-| Which bones turn for the fork and bars, how far, about which axis (`CarPhysTrack_*`, vtable 0x820EB880, is only named) | none | Unknown |
-| What reads `SteerMaxVisualAngle` (`_CarPhysicsV2` +0x008) | none; its name suggests how far the drawn wheel turns | Unknown |
-| A full push for a second: front wheel "27.0" from 21 km/h, "20.5" from 50 km/h | recorded in Xenia, 2026-12-26 | Measured, unit in doubt |
+| Each wheel step ends by moving the wheel's +0x84 towards lock x (angle / limit), the limit being the lock less its loss at that speed. No limit: towards 0 | 0x821A0330 to 0x821A0368, the end of the steering at 0x821A020C | Recovered code |
+| It goes 5 x the step's seconds of the way left, at most all of it | the same; the 5 at 0x820BAF84 | Recovered code |
+| So it ends at the wheel's angle x 1 / (1 - loss x speed / top speed), the loss being `HighSpeedSteerLoss`, x its braking or coasting factor off the throttle | follows from the first row | Recovered code |
+| The driver's seat takes the +0x84 of the car's first wheel that steers, for an animation set of class A14A4912 | 0x822A6538 | Recovered code |
+| It holds the seat's `SteerSweep` clip at (that + 45°) / 90°, held to 45° either way | 0x8229BC50 | Recovered code |
+| The bones take the same +0x84, sign turned: for each wheel one node is placed, one turned by it if the wheel steers, one spun | `CarPhysTrack` update 0x824157E0, apply 0x82415908 | Recovered code; the sign turn also seen in Xenia |
+| Which axis that node turns about | the apply is partly unreadable in our listing | Unknown |
+| What reads `SteerMaxVisualAngle` (`_CarPhysicsV2` +0x008) | nothing in the chain above | Unknown |
 
-## How large the gap still is
+Measured in Xenia, 2026-12-26, one Chopper in one place, 7 rides and 4 standing
+pushes: the standing push ends at 40.0° both ways, the 0.7 rad lock. The older
+"27.0" and "20.5" were degrees of this drawn angle.
 
-The pictures of ours are from ad148000, before the steering changed. A picture
-run then gave ours 21° against the original's 27°. The recorded rides, a full
-push, with where each angle would hold the clip (0.5 is straight, 1 the end):
+**The code explains the measurement.** Two things the recordings left open:
 
-| Ride | Before | Now (headless) | Original as recorded |
-|---|---|---|---|
-| From 21 km/h | 15.9°, 0.68 | 18.9°, 0.71 | 27.0, 0.80 if degrees |
-| From 50 km/h | 12.2°, 0.64 | 14.5°, 0.66 | 20.5, 0.73 if degrees |
+- *Why it goes past the wheel's angle at speed:* the division by the limit. The
+  Chopper's loss is 0.73 and its top speed 110 km/h.
+- *Which object the seat reads:* the front wheel itself (0x822A6538).
 
-So the steering change closed about a quarter of it (3.0 of 11.1°, 2.3 of
-8.3°). By the number as recorded, our hands and bars still go 0.7 of the
-original's way.
-
-That number may not be degrees of wheel. 27.0° is 0.471 rad and 20.5° is 0.358.
-Our wheel's **share of its lock** (the Chopper's `SteerMaxAngle`, 0.7 rad, was
-read from the original's memory) is now 0.471 and 0.362. If the recording is
-such a share, the wheel's real angles agree. **Inferred.**
-
-## What could hold the clip
-
-| Reading of +0x84 | Held at, full push from 21 km/h | Evidence |
+| Speed, km/h | Worked out from the recordings | By the code, mid band, throttle open |
 |---|---|---|
-| The front wheel's angle, radians (ours) | 0.71 | Inferred |
-| The wheel's share of its lock, taken as radians | 0.80 | Inferred: the recorded number, if +0x84 is what was recorded. The notes don't say which value that was |
-| That share times `SteerMaxVisualAngle` | not known: no note has the Chopper's value | A guess from the name |
-| The stick | 1.0 | None; ours before PR 1789 |
+| standing | 1 | 1 |
+| 25 to 30 | 1.17 | 1.22 |
+| 35 to 40 | 1.31 | 1.33 |
+| 40 to 45 | 1.38 | 1.39 |
+| 55 to 60 | 1.54 | 1.62 |
+| 60 to 65 | 1.70 | 1.71 |
+| 65 to 70 | 1.76 | 1.81 |
 
-Picking one by which looks nearest would be fitting, not a finding. The drawn
-bars have the same question: ours turn by the wheel's angle.
-
-## The share reading alone does not explain the pictures
-
-Read by eye off the pictures, so rough: against the bike's own lean, the line
-through the mirrors tips about 15° in the original on a full push and about 3°
-in ours. The wheel's share for its angle, 1 / 0.7, makes 3° about 4°. The frames
-are not at the same moment of the push, which may be part of it.
-
-That does not rule scale out. The stick reading would hold the clip at 45°
-where the wheel's angle has 18.9°, 2.4 times as far, and `SteerMaxVisualAngle`,
-which may set how far the bars are drawn turned, has no known value here. So
-the largest scale possible is not known.
-
-Another candidate, beside the scale, is the **axis**. Ours turns the fork and bars about the
-vertical through the axle. Seen from behind and above, bars turned by a small
-angle about an axis leaning back by the fork's rake tip by angle × sin(camera's
-downward pitch + rake), against angle × sin(pitch) about the vertical, and to
-the side the original's do. With a 25° pitch and a 35° rake (both made up)
-that is twice as much. **Inferred** from geometry only: no note says the original
-uses the raked axis, so it is not changed.
+The recordings' "about 9 percent a step" is 8.3 at a step of 1/60 s; theirs ran
+near 50 a second. Fed the original's recorded wheel angle, speed and times, the
+rule gives every recorded most within 0.5° and is within 1.8° throughout
+(worked out beside the repository, as the recordings are not in it).
 
 ## Ours
 
-Nothing drawn and nothing in how a bike steers differs from before. Added, for
-the log only (`crates/m2-alpha/src/bars.rs`):
+- `Handling::steer_drawn` (`crates/m2-engine/src/tuning.rs`): the rule. Worked
+  each time a vehicle is driven, after its steering, whose value it only reads.
+- `wheels_drawn` and `hands_at` (`crates/m2-alpha/src/bars.rs`): a motorbike's
+  front wheel, with the fork and bars on it, is drawn at it and her clip held by
+  it. The direction is as before.
+- `bike hands:` in the log now tells the wheel's angle and the drawn one.
 
-- `bike hands:`, four times a second while she steers a bike whose seat
-  sweeps: the stick, speed, wheel angle and its share of the lock, how far the
-  bars are drawn turned, where the clip is held and where the share would hold
-  it, how far the clip has her hands turned there, and `SteerMaxVisualAngle`.
-- `bike data:` gives `SteerMaxVisualAngle` too.
+Port beside original, a full push, most angle in degrees. "Before" is the
+wheel's own angle, which hands and bars went by:
 
-If the clip's hands and the bars differ in that line, they are apart as drawn
-now. That does not rule the scale out as the cause: the hands are read where
-the clip is held, so another scale would move them.
+| Speed, push to letting go, km/h | Push, s | Way | Original | Ours before | Ours now | Off |
+|---|---|---|---|---|---|---|
+| standing | 7.0 | right | 40.0 | 40.0 | 40.0 | 0.0 |
+| standing | 7.0 | left | 40.0 | 40.0 | 40.0 | 0.0 |
+| 22 to 42 | 1.22 | left | 25.7 | 20.9 | 26.1 | +0.4 |
+| 22 to 40 | 1.28 | right | 28.0 | 21.7 | 26.6 | -1.4 |
+| 29 to 45 | 0.95 | right | 24.0 | 17.4 | 21.1 | -2.9 |
+| 56 to 63 | 0.93 | left | 23.1 | 13.8 | 20.4 | -2.7 |
+| 55 to 65 | 0.93 | left | 23.1 | 13.6 | 20.6 | -2.5 |
+| 52 to 65 | 1.23 | right | 25.3 | 16.3 | 25.8 | +0.5 |
+| 56 to 63 | 0.91 | right | 19.3 | 13.6 | 20.1 | +0.8 |
+
+Over time, the first of each:
+
+| | 0.5 s | 1 s | 2 s | 4 s | let go 0.25 s | 0.5 s | 1 s |
+|---|---|---|---|---|---|---|---|
+| standing, original | 13.3 | 23.0 | 33.2 | 39.0 | 27.8 | 15.8 | 4.0 |
+| standing, ours | 10.1 | 20.7 | 32.3 | 38.8 | 30.1 | 17.1 | 4.3 |
+| 22 to 42, original | 10.7 | 22.1 | | | 19.4 | 11.2 | 2.9 |
+| 22 to 42, ours | 10.3 | 21.7 | | | 20.9 | 12.1 | 3.1 |
+
+**Tolerance the tests hold:** the most within 0.2° standing and 3° riding, each
+moment within 4.5°. The same at 30, 60 and 144 frames a second: play runs in
+ticks of 1/60 s however often it draws.
+
+**What is left** is the wheel's own angle: the rule fed the original's wheel is
+within 0.5°. Ours swings a little differently, which is steering and not changed
+here. One known part: the original's stick is followed over some steps first
+(measured, about 10% of the way each), which the port does not do.
+
+## Where it still differs
+
+- **Every car in the original is drawn so,** its driver's hands too where the
+  class sweeps. Ours does it for motorbikes only (two drawn wheels), to leave
+  other vehicles as they were. The Sidecar Motorcycle, with four, is left out.
+- **Speeds not measured** (45 to 55 km/h, over 70) and other bikes' records: the
+  rule is the code's; that ours agrees there with the original is **inferred**.
+  So is braking and coasting, which no recording has.
+- The axis. Ours turns the fork about the vertical through the axle. Whether the
+  original's is raked, which would also change how far the bars look to tip, is
+  not known. A picture from behind could still differ for that reason.
+- Other people's bikes: their bars go by it too, as the original's bone track
+  does for any driver. They sit in `Idle` as before.
 
 ## Verification
 
-`a_stick_and_a_speed_hold_her_hands_and_the_bars_so_far` (the Chopper's
-steering on a made-up bike, at a steady speed, so a little over the rides
-above), `one_line_tells_what_her_hands_are_held_at`,
-`the_hands_line_is_told_only_while_it_steers`.
+`a_front_wheel_is_drawn_past_its_angle_at_speed` (the factors above, within 6%),
+`standing_her_hands_and_the_bars_turn_as_the_originals`,
+`riding_her_hands_and_the_bars_turn_as_the_originals`,
+`a_car_is_drawn_by_its_wheels_own_angle`,
+`the_bars_and_her_hands_turn_with_the_front_wheel`. All headless, on a made-up
+bike with the Chopper's steering record and a made-up clip: nothing here has
+been seen in play.
 
-**To settle it:** in the 360 program, find what writes the +0x84 that
-0x8229BC50 reads, and read `CarPhysTrack_*` for the bones, axis and
-`SteerMaxVisualAngle`. Or measure it in Xenia:
-
-1. Check the unit of the value taken for the front wheel's angle, since the
-   27.0 above is in doubt. Standing still on the Chopper, hold a full push until
-   it stops rising. By the mapped rule (0x821A020C) an angle ends at the lock,
-   0.7 rad (40°), and a share of the lock at 1.
-2. Riding, record +0x84 and that value at the same moments, through the push and
-   after letting go, and turn the value into radians by step 1.
-3. Compare the two at each moment, by size: equal, +0x84 is the wheel's angle;
-   the angle / 0.7, its share of the lock; another steady ratio, some other
-   scale (perhaps `SteerMaxVisualAngle`); at its end at once, before the wheel
-   has swung, the stick.
-
-One reading of +0x84 alone settles nothing: 0.47 on a full push from 21 km/h is
-the share if the wheel is at 18.9°, as ours, but the angle if it is at 27°.
-
-**Play check:** sit on the Chopper and a sport bike, steer fully left and right
-at about 20 and 50 km/h, and keep the lines starting `bike data:`,
-`bike steering parts:`, `bike steer:` and `bike hands:`.
-
-**Not covered:** the original's hands were not measured, nor any bike but the
-Chopper.
+**Play check:** on the Chopper, turn left and right standing still, slowly (about
+20 km/h) and fast (about 50), and watch hands and bars: together, the way the
+bike turns, further than before when riding. Then the same on a sport bike. Keep
+the lines starting `bike data:` and `bike hands:`.

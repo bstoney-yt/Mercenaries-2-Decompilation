@@ -98,7 +98,10 @@ one from 21 km/h comes to 42.
   recorded curve fits the port's
   own easing, 1.4 times larger, about 1 / `SteerMaxAngle`: what was recorded
   looks to be the wheel's share of its lock, not radians. **Inferred.** If so
-  the angles agree and the wheel never turned further.
+  the angles agree and the wheel never turned further. **Settled since:** they
+  were degrees of the angle the wheel is drawn at, which goes past the wheel's
+  own at speed ([motorbike-hands-scale.md](motorbike-hands-scale.md)). The
+  wheel itself was then measured at 19.0 to 22.2 and 13.0 to 15.6.
 - Not ported from 0x8219D0B8: what it does while the car slides on its
   handbrake (car +0x50 over 0.1: pushes, a turn, less damping about the up
   axis). Its extra gravity needs half the wheels down, where the port's needs
