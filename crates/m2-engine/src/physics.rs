@@ -6103,9 +6103,10 @@ impl Physics {
     /// goods are pushed as Rapier solved it. Friction is left alone: a bed
     /// has none while its car is upright ([`car_hull_friction`]).
     ///
-    /// The pushes are those of `solver_manifolds`: a bed is a mesh, whose
-    /// contacts Rapier merges before it solves them, and `manifolds` then
-    /// holds none.
+    /// The pushes are those of `solver_manifolds`, which holds them for either
+    /// kind of bed. Against solid pieces it is the plain `manifolds`; against
+    /// a sheet of triangles (a model without a hull set) Rapier merges the
+    /// contacts before it solves them, and `manifolds` holds none.
     fn lighten_goods(&mut self) {
         if self.cargo_bodies.is_empty() || self.car_mass_change == 1.0 {
             return;
@@ -6948,15 +6949,22 @@ impl Physics {
         {
             b.set_linvel(vector(Vec3::ZERO), false);
             b.set_angvel(vector(Vec3::ZERO), false);
-            // Without continuous collision: goods ride at the bed's speed,
-            // and Rapier's CCD, which sweeps each body's world motion, let
-            // a crate the bed's walls press on pass through them (nightly
-            // PirCon002 and its game check: the T300's rum crates went out
-            // through the tailgate, 24 of 25 in 2.5 s pulling away, and up
-            // to 20 of 25 in 30 s cruising at 11 m/s over bumps while
-            // steering; without CCD, 25 of 25 stay in both, offline with
-            // the T300's own bed and crates). Invented: the 360's bodies
-            // are Havok's, whose quality types the port doesn't model.
+            // Made without continuous collision, and from the next step given
+            // its truck's setting while it is on one ([`Physics::goods_riding`]).
+            // It must not have it on by itself: Rapier sweeps two bodies'
+            // world motions against each other when just one of them has it
+            // on, and that (inferred) let a crate the bed's walls press on
+            // through them (nightly PirCon002 and its game check: the T300's rum
+            // crates went out through the tailgate, 24 of 25 in 2.5 s pulling
+            // away, and up to 20 of 25 in 30 s cruising at 11 m/s over bumps
+            // while steering). With both on or both off they are never swept
+            // against each other, and `hold_goods_out_of_beds` keeps goods
+            // off the walls. Checked on an invented truck only, where goods
+            // swept against an unswept truck do get out
+            // (`a_load_stays_behind_its_tailgate_pulling_away_and_cruising`);
+            // that nightly run was not repeated with the T300's own bed.
+            // Invented: the 360's bodies are Havok's, whose quality types
+            // the port doesn't model.
             b.enable_ccd(false);
             b.sleep();
             // Rapier wakes a body whose colliders were just added at the

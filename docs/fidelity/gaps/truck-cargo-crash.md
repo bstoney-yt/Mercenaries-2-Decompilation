@@ -10,7 +10,9 @@ of a hollow sheet, and no good crosses it. No throw was added. A crash shakes
 some goods out over the walls, more the faster it is, and none at 5 m/s.
 **It is not the original's share at high speed yet:** crates are near it up to
 about 22 m/s, jugs are well under it from 10 m/s up, and jugs lying still on
-a flat road nearly all stay at any speed. Why is not established.
+a flat road nearly all stay at any speed. Why is not established. **Jugs at 15
+and 20 m/s are further from the original than before this change** (7% and 13%,
+before 11% and 25%, original 19% and 64%).
 
 ## Original
 
@@ -55,7 +57,10 @@ What left a settled load went mostly **through** the bed.
 - **Goods take their truck's continuous collision setting** while on it.
   Rapier would otherwise stop the truck each step against its own load: found
   with the solid bed at 20 m/s and over, where the truck crept and lost its
-  goods while its velocity still read full speed. Invented; needed by Rapier only.
+  goods while its velocity still read full speed. The other way round, goods
+  swept and the truck not, lets goods out through the walls; an earlier build
+  lost the T300's crates through its tailgate with their sweep always on, most
+  likely so. Invented; needed by Rapier only.
 
 No value was fitted to the recording.
 
@@ -65,7 +70,12 @@ The recorded runs replayed in the port's physics, offline, with the two trucks'
 own shapes and the goods' own shapes. Each starts from the recorded step before
 the hit: every good's place, tilt and velocity, and the truck's velocity and
 spin. 48 runs for each recorded one, meeting the wall at different points of a
-step. Share of goods gone after 1.5 s:
+step. Share of goods gone after 1.5 s.
+
+The shapes were read, offline, from the user's own Xbox 360 game files with this
+repository's reader (`m2_assets::x360`). Neither they nor the replay program was
+kept, so **the figures in this section can't be checked again from the
+repository**; the tests use an invented truck only.
 
 | Speed, m/s | Crates, original | Crates, before | Crates, now | Jugs, original | Jugs, before | Jugs, now |
 |---|---|---|---|---|---|---|
@@ -84,8 +94,13 @@ step. Share of goods gone after 1.5 s:
   came, is left out of this count; it is in the 1%.)
 - Highest a good went: before, 29 m (crates) and 41 m (jugs, at 5 m/s); now
   14 m and 9.5 m, one good each. Original: 5.4 m.
-- Past the wall the truck hit (0.2 m thick here): one jug of 1,152 at 25 m/s,
-  before two. Not explained.
+- **That no good passes the thing hit is not fully met.** One jug of 1,152 ended
+  behind the wall (0.2 m thick here) at 25 m/s, before two. Not explained. It
+  was not seen on the invented truck: 0 of 28,800 goods in 1,600 crashes at 20 to
+  30 m/s, in a throwaway run with the goods in the air as it hit.
+- Jugs fell from 11% to 7% at 15 m/s and from 25% to 13% at 20. Goods that used
+  to go through the bed explain little of it: none of those at 15 m/s and 4 of
+  856 at 20. The rest is not explained.
 - The jugs of the recording were often off the bed as it hit, as the ground dips
   there (by 0.3 to 0.4 m on average from 15 m/s up, rising at 25 m/s). Its jug
   shares from 10 m/s up may be too high for a load lying still.
@@ -102,6 +117,7 @@ original was not measured so:
 
 ## Where the port still differs
 
+- **Jugs at 15 and 20 m/s**: worse than before, above.
 - **Too few leave in the hardest crashes**: crates from 25 m/s, jugs from 10.
   Goods also hop lower: at 25 m/s half the original's crates rose 0.55 m or
   more, ours 0.16 m; its jugs 1.7 m, ours 0.3 m.
@@ -126,15 +142,27 @@ original was not measured so:
   8%. None through the bed or the wall. (That truck's shares, not the game's.)
 - `rough_ground_turns_and_hard_braking_keep_the_load`, `a_hard_landing_keeps_the_load`,
   `a_loaded_truck_goes_as_far_as_its_speed_takes_it` (20 and 30 m/s).
+- `a_load_stays_behind_its_tailgate_pulling_away_and_cruising`: like the runs in
+  which the T300 once lost its crates, 30 s of pulling away and then going on at
+  about 11 m/s over bumps while steering, with the truck's continuous collision
+  on and off. It fails if goods have theirs on while the truck does not. Not
+  repeated with the T300's own bed.
 - `an_empty_truck_moves_as_it_does_without_a_bed`.
 - On the hollow test bed of P10, `loaded_truck_crash_speed_sweep` (29 runs) has
   no crate go through a wall now, where 28 did; 21 go over one, where 14 did.
 
-**Not run:** the game itself. No game data was at hand for the port, so the bed
-of each truck in play, and the time a good spends loose on real roads, are not
-checked.
+**Not run:** the game itself. The bed each truck gets in play, and the time a
+good spends loose on real roads, are not checked.
 
-**Play check:** drive a loaded truck (PirCon002's T300, OilCon020's El Grande)
-over rough ground: the load stays. Then into a wall gently: it stays. Then flat
-out: some goods should come out over the sides, more after a bumpy run-up, none
-through the bed, and the truck must not slow or stick with a load on.
+**Play check:** first drive each loaded truck over rough ground, then into a
+wall gently (5 to 10 m/s): the load stays. Then flat out on a flat road:
+
+- **T300 with jugs (PirCon002):** expect it to keep nearly all its load, often
+  every jug. Only a run-up that bounces the jugs loose as it hits should cost it
+  a good share. A full load after a flat run is what this change gives, not a
+  failed check, though the original may well lose more.
+- **El Grande with crates (OilCon020):** expect none or a few to go, over the
+  sides, more often after a bumpy run-up.
+
+With both: nothing through the bed, and the truck never slows or sticks with a
+load on. A good behind the wall it hit is the unexplained case above: report it.
