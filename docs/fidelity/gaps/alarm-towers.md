@@ -78,12 +78,10 @@ shown.**
    mute after 60 s is a `Sound.StopSound` of that cue on that object; how it
    mutes is not noted.
 
-## Not settled: the lights
+## The lights
 
-Not changed. Applying the request needs three things no note has: which part
-the script names, which node or effect the tower's record has for it, and, if
-it is `CtrlRotation`, the axis and speed of the turn. The part's name suggests
-a turning light; nothing here shows it.
+Found and changed since: [alarm-tower-lights.md](alarm-tower-lights.md). What
+this note says of them, here and in the log line, is as it stood before.
 
 ## The log line
 

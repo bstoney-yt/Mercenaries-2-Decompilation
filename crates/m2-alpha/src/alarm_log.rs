@@ -3,10 +3,12 @@
 //! what drives its lights. It only reports.
 //!
 //! From samples (`m2_game::alarm`): the tower's `Alarm` script sounds the
-//! siren (`Sound.CueSound`) and lights the lamp (`Vehicle.SetParts`) as its
-//! `OnUse` hears `true`, so what it asked is among the commands of the step
-//! the alarm was raised in.
+//! siren (`Sound.CueSound`), shows the lamp and sets it turning
+//! (`Vehicle.SetParts` of `LightFront` and `CtrlRotation`) as its `OnUse`
+//! hears `true`, so what it asked is among the commands of the step the
+//! alarm was raised in.
 
+use m2_engine::bone_spin::{CTRL_ROTATION, SpinRecord};
 use m2_engine::vehicle_parts::Part;
 use m2_game::api::Command;
 use m2_game::vehicle_state::{PARTS, VehicleCommand};
@@ -73,15 +75,17 @@ pub fn cues(tower: u32, commands: &[Command]) -> Vec<(u32, String)> {
     cues
 }
 
-/// What drives `tower`'s lights: the parts `commands` turn on or off, which
-/// nothing here applies to a tower, with the template's `parts` of that type
-/// (`None`: not known) and whether the model has and shows the node each
-/// names (`node`: `None` when it has none so named, else whether it is
-/// hidden); and the `lamps` placed by it.
+/// What drives `tower`'s lights: the parts `commands` turn on or off
+/// ([`m2_engine::bone_spin`] shows and turns them), with the template's
+/// `parts` of that type (`None`: not known) and whether the model has and
+/// shows the node each names (`node`: `None` when it has none so named, else
+/// whether the model hides it by itself), a `CtrlRotation`'s being the bone
+/// of the controller among `spins` it names; and the `lamps` placed by it.
 pub fn lights(
     tower: u32,
     commands: &[Command],
     parts: Option<&[Part]>,
+    spins: &[SpinRecord],
     node: impl Fn(u32) -> Option<bool>,
     lamps: usize,
 ) -> String {
@@ -97,12 +101,40 @@ pub fn lights(
                     .iter()
                     .filter(|p| p.kind == u32::from(*part))
                     .map(|p| {
-                        let shown = match node(p.node) {
+                        let model = |n: u32| match node(n) {
                             None => "not in the model",
-                            Some(true) => "hidden",
-                            Some(false) => "shown",
+                            Some(true) => "hidden by the model itself",
+                            Some(false) => "in the model",
                         };
-                        format!("node {:08x} {shown}, effect {:08x}", p.node, p.effect)
+                        if p.kind != CTRL_ROTATION {
+                            return format!(
+                                "node {:08x} {}, effect {:08x}",
+                                p.node,
+                                model(p.node),
+                                p.effect
+                            );
+                        }
+                        let turned: Vec<String> = spins
+                            .iter()
+                            .filter(|s| s.name == p.node)
+                            .map(|s| {
+                                format!(
+                                    "bone {:08x} {} turns at {:.2} rad/s about {:.2}, up {:.2}, \
+                                     down {:.2}",
+                                    s.bone,
+                                    model(s.bone),
+                                    s.speed,
+                                    s.axis,
+                                    s.up,
+                                    s.down
+                                )
+                            })
+                            .collect();
+                        if turned.is_empty() {
+                            format!("no bone controller named {:08x}", p.node)
+                        } else {
+                            turned.join(", ")
+                        }
                     })
                     .collect();
                 let records = match (parts, records.is_empty()) {
@@ -121,11 +153,9 @@ pub fn lights(
     let script = if asked.is_empty() {
         "the script asked for none of its parts".to_owned()
     } else {
-        format!("the script asked for {}, not applied", asked.join(", "))
+        format!("the script asked for {}", asked.join(", "))
     };
-    format!(
-        "{script}; the model is drawn as it stands and {lamps} placed lamps by it burn steadily"
-    )
+    format!("{script}; {lamps} placed lamps by it burn steadily")
 }
 
 #[cfg(test)]
@@ -149,6 +179,11 @@ mod tests {
                 part: 4,
                 on: true,
             }),
+            Command::Vehicle(VehicleCommand::Part {
+                vehicle: 7,
+                part: 3,
+                on: true,
+            }),
             // Another tower's is not its own.
             Command::Vehicle(VehicleCommand::Part {
                 vehicle: 8,
@@ -156,25 +191,39 @@ mod tests {
                 on: true,
             }),
         ];
-        let parts = [Part {
-            kind: 4,
-            node: 0xabc,
+        let part = |kind, node| Part {
+            kind,
+            node,
             effect: 0,
-        }];
+        };
+        let parts = [part(4, 0xabc), part(3, 0xdef)];
+        let spin = SpinRecord {
+            name: 0xabc,
+            bone: 0xb0e,
+            axis: Vec3::Y,
+            speed: 3.0,
+            up: 0.0,
+            down: 0.0,
+        };
         let mut raised = AlarmRaised {
             tower: 7,
             name: "tower".into(),
             at: Vec3::new(0.0, 0.0, 30.0),
             cues: cues(7, &commands),
-            lights: lights(7, &commands, Some(&parts), |_| Some(false), 2),
+            lights: lights(7, &commands, Some(&parts), &[spin], |_| Some(false), 2),
         };
         assert_eq!(raised.cue(), Some((7, "made_up_siren")));
         assert_eq!(
             raised.line(Vec3::ZERO, Some("loops")),
             "alarm tower: tower 0x7 at [0.0, 0.0, 30.0] raised, 30.0 m from her; siren \
-             made_up_siren: loops; lights: the script asked for CtrlRotation on (node 00000abc \
-             shown, effect 00000000), not applied; the model is drawn as it stands and 2 placed \
-             lamps by it burn steadily"
+             made_up_siren: loops; lights: the script asked for CtrlRotation on (bone 00000b0e \
+             in the model turns at 3.00 rad/s about [0.00, 1.00, 0.00], up 0.00, down 0.00), \
+             LightFront on (node 00000def in the model, effect 00000000); 2 placed lamps by it \
+             burn steadily"
+        );
+        assert!(
+            lights(7, &commands, Some(&parts), &[], |_| None, 0)
+                .contains("CtrlRotation on (no bone controller named 00000abc)")
         );
         raised.cues = cues(7, &commands[..1]);
         assert!(raised.line(Vec3::ZERO, None).contains(
@@ -196,9 +245,9 @@ mod tests {
             part: 3,
             on: true,
         })];
-        let of = |parts| lights(7, &on, parts, |_| None, 0);
+        let of = |parts| lights(7, &on, parts, &[], |_| None, 0);
         assert!(of(None).contains("LightFront on (its template's parts not known)"));
         assert!(of(Some(&[])).contains("LightFront on (no such part in its template)"));
-        assert!(lights(7, &[], None, |_| None, 0).contains("asked for none of its parts"));
+        assert!(lights(7, &[], None, &[], |_| None, 0).contains("asked for none of its parts"));
     }
 }

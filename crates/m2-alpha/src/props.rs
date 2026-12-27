@@ -104,6 +104,9 @@ struct PropModel {
     gate: Option<GateModel>,
     /// Its wind parts, a tree's or a bush's ([`Wind`]).
     wind: Option<Wind>,
+    /// Its node hierarchy, which a script's switched parts hide and turn
+    /// ([`m2_engine::bone_spin`]).
+    skeleton: Option<Arc<m2_engine::anim::Skeleton>>,
 }
 
 /// A model's wind parts ([`m2_engine::foliage_push`]): per node, what is
@@ -333,6 +336,14 @@ pub struct Props {
     /// they last summed (0..1): bound the first time a push reaches them
     /// (0x82414440 binds on its first update), dropped when they go.
     sways: HashMap<u32, (m2_engine::wind_sway::Sway, f32)>,
+    /// Each alarm tower template's `VehiclePart`s and turning bones, by id.
+    pub switch_parts: HashMap<u32, Vec<m2_engine::vehicle_parts::Part>>,
+    pub switch_spins: HashMap<u32, Vec<m2_engine::bone_spin::SpinRecord>>,
+    /// The parts the scripts switched on shown props, by entity
+    /// ([`Props::switch_part`]).
+    switched: HashMap<u32, m2_engine::bone_spin::Switched>,
+    /// Those asked of props not shown yet (kind, on), the last of a kind.
+    switch_asks: HashMap<u32, Vec<(u32, bool)>>,
     /// The world's foliage-push sources ([`m2_engine::foliage_push`]),
     /// and who holds them: people by index (her as `usize::MAX`) with
     /// their last place, helicopters by vehicle index.
@@ -590,8 +601,15 @@ use m2_engine::stream::MODEL_KEEP_MARGIN;
 /// What a loading thread decoded: a model (and, for a merged batch, the
 /// entities it is made of), or why not.
 /// A prop model decoded off the main thread: its model, the members of a
-/// merged batch, a gate's leaves and its wind parts.
-type Decoded = Result<(CpuModel, Vec<u32>, Option<GateModel>, Option<Wind>), String>;
+/// merged batch, a gate's leaves, its wind parts and its nodes.
+type DecodedModel = (
+    CpuModel,
+    Vec<u32>,
+    Option<GateModel>,
+    Option<Wind>,
+    Arc<m2_engine::anim::Skeleton>,
+);
+type Decoded = Result<DecodedModel, String>;
 
 /// By model: the level its props ask for, and how near (squared) the
 /// nearest is.
@@ -694,6 +712,43 @@ impl Props {
             }
         }
         swapped
+    }
+
+    /// `Vehicle.SetParts` on `entity`: its parts of `kind` go on or off
+    /// ([`m2_engine::bone_spin`]), if its template is an alarm tower's.
+    /// Asked before it is shown, it is done as it is.
+    pub fn switch_part(&mut self, entity: u32, kind: u32, on: bool) {
+        let Some(p) = self.shown.get(&entity) else {
+            let asks = self.switch_asks.entry(entity).or_default();
+            asks.retain(|a| a.0 != kind);
+            asks.push((kind, on));
+            return;
+        };
+        let Some(parts) = self.switch_parts.get(&p.template) else {
+            return;
+        };
+        let spins = self.switch_spins.get(&p.template);
+        self.switched
+            .entry(entity)
+            .or_insert_with(|| {
+                m2_engine::bone_spin::Switched::new(spins.map_or(&[], Vec::as_slice))
+            })
+            .set(parts, kind, on);
+    }
+
+    /// The switched parts `dt` seconds on: the bones turning turn.
+    pub fn step_switched(&mut self, dt: f32) {
+        let ready: Vec<u32> = (self.switch_asks.keys().copied())
+            .filter(|e| self.shown.contains_key(e))
+            .collect();
+        for e in ready {
+            for (kind, on) in self.switch_asks.remove(&e).unwrap_or_default() {
+                self.switch_part(e, kind, on);
+            }
+        }
+        for s in self.switched.values_mut() {
+            s.step(dt);
+        }
     }
 
     /// `entity`'s wind track, if bound, and the push it last summed.
@@ -1026,6 +1081,8 @@ impl Props {
             }
             self.parts_down.remove(&e);
             self.swings.remove(&e);
+            self.switched.remove(&e);
+            self.switch_asks.remove(&e);
             self.sinking.remove(&e);
             self.bodiless.remove(&e);
             let broken = self.broken.remove(&e).into_iter().flatten();
@@ -1177,6 +1234,7 @@ impl Props {
                 members: Vec::new(),
                 gate: None,
                 wind: None,
+                skeleton: None,
             }),
         );
     }
@@ -3648,7 +3706,7 @@ impl Props {
         cpu: Decoded,
     ) -> anyhow::Result<()> {
         let mut cpu = match cpu {
-            Ok((cpu, _, _, _)) => cpu,
+            Ok((cpu, ..)) => cpu,
             Err(e) => {
                 eprintln!("props: model {hash:08x} at level {level}: {e}");
                 return Ok(());
@@ -3732,7 +3790,7 @@ impl Props {
         level: u8,
         cpu: Decoded,
     ) -> anyhow::Result<()> {
-        let (mut cpu, members, gate, wind) = match cpu {
+        let (mut cpu, members, gate, wind, skeleton) = match cpu {
             Ok(cpu) => cpu,
             Err(e) => {
                 eprintln!("state layer model {hash:08x}: {e}");
@@ -3810,6 +3868,7 @@ impl Props {
                 members,
                 gate,
                 wind,
+                skeleton: Some(skeleton),
             }),
         );
         for e in queued {
@@ -4381,6 +4440,7 @@ impl Props {
             let swung = (self.swings.get(e).zip(m.gate.as_ref()))
                 .filter(|_| !p.wrecked)
                 .map(|(s, g)| g.gate.nodes(s.at));
+            let switched = self.switched.get(e).zip(m.skeleton.as_deref());
             match (
                 swung
                     .as_ref()
@@ -4390,11 +4450,17 @@ impl Props {
             ) {
                 (Some(nodes), _) => m.gpu.draw_moved(queue, at, nodes, false, &[]),
                 // Some parts broken, the rest standing; a tree's wind
-                // parts showing one set of the two.
-                (None, down) if !p.wrecked && (down.is_some() || m.wind.is_some()) => {
+                // parts showing one set of the two; the parts a script
+                // switched as they are.
+                (None, down)
+                    if !p.wrecked && (down.is_some() || m.wind.is_some() || switched.is_some()) =>
+                {
                     // What its state hides (its intact set when no part
                     // is down), and the wind set it isn't showing.
-                    let base = down.map_or_else(|| m.gpu.hidden_now(), |d| d.hidden.clone());
+                    let mut base = down.map_or_else(|| m.gpu.hidden_now(), |d| d.hidden.clone());
+                    if let Some((s, skel)) = switched {
+                        s.hide(skel, &mut base);
+                    }
                     let pushed = self.pushed.contains(e);
                     let hidden: Vec<bool> = match &m.wind {
                         Some(w) => {
@@ -4420,7 +4486,24 @@ impl Props {
                             m.gpu
                                 .draw_posed_as(backend, queue, at, &nodes, &skin, Some(&hide))?;
                         }
-                        _ => m.gpu.draw_hiding(queue, at, &hide),
+                        _ => match switched.and_then(|(s, k)| Some((k, s.pose(k)?))) {
+                            // A bone of its own turning (a tower's light):
+                            // in another place each frame.
+                            Some((skel, pose)) => {
+                                queue.moved(true);
+                                let nodes = skel.model_matrices(&pose);
+                                let skin = skel.skin_matrices(&pose);
+                                m.gpu.draw_posed_as(
+                                    backend,
+                                    queue,
+                                    at,
+                                    &nodes,
+                                    &skin,
+                                    Some(&hide),
+                                )?;
+                            }
+                            None => m.gpu.draw_hiding(queue, at, &hide),
+                        },
                     }
                 }
                 _ => match &gone {
@@ -4830,7 +4913,10 @@ impl Loaders {
                                         });
                                     // Its wind parts' two sets, if it has them.
                                     let wind = Wind::of(&parsed);
-                                    Ok((cpu, members, gate, wind))
+                                    let skeleton = Arc::new(m2_engine::anim::Skeleton::from_nodes(
+                                        &parsed.nodes,
+                                    ));
+                                    Ok((cpu, members, gate, wind, skeleton))
                                 })
                                 .map_err(|e| e.to_string())
                         }))
@@ -4911,6 +4997,7 @@ mod tests {
                 members: Vec::new(),
                 gate: None,
                 wind: None,
+                skeleton: None,
             }),
         );
         assert_eq!(
@@ -5000,6 +5087,7 @@ mod tests {
                     pushed: vec![false, true, false],
                     skeleton: None,
                 }),
+                skeleton: None,
             }),
         );
         let pool = props.foliage.clone();
@@ -5078,6 +5166,7 @@ mod tests {
                     pushed: vec![false, true, false],
                     skeleton: Some(Arc::new(skeleton.clone())),
                 }),
+                skeleton: None,
             }),
         );
         // No push: nothing bound.
@@ -5115,6 +5204,111 @@ mod tests {
         assert!(props.sway(1).is_none());
     }
 
+    /// An alarm tower's switched parts: asked before it is shown they wait
+    /// for it, a template that is no tower's takes none, and they go with
+    /// it.
+    #[test]
+    fn a_towers_switched_parts_wait_for_it_and_go_with_it() {
+        use m2_engine::bone_spin::{CTRL_ROTATION, SpinRecord};
+        use m2_engine::vehicle_parts::Part;
+        let part = |kind, node| Part {
+            kind,
+            node,
+            effect: 0,
+        };
+        let mut props = Props::default();
+        props
+            .switch_parts
+            .insert(5, vec![part(3, 0x20), part(CTRL_ROTATION, 0x51)]);
+        props.switch_spins.insert(
+            5,
+            vec![SpinRecord {
+                name: 0x51,
+                bone: 0x20,
+                axis: Vec3::Y,
+                speed: 2.0,
+                up: 0.0,
+                down: 0.0,
+            }],
+        );
+        let prop = |template| Prop {
+            model: 7,
+            position: Vec3::ZERO,
+            rotation: Quat::IDENTITY,
+            wrecked: false,
+            template,
+            named: false,
+            preset: Default::default(),
+        };
+        props.switch_part(1, 3, false);
+        props.switch_part(1, 3, true);
+        props.switch_part(1, CTRL_ROTATION, true);
+        props.step_switched(1.0);
+        assert!(props.switched.is_empty());
+        props.shown.insert(1, prop(5));
+        props.shown.insert(2, prop(6));
+        props.switch_part(2, 3, false);
+        props.step_switched(0.5);
+        // Drawn: its light, a piece on node 1, turned; put out, not drawn.
+        let mut backend = m2_render::RecordingBackend::new();
+        let mut cpu = m2_engine::osprey::model();
+        cpu.pieces.truncate(1);
+        cpu.pieces[0].node = Some(1);
+        cpu.pieces[0].at = 1;
+        let rest = m2_engine::anim::Local {
+            translation: Vec3::ZERO,
+            rotation: Quat::IDENTITY,
+            scale: Vec3::ONE,
+        };
+        props.models.insert(
+            7,
+            Some(PropModel {
+                gpu: GpuModel::upload(&mut backend, &mut MaterialCache::new(), &cpu).unwrap(),
+                collision: None,
+                wreck: None,
+                breakup: None,
+                sent_off: None,
+                members: Vec::new(),
+                gate: None,
+                wind: None,
+                skeleton: Some(Arc::new(m2_engine::anim::Skeleton {
+                    name_hashes: vec![0x10, 0x20],
+                    parents: vec![None, Some(0)],
+                    rest: vec![rest; 2],
+                    inverse_bind: vec![Mat4::IDENTITY; 2],
+                })),
+            }),
+        );
+        let mut drawn = |props: &Props| -> Vec<Mat4> {
+            let mut queue = DrawQueue::new();
+            let (eye, all) = (Vec3::ZERO, Frustum::everything());
+            props
+                .draw(&mut backend, &mut queue, &Physics::new(), eye, &all, 1e3)
+                .unwrap();
+            let view = m2_render::View::default();
+            backend.take_commands();
+            backend.begin_frame(&view).unwrap();
+            queue.flush(&view, &mut backend).unwrap();
+            backend.end_frame().unwrap();
+            backend.draws().map(|d| d.world).collect()
+        };
+        props.shown.remove(&2);
+        let at = drawn(&props);
+        assert!(!at.is_empty());
+        let want = Mat4::from_rotation_y(1.0);
+        assert!(at.iter().all(|m| m.abs_diff_eq(want, 1e-5)), "{at:?}");
+        props.switch_part(1, 3, false);
+        assert!(drawn(&props).is_empty());
+        props.switch_part(1, 3, true);
+        let s = &props.switched[&1];
+        assert_eq!(s.lamps, [(0x20, true)]);
+        assert_eq!(s.spins[0].angle, 1.0);
+        assert!(props.switch_asks.is_empty() && !props.switched.contains_key(&2));
+        let mut physics = Physics::new();
+        props.hide(&mut physics, [1]);
+        assert!(props.switched.is_empty());
+    }
+
     /// Models of props left far behind are freed and wait to load again;
     /// one with a prop near, or one in play (knocked loose), is kept.
     #[test]
@@ -5144,6 +5338,7 @@ mod tests {
                 members: Vec::new(),
                 gate: None,
                 wind: None,
+                skeleton: None,
             })
         };
         // Near, far, and far but knocked loose.
@@ -5245,6 +5440,7 @@ mod tests {
                     members: Vec::new(),
                     gate: None,
                     wind: None,
+                    skeleton: None,
                 }),
             );
             props.levels.insert(model, level);
@@ -5520,6 +5716,7 @@ mod tests {
                     members: Vec::new(),
                     gate: None,
                     wind: None,
+                    skeleton: None,
                 }),
             );
             let shape = CollisionShape::cuboid(Vec3::new(5.0, 10.0, 5.0));
@@ -5580,6 +5777,7 @@ mod tests {
                     members: Vec::new(),
                     gate: None,
                     wind: None,
+                    skeleton: None,
                 }),
             );
             let push = BlastPush {

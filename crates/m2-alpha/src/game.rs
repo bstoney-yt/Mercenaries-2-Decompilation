@@ -2602,6 +2602,8 @@ impl Game {
         // People walking and helicopters' rotors push plants: trees and
         // bushes with wind parts show their swaying set while pushed.
         self.blow_foliage(dt);
+        // A raised alarm tower's light turns.
+        self.scene.props.step_switched(dt);
         split("vehicles: winches, cargo, sink, foliage");
         if let Some(world) = &mut self.scene.world {
             let driven = self

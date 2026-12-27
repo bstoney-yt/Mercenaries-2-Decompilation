@@ -11155,6 +11155,13 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
                 set_turret(&mut game.scene.vehicles[i], physics, *turret, *angle, *yaw);
             }
         }
+        // `Vehicle.SetParts` (0x82348AF8): an alarm tower's lamp and the
+        // bone that turns it ([`crate::props::Props::switch_part`]).
+        Command::Vehicle(VehicleCommand::Part { vehicle, part, on }) => {
+            game.scene
+                .props
+                .switch_part(*vehicle, u32::from(*part), *on);
+        }
         Command::WinchState { carrier, state } => {
             let s = [
                 WinchState::Retracted,
@@ -12974,9 +12981,11 @@ fn alarm_raised(
     };
     let props = &game.scene.props;
     let index = game.scene.world.as_ref().map(|w| &w.index);
-    let parts = props
-        .template_of(tower)
-        .and_then(|t| index?.template_db.alarm_parts.get(&t));
+    let template = props.template_of(tower);
+    let parts = template.and_then(|t| index?.template_db.alarm_parts.get(&t));
+    let spins = template
+        .and_then(|t| index?.template_db.alarm_spins.get(&t))
+        .map_or(&[][..], Vec::as_slice);
     let hidden = props.hidden_now(tower).unwrap_or_default();
     let known = props.placed(tower).and_then(|(model, _)| nodes.get(&model));
     let node = |name: u32| {
@@ -12995,7 +13004,14 @@ fn alarm_raised(
         name,
         at,
         cues: crate::alarm_log::cues(tower, commands),
-        lights: crate::alarm_log::lights(tower, commands, parts.map(Vec::as_slice), node, lamps),
+        lights: crate::alarm_log::lights(
+            tower,
+            commands,
+            parts.map(Vec::as_slice),
+            spins,
+            node,
+            lamps,
+        ),
     }
 }
 
