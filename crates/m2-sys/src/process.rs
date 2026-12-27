@@ -1,5 +1,22 @@
 //! Ending the process at once.
 
+/// Makes the process's ordinary end hang, as a library's clean-up at exit
+/// could: a C exit handler that never returns. For a test of [`end_now`].
+#[cfg(windows)]
+pub fn hang_at_exit() {
+    unsafe extern "C" {
+        fn atexit(handler: extern "C" fn()) -> std::ffi::c_int;
+    }
+    extern "C" fn hang() {
+        loop {
+            std::thread::park();
+        }
+    }
+    // SAFETY: the C library keeps the function's address alone, and the
+    // function is there for as long as the process.
+    unsafe { atexit(hang) };
+}
+
 /// Ends the process with `code` now, whatever its other threads are doing:
 /// nothing is flushed, dropped or waited for, and neither the C library's
 /// exit handlers nor the libraries' own clean-up run (`std::process::exit`
