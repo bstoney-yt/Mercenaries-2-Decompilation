@@ -6,6 +6,11 @@ the game's data and a play test.** No drawing was changed; the log now names
 more of the ways a road can be put up pale. Evidence levels are those of
 [the fidelity README](../README.md).
 
+**Later findings are in [road-shading-levels.md](road-shading-levels.md)**: two
+defects of far roads' highlights corrected, and points 1 and 3 of the record
+below replaced (`RoadRend` does not draw roads; the 360 draws road pieces with
+the ground).
+
 ## Can `main` still draw a far road white?
 
 Yes, by the ways below. None is shown to be what was seen. "Pale" is the flat
