@@ -90,9 +90,11 @@ one from 21 km/h comes to 42.
 
 ## Open
 
-- **The half push is still 17 to 22% low** in the headless ride. Not
-  explained. Rounding the original's 9 to a whole degree covers at most 0.5
-  of the 1.5 to 2 deg/s; the stand-in's guessed values may hold the rest.
+- The half push was still 17 to 22% low in the headless ride. **Found
+  since:** the front spring lies along the raked fork
+  ([motorbike-half-push.md](motorbike-half-push.md)). The rides measured
+  there use the bike's whole record, so they replace the "Now" columns
+  above.
 - **The original's wheel angle** was reported as 27.0 and 20.5 degrees on the
   full pushes against 18.9 and 14.5 now (the half pushes the same way). The
   recorded curve fits the port's
@@ -111,8 +113,8 @@ one from 21 km/h comes to 42.
 ## Verification
 
 `a_push_asks_what_the_originals_wheel_showed`,
-`the_choppers_stand_in_rides_as_our_build_was_measured`,
-`a_player_on_the_chopper_turns_it_as_the_original`,
+`the_chopper_rides_as_our_old_build_was_measured`,
+`a_player_on_the_chopper_turns_it_as_the_original_at_any_frame_rate`,
 `a_player_steers_both_sides_alike_and_a_full_push_whole`,
 `a_players_car_loses_its_spin_by_its_record`. In play: ride the Chopper and a
 sport bike with half and full pushes, then keys, and a car, and keep the
