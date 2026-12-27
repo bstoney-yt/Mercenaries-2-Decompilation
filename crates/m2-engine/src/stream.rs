@@ -1169,7 +1169,9 @@ impl World {
         let loose = self.loose.values().map(|l| l.memory(seen)).sum();
         let models = self.gpu_models().map(|m| m.memory(seen)).sum();
         let cell = |s: &Slot<TerrainGpu>| match s {
-            Slot::Ready(t) => vec(&t.ranges) + vec(&t.held),
+            Slot::Ready(t) => {
+                vec(&t.ranges) + vec(&t.held) + vec(&t.level.patches) + vec(&t.level.textures)
+            }
             Slot::Loading | Slot::Failed => 0,
         };
         let ground = self.cells.values().chain(self.tiles.values());
@@ -1189,7 +1191,8 @@ impl World {
             + map(&self.by_entity)
             + map(&self.read_keys)
             + map(&self.member_of)
-            + map(&self.member_object);
+            + map(&self.member_object)
+            + map(&self.tree_fades);
         vec![
             Held::new(
                 "read, not yet uploaded",
@@ -4231,6 +4234,19 @@ mod tests {
         world.cells.insert(2, Slot::Ready(ground));
         let (n, bytes) = held(&world, "ground cells and tiles");
         assert!(n == 1 && bytes > 1600, "{bytes}");
+        // The patches and shading maps a cell goes by for its level.
+        let Some(Slot::Ready(ground)) = world.cells.get_mut(&2) else {
+            panic!("it is up");
+        };
+        ground.level.patches = vec![(Vec3::ZERO, 70.0, 0); 100];
+        ground.level.textures = vec![11; 100];
+        let more = (100 * size_of::<(Vec3, f32, u8)>() + 400) as u64;
+        assert_eq!(held(&world, "ground cells and tiles"), (1, bytes + more));
+        // Each tree whose model is in has a fade distance of its own.
+        let (_, bytes) = held(&world, "tables of placed objects");
+        world.tree_fades.extend((0..1000).map(|i| (i, 90.0)));
+        let (_, grown) = held(&world, "tables of placed objects");
+        assert!(grown >= bytes + 12_000, "{bytes}, then {grown}");
     }
 
     fn heights(columns: usize, rows: usize, dry: &[(usize, usize)]) -> WaterHeights {

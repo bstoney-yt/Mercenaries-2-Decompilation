@@ -19,9 +19,12 @@ still open. The next long run's `memory:` lines are to settle it.**
      wake or change band, come at the level their band asks (`model_at`).
      This may be much of what is held (inferred, not measured);
    - a texture the island's loader wants is kept whole until it is freed;
-     the original lets it go coarser as that holder goes. On the bot this
-     costs no memory of the game's (item 5), on a real GPU it costs the
-     GPU's;
+     the original lets it go coarser as that holder goes. The exception:
+     roads' and pavements' specular and normal maps go by their cell's
+     quality level, one colour at the coarsest
+     ([road-shading-levels.md](road-shading-levels.md)), unless something
+     else wants them whole. On the bot this costs no memory of the game's
+     (item 5), on a real GPU it costs the GPU's;
    - nothing asks whether there is room before a read is taken in (no
      GPU-heap check).
 
@@ -35,6 +38,7 @@ still open. The next long run's `memory:` lines are to settle it.**
    | props' models | none shown in range, nor knocked loose or otherwise in play (`props.rs` `free_far_models`) |
    | a vehicle's buffers and hold on its materials | it sleeps (`scene.rs` `hibernate_vehicles`); its entry, parts and spec stay |
    | textures and materials | their last holder lets go (`MaterialCache::release`) |
+   | roads' and pavements' finer specular and normal maps | their cell goes to a coarser level (`stream.rs` `CellLevel::update`); a coarser copy, or one colour, stays |
 
    | Never freed while the game is played | Where |
    |---|---|
