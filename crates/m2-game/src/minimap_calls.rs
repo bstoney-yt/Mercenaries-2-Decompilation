@@ -5,9 +5,14 @@
 //! (`MrxGuiManager`, vz_73962eb2 line 108) keeps the player's `Minimap`
 //! widget as the global of that name, and `MrxGuiBase`'s `MinimapWidget`
 //! hands the widget's calls to the engine's natives. OilCon002
-//! (vz_e11703e1) is the one script that adds blips this way: its
-//! `HackVans` puts one on each of the four armoured trucks at once and
-//! `HackRand` one on a truck at random, over and over.
+//! (vz_e11703e1) is the one script that adds blips this way, in four places:
+//! `NetSafeStartHack` (line 1207) on each listening post, `HackVans` (1303)
+//! on the four armoured trucks at once, `HackRand` (1340) on a truck at
+//! random, over and over, and `PostAlert` (1931) on a delivered post that
+//! has been moved off its spot. It animates them through the HUD's
+//! interface (`Hud.Radar:AnimateObjectiveSize`, `...Alpha`; vz_7f4bf50e
+//! lines 305 and 346), which fills in what is left out and calls the
+//! widget's own.
 //!
 //! From the 360 code: the native (`_GuiInternal.MinimapAddObjective`,
 //! 0x82320DF0) puts the blip straight on the radar (0x82388580). Here the
@@ -180,9 +185,9 @@ mod tests {
     use crate::events::guid_value;
     use crate::mission::{GameData, Mission};
 
-    /// A made-up widget class and HUD interface, shaped as the scripts'
-    /// are: the interface calls the widget, and a blip's network copy
-    /// follows unless told not to.
+    /// A made-up widget class, which only notes its calls, and a made-up
+    /// HUD interface whose animations take a table, fill in the least size
+    /// and call the widget, as the scripts' interface does.
     const GUI: &str = r#"
         MrxGuiBase = { MinimapWidget = {} }
         local W = MrxGuiBase.MinimapWidget
@@ -191,6 +196,16 @@ mod tests {
         for _, name in ipairs({ "AddObjective", "AddObjectiveWithGuid", "DeleteObjective",
             "AnimateObjectiveSize", "AnimateObjectiveAlpha" }) do
             W[name] = function(self, blip) table.insert(seen, name .. " " .. tostring(blip)) end
+        end
+        Hud = { Radar = {} }
+        function Hud.Radar:AnimateObjectiveSize(t)
+            Minimap:AnimateObjectiveSize(t.sName, t.nDuration, t.nMinWidth or 2,
+                t.nMinHeight or 2, t.nMaxWidth, t.nMaxHeight, t.bOneWay,
+                t.nSpeedWidth, t.nSpeedHeight)
+        end
+        function Hud.Radar:AnimateObjectiveAlpha(t)
+            Minimap:AnimateObjectiveAlpha(t.sName, t.nDuration, t.nMinAlpha, t.nMaxAlpha,
+                t.bOneWay, t.nSpeed)
         end
     "#;
 
@@ -248,6 +263,47 @@ mod tests {
         // The widget still had every call, once.
         let seen: usize = m.lua().load("return #seen").eval().unwrap();
         assert_eq!(seen, 7);
+    }
+
+    // The way OilCon002 animates its blips: added to the widget, animated
+    // through the interface. A truck's fades; a post's and an alert's pulse
+    // from the native's size, and the alert's is taken off.
+    #[test]
+    fn a_scripts_blips_are_animated_through_the_interface() {
+        let mut m = contract();
+        m.run(
+            r#"Minimap:AddObjectiveWithGuid("van", truck1, 0, 0, 0, 255, 200, 0, 8, 8,
+                   "made_up_icon", true, nil, nil, 6)
+               Hud.Radar:AnimateObjectiveAlpha({ sName = "van", nDuration = 30,
+                   nMinAlpha = 0.1, nMaxAlpha = 0.5, nSpeed = 4 })
+               Minimap:AddObjectiveWithGuid("post", truck2, 0, 0, 0, 0, 255, 255, nil, nil,
+                   "made_up_icon", true, nil, nil, 6)
+               Hud.Radar:AnimateObjectiveSize({ sName = "post", nDuration = 60,
+                   nMaxWidth = 10, nMaxHeight = 10, nSpeedWidth = 25, nSpeedHeight = 25 })
+               Minimap:AddObjectiveWithGuid("alert", truck3, 0, 0, 0, 255, 0, 0, nil, nil,
+                   "made_up_icon", true, nil, nil, 5)
+               Hud.Radar:AnimateObjectiveSize({ sName = "alert", nDuration = 60,
+                   nMaxWidth = 15, nMaxHeight = 15, nSpeedWidth = 45, nSpeedHeight = 45 })"#,
+            "blips",
+        )
+        .unwrap();
+        let size = |m: &Mission, name: &str| m.world().borrow().hud.radar[name].size[0];
+        assert_eq!((size(&m, "post"), size(&m, "alert")), (3.0, 3.0));
+        m.tick(0.2);
+        assert!((size(&m, "post") - 8.0).abs() < 0.01);
+        assert!((size(&m, "alert") - 12.0).abs() < 0.01);
+        assert_eq!(m.world().borrow().hud.radar["van"].alpha, 127);
+        assert_eq!(size(&m, "van"), 8.0);
+        // Up to the most, then down again, and never far outside.
+        let mut sizes = Vec::new();
+        for _ in 0..40 {
+            m.tick(0.05);
+            sizes.push(size(&m, "post"));
+        }
+        assert!(sizes.iter().all(|s| (0.7..=11.3).contains(s)), "{sizes:?}");
+        assert!(sizes.iter().any(|&s| s < 3.0) && sizes.iter().any(|&s| s > 9.0));
+        m.run(r#"Minimap:DeleteObjective("alert")"#, "off").unwrap();
+        assert_eq!(names(&m), ["post", "van"]);
     }
 
     #[test]

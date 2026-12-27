@@ -18,10 +18,11 @@ the research folder) and the 360 disc's layer data.
 |---|---|---|
 | The trucks' layers come in | `LoadVansLayer`, 358 | works (seen in the log) |
 | 2 s later one of the **four** trucks is picked at random as the hostage's | `StartVansMoving`, 379 | works |
-| The posts blink while the search starts | `NetSafeStartHack`, 1204 | the blips show; their pulsing does not (see "Left as it is") |
+| The three posts are blipped, cyan (0, 255, 255), pulsing from size 2 to 10, till the search ends | `NetSafeStartHack`, 1207 and 1208 | **was lost; now works** |
 | 12 s into the search **all four trucks are blipped at once**, for 10 s: orange (255, 200, 0), size 8, kept on the minimap's rim, fading in and out | `HackVans`, 1299 | **was lost; now works** |
 | Then one truck at random each second, up for 0.9 s, till 40 s | `HackRand`, 1322 | **was lost; now works** |
-| Then every such blip goes and the one picked truck gets the objective's marker | `StartHijackObjective`, 496 | works: the one marker that was seen |
+| Earlier, until all the posts are placed (`bCheckActive`, 88 and 1569): a delivered post moved more than 10 m off its spot is blipped, red (255, 0, 0), icon `HUD_objective_action`, pulsing up to size 15, for 5 s | `PostAlert`, 1931 and 1932 (from `CheckPost`, 1693) | **was lost; now works** |
+| When the search ends every such blip goes and the one picked truck gets the objective's marker | `StartHijackObjective`, 496 | works: the one marker that was seen |
 | The trucks drive | **no script call**: the layer's own `AiPatrol` | taken since 2026-12-25, not yet seen in play |
 
 **Why the blips were lost.** The script calls the minimap widget itself
@@ -36,10 +37,16 @@ below are the script's calls, not blips that were drawn.
 **Now** (`m2-game` `minimap_calls.rs`): what a script adds to the widget
 itself goes on the drawn radar, and the widget's `DeleteObjective`,
 `AnimateObjectiveSize` and `AnimateObjectiveAlpha` (0x82321168, 0x823213F0)
-act on such blips, and on no others. Of the scripts only this one adds blips
-so. Run with the original's scripts, without the game around them: none of
-the four trucks was on the radar before; now all four are from 12 s, one at a
-time from 22 s, none at 41 s.
+act on such blips, and on no others. The script animates them through the
+HUD's interface (`Hud.Radar:AnimateObjectiveSize` and `...Alpha`,
+vz_7f4bf50e lines 305 and 346), which calls the widget's own. Of the scripts
+only this one adds blips so, at the four places in the table.
+
+Run with the original's scripts, without the game around them: none of the
+four trucks was on the radar before; now all four are from 12 s, one at a
+time from 22 s, none at 41 s. The posts' and the alert's blips were not in
+that run (no such objects in it); they are read from the script and tested
+with made-up ones.
 
 So "all marked while guessing, one marked after" is what the original does.
 All four are marked together for 10 s, not for the whole search.
@@ -145,8 +152,9 @@ Found on the way. Each reaches other contracts, so none was changed here:
   such as tanks, helicopters and AA guns ask for) send no co-op copy, so they
   never reach the drawn radar.
 - `Hud.Radar:AnimateObjectiveSize`, `...Alpha` and `...Sonar` on the
-  interface's blips do nothing in play: the scripts' interface takes the
-  place of the port's `Hud.Radar`, and its widget calls lead nowhere.
+  blips the interface itself adds do nothing in play (on those a script adds
+  to the widget the first two now work, see above): the scripts' interface
+  takes the place of the port's `Hud.Radar`, and its widget calls lead nowhere.
   `hud-markers.md`, `lua-natives.md` and `coverage.md` count these
   animations as served; that holds only where the scripts' HUD is not loaded.
 - Two scripts take an interface blip off with `Minimap:DeleteObjective`
@@ -163,8 +171,10 @@ Found on the way. Each reaches other contracts, so none was changed here:
 
 ## Play check
 
-Reach the hostage part (three listening posts delivered). During the search,
-watch the minimap: from about 12 s four orange blips together for 10 s, then
+Before the last listening post is delivered, move a delivered one more than
+10 m: a red blip should pulse there for 5 s. Then reach the hostage part
+(three posts delivered). During the search, watch the minimap: the three
+posts pulse in cyan; from about 12 s four orange blips together for 10 s, then
 one jumping from truck to truck, then one marker staying. Blips of far trucks
 sit on the rim. Go to the trucks: all four should be driving. Send the log either way.
 
@@ -176,6 +186,7 @@ Whether the parked trucks are why is not known.
 ## Tests
 
 - `a_script_blips_several_trucks_at_once_and_takes_them_off`,
+  `a_scripts_blips_are_animated_through_the_interface`,
   `what_a_call_leaves_out_takes_the_widgets_defaults`,
   `a_blip_added_again_keeps_its_animation`,
   `the_interfaces_blips_are_left_as_they_were`,
