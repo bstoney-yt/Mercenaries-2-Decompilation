@@ -9,13 +9,14 @@ its road search in [road-routes.md](../road-routes.md).
 
 - **Original:** the 360 draws the route on the minimap
   (`MinimapWidget_DrawTrail` 0x82388DC0, recovered code). **Unknown:** its
-  colour, its width and which layers it lies between.
+  colour and its width. It lies over the radar's movie and under the icons
+  ([minimap-layers.md](minimap-layers.md)).
 - **Ours, before:** nothing drew it there.
 - **Ours, now** (`crates/m2-alpha/src/gps.rs`; `TRAIL` and `minimap` in
   `gamehud.rs`): drawn along its roads, turned with the map and cut at the
-  rim. **Invented:** its colour (RGBA 255, 160, 0, 255), its width (a paved
-  road's) and its layer (over the roads and zones, under the objective
-  markers). **Inferred:** the route is worked out with the PDA shut.
+  rim. **Invented:** its colour (RGBA 255, 160, 0, 255) and its width (a paved
+  road's). Its layer is the original's: over the roads and zones, under the
+  objective markers. **Inferred:** the route is worked out with the PDA shut.
 - **Verification:** synthetic tests only:
   `the_minimap_draws_the_route_to_a_waypoint`,
   `the_hud_draws_the_waypoint_and_forgets_it_when_the_scripts_clear_it`,
@@ -32,19 +33,8 @@ the game flow enters `InGame` or three other states
 ([player-slot.md](../player-slot.md)). The port clears it only on the map's
 command and `Player.ClearGPS`.
 
-## Unexplained: a shadow over the minimap
+## A shadow over the minimap
 
-Unknown pending investigation. Playtest of 2026-12-24, native Linux: the disc
-looked nearly black, the roads dull yellow. **Not fixed**; no brightness was
-changed.
-
-- **Ours:** one backdrop (`global_gui_hud_radar`, black at alpha 162 by the
-  module doc's reading of a copy), so the land shows 36% of the scene, as
-  fitted to PC footage (**Approximated**).
-- **Unknown:** whether something else is drawn over or under it, or whether
-  it is that 36% over a dark scene.
-- **What the log now says:** `minimap: the disc's layers:` (the minimaps
-  drawn, and all else over the middle of one), `minimap: the backdrop` (its
-  texture's size and its disc's RGBA) and `ui: the HUD is drawn in` (the
-  format the HUD blends in). Send these lines with the next play test, with
-  the disc's look by day beside the original's.
+Reported from the playtest of 2026-12-24 (native Linux). The layers the
+original draws are now read from its code and data, and the port's zones and
+sea differed: see [minimap-layers.md](minimap-layers.md).
