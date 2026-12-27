@@ -30,8 +30,9 @@ use m2_engine::world::Templates;
 use m2_math::glam::{Mat4, Quat, Vec3};
 use m2_render::{
     BlendMode, BufferUsage, DrawCall, DrawQueue, Geometry, IndexBufferDesc, IndexBufferHandle,
-    IndexFormat, Layer, MaterialDesc, MaterialId, PointLight, Primitive, RenderBackend, Topology,
-    VertexBufferDesc, VertexBufferHandle, VertexFormat, VertexLayout, VertexSemantic, View,
+    IndexFormat, Layer, MaterialDesc, MaterialId, PipelineSpec, PointLight, Primitive,
+    RenderBackend, TextureHandle, Topology, VertexBufferDesc, VertexBufferHandle, VertexFormat,
+    VertexLayout, VertexSemantic, View,
 };
 
 use crate::combat::{FxTemplate, GameFx};
@@ -44,6 +45,56 @@ const VERTEX: usize = 3 + 2 + 4;
 /// lighting (invented: the keys' grey smoke read dark against the
 /// footage's at 1, washed out at 1.2).
 const SHADE: f32 = 0.85;
+
+/// How the particles' vertices are laid out ([`quad`] writes them).
+fn layout() -> Result<VertexLayout, m2_render::buffer::LayoutError> {
+    use VertexFormat::*;
+    use VertexSemantic::*;
+    VertexLayout::packed(&[(Position, Float3), (TexCoord(0), Float2), (Color, Float4)])
+}
+
+/// What particles of `blend` are drawn with, from the atlas `texture`.
+fn material(texture: Option<TextureHandle>, blend: BlendMode) -> MaterialDesc {
+    MaterialDesc {
+        texture,
+        color: [1.0; 4],
+        blend,
+        double_sided: true,
+        lit: false,
+        vertex_color: true,
+        fog: true,
+        clamp: true,
+        ..MaterialDesc::default()
+    }
+}
+
+/// The blends particles are drawn with: smoke and dust, then fire,
+/// flashes and sparks.
+const BLENDS: [BlendMode; 2] = [BlendMode::Translucent, BlendMode::Additive];
+const TOPOLOGY: Topology = Topology::TriangleList;
+
+/// The pipelines every particle draw needs, one for each of [`BLENDS`]:
+/// the port's own vertices, so known before any of the game's files are
+/// read ([`crate::warmup`] builds them ahead of the first explosion).
+pub fn pipelines() -> Vec<PipelineSpec> {
+    let Ok(layout) = layout() else {
+        return Vec::new();
+    };
+    BLENDS
+        .iter()
+        .map(|&blend| {
+            let m = material(None, blend);
+            PipelineSpec::Draw {
+                layout: layout.clone(),
+                topology: TOPOLOGY,
+                strip_index: None,
+                blend: m.blend.into(),
+                double_sided: m.double_sided,
+                depth_bias: m.depth_bias,
+            }
+        })
+        .collect()
+}
 
 /// How a template's effects resolved, for the log and the round's
 /// numbers.
@@ -195,51 +246,6 @@ impl ParticleDraw {
             .texture(ATLAS_TEXTURE, 2048)
             .context("the particle atlas")?;
         let (texture, _) = upload_texture(backend, &atlas)?;
-        let mut define = |blend| {
-            materials.define(
-                backend,
-                &MaterialDesc {
-                    texture: Some(texture),
-                    color: [1.0; 4],
-                    blend,
-                    double_sided: true,
-                    lit: false,
-                    vertex_color: true,
-                    fog: true,
-                    clamp: true,
-                    ..MaterialDesc::default()
-                },
-            )
-        };
-        let blended = define(BlendMode::Translucent)?;
-        let glowing = define(BlendMode::Additive)?;
-        use VertexFormat::*;
-        use VertexSemantic::*;
-        let layout =
-            VertexLayout::packed(&[(Position, Float3), (TexCoord(0), Float2), (Color, Float4)])?;
-        let vb = backend.create_vertex_buffer(
-            &VertexBufferDesc {
-                layout,
-                vertex_count: (CAPACITY * 4) as u32,
-                usage: BufferUsage::Dynamic,
-            },
-            None,
-        )?;
-        let indices: Vec<u8> = (0..CAPACITY as u16)
-            .flat_map(|q| {
-                let v = q * 4;
-                [v, v + 1, v + 2, v, v + 2, v + 3]
-            })
-            .flat_map(u16::to_le_bytes)
-            .collect();
-        let ib = backend.create_index_buffer(
-            &IndexBufferDesc {
-                format: IndexFormat::U16,
-                index_count: (CAPACITY * 6) as u32,
-                usage: BufferUsage::Static,
-            },
-            Some(&indices),
-        )?;
         let textures: usize = lib
             .effects
             .values()
@@ -261,6 +267,43 @@ impl ParticleDraw {
                 .sum::<usize>(),
             lib.by_template.len()
         );
+        Self::new(backend, materials, lib, texture)
+    }
+
+    /// Draws `lib`'s effects from the atlas `texture`: its materials and
+    /// buffers made, nothing running.
+    fn new(
+        backend: &mut dyn RenderBackend,
+        materials: &mut MaterialCache,
+        lib: Library,
+        texture: TextureHandle,
+    ) -> anyhow::Result<Self> {
+        let [blended, glowing] =
+            BLENDS.map(|blend| materials.define(backend, &material(Some(texture), blend)));
+        let (blended, glowing) = (blended?, glowing?);
+        let vb = backend.create_vertex_buffer(
+            &VertexBufferDesc {
+                layout: layout()?,
+                vertex_count: (CAPACITY * 4) as u32,
+                usage: BufferUsage::Dynamic,
+            },
+            None,
+        )?;
+        let indices: Vec<u8> = (0..CAPACITY as u16)
+            .flat_map(|q| {
+                let v = q * 4;
+                [v, v + 1, v + 2, v, v + 2, v + 3]
+            })
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let ib = backend.create_index_buffer(
+            &IndexBufferDesc {
+                format: IndexFormat::U16,
+                index_count: (CAPACITY * 6) as u32,
+                usage: BufferUsage::Static,
+            },
+            Some(&indices),
+        )?;
         Ok(Self {
             lib,
             sim: Particles::default(),
@@ -790,6 +833,16 @@ impl ParticleDraw {
     ) -> anyhow::Result<()> {
         self.sprites.clear();
         self.sim.sprites(&self.lib, &mut self.sprites);
+        self.queue_sprites(backend, queue, view)
+    }
+
+    /// Queues the sprites gathered for this frame.
+    fn queue_sprites(
+        &mut self,
+        backend: &mut dyn RenderBackend,
+        queue: &mut DrawQueue,
+        view: &View,
+    ) -> anyhow::Result<()> {
         if self.sprites.is_empty() {
             return Ok(());
         }
@@ -837,7 +890,7 @@ impl ParticleDraw {
             queue.push(Primitive {
                 call: DrawCall {
                     material: if glow { self.glowing } else { self.blended },
-                    topology: Topology::TriangleList,
+                    topology: TOPOLOGY,
                     vertex_buffer: self.vb,
                     geometry: Geometry::Indexed {
                         buffer: self.ib,
@@ -1095,6 +1148,61 @@ fn explosion_effects(lib: &Library, templates: &Templates) -> HashMap<u32, Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The first smoke and the first glow a run draws build no pipeline:
+    /// with no list from an earlier run, they were built ahead. (Built as
+    /// drawn, the driver's first time took 0.6 to 2.0 s each,
+    /// `docs/fidelity/gaps/strike-first-use-stalls.md`.)
+    #[test]
+    fn a_first_runs_first_explosion_builds_no_pipeline() {
+        use m2_render::gpu::WgpuBackend;
+        let mut backend = match WgpuBackend::headless(64, 64) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("skipping: no GPU adapter ({e})");
+                return;
+            }
+        };
+        let dir = std::env::temp_dir().join(format!("m2-first-blast-{}", std::process::id()));
+        crate::warmup::set_dir(dir.clone());
+        crate::warmup::start(&mut backend, true);
+        let texture = backend
+            .create_texture(
+                &m2_render::TextureDesc {
+                    width: 1,
+                    height: 1,
+                    format: m2_render::TextureFormat::Rgba8Srgb,
+                },
+                &[&[255; 4]],
+            )
+            .unwrap();
+        let mut draw = ParticleDraw::new(
+            &mut backend,
+            &mut MaterialCache::default(),
+            Library::default(),
+            texture,
+        )
+        .unwrap();
+        let sprite = |glow, z| Sprite {
+            at: Vec3::new(0.0, 0.0, z),
+            size: 1.0,
+            turn: 0.0,
+            uv: [0.0, 0.0, 1.0, 1.0],
+            colour: [1.0; 4],
+            glow,
+        };
+        draw.sprites = vec![sprite(false, -6.0), sprite(true, -5.0)];
+        let view = View::perspective(Vec3::ZERO, Vec3::NEG_Z, 1.0, 1.0, 1.0, 100.0);
+        let mut queue = DrawQueue::new();
+        let _ = backend.take_pipeline_work();
+        backend.begin_frame(&view).unwrap();
+        draw.queue_sprites(&mut backend, &mut queue, &view).unwrap();
+        let drawn = queue.flush(&view, &mut backend).unwrap().draws;
+        backend.end_frame().unwrap();
+        let made = backend.take_pipeline_work().made;
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!((drawn, made), (2, 0), "(draws, pipelines they built)");
+    }
 
     /// An explosion's effects are its own and its stand-ins'; one that a
     /// fire shows too tells nothing.

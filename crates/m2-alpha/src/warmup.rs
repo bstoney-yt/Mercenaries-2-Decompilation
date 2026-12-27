@@ -18,13 +18,22 @@
 //!   beside them (`pipelines-<adapter key>.bin`) and handed back on the
 //!   next run, so the warm-up itself compiles less.
 //!
-//! A first run has no list: there is no built-in set, since the keys are
-//! made of the vertex layouts the game's models bring, known only once
-//! they load. It builds as before and leaves the list for the next.
+//! A first run has no list. Most keys are made of the vertex layouts the
+//! game's models bring, known only once they load: those it builds as
+//! before and leaves in the list for the next. The particles' are the
+//! port's own and always the same, so they are built ahead on every run,
+//! list or not ([`ahead`]): the first explosion may draw the first glow,
+//! and where the driver had never built it that took 0.6 to 0.8 s (the
+//! first smoke 1.3 to 2.0 s) inside the frame
+//! (`docs/fidelity/gaps/strike-first-use-stalls.md`).
 //!
 //! Provenance: port-side and invented throughout. The 360 ships its
 //! shaders precompiled and builds nothing at draw time; this changes when
-//! the port's pipelines are built, never what is drawn.
+//! the port's pipelines are built, never what is drawn. That the
+//! particles' are ready before play is as the 360 has it: its effects
+//! manager's load makes the particle renderer, which asks for its shaders
+//! there and then (from the 360 code: 0x821D89C8 -> 0x821E2F00 ->
+//! 0x821E3AC8).
 //! `--pipeline-warm-check` ([`verdict`]) is the check: no pipeline built
 //! by a draw once the scripts have given her the controls, whatever is on
 //! screen, nor once a loading screen has closed with the screen down.
@@ -144,6 +153,19 @@ impl Watch {
     }
 }
 
+/// What a run builds ahead: the pipelines the list of an earlier run has
+/// (`listed`), and the particles' ([`crate::particles::pipelines`])
+/// whether it has them or not.
+pub fn ahead(listed: &[PipelineSpec]) -> VecDeque<PipelineSpec> {
+    let mut out: VecDeque<PipelineSpec> = listed.iter().cloned().collect();
+    for spec in crate::particles::pipelines() {
+        if !out.contains(&spec) {
+            out.push_back(spec);
+        }
+    }
+    out
+}
+
 #[derive(Debug, Default)]
 struct State {
     dir: Option<PathBuf>,
@@ -187,14 +209,14 @@ pub fn start(backend: &mut WgpuBackend, at_once: bool) {
                     specs.len(),
                     list.display()
                 );
-                s.pending = specs.iter().cloned().collect();
                 s.known = specs;
             }
             Err(_) => eprintln!(
-                "pipelines: no list at {} (a first run: built as drawn)",
+                "pipelines: no list at {} (a first run: built as drawn, but for the particles')",
                 list.display()
             ),
         }
+        s.pending = ahead(&s.known);
         s.driver_cache = match backend.pipeline_cache_key() {
             None => "none on this device".to_owned(),
             Some(key) => {
@@ -420,6 +442,29 @@ mod tests {
         assert_eq!(skipped, 0);
         assert_eq!(back.len(), 2);
         assert!(back.contains(&spec(PipelineBlend::Additive)));
+    }
+
+    #[test]
+    fn the_particles_pipelines_are_built_ahead_with_or_without_a_list() {
+        let blends = |specs: &VecDeque<PipelineSpec>| -> Vec<PipelineBlend> {
+            let blend = |s: &PipelineSpec| match s {
+                PipelineSpec::Draw { blend, .. } => *blend,
+                PipelineSpec::Shadow { .. } => PipelineBlend::Opaque,
+            };
+            specs.iter().map(blend).collect()
+        };
+        // A first run: smoke's and glow's.
+        let first = ahead(&[]);
+        assert_eq!(
+            blends(&first),
+            [PipelineBlend::Translucent, PipelineBlend::Additive]
+        );
+        // A list keeps its order; what it lacks of them follows, once.
+        let listed = [first[1].clone(), spec(PipelineBlend::Opaque)];
+        let next = ahead(&listed);
+        assert_eq!(next.iter().take(2).cloned().collect::<Vec<_>>(), listed);
+        assert_eq!(next.len(), 3);
+        assert_eq!(next[2], first[0]);
     }
 
     #[test]
