@@ -1177,6 +1177,46 @@ const PERCH_LEVEL: f32 = 1.5;
 const PERCH_STRIDE: f32 = 1.0;
 const PERCH_ARRIVE: f32 = 1.0;
 
+/// A fight broken off while she made for a spot to see the soldier from
+/// ([`Autoplay::vantage`]): whom she fought (`npcs[who]`), the spot, where
+/// she stood, when, and her headway to the spot till then
+/// ([`Autoplay::best`], [`Autoplay::moved`]).
+///
+/// Taken up again from where she stood, the fight goes on counting: with
+/// the count begun anew each time, a spot she couldn't get to held her for
+/// good. The nightly of 12-26: ChiCon051's tower guard stood down 14.0 s
+/// into each of 36 fights and fought again 1.0 s later; AllCon053's stood
+/// at [`DEFEND`]'s edge and she stepped over it every 7 s, 62 times. No
+/// fight came to [`HOP_AFTER`], and she stood by the outposts 544 and 454 s.
+/// Bot tuning, not behaviour of the game.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct BrokenOff {
+    who: usize,
+    spot: Vec3,
+    here: Vec3,
+    at: f32,
+    best: (f32, f32),
+    moved: Option<(Vec3, f32)>,
+}
+
+impl BrokenOff {
+    /// This, its headway's times moved on to `now` (the time between
+    /// doesn't count), if the fight taken up then from `here` is this one
+    /// still: the same soldier and spot, and she hasn't gone
+    /// [`HEADWAY_MOVE`] since.
+    fn resumed(self, vantage: Option<(usize, Vec3)>, here: Vec3, now: f32) -> Option<Self> {
+        let away = now - self.at;
+        (vantage == Some((self.who, self.spot)) && self.here.distance(here) <= HEADWAY_MOVE).then(
+            || Self {
+                at: now,
+                best: (self.best.0, self.best.1 + away),
+                moved: self.moved.map(|(p, t)| (p, t + away)),
+                ..self
+            },
+        )
+    }
+}
+
 /// The player playing herself.
 #[derive(Debug, Default)]
 pub struct Autoplay {
@@ -1282,6 +1322,9 @@ pub struct Autoplay {
     /// spot), and the spots that turned out no better.
     vantage: Option<(usize, Vec3)>,
     tried: Vec<Vec3>,
+    /// The fight she last broke off on her way to such a spot
+    /// ([`BrokenOff`]).
+    broken_off: Option<BrokenOff>,
     /// Soldiers she had no clear shot at and nowhere better to see from:
     /// where they stood, and until when she leaves them be
     /// ([`LEAVE_UNSEEN`]).
@@ -1824,7 +1867,27 @@ impl Autoplay {
                 self.what,
                 game.focus()
             );
+            let here = game.focus();
+            if let (Some(Goal::Shoot(i)), Some((who, spot))) = (&self.goal, self.vantage)
+                && *i == who
+            {
+                self.broken_off = Some(BrokenOff {
+                    who,
+                    spot,
+                    here,
+                    at: self.clock,
+                    best: self.best,
+                    moved: self.moved,
+                });
+            }
             self.fresh_headway();
+            if let Some((Goal::Shoot(i), _)) = &chosen
+                && let Some(b) = self.broken_off.take()
+                && b.who == *i
+                && let Some(b) = b.resumed(self.vantage, here, self.clock)
+            {
+                (self.best, self.moved) = (b.best, b.moved);
+            }
             self.arrived = None;
             self.steady = 0.0;
             self.blocked = 0.0;
@@ -6930,6 +6993,11 @@ impl Autoplay {
                 }
             }
             (None, _) => {
+                eprintln!(
+                    "autoplay {:.1} s: stuck on foot: {}",
+                    self.clock,
+                    foot_report(world, from, to)
+                );
                 p.character.position = to + Vec3::Y * 0.1;
                 p.character.velocity = Vec3::ZERO;
             }
@@ -8128,6 +8196,36 @@ pub(crate) fn stuck_report(
         ahead.join("; "),
         rises.join(", "),
         touching.join("; ")
+    )
+}
+
+/// For the log, as she hops on foot: what stands between `from` and `to`
+/// within 6 m, at three heights over her feet, and how much higher or
+/// lower `to` is. (The nightly of 12-26 said where she stood stuck, not
+/// against what.)
+fn foot_report(world: &m2_engine::World, from: Vec3, to: Vec3) -> String {
+    let way = (to - from).with_y(0.0);
+    let ahead: Vec<String> = [0.3, 0.9, 1.5]
+        .iter()
+        .map(|&h| {
+            let hit = world
+                .physics
+                .cast_ray_keyed(from + Vec3::Y * h, way, way.length().min(6.0));
+            match hit {
+                Some((d, n, key)) => format!(
+                    "{h} m up: {d:.1} m to {} (face {:.0} deg from flat)",
+                    crate::static_name(world, key),
+                    n.y.clamp(-1.0, 1.0).acos().to_degrees()
+                ),
+                None => format!("{h} m up: clear"),
+            }
+        })
+        .collect();
+    format!(
+        "{:.1} m to go, {:+.1} m up; toward it [{}]",
+        way.length(),
+        to.y - from.y,
+        ahead.join("; ")
     )
 }
 
@@ -9479,6 +9577,129 @@ mod tests {
         assert!(!wanted(&templates, &combat, &p));
         // Nothing of hers takes it: not wanted.
         assert!(!wanted(&Templates::default(), &Combat::default(), &p));
+    }
+
+    /// The nightly of 12-26, on made-up places: a guard up a tower she has
+    /// no shot at, and a spot to see him from that she can't get to (she is
+    /// held where she stands). ChiCon051: he stands down 14 s into each
+    /// fight and fights again a second later. AllCon053: he stands at
+    /// [`DEFEND`]'s edge and she is over it for a third of a second every
+    /// 7 s. Broken off, the fight counts on, so she comes to the hop that
+    /// takes her to the spot. Away from there, or after another spot, it
+    /// counts anew. Bot tuning, not behaviour of the game.
+    #[test]
+    fn a_fight_broken_off_again_and_again_still_comes_to_a_hop() {
+        const DT: f32 = 1.0 / 60.0;
+        let outpost = Mark {
+            target: 0x51,
+            kind: "outpost".into(),
+            name: "Made-up outpost".into(),
+            at: Vec3::new(0.0, 0.0, -130.0),
+            alive: true,
+            mission: None,
+            secondary: false,
+        };
+        // Fights of `on` s with `off` s between them, for `seconds`: the
+        // guard calm between them, or her a step out of his reach; `moved`
+        // is how far off she is put as each fight is taken up again. The
+        // longest she counted without headway in a fight, and the fights.
+        let played = |on: f32, off: f32, calms: bool, moved: f32, seconds: f32| {
+            let mut backend = m2_render::NullBackend::new();
+            let scene = crate::scene::Scene::new(&mut backend).unwrap();
+            let mut game = Game::new(
+                scene,
+                crate::camera::FlyCamera::looking_at(Vec3::ZERO, Vec3::Z),
+            );
+            let mut p = Player::new(0.0, 0.0, 0.0, None);
+            p.landed = true;
+            game.on_foot = true;
+            game.scene.player = Some(p);
+            let guard = Vec3::new(0.0, 7.0, 29.0);
+            let mut n = crate::npc::Npc::new(
+                0,
+                &crate::npc::tests::rig(),
+                guard,
+                0.0,
+                crate::npc::Brain::Post { facing: 0.0 },
+                Some(7),
+            );
+            n.soldier = true;
+            n.alert = true;
+            game.scene.people.npcs.push(n);
+            let mut auto = Autoplay::default();
+            // Where she makes for: found once, never got to.
+            let spot = Vec3::new(5.0, 7.0, 4.0);
+            auto.vantage = Some((0, spot));
+            let marks = [outpost.clone()];
+            let (mut longest, mut fights, mut fought) = (0.0f32, 0, false);
+            for k in 0..(seconds / DT) as usize {
+                let t = k as f32 * DT;
+                let round = (t / (on + off)).floor();
+                let fighting = t - round * (on + off) < on;
+                game.scene.people.npcs[0].alert = fighting || !calms;
+                let at = if fighting || calms {
+                    Vec3::new(0.0, 0.0, moved * (round % 2.0))
+                } else {
+                    Vec3::new(0.0, 0.0, -1.0)
+                };
+                game.scene.player.as_mut().unwrap().character.position = at;
+                auto.step(&mut game, &marks, &[], &[], DT);
+                let shooting = matches!(auto.goal, Some(Goal::Shoot(0)));
+                assert_eq!(shooting, fighting, "{t} s: {:?}", auto.goal);
+                if shooting {
+                    fights += usize::from(!fought);
+                    longest = longest.max(auto.since_moved());
+                } else {
+                    assert!(matches!(auto.goal, Some(Goal::Reach { target: 0x51, .. })));
+                    assert!(auto.since_moved() < off + 0.1, "the walk counts by itself");
+                }
+                fought = shooting;
+            }
+            (longest, fights)
+        };
+        // Never broken off, as before.
+        let (longest, fights) = played(40.0, 1.0, true, 0.0, 30.0);
+        assert!(longest > HOP_AFTER && fights == 1, "{longest} {fights}");
+        // ChiCon051's way: the hop is due in the second fight.
+        let (longest, fights) = played(14.0, 1.0, true, 0.0, 29.0);
+        assert!(longest > HOP_AFTER && fights == 2, "{longest} {fights}");
+        // AllCon053's: in the fourth.
+        let (longest, fights) = played(7.0, 0.33, false, 0.0, 29.0);
+        assert!(longest > HOP_AFTER && fights == 4, "{longest} {fights}");
+        // The time between fights isn't counted.
+        let (longest, _) = played(14.0, 1.0, true, 0.0, 25.5);
+        assert!(longest < HOP_AFTER, "{longest}");
+        // Got somewhere between them: counted anew each time.
+        let (longest, fights) = played(14.0, 1.0, true, HEADWAY_MOVE + 1.0, 60.0);
+        assert!(longest < 14.1 && fights == 4, "{longest} {fights}");
+    }
+
+    /// A broken-off fight goes on only with the same soldier and spot.
+    #[test]
+    fn a_fight_for_another_spot_counts_anew() {
+        let (spot, here) = (Vec3::new(5.0, 7.0, 4.0), Vec3::ZERO);
+        let b = BrokenOff {
+            who: 3,
+            spot,
+            here,
+            at: 20.0,
+            best: (6.0, 9.0),
+            moved: Some((here, 8.0)),
+        };
+        assert_eq!(
+            b.resumed(Some((3, spot)), here, 21.5),
+            Some(BrokenOff {
+                at: 21.5,
+                best: (6.0, 10.5),
+                moved: Some((here, 9.5)),
+                ..b
+            })
+        );
+        assert_eq!(b.resumed(Some((2, spot)), here, 21.5), None);
+        assert_eq!(b.resumed(Some((3, spot + Vec3::X)), here, 21.5), None);
+        assert_eq!(b.resumed(None, here, 21.5), None);
+        let gone = here + Vec3::X * (HEADWAY_MOVE + 0.1);
+        assert_eq!(b.resumed(Some((3, spot)), gone, 21.5), None);
     }
 
     #[test]
