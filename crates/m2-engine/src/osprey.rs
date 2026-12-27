@@ -704,6 +704,7 @@ pub fn model() -> CpuModel {
         collision: None,
         members: Vec::new(),
         hidden: [Vec::new(), Vec::new()],
+        wind_rest: Vec::new(),
         textures: Vec::new(),
         tiny_members: Vec::new(),
         sinks: Vec::new(),

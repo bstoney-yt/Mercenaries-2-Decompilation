@@ -1398,6 +1398,10 @@ impl Mission {
                 first_lines(&e.to_string())
             ));
         }
+        if let Err(e) = self.run(crate::minimap_calls::FOLLOW_MINIMAP, "follow minimap") {
+            self.log
+                .push(format!("  minimap calls: {}", first_lines(&e.to_string())));
+        }
         let saved = self.world.borrow().saved.clone();
         if let Some(text) = &saved {
             if let Err(e) = self.host.lua().globals().set("__m2_saved", text.as_str()) {

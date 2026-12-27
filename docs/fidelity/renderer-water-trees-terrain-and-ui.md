@@ -178,7 +178,10 @@ Coverage: 352 functions newly cited (349 named, tag
 
 - How the water vertex shader (in `shaders.bin`) combines the `Waves`
   rows, including the use of row 3.
-- The tree cell streaming budget in `Trees_FrameUpdate`.
+- How long a tree's model takes to load once its object is made (the
+  budget of `Trees_FrameUpdate` is read: up to 30 trees a frame, from up to
+  6 species in turn; [leaves note](gaps/leaves-at-the-camera.md), which also
+  shows that a "cell" in the `Trees_` names is one tree).
 
 ### How scrub goes with distance (2026-12-17, #1602)
 

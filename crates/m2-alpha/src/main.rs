@@ -166,6 +166,7 @@ mod tank_pad;
 mod touch;
 mod touch_break;
 mod traffic;
+mod traffic_log;
 mod ui;
 mod unload;
 mod vehicle_lines;
@@ -417,6 +418,9 @@ struct Options {
     fight_wait: f32,
     /// With `--screenshot`: seconds of play to watch the traffic for.
     traffic: Option<f32>,
+    /// A line for each road car every 0.1 s of game time to this file
+    /// ([`traffic_log`]).
+    traffic_log: Option<PathBuf>,
     /// With `--screenshot` on foot: face this way (radians from +z towards
     /// +x) before the picture.
     face: Option<f32>,
@@ -1614,6 +1618,7 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
                 o.mission_look = Some(value()?.parse().context("--mission-look expects metres")?)
             }
             "--traffic" => o.traffic = Some(value()?.parse().context("--traffic expects seconds")?),
+            "--traffic-log" => o.traffic_log = Some(value()?.into()),
             "--fight-wait" => {
                 o.fight_wait = value()?.parse().context("--fight-wait expects seconds")?
             }
@@ -1750,7 +1755,7 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
     }
     // Launched plainly (only where the game is, the window and settings
     // named): the whole game, as `--alpha`.
-    const PLAIN: [&str; 26] = [
+    const PLAIN: [&str; 27] = [
         "--install",
         "--config",
         "--gpu",
@@ -1774,6 +1779,8 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
         "--hero",
         "--launch-check",
         "--quit-check",
+        // Only a log: the same game is played.
+        "--traffic-log",
         // Co-op plays the whole game too.
         "--host",
         "--join",
@@ -2577,6 +2584,8 @@ fn run(
         script_join: !options.no_script_join,
         skip_to: options.skip_to.clone(),
         guns: options.guns.clone(),
+        traffic_log: options.traffic_log.clone(),
+        traffic_log_kept: None,
         once: Once {
             load: options.load.clone(),
             start: options.start,
@@ -4016,6 +4025,7 @@ fn screenshot_scene(
     // Under the names the body has always used for them.
     let (mut backend, mut game) = (backend, game);
     give_guns(&mut game, &options.guns);
+    game.roads.log_to(options.traffic_log.as_deref())?;
     if options.fly {
         game.on_foot = false;
     }
@@ -16055,6 +16065,10 @@ struct App {
     skip_to: Option<(String, bool)>,
     /// Weapons to start with (`--gun`).
     guns: Vec<String>,
+    /// Where each road car is logged (`--traffic-log`).
+    traffic_log: Option<PathBuf>,
+    /// That log, between one world and the next ([`Self::start_again`]).
+    traffic_log_kept: Option<Box<traffic_log::TrafficLog>>,
     once: Once,
     /// `--newgame-cover-check`.
     newgame_cover_check: bool,
@@ -16193,6 +16207,7 @@ impl App {
         unload.step("letting the mouse go");
         old.set_mouse_look(false);
         self.quit_check = old.quit_check;
+        self.traffic_log_kept = old.game.roads.take_log();
         let menus = old.flow.is_some();
         // The world and the GPU go first: a window has one swap chain.
         let window = old.let_go(&unload);
@@ -16259,6 +16274,8 @@ impl App {
         game.scene.people.smarter = self.config.enhanced.smarter_ai;
         game.semi_gain = self.config.enhanced.semi_engine_gain;
         give_guns(&mut game, &self.guns);
+        game.roads.keep_log(self.traffic_log_kept.take());
+        game.roads.log_to(self.traffic_log.as_deref())?;
         if self.fly {
             game.on_foot = false;
         }
@@ -18967,6 +18984,10 @@ mod tests {
         // Still a plain launch: the whole game.
         assert!(o.alpha);
         assert!(parse_args(&args(&["--gpu"])).is_err());
+        assert_eq!(o.traffic_log, None);
+        let o = parse_args(&args(&["--traffic-log", "cars.txt"])).unwrap();
+        assert_eq!(o.traffic_log, Some("cars.txt".into()));
+        assert!(o.alpha, "the log plays the same game");
         let o = parse_args(&args(&["--autoplay-avoid", "OilCon020,PmcCon031"])).unwrap();
         assert_eq!(o.autoplay_avoid, ["OilCon020", "PmcCon031"]);
         assert!(parse_args(&args(&[])).unwrap().autoplay_avoid.is_empty());
