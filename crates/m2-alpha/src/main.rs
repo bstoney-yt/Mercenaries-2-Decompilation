@@ -2584,6 +2584,7 @@ fn run(
         skip_to: options.skip_to.clone(),
         guns: options.guns.clone(),
         traffic_log: options.traffic_log.clone(),
+        traffic_log_kept: None,
         once: Once {
             load: options.load.clone(),
             start: options.start,
@@ -16065,6 +16066,8 @@ struct App {
     guns: Vec<String>,
     /// Where each road car is logged (`--traffic-log`).
     traffic_log: Option<PathBuf>,
+    /// That log, between one world and the next ([`Self::start_again`]).
+    traffic_log_kept: Option<Box<traffic_log::TrafficLog>>,
     once: Once,
     /// `--newgame-cover-check`.
     newgame_cover_check: bool,
@@ -16203,6 +16206,7 @@ impl App {
         unload.step("letting the mouse go");
         old.set_mouse_look(false);
         self.quit_check = old.quit_check;
+        self.traffic_log_kept = old.game.roads.take_log();
         let menus = old.flow.is_some();
         // The world and the GPU go first: a window has one swap chain.
         let window = old.let_go(&unload);
@@ -16269,6 +16273,7 @@ impl App {
         game.scene.people.smarter = self.config.enhanced.smarter_ai;
         game.semi_gain = self.config.enhanced.semi_engine_gain;
         give_guns(&mut game, &self.guns);
+        game.roads.keep_log(self.traffic_log_kept.take());
         game.roads.log_to(self.traffic_log.as_deref())?;
         if self.fly {
             game.on_foot = false;

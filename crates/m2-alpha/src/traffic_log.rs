@@ -17,6 +17,7 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use anyhow::Context as _;
+use m2_engine::car_ahead::Order;
 use m2_engine::road_driver;
 use m2_math::glam::Vec3;
 
@@ -82,6 +83,17 @@ pub fn held_by(
     }
 }
 
+/// What holds a car up with a reaction's `order` in charge, `driver` being
+/// what holds the road driver up ([`held_by`]). A reaction that names no
+/// speed (2, driving on) leaves the driver's, and so what holds that.
+pub fn held_under(order: Option<Order>, reaction: u8, driver: Held) -> Held {
+    match order {
+        None => driver,
+        Some(Order::Drive { speed: None, .. }) if driver != Held::Nothing => driver,
+        Some(_) => Held::Reaction(reaction),
+    }
+}
+
 /// One car at one moment.
 #[derive(Clone, Copy, Debug)]
 pub struct Car {
@@ -139,7 +151,9 @@ struct Past {
 
 #[derive(Debug, Default)]
 pub struct TrafficLog {
-    out: Option<(PathBuf, File)>,
+    /// Where it writes, and the file, until writing to it fails.
+    path: PathBuf,
+    file: Option<File>,
     /// Game time since it was turned on, seconds, and ticks.
     t: f64,
     tick: u64,
@@ -157,14 +171,21 @@ impl TrafficLog {
         let file =
             File::create(path).with_context(|| format!("--traffic-log {}", path.display()))?;
         Ok(Self {
-            out: Some((path.to_owned(), file)),
+            path: path.to_owned(),
+            file: Some(file),
             ..Self::default()
         })
     }
 
-    /// Whether it writes to `path`.
-    pub fn writes_to(&self, path: &Path) -> bool {
-        self.out.as_ref().is_some_and(|(p, _)| p == path)
+    /// Whether it is the log at `path`, one that failed there too: that
+    /// file is not to be made anew.
+    pub fn is_at(&self, path: &Path) -> bool {
+        self.path == path
+    }
+
+    /// Another world starts: its time runs on, the old one's cars are gone.
+    pub fn new_world(&mut self) {
+        self.cars.clear();
     }
 
     /// A tick begins: its cars follow ([`Self::car`]), as they stand
@@ -208,7 +229,7 @@ impl TrafficLog {
         self.cars.retain(|_, p| p.seen == tick);
         self.tick += 1;
         self.t += f64::from(dt);
-        let Some((path, file)) = &mut self.out else {
+        let Some(file) = &mut self.file else {
             return;
         };
         if self.lines.is_empty() {
@@ -216,8 +237,9 @@ impl TrafficLog {
         }
         // In one write, so a launch that ends itself loses none.
         if let Err(e) = file.write_all(self.lines.as_bytes()) {
-            eprintln!("traffic log: {}: {e}; no more is written", path.display());
-            self.out = None;
+            let path = self.path.display();
+            eprintln!("traffic log: {path}: {e}; no more is written");
+            self.file = None;
         }
         self.lines.clear();
     }
@@ -301,6 +323,21 @@ mod tests {
         assert_eq!(held_by(false, None, 0.0, 10.0, false), Held::Nothing);
     }
 
+    // Reaction 2 may drive on at the road driver's own speed: what holds
+    // that is named, not the reaction.
+    #[test]
+    fn a_reaction_without_a_speed_names_what_holds_the_driver() {
+        let on = |speed| Some(Order::Drive { speed, side: 0.0 });
+        for held in [Held::InTheWay, Held::DeadEnd, Held::CarAhead] {
+            assert_eq!(held_under(None, 0, held), held);
+            assert_eq!(held_under(on(None), 2, held), held);
+            assert_eq!(held_under(on(Some(4.0)), 2, held), Held::Reaction(2));
+            assert_eq!(held_under(Some(Order::Keep), 5, held), Held::Reaction(5));
+        }
+        assert_eq!(held_under(on(None), 2, Held::Nothing), Held::Reaction(2));
+        assert_eq!(held_under(None, 0, Held::Nothing), Held::Nothing);
+    }
+
     #[test]
     fn it_counts_how_long_the_same_thing_holds_it() {
         let mut log = TrafficLog::default();
@@ -351,7 +388,7 @@ mod tests {
     fn it_writes_its_lines_to_the_file() {
         let path = std::env::temp_dir().join(format!("m2-traffic-log-{}.txt", std::process::id()));
         let mut log = TrafficLog::create(&path).unwrap();
-        assert!(log.writes_to(&path) && !log.writes_to(Path::new("other")));
+        assert!(log.is_at(&path) && !log.is_at(Path::new("other")));
         for _ in 0..12 {
             log.begin();
             log.car(&car(Held::Nothing));

@@ -8,7 +8,9 @@ log changes no behaviour. Evidence levels are those of
 
 `--traffic-log <file>` on any launch that plays the island, or on a scene's
 line in a `--scenes` file. Without it there is no log. The file is made new
-at the start; scenes that each want their own log need a file each.
+once a launch. When play starts again in the same launch (a save loaded, back
+to the main menu) the log goes on in the same file and `t` runs on; car ids
+start over, as other cars. Scenes that each want their own log need a file each.
 
 It covers the cars of the road network (`crates/m2-alpha/src/roads.rs`).
 Vehicles that spawners send along a patrol path (`traffic.rs`) have no road
@@ -46,7 +48,7 @@ t=12.300 car=0xf2000003 road=0x0012b8fc dir=fwd lane=1 at=1234.57,0.00,-987.65 h
 | `dead_end` | Near an end of its road with no way on (10 m, less on a road shorter than that) | 1 |
 | `in_the_way` | The box just ahead of it meets something | 3 |
 | `car_ahead` | A car, or the player, ahead in its lane slows or stops it | 4 |
-| `reaction_1` to `reaction_7` | A reaction to a car close ahead drives it ([ai-driving.md](../ai-driving.md)) | none: it runs instead of 0x822B9440 |
+| `reaction_1` to `reaction_7` | A reaction to a car close ahead drives it ([ai-driving.md](../ai-driving.md)) | none: it runs instead of 0x822B9440. Reaction 2 may drive on with no speed of its own; the port then uses the road driver's, and `held` names what holds that, if anything does |
 | `wrecked` | It is a wreck; `want` is 0 | none |
 | `taken` | The player has driven it: no longer traffic; `want` is 0 | none |
 

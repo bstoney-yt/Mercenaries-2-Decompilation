@@ -175,11 +175,25 @@ impl RoadTraffic {
     /// longer; one it already logs to goes on.
     pub fn log_to(&mut self, path: Option<&std::path::Path>) -> anyhow::Result<()> {
         self.log = match (self.log.take(), path) {
-            (Some(log), Some(path)) if log.writes_to(path) => Some(log),
+            (Some(log), Some(path)) if log.is_at(path) => Some(log),
             (_, Some(path)) => Some(Box::new(TrafficLog::create(path)?)),
             (_, None) => None,
         };
         Ok(())
+    }
+
+    /// Its log, to go on in the next world ([`Self::keep_log`]).
+    pub fn take_log(&mut self) -> Option<Box<TrafficLog>> {
+        self.log.take()
+    }
+
+    /// Goes on with the log of the world before this one, if it had one:
+    /// [`Self::log_to`] then leaves what it wrote.
+    pub fn keep_log(&mut self, log: Option<Box<TrafficLog>>) {
+        self.log = log;
+        if let Some(log) = &mut self.log {
+            log.new_world();
+        }
     }
 
     /// How many are out, but for those she took.
@@ -1071,11 +1085,11 @@ impl RoadTraffic {
                         Some(Order::Hold { speed, .. }) => Some(speed),
                         Some(Order::Drive { .. }) | None => Some(want),
                     },
-                    held: if order.is_some() {
-                        Held::Reaction(react.reaction)
-                    } else {
-                        traffic_log::held_by(blocked, gap, speed.max(0.0), base, dead_end)
-                    },
+                    held: traffic_log::held_under(
+                        order,
+                        react.reaction,
+                        traffic_log::held_by(blocked, gap, speed.max(0.0), base, dead_end),
+                    ),
                 });
             }
             let controls = if let Some(Order::Keep) = order {
@@ -1939,6 +1953,42 @@ mod tests {
         let held: Vec<&str> = log.lines().map(|l| field(l, "held")).collect();
         assert_eq!(held.len(), 4, "{log}");
         assert_eq!(held[..2], ["wrecked", "taken"]);
+    }
+
+    // Play started again (a save loaded, back to the menu) is a new world
+    // and new traffic: the log goes on in the same file, its time with it.
+    #[test]
+    fn the_log_goes_on_when_play_starts_again() {
+        let path = std::env::temp_dir().join(format!("m2-log-again-{}.txt", std::process::id()));
+        let mut kept = None;
+        for _ in 0..2 {
+            let (mut t, mut physics, mut vehicles, roads) = a_junctions_traffic();
+            vehicles[0].wrecked = true;
+            t.keep_log(kept.take());
+            t.log_to(Some(&path)).unwrap();
+            for _ in 0..2 {
+                t.drive(&mut physics, &vehicles, &roads, None, None, 0.1);
+            }
+            kept = t.take_log();
+            assert!(t.log.is_none());
+        }
+        let text = std::fs::read_to_string(&path).unwrap();
+        drop(kept);
+        std::fs::remove_file(&path).unwrap();
+        let wreck: Vec<(&str, &str)> = text
+            .lines()
+            .filter(|l| field(l, "held") == "wrecked")
+            .map(|l| (field(l, "t"), field(l, "for")))
+            .collect();
+        // The wreck of the new world is another car.
+        let want = [
+            ("0.000", "0.00"),
+            ("0.100", "0.10"),
+            ("0.200", "0.00"),
+            ("0.300", "0.10"),
+        ];
+        assert_eq!(wreck, want);
+        assert_eq!(text.lines().count(), 16);
     }
 
     // Off unless asked for, and one it already writes goes on.
