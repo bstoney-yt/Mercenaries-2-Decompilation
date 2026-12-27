@@ -168,6 +168,7 @@ mod touch_break;
 mod traffic;
 mod ui;
 mod unload;
+mod vehicle_lines;
 mod vehicle_round_check;
 mod walk_check;
 mod warmup;

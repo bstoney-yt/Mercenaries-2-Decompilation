@@ -6340,6 +6340,9 @@ impl Game {
         if let Some(world) = self.scene.world.as_ref() {
             self.scene.flights.set_cable_places(&world.physics);
         }
+        for line in self.scene.flights.mind_winches(&self.winches) {
+            eprintln!("{line}");
+        }
     }
 
     /// The helicopters sent to pick something up (the scripts' `Pickup`

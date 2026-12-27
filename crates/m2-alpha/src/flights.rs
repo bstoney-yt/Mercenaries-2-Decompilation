@@ -20,7 +20,7 @@
 //! point for a box); down once near still for half a second; then fixed
 //! where it lies, as the port's props are until knocked loose.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use m2_assets::vehicle::Rotor;
 use m2_engine::heli_pilot::{HeliPilot, Landing, PickUp, PilotStick, Sight, Slung};
@@ -244,11 +244,11 @@ enum Phase {
     Leaving,
 }
 
-/// What hangs from the helicopters this frame: the cables (hook to load)
-/// and the vehicles (index in the scene's, model-to-world).
+/// What hangs from the helicopters this frame: the cables (hook to load,
+/// and the load's guid) and the vehicles (index in the scene's, model-to-world).
 #[derive(Debug, Default)]
 pub struct Hanging {
-    pub cables: Vec<(Vec3, Vec3)>,
+    pub cables: Vec<(Vec3, Vec3, u32)>,
     pub hung: Vec<(usize, Mat4)>,
 }
 
@@ -567,6 +567,9 @@ pub struct Flights {
     /// Crates hooked on their helicopter's cable: their loose bodies, by
     /// the crate's guid.
     cabled_crates: HashMap<u32, DebrisId>,
+    /// Hooked loads (guids) their winch let go of before their pilot did
+    /// ([`mind_winches`](Self::mind_winches)): no cable is drawn to them.
+    adrift: HashSet<u32>,
     /// Helicopters whose winch is to let its cargo go: their pilot let go
     /// over the drop point ([`take_detaches`](Self::take_detaches)).
     detach: Vec<VehicleId>,
@@ -1388,6 +1391,42 @@ impl Flights {
         }
     }
 
+    /// Looks at which hooked loads their helicopter's winch still holds,
+    /// once the winches have stepped; a log line for each newly let go.
+    ///
+    /// From the 360 code: a cable stretched for 0.2 s lets its cargo go
+    /// (0x82198308, 0x82195FF8), and the rope is drawn through the winch's
+    /// own links and its bone (0x82198770, 0x82198988), never to the cargo.
+    /// So one let go has no line to its helicopter, however far apart they
+    /// get (#1648).
+    pub fn mind_winches(&mut self, winches: &crate::winches::Winches) -> Vec<String> {
+        let mut said = Vec::new();
+        let mut adrift = HashSet::new();
+        for f in self.flights.iter().filter(|f| !f.released) {
+            for l in &f.loads {
+                let held = if let Some(&v) = self.cabled.get(&l.guid) {
+                    f.body.is_some_and(|b| winches.holds_vehicle(b, v))
+                } else if let Some(&c) = self.cabled_crates.get(&l.guid) {
+                    f.body.is_some_and(|b| winches.holds_body(b, c))
+                } else {
+                    continue;
+                };
+                if held {
+                    continue;
+                }
+                if !self.adrift.contains(&l.guid) {
+                    said.push(format!(
+                        "winch: the delivery's {:#x} came off helicopter {:#x}'s cable before its pilot let go, at {:.1}: no cable is drawn to it",
+                        l.guid, f.copter, f.at
+                    ));
+                }
+                adrift.insert(l.guid);
+            }
+        }
+        self.adrift = adrift;
+        said
+    }
+
     /// The helicopters whose winch is to let go now (their pilot let go
     /// over the drop point), since the last call.
     pub fn take_detaches(&mut self) -> Vec<VehicleId> {
@@ -2110,7 +2149,9 @@ impl Flights {
                         vehicles[i].model.bounds.1.y
                     }
                 };
-                cables.push((hook, at + Vec3::Y * top));
+                if !self.adrift.contains(&l.guid) {
+                    cables.push((hook, at + Vec3::Y * top, l.guid));
+                }
             }
         }
         for c in &self.crates {
@@ -2663,6 +2704,66 @@ pub(crate) mod tests {
         assert_eq!(releases[0].dropped, vec![3]);
         assert_eq!(flights.take_detaches(), vec![body]);
         assert!(flights.cabled.is_empty());
+    }
+
+    // A delivery's vehicle that comes off its stretched cable (0x82198308)
+    // before its pilot lets go has no cable drawn to it: it had one, as
+    // long as the two were apart (#1648).
+    #[test]
+    fn a_vehicle_come_off_its_cable_has_no_line_to_its_helicopter() {
+        const DT: f32 = 1.0 / 60.0;
+        let mut physics = Physics::new();
+        let mut flights = Flights::default();
+        let load = Load {
+            guid: 3,
+            model: None,
+            leaves: Vec::new(),
+            weight: None,
+            health: None,
+        };
+        let from = Vec3::new(0.0, 60.0, 0.0);
+        flights.start(COPTER, vec![load], from, Vec3::Z * 500.0);
+        let heli = physics.add_vehicle(&box_spec(), from, 0.0);
+        physics.hold_vehicle(heli, true);
+        flights.flights[0].body = Some(heli);
+        let mut winches = crate::winches::Winches::default();
+        let params = m2_engine::winch::WinchParams {
+            length: 5.0,
+            ..Default::default()
+        };
+        winches.add(heli, params, Vec3::ZERO);
+        winches.set_state(heli, m2_engine::winch::WinchState::Deployed);
+        winches.step(&mut physics, DT, &[]);
+        let cargo = physics.add_vehicle(&box_spec(), from - Vec3::Y * 8.0, 0.0);
+        let hooked = crate::winches::Cargo {
+            id: crate::winches::Load::Vehicle(cargo),
+            points: Vec::new(),
+            carriable: true,
+        };
+        assert!(winches.attach_under(&mut physics, heli, &hooked));
+        flights.cabled(3, cargo);
+        let mut truck = crate::hijack::tests::truck(3, &[]);
+        truck.id = Some(cargo);
+        let vehicles = [truck];
+        let cables = |flights: &mut Flights, physics: &Physics, winches: &_| {
+            flights.set_cable_places(physics);
+            let said = flights.mind_winches(winches).len();
+            let drawn = flights.draw(&mut DrawQueue::new(), &vehicles).cables;
+            (drawn, said)
+        };
+        let (drawn, said) = cables(&mut flights, &physics, &winches);
+        assert_eq!((drawn.len(), said), (1, 0), "hooked, its cable is drawn");
+        // Pulled 40 m off, the winch lets it go after 0.2 s.
+        for _ in 0..20 {
+            physics.place_vehicle(cargo, Vec3::new(40.0, 55.0, 0.0), Quat::IDENTITY);
+            physics.step_frame(DT);
+            winches.step(&mut physics, DT, &[]);
+        }
+        assert!(!winches.holds_vehicle(heli, cargo), "the winch let it go");
+        let (drawn, said) = cables(&mut flights, &physics, &winches);
+        assert_eq!(drawn, Vec::new(), "a line to a vehicle it no longer holds");
+        assert_eq!(said, 1);
+        assert_eq!(cables(&mut flights, &physics, &winches).1, 0, "said once");
     }
 
     #[test]
