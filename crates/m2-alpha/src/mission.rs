@@ -32,7 +32,9 @@ use std::fs::File;
 use std::io::{BufReader, BufWriter, Write as _};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
+use crate::mem_log::{Every, SAY_EVERY};
 use m2_assets::{WadArchive, name_hash};
+use m2_engine::memory::{self, Held};
 use m2_engine::vehicle::DRIVABLE;
 use m2_engine::winch::WinchState;
 use m2_engine::world::member_stem;
@@ -1736,6 +1738,10 @@ fn is_subtitle_line(line: &str) -> bool {
     line.starts_with("subtitles:") || (line.starts_with("t=") && line.contains(" subtitle "))
 }
 
+/// The bytes the scripts' game data took as it was last read, for the
+/// memory log.
+static DATA_READ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 impl MissionLink {
     /// Starts reading the scripts and layers from `install` in the
     /// background; play goes on meanwhile. `drivers` (a name for errors,
@@ -1745,10 +1751,12 @@ impl MissionLink {
         let wad = install.data.join("vz.wad");
         let (tx, rx) = channel();
         std::thread::spawn(move || {
+            let building = memory::Building::start();
             let data = File::open(&wad)
                 .map_err(|e| format!("{}: {e}", wad.display()))
                 .and_then(|f| WadArchive::open(BufReader::new(f)).map_err(|e| e.to_string()))
                 .and_then(|mut w| GameData::read(&mut w).map_err(|e| e.to_string()));
+            DATA_READ.store(building.kept(), std::sync::atomic::Ordering::Relaxed);
             // The game may have quit meanwhile.
             let _ = tx.send(data);
         });
@@ -2860,6 +2868,18 @@ impl MissionLink {
     /// player is and who died, and carries out what they ask of the
     /// player.
     pub fn tick(&mut self, game: &mut Game, dt: f32) {
+        static SAID: Every = Every::new(SAY_EVERY);
+        if SAID.due()
+            && let State::Running(m) = &self.state
+        {
+            let mut held = m.world().borrow().memory();
+            let lua = m.lua().used_memory() as u64;
+            held.push(Held::new("Lua", 1, lua));
+            // Mostly kept for good, so its size as it was read stands.
+            let data = DATA_READ.load(std::sync::atomic::Ordering::Relaxed);
+            held.push(Held::new("game data as read", 1, data));
+            memory::publish("the scripts", held);
+        }
         game.in_hq = self.in_hq();
         // The markers drawn as models, as the scripts left them last tick.
         game.scene.marker_models = match &self.state {
@@ -10963,6 +10983,10 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
             position,
             yaw,
         } => {
+            // The smoke a refused call leaves (its designator's `OnDeny`).
+            if game.combat.smoke_spawned(what, Vec3::from(*position)) {
+                eprintln!("mission: {what} at {position:.1?}");
+            }
             // One whose template scales gravity (a paratrooper) falls from
             // where it was made.
             if let Some((s, scale)) = game.scene.world.as_ref().and_then(|w| {
@@ -11030,13 +11054,18 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
             on,
         } => {
             let owner = crate::combat::prop_owner(*guid);
-            if !*on {
+            if *on && game.combat.marker_smokes(*guid, *effect) {
+                eprintln!("emitter: her marker {guid:#x} starts {effect:08x}");
+            } else if !*on {
                 let stopped = game
                     .scene
                     .particles
                     .as_mut()
                     .map_or(0, |p| p.stop(owner, *effect));
-                eprintln!("emitter: {guid:#x} stops {effect:08x}: {stopped} running");
+                let fires = game.combat.ignitors.stop(owner, Some(*effect));
+                eprintln!(
+                    "emitter: {guid:#x} stops {effect:08x}: {stopped} running, {fires} burning"
+                );
             } else if let Some(((local, turn), (place, rotation))) =
                 game.scene.props.hardpoint(*guid, *hardpoint)
             {
@@ -11070,6 +11099,16 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
             }
         }
         Command::Remove(guid) => {
+            // Her smoke grenade goes with the smoke started on it.
+            if let Some(smoke) = game.combat.marker_gone(*guid)
+                && let Some(p) = game.scene.particles.as_mut()
+            {
+                p.stop(crate::combat::prop_owner(*guid), smoke);
+            }
+            // So do the fires of the effects started on it.
+            game.combat
+                .ignitors
+                .stop(crate::combat::prop_owner(*guid), None);
             game.scene.people.priority.remove(guid);
             game.scene
                 .people
@@ -13543,6 +13582,137 @@ mod tests {
         );
         assert_eq!(explosive_end(false, false, true), ExplosiveEnd::Stands);
         assert_eq!(explosive_end(false, false, false), ExplosiveEnd::TakenAway);
+    }
+
+    /// A call taken: the scripts start its colour on her smoke grenade and
+    /// take both away 10 s later. One refused: the grenade goes at once,
+    /// its colour's fainter smoke left where it lay.
+    #[test]
+    fn the_scripts_smoke_starts_on_her_marker_and_goes_with_it() {
+        use crate::combat::{FxTemplate, Thrown};
+        let mut backend = m2_render::NullBackend::new();
+        let scene = crate::Scene::new(&mut backend).unwrap();
+        let mut game = Game::new(scene, crate::FlyCamera::looking_at(Vec3::ZERO, Vec3::Z));
+        let m = Mission::new(GameData::default(), "Mattias", [0.0; 3]).unwrap();
+        let mut fleet = Fleet::default();
+        let at = Vec3::new(4.0, 1.0, 2.0);
+        let shown = |game: &mut Game| -> Vec<(u32, Vec3)> {
+            game.combat
+                .game_fx
+                .drain(..)
+                .map(|fx| match fx.template {
+                    FxTemplate::Hash(h) => (h, fx.at),
+                    other => panic!("{other:?}"),
+                })
+                .collect()
+        };
+        for denied in [false, true] {
+            game.combat.thrown.push(Thrown::lying(77, at));
+            let commands = if denied {
+                vec![
+                    Command::Remove(77),
+                    Command::Spawn {
+                        guid: 78,
+                        what: "global_particle_flaresmoke_green_fail".into(),
+                        position: at.to_array(),
+                        yaw: 0.0,
+                    },
+                ]
+            } else {
+                vec![Command::Emitter {
+                    guid: 77,
+                    hardpoint: 0x1651_6bb1,
+                    effect: m2_assets::name_hash("global_particle_flaresmoke_green"),
+                    on: true,
+                }]
+            };
+            for c in &commands {
+                obey(&mut game, &m, &mut fleet, c);
+            }
+            let name = if denied {
+                "global_particle_flaresmoke_green_fail"
+            } else {
+                "global_particle_flaresmoke_green"
+            };
+            assert_eq!(shown(&mut game), [(m2_assets::name_hash(name), at)]);
+            assert_eq!(game.combat.thrown.len(), usize::from(!denied));
+            obey(&mut game, &m, &mut fleet, &Command::Remove(77));
+            assert!(game.combat.thrown.is_empty());
+        }
+    }
+
+    /// An effect that burns, started on a prop by a script (the oil rig
+    /// tower's flame, with a second fire linked to it), burns no more once
+    /// the script stops it or takes the prop away. Neither fire has an end
+    /// of its own. Another prop's burns on.
+    #[test]
+    fn a_stopped_emitters_fires_go_out() {
+        use crate::combat::{FxTemplate, GameFx, prop_owner};
+        let mut backend = m2_render::NullBackend::new();
+        let scene = crate::Scene::new(&mut backend).unwrap();
+        let mut game = Game::new(scene, crate::FlyCamera::looking_at(Vec3::ZERO, Vec3::Z));
+        let m = Mission::new(GameData::default(), "Mattias", [0.0; 3]).unwrap();
+        let mut fleet = Fleet::default();
+        let (flame, linked) = (0x8000_0001, 0x8000_0002);
+        let mut t = m2_engine::world::Templates::default();
+        t.names.insert(flame, "Tower Flame".into());
+        for id in [flame, linked] {
+            let ignitor = m2_engine::fire::Ignitor {
+                radius: 1.0,
+                least: 10.0,
+                most: 50.0,
+            };
+            t.fires.insert(
+                id,
+                m2_engine::fire::FireTemplate {
+                    ignitor,
+                    life: None,
+                },
+            );
+        }
+        t.links.insert(
+            flame,
+            vec![m2_engine::lights::Link {
+                child: linked,
+                offset: Vec3::Y,
+                turn: Quat::IDENTITY,
+            }],
+        );
+        let effect = m2_assets::name_hash("Tower Flame");
+        for by_removal in [false, true] {
+            game.combat.ignitors.areas.clear();
+            let asked = [77, 78].map(|guid| GameFx {
+                template: FxTemplate::Hash(effect),
+                at: Vec3::ZERO,
+                hold: None,
+                turn: None,
+                owner: Some((prop_owner(guid), Vec3::ZERO, Quat::IDENTITY)),
+                surface: None,
+            });
+            game.combat.start_fires(&asked, &t);
+            assert_eq!(game.combat.ignitors.areas.len(), 4);
+            let stop = |effect| Command::Emitter {
+                guid: 77,
+                hardpoint: 1,
+                effect,
+                on: false,
+            };
+            // Another effect's stop leaves them.
+            obey(&mut game, &m, &mut fleet, &stop(effect ^ 1));
+            assert_eq!(game.combat.ignitors.areas.len(), 4);
+            let c = if by_removal {
+                Command::Remove(77)
+            } else {
+                stop(effect)
+            };
+            obey(&mut game, &m, &mut fleet, &c);
+            let left = &game.combat.ignitors.areas;
+            assert_eq!(left.len(), 2, "by removal: {by_removal}");
+            assert!(
+                left.iter()
+                    .all(|a| a.from == Some((prop_owner(78), effect)))
+            );
+        }
     }
 
     // Which of the scripts' commands take a placed truck off its layer's

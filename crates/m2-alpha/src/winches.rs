@@ -296,6 +296,16 @@ impl Winches {
         }
     }
 
+    /// Whether vehicle `cargo` hangs on `id`'s winch.
+    pub fn holds_vehicle(&self, id: VehicleId, cargo: VehicleId) -> bool {
+        (self.by_vehicle.get(&id)).is_some_and(|w| w.cargo == Some(cargo))
+    }
+
+    /// Whether loose body `body` hangs on `id`'s winch.
+    pub fn holds_body(&self, id: VehicleId, body: DebrisId) -> bool {
+        (self.by_vehicle.get(&id)).is_some_and(|w| w.held == Some(body))
+    }
+
     /// The helicopter whose winch `cargo` hangs on.
     pub fn carrier_of(&self, cargo: VehicleId) -> Option<VehicleId> {
         self.by_vehicle

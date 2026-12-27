@@ -2044,6 +2044,11 @@ impl WgpuBackend {
         }
     }
 
+    /// Whether nothing is drawn, on wgpu's backend that does no work.
+    pub fn is_noop(&self) -> bool {
+        self.adapter.get_info().backend == wgpu::Backend::Noop
+    }
+
     pub fn device(&self) -> &wgpu::Device {
         &self.device
     }
@@ -4057,6 +4062,11 @@ pub struct GpuMemory {
     pub textures: usize,
     pub texture_bytes: u64,
     pub materials: usize,
+    /// The pages the buffers are in ([`Pool`]), whole.
+    pub pages: usize,
+    pub page_bytes: u64,
+    /// The index buffers' copies kept in memory.
+    pub index_copy_bytes: u64,
 }
 
 impl WgpuBackend {
@@ -4065,6 +4075,10 @@ impl WgpuBackend {
         fn live<T>(p: &Slots<T>) -> impl Iterator<Item = &T> {
             p.slots.iter().filter_map(|s| s.1.as_ref())
         }
+        let pages = || {
+            let pools = self.vertex_pools.values().chain(self.index_pools.values());
+            pools.flat_map(|p| &p.pages)
+        };
         GpuMemory {
             vertex_buffers: self.vertex_buffers.live,
             vertex_bytes: live(&self.vertex_buffers).map(|b| b.range.len).sum(),
@@ -4073,6 +4087,11 @@ impl WgpuBackend {
             textures: self.textures.live,
             texture_bytes: live(&self.textures).map(|t| t.bytes).sum(),
             materials: self.materials.len(),
+            pages: pages().count(),
+            page_bytes: pages().map(|p| p.1.size()).sum(),
+            index_copy_bytes: live(&self.index_buffers)
+                .map(|b| b.shadow.capacity() as u64)
+                .sum(),
         }
     }
 

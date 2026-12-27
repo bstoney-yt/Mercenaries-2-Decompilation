@@ -324,6 +324,7 @@ mod tests {
             radius: 0.3,
             width: 0.15,
             steers: z > 0.0,
+            up: Vec3::Y,
         };
         s.kind = "car".into();
         s.label = "Made-up Bike".into();
