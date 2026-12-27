@@ -669,8 +669,8 @@ pub fn sweeps(kind: &str, set: (u32, u32)) -> bool {
 /// degrees either way (0x82DE2F3C x 0x82B7C5EC), over 45 degrees, plus
 /// 1, halved, set on the person's node (0x82287350). The angle is the
 /// boat's (its physics' slot 0x13C) or the car's steering wheel's
-/// (+0x84). Both are inferred here: for a car's (a motorbike's) our front
-/// wheel's angle is taken ([`crate::bars::hands_at`]), for a boat's the
+/// (+0x84), which is ported for motorbikes ([`crate::bars::hands_at`]).
+/// Inferred: for any other car its front wheel's own angle, for a boat the
 /// steer's share of 45 degrees.
 pub fn sweep_weight(s: f32) -> f32 {
     (s.clamp(-1.0, 1.0) + 1.0) * 0.5
@@ -1935,8 +1935,7 @@ impl Hijacks {
                 let clip = r.clips.iter().find(|c| c.hash == clip)?;
                 crate::bars::hands_from_middle(&r.skeleton, clip, sweep_to)
             });
-            let at = (sweep_to, turn);
-            let held = crate::bars::Held::now(spec, physics, id, game.steer, at, hands);
+            let held = crate::bars::Held::now(spec, physics, id, game.steer, sweep_to, hands);
             eprintln!("{}", held.line());
         }
         // Killed seated: how long since, for her death clips.
