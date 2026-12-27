@@ -244,6 +244,9 @@ pub struct Game {
     halts: crate::halt::Halts,
     /// How her motorbike steers, for the log ([`crate::bike_log`]).
     bikes: crate::bike_log::BikeLog,
+    /// Each step aboard a tank writes where its camera is
+    /// (`--tank-camera-log`, [`crate::tank_camera_log`]).
+    pub tank_camera_log: bool,
     /// Seconds until vehicles' held effects are next asked for.
     held_fx_wait: f32,
     /// The light of the atmosphere region the player is in.
@@ -728,6 +731,7 @@ impl Game {
             steer: 0.0,
             halts: crate::halt::Halts::default(),
             bikes: crate::bike_log::BikeLog::default(),
+            tank_camera_log: false,
             held_fx_wait: 0.0,
             sky: AtmosphereMix::default(),
             screen_scroll: Default::default(),
@@ -3841,6 +3845,15 @@ impl Game {
         self.raw.tick(&mut self.scene, dt);
         self.grapple_tick(dt);
         split("game: scene");
+        // Flying the free camera, hers stands still.
+        if self.tank_camera_log
+            && self.on_foot
+            && let (Some(world), Some(p)) = (&self.scene.world, &self.scene.player)
+            && let Some(line) =
+                crate::tank_camera_log::line(&world.physics, p, &self.scene.vehicles)
+        {
+            eprintln!("{line}");
+        }
     }
 
     /// The grappling hook's line: the hook flies, or she is pulled in; on

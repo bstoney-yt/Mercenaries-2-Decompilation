@@ -3,7 +3,7 @@ m2-alpha: Mercenaries 2 on a native Rust engine, from your own install.
 m2-alpha [options]
   (no options, or only --install/--config/--size/--vsync/--fullscreen/
   --display/--refresh/--no-boot/--smarter-ai/--dev/--skip-mode-on/
-  --new-game/--load-slot: the whole game, as --alpha)
+  --new-game/--load-slot/--tank-camera-log: the whole game, as --alpha)
   --alpha                the game as it launches: the boot movies (EA,
                          Pandemic), the front end (Enter starts), the first
                          contract with its movies, then on to free roam.
@@ -570,6 +570,11 @@ m2-alpha [options]
                          flown 3 s and pictured (<out>-photo.png), then left:
                          PASS when the picture is saved, she and the game's
                          camera held still and the view comes back the same
+  --tank-camera-log      while she sits in a tank, one "tank camera:" line to
+                         standard error for each of the game's steps: game
+                         time, camera place and look-at point, the tank's
+                         place and rotation, and the floor's height under
+                         the camera (none: no floor there). Only a log
   --smarter-ai           the enhanced, smarter enemy soldiers (not the
                          original game's; settings [enhanced.smarter_ai])
   --autoplay             with --mission --screenshot: she plays the contract
