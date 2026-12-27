@@ -4,6 +4,11 @@ Functional bug, P1. Reported from play on 2026-12-24 (OilCon002): the hero
 stood in an idle, rifle hanging down, the weapon and grenade boxes gone,
 "until fire was pressed"; perhaps after a smoke throw.
 
+**Later (2026-12-27):** the original's menu script has been read. Walking
+shuts its menu and fire uses the item; ours did neither, and the laser
+designator also held her. Both are corrected, and what this page says below
+of them is superseded, in [support-menu-holds-her.md](support-menu-holds-her.md).
+
 **The cause is Unknown, and nothing here is claimed to fix it.** Looking for
 it turned up other faults, which are fixed below, and the port now logs what
 is needed to find it. The mapped notes are
@@ -67,9 +72,8 @@ A difference from the 360 found on the way, not the reported fault.
   nothing: that layer (priority 0x12, mask 0x7FFFFE) lies between the menu's
   (0x15) and the on-foot one (0x0E) (recovered code, player-slot.md).
 - PR 1717 made the open menu visible.
-- **Unknown:** what the scripts' menu does with fire and B, and whether it
-  times out. In the port fire and B do nothing there. To settle it,
-  read the menu's module (support-menu-list.md says how).
+- What the scripts' menu does with fire and B: settled, see
+  [support-menu-holds-her.md](support-menu-holds-her.md).
 
 ## Throws cut short (functional bugs, not seen in the log)
 
@@ -89,10 +93,9 @@ leaves the hero on the 360.
 
 ## Still different
 
-- With a laser designator in hand the port keeps the hero from walking until
-  the laser has locked, the support keys or a weapon switch. The 360's is a gun
-  (0x823911F0); no layer is known that takes the stick for it. None was handed
-  out in this log. **Unknown**: read the masks pushed while it is held.
+- The laser designator no longer keeps the hero from walking
+  ([support-menu-holds-her.md](support-menu-holds-her.md)). None was handed
+  out in this log.
 - After a denied mark the scripts give the smoke back and the port does not
   make it throwable again (support-menu-list.md).
 
