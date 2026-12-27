@@ -1793,6 +1793,10 @@ pub struct CpuModel {
     /// [`PartStates`](m2_assets::model::PartStates)). Empty when the model
     /// switches nothing.
     pub hidden: [Vec<bool>; 2],
+    /// Per node, a tree's or plant's swaying leaves, which show only while
+    /// something pushes them ([`crate::foliage_push::wind_hidden`]). Empty
+    /// for a model without both sets of leaves.
+    pub wind_rest: Vec<bool>,
     /// Textures decoded ahead (on a loading thread, by
     /// [`decode_textures`](Self::decode_textures)), for
     /// [`MaterialCache::load_model_textures`] to upload without reading.
@@ -2397,6 +2401,7 @@ impl CpuModel {
             collision: None,
             members: Vec::new(),
             hidden,
+            wind_rest: crate::foliage_push::hidden_at_rest(&model.nodes),
             textures: Vec::new(),
             tiny_members: if model.info.flags & ModelInfo::FLAG_TINY != 0 {
                 model.tiny_members()
@@ -2995,7 +3000,8 @@ impl GpuModel {
     /// place in the model as `nodes` has it (a loose prop's pieces flying,
     /// [`Loose::posed`](crate::Loose::posed)); skinned pieces stay put.
     /// Pieces on nodes `flying` marks are drawn whatever the state shows
-    /// (a broken prop's, [`Loose::flying`](crate::Loose::flying)).
+    /// (a broken prop's, [`Loose::flying`](crate::Loose::flying)), but for
+    /// those [`hide`](Self::hide) took off whatever the state.
     pub fn draw_moved(
         &self,
         queue: &mut DrawQueue,
@@ -3009,7 +3015,7 @@ impl GpuModel {
         for piece in self
             .pieces
             .iter()
-            .filter(|p| at(p, flying) || !at(p, hidden))
+            .filter(|p| (at(p, flying) || !at(p, hidden)) && !at(p, &self.forced))
         {
             match piece.node.and_then(|n| nodes.get(usize::from(n))) {
                 Some(&m) if piece.bones.is_empty() => self.push_at(queue, piece, world * m, None),

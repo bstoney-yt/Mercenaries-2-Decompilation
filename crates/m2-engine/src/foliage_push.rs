@@ -344,9 +344,45 @@ pub fn wind_hidden(names: &[u32], parents: &[Option<u16>], pushed: bool) -> Opti
     )
 }
 
+/// Per node of a model, the swaying set hidden while nothing pushes it
+/// (0x82414218); empty for a model without both sets.
+pub fn hidden_at_rest(nodes: &[m2_assets::model::Node]) -> Vec<bool> {
+    let names: Vec<u32> = nodes.iter().map(|n| n.name_hash).collect();
+    let parents: Vec<Option<u16>> = nodes.iter().map(|n| n.parent).collect();
+    wind_hidden(&names, &parents, false).unwrap_or_default()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // 0x82414218: a tree at rest shows its trunk and still leaves, and
+    // none of its swaying set; a model without both sets hides nothing.
+    #[test]
+    fn a_plant_at_rest_hides_its_swaying_leaves_alone() {
+        let node = |name_hash, parent| m2_assets::model::Node {
+            name_hash,
+            flags: 0,
+            first_child: None,
+            parent,
+            next_sibling: None,
+            unk_0x0c: 0,
+            local: Default::default(),
+            inverse_bind: Default::default(),
+            bounds_min: [0.0; 4],
+            bounds_max: [0.0; 4],
+        };
+        let mut nodes = vec![
+            node(1, None),
+            node(STILL, Some(0)),
+            node(SWAYING, Some(0)),
+            node(2, Some(1)),
+            node(3, Some(2)),
+        ];
+        assert_eq!(hidden_at_rest(&nodes), [false, false, true, false, true]);
+        nodes[1].name_hash = 4;
+        assert!(hidden_at_rest(&nodes).is_empty());
+    }
 
     #[test]
     fn the_pool_takes_the_weakest_free_slot_and_never_a_held_one() {
