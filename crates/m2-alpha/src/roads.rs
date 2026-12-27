@@ -53,6 +53,7 @@ use m2_engine::{Physics, VehicleControls, road_driver};
 use m2_math::glam::{Quat, Vec2, Vec3};
 
 use crate::scene::{ParkedVehicle, Scene};
+use crate::traffic_log::{self, Held, TrafficLog};
 
 /// A ring point's road must be longer than this, and the point is kept
 /// this far off its ends, metres (0x8226A438).
@@ -155,6 +156,8 @@ pub struct RoadTraffic {
     people_timers: m2_engine::population::PeopleTimers,
     people_turn: u32,
     walkers_made: u32,
+    /// `--traffic-log`: none unless asked for ([`Self::log_to`]).
+    log: Option<Box<TrafficLog>>,
 }
 
 /// A place for one to come out ([`RoadTraffic::places_on`]): the road,
@@ -166,6 +169,17 @@ impl RoadTraffic {
     /// Whether vehicle `v` is road traffic.
     pub fn owns(&self, v: &ParkedVehicle) -> bool {
         v.spot.is_some_and(|(e, _, _)| self.cars.contains_key(&e))
+    }
+
+    /// Logs each road car to a file from now on ([`TrafficLog`]), or no
+    /// longer; one it already logs to goes on.
+    pub fn log_to(&mut self, path: Option<&std::path::Path>) -> anyhow::Result<()> {
+        self.log = match (self.log.take(), path) {
+            (Some(log), Some(path)) if log.writes_to(path) => Some(log),
+            (_, Some(path)) => Some(Box::new(TrafficLog::create(path)?)),
+            (_, None) => None,
+        };
+        Ok(())
     }
 
     /// How many are out, but for those she took.
@@ -755,6 +769,38 @@ impl RoadTraffic {
         player: Option<Vec3>,
         dt: f32,
     ) {
+        let mut log = self.log.take();
+        if let Some(log) = &mut log {
+            log.begin();
+        }
+        self.drive_logged(
+            physics,
+            vehicles,
+            roads,
+            driven,
+            player,
+            dt,
+            log.as_deref_mut(),
+        );
+        if let Some(log) = &mut log {
+            log.end(dt);
+        }
+        self.log = log;
+    }
+
+    /// [`Self::drive`], telling `log` of each one as it stands. The log is
+    /// only told: nothing here reads it.
+    #[allow(clippy::too_many_arguments)]
+    fn drive_logged(
+        &mut self,
+        physics: &mut Physics,
+        vehicles: &[ParkedVehicle],
+        roads: &[Road],
+        driven: Option<usize>,
+        player: Option<Vec3>,
+        dt: f32,
+        mut log: Option<&mut TrafficLog>,
+    ) {
         if !self.indexed {
             return;
         }
@@ -800,6 +846,25 @@ impl RoadTraffic {
                 self.taken.insert(entity);
             }
             if v.wrecked || self.taken.contains(&entity) {
+                if let Some(log) = log.as_deref_mut()
+                    && let Some(at) = physics.vehicle_transform(id)
+                {
+                    log.car(&traffic_log::Car {
+                        entity,
+                        road: roads[car.road].entity,
+                        forward: car.forward,
+                        lane: car.lane,
+                        at: at.w_axis.truncate(),
+                        heading: at.transform_vector3(Vec3::Z).with_y(0.0),
+                        speed: physics.vehicle_speed(id),
+                        want: Some(0.0),
+                        held: if v.wrecked {
+                            Held::Wrecked
+                        } else {
+                            Held::Taken
+                        },
+                    });
+                }
                 continue;
             }
             let Some(at) = physics.vehicle_transform(id) else {
@@ -882,9 +947,10 @@ impl RoadTraffic {
             let (remaining, length) = along(r, car, here);
             let mut want =
                 road_driver::base_speed(remaining, length, off_ends(&r.points, here)).min(top);
-            if road_driver::near_end(remaining, length, road_driver::DEAD_END)
-                && self.ways_out(car, roads).is_empty()
-            {
+            let base = want;
+            let dead_end = road_driver::near_end(remaining, length, road_driver::DEAD_END)
+                && self.ways_out(car, roads).is_empty();
+            if dead_end {
                 want = 0.0;
             }
             let ahead = mine
@@ -985,6 +1051,33 @@ impl RoadTraffic {
                 ),
                 _ => (target, want),
             };
+            if let Some(log) = log.as_deref_mut() {
+                let gap = ahead.map(|(p, h, ..)| {
+                    let aligned =
+                        flat(h).normalize_or_zero().dot(forward) >= road_driver::AHEAD_COS;
+                    (here.distance(p), aligned)
+                });
+                let blocked = self.looks.get(&entity).is_some_and(|l| l.blocked);
+                log.car(&traffic_log::Car {
+                    entity,
+                    road: r.entity,
+                    forward: car.forward,
+                    lane: car.lane,
+                    at: here,
+                    heading,
+                    speed,
+                    want: match order {
+                        Some(Order::Keep) => None,
+                        Some(Order::Hold { speed, .. }) => Some(speed),
+                        Some(Order::Drive { .. }) | None => Some(want),
+                    },
+                    held: if order.is_some() {
+                        Held::Reaction(react.reaction)
+                    } else {
+                        traffic_log::held_by(blocked, gap, speed.max(0.0), base, dead_end)
+                    },
+                });
+            }
             let controls = if let Some(Order::Keep) = order {
                 last
             } else if let Some(Order::Hold {
@@ -1696,5 +1789,171 @@ mod tests {
         };
         let back = t.turn_off(dead, &roads);
         assert_eq!((back.road, back.forward, back.next), (1, false, 0));
+    }
+
+    /// Four cars on two roads that meet and one that leads nowhere: two in
+    /// one lane, one nose to a wall, one near its dead end.
+    fn a_junctions_traffic() -> (RoadTraffic, Physics, Vec<ParkedVehicle>, Vec<Road>) {
+        let roads = vec![
+            road(10, &[(0.0, -150.0), (0.0, -10.0)]),
+            road(11, &[(0.0, 10.0), (0.0, 150.0)]),
+            road(12, &[(60.0, 0.0), (60.0, 150.0)]),
+        ];
+        let junctions = [Junction {
+            entity: 99,
+            position: Vec3::ZERO,
+            ports: vec![
+                (10, Vec3::new(0.0, 0.0, -10.0)),
+                (11, Vec3::new(0.0, 0.0, 10.0)),
+            ],
+        }];
+        let mut spec = crate::npc::tests::tank(m2_engine::VehicleTuning::default());
+        spec.kind = "car".into();
+        spec.tracked = false;
+        spec.mass = 2_000.0;
+        for w in &mut spec.wheels {
+            w.steers = w.centre.z > 0.0;
+        }
+        let mut physics = crate::npc::tests::ground();
+        let mut t = RoadTraffic::default();
+        t.index(&roads, &junctions);
+        let mut vehicles = Vec::new();
+        for (k, (on, x, z)) in [
+            (0, -2.0, -100.0),
+            (0, -2.0, -80.0),
+            (1, -2.0, 60.0),
+            (2, 58.0, 110.0),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let entity = BASE + k as u32;
+            let mut v = crate::scene::tests::parked(Some(entity), None);
+            v.id = Some(physics.add_vehicle(&spec, Vec3::new(x, 0.1, z), 0.0));
+            v.spec = spec.clone();
+            vehicles.push(v);
+            let car = Car {
+                road: on,
+                forward: true,
+                next: 1,
+                lane: 0,
+            };
+            t.cars.insert(entity, car);
+        }
+        physics.add_static(
+            StaticKey::Object(9),
+            &m2_engine::CollisionShape::cuboid(Vec3::new(4.0, 3.0, 0.5)),
+            Vec3::new(-2.0, 1.5, 90.0),
+            Quat::IDENTITY,
+        );
+        physics.step(1.0 / 60.0);
+        (t, physics, vehicles, roads)
+    }
+
+    /// `seconds` of that traffic at `fps`: where each car is each tick and
+    /// how fast it goes, to the bit, and what the log wrote.
+    fn drive_the_junction(fps: u32, seconds: u32, logged: bool) -> (Vec<u32>, String) {
+        let (mut t, mut physics, vehicles, roads) = a_junctions_traffic();
+        t.log = logged.then(Box::default);
+        let dt = 1.0 / fps as f32;
+        let mut went = Vec::new();
+        for _ in 0..fps * seconds {
+            t.drive(&mut physics, &vehicles, &roads, None, None, dt);
+            physics.step(dt);
+            for id in vehicles.iter().filter_map(|v| v.id) {
+                let at = physics.vehicle_transform(id).unwrap();
+                went.extend(at.to_cols_array().map(f32::to_bits));
+                went.extend(physics.vehicle_velocity(id).to_array().map(f32::to_bits));
+            }
+        }
+        went.push(t.rng);
+        (went, t.log.map_or(String::new(), |l| l.text().to_owned()))
+    }
+
+    /// The value of `key` in a line of the traffic log.
+    fn field<'a>(line: &'a str, key: &str) -> &'a str {
+        line.split(' ')
+            .find_map(|f| f.strip_prefix(key)?.strip_prefix('='))
+            .unwrap_or_else(|| panic!("no {key} in {line}"))
+    }
+
+    // `--traffic-log` only looks: the same traffic, to the last bit and
+    // the last random number, with it and without.
+    #[test]
+    fn traffic_drives_the_same_with_the_log_on_and_off() {
+        let (with, log) = drive_the_junction(60, 15, true);
+        let (without, none) = drive_the_junction(60, 15, false);
+        assert!(with == without, "the log changed how they drive");
+        assert!(none.is_empty());
+        // And there was something to change: they drove, and were held up
+        // by each thing the scene has.
+        let held: HashSet<&str> = log.lines().map(|l| field(l, "held")).collect();
+        for cause in ["none", "car_ahead", "in_the_way", "dead_end"] {
+            assert!(held.contains(cause), "no {cause} in {held:?}");
+        }
+        let roads: HashSet<&str> = log.lines().map(|l| field(l, "road")).collect();
+        assert_eq!(roads.len(), 3, "{roads:?}");
+        let turned = log
+            .lines()
+            .filter(|l| field(l, "car") == "0xf2000001")
+            .map(|l| field(l, "road"))
+            .collect::<HashSet<_>>();
+        assert_eq!(turned.len(), 2, "it crossed the junction: {turned:?}");
+        let fast = |l: &str| field(l, "speed").parse::<f32>().unwrap() > 3.0;
+        assert!(log.lines().any(fast));
+    }
+
+    // A line for each car in each tenth of a second, at any frame rate,
+    // each within a frame of its tenth.
+    #[test]
+    fn the_log_writes_each_car_ten_times_a_second_at_any_frame_rate() {
+        for fps in [30, 60, 144] {
+            let (_, log) = drive_the_junction(fps, 5, true);
+            let mut times: HashMap<&str, Vec<f64>> = HashMap::new();
+            for l in log.lines() {
+                let t = field(l, "t").parse().unwrap();
+                times.entry(field(l, "car")).or_default().push(t);
+            }
+            assert_eq!(times.len(), 4, "{fps} fps");
+            for (car, times) in times {
+                assert_eq!(times.len(), 50, "{car} at {fps} fps");
+                for (k, t) in times.iter().enumerate() {
+                    let late = t - k as f64 * 0.1;
+                    assert!(
+                        (-0.0011..1.0 / f64::from(fps) + 0.0011).contains(&late),
+                        "{car} at {fps} fps: line {k} at {t}"
+                    );
+                }
+            }
+        }
+    }
+
+    // A wreck and the car she took are still told of.
+    #[test]
+    fn the_log_names_a_wreck_and_the_car_she_took() {
+        let (mut t, mut physics, mut vehicles, roads) = a_junctions_traffic();
+        t.log = Some(Box::default());
+        vehicles[0].wrecked = true;
+        t.drive(&mut physics, &vehicles, &roads, Some(1), None, 0.1);
+        let log = t.log.as_ref().unwrap().text();
+        let held: Vec<&str> = log.lines().map(|l| field(l, "held")).collect();
+        assert_eq!(held.len(), 4, "{log}");
+        assert_eq!(held[..2], ["wrecked", "taken"]);
+    }
+
+    // Off unless asked for, and one it already writes goes on.
+    #[test]
+    fn the_log_is_off_unless_asked_for() {
+        let mut t = RoadTraffic::default();
+        assert!(t.log.is_none());
+        let path = std::env::temp_dir().join(format!("m2-log-to-{}.txt", std::process::id()));
+        t.log_to(Some(&path)).unwrap();
+        std::fs::write(&path, "kept").unwrap();
+        t.log_to(Some(&path)).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "kept");
+        t.log_to(None).unwrap();
+        assert!(t.log.is_none());
+        std::fs::remove_file(&path).unwrap();
+        assert!(t.log_to(Some(&path.join("no such folder/log"))).is_err());
     }
 }
