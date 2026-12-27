@@ -259,6 +259,10 @@ pub struct Props {
     /// destroyed by the scripts): their runners are kept for the parts'
     /// states, settled or not ([`send_part`](Self::send_part)).
     kept_runners: HashSet<u32>,
+    /// The damage those parts' states sent the object's other parts since
+    /// [`take_part_hurts`](Self::take_part_hurts): (entity, share of the
+    /// part's most health, the part's node name hash).
+    part_hurts: Vec<(u32, f32, u32)>,
     /// Their changes since last asked: (entity, change).
     part_changes: Vec<(u32, m2_engine::part_runner::Change)>,
     /// The step [`apply_states`](Self::apply_states) is on (one a call,
@@ -3977,8 +3981,13 @@ impl Props {
             self.due_sent
                 .extend(r.take_sent().into_iter().map(|(n, at, k)| (*e, n, at, k)));
             let changes = r.take_changes();
-            if !changes.is_empty() && self.kept_runners.contains(e) {
-                self.due_states.push((*e, self.steps));
+            let hurts = r.take_hurts();
+            if self.kept_runners.contains(e) {
+                self.part_hurts
+                    .extend(hurts.into_iter().map(|(s, n)| (*e, s, n)));
+                if !changes.is_empty() {
+                    self.due_states.push((*e, self.steps));
+                }
             }
             self.part_changes
                 .extend(changes.into_iter().map(|c| (*e, c)));
@@ -4115,6 +4124,9 @@ impl Props {
             return Vec::new();
         };
         r.deliver_named(machine, message);
+        let hurts = r.take_hurts();
+        self.part_hurts
+            .extend(hurts.into_iter().map(|(s, n)| (entity, s, n)));
         self.due_sent.extend(
             r.take_sent()
                 .into_iter()
@@ -4130,6 +4142,14 @@ impl Props {
             );
         }
         changes
+    }
+
+    /// The damage the parts' states sent their object's other parts since
+    /// last asked (`SendDamage`, [`m2_engine::part_runner::Runner::take_hurts`]):
+    /// (entity, share of the part's most health, the part's node name
+    /// hash). A building's slice coming down takes its neighbours with it.
+    pub fn take_part_hurts(&mut self) -> Vec<(u32, f32, u32)> {
+        std::mem::take(&mut self.part_hurts)
     }
 
     /// Whether `entity`'s parts take messages one at a time
