@@ -2911,6 +2911,7 @@ impl Mission {
         if let Some(o) = w.objects.get_mut(&guid) {
             o.alive = true;
             o.health = health;
+            o.casualty_told = false;
         }
     }
 

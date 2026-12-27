@@ -18115,6 +18115,11 @@ fn world_sounds(
         let town = game.near_town();
         audio.play_ambient(town, ear);
     }
+    for post in game.scene.people.take_posts() {
+        audio.post_line(post, ear);
+    }
+    // The stand-in shouts after the tables' own lines: one is tried only
+    // if no line of its priority played.
     for (i, shout, at) in game.scene.people.take_shouts() {
         let sets = match shout {
             npc::Shout::Alert => sound::VZ_SOLDIERS,
@@ -18123,9 +18128,6 @@ fn world_sounds(
         };
         // The kinds' priorities (table 0x831335C0) are not mapped: 0.
         audio.shout(sets[i % sets.len()], at, ear, 0);
-    }
-    for post in game.scene.people.take_posts() {
-        audio.post_line(post, ear);
     }
     audio.flush_barks(dt);
     for tag in audio.take_lines_ended() {

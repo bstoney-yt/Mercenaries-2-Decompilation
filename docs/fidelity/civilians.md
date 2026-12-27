@@ -283,7 +283,9 @@ crowds). Traced:
 6. `FakeDead`: meter max(40, health), casualty to the scripts with the
    player as attacker, 0 to 5 s down, panic after. (Port 2026-12-09:
    the 10 m panic spread on entry and the panic on getting up are in
-   `npc.rs`; the meter is still the AI controller's 100, 0x822D9990.)
+   `npc.rs`; the meter is still the AI controller's 100, 0x822D9990.
+   2026-12-26: a killing hit counts, and the port's differences are in
+   [gaps/civilians-struck.md](gaps/civilians-struck.md).)
 7. Crowd panic cue at 0.2 / 0.4 with a 2 s gap.
 8. No vault: keep jumping for low walls.
 

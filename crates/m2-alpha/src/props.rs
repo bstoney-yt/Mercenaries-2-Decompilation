@@ -3398,10 +3398,11 @@ impl Props {
     }
 
     /// What the props draw below its finest level close to `at`
-    /// ([`m2_engine::coarse_log`]).
+    /// ([`m2_engine::coarse_log`]); `names`: the templates', by id.
     pub fn coarse_near(
         &self,
         materials: &MaterialCache,
+        names: &HashMap<u32, String>,
         physics: &Physics,
         at: Vec3,
     ) -> Vec<Coarse> {
@@ -3422,7 +3423,8 @@ impl Props {
                 self.levels.get(&p.model).copied().unwrap_or(0),
                 self.wanted_level(p.model)
             );
-            out.extend(coarse_log::of_model(&owner, &m.gpu, materials));
+            let template = names.get(&p.template).map(String::as_str);
+            out.extend(coarse_log::of_model(&owner, template, &m.gpu, materials));
         }
         out
     }
@@ -5319,7 +5321,7 @@ mod tests {
         }));
         let named = |props: &Props, physics: &Physics, at| {
             // Its geometry alone is coarse: no textures are looked at.
-            let lines = props.coarse_near(&MaterialCache::new(), physics, at);
+            let lines = props.coarse_near(&MaterialCache::new(), &HashMap::new(), physics, at);
             assert!(lines.len() < 2);
             lines.len() == 1
         };
