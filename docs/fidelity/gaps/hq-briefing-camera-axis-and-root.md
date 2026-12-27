@@ -57,8 +57,8 @@ on the axis and the root this settles. Evidence levels are those of
 5. **Evidence available:** the 360 code and scripts; the clips and sets of the
    360 disc, measured once outside the repository; the play log of 2026-12-24.
 6. **Correction:** a camera on a bone or hardpoint looks against its z axis;
-   the flag is read as 0x82324990 reads it (each optional argument taken only
-   if it is of its type); a driven clip keeps its root. Still ours:
+   the flag is read as 0x82324990 reads it (a nil is false, 0x82308230; each
+   optional argument is taken only if it is of its type); a driven clip keeps its root. Still ours:
    - **Approximated:** the body is drawn where the clip has it, while her
      place in the game stays the hardpoint. After the scene she is there; where
      the original leaves her is not traced.

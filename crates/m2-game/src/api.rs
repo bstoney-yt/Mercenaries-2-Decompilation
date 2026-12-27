@@ -3496,10 +3496,10 @@ pub fn role_ended(world: &Shared, lua: &Lua, guid: u32, reason: &str) -> Vec<mlu
 /// Whether `Human.PlayRawAnimation`'s optional arguments (after the clip)
 /// have the clip's root drive the character: two booleans, a number, then
 /// the boolean asked for, each taken only if the next argument is of its
-/// type (0x82324990).
+/// type (0x82324990). A nil is a boolean, false (0x82308230).
 fn driven_clip(rest: &[Value]) -> bool {
     let mut rest = rest.iter().peekable();
-    let is_bool = |v: &&Value| matches!(v, Value::Boolean(_));
+    let is_bool = |v: &&Value| matches!(v, Value::Boolean(_) | Value::Nil);
     rest.next_if(is_bool);
     rest.next_if(is_bool);
     rest.next_if(|v| matches!(v, Value::Integer(_) | Value::Number(_)));
@@ -9334,6 +9334,9 @@ mod tests {
             (", true", false),
             ("", false),
             (", false, false, true", true),
+            // A nil is taken as a boolean, false (0x82308230).
+            (", nil, nil, -1, true", true),
+            (", nil, nil, -1, nil, true", false),
         ] {
             host.lua()
                 .load(format!(
