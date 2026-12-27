@@ -10,9 +10,9 @@
 //!
 //! The minimap is drawn here, as the engine draws its own: the island's
 //! sea round her (see [`MAP_TEXTURE`]), turned with the camera that draws
-//! the frame ([`HudState::heading`]), on the radar's backdrop and the
-//! zones its Flash movie would outline (see [`Zone`]), with the
-//! island's roads over it ([`road_strokes`]), the mission's
+//! the frame ([`HudState::heading`]), on the radar's backdrop, with the
+//! zones its Flash movie would outline over it (see [`Zone`]), then the
+//! island's roads ([`road_strokes`]), the mission's
 //! markers and her white square. Not drawn yet: the other Flash
 //! pieces (pop-ups, the PDA) and clock wipes. With no aim point
 //! the reticle's widgets are left out ([`reticle_widgets`], by the names
@@ -6482,19 +6482,19 @@ fn map_uv([x, z]: [f32; 2]) -> [f32; 2] {
 
 /// The GPS route's colour on the minimap (RGBA), and it is as wide as a
 /// paved road. **Invented:** the 360 draws the trail there (0x82388DC0),
-/// over the radar's movie and under the icons (0x823879D0), but what
-/// colour and how wide is not traced.
+/// but what colour and how wide is not traced. **Inferred:** over the
+/// radar's movie and under the icons, as 0x823879D0's calls go.
 const TRAIL: [u8; 4] = [255, 160, 0, 255];
 
 /// The minimap's quads: the radar's backdrop with north on its rim, the
-/// zones of the radar's movie, the island's map round her in the circle,
-/// the roads over it, her GPS `route`, the objective markers (at the rim
+/// island's sea round her in the circle, the zones of the radar's movie,
+/// the roads over them, her GPS `route`, the objective markers (at the rim
 /// when farther) and her marker. How many of them are the route's.
 ///
-/// The order is from the 360 code: the widgets' draw (0x82380E50) draws the
+/// From the 360 code: the widgets' draw (0x82380E50) calls for the
 /// minimap's backdrop (0x82387E78: one quad, white, so the texture as it
 /// is), then the Flash movies, then the minimap's trail, icons and players
-/// (0x823879D0).
+/// (0x823879D0). Inferred: they show in the order of those calls.
 fn minimap(
     view: &MapView,
     state: &HudState,
@@ -6521,21 +6521,6 @@ fn minimap(
     ));
     const SIDES: usize = 48;
     let rim = |i: usize| i as f32 * 360.0 / SIDES as f32;
-    // The movie's zones, under its sea and roads: `minimap.gfx` places
-    // `zoneHolder_mc` at depth 1 of its map and `roads_mc`, one shape of
-    // the sea and the roads, at depth 3 (from samples, the 360's copy).
-    // Over them, a faction's zone (63% opaque) darkened the roads too. Its
-    // lines are one of the movie's 256 pixels across.
-    let disc: Vec<[f32; 2]> = (0..SIDES)
-        .map(|i| {
-            let (s, c) = rim(i).to_radians().sin_cos();
-            [cx + s * r, cy - c * r]
-        })
-        .collect();
-    let line = (2.0 * r / MOVIE_SIZE).max(1.0);
-    for zone in zones {
-        zone.draw(view, &disc, line, out);
-    }
     let map = name_hash(MAP_TEXTURE);
     want.push(map);
     let centre_uv = map_uv([view.player[0], view.player[2]]);
@@ -6554,6 +6539,23 @@ fn minimap(
             multiply: false,
             clamp: false,
         });
+    }
+    // The movie's zones, under its roads: `minimap.gfx` places
+    // `zoneHolder_mc` at depth 1 of its map and `roads_mc`, one shape of
+    // the sea and the roads, at depth 3 (from samples, the 360's copy).
+    // Over the roads, a faction's zone (63% opaque) darkened them too. The
+    // movie has them under its sea as well, but that is see-through and
+    // ours, fitted to footage, is opaque and would hide them. Their lines
+    // are one of the movie's 256 pixels across.
+    let disc: Vec<[f32; 2]> = (0..SIDES)
+        .map(|i| {
+            let (s, c) = rim(i).to_radians().sin_cos();
+            [cx + s * r, cy - c * r]
+        })
+        .collect();
+    let line = (2.0 * r / MOVIE_SIZE).max(1.0);
+    for zone in zones {
+        zone.draw(view, &disc, line, out);
     }
     road_strokes(view, roads, minimap::ROAD, out, want);
     let before = out.len();
@@ -8877,11 +8879,11 @@ mod tests {
         }
     }
 
-    /// The 360's `minimap.gfx` places its zones under the shape of its sea
-    /// and roads, and the backdrop is drawn before the movie: a zone
-    /// darkens the land, not the roads.
+    /// The 360's `minimap.gfx` places its zones under its roads, and the
+    /// backdrop is drawn before the movie: a zone darkens the land, not the
+    /// roads. Our opaque sea must not hide it.
     #[test]
-    fn a_zone_lies_over_the_backdrop_and_under_the_sea_and_the_roads() {
+    fn a_zone_lies_over_the_backdrop_and_the_sea_and_under_the_roads() {
         let view = MapView {
             rect: [0.0, 0.0, 100.0, 100.0],
             player: [0.0; 3],
@@ -8917,7 +8919,7 @@ mod tests {
         };
         let zones = places(&|p| p.colour == zone.fill || p.colour == zone.line);
         assert!(named(BORDER_TEXTURE).1 < zones.0, "under the backdrop");
-        assert!(zones.1 < named(MAP_TEXTURE).0, "over the sea");
+        assert!(named(MAP_TEXTURE).1 < zones.0, "hidden by the sea");
         assert!(zones.1 < named(PATH_TEXTURE).0, "over the roads");
     }
 

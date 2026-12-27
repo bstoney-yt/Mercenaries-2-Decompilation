@@ -31,7 +31,7 @@
 //!
 //! The colours and sizes are measured from gameplay footage of the PC
 //! version (the minimap at 854 × 480, and the Xbox 360's at 1920 × 1080;
-//! see [`ROAD`], [`ROAD_WIDTH`], [`DASH`] and [`PLAYER_SIZE`]); the
+//! see [`WATER`], [`ROAD`], [`ROAD_WIDTH`], [`DASH`] and [`PLAYER_SIZE`]); the
 //! land's clearness from the radar backdrop `global_gui_hud_radar` (black
 //! at alpha 162 inside the rim) letting through what the footage's land
 //! does (36% of the scene behind). The `Road` component's layout (path
@@ -44,16 +44,16 @@
 //! map's shape, its `roads_mc` name and its 4 m to a pixel are read from
 //! the movie (its shape and its ActionScript); where it lies on the world
 //! ([`MAP_ORIGIN`]) is fitted to the roads and the terrain (from samples).
-//! The sea is the movie's own fill ([`WATER`]); the roads stay the
-//! footage's ([`ROAD`]: the movie's strokes are an opaque `#606020`, darker
-//! than any footage shows them, and why is not known). No bytes from the archives are
+//! The colours stay the footage's ([`WATER`], [`ROAD`]; the movie's
+//! strokes are `#606020`, its sea `#4080ff` at 30%, before Scaleform
+//! draws them over the backdrop). No bytes from the archives are
 //! committed.
 
-/// The sea on the radar (RGBA): the fill of the movie's sea, `#4080ff` at
-/// 77 of 255 (from samples, the 360's `minimap.gfx`), drawn over the
-/// backdrop and any zone. Over the backdrop on a grey scene of 80 it comes
-/// to (39, 59, 97); the footage's mean was (41, 57, 88).
-pub const WATER: [u8; 4] = [64, 128, 255, 77];
+/// The sea on the radar (RGBA): the mean of its blue in the footage, over
+/// different scenes alike (so opaque, or nearly). The movie's own fill is
+/// see-through, which does not fit that; which is right is not settled
+/// (docs/fidelity/gaps/minimap-layers.md).
+pub const WATER: [u8; 4] = [41, 57, 88, 255];
 /// A road on the radar (RGBA): the brightest twentieth of its olive lines
 /// in the PC footage (854 × 480; the Xbox 360's are paler, 194, 166, 75).
 /// The dash texture is white, so this is the dashes' colour too.
@@ -804,26 +804,6 @@ mod tests {
         assert!(roads_shape(&lib).is_none());
         lib.sprites.insert(13, timeline(place(5, Some("roads_mc"))));
         assert_eq!(roads_shape(&lib).map(|(s, _)| s), Some(&shape));
-    }
-
-    /// The sea lets the backdrop through, as the movie's fill does, and so
-    /// comes out near the footage's mean, (41, 57, 88), over a middling
-    /// scene.
-    #[test]
-    fn the_sea_is_see_through_and_comes_to_the_footages_blue() {
-        let over = |under: f32, c: u8, a: u8| {
-            let a = f32::from(a) / 255.0;
-            f32::from(c) * a + under * (1.0 - a)
-        };
-        // The backdrop's black at 162 over a grey scene, then the sea.
-        let sea = |scene: f32| {
-            let land = over(scene, 0, 162);
-            [0, 1, 2].map(|i| over(land, WATER[i], WATER[3]))
-        };
-        for (got, footage) in sea(80.0).into_iter().zip([41.0, 57.0, 88.0]) {
-            assert!((got - footage).abs() < 10.0, "{got} not {footage}");
-        }
-        assert!(sea(200.0)[0] > sea(20.0)[0] + 30.0, "the scene shows");
     }
 
     #[test]

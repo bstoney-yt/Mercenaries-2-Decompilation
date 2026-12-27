@@ -1,9 +1,9 @@
 # The minimap's layers: a zone darkened the roads
 
 Visual discrepancy, P2. Playtest of 2026-12-24, native Linux: "a shadow over
-the minimap", the disc nearly black, the roads dull yellow. Two layer
-differences found and fixed in code; that they are what Brendan saw is
-**inferred** and needs a play check. This answers the open section of
+the minimap", the disc nearly black, the roads dull yellow. The port
+drew zones over the roads, the original under them: fixed in code. That this
+is what Brendan saw is **inferred** and needs a play check. This answers the open section of
 [minimap-gps-route.md](minimap-gps-route.md).
 
 ## What the original draws
@@ -49,10 +49,14 @@ No other dark layer was found, over or under the disc.
 | Layer | Original | Port before | Port now |
 |---|---|---|---|
 | Backdrop | black at 162, white tint | same | same |
-| Zones | under the sea and roads | over both | under both |
-| Sea | 64, 128, 255 at 77 | 41, 57, 88, opaque (fitted) | as the original |
+| Zones | under the sea and roads | over both | under the roads, over the sea |
+| Sea | 64, 128, 255 at 77 | 41, 57, 88, opaque (fitted) | unchanged |
 | Roads | 96, 96, 32, opaque | 134, 124, 37 (fitted) | unchanged |
-| Trail, icons, player | over the movie | same | same |
+| Trail, icons, player | over the movie (inferred) | same | same |
+
+The original column gives what its data and calls say, not a measured
+screen. Zones stay over the port's sea on purpose: the original's sea lets
+them through, the port's opaque one would hide them.
 
 With a zone on top the port's road colour came out at (50, 46, 14) in the
 boundary's black and (90, 46, 14) in a faction's red; it is now (134, 124, 37)
@@ -74,6 +78,14 @@ ending in `Srgb` is the lighter case.
 - **The roads' colour.** The movie's strokes are darker than every
   measurement of footage (PC 134, 124, 37; Xbox 360 194, 166, 75). What
   lightens them is **unknown**, so the fitted colour stays.
+- **The sea's colour.** The movie's fill is see-through, yet the footage of
+  the PC version was measured as (41, 57, 88) "over different scenes alike",
+  so opaque or nearly. The two do not fit. Over the backdrop the fill would
+  come to (24, 43, 82) on a grey scene of 20, (39, 59, 97) on 80 and
+  (70, 89, 128) on 200. The footage was not at hand to measure again, and
+  the movie's road colour does not match the screen either, so the fitted
+  sea stays. **To settle it:** two frames of the original by the coast, over
+  a dark and a bright scene, with the sea and the land of the disc in both.
 - A few of the movie's strokes (2% of the stroked area) are black at alpha
   191; the port draws them as roads.
 - The state the 360 sets for these quads' blending was not read; ordinary
@@ -83,10 +95,21 @@ ending in `Srgb` is the lighter case.
 
 ## Verification
 
-`a_zone_lies_over_the_backdrop_and_under_the_sea_and_the_roads` (`gamehud.rs`)
-and `the_sea_is_see_through_and_comes_to_the_footages_blue` (`minimap.rs`),
-which both fail on the code before. The sea over the backdrop on a grey scene
-of 80 comes to (39, 59, 97); the footage's mean was (41, 57, 88).
+`a_zone_lies_over_the_backdrop_and_the_sea_and_under_the_roads`
+(`gamehud.rs`), which fails on the code before.
+
+Play check, by day, looking at the minimap:
+
+1. Walk into a hostile faction's zone. The land turns dark with a red tint;
+   the roads keep the olive they have outside it.
+2. In the first contract, go near the edge of the world's boundary. The land
+   past the edge is black-shaded; the roads there keep their olive.
+3. By the coast, outside any zone, the sea is the same flat dark blue as
+   before, whatever is behind it. If the original is at hand, compare it over
+   a dark and a bright scene (see above).
+
+If the disc is still nearly black with `radar zones: 0` in the log, a zone is
+not the cause.
 
 Log lines to keep: `radar zones:` (each zone's fill, and which side of its
 outline), `minimap: the disc's layers:`, `minimap: the backdrop`,
