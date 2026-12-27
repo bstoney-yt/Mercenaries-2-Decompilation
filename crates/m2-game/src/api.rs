@@ -3946,13 +3946,14 @@ fn install_ported(
 
     let state = lib("ObjectState")?;
     // ObjectState.StartEmitter / StopEmitter(object, state, emitter)
-    // (0x823341f0, 0x82334298): the two names as hashes; nothing back,
-    // nil for bad arguments.
+    // (0x823341f0, 0x82334298): the two names as hashes, light userdata
+    // as `String.GetHash` and `Sys.StringToGuid` give them (0x823089b8
+    // reads both); nothing back, nil for bad arguments.
     fn emitter(w: &mut ScriptWorld, a: &[Value], on: bool) -> mlua::Result<MultiValue> {
         let hash = |v: Option<&Value>| match v {
             Some(Value::String(s)) => Some(m2_assets::name_hash(&s.to_string_lossy())),
             Some(Value::Integer(i)) => Some(*i as u32),
-            _ => None,
+            v => id(v),
         };
         let (Some(guid), Some(hardpoint), Some(effect)) =
             (id(a.first()), hash(a.get(1)), hash(a.get(2)))
@@ -13041,6 +13042,48 @@ mod tests {
                 ..
             }
         )));
+    }
+
+    /// The scripts name an emitter's hardpoint and effect by their hashes
+    /// as light userdata (0x823089B8), from `Sys.StringToGuid` (the smoke
+    /// designator's colours) or `String.GetHash`.
+    #[test]
+    fn an_emitter_is_named_by_its_hashes_as_userdata() {
+        let (host, world) = setup();
+        let started = |code: &str| {
+            host.lua().load(code).exec().unwrap();
+            let commands = world.borrow_mut().take_commands();
+            commands.into_iter().find_map(|c| match c {
+                Command::Emitter {
+                    guid,
+                    hardpoint,
+                    effect,
+                    on,
+                } => Some((guid, hardpoint, effect, on)),
+                _ => None,
+            })
+        };
+        assert_eq!(
+            started(
+                "ObjectState.StartEmitter(50, StringToGuid('0x16516bb1'), \
+                 StringToGuid('0x41675d0b'))"
+            ),
+            Some((
+                50,
+                0x1651_6bb1,
+                m2_assets::name_hash("global_particle_flaresmoke_green"),
+                true
+            ))
+        );
+        assert_eq!(
+            started("ObjectState.StopEmitter(50, String.GetHash('hp_a'), String.GetHash('smoke'))"),
+            Some((
+                50,
+                m2_assets::name_hash("hp_a"),
+                m2_assets::name_hash("smoke"),
+                false
+            ))
+        );
     }
 
     #[test]

@@ -2618,8 +2618,24 @@ pub mod fx {
     pub const BACK_BLAST: &str = "global_particle_muzzleflash_rpg";
     /// A rocket's trail.
     pub const ROCKET: &str = "RPG Rocket";
-    /// A thrown marker's smoke.
+    /// What stands in for a thrown beacon or flare, which the port doesn't
+    /// draw (invented: on the 360 neither smokes red). A smoke's own
+    /// colour is the scripts' ([`MARKER_SMOKES`]).
     pub const MARKER: &str = "FlareSmoke";
+    /// The marker smokes: `MrxSupportDesignatorSmoke`'s colours (red for
+    /// strikes and whatever names none, green for the munitions pickup,
+    /// light blue for deliveries and transit; it never asks for yellow),
+    /// and what each leaves where a call is refused.
+    pub const MARKER_SMOKES: [&str; 8] = [
+        "global_particle_flaresmoke",
+        "global_particle_flaresmoke_green",
+        "global_particle_flaresmoke_lightblue",
+        "global_particle_flaresmoke_yellow",
+        "global_particle_flaresmoke_fail",
+        "global_particle_flaresmoke_green_fail",
+        "global_particle_flaresmoke_lightblue_fail",
+        "global_particle_flaresmoke_yellow_fail",
+    ];
     /// A wrecked vehicle burning.
     pub const WRECK: [&str; 2] = [
         "global_particle_firemediumsmoke_vehicle_box_flame",
@@ -2698,6 +2714,27 @@ pub struct Thrown {
     pub age: f32,
     /// The scripts have been told it lies still.
     pub settled: bool,
+    /// It is a smoke: it smokes when the scripts say and in their colour
+    /// ([`Combat::marker_smokes`]), not as [`fx::MARKER`].
+    pub smoke: bool,
+    /// The smoke the scripts started on it (its template's name hash).
+    pub smoking: Option<u32>,
+}
+
+#[cfg(test)]
+impl Thrown {
+    /// A smoke lying at `at`, object `guid` to the scripts.
+    pub(crate) fn lying(guid: u32, at: Vec3) -> Self {
+        Self {
+            guid: Some(guid),
+            at,
+            velocity: Vec3::ZERO,
+            age: 4.0,
+            settled: true,
+            smoke: true,
+            smoking: None,
+        }
+    }
 }
 
 /// A rider of an AI vehicle her rounds can strike ([`Combat::rider_spots`]).
@@ -4555,8 +4592,13 @@ impl Combat {
                     .map(|(k, at, turn)| (k, at + turn * offset));
                 let hold = fx.hold.map(|k| k ^ u64::from(child));
                 let rand = self.random() + 0.5;
-                self.ignitors
+                let area = self
+                    .ignitors
                     .start(child, fire, fx.at + offset, owner, hold, rand);
+                // A script stops it by what it was started on and as.
+                if let (Some((on, _, _)), FxTemplate::Hash(h)) = (fx.owner, &fx.template) {
+                    area.from = Some((on, *h));
+                }
             }
         }
     }
@@ -4900,6 +4942,53 @@ impl Combat {
             owner: None,
             surface: None,
         });
+    }
+
+    /// The scripts start effect `effect` (a template's name hash) on her
+    /// thrown marker `guid`: whether it is one of hers. From the 360
+    /// scripts: `MrxSupportDesignatorSmoke` starts the call's colour on the
+    /// smoke grenade once the call is taken, on hardpoint 0x16516BB1 of its
+    /// model (0x8222FA68), which is not looked up here: it smokes from
+    /// where it lies, upright (inferred).
+    pub fn marker_smokes(&mut self, guid: u32, effect: u32) -> bool {
+        let Some(t) = self.thrown.iter_mut().find(|t| t.guid == Some(guid)) else {
+            return false;
+        };
+        t.smoking = Some(effect);
+        let at = t.at;
+        self.game_fx.push(GameFx {
+            template: FxTemplate::Hash(effect),
+            at,
+            hold: None,
+            turn: None,
+            owner: Some((prop_owner(guid), Vec3::ZERO, Quat::IDENTITY)),
+            surface: None,
+        });
+        true
+    }
+
+    /// The scripts take her thrown marker `guid` away (10 s after its smoke
+    /// starts, or at once where the call is refused): the smoke started on
+    /// it, to be stopped. In the 360 code the removal takes the smoke's
+    /// object, linked to the marker, along (0x82259B78, 0x82409E30); its
+    /// effect's record goes with it (0x82404390), and an effect gives off
+    /// only in a frame in which its record is there (0x8240ADF8).
+    pub fn marker_gone(&mut self, guid: u32) -> Option<u32> {
+        let i = self.thrown.iter().position(|t| t.guid == Some(guid))?;
+        self.thrown.remove(i).smoking
+    }
+
+    /// Template `name` comes into being at `at`: shown if it is a marker
+    /// smoke ([`fx::MARKER_SMOKES`]), as a refused call's is; whether it
+    /// was.
+    pub fn smoke_spawned(&mut self, name: &str, at: Vec3) -> bool {
+        let smoke = fx::MARKER_SMOKES
+            .iter()
+            .any(|s| s.eq_ignore_ascii_case(name));
+        if smoke {
+            self.state_shows(vec![(m2_assets::name_hash(name), at)]);
+        }
+        smoke
     }
 
     /// Shows `shows`, what a model's part state starts (effect template
@@ -9971,6 +10060,8 @@ impl Combat {
                 velocity,
                 age: 0.0,
                 settled: false,
+                smoke: self.smoke.as_ref().is_none_or(|s| s.name.contains("Smoke")),
+                smoking: None,
             });
             return;
         }
@@ -10313,7 +10404,7 @@ impl Combat {
             let puffed = (t.age / MARKER_PUFF).floor();
             t.age += dt;
             if t.age >= MARKER_SMOKE.0 && (t.age / MARKER_PUFF).floor() > puffed {
-                marks.push(t.at);
+                marks.push((t.at, t.smoke));
             }
             t.velocity.y -= m2_engine::physics::WORLD_GRAVITY * dt;
             let step = t.velocity * dt;
@@ -10328,9 +10419,10 @@ impl Combat {
                 t.at += step;
             }
         }
-        // A marker smokes from a moment after it lands, a while.
+        // The spheres that stand in without the game's effects smoke from a
+        // moment after it lands, a while.
         self.thrown.retain(|t| t.age < MARKER_SMOKE.1);
-        for at in marks {
+        for (at, smoke) in marks {
             self.effect(
                 Effect::Smoke {
                     at: at + Vec3::Y * 0.5,
@@ -10338,7 +10430,9 @@ impl Combat {
                 },
                 3.0,
             );
-            self.hold_fx(fx::MARKER, at, place_key(1, at));
+            if !smoke {
+                self.hold_fx(fx::MARKER, at, place_key(1, at));
+            }
         }
         let mut puffs = Vec::new();
         let mut bullets = Vec::new();
@@ -17782,6 +17876,82 @@ pub(crate) mod tests {
             assert_eq!(combat.explosive_shown().0, "Smoke Designator");
             assert_eq!(combat.held_item(), None);
             assert!(combat.thrown.is_empty());
+        }
+    }
+
+    /// A marker of designator `name`, thrown and named by the scripts.
+    fn thrown_marker(name: &str) -> (Combat, Player) {
+        let mut player = Player::new(0.0, 0.0, 0.0, None);
+        player.landed = true;
+        let mut combat = Combat {
+            smoke: Some(Smoke::of(name, None)),
+            to_throw: true,
+            ..Combat::default()
+        };
+        let throw = Trigger {
+            throw: true,
+            ..Trigger::default()
+        };
+        step_alone(&mut combat, &mut player, throw);
+        combat.thrown[0].guid = Some(77);
+        (combat, player)
+    }
+
+    /// Whether `fx` is of the template called `name`.
+    fn shows(fx: &GameFx, name: &str) -> bool {
+        match &fx.template {
+            FxTemplate::Name(n) => n.eq_ignore_ascii_case(name),
+            FxTemplate::Hash(h) => *h == m2_assets::name_hash(name),
+            FxTemplate::Id(_) => false,
+        }
+    }
+
+    /// A thrown smoke has no smoke of its own (its template carries no
+    /// effect); the scripts start the call's colour on it, and take it away
+    /// with the grenade. The red `FlareSmoke` is only a beacon's stand-in.
+    #[test]
+    fn a_thrown_smoke_smokes_in_the_scripts_colour_only() {
+        let (mut combat, mut player) = thrown_marker("Smoke Designator");
+        for _ in 0..180 {
+            step_alone(&mut combat, &mut player, Trigger::default());
+        }
+        assert!(
+            combat.game_fx.is_empty(),
+            "smokes before the scripts say: {:?}",
+            combat.game_fx
+        );
+        let green = m2_assets::name_hash("global_particle_flaresmoke_green");
+        assert!(!combat.marker_smokes(78, green), "not her marker");
+        assert!(combat.marker_smokes(77, green));
+        assert_eq!(combat.game_fx.len(), 1);
+        let fx = &combat.game_fx[0];
+        assert!(shows(fx, "global_particle_flaresmoke_green"));
+        assert_eq!(fx.at, combat.thrown[0].at);
+        assert_eq!(fx.owner.map(|o| o.0), Some(prop_owner(77)));
+        assert_eq!(combat.marker_gone(77), Some(green));
+        assert!(combat.thrown.is_empty());
+        assert_eq!(combat.marker_gone(77), None);
+
+        let (mut combat, mut player) = thrown_marker("Beacon Designator");
+        for _ in 0..180 {
+            step_alone(&mut combat, &mut player, Trigger::default());
+        }
+        assert!(!combat.game_fx.is_empty());
+        assert!(combat.game_fx.iter().all(|fx| shows(fx, fx::MARKER)));
+    }
+
+    /// A refused call leaves its colour's fainter smoke; other spawns show
+    /// nothing here.
+    #[test]
+    fn a_refused_calls_smoke_is_shown_in_its_colour() {
+        let mut combat = Combat::default();
+        let at = Vec3::new(1.0, 2.0, 3.0);
+        assert!(!combat.smoke_spawned("Supply Drop (GL)", at));
+        assert!(combat.game_fx.is_empty());
+        for name in fx::MARKER_SMOKES {
+            assert!(combat.smoke_spawned(name, at));
+            let fx = combat.game_fx.pop().unwrap();
+            assert!(shows(&fx, name) && fx.at == at && fx.hold.is_none());
         }
     }
 
