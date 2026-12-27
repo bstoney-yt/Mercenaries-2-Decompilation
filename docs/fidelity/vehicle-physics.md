@@ -479,6 +479,13 @@ The water action (0x820C95BC) holds a set of hull points (+0x2A8 of them,
   Still invented: a car held against another while closing keeps
   restarting the timer (the 360 tests only new contact points); a
   wrecked or held car neither strikes nor is struck.
+- **Two cars meeting head on.** Measured in the original, up to 37 m/s
+  closing they stay down and from 45 they are thrown; what in its solver
+  decides it is not read. The port's rule for it is **invented**
+  (`physics.rs` `Physics::watch_head_ons`). From the code (0x8260B550): a
+  wheel's ray that starts inside another car's hull doesn't hit it
+  (`hulls_around_wheels`). See
+  [gaps/head-on-crashes.md](gaps/head-on-crashes.md).
 - **Record offsets.** The port reads fields by name hash, so the offsets
   above are for reference only.
 
