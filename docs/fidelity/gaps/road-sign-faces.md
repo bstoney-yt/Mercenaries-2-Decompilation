@@ -4,30 +4,45 @@ A defect that spoils sign faces is found and corrected. That it is the one
 the playtest saw is **Inferred**: the report has no place or screenshot.
 This answers the open points of [blank-road-signs.md](blank-road-signs.md).
 
-1. **Original: how a face is drawn.** Recovered data, from the 360's
-   `vz.wad` (its model, material, texture and layer records):
+1. **Original: what a face is made of.** **Recovered data**, from the 360's
+   `vz.wad` (its model, material, texture and layer records). It shows what
+   the records hold, not how the game uses them:
    - Overhead road signs are two placed objects at one pose: a gantry (3
      models, 29 placed) and a panel with the faces (19 models, 29 placed).
      The panel has one material (`PgDiffFP`, flags 0x0080) with one
      texture, `freeway_sign_01_08` to `freeway_sign_33_40`: a 512x512 DXT1
-     sheet of eight signs, picked by the mesh's own texture coordinates.
-     28 gantries have a panel. The one near x 2838, z 600 has none in the
-     data, so it is bare there.
+     sheet of eight signs. The panel's texture coordinates cover part of it.
+     28 gantries have a panel. The one near x 2838, z 600 has none.
    - Roadside signs and billboards are one model each (`global_signstopa`
      2653b4dd, `global_signoneway` bda34586, the `global_att_signs` models,
-     billboards such as 23a1501b and a3a696c9). The picture is the material's
-     slot 0; near, slots 1 and 2 are the specular and normal maps
-     (`PgDiffSpecNormFP`).
-   - No decal, no text drawn at run time, no sheet made at run time.
+     billboards such as 23a1501b and a3a696c9). The picture's texture is in the
+     material's slot 0. Most near materials are `PgDiffSpecNormFP`, with
+     textures named and flagged as specular and normal maps in slots 1 and 2.
+   - The records of these signs name no decal and no text.
+
+   How the game draws a face from that is **Inferred**; the 360 code that
+   reads these records was not traced:
+   - Slot 0 is drawn as the picture, 1 as the specular and 2 as the normal
+     map: from the technique's and the textures' names
+     (`crates/m2-engine/src/technique.rs`).
+   - The mesh's texture coordinates pick the sign from the sheet.
+   - Nothing is added at run time (no decal, text or sheet made then): the
+     records hold whole pictures, and the port draws readable faces from
+     them alone. Tracing the code that draws these models would settle it.
+   - The gantry without a panel is bare in the original.
 2. **Original: a shading map at the coarsest level.** Recovered code. The
    texture loader (0x82202EC8), at level 3, when the resident mips do not
    start at the texture's full size, asks `SolidTexture_Get` 0x822047F0 for
    a shared 4x4 texture of one colour
    ([note](../ui-renderer-and-event-readers.md)). Header flag 0x10 gives
    (0.5, 0.5, 1), a flat normal, with alpha 0.5 in DXT3 and DXT5 and 1
-   otherwise. Flag 0x20 gives black, so no highlight. Any other texture
+   otherwise. Flag 0x20 gives black. Any other texture
    keeps its resident mips. `UiTexture_DropMips` 0x822034D8 does the same on
    the way from level 2 to 3. A finer level replaces it.
+
+   That black means no highlight and no mirrored surroundings is
+   **Inferred**: it takes the shader to multiply both by the specular map,
+   as the port's does. So is the flags' meaning, from the textures' names.
 
    Recovered data: all 2,744 textures with 0x10 and 3,064 with 0x20 whose
    level 3 holds no mips at all have a level 2, so this matters at level 3
