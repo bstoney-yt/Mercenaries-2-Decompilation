@@ -1249,6 +1249,32 @@ impl Props {
         );
     }
 
+    /// Tests: `entity` shown at `at` as one of `template`, its model of
+    /// `parts` with their state machines.
+    #[cfg(test)]
+    pub(crate) fn show_parts_for_test(
+        &mut self,
+        entity: u32,
+        at: Vec3,
+        template: u32,
+        parts: m2_engine::ModelParts,
+        states: (m2_assets::model::PartStates, Vec<u32>),
+    ) {
+        self.show_for_test(entity, at);
+        let Some(p) = self.shown.get_mut(&entity) else {
+            return;
+        };
+        p.template = template;
+        if let Some(Some(m)) = self.models.get_mut(&p.model) {
+            let boxes = (0..parts.count()).filter_map(|k| parts.part_box(k));
+            m.gpu.bounds = boxes
+                .reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))
+                .unwrap_or_default();
+            m.gpu.parts = Some(Arc::new(parts));
+            m.gpu.part_states = Some(Arc::new(states));
+        }
+    }
+
     /// Tests: `entity` shown at `at` as a box 1 m across of 100 kg that
     /// comes loose as one.
     #[cfg(test)]

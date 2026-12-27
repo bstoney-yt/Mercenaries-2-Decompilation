@@ -2111,13 +2111,26 @@ impl ModelParts {
         }
     }
 
+    /// Parts made by hand with their root node named `name`, for tests.
+    #[doc(hidden)]
+    pub fn rooted(mut self, name: u32) -> Self {
+        self.nodes[0].name_hash = name;
+        self
+    }
+
     /// The box part `k`'s own collision shapes fill (model space), if it
     /// has any.
     pub fn shape_box(&self, k: usize) -> Option<(Vec3, Vec3)> {
+        self.shapes_box(Some(k))
+    }
+
+    /// The box the collision shapes on `part` fill (`None`: those on no
+    /// part), as [`shape_box`](Self::shape_box).
+    pub fn shapes_box(&self, part: Option<usize>) -> Option<(Vec3, Vec3)> {
         let mut points = self
             .meshes
             .iter()
-            .filter(|(part, ..)| *part == Some(k))
+            .filter(|(on, ..)| *on == part)
             .flat_map(|(_, v, ..)| v.iter().copied());
         let first = points.next()?;
         Some(points.fold((first, first), |(lo, hi), p| (lo.min(p), hi.max(p))))

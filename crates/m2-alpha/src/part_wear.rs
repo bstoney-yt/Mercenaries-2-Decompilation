@@ -9,7 +9,8 @@
 //!   on a node above it, else the object's (0x82398B18). The struck part
 //!   is the struck shape's node, or the nearest above it that has a state
 //!   machine (0x824276B0; 0x8222D850 marks those nodes), else the model's
-//!   root.
+//!   root. A node with no name leaves the hit to the object in full
+//!   (0x82288868); a blast passes such a shape by.
 //! - That node's health takes it (0x82289020, [`m2_engine::node_health`]);
 //!   a node the object's table hasn't takes nothing, nor does the object
 //!   (0x82187C10 finds no entry). The object then takes the node's
@@ -22,7 +23,8 @@
 //!   part reached passes damage on at all.
 //! - A part's state sending damage (`SendDamage`, 0x8222F748) deals that
 //!   share of the other part's most health, kind 0, passed on as a round's
-//!   (0x8222F7C0): a slice coming down brings its neighbours down.
+//!   (0x8222F7C0); node 0 is the object itself, a share of its own most
+//!   health (0x823F7F50): a slice coming down brings its neighbours down.
 //!
 //! Inferred: a shape's part is told by the place struck (the port's
 //! building is one body, [`ModelParts::part_at`]); a shape's box is its
@@ -50,6 +52,15 @@ pub struct Worn {
     pub dies: bool,
 }
 
+/// The names a hit on a shape of `part` goes by: its part's node and those
+/// above it, or for a shape on no part the model's root.
+fn names(parts: &ModelParts, part: Option<usize>) -> Vec<u32> {
+    match part {
+        Some(k) => parts.names_up(k),
+        None => parts.node_name(0).into_iter().collect(),
+    }
+}
+
 /// A building's parts as they stand.
 pub struct Standing<'a> {
     pub parts: &'a ModelParts,
@@ -64,9 +75,8 @@ impl Standing<'_> {
     /// Whether any of its shapes stands on a part `table` has health for:
     /// otherwise it is worn whole.
     pub fn worn_by_part(parts: &ModelParts, table: &NodeTable) -> bool {
-        parts.meshes.iter().filter_map(|m| m.0).any(|k| {
-            parts
-                .names_up(k)
+        parts.meshes.iter().any(|m| {
+            names(parts, m.0)
                 .first()
                 .is_some_and(|&n| table.get(n).is_some())
         })
@@ -104,13 +114,16 @@ impl Standing<'_> {
     pub fn struck(&self, table: &mut NodeTable, at: Vec3, damage: f32, key: u32) -> Option<Worn> {
         let part = self.parts.part_at(at, self.down)?;
         let mut worn = Worn::default();
-        if let Some(k) = part {
-            let names = self.parts.names_up(k);
-            let damage = damage * (self.cell)(&names);
-            if let Some(&node) = names.first().filter(|_| damage > 0.0) {
-                let how = (1, destroy_route::blast_burns(key));
-                worn.passed = self.take(table, node, damage, how, &mut worn);
-            }
+        let names = names(self.parts, part);
+        let damage = damage * (self.cell)(&names);
+        if damage > 0.0 {
+            worn.passed = match names.first() {
+                Some(&node) if node != 0 => {
+                    let how = (1, destroy_route::blast_burns(key));
+                    self.take(table, node, damage, how, &mut worn)
+                }
+                _ => damage,
+            };
         }
         Some(worn)
     }
@@ -125,15 +138,15 @@ impl Standing<'_> {
         key: u32,
     ) -> Worn {
         let mut worn = Worn::default();
-        for k in 0..self.parts.count() {
+        for part in (0..self.parts.count()).map(Some).chain([None]) {
             let near = self
                 .parts
-                .shape_box(k)
+                .shapes_box(part)
                 .is_some_and(|(lo, hi)| at.distance(at.clamp(lo, hi)) <= radius);
-            if !near || !self.parts.stands(k, self.down) {
+            if !near || part.is_some_and(|k| !self.parts.stands(k, self.down)) {
                 continue;
             }
-            let names = self.parts.names_up(k);
+            let names = names(self.parts, part);
             let Some((&node, passes)) = names
                 .first()
                 .and_then(|n| Some((n, table.get(*n)?.pass_share() > 0.0)))
@@ -150,10 +163,13 @@ impl Standing<'_> {
         worn
     }
 
-    /// `node` takes `share` of its most health from another part's state.
-    pub fn sent(&self, table: &mut NodeTable, node: u32, share: f32) -> Worn {
+    /// `node` takes `share` of its most health from another part's state;
+    /// node 0, the whole of its own, `most`.
+    pub fn sent(&self, table: &mut NodeTable, node: u32, share: f32, most: f32) -> Worn {
         let mut worn = Worn::default();
-        if let Some(damage) = table.send_damage(node, share) {
+        if node == 0 {
+            worn.passed = share * most;
+        } else if let Some(damage) = table.send_damage(node, share) {
             worn.passed = self.take(table, node, damage, (0, false), &mut worn);
         }
         worn
@@ -285,13 +301,77 @@ mod tests {
         for _ in 0..15 {
             b.struck(&mut table, Vec3::new(5.0, 10.0, 0.0), 100.0, SHELL);
         }
-        let worn = b.sent(&mut table, LEFT, 1.0);
+        let worn = b.sent(&mut table, LEFT, 1.0, 1000.0);
         assert_eq!(worn.nodes[0].2.message, Some(DESTROY_MSG));
         assert!((worn.passed - 612.0).abs() < 0.1);
         assert!(!worn.dies, "the sign still has health");
-        assert!(b.sent(&mut table, SIGN, 1.0).dies);
+        assert!(b.sent(&mut table, SIGN, 1.0, 1000.0).dies);
         // None left: a second one does nothing.
-        assert_eq!(b.sent(&mut table, LEFT, 1.0).nodes[0].2.message, None);
+        assert_eq!(
+            b.sent(&mut table, LEFT, 1.0, 1000.0).nodes[0].2.message,
+            None
+        );
+    }
+
+    /// The front standing on a wall of its own, on no part, under a root
+    /// named `root`.
+    fn front_on_a_wall(root: u32) -> ModelParts {
+        let (mut parts, _) = front();
+        let v = [(-10.0, -9.0), (10.0, -9.0), (10.0, -5.0), (-10.0, -5.0)];
+        let v = v.map(|(x, y)| Vec3::new(x, y, 0.0)).to_vec();
+        parts
+            .meshes
+            .push((None, v, vec![[0, 1, 2], [0, 2, 3]], true));
+        parts.rooted(root)
+    }
+
+    #[test]
+    fn a_shape_on_no_part_is_the_roots() {
+        const ROOT: u32 = 0x7;
+        let wall = Vec3::new(0.0, -7.0, 0.0);
+        let cell = cell(SHELL);
+        let (_, mut table) = front();
+        let hit = |parts: &ModelParts, table: &mut NodeTable| {
+            let b = Standing {
+                parts,
+                down: &|_| false,
+                cell: &cell,
+            };
+            let struck = b.struck(table, wall, 100.0, SHELL).unwrap();
+            (struck, b.blasted(table, (wall, 1.0), 100.0, SHELL))
+        };
+        // A root without health of its own: nothing, nor for the whole.
+        let nothing = (Worn::default(), Worn::default());
+        assert_eq!(hit(&front_on_a_wall(ROOT), &mut table), nothing);
+        // One with no name: the whole takes a round, a blast passes it by.
+        let (struck, blasted) = hit(&front_on_a_wall(0), &mut table);
+        assert_eq!((struck.passed, struck.nodes.len()), (40.0, 0));
+        assert_eq!(blasted, Worn::default());
+        // One with health takes both.
+        let mut table = NodeTable::new(&[NodeRecord {
+            health: 90.0,
+            pass_through: 1.0,
+            ..NodeRecord::new(ROOT)
+        }]);
+        let parts = front_on_a_wall(ROOT);
+        assert!(Standing::worn_by_part(&parts, &table));
+        let (struck, blasted) = hit(&parts, &mut table);
+        assert!((struck.passed - 40.8).abs() < 0.01);
+        assert!(blasted.whole);
+        assert_eq!(table.health(ROOT), 10.0);
+    }
+
+    #[test]
+    fn damage_sent_to_node_0_is_the_wholes_own() {
+        let (parts, mut table) = front();
+        let cell = cell(SHELL);
+        let b = Standing {
+            parts: &parts,
+            down: &|_| false,
+            cell: &cell,
+        };
+        let worn = b.sent(&mut table, 0, 0.25, 2000.0);
+        assert_eq!((worn.passed, worn.nodes.len()), (500.0, 0));
     }
 
     #[test]
@@ -304,7 +384,7 @@ mod tests {
             down: &|k| k == 2 || k == 0,
             cell: &cell,
         };
-        assert!(b.sent(&mut table, RIGHT, 1.0).dies);
+        assert!(b.sent(&mut table, RIGHT, 1.0, 1000.0).dies);
     }
 
     #[test]
@@ -321,9 +401,9 @@ mod tests {
             cell: &cell,
         };
         let mut table = NodeTable::new(&[rec(LEFT), rec(0x999)]);
-        assert!(b.sent(&mut table, LEFT, 1.0).dies);
+        assert!(b.sent(&mut table, LEFT, 1.0, 1000.0).dies);
         let mut table = NodeTable::new(&[rec(LEFT), rec(RIGHT)]);
-        assert!(!b.sent(&mut table, LEFT, 1.0).dies);
+        assert!(!b.sent(&mut table, LEFT, 1.0, 1000.0).dies);
     }
 
     #[test]

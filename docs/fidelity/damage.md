@@ -246,9 +246,11 @@ So a wall gate (100) falls to one bomb, and a tower of 4000
 (`_city_bld_skyscraper03`) to the fifth, or to one bunker buster.
 
 The port does this in `Destruction::blast`, `Game::strike_impacts` and
-`m2_engine::durability::blast_distance`. A state layer's building is worn part
-by part, as on the 360 (the loop over an object's bodies in 0x82291640);
-the island's own placed buildings still take it whole
+`m2_engine::durability::blast_distance`. A state layer's object is worn
+part by part, as on the 360 (the loop over an object's bodies in 0x82291640),
+if its template is labelled `Building`, leaves no blast on dying and gives
+health to parts its shapes stand on; everything else, the island's own placed
+buildings among them, still takes it whole
 ([gaps/hotel-tank-shells.md](gaps/hotel-tank-shells.md)).
 
 ## A blast on a person: stagger, never a knockdown
