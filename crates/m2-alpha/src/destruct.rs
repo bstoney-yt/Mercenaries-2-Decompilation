@@ -9,6 +9,11 @@
 //! only a wreck is drawn as it. Props that come loose (fences, lamps,
 //! signs) are knocked loose as before, not worn down here.
 //!
+//! A state layer's building whose template gives its parts health of their
+//! own (`NodeHealth`) is worn part by part ([`crate::part_wear`]): what it
+//! is hit on falls first, its neighbours after it, and the whole with
+//! them.
+//!
 //! Vehicles break what they run into as its template's
 //! `PhysicsPropertyCrashable` says ([`Destruction::crash`]), the island's
 //! objects and the state layers' props alike: plants and bushes flatten,
@@ -24,6 +29,7 @@
 //! a blast brings it down or a vehicle does ([`break_sound`]).
 
 use m2_engine::destroy_route as route;
+use m2_engine::node_health::NodeTable;
 use std::collections::{HashMap, HashSet};
 
 use m2_engine::durability::{BlastPush, Crash, CrashHow};
@@ -31,6 +37,7 @@ use m2_engine::{Install, StaticKey, World};
 use m2_math::glam::{Mat4, Vec3};
 
 use crate::combat::Combat;
+use crate::part_wear::{self, Standing, Worn};
 use crate::props::Props;
 
 /// Keys the props put up for placed objects go under: entity ids of the
@@ -434,6 +441,9 @@ pub struct Destruction {
     in_crash: bool,
     /// Damage the physics props have taken so far ([`wear`](Self::wear)).
     worn: HashMap<StaticKey, f32>,
+    /// The parts' health of the state layers' buildings hit so far, by
+    /// entity ([`by_part`](Self::by_part)).
+    nodes: HashMap<u32, NodeTable>,
     /// The state layers' props that blow up, worn under their template's
     /// `TickDamage` health and burning down ([`burn`](Self::burn)): the
     /// seconds into the current tick.
@@ -567,14 +577,126 @@ impl Destruction {
         hit: (f32, u32, f32),
         at: Vec3,
     ) -> bool {
-        self.wear_by(
-            world,
-            props,
-            install,
-            key,
-            hit,
-            Cause::Blast(BlastPush::none(at)),
-        )
+        let cause = Cause::Blast(BlastPush::none(at));
+        let struck = self.by_part(world, props, key, (hit.1, hit.2), |b, table, to_model| {
+            b.struck(table, to_model.transform_point3(at), hit.0, hit.1)
+        });
+        match struck {
+            Some(worn) => self.deal(world, props, install, key, hit, worn, cause),
+            None => self.wear_by(world, props, install, key, hit, cause),
+        }
+    }
+
+    /// What `hit` does to the parts of `key`, given the building as it
+    /// stands, its parts' health and the way from the world to its model:
+    /// `None` for what is worn whole, all but a state layer's building
+    /// whose template gives parts health ([`crate::part_wear`]). `kind`
+    /// and `unrowed` are the hit's, as [`wear`](Self::wear)'s.
+    fn by_part(
+        &mut self,
+        world: &World,
+        props: &Props,
+        key: StaticKey,
+        (kind, unrowed): (u32, f32),
+        hit: impl FnOnce(&Standing<'_>, &mut NodeTable, Mat4) -> Option<Worn>,
+    ) -> Option<Worn> {
+        let StaticKey::Entity(e) = key else {
+            return None;
+        };
+        let (template, _) = self.wearable(world, props, key)?;
+        let db = &world.index.template_db;
+        let records = db.node_health.get(&template)?;
+        let labels = db.leavings.labels.get(&template)?;
+        if !labels.contains(&part_wear::BUILDING) || explodes(db, template) {
+            return None;
+        }
+        let parts = props.model_parts(e)?;
+        let (at, _) = props.placed_bounds(e)?;
+        let table = self
+            .nodes
+            .entry(e)
+            .or_insert_with(|| NodeTable::new(records));
+        if !Standing::worn_by_part(parts, table) {
+            return None;
+        }
+        let keys = db.part_healths.get(&template).map_or(&[][..], |p| &p.keys);
+        let standing = Standing {
+            parts,
+            down: &|k| props.part_down(e, k),
+            cell: &|names| {
+                let own = names
+                    .iter()
+                    .find_map(|n| keys.iter().find(|k| k.0 == *n))
+                    .map(|k| k.1);
+                match (own, db.damage.as_ref()) {
+                    (Some(row), Some(table)) if kind != 0 => table.scale(row, kind).unwrap_or(0.0),
+                    _ => Self::cell(world, template, kind, unrowed),
+                }
+            },
+        };
+        hit(&standing, table, at.inverse())
+    }
+
+    /// Deals building `key` what a hit did to its parts (`worn`): each
+    /// part damaged or destroyed takes its message, its state machine
+    /// going on from there ([`Props::send_part`]), and the whole its
+    /// share. `hit` is the hit's own, as [`wear`](Self::wear)'s. True if
+    /// the whole broke.
+    #[allow(clippy::too_many_arguments)]
+    fn deal(
+        &mut self,
+        world: &mut World,
+        props: &mut Props,
+        install: Option<&Install>,
+        key: StaticKey,
+        hit: (f32, u32, f32),
+        worn: Worn,
+        cause: Cause,
+    ) -> bool {
+        let StaticKey::Entity(e) = key else {
+            return false;
+        };
+        let (most, whole) = self.health_of(world, props, key).unwrap_or_default();
+        for &(node, damage, did) in &worn.nodes {
+            if did.before == 0 {
+                continue;
+            }
+            eprintln!(
+                "destruct: {key:?} part {node:08x} takes {damage:.0} ({:.0} of kind {:08x}): {} \
+                 of its {} health left{}, the whole had {whole:.0}",
+                hit.0,
+                hit.1,
+                did.health,
+                did.before,
+                if did.health == 0 { ", it falls" } else { "" },
+            );
+            if let Some(message) = did.message {
+                self.send_part(props, e, node, message);
+            }
+        }
+        if worn.dies {
+            self.take(world, props, install, key, (most, 1.0), hit, cause)
+        } else if worn.whole {
+            self.wear_by(world, props, install, key, hit, cause)
+        } else if worn.passed > 0.0 {
+            self.take(world, props, install, key, (worn.passed, 1.0), hit, cause)
+        } else {
+            false
+        }
+    }
+
+    /// Part `node` of building `e` takes `message`; the states it goes to
+    /// at once are the scripts' to hear of.
+    fn send_part(&mut self, props: &mut Props, e: u32, node: u32, message: u32) {
+        for c in props.send_part(e, node, message) {
+            eprintln!(
+                "destruct: {e:#x}'s part {:08x} goes to {:08x}",
+                c.machine, c.state
+            );
+            if !c.sent_off {
+                self.state_changes.push((e, c.machine, c.state));
+            }
+        }
     }
 
     /// What `key` is, if hits can wear it down: its template and
@@ -665,23 +787,9 @@ impl Destruction {
         (damage, kind, unrowed): (f32, u32, f32),
         cause: Cause,
     ) -> bool {
-        let at = match cause {
-            Cause::Blast(push) => push.at,
-            Cause::Crash { .. } => match key {
-                StaticKey::Object(i) => world
-                    .index
-                    .objects
-                    .get(i)
-                    .map_or(Vec3::ZERO, |o| o.position),
-                StaticKey::Entity(e) => props.centre(e).unwrap_or(Vec3::ZERO),
-                _ => Vec3::ZERO,
-            },
-        };
-        let Some((template, durability)) = self.wearable(world, props, key) else {
+        let Some((template, _)) = self.wearable(world, props, key) else {
             return false;
         };
-        let db = &world.index.template_db;
-        let health = durability.health;
         let scale = Self::cell(world, template, kind, unrowed);
         let hit = damage * scale;
         // One the disposer refused stands fixed whatever runs into it.
@@ -699,6 +807,40 @@ impl Destruction {
         if hit <= least {
             return false;
         }
+        let by = (damage, kind, unrowed);
+        self.take(world, props, install, key, (hit, scale), by, cause)
+    }
+
+    /// `key` takes `hit` off its health, of `damage` of kind `kind` times
+    /// its cell `scale`, and breaks at none by `cause`. True if it broke.
+    #[allow(clippy::too_many_arguments)]
+    fn take(
+        &mut self,
+        world: &mut World,
+        props: &mut Props,
+        install: Option<&Install>,
+        key: StaticKey,
+        (hit, scale): (f32, f32),
+        (damage, kind, _): (f32, u32, f32),
+        cause: Cause,
+    ) -> bool {
+        let at = match cause {
+            Cause::Blast(push) => push.at,
+            Cause::Crash { .. } => match key {
+                StaticKey::Object(i) => world
+                    .index
+                    .objects
+                    .get(i)
+                    .map_or(Vec3::ZERO, |o| o.position),
+                StaticKey::Entity(e) => props.centre(e).unwrap_or(Vec3::ZERO),
+                _ => Vec3::ZERO,
+            },
+        };
+        let Some((template, durability)) = self.wearable(world, props, key) else {
+            return false;
+        };
+        let db = &world.index.template_db;
+        let health = durability.health;
         let taken = match key {
             StaticKey::Object(i) => self.taken.entry(i).or_default(),
             _ => self.worn.entry(key).or_default(),
@@ -771,7 +913,14 @@ impl Destruction {
                         // the fire-destroy one from an explosion (from the
                         // 360 code, 0x82289020: [`m2_engine::destroy_route`]).
                         let broke = props.wreck(&mut world.physics, e, Some(at));
-                        if broke {
+                        if broke && props.parts_by_state(e) && self.nodes.contains_key(&e) {
+                            // Its parts' machines run already: those with
+                            // health left take `DestroyMsg` (0x82289F40).
+                            let left = self.nodes.get_mut(&e).map(NodeTable::destroy_all);
+                            for node in left.unwrap_or_default() {
+                                self.send_part(props, e, node, route::DESTROY_MSG);
+                            }
+                        } else if broke {
                             props.destroy_parts(e, route::destroy_message(1, kind));
                         }
                     }
@@ -939,7 +1088,15 @@ impl Destruction {
         for (key, d) in reached {
             let damage = blast.at_distance(d);
             let hit = (damage, blast.kind, 1.0);
-            self.wear_by(world, props, install, key, hit, Cause::Blast(blast.push));
+            let cause = Cause::Blast(blast.push);
+            let reached = self.by_part(world, props, key, (hit.1, hit.2), |b, table, to_model| {
+                let at = to_model.transform_point3(blast.at);
+                Some(b.blasted(table, (at, blast.radius), damage, blast.kind))
+            });
+            match reached {
+                Some(worn) => self.deal(world, props, install, key, hit, worn, cause),
+                None => self.wear_by(world, props, install, key, hit, cause),
+            };
         }
     }
 
@@ -1383,6 +1540,22 @@ impl Destruction {
         combat: &mut Combat,
         install: Option<&Install>,
     ) {
+        // What a falling slice's states send its neighbours; only the
+        // buildings worn by part here (the scripts keep their own nodes'
+        // health, [`m2_game::node_damage`]).
+        for (e, share, node) in props.take_part_hurts() {
+            if !self.nodes.contains_key(&e) {
+                continue;
+            }
+            let key = StaticKey::Entity(e);
+            let sent = self.by_part(world, props, key, (0, 1.0), |b, table, _| {
+                Some(b.sent(table, node, share))
+            });
+            if let Some(worn) = sent {
+                let cause = Cause::Blast(BlastPush::none(props.centre(e).unwrap_or(Vec3::ZERO)));
+                self.deal(world, props, install, key, (share, 0, 1.0), worn, cause);
+            }
+        }
         self.fall_linked(world, props, install);
         for (at, key) in self.heard.drain(..) {
             combat.broke(at, key);
