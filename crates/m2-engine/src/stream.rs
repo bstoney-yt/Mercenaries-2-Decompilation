@@ -1406,7 +1406,13 @@ impl World {
                 o.position.x,
                 o.position.z
             );
-            out.extend(coarse_log::of_model(&owner, m, materials));
+            let template = self.index.template_db.names.get(&o.template);
+            out.extend(coarse_log::of_model(
+                &owner,
+                template.map(String::as_str),
+                m,
+                materials,
+            ));
         }
         // Those that are loose bodies, from the start or knocked loose,
         // where they lie, as `draw` has them.
@@ -1444,7 +1450,13 @@ impl World {
                 lies.x,
                 lies.z
             );
-            out.extend(coarse_log::of_model(&owner, m, materials));
+            let template = self.index.template_db.names.get(&o.template);
+            out.extend(coarse_log::of_model(
+                &owner,
+                template.map(String::as_str),
+                m,
+                materials,
+            ));
         }
         for (&cell, slot) in &self.scatter {
             let Slot::Ready(clumps) = slot else { continue };
@@ -4732,6 +4744,44 @@ mod tests {
         let mut log = coarse_log::CoarseLog::default();
         assert!(log.lines(found.clone()).is_empty());
         assert_eq!(log.lines(found).len(), 1);
+    }
+
+    // Issue 1647: a sign whose texture could not be read is drawn plain, and
+    // the log names it. Nothing asks for the texture again, though the
+    // island's object wants it whole (the port as it stands, not the 360's).
+    #[test]
+    fn a_sign_without_its_texture_is_named() {
+        let mut backend = NullBackend::new();
+        let mut materials = MaterialCache::new();
+        let (mut world, _asked, send) = bare_world(&mut backend, &mut materials);
+        // A far prop's read of it at level 3 failed.
+        (materials.add_texture_at(&mut backend, 7, None, 3)).unwrap();
+        stand_one(
+            &mut world,
+            &send,
+            &mut backend,
+            &mut materials,
+            model_with(5, 7),
+        );
+        assert_eq!(materials.relevel_with(&mut backend, |_| whole_seven()), []);
+        assert!(world.coarse_near(&materials, Vec3::ZERO).is_empty());
+
+        let index = Arc::get_mut(&mut world.index).unwrap();
+        index.objects[0].template = 0x8000_0001;
+        let names = &mut index.template_db.names;
+        names.insert(0x8000_0001, "_road_sign01".into());
+        let found = world.coarse_near(&materials, Vec3::ZERO);
+        assert_eq!(found.len(), 1);
+        assert!(found[0].sign);
+        let line = &found[0].line;
+        assert!(
+            line.starts_with(
+                "sign: placed object 00000099 at [0, 0] 0 m off, read whole, \
+                 template \"_road_sign01\", model 00000005: \
+                 material 00000001 without base texture 00000007"
+            ),
+            "{line}"
+        );
     }
 
     // With no other holder the same object's texture is whole.

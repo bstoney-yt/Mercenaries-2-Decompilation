@@ -126,6 +126,7 @@ pub mod screen_fade;
 pub mod sea;
 pub mod seat_aim;
 pub mod seats;
+pub mod sign_log;
 pub mod social_use;
 pub mod sound_gears;
 pub mod sound_limits;

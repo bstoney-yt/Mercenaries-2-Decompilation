@@ -15,6 +15,7 @@ use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 use crate::model::{GpuModel, MaterialCache};
+use crate::sign_log;
 
 /// How near its bounding sphere counts as close, metres: the
 /// default `Q0Distance`.
@@ -31,6 +32,8 @@ pub struct Coarse {
     /// `None` for ground scatter, whose models are not kept.
     pub model: Option<u32>,
     pub texture: Option<u32>,
+    /// Not below its finest: a sign's layers left out ([`crate::sign_log`]).
+    pub sign: bool,
     pub line: String,
 }
 
@@ -54,14 +57,29 @@ fn coarse_texture(materials: &MaterialCache, hash: u32) -> Option<String> {
 }
 
 /// What of `model`, drawn by `owner` (who, where and at what level), is
-/// below its finest.
-pub fn of_model(owner: &str, model: &GpuModel, materials: &MaterialCache) -> Vec<Coarse> {
+/// below its finest; and, where `template`, the name of its owner's template,
+/// is a sign's, what it is drawn without ([`crate::sign_log`]).
+pub fn of_model(
+    owner: &str,
+    template: Option<&str>,
+    model: &GpuModel,
+    materials: &MaterialCache,
+) -> Vec<Coarse> {
     let mut out = Vec::new();
+    if let Some(line) = template.and_then(|t| sign_log::line(owner, t, model)) {
+        out.push(Coarse {
+            model: Some(model.hash),
+            texture: None,
+            sign: true,
+            line,
+        });
+    }
     let (drawn, finest) = model.lods;
     if drawn > finest {
         out.push(Coarse {
             model: Some(model.hash),
             texture: None,
+            sign: false,
             line: format!(
                 "coarse: {owner}, model {:08x}: geometry is LOD {drawn}, finest {finest}",
                 model.hash
@@ -88,14 +106,15 @@ pub fn of_textures<'a>(
             Some(Coarse {
                 model,
                 texture: Some(t),
+                sign: false,
                 line: format!("coarse: {owner}: {}", coarse_texture(materials, t)?),
             })
         })
         .collect()
 }
 
-/// A [`Coarse`]'s model and texture.
-type Key = (Option<u32>, Option<u32>);
+/// A [`Coarse`]'s model and texture, and whether it is of a sign's layers.
+type Key = (Option<u32>, Option<u32>, bool);
 
 /// What has been named, and what was below its finest at the last look.
 #[derive(Debug, Default)]
@@ -121,7 +140,7 @@ impl CoarseLog {
         let mut now = HashSet::new();
         let mut out = Vec::new();
         for c in found {
-            let key = (c.model, c.texture);
+            let key = (c.model, c.texture, c.sign);
             if now.insert(key) && self.last.contains(&key) && self.named.insert(key) {
                 out.push(c.line);
             }
@@ -140,6 +159,7 @@ mod tests {
         let of = |model: u32, texture| Coarse {
             model: Some(model),
             texture,
+            sign: false,
             line: format!("{model} {texture:?}"),
         };
         let mut log = CoarseLog::default();
