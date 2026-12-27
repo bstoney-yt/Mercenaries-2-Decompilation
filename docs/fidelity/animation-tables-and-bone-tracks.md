@@ -150,7 +150,7 @@ through it, under a helicopter, and during a blast.
 
 | What | 360 | Rust |
 |---|---|---|
-| Rotor, wind, fake wheel, physics-actor tracks | per-component tracks with update + apply | fake wheels ported (`m2_engine::fake_wheel`, every wheel every frame); the others not ported |
+| Rotor, wind, fake wheel, physics-actor tracks | per-component tracks with update + apply | fake wheels ported (`m2_engine::fake_wheel`, every wheel every frame); local rotation ported for alarm towers, its step inferred (`m2_engine::bone_spin`); the others not ported |
 | Transition / sequence tables | loaded as resources | not parsed |
 | Building collapse | dormant | nothing to do |
 | Foliage-push slots | 10 shared sources: people 5 m, helicopters 40 m, blasts | `m2_engine::foliage_push` (people, helicopters; wind parts swap still/swaying sets, no sway yet) |

@@ -105,7 +105,9 @@ pub fn read(db: &Layer<'_>) -> HashMap<u32, Vec<Exhaust>> {
 pub struct Part {
     /// Its `VehiclePartType` (3 `LightFront`, 4 `SpinnyThing`).
     pub kind: u32,
-    /// The model's node it names, by name hash (0: none).
+    /// The model's node it names, by name hash (0: none); of kind 4, the
+    /// `Name` of the bone controller it switches
+    /// ([`crate::bone_spin`]).
     pub node: u32,
     /// The effect template it names, by name hash (0: none).
     pub effect: u32,

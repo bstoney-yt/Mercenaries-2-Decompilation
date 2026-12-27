@@ -427,6 +427,9 @@ pub struct Templates {
     /// Each alarm tower template's `VehiclePart`s, by id
     /// ([`crate::vehicle_parts::alarm_parts`]).
     pub alarm_parts: HashMap<u32, Vec<crate::vehicle_parts::Part>>,
+    /// Each alarm tower template's bones that turn on their own, by id
+    /// ([`crate::bone_spin::alarm_spins`]).
+    pub alarm_spins: HashMap<u32, Vec<crate::bone_spin::SpinRecord>>,
     /// Each template's effects shown as it moves through water, by id
     /// ([`crate::water_effects`]).
     pub water_effects: HashMap<u32, Vec<crate::water_effects::WaterEffect>>,
@@ -1771,6 +1774,7 @@ impl Templates {
             vehicle_classes: crate::vehicle_class::read(&db),
             exhausts: crate::vehicle_parts::read(&db),
             alarm_parts: crate::vehicle_parts::alarm_parts(&db),
+            alarm_spins: crate::bone_spin::alarm_spins(&db),
             water_effects: crate::water_effects::read(&db),
             winches: crate::winch::read(&db),
             connect_points: crate::winch::connect_points(&db),

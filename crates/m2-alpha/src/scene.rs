@@ -3266,6 +3266,8 @@ impl Scene {
         }
         self.props.gravity_scales = world.index.template_db.gravity_scales.clone();
         self.props.wind_records = world.index.template_db.wind.clone();
+        self.props.switch_parts = world.index.template_db.alarm_parts.clone();
+        self.props.switch_spins = world.index.template_db.alarm_spins.clone();
         self.props.fake_masses = world.index.template_db.fake_masses.clone();
         self.props.quality = world.index.template_db.quality.clone();
         self.props.create_keys = world.index.template_db.create_keys.clone();

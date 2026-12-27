@@ -11142,6 +11142,13 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
                 set_turret(&mut game.scene.vehicles[i], physics, *turret, *angle, *yaw);
             }
         }
+        // `Vehicle.SetParts` (0x82348AF8): an alarm tower's lamp and
+        // turning bone ([`crate::props::Props::switch_part`]).
+        Command::Vehicle(VehicleCommand::Part { vehicle, part, on }) => {
+            game.scene
+                .props
+                .switch_part(*vehicle, u32::from(*part), *on);
+        }
         Command::WinchState { carrier, state } => {
             let s = [
                 WinchState::Retracted,
@@ -12961,9 +12968,11 @@ fn alarm_raised(
     };
     let props = &game.scene.props;
     let index = game.scene.world.as_ref().map(|w| &w.index);
-    let parts = props
-        .template_of(tower)
-        .and_then(|t| index?.template_db.alarm_parts.get(&t));
+    let template = props.template_of(tower);
+    let parts = template.and_then(|t| index?.template_db.alarm_parts.get(&t));
+    let spins = template
+        .and_then(|t| index?.template_db.alarm_spins.get(&t))
+        .map_or(&[][..], Vec::as_slice);
     let hidden = props.hidden_now(tower).unwrap_or_default();
     let known = props.placed(tower).and_then(|(model, _)| nodes.get(&model));
     let node = |name: u32| {
@@ -12982,7 +12991,14 @@ fn alarm_raised(
         name,
         at,
         cues: crate::alarm_log::cues(tower, commands),
-        lights: crate::alarm_log::lights(tower, commands, parts.map(Vec::as_slice), node, lamps),
+        lights: crate::alarm_log::lights(
+            tower,
+            commands,
+            parts.map(Vec::as_slice),
+            spins,
+            node,
+            lamps,
+        ),
     }
 }
 
@@ -16443,5 +16459,37 @@ mod tests {
         assert_eq!(model(2), Some(0xbbc0));
         assert_eq!(model(3), None);
         assert!(load_of(&w, &db, &[], 4).is_none());
+    }
+
+    /// `Vehicle.SetParts` as a tower's script calls it reaches the parts of
+    /// the tower shown.
+    #[test]
+    fn a_scripts_set_parts_reaches_the_tower() {
+        use m2_engine::vehicle_parts::Part;
+        let mut backend = m2_render::NullBackend::new();
+        let scene = crate::scene::Scene::new(&mut backend).unwrap();
+        let mut game = Game::new(
+            scene,
+            crate::camera::FlyCamera::looking_at(Vec3::ZERO, Vec3::Z),
+        );
+        let mission = Mission::new(GameData::default(), "Mattias", [0.0; 3]).unwrap();
+        let props = &mut game.scene.props;
+        props.show_for_test(7, Vec3::ZERO);
+        let template = props.template_of(7).unwrap();
+        let lamp = Part {
+            kind: 3,
+            node: 0x20,
+            effect: 0,
+        };
+        props.switch_parts.insert(template, vec![lamp]);
+        for on in [false, true] {
+            let c = Command::Vehicle(VehicleCommand::Part {
+                vehicle: 7,
+                part: 3,
+                on,
+            });
+            obey(&mut game, &mission, &mut Fleet::default(), &c);
+            assert_eq!(game.scene.props.lamps_for_test(7), [(0x20, on)]);
+        }
     }
 }
