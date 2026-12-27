@@ -28,8 +28,11 @@
 //!
 //! Inferred: a shape's part is told by the place struck (the port's
 //! building is one body, [`ModelParts::part_at`]); a shape's box is its
-//! box along the model's axes. An object whose shapes stand on no part
-//! with health is worn whole, as one with no table.
+//! box along the model's axes.
+//!
+//! Invented (the port's own rule): an object whose shapes stand on no part
+//! with health is worn whole. On the 360 a hit on a named node its table
+//! hasn't does nothing, to the node or the object (0x82289020, 0x82187C10).
 
 use m2_engine::ModelParts;
 use m2_engine::destroy_route;
@@ -73,7 +76,7 @@ pub struct Standing<'a> {
 
 impl Standing<'_> {
     /// Whether any of its shapes stands on a part `table` has health for:
-    /// otherwise it is worn whole.
+    /// otherwise it is worn whole (the port's own rule, see the module).
     pub fn worn_by_part(parts: &ModelParts, table: &NodeTable) -> bool {
         parts.meshes.iter().any(|m| {
             names(parts, m.0)
