@@ -2766,6 +2766,66 @@ pub(crate) mod tests {
         assert_eq!(cables(&mut flights, &physics, &winches).1, 0, "said once");
     }
 
+    // The same for a delivery's crate, a loose body on the cable
+    // (0x82195C30 takes either).
+    #[test]
+    fn a_crate_come_off_its_cable_has_no_line_to_its_helicopter() {
+        const DT: f32 = 1.0 / 60.0;
+        const MODEL: u32 = 9;
+        let mut physics = Physics::new();
+        let mut flights = Flights::default();
+        let load = Load {
+            guid: 3,
+            model: Some(MODEL),
+            leaves: Vec::new(),
+            weight: None,
+            health: None,
+        };
+        let from = Vec3::new(0.0, 60.0, 0.0);
+        flights.start(COPTER, vec![load], from, Vec3::Z * 500.0);
+        let model = FlightModel {
+            gpu: crate::npc::tests::empty_model(),
+            rest: Vec::new(),
+            rotors: Vec::new(),
+        };
+        flights.models.insert(MODEL, Some(model));
+        let heli = physics.add_vehicle(&box_spec(), from, 0.0);
+        physics.hold_vehicle(heli, true);
+        flights.flights[0].body = Some(heli);
+        let mut winches = crate::winches::Winches::default();
+        let params = m2_engine::winch::WinchParams {
+            length: 5.0,
+            ..Default::default()
+        };
+        winches.add(heli, params, Vec3::ZERO);
+        winches.set_state(heli, m2_engine::winch::WinchState::Deployed);
+        winches.step(&mut physics, DT, &[]);
+        let half = Vec3::splat(0.5);
+        let piece = m2_engine::physics::LoosePiece::block(None, Vec3::ZERO, half, 200.0);
+        let under = Mat4::from_translation(from - Vec3::Y * 6.0);
+        let body = physics.add_prop_body(&piece, under, false);
+        assert!(winches.attach_body(&mut physics, heli, body, Vec3::Y * 0.5));
+        flights.crate_cabled(3, body);
+        let look = |flights: &mut Flights, physics: &Physics, winches: &_| {
+            flights.set_cable_places(physics);
+            let said = flights.mind_winches(winches).len();
+            (flights.draw(&mut DrawQueue::new(), &[]).cables.len(), said)
+        };
+        assert_eq!(look(&mut flights, &physics, &winches), (1, 0), "hooked");
+        // The helicopter thrown 40 m further off each step, faster than the
+        // crate can follow: the winch lets it go after 0.2 s.
+        for k in 1..=20 {
+            let at = from + Vec3::X * (40.0 * k as f32);
+            physics.place_vehicle(heli, at, Quat::IDENTITY);
+            physics.step_frame(DT);
+            winches.step(&mut physics, DT, &[]);
+        }
+        assert!(!winches.holds_body(heli, body), "the winch let it go");
+        assert!(physics.debris_place(body).is_some(), "it is still there");
+        assert_eq!(look(&mut flights, &physics, &winches), (0, 1));
+        assert_eq!(look(&mut flights, &physics, &winches), (0, 0), "said once");
+    }
+
     #[test]
     fn a_delivery_flies_in_lets_go_over_the_drop_point_and_leaves() {
         let mut physics = Physics::new();

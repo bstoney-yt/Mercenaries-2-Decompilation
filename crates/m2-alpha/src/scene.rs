@@ -34,7 +34,7 @@ use crate::hero::{self, Hero};
 use crate::npc::{self, People, PersonKind};
 use crate::player::Player;
 use crate::props::Props;
-use crate::vehicle_lines::{Line, at_body, pulled};
+use crate::vehicle_lines::{Line, pulled, reach};
 
 /// Jennifer Mui, the playable mercenary whose model the README's export
 /// examples use.
@@ -4905,8 +4905,8 @@ impl Scene {
                         *n = m;
                     }
                 }
-                let rest = |k: usize| Some(v.spec.rest.get(k)?.w_axis.truncate());
-                lines.extend(pulled("vehicle part", i as u64, at, &nodes, rest));
+                let within = (Vec3::ZERO, reach(&v.spec.rest, v.spec.bounds));
+                lines.extend(pulled("vehicle part", i as u64, at, &nodes, within));
                 v.model.draw_posed(backend, queue, at, &nodes, &[])?;
                 // Its mounted weapons' own models at their hardpoints, on
                 // its posed nodes, so they turn with its turret and rings
@@ -5135,17 +5135,21 @@ impl Scene {
                     .zip(&n.rig.skeleton.inverse_bind)
                     .map(|(m, ib)| *m * *ib)
                     .collect();
-                let first = nodes.first().map(|m| m.w_axis.truncate());
-                lines.extend(pulled("limp person", n.uid, Mat4::IDENTITY, &nodes, |_| {
-                    first
-                }));
+                let first = nodes.first().map_or(Vec3::ZERO, |m| m.w_axis.truncate());
+                lines.extend(pulled(
+                    "limp person",
+                    n.uid,
+                    Mat4::IDENTITY,
+                    &nodes,
+                    (first, 0.0),
+                ));
                 queue.place("person", n.uid, &nodes);
                 model.draw_posed_as(backend, queue, Mat4::IDENTITY, &nodes, &skin, outfit)?;
                 continue;
             }
             let (nodes, skin) = n.rig.posed();
             let body = n.model_matrix();
-            lines.extend(pulled("person", n.uid, body, &nodes, at_body));
+            lines.extend(pulled("person", n.uid, body, &nodes, (Vec3::ZERO, 0.0)));
             queue.place("person", n.uid, &[body]);
             // Their face: their own copy of the head's vertices, once an
             // expression has moved it ([`m2_engine::face_expression`]).
@@ -5176,7 +5180,13 @@ impl Scene {
             }
             let outfit = Some(&r.outfit[..]).filter(|o| !o.is_empty());
             let (nodes, skin) = r.rig.posed();
-            lines.extend(pulled("rider", i as u64, r.frame, &nodes, at_body));
+            lines.extend(pulled(
+                "rider",
+                i as u64,
+                r.frame,
+                &nodes,
+                (Vec3::ZERO, 0.0),
+            ));
             queue.place("rider", i as u64, &[r.frame]);
             k.model
                 .draw_posed_as(backend, queue, r.frame, &nodes, &skin, outfit)?;
