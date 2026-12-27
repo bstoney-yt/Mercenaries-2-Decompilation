@@ -1287,6 +1287,28 @@ pub struct Arsenal {
 }
 
 impl Arsenal {
+    /// The weapon models' bytes in memory, for the memory log
+    /// ([`crate::mem_log`]).
+    pub fn memory(&self, seen: &mut m2_engine::memory::Seen) -> m2_engine::memory::Held {
+        let named = [
+            &self.rifle,
+            &self.rpg,
+            &self.rocket,
+            &self.grenade,
+            &self.launcher,
+            &self.round,
+            &self.carbine,
+            &self.designator,
+            &self.bullpup,
+        ];
+        let mut held = m2_engine::memory::Held::new("hand weapons", 0, 0);
+        for w in named.into_iter().flatten().chain(self.by_model.values()) {
+            held.count += 1;
+            held.bytes += w.model.memory(seen) + m2_engine::memory::vec(&w.round);
+        }
+        held
+    }
+
     /// Adds weapon `name`, gripped in `rig`'s right hand, with its muzzle
     /// and case node.
     pub fn add(

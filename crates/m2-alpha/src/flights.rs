@@ -584,6 +584,22 @@ impl std::fmt::Debug for Flights {
 }
 
 impl Flights {
+    /// The bytes in memory of the models read for deliveries and air
+    /// strikes ([`want`](Self::want)), with what the helicopters fly by,
+    /// for the memory log ([`crate::mem_log`]).
+    pub fn memory(&self, seen: &mut m2_engine::memory::Seen) -> m2_engine::memory::Held {
+        use m2_engine::memory::{Held, vec};
+        let mut held = Held::new("deliveries and air strikes", 0, 0);
+        for m in self.models.values().flatten() {
+            held.count += 1;
+            held.bytes += m.gpu.memory(seen) + vec(&m.rest) + vec(&m.rotors);
+            let nodes = m.rotors.iter().map(|r| vec(&r.nodes) + vec(&r.blur));
+            held.bytes += nodes.sum::<u64>();
+        }
+        held.bytes += self.specs.values().map(|s| s.memory(seen)).sum::<u64>();
+        held
+    }
+
     /// The flights' models on the GPU.
     pub fn gpu_models(&self) -> impl Iterator<Item = &GpuModel> {
         self.models.values().flatten().map(|m| &m.gpu)
