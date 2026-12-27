@@ -169,6 +169,7 @@ mod traffic;
 mod traffic_log;
 mod ui;
 mod unload;
+mod vehicle_lines;
 mod vehicle_round_check;
 mod walk_check;
 mod warmup;

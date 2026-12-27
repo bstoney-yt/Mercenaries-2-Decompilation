@@ -34,6 +34,7 @@ use crate::hero::{self, Hero};
 use crate::npc::{self, People, PersonKind};
 use crate::player::Player;
 use crate::props::Props;
+use crate::vehicle_lines::{Line, pulled, reach};
 
 /// Jennifer Mui, the playable mercenary whose model the README's export
 /// examples use.
@@ -1964,6 +1965,8 @@ pub struct Scene {
     coarse_log: m2_engine::coarse_log::CoarseLog,
     /// Names foliage drawn large close to the camera (#1554).
     close_foliage_log: m2_engine::close_foliage::CloseLog,
+    /// Names what is drawn as a line from one vehicle to another (#1648).
+    line_log: crate::vehicle_lines::LineLog,
     /// The mission scripts' deliveries by helicopter.
     pub flights: Flights,
     /// Air strikes' aircraft and ordnance in flight.
@@ -3072,6 +3075,7 @@ impl Scene {
             props: Props::default(),
             coarse_log: Default::default(),
             close_foliage_log: Default::default(),
+            line_log: Default::default(),
             flights: Flights::default(),
             strikes: crate::strikes::Strikes::default(),
             effects,
@@ -4787,6 +4791,8 @@ impl Scene {
         fight: &combat::Combat,
     ) -> anyhow::Result<()> {
         let eye = view.eye();
+        // What is drawn long and thin this frame, for the log (#1648).
+        let mut lines: Vec<Line> = Vec::new();
         queue.with_places(std::mem::take(&mut self.places), self.repeated_frame);
         // Faces of people not drawn for a while are let go.
         self.frame += 1;
@@ -4899,6 +4905,8 @@ impl Scene {
                         *n = m;
                     }
                 }
+                let within = (Vec3::ZERO, reach(&v.spec.rest, v.spec.bounds));
+                lines.extend(pulled("vehicle part", i as u64, at, &nodes, within));
                 v.model.draw_posed(backend, queue, at, &nodes, &[])?;
                 // Its mounted weapons' own models at their hardpoints, on
                 // its posed nodes, so they turn with its turret and rings
@@ -4951,8 +4959,14 @@ impl Scene {
         let hanging = self.flights.draw(queue, &self.vehicles);
         queue.moved(true);
         self.strikes.draw(queue, &self.flights);
-        for (hook, load) in hanging.cables {
+        for (hook, load, guid) in hanging.cables {
             self.effects.cable(queue, hook, load);
+            lines.push(Line {
+                kind: "winch cable",
+                what: guid.into(),
+                from: hook,
+                to: load,
+            });
         }
         for (i, at) in hanging.hung {
             let v = &self.vehicles[i];
@@ -5121,12 +5135,21 @@ impl Scene {
                     .zip(&n.rig.skeleton.inverse_bind)
                     .map(|(m, ib)| *m * *ib)
                     .collect();
+                let first = nodes.first().map_or(Vec3::ZERO, |m| m.w_axis.truncate());
+                lines.extend(pulled(
+                    "limp person",
+                    n.uid,
+                    Mat4::IDENTITY,
+                    &nodes,
+                    (first, 0.0),
+                ));
                 queue.place("person", n.uid, &nodes);
                 model.draw_posed_as(backend, queue, Mat4::IDENTITY, &nodes, &skin, outfit)?;
                 continue;
             }
             let (nodes, skin) = n.rig.posed();
             let body = n.model_matrix();
+            lines.extend(pulled("person", n.uid, body, &nodes, (Vec3::ZERO, 0.0)));
             queue.place("person", n.uid, &[body]);
             // Their face: their own copy of the head's vertices, once an
             // expression has moved it ([`m2_engine::face_expression`]).
@@ -5157,6 +5180,13 @@ impl Scene {
             }
             let outfit = Some(&r.outfit[..]).filter(|o| !o.is_empty());
             let (nodes, skin) = r.rig.posed();
+            lines.extend(pulled(
+                "rider",
+                i as u64,
+                r.frame,
+                &nodes,
+                (Vec3::ZERO, 0.0),
+            ));
             queue.place("rider", i as u64, &[r.frame]);
             k.model
                 .draw_posed_as(backend, queue, r.frame, &nodes, &skin, outfit)?;
@@ -5170,6 +5200,13 @@ impl Scene {
                 if let Some(w) = self.arsenal.by_model.get_mut(&m) {
                     w.model.beams_lit = true;
                     let turn = Quat::from_rotation_arc(Vec3::Z, velocity.normalize_or(Vec3::Z));
+                    let (lo, hi) = w.model.bounds;
+                    lines.push(Line {
+                        kind: "round model",
+                        what: m.into(),
+                        from: at + turn * (Vec3::Z * lo.z),
+                        to: at + turn * (Vec3::Z * hi.z),
+                    });
                     w.model
                         .draw(queue, Mat4::from_rotation_translation(turn, at));
                 }
@@ -5201,6 +5238,14 @@ impl Scene {
             if standing_in && (self.particles.is_some() || self.hide_fx) {
                 continue;
             }
+            if let combat::Effect::Flash { at, dir, size } = effect {
+                lines.push(Line {
+                    kind: "muzzle flash",
+                    what: 0,
+                    from: at,
+                    to: at + dir * size,
+                });
+            }
             self.effects.draw(queue, effect, 1.0 - left / life);
         }
         let hide = self.hide_fx;
@@ -5222,6 +5267,15 @@ impl Scene {
             };
             model.tint = m.tint();
             model.tint[3] *= fade;
+            if let Some(width) = m.width {
+                let half = Vec3::X * (width * 0.5);
+                lines.push(Line {
+                    kind: "tripwire marker",
+                    what: m.model.into(),
+                    from: m.world().transform_point3(-half),
+                    to: m.world().transform_point3(half),
+                });
+            }
             // A ring's material is a beam's: lit by day too.
             model.beams_lit = true;
             // Seen through as on the game's frame (#1757).
@@ -5252,8 +5306,31 @@ impl Scene {
                 None => p.model.draw(queue, p.world),
             }
         }
+        self.log_lines(&lines, eye);
         self.places = queue.take_places();
         Ok(())
+    }
+
+    /// Logs those of `lines` that go from one vehicle to another
+    /// ([`crate::vehicle_lines`]).
+    fn log_lines(&mut self, lines: &[Line], eye: Vec3) {
+        if lines.is_empty() {
+            return;
+        }
+        let physics = self.world.as_ref().map(|w| &w.physics);
+        let parked = self.vehicles.iter().filter_map(|v| {
+            let at = physics?.vehicle_transform(v.id?)?;
+            Some((v.spec.label.clone(), at.w_axis.truncate()))
+        });
+        let flying = (self.flights.sounding().into_iter())
+            .map(|(guid, at, _)| (format!("helicopter {guid:#x}"), at));
+        let vehicles: Vec<(String, Vec3)> = parked.chain(flying).collect();
+        let now = Instant::now();
+        for line in lines {
+            if let Some(said) = self.line_log.note(line, &vehicles, eye, now) {
+                eprintln!("{said}");
+            }
+        }
     }
 
     fn draw_ground(&self, queue: &mut DrawQueue) {
