@@ -182,6 +182,16 @@ fn effect_end(templates: &Templates, id: u32, draw: f32) -> EffectEnd {
 }
 
 impl ParticleDraw {
+    /// What it holds, for the memory log ([`crate::mem_log`]).
+    pub fn memory(&self) -> Vec<m2_engine::memory::Held> {
+        use m2_engine::memory::{Held, vec};
+        let scratch = vec(&self.sprites) + vec(&self.vertices);
+        vec![
+            self.sim.memory(),
+            Held::new("their last frame's sprites", self.sprites.len(), scratch),
+        ]
+    }
+
     /// Reads every effect and the atlas, and uploads the atlas.
     pub fn load(
         backend: &mut dyn RenderBackend,

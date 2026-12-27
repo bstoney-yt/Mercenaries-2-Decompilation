@@ -9,6 +9,8 @@
 //! something the lines don't name yet; a process far larger than its heap
 //! is memory the allocator keeps after it was freed, or the drivers'.
 
+#![cfg_attr(target_os = "android", allow(dead_code))]
+
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::sync::Mutex;
@@ -48,6 +50,8 @@ thread_local! {
     /// The shard this thread counts in. (No destructor and nothing to
     /// allocate, so the allocator may use it.)
     static SHARD: Cell<usize> = const { Cell::new(usize::MAX) };
+    /// The bytes this thread has taken less those it gave back.
+    static NET: Cell<i64> = const { Cell::new(0) };
 }
 static NEXT_SHARD: AtomicUsize = AtomicUsize::new(0);
 
@@ -80,7 +84,9 @@ impl Counted {
             })
             .unwrap_or(0);
         let (s, class) = (&self.shards[shard], class_of(size));
-        s.bytes[class].fetch_add(size as i64 * blocks, Relaxed);
+        let bytes = size as i64 * blocks;
+        let _ = NET.try_with(|n| n.set(n.get() + bytes));
+        s.bytes[class].fetch_add(bytes, Relaxed);
         s.blocks[class].fetch_add(blocks, Relaxed);
     }
 
@@ -148,6 +154,12 @@ fn heap() -> Option<[(u64, u64); CLASS_NAMES.len()]> {
     return Some(HEAP.in_use());
     #[cfg(target_os = "android")]
     None
+}
+
+/// Lets what is built on one thread be measured
+/// ([`m2_engine::memory::Building`]).
+pub fn start() {
+    memory::count_threads_with(|| NET.try_with(Cell::get).unwrap_or(0));
 }
 
 /// Something done at most every so often.
@@ -323,6 +335,18 @@ mod tests {
         let (bytes, blocks) = heap().unwrap()[5];
         assert!(bytes >= 64 << 20 && blocks >= 1, "{bytes} in {blocks}");
         assert_eq!(std::hint::black_box(&v).len(), 64 << 20);
+    }
+
+    #[test]
+    fn what_is_built_on_a_thread_is_measured() {
+        start();
+        let building = memory::Building::start();
+        let kept: Vec<Vec<u8>> = (0..10).map(|_| vec![1u8; 10_000]).collect();
+        drop(vec![0u8; 1 << 20]);
+        let other = std::thread::spawn(|| vec![1u8; 1 << 20]).join().unwrap();
+        let bytes = building.kept();
+        assert!((100_000..200_000).contains(&bytes), "{bytes}");
+        assert_eq!((kept.len(), other.len()), (10, 1 << 20));
     }
 
     #[test]

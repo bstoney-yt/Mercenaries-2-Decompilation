@@ -1499,6 +1499,11 @@ impl fmt::Debug for SentOff {
 }
 
 impl SentOff {
+    /// The bytes of its pieces not met before, for the memory log.
+    pub fn memory(&self, seen: &mut Seen) -> u64 {
+        self.pieces.memory(seen)
+    }
+
     /// `model`'s parts sent off, `None` unless it has any.
     pub fn of(model: &Model<'_>, phy2: Option<&Phy2>, lod: u32) -> Option<Self> {
         let states = model.states.as_ref()?;
@@ -5725,22 +5730,81 @@ impl Physics {
 
     /// What the simulation holds, for the memory log ([`crate::memory`]).
     pub fn memory(&self, seen: &mut Seen) -> Vec<Held> {
-        let colliders = &self.world.colliders;
+        use crate::memory::{map, set, vec};
+        let (bodies, colliders) = (&self.world.bodies, &self.world.colliders);
+        let each = size_of::<r::RigidBody>() as u64;
+        // A body with its colliders' shapes, first counted for who owns it.
+        let mut body = |h: &r::RigidBodyHandle| {
+            let shapes = bodies.get(*h).map_or(&[][..], |b| b.colliders());
+            let shapes = shapes.iter().filter_map(|c| colliders.get(*c));
+            each + shapes.map(|c| seen.shape(c.shared_shape())).sum::<u64>()
+        };
+        let debris = self.debris.iter().flatten();
+        let debris = Held::new(
+            "loose pieces",
+            debris.clone().count(),
+            debris.map(&mut body).sum::<u64>() + vec(&self.debris),
+        );
+        let dolls: Vec<&Ragdoll> = self.ragdolls.iter().flatten().collect();
+        let doll = |d: &&Ragdoll| {
+            let own = vec(&d.parents) + vec(&d.locals) + vec(&d.bodies) + vec(&d.rests);
+            own + d.bodies.iter().flatten().map(&mut body).sum::<u64>()
+                + vec(&d.joint_handles)
+                + vec(&d.offsets)
+        };
+        let ragdolls = dolls.iter().map(doll).sum::<u64>() + vec(&self.ragdolls);
+        let ragdolls = Held::new("ragdolls", dolls.len(), ragdolls);
+        let vehicles: Vec<&VehicleBody> = self.vehicles.iter().flatten().collect();
+        let vehicle = |v: &&VehicleBody| body(&v.controller.chassis);
+        let of_vehicles = vehicles.iter().map(vehicle).sum::<u64>() + vec(&self.vehicles);
+        let of_vehicles = Held::new("vehicles' bodies", vehicles.len(), of_vehicles);
+        let named = debris.count
+            + vehicles.len()
+            + dolls.iter().flat_map(|d| d.bodies.iter().flatten()).count();
+        let others = bodies.len().saturating_sub(named);
+        let pairs = self.world.narrow_phase.contact_pairs();
+        let pairs = pairs.fold(Held::new("contact pairs", 0, 0), |mut held, p| {
+            held.count += 1;
+            held.bytes += (size_of_val(p) + size_of_val(p.manifolds())) as u64;
+            held
+        });
+        let tables = map(&self.statics)
+            + map(&self.keys)
+            + map(&self.surfaces)
+            + map(&self.path_solid)
+            + map(&self.off_ragdoll)
+            + set(&self.fixed_props)
+            + map(&self.ghosts)
+            + map(&self.boxes)
+            + map(&self.debris_groups)
+            + map(&self.leaf_colliders)
+            + map(&self.sweeps)
+            + map(&self.velocity_before)
+            + map(&self.prop_rest)
+            + map(&self.prop_before)
+            + set(&self.fakes)
+            + set(&self.fake_goods)
+            + vec(&self.cargo_bodies);
         let standing = colliders.iter().map(|(_, c)| seen.shape(c.shared_shape()));
-        let standing = standing.sum();
+        let standing = standing.sum::<u64>() + (colliders.len() * size_of::<r::Collider>()) as u64;
         let surfaces = self.surfaces.values().map(|s| s.memory(seen)).sum();
         let presets = &self.preset_shapes.0;
         let splits = presets.values().filter_map(|e| e.made.as_ref());
         let splits = splits.map(|s| s.memory(seen)).sum();
         vec![
-            Held::new("collider shapes", colliders.len(), standing),
+            debris,
+            ragdolls,
+            of_vehicles,
+            Held::new("other bodies", others, others as u64 * each),
+            pairs,
+            Held::new(
+                "colliders and their other shapes",
+                colliders.len(),
+                standing,
+            ),
+            Held::new("tables of statics", self.statics.len(), tables),
             Held::new("statics' other shapes", self.surfaces.len(), surfaces),
             Held::new("preset splits", presets.len(), splits),
-            Held::new(
-                "bodies",
-                self.world.bodies.len(),
-                (self.world.bodies.len() * size_of::<r::RigidBody>()) as u64,
-            ),
         ]
     }
 
@@ -21034,6 +21098,33 @@ mod tests {
         assert!(bytes[0] > 0);
         assert!(bytes[1..].iter().all(|&b| b == bytes[1]), "{bytes:?}");
         assert_eq!(p.static_count(), 2);
+    }
+
+    #[test]
+    fn the_memory_log_has_loose_pieces_bytes_while_they_lie() {
+        let mut p = Physics::new();
+        let held = |p: &Physics, name: &str| {
+            let all = p.memory(&mut Seen::default());
+            let h = all.into_iter().find(|h| h.name == name).unwrap();
+            (h.count, h.bytes)
+        };
+        assert_eq!(held(&p, "loose pieces"), (0, 0));
+        let piece = LoosePiece::block(None, Vec3::ZERO, Vec3::splat(0.5), 30.0);
+        let mut ids = Vec::new();
+        for i in 0..10 {
+            let at = Mat4::from_translation(Vec3::new(i as f32 * 5.0, 1.0, 0.0));
+            ids.push(p.add_debris(&piece, at, Vec3::ZERO, Vec3::ZERO));
+        }
+        let (n, ten) = held(&p, "loose pieces");
+        assert_eq!(n, 10);
+        assert!(ten >= 10 * size_of::<r::RigidBody>() as u64);
+        // Each is counted for its owner, not again among the others.
+        assert_eq!(held(&p, "other bodies").0, p.world.bodies.len() - 10);
+        for id in ids {
+            p.remove_debris(id);
+        }
+        let (n, none) = held(&p, "loose pieces");
+        assert!(n == 0 && none < 1000, "{none}");
     }
 
     // While its model is held the split is made once and shared, and is the

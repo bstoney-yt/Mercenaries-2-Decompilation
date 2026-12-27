@@ -926,6 +926,53 @@ fn stand_ins(road: &[(Vec3, f32)], hull: (Vec3, Vec3)) -> Vec<WheelSpec> {
 }
 
 impl VehicleSpec {
+    /// The bytes it takes with what it points at, for the memory log
+    /// ([`crate::memory`]).
+    pub fn memory(&self, seen: &mut crate::memory::Seen) -> u64 {
+        use crate::memory::vec;
+        let mut bytes = size_of::<Self>() as u64
+            + (self.kind.capacity() + self.label.capacity()) as u64
+            + vec(&self.wheels)
+            + vec(&self.entrances)
+            + vec(&self.road_wheels)
+            + vec(&self.rest)
+            + vec(&self.node_names)
+            + vec(&self.armed)
+            + self.armed.iter().map(|m| vec(&m.nodes)).sum::<u64>()
+            + vec(&self.node_wheel)
+            + vec(&self.node_rolls)
+            + vec(&self.turret)
+            + vec(&self.gun)
+            + vec(&self.rotors)
+            + vec(&self.tilts)
+            + vec(&self.node_parents)
+            + vec(&self.aimers)
+            + (self.aimers.iter())
+                .map(|a| vec(&a.yaw_nodes) + vec(&a.pitch_nodes))
+                .sum::<u64>();
+        let shapes = [&self.shapes, &self.turret_shapes].into_iter();
+        let shapes = shapes.chain(self.wreck.iter().map(|w| &w.shapes));
+        for s in shapes.chain(self.gun_body.iter().map(|g| &g.shapes)) {
+            if seen.first(s) {
+                bytes += size_of_val(&**s) as u64 + s.iter().map(vec).sum::<u64>();
+            }
+        }
+        if let Some(s) = self.seating.as_ref().filter(|s| seen.first(s)) {
+            bytes += vec(&s.seats) + vec(&s.entrances) + vec(&s.turrets);
+            bytes += vec(&s.couplings) + vec(&s.doors);
+        }
+        if let Some(d) = self.damage.as_ref().filter(|d| seen.first(d)) {
+            bytes += d.states.heap_bytes() as u64 + vec(&d.nodes);
+            bytes += vec(&d.rest) + vec(&d.boxes);
+        }
+        if seen.first(&self.walk) {
+            let deck = |d: &(Vec<Vec3>, Vec<[u32; 3]>)| vec(&d.0) + vec(&d.1);
+            bytes += vec(&self.walk.through) + vec(&self.walk.decks);
+            bytes += self.walk.decks.iter().map(deck).sum::<u64>();
+        }
+        bytes
+    }
+
     /// Reads `model`'s wheels and markers. `None` for a ground vehicle
     /// whose wheels can't be found.
     pub fn from_model(entry: &CatalogueEntry, model: &Model<'_>) -> Option<Self> {

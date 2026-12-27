@@ -7,9 +7,10 @@
 //! threads, keep a [`Meter`] each; what other threads or parts of the game
 //! hold they [`publish`].
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
+use std::time::{Duration, Instant};
 
 use rapier3d::prelude as r;
 
@@ -31,6 +32,47 @@ impl Held {
             count,
             bytes,
         }
+    }
+}
+
+/// The bytes a vector's own block takes (not what its items point at).
+pub fn vec<T>(v: &Vec<T>) -> u64 {
+    (v.capacity() * size_of::<T>()) as u64
+}
+
+/// The bytes a map's own table takes, about: its slots (an eighth are
+/// kept free) and a byte of tag each.
+pub fn map<K, V, S>(m: &HashMap<K, V, S>) -> u64 {
+    (m.capacity().div_ceil(7) * 8 * (size_of::<(K, V)>() + 1)) as u64
+}
+
+/// [`map`] of a set.
+pub fn set<K, S>(m: &HashSet<K, S>) -> u64 {
+    (m.capacity().div_ceil(7) * 8 * (size_of::<K>() + 1)) as u64
+}
+
+static THREAD_HEAP: OnceLock<fn() -> i64> = OnceLock::new();
+
+/// Gives [`Building`] what tells the bytes the calling thread has taken
+/// from the heap less those it gave back.
+pub fn count_threads_with(heap: fn() -> i64) {
+    let _ = THREAD_HEAP.set(heap);
+}
+
+/// Measures what building something large on one thread leaves on the
+/// heap, for what has too many parts to add up (the world index). What the
+/// thread frees of others', or others free of it, is not told apart.
+#[derive(Debug)]
+pub struct Building(i64);
+
+impl Building {
+    pub fn start() -> Self {
+        Self(THREAD_HEAP.get().map_or(0, |heap| heap()))
+    }
+
+    /// The bytes kept since; 0 where the heap isn't counted.
+    pub fn kept(&self) -> u64 {
+        (Self::start().0 - self.0).max(0) as u64
     }
 }
 
@@ -197,19 +239,38 @@ pub fn readers() -> Readers {
     }
 }
 
-static PUBLISHED: Mutex<BTreeMap<&'static str, Vec<Held>>> = Mutex::new(BTreeMap::new());
+/// The bytes the readers called `name` hold: caches and indexes.
+pub fn reader_bytes(name: &str) -> u64 {
+    let all: Vec<Arc<Meter>> = lock(&METERS).iter().filter_map(Weak::upgrade).collect();
+    all.iter()
+        .filter(|m| *lock(&m.name) == name)
+        .map(|m| m.bytes.load(Relaxed) + m.index)
+        .sum()
+}
+
+type Said = (Instant, Vec<Held>);
+static PUBLISHED: Mutex<BTreeMap<&'static str, Said>> = Mutex::new(BTreeMap::new());
+
+/// How long what an owner said stands: one gone (the game quit to its
+/// menus) says no more.
+const SAID_FOR: Duration = Duration::from_secs(90);
 
 /// Says what `owner` holds now, in place of what it said last: for what
 /// the log's own thread can't reach.
 pub fn publish(owner: &'static str, held: Vec<Held>) {
-    lock(&PUBLISHED).insert(owner, held);
+    lock(&PUBLISHED).insert(owner, (Instant::now(), held));
 }
 
-/// What each owner last said it holds.
+/// What each owner last said it holds, if lately.
 pub fn published() -> Vec<(&'static str, Vec<Held>)> {
+    published_at(Instant::now())
+}
+
+fn published_at(now: Instant) -> Vec<(&'static str, Vec<Held>)> {
     lock(&PUBLISHED)
         .iter()
-        .map(|(o, h)| (*o, h.clone()))
+        .filter(|(_, (said, _))| now.saturating_duration_since(*said) < SAID_FOR)
+        .map(|(o, (_, h))| (*o, h.clone()))
         .collect()
 }
 
@@ -267,5 +328,18 @@ mod tests {
         let said = published();
         let ours: Vec<_> = said.iter().filter(|p| p.0 == "publish test").collect();
         assert_eq!(ours, [&("publish test", vec![Held::new("a", 2, 4)])]);
+        // Gone quiet, it is left out.
+        let later = published_at(Instant::now() + SAID_FOR);
+        assert!(later.iter().all(|p| p.0 != "publish test"));
+    }
+
+    #[test]
+    fn containers_take_at_least_their_items() {
+        assert_eq!(vec(&Vec::<u64>::with_capacity(10)), 80);
+        let m: HashMap<u32, u32> = (0..1000).map(|i| (i, i)).collect();
+        assert!((8000..32_000).contains(&map(&m)), "{}", map(&m));
+        let s: HashSet<u32> = (0..1000).collect();
+        assert!((4000..16_000).contains(&set(&s)), "{}", set(&s));
+        assert_eq!(map(&HashMap::<u32, u32>::new()), 0);
     }
 }

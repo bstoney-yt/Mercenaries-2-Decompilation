@@ -43,7 +43,7 @@ use m2_assets::model::MODEL_TYPE;
 use crate::assets::{AssetError, DecodedTexture, Install};
 use crate::close_foliage::{self, Close, Kind};
 use crate::coarse_log::{self, Coarse};
-use crate::memory::{Held, Seen};
+use crate::memory::{Held, Seen, map, vec};
 use crate::model::{CpuModel, GpuModel, MaterialCache, MemberShape, flags};
 use crate::physics::{CollisionShape, DebrisId, Loose, Physics, StaticKey};
 use crate::population::{QualityDistances, quality_band, quality_level};
@@ -840,6 +840,8 @@ pub struct World {
     /// Models in from the loader before an earlier-asked one.
     held_models: Vec<Loaded>,
     pub index: Arc<WorldIndex>,
+    /// The bytes the index took as it was built, for the memory log.
+    index_bytes: u64,
     pub settings: WorldSettings,
     loader: Loader,
     pending: Vec<Loaded>,
@@ -994,7 +996,12 @@ impl World {
         settings: WorldSettings,
     ) -> Result<Self, AssetError> {
         let mut source = install.open_world()?;
+        let building = crate::memory::Building::start();
+        let cached = source.cached_bytes();
         let index = Arc::new(WorldIndex::build(&mut source)?);
+        // Less the blocks its reading left in the reader's cache.
+        let read = source.cached_bytes().saturating_sub(cached) as u64;
+        let index_bytes = building.kept().saturating_sub(read);
         let read_keys = crate::read_order::keys(source.archive().index());
         // The sea's shore foam, the one texture the game's water shader
         // takes.
@@ -1100,6 +1107,7 @@ impl World {
             far_trees,
             stood_in: Vec::new(),
             tree_fades: FastMap::default(),
+            index_bytes,
             objects,
             by_model,
             by_entity,
@@ -1159,6 +1167,29 @@ impl World {
     pub fn memory(&self, seen: &mut Seen) -> Vec<Held> {
         let waiting = || self.pending.iter().chain(&self.held_models);
         let loose = self.loose.values().map(|l| l.memory(seen)).sum();
+        let models = self.gpu_models().map(|m| m.memory(seen)).sum();
+        let cell = |s: &Slot<TerrainGpu>| match s {
+            Slot::Ready(t) => vec(&t.ranges) + vec(&t.held),
+            Slot::Loading | Slot::Failed => 0,
+        };
+        let ground = self.cells.values().chain(self.tiles.values());
+        let ground = ground.map(cell).sum::<u64>() + map(&self.cells) + map(&self.tiles);
+        let clumps = |s: &Slot<Vec<ClumpGpu>>| match s {
+            Slot::Ready(c) => {
+                let own = c.iter().map(|c| vec(&c.instances) + vec(&c.bounds));
+                vec(c) + own.sum::<u64>()
+            }
+            Slot::Loading | Slot::Failed => 0,
+        };
+        let scatter = self.scatter.values().map(clumps).sum::<u64>() + map(&self.scatter);
+        let tables = map(&self.objects)
+            + self.objects.values().map(vec).sum::<u64>()
+            + map(&self.by_model)
+            + self.by_model.values().map(vec).sum::<u64>()
+            + map(&self.by_entity)
+            + map(&self.read_keys)
+            + map(&self.member_of)
+            + map(&self.member_object);
         vec![
             Held::new(
                 "read, not yet uploaded",
@@ -1168,13 +1199,15 @@ impl World {
             // Not its bytes now: what the reads will come to.
             Held::new("reads asked for", self.in_flight.len(), 0),
             Held::new("models that come loose", self.loose.len(), loose),
-            Held::new("models up", self.gpu_models().count(), 0),
+            Held::new("models up", self.gpu_models().count(), models),
             Held::new(
                 "ground cells and tiles",
                 self.cells.len() + self.tiles.len(),
-                0,
+                ground,
             ),
-            Held::new("scatter cells", self.scatter.len(), 0),
+            Held::new("scatter cells", self.scatter.len(), scatter),
+            Held::new("world index", self.index.objects.len(), self.index_bytes),
+            Held::new("tables of placed objects", self.by_entity.len(), tables),
         ]
     }
 
@@ -4110,6 +4143,7 @@ mod tests {
             next_model: 0,
             held_models: Vec::new(),
             index: Arc::default(),
+            index_bytes: 0,
             settings: WorldSettings::default(),
             loader,
             pending: Vec::new(),
@@ -4156,6 +4190,47 @@ mod tests {
             hidden: FastSet::default(),
         };
         (world, asked, send)
+    }
+
+    #[test]
+    fn the_memory_log_has_the_grounds_and_scatters_bytes() {
+        let mut backend = NullBackend::default();
+        let mut materials = MaterialCache::new();
+        let (mut world, _asked, _send) = bare_world(&mut backend, &mut materials);
+        let held = |world: &World, name: &str| {
+            let all = world.memory(&mut Seen::default());
+            let h = all.into_iter().find(|h| h.name == name).unwrap();
+            (h.count, h.bytes)
+        };
+        let (vertex_buffer, index_buffer, material) = world.sea;
+        assert_eq!(held(&world, "scatter cells"), (0, 0));
+        let clump = ClumpGpu {
+            vertex_buffer,
+            index_buffer,
+            count: 3,
+            material,
+            translucent: false,
+            cut_out: true,
+            fade: None,
+            fading: None,
+            size: (Vec3::ZERO, Vec3::ONE),
+            instances: vec![Mat4::IDENTITY; 1000],
+            bounds: Vec::new(),
+        };
+        world.scatter.insert(1, Slot::Ready(vec![clump]));
+        let (n, bytes) = held(&world, "scatter cells");
+        assert!(n == 1 && bytes > 64_000, "{bytes}");
+        let ground = TerrainGpu {
+            vertex_buffer,
+            index_buffer,
+            ranges: vec![(0, 3, material, false); 100],
+            origin: Vec3::ZERO,
+            held: vec![material; 100],
+            level: CellLevel::default(),
+        };
+        world.cells.insert(2, Slot::Ready(ground));
+        let (n, bytes) = held(&world, "ground cells and tiles");
+        assert!(n == 1 && bytes > 1600, "{bytes}");
     }
 
     fn heights(columns: usize, rows: usize, dry: &[(usize, usize)]) -> WaterHeights {

@@ -2100,6 +2100,42 @@ pub enum Localized<'a> {
 }
 
 impl ScriptWorld {
+    /// What the scripts' side of the world holds and queues, for the
+    /// memory log ([`m2_engine::memory`]).
+    pub fn memory(&self) -> Vec<m2_engine::memory::Held> {
+        use m2_engine::memory::{Held, map, vec};
+        let own = |o: &Object| {
+            let labels = o.labels.iter().map(String::capacity).sum::<usize>();
+            (o.name.capacity() + labels) as u64 + vec(&o.labels) + vec(&o.label_hashes)
+        };
+        let objects = map(&self.objects) + self.objects.values().map(own).sum::<u64>();
+        let text = |lines: &Vec<String>| {
+            vec(lines) + lines.iter().map(|l| l.capacity() as u64).sum::<u64>()
+        };
+        // Lists the game or the log is to empty.
+        let queued = [
+            (self.commands.len(), vec(&self.commands)),
+            (self.printed.len(), text(&self.printed)),
+            (self.cancelled_from.len(), text(&self.cancelled_from)),
+            (self.wreck_damage.len(), vec(&self.wreck_damage)),
+            (self.fresh.len(), vec(&self.fresh)),
+            (self.asset_loads.len(), vec(&self.asset_loads)),
+            (self.drop_tests.len(), vec(&self.drop_tests)),
+            (self.vo_sequences.len(), vec(&self.vo_sequences)),
+            (self.script_spawns.len(), vec(&self.script_spawns)),
+            (self.script_removals.len(), vec(&self.script_removals)),
+            (self.script_killed.len(), vec(&self.script_killed)),
+        ];
+        vec![
+            Held::new("objects", self.objects.len(), objects),
+            Held::new(
+                "queues and lines to log",
+                queued.iter().map(|q| q.0).sum(),
+                queued.iter().map(|q| q.1).sum(),
+            ),
+        ]
+    }
+
     /// Whether her vehicle disguise holds, as `Object.IsDisguised` answers
     /// the scripts (0x823309B0).
     pub fn is_disguised(&self) -> bool {
