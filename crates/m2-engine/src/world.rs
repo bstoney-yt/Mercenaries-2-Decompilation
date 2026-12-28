@@ -2349,7 +2349,7 @@ impl Road {
     /// `LaneData` but a road's name.
     pub fn drivable(&self) -> bool {
         match &self.lanes {
-            Some(l) => !l.traffic(self.width / 2.0).is_empty(),
+            Some(l) => !l.traffic().is_empty(),
             None => self.named_road,
         }
     }
@@ -2385,7 +2385,7 @@ impl Road {
     pub fn lane_offsets(&self) -> Vec<f32> {
         match &self.lanes {
             Some(_) if self.one_way().is_some() => vec![0.0],
-            Some(l) => l.traffic(self.width / 2.0),
+            Some(l) => l.traffic(),
             None if self.named_road => vec![self.width / 4.0],
             None => Vec::new(),
         }
@@ -2402,7 +2402,7 @@ impl Road {
                 let half = l.strips[0].1 / 2.0;
                 vec![(-half, half)]
             }
-            Some(l) => l.traffic_strips(self.width / 2.0),
+            Some(l) => l.traffic_strips(),
             None if self.named_road => vec![(0.0, self.width / 2.0)],
             None => Vec::new(),
         }
@@ -5984,7 +5984,9 @@ mod road_tests {
         };
         assert!(r.drivable());
         let one = |v: Vec<f32>, want: f32| v.len() == 1 && (v[0] - want).abs() < 1e-4;
-        assert!(one(r.lane_offsets(), 13.0 * 4.0 / 12.0));
+        // Its lane 8 m wide from the line, in metres (0x8223E508); its
+        // walkway a share of the half-width.
+        assert!(one(r.lane_offsets(), 4.0));
         assert!(one(r.walk_offsets(), 13.0 * 10.0 / 12.0));
         // One way: its lane on its line, 8 m wide.
         let one_way = |direction| {

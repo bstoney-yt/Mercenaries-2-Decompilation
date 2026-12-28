@@ -20,7 +20,8 @@ before this step:
 | Speed while moving | 26 km/h | 8 km/h |
 
 About 1 in 20 single values of that comparison can wrongly say "differs". This
-step has **not** been measured that way yet.
+step was measured since: 0.2 cars a minute, 90 % and 9 km/h, no better. Why, and
+what was changed then: [traffic-turns-and-lanes.md](traffic-turns-and-lanes.md).
 
 ## One cause, shown in a model
 
@@ -70,7 +71,7 @@ so its count of cars crossing is not to be set beside the game's.
 | Turning into one | Not from its wrong end. This looks at the first strip alone, where the row above looks at all four | Recovered code, read: 0x8223DC58, asked for each arm by 0x822B9828. Recovered data: no road of the disc has a second lane of traffic beside such a first strip, so the two never differ there | The same, as two rules |
 | No road it may enter | It is given its own road again; where it then drives is **Unknown** | Recovered code, read: 0x822C0FD8 | **Invented:** it goes on along a closed road, keeping a quarter of the width to the right. The 9 junctions above only |
 | Coming out on one | It faces the one way | Recovered code, read: 0x8226C618 | The same |
-| Its lane's place | The first strip lies half to each side of the road's line | Recovered code, read: 0x8223E508, 0x822BA8C8 | The same for one-way roads. Others as before |
+| Its lane's place | The first strip lies half to each side of the road's line | Recovered code, read: 0x8223E508, 0x822BA8C8 | The same; the others too [since](traffic-turns-and-lanes.md) |
 | The car ahead | Of those on its road, lane and way, the nearest further **along the road** | Recovered code, read: 0x822B8710 | The same |
 | Whether that car is in line | The direction **to it** is within 0.7 (cosine) of its own heading; if not, half speed | Recovered code, read: 0x822B90A0 | The same. It compared the two headings |
 | Where it starts on the next road | At the end by the junction, place 0 or 1 | Recovered code, read: 0x822BAB20 | It makes for that end first |
@@ -109,7 +110,7 @@ still gives the whole course of each car.
 - **The turn itself.** The original picks its way by 0x822C0FD8 from the arms
   that fit: left only from the inmost lane, right only from the outmost, and
   never back. The port picks evenly among the roads. The points through the
-  junction (0x822E4D48) are not laid.
+  junction (0x822E4D48) are laid [since](traffic-turns-and-lanes.md).
 - **`LaneData` of its own** is not read; the template's is used. 200 entities of
   the 360 disc have it, 180 of them road records in the layers (recovered data).
   On 7 roads with a direction that makes a difference.

@@ -179,7 +179,9 @@ the four real paths fits it: with the old order it covers 16.5 m in the first
 | Target03 | 910 m | 484 m | 858 m |
 
 It goes at about 26 km/h now, the original at 27.4. That is not a measurement
-of the port's trucks: the comparison has to be run again.
+of the port's trucks. Measured since: trucks 2 and 3 go 750 and 742 m, truck 4
+194 m of 337, and they stand 11, 11 and 29 % of the time. That looks like a late
+start: [traffic-turns-and-lanes.md](traffic-turns-and-lanes.md#the-armoured-trucks).
 
 **Asleep, they stand.** Past 1.2 times its `Distance` and 7 m the original
 puts an object to sleep (Recovered code: 0x82259B78). A truck on its own patrol

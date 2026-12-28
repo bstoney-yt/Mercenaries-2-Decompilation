@@ -266,7 +266,9 @@ roads stop traffic this way; footage has not been checked.
 
 The port drives its traffic along roads and picks turns at junctions
 (`crates/m2-alpha/src/roads.rs`), one-way roads the one way only
-([gaps/traffic-one-way-roads.md](gaps/traffic-one-way-roads.md)). It notes as
+([gaps/traffic-one-way-roads.md](gaps/traffic-one-way-roads.md)), along the
+points of `RtJunction_TurnPath`
+([gaps/traffic-turns-and-lanes.md](gaps/traffic-turns-and-lanes.md)). It notes as
 not ported: "junctions' stop lines and flow control". This page supplies that part: the junction
 controller states, the four control modes, the 30 s light cycle and the queue
 distances (30 m, 10 m). The port also has no route graph costs, no lane

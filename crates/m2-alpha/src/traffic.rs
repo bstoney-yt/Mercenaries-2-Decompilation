@@ -71,6 +71,7 @@ use m2_engine::{path_search, tank_attack};
 use m2_math::glam::{Vec2, Vec3};
 
 use crate::npc::{SPAWNER_CAPS, SPAWNER_POOL, spawner_list};
+use crate::roads::{CREEP, STOOD};
 use crate::scene::{ParkedVehicle, Scene};
 use crate::spawn_log::SpawnLog;
 
@@ -152,6 +153,12 @@ pub struct Traffic {
     drivers: HashMap<u32, (CarDriver, CarInputs)>,
     /// Each patrol's path follower, with the point it was started for.
     followers: HashMap<u32, (usize, Follower)>,
+    /// For how long each patrol's car has stood, seconds, and where, for the
+    /// log ([`Self::stood`]).
+    standing: HashMap<u32, (f32, Vec3)>,
+    /// What [`Self::stood`] said.
+    #[cfg(test)]
+    told_stood: Vec<String>,
     /// The spawners whose owner is awake and whose layer is in.
     awake: HashSet<u32>,
     /// The live ones of those, each with its list of the pool.
@@ -449,6 +456,7 @@ impl Traffic {
                 self.next.remove(&entity);
                 self.drivers.remove(&entity);
                 self.followers.remove(&entity);
+                self.standing.remove(&entity);
                 "its one is loading"
             };
             self.log.stands(entity, &self.points[&entity].name, 1, why);
@@ -603,6 +611,59 @@ impl Traffic {
         }
     }
 
+    /// Says once of a car or tank on its patrol that it has stood for
+    /// [`STOOD`], and what is just before it: it drives on whatever is in
+    /// its way, so it stands only when held. It only tells.
+    fn stood(&mut self, physics: &Physics, entity: u32, v: &ParkedVehicle, id: VehicleId, dt: f32) {
+        let Some(at) = physics.vehicle_transform(id) else {
+            return;
+        };
+        let here = at.w_axis.truncate();
+        let (stood, from) = self.standing.entry(entity).or_insert((0.0, here));
+        if here.distance(*from) >= CREEP {
+            (*stood, *from) = (0.0, here);
+            return;
+        }
+        let before = *stood;
+        *stood += dt;
+        if before >= STOOD || *stood < STOOD {
+            return;
+        }
+        let way = at
+            .transform_vector3(Vec3::Z)
+            .with_y(0.0)
+            .normalize_or(Vec3::Z);
+        // Its whole width, from its nose on.
+        let (from, turn, half) = crate::roads::probe(at, way);
+        let (lo, hi) = v.spec.bounds;
+        let nose = (hi.z - m2_engine::road_driver::PROBE_OUT).max(0.0);
+        let half = half.with_x((hi.x - lo.x) / 2.0);
+        let what = physics
+            .cast_box_met(
+                from + way * nose,
+                turn,
+                half,
+                way,
+                m2_engine::road_driver::PROBE_LENGTH,
+                Some(id),
+            )
+            .map_or("nothing just before it".into(), |met| {
+                format!("{met} before it")
+            });
+        let what = if physics.vehicle_held(id) {
+            "held, asleep or with no ground under it yet".into()
+        } else {
+            what
+        };
+        let line = format!(
+            "traffic {entity:#x}: has stood {STOOD} s on its patrol at ({:.1}, {:.1}, {:.1}): {what}",
+            here.x, here.y, here.z,
+        );
+        eprintln!("{line}");
+        #[cfg(test)]
+        self.told_stood.push(line);
+    }
+
     /// Drives the traffic that has a path; `driven` is the vehicle the
     /// player is in.
     pub fn drive(
@@ -657,6 +718,7 @@ impl Traffic {
                     self.next.remove(&entity);
                     self.drivers.remove(&entity);
                     self.followers.remove(&entity);
+                    self.standing.remove(&entity);
                 }
             }
             let Some(at) = physics.vehicle_transform(id) else {
@@ -811,6 +873,7 @@ impl Traffic {
                 held.take(&input, ahead_gear);
                 held.controls()
             };
+            self.stood(physics, entity, v, id, dt);
             drive_ai(physics, id, controls);
         }
     }
@@ -1806,6 +1869,30 @@ pub(crate) mod tests {
             crate::game::settle_undriven(physics, traffic, &[id]);
         }
         flat(at(physics) - from).length()
+    }
+
+    // One held on its patrol is told of once, with what holds it; one that
+    // drives is not.
+    #[test]
+    fn the_log_names_what_a_truck_on_its_patrol_stands_against() {
+        let (mut traffic, mut physics, vehicles) = truck_on_patrol(7, &["Driver"]);
+        goes(&mut traffic, &mut physics, &vehicles, None, 8.0);
+        assert!(traffic.told_stood.is_empty(), "{:?}", traffic.told_stood);
+        let (mut traffic, mut physics, vehicles) = truck_on_patrol(7, &["Driver"]);
+        physics.add_static(
+            m2_engine::physics::StaticKey::Object(9),
+            &m2_engine::CollisionShape::cuboid(Vec3::new(8.0, 3.0, 0.5)),
+            Vec3::new(0.0, 3.0, 20.0),
+            m2_math::glam::Quat::IDENTITY,
+        );
+        goes(&mut traffic, &mut physics, &vehicles, None, 25.0);
+        let told = &traffic.told_stood;
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert!(
+            told[0].starts_with("traffic 0x7: has stood 5 s on its patrol at (")
+                && told[0].ends_with("Object(9) before it"),
+            "{told:?}"
+        );
     }
 
     // A truck a contract's layer places with a patrol of its own drives
