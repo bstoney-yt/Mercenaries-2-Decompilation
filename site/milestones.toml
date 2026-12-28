@@ -109,5 +109,45 @@ pr = 1363
 
 [[milestone]]
 date = "2026-12-15"
-title = "The autoplayer completes PmcCon004, the final story contract, for the first time"
-detail = "In a test run with pull requests #1447 to #1450 (not merged yet); the nightly run has not completed it yet, so it is not in the nightly figures. A test bot's run, not a playtest."
+title = "A test run completes PmcCon004, the final story contract"
+detail = "In a test run with pull requests #1447 to #1450 (not merged then), before the nightly run managed it. A test bot's run, not a playtest."
+
+[[milestone]]
+date = "2026-12-22"
+title = "Every pull request is built and tested on Linux as well as Windows"
+pr = 1662
+
+[[milestone]]
+date = "2026-12-23"
+title = "The nightly test bot moves to a Linux machine of its own"
+detail = "It starts by itself every night."
+
+[[milestone]]
+date = "2026-12-24"
+title = "The native Linux build is played with sound and an Xbox controller"
+detail = "Two playtests that day, on one laptop, produced most of the fault reports fixed since. Linux still has no download."
+pr = 1692
+
+[[milestone]]
+date = "2026-12-25"
+title = "Dying fails the contract"
+detail = "The scripts now hear of it in play. Bot nights from December 26 on are harder for it, so their counts can't be compared with earlier ones."
+pr = 1704
+
+[[milestone]]
+date = "2026-12-26"
+title = "Motorbike steering measured side by side with the original"
+detail = "The first fix checked by playing the same ride in both games. Comparing with the original is now a fixed step for changes it can measure."
+pr = 1792
+
+[[milestone]]
+date = "2026-12-28"
+title = "Traffic keeps to its side of the road, and OilCon002's trucks drive their patrols"
+detail = "Junctions still jam, so traffic stays on the list."
+pr = 1843
+
+[[milestone]]
+date = "2026-12-28"
+title = "The tank camera matches the original while the tank stands still"
+detail = "Measured for one kind of tank."
+pr = 1842

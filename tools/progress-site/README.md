@@ -17,9 +17,11 @@ Python 3.11+, standard library only. Open `_site/index.html` in a browser.
 | Port queue done | `docs/fidelity/GAPS.md` "Ranked port queue": rows whose "Today" starts with Done or Ported, or whose listed PRs (`#123`) and branches (`claude/x`) have all merged on `main` (a qualified cell such as "#997 (blasts only)" doesn't count); a rank on several rows counts once |
 | Mapping over time | `site/coverage-history.csv` (one row per full re-measure); until it has two rows, distinct addresses cited in the repo per week from git |
 | Still invented, open gaps | `docs/fidelity/GAPS.md` ("Still invented" bullets, summary table) |
-| Story contracts (nightly) | The public "Nightly autoplay results" issue (label `nightly-summary`), rewritten by `m2-nightly summary` after each night; editing it rebuilds the site. Offline: `--nightly-body <saved body>` |
+| Story contracts (nightly, from 2026-12-23) | `site/nights.json`, one full night a line, added with `python tools/progress-site/add_night.py --date <date> --build <commit> <report>` |
+| What's left until 1.0 | `site/roadmap.toml` |
+| Story contracts (nightly, to 2026-12-18) | The public "Nightly autoplay results" issue (label `nightly-summary`), rewritten by `m2-nightly summary` after each night; editing it rebuilds the site. Offline: `--nightly-body <saved body>` |
 | Story contracts (fallback) | `docs/autoplay-results.toml` (one-off sweeps), else `docs/contracts-status.toml` |
-| Timeline, first completions | Added on their own from the nightly issue's first-completion dates (unless a hand milestone in `site/milestones.toml` already names that contract that day) |
+| Timeline, first completions | Added on their own from the nights' first-completion dates (unless a hand milestone in `site/milestones.toml` already names that contract that day) |
 | Merged PRs, commits, lines of Rust, recent work by crate | `git log` / `git grep` on `main` |
 | Milestones | `site/milestones.toml` |
 | Stars, watchers, forks | GitHub API at build time (skipped if unreachable) |
