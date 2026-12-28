@@ -938,6 +938,55 @@ impl TankLook {
     }
 }
 
+/// Where a tank seat's camera and the point it turns about sit (0x824C86E0;
+/// the `CameraTank` record's fields by the names its reader 0x823F0C18 asks
+/// for, handed on by 0x8243EAC0 to the constructor 0x824C8500).
+///
+/// From the 360 code, with the view's share of the way from its lowest pitch
+/// to its highest ([`TankRig::share`]):
+/// - the point is the vehicle's origin and `FocusOffset` (+0x668) turned
+///   with the hull, then raised straight up by `FocusOffsetYAtMaxPitch`
+///   (+0x664) times the share;
+/// - the eye is behind it along the view by `CameraOffset` (+0x658), scaled
+///   by `CameraOffsetScaleAtMinPitch` (+0x65C) at the lowest pitch, by
+///   `CameraOffsetScaleAtMaxPitch` (+0x660) at the highest, and between them
+///   by the quadratic blend whose middle point is `CameraOffset` itself.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct TankRig {
+    pub distance: f32,
+    /// At the lowest pitch and at the highest.
+    pub scale: (f32, f32),
+    /// Model space.
+    pub focus: [f32; 3],
+    pub focus_rise: f32,
+}
+
+impl TankRig {
+    /// How far `pitch` is from `range`'s low end to its high one: 0 to 1
+    /// inside it, past them outside it; 1 when there is no range.
+    pub fn share(pitch: f32, range: (f32, f32)) -> f32 {
+        if range.0 < range.1 {
+            (pitch - range.0) / (range.1 - range.0)
+        } else {
+            1.0
+        }
+    }
+
+    /// How far behind the point the eye is at `share`, metres.
+    pub fn distance_at(&self, share: f32) -> f32 {
+        let (d, t) = (self.distance, share.clamp(0.0, 1.0));
+        let (low, high) = (self.scale.0 * d, self.scale.1 * d);
+        let (a, b) = (low + (d - low) * t, d + (high - d) * t);
+        a + (b - a) * t
+    }
+
+    /// How far the point is raised at `share`, metres; the share is not held
+    /// to its ends here.
+    pub fn rise_at(&self, share: f32) -> f32 {
+        self.focus_rise * share
+    }
+}
+
 /// The 360's frame, seconds: its game step at 30 Hz, as
 /// [`crate::physics::HOLD_STEP`].
 pub const TANK_FRAME: f32 = crate::physics::HOLD_STEP;
@@ -1597,6 +1646,35 @@ mod tests {
             a = c.step(stick(1.0, 0.0), &amx, dt).0;
         }
         assert!((a.to_degrees() / dt - 68.75).abs() < 0.5);
+    }
+
+    /// 0x824C86E0's blend, on made-up numbers.
+    #[test]
+    fn a_tank_rig_goes_by_the_view_s_share_of_its_pitch() {
+        let r = TankRig {
+            distance: 10.0,
+            scale: (1.2, 0.8),
+            focus: [0.0, 3.0, 0.0],
+            focus_rise: 2.0,
+        };
+        let range = (-0.4, 0.4);
+        let near = |a: f32, b: f32| assert!((a - b).abs() < 1e-4, "{a} {b}");
+        // The three points: 12, 10 and 8 m; between them a quadratic.
+        for (pitch, distance, rise) in [(-0.4, 12.0, 0.0), (0.0, 10.0, 1.0), (0.4, 8.0, 2.0)] {
+            let t = TankRig::share(pitch, range);
+            near(r.distance_at(t), distance);
+            near(r.rise_at(t), rise);
+        }
+        let bent = TankRig {
+            scale: (1.0, 0.8),
+            ..r
+        };
+        near(bent.distance_at(0.5), 9.5);
+        // Past an end the distance stays and the rise goes on.
+        near(r.distance_at(1.5), 8.0);
+        near(r.distance_at(-0.5), 12.0);
+        near(r.rise_at(1.5), 3.0);
+        near(TankRig::share(0.0, (0.1, 0.1)), 1.0);
     }
 
     /// The car camera held at `tilt` along x (or y) for `secs`: degrees

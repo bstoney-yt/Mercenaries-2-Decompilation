@@ -82,7 +82,8 @@ was read in it again.
      tick. Before, the resting stick eased it back. Over bumps a hull tipping
      past a limit may jerk the view, and leave it there.
    - A vehicle counts as a tank here when it is `tracked`. A wheeled one with a
-     tank camera drives by the car's layout, as before. That the Puma is
+     tank camera drives by the car's layout, as before (since #1550 it looks
+     round by its seat's camera, [tank-camera-rig.md](tank-camera-rig.md)). That the Puma is
      tracked was not checked against the game's data.
    - Play check: in a Puma, hold the left stick ahead and to a side and look
      round with the right; then let the right go (the view stays). Hold A and

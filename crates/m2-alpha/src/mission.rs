@@ -4444,22 +4444,7 @@ impl MissionLink {
         // vehicles' by how they drive.
         {
             let mut w = mission.world().borrow_mut();
-            let kinds = &mut w.physics_kinds;
-            kinds.clear();
-            kinds.insert(PLAYER, 1);
-            for n in &game.scene.people.npcs {
-                if let Some(g) = n.spawn {
-                    kinds.insert(g, 1);
-                }
-            }
-            for v in &game.scene.vehicles {
-                if let (Some(g), Some(k)) = (
-                    v.guid,
-                    m2_game::ported_physics::vehicle_physics_kind(&v.spec.kind),
-                ) {
-                    kinds.insert(g, k);
-                }
-            }
+            physics_kinds(&game.scene, &mut w.physics_kinds);
         }
 
         // What her crosshair is on, for `Player.GetTargetUnderReticle`: the
@@ -9001,6 +8986,34 @@ fn set_out_at_exit(
         } + if falls { ": falls" } else { "" }
     );
     true
+}
+
+/// Fills `kinds` with each object's physics body kind, for
+/// `Object.GetPhysicsType`: hers and the people's, the vehicles' by how they
+/// drive, and the delivery helicopters', which fly outside the scene's
+/// vehicles ([`crate::flights`]). From the 360 code (0x82331E30): a
+/// helicopter is told by its body, or with none by its component table. The
+/// outpost script leaves those aboard a helicopter alone by it as it sends
+/// for rushers; without it, it ordered delivered soldiers out in mid-air
+/// (OilCon052 on the 12-28 nightly: 7.47 m up, dead of the fall).
+fn physics_kinds(scene: &crate::scene::Scene, kinds: &mut std::collections::HashMap<u32, u8>) {
+    use m2_game::ported_physics::vehicle_physics_kind;
+    kinds.clear();
+    kinds.insert(PLAYER, 1);
+    kinds.extend(scene.people.npcs.iter().filter_map(|n| Some((n.spawn?, 1))));
+    let helicopter = vehicle_physics_kind(m2_engine::vehicle::HELICOPTER);
+    kinds.extend(
+        scene
+            .flights
+            .copters()
+            .filter_map(|g| Some((g, helicopter?))),
+    );
+    kinds.extend(
+        scene
+            .vehicles
+            .iter()
+            .filter_map(|v| Some((v.guid?, vehicle_physics_kind(&v.spec.kind)?))),
+    );
 }
 
 /// `guid` gets out of the vehicle they ride, at their seat's exit
@@ -14790,6 +14803,32 @@ mod tests {
             super::next_rider_seat(&game, &fleet, heli),
             Seated::Passenger(1)
         );
+    }
+
+    // The outpost script's own test for whom it may order out of a vehicle
+    // to run for its point: nobody aboard a helicopter. A delivery's is told
+    // as one, its model in or not.
+    #[test]
+    fn a_delivery_helicopter_is_a_helicopter_to_the_scripts() {
+        let heli = 0x4000_0288;
+        let mut game = test_game();
+        let spec = crate::flights::tests::cabin_of_three();
+        game.scene.flights = crate::flights::tests::in_flight(heli, spec);
+        let host = m2_game::script::ScriptHost::new().unwrap();
+        let world = m2_game::api::Shared::default();
+        m2_game::api::install(host.lua(), &world).unwrap();
+        super::physics_kinds(&game.scene, &mut world.borrow_mut().physics_kinds);
+        let kind = |g: u32| -> String {
+            host.lua()
+                .load(format!(
+                    "return tostring(Object.GetPhysicsType(Sys.StringToGuid('{g:#x}')))"
+                ))
+                .eval()
+                .unwrap()
+        };
+        assert_eq!(kind(heli), "helicopter");
+        assert_eq!(kind(super::PLAYER), "human");
+        assert_eq!(kind(0x51), "false");
     }
 
     // The scripts take her out as the use key does, her seat let go.

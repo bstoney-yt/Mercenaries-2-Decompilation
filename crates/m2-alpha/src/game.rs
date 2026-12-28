@@ -247,6 +247,9 @@ pub struct Game {
     /// Each step aboard a tank writes where its camera is
     /// (`--tank-camera-log`, [`crate::tank_camera_log`]).
     pub tank_camera_log: bool,
+    /// Each frame of a hijack writes where its camera is
+    /// (`--hijack-camera-log`, [`crate::hijack_camera_log`]).
+    pub hijack_camera_log: bool,
     /// Seconds until vehicles' held effects are next asked for.
     held_fx_wait: f32,
     /// The light of the atmosphere region the player is in.
@@ -732,6 +735,7 @@ impl Game {
             halts: crate::halt::Halts::default(),
             bikes: crate::bike_log::BikeLog::default(),
             tank_camera_log: false,
+            hijack_camera_log: false,
             held_fx_wait: 0.0,
             sky: AtmosphereMix::default(),
             screen_scroll: Default::default(),
@@ -2244,11 +2248,8 @@ impl Game {
                         });
                         let mut rig = ChaseRig::of(&v.spec);
                         if let Some((t, (_, base_pitch))) = camera {
-                            rig.car = None;
-                            rig.heli = None;
-                            rig.tank = false;
                             let (low, high) = t.pitch_up();
-                            rig.pitch_range = (low + base_pitch, high + base_pitch);
+                            rig = rig.turret_seat(&v.spec, (low + base_pitch, high + base_pitch));
                         }
                         let velocity = physics.vehicle_velocity(id);
                         let tank = crate::player::ChaseDrive::of(&intent, self.camera_drive);

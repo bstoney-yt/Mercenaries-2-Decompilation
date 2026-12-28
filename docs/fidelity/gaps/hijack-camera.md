@@ -100,4 +100,6 @@ driving camera, or the one on foot. Keep every `hijack camera:` line (each
 stage as it starts and a second later, and each cut: the camera, her chest,
 both on the vehicle, and where the seat's own camera would be), and the
 `hijack:` lines round them. Footage of the same three on a 360 would settle
-the side and the distance.
+the side and the distance. `--hijack-camera-log` writes the camera of every
+frame, to lay beside a recorded run of the original
+([hijack-camera-log.md](hijack-camera-log.md)).

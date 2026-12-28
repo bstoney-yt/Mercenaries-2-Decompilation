@@ -1834,16 +1834,16 @@ impl DamageTable {
 }
 
 /// A `CameraTank`: the camera of the seat that turns the turret, which
-/// turns about a point above the turret and keeps behind wherever the
-/// turret aims.
+/// turns about a point over the hull and keeps behind wherever the turret
+/// aims. The fields' names are the ones the 360's reader asks for
+/// (0x823F0C18).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TankCamera {
-    /// How far behind the point it turns about, metres (`CameraOffset`).
-    pub distance: f32,
-    /// How far that point is above the turret ring, metres (field
-    /// `2afa6ae4`, name unknown: 1.4 for the AMX-30, which puts the
-    /// playthrough's crosshair just above its turret).
-    pub height: f32,
+    /// Where the eye and the point it turns about sit, by the view's pitch
+    /// (`CameraOffset`, `FocusOffset` and what scales them).
+    pub rig: crate::pad_camera::TankRig,
+    /// The record is the driver's seat's, not a gunner's or a passenger's.
+    pub driver: bool,
     /// Where it looks when the drive starts and how far it may look down
     /// and up, radians, up positive (`DefaultPitch`, `MinPitch`,
     /// `MaxPitch`).
@@ -1886,8 +1886,6 @@ const LINK: u32 = 0x5470_4554;
 pub const MAIN_TURRET: &str = "main_turret";
 /// `SoundEffect`'s field naming a sound bank (see `ENGINE_BANK_FIELD`).
 const BANK: u32 = 0x14a6_7fa6;
-/// `CameraTank`'s height above the turret ring (name unknown).
-const CAMERA_HEIGHT: u32 = 0x2afa_6ae4;
 /// The seats whose camera the player gets, best first: driving, or
 /// firing the main gun (the LAV III's gunner; its template also has a
 /// camera for the rear passenger's hatch, `seat_passenger_rr`).
@@ -2506,9 +2504,22 @@ pub fn read(db: &Layer<'_>, damage: Option<&DamageTable>) -> HashMap<u32, Vehicl
                         })
                         .or(records.first())
                         .copied()?;
+                    // A field the record lacks, as the 360's reader has it
+                    // (0x823F0C18).
+                    let or = |n: &str, d| camera.float(r, name_hash(n)).unwrap_or(d);
                     Some(TankCamera {
-                        distance: camera.float(r, name_hash("CameraOffset"))?,
-                        height: camera.float(r, CAMERA_HEIGHT)?,
+                        rig: crate::pad_camera::TankRig {
+                            distance: camera.float(r, name_hash("CameraOffset"))?,
+                            scale: (
+                                or("CameraOffsetScaleAtMinPitch", 1.0),
+                                or("CameraOffsetScaleAtMaxPitch", 1.0),
+                            ),
+                            focus: camera
+                                .vector(r, name_hash("FocusOffset"))
+                                .unwrap_or_default(),
+                            focus_rise: or("FocusOffsetYAtMaxPitch", 0.0),
+                        },
+                        driver: camera.word(r, seat) == Some(name_hash(CAMERA_SEATS[0])),
                         pitch: camera.float(r, name_hash("DefaultPitch"))?,
                         pitch_range: (
                             camera.float(r, name_hash("MinPitch"))?,
@@ -3145,6 +3156,84 @@ mod tests {
         assert_eq!(contact_level(-1.0), 0.0);
     }
 
+    /// A `CameraTank` by the names the 360's reader asks for (0x823F0C18),
+    /// on made-up numbers: the driver's seat's record before a gunner's, and
+    /// a gunner's told from it.
+    #[test]
+    fn a_tank_camera_is_read_with_what_its_pitch_scales() {
+        use m2_assets::layer::{Component, Field, Layer};
+        let names = [
+            "SeatName",
+            "CameraOffset",
+            "FocusOffset",
+            "y",
+            "z",
+            "CameraOffsetScaleAtMinPitch",
+            "CameraOffsetScaleAtMaxPitch",
+            "FocusOffsetYAtMaxPitch",
+            "DefaultPitch",
+            "MinPitch",
+            "MaxPitch",
+        ];
+        let record = |seat: &str, distance: f32| {
+            let mut words = vec![name_hash(seat)];
+            let rest = [0.5, 2.5, -0.25, 1.1, 0.9, 1.5, -0.1, -0.4, 0.3];
+            words.extend([distance].iter().chain(&rest).map(|v| v.to_bits()));
+            words
+        };
+        let (tank, carrier) = (0x8000_0001, 0x8000_0002);
+        let mut data = Vec::new();
+        for (id, words) in [
+            (tank, record("seat_gunner", 6.0)),
+            (tank, record("seat_driver", 12.0)),
+            (carrier, record("seat_gunner", 7.0)),
+        ] {
+            for w in [1, id].iter().chain(&words) {
+                data.extend(w.to_le_bytes());
+            }
+        }
+        let field = |(i, n): (usize, &&str)| Field {
+            ty: 5,
+            name_hash: name_hash(n),
+            unk_0x08: 0,
+            offset: 4 * i as u16,
+            bit_shift: 0,
+            bit_width: 0,
+        };
+        let read = read(
+            &Layer {
+                header: [0, 0],
+                enums: &[],
+                components: vec![Component {
+                    name: "CameraTank",
+                    hash: name_hash("CameraTank"),
+                    version: 1,
+                    count: 3,
+                    flags: 0,
+                    record_size: 4 * names.len() as u32,
+                    fields: names.iter().enumerate().map(field).collect(),
+                    data: &data,
+                    grouped: true,
+                }],
+                flgt: 0,
+                flags: &[],
+                uniq: &[],
+            },
+            None,
+        );
+        let c = read[&tank].camera.unwrap();
+        let rig = crate::pad_camera::TankRig {
+            distance: 12.0,
+            scale: (1.1, 0.9),
+            focus: [0.5, 2.5, -0.25],
+            focus_rise: 1.5,
+        };
+        assert_eq!((c.rig, c.driver), (rig, true));
+        assert_eq!((c.pitch, c.pitch_range), (-0.1, (-0.4, 0.3)));
+        let c = read[&carrier].camera.unwrap();
+        assert_eq!((c.rig.distance, c.driver), (7.0, false));
+    }
+
     // The field names hash to the keys the AMX-30's components use.
     #[test]
     fn the_guessed_names_hash_to_the_fields_keys() {
@@ -3158,6 +3247,7 @@ mod tests {
             ("maxPitchSpeed", 0x3c20_4efe),
             ("maxPitchAccel", 0xc0d9_879b),
             ("CameraOffset", 0x4fea_ee29),
+            ("FocusOffsetYAtMaxPitch", 0x2afa_6ae4),
             ("DefaultPitch", 0x937b_a9a2),
             ("RateOfFire", 0xbe7a_7a5c),
             ("iClipSize", 0x3e22_63d3),
