@@ -420,6 +420,9 @@ pub struct Templates {
     /// The engine sounds' gears of each engine's sound set, by set
     /// ([`crate::sound_gears`]).
     pub sound_gears: HashMap<u32, crate::sound_gears::SoundGearbox>,
+    /// The road templates' `LaneDirection`
+    /// ([`crate::population::lane_directions`]).
+    pub lane_directions: HashMap<u32, u32>,
     /// The AI's class of each vehicle template's driver, by the
     /// vehicle's id ([`crate::vehicle_class`]).
     pub vehicle_classes: HashMap<u32, u8>,
@@ -1772,6 +1775,7 @@ impl Templates {
             music_sources: crate::music_source::read(&db),
             spawn_sounds,
             sound_gears,
+            lane_directions: crate::population::lane_directions(&db),
             vehicle_classes: crate::vehicle_class::read(&db),
             exhausts: crate::vehicle_parts::read(&db),
             alarm_parts: crate::vehicle_parts::alarm_parts(&db),
@@ -2350,11 +2354,20 @@ impl Road {
         }
     }
 
+    /// The one way its traffic goes ([`RoadLanes::one_way`]).
+    ///
+    /// [`RoadLanes::one_way`]: crate::population::RoadLanes::one_way
+    pub fn one_way(&self) -> Option<bool> {
+        self.lanes?.one_way()
+    }
+
     /// How far right of its line vehicles keep, metres, a lane each
     /// (inner first): its lanes of traffic's middles, else half of its
-    /// right half.
+    /// right half. The lane of a one-way road lies on its line (0x8223E508
+    /// lays a road's first strip half to each side of it).
     pub fn lane_offsets(&self) -> Vec<f32> {
         match &self.lanes {
+            Some(_) if self.one_way().is_some() => vec![0.0],
             Some(l) => l.traffic(self.width / 2.0),
             None if self.named_road => vec![self.width / 4.0],
             None => Vec::new(),
@@ -2367,6 +2380,11 @@ impl Road {
     /// half.
     pub fn lane_strips(&self) -> Vec<(f32, f32)> {
         match &self.lanes {
+            // The strip's own width, in metres (0x8223E508).
+            Some(l) if self.one_way().is_some() => {
+                let half = l.strips[0].1 / 2.0;
+                vec![(-half, half)]
+            }
             Some(l) => l.traffic_strips(self.width / 2.0),
             None if self.named_road => vec![(0.0, self.width / 2.0)],
             None => Vec::new(),
@@ -2601,6 +2619,7 @@ impl WorldIndex {
                 world.add_layer(&layer, e.name_hash, is_static, &assets);
                 if let Some(c) = layer.component("Road") {
                     let placements = layer.placements();
+                    let directions = crate::population::lane_directions(&layer);
                     for (entity, rec) in c.records().unwrap_or_default() {
                         let word = |o: usize| {
                             rec.get(o..o + 4)
@@ -2623,6 +2642,10 @@ impl WorldIndex {
                             kind: word(ROAD_KIND).unwrap_or(0),
                             bounds: corner(ROAD_BOX).zip(corner(ROAD_BOX + 12)),
                             ends: [word(8).unwrap_or(0), word(12).unwrap_or(0)],
+                            direction: directions
+                                .get(&entity)
+                                .or_else(|| assets.templates.lane_directions.get(&p.parent))
+                                .copied(),
                         });
                     }
                 }
@@ -5584,6 +5607,7 @@ impl WorldIndex {
                 Some((kind, *s.get(s.len() / 2)?))
             })
             .collect();
+        use crate::population::RoadLanes;
         let kinds = &templates.population.road_kinds;
         for (road, points) in placed {
             let template = templates.by_id(road.template).map_or("", |(n, _)| n);
@@ -5597,7 +5621,10 @@ impl WorldIndex {
                     .filter(|&&h| h > 0.0)
                     .map_or_else(|| road_width(template), |h| 2.0 * h),
                 kind: road.kind,
-                lanes: kind.and_then(|k| k.lanes),
+                lanes: kind.and_then(|k| k.lanes).map(|l| RoadLanes {
+                    direction: road.direction.or(l.direction),
+                    ..l
+                }),
                 named_road: kind.is_some_and(|k| k.lanes.is_none()),
                 ends: road.ends,
             });
@@ -5772,6 +5799,8 @@ struct PlacedRoad {
     ends: [u32; 2],
     /// Its record's box, in the entity's space.
     bounds: Option<(Vec3, Vec3)>,
+    /// Its own `LaneDirection`, else its template's.
+    direction: Option<u32>,
 }
 
 /// How far a road's box reaches past its path's own, the most of its
@@ -5901,6 +5930,28 @@ mod road_tests {
         let one = |v: Vec<f32>, want: f32| v.len() == 1 && (v[0] - want).abs() < 1e-4;
         assert!(one(r.lane_offsets(), 13.0 * 4.0 / 12.0));
         assert!(one(r.walk_offsets(), 13.0 * 10.0 / 12.0));
+        // One way: its lane on its line, 8 m wide.
+        let one_way = |direction| {
+            Some(RoadLanes {
+                strips: [(0, 8.0), (1, 4.0), (3, 4.0), (3, 5.0)],
+                direction,
+            })
+        };
+        r.lanes = one_way(Some(0));
+        assert_eq!(r.one_way(), Some(true));
+        assert_eq!(r.lane_offsets(), vec![0.0]);
+        assert_eq!(r.lane_strips(), vec![(-4.0, 4.0)]);
+        r.lanes = one_way(Some(1));
+        assert_eq!(r.one_way(), Some(false));
+        r.lanes = one_way(None);
+        assert_eq!(r.one_way(), None);
+        // A direction says nothing of a road with its lane elsewhere, or
+        // with two (0x8223E9D8).
+        r.lanes = Some(RoadLanes {
+            strips: [(3, 5.0), (0, 8.0), (1, 4.0), (3, 5.0)],
+            direction: Some(0),
+        });
+        assert_eq!(r.one_way(), None);
         // A curb: no strips.
         r.lanes = Some(RoadLanes {
             strips: [(3, 5.0); 4],
