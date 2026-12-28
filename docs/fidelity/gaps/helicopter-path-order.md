@@ -45,6 +45,8 @@ the 360's path follower instead and leaves `MoveTo` alone.
 
 | | Original | Level | Ours |
 |---|---|---|---|
+| Made with its pilot aboard | As it wakes, `HelicopterPhysics_Activate` 0x823FDEF0 builds its body and asks nothing of who is aboard | Recovered code for that function; that nothing before it asks is **Inferred** (what queues it was not read for this) | One its pilot is ordered to fly is loaded with them aboard. Any other with someone but the player aboard is still not (`ai_flown`, the port's own rule) |
+| Where it is put | Its body is built (0x821831B0, then the helicopter's own 0x8218BCB8) at the object's own place and turn (0x82185FE0); neither the building nor the reading of the place looks for ground | Recovered code; **Inferred** that waking it waits for no ground (its wake test was not read for this) | One its pilot is ordered to fly: the same, floor or none (`Put::Flown`). Any other of a layer's still waits for a floor within 1.5 m (`AUTHORED_FLOOR`, invented) |
 | The plan | The goal's reader 0x8230EB48 posts goal 7 with a task list at its +0x1C; 0x822DC468 passes the list on. `MindPathMove` needs bit 25 (at the destination), which `Mind_BuildWorldState` 0x822E97F0 never sets, so `HeliMove` always comes before it and `HeliTakeoff` before that when it is not in the air | Recovered code. That the list holds `MindPathMove` alone is **Inferred** (its address was read, not its contents) | The same three legs |
 | Taking off | `HeliTakeoff` 0x822AF2F8: full climb until 10 m over the ground | Recovered code | The port's existing `take_off` |
 | To the start | `HeliMove` 0x822AEF08: flat out round what is in its way, at least `MinAltitude` over the ground there, facing its way when over 3 m off across; done under 2 m | Recovered code | The same |
@@ -119,5 +121,6 @@ JetCon001, up to where the attack helicopter comes in. It should take off if
 it stands on the ground, fly to the path, follow it without stopping at its
 points, and attack only after that. The log should have `flies ... along
 path`, `mission vehicle` with the same number, then `on its path: ToStart` and `Along`, `'s path: Done`, and then the
-attack order. **Not established:** what held the test bot up there. That the helicopter
+attack order. If it starts on the ground far from the player, see that it
+does not fall: the ground there may not be loaded yet. **Not established:** what held the test bot up there. That the helicopter
 never came fits the code above, but no log was read.
