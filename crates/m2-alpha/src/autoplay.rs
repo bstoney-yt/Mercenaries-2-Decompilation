@@ -684,11 +684,17 @@ const OPEN_NEAR: f32 = 250.0;
 /// With the launcher empty, rockets lying within this far (metres) are
 /// fetched, those the layers placed too. Invented.
 const RESTOCK_NEAR: f32 = 150.0;
-/// With things still to blow up, other pickups are fetched only within
-/// this (metres); one she stands over this long (seconds) that doesn't
-/// come with the key is left. Invented.
+/// With things still to blow up, a place to deliver to or something to use
+/// (a tank to hijack), other pickups are fetched only within this (metres);
+/// one she stands over this long (seconds, the walk to it not counted) that
+/// doesn't come with the key is left. Invented.
 const BUSY_NEAR: f32 = 30.0;
 const TAKE_AT: f32 = 10.0;
+/// She keeps to the pickup she is fetching unless another is this much
+/// nearer, metres. Two an equal way off had her change between them every
+/// 7.5 s, each change starting her counts anew, and no hop came for 100 s
+/// (PmcCon001 on the 12-28 nightly). Invented.
+const KEEP_PICKUP_BY: f32 = 2.0;
 /// A vehicle she goes for and hasn't got into in this long (seconds) is
 /// left. Invented.
 const BOARD_FOR: f32 = 90.0;
@@ -1471,6 +1477,8 @@ pub struct Autoplay {
     /// The crate whose pickup she is going for and since when, and those
     /// whose pickups she gave up on.
     taking: Option<((u32, u32), f32)>,
+    /// Seconds she has stood within reach of the pickup she is taking.
+    over_it: f32,
     left_lying: Vec<(u32, u32)>,
     /// Fire as last pressed at the support (it takes presses, not holds),
     /// and the support's step last logged.
@@ -3004,10 +3012,13 @@ impl Autoplay {
             .as_ref()
             .map_or(&none, |w| &w.index.template_db);
         // Places to deliver to count too: OilCon002's last post has 15 minutes
-        // (round 11 went 240 m back for grenades and missed it by 30 s).
-        let destroying = live
+        // (round 11 went 240 m back for grenades and missed it by 30 s). And
+        // what she is to use: PmcCon001's tank to hijack stopped 5 m from her
+        // on the 12-28 nightly, and she went up to 164 m off for dead
+        // soldiers' guns, for four and a half minutes.
+        let busy = live
             .iter()
-            .any(|m| m.kind == "destroy" || m.kind == "deliverable");
+            .any(|m| matches!(m.kind.as_str(), "destroy" | "deliverable" | ACTION_KIND));
         let rockets_out = game.combat.second == Some(Weapon::Rpg)
             && game.combat.launcher_rounds.is_none_or(|r| r.total() == 0)
             && live.iter().any(|m| m.kind == "destroy");
@@ -3039,7 +3050,7 @@ impl Autoplay {
                     // Nor while the scripts wait for her to look at something
                     // (PmcCon001 round r2: the villa's column, which brings
                     // the tank in; she went 190 m off for a dead soldier's gun).
-                    let reach = if destroying || !self.sights.is_empty() {
+                    let reach = if busy || !self.sights.is_empty() {
                         BUSY_NEAR
                     } else {
                         OPEN_NEAR
@@ -3066,7 +3077,14 @@ impl Autoplay {
                             .is_some_and(|w| buried(&w.physics, p.at))
                 })
                 .map(|p| (p.key(), p.at.distance(here)))
-                .min_by(|a, b| a.1.total_cmp(&b.1))
+                .min_by(|a, b| {
+                    // The one she is fetching first ([`KEEP_PICKUP_BY`]).
+                    let far = |&(key, d): &((u32, u32), f32)| {
+                        let hers = matches!(&self.goal, Some(Goal::Take(k)) if *k == key);
+                        if hers { d - KEEP_PICKUP_BY } else { d }
+                    };
+                    far(a).total_cmp(&far(b))
+                })
         {
             return Some((
                 Goal::Take(from),
@@ -3783,6 +3801,7 @@ impl Autoplay {
             Some((k, t)) if k == key => t,
             _ => {
                 self.taking = Some((key, self.clock));
+                self.over_it = 0.0;
                 self.clock
             }
         };
@@ -3811,8 +3830,14 @@ impl Autoplay {
             .map_or(p.at, |pl| pl.character.position);
         let close = (p.at - here).with_y(0.0).length();
         // Over it a while and it never goes (round 16's AllCon002: 45 s
-        // stood 1.2 m from one while the boats went by): left lying.
-        if close <= p.what.reach && self.clock - since > TAKE_AT {
+        // stood 1.2 m from one while the boats went by): left lying. Counted
+        // from where she can take it: counted from setting out, one more than
+        // 10 s' walk off was left the moment she got there, the key never
+        // pressed (PmcCon001 on the 12-28 nightly: 9 of 10 left).
+        if close <= p.what.reach {
+            self.over_it += dt;
+        }
+        if close <= p.what.reach && self.over_it > TAKE_AT {
             eprintln!(
                 "autoplay {:.1} s: the {:#x} at {:.1} doesn't come with the key: left lying",
                 self.clock, key.1, p.at
@@ -9583,6 +9608,130 @@ mod tests {
         assert!(!wanted(&templates, &combat, &p));
         // Nothing of hers takes it: not wanted.
         assert!(!wanted(&Templates::default(), &Combat::default(), &p));
+    }
+
+    /// A weapon she would take up lying at `at`, left by `from`.
+    fn a_launcher(from: u32, at: Vec3) -> crate::flights::Pickup {
+        crate::flights::Pickup {
+            from,
+            what: crate::flights::Leaves {
+                template: 0x8000_0010,
+                reach: 1.0,
+                weapon: Some(Weapon::Rpg),
+                ..Default::default()
+            },
+            at,
+            yaw: 0.0,
+        }
+    }
+
+    /// A game with her on foot on made-up ground, with only her rifle, and
+    /// `pickups` lying about.
+    fn on_foot_among(pickups: Vec<crate::flights::Pickup>) -> Game {
+        let mut backend = m2_render::NullBackend::new();
+        let scene = crate::scene::Scene::new(&mut backend).unwrap();
+        let mut game = Game::new(
+            scene,
+            crate::camera::FlyCamera::looking_at(Vec3::ZERO, Vec3::Z),
+        );
+        let mut p = Player::new(0.0, 0.0, 0.0, None);
+        p.landed = true;
+        game.on_foot = true;
+        game.scene.player = Some(p);
+        game.combat.carbine_only();
+        for p in pickups {
+            game.scene.flights.leave(p);
+        }
+        game
+    }
+
+    fn stand_at(game: &mut Game, at: Vec3) {
+        game.scene.player.as_mut().unwrap().character.position = at;
+    }
+
+    /// PmcCon001 on the 12-28 nightly, on made-up places: with a tank to
+    /// hijack marked beside her she went up to 164 m off for dead soldiers'
+    /// guns. With something to use marked, only what lies close is fetched.
+    /// Bot behaviour, not the game's.
+    #[test]
+    fn a_tank_to_hijack_comes_before_far_pickups() {
+        let goal = |off: f32, marked: bool| {
+            let mut game = on_foot_among(vec![a_launcher(7, Vec3::X * off)]);
+            let tank = Mark {
+                target: 0x51,
+                kind: ACTION_KIND.into(),
+                name: "Made-up tank".into(),
+                at: Vec3::new(0.0, 0.0, 5.0),
+                alive: true,
+                mission: None,
+                secondary: false,
+            };
+            let marks: Vec<Mark> = marked.then_some(tank).into_iter().collect();
+            let mut auto = Autoplay::default();
+            auto.step(&mut game, &marks, &[], &[], 1.0 / 60.0);
+            auto.goal
+        };
+        let took = |g: &Option<Goal>| matches!(g, Some(Goal::Take((7, _))));
+        let far = goal(BUSY_NEAR + 5.0, true);
+        assert!(far.is_some() && !took(&far), "{far:?}");
+        assert!(took(&goal(BUSY_NEAR - 5.0, true)));
+        // Nothing to do meanwhile: fetched from afar, as before.
+        assert!(took(&goal(BUSY_NEAR + 5.0, false)));
+    }
+
+    /// The nightly of 12-28: a pickup more than 10 s' walk off was left
+    /// lying as she got there. She presses the key for it, and leaves it
+    /// only after [`TAKE_AT`] over it. The clock is the steps'.
+    #[test]
+    fn a_pickup_a_long_walk_off_is_still_taken() {
+        const DT: f32 = 1.0 / 60.0;
+        let (at, key) = (Vec3::X * 60.0, (7, 0x8000_0010));
+        let mut game = on_foot_among(vec![a_launcher(7, at)]);
+        let mut auto = Autoplay::default();
+        for _ in 0..(1.5 * TAKE_AT / DT) as usize {
+            auto.take(&mut game, key, DT);
+            auto.clock += DT;
+        }
+        stand_at(&mut game, at);
+        auto.pressed = PRESS_GAP + 1.0;
+        assert!(auto.take(&mut game, key, DT).use_pressed);
+        assert!(auto.left_lying.is_empty());
+        // It never comes: left after a while over it.
+        for _ in 0..((TAKE_AT - 0.5) / DT) as usize {
+            auto.take(&mut game, key, DT);
+            auto.clock += DT;
+        }
+        assert!(auto.left_lying.is_empty());
+        for _ in 0..(1.0 / DT) as usize {
+            auto.take(&mut game, key, DT);
+            auto.clock += DT;
+        }
+        assert!(auto.left_lying.contains(&key));
+    }
+
+    /// The nightly of 12-28: two grenades 5.6 m off, and she went for the
+    /// one and the other by turns for 100 s. She keeps to the one she set
+    /// out for, unless another is clearly nearer.
+    #[test]
+    fn she_keeps_to_the_pickup_she_set_out_for() {
+        let mut game = on_foot_among(vec![
+            a_launcher(7, Vec3::new(5.0, 0.0, 3.0)),
+            a_launcher(8, Vec3::new(5.0, 0.0, -3.0)),
+        ]);
+        let mut auto = Autoplay::default();
+        let mut went = |z: f32| {
+            stand_at(&mut game, Vec3::new(0.0, 0.0, z));
+            auto.step(&mut game, &[], &[], &[], 1.0 / 60.0);
+            match auto.goal {
+                Some(Goal::Take((from, _))) => from,
+                _ => panic!("{:?}", auto.goal),
+            }
+        };
+        assert_eq!(went(0.3), 7);
+        // Swaying either side of the middle, as she did.
+        assert_eq!(went(-0.3), 7);
+        assert_eq!(went(0.3), 7);
+        assert_eq!(went(-3.0), 8);
     }
 
     /// OilCon052 on the 12-28 nightly, on made-up places: driving, she goes
