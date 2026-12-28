@@ -10,6 +10,11 @@ use std::sync::mpsc::channel;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+/// How long a test waits for what must happen. No measure of speed: only a
+/// process that never ends is waited for this long, and a machine drawing
+/// in software may take its time.
+const NEVER: Duration = Duration::from_secs(600);
+
 fn game(args: &[&str], stderr: Stdio) -> Child {
     Command::new(env!("CARGO_BIN_EXE_m2-alpha"))
         .args(args)
@@ -77,7 +82,7 @@ fn a_quit_stuck_in_a_step_ends_and_the_log_names_it() {
     let mut child = game(&["--quit-limit-check", "step"], Stdio::piped());
     let mut stderr = child.stderr.take().unwrap();
     let log = std::thread::spawn(move || std::io::read_to_string(&mut stderr).unwrap());
-    let status = ended(&mut child, Duration::from_secs(30));
+    let status = ended(&mut child, NEVER);
     let log = log.join().unwrap();
     let code = status.expect("the process never ended").code();
     assert_eq!(code, Some(0), "stderr:\n{log}");
@@ -91,7 +96,7 @@ fn a_quit_stuck_in_a_step_ends_and_the_log_names_it() {
 fn a_quit_stuck_with_a_log_that_takes_nothing_ends_too() {
     let (_reader, writer) = full_pipe();
     let mut child = game(&["--quit-limit-check", "step"], writer.into());
-    let status = ended(&mut child, Duration::from_secs(30));
+    let status = ended(&mut child, NEVER);
     assert!(status.is_some(), "the process never ended");
 }
 
@@ -102,7 +107,7 @@ fn a_quit_stuck_with_a_log_that_takes_nothing_ends_too() {
 fn a_log_that_takes_nothing_does_not_keep_the_process() {
     let (_reader, writer) = full_pipe();
     let mut child = game(&["--log-check"], writer.into());
-    let status = ended(&mut child, Duration::from_secs(30));
+    let status = ended(&mut child, NEVER);
     let code = status.expect("the process never ended").code();
     assert_eq!(code, Some(0));
 }
@@ -135,8 +140,8 @@ fn quit_stuck_at(place: &str, read_on: bool) -> Option<(i32, String)> {
         (log, lines)
     });
     // A closed channel: the game ended before its quit.
-    let quitting = quitting.recv_timeout(Duration::from_secs(60));
-    let status = ended(&mut child, Duration::from_secs(30));
+    let quitting = quitting.recv_timeout(NEVER);
+    let status = ended(&mut child, NEVER);
     let (log, _unread) = log.join().unwrap();
     let status = status.unwrap_or_else(|| panic!("{place}: the process never ended:\n{log}"));
     if quitting.is_err() {
@@ -175,6 +180,14 @@ fn a_quit_to_the_menu_stuck_in_unloading_ends_as_a_failure() {
 #[test]
 fn a_quit_to_the_menu_stuck_in_starting_again_ends_as_a_failure() {
     assert_given_up("rebuild", 1, "the new world starting");
+}
+
+/// A slow machine: the renderer takes longer to go than the limit of the
+/// step that is stuck later. It ends by itself, so it must not be what ends
+/// the program.
+#[test]
+fn a_slow_step_before_the_stuck_one_does_not_end_the_program() {
+    assert_given_up("slow", 1, "the new world starting");
 }
 
 /// The log takes nothing from just before the quit: the quit's own line

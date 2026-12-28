@@ -16308,7 +16308,7 @@ impl App {
             return;
         };
         let began = Instant::now();
-        let mut unload = old
+        let unload = old
             .unload
             .take()
             .unwrap_or_else(|| unload::Unload::start("starting again"));
@@ -16319,12 +16319,9 @@ impl App {
         let menus = old.flow.is_some();
         // The world and the GPU go first: a window has one swap chain.
         let window = old.let_go(&unload, |w| w);
-        if *what == Again::FrontEnd {
-            unload.limit(unload::FRONT_END_LIMIT, 1);
-        }
         let dropped = began.elapsed();
         self.once.again(what, menus);
-        let started = unload.run(unload::NEW_WORLD, || self.start(window));
+        let started = unload.run(unload::NEW_WORLD, || self.start(window, Some(&unload)));
         unload.finish();
         match started {
             Ok(state) => {
@@ -16340,11 +16337,18 @@ impl App {
         }
     }
 
-    /// Starts the game in `window`.
+    /// Starts the game in `window`; after another's `unload`, as steps of
+    /// that, each with the time a step may take.
     fn start(
         &mut self,
         (window, display): (Arc<Window>, display::Display),
+        unload: Option<&unload::Unload>,
     ) -> anyhow::Result<Running> {
+        let step = |step| {
+            if let Some(unload) = unload {
+                unload.step(step);
+            }
+        };
         let w = &self.config.window;
         let size = window.inner_size();
         let mut backend =
@@ -16365,6 +16369,7 @@ impl App {
                 w.render_scale
             );
         }
+        step("the new world's scene");
         let mut game = build_scene(
             &mut backend,
             self.install.as_ref(),
@@ -16392,6 +16397,7 @@ impl App {
             game.on_foot = false;
         }
         let focused = window.has_focus();
+        step("the new world's HUD");
         let mut hud = ui::Hud::new();
         hud.game = game_hud(self.install.as_ref(), &self.mode, self.old_hud, &game);
         hud.loading = loading_screen(self.install.as_ref());
@@ -16411,6 +16417,7 @@ impl App {
             None,
             None,
         );
+        step("the new world's sound, scripts and front end");
         let mut running = Running {
             title: format!(
                 "Mercenaries 2 (beta) - {} on {}",
@@ -16560,18 +16567,18 @@ impl App {
 impl Running {
     /// Play is to start again: [`App::start_again`] takes it up at the
     /// window's next event. The unloading is watched from here on, so a
-    /// frame that never ends is seen too. A Quit whose unloading, or the
-    /// start after it, never ends closes the program instead, as a failure,
-    /// so that the launcher says so; its limit is set before `said` goes to
-    /// the log, in case that takes nothing. The frames after the start have
-    /// no limit, nor has loading a save.
+    /// frame that never ends is seen too. A Quit that never gets past a
+    /// step of its unloading, or of the start after it, closes the program
+    /// instead, as a failure, so that the launcher says so; its limit is set
+    /// before `said` goes to the log, in case that takes nothing. The frames
+    /// after the start have no limit, nor has loading a save.
     fn go_again(&mut self, what: Again, said: &str) {
         const FROM: &str = "the last frame";
         let quits = what == Again::FrontEnd;
         self.again = Some(what);
         self.unload.get_or_insert_with(|| {
             if quits {
-                unload::Unload::start_limited(FROM, unload::FRONT_END_LIMIT, 1)
+                unload::Unload::start_limited(FROM, unload::QUIT_LIMIT, 1)
             } else {
                 unload::Unload::start(FROM)
             }
@@ -18373,7 +18380,9 @@ impl ApplicationHandler for App {
             }
             return;
         }
-        let started = self.open_window(event_loop).and_then(|w| self.start(w));
+        let started = self
+            .open_window(event_loop)
+            .and_then(|w| self.start(w, None));
         match started {
             Ok(state) => self.state = Some(state),
             Err(e) => self.fail(event_loop, e),

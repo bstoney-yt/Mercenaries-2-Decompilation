@@ -15,11 +15,13 @@
 //! some places without end (the graphics library waits for the device to be
 //! idle, the renderer for the thread presenting its last frame). So a
 //! player's quit has a limit too, after which the process is ended from
-//! another thread: [`EXIT_LIMIT`] where the program is closing anyway
-//! ([`leave`]), [`FRONT_END_LIMIT`] on the way back to the main menu, for
-//! play's going and again for the start after it. The limit is set before
-//! the quit is even logged. From then on only: a log that takes nothing
-//! stops the game at its next line, whether or not a quit follows.
+//! another thread ([`QUIT_LIMIT`]): where the program is closing anyway
+//! ([`leave`]), and on the way back to the main menu and the start at it.
+//! It is for one step, not for the quit as a whole: on a
+//! slow machine a quit may take as long as it needs while its steps end.
+//! The limit is set before the quit is even logged. From then on only: a
+//! log that takes nothing stops the game at its next line, whether or not a
+//! quit follows.
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -33,15 +35,17 @@ use std::time::{Duration, Instant};
 const PATIENCE: Duration = Duration::from_secs(10);
 const AGAIN: Duration = Duration::from_secs(30);
 
-/// How long the program may take to close once the player has asked it to.
-/// Everything the player keeps is written by then (saves and settings as
-/// they are made), and the system takes back the rest.
-const EXIT_LIMIT: Duration = Duration::from_secs(15);
+/// How long one step of a player's quit may take before the program ends
+/// instead, as it closes or on the way back to the main menu (the start at
+/// it too). Far longer than the slowest whole unloading of play that ended
+/// (7.4 s), the 92 s the hung one was watched for, and the 22 s the renderer
+/// alone took to go, by itself, on a software driver (Microsoft Basic Render
+/// Driver, debug build). Everything the player keeps is written by then
+/// (saves and settings as they are made).
+pub const QUIT_LIMIT: Duration = Duration::from_secs(180);
 
-/// How long play may take to go on the way back to the main menu, and then
-/// the start at it, before the program ends instead: far longer than the slowest that ended
-/// (7.4 s) and the 92 s the hung one was watched for.
-pub const FRONT_END_LIMIT: Duration = Duration::from_secs(180);
+/// How often a limit looks at the step under way.
+const LOOK: Duration = Duration::from_millis(250);
 
 /// How long the last words may take to reach the log: more than
 /// [`crate::errlog::finish`] gives a stalled one.
@@ -53,13 +57,17 @@ type Say = Arc<dyn Fn(String) + Send + Sync>;
 /// The step under way and when it began.
 type Now = Arc<Mutex<(&'static str, Instant)>>;
 
+/// What a limit's time is read from: the system's clock, or a test's.
+type Clock = Arc<dyn Fn() -> Instant + Send + Sync>;
+
 /// An unloading under way. Dropped, its watchdog ends and its limit is off.
 pub struct Unload {
     now: Now,
+    clock: Clock,
     say: Say,
     began: Instant,
     /// Never sent on: closed, the limit is off.
-    limit: Option<Sender<()>>,
+    _limit: Option<Sender<()>>,
     /// Never sent on: the watchdog ends as it closes.
     _watched: Sender<()>,
 }
@@ -77,10 +85,10 @@ impl Unload {
     }
 
     /// As [`start`](Self::start), the process ending with `code` if this
-    /// still stands `after` from now.
+    /// is still in the same step `after` from that step's beginning.
     pub fn start_limited(step: &'static str, after: Duration, code: i32) -> Self {
-        let limit = Some((checked(after), end_with(code)));
-        Self::start_with(step, to_log(), PATIENCE, AGAIN, limit)
+        let end: End = Box::new(move || m2_sys::process::end_now(code));
+        Self::start_with(step, to_log(), PATIENCE, AGAIN, Some((after, end)))
     }
 
     fn start_with(
@@ -90,10 +98,21 @@ impl Unload {
         again: Duration,
         limit: Option<(Duration, End)>,
     ) -> Self {
-        let began = Instant::now();
+        Self::start_by(Arc::new(Instant::now), step, say, patience, again, limit)
+    }
+
+    fn start_by(
+        clock: Clock,
+        step: &'static str,
+        say: Say,
+        patience: Duration,
+        again: Duration,
+        limit: Option<(Duration, End)>,
+    ) -> Self {
+        let began = clock();
         let now: Now = Arc::new(Mutex::new((step, began)));
         // Before the first word: a log that takes nothing holds it up.
-        let limit = limit.and_then(|(after, end)| limit_to(after, &now, &say, end));
+        let limit = limit.and_then(|(after, end)| limit_to(after, &now, &clock, &say, end));
         let (watched, done) = channel();
         say(format!("unload: {step}"));
         let (theirs, heard) = (now.clone(), say.clone());
@@ -105,31 +124,33 @@ impl Unload {
         }
         Self {
             now,
+            clock,
             say,
             began,
-            limit,
+            _limit: limit,
             _watched: watched,
         }
     }
 
-    /// Sets the limit anew, in place of the one there was.
-    pub fn limit(&mut self, after: Duration, code: i32) {
-        self.limit = limit_to(checked(after), &self.now, &self.say, end_with(code));
-    }
-
     /// The step under way is over and `step` begins. Said before it runs,
-    /// so the log's last line names a step that never ends.
+    /// so the log's last line names a step that never ends. The limit
+    /// counts anew from here.
     pub fn step(&self, step: &'static str) {
         let (last, since) = std::mem::replace(
             &mut *self.now.lock().unwrap_or_else(|e| e.into_inner()),
-            (step, Instant::now()),
+            (step, (self.clock)()),
         );
         (self.say)(format!(
             "unload: {step} ({last} took {:.1?})",
             since.elapsed()
         ));
-        if CHECK.get().is_some_and(|c| c.stuck_at == Some(step)) {
-            stand_still();
+        if let Some(check) = CHECK.get() {
+            if check.slow_at == Some(step) {
+                std::thread::sleep(CHECK_SLOW);
+            }
+            if check.stuck_at == Some(step) {
+                stand_still();
+            }
         }
     }
 
@@ -158,33 +179,38 @@ fn to_log() -> Say {
 /// What ends the process, or tells a test it would have.
 type End = Box<dyn FnOnce() + Send>;
 
-fn end_with(code: i32) -> End {
-    Box::new(move || m2_sys::process::end_now(code))
-}
-
-/// Calls `end` on a thread of its own `after` from now, the step under way
-/// said first, unless what it returns is dropped before.
-fn limit_to(after: Duration, now: &Now, say: &Say, end: End) -> Option<Sender<()>> {
+/// Calls `end` on a thread of its own once one step has taken `after`, the
+/// step said first, unless what it returns is dropped before.
+fn limit_to(after: Duration, now: &Now, clock: &Clock, say: &Say, end: End) -> Option<Sender<()>> {
     let (running, done) = channel();
-    let (now, heard) = (now.clone(), say.clone());
+    let (now, clock, heard) = (now.clone(), clock.clone(), say.clone());
     let spawned = std::thread::Builder::new()
         .name("quit limit".into())
         .spawn(move || {
-            if done.recv_timeout(after) != Err(RecvTimeoutError::Timeout)
-                || STAYING.load(Ordering::SeqCst)
-            {
+            let (step, spent, limit) = loop {
+                let (step, since) = *now.lock().unwrap_or_else(|e| e.into_inner());
+                let spent = clock().saturating_duration_since(since);
+                let limit = checked(step, after);
+                let left = limit.saturating_sub(spent);
+                if left.is_zero() {
+                    break (step, spent, limit);
+                }
+                if done.recv_timeout(left.min(LOOK)) != Err(RecvTimeoutError::Timeout) {
+                    return;
+                }
+            };
+            if STAYING.load(Ordering::SeqCst) {
                 return;
             }
             // Said on another thread again: the log may be what is stuck.
             let (saying, said) = channel::<()>();
             let words = std::thread::Builder::new().spawn(move || {
                 let _saying = saying;
-                let (step, since) = *now.lock().unwrap_or_else(|e| e.into_inner());
                 heard(format!(
                     "unload: GIVEN UP at \"{step}\" after {:.1} s in it, its limit {:.1} s; \
                      the program ends here",
-                    since.elapsed().as_secs_f32(),
-                    after.as_secs_f32(),
+                    spent.as_secs_f32(),
+                    limit.as_secs_f32(),
                 ));
                 crate::errlog::finish();
             });
@@ -209,10 +235,11 @@ fn leaving() -> MutexGuard<'static, Option<Unload>> {
     LEAVING.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// The player quits the program: whatever its closing gets stuck in, the
-/// process ends within [`EXIT_LIMIT`]. Asked again, the first stands.
+/// The player quits the program: whatever step its closing gets stuck in,
+/// the process ends [`QUIT_LIMIT`] after that step began. Asked again, the
+/// first stands.
 pub fn leave() {
-    leaving().get_or_insert_with(|| Unload::start_limited("the last frame", EXIT_LIMIT, 0));
+    leaving().get_or_insert_with(|| Unload::start_limited("the last frame", QUIT_LIMIT, 0));
 }
 
 /// The closing under way, to say its steps; one without a limit if nobody
@@ -263,6 +290,9 @@ pub enum Stuck {
     Menu,
     /// On the way to the front end, as the game starts again.
     Rebuild,
+    /// As [`Rebuild`](Self::Rebuild), after a renderer that is slow to go
+    /// but does.
+    Slow,
     /// Closing the program, the log taking nothing.
     LogExit,
     /// On the way to the front end, the log taking nothing.
@@ -278,6 +308,7 @@ impl Stuck {
             "exit" => Self::Exit,
             "menu" => Self::Menu,
             "rebuild" => Self::Rebuild,
+            "slow" => Self::Slow,
             "log-exit" => Self::LogExit,
             "log-menu" => Self::LogMenu,
             "end" => Self::End,
@@ -287,21 +318,40 @@ impl Stuck {
 
     /// The quit goes to the front end rather than closing the program.
     pub fn to_menu(self) -> bool {
-        matches!(self, Self::Menu | Self::Rebuild | Self::LogMenu)
+        matches!(
+            self,
+            Self::Menu | Self::Rebuild | Self::Slow | Self::LogMenu
+        )
     }
 }
 
-/// What a check changes of every limit and step.
+/// A check's limit where it gets stuck, and in every other step: that step
+/// ends by itself, however slow the machine, so no limit may meet it (the
+/// test gives up on the process long before).
+const CHECK_SHORT: Duration = Duration::from_secs(2);
+const CHECK_FAR: Duration = Duration::from_secs(3600);
+
+/// How long [`Stuck::Slow`]'s slow step takes at least: past the short
+/// limit.
+const CHECK_SLOW: Duration = Duration::from_secs(4);
+
+/// What a check changes of the steps and their limits.
 struct Check {
-    limit: Duration,
     stuck_at: Option<&'static str>,
+    slow_at: Option<&'static str>,
+    /// The log is what gets stuck, so any step may be the one.
+    stuck_log: bool,
 }
 
 static CHECK: OnceLock<Check> = OnceLock::new();
 
-/// `limit`, or a check's shorter one.
-fn checked(limit: Duration) -> Duration {
-    CHECK.get().map_or(limit, |c| c.limit)
+/// The limit of `step`: `limit`, or a check's.
+fn checked(step: &str, limit: Duration) -> Duration {
+    match CHECK.get() {
+        None => limit,
+        Some(c) if c.stuck_log || c.stuck_at == Some(step) => CHECK_SHORT,
+        Some(_) => CHECK_FAR,
+    }
 }
 
 fn stand_still() -> ! {
@@ -314,16 +364,16 @@ fn stand_still() -> ! {
 /// the whole check.
 pub fn check(stuck: Stuck) {
     const STEP: &str = "a step that never ends";
-    // The end's hang is past the limit: it must not be what ends it.
-    let seconds = if stuck == Stuck::End { 600 } else { 5 };
+    const RENDERER: &str = "the renderer";
     let _ = CHECK.set(Check {
-        limit: Duration::from_secs(seconds),
         stuck_at: match stuck {
             Stuck::Step => Some(STEP),
-            Stuck::Exit | Stuck::Menu => Some("the renderer"),
-            Stuck::Rebuild => Some(NEW_WORLD),
+            Stuck::Exit | Stuck::Menu => Some(RENDERER),
+            Stuck::Rebuild | Stuck::Slow => Some(NEW_WORLD),
             Stuck::LogExit | Stuck::LogMenu | Stuck::End => None,
         },
+        slow_at: (stuck == Stuck::Slow).then_some(RENDERER),
+        stuck_log: matches!(stuck, Stuck::LogExit | Stuck::LogMenu),
     });
     if stuck == Stuck::Step {
         leave();
@@ -361,7 +411,7 @@ pub fn before_checked_quit(stuck: Stuck) {
     }
 }
 
-/// The step in which the game starts again after play has gone.
+/// The first step of the game's start after play has gone.
 pub const NEW_WORLD: &str = "the new world starting";
 
 /// The watchdog: says which step is stuck, until the unloading ends.
@@ -471,6 +521,54 @@ mod tests {
         });
         let said = lines.lock().unwrap();
         assert!(said[2].contains("GIVEN UP at \"the renderer\""), "{said:?}");
+    }
+
+    /// The limit is a step's, not the quit's: three steps of 9 s each, by a
+    /// clock of the test's own, stay under a limit of 10 s, and the third
+    /// ends the program only once it has taken 10 s itself.
+    #[test]
+    fn a_slow_quit_whose_steps_each_end_in_time_is_not_ended() {
+        use std::sync::atomic::AtomicU64;
+        let (say, lines) = heard();
+        let seconds = Arc::new(AtomicU64::new(0));
+        let looks = Arc::new(AtomicU64::new(0));
+        let (time, looked, base) = (seconds.clone(), looks.clone(), Instant::now());
+        let clock: Clock = Arc::new(move || {
+            let now = base + Duration::from_secs(time.load(Ordering::SeqCst));
+            looked.fetch_add(1, Ordering::SeqCst);
+            now
+        });
+        let (ends, ended) = channel();
+        let end: End = Box::new(move || ends.send(()).unwrap());
+        let long = Duration::from_secs(600);
+        let limit = Some((Duration::from_secs(10), end));
+        let u = Unload::start_by(clock, "the first", say, long, long, limit);
+        // The limit has looked at the time as it is now, and gone on.
+        let looked_at = |step: &str| {
+            let from = looks.load(Ordering::SeqCst);
+            let until = Instant::now() + Duration::from_secs(60);
+            while looks.load(Ordering::SeqCst) < from + 2 {
+                assert!(ended.try_recv().is_err(), "ended in {step}");
+                assert!(Instant::now() < until, "the limit stopped looking");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        };
+        for next in ["the second", "the third"] {
+            seconds.fetch_add(9, Ordering::SeqCst);
+            looked_at("a step of 9 s");
+            u.step(next);
+            looked_at(next);
+        }
+        seconds.fetch_add(9, Ordering::SeqCst);
+        looked_at("the third, 9 s in");
+        seconds.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(ended.recv_timeout(Duration::from_secs(60)), Ok(()));
+        let said = lines.lock().unwrap();
+        let last = said.last().unwrap();
+        assert!(
+            last.contains("GIVEN UP at \"the third\" after 10.0 s"),
+            "{said:?}"
+        );
     }
 
     /// The first line blocks for good, as it does when standard error is a

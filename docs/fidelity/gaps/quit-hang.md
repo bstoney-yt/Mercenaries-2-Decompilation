@@ -8,8 +8,10 @@ stuck quit now ends the program instead of standing for ever.**
    0x82210480), recovered code. Its Enter shows the loading movie and unloads
    (inferred, [game-flow.md](../game-flow.md)). One of its waits has a limit
    (traced): its third step goes on without the loading movie after 2.0 s
-   (0x820C77A4) on the state's clock. The other steps' waits were not
-   traced. Whether it ever ends the program instead: Unknown.
+   (0x820C77A4) on the state's clock. Its second, fourth and fifth steps
+   wait too, the fifth for the resource manager's counts to reach zero, with
+   no time limit in that function (recovered code). The later steps' waits
+   were not traced. Whether it ever ends the program instead: Unknown.
 2. **Ours**: no such state. `App::start_again` (`main.rs`) drops all of play
    on the main thread in one go, then builds it again in the same window.
    Nothing is drawn meanwhile, so the last frame (the pause menu) stays up
@@ -72,15 +74,22 @@ stuck quit now ends the program instead of standing for ever.**
      Linux: it is a fault of its own.
    - Closing the program (the front end's Exit, the window's close button,
      Quit without a front end) is said step by step too; it was not logged
-     at all. After 15 s the process is ended from another thread, the log
-     naming the step (`GIVEN UP at`), with exit code 0.
+     at all. Once one step has taken 180 s the process is ended from another
+     thread, the log naming the step (`GIVEN UP at`), with exit code 0.
    - Closed in time, the process ends itself once the log is out
      (`unload::end_if_closed`) and no longer returns from `main`: no exit
      handler or library clean-up can hold it.
-   - Quit to the front end: after 180 s of unloading, or 180 s of starting
-     again after it, the program ends the same way with exit code 1, so the
-     launcher says it stopped. The 180 s are not evidence that a longer one
-     never ends.
+   - Quit to the front end: once one step of the unloading, or of starting
+     again after it (four steps), has taken 180 s, the program ends the same
+     way with exit code 1, so the launcher says it stopped. The 180 s are not
+     evidence that a longer one never ends.
+   - The limits are a step's, not the whole quit's, so that a slow machine is
+     not closed while its quit goes on step by step. At first they were 15 s
+     for all of closing and 180 s each for all of unloading and all of
+     starting again. Drawing in software (Microsoft Basic Render Driver,
+     DX12, debug build, no game files) the renderer's step alone took 22.2 s
+     on the development PC, then ended by itself: 15 s would have cut it off.
+     On GitHub's machine it passed the 5 s the test had set.
    - Each limit is set before the quit's own line goes to the log.
 
    **Still without a limit**: the front end's first frames after a Quit (a
@@ -90,24 +99,29 @@ stuck quit now ends the program instead of standing for ever.**
 7. **Verification** (Windows): `tests/quit_ends.rs` runs the program
    (`--quit-limit-check`). Without game files it opens the game's own window,
    quits by the same code as the menus, and gets stuck where told: as the
-   renderer goes (closing, and to the front end), as the game starts again,
-   with a log that takes nothing (both ways), and in an exit handler. With
-   the matching piece of the change taken out, the process never ended in
-   each. The menus' own buttons were not pressed.
-   `unload.rs`'s tests (a stuck step is named, a quick one is not; the renderer, HUD renderer and sound made and let go five times in
-   one process). They use no game files, window or island, and do not
-   reproduce the hang. `--quit-check` now quits four times (it was two); it
+   renderer goes (closing, and to the front end), as the game starts again
+   (also after a renderer slower than the limit of the stuck step), with a
+   log that takes nothing (both ways), and in an exit handler. The check's
+   limit is short only where it gets stuck, so the machine's speed does not
+   matter. With the matching piece of the first change taken out, the process
+   never ended in each. The menus' own buttons were not pressed.
+   `unload.rs`'s tests: a stuck step is named, a quick one is not; a quit
+   whose steps each end in time is not ended, however long it is in all; the
+   renderer, HUD renderer and sound are made and let go five times in one
+   process. They use no game files, window or island, and do not reproduce
+   the hang. `--quit-check` now quits four times (it was two); it
    needs the game's files and was not run.
    **Play check**: start a game and quit to the menu four times in one run,
    at least once after an hour of play, then Exit from the front end. If a
-   Quit stands still, wait up to 6 minutes: the program must end by itself. Keep
-   the log's `unload:` lines, above all `STUCK?` and `GIVEN UP`.
+   Quit stands still, wait up to 6 minutes: the program must end by itself.
+   Keep the log's `unload:` lines, above all `STUCK?` and `GIVEN UP`.
 8. **Risk**: the parts drop in the order they did before, except that the
    island goes just ahead of the rest of the game. A slow but healthy step
    over 10 s is reported as `STUCK?` too.
    Drivers and libraries no longer get their clean-up at the process's end
-   (all graphics and sound are let go before it). A quit that would have
-   ended after its limit is cut short: when closing,
+   (all graphics and sound are let go before it). A step that would have
+   ended after its limit is still cut short, on a machine slow enough: nothing
+   tells it from one that never ends. When closing,
    only the clean-up is lost (saves and settings are written as they are
    made); on the way to the front end, the program closes instead of
    showing it. Linux was not built or run.
