@@ -119,9 +119,9 @@ game's states in [game-flow.md](game-flow.md).
   (0x82321D40), which the scripts call as the PDA opens, calls the sending
   (0x82260278) too, so an opened map does not wait for the step. The
   minimap draws the trail as well (0x82388DC0). The points are the road route's ([road-routes.md](road-routes.md)).
-  Open: why 35 and 40; the trail's colour, width and place among the
-  minimap's layers (the port's are **invented**: orange, a paved road's
-  width, over the zones and under the blips).
+  Open: why 35 and 40; the trail's colour and width (the
+  port's are **invented**: orange, a paved road's width). **Inferred:** it
+  lies over the minimap's movie and under the blips ([gaps/minimap-layers.md](gaps/minimap-layers.md)).
 - Traced: **partner tags** (`Hud_AddPartnerTag` 0x823772A0). A partner's
   tag is placed **2 m above** their position, and when they are more than
   **50 m away** (on the ground plane) it shows the distance in whole

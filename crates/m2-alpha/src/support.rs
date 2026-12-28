@@ -399,8 +399,12 @@ pub struct Call {
     pub use_pressed: bool,
     /// Fire held.
     pub fire: bool,
-    /// Steering the view with the keys: right and up the screen, -1 to 1.
+    /// Her left stick or walk keys: right and up the screen, -1 to 1. It
+    /// steers the view; a fresh push shuts an open menu ([`menu_shuts`]).
     pub steer: Vec2,
+    /// Reload or melee freshly pressed (the pad's X and B): of no use to
+    /// an open menu, which shuts on them.
+    pub other: bool,
     /// A weapon taken up: the call is put away.
     pub select: bool,
     /// She was hurt: the satellite's view is called off (a tutorial line
@@ -497,6 +501,52 @@ pub fn left_by_menu(intent: Intent) -> Intent {
         },
         ..Intent::default()
     }
+}
+
+/// What of `intent` the laser designator in her hands leaves her: her
+/// walk, jump and look, and the aim. Fire is the laser's.
+pub fn left_by_laser(intent: Intent) -> Intent {
+    Intent {
+        movement: intent.movement,
+        sprint: intent.sprint,
+        walk: intent.walk,
+        jump: intent.jump,
+        look: intent.look,
+        look_stick: intent.look_stick,
+        trigger: Trigger {
+            aim: intent.trigger.aim,
+            ..Trigger::default()
+        },
+        ..Intent::default()
+    }
+}
+
+/// Which halves of the left stick's two ways are pressed (left, right,
+/// down, up): past half way over.
+///
+/// From the 360 code: `PadInput_Update` (0x8225D188) sets a half's bit
+/// while its byte is over 0x80 of 255, and its fresh-press word for the one
+/// frame the bit comes on.
+fn stick_halves(stick: Vec2) -> [bool; 4] {
+    [stick.x < -0.5, stick.x > 0.5, stick.y < -0.5, stick.y > 0.5]
+}
+
+/// Whether the press shuts an open menu: one the menu's layer claims and
+/// the menu has no use for. `was` and `now` are the stick's halves last
+/// tick and this ([`stick_halves`]), `other` a fresh reload or melee.
+///
+/// From the 360 code: while the menu is open its layer (vtable 0x820ECAA0)
+/// hands the scripts every fresh press in its mask, bits 1 to 12 and 20, by
+/// its number (0x82444B50). From the scripts (the support menu module's
+/// input handler): the d-pad's up and down move the line, its left and
+/// right do nothing, A or the right trigger uses the item, and any other
+/// press shuts the menu: X, Y, B and the left stick's halves. It has no
+/// time limit of its own.
+///
+/// Not the same here: Y is the use key, which the port has as a second
+/// confirm, so it uses the item.
+fn menu_shuts(was: [bool; 4], now: [bool; 4], other: bool) -> bool {
+    other || was.iter().zip(now).any(|(&was, now)| now && !was)
 }
 
 /// What the HUD shows of the timing wheel.
@@ -604,7 +654,9 @@ pub struct Support {
     /// Bombs on their way, and final strikes to come: where, seconds left.
     inbound: Vec<(Vec2, f32)>,
     finals: Vec<(Vec2, f32)>,
-    /// Fire was held last tick: a press is fire going down.
+    /// Fire was held last tick, or counts as held
+    /// ([`controls_withheld`](Self::controls_withheld)): a press is fire
+    /// going down.
     fire_was: bool,
     /// The camera's shake ([`m2_engine::camera_shake`]), and the bombs
     /// that landed since it last stepped (where, to start their shakes).
@@ -632,8 +684,9 @@ pub struct Support {
     ///
     /// [`stock`]: Self::stock
     pub selected: usize,
-    /// The way the menu was steered last tick (-1 down, 0, 1 up).
-    steered: i8,
+    /// The left stick's halves pressed last tick ([`stick_halves`]), or
+    /// counted so ([`controls_withheld`](Self::controls_withheld)).
+    stick_was: [bool; 4],
     /// An item of [`stock`](Self::stock) she chose in the menu, for the
     /// scripts to call in.
     pub call_in: Option<String>,
@@ -936,6 +989,20 @@ impl Support {
             if needle(turned).and_then(|n| sector(n.1)).is_some_and(|i| !hit[i]))
     }
 
+    /// Something else had her controls this tick: whatever she holds down
+    /// as they come back counts as held since before, so only what she lets
+    /// go and pushes again is a press.
+    ///
+    /// From the 360 code: a press is a bit up last frame and down this one
+    /// in the pad's own words (`PadInput_Update` 0x8225D188), whichever
+    /// layer has the pad. The port can't see all of the pad meanwhile (a
+    /// dialog box reads it apart), so a press in the very tick the controls
+    /// come back is missed (invented).
+    pub fn controls_withheld(&mut self) {
+        self.fire_was = true;
+        self.stick_was = [true; 4];
+    }
+
     /// One tick of `dt` seconds with her at `her`.
     pub fn step(&mut self, call: Call, her: Vec3, dt: f32) {
         self.beam = None;
@@ -949,22 +1016,22 @@ impl Support {
         let here = Vec2::new(her.x, her.z);
         self.here = her;
         // The support keys, up and down: either opens the menu, then moves
-        // its line; a weapon taken up puts it away.
+        // its line; a weapon taken up puts it away (invented: the 360's
+        // menu leaves the weapon switch to her and stays open).
         let support = call.menu || call.menu_down;
         let back = support || call.select;
-        // The menu's line moves once for each push up or down.
-        let way = match call.steer.y {
-            y if y > 0.5 => 1,
-            y if y < -0.5 => -1,
-            _ => 0,
-        };
-        let pushed = (way != self.steered).then_some(way).filter(|&w| w != 0);
-        self.steered = way;
+        // The menu's line moves once for each press up or down.
         let pushed = match (call.menu, call.menu_down) {
             (true, false) => Some(1),
             (false, true) => Some(-1),
-            _ => pushed,
+            _ => None,
         };
+        // Of presses in one tick the menu's script reads the lowest number:
+        // the d-pad's, then the buttons and the stick, then the trigger.
+        let stick = stick_halves(call.steer);
+        let shuts = !support && menu_shuts(self.stick_was, stick, call.other);
+        self.stick_was = stick;
+        let uses = call.use_pressed || (fired && !support && !shuts);
         // The PDA opens and shuts with its key while no call is under way;
         // while it is open the call's keys do nothing.
         if call.pda && self.phase == Phase::Idle {
@@ -986,7 +1053,7 @@ impl Support {
             Phase::Idle if support && !call.no_menu && !self.entries().is_empty() => Phase::Menu,
             Phase::Idle => Phase::Idle,
             Phase::Menu if call.select => Phase::Idle,
-            Phase::Menu if call.use_pressed => match self.chosen() {
+            Phase::Menu if uses => match self.chosen() {
                 Some(Entry::Own(_)) => Phase::Holding { left: EQUIP_TIME },
                 // The scripts call it in, and hand her its designator.
                 Some(Entry::Stocked(s)) => {
@@ -995,6 +1062,9 @@ impl Support {
                 }
                 None => Phase::Idle,
             },
+            // Its last item taken back shuts it (the scripts' `RemoveItem`
+            // and `RemoveAll`).
+            Phase::Menu if shuts || self.entries().is_empty() => Phase::Idle,
             Phase::Menu => {
                 let n = self.entries().len().max(1);
                 self.selected = match pushed {
@@ -2001,6 +2071,23 @@ mod tests {
         assert_eq!(s.chosen(), None);
     }
 
+    /// The last item taken back shuts an open menu, as the scripts' own does
+    /// when it is left with none; one of several leaves it open.
+    #[test]
+    fn a_menu_left_with_no_items_shuts() {
+        let mut s = Support {
+            phase: Phase::Menu,
+            ..Support::default()
+        };
+        s.set_stock(vec![stocked("a", "Smoke"), stocked("b", "Smoke")]);
+        s.set_stock(vec![stocked("b", "Smoke")]);
+        s.step(Call::default(), Vec3::ZERO, DT);
+        assert_eq!(s.phase, Phase::Menu);
+        s.set_stock(Vec::new());
+        s.step(Call::default(), Vec3::ZERO, DT);
+        assert_eq!(s.phase, Phase::Idle);
+    }
+
     /// The Satellite Guided Bomb alone is the game's own box's to show,
     /// whatever its name in the player's language; with anything else, the
     /// list has it too.
@@ -2059,14 +2146,9 @@ mod tests {
         assert_eq!(s.hud(0.0).item.map(|i| i.0).as_deref(), Some("Support"));
         step(&mut s, menu, her, &mut posts);
         assert_eq!(s.phase, Phase::Menu);
-        // Down twice, letting go between: the cluster bomb.
+        // Down twice: the cluster bomb.
         for _ in 0..2 {
-            let down = Call {
-                steer: Vec2::new(0.0, -1.0),
-                ..Call::default()
-            };
-            step(&mut s, down, her, &mut posts);
-            step(&mut s, Call::default(), her, &mut posts);
+            step(&mut s, menu_down, her, &mut posts);
         }
         assert_eq!(s.hud(0.0).item.map(|i| i.0).as_deref(), Some("clusterbomb"));
         let pick = Call {
@@ -2078,11 +2160,7 @@ mod tests {
         assert_eq!(s.phase, Phase::Idle);
         // Up from the top goes round to the bottom.
         step(&mut s, menu, her, &mut posts);
-        let up = Call {
-            steer: Vec2::new(0.0, 1.0),
-            ..Call::default()
-        };
-        step(&mut s, up, her, &mut posts);
+        step(&mut s, menu, her, &mut posts);
         assert_eq!(s.selected, 1);
     }
 

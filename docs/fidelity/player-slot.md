@@ -143,6 +143,9 @@ The menu's mask holds bits 1 to 12 and 20: the four face buttons (5 to 8;
 on-foot layer under it. So with the menu open the use key starts no hijack
 and takes no context action (2026-12-17, `--menu-use-check`).
 
+What the menu's script does with each press (walking off shuts it, fire uses
+the item): [support-menu-holds-her.md](gaps/support-menu-holds-her.md).
+
 Inside the PMC, `Player.SetInPmc` (0x8233FE28, slot +0x453) takes A, X and
 B from the on-foot mask (0x82443A20) but leaves the d-pad, so `Enter` is
 still posted. From the scripts: `MrxHq.GlobalEnter` (every HQ) puts the

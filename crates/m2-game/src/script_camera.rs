@@ -33,17 +33,20 @@
 //!
 //! A bone's or hardpoint's place comes from the game, which poses the
 //! models ([`ScriptCamera::bones`]): the eye and a look point stand at it,
-//! and "along" looks down its z axis (inferred: the axis the 360 takes
-//! from its matrix isn't traced). Where eye and look are the same node
-//! and "along" is off, it looks down that axis too (invented: from a point
-//! to itself there is no direction).
+//! and "along" looks against its z axis (from the 360 code: 0x824c77e8
+//! negates the third axis of the node `Hardpoint_Find` 0x8241e3d0 gave),
+//! where an object without the bone is looked along the way it faces, its
+//! +z (0x82855fb8). Where eye and look are the same node and "along" is
+//! off, it looks against that axis too (invented: from a point to itself
+//! there is no direction).
 //!
 //! From the scripts, read in a mission log, the HQ briefings put eye and
 //! look on one node: OilCon021's intercom scene on the set's `hp_camera_a`
 //! and `hp_camera_b` in turn; OilCon002's cinematic on the player's
 //! `Bone_Attach_Root`, the bone the cinematic state's camera is made on
 //! ([`CINEMATIC_BONE`]), and its menu on the set's `hp_menu_camera`. That
-//! the clip held on her moves her bone to frame the shot is inferred.
+//! the clip held on her moves her bone to frame the shot is shown by the
+//! clips' data (docs/fidelity/gaps/hq-briefing-camera-axis-and-root.md).
 //!
 //! Stand-ins (inferred) for a bone the game has not told: it stands at its
 //! object's place, and "along" looks the way the object faces. A look at
@@ -114,7 +117,8 @@ pub struct Anchor {
     pub point: Vec3,
 }
 
-/// Where a bone stands in the world, and the way its z axis points.
+/// Where a bone stands in the world, and the way a camera on it looks:
+/// against its z axis (0x824c77e8).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BoneAt {
     pub position: Vec3,
