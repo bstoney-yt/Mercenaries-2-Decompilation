@@ -637,8 +637,14 @@ mod tests {
 
     #[test]
     fn a_quit_done_in_time_ends_nothing() {
-        let after = Duration::from_millis(200);
-        let (u, ended) = limited(heard().0, after);
+        // Time stands still, so the quit is in time however slow the machine.
+        let began = Instant::now();
+        let clock: Clock = Arc::new(move || began);
+        let (ends, ended) = channel();
+        let end: End = Box::new(move || ends.send(()).unwrap());
+        let long = Duration::from_secs(60);
+        let limit = Some((Duration::from_millis(200), end));
+        let u = Unload::start_by(clock, "the first", heard().0, long, long, limit);
         u.finish();
         // The limit's thread went, and what would have ended it with it.
         let gone = Err(RecvTimeoutError::Disconnected);
