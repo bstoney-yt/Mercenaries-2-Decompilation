@@ -113,8 +113,10 @@ const SPEED_FADE: f32 = 12.0;
 const MESSAGE_TIME: f32 = 6.0;
 /// The scripts' vehicles are loaded within this far of the player, metres
 /// (invented), or as far as they are awake if that is farther
-/// ([`wanted_at`]), and at most this many in play at once (wrecks and those
-/// they removed don't count).
+/// ([`wanted_at`]). At most this many (invented) within that reach at once,
+/// wrecks and those they removed not counted; one farther off loads only
+/// while fewer than this many are in play near and far ([`may_load`]), so
+/// with far ones out first there can be more in all.
 const VEHICLE_REACH: f32 = 300.0;
 const MAX_VEHICLES: usize = 24;
 /// The scripts put vehicles they don't need yet far under the island
@@ -7766,11 +7768,7 @@ impl Fleet {
         {
             let w = mission.world().borrow();
             let vehicles = game.scene.vehicles.iter().filter_map(|v| v.guid);
-            game.traffic.sleep(
-                vehicles
-                    .filter(|g| w.objects.get(g).is_some_and(|o| !*o.awake))
-                    .collect(),
-            );
+            game.traffic.sleep(asleep_of(&w, vehicles));
         }
         let now = mission.now();
         self.landing.retain(|_, until| *until > now);
@@ -7947,24 +7945,29 @@ fn may_load_as_vehicle(guid: u32, o: &m2_game::api::Object) -> bool {
 /// to be loaded: within [`VEHICLE_REACH`], or on the level inside its
 /// `wake` radius. From the 360 code: an object is awake inside 1.2 x its
 /// `HibernationControl` `Distance` (`HibGrid_TestCellSlots` 0x8285B030;
-/// OilCon002's armoured trucks have 425 m, so 510).
+/// OilCon002's armoured trucks have 425 m, so 510). One put away under the
+/// island ([`HIDDEN_BELOW`]) is not, however near on the level.
 fn wanted_at(at: Vec3, near: Vec3, wake: f32) -> Option<f32> {
     let d = at.distance(near);
     let flat = (at - near).with_y(0.0).length();
-    (d <= VEHICLE_REACH || flat < wake).then_some(d)
+    (d <= VEHICLE_REACH || (at.y > HIDDEN_BELOW && flat < wake)).then_some(d)
 }
 
 /// How many of the vehicles wanted at `distances` (nearest first) may load,
 /// with `live` in play within [`VEHICLE_REACH`] and `all` counting those
-/// awake beyond it too.
+/// awake beyond it too. The nearer ones go by `live` alone: those far off
+/// never keep one from loading.
 fn may_load(distances: &[f32], live: usize, all: usize) -> usize {
     let near = distances.iter().filter(|d| **d <= VEHICLE_REACH).count();
-    if near < distances.len() {
-        let nearer = near.min(MAX_VEHICLES.saturating_sub(live));
-        nearer.max(distances.len().min(MAX_VEHICLES.saturating_sub(all)))
-    } else {
-        near.min(MAX_VEHICLES.saturating_sub(live))
-    }
+    let nearer = near.min(MAX_VEHICLES.saturating_sub(live));
+    nearer.max(distances.len().min(MAX_VEHICLES.saturating_sub(all)))
+}
+
+/// Those of `vehicles` asleep in the scripts' world `w`.
+fn asleep_of(w: &m2_game::api::ScriptWorld, vehicles: impl Iterator<Item = u32>) -> HashSet<u32> {
+    vehicles
+        .filter(|g| w.objects.get(g).is_some_and(|o| !*o.awake))
+        .collect()
 }
 
 /// How many of the loaded vehicles at `positions` count against
@@ -15760,13 +15763,28 @@ mod tests {
         // One that sleeps sooner is still loaded within the reach.
         let near = |m: f32| wanted_at(Vec3::X * m, Vec3::ZERO, 120.0).is_some();
         assert!(near(250.0) && !near(315.0));
+        // One put away under the island is not, right below her or not.
+        let hidden = |x: f32| wanted_at(Vec3::new(x, -40_000.0, 0.0), Vec3::ZERO, 510.0);
+        assert!(hidden(0.0).is_none() && hidden(315.0).is_none());
+    }
+
+    #[test]
+    fn the_scripts_sleeping_vehicles_are_told_to_the_traffic() {
+        let mut w = m2_game::api::ScriptWorld::default();
+        for g in [1, 2] {
+            w.insert(g, m2_game::api::Object::new("A Truck", [0.0; 3]));
+        }
+        *w.objects.get_mut(&1).unwrap().awake = false;
+        *w.objects.get_mut(&2).unwrap().awake = true;
+        assert_eq!(asleep_of(&w, [1, 2, 3].into_iter()), [1].into());
     }
 
     #[test]
     fn far_vehicles_never_keep_a_near_one_from_loading() {
         // Nothing out: all of them.
         assert_eq!(may_load(&[10.0, 400.0, 500.0], 0, 0), 3);
-        // As many far ones out as may be: the near one alone.
+        // As many far ones out as may be: the near one alone, one more in
+        // all than that.
         assert_eq!(may_load(&[10.0, 400.0], 0, MAX_VEHICLES), 1);
         assert_eq!(may_load(&[400.0], 0, MAX_VEHICLES), 0);
         // The most near her out already: none.

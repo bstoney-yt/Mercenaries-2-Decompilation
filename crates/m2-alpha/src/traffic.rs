@@ -122,6 +122,10 @@ pub struct Traffic {
     /// The placed vehicles whose driver the scripts have given orders: off
     /// their patrol.
     scripted: HashSet<u32>,
+    /// Those of [`scripted`](Self::scripted) that have driven their patrol:
+    /// to be parked unless a move of the scripts' drives them this tick
+    /// ([`park_ordered`](Self::park_ordered)).
+    to_park: Vec<VehicleId>,
     /// The scripts' vehicles asleep to them ([`sleep`](Self::sleep)).
     sleeping: HashSet<u32>,
     /// The scripts' vehicles whose order has been logged: whether each then
@@ -582,6 +586,23 @@ impl Traffic {
         )
     }
 
+    /// Parks the vehicles the scripts' orders took off their patrol, once
+    /// the scripts' own moves ([`crate::paths`]) have had their turn: one a
+    /// move drove this tick is left to it. Parked first, its front wheels
+    /// would go straight each tick and the move could hardly turn it
+    /// ([`Physics::driven_now`]).
+    pub fn park_ordered(&mut self, physics: &mut Physics) {
+        for id in std::mem::take(&mut self.to_park) {
+            if !physics.driven_now(id) {
+                let parked = VehicleControls {
+                    parked: true,
+                    ..VehicleControls::default()
+                };
+                drive_ai(physics, id, parked);
+            }
+        }
+    }
+
     /// Drives the traffic that has a path; `driven` is the vehicle the
     /// player is in.
     pub fn drive(
@@ -592,6 +613,7 @@ impl Traffic {
         assaults: &crate::pursuers::Assaults,
         dt: f32,
     ) {
+        self.to_park.clear();
         for (i, v) in vehicles.iter().enumerate() {
             let (Some(entity), Some(id)) = (v.spot.map(|(e, _, _)| e).or(v.guid), v.id) else {
                 continue;
@@ -624,14 +646,10 @@ impl Traffic {
                     continue;
                 }
                 // The scripts' now: it parks, unless a move of theirs
-                // drives it after this ([`crate::paths`]).
+                // drives it after this ([`Self::park_ordered`]).
                 if self.scripted.contains(&v.guid.unwrap_or(entity)) {
                     if self.bodies.get(&entity) == Some(&id) {
-                        let parked = VehicleControls {
-                            parked: true,
-                            ..VehicleControls::default()
-                        };
-                        drive_ai(physics, id, parked);
+                        self.to_park.push(id);
                     }
                     continue;
                 }
@@ -1785,7 +1803,7 @@ pub(crate) mod tests {
                 &crate::pursuers::Assaults::default(),
                 TICK,
             );
-            crate::game::clear_undriven(physics, &[id]);
+            crate::game::settle_undriven(physics, traffic, &[id]);
         }
         flat(at(physics) - from).length()
     }
@@ -1839,6 +1857,33 @@ pub(crate) mod tests {
         assert!(at.x > 40.0, "after 15 s at {at:.1}");
     }
 
+    // One that has driven its patrol and is then sent round a corner by the
+    // scripts gets round it too: it isn't parked before its move drives it.
+    #[test]
+    fn a_truck_sent_off_its_patrol_gets_round_a_corner() {
+        let (mut t, mut p, v) = truck_on_patrol(7, &["seat_driver"]);
+        assert!(goes(&mut t, &mut p, &v, None, 3.0) > 5.0);
+        let id = v[0].id.unwrap();
+        let at = |p: &Physics| p.vehicle_transform(id).unwrap().w_axis.truncate();
+        let z = at(&p).z + 15.0;
+        let to = vec![Vec3::new(0.0, 0.0, z), Vec3::new(90.0, 0.0, z)];
+        let mut paths = crate::paths::PathMoves::default();
+        let mode = m2_game::path_order::PathMode::Oneway;
+        paths.start(7, 1, to.clone(), to, mode, Some(0.2), 0.0);
+        t.take_orders(7);
+        let mut wide = 0.0f32;
+        for _ in 0..(15.0 / TICK) as u32 {
+            p.step(TICK);
+            let none = crate::pursuers::Assaults::default();
+            t.drive(&mut p, &v, None, &none, TICK);
+            paths.drive(&mut p, &v, None, &|_| Vec::new(), TICK);
+            crate::game::settle_undriven(&mut p, &mut t, &[id]);
+            wide = wide.max(at(&p).z - z);
+        }
+        assert!(wide < 12.0, "ran {wide:.1} m past the corner");
+        assert!(at(&p).x > 40.0, "after 15 s at {:.1}", at(&p));
+    }
+
     // Asleep to the scripts a truck on its patrol is one to hold; awake, or
     // off its patrol, or with none, it is not.
     #[test]
@@ -1855,6 +1900,25 @@ pub(crate) mod tests {
         t.release(&[7]);
         t.patrols.clear();
         assert!(!t.asleep(&v[0]));
+    }
+
+    // The game holds a truck on its patrol still while it is asleep, and
+    // lets it go on once awake.
+    #[test]
+    fn a_truck_asleep_is_held_and_goes_on_awake() {
+        let (mut t, mut p, v) = truck_on_patrol(7, &["seat_driver"]);
+        let id = v[0].id.unwrap();
+        let run = |t: &mut Traffic, p: &mut Physics| {
+            crate::game::hold_far(p, t, &v[0], id, Vec3::ZERO, 1000.0);
+            goes(t, p, &v, None, 3.0)
+        };
+        assert!(run(&mut t, &mut p) > 5.0);
+        t.sleep([7].into());
+        assert!(run(&mut t, &mut p) < 0.01);
+        assert!(p.vehicle_held(id));
+        t.sleep(HashSet::new());
+        assert!(run(&mut t, &mut p) > 5.0);
+        assert!(!p.vehicle_held(id));
     }
 
     // A truck on its patrol told by the scripts to stop, sent somewhere, or
@@ -1898,11 +1962,11 @@ pub(crate) mod tests {
             let mut run = |p: &mut Physics, seconds: f32| {
                 let from = at(p);
                 for _ in 0..(seconds / TICK) as u32 {
-                    p.drive(id, VehicleControls::default());
+                    p.step(TICK);
                     let none = crate::pursuers::Assaults::default();
                     t.drive(p, &v, None, &none, TICK);
                     paths.drive(p, &v, None, &|_| Vec::new(), TICK);
-                    p.step(TICK);
+                    crate::game::settle_undriven(p, &mut t, &[id]);
                 }
                 flat(at(p) - from).length()
             };

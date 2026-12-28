@@ -154,7 +154,8 @@ of the port, neither in the patrol itself:
    inside 1.2 times its `Distance` (Recovered code: 0x8285B030,
    [hibernation.md](../hibernation.md)), for these 510 m. Now a scripts'
    vehicle is loaded as far as it is awake, and within 300 m as before
-   (`m2-alpha` `mission.rs` `wanted_at`).
+   (`m2-alpha` `mission.rs` `wanted_at`). One the scripts keep far under the
+   island is still not.
 2. **AI cars could hardly steer.** Each tick the game cleared the inputs of
    every vehicle but the hero's, then had the AI drivers drive. Each clearing
    put the front wheels straight, so they only ever got one tick's swing over:
@@ -162,7 +163,10 @@ of the port, neither in the patrol itself:
    nearly square 7 m from where it stands. In the original a car keeps each
    input until the next message for it (Recovered code: 0x82189AC8), and the
    message that clears them (0x6C5F1491) comes as a driver leaves. Now only a
-   vehicle nobody drove that tick is cleared (`game.rs` `clear_undriven`).
+   vehicle nobody drove that tick is cleared (`game.rs` `clear_undriven`). A
+   truck the scripts took off its patrol was parked each tick before their
+   move drove it, with the same effect; now only if no move drove it
+   (`traffic.rs` `park_ordered`).
 
 That truck 2 then stopped against something across the street is **inferred**:
 no run's log was read. A stand-in truck (made-up body, flat empty ground) on
@@ -178,8 +182,10 @@ It goes at about 26 km/h now, the original at 27.4. That is not a measurement
 of the port's trucks: the comparison has to be run again.
 
 **Asleep, they stand.** Past 1.2 times its `Distance` and 7 m the original
-puts an object to sleep (0x82259B78). A truck on its own patrol now stops where
-it is then and goes on when the hero is near again (`traffic.rs` `asleep`).
+puts an object to sleep (Recovered code: 0x82259B78). A truck on its own patrol
+now stops where it is then (`traffic.rs` `asleep`). **Inferred:** awake again it
+goes on along its path from there. Where the original's patrol takes up again
+is not traced or compared.
 Target04 gets that far after about 44 s. Other vehicles are left as they were:
 those still drive on.
 
@@ -190,8 +196,13 @@ after the last delivery (line 1585), and neither gives the trucks an order.
 **Reach.** Both faults are wider than this contract. The steering one held for
 every car the layers, scripts, armies and road traffic drive (not a pursuit's
 cars, which were never cleared), and it also kept their gearboxes out of
-reverse. The port's own: at most 24 scripts' vehicles are in play, and those
-past 300 m never keep a nearer one from loading.
+reverse.
+
+**How many (invented).** At most 24 scripts' vehicles are in play within 300 m,
+as before; those farther off never counted. One farther off now loads only
+while fewer than 24 are in play near and far together. Far ones never keep a
+nearer one from loading, so there can be more than 24 in all: say 24 far
+ones loaded first, then 24 near ones.
 
 ## Check without playing
 
@@ -278,9 +289,15 @@ Whether the parked trucks are why is not known.
 - `an_ai_drivers_steering_builds_up_and_an_empty_cars_is_cleared` (`m2-alpha`
   `game.rs`)
 - `a_vehicle_awake_past_the_reach_is_loaded`,
-  `far_vehicles_never_keep_a_near_one_from_loading` (`m2-alpha` `mission.rs`)
+  `far_vehicles_never_keep_a_near_one_from_loading`,
+  `the_scripts_sleeping_vehicles_are_told_to_the_traffic` (`m2-alpha`
+  `mission.rs`)
+- `a_truck_sent_off_its_patrol_gets_round_a_corner`,
+  `a_truck_asleep_is_held_and_goes_on_awake` (`m2-alpha` `traffic.rs`)
 
 All use made-up data. Before: the truck with a patrol goes 0 m in 10 s.
 Now: over 50 m. With the old order of clearing and driving, the truck at the
-corner runs 40.6 m on; now under 20 m. No test covers the order inside the
-game's own tick: the tests call the same functions in that order.
+corner runs 40.6 m on; now under 20 m. No test runs the game's own tick, which
+needs an install: the tests call the functions it calls, in its order. That it
+calls them (the clearing after the drivers, the hold, the list of those asleep)
+is checked by reading only.
