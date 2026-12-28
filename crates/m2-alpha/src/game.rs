@@ -2244,11 +2244,8 @@ impl Game {
                         });
                         let mut rig = ChaseRig::of(&v.spec);
                         if let Some((t, (_, base_pitch))) = camera {
-                            rig.car = None;
-                            rig.heli = None;
-                            rig.tank = false;
                             let (low, high) = t.pitch_up();
-                            rig.pitch_range = (low + base_pitch, high + base_pitch);
+                            rig = rig.turret_seat(&v.spec, (low + base_pitch, high + base_pitch));
                         }
                         let velocity = physics.vehicle_velocity(id);
                         let tank = crate::player::ChaseDrive::of(&intent, self.camera_drive);

@@ -131,8 +131,13 @@ mod tests {
         // The camera's numbers are made up for the test.
         let mut spec = crate::npc::tests::tank(VehicleTuning {
             camera: camera.then_some(TankCamera {
-                distance: 11.5,
-                height: 3.0,
+                rig: m2_engine::pad_camera::TankRig {
+                    distance: 11.5,
+                    scale: (1.0, 1.0),
+                    focus: [0.0, 3.0, 0.0],
+                    focus_rise: 0.0,
+                },
+                driver: true,
                 pitch: -0.15,
                 pitch_range: (-0.4, 0.45),
                 look: None,
