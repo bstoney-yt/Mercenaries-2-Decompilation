@@ -5124,7 +5124,6 @@ impl MissionLink {
             // there for good.
             game.combat.fanfare_waiting = (self.failed || self.completed.is_some())
                 && waiting_fanfare(mission.lua()).is_some();
-            mission.set_player_reserve(GRENADE, game.combat.grenades);
             // Called on foot, on land, as the support menu is.
             let on_land = game.on_foot
                 && game.scene.player.as_ref().is_some_and(|p| {
@@ -5250,9 +5249,7 @@ impl MissionLink {
             };
             self.counts.flown += flown;
             self.counts.burst += burst;
-            mission.set_player_reserve("C4", game.combat.charges);
-            let spare = game.combat.rifle_rounds.stored;
-            mission.set_player_reserve(CARBINE, spare.div_ceil(combat::RIFLE_CLIP));
+            mission.set_player_weapons(&game.combat.held_weapons());
             crate::spans::time("scripts: look", || look(game, mission, &mut self.sighted));
             // The score's action level, from those hostile and aware of
             // her, grouped as the 360 does by the seat they are in: the
@@ -5591,25 +5588,8 @@ impl MissionLink {
                              start at 0 until the scripts give them a reserve (the explosives \
                              box shows 0 till then)"
                         );
-                        // The first weapon named is the gun in the
-                        // rifle's place (the first contract's `Carbine`,
-                        // PmcCon001's `Assault Rifle`), as its template
-                        // says; else the carbine.
-                        let gun = weapons
-                            .first()
-                            .and_then(|w| game.scene.arms()?.named(w))
-                            .map(|spec| game.combat.stock(spec));
-                        match gun {
-                            Some(rifle) => {
-                                eprintln!(
-                                    "mission: her gun is the {} ({} a clip)",
-                                    rifle.name, rifle.clip
-                                );
-                                game.combat.scripted_gun(rifle);
-                            }
-                            None => game.combat.carbine_only(),
-                        }
-                        game.combat.carry_thrown(weapons.iter().map(String::as_str));
+                        let arms = game.scene.arms();
+                        game.combat.scripted_weapons(arms, weapons);
                         game.combat.scripted_loadout = true;
                     }
                     Command::Reserve {
@@ -5623,6 +5603,8 @@ impl MissionLink {
                             game.combat.grenades = (*rounds).min(combat::MAX_GRENADES);
                         } else if weapon.eq_ignore_ascii_case("C4") {
                             game.combat.charges = *rounds;
+                        } else if weapon.eq_ignore_ascii_case("Proximity Mine") {
+                            game.combat.mines = *rounds;
                         } else if let Some(s) = game
                             .combat
                             .smoke
@@ -14863,6 +14845,78 @@ mod tests {
             panic!("the scripts run");
         };
         assert!(mission.world().borrow().objects[&m2_game::mission::PLAYER].alive);
+    }
+
+    /// What `MrxPlayer` does with her weapons: its save keeps each one's
+    /// template and reserve, its load hands them back, and fills each
+    /// weapon's reserve once it is awake.
+    const KEEPS_HER_WEAPONS: &str = r#"
+        local her = Player.GetCharacter(1)
+        Scripts['%'].GenerateSaveData = function()
+            local kept = {}
+            for i, w in ipairs(Human.Inventory.GetAllWeapons(her, true)) do
+                kept[i] = { Object.GetParent(w), Weapon.GetReserveAmmo(w) }
+            end
+            return { tEquipment = kept }
+        end
+        Scripts['%'].LoadSingleton = function(saved)
+            local list = {}
+            for i, e in ipairs(saved.tEquipment) do list[i] = e[1] end
+            Human.Inventory.SetAllWeapons(her, list)
+            for i, w in ipairs(Human.Inventory.GetAllWeapons(her)) do
+                Weapon.SetReserveAmmo(w, saved.tEquipment[i][2])
+            end
+        end
+    "#;
+
+    /// A Retry gives her back the weapons she had as the contract started:
+    /// her own rifle and launcher, which no script had handed her, and
+    /// what she throws. She got an empty loadout (bot night 2026-12-28:
+    /// 30 rounds, no rockets, no grenades on every second and third try).
+    #[test]
+    fn a_retry_gives_her_back_the_weapons_she_started_with() {
+        use crate::combat::{Rounds, Weapon, tests::thrown_weapon};
+        let mut game = test_game();
+        game.combat.set_thrown(
+            thrown_weapon(20, "Grenade", 9, 1),
+            Some(thrown_weapon(30, "C4", 5, 2)),
+            None,
+        );
+        game.combat.rifle_rounds = Rounds::of(240, 30);
+        (game.combat.grenades, game.combat.charges) = (4, 3);
+        let mut link = linked(&mut game, false);
+        let super::State::Running(mission) = &mut link.state else {
+            panic!("the scripts run");
+        };
+        let bootstrap = format!("{:08x}", m2_game::mission::BOOTSTRAP);
+        mission
+            .run(&KEEPS_HER_WEAPONS.replace('%', &bootstrap), "weapons")
+            .unwrap();
+        for _ in 0..2 {
+            link.tick(&mut game, 0.1);
+        }
+        let super::State::Running(mission) = &mut link.state else {
+            panic!("the scripts run");
+        };
+        mission.keep_retry().unwrap();
+        // She spends most of it, and dies.
+        game.combat.rifle_rounds = Rounds::of(12, 30);
+        game.combat.launcher_rounds = Some(Rounds::default());
+        (game.combat.grenades, game.combat.charges) = (0, 0);
+        die(&mut link, &mut game);
+        link.answer_fanfare(1, true);
+        for _ in 0..3 {
+            link.tick(&mut game, 0.1);
+        }
+        let c = &game.combat;
+        assert_eq!(c.rifle_rounds, Rounds::of(240, 30));
+        assert_eq!(c.second, Some(Weapon::Rpg));
+        assert_eq!(
+            c.launcher_rounds,
+            Some(Rounds::of(1 + crate::combat::RPG_SPARE, 1))
+        );
+        assert_eq!((c.grenades, c.charges), (4, 3));
+        assert_eq!(c.weapon, Weapon::Rifle, "the rifle is in hand");
     }
 
     /// #1639: the scripts' `Player.ClearGPS` reaches the game, which the
