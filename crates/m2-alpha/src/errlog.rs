@@ -9,9 +9,10 @@
 //! So when standard error is not a console, [`start`] puts a pipe in its
 //! place and a thread writes what comes through to the file, as much at
 //! a time as has gathered. [`finish`] puts the file back and waits for
-//! the rest to be written; a panic does the same before the process
-//! ends (`keep_crash_reports`). A process killed from outside loses what
-//! was still in the pipe (4 KB at most).
+//! the rest to be written, but not for a log that takes nothing any more
+//! ([`STALLED`]); a panic does the same before the process ends
+//! (`keep_crash_reports`). A process killed from outside loses what was
+//! still in the pipe (4 KB at most).
 //!
 //! A windowed build (`--features windowed`, no console) started from a
 //! shortcut or Explorer has no standard error at all; then [`start`]
@@ -24,15 +25,25 @@
 //! Invented: nothing here is the original game's.
 
 use std::io::{Read, Write};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::time::Duration;
 
 /// The log a windowed build writes when started without one.
 #[cfg(windows)]
 const LOG_FILE: &str = "last-run.log";
 
-/// Copies `from` to `to` until `from` ends, each read's worth in one
-/// write.
+/// How long [`finish`] waits while the log takes nothing before it leaves
+/// the rest unwritten: a standard error that is a pipe nobody reads, or a
+/// file on a share that is gone, blocks a write for good, and the game's
+/// end with it. The slowest line measured (above) took 68 ms.
 #[cfg_attr(not(windows), allow(dead_code))]
-fn pump(mut from: impl Read, mut to: impl Write) {
+const STALLED: Duration = Duration::from_secs(5);
+
+/// Copies `from` to `to` until `from` ends, each read's worth in one
+/// write, counted in `written`.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn pump(mut from: impl Read, mut to: impl Write, written: &AtomicU64) {
     let mut buffer = vec![0u8; 1 << 16];
     loop {
         match from.read(&mut buffer) {
@@ -40,24 +51,45 @@ fn pump(mut from: impl Read, mut to: impl Write) {
             Ok(n) => {
                 // A log that can't be written is lost; the game goes on.
                 let _ = to.write_all(&buffer[..n]);
+                written.fetch_add(1, Ordering::Relaxed);
             }
         }
     }
     let _ = to.flush();
 }
 
+/// Waits for the log thread, which holds the other end of `ending`, for as
+/// long as it goes on writing; false once it has written nothing for
+/// `stalled`.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn written_out(ending: &Receiver<()>, written: &AtomicU64, stalled: Duration) -> bool {
+    let mut last = written.load(Ordering::Relaxed);
+    while ending.recv_timeout(stalled) == Err(RecvTimeoutError::Timeout) {
+        let now = written.load(Ordering::Relaxed);
+        if now == last {
+            return false;
+        }
+        last = now;
+    }
+    true
+}
+
 #[cfg(windows)]
 mod piped {
     use std::io::IsTerminal;
     use std::os::windows::io::{AsHandle, OwnedHandle};
-    use std::sync::Mutex;
+    use std::sync::atomic::AtomicU64;
+    use std::sync::mpsc::{Receiver, channel};
+    use std::sync::{Arc, Mutex};
 
     /// The pipe's writing end (the standard error while this stands), the
-    /// file it stood in for, and the thread writing to that.
+    /// file it stood in for, and the thread writing to that: how many
+    /// writes it has made, and what closes as it ends.
     struct Piped {
         writer: OwnedHandle,
         original: OwnedHandle,
-        thread: std::thread::JoinHandle<()>,
+        written: Arc<AtomicU64>,
+        ending: Receiver<()>,
     }
 
     static PIPED: Mutex<Option<Piped>> = Mutex::new(None);
@@ -91,9 +123,15 @@ mod piped {
         let sink = std::fs::File::from(original.try_clone()?);
         let (reader, writer) = std::io::pipe()?;
         let writer = OwnedHandle::from(writer);
-        let thread = std::thread::Builder::new()
+        let written = Arc::new(AtomicU64::new(0));
+        let theirs = written.clone();
+        let (ends, ending) = channel();
+        std::thread::Builder::new()
             .name("log".into())
-            .spawn(move || super::pump(reader, sink))?;
+            .spawn(move || {
+                let _ends: std::sync::mpsc::Sender<()> = ends;
+                super::pump(reader, sink, &theirs);
+            })?;
         m2_sys::stdio::set_stderr(&writer)?;
         // Without a console the standard output is missing too: what the
         // game prints goes to the same log.
@@ -103,7 +141,8 @@ mod piped {
         *piped = Some(Piped {
             writer,
             original,
-            thread,
+            written,
+            ending,
         });
         Ok(())
     }
@@ -119,7 +158,9 @@ mod piped {
         }
         // The pipe's only writing end: the thread reads to its end.
         drop(p.writer);
-        let _ = p.thread.join();
+        // Nothing is said when it gives up: standard error is the log that
+        // takes nothing.
+        super::written_out(&p.ending, &p.written, super::STALLED);
     }
 }
 
@@ -141,7 +182,8 @@ pub fn own_file() -> Option<std::path::PathBuf> {
     None
 }
 
-/// Writes out what is left of the log and puts standard error back.
+/// Writes out what is left of the log and puts standard error back,
+/// giving up on a log that takes nothing for [`STALLED`].
 /// Safe to call twice, or without [`start`].
 pub fn finish() {
     #[cfg(windows)]
@@ -200,8 +242,32 @@ mod tests {
             .flat_map(|i| format!("line {i}\n").into_bytes())
             .collect();
         let mut out = Vec::new();
-        pump(Trickle(&text), &mut out);
+        let written = AtomicU64::new(0);
+        pump(Trickle(&text), &mut out, &written);
         assert_eq!(out, text);
+        assert_eq!(written.into_inner(), text.len().div_ceil(7) as u64);
+    }
+
+    #[test]
+    fn a_log_still_being_written_is_waited_for_and_a_stalled_one_is_not() {
+        let ms = Duration::from_millis;
+        // A write every 100 ms, eight of them: longer in all than the
+        // 400 ms without one that would be a stall.
+        let written = std::sync::Arc::new(AtomicU64::new(0));
+        let theirs = written.clone();
+        let (ends, ending) = std::sync::mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            let _ends = ends;
+            for _ in 0..8 {
+                std::thread::sleep(ms(100));
+                theirs.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+        assert!(written_out(&ending, &written, ms(400)));
+        assert_eq!(written.load(Ordering::Relaxed), 8);
+        // A thread that never writes nor ends.
+        let (_ends, ending) = std::sync::mpsc::channel::<()>();
+        assert!(!written_out(&ending, &written, ms(50)));
     }
 
     #[test]
