@@ -1428,6 +1428,7 @@ impl Game {
 
     /// One fixed tick with `intent` for the player (ignored while flying).
     pub fn step(&mut self, intent: Intent, dt: f32) {
+        self.forget_reused();
         self.save_icon = (self.save_icon - dt).max(0.0);
         if let Some(p) = self.scene.player.as_mut() {
             p.keep_lens(self.lens.0, self.lens.1);
@@ -2802,7 +2803,8 @@ impl Game {
                     dt,
                 );
                 for i in dropped {
-                    if let Some(id) = self.scene.vehicles[i].id.take() {
+                    if let Some(id) = pursuit_drops(&mut self.scene.vehicles[i], driven == Some(i))
+                    {
                         world.physics.remove_vehicle(id);
                     }
                 }
@@ -2841,7 +2843,8 @@ impl Game {
                     dt,
                 );
                 for i in dropped {
-                    if let Some(id) = self.scene.vehicles[i].id.take() {
+                    if let Some(id) = pursuit_drops(&mut self.scene.vehicles[i], driven == Some(i))
+                    {
                         world.physics.remove_vehicle(id);
                     }
                 }
@@ -5113,6 +5116,20 @@ impl Game {
                 get_out(&world.physics, &self.scene.vehicles[i], seat, p);
                 self.ride = None;
             }
+        }
+    }
+
+    /// Forgets what is kept by index of the vehicles whose slot another
+    /// has taken ([`Scene::take_reused`]): a new car is not sunk, nor
+    /// smokes, because the last one did.
+    fn forget_reused(&mut self) {
+        for i in self.scene.take_reused() {
+            self.in_water.remove(&i);
+            self.sunk.remove(&i);
+            self.beds_told.remove(&i);
+            self.last_vehicle = self.last_vehicle.filter(|&l| l != i);
+            self.disguise_shots = self.disguise_shots.filter(|s| s.0 != i);
+            self.combat.forget_vehicle(i);
         }
     }
 
@@ -7996,6 +8013,22 @@ fn box_under_water(physics: &Physics, (lo, hi): (Vec3, Vec3), at: Mat4) -> f32 {
         m2_engine::durability::submerged_share(bottom, top, level)
     } else {
         0.0
+    }
+}
+
+/// Takes away a vehicle the pursuit drops (off its leash: to the removal
+/// queue, `Pursuer_CheckRange` 0x82236588; the port drops its wrecks
+/// too). One the pursuit sent is gone for good, as each has an entity of
+/// its own; one a soldier took is the layers' or the scripts', so keeps
+/// its entry, and so does one she sits in (`hers`). Returns its body.
+fn pursuit_drops(v: &mut ParkedVehicle, hers: bool) -> Option<m2_engine::VehicleId> {
+    let sent = v.guid.is_none()
+        && v.spot
+            .is_some_and(|(e, _, _)| e >= crate::pursuers::FIRST_ENTITY);
+    if sent && !hers {
+        v.leave()
+    } else {
+        v.id.take()
     }
 }
 
@@ -11373,6 +11406,43 @@ mod tests {
             velocity: Vec3::ZERO,
         };
         game.pursuers.send(kind, "Vza", "x".into(), arrival)
+    }
+
+    /// A pursuit's car that is dropped leaves its slot; one a soldier took
+    /// from the layers keeps its entry, and so does one she sits in.
+    #[test]
+    fn a_pursuits_dropped_car_leaves_its_slot() {
+        use crate::scene::tests::parked;
+        let sent = crate::pursuers::FIRST_ENTITY + 1;
+        let after = |spot, guid, hers| {
+            let mut v = parked(spot, guid);
+            super::pursuit_drops(&mut v, hers);
+            v.gone
+        };
+        assert!(after(Some(sent), None, false));
+        assert!(!after(Some(sent), None, true));
+        assert!(!after(Some(0x77), None, false));
+        assert!(!after(Some(0x77), Some(0x77), false));
+    }
+
+    /// The car that takes a slot is not sunk, nor a wreck smoking, because
+    /// the one before it was.
+    #[test]
+    fn a_reused_slot_forgets_its_last_vehicle() {
+        let mut game = game_with_people_put_out(&[], Vec3::ZERO);
+        game.scene.vehicles = vec![crate::scene::tests::parked(None, Some(7))];
+        game.sunk.insert(0);
+        game.in_water.insert(0, 1.0);
+        game.last_vehicle = Some(0);
+        game.combat.turret_motion.entry(0).or_default();
+        game.forget_reused();
+        assert!(game.vehicle_in_water(0), "still the same one");
+        game.scene.vehicles[0].leave();
+        game.scene
+            .fill_slot_for_test(crate::scene::tests::parked(None, Some(8)));
+        game.forget_reused();
+        assert!(!game.vehicle_in_water(0) && game.last_vehicle.is_none());
+        assert!(game.combat.turret_motion.is_empty());
     }
 
     /// A pursuit's car she takes and leaves is steered by its AI as it was

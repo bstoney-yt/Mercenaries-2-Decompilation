@@ -1994,6 +1994,9 @@ pub struct Scene {
     /// Per vehicle, its model's quality band and level
     /// ([`Scene::hibernate_vehicles`]).
     vehicle_level: Vec<VehicleLevel>,
+    /// Slots given to another vehicle since
+    /// [`take_reused`](Self::take_reused).
+    reused: Vec<usize>,
     /// `M2_KEEP_VEHICLE_MODELS` set: no vehicle's model is ever let go
     /// (the old behaviour, for measuring against).
     keep_vehicle_models: bool,
@@ -2148,11 +2151,27 @@ pub struct ParkedVehicle {
     /// Whether its wreck has thrown its chunks ([`Chunk`]); a vehicle
     /// loaded wrecked never does.
     pub debris_thrown: bool,
-    /// Taken away with its layer: an empty slot, never put up again.
+    /// Taken away for good ([`leave`](Self::leave)): an empty slot, never
+    /// put up again, for the next vehicle that loads.
     pub gone: bool,
 }
 
 impl ParkedVehicle {
+    /// Takes it away for good: its layer went, the scripts removed it, or
+    /// the traffic or the pursuit that sent it let it go. Its slot stays
+    /// (the scene's vehicles are kept by index), but nothing finds, places
+    /// or reports it again; its model's buffers go at the next look
+    /// ([`Scene::hibernate_vehicles`]) and the next vehicle that loads
+    /// takes the slot. Returns its body, to take out of the physics.
+    pub fn leave(&mut self) -> Option<VehicleId> {
+        self.guid = None;
+        self.spot = None;
+        self.gone = true;
+        self.crew.clear();
+        self.loose.clear();
+        self.id.take()
+    }
+
     /// Makes the layers' vehicle the scripts' object `g`, as the scripts'
     /// own would be ([`Loaded::MissionVehicle`]): their guid on it, their
     /// crew in it where the scripts' layers seat one, and a ruin's wreck if
@@ -3201,6 +3220,7 @@ impl Scene {
             woken: Vec::new(),
             vehicle_sleep: Vec::new(),
             vehicle_level: Vec::new(),
+            reused: Vec::new(),
             keep_vehicle_models: std::env::var_os("M2_KEEP_VEHICLE_MODELS").is_some(),
             chunks: Vec::new(),
             chunk_models: HashMap::new(),
@@ -4062,6 +4082,13 @@ impl Scene {
         if self.keep_vehicle_models {
             return Ok(());
         }
+        // One gone for good holds nothing: without a place it was passed
+        // over below, and kept its buffers.
+        for v in self.vehicles.iter_mut().filter(|v| v.gone) {
+            if !v.model.is_unloaded() {
+                v.model.unload(backend, &mut self.materials)?;
+            }
+        }
         let Some(world) = &self.world else {
             return Ok(());
         };
@@ -4072,6 +4099,9 @@ impl Scene {
             .resize(self.vehicles.len(), VehicleLevel::default());
         let (mut sleep, mut wake, mut relevel) = (Vec::new(), Vec::new(), Vec::new());
         for (i, v) in self.vehicles.iter().enumerate() {
+            if v.gone {
+                continue;
+            }
             if m2_engine::osprey::is_osprey(v.spec.model)
                 || v.guid.is_some_and(|g| hung.contains(&g))
             {
@@ -4142,6 +4172,47 @@ impl Scene {
             self.load_vehicle_model(i, self.vehicles[i].model.hash, level);
         }
         Ok(())
+    }
+
+    /// Puts `vehicle` in slot `i`, or in the first empty one, or adds it.
+    /// What the scene knew of the slot's last vehicle goes with it.
+    fn put_vehicle(
+        &mut self,
+        backend: &mut dyn RenderBackend,
+        slot: Option<usize>,
+        vehicle: ParkedVehicle,
+    ) -> anyhow::Result<()> {
+        let hers = self.player.as_ref().and_then(|p| p.driving);
+        let empty = || (0..self.vehicles.len()).find(|&i| self.vehicles[i].gone && hers != Some(i));
+        let Some(i) = slot.or_else(empty) else {
+            self.vehicles.push(vehicle);
+            return Ok(());
+        };
+        // The one it replaces gives back its buffers and its holds on
+        // materials: dropped, they stayed for good.
+        let old = std::mem::replace(&mut self.vehicles[i], vehicle);
+        self.vehicle_wakes.remove(&i);
+        if let Some(s) = self.vehicle_sleep.get_mut(i) {
+            *s = (0, 0.0);
+        }
+        if let Some(l) = self.vehicle_level.get_mut(i) {
+            *l = VehicleLevel::default();
+        }
+        self.reused.push(i);
+        old.model.release(backend, &mut self.materials)?;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub fn fill_slot_for_test(&mut self, v: ParkedVehicle) {
+        let backend = &mut m2_render::NullBackend::new();
+        self.put_vehicle(backend, None, v).unwrap();
+    }
+
+    /// The slots that hold another vehicle than when last asked: what is
+    /// kept by index of the old one is not the new one's.
+    pub fn take_reused(&mut self) -> Vec<usize> {
+        std::mem::take(&mut self.reused)
     }
 
     /// The vehicles whose model came back since last asked: index and
@@ -4385,7 +4456,7 @@ impl Scene {
                         .map(|w| w.index.template_db.crew(&spec.label))
                         .unwrap_or_default(),
                 };
-                self.vehicles.push(ParkedVehicle {
+                let vehicle = ParkedVehicle {
                     spec: tune(spec),
                     model,
                     id: None,
@@ -4409,7 +4480,8 @@ impl Scene {
                     loose: Vec::new(),
                     debris_thrown: self.ruins.contains(&guid),
                     gone: false,
-                });
+                };
+                self.put_vehicle(backend, None, vehicle)?;
             }
             Loaded::WorldVehicle(entity, at, yaw, crew, spec, _) => {
                 // Road traffic taken away comes again under its entity
@@ -4458,15 +4530,7 @@ impl Scene {
                         vehicle.spec.label
                     );
                 }
-                match old {
-                    Some(i) => {
-                        // The one it replaces gives back its buffers and its
-                        // holds on materials: dropped, they stayed for good.
-                        let old = std::mem::replace(&mut self.vehicles[i], vehicle);
-                        old.model.release(backend, &mut self.materials)?;
-                    }
-                    None => self.vehicles.push(vehicle),
-                }
+                self.put_vehicle(backend, old, vehicle)?;
             }
             Loaded::Marker(hash, cpu, nodes) => {
                 eprintln!("marker model {hash:08x} up ({} nodes)", nodes.len());
@@ -6459,6 +6523,43 @@ pub(crate) mod tests {
         let (n, asleep) = held(&scene, "models asleep");
         assert!(n == 1 && asleep > 2000, "{asleep}");
         assert_eq!(held(&scene, "models awake").0, 1);
+    }
+
+    /// The night of 2026-12-27: each Retry of PmcCon001 left some 35 empty
+    /// slots, their models never let go. One gone for good gives its
+    /// model's buffers back, and the next vehicle takes its slot, but not
+    /// the slot she sits in.
+    #[test]
+    fn a_vehicle_gone_for_good_leaves_its_slot_to_the_next() {
+        let mut backend = m2_render::NullBackend::new();
+        let mut scene = Scene::new(&mut backend).unwrap();
+        let made = |guid| {
+            let mut v = parked(None, Some(guid));
+            v.model = model_of_2000();
+            v
+        };
+        for g in [1, 2, 3] {
+            scene.put_vehicle(&mut backend, None, made(g)).unwrap();
+        }
+        assert_eq!((scene.vehicles.len(), scene.take_reused().len()), (3, 0));
+        scene.vehicles[0].leave();
+        scene.vehicles[1].leave();
+        scene.hibernate_vehicles(&mut backend, Vec3::ZERO).unwrap();
+        let asleep: Vec<bool> = (scene.vehicles.iter())
+            .map(|v| v.model.is_unloaded())
+            .collect();
+        assert_eq!(asleep, [true, true, false]);
+        let mut her = Player::new(0.0, 0.0, 0.0, None);
+        her.driving = Some(0);
+        scene.player = Some(her);
+        for g in [4, 5] {
+            scene.put_vehicle(&mut backend, None, made(g)).unwrap();
+        }
+        let guids: Vec<_> = scene.vehicles.iter().map(|v| v.guid).collect();
+        assert_eq!(guids, [None, Some(4), Some(3), Some(5)]);
+        assert!(!scene.vehicles[1].gone);
+        assert_eq!(scene.take_reused(), [1]);
+        assert!(scene.take_reused().is_empty());
     }
 
     /// What the memory log says of `owner`'s `name`: how many, and bytes.

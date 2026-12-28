@@ -9141,6 +9141,15 @@ impl Combat {
         self.wreck_due = Some(i);
     }
 
+    /// Forgets the vehicle that was in slot `i` of the scene's: another
+    /// has it now ([`crate::scene::Scene::take_reused`]).
+    pub fn forget_vehicle(&mut self, i: usize) {
+        self.wrecks.retain(|w| w.0 != i);
+        self.wreck_due = self.wreck_due.filter(|&w| w != i);
+        self.turret_motion.remove(&i);
+        self.rider_spots.retain(|s| s.vehicle != i);
+    }
+
     /// The blasts vehicles' part states set off: each effect a state
     /// started since the last step ([`m2_engine::vehicle_damage::PartDamage::take_started`])
     /// that is an explosion goes off where its node is, with its
