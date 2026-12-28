@@ -176,8 +176,9 @@ pub struct RoadKind {
 ///   [`crate::world::Road`]: `commercial_road10`'s strips 8 + 4, its
 ///   half-width 13; `commercial_road20`'s 4 + 7.5 + 7.5 + 4, its 22), so
 ///   they are taken as shares of it.
-/// - `LaneDirection` likely makes a `road5` one way; which way is not
-///   known, so it isn't used.
+/// - `LaneDirection` makes a `road5` one way ([`RoadLanes::one_way`]).
+///   A placed road can have a record of its own, which goes before its
+///   template's (124 roads of the 360 disc do).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RoadLanes {
     pub strips: [(u32, f32); 4],
@@ -191,6 +192,36 @@ pub const LANE_MEDIAN: u32 = 2;
 pub const LANE_NONE: u32 = 3;
 
 impl RoadLanes {
+    /// The one way its traffic goes: `Some(true)` from its path's first
+    /// point to its last, `Some(false)` back; `None` both ways. From the
+    /// 360 code: a road with a `LaneDirection` whose first strip, and no
+    /// other, is a lane of traffic has a class (0x8223E9D8), 1 for a
+    /// direction of 0 and 2 for any other, and a car put out on it faces
+    /// that way (0x8226C618).
+    pub fn one_way(&self) -> Option<bool> {
+        let others = self.strips[1..].iter().any(|s| s.0 == LANE_TRAFFIC);
+        self.entered().filter(|_| !others)
+    }
+
+    /// The one way it may be entered at a junction (0x8223DC58): not from
+    /// its last point with a direction of 0, nor from its first with
+    /// another. Looser than [`one_way`](Self::one_way): it asks of the first
+    /// strip alone that it is a lane of traffic. No road of the 360 disc
+    /// has another lane of traffic beside that one.
+    pub fn entered(&self) -> Option<bool> {
+        self.direction
+            .filter(|_| self.strips[0].0 == LANE_TRAFFIC)
+            .map(|d| d == 0)
+    }
+
+    /// The number of each of its lanes of traffic, inner first: its place
+    /// among the four strips, by which the 360 tells lanes apart.
+    pub fn numbers(&self) -> Vec<usize> {
+        (0..self.strips.len())
+            .filter(|&i| self.strips[i].0 == LANE_TRAFFIC && self.strips[i].1 > 0.0)
+            .collect()
+    }
+
     /// Each strip that is something, with how far out from the road's
     /// line its middle is, for a road `half` metres from its line to its
     /// edge: the strips' widths as shares of it.
@@ -264,6 +295,20 @@ impl RoadLanes {
     }
 }
 
+/// A layer's `LaneZeroDirection` records, or the template database's:
+/// each road's or template's `LaneDirection` ([`RoadLanes::one_way`]).
+pub fn lane_directions(layer: &Layer<'_>) -> HashMap<u32, u32> {
+    let Some(c) = layer.component("LaneZeroDirection") else {
+        return HashMap::new();
+    };
+    let at = field_at(c, "LaneDirection").unwrap_or(0);
+    c.records()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|(id, r)| Some((id, word(r, at)?)))
+        .collect()
+}
+
 /// Every road kind of the database, by its name's hash without the
 /// leading underscore: the templates with `LaneData`, and the others
 /// whose name holds "road". Of templates sharing that hash, one with
@@ -272,17 +317,7 @@ impl RoadLanes {
 /// `commercial_road5` that shares the generic `Road`'s strips), then the
 /// lowest id.
 pub fn road_kinds(db: &Layer<'_>) -> HashMap<u32, RoadKind> {
-    let direction: HashMap<u32, u32> = db
-        .component("LaneZeroDirection")
-        .map(|c| {
-            let at = field_at(c, "LaneDirection").unwrap_or(0);
-            c.records()
-                .unwrap_or_default()
-                .into_iter()
-                .filter_map(|(id, r)| Some((id, word(r, at)?)))
-                .collect()
-        })
-        .unwrap_or_default();
+    let direction = lane_directions(db);
     let lanes: HashMap<u32, RoadLanes> = db
         .component("LaneData")
         .map(|c| {

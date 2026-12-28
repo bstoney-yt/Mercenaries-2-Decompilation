@@ -201,7 +201,8 @@ do. Inferred.
   - a best that is neither the wanted nor the current lane changes and
     sets the flag.
 - Inferred:
-  - the wanted lane is the lane it came out in;
+  - the wanted lane is the lane it came out in, and after a junction the one it turned into
+    (recovered since: 0x822BAB20);
   - the open neighbours are those with no car of theirs within 15 m of
     the point 8 m back (the 6 m side offset is not applied);
   - the blend counter and route rebuild are the port's own steering to
