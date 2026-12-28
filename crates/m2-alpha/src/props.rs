@@ -4981,9 +4981,7 @@ impl Loaders {
         for _ in 0..LOADERS {
             let (install, asked, tx) = (install.clone(), asked.clone(), tx.clone());
             std::thread::spawn(move || {
-                let mut source = (install.open_world())
-                    .map(|s| s.named("prop loaders"))
-                    .map_err(|e| e.to_string());
+                let mut source = install.open_loader().map_err(|e| e.to_string());
                 loop {
                     // Held only while waiting for the next ask.
                     let next = match asked.lock() {

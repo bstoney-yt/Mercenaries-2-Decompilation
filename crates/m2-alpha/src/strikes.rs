@@ -43,6 +43,13 @@ const BANK_SHARE: f32 = 0.3;
 const BANK_MOST: f32 = 0.7 * FRAC_PI_2;
 /// Flying straight, a bank under this (radians, 0x820BB468) is left.
 const LEVEL_BELOW: f32 = 0.1;
+/// The size a flyby plane's path is laid for when its physics gives none,
+/// metres (0x820BAEEC). Inferred: right for every plane; the 360 takes its
+/// physics record's +0x90, which the port does not read.
+const FLYBY_SIZE: f32 = 10.0;
+/// A flyby starts at least this many [`PLANE_SIZE`]s inside the map
+/// (0x820BB6AC, `World_ClampInsideBounds` 0x823953D8).
+const START_INSIDE: f32 = 1.5;
 /// A curve's length is measured in this many points (0x821B3728).
 const ARC_POINTS: usize = 16;
 /// The walk along a curve steps its parameter by this when it is given
@@ -86,6 +93,9 @@ struct Jet {
     bank: f32,
     /// Past its path: flying straight.
     straight: bool,
+    /// Its path is still to be laid over what stands where it starts
+    /// ([`over_start`]): on its first step, which has the world.
+    unlaid: bool,
 }
 /// A bomb or missile in flight.
 #[derive(Clone, Debug, PartialEq)]
@@ -103,8 +113,14 @@ struct Shell {
     /// The object it makes for (a laser's target), followed as it moves
     /// ([`Strikes::target_moved`]).
     target_object: Option<u32>,
+    /// Its fuse, the value what is left of it.
     fuse: Fuse,
-    travelled: f32,
+    /// What an obstructed fuse's ray met last frame
+    /// (`RuntimeAirstrikeProjectile` +0x20).
+    ahead: Option<Vec3>,
+    /// Its template's own speed, m/s, which that ray's length goes by;
+    /// `None` with no `ControllerVelocity` record, when it casts none.
+    own_speed: Option<f32>,
     age: f32,
     /// Its `FlightNoise` wobble ([`m2_engine::ordnance::step_wobbling`]),
     /// with its own random numbers' state.
@@ -251,6 +267,7 @@ impl Jet {
             rate: 0.0,
             bank: 0.0,
             straight: false,
+            unlaid: false,
         };
         j.rate = j.pair_rate();
         j
@@ -388,6 +405,33 @@ impl Jet {
     }
 }
 
+/// Where a flyby from `from` over `to` (both at its altitude) starts and
+/// what mark it flies over, for a plane of `size`: its start kept inside
+/// the map, and both raised to clear the ground and the objects at its
+/// **start** by half its size. What stands at the mark does not count here.
+///
+/// From the 360 code (`Airstrike_Flyby` 0x82392AE8): the ground's height
+/// (0x82194E20) and the search for objects (0x82154020) are both asked at
+/// the start; the height found is the mark's too. By itself the ground
+/// raises only a start at or under it (0x82392CB8); one less than half the
+/// size over it is raised when the search finds the terrain (0x82392D54).
+/// Inferred: the search finds it whenever the ground is that near, so both
+/// are one rule here and the mark goes up with the start. Not ported:
+/// state 1 (0x82393010), which then goes round and over what is in the
+/// path's way.
+fn over_start(physics: &Physics, from: Vec3, to: Vec3, size: f32) -> (Vec3, Vec3) {
+    let inside = Vec3::splat(MAP_HALF - START_INSIDE * PLANE_SIZE);
+    let mut from = from.clamp(-inside, inside);
+    let half = size * 0.5;
+    if let Some(ground) = physics.terrain_height(from.x, from.z) {
+        from.y = from.y.max(ground + half);
+    }
+    if let Some(top) = physics.clear_of_statics(from, half) {
+        from.y = from.y.max(top + half);
+    }
+    (from, to.with_y(to.y.max(from.y)))
+}
+
 /// A flyby's path from `from` over `to` ([`CLIMB`]).
 fn flyby_path(from: Vec3, to: Vec3) -> Vec<Vec3> {
     let way = to - from;
@@ -395,6 +439,65 @@ fn flyby_path(from: Vec3, to: Vec3) -> Vec<Vec3> {
     let on = Vec3::new(way.x, rise, way.z);
     vec![from, (from + to) * 0.5, to, to + on, to + on * 2.0]
 }
+
+impl Shell {
+    /// Whether its fuse sets it off this frame, `dt` long, now that it has
+    /// moved `moved` metres to where it is.
+    ///
+    /// From the 360 code (`Ordnance_FuseStep` 0x82391678):
+    /// - impact: never by itself;
+    /// - distance, time: once the value, less what it flew or the frame's
+    ///   time each frame, is 0 or less;
+    /// - proximity: its target's place within the value;
+    /// - obstructed: what last frame's ray met within the value of where it
+    ///   is now; or, heading down, the point the value ahead of it at or
+    ///   under the **water**'s surface (`Water_HeightAt` 0x821D15A0; the
+    ///   ground is the ray's to find). Else it casts the next frame's ray,
+    ///   the value and twice a frame's flight at its template's speed long,
+    ///   if its template has a `ControllerVelocity` record; a speed of 0
+    ///   there leaves the value alone.
+    ///
+    /// Inferred: it is tested where it has come to, after its move.
+    /// Not ported: a proximity fuse also looks the value ahead for its
+    /// target's collision shape (0x823959D0).
+    fn fuse_goes_off(&mut self, physics: &Physics, moved: f32, dt: f32) -> bool {
+        let within = |p: Vec3, v: f32| p.distance_squared(self.at) <= v * v;
+        match &mut self.fuse {
+            Fuse::Impact => false,
+            Fuse::Distance(left) => {
+                *left -= moved;
+                *left <= 0.0
+            }
+            Fuse::Time(left) => {
+                *left -= dt;
+                *left <= 0.0
+            }
+            Fuse::Proximity(near) => self.target.is_some_and(|t| within(t, *near)),
+            Fuse::Obstructed(near) => {
+                let near = *near;
+                if self.ahead.take().is_some_and(|p| within(p, near)) {
+                    return true;
+                }
+                let facing = self.velocity.normalize_or(Vec3::NEG_Y);
+                let look = self.at + facing * near;
+                if facing.y < 0.0
+                    && physics.water_at(look.x, look.z).is_some_and(|level| {
+                        look.y <= m2_engine::sea::surface(level, look.x, look.z, physics.time())
+                    })
+                {
+                    return true;
+                }
+                if let Some(speed) = self.own_speed {
+                    self.ahead = physics
+                        .cast_ray(self.at, facing, speed * dt * 2.0 + near)
+                        .map(|(d, _)| self.at + facing * d);
+                }
+                false
+            }
+        }
+    }
+}
+
 impl Strikes {
     /// Starts what command `c` flies, if it is a strike's.
     /// Object `guid` (a laser's target on its beam) is now at `at`: the
@@ -405,6 +508,21 @@ impl Strikes {
         for s in &mut self.shells {
             if s.target_object == Some(guid) {
                 s.target = Some(at);
+            }
+        }
+    }
+
+    /// Where the targets of the shells with a proximity fuse are now
+    /// (`place`, by guid); one whose target is gone goes off on impact
+    /// from then on (from the 360 code, `Ordnance_FuseStep` 0x82391678).
+    pub fn follow_targets(&mut self, place: impl Fn(u32) -> Option<Vec3>) {
+        for s in &mut self.shells {
+            if !matches!(s.fuse, Fuse::Proximity(_)) {
+                continue;
+            }
+            match s.target_object.and_then(&place) {
+                Some(at) => s.target = Some(at),
+                None => s.fuse = Fuse::Impact,
             }
         }
     }
@@ -430,6 +548,7 @@ impl Strikes {
                     guid: *guid,
                     model,
                     sound_set,
+                    unlaid: true,
                     ..Jet::new(flyby_path(from, to), speed.max(1.0))
                 });
             }
@@ -484,8 +603,9 @@ impl Strikes {
                     homing: info.and_then(|i| i.homing),
                     target: target.map(|(_, p)| Vec3::from(p)),
                     target_object: target.and_then(|(g, _)| g),
-                    fuse: fuse.clone(),
-                    travelled: 0.0,
+                    fuse: *fuse,
+                    ahead: None,
+                    own_speed: info.filter(|i| i.controlled).map(|i| i.speed),
                     age: 0.0,
                     timer: info.and_then(|i| i.timer).map(|t| t.0),
                 });
@@ -522,6 +642,15 @@ impl Strikes {
 
     /// Flies everything on by `dt` seconds.
     pub fn step(&mut self, physics: &Physics, dt: f32) {
+        for j in self.jets.iter_mut().filter(|j| j.unlaid) {
+            let (from, to) = over_start(physics, j.at, j.to, FLYBY_SIZE);
+            *j = Jet {
+                guid: j.guid,
+                model: j.model,
+                sound_set: j.sound_set,
+                ..Jet::new(flyby_path(from, to), j.speed)
+            };
+        }
         let (arrived, gone) = (&mut self.arrived, &mut self.gone);
         self.jets.retain_mut(|j| match j.fly(dt) {
             Flown::On => true,
@@ -571,21 +700,12 @@ impl Strikes {
                     );
                     s.at + dir * d
                 });
-            let off = match &s.fuse {
-                // Opens when what lies ahead is this near.
-                Fuse::Obstructed(near) => physics
-                    .cast_ray(s.at, dir, length + near)
-                    .map(|_| s.at)
-                    .or(hit),
-                Fuse::Distance(far) if s.travelled + length >= *far => {
-                    Some(s.at + dir * (far - s.travelled).max(0.0))
-                }
-                _ => hit,
-            }
-            .or_else(|| s.timer.filter(|&t| s.age >= t).map(|_| s.at));
+            let from = s.at;
             s.at += step;
             s.velocity = bent;
-            s.travelled += length;
+            let off = hit
+                .or_else(|| s.fuse_goes_off(physics, length, dt).then_some(s.at))
+                .or_else(|| s.timer.filter(|&t| s.age >= t).map(|_| from));
             if let Some(at) = off {
                 burst.push((s.guid, s.template, at));
                 return false;
@@ -837,5 +957,247 @@ mod tests {
             j.fly(dt);
         }
         assert!(j.bank.abs() <= LEVEL_BELOW + 1e-5, "{}", j.bank);
+    }
+
+    /// Fuses and flybys in a small world: 800 m of ground at height 0, a
+    /// tower 60 m high and 20 m across at (0, 200), and the sea, whose
+    /// level each test sets, stepped at 30 Hz.
+    mod in_a_world {
+        use super::*;
+        use m2_engine::physics::{CollisionShape, StaticKey};
+
+        const DT: f32 = 1.0 / 30.0;
+
+        fn world() -> Physics {
+            let mut p = Physics::default();
+            let mut add = |key, half, at| {
+                p.add_static(key, &CollisionShape::cuboid(half), at, Quat::IDENTITY);
+            };
+            add(
+                StaticKey::Cell(1),
+                Vec3::new(400.0, 0.5, 400.0),
+                Vec3::NEG_Y * 0.5,
+            );
+            add(
+                StaticKey::Object(1),
+                Vec3::new(10.0, 30.0, 10.0),
+                Vec3::new(0.0, 30.0, 200.0),
+            );
+            // One step brings them into the ray queries.
+            p.step(DT);
+            p
+        }
+
+        /// A bomb whose template has a speed, that of `v`.
+        fn bomb(at: Vec3, v: Vec3, fuse: Fuse, target: Option<u32>) -> Strikes {
+            let mut s = Strikes::default();
+            s.start(
+                &Command::Ordnance {
+                    guid: 9,
+                    what: "Test Bomb".into(),
+                    at: at.to_array(),
+                    launch: Launch::Velocity(v.to_array()),
+                    fuse,
+                    target: target.map(|g| (Some(g), [0.0; 3])),
+                    owner: Some(1),
+                },
+                &Templates::default(),
+            );
+            s.shells[0].own_speed = Some(v.length());
+            s.shells[0].gravity = 0.0;
+            s
+        }
+
+        /// Steps until it goes off: after how many steps, and where.
+        /// `each` runs before every step, with how many went before.
+        fn run(
+            s: &mut Strikes,
+            physics: &Physics,
+            mut each: impl FnMut(&mut Strikes, u32),
+        ) -> (u32, Vec3) {
+            for i in 0..600 {
+                each(s, i);
+                s.step(physics, DT);
+                if let Some(&(_, _, at)) = s.burst.first() {
+                    assert!(s.shells.is_empty());
+                    return (i + 1, at);
+                }
+            }
+            panic!("it never went off");
+        }
+
+        #[test]
+        fn a_time_fuse_goes_off_in_the_air_when_its_time_is_up() {
+            let (p, from) = (world(), Vec3::new(-100.0, 400.0, 0.0));
+            let mut s = bomb(from, Vec3::NEG_Y * 60.0, Fuse::Time(2.0), None);
+            let (n, at) = run(&mut s, &p, |_, _| {});
+            assert!((60..=61).contains(&n), "2 s at 30 Hz: {n}");
+            assert!((at.y - 280.0).abs() < 2.1, "{at}");
+            // The ground comes first: it goes off there all the same.
+            let from = from.with_y(100.0);
+            let mut s = bomb(from, Vec3::NEG_Y * 60.0, Fuse::Time(20.0), None);
+            assert!(run(&mut s, &p, |_, _| {}).1.y.abs() < 0.1);
+        }
+
+        #[test]
+        fn a_distance_fuse_goes_off_where_the_frame_that_uses_it_up_ends() {
+            let (p, from) = (world(), Vec3::new(-100.0, 400.0, 0.0));
+            // 2 m a frame: 5 m are used up in the third.
+            let mut s = bomb(from, Vec3::NEG_Y * 60.0, Fuse::Distance(5.0), None);
+            let (n, at) = run(&mut s, &p, |_, _| {});
+            assert_eq!(n, 3);
+            assert!((at.y - 394.0).abs() < 1e-2, "{at}");
+        }
+
+        /// It follows its target as it drives off, and goes off on the first
+        /// frame that ends within its 8 m.
+        #[test]
+        fn a_proximity_fuse_goes_off_near_its_moving_target() {
+            let (p, from) = (world(), Vec3::new(-100.0, 100.0, 0.0));
+            let mut s = bomb(from, Vec3::NEG_Y * 60.0, Fuse::Proximity(8.0), Some(4));
+            let truck = |i: u32| Vec3::new(-100.0, 40.0 - i as f32 * 0.5, 0.0);
+            let mut last = Vec3::ZERO;
+            let (n, at) = run(&mut s, &p, |s, i| {
+                last = truck(i);
+                s.follow_targets(|g| (g == 4).then_some(last));
+            });
+            assert!(at.distance(last) <= 8.0, "{at}, {last}");
+            // A frame before, it was still outside.
+            let before = at + Vec3::Y * 2.0;
+            assert!(before.distance(truck(n - 2)) > 8.0, "{before}");
+        }
+
+        #[test]
+        fn a_proximity_fuse_whose_target_is_gone_goes_off_on_impact() {
+            let (p, from) = (world(), Vec3::new(-100.0, 100.0, 0.0));
+            let mut s = bomb(from, Vec3::NEG_Y * 60.0, Fuse::Proximity(8.0), Some(4));
+            let mark = Vec3::new(-100.0, 20.0, 0.0);
+            let (_, at) = run(&mut s, &p, |s, i| {
+                s.follow_targets(|_| (i < 10).then_some(mark));
+            });
+            assert!(at.y.abs() < 0.1, "on the ground: {at}");
+        }
+
+        /// Falling 2.7 m a frame at a roof 60 m up with an `obstructed` 30:
+        /// it goes off on the first frame that ends within 30 m of what the
+        /// ray of the frame before met.
+        #[test]
+        fn an_obstructed_fuse_measures_from_where_it_is_to_last_frames_hit() {
+            let (p, from) = (world(), Vec3::new(0.0, 100.0, 200.0));
+            let v = Vec3::NEG_Y * 81.0;
+            let mut s = bomb(from, v, Fuse::Obstructed(30.0), None);
+            let (n, at) = run(&mut s, &p, |_, _| {});
+            // 100 - 4 x 2.7 = 89.2.
+            assert_eq!(n, 4);
+            assert!((at.y - 89.2).abs() < 1e-2, "{at}");
+            // Already that near, it goes off a frame after its first look.
+            let mut s = bomb(from.with_y(80.0), v, Fuse::Obstructed(30.0), None);
+            assert_eq!(run(&mut s, &p, |_, _| {}).0, 2);
+        }
+
+        /// 0x82391AB0 asks for the `ControllerVelocity` record, not for a
+        /// speed in it: with one of speed 0 it still looks its value ahead,
+        /// with none it hits the roof.
+        #[test]
+        fn an_obstructed_fuse_needs_a_velocity_record_but_no_speed() {
+            let p = world();
+            for controlled in [true, false] {
+                let mut t = Templates::default();
+                t.names.insert(0x8000_0001, "Slow Bomb".into());
+                t.ordnance.projectiles.insert(
+                    0x8000_0001,
+                    m2_engine::ordnance::ProjectileInfo {
+                        controlled,
+                        ..Default::default()
+                    },
+                );
+                let mut s = Strikes::default();
+                s.start(
+                    &Command::Ordnance {
+                        guid: 9,
+                        what: "Slow Bomb".into(),
+                        at: [0.0, 100.0, 200.0],
+                        launch: Launch::Velocity([0.0, -60.0, 0.0]),
+                        fuse: Fuse::Obstructed(30.0),
+                        target: None,
+                        owner: None,
+                    },
+                    &t,
+                );
+                let y = run(&mut s, &p, |_, _| {}).1.y;
+                if controlled {
+                    // A frame after it first ends within 30 m of the roof.
+                    assert!((86.0..=88.1).contains(&y), "{y}");
+                } else {
+                    assert!((y - 60.0).abs() < 0.1, "{y}");
+                }
+            }
+        }
+
+        /// The water sets it off heading down, which no ray meets.
+        #[test]
+        fn an_obstructed_fuse_goes_off_over_water() {
+            let mut p = world();
+            p.set_water(50.0);
+            let from = Vec3::new(-100.0, 200.0, 0.0);
+            let v = Vec3::NEG_Y * 60.0;
+            let mut s = bomb(from, v, Fuse::Obstructed(30.0), None);
+            let (_, at) = run(&mut s, &p, |_, _| {});
+            // 30 m over the sea, give or take its waves and a frame.
+            assert!((at.y - 80.0).abs() < 2.0 + m2_engine::sea::RISE, "{at}");
+            // Flying level just over it, it does not.
+            let mut s = bomb(
+                from.with_y(51.0),
+                Vec3::X * 60.0,
+                Fuse::Obstructed(30.0),
+                None,
+            );
+            for _ in 0..30 {
+                s.step(&p, DT);
+            }
+            assert!(s.burst.is_empty());
+        }
+
+        /// The jet's path after its first step: its start and its mark.
+        fn laid(p: &Physics, from: [f32; 3], to: [f32; 3]) -> (Vec3, Vec3) {
+            let mut s = flyby(from, to, 100.0);
+            s.step(p, DT);
+            (s.jets[0].path[0], s.jets[0].to)
+        }
+
+        /// The ground and the tower at its start raise the whole flyby, and
+        /// the tower at its mark does not (0x82392AE8 asks at the start).
+        #[test]
+        fn a_flyby_is_raised_over_what_stands_where_it_starts() {
+            let p = world();
+            let (open, tower) = ([0.0, -200.0], [0.0, 200.0]);
+            let at = |[x, z]: [f32; 2], y: f32| [x, y, z];
+            // Over open ground at 40 m, and with the tower at its mark.
+            let (from, to) = laid(&p, at(open, 40.0), at(tower, 40.0));
+            assert_eq!((from.y, to.y), (40.0, 40.0));
+            // Under the ground plus half its size (5 m).
+            let (from, to) = laid(&p, at(open, -20.0), at(tower, -20.0));
+            assert!(
+                (from.y - 5.0).abs() < 1e-2 && to.y == from.y,
+                "{from}, {to}"
+            );
+            // Over the tower: its origin (30 m) and its box's diagonal
+            // (20 x 60 x 20), and half its size.
+            let (from, to) = laid(&p, at(tower, 40.0), at(open, 40.0));
+            let clear = 30.0 + Vec3::new(20.0, 60.0, 20.0).length() + 5.0;
+            assert!(
+                (from.y - clear).abs() < 1e-2 && to.y == from.y,
+                "{from}, {to}"
+            );
+        }
+
+        /// One from outside the map comes in from just inside its edge.
+        #[test]
+        fn a_flyby_from_outside_the_map_starts_inside_it() {
+            let mut s = flyby([5000.0, 100.0, 0.0], [3000.0, 100.0, 0.0], 100.0);
+            s.step(&world(), DT);
+            assert!(s.gone.is_empty());
+            assert_eq!(s.jets[0].path[0], Vec3::new(4066.0, 100.0, 0.0));
+        }
     }
 }

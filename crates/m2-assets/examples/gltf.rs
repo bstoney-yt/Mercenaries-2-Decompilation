@@ -843,6 +843,9 @@ fn export<R: Read + Seek>(wad: &mut WadArchive<R>, hash: u32, o: &Options) -> An
         let frames = clip.frame_count as usize;
         let fps = clip.frame_rate().unwrap_or(30.0);
         let times: Vec<f32> = (0..frames.max(1)).map(|f| f as f32 / fps).collect();
+        let poses: Vec<_> = (0..frames.max(1))
+            .map_while(|f| clip.frame(f as u32))
+            .collect();
         let input = g.floats(&times, 1, true, None);
         let (mut samplers, mut channels) = (Vec::new(), Vec::new());
         for (t, th) in tracks.iter().enumerate() {
@@ -850,7 +853,7 @@ fn export<R: Read + Seek>(wad: &mut WadArchive<R>, hash: u32, o: &Options) -> An
             let (mut tr, mut rot, mut sc) = (Vec::new(), Vec::new(), Vec::new());
             let mut prev = Quat::IDENTITY.to_array();
             for f in 0..frames.max(1) {
-                let Some(x) = clip.frame(f as u32).and_then(|fr| fr.get(t)) else {
+                let Some(x) = poses.get(f).and_then(|fr| fr.get(t)) else {
                     break;
                 };
                 tr.extend(flip_v([x.translation.x, x.translation.y, x.translation.z]));

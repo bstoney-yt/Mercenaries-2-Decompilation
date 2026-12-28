@@ -36,6 +36,10 @@ pub struct ProjectileInfo {
     /// `ControllerVelocity`: its speed (m/s) and the most it reaches.
     pub speed: f32,
     pub max_speed: f32,
+    /// Whether it has a `ControllerVelocity` record at all, whatever its
+    /// speed: what an `obstructed` fuse asks before it looks ahead (from
+    /// the 360 code, 0x82391678 on that component's store 0x83652928).
+    pub controlled: bool,
     /// `ProjectilePhysics`: gravity's pull on it, as a share of gravity
     /// (0 for bombs the strike scripts aim, which fly straight), and the
     /// damage of a direct hit.
@@ -167,6 +171,7 @@ pub fn read(db: &Layer<'_>) -> Ordnance {
                         .and_then(|r| nonzero(model.word(r, name_hash("model")))),
                     speed: f(v, "Velocity").unwrap_or(0.0),
                     max_speed: f(v, "MaxVelocity").unwrap_or(0.0),
+                    controlled: v.is_some(),
                     gravity: physics.float(p, name_hash("GravityScale")).unwrap_or(1.0),
                     damage: physics.float(p, name_hash("Damage")).unwrap_or(0.0),
                     homing: homing.of_template(id).first().and_then(|r| {

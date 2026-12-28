@@ -23,6 +23,8 @@ pub struct InitState {
     /// `FactionZone.Init`'s `TresspasserCallback` (0x83134298; the scripts'
     /// spelling).
     pub trespasser_callback: Option<Function>,
+    /// The faction zones she stands in ([`crate::trespass`]).
+    pub zones: crate::trespass::Zones,
     /// `Player.SetSatelliteScanMode`: on, and the point given.
     pub satellite_scan: Option<(bool, [f32; 3])>,
     /// `Graphics.InitTinyGeometry` calls.

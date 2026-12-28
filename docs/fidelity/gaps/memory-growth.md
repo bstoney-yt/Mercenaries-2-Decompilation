@@ -1,5 +1,9 @@
 # The game's memory: over 5 GB, and what grows (playtest night 2026-12-27)
 
+> 2026-12-28: the clips are held packed and the loading threads share one
+> cache of blocks since; [memory-held.md](memory-held.md) says what that
+> saves. Below, what is said of both is as it was before.
+
 Functional problem, P2. **One leak fixed; what holds most of the memory is
 still open. The next long run's `memory:` lines are to settle it.**
 

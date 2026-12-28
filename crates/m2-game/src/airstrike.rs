@@ -31,8 +31,10 @@
 //! the bunker buster), a speed then; it makes for `target`, the
 //! designator's mark, where that stands.
 //!
-//! What is inferred rather than read: a flyby starts at its altitude (the
-//! scripts give the start only as x and z); the daisy cutter puts a number
+//! From the 360 code: a flyby starts at its altitude and its mark is at
+//! the same one (`lua_Airstrike_Flyby` 0x823158D0).
+//!
+//! What is inferred rather than read: the daisy cutter puts a number
 //! before its fuse where the others put it after (the first string is
 //! taken as the fuse, and a number after it as its value); the carpet
 //! line is read from the 360 code ([`carpet_line`]).
@@ -46,8 +48,11 @@ use crate::api::{Command, Object, ScriptWorld};
 /// What carpet bomb lines drop: the template the database has for it.
 pub const CARPET_BOMB: &str = "Carpet Bomb Projectile";
 
-/// When ordnance goes off, as the strike scripts say.
-#[derive(Clone, Debug, PartialEq)]
+/// When ordnance goes off, as the strike scripts say: its kind and its
+/// value ([`Fuse::of`] reads them; the game steps them as
+/// `Ordnance_FuseStep` 0x82391678 does). Hitting anything sets it off
+/// whatever its kind.
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Fuse {
     /// On hitting anything (`"impact"`).
     Impact,
@@ -56,17 +61,32 @@ pub enum Fuse {
     Obstructed(f32),
     /// After flying this far (`"distance"`: the fuel air bomb).
     Distance(f32),
-    /// A fuse the game doesn't know yet, by its name.
-    Other(String, Option<f32>),
+    /// After this many seconds (no shipped script asks for it).
+    Time(f32),
+    /// On coming this near to its target (no shipped script asks for it).
+    Proximity(f32),
 }
 
+/// The value of a fuse the script gives none (0x82DE896C, read by
+/// `lua_Airstrike_SpawnOrdnance` 0x82314B20 and its targeted twin).
+const FUSE_VALUE: f32 = -1.0;
+
 impl Fuse {
-    fn of(name: Option<&str>, value: Option<f32>) -> Self {
-        match (name.map(str::to_ascii_lowercase).as_deref(), value) {
-            (None | Some("impact"), _) => Fuse::Impact,
-            (Some("obstructed"), v) => Fuse::Obstructed(v.unwrap_or(0.0)),
-            (Some("distance"), Some(v)) => Fuse::Distance(v),
-            (Some(other), v) => Fuse::Other(other.to_owned(), v),
+    /// The fuse a script's `name` and `value` mean; `targeted` for
+    /// `SpawnTargettedOrdnance`.
+    ///
+    /// From the 360 code (0x82314B20, 0x82314D20): only the name's first
+    /// letter counts, in either case: `d`, `t`, `o`, and `p` for targeted
+    /// ordnance alone. Anything else goes off on impact.
+    fn of(name: Option<&str>, value: Option<f32>, targeted: bool) -> Self {
+        let value = value.unwrap_or(FUSE_VALUE);
+        let first = name.and_then(|n| n.chars().next());
+        match first.map(|c| c.to_ascii_lowercase()) {
+            Some('d') => Fuse::Distance(value),
+            Some('t') => Fuse::Time(value),
+            Some('o') => Fuse::Obstructed(value),
+            Some('p') if targeted => Fuse::Proximity(value),
+            _ => Fuse::Impact,
         }
     }
 }
@@ -187,6 +207,12 @@ pub(crate) fn install(
 /// `b52_ghost` (from samples: the one template of that hash).
 pub const FLYBY_FALLBACK: &str = "b52_ghost";
 
+/// How fast a flyby goes when its script gives no speed, m/s.
+///
+/// From the 360 code: `lua_Airstrike_Flyby` 0x823158D0 (0x820B7FB4). Every
+/// shipped script gives one.
+const FLYBY_SPEED: f32 = 200.0;
+
 fn flyby(w: &mut ScriptWorld, _: &Lua, a: &[Value]) -> mlua::Result<MultiValue> {
     let Some(mut what) = template_name(w, a.first()) else {
         return values([Value::Nil]);
@@ -215,7 +241,7 @@ fn flyby(w: &mut ScriptWorld, _: &Lua, a: &[Value]) -> mlua::Result<MultiValue> 
         what,
         from,
         to,
-        speed: n(6),
+        speed: num(a.get(6)).unwrap_or(FLYBY_SPEED),
     });
     if let Some(Value::Function(f)) = a.get(7) {
         let data = match a.get(8) {
@@ -232,8 +258,9 @@ type Callback = (Function, Option<Table>);
 
 /// Reads the arguments after where and how fast: the fuse (the first
 /// string) and its value (a number after it), the owner (the first guid
-/// after the fuse), the callback and its data.
-fn after_launch(rest: &[Value]) -> (Fuse, Option<u32>, Option<Callback>) {
+/// after the fuse), the callback and its data. `targeted` as
+/// [`Fuse::of`] takes it.
+fn after_launch(rest: &[Value], targeted: bool) -> (Fuse, Option<u32>, Option<Callback>) {
     let fuse_at = rest.iter().position(|v| matches!(v, Value::String(_)));
     let (name, value) = match fuse_at {
         Some(i) => (
@@ -260,7 +287,7 @@ fn after_launch(rest: &[Value]) -> (Fuse, Option<u32>, Option<Callback>) {
         };
         (f.clone(), data)
     });
-    (Fuse::of(name.as_deref(), value), owner, callback)
+    (Fuse::of(name.as_deref(), value, targeted), owner, callback)
 }
 
 /// Makes a piece of ordnance and has the game fly it.
@@ -299,7 +326,7 @@ fn spawn_ordnance(w: &mut ScriptWorld, _: &Lua, a: &[Value]) -> mlua::Result<Mul
     let (Some(at), Some(v)) = (point(a, 1), point(a, 4)) else {
         return values([Value::Nil]);
     };
-    let (fuse, owner, callback) = after_launch(a.get(7..).unwrap_or_default());
+    let (fuse, owner, callback) = after_launch(a.get(7..).unwrap_or_default(), false);
     let guid = launch(
         w,
         what,
@@ -336,7 +363,7 @@ fn spawn_targetted(w: &mut ScriptWorld, _: &Lua, a: &[Value]) -> mlua::Result<Mu
             })
         })
         .unwrap_or(at);
-    let (fuse, owner, callback) = after_launch(a.get(8..).unwrap_or_default());
+    let (fuse, owner, callback) = after_launch(a.get(8..).unwrap_or_default(), true);
     let guid = launch(
         w,
         what,
@@ -763,13 +790,74 @@ mod tests {
 
     #[test]
     fn fuses_read_as_the_scripts_write_them() {
-        assert_eq!(Fuse::of(Some("impact"), Some(2.0)), Fuse::Impact);
-        assert_eq!(
-            Fuse::of(Some("obstructed"), Some(30.0)),
-            Fuse::Obstructed(30.0)
-        );
-        assert_eq!(Fuse::of(Some("distance"), Some(12.0)), Fuse::Distance(12.0));
-        assert_eq!(Fuse::of(None, None), Fuse::Impact);
+        let of = |name, value| Fuse::of(Some(name), value, false);
+        assert_eq!(of("impact", Some(2.0)), Fuse::Impact);
+        assert_eq!(of("obstructed", Some(30.0)), Fuse::Obstructed(30.0));
+        assert_eq!(of("distance", Some(12.0)), Fuse::Distance(12.0));
+        assert_eq!(Fuse::of(None, None, false), Fuse::Impact);
+    }
+
+    /// 0x82314B20 and 0x82314D20: the first letter alone, -1 for no value,
+    /// and proximity only with a target.
+    #[test]
+    fn a_fuse_is_its_names_first_letter() {
+        let of = |name, targeted| Fuse::of(Some(name), Some(8.0), targeted);
+        assert_eq!(of("time", false), Fuse::Time(8.0));
+        assert_eq!(of("Timer", true), Fuse::Time(8.0));
+        assert_eq!(of("proximity", true), Fuse::Proximity(8.0));
+        assert_eq!(of("proximity", false), Fuse::Impact);
+        assert_eq!(of("whatever", true), Fuse::Impact);
+        assert_eq!(Fuse::of(Some("time"), None, false), Fuse::Time(-1.0));
+    }
+
+    /// The two spawners hand their fuse on: `proximity` counts only on the
+    /// one that takes a target.
+    #[test]
+    fn only_targetted_ordnance_takes_a_proximity_fuse() {
+        let lua = Lua::new();
+        let mut w = ScriptWorld::default();
+        w.insert(7, Object::new("truck", [0.0; 3]));
+        let s = |t: &str| Value::String(lua.create_string(t).unwrap());
+        let n = Value::Number;
+        let bomb = [s("Bomb"), n(0.0), n(90.0), n(0.0), n(0.0), n(-1.0), n(0.0)];
+        let fuse = [s("proximity"), n(8.0)];
+        let mut a = bomb.to_vec();
+        a.extend(fuse.clone());
+        spawn_ordnance(&mut w, &lua, &a).unwrap();
+        let mut a = bomb.to_vec();
+        a.push(guid_value(Some(7)));
+        a.extend(fuse);
+        spawn_targetted(&mut w, &lua, &a).unwrap();
+        let fuses: Vec<Fuse> = w
+            .commands
+            .iter()
+            .filter_map(|c| match c {
+                Command::Ordnance { fuse, .. } => Some(*fuse),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(fuses, [Fuse::Impact, Fuse::Proximity(8.0)]);
+    }
+
+    /// 0x823158D0: 200 m/s unless the script says.
+    #[test]
+    fn a_flyby_given_no_speed_flies_at_200() {
+        let lua = Lua::new();
+        let mut w = ScriptWorld::default();
+        let mut a = vec![Value::String(lua.create_string("Jet").unwrap())];
+        a.extend([0.0, 0.0, 100.0, 100.0, 150.0].map(Value::Number));
+        flyby(&mut w, &lua, &a).unwrap();
+        a.push(Value::Number(45.0));
+        flyby(&mut w, &lua, &a).unwrap();
+        let speeds: Vec<f32> = w
+            .commands
+            .iter()
+            .filter_map(|c| match c {
+                Command::Flyby { speed, .. } => Some(*speed),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(speeds, [200.0, 45.0]);
     }
 
     #[test]
