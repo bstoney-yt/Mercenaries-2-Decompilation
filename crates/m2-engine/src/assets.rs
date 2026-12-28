@@ -212,9 +212,11 @@ const OWN_CACHE: usize = 256 << 20;
 /// The most bytes of decoded blocks the loading threads
 /// ([`Install::open_loader`]) keep between them. **Invented**: the 360
 /// keeps none (from the 360 code: a read's buffer is freed once what was in
-/// it is taken in, `ReadReq_FreeBuffers` 0x82849620). As large as leaves
-/// them reading no more than with 256 MB each, on requests made up from the
-/// archive's models and textures (`docs/fidelity/gaps/memory-held.md`).
+/// it is taken in, `ReadReq_FreeBuffers` 0x82849620). Against 256 MB each,
+/// requests made up from the archive's models and textures took no longer
+/// when near one another (6.4 ms, not 6.6) and a little longer at random
+/// (9.8 ms, not 9.2):
+/// `docs/fidelity/gaps/memory-held.md`.
 pub const LOADERS_CACHE: usize = 192 << 20;
 
 /// Decoded blocks of one archive, the longest unused let go first; one

@@ -178,8 +178,9 @@
 //! archives or the executable are committed.
 
 use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use m2_math::{RawMatrix44, RawQuat, RawVec3};
 
@@ -353,6 +354,12 @@ impl Transform {
         },
     };
 
+    /// Its values' bits, to tell it from any other.
+    fn bits(&self) -> [u32; DOFS] {
+        let (t, r, s) = (self.translation, self.rotation, self.scale);
+        [t.x, t.y, t.z, r.x, r.y, r.z, r.w, s.x, s.y, s.z].map(f32::to_bits)
+    }
+
     fn from_values(v: &[f32; DOFS]) -> Self {
         Self {
             translation: RawVec3 {
@@ -424,8 +431,9 @@ pub struct ClipHeader {
     pub unk_0x14: [u32; 4],
 }
 
-/// A skeletal clip. Its keys stay as the asset stores them and are unpacked
-/// as it is sampled ([`Keys`]); clones share them.
+/// A skeletal clip. A wavelet or delta clip's keys stay packed as the asset
+/// stores them and are unpacked as it is sampled ([`Keys`]). Clones share
+/// them, and so do clips parsed from the same asset more than once.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Clip {
     pub header: ClipHeader,
@@ -440,7 +448,9 @@ pub struct Clip {
     keys: Arc<Keys>,
 }
 
-/// A clip's keys, in the form its asset has them.
+/// A clip's keys: a wavelet or delta clip's buffer as its asset has it, an
+/// interleaved clip's as transforms (its asset's 48 bytes a track and frame
+/// without the padding, 40).
 ///
 /// From the 360 code: `ResRegAnimation_Load` (0x8240E730) copies the clip
 /// object with its buffer out of the packfile, whichever the encoding, and
@@ -481,6 +491,30 @@ impl Keys {
         })
     }
 
+    /// The keys just read, or the same ones if a clip in use has them: each
+    /// hero's rig, a co-op partner's and the people's read the same clips.
+    /// Packed keys are checked unless they are known.
+    fn shared(stored: Stored) -> Result<Arc<Self>, AnimationError> {
+        static KNOWN: Mutex<Known> = Mutex::new(Known::new());
+        // A panic elsewhere leaves it as good as it was.
+        let known = || KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+        let hash = stored.content_hash();
+        if let Some(keys) = known().find(hash, &stored) {
+            return Ok(keys);
+        }
+        if let Stored::Packed(p) = &stored {
+            p.check()?;
+        }
+        let mut known = known();
+        // Another thread may have read them meanwhile.
+        if let Some(keys) = known.find(hash, &stored) {
+            return Ok(keys);
+        }
+        let keys = Self::new(stored);
+        known.add(hash, &keys);
+        Ok(keys)
+    }
+
     /// About how many bytes of heap they take, for the memory log.
     pub fn heap_bytes(&self) -> usize {
         size_of::<Self>()
@@ -516,6 +550,61 @@ impl Keys {
             }
             Stored::Packed(_) => None,
         }
+    }
+}
+
+impl Stored {
+    fn content_hash(&self) -> u64 {
+        let mut h = DefaultHasher::new();
+        match self {
+            Self::Frames(all) => all.iter().for_each(|t| t.bits().hash(&mut h)),
+            Self::Packed(p) => p.hash(&mut h),
+        }
+        h.finish()
+    }
+
+    /// Whether they are the same to the bit.
+    fn same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Frames(a), Self::Frames(b)) => {
+                a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.bits() == b.bits())
+            }
+            (Self::Packed(a), Self::Packed(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
+/// The keys of the clips in use, by a hash of what they hold. It keeps none
+/// of them itself.
+struct Known {
+    keys: Option<HashMap<u64, Weak<Keys>>>,
+    /// How many entries it may have before those gone are cleared out.
+    room: usize,
+}
+
+impl Known {
+    const ROOM: usize = 1024;
+
+    const fn new() -> Self {
+        Self {
+            keys: None,
+            room: Self::ROOM,
+        }
+    }
+
+    fn find(&self, hash: u64, stored: &Stored) -> Option<Arc<Keys>> {
+        let keys = self.keys.as_ref()?.get(&hash)?.upgrade()?;
+        keys.stored.same(stored).then_some(keys)
+    }
+
+    fn add(&mut self, hash: u64, keys: &Arc<Keys>) {
+        let all = self.keys.get_or_insert_default();
+        if all.len() >= self.room {
+            all.retain(|_, k| k.strong_count() > 0);
+            self.room = (2 * all.len()).max(Self::ROOM);
+        }
+        all.insert(hash, Arc::downgrade(keys));
     }
 }
 
@@ -636,6 +725,7 @@ impl Clip {
     }
 
     /// Parses an animation asset, unpacking all its keys once to check them.
+    /// If a clip in use has the same keys, it shares them.
     pub fn parse(asset: &[u8]) -> Result<Self, AnimationError> {
         let u = Ucfx::parse(asset)?;
         let mut found: [Option<&[u8]>; 4] = [None; 4];
@@ -709,7 +799,6 @@ impl Clip {
                     Codec::Wavelet => read_wavelet(section, clip, track_count)?,
                     _ => read_delta(section, clip, track_count)?,
                 };
-                packed.check()?;
                 (packed.frames, Stored::Packed(packed))
             }
         };
@@ -720,7 +809,7 @@ impl Clip {
             root_track,
             layout_signature,
             events,
-            keys: Keys::new(keys),
+            keys: Keys::shared(keys)?,
         })
     }
 
@@ -990,7 +1079,7 @@ enum Source {
 }
 
 /// A compressed clip's buffer as stored, and where in it things are.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Eq, Hash)]
 struct Packed {
     frames: u32,
     tracks: u32,
@@ -1010,7 +1099,7 @@ struct Packed {
 }
 
 /// How a compressed clip's blocks are laid out.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Eq, Hash)]
 enum Blocks {
     /// Wavelets, each block where the table at this buffer index says.
     Wavelet { table: usize },
@@ -2043,6 +2132,62 @@ mod tests {
         }
         // What playing it unpacked is bounded for all clips together.
         assert!(unpacked_held().1 <= UNPACKED_MOST);
+    }
+
+    /// Each rig (a hero's, a partner's, the people's) parses its clips
+    /// again; those in use are held once all the same, and none after.
+    #[test]
+    fn a_clip_parsed_again_shares_the_keys_held() {
+        // (Of a length no other test has, whose clips would hold them.)
+        let src = source(43);
+        for pack in [src.wavelet(), src.delta(), src.interleaved()] {
+            let (one, other) = (asset(pack.clone(), 3, false), asset(pack, 3, true));
+            let first = Clip::parse(&one).unwrap();
+            let again = Clip::parse(&one).unwrap();
+            assert!(Arc::ptr_eq(first.keys(), again.keys()));
+            assert_eq!(first, again);
+            // The keys only: the rest is each asset's own.
+            let events = Clip::parse(&other).unwrap();
+            assert!(Arc::ptr_eq(first.keys(), events.keys()));
+            assert_ne!(first.events, events.events);
+            let gone = Arc::downgrade(first.keys());
+            drop((first, again, events));
+            assert!(gone.upgrade().is_none());
+        }
+        // Others are not taken for the same.
+        let clip = |n: u32| Clip::parse(&asset(source(n).wavelet(), 3, false)).unwrap();
+        assert!(!Arc::ptr_eq(clip(43).keys(), clip(44).keys()));
+    }
+
+    /// Keys let go of don't pile up in the list of those in use.
+    #[test]
+    fn the_list_of_keys_in_use_stays_small() {
+        let keys = |x: f32| {
+            let mut t = Transform::IDENTITY;
+            t.translation.x = x;
+            Keys::new(Stored::Frames(vec![t]))
+        };
+        let mut known = Known::new();
+        let held: Vec<_> = (0..10).map(|i| keys(i as f32)).collect();
+        for k in &held {
+            known.add(k.stored.content_hash(), k);
+        }
+        for i in 0..5 * Known::ROOM {
+            let k = keys(100.0 + i as f32);
+            known.add(k.stored.content_hash(), &k);
+            assert!(known.keys.as_ref().unwrap().len() <= Known::ROOM);
+        }
+        for k in &held {
+            let found = known.find(k.stored.content_hash(), &k.stored).unwrap();
+            assert!(Arc::ptr_eq(&found, k));
+        }
+        // The same hash alone is not enough.
+        let one = &held[0];
+        assert!(
+            known
+                .find(one.stored.content_hash(), &held[1].stored)
+                .is_none()
+        );
     }
 
     #[test]

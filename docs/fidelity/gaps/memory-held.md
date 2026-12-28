@@ -23,13 +23,22 @@ are still to confirm it.** The log and the other owners are in
      are given as 3 by 5, 3 by 10 and 3 by 10). A delta or wavelet
      clip that is unloaded has its blocks taken out
      (`ResRegAnimation_ReleaseStreams` 0x8240EFD0).
+   - A resource has one count of its users and is unloaded with the last
+     (`ResMgr_Release` 0x82846D48), so a clip is there once whoever plays
+     it (inferred: not traced for clips).
    - Unknown: which block goes when the cache is full.
 2. **Ours, before**: every clip unpacked whole as it was read, 40 bytes a
    track and frame, and again whole for each skeleton it was bound to.
-3. **Ours, now** (`m2-assets` `animation.rs`): the stored buffer is kept,
-   once for all skeletons. Unpacked blocks are kept as the 360 does, but up
-   to 16 MB (invented): a crowd's would not fit 269 KB, and ours hold whole
-   transforms, not the moving values alone.
+   A hero other than Jennifer, or in another outfit, and a co-op partner
+   each read all the clips that fit them again, beside the people's.
+3. **Ours, now** (`m2-assets` `animation.rs`): a wavelet or delta clip's
+   stored buffer is kept. The 73 interleaved clips have nothing to unpack:
+   they are kept as transforms, 40 bytes where the asset has 48. A clip read
+   again shares the keys of the one in use, found by all they hold
+   (`Keys::shared`), so they are there once for all rigs.
+   Unpacked blocks are kept as the 360 does, but up to 16 MB (invented): a
+   crowd's would not fit 269 KB, and ours hold whole transforms, not the
+   moving values alone.
 4. **Measured**, on all 4,232 skeletal clips of the 360's `vz.wad`, their
    words turned round to the PC's order (as many clips, and as many of each
    encoding, as `animation.rs` gives for the PC's archives):
@@ -48,6 +57,17 @@ are still to confirm it.** The log and the other owners are in
    tries). The times are of one thread of the development machine, with
    other work running on it. How many clips a frame of play samples was
    not counted.
+
+   The same clips read again, as another hero's rig does:
+
+   | rigs' sets in use | keys held | held if each had its own | reading the last set |
+   |---|---|---|---|
+   | 1 | 87.3 MB | 87.5 MB | 0.32 s |
+   | 2 | 87.3 MB | 175.0 MB | 0.08 s |
+   | 3 | 87.3 MB | 262.5 MB | 0.09 s |
+
+   Beside its keys a set takes 1.8 MB, and some 10 MB at most for what
+   binds it to a skeleton (estimated: 32 bytes a clip and bone).
 
 ## Archive readers
 
@@ -76,6 +96,9 @@ are still to confirm it.** The log and the other owners are in
    | one of 128 MB | 128 MB | 8.7 ms | 11.0 ms |
    | one of 64 MB | 63 MB | 18.6 ms | 20.8 ms |
 
+   So 192 MB costs the loaders nothing near one another and 0.6 ms a
+   request at random.
+
    The time is that of reading and inflating what was not kept, on the
    loading threads. It is a simulation of what play asks for, not a
    recording of it. Reading a block took 0.5 ms at the median, 15 ms at the
@@ -87,6 +110,8 @@ are still to confirm it.** The log and the other owners are in
   on this version, against the 1,021 to 1,068 MB and 954 to 975 MB of the
   same contracts before. The second is to show `island and prop loaders` at
   192 MB or less.
+  The first is to come to some 100 MB, and some 10 MB more for each further
+  set (another hero than Jennifer, a partner).
 - The main thread's reader, the HUD's, and the sounds' short-lived ones
   still keep up to 256 MB each. How full they get was not measured here.
 - Textures (1.3 to 1.4 GB in the same logs) are not touched.
