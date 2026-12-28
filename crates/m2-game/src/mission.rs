@@ -468,8 +468,7 @@ impl ScriptNames {
             }
         }
         // The object scripts the port runs: no script imports them by name
-        // (the engine loads them for their objects), but the faction
-        // manager's `Init` calls `FactionZone.Init` as a global.
+        // (the engine loads them for their objects).
         for (name, _) in OBJECT_SCRIPTS {
             spelled
                 .entry(name.to_ascii_lowercase())
@@ -1128,6 +1127,7 @@ impl Mission {
         host.nil_globals(names.contract_globals.iter().map(String::as_str))?;
 
         let globals = host.lua().globals();
+        let faction_zone: mlua::Value = globals.raw_get("FactionZone")?;
         let import: Function = globals.get("import")?;
         let mut failures = Vec::new();
         for name in names.spelled.values() {
@@ -1136,6 +1136,7 @@ impl Mission {
                 Err(e) => failures.push(format!("module {name}: {e}")),
             }
         }
+        crate::trespass::keep_library(host.lua(), faction_zone)?;
         // Entry scripts' environments, as `Scripts.<hash>`.
         let modules: Vec<u32> = host.modules().iter().filter_map(|m| m.1).collect();
         let entries = host.lua().create_table()?;
@@ -1689,6 +1690,11 @@ impl Mission {
             }
         }
         lap.mark("lua: object scripts made");
+        if game_dt > 0.0 {
+            let crossed = crate::trespass::update(&self.world);
+            self.log
+                .extend(crossed.iter().map(|l| format!("  t={now:.1} {l}")));
+        }
         for t in self.events.take_trace() {
             self.log.push(format!("  t={:.1} event {t}", self.now));
         }
