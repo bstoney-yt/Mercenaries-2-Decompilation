@@ -124,6 +124,7 @@ mod orders;
 mod pad;
 mod padtable;
 mod paradrop_check;
+mod part_wear;
 mod particles;
 mod path_hints;
 mod paths;

@@ -639,6 +639,9 @@ pub struct Templates {
     /// Each template's parts' health and the part that burns, by id
     /// ([`crate::vehicle_damage::read`]).
     pub part_healths: HashMap<u32, crate::vehicle_damage::PartHealths>,
+    /// Each template's `NodeHealth` records, by id: what an object's node
+    /// table is built from ([`crate::node_health::read`]).
+    pub node_health: HashMap<u32, Vec<crate::node_health::NodeRecord>>,
     /// The mixer profile each person template's `ModelMixerProfile`
     /// names (`VZ Soldier`, `VZ Officer`: which of its model's parts it
     /// may wear, [`m2_assets::mixer`]), by name, lower case, where it
@@ -1751,6 +1754,7 @@ impl Templates {
             links: crate::lights::links(&db),
             ai_hints: crate::path_search::read_hints(&db),
             part_healths: crate::vehicle_damage::read(&db),
+            node_health: crate::node_health::read(&db),
             leavings: crate::pickup::read(&db),
             ruined: ruined(&db),
             trees: labelled(&db, TREE_LABEL),

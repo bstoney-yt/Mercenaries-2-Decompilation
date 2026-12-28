@@ -2047,6 +2047,27 @@ impl ModelParts {
             .collect()
     }
 
+    /// The name hashes of part `k`'s own node and of those above it, the
+    /// nearest first.
+    pub fn names_up(&self, k: usize) -> Vec<u32> {
+        let node = self.states.machines.get(k).and_then(|m| m.node);
+        let up = |&n: &u16| self.nodes.get(usize::from(n)).and_then(|x| x.parent);
+        std::iter::successors(node, up)
+            .take(self.nodes.len() + 1)
+            .filter_map(|n| self.node_name(usize::from(n)))
+            .collect()
+    }
+
+    /// Whether the model has a node named `name` (a name hash).
+    pub fn has_node(&self, name: u32) -> bool {
+        self.nodes.iter().any(|n| n.name_hash == name)
+    }
+
+    /// Whether part `k` stands: neither it nor one it stands on is `down`.
+    pub fn stands(&self, k: usize, down: impl Fn(usize) -> bool) -> bool {
+        !self.gone(k, down)
+    }
+
     /// The box of what part `k` shows intact (model space), if anything.
     pub fn part_box(&self, k: usize) -> Option<(Vec3, Vec3)> {
         self.boxes.get(k).copied().flatten()
@@ -2113,13 +2134,26 @@ impl ModelParts {
         }
     }
 
+    /// Parts made by hand with their root node named `name`, for tests.
+    #[doc(hidden)]
+    pub fn rooted(mut self, name: u32) -> Self {
+        self.nodes[0].name_hash = name;
+        self
+    }
+
     /// The box part `k`'s own collision shapes fill (model space), if it
     /// has any.
     pub fn shape_box(&self, k: usize) -> Option<(Vec3, Vec3)> {
+        self.shapes_box(Some(k))
+    }
+
+    /// The box the collision shapes on `part` fill (`None`: those on no
+    /// part), as [`shape_box`](Self::shape_box).
+    pub fn shapes_box(&self, part: Option<usize>) -> Option<(Vec3, Vec3)> {
         let mut points = self
             .meshes
             .iter()
-            .filter(|(part, ..)| *part == Some(k))
+            .filter(|(on, ..)| *on == part)
             .flat_map(|(_, v, ..)| v.iter().copied());
         let first = points.next()?;
         Some(points.fold((first, first), |(lo, hi), p| (lo.min(p), hi.max(p))))
