@@ -19,6 +19,30 @@ That rule came from an inference of 2026-12-13: the 360 gives its cast no
 collector for what it touches at the start, so such things were taken not to
 count. The function that does the cast says otherwise (below).
 
+## An earlier fix this undoes
+
+The inference came with a fix for a fault that was seen. On 2026-12-13
+(commit 54fb11c4) VzaCon001's vehicle drop stalled among a building's parts:
+every sweep started inside one of them and read blocked at 0 m, and the pilot
+only went on turning their way up. Leaving out what the box starts in was the
+fix. For everything but the ground, the sweep now has the rule from before
+that commit again, because it is the original's.
+
+**So that stall could come back, and whether it does is not known.** Deliveries
+use the same sweep. What speaks against it:
+
+- The review of this change flew 11 made-up layouts of objects with the old and
+  the new sweep, 44 flights each: none stalled with the new, 5 with the old.
+- The delivery tests in the engine pass.
+
+Neither has the real place in it. `deliveryspot`, the probe that flies a
+delivery at a real place, cannot read the 360's archives, so VzaCon001's was
+not flown again. Should it stall there, the cause is to be looked for
+elsewhere (the place and shape of the parts, the box, the way it turns):
+leaving out what the box touches is not what the original does.
+
+## Measured
+
 Flown at a wall 40 m wide from 10 m up, in the engine alone, 90 s at most (the
 port's stand-in helicopter; heights of 40, 70 and 120 m, distances of 6 to
 25 m, one point behind the building and one above and behind it):
@@ -75,6 +99,8 @@ helicopter at a building was made or found.
 
 ## Unknown
 
+- **Unproven:** that VzaCon001's vehicle drop still gets out from among the
+  building's parts it stalled in before 54fb11c4 (above).
 - Which building, helicopter and order the report was about.
 - How the original's own helicopters fare in the streets of Maracaibo.
 
@@ -93,3 +119,7 @@ Draw attack helicopters near tall buildings in Maracaibo and watch whether they
 keep moving and shooting. One that meets a wall should climb or turn along it.
 A helicopter the scripts send to a place logs `flies ... to ... (MoveTo)`, then
 `'s path: Done`.
+
+Then VzaCon001's vehicle drop: call it and watch the helicopter come in, let go
+of the vehicle and leave. It should not hang among the parts of the building
+there. Do the same for a delivery called close beside a building.

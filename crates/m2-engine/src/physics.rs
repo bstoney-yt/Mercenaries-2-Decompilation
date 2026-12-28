@@ -11816,7 +11816,10 @@ impl Physics {
         // at fraction 0. `stop_at_penetration: false` is that rule, part by
         // part. Before, anything the box started inside was left out whole
         // (inferred then, and wrong): a pilot against a building flew at
-        // it for good (#1753).
+        // it for good (#1753). That had been done (54fb11c4, 2026-12-13) for
+        // VzaCon001's vehicle drop, which stalled among a building's parts
+        // with every sweep blocked at 0 m; it has not been flown there again
+        // (docs/fidelity/gaps/helicopter-against-a-building.md).
         //
         // A terrain cell is one body for a whole stretch of ground, and a
         // pilot climbs out of ground its box starts in

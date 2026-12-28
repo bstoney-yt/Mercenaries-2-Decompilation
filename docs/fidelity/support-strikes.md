@@ -256,8 +256,10 @@ spins; [gap note](gaps/helicopter-delivery.md)). Whether `HeliDeliver` sends a y
 Traced:
 
 - It only runs for a helicopter (type byte 3); for anything else it ends
-  at once (result 3). If its way is blocked it sidesteps as above and
-  keeps running (result 2).
+  at once (result 3). With someone grappled on, or a hijacker aboard, it
+  heads for the point 10 m ahead as above (0x822AE888, called at
+  0x822AFFE0) and keeps running (result 2). That is not about obstacles
+  (corrected 2026-12-28).
 - **Aim point:** the middle of the target's bounds turned into the world
   (half the sum of the bounds' corners, rotated by the body and added to
   its position); with no physics body, the target's position.
