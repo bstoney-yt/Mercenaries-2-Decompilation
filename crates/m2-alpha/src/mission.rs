@@ -34,6 +34,7 @@ use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
 use crate::mem_log::{Every, SAY_EVERY};
 use m2_assets::{WadArchive, name_hash};
+use m2_engine::heli_path::{AtEnd, HeliPath};
 use m2_engine::memory::{self, Held};
 use m2_engine::vehicle::DRIVABLE;
 use m2_engine::winch::WinchState;
@@ -233,9 +234,12 @@ pub type Rings = (String, [u8; 3], Vec<(f32, f32)>);
 /// as the HUD shows it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MarkerView {
-    /// Where: its height over its target; over the soldier a spawn target
-    /// placed, where he is now.
+    /// Where: its height over its target, and its lift; over the soldier a
+    /// spawn target placed, where he is now.
     pub at: Vec3,
+    /// How much of that is its target's body's height, metres
+    /// ([`lift_markers`]).
+    pub lift: f32,
     /// Its texture (`HUD_objective_destroy`).
     pub icon: String,
     /// RGBA.
@@ -1631,6 +1635,9 @@ pub struct MissionLink {
     marked: HashMap<u32, Vec3>,
     /// The markers logged, by handle.
     markers_logged: HashSet<u32>,
+    /// How far each marker is raised over its target's body, by handle
+    /// ([`lift_markers`]).
+    marker_lifts: HashMap<u32, f32>,
     /// The radar's blips as last logged.
     blips_logged: BlipLog,
     /// Whether each object `ObjectIsVisible` events wait for was on
@@ -1854,6 +1861,7 @@ impl MissionLink {
             ashore_for: 0.0,
             marked: HashMap::new(),
             markers_logged: HashSet::new(),
+            marker_lifts: HashMap::new(),
             blips_logged: BlipLog::default(),
             sighted: HashMap::new(),
             saves: Vec::new(),
@@ -3325,7 +3333,8 @@ impl MissionLink {
         }
         // Vehicles the scripts sent along a path drove it to its end, or
         // gave up past the goal's `Timeout` ([`crate::paths`]).
-        for (by, done) in game.paths.take_ended() {
+        let flown = game.gunships.take_ended();
+        for (by, done) in game.paths.take_ended().into_iter().chain(flown) {
             mission.goal_ended(by, done);
         }
         // The orders they have besides ([`crate::orders`]).
@@ -5112,7 +5121,6 @@ impl MissionLink {
             // there for good.
             game.combat.fanfare_waiting = (self.failed || self.completed.is_some())
                 && waiting_fanfare(mission.lua()).is_some();
-            mission.set_player_reserve(GRENADE, game.combat.grenades);
             // Called on foot, on land, as the support menu is.
             let on_land = game.on_foot
                 && game.scene.player.as_ref().is_some_and(|p| {
@@ -5238,9 +5246,7 @@ impl MissionLink {
             };
             self.counts.flown += flown;
             self.counts.burst += burst;
-            mission.set_player_reserve("C4", game.combat.charges);
-            let spare = game.combat.rifle_rounds.stored;
-            mission.set_player_reserve(CARBINE, spare.div_ceil(combat::RIFLE_CLIP));
+            mission.set_player_weapons(&game.combat.held_weapons());
             crate::spans::time("scripts: look", || look(game, mission, &mut self.sighted));
             // The score's action level, from those hostile and aware of
             // her, grouped as the 360 does by the seat they are in: the
@@ -5579,25 +5585,8 @@ impl MissionLink {
                              start at 0 until the scripts give them a reserve (the explosives \
                              box shows 0 till then)"
                         );
-                        // The first weapon named is the gun in the
-                        // rifle's place (the first contract's `Carbine`,
-                        // PmcCon001's `Assault Rifle`), as its template
-                        // says; else the carbine.
-                        let gun = weapons
-                            .first()
-                            .and_then(|w| game.scene.arms()?.named(w))
-                            .map(|spec| game.combat.stock(spec));
-                        match gun {
-                            Some(rifle) => {
-                                eprintln!(
-                                    "mission: her gun is the {} ({} a clip)",
-                                    rifle.name, rifle.clip
-                                );
-                                game.combat.scripted_gun(rifle);
-                            }
-                            None => game.combat.carbine_only(),
-                        }
-                        game.combat.carry_thrown(weapons.iter().map(String::as_str));
+                        let arms = game.scene.arms();
+                        game.combat.scripted_weapons(arms, weapons);
                         game.combat.scripted_loadout = true;
                     }
                     Command::Reserve {
@@ -5611,6 +5600,8 @@ impl MissionLink {
                             game.combat.grenades = (*rounds).min(combat::MAX_GRENADES);
                         } else if weapon.eq_ignore_ascii_case("C4") {
                             game.combat.charges = *rounds;
+                        } else if weapon.eq_ignore_ascii_case("Proximity Mine") {
+                            game.combat.mines = *rounds;
                         } else if let Some(s) = game
                             .combat
                             .smoke
@@ -5770,6 +5761,24 @@ impl MissionLink {
             crate::spans::time("scripts: markers", || {
                 follow_markers(game, mission, &mut self.marked, &mut self.markers_logged);
                 let w = mission.world().borrow();
+                let height = |g: u32| building_height(&game.scene, g);
+                for (handle, lift) in lift_markers(&w.hud, &mut self.marker_lifts, height) {
+                    let Some(m) = w.hud.markers.get(&handle) else {
+                        continue;
+                    };
+                    let g = m.target.unwrap_or_default();
+                    let Some(o) = w.objects.get(&g) else {
+                        continue;
+                    };
+                    eprintln!(
+                        "mission: marker {} on {:?} ({g:#x}) raised {lift:.1} m, its body's \
+                         height, over {:.1}, {:.0} m from her",
+                        m.icon,
+                        o.name,
+                        Vec3::from(o.position),
+                        Vec3::from(o.position).distance(game.focus()),
+                    );
+                }
                 let place = |g: u32| {
                     let o = w.objects.get(&g)?;
                     Some((o.name.clone(), Vec3::from(o.position)))
@@ -7061,7 +7070,7 @@ impl MissionLink {
             let at = self.marked.get(&g).copied();
             Some((at.unwrap_or_else(|| Vec3::from(o.position)), o.yaw))
         };
-        let markers = marker_views(hud, place);
+        let markers = marker_views(hud, &self.marker_lifts, place);
         let models = self.marker_models(&w);
         let radar = radar_views(mission.lua(), &hud.radar, place);
         MissionView {
@@ -7547,18 +7556,22 @@ fn radar_regions(lua: &mlua::Lua) -> Vec<RadarRegion> {
 }
 
 /// The markers the scripts have up as the HUD shows them: each over its
-/// target's place (`place`). One whose target isn't in the world is kept
-/// and shows once it is.
+/// target's place (`place`), raised by its lift in `lifts`
+/// ([`lift_markers`]). One whose target isn't in the world is kept and
+/// shows once it is.
 fn marker_views(
     hud: &m2_game::hud::Hud,
+    lifts: &HashMap<u32, f32>,
     place: impl Fn(u32) -> Option<(Vec3, f32)>,
 ) -> Vec<MarkerView> {
     hud.markers
         .iter()
         .filter_map(|(handle, m)| {
             let (at, _) = place(m.target?)?;
+            let lift = lifts.get(handle).copied().unwrap_or(0.0);
             Some(MarkerView {
-                at: at + Vec3::Y * m.height,
+                at: at + Vec3::Y * (m.height + lift),
+                lift,
                 icon: m.icon.clone(),
                 colour: m.colour,
                 near: m.near,
@@ -7693,7 +7706,14 @@ impl Fleet {
                             let at = Vec3::from(o.position);
                             // As its layer authored it, or where the
                             // scripts made or moved it.
-                            let put = turn.map_or(Put::Given, Put::Authored);
+                            // One flown for its pilot's order may be in
+                            // the air.
+                            let flown = v.spec.is_helicopter() && game.gunships.owns(g);
+                            let put = match turn {
+                                Some(q) if flown => Put::Flown(q),
+                                Some(q) => Put::Authored(q),
+                                None => Put::Given,
+                            };
                             if w.winch.get(&g).is_some_and(Option::is_some)
                                 || game.scene.flights.carrying(g)
                                 || !place(physics, v, at, o.yaw, put)
@@ -7701,7 +7721,7 @@ impl Fleet {
                                 return false;
                             }
                             // For `--parked-settle-check`.
-                            if !v.spec.is_boat() {
+                            if !v.spec.is_boat() && !flown {
                                 let given = turn.is_none();
                                 let t = turn
                                     .unwrap_or_else(|| m2_math::glam::Quat::from_rotation_y(o.yaw));
@@ -7834,7 +7854,12 @@ impl Fleet {
             .iter()
             .filter(|(g, o)| may_load_as_vehicle(**g, o) && !self.requested.contains(*g))
             .filter_map(|(&g, o)| {
-                let d = wanted_at(Vec3::from(o.position), near, o.wake_radius())?;
+                let at = Vec3::from(o.position);
+                // One ordered to fly comes first, from wherever it is.
+                let d = match game.gunships.owns(g) {
+                    true => -1.0,
+                    false => wanted_at(at, near, o.wake_radius())?,
+                };
                 Some((d, g, o))
             })
             .filter_map(|(d, g, o)| {
@@ -7842,7 +7867,7 @@ impl Fleet {
                 let models = object_models(g, &o.name, placed, island, &catalogue.vehicles);
                 (!models.is_empty()).then_some((d, g, models))
             })
-            .filter(|(_, g, models)| !ai_flown(&w, *g, models))
+            .filter(|(_, g, models)| game.gunships.owns(*g) || !ai_flown(&w, *g, models))
             // One of the layers' patrol boats the traffic already put out
             // ([`crate::traffic`]), or road traffic, is that one: left to it.
             .filter(|(_, g, _)| {
@@ -9161,8 +9186,18 @@ fn seat_aboard(
     true
 }
 
+/// What a flown path does at its end, by its goal's `Mode`.
+fn heli_at_end(mode: m2_game::path_order::PathMode) -> AtEnd {
+    use m2_game::path_order::PathMode;
+    match mode {
+        PathMode::Oneway => AtEnd::Done,
+        PathMode::Loop => AtEnd::Loop,
+        PathMode::Bounce => AtEnd::Bounce,
+    }
+}
+
 /// Whether the scripts' object `vehicle` is a helicopter (its template's
-/// physics is `_HelicopterPhysics`).
+/// physics is `_HelicopterPhysics`), by its own name.
 fn script_helicopter(game: &Game, mission: &Mission, vehicle: u32) -> bool {
     let Some(world) = game.scene.world.as_ref() else {
         return false;
@@ -9172,6 +9207,24 @@ fn script_helicopter(game: &Game, mission: &Mission, vehicle: u32) -> bool {
         world.index.template_db.get(&o.name).and_then(|t| t.vehicle)
             == Some(m2_engine::world::VehicleKind::Helicopter)
     })
+}
+
+/// Whether `vehicle`, whose driver is sent along a path, is a helicopter:
+/// by what it is in play, else by the template its layer placed it as, else
+/// by its name. A path is often given as its layer comes in, before the
+/// vehicle is loaded, and a layer's entity has a name of its own
+/// (`JetCon001_AttackCopter`), which [`script_helicopter`] doesn't know.
+fn flies_paths(game: &Game, mission: &Mission, vehicle: u32) -> bool {
+    use m2_engine::world::VehicleKind;
+    if let Some(i) = crate::orders::vehicle_index(&game.scene.vehicles, vehicle) {
+        return game.scene.vehicles[i].spec.is_helicopter();
+    }
+    let templates = game.scene.world.as_ref().map(|w| &w.index.template_db);
+    let w = mission.world().borrow();
+    let placed = w.placed_as.get(&vehicle);
+    let name = placed.or_else(|| w.objects.get(&vehicle).map(|o| &o.name));
+    let template = name.and_then(|n| templates?.get(n));
+    template.is_some_and(|t| t.vehicle == Some(VehicleKind::Helicopter))
 }
 
 fn is_spawn(world: &m2_engine::World, guid: u32) -> bool {
@@ -9718,6 +9771,51 @@ fn follow_markers(
             );
         }
     }
+}
+
+/// Raises the markers over the buildings they are on: each up in `hud`
+/// whose target `height` has a body for goes that body's height over its
+/// place, kept in `lifts` by handle while the marker is up. Returns the
+/// ones just raised.
+///
+/// From the 360 code: `Marker.AddBlip` leaves a marker's lift at -1
+/// (0x8231AEE8, 0x823815D8). While it is not over 0, each update takes the
+/// height of the followed object's physics body for it, its box in its own
+/// space (0x82382578, 0x82182FF8): one whose body isn't there yet asks
+/// again, one that has it keeps it. The blip list adds it to the object's
+/// place and the script's offset (0x82377FD8).
+fn lift_markers(
+    hud: &m2_game::hud::Hud,
+    lifts: &mut HashMap<u32, f32>,
+    height: impl Fn(u32) -> Option<f32>,
+) -> Vec<(u32, f32)> {
+    lifts.retain(|handle, _| hud.markers.contains_key(handle));
+    let mut raised = Vec::new();
+    for (&handle, m) in &hud.markers {
+        if lifts.contains_key(&handle) {
+            continue;
+        }
+        if let Some(h) = m.target.and_then(&height).filter(|h| *h > 0.0) {
+            lifts.insert(handle, h);
+            raised.push((handle, h));
+        }
+    }
+    raised
+}
+
+/// How high the body of object `g` is, if it is a building or another
+/// fixed prop. None for people and vehicles, whose markers stay where the
+/// script's own offset puts them: the 360's rule covers them as well, but
+/// what it comes to for them is not established
+/// (docs/fidelity/gaps/bounty-markers.md).
+fn building_height(scene: &crate::scene::Scene, g: u32) -> Option<f32> {
+    use m2_engine::StaticKey;
+    let world = scene.world.as_ref()?;
+    let own = world.physics.static_height(StaticKey::Entity(g));
+    own.or_else(|| {
+        let i = world.object_of_entity(g)?;
+        world.physics.static_height(StaticKey::Object(i))
+    })
 }
 
 /// The radar's blips on an object as last logged: each one's target,
@@ -11041,6 +11139,15 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
         game.scene.people.release(*guid);
         game.gunships.hold(*guid);
     }
+    // And of a path flown ([`crate::gunships`]).
+    if let Command::Goal { guid, .. }
+    | Command::Order { guid, .. }
+    | Command::ClearGoals { guid }
+    | Command::Remove(guid) = c
+        && game.gunships.quit_path(*guid)
+    {
+        eprintln!("mission: {guid:#x} leaves the path they fly");
+    }
     // A person the scripts make (`Pg.Spawn` of a person's template) stands
     // as a layer's spawn would; one they take away goes.
     match c {
@@ -11841,9 +11948,34 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
                 None => lap.clone(),
             };
             match vehicle {
-                // Not ported: a helicopter along a path.
-                Some(v) if script_helicopter(game, mission, v) => {
-                    fleet.refuse(*guid, "its helicopter flies no path here");
+                // A helicopter's pilot flies it ([`m2_engine::heli_path`]).
+                Some(v) if flies_paths(game, mission, v) => {
+                    let (driver, label) = {
+                        let w = mission.world().borrow();
+                        let label = w.objects.get(&v).map(|o| o.name.clone());
+                        (w.driver_of(v), label.unwrap_or_default())
+                    };
+                    let flying = game.scene.flights.flying(*guid);
+                    let at_end = heli_at_end(order.mode);
+                    let flight = HeliPath::new(&route, &lap, at_end, *haste, order.timeout);
+                    match flight {
+                        // Not ported: one a delivery's flight has.
+                        _ if flying => fleet.refuse(*guid, "its helicopter is on a delivery"),
+                        _ if driver != Some(*guid) => {
+                            fleet.refuse(*guid, "they ride and don't fly it");
+                        }
+                        None => fleet.refuse(*guid, "its path has no points"),
+                        Some(flight) => {
+                            eprintln!(
+                                "mission: {guid:#x} flies {v:#x} along path {path:#x} ({} \
+                                 points, haste {haste:?}): {:.1?} to {:.1?}",
+                                route.len(),
+                                route[0],
+                                route[route.len() - 1],
+                            );
+                            game.gunships.send_along(v, *guid, &label, flight);
+                        }
+                    }
                 }
                 Some(v) if !route.is_empty() => {
                     eprintln!(
@@ -13719,6 +13851,198 @@ mod tests {
         }
     }
 
+    /// JetCon001's attack, on made-up data: a layer with a helicopter, its
+    /// pilot aboard, comes in, and its callback sends the pilot along a
+    /// path, before the vehicle can have loaded and under a name that is no
+    /// template's. The goal's callback hears of it only at the path's end.
+    /// Loaded from `start`, over ground or none; where it was, each step.
+    fn copter_sent_by_its_layer(start: Vec3, ground: bool, ends: [Vec3; 2]) -> Vec<Vec3> {
+        use m2_engine::world::{TemplateInfo, VehicleKind};
+        const COPTER: u32 = 0x70;
+        const TRUCK: u32 = 0x73;
+        const DT: f32 = 1.0 / 60.0;
+        let entity = |guid: u32, name: &str, at: Vec3| m2_game::mission::Entity {
+            guid,
+            name: name.into(),
+            at: at.to_array(),
+            yaw: 0.0,
+            rotation: [0.0, 0.0, 0.0, 1.0],
+            region: None,
+            labels: Vec::new(),
+            script: None,
+            script_data: None,
+            faction: None,
+            path: Vec::new(),
+            template: None,
+            crew: Vec::new(),
+            alarm: false,
+            association: None,
+            skirmish: None,
+            localized: None,
+        };
+        let mut copter = entity(COPTER, "The_Attacker", start);
+        copter.template = Some("A Copter (Driver)".into());
+        copter.crew = vec![("seat_driver".into(), "A Pilot".into())];
+        let mut truck = entity(TRUCK, "The_Truck", start);
+        truck.template = Some("A Truck".into());
+        let mut path = entity(0x72, "A_Path", ends[0]);
+        path.path = ends.map(|p| p.to_array()).to_vec();
+        let mut data = GameData::default();
+        data.layers
+            .insert("a_layer".into(), vec![copter, truck, path]);
+        let mut m = Mission::new(data, "Mattias", [0.0; 3]).unwrap();
+
+        let mut index = m2_engine::world::WorldIndex::default();
+        for (guid, name, kind) in [
+            (COPTER, "a copter (driver)", VehicleKind::Helicopter),
+            (TRUCK, "a truck", VehicleKind::Car),
+        ] {
+            let info = TemplateInfo {
+                model: Some(1),
+                vehicle: Some(kind),
+                engine: None,
+                person: false,
+                human: false,
+            };
+            index.template_db.by_name.insert(name.into(), info);
+            // As the index has a state layer's vehicles.
+            let placement = m2_engine::world::TemplatePlacement {
+                entity: guid,
+                name: name.into(),
+                position: start,
+                rotation: m2_math::glam::Quat::IDENTITY,
+                model: Some(1),
+                kind,
+                layer: 0,
+            };
+            index.state_vehicles.insert(guid, placement);
+        }
+        let mut backend = m2_render::NullBackend::new();
+        let mut scene = crate::Scene::new(&mut backend).unwrap();
+        let mut world = m2_engine::World::by_hand(index).unwrap();
+        if ground {
+            world.physics.add_static(
+                m2_engine::physics::StaticKey::Cell(1),
+                &m2_engine::physics::CollisionShape::cuboid(Vec3::new(900.0, 5.0, 900.0)),
+                Vec3::new(0.0, -5.0, 0.0),
+                m2_math::glam::Quat::IDENTITY,
+            );
+        }
+        world.physics.step(DT);
+        scene.world = Some(world);
+        scene.catalogue = Some(Default::default());
+        // Her, out of the reach vehicles are loaded in.
+        scene.player = Some(crate::player::Player::new(0.0, -2000.0, 0.0, None));
+        let mut game = Game::new(scene, crate::FlyCamera::looking_at(Vec3::ZERO, Vec3::Z));
+        let mut fleet = Fleet::default();
+
+        m.run(
+            r#"path_over = -1
+               Pg.LoadLayer("a_layer", function()
+                   Ai.Goal({ AIGuid = Vehicle.GetDriver(Pg.GetGuidByName("The_Attacker")),
+                       Goal = "PathMove", Target = Pg.GetGuidByName("A_Path"),
+                       Start = "Nearest", Mode = "Oneway", Haste = 1,
+                       Callback = function(who, how) path_over = how end })
+               end, {})"#,
+            "a layer with a helicopter",
+        )
+        .unwrap();
+        for c in m.take_commands() {
+            obey(&mut game, &m, &mut fleet, &c);
+        }
+        assert!(game.scene.vehicles.is_empty(), "ordered before it loads");
+        assert!(fleet.refused.is_empty(), "the order is refused");
+        assert!(game.gunships.owns(COPTER), "its pilot does not fly it");
+        assert!(!super::flies_paths(&game, &m, TRUCK));
+
+        // It is asked for though she is far and its pilot is aboard; then
+        // its model comes in.
+        fleet.sync(&mut game, &mut m, &[]);
+        assert!(fleet.requested.contains(&COPTER), "it is never loaded");
+        assert!(!fleet.requested.contains(&TRUCK));
+        let mut spec = crate::npc::tests::tank(Default::default());
+        spec.kind = m2_engine::vehicle::HELICOPTER.to_owned();
+        spec.wheels.clear();
+        spec.mass = 1500.0;
+        spec.tuning.flight = Some(m2_engine::tuning::FlightTuning::DEFAULT);
+        spec.tuning.flight_ai = spec.tuning.flight;
+        game.scene.vehicles.push(crate::scene::ParkedVehicle {
+            spec,
+            model: crate::npc::tests::empty_model(),
+            id: None,
+            wrecked: false,
+            guid: Some(COPTER),
+            spot: None,
+            crew: Vec::new(),
+            turret: 0.0,
+            hijack_nodes: Vec::new(),
+            door_turns: Vec::new(),
+            gun: 0.0,
+            aims: Vec::new(),
+            rolled: 0.0,
+            fake_wheels: None,
+            fired: 0,
+            mg_fired: 0,
+            mount_fired: Vec::new(),
+            damage: 0.0,
+            hit: 0.0,
+            parts: None,
+            loose: Vec::new(),
+            debris_thrown: false,
+            gone: false,
+        });
+        fleet.sync(&mut game, &mut m, &[]);
+        let id = game.scene.vehicles[0].id.expect("it is never placed");
+
+        let over = |m: &Mission| m.lua().globals().get::<i64>("path_over").unwrap();
+        let mut been = Vec::new();
+        while over(&m) < 0 && been.len() < 60 * 60 {
+            let Game {
+                gunships, scene, ..
+            } = &mut game;
+            let physics = &mut scene.world.as_mut().unwrap().physics;
+            let vehicles = &mut scene.vehicles;
+            gunships.fly(physics, vehicles, Vec3::ZERO, Vec3::ZERO, || 0.5, DT);
+            physics.step(DT);
+            been.push(physics.vehicle_transform(id).unwrap().w_axis.truncate());
+            for (by, done) in gunships.take_ended() {
+                m.goal_ended(by, done);
+            }
+        }
+        let at = *been.last().unwrap();
+        assert_eq!(over(&m), 1, "at {at}");
+        assert!(at.distance(ends[1]) < 15.0, "over at {at}");
+
+        // Another goal takes them off a path, and nobody hears of it.
+        let pilot = m.world().borrow().driver_of(COPTER).unwrap();
+        let flight = HeliPath::new(&ends, &ends, AtEnd::Loop, None, 0.0).unwrap();
+        game.gunships
+            .send_along(COPTER, pilot, "a helicopter", flight);
+        let none = Command::ClearGoals { guid: pilot };
+        obey(&mut game, &m, &mut fleet, &none);
+        assert!(!game.gunships.quit_path(pilot), "still on it");
+        assert!(game.gunships.take_ended().is_empty());
+        been
+    }
+
+    /// Placed in the air, with nothing under it.
+    #[test]
+    fn a_helicopters_pilot_flies_the_path_the_scripts_give() {
+        let ends = [Vec3::new(0.0, 40.0, 60.0), Vec3::new(40.0, 40.0, 200.0)];
+        let been = copter_sent_by_its_layer(Vec3::new(0.0, 30.0, 0.0), false, ends);
+        assert!(been.iter().all(|p| p.y > 20.0), "it fell");
+    }
+
+    /// Placed on the ground, it goes up 10 m before it goes anywhere.
+    #[test]
+    fn a_layers_helicopter_on_the_ground_takes_off_for_its_path() {
+        let ends = [Vec3::new(0.0, 40.0, 60.0), Vec3::new(40.0, 40.0, 200.0)];
+        let been = copter_sent_by_its_layer(Vec3::new(0.0, 0.1, 0.0), true, ends);
+        let low = been.iter().take_while(|p| p.y < 9.0);
+        let gone = low.map(|p| p.with_y(0.0).length()).fold(0.0, f32::max);
+        assert!(gone < 3.0, "{gone} m off before it was up");
+    }
+
     /// An effect that burns, started on a prop by a script (the oil rig
     /// tower's flame, with a second fire linked to it), burns no more once
     /// the script stops it or takes the prop away. Neither fire has an end
@@ -13856,7 +14180,7 @@ mod tests {
             })
         };
         let marks = |there: &[u32]| {
-            super::marker_views(&w.hud, |g| {
+            super::marker_views(&w.hud, &HashMap::new(), |g| {
                 there.contains(&g).then(|| (Vec3::X * g as f32, 0.0))
             })
         };
@@ -13867,6 +14191,115 @@ mod tests {
         let up = marks(&[0x71, 0x72]);
         assert_eq!(up.len(), 1);
         assert_eq!(up[0].at, Vec3::X * 0x72 as f32);
+    }
+
+    /// A marker on a tall building stands on top of it, not at its foot (a
+    /// bounty's tower), from when the building's body is there, and keeps
+    /// its height when the body goes.
+    #[test]
+    fn a_marker_stands_its_buildings_height_over_its_place() {
+        use m2_game::mission::{GameData, Mission};
+        let m = Mission::new(GameData::default(), "Mattias", [0.0; 3]).unwrap();
+        let run = |s: &str| m.lua().load(s).exec().unwrap();
+        run(r#"
+            __tower = Marker.AddBlip(0x71, "HUD_objective_destroy", 32, 51, 204, 153, 255, 0,
+                5, 175, 32)
+            __man = Marker.AddBlip(0x72, "HUD_objective_destroy", 32, 51, 204, 153, 255, 2,
+                5, 175, 32)"#);
+        let foot = Vec3::new(20.0, -34.0, 13.0);
+        let mut lifts = HashMap::new();
+        let mut look = |tower: Option<f32>| {
+            let w = m.world().borrow();
+            let raised = super::lift_markers(&w.hud, &mut lifts, |g| tower.filter(|_| g == 0x71));
+            let views = super::marker_views(&w.hud, &lifts, |_| Some((foot, 0.0)));
+            let mut up: Vec<_> = views.iter().map(|v| (v.at.y - foot.y, v.lift)).collect();
+            up.sort_by(|a, b| a.0.total_cmp(&b.0));
+            (raised.len(), up)
+        };
+        let man = (2.0, 0.0);
+        assert_eq!(look(None), (0, vec![(0.0, 0.0), man]), "no body yet");
+        assert_eq!(
+            look(Some(0.0)),
+            (0, vec![(0.0, 0.0), man]),
+            "nothing to go by"
+        );
+        assert_eq!(look(Some(60.0)), (1, vec![man, (60.0, 60.0)]));
+        assert_eq!(look(None), (0, vec![man, (60.0, 60.0)]), "kept");
+        run("Marker.Remove(__tower)");
+        assert_eq!(look(None), (0, vec![man]));
+        assert!(lifts.is_empty(), "forgotten with its marker");
+    }
+
+    // From the scripts' call to the HUD's view, through the tick: a layer's
+    // prop and one of the island's own buildings raise their markers by
+    // their collision, a vehicle and a person don't, nor does a building
+    // whose collision isn't in yet, until it is.
+    #[test]
+    fn a_tick_raises_the_markers_on_buildings_alone() {
+        use m2_engine::StaticKey;
+        use m2_engine::world::ObjectPlacement;
+        let mut game = test_game();
+        let mut link = linked(&mut game, false);
+        let super::State::Running(mission) = &mut link.state else {
+            panic!("the scripts run");
+        };
+        let mut put = |icon: &str| {
+            let g = mission.spawn("Thing", [40.0, 3.0, 0.0]).unwrap();
+            let add =
+                format!("Marker.AddBlip({g}, '{icon}', 32, 51, 204, 153, 255, 2, 5, 175, 32)");
+            mission.run(&add, "test").unwrap();
+            g
+        };
+        let [prop, own, late, truck, _man] = ["prop", "own", "late", "truck", "man"].map(&mut put);
+
+        let mut index = m2_engine::WorldIndex::default();
+        index.objects.push(ObjectPlacement {
+            entity: own,
+            model: 0,
+            position: Vec3::ZERO,
+            rotation: Quat::IDENTITY,
+            named: false,
+            fade: None,
+            template: 0,
+        });
+        let mut world = m2_engine::World::by_hand(index).unwrap();
+        let far = Vec3::new(500.0, 0.0, 500.0);
+        let stand = |world: &mut m2_engine::World, key, high: f32| {
+            let shape = m2_engine::CollisionShape::cuboid(Vec3::new(4.0, high / 2.0, 4.0));
+            (world.physics).add_static(key, &shape, far, Quat::IDENTITY);
+        };
+        stand(&mut world, StaticKey::Entity(prop), 60.0);
+        stand(&mut world, StaticKey::Object(0), 25.0);
+        let spec = crate::npc::tests::tank(Default::default());
+        let id = world
+            .physics
+            .add_vehicle(&spec, far.with_y(3.0) * Vec3::new(2.0, 1.0, 2.0), 0.0);
+        (game.scene.vehicles).push(crate::traffic::tests::parked(spec, id, truck));
+        game.scene.world = Some(world);
+
+        let up = |link: &super::MissionLink| {
+            let mut up: Vec<_> = (link.view().markers.iter())
+                .map(|m| (m.icon.clone(), (m.at.y - 3.0).round(), m.lift.round()))
+                .collect();
+            up.sort_by(|a, b| a.0.cmp(&b.0));
+            up
+        };
+        let is = |icon: &str, at: f32, lift: f32| (icon.to_owned(), at, lift);
+        link.tick(&mut game, 0.1);
+        let mut want = vec![
+            is("late", 2.0, 0.0),
+            is("man", 2.0, 0.0),
+            is("own", 27.0, 25.0),
+            is("prop", 62.0, 60.0),
+            is("truck", 2.0, 0.0),
+        ];
+        assert_eq!(up(&link), want);
+
+        let world = game.scene.world.as_mut().unwrap();
+        stand(world, StaticKey::Entity(late), 10.0);
+        link.tick(&mut game, 0.1);
+        want[0] = is("late", 12.0, 10.0);
+        assert_eq!(up(&link), want);
     }
 
     #[test]
@@ -14248,11 +14681,30 @@ mod tests {
 
     /// [`linked`], with `more` run in the bootstrap's `Init`.
     fn linked_with(game: &mut crate::game::Game, load: bool, more: &str) -> super::MissionLink {
+        let save = load.then(|| crate::save::SaveGame {
+            version: 0,
+            hero: None,
+            pmc: None,
+            scripts: Some("{}".into()),
+            info: Default::default(),
+        });
+        linked_from(game, save, more, "", m2_game::mission::GameData::default())
+    }
+
+    /// [`linked_with`], from `save` and `data`, with `scripts` run once the
+    /// bootstrap is there.
+    fn linked_from(
+        game: &mut crate::game::Game,
+        save: Option<crate::save::SaveGame>,
+        more: &str,
+        scripts: &str,
+        data: m2_game::mission::GameData,
+    ) -> super::MissionLink {
         let install = m2_engine::Install {
             root: "nowhere".into(),
             data: "nowhere".into(),
         };
-        let (init, on_load) = if load {
+        let (init, on_load) = if save.is_some() {
             ("", "join_her()")
         } else {
             ("join_her()", "")
@@ -14266,21 +14718,16 @@ mod tests {
                      {on_load}
                      Object.SetHealth(Player.GetCharacter(1), 60)
                  end,
-             }}",
+             }}
+             {scripts}",
             m2_game::mission::BOOTSTRAP
         );
         let mut link =
             super::MissionLink::start(&install, vec![("stand-in".to_owned(), bootstrap)]);
-        if load {
-            assert!(link.set_save(crate::save::SaveGame {
-                version: 0,
-                hero: None,
-                pmc: None,
-                scripts: Some("{}".into()),
-                info: Default::default(),
-            }));
+        if let Some(save) = save {
+            assert!(link.set_save(save));
         }
-        link.begin(m2_game::mission::GameData::default(), game);
+        link.begin(data, game);
         // The join inside the scripts' start, not a later tick's.
         let super::State::Running(mission) = &link.state else {
             panic!("the scripts run");
@@ -14949,6 +15396,277 @@ mod tests {
             panic!("the scripts run");
         };
         assert!(mission.world().borrow().objects[&m2_game::mission::PLAYER].alive);
+    }
+
+    /// What `MrxPlayer` does with her weapons: its save keeps each one's
+    /// template and reserve; its load waits until she is awake, hands them
+    /// back, and fills each new weapon's reserve once that is awake.
+    const KEEPS_HER_WEAPONS: &str = r#"
+        local her = Player.GetCharacter(1)
+        Scripts['%'].GenerateSaveData = function()
+            local kept = {}
+            for i, w in ipairs(Human.Inventory.GetAllWeapons(her, true)) do
+                kept[i] = { Object.GetParent(w), Weapon.GetReserveAmmo(w) }
+            end
+            return { tEquipment = kept }
+        end
+        Scripts['%'].LoadSingleton = function(saved)
+            Event.Create(Event.ObjectHibernation, { her, "a" }, function(kept)
+                local list = {}
+                for i, e in ipairs(kept) do list[i] = e[1] end
+                Human.Inventory.SetAllWeapons(her, list)
+                for i, w in ipairs(Human.Inventory.GetAllWeapons(her)) do
+                    Event.Create(Event.ObjectHibernation, { w, "a" },
+                        Weapon.SetReserveAmmo, { w, kept[i][2] })
+                end
+            end, { saved.tEquipment })
+        end
+    "#;
+
+    /// The rest of a save's data, as builds up to bf71552c wrote it: names,
+    /// counts, a placed object's guid as a value and as a key, and a guid
+    /// kept as text that looks like a template's number.
+    const REST_OF_A_SAVE: &str = "\
+[\"tPmcData\"] = {
+[\"nCash\"] = 125000.000000,
+[\"tStockpile\"] = {
+[\"clusterbomb\"] = {
+[\"nAmt\"] = 2.000000,
+[\"bNew\"] = false,
+},
+},
+},
+[\"tFlowData\"] = {
+[\"tMyFlowData\"] = {
+[\"VzaCon001\"] = 1.000000,
+},
+[\"tActiveMissions\"] = {
+[\"GurJob012\"] = {
+[\"tCollected\"] = {
+[1.000000] = Sys.StringToGuid( '0x0009F305' ),
+},
+},
+},
+},
+[\"tStatsData\"] = {
+[\"tFavVehicle\"] = {
+[\"AMX30\"] = 61.500000,
+},
+},
+[\"tLockedGates\"] = {
+[\"0x3000006C\"] = true,
+},
+[Sys.StringToGuid( '0x0009F306' )] = -12.500000,
+[\"nAvailableCostumes\"] = 3.000000,
+";
+
+    /// The save's text as lines `path = value` in order, her weapons apart:
+    /// what is in it, whatever the order it was written in.
+    fn contents(text: &str) -> (Vec<String>, Vec<String>) {
+        let lua = mlua::Lua::new();
+        lua.globals().set("text", text).unwrap();
+        let all: Vec<String> = lua
+            .load(
+                r#"
+                Sys = { StringToGuid = function(s) return "guid " .. s end }
+                Pg = { GetGuidByName = function(s) return "template " .. s end }
+                local out = {}
+                local function walk(t, path)
+                    for k, v in pairs(t) do
+                        local at = path .. "/" .. type(k) .. " " .. tostring(k)
+                        if type(v) == "table" then
+                            out[#out + 1] = at
+                            walk(v, at)
+                        else
+                            out[#out + 1] = at .. " = " .. type(v) .. " " .. tostring(v)
+                        end
+                    end
+                end
+                walk(assert(loadstring("return " .. text))(), "")
+                table.sort(out)
+                return out
+                "#,
+            )
+            .eval()
+            .unwrap();
+        all.into_iter()
+            .partition(|l| l.starts_with("/string tEquipment"))
+    }
+
+    /// Loads a save whose weapon list is `equipment`, through the file's
+    /// own bytes; plays a little, and gives the game and what it then
+    /// saves. The scripts are stand-ins: they keep her weapons as
+    /// `MrxPlayer` does and hand the rest back as it came.
+    fn load_old_save(equipment: &str) -> (crate::game::Game, String) {
+        use crate::save::{PmcSave, SaveGame};
+        let text = format!("{{\n[\"tEquipment\"] = {{\n{equipment}}},\n{REST_OF_A_SAVE}}}\n");
+        let written = SaveGame {
+            pmc: Some(PmcSave {
+                cash: 125_000.0,
+                fuel: 240.0,
+                stock: Vec::new(),
+            }),
+            scripts: Some(text.clone()),
+            ..SaveGame::of(crate::hero::Hero::Jennifer)
+        };
+        let save = SaveGame::from_record(&written.to_record(1_795_000_000).unwrap()).unwrap();
+        assert_eq!(save.scripts, written.scripts);
+        assert_eq!((save.pmc.clone(), save.hero), (written.pmc, written.hero));
+        let scripts = format!(
+            r#"
+            local s = Scripts['%']
+            local join = s.LoadSingleton
+            {KEEPS_HER_WEAPONS}
+            local keep, load, rest = s.GenerateSaveData, s.LoadSingleton, {{}}
+            s.LoadSingleton = function(saved)
+                rest = saved
+                join()
+                load(saved)
+            end
+            s.GenerateSaveData = function()
+                local t = keep()
+                for k, v in pairs(rest) do
+                    if not (k == "tEquipment") then t[k] = v end
+                end
+                return t
+            end
+            -- Templates this session has used before the save loads.
+            for _, name in ipairs({{ "AMX30", "RPG", "Grenade" }}) do
+                Pg.GetGuidByName(name)
+            end
+            "#
+        )
+        .replace('%', &format!("{:08x}", m2_game::mission::BOOTSTRAP));
+        let data = m2_game::mission::GameData {
+            template_names: ["amx30", "rpg", "grenade", "c4", "carbine"]
+                .map(String::from)
+                .into(),
+            ..Default::default()
+        };
+        let mut game = test_game();
+        game.combat.set_thrown(
+            crate::combat::tests::thrown_weapon(20, "Grenade", 9, 1),
+            Some(crate::combat::tests::thrown_weapon(30, "C4", 5, 2)),
+            None,
+        );
+        let mut link = linked_from(&mut game, Some(save), "", &scripts, data);
+        for _ in 0..8 {
+            link.tick(&mut game, 0.1);
+        }
+        let again = link.script_save().expect("the scripts save");
+        let (_, was) = contents(&text);
+        let (_, is) = contents(&again);
+        assert_eq!(is, was, "nothing else in the save is lost or changed");
+        assert!(was.len() > 15, "{was:?}");
+        (game, again)
+    }
+
+    /// She has the carbine alone, one clip in it, and that is what is
+    /// saved from then on, by name.
+    fn has_the_carbine_alone(game: &crate::game::Game, saved: &str) {
+        use crate::combat::Rounds;
+        let c = &game.combat;
+        assert_eq!(c.rifle.name, "Carbine");
+        assert_eq!(c.rifle_rounds, Rounds::of(30, 30));
+        assert_eq!(c.second, None);
+        assert_eq!((c.grenades, c.charges), (0, 0));
+        let (weapons, _) = contents(saved);
+        assert!(
+            weapons
+                .contains(&"/string tEquipment/number 1/number 1 = string template Carbine".into()),
+            "{weapons:?}"
+        );
+        assert!(!saved.contains("'0x3"), "no template's number: {saved}");
+    }
+
+    /// A save of builds up to bf71552c with no weapon in it, as most of
+    /// theirs are: the 360's `SetAllWeapons` would leave her nothing at
+    /// all (0x82326218); the port's carbine stays, and no more.
+    #[test]
+    fn an_old_save_with_no_weapons_loads_whole() {
+        let (game, saved) = load_old_save("");
+        has_the_carbine_alone(&game, &saved);
+    }
+
+    /// One with weapons by those builds' own numbers, counted in the order
+    /// of first use: 0x30000000 and 0x30000001 would be the AMX30 and the
+    /// RPG if this session still counted. They are none here.
+    #[test]
+    fn an_old_save_with_old_weapon_numbers_loads_whole() {
+        let (game, saved) = load_old_save(
+            "[1.000000] = {\n[1.000000] = Sys.StringToGuid( '0x30000001' ),\n[2.000000] = 9.000000,\n},\n\
+             [2.000000] = {\n[1.000000] = Sys.StringToGuid( '0x30000000' ),\n[2.000000] = 4.000000,\n},\n\
+             [3.000000] = {\n[1.000000] = Sys.StringToGuid( '0x3000009E' ),\n[2.000000] = 2.000000,\n},\n",
+        );
+        has_the_carbine_alone(&game, &saved);
+    }
+
+    /// One written now, by name, gives her the weapons themselves.
+    #[test]
+    fn a_new_save_gives_her_weapons_back_in_the_next_session() {
+        use crate::combat::{Rounds, Weapon};
+        let (game, saved) = load_old_save(
+            "[1.000000] = {\n[1.000000] = Pg.GetGuidByName( \"Carbine\" ),\n[2.000000] = 5.000000,\n},\n\
+             [2.000000] = {\n[1.000000] = Pg.GetGuidByName( \"RPG\" ),\n[2.000000] = 2.000000,\n},\n\
+             [3.000000] = {\n[1.000000] = Pg.GetGuidByName( \"Grenade\" ),\n[2.000000] = 3.000000,\n},\n",
+        );
+        let c = &game.combat;
+        assert_eq!(c.rifle_rounds, Rounds::of(30 + 5 * 30, 30));
+        assert_eq!(c.second, Some(Weapon::Rpg));
+        assert_eq!(c.launcher_rounds, Some(Rounds::of(3, 1)));
+        assert_eq!(c.grenades, 3);
+        assert!(!saved.contains("'0x3"), "{saved}");
+        assert!(saved.contains(r#"Pg.GetGuidByName( "RPG" )"#), "{saved}");
+    }
+
+    /// A Retry gives her back the weapons she had as the contract started:
+    /// her own rifle and launcher, which no script had handed her, and
+    /// what she throws. She got an empty loadout (bot night 2026-12-28:
+    /// 30 rounds, no rockets, no grenades on every second and third try).
+    #[test]
+    fn a_retry_gives_her_back_the_weapons_she_started_with() {
+        use crate::combat::{Rounds, Weapon, tests::thrown_weapon};
+        let mut game = test_game();
+        game.combat.set_thrown(
+            thrown_weapon(20, "Grenade", 9, 1),
+            Some(thrown_weapon(30, "C4", 5, 2)),
+            None,
+        );
+        game.combat.rifle_rounds = Rounds::of(240, 30);
+        (game.combat.grenades, game.combat.charges) = (4, 3);
+        let mut link = linked(&mut game, false);
+        let super::State::Running(mission) = &mut link.state else {
+            panic!("the scripts run");
+        };
+        let bootstrap = format!("{:08x}", m2_game::mission::BOOTSTRAP);
+        mission
+            .run(&KEEPS_HER_WEAPONS.replace('%', &bootstrap), "weapons")
+            .unwrap();
+        for _ in 0..2 {
+            link.tick(&mut game, 0.1);
+        }
+        let super::State::Running(mission) = &mut link.state else {
+            panic!("the scripts run");
+        };
+        mission.keep_retry().unwrap();
+        // She spends most of it, and dies.
+        game.combat.rifle_rounds = Rounds::of(12, 30);
+        game.combat.launcher_rounds = Some(Rounds::default());
+        (game.combat.grenades, game.combat.charges) = (0, 0);
+        die(&mut link, &mut game);
+        link.answer_fanfare(1, true);
+        for _ in 0..8 {
+            link.tick(&mut game, 0.1);
+        }
+        let c = &game.combat;
+        assert_eq!(c.rifle_rounds, Rounds::of(240, 30));
+        assert_eq!(c.second, Some(Weapon::Rpg));
+        assert_eq!(
+            c.launcher_rounds,
+            Some(Rounds::of(1 + crate::combat::RPG_SPARE, 1))
+        );
+        assert_eq!((c.grenades, c.charges), (4, 3));
+        assert_eq!(c.weapon, Weapon::Rifle, "the rifle is in hand");
     }
 
     /// #1639: the scripts' `Player.ClearGPS` reaches the game, which the
@@ -16605,6 +17323,7 @@ mod tests {
         // The first contract's: 2 m over its target, fading 5 m to 175 m.
         let mut m = MarkerView {
             at: Vec3::new(0.0, 2.0, 0.0),
+            lift: 0.0,
             icon: "HUD_objective_deliverable".into(),
             colour: [255, 200, 0, 255],
             near: 5.0,
@@ -16642,6 +17361,7 @@ mod tests {
     fn markers_without_a_fade_show_to_200_m_and_fade_out_by_300() {
         let m = MarkerView {
             at: Vec3::ZERO,
+            lift: 0.0,
             icon: "HUD_objective_destroy".into(),
             colour: [255, 0, 0, 255],
             near: m2_game::hud::MARKER_NEAR,
