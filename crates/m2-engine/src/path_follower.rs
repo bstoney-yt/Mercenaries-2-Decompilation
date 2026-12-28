@@ -123,6 +123,10 @@ pub struct Follower {
     found: bool,
     /// The goal moved: going back is let through once (flag 0x10).
     moved: bool,
+    /// How far it is from its nearest point, flat, metres (+0x58).
+    pub off: f32,
+    /// The way the path runs there, a unit vector (+0x3C).
+    pub along: Vec3,
 }
 
 fn flat(v: Vec3) -> Vec3 {
@@ -157,6 +161,21 @@ impl Follower {
         window: f32,
         dt: f32,
     ) -> Option<Vec3> {
+        self.update_wide(way, at, reach, window, 0.0, dt)
+    }
+
+    /// As [`update`](Self::update), on a way whose stretches are
+    /// `half_width` metres wide to each side (their +0x20): the reach
+    /// shortens only past it.
+    pub fn update_wide(
+        &mut self,
+        way: &Way,
+        at: Vec3,
+        reach: f32,
+        window: f32,
+        half_width: f32,
+        dt: f32,
+    ) -> Option<Vec3> {
         let p = &way.points;
         let found = p.len() >= 2;
         if found {
@@ -168,8 +187,9 @@ impl Follower {
             );
             self.nearest = Some(nearest);
             let on = place_at(p, nearest);
-            // No half-width (inferred, see above).
-            let off = flat(on).distance(flat(at));
+            self.off = flat(on).distance(flat(at));
+            self.along = (p[nearest.seg + 1] - p[nearest.seg]).normalize_or_zero();
+            let off = self.off - half_width;
             let mut short = reach;
             if off > 0.0 {
                 let k = (reach * 0.5) * (reach * 0.5);
@@ -206,6 +226,38 @@ impl Follower {
         self.found = found;
         self.moved = false;
         self.point()
+    }
+
+    /// A path is set again on what it follows (0x822C1390 clears flag 0x40):
+    /// going back along it is let through at its next think.
+    pub fn path_set(&mut self) {
+        self.found = false;
+    }
+
+    /// How far it is yet from its nearest point along `way` to its end,
+    /// metres (`PathCursor_HasDistance` 0x822E2F30); `None` before it has
+    /// a nearest point.
+    pub fn left(&self, way: &Way) -> Option<f32> {
+        let n = self.nearest?;
+        let p = &way.points;
+        let segs = p.len().checked_sub(1)?;
+        let rest: f32 = (n.seg + 1..segs).map(|s| seg_len(p, s)).sum();
+        (n.seg < segs).then(|| seg_len(p, n.seg) * (1.0 - n.t) + rest)
+    }
+
+    /// Drops the stretches of `way` it has passed (0x822E5D28).
+    pub fn trim(&mut self, way: &mut Way) {
+        let Some(n) = self.nearest.as_mut() else {
+            return;
+        };
+        let passed = std::mem::take(&mut n.seg);
+        way.points.drain(..passed);
+        if let Some((_, at)) = self.point.as_mut() {
+            *at = match at.seg.checked_sub(passed) {
+                Some(seg) => Place { seg, t: at.t },
+                None => Place { seg: 0, t: 0.0 },
+            };
+        }
     }
 }
 

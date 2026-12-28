@@ -74,6 +74,7 @@ pub mod gun_sounds;
 pub mod gunner_aim;
 pub mod hand_ik;
 pub mod heli_land;
+pub mod heli_path;
 pub mod heli_pilot;
 pub mod hero_action;
 pub mod hibernation;
