@@ -1923,6 +1923,14 @@ pub const fn prop_owner(guid: u32) -> u64 {
     (2 << 40) | guid as u64
 }
 
+/// The owner key of prop `guid` for an effect its model's state started
+/// ([`Combat::state_shows`]): it goes with the prop as one on
+/// [`prop_owner`] does, but stays where it was started (the port's own: in
+/// the 360 it follows the prop too, 0x8222FA68).
+pub const fn prop_state_owner(guid: u32) -> u64 {
+    (3 << 40) | guid as u64
+}
+
 /// The owner key of vehicle `i` (index into the scene's vehicles), for
 /// [`GameFx::owner`].
 pub const fn vehicle_owner(i: usize) -> u64 {
@@ -5146,22 +5154,38 @@ impl Combat {
             .iter()
             .any(|s| s.eq_ignore_ascii_case(name));
         if smoke {
-            self.state_shows(vec![(m2_assets::name_hash(name), at)]);
+            self.state_shows(None, vec![(m2_assets::name_hash(name), at)]);
         }
         smoke
     }
 
-    /// Shows `shows`, what a model's part state starts (effect template
-    /// name hash, where: [`crate::props::Props::state_effects`]), each
-    /// running as long as its template says.
-    pub fn state_shows(&mut self, shows: Vec<(u32, Vec3)>) {
+    /// Object `guid` is taken out of the world: the effects started on it,
+    /// by a script or by its model's states, that are still to be set off
+    /// are not, and the fires of those set off go. (Their particles:
+    /// [`crate::particles::ParticleDraw::object_gone`].)
+    pub fn object_gone(&mut self, guid: u32) {
+        for owner in [prop_owner(guid), prop_state_owner(guid)] {
+            self.game_fx
+                .retain(|fx| fx.owner.is_none_or(|(o, _, _)| o != owner));
+            self.ignitors.stop(owner, None);
+        }
+    }
+
+    /// Shows `shows`, what a part state of prop `on`'s model starts (effect
+    /// template name hash, where: [`crate::props::Props::state_effects`]),
+    /// each running as long as its template says, or until the prop is
+    /// taken away. From the 360 code: a state's `StartEmitter` (0x8222FA30)
+    /// is the scripts' (0x8222FA68), linking the effect to the object.
+    /// `None`: on nothing the scripts can take away.
+    pub fn state_shows(&mut self, on: Option<u32>, shows: Vec<(u32, Vec3)>) {
+        let owner = on.map(|e| (prop_state_owner(e), Vec3::ZERO, Quat::IDENTITY));
         for (effect, at) in shows {
             self.game_fx.push(GameFx {
                 template: FxTemplate::Hash(effect),
                 at,
                 hold: None,
                 turn: None,
-                owner: None,
+                owner,
                 surface: None,
             });
         }
