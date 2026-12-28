@@ -1,0 +1,41 @@
+# What is left until 1.0, shown on the timeline page in this order. Our own
+# words only: no game text, no addresses, no names. Keep it short, and change
+# a step in the pull request that changes its state.
+#
+# state: "doing", "next", "open" (not started) or "done"
+
+updated = "2026-12-28"
+goal = "Single-player 1.0: the whole story, playable from start to finish by a person, without skips."
+
+[[step]]
+title = "Fix the faults players report"
+state = "doing"
+detail = "62 reported in the December playtests, 9 without a merged fix. Merged is not the same as confirmed: each fix still has to be seen working in play."
+
+[[step]]
+title = "Every contract can be finished"
+state = "next"
+detail = "On the night of December 28 the test bot finished 15 of the 41 contracts it is given, some of them only now and then. The other 11 of the 52 are timed races and wagers, which people have to play."
+
+[[step]]
+title = "Finish the systems that are only partly there"
+state = "next"
+detail = "Junctions and traffic, contract scripts, air strikes, hijacks and the camera come first, each compared with the original where that can be measured."
+
+[[step]]
+title = "Play the whole story in one save"
+state = "open"
+detail = "From a new game to the ending, with saving and loading along the way and no skips. No such run is on record yet, and it is the real test of 1.0."
+
+[[step]]
+title = "Steady speed"
+state = "open"
+detail = "The aim is 60 frames a second at 1920x1080. The last figure is from October and was not a controlled measurement, so a benchmark comes first."
+
+[[step]]
+title = "Release"
+state = "open"
+detail = "A package tested on a clean computer, with a list of known issues."
+
+[[later]]
+title = "Co-op, after 1.0"

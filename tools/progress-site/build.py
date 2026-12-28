@@ -437,6 +437,31 @@ def read_nightly(repo_url: str, local: str | None = None) -> dict | None:
     return None
 
 
+def add_site_nights(nightly: dict | None) -> dict | None:
+    """The nights kept in site/nights.json (tools/progress-site/add_night.py)
+    on top of the older ones in the results issue. A date in both is taken
+    from the file. First completions are carried on from the issue's."""
+    path = SITE_SRC / "nights.json"
+    if not path.exists():
+        return nightly
+    kept = json.loads(path.read_text(encoding="utf-8"))["nights"]
+    if not kept:
+        return nightly
+    base = nightly or {"nights": [], "first_pass": {}, "issue_url": ""}
+    dates = {n["date"] for n in kept}
+    nights = sorted([n for n in base["nights"] if n.get("date") not in dates] + kept, key=lambda n: n["date"])
+    first = dict(base["first_pass"])
+    for n in kept:
+        for c in n["pass"]:
+            first[c] = min(first.get(c, n["date"]), n["date"])
+    return {**base, "nights": nights, "first_pass": first}
+
+
+def read_roadmap() -> dict | None:
+    path = SITE_SRC / "roadmap.toml"
+    return tomllib.loads(path.read_text(encoding="utf-8")) if path.exists() else None
+
+
 def nightly_milestones(nightly: dict | None) -> list[dict]:
     """A milestone for each night a story contract was first completed by
     the autoplayer (the first recorded night is the baseline, not news)."""
@@ -910,8 +935,8 @@ STATUS_LABEL = {
 
 
 AUTOPLAY_DISCLAIMER = """<p class="disclaimer"><b>Automated testing, not playtests.</b> These results come from the
-    autoplayer, the project's test bot, playing every story contract by itself on the dev machine each night. A
-    contract it didn't complete may be the autoplayer's own limit (it can't do everything a player can), not a bug
+    autoplayer, the project's test bot. It is started straight in each contract, and may skip ahead where it gets
+    stuck. It isn't given the timed races and wagers, which people have to play. A contract it didn't complete may be the autoplayer's own limit (it can't do everything a player can), not a bug
     in the game.</p>"""
 
 
@@ -925,8 +950,8 @@ def nightly_stat(d: dict) -> str:
     return stat(
         "Contracts completed",
         f"{fmt(e['passed'])}<span class='of'> / {fmt(e['played'])}</span>",
-        f"by the autoplayer (a test bot) on the night of {esc(when)}; {fmt(ever)} of {fmt(e['listed'])} "
-        "completed at least once",
+        f"by the autoplayer (a test bot) on the night of {esc(when)}; {fmt(ever)} of the game's "
+        f"{fmt(d['contracts']['total'])} completed at least once",
         "ok",
     )
 
@@ -973,18 +998,18 @@ def nightly_card(d: dict) -> str:
             + " for the first time.</p>"
         )
     when = dt.date.fromisoformat(e["date"]).strftime("%B %-d, %Y")
-    link = f' <a href="{esc(ny["issue_url"])}">Every night\'s results</a>.' if ny.get("issue_url") else ""
+    link = f' <a href="{esc(ny["issue_url"])}">Older nights</a>.' if ny.get("issue_url") else ""
     return f"""
 <section class="card">
   <h2>Story contracts: nightly autoplay</h2>
   {AUTOPLAY_DISCLAIMER}
   {first_line}
   <h3 class="pass">Night of {esc(when)} <span>{fmt(e['passed'])} of {fmt(e['played'])} played contracts completed
-  &middot; {fmt(e['listed'])} in the game &middot; build <code>{esc(e['head'][:8])}</code></span></h3>
+  &middot; {fmt(d['contracts']['total'])} in the game &middot; build <code>{esc(e['head'][:8])}</code></span></h3>
   <div class="stack">{bar}</div><ul class="legend">{legend}</ul>{detail}
-  <p class="note">{fmt(len(ny['first_pass']))} of {fmt(e['listed'])} contracts completed at least once. This card
-  refreshes on its own after each night (the nightly runner rewrites its public results issue, and the site rebuilds
-  from it).{link}</p>
+  <p class="note">{fmt(len(ny['first_pass']))} of the game's {fmt(d['contracts']['total'])} contracts completed at
+  least once. Results come from <code>site/nights.json</code>; nights up to December 18, 2026 come from the old
+  nightly's results issue.{link}</p>
 </section>"""
 
 
@@ -1105,7 +1130,9 @@ def build_index(d: dict) -> str:
     <h2>Contracts completed per night</h2>
     {bar_chart([(n["date"], n["passed"]) for n in ny["nights"]], "Contracts completed per night", max_labels=6)}
     <p class="note">Story contracts the autoplayer (a test bot) completed in each nightly run, of the
-    {fmt(ny["nights"][-1]["listed"])} in the game. Early nights played only part of the list.</p>"""
+    {fmt(ny["nights"][-1]["listed"])} it is given. Early nights played only part of the list. Since December 26, 2026
+    dying fails a contract, and since December 28 the bot gets up to three tries, so counts across those dates can't
+    be compared.</p>"""
     elif auto:
         AUTO_LABEL = {"pass": "Completed", "fail": "Not completed", "pending": "Not run yet"}
         AUTO_SEG = {"pass": "playable", "fail": "not-yet", "pending": "unknown"}
@@ -1264,7 +1291,8 @@ def build_systems(d: dict) -> str:
   <p class="eyebrow">Systems</p>
   <h1>Which parts of the game run on the original's rules.</h1>
   <p class="lede"><strong>Ported</strong>: the 360's algorithm is in Rust. <strong>Partial</strong>: it runs, with parts
-  invented or still open. <strong>Missing</strong>: no 360-based code yet. Ratings are the project's own judgement,
+  invented or still open. <strong>Missing</strong>: no 360-based code yet. None of the three says that a system
+  has been seen working in play: playtests still find faults in ported systems. Ratings are the project's own judgement,
   kept in <code>docs/coverage.md</code>, and recounted on every merge: a system moves up on its own once the
   port-queue items and pull requests listed for it have all merged.</p>
 </section>
@@ -1286,6 +1314,28 @@ def build_systems(d: dict) -> str:
   </article>
 </section>
 """
+
+
+STEP_LABEL = {"doing": "Under way", "next": "Next", "open": "Not started", "done": "Done"}
+
+
+def roadmap_card(d: dict) -> str:
+    rm = d.get("roadmap")
+    if not rm:
+        return ""
+    rows = "".join(
+        f"""<li class="step-{esc(s['state'])}"><span class="sys-badge">{esc(STEP_LABEL[s['state']])}</span>
+  <div><strong>{esc(s['title'])}</strong><p>{esc(s['detail'])}</p></div></li>"""
+        for s in rm["step"]
+    )
+    later = "; ".join(esc(x["title"]) for x in rm.get("later", []))
+    when = dt.date.fromisoformat(rm["updated"]).strftime("%B %-d, %Y")
+    return f"""<section class="card">
+  <h2>What's left until 1.0</h2>
+  <p class="note">{esc(rm['goal'])}</p>
+  <ol class="todo">{rows}</ol>
+  <p class="note">{f'Later: {later}. ' if later else ''}As of {esc(when)}.</p>
+</section>"""
 
 
 def build_timeline(d: dict) -> str:
@@ -1314,9 +1364,10 @@ def build_timeline(d: dict) -> str:
   <p class="eyebrow">Timeline</p>
   <h1>Milestones since {esc(dt.date.fromisoformat(hist['first_commit']).strftime('%B %Y'))}.</h1>
   <p class="lede">{fmt(hist['merged_prs'])} pull requests and {fmt(hist['commits'])} commits so far.
-  {hist['ai_share']:.0%} of commits were written with an AI coding agent; every one goes through a pull request,
-  continuous integration and, for gameplay changes, an in-game check before it merges.</p>
+  {hist['ai_share']:.0%} of commits were written with an AI coding agent; every one goes through a pull request
+  and automated tests before it merges.</p>
 </section>
+{roadmap_card(d)}
 <section class="grid2">
   <article class="card">
     <h2>Lines of Rust</h2>
@@ -1475,8 +1526,8 @@ def build_join(d: dict) -> str:
 <section class="card" id="accept">
   <h2>How work is accepted</h2>
   <div class="table-wrap"><table><thead><tr><th>Kind</th><th>Needs</th><th>Checked by</th></tr></thead><tbody>{accept_html}</tbody></table></div>
-  <p class="note">Pull requests stay draft until reviewed. One measurable outcome each; no stacking. Nightly autoplay
-  plays every story contract on the newest <code>main</code> and files an issue per break, so regressions surface the next morning.</p>
+  <p class="note">Pull requests stay draft until reviewed. One measurable outcome each; no stacking. A test
+  bot plays 41 of the 52 contracts on the newest <code>main</code> each night, so regressions surface the next morning.</p>
 </section>
 
 <section class="card" id="rules">
@@ -1567,7 +1618,8 @@ def main() -> int:
         "autoplay": read_autoplay(),
         "port_queue": read_port_queue(set(hist["merged_numbers"]), set(hist["merged_branches"])),
         "history": hist,
-        "nightly": read_nightly(args.repo_url, args.nightly_body),
+        "nightly": add_site_nights(read_nightly(args.repo_url, args.nightly_body)),
+        "roadmap": read_roadmap(),
         "links": read_links(),
         "github": read_github(args.repo_url),
     }
