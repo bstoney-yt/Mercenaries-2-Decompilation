@@ -11,12 +11,21 @@
 //!
 //! - From the 360 code: `WaitForStreaming` (update 0x8220F0D0) goes on while
 //!   the resource manager has anything waiting or under way, whatever kind.
-//! - Invented: a thread a model, and one model a tick (it was one a frame;
-//!   the 360 commits its reads and wakes its objects by budgets of time).
+//! - Invented: a thread a model, one model taken in a tick (it was one a
+//!   frame), and at most [`MOST_A_FRAME`]. The 360 has no such count: it
+//!   commits every read that has finished (`ResMgr_CommitReady` 0x828473E0,
+//!   docs/fidelity/streaming.md) and wakes objects by a budget of time a
+//!   frame (0x82BD21A4, docs/fidelity/hibernation.md).
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
+
+/// The most taken in by one frame, however many ticks it lasted (invented):
+/// each uploads a model, and after a hitch the 15 ticks a frame may catch up
+/// would otherwise bring as many uploads and make the next frame long too.
+/// Down to 10 frames a second it cuts nothing off.
+const MOST_A_FRAME: usize = 6;
 
 /// Takes its request off the count when the last holder lets go of it.
 #[derive(Debug)]
@@ -96,9 +105,9 @@ impl<T> Requests<T> {
     }
 
     /// How many may be taken in this frame: one for each tick since the
-    /// last, and one in a frame without a tick.
+    /// last, up to [`MOST_A_FRAME`], and one in a frame without a tick.
     pub fn due(&mut self) -> usize {
-        std::mem::take(&mut self.ticks).max(1)
+        std::mem::take(&mut self.ticks).clamp(1, MOST_A_FRAME)
     }
 }
 
@@ -122,12 +131,14 @@ mod tests {
     }
 
     #[test]
-    fn as_many_are_due_as_ticks_have_passed() {
+    fn as_many_are_due_as_ticks_have_passed_up_to_the_most() {
         let mut r = Requests::<u32>::default();
         assert_eq!(r.due(), 1);
-        for _ in 0..15 {
-            r.tick();
+        for (ticks, due) in [(1, 1), (4, 4), (6, 6), (15, 6)] {
+            for _ in 0..ticks {
+                r.tick();
+            }
+            assert_eq!((r.due(), r.due()), (due, 1));
         }
-        assert_eq!((r.due(), r.due()), (15, 1));
     }
 }

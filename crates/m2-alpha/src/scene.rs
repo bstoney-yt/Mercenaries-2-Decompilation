@@ -4168,7 +4168,7 @@ impl Scene {
         split(0, &mut self.streamed);
         // At most one model a tick from each, as each uploads a model: a
         // tick, not a frame, so that they are in after the same game time
-        // at any frame rate.
+        // at 10 frames a second as at 60 ([`crate::requests`]).
         for _ in 0..self.requests.due() {
             if let Some(rx) = &self.vehicle_loads {
                 match rx.try_recv() {

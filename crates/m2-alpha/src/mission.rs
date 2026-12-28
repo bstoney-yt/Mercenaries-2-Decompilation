@@ -13670,13 +13670,14 @@ mod tests {
     }
 
     /// In play, models already read are taken in by the tick: twenty at
-    /// once took 20 frames, 0.33 s at 60 a second and 5 s at 4.
+    /// once took 20 frames, 0.33 s at 60 a second and 2 s at 10. Slower
+    /// than 10 a second, the most a frame takes in holds them back.
     #[test]
-    fn models_are_taken_in_after_the_same_game_time_at_any_frame_rate() {
+    fn models_are_taken_in_after_the_same_game_time_down_to_ten_frames_a_second() {
         let quick = game_time_until_in(60, 20, -10.0, false);
-        let slow = game_time_until_in(4, 20, -10.0, false);
-        // Within the 0.25 s one of the slow frames lasts.
-        assert!((quick - slow).abs() <= 0.25, "{quick} s and {slow} s");
+        let slow = game_time_until_in(10, 20, -10.0, false);
+        // Within the 0.1 s one of the slow frames lasts.
+        assert!((quick - slow).abs() <= 0.1, "{quick} s and {slow} s");
     }
 
     /// The vehicles near her are looked for at once when the streaming wait
