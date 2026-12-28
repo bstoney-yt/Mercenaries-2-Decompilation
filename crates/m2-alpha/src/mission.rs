@@ -9227,6 +9227,16 @@ fn flies_paths(game: &Game, mission: &Mission, vehicle: u32) -> bool {
     template.is_some_and(|t| t.vehicle == Some(VehicleKind::Helicopter))
 }
 
+/// The helicopter `pilot` drives and flies to a place they are sent
+/// (`MoveTo`): one in play, or of a layer.
+fn flown_to_place(game: &Game, mission: &Mission, pilot: u32) -> Option<u32> {
+    let w = mission.world().borrow();
+    let v = w.driven_by(pilot)?;
+    let known = crate::orders::vehicle_index(&game.scene.vehicles, v).is_some()
+        || w.placed_as.contains_key(&v);
+    (known && flies_paths(game, mission, v)).then_some(v)
+}
+
 fn is_spawn(world: &m2_engine::World, guid: u32) -> bool {
     world.index.spawns.iter().any(|s| s.entity == guid)
 }
@@ -11844,6 +11854,40 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
             }
             return false;
         }
+        // A helicopter's pilot sent to a place flies there: the 360's
+        // `HeliMove` (0x822AEF08), what 0x822DC468 has them do for this goal
+        // too, is the first leg of a path, here one of a single point. One in
+        // play or of a layer; any other the scripts made is refused below, as
+        // a delivery's is once its flight is over.
+        Command::Goal {
+            guid,
+            goal,
+            location,
+            target,
+            ..
+        } if goal == "MoveTo"
+            && *guid != PLAYER
+            && !game.scene.flights.flying(*guid)
+            && flown_to_place(game, mission, *guid).is_some() =>
+        {
+            let (at, label) = {
+                let w = mission.world().borrow();
+                let of = |g: &u32| w.objects.get(g).map(|o| *o.position);
+                let at = location.or_else(|| target.as_ref().and_then(of));
+                let v = w.driven_by(*guid).and_then(|v| w.objects.get(&v));
+                (at.map(Vec3::from), v.map(|o| o.name.clone()))
+            };
+            let flight = at.and_then(|at| HeliPath::new(&[at], &[at], AtEnd::Done, None, 0.0));
+            match (flown_to_place(game, mission, *guid), at, flight) {
+                (Some(v), Some(at), Some(flight)) => {
+                    eprintln!("mission: {guid:#x} flies {v:#x} to {at:.1} (MoveTo)");
+                    game.gunships
+                        .send_along(v, *guid, &label.unwrap_or_default(), flight);
+                }
+                _ => fleet.refuse(*guid, "its place is not in the world"),
+            }
+            return false;
+        }
         // Sent to a place given as such, or at the wheel: a car, tank or
         // boat is driven there as along a path of one point
         // ([`crate::paths`]), and one on foot runs.
@@ -13857,6 +13901,17 @@ mod tests {
     /// template's. The goal's callback hears of it only at the path's end.
     /// Loaded from `start`, over ground or none; where it was, each step.
     fn copter_sent_by_its_layer(start: Vec3, ground: bool, ends: [Vec3; 2]) -> Vec<Vec3> {
+        copter_given(
+            r#"Goal = "PathMove", Target = Pg.GetGuidByName("A_Path"),
+               Start = "Nearest", Mode = "Oneway", Haste = 1"#,
+            start,
+            ground,
+            ends,
+        )
+    }
+
+    /// The same, given the goal `goal`, which is to end at `ends[1]`.
+    fn copter_given(goal: &str, start: Vec3, ground: bool, ends: [Vec3; 2]) -> Vec<Vec3> {
         use m2_engine::world::{TemplateInfo, VehicleKind};
         const COPTER: u32 = 0x70;
         const TRUCK: u32 = 0x73;
@@ -13937,13 +13992,14 @@ mod tests {
         let mut fleet = Fleet::default();
 
         m.run(
-            r#"path_over = -1
+            &format!(
+                r#"path_over = -1
                Pg.LoadLayer("a_layer", function()
-                   Ai.Goal({ AIGuid = Vehicle.GetDriver(Pg.GetGuidByName("The_Attacker")),
-                       Goal = "PathMove", Target = Pg.GetGuidByName("A_Path"),
-                       Start = "Nearest", Mode = "Oneway", Haste = 1,
-                       Callback = function(who, how) path_over = how end })
-               end, {})"#,
+                   Ai.Goal({{ AIGuid = Vehicle.GetDriver(Pg.GetGuidByName("The_Attacker")),
+                       {goal},
+                       Callback = function(who, how) path_over = how end }})
+               end, {{}})"#
+            ),
             "a layer with a helicopter",
         )
         .unwrap();
@@ -14030,6 +14086,17 @@ mod tests {
     fn a_helicopters_pilot_flies_the_path_the_scripts_give() {
         let ends = [Vec3::new(0.0, 40.0, 60.0), Vec3::new(40.0, 40.0, 200.0)];
         let been = copter_sent_by_its_layer(Vec3::new(0.0, 30.0, 0.0), false, ends);
+        assert!(been.iter().all(|p| p.y > 20.0), "it fell");
+    }
+
+    /// Sent to a place (`MoveTo`) instead of along a path, they fly there
+    /// and the goal is done: the layer's name for the helicopter is no
+    /// template's, and it was handed to the driver of cars (#1753).
+    #[test]
+    fn a_helicopters_pilot_flies_to_the_place_the_scripts_give() {
+        let ends = [Vec3::ZERO, Vec3::new(40.0, 40.0, 200.0)];
+        let goal = r#"Goal = "MoveTo", Location = { 40, 40, 200 }"#;
+        let been = copter_given(goal, Vec3::new(0.0, 30.0, 0.0), false, ends);
         assert!(been.iter().all(|p| p.y > 20.0), "it fell");
     }
 

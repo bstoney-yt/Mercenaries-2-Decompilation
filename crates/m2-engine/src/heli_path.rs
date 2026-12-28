@@ -36,9 +36,9 @@
 //! port's cars (the 360's is a Hermite curve, 0x822E6020), so it turns
 //! more sharply at a point; its box is its hull's.
 //!
-//! Not ported: giving way when it touches something (`Heli_AvoidBlocked`
-//! 0x822AE888, in none of the port's helicopter tasks), and what
-//! `Investigate` adds, circling and hovering at what it has found
+//! Not ported: flying on ahead while someone is grappled on or hijacks it
+//! (`Heli_AvoidBlocked` 0x822AE888, in none of the port's helicopter
+//! tasks), and what `Investigate` adds, circling and hovering at what it has found
 //! (`TaskHeliIdle_Update` 0x822AEDB8 with a target and a point to watch):
 //! without one of those it flies as here.
 

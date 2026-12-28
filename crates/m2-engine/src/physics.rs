@@ -11808,18 +11808,26 @@ impl Physics {
             stop_at_penetration: false,
             ..Default::default()
         };
-        // What the box starts inside does not stop it: the 360's cast
-        // (0x822D3CB0 through 0x82166660 and 0x82166E90) hands Havok's
-        // linear cast no start-point collector, and reads only its cast
-        // collector's hit (+0x20), where overlaps at the start do not go
-        // (inferred from the call; the cast itself is VMX code Ghidra
-        // cannot follow). Before, a pilot down among a building's parts
-        // or trees read every sweep as blocked at 0 m and never got out
-        // (VzaCon001's vehicle drop, 2026-12-13).
-        let start: Vec<r::ColliderHandle> = self.skipping_past(skip, true, &[], |filter| {
+        // What the box starts inside stops it at 0 m when its way leads
+        // further in, and not at all when it leads out or along: from the
+        // 360 code, the convex shapes' linear cast (0x8261CEA8, registered
+        // by 0x8260A0B8 and 0x8261BC18, under 0x822D3CB0's 0x82166E90 and
+        // 0x82166BE8), which hands such a start to the cast's own collector
+        // at fraction 0. `stop_at_penetration: false` is that rule, part by
+        // part. Before, anything the box started inside was left out whole
+        // (inferred then, and wrong): a pilot against a building flew at
+        // it for good (#1753).
+        //
+        // A terrain cell is one body for a whole stretch of ground, and a
+        // pilot climbs out of ground its box starts in
+        // (`HeliPilot::fly_round_to`): the cells it starts in are left out
+        // here and swept again from as little higher as clears them
+        // (invented, 2026-12-13).
+        let cells: Vec<r::ColliderHandle> = self.skipping_past(skip, true, &[], |filter| {
             self.world
                 .intersect_shape(pose(origin, turn), &cube, filter)
                 .map(|(h, _)| h)
+                .filter(|h| matches!(self.keys.get(h), Some(StaticKey::Cell(_))))
                 .collect()
         });
         let cast = |from: Vec3, past: &[r::ColliderHandle]| {
@@ -11834,18 +11842,7 @@ impl Physics {
             })
             .map(|(h, hit)| (hit.time_of_impact, h))
         };
-        let hit = cast(origin, &start);
-        // A terrain cell is one body for a whole stretch of ground, so
-        // passing the cell it starts in would pass every rise ahead too:
-        // the cells it starts in are swept again from as little higher as
-        // clears them (invented; what the 360 does is not known: its pilot
-        // climbs out of ground its box starts in, see
-        // `HeliPilot::fly_round_to`, 2026-12-13).
-        let cells: Vec<r::ColliderHandle> = start
-            .iter()
-            .copied()
-            .filter(|h| matches!(self.keys.get(h), Some(StaticKey::Cell(_))))
-            .collect();
+        let hit = cast(origin, &cells);
         if cells.is_empty() {
             return PilotSweep { hit };
         }
@@ -11868,13 +11865,7 @@ impl Physics {
                 hi = mid;
             }
         }
-        let others: Vec<r::ColliderHandle> = start
-            .iter()
-            .copied()
-            .filter(|h| !cells.contains(h))
-            .collect();
-        let raised =
-            cast(origin + Vec3::Y * (hi + 0.01), &others).filter(|(_, h)| cells.contains(h));
+        let raised = cast(origin + Vec3::Y * (hi + 0.01), &[]).filter(|(_, h)| cells.contains(h));
         let hit = match (hit, raised) {
             (Some(a), Some(b)) => Some(if b.0 < a.0 { b } else { a }),
             (a, b) => a.or(b),
