@@ -612,6 +612,17 @@ fn search_steps(elapsed: std::time::Duration, left: usize) -> u32 {
     let ms = PATH_TIME.saturating_sub(elapsed).as_micros() as f32 / 1000.0;
     (ms * PATH_STEPS / left.max(1) as f32).floor() as u32 + 2
 }
+/// What a mind begun at `started` took, for the AI's budget. In the unit
+/// tests nothing: that budget runs on the wall clock, so on a busy machine
+/// one mind held up would leave the others unstepped, and what a test sees
+/// would hang on the machine's speed.
+fn mind_ms(started: std::time::Instant) -> f32 {
+    if cfg!(test) {
+        0.0
+    } else {
+        started.elapsed().as_secs_f32() * 1000.0
+    }
+}
 /// How near the combat mover's destination counts as there, metres: the
 /// attack step's 0.1 squared (0x822B3130 -> 0x822CB340, 0x820BB468).
 const MOVER_THERE: f32 = 0.316;
@@ -9538,7 +9549,7 @@ impl People {
                     &mut looks,
                     dt,
                 );
-                self.budget.ran(started.elapsed().as_secs_f32() * 1000.0);
+                self.budget.ran(mind_ms(started));
                 continue;
             }
             if !self.npcs[i].can_war() {
@@ -9792,7 +9803,7 @@ impl People {
                 &mut self.rng,
                 dt,
             );
-            self.budget.ran(started.elapsed().as_secs_f32() * 1000.0);
+            self.budget.ran(mind_ms(started));
             match n.slot.who.filter(|&w| w != HER) {
                 Some(w) => {
                     let c = all.iter().find(|c| c.0 == w);
@@ -16653,9 +16664,6 @@ pub(crate) mod tests {
     fn armies_at_war_go_for_each_other_and_others_dont() {
         let physics = ground();
         let mut people = People::default();
-        // The AI's budget runs on the wall clock: on a loaded machine one
-        // slow mind would make the rest wait for a later update.
-        people.budget.budget = f32::INFINITY;
         let fighters = [
             (Vec3::new(0.0, 0.0, 0.0), "Vza"),
             (Vec3::new(0.0, 0.0, 15.0), "All"),
@@ -17670,7 +17678,15 @@ pub(crate) mod tests {
             speed: 0.0,
             row: None,
         }];
+        // With the AI's budget spent no mind is stepped, and each keeps its
+        // time for its next update.
+        let budget = std::mem::replace(&mut people.budget.budget, 0.0);
         people.war(&physics, None, 0.25);
+        assert_eq!(people.skipped, people.npcs.len() as u64);
+        assert_eq!(people.npcs[0].foe_at, None);
+        assert_eq!(people.npcs[0].mind_clock, 0.25);
+        people.budget.budget = budget;
+        people.war(&physics, None, 0.0);
         let z = people.npcs[0].foe_at.expect("he goes for one").z;
         assert!(z > 100.0, "the priority target, not a rifleman at {z} m");
     }

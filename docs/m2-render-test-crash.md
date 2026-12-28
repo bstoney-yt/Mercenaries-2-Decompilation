@@ -1,6 +1,8 @@
 # m2-render GPU test access violation
 
-**Cause not found.** It did not happen again, so no code was changed.
+**Found again on 2026-12-28, and located:** it is in a thread of NVIDIA's
+driver ([below](#located-2026-12-28)). What sets it off is not known. The
+sections before that one are as written on 2026-12-23.
 
 ## What happened
 
@@ -61,8 +63,52 @@ processes on it then. In all the GPU suite ran 80 times, within 60 minutes.
 - Load from other processes on the GPU at the time of the crash.
 - The second adapter (Quadro P2000), which no run used.
 
-## If it happens again
+## Located (2026-12-28)
 
-Keep the whole test output, and get the faulting module and stack before
-rerunning: run the `gpu` test program under a debugger, or have Windows Error
-Reporting keep full dumps (`LocalDumps`, which needs an administrator).
+The main tests of `m2-alpha` ended a required check with 139 (Git Bash's
+number for `0xc0000005`). Two of them make graphics devices
+(`unload.rs` `the_graphics_and_sound_go_five_times_in_one_process`,
+`particles.rs` `a_first_runs_first_smoke_and_glow_build_no_pipeline`). They
+were run again and again, several programs at once, with an exception handler
+that wrote down the place. (A debugger never saw it, in some 100 runs.)
+
+**Observed**, driver 582.99, a Quadro P2000 and an RTX A2000 in the machine:
+
+- Three times the thread was not one of ours: its stack was only Windows'
+  thread start and `nvoglv64.dll` (NVIDIA's OpenGL and Vulkan driver), which
+  had called a null pointer, always from `nvoglv64.dll+0xa0d3d8`.
+- Once a thread had jumped to a wild address. What called it is not recorded.
+- It comes to a program that is making and dropping graphics instances. Once
+  two programs died within 2 s.
+- `nvoglv64.dll` stays loaded when the last instance goes, so it is not code
+  that was unloaded, as thought possible above.
+
+**Inferred:** the driver's thread uses state that goes with the last instance
+and comes with the next.
+
+**Done:** `WgpuBackend::headless` holds one more instance until the process
+ends (`hold_an_instance`, `crates/m2-render/src/gpu/mod.rs`). Each backend
+still makes and drops its own. The two tests above, without it and with it at
+the same time on the same machine:
+
+| | Runs | Died |
+|---|---|---|
+| Without | 843 | 2 |
+| With | 859 | 0 |
+
+That does not prove that it helps: chance alone gives this about one time in
+four. Two more died in 25 runs without it, with none beside them to compare.
+
+**Limits:**
+
+- The game's window does not go this way (`for_window`), so nothing changes
+  for a player. Whether the game can die so as it goes back to the main menu,
+  where it makes a new instance too, is not known.
+- The offscreen tests no longer see the drivers' last instance go in mid run.
+- Held to a single processor core, a program that only makes and drops
+  instances can spin in the driver for ever, with the extra instance (4 of 4)
+  and without (1 of 4, in the two modes without a device). On two cores: none
+  of 117 runs, with it or without.
+
+If it happens again: the exit code is 139 or `0xc0000005`, and Windows'
+Application log names the program and module (source Application Error).

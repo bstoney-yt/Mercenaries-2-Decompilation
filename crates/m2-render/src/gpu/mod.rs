@@ -1151,6 +1151,7 @@ impl WgpuBackend {
     /// [`read_pixels`](Self::read_pixels). Fails when no GPU (or software
     /// rasteriser) is available.
     pub fn headless(width: u32, height: u32) -> Result<Self, BackendError> {
+        hold_an_instance();
         let instance = wgpu::Instance::new(instance_descriptor(
             wgpu::InstanceDescriptor::new_without_display_handle_from_env(),
         ));
@@ -3250,6 +3251,21 @@ impl WgpuBackend {
         }
         Ok(encoder)
     }
+}
+
+/// Holds one graphics instance until the process ends, beside those the
+/// offscreen backends make and let go, so that the drivers never see their
+/// last one go in between. Test programs that made several in turn now and
+/// then died in a thread NVIDIA's driver had started, on a bad pointer of
+/// its own. That it is their state from one instance to the next is inferred
+/// (`docs/m2-render-test-crash.md`).
+fn hold_an_instance() {
+    static HELD: std::sync::OnceLock<wgpu::Instance> = std::sync::OnceLock::new();
+    HELD.get_or_init(|| {
+        wgpu::Instance::new(instance_descriptor(
+            wgpu::InstanceDescriptor::new_without_display_handle_from_env(),
+        ))
+    });
 }
 
 /// Without the check wgpu runs on each indirect draw's arguments: they are
