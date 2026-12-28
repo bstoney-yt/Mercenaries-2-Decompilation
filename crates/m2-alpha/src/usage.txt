@@ -3,7 +3,8 @@ m2-alpha: Mercenaries 2 on a native Rust engine, from your own install.
 m2-alpha [options]
   (no options, or only --install/--config/--size/--vsync/--fullscreen/
   --display/--refresh/--no-boot/--smarter-ai/--dev/--skip-mode-on/
-  --new-game/--load-slot/--tank-camera-log: the whole game, as --alpha)
+  --new-game/--load-slot/--tank-camera-log/--hijack-camera-log: the whole
+  game, as --alpha)
   --alpha                the game as it launches: the boot movies (EA,
                          Pandemic), the front end (Enter starts), the first
                          contract with its movies, then on to free roam.
@@ -582,6 +583,11 @@ m2-alpha [options]
                          time, camera place and look-at point, the tank's
                          place and rotation, and the floor's height under
                          the camera (none: no floor there). Only a log
+  --hijack-camera-log    while she hijacks a vehicle, one "hijack frame:" line
+                         to standard error for each frame: game time, the
+                         hijack's stage, camera place and look-at point, her
+                         chest, and the vehicle's place and rotation. Only a
+                         log
   --smarter-ai           the enhanced, smarter enemy soldiers (not the
                          original game's; settings [enhanced.smarter_ai])
   --autoplay             with --mission --screenshot: she plays the contract

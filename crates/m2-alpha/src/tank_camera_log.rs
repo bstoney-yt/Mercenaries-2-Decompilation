@@ -32,23 +32,30 @@ struct Moment {
     floor: Option<f32>,
 }
 
+/// A place as the camera logs write it: x,y,z, metres.
+pub fn place(p: Vec3) -> String {
+    format!("{:.3},{:.3},{:.3}", p.x, p.y, p.z)
+}
+
+/// The rotation in `at` as the camera logs write it: a unit quaternion
+/// x,y,z,w.
+pub fn rotation(at: &Mat4) -> String {
+    let q = Quat::from_mat4(at).normalize();
+    // A rotation and its negative are the same: always told one way.
+    let q = if q.w < 0.0 { -q } else { q };
+    format!("{:.5},{:.5},{:.5},{:.5}", q.x, q.y, q.z, q.w)
+}
+
 impl std::fmt::Display for Moment {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let place = |p: Vec3| format!("{:.3},{:.3},{:.3}", p.x, p.y, p.z);
-        let q = Quat::from_mat4(&self.tank).normalize();
-        // A rotation and its negative are the same: always told one way.
-        let q = if q.w < 0.0 { -q } else { q };
         write!(
             f,
-            "tank camera: time={:.4} eye={} look={} tank={} rot={:.5},{:.5},{:.5},{:.5} floor=",
+            "tank camera: time={:.4} eye={} look={} tank={} rot={} floor=",
             self.time,
             place(self.eye),
             place(self.look),
             place(self.tank.w_axis.truncate()),
-            q.x,
-            q.y,
-            q.z,
-            q.w,
+            rotation(&self.tank),
         )?;
         match self.floor {
             Some(y) => write!(f, "{y:.3}"),
@@ -131,8 +138,13 @@ mod tests {
         // The camera's numbers are made up for the test.
         let mut spec = crate::npc::tests::tank(VehicleTuning {
             camera: camera.then_some(TankCamera {
-                distance: 11.5,
-                height: 3.0,
+                rig: m2_engine::pad_camera::TankRig {
+                    distance: 11.5,
+                    scale: (1.0, 1.0),
+                    focus: [0.0, 3.0, 0.0],
+                    focus_rise: 0.0,
+                },
+                driver: true,
                 pitch: -0.15,
                 pitch_range: (-0.4, 0.45),
                 look: None,

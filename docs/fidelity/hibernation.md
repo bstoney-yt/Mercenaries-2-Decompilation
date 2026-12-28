@@ -200,6 +200,7 @@ Five pairs of callbacks, one per link kind: `HibLink_OnAttach0..4`
 | Wake radius, script objects (`m2-game` `update_hibernation`) | 1.2 x `Distance`, flat, per viewer; 100 m (0x820D9F18) without a record | 1.2 x the scripts' `Distance`, else the placed object's own record, else its template's, flat; 1.2 x 100 m without one (2026-12-11) |
 | Margin before sleeping again | 7 m (0x820D329C) | 7 m (ported 2026-12-09) |
 | Wake radius, goods (`m2-alpha` `game.rs`) | 1.2 x `Distance` | 1.2 x `Distance` (ported) |
+| Vehicles the scripts have (`m2-alpha` `mission.rs`) | bodies while awake | loaded within 1.2 x `Distance`, or 300 m if that is farther (invented); once loaded only those on a layer's own patrol stop as they sleep (2026-12-27, [gaps/oilcon002-armoured-trucks.md](gaps/oilcon002-armoured-trucks.md)) |
 | `Object.GetHibernationDistance` without a record | -1 (0x82DE896C) | -1 (2026-12-11) |
 | Wake timing | queued, budgeted, waits for components to be ready | queued first in first out with the 1000 + 300 budget and the 0x200/0x800 watchdog (`m2-engine` `hibernation.rs`, `m2-game` `update_hibernation`, 2026-12-09); a vehicle whose model is being read waits for it (2026-12-11; below) |
 | Attached objects | follow the parent | riders take their vehicle's state and carried weapons their holder's, down the chain (2026-12-09) |

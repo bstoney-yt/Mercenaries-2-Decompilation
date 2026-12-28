@@ -1227,22 +1227,13 @@ impl Hijacks {
     /// ([`crate::hijack_camera`]), with a clip or without.
     pub fn place(&mut self, game: &mut Game, dt: f32) {
         self.carry(game);
-        let Some(a) = &mut self.active else { return };
         let scene = &mut game.scene;
         let (Some(world), Some(p)) = (&scene.world, &mut scene.player) else {
             return;
         };
-        let vehicle = &scene.vehicles[a.vehicle];
-        let Some(id) = vehicle.id else { return };
-        let s = crate::hijack_camera::Scene {
-            physics: &world.physics,
-            vehicle,
-            id,
-            chest: chest(p),
-            shown: a.shown != Some(false),
-        };
-        if let Some(shot) = a.camera.step(p, &s, dt) {
-            eprintln!("hijack camera: {shot}");
+        let (log, active) = (game.hijack_camera_log, self.active.as_mut());
+        if let Some(line) = film(log, active, &world.physics, p, &scene.vehicles, dt) {
+            eprintln!("{line}");
         }
     }
 
@@ -3496,6 +3487,34 @@ fn her_feet(clip: Option<usize>, game: &Game) -> Option<f32> {
     lows.get(lows.len() / 2).copied()
 }
 
+/// Runs the camera of the hijack `active` for one frame, if there is one.
+/// With `log` on (`--hijack-camera-log`), gives the frame's line.
+fn film(
+    log: bool,
+    active: Option<&mut Active>,
+    physics: &m2_engine::Physics,
+    p: &mut crate::player::Player,
+    vehicles: &[crate::scene::ParkedVehicle],
+    dt: f32,
+) -> Option<String> {
+    let a = active?;
+    let vehicle = &vehicles[a.vehicle];
+    let s = crate::hijack_camera::Scene {
+        physics,
+        vehicle,
+        id: vehicle.id?,
+        chest: chest(p),
+        shown: a.shown != Some(false),
+    };
+    if let Some(shot) = a.camera.step(p, &s, dt) {
+        eprintln!("hijack camera: {shot}");
+    }
+    if !log {
+        return None;
+    }
+    crate::hijack_camera_log::line(&s, &a.camera, p)
+}
+
 /// Her chest as she is drawn, in the world: over her pelvis, as her clip
 /// has it, else over where she stands (both heights invented).
 fn chest(p: &crate::player::Player) -> Vec3 {
@@ -4445,6 +4464,94 @@ pub(crate) mod tests {
             assert!(!p.run(&format!("Vehicle.{end}(1)")));
             let player = p.game.scene.player.as_ref().unwrap();
             assert_eq!(player.chase_target, None, "{end}");
+        }
+    }
+
+    /// Every frame of a made-up truck driven off with her beside it, the
+    /// log `on` or off: before the hijack, through two stages of it, and
+    /// after it ends by `end`. The camera, her and the truck after each
+    /// frame, to the last bit, and the frame's line.
+    fn filmed(on: bool, end: &str) -> Vec<(Vec<u32>, Option<String>)> {
+        const DT: f32 = 1.0 / 60.0;
+        let mut p = Play::new(&[("seat_driver", "VZ Soldier")]);
+        let mut physics = m2_engine::Physics::new();
+        physics.add_static(
+            m2_engine::StaticKey::Cell(1),
+            &m2_engine::CollisionShape::cuboid(Vec3::new(200.0, 0.5, 200.0)),
+            Vec3::new(0.0, -0.5, 0.0),
+            Quat::IDENTITY,
+        );
+        let id = physics.add_vehicle(&p.game.scene.vehicles[0].spec, Vec3::ZERO, 0.6);
+        p.game.scene.vehicles[0].id = Some(id);
+        let mut frames = Vec::new();
+        for frame in 0..80 {
+            match frame {
+                0 => p.active = None,
+                20 => p.active = Some(under_way()),
+                30 => assert!(p.run(r#"Human.SetState(1, "InVehicle", "ClimbUp")"#)),
+                45 => assert!(p.run(r#"Human.SetState(1, "InVehicle", "ThrowOut")"#)),
+                60 => {
+                    assert!(!p.run(&format!("Vehicle.{end}(1)")));
+                    // As `Hijacks::tick` has it once `follow` says so.
+                    p.active = None;
+                }
+                _ => {}
+            }
+            let controls = m2_engine::VehicleControls {
+                throttle: 0.5,
+                steer: 0.2,
+                ..Default::default()
+            };
+            physics.drive(id, controls);
+            physics.step(DT);
+            let at = physics.vehicle_transform(id).unwrap();
+            let scene = &mut p.game.scene;
+            let her = scene.player.as_mut().unwrap();
+            her.character.position = at.transform_point3(Vec3::new(2.0, 0.0, 1.0));
+            let line = film(on, p.active.as_mut(), &physics, her, &scene.vehicles, DT);
+            let view = her.view(60.0, 16.0 / 9.0);
+            let mut all = view.view.to_cols_array().to_vec();
+            all.extend(view.projection.to_cols_array());
+            all.extend(at.to_cols_array());
+            for v in [her.eye(), her.character.position, her.character.velocity] {
+                all.extend(v.to_array());
+            }
+            all.extend([her.yaw, her.pitch, view.near, physics.time()]);
+            frames.push((all.into_iter().map(f32::to_bits).collect(), line));
+        }
+        frames
+    }
+
+    #[test]
+    fn the_camera_log_has_a_line_each_frame_and_changes_nothing() {
+        let off = filmed(false, "HijackComplete");
+        let on = filmed(true, "HijackComplete");
+        assert!(off.iter().all(|f| f.1.is_none()), "off, not one line");
+        for (i, (a, b)) in off.iter().zip(&on).enumerate() {
+            assert_eq!(a.0, b.0, "frame {i}: the same to the last bit");
+        }
+        // It did move, or this shows nothing.
+        assert!(on[20..60].windows(2).all(|w| w[0].0 != w[1].0));
+        for (i, (_, line)) in on.iter().enumerate().take(60).skip(20) {
+            let line = line.as_ref().unwrap_or_else(|| panic!("frame {i}"));
+            let stage = match i {
+                ..30 => " stage=0 action=none ",
+                30..45 => " stage=1 action=ClimbUp ",
+                _ => " stage=2 action=ThrowOut ",
+            };
+            assert!(line.starts_with("hijack frame: time="), "{line}");
+            assert!(line.contains(stage), "frame {i}: {line}");
+        }
+    }
+
+    #[test]
+    fn the_camera_log_has_no_line_outside_a_hijack() {
+        for end in ["HijackComplete", "HijackAbortDone"] {
+            for (i, (_, line)) in filmed(true, end).iter().enumerate() {
+                // Not before it, nor from the frame it ends in on.
+                let hijack = (20..60).contains(&i);
+                assert_eq!(line.is_some(), hijack, "{end}, frame {i}: {line:?}");
+            }
         }
     }
 
