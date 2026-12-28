@@ -13902,6 +13902,80 @@ mod tests {
         assert!(lifts.is_empty(), "forgotten with its marker");
     }
 
+    // From the scripts' call to the HUD's view, through the tick: a layer's
+    // prop and one of the island's own buildings raise their markers by
+    // their collision, a vehicle and a person don't, nor does a building
+    // whose collision isn't in yet, until it is.
+    #[test]
+    fn a_tick_raises_the_markers_on_buildings_alone() {
+        use m2_engine::StaticKey;
+        use m2_engine::world::ObjectPlacement;
+        let mut game = test_game();
+        let mut link = linked(&mut game, false);
+        let super::State::Running(mission) = &mut link.state else {
+            panic!("the scripts run");
+        };
+        let mut put = |icon: &str| {
+            let g = mission.spawn("Thing", [40.0, 3.0, 0.0]).unwrap();
+            let add =
+                format!("Marker.AddBlip({g}, '{icon}', 32, 51, 204, 153, 255, 2, 5, 175, 32)");
+            mission.run(&add, "test").unwrap();
+            g
+        };
+        let [prop, own, late, truck, _man] = ["prop", "own", "late", "truck", "man"].map(&mut put);
+
+        let mut index = m2_engine::WorldIndex::default();
+        index.objects.push(ObjectPlacement {
+            entity: own,
+            model: 0,
+            position: Vec3::ZERO,
+            rotation: Quat::IDENTITY,
+            named: false,
+            fade: None,
+            template: 0,
+        });
+        let mut backend = m2_render::NullBackend::new();
+        let materials = &mut game.scene.materials;
+        let mut world = m2_engine::World::by_hand(&mut backend, materials, index).unwrap();
+        let far = Vec3::new(500.0, 0.0, 500.0);
+        let stand = |world: &mut m2_engine::World, key, high: f32| {
+            let shape = m2_engine::CollisionShape::cuboid(Vec3::new(4.0, high / 2.0, 4.0));
+            (world.physics).add_static(key, &shape, far, Quat::IDENTITY);
+        };
+        stand(&mut world, StaticKey::Entity(prop), 60.0);
+        stand(&mut world, StaticKey::Object(0), 25.0);
+        let spec = crate::npc::tests::tank(Default::default());
+        let id = world
+            .physics
+            .add_vehicle(&spec, far.with_y(3.0) * Vec3::new(2.0, 1.0, 2.0), 0.0);
+        (game.scene.vehicles).push(crate::traffic::tests::parked(spec, id, truck));
+        game.scene.world = Some(world);
+
+        let up = |link: &super::MissionLink| {
+            let mut up: Vec<_> = (link.view().markers.iter())
+                .map(|m| (m.icon.clone(), (m.at.y - 3.0).round(), m.lift.round()))
+                .collect();
+            up.sort_by(|a, b| a.0.cmp(&b.0));
+            up
+        };
+        let is = |icon: &str, at: f32, lift: f32| (icon.to_owned(), at, lift);
+        link.tick(&mut game, 0.1);
+        let mut want = vec![
+            is("late", 2.0, 0.0),
+            is("man", 2.0, 0.0),
+            is("own", 27.0, 25.0),
+            is("prop", 62.0, 60.0),
+            is("truck", 2.0, 0.0),
+        ];
+        assert_eq!(up(&link), want);
+
+        let world = game.scene.world.as_mut().unwrap();
+        stand(world, StaticKey::Entity(late), 10.0);
+        link.tick(&mut game, 0.1);
+        want[0] = is("late", 12.0, 10.0);
+        assert_eq!(up(&link), want);
+    }
+
     #[test]
     fn the_log_follows_each_blip() {
         use m2_game::mission::{GameData, Mission};

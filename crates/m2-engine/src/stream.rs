@@ -1637,6 +1637,82 @@ impl World {
             .collect()
     }
 
+    /// A world with `index` and nothing loaded, and no loader thread, for
+    /// tests, other crates' too.
+    #[doc(hidden)]
+    pub fn by_hand(
+        backend: &mut dyn RenderBackend,
+        materials: &mut MaterialCache,
+        index: WorldIndex,
+    ) -> Result<Self, BackendError> {
+        let loader = Loader {
+            sent_textures: Arc::default(),
+            requests: None,
+            results: channel().1,
+            thread: None,
+        };
+        let sea = sea_plane(backend, materials, -36.0, None)?;
+        let by_entity = (index.objects.iter().enumerate())
+            .map(|(i, o)| (o.entity, i))
+            .collect();
+        Ok(Self {
+            hide_grass: false,
+            bodies_on: true,
+            as_body: Default::default(),
+            to_raise: Vec::new(),
+            model_asked: HashMap::new(),
+            models_asked: 0,
+            next_model: 0,
+            held_models: Vec::new(),
+            index: Arc::new(index),
+            index_bytes: 0,
+            settings: WorldSettings::default(),
+            loader,
+            pending: Vec::new(),
+            in_flight: HashSet::new(),
+            read_keys: HashMap::new(),
+            read_order: Default::default(),
+            flight_bytes: HashMap::new(),
+            reads_started: [0; 5],
+            model_band: FastMap::default(),
+            model_wanted: Vec::new(),
+            scanned_at: None,
+            scan_wait: 0,
+            reads_total: 0,
+            reads_logged: std::time::Instant::now(),
+            tiles: HashMap::new(),
+            cells: HashMap::new(),
+            models: FastMap::default(),
+            model_seen: FastMap::default(),
+            collided: HashSet::new(),
+            scatter: HashMap::new(),
+            far_trees: Vec::new(),
+            stood_in: Vec::new(),
+            tree_fades: FastMap::default(),
+            objects: FastMap::default(),
+            by_model: HashMap::new(),
+            by_entity,
+            terrain_materials: HashMap::new(),
+            sea,
+            sea_gaps: None,
+            inland: None,
+            cloud_noise: None,
+            sun_flare: None,
+            screen_rain: None,
+            stats: WorldStats::default(),
+            destroyed: HashSet::new(),
+            loose: HashMap::new(),
+            knocked: FastMap::default(),
+            taken: FastSet::default(),
+            felled: HashSet::new(),
+            member_of: HashMap::new(),
+            member_object: HashMap::new(),
+            physics: Physics::new(),
+            foliage_logged: std::time::Instant::now(),
+            hidden: FastSet::default(),
+        })
+    }
+
     /// How many loads (tiles, models, textures, scatter) are asked for
     /// and not yet taken in: 0 once streaming has settled here.
     pub fn loads_pending(&self) -> usize {
@@ -4135,64 +4211,34 @@ mod tests {
             results,
             thread: None,
         };
-        let sea = sea_plane(backend, materials, -36.0, None).unwrap();
-        let world = World {
-            hide_grass: false,
-            bodies_on: true,
-            as_body: Default::default(),
-            to_raise: Vec::new(),
-            model_asked: HashMap::new(),
-            models_asked: 0,
-            next_model: 0,
-            held_models: Vec::new(),
-            index: Arc::default(),
-            index_bytes: 0,
-            settings: WorldSettings::default(),
-            loader,
-            pending: Vec::new(),
-            in_flight: HashSet::new(),
-            read_keys: HashMap::new(),
-            read_order: Default::default(),
-            flight_bytes: HashMap::new(),
-            reads_started: [0; 5],
-            model_band: FastMap::default(),
-            model_wanted: Vec::new(),
-            scanned_at: None,
-            scan_wait: 0,
-            reads_total: 0,
-            reads_logged: std::time::Instant::now(),
-            tiles: HashMap::new(),
-            cells: HashMap::new(),
-            models: FastMap::default(),
-            model_seen: FastMap::default(),
-            collided: HashSet::new(),
-            scatter: HashMap::new(),
-            far_trees: Vec::new(),
-            stood_in: Vec::new(),
-            tree_fades: FastMap::default(),
-            objects: FastMap::default(),
-            by_model: HashMap::new(),
-            by_entity: HashMap::new(),
-            terrain_materials: HashMap::new(),
-            sea,
-            sea_gaps: None,
-            inland: None,
-            cloud_noise: None,
-            sun_flare: None,
-            screen_rain: None,
-            stats: WorldStats::default(),
-            destroyed: HashSet::new(),
-            loose: HashMap::new(),
-            knocked: FastMap::default(),
-            taken: FastSet::default(),
-            felled: HashSet::new(),
-            member_of: HashMap::new(),
-            member_object: HashMap::new(),
-            physics: Physics::new(),
-            foliage_logged: std::time::Instant::now(),
-            hidden: FastSet::default(),
-        };
+        let mut world = World::by_hand(backend, materials, WorldIndex::default()).unwrap();
+        world.loader = loader;
         (world, asked, send)
+    }
+
+    // The world made for tests goes through the memory log like one opened:
+    // its objects counted, no bytes measured for an index not read.
+    #[test]
+    fn a_world_made_by_hand_is_in_the_memory_log() {
+        let mut backend = NullBackend::default();
+        let mut index = WorldIndex::default();
+        index.objects.push(ObjectPlacement {
+            entity: 7,
+            model: 0,
+            position: Vec3::ZERO,
+            rotation: Quat::IDENTITY,
+            named: false,
+            fade: None,
+            template: 0,
+        });
+        let world = World::by_hand(&mut backend, &mut MaterialCache::new(), index).unwrap();
+        assert_eq!(world.object_of_entity(7), Some(0));
+        let all = world.memory(&mut Seen::default());
+        let held = |name: &str| all.iter().find(|h| h.name == name).unwrap();
+        let index = held("world index");
+        assert_eq!((index.count, index.bytes), (1, 0));
+        let tables = held("tables of placed objects");
+        assert!(tables.count == 1 && tables.bytes > 0, "{tables:?}");
     }
 
     #[test]
