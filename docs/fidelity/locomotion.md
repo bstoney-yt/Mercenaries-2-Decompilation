@@ -357,4 +357,7 @@ vector code or a pointer.
   stagger and toss fields.
 - What the unfinished-move test and the extra passes check exactly
   (proxy record +0x40C and +0x3E0).
-- The record in store 0x83656008 that blocks the driven mode.
+- The record in store 0x83656008 that blocks the driven mode: it is the one
+  `Object.Attach` (0x82332750) makes. A driven clip moves an attached actor
+  through it (0x824204B8), not through the physics
+  ([the HQ briefings](gaps/hq-briefing-camera-axis-and-root.md)).

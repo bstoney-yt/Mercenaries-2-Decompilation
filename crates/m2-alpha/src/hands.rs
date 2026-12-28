@@ -93,7 +93,9 @@ impl Hands {
             match support.phase {
                 Phase::Idle => "hers",
                 Phase::Menu => "the support menu's",
-                Phase::Designating { .. } if support.lasing() => "the laser designator's",
+                Phase::Designating { .. } if support.lasing() => {
+                    "hers, but fire the laser designator's"
+                }
                 _ => "the satellite's",
             }
         };
@@ -108,11 +110,41 @@ impl Hands {
     }
 }
 
+/// Asked to walk for this long and standing still, she is said to be held,
+/// seconds.
+const HELD: f32 = 2.0;
+/// Under this she stands still, metres a second (the 360's own standing
+/// speed, docs/fidelity/locomotion-node-gait-pick.md).
+const STILL: f32 = 0.1;
+
+/// Her on foot and hardly moving, with what else could keep her there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Still {
+    /// A clip that moves her itself is under way.
+    pub driven: bool,
+    pub grounded: bool,
+}
+
+impl Still {
+    /// None while she moves, or is not on her feet at all.
+    pub fn of(game: &Game) -> Option<Self> {
+        let p = game.scene.player.as_ref()?;
+        let on_foot = game.on_foot && !p.down && p.driving.is_none() && game.boarding.is_none();
+        let speed = p.character.velocity.with_y(0.0).length();
+        (on_foot && speed < STILL).then(|| Self {
+            driven: p.driven.is_some(),
+            grounded: p.character.grounded,
+        })
+    }
+}
+
 /// The last state told, and how long it has held, seconds.
 #[derive(Debug, Default)]
 pub struct HandsWatch {
     last: Option<Hands>,
     held: f32,
+    /// How long she has been asked to walk and stood still, seconds.
+    asked: f32,
 }
 
 impl HandsWatch {
@@ -142,6 +174,32 @@ impl HandsWatch {
             "hands-check: controls {}, throw {}, clips {}, smoke to throw {}, weapons away {}, standing {:?}{before}",
             now.controls, now.throw, now.clips, now.smoke, now.away, now.standing
         ))
+    }
+
+    /// The line to say, once, when she has stood still for [`HELD`] seconds
+    /// though asked to walk: what could be holding her. `still` is none
+    /// while she is not asked to, or goes. A wall she is walked into says
+    /// it too, with her controls hers.
+    pub fn held(&mut self, now: Hands, still: Option<Still>, dt: f32) -> Option<String> {
+        let Some(still) = still else {
+            self.asked = 0.0;
+            return None;
+        };
+        let before = self.asked;
+        self.asked += dt;
+        (before < HELD && self.asked >= HELD).then(|| {
+            format!(
+                "hands-check: HELD, asked to walk for {HELD:.0} s and standing still: controls {}, \
+                 throw {}, clips {}, driven clip {}, grounded {}, weapons away {}, standing {:?}",
+                now.controls,
+                now.throw,
+                now.clips,
+                still.driven,
+                still.grounded,
+                now.away,
+                now.standing
+            )
+        })
     }
 }
 
@@ -179,6 +237,34 @@ mod tests {
         assert_eq!(w.step(menu, 5.0), None);
         let line = w.step(hers, 0.1).unwrap();
         assert!(line.contains("(for 5.1 s before: controls the support menu's"));
+    }
+
+    /// Asked to walk and standing still she is said to be held, once, by
+    /// what; going, or asked no more, starts the wait again.
+    #[test]
+    fn standing_still_though_asked_to_walk_names_what_holds_her_once() {
+        let menu = Hands {
+            controls: "the support menu's",
+            throw: "none",
+            clips: Clips::default(),
+            smoke: false,
+            away: false,
+            standing: Standing::Settled,
+        };
+        let still = Some(Still {
+            driven: false,
+            grounded: true,
+        });
+        let mut w = HandsWatch::default();
+        assert_eq!(w.held(menu, still, 1.5), None);
+        assert_eq!(w.held(menu, None, 0.1), None);
+        assert_eq!(w.held(menu, still, 1.5), None);
+        let line = w.held(menu, still, 0.6).unwrap();
+        assert!(line.contains("HELD") && line.contains("controls the support menu's, throw none"));
+        assert!(line.contains("standing Settled"), "{line}");
+        assert_eq!(w.held(menu, still, 9.0), None, "once");
+        assert_eq!(w.held(menu, None, 0.1), None);
+        assert!(w.held(menu, still, 2.0).is_some());
     }
 
     /// A clip left running on her while the fight has no throw is named,

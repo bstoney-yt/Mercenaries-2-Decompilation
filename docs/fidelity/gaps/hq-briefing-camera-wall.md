@@ -4,6 +4,11 @@ Functional bug · P2 · two faults corrected, the picture not yet shown right.
 Refs #1735. Follows [U7](U7-hq-briefings.md); evidence levels are those of
 [the fidelity README](../README.md). From the play log of 2026-12-24, OilCon002.
 
+**Settled since (2026-12-27):** the camera looks against the bone's z axis, and
+a briefing clip's root offset is kept, not pinned:
+[hq-briefing-camera-axis-and-root.md](hq-briefing-camera-axis-and-root.md).
+What is said below of +z and of the pin is as it was then.
+
 1. **Original:**
    - The script attaches each actor to a hardpoint of the set
      (`hp_oc02_player`, `hp_oc02_starter`), gives them its transform and puts

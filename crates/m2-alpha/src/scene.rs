@@ -211,10 +211,9 @@ pub struct Rig {
     /// (round 13: turned so, the one-handed aim bent her double).
     pub barrel: bool,
     /// A clip the scripts hold this character in by name
-    /// (`Human.PlayRawAnimation`: a briefing's), and how far in, seconds:
-    /// posed from it over whatever else the character would play
-    /// ([`crate::raw`]).
-    pub scripted: Option<(Arc<m2_engine::anim::BoundClip>, f32)>,
+    /// (`Human.PlayRawAnimation`: a briefing's): posed from it over
+    /// whatever else the character would play ([`crate::raw`]).
+    pub scripted: Option<crate::raw::Scripted>,
     /// A gunner's seat idle ([`m2_engine::seat_aim`]): three of
     /// [`Rig::clips`], their weights, the fraction of its length each is
     /// held at, and a step clip on the legs (clip, seconds in, its share
@@ -1770,11 +1769,7 @@ impl Rig {
     /// Posed node matrices and skinning matrices, model space.
     pub fn posed(&self) -> (Vec<Mat4>, Vec<Mat4>) {
         let pose = match &self.scripted {
-            Some((clip, at)) => {
-                let mut pose = clip.sample(&self.skeleton, at.min(clip.info.duration));
-                pose.strip_root_motion(self.skeleton.root(), clip.info.pin);
-                pose
-            }
+            Some(held) => held.pose(&self.skeleton),
             None => self
                 .seat_blend_pose()
                 .or_else(|| self.blend_pose(self.grapple_blend?))

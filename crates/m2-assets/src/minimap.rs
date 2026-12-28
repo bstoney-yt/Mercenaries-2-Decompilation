@@ -50,7 +50,9 @@
 //! committed.
 
 /// The sea on the radar (RGBA): the mean of its blue in the footage, over
-/// different scenes alike (so opaque, or nearly).
+/// different scenes alike (so opaque, or nearly). The movie's own fill is
+/// see-through, which does not fit that; which is right is not settled
+/// (docs/fidelity/gaps/minimap-layers.md).
 pub const WATER: [u8; 4] = [41, 57, 88, 255];
 /// A road on the radar (RGBA): the brightest twentieth of its olive lines
 /// in the PC footage (854 × 480; the Xbox 360's are paler, 194, 166, 75).

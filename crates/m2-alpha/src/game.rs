@@ -244,6 +244,9 @@ pub struct Game {
     halts: crate::halt::Halts,
     /// How her motorbike steers, for the log ([`crate::bike_log`]).
     bikes: crate::bike_log::BikeLog,
+    /// Each step aboard a tank writes where its camera is
+    /// (`--tank-camera-log`, [`crate::tank_camera_log`]).
+    pub tank_camera_log: bool,
     /// Seconds until vehicles' held effects are next asked for.
     held_fx_wait: f32,
     /// The light of the atmosphere region the player is in.
@@ -728,6 +731,7 @@ impl Game {
             steer: 0.0,
             halts: crate::halt::Halts::default(),
             bikes: crate::bike_log::BikeLog::default(),
+            tank_camera_log: false,
             held_fx_wait: 0.0,
             sky: AtmosphereMix::default(),
             screen_scroll: Default::default(),
@@ -1467,11 +1471,16 @@ impl Game {
         // The place she was put in streams in: no game time passes
         // (0x83133EEB), for her or anyone.
         if self.stopped {
+            self.support.controls_withheld();
             return;
         }
+        // What she is asked before anything takes it from her, for the log
+        // ([`crate::hands`]).
+        let asks_to_walk = intent.walking().length() > 0.5;
         // In a scene an open support menu or view still has its keys
         // ([`Support::keeps_keys`]); `call_support` leaves her none.
         let scene = self.cinematic && !self.support.keeps_keys();
+        let withheld = self.input_locked || self.dialog_up || scene || self.boarding.is_some();
         let intent = if self.input_locked || self.dialog_up || scene {
             Intent::default()
         } else {
@@ -1538,8 +1547,17 @@ impl Game {
                 .spawn(&mut self.scene, focus, Some(viewer), layer_in, dt);
         }
         let intent = self.call_support(intent, dt);
-        if let Some(line) = crate::hands::Hands::of(self).and_then(|now| self.hands.step(now, dt)) {
-            eprintln!("{line}");
+        if withheld {
+            self.support.controls_withheld();
+        }
+        if let Some(now) = crate::hands::Hands::of(self) {
+            let still = asks_to_walk
+                .then(|| crate::hands::Still::of(self))
+                .flatten();
+            let lines = [self.hands.step(now, dt), self.hands.held(now, still, dt)];
+            for line in lines.into_iter().flatten() {
+                eprintln!("{line}");
+            }
         }
         split("game: arrival");
         // The use key at what lies within reach: taken with the fight's.
@@ -3841,6 +3859,15 @@ impl Game {
         self.raw.tick(&mut self.scene, dt);
         self.grapple_tick(dt);
         split("game: scene");
+        // Flying the free camera, hers stands still.
+        if self.tank_camera_log
+            && self.on_foot
+            && let (Some(world), Some(p)) = (&self.scene.world, &self.scene.player)
+            && let Some(line) =
+                crate::tank_camera_log::line(&world.physics, p, &self.scene.vehicles)
+        {
+            eprintln!("{line}");
+        }
     }
 
     /// The grappling hook's line: the hook flies, or she is pulled in; on
@@ -4124,6 +4151,7 @@ impl Game {
                 use_pressed: intent.use_pressed || (intent.jump && self.support.busy()),
                 fire: intent.trigger.fire,
                 steer: intent.walking(),
+                other: intent.trigger.reload || intent.trigger.melee,
                 select: intent.trigger.select.is_some(),
                 hurt: crate::support::hit_cancels(self.support_hp, hp),
                 pda: intent.trigger.pda,
@@ -4157,7 +4185,13 @@ impl Game {
                 .shake_step(dt, p.eye(), p.camera_forward(), 1.0);
         }
         self.combat.designator = self.support.holding() || self.support.looking().is_some();
-        // The menu open, or shut by this very press.
+        // The menu open, or shut by this very press. The press alone is the
+        // menu's: fire or the stick held on is hers from the next tick, so
+        // a trigger that used an item and is still down then fires her gun.
+        // From the 360 code: the on-foot handler starts a gun on the held
+        // word of the trigger under its own mask (0x824352F8, 0x824354D0),
+        // needs no fresh press for it, and the menu's claim goes with its
+        // layer (0x824386F0, 0x8243A398).
         let menu = !self.support.pda
             && match self.support.phase {
                 support::Phase::Menu => true,
@@ -4169,16 +4203,22 @@ impl Game {
             // she stands, and fire is the satellite's. The menu takes its
             // own buttons and leaves her the rest, but for a scene, whose
             // layer (0x12, mask 0x7FFFFE) lies between the menu's and hers
-            // and takes it. Lasing, she still looks and aims about.
-            let (look, aim) = (intent.look, intent.trigger.aim);
+            // and takes it. The laser designator is a gun in her hands: she
+            // walks, looks and aims about with it, and fire is the laser's.
+            // From the 360 code: her gun's own update runs it (0x8227F958,
+            // 0x823911F0), and no known caller of 0x824384D8 adds a
+            // layer over the on-foot one for it; nor does its script touch
+            // her controls. That she walks with it is inferred. The
+            // rest she has with a gun (throw, bash, reload) is still
+            // withheld here.
+            let asked = intent;
             intent = if menu && !self.cinematic {
                 support::left_by_menu(intent)
             } else {
                 Intent::default()
             };
             if self.support.lasing() {
-                intent.look = look;
-                intent.trigger.aim = aim;
+                intent = support::left_by_laser(asked);
             }
         }
         intent
@@ -10120,12 +10160,14 @@ mod tests {
     #[test]
     fn an_open_support_menu_leaves_her_what_the_360s_does() {
         let mut game = game_with_a_smoke_item();
-        let mut open = Intent::default();
+        // Her stick and fire already down as it opens: no fresh press of
+        // the menu's, so it stays open.
+        let mut asked = asks_all();
+        asked.trigger.select = None;
+        let mut open = asked;
         open.trigger.support = true;
         game.call_support(open, 0.1);
         assert_eq!(game.support.phase, crate::support::Phase::Menu);
-        let mut asked = asks_all();
-        asked.trigger.select = None;
         let left = game.call_support(asked, 0.1);
         assert_eq!(game.support.phase, crate::support::Phase::Menu);
         assert_eq!(left.look, asked.look);
@@ -10149,12 +10191,12 @@ mod tests {
     #[test]
     fn a_scene_under_an_open_support_menu_leaves_her_nothing() {
         let mut game = game_with_a_smoke_item();
-        let mut open = Intent::default();
+        let mut asked = asks_all();
+        asked.trigger.select = None;
+        let mut open = asked;
         open.trigger.support = true;
         game.call_support(open, 0.1);
         game.cinematic = true;
-        let mut asked = asks_all();
-        asked.trigger.select = None;
         let left = game.call_support(asked, 0.1);
         assert_eq!(game.support.phase, crate::support::Phase::Menu);
         assert_eq!(left, Intent::default());
@@ -10162,6 +10204,165 @@ mod tests {
         let left = game.call_support(asks_all(), 0.1);
         assert_eq!(game.support.phase, crate::support::Phase::Idle);
         assert_eq!(left, Intent::default());
+    }
+
+    /// The support menu open, nothing held down.
+    fn game_with_the_menu_open() -> Game {
+        let mut game = game_with_a_smoke_item();
+        let mut open = Intent::default();
+        open.trigger.support = true;
+        game.call_support(open, 0.1);
+        assert_eq!(game.support.phase, crate::support::Phase::Menu);
+        game
+    }
+
+    /// The menu's script shuts it on any button of its own that is no use
+    /// there (the left stick, X and B among them), so she walks out of an
+    /// open menu: it never holds her standing (#1739).
+    #[test]
+    fn she_walks_out_of_an_open_support_menu() {
+        use m2_math::glam::Vec2;
+        for way in [Vec2::X, Vec2::NEG_X, Vec2::Y, Vec2::NEG_Y] {
+            let mut game = game_with_the_menu_open();
+            let walk = Intent {
+                movement: way,
+                ..Intent::default()
+            };
+            // The push that shuts it is the menu's; held on, she walks.
+            assert_eq!(game.call_support(walk, 0.1).walking(), Vec2::ZERO);
+            assert_eq!(game.support.phase, crate::support::Phase::Idle, "{way}");
+            assert_eq!(game.call_support(walk, 0.1).walking(), way);
+            assert_eq!(game.support.call_in, None);
+        }
+        let mut reload = Intent::default();
+        reload.trigger.reload = true;
+        let mut melee = Intent::default();
+        melee.trigger.melee = true;
+        for press in [reload, melee] {
+            let mut game = game_with_the_menu_open();
+            assert_eq!(game.call_support(press, 0.1), Intent::default());
+            assert_eq!(game.support.phase, crate::support::Phase::Idle);
+            assert_eq!(game.support.call_in, None);
+        }
+    }
+
+    /// A stick is a press from half way over (0x8225D188), once: one under
+    /// that, or over since before the menu opened, leaves it open.
+    #[test]
+    fn only_a_fresh_push_past_half_way_shuts_the_menu() {
+        use m2_math::glam::Vec2;
+        let push = |by: f32| Intent {
+            movement: Vec2::new(0.0, by),
+            ..Intent::default()
+        };
+        let mut game = game_with_a_smoke_item();
+        let mut open = push(1.0);
+        open.trigger.support = true;
+        game.call_support(open, 0.1);
+        for by in [1.0, 1.0, 0.0, 0.4, 0.0] {
+            game.call_support(push(by), 0.1);
+            assert_eq!(game.support.phase, crate::support::Phase::Menu, "{by}");
+        }
+        game.call_support(push(0.6), 0.1);
+        assert_eq!(game.support.phase, crate::support::Phase::Idle);
+    }
+
+    /// Fire in the open menu uses the item chosen, as the confirm button
+    /// does; fire held since before it opened does not.
+    #[test]
+    fn fire_uses_the_support_menus_item() {
+        let mut fire = Intent::default();
+        fire.trigger.fire = true;
+        let mut game = game_with_a_smoke_item();
+        let mut open = fire;
+        open.trigger.support = true;
+        game.call_support(open, 0.1);
+        game.call_support(fire, 0.1);
+        assert_eq!(game.support.phase, crate::support::Phase::Menu);
+        game.call_support(Intent::default(), 0.1);
+        let left = game.call_support(fire, 0.1);
+        assert!(!left.trigger.fire, "the press was the menu's");
+        assert_eq!(game.support.phase, crate::support::Phase::Idle);
+        assert_eq!(game.support.call_in.take().as_deref(), Some("crates"));
+        // Held on, it is her gun's from the next tick, as on the 360: the
+        // on-foot handler fires on the held button (0x824352F8). It uses
+        // no second item.
+        for _ in 0..5 {
+            let left = game.call_support(fire, 0.1);
+            assert!(left.trigger.fire);
+            assert_eq!(game.support.phase, crate::support::Phase::Idle);
+            assert_eq!(game.support.call_in, None);
+        }
+    }
+
+    /// What was down while a dialog box, the scripts or the streaming had
+    /// the controls is no fresh press once they are back: the menu under it
+    /// stays open and uses nothing until the stick or the trigger is let go
+    /// and pushed again. With a box up the pad's readings never reach the
+    /// step (`main.rs` feeds them to an input of the box's own), so what
+    /// was held shows only as it ends.
+    #[test]
+    fn what_was_held_through_a_dialog_is_no_press_of_the_menus() {
+        let tick = 1.0 / 60.0;
+        let walk = Intent {
+            movement: m2_math::glam::Vec2::Y,
+            ..Intent::default()
+        };
+        let mut fire = Intent::default();
+        fire.trigger.fire = true;
+        type Take = fn(&mut Game, bool);
+        let dialog: Take = |g, on| g.dialog_up = on;
+        let locked: Take = |g, on| g.input_locked = on;
+        let stopped: Take = |g, on| g.stopped = on;
+        for (held, used) in [(walk, None), (fire, Some("crates"))] {
+            for (what, take, seen) in [
+                ("dialog", dialog, Intent::default()),
+                ("locked", locked, held),
+                ("stopped", stopped, held),
+            ] {
+                let mut game = game_with_a_smoke_item();
+                let mut open = Intent::default();
+                open.trigger.support = true;
+                game.step(open, tick);
+                assert_eq!(game.support.phase, crate::support::Phase::Menu);
+                take(&mut game, true);
+                for _ in 0..3 {
+                    game.step(seen, tick);
+                }
+                take(&mut game, false);
+                for _ in 0..3 {
+                    game.step(held, tick);
+                    let phase = game.support.phase;
+                    assert_eq!(phase, crate::support::Phase::Menu, "{what} {used:?}");
+                    assert_eq!(game.support.call_in, None);
+                }
+                game.step(Intent::default(), tick);
+                assert_eq!(game.support.phase, crate::support::Phase::Menu);
+                game.step(held, tick);
+                assert_eq!(game.support.phase, crate::support::Phase::Idle);
+                assert_eq!(game.support.call_in.as_deref(), used);
+            }
+        }
+    }
+
+    /// The laser designator is a gun (0x823911F0): she walks about with it
+    /// in her hands, and only fire is the laser's.
+    #[test]
+    fn she_walks_with_the_laser_designator_in_her_hands() {
+        let mut game = game_with_a_smoke_item();
+        assert!(game.support.equip("Laser Designator"));
+        let mut asked = asks_all();
+        asked.trigger.select = None;
+        asked.sprint = true;
+        asked.jump = true;
+        for _ in 0..3 {
+            let left = game.call_support(asked, 0.1);
+            assert!(game.support.lasing());
+            assert_eq!(left.walking(), asked.walking());
+            assert!(left.sprint && left.jump && left.trigger.aim);
+            assert_eq!(left.look, asked.look);
+            assert!(!left.trigger.fire && !left.trigger.throw);
+        }
     }
 
     /// An item picked in the menu, whether the scripts then take the call
