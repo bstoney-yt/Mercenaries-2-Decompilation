@@ -69,11 +69,12 @@ lane kinds and which end of the road this junction is, and checks the
 road's lane links (0x822B8310). It says whether the arm's road can't be
 driven into from here (asked for each arm by 0x822B9828). Read again
 2026-12-27: a road with a `LaneZeroDirection` record (store 0x83654330)
-whose first lane is of kind 0 is one-way. With a direction of 0 it can't be
-entered from the junction at its last point, with any other not from the one
-at its first. 0x8223E9D8 gives such a road, when no other lane is of kind 0,
-a class (+0x20) of 1 or 2 for the two ways, and 0x8226C618 turns a car put
-out on it to match.
+whose first lane is of kind 0 can be entered one way only: with a direction
+of 0 not from the junction at its last point, with any other not from the one
+at its first. That is all this test asks. Another, 0x8223E9D8, also asks that
+**no other** lane is of kind 0; then the road has a class (+0x20) of 1 or 2 for
+the two ways, and 0x8226C618 turns a car put out on it to match. No road on the
+360 disc passes the first test and not the second.
 
 ## Passing a junction (Traced, 0x82234778)
 

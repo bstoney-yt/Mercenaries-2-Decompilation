@@ -28,8 +28,9 @@
 //!   and its lane is on its line. A junction all of whose other roads are
 //!   closed so lets a car on against the way (Invented, [`keep_right`]).
 //! - From the 360 code (0x822BAB20, 0x822C0FD8): off a junction it is at
-//!   its new road's near end, in its own lane's number or the highest
-//!   there is.
+//!   its new road's near end, turning left in its lowest lane, turning
+//!   right in its highest, else in its own lane's number or the highest
+//!   ([`road_driver::lane_after`]).
 //! - From the 360 code ([`m2_engine::road_population`], 0x822639A0):
 //!   how many are out (the zone at her, 2 outside every zone), where new
 //!   ones come out (on the upkeep's timed rings along the road network,
@@ -54,10 +55,11 @@ use m2_engine::car_ahead::{self, Order, ReactState};
 use m2_engine::car_driver::{CarDriver, CarInputs, CarState};
 use m2_engine::physics::StaticKey;
 use m2_engine::population::{DensityZone, zone_at};
+use m2_engine::road_driver::{self, Turn};
 use m2_engine::road_population::{self, Mode, Spawner, Viewer};
 use m2_engine::road_ring::{self, Flood, RingPoint, RoadNet};
 use m2_engine::world::{Junction, Road};
-use m2_engine::{Physics, VehicleControls, road_driver};
+use m2_engine::{Physics, VehicleControls};
 use m2_math::glam::{Mat4, Quat, Vec2, Vec3};
 
 use crate::scene::{ParkedVehicle, Scene};
@@ -129,6 +131,8 @@ pub struct RoadTraffic {
     lists: HashMap<u32, Vec<(String, f32)>>,
     /// Road index by entity.
     by_entity: HashMap<u32, usize>,
+    /// Each junction's middle.
+    middles: Vec<Vec3>,
     /// Per road entity: the junctions it meets and the port where.
     ends: HashMap<u32, Vec<(usize, Vec3)>>,
     cars: HashMap<u32, Car>,
@@ -244,6 +248,7 @@ impl RoadTraffic {
             .enumerate()
             .map(|(i, r)| (r.entity, i))
             .collect();
+        self.middles = junctions.iter().map(|j| j.position).collect();
         for (j, junction) in junctions.iter().enumerate() {
             for &(road, port) in &junction.ports {
                 self.ends.entry(road).or_default().push((j, port));
@@ -921,7 +926,13 @@ impl RoadTraffic {
                     // A road that leads nowhere: it stays, stopped short
                     // of its end (0x822B9440), not turned back.
                     _ if self.ways_out(car, roads).is_empty() => break,
-                    _ => car = self.turn_off(car, roads),
+                    _ => {
+                        car = self.turn_off(car, roads);
+                        // The lane it wants from there on (0x822BAB20).
+                        if let Some((wanted, _)) = self.lane_wanted.get_mut(&entity) {
+                            *wanted = car.lane;
+                        }
+                    }
                 }
             }
             let r = &roads[car.road];
@@ -1206,17 +1217,7 @@ impl RoadTraffic {
     /// that leads nowhere).
     fn ways_out(&self, car: Car, roads: &[Road]) -> Vec<(usize, bool)> {
         let r = &roads[car.road];
-        let end = if car.forward {
-            r.points[r.points.len() - 1]
-        } else {
-            r.points[0]
-        };
-        let junction = self.ends.get(&r.entity).and_then(|ends| {
-            ends.iter()
-                .filter(|(_, port)| flat(*port - end).length() < PORT)
-                .map(|&(j, _)| j)
-                .next()
-        });
+        let junction = self.junction_ahead(car, roads).map(|(j, _)| j);
         let mut ways: Vec<(usize, bool)> = Vec::new();
         let mut closed: Vec<(usize, bool)> = Vec::new();
         if let Some(j) = junction {
@@ -1239,7 +1240,7 @@ impl RoadTraffic {
                     let last = flat(other.points[other.points.len() - 1] - port).length();
                     // Not up a one-way road (0x8223DC58).
                     let forward = first <= last;
-                    if other.one_way() == Some(!forward) {
+                    if other.entered() == Some(!forward) {
                         closed.push((k, forward));
                         continue;
                     }
@@ -1260,6 +1261,32 @@ impl RoadTraffic {
         ways
     }
 
+    /// The junction at the end of its road ahead, and the port there.
+    fn junction_ahead(&self, car: Car, roads: &[Road]) -> Option<(usize, Vec3)> {
+        let r = &roads[car.road];
+        let end = if car.forward {
+            r.points[r.points.len() - 1]
+        } else {
+            r.points[0]
+        };
+        self.ends
+            .get(&r.entity)?
+            .iter()
+            .find(|(_, port)| flat(*port - end).length() < PORT)
+            .copied()
+    }
+
+    /// The turn from its road onto one that starts at `start`, by where
+    /// both meet the junction, from its middle.
+    fn turn_onto(&self, car: Car, roads: &[Road], start: Vec3) -> Turn {
+        let Some((j, port)) = self.junction_ahead(car, roads) else {
+            return Turn::On;
+        };
+        let from = flat(port - self.middles[j]);
+        let to = flat(start - self.middles[j]);
+        road_driver::turn(from.to_array(), to.to_array())
+    }
+
     fn turn_off(&mut self, car: Car, roads: &[Road]) -> Car {
         let r = &roads[car.road];
         let ways = self.ways_out(car, roads);
@@ -1278,20 +1305,23 @@ impl RoadTraffic {
         }
         let k = ((self.roll() * ways.len() as f32) as usize).min(ways.len() - 1);
         let (road, forward) = ways[k];
+        let on = &roads[road];
+        // Its end at the junction first: the 360 puts it on its new road at
+        // fraction 0 or 1 (0x822BAB20).
+        let next = if forward { 0 } else { on.points.len() - 1 };
+        // The only road there is counts as straight on (0x822B7DB8).
+        let turn = if ways.len() > 1 {
+            self.turn_onto(car, roads, on.points[next])
+        } else {
+            Turn::On
+        };
+        let numbers = r.lane_numbers();
+        let own = numbers.get(car.lane).or(numbers.last()).copied();
         Car {
             road,
             forward,
-            // Its end at the junction first: the 360 puts it on its new
-            // road at fraction 0 or 1 (0x822BAB20).
-            next: if forward {
-                0
-            } else {
-                roads[road].points.len() - 1
-            },
-            // Its own lane's number, or the highest there is (0x822C0FD8).
-            lane: car
-                .lane
-                .min(roads[road].lane_offsets().len().saturating_sub(1)),
+            next,
+            lane: road_driver::lane_after(turn, own.unwrap_or(0), &on.lane_numbers()),
         }
     }
 
@@ -1358,9 +1388,14 @@ fn off_line(points: &[Vec3], at: Vec3) -> f32 {
 /// fewer).
 fn in_lane(road: &Road, car: Car, p: Vec3) -> bool {
     let strips = road.lane_strips();
-    let Some(&(from, to)) = strips.get(car.lane).or(strips.last()) else {
+    let Some(&(mut from, mut to)) = strips.get(car.lane).or(strips.last()) else {
         return false;
     };
+    // One going against a one-way road is off its lane ([`keep_right`]).
+    if road.one_way() == Some(!car.forward) {
+        let off = keep_right(road, car.forward, car.lane);
+        (from, to) = (from + off, to + off);
+    }
     road_side(road, car, p).is_some_and(|off| (from..=to).contains(&off))
 }
 
@@ -1997,37 +2032,164 @@ mod tests {
         assert_eq!(lane_point(&r, 1, true, 0).z, 4.5);
     }
 
-    // 0x822C0FD8: its own lane's number, or the highest its new road has.
+    // 0x822C0FD8: turning left it takes the inmost lane, turning right the
+    // outmost, straight on its own or, where the road has none of that
+    // number, the outmost. The only road there is counts as straight on.
     #[test]
-    fn turns_off_into_a_lane_its_new_road_has() {
-        let mut wide = road(10, &[(0.0, -100.0), (0.0, 0.0)]);
-        wide.width = 44.0;
-        wide.lanes = Some(m2_engine::population::RoadLanes {
-            strips: [(2, 4.0), (0, 7.5), (0, 7.5), (1, 4.0)],
-            direction: None,
-        });
-        let mut on = wide.clone();
-        on.entity = 11;
-        on.points = vec![Vec3::ZERO, Vec3::new(0.0, 0.0, 100.0)];
-        for (next, lane) in [(on, 1), (road(11, &[(0.0, 0.0), (0.0, 100.0)]), 0)] {
-            let roads = [wide.clone(), next];
+    fn turns_off_into_the_lane_of_its_turn() {
+        let wide = |entity, points: &[(f32, f32)]| {
+            let mut r = road(entity, points);
+            r.width = 44.0;
+            r.lanes = Some(m2_engine::population::RoadLanes {
+                strips: [(2, 4.0), (0, 7.5), (0, 7.5), (1, 4.0)],
+                direction: None,
+            });
+            r
+        };
+        // Up from the south; +x is the left.
+        let south = [(0.0, -100.0), (0.0, -10.0)];
+        let lanes = |from: Road, lane, ways: Vec<Road>| {
+            let mut roads = vec![from];
+            roads.extend(ways);
+            let port = |r: &Road| (r.entity, r.points[usize::from(r.entity == 10)]);
+            let junctions = [Junction {
+                entity: 99,
+                position: Vec3::ZERO,
+                ports: roads.iter().map(port).collect(),
+            }];
             let mut t = RoadTraffic::default();
-            t.index(
-                &roads,
-                &[Junction {
-                    entity: 99,
-                    position: Vec3::ZERO,
-                    ports: vec![(10, Vec3::ZERO), (11, Vec3::ZERO)],
-                }],
-            );
+            t.index(&roads, &junctions);
             let car = Car {
                 road: 0,
                 forward: true,
                 next: 1,
-                lane: 1,
+                lane,
             };
-            assert_eq!(t.turn_off(car, &roads).lane, lane);
+            let mut took = vec![None; roads.len() - 1];
+            for _ in 0..60 {
+                let on = t.turn_off(car, &roads);
+                let was = took[on.road - 1].replace(on.lane);
+                assert!(was.is_none_or(|l| l == on.lane));
+            }
+            took.into_iter().map(Option::unwrap).collect::<Vec<_>>()
+        };
+        let left = || wide(11, &[(10.0, 0.0), (100.0, 0.0)]);
+        let on = || wide(12, &[(0.0, 10.0), (0.0, 100.0)]);
+        let right = || wide(13, &[(-10.0, 0.0), (-100.0, 0.0)]);
+        for lane in [0, 1] {
+            let got = lanes(wide(10, &south), lane, vec![left(), on(), right()]);
+            assert_eq!(got, [0, lane, 1], "from lane {lane}");
+            assert_eq!(lanes(wide(10, &south), lane, vec![left()]), [lane]);
+            assert_eq!(lanes(wide(10, &south), lane, vec![right()]), [lane]);
+            // Onto a road of one lane.
+            let narrow = road(12, &[(0.0, 10.0), (0.0, 100.0)]);
+            assert_eq!(lanes(wide(10, &south), lane, vec![narrow]), [0]);
         }
+        // Off a one-way road its lane is number 0, which a wide road has not.
+        assert_eq!(lanes(one_way(10, &south, 0), 0, vec![on()]), [1]);
+    }
+
+    /// What holds each car of a one-way road from rest, and the speed it
+    /// wants, as the traffic log has them at the first tick.
+    fn from_rest(cars: &[((f32, f32), f32)]) -> Vec<(String, f32)> {
+        let roads = [one_way(10, &[(0.0, -190.0), (0.0, 190.0)], 0)];
+        let mut physics = crate::npc::tests::ground();
+        let mut t = RoadTraffic {
+            log: Some(Box::default()),
+            ..RoadTraffic::default()
+        };
+        t.index(&roads, &[]);
+        let car = Car {
+            road: 0,
+            forward: true,
+            next: 1,
+            lane: 0,
+        };
+        let places: Vec<_> = cars.iter().map(|&(at, turned)| (car, at, turned)).collect();
+        let vehicles = cars_at(&mut t, &mut physics, &places);
+        physics.step(1.0 / 60.0);
+        t.drive(&mut physics, &vehicles, &roads, None, None, 1.0 / 60.0);
+        let log = t.log.unwrap();
+        let told = |l: &str| {
+            (
+                field(l, "held").to_owned(),
+                field(l, "want").parse().unwrap(),
+            )
+        };
+        log.text().lines().map(told).collect()
+    }
+
+    // 0x822B8710: the car ahead is the nearest further along the road. Of
+    // two side by side, each before the other's nose, only the one behind is
+    // held up; and one further along is ahead even when its nose has turned
+    // away from it.
+    #[test]
+    fn the_car_ahead_is_the_one_further_along() {
+        let got = from_rest(&[((-3.5, -60.0), 5.0), ((3.5, -59.0), -30.0)]);
+        assert_eq!(got[0].0, "car_ahead");
+        assert_eq!(got[1], ("none".into(), 20.0));
+        let got = from_rest(&[((0.0, -60.0), 100.0), ((0.0, -50.0), 0.0)]);
+        assert_eq!(got[0], ("car_ahead".into(), 10.0));
+    }
+
+    // 0x822B90A0: in line by the way to it, not by how it is turned. One
+    // straight ahead stops it even when across the road; one off to the side
+    // only halves its speed, even when turned the same way.
+    #[test]
+    fn a_car_ahead_is_in_line_by_the_way_to_it() {
+        let got = from_rest(&[((0.0, -60.0), 0.0), ((0.0, -52.5), 60.0)]);
+        assert_eq!(got[0], ("car_ahead".into(), 0.0));
+        let got = from_rest(&[((-3.0, -60.0), 0.0), ((3.0, -57.0), 0.0)]);
+        assert_eq!(got[0], ("car_ahead".into(), 10.0));
+    }
+
+    // On its road but not yet come to its first point no car is ahead of
+    // another, here as on the 360, which keeps a car's place within its
+    // road's ends (0x822BAA28). Only the look ahead stops the one behind
+    // there: at 7 m/s, late enough to nudge a car left with no driver.
+    #[test]
+    fn a_car_stood_in_a_junction_holds_the_one_behind() {
+        let roads = [one_way(10, &[(0.0, 0.0), (0.0, 190.0)], 0)];
+        let mut physics = crate::npc::tests::ground();
+        let mut t = RoadTraffic::default();
+        t.index(&roads, &[]);
+        let car = Car {
+            road: 0,
+            forward: true,
+            next: 0,
+            lane: 0,
+        };
+        let places = [(car, (0.0, -60.0), 0.0), (car, (0.0, -30.0), 0.0)];
+        let mut vehicles = cars_at(&mut t, &mut physics, &places);
+        vehicles[1].wrecked = true;
+        for _ in 0..15 * 60 {
+            t.drive(&mut physics, &vehicles, &roads, None, None, 1.0 / 60.0);
+            physics.step(1.0 / 60.0);
+        }
+        let z = |k: usize| {
+            let id = vehicles[k].id.unwrap();
+            physics.vehicle_transform(id).unwrap().w_axis.z
+        };
+        let gap = z(1) - z(0);
+        assert!((-30.5..-28.0).contains(&z(1)), "run into: {}", z(1));
+        assert!((4.0..12.0).contains(&gap), "{gap}");
+    }
+
+    // One let on against a one-way road drives off its lane, and she is in
+    // its way where it drives, not on the road's line.
+    #[test]
+    fn against_the_way_she_is_in_its_way_where_it_drives() {
+        let r = one_way(10, &[(0.0, 0.0), (0.0, 100.0)], 0);
+        let car = |forward| Car {
+            road: 0,
+            forward,
+            next: 0,
+            lane: 0,
+        };
+        let on_its_way = lane_point(&r, 0, false, 0).with_z(50.0);
+        assert!(in_lane(&r, car(false), on_its_way));
+        assert!(!in_lane(&r, car(false), Vec3::new(0.0, 0.0, 50.0)));
+        assert!(in_lane(&r, car(true), Vec3::new(0.0, 0.0, 50.0)));
     }
 
     /// Cars where told, with how each is turned, degrees from +z to +x.
@@ -2180,8 +2342,41 @@ mod tests {
         assert_eq!((of(2).len(), of(3).len()), (1, 1), "{told:#?}");
         assert!(of(2)[0].ends_with(" in the way"), "{told:#?}");
         assert!(of(3)[0].ends_with("its road leads nowhere"), "{told:#?}");
-        // And one of those behind the wall's, by the car before it.
-        assert!(told.iter().any(|l| l.contains("a car ahead")), "{told:#?}");
+    }
+
+    // By a car ahead, and by her.
+    #[test]
+    fn the_log_names_the_car_or_player_ahead() {
+        let roads = [one_way(10, &[(0.0, -190.0), (0.0, 190.0)], 0)];
+        let mut physics = crate::npc::tests::ground();
+        let mut t = RoadTraffic::default();
+        t.index(&roads, &[]);
+        let car = Car {
+            road: 0,
+            forward: true,
+            next: 1,
+            lane: 0,
+        };
+        let vehicles = cars_at(
+            &mut t,
+            &mut physics,
+            &[(car, (-2.4, -60.0), 0.0), (car, (2.4, -54.8), 0.0)],
+        );
+        let her = Some(Vec3::new(2.4, 0.0, -48.0));
+        for _ in 0..6 * 60 {
+            t.drive(&mut physics, &vehicles, &roads, None, her, 1.0 / 60.0);
+            physics.step(1.0 / 60.0);
+        }
+        let told = t.told;
+        let has = |k: u32, what: &str| {
+            let car = format!("{:#x}: ", BASE + k);
+            told.iter().any(|l| l.contains(&car) && l.contains(what))
+        };
+        assert!(
+            has(0, ": a car ahead 7.1 m off at (2.4, -54.8)"),
+            "{told:#?}"
+        );
+        assert!(has(1, ": the player on foot 6.8 m off at "), "{told:#?}");
     }
 
     /// Four cars on two roads that meet and one that leads nowhere: two in

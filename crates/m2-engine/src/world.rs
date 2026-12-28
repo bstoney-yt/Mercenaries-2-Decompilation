@@ -2361,6 +2361,23 @@ impl Road {
         self.lanes?.one_way()
     }
 
+    /// The one way it may be entered at a junction
+    /// ([`RoadLanes::entered`](crate::population::RoadLanes::entered)).
+    pub fn entered(&self) -> Option<bool> {
+        self.lanes?.entered()
+    }
+
+    /// The number of each lane of [`lane_offsets`](Self::lane_offsets)
+    /// ([`RoadLanes::numbers`](crate::population::RoadLanes::numbers)); with
+    /// no `LaneData`, that of a two-way road's only lane.
+    pub fn lane_numbers(&self) -> Vec<usize> {
+        match &self.lanes {
+            Some(l) => l.numbers(),
+            None if self.named_road => vec![1],
+            None => Vec::new(),
+        }
+    }
+
     /// How far right of its line vehicles keep, metres, a lane each
     /// (inner first): its lanes of traffic's middles, else half of its
     /// right half. The lane of a one-way road lies on its line (0x8223E508
@@ -2642,10 +2659,12 @@ impl WorldIndex {
                             kind: word(ROAD_KIND).unwrap_or(0),
                             bounds: corner(ROAD_BOX).zip(corner(ROAD_BOX + 12)),
                             ends: [word(8).unwrap_or(0), word(12).unwrap_or(0)],
-                            direction: directions
-                                .get(&entity)
-                                .or_else(|| assets.templates.lane_directions.get(&p.parent))
-                                .copied(),
+                            direction: road_direction(
+                                entity,
+                                p.parent,
+                                &directions,
+                                &assets.templates.lane_directions,
+                            ),
                         });
                     }
                 }
@@ -5607,7 +5626,6 @@ impl WorldIndex {
                 Some((kind, *s.get(s.len() / 2)?))
             })
             .collect();
-        use crate::population::RoadLanes;
         let kinds = &templates.population.road_kinds;
         for (road, points) in placed {
             let template = templates.by_id(road.template).map_or("", |(n, _)| n);
@@ -5621,10 +5639,9 @@ impl WorldIndex {
                     .filter(|&&h| h > 0.0)
                     .map_or_else(|| road_width(template), |h| 2.0 * h),
                 kind: road.kind,
-                lanes: kind.and_then(|k| k.lanes).map(|l| RoadLanes {
-                    direction: road.direction.or(l.direction),
-                    ..l
-                }),
+                lanes: kind
+                    .and_then(|k| k.lanes)
+                    .map(|l| road_lanes(l, road.direction)),
                 named_road: kind.is_some_and(|k| k.lanes.is_none()),
                 ends: road.ends,
             });
@@ -5803,6 +5820,28 @@ struct PlacedRoad {
     direction: Option<u32>,
 }
 
+/// A placed road's `LaneDirection`: its own record in its layer (`own`),
+/// else its template's.
+fn road_direction(
+    entity: u32,
+    template: u32,
+    own: &HashMap<u32, u32>,
+    templates: &HashMap<u32, u32>,
+) -> Option<u32> {
+    own.get(&entity).or(templates.get(&template)).copied()
+}
+
+/// Its kind's lanes with the placed road's direction, else the kind's.
+fn road_lanes(
+    kind: crate::population::RoadLanes,
+    direction: Option<u32>,
+) -> crate::population::RoadLanes {
+    crate::population::RoadLanes {
+        direction: direction.or(kind.direction),
+        ..kind
+    }
+}
+
 /// How far a road's box reaches past its path's own, the most of its
 /// four sides (x and z): its half-width where the path runs along an
 /// axis.
@@ -5895,6 +5934,23 @@ mod road_tests {
         assert_eq!(road_width(""), 8.0);
     }
 
+    // A placed road's own `LaneDirection` goes before its template's, and
+    // that before its kind's.
+    #[test]
+    fn a_roads_own_direction_goes_before_its_templates() {
+        let own = HashMap::from([(1, 1)]);
+        let templates = HashMap::from([(7, 0)]);
+        assert_eq!(road_direction(1, 7, &own, &templates), Some(1));
+        assert_eq!(road_direction(2, 7, &own, &templates), Some(0));
+        assert_eq!(road_direction(2, 8, &own, &templates), None);
+        let kind = crate::population::RoadLanes {
+            strips: [(0, 8.0), (1, 4.0), (3, 4.0), (3, 5.0)],
+            direction: Some(0),
+        };
+        assert_eq!(road_lanes(kind, Some(1)).one_way(), Some(false));
+        assert_eq!(road_lanes(kind, None).one_way(), Some(true));
+    }
+
     #[test]
     fn a_roads_box_spreads_past_its_path_by_its_half_width() {
         // A `commercial_road10` off the install: its path runs 78.42 m up
@@ -5945,13 +6001,22 @@ mod road_tests {
         assert_eq!(r.one_way(), Some(false));
         r.lanes = one_way(None);
         assert_eq!(r.one_way(), None);
-        // A direction says nothing of a road with its lane elsewhere, or
-        // with two (0x8223E9D8).
+        // With a second lane of traffic it is still entered one way only
+        // (0x8223DC58), but its traffic is not of the one-way class
+        // (0x8223E9D8).
+        r.lanes = Some(RoadLanes {
+            strips: [(0, 8.0), (0, 8.0), (1, 4.0), (3, 5.0)],
+            direction: Some(1),
+        });
+        assert_eq!((r.entered(), r.one_way()), (Some(false), None));
+        assert_eq!(r.lane_numbers(), [0, 1]);
+        // A direction says nothing of a road with its lane elsewhere.
         r.lanes = Some(RoadLanes {
             strips: [(3, 5.0), (0, 8.0), (1, 4.0), (3, 5.0)],
             direction: Some(0),
         });
-        assert_eq!(r.one_way(), None);
+        assert_eq!((r.entered(), r.one_way()), (None, None));
+        assert_eq!(r.lane_numbers(), [1]);
         // A curb: no strips.
         r.lanes = Some(RoadLanes {
             strips: [(3, 5.0); 4],

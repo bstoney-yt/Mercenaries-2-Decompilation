@@ -97,6 +97,55 @@ pub fn choose_lane(
     }
 }
 
+/// Which way a car turns at a junction, as its choice of lane sees it
+/// (`RoadFollower_TurnChoices` 0x822B7DB8).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Turn {
+    /// The 360's type 0, straight on, and 3, the only road there is.
+    On,
+    /// Type 1. The 360 offers it only to a car with no lane of traffic
+    /// further in than its own.
+    Left,
+    /// Type 2, only with none further out.
+    Right,
+}
+
+/// The turn from the road a car comes in on to another, by which way each
+/// lies from the junction's middle, x and z (0x8223D180, 0x8223D340, an
+/// arm's heading by 0x8223D608): straight on from 135 degrees apart, back
+/// the way it came under 45 (the 360's kind 4, which it never picks, here
+/// [`Turn::On`]), else to a side.
+pub fn turn(from: [f32; 2], to: [f32; 2]) -> Turn {
+    use std::f32::consts::{FRAC_PI_4, PI, TAU};
+    let mut d = to[0].atan2(to[1]) - from[0].atan2(from[1]);
+    if d > PI {
+        d -= TAU;
+    } else if d < -PI {
+        d += TAU;
+    }
+    if !(FRAC_PI_4..3.0 * FRAC_PI_4).contains(&d.abs()) {
+        Turn::On
+    } else if d < 0.0 {
+        Turn::Left
+    } else {
+        Turn::Right
+    }
+}
+
+/// The lane a car takes on its next road (`Mover_PickTurnSide`
+/// 0x822C0FD8), of the numbers of that road's lanes of traffic, inner
+/// first: the lowest turning left, the highest turning right, else its own
+/// lane's number, or the highest when there is none such. Its place among
+/// `lanes`.
+pub fn lane_after(turn: Turn, own: usize, lanes: &[usize]) -> usize {
+    let last = lanes.len().saturating_sub(1);
+    match turn {
+        Turn::Left => 0,
+        Turn::Right => last,
+        Turn::On => lanes.iter().position(|&n| n == own).unwrap_or(last),
+    }
+}
+
 /// Under this it brakes and holds, m/s (0x822AAD80's 0.5).
 pub const HOLD: f32 = 0.5;
 /// A car ahead nearer than this stops it, metres (0x822B90A0's 8).
@@ -183,6 +232,31 @@ pub fn probe_every(t: f32, roll: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // 0x8223D340, coming up from the south (+z ahead, +x to its left).
+    #[test]
+    fn a_turn_is_told_by_how_far_apart_the_roads_lie() {
+        let to = |degrees: f32| {
+            let (x, z) = degrees.to_radians().sin_cos();
+            turn([0.0, -1.0], [x, z])
+        };
+        assert_eq!([to(0.0), to(44.0), to(-44.0)], [Turn::On; 3]);
+        assert_eq!([to(46.0), to(90.0), to(134.0)], [Turn::Left; 3]);
+        assert_eq!([to(-46.0), to(-90.0), to(-134.0)], [Turn::Right; 3]);
+        assert_eq!([to(136.0), to(180.0), to(-136.0)], [Turn::On; 3]);
+    }
+
+    // 0x822C0FD8's three cases.
+    #[test]
+    fn a_turning_car_takes_the_lane_of_its_side() {
+        assert_eq!(lane_after(Turn::Left, 2, &[1, 2]), 0);
+        assert_eq!(lane_after(Turn::Right, 1, &[1, 2]), 1);
+        assert_eq!(lane_after(Turn::On, 1, &[1, 2]), 0);
+        assert_eq!(lane_after(Turn::On, 2, &[1, 2]), 1);
+        // From a one-way road (lane 0) onto a wide one: none such.
+        assert_eq!(lane_after(Turn::On, 0, &[1, 2]), 1);
+        assert_eq!(lane_after(Turn::On, 2, &[1]), 0);
+    }
 
     // 0x822B90A0: stops inside its room (2 v + 8, at most 30), eases in
     // between 8 and 30 m, nothing past 30 m, half speed for one off line.

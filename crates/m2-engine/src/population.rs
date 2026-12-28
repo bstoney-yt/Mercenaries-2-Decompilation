@@ -196,14 +196,30 @@ impl RoadLanes {
     /// point to its last, `Some(false)` back; `None` both ways. From the
     /// 360 code: a road with a `LaneDirection` whose first strip, and no
     /// other, is a lane of traffic has a class (0x8223E9D8), 1 for a
-    /// direction of 0 and 2 for any other. At a junction such a road can't
-    /// be entered from its last point with a direction of 0, nor from its
-    /// first with another (0x8223DC58), and a car put out on it faces that
-    /// way (0x8226C618).
+    /// direction of 0 and 2 for any other, and a car put out on it faces
+    /// that way (0x8226C618).
     pub fn one_way(&self) -> Option<bool> {
-        let [first, rest @ ..] = &self.strips;
-        let only = first.0 == LANE_TRAFFIC && rest.iter().all(|s| s.0 != LANE_TRAFFIC);
-        self.direction.filter(|_| only).map(|d| d == 0)
+        let others = self.strips[1..].iter().any(|s| s.0 == LANE_TRAFFIC);
+        self.entered().filter(|_| !others)
+    }
+
+    /// The one way it may be entered at a junction (0x8223DC58): not from
+    /// its last point with a direction of 0, nor from its first with
+    /// another. Looser than [`one_way`](Self::one_way): it asks of the first
+    /// strip alone that it is a lane of traffic. No road of the 360 disc
+    /// has another lane of traffic beside that one.
+    pub fn entered(&self) -> Option<bool> {
+        self.direction
+            .filter(|_| self.strips[0].0 == LANE_TRAFFIC)
+            .map(|d| d == 0)
+    }
+
+    /// The number of each of its lanes of traffic, inner first: its place
+    /// among the four strips, by which the 360 tells lanes apart.
+    pub fn numbers(&self) -> Vec<usize> {
+        (0..self.strips.len())
+            .filter(|&i| self.strips[i].0 == LANE_TRAFFIC && self.strips[i].1 > 0.0)
+            .collect()
     }
 
     /// Each strip that is something, with how far out from the road's
