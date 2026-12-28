@@ -21,7 +21,7 @@ const DT: f32 = 1.0 / 60.0;
 /// its `INBOUND_LONGEST`; none of these needs half of it).
 const LONGEST: f32 = 90.0;
 
-fn alouette() -> VehicleSpec {
+pub(super) fn alouette() -> VehicleSpec {
     let hull = (Vec3::new(-6.74, 0.0, -7.79), Vec3::new(7.69, 3.70, 7.18));
     VehicleSpec {
         kind: crate::vehicle::HELICOPTER.into(),

@@ -28,6 +28,7 @@ use std::collections::{HashMap, HashSet};
 use m2_assets::animation_table::AnimationTable;
 use m2_assets::name_hash;
 use m2_engine::Physics;
+use m2_engine::heli_path::{HeliPath, Progress};
 use m2_engine::heli_pilot::{AttackTarget, Gun, HeliPilot, Sight};
 use m2_engine::tuning::{FlightTuning, PilotTuning};
 use m2_math::glam::{Quat, Vec3};
@@ -194,6 +195,10 @@ struct Gunship {
     ordered: Option<(u32, Duty)>,
     /// It has taken off.
     up: bool,
+    /// The path its pilot is sent along ([`Duty::Along`]).
+    path: Option<HeliPath>,
+    /// It stood on the ground when it was taken over.
+    grounded: bool,
 }
 
 /// What an ordered pilot does.
@@ -203,6 +208,8 @@ enum Duty {
     AtHer,
     /// Goes up to take off.
     Up,
+    /// Flies its path ([`m2_engine::heli_path`]).
+    Along,
     /// Holds where it is.
     Hold,
     /// Holds this height, metres in the world.
@@ -278,6 +285,9 @@ pub struct Gunships {
     gone: HashSet<u32>,
     /// Those [`leave`](Self::leave) let go, their AI flying still on.
     left: Vec<u32>,
+    /// Paths ended since they were last taken: whose goal, and whether it
+    /// was done (else it failed).
+    ended: Vec<(u32, bool)>,
     rng: u32,
 }
 
@@ -320,6 +330,8 @@ impl Gunships {
             last_seen: None,
             ordered: None,
             up: true,
+            path: None,
+            grounded: false,
         });
         self.sent += 1;
         entity
@@ -350,8 +362,46 @@ impl Gunships {
             last_seen: None,
             ordered: Some((pilot, duty)),
             up: false,
+            path: None,
+            grounded: false,
         });
         false
+    }
+
+    /// `pilot` is sent along `path` in the scripts' helicopter `guid`
+    /// (`Ai.Goal` `PathMove`); how it ends: [`take_ended`](Self::take_ended).
+    pub fn send_along(&mut self, guid: u32, pilot: u32, label: &str, path: HeliPath) {
+        self.order(guid, pilot, label, true);
+        // An end of their last one nobody heard of is not this one's.
+        self.ended.retain(|e| e.0 != pilot);
+        if let Some(g) = self.out.iter_mut().find(|g| g.entity == guid) {
+            g.ordered = Some((pilot, Duty::Along));
+            g.path = Some(path);
+        }
+    }
+
+    /// `pilot` has another goal, or none: any path of theirs is left,
+    /// nobody told, and their helicopter holds where it is. Whether they
+    /// were on one.
+    pub fn quit_path(&mut self, pilot: u32) -> bool {
+        let mut quit = false;
+        for g in &mut self.out {
+            if let Some((p, duty)) = &mut g.ordered
+                && *p == pilot
+                && *duty == Duty::Along
+            {
+                *duty = Duty::Hold;
+                g.path = None;
+                quit = true;
+            }
+        }
+        quit
+    }
+
+    /// The paths ended since the last call: whose goal each was, and
+    /// whether it was done (else it failed).
+    pub fn take_ended(&mut self) -> Vec<(u32, bool)> {
+        std::mem::take(&mut self.ended)
     }
 
     /// The order of `pilot` is over: their helicopter holds where it is.
@@ -369,6 +419,11 @@ impl Gunships {
     /// `guid` is no longer flown for an order.
     pub fn leave(&mut self, guid: u32) {
         let its = |g: &Gunship| g.ordered.is_some() && g.entity == guid;
+        for g in self.out.iter().filter(|g| its(g)) {
+            if let Some((pilot, Duty::Along)) = g.ordered {
+                self.ended.push((pilot, false));
+            }
+        }
         if self.out.iter().any(its) {
             self.left.push(guid);
             self.out.retain(|g| !its(g));
@@ -429,12 +484,16 @@ impl Gunships {
             };
             let v = &mut vehicles[i];
             if v.wrecked {
+                if let Some((pilot, Duty::Along)) = g.ordered {
+                    self.ended.push((pilot, false));
+                }
                 self.gone.insert(g.entity);
                 continue;
             }
             let id = match v.id {
                 Some(id) => {
                     if g.pilot.is_none() && g.ordered.is_some() {
+                        g.grounded = physics.helicopter_airborne(id) == Some(false);
                         physics.set_ai_pilot(id, true);
                         physics.start_rotor(id);
                         g.pilot = Some(pilot_of(&v.spec));
@@ -483,11 +542,36 @@ impl Gunships {
             let ground = physics.ground_under(id, at);
             pilot.airborne = physics.helicopter_airborne(id).unwrap_or(true);
             pilot.sense(at, turn, velocity, ground, dt);
-            if let Some((_, duty)) = &mut g.ordered
+            let grounded = std::mem::take(&mut g.grounded);
+            if let Some((who, duty)) = &mut g.ordered
                 && *duty != Duty::AtHer
             {
-                let stick = match *duty {
-                    Duty::Up => {
+                let stick = match (*duty, g.path.as_mut()) {
+                    (Duty::Along, Some(path)) => {
+                        let mut sight = Sight {
+                            physics,
+                            own: id,
+                            trees: None,
+                        };
+                        let leg = path.leg();
+                        let (stick, now) = path.think(pilot, v.spec.hull, grounded, &mut sight, dt);
+                        if path.leg() != leg {
+                            eprintln!(
+                                "gunships: {:#x} on its path: {:?}, at {at:.1}",
+                                g.entity,
+                                path.leg()
+                            );
+                        }
+                        g.up |= pilot.airborne && pilot.clearance >= 10.0;
+                        if now != Progress::Flying {
+                            eprintln!("gunships: {:#x}'s path: {now:?}, at {at:.1}", g.entity);
+                            self.ended.push((*who, now == Progress::Done));
+                            *duty = Duty::Hold;
+                            g.path = None;
+                        }
+                        stick
+                    }
+                    (Duty::Up, _) => {
                         let (stick, up) = pilot.take_off();
                         g.up = up;
                         if up {
@@ -495,7 +579,7 @@ impl Gunships {
                         }
                         stick
                     }
-                    Duty::At(height) => pilot.hover(height, false),
+                    (Duty::At(height), _) => pilot.hover(height, false),
                     _ => {
                         *duty = Duty::At(at.y);
                         pilot.hover(at.y, false)
@@ -624,6 +708,25 @@ mod tests {
         g.out[0].ordered = Some((1, Duty::At(30.0)));
         g.order(9, 1, "Mi-35", false);
         assert_eq!(g.out[0].ordered, Some((1, Duty::At(30.0))));
+    }
+
+    /// A pilot out of the helicopter whose path they flew has failed it,
+    /// once; one given her as a goal instead has not.
+    #[test]
+    fn a_pilot_who_leaves_their_helicopter_fails_its_path() {
+        let ends = [Vec3::ZERO, Vec3::Z * 50.0];
+        let path = || HeliPath::new(&ends, &ends, Default::default(), None, 0.0).unwrap();
+        let mut g = Gunships::default();
+        g.send_along(9, 1, "Mi-35", path());
+        assert_eq!(g.out[0].ordered, Some((1, Duty::Along)));
+        g.check_pilots(|_, _| false);
+        assert_eq!(g.take_ended(), [(1, false)]);
+        assert!(g.take_ended().is_empty() && !g.owns(9));
+        g.send_along(9, 1, "Mi-35", path());
+        assert!(g.quit_path(1));
+        g.order(9, 1, "Mi-35", true);
+        assert_eq!(g.out[0].ordered, Some((1, Duty::AtHer)));
+        assert!(g.out[0].path.is_none() && g.take_ended().is_empty());
     }
 
     #[test]

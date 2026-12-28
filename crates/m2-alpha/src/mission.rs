@@ -34,6 +34,7 @@ use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
 use crate::mem_log::{Every, SAY_EVERY};
 use m2_assets::{WadArchive, name_hash};
+use m2_engine::heli_path::{AtEnd, HeliPath};
 use m2_engine::memory::{self, Held};
 use m2_engine::vehicle::DRIVABLE;
 use m2_engine::winch::WinchState;
@@ -3322,7 +3323,8 @@ impl MissionLink {
         }
         // Vehicles the scripts sent along a path drove it to its end, or
         // gave up past the goal's `Timeout` ([`crate::paths`]).
-        for (by, done) in game.paths.take_ended() {
+        let flown = game.gunships.take_ended();
+        for (by, done) in game.paths.take_ended().into_iter().chain(flown) {
             mission.goal_ended(by, done);
         }
         // The orders they have besides ([`crate::orders`]).
@@ -9101,9 +9103,23 @@ fn seat_aboard(
     true
 }
 
+/// What a flown path does at its end, by its goal's `Mode`.
+fn heli_at_end(mode: m2_game::path_order::PathMode) -> AtEnd {
+    use m2_game::path_order::PathMode;
+    match mode {
+        PathMode::Oneway => AtEnd::Done,
+        PathMode::Loop => AtEnd::Loop,
+        PathMode::Bounce => AtEnd::Bounce,
+    }
+}
+
 /// Whether the scripts' object `vehicle` is a helicopter (its template's
-/// physics is `_HelicopterPhysics`).
+/// physics is `_HelicopterPhysics`; one in play has it in its spec).
 fn script_helicopter(game: &Game, mission: &Mission, vehicle: u32) -> bool {
+    let mut near = game.scene.vehicles.iter();
+    if near.any(|v| v.guid == Some(vehicle) && v.spec.kind == m2_engine::vehicle::HELICOPTER) {
+        return true;
+    }
     let Some(world) = game.scene.world.as_ref() else {
         return false;
     };
@@ -10981,6 +10997,15 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
         game.scene.people.release(*guid);
         game.gunships.hold(*guid);
     }
+    // And of a path flown ([`crate::gunships`]).
+    if let Command::Goal { guid, .. }
+    | Command::Order { guid, .. }
+    | Command::ClearGoals { guid }
+    | Command::Remove(guid) = c
+        && game.gunships.quit_path(*guid)
+    {
+        eprintln!("mission: {guid:#x} leaves the path they fly");
+    }
     // A person the scripts make (`Pg.Spawn` of a person's template) stands
     // as a layer's spawn would; one they take away goes.
     match c {
@@ -11781,9 +11806,34 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
                 None => lap.clone(),
             };
             match vehicle {
-                // Not ported: a helicopter along a path.
+                // A helicopter's pilot flies it ([`m2_engine::heli_path`]).
                 Some(v) if script_helicopter(game, mission, v) => {
-                    fleet.refuse(*guid, "its helicopter flies no path here");
+                    let (driver, label) = {
+                        let w = mission.world().borrow();
+                        let label = w.objects.get(&v).map(|o| o.name.clone());
+                        (w.driver_of(v), label.unwrap_or_default())
+                    };
+                    let flying = game.scene.flights.flying(*guid);
+                    let at_end = heli_at_end(order.mode);
+                    let flight = HeliPath::new(&route, &lap, at_end, *haste, order.timeout);
+                    match flight {
+                        // Not ported: one a delivery's flight has.
+                        _ if flying => fleet.refuse(*guid, "its helicopter is on a delivery"),
+                        _ if driver != Some(*guid) => {
+                            fleet.refuse(*guid, "they ride and don't fly it");
+                        }
+                        None => fleet.refuse(*guid, "its path has no points"),
+                        Some(flight) => {
+                            eprintln!(
+                                "mission: {guid:#x} flies {v:#x} along path {path:#x} ({} \
+                                 points, haste {haste:?}): {:.1?} to {:.1?}",
+                                route.len(),
+                                route[0],
+                                route[route.len() - 1],
+                            );
+                            game.gunships.send_along(v, *guid, &label, flight);
+                        }
+                    }
                 }
                 Some(v) if !route.is_empty() => {
                     eprintln!(
@@ -13657,6 +13707,143 @@ mod tests {
             obey(&mut game, &m, &mut fleet, &Command::Remove(77));
             assert!(game.combat.thrown.is_empty());
         }
+    }
+
+    /// JetCon001's attack: the scripts send their helicopter's pilot along
+    /// a path, and only when that is over does the goal's callback set them
+    /// on her. The pilot takes off, flies the path to its end and the
+    /// callback hears it was done; it used to be refused, the callback
+    /// called at once.
+    #[test]
+    fn a_helicopters_pilot_flies_the_path_the_scripts_give() {
+        use m2_game::api::Object;
+        const COPTER: u32 = 0x70;
+        const PILOT: u32 = 0x71;
+        const PATH: u32 = 0x72;
+        const DT: f32 = 1.0 / 60.0;
+        let mut backend = m2_render::NullBackend::new();
+        let scene = crate::Scene::new(&mut backend).unwrap();
+        let mut game = Game::new(scene, crate::FlyCamera::looking_at(Vec3::ZERO, Vec3::Z));
+        let ends = [Vec3::new(0.0, 40.0, 60.0), Vec3::new(40.0, 40.0, 200.0)];
+        let path = m2_game::mission::Entity {
+            guid: PATH,
+            name: "A_Path".into(),
+            at: ends[0].to_array(),
+            yaw: 0.0,
+            rotation: [0.0, 0.0, 0.0, 1.0],
+            region: None,
+            labels: Vec::new(),
+            script: None,
+            script_data: None,
+            faction: None,
+            path: ends.map(|p| p.to_array()).to_vec(),
+            template: None,
+            crew: Vec::new(),
+            alarm: false,
+            association: None,
+            skirmish: None,
+            localized: None,
+        };
+        let mut data = GameData::default();
+        data.layers.insert("a_layer".into(), vec![path]);
+        let mut m = Mission::new(data, "Mattias", [0.0; 3]).unwrap();
+        {
+            let mut w = m.world().borrow_mut();
+            w.insert(COPTER, Object::new("a helicopter", [0.0; 3]));
+            let mut pilot = Object::new("a pilot", [0.0; 3]);
+            pilot.vehicle = Some(COPTER).into();
+            w.insert(PILOT, pilot);
+        }
+        // The helicopter, on the ground.
+        let mut physics = m2_engine::Physics::new();
+        physics.add_static(
+            m2_engine::physics::StaticKey::Cell(1),
+            &m2_engine::physics::CollisionShape::cuboid(Vec3::new(500.0, 5.0, 500.0)),
+            Vec3::new(0.0, -5.0, 0.0),
+            m2_math::glam::Quat::IDENTITY,
+        );
+        physics.step(DT);
+        let mut spec = crate::npc::tests::tank(Default::default());
+        spec.kind = m2_engine::vehicle::HELICOPTER.to_owned();
+        spec.wheels.clear();
+        spec.mass = 1500.0;
+        spec.tuning.flight = Some(m2_engine::tuning::FlightTuning::DEFAULT);
+        spec.tuning.flight_ai = spec.tuning.flight;
+        let id = physics.add_vehicle(&spec, Vec3::Y * 0.1, 0.0);
+        game.scene.vehicles.push(crate::scene::ParkedVehicle {
+            spec,
+            model: crate::npc::tests::empty_model(),
+            id: Some(id),
+            wrecked: false,
+            guid: Some(COPTER),
+            spot: None,
+            crew: Vec::new(),
+            turret: 0.0,
+            hijack_nodes: Vec::new(),
+            door_turns: Vec::new(),
+            gun: 0.0,
+            aims: Vec::new(),
+            rolled: 0.0,
+            fake_wheels: None,
+            fired: 0,
+            mg_fired: 0,
+            mount_fired: Vec::new(),
+            damage: 0.0,
+            hit: 0.0,
+            parts: None,
+            loose: Vec::new(),
+            debris_thrown: false,
+            gone: false,
+        });
+        for _ in 0..60 {
+            physics.step(DT);
+        }
+        let mut fleet = Fleet::default();
+        m.run(
+            r#"path_over = -1
+               Ai.Goal({ AIGuid = Sys.StringToGuid("0x71"), Goal = "PathMove",
+                Target = Sys.StringToGuid("0x72"), Haste = 1, Start = "Nearest", Mode = "Oneway",
+                Callback = function(who, how) path_over = how end })"#,
+            "a path for a pilot",
+        )
+        .unwrap();
+        for c in m.take_commands() {
+            obey(&mut game, &m, &mut fleet, &c);
+        }
+        assert!(fleet.refused.is_empty(), "the order is refused");
+        let over = |m: &Mission| m.lua().globals().get::<i64>("path_over").unwrap();
+        let mut took = None;
+        for i in 0..60 * 60 {
+            let Game {
+                gunships, scene, ..
+            } = &mut game;
+            let vehicles = &mut scene.vehicles;
+            gunships.fly(&mut physics, vehicles, Vec3::ZERO, Vec3::ZERO, || 0.5, DT);
+            physics.step(DT);
+            for (by, done) in gunships.take_ended() {
+                m.goal_ended(by, done);
+            }
+            if over(&m) >= 0 {
+                took = Some(i as f32 * DT);
+                break;
+            }
+        }
+        let at = physics.vehicle_transform(id).unwrap().w_axis.truncate();
+        assert_eq!(over(&m), 1, "at {at}");
+        assert!(at.distance(ends[1]) < 15.0, "over at {at}");
+        assert!(took.unwrap() > 5.0, "{took:?}");
+        // Another goal takes them off a path, and nobody hears of it.
+        let flight = HeliPath::new(&ends, &ends, AtEnd::Loop, None, 0.0).unwrap();
+        game.gunships
+            .send_along(COPTER, PILOT, "a helicopter", flight);
+        obey(
+            &mut game,
+            &m,
+            &mut fleet,
+            &Command::ClearGoals { guid: PILOT },
+        );
+        assert!(!game.gunships.quit_path(PILOT), "still on it");
+        assert!(game.gunships.take_ended().is_empty());
     }
 
     /// An effect that burns, started on a prop by a script (the oil rig
