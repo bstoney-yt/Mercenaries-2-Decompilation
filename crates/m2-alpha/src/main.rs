@@ -17219,14 +17219,14 @@ impl Running {
             self.pad.turret_camera = Default::default();
         }
         self.pad.turret_tuning = turret;
-        // A tank's seat camera's look tuning, while she drives one.
+        // Her seat's tank camera's look tuning, if it has one.
         let tank = self
             .game
             .scene
             .player
             .as_ref()
             .and_then(|p| p.driving)
-            .and_then(|i| self.game.scene.vehicles.get(i)?.spec.tuning.camera?.look);
+            .and_then(|i| drive_controls::tank_look(&self.game.scene.vehicles.get(i)?.spec));
         self.pad.drives_tank(
             tank,
             self.game.camera_drive,

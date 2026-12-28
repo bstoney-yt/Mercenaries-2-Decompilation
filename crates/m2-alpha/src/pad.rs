@@ -799,9 +799,11 @@ impl Pad {
             let pitch = self.heli_camera.step(stick, self.pitch, &t, dt as f32);
             self.pitch += pitch;
             input.pad_turn(0.0, f64::from(pitch));
-        } else if let (Mode::Tank, Some(t)) = (mode, self.tank_tuning) {
+        } else if let (Mode::Tank | Mode::Car, Some(t)) = (mode, self.tank_tuning) {
             // As the 360's tank camera turns: its seat's speeds and
-            // inertia, linear ([`m2_engine::pad_camera::TankLook`]).
+            // inertia, linear ([`m2_engine::pad_camera::TankLook`]). By the
+            // seat's camera, not by what it drives
+            // ([`crate::drive_controls::tank_look`]).
             let [x, y] = s.right_raw;
             let y = if self.invert { -y } else { y };
             let stick = m2_engine::pad_camera::stick(x, y);

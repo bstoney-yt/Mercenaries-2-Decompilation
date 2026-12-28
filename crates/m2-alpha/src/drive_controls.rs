@@ -62,6 +62,17 @@ impl Kind {
     }
 }
 
+/// The stick look of the driver's seat's tank camera on `spec`, if it has
+/// one. The 360 picks a seat's camera by the seat's own records (0x8243EAC0),
+/// its `CameraTank` first, however the vehicle drives: so a ZBD2000, whose
+/// wheels the port drives as a car's, looks round as a tank. A vehicle that
+/// is not tracked and has the camera for its gunner alone (a LAV III) keeps
+/// the car's look for its driver.
+pub fn tank_look(spec: &m2_engine::VehicleSpec) -> Option<m2_engine::pad_camera::TankLookTuning> {
+    let camera = spec.tuning.camera?;
+    (spec.tracked || camera.driver).then_some(camera.look)?
+}
+
 /// What the vehicle is asked, each -1..=1.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Asked {
@@ -164,8 +175,13 @@ mod tests {
             let mut spec = crate::npc::tests::tank(Default::default());
             spec.tracked = true;
             spec.tuning.camera = Some(TankCamera {
-                distance: 11.5,
-                height: 1.4,
+                rig: m2_engine::pad_camera::TankRig {
+                    distance: 11.5,
+                    scale: (1.0, 1.0),
+                    focus: [0.0, 2.9, 0.0],
+                    focus_rise: 0.0,
+                },
+                driver: true,
                 pitch: -0.15,
                 pitch_range: (-0.4, 0.45),
                 look: Some(look),
@@ -220,6 +236,46 @@ mod tests {
                 self.tick(s, (0.0, 0.0), false, DT);
             }
         }
+    }
+
+    /// In a ZBD2000 the view turned at the car camera's 2 rad/s, 115 degrees
+    /// a second. By its seat's own camera (0x8243EAC0, 0x824C86E0) it is
+    /// 0.04 x 30 rad/s, 68.75, whatever the vehicle drives on.
+    #[test]
+    fn a_wheeled_one_with_a_tank_camera_looks_round_by_its_seat() {
+        let speed = |tracked, driver| {
+            let mut t = Tank::new();
+            let mut spec = crate::npc::tests::tank(Default::default());
+            spec.tracked = tracked;
+            let look = TankLookTuning {
+                yaw_speed: 0.04,
+                pitch_speed: 0.03,
+                keep: [0.985, 0.98, 0.95],
+            };
+            spec.tuning.camera = Some(TankCamera {
+                rig: Default::default(),
+                driver,
+                pitch: -0.2,
+                pitch_range: (-0.5, 0.3),
+                look: Some(look),
+            });
+            t.pad.drives_tank(tank_look(&spec), t.camera_drive, None);
+            let mode = Mode::of_vehicle(false, tracked);
+            let mut turned = 0.0;
+            for _ in 0..600 {
+                let s = sticks([0.0, 0.0], [1.0, 0.0]);
+                t.pad.feed(&mut t.input, s, mode, f64::from(DT));
+                turned = t.input.take_pad_turn().0;
+            }
+            turned.to_degrees() / f64::from(DT)
+        };
+        for tracked in [true, false] {
+            let v = speed(tracked, true);
+            assert!((v - 68.75).abs() < 0.5, "{tracked}: {v}");
+        }
+        // The camera is its gunner's alone: the driver's look stays a car's.
+        let v = speed(false, false);
+        assert!((v - 114.6).abs() < 0.5, "{v}");
     }
 
     fn sticks(left: [f32; 2], right: [f32; 2]) -> PadState {
