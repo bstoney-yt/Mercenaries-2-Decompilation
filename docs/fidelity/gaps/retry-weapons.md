@@ -42,6 +42,9 @@ now empty. The second and third tries then began with one clip of 30 rounds
   at most what she had at the save, but for the clip in the gun, which is
   full.
 - **Invented:** the numbers of the template guids.
+- **Invented:** grenades are always in her list, with 0 if she has none, as
+  the port always lets her take grenades up. After a loadout that names none
+  (a launcher alone) scripts see one she was not given.
 - **Not done:** she has one place for a gun and one for a launcher, where the
   360 has two primaries of any kind. After a loadout the grenades are the
   thrown weapon in hand, where the 360 takes the first one listed. An older
@@ -50,19 +53,64 @@ now empty. The second and third tries then began with one clip of 30 rounds
 
 ## The deaths themselves
 
-Nothing found changes what enemies do to her: the damage scales in the logs
-are the same on every night. The first try of each contract began with her
-full kit, and its death is not explained by this bug.
+Health lost is the log's own tally. It counts a round only if it took
+health, so more rounds struck her than it says: from the scripts' survival
+mode on, most take none. "At least" marks a third try, whose last seconds the
+tally misses. A place is where the bot last said she was, at most 6 s before
+she fell, or 8 s where marked *.
 
-| Contract | Try 1 | Tries 2 and 3 |
-|---|---|---|
-| PmcCon002 | 343 s: in the sea by the rig she had blown up, about 45 heavy machine gun rounds | 600 s and 759 s: the same rounds, as the bot swam under the rig after guns left on its deck |
-| AllCon050 | 187 s: jeeps' machine guns, then hand grenades and rifles at the outpost | 383 s: a hand grenade 2.2 m off, out of rounds; 694 s: heavy machine gun rounds |
-| AllCon002 | 126 s: shells on the road, then a light machine gun | 281 s and 409 s: shells, a grenade, then light machine gun rounds |
+| Contract, try | At | Where | What took her health | What struck her last |
+|---|---|---|---|---|
+| PmcCon002, 1 | 343 s | in the sea by the rig she had blown up, [2131, -36, -508]* | 175 by 44 rounds, 30 by a hand grenade | 45 rounds 0x800056ad in the last 11 s, from 74 health |
+| PmcCon002, 2 | 600 s | in the sea under the rig, [2135, -36, -450] | 109 by 30 rounds | rounds 0x800056ad |
+| PmcCon002, 3 | 759 s | in the sea under the rig, [2131, -36, -467] | at least 4 by 1 round; 96 left 11 s before | 37 rounds 0x800056ad in the last 11 s |
+| AllCon050, 1 | 187 s | the outpost, [-578, -34, 361] | 133 by 41 rounds (95 of it by 77 s, on the way there), 73 by four hand grenades | rounds 0x800056ad |
+| AllCon050, 2 | 383 s | the outpost's capture point, [-564, -31, 367] | 147 by 36 rounds, 71 by hand grenades | a hand grenade 2.2 m off: 164.0 x 0.2, of which 1.5 was all she had left |
+| AllCon050, 3 | 694 s | by the outpost, [-543, -34, 363] | at least 141 by 30 rounds, 64 by hand grenades, and about 50 by a vehicle that ran into her | 23 rounds 0x800056ad after the last tally |
+| AllCon002, 1 | 126 s | on the hill road, [-125, 58, -130] | 143 by shells, up to 20 each, from [168, -34, 164] on; 3 by 10 rounds | 9 rounds 0x8000569e |
+| AllCon002, 2 | 281 s | on the hill, [-107, 66, -185] | 102 by shells, 33 by a hand grenade, 65 by 45 rounds | rounds 0x8000569e |
+| AllCon002, 3 | 409 s | on the hill road, [-110, 60, -134] | 80 by shells, 16 by a hand grenade, 14 by a soldier's blow, at least 20 by rounds | rounds 0x8000569e |
 
-**Unproven:** who fired the rounds at the rig. A patrol boat's gun is
-inferred. The log now names who fires each round that hits her, and from
-where.
+Who and with what:
+
+- 0x8000569e is the Light MG of `Allied Heavy (Light MG)` soldiers, as the
+  log says when they come in; soldiers were 7 to 10 m from her each time.
+- 0x800056ad is not named in these logs. **Inferred:** the machine guns of the
+  M151 jeeps near her in AllCon050, and a patrol boat's at the rig.
+- The shells are taken for the artillery the contract has her destroy
+  (**Inferred**: the log does not say who fires them).
+- The log gave no damage for a single round, nor who fired it. It now does,
+  with both places.
+
+### Does a change on main explain them?
+
+**Tries 2 and 3** began without her weapons, as above. In PmcCon002 the bot
+then swam to and fro under the rig after soldiers' grenades (`Grenade (AI)`,
+0x80008a0b), most of them on the deck and one 58 m over her: 22 of the 25
+pickups it went for from 479 s to the end were such grenades, and the other
+three it kept to for under half a second. That it wanted them because the
+Retry had left her none is **Inferred**. That these tries would have been won
+with her weapons is not shown.
+
+**Try 1** of each contract began with her full kit. **Why it was lost is
+unknown.** Checked, 96d0e755 (the last main before December 26) against
+bf71552c, function by function:
+
+- Unchanged: how soldiers and crews aim and stray, what a round, a blow or a
+  blast costs her, her survival mode and health clamp, and all of
+  `weapons.rs`, `gunner_aim.rs`, `melee.rs` and `stimulus.rs`.
+- Changed in the firing code: what a launch draws and logs, who is blamed for
+  a civilian, blasts reaching gunners at emplaced guns, and rounds meeting
+  the water only where there is some.
+- Changed around it, and not excluded: emplaced guns that now stand with
+  their crews (41e97ddf, 9f98e679, 169ef8a3; by its message no soldier fires
+  one), people kept under a roof (1b7ced1b), the water under boats
+  (764d03c8, 0ac98b96), which vehicles are armed (2e6dd9cd), seat records
+  (80b6ad42), civilians' panic (3bbc2f74, 511665f7), and the bot's own way of
+  fighting (49ce8146).
+
+No log of an earlier night's finished run of PmcCon002 or AllCon050 was kept,
+so the fights cannot be compared. AllCon002 finished on no kept night.
 
 **The bot only:** while she swims, autoplay no longer goes for a pickup
 more than 6 m above her (its own tuning).

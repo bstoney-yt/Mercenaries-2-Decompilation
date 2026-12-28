@@ -14848,8 +14848,8 @@ mod tests {
     }
 
     /// What `MrxPlayer` does with her weapons: its save keeps each one's
-    /// template and reserve, its load hands them back, and fills each
-    /// weapon's reserve once it is awake.
+    /// template and reserve; its load waits until she is awake, hands them
+    /// back, and fills each new weapon's reserve once that is awake.
     const KEEPS_HER_WEAPONS: &str = r#"
         local her = Player.GetCharacter(1)
         Scripts['%'].GenerateSaveData = function()
@@ -14860,12 +14860,15 @@ mod tests {
             return { tEquipment = kept }
         end
         Scripts['%'].LoadSingleton = function(saved)
-            local list = {}
-            for i, e in ipairs(saved.tEquipment) do list[i] = e[1] end
-            Human.Inventory.SetAllWeapons(her, list)
-            for i, w in ipairs(Human.Inventory.GetAllWeapons(her)) do
-                Weapon.SetReserveAmmo(w, saved.tEquipment[i][2])
-            end
+            Event.Create(Event.ObjectHibernation, { her, "a" }, function(kept)
+                local list = {}
+                for i, e in ipairs(kept) do list[i] = e[1] end
+                Human.Inventory.SetAllWeapons(her, list)
+                for i, w in ipairs(Human.Inventory.GetAllWeapons(her)) do
+                    Event.Create(Event.ObjectHibernation, { w, "a" },
+                        Weapon.SetReserveAmmo, { w, kept[i][2] })
+                end
+            end, { saved.tEquipment })
         end
     "#;
 
@@ -14905,7 +14908,7 @@ mod tests {
         (game.combat.grenades, game.combat.charges) = (0, 0);
         die(&mut link, &mut game);
         link.answer_fanfare(1, true);
-        for _ in 0..3 {
+        for _ in 0..8 {
             link.tick(&mut game, 0.1);
         }
         let c = &game.combat;

@@ -7654,8 +7654,9 @@ const BANK: f32 = 6.0;
 
 /// Whether a pickup at `at` is out of a swimmer's reach overhead: she
 /// would swim to and fro beneath it under fire (PmcCon002, bot night
-/// 2026-12-28: two of her three deaths were under the oil rig, after guns
-/// left on its deck 34 m up). Out of the water she may go for it again.
+/// 2026-12-28: two of her three deaths were under the oil rig, after
+/// soldiers' grenades, `Grenade (AI)` 0x80008a0b, left on its deck 34 m
+/// up). Out of the water she may go for it again.
 fn over_a_swimmer(here: Vec3, at: Vec3) -> bool {
     at.y - here.y > BANK
 }
@@ -10081,13 +10082,54 @@ mod tests {
     }
 
     // PmcCon002 on bf71552c: swimming at the rig's legs, she went for the
-    // guns left on its deck. One on the shore is still to be taken.
+    // grenades left on its deck. One on the shore is still to be taken.
     #[test]
     fn a_pickup_on_a_deck_is_over_a_swimmer() {
         let here = Vec3::new(2135.0, -36.0, -449.6);
         assert!(over_a_swimmer(here, Vec3::new(2150.0, -2.0, -440.0)));
         assert!(!over_a_swimmer(here, Vec3::new(2150.0, -33.0, -440.0)));
         assert!(!over_a_swimmer(here, here));
+    }
+
+    /// The same where she picks what to do next: a pickup on a deck is
+    /// passed over only while she swims, one by the water never.
+    #[test]
+    fn a_swimmer_goes_for_no_pickup_on_a_deck() {
+        let goes = |up: f32, swims: bool| {
+            let mut backend = m2_render::NullBackend::new();
+            let scene = crate::scene::Scene::new(&mut backend).unwrap();
+            let mut game = Game::new(
+                scene,
+                crate::camera::FlyCamera::looking_at(Vec3::ZERO, Vec3::Z),
+            );
+            let mut p = Player::new(0.0, 0.0, 0.0, None);
+            p.landed = true;
+            p.swim = swims.then_some(crate::player::Swim {
+                since: 0.0,
+                stand: 1.8,
+            });
+            game.on_foot = true;
+            game.scene.player = Some(p);
+            // A launcher, and she has none: wanted.
+            game.combat.second = None;
+            game.scene.flights.leave(crate::flights::Pickup {
+                from: 7,
+                what: crate::flights::Leaves {
+                    template: 9,
+                    weapon: Some(Weapon::Rpg),
+                    ..Default::default()
+                },
+                at: Vec3::new(5.0, up, 0.0),
+                yaw: 0.0,
+            });
+            matches!(
+                Autoplay::default().choose(&game, &[]),
+                Some((Goal::Take(_), _))
+            )
+        };
+        assert!(goes(20.0, false), "on foot, as before");
+        assert!(!goes(20.0, true));
+        assert!(goes(2.0, true), "on the bank");
     }
 
     // OilCon005 on 66b0def7: the boulder seen again a tick on, its box a
