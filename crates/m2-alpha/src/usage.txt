@@ -340,6 +340,13 @@ m2-alpha [options]
   --log-check            testing: 5 numbered lines and log-check: RESULT PASS
                          to standard error, then exit at once, as a check
                          ends; all must reach a piped standard error
+  --quit-limit-check <where>
+                         testing, needs no game files: a quit that gets stuck;
+                         the process must end by itself. step: no window;
+                         exit, menu: as the renderer goes; rebuild: as the
+                         game starts again; slow: the same after a renderer
+                         that is slow to go; log-step, log-exit, log-menu: the
+                         log takes nothing; end: closed, in the process's own end
   --pipelines-check      check: with --screenshot, the first frame drawn
                          must make the render pipelines it meets (logged as
                          pipelines: +N (total M) in X ms); prints

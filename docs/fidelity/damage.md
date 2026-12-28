@@ -246,8 +246,15 @@ So a wall gate (100) falls to one bomb, and a tower of 4000
 (`_city_bld_skyscraper03`) to the fifth, or to one bunker buster.
 
 The port does this in `Destruction::blast`, `Game::strike_impacts` and
-`m2_engine::durability::blast_distance`. Buildings worn part by part on
-the 360 (the loop over an object's bodies in 0x82291640) take it whole.
+`m2_engine::durability::blast_distance`. On the 360 any object
+with `NodeHealth` records is worn part by part (the table built as it is
+placed, 0x8222D850; the loop over its bodies in 0x82291640; the part's damage,
+0x82289020). The port wears an object so only if it is a state layer's, its
+template is labelled `Building` and leaves no blast on dying, and one of its
+shapes stands on a part with health. Those four conditions are the port's own
+limits, not the original's: everything else, the island's own placed
+buildings among them, still takes it whole here
+([gaps/hotel-tank-shells.md](gaps/hotel-tank-shells.md)).
 
 ## A blast on a person: stagger, never a knockdown
 

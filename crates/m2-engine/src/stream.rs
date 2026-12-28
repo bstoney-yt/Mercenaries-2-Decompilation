@@ -1067,6 +1067,48 @@ impl World {
         let ragdoll = human_ragdoll(&mut source);
         drop(source);
         let loader = Loader::spawn(install, index.clone(), TextureLimits::default())?;
+        materials.pin(foam);
+        let foam = materials.texture(foam).map(|(t, _)| t);
+        let sea = sea_plane(backend, materials, settings.sea_level, foam)?;
+        let sea_gaps = sea_gaps(backend, heights.as_ref(), settings.sea_level)?;
+        let mut world = Self {
+            read_keys,
+            far_trees,
+            sea_gaps,
+            inland,
+            cloud_noise,
+            sun_flare,
+            screen_rain,
+            ..Self::of(index, index_bytes, settings, loader, sea)
+        };
+        // People keep out of the deep water the heights give (pools,
+        // rivers), as out of the sea's.
+        if let Some(h) = heights {
+            world.physics.set_inland(std::sync::Arc::new(h));
+        }
+        // Everyone goes limp on the game's own ragdoll.
+        if let Some(r) = ragdoll {
+            world.physics.set_human_ragdoll(std::sync::Arc::new(r));
+        }
+        // Every tile, so the whole island shows from the start.
+        let mut tiles: Vec<u32> = world.index.tiles.keys().copied().collect();
+        tiles.sort_unstable();
+        for t in tiles {
+            world.tiles.insert(t, Slot::Loading);
+            world.loader.request(Request::Tile(t));
+        }
+        Ok(world)
+    }
+
+    /// The island of `index`, which took `index_bytes` as it was built, with
+    /// nothing loaded yet.
+    fn of(
+        index: Arc<WorldIndex>,
+        index_bytes: u64,
+        settings: WorldSettings,
+        loader: Loader,
+        sea: (VertexBufferHandle, IndexBufferHandle, MaterialId),
+    ) -> Self {
         let mut objects: FastMap<(i32, i32), Vec<usize>> = FastMap::default();
         let mut by_model: HashMap<u32, Vec<usize>> = HashMap::new();
         let mut by_entity: HashMap<u32, usize> = HashMap::new();
@@ -1078,17 +1120,13 @@ impl World {
                 .push(i);
             by_model.entry(o.model).or_default().push(i);
         }
-        materials.pin(foam);
-        let foam = materials.texture(foam).map(|(t, _)| t);
-        let sea = sea_plane(backend, materials, settings.sea_level, foam)?;
-        let sea_gaps = sea_gaps(backend, heights.as_ref(), settings.sea_level)?;
-        let mut world = Self {
+        Self {
             index,
             settings,
             loader,
             pending: Vec::new(),
             in_flight: HashSet::new(),
-            read_keys,
+            read_keys: HashMap::new(),
             read_order: crate::read_order::ReadOrder::default(),
             flight_bytes: HashMap::new(),
             reads_started: [0; 5],
@@ -1104,7 +1142,7 @@ impl World {
             model_seen: FastMap::default(),
             collided: HashSet::new(),
             scatter: HashMap::new(),
-            far_trees,
+            far_trees: Vec::new(),
             stood_in: Vec::new(),
             tree_fades: FastMap::default(),
             index_bytes,
@@ -1113,11 +1151,11 @@ impl World {
             by_entity,
             terrain_materials: HashMap::new(),
             sea,
-            sea_gaps,
-            inland,
-            cloud_noise,
-            sun_flare,
-            screen_rain,
+            sea_gaps: None,
+            inland: None,
+            cloud_noise: None,
+            sun_flare: None,
+            screen_rain: None,
             hide_grass: false,
             stats: WorldStats::default(),
             destroyed: HashSet::new(),
@@ -1142,24 +1180,24 @@ impl World {
                 .filter(|n| !n.is_empty())
                 .map(m2_assets::name_hash)
                 .collect(),
+        }
+    }
+
+    /// A world of `index` with no game files behind it (nothing it asks
+    /// for loads), for other crates' tests.
+    #[doc(hidden)]
+    pub fn by_hand(index: WorldIndex) -> Result<Self, AssetError> {
+        let mut backend = m2_render::NullBackend::default();
+        let settings = WorldSettings::default();
+        let mut materials = MaterialCache::new();
+        let sea = sea_plane(&mut backend, &mut materials, settings.sea_level, None)?;
+        let loader = Loader {
+            sent_textures: Arc::default(),
+            requests: None,
+            results: channel().1,
+            thread: None,
         };
-        // People keep out of the deep water the heights give (pools,
-        // rivers), as out of the sea's.
-        if let Some(h) = heights {
-            world.physics.set_inland(std::sync::Arc::new(h));
-        }
-        // Everyone goes limp on the game's own ragdoll.
-        if let Some(r) = ragdoll {
-            world.physics.set_human_ragdoll(std::sync::Arc::new(r));
-        }
-        // Every tile, so the whole island shows from the start.
-        let mut tiles: Vec<u32> = world.index.tiles.keys().copied().collect();
-        tiles.sort_unstable();
-        for t in tiles {
-            world.tiles.insert(t, Slot::Loading);
-            world.loader.request(Request::Tile(t));
-        }
-        Ok(world)
+        Ok(Self::of(Arc::new(index), 0, settings, loader, sea))
     }
 
     /// What the island holds besides its physics, for the memory log
@@ -4193,6 +4231,20 @@ mod tests {
             hidden: FastSet::default(),
         };
         (world, asked, send)
+    }
+
+    /// `World::open` measures what the index took and hands it on: it is
+    /// what the memory log says of it.
+    #[test]
+    fn a_world_made_keeps_what_its_index_took_for_the_memory_log() {
+        let mut backend = NullBackend::default();
+        let mut materials = MaterialCache::new();
+        let (bare, _asked, _send) = bare_world(&mut backend, &mut materials);
+        let World { loader, sea, .. } = bare;
+        let world = World::of(Arc::default(), 4096, WorldSettings::default(), loader, sea);
+        let all = world.memory(&mut Seen::default());
+        let index = all.iter().find(|h| h.name == "world index").unwrap();
+        assert_eq!((index.count, index.bytes), (0, 4096));
     }
 
     #[test]

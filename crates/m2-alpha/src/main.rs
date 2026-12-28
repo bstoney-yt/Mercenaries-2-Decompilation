@@ -124,6 +124,7 @@ mod orders;
 mod pad;
 mod padtable;
 mod paradrop_check;
+mod part_wear;
 mod particles;
 mod path_hints;
 mod paths;
@@ -405,6 +406,8 @@ struct Options {
     survival_check: bool,
     /// `--log-check`: the log's own check ([`errlog::check`]); then exit.
     log_check: bool,
+    /// `--quit-limit-check`: a quit that gets stuck ([`unload::check`]).
+    quit_limit_check: Option<unload::Stuck>,
     /// With `--drive`: stop and put this many rifle rounds into its parts.
     shoot_up: Option<u32>,
     /// With `--drive`: fire from the next seat with a weapon (put there
@@ -1221,6 +1224,13 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
             }
             "--survival-check" => o.survival_check = true,
             "--log-check" => o.log_check = true,
+            "--quit-limit-check" => {
+                let name = value()?;
+                o.quit_limit_check = Some(
+                    unload::Stuck::parse(&name)
+                        .ok_or_else(|| anyhow::anyhow!("--quit-limit-check {name}?"))?,
+                );
+            }
             "--shoot-up" => {
                 o.shoot_up = Some(
                     value()?
@@ -1929,6 +1939,8 @@ fn keep_crash_reports() {
         // The process ends here (panics abort): the log's last lines out.
         errlog::finish();
         if errlog::own_file().is_some() {
+            // The box waits for the player, past a quit's limit too.
+            unload::stay();
             let whence = if written {
                 format!("\n\nThe report is in {}.", path.display())
             } else {
@@ -2276,7 +2288,11 @@ fn main() -> anyhow::Result<()> {
     keep_crash_reports();
     errlog::start();
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let out = run(&args, EventLoop::new);
+    let out = if cfg!(windows) && args.iter().any(|a| a == "--quit-limit-check") {
+        run_with_stack(&args)
+    } else {
+        run(&args, EventLoop::new)
+    };
     if let (Err(e), Some(log)) = (&out, errlog::own_file()) {
         // A windowed build has no console to show the error in.
         eprintln!("error: {e:#}");
@@ -2286,8 +2302,30 @@ fn main() -> anyhow::Result<()> {
             log.display()
         ));
     }
+    if out.is_ok() {
+        unload::end_if_closed();
+    }
     errlog::finish();
     out
+}
+
+/// The game on a thread with a large stack, for a check that plays it in a
+/// debug build: starting it there takes more than the 1 MB Windows gives
+/// the main thread.
+#[cfg(windows)]
+fn run_with_stack(args: &[String]) -> anyhow::Result<()> {
+    use winit::platform::windows::EventLoopBuilderExtWindows as _;
+    let args = args.to_vec();
+    std::thread::Builder::new()
+        .stack_size(64 << 20)
+        .spawn(move || run(&args, || EventLoop::builder().with_any_thread(true).build()))?
+        .join()
+        .map_err(|_| anyhow::anyhow!("the game's thread panicked"))?
+}
+
+#[cfg(not(windows))]
+fn run_with_stack(args: &[String]) -> anyhow::Result<()> {
+    run(args, EventLoop::new)
 }
 
 /// Tells the player, in a message box, why the game stopped (Windows only;
@@ -2347,6 +2385,9 @@ fn run(
     }
     if options.log_check {
         errlog::check();
+    }
+    if let Some(stuck) = options.quit_limit_check {
+        unload::check(stuck);
     }
     if options.survival_check {
         // Exit 1 on a failure, as the other checks do.
@@ -2608,12 +2649,29 @@ fn run(
         newgame_cover_check: options.newgame_cover_check,
         launch_check: options.launch_check,
         quit_check: options.quit_check.then(QuitCheck::default),
+        quit_limit_check: options.quit_limit_check,
         state: None,
         error: None,
     };
-    event_loop.run_app(&mut app)?;
+    let ran = event_loop.run_app(&mut app);
+    // As the player quit, if they did: watched, and with a limit.
+    let unload = unload::take_leave();
     let error = app.error.take();
-    drop(app);
+    if let Some(state) = app.state.take() {
+        // The window goes with the renderer, as it did when all of play
+        // dropped at once (the renderer's surface held it), not after the
+        // rest.
+        state.let_go(&unload, |w| unload.run("the window", || drop(w)));
+    }
+    unload.run("the launch's own data", || drop(app));
+    // An error is told to the player, who may take their time; the Android
+    // app's process is not ours to end.
+    if ran.is_err() || error.is_some() || cfg!(target_os = "android") {
+        unload.finish();
+    } else {
+        unload::last_step(unload);
+    }
+    ran?;
     match error {
         Some(e) => match needs_x11(&e) {
             Some(why) => restart_on_x11(args, why),
@@ -2621,6 +2679,15 @@ fn run(
         },
         None => Ok(()),
     }
+}
+
+/// The player quits the program, by what `said` tells the log: the window
+/// loop ends after this event, and the process within a limit
+/// ([`unload::leave`]), set first in case the log takes nothing.
+fn quit(event_loop: &ActiveEventLoop, said: &str) {
+    unload::leave();
+    eprintln!("{said}");
+    event_loop.exit();
 }
 
 /// What to show.
@@ -16116,6 +16183,8 @@ struct App {
     launch_check: bool,
     /// `--quit-check`.
     quit_check: Option<QuitCheck>,
+    /// `--quit-limit-check`, until its quit.
+    quit_limit_check: Option<unload::Stuck>,
     state: Option<Running>,
     error: Option<anyhow::Error>,
 }
@@ -16250,10 +16319,10 @@ impl App {
         self.traffic_log_kept = old.game.roads.take_log();
         let menus = old.flow.is_some();
         // The world and the GPU go first: a window has one swap chain.
-        let window = old.let_go(&unload);
+        let window = old.let_go(&unload, |w| w);
         let dropped = began.elapsed();
         self.once.again(what, menus);
-        let started = unload.run("the new world starting", || self.start(window));
+        let started = unload.run(unload::NEW_WORLD, || self.start(window, Some(&unload)));
         unload.finish();
         match started {
             Ok(state) => {
@@ -16269,11 +16338,18 @@ impl App {
         }
     }
 
-    /// Starts the game in `window`.
+    /// Starts the game in `window`; after another's `unload`, as steps of
+    /// that, each with the time a step may take.
     fn start(
         &mut self,
         (window, display): (Arc<Window>, display::Display),
+        unload: Option<&unload::Unload>,
     ) -> anyhow::Result<Running> {
+        let step = |step| {
+            if let Some(unload) = unload {
+                unload.step(step);
+            }
+        };
         let w = &self.config.window;
         let size = window.inner_size();
         let mut backend =
@@ -16294,6 +16370,7 @@ impl App {
                 w.render_scale
             );
         }
+        step("the new world's scene");
         let mut game = build_scene(
             &mut backend,
             self.install.as_ref(),
@@ -16321,6 +16398,7 @@ impl App {
             game.on_foot = false;
         }
         let focused = window.has_focus();
+        step("the new world's HUD");
         let mut hud = ui::Hud::new();
         hud.game = game_hud(self.install.as_ref(), &self.mode, self.old_hud, &game);
         hud.loading = loading_screen(self.install.as_ref());
@@ -16340,6 +16418,7 @@ impl App {
             None,
             None,
         );
+        step("the new world's sound, scripts and front end");
         let mut running = Running {
             title: format!(
                 "Mercenaries 2 (beta) - {} on {}",
@@ -16489,17 +16568,34 @@ impl App {
 impl Running {
     /// Play is to start again: [`App::start_again`] takes it up at the
     /// window's next event. The unloading is watched from here on, so a
-    /// frame that never ends is seen too.
-    fn go_again(&mut self, what: Again) {
+    /// frame that never ends is seen too. A Quit that never gets past a
+    /// step of its unloading, or of the start after it, closes the program
+    /// instead, as a failure, so that the launcher says so; its limit is set
+    /// before `said` goes to the log, in case that takes nothing. The frames
+    /// after the start have no limit, nor has loading a save.
+    fn go_again(&mut self, what: Again, said: &str) {
+        const FROM: &str = "the last frame";
+        let quits = what == Again::FrontEnd;
         self.again = Some(what);
-        self.unload
-            .get_or_insert_with(|| unload::Unload::start("the last frame"));
+        self.unload.get_or_insert_with(|| {
+            if quits {
+                unload::Unload::start_limited(FROM, unload::QUIT_LIMIT, 1)
+            } else {
+                unload::Unload::start(FROM)
+            }
+        });
+        eprintln!("{said}");
     }
 
     /// Drops play a step at a time, each said in the log ([`unload`]), in
     /// the order the fields stand in (the order it all went in before).
-    /// The window and how it is shown are kept.
-    fn let_go(self, unload: &unload::Unload) -> (Arc<Window>, display::Display) {
+    /// The window and how it is shown go to `window_to` once the renderer
+    /// is gone; what it gives comes back.
+    fn let_go<T>(
+        self,
+        unload: &unload::Unload,
+        window_to: impl FnOnce((Arc<Window>, display::Display)) -> T,
+    ) -> T {
         let Self {
             window,
             backend,
@@ -16517,6 +16613,7 @@ impl Running {
             ..
         } = self;
         unload.run("the renderer", || drop(backend));
+        let kept = window_to((window, display));
         unload.run("the streamed island and its loader", || {
             drop(game.scene.world.take());
         });
@@ -16529,7 +16626,7 @@ impl Running {
         unload.run("the mission's scripts", || drop(mission));
         unload.run("the hijack scripts", || drop(hijacks));
         unload.run("the front end and movies", || drop(flow));
-        (window, display)
+        kept
     }
 
     fn set_mouse_look(&mut self, on: bool) {
@@ -16682,8 +16779,8 @@ impl Running {
             check.since = Instant::now();
             if check.quits < QUIT_CHECK_QUITS {
                 check.quits += 1;
-                eprintln!("quit-check: in play; Quit {}", check.quits);
-                self.go_again(Again::FrontEnd);
+                let said = format!("quit-check: in play; Quit {}", check.quits);
+                self.go_again(Again::FrontEnd, &said);
                 return;
             }
             check.loading = true;
@@ -16992,7 +17089,7 @@ impl Running {
                 eprintln!("pause: display: {how}");
                 config.save("pause");
             }
-            Some(ui::MenuAction::Quit) => event_loop.exit(),
+            Some(ui::MenuAction::Quit) => quit(event_loop, "menu: Quit"),
             Some(ui::MenuAction::Cheats) => {
                 self.close_menu();
                 self.show_cheats();
@@ -17497,11 +17594,12 @@ impl Running {
             // (the whole game as it launches), the alpha starts again at
             // it; without, it closes.
             if self.flow.is_some() {
-                eprintln!("pause: Quit: back to the front end");
-                self.go_again(Again::FrontEnd);
+                self.go_again(Again::FrontEnd, "pause: Quit: back to the front end");
             } else {
-                eprintln!("pause: Quit: the beta closes (it has no front end up)");
-                event_loop.exit();
+                quit(
+                    event_loop,
+                    "pause: Quit: the beta closes (it has no front end up)",
+                );
             }
         } else if news.resume && self.hud.menu {
             self.close_menu();
@@ -17597,8 +17695,7 @@ impl Running {
             self.start_from(&pause_save_path(n), config);
         }
         if news.quit {
-            eprintln!("front end: Exit");
-            event_loop.exit();
+            quit(event_loop, "front end: Exit");
         }
     }
 
@@ -17700,11 +17797,11 @@ impl Running {
             // The scripts' part loads only into scripts starting afresh,
             // as the game loads a save into a world started again.
             Ok(s) if s.scripts.is_some() && self.mission.is_some() => {
-                eprintln!(
+                let said = format!(
                     "load: {} has the scripts' data: the game starts again from it",
                     path.display()
                 );
-                self.go_again(Again::Save(path));
+                self.go_again(Again::Save(path), &said);
             }
             Ok(mut s) => {
                 let pmc = s.pmc.take();
@@ -18081,8 +18178,10 @@ impl Running {
             .is_some_and(mission::MissionLink::take_leave_play)
         {
             if self.flow.is_some() {
-                eprintln!("mission: the scripts leave play: back to the front end");
-                self.go_again(Again::FrontEnd);
+                self.go_again(
+                    Again::FrontEnd,
+                    "mission: the scripts leave play: back to the front end",
+                );
             } else {
                 eprintln!("mission: the scripts leave play (no front end up: play goes on)");
             }
@@ -18282,7 +18381,9 @@ impl ApplicationHandler for App {
             }
             return;
         }
-        let started = self.open_window(event_loop).and_then(|w| self.start(w));
+        let started = self
+            .open_window(event_loop)
+            .and_then(|w| self.start(w, None));
         match started {
             Ok(state) => self.state = Some(state),
             Err(e) => self.fail(event_loop, e),
@@ -18379,7 +18480,7 @@ impl ApplicationHandler for App {
             let _ = state.egui.on_window_event(&state.window, &event);
         }
         match event {
-            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::CloseRequested => quit(event_loop, "window: closed"),
             WindowEvent::Resized(size) => {
                 state.backend.resize(size.width, size.height);
                 state.pad.touch.resize(size.width, size.height);
@@ -18563,6 +18664,14 @@ impl ApplicationHandler for App {
                     );
                     for line in line.into_iter().chain(settled) {
                         eprintln!("{line}");
+                    }
+                    if let Some(stuck) = self.quit_limit_check.take() {
+                        unload::before_checked_quit(stuck);
+                        if stuck.to_menu() {
+                            state.go_again(Again::FrontEnd, "quit-limit-check: Quit");
+                        } else {
+                            quit(event_loop, "quit-limit-check: Exit");
+                        }
                     }
                 }
             }
