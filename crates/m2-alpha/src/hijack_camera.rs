@@ -30,7 +30,8 @@
 //!
 //! Every stage's camera and her place are logged
 //! ([`crate::camera_log::HijackShot`]), beside where the seat's own camera
-//! would have been.
+//! would have been. `--hijack-camera-log` adds a line a frame
+//! ([`crate::hijack_camera_log`]).
 
 use std::f32::consts::PI;
 
@@ -152,6 +153,12 @@ impl HijackCamera {
         self.count += 1;
         self.age = 0.0;
         self.told = 0;
+    }
+
+    /// Her action playing: how many she has had, from 1 (0 before her
+    /// first), and its name.
+    pub fn now(&self) -> (u32, &str) {
+        (self.count, &self.stage)
     }
 
     /// One tick of `dt` seconds: puts `p`'s camera where the hijack has it
