@@ -238,6 +238,11 @@ pub fn turn_path(
 pub const ROUTE_STEP: f32 = 15.0;
 pub const ROUTE_LEAST: usize = 5;
 pub const ROUTE_IN: f32 = 5.0;
+/// Out of the lane it wants, its way reaches the other lane its speed's
+/// metres and this many further on (0x820BAEEC; 0x822C0958), and till then
+/// has this half-width, metres (0x820B7B44).
+pub const LANE_LEAD: f32 = 10.0;
+pub const LANE_LEAD_HALF: f32 = 15.0;
 
 /// Under this it brakes and holds, m/s (0x822AAD80's 0.5).
 pub const HOLD: f32 = 0.5;

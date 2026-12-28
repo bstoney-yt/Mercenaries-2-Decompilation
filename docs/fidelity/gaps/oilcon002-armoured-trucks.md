@@ -196,12 +196,12 @@ those still drive on.
 Measured since, the same scene. The time not driving is the same number of
 seconds for all three trucks, so it is one late start:
 
-| Port at | Trucks set off after | Processor load, mean |
-|---|---|---|
-| 5c6a3955 | about 13 s | 13 % |
-| 5c6a3955 again | 28 s | full |
-| f91e395e | 27 s | 30 % |
-| f91e395e again | 31 s | 62 % |
+| Port at | Report of the comparison service | Trucks set off after | Processor load, mean (most) |
+|---|---|---|---|
+| 5c6a3955 | 20261227-233421-trucks-pr1841 | about 13 s | 13 % (25 %) |
+| 5c6a3955 | 20261228-071213-trucks-5c6a3955-again | 28 s | 69 % (100 %) |
+| f91e395e | 20261228-061101-trucks-f91e395e | 27 s | 30 % (59 %) |
+| f91e395e | 20261228-064503-trucks-f91e395e-again | 31 s | 62 % (100 %) |
 
 It goes with how busy the machine is, not with the commit: the two compare no
 differently here.

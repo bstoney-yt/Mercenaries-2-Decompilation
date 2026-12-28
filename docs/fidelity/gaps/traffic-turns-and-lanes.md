@@ -67,6 +67,8 @@ nobody can run it again from here. The tests below stand without it.
 | The way through a junction | Points laid from its lane's end to its lane's start on the next road. Straight on (cosine over 0.8): at a quarter, half and three quarters. Left by more than 30 degrees: past the junction's middle, in the one lane and then the other. Else: to three quarters of the way to the corner the lanes make, then 5 m past it. No points where the two roads' ends are under 1 m apart, or the lanes' ends under the square root of 5 m | Recovered code, read: 0x822E4D48, called from 0x822C0958 | The same (`road_driver.rs` `turn_path`). Its fourth case, turning back onto the same road, is left out: the port's cars make no such turn there |
 | How it drives them | Its path follower, over the turn and on along its lane to the next road's end, all one list of points: the road's every 15 m, in 5 steps at least, after a turn from 5 m in (a tenth of the road if less) | Recovered code, read: 0x822C0958, 0x822C1240, 0x822E55A0; the follower is 0x822E2770 | The same, through the junction and [along the road](#two-wide-cars-nose-to-nose). **The port's own:** straight lines between the points for the original's curves, one more point at the road's end, and within a turn it lets go of each point within 6 m or once past it. **Invented:** see [coming out wide](#coming-out-of-a-turn-wide) |
 | How closely it keeps to them | Its reach shortens only by how far it is outside its lane: half the lane's strip is taken off its distance from the line first | Recovered code, read: 0x822E5308 gives the half-width, 0x822E4BF8 and 0x822E49D0 store it with each point (+0x20), 0x822E2770 takes it off | The same (`Follower::update_in_lane`). A patrol's or a found way's points have none here: what the original gives those is not traced |
+| Changing lanes | Out of the lane it wants (the mind's +0x70F bit 0x20 set): its way starts where it is, then a metre on as it heads, both with a half-width of 15 m, and is in the other lane only its speed's metres and 10 more further along. Back into the lane it wants (the bit cleared): straight from its own place along the road, no lead-in | Recovered code, read: 0x822AA748 sets and clears the bit and drops the old way, 0x822C0958 lays the new one | The same (`roads.rs` `Along::leaving`). Not ported: laying the way anew while held up in the lane it wants (0x822AA9B0) |
+| When it is past a point of its road, and on to its next road | It ticks off no points: it goes by how far along its road it is. It is on its next road once that is 1.5 m from the end, how far it is to the side not asked | Recovered code, read: 0x822B9A30 (+0x18), 0x822BA6D8, 0x822BAB20 | **The port's own, inferred:** a point counts as reached within 6 m, or once the follower has the car level with it, however far to the side. The same at the road's end, where it turns off. Without the second a wide car that missed a point by more would be held to it: `wide_cars_get_past_each_other_after_a_turn` then fails |
 | Where a lane lies | Its strips' widths in metres from the road's line, one after the other; a median half to each side | Recovered code, read: 0x8223E508, 0x822E5308. Recovered data: `LaneData` | The same for lanes of traffic. The strip's own offset, 0 on all but one record, is not read. People's walkways still share out the road's width |
 | What stops the look ahead | An overlap with a box 0.6 by 1 by 3 m, for the layers in the mask 0x0220350C: people, vehicles and anything else whose bodies' masses sum to 0 (one with any fixed body gives 0) or over 100 kg | Recovered code, read: 0x822B8C68, 0x822E3558, 0x82182418 | Unchanged: it stops for anything but the ground. For the plants both agree: they have a fixed body |
 
@@ -116,6 +118,8 @@ On a made-up town of 3 by 3 junctions, its roads bent and 8 to 16 m wide, with
 |---|---|---|
 | All car-sized | 1.0 % | 0.4 % |
 | 5 of them tank-sized | 16.1 % | 6.8 % |
+
+All these roads have one lane each way, so no car changed lanes in them.
 
 That town is not in the repository. It has no buildings, people or slopes and is
 not the city: it says the change is no worse there, not what the game will do.
@@ -197,6 +201,8 @@ For [wide cars](#two-wide-cars-nose-to-nose), each failing without its part:
   jammed before): without the follower along the road
 - `traffic_at_a_junction_of_one_way_roads_keeps_moving`: without that, and
   without the lane's half-width
+- `a_car_leaves_its_lane_by_a_lead_in_and_comes_back_without`: without the
+  lead-in
 - New code, nothing to fail before: `a_road_is_laid_out_every_15_m`,
   `within_its_lane_it_looks_as_far_as_on_the_line` (`path_follower.rs`)
 
@@ -214,6 +220,7 @@ name what each car waits for, and run with `--traffic-log`.
 
 Then bring a tank to that junction, drive it round among the cars, and leave it
 standing in a lane for a minute. Cars coming out of a turn should fall into
-their own lane at once and not drift over the other way's. Watch too for a truck
+their own lane at once and not drift over the other way's. On a road with two
+lanes each way, drive slowly: cars should ease over to pass, not swerve. Watch too for a truck
 or army vehicle meeting another wide one at a small junction: they may still
 block each other.

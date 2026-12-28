@@ -146,6 +146,8 @@ struct Along {
     /// How far along the road each point lies the way it goes, metres.
     places: Vec<f32>,
     points: Vec<Vec3>,
+    /// Half the width of its way from each of them on.
+    halves: Vec<f32>,
     follower: Follower,
 }
 
@@ -154,8 +156,30 @@ impl Along {
         let (places, points) = laid(road, car, gone(road, car.forward, here));
         Self {
             of: (car.road, car.forward, car.lane),
+            halves: vec![lane_half(road, car.lane); points.len()],
             places,
             points,
+            follower: Follower::default(),
+        }
+    }
+
+    /// Out of the lane it wants into another (0x822C0958, while the mind's
+    /// +0x70F bit 0x20 is set): from where it is and a metre on the way it
+    /// heads, then in its new lane only from its `speed` and
+    /// [`road_driver::LANE_LEAD`] further along the road.
+    fn leaving(car: Car, road: &Road, here: Vec3, heading: Vec3, speed: f32) -> Self {
+        let at = gone(road, car.forward, here);
+        let from = (at + speed + road_driver::LANE_LEAD).clamp(0.0, flat_length(&road.points));
+        let (mut places, mut points) = laid(road, car, from);
+        let mut halves = vec![lane_half(road, car.lane); points.len()];
+        places.splice(0..0, [at, at + 1.0]);
+        points.splice(0..0, [here, here + heading]);
+        halves.splice(0..0, [road_driver::LANE_LEAD_HALF; 2]);
+        Self {
+            of: (car.road, car.forward, car.lane),
+            places,
+            points,
+            halves,
             follower: Follower::default(),
         }
     }
@@ -1049,7 +1073,11 @@ impl RoadTraffic {
                 let on_it = self.turns.get(&entity).is_some_and(|t| t.points.len() < 2)
                     && !off_ends(&r.points, here)
                     && off_line(&r.points, here) < r.width / 2.0;
-                // Or its follower has it past that point, however wide.
+                // Or its follower has it past that point, however far to the
+                // side. The port's own (inferred): the 360 ticks off no
+                // points. It goes by how far along its road it is (+0x18),
+                // and is on its next road from 1.5 m before the end
+                // (0x822BA6D8, 0x822BAB20), its side of the lane not asked.
                 let past = self
                     .along
                     .get(&entity)
@@ -1172,11 +1200,18 @@ impl RoadTraffic {
                     .along
                     .entry(entity)
                     .or_insert_with(|| Along::new(car, r, here));
-                if on.of != (car.road, car.forward, car.lane) {
+                if (on.of.0, on.of.1) != (car.road, car.forward) {
                     *on = Along::new(car, r, here);
+                } else if on.of.2 != car.lane {
+                    // Back into the lane it wants, straight from beside it.
+                    let leaving = self.lane_wanted.get(&entity).is_some_and(|w| w.1);
+                    *on = if leaving {
+                        Along::leaving(car, r, here, heading, speed)
+                    } else {
+                        Along::new(car, r, here)
+                    };
                 }
-                let halves = vec![half; on.points.len()];
-                (on.points.clone(), halves, &mut on.follower)
+                (on.points.clone(), on.halves.clone(), &mut on.follower)
             };
             let state = CarState {
                 at: here,
@@ -2853,6 +2888,68 @@ mod tests {
             }
         }
         assert!(looked > 0);
+    }
+
+    // Out round a slow car it goes on as it heads first, and is in the other
+    // lane only its speed and 10 m further on (0x822C0958); back in the lane it
+    // wants, its way starts there at once.
+    #[test]
+    fn a_car_leaves_its_lane_by_a_lead_in_and_comes_back_without() {
+        let mut r = road(10, &[(0.0, -190.0), (0.0, 190.0)]);
+        r.width = 44.0;
+        r.lanes = Some(m2_engine::population::RoadLanes {
+            strips: [(2, 4.0), (0, 7.5), (0, 7.5), (1, 4.0)],
+            direction: None,
+        });
+        let roads = [r];
+        let mut physics = crate::npc::tests::ground();
+        let mut t = RoadTraffic::default();
+        t.index(&roads, &[]);
+        let car = Car {
+            road: 0,
+            forward: true,
+            next: 1,
+            lane: 0,
+        };
+        let x = [0, 1].map(|n| lane_point(&roads[0], 1, true, n).x);
+        let mut vehicles = cars_at(
+            &mut t,
+            &mut physics,
+            &[(car, (x[0], -170.0), 0.0), (car, (x[0], -130.0), 0.0)],
+        );
+        vehicles[1].spec.tuning.max_speed = Some(3.0);
+        let id = vehicles[0].id.unwrap();
+        let (mut lane, mut changes) = (0, Vec::new());
+        for _ in 0..30 * 60 {
+            let here = physics.vehicle_transform(id).unwrap().w_axis;
+            let speed = physics.vehicle_speed(id);
+            t.drive(&mut physics, &vehicles, &roads, None, None, 1.0 / 60.0);
+            let now = t.cars[&BASE].lane;
+            if now != lane {
+                lane = now;
+                let way = &t.along[&BASE];
+                let on = way
+                    .points
+                    .iter()
+                    .position(|p| (p.x - x[now]).abs() < 0.1)
+                    .unwrap();
+                let ahead = way.points[on].z - here.z;
+                let want = if now == 1 { speed + 10.0 } else { 0.0 };
+                assert!((ahead - want).abs() < 0.1, "lane {now}: {ahead}, {want}");
+                assert_eq!(on, if now == 1 { 2 } else { 0 });
+                assert_eq!(way.halves.len(), way.points.len());
+                changes.push((now, here.z));
+            }
+            physics.step(1.0 / 60.0);
+            // By 40 m on it is in the lane it changed to.
+            if let Some(&(n, z)) = changes.last()
+                && (z + 40.0..z + 45.0).contains(&here.z)
+            {
+                assert!((here.x - x[n]).abs() < 3.0, "lane {n}: at {here}");
+            }
+        }
+        let lanes: Vec<_> = changes.iter().map(|c| c.0).collect();
+        assert_eq!(lanes, [1, 0], "{changes:?}");
     }
 
     // Its way is laid every 15 m, in five steps at least, to its road's end.
