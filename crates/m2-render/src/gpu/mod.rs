@@ -1156,6 +1156,7 @@ impl WgpuBackend {
         ));
         let (adapter, device, queue) =
             pollster::block_on(open(&instance, None, pick::WindowSystem::Other))?;
+        keep_driver_loaded(&instance, &adapter);
         let format = wgpu::TextureFormat::Rgba8UnormSrgb;
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("offscreen"),
@@ -3260,6 +3261,16 @@ fn instance_descriptor(mut descriptor: wgpu::InstanceDescriptor) -> wgpu::Instan
         .flags
         .remove(wgpu::InstanceFlags::VALIDATION_INDIRECT_CALL);
     descriptor
+}
+
+/// Keeps the GPU's driver in the process from the first headless backend to
+/// the program's end. Tests make and drop one after another, and a driver
+/// loaded and unloaded each time now and then ended the test program with
+/// an access violation (`docs/m2-render-test-crash.md`).
+fn keep_driver_loaded(instance: &wgpu::Instance, adapter: &wgpu::Adapter) {
+    static KEPT: std::sync::Once = std::sync::Once::new();
+    // Two handles, no device: nothing is kept on the GPU.
+    KEPT.call_once(|| std::mem::forget((instance.clone(), adapter.clone())));
 }
 
 /// The window system `window` is on, as the adapter pick needs it.
