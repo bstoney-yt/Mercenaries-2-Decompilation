@@ -9105,11 +9105,13 @@ fn people_watch(game: &Game, second: usize) {
 /// to start a hijack with. A press goes to one thing: with the support menu
 /// or view up as it came, it is theirs ([`support::Support::keeps_keys`]),
 /// though it shut them. (OilCon052 on the 12-28 nightly: the press that
-/// called the soldiers in also started an M113's hijack.)
+/// called the soldiers in also started an M113's hijack.) Aboard a vehicle
+/// it gets her out, no more.
 fn step_leaving_use(game: &mut Game, intent: Intent, tick: f32) -> bool {
-    let theirs = game.support.keeps_keys();
+    let aboard = (game.scene.player.as_ref()).is_some_and(|p| p.driving.is_some());
+    let taken = aboard || game.support.keeps_keys();
     game.step(intent, tick);
-    intent.use_pressed && !theirs && !game.support.keeps_keys()
+    intent.use_pressed && !taken && !game.support.keeps_keys()
 }
 
 /// `--menu-use-check` (it turns on `--drive`): beside a hijackable vehicle
@@ -18704,6 +18706,26 @@ mod tests {
         assert!(game.support.keeps_keys(), "{:?}", game.support.phase);
         assert!(!step_leaving_use(&mut game, press, DT));
         assert!(!game.support.keeps_keys(), "{:?}", game.support.phase);
+    }
+
+    /// Nor does the press that gets her out of a vehicle.
+    #[test]
+    fn autoplays_press_to_get_out_starts_no_hijack() {
+        use m2_math::glam::Vec3;
+        let mut backend = m2_render::NullBackend::new();
+        let scene = scene::Scene::new(&mut backend).unwrap();
+        let mut game = Game::new(scene, FlyCamera::looking_at(Vec3::ZERO, Vec3::Z));
+        game.scene.vehicles.push(hijack::tests::truck(7, &[]));
+        let mut p = player::Player::new(0.0, 0.0, 0.0, None);
+        p.landed = true;
+        p.driving = Some(0);
+        game.on_foot = true;
+        game.scene.player = Some(p);
+        let press = Intent {
+            use_pressed: true,
+            ..Intent::default()
+        };
+        assert!(!step_leaving_use(&mut game, press, 1.0 / 60.0));
     }
 
     // The HUD after a contract: every other tick, and each tick a key
