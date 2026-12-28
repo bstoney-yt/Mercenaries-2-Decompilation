@@ -56,20 +56,33 @@ of 150 s each, after 300 s to settle:
 things knocked about, real car bodies (a box of a car's size) and the player.
 It puts cars out in its own way, takes a breakable plant or lamp away when a
 car touches it, and takes for granted which of the city's layers are in. Its
-figures tell the steps apart; they do not foretell the game's.
+figures tell the steps apart; they do not foretell the game's. The program that
+made them is not in the repository, since it runs on data taken from the disc:
+nobody can run it again from here. The tests below stand without it.
 
 ## The original, and ours
 
 | | The original | Level and source | Ours now |
 |---|---|---|---|
-| The way through a junction | Points laid from its lane's end to its lane's start on the next road. Straight on (cosine over 0.8): at a quarter, half and three quarters. Left by more than 30 degrees: past the junction's middle, in the one lane and then the other. Else: to three quarters of the way to the corner the lanes make, then 5 m past it | Recovered code, read: 0x822E4D48, called from 0x822C0958 | The same (`road_driver.rs` `turn_path`). Its fourth case, turning back onto the same road, is left out: the port's cars make no such turn there |
-| How it drives them | Its path follower, over the turn and on along the next road | Recovered code, read: 0x822C0958, 0x822C1240; the follower is 0x822E2770 | The same follower through the junction. **The port's own:** it lets go of each point within 6 m or once past it, and on the road itself the car heads from point to point as before |
+| The way through a junction | Points laid from its lane's end to its lane's start on the next road. Straight on (cosine over 0.8): at a quarter, half and three quarters. Left by more than 30 degrees: past the junction's middle, in the one lane and then the other. Else: to three quarters of the way to the corner the lanes make, then 5 m past it. No points where the two roads' ends are under 1 m apart, or the lanes' ends under the square root of 5 m | Recovered code, read: 0x822E4D48, called from 0x822C0958 | The same (`road_driver.rs` `turn_path`). Its fourth case, turning back onto the same road, is left out: the port's cars make no such turn there |
+| How it drives them | Its path follower, over the turn and on along the next road | Recovered code, read: 0x822C0958, 0x822C1240; the follower is 0x822E2770 | The same follower through the junction. **The port's own:** it lets go of each point within 6 m or once past it, and on the road itself the car heads from point to point as before. **Invented:** see [coming out wide](#coming-out-of-a-turn-wide) |
 | Where a lane lies | Its strips' widths in metres from the road's line, one after the other; a median half to each side | Recovered code, read: 0x8223E508, 0x822E5308. Recovered data: `LaneData` | The same for lanes of traffic. The strip's own offset, 0 on all but one record, is not read. People's walkways still share out the road's width |
 | What stops the look ahead | An overlap with a box 0.6 by 1 by 3 m, for the layers in the mask 0x0220350C: people, vehicles and anything else whose bodies' masses sum to 0 (one with any fixed body gives 0) or over 100 kg | Recovered code, read: 0x822B8C68, 0x822E3558, 0x82182418 | Unchanged: it stops for anything but the ground. For the plants both agree: they have a fixed body |
 
 8 roads of the disc have a first strip of traffic and no direction. The
 original lays that strip across the line for both ways; ours lays it out from
 the line, to the right (the port's own).
+
+### Coming out of a turn wide
+
+**Invented**, with no source in the original. Once all the points of its turn
+are behind a car, it counts as on its new road as soon as it is between that
+road's ends and within half its width of the line. It then goes on to the road's
+second point, even if it passed the first more than 6 m to the side. The
+original has no need of this: its follower goes on along the road's own points.
+
+Without it such a car backs up its new road to reach the first point. In the
+model the time standing is 12.5 % without it and 10.4 % with it.
 
 ## Still open
 
@@ -119,6 +132,8 @@ On made-up roads. Each was run without its change, and failed:
 
 - `a_car_turns_by_the_junctions_middle`,
   `a_car_leaves_its_turn_in_its_lane`,
+  `a_car_wide_of_its_lane_after_a_turn_is_on_its_road`,
+  `a_turn_at_a_sharp_corner_is_not_dropped_as_it_is_laid`,
   `traffic_at_a_junction_of_one_way_roads_keeps_moving` (now with cars of a
   car's size, not a tank's, and 8 random courses for 3; it still fails with
   one-way roads driven both ways),

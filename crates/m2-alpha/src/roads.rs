@@ -953,8 +953,13 @@ impl RoadTraffic {
             for _ in 0..4 {
                 let r = &roads[car.road];
                 let target = lane_point(r, car.next, car.forward, car.lane);
-                // One turning may come onto its road wide of its lane.
-                let on_it = self.turns.contains_key(&entity)
+                // The port's own (invented): one that comes out of its turn
+                // wide of its lane, more than `ARRIVE` from its road's first
+                // point, is on its road all the same. Else it would back up
+                // to that point first. Not before its turn's points are
+                // behind it: where two roads meet sharply, the end of the one
+                // can lie on the other.
+                let on_it = self.turns.get(&entity).is_some_and(|t| t.points.len() < 2)
                     && !off_ends(&r.points, here)
                     && off_line(&r.points, here) < r.width / 2.0;
                 if flat(target - here).length() >= ARRIVE && !on_it {
@@ -2601,6 +2606,75 @@ mod tests {
         for at in on_the_way {
             assert!((at.z - 6.5).abs() < 1.5, "{at}");
         }
+    }
+
+    // One that comes out of its turn 9.5 m wide of its lane, past its road's
+    // first point, is on that road: it goes on, not back to that point first,
+    // and turns at the next junction.
+    #[test]
+    fn a_car_wide_of_its_lane_after_a_turn_is_on_its_road() {
+        let mut on = road(11, &[(0.0, 0.0), (120.0, 0.0)]);
+        on.width = 26.0;
+        let roads = [on, road(12, &[(130.0, 10.0), (130.0, 400.0)])];
+        let junctions = [Junction {
+            entity: 99,
+            position: Vec3::new(130.0, 0.0, 0.0),
+            ports: vec![(11, roads[0].points[1]), (12, roads[1].points[0])],
+        }];
+        let mut physics = crate::npc::tests::ground();
+        let mut t = RoadTraffic::default();
+        t.index(&roads, &junctions);
+        let car = Car {
+            road: 0,
+            forward: true,
+            next: 0,
+            lane: 0,
+        };
+        let vehicles = cars_at(&mut t, &mut physics, &[(car, (8.0, -3.0), 90.0)]);
+        let end_of_turn = Turning {
+            points: vec![Vec3::new(-10.0, 0.0, -3.0)],
+            follower: Follower::default(),
+        };
+        t.turns.insert(BASE, end_of_turn);
+        let id = vehicles[0].id.unwrap();
+        let mut at = Vec3::ZERO;
+        for _ in 0..30 * 60 {
+            t.drive(&mut physics, &vehicles, &roads, None, None, 1.0 / 60.0);
+            physics.step(1.0 / 60.0);
+            at = physics.vehicle_transform(id).unwrap().w_axis.truncate();
+            assert!(at.x > 7.5, "back at {at}");
+        }
+        assert_eq!(t.cars[&BASE].road, 1, "at {at}");
+        assert!(at.z > 40.0, "at {at}");
+        assert!(t.turns.is_empty());
+    }
+
+    // Where two roads meet so sharply that the one's end lies on the other,
+    // a turn just laid still stands.
+    #[test]
+    fn a_turn_at_a_sharp_corner_is_not_dropped_as_it_is_laid() {
+        // Both leave the junction at the origin along +x, 8 degrees apart.
+        let mut on = road(11, &[(10.0, 0.0), (200.0, 0.0)]);
+        on.width = 26.0;
+        let roads = [road(10, &[(100.0, 14.0), (40.0, 5.6)]), on];
+        let junctions = [Junction {
+            entity: 99,
+            position: Vec3::ZERO,
+            ports: vec![(10, roads[0].points[1]), (11, roads[1].points[0])],
+        }];
+        let mut physics = crate::npc::tests::ground();
+        let mut t = RoadTraffic::default();
+        t.index(&roads, &junctions);
+        let car = Car {
+            road: 0,
+            forward: true,
+            next: 1,
+            lane: 0,
+        };
+        let vehicles = cars_at(&mut t, &mut physics, &[(car, (41.0, 3.7), -98.0)]);
+        t.drive(&mut physics, &vehicles, &roads, None, None, 1.0 / 60.0);
+        assert_eq!((t.cars[&BASE].road, t.cars[&BASE].next), (1, 0));
+        assert!(t.turns.contains_key(&BASE));
     }
 
     // Traffic at a junction moves on again, with a one-way road in and

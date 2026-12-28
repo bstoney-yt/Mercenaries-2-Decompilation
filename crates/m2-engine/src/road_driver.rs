@@ -161,6 +161,9 @@ const TURN_LEFT: f32 = -0.5;
 /// How far out of a corner its last point lies, metres, and the ends nearer
 /// than its square root need no path (both 0x820BAF84).
 const TURN_OUT: f32 = 5.0;
+/// Roads whose ends are nearer than this need no path either, metres (its
+/// square, 0x820BAEE8).
+const TURN_ENDS: f32 = 1.0;
 /// How far each side of the junction's middle a left turn's points lie,
 /// metres (0x820DABDC).
 const TURN_MIDDLE: f32 = 0.25;
@@ -177,9 +180,12 @@ const TURN_IN: f32 = 0.75;
 /// middle, in the lane it comes by, then in the lane it goes by. Else (right,
 /// or a little left): its own lane's end, three quarters of the way to the
 /// corner its lane makes with where it goes, and 5 m on from the corner. None
-/// where the lanes' ends all but meet. Its U-turn, onto the same road, is
+/// where the roads' ends or the lanes' all but meet. Its U-turn, onto the same road, is
 /// left out: the port's traffic makes none at a junction.
 pub fn turn_path(from: Vec3, from_right: f32, middle: Vec3, to: Vec3, to_right: f32) -> Vec<Vec3> {
+    if from.distance_squared(to) < TURN_ENDS {
+        return Vec::new();
+    }
     let right = |d: Vec3| Vec3::new(-d.z, 0.0, d.x);
     let dir_in = (middle - from).normalize_or_zero();
     let dir_out = (to - middle).normalize_or_zero();
@@ -309,6 +315,9 @@ mod tests {
         // Lanes that all but meet need no turn.
         let close = Vec3::new(0.0, 0.0, 1.0);
         assert!(turn_path(-close, 4.0, Vec3::ZERO, close, 4.0).is_empty());
+        // Nor do roads whose ends do, however far apart their lanes lie.
+        let (a, b) = (Vec3::new(0.0, 0.0, -0.4), Vec3::new(0.4, 0.0, 0.0));
+        assert!(turn_path(a, 4.0, Vec3::ZERO, b, -4.0).is_empty());
     }
 
     // 0x8223D340, coming up from the south (+z ahead, +x to its left).
