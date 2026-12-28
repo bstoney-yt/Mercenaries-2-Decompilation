@@ -6,7 +6,8 @@
 //! (0x822AC008 toward the path follower's point, the mind's +0x2DC) at 50
 //! times the mind's speed factor (+0x7EC; 0x820B7FB8), a tank by
 //! 0x822B6150 at 25 times it (0x820F02E4), a boat by 0x822A8028 at 40
-//! times it (0x820BAFA8). The factor is 0.4 from the mind's set-up
+//! times it (0x820BAFA8), a helicopter by 0x822AE970 at 50 times it
+//! (0x820B7FB8). The factor is 0.4 from the mind's set-up
 //! (0x822BDAD0), and the move request's +0x24 in its place when that is
 //! over 0 (`MindPathMove`'s enter, 0x822B4908). So a car asks 20 m/s, a
 //! tank 10 and a boat 16 unless its request says.
@@ -41,13 +42,15 @@ pub enum Mover {
     Tank,
     /// 0x822A8028.
     Boat,
+    /// `HeliIdle_MoveStep` 0x822AE970 ([`crate::heli_path`]).
+    Helicopter,
 }
 
 impl Mover {
     /// Metres a second for each unit of the speed factor.
     pub fn per_factor(self) -> f32 {
         match self {
-            Self::Car => 50.0,
+            Self::Car | Self::Helicopter => 50.0,
             Self::Tank => 25.0,
             Self::Boat => 40.0,
         }

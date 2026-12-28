@@ -13135,6 +13135,8 @@ pub fn solved_walk(walk: Vec3, walls: &[Vec3]) -> Vec3 {
 mod delivery_tests;
 #[cfg(test)]
 mod head_on_tests;
+#[cfg(test)]
+mod heli_path_tests;
 
 #[cfg(test)]
 mod tests {
