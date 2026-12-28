@@ -146,7 +146,7 @@ impl Loader {
         index: Arc<WorldIndex>,
         limits: TextureLimits,
     ) -> Result<Self, AssetError> {
-        let mut source = install.open_world()?.named("asset loader");
+        let mut source = install.open_loader()?;
         let (req_tx, req_rx) = channel::<Request>();
         let (res_tx, res_rx) = channel::<Loaded>();
         let sent_textures: Arc<std::sync::Mutex<HashSet<u32>>> = Arc::default();

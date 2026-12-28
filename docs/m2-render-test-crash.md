@@ -1,6 +1,34 @@
 # m2-render GPU test access violation
 
-**Cause not found.** It did not happen again, so no code was changed.
+**Reproduced and worked round (2026-12-28).** Loading and unloading the GPU
+driver over and over in one process crashes it now and then; none of our
+code is needed for that. The first headless backend now keeps the driver
+loaded until the program ends (`keep_driver_loaded` in
+`crates/m2-render/src/gpu/mod.rs`). The sections from "What happened" on
+are as written before that.
+
+## Found on 2026-12-28
+
+The checks of two unrelated branches ended with exit code 139 (an access
+violation) within 16 minutes. Their output was cut off, so which test
+program crashed is not known. Windows had kept two reports of the `m2-alpha`
+test program crashing on 2026-12-26: one in the NVIDIA Vulkan driver
+(`nvoglv64.dll` 32.0.15.8299), one running code at an address in no module,
+which fits a driver unloaded under a thread of its own (inferred).
+
+A throwaway program did only what each GPU test does first and last, with
+wgpu's Vulkan backend: a new thread takes a lock, makes an instance, an
+adapter and a device, submits nothing, and drops them. 75 seconds a run (one
+of 60), 3 to 6 runs at once, RTX A2000:
+
+| | Runs | Crashed (139) |
+|---|---|---|
+| driver loaded and unloaded each time | 28 | 7 |
+| an instance and adapter kept (in 9 of them a device too) | 27 | 0 |
+
+So one test at a time (the lock) is not enough. The fault inside the driver
+itself was not traced. `the_driver_stays_loaded_after_its_backend`
+(`tests/gpu.rs`) checks that the driver stays.
 
 ## What happened
 

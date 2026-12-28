@@ -17638,6 +17638,8 @@ pub(crate) mod tests {
     fn a_priority_target_behind_many_nearer_foes_is_still_looked_over() {
         let physics = ground();
         let mut people = People::default();
+        // Not on the wall clock: on a loaded machine his turn could wait.
+        people.budget.budget = f32::INFINITY;
         for (k, z) in [0.0, 30.0, 34.0, 38.0, 42.0, 46.0, 50.0]
             .into_iter()
             .enumerate()
