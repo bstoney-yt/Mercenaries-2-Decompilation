@@ -22,6 +22,10 @@
 //! - **Its speed** starts at 20 m/s, 10 within 100 m of its road's end,
 //!   and 7 where it is off its road's ends ([`base_speed`]), and it stops
 //!   within 10 m of an end that leads nowhere ([`DEAD_END`]).
+//! - **Its turn at a junction** is laid from its lane's end on the one road
+//!   to its lane's start on the next, by the junction's middle
+//!   ([`turn_path`], 0x822E4D48), and joined to that road's own points for
+//!   its path follower (0x822C0958, 0x822C1240).
 //!
 //! Not ported: the junctions' stop lines and slow-downs by their flow
 //! control (0x822B9210, 0x82234B38). They act only for a road linked to an
@@ -31,6 +35,8 @@
 //! the follower's +0x1B8 bit 3 and a 2 s timer (+0x1C0) that runs down;
 //! while it is set it brakes, its wheel jiggled at random. What asks it to
 //! stop so isn't traced.
+
+use m2_math::glam::Vec3;
 
 /// Lane choice (`RoadDriver_ChooseLane` 0x822AA748): a lane with no car
 /// ahead scores this (0x820BB1F8)...
@@ -96,6 +102,147 @@ pub fn choose_lane(
         _ => None,
     }
 }
+
+/// Which way a car turns at a junction, as its choice of lane sees it
+/// (`RoadFollower_TurnChoices` 0x822B7DB8).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Turn {
+    /// The 360's type 0, straight on, and 3, the only road there is.
+    On,
+    /// Type 1. The 360 offers it only to a car with no lane of traffic
+    /// further in than its own.
+    Left,
+    /// Type 2, only with none further out.
+    Right,
+}
+
+/// The turn from the road a car comes in on to another, by which way each
+/// lies from the junction's middle, x and z (0x8223D180, 0x8223D340, an
+/// arm's heading by 0x8223D608): straight on from 135 degrees apart, back
+/// the way it came under 45 (the 360's kind 4, which it never picks, here
+/// [`Turn::On`]), else to a side.
+pub fn turn(from: [f32; 2], to: [f32; 2]) -> Turn {
+    use std::f32::consts::{FRAC_PI_4, PI, TAU};
+    let mut d = to[0].atan2(to[1]) - from[0].atan2(from[1]);
+    if d > PI {
+        d -= TAU;
+    } else if d < -PI {
+        d += TAU;
+    }
+    if !(FRAC_PI_4..3.0 * FRAC_PI_4).contains(&d.abs()) {
+        Turn::On
+    } else if d < 0.0 {
+        Turn::Left
+    } else {
+        Turn::Right
+    }
+}
+
+/// The lane a car takes on its next road (`Mover_PickTurnSide`
+/// 0x822C0FD8), of the numbers of that road's lanes of traffic, inner
+/// first: the lowest turning left, the highest turning right, else its own
+/// lane's number, or the highest when there is none such. Its place among
+/// `lanes`.
+pub fn lane_after(turn: Turn, own: usize, lanes: &[usize]) -> usize {
+    let last = lanes.len().saturating_sub(1);
+    match turn {
+        Turn::Left => 0,
+        Turn::Right => last,
+        Turn::On => lanes.iter().position(|&n| n == own).unwrap_or(last),
+    }
+}
+
+/// Roads this near one line (a cosine) are driven straight across
+/// (0x820B8034).
+const TURN_STRAIGHT: f32 = 0.8;
+/// A left turn sharper than this (the sine to the right) goes by the
+/// junction's middle (0x820F8ACC).
+const TURN_LEFT: f32 = -0.5;
+/// How far out of a corner its last point lies, metres, and the ends nearer
+/// than its square root need no path (both 0x820BAF84).
+const TURN_OUT: f32 = 5.0;
+/// Roads whose ends are nearer than this need no path either, metres (its
+/// square, 0x820BAEE8).
+const TURN_ENDS: f32 = 1.0;
+/// How far each side of the junction's middle a left turn's points lie,
+/// metres (0x820DABDC).
+const TURN_MIDDLE: f32 = 0.25;
+/// How far to the corner a turn's middle point lies (0x820CAF1C).
+const TURN_IN: f32 = 0.75;
+
+/// The points of a turn through a junction with its middle at `middle`,
+/// from the port `from` of the road it comes by, its lane `from_right`
+/// metres right of that road's line, to the port `to` of the road it goes
+/// by, `to_right` right of that one's (`RtJunction_TurnPath` 0x822E4D48).
+///
+/// Straight on (within some 37 degrees): a quarter, half and three quarters
+/// of the way across. Left by more than 30 degrees: past the junction's
+/// middle, in the lane it comes by, then in the lane it goes by. Else (right,
+/// or a little left): its own lane's end, three quarters of the way to the
+/// corner its lane makes with where it goes, and 5 m on from the corner. None
+/// where the roads' ends or the lanes' all but meet. Its U-turn, onto the same road, is
+/// left out: the port's traffic makes none at a junction.
+///
+/// `from_half` and `to_half` are half the widths of the two lanes' strips.
+/// Each point comes with the one it is given there: the lane it comes by,
+/// but at both ends of a right turn the lane it goes by. Its follower keeps
+/// its whole reach within that of the way
+/// ([`crate::path_follower::Follower::update_in_lane`]).
+pub fn turn_path(
+    from: Vec3,
+    (from_right, from_half): (f32, f32),
+    middle: Vec3,
+    to: Vec3,
+    (to_right, to_half): (f32, f32),
+) -> Vec<(Vec3, f32)> {
+    if from.distance_squared(to) < TURN_ENDS {
+        return Vec::new();
+    }
+    let right = |d: Vec3| Vec3::new(-d.z, 0.0, d.x);
+    let dir_in = (middle - from).normalize_or_zero();
+    let dir_out = (to - middle).normalize_or_zero();
+    let a = from + right(dir_in) * from_right;
+    let b = to + right(dir_out) * to_right;
+    if a.distance_squared(b) < TURN_OUT {
+        return Vec::new();
+    }
+    if dir_in.dot(dir_out) > TURN_STRAIGHT {
+        return [0.25, 0.5, 0.75]
+            .map(|t| (a.lerp(b, t), from_half))
+            .to_vec();
+    }
+    if dir_out.dot(right(dir_in)) < TURN_LEFT {
+        return vec![
+            (
+                middle + right(dir_in) * from_right - dir_in * TURN_MIDDLE,
+                from_half,
+            ),
+            (
+                middle + right(dir_out) * to_right + dir_out * TURN_MIDDLE,
+                from_half,
+            ),
+        ];
+    }
+    let corner = a + dir_in * (b - a).dot(dir_in);
+    vec![
+        (a, to_half),
+        (a.lerp(corner, TURN_IN), from_half),
+        (corner + dir_out * TURN_OUT, to_half),
+    ]
+}
+
+/// A road is laid out for its follower with a point each so many metres
+/// (0x820B7B44; 0x822C0958, 0x822C1240), in at least so many steps
+/// (0x822E55A0), and the road after a turn from so far in, metres, or a
+/// tenth of it if that is less (0x820BAF84, 0x820BB468).
+pub const ROUTE_STEP: f32 = 15.0;
+pub const ROUTE_LEAST: usize = 5;
+pub const ROUTE_IN: f32 = 5.0;
+/// Out of the lane it wants, its way reaches the other lane its speed's
+/// metres and this many further on (0x820BAEEC; 0x822C0958), and till then
+/// has this half-width, metres (0x820B7B44).
+pub const LANE_LEAD: f32 = 10.0;
+pub const LANE_LEAD_HALF: f32 = 15.0;
 
 /// Under this it brakes and holds, m/s (0x822AAD80's 0.5).
 pub const HOLD: f32 = 0.5;
@@ -183,6 +330,74 @@ pub fn probe_every(t: f32, roll: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // 0x822E4D48, on a junction at the origin, coming up from the south
+    // (+z ahead, +x to its left), its lane 4 m right of its road's line.
+    #[test]
+    fn a_turn_is_laid_through_the_junction() {
+        let near = |got: Vec<(Vec3, f32)>, want: &[(f32, f32)], halves: &[f32]| {
+            assert_eq!(got.len(), want.len(), "{got:?}");
+            assert!(got.iter().map(|g| &g.1).eq(halves), "{got:?}");
+            for ((g, _), &(x, z)) in got.iter().zip(want) {
+                assert!(g.distance(Vec3::new(x, 0.0, z)) < 1e-3, "{got:?}");
+            }
+        };
+        let from = Vec3::new(0.0, 0.0, -20.0);
+        let to = |x, z| {
+            turn_path(
+                from,
+                (4.0, 3.0),
+                Vec3::ZERO,
+                Vec3::new(x, 0.0, z),
+                (4.0, 2.0),
+            )
+        };
+        // Straight on: across in quarters.
+        near(
+            to(0.0, 20.0),
+            &[(-4.0, -10.0), (-4.0, 0.0), (-4.0, 10.0)],
+            &[3.0; 3],
+        );
+        // Left: by the junction's middle, out of one lane into the other.
+        near(to(20.0, 0.0), &[(-4.0, -0.25), (0.25, 4.0)], &[3.0; 2]);
+        // Right: from its lane's end, round the corner the lanes make.
+        near(
+            to(-20.0, 0.0),
+            &[(-4.0, -20.0), (-4.0, -8.0), (-9.0, -4.0)],
+            &[2.0, 3.0, 2.0],
+        );
+        // Lanes that all but meet need no turn.
+        let close = Vec3::new(0.0, 0.0, 1.0);
+        assert!(turn_path(-close, (4.0, 3.0), Vec3::ZERO, close, (4.0, 3.0)).is_empty());
+        // Nor do roads whose ends do, however far apart their lanes lie.
+        let (a, b) = (Vec3::new(0.0, 0.0, -0.4), Vec3::new(0.4, 0.0, 0.0));
+        assert!(turn_path(a, (4.0, 3.0), Vec3::ZERO, b, (-4.0, 3.0)).is_empty());
+    }
+
+    // 0x8223D340, coming up from the south (+z ahead, +x to its left).
+    #[test]
+    fn a_turn_is_told_by_how_far_apart_the_roads_lie() {
+        let to = |degrees: f32| {
+            let (x, z) = degrees.to_radians().sin_cos();
+            turn([0.0, -1.0], [x, z])
+        };
+        assert_eq!([to(0.0), to(44.0), to(-44.0)], [Turn::On; 3]);
+        assert_eq!([to(46.0), to(90.0), to(134.0)], [Turn::Left; 3]);
+        assert_eq!([to(-46.0), to(-90.0), to(-134.0)], [Turn::Right; 3]);
+        assert_eq!([to(136.0), to(180.0), to(-136.0)], [Turn::On; 3]);
+    }
+
+    // 0x822C0FD8's three cases.
+    #[test]
+    fn a_turning_car_takes_the_lane_of_its_side() {
+        assert_eq!(lane_after(Turn::Left, 2, &[1, 2]), 0);
+        assert_eq!(lane_after(Turn::Right, 1, &[1, 2]), 1);
+        assert_eq!(lane_after(Turn::On, 1, &[1, 2]), 0);
+        assert_eq!(lane_after(Turn::On, 2, &[1, 2]), 1);
+        // From a one-way road (lane 0) onto a wide one: none such.
+        assert_eq!(lane_after(Turn::On, 0, &[1, 2]), 1);
+        assert_eq!(lane_after(Turn::On, 2, &[1]), 0);
+    }
 
     // 0x822B90A0: stops inside its room (2 v + 8, at most 30), eases in
     // between 8 and 30 m, nothing past 30 m, half speed for one off line.

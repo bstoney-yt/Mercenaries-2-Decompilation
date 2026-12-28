@@ -174,10 +174,13 @@ pub struct RoadKind {
 ///   median first; a sidewalk template is one walkway strip).
 /// - The widths don't add up to the road's own (its box, see
 ///   [`crate::world::Road`]: `commercial_road10`'s strips 8 + 4, its
-///   half-width 13; `commercial_road20`'s 4 + 7.5 + 7.5 + 4, its 22), so
-///   they are taken as shares of it.
-/// - `LaneDirection` likely makes a `road5` one way; which way is not
-///   known, so it isn't used.
+///   half-width 13; `commercial_road20`'s 4 + 7.5 + 7.5 + 4, its 22). Its
+///   lanes of traffic lie in metres all the same
+///   ([`RoadLanes::traffic_strips`]). Its walkways are still taken as shares
+///   of the half-width, which is the port's own.
+/// - `LaneDirection` makes a `road5` one way ([`RoadLanes::one_way`]).
+///   A placed road can have a record of its own, which goes before its
+///   template's (124 roads of the 360 disc do).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RoadLanes {
     pub strips: [(u32, f32); 4],
@@ -191,6 +194,36 @@ pub const LANE_MEDIAN: u32 = 2;
 pub const LANE_NONE: u32 = 3;
 
 impl RoadLanes {
+    /// The one way its traffic goes: `Some(true)` from its path's first
+    /// point to its last, `Some(false)` back; `None` both ways. From the
+    /// 360 code: a road with a `LaneDirection` whose first strip, and no
+    /// other, is a lane of traffic has a class (0x8223E9D8), 1 for a
+    /// direction of 0 and 2 for any other, and a car put out on it faces
+    /// that way (0x8226C618).
+    pub fn one_way(&self) -> Option<bool> {
+        let others = self.strips[1..].iter().any(|s| s.0 == LANE_TRAFFIC);
+        self.entered().filter(|_| !others)
+    }
+
+    /// The one way it may be entered at a junction (0x8223DC58): not from
+    /// its last point with a direction of 0, nor from its first with
+    /// another. Looser than [`one_way`](Self::one_way): it asks of the first
+    /// strip alone that it is a lane of traffic. No road of the 360 disc
+    /// has another lane of traffic beside that one.
+    pub fn entered(&self) -> Option<bool> {
+        self.direction
+            .filter(|_| self.strips[0].0 == LANE_TRAFFIC)
+            .map(|d| d == 0)
+    }
+
+    /// The number of each of its lanes of traffic, inner first: its place
+    /// among the four strips, by which the 360 tells lanes apart.
+    pub fn numbers(&self) -> Vec<usize> {
+        (0..self.strips.len())
+            .filter(|&i| self.strips[i].0 == LANE_TRAFFIC && self.strips[i].1 > 0.0)
+            .collect()
+    }
+
     /// Each strip that is something, with how far out from the road's
     /// line its middle is, for a road `half` metres from its line to its
     /// edge: the strips' widths as shares of it.
@@ -216,52 +249,66 @@ impl RoadLanes {
             .collect()
     }
 
-    /// How far out from the line each of its lanes of traffic runs, inner
-    /// first: from and to, as [`layout`](Self::layout) lays them.
-    pub fn traffic_strips(&self, half: f32) -> Vec<(f32, f32)> {
-        let total: f32 = self
-            .strips
-            .iter()
-            .filter(|&&(k, w)| k != LANE_NONE && w > 0.0)
-            .map(|&(_, w)| w)
-            .sum();
-        if total <= 0.0 {
-            return Vec::new();
-        }
-        let mut from = 0.0;
+    /// How far out from the road's line each of its lanes of traffic runs,
+    /// inner first: from and to, metres. From the 360 code (0x8223E508):
+    /// each strip begins where the last one that is something ended, its own
+    /// width on, the first lying half to each side of the line (a median). It
+    /// then adds an offset of the strip's own (the record's group +0xC), which
+    /// is 0 in the data but once and is not read here. A first strip of
+    /// traffic is a one-way road's, asked of [`one_way`](Self::one_way); on the
+    /// 8 roads that have one and no direction it is laid out from the line
+    /// (the port's own).
+    pub fn traffic_strips(&self) -> Vec<(f32, f32)> {
+        let mut end = 0.0;
         let mut out = Vec::new();
-        for &(k, w) in self
-            .strips
-            .iter()
-            .filter(|&&(k, w)| k != LANE_NONE && w > 0.0)
-        {
-            let w = w / total * half;
-            if k == LANE_TRAFFIC {
-                out.push((from, from + w));
+        for (i, &(kind, width)) in self.strips.iter().enumerate() {
+            if kind == LANE_NONE {
+                continue;
             }
-            from += w;
+            let from = if i == 0 && kind != LANE_TRAFFIC {
+                -width / 2.0
+            } else {
+                end
+            };
+            end = from + width;
+            if kind == LANE_TRAFFIC && width > 0.0 {
+                out.push((from, end));
+            }
         }
         out
     }
 
     /// How far out from the line the middles of its lanes of traffic
-    /// are, inner first.
-    pub fn traffic(&self, half: f32) -> Vec<f32> {
-        self.of(LANE_TRAFFIC, half)
+    /// are, inner first, metres (`Lane_Offset` 0x822E5308).
+    pub fn traffic(&self) -> Vec<f32> {
+        self.traffic_strips()
+            .into_iter()
+            .map(|(from, to)| (from + to) / 2.0)
+            .collect()
     }
 
     /// How far out from the line the middles of its walkways are.
     pub fn walkways(&self, half: f32) -> Vec<f32> {
-        self.of(LANE_WALKWAY, half)
-    }
-
-    fn of(&self, kind: u32, half: f32) -> Vec<f32> {
         self.layout(half)
             .into_iter()
-            .filter(|&(k, _)| k == kind)
+            .filter(|&(k, _)| k == LANE_WALKWAY)
             .map(|(_, at)| at)
             .collect()
     }
+}
+
+/// A layer's `LaneZeroDirection` records, or the template database's:
+/// each road's or template's `LaneDirection` ([`RoadLanes::one_way`]).
+pub fn lane_directions(layer: &Layer<'_>) -> HashMap<u32, u32> {
+    let Some(c) = layer.component("LaneZeroDirection") else {
+        return HashMap::new();
+    };
+    let at = field_at(c, "LaneDirection").unwrap_or(0);
+    c.records()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|(id, r)| Some((id, word(r, at)?)))
+        .collect()
 }
 
 /// Every road kind of the database, by its name's hash without the
@@ -272,17 +319,7 @@ impl RoadLanes {
 /// `commercial_road5` that shares the generic `Road`'s strips), then the
 /// lowest id.
 pub fn road_kinds(db: &Layer<'_>) -> HashMap<u32, RoadKind> {
-    let direction: HashMap<u32, u32> = db
-        .component("LaneZeroDirection")
-        .map(|c| {
-            let at = field_at(c, "LaneDirection").unwrap_or(0);
-            c.records()
-                .unwrap_or_default()
-                .into_iter()
-                .filter_map(|(id, r)| Some((id, word(r, at)?)))
-                .collect()
-        })
-        .unwrap_or_default();
+    let direction = lane_directions(db);
     let lanes: HashMap<u32, RoadLanes> = db
         .component("LaneData")
         .map(|c| {
@@ -1547,7 +1584,7 @@ mod tests {
     }
 
     #[test]
-    fn lanes_share_out_the_road_and_skip_the_strips_of_nothing() {
+    fn lanes_lie_in_metres_and_walkways_share_out_the_road() {
         // `commercial_road10`: nothing (5), traffic 8, walkway 4,
         // nothing (5).
         let road10 = RoadLanes {
@@ -1557,14 +1594,18 @@ mod tests {
         let close = |a: &[f32], b: &[f32]| {
             a.len() == b.len() && a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-4)
         };
-        assert!(close(&road10.traffic(12.0), &[4.0]));
+        // Its lane 0 to 8 m out whatever the road's width (0x8223E508).
+        assert!(close(&road10.traffic(), &[4.0]));
+        assert_eq!(road10.traffic_strips(), [(0.0, 8.0)]);
         assert!(close(&road10.walkways(12.0), &[10.0]));
         // `commercial_road20`: median 4, traffic 7.5 and 7.5, walkway 4.
         let road20 = RoadLanes {
             strips: [(2, 4.0), (0, 7.5), (0, 7.5), (1, 4.0)],
             direction: None,
         };
-        assert!(close(&road20.traffic(23.0), &[7.75, 15.25]));
+        // The median lies across the line, 2 m to each side.
+        assert!(close(&road20.traffic(), &[5.75, 13.25]));
+        assert_eq!(road20.traffic_strips(), [(2.0, 9.5), (9.5, 17.0)]);
         assert!(close(&road20.walkways(23.0), &[21.0]));
         // A curb: four strips of nothing.
         let curb = RoadLanes {

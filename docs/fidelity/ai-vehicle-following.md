@@ -37,7 +37,7 @@ now given to these functions in the project's Ghidra database
 | Boat avoidance, boat and tank controllers | 0x822A7858, 0x822A7C30, 0x822B5B98 | `m2-alpha` `traffic.rs` | Ported |
 | **The follower's reach and point search** | 0x822AC008, 0x822E2770 | `path_search::lookahead` | **Simplified** (below) |
 | **Giving up when stuck** | 0x822E2770, 0x822B4538 | none | **Missing** |
-| **The follower's forward ray** | 0x822E2770 | none | **Missing** |
+| The follower's forward ray | 0x822E2770, 0x822BED80 | `m2-alpha` `npc.rs`, on foot | Not for cars (Inferred, below) |
 | **`Ai.Role` `Follow`** (distances, priority, riding along) | 0x82310C08, 0x8230F770, 0x822D12A8 | `m2-game` `api.rs` → `Command::Follow` | **Partial**: only MoveDistance, on foot |
 | Convoys and escorts | scripts | `Ai.Goal` `PathMove` (`path_order`) | Ported as script commands |
 
@@ -117,8 +117,12 @@ point along the vehicle's up axis × 1.1 toward the point ahead, at most
 `1.4 L` long, against collision filter 0x6008651E (through 0x82166880, the
 same cast `path_search.rs` uses). The hit goes to +0x74. The timer then
 resets to 0.5 s (plus a random part when the ray was clear) and the budget
-to `L`. The driver's readers of +0x74 are **Open**; in the road driver the
-car-ahead probe box (ported) does the avoiding.
+to `L`. Its reader is 0x822BED80, which runs the follower for every mind with a
+path: it cuts the blocked stretch out and starts a path search round what was
+hit. The flag it passes for the ray is that the top byte of the mind's +0x14 is
+0. **Inferred:** that is someone on foot (the boats' tasks test the byte for 4),
+so no car does this; in the road driver the car-ahead probe box (ported) does
+the avoiding.
 
 ## The `Follow` role
 
@@ -248,6 +252,7 @@ after the player beyond it, and reports `targettoofar` beyond 50 m.
 - Who writes the mind's +0x320 (the 0.5 gate on the reach and the driver's
   5 m/s cap). The only nearby store at that offset (0x822EB658, writing
   −100) belongs to another class (table at 0x820D32D8), not the mind.
-- Who reads the forward ray's hit (+0x74).
+- What the top byte of the mind's +0x14 says, beyond the boats' 4 and the 3 that
+  0x822C1598 tests for.
 - Each caller's stuck limit for `MindPathMove` (its task record +0x28).
 - MinDistance: parsed and stored, no reader found.

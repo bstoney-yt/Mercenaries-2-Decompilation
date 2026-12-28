@@ -2857,7 +2857,13 @@ fn load_cast(install: Install, hand: Vec<u32>, park: bool) -> Receiver<Loaded> {
             // The search reads the whole archive, so its result is kept.
             let stamp = cache::stamp(&install.world_archive());
             let path = cache::default_path();
-            let found = match stamp.and_then(|s| cache::read(&path, s)) {
+            let kept = stamp.and_then(|s| cache::read(&path, s));
+            let how = if kept.is_some() {
+                "read from the last run's"
+            } else {
+                "searched for in the whole archive"
+            };
+            let found = match kept {
                 Some(found) => found,
                 None => {
                     let found = catalogue(&mut source)?;
@@ -2869,6 +2875,13 @@ fn load_cast(install: Install, hand: Vec<u32>, park: bool) -> Receiver<Loaded> {
                     found
                 }
             };
+            // Till this line no vehicle is asked for: not the scripts', nor
+            // traffic or parked cars. (The first run after an install, or from
+            // a new folder, searches.)
+            eprintln!(
+                "catalogue: {how} in {:.1} s",
+                started.elapsed().as_secs_f32()
+            );
             if tx.send(Loaded::Catalogue(found.clone())).is_err() {
                 return Ok(());
             }
@@ -3809,10 +3822,17 @@ impl Scene {
     /// the first of `models` that makes a drivable vehicle. It joins
     /// [`Scene::vehicles`] unplaced, with its guid.
     pub fn load_vehicle(&self, guid: u32, models: Vec<CatalogueEntry>) {
+        let asked = std::time::Instant::now();
         self.load_vehicle_as(
             models,
             format!("mission vehicle {guid:#x}"),
-            move |spec, cpu| Loaded::MissionVehicle(guid, spec, cpu),
+            move |spec, cpu| {
+                eprintln!(
+                    "mission vehicle {guid:#x}: its model read {:.1} s after it was asked for",
+                    asked.elapsed().as_secs_f32(),
+                );
+                Loaded::MissionVehicle(guid, spec, cpu)
+            },
         );
     }
 
