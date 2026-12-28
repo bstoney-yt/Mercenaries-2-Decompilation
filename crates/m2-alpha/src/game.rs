@@ -2875,7 +2875,12 @@ impl Game {
                 walking,
                 dt,
             );
-            hold_hijack_steer(&mut world.physics, &idle, self.hijack_steer);
+            hold_hijack_steer(
+                &mut world.physics,
+                &self.scene.vehicles,
+                driven,
+                self.hijack_steer,
+            );
             settle_undriven(&mut world.physics, &mut self.traffic, &idle);
             split("vehicles: paths and roads");
             crate::spans::time("knocks: pickups run over", || {
@@ -11469,6 +11474,47 @@ mod tests {
         assert!(stopped.abs() < 0.01, "still turning {stopped}");
     }
 
+    // One of a pursuit's own tanks, hijacked: the pursuit turned it left,
+    // to her, over what its script asked for.
+    #[test]
+    fn a_pursuits_tank_its_hijack_steers_turns_right_too() {
+        const DT: f32 = 1.0 / 60.0;
+        let mut game = game_with_people_put_out(&[], Vec3::ZERO);
+        let mut world = m2_engine::World::by_hand(Default::default()).expect("a world");
+        world.physics = crate::npc::tests::ground();
+        let spec = crate::npc::tests::tank(Default::default());
+        // Facing +z, she is to its left (+x).
+        let at = Vec3::new(-30.0, 0.1, 0.0);
+        let id = world.physics.add_vehicle(&spec, at, 0.0);
+        let mut v = crate::traffic::tests::parked(spec, id, 0x77);
+        v.spot = Some((0x77, at, 0.0));
+        game.scene.vehicles.push(v);
+        game.scene.world = Some(world);
+        game.pursuers.commandeer(0x77, "Vza", "x".into(), at);
+        let turned = |game: &mut Game| {
+            let facing = |game: &Game| {
+                let physics = &game.scene.world.as_ref().unwrap().physics;
+                let z = (physics.vehicle_transform(id).unwrap()).transform_vector3(Vec3::Z);
+                z.x.atan2(z.z)
+            };
+            let before = facing(game);
+            for _ in 0..60 {
+                game.step(Intent::default(), DT);
+            }
+            before - facing(game)
+        };
+        let chasing = turned(&mut game);
+        assert!(chasing < -0.05, "the pursuit turned it {chasing}");
+        game.hijack_steer = Some((id, -0.2));
+        turned(&mut game);
+        let steered = turned(&mut game);
+        assert!(steered > 0.05, "turned {steered}");
+        game.hijack_steer = None;
+        turned(&mut game);
+        let chasing = turned(&mut game);
+        assert!(chasing < -0.05, "the pursuit's again, it turned {chasing}");
+    }
+
     // A car an AI steers each tick turns its front wheels all the way over;
     // one nobody drives has its inputs cleared.
     #[test]
@@ -12733,7 +12779,8 @@ pub(crate) fn settle_undriven(
 }
 
 /// Steers the vehicle a hijack's scripts turn (`steer`: which, and how far,
-/// left positive), if it is one of `idle`, those she doesn't drive.
+/// left positive), unless she drives it (`driven`) or it is a helicopter.
+/// Called after every AI driver, a pursuit's ([`crate::pursuers`]) too.
 ///
 /// From the 360 code: `Vehicle.StartTankHijackMotion` (0x82348020) posts the
 /// steering input 0x3483DBF1 at -0.2 once, and the tank's handler
@@ -12742,10 +12789,15 @@ pub(crate) fn settle_undriven(
 /// first, so ours is overruled here.
 fn hold_hijack_steer(
     physics: &mut Physics,
-    idle: &[m2_engine::VehicleId],
+    vehicles: &[crate::scene::ParkedVehicle],
+    driven: Option<usize>,
     steer: Option<(m2_engine::VehicleId, f32)>,
 ) {
-    if let Some((id, steer)) = steer.filter(|s| idle.contains(&s.0)) {
+    let steered = |id| {
+        (vehicles.iter().enumerate())
+            .any(|(i, v)| v.id == Some(id) && driven != Some(i) && !v.spec.is_helicopter())
+    };
+    if let Some((id, steer)) = steer.filter(|s| steered(s.0)) {
         physics.drive(
             id,
             VehicleControls {

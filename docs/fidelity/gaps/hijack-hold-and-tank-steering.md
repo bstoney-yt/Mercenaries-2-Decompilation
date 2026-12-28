@@ -16,6 +16,11 @@ over from draft pull request 1663. Evidence levels are those of
 - From the scripts: `MrxActionHijack` can play a hold, but none of the scripts
   on it has one, nor has the F-35B's. `tankhijack` asks for a hold without its
   seconds, which the original refuses (below).
+- From the script: `tankhijack` fails a player whatever she does. The
+  refused hold is never answered, so its own limit (5 s in all) fails it. If
+  her first action ends before that, the tug of war that follows fails it: its
+  press test too is made without valid seconds and refused, so no press counts
+  towards the 5 it wants. Worked out from the script, not seen played.
 - From the scripts: only `tankhijack` starts the tank's steering.
   `MrxActionHijack` only stops it, after a tank's hijack.
 
@@ -40,6 +45,11 @@ tested each frame by 0x82356730, answered by 0x82356F40.
 Two claims of draft 1663 do not hold against the code. It counted the seconds
 from the press, and it let time held before the test count.
 
+A button still down as a hijack ended stayed down for the next one, in both
+places that play hijacks (`hijack.rs`, `ridehijack.rs`). `Mission::start_hijack`
+now forgets it, and each tells what is down again. The original reads the pad
+itself, so it has nothing to go stale.
+
 **Still different:** the port's scripts run ten times a second, so "update"
 comes ten times a second and not every frame. The port makes an event
 without its seconds all the same, and drops it at its first check; what the
@@ -57,8 +67,8 @@ driver is taken out (0x822A2648) every input is cleared (0x8229EA68).
 **Port before:** the command was queued and nobody read it.
 
 **Port now:** the hijack keeps the value (`Game::hijack_steer`), and the
-vehicle is driven with it each tick after the AI drivers
-(`hold_hijack_steer`). It ends with the script's stop, or as the hijack
+vehicle is driven with it each tick after the AI drivers, a pursuit's own
+included (`hold_hijack_steer`). It ends with the script's stop, or as the hijack
 completes, breaks off or is over.
 
 **Inferred:**
@@ -72,8 +82,11 @@ completes, breaks off or is over.
 ## Not ported
 
 - The stick-turn test (type `r`). No hijack script uses it.
-- The end of a failed `tankhijack`: it calls `HijackAbort` and never
-  `HijackAbortDone`, which the port waits for before it gives her back.
+- The end of a failed `tankhijack`, which for a player is every one: it calls
+  `HijackAbort` and never `HijackAbortDone`, which the port waits for before
+  it gives her back. She stays stuck in it until a save is loaded.
+- The steering of a helicopter, a gunship's among them: the input is the
+  tank's, and no helicopter's script starts it.
 - The steering in PmcCon004's hijack (`ridehijack.rs`), a helicopter's, whose
   script never starts it.
 
@@ -84,12 +97,18 @@ completes, breaks off or is over.
 `a_hold_counts_from_when_it_was_asked_not_from_the_press`,
 `a_hold_fails_once_let_go`, `a_hold_never_made_times_out`,
 `a_hold_without_its_seconds_is_never_answered`,
-`a_hold_event_lasts_until_let_go`. `m2-alpha`:
+`a_hold_event_lasts_until_let_go`,
+`a_button_the_last_hijack_left_down_is_not_down_for_the_next` (`mission.rs`).
+`m2-alpha`:
 `the_scripts_steer_the_hijacked_vehicle_and_no_other` (`hijack.rs`),
-`a_tank_its_hijack_steers_turns_right_until_told_to_stop` (`game.rs`). On
+`a_tank_its_hijack_steers_turns_right_until_told_to_stop`,
+`a_pursuits_tank_its_hijack_steers_turns_right_too` (`game.rs`). On
 made-up data. Nothing here was laid beside a running original.
 
 **Play check:** hijack a tank and an M113. Each should play as before: the
 prompts, the tug of war, and at the end she drives off normally, with no turn
 of its own left on. If the log says `hijack: the scripts steer the vehicle at
--0.2`, that vehicle should turn slowly to the right until the hijack ends.
+-0.2`, that one runs `tankhijack`, and goes differently: the vehicle should
+turn slowly to the right until the hijack breaks off. It always breaks off,
+and she is then stuck, which is the known gap above and not a fault of the
+steering: load a save, and note which vehicle it was and where.

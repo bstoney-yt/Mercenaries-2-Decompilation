@@ -280,6 +280,13 @@ impl HijackWorld {
         }
     }
 
+    /// No button is held, as far as the tests know: a new hijack begins,
+    /// and what the last one left down is not down for it. Not a release
+    /// ([`Self::releases`]), which would fail a hold it asks for at once.
+    pub(crate) fn forget_held(&mut self) {
+        self.held.clear();
+    }
+
     pub(crate) fn releases(&self) -> &[(f64, u32)] {
         &self.releases
     }

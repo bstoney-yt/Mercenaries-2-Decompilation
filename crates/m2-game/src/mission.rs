@@ -1855,6 +1855,8 @@ impl Mission {
     /// script refused or failed (the failure is logged).
     pub fn start_hijack(&mut self, hijacker: u32, crewman: u32, vehicle: u32, script: u32) -> bool {
         use crate::events::guid_value;
+        // The caller tells what is down from here on.
+        self.world.borrow_mut().hijack.forget_held();
         let run = || -> mlua::Result<bool> {
             let scripts: mlua::Table = self.host.lua().globals().get("Scripts")?;
             let Some(s) = scripts.get::<Option<mlua::Table>>(format!("{script:08x}"))? else {
@@ -5894,6 +5896,38 @@ mod tests {
             assert_eq!(her.vehicle, None, "she is pulled out of it");
             assert_eq!(w.wreck_damage, [(PLAYER, heli, crate::api::WRECK_DAMAGE)]);
         }
+    }
+
+    // Ended with the button still down, the last hijack never tells of its
+    // release: the next one's hold waits for the button all the same.
+    #[test]
+    fn a_button_the_last_hijack_left_down_is_not_down_for_the_next() {
+        let mut m = Mission::new(GameData::default(), "Mattias", [0.0; 3]).unwrap();
+        m.lua()
+            .load(
+                r#"
+                heard = ""
+                Scripts = { ["000000aa"] = { StartHijack = function(her)
+                    Event.Create(Event.Minigame, { her, 5, "hold", 6, 1 },
+                        function(status) heard = heard .. status .. " " end, {})
+                    return true
+                end } }
+                "#,
+            )
+            .exec()
+            .unwrap();
+        let heard = |m: &Mission| m.lua().load("return heard").eval::<String>().unwrap();
+        m.tick(0.1);
+        m.hold(6, true);
+        assert!(m.start_hijack(PLAYER, 2, 3, 0xaa));
+        for _ in 0..12 {
+            m.tick(0.1);
+        }
+        assert_eq!(heard(&m), "", "neither held nor let go");
+        // Told again, as it is still down.
+        m.hold(6, true);
+        m.tick(0.1);
+        assert_eq!(heard(&m), "success ");
     }
 
     // `Rider_AbortHijack` (0x822A3758) from the rider death handler: a

@@ -4468,8 +4468,6 @@ pub(crate) mod tests {
         assert_eq!(p.game.scene.vehicles[0].crew.len(), 2);
     }
 
-    // Done, the seat's camera starts from its own place as she drives, not
-    // from the hijack's; failed, she is on foot again.
     // `Vehicle.StartTankHijackMotion` (0x82348020) holds the steering at
     // -0.2 until its stop (0x823480B8), or until the vehicle has its driver
     // again.
@@ -4495,6 +4493,8 @@ pub(crate) mod tests {
         }
     }
 
+    // Done, the seat's camera starts from its own place as she drives, not
+    // from the hijack's; failed, she is on foot again.
     #[test]
     fn the_hijacks_camera_ends_with_it() {
         for end in ["HijackComplete", "HijackAbortDone"] {
