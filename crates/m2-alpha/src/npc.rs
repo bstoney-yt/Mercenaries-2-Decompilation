@@ -17638,6 +17638,10 @@ pub(crate) mod tests {
     fn a_priority_target_behind_many_nearer_foes_is_still_looked_over() {
         let physics = ground();
         let mut people = People::default();
+        // The AI's budget runs on the wall clock and he is stepped last: on
+        // a loaded machine the six before him would use it up, and he would
+        // look at nobody in this update.
+        people.budget.budget = f32::INFINITY;
         for (k, z) in [0.0, 30.0, 34.0, 38.0, 42.0, 46.0, 50.0]
             .into_iter()
             .enumerate()
