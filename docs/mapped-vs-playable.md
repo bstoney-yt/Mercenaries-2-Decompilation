@@ -168,7 +168,7 @@ after "issue" or "draft" are the project's public issues and pull requests.
 | 5 | Tank hijack steering | done, as above | The script's command is queued, and the game program never reads it | `crates/m2-game/src/vehicle_state.rs` 77, 417; no reference in `crates/m2-alpha` |
 | 6 | Trespass zones | coverage.md 251 leaves it out of what is open | The scripts' trespass callback is stored and never called: there is no detector | `crates/m2-game/src/ported_init.rs` 142-148; [economy.md](fidelity/economy.md) 396-406; draft 1657 |
 | 7 | Invincible people and things | natives ported (coverage.md 250) | `Object.SetInvincible` (23 script sites) acts only on the player. For anyone else it is written to a log | `crates/m2-alpha/src/mission.rs` 5446-5452; GAPS.md 1165 |
-| 8 | Camera | ported (coverage.md 240) | Not ported: turret aim assist, the car camera's own drift back, the helicopter camera's yaw lag. `Camera.SetYaw` has no effect | `crates/m2-engine/src/pad_camera.rs` 493, 1090, 1219; `crates/m2-game/src/api.rs` 3914 |
+| 8 | Camera | ported (coverage.md 240) | Not ported: turret aim assist. Corrected 2026-12-28: the car camera's drift back and the helicopter camera's yaw lag are in the code (`CarFollow`, `HeliFollow`); `Camera.SetYaw` had no effect and is ported since, not yet played: [script-camera-yaw.md](fidelity/gaps/script-camera-yaw.md) | `crates/m2-engine/src/pad_camera.rs`, `TurretLook`; `crates/m2-game/src/script_camera.rs` |
 | 9 | Helicopter orders | AI ported (coverage.md 245) | A helicopter told to follow a path is refused, so JetCon001's attack helicopter fails that order at once. Corrected 2026-12-28: by the code JetCon001's was not refused but never loaded, and its order never ended. Changed, not yet played: [helicopter-path-order.md](fidelity/gaps/helicopter-path-order.md) | `crates/m2-alpha/src/mission.rs` 11341-11343; GAPS.md 1902 |
 | 10 | Pursuits | ported (coverage.md 246) | Gunners' lead and line-of-fire checks are not ported. The rule that removes waiting pursuers out of sight acts only on those she puts out of a pursuit's car or tank ([gap note](fidelity/gaps/unseen-waiting-pursuers.md)) | `crates/m2-alpha/src/pursuers.rs` 45; GAPS.md 90 |
 | 11 | Vehicle weapons | ported (coverage.md 243) | Vehicle launchers, missile pods and cannons, other than a tank's, never run out | GAPS.md 2003-2006 |
@@ -247,7 +247,6 @@ gaps anywhere.
 |---|---|---|---|
 | `Object.FadeOut` | 13 | The timer and the removal work; the fade is not drawn | `crates/m2-game/src/api.rs` 4967 |
 | `Ai.SetHaste` | 6 | Queued, never read | api.rs 6666 |
-| `Camera.SetYaw` | 5 | Queued, never read | api.rs 3914 |
 | `Pg.EnableIntersection` | 2 | Queued, never read | api.rs 4716 |
 | `Graphics.SetShadowBaseDistance` | 4 | Queued; only its own getter reads it back | `crates/m2-game/src/ported.rs` 95 |
 | `Sys.SetTimeScale` | 1 | Stored; no clock uses it | `crates/m2-game/src/ported_misc.rs` 151, `script_time.rs` 32 |

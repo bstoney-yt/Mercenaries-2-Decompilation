@@ -195,6 +195,13 @@ impl ScriptCamera {
         self.start = self.view;
     }
 
+    /// `Camera.SetYaw`'s message (0xc5f069bc): the view turned level to
+    /// this yaw, radians, whatever way it looked. Where it stands stays, and
+    /// the next [`update`](Self::update) that rebuilds the view replaces it.
+    pub fn set_yaw(&mut self, radians: f32) {
+        self.view.turn = Quat::from_rotation_y(radians);
+    }
+
     /// One update, `dt` seconds on, finding objects with `place`. Returns
     /// whether the view was rebuilt.
     pub fn update(&mut self, dt: f32, place: &dyn Fn(u32) -> Option<Placed>) -> bool {
@@ -381,6 +388,7 @@ pub(crate) fn install(
     add(&camera, "Hold", hold)?;
     add(&camera, "Blend", blend)?;
     add(&camera, "SetPitch", set_pitch)?;
+    add(&camera, "SetYaw", set_yaw)?;
     add(&camera, "StopBlending", answered)?;
     Ok(())
 }
@@ -527,6 +535,25 @@ fn set_pitch(w: &mut ScriptWorld, lua: &Lua, a: &[Value]) -> mlua::Result<MultiV
     if handle(w, a) == Some(true) {
         w.commands
             .push(crate::api::Command::CameraPitch(degrees.to_radians()));
+    }
+    answered(w, lua, a)
+}
+
+/// `Camera.SetYaw(camera, degrees)` (0x82316ba8 through 0x82316a00): as
+/// [`answered`], and the yaw message to the camera the view has: in a scene
+/// the scripts' own ([`ScriptCamera::set_yaw`]), else hers
+/// ([`crate::api::Command::CameraYaw`]); nil without degrees.
+fn set_yaw(w: &mut ScriptWorld, lua: &Lua, a: &[Value]) -> mlua::Result<MultiValue> {
+    let Some(degrees) = number(a.get(1)) else {
+        return one(Value::Nil);
+    };
+    if handle(w, a) == Some(true) {
+        let radians = degrees.to_radians();
+        match w.script_camera.as_mut() {
+            // Not `directed` by it: a yaw alone gives the view no place.
+            Some(c) => c.camera.set_yaw(radians),
+            None => w.commands.push(crate::api::Command::CameraYaw(radians)),
+        }
     }
     answered(w, lua, a)
 }
@@ -694,6 +721,56 @@ mod tests {
         );
         lua.load("Player.SetCinematicMode(false)").exec().unwrap();
         assert!(world.borrow().script_camera.is_none());
+    }
+
+    /// `Camera.SetYaw` (0x82316ba8) goes to the camera the view has: hers in
+    /// play, the scripts' in a scene, which turns level to it (0x824c73b8).
+    #[test]
+    fn a_scripts_yaw_turns_the_camera_the_view_has() {
+        use crate::api::{Command, Object, Shared, install};
+        use crate::script::ScriptHost;
+        let host = ScriptHost::new().unwrap();
+        let world = Shared::default();
+        {
+            let mut w = world.borrow_mut();
+            w.insert(1, Object::new("Mattias", [0.0, 0.0, 0.0]));
+            w.insert(2, Object::new("Fiona", [0.0, 0.0, 10.0]));
+            w.player = Some(1);
+        }
+        install(host.lua(), &world).unwrap();
+        let got = |code: &str| -> Value {
+            let code =
+                format!("local cam = Player.GetCamera(Player.GetLocalPlayer()) return {code}");
+            host.lua().load(code).eval().unwrap()
+        };
+        let yaws = || -> Vec<f32> {
+            let commands = world.borrow_mut().take_commands();
+            let yaw = |c: Command| match c {
+                Command::CameraYaw(y) => Some(y),
+                _ => None,
+            };
+            commands.into_iter().filter_map(yaw).collect()
+        };
+        assert_eq!(got("Camera.SetYaw(cam, 90)"), Value::Boolean(true));
+        assert_eq!(yaws(), [std::f32::consts::FRAC_PI_2]);
+        // No camera of that handle; no handle; no angle.
+        let fiona = "Camera.SetYaw(Pg.GetGuidByName('Fiona'), 90)";
+        assert_eq!(got(fiona), Value::Boolean(false));
+        assert_eq!(got("Camera.SetYaw(nil, 90)"), Value::Nil);
+        assert_eq!(got("Camera.SetYaw(cam)"), Value::Nil);
+        assert!(yaws().is_empty());
+        // In a scene, held from 5 m up looking down at Fiona.
+        got("Player.SetCinematicMode(true)");
+        got("Camera.SetPosition(cam, 0, 5, 0)");
+        got("Camera.SetLookAt(cam, 0, 0, 0, Pg.GetGuidByName('Fiona'))");
+        world.borrow_mut().update_script_camera(0.1, &|_| None);
+        got("Camera.Hold(cam)");
+        assert_eq!(got("Camera.SetYaw(cam, 90)"), Value::Boolean(true));
+        world.borrow_mut().update_script_camera(0.1, &|_| None);
+        let v = world.borrow().script_view().unwrap();
+        assert!(v.forward().distance(Vec3::X) < 1e-5, "{}", v.forward());
+        assert_eq!(v.eye, Vec3::new(0.0, 5.0, 0.0));
+        assert!(yaws().is_empty(), "her own camera is left alone");
     }
 
     /// The faction HQ briefings' camera (the log: "Position - 0x1::
