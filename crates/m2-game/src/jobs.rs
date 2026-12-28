@@ -15,9 +15,10 @@
 //!
 //! The flow unlocks a job as the story gets there and it starts at once
 //! (`MrxMissionFlow` activates it; no starter offers it). Its targets are
-//! marked while it is tracked on the PDA's map
-//! ([`Mission::track_mission`]). Each target done pays
-//! (`MrxRewardData.GrantRewardKey("<job>_PerTarget")`), and the last one
+//! marked from then on, tracked or not; tracking it on the PDA's map
+//! ([`Mission::track_mission`]) keeps its radar blips on the rim. Each
+//! target done pays (`MrxRewardData.GrantRewardKey("<job>_PerTarget")`),
+//! and the last one
 //! completes the job, which awards its key (`HasKey("AllJob002")`).
 //! [`read`] reads where a job stands from the scripts' own state.
 
