@@ -302,7 +302,10 @@ mod tests {
         drop(ends);
         assert!(written_out(&ending, &written, ms(60_000)));
         let (_ends, ending) = std::sync::mpsc::channel::<()>();
+        let began = std::time::Instant::now();
         assert!(!written_out(&ending, &written, ms(50)));
+        // Not before its limit; how long after is the machine's affair.
+        assert!(began.elapsed() >= ms(50), "gave up at once");
     }
 
     #[test]
