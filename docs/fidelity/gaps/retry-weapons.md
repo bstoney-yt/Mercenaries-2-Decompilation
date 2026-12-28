@@ -31,7 +31,10 @@ now empty. The second and third tries then began with one clip of 30 rounds
   the first gun was given.
 - **Ours, now:** the list follows what the game says she carries, each tick.
   A loadout may give a gun and a launcher. A weapon taken from her and handed
-  back keeps its reserve (PmcCon031 to PmcCon034 do this). A save writes each
+  back keeps its reserve. The shooting ranges do this (Recovered, from the
+  scripts 3330ba97, 49331bd0, 333537c5 and 2923dee6 for PmcCon031 to
+  PmcCon034: each notes her weapons, drops them, and hands the same ones back
+  when it completes or is cancelled). A save writes each
   weapon's template by its name, so it is the same weapon in the next session
   and in an older build (see "Saves" below).
 
@@ -44,6 +47,9 @@ now empty. The second and third tries then began with one clip of 30 rounds
   full.
 - **Invented:** the numbers of the template guids, and that a save writes a
   template by its name.
+- **Invented:** a weapon with infinite ammunition has a reserve of 999, which
+  stays while she fires. The 360 puts her on a list instead (0x823305F0).
+- **Invented:** the copies and kept files of saves (see "Saves" below).
 - **Invented:** grenades are always in her list, with 0 if she has none, as
   the port always lets her take grenades up. After a loadout that names none
   (a launcher alone) scripts see one she was not given.
@@ -94,22 +100,46 @@ number meant whatever was used at that point of that session.
   0x30100000, so none is ever another template. The save has nothing that says
   which weapon an old number was, so it is not converted. She has the carbine
   alone, with one clip, as with an empty list. The rest of the save loads and is
-  written again unchanged.
+  written again unchanged. The old file, numbers and all, is kept before the
+  slot is first saved over (below).
 
 ### A save of this build in the older build
 
 - The save writes `Pg.GetGuidByName( "Carbine" )` where the 360, and the older
   build, write `Sys.StringToGuid( '0x...' )`. Reading the text runs it, and the
   older build has that call, so it finds the weapon by name under its own number.
-- Run on bf71552c with stand-in scripts: all three weapons were found with their
+- Run by hand on bf71552c with stand-in scripts (that run is not in the
+  repository; the test there imitates its numbering): all three weapons were found with their
   reserves, and the rest was written again unchanged. In play that build still
   gives only the first gun and what she throws (its own fault, above).
 - With numbers of the kind PR 1846 wrote in place of names, the same run found
   no weapon and wrote an empty list over them. That is why names are written.
-- **What stays:** once the older build saves over the slot, the weapons are
-  again its own numbers. Back in this build they are lost, and she has the
-  carbine alone. Nothing else is affected.
+- Once the older build saves over the slot, the weapons are again its own
+  numbers, and this build gives the carbine alone from that file. Nothing else
+  in it is affected. The save with her weapons is not lost: see next.
 - The launcher's Stats page reads the new text with the parser it already had.
+
+### No save is lost to the other build
+
+**Invented**; the 360 has one build and no such files.
+
+- Each save is written twice: `m2-alpha-save<n>.sav` and
+  `m2-alpha-save<n>.copy.sav`. bf71552c writes and deletes only a slot's
+  `.sav`, `.toml` and `.world.toml` (its `save.rs`, `main.rs` and the
+  launcher's `saves.rs`), so the copy outlives what it does to the slot.
+- Before saving over a slot whose record is not the same as its copy, or has
+  none, this build keeps the record and the copy as
+  `m2-alpha-save<n>.kept<k>.sav`, and an old TOML save as `.kept<k>.toml`. If
+  that fails, it does not save. Kept files are never written again or deleted.
+- So an old save stays as it was, and so does the last save with her weapons
+  by name that the older build wrote over. The autosave is treated the same.
+- **To get one back:** copy the `.kept<k>.sav` (or the `.copy.sav`) to the name
+  of a free slot, such as `m2-alpha-save9.sav`. The menus do not list them.
+- **What stays:** play on in the older build and the newest save has no
+  weapons this build can read; the kept one has them, from before that play.
+  Deleting a slot leaves its copy and kept files. The next save in an emptied
+  slot replaces the copy, not the kept ones. Each change of build adds up to
+  two files of 13 KB a slot.
 
 ### An empty list: no more than the carbine
 
@@ -124,7 +154,9 @@ number meant whatever was used at that point of that session.
 ### Not compared
 
 The scripts were read, not run: the port cannot open the Xbox 360 archives. No
-real save was opened. The tests' saves and scripts are stand-ins.
+real save was opened. The tests' saves and scripts are stand-ins: they show
+that the save's text comes through whole, not what the game's own modules do
+with it.
 
 ## The deaths themselves
 

@@ -2963,8 +2963,9 @@ impl ScriptWorld {
     /// the engine's own list (Recovered: 0x82325EA0, store 0x83656B58).
     ///
     /// Not while a change of the scripts' is still on its way to the game.
-    /// A designator is the scripts' own to give and take, and a reserve
-    /// that doesn't run out ([`INFINITE_RESERVE`]) stays.
+    /// A designator is the scripts' own to give and take. Invented: a
+    /// reserve at [`INFINITE_RESERVE`], the port's stand-in for the 360's
+    /// infinite-ammo list (0x823305f0), stays at it whatever the game says.
     pub fn carries(&mut self, who: u32, held: &[(String, u32)]) {
         let under_way = self.commands.iter().any(|c| match c {
             Command::Loadout { who: w, .. }
@@ -10029,8 +10030,9 @@ mod tests {
         assert!((FIRST_NAMED_TEMPLATE..FIRST_SPAWNED).contains(&g));
     }
 
-    /// The build before this one (bf71552c) loads a save written with it:
-    /// the weapons are saved by name, which it looks up, so its own
+    /// The build before this one (bf71552c) loads a save written with it.
+    /// That build is imitated here only in how it numbers templates; the
+    /// rest is this build's code. The weapons are saved by name, which it looks up, so its own
     /// numbers, counted in the order of first use, don't matter. The
     /// number alone would have found nothing there.
     #[test]

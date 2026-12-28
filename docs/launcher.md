@@ -148,8 +148,10 @@ The launcher reads the files `m2-alpha` writes (`m2-alpha-autosave.sav`,
 record (`m2-game/src/save_record.rs`): the time played, cash, fuel, last
 contract, percent done, character and time stamp the 360's save list
 shows, and the scripts' save data, and nothing else: like the 360, a save
-holds no place, health, weapons, vehicles or dead (loading puts her back
-at the scripts' start). A stale `.world.toml` left by earlier builds is
+holds no place, vehicles or dead (loading puts her back at the scripts'
+start); the scripts' data keeps her weapons. The `.copy.sav` and
+`.kept<k>.sav` files beside them, which guard saves shared with an older
+build (`m2-alpha/src/save.rs`), are not listed, copied or deleted. A stale `.world.toml` left by earlier builds is
 not copied and is deleted with its slot. Old `.toml` saves still list,
 without play time, contract or percent.
 

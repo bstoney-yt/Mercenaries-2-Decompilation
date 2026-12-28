@@ -28,12 +28,23 @@
 //! - The owner's id ([`m2_game::save_record::OWNER`]).
 //! - The options block is written at its defaults: the port keeps the
 //!   player's options in its own settings file.
+//! - The files beside a record. Each save is written twice, the second time
+//!   as `m2-alpha-save<n>.copy.sav` ([`COPY_EXT`]), which builds up to
+//!   bf71552c neither write nor delete. If a slot's record isn't the same as
+//!   its copy, this build did not write it: before saving over it, the record
+//!   and the copy are both kept as `m2-alpha-save<n>.kept<k>.sav`, and so is
+//!   an old TOML save. Kept files are never written again or deleted. An
+//!   older build saves her weapons as numbers nothing can read back
+//!   (docs/fidelity/gaps/retry-weapons.md), so what it writes over, and what
+//!   is written over it, would be lost without them. The save screens don't
+//!   list either; renamed to a free slot's name, one loads.
 //!
 //! Saves of the port's older formats are still read for what the 360's
 //! record carries (hero, cash, fuel, the scripts' save text): its own
 //! TOML saves (`m2-alpha-save<n>.toml`), whose world part is ignored, and
 //! the `.world.toml` that #781-#783 wrote beside each record, which is
-//! never read. Saving over a slot removes both.
+//! never read. Saving over a slot removes both, the TOML save once it is
+//! kept as above.
 
 use std::path::{Path, PathBuf};
 
@@ -53,6 +64,8 @@ pub const LEGACY_EXT: &str = "toml";
 /// The world file #781-#783 wrote beside each record: never read now,
 /// removed when the slot is saved over.
 pub const STALE_WORLD_EXT: &str = "world.toml";
+/// The extension of the second file of each save (invented, see the module).
+pub const COPY_EXT: &str = "copy.sav";
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SaveGame {
@@ -227,17 +240,26 @@ impl SaveGame {
         })
     }
 
-    /// Writes the record for `path`, stamped now; an old TOML save or a
-    /// stale world file in that slot goes, the record taking its place.
+    /// Writes the record for `path`, stamped now, and its copy. What is in
+    /// the slot and isn't this build's own is kept first ([`keep_others`]);
+    /// if that fails nothing is written. An old TOML save or a stale world
+    /// file in that slot then goes, the record taking its place.
     pub fn write(&self, path: &Path) -> anyhow::Result<()> {
         let record = record_path(path);
         let bytes = self.to_record(now_secs())?;
-        std::fs::write(&record, bytes).with_context(|| format!("writing {}", record.display()))?;
+        keep_others(&record)?;
+        std::fs::write(&record, &bytes).with_context(|| format!("writing {}", record.display()))?;
         for ext in [LEGACY_EXT, STALE_WORLD_EXT] {
             let old = record.with_extension(ext);
             if old.is_file() {
                 let _ = std::fs::remove_file(old);
             }
+        }
+        // The save itself is written: without its copy the next one over it
+        // keeps more than it has to, and loses nothing.
+        let copy = record.with_extension(COPY_EXT);
+        if let Err(e) = std::fs::write(&copy, &bytes) {
+            eprintln!("could not write the save's copy {}: {e}", copy.display());
         }
         Ok(())
     }
@@ -253,6 +275,41 @@ impl SaveGame {
         let bytes = std::fs::read(&file).with_context(|| format!("reading {}", file.display()))?;
         Self::from_record(&bytes).with_context(|| format!("reading {}", file.display()))
     }
+}
+
+/// Keeps what saving over `record` would lose: the record there and its
+/// copy if the two differ (another build wrote the record), and an old TOML
+/// save.
+fn keep_others(record: &Path) -> anyhow::Result<()> {
+    let read =
+        |p: &Path| std::fs::read(p).with_context(|| format!("reading {} to keep it", p.display()));
+    let copy = record.with_extension(COPY_EXT);
+    if record.is_file() {
+        let there = read(record)?;
+        if !copy.is_file() {
+            keep(record, record, EXT)?;
+        } else if read(&copy)? != there {
+            keep(record, record, EXT)?;
+            keep(&copy, record, EXT)?;
+        }
+    }
+    let legacy = record.with_extension(LEGACY_EXT);
+    if legacy.is_file() {
+        keep(&legacy, record, LEGACY_EXT)?;
+    }
+    Ok(())
+}
+
+/// Copies `file` to `record`'s first free `kept<k>` name.
+fn keep(file: &Path, record: &Path, ext: &str) -> anyhow::Result<()> {
+    let to = (1..)
+        .map(|k| record.with_extension(format!("kept{k}.{ext}")))
+        .find(|p| !p.exists())
+        .expect("a free number");
+    std::fs::copy(file, &to)
+        .with_context(|| format!("keeping {} as {}", file.display(), to.display()))?;
+    eprintln!("save: {} kept as {}", file.display(), to.display());
+    Ok(())
 }
 
 /// Whether `path` names an old TOML save (not a stale world file).
@@ -386,8 +443,16 @@ stock = [["clusterbomb", 2]]
         read.write(&slot).unwrap();
         assert!(!d.join("m2-alpha-save3.toml").exists());
         assert!(!d.join("m2-alpha-save3.world.toml").exists());
-        let files: Vec<_> = std::fs::read_dir(&d).unwrap().collect();
-        assert_eq!(files.len(), 1, "only the record");
+        assert_eq!(
+            names(&d),
+            [
+                "m2-alpha-save3.copy.sav",
+                "m2-alpha-save3.kept1.toml",
+                "m2-alpha-save3.sav"
+            ]
+        );
+        let kept = std::fs::read_to_string(d.join("m2-alpha-save3.kept1.toml")).unwrap();
+        assert_eq!(kept, OLD);
         let again = SaveGame::read(&slot).unwrap();
         assert_eq!(again.scripts, read.scripts);
         assert_eq!(again.hero, read.hero);
@@ -397,6 +462,97 @@ stock = [["clusterbomb", 2]]
             SaveGame::read(&d.join("m2-alpha-save3.toml")).unwrap(),
             again
         );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The files in `d`, by name.
+    fn names(d: &Path) -> Vec<String> {
+        let mut all: Vec<_> = std::fs::read_dir(d)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        all.sort();
+        all
+    }
+
+    fn with_weapon(weapon: &str) -> SaveGame {
+        SaveGame {
+            scripts: Some(format!("{{[\"tEquipment\"]={{{{{weapon},2,}},}},}}")),
+            ..save()
+        }
+    }
+
+    /// Saves over `slot` as builds up to bf71552c do: the record, then the
+    /// slot's TOML and world files deleted, and no other file touched.
+    fn older_build_writes(s: &SaveGame, slot: &Path) {
+        std::fs::write(slot, s.to_record(7).unwrap()).unwrap();
+        for ext in [LEGACY_EXT, STALE_WORLD_EXT] {
+            let _ = std::fs::remove_file(slot.with_extension(ext));
+        }
+    }
+
+    /// The older build loads a save with her weapons by name and saves over
+    /// it with its own numbers; this build then saves over that. Neither
+    /// file is lost, and the one with her weapons loads from a free slot.
+    #[test]
+    fn a_save_an_older_build_wrote_over_is_kept() {
+        let d = dir("older");
+        let slot = d.join("m2-alpha-save3.sav");
+        let named = with_weapon("Pg.GetGuidByName( \"RPG\" )");
+        let numbered = with_weapon("Sys.StringToGuid( '0x30000001' )");
+        named.write(&slot).unwrap();
+        let first = std::fs::read(&slot).unwrap();
+        older_build_writes(&numbered, &slot);
+        let second = std::fs::read(&slot).unwrap();
+        assert_eq!(
+            std::fs::read(d.join("m2-alpha-save3.copy.sav")).unwrap(),
+            first
+        );
+        for _ in 0..3 {
+            save().write(&slot).unwrap();
+        }
+        let kept = |k: u32| d.join(format!("m2-alpha-save3.kept{k}.sav"));
+        assert_eq!(std::fs::read(kept(1)).unwrap(), second);
+        assert_eq!(std::fs::read(kept(2)).unwrap(), first);
+        assert!(
+            !kept(3).exists(),
+            "its own saves are not kept: {:?}",
+            names(&d)
+        );
+        // And again: what was kept is never written over.
+        older_build_writes(&numbered, &slot);
+        save().write(&slot).unwrap();
+        assert_eq!(std::fs::read(kept(1)).unwrap(), second);
+        assert_eq!(std::fs::read(kept(2)).unwrap(), first);
+        assert!(kept(3).exists() && kept(4).exists());
+
+        let free = d.join("m2-alpha-save4.sav");
+        std::fs::copy(kept(2), &free).unwrap();
+        assert_eq!(SaveGame::read(&free).unwrap().scripts, named.scripts);
+        assert_eq!(SaveGame::read(&kept(2)).unwrap().scripts, named.scripts);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The first save over one from before the copies keeps it, old weapon
+    /// numbers and all; if it can't be kept, it is not written over.
+    #[test]
+    fn an_old_save_is_kept_before_it_is_written_over() {
+        let d = dir("first");
+        let slot = d.join("m2-alpha-autosave.sav");
+        older_build_writes(&with_weapon("Sys.StringToGuid( '0x30000001' )"), &slot);
+        let old = std::fs::read(&slot).unwrap();
+        // A file name too long to be made: keeping fails.
+        let long = d.join(format!("{}.sav", "s".repeat(248)));
+        if std::fs::write(&long, &old).is_ok() {
+            assert!(save().write(&long).is_err());
+            assert_eq!(std::fs::read(&long).unwrap(), old);
+        }
+        save().write(&slot).unwrap();
+        assert_eq!(
+            std::fs::read(d.join("m2-alpha-autosave.kept1.sav")).unwrap(),
+            old
+        );
+        assert_ne!(std::fs::read(&slot).unwrap(), old);
         let _ = std::fs::remove_dir_all(&d);
     }
 
