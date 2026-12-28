@@ -745,6 +745,7 @@ pub fn keep_up(game: &mut Game, toggles: Toggles) {
         c.hp = c.max_hp;
         c.down = 0.0;
     }
+    c.endless_ammo = toggles.ammo;
     if toggles.ammo {
         c.rifle_rounds.clip = c.rifle.clip;
         c.rifle_rounds.stored = c.rifle_rounds.stored.max(c.rifle.spare);
@@ -785,6 +786,24 @@ pub fn nearest(from: Vec3, markers: impl IntoIterator<Item = Vec3>) -> Option<Ve
 mod tests {
     use super::*;
     use m2_engine::world::TemplateInfo;
+
+    // The cheat makes her ammunition endless for a vehicle's weapons too,
+    // and turned off it no longer is (0x823305F0, 0x8227F600).
+    #[test]
+    fn infinite_ammo_reaches_a_vehicles_weapons_while_it_is_on() {
+        let mut backend = m2_render::NullBackend::new();
+        let scene = crate::scene::Scene::new(&mut backend).unwrap();
+        let camera = crate::camera::FlyCamera::looking_at(Vec3::ZERO, Vec3::Z);
+        let mut game = Game::new(scene, camera);
+        for ammo in [true, false] {
+            let toggles = Toggles {
+                ammo,
+                ..Toggles::default()
+            };
+            keep_up(&mut game, toggles);
+            assert_eq!(game.combat.endless_ammo, ammo);
+        }
+    }
 
     fn info(model: Option<u32>, vehicle: Option<VehicleKind>) -> TemplateInfo {
         TemplateInfo {

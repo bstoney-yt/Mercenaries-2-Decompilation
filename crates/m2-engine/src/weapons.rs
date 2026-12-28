@@ -1517,18 +1517,18 @@ pub fn machine_gun(armed: &[Mounted]) -> MachineGun<'_> {
 }
 
 /// Whether the player's shots from mounted weapon `w` come out of its
-/// clip, so that it runs dry and the HUD counts it down: a bullet gun
-/// ([`Flight::Round`]) with an `iClipSize` (the AMX-30's `Mounted Heavy
-/// MG (Tank) (VZ)`: 300, no reserve).
+/// clip, so that it runs dry and the HUD counts it down: any with an
+/// `iClipSize`, launchers and missiles as well as guns (the AMX-30's
+/// `Mounted Heavy MG (Tank) (VZ)`: 300, no reserve).
 ///
-/// From the 360 code: hand and vehicle guns share one shot loop
+/// From the 360 code: every hand and vehicle weapon shares one shot loop
 /// (`Gun_ShotLoop` 0x82283A10), which takes one round from the weapon's
-/// clip a shot and fires only while one is left. Kept to bullet guns as
-/// [`machine_gun`] is: the launchers' and missiles' clips (one missile a
-/// pod, no reserve) must refill somehow on the 360, which is not decoded,
-/// so they still fire without end (see `docs/fidelity/GAPS.md`).
+/// clip a shot and fires only while one is left. A mounted one starts with
+/// no spare clip (0x823F8D90), so in the player's hands it stays empty
+/// until something refills it (0x82285AF8: an ammunition pickup taken by
+/// the vehicle, `docs/fidelity/gaps/vehicle-launcher-ammo.md`).
 pub fn counts_rounds(w: &WeaponSpec) -> bool {
-    w.flight() == Flight::Round && w.clip > 0
+    w.clip > 0
 }
 
 /// The weapon models a vehicle armed with `armed` carries at its
@@ -2444,10 +2444,10 @@ mod tests {
         assert_eq!(machine_gun(&[]), MachineGun::StandIn);
     }
 
-    // The AMX-30's cupola gun: a bullet gun with a 300-round clip counts
-    // its rounds; a missile pod, a cannon and a gun without a clip don't.
+    // Every mounted weapon with a clip counts its rounds (0x82283A10): the
+    // AMX-30's cupola gun, a missile pod, a cannon; one without doesn't.
     #[test]
-    fn her_mounted_bullet_guns_with_a_clip_count_their_rounds() {
+    fn her_mounted_weapons_with_a_clip_count_their_rounds() {
         let mut mg = mount(1, ammo(6.0, 3.0, (15.0, 50.0)), false).weapon;
         mg.clip = 300;
         assert!(counts_rounds(&mg));
@@ -2457,7 +2457,7 @@ mod tests {
         };
         assert!(!counts_rounds(&endless));
         let missile = mount(3, ammo(100.0, 100.0, (0.0, 0.0)), true).weapon;
-        assert!(!counts_rounds(&missile));
+        assert!(counts_rounds(&missile));
         let shell = Ammo {
             blast: Some(Blast {
                 template: 9,
@@ -2471,7 +2471,7 @@ mod tests {
             }),
             ..ammo(40.0, 40.0, (0.0, 0.0))
         };
-        assert!(!counts_rounds(&mount(2, shell, false).weapon));
+        assert!(counts_rounds(&mount(2, shell, false).weapon));
     }
 
     // A weapon with a model is drawn at each hardpoint node it fires from,

@@ -2133,8 +2133,9 @@ pub struct ParkedVehicle {
     /// Rounds its machine gun has fired.
     pub mg_fired: u32,
     /// Rounds her own fire has taken from each of its other mounted
-    /// guns' clips ([`Self::take_round`]): weapon template, rounds.
-    pub mount_fired: Vec<(u32, u32)>,
+    /// guns' clips ([`Self::take_round`]): weapon template, the nodes it
+    /// fires from, rounds.
+    pub mount_fired: Vec<(u32, Vec<Option<usize>>, u32)>,
     /// Damage it has taken, of its [`most_health`](Self::most_health).
     pub damage: f32,
     /// Damage taken since its AI driver last read it, as a share of its
@@ -2610,48 +2611,70 @@ impl ParkedVehicle {
         }
     }
 
-    /// The rounds left in mounted weapon `w`'s clip, if her shots from it
-    /// are counted ([`m2_engine::weapons::counts_rounds`]). The gun the
-    /// driver's switch fires beside a tank's cannon is one weapon with one
-    /// clip whichever seat fires it (on the 360 it is one linked object),
-    /// so it shares [`Self::machine_gun`]'s count.
-    pub fn rounds_of(&self, w: &m2_engine::weapons::WeaponSpec) -> Option<u32> {
+    /// The rounds left in mounted weapon `m`: of the clips of every
+    /// hardpoint it fires from ([`m2_engine::weapons::AiClip::size`]), as
+    /// each is a weapon object of its own on the 360 and the HUD adds them
+    /// up (0x8234D030). `None` for one without a clip
+    /// ([`m2_engine::weapons::counts_rounds`]). The gun the driver's switch
+    /// fires beside a tank's cannon is one weapon with one clip whichever
+    /// seat fires it (on the 360 it is one linked object), so it shares
+    /// [`Self::machine_gun`]'s count.
+    pub fn rounds_of(&self, m: &m2_engine::weapons::Mounted) -> Option<u32> {
+        let w = &m.weapon;
         if !m2_engine::weapons::counts_rounds(w) {
             return None;
         }
-        let fired = match self.machine_gun() {
-            Some((mg, _)) if mg.template == w.template => self.mg_fired,
-            _ => self
-                .mount_fired
-                .iter()
-                .find(|(t, _)| *t == w.template)
-                .map_or(0, |(_, n)| *n),
-        };
-        Some(w.clip.saturating_sub(fired))
+        if let Some((mg, left)) = self.machine_gun()
+            && mg.template == w.template
+        {
+            return Some(left);
+        }
+        let fired = (self.mount_fired.iter())
+            .find(|(t, nodes, _)| *t == w.template && *nodes == m.nodes)
+            .map_or(0, |(_, _, n)| *n);
+        Some(m2_engine::weapons::AiClip::size(m).saturating_sub(fired))
     }
 
-    /// Takes one round from mounted weapon `w`'s clip for a shot of hers:
-    /// false when it has none left (it doesn't fire). A weapon whose
-    /// rounds aren't counted always fires.
+    /// Takes one round from mounted weapon `m` for a shot of hers: false
+    /// when it has none left (it doesn't fire). A weapon whose rounds
+    /// aren't counted always fires.
     ///
     /// From the 360 code: `Gun_ShotLoop` (0x82283A10) fires only while
-    /// the clip holds a round and takes one a shot, for vehicle guns as
-    /// for hers.
-    pub fn take_round(&mut self, w: &m2_engine::weapons::WeaponSpec) -> bool {
-        match self.rounds_of(w) {
-            None => true,
-            Some(0) => false,
-            Some(_) => {
-                match self.machine_gun() {
-                    Some((mg, _)) if mg.template == w.template => self.mg_fired += 1,
-                    _ => match self.mount_fired.iter_mut().find(|(t, _)| *t == w.template) {
-                        Some((_, n)) => *n += 1,
-                        None => self.mount_fired.push((w.template, 1)),
-                    },
-                }
-                true
-            }
+    /// the clip holds a round and takes one a shot, for vehicle guns and
+    /// launchers as for hers.
+    pub fn take_round(&mut self, m: &m2_engine::weapons::Mounted) -> bool {
+        match self.rounds_of(m) {
+            None => return true,
+            Some(0) => return false,
+            Some(_) => {}
         }
+        let template = m.weapon.template;
+        if (self.machine_gun()).is_some_and(|(mg, _)| mg.template == template) {
+            self.mg_fired += 1;
+        } else if let Some((_, _, n)) =
+            (self.mount_fired.iter_mut()).find(|(t, nodes, _)| *t == template && *nodes == m.nodes)
+        {
+            *n += 1;
+        } else {
+            self.mount_fired.push((template, m.nodes.clone(), 1));
+        }
+        true
+    }
+
+    /// Reloads mounted weapon `m`, every hardpoint of it: only for a user
+    /// whose ammunition is endless.
+    ///
+    /// From the 360 code: a mounted weapon starts with a full clip and no
+    /// spare one (0x823F8D90), so a pull on an empty one reloads it, at
+    /// once and with those coupled to it (0x822853F8), only if its
+    /// `MaxAmmoReserve` is -1 or its user is in the endless set 0x83657F28
+    /// (0x8227F600). From samples: no vehicle's weapon has the -1.
+    pub fn reload_mount(&mut self, m: &m2_engine::weapons::Mounted) {
+        let template = m.weapon.template;
+        if (self.machine_gun()).is_some_and(|(mg, _)| mg.template == template) {
+            self.mg_fired = 0;
+        }
+        (self.mount_fired).retain(|(t, nodes, _)| *t != template || *nodes != m.nodes);
     }
 
     /// An ammunition pickup's rearm: every gun of the vehicle full again,
@@ -2696,7 +2719,7 @@ impl ParkedVehicle {
             return None;
         }
         let m = self.seat_mount(seat, switch)?;
-        Some((&m.weapon, self.rounds_of(&m.weapon)?))
+        Some((&m.weapon, self.rounds_of(m)?))
     }
 
     /// The weapon armed seat `seat` fires with the switch at `switch`,
@@ -3091,6 +3114,7 @@ impl Scene {
                 + vec(&v.aims)
                 + v.fake_wheels.as_ref().map_or(0, vec)
                 + vec(&v.mount_fired)
+                + v.mount_fired.iter().map(|(_, n, _)| vec(n)).sum::<u64>()
                 + vec(&v.loose)
                 + v.loose.iter().map(|l| vec(&l.hidden)).sum::<u64>();
         }
