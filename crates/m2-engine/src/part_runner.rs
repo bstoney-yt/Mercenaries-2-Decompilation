@@ -74,6 +74,9 @@ pub struct Runner {
     /// The parts sent off since last asked: (the part's node, the other
     /// node it is made at).
     sent: Vec<(u16, Option<u16>, u32)>,
+    /// The damage its states sent its parts since last asked: (share of
+    /// the part's most health, the part's node name hash).
+    hurts: Vec<(f32, u32)>,
     /// The template keys a `CreateObject` can make something of
     /// ([`Runner::with_keys`]); `None`: every key.
     keys: Option<Keys>,
@@ -147,6 +150,7 @@ impl Runner {
             seed: seed | 1,
             changes: Vec::new(),
             sent: Vec::new(),
+            hurts: Vec::new(),
             keys: None,
         }
     }
@@ -228,6 +232,10 @@ impl Runner {
             sent_off: machine.sent_off,
         });
         let acts = machine.acts.get(k).cloned().unwrap_or_default();
+        if !machine.sent_off {
+            let shares = acts.sends.iter().map(|&(s, to)| (s.clamp(0.0, 1.0), to));
+            self.hurts.extend(shares);
+        }
         for &(to, node) in &acts.sets {
             if let Some(other) = self.by_node(node) {
                 self.enter(other, to, depth + 1);
@@ -274,6 +282,17 @@ impl Runner {
     /// the template key).
     pub fn take_sent(&mut self) -> Vec<(u16, Option<u16>, u32)> {
         std::mem::take(&mut self.sent)
+    }
+
+    /// The damage the states entered since the last call sent the object's
+    /// parts (`SendDamage`): (share of the part's most health, 0 to 1, the
+    /// part's node name hash). From the 360 code: the verb's handler
+    /// (0x8222F748) keeps the share to 0..1 and goes through the script
+    /// native's own routine (0x8222F7C0, [`crate::node_health`]). Its
+    /// holder deals it: the parts' health isn't the machines'. (What a
+    /// part sent off as its own object sends is left out.)
+    pub fn take_hurts(&mut self) -> Vec<(f32, u32)> {
+        std::mem::take(&mut self.hurts)
     }
 
     /// The changes since the last call, in order.
@@ -379,6 +398,49 @@ mod tests {
             machines: vec![crown, trunk],
             ..Default::default()
         }
+    }
+
+    /// A slice struck down collapses, and a while on its next state sends
+    /// its neighbour all the damage it can take (the share kept to 1).
+    #[test]
+    fn a_falling_slice_sends_its_neighbour_damage_once_it_is_due() {
+        let slice = machine(
+            1,
+            vec![
+                (
+                    PRISTINE,
+                    StateActs {
+                        on: vec![(DESTROY_MSG, COLLAPSE_FIRE)],
+                        ..Default::default()
+                    },
+                ),
+                (
+                    COLLAPSE_FIRE,
+                    StateActs {
+                        delayed: vec![(WAITING, 1, 0.75, 1.5)],
+                        ..Default::default()
+                    },
+                ),
+                (
+                    WAITING,
+                    StateActs {
+                        sends: vec![(3.0, SLICE00)],
+                        ..Default::default()
+                    },
+                ),
+            ],
+        );
+        let states = PartStates {
+            machines: vec![slice],
+            ..Default::default()
+        };
+        let mut r = Runner::new(&states, name, 7);
+        assert!(r.deliver_named(TRUNK, DESTROY_MSG));
+        r.advance(0.7);
+        assert_eq!(r.take_hurts(), []);
+        r.advance(0.9);
+        assert_eq!(r.take_hurts(), [(1.0, SLICE00)]);
+        assert_eq!(r.take_hurts(), []);
     }
 
     const SLICE00: u32 = 0x4a59_4fe9;

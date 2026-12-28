@@ -259,8 +259,14 @@ pub struct Props {
     /// destroyed by the scripts): their runners are kept for the parts'
     /// states, settled or not ([`send_part`](Self::send_part)).
     kept_runners: HashSet<u32>,
+    /// The damage those parts' states sent the object's other parts since
+    /// [`take_part_hurts`](Self::take_part_hurts): (entity, share of the
+    /// part's most health, the part's node name hash).
+    part_hurts: Vec<(u32, f32, u32)>,
     /// Their changes since last asked: (entity, change).
     part_changes: Vec<(u32, m2_engine::part_runner::Change)>,
+    /// Those taken down since [`take_taken_down`](Self::take_taken_down).
+    taken_down: HashSet<u32>,
     /// The step [`apply_states`](Self::apply_states) is on (one a call,
     /// a game step).
     steps: u32,
@@ -1104,13 +1110,23 @@ impl Props {
     }
 
     /// Takes down those of `entities` that are shown (their loose pieces
-    /// too).
+    /// too), with the state machines of their parts and all those had under
+    /// way: shown again, one stands as new. From the 360 code: an object
+    /// placed has its part machines made for it (0x8222D850).
     pub fn hide(&mut self, physics: &mut Physics, entities: impl IntoIterator<Item = u32>) {
         for e in entities {
             self.as_body.remove(&e);
             if self.shown.remove(&e).is_some() {
                 physics.remove_static(StaticKey::Entity(e));
                 self.changed();
+            }
+            self.taken_down.insert(e);
+            if self.part_runners.remove(&e).is_some() | self.kept_runners.remove(&e) {
+                self.part_hurts.retain(|h| h.0 != e);
+                self.part_changes.retain(|c| c.0 != e);
+                self.due_states.retain(|d| d.0 != e);
+                self.due_fx.retain(|d| d.0 != e);
+                self.due_sent.retain(|d| d.0 != e);
             }
             self.parts_down.remove(&e);
             self.swings.remove(&e);
@@ -1270,6 +1286,51 @@ impl Props {
                 skeleton: None,
             }),
         );
+    }
+
+    /// Tests: `entity` shown at `at` as one of `template`, its model of
+    /// `parts` with their state machines.
+    #[cfg(test)]
+    pub(crate) fn show_parts_for_test(
+        &mut self,
+        entity: u32,
+        at: Vec3,
+        template: u32,
+        parts: m2_engine::ModelParts,
+        states: (m2_assets::model::PartStates, Vec<u32>),
+    ) {
+        self.show_for_test(entity, at);
+        let Some(p) = self.shown.get_mut(&entity) else {
+            return;
+        };
+        p.template = template;
+        if let Some(Some(m)) = self.models.get_mut(&p.model) {
+            let boxes = (0..parts.count()).filter_map(|k| parts.part_box(k));
+            m.gpu.bounds = boxes
+                .reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))
+                .unwrap_or_default();
+            m.gpu.parts = Some(Arc::new(parts));
+            m.gpu.part_states = Some(Arc::new(states));
+        }
+    }
+
+    /// Tests: `entity` taken down and put up again as it was placed, as
+    /// its layer read afresh does ([`hide`](Self::hide),
+    /// [`show`](Self::show)).
+    #[cfg(test)]
+    pub(crate) fn reload_for_test(&mut self, physics: &mut Physics, db: &Templates, entity: u32) {
+        let p = &self.shown[&entity];
+        let o = ObjectPlacement {
+            entity,
+            model: p.model,
+            position: p.position,
+            rotation: p.rotation,
+            named: p.named,
+            fade: None,
+            template: p.template,
+        };
+        self.hide(physics, [entity]);
+        assert!(self.put_up(db, &o, false));
     }
 
     /// Tests: `entity` shown at `at` as a box 1 m across of 100 kg that
@@ -3977,8 +4038,13 @@ impl Props {
             self.due_sent
                 .extend(r.take_sent().into_iter().map(|(n, at, k)| (*e, n, at, k)));
             let changes = r.take_changes();
-            if !changes.is_empty() && self.kept_runners.contains(e) {
-                self.due_states.push((*e, self.steps));
+            let hurts = r.take_hurts();
+            if self.kept_runners.contains(e) {
+                self.part_hurts
+                    .extend(hurts.into_iter().map(|(s, n)| (*e, s, n)));
+                if !changes.is_empty() {
+                    self.due_states.push((*e, self.steps));
+                }
             }
             self.part_changes
                 .extend(changes.into_iter().map(|c| (*e, c)));
@@ -4115,6 +4181,9 @@ impl Props {
             return Vec::new();
         };
         r.deliver_named(machine, message);
+        let hurts = r.take_hurts();
+        self.part_hurts
+            .extend(hurts.into_iter().map(|(s, n)| (entity, s, n)));
         self.due_sent.extend(
             r.take_sent()
                 .into_iter()
@@ -4130,6 +4199,25 @@ impl Props {
             );
         }
         changes
+    }
+
+    /// The damage the parts' states sent their object's other parts since
+    /// last asked (`SendDamage`, [`m2_engine::part_runner::Runner::take_hurts`]):
+    /// (entity, share of the part's most health, the part's node name
+    /// hash). A building's slice coming down takes its neighbours with it.
+    pub fn take_part_hurts(&mut self) -> Vec<(u32, f32, u32)> {
+        std::mem::take(&mut self.part_hurts)
+    }
+
+    /// The props taken down ([`hide`](Self::hide)) since last asked, shown
+    /// again or not: what they had been worn down by went with them.
+    pub fn take_taken_down(&mut self) -> HashSet<u32> {
+        std::mem::take(&mut self.taken_down)
+    }
+
+    /// Whether `entity` was taken down since that was last asked.
+    pub fn was_taken_down(&self, entity: u32) -> bool {
+        self.taken_down.contains(&entity)
     }
 
     /// Whether `entity`'s parts take messages one at a time
