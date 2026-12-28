@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::BufReader;
 use std::sync::Arc;
-use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
+use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
@@ -1981,7 +1981,7 @@ pub struct Scene {
     pub catalogue: Option<Catalogue>,
     pub install: Option<Install>,
     /// Vehicles loaded on request ([`Scene::load_vehicle`]).
-    requests: (Sender<Loaded>, Receiver<Loaded>),
+    requests: crate::requests::Requests<Loaded>,
     /// Sleeping vehicles whose model is being read again
     /// ([`Scene::hibernate_vehicles`]), by index.
     vehicle_wakes: HashMap<usize, Instant>,
@@ -3196,7 +3196,7 @@ impl Scene {
             vehicle_loads: None,
             catalogue: None,
             install: None,
-            requests: channel(),
+            requests: crate::requests::Requests::default(),
             vehicle_wakes: HashMap::new(),
             woken: Vec::new(),
             vehicle_sleep: Vec::new(),
@@ -3844,12 +3844,12 @@ impl Scene {
         let Some(install) = self.install.clone() else {
             return;
         };
-        let tx = self.requests.0.clone();
+        let tx = self.requests.ask();
         std::thread::spawn(move || {
             let result = (|| -> anyhow::Result<()> {
                 if m2_engine::osprey::is_osprey(hash) {
                     let (cpu, rest, rotors) = m2_engine::osprey::flight();
-                    let _ = tx.send(Loaded::Flight(hash, cpu, rest, rotors, None));
+                    tx.send(Loaded::Flight(hash, cpu, rest, rotors, None));
                     return Ok(());
                 }
                 let mut source = install.open_world()?;
@@ -3870,7 +3870,7 @@ impl Scene {
                     .map(|s| s.with_chassis(&model, &data.base))
                     .filter(|s| s.is_helicopter());
                 let cpu = CpuModel::build(hash, &model, 0);
-                let _ = tx.send(Loaded::Flight(hash, cpu, rest, rotors, spec));
+                tx.send(Loaded::Flight(hash, cpu, rest, rotors, spec));
                 Ok(())
             })();
             if let Err(e) = result {
@@ -3884,14 +3884,14 @@ impl Scene {
         let Some(install) = self.install.clone() else {
             return;
         };
-        let tx = self.requests.0.clone();
+        let tx = self.requests.ask();
         std::thread::spawn(move || {
             let result = (|| -> anyhow::Result<()> {
                 let mut source = install.open_world()?;
                 let data = source.model(hash)?;
                 let mut cpu = CpuModel::from_data(&data, 0)?;
                 cpu.decode_textures(&mut source, MODEL_TEXTURE_WIDTH);
-                let _ = tx.send(Loaded::Chunk(hash, cpu));
+                tx.send(Loaded::Chunk(hash, cpu));
                 Ok(())
             })();
             if let Err(e) = result {
@@ -3906,7 +3906,7 @@ impl Scene {
         let Some(install) = self.install.clone() else {
             return;
         };
-        let tx = self.requests.0.clone();
+        let tx = self.requests.ask();
         std::thread::spawn(move || {
             let result = (|| -> anyhow::Result<()> {
                 let mut source = install.open_world()?;
@@ -3920,7 +3920,7 @@ impl Scene {
                     .collect();
                 let mut cpu = CpuModel::from_data(&data, 0)?;
                 cpu.decode_textures(&mut source, MODEL_TEXTURE_WIDTH);
-                let _ = tx.send(Loaded::Marker(hash, cpu, nodes));
+                tx.send(Loaded::Marker(hash, cpu, nodes));
                 Ok(())
             })();
             if let Err(e) = result {
@@ -3935,7 +3935,7 @@ impl Scene {
         let Some(install) = self.install.clone() else {
             return;
         };
-        let tx = self.requests.0.clone();
+        let tx = self.requests.ask();
         std::thread::spawn(move || {
             let result = (|| -> anyhow::Result<()> {
                 let mut source = install.open_world()?;
@@ -3948,12 +3948,12 @@ impl Scene {
                     role: template.clone(),
                     soldier: false,
                 };
-                let _ = tx.send(Loaded::Person(person, cpu, skeleton, true));
+                tx.send(Loaded::Person(person, cpu, skeleton, true));
                 Ok(())
             })();
             if let Err(e) = result {
                 eprintln!("{template} ({model:08x}): {e:#}");
-                let _ = tx.send(Loaded::NoPerson(model, template));
+                tx.send(Loaded::NoPerson(model, template));
             }
         });
     }
@@ -3969,7 +3969,7 @@ impl Scene {
         let Some(install) = self.install.clone() else {
             return;
         };
-        let tx = self.requests.0.clone();
+        let tx = self.requests.ask();
         std::thread::spawn(move || {
             let result = (|| -> anyhow::Result<()> {
                 let mut source = install.open_world()?;
@@ -3977,7 +3977,7 @@ impl Scene {
                     // The cut Osprey has no model to read: it is built.
                     if m2_engine::osprey::is_osprey(e.model) {
                         let (spec, cpu) = m2_engine::osprey::vehicle(e);
-                        let _ = tx.send(make(spec, cpu));
+                        tx.send(make(spec, cpu));
                         return Ok(());
                     }
                     let data = source.model(e.model)?;
@@ -3987,7 +3987,7 @@ impl Scene {
                     {
                         let mut cpu = CpuModel::build(e.model, &model, 0);
                         cpu.decode_textures(&mut source, MODEL_TEXTURE_WIDTH);
-                        let _ = tx.send(make(spec, cpu));
+                        tx.send(make(spec, cpu));
                         return Ok(());
                     }
                 }
@@ -4005,7 +4005,7 @@ impl Scene {
         let Some(install) = self.install.clone() else {
             return;
         };
-        let tx = self.requests.0.clone();
+        let tx = self.requests.ask();
         std::thread::spawn(move || {
             let result = (|| -> anyhow::Result<()> {
                 let mut source = install.open_world()?;
@@ -4013,7 +4013,7 @@ impl Scene {
                 let model = data.parse()?;
                 let mut cpu = CpuModel::build(hash, &model, 0);
                 cpu.decode_textures_at(&mut source, MODEL_TEXTURE_WIDTH, level);
-                let _ = tx.send(Loaded::VehicleModel(index, cpu, level));
+                tx.send(Loaded::VehicleModel(index, cpu, level));
                 Ok(())
             })();
             if let Err(e) = result {
@@ -4159,16 +4159,20 @@ impl Scene {
         let viewer = self.player.as_ref().map_or(eye, |p| p.character.position);
         self.hibernate_vehicles(backend, viewer)?;
         split(0, &mut self.streamed);
-        // At most one model a frame from each: each uploads a model.
-        if let Some(rx) = &self.vehicle_loads {
-            match rx.try_recv() {
-                Ok(loaded) => self.take(backend, loaded)?,
-                Err(TryRecvError::Disconnected) => self.vehicle_loads = None,
-                Err(TryRecvError::Empty) => {}
+        // At most one model a tick from each, as each uploads a model: a
+        // tick, not a frame, so that they are in after the same game time
+        // at any frame rate.
+        for _ in 0..self.requests.due() {
+            if let Some(rx) = &self.vehicle_loads {
+                match rx.try_recv() {
+                    Ok(loaded) => self.take(backend, loaded)?,
+                    Err(TryRecvError::Disconnected) => self.vehicle_loads = None,
+                    Err(TryRecvError::Empty) => {}
+                }
             }
-        }
-        if let Ok(loaded) = self.requests.1.try_recv() {
-            self.take(backend, loaded)?;
+            if let Some(loaded) = self.requests.take() {
+                self.take(backend, loaded)?;
+            }
         }
         for (model, template) in std::mem::take(&mut self.people.wanted) {
             self.load_character(model, template);
@@ -4606,6 +4610,23 @@ impl Scene {
     /// Vehicles and people are still being found and decoded.
     pub fn vehicles_loading(&self) -> bool {
         self.vehicle_loads.is_some()
+    }
+
+    /// How many models asked for in play are still being read, or read and
+    /// not taken in yet: the scripts' vehicles, traffic, people, chunks.
+    pub fn models_coming(&self) -> usize {
+        self.requests.waiting()
+    }
+
+    /// A tick has passed, for how many models the next frame takes in.
+    pub fn count_tick(&mut self) {
+        self.requests.tick();
+    }
+
+    /// One model more on its way, as a loading thread holds it.
+    #[cfg(test)]
+    pub(crate) fn ask_for_test(&self) -> crate::requests::Reply<Loaded> {
+        self.requests.ask()
     }
 
     /// Advances animation by `dt` seconds.

@@ -142,6 +142,7 @@ mod puppet;
 mod pursuers;
 mod raw;
 mod reinforce;
+mod requests;
 mod ride;
 mod ridehijack;
 mod roads;
