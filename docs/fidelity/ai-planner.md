@@ -243,8 +243,8 @@ when the previous plan ended. Traced.
    task. Traced. Two goals carry a list (`Goals_Select` 0x822DC468):
    `report` (0x25), on foot, forces `[HumanRadioIn]` (the list at
    0x82DE8B24, hash 0xA8985FF0); `pathmove` (7) passes the list at its
-   goal's +0x1C, which its poster supplies. Traced; who posts `pathmove`
-   with a list is Open. Ported as `ai_plan::plan_forced`.
+   goal's +0x1C, which its poster supplies. Traced; the
+   scripts' `PathMove` goal posts it (0x8230EB48). Ported as `ai_plan::plan_forced`.
 3. Each step's cost is the task's weight times (its multiplier + 1) plus
    the cost of the step it leads to. The multiplier is 1.0, so a step adds
    twice its weight. Traced.
@@ -459,7 +459,9 @@ Abort, Start, End>` (or `TaskShared_...` where tasks share one).
 - Which plan result sends the request to 0x822CF330, and what request
   kind 0x11 is.
 - What `Mind_Plan` does when no plan is found.
-- Who posts `pathmove` with a task list at +0x1C.
+- Answered: the scripts' `PathMove` goal posts `pathmove` with a task list
+  at +0x1C (its reader 0x8230EB48). What the list holds was not read; see
+  [helicopter-path-order.md](gaps/helicopter-path-order.md).
 - What each abort test checks, in detail.
 - The three movers updated by `Mind_MoverTick`.
 - The `CarAttack` steering body and the heli, boat and tank thinks.

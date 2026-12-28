@@ -566,6 +566,21 @@ pub(crate) mod tests {
         assert!(!is_contract_id("sNote"));
     }
 
+    /// The weapons she carries are saved by their templates' names: the
+    /// page reads such a save, as launchers from before it do (this
+    /// parser is theirs).
+    #[test]
+    fn a_save_that_names_its_templates_is_read() {
+        let old = r#"Sys.StringToGuid("0x000000003000009E")"#;
+        let new = TEXT.replace(old, r#"Pg.GetGuidByName( "Carbine" )"#);
+        assert_ne!(new, TEXT);
+        assert_eq!(
+            from_record(&record(48, Some(&new))),
+            from_record(&record(48, Some(TEXT)))
+        );
+        assert!(from_record(&record(48, Some(&new))).is_ok());
+    }
+
     #[test]
     fn a_records_stats_come_from_it_and_its_save_data() {
         let s = from_record(&record(11_229, Some(TEXT))).unwrap();

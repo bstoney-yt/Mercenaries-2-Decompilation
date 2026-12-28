@@ -99,7 +99,8 @@ return true
 /// which `MrxGuiInterface` passes on to the PDA widget). The widget calls
 /// it with the mission the player picks on the map
 /// (`MrxGuiPda._HandleTrackEvent`: the callback's data, then the mission
-/// id); a job marks its targets only while it is tracked. The PDA here is
+/// id); a job's radar blips stay on the rim while it is tracked
+/// (recovered data, docs/fidelity/gaps/bounty-markers.md). The PDA here is
 /// a stand-in, so the callback is kept in `__m2_track` for
 /// [`Mission::track_mission`] as well.
 const FOLLOW_TRACKING: &str = r#"
@@ -3150,13 +3151,12 @@ return true
         self.world.borrow().music.faction().to_owned()
     }
 
-    /// The game spent or picked up ammunition: the player's weapon of
-    /// template `weapon` now has `rounds` in reserve, as scripts read it
-    /// (`Weapon.GetReserveAmmo`).
-    pub fn set_player_reserve(&mut self, weapon: &str, rounds: u32) {
+    /// What the player carries now, as scripts read it
+    /// ([`api::ScriptWorld::carries`]).
+    pub fn set_player_weapons(&mut self, held: &[(String, u32)]) {
         let mut w = self.world.borrow_mut();
         if let Some(who) = w.player {
-            w.set_reserve(who, weapon, rounds);
+            w.carries(who, held);
         }
     }
 

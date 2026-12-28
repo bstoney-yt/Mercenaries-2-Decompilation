@@ -8296,6 +8296,9 @@ impl Game {
 pub(crate) enum Put {
     /// As its layer authored it: this whole turn, no fit, no drop.
     Authored(Quat),
+    /// A helicopter its pilot flies at once: as authored, but with nothing
+    /// needed under it (it may be in the air).
+    Flown(Quat),
     /// Where the scripts said (`Pg.Spawn`, or moved since): upright at the
     /// yaw, no fit, no drop.
     Given,
@@ -8403,6 +8406,13 @@ pub(crate) fn place(
         Put::Authored(q) => Some(q),
         _ => None,
     };
+    if let Put::Flown(turn) = put
+        && turn.is_finite()
+        && v.spec.is_helicopter()
+    {
+        v.id = Some(physics.add_vehicle_turned(&v.spec, at, turn.normalize()));
+        return true;
+    }
     // From a little above where the layers put it (so one under a bridge
     // or a gantry stays under it), else from well above.
     let ground = |p: Vec3| {
