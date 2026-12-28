@@ -307,6 +307,9 @@ in part (see below).
   (state 1, 0x82393010, which reshapes the path against what is in the
   way, is not ported); the heading's change is taken the short way round;
   the bank's sign about the nose.
+- From the 360 code (2026-12-28): the start kept inside the map, and the
+  whole path raised over the ground and the objects at its start, before
+  it flies ([gap note](gaps/strike-fuses-and-flyby.md)).
 - Not ported: state 1's path checks and lead-in, state 3, the drops of
   states 4 and 5 (the port's strikes drop through the scripts' own
   ordnance calls), a plane's size from its model (20 m used).

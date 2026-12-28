@@ -9998,6 +9998,30 @@ impl Physics {
         out
     }
 
+    /// The height that clears every placed object whose box meets the one
+    /// `half` metres to each side of `at`: the highest of their origins
+    /// raised by the whole diagonal of their own boxes. `None` where
+    /// nothing stands.
+    ///
+    /// From the 360 code: how `Airstrike_Flyby` 0x82392AE8 sizes up what
+    /// `PhysWorld_ProbeA` 0x82154020 finds. The terrain, which it takes by
+    /// its height instead, is left out here ([`Self::terrain_height`]), and
+    /// so are vehicles and loose things, which it does count.
+    pub fn clear_of_statics(&self, at: Vec3, half: f32) -> Option<f32> {
+        use rapier3d::parry::bounding_volume::BoundingVolume;
+        let half = Vec3::splat(half);
+        let around = r::Aabb::new(vector(at - half), vector(at + half));
+        self.world
+            .query_pipeline_with_filter(solid())
+            .intersect_aabb_conservative(around)
+            .filter(|(h, c)| {
+                !matches!(self.keys.get(h), None | Some(StaticKey::Cell(_)))
+                    && c.compute_aabb().intersects(&around)
+            })
+            .map(|(_, c)| c.translation().y + c.shape().compute_local_aabb().extents().length())
+            .reduce(f32::max)
+    }
+
     /// The statics any of `colliders` is in contact with, each once.
     fn statics_touching(&self, colliders: &[r::ColliderHandle]) -> Vec<StaticKey> {
         let mut out = Vec::new();
