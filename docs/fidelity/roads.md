@@ -66,8 +66,15 @@ the arm a turn leads to from an arm, skipping marked arms; -1 when none.
 `RtJunction_ArmBlocked` (0x8223DC58) returns true for a road whose type
 (resource kind 0xBCFE6314) is not 2 or 4. For the others it reads the
 lane kinds and which end of the road this junction is, and checks the
-road's lane links (0x822B8310). Inferred: it says whether the arm's road
-can't be driven into from here; the details of the lane test are Open.
+road's lane links (0x822B8310). It says whether the arm's road can't be
+driven into from here (asked for each arm by 0x822B9828). Read again
+2026-12-27: a road with a `LaneZeroDirection` record (store 0x83654330)
+whose first lane is of kind 0 can be entered one way only: with a direction
+of 0 not from the junction at its last point, with any other not from the one
+at its first. That is all this test asks. Another, 0x8223E9D8, also asks that
+**no other** lane is of kind 0; then the road has a class (+0x20) of 1 or 2 for
+the two ways, and 0x8226C618 turns a car put out on it to match. No road on the
+360 disc passes the first test and not the second.
 
 ## Passing a junction (Traced, 0x82234778)
 
@@ -195,8 +202,12 @@ in either direction; with no road it adds the two positions.
 
 ## The road cursor (Traced)
 
-A driving car keeps a cursor: road (+0), fraction along it (+4), lane
-(signed byte +0xC) and direction (signed byte +0xE).
+Someone walking the sidewalks keeps a cursor: road (+0), fraction along it
+(+4), lane (signed byte +0xC) and direction (signed byte +0xE). (Corrected
+2026-12-27: this said "a driving car". `RoadCursor_NextRoad` is called only by
+the people's sidewalk step. A car's place has the same fields; it moves on to
+its next road in 0x822BAB20, at fraction 0 or 1, and picks its turn in
+0x822C0FD8.)
 
 - `RoadCursor_Project` (0x822FF9E8): how far along its road a point is,
   clamped to 0..1.
@@ -205,13 +216,13 @@ A driving car keeps a cursor: road (+0), fraction along it (+4), lane
   of kind 0 or 1, with a random direction (even odds).
 - `RoadCursor_NextRoad` (0x822FF590): at the end of a road, finds the
   junction there (building its runtime record if needed). When 0x822FF408
-  allows a turn, a 0.2 chance decides it; that and the side of the car's
+  allows a turn, a 0.2 chance decides it; that and the side of the walker's
   lane choose one of two orders of three turns to try. A turn is taken
   when it reaches an arm (`RtJunction_ArmByTurn`) whose road can be
   entered (0x823059A0) and has a lane of kind 1, looked for first at the
-  car's own lane number, then lanes 3, 2, 1 and 0. The new direction
+  walker's own lane number, then lanes 3, 2, 1 and 0. The new direction
   depends on which end of the new road the junction is; the fraction
-  starts at 0 or 1 to match. With no junction or no arm, the car turns
+  starts at 0 or 1 to match. With no junction or no arm, they turn
   round on the same road.
 - `RtJunction_TurnPath` (0x822E4D48) lays out the points of a turn
   through the junction, from the entry lane's offset to the exit lane's
@@ -254,8 +265,11 @@ roads stop traffic this way; footage has not been checked.
 ## Compared with the port
 
 The port drives its traffic along roads and picks turns at junctions
-(`crates/m2-alpha/src/roads.rs`). It notes as not ported: "junctions'
-stop lines and flow control". This page supplies that part: the junction
+(`crates/m2-alpha/src/roads.rs`), one-way roads the one way only
+([gaps/traffic-one-way-roads.md](gaps/traffic-one-way-roads.md)), along the
+points of `RtJunction_TurnPath`
+([gaps/traffic-turns-and-lanes.md](gaps/traffic-turns-and-lanes.md)). It notes as
+not ported: "junctions' stop lines and flow control". This page supplies that part: the junction
 controller states, the four control modes, the 30 s light cycle and the queue
 distances (30 m, 10 m). The port also has no route graph costs, no lane
 counters and no closing of destroyed roads. All are in the port checklist
@@ -266,8 +280,8 @@ sent with this page.
 - Answered 2026-12-02: the control mode is the controller entity's
   `PopulationFlow` `FlowControlTypeEnum` (see Passing a junction).
 - What lane kinds 0 and 1 mean exactly. Open lanes for the route graph are
-  kind 0, while the cursor takes kind 1 at a junction and 0 or 1 when
-  changing lanes. The port drives kind 0.
+  kind 0, while the people's cursor takes kind 1 at a junction and 0 or 1
+  when changing lanes. The port drives kind 0.
 - What the attachment whose 0x83651338 value clears the level marks is.
 - The dynamic junction builders 0x82268FF8, 0x82269420 and 0x82269718.
 - The `ModelName` readers are mapped in [components.md](components.md).
