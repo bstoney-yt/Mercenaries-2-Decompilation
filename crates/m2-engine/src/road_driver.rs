@@ -238,6 +238,10 @@ pub fn turn_path(
 pub const ROUTE_STEP: f32 = 15.0;
 pub const ROUTE_LEAST: usize = 5;
 pub const ROUTE_IN: f32 = 5.0;
+/// Those points lie this much further right of the road's line than the
+/// lane's middle, whichever way it goes, metres (0x820D9EDC times the way's
+/// sign; 0x822E55A0). A turn's points do not (0x822E4D48).
+pub const ROUTE_RIGHT: f32 = 0.5;
 /// Out of the lane it wants, its way reaches the other lane its speed's
 /// metres and this many further on (0x820BAEEC; 0x822C0958), and till then
 /// has this half-width, metres (0x820B7B44).

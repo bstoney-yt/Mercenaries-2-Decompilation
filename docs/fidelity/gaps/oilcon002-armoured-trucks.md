@@ -202,9 +202,20 @@ seconds for all three trucks, so it is one late start:
 | 5c6a3955 | 20261228-071213-trucks-5c6a3955-again | 28 s | 69 % (100 %) |
 | f91e395e | 20261228-061101-trucks-f91e395e | 27 s | 30 % (59 %) |
 | f91e395e | 20261228-064503-trucks-f91e395e-again | 31 s | 62 % (100 %) |
+| f91e395e | 20261228-083252-b-trucks-1843-prio | about 13 s | 65 % (100 %) |
+| 5c6a3955 | 20261228-085447-a-trucks-1841-prio | about 12 s | 73 % (100 %) |
 
-It goes with how busy the machine is, not with the commit: the two compare no
-differently here.
+**These settle no cause.** The first four are marked provisional: the load was
+not controlled, and they are not to be used to compare two commits. The last
+calls its own timings unreliable and gives no verdict. In the last two the game
+ran at 6 to 17 frames a second; the others did not record that.
+
+- The delay does not follow the load alone: 13 s at 13 % and at 65 %.
+- Both commits have short and long delays, so nothing here shows that the commit
+  matters, or that it does not.
+- **Inferred:** how much of the machine the game itself gets plays a part. The
+  last two are named as runs at a raised priority, and both were short; the first
+  was too, at the normal one on an idle machine. No run was made to test it.
 
 **What they wait for, read in the port's code:** no scripts' vehicle is asked for
 until the search of the whole archive for vehicle models is done (`mission.rs`

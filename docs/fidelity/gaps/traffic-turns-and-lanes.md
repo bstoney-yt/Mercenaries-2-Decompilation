@@ -6,8 +6,19 @@ Refs #1755 and #1741. Follows
 are those of [README.md](../README.md). "Read" means read in the 360 program
 on 2026-12-27 and 28 for this step.
 
-Class: Functional bug. Priority: P1. **Not measured in the game yet**, so this
-does not claim the jam is cleared.
+Class: Functional bug. Priority: P1. **The jam is not cleared.** The turns and
+lanes in metres (f91e395e) were measured in the game, scene traffic-city:
+
+| | Original | Port, first report | Port, second report |
+|---|---|---|---|
+| Cars crossing the junction, a minute | 4.62 | 1.62 | 1.35 |
+| Time standing still | 32.12 % | 67.7 % | 64.87 % |
+
+Reports of the comparison service: 20261228-050001-traffic-pr1843 and
+20261228-053938-traffic-f91e395e. Both are marked **provisional**: the machine's
+load was not controlled, and they are not to be used to compare two commits.
+What came after f91e395e, the way [along the road](#two-wide-cars-nose-to-nose),
+is **not measured in the game yet**.
 
 ## What was measured in the game
 
@@ -65,7 +76,7 @@ nobody can run it again from here. The tests below stand without it.
 | | The original | Level and source | Ours now |
 |---|---|---|---|
 | The way through a junction | Points laid from its lane's end to its lane's start on the next road. Straight on (cosine over 0.8): at a quarter, half and three quarters. Left by more than 30 degrees: past the junction's middle, in the one lane and then the other. Else: to three quarters of the way to the corner the lanes make, then 5 m past it. No points where the two roads' ends are under 1 m apart, or the lanes' ends under the square root of 5 m | Recovered code, read: 0x822E4D48, called from 0x822C0958 | The same (`road_driver.rs` `turn_path`). Its fourth case, turning back onto the same road, is left out: the port's cars make no such turn there |
-| How it drives them | Its path follower, over the turn and on along its lane to the next road's end, all one list of points: the road's every 15 m, in 5 steps at least, after a turn from 5 m in (a tenth of the road if less) | Recovered code, read: 0x822C0958, 0x822C1240, 0x822E55A0; the follower is 0x822E2770 | The same, through the junction and [along the road](#two-wide-cars-nose-to-nose). **The port's own:** straight lines between the points for the original's curves, one more point at the road's end, and within a turn it lets go of each point within 6 m or once past it. **Invented:** see [coming out wide](#coming-out-of-a-turn-wide) |
+| How it drives them | Its path follower, over the turn and on along its lane to the next road's end, all one list of points: the road's every 15 m, the steps' number rounded down, 5 at least, after a turn from 5 m in (a tenth of the road if less). The road's points lie 0.5 m to the right of the lane's middle, a turn's do not | Recovered code, read: 0x822C0958, 0x822C1240, 0x822E55A0, which rounds with 0x8285D5F0 and takes the 0.5 from 0x820D9EDC; the turn's are 0x822E4D48's; the follower is 0x822E2770 | The same, through the junction and [along the road](#two-wide-cars-nose-to-nose). **The port's own:** straight lines between the points for the original's curves, one more point at the road's end, in the lane's middle where the turn's points begin, and within a turn it lets go of each point within 6 m or once past it. **Invented:** see [coming out wide](#coming-out-of-a-turn-wide) |
 | How closely it keeps to them | Its reach shortens only by how far it is outside its lane: half the lane's strip is taken off its distance from the line first | Recovered code, read: 0x822E5308 gives the half-width, 0x822E4BF8 and 0x822E49D0 store it with each point (+0x20), 0x822E2770 takes it off | The same (`Follower::update_in_lane`). A patrol's or a found way's points have none here: what the original gives those is not traced |
 | Changing lanes | Out of the lane it wants (the mind's +0x70F bit 0x20 set): its way starts where it is, then a metre on as it heads, both with a half-width of 15 m, and is in the other lane only its speed's metres and 10 more further along. Back into the lane it wants (the bit cleared): straight from its own place along the road, no lead-in | Recovered code, read: 0x822AA748 sets and clears the bit and drops the old way, 0x822C0958 lays the new one | The same (`roads.rs` `Along::leaving`). Not ported: laying the way anew while held up in the lane it wants (0x822AA9B0) |
 | When it is past a point of its road, and on to its next road | It ticks off no points: it goes by how far along its road it is. It is on its next road once that is 1.5 m from the end, how far it is to the side not asked | Recovered code, read: 0x822B9A30 (+0x18), 0x822BA6D8, 0x822BAB20 | **The port's own, inferred:** a point counts as reached within 6 m, or once the follower has the car level with it, however far to the side. The same at the road's end, where it turns off. Without the second a wide car that missed a point by more would be held to it: `wide_cars_get_past_each_other_after_a_turn` then fails |
@@ -100,21 +111,27 @@ nothing like that: its follower goes on in the lane.
 **Now** the follower goes on along the road, laid as the original lays it (table
 above). Runs that jam, of 40 courses each, at the test's end:
 
-| | Before | Now |
-|---|---|---|
-| Tank-sized cars, after 2 minutes | 5 to 7 | 1 |
-| Tank-sized cars, after 4 minutes | 9 | 3 |
-| Car-sized cars, after 2 minutes | 0 | 0 |
+| | Before | Along the road, points in the lane's middle | Now: points 0.5 m to the right, steps rounded down |
+|---|---|---|---|
+| Tank-sized cars, after 2 minutes | 5 to 7 | 1 | 3 |
+| Tank-sized cars, after 4 minutes | 9 | 3 | 4 |
+| Car-sized cars, after 2 minutes | 0 | 0 | 0 |
+
+The middle column is an earlier step of this work, which had both of those
+wrong. The last is a jam or two more, kept because the original lays its points
+so. Whether that is chance or the half metre is **Unknown**.
 
 "Before" was counted twice, with slightly different code for the points of a
 turn; the courses are that easily changed. A run counts as jammed when a car
 went under 30 m in its last 30 s. **Both parts are needed:** the road followed
-without the lane's half-width jams 26 of 40 with car-sized cars.
+without the lane's half-width jams 26 of 40 with car-sized cars (counted at the
+middle column's step, not again since).
 
-On a made-up town of 3 by 3 junctions, its roads bent and 8 to 16 m wide, with
+Also counted at that step and not again since: on a made-up town of 3 by 3
+junctions, its roads bent and 8 to 16 m wide, with
 18 cars, 12 runs of 4 minutes each:
 
-| | Standing, before | Standing, now |
+| | Standing, before | Standing, at that step |
 |---|---|---|
 | All car-sized | 1.0 % | 0.4 % |
 | 5 of them tank-sized | 16.1 % | 6.8 % |
@@ -127,7 +144,8 @@ not the city: it says the change is no worse there, not what the game will do.
 ## Still open
 
 - **Two wide cars can still block each other** in the mouth of a small junction
-  (3 of 40 above, all within 6 m of a road's end). Nothing here ends that.
+  (4 of 40 above; the 3 of the step before were all within 6 m of a road's end).
+  Nothing here ends that.
   The original's search for a way round what its follower's ray meets
   (0x822BED80) is **not** the missing piece: the ray is only cast while the top
   byte of the mind's +0x14 is 0. **Inferred:** that is someone on foot, since the
@@ -156,8 +174,8 @@ are not shown to explain it, and nothing here is a fix for it.**
   6.4 m, flat ground, the disc's buildings within 80 m of each path) each stands
   0.1 % of 2 minutes and covers 851 to 865 m. The streets and buildings do not
   stop them. Other vehicles, people, slopes and their real bodies are not in it.
-- **Measured since:** the delay goes with the machine's load, not with the commit:
-  [the late start](oilcon002-armoured-trucks.md#the-late-start).
+- **Measured since, provisional:** 12 to 31 s late from report to report. Why is
+  **Unknown**: [the late start](oilcon002-armoured-trucks.md#the-late-start).
 - **Inferred, from the report's averages:** 11.0 % and 10.7 % of 120 s and
   29.1 % of 44 s are 13.2, 12.8 and 12.8 s, and their spread between runs is 6.1,
   6.3 and 6.3 s. The same time for all three, whatever the length watched, looks
@@ -203,7 +221,9 @@ For [wide cars](#two-wide-cars-nose-to-nose), each failing without its part:
   without the lane's half-width
 - `a_car_leaves_its_lane_by_a_lead_in_and_comes_back_without`: without the
   lead-in
-- New code, nothing to fail before: `a_road_is_laid_out_every_15_m`,
+- `a_road_is_laid_out_every_15_m`: with the steps' number rounded up
+- `a_road_is_laid_half_a_metre_right_of_the_lanes_middle`: without the 0.5 m
+- New code, nothing to fail before:
   `within_its_lane_it_looks_as_far_as_on_the_line` (`path_follower.rs`)
 
 `the_log_names_what_a_standing_car_waits_for` now looks at 18 s, not 40: later a

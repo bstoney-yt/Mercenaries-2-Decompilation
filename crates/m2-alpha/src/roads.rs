@@ -204,9 +204,11 @@ fn gone(road: &Road, forward: bool, here: Vec3) -> f32 {
 }
 
 /// The points of a car's lane from `from` metres along its road the way it
-/// goes: every [`road_driver::ROUTE_STEP`], or in [`road_driver::ROUTE_LEAST`]
-/// steps where that makes fewer (0x822E55A0), and the lane's end (the
-/// port's, which turns off there). With how far along each lies.
+/// goes: one where each whole [`road_driver::ROUTE_STEP`] begins, or
+/// [`road_driver::ROUTE_LEAST`] equal steps where that makes fewer, all
+/// [`road_driver::ROUTE_RIGHT`] right of its middle (0x822E55A0). Then the
+/// lane's end (the port's, which turns off there), where the turn's own
+/// points begin, so without that. With how far along each lies.
 fn laid(road: &Road, car: Car, from: f32) -> (Vec<f32>, Vec<Vec3>) {
     let length = flat_length(&road.points);
     let sloped = road
@@ -216,7 +218,8 @@ fn laid(road: &Road, car: Car, from: f32) -> (Vec<f32>, Vec<Vec3>) {
         .sum::<f32>()
         / length.max(1e-3);
     let rest = (length - from).max(0.0);
-    let steps = (rest / road_driver::ROUTE_STEP).ceil() as usize;
+    // Rounded down (0x8285D5F0).
+    let steps = (rest / road_driver::ROUTE_STEP) as usize;
     let (steps, step) = if steps < road_driver::ROUTE_LEAST {
         let n = road_driver::ROUTE_LEAST;
         (n, rest / n as f32)
@@ -226,10 +229,15 @@ fn laid(road: &Road, car: Car, from: f32) -> (Vec<f32>, Vec<Vec3>) {
     let mut places = Vec::with_capacity(steps + 1);
     let mut points: Vec<Vec3> = Vec::with_capacity(steps + 1);
     for i in 0..=steps {
-        let at = (from + i as f32 * step).min(length);
+        let (at, right) = if i < steps {
+            (from + i as f32 * step, road_driver::ROUTE_RIGHT)
+        } else {
+            (length, 0.0)
+        };
         let s = if car.forward { at } else { length - at };
         // `lane` counts the slope in.
-        let (p, _) = lane(road, s * sloped, car.forward, car.lane);
+        let (p, dir) = lane(road, s * sloped, car.forward, car.lane);
+        let p = p + right_of(dir) * right;
         // Not one on top of the last (`PathList_Append` 0x822E4BF8).
         if points.last().is_none_or(|l| l.distance_squared(p) >= 0.3) {
             places.push(at);
@@ -2931,7 +2939,7 @@ mod tests {
                 let on = way
                     .points
                     .iter()
-                    .position(|p| (p.x - x[now]).abs() < 0.1)
+                    .position(|p| (p.x - (x[now] - road_driver::ROUTE_RIGHT)).abs() < 0.1)
                     .unwrap();
                 let ahead = way.points[on].z - here.z;
                 let want = if now == 1 { speed + 10.0 } else { 0.0 };
@@ -2970,6 +2978,37 @@ mod tests {
         assert_eq!(places, [50.0, 60.0, 70.0, 80.0, 90.0, 100.0]);
         assert!((points[1].z - 40.0).abs() < 1e-3, "{points:?}");
         assert!(points[5].z.abs() < 1e-3, "{points:?}");
+        // Steps are counted down: 65 m make five of 13, 85 m five of 15.
+        assert_eq!(
+            laid(&r, car(true), 35.0).0,
+            [35.0, 48.0, 61.0, 74.0, 87.0, 100.0]
+        );
+        assert_eq!(
+            laid(&r, car(true), 15.0).0,
+            [15.0, 30.0, 45.0, 60.0, 75.0, 100.0]
+        );
+    }
+
+    // Both ways keep half a metre further right than their lane's middle, up
+    // to the lane's end, where a turn begins.
+    #[test]
+    fn a_road_is_laid_half_a_metre_right_of_the_lanes_middle() {
+        let r = road(10, &[(0.0, 0.0), (0.0, 100.0)]);
+        for (forward, right) in [(true, -1.0), (false, 1.0)] {
+            let car = Car {
+                road: 0,
+                forward,
+                next: 0,
+                lane: 0,
+            };
+            let middle = right * keep_right(&r, forward, 0);
+            let (_, points) = laid(&r, car, 10.0);
+            let (end, before) = points.split_last().unwrap();
+            assert!((end.x - middle).abs() < 1e-3, "{points:?}");
+            for p in before {
+                assert!((p.x - middle - right * 0.5).abs() < 1e-3, "{points:?}");
+            }
+        }
     }
 
     // Cars as wide as a tank, on roads 8 m across. These four courses were
