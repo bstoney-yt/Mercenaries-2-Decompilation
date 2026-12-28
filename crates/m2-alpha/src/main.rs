@@ -5702,7 +5702,7 @@ fn gates_for_screenshot(
                     .scene
                     .props
                     .state_effects(gate, m2_engine::StateFx::COLLAPSE);
-                game.combat.state_shows(shows);
+                game.combat.state_shows(Some(gate), shows);
                 for (parts, name) in [
                     (props::Parts::Rest, "rest"),
                     (props::Parts::Pieces, "pieces"),

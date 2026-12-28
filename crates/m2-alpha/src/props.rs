@@ -4232,10 +4232,10 @@ impl Props {
     /// state's own nodes shown and hidden, [`m2_engine::ModelParts::hidden_in_states`]),
     /// the parts with nothing of their own left shown are down, and its
     /// collision is rebuilt once for the rest. Returns the effects the
-    /// states a message entered start (as [`state_effects`](Self::state_effects));
+    /// states a message entered start, by prop (as [`state_effects`](Self::state_effects));
     /// those of states due later come with
     /// [`take_part_changes`](Self::take_part_changes).
-    pub fn apply_states(&mut self, physics: &mut Physics) -> Vec<(u32, Vec3)> {
+    pub fn apply_states(&mut self, physics: &mut Physics) -> Vec<(u32, Vec<(u32, Vec3)>)> {
         self.steps += 1;
         let now = self.steps;
         let (ready, wait): (Vec<_>, Vec<_>) = std::mem::take(&mut self.due_states)
@@ -4309,7 +4309,7 @@ impl Props {
         }
         self.send_off(physics);
         fx.into_iter()
-            .flat_map(|(e, part, state, _)| self.part_effects(e, part, state))
+            .map(|(e, part, state, _)| (e, self.part_effects(e, part, state)))
             .collect()
     }
 

@@ -1195,6 +1195,9 @@ struct Instance {
     age: f32,
     /// Constant-rate emitters give off particles until this age.
     until: f32,
+    /// Its object was taken away ([`Particles::stop_owned`]): it gives off
+    /// no more, whatever its emitters' rates.
+    stopped: bool,
     /// Each emitter's fraction of a particle owed.
     owed: Vec<f32>,
     particles: Vec<Particle>,
@@ -1548,6 +1551,7 @@ impl Particles {
             scale,
             age: 0.0,
             until,
+            stopped: false,
             owed: vec![0.0; spec.emitters.len()],
             particles: Vec::new(),
             turn: Quat::IDENTITY,
@@ -1603,13 +1607,17 @@ impl Particles {
     /// Stops the effects attached to `owner` that `effect` picks: they
     /// give off no more particles, and those living run out. From the 360
     /// code: `StopEmitter` (0x8222FD78) queues every effect linked to the
-    /// object and made from the template for removal (kind 2, 0x822567D0);
-    /// that its live particles run out rather than vanish is inferred.
+    /// object and made from the template for removal (kind 2, 0x822567D0),
+    /// and an effect whose record is gone (0x82404390) gives off nothing
+    /// more, a burst cut short as a steady one is (0x8240ADF8 sets the emit
+    /// bit by the record, 0x821DBE70 counts nothing without it); that its
+    /// live particles run out rather than vanish is inferred.
     pub fn stop_owned(&mut self, owner: u64, effect: &dyn Fn(u32) -> bool) -> usize {
         let mut stopped = 0;
         for i in &mut self.instances {
             if i.owner.is_some_and(|(o, _, _)| o == owner) && effect(i.effect) {
                 i.until = i.until.min(i.age);
+                i.stopped = true;
                 i.key = None;
                 stopped += 1;
             }
@@ -1930,7 +1938,7 @@ impl Particles {
                 } else {
                     inst.age <= inst.until
                 };
-                if !giving || e.frames.is_empty() {
+                if !giving || inst.stopped || e.frames.is_empty() {
                     continue;
                 }
                 let clock = match (held, e.burst_end() * FRAME) {
@@ -2118,7 +2126,7 @@ impl Particles {
                     inst.age <= inst.until && e.rate.at(0.0) > 0.0
                 }
             });
-            more || !inst.particles.is_empty()
+            (more && !inst.stopped) || !inst.particles.is_empty()
         });
         self.instances = instances;
     }
@@ -3517,6 +3525,24 @@ mod tests {
         );
         p.step(&lib, 1.0 / 60.0);
         assert_eq!(p.live(), first, "once only");
+    }
+
+    /// A burst (a rate keyed to 0.1 s) stopped halfway gives off no more,
+    /// as a steady one does not; what is in the air lives its second.
+    #[test]
+    fn a_burst_stopped_halfway_gives_off_no_more() {
+        let lib = library(burst());
+        let mut p = Particles::default();
+        p.spawn(&lib, 7, Vec3::ZERO, 0.0, 1.0);
+        p.attach(0, 4, (Vec3::ZERO, Quat::IDENTITY));
+        p.step(&lib, 0.03);
+        let there = p.live();
+        assert!(there > 0);
+        assert_eq!(p.stop_owned(4, &|_| true), 1);
+        p.step(&lib, 0.03);
+        assert_eq!(p.live(), there, "it gave off more, or lost some");
+        p.step(&lib, 1.0);
+        assert_eq!((p.live(), p.running()), (0, 0));
     }
 
     #[test]

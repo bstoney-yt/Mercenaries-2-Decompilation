@@ -229,6 +229,9 @@ follows what it is attached to through the general link table
 - **Stopping** (`Effect_StopOnObject` 0x8222FD78, from
   `ObjectState.StopEmitter`): every linked child made from that template
   is queued for removal (kind 2). Traced.
+- **Its object removed**: the linked effects go with it and give off no
+  more ([effects-on-removed-objects.md](gaps/effects-on-removed-objects.md)).
+  Traced; ported for props.
 - **Hardpoints** (`Hardpoint_FindInModel` 0x8241E538, and 0x8241E7C8
   behind 0x8241E720): the model's own hardpoints first; else a skeleton
   bone of that name, its parents' transforms joined in, then the

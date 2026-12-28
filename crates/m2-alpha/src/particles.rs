@@ -504,7 +504,7 @@ impl ParticleDraw {
                             list.push(h);
                         }
                     }
-                    if first && k == 0 {
+                    if first && k == 0 && owner >> 40 != 3 {
                         eprintln!(
                             "particles: {label} rides on object {owner:#x} at {:.2?}",
                             at.to_array()
@@ -725,6 +725,26 @@ impl ParticleDraw {
         self.sim.stop_owned(owner, &|e| effects.contains(&e))
     }
 
+    /// Object `guid` is taken out of the world: every effect started on it,
+    /// by a script or by its model's states, gives off no more, and its
+    /// sound ends. The particles in the air run out: from the 360 code,
+    /// they lie in their emitter's buffer, which other effects share
+    /// (0x821DABF0), and neither the removal nor the effect's release
+    /// (0x821D8BF0) touches it; that they then live out their lives is
+    /// inferred. How many effects were on it.
+    pub fn object_gone(&mut self, guid: u32) -> usize {
+        use crate::combat::{prop_owner, prop_state_owner};
+        [prop_owner(guid), prop_state_owner(guid)]
+            .into_iter()
+            .map(|owner| {
+                self.objects
+                    .retain(|o| o.owner.is_none_or(|(w, _)| w != owner));
+                self.owned.retain(|&(w, _), _| w != owner);
+                self.sim.stop_owned(owner, &|_| true)
+            })
+            .sum()
+    }
+
     /// Drops every effect and the lights they lit, as a load does
     /// ([`Particles::clear`]): how many effects ran.
     pub fn drop_all(&mut self) -> usize {
@@ -924,6 +944,83 @@ impl ParticleDraw {
             });
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+impl ParticleDraw {
+    /// Knows one effect, `effect`, that template `id` shows for good: a
+    /// steady 100 particles a second, each living 0.05 s.
+    pub(crate) fn endless(backend: &mut dyn RenderBackend, id: u32, effect: u32) -> Self {
+        use m2_engine::particles::{EmitterSpec, Spread};
+        let plain = |v: f32| m2_assets::effect::Attr {
+            name: None,
+            kind: 1,
+            flags: 0,
+            value: v.to_le_bytes(),
+            keys: Vec::new(),
+        };
+        let none = Spread::default();
+        let emitter = EmitterSpec {
+            offset: Vec3::ZERO,
+            pose: Quat::IDENTITY,
+            axis: Vec3::Y,
+            scale3: Vec3::ONE,
+            keyed: None,
+            shape: Vec::new(),
+            size: plain(1.0),
+            size_var: 0.0,
+            life: plain(0.05),
+            life_var: 0.0,
+            rate: plain(100.0),
+            rate_var: 0.0,
+            speed: plain(0.0),
+            speed_var: 0.0,
+            spread: plain(0.0),
+            spread_var: 0.0,
+            inherit: plain(0.0),
+            inherit_var: 0.0,
+            mass: Spread {
+                value: 1.0,
+                var: 0.0,
+            },
+            gravity: none,
+            drag: none,
+            wind: none,
+            attract: none,
+            swirl: none,
+            turn: 0.0,
+            spin: 0.0,
+            frames: vec![[0.0, 0.0, 1.0, 1.0]],
+            textures: 1,
+            found: 1,
+            colour: Vec::new(),
+        };
+        let run = m2_engine::particles::EffectRun {
+            duration: f32::INFINITY,
+            var: 0.0,
+            auto_delete: false,
+            per_metre: 0.0,
+            mesh: None,
+        };
+        let spec = m2_engine::particles::EffectSpec {
+            hash: effect,
+            emitters: vec![emitter],
+            forces: Vec::new(),
+        };
+        let lib = Library {
+            effects: HashMap::from([(effect, spec)]),
+            by_template: HashMap::from([(id, vec![effect])]),
+            runs: HashMap::from([(id, vec![run])]),
+            ..Library::default()
+        };
+        let desc = m2_render::TextureDesc {
+            width: 1,
+            height: 1,
+            format: m2_render::TextureFormat::Rgba8Srgb,
+        };
+        let atlas = backend.create_texture(&desc, &[&[255; 4]]).unwrap();
+        Self::new(backend, &mut MaterialCache::default(), lib, atlas).unwrap()
     }
 }
 
