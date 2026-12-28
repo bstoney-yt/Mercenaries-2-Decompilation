@@ -99,7 +99,7 @@ per-item exception only when the original data or code proves it.
 | [animation-graph.md](animation-graph.md) | The 360's animation graph: the per-person driver (key, rebuild, `Complete`), node kinds, blends and bone partitions, and the seat-idle and drive-by sub-graphs |
 | [animation-events.md](animation-events.md) | Clip events (the event queue, its seven readers, all 30 event names and what each does), per-bone blending and the five bone partitions, the action-over-locomotion layers, who hears `Complete`, and the port checklist |
 | [factions.md](factions.md) | Factions: standing lives in the scripts; the pursuit's level and timer adjustments, custom pursuit and restrictions; faction skirmishes; the strike plane spawn and exit point |
-| [economy.md](economy.md) | Faction mood and the economy: relations, cash and fuel, bribes, the shop, rewards, supply drops, and the faction-zone trespass detector the port lacks |
+| [economy.md](economy.md) | Faction mood and the economy: relations, cash and fuel, bribes, the shop, rewards, supply drops, and the faction-zone trespass detector |
 | [audio.md](audio.md) | Audio's gameplay side: the sound frame, how an event becomes a cue (the `Sounds` table's scoring), contact and vehicle events, radios, and the Pal steps that change what is heard |
 | [audio-system.md](audio-system.md) | Audio, part 2: the bank manager, the music player's decks and crossfades at markers, the frame's hand-off to Pal, one-shot pools, the cue limit and variations |
 | [damage.md](damage.md) | Damage: fire areas and what burns, invincible flags, a ridden vehicle's damage stages and chatter, and the damage components (`BuildingDestruction` is never read) |
