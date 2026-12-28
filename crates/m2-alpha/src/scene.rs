@@ -1994,9 +1994,11 @@ pub struct Scene {
     /// Per vehicle, its model's quality band and level
     /// ([`Scene::hibernate_vehicles`]).
     vehicle_level: Vec<VehicleLevel>,
-    /// Slots given to another vehicle since
-    /// [`take_reused`](Self::take_reused).
+    /// Every slot given to another vehicle so far, in order
+    /// ([`reused_since`](Self::reused_since)).
     reused: Vec<usize>,
+    /// The slot a hijack plays on: given to no other vehicle meanwhile.
+    pub hijacked_slot: Option<usize>,
     /// `M2_KEEP_VEHICLE_MODELS` set: no vehicle's model is ever let go
     /// (the old behaviour, for measuring against).
     keep_vehicle_models: bool,
@@ -3221,6 +3223,7 @@ impl Scene {
             vehicle_sleep: Vec::new(),
             vehicle_level: Vec::new(),
             reused: Vec::new(),
+            hijacked_slot: None,
             keep_vehicle_models: std::env::var_os("M2_KEEP_VEHICLE_MODELS").is_some(),
             chunks: Vec::new(),
             chunk_models: HashMap::new(),
@@ -4183,7 +4186,10 @@ impl Scene {
         vehicle: ParkedVehicle,
     ) -> anyhow::Result<()> {
         let hers = self.player.as_ref().and_then(|p| p.driving);
-        let empty = || (0..self.vehicles.len()).find(|&i| self.vehicles[i].gone && hers != Some(i));
+        let kept = [hers, self.hijacked_slot];
+        let empty = || {
+            (0..self.vehicles.len()).find(|&i| self.vehicles[i].gone && !kept.contains(&Some(i)))
+        };
         let Some(i) = slot.or_else(empty) else {
             self.vehicles.push(vehicle);
             return Ok(());
@@ -4209,10 +4215,14 @@ impl Scene {
         self.put_vehicle(backend, None, v).unwrap();
     }
 
-    /// The slots that hold another vehicle than when last asked: what is
-    /// kept by index of the old one is not the new one's.
-    pub fn take_reused(&mut self) -> Vec<usize> {
-        std::mem::take(&mut self.reused)
+    /// The slots that hold another vehicle than when the caller last asked
+    /// (`seen`: how far it has read, its own to keep). Whatever keeps
+    /// something of a vehicle by its index over ticks asks here first and
+    /// forgets those: the old one's is not the new one's.
+    pub fn reused_since(&self, seen: &mut usize) -> Vec<usize> {
+        let new = self.reused.get(*seen..).unwrap_or(&self.reused).to_vec();
+        *seen = self.reused.len();
+        new
     }
 
     /// The vehicles whose model came back since last asked: index and
@@ -6541,7 +6551,9 @@ pub(crate) mod tests {
         for g in [1, 2, 3] {
             scene.put_vehicle(&mut backend, None, made(g)).unwrap();
         }
-        assert_eq!((scene.vehicles.len(), scene.take_reused().len()), (3, 0));
+        let mut seen = 0;
+        assert_eq!(scene.vehicles.len(), 3);
+        assert!(scene.reused_since(&mut seen).is_empty());
         scene.vehicles[0].leave();
         scene.vehicles[1].leave();
         scene.hibernate_vehicles(&mut backend, Vec3::ZERO).unwrap();
@@ -6558,8 +6570,9 @@ pub(crate) mod tests {
         let guids: Vec<_> = scene.vehicles.iter().map(|v| v.guid).collect();
         assert_eq!(guids, [None, Some(4), Some(3), Some(5)]);
         assert!(!scene.vehicles[1].gone);
-        assert_eq!(scene.take_reused(), [1]);
-        assert!(scene.take_reused().is_empty());
+        assert_eq!(scene.reused_since(&mut seen), [1]);
+        assert!(scene.reused_since(&mut seen).is_empty());
+        assert_eq!(scene.reused_since(&mut 0), [1], "each reader its own");
     }
 
     /// What the memory log says of `owner`'s `name`: how many, and bytes.

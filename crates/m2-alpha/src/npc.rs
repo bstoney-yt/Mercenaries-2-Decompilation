@@ -12189,6 +12189,16 @@ impl People {
         })
     }
 
+    /// Those on their way to board the vehicle that was in slot `i` of the
+    /// scene's plan again: another has it now.
+    pub fn forget_vehicle(&mut self, i: usize) {
+        for n in &mut self.npcs {
+            if n.board_to.is_some_and(|b| b.0 == i) {
+                (n.plan, n.plan_for, n.board_to) = (None, None, None);
+            }
+        }
+    }
+
     /// These spawners stopped: they roll their chance of staying out anew
     /// when they start again (the start test is run at every start,
     /// `Spawner_StartTest` 0x82241C38).

@@ -13954,8 +13954,15 @@ mod tests {
     fn what_the_scripts_made_and_remove_is_gone_for_good() {
         use crate::scene::tests::parked;
         let made = m2_game::api::FIRST_SPAWNED + 5;
-        let after = |guid, remove, hers| {
-            let mut v = parked(None, Some(guid));
+        let after = |guid, remove, hers: bool| {
+            let mut backend = m2_render::NullBackend::new();
+            let scene = crate::Scene::new(&mut backend).unwrap();
+            let mut game = Game::new(scene, crate::FlyCamera::looking_at(Vec3::ZERO, Vec3::Z));
+            let m = Mission::new(GameData::default(), "Mattias", [0.0; 3]).unwrap();
+            game.scene.vehicles = vec![parked(None, Some(guid))];
+            let mut p = crate::player::Player::new(0.0, 0.0, 0.0, None);
+            p.driving = hers.then_some(0);
+            game.scene.player = Some(p);
             let c = match remove {
                 true => Command::Remove(guid),
                 false => Command::Move {
@@ -13963,7 +13970,8 @@ mod tests {
                     position: [0.0; 3],
                 },
             };
-            super::removed_for_good(&mut v, &c, hers);
+            obey(&mut game, &m, &mut Fleet::default(), &c);
+            let v = &game.scene.vehicles[0];
             (v.gone, v.guid)
         };
         assert_eq!(after(made, true, false), (true, None));

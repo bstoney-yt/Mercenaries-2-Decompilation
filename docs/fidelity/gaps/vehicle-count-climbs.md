@@ -79,16 +79,24 @@ is corrected.
 
 ## What changed
 
-Nearly all of it is housekeeping of the port's own, no behaviour of the original (the exception
-is what a reused slot forgets, below, a fault of the port's):
+It is housekeeping of the port's own, no behaviour of the original:
 
 - `ParkedVehicle::leave` marks one gone for good: with its layer, removed by the
   scripts that spawned it, left behind by a spawner, or dropped by a pursuit.
 - `Scene::hibernate_vehicles` gives its model's buffers back;
   `Scene::put_vehicle` gives its slot to the next that loads, not while she
-  sits in it. What was kept by the slot's number (sunk, smoking, turrets in
-  motion) is forgotten (`Game::forget_reused`). A reused road slot kept those
-  before: a car could count as sunk because the last one was.
+  sits in it or hijacks it.
+- What was kept by the slot's number is forgotten when another vehicle takes
+  the slot. `Scene::reused_since` tells it to each that keeps any:
+  - `Game::forget_reused`: sunk, in the water, smoking wreck, turrets in
+    motion; its guns' foe, lock, wire, clip, waits and cone; the fires and
+    effects riding on it; a patrol's assault; those walking to board it; the
+    grapple line; the prisoner she stows in it, the aimer she holds.
+  - `Hijacks::forget_reused`: the parts its template sets, its doors, its
+    riders' looks.
+  - `Autoplay::forget_reused`: the rides the bot has had or given up.
+  Road slots were used again before this change, so could already keep the
+  last car's: a car could count as sunk because the last one was.
 - The `pace:` count leaves out empty slots, and a `vehicles by kind:` line each
   minute says whose the vehicles are, how many are placed and wrecked, and how
   many slots are empty.
@@ -103,8 +111,16 @@ truly place many vehicles.
 `what_the_scripts_made_and_remove_is_gone_for_good`,
 `traffic_elsewhere_takes_the_slots_of_what_was_left_behind`,
 `a_pursuits_dropped_car_leaves_its_slot`,
+`a_pursuits_gunship_off_its_leash_leaves_its_slot`,
 `a_reused_slot_forgets_its_last_vehicle`,
-`the_log_counts_vehicles_not_empty_slots_and_by_kind`.
+`a_reused_slot_has_none_of_the_last_ones_doors_and_parts`,
+`a_hijacked_vehicles_slot_is_given_to_no_other`,
+`a_vehicle_in_a_reused_slot_is_one_she_has_not_had`,
+`the_line_lets_go_of_a_slot_another_vehicle_has`,
+`the_log_counts_vehicles_not_empty_slots_and_by_kind`. `m2-engine`:
+`an_attached_effect_takes_its_owners_transform` (an effect let go stays put).
+No test covers the game's call that lets the drawn effects go: they need the
+archive.
 
 ## Play check
 
@@ -112,4 +128,5 @@ PmcCon001 on the bot, 18 minutes with two Retries. After each Retry `vehicles
 by kind:` should show about as many vehicles as at the same minute of the first
 try, and the empty slots should fall as the layers' vehicles load again. By
 eye: after a Retry the jeeps at the villa stand, drive and look as before, with
-no smoke, sound or gun turn left from another vehicle.
+no smoke, sound, open door or gun turn left from another vehicle, the soft-top
+ones without the gun mount, and the bot takes one for a long way.
