@@ -4481,4 +4481,56 @@ mod tests {
             assert!((prompt[3] / h - 360.0 / 480.0).abs() < 0.001, "{prompt:?}");
         }
     }
+
+    /// Issue 1548: the vehicle's name beside a subtitle, by the HUD layout's
+    /// boxes. The name's group is anchored left at 12, so at 16:9 its
+    /// children also move right by 6 of 1280. The boxes meet at 4:3, not 16:9
+    /// (`docs/fidelity/gaps/subtitle-place.md`).
+    #[test]
+    fn the_vehicle_name_meets_a_subtitle_at_4_3_not_16_9() {
+        let (host, screen) = host();
+        run(
+            &host,
+            r#"
+            local G = _GuiInternal
+            local function group(x1, y1, x2, y2, h)
+                local w = G.CreateWidget()
+                G.SetWidgetLocation(w, x1, y1, x2, y2)
+                G.SetWidgetAnchoring(w, h, 2)
+                G.CorrectWidgetForResolution(w)
+                return w
+            end
+            local function text(parent, x1, y1, x2, y2)
+                local t = G.CreateTextWidget()
+                G.SetTextText(t, "made up")
+                G.SetWidgetLocation(t, x1, y1, x2, y2)
+                G.AddWidgetChild(parent, t)
+            end
+            text(group(12, 280, 212, 390, -1), 90, 360, 184, 376)
+            text(group(164, 368, 464, 438, 0), 164, 368, 464, 438)
+            "#,
+        );
+        added(&screen);
+        let boxes = |w: f32, h: f32| -> [[f32; 4]; 2] {
+            let rects: Vec<[f32; 4]> = screen
+                .borrow()
+                .draw_list(w, h)
+                .iter()
+                .map(|i| match i {
+                    DrawItem::Text { rect, .. } => *rect,
+                    other => panic!("{other:?}"),
+                })
+                .collect();
+            rects.try_into().unwrap()
+        };
+        let [name, line] = boxes(1280.0, 720.0);
+        assert_eq!(name, [141.0, 540.0, 282.0, 564.0]);
+        assert_eq!(line, [403.0, 552.0, 853.0, 657.0]);
+        // How wide the name's text would have to be to reach the subtitle.
+        assert_eq!(line[0] - name[0], 262.0);
+
+        let [name, line] = boxes(640.0, 480.0);
+        assert_eq!(name[2] - line[0], 20.0);
+        assert_eq!(name[3] - line[1], 8.0);
+    }
 }

@@ -23,8 +23,9 @@ open. No 360 picture was measured, and it is not play checked.
      parent set by `0x823904E0`). `AddWidgetChild` (`0x8231E000`) corrects
      nothing, but the script activates each line after joining it to the
      buffer, and a text's first activation corrects it again: `0x82380448`
-     calls `0x8238A660`, which jumps through slot +0x60 of the text's table
-     (`0x820DB268`), and that holds `0x82390550`. `SplitText` (`0x8231FF68`) copies the font, scale,
+     calls `0x8238A660`, which jumps through slot +0x60 of the text's table.
+     The table starts at `0x820DB208`, so the slot is at `0x820DB268`; it
+     holds `0x82390550`. `SplitText` (`0x8231FF68`) copies the font, scale,
      anchors, box, justification, colour and viewport; the text buffer then
      sets the box itself, so a split line lands where a whole one does.
    - From these, at 16:9 a subtitle's left edge is at 403 of 1280, **31.5%**
@@ -58,12 +59,14 @@ open. No 360 picture was measured, and it is not play checked.
    - at **4:3 only**, the vehicle's name (next table).
 
    The other HUD texts, by their boxes in the same layout script (recovered
-   data), against the subtitle's 164, 368 to 464, 438. Compared as boxes with
-   the correction worked out by hand, not run in the port as the prompt was:
+   data), against the subtitle's 164, 368 to 464, 438. Compared as boxes. The
+   vehicle's name is pinned by a test on made-up widgets with these boxes; for
+   the rest the correction was worked out by hand. Unlike the prompt, none of
+   them was run from the disc's own scripts:
 
    | Text | Box, anchors of its group | Against the subtitle |
    |---|---|---|
-   | `Vehicle Name` | 90, 360 to 184, 376, left bottom | **4:3: overlaps** by 20 across and 8 down. 16:9: clear, it ends at 276 of 1280 and the subtitle starts at 403 |
+   | `Vehicle Name` | 90, 360 to 184, 376, left bottom | **4:3: overlaps** by 20 across and 8 down. 16:9: clear, it runs from 141 to 282 of 1280 and the subtitle starts at 403 |
    | `MessageBox` | 160, 30 to 460, 104, middle top | clear, far above |
    | `Tutorial Text` | 385, 240 to 585, 300, right bottom | clear, above |
    | Radar's `Map Label` | 484, 304 to 586, 320, right bottom | clear, above; the radar's own box, from 460, 300 to 586, 436, shares 4 across at 4:3 |
@@ -74,19 +77,23 @@ open. No 360 picture was measured, and it is not play checked.
    | Ammunition, weapon name, explosives | above 104 | clear, above |
    | Objective tray | 464, 112 to 584, 148, right top | clear by the box; its texts are made by `MrxGuiHudObjectiveTray` and their size was not followed |
 
-   The name shows in a vehicle, which is the player's case. It is one line,
-   left-aligned and not wrapped, so a long one runs past its box: at 16:9 it
-   would need 268 of 1280, against a box of 141, to reach a subtitle. No real
-   name was measured. **Not compared**: texts whose place the calling script
-   gives or animates (the mission message's, the event and text fanfares, the
-   "classy" text over the whole screen) and the Flash movies.
+   The name shows in a vehicle, which is the player's case. Its group, `Vehicle
+   Display`, is 12, 280 to 212, 390 and anchored at the left, so at 1280 x 720
+   it and its children move right by 6 (12 x 2 less 12 x 1.5). The name is one
+   line, left-aligned and not wrapped, so a long one runs past its box: at 16:9
+   it would have to be 262 of 1280 wide, against a box of 141, to reach a
+   subtitle. No real name was measured. **Not compared**: texts whose place the
+   calling script gives or animates (the mission message's, the event and text
+   fanfares, the "classy" text over the whole screen) and the Flash movies.
 
    The box is low in the middle, where the player's car also is. No rule that
    moves it for a car was found in the scripts read.
 4. **Correction**: none. Moving either text would be invented.
 5. **Verification**: `a_subtitle_starts_in_the_middle_box_below_the_prompt`
    (`gui_runtime.rs`): the layout's boxes and the scripts' order of calls, on
-   made-up widgets, a split line included. It guards what already held.
+   made-up widgets, a split line included.
+   `the_vehicle_name_meets_a_subtitle_at_4_3_not_16_9` (same file): the name's box
+   and the subtitle's at 16:9 and 4:3. Both guard what already held.
 6. **Left**:
    - a 360 frame (Xenia) of a subtitle, to confirm 403 of 1280;
    - ours leaves out the box, anchors and viewport `SplitText` copies. No
