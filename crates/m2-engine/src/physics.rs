@@ -2870,6 +2870,8 @@ struct VehicleBody {
     hinge: Option<TurretHinge>,
     /// Held where it is ([`Physics::hold_vehicle`]): its body fixed.
     held: bool,
+    /// Somebody has driven it since the last step ([`Physics::drive`]).
+    driven_now: bool,
     /// A car's own `_CarPhysicsV2` handling, kept while an AI driver has
     /// it on [`AI_HANDLING`] ([`Physics::set_driver`]); `None` for
     /// anything else.
@@ -5870,6 +5872,9 @@ impl Physics {
     /// since the last step into scene queries).
     pub fn step(&mut self, dt: f32) {
         let started = std::time::Instant::now();
+        for v in self.vehicles.iter_mut().flatten() {
+            v.driven_now = false;
+        }
         self.velocity_before.clear();
         for h in self.debris.iter().flatten().chain(
             self.ragdolls
@@ -8583,6 +8588,7 @@ impl Physics {
             turret: (turret_colliders, spec.turret_mount()),
             hinge,
             held: false,
+            driven_now: false,
             own_handling: car_hull.then_some(own),
             ai_handling: false,
             player_car: car_hull.then(|| spec.tuning.player_car.unwrap_or(PlayerCar::DEFAULT)),
@@ -8640,6 +8646,7 @@ impl Physics {
         else {
             return;
         };
+        v.driven_now = true;
         // A boat is driven as it floats (`float_boats`), a helicopter as
         // it flies (`fly_helicopters`).
         if let Some(hull) = &mut v.hull {
@@ -9010,6 +9017,17 @@ impl Physics {
                 body.set_angvel(keep + up * rate, true);
             }
         }
+    }
+
+    /// Whether [`drive`](Self::drive) has been called for vehicle `id` since
+    /// the last step. Each call turns a car's front wheels and works its
+    /// gearbox by a step, so one with no input after or before a driver's
+    /// undoes his: only a vehicle nobody drove is to be given none.
+    pub fn driven_now(&self, id: VehicleId) -> bool {
+        self.vehicles
+            .get(id.0)
+            .and_then(Option::as_ref)
+            .is_some_and(|v| v.driven_now)
     }
 
     /// Asks a helicopter to slide right (1) or left (-1), as fast as it can

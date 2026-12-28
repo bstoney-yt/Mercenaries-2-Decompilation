@@ -44,7 +44,8 @@
 //! ([`Traffic::take_orders`]; the port's own rule: whether the 360's goes
 //! back to it isn't traced). What each of the scripts' vehicles is ordered
 //! to do is logged as it comes into play, and again when a driver comes or
-//! goes or the scripts take it over ([`Traffic::order`]).
+//! goes or the scripts take it over ([`Traffic::order`]). Asleep to the
+//! scripts it stands ([`Traffic::asleep`]).
 //!
 //! Each spawner has one vehicle out at a time. A vehicle the player takes
 //! over is still that one, from the 360 code (`Spawner_OccupantGone`
@@ -121,6 +122,8 @@ pub struct Traffic {
     /// The placed vehicles whose driver the scripts have given orders: off
     /// their patrol.
     scripted: HashSet<u32>,
+    /// The scripts' vehicles asleep to them ([`sleep`](Self::sleep)).
+    sleeping: HashSet<u32>,
     /// The scripts' vehicles whose order has been logged: whether each then
     /// had a driver and was under the scripts' orders.
     told: HashMap<VehicleId, (bool, bool)>,
@@ -489,6 +492,36 @@ impl Traffic {
         for v in vehicles {
             self.scripted.remove(v);
         }
+    }
+
+    /// Which of the scripts' vehicles are asleep to them, she being past
+    /// their `HibernationControl` `Distance`
+    /// ([`m2_game::api::Object::awake`]).
+    pub fn sleep(&mut self, asleep: HashSet<u32>) {
+        for g in asleep.symmetric_difference(&self.sleeping) {
+            if self.patrols.contains_key(g) {
+                let now = if asleep.contains(g) {
+                    "falls asleep: it stands where it is"
+                } else {
+                    "is awake"
+                };
+                eprintln!("mission vehicle {g:#x} {now}");
+            }
+        }
+        self.sleeping = asleep;
+    }
+
+    /// Whether `v` is a placed car or tank on its own patrol that is asleep:
+    /// it stands until she is near again. From the 360 code: an object past
+    /// 1.2 x its `Distance` and 7 m hibernates, its components taken down
+    /// (`Hib_HibernateObject` 0x82259B78; docs/fidelity/hibernation.md).
+    pub fn asleep(&self, v: &ParkedVehicle) -> bool {
+        v.guid.is_some_and(|g| self.sleeping.contains(&g))
+            && v.spot
+                .map(|(e, _, _)| e)
+                .or(v.guid)
+                .is_some_and(|e| !self.points.contains_key(&e))
+            && self.patrols(v)
     }
 
     /// Whether vehicle `v` drives a path here.
@@ -1730,7 +1763,9 @@ pub(crate) mod tests {
         (traffic, physics, vec![v])
     }
 
-    /// How far `vehicles[0]` goes in `seconds` of patrol.
+    /// How far `vehicles[0]` goes in `seconds` of patrol, in the order the
+    /// game's tick has it: the step, its AI driver, then the inputs of those
+    /// nobody drove cleared.
     fn goes(
         traffic: &mut Traffic,
         physics: &mut Physics,
@@ -1742,7 +1777,7 @@ pub(crate) mod tests {
         let at = |p: &Physics| p.vehicle_transform(id).unwrap().w_axis.truncate();
         let from = at(physics);
         for _ in 0..(seconds / TICK) as u32 {
-            physics.drive(id, VehicleControls::default());
+            physics.step(TICK);
             traffic.drive(
                 physics,
                 vehicles,
@@ -1750,7 +1785,7 @@ pub(crate) mod tests {
                 &crate::pursuers::Assaults::default(),
                 TICK,
             );
-            physics.step(TICK);
+            crate::game::clear_undriven(physics, &[id]);
         }
         flat(at(physics) - from).length()
     }
@@ -1780,6 +1815,46 @@ pub(crate) mod tests {
         goes(&mut t, &mut p, &v, Some(0), 1.0);
         let far = goes(&mut t, &mut p, &v, None, 5.0);
         assert!(far < 1.0, "hers, went {far:.1} m");
+    }
+
+    // Its path turns off square, as OilCon002's trucks' do from where they
+    // stand: it goes round the corner and on along it. With its inputs
+    // cleared before its driver each tick it ran on straight, its front
+    // wheels a few degrees off.
+    #[test]
+    fn a_placed_truck_gets_round_a_corner_of_its_patrol() {
+        let (mut t, mut p, v) = truck_on_patrol(7, &["seat_driver"]);
+        t.patrols.get_mut(&7).unwrap().route =
+            [(0.0, 0.0), (0.0, 12.0), (30.0, 12.0), (90.0, 12.0)]
+                .map(|(x, z)| Vec3::new(x, 0.0, z))
+                .to_vec();
+        let id = v[0].id.unwrap();
+        let mut wide = 0.0f32;
+        for _ in 0..15 {
+            goes(&mut t, &mut p, &v, None, 1.0);
+            wide = wide.max(p.vehicle_transform(id).unwrap().w_axis.z);
+        }
+        let at = p.vehicle_transform(id).unwrap().w_axis.truncate();
+        assert!(wide < 20.0, "ran {wide:.1} m on before it turned");
+        assert!(at.x > 40.0, "after 15 s at {at:.1}");
+    }
+
+    // Asleep to the scripts a truck on its patrol is one to hold; awake, or
+    // off its patrol, or with none, it is not.
+    #[test]
+    fn a_placed_truck_past_its_distance_is_asleep() {
+        let (mut t, _, v) = truck_on_patrol(7, &["seat_driver"]);
+        assert!(!t.asleep(&v[0]));
+        t.sleep([7].into());
+        assert!(t.asleep(&v[0]));
+        t.sleep(HashSet::new());
+        assert!(!t.asleep(&v[0]));
+        t.sleep([7].into());
+        t.take_orders(7);
+        assert!(!t.asleep(&v[0]));
+        t.release(&[7]);
+        t.patrols.clear();
+        assert!(!t.asleep(&v[0]));
     }
 
     // A truck on its patrol told by the scripts to stop, sent somewhere, or

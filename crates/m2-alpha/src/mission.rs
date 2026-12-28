@@ -111,9 +111,10 @@ const SPEED_FADE: f32 = 12.0;
 /// the scripts take it down or put up another (their tutorial manager
 /// shows one with no time of its own: round 96).
 const MESSAGE_TIME: f32 = 6.0;
-/// The scripts' vehicles are loaded within this far of the player, metres,
-/// and at most this many in play at once (wrecks and those they removed
-/// don't count).
+/// The scripts' vehicles are loaded within this far of the player, metres
+/// (invented), or as far as they are awake if that is farther
+/// ([`wanted_at`]), and at most this many in play at once (wrecks and those
+/// they removed don't count).
 const VEHICLE_REACH: f32 = 300.0;
 const MAX_VEHICLES: usize = 24;
 /// The scripts put vehicles they don't need yet far under the island
@@ -7762,6 +7763,15 @@ impl Fleet {
                 game.authored_guids.insert(g, (at, turn));
             }
         }
+        {
+            let w = mission.world().borrow();
+            let vehicles = game.scene.vehicles.iter().filter_map(|v| v.guid);
+            game.traffic.sleep(
+                vehicles
+                    .filter(|g| w.objects.get(g).is_some_and(|o| !*o.awake))
+                    .collect(),
+            );
+        }
         let now = mission.now();
         self.landing.retain(|_, until| *until > now);
         // The scripts' vehicles' seats ([`m2_game::vehicle_seats`]), from
@@ -7841,8 +7851,8 @@ impl Fleet {
             .iter()
             .filter(|(g, o)| may_load_as_vehicle(**g, o) && !self.requested.contains(*g))
             .filter_map(|(&g, o)| {
-                let d = Vec3::from(o.position).distance(near);
-                (d <= VEHICLE_REACH).then_some((d, g, o))
+                let d = wanted_at(Vec3::from(o.position), near, o.wake_radius())?;
+                Some((d, g, o))
             })
             .filter_map(|(d, g, o)| {
                 let placed = w.placed_as.get(&g).map(String::as_str);
@@ -7870,10 +7880,20 @@ impl Fleet {
                 .map(|o| Vec3::from(o.position)),
             near,
         );
+        // Those farther off that are awake count against farther ones only,
+        // so they never keep one near her from loading.
+        let live_far = (self.requested.iter())
+            .filter_map(|g| w.objects.get(g))
+            .filter(|o| {
+                o.alive && wanted_at(Vec3::from(o.position), near, o.wake_radius()).is_some()
+            })
+            .count();
         drop(w);
         wanted.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let distances: Vec<f32> = wanted.iter().map(|v| v.0).collect();
+        let most = may_load(&distances, live, live_far);
         let w = mission.world().borrow();
-        for (_, g, models) in wanted.into_iter().take(MAX_VEHICLES.saturating_sub(live)) {
+        for (_, g, models) in wanted.into_iter().take(most) {
             self.requested.insert(g);
             // A vehicle's ruin (`M151_Ruin`) stands wrecked.
             if let (Some(o), Some(island)) = (w.objects.get(&g), game.scene.world.as_ref())
@@ -7921,6 +7941,30 @@ impl Fleet {
 /// scripts (AllCon001 runs: the RTR, Pony and Veyron 0x3000xxxx).
 fn may_load_as_vehicle(guid: u32, o: &m2_game::api::Object) -> bool {
     o.alive && !m2_game::api::is_template_guid(guid)
+}
+
+/// How far off a scripts' vehicle at `at` is from her at `near`, if it is
+/// to be loaded: within [`VEHICLE_REACH`], or on the level inside its
+/// `wake` radius. From the 360 code: an object is awake inside 1.2 x its
+/// `HibernationControl` `Distance` (`HibGrid_TestCellSlots` 0x8285B030;
+/// OilCon002's armoured trucks have 425 m, so 510).
+fn wanted_at(at: Vec3, near: Vec3, wake: f32) -> Option<f32> {
+    let d = at.distance(near);
+    let flat = (at - near).with_y(0.0).length();
+    (d <= VEHICLE_REACH || flat < wake).then_some(d)
+}
+
+/// How many of the vehicles wanted at `distances` (nearest first) may load,
+/// with `live` in play within [`VEHICLE_REACH`] and `all` counting those
+/// awake beyond it too.
+fn may_load(distances: &[f32], live: usize, all: usize) -> usize {
+    let near = distances.iter().filter(|d| **d <= VEHICLE_REACH).count();
+    if near < distances.len() {
+        let nearer = near.min(MAX_VEHICLES.saturating_sub(live));
+        nearer.max(distances.len().min(MAX_VEHICLES.saturating_sub(all)))
+    } else {
+        near.min(MAX_VEHICLES.saturating_sub(live))
+    }
 }
 
 /// How many of the loaded vehicles at `positions` count against
@@ -15704,6 +15748,29 @@ mod tests {
             in_play_near([villa + Vec3::Z * (VEHICLE_REACH + 1.0)], villa),
             0
         );
+    }
+
+    // OilCon002's trucks 3 and 4 stand 315 and 366 m from its start, awake
+    // to 510 m; the first, 564 m off, sleeps.
+    #[test]
+    fn a_vehicle_awake_past_the_reach_is_loaded() {
+        let far = |m: f32| wanted_at(Vec3::X * m, Vec3::ZERO, 510.0).is_some();
+        assert!(far(228.0) && far(315.0) && far(366.0));
+        assert!(!far(564.0));
+        // One that sleeps sooner is still loaded within the reach.
+        let near = |m: f32| wanted_at(Vec3::X * m, Vec3::ZERO, 120.0).is_some();
+        assert!(near(250.0) && !near(315.0));
+    }
+
+    #[test]
+    fn far_vehicles_never_keep_a_near_one_from_loading() {
+        // Nothing out: all of them.
+        assert_eq!(may_load(&[10.0, 400.0, 500.0], 0, 0), 3);
+        // As many far ones out as may be: the near one alone.
+        assert_eq!(may_load(&[10.0, 400.0], 0, MAX_VEHICLES), 1);
+        assert_eq!(may_load(&[400.0], 0, MAX_VEHICLES), 0);
+        // The most near her out already: none.
+        assert_eq!(may_load(&[10.0], MAX_VEHICLES, MAX_VEHICLES), 0);
     }
 
     #[test]

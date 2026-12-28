@@ -2633,6 +2633,8 @@ impl Game {
             // Before any AI drives one she has got out of.
             tell_aboard(&mut world.physics, &self.scene.vehicles, driven);
             let hold = world.settings.detail_radius;
+            // Those that may turn out to have nobody driving them.
+            let mut idle = Vec::new();
             for (i, v) in self.scene.vehicles.iter_mut().enumerate() {
                 let Some(id) = v.id else { continue };
                 // A gunship flies by its pilot ([`crate::gunships`]): not
@@ -2659,7 +2661,7 @@ impl Game {
                         .map(|m| m.w_axis.truncate())
                 {
                     let far = at.distance(focus);
-                    if far > hold {
+                    if far > hold || self.traffic.asleep(v) {
                         world.physics.hold_vehicle(id, true);
                     } else if far < hold - HOLD_SLACK
                         && world.physics.vehicle_held(id)
@@ -2690,11 +2692,16 @@ impl Game {
                 // Nobody at the wheel: its inputs are cleared, as the
                 // 360's are when its driver leaves ([`driverless_controls`]):
                 // it rolls on, slowed by its tyres, and a helicopter's lift
-                // is let go.
+                // is let go. Any other's wait until the AI drivers below have
+                // had their turn ([`clear_undriven`]).
                 if driven != Some(i) {
-                    world.physics.set_driver(id, None);
-                    world.physics.drive(id, driverless_controls());
-                    world.physics.fly(id, 0.0);
+                    if v.spec.is_helicopter() {
+                        world.physics.set_driver(id, None);
+                        world.physics.drive(id, driverless_controls());
+                        world.physics.fly(id, 0.0);
+                    } else {
+                        idle.push(id);
+                    }
                 }
             }
             // The armies' patrols with a foe leave their paths for it.
@@ -2881,6 +2888,7 @@ impl Game {
                 walking,
                 dt,
             );
+            clear_undriven(&mut world.physics, &idle);
             split("vehicles: paths and roads");
             crate::spans::time("knocks: pickups run over", || {
                 run_over_pickups(world, &mut self.scene.flights, &self.scene.vehicles);
@@ -11429,6 +11437,38 @@ mod tests {
         }
     }
 
+    // A car an AI steers each tick turns its front wheels all the way over;
+    // one nobody drives has its inputs cleared.
+    #[test]
+    fn an_ai_drivers_steering_builds_up_and_an_empty_cars_is_cleared() {
+        let mut spec = crate::npc::tests::tank(Default::default());
+        (spec.kind, spec.tracked) = ("car".to_owned(), false);
+        for w in &mut spec.wheels {
+            w.steers = w.centre.z > 0.0;
+        }
+        let mut physics = crate::npc::tests::ground();
+        let id = physics.add_vehicle(&spec, Vec3::ZERO, 0.0);
+        let steer = m2_engine::VehicleControls {
+            steer: 1.0,
+            ..Default::default()
+        };
+        let turned = |p: &Physics| {
+            let wheels = p.vehicle_wheels(id);
+            wheels.iter().map(|w| w.0.abs()).fold(0.0, f32::max)
+        };
+        for _ in 0..90 {
+            physics.step(1.0 / 60.0);
+            assert!(!physics.driven_now(id));
+            crate::traffic::drive_ai(&mut physics, id, steer);
+            super::clear_undriven(&mut physics, &[id]);
+        }
+        // The AI handling's lock is 1 rad.
+        assert!(turned(&physics) > 0.95, "turned {:.2}", turned(&physics));
+        physics.step(1.0 / 60.0);
+        super::clear_undriven(&mut physics, &[id]);
+        assert!(turned(&physics) < 0.05, "turned {:.2}", turned(&physics));
+    }
+
     /// The view from the origin along `ahead`.
     fn seen_along(ahead: Vec3) -> Option<m2_engine::Frustum> {
         let lens = Mat4::perspective_rh(1.0, 1.0, 0.1, 1000.0);
@@ -12617,6 +12657,24 @@ fn step_fake_wheels(
 /// and hold, even on a hill).
 pub fn driverless_controls() -> VehicleControls {
     VehicleControls::default()
+}
+
+/// Clears the inputs ([`driverless_controls`]) of those of `idle` that no
+/// driver has driven since the last step.
+///
+/// From the 360 code: a car's handler keeps each input until the next
+/// message for it (0x82189AC8), and the message that clears them comes only
+/// as a driver leaves. Before, every car was cleared each tick and then
+/// driven by its AI: each clearing put its front wheels straight
+/// (`SteerNoInputInertia` 0) and its AI's steering turned them one tick's
+/// swing, a few degrees, so AI cars could hardly turn; and it held the
+/// gearbox out of reverse.
+pub(crate) fn clear_undriven(physics: &mut Physics, idle: &[m2_engine::VehicleId]) {
+    for &id in idle {
+        if !physics.driven_now(id) {
+            physics.drive(id, driverless_controls());
+        }
+    }
 }
 
 /// Tells every vehicle whether she rides it, in any seat: `hers` alone
