@@ -30,8 +30,11 @@ target radius for `proximity` was invented.
 ## Inferred
 
 - A fuse is tested on where the ordnance has come to, after its move.
-- The search at a flyby's start meets the terrain whenever the ground is
-  what raises it, so the mark goes up with the start.
+- The search at a flyby's start finds the terrain whenever the ground is
+  less than half the plane's size under it. The 360 raises such a start,
+  and the mark, only through that search (0x82392D54); its direct ground
+  check raises only a start at or under the ground (0x82392CB8). Ours
+  makes one rule of the two.
 - Every plane has the size 10 m, the 360's value for one with no physics
   record; it reads others' from the record's +0x90.
 

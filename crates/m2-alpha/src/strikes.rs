@@ -118,9 +118,9 @@ struct Shell {
     /// What an obstructed fuse's ray met last frame
     /// (`RuntimeAirstrikeProjectile` +0x20).
     ahead: Option<Vec3>,
-    /// Its template's own speed, m/s (0: none), which that ray's length
-    /// goes by.
-    own_speed: f32,
+    /// Its template's own speed, m/s, which that ray's length goes by;
+    /// `None` with no `ControllerVelocity` record, when it casts none.
+    own_speed: Option<f32>,
     age: f32,
     /// Its `FlightNoise` wobble ([`m2_engine::ordnance::step_wobbling`]),
     /// with its own random numbers' state.
@@ -412,10 +412,13 @@ impl Jet {
 ///
 /// From the 360 code (`Airstrike_Flyby` 0x82392AE8): the ground's height
 /// (0x82194E20) and the search for objects (0x82154020) are both asked at
-/// the start; the height found is the mark's too. Inferred: the search
-/// meets the terrain there whenever the ground is what raises the start,
-/// so the mark goes up with it. Not ported: state 1 (0x82393010), which
-/// then goes round and over what is in the path's way.
+/// the start; the height found is the mark's too. By itself the ground
+/// raises only a start at or under it (0x82392CB8); one less than half the
+/// size over it is raised when the search finds the terrain (0x82392D54).
+/// Inferred: the search finds it whenever the ground is that near, so both
+/// are one rule here and the mark goes up with the start. Not ported:
+/// state 1 (0x82393010), which then goes round and over what is in the
+/// path's way.
 fn over_start(physics: &Physics, from: Vec3, to: Vec3, size: f32) -> (Vec3, Vec3) {
     let inside = Vec3::splat(MAP_HALF - START_INSIDE * PLANE_SIZE);
     let mut from = from.clamp(-inside, inside);
@@ -450,8 +453,9 @@ impl Shell {
     ///   is now; or, heading down, the point the value ahead of it at or
     ///   under the **water**'s surface (`Water_HeightAt` 0x821D15A0; the
     ///   ground is the ray's to find). Else it casts the next frame's ray,
-    ///   the value and twice a frame's flight long, if its template has a
-    ///   speed.
+    ///   the value and twice a frame's flight at its template's speed long,
+    ///   if its template has a `ControllerVelocity` record; a speed of 0
+    ///   there leaves the value alone.
     ///
     /// Inferred: it is tested where it has come to, after its move.
     /// Not ported: a proximity fuse also looks the value ahead for its
@@ -483,9 +487,9 @@ impl Shell {
                 {
                     return true;
                 }
-                if self.own_speed > 0.0 {
+                if let Some(speed) = self.own_speed {
                     self.ahead = physics
-                        .cast_ray(self.at, facing, self.own_speed * dt * 2.0 + near)
+                        .cast_ray(self.at, facing, speed * dt * 2.0 + near)
                         .map(|(d, _)| self.at + facing * d);
                 }
                 false
@@ -601,7 +605,7 @@ impl Strikes {
                     target_object: target.and_then(|(g, _)| g),
                     fuse: *fuse,
                     ahead: None,
-                    own_speed: speed,
+                    own_speed: info.filter(|i| i.controlled).map(|i| i.speed),
                     age: 0.0,
                     timer: info.and_then(|i| i.timer).map(|t| t.0),
                 });
@@ -999,7 +1003,7 @@ mod tests {
                 },
                 &Templates::default(),
             );
-            s.shells[0].own_speed = v.length();
+            s.shells[0].own_speed = Some(v.length());
             s.shells[0].gravity = 0.0;
             s
         }
@@ -1089,10 +1093,45 @@ mod tests {
             // Already that near, it goes off a frame after its first look.
             let mut s = bomb(from.with_y(80.0), v, Fuse::Obstructed(30.0), None);
             assert_eq!(run(&mut s, &p, |_, _| {}).0, 2);
-            // A template with no speed looks at nothing: it hits the roof.
-            let mut s = bomb(from, v, Fuse::Obstructed(30.0), None);
-            s.shells[0].own_speed = 0.0;
-            assert!((run(&mut s, &p, |_, _| {}).1.y - 60.0).abs() < 0.1);
+        }
+
+        /// 0x82391AB0 asks for the `ControllerVelocity` record, not for a
+        /// speed in it: with one of speed 0 it still looks its value ahead,
+        /// with none it hits the roof.
+        #[test]
+        fn an_obstructed_fuse_needs_a_velocity_record_but_no_speed() {
+            let p = world();
+            for controlled in [true, false] {
+                let mut t = Templates::default();
+                t.names.insert(0x8000_0001, "Slow Bomb".into());
+                t.ordnance.projectiles.insert(
+                    0x8000_0001,
+                    m2_engine::ordnance::ProjectileInfo {
+                        controlled,
+                        ..Default::default()
+                    },
+                );
+                let mut s = Strikes::default();
+                s.start(
+                    &Command::Ordnance {
+                        guid: 9,
+                        what: "Slow Bomb".into(),
+                        at: [0.0, 100.0, 200.0],
+                        launch: Launch::Velocity([0.0, -60.0, 0.0]),
+                        fuse: Fuse::Obstructed(30.0),
+                        target: None,
+                        owner: None,
+                    },
+                    &t,
+                );
+                let y = run(&mut s, &p, |_, _| {}).1.y;
+                if controlled {
+                    // A frame after it first ends within 30 m of the roof.
+                    assert!((86.0..=88.1).contains(&y), "{y}");
+                } else {
+                    assert!((y - 60.0).abs() < 0.1, "{y}");
+                }
+            }
         }
 
         /// The water sets it off heading down, which no ray meets.

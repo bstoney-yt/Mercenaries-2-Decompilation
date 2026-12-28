@@ -13668,6 +13668,50 @@ mod tests {
         }
     }
 
+    /// A `proximity` bomb hears each frame where its target is in the
+    /// scripts' world: it goes off by a truck that has driven under it,
+    /// and flies on past the place of one that has been removed.
+    #[test]
+    fn a_proximity_bomb_goes_by_where_its_target_is_in_the_world() {
+        use m2_game::airstrike::{Fuse, Launch};
+        let physics = m2_engine::Physics::default();
+        for removed in [false, true] {
+            let mut backend = m2_render::NullBackend::new();
+            let scene = crate::Scene::new(&mut backend).unwrap();
+            let mut game = Game::new(scene, crate::FlyCamera::looking_at(Vec3::ZERO, Vec3::Z));
+            let mut m = Mission::new(GameData::default(), "Mattias", [0.0; 3]).unwrap();
+            // At launch the truck is far off if it is to drive in, and
+            // already under the bomb if it is to be removed.
+            let under = [0.0, 40.0, 0.0];
+            let first = if removed { under } else { [500.0, 0.0, 0.0] };
+            let truck = m2_game::api::Object::new("A Truck", first);
+            m.world().borrow_mut().insert(0x70, truck);
+            game.scene.strikes.start(
+                &Command::Ordnance {
+                    guid: 0x71,
+                    what: "Test Bomb".into(),
+                    at: [0.0, 100.0, 0.0],
+                    launch: Launch::Velocity([0.0, -60.0, 0.0]),
+                    fuse: Fuse::Proximity(8.0),
+                    target: Some((Some(0x70), first)),
+                    owner: None,
+                },
+                &Templates::default(),
+            );
+            if removed {
+                m.world().borrow_mut().take_object(0x70);
+            } else {
+                m.place(0x70, under, 0.0);
+            }
+            let mut bursts = 0;
+            for _ in 0..60 {
+                bursts += report_strikes(&mut game, &mut m).1;
+                game.scene.strikes.step(&physics, 1.0 / 30.0);
+            }
+            assert_eq!(bursts, u32::from(!removed), "removed: {removed}");
+        }
+    }
+
     /// An effect that burns, started on a prop by a script (the oil rig
     /// tower's flame, with a second fire linked to it), burns no more once
     /// the script stops it or takes the prop away. Neither fire has an end

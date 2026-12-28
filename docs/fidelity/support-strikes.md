@@ -154,7 +154,7 @@ its target and starts homing on the target's transform (table
 | 1 | `distance` | the value, less the distance flown each frame, is used up |
 | 2 | `time` | the value, less dt each frame, is used up |
 | 3 | `proximity` | the target is within the value, or the line from the bomb along its facing for the value meets the target; a lost target turns it into impact |
-| 4 | `obstructed` | what last frame's ray met is within the value of where the ordnance is now; or, heading down, the point the value ahead is at or under the **water**'s surface (`Water_HeightAt` 0x821D15A0). Else it casts the next frame's ray along the facing, for the template's speed × dt × 2 + the value |
+| 4 | `obstructed` | what last frame's ray met is within the value of where the ordnance is now; or, heading down, the point the value ahead is at or under the **water**'s surface (`Water_HeightAt` 0x821D15A0). Else, if the template has a `ControllerVelocity` record (store 0x83652928; its speed may be 0), it casts the next frame's ray along the facing, for that speed × dt × 2 + the value |
 
 Corrected 2026-12-28 (from the listing of 0x82391678): this table said
 "under the ground" for the water test. "Used up" is at or under 0. The
@@ -208,10 +208,13 @@ answers what `airstrike.rs` had as Inferred.
 - The start is kept inside the map less 1.5 × 20 m (`World_ClampInsideBounds`
   0x823953D8), then less 1.5 × its size.
 - Its height is raised to clear what is at the **start**, not at the
-  target: at least the ground there plus half its size, and over every
-  object whose box meets the one half its size about the start, that
-  object's origin plus its box's diagonal plus half its size. When that
-  search finds anything, the target gets the start's height. Corrected
+  target. First, a start at or under the ground goes to the ground plus
+  half its size (0x82392CB8 to 0x82392CC8); one over the ground, however
+  little, is left. Then a search takes every object whose box meets the
+  one half its size about the start: for the terrain, at least the ground
+  plus half its size (0x82392D54 to 0x82392D7C); for any other, its origin
+  plus its box's diagonal plus half its size. When that search finds
+  anything, the target gets the start's height. Corrected
   2026-12-28 from the listing: both the ground query (0x82194E20) and the
   search (0x82154020) are handed the start; this page said the target.
 - What is in the way of the path further on is state 1's business
