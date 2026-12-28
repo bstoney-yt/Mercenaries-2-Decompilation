@@ -54,6 +54,21 @@ pub const WINCH_STATES: [&str; 4] = ["retracted", "deployed", "deploying", "retr
 /// Guids of object templates start here.
 pub const FIRST_TEMPLATE: u32 = 0x3000_0000;
 
+/// Where the guids that go by a template's name start. Those below are
+/// never given: older builds counted templates up from [`FIRST_TEMPLATE`]
+/// as each was first used, and their saves still hold such numbers. Such a
+/// number says nothing of which template it was, so it must find none
+/// rather than another.
+const FIRST_NAMED_TEMPLATE: u32 = FIRST_TEMPLATE + 0x10_0000;
+
+/// How many guids go by a name, from [`FIRST_NAMED_TEMPLATE`] on.
+const NAMED_TEMPLATES: u32 = FIRST_SPAWNED - FIRST_NAMED_TEMPLATE;
+
+/// The guid of the template named `key` (lower case).
+fn named_template(key: &str) -> u32 {
+    FIRST_NAMED_TEMPLATE + m2_assets::name_hash(key) % NAMED_TEMPLATES
+}
+
 /// Whether `guid` is an object template's ([`ScriptWorld::template`]): a
 /// record scripts copy with `Pg.Spawn`, not an object in the world.
 pub fn is_template_guid(guid: u32) -> bool {
@@ -2683,6 +2698,21 @@ impl ScriptWorld {
             .map(|(n, _)| n.as_str())
     }
 
+    /// The templates a save writes by name, as [`crate::savedata::generate`]
+    /// takes them: those made so far that every build finds again by
+    /// `Pg.GetGuidByName`, the ones the template database names.
+    pub fn saved_templates(&self) -> HashMap<u32, String> {
+        let plain = |n: &str| !n.contains(['"', '\\', '\n', '\r', '\0']);
+        self.templates
+            .iter()
+            .filter(|(name, _)| self.is_template(name) && plain(name))
+            .map(|(name, &g)| {
+                let name = self.objects.get(&g).map_or(name, |o| &o.name);
+                (g, name.clone())
+            })
+            .collect()
+    }
+
     /// Whether `name` is an object template's: one the template database
     /// names (`"Supply Drop (GL)"`, `"AMX30"`, the factions' `"OC"`). A
     /// name that only looks like one is not: `"HqInterior"`, which the
@@ -2698,12 +2728,22 @@ impl ScriptWorld {
 
     /// The template `name` names, made on first use: an object scripts
     /// can copy with `Pg.Spawn`, but not in the world.
+    ///
+    /// Its guid goes by its name, so it is the same in every session, as
+    /// the 360's are: there a template's guid is its id in the data
+    /// (Recovered: 0x824A0C38 tells one by its top bit). The numbers
+    /// themselves are the port's own (Invented); a save keeps the name
+    /// instead ([`saved_templates`](Self::saved_templates)).
     pub(crate) fn template(&mut self, name: &str) -> u32 {
         let key = name.to_ascii_lowercase();
         if let Some(&g) = self.templates.get(&key) {
             return g;
         }
-        let g = FIRST_TEMPLATE + self.templates.len() as u32;
+        let mut g = named_template(&key);
+        // Two names with one number: the later takes the next free one.
+        while self.objects.contains_key(&g) {
+            g = FIRST_NAMED_TEMPLATE + (g + 1 - FIRST_NAMED_TEMPLATE) % NAMED_TEMPLATES;
+        }
         self.templates.insert(key, g);
         let mut o = Object::new(name, [0.0; 3]);
         *o.awake = false;
@@ -2825,41 +2865,151 @@ impl ScriptWorld {
         ])
     }
 
-    /// Gives `who` a weapon of each of `templates` (guids) in place of
-    /// what they carried, each with nothing in reserve.
-    fn arm(&mut self, who: u32, templates: &[u32]) {
-        for w in self.inventory.weapons.remove(&who).unwrap_or_default() {
-            self.inventory.carried.remove(&w);
-            self.take_object(w);
+    /// The template a script means by `given`: its guid, a name's guid
+    /// from a save of another session (not made yet in this one), or an
+    /// object whose template it is.
+    fn given_template(&mut self, given: u32) -> Option<u32> {
+        if let Some(name) = self.objects.get(&given).map(|o| o.name.clone()) {
+            return Some(match is_template_guid(given) {
+                true => given,
+                false => self.template(&name),
+            });
         }
+        let name = is_template_guid(given)
+            .then(|| {
+                self.template_names
+                    .iter()
+                    .find(|n| named_template(n) == given)
+            })
+            .flatten()?
+            .clone();
+        Some(self.template(&name))
+    }
+
+    /// A new weapon of `template` in `who`'s hands, with nothing in
+    /// reserve; it is not in their list yet.
+    fn new_weapon(&mut self, who: u32, template: u32) -> Option<u32> {
+        let name = self.objects.get(&template)?.name.clone();
         let at = self.objects.get(&who).map_or([0.0; 3], |o| *o.position);
-        let (mut list, mut names) = (Vec::new(), Vec::new());
-        for &template in templates {
-            let Some(name) = self.objects.get(&template).map(|o| o.name.clone()) else {
-                continue;
+        let guid = self.spawn_guid();
+        let mut o = Object::new(&name, at);
+        if let Some(l) = self.template_labels.get(&name.to_ascii_lowercase()) {
+            o = o.with_label_hashes(l.iter().copied());
+        }
+        self.insert(guid, o);
+        let carried = crate::inventory::Carried {
+            owner: who,
+            template,
+            reserve: 0,
+        };
+        self.inventory.carried.insert(guid, carried);
+        Some(guid)
+    }
+
+    /// Gives `who` the weapons `given` (guids) in place of what they
+    /// carried. Recovered (0x824A0C38): a template's guid makes a fresh
+    /// weapon, here with nothing in reserve; a weapon's own guid gives
+    /// that very weapon, so with the reserve it had (the shooting range
+    /// contracts take hers away and hand the same ones back).
+    fn arm(&mut self, who: u32, given: &[u32]) {
+        let mut had: HashMap<u32, crate::inventory::Carried> = HashMap::new();
+        for w in self.inventory.weapons.remove(&who).unwrap_or_default() {
+            had.extend(self.inventory.carried.remove(&w).map(|c| (w, c)));
+        }
+        let (mut list, mut names, mut kept) = (Vec::new(), Vec::new(), Vec::new());
+        for &g in given {
+            let own = had
+                .remove(&g)
+                .or_else(|| self.inventory.laid_down.remove(&g))
+                .filter(|_| self.objects.contains_key(&g));
+            let weapon = if let Some(c) = own {
+                let c = crate::inventory::Carried { owner: who, ..c };
+                self.inventory.carried.insert(g, c);
+                kept.push(g);
+                Some(g)
+            } else {
+                self.given_template(g).and_then(|t| self.new_weapon(who, t))
             };
-            let guid = self.spawn_guid();
-            let mut o = Object::new(&name, at);
-            if let Some(l) = self.template_labels.get(&name.to_ascii_lowercase()) {
-                o = o.with_label_hashes(l.iter().copied());
+            if let Some(weapon) = weapon {
+                names.extend(self.weapon_name(weapon));
+                list.push(weapon);
             }
-            self.insert(guid, o);
-            self.inventory.carried.insert(
-                guid,
-                crate::inventory::Carried {
-                    owner: who,
-                    template,
-                    reserve: 0,
-                },
-            );
-            list.push(guid);
-            names.push(name);
+        }
+        for w in had.into_keys() {
+            self.take_object(w);
         }
         self.inventory.weapons.insert(who, list);
         self.commands.push(Command::Loadout {
             who,
             weapons: names,
         });
+        for g in kept {
+            if let Some(weapon) = self.weapon_name(g) {
+                let rounds = self.inventory.carried[&g].reserve;
+                self.commands.push(Command::Reserve {
+                    who,
+                    weapon,
+                    rounds,
+                });
+            }
+        }
+    }
+
+    /// The game says what `who` carries: each weapon's template name and
+    /// its reserve, in `GetAllWeapons`' order. The scripts' list follows,
+    /// with no command back: a weapon still there keeps its guid, a new
+    /// one gets one, one gone goes. So the scripts see the guns she
+    /// started with or picked up, as on the 360, where the natives read
+    /// the engine's own list (Recovered: 0x82325EA0, store 0x83656B58).
+    ///
+    /// Not while a change of the scripts' is still on its way to the game.
+    /// A designator is the scripts' own to give and take. Invented: a
+    /// reserve at [`INFINITE_RESERVE`], the port's stand-in for the 360's
+    /// infinite-ammo list (0x823305f0), stays at it whatever the game says.
+    pub fn carries(&mut self, who: u32, held: &[(String, u32)]) {
+        let under_way = self.commands.iter().any(|c| match c {
+            Command::Loadout { who: w, .. }
+            | Command::Reserve { who: w, .. }
+            | Command::DropWeapon { who: w, .. } => *w == who,
+            _ => false,
+        });
+        if under_way {
+            return;
+        }
+        let designator = self.strikes.equipped.get(&who).copied();
+        let mut had = self.inventory.of(who).to_vec();
+        let mut list = Vec::with_capacity(had.len());
+        for (name, reserve) in held {
+            let same = had.iter().position(|&w| {
+                Some(w) != designator
+                    && self
+                        .weapon_name(w)
+                        .is_some_and(|n| n.eq_ignore_ascii_case(name))
+            });
+            let weapon = match same {
+                Some(i) => Some(had.remove(i)),
+                None => {
+                    let template = self.template(name);
+                    self.new_weapon(who, template)
+                }
+            };
+            let Some(weapon) = weapon else { continue };
+            if let Some(c) = self.inventory.carried.get_mut(&weapon)
+                && c.reserve != INFINITE_RESERVE
+            {
+                c.reserve = *reserve;
+            }
+            list.push(weapon);
+        }
+        for w in had {
+            if Some(w) == designator {
+                list.push(w);
+            } else {
+                self.inventory.carried.remove(&w);
+                self.take_object(w);
+            }
+        }
+        self.inventory.weapons.insert(who, list);
     }
 
     /// The name of weapon `weapon`'s template.
@@ -2879,18 +3029,6 @@ impl ScriptWorld {
                     .is_some_and(|n| !self.inventory.thrown.contains(&n.to_ascii_lowercase()))
             })
             .nth(nth)
-    }
-
-    /// Sets `who`'s weapon of template `name` to `rounds` in reserve, as
-    /// the game spends or picks up its ammunition.
-    pub fn set_reserve(&mut self, who: u32, name: &str, rounds: u32) {
-        let found = self.inventory.of(who).iter().copied().find(|&w| {
-            self.weapon_name(w)
-                .is_some_and(|n| n.eq_ignore_ascii_case(name))
-        });
-        if let Some(c) = found.and_then(|w| self.inventory.carried.get_mut(&w)) {
-            c.reserve = rounds;
-        }
     }
 
     /// Notes that `guid`, just spawned from template `lower` (its name in
@@ -4048,6 +4186,11 @@ pub const RETRY: &str = "retry";
 pub const OBJECT_NAME: &str = "__m2_object_name";
 
 pub const SUPPORT_EARS: &str = "__m2_support";
+
+/// The global that tells the save's writer ([`crate::savedata`]) which
+/// guids are templates it writes by name
+/// ([`ScriptWorld::saved_templates`]).
+pub const SAVED_TEMPLATES: &str = "__m2_saved_templates";
 
 /// Installs the libraries over `world`. Functions not written here stay
 /// missing (or stubs, with `ScriptHost::stub_missing_globals`).
@@ -5357,8 +5500,17 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
         }
     };
     add(&inventory, "GetAllWeapons", |w, lua, a| {
-        let list = id(a.first()).map_or(&[][..], |who| w.inventory.of(who));
-        let t = lua.create_sequence_from(list.iter().map(|&g| crate::events::guid_value(g)))?;
+        // Recovered (0x82325EA0): a true second argument leaves out what
+        // she only has for now, a support call's designator; `MrxPlayer`
+        // passes it for its save.
+        let who = id(a.first());
+        let lasting = matches!(a.get(1), Some(Value::Boolean(true)));
+        let designator = who
+            .filter(|_| lasting)
+            .and_then(|who| w.strikes.equipped.get(&who).copied());
+        let list = who.map_or(&[][..], |who| w.inventory.of(who));
+        let list = list.iter().filter(|&&g| Some(g) != designator);
+        let t = lua.create_sequence_from(list.map(|&g| crate::events::guid_value(g)))?;
         values([Value::Table(t)])
     })?;
     add(&inventory, "GetPrimaryWeapon", |w, _, a| {
@@ -7938,6 +8090,17 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
     .set_name("=m2-objectfilter")
     .exec()?;
 
+    // The templates the save's writer names.
+    lua.globals().raw_set(
+        SAVED_TEMPLATES,
+        safe_function(lua, {
+            let w = Rc::clone(world);
+            move |lua, _| {
+                let names = lua.create_table_from(w.borrow().saved_templates())?;
+                Ok(MultiValue::from_vec(vec![Value::Table(names)]))
+            }
+        })?,
+    )?;
     // The port's own name lookup (the HUD shims, tests): an object's name
     // as text, which the scripts' `Object.GetName` no longer gives.
     lua.globals().raw_set(
@@ -9698,9 +9861,229 @@ mod tests {
                 }
             ]
         );
-        w.set_reserve(1, "grenade", 4);
         let all = w.inventory.of(1).to_vec();
+        w.carries(1, &[("Carbine".into(), 9), ("grenade".into(), 4)]);
+        assert_eq!(w.inventory.of(1), all, "the same weapons");
         assert_eq!(w.inventory.carried[&all[1]].reserve, 4);
+    }
+
+    /// The scripts see the weapons the game says she carries: her own
+    /// guns too, which no script handed her.
+    #[test]
+    fn the_scripts_see_what_the_game_says_she_carries() {
+        let (host, world) = setup();
+        let held = |list: &[(&str, u32)]| -> Vec<(String, u32)> {
+            list.iter().map(|&(n, r)| (n.to_owned(), r)).collect()
+        };
+        let list = |args: &str| -> String {
+            host.lua()
+                .load(format!(
+                    r#"local s = ""
+                    for _, w in ipairs(Human.Inventory.GetAllWeapons({args})) do
+                        s = s .. __m2_object_name(Object.GetParent(w)) .. " "
+                            .. Weapon.GetReserveAmmo(w) .. ", "
+                    end
+                    return s"#
+                ))
+                .eval()
+                .unwrap()
+        };
+        let mut w = world.borrow_mut();
+        w.take_commands();
+        w.carries(1, &held(&[("Carbine", 7), ("RPG", 3)]));
+        let was = w.inventory.of(1).to_vec();
+        w.carries(1, &held(&[("RPG", 2), ("Carbine", 7)]));
+        assert_eq!(w.inventory.of(1), [was[1], was[0]], "the same weapons");
+        assert!(w.take_commands().is_empty(), "nothing asked of the game");
+        // The carbine left for another gun: its object goes.
+        w.carries(1, &held(&[("Shotgun", 1), ("RPG", 2)]));
+        assert_eq!(w.inventory.of(1)[1], was[1]);
+        assert!(!w.objects.contains_key(&was[0]));
+        assert!(!w.inventory.carried.contains_key(&was[0]));
+        drop(w);
+        assert_eq!(list("1"), "Shotgun 1, RPG 2, ");
+        // A designator is the scripts' own: it stays, and her save, which
+        // asks for the lasting ones, leaves it out.
+        host.lua()
+            .load(r#"Airstrike.EquipDesignator(1, "Smoke Designator")"#)
+            .exec()
+            .unwrap();
+        let mut w = world.borrow_mut();
+        w.take_commands();
+        w.carries(1, &held(&[("Shotgun", 1), ("RPG", 1)]));
+        drop(w);
+        assert_eq!(list("1"), "Shotgun 1, RPG 1, Smoke Designator 1, ");
+        assert_eq!(list("1, true"), "Shotgun 1, RPG 1, ");
+        // A loadout on its way to the game is not undone by what she
+        // still has there.
+        host.lua()
+            .load(r#"Human.Inventory.SetAllWeapons(1, Pg.GetGuidByName("Carbine"))"#)
+            .exec()
+            .unwrap();
+        world.borrow_mut().carries(1, &held(&[("Shotgun", 1)]));
+        assert_eq!(list("1"), "Carbine 0, ");
+    }
+
+    /// The shooting ranges take her weapons away, hand her theirs, and
+    /// hand the same ones back at the end: with the reserves they had.
+    #[test]
+    fn weapons_taken_and_handed_back_keep_their_reserves() {
+        let (host, world) = setup();
+        world
+            .borrow_mut()
+            .carries(1, &[("Carbine".into(), 7), ("RPG".into(), 3)]);
+        let was = world.borrow().inventory.of(1).to_vec();
+        host.lua()
+            .load(
+                r#"local hers = Human.Inventory.GetAllWeapons(1)
+                for _, w in ipairs(hers) do Human.Inventory.DropWeapon(1, w) end
+                Human.Inventory.SetAllWeapons(1, Pg.GetGuidByName("Shotgun"))
+                Human.Inventory.SetAllWeapons(1, hers)"#,
+            )
+            .exec()
+            .unwrap();
+        let mut w = world.borrow_mut();
+        assert_eq!(w.inventory.of(1), was);
+        let reserve = |weapon: &str, rounds| Command::Reserve {
+            who: 1,
+            weapon: weapon.into(),
+            rounds,
+        };
+        assert!(w.take_commands().ends_with(&[
+            Command::Loadout {
+                who: 1,
+                weapons: vec!["Carbine".into(), "RPG".into()]
+            },
+            reserve("Carbine", 7),
+            reserve("RPG", 3),
+        ]));
+    }
+
+    /// A save keeps each weapon's template by its guid: the next session,
+    /// which has made other templates first or none, finds the same one.
+    #[test]
+    fn a_templates_guid_means_the_same_in_the_next_session() {
+        let (_, first) = setup();
+        let guid = {
+            let mut w = first.borrow_mut();
+            w.template("Crate");
+            w.template("RPG")
+        };
+        assert!(is_template_guid(guid));
+        let (_, next) = setup();
+        let mut w = next.borrow_mut();
+        w.template_names.insert("rpg".into());
+        w.template("Shotgun");
+        w.arm(1, &[guid]);
+        let names: Vec<_> = w
+            .inventory
+            .of(1)
+            .iter()
+            .map(|&g| w.weapon_name(g))
+            .collect();
+        assert_eq!(names, [Some("rpg".to_owned())]);
+    }
+
+    /// Makes `name`'s template as builds up to bf71552c did: numbered in
+    /// the order of first use.
+    fn counted_template(w: &mut ScriptWorld, name: &str) -> u32 {
+        let g = FIRST_TEMPLATE + w.templates.len() as u32;
+        w.templates.insert(name.to_ascii_lowercase(), g);
+        let mut o = Object::new(name, [0.0; 3]);
+        *o.awake = false;
+        w.insert(g, o);
+        g
+    }
+
+    /// Builds up to bf71552c numbered templates in the order of first use:
+    /// such a number, in an old save, says nothing of which template it
+    /// was. It finds none, never another.
+    #[test]
+    fn an_old_saves_template_number_is_never_another_template() {
+        let (host, world) = setup();
+        let mut w = world.borrow_mut();
+        for i in 0..2000 {
+            let g = w.template(&format!("Template {i}"));
+            assert!((FIRST_NAMED_TEMPLATE..FIRST_SPAWNED).contains(&g));
+        }
+        for n in [0, 1, 0x9e, 1999, FIRST_NAMED_TEMPLATE - FIRST_TEMPLATE - 1] {
+            assert_eq!(w.given_template(FIRST_TEMPLATE + n), None);
+        }
+        drop(w);
+        // Nor does a vehicle or a cargo of another template come of one.
+        let nothing: bool = host
+            .lua()
+            .load("return Pg.Spawn(Sys.StringToGuid('0x3000009E'), 0, 0, 0, 0) == nil")
+            .eval()
+            .unwrap();
+        assert!(nothing);
+    }
+
+    /// Two names of one number: the later gets another.
+    #[test]
+    fn templates_of_one_number_get_two() {
+        let mut w = ScriptWorld::default();
+        let first = named_template("rpg");
+        w.insert(first, Object::new("In the way", [0.0; 3]));
+        let g = w.template("RPG");
+        assert_ne!(g, first);
+        assert!((FIRST_NAMED_TEMPLATE..FIRST_SPAWNED).contains(&g));
+    }
+
+    /// The build before this one (bf71552c) loads a save written with it.
+    /// That build is imitated here only in how it numbers templates; the
+    /// rest is this build's code. The weapons are saved by name, which it looks up, so its own
+    /// numbers, counted in the order of first use, don't matter. The
+    /// number alone would have found nothing there.
+    #[test]
+    fn a_build_that_counts_its_templates_finds_the_weapons_of_a_new_save() {
+        let (host, world) = setup();
+        world.borrow_mut().template_names.insert("rpg".into());
+        world
+            .borrow_mut()
+            .carries(1, &[("RPG".into(), 3), ("Carbine".into(), 7)]);
+        host.lua()
+            .load(
+                r#"Scripts = { ["00000001"] = { GenerateSaveData = function()
+                    local kept = {}
+                    for i, w in ipairs(Human.Inventory.GetAllWeapons(1, true)) do
+                        kept[i] = { Object.GetParent(w), Weapon.GetReserveAmmo(w) }
+                    end
+                    return kept
+                end } }"#,
+            )
+            .exec()
+            .unwrap();
+        let text = crate::savedata::generate(host.lua(), 1).unwrap();
+        assert!(text.contains(r#"Pg.GetGuidByName( "RPG" )"#), "{text}");
+        assert!(!text.contains("0x3"), "no template's number: {text}");
+        let new_number = world.borrow_mut().template("RPG");
+
+        let (old, world) = setup();
+        {
+            let mut w = world.borrow_mut();
+            w.template_names.insert("rpg".into());
+            for name in ["Crate", "Carbine", "OC", "RPG"] {
+                counted_template(&mut w, name);
+            }
+            assert!(!w.objects.contains_key(&new_number));
+        }
+        old.lua().globals().set("__text", text).unwrap();
+        let got: Vec<String> = old
+            .lua()
+            .load(
+                r#"local list = {}
+                for i, e in ipairs(loadstring("return " .. __text)()) do list[i] = e[1] end
+                Human.Inventory.SetAllWeapons(1, list)
+                local names = {}
+                for i, w in ipairs(Human.Inventory.GetAllWeapons(1)) do
+                    names[i] = __m2_object_name(Object.GetParent(w))
+                end
+                return names"#,
+            )
+            .eval()
+            .unwrap();
+        assert_eq!(got, ["RPG", "Carbine"]);
     }
 
     #[test]

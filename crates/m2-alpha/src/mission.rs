@@ -5112,7 +5112,6 @@ impl MissionLink {
             // there for good.
             game.combat.fanfare_waiting = (self.failed || self.completed.is_some())
                 && waiting_fanfare(mission.lua()).is_some();
-            mission.set_player_reserve(GRENADE, game.combat.grenades);
             // Called on foot, on land, as the support menu is.
             let on_land = game.on_foot
                 && game.scene.player.as_ref().is_some_and(|p| {
@@ -5238,9 +5237,7 @@ impl MissionLink {
             };
             self.counts.flown += flown;
             self.counts.burst += burst;
-            mission.set_player_reserve("C4", game.combat.charges);
-            let spare = game.combat.rifle_rounds.stored;
-            mission.set_player_reserve(CARBINE, spare.div_ceil(combat::RIFLE_CLIP));
+            mission.set_player_weapons(&game.combat.held_weapons());
             crate::spans::time("scripts: look", || look(game, mission, &mut self.sighted));
             // The score's action level, from those hostile and aware of
             // her, grouped as the 360 does by the seat they are in: the
@@ -5579,25 +5576,8 @@ impl MissionLink {
                              start at 0 until the scripts give them a reserve (the explosives \
                              box shows 0 till then)"
                         );
-                        // The first weapon named is the gun in the
-                        // rifle's place (the first contract's `Carbine`,
-                        // PmcCon001's `Assault Rifle`), as its template
-                        // says; else the carbine.
-                        let gun = weapons
-                            .first()
-                            .and_then(|w| game.scene.arms()?.named(w))
-                            .map(|spec| game.combat.stock(spec));
-                        match gun {
-                            Some(rifle) => {
-                                eprintln!(
-                                    "mission: her gun is the {} ({} a clip)",
-                                    rifle.name, rifle.clip
-                                );
-                                game.combat.scripted_gun(rifle);
-                            }
-                            None => game.combat.carbine_only(),
-                        }
-                        game.combat.carry_thrown(weapons.iter().map(String::as_str));
+                        let arms = game.scene.arms();
+                        game.combat.scripted_weapons(arms, weapons);
                         game.combat.scripted_loadout = true;
                     }
                     Command::Reserve {
@@ -5611,6 +5591,8 @@ impl MissionLink {
                             game.combat.grenades = (*rounds).min(combat::MAX_GRENADES);
                         } else if weapon.eq_ignore_ascii_case("C4") {
                             game.combat.charges = *rounds;
+                        } else if weapon.eq_ignore_ascii_case("Proximity Mine") {
+                            game.combat.mines = *rounds;
                         } else if let Some(s) = game
                             .combat
                             .smoke
@@ -14248,11 +14230,30 @@ mod tests {
 
     /// [`linked`], with `more` run in the bootstrap's `Init`.
     fn linked_with(game: &mut crate::game::Game, load: bool, more: &str) -> super::MissionLink {
+        let save = load.then(|| crate::save::SaveGame {
+            version: 0,
+            hero: None,
+            pmc: None,
+            scripts: Some("{}".into()),
+            info: Default::default(),
+        });
+        linked_from(game, save, more, "", m2_game::mission::GameData::default())
+    }
+
+    /// [`linked_with`], from `save` and `data`, with `scripts` run once the
+    /// bootstrap is there.
+    fn linked_from(
+        game: &mut crate::game::Game,
+        save: Option<crate::save::SaveGame>,
+        more: &str,
+        scripts: &str,
+        data: m2_game::mission::GameData,
+    ) -> super::MissionLink {
         let install = m2_engine::Install {
             root: "nowhere".into(),
             data: "nowhere".into(),
         };
-        let (init, on_load) = if load {
+        let (init, on_load) = if save.is_some() {
             ("", "join_her()")
         } else {
             ("join_her()", "")
@@ -14266,21 +14267,16 @@ mod tests {
                      {on_load}
                      Object.SetHealth(Player.GetCharacter(1), 60)
                  end,
-             }}",
+             }}
+             {scripts}",
             m2_game::mission::BOOTSTRAP
         );
         let mut link =
             super::MissionLink::start(&install, vec![("stand-in".to_owned(), bootstrap)]);
-        if load {
-            assert!(link.set_save(crate::save::SaveGame {
-                version: 0,
-                hero: None,
-                pmc: None,
-                scripts: Some("{}".into()),
-                info: Default::default(),
-            }));
+        if let Some(save) = save {
+            assert!(link.set_save(save));
         }
-        link.begin(m2_game::mission::GameData::default(), game);
+        link.begin(data, game);
         // The join inside the scripts' start, not a later tick's.
         let super::State::Running(mission) = &link.state else {
             panic!("the scripts run");
@@ -14949,6 +14945,277 @@ mod tests {
             panic!("the scripts run");
         };
         assert!(mission.world().borrow().objects[&m2_game::mission::PLAYER].alive);
+    }
+
+    /// What `MrxPlayer` does with her weapons: its save keeps each one's
+    /// template and reserve; its load waits until she is awake, hands them
+    /// back, and fills each new weapon's reserve once that is awake.
+    const KEEPS_HER_WEAPONS: &str = r#"
+        local her = Player.GetCharacter(1)
+        Scripts['%'].GenerateSaveData = function()
+            local kept = {}
+            for i, w in ipairs(Human.Inventory.GetAllWeapons(her, true)) do
+                kept[i] = { Object.GetParent(w), Weapon.GetReserveAmmo(w) }
+            end
+            return { tEquipment = kept }
+        end
+        Scripts['%'].LoadSingleton = function(saved)
+            Event.Create(Event.ObjectHibernation, { her, "a" }, function(kept)
+                local list = {}
+                for i, e in ipairs(kept) do list[i] = e[1] end
+                Human.Inventory.SetAllWeapons(her, list)
+                for i, w in ipairs(Human.Inventory.GetAllWeapons(her)) do
+                    Event.Create(Event.ObjectHibernation, { w, "a" },
+                        Weapon.SetReserveAmmo, { w, kept[i][2] })
+                end
+            end, { saved.tEquipment })
+        end
+    "#;
+
+    /// The rest of a save's data, as builds up to bf71552c wrote it: names,
+    /// counts, a placed object's guid as a value and as a key, and a guid
+    /// kept as text that looks like a template's number.
+    const REST_OF_A_SAVE: &str = "\
+[\"tPmcData\"] = {
+[\"nCash\"] = 125000.000000,
+[\"tStockpile\"] = {
+[\"clusterbomb\"] = {
+[\"nAmt\"] = 2.000000,
+[\"bNew\"] = false,
+},
+},
+},
+[\"tFlowData\"] = {
+[\"tMyFlowData\"] = {
+[\"VzaCon001\"] = 1.000000,
+},
+[\"tActiveMissions\"] = {
+[\"GurJob012\"] = {
+[\"tCollected\"] = {
+[1.000000] = Sys.StringToGuid( '0x0009F305' ),
+},
+},
+},
+},
+[\"tStatsData\"] = {
+[\"tFavVehicle\"] = {
+[\"AMX30\"] = 61.500000,
+},
+},
+[\"tLockedGates\"] = {
+[\"0x3000006C\"] = true,
+},
+[Sys.StringToGuid( '0x0009F306' )] = -12.500000,
+[\"nAvailableCostumes\"] = 3.000000,
+";
+
+    /// The save's text as lines `path = value` in order, her weapons apart:
+    /// what is in it, whatever the order it was written in.
+    fn contents(text: &str) -> (Vec<String>, Vec<String>) {
+        let lua = mlua::Lua::new();
+        lua.globals().set("text", text).unwrap();
+        let all: Vec<String> = lua
+            .load(
+                r#"
+                Sys = { StringToGuid = function(s) return "guid " .. s end }
+                Pg = { GetGuidByName = function(s) return "template " .. s end }
+                local out = {}
+                local function walk(t, path)
+                    for k, v in pairs(t) do
+                        local at = path .. "/" .. type(k) .. " " .. tostring(k)
+                        if type(v) == "table" then
+                            out[#out + 1] = at
+                            walk(v, at)
+                        else
+                            out[#out + 1] = at .. " = " .. type(v) .. " " .. tostring(v)
+                        end
+                    end
+                end
+                walk(assert(loadstring("return " .. text))(), "")
+                table.sort(out)
+                return out
+                "#,
+            )
+            .eval()
+            .unwrap();
+        all.into_iter()
+            .partition(|l| l.starts_with("/string tEquipment"))
+    }
+
+    /// Loads a save whose weapon list is `equipment`, through the file's
+    /// own bytes; plays a little, and gives the game and what it then
+    /// saves. The scripts are stand-ins: they keep her weapons as
+    /// `MrxPlayer` does and hand the rest back as it came.
+    fn load_old_save(equipment: &str) -> (crate::game::Game, String) {
+        use crate::save::{PmcSave, SaveGame};
+        let text = format!("{{\n[\"tEquipment\"] = {{\n{equipment}}},\n{REST_OF_A_SAVE}}}\n");
+        let written = SaveGame {
+            pmc: Some(PmcSave {
+                cash: 125_000.0,
+                fuel: 240.0,
+                stock: Vec::new(),
+            }),
+            scripts: Some(text.clone()),
+            ..SaveGame::of(crate::hero::Hero::Jennifer)
+        };
+        let save = SaveGame::from_record(&written.to_record(1_795_000_000).unwrap()).unwrap();
+        assert_eq!(save.scripts, written.scripts);
+        assert_eq!((save.pmc.clone(), save.hero), (written.pmc, written.hero));
+        let scripts = format!(
+            r#"
+            local s = Scripts['%']
+            local join = s.LoadSingleton
+            {KEEPS_HER_WEAPONS}
+            local keep, load, rest = s.GenerateSaveData, s.LoadSingleton, {{}}
+            s.LoadSingleton = function(saved)
+                rest = saved
+                join()
+                load(saved)
+            end
+            s.GenerateSaveData = function()
+                local t = keep()
+                for k, v in pairs(rest) do
+                    if not (k == "tEquipment") then t[k] = v end
+                end
+                return t
+            end
+            -- Templates this session has used before the save loads.
+            for _, name in ipairs({{ "AMX30", "RPG", "Grenade" }}) do
+                Pg.GetGuidByName(name)
+            end
+            "#
+        )
+        .replace('%', &format!("{:08x}", m2_game::mission::BOOTSTRAP));
+        let data = m2_game::mission::GameData {
+            template_names: ["amx30", "rpg", "grenade", "c4", "carbine"]
+                .map(String::from)
+                .into(),
+            ..Default::default()
+        };
+        let mut game = test_game();
+        game.combat.set_thrown(
+            crate::combat::tests::thrown_weapon(20, "Grenade", 9, 1),
+            Some(crate::combat::tests::thrown_weapon(30, "C4", 5, 2)),
+            None,
+        );
+        let mut link = linked_from(&mut game, Some(save), "", &scripts, data);
+        for _ in 0..8 {
+            link.tick(&mut game, 0.1);
+        }
+        let again = link.script_save().expect("the scripts save");
+        let (_, was) = contents(&text);
+        let (_, is) = contents(&again);
+        assert_eq!(is, was, "nothing else in the save is lost or changed");
+        assert!(was.len() > 15, "{was:?}");
+        (game, again)
+    }
+
+    /// She has the carbine alone, one clip in it, and that is what is
+    /// saved from then on, by name.
+    fn has_the_carbine_alone(game: &crate::game::Game, saved: &str) {
+        use crate::combat::Rounds;
+        let c = &game.combat;
+        assert_eq!(c.rifle.name, "Carbine");
+        assert_eq!(c.rifle_rounds, Rounds::of(30, 30));
+        assert_eq!(c.second, None);
+        assert_eq!((c.grenades, c.charges), (0, 0));
+        let (weapons, _) = contents(saved);
+        assert!(
+            weapons
+                .contains(&"/string tEquipment/number 1/number 1 = string template Carbine".into()),
+            "{weapons:?}"
+        );
+        assert!(!saved.contains("'0x3"), "no template's number: {saved}");
+    }
+
+    /// A save of builds up to bf71552c with no weapon in it, as most of
+    /// theirs are: the 360's `SetAllWeapons` would leave her nothing at
+    /// all (0x82326218); the port's carbine stays, and no more.
+    #[test]
+    fn an_old_save_with_no_weapons_loads_whole() {
+        let (game, saved) = load_old_save("");
+        has_the_carbine_alone(&game, &saved);
+    }
+
+    /// One with weapons by those builds' own numbers, counted in the order
+    /// of first use: 0x30000000 and 0x30000001 would be the AMX30 and the
+    /// RPG if this session still counted. They are none here.
+    #[test]
+    fn an_old_save_with_old_weapon_numbers_loads_whole() {
+        let (game, saved) = load_old_save(
+            "[1.000000] = {\n[1.000000] = Sys.StringToGuid( '0x30000001' ),\n[2.000000] = 9.000000,\n},\n\
+             [2.000000] = {\n[1.000000] = Sys.StringToGuid( '0x30000000' ),\n[2.000000] = 4.000000,\n},\n\
+             [3.000000] = {\n[1.000000] = Sys.StringToGuid( '0x3000009E' ),\n[2.000000] = 2.000000,\n},\n",
+        );
+        has_the_carbine_alone(&game, &saved);
+    }
+
+    /// One written now, by name, gives her the weapons themselves.
+    #[test]
+    fn a_new_save_gives_her_weapons_back_in_the_next_session() {
+        use crate::combat::{Rounds, Weapon};
+        let (game, saved) = load_old_save(
+            "[1.000000] = {\n[1.000000] = Pg.GetGuidByName( \"Carbine\" ),\n[2.000000] = 5.000000,\n},\n\
+             [2.000000] = {\n[1.000000] = Pg.GetGuidByName( \"RPG\" ),\n[2.000000] = 2.000000,\n},\n\
+             [3.000000] = {\n[1.000000] = Pg.GetGuidByName( \"Grenade\" ),\n[2.000000] = 3.000000,\n},\n",
+        );
+        let c = &game.combat;
+        assert_eq!(c.rifle_rounds, Rounds::of(30 + 5 * 30, 30));
+        assert_eq!(c.second, Some(Weapon::Rpg));
+        assert_eq!(c.launcher_rounds, Some(Rounds::of(3, 1)));
+        assert_eq!(c.grenades, 3);
+        assert!(!saved.contains("'0x3"), "{saved}");
+        assert!(saved.contains(r#"Pg.GetGuidByName( "RPG" )"#), "{saved}");
+    }
+
+    /// A Retry gives her back the weapons she had as the contract started:
+    /// her own rifle and launcher, which no script had handed her, and
+    /// what she throws. She got an empty loadout (bot night 2026-12-28:
+    /// 30 rounds, no rockets, no grenades on every second and third try).
+    #[test]
+    fn a_retry_gives_her_back_the_weapons_she_started_with() {
+        use crate::combat::{Rounds, Weapon, tests::thrown_weapon};
+        let mut game = test_game();
+        game.combat.set_thrown(
+            thrown_weapon(20, "Grenade", 9, 1),
+            Some(thrown_weapon(30, "C4", 5, 2)),
+            None,
+        );
+        game.combat.rifle_rounds = Rounds::of(240, 30);
+        (game.combat.grenades, game.combat.charges) = (4, 3);
+        let mut link = linked(&mut game, false);
+        let super::State::Running(mission) = &mut link.state else {
+            panic!("the scripts run");
+        };
+        let bootstrap = format!("{:08x}", m2_game::mission::BOOTSTRAP);
+        mission
+            .run(&KEEPS_HER_WEAPONS.replace('%', &bootstrap), "weapons")
+            .unwrap();
+        for _ in 0..2 {
+            link.tick(&mut game, 0.1);
+        }
+        let super::State::Running(mission) = &mut link.state else {
+            panic!("the scripts run");
+        };
+        mission.keep_retry().unwrap();
+        // She spends most of it, and dies.
+        game.combat.rifle_rounds = Rounds::of(12, 30);
+        game.combat.launcher_rounds = Some(Rounds::default());
+        (game.combat.grenades, game.combat.charges) = (0, 0);
+        die(&mut link, &mut game);
+        link.answer_fanfare(1, true);
+        for _ in 0..8 {
+            link.tick(&mut game, 0.1);
+        }
+        let c = &game.combat;
+        assert_eq!(c.rifle_rounds, Rounds::of(240, 30));
+        assert_eq!(c.second, Some(Weapon::Rpg));
+        assert_eq!(
+            c.launcher_rounds,
+            Some(Rounds::of(1 + crate::combat::RPG_SPARE, 1))
+        );
+        assert_eq!((c.grenades, c.charges), (4, 3));
+        assert_eq!(c.weapon, Weapon::Rifle, "the rifle is in hand");
     }
 
     /// #1639: the scripts' `Player.ClearGPS` reaches the game, which the

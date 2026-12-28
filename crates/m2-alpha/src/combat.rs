@@ -3031,6 +3031,9 @@ pub struct Combat {
     /// one the scripts handed her.
     pub rifle: Rifle,
     pub own_rifle: bool,
+    /// She was handed a launcher and no gun for the rifle's place
+    /// ([`Combat::scripted_gun`]): `rifle` is not hers.
+    no_rifle: bool,
     /// The contract's scripts have handed her her weapons or their
     /// reserves (`Command::Loadout`, `Command::Reserve`): what she carries
     /// to throw is theirs, not her template's.
@@ -3640,6 +3643,7 @@ impl Default for Combat {
             launcher_rounds: Some(Rounds::of(1 + RPG_SPARE, 1)),
             rifle: Rifle::default(),
             own_rifle: true,
+            no_rifle: false,
             scripted_loadout: false,
             hero_damage: HeroDamage::default(),
             rifle_rounds: Rounds::of(RIFLE_CLIP + RIFLE_SPARE, RIFLE_CLIP),
@@ -4152,6 +4156,7 @@ impl Combat {
             let old = std::mem::replace(&mut self.rifle, gun);
             self.rifle_rounds = Rounds::of(rounds.min(clip + self.rifle.spare), clip);
             self.own_rifle = false;
+            self.no_rifle = false;
             self.changing = None;
             return Some((old, kept));
         }
@@ -4228,6 +4233,7 @@ impl Combat {
     pub fn carbine_only(&mut self) {
         self.rifle = self.carbine.clone();
         self.own_rifle = false;
+        self.no_rifle = false;
         self.rifle_rounds = Rounds::of(RIFLE_CLIP, RIFLE_CLIP);
         self.changing = None;
         self.second = None;
@@ -4269,8 +4275,102 @@ impl Combat {
         }
         self.carbine_only();
         self.rifle_rounds = Rounds::default();
+        self.no_rifle = true;
         let clip = gun.clip.max(1);
         self.equip_gun(gun, clip);
+    }
+
+    /// Hands her `gun` beside the first of the scripts' loadout, on her
+    /// back: one clip in, nothing in reserve. Whether there was room.
+    ///
+    /// Recovered (0x824A0C38): a loadout gives up to two primaries, the
+    /// first in use and the second stowed. Here the two must be a gun and
+    /// a launcher, as the port has one place for each ([`Rifle::slot`],
+    /// Invented); a second of the same kind is left out.
+    pub fn stowed_gun(&mut self, gun: Rifle) -> bool {
+        let room = match gun.slot() {
+            Weapon::Rifle => self.no_rifle,
+            _ => self.second.is_none(),
+        };
+        if room {
+            let in_hand = self.weapon;
+            let clip = gun.clip.max(1);
+            self.equip_gun(gun, clip);
+            self.weapon = in_hand;
+        }
+        room
+    }
+
+    /// The scripts hand her the weapons `names` in place of hers, each
+    /// with nothing in reserve: the first gun named in her hand (the first
+    /// contract's `Carbine`, PmcCon001's `Assault Rifle`), as its template
+    /// in `arms` says, a second on her back; with none named, the carbine.
+    pub fn scripted_weapons(&mut self, arms: Option<&m2_engine::weapons::Arms>, names: &[String]) {
+        let guns: Vec<Rifle> = names
+            .iter()
+            .filter_map(|name| {
+                if let Some(spec) = arms.and_then(|a| a.named(name)) {
+                    return Some(self.stock(spec));
+                }
+                [&self.carbine, &self.rpg, &self.gl]
+                    .into_iter()
+                    .find(|g| g.name.eq_ignore_ascii_case(name))
+                    .cloned()
+            })
+            .take(2)
+            .collect();
+        let mut guns = guns.into_iter();
+        match guns.next() {
+            Some(gun) => {
+                eprintln!("mission: her gun is the {} ({} a clip)", gun.name, gun.clip);
+                self.scripted_gun(gun);
+            }
+            None => self.carbine_only(),
+        }
+        for gun in guns {
+            let name = gun.name.clone();
+            let room = self.stowed_gun(gun);
+            eprintln!(
+                "mission: her other gun is the {name}{}",
+                if room { "" } else { ": no place for it" }
+            );
+        }
+        self.carry_thrown(names.iter().map(String::as_str));
+    }
+
+    /// What she carries, as the scripts list it: each weapon's template
+    /// name and its spare clips (what she has to throw: how many). The
+    /// guns first, the one in hand before the other, then what she
+    /// throws, the chosen one first (Recovered: 0x82325EA0).
+    ///
+    /// The 360 counts whole spare clips and a reload uses one up
+    /// (0x82285118); here a clip's unspent rounds go back to the spare
+    /// ones, so a part of a clip isn't counted (Invented).
+    pub fn held_weapons(&self) -> Vec<(String, u32)> {
+        let clips = |g: &Rifle, r: Rounds| (g.name.clone(), r.stored / g.clip.max(1));
+        let mut held = Vec::new();
+        if !self.no_rifle {
+            held.push(clips(&self.rifle, self.rifle_rounds));
+        }
+        if self.second.is_some() {
+            held.push(clips(
+                &self.launcher,
+                self.launcher_rounds.unwrap_or_default(),
+            ));
+            if self.weapon != Weapon::Rifle {
+                held.rotate_right(1);
+            }
+        }
+        let n = self.throwables.len();
+        for i in (0..n).map(|k| (self.explosive + k) % n) {
+            if let Some(t) = self.throwables[i]
+                .as_ref()
+                .filter(|_| self.carries_thrown(i))
+            {
+                held.push((t.name.clone(), self.explosives(i)));
+            }
+        }
+        held
     }
 
     /// Has her carry her own rifle `rifle` (free roam), full: a clip in
@@ -4279,6 +4379,7 @@ impl Combat {
         self.rifle_rounds = Rounds::of(rifle.clip + rifle.spare, rifle.clip);
         self.rifle = rifle;
         self.own_rifle = true;
+        self.no_rifle = false;
         self.changing = None;
     }
 
@@ -6495,6 +6596,18 @@ impl Combat {
         }
     }
 
+    /// Says who shot her, from where, and what it took: the log named the
+    /// round alone, not whose it was.
+    fn log_round_on_her(&self, who: &str, from: Vec3, at: Vec3, lost: f32) {
+        eprintln!(
+            "hurt: a round {:08x} by {who} at {from:.1}, {:.0} m off, hits her at {at:.1}: \
+             {lost:.1} lost, {:.1} left",
+            self.firing,
+            from.distance(at),
+            self.hp
+        );
+    }
+
     /// A soldier's round that, flying `dir` from `at`, struck `hit` (metres
     /// along, and whom) or passed her (`her`: where), does what his
     /// hitscan round did there: an enemy of his struck is hurt by his
@@ -6541,6 +6654,7 @@ impl Combat {
                 cell: Some(self.hero_scale(key)),
             });
             let lost = self.hurt_player(f, damage, Some(from));
+            self.log_round_on_her(&format!("{shooter:#x}, on foot"), from, closest, lost);
             self.tally.taken_rounds += lost;
             self.tally.rounds_on_her += u32::from(lost > 0.0);
         }
@@ -8017,6 +8131,10 @@ impl Combat {
                                 cell: Some(cell),
                             });
                             let lost = self.hurt_player(f, taken, Some(from));
+                            let gunner = f.vehicles.get(i).map_or_else(String::new, |v| {
+                                format!("the crew of {} with its {}", v.spec.label, m.weapon.name)
+                            });
+                            self.log_round_on_her(&gunner, from, her, lost);
                             self.tally.taken_rounds += lost;
                             self.tally.rounds_on_her += u32::from(lost > 0.0);
                         }
@@ -16942,6 +17060,39 @@ pub(crate) mod tests {
         combat.round_on_person(&mut people, 1, (6.0, 3.0), None, Vec3::ZERO, None);
         assert!((people.npcs[1].hp - (75.0 - 6.0 * 3.0 * 0.25)).abs() < 1e-4);
         assert_eq!((combat.tally.hits, combat.tally.kills), (6, 1));
+    }
+
+    #[test]
+    fn a_loadout_gives_a_gun_and_a_launcher_the_first_in_hand() {
+        let of = |list: &[(&str, u32)]| -> Vec<(String, u32)> {
+            list.iter().map(|&(n, r)| (n.to_owned(), r)).collect()
+        };
+        let hand = |list: &[&str]| -> Combat {
+            let mut c = Combat::default();
+            let list: Vec<String> = list.iter().map(|&n| n.to_owned()).collect();
+            c.scripted_weapons(None, &list);
+            c
+        };
+        let mut c = hand(&["Carbine", "RPG"]);
+        assert_eq!(c.weapon, Weapon::Rifle);
+        assert_eq!(c.launcher_rounds, Some(Rounds::of(1, 1)), "none spare");
+        assert_eq!(c.held_weapons(), of(&[("Carbine", 0), ("RPG", 0)]));
+        // The one in hand is first; a part of a clip is not a spare clip.
+        c.weapon = Weapon::Rpg;
+        c.rifle_rounds.stored = 2 * RIFLE_CLIP - 1;
+        assert_eq!(c.held_weapons(), of(&[("RPG", 0), ("Carbine", 1)]));
+        // The launcher first: in hand, the rifle on her back.
+        let c = hand(&["RPG", "Carbine"]);
+        assert_eq!(c.weapon, Weapon::Rpg);
+        assert_eq!(c.rifle_rounds, Rounds::of(RIFLE_CLIP, RIFLE_CLIP));
+        // Alone, it leaves no rifle to list; a gun taken up is one again.
+        let mut c = hand(&["RPG"]);
+        assert_eq!(c.held_weapons(), of(&[("RPG", 0)]));
+        c.equip_gun(Rifle::default(), RIFLE_CLIP);
+        assert_eq!(c.held_weapons(), of(&[("Carbine", 0), ("RPG", 0)]));
+        // One launcher has the launcher's place: a second has none.
+        let c = hand(&["RPG", "Grenade Launcher"]);
+        assert_eq!(c.held_weapons(), of(&[("RPG", 0)]));
     }
 
     #[test]

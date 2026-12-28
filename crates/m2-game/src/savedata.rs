@@ -23,6 +23,14 @@
 //! is left out, where the 360's writer is not seen to guard against one;
 //! the 96 KiB buffer's limit is not kept.
 //!
+//! **Invented:** an object template (the weapons she carries, the only
+//! templates in the data) is written by its name,
+//! `Pg.GetGuidByName( "Carbine" )`, where the 360 writes its guid. There
+//! the guid is the template's id in the data. The port's is its own
+//! number, which builds up to bf71552c gave out in the order of first use,
+//! so it meant nothing in another session. Reading the text runs it, so
+//! any build finds the template whatever its own numbers are.
+//!
 //! The text is packed into the 360's save record as the engine packs its
 //! own ([`crate::save_record`]). Loading it hands it back to the bootstrap
 //! (`LoadSingleton(data)` instead of a new game's `LoadSingleton(nil)`:
@@ -42,6 +50,7 @@ local function value_ok(v)
     local t = type(v)
     return key_ok(v) or t == "boolean" or t == "table"
 end
+local templates = {}
 local function scalar(v)
     local t = type(v)
     if t == "number" then return format("%f", v)
@@ -49,7 +58,11 @@ local function scalar(v)
     elseif t == "boolean" then return tostring(v)
     else
         local hex = string.match(tostring(v), "(%x+)$")
-        return format("Sys.StringToGuid( '0x%08X' )", hex and tonumber(hex, 16) or 0)
+        local guid = hex and tonumber(hex, 16) or 0
+        if templates[guid] then
+            return 'Pg.GetGuidByName( "' .. templates[guid] .. '" )'
+        end
+        return format("Sys.StringToGuid( '0x%08X' )", guid)
     end
 end
 local function body(t, seen, out)
@@ -69,6 +82,8 @@ local function body(t, seen, out)
     seen[t] = nil
 end
 function __m2_save_text(t)
+    local names = rawget(_G, "__m2_saved_templates")
+    templates = names and names() or {}
     local out = { "{\n" }
     if type(t) == "table" then body(t, {}, out) end
     out[#out + 1] = "}\n"
@@ -337,6 +352,28 @@ mod tests {
             .eval()
             .unwrap();
         assert_eq!(v, f64::from(0x9f305));
+    }
+
+    /// A template is written by its name, as a key too; any other guid
+    /// stays as the 360 writes it.
+    #[test]
+    fn a_template_is_written_by_its_name() {
+        let lua = Lua::new();
+        for (name, guid) in [("__carbine", 0x3123_4567), ("__placed", 0x9f305)] {
+            let g = mlua::Value::LightUserData(mlua::LightUserData(guid as usize as *mut _));
+            lua.globals().set(name, g).unwrap();
+        }
+        lua.load("function __m2_saved_templates() return { [0x31234567] = 'Carbine' } end")
+            .exec()
+            .unwrap();
+        assert_eq!(
+            written(&lua, "t = { __carbine }"),
+            "{\n[1.000000] = Pg.GetGuidByName( \"Carbine\" ),\n}\n"
+        );
+        assert_eq!(
+            written(&lua, "t = { [__carbine] = __placed }"),
+            "{\n[Pg.GetGuidByName( \"Carbine\" )] = Sys.StringToGuid( '0x0009F305' ),\n}\n"
+        );
     }
 
     #[test]
