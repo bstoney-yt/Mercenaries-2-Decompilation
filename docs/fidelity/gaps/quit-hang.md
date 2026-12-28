@@ -102,9 +102,10 @@ stuck quit now ends the program instead of standing for ever.**
    renderer goes (closing, and to the front end), as the game starts again
    (also after a renderer slower than the limit of the stuck step), with a
    log that takes nothing (both ways), and in an exit handler. The check's
-   limit is short only where it gets stuck, so the machine's speed does not
-   matter. With the matching piece of the first change taken out, the process
-   never ended in each. The menus' own buttons were not pressed.
+   limit is short only where it can get stuck, so the machine's speed does
+   not matter; it is the check's own, so that a limit in play is a step's is
+   tested in `unload.rs`, not here. With the matching piece of the first
+   change taken out, the process never ended in each. The menus' own buttons were not pressed.
    `unload.rs`'s tests: a stuck step is named, a quick one is not; a quit
    whose steps each end in time is not ended, however long it is in all; the
    renderer, HUD renderer and sound are made and let go five times in one

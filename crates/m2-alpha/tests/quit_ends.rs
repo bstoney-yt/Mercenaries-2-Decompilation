@@ -92,10 +92,12 @@ fn a_quit_stuck_in_a_step_ends_and_the_log_names_it() {
     );
 }
 
+/// Where the game writes to standard error itself (not on Windows), the
+/// quit's first line is already stuck.
 #[test]
 fn a_quit_stuck_with_a_log_that_takes_nothing_ends_too() {
     let (_reader, writer) = full_pipe();
-    let mut child = game(&["--quit-limit-check", "step"], writer.into());
+    let mut child = game(&["--quit-limit-check", "log-step"], writer.into());
     let status = ended(&mut child, NEVER);
     assert!(status.is_some(), "the process never ended");
 }
@@ -184,7 +186,9 @@ fn a_quit_to_the_menu_stuck_in_starting_again_ends_as_a_failure() {
 
 /// A slow machine: the renderer takes longer to go than the limit of the
 /// step that is stuck later. It ends by itself, so it must not be what ends
-/// the program.
+/// the program. This holds the check itself to that, whose limits are its
+/// own; that a limit in play is a step's, not the whole quit's, is held by
+/// `unload.rs`'s `a_slow_quit_whose_steps_each_end_in_time_is_not_ended`.
 #[test]
 fn a_slow_step_before_the_stuck_one_does_not_end_the_program() {
     assert_given_up("slow", 1, "the new world starting");

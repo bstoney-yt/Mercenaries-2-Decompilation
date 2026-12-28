@@ -293,6 +293,10 @@ pub enum Stuck {
     /// As [`Rebuild`](Self::Rebuild), after a renderer that is slow to go
     /// but does.
     Slow,
+    /// As [`Step`](Self::Step), the log taking nothing from the start: where
+    /// the game writes to standard error itself (not on Windows), the
+    /// quit's first line is what gets stuck, before that step.
+    LogStep,
     /// Closing the program, the log taking nothing.
     LogExit,
     /// On the way to the front end, the log taking nothing.
@@ -309,6 +313,7 @@ impl Stuck {
             "menu" => Self::Menu,
             "rebuild" => Self::Rebuild,
             "slow" => Self::Slow,
+            "log-step" => Self::LogStep,
             "log-exit" => Self::LogExit,
             "log-menu" => Self::LogMenu,
             "end" => Self::End,
@@ -345,13 +350,36 @@ struct Check {
 
 static CHECK: OnceLock<Check> = OnceLock::new();
 
+/// [`Stuck::Step`]'s own step.
+const CHECK_STEP: &str = "a step that never ends";
+
+impl Check {
+    fn of(stuck: Stuck) -> Self {
+        const RENDERER: &str = "the renderer";
+        Self {
+            stuck_at: match stuck {
+                Stuck::Step | Stuck::LogStep => Some(CHECK_STEP),
+                Stuck::Exit | Stuck::Menu => Some(RENDERER),
+                Stuck::Rebuild | Stuck::Slow => Some(NEW_WORLD),
+                Stuck::LogExit | Stuck::LogMenu | Stuck::End => None,
+            },
+            slow_at: (stuck == Stuck::Slow).then_some(RENDERER),
+            stuck_log: matches!(stuck, Stuck::LogStep | Stuck::LogExit | Stuck::LogMenu),
+        }
+    }
+
+    fn limit(&self, step: &str) -> Duration {
+        if self.stuck_log || self.stuck_at == Some(step) {
+            CHECK_SHORT
+        } else {
+            CHECK_FAR
+        }
+    }
+}
+
 /// The limit of `step`: `limit`, or a check's.
 fn checked(step: &str, limit: Duration) -> Duration {
-    match CHECK.get() {
-        None => limit,
-        Some(c) if c.stuck_log || c.stuck_at == Some(step) => CHECK_SHORT,
-        Some(_) => CHECK_FAR,
-    }
+    CHECK.get().map_or(limit, |c| c.limit(step))
 }
 
 fn stand_still() -> ! {
@@ -360,24 +388,13 @@ fn stand_still() -> ! {
     }
 }
 
-/// Sets `stuck` up, before the window opens; for [`Stuck::Step`] it is
-/// the whole check.
+/// Sets `stuck` up, before the window opens; for [`Stuck::Step`] and
+/// [`Stuck::LogStep`] it is the whole check.
 pub fn check(stuck: Stuck) {
-    const STEP: &str = "a step that never ends";
-    const RENDERER: &str = "the renderer";
-    let _ = CHECK.set(Check {
-        stuck_at: match stuck {
-            Stuck::Step => Some(STEP),
-            Stuck::Exit | Stuck::Menu => Some(RENDERER),
-            Stuck::Rebuild | Stuck::Slow => Some(NEW_WORLD),
-            Stuck::LogExit | Stuck::LogMenu | Stuck::End => None,
-        },
-        slow_at: (stuck == Stuck::Slow).then_some(RENDERER),
-        stuck_log: matches!(stuck, Stuck::LogExit | Stuck::LogMenu),
-    });
-    if stuck == Stuck::Step {
+    let _ = CHECK.set(Check::of(stuck));
+    if matches!(stuck, Stuck::Step | Stuck::LogStep) {
         leave();
-        take_leave().step(STEP);
+        take_leave().step(CHECK_STEP);
     }
     #[cfg(windows)]
     if stuck == Stuck::End {
@@ -569,6 +586,33 @@ mod tests {
             last.contains("GIVEN UP at \"the third\" after 10.0 s"),
             "{said:?}"
         );
+    }
+
+    /// A log that takes nothing may hold the quit up in any step, its first
+    /// one too; without that, only the step made to get stuck is short.
+    #[test]
+    fn a_checks_limit_is_short_wherever_it_can_get_stuck_and_only_there() {
+        for stuck in [Stuck::LogStep, Stuck::LogExit, Stuck::LogMenu] {
+            for step in ["the last frame", "the renderer", CHECK_STEP, NEW_WORLD] {
+                assert_eq!(
+                    Check::of(stuck).limit(step),
+                    CHECK_SHORT,
+                    "{stuck:?}, {step}"
+                );
+            }
+        }
+        for (stuck, at) in [
+            (Stuck::Step, CHECK_STEP),
+            (Stuck::Exit, "the renderer"),
+            (Stuck::Menu, "the renderer"),
+            (Stuck::Rebuild, NEW_WORLD),
+            (Stuck::Slow, NEW_WORLD),
+        ] {
+            for step in ["the last frame", "the renderer", CHECK_STEP, NEW_WORLD] {
+                let want = if step == at { CHECK_SHORT } else { CHECK_FAR };
+                assert_eq!(Check::of(stuck).limit(step), want, "{stuck:?}, {step}");
+            }
+        }
     }
 
     /// The first line blocks for good, as it does when standard error is a
