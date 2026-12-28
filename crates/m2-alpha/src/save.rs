@@ -15,8 +15,10 @@
 //! Where she is, her health, weapons and rounds, the vehicles, wrecks and
 //! the dead are not saved: the 360's record holds none of them, and its
 //! load (`0x8239BE98`, `0x8230C880`, `0x8230C740`, then `LoadSingleton`)
-//! leaves them to the scripts. Checked in the game (#783): loaded the
-//! 360's way she is back at the scripted start, at full health and ammo.
+//! leaves them to the scripts. Their save text keeps the weapons she
+//! carries and each one's reserve (`MrxPlayer`, script 8d35cf13). Checked
+//! in the game (#783), before the text held her weapons: loaded the 360's
+//! way she is back at the scripted start, at full health and ammo.
 //!
 //! **Invented**:
 //!

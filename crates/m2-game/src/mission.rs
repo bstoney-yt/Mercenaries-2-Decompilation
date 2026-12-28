@@ -3150,13 +3150,12 @@ return true
         self.world.borrow().music.faction().to_owned()
     }
 
-    /// The game spent or picked up ammunition: the player's weapon of
-    /// template `weapon` now has `rounds` in reserve, as scripts read it
-    /// (`Weapon.GetReserveAmmo`).
-    pub fn set_player_reserve(&mut self, weapon: &str, rounds: u32) {
+    /// What the player carries now, as scripts read it
+    /// ([`api::ScriptWorld::carries`]).
+    pub fn set_player_weapons(&mut self, held: &[(String, u32)]) {
         let mut w = self.world.borrow_mut();
         if let Some(who) = w.player {
-            w.set_reserve(who, weapon, rounds);
+            w.carries(who, held);
         }
     }
 

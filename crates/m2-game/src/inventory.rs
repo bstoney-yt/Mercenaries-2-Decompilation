@@ -26,6 +26,9 @@ pub struct Inventory {
     pub weapons: HashMap<u32, Vec<u32>>,
     /// Each weapon object.
     pub carried: HashMap<u32, Carried>,
+    /// Weapons the scripts had someone drop, as they were: handed back,
+    /// each still has its reserve.
+    pub laid_down: HashMap<u32, Carried>,
     /// Templates' `MaxAmmoReserve` by name in lower case.
     pub max_reserve: HashMap<String, u32>,
     /// Templates that are thrown (`WeaponThrown`: grenades, C4), by name
@@ -93,6 +96,7 @@ impl Inventory {
         if let Some(list) = self.weapons.get_mut(&c.owner) {
             list.retain(|&w| w != weapon);
         }
+        self.laid_down.insert(weapon, c);
         Some(c)
     }
 }
