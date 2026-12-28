@@ -110,8 +110,9 @@ still gives the whole course of each car.
   that fit: left only from the inmost lane, right only from the outmost, and
   never back. The port picks evenly among the roads. The points through the
   junction (0x822E4D48) are not laid.
-- **`LaneData` of a road's own**, on 200 roads of the disc, is not read; the
-  template's is used. On 7 roads with a direction that makes a difference.
+- **`LaneData` of its own** is not read; the template's is used. 200 entities of
+  the 360 disc have it, 180 of them road records in the layers (recovered data).
+  On 7 roads with a direction that makes a difference.
 - **The player on foot in the way** (0x822B8AA8) is a rule of its own there.
 
 ## Taken from earlier work
@@ -142,6 +143,7 @@ and failed:
 | `turns_off_up_no_one_way_road`, `they_come_out_on_the_rings_ahead_in_view` | One-way roads both ways |
 | `turns_off_onto_a_road_that_meets_the_junction` | Aim at the second point |
 | `turns_off_into_the_lane_of_its_turn` | Its own number or the highest, at every turn |
+| `keeps_the_lane_it_turned_into` | The lane wanted on the road before, still wanted after the turn |
 | `a_roads_own_direction_goes_before_its_templates` | The template's direction alone |
 | `against_the_way_she_is_in_its_way_where_it_drives` | The strip on the road's line |
 | `the_log_names_what_a_standing_car_waits_for`, `the_log_names_the_car_or_player_ahead` | No such line |
@@ -149,7 +151,8 @@ and failed:
 Two show the jams themselves, and need several old rules at once to fail:
 `two_side_by_side_in_a_lane_both_get_away` (both the first two: both cars stand
 for good) and `traffic_at_a_junction_of_one_way_roads_keeps_moving` (one-way
-roads, the first two and the aim: all four cars stand for good).
+roads, the nearest before its nose and the aim: with the first of its three
+seeds two of the four cars stand for good; the other two were not looked at).
 `a_car_stood_in_a_junction_holds_the_one_behind` pins what already held.
 
 To look at in play: `--spawn 2620,1503` in OilCon002, on the pavement by the

@@ -2089,6 +2089,85 @@ mod tests {
         assert_eq!(lanes(one_way(10, &south, 0), 0, vec![on()]), [1]);
     }
 
+    // 0x822BAB20: put on its new road it wants the lane it is in there. One
+    // that was out of its lane round a slow car, its lane-change flag set,
+    // stays in the lane of its turn and does not go back to the number it
+    // wanted on the road before.
+    #[test]
+    fn keeps_the_lane_it_turned_into() {
+        let wide = |entity, points: &[(f32, f32)]| {
+            let mut r = road(entity, points);
+            r.width = 44.0;
+            r.lanes = Some(m2_engine::population::RoadLanes {
+                strips: [(2, 4.0), (0, 7.5), (0, 7.5), (1, 4.0)],
+                direction: None,
+            });
+            r
+        };
+        // Up from the south to a road off to the left (+x) and one to the
+        // right: the inmost lane, 0, on the left one, and 1 on the right.
+        let roads = [
+            wide(10, &[(0.0, -100.0), (0.0, -20.0)]),
+            wide(11, &[(20.0, 0.0), (190.0, 0.0)]),
+            wide(12, &[(-20.0, 0.0), (-190.0, 0.0)]),
+        ];
+        let junctions = [Junction {
+            entity: 99,
+            position: Vec3::ZERO,
+            ports: vec![
+                (10, Vec3::new(0.0, 0.0, -20.0)),
+                (11, Vec3::new(20.0, 0.0, 0.0)),
+                (12, Vec3::new(-20.0, 0.0, 0.0)),
+            ],
+        }];
+        for (road, way) in [(1, 0.0..0.5), (2, 0.5..1.0)] {
+            // A seed whose first number takes that road.
+            let rng = (1..)
+                .find(|&rng| {
+                    let mut t = RoadTraffic {
+                        rng,
+                        ..RoadTraffic::default()
+                    };
+                    way.contains(&t.roll())
+                })
+                .unwrap();
+            // It wants each lane in turn, and is out in the other.
+            for wanted in [0, 1] {
+                let mut physics = crate::npc::tests::ground();
+                let mut t = RoadTraffic::default();
+                t.index(&roads, &junctions);
+                // After `index`, which sets its own.
+                t.rng = rng;
+                let car = Car {
+                    road: 0,
+                    forward: true,
+                    next: 1,
+                    lane: 1 - wanted,
+                };
+                let at = lane_point(&roads[0], 1, true, car.lane);
+                let vehicles = cars_at(&mut t, &mut physics, &[(car, (at.x, at.z - 5.0), 0.0)]);
+                t.lane_wanted.insert(BASE, (wanted, true));
+                let mut far = 0.0_f32;
+                for _ in 0..20 * 60 {
+                    t.drive(&mut physics, &vehicles, &roads, None, None, 1.0 / 60.0);
+                    physics.step(1.0 / 60.0);
+                    let now = t.cars[&BASE];
+                    assert_eq!(now.road, road, "it turns at once");
+                    let id = vehicles[0].id.unwrap();
+                    let x = physics.vehicle_transform(id).unwrap().w_axis.x;
+                    far = far.max(x.abs());
+                    assert_eq!(now.lane, road - 1, "wanted {wanted}, on road {road} at {x}");
+                    // Well onto its road, where it chooses its lane, and
+                    // short of its end.
+                    if far > 60.0 {
+                        break;
+                    }
+                }
+                assert!(far > 60.0, "came to {far}");
+            }
+        }
+    }
+
     /// What holds each car of a one-way road from rest, and the speed it
     /// wants, as the traffic log has them at the first tick.
     fn from_rest(cars: &[((f32, f32), f32)]) -> Vec<(String, f32)> {
@@ -2277,11 +2356,10 @@ mod tests {
             ],
         };
         let mut physics = crate::npc::tests::ground();
-        let mut t = RoadTraffic {
-            rng: seed,
-            ..RoadTraffic::default()
-        };
+        let mut t = RoadTraffic::default();
         t.index(&roads, &[junction(98, 1.0), junction(99, -1.0)]);
+        // After `index`, which sets its own.
+        t.rng = seed;
         let car = |road, forward, next| Car {
             road,
             forward,
