@@ -154,7 +154,11 @@ its target and starts homing on the target's transform (table
 | 1 | `distance` | the value, less the distance flown each frame, is used up |
 | 2 | `time` | the value, less dt each frame, is used up |
 | 3 | `proximity` | the target is within the value, or the line from the bomb along its facing for the value meets the target; a lost target turns it into impact |
-| 4 | `obstructed` | last frame's ray (along the facing, for speed × dt × 2 + the value) hit something within the value; or, falling, the point the value ahead is under the ground |
+| 4 | `obstructed` | what last frame's ray met is within the value of where the ordnance is now; or, heading down, the point the value ahead is at or under the **water**'s surface (`Water_HeightAt` 0x821D15A0). Else it casts the next frame's ray along the facing, for the template's speed × dt × 2 + the value |
+
+Corrected 2026-12-28 (from the listing of 0x82391678): this table said
+"under the ground" for the water test. "Used up" is at or under 0. The
+target of kind 3 is lost when it has no transform any more.
 
 On going off, the callback hears the ordnance's guid, and the ordnance is
 told to detonate (message queue 0x831AD128).
@@ -201,9 +205,17 @@ answers what `airstrike.rs` had as Inferred.
 - The plane is spawned at the start, marked (flag 0x40), and its physics
   record's +0x19C set to 0 (Inferred: its gravity factor).
 - Its size is its physics record's +0x90 (10 when it has none).
-- The path's height over the target is raised to clear what is there:
-  at least the ground plus half its size, and over every object within
-  half its size of the target, that object's top plus half its size.
+- The start is kept inside the map less 1.5 × 20 m (`World_ClampInsideBounds`
+  0x823953D8), then less 1.5 × its size.
+- Its height is raised to clear what is at the **start**, not at the
+  target: at least the ground there plus half its size, and over every
+  object whose box meets the one half its size about the start, that
+  object's origin plus its box's diagonal plus half its size. When that
+  search finds anything, the target gets the start's height. Corrected
+  2026-12-28 from the listing: both the ground query (0x82194E20) and the
+  search (0x82154020) are handed the start; this page said the target.
+- What is in the way of the path further on is state 1's business
+  (0x82393010), which reshapes it. Not mapped here.
 - Its path is start, target, and the same distance on past the target,
   climbing by a quarter of that distance. It goes into the plane table
   0x836567A0 at state 1 and flies as [flight.md](flight.md) describes.
@@ -447,10 +459,12 @@ slowing curve (0x822D3CB0, 0x822D40E0).
    above; defaults 16 bombs, 3 m, (0, −70, 0).
 3. **Ordnance speed.** Use the template's projectile speed when it has
    one.
-4. **Fuses.** Add `time` and `proximity`, the obstructed fuse's ray and
-   ground test, and the lost-target fallback.
-5. **Flyby.** Default speed 200; raise the path over objects at the
-   target; carry on past the target climbing.
+4. **Fuses.** `time`, `proximity`, the obstructed fuse's ray and water
+   test, and the lost-target fallback. **Ported**, but for the proximity
+   fuse's look ahead ([gap note](gaps/strike-fuses-and-flyby.md)).
+5. **Flyby.** Default speed 200; raise the path over what is at the
+   start; carry on past the target climbing. **Ported**, with one size for
+   every plane ([gap note](gaps/strike-fuses-and-flyby.md)).
 6. **Helicopter delivery.** Replace `flights.rs`'s invented flight with
    the hover drop and the drop on the move above, and fly away 1000 m
    once empty.

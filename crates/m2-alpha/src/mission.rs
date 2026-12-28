@@ -9901,6 +9901,15 @@ fn report_strikes(game: &mut Game, mission: &mut Mission) -> (u32, u32) {
         .retain(|t| !t.guid.is_some_and(|g| gone.contains(&g)));
     let strikes = &mut game.scene.strikes;
     let counts = (strikes.arrived.len() as u32, strikes.burst.len() as u32);
+    {
+        let w = mission.world().borrow();
+        strikes.follow_targets(|g| {
+            let object = w.objects.get(&g).map(|o| *o.position);
+            object
+                .or_else(|| w.entities.get(&g).copied())
+                .map(Vec3::from)
+        });
+    }
     // The planes in the air, where they are (their radar blips follow
     // them), and those flown off.
     for (g, at, yaw) in strikes.jets().chain(strikes.ordnance()) {
