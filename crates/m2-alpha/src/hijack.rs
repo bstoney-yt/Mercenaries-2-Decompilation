@@ -75,6 +75,7 @@ use m2_engine::vehicle_door::{Door, Step, Swing};
 use m2_game::api::Command;
 use m2_game::hijack::{ClipTimes, HijackCommand, Minigame};
 use m2_game::mission::{GameData, Mission};
+use m2_game::vehicle_state::VehicleCommand;
 use m2_math::glam::{Mat4, Quat, Vec3};
 
 use crate::game::Game;
@@ -2819,10 +2820,22 @@ fn follow(
             }
             continue;
         }
+        // `Vehicle.StartTankHijackMotion` and its stop: kept until told
+        // otherwise ([`crate::game::hold_hijack_steer`]).
+        if let Command::Vehicle(VehicleCommand::TankHijackSteer { vehicle, steer }) = c {
+            if vehicle == a.vehicle_guid {
+                eprintln!("hijack: the scripts steer the vehicle at {steer}");
+                let id = game.scene.vehicles.get(a.vehicle).and_then(|v| v.id);
+                game.hijack_steer = id.filter(|_| steer != 0.0).map(|id| (id, steer));
+            }
+            continue;
+        }
         let Command::Hijack(h) = c else {
             continue;
         };
         match h {
+            // Her hold broken, the crewman drives again.
+            HijackCommand::Aborted { hero } if hero == a.hero => game.hijack_steer = None,
             HijackCommand::State {
                 guid,
                 state,
@@ -2969,6 +2982,7 @@ fn follow(
     if over {
         game.combat.hijack_invincible = false;
         game.combat.hijack_vehicle = None;
+        game.hijack_steer = None;
         mission.world().borrow_mut().invincible.clear();
     }
     // Over, the vehicle's parts are its own again.
@@ -4456,6 +4470,31 @@ pub(crate) mod tests {
 
     // Done, the seat's camera starts from its own place as she drives, not
     // from the hijack's; failed, she is on foot again.
+    // `Vehicle.StartTankHijackMotion` (0x82348020) holds the steering at
+    // -0.2 until its stop (0x823480B8), or until the vehicle has its driver
+    // again.
+    #[test]
+    fn the_scripts_steer_the_hijacked_vehicle_and_no_other() {
+        let mut physics = m2_engine::Physics::new();
+        let mut p = Play::new(&[]);
+        let id = physics.add_vehicle(&p.game.scene.vehicles[0].spec, Vec3::ZERO, 0.0);
+        p.game.scene.vehicles[0].id = Some(id);
+        for end in [
+            "Vehicle.StopTankHijackMotion(80)",
+            "Vehicle.HijackAbort(1)",
+            "Vehicle.HijackAbortDone(1)",
+            "Vehicle.HijackComplete(1)",
+        ] {
+            p.active = Some(under_way());
+            assert!(p.run("Vehicle.StartTankHijackMotion(81)"));
+            assert_eq!(p.game.hijack_steer, None, "another vehicle");
+            assert!(p.run("Vehicle.StartTankHijackMotion(80)"));
+            assert_eq!(p.game.hijack_steer, Some((id, -0.2)));
+            p.run(end);
+            assert_eq!(p.game.hijack_steer, None, "{end}");
+        }
+    }
+
     #[test]
     fn the_hijacks_camera_ends_with_it() {
         for end in ["HijackComplete", "HijackAbortDone"] {

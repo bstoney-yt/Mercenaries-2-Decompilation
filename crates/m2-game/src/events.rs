@@ -166,6 +166,10 @@ pub trait World {
     fn hijack_held_since(&self, _button: u32) -> Option<f64> {
         None
     }
+    /// Every pad button the player let go, in order.
+    fn hijack_releases(&self) -> &[(f64, u32)] {
+        &[]
+    }
     /// The player's presses of the GUI's named buttons (`"selection"`,
     /// `"cancel"`), each with its game time, for `Button` events.
     fn button_presses(&self) -> &[(f64, String)] {

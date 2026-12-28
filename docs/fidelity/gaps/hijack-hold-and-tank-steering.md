@@ -1,0 +1,95 @@
+# Hijack: the hold test and the steered tank
+
+Two things a hijack's script can ask for that the port did not do. This takes
+over from draft pull request 1663. Evidence levels are those of
+[the fidelity README](../README.md).
+
+## Who asks for them
+
+- **Recovered data** (the 360's template database): 28 hijack scripts are
+  named by a vehicle's entrance. 26 play through the shared `MrxActionHijack`;
+  the F-35B's and `tankhijack` do not. `tankhijack` (entrance 0x80005FB0) is
+  linked to one vehicle template alone, 0x8000638D, whose animation set is the
+  M113's. The other M113s use `hijack_m113`. No layer in the 360 archive's
+  blocks other than the terrain cells names 0x8000638D. Whether a terrain cell
+  or a script brings one in is **Unknown**.
+- From the scripts: `MrxActionHijack` can play a hold, but none of the scripts
+  on it has one, nor has the F-35B's. `tankhijack` asks for a hold without its
+  seconds, which the original refuses (below).
+- From the scripts: only `tankhijack` starts the tank's steering.
+  `MrxActionHijack` only stops it, after a tank's hijack.
+
+So no shipped hijack shows the hold test, and one template can show the
+steering.
+
+## The hold test
+
+`Event.Minigame` of type "hold". **Recovered code**: made by 0x823563F8,
+tested each frame by 0x82356730, answered by 0x82356F40.
+
+| | Original | Port before | Port now |
+|---|---|---|---|
+| Its seconds count from | when the test was made (+0x2C, not touched by a press) | the press | when it was made |
+| Down, seconds not up | "update", with the share of them gone by | nothing | the same |
+| Down, seconds up | "success" | "success" | the same |
+| Let go since it was made | "failed" (the pad's released bit, 0x8220D4D8) | nothing | the same |
+| Not pressed yet | nothing | nothing | the same |
+| Time limit passed | "timeout", looked at before the button | "timeout", looked at after | the same, looked at first |
+| Made without its seconds | refused | success as soon as it is down | never answered |
+
+Two claims of draft 1663 do not hold against the code. It counted the seconds
+from the press, and it let time held before the test count.
+
+**Still different:** the port's scripts run ten times a second, so "update"
+comes ten times a second and not every frame. The port makes an event
+without its seconds all the same, and drops it at its first check; what the
+original's `Event.Create` hands back for a refused one was not followed.
+
+## The steered tank
+
+**Recovered code:** `Vehicle.StartTankHijackMotion` (0x82348020) posts the
+steering input 0x3483DBF1 at -0.2 once, `StopTankHijackMotion` (0x823480B8)
+posts 0. The tank's handler (0x82194298) keeps the last value. Left is
+positive: the player's tank posts the stick's left less its right (0x82430CD8,
+0x8242DED8). So the tank turns gently right, on the spot if it stands. When its
+driver is taken out (0x822A2648) every input is cleared (0x8229EA68).
+
+**Port before:** the command was queued and nobody read it.
+
+**Port now:** the hijack keeps the value (`Game::hijack_steer`), and the
+vehicle is driven with it each tick after the AI drivers
+(`hold_hijack_steer`). It ends with the script's stop, or as the hijack
+completes, breaks off or is over.
+
+**Inferred:**
+
+- No other driver acts meanwhile, so the throttle is 0: the script turns the
+  crewman's AI off just before. What the throttle was last left at is not
+  followed.
+- After `Vehicle.HijackAbort` the crewman drives again: the script turns his AI
+  back on, and nothing in the original clears the steering there.
+
+## Not ported
+
+- The stick-turn test (type `r`). No hijack script uses it.
+- The end of a failed `tankhijack`: it calls `HijackAbort` and never
+  `HijackAbortDone`, which the port waits for before it gives her back.
+- The steering in PmcCon004's hijack (`ridehijack.rs`), a helicopter's, whose
+  script never starts it.
+
+## Tests
+
+`hijack.rs` in `m2-game`:
+`a_hold_tells_the_share_of_its_time_until_it_is_up`,
+`a_hold_counts_from_when_it_was_asked_not_from_the_press`,
+`a_hold_fails_once_let_go`, `a_hold_never_made_times_out`,
+`a_hold_without_its_seconds_is_never_answered`,
+`a_hold_event_lasts_until_let_go`. `m2-alpha`:
+`the_scripts_steer_the_hijacked_vehicle_and_no_other` (`hijack.rs`),
+`a_tank_its_hijack_steers_turns_right_until_told_to_stop` (`game.rs`). On
+made-up data. Nothing here was laid beside a running original.
+
+**Play check:** hijack a tank and an M113. Each should play as before: the
+prompts, the tug of war, and at the end she drives off normally, with no turn
+of its own left on. If the log says `hijack: the scripts steer the vehicle at
+-0.2`, that vehicle should turn slowly to the right until the hijack ends.

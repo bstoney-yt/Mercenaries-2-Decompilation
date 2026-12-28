@@ -2080,8 +2080,8 @@ impl Mission {
     }
 
     pub fn hold(&mut self, button: u32, down: bool) {
-        let at = down.then(|| self.events.now());
-        self.world.borrow_mut().hijack.hold(button, at);
+        let now = self.events.now();
+        self.world.borrow_mut().hijack.hold(button, down, now);
     }
 
     /// The prompt (`[ContextAction.Subdue]`) of the context action offered
