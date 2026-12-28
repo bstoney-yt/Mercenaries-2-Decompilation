@@ -17,7 +17,8 @@
 //!   middle of one of the lanes on the right, and only on roads with one
 //!   (not the sidewalks, curbs, walls and driveways placed as roads).
 //! - From the 360 code ([`m2_engine::road_driver`], 0x822AAD80): each
-//!   drives by 0x822AC008 toward its lane's next point at 20 m/s, 10 near
+//!   drives by 0x822AC008 toward the point its path follower gives, along
+//!   its lane ([`m2_engine::path_follower`]), at 20 m/s, 10 near
 //!   its road's end, stopping short of an end that leads nowhere; it eases off and
 //!   stops behind a car (or her) further along its road in its lane
 //!   (0x822B8710), stops while a box
@@ -112,6 +113,8 @@ struct Look {
 #[derive(Clone, Debug, Default)]
 struct Turning {
     points: Vec<Vec3>,
+    /// Half the width of its way from each of them on.
+    halves: Vec<f32>,
     follower: Follower,
 }
 
@@ -128,9 +131,88 @@ impl Turning {
                 break;
             }
             self.points.remove(0);
+            self.halves.remove(0);
             self.follower.reset();
         }
     }
+}
+
+/// A road vehicle's way along its road, in its lane, from where it came onto
+/// it ([`laid`]), and the follower that keeps it there.
+#[derive(Clone, Debug)]
+struct Along {
+    /// The road, which way along it and the lane it is laid for.
+    of: (usize, bool, usize),
+    /// How far along the road each point lies the way it goes, metres.
+    places: Vec<f32>,
+    points: Vec<Vec3>,
+    follower: Follower,
+}
+
+impl Along {
+    fn new(car: Car, road: &Road, here: Vec3) -> Self {
+        let (places, points) = laid(road, car, gone(road, car.forward, here));
+        Self {
+            of: (car.road, car.forward, car.lane),
+            places,
+            points,
+            follower: Follower::default(),
+        }
+    }
+
+    /// How far along its road its follower last had it the way it goes,
+    /// metres.
+    fn place(&self) -> Option<f32> {
+        let at = self.follower.nearest()?;
+        let (from, to) = (self.places[at.seg], *self.places.get(at.seg + 1)?);
+        Some(from + (to - from) * at.t)
+    }
+}
+
+/// How far along its road `here` is, going `forward` or not, metres.
+fn gone(road: &Road, forward: bool, here: Vec3) -> f32 {
+    let along = place_along(&road.points, here);
+    if forward {
+        along
+    } else {
+        flat_length(&road.points) - along
+    }
+}
+
+/// The points of a car's lane from `from` metres along its road the way it
+/// goes: every [`road_driver::ROUTE_STEP`], or in [`road_driver::ROUTE_LEAST`]
+/// steps where that makes fewer (0x822E55A0), and the lane's end (the
+/// port's, which turns off there). With how far along each lies.
+fn laid(road: &Road, car: Car, from: f32) -> (Vec<f32>, Vec<Vec3>) {
+    let length = flat_length(&road.points);
+    let sloped = road
+        .points
+        .windows(2)
+        .map(|w| w[0].distance(w[1]))
+        .sum::<f32>()
+        / length.max(1e-3);
+    let rest = (length - from).max(0.0);
+    let steps = (rest / road_driver::ROUTE_STEP).ceil() as usize;
+    let (steps, step) = if steps < road_driver::ROUTE_LEAST {
+        let n = road_driver::ROUTE_LEAST;
+        (n, rest / n as f32)
+    } else {
+        (steps, road_driver::ROUTE_STEP)
+    };
+    let mut places = Vec::with_capacity(steps + 1);
+    let mut points: Vec<Vec3> = Vec::with_capacity(steps + 1);
+    for i in 0..=steps {
+        let at = (from + i as f32 * step).min(length);
+        let s = if car.forward { at } else { length - at };
+        // `lane` counts the slope in.
+        let (p, _) = lane(road, s * sloped, car.forward, car.lane);
+        // Not one on top of the last (`PathList_Append` 0x822E4BF8).
+        if points.last().is_none_or(|l| l.distance_squared(p) >= 0.3) {
+            places.push(at);
+            points.push(p);
+        }
+    }
+    (places, points)
 }
 
 /// How long a road vehicle (or a truck on its patrol) has stood when the
@@ -167,6 +249,8 @@ pub struct RoadTraffic {
     cars: HashMap<u32, Car>,
     /// The turn each is making, till it is on its next road.
     turns: HashMap<u32, Turning>,
+    /// Its way along its road, once it is on it.
+    along: HashMap<u32, Along>,
     /// Each one's look ahead ([`Look`]) and its driver and what its
     /// input holds ([`m2_engine::car_driver`]).
     looks: HashMap<u32, Look>,
@@ -363,6 +447,7 @@ impl RoadTraffic {
             } else {
                 self.cars.remove(&e);
                 self.turns.remove(&e);
+                self.along.remove(&e);
             }
         }
         let her_speed = self
@@ -434,6 +519,7 @@ impl RoadTraffic {
                 }
                 self.cars.remove(&e);
                 self.turns.remove(&e);
+                self.along.remove(&e);
                 self.looks.remove(&e);
                 self.drivers.remove(&e);
                 self.resting.insert(e);
@@ -616,6 +702,7 @@ impl RoadTraffic {
         self.cars.clear();
         self.turns.clear();
         self.looks.clear();
+        self.along.clear();
         self.drivers.clear();
         self.reactions.clear();
         self.loading.clear();
@@ -962,7 +1049,14 @@ impl RoadTraffic {
                 let on_it = self.turns.get(&entity).is_some_and(|t| t.points.len() < 2)
                     && !off_ends(&r.points, here)
                     && off_line(&r.points, here) < r.width / 2.0;
-                if flat(target - here).length() >= ARRIVE && !on_it {
+                // Or its follower has it past that point, however wide.
+                let past = self
+                    .along
+                    .get(&entity)
+                    .filter(|a| (a.of.0, a.of.1) == (car.road, car.forward))
+                    .and_then(Along::place)
+                    .is_some_and(|at| at >= gone(r, car.forward, r.points[car.next]));
+                if flat(target - here).length() >= ARRIVE && !on_it && !past {
                     break;
                 }
                 // On its road now, its turn done.
@@ -978,10 +1072,12 @@ impl RoadTraffic {
                         let last = car;
                         car = self.turn_off(last, roads);
                         if let Some(points) = self.turn_points(last, car, roads) {
+                            let (points, halves) = points.into_iter().unzip();
                             self.turns.insert(
                                 entity,
                                 Turning {
                                     points,
+                                    halves,
                                     follower: Follower::default(),
                                 },
                             );
@@ -1055,36 +1151,45 @@ impl RoadTraffic {
             }
             let mut target = lane_point(r, car.next, car.forward, car.lane);
             self.cars.insert(entity, car);
-            // Through a junction its path follower (0x822E2770) takes it
-            // along the turn and on to its new road's points (0x822C0958).
-            if let Some(turning) = self.turns.get_mut(&entity) {
-                let on: Box<dyn Iterator<Item = usize>> = if car.forward {
-                    Box::new(car.next..r.points.len())
-                } else {
-                    Box::new((0..=car.next).rev())
-                };
-                let way = Way {
-                    points: turning
-                        .points
-                        .iter()
-                        .copied()
-                        .chain(on.map(|i| lane_point(r, i, car.forward, car.lane)))
-                        .collect(),
-                };
-                let state = CarState {
-                    at: here,
-                    forward: heading,
-                    velocity: physics.vehicle_velocity(id),
-                };
-                let (lo, hi) = v.spec.bounds;
-                let window =
-                    path_follower::window((hi - lo).max_element(), state.velocity.length(), dt);
-                let reach = crate::pursuers::follow_reach(&v.spec, &state);
-                target = turning
-                    .follower
-                    .update(&way, here, reach, window, dt)
-                    .unwrap_or(target);
-            }
+            // Its path follower (0x822E2770) takes it along the turn through
+            // a junction and on along its lane to its road's end: the 360
+            // lays both out in one list of points (0x822C0958, 0x822E55A0).
+            // Heading for the road's next point instead, a car that came out
+            // of its turn wide would cross the other lanes slantwise all the
+            // way there.
+            let half = lane_half(r, car.lane);
+            let (points, halves, follower) = if let Some(turning) = self.turns.get_mut(&entity) {
+                self.along.remove(&entity);
+                // On its next road from a little way in (0x822C1240).
+                let from = (road_driver::ROUTE_IN).min(flat_length(&r.points) * 0.1);
+                let mut points = turning.points.clone();
+                points.extend(laid(r, car, from).1);
+                let mut halves = turning.halves.clone();
+                halves.resize(points.len(), half);
+                (points, halves, &mut turning.follower)
+            } else {
+                let on = self
+                    .along
+                    .entry(entity)
+                    .or_insert_with(|| Along::new(car, r, here));
+                if on.of != (car.road, car.forward, car.lane) {
+                    *on = Along::new(car, r, here);
+                }
+                let halves = vec![half; on.points.len()];
+                (on.points.clone(), halves, &mut on.follower)
+            };
+            let state = CarState {
+                at: here,
+                forward: heading,
+                velocity: physics.vehicle_velocity(id),
+            };
+            let (lo, hi) = v.spec.bounds;
+            let window =
+                path_follower::window((hi - lo).max_element(), state.velocity.length(), dt);
+            let reach = crate::pursuers::follow_reach(&v.spec, &state);
+            target = follower
+                .update_in_lane(&Way { points }, &halves, here, reach, window, dt)
+                .unwrap_or(target);
             // The 360's road driver (0x822AAD80, [`road_driver`]): 20 m/s,
             // 10 near its road's end, none short of an end that leads
             // nowhere, less for a car ahead in its lane, and none while a
@@ -1377,8 +1482,9 @@ impl RoadTraffic {
 
     /// The way through the junction from `from`'s end of its road to `to`'s
     /// start of its own ([`road_driver::turn_path`]), its last lane's end
-    /// first; none where it only turns round on its road.
-    fn turn_points(&self, from: Car, to: Car, roads: &[Road]) -> Option<Vec<Vec3>> {
+    /// first, each point with half its way's width; none where it only turns
+    /// round on its road.
+    fn turn_points(&self, from: Car, to: Car, roads: &[Road]) -> Option<Vec<(Vec3, f32)>> {
         if from.road == to.road {
             return None;
         }
@@ -1397,17 +1503,23 @@ impl RoadTraffic {
             })?;
         let turn = road_driver::turn_path(
             port,
-            keep_right(old, from.forward, from.lane),
+            (
+                keep_right(old, from.forward, from.lane),
+                lane_half(old, from.lane),
+            ),
             self.middles[j],
             *on,
-            keep_right(new, to.forward, to.lane),
+            (
+                keep_right(new, to.forward, to.lane),
+                lane_half(new, to.lane),
+            ),
         );
         let end = lane_point(old, from.next, from.forward, from.lane);
-        let mut points = vec![end];
-        for p in turn {
+        let mut points = vec![(end, lane_half(old, from.lane))];
+        for (p, half) in turn {
             // Not one on top of the last (`PathList_Append` 0x822E4BF8).
-            if points[points.len() - 1].distance_squared(p) >= 0.3 {
-                points.push(p);
+            if points[points.len() - 1].0.distance_squared(p) >= 0.3 {
+                points.push((p, half));
             }
         }
         Some(points)
@@ -1547,6 +1659,11 @@ fn road_side(road: &Road, car: Car, p: Vec3) -> Option<f32> {
     Some((at - near).dot(right))
 }
 
+/// A road's length, metres.
+fn flat_length(points: &[Vec3]) -> f32 {
+    points.windows(2).map(|w| flat(w[1] - w[0]).length()).sum()
+}
+
 /// How far along a road's path `at` is, metres: its nearest place on it
 /// (the road registry's, 0x82261630).
 fn place_along(points: &[Vec3], at: Vec3) -> f32 {
@@ -1642,6 +1759,16 @@ fn keep_right(road: &Road, forward: bool, lane: usize) -> f32 {
         .or(lanes.last())
         .copied()
         .unwrap_or(road.width / 4.0)
+}
+
+/// Half the width of lane `lane`'s strip of a road, metres (0x822E5308; the
+/// outermost's where it has fewer).
+fn lane_half(road: &Road, lane: usize) -> f32 {
+    let strips = road.lane_strips();
+    strips
+        .get(lane)
+        .or(strips.last())
+        .map_or(0.0, |(from, to)| (to - from) / 2.0)
 }
 
 /// Where on road `road`, `s` metres along, a vehicle going `forward` in
@@ -2482,7 +2609,11 @@ mod tests {
     /// that all join the same two junctions, so they come to a junction again
     /// and again: how far each drove in the last 30 of `seconds`, and what
     /// was said of those that stood.
-    fn round_the_one_way_pair(seed: u32, seconds: u32) -> (Vec<f32>, Vec<String>) {
+    fn round_the_one_way_pair(
+        seed: u32,
+        seconds: u32,
+        spec: &m2_engine::VehicleSpec,
+    ) -> (Vec<f32>, Vec<String>) {
         let roads = [
             road(10, &[(0.0, -40.0), (0.0, 40.0)]),
             one_way(
@@ -2518,7 +2649,7 @@ mod tests {
             lane: 0,
         };
         let vehicles = cars_like(
-            &car_sized(),
+            spec,
             &mut t,
             &mut physics,
             &[
@@ -2633,6 +2764,7 @@ mod tests {
         let vehicles = cars_at(&mut t, &mut physics, &[(car, (8.0, -3.0), 90.0)]);
         let end_of_turn = Turning {
             points: vec![Vec3::new(-10.0, 0.0, -3.0)],
+            halves: vec![0.0],
             follower: Follower::default(),
         };
         t.turns.insert(BASE, end_of_turn);
@@ -2682,7 +2814,7 @@ mod tests {
     #[test]
     fn traffic_at_a_junction_of_one_way_roads_keeps_moving() {
         for seed in 1..=8 {
-            let (went, told) = round_the_one_way_pair(seed * 7919, 120);
+            let (went, told) = round_the_one_way_pair(seed * 7919, 120, &car_sized());
             assert!(
                 went.iter().all(|&m| m > 30.0),
                 "seed {seed}: {went:?} {told:#?}"
@@ -2690,11 +2822,85 @@ mod tests {
         }
     }
 
+    // One that comes out of its turn wide is back in its lane well before
+    // its road's next point, not slantwise over the others' all the way.
+    #[test]
+    fn a_car_out_of_a_turn_wide_is_soon_back_in_its_lane() {
+        let mut on = road(11, &[(0.0, 0.0), (160.0, 0.0)]);
+        on.width = 26.0;
+        let roads = [on];
+        let mut physics = crate::npc::tests::ground();
+        let mut t = RoadTraffic::default();
+        t.index(&roads, &[]);
+        let car = Car {
+            road: 0,
+            forward: true,
+            next: 1,
+            lane: 0,
+        };
+        // Its lane is 6.5 m to the right.
+        let vehicles = cars_at(&mut t, &mut physics, &[(car, (8.0, -3.0), 90.0)]);
+        let id = vehicles[0].id.unwrap();
+        let mut looked = 0;
+        for _ in 0..20 * 60 {
+            t.drive(&mut physics, &vehicles, &roads, None, None, 1.0 / 60.0);
+            physics.step(1.0 / 60.0);
+            let at = physics.vehicle_transform(id).unwrap().w_axis;
+            if (50.0..120.0).contains(&at.x) {
+                // Within its lane, 13 m wide.
+                assert!((at.z - 6.5).abs() < 3.0, "at {at}");
+                looked += 1;
+            }
+        }
+        assert!(looked > 0);
+    }
+
+    // Its way is laid every 15 m, in five steps at least, to its road's end.
+    #[test]
+    fn a_road_is_laid_out_every_15_m() {
+        let r = road(10, &[(0.0, 0.0), (0.0, 100.0)]);
+        let car = |forward| Car {
+            road: 0,
+            forward,
+            next: 0,
+            lane: 0,
+        };
+        assert_eq!(
+            laid(&r, car(true), 10.0).0,
+            [10.0, 25.0, 40.0, 55.0, 70.0, 85.0, 100.0]
+        );
+        let (places, points) = laid(&r, car(false), 50.0);
+        assert_eq!(places, [50.0, 60.0, 70.0, 80.0, 90.0, 100.0]);
+        assert!((points[1].z - 40.0).abs() < 1e-3, "{points:?}");
+        assert!(points[5].z.abs() < 1e-3, "{points:?}");
+    }
+
+    // Cars as wide as a tank, on roads 8 m across. These four courses were
+    // picked because they jammed for good while a car headed straight for its
+    // road's next point. A few others still jam:
+    // docs/fidelity/gaps/traffic-turns-and-lanes.md.
+    #[test]
+    fn wide_cars_get_past_each_other_after_a_turn() {
+        std::thread::scope(|s| {
+            for seed in [12, 14, 23, 27] {
+                s.spawn(move || {
+                    let (went, told) = round_the_one_way_pair(seed * 7919, 120, &stand_in());
+                    assert!(
+                        went.iter().all(|&m| m > 30.0),
+                        "seed {seed}: {went:?} {told:#?}"
+                    );
+                });
+            }
+        });
+    }
+
     // Each that stands five seconds is told of once, with what for.
     #[test]
     fn the_log_names_what_a_standing_car_waits_for() {
         let (mut t, mut physics, vehicles, roads) = a_junctions_traffic();
-        for _ in 0..40 * 60 {
+        // Till the next ones come up: one squeezes in beside the one at the wall
+        // and nudges it aside, and then it stands anew.
+        for _ in 0..18 * 60 {
             t.drive(&mut physics, &vehicles, &roads, None, None, 1.0 / 60.0);
             physics.step(1.0 / 60.0);
         }

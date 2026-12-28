@@ -65,7 +65,8 @@ nobody can run it again from here. The tests below stand without it.
 | | The original | Level and source | Ours now |
 |---|---|---|---|
 | The way through a junction | Points laid from its lane's end to its lane's start on the next road. Straight on (cosine over 0.8): at a quarter, half and three quarters. Left by more than 30 degrees: past the junction's middle, in the one lane and then the other. Else: to three quarters of the way to the corner the lanes make, then 5 m past it. No points where the two roads' ends are under 1 m apart, or the lanes' ends under the square root of 5 m | Recovered code, read: 0x822E4D48, called from 0x822C0958 | The same (`road_driver.rs` `turn_path`). Its fourth case, turning back onto the same road, is left out: the port's cars make no such turn there |
-| How it drives them | Its path follower, over the turn and on along the next road | Recovered code, read: 0x822C0958, 0x822C1240; the follower is 0x822E2770 | The same follower through the junction. **The port's own:** it lets go of each point within 6 m or once past it, and on the road itself the car heads from point to point as before. **Invented:** see [coming out wide](#coming-out-of-a-turn-wide) |
+| How it drives them | Its path follower, over the turn and on along its lane to the next road's end, all one list of points: the road's every 15 m, in 5 steps at least, after a turn from 5 m in (a tenth of the road if less) | Recovered code, read: 0x822C0958, 0x822C1240, 0x822E55A0; the follower is 0x822E2770 | The same, through the junction and [along the road](#two-wide-cars-nose-to-nose). **The port's own:** straight lines between the points for the original's curves, one more point at the road's end, and within a turn it lets go of each point within 6 m or once past it. **Invented:** see [coming out wide](#coming-out-of-a-turn-wide) |
+| How closely it keeps to them | Its reach shortens only by how far it is outside its lane: half the lane's strip is taken off its distance from the line first | Recovered code, read: 0x822E5308 gives the half-width, 0x822E4BF8 and 0x822E49D0 store it with each point (+0x20), 0x822E2770 takes it off | The same (`Follower::update_in_lane`). A patrol's or a found way's points have none here: what the original gives those is not traced |
 | Where a lane lies | Its strips' widths in metres from the road's line, one after the other; a median half to each side | Recovered code, read: 0x8223E508, 0x822E5308. Recovered data: `LaneData` | The same for lanes of traffic. The strip's own offset, 0 on all but one record, is not read. People's walkways still share out the road's width |
 | What stops the look ahead | An overlap with a box 0.6 by 1 by 3 m, for the layers in the mask 0x0220350C: people, vehicles and anything else whose bodies' masses sum to 0 (one with any fixed body gives 0) or over 100 kg | Recovered code, read: 0x822B8C68, 0x822E3558, 0x82182418 | Unchanged: it stops for anything but the ground. For the plants both agree: they have a fixed body |
 
@@ -84,11 +85,53 @@ original has no need of this: its follower goes on along the road's own points.
 Without it such a car backs up its new road to reach the first point. In the
 model the time standing is 12.5 % without it and 10.4 % with it.
 
+### Two wide cars nose to nose
+
+With cars the size of a tank, the junction test jammed for good in some courses
+with the turns laid and in none without. **Why (seen in the test's log):** each
+jam was two of them nose to nose on the 8 m two-way road, just after a turn. A
+car let go of its turn within 6 m of its new road's first point and then headed
+straight for the road's next point, here 80 m on. One that came out wide so
+crossed the other way's lane slantwise all the way there. The original has
+nothing like that: its follower goes on in the lane.
+
+**Now** the follower goes on along the road, laid as the original lays it (table
+above). Runs that jam, of 40 courses each, at the test's end:
+
+| | Before | Now |
+|---|---|---|
+| Tank-sized cars, after 2 minutes | 5 to 7 | 1 |
+| Tank-sized cars, after 4 minutes | 9 | 3 |
+| Car-sized cars, after 2 minutes | 0 | 0 |
+
+"Before" was counted twice, with slightly different code for the points of a
+turn; the courses are that easily changed. A run counts as jammed when a car
+went under 30 m in its last 30 s. **Both parts are needed:** the road followed
+without the lane's half-width jams 26 of 40 with car-sized cars.
+
+On a made-up town of 3 by 3 junctions, its roads bent and 8 to 16 m wide, with
+18 cars, 12 runs of 4 minutes each:
+
+| | Standing, before | Standing, now |
+|---|---|---|
+| All car-sized | 1.0 % | 0.4 % |
+| 5 of them tank-sized | 16.1 % | 6.8 % |
+
+That town is not in the repository. It has no buildings, people or slopes and is
+not the city: it says the change is no worse there, not what the game will do.
+
 ## Still open
 
-- **Nothing ends a stand-off** once two cars, or a car and a plant, are nose to
-  nose. No way out was found in the original either. In the model the cars left
-  standing are nearly all at that plaza.
+- **Two wide cars can still block each other** in the mouth of a small junction
+  (3 of 40 above, all within 6 m of a road's end). Nothing here ends that.
+  The original's search for a way round what its follower's ray meets
+  (0x822BED80) is **not** the missing piece: the ray is only cast while the top
+  byte of the mind's +0x14 is 0. **Inferred:** that is someone on foot, since the
+  boats' tasks test the same byte for 4 and a person's stance is only worked out
+  where it is 0. Two leads, not read through: the road driver's way back to its
+  road (0x822ABC90), and tanks having a road task of their own (0x822B78D8),
+  slower than a car's. In the model above the cars left standing are nearly all
+  at that plaza.
 - **Loose things under 100 kg** stop the port's cars and not the original's.
   Whether any lie in these lanes is not known: along every driven lane within
   200 m of the junction no fixed object of the disc's lies in the look ahead
@@ -109,6 +152,8 @@ are not shown to explain it, and nothing here is a fix for it.**
   6.4 m, flat ground, the disc's buildings within 80 m of each path) each stands
   0.1 % of 2 minutes and covers 851 to 865 m. The streets and buildings do not
   stop them. Other vehicles, people, slopes and their real bodies are not in it.
+- **Measured since:** the delay goes with the machine's load, not with the commit:
+  [the late start](oilcon002-armoured-trucks.md#the-late-start).
 - **Inferred, from the report's averages:** 11.0 % and 10.7 % of 120 s and
   29.1 % of 44 s are 13.2, 12.8 and 12.8 s, and their spread between runs is 6.1,
   6.3 and 6.3 s. The same time for all three, whatever the length watched, looks
@@ -145,10 +190,19 @@ On made-up roads. Each was run without its change, and failed:
   `the_log_names_what_a_truck_on_its_patrol_stands_against` (`m2-alpha`
   `traffic.rs`; a new line)
 
-With tank-sized boxes in that junction test, 7 of 40 courses jam with the turns
-and none without. With a car's size none jam with them and 11 of 40 without.
-The disc's junctions are mostly wider than the test's. So **two large vehicles
-turning at a small junction may still block each other**.
+For [wide cars](#two-wide-cars-nose-to-nose), each failing without its part:
+
+- `a_car_out_of_a_turn_wide_is_soon_back_in_its_lane` and
+  `wide_cars_get_past_each_other_after_a_turn` (4 courses picked because they
+  jammed before): without the follower along the road
+- `traffic_at_a_junction_of_one_way_roads_keeps_moving`: without that, and
+  without the lane's half-width
+- New code, nothing to fail before: `a_road_is_laid_out_every_15_m`,
+  `within_its_lane_it_looks_as_far_as_on_the_line` (`path_follower.rs`)
+
+`the_log_names_what_a_standing_car_waits_for` now looks at 18 s, not 40: later a
+second car squeezes in beside the one at the wall and nudges it 1.3 m aside, and
+it rightly is told of again.
 
 ## Play check
 
@@ -157,3 +211,9 @@ some minutes (`--spawn 2620,1503`), then walk 100 m west to the plaza. Cars
 should come, turn and go. Watch the four-lane roads too: cars keep closer to
 the median now. Keep the log lines `road traffic 0x...: has stood 5 s`, which
 name what each car waits for, and run with `--traffic-log`.
+
+Then bring a tank to that junction, drive it round among the cars, and leave it
+standing in a lane for a minute. Cars coming out of a turn should fall into
+their own lane at once and not drift over the other way's. Watch too for a truck
+or army vehicle meeting another wide one at a small junction: they may still
+block each other.

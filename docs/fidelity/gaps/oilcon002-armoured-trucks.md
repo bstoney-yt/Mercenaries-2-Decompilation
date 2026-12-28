@@ -191,6 +191,35 @@ is not traced or compared.
 Target04 gets that far after about 44 s. Other vehicles are left as they were:
 those still drive on.
 
+### The late start
+
+Measured since, the same scene. The time not driving is the same number of
+seconds for all three trucks, so it is one late start:
+
+| Port at | Trucks set off after | Processor load, mean |
+|---|---|---|
+| 5c6a3955 | about 13 s | 13 % |
+| 5c6a3955 again | 28 s | full |
+| f91e395e | 27 s | 30 % |
+| f91e395e again | 31 s | 62 % |
+
+It goes with how busy the machine is, not with the commit: the two compare no
+differently here.
+
+**What they wait for, read in the port's code:** no scripts' vehicle is asked for
+until the search of the whole archive for vehicle models is done (`mission.rs`
+`Fleet::sync` returns until `scene.catalogue` is in), and then its model is
+read. The search is 12 to 14 s of work on a desktop (`cache.rs`), so a busy
+machine takes longer. Its result is kept for the next start; a fresh folder has
+none. **Inferred:** that the measured runs had none kept, so that this search is
+the wait. The `catalogue:` line below tells.
+
+The original has no such search: an object wakes once the models its own
+components name are read (Recovered code: `Hib_CanWake` 0x8225A368,
+[hibernation.md](../hibernation.md)). Recovered data: the four trucks are of one
+template, which names its model, so they would not need the search. **Left as it
+is** until a log shows the search is the wait.
+
 **The Retry** the original was brought there by does not matter: with the
 `AllPostsPlaced` note the script calls `LoadVansLayer` (line 102) as it does
 after the last delivery (line 1585), and neither gives the trucks an order.
@@ -237,6 +266,9 @@ Found on the way. Each reaches other contracts, so none was changed here:
 
 ## What the log says now
 
+- `catalogue: read from the last run's in N s`, or `searched for in the whole
+  archive in N s`: how long that search held up what waits for it.
+- `mission vehicle 0x...: its model read N s after it was asked for`.
 - `mission vehicle 0x...`: for each of the scripts' vehicles as it comes into
   play: whether a driver is aboard, and its patrol, or that it has none. Again
   when a driver comes or goes or the scripts take it off its patrol.
