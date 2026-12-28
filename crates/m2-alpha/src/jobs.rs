@@ -1,6 +1,7 @@
 //! The job she was skipped to (`--skip-to AllJob002`), followed as a
 //! player takes it on: once the scripts have it on, she tracks it on the
-//! PDA's map (which marks its targets), and goes for what it wants
+//! PDA's map (which keeps its blips on the radar's rim), and goes for what
+//! it wants
 //! ([`m2_game::jobs`] has the four kinds).
 //!
 //! A set job's marks are its own targets only (the other jobs' markers
