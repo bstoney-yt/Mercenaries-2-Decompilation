@@ -5,7 +5,9 @@ armoured trucks stood parked near each other, and only one had a yellow
 marker. The player remembers all three driving, with markers, while guessing
 which one holds the hostage. First looked at from the logs and the port's
 code alone (changed 2026-12-25); then from the contract's script and the
-layer's data (2026-12-27), which corrected this note. Not yet played.
+layer's data (2026-12-27), which corrected this note; then from a measured
+comparison with the original (2026-12-27, [why they stood](#why-they-still-stood)).
+Not yet played.
 
 Class: Functional bug. Priority: P2.
 
@@ -23,7 +25,7 @@ the research folder) and the 360 disc's layer data.
 | Then one truck at random each second, up for 0.9 s, till 40 s | `HackRand`, 1322 | **was lost; now works** |
 | Earlier, until all the posts are placed (`bCheckActive`, 88 and 1569): a delivered post moved more than 10 m off its spot is blipped, red (255, 0, 0), icon `HUD_objective_action`, pulsing up to size 15, for 5 s | `PostAlert`, 1931 and 1932 (from `CheckPost`, 1693) | **was lost; now works** |
 | When the search ends every such blip goes and the one picked truck gets the objective's marker | `StartHijackObjective`, 496 | works: the one marker that was seen |
-| The trucks drive | **no script call**: the layer's own `AiPatrol` | taken since 2026-12-25, not yet seen in play |
+| The trucks drive | **no script call**: the layer's own `AiPatrol` | taken since 2026-12-25, but they stood; [fixed since](#why-they-still-stood), not yet seen in play |
 
 **Why the blips were lost.** The script calls the minimap widget itself
 (`Minimap:AddObjectiveWithGuid`, `:DeleteObjective`). The widget hands that
@@ -114,8 +116,7 @@ the drawn radar (above).
 Each `Haste` is 0.175, which the port makes 8.75 m/s. The gaps are inside
 the port's 20 m for a closed path, so each goes round and round. The trucks'
 `HibernationControl` distance is 425 m, so the original has them awake from
-510 m off (1.2 times that) and nearer. The port's `drive` has no such limit;
-whether that shows for these trucks was not looked into.
+510 m off (1.2 times that) and nearer. The port follows that now (below).
 
 Inferred: a land vehicle's record is used as a boat's is. The port's own, as
 for its other patrols: a path whose ends are apart is driven once and the
@@ -130,6 +131,78 @@ back to its patrol is **Unknown**: to settle it, find what the mind does with
 the mode at +0x730 when its goal list empties (0x822CEE48, 0x822CF020).
 
 This reaches every contract with such a vehicle, not OilCon002 alone.
+
+## Why they still stood
+
+Measured on 2026-12-27: Chris standing at the contract's start for the first
+2 minutes of the hostage part, the original in Xenia (6 runs) against the port
+at 9c3bd18a, which had the patrols (5 runs).
+
+| Truck | From the start | Original | Port at 9c3bd18a |
+|---|---|---|---|
+| Target01 | 564 m | asleep, not compared | not compared |
+| Target02 | 228 m | 906 m | 17 m, then stood |
+| Target03 | 315 m | 910 m | 0 m |
+| Target04 | 366 m | 337 m in 44 s | 0 m |
+
+The distances are recovered data: the trucks' places in the layer and
+`Starter_Oil0_Start1`, where the script's checkpoint puts the hero. Two faults
+of the port, neither in the patrol itself:
+
+1. **Trucks 3 and 4 were never loaded.** The port loaded the scripts' vehicles
+   within 300 m of the hero (invented). The original has an object awake
+   inside 1.2 times its `Distance` (Recovered code: 0x8285B030,
+   [hibernation.md](../hibernation.md)), for these 510 m. Now a scripts'
+   vehicle is loaded as far as it is awake, and within 300 m as before
+   (`m2-alpha` `mission.rs` `wanted_at`). One the scripts keep far under the
+   island is still not.
+2. **AI cars could hardly steer.** Each tick the game cleared the inputs of
+   every vehicle but the hero's, then had the AI drivers drive. Each clearing
+   put the front wheels straight, so they only ever got one tick's swing over:
+   0.08 rad of the 1 rad the AI handling allows. Truck 2's path turns off
+   nearly square 7 m from where it stands. In the original a car keeps each
+   input until the next message for it (Recovered code: 0x82189AC8), and the
+   message that clears them (0x6C5F1491) comes as a driver leaves. Now only a
+   vehicle nobody drove that tick is cleared (`game.rs` `clear_undriven`). A
+   truck the scripts took off its patrol was parked each tick before their
+   move drove it, with the same effect; now only if no move drove it
+   (`traffic.rs` `park_ordered`).
+
+That truck 2 then stopped against something across the street is **inferred**:
+no run's log was read. A stand-in truck (made-up body, flat empty ground) on
+the four real paths fits it: with the old order it covers 16.5 m in the first
+6 s, straight on past the turn. In 2 minutes:
+
+| Path of | Original | Stand-in, old order | Stand-in, now |
+|---|---|---|---|
+| Target02 | 906 m | 366 m | 859 m |
+| Target03 | 910 m | 484 m | 858 m |
+
+It goes at about 26 km/h now, the original at 27.4. That is not a measurement
+of the port's trucks: the comparison has to be run again.
+
+**Asleep, they stand.** Past 1.2 times its `Distance` and 7 m the original
+puts an object to sleep (Recovered code: 0x82259B78). A truck on its own patrol
+now stops where it is then (`traffic.rs` `asleep`). **Inferred:** awake again it
+goes on along its path from there. Where the original's patrol takes up again
+is not traced or compared.
+Target04 gets that far after about 44 s. Other vehicles are left as they were:
+those still drive on.
+
+**The Retry** the original was brought there by does not matter: with the
+`AllPostsPlaced` note the script calls `LoadVansLayer` (line 102) as it does
+after the last delivery (line 1585), and neither gives the trucks an order.
+
+**Reach.** Both faults are wider than this contract. The steering one held for
+every car the layers, scripts, armies and road traffic drive (not a pursuit's
+cars, which were never cleared), and it also kept their gearboxes out of
+reverse.
+
+**How many (invented).** At most 24 scripts' vehicles are in play within 300 m,
+as before; those farther off never counted. One farther off now loads only
+while fewer than 24 are in play near and far together. Far ones never keep a
+nearer one from loading, so there can be more than 24 in all: say 24 far
+ones loaded first, then 24 near ones.
 
 ## Check without playing
 
@@ -165,6 +238,9 @@ Found on the way. Each reaches other contracts, so none was changed here:
 - `mission vehicle 0x...`: for each of the scripts' vehicles as it comes into
   play: whether a driver is aboard, and its patrol, or that it has none. Again
   when a driver comes or goes or the scripts take it off its patrol.
+- `mission vehicle 0x... falls asleep` and `... is awake`: a truck with a
+  patrol, as the hero gets far from it or near.
+- `traffic 0x...: follows its path`: once for each truck, as it sets off.
 - `mission: radar blip ...`: each blip put up on an object, where that is, how
   far from her, whether it is kept on the rim, and when it comes off and after
   how long; or that its object isn't in the world yet.
@@ -176,7 +252,11 @@ Before the last listening post is delivered, move a delivered one more than
 (three posts delivered). During the search, watch the minimap: the three
 posts pulse in cyan; from about 12 s four orange blips together for 10 s, then
 one jumping from truck to truck, then one marker staying. Blips of far trucks
-sit on the rim. Go to the trucks: all four should be driving. Send the log either way.
+sit on the rim. Go to the trucks: all four should be driving, round corners
+too. One more than about 510 m from you stands until you come nearer (Target01
+does at the contract's start). Keep the log lines that begin `mission vehicle`,
+`traffic 0x`, `ai handling` and `mission: radar blip`. Also watch road traffic
+and an army's patrol cars take a few corners: they steer harder now.
 
 ## Not looked into
 
@@ -204,5 +284,20 @@ Whether the parked trucks are why is not known.
 - `a_blip_and_a_marker_put_up_before_their_truck_show_once_it_is_there`,
   `the_log_follows_each_blip` (`m2-alpha` `mission.rs`)
 
+- `a_placed_truck_gets_round_a_corner_of_its_patrol`,
+  `a_placed_truck_past_its_distance_is_asleep` (`m2-alpha` `traffic.rs`)
+- `an_ai_drivers_steering_builds_up_and_an_empty_cars_is_cleared` (`m2-alpha`
+  `game.rs`)
+- `a_vehicle_awake_past_the_reach_is_loaded`,
+  `far_vehicles_never_keep_a_near_one_from_loading`,
+  `the_scripts_sleeping_vehicles_are_told_to_the_traffic` (`m2-alpha`
+  `mission.rs`)
+- `a_truck_sent_off_its_patrol_gets_round_a_corner`,
+  `a_truck_asleep_is_held_and_goes_on_awake` (`m2-alpha` `traffic.rs`)
+
 All use made-up data. Before: the truck with a patrol goes 0 m in 10 s.
-Now: over 50 m.
+Now: over 50 m. With the old order of clearing and driving, the truck at the
+corner runs 40.6 m on; now under 20 m. No test runs the game's own tick, which
+needs an install: the tests call the functions it calls, in its order. That it
+calls them (the clearing after the drivers, the hold, the list of those asleep)
+is checked by reading only.
