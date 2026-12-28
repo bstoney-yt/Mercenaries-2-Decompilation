@@ -230,9 +230,12 @@ pub type Rings = (String, [u8; 3], Vec<(f32, f32)>);
 /// as the HUD shows it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MarkerView {
-    /// Where: its height over its target; over the soldier a spawn target
-    /// placed, where he is now.
+    /// Where: its height over its target, and its lift; over the soldier a
+    /// spawn target placed, where he is now.
     pub at: Vec3,
+    /// How much of that is its target's body's height, metres
+    /// ([`lift_markers`]).
+    pub lift: f32,
     /// Its texture (`HUD_objective_destroy`).
     pub icon: String,
     /// RGBA.
@@ -1628,6 +1631,9 @@ pub struct MissionLink {
     marked: HashMap<u32, Vec3>,
     /// The markers logged, by handle.
     markers_logged: HashSet<u32>,
+    /// How far each marker is raised over its target's body, by handle
+    /// ([`lift_markers`]).
+    marker_lifts: HashMap<u32, f32>,
     /// The radar's blips as last logged.
     blips_logged: BlipLog,
     /// Whether each object `ObjectIsVisible` events wait for was on
@@ -1851,6 +1857,7 @@ impl MissionLink {
             ashore_for: 0.0,
             marked: HashMap::new(),
             markers_logged: HashSet::new(),
+            marker_lifts: HashMap::new(),
             blips_logged: BlipLog::default(),
             sighted: HashMap::new(),
             saves: Vec::new(),
@@ -5782,6 +5789,24 @@ impl MissionLink {
             crate::spans::time("scripts: markers", || {
                 follow_markers(game, mission, &mut self.marked, &mut self.markers_logged);
                 let w = mission.world().borrow();
+                let height = |g: u32| building_height(&game.scene, g);
+                for (handle, lift) in lift_markers(&w.hud, &mut self.marker_lifts, height) {
+                    let Some(m) = w.hud.markers.get(&handle) else {
+                        continue;
+                    };
+                    let g = m.target.unwrap_or_default();
+                    let Some(o) = w.objects.get(&g) else {
+                        continue;
+                    };
+                    eprintln!(
+                        "mission: marker {} on {:?} ({g:#x}) raised {lift:.1} m, its body's \
+                         height, over {:.1}, {:.0} m from her",
+                        m.icon,
+                        o.name,
+                        Vec3::from(o.position),
+                        Vec3::from(o.position).distance(game.focus()),
+                    );
+                }
                 let place = |g: u32| {
                     let o = w.objects.get(&g)?;
                     Some((o.name.clone(), Vec3::from(o.position)))
@@ -7073,7 +7098,7 @@ impl MissionLink {
             let at = self.marked.get(&g).copied();
             Some((at.unwrap_or_else(|| Vec3::from(o.position)), o.yaw))
         };
-        let markers = marker_views(hud, place);
+        let markers = marker_views(hud, &self.marker_lifts, place);
         let models = self.marker_models(&w);
         let radar = radar_views(mission.lua(), &hud.radar, place);
         MissionView {
@@ -7559,18 +7584,22 @@ fn radar_regions(lua: &mlua::Lua) -> Vec<RadarRegion> {
 }
 
 /// The markers the scripts have up as the HUD shows them: each over its
-/// target's place (`place`). One whose target isn't in the world is kept
-/// and shows once it is.
+/// target's place (`place`), raised by its lift in `lifts`
+/// ([`lift_markers`]). One whose target isn't in the world is kept and
+/// shows once it is.
 fn marker_views(
     hud: &m2_game::hud::Hud,
+    lifts: &HashMap<u32, f32>,
     place: impl Fn(u32) -> Option<(Vec3, f32)>,
 ) -> Vec<MarkerView> {
     hud.markers
         .iter()
         .filter_map(|(handle, m)| {
             let (at, _) = place(m.target?)?;
+            let lift = lifts.get(handle).copied().unwrap_or(0.0);
             Some(MarkerView {
-                at: at + Vec3::Y * m.height,
+                at: at + Vec3::Y * (m.height + lift),
+                lift,
                 icon: m.icon.clone(),
                 colour: m.colour,
                 near: m.near,
@@ -9658,6 +9687,51 @@ fn follow_markers(
             );
         }
     }
+}
+
+/// Raises the markers over the buildings they are on: each up in `hud`
+/// whose target `height` has a body for goes that body's height over its
+/// place, kept in `lifts` by handle while the marker is up. Returns the
+/// ones just raised.
+///
+/// From the 360 code: `Marker.AddBlip` leaves a marker's lift at -1
+/// (0x8231AEE8, 0x823815D8). While it is not over 0, each update takes the
+/// height of the followed object's physics body for it, its box in its own
+/// space (0x82382578, 0x82182FF8): one whose body isn't there yet asks
+/// again, one that has it keeps it. The blip list adds it to the object's
+/// place and the script's offset (0x82377FD8).
+fn lift_markers(
+    hud: &m2_game::hud::Hud,
+    lifts: &mut HashMap<u32, f32>,
+    height: impl Fn(u32) -> Option<f32>,
+) -> Vec<(u32, f32)> {
+    lifts.retain(|handle, _| hud.markers.contains_key(handle));
+    let mut raised = Vec::new();
+    for (&handle, m) in &hud.markers {
+        if lifts.contains_key(&handle) {
+            continue;
+        }
+        if let Some(h) = m.target.and_then(&height).filter(|h| *h > 0.0) {
+            lifts.insert(handle, h);
+            raised.push((handle, h));
+        }
+    }
+    raised
+}
+
+/// How high the body of object `g` is, if it is a building or another
+/// fixed prop. None for people and vehicles, whose markers stay where the
+/// script's own offset puts them: the 360's rule covers them as well, but
+/// what it comes to for them is not established
+/// (docs/fidelity/gaps/bounty-markers.md).
+fn building_height(scene: &crate::scene::Scene, g: u32) -> Option<f32> {
+    use m2_engine::StaticKey;
+    let world = scene.world.as_ref()?;
+    let own = world.physics.static_height(StaticKey::Entity(g));
+    own.or_else(|| {
+        let i = world.object_of_entity(g)?;
+        world.physics.static_height(StaticKey::Object(i))
+    })
 }
 
 /// The radar's blips on an object as last logged: each one's target,
@@ -13796,7 +13870,7 @@ mod tests {
             })
         };
         let marks = |there: &[u32]| {
-            super::marker_views(&w.hud, |g| {
+            super::marker_views(&w.hud, &HashMap::new(), |g| {
                 there.contains(&g).then(|| (Vec3::X * g as f32, 0.0))
             })
         };
@@ -13807,6 +13881,115 @@ mod tests {
         let up = marks(&[0x71, 0x72]);
         assert_eq!(up.len(), 1);
         assert_eq!(up[0].at, Vec3::X * 0x72 as f32);
+    }
+
+    /// A marker on a tall building stands on top of it, not at its foot (a
+    /// bounty's tower), from when the building's body is there, and keeps
+    /// its height when the body goes.
+    #[test]
+    fn a_marker_stands_its_buildings_height_over_its_place() {
+        use m2_game::mission::{GameData, Mission};
+        let m = Mission::new(GameData::default(), "Mattias", [0.0; 3]).unwrap();
+        let run = |s: &str| m.lua().load(s).exec().unwrap();
+        run(r#"
+            __tower = Marker.AddBlip(0x71, "HUD_objective_destroy", 32, 51, 204, 153, 255, 0,
+                5, 175, 32)
+            __man = Marker.AddBlip(0x72, "HUD_objective_destroy", 32, 51, 204, 153, 255, 2,
+                5, 175, 32)"#);
+        let foot = Vec3::new(20.0, -34.0, 13.0);
+        let mut lifts = HashMap::new();
+        let mut look = |tower: Option<f32>| {
+            let w = m.world().borrow();
+            let raised = super::lift_markers(&w.hud, &mut lifts, |g| tower.filter(|_| g == 0x71));
+            let views = super::marker_views(&w.hud, &lifts, |_| Some((foot, 0.0)));
+            let mut up: Vec<_> = views.iter().map(|v| (v.at.y - foot.y, v.lift)).collect();
+            up.sort_by(|a, b| a.0.total_cmp(&b.0));
+            (raised.len(), up)
+        };
+        let man = (2.0, 0.0);
+        assert_eq!(look(None), (0, vec![(0.0, 0.0), man]), "no body yet");
+        assert_eq!(
+            look(Some(0.0)),
+            (0, vec![(0.0, 0.0), man]),
+            "nothing to go by"
+        );
+        assert_eq!(look(Some(60.0)), (1, vec![man, (60.0, 60.0)]));
+        assert_eq!(look(None), (0, vec![man, (60.0, 60.0)]), "kept");
+        run("Marker.Remove(__tower)");
+        assert_eq!(look(None), (0, vec![man]));
+        assert!(lifts.is_empty(), "forgotten with its marker");
+    }
+
+    // From the scripts' call to the HUD's view, through the tick: a layer's
+    // prop and one of the island's own buildings raise their markers by
+    // their collision, a vehicle and a person don't, nor does a building
+    // whose collision isn't in yet, until it is.
+    #[test]
+    fn a_tick_raises_the_markers_on_buildings_alone() {
+        use m2_engine::StaticKey;
+        use m2_engine::world::ObjectPlacement;
+        let mut game = test_game();
+        let mut link = linked(&mut game, false);
+        let super::State::Running(mission) = &mut link.state else {
+            panic!("the scripts run");
+        };
+        let mut put = |icon: &str| {
+            let g = mission.spawn("Thing", [40.0, 3.0, 0.0]).unwrap();
+            let add =
+                format!("Marker.AddBlip({g}, '{icon}', 32, 51, 204, 153, 255, 2, 5, 175, 32)");
+            mission.run(&add, "test").unwrap();
+            g
+        };
+        let [prop, own, late, truck, _man] = ["prop", "own", "late", "truck", "man"].map(&mut put);
+
+        let mut index = m2_engine::WorldIndex::default();
+        index.objects.push(ObjectPlacement {
+            entity: own,
+            model: 0,
+            position: Vec3::ZERO,
+            rotation: Quat::IDENTITY,
+            named: false,
+            fade: None,
+            template: 0,
+        });
+        let mut world = m2_engine::World::by_hand(index).unwrap();
+        let far = Vec3::new(500.0, 0.0, 500.0);
+        let stand = |world: &mut m2_engine::World, key, high: f32| {
+            let shape = m2_engine::CollisionShape::cuboid(Vec3::new(4.0, high / 2.0, 4.0));
+            (world.physics).add_static(key, &shape, far, Quat::IDENTITY);
+        };
+        stand(&mut world, StaticKey::Entity(prop), 60.0);
+        stand(&mut world, StaticKey::Object(0), 25.0);
+        let spec = crate::npc::tests::tank(Default::default());
+        let id = world
+            .physics
+            .add_vehicle(&spec, far.with_y(3.0) * Vec3::new(2.0, 1.0, 2.0), 0.0);
+        (game.scene.vehicles).push(crate::traffic::tests::parked(spec, id, truck));
+        game.scene.world = Some(world);
+
+        let up = |link: &super::MissionLink| {
+            let mut up: Vec<_> = (link.view().markers.iter())
+                .map(|m| (m.icon.clone(), (m.at.y - 3.0).round(), m.lift.round()))
+                .collect();
+            up.sort_by(|a, b| a.0.cmp(&b.0));
+            up
+        };
+        let is = |icon: &str, at: f32, lift: f32| (icon.to_owned(), at, lift);
+        link.tick(&mut game, 0.1);
+        let mut want = vec![
+            is("late", 2.0, 0.0),
+            is("man", 2.0, 0.0),
+            is("own", 27.0, 25.0),
+            is("prop", 62.0, 60.0),
+            is("truck", 2.0, 0.0),
+        ];
+        assert_eq!(up(&link), want);
+
+        let world = game.scene.world.as_mut().unwrap();
+        stand(world, StaticKey::Entity(late), 10.0);
+        link.tick(&mut game, 0.1);
+        want[0] = is("late", 12.0, 10.0);
+        assert_eq!(up(&link), want);
     }
 
     #[test]
@@ -16481,6 +16664,7 @@ mod tests {
         // The first contract's: 2 m over its target, fading 5 m to 175 m.
         let mut m = MarkerView {
             at: Vec3::new(0.0, 2.0, 0.0),
+            lift: 0.0,
             icon: "HUD_objective_deliverable".into(),
             colour: [255, 200, 0, 255],
             near: 5.0,
@@ -16518,6 +16702,7 @@ mod tests {
     fn markers_without_a_fade_show_to_200_m_and_fade_out_by_300() {
         let m = MarkerView {
             at: Vec3::ZERO,
+            lift: 0.0,
             icon: "HUD_objective_destroy".into(),
             colour: [255, 0, 0, 255],
             near: m2_game::hud::MARKER_NEAR,

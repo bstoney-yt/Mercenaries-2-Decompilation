@@ -99,7 +99,8 @@ return true
 /// which `MrxGuiInterface` passes on to the PDA widget). The widget calls
 /// it with the mission the player picks on the map
 /// (`MrxGuiPda._HandleTrackEvent`: the callback's data, then the mission
-/// id); a job marks its targets only while it is tracked. The PDA here is
+/// id); a job's radar blips stay on the rim while it is tracked
+/// (recovered data, docs/fidelity/gaps/bounty-markers.md). The PDA here is
 /// a stand-in, so the callback is kept in `__m2_track` for
 /// [`Mission::track_mission`] as well.
 const FOLLOW_TRACKING: &str = r#"

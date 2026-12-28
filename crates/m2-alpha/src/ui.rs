@@ -2231,6 +2231,7 @@ mod tests {
         assert!(found.distance(eye) < 1e-3, "{found}");
         let marker = crate::mission::MarkerView {
             at: Vec3::new(10.0, 2.0, 15.0),
+            lift: 0.0,
             icon: "HUD_objective_destroy".into(),
             colour: [255, 0, 0, 255],
             near: 5.0,
@@ -2311,6 +2312,7 @@ mod tests {
                 game_tutorial: Some("[pda] VzaCon001 tutorial 1\nline 2".into()),
                 markers: vec![crate::mission::MarkerView {
                     at: Vec3::new(0.0, 0.0, -10.0),
+                    lift: 0.0,
                     icon: "HUD_objective_deliverable".into(),
                     colour: [255, 200, 0, 255],
                     near: 5.0,
