@@ -111,9 +111,12 @@ const SPEED_FADE: f32 = 12.0;
 /// the scripts take it down or put up another (their tutorial manager
 /// shows one with no time of its own: round 96).
 const MESSAGE_TIME: f32 = 6.0;
-/// The scripts' vehicles are loaded within this far of the player, metres,
-/// and at most this many in play at once (wrecks and those they removed
-/// don't count).
+/// The scripts' vehicles are loaded within this far of the player, metres
+/// (invented), or as far as they are awake if that is farther
+/// ([`wanted_at`]). At most this many (invented) within that reach at once,
+/// wrecks and those they removed not counted; one farther off loads only
+/// while fewer than this many are in play near and far ([`may_load`]), so
+/// with far ones out first there can be more in all.
 const VEHICLE_REACH: f32 = 300.0;
 const MAX_VEHICLES: usize = 24;
 /// The scripts put vehicles they don't need yet far under the island
@@ -4441,22 +4444,7 @@ impl MissionLink {
         // vehicles' by how they drive.
         {
             let mut w = mission.world().borrow_mut();
-            let kinds = &mut w.physics_kinds;
-            kinds.clear();
-            kinds.insert(PLAYER, 1);
-            for n in &game.scene.people.npcs {
-                if let Some(g) = n.spawn {
-                    kinds.insert(g, 1);
-                }
-            }
-            for v in &game.scene.vehicles {
-                if let (Some(g), Some(k)) = (
-                    v.guid,
-                    m2_game::ported_physics::vehicle_physics_kind(&v.spec.kind),
-                ) {
-                    kinds.insert(g, k);
-                }
-            }
+            physics_kinds(&game.scene, &mut w.physics_kinds);
         }
 
         // What her crosshair is on, for `Player.GetTargetUnderReticle`: the
@@ -7762,6 +7750,11 @@ impl Fleet {
                 game.authored_guids.insert(g, (at, turn));
             }
         }
+        {
+            let w = mission.world().borrow();
+            let vehicles = game.scene.vehicles.iter().filter_map(|v| v.guid);
+            game.traffic.sleep(asleep_of(&w, vehicles));
+        }
         let now = mission.now();
         self.landing.retain(|_, until| *until > now);
         // The scripts' vehicles' seats ([`m2_game::vehicle_seats`]), from
@@ -7841,8 +7834,8 @@ impl Fleet {
             .iter()
             .filter(|(g, o)| may_load_as_vehicle(**g, o) && !self.requested.contains(*g))
             .filter_map(|(&g, o)| {
-                let d = Vec3::from(o.position).distance(near);
-                (d <= VEHICLE_REACH).then_some((d, g, o))
+                let d = wanted_at(Vec3::from(o.position), near, o.wake_radius())?;
+                Some((d, g, o))
             })
             .filter_map(|(d, g, o)| {
                 let placed = w.placed_as.get(&g).map(String::as_str);
@@ -7870,10 +7863,20 @@ impl Fleet {
                 .map(|o| Vec3::from(o.position)),
             near,
         );
+        // Those farther off that are awake count against farther ones only,
+        // so they never keep one near her from loading.
+        let live_far = (self.requested.iter())
+            .filter_map(|g| w.objects.get(g))
+            .filter(|o| {
+                o.alive && wanted_at(Vec3::from(o.position), near, o.wake_radius()).is_some()
+            })
+            .count();
         drop(w);
         wanted.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let distances: Vec<f32> = wanted.iter().map(|v| v.0).collect();
+        let most = may_load(&distances, live, live_far);
         let w = mission.world().borrow();
-        for (_, g, models) in wanted.into_iter().take(MAX_VEHICLES.saturating_sub(live)) {
+        for (_, g, models) in wanted.into_iter().take(most) {
             self.requested.insert(g);
             // A vehicle's ruin (`M151_Ruin`) stands wrecked.
             if let (Some(o), Some(island)) = (w.objects.get(&g), game.scene.world.as_ref())
@@ -7921,6 +7924,35 @@ impl Fleet {
 /// scripts (AllCon001 runs: the RTR, Pony and Veyron 0x3000xxxx).
 fn may_load_as_vehicle(guid: u32, o: &m2_game::api::Object) -> bool {
     o.alive && !m2_game::api::is_template_guid(guid)
+}
+
+/// How far off a scripts' vehicle at `at` is from her at `near`, if it is
+/// to be loaded: within [`VEHICLE_REACH`], or on the level inside its
+/// `wake` radius. From the 360 code: an object is awake inside 1.2 x its
+/// `HibernationControl` `Distance` (`HibGrid_TestCellSlots` 0x8285B030;
+/// OilCon002's armoured trucks have 425 m, so 510). One put away under the
+/// island ([`HIDDEN_BELOW`]) is not, however near on the level.
+fn wanted_at(at: Vec3, near: Vec3, wake: f32) -> Option<f32> {
+    let d = at.distance(near);
+    let flat = (at - near).with_y(0.0).length();
+    (d <= VEHICLE_REACH || (at.y > HIDDEN_BELOW && flat < wake)).then_some(d)
+}
+
+/// How many of the vehicles wanted at `distances` (nearest first) may load,
+/// with `live` in play within [`VEHICLE_REACH`] and `all` counting those
+/// awake beyond it too. The nearer ones go by `live` alone: those far off
+/// never keep one from loading.
+fn may_load(distances: &[f32], live: usize, all: usize) -> usize {
+    let near = distances.iter().filter(|d| **d <= VEHICLE_REACH).count();
+    let nearer = near.min(MAX_VEHICLES.saturating_sub(live));
+    nearer.max(distances.len().min(MAX_VEHICLES.saturating_sub(all)))
+}
+
+/// Those of `vehicles` asleep in the scripts' world `w`.
+fn asleep_of(w: &m2_game::api::ScriptWorld, vehicles: impl Iterator<Item = u32>) -> HashSet<u32> {
+    vehicles
+        .filter(|g| w.objects.get(g).is_some_and(|o| !*o.awake))
+        .collect()
 }
 
 /// How many of the loaded vehicles at `positions` count against
@@ -8954,6 +8986,34 @@ fn set_out_at_exit(
         } + if falls { ": falls" } else { "" }
     );
     true
+}
+
+/// Fills `kinds` with each object's physics body kind, for
+/// `Object.GetPhysicsType`: hers and the people's, the vehicles' by how they
+/// drive, and the delivery helicopters', which fly outside the scene's
+/// vehicles ([`crate::flights`]). From the 360 code (0x82331E30): a
+/// helicopter is told by its body, or with none by its component table. The
+/// outpost script leaves those aboard a helicopter alone by it as it sends
+/// for rushers; without it, it ordered delivered soldiers out in mid-air
+/// (OilCon052 on the 12-28 nightly: 7.47 m up, dead of the fall).
+fn physics_kinds(scene: &crate::scene::Scene, kinds: &mut std::collections::HashMap<u32, u8>) {
+    use m2_game::ported_physics::vehicle_physics_kind;
+    kinds.clear();
+    kinds.insert(PLAYER, 1);
+    kinds.extend(scene.people.npcs.iter().filter_map(|n| Some((n.spawn?, 1))));
+    let helicopter = vehicle_physics_kind(m2_engine::vehicle::HELICOPTER);
+    kinds.extend(
+        scene
+            .flights
+            .copters()
+            .filter_map(|g| Some((g, helicopter?))),
+    );
+    kinds.extend(
+        scene
+            .vehicles
+            .iter()
+            .filter_map(|v| Some((v.guid?, vehicle_physics_kind(&v.spec.kind)?))),
+    );
 }
 
 /// `guid` gets out of the vehicle they ride, at their seat's exit
@@ -14745,6 +14805,32 @@ mod tests {
         );
     }
 
+    // The outpost script's own test for whom it may order out of a vehicle
+    // to run for its point: nobody aboard a helicopter. A delivery's is told
+    // as one, its model in or not.
+    #[test]
+    fn a_delivery_helicopter_is_a_helicopter_to_the_scripts() {
+        let heli = 0x4000_0288;
+        let mut game = test_game();
+        let spec = crate::flights::tests::cabin_of_three();
+        game.scene.flights = crate::flights::tests::in_flight(heli, spec);
+        let host = m2_game::script::ScriptHost::new().unwrap();
+        let world = m2_game::api::Shared::default();
+        m2_game::api::install(host.lua(), &world).unwrap();
+        super::physics_kinds(&game.scene, &mut world.borrow_mut().physics_kinds);
+        let kind = |g: u32| -> String {
+            host.lua()
+                .load(format!(
+                    "return tostring(Object.GetPhysicsType(Sys.StringToGuid('{g:#x}')))"
+                ))
+                .eval()
+                .unwrap()
+        };
+        assert_eq!(kind(heli), "helicopter");
+        assert_eq!(kind(super::PLAYER), "human");
+        assert_eq!(kind(0x51), "false");
+    }
+
     // The scripts take her out as the use key does, her seat let go.
     #[test]
     fn put_out_of_a_ride_her_seat_is_let_go() {
@@ -15704,6 +15790,44 @@ mod tests {
             in_play_near([villa + Vec3::Z * (VEHICLE_REACH + 1.0)], villa),
             0
         );
+    }
+
+    // OilCon002's trucks 3 and 4 stand 315 and 366 m from its start, awake
+    // to 510 m; the first, 564 m off, sleeps.
+    #[test]
+    fn a_vehicle_awake_past_the_reach_is_loaded() {
+        let far = |m: f32| wanted_at(Vec3::X * m, Vec3::ZERO, 510.0).is_some();
+        assert!(far(228.0) && far(315.0) && far(366.0));
+        assert!(!far(564.0));
+        // One that sleeps sooner is still loaded within the reach.
+        let near = |m: f32| wanted_at(Vec3::X * m, Vec3::ZERO, 120.0).is_some();
+        assert!(near(250.0) && !near(315.0));
+        // One put away under the island is not, right below her or not.
+        let hidden = |x: f32| wanted_at(Vec3::new(x, -40_000.0, 0.0), Vec3::ZERO, 510.0);
+        assert!(hidden(0.0).is_none() && hidden(315.0).is_none());
+    }
+
+    #[test]
+    fn the_scripts_sleeping_vehicles_are_told_to_the_traffic() {
+        let mut w = m2_game::api::ScriptWorld::default();
+        for g in [1, 2] {
+            w.insert(g, m2_game::api::Object::new("A Truck", [0.0; 3]));
+        }
+        *w.objects.get_mut(&1).unwrap().awake = false;
+        *w.objects.get_mut(&2).unwrap().awake = true;
+        assert_eq!(asleep_of(&w, [1, 2, 3].into_iter()), [1].into());
+    }
+
+    #[test]
+    fn far_vehicles_never_keep_a_near_one_from_loading() {
+        // Nothing out: all of them.
+        assert_eq!(may_load(&[10.0, 400.0, 500.0], 0, 0), 3);
+        // As many far ones out as may be: the near one alone, one more in
+        // all than that.
+        assert_eq!(may_load(&[10.0, 400.0], 0, MAX_VEHICLES), 1);
+        assert_eq!(may_load(&[400.0], 0, MAX_VEHICLES), 0);
+        // The most near her out already: none.
+        assert_eq!(may_load(&[10.0], MAX_VEHICLES, MAX_VEHICLES), 0);
     }
 
     #[test]

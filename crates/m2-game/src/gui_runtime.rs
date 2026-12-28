@@ -4419,48 +4419,118 @@ mod tests {
         }
     }
 
-    /// The placement arithmetic only: where a line at 164 of 640 starts on
-    /// a 16:9 screen, by how it is made. Neither the game's layout nor its
-    /// scripts are read, so this does not say which way a real subtitle
-    /// goes, nor that one is clear of anything (issue 1548, open:
-    /// `docs/fidelity/gaps/hud-text-areas-and-pickup-icons.md`).
+    /// Issue 1548: where a subtitle and the use prompt above it go, by the
+    /// HUD layout's boxes and the order the scripts make a line in: its box,
+    /// then its parent, then its activation, which corrects it again
+    /// (0x8238A660 into 0x82390550), a split line as a whole one. The
+    /// widgets are made up here; the game's own scripts gave the same places
+    /// (`docs/fidelity/gaps/subtitle-place.md`).
     #[test]
-    fn a_lines_left_edge_depends_on_its_parent() {
+    fn a_subtitle_starts_in_the_middle_box_below_the_prompt() {
         let (host, screen) = host();
         run(
             &host,
             r#"
             local G = _GuiInternal
-            -- Assumed: a box anchored at the middle, the line its child.
-            box = G.CreateWidget()
-            G.SetWidgetLocation(box, 164, 368, 464, 438)
-            G.SetWidgetAnchoring(box, 0, 1)
-            G.CorrectWidgetForResolution(box)
-            child = G.CreateTextWidget()
-            G.SetTextText(child, "a line")
-            G.SetWidgetLocation(child, 164, 368, 464, 388)
-            G.AddWidgetChild(box, child)
-            -- As `SplitText` leaves a line: no parent, no anchors.
-            loose = G.SplitText(child)
-            G.SetWidgetLocation(loose, 164, 388, 464, 408)
+            local function box(x1, y1, x2, y2, h, v)
+                local w = G.CreateWidget()
+                G.SetWidgetLocation(w, x1, y1, x2, y2)
+                G.SetWidgetAnchoring(w, h, v)
+                G.CorrectWidgetForResolution(w)
+                return w
+            end
+            local function join(parent, line, x1, y1, x2, y2)
+                G.SetWidgetLocation(line, x1, y1, x2, y2)
+                G.AddWidgetChild(parent, line)
+                G.ActivateWidget(line)
+            end
+            prompt = box(176, 344, 446, 368, 0, 2)
+            use = G.CreateTextWidget()
+            G.SetTextText(use, "use")
+            join(prompt, use, 176, 344, 446, 360)
+            outer = box(164, 368, 464, 438, 0, 2)
+            buffer = box(164, 368, 464, 438, 0, 0)
+            G.AddWidgetChild(outer, buffer)
+            whole = G.CreateTextWidget()
+            G.SetTextText(whole, "a line")
+            join(buffer, whole, 164, 368, 464, 388)
+            split = G.SplitText(whole)
+            join(buffer, split, 164, 388, 464, 408)
             "#,
         );
         added(&screen);
         for (w, h) in [(1280.0, 720.0), (2560.0, 1440.0)] {
-            let lefts: Vec<f32> = screen
+            let rects: Vec<[f32; 4]> = screen
                 .borrow()
                 .draw_list(w, h)
                 .iter()
                 .map(|i| match i {
-                    DrawItem::Text { rect, .. } => rect[0] / w,
+                    DrawItem::Text { rect, .. } => *rect,
                     other => panic!("{other:?}"),
                 })
                 .collect();
-            let [child, loose] = lefts[..] else {
-                panic!("{lefts:?}");
+            let [prompt, whole, split] = rects[..] else {
+                panic!("{rects:?}");
             };
-            assert!((child - 0.3148).abs() < 0.001, "{child}");
-            assert!((loose - 0.25625).abs() < 0.001, "{loose}");
+            for line in [whole, split] {
+                assert!((line[0] / w - 0.3148).abs() < 0.001, "{line:?}");
+                assert!((line[2] / w - 0.6664).abs() < 0.001, "{line:?}");
+            }
+            assert!((whole[1] / h - 368.0 / 480.0).abs() < 0.001, "{whole:?}");
+            assert!((prompt[0] / w - 0.3281).abs() < 0.001, "{prompt:?}");
+            assert!((prompt[3] / h - 360.0 / 480.0).abs() < 0.001, "{prompt:?}");
         }
+    }
+
+    /// Issue 1548: the vehicle's name beside a subtitle, by the HUD layout's
+    /// boxes. The name's group is anchored left at 12, so at 16:9 its
+    /// children also move right by 6 of 1280. The boxes meet at 4:3, not 16:9
+    /// (`docs/fidelity/gaps/subtitle-place.md`).
+    #[test]
+    fn the_vehicle_name_meets_a_subtitle_at_4_3_not_16_9() {
+        let (host, screen) = host();
+        run(
+            &host,
+            r#"
+            local G = _GuiInternal
+            local function group(x1, y1, x2, y2, h)
+                local w = G.CreateWidget()
+                G.SetWidgetLocation(w, x1, y1, x2, y2)
+                G.SetWidgetAnchoring(w, h, 2)
+                G.CorrectWidgetForResolution(w)
+                return w
+            end
+            local function text(parent, x1, y1, x2, y2)
+                local t = G.CreateTextWidget()
+                G.SetTextText(t, "made up")
+                G.SetWidgetLocation(t, x1, y1, x2, y2)
+                G.AddWidgetChild(parent, t)
+            end
+            text(group(12, 280, 212, 390, -1), 90, 360, 184, 376)
+            text(group(164, 368, 464, 438, 0), 164, 368, 464, 438)
+            "#,
+        );
+        added(&screen);
+        let boxes = |w: f32, h: f32| -> [[f32; 4]; 2] {
+            let rects: Vec<[f32; 4]> = screen
+                .borrow()
+                .draw_list(w, h)
+                .iter()
+                .map(|i| match i {
+                    DrawItem::Text { rect, .. } => *rect,
+                    other => panic!("{other:?}"),
+                })
+                .collect();
+            rects.try_into().unwrap()
+        };
+        let [name, line] = boxes(1280.0, 720.0);
+        assert_eq!(name, [141.0, 540.0, 282.0, 564.0]);
+        assert_eq!(line, [403.0, 552.0, 853.0, 657.0]);
+        // How wide the name's text would have to be to reach the subtitle.
+        assert_eq!(line[0] - name[0], 262.0);
+
+        let [name, line] = boxes(640.0, 480.0);
+        assert_eq!(name[2] - line[0], 20.0);
+        assert_eq!(name[3] - line[1], 8.0);
     }
 }

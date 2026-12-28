@@ -2870,6 +2870,8 @@ struct VehicleBody {
     hinge: Option<TurretHinge>,
     /// Held where it is ([`Physics::hold_vehicle`]): its body fixed.
     held: bool,
+    /// Somebody has driven it since the last step ([`Physics::drive`]).
+    driven_now: bool,
     /// A car's own `_CarPhysicsV2` handling, kept while an AI driver has
     /// it on [`AI_HANDLING`] ([`Physics::set_driver`]); `None` for
     /// anything else.
@@ -5870,6 +5872,9 @@ impl Physics {
     /// since the last step into scene queries).
     pub fn step(&mut self, dt: f32) {
         let started = std::time::Instant::now();
+        for v in self.vehicles.iter_mut().flatten() {
+            v.driven_now = false;
+        }
         self.velocity_before.clear();
         for h in self.debris.iter().flatten().chain(
             self.ragdolls
@@ -8583,6 +8588,7 @@ impl Physics {
             turret: (turret_colliders, spec.turret_mount()),
             hinge,
             held: false,
+            driven_now: false,
             own_handling: car_hull.then_some(own),
             ai_handling: false,
             player_car: car_hull.then(|| spec.tuning.player_car.unwrap_or(PlayerCar::DEFAULT)),
@@ -8640,6 +8646,7 @@ impl Physics {
         else {
             return;
         };
+        v.driven_now = true;
         // A boat is driven as it floats (`float_boats`), a helicopter as
         // it flies (`fly_helicopters`).
         if let Some(hull) = &mut v.hull {
@@ -9010,6 +9017,17 @@ impl Physics {
                 body.set_angvel(keep + up * rate, true);
             }
         }
+    }
+
+    /// Whether [`drive`](Self::drive) has been called for vehicle `id` since
+    /// the last step. Each call turns a car's front wheels and works its
+    /// gearbox by a step, so one with no input after or before a driver's
+    /// undoes his: only a vehicle nobody drove is to be given none.
+    pub fn driven_now(&self, id: VehicleId) -> bool {
+        self.vehicles
+            .get(id.0)
+            .and_then(Option::as_ref)
+            .is_some_and(|v| v.driven_now)
     }
 
     /// Asks a helicopter to slide right (1) or left (-1), as fast as it can
@@ -11639,6 +11657,33 @@ impl Physics {
         max: f32,
         skip: Option<VehicleId>,
     ) -> Option<f32> {
+        self.box_cast(origin, turn, half, direction, max, skip)
+            .map(|(t, _)| t)
+    }
+
+    /// [`cast_box`](Self::cast_box) with what it met, for a log line.
+    pub fn cast_box_met(
+        &self,
+        origin: Vec3,
+        turn: Quat,
+        half: Vec3,
+        direction: Vec3,
+        max: f32,
+        skip: Option<VehicleId>,
+    ) -> Option<String> {
+        self.box_cast(origin, turn, half, direction, max, skip)
+            .map(|(_, h)| self.met(h))
+    }
+
+    fn box_cast(
+        &self,
+        origin: Vec3,
+        turn: Quat,
+        half: Vec3,
+        direction: Vec3,
+        max: f32,
+        skip: Option<VehicleId>,
+    ) -> Option<(f32, r::ColliderHandle)> {
         let cube = r::Cuboid::new(vector(half.max(Vec3::splat(1e-3))));
         let options = rapier3d::parry::query::ShapeCastOptions {
             max_time_of_impact: max,
@@ -11654,7 +11699,7 @@ impl Physics {
                 filter,
             )
         })
-        .map(|(_, hit)| hit.time_of_impact)
+        .map(|(h, hit)| (hit.time_of_impact, h))
     }
 
     /// [`cast_box`](Self::cast_box) as an AI pilot sweeps its way: on the
@@ -11716,24 +11761,28 @@ impl Physics {
         let (t, h) = self
             .pilot_sweep(origin, turn, half, direction, max, skip)
             .hit?;
-        let what = if let Some(k) = self.keys.get(&h) {
-            format!("{k:?}")
-        } else {
-            let body = self.world.colliders.get(h).and_then(|c| c.parent());
-            match body {
-                Some(b) => match self
-                    .vehicles
-                    .iter()
-                    .position(|v| v.as_ref().is_some_and(|v| v.controller.chassis == b))
-                {
-                    Some(i) => format!("vehicle {i}"),
-                    None if self.debris.iter().flatten().any(|&d| d == b) => "debris".into(),
-                    None => "a body".into(),
-                },
-                None => "a collider".into(),
-            }
-        };
-        Some((t, what))
+        Some((t, self.met(h)))
+    }
+
+    /// What a cast met, for a log line: a static's key, a vehicle's id, or
+    /// the kind of body.
+    fn met(&self, h: r::ColliderHandle) -> String {
+        if let Some(k) = self.keys.get(&h) {
+            return format!("{k:?}");
+        }
+        let body = self.world.colliders.get(h).and_then(|c| c.parent());
+        match body {
+            Some(b) => match self
+                .vehicles
+                .iter()
+                .position(|v| v.as_ref().is_some_and(|v| v.controller.chassis == b))
+            {
+                Some(i) => format!("vehicle {i}"),
+                None if self.debris.iter().flatten().any(|&d| d == b) => "debris".into(),
+                None => "a body".into(),
+            },
+            None => "a collider".into(),
+        }
     }
 
     fn pilot_sweep(

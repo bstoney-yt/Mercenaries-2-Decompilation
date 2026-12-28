@@ -3809,10 +3809,17 @@ impl Scene {
     /// the first of `models` that makes a drivable vehicle. It joins
     /// [`Scene::vehicles`] unplaced, with its guid.
     pub fn load_vehicle(&self, guid: u32, models: Vec<CatalogueEntry>) {
+        let asked = std::time::Instant::now();
         self.load_vehicle_as(
             models,
             format!("mission vehicle {guid:#x}"),
-            move |spec, cpu| Loaded::MissionVehicle(guid, spec, cpu),
+            move |spec, cpu| {
+                eprintln!(
+                    "mission vehicle {guid:#x}: its model read {:.1} s after it was asked for",
+                    asked.elapsed().as_secs_f32(),
+                );
+                Loaded::MissionVehicle(guid, spec, cpu)
+            },
         );
     }
 
