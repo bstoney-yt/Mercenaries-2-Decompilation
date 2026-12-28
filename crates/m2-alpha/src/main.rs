@@ -7420,7 +7420,7 @@ fn mission_for_screenshot(
             intent = hers;
         }
         lap.mark("loop: before the step");
-        spans::time("game", || game.step(intent, tick));
+        let use_left = spans::time("game", || step_leaving_use(game, intent, tick));
         if let Some(p) = &mut support_press {
             for line in p.after(support_press::Seen::of(game), tick) {
                 eprintln!("{line}");
@@ -7775,8 +7775,7 @@ fn mission_for_screenshot(
                 };
                 if !h.loading()
                     && on_foot
-                    && intent.use_pressed
-                    && !game.support.keeps_keys()
+                    && use_left
                     && hijack_use.is_none_or(|u| i > u + (3.0 / tick) as u32)
                     && let Some((label, d)) = near(&*game)
                 {
@@ -9175,6 +9174,19 @@ fn people_watch(game: &Game, second: usize) {
         counts.join(", "),
         near.join("; ")
     );
+}
+
+/// One step of the game with autoplay's keys: whether its use press is left
+/// to start a hijack with. A press goes to one thing: with the support menu
+/// or view up as it came, it is theirs ([`support::Support::keeps_keys`]),
+/// though it shut them. (OilCon052 on the 12-28 nightly: the press that
+/// called the soldiers in also started an M113's hijack.) Aboard a vehicle
+/// it gets her out, no more.
+fn step_leaving_use(game: &mut Game, intent: Intent, tick: f32) -> bool {
+    let aboard = (game.scene.player.as_ref()).is_some_and(|p| p.driving.is_some());
+    let taken = aboard || game.support.keeps_keys();
+    game.step(intent, tick);
+    intent.use_pressed && !taken && !game.support.keeps_keys()
 }
 
 /// `--menu-use-check` (it turns on `--drive`): beside a hijackable vehicle
@@ -18787,6 +18799,55 @@ mod tests {
     }
 
     use super::*;
+
+    /// The use press that takes the support menu's item starts no hijack as
+    /// well, though the menu is shut by the time the hijack is asked.
+    #[test]
+    fn autoplays_pick_from_the_support_menu_starts_no_hijack() {
+        use m2_math::glam::Vec3;
+        const DT: f32 = 1.0 / 60.0;
+        let mut backend = m2_render::NullBackend::new();
+        let scene = scene::Scene::new(&mut backend).unwrap();
+        let mut game = Game::new(scene, FlyCamera::looking_at(Vec3::ZERO, Vec3::Z));
+        let mut p = player::Player::new(0.0, 0.0, 0.0, None);
+        p.landed = true;
+        game.on_foot = true;
+        game.scene.player = Some(p);
+        let press = Intent {
+            use_pressed: true,
+            ..Intent::default()
+        };
+        let mut menu = Intent::default();
+        menu.trigger.support = true;
+        // With no menu up the press is hers, and no press is none.
+        assert!(step_leaving_use(&mut game, press, DT));
+        assert!(!step_leaving_use(&mut game, Intent::default(), DT));
+        game.support.grant(support::Kind::SatelliteBomb, 1, None);
+        assert!(!step_leaving_use(&mut game, menu, DT));
+        assert!(game.support.keeps_keys(), "{:?}", game.support.phase);
+        assert!(!step_leaving_use(&mut game, press, DT));
+        assert!(!game.support.keeps_keys(), "{:?}", game.support.phase);
+    }
+
+    /// Nor does the press that gets her out of a vehicle.
+    #[test]
+    fn autoplays_press_to_get_out_starts_no_hijack() {
+        use m2_math::glam::Vec3;
+        let mut backend = m2_render::NullBackend::new();
+        let scene = scene::Scene::new(&mut backend).unwrap();
+        let mut game = Game::new(scene, FlyCamera::looking_at(Vec3::ZERO, Vec3::Z));
+        game.scene.vehicles.push(hijack::tests::truck(7, &[]));
+        let mut p = player::Player::new(0.0, 0.0, 0.0, None);
+        p.landed = true;
+        p.driving = Some(0);
+        game.on_foot = true;
+        game.scene.player = Some(p);
+        let press = Intent {
+            use_pressed: true,
+            ..Intent::default()
+        };
+        assert!(!step_leaving_use(&mut game, press, 1.0 / 60.0));
+    }
 
     // The HUD after a contract: every other tick, and each tick a key
     // goes to it (qstory spent 13-14 ms a tick building it every tick).

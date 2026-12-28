@@ -1259,6 +1259,11 @@ impl Flights {
         Some((self.specs.get(&f.model?)?, self.body(f)))
     }
 
+    /// Every helicopter on a delivery, its model in or not.
+    pub fn copters(&self) -> impl Iterator<Item = u32> + '_ {
+        self.flights.iter().map(|f| f.copter)
+    }
+
     /// Whether `pilot` is flying a delivery.
     pub fn flying(&self, pilot: u32) -> bool {
         self.flights.iter().any(|f| f.pilot == pilot)
