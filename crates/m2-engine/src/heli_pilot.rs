@@ -104,6 +104,10 @@ pub struct HeliPilot {
     pub idle_point: Vec3,
     pub hover_left: f32,
     pub nudge_in: f32,
+    /// Flying to a point, its slide goes to what it asks by this share a
+    /// think (the think's seconds: 0x822D34D8 with flag 0x02 of +0xD0, its
+    /// last slide in +0xCC). `None`: at once.
+    pub slide_share: Option<f32>,
     thought: bool,
 }
 
@@ -444,6 +448,7 @@ impl HeliPilot {
             idle_point: Vec3::ZERO,
             hover_left: 0.0,
             nudge_in: 0.0,
+            slide_share: None,
             thought: false,
         }
     }
@@ -599,8 +604,8 @@ impl HeliPilot {
     }
 
     /// Works towards `speed` along its own +x (its left), m/s
-    /// (0x822D34D8): a slide right of -5 x the speed still to go (its smoothing, flag 0x02 of +0xD0, left off as
-    /// a fresh pilot has it).
+    /// (0x822D34D8): a slide right of -5 x the speed still to go, at once
+    /// (its smoothing: [`slide_share`](Self::slide_share)).
     pub fn hold_across(&mut self, speed: f32) {
         self.stick.right = unit((speed - self.along.x) * -5.0) * self.carry;
     }
@@ -665,9 +670,46 @@ impl HeliPilot {
         }
         let (ahead, across, up) = self.velocity_along(haste, d);
         self.hold_ahead(ahead);
+        let slid = self.stick.right;
         self.hold_across(across);
+        if let Some(share) = self.slide_share {
+            self.stick.right = slid + (self.stick.right - slid) * share;
+        }
         self.stick.lift = unit((up - self.along.y) * 2.0) * self.carry;
         self.stick
+    }
+
+    /// Flies at `to` on a path it follows (0x822D3798 from
+    /// `HeliIdle_MoveStep` 0x822AE970), without slowing for it, at `haste`
+    /// (over 1 asks more than its fastest). It faces the way the path runs
+    /// (`along`) while under half its `width` off it (`off`), `to` when
+    /// over its width off, and between the two a way between them.
+    pub fn fly_on_path(
+        &mut self,
+        to: Vec3,
+        haste: f32,
+        along: Vec3,
+        off: f32,
+        width: f32,
+    ) -> PilotStick {
+        let d = to - self.at;
+        let half = width * 0.5;
+        let way = if off > width {
+            d
+        } else if off >= half && off > 0.0 {
+            along + (d - along) * ((off - half) / off)
+        } else {
+            along
+        };
+        self.face = heading_of(way);
+        self.fly_along(haste, d, true)
+    }
+
+    /// How far ahead on its path it looks at the next think, metres
+    /// (0x822D3798 into the mind's +0x344): 0.75 of its `width` for each
+    /// of 1 to 4, 1 more than the share of its fastest it goes ahead at.
+    pub fn path_reach(&self, width: f32) -> f32 {
+        (self.along.z / self.fastest.0 + 1.0).clamp(1.0, 4.0) * width * 0.75
     }
 
     /// Takes off (the task `HeliTakeoff`, 0x822AF2F8): the climb held

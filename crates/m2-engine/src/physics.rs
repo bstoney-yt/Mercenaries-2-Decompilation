@@ -5732,6 +5732,14 @@ impl Physics {
         self.statics.contains_key(&key)
     }
 
+    /// How high the box round static `key`'s shape is, in the shape's own
+    /// space, metres.
+    pub fn static_height(&self, key: StaticKey) -> Option<f32> {
+        let c = self.world.colliders.get(*self.statics.get(&key)?)?;
+        let b = c.shape().compute_local_aabb();
+        Some(b.maxs.y - b.mins.y)
+    }
+
     pub fn static_count(&self) -> usize {
         self.statics.len()
     }
@@ -13174,6 +13182,8 @@ pub fn solved_walk(walk: Vec3, walls: &[Vec3]) -> Vec3 {
 mod delivery_tests;
 #[cfg(test)]
 mod head_on_tests;
+#[cfg(test)]
+mod heli_path_tests;
 
 #[cfg(test)]
 mod tests {
@@ -22293,6 +22303,18 @@ mod tests {
             300,
         );
         assert_eq!(p.vehicle_rolling(id), 0.0);
+    }
+
+    #[test]
+    fn a_statics_height_is_its_own_boxs() {
+        // However it stands: the box is in the shape's own space.
+        let mut p = ready();
+        let tower = CollisionShape::cuboid(Vec3::new(5.0, 30.0, 5.0));
+        let (at, turned) = (Vec3::new(9.0, -34.0, 2.0), Quat::from_rotation_z(0.5));
+        p.add_static(StaticKey::Entity(7), &tower, at, turned);
+        let h = p.static_height(StaticKey::Entity(7)).unwrap();
+        assert!((h - 60.0).abs() < 1e-3, "{h}");
+        assert_eq!(p.static_height(StaticKey::Entity(8)), None);
     }
 
     #[test]
