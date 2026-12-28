@@ -2,9 +2,10 @@
 
 Refs #1550. In the scene tank-view (ChiCon009's ZBD2000 standing still, its
 view tipped up, down, round and up) the port's camera differed from the
-original's in every ride. Evidence levels are those of
-[the fidelity README](../README.md). The report at the villa, a view from under
-the floor, is **not** shown to come from this.
+original's in every ride, and so it did in tank-villa (the same tank at the
+edge of the villa's patio, its camera out over the drop). Evidence levels are
+those of [the fidelity README](../README.md). The player's report at the villa,
+a view from under the floor, is **not** shown to come from this.
 
 ## Original (recovered code, unless marked)
 
@@ -40,8 +41,11 @@ sides, and 0x824C86E0 does not read it.
 
 ## Against the recorded original
 
-Xenia, 2026-12-27, 6 rides of the original and 5 of the port before the change.
-Heights are over the vehicle's origin, distances on the level.
+Xenia, 2026-12-27; the port before the change is commit 9c3bd18a. Heights are
+over the vehicle's origin, distances on the level. "Now, in a test" is the rig
+alone, with no clearance.
+
+**On level ground** (tank-view, 6 rides of the original, 5 of the port):
 
 | | Original, recorded | Port before, recorded | Port now, in a test |
 |---|---|---|---|
@@ -51,23 +55,50 @@ Heights are over the vehicle's origin, distances on the level.
 | Distance, fully down | 9.56 m | 10.10 m | 9.56 m |
 | Fastest turn | 66 deg/s | 115 deg/s | 68.75 deg/s |
 
-The last column agrees within 2 cm, with the hull 0.02 rad nose down. That tilt
+The last column's places agree within 2 cm, with the hull 0.02 rad nose down. That tilt
 is **inferred**: both of the original's pitch limits were recorded that much
 under the record's. No number was fitted. The original's 66 is a little under
 68.75; why (the easing not finished, or how it was timed) is not settled.
 
-**The scene itself has not been run again on the changed port.** So these are
-not yet compared: the distance fully up (8.80 against 6.98 m) and the lowest
-point while tipping up (0.13 m over the ground against 0.43 m under it). In
-both the clearance pulls the camera in, from an eye that was about 0.85 m too
-low and now is not.
+Not in the table, for the clearance pulls the camera in there: the distance
+fully up (8.80 against 6.98 m) and the lowest point while tipping up (0.13
+against -0.43 m). The eye it is pulled in from was about 0.85 m too low and now
+is not.
+
+**At the villa's edge** (tank-villa, 5 rides each):
+
+| | Original, recorded | Port before, recorded | Port now, in a test |
+|---|---|---|---|
+| Height at rest | 4.87 m (sd 0.03) | 4.04 m | 4.89 m |
+| Distance at rest | 10.77 m | 11.28 m | 10.77 m |
+| Height, fully down | 7.91 m | 7.05 m | 7.91 m |
+| Distance, fully down | 9.65 m | 10.17 m | 9.65 m |
+| Height, fully up, settled | -0.21 m | 0.85 m | -0.21 m |
+| Distance, fully up | 10.53 m | 4.64 m | 10.53 m |
+| Lowest point while tipping up | -0.21 m | -0.72 m | not tested |
+| Fastest turn | 66 deg/s | 114 deg/s | as above |
+
+The test's hull leans 0.0085 rad nose down here, **inferred** the same way. So
+fully up the original's camera hung where its rig puts it, with nothing pulling
+it in, while the port's was pulled in to less than half the distance. Whether
+the port's clearance still pulls it in from the new place is not known: the
+test has no villa in it.
+
+**Neither scene has been run again on the changed port.**
 
 ## Correction
 
 - `m2_engine::pad_camera::TankRig` and `Player::chase`: the rig above, for every
   seat with a `CameraTank`.
 - `crate::drive_controls::tank_look`: the tank look goes by the driver's seat's
-  camera, also in a vehicle that drives on wheels.
+  camera, also in a vehicle that drives on wheels. On the pad it brings that
+  camera's inertia, its give at the pitch limits and its line-up on A, X and R3.
+- **A driver whose vehicle has the camera only for a gunner or a passenger**
+  (a LAV III): the port gives them that seat's rig, as it did before, so their
+  camera has **moved** to the new rule too. **Invented**, before and now: the
+  original picks by seat, and which camera it gives that driver was not looked
+  up. The look stays a car's on wheels. For the gunner's own seat the new
+  place is the original's rule.
 - The camera's easing (0.875 and 0.95 kept a sixtieth) is as it was, as the
   owner chose on 2026-12-18. A view tipped up fast can still dip under the
   ground for a moment. In the M1A2 at ChiCon001 the original was recorded doing
@@ -88,21 +119,21 @@ low and now is not.
 - **The ZBD2000 drives as a car** in the port, by its model's wheels, though its
   data has a tank's physics. Other vehicles may do so too. On the keys its view
   therefore still lines up behind it while W or S is held.
-- **A LAV III's driver** gets its gunner's `CameraTank` rig, now by the rule
-  above, with a car's look. The original picks by seat; which camera it gives
-  that driver was not looked up.
 - **A seat with a turret camera of its own** (`CameraTurret`) on a vehicle with
   a `CameraTank` sits where it did, over the turret ring (**invented**).
 
 ## Verification
 
-- `a_tank_camera_sits_where_the_original_s_was_recorded` (the table),
+- `a_tank_camera_sits_where_the_original_s_was_recorded` (both tables),
   `a_tank_camera_rises_and_comes_nearer_as_it_tips_up` (`player.rs`),
   `a_wheeled_one_with_a_tank_camera_looks_round_by_its_seat`
   (`drive_controls.rs`): all three fail with the old rig and look put back.
+- `a_tank_camera_hears_the_pad_alike_on_wheels_and_on_tracks`
+  (`drive_controls.rs`): the inertia, the limit and the line-up.
 - `a_tank_rig_goes_by_the_view_s_share_of_its_pitch` (`pad_camera.rs`) and
   `a_tank_camera_is_read_with_what_its_pitch_scales` (`tuning.rs`).
-- Not covered: the villa, driving, reversing, slopes, other tanks in play. The
+- Not covered: the changed port in either scene, backing up to the villa's
+  edge, its upper terrace, driving, reversing, slopes, other tanks in play. The
   port reads the PC game's data; that its `CameraTank` numbers are the disc's
   was not checked.
 - Play check: drive the tank at the villa, back it against walls and tip the

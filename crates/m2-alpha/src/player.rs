@@ -230,6 +230,10 @@ impl ChaseRig {
     /// and as far back as the template says, looking a little down, staying
     /// where the turret aims), else 2 m above its origin and back by about
     /// its length, swinging back behind it unless it runs on tracks.
+    ///
+    /// **Invented:** where only a gunner's or a passenger's seat has the tank
+    /// camera (a LAV III), the driver gets it too. The 360 picks by the seat
+    /// (0x8243EAC0); which camera it gives that driver was not looked up.
     pub fn of(spec: &VehicleSpec) -> Self {
         // A helicopter's: as far back as its template says (field
         // ee30a43d; inferred), looking down its `DefaultPitch`, from above
@@ -4247,11 +4251,13 @@ mod tests {
     }
 
     /// The ZBD2000's `CameraTank` numbers through 0x824C86E0's rig, against
-    /// the original as recorded in the scene tank-view (Xenia, 2026-12-27):
-    /// the eye's height over the vehicle's origin and its distance on the
-    /// level, at rest and tipped fully down. The hull's 0.02 rad nose down is
-    /// inferred: both pitch limits were recorded that much under the
-    /// record's.
+    /// the original as recorded in the scenes tank-view and tank-villa (Xenia,
+    /// 2026-12-27): the eye's height over the vehicle's origin and its distance
+    /// on the level, at rest, tipped fully down and, at the villa's edge, fully
+    /// up over the drop. The hull's lean nose down (0.02 and 0.0085 rad) is
+    /// inferred: both pitch limits were recorded about that much under the
+    /// record's. The rig alone: no clearance is run. Within 3 cm: the rest
+    /// height at the villa varied that much between the original's rides.
     #[test]
     fn a_tank_camera_sits_where_the_original_s_was_recorded() {
         let mut spec = tank_spec();
@@ -4267,12 +4273,18 @@ mod tests {
             pitch_range: (-0.5, 0.3),
             look: None,
         });
-        let hull = Mat4::from_rotation_x(0.02);
-        for (look, height, distance) in [(0.0, 4.89, 10.74), (-1.0, 8.03, 9.56)] {
+        for (lean, look, height, distance) in [
+            (0.02, 0.0, 4.89, 10.74),
+            (0.02, -1.0, 8.03, 9.56),
+            (0.0085, 0.0, 4.87, 10.77),
+            (0.0085, -1.0, 7.91, 9.65),
+            (0.0085, 1.0, -0.21, 10.53),
+        ] {
+            let hull = Mat4::from_rotation_x(lean);
             let (eye, _) = tank_view(ChaseRig::of(&spec), hull, look);
-            assert!((eye.y - height).abs() < 0.02, "{look}: {eye}");
+            assert!((eye.y - height).abs() < 0.03, "{look}: {eye}");
             assert!(
-                (eye.x.hypot(eye.z) - distance).abs() < 0.02,
+                (eye.x.hypot(eye.z) - distance).abs() < 0.03,
                 "{look}: {eye}"
             );
         }

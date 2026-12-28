@@ -278,6 +278,38 @@ mod tests {
         assert!((v - 114.6).abs() < 0.5, "{v}");
     }
 
+    /// Its seat's camera hears the pad alike on wheels and on tracks: the
+    /// inertia, the pitch dropped at a limit, and the line-up on A and on R3.
+    #[test]
+    fn a_tank_camera_hears_the_pad_alike_on_wheels_and_on_tracks() {
+        let run = |mode| {
+            let mut t = Tank::new();
+            let mut said = Vec::new();
+            for frame in 0..120 {
+                let mut s = sticks([0.0, 0.0], [0.8, 0.6]);
+                s.buttons = match frame {
+                    40 => xb::RIGHT_THUMB,
+                    80..=90 => xb::A,
+                    _ => 0,
+                };
+                t.player.tank_pitch_held = frame == 60;
+                let drive = CameraDrive(f32::from(u8::from(s.buttons == xb::A)));
+                t.pad.drives_tank(Some(t.look), drive, Some(&mut t.player));
+                t.pad.feed(&mut t.input, s, mode, f64::from(DT));
+                said.push((t.input.tank_stick().unwrap(), t.input.take_pad_turn()));
+            }
+            said
+        };
+        let wheels = run(Mode::Car);
+        assert_eq!(wheels, run(Mode::Tank));
+        let eased = |frame: usize| wheels[frame].0;
+        // It eases in; the reset, a limit and A each drop what it had.
+        assert!(eased(0)[0] < 0.2 && eased(39)[0] > 0.3);
+        assert!(eased(40)[0] < 0.2 && eased(40)[1] < 0.2);
+        assert!(eased(60)[1] < 0.5 * eased(59)[1] && eased(60)[0] > eased(59)[0]);
+        assert!(eased(85)[0] < 0.2);
+    }
+
     fn sticks(left: [f32; 2], right: [f32; 2]) -> PadState {
         PadState {
             left,
