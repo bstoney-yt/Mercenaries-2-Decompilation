@@ -140,6 +140,10 @@ read yet.
   it. While A or X is held the handler also drops the eased look inputs every
   frame, so the stick then turns the view slowly, and letting it go lines the
   view up again.
+  Its place goes by the pitch: the point it turns about is `FocusOffset` on
+  the hull, raised by `FocusOffsetYAtMaxPitch`, and its distance is scaled
+  toward `CameraOffsetScaleAtMinPitch` and `...AtMaxPitch` (`TankRig`;
+  [gaps/tank-camera-rig.md](gaps/tank-camera-rig.md)).
 - **Helicopter** (class 0x820F0240, update 0x824C1EB0, handler 0x824C2480).
   The camera takes the right stick's up and down only. Its across goes to the
   helicopter's turn (0x824307C0), and the camera's yaw trails the heading by

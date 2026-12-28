@@ -2857,6 +2857,21 @@ impl Autoplay {
             .collect();
         if let Some(m) = nearest(outposts, here) {
             let d = m.at.distance(here);
+            // By the flag in a vehicle: out of it, as she calls the soldiers
+            // in on foot (OilCon052 on the 12-28 nightly: she sat in an M113
+            // 2 m from the flag for 570 s, three soldiers short, and never
+            // called again). A helicopter is left by its own rule
+            // ([`FLY_SEATED_FOR`]).
+            if let Some(i) = driving
+                && d < FLAG_ON_FOOT
+                && !vehicles.get(i).is_some_and(|v| v.spec.is_helicopter())
+                && self.may_get_out(game, i)
+            {
+                return Some((
+                    Goal::GetOut,
+                    format!("getting out by {}, to take it on foot", m.name),
+                ));
+            }
             let held = game.support.entries().into_iter().find_map(|e| match e {
                 Entry::Stocked(s) if s.key.starts_with("SoldierDelivery") => Some(s.key.clone()),
                 _ => None,
@@ -3627,15 +3642,6 @@ impl Autoplay {
                     ));
                 }
             }
-        }
-        // An outpost's flag is taken standing by it: the scripts count
-        // those who get there as its rushers (inferred: the outpost's
-        // rusher check asks whether each is in a seat).
-        if driving.is_some() && m.kind == "outpost" && m.at.distance(here) < FLAG_ON_FOOT {
-            return Some((
-                Goal::GetOut,
-                format!("getting out by {}, to take it on foot", m.name),
-            ));
         }
         // Into a delivery's region, not just to its marker.
         let enter = self
@@ -9577,6 +9583,75 @@ mod tests {
         assert!(!wanted(&templates, &combat, &p));
         // Nothing of hers takes it: not wanted.
         assert!(!wanted(&Templates::default(), &Combat::default(), &p));
+    }
+
+    /// OilCon052 on the 12-28 nightly, on made-up places: driving, she goes
+    /// to the outpost's flag, and by it she gets out, to call its soldiers in
+    /// on foot; she sat in the vehicle there for 570 s. Bot behaviour, not
+    /// the game's.
+    #[test]
+    fn she_gets_out_of_her_vehicle_by_an_outposts_flag() {
+        let goal_at = |off: f32, driving: bool, kind: Option<&str>| {
+            let mut backend = m2_render::NullBackend::new();
+            let scene = crate::scene::Scene::new(&mut backend).unwrap();
+            let mut game = Game::new(
+                scene,
+                crate::camera::FlyCamera::looking_at(Vec3::ZERO, Vec3::Z),
+            );
+            let mut spec = crate::npc::tests::tank(Default::default());
+            if let Some(kind) = kind {
+                spec.kind = kind.to_owned();
+            }
+            game.scene.vehicles.push(crate::scene::ParkedVehicle {
+                spec,
+                model: crate::npc::tests::empty_model(),
+                id: None,
+                wrecked: false,
+                guid: Some(0x82),
+                spot: Some((0x82, Vec3::ZERO, 0.0)),
+                crew: Vec::new(),
+                turret: 0.0,
+                hijack_nodes: Vec::new(),
+                door_turns: Vec::new(),
+                gun: 0.0,
+                aims: Vec::new(),
+                rolled: 0.0,
+                fake_wheels: None,
+                fired: 0,
+                mg_fired: 0,
+                mount_fired: Vec::new(),
+                damage: 0.0,
+                hit: 0.0,
+                parts: None,
+                loose: Vec::new(),
+                debris_thrown: false,
+                gone: false,
+            });
+            let mut p = Player::new(0.0, 0.0, 0.0, None);
+            p.driving = driving.then_some(0);
+            p.landed = true;
+            game.on_foot = true;
+            game.scene.player = Some(p);
+            let flag = Mark {
+                target: 0x51,
+                kind: "outpost".into(),
+                name: "Made-up outpost".into(),
+                at: game.focus() + Vec3::new(0.0, 0.0, off),
+                alive: true,
+                mission: None,
+                secondary: false,
+            };
+            let mut auto = Autoplay::default();
+            auto.step(&mut game, &[flag], &[], &[], 1.0 / 60.0);
+            auto.goal
+        };
+        let reach = |g: Option<Goal>| matches!(g, Some(Goal::Reach { target: 0x51, .. }));
+        assert_eq!(goal_at(3.0, true, None), Some(Goal::GetOut));
+        assert!(reach(goal_at(FLAG_ON_FOOT + 5.0, true, None)));
+        assert!(reach(goal_at(3.0, false, None)));
+        // Not out of a helicopter in the air.
+        let copter = Some(m2_engine::vehicle::HELICOPTER);
+        assert!(reach(goal_at(3.0, true, copter)));
     }
 
     /// The nightly of 12-26, on made-up places: a guard up a tower she has

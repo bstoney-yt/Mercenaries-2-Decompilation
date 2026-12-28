@@ -30,7 +30,8 @@
 //!
 //! Every stage's camera and her place are logged
 //! ([`crate::camera_log::HijackShot`]), beside where the seat's own camera
-//! would have been.
+//! would have been. `--hijack-camera-log` adds a line a frame
+//! ([`crate::hijack_camera_log`]).
 
 use std::f32::consts::PI;
 
@@ -114,17 +115,14 @@ pub struct Scene<'a> {
 /// rig, and a turret camera's limits with the yaw they are about
 /// (0x824C9198), as `Game::step` has them for the seat she is in.
 fn seat_rig(v: &ParkedVehicle, at: Mat4) -> (ChaseRig, Option<(TurretLookTuning, f32)>) {
-    let mut rig = ChaseRig::of(&v.spec);
+    let rig = ChaseRig::of(&v.spec);
     let Some(camera) = crate::ride::seat_camera(crate::ride::Ride::of(v), None) else {
         return (rig, None);
     };
     let look = TurretLookTuning::from(&camera);
     let (yaw, pitch) = crate::ride::seat_camera_base(&v.spec, &camera, at);
     let (low, high) = look.pitch_up();
-    rig.car = None;
-    rig.heli = None;
-    rig.tank = false;
-    rig.pitch_range = (low + pitch, high + pitch);
+    let rig = rig.turret_seat(&v.spec, (low + pitch, high + pitch));
     (rig, Some((look, yaw)))
 }
 
@@ -155,6 +153,12 @@ impl HijackCamera {
         self.count += 1;
         self.age = 0.0;
         self.told = 0;
+    }
+
+    /// Her action playing: how many she has had, from 1 (0 before her
+    /// first), and its name.
+    pub fn now(&self) -> (u32, &str) {
+        (self.count, &self.stage)
     }
 
     /// One tick of `dt` seconds: puts `p`'s camera where the hijack has it
@@ -345,8 +349,13 @@ mod tests {
 
         fn tank(heading: f32) -> Self {
             let camera = Some(TankCamera {
-                distance: 11.5,
-                height: 1.4,
+                rig: m2_engine::pad_camera::TankRig {
+                    distance: 11.5,
+                    scale: (1.0, 1.0),
+                    focus: [0.0, 1.4, 0.0],
+                    focus_rise: 0.0,
+                },
+                driver: true,
                 pitch: -0.15,
                 pitch_range: (-0.4, 0.45),
                 look: None,

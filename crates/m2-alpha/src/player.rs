@@ -188,8 +188,9 @@ pub struct ChaseRig {
     pub heli: Option<m2_engine::pad_camera::HeliLookTuning>,
     /// A tank seat's `CameraTank`: its view lines up behind the hull while
     /// she drives and eases back inside its pitch limits, which are about
-    /// the hull's pitch ([`m2_engine::pad_camera::TankView`]).
-    pub tank: bool,
+    /// the hull's pitch ([`m2_engine::pad_camera::TankView`]), and its
+    /// place goes by the pitch ([`m2_engine::pad_camera::TankRig`]).
+    pub tank: Option<m2_engine::pad_camera::TankRig>,
 }
 
 /// What a vehicle's camera takes besides the turn: the drive axis (the
@@ -225,10 +226,14 @@ impl ChaseDrive {
 }
 
 impl ChaseRig {
-    /// `spec`'s: its template's tank camera (above the turret ring, as
-    /// far back as the template says, looking a little down, staying
+    /// `spec`'s: its template's tank camera (about the point over its hull
+    /// and as far back as the template says, looking a little down, staying
     /// where the turret aims), else 2 m above its origin and back by about
     /// its length, swinging back behind it unless it runs on tracks.
+    ///
+    /// **Invented:** where only a gunner's or a passenger's seat has the tank
+    /// camera (a LAV III), the driver gets it too. The 360 picks by the seat
+    /// (0x8243EAC0); which camera it gives that driver was not looked up.
     pub fn of(spec: &VehicleSpec) -> Self {
         // A helicopter's: as far back as its template says (field
         // ee30a43d; inferred), looking down its `DefaultPitch`, from above
@@ -247,20 +252,20 @@ impl ChaseRig {
                 aims_high: false,
                 car: None,
                 heli: spec.tuning.heli_camera,
-                tank: false,
+                tank: None,
             };
         }
         match spec.tuning.camera {
             Some(c) => Self {
-                pivot: spec.pivot.unwrap_or(Vec3::ZERO).with_x(0.0) + Vec3::Y * c.height,
-                distance: c.distance,
+                pivot: Vec3::from(c.rig.focus),
+                distance: c.rig.distance,
                 pitch: Some(c.pitch),
                 pitch_range: c.pitch_range,
                 follows_aim: true,
                 aims_high: true,
                 car: None,
                 heli: None,
-                tank: true,
+                tank: Some(c.rig),
             },
             None => {
                 // A car or a boat with its 360 camera preset: its
@@ -281,10 +286,25 @@ impl ChaseRig {
                     aims_high: false,
                     car,
                     heli: None,
-                    tank: false,
+                    tank: None,
                 }
             }
         }
+    }
+
+    /// For a seat with a turret camera of its own on `spec`, which looks
+    /// between `pitch` (radians, up positive). **Invented:** where that
+    /// camera sits is not ported; on a vehicle with a tank camera too, it is
+    /// put over the turret ring.
+    pub fn turret_seat(mut self, spec: &VehicleSpec, pitch: (f32, f32)) -> Self {
+        self.car = None;
+        self.heli = None;
+        if let Some(tank) = self.tank.take() {
+            let ring = spec.pivot.unwrap_or(Vec3::ZERO).with_x(0.0);
+            self.pivot = ring + Vec3::Y * tank.focus_rise;
+        }
+        self.pitch_range = pitch;
+        self
     }
 }
 
@@ -3406,7 +3426,7 @@ impl Player {
     /// at `velocity` (m/s, world): turns `look`, and (unless it follows the aim) drifts
     /// back behind the vehicle's heading once it is moving and the mouse
     /// has been still for a moment, so you can look around.
-    /// In a tank (`rig.tank`) its camera lines up behind it while `tank`'s
+    /// With a tank's camera (`rig.tank`) its camera lines up behind it while `tank`'s
     /// drive is pushed, as the 360's does.
     pub fn chase(
         &mut self,
@@ -3440,7 +3460,7 @@ impl Player {
                 self.yaw = heading;
             }
         }
-        let target = if rig.tank || rig.heli.is_some() {
+        let target = if rig.tank.is_some() || rig.heli.is_some() {
             transform.transform_point3(rig.pivot)
         } else {
             // A car's or a boat's camera aims over it whatever way up it
@@ -3457,8 +3477,10 @@ impl Player {
         };
         self.chase_target = Some((target, rig.distance));
         self.aims_high = rig.aims_high;
-        if rig.tank {
-            self.tank_camera(transform, &rig, look, heading, tank, dt);
+        if let Some(t) = &rig.tank {
+            let share = self.tank_camera(transform, &rig, look, heading, tank, dt);
+            let target = target + Vec3::Y * t.rise_at(share);
+            self.chase_target = Some((target, t.distance_at(share)));
         } else {
             self.yaw += look.x;
             self.pitch = (self.pitch + look.y).clamp(rig.pitch_range.0, rig.pitch_range.1);
@@ -3570,7 +3592,8 @@ impl Player {
     /// A tank seat's camera's update after its turn `look`
     /// ([`m2_engine::pad_camera::TankView`]): the drive axis lines it up
     /// (0x824C8AD0), and its pitch limits are about the hull's pitch along
-    /// the view.
+    /// the view. Returns the pitch's share of the way between them
+    /// ([`m2_engine::pad_camera::TankRig::share`]).
     fn tank_camera(
         &mut self,
         transform: Mat4,
@@ -3579,8 +3602,8 @@ impl Player {
         heading: f32,
         tank: ChaseDrive,
         dt: f32,
-    ) {
-        use m2_engine::pad_camera::{TANK_DRIVE_HELD, TankViewIn};
+    ) -> f32 {
+        use m2_engine::pad_camera::{TANK_DRIVE_HELD, TankRig, TankViewIn};
         if tank.reset || tank.drive * tank.drive >= TANK_DRIVE_HELD {
             self.tank_view.line_up();
         }
@@ -3604,6 +3627,7 @@ impl Player {
         self.yaw = yaw;
         self.pitch = pitch;
         self.tank_pitch_held = held;
+        TankRig::share(pitch - hull_pitch(yaw), rig.pitch_range)
     }
 
     /// Pulls the camera of the vehicle she rides (`vehicle`, which its
@@ -4089,15 +4113,20 @@ mod tests {
     }
 
     #[test]
-    fn a_tank_camera_turns_above_the_turret_and_follows_the_aim() {
+    fn a_tank_camera_turns_about_its_focus_and_follows_the_aim() {
         use m2_engine::tuning::TankCamera;
         let mut spec = tank_spec();
         let plain = ChaseRig::of(&spec);
         assert_eq!(plain.pivot, Vec3::Y * 2.0);
         assert!(plain.follows_aim, "a tank's camera stays on the aim");
         spec.tuning.camera = Some(TankCamera {
-            distance: 11.5,
-            height: 1.4,
+            rig: m2_engine::pad_camera::TankRig {
+                distance: 11.5,
+                scale: (1.0, 1.0),
+                focus: [0.0, 2.93, 0.55],
+                focus_rise: 0.0,
+            },
+            driver: true,
             pitch: -0.15,
             pitch_range: (-0.4, 0.45),
             look: None,
@@ -4207,6 +4236,84 @@ mod tests {
         p.chase_target = None;
         let lift = p.aim_forward().y.asin() - p.camera_forward().y.asin();
         assert!((lift - p.reticle_lift()).abs() < 1e-4, "{lift}");
+    }
+
+    /// The eye and the point it turns about on a hull at `at`, pitched as
+    /// far as `look` asks, held there by the camera's limits.
+    fn tank_view(rig: ChaseRig, at: Mat4, look: f32) -> (Vec3, Vec3) {
+        let mut p = Player::new(0.0, 0.0, 0.0, None);
+        for turn in [0.0, look] {
+            let turn = Vec2::new(0.0, turn);
+            let drive = ChaseDrive::default();
+            p.chase(at, rig, turn, Vec3::ZERO, drive, 1.0 / 60.0);
+        }
+        (p.eye(), p.chase_target.unwrap().0)
+    }
+
+    /// The ZBD2000's `CameraTank` numbers through 0x824C86E0's rig, against
+    /// the original as recorded in the scenes tank-view and tank-villa (Xenia,
+    /// 2026-12-27): the eye's height over the vehicle's origin and its distance
+    /// on the level, at rest, tipped fully down and, at the villa's edge, fully
+    /// up over the drop. The hull's lean nose down (0.02 and 0.0085 rad) is
+    /// inferred: both pitch limits were recorded about that much under the
+    /// record's. The rig alone: no clearance is run. Within 3 cm: the rest
+    /// height at the villa varied that much between the original's rides.
+    #[test]
+    fn a_tank_camera_sits_where_the_original_s_was_recorded() {
+        let mut spec = tank_spec();
+        spec.tuning.camera = Some(m2_engine::tuning::TankCamera {
+            rig: m2_engine::pad_camera::TankRig {
+                distance: 10.5,
+                scale: (1.0, 1.0),
+                focus: [0.0, 2.8, -0.5],
+                focus_rise: 0.0,
+            },
+            driver: true,
+            pitch: -0.2,
+            pitch_range: (-0.5, 0.3),
+            look: None,
+        });
+        for (lean, look, height, distance) in [
+            (0.02, 0.0, 4.89, 10.74),
+            (0.02, -1.0, 8.03, 9.56),
+            (0.0085, 0.0, 4.87, 10.77),
+            (0.0085, -1.0, 7.91, 9.65),
+            (0.0085, 1.0, -0.21, 10.53),
+        ] {
+            let hull = Mat4::from_rotation_x(lean);
+            let (eye, _) = tank_view(ChaseRig::of(&spec), hull, look);
+            assert!((eye.y - height).abs() < 0.03, "{look}: {eye}");
+            assert!(
+                (eye.x.hypot(eye.z) - distance).abs() < 0.03,
+                "{look}: {eye}"
+            );
+        }
+    }
+
+    /// 0x824C86E0: the point is raised straight up as the view tips up, and
+    /// the distance scaled. Made-up numbers, on a hull lying over to a side.
+    #[test]
+    fn a_tank_camera_rises_and_comes_nearer_as_it_tips_up() {
+        let mut spec = tank_spec();
+        spec.tuning.camera = Some(m2_engine::tuning::TankCamera {
+            rig: m2_engine::pad_camera::TankRig {
+                distance: 10.0,
+                scale: (1.2, 0.8),
+                focus: [0.0, 3.0, 0.0],
+                focus_rise: 2.0,
+            },
+            driver: true,
+            pitch: 0.0,
+            pitch_range: (-0.4, 0.4),
+            look: None,
+        });
+        let hull = Mat4::from_rotation_z(0.3);
+        let over = hull.transform_vector3(Vec3::Y * 3.0);
+        for (look, rise, distance) in [(-1.0, 0.0, 12.0), (0.0, 1.0, 10.0), (1.0, 2.0, 8.0)] {
+            let (eye, at) = tank_view(ChaseRig::of(&spec), hull, look);
+            assert!((at - over - Vec3::Y * rise).length() < 1e-3, "{look}: {at}");
+            assert!((eye.distance(at) - distance).abs() < 1e-3, "{look}: {eye}");
+        }
     }
 
     /// Where she aims is at the game's reticle, 0.25 of the way up from
@@ -4319,8 +4426,13 @@ mod tests {
         use m2_engine::tuning::TankCamera;
         let mut spec = tank_spec();
         spec.tuning.camera = Some(TankCamera {
-            distance: 11.5,
-            height: 1.4,
+            rig: m2_engine::pad_camera::TankRig {
+                distance: 11.5,
+                scale: (1.0, 1.0),
+                focus: [0.0, 2.93, 0.55],
+                focus_rise: 0.0,
+            },
+            driver: true,
             pitch: -0.15,
             pitch_range: (-0.4, 0.45),
             look: None,
