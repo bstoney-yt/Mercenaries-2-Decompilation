@@ -23,6 +23,8 @@ pub struct SysState {
     pub achievement_counts: [i32; ACHIEVEMENT_COUNTERS],
     /// Achievements `Pg.AchievementAddCount` granted, by name, in order.
     pub achievements: Vec<String>,
+    /// The profile's costume byte (`Player.SetAvailableCostumes`, +0x222).
+    pub available_costumes: u8,
     /// `Human.StopGrappling`: characters told to stop grappling, in order.
     pub stop_grappling: Vec<u32>,
     /// `Sound.SetSurvivalMode`: the survival mix level, 1 on and 0 off.
@@ -40,6 +42,7 @@ impl Default for SysState {
             in_pmc: None,
             achievement_counts: [0; ACHIEVEMENT_COUNTERS],
             achievements: Vec::new(),
+            available_costumes: 0,
             stop_grappling: Vec::new(),
             survival_mode: None,
             timer_update_music: None,
@@ -69,6 +72,7 @@ pub(crate) fn install(
     let player = lib("Player")?;
     add(&player, "SetInPmc", set_in_pmc)?;
     add(&player, "GetLocalPlayerId", get_local_player_id)?;
+    add(&player, "SetAvailableCostumes", set_available_costumes)?;
     add(&lib("Pg")?, "AchievementAddCount", achievement_add_count)?;
     add(&lib("Pg")?, "AchievementIsGranted", achievement_is_granted)?;
     add(&lib("Human")?, "StopGrappling", stop_grappling)?;
@@ -214,6 +218,19 @@ fn achievement_is_granted(w: &mut ScriptWorld, _: &Lua, a: &[Value]) -> mlua::Re
     one(Value::Boolean(granted))
 }
 
+/// `Player.SetAvailableCostumes(n)` (0x8233fd00): the profile byte
+/// (+0x222, options +0x1B2) that `Player.GetAvailableCostumes` reads,
+/// the number's low byte; nothing back, nil without a number.
+fn set_available_costumes(w: &mut ScriptWorld, _: &Lua, a: &[Value]) -> mlua::Result<MultiValue> {
+    match integer(a.first()) {
+        Some(n) => {
+            w.sys.available_costumes = n as u8;
+            nothing()
+        }
+        None => one(Value::Nil),
+    }
+}
+
 /// `Human.StopGrappling(character)` (0x82325258): tells it to let go;
 /// returns nothing, or nil without a guid.
 fn stop_grappling(w: &mut ScriptWorld, _: &Lua, a: &[Value]) -> mlua::Result<MultiValue> {
@@ -311,6 +328,28 @@ mod tests {
         }
         assert_eq!(world.borrow().sys.achievement_counts[7], 4);
         assert_eq!(world.borrow().sys.achievements, ["ACH_KILLS"]);
+        // Granted: the count (4) is at least the one asked for.
+        assert_eq!(
+            got("Pg.AchievementIsGranted('ACH_KILLS', 7, 4)"),
+            Value::Boolean(true)
+        );
+        assert_eq!(
+            got("Pg.AchievementIsGranted('ACH_KILLS', 7, 5)"),
+            Value::Boolean(false)
+        );
+        assert_eq!(
+            got("Pg.AchievementIsGranted('ACH_KILLS', 7)"),
+            Value::Boolean(true)
+        );
+        assert_eq!(
+            got("Pg.AchievementIsGranted('ACH_KILLS', 50)"),
+            Value::Boolean(false)
+        );
+        assert_eq!(got("Pg.AchievementIsGranted(7, 4)"), Value::Boolean(false));
+        // The costume byte, read back by GetAvailableCostumes.
+        assert_eq!(n("Player.SetAvailableCostumes(259)"), 0);
+        assert_eq!(got("Player.GetAvailableCostumes()"), Value::Number(3.0));
+        assert_eq!(got("Player.SetAvailableCostumes()"), Value::Nil);
         got("Pg.AchievementAddCount('ACH_X', 50, 1, 0)");
         assert_eq!(world.borrow().sys.achievements.len(), 1);
         // Granted: counter 7 is 4.

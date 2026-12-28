@@ -132,7 +132,7 @@ start porting.
 
 | Native | Handler | Port | Script sites | Engine calls |
 |---|---|---|---|---|
-| `Sys.ToStringL` | 0x82344170 | stubbed | 666 | only binding helpers |
+| `Sys.ToStringL` | 0x82344170 | implemented | 666 | only binding helpers |
 | `Graphics.Atmosphere.SetValue` | 0x82318E40 | implemented | 109 | 0x8224FF18 |
 | `Graphics.Atmosphere.SetColorValue` | 0x82318FA0 | implemented | 78 | 0x82251298 |
 | `Gui._MarkerRemove` | 0x8231BB20 | stubbed | 26 | 0x82382280 |
@@ -175,7 +175,7 @@ start porting.
 | `Object.AddQualityRef` | 0x82333050 | ported (`script_shell.rs`; props read the held model at that level) | 1 | 0x82306EB8; ResReq_Submit 0x82847810; ResReq_SetAsset 0x828478A8; ResReq_SetLevel 0x82847968 |
 | `Pg.AchievementIsGranted` | 0x82338E50 | implemented | 1 | only binding helpers |
 | `Pg.ResetSingletonDone` | 0x82335B80 | implemented | 1 | only binding helpers |
-| `Player.SetAvailableCostumes` | 0x8233FD00 | stubbed | 1 | only binding helpers |
+| `Player.SetAvailableCostumes` | 0x8233FD00 | implemented | 1 | only binding helpers |
 | `Sys.GetShellCode` | 0x82346310 | stubbed | 1 | 0x82446968 |
 | `Sys.StartSingleplayer` | 0x82344850 | stubbed | 1 | 0x8220D848 |
 | `_GuiInternal.MinimapAnimateObjectiveAlpha` | 0x823213F0 | stubbed | 1 | 0x823870A8; 0x82388B58 |
@@ -185,7 +185,8 @@ start porting.
 
 Notes:
 
-- `Sys.ToStringL` is the scripts' `tostring`, and is pure Lua work.
+- `Sys.ToStringL` is the scripts' `tostring`, and is pure Lua work. Ported
+  (see [lua-natives.md](lua-natives.md)).
 - The `Graphics.Atmosphere` rows are covered in
   [atmosphere.md](atmosphere.md).
 - The `Net` rows post to the online queue (`OnlineQueue_Post`
