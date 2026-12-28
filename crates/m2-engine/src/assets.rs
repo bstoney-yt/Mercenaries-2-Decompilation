@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufReader, Read, Seek};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use m2_assets::model::MODEL_TYPE;
 use m2_assets::texture::{BODY, INFO, PixelFormat};
@@ -20,6 +20,8 @@ use m2_assets::wad::NO_BLOCK;
 use m2_assets::{
     BlockContents, Model, ModelError, Texture, TextureError, Ucfx, WadArchive, WadError,
 };
+
+use crate::memory::Meter;
 
 /// Type hash of texture assets.
 pub const TEXTURE_TYPE: u32 = 0xf011_157a;
@@ -113,6 +115,25 @@ impl Install {
         let file = File::open(&path).map_err(|source| AssetError::Io { path, source })?;
         AssetSource::new(BufReader::new(file))
     }
+
+    /// Opens `vz.wad` for one of the threads that read the island and its
+    /// props while the game is played. They ask for the same places'
+    /// models and textures, so all of them keep their decoded blocks in
+    /// one cache of [`LOADERS_CACHE`] bytes, which goes with the last.
+    pub fn open_loader(&self) -> Result<AssetSource<BufReader<File>>, AssetError> {
+        static CACHES: Mutex<Vec<(PathBuf, Weak<BlockCache>)>> = Mutex::new(Vec::new());
+        let source = self.open_world()?;
+        let path = self.world_archive();
+        let mut caches = CACHES.lock().unwrap_or_else(|e| e.into_inner());
+        caches.retain(|(_, c)| c.strong_count() > 0);
+        let kept = caches.iter().find(|(p, _)| *p == path);
+        let cache = kept.and_then(|(_, c)| c.upgrade()).unwrap_or_else(|| {
+            let cache = BlockCache::new(Meter::of_cache("island and prop loaders"), LOADERS_CACHE);
+            caches.push((path, Arc::downgrade(&cache)));
+            cache
+        });
+        Ok(source.sharing(cache))
+    }
 }
 
 /// A model asset with every streamed chunk, owned. Parse it with
@@ -185,29 +206,109 @@ fn level_blocks(alt: [u16; 3], block: u16, level: u8) -> impl Iterator<Item = u1
         .chain(std::iter::once(block))
 }
 
+/// The most bytes of decoded blocks a reader keeps for itself.
+const OWN_CACHE: usize = 256 << 20;
+
+/// The most bytes of decoded blocks the loading threads
+/// ([`Install::open_loader`]) keep between them. **Invented**: the 360
+/// keeps none (from the 360 code: a read's buffer is freed once what was in
+/// it is taken in, `ReadReq_FreeBuffers` 0x82849620). As large as leaves
+/// them reading no more than with 256 MB each, on requests made up from the
+/// archive's models and textures (`docs/fidelity/gaps/memory-held.md`).
+pub const LOADERS_CACHE: usize = 192 << 20;
+
+/// Decoded blocks of one archive, the longest unused let go first; one
+/// reader's or several's.
+#[derive(Debug)]
+struct BlockCache {
+    blocks: Mutex<Blocks>,
+    /// What it holds, for the memory log ([`crate::memory`]).
+    meter: Arc<Meter>,
+}
+
+#[derive(Debug, Default)]
+struct Blocks {
+    /// By number: when last used, and its bytes.
+    kept: HashMap<usize, (u64, Arc<Vec<u8>>)>,
+    bytes: usize,
+    budget: usize,
+    clock: u64,
+}
+
+impl BlockCache {
+    fn new(meter: Arc<Meter>, budget: usize) -> Arc<Self> {
+        let blocks = Mutex::new(Blocks {
+            budget,
+            ..Default::default()
+        });
+        Arc::new(Self { blocks, meter })
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Blocks> {
+        // A reader's panic leaves it whole: nothing in it can fail halfway.
+        self.blocks.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn get(&self, block: usize) -> Option<Arc<Vec<u8>>> {
+        let mut b = self.lock();
+        b.clock += 1;
+        let now = b.clock;
+        let (used, data) = b.kept.get_mut(&block)?;
+        *used = now;
+        Some(data.clone())
+    }
+
+    /// Keeps `data`, letting others go while it is over its budget. Gives
+    /// the one kept, if another reader read the block meanwhile.
+    fn keep(&self, block: usize, data: Arc<Vec<u8>>) -> Arc<Vec<u8>> {
+        let mut b = self.lock();
+        let now = b.clock;
+        if let Some((_, kept)) = b.kept.get(&block) {
+            return kept.clone();
+        }
+        b.bytes += data.len();
+        b.kept.insert(block, (now, data.clone()));
+        while b.bytes > b.budget && b.kept.len() > 1 {
+            let oldest = b.kept.iter().min_by_key(|(_, (used, _))| *used);
+            let Some(oldest) = oldest.map(|(&k, _)| k) else {
+                break;
+            };
+            if let Some((_, evicted)) = b.kept.remove(&oldest) {
+                b.bytes -= evicted.len();
+            }
+        }
+        self.meter.set(b.kept.len(), b.bytes);
+        data
+    }
+}
+
 /// Reads assets from one archive, caching decoded blocks.
 #[derive(Debug)]
 pub struct AssetSource<R> {
     wad: WadArchive<R>,
-    cache: HashMap<usize, (u64, Arc<Vec<u8>>)>,
-    cached_bytes: usize,
-    budget: usize,
-    clock: u64,
-    /// What the cache holds, for the memory log ([`crate::memory`]).
-    meter: Arc<crate::memory::Meter>,
+    cache: Arc<BlockCache>,
+    /// This reader in the memory log ([`crate::memory`]): its index, and
+    /// its cache while that is its own.
+    meter: Arc<Meter>,
 }
 
 impl<R: Read + Seek> AssetSource<R> {
     pub fn new(reader: R) -> Result<Self, AssetError> {
         let wad = WadArchive::open(reader)?;
+        let meter = Meter::new(wad.index().heap_bytes() as u64);
         Ok(Self {
-            meter: crate::memory::Meter::new(wad.index().heap_bytes() as u64),
             wad,
-            cache: HashMap::new(),
-            cached_bytes: 0,
-            budget: 256 << 20,
-            clock: 0,
+            cache: BlockCache::new(meter.clone(), OWN_CACHE),
+            meter,
         })
+    }
+
+    /// Keeps its blocks in `cache`, with the other readers of the same
+    /// archive that do.
+    fn sharing(mut self, cache: Arc<BlockCache>) -> Self {
+        self.meter.rename(&cache.meter.name());
+        self.cache = cache;
+        self
     }
 
     pub fn archive(&self) -> &WadArchive<R> {
@@ -216,7 +317,7 @@ impl<R: Read + Seek> AssetSource<R> {
 
     /// The bytes of decoded blocks its cache holds.
     pub fn cached_bytes(&self) -> usize {
-        self.cached_bytes
+        self.cache.lock().bytes
     }
 
     /// Names this reader in the memory log ([`crate::memory`]), which
@@ -228,31 +329,17 @@ impl<R: Read + Seek> AssetSource<R> {
 
     /// Caps the decoded-block cache (default 256 MiB).
     pub fn set_cache_budget(&mut self, bytes: usize) {
-        self.budget = bytes;
+        self.cache.lock().budget = bytes;
     }
 
     /// A decoded block, from the cache if it is there.
     pub fn block(&mut self, block: usize) -> Result<Arc<Vec<u8>>, AssetError> {
-        self.clock += 1;
-        if let Some((used, data)) = self.cache.get_mut(&block) {
-            *used = self.clock;
-            return Ok(data.clone());
+        if let Some(data) = self.cache.get(block) {
+            return Ok(data);
         }
+        // Read with the cache open to the readers that share it.
         let data = Arc::new(self.wad.read_block(block)?);
-        self.cached_bytes += data.len();
-        self.cache.insert(block, (self.clock, data.clone()));
-        while self.cached_bytes > self.budget && self.cache.len() > 1 {
-            let (&oldest, _) = self
-                .cache
-                .iter()
-                .min_by_key(|(_, (used, _))| *used)
-                .expect("cache is not empty");
-            if let Some((_, evicted)) = self.cache.remove(&oldest) {
-                self.cached_bytes -= evicted.len();
-            }
-        }
-        self.meter.set(self.cache.len(), self.cached_bytes);
-        Ok(data)
+        Ok(self.cache.keep(block, data))
     }
 
     /// Every block holding a piece of asset `hash`.
@@ -576,6 +663,135 @@ pub fn looks_cut_out(rgba: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
+    /// An archive of `blocks` blocks of `len` bytes, each one asset (named
+    /// after its number, type 7) in a block stored as it is.
+    fn archive(blocks: u32, len: usize) -> Vec<u8> {
+        const SECTOR: usize = 0x8000;
+        let word = |out: &mut Vec<u8>, v: u32| out.extend(v.to_le_bytes());
+        let (mut index, mut assets, mut paths) = (Vec::new(), Vec::new(), Vec::new());
+        let mut data: Vec<u8> = Vec::new();
+        for b in 0..blocks {
+            let mut block = Vec::new();
+            for v in [1, b, 7, 0, len as u32] {
+                word(&mut block, v);
+            }
+            block.extend((0..len).map(|i| (i as u32 * 31 + b) as u8));
+            // Stored segments of at most 64 KiB, each at an even offset.
+            let parts: Vec<&[u8]> = block.chunks(0x1_0000).collect();
+            let start = data.len();
+            data.extend(b"sges");
+            data.extend(4u16.to_le_bytes());
+            data.extend((parts.len() as u16).to_le_bytes());
+            word(&mut data, block.len() as u32);
+            word(&mut data, block.len() as u32);
+            let mut at = (16 + 8 * parts.len()).next_multiple_of(16);
+            for p in &parts {
+                // (A whole 64 KiB is stored as 0.)
+                data.extend((p.len() as u16).to_le_bytes());
+                data.extend((p.len() as u16).to_le_bytes());
+                word(&mut data, at as u32);
+                at = (at + p.len()).next_multiple_of(16);
+            }
+            for p in &parts {
+                data.resize(start + (data.len() - start).next_multiple_of(16), 0);
+                data.extend(*p);
+            }
+            data.resize(data.len().next_multiple_of(SECTOR), 0);
+            word(&mut index, ((SECTOR * 2 + start) / SECTOR) as u32);
+            word(&mut index, block.len().div_ceil(SECTOR) as u32);
+            word(&mut index, ((data.len() - start) / SECTOR) as u32);
+            word(&mut assets, b);
+            for v in [NO_BLOCK, NO_BLOCK, NO_BLOCK, b as u16] {
+                assets.extend(v.to_le_bytes());
+            }
+            word(&mut assets, 0);
+            paths.extend(format!("b{b}\0").bytes());
+        }
+        let (at, tables) = (0x4C, 2 * SECTOR as u32);
+        let aset = at + index.len() as u32;
+        let pths = aset + assets.len() as u32;
+        let mut out = b"FFCS".to_vec();
+        word(&mut out, 2);
+        word(&mut out, 7);
+        for (tag, a, b) in [
+            (b"INDX", at, blocks),
+            (b"DATA", tables, 1),
+            (b"CSUM", 0, 0),
+            (b"ASET", aset, blocks),
+            (b"PTHS", pths, blocks),
+        ] {
+            out.extend(tag);
+            word(&mut out, a);
+            word(&mut out, b);
+        }
+        word(&mut out, 7);
+        for table in [index, assets, paths] {
+            out.extend(table);
+        }
+        assert!(out.len() <= tables as usize);
+        out.resize(tables as usize, 0);
+        out.extend(data);
+        out
+    }
+
+    /// The loading threads of an install share one cache, of its size; one
+    /// that outlives them all is not kept.
+    #[test]
+    fn an_installs_loaders_share_one_cache() {
+        let dir = std::env::temp_dir().join(format!("m2-loaders-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("data")).unwrap();
+        std::fs::write(dir.join("data").join("vz.wad"), archive(3, 100)).unwrap();
+        let install = Install::find(&dir).unwrap();
+        let mut loaders: Vec<_> = (0..4).map(|_| install.open_loader().unwrap()).collect();
+        assert_eq!(loaders[0].cache.lock().budget, LOADERS_CACHE);
+        // What one has read the others have at hand.
+        let read = loaders[0].block(1).unwrap();
+        for l in &mut loaders {
+            assert!(Arc::ptr_eq(&read, &l.block(1).unwrap()));
+        }
+        // Not the main thread's reader, which keeps its own.
+        let mut own = install.open_world().unwrap();
+        assert!(!Arc::ptr_eq(&read, &own.block(1).unwrap()));
+        let cache = Arc::downgrade(&loaders[0].cache);
+        drop(loaders);
+        assert!(cache.upgrade().is_none());
+        drop(own);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Readers sharing a cache give what a reader of its own gives, and
+    /// between them hold no more than the cache may.
+    #[test]
+    fn a_shared_cache_is_bounded_and_changes_nothing_read() {
+        const LEN: usize = 100_000;
+        const MOST: usize = 10 * (LEN + 20);
+        const NAME: &str = "shared cache test";
+        let file = archive(40, LEN);
+        let open = || AssetSource::new(std::io::Cursor::new(file.clone())).unwrap();
+        let cache = BlockCache::new(Meter::of_cache(NAME), MOST);
+        let mut loaders: Vec<_> = (0..4).map(|_| open().sharing(cache.clone())).collect();
+        let mut own = open();
+        let logged = || {
+            let all = crate::memory::readers().caches;
+            all.into_iter().find(|h| h.name == NAME)
+        };
+        // Round and round, so that what was let go is read again.
+        for i in 0..200u32 {
+            let b = i * 7 % 40;
+            let want = own.asset(b, 7).unwrap();
+            let got = loaders[i as usize % 4].asset(b, 7).unwrap();
+            assert!(want.len() == LEN && got == want, "asset {b}");
+            // All of them together, by their own count and in the log.
+            let held = logged().unwrap();
+            assert!(held.bytes <= MOST as u64, "{held:?}");
+            assert_eq!(held.bytes, cache.lock().bytes as u64);
+            assert_eq!(held.count, (i as usize + 1).min(10));
+        }
+        assert_eq!(own.cached_bytes(), 40 * (LEN + 20));
+        drop((loaders, cache));
+        assert_eq!(logged(), None);
+    }
+
     #[test]
     fn cut_outs_are_mostly_clear_or_solid() {
         let image =

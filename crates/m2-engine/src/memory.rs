@@ -142,7 +142,8 @@ pub(crate) struct Meter {
     name: Mutex<String>,
     blocks: AtomicUsize,
     bytes: AtomicU64,
-    /// The archive's own index, which every reader has a copy of.
+    /// The archive's own index, which every reader has a copy of (0 for a
+    /// cache several readers share).
     index: u64,
 }
 
@@ -165,9 +166,19 @@ impl Meter {
     /// A reader's, named after the thread opening it until
     /// [`rename`](Self::rename)d.
     pub(crate) fn new(index: u64) -> Arc<Self> {
+        OPENED.fetch_add(1, Relaxed);
         let thread = std::thread::current();
+        Self::counted(thread.name().unwrap_or("short-lived"), index)
+    }
+
+    /// A cache's that several readers share.
+    pub(crate) fn of_cache(name: &str) -> Arc<Self> {
+        Self::counted(name, 0)
+    }
+
+    fn counted(name: &str, index: u64) -> Arc<Self> {
         let meter = Arc::new(Self {
-            name: Mutex::new(thread.name().unwrap_or("short-lived").to_owned()),
+            name: Mutex::new(name.to_owned()),
             blocks: AtomicUsize::new(0),
             bytes: AtomicU64::new(0),
             index,
@@ -175,9 +186,12 @@ impl Meter {
         let mut all = lock(&METERS);
         all.retain(|m| m.strong_count() > 0);
         all.push(Arc::downgrade(&meter));
-        OPENED.fetch_add(1, Relaxed);
         cached_more(index);
         meter
+    }
+
+    pub(crate) fn name(&self) -> String {
+        lock(&self.name).clone()
     }
 
     pub(crate) fn rename(&self, name: &str) {
@@ -220,11 +234,13 @@ pub struct Readers {
 pub fn readers() -> Readers {
     let all: Vec<Arc<Meter>> = lock(&METERS).iter().filter_map(Weak::upgrade).collect();
     let mut by_name: BTreeMap<String, (usize, u64)> = BTreeMap::new();
-    let mut index = 0;
+    let (mut open, mut index) = (0, 0);
     for m in &all {
         let of = by_name.entry(lock(&m.name).clone()).or_default();
         of.0 += m.blocks.load(Relaxed);
         of.1 += m.bytes.load(Relaxed);
+        // A cache several readers share has no index.
+        open += usize::from(m.index > 0);
         index += m.index;
     }
     let peak = CACHED_PEAK.swap(CACHED.load(Relaxed), Relaxed);
@@ -233,7 +249,7 @@ pub fn readers() -> Readers {
             .into_iter()
             .map(|(name, (blocks, bytes))| Held::new(name, blocks, bytes))
             .collect(),
-        indexes: Some(Held::new("archive indexes", all.len(), index)),
+        indexes: Some(Held::new("archive indexes", open, index)),
         peak,
         opened: OPENED.load(Relaxed),
     }
