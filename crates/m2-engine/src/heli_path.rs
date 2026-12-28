@@ -190,6 +190,9 @@ impl HeliPath {
             }
             self.way.points.extend(&self.lap);
             self.way.points = spaced(&self.way.points);
+            // As when it was first set (0x822C1390, 0x822C1520).
+            self.follower.path_set();
+            self.reach = None;
             return (pilot.stick, Progress::Flying);
         }
         let Some(point) = point else {
@@ -214,5 +217,52 @@ impl HeliPath {
                 Progress::Flying
             },
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use m2_math::glam::Quat;
+
+    use super::*;
+    use crate::tuning::{FlightTuning, PilotTuning};
+
+    struct Empty;
+    impl PilotWorld for Empty {
+        fn ground(&mut self, _: Vec3, _: Vec3) -> Option<Vec3> {
+            None
+        }
+        fn sweep(&mut self, _: Vec3, _: Quat, _: Vec3, _: Vec3, _: f32) -> f32 {
+            1.0
+        }
+    }
+
+    /// Put along its path again, it looks as far ahead as at first
+    /// (0x822C1390 calls 0x822C1520), not as its speed had it.
+    #[test]
+    fn a_new_lap_starts_with_the_first_reach() {
+        let ends = [Vec3::Y * 40.0, Vec3::new(0.0, 40.0, 100.0)];
+        let hull = (Vec3::new(-2.0, 0.0, -5.0), Vec3::new(2.0, 3.0, 5.0));
+        for at_end in [AtEnd::Loop, AtEnd::Bounce] {
+            let mut path = HeliPath::new(&ends, &ends, at_end, None, 0.0).unwrap();
+            path.leg = Leg::Along;
+            let mut pilot = HeliPilot::new(PilotTuning::DEFAULT, &FlightTuning::DEFAULT);
+            let mut think = |z: f32| {
+                let at = Vec3::new(0.0, 40.0, z);
+                let turn = Quat::IDENTITY;
+                pilot.airborne = true;
+                pilot.sense(at, turn, Vec3::Z * 20.0, Some(0.0), 0.1);
+                let out = path.think(&mut pilot, hull, false, &mut Empty, 0.1);
+                assert_eq!(out.1, Progress::Flying);
+                (path.reach, path.way.points.len())
+            };
+            assert!(think(50.0).0.is_some());
+            for z in [60.0, 70.0, 80.0, 90.0] {
+                think(z);
+            }
+            let (reach, points) = think(98.0);
+            assert_eq!(reach, None, "{at_end:?}");
+            assert!(points > 2, "{points}");
+        }
     }
 }

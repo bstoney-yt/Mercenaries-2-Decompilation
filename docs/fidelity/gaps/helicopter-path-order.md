@@ -8,8 +8,38 @@ Addresses are the 360's.
 **Behavioral discrepancy, corrected in code, not yet played.** JetCon001's
 script sends the pilot of its attack helicopter along a path (from the
 nearest point, one way, `Haste` 1), and the goal's callback, whatever the
-result, then sets them on the player. The port refused the first order, so
-the helicopter went for her at once from where it stood.
+result, then sets them on the player.
+
+## What the port did
+
+The audit, GAPS.md and [mapped-vs-playable.md](../../mapped-vs-playable.md)
+row 9 say the order was refused, and so that the helicopter attacked at once.
+**For JetCon001 the code says otherwise.** Read from the port's code and the
+360's `vz.wad`; no run or log shows it:
+
+1. The script gives the order as the helicopter's layer comes in, before any
+   vehicle of it is loaded. The refusal looked the entity's own name up among
+   the templates. A layer's entity has a name of its own, here
+   `JetCon001_AttackCopter`, so it was not known for a helicopter, not
+   refused, and handed to the driver of cars (`paths.rs`).
+2. Its template gives it a driver (a `Rider` in `seat_driver`), and the port
+   loaded no helicopter with anyone but the player aboard (`ai_flown`). So it
+   was never in play, the path waited for it for good, and the goal has no
+   `Timeout`: the callback that orders the attack never ran.
+3. Loaded, it still had to have a floor within 1.5 m under it to be placed
+   (`AUTHORED_FLOOR`). Whether this one stands on anything is not known.
+
+A helicopter whose own name is its template's was refused, as the audit says.
+
+Now a path's helicopter is known by what it is in play, else by the template
+its layer placed it as, else by its name. One its pilot is ordered to fly is
+loaded from any distance and put where its layer has it, floor or none.
+
+An earlier draft for issue 1753 (local branches `cez/a6ad872b` and
+`cez/eaec7af6`, not merged) found the first cause too. It flies from point to
+point, slowing at each, with a 3 m arrival of its own, and also flies
+`MoveTo`; it does not load a helicopter whose pilot is aboard. This follows
+the 360's path follower instead and leaves `MoveTo` alone.
 
 ## What it does
 
@@ -25,7 +55,7 @@ the helicopter went for her at once from where it stood.
 | The path's half width | 0.7 of its width and 0.1 m (0x822C1390) | Recovered code | The same |
 | Its slide | Smoothed on both flights (flag 0x02 of +0xD0, 0x822D34D8) | Recovered code | The same |
 | The end | Less left along the path than half its wider side and 0.4 m (0x822BECB0, 0x822BE240) | Recovered code; **Inferred** for a helicopter whose model gives a value of its own | The same, 0.4 m always |
-| `Loop`, `Bounce` | The path, or the path turned round, is put on the end of what it follows, and it goes on (0x822B4538) | Recovered code | The same |
+| `Loop`, `Bounce` | The path, or the path turned round, is put on the end of what it follows, and it goes on (0x822B4538), looking as far ahead as at first (0x822C1390, 0x822C1520) | Recovered code | The same |
 | Failing | Not getting on for longer than the goal's `Timeout`, when that is over 0 (0x822B4538) | Recovered code | The same |
 | The callback | 1 when done, 0 when failed (0x822D05C8; [lua-goals-event-queues-and-object-filters.md](../lua-goals-event-queues-and-object-filters.md)) | Recovered code | The same |
 
@@ -42,11 +72,17 @@ helicopter on a path was made or found.
   holds where it is.
 - **Invented:** a pilot whose helicopter is wrecked, or who is out of it,
   fails the goal at once (as the port's cars on a path do).
-- **Inferred:** nothing moves while the helicopter is too far from the player
-  to be loaded, as with the port's `Attack` order.
+- **Invented:** a helicopter within 0.5 m of the ground as its pilot takes it
+  over is taken to stand on it. The 360 has it stand half a second
+  (0x822BCDC8), which one just loaded has not.
+- **Port engineering:** it waits for its model to load, and while 24 of the
+  scripts' vehicles are in play near the player.
 
 ## Not ported
 
+- `MoveTo` for a helicopter is **unchanged**: one known by its own name is still
+  not flown, and a layer's with another name is still handed to the car driver
+  (issue 1753). So are passengers seated by a script.
 - Giving way when it touches something, a 10 m sidestep
   (`Heli_AvoidBlocked` 0x822AE888). None of the port's helicopter tasks has
   it.
@@ -62,10 +98,14 @@ helicopter on a path was made or found.
 ## Tests
 
 - `a_helicopters_pilot_flies_the_path_the_scripts_give` (`m2-alpha`
-  `mission.rs`) gives the order by script. It fails with the old refusal.
+  `mission.rs`) loads a layer whose callback gives the order, before the
+  vehicle is in play, then has it loaded, placed in the air and flown. It fails
+  with the old lookup, the old loading rule or the old floor rule put back.
+- `a_layers_helicopter_on_the_ground_takes_off_for_its_path`: the same from the
+  ground.
 - `m2-engine` `physics/heli_path_tests.rs`: start then path then end; off the
   ground first; speed with and without `Haste`; `Loop` and `Bounce`;
-  `Timeout`.
+  `Timeout`. `a_new_lap_starts_with_the_first_reach` (`heli_path.rs`).
 - `a_pilot_who_leaves_their_helicopter_fails_its_path` (`gunships.rs`).
 
 ## Play check
@@ -73,6 +113,6 @@ helicopter on a path was made or found.
 JetCon001, up to where the attack helicopter comes in. It should take off if
 it stands on the ground, fly to the path, follow it without stopping at its
 points, and attack only after that. The log should have `flies ... along
-path`, then `on its path: ToStart` and `Along`, `'s path: Done`, and then the
-attack order. **Not established:** that the refusal is what held the test bot
-up there; the refused goal's callback already ordered the attack.
+path`, `mission vehicle` with the same number, then `on its path: ToStart` and `Along`, `'s path: Done`, and then the
+attack order. **Not established:** what held the test bot up there. That the helicopter
+never came fits the code above, but no log was read.

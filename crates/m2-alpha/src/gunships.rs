@@ -201,6 +201,11 @@ struct Gunship {
     grounded: bool,
 }
 
+/// A helicopter this near the ground as its pilot takes it over stands on
+/// it, metres (invented: the 360 has it stand half a second, 0x822BCDC8,
+/// which one the port has just loaded has not).
+const STANDS: f32 = 0.5;
+
 /// What an ordered pilot does.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Duty {
@@ -493,7 +498,13 @@ impl Gunships {
             let id = match v.id {
                 Some(id) => {
                     if g.pilot.is_none() && g.ordered.is_some() {
-                        g.grounded = physics.helicopter_airborne(id) == Some(false);
+                        // One just loaded has not stood its half second.
+                        let place = physics.vehicle_transform(id).unwrap_or_default();
+                        let at = place.w_axis.truncate();
+                        let under = physics.ground_under(id, at);
+                        let low = at.y + v.spec.hull.0.y - STANDS;
+                        g.grounded = physics.helicopter_airborne(id) == Some(false)
+                            || under.is_some_and(|h| low < h);
                         physics.set_ai_pilot(id, true);
                         physics.start_rotor(id);
                         g.pilot = Some(pilot_of(&v.spec));

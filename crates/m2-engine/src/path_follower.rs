@@ -228,6 +228,12 @@ impl Follower {
         self.point()
     }
 
+    /// A path is set again on what it follows (0x822C1390 clears flag 0x40):
+    /// going back along it is let through at its next think.
+    pub fn path_set(&mut self) {
+        self.found = false;
+    }
+
     /// How far it is yet from its nearest point along `way` to its end,
     /// metres (`PathCursor_HasDistance` 0x822E2F30); `None` before it has
     /// a nearest point.

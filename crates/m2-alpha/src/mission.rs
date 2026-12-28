@@ -7707,7 +7707,14 @@ impl Fleet {
                             let at = Vec3::from(o.position);
                             // As its layer authored it, or where the
                             // scripts made or moved it.
-                            let put = turn.map_or(Put::Given, Put::Authored);
+                            // One flown for its pilot's order may be in
+                            // the air.
+                            let flown = v.spec.is_helicopter() && game.gunships.owns(g);
+                            let put = match turn {
+                                Some(q) if flown => Put::Flown(q),
+                                Some(q) => Put::Authored(q),
+                                None => Put::Given,
+                            };
                             if w.winch.get(&g).is_some_and(Option::is_some)
                                 || game.scene.flights.carrying(g)
                                 || !place(physics, v, at, o.yaw, put)
@@ -7715,7 +7722,7 @@ impl Fleet {
                                 return false;
                             }
                             // For `--parked-settle-check`.
-                            if !v.spec.is_boat() {
+                            if !v.spec.is_boat() && !flown {
                                 let given = turn.is_none();
                                 let t = turn
                                     .unwrap_or_else(|| m2_math::glam::Quat::from_rotation_y(o.yaw));
@@ -7844,6 +7851,10 @@ impl Fleet {
             .filter(|(g, o)| may_load_as_vehicle(**g, o) && !self.requested.contains(*g))
             .filter_map(|(&g, o)| {
                 let d = Vec3::from(o.position).distance(near);
+                // One ordered to fly comes first, from wherever it is.
+                if game.gunships.owns(g) {
+                    return Some((-1.0, g, o));
+                }
                 (d <= VEHICLE_REACH).then_some((d, g, o))
             })
             .filter_map(|(d, g, o)| {
@@ -7851,7 +7862,7 @@ impl Fleet {
                 let models = object_models(g, &o.name, placed, island, &catalogue.vehicles);
                 (!models.is_empty()).then_some((d, g, models))
             })
-            .filter(|(_, g, models)| !ai_flown(&w, *g, models))
+            .filter(|(_, g, models)| game.gunships.owns(*g) || !ai_flown(&w, *g, models))
             // One of the layers' patrol boats the traffic already put out
             // ([`crate::traffic`]), or road traffic, is that one: left to it.
             .filter(|(_, g, _)| {
@@ -9114,12 +9125,8 @@ fn heli_at_end(mode: m2_game::path_order::PathMode) -> AtEnd {
 }
 
 /// Whether the scripts' object `vehicle` is a helicopter (its template's
-/// physics is `_HelicopterPhysics`; one in play has it in its spec).
+/// physics is `_HelicopterPhysics`), by its own name.
 fn script_helicopter(game: &Game, mission: &Mission, vehicle: u32) -> bool {
-    let mut near = game.scene.vehicles.iter();
-    if near.any(|v| v.guid == Some(vehicle) && v.spec.kind == m2_engine::vehicle::HELICOPTER) {
-        return true;
-    }
     let Some(world) = game.scene.world.as_ref() else {
         return false;
     };
@@ -9128,6 +9135,24 @@ fn script_helicopter(game: &Game, mission: &Mission, vehicle: u32) -> bool {
         world.index.template_db.get(&o.name).and_then(|t| t.vehicle)
             == Some(m2_engine::world::VehicleKind::Helicopter)
     })
+}
+
+/// Whether `vehicle`, whose driver is sent along a path, is a helicopter:
+/// by what it is in play, else by the template its layer placed it as, else
+/// by its name. A path is often given as its layer comes in, before the
+/// vehicle is loaded, and a layer's entity has a name of its own
+/// (`JetCon001_AttackCopter`), which [`script_helicopter`] doesn't know.
+fn flies_paths(game: &Game, mission: &Mission, vehicle: u32) -> bool {
+    use m2_engine::world::VehicleKind;
+    if let Some(i) = crate::orders::vehicle_index(&game.scene.vehicles, vehicle) {
+        return game.scene.vehicles[i].spec.is_helicopter();
+    }
+    let templates = game.scene.world.as_ref().map(|w| &w.index.template_db);
+    let w = mission.world().borrow();
+    let placed = w.placed_as.get(&vehicle);
+    let name = placed.or_else(|| w.objects.get(&vehicle).map(|o| &o.name));
+    let template = name.and_then(|n| templates?.get(n));
+    template.is_some_and(|t| t.vehicle == Some(VehicleKind::Helicopter))
 }
 
 fn is_spawn(world: &m2_engine::World, guid: u32) -> bool {
@@ -11807,7 +11832,7 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
             };
             match vehicle {
                 // A helicopter's pilot flies it ([`m2_engine::heli_path`]).
-                Some(v) if script_helicopter(game, mission, v) => {
+                Some(v) if flies_paths(game, mission, v) => {
                     let (driver, label) = {
                         let w = mission.world().borrow();
                         let label = w.objects.get(&v).map(|o| o.name.clone());
@@ -13709,26 +13734,20 @@ mod tests {
         }
     }
 
-    /// JetCon001's attack: the scripts send their helicopter's pilot along
-    /// a path, and only when that is over does the goal's callback set them
-    /// on her. The pilot takes off, flies the path to its end and the
-    /// callback hears it was done; it used to be refused, the callback
-    /// called at once.
-    #[test]
-    fn a_helicopters_pilot_flies_the_path_the_scripts_give() {
-        use m2_game::api::Object;
+    /// JetCon001's attack, on made-up data: a layer with a helicopter, its
+    /// pilot aboard, comes in, and its callback sends the pilot along a
+    /// path, before the vehicle can have loaded and under a name that is no
+    /// template's. The goal's callback hears of it only at the path's end.
+    /// Loaded from `start`, over ground or none; where it was, each step.
+    fn copter_sent_by_its_layer(start: Vec3, ground: bool, ends: [Vec3; 2]) -> Vec<Vec3> {
+        use m2_engine::world::{TemplateInfo, VehicleKind};
         const COPTER: u32 = 0x70;
-        const PILOT: u32 = 0x71;
-        const PATH: u32 = 0x72;
+        const TRUCK: u32 = 0x73;
         const DT: f32 = 1.0 / 60.0;
-        let mut backend = m2_render::NullBackend::new();
-        let scene = crate::Scene::new(&mut backend).unwrap();
-        let mut game = Game::new(scene, crate::FlyCamera::looking_at(Vec3::ZERO, Vec3::Z));
-        let ends = [Vec3::new(0.0, 40.0, 60.0), Vec3::new(40.0, 40.0, 200.0)];
-        let path = m2_game::mission::Entity {
-            guid: PATH,
-            name: "A_Path".into(),
-            at: ends[0].to_array(),
+        let entity = |guid: u32, name: &str, at: Vec3| m2_game::mission::Entity {
+            guid,
+            name: name.into(),
+            at: at.to_array(),
             yaw: 0.0,
             rotation: [0.0, 0.0, 0.0, 1.0],
             region: None,
@@ -13736,7 +13755,7 @@ mod tests {
             script: None,
             script_data: None,
             faction: None,
-            path: ends.map(|p| p.to_array()).to_vec(),
+            path: Vec::new(),
             template: None,
             crew: Vec::new(),
             alarm: false,
@@ -13744,36 +13763,96 @@ mod tests {
             skirmish: None,
             localized: None,
         };
+        let mut copter = entity(COPTER, "The_Attacker", start);
+        copter.template = Some("A Copter (Driver)".into());
+        copter.crew = vec![("seat_driver".into(), "A Pilot".into())];
+        let mut truck = entity(TRUCK, "The_Truck", start);
+        truck.template = Some("A Truck".into());
+        let mut path = entity(0x72, "A_Path", ends[0]);
+        path.path = ends.map(|p| p.to_array()).to_vec();
         let mut data = GameData::default();
-        data.layers.insert("a_layer".into(), vec![path]);
+        data.layers
+            .insert("a_layer".into(), vec![copter, truck, path]);
         let mut m = Mission::new(data, "Mattias", [0.0; 3]).unwrap();
-        {
-            let mut w = m.world().borrow_mut();
-            w.insert(COPTER, Object::new("a helicopter", [0.0; 3]));
-            let mut pilot = Object::new("a pilot", [0.0; 3]);
-            pilot.vehicle = Some(COPTER).into();
-            w.insert(PILOT, pilot);
+
+        let mut index = m2_engine::world::WorldIndex::default();
+        for (guid, name, kind) in [
+            (COPTER, "a copter (driver)", VehicleKind::Helicopter),
+            (TRUCK, "a truck", VehicleKind::Car),
+        ] {
+            let info = TemplateInfo {
+                model: Some(1),
+                vehicle: Some(kind),
+                engine: None,
+                person: false,
+                human: false,
+            };
+            index.template_db.by_name.insert(name.into(), info);
+            // As the index has a state layer's vehicles.
+            let placement = m2_engine::world::TemplatePlacement {
+                entity: guid,
+                name: name.into(),
+                position: start,
+                rotation: m2_math::glam::Quat::IDENTITY,
+                model: Some(1),
+                kind,
+                layer: 0,
+            };
+            index.state_vehicles.insert(guid, placement);
         }
-        // The helicopter, on the ground.
-        let mut physics = m2_engine::Physics::new();
-        physics.add_static(
-            m2_engine::physics::StaticKey::Cell(1),
-            &m2_engine::physics::CollisionShape::cuboid(Vec3::new(500.0, 5.0, 500.0)),
-            Vec3::new(0.0, -5.0, 0.0),
-            m2_math::glam::Quat::IDENTITY,
-        );
-        physics.step(DT);
+        let mut backend = m2_render::NullBackend::new();
+        let mut scene = crate::Scene::new(&mut backend).unwrap();
+        let mut world = m2_engine::World::bare(&mut backend, &mut scene.materials, index).unwrap();
+        if ground {
+            world.physics.add_static(
+                m2_engine::physics::StaticKey::Cell(1),
+                &m2_engine::physics::CollisionShape::cuboid(Vec3::new(900.0, 5.0, 900.0)),
+                Vec3::new(0.0, -5.0, 0.0),
+                m2_math::glam::Quat::IDENTITY,
+            );
+        }
+        world.physics.step(DT);
+        scene.world = Some(world);
+        scene.catalogue = Some(Default::default());
+        // Her, out of the reach vehicles are loaded in.
+        scene.player = Some(crate::player::Player::new(0.0, -2000.0, 0.0, None));
+        let mut game = Game::new(scene, crate::FlyCamera::looking_at(Vec3::ZERO, Vec3::Z));
+        let mut fleet = Fleet::default();
+
+        m.run(
+            r#"path_over = -1
+               Pg.LoadLayer("a_layer", function()
+                   Ai.Goal({ AIGuid = Vehicle.GetDriver(Pg.GetGuidByName("The_Attacker")),
+                       Goal = "PathMove", Target = Pg.GetGuidByName("A_Path"),
+                       Start = "Nearest", Mode = "Oneway", Haste = 1,
+                       Callback = function(who, how) path_over = how end })
+               end, {})"#,
+            "a layer with a helicopter",
+        )
+        .unwrap();
+        for c in m.take_commands() {
+            obey(&mut game, &m, &mut fleet, &c);
+        }
+        assert!(game.scene.vehicles.is_empty(), "ordered before it loads");
+        assert!(fleet.refused.is_empty(), "the order is refused");
+        assert!(game.gunships.owns(COPTER), "its pilot does not fly it");
+        assert!(!super::flies_paths(&game, &m, TRUCK));
+
+        // It is asked for though she is far and its pilot is aboard; then
+        // its model comes in.
+        fleet.sync(&mut game, &mut m, &[]);
+        assert!(fleet.requested.contains(&COPTER), "it is never loaded");
+        assert!(!fleet.requested.contains(&TRUCK));
         let mut spec = crate::npc::tests::tank(Default::default());
         spec.kind = m2_engine::vehicle::HELICOPTER.to_owned();
         spec.wheels.clear();
         spec.mass = 1500.0;
         spec.tuning.flight = Some(m2_engine::tuning::FlightTuning::DEFAULT);
         spec.tuning.flight_ai = spec.tuning.flight;
-        let id = physics.add_vehicle(&spec, Vec3::Y * 0.1, 0.0);
         game.scene.vehicles.push(crate::scene::ParkedVehicle {
             spec,
             model: crate::npc::tests::empty_model(),
-            id: Some(id),
+            id: None,
             wrecked: false,
             guid: Some(COPTER),
             spot: None,
@@ -13795,55 +13874,56 @@ mod tests {
             debris_thrown: false,
             gone: false,
         });
-        for _ in 0..60 {
-            physics.step(DT);
-        }
-        let mut fleet = Fleet::default();
-        m.run(
-            r#"path_over = -1
-               Ai.Goal({ AIGuid = Sys.StringToGuid("0x71"), Goal = "PathMove",
-                Target = Sys.StringToGuid("0x72"), Haste = 1, Start = "Nearest", Mode = "Oneway",
-                Callback = function(who, how) path_over = how end })"#,
-            "a path for a pilot",
-        )
-        .unwrap();
-        for c in m.take_commands() {
-            obey(&mut game, &m, &mut fleet, &c);
-        }
-        assert!(fleet.refused.is_empty(), "the order is refused");
+        fleet.sync(&mut game, &mut m, &[]);
+        let id = game.scene.vehicles[0].id.expect("it is never placed");
+
         let over = |m: &Mission| m.lua().globals().get::<i64>("path_over").unwrap();
-        let mut took = None;
-        for i in 0..60 * 60 {
+        let mut been = Vec::new();
+        while over(&m) < 0 && been.len() < 60 * 60 {
             let Game {
                 gunships, scene, ..
             } = &mut game;
+            let physics = &mut scene.world.as_mut().unwrap().physics;
             let vehicles = &mut scene.vehicles;
-            gunships.fly(&mut physics, vehicles, Vec3::ZERO, Vec3::ZERO, || 0.5, DT);
+            gunships.fly(physics, vehicles, Vec3::ZERO, Vec3::ZERO, || 0.5, DT);
             physics.step(DT);
+            been.push(physics.vehicle_transform(id).unwrap().w_axis.truncate());
             for (by, done) in gunships.take_ended() {
                 m.goal_ended(by, done);
             }
-            if over(&m) >= 0 {
-                took = Some(i as f32 * DT);
-                break;
-            }
         }
-        let at = physics.vehicle_transform(id).unwrap().w_axis.truncate();
+        let at = *been.last().unwrap();
         assert_eq!(over(&m), 1, "at {at}");
         assert!(at.distance(ends[1]) < 15.0, "over at {at}");
-        assert!(took.unwrap() > 5.0, "{took:?}");
+
         // Another goal takes them off a path, and nobody hears of it.
+        let pilot = m.world().borrow().driver_of(COPTER).unwrap();
         let flight = HeliPath::new(&ends, &ends, AtEnd::Loop, None, 0.0).unwrap();
         game.gunships
-            .send_along(COPTER, PILOT, "a helicopter", flight);
-        obey(
-            &mut game,
-            &m,
-            &mut fleet,
-            &Command::ClearGoals { guid: PILOT },
-        );
-        assert!(!game.gunships.quit_path(PILOT), "still on it");
+            .send_along(COPTER, pilot, "a helicopter", flight);
+        let none = Command::ClearGoals { guid: pilot };
+        obey(&mut game, &m, &mut fleet, &none);
+        assert!(!game.gunships.quit_path(pilot), "still on it");
         assert!(game.gunships.take_ended().is_empty());
+        been
+    }
+
+    /// Placed in the air, with nothing under it.
+    #[test]
+    fn a_helicopters_pilot_flies_the_path_the_scripts_give() {
+        let ends = [Vec3::new(0.0, 40.0, 60.0), Vec3::new(40.0, 40.0, 200.0)];
+        let been = copter_sent_by_its_layer(Vec3::new(0.0, 30.0, 0.0), false, ends);
+        assert!(been.iter().all(|p| p.y > 20.0), "it fell");
+    }
+
+    /// Placed on the ground, it goes up 10 m before it goes anywhere.
+    #[test]
+    fn a_layers_helicopter_on_the_ground_takes_off_for_its_path() {
+        let ends = [Vec3::new(0.0, 40.0, 60.0), Vec3::new(40.0, 40.0, 200.0)];
+        let been = copter_sent_by_its_layer(Vec3::new(0.0, 0.1, 0.0), true, ends);
+        let low = been.iter().take_while(|p| p.y < 9.0);
+        let gone = low.map(|p| p.with_y(0.0).length()).fold(0.0, f32::max);
+        assert!(gone < 3.0, "{gone} m off before it was up");
     }
 
     /// An effect that burns, started on a prop by a script (the oil rig
