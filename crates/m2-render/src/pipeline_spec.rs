@@ -14,6 +14,7 @@
 
 use crate::backend::Topology;
 use crate::buffer::{IndexFormat, VertexElement, VertexFormat, VertexLayout, VertexSemantic};
+use crate::texture::BlendMode;
 
 /// How a pipeline blends: as the material's [`BlendMode`](crate::texture::BlendMode),
 /// without the cut-out's threshold (which the shader reads, not the pipeline).
@@ -23,6 +24,17 @@ pub enum PipelineBlend {
     Masked,
     Translucent,
     Additive,
+}
+
+impl From<BlendMode> for PipelineBlend {
+    fn from(b: BlendMode) -> Self {
+        match b {
+            BlendMode::Opaque => Self::Opaque,
+            BlendMode::Masked { .. } => Self::Masked,
+            BlendMode::Translucent => Self::Translucent,
+            BlendMode::Additive => Self::Additive,
+        }
+    }
 }
 
 /// One render pipeline: a draw's (with its glow layer's twin, where the

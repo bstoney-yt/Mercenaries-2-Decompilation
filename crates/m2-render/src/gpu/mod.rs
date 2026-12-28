@@ -2342,12 +2342,7 @@ impl WgpuBackend {
             layout: vb.layout,
             topology: call.topology,
             strip_index,
-            blend: match desc.blend {
-                BlendMode::Opaque => BlendKind::Opaque,
-                BlendMode::Masked { .. } => BlendKind::Masked,
-                BlendMode::Translucent => BlendKind::Translucent,
-                BlendMode::Additive => BlendKind::Additive,
-            },
+            blend: crate::PipelineBlend::from(desc.blend).into(),
             double_sided: desc.double_sided,
             depth_bias: desc.depth_bias,
         })
