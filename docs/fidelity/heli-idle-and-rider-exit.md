@@ -24,7 +24,9 @@ now given to these functions in the project's Ghidra database
 - Traced: **`HeliIdle`** (`TaskHeliIdle_Update` 0x822AEDB8). It runs
   only for a pilot (seat kind 3); for anyone else it ends at once (result
   3, Open: done or failed). It
-  first gives way to obstacle avoidance (`Heli_AvoidBlocked`). Then it
+  first gives way to flying on ahead while someone is grappled on or
+  hijacks it (`Heli_AvoidBlocked`, not obstacle avoidance:
+  [gaps/helicopter-against-a-building.md](gaps/helicopter-against-a-building.md)). Then it
   works through three states, kept in the helicopter record (mind
   +0x960, state at +0):
 
