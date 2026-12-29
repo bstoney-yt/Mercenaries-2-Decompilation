@@ -1917,3 +1917,97 @@ fn lamps_light_a_wall_by_their_reach_and_eight_at_most() {
     many.extend([lamp(1.0, 0.05); 12]);
     near(lamp_lit(&mut b, &many), 0.4);
 }
+
+/// A white wall square to a sun of display colour `sun`, seen through the
+/// game's haze from 3 m: what it shows, as display values. The camera looks
+/// along +z, the way the light goes.
+fn seen_through_haze(b: &mut WgpuBackend, sun: Vec3, ambient: f32, haze: Haze) -> [f32; 3] {
+    let (vb, ib) = quad(b);
+    b.set_material(MaterialId(1), &MaterialDesc::default())
+        .unwrap();
+    let mut v = view();
+    v.lighting.gamma_light = true;
+    v.lighting.sun_color = sun.powf(2.2);
+    v.lighting.sun_direction = Vec3::Z;
+    v.lighting.ambient_cube = [Vec3::splat(ambient).powf(2.2); 6];
+    v.lighting.rim_color = Vec3::ZERO;
+    v.lighting.haze = haze;
+    b.begin_frame(&v).unwrap();
+    b.draw(&draw(vb, ib, 1, Mat4::IDENTITY)).unwrap();
+    b.end_frame().unwrap();
+    let p = pixel(&b.read_pixels().unwrap(), 32, 32);
+    [p[0], p[1], p[2]].map(|c| f32::from(c) / 255.0)
+}
+
+/// As the 360's vertex and pixel shaders have it: what the air keeps of a
+/// surface's light is multiplied by the sun's own colour, each channel by
+/// its own extinction, and the sun is not held to white on the surface.
+#[test]
+fn the_air_multiplies_what_it_keeps_by_the_suns_colour_per_channel() {
+    let Some(mut b) = backend() else { return };
+    let near = |got: [f32; 3], want: Vec3, what: &str| {
+        for (g, w) in got.iter().zip(want.to_array()) {
+            assert!((g - w).abs() < 0.02, "{what}: {got:?}, not {want}");
+        }
+    };
+    // Thin air, nothing scattered in: ambient light once by the sun's
+    // colour, sunlight twice.
+    let clear = Haze {
+        rayleigh: Vec3::splat(1e-9),
+        extinction: 1.0,
+        inscattering: 0.0,
+        layers: Some([1.0, 1e-4, 0.0, 0.0]),
+        ..Haze::default()
+    };
+    let sun = Vec3::new(0.8, 0.6, 0.4);
+    let lit = seen_through_haze(&mut b, sun, 0.3, clear);
+    near(lit, sun * (sun + Vec3::splat(0.3)), "sun and ambient");
+    // Thick air under a white sun: each channel by its own loss,
+    // reckoned at the vertices (the corners, 11^0.5 m off) as the game does.
+    let thick = Vec3::new(0.1, 0.2, 0.4);
+    let far = seen_through_haze(
+        &mut b,
+        Vec3::ONE,
+        0.0,
+        Haze {
+            rayleigh: thick,
+            ..clear
+        },
+    );
+    near(far, (thick * -11f32.sqrt()).exp(), "each channel's own");
+    // A sun over white: 1.2 x 1.2 x 0.6 of it.
+    let bright = seen_through_haze(
+        &mut b,
+        Vec3::splat(1.2),
+        0.0,
+        Haze {
+            extinction: 0.6,
+            ..clear
+        },
+    );
+    near(bright, Vec3::splat(0.864), "over white");
+}
+
+/// The sky is what the air scatters in and no more (the 360's `PgSkyFP`):
+/// with none scattered in it is black, however bright the sun.
+#[test]
+fn the_sky_shows_only_what_the_air_scatters_in() {
+    let Some(mut b) = backend() else { return };
+    let mut v = view();
+    v.lighting.gamma_light = true;
+    v.lighting.sun_color = Vec3::ONE;
+    let mut sky = |inscattering: f32| {
+        v.lighting.haze = Haze {
+            rayleigh: Vec3::splat(1e-6),
+            extinction: 1.0,
+            inscattering,
+            layers: Some([1.0, 1e-3, 0.0, 0.0]),
+            ..Haze::default()
+        };
+        b.begin_frame(&v).unwrap();
+        b.end_frame().unwrap();
+        pixel(&b.read_pixels().unwrap(), 32, 20)
+    };
+    assert_eq!(sky(0.0)[..3], [0; 3]);
+    assert!(sky(2000.0)[0] > 20);
+}

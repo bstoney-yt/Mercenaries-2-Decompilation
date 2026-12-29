@@ -61,26 +61,22 @@ struct Frame {
     // z, w the second's (all 0: the earlier haze)
     haze_layers: vec4<f32>,
     // x: the farthest the cloud deck is taken to be for the air in front
-    // of it (0: wherever the ray meets it), yzw: a display colour what
-    // the air keeps is tinted by (`through_air`; negative: none)
+    // of it (0: wherever the ray meets it), y: the clouds' phase g, z: the
+    // phase's scale, w: how far their tone goes to the sun's colour
     deck: vec4<f32>,
-    // x: surfaces take the sun's brightness without its hue
-    // (`surface_sun`), y: scale on searchlight beams' alpha, z: ground
+    // x: unused, y: scale on searchlight beams' alpha, z: ground
     // is summed in linear light, w: scale on the air in front of clouds
     surface: vec4<f32>,
     // x: the least cloud cover anywhere in the sky, y: a sky stage to
     // paint alone (1: the cloud before the air, 2: the cloud tone / 2,
-    // 3: the sun's colour / 2, 4: the deck tint / 2, 5: the cloud after
-    // the air, 6: cover as grey), z: the sea mirrors the cloud deck too,
-    // w: the sea's glint keeps the sun's hue
+    // 3: the sun's colour / 2, 5: the cloud after
+    // the air, 6: cover as grey), z: the sea mirrors the cloud deck too
     sky_fit: vec4<f32>,
     // Trial scales on the sea's glint: x strength, y power (0: the dusk
     // power), z least share of each wave kept however far, w the night
     // ramp's alpha
     glint_fit: vec4<f32>,
-    // x: the cloud deck takes the sun's colour twice, as the game's (0:
-    // once, `M2_DECK=old`), y: its Tone scales display values
-    // (`M2_DECK=full`; see `deck_light`), z: half the width of the
+    // xy: unused, z: half the width of the
     // cloud quad whose corners the sky's haze is taken at (`quad_air`;
     // 0: along each ray), w: the clouds take that haze too
     deck_fit: vec4<f32>,
@@ -136,16 +132,6 @@ fn light_to_display(c: vec3<f32>) -> vec3<f32> {
         return c;
     }
     return pow(max(c, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.2));
-}
-
-// The sun's light on surfaces: its colour, or with frame.surface.x set
-// its luminance alone, grey.
-fn surface_sun() -> vec3<f32> {
-    let c = frame.sun_color.rgb;
-    if frame.surface.x > 0.5 {
-        return vec3<f32>(dot(c, vec3<f32>(0.2126, 0.7152, 0.0722)));
-    }
-    return c;
 }
 
 fn light_from_display(c: vec3<f32>) -> vec3<f32> {
@@ -282,8 +268,10 @@ struct Varyings {
     // xyz: world-space tangent (0: none), w: handedness
     @location(4) tangent: vec4<f32>,
     // The air between eye and vertex, as the game computes it per vertex:
-    // rgb light it adds, a: fraction of the surface's light it keeps
-    @location(5) haze: vec4<f32>,
+    // the light it adds, and what it multiplies the surface's light by
+    // (`Air`)
+    @location(5) air_add: vec3<f32>,
+    @location(14) air_keep: vec3<f32>,
     // The draw's tint (see `Draw`)
     @location(6) tint: vec4<f32>,
     // Its beams shine whatever the hour (see `Draw`)
@@ -293,15 +281,14 @@ struct Varyings {
     // The draw's material values in place of its material's (see `Draw`)
     @location(8) @interpolate(flat) over_direct: vec4<f32>,
     @location(9) @interpolate(flat) over_specular: vec4<f32>,
-    // Negative: the material's own
-    @location(10) @interpolate(flat) over_opacity: f32,
+    // x: the draw's opacity (negative: the material's own), y: the
+    // instance's own ([`crate::instance_with_opacity`]), 1 when not
+    // instanced
+    @location(10) @interpolate(flat) over_opacity: vec2<f32>,
     @location(11) @interpolate(flat) over_ambient: vec4<f32>,
     @location(12) @interpolate(flat) over_emissive: vec4<f32>,
     // Its place in `materials`
     @location(13) @interpolate(flat) material: u32,
-    // The instance's own opacity ([`crate::instance_with_opacity`]), 1
-    // when not instanced
-    @location(14) @interpolate(flat) instance_opacity: f32,
 };
 "#;
 
@@ -321,7 +308,7 @@ fn surface_emissive(v: Varyings) -> vec3<f32> {
     return select(materials[material_at].emissive.rgb, v.over_emissive.rgb, v.over_emissive.w > 0.5);
 }
 fn surface_opacity(v: Varyings) -> f32 {
-    return select(materials[material_at].color.a, v.over_opacity, v.over_opacity >= 0.0) * v.instance_opacity;
+    return select(materials[material_at].color.a, v.over_opacity.x, v.over_opacity.x >= 0.0) * v.over_opacity.y;
 }
 // The game's ambient cube: each axis's face, picked by the normal's sign,
 // weighted by that component squared.
@@ -364,15 +351,26 @@ fn layer_density(a: f32, b: f32, k: f32) -> f32 {
 // rather than 1 / (4 pi). From the 360 code (0x821B51F0, 0x821B5728).
 const MIE_ANGULAR: vec3<f32> = vec3<f32>(0.232343, 0.234396, 0.237544);
 
-// The air between the eye and p as the game's vertex shaders have it: the
-// light it adds (rgb), in display values, and the share of p's light it
-// keeps (a). Both layers scatter with the same coefficients, weighted by
-// their force times mean density over the straight path; the sun's colour
-// lights it, through a Rayleigh phase and the code's Mie phase,
-// (1 - g^2) (1 + g + 2 g mu)^-1.5, mu the cosine between the ways to
-// the eye and to the sun,
-// held at 0 or below (constants from the 360 code, 0x821B587C..A0).
-fn game_air(p: vec3<f32>) -> vec4<f32> {
+// What the air between the eye and a point does to the light from it: what
+// it adds, and what it multiplies the light by, per channel.
+struct Air {
+    add: vec3<f32>,
+    keep: vec3<f32>,
+};
+
+// The air between the eye and p as the game's vertex shaders have it, both
+// in display values. Both layers scatter with the same coefficients,
+// weighted by their force times mean density over the straight path; the
+// sun's colour lights it, through a Rayleigh phase and the code's Mie
+// phase, (1 - g^2) (1 + g + 2 g mu)^-1.5, mu the cosine between the ways to
+// the eye and to the sun, held at 0 or below (constants from the 360 code,
+// 0x821B587C..A0). What lies behind is multiplied by what the air lets
+// through of each channel, the sun's colour and the extinction multiplier:
+// from the 360's own shaders (`PgMeshVP`, `PgFXVP`, the cloud quad's),
+// which give the pixel shader that product in one value. So the sun's
+// colour, which holds `LightIntensity`, counts twice on a sunlit surface
+// and once on its ambient light.
+fn game_air(p: vec3<f32>) -> Air {
     let eye = frame.eye.xyz;
     let d = distance(p, eye);
     let l = frame.haze_layers;
@@ -385,8 +383,8 @@ fn game_air(p: vec3<f32>) -> vec4<f32> {
     let phase = frame.rayleigh.rgb * (0.0596831 * (1.0 + mu * mu))
         + frame.mie.rgb * MIE_ANGULAR * ((1.0 - g * g)
             / pow(max(1.0 + g + 2.0 * g * mu, 1e-4), 1.5));
-    let add = phase / beta * (1.0 - e) * light_to_display(frame.sun_color.rgb) * frame.mie.a;
-    return vec4<f32>(add, dot(e, vec3<f32>(1.0 / 3.0)) * frame.scatter.x);
+    let sun = light_to_display(frame.sun_color.rgb);
+    return Air(phase / beta * (1.0 - e) * sun * frame.mie.a, e * sun * frame.scatter.x);
 }
 
 // The game's sky dome: a unit sphere stretched to these half-sizes
@@ -396,24 +394,15 @@ fn game_air(p: vec3<f32>) -> vec4<f32> {
 const SKY_DOME: vec3<f32> = vec3<f32>(20000.0, 10000.0, 20000.0);
 
 // The sky along the unit ray r, in display values, as the game's sky
-// shaders colour the dome: the install's vertex shader 417 (the only one
-// with the sky's `Matrix` constant) hands its pixel shader the sunlight
-// the air keeps (E * dirLightColor * ScatteringTermMultiplier.x) and the
-// air's in-scattering; pixel shader 416 adds half the first to the
-// second, held within 1e-5 and 30000. Inferred: that 416 is the sky's
-// pixel shader. The other reading of the pair, 482, keeps the in-scattering
-// alone (and may be the sun's or the reflected sky's); footage of an
-// in-scattering-only sky ran darker than the game's.
+// shaders colour the dome: the light the air before it scatters in, held
+// within 0 and 32, and nothing else (from the 360's own shaders,
+// `PgSkyVP`, `PgSkyFP` and `PgSkyReflectFP`). The one that adds half the
+// sunlight the air keeps, which this renderer took for the sky's, is the
+// moon's (`PgMoonFP`).
 fn game_sky(r: vec3<f32>) -> vec3<f32> {
     let eye = frame.eye.xyz;
     let p = eye + r / max(length(r / SKY_DOME), 1e-6);
-    let d = distance(p, eye);
-    let l = frame.haze_layers;
-    let rho = l.x * layer_density(p.y, eye.y, l.y) + l.z * layer_density(p.y, eye.y, l.w);
-    let beta = max(frame.rayleigh.rgb + frame.mie.rgb, vec3<f32>(1e-12));
-    let e = exp(-rho * beta * d);
-    let keep = 0.5 * e * light_to_display(frame.sun_color.rgb) * frame.scatter.x;
-    return clamp(keep + game_air(p).rgb, vec3<f32>(1e-5), vec3<f32>(30000.0));
+    return clamp(game_air(p).add, vec3<f32>(0.0), vec3<f32>(32.0));
 }
 
 // The air in front of the cloud deck along the unit ray r as the game's
@@ -424,7 +413,7 @@ fn game_sky(r: vec3<f32>) -> vec3<f32> {
 // square centred under the eye at the deck's height, `frame.deck_fit.z`
 // metres each way from the middle (its vertices and size come from code:
 // fitted to footage's open sky); rays past its edge take the edge's.
-fn quad_air(r: vec3<f32>) -> vec4<f32> {
+fn quad_air(r: vec3<f32>) -> Air {
     let half = frame.deck_fit.z;
     let up = max(r.y, 1e-3);
     let at = clamp(r.xz * (CLOUD_HEIGHT / up), vec2<f32>(-half), vec2<f32>(half));
@@ -435,7 +424,10 @@ fn quad_air(r: vec3<f32>) -> vec4<f32> {
     let a10 = game_air(vec3<f32>(e.x + half, y, e.z - half));
     let a01 = game_air(vec3<f32>(e.x - half, y, e.z + half));
     let a11 = game_air(vec3<f32>(e.x + half, y, e.z + half));
-    return mix(mix(a00, a10, t.x), mix(a01, a11, t.x), t.y);
+    return Air(
+        mix(mix(a00.add, a10.add, t.x), mix(a01.add, a11.add, t.x), t.y),
+        mix(mix(a00.keep, a10.keep, t.x), mix(a01.keep, a11.keep, t.x), t.y),
+    );
 }
 
 // Whether the sky's haze is the cloud quad's (`quad_air`).
@@ -443,17 +435,14 @@ fn quad_sky() -> bool {
     return game_haze() && frame.deck_fit.z > 0.0;
 }
 
-// The light at rgb seen through air h (`haze_terms`): with the game's
-// haze, blended in display values as its shaders do.
-fn through_air(rgb: vec3<f32>, h: vec4<f32>) -> vec3<f32> {
+// The light at rgb seen through the air (`air_to`): with the game's haze,
+// in display values and held within 0 and 32, as its pixel shaders do.
+fn through_air(rgb: vec3<f32>, air: Air) -> vec3<f32> {
     if game_haze() {
-        var keep = vec3<f32>(h.a);
-        if frame.deck.y >= 0.0 {
-            keep = keep * frame.deck.yzw;
-        }
-        return light_from_display(light_to_display(rgb) * keep + h.rgb);
+        let seen = light_to_display(rgb) * air.keep + air.add;
+        return light_from_display(clamp(seen, vec3<f32>(0.0), vec3<f32>(32.0)));
     }
-    return rgb * h.a + h.rgb;
+    return rgb * air.keep + air.add;
 }
 
 // Sunlight scattered towards the eye per unit of scattering, for a ray
@@ -501,18 +490,18 @@ fn sky_below(r: vec3<f32>, h: f32) -> vec4<f32> {
 // The surface colour rgb at p seen through the air from the eye: the
 // game's extinction and in-scattering, or plain exponential fog.
 fn haze(rgb: vec3<f32>, p: vec3<f32>) -> vec3<f32> {
-    return through_air(rgb, haze_terms(p));
+    return through_air(rgb, air_to(p));
 }
 
-// What the air between the eye and p adds (rgb) and keeps (a).
-fn haze_terms(p: vec3<f32>) -> vec4<f32> {
+// What the air between the eye and p adds and keeps.
+fn air_to(p: vec3<f32>) -> Air {
     let d = distance(p, frame.eye.xyz);
     if !hazy() {
         if frame.sky.a <= 0.0 {
-            return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+            return Air(vec3<f32>(0.0), vec3<f32>(1.0));
         }
         let f = exp(-frame.sky.a * d);
-        return vec4<f32>(frame.sky.rgb * (1.0 - f), f);
+        return Air(frame.sky.rgb * (1.0 - f), vec3<f32>(f));
     }
     if game_haze() {
         return game_air(p);
@@ -523,7 +512,7 @@ fn haze_terms(p: vec3<f32>) -> vec4<f32> {
     let e = exp(-(frame.rayleigh.rgb + frame.mie.rgb) * d * frame.scatter.x * frame.scatter.w);
     let r = (p - frame.eye.xyz) / max(d, 1e-3);
     let keep = dot(e, vec3<f32>(0.3333));
-    return vec4<f32>(sky(normalize(vec3<f32>(r.x, max(r.y, 0.0), r.z))) * (1.0 - e), keep);
+    return Air(sky(normalize(vec3<f32>(r.x, max(r.y, 0.0), r.z))) * (1.0 - e), vec3<f32>(keep));
 }
 
 // What a reflection sees along r where no cube is set (the game's is
@@ -554,35 +543,20 @@ fn deck_light(r: vec3<f32>, mass: f32) -> vec3<f32> {
     let c = dot(r, l);
     var cloud: vec3<f32>;
     if frame.wind.w >= 0.0 {
-        // As the game's: sunlight alone, through a Cornette-Shanks
-        // phase (its g taken from the haze's; the cloud's own is not
-        // known), divided by 1 + mass * darkness, the mass here the
-        // cloud's opacity before it fades towards the horizon.
-        let g = frame.rayleigh.a;
+        // As the game's cloud pixel shader (`PgCloudRenderFP1`), in
+        // display values: the record's tone, taken towards the sun's
+        // colour by `LightBlend`, times 1 + `PhaseScale` times a
+        // Cornette-Shanks phase of the cloud's own g (`PhaseK`), over
+        // 1 + mass * darkness. The sun's light itself comes with the air
+        // (`through_air`), as its vertex shader has it. The mass here is
+        // the cloud's opacity before it fades towards the horizon
+        // (inferred: the game reads its own mass map).
+        let g = frame.deck.y;
         let phase = 1.5 * (1.0 - g * g) / (2.0 + g * g) * (1.0 + c * c)
             / pow(1.0 + g * g - 2.0 * g * c, 1.5);
-        // The game's cloud pixel shader (023) lights a colour constant
-        // and its vertex shader (025) multiplies the result by the air's
-        // E * dirLightColor, so the sun's colour comes in twice: once
-        // here, once in the air's tint (`through_air`). Round ED: dusk
-        // sky B/R .84 -> .78 at the villa (console .69-.77), .90 -> .87
-        // on the boat (PC ~.79); night sky top L80 -> 74 (Xbox 81).
-        // `M2_DECK=old` divides the sun by the air's tint, so it comes in
-        // once. `M2_DECK=full` also takes Tone over display values, as
-        // the game's shaders sum them (inferred: boat .81, but night top
-        // L64, B/R 2.42 against Xbox 1.49).
-        var sun = frame.sun_color.rgb;
-        var tone = light_from_display(frame.cloud_tone.rgb);
-        if frame.deck_fit.y < 0.5 {
-            tone = frame.cloud_tone.rgb;
-        }
-        if frame.deck_fit.x < 0.5 {
-            if frame.deck.y >= 0.0 && game_haze() {
-                sun = sun / max(light_from_display(frame.deck.yzw), vec3<f32>(1e-3));
-            }
-        }
-        cloud = sun * (1.0 + phase) / (1.0 + mass * frame.wind.w) * tone;
-        return cloud;
+        let sun = light_to_display(frame.sun_color.rgb);
+        let tone = frame.cloud_tone.rgb * mix(vec3<f32>(1.0), sun, frame.deck.w);
+        return light_from_display(tone * (1.0 + frame.deck.z * phase) / (1.0 + mass * frame.wind.w));
     } else {
         // Lit by the sun, brighter looking towards it; thicker cloud
         // is darker underneath.
@@ -608,11 +582,18 @@ fn deck_through_air(cloud_in: vec3<f32>, r: vec3<f32>) -> vec3<f32> {
         if quad_sky() && frame.deck_fit.w > 0.5 {
             air = quad_air(r);
         }
-        air = vec4<f32>(air.rgb * frame.surface.w, 1.0 - frame.surface.w * (1.0 - air.a));
+        // Thinned to `frame.surface.w` of itself (fitted: the quad's size
+        // is not traced); the sun's colour comes in whole.
+        let w = frame.surface.w;
+        let none = light_to_display(frame.sun_color.rgb) * frame.scatter.x;
+        air = Air(air.add * w, mix(none, air.keep, w));
         cloud = through_air(cloud, air);
-    } else if frame.wind.w >= 0.0 && hazy() {
-        let air = sky_below(r, CLOUD_HEIGHT);
-        cloud = cloud * air.a + air.rgb;
+    } else if frame.wind.w >= 0.0 {
+        cloud = cloud * frame.sun_color.rgb;
+        if hazy() {
+            let air = sky_below(r, CLOUD_HEIGHT);
+            cloud = cloud * air.a + air.rgb;
+        }
     }
     // Thin veils: the game's footage shows a hazy sky with little
     // solid cloud.
@@ -914,7 +895,7 @@ fn surface(v: Varyings) -> vec4<f32> {
         // display values when surfaces are lit so), each scaled by the
         // material's diffuse and ambient colours.
         let light = light_from_display(
-            light_to_display(surface_sun()) * (max(dot(n, l), 0.0) * shade) * surface_direct(v)
+            light_to_display(frame.sun_color.rgb) * (max(dot(n, l), 0.0) * shade) * surface_direct(v)
                 + ambient_display(n) * surface_ambient(v),
         );
         let shallow = vec3<f32>(0.09, 0.30, 0.34);
@@ -939,8 +920,7 @@ fn surface(v: Varyings) -> vec4<f32> {
             power = frame.glint_fit.y;
         }
         let h = normalize(l + view);
-        let sun = select(surface_sun(), frame.sun_color.rgb, frame.sky_fit.w > 0.5);
-        let glint = select(0.0, 1.0, dot(n, l) > 0.0) * sun * shade
+        let glint = select(0.0, 1.0, dot(n, l) > 0.0) * frame.sun_color.rgb * shade
             * pow(max(dot(n, h), 0.0), power) * surface_specular(v) * frame.glint_fit.x;
         body = body + glint;
         // Schlick's Fresnel from the material's reflectance facing the
@@ -980,7 +960,7 @@ fn surface(v: Varyings) -> vec4<f32> {
         let foam = clamp(1.0 - 0.33 * through, 0.0, 1.0) * foam_texel.a * 0.85;
         let foam_color = light_from_display(
             light_to_display(foam_texel.rgb)
-                * (light_to_display(surface_sun()) * (max(dot(n, l), 0.0) * shade) + ambient_display(n)),
+                * (light_to_display(frame.sun_color.rgb) * (max(dot(n, l), 0.0) * shade) + ambient_display(n)),
         );
         // Laid over what is there already, which lets `1 - water_alpha`
         // of the scene through.
@@ -1037,19 +1017,20 @@ fn surface(v: Varyings) -> vec4<f32> {
         let points = point_lights(v.world_pos, n);
         var lit: vec3<f32>;
         if ground {
-            let sun = light_to_display(surface_sun()) * max(n_dot_l, 0.0) * shade + points;
+            let sun = light_to_display(frame.sun_color.rgb) * max(n_dot_l, 0.0) * shade + points;
             lit = rgb * light_from_display(sun + ambient_display(n));
         } else {
-            var sun = light_to_display(surface_sun()) * max(n_dot_l, 0.0) * shade;
+            var sun = light_to_display(frame.sun_color.rgb) * max(n_dot_l, 0.0) * shade;
             if materials[material_at].reflection.z > 0.5 {
                 // Rim light where the surface turns away from the eye, on
                 // the side the sun doesn't reach.
                 sun = sun + light_to_display(frame.rim.rgb) * max(frame.rim.a - dot(n, view), 0.0) * (1.0 - max(n_dot_l, 0.0));
             }
-            // The point lights past the clamp: the game's shaders sum them
-            // unclamped (an explosion's flash, 12 times white, blows out).
-            let direct = clamp(sun, vec3<f32>(0.0), vec3<f32>(1.0)) + points;
-            lit = rgb * light_from_display(direct * surface_direct(v) + ambient_display(n) * surface_ambient(v));
+            // Neither the sun nor the point lights are held to white: the
+            // game's shaders sum them as they are (`PgDiffFP` and its kin)
+            // and hold only what is seen through the air (an explosion's
+            // flash, 12 times white, blows out).
+            lit = rgb * light_from_display((sun + points) * surface_direct(v) + ambient_display(n) * surface_ambient(v));
         }
         var tint = vec3<f32>(1.0);
         if materials[material_at].maps.x > 0.5 {
@@ -1060,7 +1041,7 @@ fn surface(v: Varyings) -> vec4<f32> {
             let h = normalize(l + view);
             let n_dot_h = dot(n, h);
             if n_dot_h > 0.0 {
-                spec_light = surface_sun() * surface_specular(v) * tint * pow(n_dot_h, materials[material_at].specular.a) * max(shade, 0.25);
+                spec_light = frame.sun_color.rgb * surface_specular(v) * tint * pow(n_dot_h, materials[material_at].specular.a) * max(shade, 0.25);
             }
         }
         shine = spec_light;
@@ -1149,7 +1130,7 @@ fn shaded(v: Varyings) -> vec4<f32> {
         if materials[material_at].water.x > 0.5 {
             rgb = haze(rgb, v.world_pos);
         } else {
-            rgb = through_air(rgb, v.haze);
+            rgb = through_air(rgb, Air(v.air_add, v.air_keep));
         }
     }
     if on_display(v) {
@@ -1195,11 +1176,7 @@ fn fs_glow(v: Varyings) -> @location(0) vec4<f32> {
         rgb = srgb_encode(t.rgb) * materials[material_at].color.rgb * v.color.rgb * v.tint.rgb;
     }
     if materials[material_at].params.w > 0.5 {
-        var keep = vec3<f32>(v.haze.a);
-        if frame.deck.y >= 0.0 {
-            keep = keep * frame.deck.yzw;
-        }
-        rgb = rgb * keep;
+        rgb = rgb * v.air_keep;
     }
     return vec4<f32>(rgb, s.a);
 }
@@ -1215,7 +1192,7 @@ fn fs_cover(v: Varyings) -> @location(0) vec4<f32> {
     if on_display(v) {
         rgb = s.rgb;
         if materials[material_at].params.w > 0.5 {
-            rgb = through_air(rgb, v.haze);
+            rgb = through_air(rgb, Air(v.air_add, v.air_keep));
         }
         rgb = pow(max(rgb, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.2)) * s.a;
     }
@@ -1322,8 +1299,6 @@ fn fs_sky(v: SkyVaryings) -> @location(0) vec4<f32> {
             return vec4<f32>(frame.cloud_tone.rgb * 0.5, 1.0);
         } else if stage == 3u {
             return vec4<f32>(frame.sun_color.rgb * 0.5, 1.0);
-        } else if stage == 4u {
-            return vec4<f32>(light_from_display(max(frame.deck.yzw, vec3<f32>(0.0))) * 0.5, 1.0);
         } else if stage == 6u {
             return vec4<f32>(vec3<f32>(alpha * frame.cloud_tone.a), 1.0);
         }
@@ -1453,16 +1428,16 @@ fn place(v: VertexIn, instance: u32) -> Varyings {{
     out.uv = select(base_uv, moved_uv, draw.uv_u.w > 0.5) + draw.uv.xy;
     out.color = {color};
     out.tangent = vec4<f32>((model * vec4<f32>(tangent.xyz, 0.0)).xyz, tangent.w);
-    out.haze = vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    out.air_add = vec3<f32>(0.0);
+    out.air_keep = vec3<f32>(1.0);
     out.tint = draw.tint;
     out.flags = draw.uv.z;
     out.over_direct = draw.direct;
     out.over_specular = draw.specular;
-    out.over_opacity = draw.uv.w;
+    out.over_opacity = vec2<f32>(draw.uv.w, instance_opacity);
     out.over_ambient = draw.ambient;
     out.over_emissive = draw.emissive;
     out.material = u32(draw.uv_v.w);
-    out.instance_opacity = instance_opacity;
     return out;
 }}
 
@@ -1471,7 +1446,9 @@ fn vs_main(v: VertexIn, @builtin(instance_index) slot: u32) -> Varyings {{
     let s = slots[slot];
     draw = draws[s.x];
     var out = place(v, s.y);
-    out.haze = haze_terms(out.world_pos);
+    let air = air_to(out.world_pos);
+    out.air_add = air.add;
+    out.air_keep = air.keep;
     return out;
 }}
 
@@ -1552,8 +1529,56 @@ mod tests {
         assert!(sky.contains("fn quad_air("));
         assert_eq!(sky.matches("quad_air(r)").count(), 1);
         assert!(sky.contains("vec3<f32>(20000.0, 10000.0, 20000.0)"));
-        assert!(sky.contains("0.5 * e * light_to_display(frame.sun_color.rgb) * frame.scatter.x"));
         assert!(!sky.contains("SKY_FAR"));
+    }
+
+    /// The body of WGSL function `name` in `src`.
+    fn body<'a>(src: &'a str, name: &str) -> &'a str {
+        let from = src.split(&format!("fn {name}(")).nth(1).unwrap();
+        from.split_once("\n}").unwrap().0
+    }
+
+    /// The 360's sky pixel shaders draw what the air scatters in alone; the
+    /// one that adds the sunlight the air keeps is the moon's.
+    #[test]
+    fn the_sky_is_the_airs_own_light_alone() {
+        let sky = sky_source();
+        let dome = body(&sky, "game_sky");
+        assert!(dome.contains("clamp(game_air(p).add, vec3<f32>(0.0), vec3<f32>(32.0))"));
+        assert!(!dome.contains("sun_color") && !dome.contains(".keep"));
+    }
+
+    /// The 360's vertex shaders multiply what the air keeps, channel by
+    /// channel, by the sun's colour; its pixel shaders hold the light seen
+    /// to 0..32, not the sun on the surface to white.
+    #[test]
+    fn light_through_the_air_takes_the_suns_colour_per_channel() {
+        let layout = VertexLayout::packed(&[(Position, Float3), (Normal, Float3)]).unwrap();
+        let src = source(&layout);
+        validate(&src);
+        let air = body(&src, "game_air");
+        assert!(air.contains("let sun = light_to_display(frame.sun_color.rgb);"));
+        assert!(air.contains("e * sun * frame.scatter.x"));
+        let seen = body(&src, "through_air");
+        assert!(seen.contains("light_to_display(rgb) * air.keep + air.add"));
+        assert!(seen.contains("vec3<f32>(32.0)"));
+        let lit = body(&src, "surface");
+        assert!(lit.contains("(sun + points) * surface_direct(v)"));
+        assert!(!lit.contains("clamp(sun"));
+        // By the sun's colour, not its brightness alone.
+        assert!(lit.contains("light_to_display(frame.sun_color.rgb) * max(n_dot_l, 0.0)"));
+    }
+
+    /// The 360's cloud shader (`PgCloudRenderFP1`): the cloud's own phase
+    /// and scale, the tone and its blend to the sun's colour, in display
+    /// values, the sunlight itself coming with the air.
+    #[test]
+    fn clouds_are_lit_by_their_own_phase_and_blend() {
+        let sky = sky_source();
+        let cloud = body(&sky, "deck_light");
+        assert!(cloud.contains("let g = frame.deck.y;"));
+        assert!(cloud.contains("frame.cloud_tone.rgb * mix(vec3<f32>(1.0), sun, frame.deck.w)"));
+        assert!(cloud.contains("(1.0 + frame.deck.z * phase) / (1.0 + mass * frame.wind.w)"));
     }
 
     #[test]
@@ -1631,7 +1656,7 @@ mod tests {
                 "rgb = srgb_encode(t.rgb) * materials[material_at].color.rgb * v.color.rgb * v.tint.rgb;"
             )
         );
-        assert!(src.contains("var keep = vec3<f32>(v.haze.a);"));
+        assert!(src.contains("rgb = rgb * v.air_keep;"));
         // It adds no light of its own, unless it is a beam or a draw that
         // blends on display values.
         let cover = src.split("fn fs_cover").nth(1).unwrap();
