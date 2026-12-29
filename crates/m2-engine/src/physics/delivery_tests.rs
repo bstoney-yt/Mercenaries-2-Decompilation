@@ -862,18 +862,53 @@ fn a_tank_put_somewhere_takes_its_turret_and_gun_along() {
     }
 }
 
+/// `spec` falling free with its hull 1.8 m over its turret and gun, as
+/// what it is or a wreck: the fastest its hull goes in half a second, m/s.
+fn falls_round_its_gun(spec: &VehicleSpec, wrecked: bool) -> f32 {
+    let mut p = Physics::new();
+    let id = p.add_vehicle(spec, Vec3::Y * 500.0, 0.0);
+    if wrecked {
+        p.wreck_vehicle(id);
+    }
+    let hull = parts(&p, id)[0];
+    let up = pose(Vec3::Y * 501.8, Quat::IDENTITY);
+    p.world.bodies.get_mut(hull).unwrap().set_position(up, true);
+    let mut most = 0.0f32;
+    for _ in 0..30 {
+        p.step(DT);
+        most = most.max(p.vehicle_velocity(id).length());
+    }
+    most
+}
+
 // One object's bodies never meet (0x824CD1A0). Met, a gun inside the hull
 // pushed the falling tank to 86 m/s in half a second.
 #[test]
 fn a_gun_inside_its_own_hull_does_not_drive_the_tank() {
-    let mut p = Physics::new();
-    let id = p.add_vehicle(&slung_tank(), Vec3::Y * 500.0, 0.0);
-    let hull = parts(&p, id)[0];
-    let up = pose(Vec3::Y * 501.8, Quat::IDENTITY);
-    p.world.bodies.get_mut(hull).unwrap().set_position(up, true);
-    for _ in 0..30 {
-        p.step(DT);
-        let v = p.vehicle_velocity(id).length();
-        assert!(v < 7.0, "{v} m/s");
-    }
+    let v = falls_round_its_gun(&slung_tank(), false);
+    assert!(v < 7.0, "{v} m/s");
+}
+
+// Nor once it is a wreck, on its wrecked chassis's shapes: an object keeps
+// its groups through rebuilds (0x8216C428).
+#[test]
+fn a_gun_inside_its_own_wreck_does_not_drive_it() {
+    let (lo, hi) = slung_tank().hull;
+    let corner = |i: i32| {
+        let pick = |bit: i32, lo: f32, hi: f32| if i & bit == 0 { lo } else { hi };
+        Vec3::new(
+            pick(1, lo.x, hi.x),
+            pick(2, lo.y, hi.y),
+            pick(4, lo.z, hi.z),
+        )
+    };
+    let spec = VehicleSpec {
+        wreck: Some(crate::vehicle::WreckBody {
+            shapes: vec![(0..8).map(corner).collect()].into(),
+            material: BodyMaterial::COMMON,
+        }),
+        ..slung_tank()
+    };
+    let v = falls_round_its_gun(&spec, true);
+    assert!(v < 7.0, "{v} m/s");
 }

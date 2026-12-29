@@ -10267,10 +10267,13 @@ impl Physics {
             body.set_linear_damping(m.linear_damping);
             body.set_angular_damping(m.angular_damping);
             let old: Vec<_> = body.colliders().to_vec();
-            let groups = old
+            // Its system group too ([`filtered_apart`]): an object keeps its
+            // groups through rebuilds (0x8216C428), and here its turret and
+            // gun stay on the wreck.
+            let kept = old
                 .first()
                 .and_then(|&h| self.world.colliders.get(h))
-                .map(|c| c.collision_groups());
+                .map(|c| (c.collision_groups(), c.user_data, c.active_hooks()));
             let chassis = v.controller.chassis;
             for h in old {
                 self.bumpers.remove(&h);
@@ -10288,8 +10291,11 @@ impl Physics {
                 let mut c = r::ColliderBuilder::new(shape)
                     .friction(m.friction)
                     .friction_combine_rule(r::CoefficientCombineRule::Min);
-                if let Some(g) = groups {
-                    c = c.collision_groups(g);
+                if let Some((groups, system, hooks)) = kept {
+                    c = c
+                        .collision_groups(groups)
+                        .user_data(system)
+                        .active_hooks(hooks);
                 }
                 let c = if i == 0 {
                     c.mass_properties(mass)
@@ -10504,10 +10510,11 @@ impl Physics {
     ///
     /// From the 360 code: an object's transform set (0x82181D78, its physics
     /// actor's +0x84) goes to its main body, and each of its other bodies is
-    /// moved by what that one was. Before, only the hull was put here: a
-    /// tank brought to a delivery's hook left its turret 1.8 m under it,
-    /// its gun inside the hull, and was thrown at 58 m/s (VzaCon001's
-    /// AMX30, 2026-12-29). At rest is the port's own.
+    /// moved by what that one was. Before, only the hull was put here.
+    /// VzaCon001's AMX30, brought 1.8 m up to a delivery's hook, was doing
+    /// 41 m/s a second later (2026-12-29); a stand-in tank brought up as far
+    /// had its gun left inside the hull and was thrown at 58 m/s. At rest is
+    /// the port's own.
     pub fn place_vehicle(&mut self, id: VehicleId, position: Vec3, rotation: Quat) {
         self.let_go_vehicle(id);
         let Some(v) = self.vehicles.get(id.0).and_then(Option::as_ref) else {
