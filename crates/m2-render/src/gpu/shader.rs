@@ -32,8 +32,6 @@ struct Frame {
     shadow: array<mat4x4<f32>, 4>,
     // View depth where each cascade ends (all 0: no shadows)
     shadow_splits: vec4<f32>,
-    // Metres per shadow texel in each cascade
-    shadow_texels: vec4<f32>,
     // Clip space back to the world
     inv_view_proj: mat4x4<f32>,
     // Haze: rgb Rayleigh scattering per metre (0: plain fog), a: the Mie
@@ -566,9 +564,13 @@ fn scene_mirror(p: vec3<f32>, r: vec3<f32>) -> vec4<f32> {
 }
 
 // How much sunlight reaches p (0 to 1), from the shadow cascade its view
-// depth falls in, sampled 3 x 3 around it and offset along the surface
-// normal n so a surface doesn't shadow itself.
-fn sunlight(p: vec3<f32>, n: vec3<f32>) -> f32 {
+// depth falls in. From the 360 code (its shaders, read line by line): p is
+// compared where it is, not moved along its normal (the bias is all in the
+// maps, `shadow::BIAS`). Models and the ground (`PgDiffFP`,
+// `PgTerrainMeshFP2D`) weigh nine compared texels by where p lies between
+// them, a box two texels wide: the same sum as four blended samples half a
+// texel out. Water (`PgWaterFP`) blends the four texels round p alone.
+fn sunlight(p: vec3<f32>, water: bool) -> f32 {
     let last = frame.shadow_splits.w;
     if last <= 0.0 {
         return 1.0;
@@ -581,22 +583,26 @@ fn sunlight(p: vec3<f32>, n: vec3<f32>) -> f32 {
     if i >= 4u {
         return 1.0;
     }
-    let c = frame.shadow[i] * vec4<f32>(p + n * frame.shadow_texels[i] * 1.5, 1.0);
+    let c = frame.shadow[i] * vec4<f32>(p, 1.0);
     let uv = vec2<f32>(c.x * 0.5 + 0.5, 0.5 - c.y * 0.5);
     if any(uv < vec2<f32>(0.0)) || any(uv > vec2<f32>(1.0)) || c.z > 1.0 {
         return 1.0;
     }
     let texel = 1.0 / f32(textureDimensions(shadow_map).x);
     var lit = 0.0;
-    for (var dy = -1; dy <= 1; dy = dy + 1) {
-        for (var dx = -1; dx <= 1; dx = dx + 1) {
-            let o = vec2<f32>(f32(dx), f32(dy)) * texel;
-            lit = lit + textureSampleCompareLevel(shadow_map, shadow_sampler, uv + o, i, c.z);
-        }
+    if water {
+        lit = textureSampleCompareLevel(shadow_map, shadow_sampler, uv, i, c.z);
+    } else {
+        lit = 0.25 * (
+            textureSampleCompareLevel(shadow_map, shadow_sampler, uv + vec2<f32>(-0.5, -0.5) * texel, i, c.z)
+            + textureSampleCompareLevel(shadow_map, shadow_sampler, uv + vec2<f32>(0.5, -0.5) * texel, i, c.z)
+            + textureSampleCompareLevel(shadow_map, shadow_sampler, uv + vec2<f32>(-0.5, 0.5) * texel, i, c.z)
+            + textureSampleCompareLevel(shadow_map, shadow_sampler, uv + vec2<f32>(0.5, 0.5) * texel, i, c.z)
+        );
     }
     // Fades out over the last tenth of the distance.
     let fade = clamp((last - depth) / (last * 0.1), 0.0, 1.0);
-    return mix(1.0, lit / 9.0, fade);
+    return mix(1.0, lit, fade);
 }
 
 // The sea's waves: direction (radians) and wavelength (metres); each one's
@@ -757,7 +763,7 @@ fn surface(v: Varyings) -> vec4<f32> {
         // surface: everything shade scales is zero where it can't.
         var shade = 1.0;
         if dot(n, l) > 0.0 {
-            shade = sunlight(v.world_pos, vec3<f32>(0.0, 1.0, 0.0));
+            shade = sunlight(v.world_pos, true);
         }
         // What lies beneath: the seabed's point from the depth drawn
         // before the water. How much farther into the view it lies than
@@ -891,12 +897,12 @@ fn surface(v: Varyings) -> vec4<f32> {
             return vec4<f32>(textureLoad(scene_color, at, 0).rgb * materials[material_at].emissive.rgb, 1.0);
         }
         let surface_n = normalize(v.normal + vec3<f32>(0.0, 1e-6, 0.0));
-        // The shadow maps (nine taps) are read only where the sun can
+        // The shadow maps (four taps) are read only where the sun can
         // light the surface: everything shade scales is zero where it
         // can't (the sun term by N.L, the highlight only with N.L > 0).
         var shade = 1.0;
         if n_dot_l > 0.0 {
-            shade = sunlight(v.world_pos, surface_n);
+            shade = sunlight(v.world_pos, false);
         }
         let points = point_lights(v.world_pos, n);
         var lit: vec3<f32>;
@@ -1511,6 +1517,55 @@ mod tests {
         )
         .validate(&module)
         .unwrap_or_else(|e| panic!("{e:?}\n{src}"));
+    }
+
+    /// The 360's models and ground (`PgDiffFP`, `PgTerrainMeshFP2D`)
+    /// weigh three texels along each axis by (1 - f) / 2, 1 / 2 and f / 2,
+    /// f being where the point lies in the middle one; its water blends
+    /// two. Neither moves the point along the surface's normal.
+    #[test]
+    fn shadows_are_filtered_as_the_games() {
+        let layout = VertexLayout::packed(&[(Position, Float3)]).unwrap();
+        let src = source(&layout);
+        let from = src.find("fn sunlight(").unwrap();
+        let sunlight = &src[from..from + src[from..].find("\n}\n").unwrap()];
+        assert!(sunlight.contains("frame.shadow[i] * vec4<f32>(p, 1.0)"));
+        // The samples a model takes, in texels from its point.
+        let models = &sunlight[sunlight.find("} else {").unwrap()..];
+        let taps: Vec<[f32; 2]> = models
+            .match_indices("uv + vec2<f32>(")
+            .map(|(at, open)| {
+                let rest = &models[at + open.len()..];
+                let mut n = rest[..rest.find(')').unwrap()].split(", ");
+                [0; 2].map(|_| n.next().unwrap().parse().unwrap())
+            })
+            .collect();
+        assert_eq!(taps.len(), 4, "{sunlight}");
+        assert!(models.contains("lit = 0.25 * ("));
+        // What a blended sample at `x` texels takes of the texel whose
+        // middle is at `t`.
+        let blended = |x: f32, t: f32| (1.0 - (x - t).abs()).max(0.0);
+        for (fx, fy) in [(0.0, 0.0), (0.25, 0.75), (0.5, 0.1), (0.9, 0.6)] {
+            let games = |f: f32| [(1.0 - f) / 2.0, 0.5, f / 2.0];
+            for (i, wx) in games(fx).iter().enumerate() {
+                for (j, wy) in games(fy).iter().enumerate() {
+                    // The texels' middles are at -1, 0 and 1, the point
+                    // between half before and half after the middle one.
+                    let (tx, ty) = (i as f32 - 1.0, j as f32 - 1.0);
+                    let ours: f32 = taps
+                        .iter()
+                        .map(|[x, y]| 0.25 * blended(fx - 0.5 + x, tx) * blended(fy - 0.5 + y, ty))
+                        .sum();
+                    assert!((ours - wx * wy).abs() < 1e-6, "{fx} {fy} texel {i} {j}");
+                }
+            }
+        }
+        let water = &sunlight[sunlight.find("if water {").unwrap()..];
+        let water = &water[..water.find('}').unwrap()];
+        assert_eq!(water.matches("textureSampleCompareLevel(").count(), 1);
+        assert!(water.contains("shadow_sampler, uv, i, c.z)"));
+        assert!(src.contains("shade = sunlight(v.world_pos, true);"));
+        assert!(src.contains("shade = sunlight(v.world_pos, false);"));
     }
 
     #[test]

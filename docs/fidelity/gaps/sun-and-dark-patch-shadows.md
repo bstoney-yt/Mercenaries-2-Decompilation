@@ -1,0 +1,113 @@
+# Shadows: the dark patch, the sun maps' filter and bias
+
+Reported 2026-12-29 from the tank camera in `ChiCon009`: the original's
+shadows look much better than ours. **The changes below are not yet compared
+with the original in play.**
+
+Addresses are in the Xbox 360 program. The shaders are the 360's own, read
+line by line and told here in our own words.
+
+## What was found first
+
+The sun's shadow maps do not explain it near the camera. The original's are
+1024 texels across; ours are 2048, and in the first slice a texel of ours
+covers about 1 cm of ground where one of the original's covers about 1 to
+1.7 cm (Inferred: reckoned from both fits, not measured).
+
+What the original has near the camera and ours lacked is a **second kind of
+shadow**: a soft dark patch under every person on foot and every vehicle,
+there whatever the sun does. It is what seats a tank on the ground. That this
+is what Brendan saw is Inferred.
+
+## Corrected
+
+| | Original | Evidence | Ours, before |
+|---|---|---|---|
+| Dark patch: who has one | Objects whose template has a `BlobShadow` record. In the 360's template database 105 records serve 956 templates: every person (all the same one) and cars, trucks, tanks, bikes, helicopters and trailers | Recovered code: reader 0x823F4680, made by 0x823FCB98, `ModelRenderable_Setup` 0x821C74D0. Recovered data: the 360's records | None drawn |
+| Dark patch: who has none | People riding in or on a vehicle; records with no texture | Recovered: `Rider_SyncInVehicleFlag` 0x8229B478; 0x821C74D0 | None drawn |
+| Dark patch: where | A box centred `Translation` from the middle of the foot of the model's bounds, `Scale` metres large. With `ScaleRelativeToBBox` its x and z are shares of the bounds, its height still metres. A `Scale` of next to nothing (squared length under 1e-4) counts as 1, 1, 1 | Recovered: 0x821C4A08, 0x821C74D0, 0x820B7A44 | None drawn |
+| Dark patch: how dark | Whatever of the scene lies in the box keeps 1 - (1 - texture) x 0.6 x (1 - 2h) x 0.7 x `Darkness`, h from -0.5 at the box's foot to 0.5 at its top. Fades from 50 m of view depth to nothing at 200 m | Recovered: `PgBlobShadowFP` | None drawn |
+| Sun shadows' filter, models and ground | Nine texels compared and weighed by where the point lies among them: a box two texels wide | Recovered: `PgDiffFP`, `PgTerrainMeshFP2D`. Texels are read singly, 0x82574920 | Nine blended samples a texel apart: about four texels wide |
+| Sun shadows' filter, water | The four texels round the point, blended | Recovered: `PgWaterFP` | As models |
+| Where a surface asks for its shadow | At its own place | Recovered: the same shaders | Moved 1.5 texels along its normal, so shadows began away from what cast them |
+| Bias, in the maps | 2.5 x the depth's slope, and 2^-20 of the depth range | Recovered: 0x82574A10, set by 0x82596A50 and 0x82596988 from the tables at 0x82DE8CA8 and 0x82DE8CB8, **first slice only** (see below) | 2.0 x the slope, and an eighth of that constant |
+
+The four-sample sum we take gives exactly the original's nine weights
+(`shadows_are_filtered_as_the_games` works them out), for four texture reads
+in place of our earlier nine.
+
+## Cost
+
+Not measured. The dark patches cost one small pass and, where no water is in view, a copy of
+the depth buffer.
+
+## Inferred or ours
+
+- **Inferred:** that the patch multiplies the frame. Its shader writes white
+  where nothing changes, which fits nothing else; the blend state itself was
+  not traced. The original's frame holds display values and ours linear light,
+  so ours raises the share kept to the power 2.2.
+- **Inferred:** a limp body's patch lies at its first bone, upright.
+- **Inferred:** all four slices take the first slice's bias. Entries two to
+  four of both tables were not found in what can be read.
+- **Ours:** records are looked up by model, not by template. In the 360's data
+  263 of the 266 models have a single record; for the other three we take that
+  of the lowest template id. Ten templates without a record share a model with
+  one that has it, and so get a patch the original doesn't draw. A person in a
+  model no template names takes the people's record.
+- **Ours:** all patches are laid after the solid world, before water and
+  glows; the original lays each right after its own model. Where two patches
+  or a patch and a later-drawn object meet, the pictures may differ.
+- **Ours:** the video menu's shadow switch turns off the sun's shadows, not the
+  patches. Whether the original's menu has one was not looked at.
+- **Not checked:** that the PC's template database holds the same records. The
+  program reads the installed game's; only the 360's could be read here. The
+  `--dark-patch-check` tells.
+
+## Still different, not changed
+
+- **Map size.** 1024 in the original (`ShadowBuffer_Init` 0x825747B0), 2048 in
+  ours. Ours is finer; with the same filter in texels our edges are now as
+  sharp as the original's or sharper.
+- **Reach.** The original's slices are 10, 30, 90 and 270 m long and the last
+  fades over 50 m (0x82569110, 0x821B5728); ours end at 10, 30, 80 and 200 m.
+- **Fit.** The original fits each slice's box to its eight corners in the
+  sun's space (0x8256A0B0, `View_BuildShadowSplit` 0x82569B80), so its texels
+  move with the camera. Ours fits a sphere and moves by whole texels, which
+  keeps edges still.
+- **How far toward the sun casters are taken.** 300 m beyond the shadow
+  range's box in the original (0x820CC0D4), 400 m beyond each slice in ours.
+- **Which side casts.** The original's shadow pass leaves out one side of each
+  triangle (0x82574A10, 0x82574B50; that it is the side away from the sun is
+  Inferred). Ours draws both.
+- **Scrub and billboard trees** take the water's four texels in the original
+  (`PgScrubLightFP`, `PgBillboardTreeFP`). Ours take the models' filter: our
+  materials don't tell them apart.
+- **Other owners of a patch.** Vehicles standing as plain props (scenery made
+  by the layers) get none in ours.
+- The light itself is the subject of
+  `level-light-and-sky.md` (draft 1909) and changes how strong every shadow
+  looks: a shadow takes away the sun's share alone, there and here.
+
+## Verification
+
+- `records_are_read_shared_by_their_templates` and
+  `the_box_stands_about_the_foot_of_the_model`
+  (`crates/m2-engine/src/blob_shadow.rs`).
+- `a_dark_patch_lies_under_who_stands_and_every_vehicle_but_no_rider`
+  (`crates/m2-alpha/src/scene.rs`).
+- `boxes_out_of_view_or_past_the_fade_are_left_out`,
+  `a_point_is_taken_into_its_box_and_its_depth_along_the_view` and
+  `the_shader_is_valid` (`crates/m2-render/src/gpu/blob.rs`).
+- `shadows_are_filtered_as_the_games` (`crates/m2-render/src/gpu/shader.rs`).
+- `casters_are_pushed_back_as_far_as_the_games` (`crates/m2-render/src/gpu/shadow.rs`).
+- On a graphics card: `a_blob_box_darkens_the_ground_inside_it` and
+  `lit_ground_does_not_shade_itself` (`crates/m2-render/tests/gpu.rs`).
+
+## Play check
+
+Start `ChiCon009`. In the tank view, compare the ground under and round the
+tank with the original, then a soldier's feet, then a building's shadow edge
+nearby. Look for speckled shading on lit walls and slopes (too little bias)
+and for shadows parted from what casts them (too much). Then drive the city
+and watch the frame rate.
