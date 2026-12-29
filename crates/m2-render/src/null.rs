@@ -2,7 +2,7 @@
 //! buffer contents in memory, and [`RecordingBackend`] does the same while
 //! logging each call for tests to inspect.
 
-use crate::backend::{BackendError, DrawCall, Geometry, LiveBuffers, RenderBackend, View};
+use crate::backend::{BackendError, BlobBox, DrawCall, Geometry, LiveBuffers, RenderBackend, View};
 use crate::buffer::{
     IndexBufferDesc, IndexBufferHandle, IndexFormat, RawHandle, SkinHandle, VertexBufferDesc,
     VertexBufferHandle,
@@ -412,6 +412,7 @@ pub enum Command {
     SetSkin(SkinHandle),
     BeginFrame(View),
     Draw(DrawCall),
+    DrawBlobs(Vec<BlobBox>),
     EndFrame,
 }
 
@@ -570,6 +571,11 @@ impl RenderBackend for RecordingBackend {
     fn draw(&mut self, call: &DrawCall) -> Result<(), BackendError> {
         let result = self.inner.draw(call);
         self.log(result, |()| Command::Draw(*call))
+    }
+
+    fn draw_blobs(&mut self, boxes: &[BlobBox]) -> Result<(), BackendError> {
+        let result = self.inner.draw_blobs(boxes);
+        self.log(result, |()| Command::DrawBlobs(boxes.to_vec()))
     }
 
     fn end_frame(&mut self) -> Result<(), BackendError> {

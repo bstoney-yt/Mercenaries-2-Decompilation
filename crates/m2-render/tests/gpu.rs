@@ -1511,6 +1511,102 @@ fn objects_shadow_what_the_sun_lights_behind_them() {
     assert!(s.abs_diff(l) <= 2, "unshadowed {s}, {l}");
 }
 
+/// The dark patch the game lays under people and vehicles: the ground in
+/// its box is darkened by its texture, most at the box's foot, less far
+/// off, and nothing outside the box is touched.
+#[test]
+fn a_blob_box_darkens_the_ground_inside_it() {
+    let Some(mut b) = backend() else { return };
+    let (vb, ib) = quad(&mut b);
+    b.set_material(MaterialId(1), &MaterialDesc::default())
+        .unwrap();
+    // Dark where its u is under a half, which is the box's +x side.
+    let desc = TextureDesc {
+        width: 4,
+        height: 1,
+        format: TextureFormat::Rgba8Unorm,
+    };
+    let row: Vec<u8> = [0u8, 0, 255, 255]
+        .iter()
+        .flat_map(|&v| [v, v, v, 255])
+        .collect();
+    let texture = b.create_texture(&desc, &[&row]).unwrap();
+    let mut v = View::perspective(
+        Vec3::new(0.0, 6.0, -6.0),
+        Vec3::new(0.0, -1.0, 1.0),
+        60f32.to_radians(),
+        1.0,
+        0.1,
+        1000.0,
+    );
+    v.lighting.shadow_distance = 0.0;
+    // Below white, so that the frame shows all of a change.
+    v.lighting.exposure = 0.3;
+    let up = Mat4::from_rotation_x(std::f32::consts::FRAC_PI_2);
+    let ground = Mat4::from_scale(Vec3::splat(400.0)) * up;
+    let mut frame = |v: &View, at: Vec3, size: Vec3| {
+        b.begin_frame(v).unwrap();
+        b.draw(&draw(vb, ib, 1, ground)).unwrap();
+        if size != Vec3::ZERO {
+            b.draw_blobs(&[BlobBox {
+                to_world: Mat4::from_translation(at) * Mat4::from_scale(size),
+                texture,
+                darkness: 1.0,
+            }])
+            .unwrap();
+        }
+        b.end_frame().unwrap();
+        b.read_pixels().unwrap()
+    };
+    let at = |v: &View, p: Vec3| {
+        let c = (v.projection * v.view).project_point3(p);
+        (
+            ((c.x * 0.5 + 0.5) * SIZE as f32) as u32,
+            ((0.5 - c.y * 0.5) * SIZE as f32) as u32,
+        )
+    };
+    let bare = frame(&v, Vec3::ZERO, Vec3::ZERO);
+    let kept = |v: &View, bare: &[u8], got: &[u8], p: Vec3| {
+        let (x, y) = at(v, p);
+        f32::from(pixel(got, x, y)[1]) / f32::from(pixel(bare, x, y)[1])
+    };
+    // The ground through the middle of the box, then nearer its foot.
+    let size = Vec3::new(4.0, 1.0, 4.0);
+    let middle = frame(&v, Vec3::ZERO, size);
+    let foot = frame(&v, Vec3::Y * 0.25, size);
+    let (dark, clear) = (Vec3::X * 1.5, Vec3::X * -1.5);
+    let (m, f) = (kept(&v, &bare, &middle, dark), kept(&v, &bare, &foot, dark));
+    // 1 - 0.6 x 0.7 at the middle, 1 - 0.6 x 1.5 x 0.7 a quarter up.
+    assert!((m - 0.58).abs() < 0.04, "middle keeps {m}");
+    assert!((f - 0.37).abs() < 0.05, "nearer its foot keeps {f}");
+    for p in [clear, Vec3::X * 2.6, Vec3::Z * 2.6 + Vec3::X] {
+        let k = kept(&v, &bare, &middle, p);
+        assert!((k - 1.0).abs() < 0.01, "{p} keeps {k}");
+    }
+    // The camera inside the box sees the same patch, here where the
+    // texture is about a third of the way from dark to clear.
+    let inside = frame(&v, Vec3::ZERO, Vec3::new(40.0, 20.0, 40.0));
+    let k = kept(&v, &bare, &inside, dark);
+    assert!((k - 0.73).abs() < 0.04, "from inside, keeps {k}");
+    // Half gone at 125 m of view depth.
+    v = View {
+        lighting: v.lighting,
+        ..View::perspective(
+            Vec3::new(0.0, 20.0, 0.0),
+            Vec3::new(0.0, -0.16, 1.0),
+            60f32.to_radians(),
+            1.0,
+            0.1,
+            1000.0,
+        )
+    };
+    let far = Vec3::Z * 123.4;
+    let bare = frame(&v, Vec3::ZERO, Vec3::ZERO);
+    let got = frame(&v, far, Vec3::new(60.0, 1.0, 60.0));
+    let k = kept(&v, &bare, &got, far + dark * 6.0);
+    assert!((k - 0.79).abs() < 0.04, "at 125 m keeps {k}");
+}
+
 /// A stand-in that only casts (the game's material flag 0x0200) shades the
 /// ground as a drawn one does, and is not in the picture itself.
 #[test]

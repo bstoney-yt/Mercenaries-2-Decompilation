@@ -250,6 +250,9 @@ enum Phase {
 pub struct Hanging {
     pub cables: Vec<(Vec3, Vec3, u32)>,
     pub hung: Vec<(usize, Mat4)>,
+    /// Every model drawn, and where: its hash, its bounds and its place
+    /// (for the dark patch under it, [`m2_engine::World::blob_box`]).
+    pub drawn: Vec<(u32, (Vec3, Vec3), Mat4)>,
 }
 
 /// Which seat a rider the scripts seated sits in: the driver's, or the
@@ -2229,6 +2232,7 @@ impl Flights {
     pub fn draw(&self, queue: &mut DrawQueue, vehicles: &[ParkedVehicle]) -> Hanging {
         let mut cables = Vec::new();
         let mut hung = Vec::new();
+        let mut drawn = Vec::new();
         for f in &self.flights {
             let body = self.body(f);
             queue.place("flight", u64::from(f.copter), &[body]);
@@ -2251,6 +2255,7 @@ impl Flights {
                     }
                 }
                 m.gpu.draw_moved(queue, body, &nodes, false, &[]);
+                drawn.push((m.gpu.hash, m.gpu.bounds, body));
             }
             if f.released {
                 continue;
@@ -2266,6 +2271,7 @@ impl Flights {
                             continue;
                         };
                         m.gpu.draw(queue, place);
+                        drawn.push((m.gpu.hash, m.gpu.bounds, place));
                         m.gpu.bounds.1.y
                     }
                     None => {
@@ -2292,6 +2298,7 @@ impl Flights {
                 let at = Mat4::from_rotation_translation(c.turn, c.at);
                 queue.place("crate", u64::from(c.guid), &[at]);
                 m.gpu.draw_as(queue, at, c.broken);
+                drawn.push((m.gpu.hash, m.gpu.bounds, at));
             }
         }
         // Pickups rest on the ground by their lowest point.
@@ -2312,9 +2319,14 @@ impl Flights {
                     &[place],
                 );
                 m.gpu.draw(queue, place);
+                drawn.push((m.gpu.hash, m.gpu.bounds, place));
             }
         }
-        Hanging { cables, hung }
+        Hanging {
+            cables,
+            hung,
+            drawn,
+        }
     }
 
     /// The helicopter's model-to-world transform: placed, turned to its
