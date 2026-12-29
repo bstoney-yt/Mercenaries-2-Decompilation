@@ -27,6 +27,7 @@ is what Brendan saw is Inferred.
 | Dark patch: who has none | Anyone in a seat (they have a parent in the rider links, 0x836540FC): in or on a vehicle, at a placed gun. Anyone whose body is limp. Records with no texture | Recovered: `Rider_SyncInVehicleFlag` 0x8229B478, asked again when they have got on (0x822A0958), got off (0x822A2648), go limp (0x82427828) and get up (0x824279F8); 0x821C74D0 | None drawn |
 | Dark patch: where | A box centred `Translation` from the middle of the foot of the model's bounds, `Scale` metres large. With `ScaleRelativeToBBox` its x and z are shares of the bounds, its height still metres. A `Scale` of next to nothing (squared length under 1e-4) counts as 1, 1, 1 | Recovered: 0x821C4A08, 0x821C74D0, 0x820B7A44 | None drawn |
 | Dark patch: how dark | Whatever of the scene lies in the box keeps 1 - (1 - texture) x 0.6 x (1 - 2h) x 0.7 x `Darkness`, h from -0.5 at the box's foot to 0.5 at its top. Fades from 50 m of view depth to nothing at 200 m | Recovered: `PgBlobShadowFP` | None drawn |
+| Base distance, set by the scripts | The first slice's length, and so every slice's: the briefings set 2 m (slices of 2, 6, 18 and 54 m) and put back what was there | Recovered code: `Graphics.SetShadowBaseDistance` 0x82318038, 0x82569110. Recovered data: scripts `vz_51ee8f14` and, 10 on a reset, `vz_b4420059` | Taken from the scripts and not used |
 | Sun shadows' filter, models and ground | Nine texels compared and weighed by where the point lies among them: a box two texels wide | Recovered: `PgDiffFP`, `PgTerrainMeshFP2D`. Texels are read singly, 0x82574920 | Nine blended samples a texel apart: about four texels wide |
 | Sun shadows' filter, water | The four texels round the point, blended | Recovered: `PgWaterFP` | As models |
 | Where a surface asks for its shadow | At its own place | Recovered: the same shaders | Moved 1.5 texels along its normal, so shadows began away from what cast them |
@@ -121,6 +122,10 @@ the depth buffer.
 - `boxes_out_of_view_or_past_the_fade_are_left_out`,
   `a_point_is_taken_into_its_box_and_its_depth_along_the_view` and
   `the_shader_is_valid` (`crates/m2-render/src/gpu/blob.rs`).
+- `the_scripts_shadow_base_distance_shortens_the_suns_shadows`
+  (`crates/m2-alpha/src/mission.rs`) and
+  `a_shorter_base_distance_shortens_every_slice`
+  (`crates/m2-render/src/gpu/shadow.rs`).
 - `shadows_are_filtered_as_the_games` (`crates/m2-render/src/gpu/shader.rs`).
 - `casters_are_pushed_back_as_far_as_the_games` and
   `cascades_cover_their_slices` (`crates/m2-render/src/gpu/shadow.rs`).
