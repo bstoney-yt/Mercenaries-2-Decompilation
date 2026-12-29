@@ -55,8 +55,9 @@ const UPRIGHT: f32 = 0.7;
 /// times as much to cross as flat ground.
 const STEEP: f32 = 20.0;
 /// And a river's bed deeper than [`FORD`], this many times: she swims from
-/// 1.2 m or so on, and the bot then makes for the nearest bank, not along her
-/// way, so steep ground beside the water is better. Invented.
+/// about 0.9 m on ([`SWIM_START`](crate::player::SWIM_START)), and the bot
+/// then makes for the nearest bank, not along her way, so steep ground beside
+/// the water is better. The cost is invented.
 const IN_RIVER: f32 = 100.0;
 /// A straightened stretch of the way is at most this long, metres.
 const STRETCH: f32 = 80.0;
