@@ -66,18 +66,26 @@ checkpoint. Holding play for them would be invented, so it is not done.
   about 28 s late at 69 % (inferred from the reports' shares). That fits one
   shared wait and not a truck's own trouble. Their drivers were aboard in
   both.
-- **Measured on draft PR 1852** (commit 12a34fac, not this one; 5 rides at
-  about 50 frames a second and 11 to 15 % load, the original in Xenia 6): the
-  trucks' share of the time driving was within the allowed 10 % of the
-  original's, and trucks 3 and 4 still covered less way than it does:
+- **Measured on draft PR 1852** (commit 12a34fac, not this one; report
+  20261229-080307-test-c-pr1852-again; 5 rides at about 50 frames a second and
+  11 to 15 % load, 6 of the original in Xenia). The verdict as a whole is
+  **differs**. "Before" is cd1cccb5:
 
-  | Truck | Driving: original, before, 1852 | Way: original, before, 1852 |
-  |---|---|---|
-  | 2, 2 minutes | 99.4, 91.7, 99.0 % | 906, 776, 838 m |
-  | 3, 2 minutes | 100, 92.0, 98.3 % | 910, 768, 826 m |
-  | 4, 44 s | 100, 78.2, 95.5 % | 337, 221, 279 m |
+  | | Original | Before | 1852 | Allowed difference | Verdict on 1852 |
+  |---|---|---|---|---|---|
+  | Truck 2 drives, of 2 minutes | 99.4 % | 91.7 % | 99.0 % | 10 | matches |
+  | Truck 3 drives, of 2 minutes | 100 % | 92.0 % | 98.3 % | 10 | matches |
+  | Truck 4 drives, of 44 s | 100 % | 78.2 % | 95.5 % | 10 | matches |
+  | Way of truck 2 | 906 m | 776 m | 838 m | 60 m | too close to call |
+  | Way of truck 3 | 910 m | 768 m | 826 m | 60 m | differs |
+  | Way of truck 4 | 337 m | 221 m | 279 m | 25 m | differs |
+  | Speed while driving | 27.4 km/h | 24.9 km/h | 25.1 km/h | 2 km/h | too close to call |
 
-  "Before" is cd1cccb5. Why the way still falls short is **Unknown**.
+  "Matches" means that no difference larger than the normal variation was
+  found; "too close to call" is not a match. Not compared: truck 1 (asleep in
+  the original), the single marks that jump from truck to truck, what the
+  trucks do when someone comes near, the hijacking, pictures and sound. Why
+  the way still falls short is **Unknown**.
 - **Not shown:** that these 13 s and 28 s were all this wait: the runs' logs
   were not read. The wait still ends at 30 s, as the original's does, so a
   machine that reads for longer than that still sees late trucks.
