@@ -53,7 +53,7 @@ final strike 2 s on.
 
 | Behaviour | Original | Level, source | Port before | Now |
 |---|---|---|---|---|
-| A shell that strikes a turret or gun with a body of its own | Hurts the vehicle: the hit goes to the object the struck body is a part of, and a turret's body is a part of its vehicle's | Recovered code: 0x82296940 (the body's +0x40 and +0x54), 0x82273F90 with 0x82182708 | The hit named no vehicle, so its direct damage was lost; a turret in the way also hid its own hull from a blast | `Physics::cast_ray_vehicle` knows all of a vehicle's bodies |
+| A round that strikes a turret or gun with a body of its own | Hurts the vehicle: the hit goes to the object the struck body is a part of, and a turret's body is a part of its vehicle's | Recovered code: 0x82296940 (the body's +0x40 and +0x54), 0x82273F90 with 0x82182708 | The hit named no vehicle, so its direct damage was lost; a turret in the way also hid its own hull from a blast | `Physics::cast_ray_vehicle` knows all of a vehicle's bodies |
 | What a strike's blast does to vehicles, people and her | The damage table's cell for the blast's own `DamageKey` | Recovered code: 0x82291440 takes the key, 0x82291640 with 0x823987D0 applies it | Every strike was an `Explosion`, every linked frag a `BulletLarge` (buildings already had the right key) | `Combat::blast` and `harm_at` take each template's own key |
 
 On the real AA tank, before and after:
@@ -63,21 +63,56 @@ On the real AA tank, before and after:
 - Bomb or artillery within 15 m: 17 blasts, now 1. Carpet 9 to 33, now 1 or 2.
   Fuel air 9 to 12, now 1.
 
-This reaches every vehicle whose turret has a body of its own, and her: by the
-`Hero` row an `ExplosionLarge` does 0.5 where an `Explosion` does 0.2, so her
+### What else the turret fix changes
+
+Everything that asks `cast_ray_vehicle` which vehicle a ray met now gets the
+vehicle for its turret and gun too, for every vehicle whose turret has a body of
+its own. Before, it got "no vehicle". The projectile code covers only the first
+row, so each other caller was looked up by itself.
+
+| Port, now | Original | Level |
+|---|---|---|
+| All rounds, not only her shells: soldiers' and gunners' rounds at a turret hurt the vehicle, hers included, and may go on into its riders | One hit test for every round in flight (0x82298E50 to 0x82296940). A round goes on into the vehicle it hit (0x8228BFA8, 0x8228BD70) | Recovered code |
+| A vehicle's own turret no longer shields it from a blast | A blast's ray is clear when it meets nothing or the target's object (0x82292778) | Recovered code |
+| A homing lock holds with the line on the turret (hers, soldiers', gunners') | The lock's line skips the target's whole object, so its turret never breaks it (0x822938C0, 0x821642E8, 0x82295638) | Recovered code for that. **Inferred** for her launcher, whose lock by the crosshair's ray is the port's own |
+| A soldier's sight of a vehicle is not stopped by that vehicle's turret | A ray that skips an object skips all its bodies (0x821642E8). That the sight line skips its subject is the port's earlier reading of 0x822E8DF8, not confirmed here | **Inferred** |
+| The turret of the vehicle she boards does not block its entrance | The two lines compare the object they met with the entrance's vehicle (0x8229ADE8) | Recovered code |
+| The grapple may catch a turret of its helicopter | It compares the object met with the target (0x82171CE0) | Recovered code |
+| Getting out onto a turret counts as standing on the vehicle, so she is moved to a clear point | The spot is tested with her body, not by a ray that names the vehicle (0x8229A8D8). The ray is the port's own stand-in | **Inferred** |
+| The hijack's feet height and `--homing-check` lines see the turret | None: log lines only | Port's own |
+
+**Own rounds.** A ray that skips a vehicle now skips its turret and gun, not
+only its hull. The shot's flight (`cast_ray_past`) already did; now the look at
+what it hit agrees, or a tank could hurt itself. The original's ray is told an
+object to skip (0x822973D0) and passes every body of it (0x821642E8). That this
+object is the vehicle, for a gun on one, was not traced: **inferred**.
+
+### What else the strike fix changes
+
+- **Harm to her.** By the `Hero` row an `ExplosionLarge` does 0.5 where an `Explosion` does 0.2, so her
 own bombs hurt her 2.5 times as much as before.
+- **Stagger.** Area damage staggers her and other people only for an
+  `Explosion` or an `ExplosionLarge` (recovered code, the picker 0x824220B0;
+  `stagger.rs`). Every strike's first blast used to count as an `Explosion`.
+  Now a bunker buster's second stage (`BunkerBuster`) and the fuel air bomb
+  (`Airstrike`) hurt but do not stagger. The satellite bomb, the artillery and
+  the carpet bomb (`ExplosionLarge`) still do. A linked frag was a
+  `BulletLarge`, which never staggers; it now does if its own key is one of the
+  two.
 
 A strike's blast whose template has no key read keeps the old one
-(**inferred**; the original finds the table's first column).
+(**inferred**; the original finds the table's first column). A key the table has
+no column for counts 1 on vehicles and people here, where the original takes the
+first column (0x823987D0). The strike blasts named in this note all have a
+column; the keys of other strikes' frags were not listed.
 
 ## Open
 
 - Nothing was played. Reaching the targets, the aircraft's way in and the
   missions' own counting were not tested.
 - The 17 shells of two directions were not looked into.
-- A vehicle's own turret no longer stops the rays that pass its hull
-  (`cast_ray_vehicle` with `skip`). Whether the original lets a vehicle's own
-  round pass its turret was **not read**.
+- Which object the original's round skips for a vehicle's gun, and whether the
+  sight line skips its subject, were not traced (both marked above).
 
 ## Play check
 
@@ -87,4 +122,9 @@ A strike's blast whose template has no key read keeps the old one
    strike.
 3. AllCon001: each plane part once, with C4 or a rocket.
 4. JetCon001: the bunker with the bunker buster the contract gives her. C4 and
-   rockets should do nothing to it.
+   rockets should do nothing to it. Stand near enough to be hurt: she should not
+   stagger, but near a satellite bomb she should.
+5. In a tank with a turret: fire along and across the hull (it must not hurt
+   itself), and be shot in the turret by soldiers (it should take damage).
+6. On foot by a tank: aim a homing launcher at its turret (it should lock),
+   get in from the side the turret overhangs, and get out onto open ground.

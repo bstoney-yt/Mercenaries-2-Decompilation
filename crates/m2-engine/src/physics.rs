@@ -12323,6 +12323,14 @@ impl Physics {
     /// part's number in it (+0x54), and posts its damage to that object. A
     /// turret's body is a part of its vehicle's: 0x82273F90 finds both
     /// bodies it hinges by node in the one object (0x82182708).
+    ///
+    /// `skip` is passed whole too, as [`cast_ray_past`](Self::cast_ray_past)
+    /// does. From the 360 code: a ray's filter (0x821642E8) leaves out every
+    /// body of an object it is told to skip, and a round's ray is told one
+    /// (0x822973D0). Inferred: for a vehicle's gun that is the vehicle.
+    ///
+    /// What each caller's original does with a turret:
+    /// docs/fidelity/gaps/story-targets-destroyable.md.
     pub fn cast_ray_vehicle(
         &self,
         origin: Vec3,
@@ -14335,8 +14343,9 @@ mod tests {
 
     /// A shell's ray that meets a tank's turret or its gun, bodies of their
     /// own, names the tank as one that meets its hull does (0x82296940
-    /// posts to the object the struck body is a part of), and its own
-    /// rays pass all of them.
+    /// posts to the object the struck body is a part of). A ray told to
+    /// skip the tank passes all of them (0x821642E8; that a tank's own
+    /// round is told to skip the tank is inferred).
     #[test]
     fn a_ray_on_a_turret_or_gun_of_its_own_body_names_its_vehicle() {
         let mut p = Physics::new();
