@@ -1,6 +1,6 @@
 # Beta readiness
 
-> **2026-12-18:** the current target is a human-playable single-player 1.0, with multiplayer after 1.0. See [BETA_ROADMAP.md](BETA_ROADMAP.md#current-direction-2026-12-18). This assessment is the record of 2026-10-26.
+> **2026-12-29:** the current target is a human-playable single-player 1.0 for Windows and Linux, tested equally, with multiplayer after 1.0. The goal and its state are in [BETA_ROADMAP.md](BETA_ROADMAP.md#current-direction-2026-12-18). This assessment is the record of 2026-10-26: the platform criteria are brought up to date, but the results are those of that day unless dated otherwise.
 
 Assessment of `main` at `de7ea9d` (2026-10-26), for the move from alpha to a
 playable beta. Revised the same day: release targets split into
@@ -50,8 +50,9 @@ E11 is not weakened: the co-op beta needs it in full.
 **Decided (2026-10-26):** the single-player beta ships first, with co-op
 hidden or clearly marked unsupported; the co-op beta is a later target that
 must satisfy every single-player criterion plus E11. The supported platform
-for the beta is Windows only (E3); Linux builds stay best-effort developer
-builds until Linux CI and clean-package testing are reliable. The CI runner
+for the beta was then Windows only, with Linux as a best-effort developer
+build. **Replaced since by the owner's decision for 1.0: Windows and Linux,
+tested equally** (E3, R4). The CI runner
 runs as a Windows service with automatic start and recovery, under a
 low-privilege account, with a read-only job token and no code from forks'
 pull requests. The roadmap and
@@ -97,10 +98,12 @@ reproducibility and end-to-end play, not feature count.**
   median 25 fps at 2560x1440 with frequent frames over 50 ms [measured from
   its log]. That is not a controlled benchmark; a 1080p benchmark on a fixed
   route comes first (R16, T12).
-- **Only Windows x64 is built and tested automatically.** Linux is not built
-  anywhere (CI moved to a self-hosted Windows runner); Android has a build
-  script but no CI. The beta is Windows-only (decided 2026-10-26); Linux
-  stays a best-effort developer build (R4).
+- **On 2026-10-26 only Windows x64 was built and tested automatically.**
+  Since 2026-12-22 CI lints and tests Linux too (`152103c4`,
+  `.github/workflows/ci.yml`). Published downloads are still for Windows
+  only: there is no Linux download yet (`.github/workflows/release.yml`).
+  1.0 is for both, tested equally (R4). Android has a build script but no
+  CI.
 
 A realistic estimate, given the pace of the last two weeks (about 4 to 8
 contracts closed per working day across parallel threads, plus rework):
@@ -123,9 +126,9 @@ recorded in the test plan's release checklist.
 
 | # | Target | Criterion | Measure | Tests | Roadmap | Now |
 |---|---|---|---|---|---|---|
-| E1 | SP | Clean build | `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, `cargo xtask symbols`, release build: all pass on Windows x64 | T0 | - | Pass [measured]: 1,064 tests, 0 failed |
+| E1 | SP | Clean build | `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, `cargo xtask symbols`, release build: all pass on Windows x64 and on Linux x64 | T0 | - | Windows: pass [measured]: 1,064 tests, 0 failed. Linux: not measured for this assessment |
 | E2 | SP | CI green | The CI workflow passes on `main` for the release commit, and on every CI-applicable, code-changing PR merged in the 7 days before it. A docs-only PR that the workflow's path filter skips is recorded as "skipped (paths)", not as a failure | T0 | R1, R3 | **Fail**: no CI pass since 2026-10-21 [measured] |
-| E3 | SP | Platform support | Supported platform: Windows (decided 2026-10-26). The Windows x64 and i686 builds and the CI's tests pass; Linux is best-effort and not a criterion | T0 | R2, R4 | **Fail on `main`**: i686 `m2-game` 172 pass, 1 fail [measured]; fixed in open PR #164 (173 pass on x64 and i686) [measured] |
+| E3 | SP | Platform support | Supported platforms: Windows and Linux, tested equally (the owner's decision for 1.0; it replaces Windows only, decided 2026-10-26). The Windows x64, Windows i686 and Linux x64 builds and the CI's tests pass | T0 | R2, R4 | On 2026-10-26, Windows: **fail on `main`**: i686 `m2-game` 172 pass, 1 fail [measured]; fixed in open PR #164 (173 pass on x64 and i686) [measured]. Linux: in CI since 2026-12-22, no result recorded here |
 | E4 | SP | Start-up | 20 of 20 cold launches reach the front end in under 60 s; new game reaches control of the hero | T1 | - | Not measured as a series |
 | E5 | SP | Contracts in isolation | Each of the 52 flow contracts reaches `Pg.ContractCompleted` in at least 2 of 3 autoplay runs with `--skip-to` on the release commit, with no contract-specific driver | T6 | R6-R9 | 35 driver-free at least once [PR]; 0 with a 3-run record on one commit; 13 never |
 | E6 | SP | Story progression | One playthrough from a new game with developer skip off follows normal progression to B8, the final story contract PmcCon004 and its `WifMissionFlow` consequence (ending movie, credits, return to the front end): contracts appear when the flow unlocks them, consequences apply, act changes and HQ moves happen, through save and reload at each boundary (T2b) | T2b | R10-R12 | **Never attempted** |
@@ -136,7 +139,7 @@ recorded in the test plan's release checklist.
 | E10 | SP | Controls | Every action in the keyboard/mouse map and the pad layout works in each context (on foot, vehicle, aircraft, boat, menus, PDA) per the T10 checklist | T10 | - | Maps on `main` [code]; no checklist run |
 | E11 | Co-op | Co-op | Two PCs host and join, see each other, and play one contract together for 30 minutes without position desync or a crash | T11 | R24 | Stage 1 only on `main` (see each other) [PR #145] |
 | E12 | SP (+ Co-op) | Human playtest | One complete human session per act (and, for co-op beta, one co-op session) using the T13 report template; every blocker fixed or waived | T13 | - | Playtest 12 (2026-10-22) is the latest; no template |
-| E13 | SP | Release package | The release archive, on a clean Windows account with no repository or tools, finds the install, starts, writes its settings and a save, keeps settings across restarts, and shuts down cleanly | T14 | R26 | Not tested |
+| E13 | SP | Release package | The release archive, on a clean Windows account and on a clean Linux one, each with no repository or tools, finds the install, starts, writes its settings and a save, keeps settings across restarts, and shuts down cleanly | T14 | R26 | Not tested. There is no Linux archive to test yet |
 
 Beta does **not** require (can stay incomplete): faithful grade and bloom,
 motion blur and depth of field, world wind, every unnamed data field,
@@ -461,10 +464,14 @@ particle-heavy scene, a 60-minute session, and load time to the front end.
 
 ## Decisions
 
-Taken 2026-10-26: single-player beta first; Windows-only beta; CI runner as
-a low-privilege Windows service with automatic start and recovery; #161
-retargeted to `main` (done, 13:3x UTC; diff unchanged at 12 commits, 28
-files).
+Taken 2026-10-26: single-player beta first; Windows-only beta (since
+replaced, see below); CI runner as a low-privilege Windows service with
+automatic start and recovery; #161 retargeted to `main` (done, 13:3x UTC;
+diff unchanged at 12 commits, 28 files).
+
+Taken since, recorded 2026-12-29: 1.0 is for Windows and Linux, tested
+equally, and co-op comes after it. What 1.0 means is in
+[BETA_ROADMAP.md](BETA_ROADMAP.md#current-direction-2026-12-18).
 
 Still open: closing #54 and #43; renaming the `beta-20261021` release; the
 repository's fork-PR approval policy (see below).

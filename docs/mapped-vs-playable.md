@@ -293,7 +293,7 @@ For the later task. Nothing here was changed.
 | FEATURES.md 45 | Camera distances invented | The distances have been read; what is left is row 8 |
 | FEATURES.md 75, 146-158 | Vehicle drive, movement on foot and the Flash renderer are the largest gaps | Their main parts are ported since (GAPS.md 102, coverage.md 236, 239, 252) |
 | README.md 61 | The combat mover is being ported | Rated ported (coverage.md 245) |
-| README.md 51 | Windows only | Linux builds have been play tested; the draft on this is 1719 |
+| README.md 51 | Windows only | Linux builds have been play tested; corrected since, by 1719 |
 | coverage.md 3, 24, 280 | 2,742 covered; 13 systems partial | 12,137 covered; 3 partial by its own table |
 | coverage.md 155, 298-300 | The count includes Ghidra names from 2026-12-05 | The 2,742 of 2026-12-01 already did (lines 24-25) |
 | GAPS.md 1602 | The ground correction is an unmerged draft (1686) | It merged through 1711 |

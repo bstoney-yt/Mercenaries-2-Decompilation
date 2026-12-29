@@ -6,6 +6,14 @@ runner is the `m2-nightly` crate; `tools/nightly-autoplay/` holds the
 PowerShell that builds `origin/main`, runs it and registers the scheduled
 task.
 
+This page describes the Windows dev VM. Since 2026-12-23 the nights run on
+a Linux machine of their own (`site/milestones.toml`), and their results
+are kept in `site/nights.json`. How that machine is set up is not recorded
+in the repository.
+
+The goal for 1.0 is that the bot finishes each of its 41 contracts on 2 of
+3 nights ([BETA_ROADMAP.md](BETA_ROADMAP.md#current-direction-2026-12-18)).
+
 ## What autoplay is (and what it can drive)
 
 `--autoplay` (`crates/m2-alpha/src/autoplay.rs`) plays a contract with a
