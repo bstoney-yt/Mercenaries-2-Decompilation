@@ -63,8 +63,19 @@ fn pump(mut from: impl Read, mut to: impl Write, written: &AtomicU64) {
 /// `stalled`.
 #[cfg_attr(not(windows), allow(dead_code))]
 fn written_out(ending: &Receiver<()>, written: &AtomicU64, stalled: Duration) -> bool {
+    written_out_by(|time| ending.recv_timeout(time), written, stalled)
+}
+
+/// As [`written_out`], `wait` waiting that long at most for the thread's
+/// end: a test's passes the time itself.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn written_out_by(
+    mut wait: impl FnMut(Duration) -> Result<(), RecvTimeoutError>,
+    written: &AtomicU64,
+    stalled: Duration,
+) -> bool {
     let mut last = written.load(Ordering::Relaxed);
-    while ending.recv_timeout(stalled) == Err(RecvTimeoutError::Timeout) {
+    while wait(stalled) == Err(RecvTimeoutError::Timeout) {
         let now = written.load(Ordering::Relaxed);
         if now == last {
             return false;
@@ -251,23 +262,50 @@ mod tests {
     #[test]
     fn a_log_still_being_written_is_waited_for_and_a_stalled_one_is_not() {
         let ms = Duration::from_millis;
-        // A write every 100 ms, eight of them: longer in all than the
-        // 400 ms without one that would be a stall.
-        let written = std::sync::Arc::new(AtomicU64::new(0));
-        let theirs = written.clone();
+        // A log on a clock of the test's own: a write every 100 ms, `writes`
+        // of them, after which its thread ends or stands still. Gives
+        // whether it was written out, the writes made and the time waited.
+        let log = |writes: u32, ends: bool| {
+            let written = AtomicU64::new(0);
+            let mut time = Duration::ZERO;
+            let out = written_out_by(
+                |wait| {
+                    assert!(time < ms(10_000), "waits for a stalled log for good");
+                    let until = time + wait;
+                    let over = ms(100) * writes;
+                    let made = until.min(over).as_millis() / 100;
+                    written.store(made as u64, Ordering::Relaxed);
+                    if ends && over <= until {
+                        time = over;
+                        return Err(RecvTimeoutError::Disconnected);
+                    }
+                    time = until;
+                    Err(RecvTimeoutError::Timeout)
+                },
+                &written,
+                ms(400),
+            );
+            (out, written.into_inner(), time)
+        };
+        // Longer in all than the 400 ms without a write that are a stall.
+        assert_eq!(log(18, true), (true, 18, ms(1800)));
+        // The same, but its last write is never followed by an end: given
+        // up on after the first 400 ms without one.
+        assert_eq!(log(18, false), (false, 18, ms(2400)));
+        // One that never writes.
+        assert_eq!(log(0, false), (false, 0, ms(400)));
+
+        // By the system's clock: a thread that ended, however long the wait
+        // may be, and one that never writes nor ends.
+        let written = AtomicU64::new(0);
         let (ends, ending) = std::sync::mpsc::channel::<()>();
-        std::thread::spawn(move || {
-            let _ends = ends;
-            for _ in 0..8 {
-                std::thread::sleep(ms(100));
-                theirs.fetch_add(1, Ordering::Relaxed);
-            }
-        });
-        assert!(written_out(&ending, &written, ms(400)));
-        assert_eq!(written.load(Ordering::Relaxed), 8);
-        // A thread that never writes nor ends.
+        drop(ends);
+        assert!(written_out(&ending, &written, ms(60_000)));
         let (_ends, ending) = std::sync::mpsc::channel::<()>();
+        let began = std::time::Instant::now();
         assert!(!written_out(&ending, &written, ms(50)));
+        // Not before its limit; how long after is the machine's affair.
+        assert!(began.elapsed() >= ms(50), "gave up at once");
     }
 
     #[test]
