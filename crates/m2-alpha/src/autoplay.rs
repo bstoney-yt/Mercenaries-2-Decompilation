@@ -445,8 +445,8 @@ const WANDER_LEFT: f32 = 60.0;
 /// there, down to this far below it, metres; else on the highest there.
 const HOP_ABOVE: f32 = 3.0;
 const HOP_BELOW: f32 = 10.0;
-/// A ride she has had is taken again for places further than this when it
-/// stands within the second distance, metres.
+/// A ride she has had is taken again for places further than this (flat,
+/// [`worth_a_ride`]) when it stands within the second distance, metres.
 const RIDE_FOR: f32 = 120.0;
 const RIDE_NEAR: f32 = 40.0;
 /// One of the scripts' vehicles she hasn't driven is taken from this far,
@@ -3443,7 +3443,7 @@ impl Autoplay {
             // Nor from an emplaced gun that blows it up (031's flung cars).
             if driving.is_none()
                 && self.keep.is_empty()
-                && at.distance(here) > RIDE_FOR
+                && worth_a_ride(here, at)
                 && game.combat.manned.is_none()
                 && self.gun_by(game, here, m.target, at).is_none()
                 && let Some(i) = self.ride_near(game, here, &live)
@@ -3692,7 +3692,7 @@ impl Autoplay {
         }
         let m = nearest(places, here)?;
         if driving.is_none() {
-            if m.at.distance(here) > RIDE_FOR
+            if worth_a_ride(here, m.at)
                 && let Some(i) = self.ride_near(game, here, &live)
             {
                 return Some((
@@ -7878,6 +7878,16 @@ fn gun_to_clear(
         .copied()
 }
 
+/// Whether `at` is far enough from `here` to take a ride there
+/// ([`RIDE_FOR`]): on the flat, as she gets out to call a strike
+/// ([`CALL_FROM`]) and when stuck driving. By the full distance she took
+/// her car for ChiCon002's bridge, 71 m off and 118 m down, and got out
+/// of it to call the bomb, by turns to the time limit. Bot tuning
+/// (invented).
+fn worth_a_ride(here: Vec3, at: Vec3) -> bool {
+    (at - here).with_y(0.0).length() > RIDE_FOR
+}
+
 /// Whether she may call support on `target`: not on one a call was
 /// turned down for (the scripts' anti-air test, [`Autoplay::support_denied`]).
 fn may_strike(denied: &[u32], target: u32) -> bool {
@@ -10180,6 +10190,86 @@ mod tests {
 
     fn stand_at(game: &mut Game, at: Vec3) {
         game.scene.player.as_mut().unwrap().character.position = at;
+    }
+
+    /// Her on foot at the origin by an unarmed car of hers, and a mark
+    /// `kind` at `at`.
+    fn by_her_car(kind: &str, at: Vec3) -> (Game, [Mark; 1]) {
+        let mut game = on_foot_among(vec![]);
+        let mut spec = crate::npc::tests::tank(Default::default());
+        spec.kind = "car".into();
+        spec.muzzle = None;
+        game.scene.vehicles.push(parked(spec));
+        let mark = Mark {
+            target: 0x51,
+            kind: kind.into(),
+            name: "Made-up place".into(),
+            at,
+            alive: true,
+            mission: None,
+            secondary: false,
+        };
+        (game, [mark])
+    }
+
+    /// ChiCon002 on the 12-28 nightly, on made-up places: the bridge to
+    /// bomb 71 m off on the flat and 118 m down, she got into her car for
+    /// it and out again to call the bomb, by turns to the time limit. Bot
+    /// behaviour, not the game's.
+    #[test]
+    fn a_target_far_above_or_below_is_not_boarded_for_and_left_by_turns() {
+        const DT: f32 = 1.0 / 60.0;
+        let played = |at: Vec3| {
+            let (mut game, marks) = by_her_car("destroy", at);
+            game.scene.props.sturdy.insert(0x51);
+            game.scene.player.as_mut().unwrap().driving = Some(0);
+            let mut auto = Autoplay::default();
+            let (mut boarded, mut left) = (0, 0);
+            for _ in 0..(20.0 / DT) as usize {
+                let intent = auto.step(&mut game, &marks, &[], &[], DT);
+                let p = game.scene.player.as_mut().unwrap();
+                // The game's part, not run here: in and out at once.
+                if p.driving.is_some() && intent.use_pressed {
+                    p.driving = None;
+                    left += 1;
+                } else if p.driving.is_none() && matches!(auto.goal, Some(Goal::Board(0))) {
+                    p.driving = Some(0);
+                    boarded += 1;
+                }
+            }
+            (boarded, left)
+        };
+        for y in [-118.0, 118.0] {
+            assert_eq!(played(Vec3::new(71.0, y, 0.0)), (0, 1), "{y} m up");
+        }
+        // Far on the flat, the car is still taken.
+        let (mut game, marks) = by_her_car("destroy", Vec3::X * (RIDE_FOR + 5.0));
+        game.scene.props.sturdy.insert(0x51);
+        let mut auto = Autoplay::default();
+        auto.step(&mut game, &marks, &[], &[], DT);
+        assert!(matches!(auto.goal, Some(Goal::Board(0))), "{:?}", auto.goal);
+    }
+
+    /// The same for a place to get to: stuck driving within [`RIDE_FOR`]
+    /// of it on the flat she gets out, so its height is no reason to get
+    /// back in. Bot behaviour, not the game's.
+    #[test]
+    fn a_place_far_above_or_below_is_walked_to() {
+        let goal = |at: Vec3| {
+            let (mut game, marks) = by_her_car("objective", at);
+            let mut auto = Autoplay::default();
+            auto.step(&mut game, &marks, &[], &[], 1.0 / 60.0);
+            auto.goal
+        };
+        for y in [-118.0, 118.0] {
+            let goal = goal(Vec3::new(71.0, y, 0.0));
+            assert!(
+                matches!(goal, Some(Goal::Reach { target: 0x51, .. })),
+                "{y} m up: {goal:?}"
+            );
+        }
+        let far = goal(Vec3::X * (RIDE_FOR + 5.0));
+        assert!(matches!(far, Some(Goal::Board(0))), "{far:?}");
     }
 
     /// PmcCon001 on the 12-28 nightly, on made-up places: with a tank to
