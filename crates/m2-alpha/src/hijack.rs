@@ -131,7 +131,10 @@ struct Loaded {
 /// The hijack scripts' calls to the HUD (`MrxGuiHudActionHijack.ShowButton`
 /// and its kin, `MrxGuiManager.ToggleHud`), which run in the game HUD's own
 /// Lua state: kept in `__m2_gui_calls` (module, method, then the call's
-/// plain arguments, `n` of them) for [`Hijacks::take_gui_calls`].
+/// plain arguments, `n` of them) for [`take_gui_calls`]. The mission's
+/// scripts play one too ([`crate::ridehijack`]); their `ToggleHud` goes to
+/// the HUD by the mission's own wrapper (`__m2_wrap_dialogs`), and twice
+/// would leave the HUD asleep.
 const GUI_CALLS: &str = r##"
 __m2_gui_calls = __m2_gui_calls or {}
 local function record(module, method, f)
@@ -167,7 +170,7 @@ local function wrap(module, methods)
 end
 wrap("MrxGuiHudActionHijack", { "ShowButton", "HideButton", "ShowFail", "SetDisplayVisible",
     "SetDisplayButton", "SetDisplayMashAnimation" })
-wrap("MrxGuiManager", { "ToggleHud" })
+if not rawget(_G, "__m2_wrap_dialogs") then wrap("MrxGuiManager", { "ToggleHud" }) end
 "##;
 
 /// A call the hijack scripts made to the HUD ([`GUI_CALLS`]).
@@ -178,6 +181,39 @@ pub struct GuiCall {
     pub method: String,
     /// Its arguments, nil ones in place.
     pub args: Vec<Plain>,
+}
+
+/// Has the scripts of `lua` keep their hijacks' calls to the HUD
+/// ([`GUI_CALLS`]).
+pub fn keep_gui_calls(lua: &mlua::Lua) {
+    if let Err(e) = lua.load(GUI_CALLS).set_name("=m2-gui calls").exec() {
+        eprintln!("hijacks: HUD calls not kept: {e}");
+    }
+}
+
+/// The calls kept since the last time, oldest first; none from scripts
+/// not told to keep them ([`keep_gui_calls`]).
+pub fn take_gui_calls(lua: &mlua::Lua) -> Vec<GuiCall> {
+    let globals = lua.globals();
+    let Ok(Some(calls)) = globals.raw_get::<Option<mlua::Table>>("__m2_gui_calls") else {
+        return Vec::new();
+    };
+    let out = calls
+        .sequence_values::<mlua::Table>()
+        .flatten()
+        .map(|t| {
+            let n: i64 = t.get("n").unwrap_or(0);
+            GuiCall {
+                module: t.get(1).unwrap_or_default(),
+                method: t.get(2).unwrap_or_default(),
+                args: (1..=n)
+                    .map(|i| Plain::of(&t.get(i + 2).unwrap_or(mlua::Value::Nil)))
+                    .collect(),
+            }
+        })
+        .collect();
+    let _ = globals.raw_set("__m2_gui_calls", lua.create_table().ok());
+    out
 }
 
 enum State {
@@ -780,28 +816,8 @@ impl Hijacks {
         };
         let lua = l.mission.lua();
         // Again, over the modules the scripts have imported since.
-        if let Err(e) = lua.load(GUI_CALLS).set_name("=m2-gui calls").exec() {
-            eprintln!("hijacks: HUD calls not kept: {e}");
-        }
-        let Ok(Some(calls)) = lua.globals().get::<Option<mlua::Table>>("__m2_gui_calls") else {
-            return Vec::new();
-        };
-        let out = calls
-            .sequence_values::<mlua::Table>()
-            .flatten()
-            .map(|t| {
-                let n: i64 = t.get("n").unwrap_or(0);
-                GuiCall {
-                    module: t.get(1).unwrap_or_default(),
-                    method: t.get(2).unwrap_or_default(),
-                    args: (1..=n)
-                        .map(|i| Plain::of(&t.get(i + 2).unwrap_or(mlua::Value::Nil)))
-                        .collect(),
-                }
-            })
-            .collect();
-        let _ = lua.globals().set("__m2_gui_calls", lua.create_table().ok());
-        out
+        keep_gui_calls(lua);
+        take_gui_calls(lua)
     }
 
     /// Runs before the game's own tick: takes the use key when a hijack
@@ -819,14 +835,7 @@ impl Hijacks {
                             game.combat.max_hp,
                             "hijacks",
                         );
-                        if let Err(e) = mission
-                            .lua()
-                            .load(GUI_CALLS)
-                            .set_name("=m2-gui calls")
-                            .exec()
-                        {
-                            eprintln!("hijacks: HUD calls not kept: {e}");
-                        }
+                        keep_gui_calls(mission.lua());
                         self.state = State::Ready(Box::new(Loaded { mission, clips }));
                     }
                     Err(e) => {

@@ -20,8 +20,10 @@
 //! `StartHijack(her, its first rider, "d", it)`, its prompts are answered
 //! on the pad ([`RideHijack::press`]), and each character's action lasts
 //! as long as the vehicle's clip started with it, else [`UNKNOWN_CLIP`]
-//! (inferred: the alpha has no clip tables for this host). Nothing of it
-//! is drawn but her standing by it.
+//! (inferred: the alpha has no clip tables for this host). The buttons its
+//! script shows and hides go to the game's HUD as an ordinary hijack's do
+//! ([`crate::hijack::keep_gui_calls`], `MissionLink::take_gui_calls`); of
+//! the rest nothing is drawn but her standing by it.
 
 use m2_assets::animation::{ANIMATION_TYPE, Clip};
 use m2_engine::hijack::HijackEntrance;
@@ -30,6 +32,9 @@ use m2_game::hijack::{HijackCommand, Minigame};
 use m2_game::mission::{Mission, PLAYER};
 
 use crate::game::Game;
+use crate::hijack::{self, Hijacks};
+use crate::input::Input;
+use crate::mission::MissionLink;
 
 /// How long a character's action lasts when no clip of the vehicle's
 /// started with it, seconds (as [`crate::hijack`]'s; invented).
@@ -108,6 +113,7 @@ impl RideHijack {
             eprintln!("hijack: {template} ({g:#x}) has nobody aboard to hijack it from");
             return None;
         };
+        hijack::keep_gui_calls(mission.lua());
         if !mission.start_hijack(PLAYER, crewman, g, entrance.script) {
             eprintln!(
                 "hijack: {template} ({g:#x}): script {:08x} did not start",
@@ -226,6 +232,28 @@ impl RideHijack {
             }
         }
         self.held = held.to_vec();
+    }
+}
+
+/// The pad for the hijacks, a tick of `dt` seconds: first the one the
+/// mission's scripts play, if any, then the ordinary ones, which drop the
+/// face buttons' presses while none of theirs runs (before, they went
+/// first, and the Mi35's script heard of no B, A or X).
+pub fn tick_hijacks(
+    mission: Option<&mut MissionLink>,
+    hijacks: Option<&mut Hijacks>,
+    game: &mut Game,
+    input: &mut Input,
+    dt: f32,
+) {
+    if let Some(m) = mission
+        && m.hijack_prompts().is_some()
+    {
+        let (pressed, held) = hijack::pad_buttons(input);
+        m.hijack_pad(&pressed, &held);
+    }
+    if let Some(h) = hijacks {
+        h.tick(game, input, dt);
     }
 }
 
