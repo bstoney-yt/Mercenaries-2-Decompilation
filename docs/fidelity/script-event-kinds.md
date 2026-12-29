@@ -453,9 +453,12 @@ word 1 is 0xB6741F78 and whose word 0 passes the filter. Passes nothing.
     first expected is button 1. Pressing any button outside the pair is
     "failed".
   - `h`:
-    - held for the seconds is "success";
-    - held but not yet that long is "update", every frame;
-    - let go is "failed".
+    - the seconds count from when the event was made, held or not
+      (+0x2C, set to 0 by the parse, not touched by a press);
+    - down with the seconds up is "success";
+    - down before is "update", every frame, with the share of the
+      seconds gone by;
+    - let go is "failed"; not yet pressed is nothing.
   - `r` (turn the stick):
     1. It starts once the stick's axis passes 0.8.
     2. It then tracks which quarter the stick points into and adds up
@@ -530,7 +533,7 @@ Measured by reading `m2-game` `events.rs` (`check`) and `hijack.rs`
 - **Minigame:**
   - `t` and `a` pass 0 rather than the seconds since the last update.
   - A wrong button doesn't fail `t` or `a`.
-  - `h` has no running updates or failure on release.
+  - `h`: done, checked ten times a second.
   - `r` is missing.
 
 ## Port checklist
@@ -551,8 +554,7 @@ Measured by reading `m2-game` `events.rs` (`check`) and `hijack.rs`
 6. Add `ObjectTowed` (as `ObjectWinched`, hashes 0x3FAB092A /
    0x6A75ED48), `AirstrikeDeliveryReady` (guid, record number, position,
    heading in degrees) and `Movie` (states and the fall-through names).
-7. Minigame: wrong-button failures for `p`, `t` and `a`; `h` running
-   updates and release failure; `r` stick turning (0.8 start, 0.64 drop,
+7. Minigame: wrong-button failures for `p`, `t` and `a`; `r` stick turning (0.8 start, 0.64 drop,
    90 degree quarters); "update" values as above.
 8. `ObjectIsReady`: AI agent present, or physics body count ≥ 1, or no
    model; plus the level check shared with `ObjectHibernation`.

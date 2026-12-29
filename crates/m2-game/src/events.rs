@@ -166,6 +166,10 @@ pub trait World {
     fn hijack_held_since(&self, _button: u32) -> Option<f64> {
         None
     }
+    /// Every pad button the player let go, in order.
+    fn hijack_releases(&self) -> &[(f64, u32)] {
+        &[]
+    }
     /// The player's presses of the GUI's named buttons (`"selection"`,
     /// `"cancel"`), each with its game time, for `Button` events.
     fn button_presses(&self) -> &[(f64, String)] {
@@ -1140,6 +1144,23 @@ impl Events {
         s.deleted.extend(gone.iter().copied());
         s.forget(&gone);
         gone.len()
+    }
+
+    /// Deletes the events of a hijack by `hijacker`: those whose callback
+    /// is given the script's own table for it, with its `_hijacker`.
+    pub(crate) fn drop_hijack(&self, hijacker: u32) {
+        let mut s = self.store.borrow_mut();
+        let its = |p: &Pending| {
+            let of = s.live(p)?.data?.raw_get::<Table>(1).ok()?;
+            as_guid(&of.raw_get("_hijacker").ok()?)
+        };
+        let gone: Vec<u32> = (s.pending.iter())
+            .filter(|p| its(p) == Some(hijacker))
+            .map(|p| p.id)
+            .collect();
+        s.pending.retain(|p| !gone.contains(&p.id));
+        s.deleted.extend(gone.iter().copied());
+        s.forget(&gone);
     }
 
     /// Copies the scripts' own `Event.Post`s of `names` out as well, for
