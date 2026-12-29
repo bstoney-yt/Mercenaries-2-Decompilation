@@ -77,7 +77,8 @@ pub struct Blip {
 
 impl Hud {
     /// Moves the radar blips' animations on by `dt` seconds
-    /// ([`crate::radar_anim`]).
+    /// ([`crate::radar_anim`]). For every frame, not the scripts' step:
+    /// a fast one (4 a second between 0.1 and 0.5) is over in between.
     pub fn step_radar(&mut self, dt: f32) {
         for b in self.radar.values_mut() {
             if !b.anims.is_empty() {
@@ -556,8 +557,12 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
     // rotate, oriented, sort order).
     add(&net, "SendEvent_AddRadarObjective", |hud, _, a| {
         let f = |i: usize| number(a.get(i)).unwrap_or(0.0) as f32;
+        let name = text(a.first());
+        // One already there by this name is written over and keeps its
+        // animations (from the 360 code, 0x82388580).
+        let anims = hud.radar.remove(&name).map(|old| old.anims);
         hud.radar.insert(
-            text(a.first()),
+            name,
             Blip {
                 target: guid(a.get(10)),
                 offset: [f(1), f(2), f(3)],
@@ -570,7 +575,7 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
                 rotate: matches!(a.get(12), Some(Value::Boolean(true))),
                 oriented: matches!(a.get(13), Some(Value::Boolean(true))),
                 alpha: 255,
-                anims: Default::default(),
+                anims: anims.unwrap_or_default(),
                 direct: false,
             },
         );

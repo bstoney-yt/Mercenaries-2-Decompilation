@@ -496,6 +496,11 @@ pub struct Assaults {
 }
 
 impl Assaults {
+    /// Forgets the vehicle that was in slot `i`: another has it now.
+    pub fn forget_vehicle(&mut self, i: usize) {
+        self.out.remove(&i);
+    }
+
     /// Whether vehicle `i` is off after a foe, so not on its path.
     pub fn holds(&self, i: usize) -> bool {
         self.out.contains_key(&i)
@@ -911,7 +916,7 @@ impl Pursuers {
     /// as soon as its vehicle has loaded, moving as it comes; then its
     /// driver at her (at `her`, moving `her_velocity`, `in_vehicle` or on
     /// foot) and its gunners asking to fire ([`shots`](Self::shots)).
-    /// Returns the scene vehicles to drop (wrecked, or off the leash).
+    /// Those wrecked or off the leash are taken away ([`take_dropped`]).
     #[allow(clippy::too_many_arguments)]
     pub fn drive(
         &mut self,
@@ -924,7 +929,7 @@ impl Pursuers {
         labels: impl Fn(&ParkedVehicle) -> Vec<u32>,
         hints: Hints<'_>,
         dt: f32,
-    ) -> Vec<usize> {
+    ) {
         self.shots.clear();
         // Their gunners' watch on her motion (0x822C95D8, every 0.25 s).
         self.watch.see(her, dt);
@@ -1368,7 +1373,32 @@ impl Pursuers {
         }
         let gone = &self.gone;
         self.out.retain(|p| !gone.contains(&p.entity));
-        drop
+        take_dropped(physics, vehicles, &drop, she.vehicle);
+    }
+}
+
+/// Takes away the vehicles a pursuit drops (off its leash: to the removal
+/// queue, `Pursuer_CheckRange` 0x82236588; the port drops its wrecked cars
+/// too). One the pursuit sent is gone for good, as each has an entity of
+/// its own; one a soldier took is the layers' or the scripts', so keeps
+/// its entry, and so does the one she sits in (body `hers`).
+pub fn take_dropped(
+    physics: &mut Physics,
+    vehicles: &mut [ParkedVehicle],
+    dropped: &[usize],
+    hers: Option<m2_engine::physics::VehicleId>,
+) {
+    for &i in dropped {
+        let v = &mut vehicles[i];
+        let sent = v.guid.is_none() && v.spot.is_some_and(|(e, _, _)| e >= FIRST_ENTITY);
+        let id = if sent && (v.id.is_none() || v.id != hers) {
+            v.leave()
+        } else {
+            v.id.take()
+        };
+        if let Some(id) = id {
+            physics.remove_vehicle(id);
+        }
     }
 }
 
@@ -1461,6 +1491,58 @@ mod tests {
     }
 
     use super::*;
+
+    /// A pursuit's car past its leash, or wrecked, leaves its slot and the
+    /// world; one a soldier took from the layers keeps its entry, and so
+    /// does the one she sits in.
+    #[test]
+    fn a_pursuits_dropped_car_leaves_its_slot() {
+        use crate::scene::tests::parked;
+        let after = |taken: bool, wrecked: bool, hers: bool, far: f32| {
+            let mut p = Pursuers::default();
+            let arrival = Arrival {
+                at: Vec3::ZERO,
+                facing: Vec3::Z,
+                velocity: Vec3::ZERO,
+            };
+            let mut physics = Physics::new();
+            let entity = if taken {
+                p.commandeer(0x77, "Vza", "x".into(), Vec3::ZERO);
+                0x77
+            } else {
+                p.send(Kind::Car, "Vza", "x".into(), arrival)
+            };
+            let mut v = parked(Some(entity), None);
+            let id = physics.add_vehicle(&v.spec, Vec3::ZERO, 0.0);
+            (v.id, v.wrecked) = (Some(id), wrecked);
+            let mut vehicles = [v];
+            let she = Her {
+                forward: Vec3::Z,
+                size: 0.0,
+                vehicle: hers.then_some(id),
+                swimming: false,
+            };
+            p.drive(
+                &mut physics,
+                &mut vehicles,
+                Vec3::X * far,
+                Vec3::ZERO,
+                hers,
+                she,
+                |_| Vec::new(),
+                &|_| Vec::new(),
+                0.1,
+            );
+            let there = physics.vehicle_transform(id).is_some();
+            assert_eq!(there, vehicles[0].id.is_some());
+            (vehicles[0].gone, there)
+        };
+        assert_eq!(after(false, false, false, 50.0), (false, true));
+        assert_eq!(after(false, false, false, 5000.0), (true, false));
+        assert_eq!(after(false, true, false, 50.0), (true, false));
+        assert_eq!(after(false, true, true, 50.0), (false, false));
+        assert_eq!(after(true, false, false, 5000.0), (false, false));
+    }
 
     #[test]
     fn an_assault_ends_with_its_foe_and_the_vehicle_goes_back_to_its_path() {

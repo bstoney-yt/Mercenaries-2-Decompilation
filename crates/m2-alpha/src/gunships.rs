@@ -464,7 +464,8 @@ impl Gunships {
     /// way it heads. Leaving or not, one past the pursuit's leash for a
     /// helicopter (400 m from her, `Pursuer_CheckRange` 0x82236588, run
     /// each pursuit tick whether a pursuit is under way or not) is taken
-    /// off the pursuit and removed. Returns the scene vehicles to drop.
+    /// off the pursuit and removed, but for its slot if she sits in it (body
+    /// `hers`; [`crate::pursuers::take_dropped`]).
     #[allow(clippy::too_many_arguments)]
     pub fn fly(
         &mut self,
@@ -472,9 +473,10 @@ impl Gunships {
         vehicles: &mut [ParkedVehicle],
         her: Vec3,
         her_velocity: Vec3,
+        hers: Option<m2_engine::VehicleId>,
         mut rand: impl FnMut() -> f32,
         dt: f32,
-    ) -> Vec<usize> {
+    ) {
         self.shots.clear();
         let mut drop = Vec::new();
         for g in std::mem::take(&mut self.left) {
@@ -672,7 +674,7 @@ impl Gunships {
             .filter_map(|&i| vehicles[i].spot.map(|(e, _, _)| e))
             .collect();
         self.out.retain(|g| !dropped.contains(&g.entity));
-        drop
+        crate::pursuers::take_dropped(physics, vehicles, &drop, hers);
     }
 }
 
@@ -695,6 +697,37 @@ pub fn lost_her(unseen: f32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A pursuit's gunship past its leash leaves its slot and the world.
+    #[test]
+    fn a_pursuits_gunship_off_its_leash_leaves_its_slot() {
+        let entity = crate::pursuers::FIRST_ENTITY + 1;
+        let after = |far: f32| {
+            let mut g = Gunships::default();
+            g.order(entity, 1, "Mi-35", true);
+            // A pursuit's, not flown for an order.
+            g.out[0].ordered = None;
+            let mut physics = Physics::new();
+            let mut v = crate::scene::tests::parked(Some(entity), None);
+            let id = physics.add_vehicle(&v.spec, Vec3::ZERO, 0.0);
+            v.id = Some(id);
+            g.out[0].pilot = Some(pilot_of(&v.spec));
+            let mut vehicles = [v];
+            let her = Vec3::X * far;
+            g.fly(
+                &mut physics,
+                &mut vehicles,
+                her,
+                Vec3::ZERO,
+                None,
+                || 0.5,
+                0.1,
+            );
+            (vehicles[0].gone, physics.vehicle_transform(id).is_some())
+        };
+        assert_eq!(after(100.0), (false, true));
+        assert_eq!(after(5000.0), (true, false));
+    }
 
     /// JetCon001's attack helicopter: the scripts' own, flown at her for
     /// its pilot's order, holding once that is over, and nobody's once he

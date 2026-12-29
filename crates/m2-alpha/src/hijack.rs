@@ -75,6 +75,7 @@ use m2_engine::vehicle_door::{Door, Step, Swing};
 use m2_game::api::Command;
 use m2_game::hijack::{ClipTimes, HijackCommand, Minigame};
 use m2_game::mission::{GameData, Mission};
+use m2_game::vehicle_state::VehicleCommand;
 use m2_math::glam::{Mat4, Quat, Vec3};
 
 use crate::game::Game;
@@ -131,7 +132,10 @@ struct Loaded {
 /// The hijack scripts' calls to the HUD (`MrxGuiHudActionHijack.ShowButton`
 /// and its kin, `MrxGuiManager.ToggleHud`), which run in the game HUD's own
 /// Lua state: kept in `__m2_gui_calls` (module, method, then the call's
-/// plain arguments, `n` of them) for [`Hijacks::take_gui_calls`].
+/// plain arguments, `n` of them) for [`take_gui_calls`]. The mission's
+/// scripts play one too ([`crate::ridehijack`]); their `ToggleHud` goes to
+/// the HUD by the mission's own wrapper (`__m2_wrap_dialogs`), and twice
+/// would leave the HUD asleep.
 const GUI_CALLS: &str = r##"
 __m2_gui_calls = __m2_gui_calls or {}
 local function record(module, method, f)
@@ -167,7 +171,7 @@ local function wrap(module, methods)
 end
 wrap("MrxGuiHudActionHijack", { "ShowButton", "HideButton", "ShowFail", "SetDisplayVisible",
     "SetDisplayButton", "SetDisplayMashAnimation" })
-wrap("MrxGuiManager", { "ToggleHud" })
+if not rawget(_G, "__m2_wrap_dialogs") then wrap("MrxGuiManager", { "ToggleHud" }) end
 "##;
 
 /// A call the hijack scripts made to the HUD ([`GUI_CALLS`]).
@@ -178,6 +182,39 @@ pub struct GuiCall {
     pub method: String,
     /// Its arguments, nil ones in place.
     pub args: Vec<Plain>,
+}
+
+/// Has the scripts of `lua` keep their hijacks' calls to the HUD
+/// ([`GUI_CALLS`]).
+pub fn keep_gui_calls(lua: &mlua::Lua) {
+    if let Err(e) = lua.load(GUI_CALLS).set_name("=m2-gui calls").exec() {
+        eprintln!("hijacks: HUD calls not kept: {e}");
+    }
+}
+
+/// The calls kept since the last time, oldest first; none from scripts
+/// not told to keep them ([`keep_gui_calls`]).
+pub fn take_gui_calls(lua: &mlua::Lua) -> Vec<GuiCall> {
+    let globals = lua.globals();
+    let Ok(Some(calls)) = globals.raw_get::<Option<mlua::Table>>("__m2_gui_calls") else {
+        return Vec::new();
+    };
+    let out = calls
+        .sequence_values::<mlua::Table>()
+        .flatten()
+        .map(|t| {
+            let n: i64 = t.get("n").unwrap_or(0);
+            GuiCall {
+                module: t.get(1).unwrap_or_default(),
+                method: t.get(2).unwrap_or_default(),
+                args: (1..=n)
+                    .map(|i| Plain::of(&t.get(i + 2).unwrap_or(mlua::Value::Nil)))
+                    .collect(),
+            }
+        })
+        .collect();
+    let _ = globals.raw_set("__m2_gui_calls", lua.create_table().ok());
+    out
 }
 
 enum State {
@@ -211,8 +248,11 @@ struct Active {
     actions: Vec<(u32, f64)>,
     /// Pad buttons held, as the scripts were last told.
     held: Vec<u32>,
-    /// Her hijack clip playing (an index into her rig's clips).
+    /// Her hijack clip playing (an index into her rig's clips), while the
+    /// vehicle carries her.
     clip: Option<usize>,
+    /// The scripts broke her hold off (`Vehicle.HijackAbort`).
+    aborted: bool,
     /// The vehicle's model space from its pistol prop's parent node: the
     /// vehicle's clips carry the pistol she holds.
     pistol_parent: Option<Mat4>,
@@ -321,6 +361,8 @@ pub struct Hijacks {
     seated_dead: Option<f32>,
     /// Vehicles (index, model) whose parts are set as their templates say.
     dressed: std::collections::HashSet<(usize, u32)>,
+    /// How far the reused slots are read ([`Scene::reused_since`]).
+    reused_seen: usize,
     /// Riders' seats, by the vehicle's model and label and the seat.
     rider_seats: HashMap<(u32, String, u32), Option<Seat>>,
     /// Seated clips read for riders, by hash.
@@ -718,8 +760,12 @@ impl Hijacks {
             };
             let _ = tx.send(load());
         });
+        Self::with(State::Loading(rx), crew)
+    }
+
+    fn with(state: State, crew: Option<String>) -> Self {
         Self {
-            state: State::Loading(rx),
+            state,
             lag: 0.0,
             crew,
             by_model: None,
@@ -729,6 +775,7 @@ impl Hijacks {
             scripts_shown: HashMap::new(),
             seated_dead: None,
             dressed: Default::default(),
+            reused_seen: 0,
             rider_seats: HashMap::new(),
             rider_clips: HashMap::new(),
             rider_unbound: Default::default(),
@@ -780,28 +827,8 @@ impl Hijacks {
         };
         let lua = l.mission.lua();
         // Again, over the modules the scripts have imported since.
-        if let Err(e) = lua.load(GUI_CALLS).set_name("=m2-gui calls").exec() {
-            eprintln!("hijacks: HUD calls not kept: {e}");
-        }
-        let Ok(Some(calls)) = lua.globals().get::<Option<mlua::Table>>("__m2_gui_calls") else {
-            return Vec::new();
-        };
-        let out = calls
-            .sequence_values::<mlua::Table>()
-            .flatten()
-            .map(|t| {
-                let n: i64 = t.get("n").unwrap_or(0);
-                GuiCall {
-                    module: t.get(1).unwrap_or_default(),
-                    method: t.get(2).unwrap_or_default(),
-                    args: (1..=n)
-                        .map(|i| Plain::of(&t.get(i + 2).unwrap_or(mlua::Value::Nil)))
-                        .collect(),
-                }
-            })
-            .collect();
-        let _ = lua.globals().set("__m2_gui_calls", lua.create_table().ok());
-        out
+        keep_gui_calls(lua);
+        take_gui_calls(lua)
     }
 
     /// Runs before the game's own tick: takes the use key when a hijack
@@ -819,14 +846,7 @@ impl Hijacks {
                             game.combat.max_hp,
                             "hijacks",
                         );
-                        if let Err(e) = mission
-                            .lua()
-                            .load(GUI_CALLS)
-                            .set_name("=m2-gui calls")
-                            .exec()
-                        {
-                            eprintln!("hijacks: HUD calls not kept: {e}");
-                        }
+                        keep_gui_calls(mission.lua());
                         self.state = State::Ready(Box::new(Loaded { mission, clips }));
                     }
                     Err(e) => {
@@ -843,6 +863,8 @@ impl Hijacks {
             }
         }
         game.hijack_near = None;
+        // No other vehicle takes the slot of the one she is hijacking.
+        game.scene.hijacked_slot = self.active.as_ref().map(|a| a.vehicle);
         if !matches!(self.state, State::Ready(_)) {
             drain(input);
             return;
@@ -1107,6 +1129,7 @@ impl Hijacks {
                 actions: Vec::new(),
                 held: Vec::new(),
                 clip: None,
+                aborted: false,
                 camera: Default::default(),
             });
             // Her clips move her from here on (`down` keeps her own
@@ -1798,11 +1821,24 @@ impl Hijacks {
         );
     }
 
+    /// Forgets the parts set, doors and riders' looks of the vehicles whose
+    /// slot another has taken: the new one is dressed for itself, its doors
+    /// as it was made.
+    fn forget_reused(&mut self, scene: &crate::scene::Scene) {
+        for i in scene.reused_since(&mut self.reused_seen) {
+            self.dressed.retain(|d| d.0 != i);
+            self.doors.retain(|d, _| d.0 != i);
+            self.rider_looks.retain(|l, _| l.0 != i);
+            self.told_bike = self.told_bike.filter(|&b| b != i);
+        }
+    }
+
     /// While she drives (and no hijack plays), she sits in the driver's
     /// seat, playing the clip the tables give that seat, turned and
     /// tilted with the vehicle. Runs after the game's tick, like
     /// [`place`](Self::place).
     pub fn seat(&mut self, game: &mut Game, dt: f32) {
+        self.forget_reused(&game.scene);
         let State::Ready(loaded) = &self.state else {
             return;
         };
@@ -2722,6 +2758,16 @@ impl Hijacks {
 
 /// Carries out the scripts' hijack commands and ends the actions due.
 /// False once the hijack is over.
+///
+/// A failed one is over at `Vehicle.HijackAbortDone`, or, for a script that
+/// never calls it (`tankhijack`, the F-35B's), once it has her back up
+/// (`Upright` `Idle`) after `Vehicle.HijackAbort`. From the 360 code:
+/// `HijackAbort` alone frees her. It unlinks her from the vehicle, clears
+/// what holds her still and posts rider event 1 (0x822A3758), on which the
+/// minigame's layer lets go of her pad (0x822A3C48) and she gets her on-foot
+/// one back (0x82443DE0). `HijackAbortDone` (0x82347A18) only forgets the
+/// script's record. Inferred: down until the script gets her up, she can do
+/// nothing with the pad before.
 fn follow(
     active: &mut Option<Active>,
     scripts_shown: &mut HashMap<(u32, String), bool>,
@@ -2745,6 +2791,7 @@ fn follow(
         _ => None,
     });
     let mut over = false;
+    let mut up = false;
     let mut started = false;
     for c in commands {
         if let Command::Hijack(HijackCommand::PlayAnimation { clip, channel, .. }) = &c
@@ -2819,10 +2866,25 @@ fn follow(
             }
             continue;
         }
+        // `Vehicle.StartTankHijackMotion` and its stop: kept until told
+        // otherwise ([`crate::game::hold_hijack_steer`]).
+        if let Command::Vehicle(VehicleCommand::TankHijackSteer { vehicle, steer }) = c {
+            if vehicle == a.vehicle_guid {
+                eprintln!("hijack: the scripts steer the vehicle at {steer}");
+                let id = game.scene.vehicles.get(a.vehicle).and_then(|v| v.id);
+                game.hijack_steer = id.filter(|_| steer != 0.0).map(|id| (id, steer));
+            }
+            continue;
+        }
         let Command::Hijack(h) = c else {
             continue;
         };
         match h {
+            // Her hold broken, the crewman drives again.
+            HijackCommand::Aborted { hero } if hero == a.hero => {
+                game.hijack_steer = None;
+                a.aborted = true;
+            }
             HijackCommand::State {
                 guid,
                 state,
@@ -2849,6 +2911,13 @@ fn follow(
                 {
                     a.clip = play(game, hash, m2_assets::name_hash(&action));
                     started = true;
+                }
+                // Off the vehicle she stays where she is, whatever plays
+                // (0x822A3758 leaves her at her place as she is unlinked).
+                let upright = state.eq_ignore_ascii_case("Upright");
+                if guid == a.hero && (upright || a.aborted) {
+                    a.clip = None;
+                    up |= upright && a.aborted && action.eq_ignore_ascii_case("Idle");
                 }
                 if guid == a.crewman
                     && let Some((hash, _)) = clip
@@ -2907,11 +2976,7 @@ fn follow(
                 }
             }
             HijackCommand::AbortDone { hero } if hero == a.hero => {
-                eprintln!("hijack: failed");
-                if let Some(p) = &mut game.scene.player {
-                    p.down = false;
-                    p.chase_target = None;
-                }
+                failed(game);
                 over = true;
             }
             // A missed press shakes her pad (`Pg.Rumble(hijacker, s)`).
@@ -2921,6 +2986,12 @@ fn follow(
             }
             _ => {}
         }
+    }
+    // No `HijackAbortDone` with it: none comes.
+    if up && !over {
+        failed(game);
+        mission.forget_hijack(a.hero);
+        over = true;
     }
     if a.first.is_none() {
         a.first = a.clip;
@@ -2969,6 +3040,7 @@ fn follow(
     if over {
         game.combat.hijack_invincible = false;
         game.combat.hijack_vehicle = None;
+        game.hijack_steer = None;
         mission.world().borrow_mut().invincible.clear();
     }
     // Over, the vehicle's parts are its own again.
@@ -2976,6 +3048,15 @@ fn follow(
         v.hijack_nodes.clear();
     }
     !over
+}
+
+/// The hijack failed: she is on foot again.
+fn failed(game: &mut Game) {
+    eprintln!("hijack: failed");
+    if let Some(p) = &mut game.scene.player {
+        p.down = false;
+        p.chase_target = None;
+    }
 }
 
 /// Puts her on foot beside the nearest hijackable vehicle with a driver
@@ -3580,15 +3661,15 @@ fn dress(
     clips: &ClipTimes,
 ) {
     let scene = &mut game.scene;
+    let Some(source) = scene.source.as_mut() else {
+        return;
+    };
     for (i, v) in scene.vehicles.iter_mut().enumerate() {
         if !dressed.insert((i, v.spec.model)) {
             continue;
         }
         let Some(parts) = clips.parts.get(&v.spec.label.to_ascii_lowercase()) else {
             continue;
-        };
-        let Some(source) = scene.source.as_mut() else {
-            return;
         };
         let Ok(data) = source.model(v.spec.model) else {
             continue;
@@ -4262,6 +4343,62 @@ pub(crate) mod tests {
         assert_eq!(seated_death(None, false, 0.0), None);
     }
 
+    fn ready() -> Hijacks {
+        let mission = Mission::new(GameData::default(), "Jennifer", [0.0; 3]).unwrap();
+        let clips = ClipTimes::default();
+        Hijacks::with(State::Ready(Box::new(Loaded { mission, clips })), None)
+    }
+
+    /// The jeep that takes the slot of another of its model (a Retry's) is
+    /// dressed for itself, with its doors shut and its riders' own looks
+    /// (no archive here: nothing is dressed again, so what is left is the
+    /// old one's).
+    #[test]
+    fn a_reused_slot_has_none_of_the_last_ones_doors_and_parts() {
+        let mut game = Play::new(&[]).game;
+        let mut h = ready();
+        let model = game.scene.vehicles[0].spec.model;
+        h.dressed.insert((0, model));
+        h.rider_looks.insert((0, model, 1), vec![true]);
+        h.told_bike = Some(0);
+        let door = Door {
+            name: 5,
+            kind: 0,
+            bone: 1,
+            axis: Vec3::Y,
+            open_angle: 1.0,
+            time_to_open: 0.5,
+            time_to_close: 0.5,
+            start_open: false,
+        };
+        request_door(&mut h.doors, 0, door, true);
+        h.seat(&mut game, 0.1);
+        assert!(h.dressed.contains(&(0, model)) && !h.rider_looks.is_empty());
+        assert_eq!(game.scene.vehicles[0].door_turns.len(), 1, "still its own");
+        game.scene.vehicles[0].leave();
+        game.scene.fill_slot_for_test(truck(0x51, &[]));
+        h.seat(&mut game, 0.1);
+        assert!(h.dressed.is_empty(), "to be dressed");
+        assert!(game.scene.vehicles[0].door_turns.is_empty() && h.doors.is_empty());
+        assert!(h.rider_looks.is_empty());
+    }
+
+    /// The vehicle a hijack plays on keeps its slot while it does.
+    #[test]
+    fn a_hijacked_vehicles_slot_is_given_to_no_other() {
+        let mut game = Play::new(&[]).game;
+        let mut h = ready();
+        h.active = Some(under_way());
+        h.tick(&mut game, &mut Input::default(), 0.0);
+        game.scene.vehicles[0].leave();
+        game.scene.fill_slot_for_test(truck(0x51, &[]));
+        assert_eq!(game.scene.vehicles.len(), 2);
+        h.active = None;
+        h.tick(&mut game, &mut Input::default(), 0.0);
+        game.scene.fill_slot_for_test(truck(0x52, &[]));
+        assert_eq!(game.scene.vehicles.len(), 2);
+    }
+
     /// A hijack under way of vehicle 0, by her (guid 1), its scripts' own
     /// commands to follow.
     fn under_way() -> Active {
@@ -4272,6 +4409,7 @@ pub(crate) mod tests {
             actions: Vec::new(),
             held: Vec::new(),
             clip: None,
+            aborted: false,
             pistol_parent: None,
             vehicle_clip: None,
             lift: None,
@@ -4452,6 +4590,155 @@ pub(crate) mod tests {
         let mut p = Play::new(&[("seat_driver", "VZ Soldier"), ("47c8bcd3", "VZ Heavy")]);
         assert!(!p.run("Vehicle.HijackAbortDone(1)"));
         assert_eq!(p.game.scene.vehicles[0].crew.len(), 2);
+    }
+
+    // `Vehicle.StartTankHijackMotion` (0x82348020) holds the steering at
+    // -0.2 until its stop (0x823480B8), or until the vehicle has its driver
+    // again.
+    #[test]
+    fn the_scripts_steer_the_hijacked_vehicle_and_no_other() {
+        let mut physics = m2_engine::Physics::new();
+        let mut p = Play::new(&[]);
+        let id = physics.add_vehicle(&p.game.scene.vehicles[0].spec, Vec3::ZERO, 0.0);
+        p.game.scene.vehicles[0].id = Some(id);
+        for end in [
+            "Vehicle.StopTankHijackMotion(80)",
+            "Vehicle.HijackAbort(1)",
+            "Vehicle.HijackAbortDone(1)",
+            "Vehicle.HijackComplete(1)",
+        ] {
+            p.active = Some(under_way());
+            assert!(p.run("Vehicle.StartTankHijackMotion(81)"));
+            assert_eq!(p.game.hijack_steer, None, "another vehicle");
+            assert!(p.run("Vehicle.StartTankHijackMotion(80)"));
+            assert_eq!(p.game.hijack_steer, Some((id, -0.2)));
+            p.run(end);
+            assert_eq!(p.game.hijack_steer, None, "{end}");
+        }
+    }
+
+    /// Scripts that end as `tankhijack` does (made up): thrown off, she is
+    /// let go of (`HijackAbort`) and got up 2 s later, and nothing calls
+    /// `HijackAbortDone`. `late` keeps a second failure waiting for hers.
+    const NEVER_DONE: &str = r#"
+        function Fail(self)
+            Human.SetState(self._hijacker, "Upright", "MeleeKnockedDown")
+            Vehicle.HijackAbort(self._hijacker)
+            Event.Create(Event.TimerRelative, { 2 }, function(self)
+                Human.SetState(self._hijacker, "Upright", "Idle")
+            end, { self })
+        end
+        function Play(late)
+            local self = { _hijacker = Player.GetLocalCharacter() }
+            Vehicle.StartTankHijackMotion(80)
+            Object.SetInvincible(self._hijacker, true, "Hijack")
+            Human.SetState(self._hijacker, "InVehicle", "ActionHijackHijackerFailA")
+            Event.Create(Event.HumanActionComplete, { self._hijacker }, Fail, { self })
+            if late then
+                Event.Create(Event.TimerRelative, { 6 }, Fail, { self })
+            end
+        end
+    "#;
+
+    /// The hijacks as they are with one under way, she its hijacker.
+    fn hijacking(p: &mut Play) -> Hijacks {
+        let nowhere = Install {
+            root: "no such folder".into(),
+            data: "no such folder".into(),
+        };
+        let mut h = Hijacks::start(&nowhere, None);
+        let mission = Mission::new(GameData::default(), "Jennifer", [0.0; 3]).unwrap();
+        mission.lua().load(NEVER_DONE).exec().unwrap();
+        h.state = State::Ready(Box::new(Loaded {
+            mission,
+            clips: ClipTimes::default(),
+        }));
+        again(p, &mut h);
+        h
+    }
+
+    /// The next hijack begins.
+    fn again(p: &mut Play, h: &mut Hijacks) {
+        let hero = scripts(h).world().borrow().player.unwrap();
+        h.active = Some(Active {
+            hero,
+            ..under_way()
+        });
+        h.lag = 0.0;
+        p.game.input_locked = true;
+        p.game.scene.player.as_mut().unwrap().down = true;
+    }
+
+    fn scripts(h: &mut Hijacks) -> &mut Mission {
+        match &mut h.state {
+            State::Ready(l) => &mut l.mission,
+            _ => panic!("no scripts"),
+        }
+    }
+
+    /// Whether she has the pad back, once `seconds` more have passed.
+    fn free_after(p: &mut Play, h: &mut Hijacks, seconds: f32) -> bool {
+        for _ in 0..(seconds / STEP).round() as usize {
+            h.tick(&mut p.game, &mut Input::default(), STEP);
+        }
+        let down = p.game.scene.player.as_ref().unwrap().down;
+        assert_eq!(h.running(), p.game.input_locked);
+        assert_eq!(h.running(), down);
+        !down
+    }
+
+    // `tankhijack` calls `HijackAbort` (0x822A3758, which frees her by
+    // itself) and never `HijackAbortDone`: she was stuck until a load.
+    #[test]
+    fn a_failed_hijack_that_never_says_it_is_done_gives_her_back() {
+        let mut p = Play::new(&[("seat_driver", "VZ Soldier")]);
+        let mut h = hijacking(&mut p);
+        scripts(&mut h).run("Play(true)", "test").unwrap();
+        // The fail clip (2 s, its length unknown), then 2 s down.
+        assert!(!free_after(&mut p, &mut h, 3.5), "still down");
+        assert!(h.active.as_ref().unwrap().aborted);
+        assert!(p.game.combat.hijack_invincible);
+        assert!(free_after(&mut p, &mut h, 1.0));
+        assert!(!p.game.combat.hijack_invincible);
+        assert_eq!(p.game.hijack_steer, None);
+        assert_eq!(p.game.scene.player.as_ref().unwrap().driving, None);
+        assert_eq!(p.game.scene.vehicles[0].crew.len(), 1, "he stays");
+        // What the script still waited for doesn't break into the next.
+        again(&mut p, &mut h);
+        assert!(!free_after(&mut p, &mut h, 10.0));
+        assert!(!h.active.as_ref().unwrap().aborted);
+    }
+
+    // As `MrxActionHijack` fails: done when it says so, however long after.
+    #[test]
+    fn a_failed_hijack_that_says_it_is_done_waits_for_that() {
+        let mut p = Play::new(&[]);
+        let mut h = hijacking(&mut p);
+        let fail = r#"
+            local her = Player.GetLocalCharacter()
+            Human.Knockdown(her, 2)
+            Vehicle.HijackAbort(her)
+            Event.Create(Event.TimerRelative, { 5 }, function()
+                Vehicle.HijackAbortDone(her)
+            end, {})"#;
+        scripts(&mut h).run(fail, "test").unwrap();
+        assert!(!free_after(&mut p, &mut h, 4.8));
+        assert!(free_after(&mut p, &mut h, 0.4));
+    }
+
+    // Unlinked, she stays at her place (0x822A3758): the vehicle carries
+    // her no more, whatever plays next.
+    #[test]
+    fn thrown_off_the_vehicle_no_longer_carries_her() {
+        let mut p = Play::new(&[]);
+        p.active.as_mut().unwrap().clip = Some(3);
+        assert!(p.run(r#"Human.SetState(1, "InVehicle", "ActionHijackHijackerFailA")"#));
+        assert_eq!(p.active.as_ref().unwrap().clip, Some(3));
+        assert!(p.run(
+            r#"Human.SetState(1, "Upright", "MeleeKnockedDown")
+               Vehicle.HijackAbort(1)"#
+        ));
+        assert_eq!(p.active.as_ref().unwrap().clip, None);
     }
 
     // Done, the seat's camera starts from its own place as she drives, not

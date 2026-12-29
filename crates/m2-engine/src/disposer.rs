@@ -10,8 +10,9 @@
 //!   update 0x822466E0).
 //! - Every object a blast pushes goes into the first pool (0x82289F40,
 //!   by 0x82246A08), when the disposer is on (bit 0x40 of its settings).
-//!   The scripts' `Object.AddToDisposer` puts an object into one of the
-//!   first three pools by the kind of thing it is (0x822572C0).
+//!   The scripts' `Object.AddToDisposer` puts an object into one of three
+//!   other pools (`PgSysDisposer`, 0x82C2A5E4) by the kind of thing it is
+//!   (0x822572C0): not ported (docs/fidelity/gaps/vehicle-count-climbs.md).
 //! - A placed object that is to come loose (its physics object made,
 //!   0x8220A9A8) first asks for a place (0x822099B8, [`pool_for`]): one
 //!   labelled 0x4AD655B0 goes to the fourth pool, a tree to the fifth,
@@ -84,8 +85,7 @@ pub enum Pool {
     Light = 0,
     /// Heavy ones.
     Heavy = 1,
-    /// The third pool: not picked by 0x822099B8 (only by the scripts'
-    /// `Object.AddToDisposer`, 0x822572C0; not ported).
+    /// The third pool: not picked by 0x822099B8.
     Third = 2,
     /// Those labelled [`FOURTH_POOL_LABEL`].
     Labelled = 3,

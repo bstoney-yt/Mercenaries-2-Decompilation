@@ -122,8 +122,9 @@ reaches the game. Four scripts were found besides the support manager's.
   queues the effect's object for removal, what it links goes with it, and
   `RuntimeIgnitor_Remove` 0x824048C0 frees each one's fire. The port now ends
   them on `StopEmitter` and when the prop is removed.
-- Not corrected: a prop removed by a script leaves the particles of effects
-  started on it running (all but her marker's). The original ends them.
+- Corrected since: a prop removed by a script left the particles of effects
+  started on it running (all but her marker's). See
+  [effects-on-removed-objects.md](effects-on-removed-objects.md).
 
 ## Limits
 

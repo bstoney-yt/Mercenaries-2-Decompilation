@@ -42,7 +42,8 @@ const CARGO_KG: f32 = 50.0;
 #[derive(Clone, Copy, Debug)]
 struct Riding {
     /// The vehicle, by its index among the scene's (which stays when it
-    /// is placed afresh).
+    /// is placed afresh); `usize::MAX` once another vehicle has that slot
+    /// ([`Props::forget_vehicle`]).
     vehicle: usize,
     /// Its body in the physics world.
     piece: DebrisId,
@@ -1314,6 +1315,32 @@ impl Props {
         }
     }
 
+    /// Tests: `entity` shown at `at` as one of `template`, whose model
+    /// starts `effect` at its origin on entering `state`.
+    #[cfg(test)]
+    pub(crate) fn show_effect_for_test(
+        &mut self,
+        entity: u32,
+        at: Vec3,
+        template: u32,
+        (state, effect): (u32, u32),
+    ) {
+        self.show_for_test(entity, at);
+        let Some(p) = self.shown.get_mut(&entity) else {
+            return;
+        };
+        p.template = template;
+        if let Some(Some(m)) = self.models.get_mut(&p.model) {
+            m.gpu.state_fx = vec![m2_engine::StateFx {
+                part: 0,
+                state,
+                effect,
+                at: Some(Vec3::ZERO),
+            }]
+            .into();
+        }
+    }
+
     /// Tests: `entity` taken down and put up again as it was placed, as
     /// its layer read afresh does ([`hide`](Self::hide),
     /// [`show`](Self::show)).
@@ -1568,6 +1595,43 @@ impl Props {
                 physics.move_debris(r.piece, moved * at);
             }
         }
+    }
+
+    /// Forgets the vehicle that was in slot `i` of the scene's: another has
+    /// it now ([`crate::scene::Scene::reused_since`]). Goods it left keep
+    /// their bodies where they lie, off any vehicle, as those fallen off
+    /// do; its rotor pushes the plants no more.
+    pub fn forget_vehicle(&mut self, i: usize) {
+        for r in self.cargo.values_mut().filter(|r| r.vehicle == i) {
+            (r.vehicle, r.aboard) = (usize::MAX, false);
+        }
+        self.bumping.retain(|b| b.0 != i);
+        if let Some(id) = self.rotor_pushes.remove(&i).and_then(|p| p.id) {
+            self.foliage.remove(id);
+        }
+    }
+
+    /// Tests: `entity`, shown at `at`, rides on vehicle `vehicle` as a box
+    /// 1 m across.
+    #[cfg(test)]
+    pub(crate) fn ride_for_test(
+        &mut self,
+        physics: &mut Physics,
+        entity: u32,
+        vehicle: usize,
+        at: Vec3,
+    ) {
+        let half = Vec3::splat(0.5);
+        let piece = m2_engine::LoosePiece::block(None, Vec3::ZERO, half, 50.0);
+        self.show_for_test(entity, at);
+        let riding = Riding {
+            vehicle,
+            piece: physics.add_cargo(&piece, Mat4::from_translation(at)),
+            bounds: (-half, half),
+            aboard: true,
+            loaded: None,
+        };
+        self.cargo.insert(entity, riding);
     }
 
     /// Whether anything is still aboard vehicle `index`.
@@ -4232,10 +4296,10 @@ impl Props {
     /// state's own nodes shown and hidden, [`m2_engine::ModelParts::hidden_in_states`]),
     /// the parts with nothing of their own left shown are down, and its
     /// collision is rebuilt once for the rest. Returns the effects the
-    /// states a message entered start (as [`state_effects`](Self::state_effects));
+    /// states a message entered start, by prop (as [`state_effects`](Self::state_effects));
     /// those of states due later come with
     /// [`take_part_changes`](Self::take_part_changes).
-    pub fn apply_states(&mut self, physics: &mut Physics) -> Vec<(u32, Vec3)> {
+    pub fn apply_states(&mut self, physics: &mut Physics) -> Vec<(u32, Vec<(u32, Vec3)>)> {
         self.steps += 1;
         let now = self.steps;
         let (ready, wait): (Vec<_>, Vec<_>) = std::mem::take(&mut self.due_states)
@@ -4309,7 +4373,7 @@ impl Props {
         }
         self.send_off(physics);
         fx.into_iter()
-            .flat_map(|(e, part, state, _)| self.part_effects(e, part, state))
+            .map(|(e, part, state, _)| (e, self.part_effects(e, part, state)))
             .collect()
     }
 

@@ -1923,6 +1923,14 @@ pub const fn prop_owner(guid: u32) -> u64 {
     (2 << 40) | guid as u64
 }
 
+/// The owner key of prop `guid` for an effect its model's state started
+/// ([`Combat::state_shows`]): it goes with the prop as one on
+/// [`prop_owner`] does, but stays where it was started (the port's own: in
+/// the 360 it follows the prop too, 0x8222FA68).
+pub const fn prop_state_owner(guid: u32) -> u64 {
+    (3 << 40) | guid as u64
+}
+
 /// The owner key of vehicle `i` (index into the scene's vehicles), for
 /// [`GameFx::owner`].
 pub const fn vehicle_owner(i: usize) -> u64 {
@@ -3173,6 +3181,9 @@ pub struct Combat {
     /// switch (Tab, the wheel) as the game's tank controls do
     /// (`Switch_Primary`).
     pub vehicle_gun: usize,
+    /// Whether her ammunition is endless (the infinite ammo cheat), so that
+    /// a vehicle's empty weapon reloads at her next pull (0x8227F600).
+    pub endless_ammo: bool,
     ripple: usize,
     /// Rounds launched from vehicles' mounts so far ([`Look::id`]).
     mount_launches: u32,
@@ -3693,6 +3704,7 @@ impl Default for Combat {
             lock: None,
             seat: 0,
             vehicle_gun: 0,
+            endless_ammo: false,
             ripple: 0,
             mount_launches: 0,
             crews: std::collections::HashMap::new(),
@@ -5146,22 +5158,38 @@ impl Combat {
             .iter()
             .any(|s| s.eq_ignore_ascii_case(name));
         if smoke {
-            self.state_shows(vec![(m2_assets::name_hash(name), at)]);
+            self.state_shows(None, vec![(m2_assets::name_hash(name), at)]);
         }
         smoke
     }
 
-    /// Shows `shows`, what a model's part state starts (effect template
-    /// name hash, where: [`crate::props::Props::state_effects`]), each
-    /// running as long as its template says.
-    pub fn state_shows(&mut self, shows: Vec<(u32, Vec3)>) {
+    /// Object `guid` is taken out of the world: the effects started on it,
+    /// by a script or by its model's states, that are still to be set off
+    /// are not, and the fires of those set off go. (Their particles:
+    /// [`crate::particles::ParticleDraw::object_gone`].)
+    pub fn object_gone(&mut self, guid: u32) {
+        for owner in [prop_owner(guid), prop_state_owner(guid)] {
+            self.game_fx
+                .retain(|fx| fx.owner.is_none_or(|(o, _, _)| o != owner));
+            self.ignitors.stop(owner, None);
+        }
+    }
+
+    /// Shows `shows`, what a part state of prop `on`'s model starts (effect
+    /// template name hash, where: [`crate::props::Props::state_effects`]),
+    /// each running as long as its template says, or until the prop is
+    /// taken away. From the 360 code: a state's `StartEmitter` (0x8222FA30)
+    /// is the scripts' (0x8222FA68), linking the effect to the object.
+    /// `None`: on nothing the scripts can take away.
+    pub fn state_shows(&mut self, on: Option<u32>, shows: Vec<(u32, Vec3)>) {
+        let owner = on.map(|e| (prop_state_owner(e), Vec3::ZERO, Quat::IDENTITY));
         for (effect, at) in shows {
             self.game_fx.push(GameFx {
                 template: FxTemplate::Hash(effect),
                 at,
                 hold: None,
                 turn: None,
-                owner: None,
+                owner,
                 surface: None,
             });
         }
@@ -7967,8 +7995,14 @@ impl Combat {
             .cloned()?;
         let gap = m.weapon.gap();
         // Her shot takes a round from its clip, and an empty clip fires
-        // nothing ([`crate::scene::ParkedVehicle::take_round`]).
-        if goal.is_none() && !f.vehicles.get_mut(i)?.take_round(&m.weapon) {
+        // nothing ([`crate::scene::ParkedVehicle::take_round`]). With
+        // endless ammunition that pull reloads it, and it may fire in the
+        // next frame (0x8242E7A0, 0x82285548: no wait of its own).
+        if goal.is_none() && !f.vehicles.get_mut(i)?.take_round(&m) {
+            if self.endless_ammo {
+                f.vehicles.get_mut(i)?.reload_mount(&m);
+                return Some(0.0);
+            }
             return Some(gap);
         }
         let v = f.vehicles.get(i)?;
@@ -9257,6 +9291,60 @@ impl Combat {
     /// later): for `--wreck-blast-check`.
     pub fn wreck_now(&mut self, i: usize) {
         self.wreck_due = Some(i);
+    }
+
+    /// Forgets the vehicle that was in slot `i` of the scene's: another
+    /// has it now ([`crate::scene::Scene::reused_since`]).
+    pub fn forget_vehicle(&mut self, i: usize) {
+        self.wrecks.retain(|w| w.0 != i);
+        self.wreck_due = self.wreck_due.filter(|&w| w != i);
+        self.turret_motion.remove(&i);
+        self.rider_spots.retain(|s| s.vehicle != i);
+        self.rider_kills.retain(|k| k.0 != i);
+        // Its guns': their foe, lock, wire, clip, waits and cone.
+        self.crews.retain(|k, _| k.0 != i);
+        self.wires.retain(|k, _| k.0 != i);
+        self.pilot_guns.retain(|k, _| k.0 != i);
+        self.mount_blooms.retain(|k, _| k.0 != i);
+        // The fires that rode on it.
+        let on = vehicle_owner(i);
+        (self.ignitors.areas).retain(|a| a.owner.is_none_or(|o| o.0 != on));
+    }
+
+    /// Gives the vehicle in slot `i` a gunner settled on her, and one of
+    /// everything else kept of a vehicle's guns, riders and fires.
+    #[cfg(test)]
+    pub fn settle_crew_for_test(&mut self, i: usize) {
+        let gun = self.crews.entry((i, 0)).or_default();
+        gun.slot.who = Some(crate::npc::HER);
+        gun.at = Some(Vec3::ZERO);
+        self.wires.insert((i, 0), Default::default());
+        self.pilot_guns.insert((i, 0), Default::default());
+        self.mount_blooms.insert((i, 0, 0), Default::default());
+        self.ignitors.areas.push(m2_engine::fire::FireArea {
+            template: 1,
+            at: Vec3::ZERO,
+            ignitor: m2_engine::fire::Ignitor {
+                radius: 1.0,
+                least: 0.0,
+                most: 0.0,
+            },
+            left: None,
+            held: None,
+            owner: Some((vehicle_owner(i), Vec3::ZERO)),
+            from: None,
+        });
+    }
+
+    /// How much of [`settle_crew_for_test`](Self::settle_crew_for_test)'s
+    /// is kept, all told.
+    #[cfg(test)]
+    pub fn gun_states_for_test(&self) -> usize {
+        self.crews.len()
+            + self.wires.len()
+            + self.pilot_guns.len()
+            + self.mount_blooms.len()
+            + self.ignitors.areas.len()
     }
 
     /// The blasts vehicles' part states set off: each effect a state
@@ -15344,7 +15432,6 @@ pub(crate) mod tests {
             gap: 1.0,
         });
         assert!(!spec.cannon(), "its driver's gun is a mounted one");
-        let guns: Vec<_> = spec.armed.iter().map(|m| m.weapon.clone()).collect();
         let id = physics.add_vehicle(&spec, Vec3::new(0.0, 0.1, 0.0), 0.0);
         physics.step(dt);
         let mut vehicles = vec![ParkedVehicle {
@@ -15394,7 +15481,7 @@ pub(crate) mod tests {
             };
             let t = crate::game::trigger_allowed(field.player, false, false, pulled);
             combat.step(&mut field, t, dt);
-            let left = |g: usize| vehicles[0].rounds_of(&guns[g]);
+            let left = |g: usize| vehicles[0].rounds_of(&vehicles[0].spec.armed[g]);
             (left(0), left(1), combat.bombs_dropped)
         };
         let fire = Trigger {
@@ -15424,7 +15511,7 @@ pub(crate) mod tests {
         let driver = m2_assets::name_hash("seat_driver");
         let mut spec = crate::npc::tests::tank(VehicleTuning::default());
         // Its driver's seat mounts nothing; the gunner's a 3-round gun and
-        // an endless launcher.
+        // a 5-round launcher.
         spec.armed = vec![
             mounted(gunner, 0, gun(1, 3, false)),
             mounted(gunner, 1, gun(2, 5, true)),
@@ -15455,8 +15542,8 @@ pub(crate) mod tests {
             gone: false,
         };
         assert_eq!(armed_seats(&v), vec![driver, gunner]);
-        let mg = v.spec.armed[0].weapon.clone();
-        let launcher = v.spec.armed[1].weapon.clone();
+        let mg = v.spec.armed[0].clone();
+        let launcher = v.spec.armed[1].clone();
         // The HUD counts her seat's gun of the switch's choice, else its
         // first; the driver's seat here has none.
         assert_eq!(
@@ -15467,7 +15554,7 @@ pub(crate) mod tests {
             v.seat_rounds(1, 7).map(|(w, n)| (w.template, n)),
             Some((1, 3))
         );
-        assert_eq!(v.seat_rounds(1, 1), None);
+        assert_eq!(v.seat_rounds(1, 1).map(|(_, n)| n), Some(5));
         assert_eq!(v.seat_rounds(0, 0), None);
         // The switch picks the second gun of a seat with two, and leaves a
         // seat with one on it; a tank's driver has both.
@@ -15485,13 +15572,14 @@ pub(crate) mod tests {
         // beside the cannon: one clip, whichever seat fires it.
         assert_eq!(v.machine_gun().map(|(w, n)| (w.template, n)), Some((1, 0)));
         assert_eq!(v.mg_fired, 3);
-        // The launcher's rounds aren't counted: it always fires.
-        assert!((0..10).all(|_| v.take_round(&launcher)));
-        assert_eq!(v.rounds_of(&launcher), None);
+        // The launcher runs dry as the gun does.
+        assert!((0..5).all(|_| v.take_round(&launcher)));
+        assert!(!v.take_round(&launcher));
+        assert_eq!(v.rounds_of(&launcher), Some(0));
         // A second gun of the gunner's keeps its own count, and an
         // ammunition pickup fills it with the rest.
         v.spec.armed.push(mounted(gunner, 2, gun(3, 2, false)));
-        let second = v.spec.armed[2].weapon.clone();
+        let second = v.spec.armed[2].clone();
         assert!((0..2).all(|_| v.take_round(&second)));
         assert!(!v.take_round(&second));
         assert_eq!(v.mg_fired, 3);
@@ -15500,7 +15588,88 @@ pub(crate) mod tests {
         assert_eq!(v.fired, 0);
         assert_eq!(v.rounds_of(&mg), Some(3));
         assert_eq!(v.rounds_of(&second), Some(2));
+        assert_eq!(v.rounds_of(&launcher), Some(5));
         assert!(v.take_round(&second));
+        // The same weapon on hardpoints of its own is another object, with
+        // a clip of its own.
+        let mut other = second.clone();
+        other.nodes = vec![Some(1)];
+        assert_eq!(v.rounds_of(&second), Some(1));
+        assert_eq!(v.rounds_of(&other), Some(2));
+    }
+
+    /// Rockets her two pods of 8 (one a second) launch in 20 s of holding
+    /// the trigger, stepped at 1/30 s, and how many are then left.
+    fn rockets_launched(
+        vehicles: &mut [ParkedVehicle],
+        physics: &mut Physics,
+        endless_ammo: bool,
+    ) -> (u32, Option<u32>) {
+        let mut player = Player::new(0.0, 60.0, 0.0, None);
+        player.driving = Some(0);
+        player.seated = true;
+        let mut people = People::default();
+        let arsenal = Arsenal::default();
+        let mut combat = Combat {
+            vehicle_gun: 1,
+            endless_ammo,
+            ..Combat::default()
+        };
+        let fire = Trigger {
+            fire: true,
+            ..Trigger::default()
+        };
+        for _ in 0..600 {
+            let mut field = Field {
+                physics: &mut *physics,
+                player: &mut player,
+                people: &mut people,
+                vehicles: &mut *vehicles,
+                arsenal: &arsenal,
+                explosives: &mut [],
+            };
+            combat.step(&mut field, fire, 1.0 / 30.0);
+            // Out of the way before they burst.
+            combat.projectiles.clear();
+        }
+        let left = vehicles[0].seat_rounds(0, 1).map(|(_, n)| n);
+        (combat.mount_launches, left)
+    }
+
+    // Each pod is a weapon with a clip of its own and no spare
+    // (0x823F8D90); a shot takes a round and an empty one fires nothing
+    // (0x82283A10, 0x822836A8), until the vehicle takes ammunition, which
+    // fills every pod (0x82290430, 0x82285AF8).
+    #[test]
+    fn a_helicopters_pods_hold_a_clip_each_and_stay_empty_until_rearmed() {
+        let mut physics = ground();
+        let mut heli = gunship(0.0);
+        heli.id = Some(physics.add_vehicle(&heli.spec, Vec3::Y * 60.0, 0.0));
+        let mut vehicles = [heli];
+        assert_eq!(vehicles[0].seat_rounds(0, 1).map(|(_, n)| n), Some(16));
+        let fired = rockets_launched(&mut vehicles, &mut physics, false);
+        assert_eq!(fired, (16, Some(0)));
+        let fired = rockets_launched(&mut vehicles, &mut physics, false);
+        assert_eq!(fired, (0, Some(0)), "no reload of its own");
+        vehicles[0].rearm();
+        let fired = rockets_launched(&mut vehicles, &mut physics, false);
+        assert_eq!(fired, (16, Some(0)));
+    }
+
+    // With endless ammunition the pull on an empty launcher reloads every
+    // pod at once (0x8227F600, 0x822853F8): the rate never breaks.
+    #[test]
+    fn endless_ammunition_reloads_a_vehicles_launcher_at_the_next_pull() {
+        let mut physics = ground();
+        let mut heli = gunship(0.0);
+        heli.id = Some(physics.add_vehicle(&heli.spec, Vec3::Y * 60.0, 0.0));
+        let mut vehicles = [heli];
+        let (fired, left) = rockets_launched(&mut vehicles, &mut physics, true);
+        assert!(
+            (19..=20).contains(&fired),
+            "{fired} in 20 s at one a second"
+        );
+        assert_eq!(left, Some(32 - fired));
     }
 
     /// An attack helicopter as her play had one (2026-12-24): a turret
