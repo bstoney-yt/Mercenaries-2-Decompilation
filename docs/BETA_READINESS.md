@@ -98,9 +98,9 @@ reproducibility and end-to-end play, not feature count.**
   median 25 fps at 2560x1440 with frequent frames over 50 ms [measured from
   its log]. That is not a controlled benchmark; a 1080p benchmark on a fixed
   route comes first (R16, T12).
-- **On 2026-10-26 only Windows x64 was built and tested automatically.**
-  Since 2026-12-22 CI lints and tests Linux too (`152103c4`,
-  `.github/workflows/ci.yml`). Published downloads are still for Windows
+- **On 2026-10-26 CI was set up for Windows only (x64 and i686)**
+  (`.github/workflows/ci.yml` at `de7ea9d`). Since 2026-12-22 it lints and
+  tests Linux too (`152103c4`). Published downloads are still for Windows
   only: there is no Linux download yet (`.github/workflows/release.yml`).
   1.0 is for both, tested equally (R4). Android has a build script but no
   CI.

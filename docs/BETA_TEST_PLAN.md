@@ -441,9 +441,11 @@ Linux, a copy of the installed game's folder):
 1. Download the release archive the way a tester would and unzip it into a
    new folder.
 2. Launch with no arguments. Pass: the install is found without
-   `--install`, the front end appears. On Linux the game folder is not
-   found by itself today ([launcher.md](launcher.md#linux)): give it in the
-   launcher's Options, and record that.
+   `--install`, the front end appears. This is the same on Linux, where the
+   game folder is not found by itself today
+   ([launcher.md](launcher.md#linux)): until it is, record this step, and so
+   E13 on Linux, as a fail (or waived in writing). Then start the game with
+   `--install <install>` for the steps below.
 3. Configuration: change two options (resolution, volume), quit, relaunch.
    Pass: both kept; the settings file is written beside the exe (or where
    the README says).
