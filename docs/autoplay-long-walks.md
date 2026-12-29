@@ -31,9 +31,11 @@ All in `crates/m2-alpha/src/autoplay.rs`.
   distance the other goals use). It gives the nearest empty vehicle within
   150 m and within half the way to the goal (`RIDE_SHARE`). She walks to its
   door and presses the use key, as before for other goals.
-- She gets out within 15 m of an outpost's flag (as before) and within 40 m of
-  a person (as before), now also where the person is not there yet, or where
-  she has driven as near as it goes and they are high above.
+- She gets out within 15 m of an outpost's flag and within 40 m of a person, now
+  measured across the ground: by the straight distance she would sit below a
+  flag or a person high above for good. Where the person is not there yet she
+  gets out too, and keeps to that until she is out, also if she rolls on past.
+- A thing to blow up is left to the straight distance, as before.
 - A vehicle she got out of for want of headway is not taken again for these
   goals, or she would get in and out of it by turns.
 - Boats, helicopters, crewed or wrecked vehicles, ones in the water, with goods
@@ -41,8 +43,12 @@ All in `crates/m2-alpha/src/autoplay.rs`.
 
 Goals that already looked for a vehicle keep their own rule (`ride_near`).
 
-The tests are `a_far_outpost_is_driven_to_in_an_empty_vehicle_by_her` and
-`a_far_person_to_shoot_is_driven_to_and_got_out_by`.
+The tests are `a_far_outpost_is_driven_to_in_an_empty_vehicle_by_her`,
+`a_far_person_to_shoot_is_driven_to_and_got_out_by`,
+`by_a_high_place_with_nobody_there_she_gets_out_once`,
+`below_a_high_target_she_gets_out_for_a_person_only`,
+`only_a_person_to_shoot_is_waited_for_on_foot` and a case in
+`she_gets_out_of_her_vehicle_by_an_outposts_flag`.
 
 ## Not changed
 
