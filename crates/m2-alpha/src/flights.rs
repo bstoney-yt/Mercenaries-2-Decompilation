@@ -505,13 +505,35 @@ impl Pickup {
     }
 }
 
-/// A load let go: the pilot whose delivery it was and where (for the
-/// scripts), and the vehicles put down in play there.
+/// A load let go, or a landing over: the pilot whose delivery it was and
+/// where (for the scripts), and the vehicles put down in play there.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Release {
     pub pilot: u32,
     pub to: Vec3,
     pub dropped: Vec<u32>,
+    /// False for a landing whose search found no spot.
+    pub done: bool,
+}
+
+impl Release {
+    /// Tells the scripts: what was done is an arrival, a landing with no
+    /// spot a failed goal.
+    ///
+    /// From the 360 code: `TaskHeliLand_Think` (0x822AF3D8) ends as
+    /// failed (4) once its search has failed (state 6, 0x822CDB60),
+    /// without a second search, and a failed goal's callback gets 0
+    /// (0x822CF1A0). From the scripts: on 0 a soldier delivery's callback
+    /// (`MrxSoldierDelivery.AllOut`) puts up the denial message
+    /// `abortnodrop` and sends the helicopter home with its soldiers
+    /// aboard, giving nothing back; on anything else it has them get out.
+    pub fn tell(&self, mission: &mut m2_game::mission::Mission) {
+        if self.done {
+            mission.arrived(self.pilot, self.to.to_array());
+        } else {
+            mission.goal_ended(self.pilot, false);
+        }
+    }
 }
 
 /// The deliveries in flight, and the crates they brought.
@@ -1641,6 +1663,8 @@ impl Flights {
                         pilot: f.pilot,
                         to: f.to,
                         dropped: Vec::new(),
+                        // Out of time (invented) is still told as done.
+                        done: how != Landing::Failed,
                     });
                 }
                 if f.released && f.home.is_some() {
@@ -1790,6 +1814,7 @@ impl Flights {
                         pilot: f.pilot,
                         to: f.to,
                         dropped: Vec::new(),
+                        done: true,
                     });
                 }
                 stick
@@ -1975,6 +2000,7 @@ impl Flights {
                             pilot: f.pilot,
                             to: f.to,
                             dropped: Vec::new(),
+                            done: true,
                         });
                     }
                     if f.clock >= HOVER + LINGER && (!f.lands || f.home.is_some()) {
@@ -2720,6 +2746,7 @@ pub(crate) mod tests {
             pilot: 2,
             to,
             dropped: Vec::new(),
+            done: true,
         }];
         flights.let_go(&mut releases, &mut physics, &mut []);
         assert_eq!(releases[0].dropped, vec![3]);
@@ -2921,6 +2948,68 @@ pub(crate) mod tests {
             flights.step(dt, &mut physics, &mut [], Vec3::ZERO);
         }
         assert!(!flights.flying(2));
+    }
+
+    /// A helicopter with six aboard is sent to land 80 m off, the ground
+    /// all round its point sloping at `slope` radians, flown by its AI
+    /// pilot; the scripts' callback has the six out unless it hears 0, as
+    /// `MrxSoldierDelivery.AllOut` does. How often it ran, what it heard
+    /// and how many it had out.
+    fn soldiers_flown_onto(slope: f32) -> (i64, i64, i64) {
+        const DT: f32 = 1.0 / 60.0;
+        let to = Vec3::new(0.0, 0.0, 80.0);
+        let mut physics = Physics::new();
+        physics.add_static(
+            StaticKey::Cell(1),
+            // Thin: a search's ray starting inside it would read level.
+            &CollisionShape::cuboid(Vec3::new(400.0, 0.1, 400.0)),
+            to - Quat::from_rotation_x(slope) * Vec3::Y * 0.1,
+            Quat::from_rotation_x(slope),
+        );
+        physics.step(DT);
+        let mut spec = crate::npc::tests::tank(Default::default());
+        spec.kind = m2_engine::vehicle::HELICOPTER.to_owned();
+        spec.wheels.clear();
+        spec.mass = 1500.0;
+        spec.tuning.flight = Some(m2_engine::tuning::FlightTuning::DEFAULT);
+        spec.tuning.flight_ai = spec.tuning.flight;
+        let mut flights = Flights::default();
+        flights.specs.insert(1, spec);
+        let copter = Copter {
+            model: Some(1),
+            ..COPTER
+        };
+        flights.start(copter, Vec::new(), Vec3::new(0.0, 100.0, 0.0), to);
+        flights.land(COPTER.pilot);
+
+        let data = m2_game::mission::GameData::default();
+        let mut mission = m2_game::mission::Mission::new(data, "Mattias", [0.0; 3]).unwrap();
+        mission.fly_deliveries();
+        let order = r#"runs, heard, out = 0, -1, 0
+            Ai.Goal({ AIGuid = 2, Goal = "HeliLand", Location = { 0, 0, 80 },
+                Callback = function(aboard, who, how)
+                    runs, heard = runs + 1, how
+                    if how ~= 0 then out = aboard end
+                end,
+                CallbackData = { 6 } })"#;
+        mission.run(order, "a soldier delivery").unwrap();
+        for _ in 0..100 * 60 {
+            for r in flights.step(DT, &mut physics, &mut [], Vec3::ZERO) {
+                r.tell(&mut mission);
+            }
+            physics.step(DT);
+        }
+        let of = |name: &str| mission.lua().globals().get(name).unwrap();
+        (of("runs"), of("heard"), of("out"))
+    }
+
+    // AllCon050 (night of 2026-12-28): a soldier delivery's helicopter found
+    // no landing spot, the scripts were told it had landed, and all six got
+    // out 36 m up.
+    #[test]
+    fn a_landing_with_no_spot_fails_and_its_soldiers_stay_aboard() {
+        assert_eq!(soldiers_flown_onto(0.0), (1, 1, 6), "on the level");
+        assert_eq!(soldiers_flown_onto(0.8), (1, 0, 0), "on a steep slope");
     }
 
     // `MaintainRotorSpeed` reaches the flight by its pilot or by its
