@@ -488,6 +488,7 @@ fn thread(stat: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicU64;
 
     fn heard() -> (Say, Arc<Mutex<Vec<String>>>) {
         let lines: Arc<Mutex<Vec<String>>> = Arc::default();
@@ -540,45 +541,68 @@ mod tests {
         assert!(said[2].contains("GIVEN UP at \"the renderer\""), "{said:?}");
     }
 
+    /// A clock that stands still but for the test, and counts how often it
+    /// is read.
+    #[derive(Clone, Default)]
+    struct TestClock {
+        seconds: Arc<AtomicU64>,
+        looks: Arc<AtomicU64>,
+    }
+
+    impl TestClock {
+        fn clock(&self) -> Clock {
+            let (mine, base) = (self.clone(), Instant::now());
+            Arc::new(move || {
+                let now = base + Duration::from_secs(mine.seconds.load(Ordering::SeqCst));
+                mine.looks.fetch_add(1, Ordering::SeqCst);
+                now
+            })
+        }
+
+        fn pass(&self, seconds: u64) {
+            self.seconds.fetch_add(seconds, Ordering::SeqCst);
+        }
+
+        /// Waits until the limit has looked at the time as it is now, and
+        /// gone on. The 60 s only bound a hang.
+        fn looked_at(&self, ended: &Receiver<()>, step: &str) {
+            let from = self.looks.load(Ordering::SeqCst);
+            let until = Instant::now() + Duration::from_secs(60);
+            while self.looks.load(Ordering::SeqCst) < from + 2 {
+                assert!(ended.try_recv().is_err(), "ended in {step}");
+                assert!(Instant::now() < until, "the limit stopped looking");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+    }
+
+    /// As [`limited`], by `time`.
+    fn limited_by(time: &TestClock, say: Say, after: Duration) -> (Unload, Receiver<()>) {
+        let long = Duration::from_secs(600);
+        let (ends, ended) = channel();
+        let end: End = Box::new(move || ends.send(()).unwrap());
+        let limit = Some((after, end));
+        let u = Unload::start_by(time.clock(), "the first", say, long, long, limit);
+        (u, ended)
+    }
+
     /// The limit is a step's, not the quit's: three steps of 9 s each, by a
     /// clock of the test's own, stay under a limit of 10 s, and the third
     /// ends the program only once it has taken 10 s itself.
     #[test]
     fn a_slow_quit_whose_steps_each_end_in_time_is_not_ended() {
-        use std::sync::atomic::AtomicU64;
         let (say, lines) = heard();
-        let seconds = Arc::new(AtomicU64::new(0));
-        let looks = Arc::new(AtomicU64::new(0));
-        let (time, looked, base) = (seconds.clone(), looks.clone(), Instant::now());
-        let clock: Clock = Arc::new(move || {
-            let now = base + Duration::from_secs(time.load(Ordering::SeqCst));
-            looked.fetch_add(1, Ordering::SeqCst);
-            now
-        });
-        let (ends, ended) = channel();
-        let end: End = Box::new(move || ends.send(()).unwrap());
-        let long = Duration::from_secs(600);
-        let limit = Some((Duration::from_secs(10), end));
-        let u = Unload::start_by(clock, "the first", say, long, long, limit);
-        // The limit has looked at the time as it is now, and gone on.
-        let looked_at = |step: &str| {
-            let from = looks.load(Ordering::SeqCst);
-            let until = Instant::now() + Duration::from_secs(60);
-            while looks.load(Ordering::SeqCst) < from + 2 {
-                assert!(ended.try_recv().is_err(), "ended in {step}");
-                assert!(Instant::now() < until, "the limit stopped looking");
-                std::thread::sleep(Duration::from_millis(2));
-            }
-        };
+        let time = TestClock::default();
+        let (u, ended) = limited_by(&time, say, Duration::from_secs(10));
         for next in ["the second", "the third"] {
-            seconds.fetch_add(9, Ordering::SeqCst);
-            looked_at("a step of 9 s");
+            time.pass(9);
+            time.looked_at(&ended, "a step of 9 s");
             u.step(next);
-            looked_at(next);
+            time.looked_at(&ended, next);
         }
-        seconds.fetch_add(9, Ordering::SeqCst);
-        looked_at("the third, 9 s in");
-        seconds.fetch_add(1, Ordering::SeqCst);
+        time.pass(9);
+        time.looked_at(&ended, "the third, 9 s in");
+        time.pass(1);
         assert_eq!(ended.recv_timeout(Duration::from_secs(60)), Ok(()));
         let said = lines.lock().unwrap();
         let last = said.last().unwrap();
@@ -635,14 +659,18 @@ mod tests {
         assert_eq!(ended.recv_timeout(limit), Ok(()));
     }
 
+    /// Done 9 s into a limit of 10 s, by a clock of the test's own: however
+    /// slow the machine, the quit is in time.
     #[test]
     fn a_quit_done_in_time_ends_nothing() {
-        let after = Duration::from_millis(200);
-        let (u, ended) = limited(heard().0, after);
+        let time = TestClock::default();
+        let (u, ended) = limited_by(&time, heard().0, Duration::from_secs(10));
+        time.pass(9);
+        time.looked_at(&ended, "a quit in time");
         u.finish();
         // The limit's thread went, and what would have ended it with it.
         let gone = Err(RecvTimeoutError::Disconnected);
-        assert_eq!(ended.recv_timeout(Duration::from_secs(20)), gone);
+        assert_eq!(ended.recv_timeout(Duration::from_secs(60)), gone);
     }
 
     #[test]
