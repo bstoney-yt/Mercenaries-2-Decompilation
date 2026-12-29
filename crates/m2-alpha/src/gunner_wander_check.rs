@@ -159,3 +159,24 @@ fn spread(mut spec: VehicleSpec, seat: usize, yaw: f32) -> (usize, f32) {
         .fold(0.0, f32::max);
     (ways.len(), widest.to_degrees())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // The check's own scene, with a stand-in for the game's truck.
+    #[test]
+    fn a_crewed_trucks_rounds_go_wide_and_wider_at_her_back() {
+        let mut spec = crate::combat::tests::gunship(0.0).spec;
+        spec.kind = "car".into();
+        spec.tuning.gun = None;
+        spec.armed.remove(0);
+        spec.armed[0].priority = 0;
+        spec.armed[0].seat = m2_assets::name_hash("seat_gunner");
+        spec.armed[0].weapon.feel.scatter = [5.0; 7];
+        let (facing, front) = spread(spec.clone(), SEAT, std::f32::consts::PI);
+        let (behind, back) = spread(spec, SEAT, 0.0);
+        assert!(facing >= ROUNDS && behind >= ROUNDS, "{facing} {behind}");
+        assert!(front > LEAST && back > front * 2.0, "{front} {back}");
+    }
+}
