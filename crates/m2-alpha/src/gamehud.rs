@@ -2407,6 +2407,8 @@ fn contract_in_pda(lua: &Lua, objectives: &[(String, String)]) -> mlua::Result<(
 /// the control holder.
 fn pda_probe(lua: &Lua) -> String {
     const PROBE: &str = r#"
+        -- Lua's own: the scripts' `tostring` lists a table.
+        local tostring = _tostring or tostring
         local out = {}
         local function scalars(prefix, t)
             for k, v in pairs(t) do
@@ -3014,6 +3016,7 @@ impl Thread {
             let calls: String = lua
                 .load(
                     r#"if debug and debug.sethook then debug.sethook() end
+                    local tostring = _tostring or tostring
                     local pda = rawget(_G, "MrxGuiPda")
                     local env = type(pda) == "table" and type(pda.Open) == "function"
                         and getfenv(pda.Open)

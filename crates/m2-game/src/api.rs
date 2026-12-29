@@ -364,8 +364,9 @@ pub struct Object {
     /// screen.
     pub hidden: bool,
     /// Fuel for the player's support (`Player.GetFuel`), in the units of
-    /// `Player.GetFuelCapacity`.
-    pub fuel: f32,
+    /// `Player.GetFuelCapacity` ([`crate::money`]). What she starts with
+    /// is invented.
+    pub fuel: i32,
     /// The faction it belongs to (`Ai.GetFactionGuid`): the name hash of
     /// the faction's template (`"VZ"`), as the HUD's faction guids are.
     pub faction: Option<u32>,
@@ -473,7 +474,7 @@ impl Object {
 
     pub fn new(name: &str, position: [f32; 3]) -> Self {
         Self {
-            fuel: 100.0,
+            fuel: 100,
             name: name.to_owned(),
             position: position.into(),
             health: 100.0,
@@ -751,8 +752,8 @@ pub enum Command {
         record: Box<crate::spawner_tweak::SpawnerRecord>,
     },
     /// The player's fuel goes up by this (`Player.AddFuel`: a fuel
-    /// pickup's script), up to the tanks' capacity.
-    AddFuel(f32),
+    /// pickup's script).
+    AddFuel(i32),
     /// The soldiers of faction `faction` (its template's name: `OC`,
     /// `Allied`) pursue the player for `seconds`, or until the scripts
     /// clear it (`None`: `Pg.LockPursuit`, a custom pursuit of -1 s).
@@ -1709,11 +1710,12 @@ pub struct ScriptWorld {
     /// ([crate::ported_sys]).
     pub sys: crate::ported_sys::SysState,
     /// The player's cash (`Player.GetCash`, `Player.SetCash`); the
-    /// scripts' `MrxPmc.AddCashQty` reads it, adds and clamps.
-    pub cash: f64,
+    /// scripts' `MrxPmc.AddCashQty` reads it, adds and clamps
+    /// ([`crate::money`]).
+    pub cash: i32,
     /// What the scripts set her fuel tanks to hold
     /// (`Player.SetFuelCapacity`), if they have.
-    pub fuel_capacity: Option<f32>,
+    pub fuel_capacity: Option<i32>,
     /// Layers the archives hold and which are loaded.
     pub layers: crate::layers::LayerState,
     /// The goals the scripts gave each AI ([`crate::goal_queue`]).
@@ -4263,6 +4265,7 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
     crate::pda_map::install(&lib, &add)?;
     crate::ported_sys::install(&lib, &add)?;
     crate::cash::install(&lib, &add)?;
+    crate::money::install(&lib, &add)?;
     crate::node_damage::install(&lib, &add)?;
 
     // A string's hash, as the scripts key tables by name (their recruits'
@@ -6015,55 +6018,6 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
     add(&player, "GetPlayerStart", |_, lua, _| {
         values([Value::String(lua.create_string("PlayerLocation_Start")?)])
     })?;
-    // The PMC's fuel tank: invented, the game's figure is not decoded.
-    add(&player, "GetCash", |w, _, _| {
-        values([Value::Number(w.cash)])
-    })?;
-    // Player.AddCash(amount): her cash goes up (or down) by a whole
-    // amount, and not below nothing. From the 360 code (8233F668): taking
-    // more than she has leaves her with none. `MrxPmc` pays back a
-    // client's reimbursement with it.
-    add(&player, "AddCash", |w, _, a| {
-        if let Some(amount) = num(a.first()) {
-            w.cash = (w.cash + f64::from(amount).trunc()).max(0.0);
-        }
-        values([])
-    })?;
-    add(&player, "SetCash", |w, _, a| {
-        if let Some(c) = num(a.first()) {
-            w.cash = f64::from(c);
-        }
-        values([])
-    })?;
-    // Until the scripts set it, the profile's default (from the 360 code:
-    // 300, `0x8239B028`; crate::profile).
-    add(&player, "GetFuelCapacity", |w, _, _| {
-        let default = crate::profile::ProfileOptions::default().fuel_capacity();
-        values([Value::Number(f64::from(
-            w.fuel_capacity.unwrap_or(default as f32),
-        ))])
-    })?;
-    add(&player, "SetFuelCapacity", |w, _, a| {
-        if let Some(c) = num(a.first()) {
-            w.fuel_capacity = Some(c);
-        }
-        values([])
-    })?;
-    // Player.AddFuel(amount): a fuel pickup's script (133dde94) adds its
-    // amount once it checked her tanks have room. From the 360 code
-    // (`lua_Player_AddFuel` 0x8233F828): the engine only adds to the
-    // player state's fuel, with no clamp and no look at the capacity
-    // (`SetFuelCapacity` 0x8233F908 only stores it); any limit is the
-    // scripts' own.
-    add(&player, "AddFuel", |w, _, a| {
-        if let Some(n) = num(a.first()) {
-            if let Some(o) = w.player.and_then(|p| w.objects.get_mut(&p)) {
-                o.fuel += n;
-            }
-            w.commands.push(Command::AddFuel(n));
-        }
-        values([])
-    })?;
     // The wardrobe (WifPmcInterior._CompleteChangeOutfit): the pick's
     // number, counted from 0, kept in the profile, then the character
     // dressed in the pick's model. The profile's number is what a player
@@ -6092,21 +6046,6 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
         w.grapple_enabled = !matches!(a.get(1), None | Some(Value::Nil | Value::Boolean(false)));
         // From the 360 code: true.
         values([Value::Boolean(true)])
-    })?;
-    add(&player, "GetFuel", |w, _, _| {
-        let fuel = w
-            .player
-            .and_then(|p| w.objects.get(&p))
-            .map_or(0.0, |o| o.fuel);
-        values([Value::Number(f64::from(fuel))])
-    })?;
-    add(&player, "SetFuel", |w, _, a| {
-        if let (Some(p), Some(f)) = (w.player, num(a.first()))
-            && let Some(o) = w.objects.get_mut(&p)
-        {
-            o.fuel = f;
-        }
-        values([])
     })?;
     // What the player controls: the vehicle she rides, else herself (the
     // hit arcs size a hit by its maximum health).
@@ -7667,6 +7606,7 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
     // force a new game (off).
     install_ported(&lib, &add)?;
     let sys = lib("Sys")?;
+    crate::to_string::install(lua, &sys)?;
     // The game shows its tutorial tips, unless the player turned them off.
     add(&sys, "TutorialsEnabled", |w, _, _| {
         values([Value::Boolean(!w.tutorials_off)])
@@ -8978,7 +8918,7 @@ mod tests {
         let (host, world) = setup();
         {
             let mut w = world.borrow_mut();
-            w.cash = 1000.0;
+            w.cash = 1000;
             w.insert(70, Object::new("Near", [10.0, 0.0, 0.0]));
             w.insert(71, Object::new("Far", [500.0, 0.0, 0.0]));
         }
@@ -9008,7 +8948,7 @@ mod tests {
         assert!(living && !wrong && !nobody);
         let mut w = world.borrow_mut();
         // 1000 + 250 (whole), then more taken than she has: none; + 40.
-        assert_eq!(w.cash, 40.0);
+        assert_eq!(w.cash, 40);
         assert_eq!(
             w.take_commands(),
             [Command::LivingWorld {
@@ -9021,7 +8961,7 @@ mod tests {
     #[test]
     fn gates_weapons_usable_vehicles_and_fuel_reach_the_game() {
         let (host, world) = setup();
-        world.borrow_mut().fuel_capacity = Some(50.0);
+        world.borrow_mut().fuel_capacity = Some(50);
         host.lua()
             .load(
                 "Object.CloseGate('_global_veh_jeep 0x0001')\n\
@@ -9043,12 +8983,12 @@ mod tests {
                     guid: 50,
                     on: false
                 },
-                Command::AddFuel(80.0),
+                Command::AddFuel(80),
             ]
         );
         // Added whole: the engine doesn't hold it to the tanks' capacity
         // (the 360's `Player.AddFuel`).
-        assert_eq!(w.objects[&1].fuel, 180.0);
+        assert_eq!(w.objects[&1].fuel, 180);
     }
 
     #[test]
