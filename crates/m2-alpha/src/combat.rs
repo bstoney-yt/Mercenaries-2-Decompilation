@@ -8471,6 +8471,16 @@ impl Combat {
             .collect()
     }
 
+    /// The seats of vehicle `i`, a `v`, whose crew's guns have just fired:
+    /// those between one round and the next (for `--crew-gun-check`).
+    pub(crate) fn crew_seats_firing(&self, i: usize, v: &ParkedVehicle) -> Vec<u32> {
+        let seats = armed_seats(v);
+        (self.crews.iter())
+            .filter(|((of, _), gun)| *of == i && gun.wait > 0.0)
+            .filter_map(|(&(_, seat), _)| seats.get(seat).copied())
+            .collect()
+    }
+
     /// The vehicles whose guns have a foe, each with where that foe is
     /// and whether it is a vehicle, its first seat's that has one.
     pub fn crew_foes(&self, driving: bool) -> Vec<(usize, Vec3, bool)> {
