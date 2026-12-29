@@ -1314,6 +1314,14 @@ pub struct Autoplay {
     /// down for (AllCon003's Chinese AA, "medium": 21 bunker busters
     /// turned down in 2400 s on her first try at it).
     no_strike: Vec<u32>,
+    /// The anti-air that turned her last refused call down and is still up
+    /// ([`crate::mission::MissionLink::anti_air`]); set by the game loop
+    /// while [`wants_anti_air`](Self::wants_anti_air).
+    pub anti_air: Vec<(u32, Vec3)>,
+    /// The marks a call was turned down for while other guns were up: those
+    /// guns first, then the call again (PmcCon003's bunker, which her own
+    /// C4 did not fell, near two ZU-23s). Invented, the bot's own order.
+    guns_first: Vec<u32>,
     /// The delivery she last got out at, and when: getting back into a
     /// vehicle while it still stands is a failed delivery, logged.
     pub delivery_exit: Option<(u32, f32)>,
@@ -2216,20 +2224,36 @@ impl Autoplay {
                 self.clock, p.template
             );
         }
-        // A call the scripts turned down: not again on what it was for.
+        self.guns_first
+            .retain(|g| marks.iter().any(|m| m.target == *g && m.alive));
+        // A call the scripts turned down: the guns that stop it first, or,
+        // where it was for such a gun or none is known, not again on that.
         if std::mem::take(&mut self.support_denied)
             && let Some(Goal::Blast { target, .. }) = &self.goal
             && !self.no_strike.contains(target)
         {
+            let own = !clears_first(&self.anti_air, marks, *target);
             eprintln!(
-                "autoplay {:.1} s: support turned down for {target:#x} (anti-air up): her own weapons from now on",
-                self.clock
+                "autoplay {:.1} s: support turned down for {target:#x} (anti-air up: {:x?}): {}",
+                self.clock,
+                self.anti_air.iter().map(|a| a.0).collect::<Vec<_>>(),
+                if own {
+                    "her own weapons from now on"
+                } else {
+                    "those first"
+                }
             );
-            self.no_strike.push(*target);
+            if own {
+                self.no_strike.push(*target);
+            } else if !self.guns_first.contains(target) {
+                self.guns_first.push(*target);
+            }
         }
         let striking = !rifle
             && matches!(&self.goal, Some(Goal::Blast { target, at })
                 if may_strike(&self.no_strike, *target)
+                    // Nor on a gun that would turn it down.
+                    && self.anti_air.iter().all(|a| a.0 != *target)
                     && ((sturdy(target) && !cannon) || (spent && !gun(at) && !cannon)))
             || matches!(self.goal, Some(Goal::Deliver(_)))
             // Her weapons put away by the scripts, or her goal held outside
@@ -3339,6 +3363,20 @@ impl Autoplay {
             return None;
         }
         if let Some(m) = pick {
+            // The guns that stop its strike first.
+            if self.guns_first.contains(&m.target)
+                && let Some((target, at)) = gun_to_clear(&self.anti_air, here, &self.goal, |t| {
+                    self.passed
+                        .iter()
+                        .any(|&(p, until)| p == t && self.clock < until)
+                })
+            {
+                let at = game.scene.props.centre(target).unwrap_or(at + Vec3::Y);
+                return Some((
+                    Goal::Blast { target, at },
+                    format!("blowing up the anti-air {target:#x} for {}", m.name),
+                ));
+            }
             // A vehicle to destroy is blown up, not its crew shot: the
             // crew aboard come into play under its guid (PmcCon003's
             // AMX30s: round 8 aimed at a tank's commander inside it,
@@ -5623,6 +5661,12 @@ impl Autoplay {
         }
     }
 
+    /// Whether she needs to know the anti-air up: a call was just turned
+    /// down, or one waits for guns to fall.
+    pub fn wants_anti_air(&self) -> bool {
+        self.support_denied || !self.guns_first.is_empty()
+    }
+
     /// Swimming, she can neither fire nor call in support (OilCon002
     /// round 3; AllCon003 on #631's check: 950 s treading water 58 m from
     /// its third AA gun, calling its bunker buster again and again): the
@@ -7796,6 +7840,34 @@ fn perch(
         }
     }
     None
+}
+
+/// Whether the anti-air `up` that turned down a call on `target` is cleared
+/// first: some is known, `target` is no such gun itself, and it is one of the
+/// `marks`, which she comes back to.
+fn clears_first(up: &[(u32, Vec3)], marks: &[Mark], target: u32) -> bool {
+    !up.is_empty()
+        && up.iter().all(|a| a.0 != target)
+        && marks.iter().any(|m| m.target == target && m.alive)
+}
+
+/// Which of the anti-air `up` she goes for from `here`: the one she is on,
+/// else the nearest; not one `passed` over while another is left.
+fn gun_to_clear(
+    up: &[(u32, Vec3)],
+    here: Vec3,
+    goal: &Option<Goal>,
+    passed: impl Fn(u32) -> bool,
+) -> Option<(u32, Vec3)> {
+    let on = |a: &(u32, Vec3)| matches!(goal, Some(Goal::Blast { target, .. }) if *target == a.0);
+    up.iter()
+        .min_by(|a, b| {
+            let key = |a: &(u32, Vec3)| (passed(a.0), !on(a));
+            key(a)
+                .cmp(&key(b))
+                .then(a.1.distance(here).total_cmp(&b.1.distance(here)))
+        })
+        .copied()
 }
 
 /// Whether she may call support on `target`: not on one a call was
@@ -10682,6 +10754,132 @@ mod tests {
         assert!(may_strike(&[], 0xf9a92));
         assert!(!may_strike(&[0xf9a92], 0xf9a92));
         assert!(may_strike(&[0xf9a92], 0xf9aa3));
+    }
+
+    /// PmcCon003 on the 12-29 nightly, on made-up places: the anti-air
+    /// turned down the laser strike on its bunker, she spent her C4 on the
+    /// bunker and stood by it for 460 s. The guns that turn the strike down
+    /// are blown up first, the nearest one first and with no strike called
+    /// on them, and then the strike is called again. Bot behaviour, not the
+    /// game's.
+    #[test]
+    fn the_guns_that_stop_a_strike_are_blown_up_and_it_is_called_again() {
+        const DT: f32 = 1.0 / 60.0;
+        const BUNKER: u32 = 0x51;
+        let guns = [(0x62, Vec3::X * -40.0), (0x61, Vec3::X * 25.0)];
+        let mut game = on_foot_among(Vec::new());
+        game.scene.props.sturdy.insert(BUNKER);
+        // As she was there: her launcher spent, five of C4.
+        game.combat.launcher_rounds = Some(crate::combat::Rounds::of(0, 1));
+        game.combat.explosive = 1;
+        game.combat.charges = 5;
+        // Her own bomb, which she waits for, and the contract's.
+        game.support.items = vec![crate::support::Item {
+            kind: crate::support::Kind::SatelliteBomb,
+            count: 1,
+            free: true,
+        }];
+        game.support.set_stock(vec![crate::support::Stocked {
+            key: "bunkerbuster".into(),
+            name: "Bunker Buster".into(),
+            method: "Laser".into(),
+            count: 1,
+            free: true,
+            uncounted: false,
+            cash: 0,
+            fuel: 0,
+            busy: None,
+        }]);
+        let marks = [Mark {
+            target: BUNKER,
+            kind: "destroy".into(),
+            name: "Made-up bunker".into(),
+            at: Vec3::Z * 60.0,
+            alive: true,
+            mission: None,
+            secondary: false,
+        }];
+        let mut auto = Autoplay::default();
+        // A step of hers, her view turned as she turns it.
+        let tick = |auto: &mut Autoplay, game: &mut Game| {
+            let intent = auto.step(game, &marks, &[], &[], DT);
+            let p = game.scene.player.as_mut().unwrap();
+            p.yaw += intent.look.x;
+            p.pitch += intent.look.y;
+            intent.trigger
+        };
+        let on = |auto: &Autoplay| match auto.goal {
+            Some(Goal::Blast { target, .. }) => target,
+            _ => panic!("{:?}", auto.goal),
+        };
+        assert!((0..10).any(|_| tick(&mut auto, &mut game).support));
+        assert_eq!(on(&auto), BUNKER);
+        assert!(!auto.wants_anti_air());
+
+        auto.support_denied = true;
+        assert!(auto.wants_anti_air());
+        auto.anti_air = guns.to_vec();
+        tick(&mut auto, &mut game);
+        for (gun, at) in [guns[1], guns[0]] {
+            tick(&mut auto, &mut game);
+            assert_eq!(on(&auto), gun);
+            assert!(auto.wants_anti_air());
+            stand_at(&mut game, at + Vec3::Z * 3.0);
+            let mut thrown = false;
+            for _ in 0..300 {
+                let t = tick(&mut auto, &mut game);
+                assert!(!t.support, "a strike called on {gun:#x}");
+                assert_eq!(on(&auto), gun);
+                thrown |= t.throw;
+                if thrown {
+                    break;
+                }
+            }
+            assert!(thrown, "no C4 thrown at {gun:#x}");
+            stand_at(&mut game, at + Vec3::Z * (PLANT_SAFE + 1.0));
+            assert!(tick(&mut auto, &mut game).detonate);
+            // It blew up: the scripts take it off their list.
+            auto.anti_air.retain(|a| a.0 != gun);
+        }
+
+        stand_at(&mut game, Vec3::ZERO);
+        let wait = ((LASER_AGAIN + 1.0) / DT) as usize;
+        assert!((0..wait).any(|_| tick(&mut auto, &mut game).support));
+        assert_eq!(on(&auto), BUNKER);
+    }
+
+    /// Her own weapons, as before, where the strike was for such a gun
+    /// itself (AllCon003's), no gun is known, or it was for no mark; and
+    /// the gun she is on is kept to until it is passed over.
+    #[test]
+    fn only_other_guns_are_cleared_for_a_mark_and_one_at_a_time() {
+        let (near, far) = ((0x61, Vec3::X * 60.0), (0x62, Vec3::X * -80.0));
+        let up = [far, near];
+        let marks = [0x51, near.0].map(|target| Mark {
+            target,
+            kind: "destroy".into(),
+            name: "Made-up mark".into(),
+            at: Vec3::ZERO,
+            alive: true,
+            mission: None,
+            secondary: false,
+        });
+        assert!(clears_first(&up, &marks, 0x51));
+        assert!(!clears_first(&up, &marks, near.0));
+        assert!(!clears_first(&[], &marks, 0x51));
+        assert!(!clears_first(&up, &marks, 0x99));
+
+        let clear = |goal: &Option<Goal>, passed: &[u32]| {
+            gun_to_clear(&up, Vec3::ZERO, goal, |t| passed.contains(&t)).map(|a| a.0)
+        };
+        assert_eq!(clear(&None, &[]), Some(near.0));
+        let on_far = Some(Goal::Blast {
+            target: far.0,
+            at: far.1,
+        });
+        assert_eq!(clear(&on_far, &[]), Some(far.0));
+        assert_eq!(clear(&on_far, &[far.0]), Some(near.0));
+        assert_eq!(clear(&None, &[near.0, far.0]), Some(near.0));
     }
 
     // AllCon003 on #631's check: in the water by its third AA gun she

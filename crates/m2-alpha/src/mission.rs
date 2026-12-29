@@ -6943,6 +6943,19 @@ impl MissionLink {
         support_denials(mission.lua()).0
     }
 
+    /// The anti-air up that the scripts' last refused support call was
+    /// refused for ([`ANTI_AIR`]), each with where it is, for the autoplay.
+    pub fn anti_air(&self) -> Vec<(u32, Vec3)> {
+        let State::Running(m) = &self.state else {
+            return Vec::new();
+        };
+        let w = m.world().borrow();
+        anti_air_up(m.lua())
+            .into_iter()
+            .filter_map(|g| Some((g, Vec3::from(w.objects.get(&g)?.position))))
+            .collect()
+    }
+
     /// The names of the events the scripts wait for the game to post
     /// (`"PDA Open"`).
     pub fn awaited(&self) -> Vec<String> {
@@ -8434,6 +8447,7 @@ if not rawget(s, "__m2_denials") then
         local calls = rawget(_G, "__m2_hud_call_count")
         local why = tostring((...) or "")
         rawset(s, "__m2_denied", why)
+        rawset(s, "__m2_denied_for", why)
         local r = f(...)
         if rawget(_G, "__m2_hud_call_count") ~= calls then rawset(s, "__m2_denied", nil) end
         return r
@@ -8448,6 +8462,45 @@ fn support_denials(lua: &mlua::Lua) -> (u32, Option<String>) {
         .set_name("=support denials")
         .eval()
         .unwrap_or((0, None))
+}
+
+/// The guids of the anti-air that makes the scripts refuse what they last
+/// refused ([`SUPPORT_DENIALS`]' reason). From the game's scripts
+/// (Recovered): `MrxSupport.tAA` holds a count by level name and, by guid, a
+/// table with its `level` for each hostile gun up (`AddAntiAir` line 647,
+/// `RemoveAntiAir` line 690); `TestAALevel` (line 711) refuses for guns of
+/// the level tested, and for "medium" ones too where that is "basic". The
+/// reason given is that level, or "aa" from the laser designator, whose
+/// level is "medium". Any other reason ("fuel", "nodrop") is no gun's.
+const ANTI_AIR: &str = r#"
+local s = rawget(_G, "MrxSupport")
+local t = type(s) == "table" and rawget(s, "tAA")
+local level = type(s) == "table" and rawget(s, "__m2_denied_for")
+if type(t) ~= "table" or not level then return {} end
+level = string.lower(level)
+if level == "aa" then level = "medium" end
+local up = {}
+for g, v in pairs(t) do
+    if type(v) == "table" and (v.level == level or level == "basic" and v.level == "medium") then
+        table.insert(up, g)
+    end
+end
+return up
+"#;
+
+/// [`ANTI_AIR`]'s guids, which the scripts hold as userdata.
+fn anti_air_up(lua: &mlua::Lua) -> Vec<u32> {
+    match lua
+        .load(ANTI_AIR)
+        .set_name("=anti-air up")
+        .eval::<Vec<mlua::Value>>()
+    {
+        Ok(up) => up.iter().filter_map(m2_game::events::as_guid).collect(),
+        Err(e) => {
+            eprintln!("mission: the anti-air up isn't read: {e}");
+            Vec::new()
+        }
+    }
 }
 
 /// Puts `line` up as her next support notice ([`MissionView::support_notice`]).
@@ -17122,6 +17175,47 @@ mod tests {
             .exec()
             .unwrap();
         assert_eq!(support_denials(&lua), (1, None));
+    }
+
+    /// The guns that turned a call down, by the reason the scripts gave: a
+    /// level's own, "medium" ones too for "basic", the laser designator's
+    /// "aa" for "medium"; none for a reason that is no gun's.
+    #[test]
+    fn the_anti_air_that_turned_a_call_down_is_read_from_the_scripts() {
+        let lua = mlua::Lua::new();
+        assert_eq!(anti_air_up(&lua), []);
+        for (name, g) in [("a", 0xa1_u32), ("b", 0xb2), ("c", 0xc3)] {
+            lua.globals()
+                .set(name, m2_game::events::guid_value(g))
+                .unwrap();
+        }
+        lua.load(
+            r#"MrxSupport = { DenialMessage = function() end, tAA = {
+                basic = 1, medium = 1, advanced = 0, jammer = 1,
+                [a] = { level = "medium" }, [b] = { level = "basic" },
+                [c] = { level = "jammer" } } }"#,
+        )
+        .exec()
+        .unwrap();
+        support_denials(&lua);
+        assert_eq!(anti_air_up(&lua), [], "nothing refused yet");
+        let refused = |why: &str| {
+            lua.load(format!("MrxSupport.DenialMessage({why:?})"))
+                .exec()
+                .unwrap();
+            let mut up = anti_air_up(&lua);
+            up.sort_unstable();
+            up
+        };
+        assert_eq!(refused("aa"), [0xa1]);
+        assert_eq!(refused("medium"), [0xa1]);
+        assert_eq!(refused("basic"), [0xa1, 0xb2]);
+        assert_eq!(refused("jammer"), [0xc3]);
+        assert_eq!(refused("fuel"), []);
+        // One gone (`RemoveAntiAir`) is off the list.
+        assert_eq!(refused("aa"), [0xa1]);
+        lua.load("MrxSupport.tAA[a] = nil").exec().unwrap();
+        assert_eq!(anti_air_up(&lua), []);
     }
 
     // The play test of 2026-12-24's OilCon002 marks were denied as "basic".
