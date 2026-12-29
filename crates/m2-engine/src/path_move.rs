@@ -19,6 +19,12 @@
 //! 0x82242048) is copied to its mind's +0x720 (0x822D0AD0), and the
 //! patrol's move request (0x822D0C60) takes +0x24 from there
 //! ([`patrol_factor`]).
+//!
+//! `MindPathMove` needs its mover to have arrived first (state bit 25,
+//! [`crate::ai_plan`]), so the planner puts the vehicle's own move before
+//! it, to where on the path the goal starts: `CarMove` 0x822AC580 asks 15
+//! m/s (0x820B7B44), `TankMove` 0x822B6308 16 (0x820BB2F0), `BoatMove`
+//! 0x822A8188 20 (0x820BB204) ([`Mover::to_start`]).
 
 /// The mind's speed factor before a move request gives one (0x822BDAD0).
 pub const DEFAULT_FACTOR: f32 = 0.4;
@@ -53,6 +59,17 @@ impl Mover {
             Self::Car | Self::Helicopter => 50.0,
             Self::Tank => 25.0,
             Self::Boat => 40.0,
+        }
+    }
+
+    /// The speed its move to a path's start asks, m/s; `None` for a
+    /// helicopter, which goes flat out ([`crate::heli_path`]).
+    pub fn to_start(self) -> Option<f32> {
+        match self {
+            Self::Car => Some(15.0),
+            Self::Tank => Some(16.0),
+            Self::Boat => Some(20.0),
+            Self::Helicopter => None,
         }
     }
 
