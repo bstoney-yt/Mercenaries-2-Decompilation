@@ -4660,6 +4660,8 @@ impl MissionLink {
             game.context = offered;
         }
         lap.mark("scripts: context offer");
+        // Each frame, as the 360's minimap does (`m2_game::radar_anim`).
+        mission.world().borrow_mut().hud.step_radar(dt);
         self.lag += dt;
         let mut lines = Vec::new();
         while self.lag >= STEP {
@@ -14898,6 +14900,32 @@ mod tests {
             assert_eq!(link.contracts_cancelled(), 1);
             assert_eq!(link.cancelled_by_death(), 0, "died before: {died_before}");
         }
+    }
+
+    // The 360's minimap steps its blips' animations every frame. Stepped
+    // with the scripts, ten times a second, a truck's fade between 0.1 and
+    // 0.5 at 4 a second had only those two values, and a round took longer.
+    #[test]
+    fn a_blips_fade_moves_each_frame_between_the_scripts_steps() {
+        let mut game = test_game();
+        let mut link = linked(&mut game, false);
+        run_script(
+            &mut link,
+            r#"Hud.Radar:AddObjective({ sName = "van", nX = 0, nY = 0, nZ = 0 })
+               Hud.Radar:AnimateObjectiveAlpha({ sName = "van", nDuration = 30,
+                   nMinAlpha = 0.1, nMaxAlpha = 0.5, nSpeed = 4 })"#,
+        );
+        let alphas: Vec<u8> = (0..60)
+            .map(|_| {
+                link.tick(&mut game, 1.0 / 60.0);
+                link.view().radar[0].colour[3]
+            })
+            .collect();
+        let held = alphas.windows(3).filter(|w| w[0] == w[1] && w[1] == w[2]);
+        assert_eq!(held.count(), 0, "{alphas:?}");
+        // From the most to the least and back in about 0.23 s.
+        let lows = alphas.windows(2).filter(|w| w[0] > 40 && w[1] <= 40);
+        assert!((4..=5).contains(&lows.count()), "{alphas:?}");
     }
 
     /// Runs `code` in the link's scripts, as in play.
