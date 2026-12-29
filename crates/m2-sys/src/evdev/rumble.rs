@@ -441,55 +441,87 @@ mod tests {
         const { assert!(REPLAY_AFTER.as_millis() < PLAY.as_millis()) };
     }
 
-    const SOON: Duration = Duration::from_secs(5);
+    /// How long a drive that never does what it should can hang a test. No
+    /// passing test comes near it, however late its threads run.
+    const HUNG: Duration = Duration::from_secs(60);
+
+    /// How late the pad's thread first looks at its mailbox: at once, and
+    /// as on a busy machine, once a request made meanwhile has lapsed.
+    const LATE: [Duration; 2] = [Duration::ZERO, LEASE.saturating_mul(2)];
 
     fn spawn(
         mailbox: &Arc<Mailbox>,
         fail_play: bool,
+        late: Duration,
     ) -> (std::thread::JoinHandle<io::Result<()>>, Receiver<Told>) {
         let (mut device, told) = fake(fail_play);
         let mailbox = Arc::clone(mailbox);
-        (
-            std::thread::spawn(move || drive(&mailbox, &mut device)),
-            told,
-        )
+        let drive = move || {
+            std::thread::sleep(late);
+            drive(&mailbox, &mut device)
+        };
+        (std::thread::spawn(drive), told)
+    }
+
+    /// When a request is made that must not lapse during a test: ahead of
+    /// the clock, so it stands as if the game kept asking. One made now is
+    /// gone after [`LEASE`], and is never played if the thread first looks
+    /// later than that.
+    fn held() -> Instant {
+        Instant::now() + Duration::from_secs(3600)
     }
 
     /// The next stop the device is told, past any uploads and plays.
     fn wait_for_stop(told: &Receiver<Told>) {
-        while told.recv_timeout(SOON).expect("no stop") != Told::Play(7, false) {}
+        let hung = Instant::now() + HUNG;
+        // One deadline for them all: a held request is played for ever.
+        while told
+            .recv_timeout(hung.saturating_duration_since(Instant::now()))
+            .expect("no stop")
+            != Told::Play(7, false)
+        {}
     }
 
     #[test]
     fn the_motors_stop_when_the_game_stops_asking() {
-        let mailbox = Arc::new(Mailbox::default());
-        let (thread, told) = spawn(&mailbox, false);
-        assert!(mailbox.ask(1.0, 0.0, Instant::now()));
-        wait_for_stop(&told);
-        mailbox.close();
-        thread.join().unwrap().unwrap();
-        assert_eq!(told.try_iter().count(), 0);
+        for late in LATE {
+            let mailbox = Arc::new(Mailbox::default());
+            let (thread, told) = spawn(&mailbox, false, late);
+            assert!(mailbox.ask(1.0, 0.0, held()));
+            assert_eq!(told.recv_timeout(HUNG), Ok(Told::Upload(-1, [65535, 0])));
+            // The last time it asks: this one lapses.
+            assert!(mailbox.ask(1.0, 0.0, Instant::now()));
+            wait_for_stop(&told);
+            mailbox.close();
+            thread.join().unwrap().unwrap();
+            assert_eq!(told.try_iter().count(), 0);
+        }
     }
 
     #[test]
     fn a_disconnect_stops_the_motors_and_takes_no_more() {
-        let mailbox = Arc::new(Mailbox::default());
-        let (thread, told) = spawn(&mailbox, false);
-        assert!(mailbox.ask(0.0, 1.0, Instant::now()));
-        assert_eq!(told.recv_timeout(SOON), Ok(Told::Upload(-1, [0, 65535])));
-        mailbox.close();
-        wait_for_stop(&told);
-        thread.join().unwrap().unwrap();
-        assert!(!mailbox.ask(1.0, 1.0, Instant::now()));
+        for late in LATE {
+            let mailbox = Arc::new(Mailbox::default());
+            let (thread, told) = spawn(&mailbox, false, late);
+            // Held, so that it is the disconnect that stops the motors.
+            assert!(mailbox.ask(0.0, 1.0, held()));
+            assert_eq!(told.recv_timeout(HUNG), Ok(Told::Upload(-1, [0, 65535])));
+            mailbox.close();
+            wait_for_stop(&told);
+            thread.join().unwrap().unwrap();
+            assert!(!mailbox.ask(1.0, 1.0, Instant::now()));
+        }
     }
 
     #[test]
     fn a_device_that_fails_is_stopped_and_given_up() {
-        let mailbox = Arc::new(Mailbox::default());
-        let (thread, told) = spawn(&mailbox, true);
-        assert!(mailbox.ask(1.0, 1.0, Instant::now()));
-        wait_for_stop(&told);
-        assert!(thread.join().unwrap().is_err());
-        assert!(!mailbox.ask(1.0, 1.0, Instant::now()));
+        for late in LATE {
+            let mailbox = Arc::new(Mailbox::default());
+            let (thread, told) = spawn(&mailbox, true, late);
+            assert!(mailbox.ask(1.0, 1.0, held()));
+            wait_for_stop(&told);
+            assert!(thread.join().unwrap().is_err());
+            assert!(!mailbox.ask(1.0, 1.0, Instant::now()));
+        }
     }
 }
