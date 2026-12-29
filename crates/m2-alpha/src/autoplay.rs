@@ -8973,11 +8973,12 @@ fn next_head(way: &[Vec3], pos: Vec3, head: Option<usize>, skip: bool) -> usize 
 
 /// The road point (by index) a vehicle with goods on it heads for on `way`
 /// from `pos`: the furthest within [`ROAD_AHEAD`] that lies straight along
-/// the road, no point between more than [`LADEN_ROAD_SIDE`] off the line to
-/// it; so never over the ground inside a bend, as [`next_head`]'s can be
-/// (PirCon002, nightly 12-28: its rum was lost twice up the hillside inside
-/// a bend, up to 40 m off the road). `head`, `skip` and what is returned at
-/// the end are [`next_head`]'s. Bot tuning: nothing of the original's.
+/// the road, no point between her and it more than [`LADEN_ROAD_SIDE`] off
+/// the line to it; so never over the ground inside a bend, as
+/// [`next_head`]'s can be (PirCon002, nightly 12-28: its rum was lost twice
+/// up the hillside inside a bend, up to 40 m off the road). `head`, `skip`
+/// and what is returned at the end are [`next_head`]'s. Bot tuning: nothing
+/// of the original's.
 fn laden_head(way: &[Vec3], pos: Vec3, head: Option<usize>, skip: bool) -> usize {
     let flat = |p: Vec3| Vec2::new(p.x, p.z);
     let here = flat(pos);
@@ -9007,15 +9008,26 @@ fn laden_head(way: &[Vec3], pos: Vec3, head: Option<usize>, skip: bool) -> usize
     if i >= way.len() {
         return way.len();
     }
-    let beside = |p: Vec2, to: Vec2| {
-        let line = to - here;
-        let t = ((p - here).dot(line) / line.length_squared().max(1e-6)).clamp(0.0, 1.0);
-        p.distance(here + line * t)
+    // How far `p` is off the straight line from `a` to `b`.
+    let beside = |p: Vec2, a: Vec2, b: Vec2| {
+        let line = b - a;
+        let t = ((p - a).dot(line) / line.length_squared().max(1e-6)).clamp(0.0, 1.0);
+        p.distance(a + line * t)
     };
+    // The first point ahead of her own place on the road. Looked at from
+    // there, not from point `i`: that is what she already heads for, so
+    // the line would be let creep on round a bend a point at a time.
+    let (mut next, mut nearest) = (i, f32::INFINITY);
+    for k in (0..i).rev().take_while(|&k| off(k) <= ROAD_AHEAD) {
+        let d = beside(here, flat(way[k]), flat(way[k + 1]));
+        if d < nearest {
+            (next, nearest) = (k + 1, d);
+        }
+    }
     (i + 1..way.len())
         .take_while(|&j| {
             off(j) <= ROAD_AHEAD
-                && (i..j).all(|k| beside(flat(way[k]), flat(way[j])) <= LADEN_ROAD_SIDE)
+                && (next..j).all(|k| beside(flat(way[k]), here, flat(way[j])) <= LADEN_ROAD_SIDE)
         })
         .last()
         .unwrap_or(i)
@@ -9943,7 +9955,12 @@ mod tests {
         };
         let (up, off, end) = drive(true);
         assert!(end.distance(*road.last().unwrap()) < 10.0, "got to {end}");
-        assert!(up < 0.5 && off < 6.0, "laden: {up:.1} m up, {off:.1} m off");
+        // The hill's foot (0.3 up) comes to the road: no farther up it than
+        // `LADEN_ROAD_SIDE` off the road there.
+        assert!(
+            up < 0.3 * LADEN_ROAD_SIDE && off < 6.0,
+            "laden: {up:.1} m up, {off:.1} m off"
+        );
         let (up, off, _) = drive(false);
         assert!(
             up > 2.0 && off > 15.0,
@@ -9987,6 +10004,57 @@ mod tests {
         assert_eq!(laden_head(&way, p(100.0, 55.0), Some(3), false), way.len());
         assert_eq!(laden_head(&way, p(75.0, 2.0), Some(3), true), way.len());
         assert_eq!(laden_head(&[], p(0.0, 0.0), None, false), 0);
+    }
+
+    // Laden, her road point does not creep on round a bend, tick by tick: the
+    // road from her place on it to that point stays by the straight line,
+    // standing still and driving on. Round bends of closely set points, at
+    // several sizes (invented).
+    #[test]
+    fn a_laden_trucks_road_point_does_not_creep_round_a_bend() {
+        for (radius, apart) in [
+            (60.0f32, 2.0f32),
+            (60.0, 5.0),
+            (100.0, 5.0),
+            (100.0, 10.0),
+            (200.0, 5.0),
+        ] {
+            let on = |s: f32| {
+                let a = s / radius;
+                Vec3::new(radius * a.sin(), 0.0, radius * (1.0 - a.cos()))
+            };
+            let length = 1.5 * std::f32::consts::PI * radius;
+            let way: Vec<Vec3> = (0..=(length / apart) as usize)
+                .map(|i| on(i as f32 * apart))
+                .collect();
+            // How far the road from `s` along it to point `head` strays
+            // from the straight line there.
+            let strays = |s: f32, head: usize| {
+                let (from, line) = (on(s), way[head] - on(s));
+                (0..head)
+                    .filter(|&k| k as f32 * apart > s)
+                    .map(|k| (way[k] - from).cross(line).length() / line.length())
+                    .fold(0.0, f32::max)
+            };
+            // A little over: she drives on to a point once it is hers.
+            let most = LADEN_ROAD_SIDE + 0.1;
+            let mut head = None;
+            for _ in 0..60 {
+                head = Some(laden_head(&way, on(1.0), head, false));
+                let off = strays(1.0, head.unwrap());
+                assert!(off <= most, "standing, r {radius}, {apart} m: {off:.1} m");
+            }
+            let mut s = 1.0;
+            while s < length - 20.0 {
+                let next = laden_head(&way, on(s), head, false);
+                assert!(Some(next) >= head, "never back");
+                assert!(way[next].distance(on(s)) > 8.0, "ahead of her");
+                let off = strays(s, next);
+                assert!(off <= most, "driving, r {radius}, {apart} m: {off:.1} m");
+                head = Some(next);
+                s += 0.2;
+            }
+        }
     }
 
     // b3f/b3h: the first road point, 317 m off over the ground, can't be
