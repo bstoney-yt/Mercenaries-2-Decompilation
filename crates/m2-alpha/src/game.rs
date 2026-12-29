@@ -5557,6 +5557,7 @@ impl Game {
                 }
             }
             view.lighting.clouds.noise = world.cloud_noise;
+            view.lighting.clouds.offsets = self.sky.cloud_offsets();
             view.lighting.flare_map = world.sun_flare;
             view.lighting.focus = self.focus.current;
             // The light's screen overlay. The records name one texture,

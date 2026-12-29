@@ -4,6 +4,7 @@
 //! directly. The first backend forwards to the original D3D9 device; later
 //! backends (Vulkan or Direct3D 12) implement the same trait.
 //!
+//! - [`clouds`]: the sky's clouds as the game reckons them.
 //! - [`buffer`]: vertex layouts, index formats and buffer handles
 //!   (after the engine's `PgVertexBufferPc` / `PgIndexBufferPc`).
 //! - [`key`]: 64-bit sort keys.
@@ -24,6 +25,7 @@
 
 pub mod backend;
 pub mod buffer;
+pub mod clouds;
 pub mod fasthash;
 pub mod frustum;
 #[cfg(feature = "wgpu")]

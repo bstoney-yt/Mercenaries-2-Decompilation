@@ -63,8 +63,8 @@ the old values had been fitted to footage of Carmona, the villa and the night
 sea, so those places need looking at again. Effects (fire, smoke, tracers) are
 also dimmed by the sun's colour now, as `PgFXVP` has it.
 
-Inferred: the clouds' mass. The original reads its own mass map there; ours
-takes the cloud's opacity.
+The clouds' shape, movement and cover, and the air in front of them, are in
+[sky-clouds.md](sky-clouds.md).
 
 ## Read and left alone
 
@@ -77,14 +77,6 @@ compression divides by the blurred image's luminance.
 
 ## Still different, not changed
 
-- **Clouds' shape.** The original builds a mass map from four moving layers of
-  noise with offsets, weights, coverage and shape (`PgCloudGenFP1`), draws it on
-  a domed quad and marches eight steps through its thickness, with an opacity
-  range of its own (`OpacitySrcMin` to `OpacityDstMax`). Ours is invented: three
-  layers on a flat deck. This is the likeliest reason its clouds look real and
-  ours don't. Recovered; too large for this change.
-- **The air in front of the clouds.** Ours takes a quarter of it, on a quad of
-  fitted size. The original takes all of it; its quad's size is not traced.
 - **Shadow distances.** The original's four slices are 10 m x 1, 3, 9 and 27
   long, so they end about 10, 40, 130 and 400 m off (0x82569970 and the function
   before it, factor at 0x820C7A20), and the last fades out over 50 m
