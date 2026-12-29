@@ -14,6 +14,8 @@ pub mod crusher;
 pub mod events;
 pub mod follow_role;
 pub mod goal_queue;
+#[cfg(test)]
+mod ground_tests;
 pub mod gui;
 pub mod gui_anim;
 pub mod gui_location;
