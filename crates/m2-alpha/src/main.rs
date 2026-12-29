@@ -154,6 +154,7 @@ mod scenes;
 mod sea_check;
 mod shell;
 mod shopcheck;
+mod slung_tank_check;
 mod social;
 mod soldier_round_check;
 mod sound;
@@ -839,6 +840,9 @@ struct Options {
     /// `--roof-check`: a car is laid on its roof near her and left
     /// ([`roof_check`]).
     roof_check: bool,
+    /// `--slung-tank-check`: a tank hooked for a delivery, by how far it is
+    /// brought to the hook ([`slung_tank_check`]).
+    slung_tank_check: bool,
     /// `--sink-jennifer`: `--sink-check` as Xenia's Jennifer run (100 of
     /// 100): the car's put-out must leave her at the health clamp's floor.
     sink_jennifer: bool,
@@ -1401,6 +1405,10 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
             }
             "--roof-check" => {
                 o.roof_check = true;
+                o.drive = true;
+            }
+            "--slung-tank-check" => {
+                o.slung_tank_check = true;
                 o.drive = true;
             }
             "--sink-jennifer" => {
@@ -10457,6 +10465,10 @@ fn drive_for_screenshot(
     }
     if options.roof_check {
         roof_check(game, tick);
+        return Ok(());
+    }
+    if options.slung_tank_check {
+        slung_tank_check::run(game, options.vehicle.as_deref());
         return Ok(());
     }
     if options.impact_check {
