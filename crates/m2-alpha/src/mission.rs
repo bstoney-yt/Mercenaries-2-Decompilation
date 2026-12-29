@@ -2875,6 +2875,14 @@ impl MissionLink {
         h.hold(m, held);
     }
 
+    /// The player pressed the pad's button the scripts call `name`, for
+    /// their `Button` events ([`crate::input::Input::script_button`]).
+    pub fn press_button(&mut self, name: &str) {
+        if let State::Running(m) = &mut self.state {
+            m.press_button(name);
+        }
+    }
+
     /// Advances the scripts by `dt` seconds of play: tells them where the
     /// player is and who died, and carries out what they ask of the
     /// player.

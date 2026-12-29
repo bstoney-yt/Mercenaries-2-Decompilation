@@ -635,6 +635,17 @@ impl Input {
         self.pressed.contains(&action)
     }
 
+    /// The pad's button, as the scripts' `Button` events name it, whose
+    /// press waits to be taken: `lbutton` for [`Action::Throw`]'s, the left
+    /// bumper (pad code 18, 0x82357328). It is left there for play. The
+    /// scripts wait for it for a Piranha's jet boost, and the game's hint
+    /// names it by the same control, `[sfire]`.
+    ///
+    /// The other names the scripts know buttons by are not given here.
+    pub fn script_button(&self) -> Option<&'static str> {
+        self.pressed(Action::Throw).then_some("lbutton")
+    }
+
     /// True once per key press.
     pub fn take_pressed(&mut self, action: Action) -> bool {
         self.pressed.remove(&action)

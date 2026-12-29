@@ -18174,6 +18174,16 @@ impl Running {
             let (pressed, held) = hijack::pad_buttons(&mut self.input);
             m.hijack_pad(&pressed, &held);
         }
+        // The left bumper, for the scripts that wait for it (a Piranha's
+        // jet boost). Not with the PDA open, whose own the bumpers then
+        // are, nor in the free camera, which leaves the press untaken.
+        if let Some(m) = &mut self.mission
+            && self.game.on_foot
+            && !self.game.support.pda
+            && let Some(b) = self.input.script_button()
+        {
+            m.press_button(b);
+        }
         // The grappling hook: on once the scripts allow it (or with
         // `--grapple`); the use key fires it at the helicopter in her
         // sights, or lets go of the line.
