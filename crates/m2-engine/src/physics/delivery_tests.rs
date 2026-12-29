@@ -483,8 +483,26 @@ fn a_hung_vehicle_with_a_turret_is_passed_whole() {
     );
 }
 
-// What the sweep's box starts inside (a building's part, a tree) does not
-// stop it; what lies ahead still does.
+// A box that starts a little inside a wall is stopped at once going
+// further in, and not at all going out or along it (0x8261CEA8, #1753).
+#[test]
+fn a_pilots_sweep_is_stopped_only_going_further_in() {
+    let mut p = Physics::new();
+    let wall = CollisionShape::cuboid(Vec3::new(20.0, 20.0, 5.0));
+    let at = Vec3::new(0.0, 0.0, 5.9);
+    p.add_static(StaticKey::Object(1), &wall, at, Quat::IDENTITY);
+    p.step(DT);
+    let sweep =
+        |way: Vec3| p.cast_box_pilot(Vec3::ZERO, Quat::IDENTITY, Vec3::ONE, way, 15.0, None);
+    let into = sweep(Vec3::Z).expect("the wall it is in");
+    assert!(into < 1e-3, "{into}");
+    assert!(sweep(Vec3::new(0.0, 1.0, 1.0).normalize()).expect("up and in") < 1e-3);
+    assert_eq!(sweep(Vec3::NEG_Z), None);
+    assert_eq!(sweep(Vec3::new(0.0, 1.0, -0.1).normalize()), None);
+}
+
+// Out of what the sweep's box starts inside (a building's part, a tree)
+// nothing stops it but what lies ahead.
 #[test]
 fn a_pilots_sweep_passes_what_it_starts_inside() {
     let mut p = Physics::new();
