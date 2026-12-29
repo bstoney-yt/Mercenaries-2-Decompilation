@@ -10512,22 +10512,40 @@ impl Physics {
         }
     }
 
-    /// Turns an overturned vehicle upright where it is.
+    /// Turns an overturned vehicle upright where it is: its hull, and its
+    /// turret and gun as they stand on it. Invented: how the original rights
+    /// one was not found.
+    ///
+    /// Inferred: that its turret and gun come along. From the 360 code, a
+    /// tank's transform set (0x82181D78, its physics actor's +0x84) takes
+    /// each of its other bodies by what its main one was moved, but nothing
+    /// was found that rights a vehicle by it. Before, they stayed 1.5 m under
+    /// its hull as they lay, and their joints threw it about.
     pub fn right_vehicle(&mut self, id: VehicleId) {
         let Some(v) = self.vehicles.get(id.0).and_then(Option::as_ref) else {
             return;
         };
-        if let Some(body) = self.world.bodies.get_mut(v.controller.chassis) {
-            let p = *body.position();
-            let forward = p.rotation * r::Vector::Z;
-            let yaw = forward.x.atan2(forward.z);
-            let t = p.translation + r::Vector::Y * 1.5;
-            body.set_position(
-                r::Pose::from_parts(t, r::Rotation::from_rotation_y(yaw)),
-                true,
-            );
-            body.set_linvel(r::Vector::ZERO, true);
-            body.set_angvel(r::Vector::ZERO, true);
+        let chassis = v.controller.chassis;
+        let hinge = v.hinge.as_ref();
+        let parts = std::iter::once(chassis)
+            .chain(hinge.map(|h| h.body))
+            .chain(hinge.and_then(|h| h.gun.as_ref()).map(|g| g.body));
+        let Some(was) = self.world.bodies.get(chassis).map(|b| *b.position()) else {
+            return;
+        };
+        let forward = was.rotation * r::Vector::Z;
+        let yaw = forward.x.atan2(forward.z);
+        let to = r::Pose::from_parts(
+            was.translation + r::Vector::Y * 1.5,
+            r::Rotation::from_rotation_y(yaw),
+        );
+        for h in parts {
+            if let Some(body) = self.world.bodies.get_mut(h) {
+                let on_hull = was.inv_mul(body.position());
+                body.set_position(to * on_hull, true);
+                body.set_linvel(r::Vector::ZERO, true);
+                body.set_angvel(r::Vector::ZERO, true);
+            }
         }
     }
 
@@ -13174,6 +13192,8 @@ mod delivery_tests;
 mod head_on_tests;
 #[cfg(test)]
 mod heli_path_tests;
+#[cfg(test)]
+mod righting_tests;
 
 #[cfg(test)]
 mod tests {

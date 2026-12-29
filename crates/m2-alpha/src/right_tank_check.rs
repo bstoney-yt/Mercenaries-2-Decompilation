@@ -133,3 +133,60 @@ pub fn run(game: &Game) {
         );
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use m2_engine::vehicle::{Chassis, GunBody};
+    use m2_math::glam::Mat3;
+
+    /// A stand-in tank: 32 t, its turret and gun on bodies of their own.
+    fn tank() -> VehicleSpec {
+        let block = |lo: Vec3, hi: Vec3| -> Vec<Vec3> {
+            (0..8)
+                .map(|i| {
+                    let pick = |bit: i32, lo: f32, hi: f32| if i & bit == 0 { lo } else { hi };
+                    Vec3::new(
+                        pick(1, lo.x, hi.x),
+                        pick(2, lo.y, hi.y),
+                        pick(4, lo.z, hi.z),
+                    )
+                })
+                .collect()
+        };
+        let hull = (Vec3::new(-1.5, 0.3, -3.3), Vec3::new(1.5, 1.6, 3.3));
+        VehicleSpec {
+            hull,
+            bounds: (hull.0, hull.1.with_y(2.4)),
+            pivot: Some(Vec3::new(0.0, 2.0, 0.0)),
+            turret_shapes: vec![block(Vec3::new(-1.0, 1.6, -1.0), Vec3::new(1.0, 2.4, 1.0))].into(),
+            turret_mass: Some(Chassis {
+                mass: 3000.0,
+                inertia: Mat3::from_diagonal(Vec3::new(2000.0, 2500.0, 1000.0)),
+                centre_of_mass: Vec3::new(0.0, 2.0, 0.0),
+            }),
+            gun_pivot: Some(Vec3::new(0.0, 2.0, 1.0)),
+            gun_body: Some(GunBody {
+                shapes: vec![block(Vec3::new(-0.1, 1.9, 1.1), Vec3::new(0.1, 2.1, 4.0))].into(),
+                mass: Chassis {
+                    mass: 80.0,
+                    inertia: Mat3::from_diagonal(Vec3::new(60.0, 60.0, 0.5)),
+                    centre_of_mass: Vec3::new(0.0, 2.0, 2.0),
+                },
+            }),
+            ..crate::npc::tests::tank(Default::default())
+        }
+    }
+
+    // Its turret and gun stayed 1.5 m under it, upside down, and their
+    // hinges threw it.
+    #[test]
+    fn an_overturned_tank_comes_up_whole_and_where_it_lay() {
+        let spec = tank();
+        for roll in ROLLS {
+            let went = right(&spec, roll).unwrap();
+            println!("{roll}: {went:?}");
+            assert!(went.good(), "laid over {roll} deg: {went:?}");
+        }
+    }
+}
