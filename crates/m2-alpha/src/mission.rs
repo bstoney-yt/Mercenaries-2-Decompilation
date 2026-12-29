@@ -1717,6 +1717,9 @@ pub(crate) struct Fleet {
     /// seated). They get out at its exits
     /// ([`crate::flights::Flights::passenger_exit`]).
     pub(crate) passengers: HashMap<u32, (u32, Seated)>,
+    /// Who sat down last in a vehicle's seat (hashed), of those in
+    /// `passengers`: the seat is theirs, not that of one they put out.
+    sitting: HashMap<(u32, u32), u32>,
     /// The people's orders ([`crate::orders`]).
     orders: crate::orders::Orders,
     /// Those given a goal nobody here can carry out: it fails.
@@ -7693,6 +7696,18 @@ impl Fleet {
             .collect()
     }
 
+    /// `guid` sits down in `seat` (hashed) of `vehicle`, in place of anyone there.
+    pub(crate) fn sits(&mut self, guid: u32, vehicle: u32, seat: u32) {
+        self.passengers.insert(guid, (vehicle, Seated::Seat(seat)));
+        self.sitting.insert((vehicle, seat), guid);
+    }
+
+    /// Whether somebody else has `guid`'s seat `at` (vehicle, seat) by now.
+    fn seat_taken(&self, guid: u32, at: (u32, u32)) -> bool {
+        let there = Some(&(at.0, Seated::Seat(at.1)));
+        (self.sitting.get(&at)).is_some_and(|g| *g != guid && self.passengers.get(g) == there)
+    }
+
     /// `guid`'s goal cannot be carried out, for `why`: it fails, and the
     /// next of theirs starts.
     fn refuse(&mut self, guid: u32, why: &str) {
@@ -7978,6 +7993,7 @@ impl Fleet {
                     let ruin = game.scene.ruins.contains(&g);
                     let v = &mut game.scene.vehicles[i];
                     v.take_for_scripts(g, crew.as_ref(), ruin);
+                    crate::scene::seat_boarded(&mut v.crew, game.scene.boarded.remove(&g));
                     eprintln!(
                         "mission vehicle {g:#x}: the layers' {}, taken over",
                         v.spec.label
@@ -9159,12 +9175,14 @@ fn physics_kinds(scene: &crate::scene::Scene, kinds: &mut std::collections::Hash
 /// ([`set_out_at_exit`]), whether the scripts seated them or they were of
 /// its crew from the start; the scripts hear of it. A driver's path ends.
 pub(crate) fn bring_out(game: &mut Game, mission: &mut Mission, fleet: &mut Fleet, guid: u32) {
-    let (vehicle, seat, drove, name) = {
-        let w = mission.world().borrow();
+    let (vehicle, seat, held, drove, name) = {
+        let mut w = mission.world().borrow_mut();
         let Some(v) = w.vehicle_of(guid) else { return };
+        let held = w.seat_held(guid);
         let seat = w.seats.seat_of(guid).and_then(|s| w.seats.get(s));
         let name = w.objects.get(&guid).map(|o| o.name.clone());
-        (v, seat.map(|s| s.name), w.driver_of(v) == Some(guid), name)
+        let seat = seat.map(|s| s.name);
+        (v, seat, held, w.driver_of(v) == Some(guid), name)
     };
     if drove {
         game.paths.quit(vehicle);
@@ -9179,15 +9197,8 @@ pub(crate) fn bring_out(game: &mut Game, mission: &mut Mission, fleet: &mut Flee
     );
     let out = set_out_at_exit(of, &mut game.scene.people, mission, fleet, guid);
     fleet.set_out.remove(&guid);
-    if let Some(i) = crate::orders::vehicle_index(&game.scene.vehicles, vehicle) {
-        let crew = &mut game.scene.vehicles[i].crew;
-        let his = |c: &(String, String)| match seat {
-            Some(s) => crate::hijack::seat_hash(&c.0) == s,
-            None => drove && c.0.to_ascii_lowercase().contains("driver"),
-        };
-        if let Some(k) = crew.iter().position(his) {
-            crew.remove(k);
-        }
+    if let Some(at) = held {
+        off_seat(game, fleet, guid, at);
     }
     mission.unseat(guid);
     let at = game.scene.people.put_at(guid).filter(|_| out);
@@ -9237,23 +9248,47 @@ fn scripts_foes_get_out(game: &mut Game, mission: &mut Mission, fleet: &mut Flee
 
 /// `guid`, seated by the scripts, is leaving: their vehicle's crew forgets
 /// them, unless someone else has the seat by now.
-fn off_crew(game: &mut Game, fleet: &Fleet, guid: u32) {
-    let Some(&(vehicle, Seated::Seat(seat))) = fleet.passengers.get(&guid) else {
-        return;
-    };
-    let shared =
-        (fleet.passengers.iter()).any(|(&g, &at)| g != guid && at == (vehicle, Seated::Seat(seat)));
-    if !shared {
-        crate::orders::leave_crew(&mut game.scene.vehicles, vehicle, seat);
+fn off_crew(game: &mut Game, fleet: &mut Fleet, guid: u32) {
+    if let Some(&(vehicle, Seated::Seat(seat))) = fleet.passengers.get(&guid) {
+        off_seat(game, fleet, guid, (vehicle, seat));
     }
+}
+
+/// `guid` leaves their seat `at` (vehicle, seat): it is empty, in the
+/// vehicle's crew and among those waiting for it, unless somebody else has
+/// it by now. From the 360 code (0x822A03F8): who takes a seat puts out the
+/// one there, who has no part in it any more.
+fn off_seat(game: &mut Game, fleet: &mut Fleet, guid: u32, at: (u32, u32)) {
+    if fleet.seat_taken(guid, at) {
+        return;
+    }
+    fleet.sitting.remove(&at);
+    crate::orders::leave_crew(&mut game.scene.vehicles, at.0, at.1);
+    await_vehicle(&mut game.scene, at.0, at.1, None);
+}
+
+/// `who` (nobody if `None`) has seat `seat` (hashed) of `vehicle` as it comes
+/// into play ([`crate::scene::Scene::boarded`]). Nothing for one the scripts
+/// have in play: its crew is its own. One of a layer's not taken over yet
+/// has the crew it is taken over with replaced, so its riders wait too.
+fn await_vehicle(scene: &mut crate::scene::Scene, vehicle: u32, seat: u32, who: Option<String>) {
+    let i = crate::orders::vehicle_index(&scene.vehicles, vehicle);
+    if i.is_some_and(|i| scene.vehicles[i].guid.is_some()) {
+        return;
+    }
+    let waiting = scene.boarded.entry(vehicle).or_default();
+    waiting.retain(|r| crate::hijack::seat_hash(&r.0) != seat);
+    waiting.push((m2_engine::population::seat_name(seat), who));
 }
 
 /// The scripts put `guid` in a seat of `vehicle`, one she isn't in
 /// (`Vehicle.Enter`, `Vehicle.EnterBySeatGuid`): out of play in that seat,
 /// drawn as one of its crew, in place of anyone there. Whether they were.
 ///
-/// A vehicle made in the same breath isn't in yet: its driver is drawn
-/// once it is; others ride it unseen.
+/// A vehicle made in the same breath isn't in yet: they wait for it in
+/// their seat ([`crate::scene::Scene::boarded`]), and are its crew once it
+/// is in. One whose seat isn't known rides it unseen, as does a
+/// helicopter's passenger, who has the next free seat.
 fn seat_aboard(
     game: &mut Game,
     mission: &Mission,
@@ -9261,41 +9296,36 @@ fn seat_aboard(
     guid: u32,
     vehicle: u32,
 ) -> bool {
-    let (seat, drives, name, at) = {
-        let w = mission.world().borrow();
-        let seat = (w.seats.seat_of(guid).and_then(|s| w.seats.get(s)))
-            .filter(|s| s.vehicle == vehicle)
-            .map(|s| s.name);
+    let (seat, name, at) = {
+        let mut w = mission.world().borrow_mut();
+        let seat = (w.seat_held(guid)).filter(|s| s.0 == vehicle);
         let (Some(o), Some(v)) = (w.objects.get(&guid), w.objects.get(&vehicle)) else {
             return false;
         };
-        (
-            seat,
-            !o.not_driving,
-            o.name.clone(),
-            Vec3::from(*v.position),
-        )
+        (seat.map(|s| s.1), o.name.clone(), Vec3::from(*v.position))
     };
+    let copter = flies_paths(game, mission, vehicle);
     let scene = &mut game.scene;
     let Some(world) = &mut scene.world else {
         return false;
     };
     scene.people.ride_elsewhere(&mut world.physics, guid, at);
-    // A vehicle not in play yet takes its crew from `mission_crews`.
-    let seat = seat.filter(|_| crate::orders::vehicle_index(&scene.vehicles, vehicle).is_some());
+    let i = crate::orders::vehicle_index(&scene.vehicles, vehicle);
+    let driver = name_hash("seat_driver");
+    let seat = seat.filter(|&s| i.is_some() || !copter || s == driver);
     let seated = match seat {
         Some(seat) => {
+            await_vehicle(scene, vehicle, seat, Some(name.clone()));
             crate::orders::join_crew(&mut scene.vehicles, vehicle, seat, name);
+            fleet.sits(guid, vehicle, seat);
             Seated::Seat(seat)
         }
-        None if drives => {
-            let crew = scene.mission_crews.entry(vehicle).or_default();
-            crew.push(("seat_driver".into(), name));
-            Seated::Seat(name_hash("seat_driver"))
+        None => {
+            let seated = next_rider_seat(game, fleet, vehicle);
+            fleet.passengers.insert(guid, (vehicle, seated));
+            seated
         }
-        None => next_rider_seat(game, fleet, vehicle),
     };
-    fleet.passengers.insert(guid, (vehicle, seated));
     eprintln!("people: {guid:08x} rides {vehicle:#x} ({seated:x?})");
     true
 }
@@ -11239,6 +11269,7 @@ fn drop_layer_vehicles(game: &mut Game, fleet: &mut Fleet, entities: &[u32]) -> 
         game.scene.script_owned.remove(g);
         game.scene.ruins.remove(g);
         game.scene.mission_crews.remove(g);
+        game.scene.boarded.remove(g);
         game.scene.adopt_on_load.remove(g);
     }
     gone.count
@@ -11298,6 +11329,17 @@ fn layer_vehicles_gone(
 fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> bool {
     if let Some(v) = ordered_off_patrol(mission, c) {
         game.traffic.take_orders(v);
+    }
+    // Whoever is put in another seat is out of their own first. From the 360
+    // code: 0x822A03F8 calls 0x822A1280 on the newcomer too.
+    if let Command::EnterVehicle {
+        guid,
+        left: Some(at),
+        ..
+    } = c
+        && *guid != PLAYER
+    {
+        off_seat(game, fleet, *guid, *at);
     }
     // A goal, or none, in place of an order being carried out
     // ([`crate::orders`]).
@@ -15481,6 +15523,271 @@ mod tests {
         assert!(!aboard(unseen));
         // Once for each vehicle taken: they may be seated in it again.
         assert!(game.taken.is_none());
+    }
+
+    /// A boat of the scripts' own (a helicopter if `flies`), not in play
+    /// yet, whose template has a driver, a gunner and one more for a crew.
+    /// The scripts know a driver's and a gunner's seat of it, or none if
+    /// not `seated`.
+    fn boat_to_come(seated: bool, flies: bool) -> (crate::game::Game, super::Mission, u32) {
+        use m2_engine::WorldIndex;
+        use m2_engine::world::{TemplateInfo, VehicleKind};
+        let (gun, roof) = ("seat_gunner", "seat_commander");
+        let hash = crate::hijack::seat_hash;
+        let kind = if flies {
+            VehicleKind::Helicopter
+        } else {
+            VehicleKind::Boat
+        };
+        // The boat's template seats a driver, a gunner and one more.
+        let mut index = WorldIndex::default();
+        let db = &mut index.template_db;
+        for (id, name, vehicle) in [
+            (0x8000_0001, "a boat (full)", Some(kind)),
+            (0x8000_0002, "vz soldier", None),
+        ] {
+            let info = TemplateInfo {
+                model: Some(1),
+                vehicle,
+                engine: None,
+                person: vehicle.is_none(),
+                human: vehicle.is_none(),
+            };
+            db.by_name.insert(name.into(), info);
+            db.names.insert(id, name.into());
+        }
+        let riders = ["seat_driver", gun, roof].map(|s| (hash(s), 0x8000_0002));
+        db.population.riders.insert(0x8000_0001, riders.to_vec());
+        let mut game = test_game();
+        game.scene.world = Some(m2_engine::World::by_hand(index).unwrap());
+
+        let data = m2_game::mission::GameData::default();
+        let mut mission = super::Mission::new(data, "Jennifer", [0.0; 3]).unwrap();
+        let boat = mission.spawn("A Boat (Full)", [0.0; 3]).unwrap();
+        let seat = |name: &str, driver, gunner| {
+            let params = m2_game::vehicle_seats::SeatParams {
+                driver,
+                gunner,
+                ..Default::default()
+            };
+            (hash(name), params, false, vec![])
+        };
+        let seats = [seat("seat_driver", true, false), seat(gun, false, true)];
+        let seats = seats.into_iter().filter(|_| seated);
+        mission.world().borrow_mut().seats.add(boat, seats);
+        (game, mission, boat)
+    }
+
+    /// The scripts make a `who` and seat them in `boat` in a seat of `kind`.
+    fn enters(
+        (game, mission, boat): &mut (crate::game::Game, super::Mission, u32),
+        fleet: &mut super::Fleet,
+        who: &str,
+        kind: &str,
+    ) -> (u32, super::Seated) {
+        let g = mission.spawn(who, [0.0; 3]).unwrap();
+        let run = format!("Vehicle.Enter({boat}, {g}, {kind:?}, true)");
+        mission.run(&run, "test").unwrap();
+        obeyed(game, mission, fleet);
+        (g, fleet.passengers[&g].1)
+    }
+
+    /// Those the scripts seated since are, as in the game.
+    fn obeyed(
+        game: &mut crate::game::Game,
+        mission: &mut super::Mission,
+        fleet: &mut super::Fleet,
+    ) {
+        let commands = mission.take_commands();
+        for c in commands {
+            if matches!(c, m2_game::api::Command::EnterVehicle { .. }) {
+                super::obey(game, mission, fleet, &c);
+            }
+        }
+    }
+
+    /// Who waits for `boat` in which seat.
+    fn waiting(game: &crate::game::Game, boat: u32) -> Vec<(u32, String)> {
+        let riders = game.scene.boarded.get(&boat).into_iter().flatten();
+        let named = |r: &crate::scene::Boarded| {
+            Some((crate::hijack::seat_hash(&r.0), r.1.as_ref()?.to_lowercase()))
+        };
+        riders.filter_map(named).collect()
+    }
+
+    /// The scripts seat a gunner, then a driver, in a vehicle not in play
+    /// yet: each has their own seat as it comes in, and the rest of its
+    /// template's crew keep theirs (360 0x822A03F8 puts out only who sits
+    /// in that seat). One who leaves before then isn't in it.
+    #[test]
+    fn those_seated_before_a_vehicle_is_in_play_join_its_crew() {
+        let (gun, roof) = ("seat_gunner", "seat_commander");
+        let hash = crate::hijack::seat_hash;
+        let mut made = boat_to_come(true, false);
+        let boat = made.2;
+        let mut fleet = super::Fleet::default();
+        let crew = |game: &mut crate::game::Game| {
+            let mut crew = game.scene.mission_crew(boat, "A Boat (Full)");
+            crew.sort();
+            let named = crew.iter().map(|(s, w)| (hash(s), w.to_lowercase()));
+            named.collect::<Vec<_>>()
+        };
+        let want = |driver: &str, gunner: &str| {
+            [(roof, "vz soldier"), ("seat_driver", driver), (gun, gunner)]
+                .map(|(s, w)| (hash(s), w.to_owned()))
+                .to_vec()
+        };
+
+        let (_, at) = enters(&mut made, &mut fleet, "VZ Heavy", "g");
+        assert_eq!(at, super::Seated::Seat(hash(gun)));
+        assert_eq!(crew(&mut made.0), want("vz soldier", "vz heavy"));
+        let (_, at) = enters(&mut made, &mut fleet, "VZ Officer", "d");
+        assert_eq!(at, super::Seated::Seat(hash("seat_driver")));
+        assert_eq!(crew(&mut made.0), want("vz officer", "vz soldier"));
+        // Another, whose gunner gets out again before it is in.
+        let mut made = boat_to_come(true, false);
+        assert_eq!(made.2, boat);
+        let mut fleet = super::Fleet::default();
+        let (g, at) = enters(&mut made, &mut fleet, "VZ Heavy", "g");
+        assert_eq!(at, super::Seated::Seat(hash(gun)));
+        super::off_crew(&mut made.0, &mut fleet, g);
+        let empty = want("vz soldier", "")[..2].to_vec();
+        assert_eq!(crew(&mut made.0), empty, "nobody has his seat");
+    }
+
+    /// In a helicopter not in play yet a driver too takes only his own seat
+    /// (0x822A03F8): the template's gunners stay. Its passengers and
+    /// gunners are not drawn as its crew.
+    #[test]
+    fn a_driver_joins_the_crew_of_a_helicopter_to_come() {
+        let mut made = boat_to_come(true, true);
+        let boat = made.2;
+        let mut fleet = super::Fleet::default();
+        let (_, at) = enters(&mut made, &mut fleet, "VZ Heavy", "g");
+        assert!(matches!(at, super::Seated::Passenger(_)), "{at:?}");
+        enters(&mut made, &mut fleet, "VZ Officer", "d");
+        let crew = made.0.scene.mission_crew(boat, "A Boat (Full)");
+        let hash = crate::hijack::seat_hash;
+        let mut crew: Vec<_> = (crew.iter())
+            .map(|(s, w)| (hash(s), w.to_lowercase()))
+            .collect();
+        let mut want = [
+            ("seat_driver", "vz officer"),
+            ("seat_gunner", "vz soldier"),
+            ("seat_commander", "vz soldier"),
+        ]
+        .map(|(s, w)| (hash(s), w.to_owned()));
+        crew.sort();
+        want.sort();
+        assert_eq!(crew, want);
+    }
+
+    /// One without a seat of their own gets out of a vehicle not in play
+    /// yet, full or of no known seats: whoever waits for its driver's seat
+    /// waits on. Its driver, whose seat isn't known either, does leave it.
+    #[test]
+    fn a_rider_without_a_seat_leaves_the_waiting_driver_his() {
+        for seated in [true, false] {
+            let mut made = boat_to_come(seated, false);
+            let boat = made.2;
+            let mut fleet = super::Fleet::default();
+            let (driver, _) = enters(&mut made, &mut fleet, "VZ Officer", "d");
+            if seated {
+                enters(&mut made, &mut fleet, "VZ Heavy", "g");
+            }
+            let all = waiting(&made.0, boat);
+            assert_eq!(all.len(), 1 + usize::from(seated));
+            let (rider, at) = enters(&mut made, &mut fleet, "VZ Soldier", "p");
+            assert!(matches!(at, super::Seated::Passenger(_)), "{at:?}");
+            let (game, mission, _) = &mut made;
+            super::bring_out(game, mission, &mut fleet, rider);
+            assert_eq!(waiting(game, boat), all, "seats known: {seated}");
+            super::bring_out(game, mission, &mut fleet, driver);
+            assert_eq!(waiting(game, boat), all[1..], "seats known: {seated}");
+        }
+    }
+
+    /// One put in another seat leaves their own (0x822A03F8 calls 0x822A1280
+    /// on them): of a vehicle to come, of one in play, and of another vehicle.
+    #[test]
+    fn one_who_changes_seats_is_not_left_in_the_old_one() {
+        let (driver, gun) = (
+            m2_assets::name_hash("seat_driver"),
+            m2_assets::name_hash("seat_gunner"),
+        );
+        let mut made = boat_to_come(true, false);
+        let boat = made.2;
+        let mut fleet = super::Fleet::default();
+        let other = made.1.spawn("A Boat (Full)", [9.0; 3]).unwrap();
+        let (g, _) = enters(&mut made, &mut fleet, "VZ Heavy", "g");
+        assert_eq!(waiting(&made.0, boat), [(gun, "vz heavy".to_owned())]);
+        let (game, mission, _) = &mut made;
+        let mut moves = |game: &mut crate::game::Game, to: u32, kind: &str| {
+            let run = format!("Vehicle.Enter({to}, {g}, {kind:?}, true)");
+            mission.run(&run, "test").unwrap();
+            obeyed(game, mission, &mut fleet);
+        };
+        moves(game, boat, "d");
+        assert_eq!(waiting(game, boat), [(driver, "vz heavy".to_owned())]);
+
+        // In play: only the crew as it is.
+        let truck = crate::hijack::tests::truck(boat, &[("seat_driver", "VZ Heavy")]);
+        game.scene.boarded.clear();
+        game.scene.vehicles.push(truck);
+        let crew = |game: &crate::game::Game| -> Vec<u32> {
+            let crew = game.scene.vehicles[0].crew.iter();
+            crew.map(|c| crate::hijack::seat_hash(&c.0)).collect()
+        };
+        moves(game, boat, "g");
+        assert_eq!(crew(game), [gun]);
+        assert!(game.scene.boarded.is_empty(), "none waits for it");
+        // Into another.
+        moves(game, other, "d");
+        assert!(crew(game).is_empty());
+        assert_eq!(waiting(game, other), [(driver, "vz heavy".to_owned())]);
+    }
+
+    /// A template's own rider, whom the scripts never seated, leaves his seat
+    /// too as they put him in another.
+    #[test]
+    fn a_crews_own_rider_changes_seats() {
+        let (mut game, mut mission, boat) = boat_to_come(true, false);
+        let gun = m2_assets::name_hash("seat_gunner");
+        let mut fleet = super::Fleet::default();
+        let own = 0x4321;
+        let mut o = m2_game::api::Object::new("VZ Soldier", [0.0; 3]);
+        *o.vehicle = Some(boat);
+        o.comes_in_seat = Some(gun);
+        mission.world().borrow_mut().insert(own, o);
+        let run = format!("Vehicle.Enter({boat}, {own}, 'd', true)");
+        mission.run(&run, "test").unwrap();
+        obeyed(&mut game, &mut mission, &mut fleet);
+        let crew = game.scene.mission_crew(boat, "A Boat (Full)");
+        assert_eq!(crew.len(), 2);
+        assert!(!crew.iter().any(|c| crate::hijack::seat_hash(&c.0) == gun));
+    }
+
+    /// Two drivers in turn, the boat's seats known or not: the first gets out
+    /// and the second stays; the second gets out and neither is its driver.
+    #[test]
+    fn a_driver_put_out_of_his_seat_does_not_take_it_with_him() {
+        for (seated, first) in [(true, true), (true, false), (false, true), (false, false)] {
+            let mut made = boat_to_come(seated, false);
+            let boat = made.2;
+            let mut fleet = super::Fleet::default();
+            let (a, _) = enters(&mut made, &mut fleet, "VZ Officer", "d");
+            let (b, _) = enters(&mut made, &mut fleet, "VZ Heavy", "d");
+            let theirs = waiting(&made.0, boat);
+            let driver = m2_assets::name_hash("seat_driver");
+            assert_eq!(theirs, [(driver, "vz heavy".to_owned())]);
+            let (game, mission, _) = &mut made;
+            if first {
+                super::bring_out(game, mission, &mut fleet, a);
+                assert_eq!(waiting(game, boat), theirs, "seats known: {seated}");
+            }
+            super::bring_out(game, mission, &mut fleet, b);
+            assert_eq!(waiting(game, boat), [], "seats known: {seated}");
+        }
     }
 
     // A cancel of the scripts' own, she alive, is no death's; nor is one

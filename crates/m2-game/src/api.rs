@@ -796,6 +796,8 @@ pub enum Command {
         vehicle: u32,
         seat: String,
         instant: bool,
+        /// The seat they had till then ([`ScriptWorld::seat_held`]).
+        left: Option<(u32, u32)>,
     },
     /// A script set a helicopter's winch state (`Object.SetWinchState`:
     /// 0 retracted, 1 deployed, 2 deploying, 3 retracting).
@@ -2593,6 +2595,19 @@ impl ScriptWorld {
         });
     }
 
+    /// The vehicle `guid` rides and the name (hashed) of their seat in it.
+    /// Inferred: one put in as its driver whose seat isn't known has
+    /// `seat_driver`. Anyone else without a known seat has none.
+    pub fn seat_held(&mut self, guid: u32) -> Option<(u32, u32)> {
+        crate::vehicle_seats::in_vehicle(self, guid);
+        let vehicle = (*self.objects.get(&guid)?.vehicle)?;
+        let at = self.seats.spot(guid);
+        let known = at.seat.and_then(|s| self.seats.get(s)).map(|s| s.name);
+        let drives = at.kinds & crate::events::DRIVER != 0;
+        let name = known.or_else(|| drives.then(|| m2_assets::name_hash("seat_driver")))?;
+        Some((vehicle, name))
+    }
+
     /// Puts `guid` aboard `vehicle` in a seat of `kind` (`d`, `p`, `g`,
     /// `c`), as `Vehicle.Enter` names it.
     fn seat_by_type(&mut self, guid: u32, vehicle: u32, kind: u8) {
@@ -2804,6 +2819,7 @@ impl ScriptWorld {
                 vehicle: guid,
                 seat: "d".into(),
                 instant: true,
+                left: None,
             });
         }
         // A full one (`"Ka29b (Full)"`, a soldier delivery's) comes with its
@@ -2837,6 +2853,7 @@ impl ScriptWorld {
                     vehicle: guid,
                     seat: "p".into(),
                     instant: true,
+                    left: None,
                 });
             }
         }
@@ -6274,12 +6291,14 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
         // waits for `{hero, uCar, "d", "e"}` before its assets count as
         // loaded: read as "i", the wait never fired and a Retry after its
         // checkpoint left the contract unstarted (the 11-27 diagnostic run).
+        let left = w.seat_held(guid);
         w.seat_by_type(guid, vehicle, kind);
         w.commands.push(Command::EnterVehicle {
             guid,
             vehicle,
             seat,
             instant,
+            left,
         });
         values([Value::Boolean(true)])
     })?;

@@ -73,6 +73,7 @@ mod combat;
 mod config;
 mod coop;
 mod cover;
+mod crew_gun_check;
 mod death;
 mod decal_draw;
 mod destruct;
@@ -382,6 +383,9 @@ struct Options {
     /// `--soldier-round-check`: how fast soldiers' rounds and hers fly
     /// ([`soldier_round_check`]).
     soldier_round_check: bool,
+    /// `--crew-gun-check`: which guns of crewed vehicles fire at her
+    /// ([`crew_gun_check`]).
+    crew_gun_check: bool,
     /// `--vehicle-round-check`: how fast her vehicles' shells and rockets
     /// fly, and an AI gunner's ([`vehicle_round_check`]).
     vehicle_round_check: bool,
@@ -1213,6 +1217,7 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
             "--round-check" => o.round_check = true,
             "--spray-check" => o.spray_check = true,
             "--soldier-round-check" => o.soldier_round_check = true,
+            "--crew-gun-check" => o.crew_gun_check = true,
             "--vehicle-round-check" => o.vehicle_round_check = true,
             "--binocular-check" => o.binocular_check = true,
             "--back-blast-check" => o.back_blast_check = true,
@@ -2515,6 +2520,13 @@ fn run(
             anyhow::bail!("--soldier-round-check needs the game (--install)");
         };
         let pass = soldier_round_check::run(install)?;
+        errlog::exit(if pass { 0 } else { 1 });
+    }
+    if options.crew_gun_check {
+        let Some(install) = &install else {
+            anyhow::bail!("--crew-gun-check needs the game (--install)");
+        };
+        let pass = crew_gun_check::run(install)?;
         errlog::exit(if pass { 0 } else { 1 });
     }
     if options.vehicle_round_check {

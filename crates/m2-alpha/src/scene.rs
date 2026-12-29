@@ -1891,6 +1891,10 @@ pub struct Scene {
     /// guid ([`m2_game::mission::Mission::crew_of`]): an entity's own
     /// riders where its template has none.
     pub mission_crews: std::collections::HashMap<u32, Vec<(String, String)>>,
+    /// Whom the scripts seated in a vehicle not theirs in play yet, by its
+    /// guid: (seat, rider template, or `None` where one got out again). They
+    /// join its crew as it comes in ([`seat_boarded`]).
+    pub boarded: std::collections::HashMap<u32, Vec<Boarded>>,
     /// The entities whose vehicle the mission scripts have (made, or took
     /// over from the layers): one vehicle per entity, so the layers don't
     /// build these again ([`scripts_find`]).
@@ -2189,6 +2193,24 @@ impl ParkedVehicle {
             self.wrecked = true;
             self.debris_thrown = true;
         }
+    }
+}
+
+/// A seat of a vehicle not in play yet, and who the scripts have in it now
+/// ([`Scene::boarded`]).
+pub type Boarded = (String, Option<String>);
+
+/// Seats those the scripts put in a vehicle before it came into play, each
+/// in place of whoever has that seat; the rest of its crew stays. A seat
+/// somebody left again is empty. From the
+/// 360 code: a vehicle's riders are made with it (0x82408C30), and
+/// `Vehicle.Enter` (0x82347558) moves one person into one seat, putting out,
+/// of the others, only the one who sits there (0x822A03F8).
+pub fn seat_boarded(crew: &mut Vec<(String, String)>, boarded: Option<Vec<Boarded>>) {
+    let hash = |seat: &str| crate::hijack::seat_hash(seat);
+    for (seat, who) in boarded.into_iter().flatten() {
+        crew.retain(|c| hash(&c.0) != hash(&seat));
+        crew.extend(who.map(|who| (seat, who)));
     }
 }
 
@@ -3067,6 +3089,25 @@ fn load_cast(install: Install, hand: Vec<u32>, park: bool) -> Receiver<Loaded> {
 }
 
 impl Scene {
+    /// Who the scripts' vehicle `guid`, a `label`, comes into play with:
+    /// its layer's crew or its template's, and those the scripts seated in
+    /// it since ([`Scene::boarded`]).
+    pub(crate) fn mission_crew(&mut self, guid: u32, label: &str) -> Vec<(String, String)> {
+        let mut crew = match self.mission_crews.get(&guid) {
+            Some(own) if !own.is_empty() => {
+                eprintln!("mission vehicle {guid:#x}: its own crew {own:?}");
+                own.clone()
+            }
+            _ => self
+                .world
+                .as_ref()
+                .map(|w| w.index.template_db.crew(label))
+                .unwrap_or_default(),
+        };
+        seat_boarded(&mut crew, self.boarded.remove(&guid));
+        crew
+    }
+
     /// What the scene holds in memory by owner, for the memory log
     /// ([`crate::mem_log`]).
     pub fn memory(&self) -> Vec<(&'static str, Vec<Held>)> {
@@ -3212,6 +3253,7 @@ impl Scene {
             hero_face: Default::default(),
             frame: 0,
             mission_crews: Default::default(),
+            boarded: Default::default(),
             script_owned: Default::default(),
             adopt_on_load: Default::default(),
             world_loads: Default::default(),
@@ -4492,19 +4534,11 @@ impl Scene {
             }),
             Loaded::MissionVehicle(guid, spec, _) => {
                 eprintln!("mission vehicle {guid:#x}: {}", spec.label);
-                let crew = match self.mission_crews.get(&guid) {
-                    Some(own) if !own.is_empty() => {
-                        eprintln!("mission vehicle {guid:#x}: its own crew {own:?}");
-                        own.clone()
-                    }
-                    _ => self
-                        .world
-                        .as_ref()
-                        .map(|w| w.index.template_db.crew(&spec.label))
-                        .unwrap_or_default(),
-                };
+                let label = spec.label.clone();
+                let spec = tune(spec);
+                let crew = self.mission_crew(guid, &label);
                 let vehicle = ParkedVehicle {
-                    spec: tune(spec),
+                    spec,
                     model,
                     id: None,
                     wrecked: self.ruins.contains(&guid),
@@ -4572,6 +4606,7 @@ impl Scene {
                         self.mission_crews.get(&entity),
                         self.ruins.contains(&entity),
                     );
+                    seat_boarded(&mut vehicle.crew, self.boarded.remove(&entity));
                     eprintln!(
                         "island vehicle {entity:#x}: {} is the scripts' own (asked for as it loaded)",
                         vehicle.spec.label
