@@ -292,6 +292,11 @@ pub struct Game {
     /// How many times the scripts have cleared her GPS (`Player.ClearGPS`,
     /// 0x82439190), for the HUD, which keeps her destination.
     pub gps_clears: u32,
+    /// How long the first slice of the sun's shadows is, metres, as the
+    /// scripts last set it (`Graphics.SetShadowBaseDistance`, 0x82318038);
+    /// each further slice is three times the one before (0x82569110), so
+    /// the shadows' whole reach goes with it.
+    pub shadow_base: f32,
     /// The soldier script's count of deaths and rolls: what the dead
     /// leave ([`crate::drops`]), and how many have.
     drops: Drops,
@@ -762,6 +767,7 @@ impl Game {
             shake_view: Default::default(),
             earned: Vec::new(),
             gps_clears: 0,
+            shadow_base: m2_game::ported_play::SHADOW_BASE_DISTANCE,
             drops: Drops::default(),
             dropped: 0,
             refused: std::collections::HashSet::new(),
@@ -5578,6 +5584,8 @@ impl Game {
         if self.support.looking().is_some() {
             satellite_look(&mut view.lighting);
         }
+        view.lighting.shadow_distance *=
+            self.shadow_base / m2_game::ported_play::SHADOW_BASE_DISTANCE;
         self.picture.apply(&mut view.lighting);
         // The game's motion blur, beating in her survival mode.
         view.lighting.motion_blur = self.combat.motion_blur;

@@ -362,6 +362,21 @@ mod tests {
         assert!(Cascades::new(&view(), Vec3::new(0.0, 0.5, 1.0), 200.0).is_none());
     }
 
+    /// Every slice goes with the shadow distance, as the original's go with
+    /// its base distance (0x82569110): a fifth of one, a fifth of the other.
+    #[test]
+    fn a_shorter_base_distance_shortens_every_slice() {
+        let usual = crate::Lighting::default().shadow_distance;
+        let ends = |distance| {
+            Cascades::new(&view(), Vec3::new(-0.4, -1.0, 0.3), distance)
+                .unwrap()
+                .splits
+        };
+        for (short, long) in ends(usual * 0.2).into_iter().zip(ends(usual)) {
+            assert!((short - long * 0.2).abs() < 0.1, "{short} for {long}");
+        }
+    }
+
     /// The first entries of the 360's bias tables (0x82DE8CA8, 0x82DE8CB8),
     /// its depths running the other way.
     #[test]
