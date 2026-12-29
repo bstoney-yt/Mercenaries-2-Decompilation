@@ -4,8 +4,9 @@
 //! # The rule
 //!
 //! From the 360 code and its own shaders (`PgCloudGenFP1`,
-//! `PgCloudRenderVP1`, `PgCloudRenderFP1`; set up at 0x821CE450, drawn at
-//! 0x821CEA28, 0x821CEDD0 and 0x821CF750):
+//! `PgCloudRenderVP1`, `PgCloudRenderFP1`; set up at 0x821CE450, the mass map
+//! drawn at 0x821CEA28 and the clouds at 0x821CEDD0, into a picture of half
+//! the size that 0x821CF750 lays over the frame):
 //!
 //! 1. **The mass map.** Four layers of one tiling noise texture, each a
 //!    channel of its own (alpha, red, green, blue) at an offset of its own,

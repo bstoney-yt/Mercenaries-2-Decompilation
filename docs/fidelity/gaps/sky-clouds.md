@@ -21,8 +21,9 @@ its shader file, which names them. All of it is in our own words.
 | Deck | A flat disc round the camera that goes where it goes. Its middle is 750 m up, its underside half of `Thickness` lower. The map repeats every 5,600 m. It fades by the square of the distance from 4 km to nothing at 7 km | Recovered code: 0x821CD518, 0x821CEDD0, 0x821CFE58, `PgCloudRenderVP1`; constants 0x820BB644, 0x820F8C88, 0x820F8DAC, 0x820F8DA8 |
 | Thickness | The mass is how far a cloud hangs from the deck's top. A ray goes from underside to top in steps of an eighth until it meets the cloud, and takes the mass there | Recovered code: `PgCloudRenderFP1` |
 | Opacity | `OpacitySrcMin`..`OpacitySrcMax` of mass becomes `OpacityDstMin`..`OpacityDstMax`; only the end result is held to 0..1 | Recovered code: `PgCloudRenderFP1` |
-| Light | As in the other note, now with the mass at the point met. Before, ours took the opacity for the mass | Recovered code: `PgCloudRenderFP1`, 0x821CF750 |
+| Light | As in the other note, now with the mass at the point met. Before, ours took the opacity for the mass | Recovered code: `PgCloudRenderFP1`, drawn by 0x821CEDD0 |
 | Air | All of it, not a quarter. The vertex shader measures from the eye's place in the world to a point given relative to the eye, so the air on the clouds depends on how far the camera is from the world's middle. This looks like a slip of the original; it is kept | Recovered code: `PgCloudRenderVP1`, 0x821CEDD0. That the constant it reads is the eye's place in the world is Inferred, from `PgSkyVP` using it so |
+| Composite | The clouds are drawn into a picture of half the frame's size, `CloudOut`, and a second pass with shaders of its own lays that picture over the frame. Not ported: ours draws them straight onto the sky | Recovered code: target set up at 0x821CE450, filled by 0x821CEDD0 (`PgCloudRenderVP1`, `PgCloudRenderFP1`), laid over by 0x821CF750 (`PgCloudRenderVP2`, `PgCloudRenderFP2`) |
 | Order | After the sky and the sun's disc | Recovered code: 0x821D0A28 |
 
 **Recovered data**, record `Default` of region 0xCC376, the light of the
@@ -75,7 +76,8 @@ Gone with the invented clouds: `M2_CLOUDS=old` (`off` stays), `M2_CLOUD_FADE`,
   (weights, cut, movement, height, fade, opacity, darkness), four in
   `crates/m2-render/src/gpu/shader.rs`, and
   `clouds_take_their_shape_and_cover_from_the_record`,
-  `clouds_slide_on_from_where_they_are_as_the_region_changes` and
+  `clouds_slide_on_from_where_they_are_as_the_region_changes` (through the
+  call that gives the game's light to the renderer) and
   `clouds_take_the_records_own_light_fields` in
   `crates/m2-engine/src/atmosphere.rs`.
 - On a graphics card, `crates/m2-render/tests/gpu.rs`:

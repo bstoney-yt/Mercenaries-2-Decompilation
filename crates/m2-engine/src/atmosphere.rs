@@ -1059,7 +1059,7 @@ impl Atmosphere {
     /// Puts the ambient cube, sunlight strength, rim light, haze, bloom,
     /// grade and cloud settings into `lighting` (not the cloud noise
     /// texture, which the world loads, nor how far the clouds have slid,
-    /// [`AtmosphereMix::cloud_offsets`]).
+    /// which [`AtmosphereMix::apply`] adds).
     pub fn apply(&self, lighting: &mut Lighting) {
         let decode = |c: Vec3| c.max(Vec3::ZERO).powf(GAMMA);
         lighting.ambient_cube = self.ambient_cube.map(decode);
@@ -1450,9 +1450,13 @@ impl AtmosphereMix {
         }
     }
 
-    /// How far the clouds' layers have slid.
-    pub fn cloud_offsets(&self) -> [[f32; 2]; 4] {
-        self.drift.offsets()
+    /// Puts the light now into `lighting` ([`Atmosphere::apply`]), and how
+    /// far the clouds' layers have slid. Returns that light.
+    pub fn apply(&self, default: &Atmosphere, lighting: &mut Lighting) -> Atmosphere {
+        let now = self.current(default);
+        now.apply(lighting);
+        lighting.clouds.offsets = self.drift.offsets();
+        now
     }
 
     /// Seconds into the latest change of region or record.
@@ -2033,7 +2037,7 @@ mod tests {
 
     #[test]
     fn clouds_take_the_records_own_light_fields() {
-        // 0x821CF750 hands the cloud shader Thickness x DarknessK x 0.001,
+        // 0x821CEDD0 hands the cloud shader Thickness x DarknessK x 0.001,
         // PhaseK, PhaseScale and the tone blended by LightBlend.
         let clear = Atmosphere {
             cloud_darkness: 10.0,
@@ -2141,7 +2145,8 @@ mod tests {
     }
 
     // The clouds slide by the scroll of the light that holds (0x821CD800):
-    // crossing into a region changes how fast, not where they are.
+    // crossing into a region changes how fast, not where they are. Read
+    // from the lighting the game hands to the renderer.
     #[test]
     fn clouds_slide_on_from_where_they_are_as_the_region_changes() {
         let scrolling = |u: f32, v: f32| Atmosphere {
@@ -2162,7 +2167,11 @@ mod tests {
             ..AtmosphereMix::default()
         };
         let near = |mix: &AtmosphereMix, u: f32, v: f32| {
-            let o = mix.cloud_offsets();
+            let mut lighting = Lighting::default();
+            let now = mix.apply(&default, &mut lighting);
+            assert_eq!(now, mix.current(&default));
+            assert_eq!(lighting.clouds.tone, now.tone, "the light with it");
+            let o = lighting.clouds.offsets;
             assert!(
                 (o[0][0] - u).abs() < 1e-5 && (o[1][1] - v).abs() < 1e-5,
                 "{o:?}, not {u} and {v}"
