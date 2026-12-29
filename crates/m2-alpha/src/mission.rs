@@ -3268,9 +3268,9 @@ impl MissionLink {
                 for &g in &r.dropped {
                     self.vehicles.landing.insert(g, mission.now() + LANDING);
                 }
+                r.tell(mission);
                 self.vehicles.dropped.extend(r.dropped);
-                mission.arrived(r.pilot, r.to.to_array());
-                self.counts.arrived += 1;
+                self.counts.arrived += u32::from(r.done);
             }
             for (g, copter) in scene.flights.take_taken() {
                 mission.set_winched(g, Some(copter));

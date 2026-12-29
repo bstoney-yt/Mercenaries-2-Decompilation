@@ -41,7 +41,9 @@ Test: `a_delivery_helicopter_is_a_helicopter_to_the_scripts`.
   not measured.
 - Whole loads that got out 36 m up (AllCon050) and 173 to 208 m up (PmcCon002)
   on 2026-12-28 have no order to run after them, so this does not explain
-  them. Not looked into. Fall damage was left alone.
+  them. Looked into since:
+  [delivery-with-no-landing-spot.md](delivery-with-no-landing-spot.md). Fall
+  damage was left alone.
 
 ## Play check
 
