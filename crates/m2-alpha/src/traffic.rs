@@ -1814,7 +1814,10 @@ pub(crate) mod tests {
 
     /// A placed truck, the scripts' (its guid `entity`), on flat ground
     /// at the origin, with a patrol of its own and `crew`.
-    fn truck_on_patrol(entity: u32, crew: &[&str]) -> (Traffic, Physics, Vec<ParkedVehicle>) {
+    pub(crate) fn truck_on_patrol(
+        entity: u32,
+        crew: &[&str],
+    ) -> (Traffic, Physics, Vec<ParkedVehicle>) {
         let mut spec = crate::npc::tests::tank(m2_engine::VehicleTuning::default());
         spec.kind = "car".into();
         spec.tracked = false;

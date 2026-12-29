@@ -212,6 +212,9 @@ impl PathMoves {
         };
         m.route.points.clear();
         m.lap.clear();
+        // Its place is on what it followed, which may be its searched way.
+        m.follower.reset();
+        m.sought = None;
         m.quiet = true;
         m.brakes = false;
         true
@@ -493,6 +496,38 @@ mod tests {
             0.0,
         );
         assert!(p.moves.contains_key(&7));
+    }
+
+    /// Its goals cleared on a later stretch of the way it looked for, to a
+    /// path's start or to one place, it parks at its next step.
+    #[test]
+    fn a_driver_cleared_partway_along_its_searched_way_parks() {
+        let z = |z: f32| Vec3::new(0.0, 0.0, z);
+        for route in [vec![z(60.0)], vec![z(60.0), z(90.0)]] {
+            let (_, mut p, v) = crate::traffic::tests::truck_on_patrol(7, &["seat_driver"]);
+            let mut paths = PathMoves::default();
+            let mode = PathMode::Oneway;
+            paths.start(7, 1, route.clone(), route, mode, Some(0.4), 0.0);
+            paths.moves.get_mut(&7).unwrap().sought = Some(Way {
+                points: vec![z(0.0), z(5.0), z(10.0), z(60.0)],
+            });
+            let mut step = |paths: &mut PathMoves| {
+                p.step(1.0 / 60.0);
+                paths.drive(&mut p, &v, None, &|_| Vec::new(), 1.0 / 60.0);
+                p.vehicle_transform(v[0].id.unwrap()).unwrap().w_axis.z
+            };
+            let mut at = 0.0;
+            for _ in 0..600 {
+                at = step(&mut paths);
+                if at > 20.0 {
+                    break;
+                }
+            }
+            assert!(at > 20.0 && !paths.moves[&7].begun, "at {at:.1}");
+            assert!(paths.stop(7));
+            step(&mut paths);
+            assert!(paths.moves.is_empty() && paths.take_ended().is_empty());
+        }
     }
 
     /// A `Stop` takes the place of the path, a path that of the `Stop`;

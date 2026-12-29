@@ -61,6 +61,8 @@ that ran on far past a corner could have been taken to be done.
 - `sent_off_beside_its_first_point_it_drives_round_corners_to_the_end`: sent
   off as the ambulance is (not its real path), it gets round square corners
   up to 6.4 m wide of their points and to the end.
+- `a_driver_cleared_partway_along_its_searched_way_parks` (`paths.rs`): goals
+  cleared (`Ai.RemoveGoal`) on the way to a path's start or to one place.
 - `overshooting_a_corner_takes_nothing_off_what_is_left`,
   `it_has_arrived_half_its_wider_side_and_0_4_m_short`,
   `a_boat_reaches_one_and_a_half_to_two_lengths` (`m2-engine`
