@@ -391,6 +391,14 @@ mod tests {
             assert!((0.5..1.0).contains(&z), "slice {i}: {z}");
         }
         assert_eq!(BIAS.constant as f32 * 2f32.powi(-24), 2f32.powi(-20));
+        // And the maps are drawn with it: the pipeline can't be asked
+        // without a graphics card, so its source is. On a card
+        // `lit_ground_does_not_shade_itself` sees it at work.
+        let source = include_str!("mod.rs");
+        let from = source.find("fn ensure_shadow_pipeline").unwrap();
+        let pipeline = &source[from..];
+        let pipeline = &pipeline[..pipeline.find("\n    }").unwrap()];
+        assert!(pipeline.contains("bias: shadow::BIAS,"));
     }
 
     #[test]
