@@ -39,6 +39,7 @@ pub mod bink;
 pub mod binocular_camera;
 pub mod blast_cover;
 pub mod blend;
+pub mod blob_shadow;
 pub mod boat_attack;
 pub mod bone_spin;
 pub mod camera_blend;

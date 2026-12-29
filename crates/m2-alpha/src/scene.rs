@@ -5180,6 +5180,9 @@ impl Scene {
         let eye = view.eye();
         // What is drawn long and thin this frame, for the log (#1648).
         let mut lines: Vec<Line> = Vec::new();
+        // The dark patches under what is drawn ([`m2_engine::blob_shadow`]):
+        // its model, its bounds, its place, and whether it is a person.
+        let mut blobs: Vec<(u32, (Vec3, Vec3), Mat4, bool)> = Vec::new();
         queue.with_places(std::mem::take(&mut self.places), self.repeated_frame);
         // Faces of people not drawn for a while are let go.
         self.frame += 1;
@@ -5323,6 +5326,7 @@ impl Scene {
                 let within = (Vec3::ZERO, reach(&v.spec.rest, v.spec.bounds));
                 lines.extend(pulled("vehicle part", i as u64, at, &nodes, within));
                 v.model.draw_posed(backend, queue, at, &nodes, &[])?;
+                blobs.push((v.model.hash, v.model.bounds, at, false));
                 // Its mounted weapons' own models at their hardpoints, on
                 // its posed nodes, so they turn with its turret and rings
                 // ([`m2_engine::weapons::mount_models`]). The link's own
@@ -5374,6 +5378,12 @@ impl Scene {
         let hanging = self.flights.draw(queue, &self.vehicles);
         queue.moved(true);
         self.strikes.draw(queue, &self.flights);
+        blobs.extend(
+            hanging
+                .drawn
+                .into_iter()
+                .map(|(m, b, at)| (m, b, at, false)),
+        );
         for (hook, load, guid) in hanging.cables {
             self.effects.cable(queue, hook, load);
             lines.push(Line {
@@ -5390,6 +5400,7 @@ impl Scene {
                 .posed_nodes_aimed(&[], v.rolled, v.turret, v.gun, &v.aims);
             queue.place("hung", i as u64, &[at]);
             v.model.draw_posed(backend, queue, at, &nodes, &[])?;
+            blobs.push((v.model.hash, v.model.bounds, at, false));
         }
         if let Some(player) = &self.player
             && !self.hide_player
@@ -5434,6 +5445,12 @@ impl Scene {
                 None
             };
             model.draw_posed_face(backend, queue, body, &nodes, &skin, None, face)?;
+            // Riding, she has no dark patch, as nobody aboard does
+            // (0x8229B478).
+            if player.driving.is_none() && !player.seated {
+                let at = if fallen { npc::lying_at(&nodes) } else { body };
+                blobs.push((model.hash, model.bounds, at, true));
+            }
             // Throwing, the grenade is in her hand until it goes; calling
             // a support strike, the designator is. Her rifle is her own or
             // the carbine ([`crate::combat::Rifle`]).
@@ -5531,6 +5548,7 @@ impl Scene {
             let (nodes, skin) = rig.posed();
             queue.place("puppet", 0, &[p.model_matrix()]);
             model.draw_posed(backend, queue, p.model_matrix(), &nodes, &skin)?;
+            blobs.push((model.hash, model.bounds, p.model_matrix(), true));
             p.drawn.set(p.drawn.get() + 1);
         }
         for n in &self.people.npcs {
@@ -5560,6 +5578,7 @@ impl Scene {
                 ));
                 queue.place("person", n.uid, &nodes);
                 model.draw_posed_as(backend, queue, Mat4::IDENTITY, &nodes, &skin, outfit)?;
+                blobs.push((model.hash, model.bounds, npc::lying_at(&nodes), true));
                 continue;
             }
             let (nodes, skin) = n.rig.posed();
@@ -5577,6 +5596,7 @@ impl Scene {
                 }
             }
             model.draw_posed_face(backend, queue, body, &nodes, &skin, outfit, face)?;
+            blobs.push((model.hash, model.bounds, body, true));
             // Only what their template hands them.
             if let Some(w) = self.arsenal.in_persons_hand(n)
                 && let Some(at) =
@@ -5586,6 +5606,17 @@ impl Scene {
                 w.model.draw(queue, at);
             }
         }
+        if let Some(world) = &self.world {
+            let boxes: Vec<_> = blobs
+                .iter()
+                .filter_map(|&(model, bounds, at, person)| {
+                    world.blob_box(model, bounds, at, person)
+                })
+                .collect();
+            backend.draw_blobs(&boxes)?;
+            self.dark_patches = boxes.iter().map(|b| b.to_world.w_axis.truncate()).collect();
+        }
+        // Those riding have no dark patch (0x8229B478).
         let riders = self.riders.iter();
         let riders = riders.chain(self.dying_riders.iter().map(|d| &d.rider));
         for (i, r) in riders.enumerate() {
@@ -6839,6 +6870,100 @@ pub(crate) mod tests {
         assert_eq!(c.at, lying.at);
         assert!((c.age - 6.0).abs() < 1e-3);
     }
+    /// The game's dark patches (0x821C4A08): one under each vehicle, its
+    /// own record's and as large as its record says of its bounds, and one
+    /// under each person on foot; none under who rides (0x8229B478).
+    #[test]
+    fn a_dark_patch_lies_under_who_stands_and_every_vehicle_but_no_rider() {
+        use m2_engine::blob_shadow::BlobShadow;
+        use m2_render::{Command, RecordingBackend, TextureDesc, TextureFormat};
+        let mut backend = RecordingBackend::new();
+        let desc = TextureDesc {
+            width: 1,
+            height: 1,
+            format: TextureFormat::Rgba8Unorm,
+        };
+        let maps = [1, 2].map(|_| backend.create_texture(&desc, &[&[0; 4]]).unwrap());
+        let blob = |texture, relative| BlobShadow {
+            texture,
+            translation: Vec3::ZERO,
+            scale: Vec3::new(1.5, 1.0, 1.25),
+            relative,
+            darkness: 0.85,
+        };
+        let mut index = m2_engine::WorldIndex::default();
+        index.template_db.blob_shadows.insert(77, blob(0xb0, true));
+        index.template_db.person_blob = Some(blob(0xa0, false));
+        let mut world = m2_engine::World::by_hand(index).unwrap();
+        world.blob_textures.insert(0xa0, maps[0]);
+        world.blob_textures.insert(0xb0, maps[1]);
+        let mut scene = Scene::new(&mut backend).unwrap();
+        // A tank of the model with a record and one of a model without.
+        for (hash, x) in [(77, 20.0), (78, 40.0)] {
+            let spec = crate::npc::tests::tank(Default::default());
+            let id = world
+                .physics
+                .add_vehicle(&spec, Vec3::new(x, 0.0, 0.0), 0.0);
+            let mut v = crate::traffic::tests::parked(spec, id, hash);
+            v.model.hash = hash;
+            v.model.bounds = (Vec3::new(-2.0, 0.0, -4.0), Vec3::new(2.0, 3.0, 4.0));
+            scene.vehicles.push(v);
+        }
+        let tank = world
+            .physics
+            .vehicle_transform(scene.vehicles[0].id.unwrap())
+            .unwrap();
+        scene.world = Some(world);
+        // Someone on foot, and someone aboard.
+        let mut people = People::default();
+        people
+            .kinds
+            .push(crate::npc::tests::kind("vz_hum_soldier", false));
+        let stands = Vec3::new(3.0, 0.0, 0.0);
+        let post = crate::npc::Brain::Post { facing: 0.0 };
+        let mut n = crate::npc::Npc::new(0, &crate::npc::tests::rig(), stands, 0.0, post, Some(1));
+        n.landed = true;
+        let body = n.model_matrix();
+        people.npcs.push(n);
+        scene.people = people;
+        scene.riders.push(crate::hijack::Rider {
+            vehicle: 0,
+            seat: 0,
+            kind: 0,
+            rig: crate::npc::tests::rig(),
+            outfit: Vec::new(),
+            frame: Mat4::from_translation(Vec3::new(-5.0, 0.0, 0.0)),
+            body: m2_engine::weapons::SeatedBody::READ,
+            prop: None,
+            guid: None,
+            seat_idle: None,
+        });
+        let view = View::perspective(Vec3::Y * 2.0, Vec3::Z, 1.0, 1.0, 0.1, 100.0);
+        backend.begin_frame(&view).unwrap();
+        let mut queue = DrawQueue::new();
+        let fight = combat::Combat::default();
+        scene.draw(&mut backend, &mut queue, &view, &fight).unwrap();
+        let boxes: Vec<_> = backend
+            .commands()
+            .iter()
+            .filter_map(|c| match c {
+                Command::DrawBlobs(b) => Some(b.clone()),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        assert_eq!(boxes.len(), 2, "{boxes:?}");
+        assert_eq!((boxes[0].texture, boxes[0].darkness), (maps[1], 0.85));
+        // 1.5 of 4 m wide, 1 m high, 1.25 of 8 m long, about its foot.
+        let half = boxes[0].to_world.transform_point3(Vec3::splat(0.5));
+        let want = tank.transform_point3(Vec3::new(3.0, 0.5, 5.0));
+        assert!(half.abs_diff_eq(want, 1e-3), "{half} for {want}");
+        assert_eq!(boxes[1].texture, maps[0]);
+        let under = boxes[1].to_world.w_axis.truncate();
+        assert!(under.abs_diff_eq(body.w_axis.truncate(), 1e-3), "{under}");
+        assert_eq!(scene.dark_patches.len(), 2);
+    }
+
     #[test]
     fn the_360s_sprint_is_a_gait_of_its_own() {
         // Jennifer's paces: 2, 5, 7 and 12 m/s.

@@ -618,6 +618,12 @@ pub struct Templates {
     /// What each projectile does where it lands, by id
     /// ([`crate::durability::projectiles`]).
     pub projectiles: HashMap<u32, crate::durability::Projectile>,
+    /// The soft dark patch under each model that has one, by model
+    /// ([`crate::blob_shadow`]).
+    pub blob_shadows: HashMap<u32, crate::blob_shadow::BlobShadow>,
+    /// The one under every person, for a hero dressed in a model no
+    /// template names ([`crate::blob_shadow::person`]).
+    pub person_blob: Option<crate::blob_shadow::BlobShadow>,
     /// Each template's `ModifierKey` for its whole, by id: the damage
     /// table's row that says what each kind of damage does to its objects
     /// (`PropFragile`, `Prop`, `Fence`, `Car`, ...;
@@ -1689,6 +1695,7 @@ impl Templates {
                 Some((h, m2_assets::chatter::ChatterTable::parse(&data).ok()?))
             })
             .collect();
+        let blobs = crate::blob_shadow::templates(&db);
         let model_of = db.hashes("ModelName");
         let engines = engine_banks(&db);
         let mut kinds: HashMap<u32, VehicleKind> = HashMap::new();
@@ -1892,6 +1899,11 @@ impl Templates {
             initial_velocities: crate::initial_velocity::read(&db),
             wind: crate::wind_sway::templates(&db),
             projectiles: crate::durability::projectiles(&db),
+            blob_shadows: crate::blob_shadow::by_model(&blobs, &model_of),
+            person_blob: crate::blob_shadow::person(
+                &blobs,
+                crate::tuning::human_physics(&db).keys(),
+            ),
             modifiers: crate::durability::modifier_keys(&db),
             buoyancy: crate::durability::buoyancy(&db),
             fake_masses: crate::durability::fake_masses(&db),
