@@ -11312,6 +11312,20 @@ impl Combat {
         self.explode_keyed(f, at, blast, None);
     }
 
+    /// What the damage table's `Hero` row takes of a blast of kind `key`
+    /// (0x82291640 -> 0x823987D0: a key the table lacks finds its first
+    /// column); without a table or a key, the cells as read
+    /// ([`HeroDamage`]).
+    fn on_her(&self, key: Option<u32>) -> f32 {
+        let named = |name| key == Some(m2_assets::name_hash(name));
+        match (self.damage_table.as_ref(), key) {
+            (Some(t), Some(k)) => t.cell(m2_assets::name_hash("Hero"), k),
+            _ if named("ExplosionLarge") => self.hero_damage.explosion_large,
+            _ if named("BulletLarge") => self.hero_damage.bullet_large,
+            _ => self.hero_damage.explosion,
+        }
+    }
+
     /// [`explode_blast`](Self::explode_blast) of a round whose own
     /// `DamageKey` is `key` (a rocket's `Rocket`): a vehicle part with a
     /// key of its own at the blast's heart (a tank's weak point) has the
@@ -11357,13 +11371,7 @@ impl Combat {
         // Her cell: the damage table's `Hero` row for the blast's own key,
         // a key the table lacks finding its first column (0x82291640 ->
         // 0x823987D0); without a table, the cells as read.
-        let hers = match (self.damage_table.as_ref(), b.key) {
-            (Some(t), Some(k)) => t.cell(m2_assets::name_hash("Hero"), k),
-            _ if b.key == Some(m2_assets::name_hash("ExplosionLarge")) => {
-                self.hero_damage.explosion_large
-            }
-            _ => self.hero_damage.explosion,
-        };
+        let hers = self.on_her(b.key);
         let reach = b.radius.max(0.5);
         let in_cone = |p: Vec3| {
             cone.is_none_or(|(arc, facing)| m2_engine::blast_cover::in_arc(arc, facing, at, p))
@@ -11593,7 +11601,11 @@ impl Combat {
             BOMB,
             0.0,
             (false, None),
-            (hers.explosion_large, "ExplosionLarge", push),
+            (
+                hers.explosion_large,
+                m2_assets::name_hash("ExplosionLarge"),
+                push,
+            ),
         );
         self.show_fx(fx::BOMB, at);
         self.harm(
@@ -11602,7 +11614,7 @@ impl Combat {
             BOMB_FRAG,
             0.0,
             (true, None),
-            (hers.bullet_large, "BulletLarge", None),
+            (hers.bullet_large, m2_assets::name_hash("BulletLarge"), None),
         );
         self.effect(
             Effect::Fire {
@@ -11663,7 +11675,8 @@ impl Combat {
         radius: f32,
         damage: f32,
         least: f32,
-        (template, detail, push): (
+        (template, kind, detail, push): (
+            Option<u32>,
             Option<u32>,
             Option<u32>,
             Option<m2_engine::durability::BlastPush>,
@@ -11679,15 +11692,18 @@ impl Combat {
         } else {
             Sound::Explosion { at, of }
         });
-        // The strikes' ordnance keys aren't read yet: an `Explosion`.
-        let hers = self.hero_damage.explosion;
+        // Its template's own `DamageKey`, as the 360's explosion record
+        // takes it when made (0x82291440) and scales all it reaches by
+        // (0x82291640); where none is read, an `Explosion` (inferred).
+        let key = kind.unwrap_or_else(|| m2_assets::name_hash("Explosion"));
+        let hers = self.on_her(Some(key));
         self.harm(
             f,
             at,
             (radius, damage),
             least,
             (false, detail),
-            (hers, "Explosion", push),
+            (hers, key, push),
         );
         self.show_fx(
             if radius >= BOMB.0 {
@@ -11732,21 +11748,23 @@ impl Combat {
         radius: f32,
         damage: f32,
         least: f32,
-        (template, detail): (u32, Option<u32>),
+        (template, kind, detail): (u32, Option<u32>, Option<u32>),
     ) {
         self.sounds.push(Sound::Frag {
             at,
             of: Blasted::Id(template),
         });
-        // Frag, as the satellite bomb's: a `BulletLarge`.
-        let hers = self.hero_damage.bullet_large;
+        // Its own `DamageKey`, as [`blast`](Self::blast)'s; where none is
+        // read, the satellite bomb's frag's (inferred).
+        let key = kind.unwrap_or_else(|| m2_assets::name_hash("BulletLarge"));
+        let hers = self.on_her(Some(key));
         self.harm(
             f,
             at,
             (radius, damage),
             least,
             (false, detail),
-            (hers, "BulletLarge", None),
+            (hers, key, None),
         );
     }
 
@@ -11771,7 +11789,7 @@ impl Combat {
             BOMB_FINAL,
             0.0,
             (false, None),
-            (hers, "ExplosionLarge", push),
+            (hers, m2_assets::name_hash("ExplosionLarge"), push),
         );
         self.show_fx(fx::FINAL, at);
         self.effect(
@@ -11802,7 +11820,7 @@ impl Combat {
         (radius, damage): (f32, f32),
         least: f32,
         (cover, detail): (bool, Option<u32>),
-        (hers, key, push): (f32, &str, Option<m2_engine::durability::BlastPush>),
+        (hers, key, push): (f32, u32, Option<m2_engine::durability::BlastPush>),
     ) {
         // The 360's falloff (0x82291640): `max(least, damage x (1 - d /
         // radius))` within the reach, `least` the template's `MinDamage`.
@@ -11825,7 +11843,7 @@ impl Combat {
                 + usize::from(boxed(f.player.character.position));
             m2_engine::blast_cover::mode(dt, targets)
         });
-        let key = Some(m2_assets::name_hash(key));
+        let key = Some(key);
         f.people.watch_blast(f.physics, at, radius);
         let physics: &Physics = f.physics;
         let shielded = |to: Vec3, gun: Option<u32>| {
@@ -15879,7 +15897,7 @@ pub(crate) mod tests {
                 10.0,
                 100.0,
                 least,
-                (0, None),
+                (0, None, None),
             );
             combat.tally.taken_blasts
         };
@@ -15923,7 +15941,7 @@ pub(crate) mod tests {
                 10.0,
                 100.0,
                 0.0,
-                (0, None),
+                (0, None, None),
             );
             combat.tally.taken_blasts
         };
@@ -15966,7 +15984,7 @@ pub(crate) mod tests {
                 explosives: &mut [],
             };
             let at = field.player.character.position + at;
-            combat.harm_at(&mut field, at, 10.0, 100.0, least, (0, Some(1)));
+            combat.harm_at(&mut field, at, 10.0, 100.0, least, (0, None, Some(1)));
             combat.tally.taken_blasts
         };
         let near = Vec3::new(3.0, 1.0, 0.0);
@@ -17477,7 +17495,7 @@ pub(crate) mod tests {
         // The satellite bomb's frag: no `Detail`, what stands between
         // stops it.
         let frag = |c: &mut Combat, f: &mut Field<'_>| {
-            let hers = (1.0, "BulletLarge", None);
+            let hers = (1.0, m2_assets::name_hash("BulletLarge"), None);
             c.harm(f, near, (20.0, 100.0), 0.0, (true, None), hers);
         };
         assert!(left(Some(7), &blast) <= 0.0);
