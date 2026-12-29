@@ -11569,12 +11569,16 @@ impl People {
             .collect()
     }
 
-    /// Those following her on foot by a role: who, where they are, and
-    /// the role (its `MaxDistance` is where they give up).
+    /// Those coming after her on foot by a role: who, where they are, and
+    /// the role (its `MaxDistance` is where they give up). Not one the
+    /// scripts sent elsewhere meanwhile, whose role stands.
     pub fn follow_ranges(&self) -> Vec<(u32, Vec3, FollowRole)> {
-        self.roles
-            .iter()
-            .filter_map(|(&e, &role)| Some((e, self.place_of(e)?, role)))
+        (self.npcs.iter())
+            .filter(|n| n.alive && matches!(n.brain, Brain::Follow { .. }))
+            .filter_map(|n| {
+                let who = n.spawn?;
+                Some((who, n.character.position, *self.roles.get(&who)?))
+            })
             .collect()
     }
 
