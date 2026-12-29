@@ -37,7 +37,8 @@ All in `crates/m2-alpha/src/autoplay.rs`.
   gets out too, and keeps to that until she is out, also if she rolls on past.
 - A thing to blow up is left to the straight distance, as before.
 - A vehicle she got out of for want of headway is not taken again for these
-  goals, or she would get in and out of it by turns.
+  goals, or she would get in and out of it by turns. The next vehicle put in
+  its slot is another one and may be taken.
 - Boats, helicopters, crewed or wrecked vehicles, ones in the water, with goods
   on them or outside the scripts' bounds are not taken.
 
@@ -47,7 +48,8 @@ The tests are `a_far_outpost_is_driven_to_in_an_empty_vehicle_by_her`,
 `a_far_person_to_shoot_is_driven_to_and_got_out_by`,
 `by_a_high_place_with_nobody_there_she_gets_out_once`,
 `below_a_high_target_she_gets_out_for_a_person_only`,
-`only_a_person_to_shoot_is_waited_for_on_foot` and a case in
+`only_a_person_to_shoot_is_waited_for_on_foot`,
+`a_vehicle_in_a_stalled_ones_slot_is_taken_to_a_far_outpost` and a case in
 `she_gets_out_of_her_vehicle_by_an_outposts_flag`.
 
 ## Not changed

@@ -1611,6 +1611,7 @@ impl Autoplay {
     /// one she never drove or left is there now.
     fn forget_reused(&mut self, scene: &crate::scene::Scene) {
         for i in scene.reused_since(&mut self.reused_seen) {
+            self.stalled_rides.retain(|&r| r != i);
             self.left_rides.retain(|&r| r != i);
             self.ridden.retain(|&r| r != i);
             self.ride = self.ride.filter(|&r| r != i);
@@ -10631,6 +10632,27 @@ mod tests {
         // At the wheel she goes on to it.
         let driving: With<'_> = &|g, _| g.scene.player.as_mut().unwrap().driving = Some(0);
         assert!(walks(&goal(1600.0, &[0.0, 27.0], driving)));
+    }
+
+    /// A vehicle that got her nowhere is not taken again, but the next one
+    /// in its slot is another vehicle: she takes that. Bot behaviour, not
+    /// the game's.
+    #[test]
+    fn a_vehicle_in_a_stalled_ones_slot_is_taken_to_a_far_outpost() {
+        let mut game = on_foot_among(Vec::new());
+        (game.scene.vehicles).push(an_empty_car(0x82, Vec3::X * 27.0));
+        let mut auto = Autoplay {
+            stalled_rides: vec![0],
+            ..Default::default()
+        };
+        let marks = [a_mark("outpost", 1600.0)];
+        auto.step(&mut game, &marks, &[], &[], 1.0 / 60.0);
+        assert!(matches!(auto.goal, Some(Goal::Reach { target: 0x51, .. })));
+        game.scene.vehicles[0].leave();
+        (game.scene).fill_slot_for_test(an_empty_car(0x83, Vec3::X * 27.0));
+        assert_eq!(game.scene.vehicles.len(), 1);
+        auto.step(&mut game, &marks, &[], &[], 1.0 / 60.0);
+        assert_eq!(auto.goal, Some(Goal::Board(0)));
     }
 
     /// GurCon005 on the 12-28 nightly, on made-up places: 3 km on foot to a
