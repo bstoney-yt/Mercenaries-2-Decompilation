@@ -167,6 +167,8 @@ pub struct FireArea {
     /// The object a script started its effect on and that effect's name
     /// hash, for [`FireAreas::stop`].
     pub from: Option<(u64, u32)>,
+    /// The strike of another than her lit it (kept for the port's blame).
+    pub others: bool,
 }
 
 /// The fires burning.
@@ -215,6 +217,7 @@ impl FireAreas {
             held: hold.map(|k| (k, 0.0)),
             owner,
             from: None,
+            others: false,
         });
         let last = self.areas.len() - 1;
         &mut self.areas[last]
@@ -343,6 +346,7 @@ mod tests {
             held: None,
             owner: None,
             from: None,
+            others: false,
         };
         let bodies = [
             (1, Body::Human, Vec3::new(1.0, 0.0, 0.0)),

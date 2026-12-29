@@ -5063,6 +5063,10 @@ impl MissionLink {
                     if sturdy.contains(g) {
                         eprintln!("mission: target {g:#x} is brought down");
                     }
+                    if falls_to_another(game, mission, &self.blasts, ram, (*g, *at), wrecked) {
+                        continue;
+                    }
+                    let props = &game.scene.props;
                     // Her blast, ram or the bomb she called in.
                     match hero {
                         Some(h) => mission.kill_by(*g, h),
@@ -5102,7 +5106,9 @@ impl MissionLink {
                 check.tick(game, mission, STEP);
             }
             self.blasts.clear();
+            game.combat.others_went_off.clear();
             game.destruction.brought_down.clear();
+            game.destruction.brought_down_by_others.clear();
             // The scripts heal her and watch her health.
             game.combat.scripted_health = true;
             if std::mem::take(&mut game.combat.revived) {
@@ -5735,17 +5741,8 @@ impl MissionLink {
                     );
                     mission.object_state_changed(g, machine, state);
                 }
-                // An explosion the scripts spawn (a mine's, a bunker
-                // buster's two stages) goes off there.
-                if let Command::Spawn { what, position, .. } = &c
-                    && let Some(blast) = game
-                        .scene
-                        .world
-                        .as_ref()
-                        .and_then(|w| crate::mines::explosion_blast(&w.index.template_db, what))
-                {
-                    eprintln!("mission: the scripts set off {what} at {position:.1?}");
-                    game.combat.set_off(Vec3::from(*position), Some(blast));
+                if let Command::Spawn { what, position, .. } = &c {
+                    crate::mines::spawned(game, what, Vec3::from(*position));
                 }
                 if c == Command::Notify("Pg.ContractCompleted".into()) {
                     self.completed = Some(0.0);
@@ -10505,6 +10502,32 @@ fn support_item(c: &Command) {
     }
 }
 
+/// Whether target `g` at `at`, brought down now, is another's strike's
+/// doing ([`crate::strikes::Strikes::hers`]): it then dies to the scripts
+/// as nobody's kill. `blasts` went off since the last look, `ram` is
+/// where she drives hard, `wrecked` whether it was worn through.
+fn falls_to_another(
+    game: &mut Game,
+    mission: &mut Mission,
+    blasts: &[Vec3],
+    ram: Option<Vec3>,
+    (g, at): (u32, Vec3),
+    wrecked: bool,
+) -> bool {
+    let (props, others) = (&game.scene.props, &game.combat.others_went_off);
+    let caught = |p: Vec3| {
+        let touches = props.touches(g, p, BLAST_PAD);
+        touches.unwrap_or_else(|| p.distance(at) <= BLAST_REACH)
+    };
+    let hers = ram.is_some_and(|r| props.touches(g, r, RAM_PAD) == Some(true))
+        || blasts.iter().any(|b| !others.contains(b) && caught(*b));
+    let fell = game.destruction.felled_by_others(g, wrecked, hers);
+    if fell {
+        mission.kill(g);
+    }
+    fell
+}
+
 /// Breaks the state layers' models whose objects the scripts' world has
 /// dead (a gate blown up), and takes down those it no longer has.
 fn break_props(game: &mut Game, mission: &Mission) {
@@ -10538,7 +10561,7 @@ fn break_props(game: &mut Game, mission: &Mission) {
     for e in dead {
         scene.props.wreck(&mut world.physics, e, blast);
         let shows = scene.props.state_effects(e, m2_engine::StateFx::COLLAPSE);
-        fires.push((e, shows));
+        fires.push((e, shows, game.destruction.struck_by_others(e)));
         if scene.props.broke_apart(e)
             && let Some(at) = scene.props.centre(e)
         {
@@ -10554,8 +10577,8 @@ fn break_props(game: &mut Game, mission: &Mission) {
     // What broke apart shows what its model's `CollapseState` starts
     // (its smoke, the collapse's bits), and is heard coming down as its
     // state's messages say.
-    for (e, shows) in fires {
-        game.combat.state_shows(Some(e), shows);
+    for (e, shows, others) in fires {
+        game.combat.state_shows_of(Some(e), shows, others);
     }
     for (at, template, sent) in falling {
         game.combat.collapse(at, template, &sent);
@@ -13722,6 +13745,77 @@ pub(crate) fn stand_in_faction_manager(labelled: &[u32]) -> Mission {
 #[cfg(test)]
 mod tests {
 
+    /// A target a blast catches falls to whoever's the blast is; one another's
+    /// strike caught as well as hers is hers, and one she rams too. Another's
+    /// is dead to the scripts at once, nobody's kill.
+    #[test]
+    fn a_target_only_anothers_blast_caught_is_nobodys_kill() {
+        use m2_math::glam::Vec3;
+        let (theirs, hers, far) = (Vec3::X, Vec3::Z, Vec3::X * 50.0);
+        for (blasts, ram, another) in [
+            (vec![theirs], None, true),
+            (vec![theirs, far], None, true),
+            (vec![hers], None, false),
+            (vec![theirs, hers], None, false),
+            (vec![theirs], Some(Vec3::ZERO), false),
+        ] {
+            let mut m = super::stand_in_faction_manager(&[7]);
+            let mut scene = crate::Scene::new(&mut m2_render::NullBackend::new()).unwrap();
+            scene.props.show_for_test(7, Vec3::ZERO);
+            let camera = crate::FlyCamera::looking_at(Vec3::ZERO, Vec3::Z);
+            let mut game = crate::Game::new(scene, camera);
+            game.combat.others_went_off.push(theirs);
+            let target = (7, Vec3::ZERO);
+            let fell = super::falls_to_another(&mut game, &mut m, &blasts, ram, target, false);
+            assert_eq!(fell, another, "{blasts:?} {ram:?}");
+            assert_eq!(m.world().borrow().objects[&7].alive, !another);
+        }
+    }
+
+    /// A target another's strike brought down is wrecked as the scripts
+    /// have it dead: what its collapse shows is marked that strike's.
+    #[test]
+    fn the_wreck_of_anothers_strike_lights_no_fire_of_hers() {
+        use m2_assets::name_hash;
+        use m2_math::glam::Vec3;
+        for others in [true, false] {
+            let m = super::stand_in_faction_manager(&[7]);
+            m.world().borrow_mut().objects.get_mut(&7).unwrap().alive = false;
+            let mut index = m2_engine::world::WorldIndex::default();
+            index.template_db.names.insert(0xf1e, "test_fire".into());
+            let ignitor = m2_engine::fire::Ignitor {
+                radius: 2.0,
+                least: 10.0,
+                most: 50.0,
+            };
+            let fire = m2_engine::fire::FireTemplate {
+                ignitor,
+                life: None,
+            };
+            index.template_db.fires.insert(0xf1e, fire);
+            let mut scene = crate::Scene::new(&mut m2_render::NullBackend::new()).unwrap();
+            let mut world = m2_engine::World::by_hand(index).unwrap();
+            let props = &mut scene.props;
+            props.show_loose_for_test(&mut world.physics, 7, Vec3::ZERO);
+            let fx = m2_engine::StateFx {
+                part: 0,
+                state: m2_engine::StateFx::COLLAPSE,
+                effect: name_hash("test_fire"),
+                at: Some(Vec3::ZERO),
+            };
+            props.state_fx_for_test(7, vec![fx]);
+            scene.world = Some(world);
+            let camera = crate::FlyCamera::looking_at(Vec3::ZERO, Vec3::Z);
+            let mut game = crate::Game::new(scene, camera);
+            game.destruction.felled_by_others(7, false, !others);
+            super::break_props(&mut game, &m);
+            let asked = std::mem::take(&mut game.combat.game_fx);
+            let db = &game.scene.world.as_ref().unwrap().index.template_db;
+            game.combat.start_fires(&asked, db);
+            assert_eq!(game.combat.fires_of_others(), [others]);
+        }
+    }
+
     /// #1641, on a stand-in faction manager that charges as economy.md has
     /// it (5,000, only for a player's character) and watches the deaths of
     /// `"civ && human"` with the same function: a civilian she kills costs
@@ -14338,6 +14432,50 @@ mod tests {
             .map(|fx| fx.owner.map(|o| o.0))
             .collect();
         assert_eq!(on, [Some(prop_state_owner(78))]);
+    }
+
+    /// A prop taken away before its effects are set off takes them out of
+    /// the list: the fires of those left keep whose strike lit them.
+    #[test]
+    fn a_removed_props_effects_leave_the_others_blame_as_it_was() {
+        let mut t = m2_engine::world::Templates::default();
+        t.names.insert(0xf1e, "test_fire".into());
+        let fire = m2_engine::fire::FireTemplate {
+            ignitor: m2_engine::fire::Ignitor {
+                radius: 2.0,
+                least: 10.0,
+                most: 50.0,
+            },
+            life: None,
+        };
+        t.fires.insert(0xf1e, fire);
+        let lights = m2_assets::name_hash("test_fire");
+        // On what each was started, and whether by another's strike.
+        let asked = [
+            (Some(77), false),
+            (Some(78), true),
+            (None, false),
+            (Some(77), true),
+            (Some(79), false),
+            (Some(80), true),
+        ];
+        for (gone, left) in [
+            (77, vec![true, false, false, true]),
+            (78, vec![false, false, true, false, true]),
+            (80, vec![false, true, false, true, false]),
+            (81, vec![false, true, false, true, false, true]),
+        ] {
+            let scene = crate::Scene::new(&mut m2_render::NullBackend::new()).unwrap();
+            let mut game = Game::new(scene, crate::FlyCamera::looking_at(Vec3::ZERO, Vec3::Z));
+            let m = Mission::new(GameData::default(), "Mattias", [0.0; 3]).unwrap();
+            for (on, others) in asked {
+                (game.combat).state_shows_of(on, vec![(lights, Vec3::ZERO)], others);
+            }
+            obey(&mut game, &m, &mut Fleet::default(), &Command::Remove(gone));
+            let asked = std::mem::take(&mut game.combat.game_fx);
+            game.combat.start_fires(&asked, &t);
+            assert_eq!(game.combat.fires_of_others(), left, "{gone} taken away");
+        }
     }
 
     /// An effect that burns, started on a prop by a script (the oil rig

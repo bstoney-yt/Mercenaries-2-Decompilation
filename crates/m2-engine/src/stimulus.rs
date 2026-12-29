@@ -282,7 +282,9 @@ pub enum NoiseClass {
     Rocket,
     Throw,
     Charge,
+    /// Owning ordnance a script launches (0x82391B88).
     Five,
+    /// A player's melee bash (0x8222A828).
     Six,
     Driving,
 }

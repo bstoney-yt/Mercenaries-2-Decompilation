@@ -210,11 +210,14 @@ Called from the damage event (0x822889F8). Builds the sound shape that
 the AI hears for a hit (see [stimuli.md](stimuli.md)). Traced:
 
 - Kind 3 (melee): radius 4, falloff 0.01.
-- Kind 1 (a round): the radius comes from the weapon class (table
+- Kind 1 (a blast, 0x822917E0): the radius comes from the weapon class (table
   0x83654BB8): 40 by default, 80 or 60 for some classes.
 - Otherwise by damage key: 0x16930AFE 1,600 / 16; 0xDC0A895F 3,600 / 36;
   0x74FD1BA9 19,600 / 0.96; 0x22314309 6,400 / 64; 0x5434C7ED 25,600 /
   0.8; 0x7F010E06 19,600 / 0.92; `Car` (0xCE27C791) 100.
+
+It also picks who did the hit from the recent `Suspect`s
+([strike-owner-blame.md](gaps/strike-owner-blame.md)).
 
 Open: which damage keys the five hashes are.
 
