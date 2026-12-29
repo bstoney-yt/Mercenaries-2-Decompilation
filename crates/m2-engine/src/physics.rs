@@ -178,7 +178,7 @@ struct HavokFriction<'a> {
 }
 
 impl r::PhysicsHooks for HavokFriction<'_> {
-    /// Loose pieces of one object never meet each other; any others meet
+    /// One object's own bodies never meet each other; any others meet
     /// by their groups ([`filtered_apart`]).
     fn filter_contact_pair(&self, context: &r::PairFilterContext) -> Option<r::SolverFlags> {
         let (Some(a), Some(b)) = (
@@ -315,7 +315,8 @@ fn max_speed_fade(top: f32, speed: f32) -> f32 {
     ((top - speed.abs()) / (0.1 * top).max(1e-3)).clamp(0.0, 1.0)
 }
 
-/// Whether two colliders are of one object's system group, so never meet.
+/// Whether two colliders are of one object's system group, so never meet:
+/// a broken model's pieces, a tank's hull, turret and gun.
 ///
 /// From the 360 code: the world's group filter (0x824CD1A0) refuses a
 /// pair whose filter words (system group in the top 16 bits) share a
@@ -8548,6 +8549,25 @@ impl Physics {
                 }
             }
         }
+        // One object, one system group ([`filtered_apart`]): its turret and
+        // gun never meet its hull. From the 360 code, as there; inferred
+        // for these: that their records pick the group nearly all do (0).
+        // Before, a gun inside its hull met it, and each step
+        // [`change_masses_at_cars`](Self::change_masses_at_cars) took the
+        // gun for a loose body and pushed both the same way.
+        if let Some(h) = &hinge {
+            let system = self.new_system();
+            let parts = [Some(body), Some(h.body), h.gun.as_ref().map(|g| g.body)];
+            for b in parts.into_iter().flatten() {
+                let colliders = (self.world.bodies.get(b)).map(|b| b.colliders().to_vec());
+                for c in colliders.unwrap_or_default() {
+                    if let Some(c) = self.world.colliders.get_mut(c) {
+                        c.user_data = system;
+                        c.set_active_hooks(c.active_hooks() | r::ActiveHooks::FILTER_CONTACT_PAIRS);
+                    }
+                }
+            }
+        }
         let own = CarHandling {
             top: spec.tuning.max_speed.unwrap_or(top),
             reverse_top: match spec.tuning.engine {
@@ -10479,17 +10499,35 @@ impl Physics {
         }
     }
 
-    /// Puts a vehicle at `position` facing `rotation`, at rest (for the
-    /// offscreen checks).
+    /// Puts a vehicle at `position` facing `rotation`, at rest: its hull,
+    /// and its turret and gun as they stand on it.
+    ///
+    /// From the 360 code: an object's transform set (0x82181D78, its physics
+    /// actor's +0x84) goes to its main body, and each of its other bodies is
+    /// moved by what that one was. Before, only the hull was put here: a
+    /// tank brought to a delivery's hook left its turret 1.8 m under it,
+    /// its gun inside the hull, and was thrown at 58 m/s (VzaCon001's
+    /// AMX30, 2026-12-29). At rest is the port's own.
     pub fn place_vehicle(&mut self, id: VehicleId, position: Vec3, rotation: Quat) {
         self.let_go_vehicle(id);
         let Some(v) = self.vehicles.get(id.0).and_then(Option::as_ref) else {
             return;
         };
-        if let Some(body) = self.world.bodies.get_mut(v.controller.chassis) {
-            body.set_position(pose(position, rotation.normalize()), true);
-            body.set_linvel(vector(Vec3::ZERO), true);
-            body.set_angvel(vector(Vec3::ZERO), true);
+        let hinge = v.hinge.as_ref();
+        let bodies = std::iter::once(v.controller.chassis)
+            .chain(hinge.map(|h| h.body))
+            .chain(hinge.and_then(|h| h.gun.as_ref()).map(|g| g.body));
+        let to = pose(position, rotation.normalize());
+        let Some(was) = (self.world.bodies.get(v.controller.chassis)).map(|b| *b.position()) else {
+            return;
+        };
+        for h in bodies {
+            if let Some(body) = self.world.bodies.get_mut(h) {
+                let on_hull = was.inv_mul(body.position());
+                body.set_position(to * on_hull, true);
+                body.set_linvel(vector(Vec3::ZERO), true);
+                body.set_angvel(vector(Vec3::ZERO), true);
+            }
         }
     }
 

@@ -813,3 +813,67 @@ fn a_careful_drop_of_a_load_that_never_hangs_steady_still_lets_go() {
         assert!(t < 30.0, "from {start}: {t} s");
     }
 }
+
+/// A stand-in for VzaCon001's AMX30: 32 t, a turret and a gun on bodies of
+/// their own, no wheels (it only hangs).
+fn slung_tank() -> VehicleSpec {
+    let hull = (Vec3::new(-1.5, 0.3, -3.3), Vec3::new(1.5, 1.6, 3.3));
+    VehicleSpec {
+        wheels: Vec::new(),
+        bounds: hull,
+        hull,
+        mass: 32_000.0,
+        ..super::tests::gun_tank()
+    }
+}
+
+/// Vehicle `id`'s hull, turret and gun bodies.
+fn parts(p: &Physics, id: VehicleId) -> [r::RigidBodyHandle; 3] {
+    let v = p.vehicles[id.0].as_ref().unwrap();
+    let h = v.hinge.as_ref().unwrap();
+    [v.controller.chassis, h.body, h.gun.as_ref().unwrap().body]
+}
+
+// The 360 moves all of an object's bodies by what its main one was moved
+// (0x82181D78).
+#[test]
+fn a_tank_put_somewhere_takes_its_turret_and_gun_along() {
+    let mut p = Physics::new();
+    let id = p.add_vehicle(&slung_tank(), Vec3::Y * 50.0, 0.3);
+    for _ in 0..30 {
+        p.turn_turret(id, 0.5);
+        p.step(DT);
+    }
+    let on_hull = |p: &Physics| {
+        let [hull, turret, gun] = parts(p, id).map(|b| *p.world.bodies[b].position());
+        [hull.inv_mul(&turret), hull.inv_mul(&gun)]
+    };
+    let was = on_hull(&p);
+    let to = Quat::from_rotation_y(2.0) * Quat::from_rotation_z(0.4);
+    p.place_vehicle(id, Vec3::new(30.0, 80.0, -20.0), to);
+    for (was, now) in was.iter().zip(on_hull(&p)) {
+        let off = vec3(was.translation).distance(vec3(now.translation));
+        assert!(off < 1e-3, "{off} m off its place");
+        let turned = was.rotation.inverse() * now.rotation;
+        assert!(turned.w.abs() > 0.99999, "turned: {turned:?}");
+    }
+    for b in parts(&p, id) {
+        assert_eq!(vec3(p.world.bodies[b].linvel()), Vec3::ZERO);
+    }
+}
+
+// One object's bodies never meet (0x824CD1A0). Met, a gun inside the hull
+// pushed the falling tank to 86 m/s in half a second.
+#[test]
+fn a_gun_inside_its_own_hull_does_not_drive_the_tank() {
+    let mut p = Physics::new();
+    let id = p.add_vehicle(&slung_tank(), Vec3::Y * 500.0, 0.0);
+    let hull = parts(&p, id)[0];
+    let up = pose(Vec3::Y * 501.8, Quat::IDENTITY);
+    p.world.bodies.get_mut(hull).unwrap().set_position(up, true);
+    for _ in 0..30 {
+        p.step(DT);
+        let v = p.vehicle_velocity(id).length();
+        assert!(v < 7.0, "{v} m/s");
+    }
+}

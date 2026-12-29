@@ -103,3 +103,69 @@ pub fn run(game: &mut Game, want: Option<&str>) {
         worst.1
     );
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use m2_engine::vehicle::{Chassis, GunBody};
+    use m2_math::glam::Mat3;
+
+    /// A stand-in for the AMX30, no wheels: 32 t, its turret and gun on
+    /// bodies of their own.
+    fn tank() -> VehicleSpec {
+        let block = |lo: Vec3, hi: Vec3| -> Vec<Vec3> {
+            (0..8)
+                .map(|i| {
+                    let pick = |bit: i32, lo: f32, hi: f32| if i & bit == 0 { lo } else { hi };
+                    Vec3::new(
+                        pick(1, lo.x, hi.x),
+                        pick(2, lo.y, hi.y),
+                        pick(4, lo.z, hi.z),
+                    )
+                })
+                .collect()
+        };
+        let hull = (Vec3::new(-1.5, 0.3, -3.3), Vec3::new(1.5, 1.6, 3.3));
+        m2_engine::VehicleSpec {
+            wheels: Vec::new(),
+            tracked: false,
+            hull,
+            bounds: hull,
+            pivot: Some(Vec3::new(0.0, 2.0, 0.0)),
+            turret_shapes: vec![block(Vec3::new(-1.0, 1.6, -1.0), Vec3::new(1.0, 2.4, 1.0))].into(),
+            turret_mass: Some(Chassis {
+                mass: 3000.0,
+                inertia: Mat3::from_diagonal(Vec3::new(2000.0, 2500.0, 1000.0)),
+                centre_of_mass: Vec3::new(0.0, 2.0, 0.0),
+            }),
+            gun_pivot: Some(Vec3::new(0.0, 2.0, 1.0)),
+            gun_body: Some(GunBody {
+                shapes: vec![block(Vec3::new(-0.1, 1.9, 1.1), Vec3::new(0.1, 2.1, 4.0))].into(),
+                mass: Chassis {
+                    mass: 80.0,
+                    inertia: Mat3::from_diagonal(Vec3::new(60.0, 60.0, 0.5)),
+                    centre_of_mass: Vec3::new(0.0, 2.0, 2.0),
+                },
+            }),
+            ..crate::npc::tests::tank(Default::default())
+        }
+    }
+
+    // VzaCon001's AMX30 (2026-12-29), made where its delivery reckons it
+    // hangs and brought 1.8 m up to the hook: its turret and gun stayed
+    // behind and it was thrown.
+    #[test]
+    fn a_tank_brought_up_to_the_hook_goes_no_faster_than_one_made_at_it() {
+        let points = [(ConnectPoint { name: 1, bone: 2 }, Some(Vec3::Y * 2.4))];
+        let base = fastest(&tank(), &points, 0.0).unwrap();
+        // 5 m down at 9 m/s².
+        assert!((8.0..11.0).contains(&base), "{base} m/s");
+        for under in UNDER {
+            let went = fastest(&tank(), &points, under);
+            assert!(
+                went.is_some_and(|v| (v - base).abs() < 0.5),
+                "made {under} m under it: {went:?} m/s, at it {base}"
+            );
+        }
+    }
+}
