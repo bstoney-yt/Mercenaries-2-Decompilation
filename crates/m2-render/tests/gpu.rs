@@ -1511,6 +1511,54 @@ fn objects_shadow_what_the_sun_lights_behind_them() {
     assert!(s.abs_diff(l) <= 2, "unshadowed {s}, {l}");
 }
 
+/// The game's bias is enough for its filter: ground the sun lights at any
+/// slant, near and far, is as bright with shadows as without.
+#[test]
+fn lit_ground_does_not_shade_itself() {
+    let Some(mut b) = backend() else { return };
+    let (vb, ib) = quad(&mut b);
+    b.set_material(MaterialId(1), &MaterialDesc::default())
+        .unwrap();
+    // Somewhere on the island, where floats are coarser.
+    let here = Vec3::new(-3100.0, 20.0, 394.0);
+    let mut v = View::perspective(
+        here + Vec3::Y * 3.0,
+        Vec3::new(0.2, -0.15, 1.0),
+        60f32.to_radians(),
+        1.0,
+        0.1,
+        5000.0,
+    );
+    v.lighting.exposure = 0.3;
+    let reach = v.lighting.shadow_distance;
+    for (tilt, sun) in [
+        (0.0, Vec3::new(-0.4, -1.0, 0.3)),
+        (0.0, Vec3::new(1.0, -0.15, 0.4)),
+        (0.3, Vec3::new(-0.7, -0.4, -0.5)),
+    ] {
+        v.lighting.sun_direction = sun;
+        let ground = Mat4::from_translation(here)
+            * Mat4::from_rotation_z(tilt)
+            * Mat4::from_scale(Vec3::splat(3000.0))
+            * Mat4::from_rotation_x(std::f32::consts::FRAC_PI_2);
+        let mut frame = |distance: f32| {
+            v.lighting.shadow_distance = distance;
+            b.begin_frame(&v).unwrap();
+            b.draw(&draw(vb, ib, 1, ground)).unwrap();
+            b.end_frame().unwrap();
+            b.read_pixels().unwrap()
+        };
+        let (with, without) = (frame(reach), frame(0.0));
+        let worst = with
+            .iter()
+            .zip(&without)
+            .map(|(a, b)| a.abs_diff(*b))
+            .max()
+            .unwrap();
+        assert!(worst <= 2, "tilt {tilt}, sun {sun}: {worst} off");
+    }
+}
+
 /// The dark patch the game lays under people and vehicles: the ground in
 /// its box is darkened by its texture, most at the box's foot, less far
 /// off, and nothing outside the box is touched.

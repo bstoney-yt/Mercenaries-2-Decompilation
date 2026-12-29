@@ -38,6 +38,21 @@ const SPLITS: [f32; CASCADES] = [0.05, 0.15, 0.4, 1.0];
 /// (hills and towers outside the view).
 const REACH: f32 = 400.0;
 pub const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
+/// How far casters are pushed from the sun in the maps, the only thing that
+/// keeps a surface from shading itself. From the 360 code (0x82574A10, which
+/// sets each slice's from the tables at 0x82DE8CA8 and 0x82DE8CB8): 2.5
+/// times the depth's change over a texel, and 2^-20 of the maps' depth
+/// range. Those are the first slice's; the other three entries were not
+/// found, so all four use them (**Inferred**).
+///
+/// The constant counts steps of the largest float in a triangle's depths:
+/// 16 of them are 2^-20 from a depth of a half on, where the middle of each
+/// slice and all beyond it lies, and half that nearer the sun.
+pub const BIAS: wgpu::DepthBiasState = wgpu::DepthBiasState {
+    constant: 16,
+    slope_scale: 2.5,
+    clamp: 0.0,
+};
 
 /// One frame's cascades.
 #[derive(Clone, Copy, Debug)]
@@ -338,6 +353,22 @@ mod tests {
         assert!(!c.touches(0, Vec3::new(0.0, 0.0, -150.0), 1.0));
         // No sun, no shadows.
         assert!(Cascades::new(&view(), Vec3::new(0.0, 0.5, 1.0), 200.0).is_none());
+    }
+
+    /// The first entries of the 360's bias tables (0x82DE8CA8, 0x82DE8CB8),
+    /// its depths running the other way.
+    #[test]
+    fn casters_are_pushed_back_as_far_as_the_games() {
+        assert_eq!(BIAS.slope_scale, 2.5);
+        assert_eq!(BIAS.clamp, 0.0);
+        // The slices' middles lie in the far half of their maps' range,
+        // where a float's step is 2^-24.
+        let c = Cascades::new(&view(), Vec3::new(-0.4, -1.0, 0.3), 200.0).unwrap();
+        for (i, d) in [5.0, 20.0, 60.0, 190.0].into_iter().enumerate() {
+            let z = c.matrices[i].project_point3(Vec3::new(0.0, 0.0, -d)).z;
+            assert!((0.5..1.0).contains(&z), "slice {i}: {z}");
+        }
+        assert_eq!(BIAS.constant as f32 * 2f32.powi(-24), 2f32.powi(-20));
     }
 
     #[test]
