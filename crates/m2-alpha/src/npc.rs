@@ -2695,13 +2695,6 @@ impl LimpTimers {
     }
 }
 
-/// Where a limp body's object stands, for the dark patch under it: at the
-/// body's root, upright. **Inferred**, as for [`LimpTimers`]; which way it
-/// faces is not known.
-pub fn lying_at(nodes: &[Mat4]) -> Mat4 {
-    Mat4::from_translation(nodes.first().map_or(Vec3::ZERO, |m| m.w_axis.truncate()))
-}
-
 /// A limp body's root (its first node), for [`LimpTimers`].
 pub fn limp_root(physics: &m2_engine::Physics, id: m2_engine::RagdollId) -> Option<Vec3> {
     physics
@@ -4456,6 +4449,15 @@ impl Npc {
     pub fn sits_in(&self) -> Option<u32> {
         self.seat_of
             .filter(|_| self.alive && self.down.is_none() && self.seat.is_some())
+    }
+
+    /// Whether they are in a seat: one their spawner put them in (a
+    /// vehicle's, a placed gun's) or a thing's they use. From the 360
+    /// code: such a person has no dark patch (0x8229B478, which asks the
+    /// rider links at 0x836540FC; a person has theirs from when they have
+    /// got on, 0x822A0958, until they get off, 0x822A2648).
+    pub fn rides(&self) -> bool {
+        self.seat.is_some() || matches!(self.using, Some((_, UsePhase::Sit)))
     }
 
     /// The way his feet point: his model turns to it.
@@ -18253,7 +18255,7 @@ pub(crate) mod tests {
         };
         n.start_use(job);
         assert_eq!(n.using(), Some((3, 0xa759_c6cc)));
-        assert!(!n.use_candidate(0) && !n.seated_at_use());
+        assert!(!n.use_candidate(0) && !n.seated_at_use() && !n.rides());
         // Walking: nearer the entrance, not yet seated.
         step(&mut n, 0.5, &mut rng);
         assert!(n.character.position.x > 0.2 && !n.seated_at_use());
@@ -18264,12 +18266,14 @@ pub(crate) mod tests {
             walked += 0.1;
         }
         assert!(n.seated_at_use(), "not there after {walked:.1} s");
+        assert!(n.rides(), "seated, they are in its seat");
         assert_eq!(n.character.position, job.seat_at);
         assert_eq!(n.facing, 1.0);
         // The duration over (and a little): up, at the entrance, and not
         // a candidate again at once.
         step(&mut n, 2.5, &mut rng);
         assert_eq!(n.using(), None);
+        assert!(!n.rides());
         assert!((n.character.position - job.entrance).with_y(0.0).length() < 0.5);
         assert!(!n.use_candidate(0));
     }
