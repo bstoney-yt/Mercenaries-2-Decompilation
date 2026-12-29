@@ -84,7 +84,7 @@ the depth buffer.
   patches. Whether the original's menu has one was not looked at.
 - **Not checked:** that the PC's template database holds the same records. The
   program reads the installed game's; only the 360's could be read here. The
-  `--dark-patch-check` tells.
+  `--dark-patch-check` tells whether she and a vehicle get theirs.
 
 ## Still different, not changed
 
@@ -119,6 +119,12 @@ the depth buffer.
   and aboard. Someone using a thing:
   `called_over_they_walk_sit_the_duration_and_get_up`
   (`crates/m2-alpha/src/npc.rs`).
+- `only_a_patch_that_darkens_the_picture_passes`
+  (`crates/m2-alpha/src/dark_patch_check.rs`), for the check in the game,
+  `--dark-patch-check`: it takes the picture of her feet and of a vehicle's
+  foot with and without that one patch and wants it darker for it. It says
+  nothing of whether it is as dark as the original's. Not yet run against an
+  installed game.
 - `boxes_out_of_view_or_past_the_fade_are_left_out`,
   `a_point_is_taken_into_its_box_and_its_depth_along_the_view` and
   `the_shader_is_valid` (`crates/m2-render/src/gpu/blob.rs`).
