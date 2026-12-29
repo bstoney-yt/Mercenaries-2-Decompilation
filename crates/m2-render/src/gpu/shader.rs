@@ -735,8 +735,9 @@ fn sunlight(p: vec3<f32>, water: bool) -> f32 {
             + textureSampleCompareLevel(shadow_map, shadow_sampler, uv + vec2<f32>(0.5, 0.5) * texel, i, c.z)
         );
     }
-    // Fades out over the last tenth of the distance.
-    let fade = clamp((last - depth) / (last * 0.1), 0.0, 1.0);
+    // Fades out over the last 50 m, as the game's
+    // (0x821B5728, 50 at 0x820B7FB8).
+    let fade = clamp((last - depth) / 50.0, 0.0, 1.0);
     return mix(1.0, lit, fade);
 }
 
@@ -1591,6 +1592,7 @@ mod tests {
         assert!(water.contains("shadow_sampler, uv, i, c.z)"));
         assert!(src.contains("shade = sunlight(v.world_pos, true);"));
         assert!(src.contains("shade = sunlight(v.world_pos, false);"));
+        assert!(sunlight.contains("(last - depth) / 50.0"));
     }
 
     #[test]

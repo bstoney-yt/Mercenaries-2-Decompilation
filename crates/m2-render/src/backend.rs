@@ -481,7 +481,8 @@ impl Default for Lighting {
             fog_density: 0.0,
             rim_color: Vec3::ZERO,
             rim_threshold: 0.0,
-            shadow_distance: 200.0,
+            // The game's four slices together (0x82569110).
+            shadow_distance: 400.0,
             exposure: 1.0,
             bloom: 0.0,
             bloom_radius: 0.0,
