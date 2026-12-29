@@ -287,12 +287,8 @@ impl Traffic {
         for line in self.log.report("vehicle", dt) {
             eprintln!("{line}");
         }
-        for i in gone {
-            if let Some(id) = scene.vehicles[i].id.take()
-                && let Some(world) = &mut scene.world
-            {
-                world.physics.remove_vehicle(id);
-            }
+        if let Some(world) = &mut scene.world {
+            take_away(&mut scene.vehicles, &mut world.physics, gone);
         }
         scene.people.vehicle_pool = self.pool();
         scene.people.forget_rolls(&std::mem::take(&mut self.slept));
@@ -879,6 +875,17 @@ impl Traffic {
     }
 }
 
+/// Takes the vehicles `gone` away for good. A spawner's next one takes
+/// any empty slot ([`ParkedVehicle::leave`]): kept for it, there was one
+/// for each spawner she ever met.
+fn take_away(vehicles: &mut [ParkedVehicle], physics: &mut Physics, gone: Vec<usize>) {
+    for i in gone {
+        if let Some(id) = vehicles[i].leave() {
+            physics.remove_vehicle(id);
+        }
+    }
+}
+
 /// Whether `route` is driven round and round: its ends are near.
 fn closed(route: &[Vec3]) -> bool {
     flat(route[0] - route[route.len() - 1]).length() < CLOSED
@@ -1454,22 +1461,15 @@ pub(crate) mod tests {
                         true
                     },
                 );
-                for i in gone {
-                    let id = self.vehicles[i].id.take().unwrap();
-                    self.physics.remove_vehicle(id);
-                }
-                // As the scene does: into the slot of one taken away.
+                super::take_away(&mut self.vehicles, &mut self.physics, gone);
+                // As the scene does: into an empty slot.
                 for (e, at) in asked {
                     let spec = spec("car");
                     let id = self.physics.add_vehicle(&spec, at, 0.0);
                     let mut v = parked(spec, id, e);
                     (v.guid, v.spot) = (None, Some((e, at, 0.0)));
                     *self.loads.entry(e).or_default() += 1;
-                    match self
-                        .vehicles
-                        .iter()
-                        .position(|v| v.id.is_none() && v.spot.is_some_and(|s| s.0 == e))
-                    {
+                    match self.vehicles.iter().position(|v| v.gone) {
                         Some(i) => self.vehicles[i] = v,
                         None => self.vehicles.push(v),
                     }
@@ -1521,6 +1521,23 @@ pub(crate) mod tests {
         assert_eq!(town.out(), (100..105).collect::<Vec<u32>>());
         assert_eq!(town.vehicles.len(), 5);
         assert!(!town.traffic.resting(100));
+    }
+
+    // Those taken away leave their slots to the next, whichever spawner
+    // sends it: a list kept a slot a spawner grew with every place she
+    // came by (OilCon052 on 2026-12-28).
+    #[test]
+    fn traffic_elsewhere_takes_the_slots_of_what_was_left_behind() {
+        let at =
+            |town: u32| (0..5).map(move |i| gun_truck(town * 100 + i, (town * 2000 + i) as f32));
+        let mut town = Town::new((1..5).flat_map(at));
+        for t in 1..5 {
+            town.look((t * 2000) as f32, 10, &[], [0; 4]);
+            let five: Vec<u32> = (0..5).map(|i| t * 100 + i).collect();
+            assert!(five.iter().all(|e| town.out().contains(e)), "town {t}");
+        }
+        // Two towns' at most: the last one's go as this one's come.
+        assert!(town.vehicles.len() <= 10, "{}", town.vehicles.len());
     }
 
     // The 360's pool: 100 free-standing spawners live at most, the

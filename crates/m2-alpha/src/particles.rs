@@ -749,6 +749,15 @@ impl ParticleDraw {
         }
     }
 
+    /// Lets the effects riding on `owner` go ([`Particles::let_go`]).
+    pub fn let_go(&mut self, owner: u64) {
+        self.sim.let_go(owner);
+        for o in &mut self.objects {
+            o.owner = o.owner.filter(|w| w.0 != owner);
+        }
+        self.owned.retain(|k, _| k.0 != owner);
+    }
+
     /// The effects the explosions' templates show, themselves or through
     /// their `GenericLOD` stand-ins, with one such template's name; none
     /// that another kind of template shows too (for `--blast-repeat-check`).

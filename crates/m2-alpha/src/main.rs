@@ -8342,7 +8342,7 @@ fn mission_for_screenshot(
                 60.0 / wall.max(1e-3),
                 tick_ms,
                 game.scene.people.npcs.len(),
-                game.scene.vehicles.len(),
+                vehicles_there(&game.scene.vehicles),
                 game.scene
                     .vehicles
                     .iter()
@@ -8352,6 +8352,7 @@ fn mission_for_screenshot(
                 autoplay_ms,
                 spans::describe(&spent, ticks_a_minute as f32, 40)
             );
+            eprintln!("{}", vehicle_kinds(&game.scene.vehicles));
             // What the physics holds (`physics census:`): the dead bodies
             // still awake were most of a crowded tick (GurCon005).
             if let Some(w) = game.scene.world.as_ref() {
@@ -15952,10 +15953,54 @@ fn untimed(ms: f32, spent: &[(&'static str, Duration)]) -> f32 {
 fn vehicle_line(vehicles: &[scene::ParkedVehicle], (out, wanted): (usize, usize)) -> String {
     format!(
         "{} vehicles ({} in the world, {} wrecked, road traffic {out} of {wanted} wanted)",
-        vehicles.len(),
+        vehicles_there(vehicles),
         vehicles.iter().filter(|v| v.id.is_some()).count(),
         vehicles.iter().filter(|v| v.wrecked).count(),
     )
+}
+
+/// How many vehicles there are: the scene's list, but for the empty slots
+/// of those gone for good ([`scene::ParkedVehicle::leave`]).
+fn vehicles_there(vehicles: &[scene::ParkedVehicle]) -> usize {
+    vehicles.iter().filter(|v| !v.gone).count()
+}
+
+/// The vehicles by who put them there (`vehicles by kind:`), so a count
+/// that climbs says of what: how many each has, and of those how many have
+/// a body in the world and how many are wrecks. The log's own.
+fn vehicle_kinds(vehicles: &[scene::ParkedVehicle]) -> String {
+    let mut kinds = [
+        "the scripts' own",
+        "the layers', the scripts' now",
+        "the layers' and their spawners'",
+        "road traffic",
+        "sent by a pursuit",
+        "parked by us",
+    ]
+    .map(|name| (name, [0; 3]));
+    for v in vehicles.iter().filter(|v| !v.gone) {
+        let k = match (v.guid, v.spot) {
+            (Some(g), _) if g >= m2_game::api::FIRST_SPAWNED => 0,
+            (Some(_), _) => 1,
+            (None, Some((e, _, _))) if e >= pursuers::FIRST_ENTITY => 4,
+            (None, Some((e, _, _))) if e >= roads::BASE => 3,
+            (None, Some(_)) => 2,
+            (None, None) => 5,
+        };
+        let n = &mut kinds[k].1;
+        n[0] += 1;
+        n[1] += usize::from(v.id.is_some());
+        n[2] += usize::from(v.wrecked);
+    }
+    let list: Vec<String> = kinds
+        .iter()
+        .filter(|(_, n)| n[0] > 0)
+        .map(|(name, [n, placed, wrecks])| {
+            format!("{name} {n} ({placed} placed, {wrecks} wrecked)")
+        })
+        .collect();
+    let empty = vehicles.iter().filter(|v| v.gone).count();
+    format!("vehicles by kind: {}; empty slots {empty}", list.join(", "))
 }
 
 /// The GPU's milliseconds in each stage, by name.
@@ -19602,6 +19647,36 @@ mod tests {
         assert_eq!(
             vehicle_line(&[], (12, 16)),
             "0 vehicles (0 in the world, 0 wrecked, road traffic 12 of 16 wanted)"
+        );
+    }
+
+    /// The empty slots counted as vehicles, so the bot's log said 101
+    /// where 31 were left (PmcCon001, 2026-12-27).
+    #[test]
+    fn the_log_counts_vehicles_not_empty_slots_and_by_kind() {
+        use crate::scene::tests::parked;
+        let made = m2_game::api::FIRST_SPAWNED + 1;
+        let mut wreck = parked(Some(0x20), None);
+        wreck.wrecked = true;
+        let mut gone = parked(Some(0x21), Some(0x21));
+        gone.leave();
+        let all = [
+            parked(None, Some(made)),
+            parked(Some(0x10), Some(0x10)),
+            wreck,
+            parked(Some(crate::roads::BASE), None),
+            parked(Some(crate::pursuers::FIRST_ENTITY), None),
+            gone,
+        ];
+        assert_eq!(vehicles_there(&all), 5);
+        assert!(vehicle_line(&all, (1, 2)).starts_with("5 vehicles (0 in the world, 1 wrecked"));
+        assert_eq!(
+            vehicle_kinds(&all),
+            "vehicles by kind: the scripts' own 1 (0 placed, 0 wrecked), \
+             the layers', the scripts' now 1 (0 placed, 0 wrecked), \
+             the layers' and their spawners' 1 (0 placed, 1 wrecked), \
+             road traffic 1 (0 placed, 0 wrecked), \
+             sent by a pursuit 1 (0 placed, 0 wrecked); empty slots 1"
         );
     }
 

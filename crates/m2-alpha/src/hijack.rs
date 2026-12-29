@@ -325,6 +325,8 @@ pub struct Hijacks {
     seated_dead: Option<f32>,
     /// Vehicles (index, model) whose parts are set as their templates say.
     dressed: std::collections::HashSet<(usize, u32)>,
+    /// How far the reused slots are read ([`Scene::reused_since`]).
+    reused_seen: usize,
     /// Riders' seats, by the vehicle's model and label and the seat.
     rider_seats: HashMap<(u32, String, u32), Option<Seat>>,
     /// Seated clips read for riders, by hash.
@@ -722,8 +724,12 @@ impl Hijacks {
             };
             let _ = tx.send(load());
         });
+        Self::with(State::Loading(rx), crew)
+    }
+
+    fn with(state: State, crew: Option<String>) -> Self {
         Self {
-            state: State::Loading(rx),
+            state,
             lag: 0.0,
             crew,
             by_model: None,
@@ -733,6 +739,7 @@ impl Hijacks {
             scripts_shown: HashMap::new(),
             seated_dead: None,
             dressed: Default::default(),
+            reused_seen: 0,
             rider_seats: HashMap::new(),
             rider_clips: HashMap::new(),
             rider_unbound: Default::default(),
@@ -847,6 +854,8 @@ impl Hijacks {
             }
         }
         game.hijack_near = None;
+        // No other vehicle takes the slot of the one she is hijacking.
+        game.scene.hijacked_slot = self.active.as_ref().map(|a| a.vehicle);
         if !matches!(self.state, State::Ready(_)) {
             drain(input);
             return;
@@ -1803,11 +1812,24 @@ impl Hijacks {
         );
     }
 
+    /// Forgets the parts set, doors and riders' looks of the vehicles whose
+    /// slot another has taken: the new one is dressed for itself, its doors
+    /// as it was made.
+    fn forget_reused(&mut self, scene: &crate::scene::Scene) {
+        for i in scene.reused_since(&mut self.reused_seen) {
+            self.dressed.retain(|d| d.0 != i);
+            self.doors.retain(|d, _| d.0 != i);
+            self.rider_looks.retain(|l, _| l.0 != i);
+            self.told_bike = self.told_bike.filter(|&b| b != i);
+        }
+    }
+
     /// While she drives (and no hijack plays), she sits in the driver's
     /// seat, playing the clip the tables give that seat, turned and
     /// tilted with the vehicle. Runs after the game's tick, like
     /// [`place`](Self::place).
     pub fn seat(&mut self, game: &mut Game, dt: f32) {
+        self.forget_reused(&game.scene);
         let State::Ready(loaded) = &self.state else {
             return;
         };
@@ -3630,15 +3652,15 @@ fn dress(
     clips: &ClipTimes,
 ) {
     let scene = &mut game.scene;
+    let Some(source) = scene.source.as_mut() else {
+        return;
+    };
     for (i, v) in scene.vehicles.iter_mut().enumerate() {
         if !dressed.insert((i, v.spec.model)) {
             continue;
         }
         let Some(parts) = clips.parts.get(&v.spec.label.to_ascii_lowercase()) else {
             continue;
-        };
-        let Some(source) = scene.source.as_mut() else {
-            return;
         };
         let Ok(data) = source.model(v.spec.model) else {
             continue;
@@ -4310,6 +4332,62 @@ pub(crate) mod tests {
         // No Die clip: the Dead from the start.
         assert_eq!(seated_death(None, true, 0.0), Some((1, false)));
         assert_eq!(seated_death(None, false, 0.0), None);
+    }
+
+    fn ready() -> Hijacks {
+        let mission = Mission::new(GameData::default(), "Jennifer", [0.0; 3]).unwrap();
+        let clips = ClipTimes::default();
+        Hijacks::with(State::Ready(Box::new(Loaded { mission, clips })), None)
+    }
+
+    /// The jeep that takes the slot of another of its model (a Retry's) is
+    /// dressed for itself, with its doors shut and its riders' own looks
+    /// (no archive here: nothing is dressed again, so what is left is the
+    /// old one's).
+    #[test]
+    fn a_reused_slot_has_none_of_the_last_ones_doors_and_parts() {
+        let mut game = Play::new(&[]).game;
+        let mut h = ready();
+        let model = game.scene.vehicles[0].spec.model;
+        h.dressed.insert((0, model));
+        h.rider_looks.insert((0, model, 1), vec![true]);
+        h.told_bike = Some(0);
+        let door = Door {
+            name: 5,
+            kind: 0,
+            bone: 1,
+            axis: Vec3::Y,
+            open_angle: 1.0,
+            time_to_open: 0.5,
+            time_to_close: 0.5,
+            start_open: false,
+        };
+        request_door(&mut h.doors, 0, door, true);
+        h.seat(&mut game, 0.1);
+        assert!(h.dressed.contains(&(0, model)) && !h.rider_looks.is_empty());
+        assert_eq!(game.scene.vehicles[0].door_turns.len(), 1, "still its own");
+        game.scene.vehicles[0].leave();
+        game.scene.fill_slot_for_test(truck(0x51, &[]));
+        h.seat(&mut game, 0.1);
+        assert!(h.dressed.is_empty(), "to be dressed");
+        assert!(game.scene.vehicles[0].door_turns.is_empty() && h.doors.is_empty());
+        assert!(h.rider_looks.is_empty());
+    }
+
+    /// The vehicle a hijack plays on keeps its slot while it does.
+    #[test]
+    fn a_hijacked_vehicles_slot_is_given_to_no_other() {
+        let mut game = Play::new(&[]).game;
+        let mut h = ready();
+        h.active = Some(under_way());
+        h.tick(&mut game, &mut Input::default(), 0.0);
+        game.scene.vehicles[0].leave();
+        game.scene.fill_slot_for_test(truck(0x51, &[]));
+        assert_eq!(game.scene.vehicles.len(), 2);
+        h.active = None;
+        h.tick(&mut game, &mut Input::default(), 0.0);
+        game.scene.fill_slot_for_test(truck(0x52, &[]));
+        assert_eq!(game.scene.vehicles.len(), 2);
     }
 
     /// A hijack under way of vehicle 0, by her (guid 1), its scripts' own

@@ -9269,6 +9269,60 @@ impl Combat {
         self.wreck_due = Some(i);
     }
 
+    /// Forgets the vehicle that was in slot `i` of the scene's: another
+    /// has it now ([`crate::scene::Scene::reused_since`]).
+    pub fn forget_vehicle(&mut self, i: usize) {
+        self.wrecks.retain(|w| w.0 != i);
+        self.wreck_due = self.wreck_due.filter(|&w| w != i);
+        self.turret_motion.remove(&i);
+        self.rider_spots.retain(|s| s.vehicle != i);
+        self.rider_kills.retain(|k| k.0 != i);
+        // Its guns': their foe, lock, wire, clip, waits and cone.
+        self.crews.retain(|k, _| k.0 != i);
+        self.wires.retain(|k, _| k.0 != i);
+        self.pilot_guns.retain(|k, _| k.0 != i);
+        self.mount_blooms.retain(|k, _| k.0 != i);
+        // The fires that rode on it.
+        let on = vehicle_owner(i);
+        (self.ignitors.areas).retain(|a| a.owner.is_none_or(|o| o.0 != on));
+    }
+
+    /// Gives the vehicle in slot `i` a gunner settled on her, and one of
+    /// everything else kept of a vehicle's guns, riders and fires.
+    #[cfg(test)]
+    pub fn settle_crew_for_test(&mut self, i: usize) {
+        let gun = self.crews.entry((i, 0)).or_default();
+        gun.slot.who = Some(crate::npc::HER);
+        gun.at = Some(Vec3::ZERO);
+        self.wires.insert((i, 0), Default::default());
+        self.pilot_guns.insert((i, 0), Default::default());
+        self.mount_blooms.insert((i, 0, 0), Default::default());
+        self.ignitors.areas.push(m2_engine::fire::FireArea {
+            template: 1,
+            at: Vec3::ZERO,
+            ignitor: m2_engine::fire::Ignitor {
+                radius: 1.0,
+                least: 0.0,
+                most: 0.0,
+            },
+            left: None,
+            held: None,
+            owner: Some((vehicle_owner(i), Vec3::ZERO)),
+            from: None,
+        });
+    }
+
+    /// How much of [`settle_crew_for_test`](Self::settle_crew_for_test)'s
+    /// is kept, all told.
+    #[cfg(test)]
+    pub fn gun_states_for_test(&self) -> usize {
+        self.crews.len()
+            + self.wires.len()
+            + self.pilot_guns.len()
+            + self.mount_blooms.len()
+            + self.ignitors.areas.len()
+    }
+
     /// The blasts vehicles' part states set off: each effect a state
     /// started since the last step ([`m2_engine::vehicle_damage::PartDamage::take_started`])
     /// that is an explosion goes off where its node is, with its
