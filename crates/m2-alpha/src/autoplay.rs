@@ -655,6 +655,12 @@ const ROAD_REACH_WIDE: f32 = 1500.0;
 /// She has come to the road point she heads for this near it (metres);
 /// till then it stays hers. Invented.
 const ROAD_ARRIVE: f32 = 40.0;
+/// With goods riding on her vehicle she keeps to the road itself: straight
+/// on only as far as the road between stays within this of that line, and
+/// a road point is come to within this of it (metres). Invented: about a
+/// lane, and a truck's length.
+const LADEN_ROAD_SIDE: f32 = 3.0;
+const LADEN_ROAD_ARRIVE: f32 = 8.0;
 /// A hop that would put her back within this of where her last hop
 /// started (metres), from within this of where it ended, is the two of
 /// them hopping her to and fro (story run b3h: 297 hops between (2872,
@@ -6609,10 +6615,12 @@ impl Autoplay {
 
     /// Where to head for on her way by road to `at` from `pos`, once it is
     /// farther than [`ROAD_FROM`]: a road point [`ROAD_AHEAD`] on along
-    /// the way, else `at` itself (no way by road, or near its end).
-    fn by_road(&mut self, game: &Game, pos: Vec3, at: Vec3) -> Vec3 {
+    /// the way, else `at` itself (no way by road, or near its end). With
+    /// goods aboard (`laden`) she keeps to the road's bends and to its end
+    /// ([`laden_head`]).
+    fn by_road(&mut self, game: &Game, pos: Vec3, at: Vec3, laden: bool) -> Vec3 {
         let flat = |a: Vec3, b: Vec3| (a - b).with_y(0.0).length();
-        if !keeps_to_road(self.road_way.is_some(), flat(pos, at)) {
+        if !goes_by_road(self.road_way.as_ref(), flat(pos, at), laden) {
             self.road_way = None;
             self.road_skip = false;
             return at;
@@ -6655,7 +6663,7 @@ impl Autoplay {
             return at;
         };
         let was = road.head;
-        road.head = Some(next_head(&road.points, pos, road.head, skip));
+        road.head_on(pos, skip, laden);
         if skip && road.head != was {
             eprintln!(
                 "autoplay {:.1} s: road point {} of {} out of reach: heading for point {}",
@@ -6774,13 +6782,15 @@ impl Autoplay {
             self.way = None;
             return at;
         }
+        let laden = driving.is_some_and(|i| game.scene.props.carrying(i));
+        let place = at;
         let at = if boat || racing {
             at
         } else {
-            self.by_road(game, pos, at)
+            self.by_road(game, pos, at, laden)
         };
         let straight = (at - pos).with_y(0.0).length();
-        if straight < PLAN_FROM {
+        if straight_at_it(straight, laden && at != place) {
             self.way = None;
             return at;
         }
@@ -8902,6 +8912,18 @@ struct RoadWay {
 }
 
 impl RoadWay {
+    /// Heads for the next road point from `pos`: as [`next_head`] has it,
+    /// or with goods aboard as [`laden_head`] has it.
+    fn head_on(&mut self, pos: Vec3, skip: bool, laden: bool) {
+        let head = if laden { laden_head } else { next_head };
+        self.head = Some(head(&self.points, pos, self.head, skip));
+    }
+
+    /// Whether she heads for one of its points, not yet the place itself.
+    fn under_way(&self) -> bool {
+        self.head.is_some_and(|i| i < self.points.len())
+    }
+
     /// Found again: the place has moved [`ROAD_REPLAN`], or she has strayed
     /// that much farther from its points than she was when it was found; a way of no points (no road found)
     /// only once she has moved that far from where it was looked for, not
@@ -8949,6 +8971,56 @@ fn next_head(way: &[Vec3], pos: Vec3, head: Option<usize>, skip: bool) -> usize 
     }
 }
 
+/// The road point (by index) a vehicle with goods on it heads for on `way`
+/// from `pos`: the furthest within [`ROAD_AHEAD`] that lies straight along
+/// the road, no point between more than [`LADEN_ROAD_SIDE`] off the line to
+/// it; so never over the ground inside a bend, as [`next_head`]'s can be
+/// (PirCon002, nightly 12-28: its rum was lost twice up the hillside inside
+/// a bend, up to 40 m off the road). `head`, `skip` and what is returned at
+/// the end are [`next_head`]'s. Bot tuning: nothing of the original's.
+fn laden_head(way: &[Vec3], pos: Vec3, head: Option<usize>, skip: bool) -> usize {
+    let flat = |p: Vec3| Vec2::new(p.x, p.z);
+    let here = flat(pos);
+    let off = |i: usize| flat(way[i]).distance(here);
+    let mut i = match head {
+        Some(i) => i + usize::from(skip),
+        None => (0..way.len())
+            .min_by(|&a, &b| off(a).total_cmp(&off(b)))
+            .unwrap_or(0),
+    };
+    // Come to, or gone by: past the line across the road there (halfway
+    // between the ways in and out of it, so not short of a corner).
+    let passed = |i: usize| {
+        let dir = |a: usize, b: usize| (flat(way[b]) - flat(way[a])).normalize_or_zero();
+        let before = if i > 0 { dir(i - 1, i) } else { Vec2::ZERO };
+        let after = if i + 1 < way.len() {
+            dir(i, i + 1)
+        } else {
+            Vec2::ZERO
+        };
+        off(i) < LADEN_ROAD_ARRIVE
+            || (off(i) < ROAD_ARRIVE && (here - flat(way[i])).dot(before + after) > 0.0)
+    };
+    while i < way.len() && passed(i) {
+        i += 1;
+    }
+    if i >= way.len() {
+        return way.len();
+    }
+    let beside = |p: Vec2, to: Vec2| {
+        let line = to - here;
+        let t = ((p - here).dot(line) / line.length_squared().max(1e-6)).clamp(0.0, 1.0);
+        p.distance(here + line * t)
+    };
+    (i + 1..way.len())
+        .take_while(|&j| {
+            off(j) <= ROAD_AHEAD
+                && (i..j).all(|k| beside(flat(way[k]), flat(way[j])) <= LADEN_ROAD_SIDE)
+        })
+        .last()
+        .unwrap_or(i)
+}
+
 /// Whether a hop from `from` to `to` would undo the last one (`hops`:
 /// from, to): back within [`OSCILLATE_NEAR`] of where it started, from
 /// within that of where it ended. The two places, if so; `None` without a
@@ -8977,6 +9049,20 @@ fn passes_again(last: Option<Vec3>, here: Vec3, moved: f32) -> bool {
 /// is (`on_road`) or isn't on her way by road already.
 fn keeps_to_road(on_road: bool, off: f32) -> bool {
     off >= if on_road { ROAD_UNTIL } else { ROAD_FROM }
+}
+
+/// Whether she goes by road to a place `off` metres away, flat, on her way
+/// by road `way` if she has one: with goods aboard, to that way's end, not
+/// over the ground from [`ROAD_UNTIL`] on.
+fn goes_by_road(way: Option<&RoadWay>, off: f32, laden: bool) -> bool {
+    (laden && way.is_some_and(RoadWay::under_way)) || keeps_to_road(way.is_some(), off)
+}
+
+/// Whether what she heads for, `straight` metres off, is near enough to go
+/// straight at. Not a laden truck's road point (`road_point`): on a bend
+/// that is often nearer, and what stands there is gone round all the same.
+fn straight_at_it(straight: f32, road_point: bool) -> bool {
+    straight < PLAN_FROM && !road_point
 }
 
 /// What she does about something the scripts wait for her to see.
@@ -9759,6 +9845,148 @@ mod tests {
         assert_eq!(next_head(&way, start, Some(first), true), 1);
         // Past the last: the place itself.
         assert_eq!(next_head(&way, start, Some(3), true), way.len());
+    }
+
+    // A road round the foot of a hill (invented), the hill inside its bend
+    // no steeper than a truck takes, as where PirCon002's rum was lost
+    // (nightly 12-28). She is taken along her way as `drive` steers for it:
+    // laden, she stays by the road; empty, she cuts over the hill (what a
+    // laden truck did too).
+    #[test]
+    fn a_laden_truck_keeps_to_the_road_round_a_hill() {
+        let hill = |x: f32, z: f32| {
+            let r = Vec2::new(x - 55.0, z - 55.0).length();
+            (0.3 * (45.0 - r)).max(0.0)
+        };
+        let n = 91;
+        let at = |i: u32| -20.0 + 2.0 * i as f32;
+        let ground: Vec<Vec3> = (0..n * n)
+            .map(|k| {
+                let (x, z) = (at(k % n), at(k / n));
+                Vec3::new(x, hill(x, z), z)
+            })
+            .collect();
+        let mut triangles = Vec::new();
+        for k in 0..n - 1 {
+            for i in 0..n - 1 {
+                let a = k * n + i;
+                triangles.push([a, a + n, a + 1]);
+                triangles.push([a + 1, a + n, a + n + 1]);
+            }
+        }
+        let mut physics = Physics::new();
+        let shape = m2_engine::CollisionShape::mesh(&ground, &triangles).unwrap();
+        physics.add_static(
+            StaticKey::Cell(1),
+            &shape,
+            Vec3::ZERO,
+            m2_math::glam::Quat::IDENTITY,
+        );
+        physics.step(1.0 / 60.0);
+        // Along z = 0, then up x = 100 (its corner cut off a little).
+        let road: Vec<Vec3> = [
+            (0.0, 0.0),
+            (30.0, 0.0),
+            (60.0, 0.0),
+            (90.0, 0.0),
+            (100.0, 10.0),
+            (100.0, 40.0),
+            (100.0, 70.0),
+            (100.0, 100.0),
+            (100.0, 140.0),
+        ]
+        .map(|(x, z)| Vec3::new(x, 0.0, z))
+        .to_vec();
+        let mover = Mover {
+            cell: DRIVE_CELL,
+            steepest: ON_WHEELS,
+            wades: false,
+            skip: None,
+            afloat: None,
+        };
+        // How far up the hill and off the road she gets, and where to.
+        let drive = |laden: bool| {
+            let mut way = RoadWay {
+                goal: *road.last().unwrap(),
+                points: road.clone(),
+                head: None,
+                planned_at: Vec3::ZERO,
+            };
+            let (mut pos, mut up, mut off) = (Vec3::ZERO, 0f32, 0f32);
+            let mut route: Option<Route> = None;
+            for _ in 0..1000 {
+                way.head_on(pos, false, laden);
+                if !way.under_way() {
+                    break;
+                }
+                let to = way.points[way.head.unwrap()];
+                if route.as_ref().is_none_or(|r| r.goal != to) {
+                    route = Some(Route::plan_avoiding(&physics, mover, (pos, to), -50.0, &[]));
+                }
+                let ahead = LOOK_AHEAD + LADEN_SPEED * LOOK_TIME;
+                let (toward, _) = route.as_mut().unwrap().steer(pos, ahead);
+                let step = (toward - pos).with_y(0.0).clamp_length_max(1.0);
+                pos = (pos + step).with_y(hill(pos.x + step.x, pos.z + step.z));
+                up = up.max(pos.y);
+                let nearest = road
+                    .windows(2)
+                    .map(|w| {
+                        let (a, line) = (w[0], w[1] - w[0]);
+                        let p = pos.with_y(0.0);
+                        let t = ((p - a).dot(line) / line.length_squared()).clamp(0.0, 1.0);
+                        p.distance(a + line * t)
+                    })
+                    .fold(f32::INFINITY, f32::min);
+                off = off.max(nearest);
+            }
+            (up, off, pos)
+        };
+        let (up, off, end) = drive(true);
+        assert!(end.distance(*road.last().unwrap()) < 10.0, "got to {end}");
+        assert!(up < 0.5 && off < 6.0, "laden: {up:.1} m up, {off:.1} m off");
+        let (up, off, _) = drive(false);
+        assert!(
+            up > 2.0 && off > 15.0,
+            "empty: {up:.1} m up, {off:.1} m off"
+        );
+    }
+
+    // Laden, she leaves her way by road only at its end; and the way to a
+    // road point close by is planned, round what she stuck on there.
+    #[test]
+    fn a_laden_truck_goes_by_road_to_the_roads_end() {
+        let mut way = RoadWay {
+            goal: Vec3::new(0.0, 0.0, 900.0),
+            points: vec![Vec3::ZERO, Vec3::new(0.0, 0.0, 880.0)],
+            head: Some(1),
+            planned_at: Vec3::ZERO,
+        };
+        assert!(goes_by_road(Some(&way), ROAD_UNTIL - 100.0, true));
+        assert!(!goes_by_road(Some(&way), ROAD_UNTIL - 100.0, false));
+        way.head = Some(2);
+        assert!(!goes_by_road(Some(&way), ROAD_UNTIL - 100.0, true));
+        assert!(!goes_by_road(None, ROAD_FROM - 1.0, true));
+        assert!(!straight_at_it(PLAN_FROM - 5.0, true));
+        assert!(straight_at_it(PLAN_FROM - 5.0, false));
+        assert!(!straight_at_it(PLAN_FROM + 5.0, false));
+    }
+
+    // Laden, a point is hers until she has come to it or gone by it: not
+    // short of a corner, though the road beyond is near; one passed over
+    // for want of headway is not gone back to.
+    #[test]
+    fn a_laden_trucks_road_point_is_kept_to_the_corner() {
+        let p = |x: f32, z: f32| Vec3::new(x, 0.0, z);
+        let way = [p(0.0, 0.0), p(50.0, 0.0), p(100.0, 0.0), p(100.0, 60.0)];
+        assert_eq!(laden_head(&way, p(0.0, 0.0), None, false), 2);
+        assert_eq!(laden_head(&way, p(75.0, 2.0), Some(2), false), 2);
+        assert_eq!(laden_head(&way, p(95.0, 1.0), Some(2), false), 3);
+        // Gone by wide of it, round what stood there.
+        assert_eq!(laden_head(&way, p(110.0, 12.0), Some(2), false), 3);
+        assert_eq!(laden_head(&way, p(75.0, 2.0), Some(2), true), 3);
+        assert_eq!(laden_head(&way, p(100.0, 55.0), Some(3), false), way.len());
+        assert_eq!(laden_head(&way, p(75.0, 2.0), Some(3), true), way.len());
+        assert_eq!(laden_head(&[], p(0.0, 0.0), None, false), 0);
     }
 
     // b3f/b3h: the first road point, 317 m off over the ground, can't be
