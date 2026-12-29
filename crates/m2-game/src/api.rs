@@ -3406,6 +3406,10 @@ impl World for ScriptWorld {
     fn hijack_held_since(&self, button: u32) -> Option<f64> {
         self.hijack.held_since(button)
     }
+
+    fn hijack_releases(&self) -> &[(f64, u32)] {
+        self.hijack.releases()
+    }
 }
 
 /// The world shared between the game and the script libraries.

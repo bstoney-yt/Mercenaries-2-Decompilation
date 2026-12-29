@@ -39,7 +39,8 @@ below are the script's calls, not blips that were drawn.
 **Now** (`m2-game` `minimap_calls.rs`): what a script adds to the widget
 itself goes on the drawn radar, and the widget's `DeleteObjective`,
 `AnimateObjectiveSize` and `AnimateObjectiveAlpha` (0x82321168, 0x823213F0)
-act on such blips, and on no others. The script animates them through the
+act on such blips; since 2026-12-28 the animations act on the interface's
+too ([oilcon002-minimap-markers.md](oilcon002-minimap-markers.md)). The script animates them through the
 HUD's interface (`Hud.Radar:AnimateObjectiveSize` and `...Alpha`,
 vz_7f4bf50e lines 305 and 346), which calls the widget's own. Of the scripts
 only this one adds blips so, at the four places in the table.
@@ -226,9 +227,9 @@ Found on the way. Each reaches other contracts, so none was changed here:
 - Blips the HUD's interface adds with `bDontNetSync` set (the ones objects
   such as tanks, helicopters and AA guns ask for) send no co-op copy, so they
   never reach the drawn radar.
-- `Hud.Radar:AnimateObjectiveSize`, `...Alpha` and `...Sonar` on the
-  blips the interface itself adds do nothing in play (on those a script adds
-  to the widget the first two now work, see above): the scripts' interface
+- `Hud.Radar:AnimateObjectiveSonar` on the blips the interface itself adds
+  does nothing in play (`...Size` and `...Alpha` now work, see above): the
+  scripts' interface
   takes the place of the port's `Hud.Radar`, and its widget calls lead nowhere.
   `hud-markers.md`, `lua-natives.md` and `coverage.md` count these
   animations as served; that holds only where the scripts' HUD is not loaded.
@@ -271,7 +272,7 @@ Whether the parked trucks are why is not known.
   `a_scripts_blips_are_animated_through_the_interface`,
   `what_a_call_leaves_out_takes_the_widgets_defaults`,
   `a_blip_added_again_keeps_its_animation`,
-  `the_interfaces_blips_are_left_as_they_were`,
+  `the_widget_takes_off_no_blip_of_the_interface`,
   `with_no_minimap_class_nothing_is_followed` (`m2-game` `minimap_calls.rs`)
 - `a_placed_trucks_own_patrol_is_its_order` (`m2-engine` `world.rs`)
 - `a_placed_truck_drives_its_own_patrol_while_it_has_a_driver`,

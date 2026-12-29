@@ -104,7 +104,9 @@ hold.
   hijack (reason "Hijack") until it ends.
 - A tank's hijack motion is stopped (`Vehicle.StopTankHijackMotion`), and
   its main turret is turned back on.
-- `Vehicle.HijackAbortDone` ends it.
+- `Vehicle.HijackAbortDone` ends it. `tankhijack` never calls it:
+  `Vehicle.HijackAbort` is what frees her
+  ([gap note](gaps/hijack-hold-and-tank-steering.md)).
 
 **Three vehicles' tests.** Each row is one test, in the order the script
 plays them:
@@ -132,7 +134,10 @@ Traced; see [script-event-kinds.md](script-event-kinds.md)
 - An alternate test: the expected button, with the other one neither
   pressed nor held, is "update", and the expected button swaps. A button
   outside the pair is "failed".
-- A hold test sends running updates and fails on release.
+- A hold test's seconds count from when it was made, not from the press.
+  Down once they are up is "success", down before that "update" with the
+  share of them gone by, and let go is "failed". No shipped hijack gets as
+  far as one ([gap note](gaps/hijack-hold-and-tank-steering.md)).
 
 With the value v = seconds since the last update, a tap 0.2 s after the
 last is worth 0.8. A tap 1.5 s after the last is worth −0.5. To beat a
@@ -188,7 +193,8 @@ can start as soon as the last one's action ends.
 | Hijack sections, buttons, time limits | Vehicle scripts | Scripts run as they are |
 | Tug of war | `HandleTapMinigame`: 1 − v per tap, driver every `nDriverDifficulty` s | Same script; v is the seconds since the last tap (`m2-game` `hijack.rs` `check_minigame`) — matches |
 | Wrong button in a tap or alternate test | Fails | Fails (pad codes 1 to 24) — matches |
-| Hold test | Running updates; fails on release | Success only |
+| Hold test | Running updates; fails on release | The same, at the scripts' ten checks a second ([gap note](gaps/hijack-hold-and-tank-steering.md)) |
+| Tank steered while hijacked | -0.2, asked for by the `tankhijack` script alone | The same, not yet play-checked (same note) |
 | Stick-turn test `r` | Present | Missing (no shipped hijack found using it) |
 | Invincible while it lasts (hijacker, crewman, vehicle) | Until it ends, reason "Hijack" | Her and the vehicle, not yet play-checked ([gap note](gaps/hijack-invincibility-and-occupants.md)) |
 | Passengers and gunners | Hostile ones get out by themselves (goal `exit`, 0x822D8F10) | Put out as it completes, not yet play-checked (same note) |
@@ -197,8 +203,8 @@ can start as soon as the last one's action ends.
 
 ## Port checklist
 
-1. The `Minigame` event as the engine runs it (GAPS row 41), in `m2-game`
-   `hijack.rs` `check_minigame`:
+1. Done: the `Minigame` event as the engine runs it (GAPS row 41), in
+   `m2-game` `hijack.rs` `check_minigame`:
    - a tap's "update" passes the seconds since the last update;
    - a wrong button fails a press, tap or alternate test;
    - a hold sends running updates and fails on release.

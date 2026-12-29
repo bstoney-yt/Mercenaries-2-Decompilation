@@ -21,10 +21,13 @@
 //! co-op (`Net.SendEvent_AddRadarObjective`), and these calls send none, so
 //! they were lost. [`FOLLOW_MINIMAP`] passes them on.
 //!
-//! Only the blips put up this way ([`Blip::direct`]) are taken off and
-//! animated by it. The interface's own blips stay as they were: that their
-//! animations, and those kept from the network copy (`bDontNetSync`), do
-//! not reach the radar is a gap of its own
+//! The interface's own blips are animated here too: the natives find a blip
+//! by its name, whoever put it up (0x82388B58). So a new objective's blip
+//! pulses for 5 s once its message shows (`MrxTaskObjective`, vz_517a1910
+//! lines 254 and 1153 to 1163). Only the blips put up this way
+//! ([`Blip::direct`]) are taken off by it: that `Minimap:DeleteObjective`
+//! leaves the interface's up, and that those kept from the network copy
+//! (`bDontNetSync`) never reach the radar, are gaps of their own
 //! (docs/fidelity/gaps/oilcon002-armoured-trucks.md).
 
 use mlua::{Lua, MultiValue, Table, Value};
@@ -125,7 +128,7 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
         else {
             return;
         };
-        if let Some(b) = direct(hud, a) {
+        if let Some(b) = named(hud, a) {
             b.anims.remove("size", &mut b.size, &mut b.alpha);
             b.anims.size = Some(SizeAnim {
                 left,
@@ -144,7 +147,7 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
         let (Some(left), Some(min), Some(max)) = (f(1), f(2), f(3)) else {
             return;
         };
-        if let Some(b) = direct(hud, a) {
+        if let Some(b) = named(hud, a) {
             b.anims.remove("alpha", &mut b.size, &mut b.alpha);
             b.anims.alpha = Some(AlphaAnim {
                 left,
@@ -160,9 +163,9 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
     lua.globals().raw_set("__m2_minimap", table)
 }
 
-/// The blip a call names, if a script put it up itself.
-fn direct<'a>(hud: &'a mut crate::hud::Hud, a: &[Value]) -> Option<&'a mut Blip> {
-    hud.radar.get_mut(&name_of(a)?).filter(|b| b.direct)
+/// The blip a call names.
+fn named<'a>(hud: &'a mut crate::hud::Hud, a: &[Value]) -> Option<&'a mut Blip> {
+    hud.radar.get_mut(&name_of(a)?)
 }
 
 fn name_of(a: &[Value]) -> Option<String> {
@@ -228,6 +231,10 @@ mod tests {
         m
     }
 
+    fn step(m: &Mission, dt: f32) {
+        m.world().borrow_mut().hud.step_radar(dt);
+    }
+
     fn names(m: &Mission) -> Vec<String> {
         m.world().borrow().hud.radar.keys().cloned().collect()
     }
@@ -255,7 +262,7 @@ mod tests {
             assert!(b.sticky && !b.rotate && !b.oriented);
         }
         // Each fades between its limits.
-        m.tick(0.25);
+        step(&m, 0.25);
         let alpha = m.world().borrow().hud.radar["van3"].alpha;
         assert_eq!(alpha, 127);
         m.run(r#"Minimap:DeleteObjective("van1")"#, "off").unwrap();
@@ -289,7 +296,7 @@ mod tests {
         .unwrap();
         let size = |m: &Mission, name: &str| m.world().borrow().hud.radar[name].size[0];
         assert_eq!((size(&m, "post"), size(&m, "alert")), (3.0, 3.0));
-        m.tick(0.2);
+        step(&m, 0.2);
         assert!((size(&m, "post") - 8.0).abs() < 0.01);
         assert!((size(&m, "alert") - 12.0).abs() < 0.01);
         assert_eq!(m.world().borrow().hud.radar["van"].alpha, 127);
@@ -297,7 +304,7 @@ mod tests {
         // Up to the most, then down again, and never far outside.
         let mut sizes = Vec::new();
         for _ in 0..40 {
-            m.tick(0.05);
+            step(&m, 0.05);
             sizes.push(size(&m, "post"));
         }
         assert!(sizes.iter().all(|s| (0.7..=11.3).contains(s)), "{sizes:?}");
@@ -344,24 +351,54 @@ mod tests {
         assert_eq!(b.anims.alpha.unwrap().speed, 0.5);
     }
 
-    // The rest of the radar is as before: what the interface puts up is
-    // neither taken off nor animated by the widget's calls, nor doubled.
+    // As a new objective's blip: put up by the interface's network copy,
+    // pulsed for 5 s, then its own size again. Put up anew in between (its
+    // display refreshed) it goes on pulsing.
     #[test]
-    fn the_interfaces_blips_are_left_as_they_were() {
+    fn an_objectives_blip_pulses_for_its_time() {
+        let mut m = contract();
+        let add = r#"Net.SendEvent_AddRadarObjective("objective", 0, 2, 0, 255, 200, 0,
+            10.5, 10.5, 2, truck1, true, false, false, 5)"#;
+        m.run(add, "add").unwrap();
+        m.run(
+            r#"Hud.Radar:AnimateObjectiveSize({ sName = "objective", nDuration = 5,
+                nMaxWidth = 12, nMaxHeight = 12, nSpeedWidth = 20, nSpeedHeight = 20 })"#,
+            "pulse",
+        )
+        .unwrap();
+        let size = |m: &Mission| m.world().borrow().hud.radar["objective"].size[0];
+        let mut sizes = Vec::new();
+        for i in 0..145 {
+            if i == 60 {
+                m.run(add, "refresh").unwrap();
+            }
+            step(&m, 1.0 / 30.0);
+            sizes.push(size(&m));
+        }
+        for part in [&sizes[..60], &sizes[60..]] {
+            assert!(part.iter().any(|&s| s < 3.0) && part.iter().any(|&s| s > 11.0));
+        }
+        assert!(sizes.iter().all(|s| (1.3..=12.7).contains(s)), "{sizes:?}");
+        for _ in 0..10 {
+            step(&m, 1.0 / 30.0);
+        }
+        assert_eq!(size(&m), 10.5);
+    }
+
+    // What the interface puts up is not doubled, nor taken off by the
+    // widget's call.
+    #[test]
+    fn the_widget_takes_off_no_blip_of_the_interface() {
         let mut m = contract();
         m.run(
             r#"Minimap:AddObjective("quiet", 0, 0, 0)
                Net.SendEvent_AddRadarObjective("objective", 0, 2, 0, 255, 200, 0, 8, 8, 2,
                    truck1, true, false, false, 5)
-               Minimap:AnimateObjectiveSize("objective", 2, 2, 2, 6, 6)
-               Minimap:AnimateObjectiveAlpha("objective", 2, 0, 1)
                Minimap:DeleteObjective("objective")"#,
             "blips",
         )
         .unwrap();
         assert_eq!(names(&m), ["objective"]);
-        let w = m.world().borrow();
-        assert!(w.hud.radar["objective"].anims.is_empty());
     }
 
     // The scripts' HUD is not always there (no such class): nothing breaks.

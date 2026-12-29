@@ -80,7 +80,7 @@ const DEFAULT_TOP: f32 = 20.0;
 /// A vehicle not loaded after this many seconds never will be.
 const GIVE_UP: f32 = 30.0;
 /// Road vehicles' entities, which no layer uses.
-const BASE: u32 = 0xf200_0000;
+pub(crate) const BASE: u32 = 0xf200_0000;
 
 /// One road vehicle: the road it is on, which way, and the point of the
 /// road it heads for.

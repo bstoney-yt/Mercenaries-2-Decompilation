@@ -2102,6 +2102,9 @@ pub struct Npc {
     step_speed: Option<f32>,
     /// Heard, not seen: the 360's investigation of the noise.
     investigate: Option<Investigate>,
+    /// Alert to her, he does not walk after her as a fighter does
+    /// ([`People::keeps_his_place`], each tick).
+    keeps_place: bool,
     step: Option<(Vec3, f32)>,
     /// Set by a tick when a soldier throws a grenade, at where; the
     /// fight lobs it.
@@ -2899,6 +2902,7 @@ impl Npc {
             mover: None,
             step_speed: None,
             investigate: None,
+            keeps_place: false,
             step: None,
             throws: None,
             outfit: Vec::new(),
@@ -5139,6 +5143,22 @@ impl Npc {
         self.cover_spot = None;
     }
 
+    /// The velocity following her asks for this tick ([`Brain::Follow`]):
+    /// at a run to within `near` metres of her. Not off a ledge after her
+    /// (the VIP on ChiCon001's roof died of it): they stop where the
+    /// ground a step ahead falls away (invented).
+    fn follow_step(&self, physics: &Physics, near: f32) -> Vec3 {
+        let at = self.character.position;
+        let flat = (self.follow_to - at).with_y(0.0);
+        let ahead = at + flat.normalize_or_zero() * 1.0 + Vec3::Y;
+        let drop = physics.cast_ray(ahead, -Vec3::Y, LEDGE + 1.0).is_none();
+        if flat.length() > near && !drop {
+            flat.normalize() * self.push(HUMAN_RUN)
+        } else {
+            Vec3::ZERO
+        }
+    }
+
     /// A soldier's tick in a fight with the player at `threat`. While he
     /// sees her within his gun's `FireRange` he turns to her, aims and
     /// fires in its bursts (no nearer than its `MinFireRange`), and
@@ -5199,6 +5219,8 @@ impl Npc {
         if self.unseen > GIVE_UP {
             return false;
         }
+        // Only from her: [`Self::foe_at`] is another he goes for.
+        let stays = self.keeps_place && self.foe_at.is_none();
         let smart = self.smart;
         let mut wanted = Vec3::ZERO;
         // Grenades are the combat mover's (its state 14 and gate).
@@ -5324,6 +5346,8 @@ impl Npc {
                 InvestigateDo::Look => {
                     eprintln!("people: {:08x} looks about", self.spawn.unwrap_or(u32::MAX));
                 }
+                // Kept from walking there, he is done when the walk's time is.
+                InvestigateDo::Walk(_) if stays => {}
                 InvestigateDo::Walk(to) => {
                     wanted = self.steer_to(to, self.push(1.0), dt);
                 }
@@ -5338,7 +5362,7 @@ impl Npc {
                 }
             }
         }
-        if hiding || covered || investigating {
+        if hiding || covered || investigating || stays {
             self.mover = None;
             self.step = None;
             self.rig.crouched = false;
@@ -5607,6 +5631,13 @@ impl Npc {
                 "event: meleebash, {:08x}'s blow lands",
                 self.spawn.unwrap_or(u32::MAX)
             );
+        }
+        // Running for cover from a hit he still does ([`SmarterAi`]).
+        if stays && !hiding {
+            wanted = match self.brain {
+                Brain::Follow { near } => self.follow_step(physics, near),
+                _ => Vec3::ZERO,
+            };
         }
         if self.striking > 0.0 {
             self.striking -= dt;
@@ -6613,15 +6644,8 @@ impl Npc {
                 }
             }
             Brain::Follow { near } => {
-                let flat = (self.follow_to - at).with_y(0.0);
-                // Not off a ledge after her (the VIP on ChiCon001's roof
-                // died of it): they stop where the ground a step ahead
-                // falls away (invented).
-                let ahead = at + flat.normalize_or_zero() * 1.0 + Vec3::Y;
-                let drop = physics.cast_ray(ahead, -Vec3::Y, LEDGE + 1.0).is_none();
-                if flat.length() > *near && !drop {
-                    wanted = flat.normalize() * run;
-                }
+                let near = *near;
+                wanted = self.follow_step(physics, near);
             }
             Brain::Route { route, next } => {
                 let point = route[*next];
@@ -8456,11 +8480,42 @@ impl People {
         if self.disguised_as == Some(f) && !self.pursuit.contains_key(f) {
             return false;
         }
-        let hostile = match &self.hostile {
+        self.hostile_faction(f) || self.pursuit.contains_key(f)
+    }
+
+    /// Whether faction `f` is hostile to her by the scripts' attitudes
+    /// (before they say, only the Venezuelans).
+    fn hostile_faction(&self, f: &str) -> bool {
+        match &self.hostile {
             Some(set) => set.contains(f),
             None => f == "Vza",
-        };
-        hostile || self.pursuit.contains_key(f)
+        }
+    }
+
+    /// Whether `n`, alert to her, does not walk after her as a fighter does:
+    /// he is empty-handed, of an army not hostile to her, no target of the
+    /// scripts', and his attitude to her is above
+    /// [`m2_engine::ai_investigate::INVESTIGATES_AT`]. He turns to her where
+    /// he stands, or, following her ([`Brain::Follow`]), goes on following.
+    /// ChiCon001's VIP, made a fighter by the port's pursuit
+    /// ([`PURSUIT_SECONDS`]), went to look for her and walked off his roof.
+    ///
+    /// Inferred, not the 360's rule: there a mind above that attitude turns
+    /// to a noise and one at or below it goes to look (0x822DAFD0), but
+    /// only one with a percept of the source is judged so; with none he
+    /// goes to look however friendly. That he has one of her, that his
+    /// attitude is his army's relation to her PMC until he has his own
+    /// (0x822D5948), and that he does not walk after her once he has seen
+    /// her either, are assumed. So is that a follower follows through it:
+    /// the 360's role gives up on a hostile leader (0x822D12A8). The armed
+    /// are as before (`docs/fidelity/gaps/vip-walks-off-roof.md`).
+    fn keeps_his_place(&self, n: &Npc) -> bool {
+        let Some(f) = n.faction else { return false };
+        let attitude = n.her_attitude.map_or(self.relation(f, PMC), |a| a.0);
+        !n.armed()
+            && !self.hostile_faction(f)
+            && !n.spawn.is_some_and(|s| self.mission_soldiers.contains(&s))
+            && !m2_engine::ai_investigate::investigates(attitude)
     }
 
     /// The factions hostile to her, as the scripts' attitudes now have
@@ -10775,6 +10830,10 @@ impl People {
             n.in_view = in_view(self.camera, n.character.position);
         }
         self.panic_step(focus, dt);
+        // Each tick, so that it follows every change of an attitude.
+        for i in 0..self.npcs.len() {
+            self.npcs[i].keeps_place = self.keeps_his_place(&self.npcs[i]);
+        }
         let mut callouts = Vec::new();
         // Each person's row of the damage table, by number.
         let human = m2_assets::name_hash("Human");
@@ -12187,6 +12246,16 @@ impl People {
                 !spawner_starts(slot, self.spawner_records.get(&slot.owner), roll)
             })
         })
+    }
+
+    /// Those on their way to board the vehicle that was in slot `i` of the
+    /// scene's plan again: another has it now.
+    pub fn forget_vehicle(&mut self, i: usize) {
+        for n in &mut self.npcs {
+            if n.board_to.is_some_and(|b| b.0 == i) {
+                (n.plan, n.plan_for, n.board_to) = (None, None, None);
+            }
+        }
     }
 
     /// These spawners stopped: they roll their chance of staying out anew
@@ -17899,6 +17968,177 @@ pub(crate) mod tests {
             n.update(&wall, &mut rng, her, dt);
         }
         assert!(!n.alert, "done, calm again");
+    }
+
+    /// ChiCon001's VIP on a roof 55 m up, `half` metres from its edges, his
+    /// army (`relation` to her PMC) in pursuit of her. A blast hurts him;
+    /// she is in the street behind him, `seen_first` for a second before
+    /// that on a roof across it.
+    fn on_a_roof(half: f32, relation: f32, gun: Option<HandGun>, seen_first: bool) -> OnARoof {
+        let mut physics = ground();
+        let roof = 55.0;
+        let corners = [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)]
+            .map(|(x, z)| Vec3::new(x * half, roof, z * half));
+        let shape = CollisionShape::mesh(&corners, &[[0, 1, 2], [0, 2, 3]]).unwrap();
+        physics.add_static(StaticKey::Cell(2), &shape, Vec3::ZERO, Quat::IDENTITY);
+        physics.step(1.0 / 60.0);
+        let mut people = People::default();
+        let post = Brain::Post { facing: 0.0 };
+        let start = Vec3::new(0.0, roof, 0.0);
+        let mut vip = Npc::new(0, &rig(), start, 0.0, post, Some(0xb52ee));
+        vip.faction = Some("Chi");
+        vip.gun = gun;
+        vip.landed = true;
+        people.npcs.push(vip);
+        people.set_relations([(("Chi", PMC), relation)].into_iter().collect());
+        people.scripted_pursuit("Chi", Some(PURSUIT_SECONDS));
+        let mut on = OnARoof {
+            physics,
+            people,
+            start,
+            saw_her: false,
+        };
+        on.run(0.1, STREET);
+        on.people.npcs[0].hurt_by_blast(1.0, Vec3::ZERO, None, STREET);
+        if seen_first {
+            on.run(1.0, Vec3::new(0.0, 56.2, -20.0));
+        }
+        on
+    }
+
+    /// Where she is below him, the roof between them.
+    const STREET: Vec3 = Vec3::new(0.0, 1.2, -30.0);
+
+    struct OnARoof {
+        physics: Physics,
+        people: People,
+        start: Vec3,
+        saw_her: bool,
+    }
+
+    impl OnARoof {
+        fn run(&mut self, seconds: f32, her: Vec3) {
+            for _ in 0..(seconds * 60.0) as usize {
+                self.tick(her);
+            }
+        }
+
+        fn tick(&mut self, her: Vec3) {
+            let feet = her - Vec3::Y * 1.2;
+            let physics = &mut self.physics;
+            self.people
+                .update(physics, &[], feet, Some(her), 1.0 / 60.0);
+            self.saw_her |= self.people.npcs[0].last_seen.is_some();
+        }
+
+        /// How long until he is calm again, she in the street.
+        fn calm_after(&mut self) -> f32 {
+            let mut ticks = 0;
+            while self.people.npcs[0].alert && ticks < 60 * 60 {
+                self.tick(STREET);
+                ticks += 1;
+            }
+            ticks as f32 / 60.0
+        }
+
+        /// How far he has gone from where he stood.
+        fn gone(&self) -> f32 {
+            self.people.npcs[0].character.position.distance(self.start)
+        }
+    }
+
+    #[test]
+    fn a_vip_on_a_roof_turns_to_her_but_does_not_walk_off_after_her() {
+        for relation in [0.0, 50.0, -9.0] {
+            for seen_first in [false, true] {
+                let mut on = on_a_roof(2.0, relation, None, seen_first);
+                on.run(10.0, STREET);
+                let what = format!("relation {relation}, seen first {seen_first}");
+                assert!(on.gone() < 0.5, "{what}: {}", on.gone());
+                assert_eq!(on.saw_her, seen_first, "{what}");
+                // In the fight as before, turned to her behind him.
+                let n = &on.people.npcs[0];
+                assert!(n.alive && n.soldier && n.alert, "{what}");
+                assert!(n.facing.cos() < -0.9, "{what}: faces {}", n.facing);
+                on.run(20.0, STREET);
+                assert!(on.gone() < 0.5, "{what}: {}", on.gone());
+            }
+        }
+    }
+
+    // Kept from walking to her, he is alert as long as one who walks (the
+    // roof is wide enough for that one not to fall).
+    #[test]
+    fn a_vip_kept_on_his_roof_calms_down_when_one_who_walks_does() {
+        for seen_first in [false, true] {
+            let [stays, walks] = [0.0, -10.0].map(|relation| {
+                let mut on = on_a_roof(60.0, relation, None, seen_first);
+                let calm = on.calm_after();
+                (calm, on.gone())
+            });
+            assert!(stays.1 < 0.5 && walks.1 > 5.0, "{stays:?} {walks:?}");
+            assert!((stays.0 - walks.0).abs() < 0.5, "{stays:?} {walks:?}");
+        }
+    }
+
+    // With smarter soldiers on, he still runs for cover from a hit.
+    #[test]
+    fn a_vip_kept_on_his_roof_still_runs_for_cover_when_smarter() {
+        let mut on = on_a_roof(60.0, 0.0, None, false);
+        on.people.smarter.enabled = true;
+        on.run(1.5, STREET);
+        assert!(on.people.npcs[0].cover.is_some());
+        assert!(on.gone() > 1.0, "{}", on.gone());
+    }
+
+    // Set against her, or armed, they go after her as before; and an
+    // attitude that falls to -10 on the way counts from the next tick.
+    #[test]
+    fn those_set_against_her_or_armed_still_go_to_look_for_her() {
+        for (relation, gun) in [(-10.0, None), (0.0, Some(rifle()))] {
+            let mut on = on_a_roof(2.0, relation, gun, false);
+            on.run(8.0, STREET);
+            assert!(on.gone() > 1.0, "{}", on.gone());
+        }
+        let mut on = on_a_roof(2.0, 0.0, None, false);
+        on.run(8.0, STREET);
+        assert!(on.gone() < 0.5, "{}", on.gone());
+        on.people.npcs[0].her_attitude = Some(m2_engine::ai_target::Attitude(-20.0));
+        on.run(3.0, STREET);
+        assert!(on.gone() > 1.0, "{}", on.gone());
+        // A target of the scripts' too.
+        let mut on = on_a_roof(2.0, 0.0, None, false);
+        on.people.mission_soldiers.insert(0xb52ee);
+        on.run(8.0, STREET);
+        assert!(on.gone() > 1.0, "{}", on.gone());
+    }
+
+    /// The VIP once rescued: hurt while his army pursues her, he goes on
+    /// following her, seen or not, to within the role's distance; and not
+    /// off the roof's edge after her.
+    #[test]
+    fn one_following_her_follows_on_through_his_armys_pursuit() {
+        for seen_first in [false, true] {
+            let mut on = on_a_roof(60.0, 50.0, None, seen_first);
+            on.people.follow(0xb52ee, Some(3.0), None);
+            // Out of his sight below, and then in it across the roof.
+            on.run(3.0, STREET);
+            assert!(on.people.npcs[0].alert, "in the fight");
+            assert!(on.gone() > 5.0, "seen {seen_first}: {}", on.gone());
+            for her in [Vec3::new(25.0, 56.2, -20.0), Vec3::new(-15.0, 56.2, 10.0)] {
+                on.run(15.0, her);
+                let n = &on.people.npcs[0];
+                let left = (n.character.position - her).with_y(0.0).length();
+                assert!(n.alert && on.saw_her, "in the fight");
+                assert!((1.5..4.0).contains(&left), "{left} m from her");
+            }
+        }
+        let mut on = on_a_roof(6.0, 50.0, None, false);
+        on.people.follow(0xb52ee, Some(3.0), None);
+        on.run(20.0, STREET);
+        let n = &on.people.npcs[0];
+        assert!(n.alive && on.gone() > 3.0, "{}", on.gone());
+        assert!((n.character.position.y - 55.0).abs() < 0.5, "on the roof");
     }
 
     #[test]
