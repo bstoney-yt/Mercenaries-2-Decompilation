@@ -75,6 +75,7 @@ use m2_engine::vehicle_door::{Door, Step, Swing};
 use m2_game::api::Command;
 use m2_game::hijack::{ClipTimes, HijackCommand, Minigame};
 use m2_game::mission::{GameData, Mission};
+use m2_game::vehicle_state::VehicleCommand;
 use m2_math::glam::{Mat4, Quat, Vec3};
 
 use crate::game::Game;
@@ -211,8 +212,11 @@ struct Active {
     actions: Vec<(u32, f64)>,
     /// Pad buttons held, as the scripts were last told.
     held: Vec<u32>,
-    /// Her hijack clip playing (an index into her rig's clips).
+    /// Her hijack clip playing (an index into her rig's clips), while the
+    /// vehicle carries her.
     clip: Option<usize>,
+    /// The scripts broke her hold off (`Vehicle.HijackAbort`).
+    aborted: bool,
     /// The vehicle's model space from its pistol prop's parent node: the
     /// vehicle's clips carry the pistol she holds.
     pistol_parent: Option<Mat4>,
@@ -1107,6 +1111,7 @@ impl Hijacks {
                 actions: Vec::new(),
                 held: Vec::new(),
                 clip: None,
+                aborted: false,
                 camera: Default::default(),
             });
             // Her clips move her from here on (`down` keeps her own
@@ -2722,6 +2727,16 @@ impl Hijacks {
 
 /// Carries out the scripts' hijack commands and ends the actions due.
 /// False once the hijack is over.
+///
+/// A failed one is over at `Vehicle.HijackAbortDone`, or, for a script that
+/// never calls it (`tankhijack`, the F-35B's), once it has her back up
+/// (`Upright` `Idle`) after `Vehicle.HijackAbort`. From the 360 code:
+/// `HijackAbort` alone frees her. It unlinks her from the vehicle, clears
+/// what holds her still and posts rider event 1 (0x822A3758), on which the
+/// minigame's layer lets go of her pad (0x822A3C48) and she gets her on-foot
+/// one back (0x82443DE0). `HijackAbortDone` (0x82347A18) only forgets the
+/// script's record. Inferred: down until the script gets her up, she can do
+/// nothing with the pad before.
 fn follow(
     active: &mut Option<Active>,
     scripts_shown: &mut HashMap<(u32, String), bool>,
@@ -2745,6 +2760,7 @@ fn follow(
         _ => None,
     });
     let mut over = false;
+    let mut up = false;
     let mut started = false;
     for c in commands {
         if let Command::Hijack(HijackCommand::PlayAnimation { clip, channel, .. }) = &c
@@ -2819,10 +2835,25 @@ fn follow(
             }
             continue;
         }
+        // `Vehicle.StartTankHijackMotion` and its stop: kept until told
+        // otherwise ([`crate::game::hold_hijack_steer`]).
+        if let Command::Vehicle(VehicleCommand::TankHijackSteer { vehicle, steer }) = c {
+            if vehicle == a.vehicle_guid {
+                eprintln!("hijack: the scripts steer the vehicle at {steer}");
+                let id = game.scene.vehicles.get(a.vehicle).and_then(|v| v.id);
+                game.hijack_steer = id.filter(|_| steer != 0.0).map(|id| (id, steer));
+            }
+            continue;
+        }
         let Command::Hijack(h) = c else {
             continue;
         };
         match h {
+            // Her hold broken, the crewman drives again.
+            HijackCommand::Aborted { hero } if hero == a.hero => {
+                game.hijack_steer = None;
+                a.aborted = true;
+            }
             HijackCommand::State {
                 guid,
                 state,
@@ -2849,6 +2880,13 @@ fn follow(
                 {
                     a.clip = play(game, hash, m2_assets::name_hash(&action));
                     started = true;
+                }
+                // Off the vehicle she stays where she is, whatever plays
+                // (0x822A3758 leaves her at her place as she is unlinked).
+                let upright = state.eq_ignore_ascii_case("Upright");
+                if guid == a.hero && (upright || a.aborted) {
+                    a.clip = None;
+                    up |= upright && a.aborted && action.eq_ignore_ascii_case("Idle");
                 }
                 if guid == a.crewman
                     && let Some((hash, _)) = clip
@@ -2907,11 +2945,7 @@ fn follow(
                 }
             }
             HijackCommand::AbortDone { hero } if hero == a.hero => {
-                eprintln!("hijack: failed");
-                if let Some(p) = &mut game.scene.player {
-                    p.down = false;
-                    p.chase_target = None;
-                }
+                failed(game);
                 over = true;
             }
             // A missed press shakes her pad (`Pg.Rumble(hijacker, s)`).
@@ -2921,6 +2955,12 @@ fn follow(
             }
             _ => {}
         }
+    }
+    // No `HijackAbortDone` with it: none comes.
+    if up && !over {
+        failed(game);
+        mission.forget_hijack(a.hero);
+        over = true;
     }
     if a.first.is_none() {
         a.first = a.clip;
@@ -2969,6 +3009,7 @@ fn follow(
     if over {
         game.combat.hijack_invincible = false;
         game.combat.hijack_vehicle = None;
+        game.hijack_steer = None;
         mission.world().borrow_mut().invincible.clear();
     }
     // Over, the vehicle's parts are its own again.
@@ -2976,6 +3017,15 @@ fn follow(
         v.hijack_nodes.clear();
     }
     !over
+}
+
+/// The hijack failed: she is on foot again.
+fn failed(game: &mut Game) {
+    eprintln!("hijack: failed");
+    if let Some(p) = &mut game.scene.player {
+        p.down = false;
+        p.chase_target = None;
+    }
 }
 
 /// Puts her on foot beside the nearest hijackable vehicle with a driver
@@ -4272,6 +4322,7 @@ pub(crate) mod tests {
             actions: Vec::new(),
             held: Vec::new(),
             clip: None,
+            aborted: false,
             pistol_parent: None,
             vehicle_clip: None,
             lift: None,
@@ -4452,6 +4503,155 @@ pub(crate) mod tests {
         let mut p = Play::new(&[("seat_driver", "VZ Soldier"), ("47c8bcd3", "VZ Heavy")]);
         assert!(!p.run("Vehicle.HijackAbortDone(1)"));
         assert_eq!(p.game.scene.vehicles[0].crew.len(), 2);
+    }
+
+    // `Vehicle.StartTankHijackMotion` (0x82348020) holds the steering at
+    // -0.2 until its stop (0x823480B8), or until the vehicle has its driver
+    // again.
+    #[test]
+    fn the_scripts_steer_the_hijacked_vehicle_and_no_other() {
+        let mut physics = m2_engine::Physics::new();
+        let mut p = Play::new(&[]);
+        let id = physics.add_vehicle(&p.game.scene.vehicles[0].spec, Vec3::ZERO, 0.0);
+        p.game.scene.vehicles[0].id = Some(id);
+        for end in [
+            "Vehicle.StopTankHijackMotion(80)",
+            "Vehicle.HijackAbort(1)",
+            "Vehicle.HijackAbortDone(1)",
+            "Vehicle.HijackComplete(1)",
+        ] {
+            p.active = Some(under_way());
+            assert!(p.run("Vehicle.StartTankHijackMotion(81)"));
+            assert_eq!(p.game.hijack_steer, None, "another vehicle");
+            assert!(p.run("Vehicle.StartTankHijackMotion(80)"));
+            assert_eq!(p.game.hijack_steer, Some((id, -0.2)));
+            p.run(end);
+            assert_eq!(p.game.hijack_steer, None, "{end}");
+        }
+    }
+
+    /// Scripts that end as `tankhijack` does (made up): thrown off, she is
+    /// let go of (`HijackAbort`) and got up 2 s later, and nothing calls
+    /// `HijackAbortDone`. `late` keeps a second failure waiting for hers.
+    const NEVER_DONE: &str = r#"
+        function Fail(self)
+            Human.SetState(self._hijacker, "Upright", "MeleeKnockedDown")
+            Vehicle.HijackAbort(self._hijacker)
+            Event.Create(Event.TimerRelative, { 2 }, function(self)
+                Human.SetState(self._hijacker, "Upright", "Idle")
+            end, { self })
+        end
+        function Play(late)
+            local self = { _hijacker = Player.GetLocalCharacter() }
+            Vehicle.StartTankHijackMotion(80)
+            Object.SetInvincible(self._hijacker, true, "Hijack")
+            Human.SetState(self._hijacker, "InVehicle", "ActionHijackHijackerFailA")
+            Event.Create(Event.HumanActionComplete, { self._hijacker }, Fail, { self })
+            if late then
+                Event.Create(Event.TimerRelative, { 6 }, Fail, { self })
+            end
+        end
+    "#;
+
+    /// The hijacks as they are with one under way, she its hijacker.
+    fn hijacking(p: &mut Play) -> Hijacks {
+        let nowhere = Install {
+            root: "no such folder".into(),
+            data: "no such folder".into(),
+        };
+        let mut h = Hijacks::start(&nowhere, None);
+        let mission = Mission::new(GameData::default(), "Jennifer", [0.0; 3]).unwrap();
+        mission.lua().load(NEVER_DONE).exec().unwrap();
+        h.state = State::Ready(Box::new(Loaded {
+            mission,
+            clips: ClipTimes::default(),
+        }));
+        again(p, &mut h);
+        h
+    }
+
+    /// The next hijack begins.
+    fn again(p: &mut Play, h: &mut Hijacks) {
+        let hero = scripts(h).world().borrow().player.unwrap();
+        h.active = Some(Active {
+            hero,
+            ..under_way()
+        });
+        h.lag = 0.0;
+        p.game.input_locked = true;
+        p.game.scene.player.as_mut().unwrap().down = true;
+    }
+
+    fn scripts(h: &mut Hijacks) -> &mut Mission {
+        match &mut h.state {
+            State::Ready(l) => &mut l.mission,
+            _ => panic!("no scripts"),
+        }
+    }
+
+    /// Whether she has the pad back, once `seconds` more have passed.
+    fn free_after(p: &mut Play, h: &mut Hijacks, seconds: f32) -> bool {
+        for _ in 0..(seconds / STEP).round() as usize {
+            h.tick(&mut p.game, &mut Input::default(), STEP);
+        }
+        let down = p.game.scene.player.as_ref().unwrap().down;
+        assert_eq!(h.running(), p.game.input_locked);
+        assert_eq!(h.running(), down);
+        !down
+    }
+
+    // `tankhijack` calls `HijackAbort` (0x822A3758, which frees her by
+    // itself) and never `HijackAbortDone`: she was stuck until a load.
+    #[test]
+    fn a_failed_hijack_that_never_says_it_is_done_gives_her_back() {
+        let mut p = Play::new(&[("seat_driver", "VZ Soldier")]);
+        let mut h = hijacking(&mut p);
+        scripts(&mut h).run("Play(true)", "test").unwrap();
+        // The fail clip (2 s, its length unknown), then 2 s down.
+        assert!(!free_after(&mut p, &mut h, 3.5), "still down");
+        assert!(h.active.as_ref().unwrap().aborted);
+        assert!(p.game.combat.hijack_invincible);
+        assert!(free_after(&mut p, &mut h, 1.0));
+        assert!(!p.game.combat.hijack_invincible);
+        assert_eq!(p.game.hijack_steer, None);
+        assert_eq!(p.game.scene.player.as_ref().unwrap().driving, None);
+        assert_eq!(p.game.scene.vehicles[0].crew.len(), 1, "he stays");
+        // What the script still waited for doesn't break into the next.
+        again(&mut p, &mut h);
+        assert!(!free_after(&mut p, &mut h, 10.0));
+        assert!(!h.active.as_ref().unwrap().aborted);
+    }
+
+    // As `MrxActionHijack` fails: done when it says so, however long after.
+    #[test]
+    fn a_failed_hijack_that_says_it_is_done_waits_for_that() {
+        let mut p = Play::new(&[]);
+        let mut h = hijacking(&mut p);
+        let fail = r#"
+            local her = Player.GetLocalCharacter()
+            Human.Knockdown(her, 2)
+            Vehicle.HijackAbort(her)
+            Event.Create(Event.TimerRelative, { 5 }, function()
+                Vehicle.HijackAbortDone(her)
+            end, {})"#;
+        scripts(&mut h).run(fail, "test").unwrap();
+        assert!(!free_after(&mut p, &mut h, 4.8));
+        assert!(free_after(&mut p, &mut h, 0.4));
+    }
+
+    // Unlinked, she stays at her place (0x822A3758): the vehicle carries
+    // her no more, whatever plays next.
+    #[test]
+    fn thrown_off_the_vehicle_no_longer_carries_her() {
+        let mut p = Play::new(&[]);
+        p.active.as_mut().unwrap().clip = Some(3);
+        assert!(p.run(r#"Human.SetState(1, "InVehicle", "ActionHijackHijackerFailA")"#));
+        assert_eq!(p.active.as_ref().unwrap().clip, Some(3));
+        assert!(p.run(
+            r#"Human.SetState(1, "Upright", "MeleeKnockedDown")
+               Vehicle.HijackAbort(1)"#
+        ));
+        assert_eq!(p.active.as_ref().unwrap().clip, None);
     }
 
     // Done, the seat's camera starts from its own place as she drives, not
