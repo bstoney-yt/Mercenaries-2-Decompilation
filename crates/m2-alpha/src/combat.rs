@@ -464,6 +464,17 @@ pub fn armed_seats(v: &ParkedVehicle) -> Vec<u32> {
     seats
 }
 
+/// Whether one of `v`'s own crew sits in `seat`. A vehicle's gun is worked
+/// only by whoever sits at it. From the 360 code: the fire control
+/// (0x822C95D8) runs from a rider's own mind, whose weapon slots are filled
+/// from the seat he sits in and no other (0x822EE6D8); and a template's
+/// riders are made only for the seats its `Rider` records name (0x82408C30).
+fn manned(v: &ParkedVehicle, seat: u32) -> bool {
+    v.crew
+        .iter()
+        .any(|(name, _)| crate::hijack::seat_hash(name) == seat)
+}
+
 /// How often an army's vehicle's gun looks for a target, seconds (as a
 /// soldier does, `npc::LOOK_EVERY`; inferred).
 const CREW_LOOK: f32 = 0.2;
@@ -8534,6 +8545,11 @@ impl Combat {
                 .map(|at| (crate::npc::HER, at, f.people.seen_at()));
             for (seat, &mount) in seats.iter().enumerate() {
                 let v = &f.vehicles[i];
+                // Nobody at it: it does not fire, and has no foe ([`manned`]).
+                if !manned(v, mount) {
+                    self.crews.remove(&(i, seat));
+                    continue;
+                }
                 let Some(m) = v
                     .spec
                     .armed
@@ -15414,6 +15430,92 @@ pub(crate) mod tests {
             camera: None,
             scope: None,
         }
+    }
+
+    /// An army's vehicle fires only the guns somebody sits at: PmcCon002's
+    /// patrol boats have a driver alone, and their empty side guns killed
+    /// her three times (bot night of 2026-12-28).
+    #[test]
+    fn a_vehicles_gun_with_nobody_at_it_does_not_fire() {
+        use m2_engine::weapons::Mounted;
+        let dt = 1.0 / 60.0;
+        // The health she loses in 3 s before a vehicle with a gunner's gun
+        // and these in it, and how many of its guns have her for a foe:
+        // then the same once more with `later` in it instead.
+        let run = |crew: &[&str], later: &[&str]| {
+            let seated = |seats: &[&str]| -> Vec<(String, String)> {
+                let who = |s: &&str| (s.to_string(), "VZ Soldier".to_owned());
+                seats.iter().map(who).collect()
+            };
+            let mut physics = ground();
+            let mut spec = crate::npc::tests::tank(m2_engine::tuning::VehicleTuning::default());
+            spec.kind = "car".into();
+            spec.armed = vec![Mounted {
+                seat: m2_assets::name_hash("seat_gunner"),
+                priority: 0,
+                weapon: gun(2, 500, false),
+                nodes: Vec::new(),
+            }];
+            let id = physics.add_vehicle(&spec, Vec3::new(0.0, 0.1, 0.0), 0.0);
+            physics.step(dt);
+            let mut vehicles = vec![ParkedVehicle {
+                spec,
+                model: crate::npc::tests::empty_model(),
+                id: Some(id),
+                wrecked: false,
+                guid: None,
+                spot: None,
+                crew: seated(crew),
+                turret: 0.0,
+                hijack_nodes: Vec::new(),
+                door_turns: Vec::new(),
+                gun: 0.0,
+                aims: Vec::new(),
+                rolled: 0.0,
+                fake_wheels: None,
+                fired: 0,
+                mg_fired: 0,
+                mount_fired: Vec::new(),
+                damage: 0.0,
+                hit: 0.0,
+                parts: None,
+                loose: Vec::new(),
+                debris_thrown: false,
+                gone: false,
+            }];
+            let mut player = Player::new(0.0, 20.0, 0.0, None);
+            player.landed = true;
+            let mut people = People::default();
+            let arsenal = Arsenal::default();
+            let mut combat = Combat::default();
+            let mut seen = Vec::new();
+            for seats in [crew, later] {
+                vehicles[0].crew = seated(seats);
+                combat.hp = combat.max_hp;
+                let mut field = Field {
+                    physics: &mut physics,
+                    player: &mut player,
+                    people: &mut people,
+                    vehicles: &mut vehicles,
+                    arsenal: &arsenal,
+                    explosives: &mut [],
+                };
+                let mut lost = 0.0;
+                for _ in 0..180 {
+                    let before = combat.hp;
+                    combat.step(&mut field, Trigger::default(), dt);
+                    lost += (before - combat.hp).max(0.0);
+                }
+                seen.push((lost > 0.0, combat.crews_on_her().len()));
+            }
+            seen
+        };
+        let (driver, both) = (["seat_driver"], ["seat_driver", "seat_gunner"]);
+        assert_eq!(run(&both, &driver), [(true, 1), (false, 0)], "he leaves");
+        assert_eq!(run(&driver, &both), [(false, 0), (true, 1)], "he comes");
+        // A seat whose name isn't known is written as its hash.
+        let hash = format!("{:08x}", m2_assets::name_hash("seat_gunner"));
+        assert_eq!(run(&driver, &["seat_driver", &hash])[1], (true, 1));
     }
 
     // Seated at the wheel or at a vehicle's gun she fires it: only a
