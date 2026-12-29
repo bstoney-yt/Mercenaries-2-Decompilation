@@ -72,6 +72,7 @@ mod cheats;
 mod combat;
 mod config;
 mod coop;
+mod coupled_guns_check;
 mod cover;
 mod death;
 mod decal_draw;
@@ -382,6 +383,9 @@ struct Options {
     /// `--vehicle-round-check`: how fast her vehicles' shells and rockets
     /// fly, and an AI gunner's ([`vehicle_round_check`]).
     vehicle_round_check: bool,
+    /// `--coupled-guns-check`: how many rounds real vehicles' coupled guns
+    /// and pods fire at a shot and a second ([`coupled_guns_check`]).
+    coupled_guns_check: bool,
     /// `--binocular-check`: the binoculars driven by a scripted look and
     /// zoom, offscreen, PASS/FAIL against the 360 ([`binoculars::check`]).
     binocular_check: bool,
@@ -1205,6 +1209,7 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
             "--spray-check" => o.spray_check = true,
             "--soldier-round-check" => o.soldier_round_check = true,
             "--vehicle-round-check" => o.vehicle_round_check = true,
+            "--coupled-guns-check" => o.coupled_guns_check = true,
             "--binocular-check" => o.binocular_check = true,
             "--back-blast-check" => o.back_blast_check = true,
             "--wreck-blast-check" => {
@@ -2505,6 +2510,13 @@ fn run(
             anyhow::bail!("--vehicle-round-check needs the game (--install)");
         };
         let pass = vehicle_round_check::run(install)?;
+        errlog::exit(if pass { 0 } else { 1 });
+    }
+    if options.coupled_guns_check {
+        let Some(install) = &install else {
+            anyhow::bail!("--coupled-guns-check needs the game (--install)");
+        };
+        let pass = coupled_guns_check::run(install)?;
         errlog::exit(if pass { 0 } else { 1 });
     }
     if options.fanfare_check {
