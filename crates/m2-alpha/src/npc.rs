@@ -2705,6 +2705,13 @@ impl LimpTimers {
     }
 }
 
+/// Where a limp body's object stands, for the dark patch under it: at the
+/// body's root, upright. **Inferred**, as for [`LimpTimers`]; which way it
+/// faces is not known.
+pub fn lying_at(nodes: &[Mat4]) -> Mat4 {
+    Mat4::from_translation(nodes.first().map_or(Vec3::ZERO, |m| m.w_axis.truncate()))
+}
+
 /// A limp body's root (its first node), for [`LimpTimers`].
 pub fn limp_root(physics: &m2_engine::Physics, id: m2_engine::RagdollId) -> Option<Vec3> {
     physics
