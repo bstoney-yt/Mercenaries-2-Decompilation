@@ -17051,13 +17051,25 @@ impl Running {
             }
             info.can_enter = None;
         }
+        // The same keys for a hijack the mission's scripts play.
+        if !self.input.pad()
+            && config.options.key_prompts
+            && let Some(prompts) = self.mission.as_ref().and_then(|m| m.hijack_prompts())
+        {
+            info.hijack_keys = prompts
+                .first()
+                .and_then(|p| hijack::key_hint(p, &config.keys));
+        }
         // The hijack scripts' calls to the HUD, taken whether it runs or
         // not.
-        let gui_calls = self
+        let mut gui_calls = self
             .hijacks
             .as_ref()
             .map(hijack::Hijacks::take_gui_calls)
             .unwrap_or_default();
+        if let Some(m) = &self.mission {
+            gui_calls.extend(m.take_gui_calls());
+        }
         let buttons = std::mem::take(&mut self.buttons);
         let selected = buttons.iter().any(|b| b == "selection");
         if self.hud.game.is_some() {
@@ -18207,18 +18219,15 @@ impl Running {
                 if self.culling { "on" } else { "off" }
             );
         }
-        if let Some(h) = &mut self.hijacks {
-            spans::time("hijacks", || {
-                h.tick(&mut self.game, &mut self.input, TICK.as_secs_f32())
-            });
-        }
-        // The pad, for a hijack the scripts play on a vehicle of theirs.
-        if let Some(m) = &mut self.mission
-            && m.hijack_prompts().is_some()
-        {
-            let (pressed, held) = hijack::pad_buttons(&mut self.input);
-            m.hijack_pad(&pressed, &held);
-        }
+        spans::time("hijacks", || {
+            ridehijack::tick_hijacks(
+                self.mission.as_mut(),
+                self.hijacks.as_mut(),
+                &mut self.game,
+                &mut self.input,
+                TICK.as_secs_f32(),
+            );
+        });
         // The grappling hook: on once the scripts allow it (or with
         // `--grapple`); the use key fires it at the helicopter in her
         // sights, or lets go of the line.

@@ -2863,6 +2863,15 @@ impl MissionLink {
         Some(RideHijack::prompts(m))
     }
 
+    /// The calls such a hijack's scripts made to the HUD (the buttons it
+    /// shows and hides) since the last time, its last ones after it too.
+    pub fn take_gui_calls(&self) -> Vec<crate::hijack::GuiCall> {
+        match &self.state {
+            State::Running(m) => crate::hijack::take_gui_calls(m.lua()),
+            _ => Vec::new(),
+        }
+    }
+
     /// The pad during that hijack: the buttons ([`m2_game::hijack::BUTTONS`]
     /// numbers) pressed since the last time, and those held.
     pub fn hijack_pad(&mut self, pressed: &[u32], held: &[u32]) {
@@ -15139,6 +15148,131 @@ mod tests {
             panic!("the scripts run");
         };
         mission.run(code, "test").unwrap();
+    }
+
+    /// A hijack's script as the Mi35's asks its buttons through
+    /// `MrxActionHijack`: each shown as its press is asked, hidden on
+    /// success, failed on anything else.
+    const SYNTHETIC_RIDE_HIJACK: &str = r#"
+        MrxGuiManager = { ToggleHud = function() end }
+        MrxGuiHudActionHijack = { ShowButton = function() end, HideButton = function() end,
+            ShowFail = function() end }
+        local function ask(her, buttons, i)
+            if not buttons[i] then
+                MrxGuiManager.ToggleHud(her, true)
+                return
+            end
+            Event.Create(Event.Minigame, { her, 2.5, "press", buttons[i] }, function(status)
+                if status == "success" then
+                    MrxGuiHudActionHijack.HideButton(her)
+                    ask(her, buttons, i + 1)
+                else
+                    MrxGuiHudActionHijack.ShowFail(her)
+                end
+            end, {})
+            MrxGuiHudActionHijack.ShowButton(her, buttons[i], 2.5, 0.2)
+        end
+        Scripts["000000aa"] = { StartHijack = function(her)
+            MrxGuiManager.ToggleHud(her, false, "hijack")
+            Human.SetState(her, "InVehicle", "ActionHijackHijackerA")
+            Event.Create(Event.HumanActionComplete, { her }, function()
+                ask(her, { Controller.RPad_Right, Controller.LStick_Left, Controller.RPad_Down }, 1)
+            end, {})
+            return true
+        end }
+    "#;
+
+    // The buttons PmcCon004's Mi35 asks for reach the HUD's own module as
+    // the script shows them and go as it hides them, and the keys pressed
+    // for them reach the script, past the ordinary hijacks' host.
+    #[test]
+    fn a_scripts_hijack_shows_its_buttons_and_hears_her_keys() {
+        use crate::input::Action;
+        let mut game = test_game();
+        let mut link = linked(&mut game, false);
+        run_script(&mut link, SYNTHETIC_RIDE_HIJACK);
+        link.tick(&mut game, 0.1);
+        let nowhere = m2_engine::Install {
+            root: "nowhere".into(),
+            data: "nowhere".into(),
+        };
+        let mut hijacks = crate::hijack::Hijacks::start(&nowhere, None);
+        let hud = mlua::Lua::new();
+        hud.load(
+            "MrxGuiHudActionHijack = {
+                ShowButton = function(p, button, seconds) up = button; time = seconds end,
+                HideButton = function() up = nil end,
+                ShowFail = function() up = nil; failed = true end }",
+        )
+        .exec()
+        .unwrap();
+        // What the HUD has up once it took the scripts' calls.
+        let up = |link: &super::MissionLink| {
+            for c in link.take_gui_calls() {
+                assert_ne!(
+                    c.module, "MrxGuiManager",
+                    "the mission's own wrapper sends it"
+                );
+                assert!(crate::gamehud::gui_call(&hud, &c).unwrap(), "{c:?}");
+            }
+            hud.globals().get::<Option<u32>>("up").unwrap()
+        };
+        assert_eq!(up(&link), None);
+        {
+            let super::State::Running(m) = &mut link.state else {
+                panic!("the scripts run");
+            };
+            let car = m.spawn("Mi35 (Solano)", [0.0; 3]).unwrap();
+            let man = m.spawn("Solano", [0.0; 3]).unwrap();
+            m.run(&format!("Vehicle.Enter({car}, {man}, \"p\")"), "test")
+                .unwrap();
+            let entrance = m2_engine::hijack::HijackEntrance {
+                entrance: 1,
+                script: 0xaa,
+                point: None,
+                radius: 3.0,
+                hardpoint: None,
+                name: None,
+                flag: None,
+            };
+            link.hijack = crate::ridehijack::RideHijack::start(m, car, "Mi35", &entrance);
+        }
+        assert!(link.hijack.is_some());
+        assert_eq!(up(&link), None, "nothing asked while her action plays");
+        let keys = crate::input::Bindings::default();
+        let mut input = crate::input::Input::default();
+        for (button, action, key) in [
+            (8, Action::PadB, "F"),
+            (9, Action::MoveLeft, "A"),
+            (6, Action::PadA, "Space"),
+        ] {
+            let shown = (0..40).any(|_| {
+                link.tick(&mut game, 0.1);
+                up(&link).is_some()
+            });
+            assert!(shown, "button {button} never came up");
+            assert_eq!(up(&link), Some(button));
+            assert_eq!(hud.globals().get::<f64>("time").unwrap(), 2.5);
+            // The keyboard's hint is the same prompt's.
+            let prompts = link.hijack_prompts().unwrap();
+            let hint = crate::hijack::key_hint(&prompts[0], &keys);
+            assert_eq!(hint.as_deref(), Some(key));
+            input.button(action, true);
+            crate::ridehijack::tick_hijacks(
+                Some(&mut link),
+                Some(&mut hijacks),
+                &mut game,
+                &mut input,
+                0.1,
+            );
+            input.button(action, false);
+            link.tick(&mut game, 0.1);
+            assert_ne!(up(&link), Some(button), "{button} is taken down");
+        }
+        link.tick(&mut game, 0.1);
+        assert_eq!(up(&link), None);
+        assert!(link.hijack_prompts().unwrap().is_empty());
+        assert!(!hud.globals().contains_key("failed").unwrap());
     }
 
     fn fault(link: &super::MissionLink) -> Option<String> {

@@ -411,6 +411,26 @@ if type(f) ~= "function" then return false end
 f(select(4, ...))
 return true
 "#;
+
+/// Makes hijack call `c` in the HUD's state: false if the HUD has no such
+/// function.
+pub(crate) fn gui_call(lua: &Lua, c: &GuiCall) -> mlua::Result<bool> {
+    let mut args = vec![
+        Value::String(lua.create_string(&c.module)?),
+        Value::String(lua.create_string(&c.method)?),
+        Value::Integer(c.args.len().max(1) as mlua::Integer),
+    ];
+    // Each takes the player first: she is the HUD's only one, whatever the
+    // hijack's state called her.
+    args.push(guid_value(PLAYER));
+    for a in c.args.iter().skip(1) {
+        args.push(a.to_lua(lua)?);
+    }
+    lua.load(GUI_CALL)
+        .set_name("=m2-gui call")
+        .call::<bool>(mlua::MultiValue::from_vec(args))
+}
+
 /// A region onto the radar by its name, as `WifVzBoundary` puts its
 /// boundary there: the scripts' own `Hud.Radar:AddLineRegion` (colour and
 /// alpha 0..=255, nil for the radar's defaults).
@@ -4345,23 +4365,7 @@ impl Thread {
         let lua = self.mission.lua();
         for c in &s.gui_calls {
             let name = format!("{}.{}", c.module, c.method);
-            let done = (|| {
-                let mut args = vec![
-                    Value::String(lua.create_string(&c.module)?),
-                    Value::String(lua.create_string(&c.method)?),
-                    Value::Integer(c.args.len().max(1) as mlua::Integer),
-                ];
-                // Each takes the player first: she is the HUD's only one,
-                // whatever the hijack's state called her.
-                args.push(guid_value(PLAYER));
-                for a in c.args.iter().skip(1) {
-                    args.push(a.to_lua(lua)?);
-                }
-                lua.load(GUI_CALL)
-                    .set_name("=m2-gui call")
-                    .call::<bool>(mlua::MultiValue::from_vec(args))
-            })();
-            log.push(match done {
+            log.push(match gui_call(lua, c) {
                 Ok(true) => format!("gui call {name}"),
                 Ok(false) => format!("gui call {name}: the HUD has no such function"),
                 Err(e) => format!("gui call {name}: {e}"),
