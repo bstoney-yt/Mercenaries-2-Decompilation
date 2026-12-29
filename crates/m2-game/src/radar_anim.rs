@@ -2,10 +2,12 @@
 //! fading in and out, as the scripts ask (`Hud.Radar:AnimateObjectiveSize`,
 //! `:AnimateObjectiveAlpha`, `:UnanimateObjective`).
 //!
-//! From the 360 code. A minimap objective keeps a list of animators; each
-//! tick (`0x82387130`) one with a duration counts it down and is taken
-//! off, undoing itself, when it runs out (a duration of 0 or less never
-//! runs out); the others step. Adding one of a kind takes off the one of
+//! From the 360 code. A minimap objective keeps a list of animators,
+//! stepped every frame: the frame's update (`0x8221E340`) runs the GUI's
+//! (`0x8236E248`), that every widget's (`0x82380868`), and the minimap's
+//! (`0x82387F30`) each blip's animators (`0x82387130`). There one with a
+//! duration counts it down and is taken off, undoing itself, when it runs
+//! out (a duration of 0 or less never runs out); the others step. Adding one of a kind takes off the one of
 //! that kind already there (`0x823870A8`).
 //!
 //! - Size (native `0x82321168`, step `0x82386840`): width and height each

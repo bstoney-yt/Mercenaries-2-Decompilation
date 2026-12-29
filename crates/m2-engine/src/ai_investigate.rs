@@ -17,6 +17,13 @@
 //!   0.6 of his area's radius from its centre (0x822C0648). Then a
 //!   callout (0x5FB7650A, heard 100 m), and done.
 //!
+//! Who gets the goal at all is settled before, in 0x822DAFD0 (called for
+//! an object event he hears, 0x822DF388, and for a gunshot, 0x822DB428):
+//! nobody `Pacifist`; one whose attitude to the source is above
+//! [`INVESTIGATES_AT`] only turns to face it; the rest investigate. No
+//! percept of the source (an object event may pass none) counts as an
+//! attitude of -20: he investigates, however friendly.
+//!
 //! The task's timer is the mind's +0x720 (inferred: counted up by the
 //! frame's step; the counter is not in these functions). Not traced: the
 //! group's alarm values; taken as not high.
@@ -38,6 +45,16 @@ pub const AREA_SHARE: f32 = 0.6;
 pub const CALLOUT: u32 = 0x5fb7_650a;
 /// The two looks about.
 pub const LOOKS: [u32; 2] = [0x53ac_2c09, 0x3a05_4530];
+
+/// The highest attitude to a noise's source at which a mind goes to look
+/// into it; above it, it turns to face the source (0x822DAFD0 against
+/// 0x82DE8C30). For a source he has a percept of.
+pub const INVESTIGATES_AT: f32 = -10.0;
+
+/// Whether a mind of this attitude to a noise's source investigates it.
+pub fn investigates(attitude: f32) -> bool {
+    attitude <= INVESTIGATES_AT
+}
 
 /// What the task is told each step.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -149,6 +166,12 @@ mod tests {
         (0..(seconds / s.dt).round() as usize)
             .map(|_| t.step(s))
             .collect()
+    }
+
+    #[test]
+    fn only_a_mind_set_against_the_source_investigates() {
+        assert!(investigates(-10.0) && investigates(-100.0));
+        assert!(!investigates(-9.9) && !investigates(0.0) && !investigates(60.0));
     }
 
     #[test]

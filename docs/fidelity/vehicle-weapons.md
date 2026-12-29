@@ -252,7 +252,7 @@ down at a steady rate and the shell does not gain speed.
 | Missing speed fields | 20°/s | 20°/s, limits ±90° (`seats.rs` `turret_angle`) — matches |
 | Close aim | pitch blend within 5 m of the muzzle (player) | none |
 | Free turrets | hinge on the body, return to centre when released | the turret her seat aimed turns back to centre and rests (`game.rs` `release_turrets`); no hinge |
-| Vehicle reload | instant on the next pull, if there is ammunition to load; only 60 / `RateOfFire` | her mounted bullet guns run dry and stay so (`scene.rs` `take_round`); launchers and non-tank cannons fire without end |
+| Vehicle reload | instant on the next pull, if there is ammunition to load; only 60 / `RateOfFire` | every weapon she fires from a mount runs dry and stays so until the vehicle takes ammunition (`scene.rs` `take_round`; [note](gaps/vehicle-launcher-ammo.md)) |
 | Rockets from mounts | re-aimed at the muzzle through the camera's aim point (0x82298208), seen as their own template | the same, on a turret only once laid within 0.06 rad (invented); a helicopter's left as tank shells until #1747 ([note](gaps/helicopter-rockets.md)) |
 | Shell path | bends under g × `GravityScale` at constant speed, 0.08 s sub-steps | straight line (`combat.rs` `Projectile::Rocket` ignores `gravity_scale`) |
 | `GravityScale` default | 0 | 1.0 in `tuning.rs`, 0.0 in `weapons.rs` |

@@ -163,6 +163,8 @@ pub struct Game {
     /// The scripts' vehicles whose load bed's goods were logged (taken up,
     /// or what stood near and why not), by index.
     beds_told: HashSet<usize>,
+    /// How far the reused slots are read ([`Scene::reused_since`]).
+    reused_seen: usize,
     /// Log only: the goods loaded so far and how many frames more each
     /// frame's sleep is logged after the last load ([`CARGO_WAKE_LOG`]).
     cargo_watch: (usize, u32),
@@ -332,6 +334,9 @@ pub struct Game {
     /// reach of one of its hijack entrances, [`crate::hijack`]), set each
     /// frame the hijack system looks.
     pub hijack_near: Option<usize>,
+    /// The steering a hijack's scripts hold their vehicle at, left positive
+    /// ([`hold_hijack_steer`]).
+    pub hijack_steer: Option<(m2_engine::VehicleId, f32)>,
     /// What her last press of the use key on foot picked to get into:
     /// the vehicle, or `Some(None)` for none (refused, blocked, locked or
     /// out of reach). Taken by the autoplayer.
@@ -704,6 +709,7 @@ impl Game {
             bed_shapes: HashMap::new(),
             beds_told: HashSet::new(),
             cargo_watch: (0, 0),
+            reused_seen: 0,
             cargo_seat: (None, 0),
             cargo_drive: None,
             winches: Default::default(),
@@ -769,6 +775,7 @@ impl Game {
             countdown_tick: false,
             hijack_only: HashSet::new(),
             hijack_near: None,
+            hijack_steer: None,
             use_picked: None,
             unusable: HashSet::new(),
             last_vehicle: None,
@@ -1428,6 +1435,7 @@ impl Game {
 
     /// One fixed tick with `intent` for the player (ignored while flying).
     pub fn step(&mut self, intent: Intent, dt: f32) {
+        self.forget_reused();
         self.save_icon = (self.save_icon - dt).max(0.0);
         if let Some(p) = self.scene.player.as_mut() {
             p.keep_lens(self.lens.0, self.lens.1);
@@ -2790,22 +2798,19 @@ impl Game {
                     self.gunships.leave(g);
                 }
                 let mut seed = self.gunships.random();
-                let dropped = self.gunships.fly(
+                let hers = p.driving.and_then(|i| self.scene.vehicles.get(i)?.id);
+                self.gunships.fly(
                     &mut world.physics,
                     &mut self.scene.vehicles,
                     her,
                     her_velocity,
+                    hers,
                     || {
                         seed = (seed * 7919.17).fract();
                         seed
                     },
                     dt,
                 );
-                for i in dropped {
-                    if let Some(id) = self.scene.vehicles[i].id.take() {
-                        world.physics.remove_vehicle(id);
-                    }
-                }
                 // And its cars.
                 let in_vehicle = p.driving.is_some();
                 let hers = p.driving.and_then(|i| self.scene.vehicles.get(i));
@@ -2824,7 +2829,7 @@ impl Game {
                 };
                 self.pursuers.people =
                     query_people(&self.scene.people, &self.scene.riders, &self.scene.vehicles);
-                let dropped = self.pursuers.drive(
+                self.pursuers.drive(
                     &mut world.physics,
                     &mut self.scene.vehicles,
                     her,
@@ -2840,11 +2845,6 @@ impl Game {
                     &hints,
                     dt,
                 );
-                for i in dropped {
-                    if let Some(id) = self.scene.vehicles[i].id.take() {
-                        world.physics.remove_vehicle(id);
-                    }
-                }
                 self.combat.pilot_shots = self.gunships.shots.clone();
                 self.combat
                     .pilot_shots
@@ -2870,6 +2870,12 @@ impl Game {
                 driven,
                 walking,
                 dt,
+            );
+            hold_hijack_steer(
+                &mut world.physics,
+                &self.scene.vehicles,
+                driven,
+                self.hijack_steer,
             );
             settle_undriven(&mut world.physics, &mut self.traffic, &idle);
             split("vehicles: paths and roads");
@@ -5112,6 +5118,30 @@ impl Game {
                 let seat = self.ride.filter(|r| r.0 == i).map(|r| r.1);
                 get_out(&world.physics, &self.scene.vehicles[i], seat, p);
                 self.ride = None;
+            }
+        }
+    }
+
+    /// Forgets what is kept by index of the vehicles whose slot another
+    /// has taken ([`Scene::reused_since`]): a new car is not sunk, nor
+    /// smokes, nor has a foe, because the last one did.
+    fn forget_reused(&mut self) {
+        for i in self.scene.reused_since(&mut self.reused_seen) {
+            self.in_water.remove(&i);
+            self.sunk.remove(&i);
+            self.beds_told.remove(&i);
+            self.last_vehicle = self.last_vehicle.filter(|&l| l != i);
+            self.disguise_shots = self.disguise_shots.filter(|s| s.0 != i);
+            self.aimed = self.aimed.filter(|a| a.0 != i);
+            self.stow = self.stow.filter(|s| s.0 != i);
+            self.deck_watch = self.deck_watch.filter(|d| d.0 != i);
+            self.combat.forget_vehicle(i);
+            self.assaults.forget_vehicle(i);
+            self.grapple.forget_vehicle(i);
+            self.scene.people.forget_vehicle(i);
+            self.scene.props.forget_vehicle(i);
+            if let Some(p) = self.scene.particles.as_mut() {
+                p.let_go(combat::vehicle_owner(i));
             }
         }
     }
@@ -11390,6 +11420,81 @@ mod tests {
         game.pursuers.send(kind, "Vza", "x".into(), arrival)
     }
 
+    /// The car that takes a slot is not sunk, nor a wreck smoking, because
+    /// the one before it was.
+    #[test]
+    fn a_reused_slot_forgets_its_last_vehicle() {
+        let mut game = game_with_people_put_out(&[1], Vec3::ZERO);
+        game.scene.vehicles = vec![crate::scene::tests::parked(None, Some(7))];
+        game.scene.people.npcs[0].board_to = Some((0, Vec3::X));
+        game.sunk.insert(0);
+        game.in_water.insert(0, 1.0);
+        game.last_vehicle = Some(0);
+        game.combat.turret_motion.entry(0).or_default();
+        game.combat.settle_crew_for_test(0);
+        game.step(Intent::default(), 1.0 / 60.0);
+        assert!(game.vehicle_in_water(0), "still the same one");
+        assert_eq!(game.combat.crews_on_her(), [0]);
+        assert_eq!(game.combat.gun_states_for_test(), 5);
+        assert!(game.scene.people.npcs[0].board_to.is_some());
+        (game.stow, game.aimed) = (Some((0, 1)), Some((0, 0)));
+        game.scene.vehicles[0].leave();
+        game.scene
+            .fill_slot_for_test(crate::scene::tests::parked(None, Some(8)));
+        game.step(Intent::default(), 1.0 / 60.0);
+        assert!(!game.vehicle_in_water(0) && game.last_vehicle.is_none());
+        assert!(game.combat.turret_motion.is_empty());
+        assert!(game.combat.crews_on_her().is_empty(), "its foe is its own");
+        assert_eq!(game.combat.gun_states_for_test(), 0);
+        assert!(game.scene.people.npcs[0].board_to.is_none());
+        assert!(game.stow.is_none() && game.aimed.is_none());
+    }
+
+    /// The goods on a truck's bed are not aboard the car that takes its
+    /// slot, though no body or bed of that car can say so: they lie where
+    /// they are, and a hop of the car's leaves them there. Those of another
+    /// slot ride on. Nor does the car push the plants as the last one's
+    /// rotor did.
+    #[test]
+    fn a_reused_slot_carries_none_of_the_last_ones_goods() {
+        use m2_math::glam::Mat4;
+        let mut game = game_with_people_put_out(&[], Vec3::ZERO);
+        game.scene.vehicles = vec![
+            crate::scene::tests::parked(None, Some(7)),
+            crate::scene::tests::parked(None, Some(9)),
+        ];
+        let mut world = World::by_hand(m2_engine::WorldIndex::default()).unwrap();
+        let (at, other) = (Vec3::new(30.0, 50.0, 0.0), Vec3::new(60.0, 50.0, 0.0));
+        let props = &mut game.scene.props;
+        props.ride_for_test(&mut world.physics, 0x51, 0, at);
+        props.ride_for_test(&mut world.physics, 0x52, 1, other);
+        let push = props.rotor_pushes.entry(0).or_default();
+        push.step(&mut props.foliage, at, 1.0);
+        let push = push.id.expect("it pushes");
+        game.scene.world = Some(world);
+        game.step(Intent::default(), 1.0 / 60.0);
+        assert!(game.scene.props.carrying(0), "still the same one");
+        game.scene.vehicles[0].leave();
+        game.scene
+            .fill_slot_for_test(crate::scene::tests::parked(None, Some(8)));
+        game.step(Intent::default(), 1.0 / 60.0);
+        let Scene { props, world, .. } = &mut game.scene;
+        let physics = &mut world.as_mut().unwrap().physics;
+        assert!(!props.carrying(0) && props.carrying(1));
+        assert!(props.cargo_pieces(0).is_empty());
+        assert!(props.is_cargo(0x51), "it lies there still");
+        let place = |props: &Props, physics: &Physics| {
+            let all = props.cargo_riding_now(physics);
+            all.iter().find(|c| c.0 == 0x51).map(|c| c.2).unwrap()
+        };
+        let was = place(props, physics);
+        assert!(was.distance(at) < 1.0, "{was}");
+        let hop = Mat4::from_translation(Vec3::X * 100.0);
+        props.shift_cargo(physics, 0, Mat4::IDENTITY, hop);
+        assert_eq!(place(props, physics), was);
+        assert!(props.rotor_pushes.is_empty() && props.foliage.get_mut(push).is_none());
+    }
+
     /// A pursuit's car she takes and leaves is steered by its AI as it was
     /// before, though the pursuit owns it all along (the review of issue
     /// 1752: it kept the player's halved steering).
@@ -11433,6 +11538,91 @@ mod tests {
             };
             assert_eq!(wheels(&physics, id), wheels(&fresh, never));
         }
+    }
+
+    // `Vehicle.StartTankHijackMotion` (0x82348020): the steering at -0.2 is
+    // to the right, and holds until its stop.
+    #[test]
+    fn a_tank_its_hijack_steers_turns_right_until_told_to_stop() {
+        const DT: f32 = 1.0 / 60.0;
+        let mut game = game_with_people_put_out(&[], Vec3::ZERO);
+        let mut world = m2_engine::World::by_hand(Default::default()).expect("a world");
+        world.physics = crate::npc::tests::ground();
+        let spec = crate::npc::tests::tank(Default::default());
+        let ids = [10.0, 30.0].map(|x| {
+            let id = (world.physics).add_vehicle(&spec, Vec3::new(x, 0.1, 0.0), 0.0);
+            let v = crate::traffic::tests::parked(spec.clone(), id, x as u32);
+            game.scene.vehicles.push(v);
+            id
+        });
+        game.scene.world = Some(world);
+        // How far each turned to the right in `seconds`, radians.
+        let turned = |game: &mut Game, seconds: f32| {
+            let facing = |game: &Game| {
+                let physics = &game.scene.world.as_ref().unwrap().physics;
+                ids.map(|id| {
+                    let z = (physics.vehicle_transform(id).unwrap()).transform_vector3(Vec3::Z);
+                    z.x.atan2(z.z)
+                })
+            };
+            let before = facing(game);
+            for _ in 0..(seconds / DT) as usize {
+                game.step(Intent::default(), DT);
+            }
+            let after = facing(game);
+            // Facing +z with y up, right is -x.
+            [0, 1].map(|i| before[i] - after[i])
+        };
+        turned(&mut game, 1.0);
+        game.hijack_steer = Some((ids[0], -0.2));
+        let [steered, other] = turned(&mut game, 1.0);
+        assert!(steered > 0.05, "turned {steered}");
+        assert!(other.abs() < 0.01, "the other turned {other}");
+        game.hijack_steer = None;
+        turned(&mut game, 1.0);
+        let [stopped, _] = turned(&mut game, 1.0);
+        assert!(stopped.abs() < 0.01, "still turning {stopped}");
+    }
+
+    // One of a pursuit's own tanks, hijacked: the pursuit turned it left,
+    // to her, over what its script asked for.
+    #[test]
+    fn a_pursuits_tank_its_hijack_steers_turns_right_too() {
+        const DT: f32 = 1.0 / 60.0;
+        let mut game = game_with_people_put_out(&[], Vec3::ZERO);
+        let mut world = m2_engine::World::by_hand(Default::default()).expect("a world");
+        world.physics = crate::npc::tests::ground();
+        let spec = crate::npc::tests::tank(Default::default());
+        // Facing +z, she is to its left (+x).
+        let at = Vec3::new(-30.0, 0.1, 0.0);
+        let id = world.physics.add_vehicle(&spec, at, 0.0);
+        let mut v = crate::traffic::tests::parked(spec, id, 0x77);
+        v.spot = Some((0x77, at, 0.0));
+        game.scene.vehicles.push(v);
+        game.scene.world = Some(world);
+        game.pursuers.commandeer(0x77, "Vza", "x".into(), at);
+        let turned = |game: &mut Game| {
+            let facing = |game: &Game| {
+                let physics = &game.scene.world.as_ref().unwrap().physics;
+                let z = (physics.vehicle_transform(id).unwrap()).transform_vector3(Vec3::Z);
+                z.x.atan2(z.z)
+            };
+            let before = facing(game);
+            for _ in 0..60 {
+                game.step(Intent::default(), DT);
+            }
+            before - facing(game)
+        };
+        let chasing = turned(&mut game);
+        assert!(chasing < -0.05, "the pursuit turned it {chasing}");
+        game.hijack_steer = Some((id, -0.2));
+        turned(&mut game);
+        let steered = turned(&mut game);
+        assert!(steered > 0.05, "turned {steered}");
+        game.hijack_steer = None;
+        turned(&mut game);
+        let chasing = turned(&mut game);
+        assert!(chasing < -0.05, "the pursuit's again, it turned {chasing}");
     }
 
     // A car an AI steers each tick turns its front wheels all the way over;
@@ -12696,6 +12886,36 @@ pub(crate) fn settle_undriven(
 ) {
     traffic.park_ordered(physics);
     clear_undriven(physics, idle);
+}
+
+/// Steers the vehicle a hijack's scripts turn (`steer`: which, and how far,
+/// left positive), unless she drives it (`driven`) or it is a helicopter.
+/// Called after every AI driver, a pursuit's ([`crate::pursuers`]) too.
+///
+/// From the 360 code: `Vehicle.StartTankHijackMotion` (0x82348020) posts the
+/// steering input 0x3483DBF1 at -0.2 once, and the tank's handler
+/// (0x82194298) keeps it until the next one. Inferred: nothing else drives
+/// it meanwhile, as the script that calls it turns the crewman's AI off
+/// first, so ours is overruled here.
+fn hold_hijack_steer(
+    physics: &mut Physics,
+    vehicles: &[crate::scene::ParkedVehicle],
+    driven: Option<usize>,
+    steer: Option<(m2_engine::VehicleId, f32)>,
+) {
+    let steered = |id| {
+        (vehicles.iter().enumerate())
+            .any(|(i, v)| v.id == Some(id) && driven != Some(i) && !v.spec.is_helicopter())
+    };
+    if let Some((id, steer)) = steer.filter(|s| steered(s.0)) {
+        physics.drive(
+            id,
+            VehicleControls {
+                steer,
+                ..driverless_controls()
+            },
+        );
+    }
 }
 
 /// Clears the inputs ([`driverless_controls`]) of those of `idle` that no

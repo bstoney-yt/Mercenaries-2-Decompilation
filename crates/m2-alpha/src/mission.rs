@@ -2863,6 +2863,15 @@ impl MissionLink {
         Some(RideHijack::prompts(m))
     }
 
+    /// The calls such a hijack's scripts made to the HUD (the buttons it
+    /// shows and hides) since the last time, its last ones after it too.
+    pub fn take_gui_calls(&self) -> Vec<crate::hijack::GuiCall> {
+        match &self.state {
+            State::Running(m) => crate::hijack::take_gui_calls(m.lua()),
+            _ => Vec::new(),
+        }
+    }
+
     /// The pad during that hijack: the buttons ([`m2_game::hijack::BUTTONS`]
     /// numbers) pressed since the last time, and those held.
     pub fn hijack_pad(&mut self, pressed: &[u32], held: &[u32]) {
@@ -4660,6 +4669,8 @@ impl MissionLink {
             game.context = offered;
         }
         lap.mark("scripts: context offer");
+        // Each frame, as the 360's minimap does (`m2_game::radar_anim`).
+        mission.world().borrow_mut().hud.step_radar(dt);
         self.lag += dt;
         let mut lines = Vec::new();
         while self.lag >= STEP {
@@ -9227,6 +9238,16 @@ fn flies_paths(game: &Game, mission: &Mission, vehicle: u32) -> bool {
     template.is_some_and(|t| t.vehicle == Some(VehicleKind::Helicopter))
 }
 
+/// The helicopter `pilot` drives and flies to a place they are sent
+/// (`MoveTo`): one in play, or of a layer.
+fn flown_to_place(game: &Game, mission: &Mission, pilot: u32) -> Option<u32> {
+    let w = mission.world().borrow();
+    let v = w.driven_by(pilot)?;
+    let known = crate::orders::vehicle_index(&game.scene.vehicles, v).is_some()
+        || w.placed_as.contains_key(&v);
+    (known && flies_paths(game, mission, v)).then_some(v)
+}
+
 fn is_spawn(world: &m2_engine::World, guid: u32) -> bool {
     world.index.spawns.iter().any(|s| s.entity == guid)
 }
@@ -10496,7 +10517,8 @@ fn break_props(game: &mut Game, mission: &Mission) {
     let (mut fires, mut falling) = (Vec::new(), Vec::new());
     for e in dead {
         scene.props.wreck(&mut world.physics, e, blast);
-        fires.extend(scene.props.state_effects(e, m2_engine::StateFx::COLLAPSE));
+        let shows = scene.props.state_effects(e, m2_engine::StateFx::COLLAPSE);
+        fires.push((e, shows));
         if scene.props.broke_apart(e)
             && let Some(at) = scene.props.centre(e)
         {
@@ -10512,7 +10534,9 @@ fn break_props(game: &mut Game, mission: &Mission) {
     // What broke apart shows what its model's `CollapseState` starts
     // (its smoke, the collapse's bits), and is heard coming down as its
     // state's messages say.
-    game.combat.state_shows(fires);
+    for (e, shows) in fires {
+        game.combat.state_shows(Some(e), shows);
+    }
     for (at, template, sent) in falling {
         game.combat.collapse(at, template, &sent);
     }
@@ -11103,11 +11127,23 @@ struct LayerVehiclesGone {
     count: usize,
 }
 
+/// A vehicle of the scripts' own (`Pg.Spawn`), its body out, that `c`
+/// removes is gone for good (`Object.Remove`: `Obj_RemoveHibernate`
+/// 0x8225ACB8): no layer brings it again. A layer's keeps its entry, for
+/// the layer may come again with the same guid, and so does one she sits
+/// in (`hers`).
+fn removed_for_good(v: &mut crate::scene::ParkedVehicle, c: &Command, hers: bool) {
+    let own = v.guid.is_some_and(|g| g >= m2_game::api::FIRST_SPAWNED);
+    if matches!(c, Command::Remove(_)) && own && !hers {
+        v.leave();
+    }
+}
+
 /// Detaches the vehicles of the layer whose guids are `entities`: the
 /// scripts' (by guid) and the layers' own (by spot). Each keeps its slot
 /// (the scene's vehicles are kept by index) but loses its body, guid,
-/// spot and crew and is marked [`gone`](crate::scene::ParkedVehicle::gone),
-/// so nothing finds, places or reports it again.
+/// spot and crew ([`leave`](crate::scene::ParkedVehicle::leave)), so
+/// nothing finds, places or reports it again.
 fn layer_vehicles_gone(
     vehicles: &mut [crate::scene::ParkedVehicle],
     driving: Option<usize>,
@@ -11121,13 +11157,10 @@ fn layer_vehicles_gone(
         if !of_layer {
             continue;
         }
-        gone.bodies.extend(v.id.take());
         gone.hers |= driving == Some(i);
-        gone.guids.extend(v.guid.take());
-        gone.guids.extend(v.spot.take().map(|s| s.0));
-        v.gone = true;
-        v.crew.clear();
-        v.loose.clear();
+        gone.guids.extend(v.guid);
+        gone.guids.extend(v.spot.map(|s| s.0));
+        gone.bodies.extend(v.leave());
         gone.count += 1;
     }
     gone
@@ -11282,16 +11315,23 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
             }
         }
         Command::Remove(guid) => {
-            // Her smoke grenade goes with the smoke started on it.
-            if let Some(smoke) = game.combat.marker_gone(*guid)
-                && let Some(p) = game.scene.particles.as_mut()
-            {
-                p.stop(crate::combat::prop_owner(*guid), smoke);
+            // Her smoke grenade goes, and with it, as with any object, the
+            // effects started on it and their fires. From the 360 code:
+            // what is linked to it (0x83656008) sleeps and is destroyed
+            // with it (0x82259B78, 0x82409E30), its effect's record too
+            // (0x82404390), and an effect without one gives off nothing
+            // more (0x8240ADF8, 0x821DBE70).
+            game.combat.marker_gone(*guid);
+            game.combat.object_gone(*guid);
+            game.destruction.object_gone(*guid);
+            let ended = game
+                .scene
+                .particles
+                .as_mut()
+                .map_or(0, |p| p.object_gone(*guid));
+            if ended > 0 {
+                eprintln!("emitter: {guid:#x} is taken away: {ended} of its effects end");
             }
-            // So do the fires of the effects started on it.
-            game.combat
-                .ignitors
-                .stop(crate::combat::prop_owner(*guid), None);
             game.scene.people.priority.remove(guid);
             game.scene
                 .people
@@ -11790,6 +11830,10 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
                     );
                 }
             }
+            if let Some(i) = index(&game.scene.vehicles, guid) {
+                let hers = game.scene.player.as_ref().and_then(|p| p.driving) == Some(i);
+                removed_for_good(&mut game.scene.vehicles[i], c, hers);
+            }
             // Gone, or hidden, while she waited to get in: the wait ends
             // on the next step as if it had run out, so she stays out (and
             // goes ashore if she waits in the sea, as for the start's boat)
@@ -11850,6 +11894,40 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
             {
                 eprintln!("mission: the scripts send her to {to:#x} at {at:.1}");
                 fleet.player_goal = Some((*to, at));
+            }
+            return false;
+        }
+        // A helicopter's pilot sent to a place flies there: the 360's
+        // `HeliMove` (0x822AEF08), what 0x822DC468 has them do for this goal
+        // too, is the first leg of a path, here one of a single point. One in
+        // play or of a layer; any other the scripts made is refused below, as
+        // a delivery's is once its flight is over.
+        Command::Goal {
+            guid,
+            goal,
+            location,
+            target,
+            ..
+        } if goal == "MoveTo"
+            && *guid != PLAYER
+            && !game.scene.flights.flying(*guid)
+            && flown_to_place(game, mission, *guid).is_some() =>
+        {
+            let (at, label) = {
+                let w = mission.world().borrow();
+                let of = |g: &u32| w.objects.get(g).map(|o| *o.position);
+                let at = location.or_else(|| target.as_ref().and_then(of));
+                let v = w.driven_by(*guid).and_then(|v| w.objects.get(&v));
+                (at.map(Vec3::from), v.map(|o| o.name.clone()))
+            };
+            let flight = at.and_then(|at| HeliPath::new(&[at], &[at], AtEnd::Done, None, 0.0));
+            match (flown_to_place(game, mission, *guid), at, flight) {
+                (Some(v), Some(at), Some(flight)) => {
+                    eprintln!("mission: {guid:#x} flies {v:#x} to {at:.1} (MoveTo)");
+                    game.gunships
+                        .send_along(v, *guid, &label.unwrap_or_default(), flight);
+                }
+                _ => fleet.refuse(*guid, "its place is not in the world"),
             }
             return false;
         }
@@ -13866,6 +13944,17 @@ mod tests {
     /// template's. The goal's callback hears of it only at the path's end.
     /// Loaded from `start`, over ground or none; where it was, each step.
     fn copter_sent_by_its_layer(start: Vec3, ground: bool, ends: [Vec3; 2]) -> Vec<Vec3> {
+        copter_given(
+            r#"Goal = "PathMove", Target = Pg.GetGuidByName("A_Path"),
+               Start = "Nearest", Mode = "Oneway", Haste = 1"#,
+            start,
+            ground,
+            ends,
+        )
+    }
+
+    /// The same, given the goal `goal`, which is to end at `ends[1]`.
+    fn copter_given(goal: &str, start: Vec3, ground: bool, ends: [Vec3; 2]) -> Vec<Vec3> {
         use m2_engine::world::{TemplateInfo, VehicleKind};
         const COPTER: u32 = 0x70;
         const TRUCK: u32 = 0x73;
@@ -13946,13 +14035,14 @@ mod tests {
         let mut fleet = Fleet::default();
 
         m.run(
-            r#"path_over = -1
+            &format!(
+                r#"path_over = -1
                Pg.LoadLayer("a_layer", function()
-                   Ai.Goal({ AIGuid = Vehicle.GetDriver(Pg.GetGuidByName("The_Attacker")),
-                       Goal = "PathMove", Target = Pg.GetGuidByName("A_Path"),
-                       Start = "Nearest", Mode = "Oneway", Haste = 1,
-                       Callback = function(who, how) path_over = how end })
-               end, {})"#,
+                   Ai.Goal({{ AIGuid = Vehicle.GetDriver(Pg.GetGuidByName("The_Attacker")),
+                       {goal},
+                       Callback = function(who, how) path_over = how end }})
+               end, {{}})"#
+            ),
             "a layer with a helicopter",
         )
         .unwrap();
@@ -14011,7 +14101,7 @@ mod tests {
             } = &mut game;
             let physics = &mut scene.world.as_mut().unwrap().physics;
             let vehicles = &mut scene.vehicles;
-            gunships.fly(physics, vehicles, Vec3::ZERO, Vec3::ZERO, || 0.5, DT);
+            gunships.fly(physics, vehicles, Vec3::ZERO, Vec3::ZERO, None, || 0.5, DT);
             physics.step(DT);
             been.push(physics.vehicle_transform(id).unwrap().w_axis.truncate());
             for (by, done) in gunships.take_ended() {
@@ -14039,6 +14129,17 @@ mod tests {
     fn a_helicopters_pilot_flies_the_path_the_scripts_give() {
         let ends = [Vec3::new(0.0, 40.0, 60.0), Vec3::new(40.0, 40.0, 200.0)];
         let been = copter_sent_by_its_layer(Vec3::new(0.0, 30.0, 0.0), false, ends);
+        assert!(been.iter().all(|p| p.y > 20.0), "it fell");
+    }
+
+    /// Sent to a place (`MoveTo`) instead of along a path, they fly there
+    /// and the goal is done: the layer's name for the helicopter is no
+    /// template's, and it was handed to the driver of cars (#1753).
+    #[test]
+    fn a_helicopters_pilot_flies_to_the_place_the_scripts_give() {
+        let ends = [Vec3::ZERO, Vec3::new(40.0, 40.0, 200.0)];
+        let goal = r#"Goal = "MoveTo", Location = { 40, 40, 200 }"#;
+        let been = copter_given(goal, Vec3::new(0.0, 30.0, 0.0), false, ends);
         assert!(been.iter().all(|p| p.y > 20.0), "it fell");
     }
 
@@ -14094,6 +14195,114 @@ mod tests {
             }
             assert_eq!(bursts, u32::from(!removed), "removed: {removed}");
         }
+    }
+
+    /// Taking a prop away ends every effect on it: a script's and its
+    /// model's state's, running or asked for in the same step. Another
+    /// prop's runs on, and so does one on nothing.
+    #[test]
+    fn a_removed_props_effects_end_with_it() {
+        use crate::combat::{FxTemplate, GameFx, prop_owner};
+        const EFFECT: u32 = 7;
+        let mut backend = m2_render::NullBackend::new();
+        let scene = crate::Scene::new(&mut backend).unwrap();
+        let mut game = Game::new(scene, crate::FlyCamera::looking_at(Vec3::ZERO, Vec3::Z));
+        let m = Mission::new(GameData::default(), "Mattias", [0.0; 3]).unwrap();
+        let mut fleet = Fleet::default();
+        let mut t = m2_engine::world::Templates::default();
+        t.names.insert(0x8000_0001, "Smoke Stack".into());
+        let smoke = m2_assets::name_hash("Smoke Stack");
+        game.scene.particles = Some(crate::particles::ParticleDraw::endless(
+            &mut backend,
+            0x8000_0001,
+            EFFECT,
+        ));
+        let ask = |game: &mut Game, guid: u32| {
+            game.combat.game_fx.push(GameFx {
+                template: FxTemplate::Hash(smoke),
+                at: Vec3::ZERO,
+                hold: None,
+                turn: None,
+                owner: Some((prop_owner(guid), Vec3::ZERO, Quat::IDENTITY)),
+                surface: None,
+            });
+            game.combat
+                .state_shows(Some(guid), vec![(smoke, Vec3::ZERO)]);
+        };
+        let run = |game: &mut Game| -> (usize, usize) {
+            let asked = std::mem::take(&mut game.combat.game_fx);
+            let p = game.scene.particles.as_mut().unwrap();
+            p.take(asked, &t);
+            p.step(0.1);
+            (p.near(Vec3::ZERO, 1.0).count(), p.sounding().len())
+        };
+        ask(&mut game, 77);
+        ask(&mut game, 78);
+        game.combat.state_shows(None, vec![(smoke, Vec3::ZERO)]);
+        assert_eq!(run(&mut game), (5, 5));
+        // Asked for and taken away before it is set off.
+        ask(&mut game, 77);
+        obey(&mut game, &m, &mut fleet, &Command::Remove(77));
+        assert_eq!(run(&mut game), (3, 3), "77's run on");
+        obey(&mut game, &m, &mut fleet, &Command::Remove(78));
+        assert_eq!(run(&mut game), (1, 1), "78's run on");
+    }
+
+    /// A barrel shot until it catches alight shows it a step later. Taken
+    /// away in between it shows nothing; another alight with it does.
+    #[test]
+    fn a_prop_removed_as_it_catches_alight_shows_no_fire() {
+        use crate::combat::prop_state_owner;
+        use m2_engine::durability::{BurnDown, Durability, Explosion};
+        use m2_engine::physics::StaticKey;
+        const BARREL: u32 = 0x7e;
+        let mut index = m2_engine::WorldIndex::default();
+        let db = &mut index.template_db;
+        db.durability.insert(
+            BARREL,
+            Durability {
+                health: 50.0,
+                invincible: false,
+                collapse: None,
+                burn: Some(BurnDown {
+                    below: 49.0,
+                    damage: 5.0,
+                    every: 0.5,
+                }),
+            },
+        );
+        db.leavings.spawns.insert(BARREL, vec![10]);
+        db.explosions.insert(
+            10,
+            Explosion {
+                radius: 6.0,
+                damage: 300.0,
+                least: 0.0,
+                force: 500.0,
+                kind: 0,
+            },
+        );
+        let mut backend = m2_render::NullBackend::new();
+        let scene = crate::Scene::new(&mut backend).unwrap();
+        let mut game = Game::new(scene, crate::FlyCamera::looking_at(Vec3::ZERO, Vec3::Z));
+        let m = Mission::new(GameData::default(), "Mattias", [0.0; 3]).unwrap();
+        let mut world = m2_engine::World::by_hand(index).unwrap();
+        for guid in [77, 78] {
+            let props = &mut game.scene.props;
+            let fire = (m2_engine::StateFx::DAMAGE, 7);
+            props.show_effect_for_test(guid, Vec3::ZERO, BARREL, fire);
+            let (key, hit) = (StaticKey::Entity(guid), (2.0, 0, 1.0));
+            let broke = (game.destruction).wear(&mut world, props, None, key, hit, Vec3::ZERO);
+            assert!(!broke);
+        }
+        game.scene.world = Some(world);
+        obey(&mut game, &m, &mut Fleet::default(), &Command::Remove(77));
+        let world = game.scene.world.as_mut().unwrap();
+        (game.destruction).update(world, &mut game.scene.props, &mut game.combat, None);
+        let on: Vec<_> = (game.combat.game_fx.iter())
+            .map(|fx| fx.owner.map(|o| o.0))
+            .collect();
+        assert_eq!(on, [Some(prop_state_owner(78))]);
     }
 
     /// An effect that burns, started on a prop by a script (the oil rig
@@ -14413,9 +14622,44 @@ mod tests {
         // Nor are they parked ahead of her as a vehicle of ours would be.
         assert!(!vehicles.iter().any(crate::game::parkable));
         assert!(crate::game::parkable(&parked(None, None)));
+        // Its two slots are empty, for the next that load.
+        assert_eq!(crate::vehicles_there(&vehicles), 2);
         // Nothing of the layer's left to take a second time.
         let again = super::layer_vehicles_gone(&mut vehicles, None, &[0xfa056, 0xfa47a]);
         assert_eq!(again, super::LayerVehiclesGone::default());
+    }
+
+    /// A vehicle the scripts made and then remove leaves an empty slot. A
+    /// layer's keeps its entry, as the layer may bring it again, and so
+    /// does one that only moves.
+    #[test]
+    fn what_the_scripts_made_and_remove_is_gone_for_good() {
+        use crate::scene::tests::parked;
+        let made = m2_game::api::FIRST_SPAWNED + 5;
+        let after = |guid, remove, hers: bool| {
+            let mut backend = m2_render::NullBackend::new();
+            let scene = crate::Scene::new(&mut backend).unwrap();
+            let mut game = Game::new(scene, crate::FlyCamera::looking_at(Vec3::ZERO, Vec3::Z));
+            let m = Mission::new(GameData::default(), "Mattias", [0.0; 3]).unwrap();
+            game.scene.vehicles = vec![parked(None, Some(guid))];
+            let mut p = crate::player::Player::new(0.0, 0.0, 0.0, None);
+            p.driving = hers.then_some(0);
+            game.scene.player = Some(p);
+            let c = match remove {
+                true => Command::Remove(guid),
+                false => Command::Move {
+                    guid,
+                    position: [0.0; 3],
+                },
+            };
+            obey(&mut game, &m, &mut Fleet::default(), &c);
+            let v = &game.scene.vehicles[0];
+            (v.gone, v.guid)
+        };
+        assert_eq!(after(made, true, false), (true, None));
+        assert_eq!(after(made, false, false), (false, Some(made)));
+        assert_eq!(after(made, true, true), (false, Some(made)));
+        assert_eq!(after(0xfa056, true, false), (false, Some(0xfa056)));
     }
 
     #[test]
@@ -14900,12 +15144,163 @@ mod tests {
         }
     }
 
+    // The 360's minimap steps its blips' animations every frame. Stepped
+    // with the scripts, ten times a second, a truck's fade between 0.1 and
+    // 0.5 at 4 a second had only those two values, and a round took longer.
+    #[test]
+    fn a_blips_fade_moves_each_frame_between_the_scripts_steps() {
+        let mut game = test_game();
+        let mut link = linked(&mut game, false);
+        run_script(
+            &mut link,
+            r#"Hud.Radar:AddObjective({ sName = "van", nX = 0, nY = 0, nZ = 0 })
+               Hud.Radar:AnimateObjectiveAlpha({ sName = "van", nDuration = 30,
+                   nMinAlpha = 0.1, nMaxAlpha = 0.5, nSpeed = 4 })"#,
+        );
+        let alphas: Vec<u8> = (0..60)
+            .map(|_| {
+                link.tick(&mut game, 1.0 / 60.0);
+                link.view().radar[0].colour[3]
+            })
+            .collect();
+        let held = alphas.windows(3).filter(|w| w[0] == w[1] && w[1] == w[2]);
+        assert_eq!(held.count(), 0, "{alphas:?}");
+        // From the most to the least and back in about 0.23 s.
+        let lows = alphas.windows(2).filter(|w| w[0] > 40 && w[1] <= 40);
+        assert!((4..=5).contains(&lows.count()), "{alphas:?}");
+    }
+
     /// Runs `code` in the link's scripts, as in play.
     fn run_script(link: &mut super::MissionLink, code: &str) {
         let super::State::Running(mission) = &mut link.state else {
             panic!("the scripts run");
         };
         mission.run(code, "test").unwrap();
+    }
+
+    /// A hijack's script as the Mi35's asks its buttons through
+    /// `MrxActionHijack`: each shown as its press is asked, hidden on
+    /// success, failed on anything else.
+    const SYNTHETIC_RIDE_HIJACK: &str = r#"
+        MrxGuiManager = { ToggleHud = function() end }
+        MrxGuiHudActionHijack = { ShowButton = function() end, HideButton = function() end,
+            ShowFail = function() end }
+        local function ask(her, buttons, i)
+            if not buttons[i] then
+                MrxGuiManager.ToggleHud(her, true)
+                return
+            end
+            Event.Create(Event.Minigame, { her, 2.5, "press", buttons[i] }, function(status)
+                if status == "success" then
+                    MrxGuiHudActionHijack.HideButton(her)
+                    ask(her, buttons, i + 1)
+                else
+                    MrxGuiHudActionHijack.ShowFail(her)
+                end
+            end, {})
+            MrxGuiHudActionHijack.ShowButton(her, buttons[i], 2.5, 0.2)
+        end
+        Scripts["000000aa"] = { StartHijack = function(her)
+            MrxGuiManager.ToggleHud(her, false, "hijack")
+            Human.SetState(her, "InVehicle", "ActionHijackHijackerA")
+            Event.Create(Event.HumanActionComplete, { her }, function()
+                ask(her, { Controller.RPad_Right, Controller.LStick_Left, Controller.RPad_Down }, 1)
+            end, {})
+            return true
+        end }
+    "#;
+
+    // The buttons PmcCon004's Mi35 asks for reach the HUD's own module as
+    // the script shows them and go as it hides them, and the keys pressed
+    // for them reach the script, past the ordinary hijacks' host.
+    #[test]
+    fn a_scripts_hijack_shows_its_buttons_and_hears_her_keys() {
+        use crate::input::Action;
+        let mut game = test_game();
+        let mut link = linked(&mut game, false);
+        run_script(&mut link, SYNTHETIC_RIDE_HIJACK);
+        link.tick(&mut game, 0.1);
+        let nowhere = m2_engine::Install {
+            root: "nowhere".into(),
+            data: "nowhere".into(),
+        };
+        let mut hijacks = crate::hijack::Hijacks::start(&nowhere, None);
+        let hud = mlua::Lua::new();
+        hud.load(
+            "MrxGuiHudActionHijack = {
+                ShowButton = function(p, button, seconds) up = button; time = seconds end,
+                HideButton = function() up = nil end,
+                ShowFail = function() up = nil; failed = true end }",
+        )
+        .exec()
+        .unwrap();
+        // What the HUD has up once it took the scripts' calls.
+        let up = |link: &super::MissionLink| {
+            for c in link.take_gui_calls() {
+                assert_ne!(
+                    c.module, "MrxGuiManager",
+                    "the mission's own wrapper sends it"
+                );
+                assert!(crate::gamehud::gui_call(&hud, &c).unwrap(), "{c:?}");
+            }
+            hud.globals().get::<Option<u32>>("up").unwrap()
+        };
+        assert_eq!(up(&link), None);
+        {
+            let super::State::Running(m) = &mut link.state else {
+                panic!("the scripts run");
+            };
+            let car = m.spawn("Mi35 (Solano)", [0.0; 3]).unwrap();
+            let man = m.spawn("Solano", [0.0; 3]).unwrap();
+            m.run(&format!("Vehicle.Enter({car}, {man}, \"p\")"), "test")
+                .unwrap();
+            let entrance = m2_engine::hijack::HijackEntrance {
+                entrance: 1,
+                script: 0xaa,
+                point: None,
+                radius: 3.0,
+                hardpoint: None,
+                name: None,
+                flag: None,
+            };
+            link.hijack = crate::ridehijack::RideHijack::start(m, car, "Mi35", &entrance);
+        }
+        assert!(link.hijack.is_some());
+        assert_eq!(up(&link), None, "nothing asked while her action plays");
+        let keys = crate::input::Bindings::default();
+        let mut input = crate::input::Input::default();
+        for (button, action, key) in [
+            (8, Action::PadB, "F"),
+            (9, Action::MoveLeft, "A"),
+            (6, Action::PadA, "Space"),
+        ] {
+            let shown = (0..40).any(|_| {
+                link.tick(&mut game, 0.1);
+                up(&link).is_some()
+            });
+            assert!(shown, "button {button} never came up");
+            assert_eq!(up(&link), Some(button));
+            assert_eq!(hud.globals().get::<f64>("time").unwrap(), 2.5);
+            // The keyboard's hint is the same prompt's.
+            let prompts = link.hijack_prompts().unwrap();
+            let hint = crate::hijack::key_hint(&prompts[0], &keys);
+            assert_eq!(hint.as_deref(), Some(key));
+            input.button(action, true);
+            crate::ridehijack::tick_hijacks(
+                Some(&mut link),
+                Some(&mut hijacks),
+                &mut game,
+                &mut input,
+                0.1,
+            );
+            input.button(action, false);
+            link.tick(&mut game, 0.1);
+            assert_ne!(up(&link), Some(button), "{button} is taken down");
+        }
+        link.tick(&mut game, 0.1);
+        assert_eq!(up(&link), None);
+        assert!(link.hijack_prompts().unwrap().is_empty());
+        assert!(!hud.globals().contains_key("failed").unwrap());
     }
 
     fn fault(link: &super::MissionLink) -> Option<String> {

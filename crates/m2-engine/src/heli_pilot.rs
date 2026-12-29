@@ -1168,8 +1168,8 @@ impl HeliPilot {
     /// (0x82166880 halves them for Havok) is swept that way, up to 50
     /// m or its distance less half its box's diagonal; anything in the
     /// way marks it blocked for 1 s and tips its way up by (1 - the share
-    /// of the sweep made) x 2 turns a second. It flies to the point as
-    /// far along its way as the target is ([`fly_to`](Self::fly_to)).
+    /// of the sweep made) x one turn (2 pi) a second. It flies to the
+    /// point as far along its way as the target is ([`fly_to`](Self::fly_to)).
     /// Blocked, it also turns toward the open side of its way by the fan
     /// of eight rays ([`fan_turn`]). The 360 reads the fan cast the frame
     /// before; here it is cast and read at once.
@@ -1535,7 +1535,7 @@ mod tests {
     }
 
     // Something half way along its sweep marks it blocked and tips its
-    // way up by half of two turns a second (0x822D43A8).
+    // way up by half of one turn a second (0x822D43A8).
     #[test]
     fn blocked_it_tips_its_way_up() {
         let mut p = pilot();

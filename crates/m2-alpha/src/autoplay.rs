@@ -1536,9 +1536,35 @@ pub struct Autoplay {
     /// The vehicle she drives, since when and when last, seconds
     /// ([`at_the_wheel`]).
     wheel: Option<(usize, f32, f32)>,
+    /// How far the reused slots are read
+    /// ([`crate::scene::Scene::reused_since`]).
+    reused_seen: usize,
 }
 
 impl Autoplay {
+    /// Forgets what she did with the vehicles whose slot another has taken:
+    /// one she never drove or left is there now.
+    fn forget_reused(&mut self, scene: &crate::scene::Scene) {
+        for i in scene.reused_since(&mut self.reused_seen) {
+            self.left_rides.retain(|&r| r != i);
+            self.ridden.retain(|&r| r != i);
+            self.ride = self.ride.filter(|&r| r != i);
+            self.reboard = self.reboard.filter(|&r| r != i);
+            self.boarding = self.boarding.filter(|b| b.0 != i);
+            self.heli_seated = self.heli_seated.filter(|h| h.0 != i);
+            self.wheel = self.wheel.filter(|w| w.0 != i);
+            if self.door_refused.0 == i {
+                self.door_refused = (usize::MAX, 0);
+            }
+            if let Some(w) = &mut self.way {
+                w.standing.retain(|&s| s != i);
+            }
+            if self.goal == Some(Goal::Board(i)) {
+                self.goal = None;
+            }
+        }
+    }
+
     /// Whether a race of the scripts' is on: its objective is shown
     /// (`MrxTaskRace`'s "Race to the checkpoint").
     fn racing(&self) -> bool {
@@ -1620,6 +1646,7 @@ impl Autoplay {
         dt: f32,
     ) -> Intent {
         self.clock += dt;
+        self.forget_reused(&game.scene);
         self.watch_fall(game);
         // Once in, the time she took to get in starts again for the next
         // time (OilCon021 round r2: out of the mail scooter after 90 s in
@@ -8723,6 +8750,31 @@ impl Delivery {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The night of 2026-12-27's PmcCon001: a Retry's jeep takes the slot of
+    /// the last try's, which she drove and left. It is a ride she hasn't had.
+    #[test]
+    fn a_vehicle_in_a_reused_slot_is_one_she_has_not_had() {
+        use crate::scene::tests::parked;
+        let scene = crate::scene::Scene::new(&mut m2_render::NullBackend::new()).unwrap();
+        let camera = crate::camera::FlyCamera::looking_at(Vec3::ZERO, Vec3::Z);
+        let mut game = Game::new(scene, camera);
+        game.scene.vehicles = vec![parked(None, Some(7)), parked(None, Some(8))];
+        let mut auto = Autoplay {
+            left_rides: vec![0, 1],
+            ridden: vec![0, 1],
+            ride: Some(0),
+            goal: Some(Goal::Board(0)),
+            ..Default::default()
+        };
+        auto.step(&mut game, &[], &[], &[], 0.1);
+        assert_eq!((auto.left_rides.len(), auto.ridden.len()), (2, 2));
+        game.scene.vehicles[0].leave();
+        game.scene.fill_slot_for_test(parked(None, Some(9)));
+        auto.step(&mut game, &[], &[], &[], 0.1);
+        assert_eq!((&auto.left_rides, &auto.ridden), (&vec![1], &vec![1]));
+        assert!(auto.ride.is_none() && auto.goal.is_none());
+    }
 
     /// Seated in a helicopter with no race and no load to stack, she never
     /// presses the winch's button and gets out after [`FLY_SEATED_FOR`].
