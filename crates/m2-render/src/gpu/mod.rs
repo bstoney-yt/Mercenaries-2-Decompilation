@@ -17,6 +17,7 @@
 //! practice; nothing here comes from the original executable.
 
 mod batch;
+mod blob;
 pub mod pick;
 mod post;
 mod shader;
@@ -33,7 +34,8 @@ use ::wgpu::util::DeviceExt;
 use m2_math::glam::{Mat4, Vec3};
 
 use crate::backend::{
-    BackendError, DrawCall, Geometry, LiveBuffers, POINT_LIGHTS, RenderBackend, Topology, View,
+    BackendError, BlobBox, DrawCall, Geometry, LiveBuffers, POINT_LIGHTS, RenderBackend, Topology,
+    View,
 };
 use crate::buffer::{
     IndexBufferDesc, IndexBufferHandle, IndexFormat, RawHandle, SkinHandle, VertexBufferDesc,
@@ -816,6 +818,8 @@ struct OpenFrame {
     slots: Vec<[u32; 2]>,
     /// Bone matrices set with `set_skin`, column-major.
     palette: Vec<[f32; 16]>,
+    /// The dark patches to lay over the solid world.
+    blobs: Vec<BlobBox>,
 }
 
 #[derive(Debug)]
@@ -969,6 +973,8 @@ pub struct WgpuBackend {
     started: std::time::Instant,
     /// Bloom, exposure and grade after the world.
     post: post::Post,
+    /// The dark patches under people and vehicles.
+    blobs: blob::Blobs,
     /// See [`WgpuBackend::set_repeated_frame`].
     repeated_frame: bool,
     sky: wgpu::RenderPipeline,
@@ -1574,6 +1580,7 @@ impl WgpuBackend {
             Target::Window { config, .. } => config.format,
             Target::Offscreen { format, .. } => *format,
         };
+        let blobs = blob::Blobs::new(&device);
         let post = post::Post::new(&device, output, width, height, &depth.view);
         let indirect = batch::Indirect::supported(&adapter.get_info(), device.features())
             .then(|| batch::Indirect::new(&device, 4096));
@@ -1630,6 +1637,7 @@ impl WgpuBackend {
             pipeline_cache: None,
             cascades: std::cell::Cell::new(None),
             started: std::time::Instant::now(),
+            blobs,
             post,
             repeated_frame: false,
             sky,
@@ -2952,6 +2960,7 @@ impl WgpuBackend {
         &self,
         view: &View,
         draws: &[RecordedDraw],
+        blobs: &[BlobBox],
         target: &wgpu::TextureView,
     ) -> Result<wgpu::CommandEncoder, BackendError> {
         let l = &view.lighting;
@@ -3176,13 +3185,30 @@ impl WgpuBackend {
             true,
             &mut work,
         )?;
-        mark(&mut encoder, 1);
-        if split < draws.len() {
+        // The dark patches under people and vehicles read the solid world's
+        // depth too, and leave it as it is.
+        if split < draws.len() || !blobs.is_empty() {
             encoder.copy_texture_to_texture(
                 self.depth.depth.as_image_copy(),
                 self.depth.scene.as_image_copy(),
                 self.depth.depth.size(),
             );
+        }
+        if !blobs.is_empty() {
+            self.blobs.encode(
+                (&self.device, &self.queue),
+                &mut encoder,
+                view,
+                (
+                    &self.depth.scene.create_view(&Default::default()),
+                    &self.post.hdr,
+                ),
+                blobs,
+                |t| self.textures.get(t.0).ok().map(|t| &t.view),
+            );
+        }
+        mark(&mut encoder, 1);
+        if split < draws.len() {
             encoder.copy_texture_to_texture(
                 self.post.hdr_texture.as_image_copy(),
                 self.depth.color.as_image_copy(),
@@ -3884,6 +3910,7 @@ impl RenderBackend for WgpuBackend {
             uniforms,
             slots,
             palette,
+            blobs: Vec::new(),
         });
         Ok(())
     }
@@ -4028,6 +4055,18 @@ impl RenderBackend for WgpuBackend {
             beam,
             seen,
         });
+        Ok(())
+    }
+
+    fn draw_blobs(&mut self, boxes: &[BlobBox]) -> Result<(), BackendError> {
+        let frame = self
+            .frame
+            .as_mut()
+            .ok_or(BackendError::NotInFrame("draw_blobs"))?;
+        for b in boxes {
+            self.textures.get(b.texture.0)?;
+        }
+        frame.blobs.extend_from_slice(boxes);
         Ok(())
     }
 
@@ -4264,6 +4303,7 @@ impl WgpuBackend {
             uniforms,
             slots,
             palette,
+            blobs,
         } = self
             .frame
             .take()
@@ -4283,6 +4323,8 @@ impl WgpuBackend {
                 *indirect = batch::Indirect::new(&self.device, most.next_power_of_two());
             }
         }
+        let blobs = blob::showing(&blobs, &view);
+        self.blobs.reserve(&self.device, blobs.len());
         let mut regroup = false;
         if uniforms.len() as u64 > self.draw_buffer.size() {
             let draws = (uniforms.len() as u64 / DRAW_UNIFORM_SIZE).next_power_of_two();
@@ -4349,7 +4391,7 @@ impl WgpuBackend {
         match &self.target {
             Target::Offscreen { texture, .. } => {
                 let target = texture.create_view(&Default::default());
-                let commands = self.encode(&view, &draws, &target)?;
+                let commands = self.encode(&view, &draws, &blobs, &target)?;
                 write_arguments(&mut self.submitter, self.indirect.as_ref());
                 let gamma = overlay_view(texture, format);
                 let overlay = over(&gamma, &mut overlay);
@@ -4378,7 +4420,7 @@ impl WgpuBackend {
                     },
                 };
                 let target = frame.texture.create_view(&Default::default());
-                let commands = self.encode(&view, &draws, &target)?;
+                let commands = self.encode(&view, &draws, &blobs, &target)?;
                 write_arguments(&mut self.submitter, self.indirect.as_ref());
                 let gamma = overlay_view(&frame.texture, format);
                 let overlay = over(&gamma, &mut overlay);

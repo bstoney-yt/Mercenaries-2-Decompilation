@@ -629,6 +629,23 @@ pub enum BackendError {
     Device(String),
 }
 
+/// A soft dark patch laid over whatever of the solid world lies in a box:
+/// the shadow the game puts under people and vehicles, whatever the sun
+/// does (its `BlobShadow`; the rule is in `gpu/blob.rs`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BlobBox {
+    /// The unit cube (-0.5 to 0.5 on each axis) to the world. Its y is up:
+    /// the patch is darkest at the foot of the box and gone at its top.
+    pub to_world: Mat4,
+    /// White where it doesn't darken; its u runs against the box's x, its
+    /// v against z. Read as stored ([`TextureFormat::Rgba8Unorm`]).
+    ///
+    /// [`TextureFormat::Rgba8Unorm`]: crate::TextureFormat::Rgba8Unorm
+    pub texture: TextureHandle,
+    /// Scale on how much it darkens, 1 for the game's most.
+    pub darkness: f32,
+}
+
 /// A graphics API behind the engine's renderer.
 pub trait RenderBackend {
     /// Creates a vertex buffer. `initial`, if given, must be exactly
@@ -708,6 +725,13 @@ pub trait RenderBackend {
     fn set_skin(&mut self, matrices: &[Mat4]) -> Result<SkinHandle, BackendError>;
 
     fn draw(&mut self, call: &DrawCall) -> Result<(), BackendError>;
+
+    /// Lays the dark patches of `boxes` over the frame's solid world, under
+    /// its water and glows. Nothing for a backend that draws nothing.
+    fn draw_blobs(&mut self, boxes: &[BlobBox]) -> Result<(), BackendError> {
+        let _ = boxes;
+        Ok(())
+    }
 
     /// Closes the frame and presents it.
     fn end_frame(&mut self) -> Result<(), BackendError>;
