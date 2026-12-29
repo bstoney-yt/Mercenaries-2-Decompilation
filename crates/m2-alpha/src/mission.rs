@@ -5824,6 +5824,11 @@ impl MissionLink {
                         eprintln!("gps: the scripts clear her destination");
                         game.gps_clears += 1;
                     }
+                    // The briefings' closer, sharper shadows.
+                    Command::ShadowBaseDistance(d) => {
+                        eprintln!("mission: shadow base distance {d}");
+                        game.shadow_base = *d;
+                    }
                     Command::Ambience { name, on } => {
                         self.ambiences.push((m2_assets::name_hash(name), *on));
                     }
@@ -17881,6 +17886,39 @@ mod tests {
         let mut game = crate::game::Game::new(scene, camera);
         link.tick(&mut game, 0.1);
         assert_eq!(game.gps_clears, 1);
+    }
+
+    /// The scripts' shadow base distance is the first slice's length and
+    /// the others go with it (0x82569110): a briefing's 2 m, and 10 again
+    /// after it.
+    #[test]
+    fn the_scripts_shadow_base_distance_shortens_the_suns_shadows() {
+        use m2_game::mission::{GameData, Mission};
+        let nowhere = std::path::PathBuf::from("no-install");
+        let mut link = super::MissionLink::start(
+            &m2_engine::assets::Install {
+                data: nowhere.join("data"),
+                root: nowhere,
+            },
+            Vec::new(),
+        );
+        let mut backend = m2_render::NullBackend::new();
+        let scene = crate::scene::Scene::new(&mut backend).unwrap();
+        let camera =
+            crate::camera::FlyCamera::looking_at(m2_math::glam::Vec3::ZERO, m2_math::glam::Vec3::Z);
+        let mut game = crate::game::Game::new(scene, camera);
+        let usual = m2_render::Lighting::default().shadow_distance;
+        let reach = |game: &crate::game::Game| game.view(60.0, 1.5).lighting.shadow_distance;
+        assert_eq!(reach(&game), usual, "before any script");
+        for (base, share) in [(2.0, 0.2), (10.0, 1.0)] {
+            let mut m = Mission::new(GameData::default(), "Mattias", [0.0; 3]).unwrap();
+            m.run(&format!("Graphics.SetShadowBaseDistance({base})"), "base")
+                .unwrap();
+            link.state = super::State::Running(Box::new(m));
+            link.tick(&mut game, 0.1);
+            let got = reach(&game);
+            assert!((got - usual * share).abs() < 1e-3, "{base}: {got}");
+        }
     }
 
     // The scripts read how fast their objects move as one number.
