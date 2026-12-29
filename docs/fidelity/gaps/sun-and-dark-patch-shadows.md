@@ -1,4 +1,4 @@
-# Shadows: the dark patch, the sun maps' filter and bias
+# Shadows: the dark patch, the sun maps' filter, bias and reach
 
 Reported 2026-12-29 from the tank camera in `ChiCon009`: the original's
 shadows look much better than ours. **The changes below are not yet compared
@@ -31,14 +31,32 @@ is what Brendan saw is Inferred.
 | Sun shadows' filter, water | The four texels round the point, blended | Recovered: `PgWaterFP` | As models |
 | Where a surface asks for its shadow | At its own place | Recovered: the same shaders | Moved 1.5 texels along its normal, so shadows began away from what cast them |
 | Bias, in the maps | 2.5 x the depth's slope, and 2^-20 of the depth range | Recovered: 0x82574A10, set by 0x82596A50 and 0x82596988 from the tables at 0x82DE8CA8 and 0x82DE8CB8, **first slice only** (see below) | 2.0 x the slope, and an eighth of that constant |
+| Slices | 10, 30, 90 and 270 m long, each three times the last, so they end about 10, 40, 130 and 400 m off | Recovered: 0x82569110, 3.0 at 0x820C7A20; base distance 10 by default (`Graphics.SetShadowBaseDistance` 0x82318038) | Ended at 10, 30, 80 and 200 m |
+| Fade at the end | Over the last 50 m | Recovered: 0x821B5728, 50 at 0x820B7FB8 | Over the last 20 m |
 
 The four-sample sum we take gives exactly the original's nine weights
 (`shadows_are_filtered_as_the_games` works them out), for four texture reads
 in place of our earlier nine.
 
-## Cost
+## What the longer reach may cost
 
-Not measured. The dark patches cost one small pass and, where no water is in view, a copy of
+The slices and the fade are the last code change, in a commit of its own, so
+they can be left out without the rest.
+
+It was **not measured**. Each slice's map is the same size as before, so
+filling it costs about the same; what grows is how many casters reach it. The
+ground the slices cover grows about 1.9 times in the second, 2.8 in the
+third and 4.3 in the fourth, and every caster is drawn into each slice it
+reaches, at its finest level of detail (see
+[city-frame-rate.md](city-frame-rate.md)). So the two far maps may take up to
+about 3 to 4 times the draws they did where the city is evenly dense, less
+where the draw distance already ends things sooner. The city should be
+watched, and phones too. The longer slices also spread the second to fourth
+maps over more ground than before, so shadows there are a little coarser than
+they were, and still finer than the original's. No draw distance was changed.
+The log's `pace:` line has the shadow stage's time and draws.
+
+The dark patches cost one small pass and, where no water is in view, a copy of
 the depth buffer.
 
 ## Inferred or ours
@@ -69,8 +87,6 @@ the depth buffer.
 - **Map size.** 1024 in the original (`ShadowBuffer_Init` 0x825747B0), 2048 in
   ours. Ours is finer; with the same filter in texels our edges are now as
   sharp as the original's or sharper.
-- **Reach.** The original's slices are 10, 30, 90 and 270 m long and the last
-  fades over 50 m (0x82569110, 0x821B5728); ours end at 10, 30, 80 and 200 m.
 - **Fit.** The original fits each slice's box to its eight corners in the
   sun's space (0x8256A0B0, `View_BuildShadowSplit` 0x82569B80), so its texels
   move with the camera. Ours fits a sphere and moves by whole texels, which
@@ -100,7 +116,8 @@ the depth buffer.
   `a_point_is_taken_into_its_box_and_its_depth_along_the_view` and
   `the_shader_is_valid` (`crates/m2-render/src/gpu/blob.rs`).
 - `shadows_are_filtered_as_the_games` (`crates/m2-render/src/gpu/shader.rs`).
-- `casters_are_pushed_back_as_far_as_the_games` (`crates/m2-render/src/gpu/shadow.rs`).
+- `casters_are_pushed_back_as_far_as_the_games` and
+  `cascades_cover_their_slices` (`crates/m2-render/src/gpu/shadow.rs`).
 - On a graphics card: `a_blob_box_darkens_the_ground_inside_it` and
   `lit_ground_does_not_shade_itself` (`crates/m2-render/tests/gpu.rs`).
 
@@ -110,4 +127,4 @@ Start `ChiCon009`. In the tank view, compare the ground under and round the
 tank with the original, then a soldier's feet, then a building's shadow edge
 nearby. Look for speckled shading on lit walls and slopes (too little bias)
 and for shadows parted from what casts them (too much). Then drive the city
-and watch the frame rate.
+and watch the frame rate, with and without the reach commit.
