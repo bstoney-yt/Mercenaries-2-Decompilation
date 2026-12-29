@@ -1516,6 +1516,8 @@ pub struct MissionLink {
     skip_to: Option<(String, bool)>,
     /// The job `--skip-to` names, followed as she takes it on.
     job: Option<crate::jobs::JobRun>,
+    /// What the scripts' streaming wait is held by, for the log.
+    stream_wait: StreamWait,
     /// Skipped there: ticks left to find where the scripts' new game
     /// spawns her ([`spawn_point`]) and put her there.
     spawn_tries: u32,
@@ -1695,6 +1697,12 @@ pub(crate) struct Fleet {
     riding: Option<u32>,
     /// Steps to the next look for vehicles near her.
     look: u32,
+    /// In the scripts' streaming wait: how often she had been put somewhere
+    /// at the last look ([`Fleet::look_in_wait`]).
+    waited: Option<u32>,
+    /// The script clock's time each vehicle now loading was asked for, for
+    /// the log.
+    asked: HashMap<u32, f64>,
     /// The one she was driving when the scripts moved it: she gets back in
     /// once it is placed again.
     reenter: Option<u32>,
@@ -1820,6 +1828,7 @@ impl MissionLink {
             unmarked: Vec::new(),
             unmarked_for: 0.0,
             vehicles: Fleet::default(),
+            stream_wait: StreamWait::default(),
             vehicle_faction: None,
             out_for: 0.0,
             squads: None,
@@ -5302,6 +5311,10 @@ impl MissionLink {
             homing_to_scripts(game, mission, &mut self.homing_rounds);
             crate::spans::time("scripts: lua", || mission.tick(f64::from(STEP)));
             game.stopped = mission.world_stopped();
+            let waking = mission.world().borrow().wake_queue.len();
+            if let Some(line) = self.stream_wait.step(game, waking, STEP) {
+                eprintln!("{line}");
+            }
             for (phase, took) in m2_game::tick_phases::take() {
                 crate::spans::add(phase, took);
             }
@@ -7679,6 +7692,18 @@ impl Fleet {
         self.refused.push(guid);
     }
 
+    /// In the scripts' streaming wait (`wait` says how often she has been
+    /// put somewhere; none outside it) the vehicles near her are looked for
+    /// at once, as it begins and after each move: the wait lasts until
+    /// those have loaded, so they are asked for before it can end. Invented,
+    /// as the looks are.
+    fn look_in_wait(&mut self, wait: Option<u32>) {
+        if wait.is_some() && wait != self.waited {
+            self.look = 0;
+        }
+        self.waited = wait;
+    }
+
     /// Keeps the scripts' vehicles and the island's in step: loads those
     /// near the player, places them where the scripts say, tells the
     /// scripts where they went, which one she is in, and which are wrecked.
@@ -7760,6 +7785,16 @@ impl Fleet {
         }
         if seated {
             game.scripts_seated = true;
+        }
+        for v in game.scene.vehicles.iter().filter(|v| v.id.is_some()) {
+            if let Some(asked) = v.guid.and_then(|g| self.asked.remove(&g)) {
+                eprintln!(
+                    "mission vehicle {:#x}: in the world at t={:.1}, {:.1} s after it was asked for",
+                    v.guid.unwrap_or(0),
+                    mission.now(),
+                    mission.now() - asked
+                );
+            }
         }
         for (g, at, turn, given) in as_authored {
             // Its first steps logged as an island vehicle's are (the
@@ -7849,6 +7884,7 @@ impl Fleet {
                 w.flipped.remove(&g);
             }
         }
+        self.look_in_wait(mission.world_stopped().then_some(game.placements));
         if self.look > 0 {
             self.look -= 1;
             return;
@@ -7945,9 +7981,59 @@ impl Fleet {
                         "mission vehicle {g:#x}: the layers' still loading, theirs as it loads"
                     );
                 }
-                crate::scene::ScriptsFind::Nothing => game.scene.load_vehicle(g, models),
+                crate::scene::ScriptsFind::Nothing => {
+                    self.asked.insert(g, mission.now());
+                    game.scene.load_vehicle(g, models);
+                }
             }
         }
+    }
+}
+
+/// How long the scripts' streaming wait has lasted and what still loaded
+/// meanwhile, seconds, for one log line as it ends.
+#[derive(Debug, Default)]
+struct StreamWait {
+    whole: f32,
+    /// Props near her and the world's pieces.
+    place: f32,
+    models: f32,
+    waking: f32,
+}
+
+impl StreamWait {
+    fn step(&mut self, game: &Game, waking: usize, dt: f32) -> Option<String> {
+        if !game.stopped {
+            let w = std::mem::take(self);
+            return (w.whole > 0.0).then(|| {
+                format!(
+                    "streaming wait: over after {:.1} s; loading meanwhile: props and world \
+                     pieces {:.1} s, vehicles' and people's models {:.1} s, objects to wake \
+                     {:.1} s; {} models still to come",
+                    w.whole,
+                    w.place,
+                    w.models,
+                    w.waking,
+                    game.scene.models_coming()
+                )
+            });
+        }
+        let counts = game.scene.props.counts();
+        let pieces = (game.scene.world.as_ref()).map_or(0, |w| w.stats().pending);
+        self.whole += dt;
+        for (sum, on) in [
+            (
+                &mut self.place,
+                counts.loading + counts.waiting_near + pieces > 0,
+            ),
+            (&mut self.models, game.models_loading()),
+            (&mut self.waking, waking > 0),
+        ] {
+            if on {
+                *sum += dt;
+            }
+        }
+        None
     }
 }
 
@@ -12532,6 +12618,8 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
                 }
             }
             if *op != LayerOp::Unload {
+                // Its vehicles are looked for at the next step.
+                fleet.look = 0;
                 scene.props.note_layer(entities.iter().copied(), name);
                 let shown = scene.show_props(entities);
                 if shown > 0 {
@@ -13743,6 +13831,101 @@ mod tests {
             .exec()
             .unwrap();
         assert_eq!(m.resources().0, 85_000.0);
+    }
+
+    /// Seconds of game time until `models` asked for have all been taken
+    /// in, drawing `fps` frames a second. The first is read `first` seconds
+    /// of the clock on the wall after the asking and one more every 0.1 s.
+    /// With `wait`, they are asked for in the scripts' streaming wait, as
+    /// OilCon002's trucks are: its layer comes in inside it.
+    fn game_time_until_in(fps: u32, models: usize, first: f32, wait: bool) -> f32 {
+        const TICKS: u32 = 60;
+        let mut backend = m2_render::NullBackend::new();
+        let scene = crate::scene::Scene::new(&mut backend).unwrap();
+        let view = crate::camera::FlyCamera::looking_at(Vec3::ZERO, Vec3::Z);
+        let mut game = Game::new(scene, view);
+        let mut m = Mission::new(GameData::default(), "Mattias", [0.0; 3]).unwrap();
+        if wait {
+            m.world().borrow_mut().game_state = "WaitForStreaming".into();
+            game.stopped = m.world_stopped();
+            assert!(game.stopped);
+        }
+        let mut asked: std::collections::VecDeque<_> =
+            (0..models).map(|_| game.scene.ask_for_test()).collect();
+        let (mut ticks, mut played, mut frame) = (0, 0, 0);
+        while game.scene.models_coming() > 0 {
+            // As `frame` in main.rs: the ticks due, then the streaming.
+            for _ in 0..TICKS / fps {
+                if ticks % (STEP * TICKS as f32) as u32 == 0 {
+                    m.set_streaming(game.scene.updates, game.place_loading());
+                    m.tick(f64::from(STEP));
+                    game.stopped = m.world_stopped();
+                }
+                ticks += 1;
+                played += u32::from(!game.stopped);
+                game.step(crate::player::Intent::default(), 1.0 / TICKS as f32);
+            }
+            frame += 1;
+            let wall = frame as f32 / fps as f32;
+            let read = ((wall - first) / 0.1 + 1.0).floor().max(0.0) as usize;
+            while asked.len() > models.saturating_sub(read) {
+                let none = crate::scene::Loaded::NoPerson(0, String::new());
+                asked.pop_front().unwrap().send(none);
+            }
+            game.scene.update(&mut backend, Vec3::ZERO).unwrap();
+            assert!(wall < 60.0, "never in");
+        }
+        played as f32 / TICKS as f32
+    }
+
+    /// 0x8220F0D0: the wait lasts while anything asked for still loads, so
+    /// no game time passes before the vehicles are in, at 60 frames a
+    /// second or at 4 with the reading four times as slow.
+    #[test]
+    fn no_game_time_passes_until_the_vehicles_are_in_at_any_frame_rate() {
+        let quick = game_time_until_in(60, 20, 4.0, true);
+        let slow = game_time_until_in(4, 20, 16.0, true);
+        assert_eq!((quick, slow), (0.0, 0.0));
+    }
+
+    /// In play, models already read are taken in by the tick: twenty at
+    /// once took 20 frames, 0.33 s at 60 a second and 2 s at 10. Slower
+    /// than 10 a second, the most a frame takes in holds them back.
+    #[test]
+    fn models_are_taken_in_after_the_same_game_time_down_to_ten_frames_a_second() {
+        let quick = game_time_until_in(60, 20, -10.0, false);
+        let slow = game_time_until_in(10, 20, -10.0, false);
+        // Within the 0.1 s one of the slow frames lasts.
+        assert!((quick - slow).abs() <= 0.1, "{quick} s and {slow} s");
+    }
+
+    /// The vehicles near her are looked for at once when the streaming wait
+    /// begins, when she is moved in it, and when a layer comes in, not up
+    /// to [`VEHICLE_LOOK`] ticks later.
+    #[test]
+    fn vehicles_are_looked_for_at_once_in_the_streaming_wait() {
+        let mut fleet = Fleet {
+            look: 7,
+            ..Default::default()
+        };
+        fleet.look_in_wait(None);
+        assert_eq!(fleet.look, 7, "no wait");
+        for (moved, look) in [(3, 0), (3, 7), (4, 0)] {
+            fleet.look = 7;
+            fleet.look_in_wait(Some(moved));
+            assert_eq!(fleet.look, look);
+        }
+        let mut backend = m2_render::NullBackend::new();
+        let scene = crate::scene::Scene::new(&mut backend).unwrap();
+        let view = crate::camera::FlyCamera::looking_at(Vec3::ZERO, Vec3::Z);
+        let mut game = Game::new(scene, view);
+        let m = Mission::new(GameData::default(), "Mattias", [0.0; 3]).unwrap();
+        for (op, look) in [(LayerOp::Unload, 7), (LayerOp::Load, 0)] {
+            fleet.look = 7;
+            let name = "a_layer".into();
+            obey(&mut game, &m, &mut fleet, &Command::Layer { op, name });
+            assert_eq!(fleet.look, look);
+        }
     }
 
     /// The intercom scene and the Rubin scene's menu: the script puts eye

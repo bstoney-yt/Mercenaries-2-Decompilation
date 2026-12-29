@@ -115,6 +115,8 @@ are not shown to explain it, and nothing here is a fix for it.**
   like **one late start** of some 13 s in each run, not stops on the way. What
   they would be late for is **Unknown**: each truck's model is read from the
   install once its layer is in, and how long that takes was logged nowhere.
+  Since then a cause is proposed, and a draft that mends it has been measured:
+  [streaming-wait-vehicles.md](streaming-wait-vehicles.md).
 
 New log lines to settle it:
 

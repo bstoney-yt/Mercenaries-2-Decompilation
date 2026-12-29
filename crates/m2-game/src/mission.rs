@@ -933,12 +933,13 @@ fn place_points(points: &[[f32; 3]], placed: &Placement) -> Vec<[f32; 3]> {
 
 /// Whether the `WaitForStreaming` game state is over, `updates` updates
 /// and `seconds` after it was entered, with things near the player still
-/// loading or not (`busy`). From the 360 code: its update (0x8220F0D0)
-/// asks for the game back once it has counted more than 10 updates and
-/// none of the streamer's reads are waiting or under way, or past 30 s
-/// (`*0x82B7CBA4`) whatever.
-fn streamed_in(updates: u32, busy: bool, seconds: f64) -> bool {
-    (updates > 10 && !busy) || seconds > 30.0
+/// loading or not (`busy`) and `waking` objects waiting to wake. From the
+/// 360 code: its update (0x8220F0D0) asks for the game back once it has
+/// counted more than 10 updates, none of the streamer's reads are waiting
+/// or under way and the table of pending wakes (0x836580C4, its count
+/// 0x836580DC) is empty, or past 30 s (`*0x82B7CBA4`) whatever.
+fn streamed_in(updates: u32, busy: bool, waking: usize, seconds: f64) -> bool {
+    (updates > 10 && !busy && waking == 0) || seconds > 30.0
 }
 
 /// Whether the `WaitForTether` game state (0x9B7AD367) is over, `seconds`
@@ -1641,7 +1642,7 @@ impl Mission {
                     None => (((now - since) * 60.0).round() as u32, false),
                 };
                 let done = if streaming {
-                    streamed_in(updates, busy, now - since)
+                    streamed_in(updates, busy, w.wake_queue.len(), now - since)
                 } else {
                     tethered(now - since)
                 };
@@ -4577,10 +4578,11 @@ mod tests {
     // 0x8220F0D0: more than 10 updates and nothing loading, or 30 s.
     #[test]
     fn the_streaming_wait_lasts_until_the_place_is_in() {
-        assert!(!streamed_in(10, false, 0.2));
-        assert!(streamed_in(11, false, 0.2));
-        assert!(!streamed_in(5000, true, 29.0));
-        assert!(streamed_in(5000, true, 30.1));
+        assert!(!streamed_in(10, false, 0, 0.2));
+        assert!(streamed_in(11, false, 0, 0.2));
+        assert!(!streamed_in(5000, true, 0, 29.0));
+        assert!(!streamed_in(5000, false, 1, 29.0));
+        assert!(streamed_in(5000, true, 1, 30.1));
         // 0x8220FA90: the tether's wait, 30 s.
         assert!(!tethered(30.0));
         assert!(tethered(30.1));
@@ -4601,6 +4603,34 @@ mod tests {
         m.set_streaming(18, false);
         m.tick(1.0 / 60.0);
         assert!(!waits(&m));
+        assert!(!m.world_stopped());
+    }
+
+    // 0x8220F0D0 with 0x836580DC: an object still to wake (its model being
+    // read) holds the wait though nothing else loads.
+    #[test]
+    fn the_streaming_wait_lasts_until_all_near_her_are_awake() {
+        let mut m = Mission::new(GameData::default(), "Mattias", [0.0; 3]).unwrap();
+        {
+            let mut w = m.world.borrow_mut();
+            let mut truck = crate::api::Object::new("A Truck", [20.0, 0.0, 0.0]);
+            *truck.awake = false;
+            w.insert(77, truck);
+            w.unready.insert(77);
+        }
+        m.set_streaming(0, false);
+        m.tick(1.0 / 60.0);
+        assert!(m.world.borrow().wake_queue.is_pending(77));
+        m.world.borrow_mut().game_state = "WaitForStreaming".into();
+        for i in 0..4 {
+            m.set_streaming(20 * i, false);
+            m.tick(1.0 / 60.0);
+        }
+        assert!(m.world_stopped());
+        m.world.borrow_mut().unready.clear();
+        m.tick(1.0 / 60.0);
+        m.tick(1.0 / 60.0);
+        assert!(*m.world.borrow().objects[&77].awake);
         assert!(!m.world_stopped());
     }
 
