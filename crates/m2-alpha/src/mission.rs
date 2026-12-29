@@ -61,6 +61,9 @@ use crate::ridehijack::{self, RideHijack};
 use crate::scene::NOT_DRIVABLE;
 use crate::support::{self, FALLBACK_AFTER, Kind};
 
+mod script_buttons;
+pub use script_buttons::play_tick;
+
 /// The scripts run ten times a second.
 const STEP: f32 = 0.1;
 /// Seconds after the scripts start from a save that where the story

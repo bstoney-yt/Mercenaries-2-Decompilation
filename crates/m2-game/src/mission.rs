@@ -35,6 +35,7 @@ use crate::object_hooks::{ON_DEATH, ON_STATE_CHANGE, death_args, state_change_ar
 use crate::script::{ScriptError, ScriptHost};
 
 mod ammo;
+mod boost;
 mod homing;
 mod mines;
 pub use homing::{ANTI_AIR, HOMING_MISSILE, HomingKind, HomingPost};
@@ -4167,7 +4168,9 @@ fn seat_crew(
 ///
 /// `mine` and `proximitymine` are the placed mines' and her planted
 /// mine's ([`Mission::placed_mines`]).
-pub const OBJECT_SCRIPTS: [(&str, u32); 33] = [
+///
+/// `spyhunter` is the Piranha's jet boost (`boost.rs`).
+pub const OBJECT_SCRIPTS: [(&str, u32); 34] = [
     ("FactionZone", 0x6726_7cc1),
     ("friendlygate", FRIENDLY_GATE),
     ("Munitions", MUNITIONS),
@@ -4201,6 +4204,7 @@ pub const OBJECT_SCRIPTS: [(&str, u32); 33] = [
     ("islandfortress", ISLAND_FORTRESS),
     ("dropoff", DROPOFF),
     ("Goal", GOAL),
+    ("spyhunter", boost::SPYHUNTER),
 ];
 
 /// The trees' object scripts, unnamed in the archives (so named here
