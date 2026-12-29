@@ -366,10 +366,13 @@ struct Air {
 // the eye and to the sun, held at 0 or below (constants from the 360 code,
 // 0x821B587C..A0). What lies behind is multiplied by what the air lets
 // through of each channel, the sun's colour and the extinction multiplier:
-// from the 360's own shaders (`PgMeshVP`, `PgFXVP`, the cloud quad's),
-// which give the pixel shader that product in one value. So the sun's
-// colour, which holds `LightIntensity`, counts twice on a sunlit surface
-// and once on its ambient light.
+// from the 360's own shaders, which give the pixel shader that product in
+// one value: every one of its vertex shaders that reckons the air
+// (`PgMeshVP`, `PgSkinVP`, `PgTerrainMeshVP`, `PgLowResTerrainVP`,
+// `PgRoadVP`, `PgScrubVP`, `PgBillboardTreeVP`, `PgDecalVP`, `PgWaterVP`,
+// `PgFXVP`, the cloud quad's and their kin). So the sun's colour, which
+// holds `LightIntensity`, counts twice on a sunlit surface and once on
+// its ambient light.
 fn game_air(p: vec3<f32>) -> Air {
     let eye = frame.eye.xyz;
     let d = distance(p, eye);
@@ -1124,7 +1127,10 @@ fn shaded(v: Varyings) -> vec4<f32> {
     material_at = v.material;
     let s = surface(v);
     var rgb = s.rgb;
-    if materials[material_at].params.w > 0.5 {
+    // What a refracting surface shows has the air on it already, and the
+    // game's shaders for one (`PgMeshRefractVP`, `PgDiffRefractNormFP`)
+    // take none.
+    if materials[material_at].params.w > 0.5 && materials[material_at].reflection.w <= 0.0 {
         // Per vertex as the game's, except over the sea's few huge
         // triangles.
         if materials[material_at].water.x > 0.5 {
@@ -1579,6 +1585,21 @@ mod tests {
         assert!(cloud.contains("let g = frame.deck.y;"));
         assert!(cloud.contains("frame.cloud_tone.rgb * mix(vec3<f32>(1.0), sun, frame.deck.w)"));
         assert!(cloud.contains("(1.0 + frame.deck.z * phase) / (1.0 + mass * frame.wind.w)"));
+        // The sun comes in with the air: whole, however thin the air is
+        // taken, and without the game's haze by itself.
+        let seen = body(&sky, "deck_through_air");
+        assert!(seen.contains("Air(air.add * w, mix(none, air.keep, w))"));
+        assert!(seen.contains("cloud = cloud * frame.sun_color.rgb;"));
+    }
+
+    /// The 360's refracting shaders take no air: what they show has it.
+    #[test]
+    fn a_refracting_surface_takes_no_air() {
+        let layout = VertexLayout::packed(&[(Position, Float3), (Normal, Float3)]).unwrap();
+        assert!(
+            body(&source(&layout), "shaded")
+                .contains("params.w > 0.5 && materials[material_at].reflection.w <= 0.0 {")
+        );
     }
 
     #[test]

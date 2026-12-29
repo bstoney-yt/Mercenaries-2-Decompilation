@@ -23,10 +23,36 @@ its shader file, which names them. All of it is in our own words.
 
 | | Original | Evidence | Ours, before |
 |---|---|---|---|
-| What the air keeps of the light behind it | Multiplied by the sun's whole colour (`LightIntensity` included), the extinction multiplier and the air's loss, each channel its own. The sun so counts twice on a sunlit surface and once on ambient light | Recovered: `PgMeshVP`, `PgFXVP` and the cloud quad's vertex shader; the sun's colour is handed over by 0x821B5728 | Half-way from white to `LightMultiplier` alone (fitted to footage), and the mean loss of the three channels |
-| Sunlight on a surface | The sun's own colour, not held to white. Only the light seen through the air is held, to 0..32 | Recovered: `PgDiffFP`, `PgDiffSpecNormFP`, `PgDiffRimFP`, `PgTerrainMeshFP2D`, `PgScrubLightFP`, `PgBillboardTreeFP` | A grey of the sun's brightness, held to white except on the ground |
+| What the air keeps of the light behind it | Multiplied by the sun's whole colour (`LightIntensity` included), the extinction multiplier and the air's loss, each channel its own. The sun so counts twice on a sunlit surface and once on ambient light | Recovered, see "Which shaders were read"; the sun's colour is handed over by 0x821B5728 | Half-way from white to `LightMultiplier` alone (fitted to footage), and the mean loss of the three channels |
+| Sunlight on a surface | The sun's own colour, not held to white. Only the light seen through the air is held, to 0..32 | Recovered, see "Which shaders were read" | A grey of the sun's brightness, held to white except on the ground |
 | Sky | What the air scatters in, held to 0..32, and nothing more | Recovered: `PgSkyVP`, `PgSkyFP`, `PgSkyReflectFP` | Also half the sunlight the air keeps. That belongs to the moon's shader (`PgMoonFP`), which had been taken for the sky's |
 | Clouds' light | In display values: `Tone`, blended to the sun's colour by `LightBlend`, times 1 + `PhaseScale` times a phase with g `PhaseK`, over 1 + mass x `Thickness` x `DarknessK` x 0.001; then through the air as above | Recovered: `PgCloudRenderFP1`, 0x821CF750, constant at 0x820F8BE4 | The haze's g, a scale of 1, a darkness fitted by eye, no `Thickness` or `LightBlend`, the sun always in the base |
+| Refracting surfaces (heat haze, shockwaves) | Show the scene behind them, which has the air on it already, and take no air themselves | Recovered: `PgMeshRefractVP`, `PgSkinRefractVP`, `PgDiffRefractFP`, `PgDiffRefractNormFP` | The air again. With the sun's whole colour in it they would have drawn as dark patches |
+
+### Which shaders were read
+
+All 346 were decoded.
+
+- **The air.** 58 vertex shaders reckon it, and all 58 multiply its loss, by
+  channel, by the sun's colour and the extinction multiplier and hand that on:
+  models (`PgMeshVP`), skinned models (`PgSkinVP`), terrain (`PgTerrainMeshVP`),
+  low-resolution terrain (`PgLowResTerrainVP`), roads (`PgRoadVP`), scrub
+  (`PgScrubVP`, `PgScrubLightVP`), billboard trees (`PgBillboardTreeVP`), decals
+  (`PgDecalVP`), **water (`PgWaterVP`)**, effects (`PgFXVP`), ribbons, sun, moon,
+  sky and the cloud quad, with each one's variants. The combined-mesh shader is
+  counted too.
+- **Sunlight.** Of the pixel shaders that use the sun's colour, 196 hold their
+  result to 0..32: the `PgDiff...` family, `PgFastFP`, `PgDecal2FP`,
+  `PgScrubLightFP`, `PgBillboardTreeFP`, the terrain's, `PgUnderwaterFP` and
+  `PgWaterFP`. The other 8 are the refracting ones above. The sums
+  were read line by line in `PgDiffFP`, `PgDiffSpecNormFP`, `PgDiffRimFP`,
+  `PgTerrainMeshFP2D`, `PgScrubLightFP`, `PgBillboardTreeFP`, `PgDecal2FP` and
+  `PgWaterFP`, and none of these greys the sun. The rest were only searched for
+  the sun's colour and the 0..32 hold; that they sum alike is Inferred.
+- **Water.** `PgWaterFP` lights the body by the sun's colour and the ambient
+  light, the glint by the sun's colour and the foam by both. It then multiplies
+  body, mirror and foam together by what `PgWaterVP` hands on, adds the light
+  scattered in and holds the sum to 0..32. Ours does the same.
 
 Two fitted constants (`SUN_TINT`, the clouds' darkness) and the switches that
 chose between the earlier guesses are gone: `M2_EXT_SUN`, `M2_SUN_HUE`,
@@ -40,10 +66,12 @@ also dimmed by the sun's colour now, as `PgFXVP` has it.
 Inferred: the clouds' mass. The original reads its own mass map there; ours
 takes the cloud's opacity.
 
-## Already the same
+## Read and left alone
 
-Read again and left alone: exposure and tone map (`PgToneMappingFP`, the
-metering and adaptation shaders). The shader also settles two points our code
+Exposure and tone map: the original's shaders (`PgToneMappingFP`, the metering
+and adaptation shaders) were read against our code, and the same steps found in
+both. That is a reading of code. No picture or measurement of the two was
+compared. The shader also settles two points our code
 called invented: the bloom is mixed in before the compression, and the
 compression divides by the blurred image's luminance.
 
@@ -67,16 +95,25 @@ compression divides by the blurred image's luminance.
 - **Monochrome ramp weight.** The original takes it from the ramp's own alpha at
   each pixel; ours takes one value for the whole picture. The alpha is even in
   all 56 region records, so it only shows in scripted light (strikes, hijacks).
+- **Seen through the water.** The original also dims the scene showing through
+  the water by the air and the sun's colour, a second time; ours leaves it as it
+  is. Recovered (`PgWaterFP`).
+- **The glint in shadow.** The original keeps a quarter of the sea's glint in
+  shade; ours lets it go out. Recovered (`PgWaterFP`).
 - **Sky against drawn things.** `PgSkyFP` also blends into what is already drawn
   by its depth. Not ported.
 
 ## Verification
 
-- `the_sky_shows_only_what_the_air_scatters_in` and
-  `the_air_multiplies_what_it_keeps_by_the_suns_colour_per_channel`
+- `the_sky_shows_only_what_the_air_scatters_in`,
+  `the_air_multiplies_what_it_keeps_by_the_suns_colour_per_channel`,
+  `the_sea_takes_the_suns_colour_as_the_land_does`,
+  `clouds_take_the_suns_colour_with_the_air` and
+  `a_refracting_surface_shows_the_scene_as_bright_as_it_is`
   (`crates/m2-render/tests/gpu.rs`, on a graphics card).
 - `the_sky_is_the_airs_own_light_alone`,
-  `light_through_the_air_takes_the_suns_colour_per_channel` and
+  `light_through_the_air_takes_the_suns_colour_per_channel`,
+  `a_refracting_surface_takes_no_air` and
   `clouds_are_lit_by_their_own_phase_and_blend`
   (`crates/m2-render/src/gpu/shader.rs`, without one).
 - `clouds_take_the_records_own_light_fields`
