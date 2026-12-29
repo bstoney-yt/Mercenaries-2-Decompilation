@@ -39,6 +39,11 @@ const DEPTH: f32 = 1200.0;
 const STEP_SLACK: f32 = 0.5;
 /// Ground less than this above the sea is under it, metres.
 const SHORE: f32 = 0.5;
+/// A river's or a pool's bed (water over the sea's level) this far under its
+/// surface, metres, is in the water as the sea's is; shallower, it is
+/// forded. Invented: a car's box is about a quarter under at this depth,
+/// what starts it sinking (`SINK_SHARE`), and she wades it.
+const FORD: f32 = 0.5;
 /// A rise steeper than this from one cell to the next (rise over run) is
 /// a wall, not ground.
 const WALL: f32 = 1.0;
@@ -410,6 +415,17 @@ impl Grid<'_> {
         }
     }
 
+    /// Whether ground at height `y` in cell `c` lies in a river or a pool,
+    /// deeper than [`FORD`]. PmcCon004's nights of 2026-12-28 and 29: ways
+    /// that knew the sea alone led over a river's bed 11 m down, where her
+    /// truck sank, and she climbed out to be led in again.
+    fn in_river(&self, c: [usize; 2], y: f32) -> bool {
+        let p = self.at(c);
+        self.physics
+            .water_at(p.x, p.y)
+            .is_some_and(|s| s > self.sea && y < s - FORD)
+    }
+
     /// Going from cell `a` onto the next, `b`: what it costs (its length,
     /// more the steeper), and whether it is steeper than it takes (or into
     /// the sea). None where it can't go: up or down a wall, across one, or
@@ -424,7 +440,7 @@ impl Grid<'_> {
         }
         let level = self.height(a).unwrap_or(self.level);
         let (ga, gb) = (self.ground(a, level), self.ground(b, level));
-        let wet = matches!(gb, Ground::At(y, _) if y < self.sea + SHORE);
+        let wet = matches!(gb, Ground::At(y, _) if y < self.sea + SHORE || self.in_river(b, y));
         if wet && !self.wades {
             return None;
         }
@@ -735,6 +751,60 @@ mod tests {
             &avoid,
         );
         assert!(out.reaches, "{out:?}");
+    }
+
+    // A river over the sea's level across the straight way, 3 m deep, with a
+    // ford 0.3 m deep to the side: a car and she on foot go by the ford, as
+    // PmcCon004's truck did not on 2026-12-29 (it sank in 11 m of water).
+    // Deep all the way across, it stops the car at the bank, and she swims
+    // it: there is no other way.
+    #[test]
+    fn a_way_keeps_out_of_a_deep_river() {
+        // The bed, on banks a car takes, so that the depth alone stops it.
+        let bed = |z: f32| -(12.0 - (z - 30.0).abs()).clamp(0.0, 10.0) * 0.4;
+        let water = |mut p: Physics| {
+            p.set_water(-36.0);
+            p.set_inland(std::sync::Arc::new(m2_assets::water::WaterHeights {
+                columns: 2,
+                rows: 2,
+                cell: 256.0,
+                origin: [-128.0, -128.0],
+                heights: vec![-1.0; 4],
+                wet: Vec::new(),
+            }));
+            p
+        };
+        let ford = |x: f32| (40.0..=60.0).contains(&x);
+        let p = water(island(
+            |x, z| {
+                if ford(x) { bed(z).max(-1.3) } else { bed(z) }
+            },
+        ));
+        let (from, to) = (Vec3::ZERO, Vec3::new(0.0, 0.0, 60.0));
+        let walker = Mover {
+            wades: true,
+            ..car(40.0)
+        };
+        for mover in [car(22.0), walker] {
+            let route = Route::plan(&p, mover, from, to, -36.0);
+            assert!(route.reaches, "{route:?}");
+            for w in route.points.windows(2) {
+                for k in 0..=20 {
+                    let q = w[0].lerp(w[1], k as f32 / 20.0);
+                    let deep = bed(q.z) < -2.5 && !ford(q.x);
+                    assert!(!deep, "{q} in the river: {route:?}");
+                }
+            }
+        }
+        let p = water(island(|_, z| bed(z)));
+        // Not round it off the ground's edges, where nothing is loaded.
+        let edge = |a: f32, b: f32| (Vec2::new(a, -400.0), Vec2::new(b, 400.0));
+        let edges = [edge(-400.0, -98.0), edge(98.0, 400.0)];
+        let route = Route::plan_avoiding(&p, car(22.0), (from, to), -36.0, &edges);
+        assert!(!route.reaches, "{route:?}");
+        assert!(route.points.iter().all(|q| q.z < 30.0), "{route:?}");
+        let swum = Route::plan_avoiding(&p, walker, (from, to), -36.0, &edges);
+        assert!(swum.reaches, "{swum:?}");
     }
 
     // A ridge 6 m high across the way, too steep for a car (31 degrees),
