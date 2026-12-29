@@ -18237,7 +18237,9 @@ impl Running {
             m.set_grappling(self.game.grapple.grappling());
         }
         spans::time("game", || {
-            self.game.tick(
+            mission::play_tick(
+                self.mission.as_mut(),
+                &mut self.game,
                 &mut self.input,
                 &config.camera,
                 self.mouse_look,

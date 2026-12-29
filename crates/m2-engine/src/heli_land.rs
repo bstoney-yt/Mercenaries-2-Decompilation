@@ -266,6 +266,9 @@ impl LandingSearch {
     /// A request as `HeliLand` makes it (0x822AF3D8): for a helicopter
     /// whose box is `size` (lo, hi, model space) with its `MinAltitude`,
     /// `LandingSlopeTolerance` and `OuterHeightTolerance`, near `target`.
+    /// It sets the request's `NoHeightRestriction` (+0x2D, at 0x822AF5D8):
+    /// a point under a roof or a tree doesn't fail it, as it does a smoke's
+    /// `Ai.TestDropZone` that leaves it out.
     pub fn new(
         target: Vec3,
         size: (Vec3, Vec3),
@@ -292,7 +295,7 @@ impl LandingSearch {
             ring: 0,
             side: 0,
             done: None,
-            anywhere: false,
+            anywhere: true,
         }
     }
 
@@ -679,9 +682,10 @@ mod tests {
     }
 
     // Something standing over the target keeps it off the target; asked
-    // for a point far over the ground it fails at once.
+    // for a point far over the ground it lands on the ground under it, the
+    // helicopter's own request having no height restriction (0x822AF5D8).
     #[test]
-    fn it_keeps_clear_of_what_stands_there_and_fails_off_the_ground() {
+    fn it_keeps_clear_of_what_stands_there_and_lands_under_a_point_in_the_air() {
         let mut s = search(Vec3::new(20.0, 0.0, 0.0));
         let mut w = Field {
             pole: Some(Vec3::new(20.0, 0.0, 0.0)),
@@ -698,9 +702,11 @@ mod tests {
             (p - Vec3::new(20.0, 0.0, 0.0)).with_y(0.0).length() > s.clear,
             "{p}"
         );
-        // Asked far off the ground: it fails at once.
+        // Asked far off the ground: the ground there is its height.
         let mut s = search(Vec3::new(20.0, 30.0, 0.0));
-        assert_eq!(s.step(&mut w), Search::Failed);
+        let mut w = Field { pole: None };
+        let found = (0..3).map(|_| s.step(&mut w)).last();
+        assert_eq!(found, Some(Search::Found(Vec3::new(20.0, 0.0, 0.0))));
     }
 
     /// `pursuitcopter`'s test (its `FindLZ`): inner radius 6, outer 19,

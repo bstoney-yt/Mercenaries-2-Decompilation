@@ -65,17 +65,18 @@ Both live in the profile record (pointer 0x83134474), as whole numbers:
 | +0x2C | Cash | `GetCash` 0x8233F588, `SetCash` 0x8233F5C0, `AddCash` 0x8233F668 |
 | +0x30 | Fuel | `GetFuel` 0x8233F728, `SetFuel` 0x8233F760, `AddFuel` 0x8233F828 |
 | +0x2CC | Fuel capacity | `GetFuelCapacity` 0x8233F8D0, `SetFuelCapacity` 0x8233F908 |
-| +0x10 bit 0 | Changed since the last save | set by any change of cash or fuel |
+| +0x10 bit 0 | Changed since the last save | set by `AddCash`, `AddFuel` and `SetFuel` when they change something, not by `SetCash` (corrected 2026-12-28; it was written as set by any change) |
 
 - `AddCash` takes away at most what there is: cash never goes below 0.
 - `AddFuel` adds with no limit; the scripts keep fuel within capacity.
+- Amounts are cut toward zero to a 32-bit whole number (`ScriptArg_Int`
+  0x82308320). Without a number the answer is nil and nothing changes.
 - `SetCash` and `SetFuel` take an optional second argument. When it is
   true, they change nothing. No shipped script passes it. Inferred: a
   network hook.
 
-The port keeps cash as a float and does not read the second argument.
-Neither changes play, since the scripts pass whole numbers and one
-argument.
+The port does the same since 2026-12-28 (`money.rs`), but for the
+changed bit ([gaps/money-and-tostring.md](gaps/money-and-tostring.md)).
 
 ### Reporting (Traced; ported)
 
@@ -413,9 +414,9 @@ listed here.
 2. **Trespass percept bit** (`Percept_UpdateTrespass`): set it for a
    target of another faction standing in a zone of the perceiver's
    faction. Wait for the reader (Open) before using it.
-3. **Cash and fuel natives**: keep cash as a whole number. Make
-   `SetCash`/`SetFuel` do nothing when the second argument is true.
-   Keep the save-dirty flag. Nothing else is missing.
+3. **Cash and fuel natives** (ported 2026-12-28, `money.rs`): whole
+   numbers, and `SetCash`/`SetFuel` do nothing when the second argument
+   is true. Still missing: the save-dirty flag.
 4. **Nothing to port in the scripts**: the attitude bands, bribes, shop
    prices, rewards, collateral damage and fuel limits run as they are.
    Check them in playtests against the tables above.

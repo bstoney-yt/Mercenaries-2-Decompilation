@@ -42,6 +42,8 @@ use crate::tuning::{
 use crate::vehicle::VehicleSpec;
 use rapier3d::prelude as r;
 
+mod ground_snapshot;
+pub use ground_snapshot::GroundSnapshot;
 mod winch_cable;
 pub use winch_cable::{CARGO_TILT, CableId, HALF_LINK, LINK_RADIUS, MIN_LINKS_TO_HOOK};
 
@@ -2925,6 +2927,15 @@ struct VehicleBody {
 }
 
 impl VehicleBody {
+    /// Its hull's body, and its turret's and gun's where they have their
+    /// own ([`TurretHinge`]).
+    fn bodies(&self) -> impl Iterator<Item = r::RigidBodyHandle> + '_ {
+        let hinge = self.hinge.as_ref();
+        std::iter::once(self.controller.chassis)
+            .chain(hinge.map(|h| h.body))
+            .chain(hinge.and_then(|h| h.gun.as_ref()).map(|g| g.body))
+    }
+
     /// Whether it hears its contacts as the 360's car does (0x8219B038): a
     /// car, not wrecked. Inferred: a wreck's body is rebuilt without the
     /// car's set-up (0x821831B0), so without its listener.
@@ -5342,6 +5353,11 @@ pub struct Physics {
     wheel_ease: Option<f32>,
     world: r::PhysicsWorld,
     statics: HashMap<StaticKey, r::ColliderHandle>,
+    /// The terrain cells' shapes, shared with the snapshots
+    /// ([`Physics::ground_snapshot`]).
+    cells: ground_snapshot::Cells,
+    /// Every terrain cell there is ([`Physics::set_terrain_cells`]).
+    known_cells: ground_snapshot::Known,
     /// What each static collider belongs to.
     keys: HashMap<r::ColliderHandle, StaticKey>,
     /// What each static's triangles are made of ([`CollisionShape::surfaces`]).
@@ -5486,6 +5502,8 @@ impl Physics {
             world,
             statics: HashMap::new(),
             head_ons: HeadOns::default(),
+            cells: Default::default(),
+            known_cells: Default::default(),
             wheel_ease: None,
             keys: HashMap::new(),
             surfaces: HashMap::new(),
@@ -5622,6 +5640,10 @@ impl Physics {
         let handle = insert_collider(&mut self.world, collider, None);
         self.statics.insert(key, handle);
         self.keys.insert(handle, key);
+        if let StaticKey::Cell(h) = key {
+            let cell = (shape.shape.clone(), pose(position, rotation));
+            Arc::make_mut(&mut self.cells).insert(h, cell);
+        }
         if !shape.surfaces.is_empty() {
             self.surfaces.insert(handle, shape.clone());
         }
@@ -5691,6 +5713,11 @@ impl Physics {
         let ghost = self.ghosts.remove(&key);
         let leaves = self.leaf_colliders.remove(&key);
         self.boxes.remove(&key);
+        if let StaticKey::Cell(h) = key
+            && self.cells.contains_key(&h)
+        {
+            Arc::make_mut(&mut self.cells).remove(&h);
+        }
         if let Some(h) = self.statics.remove(&key) {
             for h in std::iter::once(h).chain(ghost).chain(leaves) {
                 self.keys.remove(&h);
@@ -12073,13 +12100,7 @@ impl Physics {
         else {
             return Vec::new();
         };
-        let mut b = vec![v.controller.chassis];
-        if let Some(h) = &v.hinge {
-            b.push(h.body);
-            if let Some(g) = &h.gun {
-                b.push(g.body);
-            }
-        }
+        let mut b: Vec<_> = v.bodies().collect();
         // What hangs from it on a cable ([`Self::hung_from`]).
         b.extend(self.hung_from(v.controller.chassis));
         b
@@ -12306,7 +12327,22 @@ impl Physics {
     }
 
     /// The first solid thing along a ray, passing through vehicle `skip`:
-    /// its distance, and the vehicle it is if one (what a round hits).
+    /// its distance, and the vehicle it is if one (what a round hits), by
+    /// any of its bodies: hull, turret or gun.
+    ///
+    /// From the 360 code: a projectile's hit test (0x82296940) takes the
+    /// object the struck body is a part of (that body's +0x40) and the
+    /// part's number in it (+0x54), and posts its damage to that object. A
+    /// turret's body is a part of its vehicle's: 0x82273F90 finds both
+    /// bodies it hinges by node in the one object (0x82182708).
+    ///
+    /// `skip` is passed whole too, as [`cast_ray_past`](Self::cast_ray_past)
+    /// does. From the 360 code: a ray's filter (0x821642E8) leaves out every
+    /// body of an object it is told to skip, and a round's ray is told one
+    /// (0x822973D0). Inferred: for a vehicle's gun that is the vehicle.
+    ///
+    /// What each caller's original does with a turret:
+    /// docs/fidelity/gaps/story-targets-destroyable.md.
     pub fn cast_ray_vehicle(
         &self,
         origin: Vec3,
@@ -12315,26 +12351,24 @@ impl Physics {
         skip: Option<VehicleId>,
     ) -> Option<(f32, Option<VehicleId>)> {
         let ray = r::Ray::new(vector(origin), vector(direction.normalize_or_zero()));
-        let mut filter = solid();
-        if let Some(v) = skip
+        let own: Vec<_> = skip
             .and_then(|v| self.vehicles.get(v.0))
             .and_then(Option::as_ref)
-        {
-            filter = filter.exclude_rigid_body(v.controller.chassis);
-        }
+            .map_or_else(Vec::new, |v| v.bodies().collect());
+        let keep = |_: r::ColliderHandle, c: &r::Collider| {
+            c.parent().is_none_or(|body| !own.contains(&body))
+        };
         let (handle, hit) = self
             .world
-            .query_pipeline_with_filter(filter)
+            .query_pipeline_with_filter(solid().predicate(&keep))
             .cast_ray(&ray, max, true)?;
         let body = self.world.colliders.get(handle).and_then(|c| c.parent());
-        let vehicle = self
-            .vehicles
-            .iter()
-            .position(|v| {
-                v.as_ref()
-                    .is_some_and(|v| Some(v.controller.chassis) == body)
-            })
-            .map(VehicleId);
+        let vehicle = body.and_then(|body| {
+            self.vehicles
+                .iter()
+                .position(|v| v.as_ref().is_some_and(|v| v.bodies().any(|b| b == body)))
+                .map(VehicleId)
+        });
         Some((hit, vehicle))
     }
 
@@ -14317,6 +14351,30 @@ mod tests {
             p.vehicle_transform(id).unwrap().w_axis.y
         };
         assert_eq!(fall(true), fall(false));
+    }
+
+    /// A shell's ray that meets a tank's turret or its gun, bodies of their
+    /// own, names the tank as one that meets its hull does (0x82296940
+    /// posts to the object the struck body is a part of). A ray told to
+    /// skip the tank passes all of them (0x821642E8; that a tank's own
+    /// round is told to skip the tank is inferred).
+    #[test]
+    fn a_ray_on_a_turret_or_gun_of_its_own_body_names_its_vehicle() {
+        let mut p = Physics::new();
+        let id = p.add_vehicle(&gun_tank(), Vec3::ZERO, 0.0);
+        p.step(DT);
+        assert_eq!(p.vehicles[id.0].as_ref().unwrap().bodies().count(), 3);
+        // From its side: the hull, the turret, and the gun out ahead.
+        for at in [
+            Vec3::new(0.0, 0.8, 0.0),
+            Vec3::new(0.0, 2.0, 0.0),
+            Vec3::new(0.0, 2.0, 3.0),
+        ] {
+            let from = at + Vec3::X * 20.0;
+            let hit = p.cast_ray_vehicle(from, Vec3::NEG_X, 40.0, None);
+            assert_eq!(hit.map(|h| h.1), Some(Some(id)), "{at}: {hit:?}");
+            assert_eq!(p.cast_ray_vehicle(from, Vec3::NEG_X, 40.0, Some(id)), None);
+        }
     }
 
     #[test]

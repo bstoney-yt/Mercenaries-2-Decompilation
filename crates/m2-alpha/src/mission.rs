@@ -61,6 +61,9 @@ use crate::ridehijack::{self, RideHijack};
 use crate::scene::NOT_DRIVABLE;
 use crate::support::{self, FALLBACK_AFTER, Kind};
 
+mod script_buttons;
+pub use script_buttons::play_tick;
+
 /// The scripts run ten times a second.
 const STEP: f32 = 0.1;
 /// Seconds after the scripts start from a save that where the story
@@ -2018,13 +2021,21 @@ impl MissionLink {
 
     /// Puts her cash, fuel and support stock back as a save had them:
     /// what she has now is made up to it the scripts' way
-    /// ([`Mission::give_resources`], `MrxPmc.SetSupportQty`).
+    /// ([`Mission::give_resources`], `MrxPmc.SetSupportQty`). An old TOML
+    /// save may hold parts of a dollar or of a unit of fuel: they are cut
+    /// off first, as the engine's whole numbers have none
+    /// ([`m2_game::money`]); cut off the difference, they could leave one
+    /// too many.
     pub fn restore(&mut self, pmc: &crate::save::PmcSave) {
         let State::Running(m) = &mut self.state else {
             return;
         };
         let (cash, fuel) = m.resources();
-        m.give_resources(pmc.cash - cash, pmc.fuel - fuel, "[Generic.Pickups]");
+        m.give_resources(
+            pmc.cash.trunc() - cash,
+            pmc.fuel.trunc() - fuel,
+            "[Generic.Pickups]",
+        );
         for (key, count) in &pmc.stock {
             let code = format!("MrxPmc.SetSupportQty({key:?}, {count})");
             if let Err(e) = m.run(&code, "restore stock") {
@@ -3277,9 +3288,9 @@ impl MissionLink {
                 for &g in &r.dropped {
                     self.vehicles.landing.insert(g, mission.now() + LANDING);
                 }
+                r.tell(mission);
                 self.vehicles.dropped.extend(r.dropped);
-                mission.arrived(r.pilot, r.to.to_array());
-                self.counts.arrived += 1;
+                self.counts.arrived += u32::from(r.done);
             }
             for (g, copter) in scene.flights.take_taken() {
                 mission.set_winched(g, Some(copter));
@@ -8028,6 +8039,10 @@ fn look(game: &Game, mission: &mut Mission, sighted: &mut HashMap<u32, bool>) {
     };
     mission.set_camera(camera);
     mission.world().borrow_mut().light_now = game.light_now();
+    // What stands under a point ahead of her camera, for the natives that
+    // place things there.
+    mission.world().borrow_mut().ground =
+        (game.scene.world.as_ref()).map(|w| w.physics.ground_snapshot());
     let watched = mission.sight_watched();
     sighted.retain(|g, _| watched.contains(g));
     if watched.is_empty() {
@@ -8774,7 +8789,8 @@ impl SatBlipCheck {
 /// script asks (`Pg.SpawnFromCamera(<template>, 300, 100)`), and the
 /// height it is first seen at in the scene. Two seconds into play it is
 /// asked for; prints `spawn-height-check: PASS` when it comes up within
-/// [`SPAWN_HEIGHT_SLACK`] of 100 m over where she stood, else
+/// [`SPAWN_HEIGHT_SLACK`] of 100 m over the terrain or water at its point
+/// (where she stood while the terrain there is not loaded), else
 /// `spawn-height-check: FAIL <why>`. It waits [`SPAWN_HEIGHT_WAIT`] for
 /// the helicopter; a run that ends first fails.
 #[derive(Debug, Default)]
@@ -8819,10 +8835,14 @@ impl SpawnHeightCheck {
                 .call::<mlua::Value>((PURSUIT_HELI, 300, PURSUIT_HELI_UP));
             match heli.map(|v| m2_game::events::as_guid(&v)) {
                 Ok(Some(g)) => {
-                    let want = feet + PURSUIT_HELI_UP;
+                    let at = (mission.world().borrow().objects.get(&g)).map(|o| *o.position);
+                    let ground = at
+                        .zip(game.scene.world.as_ref())
+                        .and_then(|(at, w)| w.physics.ground_snapshot().height(at[0], at[2]));
+                    let want = ground.unwrap_or(feet) + PURSUIT_HELI_UP;
                     eprintln!(
-                        "spawn-height-check: {g:#x} asked for {PURSUIT_HELI_UP} m over her \
-                         {feet:.1}: {want:.1}"
+                        "spawn-height-check: {g:#x} asked for {PURSUIT_HELI_UP} m over the \
+                         ground at its point ({ground:?}, her feet {feet:.1}): {want:.1}"
                     );
                     self.asked = Some((g, want));
                 }
@@ -11557,6 +11577,21 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
             if let Some(p) = game.scene.player.as_mut() {
                 p.set_camera_pitch(*radians);
                 eprintln!("mission: her camera's pitch set by {radians:.3} rad");
+            }
+            return false;
+        }
+        // `Camera.SetYaw` on her camera, as the camera she has takes it
+        // (the 360's `0xC5F069BC`: 0x824C5E18 on foot, no other).
+        Command::CameraYaw(radians) => {
+            if let Some(p) = game.scene.player.as_mut() {
+                if p.set_camera_yaw(*radians) {
+                    eprintln!(
+                        "mission: her camera turned by the scripts' {radians:.3} rad: she faces {:.3}, it looks {:.3}",
+                        p.facing, p.yaw
+                    );
+                } else {
+                    eprintln!("mission: the scripts' camera yaw is not for the camera she has");
+                }
             }
             return false;
         }
@@ -15782,6 +15817,28 @@ mod tests {
         assert!(!offered(&game, mission));
     }
 
+    // The scripts' teleport (`MrxUtil`) turns her and asks for yaw 0: the
+    // call was queued and nothing read it, so the view kept its old way.
+    #[test]
+    fn the_scripts_camera_yaw_puts_the_view_behind_her() {
+        let mut game = test_game();
+        let mut link = linked(&mut game, false);
+        link.tick(&mut game, 0.1);
+        let mut p = crate::player::Player::new(0.0, 0.0, 0.0, None);
+        (p.facing, p.yaw) = (0.0, -2.0);
+        game.scene.player = Some(p);
+        run_script(
+            &mut link,
+            "Object.SetYaw(Player.GetCharacter(1), 90)
+             Camera.SetYaw(Player.GetCamera(Player.GetLocalPlayer()), 0)",
+        );
+        link.tick(&mut game, 0.1);
+        let p = game.scene.player.as_ref().unwrap();
+        let east = std::f32::consts::FRAC_PI_2;
+        assert!((p.facing - east).abs() < 1e-5, "{}", p.facing);
+        assert!((p.yaw - east).abs() < 1e-5, "{}", p.yaw);
+    }
+
     // With no game HUD to show the fail fanfare, Enter answers it: the
     // scripts go on to revive her, so the held stand-up strands nobody.
     #[test]
@@ -15939,6 +15996,42 @@ mod tests {
             .unwrap();
         all.into_iter()
             .partition(|l| l.starts_with("/string tEquipment"))
+    }
+
+    /// A save from when the port kept money as fractions: the whole part
+    /// comes back, whether she holds less than it or more, and what is saved
+    /// from then on reads back the same.
+    #[test]
+    fn an_old_save_with_parts_of_a_dollar_loads_whole() {
+        use crate::save::SaveGame;
+        for (cash, fuel) in [(10, 20), (900_000, 290)] {
+            let old = SaveGame::from_toml(
+                "version = 1\nhero = \"jennifer\"\n\
+                 [pmc]\ncash = 125000.7\nfuel = 240.6\nstock = []\n",
+            )
+            .unwrap();
+            // The scripts' own way to the engine's cash and fuel.
+            let scripts = format!(
+                "MrxPmc = {{
+                     GetCashQty = function() return Player.GetCash() end,
+                     GetFuelQty = function() return Player.GetFuel() end,
+                     AddCashQty = function(n) Player.SetCash(Player.GetCash() + n) end,
+                     AddFuelQty = function(n) Player.AddFuel(n) end,
+                 }}
+                 Player.SetCash({cash}) Player.SetFuel({fuel})"
+            );
+            let mut game = test_game();
+            let mut link = linked_from(&mut game, None, "", &scripts, Default::default());
+            // As `load_from` does with a save from before the scripts' data.
+            link.restore(old.pmc.as_ref().unwrap());
+            assert_eq!(link.resources(), Some((125_000.0, 240.0)), "from {cash}");
+            let again = SaveGame {
+                pmc: link.pmc_save(),
+                ..SaveGame::of(crate::hero::Hero::Jennifer)
+            };
+            let back = SaveGame::from_record(&again.to_record(1_795_000_000).unwrap()).unwrap();
+            assert_eq!(back.pmc, again.pmc);
+        }
     }
 
     /// Loads a save whose weapon list is `equipment`, through the file's

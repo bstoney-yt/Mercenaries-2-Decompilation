@@ -1289,6 +1289,26 @@ impl Props {
         );
     }
 
+    /// Tests: `entity` shown at `at` as one of `template`, its model's box
+    /// `bounds` (model space).
+    #[cfg(test)]
+    pub(crate) fn show_box_for_test(
+        &mut self,
+        entity: u32,
+        at: Vec3,
+        template: u32,
+        bounds: (Vec3, Vec3),
+    ) {
+        self.show_for_test(entity, at);
+        let Some(p) = self.shown.get_mut(&entity) else {
+            return;
+        };
+        p.template = template;
+        if let Some(Some(m)) = self.models.get_mut(&p.model) {
+            m.gpu.bounds = bounds;
+        }
+    }
+
     /// Tests: `entity` shown at `at` as one of `template`, its model of
     /// `parts` with their state machines.
     #[cfg(test)]

@@ -81,14 +81,17 @@ pub const KEYS: [Key; 16] = [
 /// trigger), fire (the right), get out (Y), switch gun (RB), right an
 /// overturned vehicle (R3), the HUD's counters (the d-pad's up), the horn (B:
 /// the car layout's `B call allies`, the texts' `[honk]`), the PDA and
-/// pause. The stick steers.
-pub const CAR_KEYS: [Key; 11] = [
+/// pause, and the left bumper (LB), which a Piranha's jet boost waits for
+/// ([`crate::input::Input::script_button`]) and which raises a helicopter.
+/// It stands where it does on foot. The stick steers.
+pub const CAR_KEYS: [Key; 12] = [
     key(Press::Button(xb::A), "A", 0.90, 0.74, 0.09),
     key(Press::Button(xb::X), "X", 0.76, 0.84, 0.065),
     key(Press::LeftTrigger, "LT", 0.75, 0.62, 0.06),
     key(Press::RightTrigger, "RT", 0.90, 0.46, 0.075),
     key(Press::Button(xb::Y), "Y", 0.95, 0.22, 0.05),
     key(Press::Button(xb::RIGHT_SHOULDER), "RB", 0.82, 0.27, 0.05),
+    key(Press::Button(xb::LEFT_SHOULDER), "LB", 0.73, 0.38, 0.05),
     key(Press::Button(xb::RIGHT_THUMB), "RS", 0.62, 0.84, 0.045),
     key(Press::Button(xb::DPAD_UP), "▲", 0.08, 0.33, 0.045),
     key(Press::Button(xb::B), "B", 0.64, 0.56, 0.05),
@@ -535,6 +538,20 @@ mod tests {
         let horn = CAR_KEYS.iter().find(|k| k.label == "B").unwrap();
         t.down(1, [horn.at[0] * 2000.0, horn.at[1] * 1000.0]);
         assert!(t.state().held(xb::B));
+    }
+
+    /// GurCon003's hint names the left bumper for the Piranha's jet boost:
+    /// a finger on it at the wheel is the scripts' `lbutton`.
+    #[test]
+    fn driving_has_the_left_bumper_for_the_jet_boost() {
+        let mut t = touch();
+        t.set_driving(true);
+        t.down(1, [0.73 * 2000.0, 0.38 * 1000.0]);
+        assert!(t.state().held(xb::LEFT_SHOULDER));
+        let mut input = crate::input::Input::default();
+        let mut pad = crate::pad::Pad::default();
+        pad.feed(&mut input, t.state(), crate::pad::Mode::Car, 0.016);
+        assert_eq!(input.script_button(), Some("lbutton"));
     }
 
     #[test]

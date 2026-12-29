@@ -1120,6 +1120,10 @@ impl World {
                 .push(i);
             by_model.entry(o.model).or_default().push(i);
         }
+        let mut physics = Physics::new();
+        // A point's height is not taken from the water alone over a cell
+        // still to come in.
+        physics.set_terrain_cells(index.cells.iter().map(|(&h, &c)| (h, c)));
         Self {
             index,
             settings,
@@ -1172,7 +1176,7 @@ impl World {
             felled: HashSet::new(),
             member_of: HashMap::new(),
             member_object: HashMap::new(),
-            physics: Physics::new(),
+            physics,
             foliage_logged: std::time::Instant::now(),
             hidden: std::env::var("M2_HIDE")
                 .unwrap_or_default()
@@ -4075,6 +4079,19 @@ fn knocked_within(
 
 #[cfg(test)]
 mod tests {
+    // The island tells its physics every terrain cell, so a point over one
+    // still to come in is not taken for open sea.
+    #[test]
+    fn a_cell_not_yet_in_is_known_as_land_to_come() {
+        use super::*;
+        let mut index = WorldIndex::default();
+        index.cells.insert(7, Vec3::new(400.0, 0.0, 0.0));
+        let world = World::by_hand(index).unwrap();
+        let ground = world.physics.ground_snapshot();
+        assert!(ground.cell_unloaded(400.0, 0.0));
+        assert!(!ground.cell_unloaded(0.0, 0.0));
+    }
+
     // Issue 1645: a freed ground material's id is handed to the next
     // material, so the cache must not give it out for the old ground again.
     #[test]

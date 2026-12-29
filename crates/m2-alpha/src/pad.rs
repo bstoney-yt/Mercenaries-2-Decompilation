@@ -15,7 +15,7 @@
 //! | X reload               | X reverse                 | X reverse        | X lower              |
 //! | Y action (get in, use) | Y exit                    | Y exit           | Y exit               |
 //! | LT crouch              | LT handbrake              |                  | LT lower             |
-//! | LB throw an explosive  |                           |                  | LB raise             |
+//! | LB throw an explosive  | LB jet boost (see below)  |                  | LB raise             |
 //! | L3 sprint              |                           |                  |                      |
 //! | RT fire                | RT fire                   | RT fire          | RT fire              |
 //! | RB switch weapon       | RB switch weapon          | RB switch weapon | RB switch weapon     |
@@ -45,6 +45,8 @@
 //! game turns it into the reset, [`crate::player::ChaseDrive::reset`]).
 //! None of the layouts rights an overturned vehicle, and nothing else of
 //! the 360's does.
+//! LB in a car or a boat is no row of the layout: the Piranha's own script
+//! waits for that button (its jet boost, [`Input::script_button`]).
 //! Invented where the alpha has a thing the layout doesn't: LT raises the
 //! weapon as well on foot ([`Action::Aim`], as crouch does on the keys);
 //! the d-pad's right sets off C4 on foot ([`Action::Detonate`]); L3 latches sprint
@@ -212,13 +214,16 @@ pub const ON_FOOT: &[(Button, Action)] = &[
     (Button::Back, Action::Pda),
 ];
 
-/// What they do in a car or a boat (`tControlMap.car`, `.boat`).
+/// What they do in a car or a boat (`tControlMap.car`, `.boat`), and the
+/// left bumper, which the layout gives nothing: the Piranha's script reads
+/// it for its jet boost ([`Input::script_button`]).
 pub const DRIVING: &[(Button, Action)] = &[
     (Button::A, Action::MoveForward),
     (Button::X, Action::MoveBack),
     (Button::B, Action::Melee),
     (Button::Y, Action::Use),
     (Button::LeftTrigger, Action::MoveUp),
+    (Button::LeftBumper, Action::Throw),
     (Button::RightTrigger, Action::Fire),
     (Button::RightBumper, Action::SwitchWeapon),
     (Button::DpadRight, Action::ViewSwitch),
@@ -1221,6 +1226,21 @@ mod tests {
         assert!(!all.contains(&Action::Reset));
         let missing: Vec<_> = play.iter().filter(|a| !all.contains(a)).collect();
         assert!(missing.is_empty(), "{missing:?}");
+    }
+
+    /// At a Piranha's wheel the left bumper is the scripts' `lbutton`,
+    /// once a press (its jet boost, GurCon003).
+    #[test]
+    fn the_left_bumper_reaches_the_scripts_at_a_boats_wheel() {
+        let mut pad = Pad::default();
+        let mut input = Input::default();
+        assert_eq!(input.script_button(), None);
+        pad.feed(&mut input, press(xb::LEFT_SHOULDER), Mode::Car, 0.016);
+        assert_eq!(input.script_button(), Some("lbutton"));
+        // Play takes the press; held on, it is no new one.
+        assert!(input.take_pressed(Action::Throw));
+        pad.feed(&mut input, press(xb::LEFT_SHOULDER), Mode::Car, 0.016);
+        assert_eq!(input.script_button(), None);
     }
 
     #[test]

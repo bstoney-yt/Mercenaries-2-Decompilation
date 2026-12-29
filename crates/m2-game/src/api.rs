@@ -364,8 +364,9 @@ pub struct Object {
     /// screen.
     pub hidden: bool,
     /// Fuel for the player's support (`Player.GetFuel`), in the units of
-    /// `Player.GetFuelCapacity`.
-    pub fuel: f32,
+    /// `Player.GetFuelCapacity` ([`crate::money`]). What she starts with
+    /// is invented.
+    pub fuel: i32,
     /// The faction it belongs to (`Ai.GetFactionGuid`): the name hash of
     /// the faction's template (`"VZ"`), as the HUD's faction guids are.
     pub faction: Option<u32>,
@@ -473,7 +474,7 @@ impl Object {
 
     pub fn new(name: &str, position: [f32; 3]) -> Self {
         Self {
-            fuel: 100.0,
+            fuel: 100,
             name: name.to_owned(),
             position: position.into(),
             health: 100.0,
@@ -596,7 +597,9 @@ pub enum Command {
         volume: f32,
         seconds: f32,
     },
-    /// `Camera.SetYaw`: the camera turned to this yaw (radians).
+    /// `Camera.SetYaw(camera, degrees)` on her camera, radians (0x82316BA8
+    /// posts `0xC5F069BC` with the degrees made radians): only the on-foot
+    /// camera takes it, from the way she faces (0x824C5E18).
     CameraYaw(f32),
     /// `ObjectState.StartEmitter` / `StopEmitter` (0x823341F0,
     /// 0x82334298): an effect template started on the object's hardpoint,
@@ -751,8 +754,8 @@ pub enum Command {
         record: Box<crate::spawner_tweak::SpawnerRecord>,
     },
     /// The player's fuel goes up by this (`Player.AddFuel`: a fuel
-    /// pickup's script), up to the tanks' capacity.
-    AddFuel(f32),
+    /// pickup's script).
+    AddFuel(i32),
     /// The soldiers of faction `faction` (its template's name: `OC`,
     /// `Allied`) pursue the player for `seconds`, or until the scripts
     /// clear it (`None`: `Pg.LockPursuit`, a custom pursuit of -1 s).
@@ -1709,11 +1712,12 @@ pub struct ScriptWorld {
     /// ([crate::ported_sys]).
     pub sys: crate::ported_sys::SysState,
     /// The player's cash (`Player.GetCash`, `Player.SetCash`); the
-    /// scripts' `MrxPmc.AddCashQty` reads it, adds and clamps.
-    pub cash: f64,
+    /// scripts' `MrxPmc.AddCashQty` reads it, adds and clamps
+    /// ([`crate::money`]).
+    pub cash: i32,
     /// What the scripts set her fuel tanks to hold
     /// (`Player.SetFuelCapacity`), if they have.
-    pub fuel_capacity: Option<f32>,
+    pub fuel_capacity: Option<i32>,
     /// Layers the archives hold and which are loaded.
     pub layers: crate::layers::LayerState,
     /// The goals the scripts gave each AI ([`crate::goal_queue`]).
@@ -2085,6 +2089,12 @@ pub struct ScriptWorld {
     pub honk_heard: f32,
     /// The player's camera as the game last fed it; `None` until it has.
     pub camera: Option<Camera>,
+    /// The terrain and water as the game last fed them
+    /// ([`Self::ahead_of_camera`]); `None` until it has.
+    pub ground: Option<m2_engine::physics::GroundSnapshot>,
+    /// Why the last point ahead of the camera had no height, as the log
+    /// has said; `None` when it had one.
+    ground_missed: Option<&'static str>,
     /// The light now and whether it is easing, as the game last told
     /// (`Graphics.Atmosphere.GetValue`, `IsInterpolating`).
     pub light_now: Option<(m2_engine::atmosphere::Atmosphere, bool)>,
@@ -2850,19 +2860,34 @@ impl ScriptWorld {
     }
 
     /// The point `distance` ahead of the player's camera across the
-    /// ground, turned by `turn` radians, and `up` over her feet: from the
-    /// camera's own place ([`Self::camera_yaw`]'s 360 code). INVENTED: the
-    /// height is over hers, where the 360 takes the terrain's or the
-    /// water's at that point, whichever is higher (0x82194e20, 0x821d15a0).
-    fn ahead_of_camera(&self, distance: f32, up: f32, turn: f32) -> Option<[f32; 3]> {
+    /// ground, turned by `turn` radians, from the camera's own place
+    /// ([`Self::camera_yaw`]'s 360 code). From the 360 code: `up` over the
+    /// terrain (0x82194e20) or the water (0x821d15a0) at that point,
+    /// whichever is higher.
+    ///
+    /// INVENTED, only while no terrain is loaded, the cell at the point is
+    /// not, or there is neither at the point: `up` over her feet, and the
+    /// log says so. The 360 takes a terrain height of 0 there
+    /// (0x82194e20), which could be far inside the land still to come.
+    fn ahead_of_camera(&mut self, distance: f32, up: f32, turn: f32) -> Option<[f32; 3]> {
         let her = self.objects.get(&self.player?)?;
         let eye = self.camera.map_or(*her.position, |c| c.eye);
+        let feet = her.position[1];
         let (s, c) = (self.camera_yaw()? + turn).sin_cos();
-        Some([
-            eye[0] + s * distance,
-            her.position[1] + up,
-            eye[2] + c * distance,
-        ])
+        let (x, z) = (eye[0] + s * distance, eye[2] + c * distance);
+        let ground = self.ground.as_ref().and_then(|g| g.height(x, z));
+        let missed = ground.is_none().then(|| match &self.ground {
+            Some(g) if g.cell_unloaded(x, z) => "the terrain cell is not loaded",
+            _ => "no terrain loaded",
+        });
+        if let Some(why) = missed.filter(|_| missed != self.ground_missed) {
+            eprintln!(
+                "scripts: {why} for the point ahead of the camera at ({x:.0}, {z:.0}); \
+                 taken over her feet"
+            );
+        }
+        self.ground_missed = missed;
+        Some([x, ground.unwrap_or(feet) + up, z])
     }
 
     /// The template a script means by `given`: its guid, a name's guid
@@ -4122,21 +4147,6 @@ fn install_ported(
         values([])
     })?;
 
-    let camera = lib("Camera")?;
-    // Camera.SetYaw(camera, degrees) (0x82316ba8): the camera turned
-    // (degrees, as every angle the scripts pass); true when there is such
-    // a camera (here: a known holder), nil for bad arguments.
-    add(&camera, "SetYaw", |w, _, a| {
-        let (Some(holder), Some(degrees)) = (id(a.first()), num(a.get(1))) else {
-            return values([Value::Nil]);
-        };
-        let known = w.objects.contains_key(&holder);
-        if known {
-            w.commands.push(Command::CameraYaw(degrees.to_radians()));
-        }
-        values([Value::Boolean(known)])
-    })?;
-
     let state = lib("ObjectState")?;
     // ObjectState.StartEmitter / StopEmitter(object, state, emitter)
     // (0x823341f0, 0x82334298): the two names as hashes, light userdata
@@ -4267,6 +4277,7 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
     crate::pda_map::install(&lib, &add)?;
     crate::ported_sys::install(&lib, &add)?;
     crate::cash::install(&lib, &add)?;
+    crate::money::install(&lib, &add)?;
     crate::node_damage::install(&lib, &add)?;
 
     // A string's hash, as the scripts key tables by name (their recruits'
@@ -4894,8 +4905,8 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
     // supply drops make their cargo: template, distance, height, then
     // flags. From the 360 code (0x82336e58): distance 10 and height 1 when
     // left out (0x820baeec, 0x820baee8), the height over the ground there.
-    // INVENTED: the ground is taken at her height, and the flags, the
-    // player and the lift clear of what stands there aren't used.
+    // The ground is [`ScriptWorld::ahead_of_camera`]'s. Not used: the
+    // flags, the player and the lift clear of what stands there.
     add(&pg, "SpawnFromCamera", |w, _, a| {
         let what = match a.first() {
             Some(Value::String(s)) => s.to_string_lossy(),
@@ -4922,8 +4933,8 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
     // out); the angle is degrees (x 0.01745, 0x820f8c74); the ground is
     // the terrain (0x82194e20) or the sea over it (0x821d15a0) and, for a
     // radius over 0, the point is lifted clear of what stands within it
-    // (0x82336528). INVENTED: the ground is taken at her height, and the
-    // radius isn't used.
+    // (0x82336528). The ground is [`ScriptWorld::ahead_of_camera`]'s. Not
+    // used: the radius.
     add(&pg, "FindPointFromCamera", |w, _, a| {
         let at = w.ahead_of_camera(
             num(a.first()).unwrap_or(10.0),
@@ -6019,55 +6030,6 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
     add(&player, "GetPlayerStart", |_, lua, _| {
         values([Value::String(lua.create_string("PlayerLocation_Start")?)])
     })?;
-    // The PMC's fuel tank: invented, the game's figure is not decoded.
-    add(&player, "GetCash", |w, _, _| {
-        values([Value::Number(w.cash)])
-    })?;
-    // Player.AddCash(amount): her cash goes up (or down) by a whole
-    // amount, and not below nothing. From the 360 code (8233F668): taking
-    // more than she has leaves her with none. `MrxPmc` pays back a
-    // client's reimbursement with it.
-    add(&player, "AddCash", |w, _, a| {
-        if let Some(amount) = num(a.first()) {
-            w.cash = (w.cash + f64::from(amount).trunc()).max(0.0);
-        }
-        values([])
-    })?;
-    add(&player, "SetCash", |w, _, a| {
-        if let Some(c) = num(a.first()) {
-            w.cash = f64::from(c);
-        }
-        values([])
-    })?;
-    // Until the scripts set it, the profile's default (from the 360 code:
-    // 300, `0x8239B028`; crate::profile).
-    add(&player, "GetFuelCapacity", |w, _, _| {
-        let default = crate::profile::ProfileOptions::default().fuel_capacity();
-        values([Value::Number(f64::from(
-            w.fuel_capacity.unwrap_or(default as f32),
-        ))])
-    })?;
-    add(&player, "SetFuelCapacity", |w, _, a| {
-        if let Some(c) = num(a.first()) {
-            w.fuel_capacity = Some(c);
-        }
-        values([])
-    })?;
-    // Player.AddFuel(amount): a fuel pickup's script (133dde94) adds its
-    // amount once it checked her tanks have room. From the 360 code
-    // (`lua_Player_AddFuel` 0x8233F828): the engine only adds to the
-    // player state's fuel, with no clamp and no look at the capacity
-    // (`SetFuelCapacity` 0x8233F908 only stores it); any limit is the
-    // scripts' own.
-    add(&player, "AddFuel", |w, _, a| {
-        if let Some(n) = num(a.first()) {
-            if let Some(o) = w.player.and_then(|p| w.objects.get_mut(&p)) {
-                o.fuel += n;
-            }
-            w.commands.push(Command::AddFuel(n));
-        }
-        values([])
-    })?;
     // The wardrobe (WifPmcInterior._CompleteChangeOutfit): the pick's
     // number, counted from 0, kept in the profile, then the character
     // dressed in the pick's model. The profile's number is what a player
@@ -6096,21 +6058,6 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
         w.grapple_enabled = !matches!(a.get(1), None | Some(Value::Nil | Value::Boolean(false)));
         // From the 360 code: true.
         values([Value::Boolean(true)])
-    })?;
-    add(&player, "GetFuel", |w, _, _| {
-        let fuel = w
-            .player
-            .and_then(|p| w.objects.get(&p))
-            .map_or(0.0, |o| o.fuel);
-        values([Value::Number(f64::from(fuel))])
-    })?;
-    add(&player, "SetFuel", |w, _, a| {
-        if let (Some(p), Some(f)) = (w.player, num(a.first()))
-            && let Some(o) = w.objects.get_mut(&p)
-        {
-            o.fuel = f;
-        }
-        values([])
     })?;
     // What the player controls: the vehicle she rides, else herself (the
     // hit arcs size a hit by its maximum health).
@@ -7671,6 +7618,7 @@ pub fn install(lua: &Lua, world: &Shared) -> mlua::Result<()> {
     // force a new game (off).
     install_ported(&lib, &add)?;
     let sys = lib("Sys")?;
+    crate::to_string::install(lua, &sys)?;
     // The game shows its tutorial tips, unless the player turned them off.
     add(&sys, "TutorialsEnabled", |w, _, _| {
         values([Value::Boolean(!w.tutorials_off)])
@@ -8982,7 +8930,7 @@ mod tests {
         let (host, world) = setup();
         {
             let mut w = world.borrow_mut();
-            w.cash = 1000.0;
+            w.cash = 1000;
             w.insert(70, Object::new("Near", [10.0, 0.0, 0.0]));
             w.insert(71, Object::new("Far", [500.0, 0.0, 0.0]));
         }
@@ -9012,7 +8960,7 @@ mod tests {
         assert!(living && !wrong && !nobody);
         let mut w = world.borrow_mut();
         // 1000 + 250 (whole), then more taken than she has: none; + 40.
-        assert_eq!(w.cash, 40.0);
+        assert_eq!(w.cash, 40);
         assert_eq!(
             w.take_commands(),
             [Command::LivingWorld {
@@ -9025,7 +8973,7 @@ mod tests {
     #[test]
     fn gates_weapons_usable_vehicles_and_fuel_reach_the_game() {
         let (host, world) = setup();
-        world.borrow_mut().fuel_capacity = Some(50.0);
+        world.borrow_mut().fuel_capacity = Some(50);
         host.lua()
             .load(
                 "Object.CloseGate('_global_veh_jeep 0x0001')\n\
@@ -9047,12 +8995,12 @@ mod tests {
                     guid: 50,
                     on: false
                 },
-                Command::AddFuel(80.0),
+                Command::AddFuel(80),
             ]
         );
         // Added whole: the engine doesn't hold it to the tanks' capacity
         // (the 360's `Player.AddFuel`).
-        assert_eq!(w.objects[&1].fuel, 180.0);
+        assert_eq!(w.objects[&1].fuel, 180);
     }
 
     #[test]
