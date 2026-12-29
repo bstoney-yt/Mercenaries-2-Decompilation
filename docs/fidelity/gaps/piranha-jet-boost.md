@@ -53,6 +53,16 @@ the race harder than the original's. That it stopped anybody from finishing is n
   they are choices and prevent no repeat. The free camera leaves the press
   waiting; the key that leaves it gives the press to play in the same tick, so
   the scripts are not told of it then either.
+- The touch controls show LB while she drives (`CAR_KEYS`, `touch.rs`).
+  Without it the hint named a button a phone with no controller did not show.
+  Invented, as all the touch controls are: the original has none. They show the
+  same buttons in every vehicle; in a helicopter LB raises it, as on the pad.
+
+In some other cases play withholds the press from her (`Game::step`) and the
+scripts are still told: with her controls locked by the scripts, while she gets
+in or out, while the place she was put in streams in, and, for the keys and the
+mouse only, with a dialog box or the store up (the pad steps the box then).
+What the original does in these cases has not been read: **Unknown**.
 
 ## Not done
 
@@ -107,8 +117,8 @@ were not at hand.
 Not yet played. Take GurCon003 for the first time and board the Piranha:
 
 1. "Jet Boost" shows with LB on a pad. Note what is drawn for the keys.
-2. LB, or right click or G on the keys: the hint goes and the boat surges
-   for about 4 s. It works again about 13 s after the press. The hint comes
+2. LB (on a phone, the LB on the screen), or right click or G on the keys: the
+   hint goes and the boat surges for about 4 s. It works again about 13 s after the press. The hint comes
    back for 9 s near the sixth gate; that is the script's own.
 3. With the PDA open, the same button does not boost.
 4. Finish the 21 gates. Then lose once on time, choose Retry, and boost
