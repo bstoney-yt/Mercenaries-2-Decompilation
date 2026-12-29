@@ -141,7 +141,7 @@ fn meaning(kind: Kind) -> &'static str {
         }
         Kind::FpsCliff => "The frame time stayed over its ceiling for a sustained stretch.",
         Kind::DeliveryMissed => {
-            "A helicopter delivery let its load go late or further from its point than the release limits allow."
+            "A helicopter delivery lost its load on the way, or let it go late or outside the release limits."
         }
         Kind::QuitHung => {
             "A quit to the front end never finished: the log stopped while the process ran on."

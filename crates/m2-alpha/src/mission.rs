@@ -3295,6 +3295,7 @@ impl MissionLink {
             for (g, copter) in scene.flights.take_taken() {
                 mission.set_winched(g, Some(copter));
             }
+            scene.flights.tell_slipped(mission);
             for (pilot, done) in scene.flights.take_picked() {
                 mission.goal_ended(pilot, done);
             }
