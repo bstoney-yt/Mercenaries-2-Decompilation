@@ -10069,7 +10069,7 @@ impl People {
 
     /// The pursuits: a faction member she hurt starts one for their
     /// faction ([`PURSUIT_SECONDS`]), and each runs down by `dt`.
-    fn pursue(&mut self, dt: f32) {
+    pub(crate) fn pursue(&mut self, dt: f32) {
         let mut started = Vec::new();
         for n in &mut self.npcs {
             let Some(f) = n.faction else { continue };

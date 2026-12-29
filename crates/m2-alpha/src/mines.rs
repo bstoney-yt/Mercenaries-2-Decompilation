@@ -33,6 +33,7 @@
 use m2_game::mission::Mission;
 use m2_math::glam::Vec3;
 
+use m2_engine::physics::StaticKey;
 use m2_engine::weapons::Blast;
 
 use crate::combat::Combat;
@@ -72,16 +73,36 @@ pub fn set_off(shown: Option<(bool, bool)>, blew_up: bool) -> bool {
 /// script then sets them off); her armed mines become the scripts'.
 pub fn report(game: &mut Game, mission: &mut Mission) {
     let props = &game.scene.props;
-    for (g, _) in mission.placed_mines() {
+    for (g, at) in mission.placed_mines() {
         let shown = props
             .get(g)
             .map(|(p, _)| (p.wrecked, props.knocked_loose(g).is_some()));
         if set_off(shown, game.destruction.blew_up.contains(&g)) {
             eprintln!("mission: mine {g:#x} set off");
+            // By another's strike ([`crate::strikes::Strikes::hers`]).
+            if game.destruction.struck_by_others(g)
+                || game.destruction.brought_down_by_others.contains(&g)
+                || game.combat.thrown_by_others(StaticKey::Entity(g))
+            {
+                game.combat.others_mine(Vec3::from(at));
+            }
             mission.kill(g);
         }
     }
     planted(&mut game.combat, game.scene.world.as_ref(), mission);
+}
+
+/// An explosion the scripts spawn (a mine's, a bunker buster's two
+/// stages), `what` at `at`, goes off there. Hers, unless it is that of a
+/// mine another's strike set off ([`report`]).
+pub fn spawned(game: &mut Game, what: &str, at: Vec3) {
+    let world = game.scene.world.as_ref();
+    let Some(blast) = world.and_then(|w| explosion_blast(&w.index.template_db, what)) else {
+        return;
+    };
+    eprintln!("mission: the scripts set off {what} at {at:.1}");
+    let hers = !game.combat.take_others_mine(at);
+    game.combat.set_off_after(at, 0.0, Some(blast), hers);
 }
 
 /// Her armed mines as objects of the scripts' world; one its script took
@@ -291,6 +312,118 @@ impl MineCheck {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The explosion a placed mine's script spawns once another's strike set
+    /// the mine off (wore it through, blew it up or threw it) is not hers;
+    /// of a mine she set off, or spawned anywhere else, it is.
+    #[test]
+    fn a_mine_anothers_strike_set_off_does_not_blow_up_as_hers() {
+        use m2_game::api::Command;
+        use m2_game::mission::{Entity, GameData};
+        const MINE: u32 = 0xcf21_0c94;
+        const SCRIPT: &str = r#"
+            mine = {}
+            function mine.OnDeath(self)
+                local x, y, z = Object.GetPosition(self)
+                Event.Create(Event.TimerRelative, { 0.25 }, function()
+                    Pg.Spawn("Explosion (AT Mine)", x, y, z)
+                end)
+            end"#;
+        const G: u32 = 0x100;
+        const T: u32 = 0xa1;
+        const AT: Vec3 = Vec3::new(10.0, 0.0, 10.0);
+        let ways = ["worn", "blown up", "thrown"];
+        for (way, others) in ways.into_iter().flat_map(|w| [(w, true), (w, false)]) {
+            let mut data = GameData::default();
+            let mine = Entity {
+                guid: G,
+                name: "Mine (Vehicle)".into(),
+                at: AT.to_array(),
+                yaw: 0.0,
+                rotation: [0.0, 0.0, 0.0, 1.0],
+                region: None,
+                labels: Vec::new(),
+                script: Some(MINE),
+                script_data: Some(0),
+                faction: None,
+                path: Vec::new(),
+                template: None,
+                crew: Vec::new(),
+                alarm: false,
+                association: None,
+                skirmish: None,
+                localized: None,
+            };
+            data.layers.insert("mines".into(), vec![mine]);
+            let mut m = Mission::new(data, "Mattias", [0.0; 3]).unwrap();
+            m.lua().load(SCRIPT).exec().unwrap();
+            m.start();
+            m.preload("mines");
+            m.tick(0.1);
+            m.take_commands();
+            assert_eq!(m.placed_mines().len(), 1);
+
+            let mut index = m2_engine::WorldIndex::default();
+            let db = &mut index.template_db;
+            let durability = m2_engine::durability::Durability {
+                health: 1.0,
+                invincible: false,
+                collapse: None,
+                burn: None,
+            };
+            db.durability.insert(T, durability);
+            db.names.insert(10, "Explosion (AT Mine)".into());
+            let explosion = m2_engine::durability::Explosion {
+                radius: 6.0,
+                damage: 300.0,
+                least: 0.0,
+                force: 500.0,
+                kind: 0,
+            };
+            db.explosions.insert(10, explosion);
+            if way == "blown up" {
+                db.leavings.spawns.insert(T, vec![10]);
+            }
+            let mut world = m2_engine::World::by_hand(index).unwrap();
+            let mut scene = crate::Scene::new(&mut m2_render::NullBackend::new()).unwrap();
+            let props = &mut scene.props;
+            props.show_loose_for_test(&mut world.physics, G, AT);
+            props.retemplate_for_test(G, T);
+            let camera = crate::FlyCamera::looking_at(Vec3::ZERO, Vec3::Z);
+            let mut game = Game::new(scene, camera);
+            let props = &mut game.scene.props;
+            let key = StaticKey::Entity(G);
+            if way == "thrown" {
+                assert!(props.knock(&mut world.physics, G, Vec3::Y, Vec3::ZERO, false));
+                game.combat.threw(vec![key], others);
+            } else {
+                let d = &mut game.destruction;
+                d.others_strike = others;
+                assert!(d.wear(&mut world, props, None, key, (5.0, 0, 1.0), AT));
+                d.others_strike = false;
+                d.update(&mut world, props, &mut game.combat, None);
+            }
+            game.scene.world = Some(world);
+            report(&mut game, &mut m);
+            assert!(m.placed_mines().is_empty(), "{way}: it dies");
+            // One spawned elsewhere is hers whatever set the mine off.
+            spawned(&mut game, "Explosion (AT Mine)", Vec3::ZERO);
+            let mut went = 0;
+            for _ in 0..5 {
+                m.tick(0.1);
+                for c in m.take_commands() {
+                    if let Command::Spawn { what, position, .. } = c {
+                        spawned(&mut game, &what, Vec3::from(position));
+                        went += 1;
+                    }
+                }
+            }
+            assert_eq!(went, 1, "{way}");
+            assert_eq!(game.combat.fuses_hers(), [true, !others], "{way}");
+            // Used up: another there is hers.
+            assert!(!game.combat.take_others_mine(AT));
+        }
+    }
 
     #[test]
     fn a_mine_goes_off_once_its_prop_is_brought_down() {

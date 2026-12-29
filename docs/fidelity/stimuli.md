@@ -154,12 +154,15 @@ is the same size the crash damage uses is inferred.
 | 2 | Firing a `Rocket` or `RocketLarge` weapon | 6 |
 | 3 | Throwing | 6 |
 | 4 | Placing a charge | 2 |
-| 5 | (not found) | 15 |
-| 6 | (not found) | 1 |
+| 5 | Owning ordnance a script launches (`Ordnance_Spawn` 0x82391B88) | 15 |
+| 6 | A player's melee bash (0x8222A828) | 1 |
 | 7 | Driving faster than 4 m/s | 3 |
 
 The timers count down each frame, and the record goes when all are 0.
-**Traced** (setters and values). **Open:** the reader. They are added
+**Traced** (setters and values). The store is the `Suspect` component
+(0x823CAC80), read by `Interest_PickBest` (0x822F2898), by which
+0x822F1FB0 picks who did a hit
+([strike-owner-blame.md](gaps/strike-owner-blame.md)). They are added
 into the store 0x8365851C by 0x822F5BC8.
 
 ## Port today
@@ -234,5 +237,4 @@ into the store 0x8365851C by 0x822F5BC8.
 - What the object queue 0x831B21C0 carries (which object events make
   kind-43 stimuli).
 - The two buses 0x83220B28 and 0x83224D60.
-- Noise classes 5 and 6, and who reads the timers.
 - The meaning of each kind number (the bits in +0x0).
