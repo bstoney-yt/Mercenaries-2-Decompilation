@@ -37,6 +37,10 @@ as steady.
     (0x822AF900), wherever its point is. Recovered code.
   - Every release (0x82195FF8), the stretched cable's (0x82198308) too,
     posts the winch's detach message. Recovered code.
+  - A pickup (`TaskHeliPickup_Think` 0x822AFF88) that has held its load
+    and holds nothing any more ends with 3, which the port reports as done.
+    Recovered code; that 3 is done to the scripts is inferred
+    ([support-strikes.md](../support-strikes.md)).
   - On that event `MrxCopterDrop` and `MrxSupportDelivery` send the
     helicopter home. Recovered data (scripts).
 - **Ours, before:** the pilot went on counting the lost load as slung. He
@@ -45,10 +49,13 @@ as steady.
   been set down at the point.
 - **Now:** `Flights::slip` ends the delivery when the winch has let go, and
   `Flights::tell_slipped` tells the scripts. The helicopter flies on ahead
-  until they send it home.
+  until they send it home. A pickup's load lost as it rises ends the pickup
+  as done, once. This line in the log starts `pickup:` and is not
+  `delivery-missed`.
 - **Verification:**
   `a_pilot_whose_load_came_off_its_cable_flies_on_and_the_scripts_hear`
-  (`m2-alpha` `flights.rs`).
+  and `a_pickup_whose_crate_comes_off_as_it_rises_is_over` (`m2-alpha`
+  `flights.rs`).
 - **What a player sees:** the helicopter leaves at once instead of hovering
   about 8 s with nothing on its cable. The tank is lost all the same.
 
