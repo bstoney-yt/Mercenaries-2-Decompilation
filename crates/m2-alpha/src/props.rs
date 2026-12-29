@@ -42,7 +42,8 @@ const CARGO_KG: f32 = 50.0;
 #[derive(Clone, Copy, Debug)]
 struct Riding {
     /// The vehicle, by its index among the scene's (which stays when it
-    /// is placed afresh).
+    /// is placed afresh); `usize::MAX` once another vehicle has that slot
+    /// ([`Props::forget_vehicle`]).
     vehicle: usize,
     /// Its body in the physics world.
     piece: DebrisId,
@@ -1568,6 +1569,43 @@ impl Props {
                 physics.move_debris(r.piece, moved * at);
             }
         }
+    }
+
+    /// Forgets the vehicle that was in slot `i` of the scene's: another has
+    /// it now ([`crate::scene::Scene::reused_since`]). Goods it left keep
+    /// their bodies where they lie, off any vehicle, as those fallen off
+    /// do; its rotor pushes the plants no more.
+    pub fn forget_vehicle(&mut self, i: usize) {
+        for r in self.cargo.values_mut().filter(|r| r.vehicle == i) {
+            (r.vehicle, r.aboard) = (usize::MAX, false);
+        }
+        self.bumping.retain(|b| b.0 != i);
+        if let Some(id) = self.rotor_pushes.remove(&i).and_then(|p| p.id) {
+            self.foliage.remove(id);
+        }
+    }
+
+    /// Tests: `entity`, shown at `at`, rides on vehicle `vehicle` as a box
+    /// 1 m across.
+    #[cfg(test)]
+    pub(crate) fn ride_for_test(
+        &mut self,
+        physics: &mut Physics,
+        entity: u32,
+        vehicle: usize,
+        at: Vec3,
+    ) {
+        let half = Vec3::splat(0.5);
+        let piece = m2_engine::LoosePiece::block(None, Vec3::ZERO, half, 50.0);
+        self.show_for_test(entity, at);
+        let riding = Riding {
+            vehicle,
+            piece: physics.add_cargo(&piece, Mat4::from_translation(at)),
+            bounds: (-half, half),
+            aboard: true,
+            loaded: None,
+        };
+        self.cargo.insert(entity, riding);
     }
 
     /// Whether anything is still aboard vehicle `index`.

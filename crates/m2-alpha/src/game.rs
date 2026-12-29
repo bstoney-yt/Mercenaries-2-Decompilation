@@ -5129,6 +5129,7 @@ impl Game {
             self.assaults.forget_vehicle(i);
             self.grapple.forget_vehicle(i);
             self.scene.people.forget_vehicle(i);
+            self.scene.props.forget_vehicle(i);
             if let Some(p) = self.scene.particles.as_mut() {
                 p.let_go(combat::vehicle_owner(i));
             }
@@ -11432,6 +11433,51 @@ mod tests {
         assert_eq!(game.combat.gun_states_for_test(), 0);
         assert!(game.scene.people.npcs[0].board_to.is_none());
         assert!(game.stow.is_none() && game.aimed.is_none());
+    }
+
+    /// The goods on a truck's bed are not aboard the car that takes its
+    /// slot, though no body or bed of that car can say so: they lie where
+    /// they are, and a hop of the car's leaves them there. Those of another
+    /// slot ride on. Nor does the car push the plants as the last one's
+    /// rotor did.
+    #[test]
+    fn a_reused_slot_carries_none_of_the_last_ones_goods() {
+        use m2_math::glam::Mat4;
+        let mut game = game_with_people_put_out(&[], Vec3::ZERO);
+        game.scene.vehicles = vec![
+            crate::scene::tests::parked(None, Some(7)),
+            crate::scene::tests::parked(None, Some(9)),
+        ];
+        let mut world = World::by_hand(m2_engine::WorldIndex::default()).unwrap();
+        let (at, other) = (Vec3::new(30.0, 50.0, 0.0), Vec3::new(60.0, 50.0, 0.0));
+        let props = &mut game.scene.props;
+        props.ride_for_test(&mut world.physics, 0x51, 0, at);
+        props.ride_for_test(&mut world.physics, 0x52, 1, other);
+        let push = props.rotor_pushes.entry(0).or_default();
+        push.step(&mut props.foliage, at, 1.0);
+        let push = push.id.expect("it pushes");
+        game.scene.world = Some(world);
+        game.step(Intent::default(), 1.0 / 60.0);
+        assert!(game.scene.props.carrying(0), "still the same one");
+        game.scene.vehicles[0].leave();
+        game.scene
+            .fill_slot_for_test(crate::scene::tests::parked(None, Some(8)));
+        game.step(Intent::default(), 1.0 / 60.0);
+        let Scene { props, world, .. } = &mut game.scene;
+        let physics = &mut world.as_mut().unwrap().physics;
+        assert!(!props.carrying(0) && props.carrying(1));
+        assert!(props.cargo_pieces(0).is_empty());
+        assert!(props.is_cargo(0x51), "it lies there still");
+        let place = |props: &Props, physics: &Physics| {
+            let all = props.cargo_riding_now(physics);
+            all.iter().find(|c| c.0 == 0x51).map(|c| c.2).unwrap()
+        };
+        let was = place(props, physics);
+        assert!(was.distance(at) < 1.0, "{was}");
+        let hop = Mat4::from_translation(Vec3::X * 100.0);
+        props.shift_cargo(physics, 0, Mat4::IDENTITY, hop);
+        assert_eq!(place(props, physics), was);
+        assert!(props.rotor_pushes.is_empty() && props.foliage.get_mut(push).is_none());
     }
 
     /// A pursuit's car she takes and leaves is steered by its AI as it was

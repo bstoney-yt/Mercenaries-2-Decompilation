@@ -91,7 +91,9 @@ It is housekeeping of the port's own, no behaviour of the original:
   - `Game::forget_reused`: sunk, in the water, smoking wreck, turrets in
     motion; its guns' foe, lock, wire, clip, waits and cone; the fires and
     effects riding on it; a patrol's assault; those walking to board it; the
-    grapple line; the prisoner she stows in it, the aimer she holds.
+    grapple line; the prisoner she stows in it, the aimer she holds; the goods
+    on its load bed (they keep their bodies where they lie, aboard nothing, as
+    those fallen off do); its rotor's push on the plants.
   - `Hijacks::forget_reused`: the parts its template sets, its doors, its
     riders' looks.
   - `Autoplay::forget_reused`: the rides the bot has had or given up.
@@ -123,6 +125,7 @@ truly place many vehicles.
 `a_pursuits_dropped_car_leaves_its_slot`,
 `a_pursuits_gunship_off_its_leash_leaves_its_slot`,
 `a_reused_slot_forgets_its_last_vehicle`,
+`a_reused_slot_carries_none_of_the_last_ones_goods`,
 `a_reused_slot_has_none_of_the_last_ones_doors_and_parts`,
 `a_hijacked_vehicles_slot_is_given_to_no_other`,
 `a_vehicle_in_a_reused_slot_is_one_she_has_not_had`,
