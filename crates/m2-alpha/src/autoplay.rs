@@ -5920,18 +5920,30 @@ impl Autoplay {
         }
     }
 
-    /// Swimming, on her way to call a bunker buster on what only that
-    /// brings down: on to the spot she lases it from, or, still out of the
-    /// call's reach of it ([`swims_on`]), on towards it. `None`: out of the
-    /// water here. (JetCon001 on bf71552c: the bunker across the water, she
-    /// was turned back to the shore 410 m from it each time she swam, for
-    /// 650 s.)
+    /// Swimming, on her way to call a strike on a target: on to the spot
+    /// she lases a bunker buster from on what only that brings down, or,
+    /// still out of the call's reach of it ([`swims_on`]), on towards it.
+    /// `None`: out of the water here. (JetCon001 on bf71552c: the bunker
+    /// across the water, she was turned back to the shore 410 m from it each
+    /// time she swam, for 650 s; GurCon001 two nights running: its fortress
+    /// on an island, turned back 557 m short.) Invented, as all her ways.
     fn swim_to_call(&mut self, game: &mut Game, here: Vec3, at: Vec3, dt: f32) -> Option<Intent> {
         let Some(Goal::Blast { target, .. }) = self.goal else {
             return None;
         };
-        buster_for(game, target)?;
-        if self.nuke_for == Some(target)
+        let buster = buster_for(game, target).is_some();
+        // Not out to the edge of her bounds, to be held there in the water.
+        if !buster && !within(&self.keep, at) {
+            return None;
+        }
+        // As far off as [`Self::strike`] calls it from.
+        let reach = if buster {
+            CALL_FROM.1
+        } else {
+            call_reach(&game.support.entries())
+        };
+        if buster
+            && self.nuke_for == Some(target)
             && let Some(spot) = self.nuke_spot
         {
             self.nuke_walked += dt;
@@ -5945,20 +5957,16 @@ impl Autoplay {
         let flat = |a: Vec3| a.with_y(0.0).distance(at.with_y(0.0));
         let d = flat(here);
         let bank = self.landing.or_else(|| {
-            let world = game.scene.world.as_ref().filter(|_| d <= CALL_FROM.1)?;
+            let world = game.scene.world.as_ref().filter(|_| d <= reach)?;
             landing(&world.physics, here, at, &self.tried)
         });
-        if !swims_on(d, bank.map(flat)) {
+        if !swims_on(d, bank.map(flat), reach) {
             return None;
         }
         self.landing = None;
         self.blocked = 0.0;
         // As she walks there on land, so that her way stays the same one.
-        let arrive = if d > CALL_FROM.1 {
-            CALL_FROM.1 - 15.0
-        } else {
-            ARRIVE
-        };
+        let arrive = if d > reach { reach - 15.0 } else { ARRIVE };
         Some(self.walk(game, at, arrive, dt))
     }
 
@@ -7723,11 +7731,11 @@ fn only_buster(db: &Templates, template: u32) -> bool {
 }
 
 /// Whether she swims on, `d` metres (flat) from what she is to call a
-/// bunker buster on, the bank she could get out at `bank` metres from it
-/// (`None`: none by her): getting out only helps where the call reaches
-/// from ([`CALL_FROM`]).
-fn swims_on(d: f32, bank: Option<f32>) -> bool {
-    d > CALL_FROM.1 || bank.is_none_or(|b| b > CALL_FROM.1)
+/// strike on, the bank she could get out at `bank` metres from it (`None`:
+/// none by her): getting out only helps where the call reaches from
+/// (`reach` metres).
+fn swims_on(d: f32, bank: Option<f32>, reach: f32) -> bool {
+    d > reach || bank.is_none_or(|b| b > reach)
 }
 
 /// The spot nearest `from` on [`NUKE_RINGS`] round `middle` that `fits` and
@@ -11174,19 +11182,151 @@ mod tests {
         swim(&mut game);
         auto.strike(&mut game, BUNKER_AT, 1.0 / 60.0);
         assert_eq!(auto.landing, None, "turned back to the shore");
-        // On what other strikes bring down too, as before.
-        let (mut game, mut auto) = bunker_game("Building", far);
-        swim(&mut game);
-        auto.strike(&mut game, BUNKER_AT, 1.0 / 60.0);
-        assert!(auto.landing.is_some());
         // In the call's reach she gets out, at a bank that is in it too.
         let (mut game, mut auto) = bunker_game("Bunker", 70.0);
         swim(&mut game);
         auto.strike(&mut game, BUNKER_AT, 1.0 / 60.0);
         assert!(auto.landing.is_some());
-        assert!(swims_on(CALL_FROM.1 + 1.0, Some(10.0)));
-        assert!(swims_on(80.0, Some(CALL_FROM.1 + 1.0)) && swims_on(80.0, None));
-        assert!(!swims_on(80.0, Some(70.0)));
+        let reach = CALL_FROM.1;
+        assert!(swims_on(reach + 1.0, Some(10.0), reach));
+        assert!(swims_on(80.0, Some(reach + 1.0), reach) && swims_on(80.0, None, reach));
+        assert!(!swims_on(80.0, Some(70.0), reach));
+    }
+
+    /// A target 24 m wide that any strike brings down on an island, its
+    /// shore 60 m from the middle, 4 m of water round it, and the bank she
+    /// comes from (+z) 180 m off it, where she stands 3 m from the edge.
+    fn island_game() -> (Game, Autoplay) {
+        use m2_engine::CollisionShape;
+        let (mut game, auto) = bunker_game("Building", 183.0);
+        game.support.set_stock(vec![crate::support::Stocked {
+            key: "VzaCon01_SatBomb".into(),
+            count: 1,
+            ..Default::default()
+        }]);
+        let physics = &mut game.scene.world.as_mut().unwrap().physics;
+        // In place of its flat ground: the seabed, the island and the bank,
+        // each shore a beach down to the bed, 1 in 4.
+        physics.remove_static(StaticKey::Cell(1));
+        let bed = WATERLINE - 4.0;
+        let strip = |z: [f32; 2], y: [f32; 2]| {
+            let v = |x: f32, i: usize| Vec3::new(x, y[i], z[i]);
+            CollisionShape::mesh(
+                &[v(-300.0, 0), v(-300.0, 1), v(300.0, 1), v(300.0, 0)],
+                &[[0, 1, 2], [0, 2, 3]],
+            )
+            .unwrap()
+        };
+        let top = BUNKER_AT.y;
+        let strips = [
+            strip([-300.0, 60.0], [top, top]),
+            strip([60.0, 80.0], [top, bed]),
+            strip([80.0, 160.0], [bed, bed]),
+            strip([160.0, 180.0], [bed, top]),
+            strip([180.0, 400.0], [top, top]),
+        ];
+        for (k, s) in strips.iter().enumerate() {
+            let key = StaticKey::Cell(10 + k as u32);
+            physics.add_static(key, s, Vec3::ZERO, Quat::IDENTITY);
+        }
+        physics.set_water(WATERLINE);
+        physics.step(1.0 / 60.0);
+        (game, auto)
+    }
+
+    /// Plays [`Autoplay::strike`] until it calls, `seconds` at most: whether
+    /// it did, and her distances (z) from the target's middle, a tick each,
+    /// with whether she swam.
+    fn play_strike(game: &mut Game, auto: &mut Autoplay, seconds: u32) -> (bool, Vec<(f32, bool)>) {
+        let dt = 1.0 / 60.0;
+        let mut way = Vec::new();
+        for _ in 0..seconds * 60 {
+            auto.clock += dt;
+            let intent = auto.strike(game, BUNKER_AT, dt);
+            if intent.trigger.support {
+                return (true, way);
+            }
+            let physics = &game.scene.world.as_ref().unwrap().physics;
+            let p = game.scene.player.as_mut().unwrap();
+            p.update(physics, intent, dt);
+            way.push((p.character.position.z, p.swimming()));
+        }
+        (false, way)
+    }
+
+    /// GurCon001, two nights running: its fortress on an island, she
+    /// stepped into the water, was turned back to the bank she came from
+    /// and tried again, 557 m short.
+    #[test]
+    fn a_strike_target_across_the_water_is_swum_to() {
+        let (mut game, mut auto) = island_game();
+        let (called, way) = play_strike(&mut game, &mut auto, 90);
+        let end = way.last().unwrap();
+        assert!(called, "never called: at {end:?}");
+        assert!(end.0 < CALL_FROM.1 && !end.1, "{end:?}");
+        assert!(way.iter().any(|w| w.1), "never swam");
+        assert!(auto.hops.is_empty(), "hopped: {:?}", auto.hops);
+        // Once swimming she never stands again but on the island's side.
+        let swam = way.iter().skip_while(|w| !w.1);
+        for w in swam {
+            assert!(w.1 || w.0 < 90.0, "back on the bank: {w:?}");
+        }
+    }
+
+    /// The bank by her in the call's reach is the right way: out there, no
+    /// swim across. So it is where the target lies outside her bounds.
+    #[test]
+    fn by_a_bank_in_reach_of_a_strike_target_she_leaves_the_water() {
+        let (mut game, mut auto) = island_game();
+        // 85 m off, swimming off the island's beach.
+        let start = Vec3::new(0.0, WATERLINE, 85.0);
+        game.scene.player.as_mut().unwrap().character.position = start;
+        game.scene.player.as_mut().unwrap().landed = true;
+        swim(&mut game);
+        auto.strike(&mut game, BUNKER_AT, 1.0 / 60.0);
+        let out = auto.landing.expect("not out of the water");
+        assert!(out.with_y(0.0).length() < 85.0, "{out}");
+        let (called, way) = play_strike(&mut game, &mut auto, 30);
+        let end = way.last().unwrap();
+        assert!(called && !end.1, "still in the water: {end:?}");
+        assert!(auto.hops.is_empty());
+
+        // By the bank she came from, bounds round it keeping her there.
+        let (mut game, mut auto) = island_game();
+        let p = game.scene.player.as_mut().unwrap();
+        p.character.position = Vec3::new(0.0, WATERLINE, 155.0);
+        swim(&mut game);
+        let h = 60.0;
+        auto.keep = vec![Keep {
+            guid: 1,
+            region: m2_assets::region::Region {
+                flags: 0,
+                unk_0x04: 0,
+                corners: vec![[-h, -h], [h, -h], [h, h], [-h, h]],
+            },
+            centre: [0.0, 190.0],
+            yaw: 0.0,
+        }];
+        auto.strike(&mut game, BUNKER_AT, 1.0 / 60.0);
+        let out = auto.landing.expect("held in the water");
+        assert!(out.z > 160.0, "{out}");
+    }
+
+    /// With a laser in the menu the call reaches further ([`LASER_FROM`]):
+    /// she gets out at a bank within that, and swims on from beyond it.
+    #[test]
+    fn a_lasers_longer_reach_counts_for_a_swimmer() {
+        for (key, out) in [("Practice Laser", true), ("VzaCon01_SatBomb", false)] {
+            let (mut game, mut auto) = bunker_game("Building", 110.0);
+            game.support.set_stock(vec![crate::support::Stocked {
+                key: key.into(),
+                count: 1,
+                ..Default::default()
+            }]);
+            swim(&mut game);
+            auto.strike(&mut game, BUNKER_AT, 1.0 / 60.0);
+            assert_eq!(auto.landing.is_some(), out, "{key}");
+        }
     }
 
     /// The beam ends on the bunker's front, 20 m from its middle, and the
