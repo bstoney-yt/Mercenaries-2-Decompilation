@@ -14,6 +14,7 @@ use m2_game::airstrike::{Fuse, Launch};
 use m2_game::api::Command;
 use m2_math::glam::{Mat4, Quat, Vec3};
 use m2_render::DrawQueue;
+use std::collections::HashMap;
 use std::f32::consts::{FRAC_PI_2, PI};
 
 use crate::flights::Flights;
@@ -143,6 +144,9 @@ pub struct Strikes {
     /// Ordnance gone off in all, and where the first went off.
     pub went_off: u32,
     pub first: Option<Vec3>,
+    /// Whose the ordnance in flight is, by its guid, where the script said
+    /// ([`Strikes::hers`]).
+    owners: HashMap<u32, u32>,
     /// Models to load (taken into [`Flights`]).
     wanted: Vec<u32>,
     /// The template her thrown designator becomes (its weapon's
@@ -499,7 +503,26 @@ impl Shell {
 }
 
 impl Strikes {
-    /// Starts what command `c` flies, if it is a strike's.
+    /// Whether what ordnance `guid`, gone off, does is held against her:
+    /// its script named no owner, or her, or the vehicle she is in
+    /// (`vehicle`). Forgets the owner.
+    ///
+    /// From the 360 code: a strike's owner (the vehicle's guid for one in
+    /// a seat) is put among the `Suspect`s (store 0x83658534) as class 5
+    /// for 15 s as the ordnance is made (`Ordnance_Spawn` 0x82391B88,
+    /// `NoiseClass_Set` 0x822F1A60). Who is held to have done a hit is the
+    /// likeliest suspect (0x822F1FB0, `Interest_PickBest` 0x822F2898),
+    /// where class 5 counts 0.6 for a blast and firing a bullet nothing. So
+    /// AllCon002's shells, whose owner is China, are not hers. Inferred:
+    /// the named owner is always the one picked. On the 360 she can be,
+    /// having fired a rocket, thrown or laid a charge in the seconds
+    /// before. Unchanged, not the 360's: with no owner named it is hers.
+    pub fn hers(&mut self, guid: u32, vehicle: Option<u32>) -> bool {
+        self.owners
+            .remove(&guid)
+            .is_none_or(|o| o == m2_game::mission::PLAYER || Some(o) == vehicle)
+    }
+
     /// Object `guid` (a laser's target on its beam) is now at `at`: the
     /// shells making for it make for there (from the 360 code: the
     /// target object follows the beam, `Gun_UpdateTargetMarker`
@@ -527,6 +550,7 @@ impl Strikes {
         }
     }
 
+    /// Starts what command `c` flies, if it is a strike's.
     pub fn start(&mut self, c: &Command, templates: &Templates) {
         match c {
             Command::Flyby {
@@ -559,8 +583,9 @@ impl Strikes {
                 launch,
                 fuse,
                 target,
-                ..
+                owner,
             } => {
+                self.owners.extend(owner.map(|o| (*guid, o)));
                 let template = templates.id(what);
                 let info = template.and_then(|t| templates.ordnance.projectiles.get(&t));
                 let model = info
@@ -664,6 +689,7 @@ impl Strikes {
             }
         });
         let mut burst = Vec::new();
+        let owners = &mut self.owners;
         self.shells.retain_mut(|s| {
             s.age += dt;
             if let (Some((cone, turn)), Some(target)) = (s.homing, s.target) {
@@ -710,7 +736,11 @@ impl Strikes {
                 burst.push((s.guid, s.template, at));
                 return false;
             }
-            s.age < LIFETIME
+            if s.age >= LIFETIME {
+                owners.remove(&s.guid);
+                return false;
+            }
+            true
         });
         self.went_off += burst.len() as u32;
         if self.first.is_none() {
@@ -769,6 +799,53 @@ fn next_random(seed: &mut u64) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A strike is hers by its owner: her, her vehicle, or none named.
+    #[test]
+    fn a_strikes_owner_says_whether_it_is_hers() {
+        let hers = |owner| {
+            let mut s = Strikes::default();
+            let shell = Command::Ordnance {
+                guid: 9,
+                what: "Test Bomb".into(),
+                at: [0.0; 3],
+                launch: m2_game::airstrike::Launch::Velocity([0.0; 3]),
+                fuse: m2_game::airstrike::Fuse::Impact,
+                target: None,
+                owner,
+            };
+            s.start(&shell, &Templates::default());
+            let hers = s.hers(9, Some(0x90));
+            assert!(s.owners.is_empty(), "forgotten once it has gone off");
+            hers
+        };
+        assert!(hers(Some(m2_game::mission::PLAYER)));
+        assert!(hers(Some(0x90)), "the vehicle she is in");
+        assert!(hers(None));
+        assert!(!hers(Some(0x40)), "another's");
+        assert!(!hers(Some(0x91)), "another vehicle");
+    }
+
+    /// Ordnance that never lands is given up, and its owner forgotten.
+    #[test]
+    fn a_lost_shells_owner_is_forgotten() {
+        let mut s = Strikes::default();
+        let shell = Command::Ordnance {
+            guid: 9,
+            what: "Test Bomb".into(),
+            at: [0.0; 3],
+            launch: m2_game::airstrike::Launch::Velocity([0.0; 3]),
+            fuse: m2_game::airstrike::Fuse::Impact,
+            target: None,
+            owner: Some(0x40),
+        };
+        s.start(&shell, &Templates::default());
+        let physics = Physics::new();
+        s.step(&physics, 0.1);
+        assert_eq!(s.owners.len(), 1);
+        s.step(&physics, LIFETIME);
+        assert!(s.owners.is_empty() && s.burst.is_empty());
+    }
 
     #[test]
     fn homing_turns_no_faster_than_its_rate() {

@@ -1314,6 +1314,42 @@ impl Props {
         }
     }
 
+    /// Tests: `entity` is one of `template`.
+    #[cfg(test)]
+    pub(crate) fn retemplate_for_test(&mut self, entity: u32, template: u32) {
+        self.shown.get_mut(&entity).unwrap().template = template;
+    }
+
+    /// Tests: `entity` shown at `at` as one of `template`, its model
+    /// breaking apart into one piece.
+    #[cfg(test)]
+    pub(crate) fn show_breaking_for_test(&mut self, entity: u32, at: Vec3, template: u32) {
+        self.show_for_test(entity, at);
+        let p = self.shown.get_mut(&entity).unwrap();
+        p.template = template;
+        let model = p.model;
+        let Some(Some(m)) = self.models.get_mut(&model) else {
+            unreachable!()
+        };
+        m.gpu = crate::npc::tests::model_hiding([vec![false, true], vec![true, true]]);
+        let block = m2_engine::LoosePiece::block(Some(1), Vec3::Y, Vec3::splat(0.5), 100.0);
+        let rest = vec![Mat4::IDENTITY; 2];
+        let pieces = Loose::on_nodes(&[None, Some(0)], vec![block], true, rest).unwrap();
+        m.breakup = Some(Arc::new(m2_engine::Breakup {
+            pieces,
+            points: Vec::new(),
+        }));
+    }
+
+    /// Tests: what the model `entity` shows starts on its part states.
+    #[cfg(test)]
+    pub(crate) fn state_fx_for_test(&mut self, entity: u32, fx: Vec<m2_engine::StateFx>) {
+        let p = &self.shown[&entity];
+        if let Some(Some(m)) = self.models.get_mut(&p.model) {
+            m.gpu.state_fx = Arc::new(fx);
+        }
+    }
+
     /// Tests: `entity` taken down and put up again as it was placed, as
     /// its layer read afresh does ([`hide`](Self::hide),
     /// [`show`](Self::show)).
@@ -4232,10 +4268,11 @@ impl Props {
     /// state's own nodes shown and hidden, [`m2_engine::ModelParts::hidden_in_states`]),
     /// the parts with nothing of their own left shown are down, and its
     /// collision is rebuilt once for the rest. Returns the effects the
-    /// states a message entered start (as [`state_effects`](Self::state_effects));
+    /// states a message entered start, each with its prop (as
+    /// [`state_effects`](Self::state_effects));
     /// those of states due later come with
     /// [`take_part_changes`](Self::take_part_changes).
-    pub fn apply_states(&mut self, physics: &mut Physics) -> Vec<(u32, Vec3)> {
+    pub fn apply_states(&mut self, physics: &mut Physics) -> Vec<(u32, Vec<(u32, Vec3)>)> {
         self.steps += 1;
         let now = self.steps;
         let (ready, wait): (Vec<_>, Vec<_>) = std::mem::take(&mut self.due_states)
@@ -4309,7 +4346,7 @@ impl Props {
         }
         self.send_off(physics);
         fx.into_iter()
-            .flat_map(|(e, part, state, _)| self.part_effects(e, part, state))
+            .map(|(e, part, state, _)| (e, self.part_effects(e, part, state)))
             .collect()
     }
 
