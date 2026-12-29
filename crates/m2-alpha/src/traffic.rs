@@ -1971,6 +1971,86 @@ pub(crate) mod tests {
         assert!(at(&p).x > 40.0, "after 15 s at {:.1}", at(&p));
     }
 
+    /// Sends the test truck along `route` at `haste` for at most `seconds`: when its
+    /// goal ended and how, the nearest it came to each point, and where it
+    /// is then.
+    fn sent_along(
+        route: &[Vec3],
+        haste: f32,
+        seconds: f32,
+    ) -> (Option<(f32, bool)>, Vec<f32>, Vec3) {
+        let (_, mut p, v) = truck_on_patrol(7, &["seat_driver"]);
+        let id = v[0].id.unwrap();
+        let mut paths = crate::paths::PathMoves::default();
+        let mode = m2_game::path_order::PathMode::Oneway;
+        let r = route.to_vec();
+        paths.start(7, 1, r.clone(), r, mode, Some(haste), 0.0);
+        let mut near = vec![f32::MAX; route.len()];
+        let mut at = Vec3::ZERO;
+        for k in 0..(seconds / TICK) as u32 {
+            p.step(TICK);
+            paths.drive(&mut p, &v, None, &|_| Vec::new(), TICK);
+            at = p.vehicle_transform(id).unwrap().w_axis.truncate();
+            for (n, to) in near.iter_mut().zip(route) {
+                *n = n.min(flat(at - *to).length());
+            }
+            if let Some(&(by, done)) = paths.take_ended().first() {
+                assert_eq!(by, 1);
+                return (Some((k as f32 * TICK, done)), near, at);
+            }
+        }
+        (None, near, at)
+    }
+
+    // A point the truck passes wide does not hold its path up: the 360 asks
+    // only how much of the path is left (0x822BECB0). The second point here
+    // juts out to the side, sharper than the truck turns.
+    #[test]
+    fn a_path_with_a_point_passed_wide_is_driven_to_its_end() {
+        let route =
+            [(0.0, 5.0), (6.0, 30.0), (0.0, 34.0), (0.0, 90.0)].map(|(x, z)| Vec3::new(x, 0.0, z));
+        let (ended, near, at) = sent_along(&route, 0.2, 40.0);
+        assert!(near[1] > 3.0, "not passed wide: {near:.1?}");
+        assert!(
+            ended.is_some_and(|e| e.1),
+            "{ended:?} at {at:.1}, {near:.1?}"
+        );
+        assert!(at.z > 80.0, "done at {at:.1}");
+    }
+
+    // As ChiCon009's ambulance is sent off: 4.1 m beside the path's first
+    // point, a quarter turn off it, slowly, by points a few metres apart
+    // and round square corners, to either side.
+    #[test]
+    fn sent_off_beside_its_first_point_it_drives_round_corners_to_the_end() {
+        for (side, first) in [(1.0, 1.0), (1.0, -1.0), (-1.0, 1.0), (-1.0, -1.0)] {
+            let corners = [(4.1, 0.0), (4.1, 48.0), (52.1, 48.0), (52.1, 96.0)]
+                .map(|(x, z)| Vec3::new(x * side, 0.0, z * first));
+            let mut route = vec![corners[0]];
+            for c in corners.windows(2) {
+                route.extend((1..=8).map(|k| c[0].lerp(c[1], k as f32 / 8.0)));
+            }
+            let (ended, near, at) = sent_along(&route, 0.1, 90.0);
+            let what = format!("{side} {first}: {ended:?} at {at:.1}, {near:.1?}");
+            assert!(ended.is_some_and(|e| e.1), "{what}");
+            assert!(flat(at - corners[3]).length() < 8.0, "{what}");
+        }
+    }
+
+    // A path is not over before it has been driven: beside its far end, the
+    // truck goes to its start first (`CarMove` before `MindPathMove`).
+    #[test]
+    fn a_path_whose_end_is_beside_the_truck_is_still_driven_from_its_start() {
+        let route = [Vec3::new(14.0, 0.0, 70.0), Vec3::new(14.0, 0.0, 0.0)];
+        let (ended, near, at) = sent_along(&route, 0.2, 60.0);
+        assert!(near[0] < 5.0, "never at its start: {near:.1?}");
+        assert!(
+            ended.is_some_and(|e| e.1 && e.0 > 5.0),
+            "{ended:?} at {at:.1}"
+        );
+        assert!(at.z < 10.0, "done at {at:.1}");
+    }
+
     // Asleep to the scripts a truck on its patrol is one to hold; awake, or
     // off its patrol, or with none, it is not.
     #[test]

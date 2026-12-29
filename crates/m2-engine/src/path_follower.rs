@@ -11,7 +11,9 @@
 //!     along its heading, `M` 8 with the mind's +0x1C bit 0x200000, else
 //!     6.5; 3 m while the mind's +0x320 is under 0.5 ([`car_reach`]);
 //!   - a tank's (0x822B5B98): `1.5 x w x clamp(1 + 0.04 x 2 x s, 1, 3)`
-//!     ([`tank_reach`]).
+//!     ([`tank_reach`]);
+//!   - a boat's (0x822A7C30): its length times `clamp(1.5 + s / max(asked,
+//!     25), 1.5, 2)` ([`boat_reach`]).
 //! - **The window** `R0 = max(3, half the box's largest side, speed x
 //!   dt)` ([`window`]).
 //! - **The nearest point** (0x822E5B40): from the last one (the path's
@@ -39,6 +41,12 @@
 //!   there; 0 for none), when that is over 0 ([`stuck_out`]). A goal whose
 //!   task fails calls its script callback with 0 in place of 1 (0x822D94D8
 //!   → 0x822D95F0 → 0x822D05C8 → 0x822CF1A0).
+//! - **The end** (0x822BECB0): no point of a path is waited for. A mover has
+//!   arrived once less of its path is left, from its nearest point on
+//!   (`PathCursor_HasDistance` 0x822E2F30), than half the larger of its
+//!   box's width and length (the mind's +0x2C0) and 0.4 m (its +0x2BC,
+//!   0x822BE240) ([`end_margin`]); one sent to a place, also once it is
+//!   that near it, flat.
 //!
 //! Inferred: the path here is the straight lines between its points (the
 //! 360 follows Hermite curves through them, 0x822E6020) and its stretches
@@ -71,6 +79,9 @@ pub const FURTHEST: f32 = 2.0;
 /// A taken point takes this many times the think off the stuck time
 /// (0x820BAF84).
 pub const UNSTICK: f32 = 5.0;
+/// A mover has arrived with this and half its wider side left, metres
+/// (0x822BE240: 0x820C7734).
+pub const END: f32 = 0.4;
 /// The next stretch takes over under this many times the present one's
 /// distance squared (0x82DE8C20).
 pub const NEXT_BIAS: f32 = 1.1;
@@ -89,6 +100,18 @@ pub fn car_reach(width: f32, along: f32, most: f32) -> f32 {
 pub fn tank_reach(width: f32, along: f32) -> f32 {
     let widths = (along * 0.04 * 2.0 + 1.0).clamp(1.0, 3.0);
     widths * width * 1.5
+}
+
+/// A boat's reach (0x822A7C30): its box's length, its speed along its
+/// heading and the speed asked of it, m/s.
+pub fn boat_reach(length: f32, along: f32, asked: f32) -> f32 {
+    (along / asked.max(25.0) + 1.5).clamp(1.5, 2.0) * length
+}
+
+/// How little is left of its path when a mover with a box of sides `side`
+/// has arrived, metres (0x822BECB0).
+pub fn end_margin(side: Vec3) -> f32 {
+    side.x.max(side.z) * 0.5 + END
 }
 
 /// The window for the nearest point: the larger of 3 m, half the
@@ -236,13 +259,14 @@ impl Follower {
 
     /// How far it is yet from its nearest point along `way` to its end,
     /// metres (`PathCursor_HasDistance` 0x822E2F30); `None` before it has
-    /// a nearest point.
+    /// a nearest point. Past a stretch's end none of it is left (the 360's
+    /// place on one is kept to 0..1, 0x822E5878), but all of the next is.
     pub fn left(&self, way: &Way) -> Option<f32> {
         let n = self.nearest?;
         let p = &way.points;
         let segs = p.len().checked_sub(1)?;
         let rest: f32 = (n.seg + 1..segs).map(|s| seg_len(p, s)).sum();
-        (n.seg < segs).then(|| seg_len(p, n.seg) * (1.0 - n.t) + rest)
+        (n.seg < segs).then(|| seg_len(p, n.seg) * (1.0 - n.t).max(0.0) + rest)
     }
 
     /// Drops the stretches of `way` it has passed (0x822E5D28).
@@ -380,6 +404,35 @@ mod tests {
         let short = reach * 25.0 / (25.0 + 25.0);
         assert!((p.z - short).abs() < 1e-4, "{p}");
         assert!(flat(p).distance(flat(at)) >= short * TAKE);
+    }
+
+    #[test]
+    fn a_boat_reaches_one_and_a_half_to_two_lengths() {
+        assert!((boat_reach(10.0, 0.0, 16.0) - 15.0).abs() < 1e-5);
+        // 5 of the 25 m/s a slow one is measured against.
+        assert!((boat_reach(10.0, 5.0, 16.0) - 17.0).abs() < 1e-4);
+        assert!((boat_reach(10.0, 40.0, 40.0) - 20.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn it_has_arrived_half_its_wider_side_and_0_4_m_short() {
+        assert!((end_margin(Vec3::new(2.0, 9.0, 6.0)) - 3.4).abs() < 1e-5);
+        assert!((end_margin(Vec3::new(8.0, 1.0, 6.0)) - 4.4).abs() < 1e-5);
+    }
+
+    /// Run on straight past a corner, the way after it is still all left.
+    #[test]
+    fn overshooting_a_corner_takes_nothing_off_what_is_left() {
+        let way = Way {
+            points: vec![
+                Vec3::ZERO,
+                Vec3::new(0.0, 0.0, 10.0),
+                Vec3::new(40.0, 0.0, 10.0),
+            ],
+        };
+        let mut f = Follower::default();
+        f.update(&way, Vec3::new(-1.0, 0.0, 60.0), 10.0, 3.0, 0.1);
+        assert!(f.left(&way).unwrap() >= 39.9, "{:?}", f.left(&way));
     }
 
     #[test]

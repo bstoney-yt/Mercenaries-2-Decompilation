@@ -54,9 +54,6 @@ use crate::path_trail::spaced;
 /// squared), and faces its way beyond the second (0x820C7A20).
 const THERE: f32 = 2.0;
 const FACES_BEYOND: f32 = 3.0;
-/// Its path is done with half its wider side and this left, metres
-/// (0x822BE240: 0x820C7734).
-const END: f32 = 0.4;
 /// The half width of a path's stretches: this share of its width, and
 /// this more, metres (0x822C1390: 0x82DE8C3C, 0x820BB468).
 const HALF_WIDTH: (f32, f32) = (0.7, 0.1);
@@ -182,7 +179,7 @@ impl HeliPath {
         self.follower.trim(&mut self.way);
         // (A path of one point, a `Last` start's, has nothing left.)
         let left = self.follower.left(&self.way).unwrap_or(0.0);
-        if left < wider * 0.5 + END {
+        if left < path_follower::end_margin(side) {
             match self.at_end {
                 AtEnd::Done => return (pilot.stick, Progress::Done),
                 AtEnd::Loop => {}

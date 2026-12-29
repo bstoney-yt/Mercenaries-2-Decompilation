@@ -25,18 +25,29 @@
 //! (0x8230EB48) puts it in the request's +0x24, 0 when the goal has none
 //! (so the mind's 0.4), and its `Timeout` in +0x28.
 //!
-//! A car or a tank steers at its path follower's point on the path
+//! It steers at its path follower's point on the path
 //! ([`m2_engine::path_follower`], 0x822E2770, with its driver's reach),
-//! as `CarMove` (0x822AC458) and the tank's move do; a boat goes straight
-//! at each point. From the 360 code: the move fails (4) once the
-//! follower has not got on for longer than the goal's `Timeout` (over 0)
-//! (0x822B4538), and the goal's script callback then gets 0; driven to its
-//! end, it gets 1 (0x822D94D8 → 0x822CF1A0).
+//! as `CarMove` (0x822AC458), the tank's move and the boat's do. From the
+//! 360 code: the move fails (4) once the follower has not got on for longer
+//! than the goal's `Timeout` (over 0) (0x822B4538), and the goal's script
+//! callback then gets 0; driven to its end, it gets 1 (0x822D94D8 →
+//! 0x822CF1A0).
+//!
+//! **When it is there** (0x822BECB0, from the 360 code): no point of the
+//! path is waited for, so one passed wide holds nothing up. The path is
+//! done once less of it is left than half the vehicle's wider side and
+//! 0.4 m ([`path_follower::end_margin`]). `Loop` and `Bounce` then have
+//! the path, or the path turned round, put on the end of what it follows
+//! (0x822B4538). Before all that the vehicle's own move takes it to where
+//! on the path the goal starts ([`Mover::to_start`]), done by the same
+//! test, or as near as that to the place itself.
 //!
 //! Sent to a place rather than along a path (`MoveTo`), a car or a tank
 //! looks for a way there once and follows that ([`path_search`],
-//! 0x822BF7A8); with none to be found it heads straight for the place
-//! (ours). Not ported: the search between a path's points, and a boat's.
+//! 0x822BF7A8), and so on its way to a path's start; with none to be found
+//! it heads straight for the place (ours). Not ported: the search between
+//! a path's points, and a boat's; and `MoveTo` here drives at the path's
+//! speeds, not at those of the 360's own moves.
 
 use std::collections::HashMap;
 
@@ -50,23 +61,25 @@ use m2_math::glam::{Vec2, Vec3};
 
 use crate::scene::ParkedVehicle;
 
-/// A point is reached this near, metres (flat).
-const ARRIVE: f32 = 3.0;
 /// Steering: full lock at this many radians off the way (as traffic's).
 const FULL_LOCK: f32 = 0.6;
 /// Where it is is logged every this many steps.
 const LOG_EVERY: u32 = 30;
 
-/// A vehicle driving a path: its points, the one it heads for, its haste,
-/// and the steps it has driven.
+/// A vehicle driving a path: what is left of it, its haste, and the steps
+/// it has driven.
 #[derive(Debug)]
 struct PathMove {
-    route: Vec<Vec3>,
+    /// From the stretch it is on to the end; nothing once cleared.
+    route: Way,
     /// The whole path as it is travelled, for another time along it, and
     /// what it does at its end (`Mode`, [`m2_game::path_order`]).
     lap: Vec<Vec3>,
     mode: PathMode,
-    next: usize,
+    /// It has been to the route's first point: it follows the route now.
+    begun: bool,
+    /// Points behind it, for the log.
+    passed: usize,
     haste: Option<f32>,
     steps: u32,
     /// A car's driver and what its input holds.
@@ -77,9 +90,8 @@ struct PathMove {
     by: u32,
     timeout: f32,
     follower: Follower,
-    /// The way it looked for to the one place it goes to, if there is one;
-    /// `None` until it has looked.
-    sought: Option<Option<Way>>,
+    /// Its way to the route's first point; `None` until it has looked.
+    sought: Option<Way>,
     /// Its goals were cleared: nobody hears of its end.
     quiet: bool,
     /// It only brakes to a stop ([`PathMoves::brake`]).
@@ -89,22 +101,21 @@ struct PathMove {
 impl PathMove {
     /// At its route's end, sets out along its path again if its mode has
     /// it do so (and the path has a second point to go to): whether it
-    /// did.
+    /// did. The path is put on the end of what it follows (0x822B4538).
     fn again(&mut self) -> bool {
         if self.lap.len() < 2 {
             return false;
         }
         match self.mode {
             PathMode::Oneway => return false,
-            PathMode::Loop => self.next = 0,
-            // Back the way it came: it stands at what is now the first.
-            PathMode::Bounce => {
-                self.lap.reverse();
-                self.next = 1;
-            }
+            PathMode::Loop => {}
+            // Back the way it came.
+            PathMode::Bounce => self.lap.reverse(),
         }
-        self.route = self.lap.clone();
-        self.follower.reset();
+        self.route.points.extend(&self.lap);
+        self.route.points = m2_engine::path_trail::spaced(&self.route.points);
+        self.follower.path_set();
+        self.passed = 0;
         true
     }
 }
@@ -151,10 +162,11 @@ impl PathMoves {
         self.moves.insert(
             vehicle,
             PathMove {
-                route,
+                route: Way { points: route },
                 lap,
                 mode,
-                next: 0,
+                begun: false,
+                passed: 0,
                 haste,
                 steps: 0,
                 driver: CarDriver::default(),
@@ -198,9 +210,8 @@ impl PathMoves {
         let Some(m) = self.moves.get_mut(&vehicle) else {
             return false;
         };
-        m.route.clear();
+        m.route.points.clear();
         m.lap.clear();
-        m.next = 0;
         m.quiet = true;
         m.brakes = false;
         true
@@ -257,36 +268,6 @@ impl PathMoves {
                 }
                 return !stopped;
             }
-            while m.next < m.route.len() && flat(m.route[m.next] - here).length() < ARRIVE {
-                m.next += 1;
-                eprintln!(
-                    "paths: {g:#x} at point {} of {}, {here:.1}",
-                    m.next,
-                    m.route.len()
-                );
-            }
-            if m.next >= m.route.len() && m.again() {
-                eprintln!(
-                    "paths: {g:#x} at its path's end, {here:.1}: along it again ({:?})",
-                    m.mode
-                );
-                return true;
-            }
-            if m.next >= m.route.len() {
-                crate::traffic::drive_ai(
-                    physics,
-                    id,
-                    VehicleControls {
-                        parked: true,
-                        ..VehicleControls::default()
-                    },
-                );
-                eprintln!("paths: {g:#x} drove its path to the end, at {here:.1}");
-                if !m.quiet {
-                    ended.push((m.by, true));
-                }
-                return false;
-            }
             let mover = if v.spec.tracked {
                 Mover::Tank
             } else if v.spec.is_boat() {
@@ -294,14 +275,6 @@ impl PathMoves {
             } else {
                 Mover::Car
             };
-            let top = mover.speed(m.haste);
-            let (_, want, off) = steer(
-                at.transform_vector3(Vec3::Z),
-                here,
-                m.route[m.next],
-                top,
-                physics.vehicle_speed(id),
-            );
             let car = CarState {
                 at: here,
                 forward: at
@@ -310,28 +283,86 @@ impl PathMoves {
                     .normalize_or(Vec3::Z),
                 velocity: physics.vehicle_velocity(id),
             };
-            // A car or a tank: toward its path follower's point.
-            let mut to = m.route[m.next];
-            if !v.spec.is_boat() {
-                let (lo, hi) = v.spec.bounds;
-                let window =
-                    path_follower::window((hi - lo).max_element(), car.velocity.length(), dt);
-                let reach = crate::pursuers::follow_reach(&v.spec, &car);
-                if m.lap.len() == 1 && m.sought.is_none() {
-                    let size = path_search::Size {
-                        width: hi.x - lo.x,
-                        height: hi.y,
-                    };
-                    let goal = m.route[m.next];
-                    let way = crate::pursuers::way_for(physics, id, hints, size, here, goal);
-                    m.sought = Some(way);
+            let (lo, hi) = v.spec.bounds;
+            let side = hi - lo;
+            let margin = path_follower::end_margin(side);
+            let window = path_follower::window(side.max_element(), car.velocity.length(), dt);
+            let reach = |asked: f32| match mover {
+                Mover::Boat => path_follower::boat_reach(side.z, car.speed(), asked),
+                _ => crate::pursuers::follow_reach(&v.spec, &car),
+            };
+            // One place alone (`MoveTo`) is driven to as a path is.
+            let along = mover.speed(m.haste);
+            let mut top = along;
+            let mut to = None;
+            if let Some(&start) = m.route.points.first()
+                && !m.begun
+            {
+                if m.lap.len() > 1 {
+                    top = mover.to_start().unwrap_or(along);
                 }
-                let round = m.sought.as_ref().and_then(Option::as_ref);
-                let way = round.cloned().unwrap_or_else(|| Way {
-                    points: m.route.clone(),
-                });
-                if let Some(p) = m.follower.update(&way, here, reach, window, dt) {
-                    to = p;
+                m.begun = flat(start - here).length() <= margin;
+                if !m.begun {
+                    let way = m.sought.get_or_insert_with(|| {
+                        let size = path_search::Size {
+                            width: side.x,
+                            height: hi.y,
+                        };
+                        (mover != Mover::Boat)
+                            .then(|| {
+                                crate::pursuers::way_for(physics, id, hints, size, here, start)
+                            })
+                            .flatten()
+                            .unwrap_or_else(|| Way {
+                                points: vec![here, start],
+                            })
+                    });
+                    to = m.follower.update(way, here, reach(top), window, dt);
+                    to = to.or(Some(start));
+                    m.begun = m.follower.left(way).is_some_and(|left| left < margin);
+                }
+                if m.begun {
+                    m.passed = 1;
+                    m.follower.reset();
+                    top = along;
+                    eprintln!(
+                        "paths: {g:#x} at point 1 of {}, {here:.1}",
+                        m.route.points.len()
+                    );
+                }
+            }
+            if m.begun || m.route.points.is_empty() {
+                to = (m.follower).update(&m.route, here, reach(top), window, dt);
+                let before = m.route.points.len();
+                m.follower.trim(&mut m.route);
+                let points = m.route.points.len();
+                if points < before {
+                    m.passed += before - points;
+                    eprintln!(
+                        "paths: {g:#x} at point {} of {}, {here:.1}",
+                        m.passed,
+                        m.passed + points - 1
+                    );
+                }
+                // (One point alone, or none, has nothing left.)
+                if m.follower.left(&m.route).unwrap_or(0.0) < margin {
+                    if m.again() {
+                        eprintln!(
+                            "paths: {g:#x} at its path's end, {here:.1}: along it again ({:?})",
+                            m.mode
+                        );
+                        return true;
+                    }
+                    let parked = VehicleControls {
+                        parked: true,
+                        ..VehicleControls::default()
+                    };
+                    crate::traffic::drive_ai(physics, id, parked);
+                    eprintln!("paths: {g:#x} drove its path to the end, at {here:.1}");
+                    if !m.quiet {
+                        ended.push((m.by, true));
+                    }
+                    return false;
                 }
                 if path_follower::stuck_out(m.follower.stuck, m.timeout) {
                     eprintln!(
@@ -350,6 +381,9 @@ impl PathMoves {
                     return false;
                 }
             }
+            let Some(to) = to else { return true };
+            let next = m.route.points[usize::from(m.begun)];
+            let (_, want, off) = steer(car.forward, here, next, top, physics.vehicle_speed(id));
             let controls = if v.spec.tracked {
                 let t = tank_attack::drive_to(&car, to, top, false);
                 VehicleControls {
@@ -358,12 +392,11 @@ impl PathMoves {
                     ..VehicleControls::default()
                 }
             } else if v.spec.is_boat() {
-                let (lo, hi) = v.spec.bounds;
-                let length = hi.z - lo.z;
-                let size = length.max(hi.x - lo.x);
+                let length = side.z;
+                let size = length.max(side.x);
                 let near = crate::pursuers::around(physics, &afloat, &car, (lo, hi));
                 let push = boat_attack::keep_clear(&car, length, size, &near);
-                let b = boat_attack::drive_to(&car, m.route[m.next], top, false, push);
+                let b = boat_attack::drive_to(&car, to, top, false, push);
                 VehicleControls {
                     throttle: b.throttle,
                     steer: b.steer,
@@ -380,8 +413,8 @@ impl PathMoves {
                     "paths: {g:#x} at {here:.1}, {:.1} m/s (wants {want:.1}), for point {} \
                      {:.1}, {:.0} degrees off",
                     physics.vehicle_speed(id),
-                    m.next + 1,
-                    m.route[m.next],
+                    m.passed + 1,
+                    next,
                     off.to_degrees()
                 );
             }
@@ -488,7 +521,7 @@ mod tests {
         assert!(p.stop(7));
         let m = p.moves.get_mut(&7).unwrap();
         // At its end at once (parked at the next step), and no lap to loop.
-        assert!(m.next >= m.route.len());
+        assert!(m.route.points.is_empty());
         assert!(!m.again());
     }
 
@@ -500,16 +533,17 @@ mod tests {
             // Joined at its second point (a `Nearest` start).
             p.start(7, 7, lap[1..].to_vec(), lap.clone(), mode, None, 0.0);
             let mut m = p.moves.remove(&7).unwrap();
-            m.next = m.route.len();
+            let left = m.route.points.clone();
             let again = m.again();
-            (again, m.route, m.next)
+            assert!(m.route.points.starts_with(&left));
+            (again, m.route.points.split_off(left.len()))
         };
-        assert!(!at_end(PathMode::Oneway).0);
-        // Round again: the whole path from its first point.
-        assert_eq!(at_end(PathMode::Loop), (true, lap.clone(), 0));
-        // Back: the path reversed, heading for the point before the end.
-        let back: Vec<Vec3> = lap.iter().rev().copied().collect();
-        assert_eq!(at_end(PathMode::Bounce), (true, back, 1));
+        assert_eq!(at_end(PathMode::Oneway), (false, vec![]));
+        // Round again: on from its end to the path's first point.
+        assert_eq!(at_end(PathMode::Loop), (true, lap.clone()));
+        // Back: the path reversed, from the end it is at.
+        let back: Vec<Vec3> = lap.iter().rev().skip(1).copied().collect();
+        assert_eq!(at_end(PathMode::Bounce), (true, back));
         // One point is nowhere to go again.
         let mut p = PathMoves::default();
         p.start(
