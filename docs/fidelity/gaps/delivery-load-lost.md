@@ -43,6 +43,11 @@ as steady.
     ([support-strikes.md](../support-strikes.md)).
   - On that event `MrxCopterDrop` and `MrxSupportDelivery` send the
     helicopter home. Recovered data (scripts).
+  - The delivery itself is neither done nor failed: with nothing on its cable
+    the task answers 2, still running (0x822AF900), never 3 or 4. `Ai.Deliver`
+    posts its goal without a callback (0x82311C50), so the scripts hear only
+    the detach message. Recovered code. `MrxSupport.GoHome` then gives a goal
+    with `Force`, which clears the old one unheard. Recovered data (scripts).
 - **Ours, before:** the pilot went on counting the lost load as slung. He
   came down over the empty point, held the "unsteady" load for the port's
   4 s and "let go" of it, and only then were the scripts told, as if it had
@@ -52,6 +57,11 @@ as steady.
   until they send it home. A pickup's load lost as it rises ends the pickup
   as done, once. This line in the log starts `pickup:` and is not
   `delivery-missed`.
+- **What `Release::done` says:** false for a lost delivery, so no end of its
+  goal is told and it does not count as arrived; true for the lost pickup.
+  It is not told as failed either, unlike a landing with no spot
+  ([delivery-with-no-landing-spot.md](delivery-with-no-landing-spot.md)),
+  whose task does end with 4.
 - **Verification:**
   `a_pilot_whose_load_came_off_its_cable_flies_on_and_the_scripts_hear`
   and `a_pickup_whose_crate_comes_off_as_it_rises_is_over` (`m2-alpha`

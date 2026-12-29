@@ -512,7 +512,9 @@ pub struct Release {
     pub pilot: u32,
     pub to: Vec3,
     pub dropped: Vec<u32>,
-    /// False for a landing whose search found no spot.
+    /// False for a landing whose search found no spot, and for a delivery
+    /// whose load came off its cable: nothing was delivered
+    /// ([`Flights::slip`]).
     pub done: bool,
 }
 
@@ -810,6 +812,12 @@ impl Flights {
     /// 2026-12-29). A pickup is over: `TaskHeliPickup_Think` (0x822AFF88)
     /// ends with 3, reported as done, once it has held its load (flag 8) and
     /// its winch holds nothing.
+    ///
+    /// Its [`Release::done`]: false for a delivery, true for that pickup. The
+    /// 360's deliver task answers 2, still running, for as long as its cable
+    /// is empty (0x822AF900), never 3, done, or 4, failed. So a lost delivery
+    /// is told as neither ([`Release::tell`] would say failed): the scripts
+    /// hear only that it came off ([`tell_slipped`](Self::tell_slipped)).
     fn slip(&mut self, physics: &mut Physics, vehicles: &mut [ParkedVehicle]) {
         let mut lost = Vec::new();
         for f in self.flights.iter_mut().filter(|f| !f.released) {
@@ -827,11 +835,9 @@ impl Flights {
                     "pickup: {} lost its load off its cable at {:.1}",
                     f.pilot, f.at
                 );
-                // Still at its task, not done or failed already.
-                if f.phase == Phase::Inbound {
-                    self.picked.push((f.pilot, true));
-                }
             }
+            // A pickup still at its task, not done or failed already.
+            let done = f.taking.is_some() && f.phase == Phase::Inbound;
             f.released = true;
             f.phase = Phase::Leaving;
             f.clock = 0.0;
@@ -840,9 +846,11 @@ impl Flights {
                 pilot: f.pilot,
                 to: f.to,
                 dropped: Vec::new(),
-                done: false,
+                done,
             });
         }
+        // Only what was done is told as a goal's end.
+        (self.picked).extend(lost.iter().filter(|r| r.done).map(|r| (r.pilot, true)));
         // Its winch let go already.
         let detaches = self.detach.len();
         self.let_go(&mut lost, physics, vehicles);
@@ -2949,10 +2957,14 @@ pub(crate) mod tests {
 
         let data = m2_game::mission::GameData::default();
         let mut mission = m2_game::mission::Mission::new(data, "Mattias", [0.0; 3]).unwrap();
+        mission.fly_deliveries();
         mission.set_winched(3, Some(COPTER.guid));
         let wait = r#"heard = 0
             Event.Create(Event.ObjectWinched, { 3, 0, "Detach" },
-                function() heard = heard + 1 end, {})"#;
+                function() heard = heard + 1 end, {})
+            goal = "running"
+            Ai.Goal({ AIGuid = 2, Goal = "Deliver", Location = { 0, 0, 60 },
+                Callback = function(who, how) goal = how end })"#;
         mission.run(wait, "a delivery").unwrap();
         mission.tick(DT.into());
 
@@ -2964,12 +2976,21 @@ pub(crate) mod tests {
         for _ in 0..40 * 60 {
             released.extend(flights.step(DT, &mut physics, &mut [], Vec3::ZERO));
             flights.tell_slipped(&mut mission);
+            // As the game does (`mission.rs`).
+            for (pilot, done) in flights.take_picked() {
+                mission.goal_ended(pilot, done);
+            }
             physics.step(DT);
         }
         mission.tick(DT.into());
         assert_eq!(released, Vec::new(), "it let go of what it no longer had");
         let heard: i64 = mission.lua().globals().get("heard").unwrap();
         assert_eq!(heard, 1, "the scripts hear it came off, once");
+        // The 360's task keeps running (2) on an empty cable (0x822AF900).
+        // `Ai.Deliver` takes no callback (0x82311C50): a goal with one shows
+        // what the game says of it.
+        let goal: String = mission.lua().globals().get("goal").unwrap();
+        assert_eq!(goal, "running", "1 done, 0 failed: a lost load is neither");
         let past = flights.flights.first().map(|f| f.at.z - to.z);
         assert!(past.is_none_or(|z| z > 20.0), "over its point: {past:?}");
     }
