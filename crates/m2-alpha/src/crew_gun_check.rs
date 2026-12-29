@@ -187,3 +187,52 @@ fn guns_fired(
     }
     fired
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The check sees a gunner's gun fire, and an empty one stay silent.
+    #[test]
+    fn a_gunners_gun_is_seen_to_fire() {
+        let gunner = m2_assets::name_hash("seat_gunner");
+        let mut spec = crate::npc::tests::tank(m2_engine::tuning::VehicleTuning::default());
+        spec.kind = "car".into();
+        spec.armed = vec![m2_engine::weapons::Mounted {
+            seat: gunner,
+            priority: 0,
+            weapon: crate::combat::tests::gun(2, 500, false),
+            nodes: Vec::new(),
+        }];
+        let crew = |seats: &[&str]| -> Vec<(String, String)> {
+            let who = |s: &&str| (s.to_string(), "VZ Soldier".to_owned());
+            seats.iter().map(who).collect()
+        };
+        let ground = flat_ground().unwrap();
+        let ahead = Vec3::Z * AWAY;
+        let fired = |seats: &[&str]| guns_fired(&spec, &crew(seats), &ground, ahead);
+        assert_eq!(fired(&["seat_driver", "seat_gunner"]), [gunner].into());
+        assert!(fired(&["seat_driver"]).is_empty());
+    }
+
+    /// The driver-only boat passes only if it has an empty gun to stay
+    /// silent and its driver was seen to fire.
+    #[test]
+    fn a_silent_or_unarmed_boat_proves_nothing() {
+        const DRIVER: u32 = 1;
+        let set = |s: &[u32]| s.iter().copied().collect::<BTreeSet<u32>>();
+        let boat = |armed: &[u32], fired: &[u32]| {
+            holds(&set(armed), &set(&[DRIVER]), &set(fired), DRIVER, false)
+        };
+        assert!(boat(&[DRIVER, 2, 3], &[DRIVER]));
+        assert!(!boat(&[DRIVER, 2, 3], &[DRIVER, 2]), "an empty gun fired");
+        assert!(!boat(&[DRIVER, 2, 3], &[]), "nothing fired");
+        assert!(!boat(&[DRIVER], &[DRIVER]), "no empty gun");
+        let full = |fired: &[u32]| {
+            let seats = set(&[DRIVER, 2]);
+            holds(&seats, &seats, &set(fired), DRIVER, true)
+        };
+        assert!(full(&[2]));
+        assert!(!full(&[DRIVER]), "no gunner fired");
+    }
+}

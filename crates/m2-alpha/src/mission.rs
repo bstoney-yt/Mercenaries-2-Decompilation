@@ -7934,6 +7934,7 @@ impl Fleet {
                     let ruin = game.scene.ruins.contains(&g);
                     let v = &mut game.scene.vehicles[i];
                     v.take_for_scripts(g, crew.as_ref(), ruin);
+                    crate::scene::seat_boarded(&mut v.crew, game.scene.boarded.remove(&g));
                     eprintln!(
                         "mission vehicle {g:#x}: the layers' {}, taken over",
                         v.spec.label
@@ -9086,6 +9087,8 @@ pub(crate) fn bring_out(game: &mut Game, mission: &mut Mission, fleet: &mut Flee
             crew.remove(k);
         }
     }
+    let seat = seat.unwrap_or_else(|| name_hash("seat_driver"));
+    unboard(&mut game.scene.boarded, vehicle, seat);
     mission.unseat(guid);
     let at = game.scene.people.put_at(guid).filter(|_| out);
     let (Some(at), Some(world), Some(name)) = (at, &game.scene.world, name) else {
@@ -9142,6 +9145,19 @@ fn off_crew(game: &mut Game, fleet: &Fleet, guid: u32) {
         (fleet.passengers.iter()).any(|(&g, &at)| g != guid && at == (vehicle, Seated::Seat(seat)));
     if !shared {
         crate::orders::leave_crew(&mut game.scene.vehicles, vehicle, seat);
+        unboard(&mut game.scene.boarded, vehicle, seat);
+    }
+}
+
+/// Nobody waits in seat `seat` (hashed) for `vehicle` to come into play any
+/// more ([`crate::scene::Scene::boarded`]).
+fn unboard(
+    boarded: &mut std::collections::HashMap<u32, Vec<(String, String)>>,
+    vehicle: u32,
+    seat: u32,
+) {
+    if let Some(riders) = boarded.get_mut(&vehicle) {
+        riders.retain(|r| crate::hijack::seat_hash(&r.0) != seat);
     }
 }
 
@@ -9149,8 +9165,10 @@ fn off_crew(game: &mut Game, fleet: &Fleet, guid: u32) {
 /// (`Vehicle.Enter`, `Vehicle.EnterBySeatGuid`): out of play in that seat,
 /// drawn as one of its crew, in place of anyone there. Whether they were.
 ///
-/// A vehicle made in the same breath isn't in yet: its driver is drawn
-/// once it is; others ride it unseen.
+/// A vehicle made in the same breath isn't in yet: they wait for it in
+/// their seat ([`crate::scene::Scene::boarded`]), and are its crew once it
+/// is in. One whose seat isn't known rides it unseen, as does a
+/// helicopter's passenger, who has the next free seat.
 fn seat_aboard(
     game: &mut Game,
     mission: &Mission,
@@ -9173,22 +9191,27 @@ fn seat_aboard(
             Vec3::from(*v.position),
         )
     };
+    let copter = flies_paths(game, mission, vehicle);
     let scene = &mut game.scene;
     let Some(world) = &mut scene.world else {
         return false;
     };
     scene.people.ride_elsewhere(&mut world.physics, guid, at);
-    // A vehicle not in play yet takes its crew from `mission_crews`.
-    let seat = seat.filter(|_| crate::orders::vehicle_index(&scene.vehicles, vehicle).is_some());
+    let i = crate::orders::vehicle_index(&scene.vehicles, vehicle);
+    let seat = seat
+        .filter(|_| i.is_some() || !copter)
+        .or(drives.then(|| name_hash("seat_driver")));
     let seated = match seat {
         Some(seat) => {
+            // The scripts' crew replaces a vehicle's own as they take it
+            // over: one not taken over yet has them seated again then.
+            if i.is_none_or(|i| scene.vehicles[i].guid.is_none()) {
+                unboard(&mut scene.boarded, vehicle, seat);
+                let waiting = scene.boarded.entry(vehicle).or_default();
+                waiting.push((m2_engine::population::seat_name(seat), name.clone()));
+            }
             crate::orders::join_crew(&mut scene.vehicles, vehicle, seat, name);
             Seated::Seat(seat)
-        }
-        None if drives => {
-            let crew = scene.mission_crews.entry(vehicle).or_default();
-            crew.push(("seat_driver".into(), name));
-            Seated::Seat(name_hash("seat_driver"))
         }
         None => next_rider_seat(game, fleet, vehicle),
     };
@@ -11110,6 +11133,7 @@ fn drop_layer_vehicles(game: &mut Game, fleet: &mut Fleet, entities: &[u32]) -> 
         game.scene.script_owned.remove(g);
         game.scene.ruins.remove(g);
         game.scene.mission_crews.remove(g);
+        game.scene.boarded.remove(g);
         game.scene.adopt_on_load.remove(g);
     }
     gone.count
@@ -15125,6 +15149,82 @@ mod tests {
         assert!(!aboard(unseen));
         // Once for each vehicle taken: they may be seated in it again.
         assert!(game.taken.is_none());
+    }
+
+    /// The scripts seat a gunner, then a driver, in a vehicle not in play
+    /// yet: each has their own seat as it comes in, and the rest of its
+    /// template's crew keep theirs (360 0x822A03F8 puts out only who sits
+    /// in that seat). One who leaves before then isn't in it.
+    #[test]
+    fn those_seated_before_a_vehicle_is_in_play_join_its_crew() {
+        use m2_engine::WorldIndex;
+        use m2_engine::world::{TemplateInfo, VehicleKind};
+        let (gun, roof) = ("seat_gunner", "seat_commander");
+        let hash = crate::hijack::seat_hash;
+        // The boat's template seats a driver, a gunner and one more.
+        let mut index = WorldIndex::default();
+        let db = &mut index.template_db;
+        for (id, name, vehicle) in [
+            (0x8000_0001, "a boat (full)", Some(VehicleKind::Boat)),
+            (0x8000_0002, "vz soldier", None),
+        ] {
+            let info = TemplateInfo {
+                model: Some(1),
+                vehicle,
+                engine: None,
+                person: vehicle.is_none(),
+                human: vehicle.is_none(),
+            };
+            db.by_name.insert(name.into(), info);
+            db.names.insert(id, name.into());
+        }
+        let riders = ["seat_driver", gun, roof].map(|s| (hash(s), 0x8000_0002));
+        db.population.riders.insert(0x8000_0001, riders.to_vec());
+        let mut game = test_game();
+        game.scene.world = Some(m2_engine::World::by_hand(index).unwrap());
+
+        let data = m2_game::mission::GameData::default();
+        let mut mission = super::Mission::new(data, "Jennifer", [0.0; 3]).unwrap();
+        let mut fleet = super::Fleet::default();
+        let boat = mission.spawn("A Boat (Full)", [0.0; 3]).unwrap();
+        let seat = |name: &str, driver, gunner| {
+            let params = m2_game::vehicle_seats::SeatParams {
+                driver,
+                gunner,
+                ..Default::default()
+            };
+            (hash(name), params, false, vec![])
+        };
+        let seats = [seat("seat_driver", true, false), seat(gun, false, true)];
+        mission.world().borrow_mut().seats.add(boat, seats);
+        let mut enter = |game: &mut crate::game::Game, who: &str, kind: &str| {
+            let g = mission.spawn(who, [0.0; 3]).unwrap();
+            let run = format!("Vehicle.Enter({boat}, {g}, {kind:?}, true)");
+            mission.run(&run, "test").unwrap();
+            assert!(super::seat_aboard(game, &mission, &mut fleet, g, boat));
+            (g, fleet.passengers[&g].1)
+        };
+        let crew = |game: &mut crate::game::Game| {
+            let mut crew = game.scene.mission_crew(boat, "A Boat (Full)");
+            crew.sort();
+            let named = crew.iter().map(|(s, w)| (hash(s), w.to_lowercase()));
+            named.collect::<Vec<_>>()
+        };
+        let want = |driver: &str, gunner: &str| {
+            [(roof, "vz soldier"), ("seat_driver", driver), (gun, gunner)]
+                .map(|(s, w)| (hash(s), w.to_owned()))
+                .to_vec()
+        };
+
+        let (_, at) = enter(&mut game, "VZ Heavy", "g");
+        assert_eq!(at, super::Seated::Seat(hash(gun)));
+        assert_eq!(crew(&mut game), want("vz soldier", "vz heavy"));
+        let (_, at) = enter(&mut game, "VZ Officer", "d");
+        assert_eq!(at, super::Seated::Seat(hash("seat_driver")));
+        assert_eq!(crew(&mut game), want("vz officer", "vz soldier"));
+        let (g, _) = enter(&mut game, "VZ Heavy", "g");
+        super::off_crew(&mut game, &fleet, g);
+        assert_eq!(crew(&mut game), want("vz soldier", "vz soldier"));
     }
 
     // A cancel of the scripts' own, she alive, is no death's; nor is one

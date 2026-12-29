@@ -15375,7 +15375,7 @@ pub(crate) mod tests {
 
     /// A vehicle's gun of `template`, `clip` rounds in it; with
     /// `blast`, a launcher whose rounds burst (and are not counted).
-    fn gun(template: u32, clip: u32, blast: bool) -> m2_engine::weapons::WeaponSpec {
+    pub(crate) fn gun(template: u32, clip: u32, blast: bool) -> m2_engine::weapons::WeaponSpec {
         use m2_engine::weapons::{Ammo, WeaponSpec};
         WeaponSpec {
             template,

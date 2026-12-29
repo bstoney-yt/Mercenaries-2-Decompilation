@@ -39,6 +39,14 @@ lived without the empty guns is unknown.
 | Ours, before | Every armed seat of a vehicle with anyone of an army in it fired | `Combat::crews_fire` |
 | Ours, now | An armed seat with none of the vehicle's crew in it does not fire and has no foe | `manned`, `crates/m2-alpha/src/combat.rs` |
 
+Those the scripts seat count too. From the 360 code, `Vehicle.Enter`
+(0x82347558) moves one person into one seat and puts out only who sits there
+(0x822A03F8). Ours lost that for a vehicle not in play yet: a gunner's seat
+was forgotten, and a driver took the place of the template's whole crew. With
+the new rule their guns would have been silent. Now each waits for the vehicle
+in their own seat and the rest of its crew stays (`Scene::boarded`,
+`seat_boarded`). Whether a contract does this is not known.
+
 It is not only the boats: of the 225 crewed and armed templates in the 360
 database, 108 have an armed seat with no rider (many tanks' roof guns).
 Those guns are silent now too. A vehicle all of whose guns are empty no
@@ -54,11 +62,13 @@ database and damage table, read for this note.
 | Source | Ours | Original, and its source | How sure |
 |---|---|---|---|
 | **Who fires a vehicle's guns** | every armed seat | only seats with a rider (above) | Recovered code and data. **Differed; fixed** |
-| Heavy round 0x800056ad (boats' side guns, jeeps' .50) | read from the player's PC data; 0.40 of it reaches her | damage 15, 0.2 less a metre from 20 m, at least 12; her share 0.40: 6 to 4.8 health a hit. 360 data | Share: same. Damage: the port reads the same fields; the PC values were not printed, so not compared number by number |
-| Its gun 0x80006eb4 | the weapon's own rate, bursts by its hint | 450 a minute, reach 75 m. 360 data; cycle 0x822F0098 | Cycle: Recovered code, ported. PC values not printed |
-| Rifle rounds (key `Bullet`) | 0.25 of it reaches her | share 0.25; `Assault Rifle Bullet` damage 9, 0.15 less a metre from 15 m, at least 4.5. 360 data | Share: same. Damage as above |
+| Heavy round 0x800056ad (boats' side guns, jeeps' .50) | damage: **not known**, it is read from the player's PC data and neither the code nor the log gives it; 0.40 of it reaches her | damage 15, 0.2 less a metre from 20 m, at least 12; her share 0.40: 6 to 4.8 health a hit. 360 data | Share: same. Damage: not compared. The log's tally (99 health by 21 rounds of all kinds, 4.7 a hit) neither proves nor rules out a difference |
+| Its gun 0x80006eb4 | rate and reach from the PC data, not known here; bursts by its hint | 450 a minute, reach 75 m. 360 data; cycle 0x822F0098 | Cycle: Recovered code, ported. Numbers not compared |
+| Soldiers' rifle rounds (key `Bullet`) | damage: not known, as above; 0.25 of it reaches her | share 0.25. `Assault Rifle (VZ)` 0x80006b64: damage 9, 0.15 less a metre from 15 m, at least 4.5: 2.25 to 1.1 health a hit. `Automatic Rifle` 0x80006b6a: damage 14, 0.25 less from 20 m, at least 7: 3.5 to 1.75. 360 data | Share: same. Damage not compared |
 | Hand grenade 0x8000a5f0 | one blast, 200 over 12 m, at 0.20: 36.0 at 1.2 m, 31.4 at 2.6 m | two blasts: its own, 160 over 5 m at 0.20, and its fragments', 200 over 12 m at 0.25. 360 data; fall-off 0x82291640 | **Differs: ours is the milder.** Not fixed: see below |
 | Boats' rocket blast 0x8000568c | did her nothing, blocked each time | 200 over 5 m, with 300 over 15 m linked. 360 data | Joined into one in the same way. Not a cause |
+| Soldiers' rate of fire | the gun's own rate, in bursts and pauses by its hint and the distance | both rifles 450 a minute; 0x80006b64 bursts of 0.8 s with 10.8 s between far off, 0.8 s and 1.8 s close; 0x80006b6a 0.5 s and 6 s, 3 s and 0.5 s close. 360 data; the pause doubled out of her view, 0x822F0098 | Rule: Recovered code, ported (`FireCycle`). Our numbers come from the PC data and were not compared |
+| Soldiers' reach | under 1.1 of the gun's `FireRange`, 80 m without a hint (`npc::reaches`) | the same rule (0x822C95D8); `FireRange` 70 m for 0x80006b64, 80 m for 0x80006b6a: 77 m and 88 m. 360 data | Rule: Recovered code, ported. Our numbers not compared |
 | Accuracy of soldiers on foot | wandering aim point | the same (0x822BFD90, 0x822BFCA8, 0x822BFFC0) | Recovered code, ported |
 | **Accuracy of vehicle gunners** | aim at the lead point exactly, strayed by the gun's cone alone | the same wandering aim point as a soldier (0x822CB030, 0x822BFD90) | Recovered code. **Differs: ours hits more.** Not fixed: see below |
 | Flight of vehicle gunners' rounds | strike at once | fly, as any round does ([weapons.md](../weapons.md)) | Recovered code. **Differs.** Not fixed |
@@ -85,9 +95,12 @@ database and damage table, read for this note.
 
 - `a_vehicles_gun_with_nobody_at_it_does_not_fire`
   (`crates/m2-alpha/src/combat.rs`), with made-up vehicles.
+- `those_seated_before_a_vehicle_is_in_play_join_its_crew`
+  (`crates/m2-alpha/src/mission.rs`), with a made-up boat.
 - `--crew-gun-check` with the player's own data: the boat with a driver
-  alone, the boat with its whole crew and a gun jeep. No empty gun may fire,
-  and a gunner of each of the last two must. No game data for it was at hand
+  alone, the boat with its whole crew and a gun jeep. No empty gun may fire;
+  the first must have an empty gun and its driver must fire, and a gunner of
+  each of the last two must. No game data for it was at hand
   here, so it has not been run.
 - **Play check, still needed:** PmcCon002, by the patrol boats at the rig.
   Expected: rockets from a boat's driver, no machine-gun fire from its empty
