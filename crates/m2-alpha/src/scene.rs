@@ -1963,6 +1963,9 @@ pub struct Scene {
     close_foliage_log: m2_engine::close_foliage::CloseLog,
     /// Names what is drawn as a line from one vehicle to another (#1648).
     line_log: crate::vehicle_lines::LineLog,
+    /// The middle of each dark patch laid under a person or vehicle in the
+    /// last frame drawn, for `--dark-patch-check`.
+    pub dark_patches: Vec<Vec3>,
     /// The mission scripts' deliveries by helicopter.
     pub flights: Flights,
     /// Air strikes' aircraft and ordnance in flight.
@@ -3241,6 +3244,7 @@ impl Scene {
             coarse_log: Default::default(),
             close_foliage_log: Default::default(),
             line_log: Default::default(),
+            dark_patches: Vec::new(),
             flights: Flights::default(),
             strikes: crate::strikes::Strikes::default(),
             effects,

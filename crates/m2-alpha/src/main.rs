@@ -839,6 +839,9 @@ struct Options {
     /// `--roof-check`: a car is laid on its roof near her and left
     /// ([`roof_check`]).
     roof_check: bool,
+    /// `--dark-patch-check`: she and a vehicle stand on their dark patches
+    /// ([`dark_patch_check`]).
+    dark_patch_check: bool,
     /// `--sink-jennifer`: `--sink-check` as Xenia's Jennifer run (100 of
     /// 100): the car's put-out must leave her at the health clamp's floor.
     sink_jennifer: bool,
@@ -1401,6 +1404,10 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
             }
             "--roof-check" => {
                 o.roof_check = true;
+                o.drive = true;
+            }
+            "--dark-patch-check" => {
+                o.dark_patch_check = true;
                 o.drive = true;
             }
             "--sink-jennifer" => {
@@ -10459,6 +10466,9 @@ fn drive_for_screenshot(
         roof_check(game, tick);
         return Ok(());
     }
+    if options.dark_patch_check {
+        return dark_patch_check(backend, game, fov, aspect, tick);
+    }
     if options.impact_check {
         impact_check(game, tick);
         return Ok(());
@@ -13061,6 +13071,71 @@ fn sink_check(game: &mut Game, tick: f32, jennifer: bool) {
             passed.join("; ")
         );
     }
+}
+
+/// `--dark-patch-check`: whether the frame drawn while she stands has the
+/// game's soft dark patch (its `BlobShadow` component) under her and under
+/// a vehicle, from the installed game's own records and textures. One line
+/// `dark-patch-check: PASS` or `FAIL ...` at the end.
+fn dark_patch_check(
+    backend: &mut WgpuBackend,
+    game: &mut Game,
+    fov: f32,
+    aspect: f32,
+    tick: f32,
+) -> anyhow::Result<()> {
+    /// The longest a vehicle is waited for, steps.
+    const STEPS: u32 = 1200;
+    /// How near a patch's middle is to what it lies under, metres on the
+    /// level: hers is under her feet, a vehicle's up to its own offset.
+    const HERS: f32 = 0.5;
+    const ITS: f32 = 2.0;
+    let near = |patches: &[m2_math::glam::Vec3], at: m2_math::glam::Vec3, reach: f32| {
+        patches
+            .iter()
+            .any(|p| (*p - at).with_y(0.0).length() < reach && (p.y - at.y).abs() < 3.0)
+    };
+    let (mut hers, mut its) = (false, None);
+    let mut vehicles = 0;
+    for i in 0..STEPS {
+        game.step(Intent::default(), tick);
+        if i % 10 != 0 {
+            continue;
+        }
+        render(backend, game, fov, aspect, None)?;
+        let scene = &game.scene;
+        let (Some(p), Some(world)) = (&scene.player, &scene.world) else {
+            continue;
+        };
+        hers = near(&scene.dark_patches, p.character.position, HERS);
+        let at = |v: &crate::scene::ParkedVehicle| {
+            let at = world.physics.vehicle_transform(v.id?)?;
+            Some(at.w_axis.truncate())
+        };
+        let placed: Vec<_> = scene
+            .vehicles
+            .iter()
+            .filter_map(|v| Some((v, at(v)?)))
+            .collect();
+        vehicles = placed.len();
+        its = placed
+            .into_iter()
+            .find(|(_, at)| near(&scene.dark_patches, *at, ITS))
+            .map(|(v, _)| v.spec.label.clone());
+        if hers && its.is_some() {
+            break;
+        }
+    }
+    let patches = game.scene.dark_patches.len();
+    match its {
+        Some(label) if hers => eprintln!(
+            "dark-patch-check: PASS one under her and one under the {label}, {patches} in the frame"
+        ),
+        its => eprintln!(
+            "dark-patch-check: FAIL under her: {hers}, under a vehicle: {its:?} of {vehicles}, {patches} in the frame"
+        ),
+    }
+    Ok(())
 }
 
 /// `--roof-check`: the first car loaded that burns is laid on its roof 20
