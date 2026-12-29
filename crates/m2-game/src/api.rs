@@ -597,7 +597,9 @@ pub enum Command {
         volume: f32,
         seconds: f32,
     },
-    /// `Camera.SetYaw`: the camera turned to this yaw (radians).
+    /// `Camera.SetYaw(camera, degrees)` on her camera, radians (0x82316BA8
+    /// posts `0xC5F069BC` with the degrees made radians): only the on-foot
+    /// camera takes it, from the way she faces (0x824C5E18).
     CameraYaw(f32),
     /// `ObjectState.StartEmitter` / `StopEmitter` (0x823341F0,
     /// 0x82334298): an effect template started on the object's hardpoint,
@@ -4122,21 +4124,6 @@ fn install_ported(
         };
         w.commands.push(Command::MasterVolume { volume, seconds });
         values([])
-    })?;
-
-    let camera = lib("Camera")?;
-    // Camera.SetYaw(camera, degrees) (0x82316ba8): the camera turned
-    // (degrees, as every angle the scripts pass); true when there is such
-    // a camera (here: a known holder), nil for bad arguments.
-    add(&camera, "SetYaw", |w, _, a| {
-        let (Some(holder), Some(degrees)) = (id(a.first()), num(a.get(1))) else {
-            return values([Value::Nil]);
-        };
-        let known = w.objects.contains_key(&holder);
-        if known {
-            w.commands.push(Command::CameraYaw(degrees.to_radians()));
-        }
-        values([Value::Boolean(known)])
     })?;
 
     let state = lib("ObjectState")?;

@@ -3815,6 +3815,33 @@ impl Player {
         }
     }
 
+    /// `Camera.SetYaw`'s yaw message on her camera, `radians` (the 360's
+    /// `0xC5F069BC`); whether the camera she has took it.
+    ///
+    /// From the 360 code: the on-foot camera (0x824C5E18) puts its yaw
+    /// (+0x608) to the way she faces plus the angle, and then adds the
+    /// angle again (0x824C5F5C..0x824C5F9C). So 0, which all the scripts'
+    /// calls but one pass, puts it straight behind her; the sickbay's 80
+    /// degrees would turn it 160 from the way she faces. No other camera of
+    /// hers reads the message: not the car's (its handler 0x824C0DF0), the
+    /// helicopter's (0x824C2480), the tank's (0x824C8AD0), the turret's
+    /// (0x824C94F8), the binoculars' and scope's (0x824BF888) or the limp
+    /// body's (0x824C7118).
+    pub fn set_camera_yaw(&mut self, radians: f32) -> bool {
+        use std::f32::consts::{PI, TAU};
+        let on_foot = self.chase_target.is_none()
+            && self.driving.is_none()
+            && !self.manning
+            && self.look_limits.is_none()
+            && self.binoculars.is_none()
+            && self.scope.is_none()
+            && self.limp_camera.is_none();
+        if on_foot {
+            self.yaw = (self.facing + 2.0 * radians + PI).rem_euclid(TAU) - PI;
+        }
+        on_foot
+    }
+
     /// Model to world for her model, turned so its forward is her facing;
     /// seated in what she drives, its [`seat_frame`](Self::seat_frame).
     pub fn model_matrix(&self) -> Mat4 {
@@ -4025,6 +4052,49 @@ mod tests {
             if !turns {
                 assert_eq!(p.yaw, 0.0);
             }
+        }
+    }
+
+    #[test]
+    fn a_scripts_yaw_turns_her_on_foot_camera_from_the_way_she_faces() {
+        use std::f32::consts::TAU;
+        let looking = |facing: f32, degrees: f32| {
+            let mut p = Player::new(0.0, 0.0, 0.0, None);
+            (p.facing, p.yaw, p.pitch) = (facing, -2.0, 0.3);
+            assert!(p.set_camera_yaw(degrees.to_radians()));
+            assert_eq!((p.facing, p.pitch), (facing, 0.3));
+            p.yaw
+        };
+        // 0: straight behind her, wherever it looked.
+        assert!((looking(1.0, 0.0) - 1.0).abs() < 1e-6);
+        // The angle counts twice (0x824C5F80, 0x824C5F94), wrapped.
+        assert!((looking(0.5, 20.0) - (0.5 + 40f32.to_radians())).abs() < 1e-5);
+        assert!((looking(1.0, 80.0) - (1.0 + 160f32.to_radians() - TAU)).abs() < 1e-5);
+    }
+
+    // 0x824C0DF0, 0x824C2480, 0x824C8AD0, 0x824C94F8, 0x824BF888 and
+    // 0x824C7118 don't read the message.
+    #[test]
+    fn a_scripts_yaw_leaves_her_other_cameras_alone() {
+        type With = fn(&mut Player);
+        let others: [(&str, With); 6] = [
+            ("a vehicle's", |p| p.chase_target = Some((Vec3::ZERO, 5.0))),
+            ("a gun's", |p| p.manning = true),
+            ("a gun's limits", |p| p.look_limits = Some([-0.5, 0.5])),
+            ("binoculars", |p| {
+                p.binoculars = Some(Binoculars::up(0.0, 0.0))
+            }),
+            ("a scope", |p| p.scope = Some(Binoculars::up(0.0, 0.0))),
+            ("her limp body's", |p| {
+                p.limp_camera = Some(m2_engine::ragdoll_camera::RagdollCamera::start(0.0));
+            }),
+        ];
+        for (what, with) in others {
+            let mut p = Player::new(0.0, 0.0, 0.0, None);
+            (p.facing, p.yaw) = (1.0, -2.0);
+            with(&mut p);
+            assert!(!p.set_camera_yaw(0.0), "{what}");
+            assert_eq!(p.yaw, -2.0, "{what}");
         }
     }
 

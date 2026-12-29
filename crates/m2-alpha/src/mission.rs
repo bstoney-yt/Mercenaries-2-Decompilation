@@ -11568,6 +11568,21 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
             }
             return false;
         }
+        // `Camera.SetYaw` on her camera, as the camera she has takes it
+        // (the 360's `0xC5F069BC`: 0x824C5E18 on foot, no other).
+        Command::CameraYaw(radians) => {
+            if let Some(p) = game.scene.player.as_mut() {
+                if p.set_camera_yaw(*radians) {
+                    eprintln!(
+                        "mission: her camera turned by the scripts' {radians:.3} rad: she faces {:.3}, it looks {:.3}",
+                        p.facing, p.yaw
+                    );
+                } else {
+                    eprintln!("mission: the scripts' camera yaw is not for the camera she has");
+                }
+            }
+            return false;
+        }
         Command::AimMode(on) => {
             if game.aim_off == *on {
                 game.aim_off = !on;
@@ -15788,6 +15803,28 @@ mod tests {
         super::leave_ride(&mut game, mission, heli);
         mission.world().borrow_mut().objects.remove(&heli);
         assert!(!offered(&game, mission));
+    }
+
+    // The scripts' teleport (`MrxUtil`) turns her and asks for yaw 0: the
+    // call was queued and nothing read it, so the view kept its old way.
+    #[test]
+    fn the_scripts_camera_yaw_puts_the_view_behind_her() {
+        let mut game = test_game();
+        let mut link = linked(&mut game, false);
+        link.tick(&mut game, 0.1);
+        let mut p = crate::player::Player::new(0.0, 0.0, 0.0, None);
+        (p.facing, p.yaw) = (0.0, -2.0);
+        game.scene.player = Some(p);
+        run_script(
+            &mut link,
+            "Object.SetYaw(Player.GetCharacter(1), 90)
+             Camera.SetYaw(Player.GetCamera(Player.GetLocalPlayer()), 0)",
+        );
+        link.tick(&mut game, 0.1);
+        let p = game.scene.player.as_ref().unwrap();
+        let east = std::f32::consts::FRAC_PI_2;
+        assert!((p.facing - east).abs() < 1e-5, "{}", p.facing);
+        assert!((p.yaw - east).abs() < 1e-5, "{}", p.yaw);
     }
 
     // With no game HUD to show the fail fanfare, Enter answers it: the

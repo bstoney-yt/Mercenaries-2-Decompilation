@@ -490,9 +490,8 @@ impl LookCamera {
 ///
 /// **Inferred**: the easing taken a sixtieth of a second at a time (the
 /// 360 eases once an update), and the pitch's sign (the stick's up looks
-/// up, as on foot). **Not ported**: its own drift back behind the car
-/// (`YawResetTime`, 0x824C02A8; the alpha's chase camera keeps its own)
-/// and the first-person views.
+/// up, as on foot). Its drift back behind the car (`YawResetTime`) is
+/// [`CarFollow`]'s, its view from inside [`FirstPerson`]'s.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct CarLook {
     /// The eased yaw and pitch inputs (+0x630, +0x634).
@@ -1156,7 +1155,8 @@ impl TurretLookTuning {
 /// `PitchMin`/`PitchMax` at +0x660/+0x664). At a limit and pushing on,
 /// its eased value is dropped (0x824C9538, [`TurretLook::stop`]).
 ///
-/// **Not ported**: its aim assist (0x824C9768).
+/// **Not ported**: its aim assist (0x824C9768): what is known and what is
+/// not is in `docs/fidelity/gaps/script-camera-yaw.md`.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct TurretLook {
     pub yaw: Inertia3,
