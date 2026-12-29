@@ -46,13 +46,12 @@ pub enum Kind {
     /// The frame time stayed over its ceiling (or the frame rate under its
     /// floor) for a sustained stretch.
     FpsCliff,
-    /// A helicopter delivery let its load go late (not done in time) or
-    /// further from its point than the release limits allow: a careful
-    /// drop's load within 2 m across (which point the 360 measures there,
-    /// at 0x822AFA18, is unproven, see docs/fidelity/gaps/helicopter-delivery.md); a careless
-    /// one's helicopter within 30 m and reckoned landing within 15 m (the
-    /// 360's, 0x822AFA18).
-    /// m2-alpha's `delivery: ... lets go ...` lines. Always its own issue.
+    /// A helicopter delivery lost its load off its cable, let it go late
+    /// (not done in time) or outside the release limits: a careful drop's
+    /// winch within 2 m across of the point and its load hanging steady; a
+    /// careless one's helicopter within 30 m and reckoned landing within
+    /// 15 m (the 360's, 0x822AFA18; [`delivery_missed`]).
+    /// m2-alpha's `delivery: ...` lines. Always its own issue.
     DeliveryMissed,
     /// A quit to the front end that never finished: the log stops after it
     /// while the process runs on.
@@ -353,14 +352,31 @@ pub(crate) fn autoplay_line(line: &str) -> Option<(f64, &str)> {
     Some((t, after.strip_prefix("s: ")?))
 }
 
+/// How far off its point a careful drop's load may be, m: its winch 2 m
+/// off it (0x822AFA18) and the load, to hang steady, 2 m off the winch
+/// (0x822BCDC8).
+const LOAD_ACROSS: f64 = 4.0;
+
 /// A delivery's let-go line (`delivery: <pilot> lets go ...`) against
-/// the release limits: `None` when it kept to them, else what it broke.
-/// The limits are the ones the line itself prints: m2-alpha's
-/// `CARELESS_REACH`, and 2 m for a careful drop. The careful check judges
-/// the load; which point the 360 measures there is unproven (see
-/// docs/fidelity/gaps/helicopter-delivery.md).
+/// the release limits: `None` when it kept to them, else what it broke;
+/// or its line for a load lost off its cable.
+///
+/// From the 360 code: a careful drop's 2 m (0x822AFA18) are its winch's
+/// (the mind's +0xB0, from the winch's bone, +0x1DC), and its load must
+/// hang steady (0x822BCDC8's flag 0x04): so the winch is judged and what
+/// the line says of the load, whose own distance may be up to
+/// [`LOAD_ACROSS`] (all there is to judge it by in logs from before the
+/// line said whether it was steady). A load on no cable, no winch
+/// printed, is judged by its own 2 m, as m2-alpha lets it go. A careless
+/// drop's limits are the ones the line prints, m2-alpha's
+/// `CARELESS_REACH`.
 pub fn delivery_missed(line: &str) -> Option<String> {
     let rest = line.strip_prefix("delivery: ")?;
+    if let Some((pilot, _)) = rest.split_once(" lost its load off its cable") {
+        return Some(format!(
+            "helicopter {pilot} lost its load off its cable on the way"
+        ));
+    }
     let (pilot, rest) = rest.split_once(" lets go ")?;
     if rest.starts_with("late") {
         return Some(format!(
@@ -375,7 +391,15 @@ pub fn delivery_missed(line: &str) -> Option<String> {
         })
     };
     if rest.contains("(careful, limit 2)") {
-        return over("its load", across, 2.0);
+        let Some(winch) = between(rest, "its winch ", " m").and_then(number) else {
+            return over("its load", across, 2.0);
+        };
+        return over("its winch", winch, 2.0)
+            .or_else(|| over("its load", across, LOAD_ACROSS))
+            .or_else(|| {
+                rest.contains("its load unsteady")
+                    .then(|| format!("helicopter {pilot} let go of a load not hanging steady"))
+            });
     }
     let careless = between(rest, "(careless: helicopter ", ")")?;
     let heli = number(careless)?;
@@ -672,7 +696,7 @@ pub fn analyse(log: &str, exit: &Exit, th: &Thresholds) -> Analysis {
             kind: Kind::DeliveryMissed,
             at: Some(*t),
             detail: format!(
-                "{} delivery let-go(s) out of the release limits, first at {t:.0} s of play: {what}",
+                "{} delivery load(s) lost or let go out of the release limits, first at {t:.0} s of play: {what}",
                 missed.len()
             ),
         });
