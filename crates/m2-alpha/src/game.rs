@@ -1365,7 +1365,10 @@ impl Game {
     }
 
     /// Whether anything of the place she is in still loads: the props
-    /// near her, or the world's pieces. For the scripts' streaming wait.
+    /// near her, the world's pieces, or any vehicle's or person's model.
+    /// For the scripts' streaming wait: from the 360 code (0x8220F0D0) it
+    /// lasts while the resource manager has anything waiting or under way,
+    /// of whatever kind.
     pub fn place_loading(&self) -> bool {
         let counts = self.scene.props.counts();
         counts.loading + counts.waiting_near > 0
@@ -1374,6 +1377,12 @@ impl Game {
                 .world
                 .as_ref()
                 .is_some_and(|w| w.stats().pending > 0)
+            || self.models_loading()
+    }
+
+    /// Whether any vehicle's or person's model is on its way.
+    pub fn models_loading(&self) -> bool {
+        self.scene.vehicles_loading() || self.scene.models_coming() > 0
     }
 
     /// The scripts' loading screen, `dt` seconds on: theirs to take down,
@@ -1436,6 +1445,7 @@ impl Game {
     /// One fixed tick with `intent` for the player (ignored while flying).
     pub fn step(&mut self, intent: Intent, dt: f32) {
         self.forget_reused();
+        self.scene.count_tick();
         self.save_icon = (self.save_icon - dt).max(0.0);
         if let Some(p) = self.scene.player.as_mut() {
             p.keep_lens(self.lens.0, self.lens.1);
