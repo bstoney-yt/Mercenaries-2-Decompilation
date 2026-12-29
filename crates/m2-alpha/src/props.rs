@@ -1314,6 +1314,32 @@ impl Props {
         }
     }
 
+    /// Tests: `entity` shown at `at` as one of `template`, whose model
+    /// starts `effect` at its origin on entering `state`.
+    #[cfg(test)]
+    pub(crate) fn show_effect_for_test(
+        &mut self,
+        entity: u32,
+        at: Vec3,
+        template: u32,
+        (state, effect): (u32, u32),
+    ) {
+        self.show_for_test(entity, at);
+        let Some(p) = self.shown.get_mut(&entity) else {
+            return;
+        };
+        p.template = template;
+        if let Some(Some(m)) = self.models.get_mut(&p.model) {
+            m.gpu.state_fx = vec![m2_engine::StateFx {
+                part: 0,
+                state,
+                effect,
+                at: Some(Vec3::ZERO),
+            }]
+            .into();
+        }
+    }
+
     /// Tests: `entity` taken down and put up again as it was placed, as
     /// its layer read afresh does ([`hide`](Self::hide),
     /// [`show`](Self::show)).

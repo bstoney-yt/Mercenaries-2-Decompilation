@@ -33,11 +33,11 @@ is what was never linked: an effect at a hit (`Effect_SpawnAtPointNormal`
 | A script's effect on a removed prop | Ran to the end of its own time; only her marker's smoke and the fires were ended | Gives off no more from the next step; particles in the air run out |
 | A model state's effect on a removed prop (a wreck's smoke) | Ran on, its fires too: it was tied to nothing | The same as a script's |
 | Its looping sound | Ran on | Ends with the effect's object, as on `StopEmitter` |
-| Asked for in the same step as the removal | Started after it, with nothing left to end it | Not started. The original may show it for a frame |
+| Asked for in the same step as the removal | Started after it, with nothing left to end it | Not started, nor is what a prop that caught alight was to show a step later. The original may show it for a frame |
 | A burst (a rate keyed over time) that is stopped | Gave off to the end of its keys, on `StopEmitter` too | Stops at once |
 
 `Command::Remove` in `mission.rs`, `Combat::object_gone`,
-`ParticleDraw::object_gone`, `Particles::stop_owned`.
+`Destruction::object_gone`, `ParticleDraw::object_gone`, `Particles::stop_owned`.
 
 ## Where the notes differ
 
@@ -85,7 +85,8 @@ not read).
 
 ## Verification
 
-- `m2-alpha`: `a_removed_props_effects_end_with_it`.
+- `m2-alpha`: `a_removed_props_effects_end_with_it`,
+  `a_prop_removed_as_it_catches_alight_shows_no_fire`.
 - `m2-engine`: `a_burst_stopped_halfway_gives_off_no_more`.
 - **Play check.** Call a supply drop with a smoke: about 10 s after the smoke
   starts, the grenade goes, the smoke is fed no more, and what is in the air

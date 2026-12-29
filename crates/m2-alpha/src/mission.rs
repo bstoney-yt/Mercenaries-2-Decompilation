@@ -11293,6 +11293,7 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
             // more (0x8240ADF8, 0x821DBE70).
             game.combat.marker_gone(*guid);
             game.combat.object_gone(*guid);
+            game.destruction.object_gone(*guid);
             let ended = game
                 .scene
                 .particles
@@ -14154,6 +14155,63 @@ mod tests {
         assert_eq!(run(&mut game), (3, 3), "77's run on");
         obey(&mut game, &m, &mut fleet, &Command::Remove(78));
         assert_eq!(run(&mut game), (1, 1), "78's run on");
+    }
+
+    /// A barrel shot until it catches alight shows it a step later. Taken
+    /// away in between it shows nothing; another alight with it does.
+    #[test]
+    fn a_prop_removed_as_it_catches_alight_shows_no_fire() {
+        use crate::combat::prop_state_owner;
+        use m2_engine::durability::{BurnDown, Durability, Explosion};
+        use m2_engine::physics::StaticKey;
+        const BARREL: u32 = 0x7e;
+        let mut index = m2_engine::WorldIndex::default();
+        let db = &mut index.template_db;
+        db.durability.insert(
+            BARREL,
+            Durability {
+                health: 50.0,
+                invincible: false,
+                collapse: None,
+                burn: Some(BurnDown {
+                    below: 49.0,
+                    damage: 5.0,
+                    every: 0.5,
+                }),
+            },
+        );
+        db.leavings.spawns.insert(BARREL, vec![10]);
+        db.explosions.insert(
+            10,
+            Explosion {
+                radius: 6.0,
+                damage: 300.0,
+                least: 0.0,
+                force: 500.0,
+                kind: 0,
+            },
+        );
+        let mut backend = m2_render::NullBackend::new();
+        let scene = crate::Scene::new(&mut backend).unwrap();
+        let mut game = Game::new(scene, crate::FlyCamera::looking_at(Vec3::ZERO, Vec3::Z));
+        let m = Mission::new(GameData::default(), "Mattias", [0.0; 3]).unwrap();
+        let mut world = m2_engine::World::by_hand(index).unwrap();
+        for guid in [77, 78] {
+            let props = &mut game.scene.props;
+            let fire = (m2_engine::StateFx::DAMAGE, 7);
+            props.show_effect_for_test(guid, Vec3::ZERO, BARREL, fire);
+            let (key, hit) = (StaticKey::Entity(guid), (2.0, 0, 1.0));
+            let broke = (game.destruction).wear(&mut world, props, None, key, hit, Vec3::ZERO);
+            assert!(!broke);
+        }
+        game.scene.world = Some(world);
+        obey(&mut game, &m, &mut Fleet::default(), &Command::Remove(77));
+        let world = game.scene.world.as_mut().unwrap();
+        (game.destruction).update(world, &mut game.scene.props, &mut game.combat, None);
+        let on: Vec<_> = (game.combat.game_fx.iter())
+            .map(|fx| fx.owner.map(|o| o.0))
+            .collect();
+        assert_eq!(on, [Some(prop_state_owner(78))]);
     }
 
     /// An effect that burns, started on a prop by a script (the oil rig

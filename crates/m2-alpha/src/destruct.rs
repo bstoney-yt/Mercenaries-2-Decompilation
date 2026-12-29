@@ -529,6 +529,13 @@ impl Destruction {
         }
     }
 
+    /// Object `guid` is taken out of the world by the scripts: if it caught
+    /// alight since the last [`update`](Self::update), what it was to show
+    /// for it is not started ([`Combat::object_gone`] ends what was).
+    pub fn object_gone(&mut self, guid: u32) {
+        self.alight.retain(|a| a.0 != guid);
+    }
+
     /// Burns the state layers' props alight on by `dt` seconds: each
     /// `TickDamage` `TickLength` one takes its `Damage` in full (the
     /// tick's damage carries no kind, as the island's explosives' does),
