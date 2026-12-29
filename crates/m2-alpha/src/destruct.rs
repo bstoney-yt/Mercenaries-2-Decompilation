@@ -450,7 +450,7 @@ pub struct Destruction {
     burning: HashMap<StaticKey, f32>,
     /// What those that caught alight show, for the fight to start
     /// ([`update`](Self::update)): their model's `DamageState`'s effects.
-    alight: Vec<Shows>,
+    alight: Vec<(u32, Shows)>,
     /// Worn down and blowing up, to be set off by the fight
     /// ([`crate::combat::Combat::set_off`]): where, its template, and
     /// what its model's `CollapseState` starts (effect name hash, where).
@@ -527,6 +527,13 @@ impl Destruction {
             self.worn.remove(&key);
             self.burning.remove(&key);
         }
+    }
+
+    /// Object `guid` is taken out of the world by the scripts: if it caught
+    /// alight since the last [`update`](Self::update), what it was to show
+    /// for it is not started ([`Combat::object_gone`] ends what was).
+    pub fn object_gone(&mut self, guid: u32) {
+        self.alight.retain(|a| a.0 != guid);
     }
 
     /// Burns the state layers' props alight on by `dt` seconds: each
@@ -887,7 +894,7 @@ impl Destruction {
                 );
                 self.burning.insert(key, 0.0);
                 self.alight
-                    .push(props.state_effects(e, m2_engine::StateFx::DAMAGE));
+                    .push((e, props.state_effects(e, m2_engine::StateFx::DAMAGE)));
             }
             return false;
         }
@@ -1595,15 +1602,14 @@ impl Destruction {
                 surface: None,
             });
         }
-        for shows in self.alight.drain(..) {
-            combat.state_shows(shows);
+        for (e, shows) in self.alight.drain(..) {
+            combat.state_shows(Some(e), shows);
         }
         // The parts' states changed a step ago, applied: what of each
         // shows, its collision, and the effects of those a message
         // entered ([`Props::apply_states`]).
-        let shows = props.apply_states(&mut world.physics);
-        if !shows.is_empty() {
-            combat.state_shows(shows);
+        for (e, shows) in props.apply_states(&mut world.physics) {
+            combat.state_shows(Some(e), shows);
         }
         // Their part machines' changes (from [`Props::destroy_parts`] on):
         // what each state starts (but the collapse's, which the bring-down
@@ -1613,7 +1619,9 @@ impl Destruction {
             if c.state != route::COLLAPSE {
                 let shows = props.part_effects(k, c.machine, c.state);
                 if !shows.is_empty() {
-                    combat.state_shows(shows);
+                    // On a part sent off, not on what it left (whether the
+                    // 360 ends it with that is not read).
+                    combat.state_shows((!c.sent_off).then_some(k), shows);
                 }
             }
             // A part sent off as an object of its own (a burning palm's
@@ -1720,7 +1728,8 @@ impl Destruction {
                         }
                         // What its model's `CollapseState` starts (a gate's
                         // smoke, the collapse's bits).
-                        combat.state_shows(props.state_effects(key, m2_engine::StateFx::COLLAPSE));
+                        let shows = props.state_effects(key, m2_engine::StateFx::COLLAPSE);
+                        combat.state_shows(Some(key), shows);
                     }
                 }
                 Cause::Crash { velocity, mass, .. } => {

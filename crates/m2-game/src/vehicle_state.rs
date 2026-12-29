@@ -73,7 +73,8 @@ pub enum VehicleCommand {
     },
     /// A helicopter's spin input (0x30FBBF64 at -1).
     Spin(u32),
-    /// A tank's steering input (0x3483DBF1) held at this.
+    /// A tank's steering input (0x3483DBF1) held at this, left positive
+    /// (0x82430CD8 posts the pad's left less its right).
     TankHijackSteer {
         vehicle: u32,
         steer: f32,

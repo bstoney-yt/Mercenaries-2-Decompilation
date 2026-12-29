@@ -87,12 +87,13 @@ helicopter on a path was made or found.
 
 ## Not ported
 
-- `MoveTo` for a helicopter is **unchanged**: one known by its own name is still
-  not flown, and a layer's with another name is still handed to the car driver
-  (issue 1753). So are passengers seated by a script.
-- Giving way when it touches something, a 10 m sidestep
-  (`Heli_AvoidBlocked` 0x822AE888). None of the port's helicopter tasks has
-  it.
+- `MoveTo` for a helicopter was left out here; it is flown since
+  [helicopter-against-a-building.md](helicopter-against-a-building.md).
+  Passengers seated by a script are still left as they were.
+- Flying on ahead while someone is grappled on or hijacks it
+  (`Heli_AvoidBlocked` 0x822AE888; this note first called it a sidestep when
+  it touches something, which was wrong). None of the port's helicopter tasks
+  has it.
 - `Investigate`: with a target and a point to watch the 360 circles or hovers
   there (`TaskHeliIdle_Update` 0x822AEDB8). Ours goes on along the path.
 - The speed factor and the smoothing flag an earlier task left in the mind.

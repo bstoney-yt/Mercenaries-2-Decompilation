@@ -15,7 +15,7 @@
 //!   `HumanActionComplete` event the script waits on.
 //! - `Event.Minigame` reads the player's presses ([`HijackWorld::press`],
 //!   [`HijackWorld::hold`]) and answers the script's callback with
-//!   `"success"`, `"failed"`, `"timeout"` or, for tapping, `"update"`.
+//!   `"success"`, `"failed"`, `"timeout"` or, but for a press, `"update"`.
 //! - Animation of the vehicle (`Object.PlayAnimation` on channel
 //!   `"hijack"`), props (`Object.Attach`), the crewman's AI and seat, and
 //!   the `Vehicle.Hijack*` hooks become [`HijackCommand`]s for the game.
@@ -202,6 +202,8 @@ pub struct HijackWorld {
     flying: std::collections::BTreeSet<u32>,
     /// Buttons held down, and since when (game seconds).
     held: HashMap<u32, f64>,
+    /// Every held button let go, in order, with when (game seconds).
+    releases: Vec<(f64, u32)>,
     /// The hijack under way: hero, driver, vehicle.
     pub current: Option<(u32, u32, u32)>,
 }
@@ -268,17 +270,25 @@ impl HijackWorld {
         self.hardpoints.get(&(guid, name)).copied()
     }
 
-    /// The player is holding `button` down since `at` (game seconds), or
-    /// let it go (`None`).
-    pub fn hold(&mut self, button: u32, at: Option<f64>) {
-        match at {
-            Some(t) => {
-                self.held.entry(button).or_insert(t);
-            }
-            None => {
-                self.held.remove(&button);
-            }
+    /// The player holds `button` down from `at` (game seconds) on, or let
+    /// it go then.
+    pub fn hold(&mut self, button: u32, down: bool, at: f64) {
+        if down {
+            self.held.entry(button).or_insert(at);
+        } else if self.held.remove(&button).is_some() {
+            self.releases.push((at, button));
         }
+    }
+
+    /// No button is held, as far as the tests know: a new hijack begins,
+    /// and what the last one left down is not down for it. Not a release
+    /// ([`Self::releases`]), which would fail a hold it asks for at once.
+    pub(crate) fn forget_held(&mut self) {
+        self.held.clear();
+    }
+
+    pub(crate) fn releases(&self) -> &[(f64, u32)] {
+        &self.releases
     }
 
     pub(crate) fn presses(&self) -> &[(f64, u32)] {
@@ -315,7 +325,13 @@ const PAD_BUTTONS: std::ops::RangeInclusive<u32> = 1..=24;
 /// - `"press"`: `"success"` on the button; another button is
 ///   `"failed"` (inferred: the scripts handle a failure they can't get
 ///   otherwise).
-/// - `"hold"` (`button`, `seconds held`): `"success"` once held that long.
+/// - `"hold"` (`button`, `seconds`), from the 360 code
+///   (`EvMinigame_Test` 0x82356730): the seconds count from when the test
+///   was made, not from the press. Down once they are up, `"success"`;
+///   down before, `"update"` with the share of them gone by; let go before,
+///   `"failed"`. Never pressed, nothing, until `"timeout"`; other buttons
+///   don't matter. Without its seconds the 360 makes no such event
+///   (0x823563F8): it goes, unanswered.
 /// - `"tap"`: `"update"` for each press of the button, with the seconds
 ///   since its last update (`updated`; before the first, since it was
 ///   made). From the 360 code (`EvMinigame_Test` 0x82356730): the
@@ -374,15 +390,34 @@ pub(crate) fn check_minigame(
             }
         }
         "hold" => {
-            let need = num(5).unwrap_or(0.0);
-            if button
-                .and_then(|b| world.hijack_held_since(b))
-                .is_some_and(|t| now - t >= need)
-            {
-                out.fires.push(status("success", None));
-                out.done = true;
+            out.done = true;
+            let Some(need) = num(5) else {
                 return out;
-            }
+            };
+            let late = |t: f64| num(2).is_some_and(|limit| t - made > limit);
+            let let_go = world
+                .hijack_releases()
+                .iter()
+                .find(|&&(t, b)| t >= made && Some(b) == button);
+            // The first frame it was down with the seconds up, if it is down.
+            let ready = button
+                .and_then(|b| world.hijack_held_since(b))
+                .map(|since| since.max(made + need));
+            out.fires.push(match (let_go, ready) {
+                (Some(&(t, _)), _) if t - made < need => status("failed", None),
+                (Some(_), _) => status("success", None),
+                (None, Some(t)) if now >= t && !late(t) => status("success", None),
+                _ if late(now) => status("timeout", None),
+                (None, Some(_)) => {
+                    out.done = false;
+                    status("update", Some((now - made) / need))
+                }
+                (None, None) => {
+                    out.done = false;
+                    return out;
+                }
+            });
+            return out;
         }
         "tap" => {
             for &(t, b) in &timed {
@@ -1020,6 +1055,9 @@ mod tests {
         fn hijack_held_since(&self, b: u32) -> Option<f64> {
             self.0.held_since(b)
         }
+        fn hijack_releases(&self) -> &[(f64, u32)] {
+            self.0.releases()
+        }
         fn take_messages(&mut self, channel: u8, most: usize) -> Vec<crate::events::Message> {
             self.1.take(channel, most)
         }
@@ -1127,19 +1165,113 @@ mod tests {
         assert_eq!(c.last, Some(9));
     }
 
-    #[test]
-    fn holding_succeeds_after_its_time() {
+    /// What a hold of button 6 for 1.5 s, 5 s allowed, made at 10 s,
+    /// answers at `now`.
+    fn hold_at(now: f64, pad: &Pad) -> MinigameCheck {
         let lua = Lua::new();
         let p = game(&lua, "return {1, 5, 'hold', 6, 1.5}");
+        check_minigame(&p, 10.0, now, None, None, None, pad)
+    }
+
+    // `EvMinigame_Test` (0x82356730), here to the end of the next three.
+    #[test]
+    fn a_hold_tells_the_share_of_its_time_until_it_is_up() {
         let mut pad = Pad::default();
-        pad.0.hold(6, Some(1.0));
-        assert!(
-            check_minigame(&p, 0.0, 2.0, None, None, None, &pad)
-                .fires
-                .is_empty()
-        );
-        let c = check_minigame(&p, 0.0, 2.6, None, None, None, &pad);
-        assert_eq!(statuses(&c), ["success"]);
+        // Down before the test was made: that time doesn't count.
+        pad.0.hold(6, true, 2.0);
+        let c = hold_at(10.75, &pad);
+        assert_eq!(c.fires, [("update", Some(0.5))]);
+        assert!(!c.done);
+        let c = hold_at(11.5, &pad);
+        assert_eq!(c.fires, [("success", None)]);
+        assert!(c.done);
+    }
+
+    #[test]
+    fn a_hold_counts_from_when_it_was_asked_not_from_the_press() {
+        let mut pad = Pad::default();
+        let c = hold_at(11.0, &pad);
+        assert!(c.fires.is_empty() && !c.done, "it waits for the press");
+        pad.0.hold(6, true, 11.0);
+        let c = hold_at(11.25, &pad);
+        assert_eq!(statuses(&c), ["update"]);
+        assert!((c.fires[0].1.unwrap() - 1.25 / 1.5).abs() < 1e-9);
+        assert_eq!(statuses(&hold_at(11.5, &pad)), ["success"]);
+    }
+
+    #[test]
+    fn a_hold_fails_once_let_go() {
+        let mut pad = Pad::default();
+        // Another try's, let go before this test was made.
+        pad.0.hold(6, true, 8.0);
+        pad.0.hold(6, false, 9.0);
+        // Another button does nothing to it.
+        pad.0.press(5, 10.2);
+        pad.0.hold(5, true, 10.2);
+        pad.0.hold(5, false, 10.3);
+        assert!(hold_at(10.4, &pad).fires.is_empty());
+        // Down and up again between two checks is let go all the same.
+        pad.0.hold(6, true, 10.5);
+        pad.0.hold(6, false, 10.5);
+        let c = hold_at(10.6, &pad);
+        assert_eq!(c.fires, [("failed", None)]);
+        assert!(c.done);
+    }
+
+    #[test]
+    fn a_hold_never_made_times_out() {
+        let mut pad = Pad::default();
+        let c = hold_at(15.0, &pad);
+        assert!(c.fires.is_empty() && !c.done, "not until past its limit");
+        assert_eq!(statuses(&hold_at(15.1, &pad)), ["timeout"]);
+        pad.0.hold(6, true, 15.1);
+        assert_eq!(statuses(&hold_at(15.1, &pad)), ["timeout"], "too late");
+        // The limit is looked at first: held long enough only past it.
+        let lua = Lua::new();
+        let p = game(&lua, "return {1, 1, 'hold', 6, 1.5}");
+        pad = Pad::default();
+        pad.0.hold(6, true, 0.0);
+        let c = check_minigame(&p, 0.0, 1.6, None, None, None, &pad);
+        assert_eq!(statuses(&c), ["timeout"]);
+    }
+
+    // The 360 makes no event of a hold with no seconds (0x823563F8), as
+    // `tankhijack` asks for one.
+    #[test]
+    fn a_hold_without_its_seconds_is_never_answered() {
+        let lua = Lua::new();
+        let p = game(&lua, "return {1, 2, 'hold', 5}");
+        let mut pad = Pad::default();
+        pad.0.hold(5, true, 0.0);
+        let c = check_minigame(&p, 0.0, 1.0, None, None, None, &pad);
+        assert!(c.fires.is_empty() && c.done);
+    }
+
+    // Through the event itself: it stays for the updates and is gone once
+    // let go.
+    #[test]
+    fn a_hold_event_lasts_until_let_go() {
+        let host = ScriptHost::new().unwrap();
+        let lua = host.lua();
+        let events = crate::events::Events::default();
+        events.install(lua).unwrap();
+        lua.load(
+            "heard = {}
+             Event.Create(Event.Minigame, {1, 35, 'hold', 8, 10},
+                 function(self, status) table.insert(heard, status) end, {{}})",
+        )
+        .exec()
+        .unwrap();
+        let pad = std::cell::RefCell::new(Pad::default());
+        pad.borrow_mut().0.hold(8, true, 0.0);
+        events.update_shared(0.1, &pad);
+        events.update_shared(0.1, &pad);
+        pad.borrow_mut().0.hold(8, false, 0.2);
+        events.update_shared(0.1, &pad);
+        events.update_shared(0.1, &pad);
+        let heard: Vec<String> = lua.load("return heard").eval().unwrap();
+        assert_eq!(heard, ["update", "update", "failed"]);
+        assert!(events.minigames().is_empty());
     }
 
     #[test]

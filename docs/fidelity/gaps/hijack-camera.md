@@ -74,7 +74,9 @@ So the original's camera is near her, and from which side is **Unknown**.
 - The change of camera is a cut; the 360 blends its camera layers
   (0x824B75C8).
 - PmcCon004's hijack of Solano's Mi35 plays in the contract's scripts
-  (`ridehijack.rs`), draws none of it and has no camera of its own.
+  (`ridehijack.rs`): its buttons are shown
+  ([mi35-hijack-prompts.md](mi35-hijack-prompts.md)), its clips are not, and
+  it has no camera of its own.
 - The M113's 0.40 m: its `CameraTank` height is taken from the turret ring, or
   from the vehicle's origin without one. Which the 360 does then is not known.
   It is the driving camera too, and is left alone.

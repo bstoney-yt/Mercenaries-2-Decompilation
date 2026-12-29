@@ -234,8 +234,10 @@ pass `bCareless` (or a variable) as `flag`. The planner
 runs `HeliDeliver` (think `TaskHeliDeliver_Think` 0x822AFA18). Each
 think, for a helicopter mind with a goal:
 
-1. **Blocked** (`Heli_AvoidBlocked` 0x822AE888): if its way is blocked, it
-   sidesteps 10 m to the side at 0.8 speed.
+1. **Someone holding on** (`Heli_AvoidBlocked` 0x822AE888, a misleading
+   name): with someone grappled on, or a hijacker aboard, it heads for a
+   point 10 m ahead at 0.8 speed. It is not about obstacles (corrected
+   2026-12-28, [gaps/helicopter-against-a-building.md](gaps/helicopter-against-a-building.md)).
 2. **Nothing on the cable** (winch flag 0x40 clear): it flies away 1000 m
    straight ahead (`Heli_FlyAway` 0x822AF900). The task is done.
 3. **Hover drop** (+0x3C clear):
@@ -269,8 +271,10 @@ spins; [gap note](gaps/helicopter-delivery.md)). Whether `HeliDeliver` sends a y
 Traced:
 
 - It only runs for a helicopter (type byte 3); for anything else it ends
-  at once (result 3). If its way is blocked it sidesteps as above and
-  keeps running (result 2).
+  at once (result 3). With someone grappled on, or a hijacker aboard, it
+  heads for the point 10 m ahead as above (0x822AE888, called at
+  0x822AFFE0) and keeps running (result 2). That is not about obstacles
+  (corrected 2026-12-28).
 - **Aim point:** the middle of the target's bounds turned into the world
   (half the sum of the bounds' corners, rotated by the body and added to
   its position); with no physics body, the target's position.
@@ -496,7 +500,7 @@ position is not recorded; the port takes its winch, invented).
 | 0x82290898 | `Designator_Equip` | Hand over a designator |
 | 0x82285AF8 | `Designator_Refill` | Refill it and its links |
 | 0x822F9128 | `AiMgr_PostGoal` | Post a goal to an agent's mind |
-| 0x822AE888 | `Heli_AvoidBlocked` | Sidestep when blocked |
+| 0x822AE888 | `Heli_AvoidBlocked` | Head 10 m ahead while someone holds on or hijacks it |
 | 0x822AF900 | `Heli_FlyAway` | Fly 1000 m ahead |
 | 0x822D43A8 | `Heli_FlyTo` | Turn and fly to a point |
 | 0x822D39F0 | `Heli_HoverAt` | Hover over a point |
