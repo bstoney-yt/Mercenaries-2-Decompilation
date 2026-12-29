@@ -297,6 +297,12 @@ const LASER_TRIES: u32 = 3;
 /// (tuning, as are its rings: out of the burst's 50 m).
 const NUKE_NEAR: f32 = 14.0;
 const NUKE_RINGS: [f32; 5] = [58.0, 64.0, 70.0, 76.0, 84.0];
+/// A bunker buster's laser on what only that brings down ([`only_buster`])
+/// has to end on its own body: within this of its model's box when she
+/// picks the point (metres), a little more while the beam is held on it.
+/// Invented.
+const BODY_MARK: f32 = 0.5;
+const BODY_HELD: f32 = 1.5;
 /// Blowing something up, in range this long (seconds) without a shot
 /// (something in the way, or her aim never settling), she goes where she
 /// can fire from: on rings this far out (metres), inside the rockets' and
@@ -1523,9 +1529,13 @@ pub struct Autoplay {
     /// What the scripts score that her laser found no line to from within
     /// her bounds: not struck again ([`strike_knot`] passes it over).
     unlased: Vec<u32>,
-    /// The nuke's: where its beam is to end, the spot she makes for to
-    /// see it, how long she has made for it, and the spots given up.
+    /// The nuke's, and the bunker buster's on what only that brings down:
+    /// where its beam is to end, whether that is on the target's body (the
+    /// buster's), the spot she makes for to see it, how long she has made
+    /// for it, the spots given up, and the target they are all for.
     nuke_mark: Option<Vec3>,
+    nuke_body: bool,
+    nuke_for: Option<u32>,
     nuke_spot: Option<Vec3>,
     nuke_walked: f32,
     nuke_tried: Vec<Vec3>,
@@ -5560,24 +5570,53 @@ impl Autoplay {
 
     /// The contract's nuke, from where its beam can end near enough to the
     /// middle of what it is for ([`NUKE_NEAR`]): goes there, takes it out
-    /// and holds the laser on that point. `None` while there is none to
-    /// call, or she is still far off, or the menu is up (the strike's own
-    /// steps do).
+    /// and holds the laser on that point. So too a bunker buster, on what
+    /// only that brings down ([`only_buster`]), its beam to end on the
+    /// thing's own body: a call is dear, and the script that hands them out
+    /// (JetCon001) cancels once they are spent with the bunker up, so never
+    /// blind. `None` while there is none to call, or she is still far off,
+    /// or the menu is up (the strike's own steps do).
     fn nuke(&mut self, game: &mut Game, here: Vec3, dt: f32) -> Option<Intent> {
-        let Some(Goal::Blast { target, .. }) = self.goal else {
+        let Some(Goal::Blast { target, at }) = self.goal else {
             return None;
         };
-        let middle = game.scene.props.get(target)?.0.position;
+        let props = &game.scene.props;
+        let origin = props.get(target)?.0.position;
+        let nuke = game
+            .support
+            .entries()
+            .iter()
+            .position(|e| matches!(e, Entry::Stocked(s) if s.key.contains("Nuke")));
+        let body = match game.support.phase {
+            Phase::Idle => nuke.is_none(),
+            _ => self.nuke_body,
+        };
+        // The script measures the nuke's burst from the thing's own place;
+        // the buster goes by its box's middle, as the strike's steps do.
+        let middle = if body { at } else { origin };
         let flat = |a: Vec3| a.with_y(0.0).distance(middle.with_y(0.0));
         let eye = here + Vec3::Y * 1.6;
+        // Whether a beam's end is on the target's body, within `pad`.
+        let on_body = |end: Vec3, pad: f32| {
+            props
+                .touches(target, end, pad)
+                .unwrap_or_else(|| flat(end) < LASER_NEAR)
+        };
         match game.support.phase {
             Phase::Idle => {
-                let i = game
-                    .support
-                    .entries()
-                    .iter()
-                    .position(|e| matches!(e, Entry::Stocked(s) if s.key.contains("Nuke")))?;
-                if flat(here) > CALL_FROM.1
+                if self.nuke_for != Some(target) {
+                    self.nuke_for = Some(target);
+                    self.nuke_mark = None;
+                    self.nuke_spot = None;
+                    self.nuke_tried.clear();
+                }
+                let i = nuke.or_else(|| buster_for(game, target))?;
+                let what = if body { "bunker buster" } else { "nuke" };
+                // In reach by the strike's own measure too (`at`): it stops
+                // walking her there, so by the origin alone she could stand
+                // short of a call for good.
+                let off = here.with_y(0.0).distance(at.with_y(0.0));
+                if flat(here).min(off) > CALL_FROM.1
                     || self
                         .laser_called
                         .is_some_and(|t| self.clock - t < LASER_AGAIN)
@@ -5585,14 +5624,25 @@ impl Autoplay {
                     return None;
                 }
                 let physics = &game.scene.world.as_ref()?.physics;
-                let mark = nuke_mark(physics, eye, middle);
+                let bounds = props
+                    .world_box(target)
+                    .unwrap_or((middle - Vec3::splat(4.0), middle + Vec3::splat(4.0)));
+                let mark_from = |eye: Vec3| {
+                    if body {
+                        body_mark(physics, eye, bounds, &|end| on_body(end, BODY_MARK))
+                    } else {
+                        nuke_mark(physics, eye, middle)
+                    }
+                };
+                let mark = mark_from(eye);
                 if let Some(mark) = mark.filter(|_| flat(here) > NUKE_RINGS[0] - ARRIVE) {
                     eprintln!(
-                        "autoplay {:.1} s: the nuke's laser from {here:.1} onto {mark:.1}, {:.0} m from the middle",
+                        "autoplay {:.1} s: the {what}'s laser from {here:.1} onto {mark:.1}, {:.0} m from the middle",
                         self.clock,
                         flat(mark)
                     );
                     self.nuke_mark = Some(mark);
+                    self.nuke_body = body;
                     self.nuke_spot = None;
                     self.laser_off = 0.0;
                     self.laser_called = Some(self.clock);
@@ -5612,9 +5662,12 @@ impl Autoplay {
                 }
                 if self.nuke_spot.is_none() {
                     self.nuke_walked = 0.0;
-                    self.nuke_spot = nuke_spot(physics, middle, here, &self.nuke_tried);
+                    // The buster's only within her bounds, as any laser's.
+                    let fits = |s: Vec3| !body || within(&self.keep, s);
+                    self.nuke_spot =
+                        nuke_spot(physics, middle, here, &self.nuke_tried, &fits, &mark_from);
                     eprintln!(
-                        "autoplay {:.1} s: no line for the nuke's laser from {here:.1}: {} ({} given up)",
+                        "autoplay {:.1} s: no line for the {what}'s laser from {here:.1}: {} ({} given up)",
                         self.clock,
                         self.nuke_spot
                             .map_or("nowhere has one".to_owned(), |s| format!("going to {s:.1}")),
@@ -5635,6 +5688,13 @@ impl Autoplay {
                 ..
             } => {
                 let mark = self.nuke_mark?;
+                if body && held > LASER_HELD {
+                    // Its bomb has come and not felled it: let go by the
+                    // strike's own step, the next from elsewhere.
+                    self.nuke_mark = None;
+                    self.nuke_tried.push(here);
+                    return None;
+                }
                 // A hit puts it away before the lock: soon again then.
                 let locked = held >= crate::support::LASE_TIME;
                 self.laser_called = Some(
@@ -5647,7 +5707,13 @@ impl Autoplay {
                 );
                 let (world, p) = (game.scene.world.as_ref()?, game.scene.player.as_ref()?);
                 let end = Combat::aim_point(&world.physics, &game.scene.people, p, None);
-                let lands = flat(end) < NUKE_NEAR;
+                let lands = if body {
+                    // Locked, the bomb is on its way to the beam's end: held
+                    // on, and turned back to the mark if it slips.
+                    locked || on_body(end, BODY_HELD)
+                } else {
+                    flat(end) < NUKE_NEAR
+                };
                 self.laser_off = if lands { 0.0 } else { self.laser_off + dt };
                 let mut intent = Intent {
                     look: aim(p, mark, dt).0,
@@ -5658,8 +5724,9 @@ impl Autoplay {
                     // Something stands in the beam: put away, from
                     // another spot.
                     eprintln!(
-                        "autoplay {:.1} s: the nuke's laser ends at {end:.1}, {:.0} m from the middle: another spot",
+                        "autoplay {:.1} s: the {}'s laser ends at {end:.1}, {:.0} m from the middle: another spot",
                         self.clock,
+                        if body { "bunker buster" } else { "nuke" },
                         flat(end)
                     );
                     self.nuke_mark = None;
@@ -5673,6 +5740,48 @@ impl Autoplay {
             }
             _ => None,
         }
+    }
+
+    /// Swimming, on her way to call a bunker buster on what only that
+    /// brings down: on to the spot she lases it from, or, still out of the
+    /// call's reach of it ([`swims_on`]), on towards it. `None`: out of the
+    /// water here. (JetCon001 on bf71552c: the bunker across the water, she
+    /// was turned back to the shore 410 m from it each time she swam, for
+    /// 650 s.)
+    fn swim_to_call(&mut self, game: &mut Game, here: Vec3, at: Vec3, dt: f32) -> Option<Intent> {
+        let Some(Goal::Blast { target, .. }) = self.goal else {
+            return None;
+        };
+        buster_for(game, target)?;
+        if self.nuke_for == Some(target)
+            && let Some(spot) = self.nuke_spot
+        {
+            self.nuke_walked += dt;
+            if self.nuke_walked <= LASER_WALK {
+                self.landing = None;
+                return Some(self.walk(game, spot, ARRIVE - 1.0, dt));
+            }
+            self.nuke_tried.push(spot);
+            self.nuke_spot = None;
+        }
+        let flat = |a: Vec3| a.with_y(0.0).distance(at.with_y(0.0));
+        let d = flat(here);
+        let bank = self.landing.or_else(|| {
+            let world = game.scene.world.as_ref().filter(|_| d <= CALL_FROM.1)?;
+            landing(&world.physics, here, at, &self.tried)
+        });
+        if !swims_on(d, bank.map(flat)) {
+            return None;
+        }
+        self.landing = None;
+        self.blocked = 0.0;
+        // As she walks there on land, so that her way stays the same one.
+        let arrive = if d > CALL_FROM.1 {
+            CALL_FROM.1 - 15.0
+        } else {
+            ARRIVE
+        };
+        Some(self.walk(game, at, arrive, dt))
     }
 
     fn strike(&mut self, game: &mut Game, at: Vec3, dt: f32) -> Intent {
@@ -5692,6 +5801,9 @@ impl Autoplay {
         let here = p.character.position;
         // Out of the water first: swimming, the support menu is no use.
         let swimming = p.swimming();
+        if swimming && let Some(intent) = self.swim_to_call(game, here, at, dt) {
+            return intent;
+        }
         if strike_step(false, swimming) == StrikeStep::OutOfWater
             && let Some(intent) = self.out_of_water(game, here, at, swimming, dt)
         {
@@ -5733,7 +5845,14 @@ impl Autoplay {
             .is_some_and(|t| self.clock - t < STOCK_CALL_WAIT);
         let inbound = support.inbound().is_some();
         let has_line = strike_line(&support.entries()).is_some();
-        let far = call_reach(&support.entries());
+        // A bunker buster's own steps ([`Self::nuke`]) go by the call's reach.
+        let buster = matches!(self.goal, Some(Goal::Blast { target, .. })
+            if buster_for(game, target).is_some());
+        let far = if buster {
+            CALL_FROM.1
+        } else {
+            call_reach(&support.entries())
+        };
         let waiting = support.phase == Phase::Idle && (inbound || calling || !has_line);
         if waiting || support.phase == Phase::Idle {
             if d < CALL_FROM.0 {
@@ -5765,9 +5884,15 @@ impl Autoplay {
         let mut intent = Intent::default();
         match support.phase {
             Phase::Idle => {
-                // A bunker buster she holds goes on what only one brings
-                // down (JetCon001's bunker: the contract hands her three,
-                // `Munitions.PickupMunitions`); else the menu's line stands.
+                // What only a bunker buster brings down (JetCon001's
+                // bunker) is [`Self::nuke`]'s to call, never from here.
+                if buster {
+                    return intent;
+                }
+                // On other targets a bunker buster she holds goes first,
+                // but only with a strike of [`strike_line`]'s in the menu as
+                // well: with a buster alone she waits above. Else the menu's
+                // line stands.
                 // Its laser has to reach the target: from where nothing
                 // stands between (round 19 marked a wall 40 m short and
                 // spent all three), and not again while one is under way.
@@ -7337,10 +7462,107 @@ fn nuke_mark(physics: &Physics, eye: Vec3, middle: Vec3) -> Option<Vec3> {
     best
 }
 
-/// The spot nearest `from` on [`NUKE_RINGS`] round `middle` with a
-/// [`nuke_mark`], on flat dry ground (her own level first), not near one
-/// `tried`.
-fn nuke_spot(physics: &Physics, middle: Vec3, from: Vec3, tried: &[Vec3]) -> Option<Vec3> {
+/// Where a laser from `eye` can end on the body of what fills `bounds` (its
+/// box in the world), nearest its middle across the ground: the first thing
+/// the beam meets is `on` it.
+fn body_mark(
+    physics: &Physics,
+    eye: Vec3,
+    (lo, hi): (Vec3, Vec3),
+    on: &dyn Fn(Vec3) -> bool,
+) -> Option<Vec3> {
+    let middle = (lo + hi) / 2.0;
+    let half = (hi - lo) / 2.0;
+    let flat = |a: Vec3| a.with_y(0.0).distance(middle.with_y(0.0));
+    let side = (middle - eye)
+        .with_y(0.0)
+        .normalize_or(Vec3::X)
+        .cross(Vec3::Y);
+    // The box's half width as seen from there.
+    let wide = side.x.abs() * half.x + side.z.abs() * half.z;
+    let mut best: Option<Vec3> = None;
+    for up in [0.0, 0.4, -0.4, 0.8, -0.8] {
+        for across in [0.0, 0.3, -0.3, 0.6, -0.6] {
+            let to = middle + Vec3::Y * (half.y * up) + side * (wide * across);
+            let dir = (to - eye).normalize_or_zero();
+            let Some((d, _)) = physics.cast_ray(eye, dir, to.distance(eye) + half.length()) else {
+                continue;
+            };
+            let end = eye + dir * d;
+            if on(end) && best.is_none_or(|b| flat(end) < flat(b)) {
+                best = Some(end);
+            }
+        }
+    }
+    best
+}
+
+/// The menu's line with a bunker buster on it, if she holds one and it is
+/// what `target` needs ([`only_buster`]).
+fn buster_for(game: &Game, target: u32) -> Option<usize> {
+    let world = game.scene.world.as_ref()?;
+    let template = game.scene.props.get(target)?.0.template;
+    if !only_buster(&world.index.template_db, template) {
+        return None;
+    }
+    let entries = game.support.entries();
+    entries
+        .iter()
+        .position(|e| matches!(e, Entry::Stocked(s) if s.key == "bunkerbuster"))
+}
+
+/// Whether only a bunker buster wears `template`'s things down: it has
+/// health to lose, and its damage row takes the `BunkerBuster` kind and
+/// none of what her weapons and the other strikes do. Recovered data:
+/// JetCon001's bunker is of the row `Bunker`, which takes that kind alone;
+/// the row `Building` takes others too (docs/fidelity/damage.md).
+fn only_buster(db: &Templates, template: u32) -> bool {
+    const OTHERS: [&str; 10] = [
+        "Bullet",
+        "BulletLarge",
+        "BulletAM",
+        "Rocket",
+        "RocketLarge",
+        "Explosion",
+        "ExplosionLarge",
+        "Airstrike",
+        "Car",
+        "Tank",
+    ];
+    let (Some(d), Some(&row), Some(table)) = (
+        db.durability.get(&template),
+        db.modifiers.get(&template),
+        db.damage.as_ref(),
+    ) else {
+        return false;
+    };
+    let takes = |kind: &str| {
+        table
+            .scale(row, m2_assets::name_hash(kind))
+            .is_some_and(|s| s > 0.0)
+    };
+    !d.invincible && d.health > 0.0 && takes("BunkerBuster") && !OTHERS.iter().any(|k| takes(k))
+}
+
+/// Whether she swims on, `d` metres (flat) from what she is to call a
+/// bunker buster on, the bank she could get out at `bank` metres from it
+/// (`None`: none by her): getting out only helps where the call reaches
+/// from ([`CALL_FROM`]).
+fn swims_on(d: f32, bank: Option<f32>) -> bool {
+    d > CALL_FROM.1 || bank.is_none_or(|b| b > CALL_FROM.1)
+}
+
+/// The spot nearest `from` on [`NUKE_RINGS`] round `middle` that `fits` and
+/// has a `mark` for the beam from her eyes there, on flat dry ground (her
+/// own level first), not near one `tried`.
+fn nuke_spot(
+    physics: &Physics,
+    middle: Vec3,
+    from: Vec3,
+    tried: &[Vec3],
+    fits: &dyn Fn(Vec3) -> bool,
+    mark: &dyn Fn(Vec3) -> Option<Vec3>,
+) -> Option<Vec3> {
     let mut best: Option<(f32, Vec3)> = None;
     for r in NUKE_RINGS {
         for k in 0..36 {
@@ -7361,7 +7583,8 @@ fn nuke_spot(physics: &Physics, middle: Vec3, from: Vec3, tried: &[Vec3]) -> Opt
             let climb = (spot.y - from.y).abs();
             let cost = from.distance(spot) + if climb > VANTAGE_CLIMB { 100.0 } else { 0.0 };
             if best.is_none_or(|(c, _)| cost < c)
-                && nuke_mark(physics, spot + Vec3::Y * 1.6, middle).is_some()
+                && fits(spot)
+                && mark(spot + Vec3::Y * 1.6).is_some()
             {
                 best = Some((cost, spot));
             }
@@ -10321,8 +10544,231 @@ mod tests {
         assert_eq!(nuke_mark(&p, v(0.0, 1.6, 60.0), Vec3::ZERO), None);
         let mark = nuke_mark(&p, v(0.0, 1.6, -60.0), Vec3::ZERO).expect("the open side");
         assert!(mark.with_y(0.0).length() < NUKE_NEAR, "{mark}");
-        let spot = nuke_spot(&p, Vec3::ZERO, v(0.0, 0.0, 60.0), &[]).expect("round the wall");
+        let spot = nuke_spot(&p, Vec3::ZERO, v(0.0, 0.0, 60.0), &[], &|_| true, &|eye| {
+            nuke_mark(&p, eye, Vec3::ZERO)
+        })
+        .expect("round the wall");
         assert!(spot.z < 30.0 && spot.with_y(0.0).length() > 50.0, "{spot}");
+    }
+
+    const BUNKER: u32 = 0xb0;
+    /// Where it stands: a metre over the water.
+    const BUNKER_AT: Vec3 = Vec3::new(0.0, WATERLINE + 1.0, 0.0);
+
+    /// A bunker of `row` 24 m wide, 6 m high and 40 m deep on flat
+    /// ground, a bunker buster in stock, and her `off` metres from its middle
+    /// (+z), turned to it.
+    fn bunker_game(row: &str, off: f32) -> (Game, Autoplay) {
+        bunker_game_with(row, off, 0.0)
+    }
+
+    /// [`bunker_game`], the model's origin `origin` metres (z) from its
+    /// box's middle.
+    fn bunker_game_with(row: &str, off: f32, origin: f32) -> (Game, Autoplay) {
+        use m2_engine::CollisionShape;
+        let hash = m2_assets::name_hash;
+        let mut index = m2_engine::WorldIndex::default();
+        let db = &mut index.template_db;
+        let kinds = ["ExplosionLarge", "BunkerBuster"].map(hash).to_vec();
+        db.damage = Some(m2_engine::tuning::DamageTable::from_cells(
+            vec![hash("Building"), hash("Bunker")],
+            kinds,
+            vec![1.5, 10.0, 0.0, 1.0],
+        ));
+        db.modifiers.insert(1, hash(row));
+        db.durability.insert(
+            1,
+            m2_engine::durability::Durability {
+                health: 100.0,
+                invincible: false,
+                collapse: None,
+                burn: None,
+            },
+        );
+        let mut world = m2_engine::World::by_hand(index).unwrap();
+        let mut put = |key, half: Vec3, at: Vec3| {
+            let shape = CollisionShape::cuboid(half);
+            world
+                .physics
+                .add_static(key, &shape, BUNKER_AT + at, Quat::IDENTITY);
+        };
+        let (half, middle) = (Vec3::new(12.0, 3.0, 20.0), Vec3::Y * 3.0);
+        put(
+            StaticKey::Cell(1),
+            Vec3::new(900.0, 5.0, 900.0),
+            Vec3::Y * -5.0,
+        );
+        put(StaticKey::Entity(BUNKER), half, middle);
+        world.physics.step(1.0 / 60.0);
+        let mut backend = m2_render::NullBackend::new();
+        let scene = crate::scene::Scene::new(&mut backend).unwrap();
+        let mut game = Game::new(
+            scene,
+            crate::camera::FlyCamera::looking_at(Vec3::ZERO, Vec3::Z),
+        );
+        game.scene.world = Some(world);
+        let origin = Vec3::Z * origin;
+        let bounds = (middle - half - origin, middle + half - origin);
+        game.scene
+            .props
+            .show_box_for_test(BUNKER, BUNKER_AT + origin, 1, bounds);
+        game.scene.props.sturdy.insert(BUNKER);
+        let mut p = Player::new(0.0, off, std::f32::consts::PI, None);
+        p.character.position.y = BUNKER_AT.y;
+        p.landed = true;
+        game.scene.player = Some(p);
+        game.on_foot = true;
+        game.support.set_stock(vec![crate::support::Stocked {
+            key: "bunkerbuster".into(),
+            name: "Bunker Buster".into(),
+            method: "Laser".into(),
+            count: 1,
+            ..Default::default()
+        }]);
+        let auto = Autoplay {
+            goal: Some(Goal::Blast {
+                target: BUNKER,
+                at: BUNKER_AT,
+            }),
+            ..Autoplay::default()
+        };
+        (game, auto)
+    }
+
+    fn swim(game: &mut Game) {
+        game.scene.player.as_mut().unwrap().swim = Some(crate::player::Swim {
+            since: 5.0,
+            stand: 1.8,
+        });
+    }
+
+    /// JetCon001 on bf71552c: its bunker across the water, she was turned
+    /// back to the shore 410 m from it for 650 s, her buster never called.
+    #[test]
+    fn with_a_bunker_across_the_water_she_swims_on() {
+        let far = 410.0;
+        let (mut game, mut auto) = bunker_game("Bunker", far);
+        swim(&mut game);
+        auto.strike(&mut game, BUNKER_AT, 1.0 / 60.0);
+        assert_eq!(auto.landing, None, "turned back to the shore");
+        // On what other strikes bring down too, as before.
+        let (mut game, mut auto) = bunker_game("Building", far);
+        swim(&mut game);
+        auto.strike(&mut game, BUNKER_AT, 1.0 / 60.0);
+        assert!(auto.landing.is_some());
+        // In the call's reach she gets out, at a bank that is in it too.
+        let (mut game, mut auto) = bunker_game("Bunker", 70.0);
+        swim(&mut game);
+        auto.strike(&mut game, BUNKER_AT, 1.0 / 60.0);
+        assert!(auto.landing.is_some());
+        assert!(swims_on(CALL_FROM.1 + 1.0, Some(10.0)));
+        assert!(swims_on(80.0, Some(CALL_FROM.1 + 1.0)) && swims_on(80.0, None));
+        assert!(!swims_on(80.0, Some(70.0)));
+    }
+
+    /// The beam ends on the bunker's front, 20 m from its middle, and the
+    /// buster is called there; with a wall between, she goes to where it can.
+    #[test]
+    fn a_bunker_buster_is_lased_onto_the_bunkers_own_body() {
+        use m2_engine::CollisionShape;
+        let (mut game, mut auto) = bunker_game("Bunker", 70.0);
+        let intent = auto.strike(&mut game, BUNKER_AT, 1.0 / 60.0);
+        assert!(intent.trigger.support, "not called");
+        let mark = auto.nuke_mark.expect("a mark on it");
+        assert!(
+            (mark.z - 20.0).abs() < 0.1 && mark.y < BUNKER_AT.y + 6.1,
+            "{mark}"
+        );
+
+        // The laser out, but aimed elsewhere: no fire, and put away before
+        // the lock, nothing spent.
+        game.support.phase = Phase::Designating {
+            aim: Aim::Laser,
+            at: Vec2::ZERO,
+            open: 0.0,
+            held: 0.0,
+        };
+        let p = game.scene.player.as_mut().unwrap();
+        p.yaw = 0.0;
+        let mut away = false;
+        for _ in 0..240 {
+            let intent = auto.strike(&mut game, BUNKER_AT, 1.0 / 60.0);
+            assert!(!intent.trigger.fire, "fired blind");
+            away |= intent.trigger.support;
+            if away {
+                break;
+            }
+        }
+        assert!(away && auto.nuke_mark.is_none());
+
+        // A wall before her: nothing called, on to another spot.
+        let (mut game, mut auto) = bunker_game("Bunker", 70.0);
+        let world = game.scene.world.as_mut().unwrap();
+        let wall = CollisionShape::cuboid(Vec3::new(20.0, 20.0, 0.5));
+        let at = BUNKER_AT + Vec3::new(0.0, 20.0, 60.0);
+        (world.physics).add_static(StaticKey::Cell(2), &wall, at, Quat::IDENTITY);
+        world.physics.step(1.0 / 60.0);
+        let intent = auto.strike(&mut game, BUNKER_AT, 1.0 / 60.0);
+        assert!(!intent.trigger.support && auto.nuke_mark.is_none());
+        let spot = auto.nuke_spot.expect("a spot with a line");
+        let d = spot.with_y(0.0).length();
+        assert!(d > CALL_FROM.0 - 1.0 && d < CALL_FROM.1, "{spot}");
+    }
+
+    /// The strike's steps stop walking her in 90 m from the box's middle: with
+    /// the origin farther off she stood there for good, no call made.
+    #[test]
+    fn in_reach_of_a_bunkers_middle_she_never_just_stands() {
+        for origin in [-15.0, -3.0, 0.0, 3.0, 15.0] {
+            for off in [40.0, 60.0, 75.0, 89.0, 89.9, 91.0, 120.0] {
+                let (mut game, mut auto) = bunker_game_with("Bunker", off, origin);
+                let intent = auto.strike(&mut game, BUNKER_AT, 1.0 / 60.0);
+                assert!(
+                    intent.trigger.support || intent.movement != Vec2::ZERO,
+                    "stands {off} m off, the origin at {origin}"
+                );
+            }
+        }
+        // The contract's nuke, whose burst is measured from the origin.
+        let (mut game, mut auto) = bunker_game_with("Bunker", 89.0, -3.0);
+        game.support.set_stock(vec![crate::support::Stocked {
+            key: "PmcCon004_Nuke".into(),
+            count: 1,
+            ..Default::default()
+        }]);
+        let intent = auto.strike(&mut game, BUNKER_AT, 1.0 / 60.0);
+        assert!(intent.trigger.support || intent.movement != Vec2::ZERO);
+    }
+
+    /// Locked, the last one is spent and off her menu: the laser is still
+    /// held on, and let go once its bomb has had its time, no call at once.
+    #[test]
+    fn a_locked_bunker_buster_is_held_on_to_its_bomb() {
+        let (mut game, mut auto) = bunker_game("Bunker", 70.0);
+        auto.strike(&mut game, BUNKER_AT, 1.0 / 60.0);
+        game.support.set_stock(Vec::new());
+        let lase = |held: f32| Phase::Designating {
+            aim: Aim::Laser,
+            at: Vec2::ZERO,
+            open: 5.0,
+            held,
+        };
+        game.support.phase = lase(5.0);
+        let intent = auto.strike(&mut game, BUNKER_AT, 1.0 / 60.0);
+        assert!(intent.trigger.fire && !intent.trigger.support);
+        game.support.phase = lase(LASER_HELD + 1.0);
+        let intent = auto.strike(&mut game, BUNKER_AT, 1.0 / 60.0);
+        assert!(!intent.trigger.fire && !intent.trigger.support);
+        // More in stock: not called again while it may yet land.
+        let (other, _) = bunker_game("Bunker", 70.0);
+        let stock = other.support.entries().into_iter().find_map(|e| match e {
+            Entry::Stocked(s) => Some(s.clone()),
+            Entry::Own(_) => None,
+        });
+        game.support.set_stock(stock.into_iter().collect());
+        game.support.phase = Phase::Idle;
+        let intent = auto.strike(&mut game, BUNKER_AT, 1.0 / 60.0);
+        assert!(!intent.trigger.support, "called again at once");
     }
 
     // Stalled at one spot again and again, she backs out the other way
