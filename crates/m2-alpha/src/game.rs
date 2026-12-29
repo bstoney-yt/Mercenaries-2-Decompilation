@@ -4320,6 +4320,10 @@ impl Game {
                 .map(|b| (b.radius, b.damage, b.min_damage))
                 .collect();
             let details: Vec<u32> = infos.iter().map(|b| b.detail).collect();
+            // Each one's own `DamageKey` (0x82291440).
+            let explosions = &world.index.template_db.explosions;
+            let kind = |id: &u32| explosions.get(id).map(|e| e.kind).filter(|&k| k != 0);
+            let kinds: Vec<Option<u32>> = ids.iter().map(kind).collect();
             // The strongest push of those going off together
             // ([`crate::destruct::together`]).
             let push = infos
@@ -4347,14 +4351,25 @@ impl Game {
                     radius,
                     damage,
                     least,
-                    (ids.first().copied(), details.first().copied(), push),
+                    (
+                        ids.first().copied(),
+                        kinds[0],
+                        details.first().copied(),
+                        push,
+                    ),
                 );
             }
-            for ((&(radius, damage, least), &id), &detail) in
-                blasts.iter().zip(&ids).zip(&details).skip(1)
+            for (((&(radius, damage, least), &id), &kind), &detail) in
+                blasts.iter().zip(&ids).zip(&kinds).zip(&details).skip(1)
             {
-                self.combat
-                    .harm_at(&mut field, at, radius, damage, least, (id, Some(detail)));
+                self.combat.harm_at(
+                    &mut field,
+                    at,
+                    radius,
+                    damage,
+                    least,
+                    (id, kind, Some(detail)),
+                );
             }
             lap.mark("strike: harm");
             scene
@@ -12213,6 +12228,79 @@ mod tests {
             + strike.damage_at(0.0) * building(strike.key.unwrap());
         assert_eq!(hit, 900.0);
         assert_eq!((4000.0 / hit).ceil(), 5.0);
+    }
+
+    /// A strike's blast and its frag each hurt a tank by its row's cell
+    /// for that explosion's own `DamageKey` (0x82291440, 0x82291640), not
+    /// all as an `Explosion` and a `BulletLarge`: a `MediumArmor` takes 1
+    /// of `ExplosionLarge`, 0.06 of `Explosion` and nothing of
+    /// `BulletLarge`.
+    #[test]
+    fn a_strikes_blasts_hurt_a_tank_by_their_own_keys() {
+        use m2_assets::name_hash as key;
+        use m2_engine::ordnance::BlastInfo;
+        let (bomb, frag) = (0x8000_0001, 0x8000_0002);
+        let taken = |bomb_kind: &str, frag_kind: &str| {
+            let mut backend = m2_render::NullBackend::new();
+            let scene = Scene::new(&mut backend).unwrap();
+            let mut game = Game::new(scene, FlyCamera::looking_at(Vec3::ZERO, Vec3::Z));
+            game.scene.player = Some(crate::player::Player::new(500.0, 0.0, 0.0, None));
+            game.combat.damage_table = Some(m2_engine::tuning::DamageTable::from_cells(
+                vec![key("MediumArmor")],
+                vec![key("Explosion"), key("ExplosionLarge"), key("BulletLarge")],
+                vec![0.06, 1.0, 0.0],
+            ));
+            let mut index = m2_engine::WorldIndex::default();
+            let db = &mut index.template_db;
+            db.names.insert(bomb, "Bomb".to_owned());
+            for (id, kind, links) in [(bomb, bomb_kind, vec![frag]), (frag, frag_kind, vec![])] {
+                let e = Explosion {
+                    radius: 20.0,
+                    damage: 100.0,
+                    least: 100.0,
+                    force: 0.0,
+                    kind: key(kind),
+                };
+                db.explosions.insert(id, e);
+                let info = BlastInfo {
+                    radius: e.radius,
+                    damage: e.damage,
+                    min_damage: e.least,
+                    links,
+                    ..BlastInfo::default()
+                };
+                db.ordnance.blasts.insert(id, info);
+            }
+            let mut world = m2_engine::World::by_hand(index).unwrap();
+            let spec = crate::npc::tests::tank(m2_engine::tuning::VehicleTuning {
+                health: Some(1000.0),
+                key: Some(key("MediumArmor")),
+                ..Default::default()
+            });
+            let id = (world.physics).add_vehicle(&spec, Vec3::new(8.0, 0.1, 0.0), 0.0);
+            world.physics.step(1.0 / 60.0);
+            (game.scene.vehicles).push(crate::traffic::tests::parked(spec, id, 2));
+            game.scene.strikes.start(
+                &m2_game::api::Command::Ordnance {
+                    guid: 9,
+                    what: "Bomb".into(),
+                    at: [0.0, 2.0, 0.0],
+                    launch: m2_game::airstrike::Launch::Velocity([0.0, -1.0, 0.0]),
+                    fuse: m2_game::airstrike::Fuse::Distance(0.01),
+                    target: None,
+                    owner: None,
+                },
+                &world.index.template_db,
+            );
+            game.scene.world = Some(world);
+            game.strike_impacts(0.1);
+            assert_eq!(game.scene.strikes.went_off, 1);
+            game.scene.vehicles[0].damage
+        };
+        let near = |a: f32, b: f32| assert!((a - b).abs() < 0.01, "{a}, not {b}");
+        near(taken("ExplosionLarge", "BulletLarge"), 100.0);
+        near(taken("Explosion", "ExplosionLarge"), 106.0);
+        near(taken("BulletLarge", "Explosion"), 6.0);
     }
 
     // ChiCon001's apartment block (2000 health, a 64 m long box): a bunker
