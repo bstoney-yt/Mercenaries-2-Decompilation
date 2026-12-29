@@ -9269,6 +9269,25 @@ impl Physics {
         Some(2.0 * q.y.atan2(q.w))
     }
 
+    /// How far a vehicle's turret and gun on bodies of their own are off
+    /// their hinges, the further of the two, metres; `None` for one without
+    /// (for the checks).
+    pub fn hinges_off(&self, id: VehicleId) -> Option<f32> {
+        let v = self.vehicles.get(id.0).and_then(Option::as_ref)?;
+        let h = v.hinge.as_ref()?;
+        let w = &self.world;
+        let gun = h.gun.as_ref().map(|g| (h.body, g.body));
+        let pairs = std::iter::once((v.controller.chassis, h.body)).chain(gun);
+        pairs
+            .flat_map(|(a, b)| w.impulse_joints.joints_between(a, b))
+            .filter_map(|(_, j)| {
+                let on = |h, at| Some(vec3(w.bodies.get(h)?.position().transform_point(at)));
+                let first = on(j.body1(), j.data.local_anchor1())?;
+                Some(first.distance(on(j.body2(), j.data.local_anchor2())?))
+            })
+            .reduce(f32::max)
+    }
+
     /// An AI pilot's stick messages for a helicopter
     /// ([`crate::heli_pilot::PilotStick`], the 360's lift, yaw, ahead and
     /// sideways), as its pad's would be.
@@ -10565,22 +10584,40 @@ impl Physics {
         }
     }
 
-    /// Turns an overturned vehicle upright where it is.
+    /// Turns an overturned vehicle upright where it is: its hull, and its
+    /// turret and gun as they stand on it. Invented: how the original rights
+    /// one was not found.
+    ///
+    /// Inferred: that its turret and gun come along. From the 360 code, a
+    /// tank's transform set (0x82181D78, its physics actor's +0x84) takes
+    /// each of its other bodies by what its main one was moved, but nothing
+    /// was found that rights a vehicle by it. Before, they stayed 1.5 m under
+    /// its hull as they lay, and their joints threw it about.
     pub fn right_vehicle(&mut self, id: VehicleId) {
         let Some(v) = self.vehicles.get(id.0).and_then(Option::as_ref) else {
             return;
         };
-        if let Some(body) = self.world.bodies.get_mut(v.controller.chassis) {
-            let p = *body.position();
-            let forward = p.rotation * r::Vector::Z;
-            let yaw = forward.x.atan2(forward.z);
-            let t = p.translation + r::Vector::Y * 1.5;
-            body.set_position(
-                r::Pose::from_parts(t, r::Rotation::from_rotation_y(yaw)),
-                true,
-            );
-            body.set_linvel(r::Vector::ZERO, true);
-            body.set_angvel(r::Vector::ZERO, true);
+        let chassis = v.controller.chassis;
+        let hinge = v.hinge.as_ref();
+        let parts = std::iter::once(chassis)
+            .chain(hinge.map(|h| h.body))
+            .chain(hinge.and_then(|h| h.gun.as_ref()).map(|g| g.body));
+        let Some(was) = self.world.bodies.get(chassis).map(|b| *b.position()) else {
+            return;
+        };
+        let forward = was.rotation * r::Vector::Z;
+        let yaw = forward.x.atan2(forward.z);
+        let to = r::Pose::from_parts(
+            was.translation + r::Vector::Y * 1.5,
+            r::Rotation::from_rotation_y(yaw),
+        );
+        for h in parts {
+            if let Some(body) = self.world.bodies.get_mut(h) {
+                let on_hull = was.inv_mul(body.position());
+                body.set_position(to * on_hull, true);
+                body.set_linvel(r::Vector::ZERO, true);
+                body.set_angvel(r::Vector::ZERO, true);
+            }
         }
     }
 
@@ -13234,6 +13271,8 @@ mod delivery_tests;
 mod head_on_tests;
 #[cfg(test)]
 mod heli_path_tests;
+#[cfg(test)]
+mod righting_tests;
 
 #[cfg(test)]
 mod tests {
