@@ -177,6 +177,11 @@
 //! sampling. 4,222 clips name only nodes of one model. No bytes from the
 //! archives or the executable are committed.
 
+use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
+
 use m2_math::{RawMatrix44, RawQuat, RawVec3};
 
 use crate::bytes::{OutOfBounds, Reader};
@@ -349,6 +354,12 @@ impl Transform {
         },
     };
 
+    /// Its values' bits, to tell it from any other.
+    fn bits(&self) -> [u32; DOFS] {
+        let (t, r, s) = (self.translation, self.rotation, self.scale);
+        [t.x, t.y, t.z, r.x, r.y, r.z, r.w, s.x, s.y, s.z].map(f32::to_bits)
+    }
+
     fn from_values(v: &[f32; DOFS]) -> Self {
         Self {
             translation: RawVec3 {
@@ -420,7 +431,9 @@ pub struct ClipHeader {
     pub unk_0x14: [u32; 4],
 }
 
-/// A decoded skeletal clip.
+/// A skeletal clip. A wavelet or delta clip's keys stay packed as the asset
+/// stores them and are unpacked as it is sampled ([`Keys`]). Clones share
+/// them, and so do clips parsed from the same asset more than once.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Clip {
     pub header: ClipHeader,
@@ -432,16 +445,264 @@ pub struct Clip {
     /// Identifies the track list; how it is derived is unknown.
     pub layout_signature: u32,
     pub events: Vec<Event>,
-    /// `frame_count * track_count` transforms, frame-major.
-    transforms: Vec<Transform>,
+    keys: Arc<Keys>,
+}
+
+/// A clip's keys: a wavelet or delta clip's buffer as its asset has it, an
+/// interleaved clip's as transforms (its asset's 48 bytes a track and frame
+/// without the padding, 40).
+///
+/// From the 360 code: `ResRegAnimation_Load` (0x8240E730) copies the clip
+/// object with its buffer out of the packfile, whichever the encoding, and
+/// keeps that copy (+0x1C, +0x20) until `ResRegAnimation_Unload`
+/// (0x8240EDE0). A clip player asks the clip for the pose at its time each
+/// time it is evaluated (`AnimPose_RemapTracks` 0x8280EDA8), and the
+/// wavelet clips' sampler (0x828B02F8) unpacks the block that time is in,
+/// or finds it in a cache of unpacked blocks (0x828B0098), as here in
+/// [`Unpacked`].
+#[derive(Debug)]
+pub struct Keys {
+    stored: Stored,
+    /// Tells its blocks from other clips' in [`Unpacked`].
+    id: u64,
+}
+
+impl PartialEq for Keys {
+    fn eq(&self, other: &Self) -> bool {
+        self.stored == other.stored
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum Stored {
+    /// An interleaved clip's: `frame_count * track_count` transforms,
+    /// frame-major.
+    Frames(Vec<Transform>),
+    /// A wavelet or delta clip's.
+    Packed(Packed),
+}
+
+impl Keys {
+    fn new(stored: Stored) -> Arc<Self> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        Arc::new(Self {
+            stored,
+            id: NEXT.fetch_add(1, Relaxed),
+        })
+    }
+
+    /// The keys just read, or the same ones if a clip in use has them: each
+    /// hero's rig, a co-op partner's and the people's read the same clips.
+    /// Packed keys are checked unless they are known.
+    fn shared(stored: Stored) -> Result<Arc<Self>, AnimationError> {
+        static KNOWN: Mutex<Known> = Mutex::new(Known::new());
+        // A panic elsewhere leaves it as good as it was.
+        let known = || KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+        let hash = stored.content_hash();
+        if let Some(keys) = known().find(hash, &stored) {
+            return Ok(keys);
+        }
+        if let Stored::Packed(p) = &stored {
+            p.check()?;
+        }
+        let mut known = known();
+        // Another thread may have read them meanwhile.
+        if let Some(keys) = known.find(hash, &stored) {
+            return Ok(keys);
+        }
+        let keys = Self::new(stored);
+        known.add(hash, &keys);
+        Ok(keys)
+    }
+
+    /// About how many bytes of heap they take, for the memory log.
+    pub fn heap_bytes(&self) -> usize {
+        size_of::<Self>()
+            + match &self.stored {
+                Stored::Frames(all) => all.capacity() * size_of::<Transform>(),
+                Stored::Packed(p) => p.buffer.len(),
+            }
+    }
+
+    /// Gives `each` the transforms of `frame` for all `tracks`.
+    fn with_frame<T>(
+        &self,
+        frame: u32,
+        tracks: usize,
+        each: impl FnOnce(&[Transform]) -> T,
+    ) -> Option<T> {
+        let row = |all: &[Transform], frame: u32| {
+            let start = (frame as usize).checked_mul(tracks)?;
+            all.get(start..start.checked_add(tracks)?).map(each)
+        };
+        match &self.stored {
+            Stored::Frames(all) => row(all, frame),
+            Stored::Packed(p) if frame < p.frames => {
+                let block = unpacked().block(self.id, frame / p.block_len);
+                let block = block.unwrap_or_else(|| {
+                    // Unpacked with the store open to other threads.
+                    let b = frame / p.block_len;
+                    let poses = p.poses(b);
+                    unpacked().keep(self.id, b, &poses);
+                    poses
+                });
+                row(&block, frame % p.block_len)
+            }
+            Stored::Packed(_) => None,
+        }
+    }
+}
+
+impl Stored {
+    fn content_hash(&self) -> u64 {
+        let mut h = DefaultHasher::new();
+        match self {
+            Self::Frames(all) => all.iter().for_each(|t| t.bits().hash(&mut h)),
+            Self::Packed(p) => p.hash(&mut h),
+        }
+        h.finish()
+    }
+
+    /// Whether they are the same to the bit.
+    fn same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Frames(a), Self::Frames(b)) => {
+                a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.bits() == b.bits())
+            }
+            (Self::Packed(a), Self::Packed(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
+/// The keys of the clips in use, by a hash of what they hold. It keeps none
+/// of them itself.
+struct Known {
+    keys: Option<HashMap<u64, Weak<Keys>>>,
+    /// How many entries it may have before those gone are cleared out.
+    room: usize,
+}
+
+impl Known {
+    const ROOM: usize = 1024;
+
+    const fn new() -> Self {
+        Self {
+            keys: None,
+            room: Self::ROOM,
+        }
+    }
+
+    fn find(&self, hash: u64, stored: &Stored) -> Option<Arc<Keys>> {
+        let keys = self.keys.as_ref()?.get(&hash)?.upgrade()?;
+        keys.stored.same(stored).then_some(keys)
+    }
+
+    fn add(&mut self, hash: u64, keys: &Arc<Keys>) {
+        let all = self.keys.get_or_insert_default();
+        if all.len() >= self.room {
+            all.retain(|_, k| k.strong_count() > 0);
+            self.room = (2 * all.len()).max(Self::ROOM);
+        }
+        all.insert(hash, Arc::downgrade(keys));
+    }
+}
+
+/// The most bytes of unpacked blocks kept, for all clips together. A block
+/// of a person's clip is 8 frames of some 60 tracks, 19 KB: room for over
+/// 800, where each clip playing needs one or two.
+///
+/// From the 360 code: `AnimSys_Init` (0x82429BF0) makes its cache with room
+/// for 75 blocks, 269 KB in all. **Invented**: this size, larger so that a
+/// crowd's blocks are not unpacked again each frame.
+pub const UNPACKED_MOST: usize = 16 << 20;
+
+/// A block's transforms, frame-major.
+type Poses = Arc<[Transform]>;
+
+/// Blocks of packed clips as unpacked for the last poses asked for, the
+/// longest unused let go first (the port's own order: the 360's was not
+/// traced).
+#[derive(Debug, Default)]
+struct Unpacked {
+    /// By clip and block: when last used, and its transforms.
+    blocks: HashMap<(u64, u32), (u64, Poses)>,
+    bytes: usize,
+    clock: u64,
+}
+
+static UNPACKED: Mutex<Option<Unpacked>> = Mutex::new(None);
+
+/// [`UNPACKED`], locked.
+struct Locked(MutexGuard<'static, Option<Unpacked>>);
+
+fn unpacked() -> Locked {
+    // A panic elsewhere leaves it as good as it was: it is only a store.
+    Locked(UNPACKED.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+impl Locked {
+    fn block(mut self, clip: u64, block: u32) -> Option<Poses> {
+        self.0.get_or_insert_default().block(clip, block)
+    }
+
+    fn keep(mut self, clip: u64, block: u32, poses: &Poses) {
+        let store = self.0.get_or_insert_default();
+        store.keep(clip, block, poses, UNPACKED_MOST);
+    }
+}
+
+impl Unpacked {
+    fn block(&mut self, clip: u64, block: u32) -> Option<Poses> {
+        self.clock += 1;
+        let (used, poses) = self.blocks.get_mut(&(clip, block))?;
+        *used = self.clock;
+        Some(poses.clone())
+    }
+
+    /// Keeps `poses`, letting others go until at most `most` bytes stay.
+    fn keep(&mut self, clip: u64, block: u32, poses: &Poses, most: usize) {
+        let bytes = size_of_val(&**poses);
+        if bytes > most {
+            return;
+        }
+        self.drop_block((clip, block));
+        while self.bytes + bytes > most {
+            let oldest = self.blocks.iter().min_by_key(|(_, (used, _))| *used);
+            let Some(oldest) = oldest.map(|(&k, _)| k) else {
+                break;
+            };
+            self.drop_block(oldest);
+        }
+        self.bytes += bytes;
+        self.blocks
+            .insert((clip, block), (self.clock, poses.clone()));
+    }
+
+    fn drop_block(&mut self, key: (u64, u32)) {
+        if let Some((_, gone)) = self.blocks.remove(&key) {
+            self.bytes -= size_of_val(&*gone);
+        }
+    }
+}
+
+/// How many blocks of clips are kept unpacked, and their bytes (at most
+/// [`UNPACKED_MOST`]), for the memory log.
+pub fn unpacked_held() -> (usize, usize) {
+    let store = unpacked();
+    (store.0.as_ref()).map_or((0, 0), |s| (s.blocks.len(), s.bytes))
 }
 
 impl Clip {
-    /// About how many bytes of heap it takes, for the memory log.
+    /// Its keys, which its clones share.
+    pub fn keys(&self) -> &Arc<Keys> {
+        &self.keys
+    }
+
+    /// About how many bytes of heap it takes beside its [`keys`](Self::keys),
+    /// for the memory log.
     pub fn heap_bytes(&self) -> usize {
-        self.transforms.capacity() * size_of::<Transform>()
-            + self.track_nodes.capacity() * 4
-            + self.events.capacity() * size_of::<Event>()
+        self.track_nodes.capacity() * 4 + self.events.capacity() * size_of::<Event>()
     }
 
     /// A clip made of `frames`, each a transform for every node of
@@ -459,11 +720,12 @@ impl Clip {
             root_track: None,
             layout_signature: 0,
             events: Vec::new(),
-            transforms: frames.concat(),
+            keys: Keys::new(Stored::Frames(frames.concat())),
         }
     }
 
-    /// Parses and decodes an animation asset.
+    /// Parses an animation asset, unpacking all its keys once to check them.
+    /// If a clip in use has the same keys, it shares them.
     pub fn parse(asset: &[u8]) -> Result<Self, AnimationError> {
         let u = Ucfx::parse(asset)?;
         let mut found: [Option<&[u8]>; 4] = [None; 4];
@@ -527,10 +789,18 @@ impl Clip {
             track_count,
             unk_0x14,
         };
-        let (frame_count, transforms) = match codec {
-            Codec::Interleaved => decode_interleaved(section, clip, track_count)?,
-            Codec::Wavelet => decode_wavelet(section, clip, track_count)?,
-            Codec::Delta => decode_delta(section, clip, track_count)?,
+        let (frame_count, keys) = match codec {
+            Codec::Interleaved => {
+                let (frames, all) = decode_interleaved(section, clip, track_count)?;
+                (frames, Stored::Frames(all))
+            }
+            Codec::Wavelet | Codec::Delta => {
+                let packed = match codec {
+                    Codec::Wavelet => read_wavelet(section, clip, track_count)?,
+                    _ => read_delta(section, clip, track_count)?,
+                };
+                (packed.frames, Stored::Packed(packed))
+            }
         };
         Ok(Self {
             header,
@@ -539,7 +809,7 @@ impl Clip {
             root_track,
             layout_signature,
             events,
-            transforms,
+            keys: Keys::shared(keys)?,
         })
     }
 
@@ -555,10 +825,9 @@ impl Clip {
     }
 
     /// Every track's transform at `frame`.
-    pub fn frame(&self, frame: u32) -> Option<&[Transform]> {
-        let n = self.track_count();
-        let start = (frame as usize).checked_mul(n)?;
-        self.transforms.get(start..start + n)
+    pub fn frame(&self, frame: u32) -> Option<Vec<Transform>> {
+        self.keys
+            .with_frame(frame, self.track_count(), <[Transform]>::to_vec)
     }
 
     /// The pose at `time` seconds, clamped to the clip, interpolating
@@ -584,9 +853,13 @@ impl Clip {
         let i0 = (pos.floor() as u32).min(last);
         let i1 = (i0 + 1).min(last);
         let t = pos - i0 as f32;
-        if let (Some(a), Some(b)) = (self.frame(i0), self.frame(i1)) {
-            out.extend(a.iter().zip(b).map(|(a, b)| a.interpolate(b, t)));
-        }
+        let n = self.track_count();
+        self.keys.with_frame(i0, n, |a| out.extend_from_slice(a));
+        self.keys.with_frame(i1, n, |b| {
+            for (a, b) in out.iter_mut().zip(b) {
+                *a = a.interpolate(b, t);
+            }
+        });
     }
 
     /// Binds the clip's tracks to a model's nodes by name hash.
@@ -805,15 +1078,37 @@ enum Source {
     Dynamic(usize),
 }
 
-/// The buffer fields both compressed encodings share.
-struct Compressed<'a> {
-    buffer: &'a [u8],
+/// A compressed clip's buffer as stored, and where in it things are.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct Packed {
+    frames: u32,
+    tracks: u32,
+    /// Frames in a block, but for the last.
+    block_len: u32,
     dynamic: u32,
     offsets: usize,
     scales: usize,
     bit_widths: usize,
     masks: usize,
     statics: usize,
+    /// The quantized blocks: where they start, and their bytes.
+    quant: usize,
+    quant_len: usize,
+    blocks: Blocks,
+    buffer: Box<[u8]>,
+}
+
+/// How a compressed clip's blocks are laid out.
+#[derive(Debug, PartialEq, Eq, Hash)]
+enum Blocks {
+    /// Wavelets, each block where the table at this buffer index says.
+    Wavelet { table: usize },
+    /// Running sums, back to back; every block but the last of one length.
+    Delta {
+        preserved: usize,
+        full_len: usize,
+        last_len: usize,
+    },
 }
 
 struct Dequant {
@@ -827,8 +1122,18 @@ impl Dequant {
     /// 2^bits`, in Havok's order of single-precision operations. A 0-bit
     /// value is bucket 0 too, so it decodes to `offset + scale / 2`.
     fn value(&self, q: u32) -> f32 {
-        let step = (-(self.bits as i32) as f32).exp2();
-        (q as f32 + 0.5) * (step * self.scale) + self.offset
+        self.value_by(self.step(), q)
+    }
+
+    /// The width of a bucket: `scale / 2^bits`.
+    fn step(&self) -> f32 {
+        // 2^-bits, exactly (`bits` is at most 32).
+        f32::from_bits((127 - self.bits) << 23) * self.scale
+    }
+
+    /// [`value`](Self::value) with the [`step`](Self::step) at hand.
+    fn value_by(&self, step: f32, q: u32) -> f32 {
+        (q as f32 + 0.5) * step + self.offset
     }
 
     /// The code a wavelet block's zero mask stands for: the bucket holding
@@ -853,14 +1158,13 @@ impl Dequant {
     }
 }
 
-impl Compressed<'_> {
-    /// Each track's ten value sources.
-    fn plan(&self, tracks: u32) -> Result<Vec<[Source; DOFS]>, AnimationError> {
-        let mut masks = Reader::at(self.buffer, self.masks);
-        let mut statics = Reader::at(self.buffer, self.statics);
+impl Packed {
+    /// Each track's ten value sources, in order.
+    fn sources(&self, mut each: impl FnMut(&[Source; DOFS])) -> Result<(), AnimationError> {
+        let mut masks = Reader::at(&self.buffer, self.masks);
+        let mut statics = Reader::at(&self.buffer, self.statics);
         let mut dynamic = 0;
-        let mut plan = Vec::new();
-        for track in 0..tracks as usize {
+        for track in 0..self.tracks as usize {
             let mask = masks.u16().map_err(trunc("static masks"))?;
             let mut src = [Source::Static(0.0); DOFS];
             for (g, &(first, len)) in GROUPS.iter().enumerate() {
@@ -880,7 +1184,7 @@ impl Compressed<'_> {
                     };
                 }
             }
-            plan.push(src);
+            each(&src);
         }
         if dynamic != self.dynamic as usize {
             return Err(AnimationError::DynamicCount {
@@ -888,57 +1192,176 @@ impl Compressed<'_> {
                 expected: self.dynamic,
             });
         }
-        Ok(plan)
+        Ok(())
     }
 
-    fn dequant(&self) -> Result<Vec<Dequant>, AnimationError> {
+    /// Each dynamic value's quantization, in order.
+    fn dequants(&self) -> Result<impl Iterator<Item = Dequant>, AnimationError> {
         let n = self.dynamic as usize;
-        let mut off = Reader::at(self.buffer, self.offsets);
-        let mut sc = Reader::at(self.buffer, self.scales);
-        let widths = Reader::at(self.buffer, self.bit_widths)
-            .take(n)
-            .map_err(trunc("bit widths"))?;
-        widths
+        let table = |at: usize, len: usize, what| {
+            Reader::at(&self.buffer, at).take(len).map_err(trunc(what))
+        };
+        let widths = table(self.bit_widths, n, "bit widths")?;
+        let offsets = table(self.offsets, 4 * n, "offsets")?;
+        let scales = table(self.scales, 4 * n, "scales")?;
+        let float = |c: &[u8]| f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+        Ok(widths
             .iter()
-            .map(|&bw| {
-                if bw > 32 {
-                    return Err(AnimationError::BitWidth(bw));
+            .zip(offsets.chunks_exact(4).zip(scales.chunks_exact(4)))
+            .map(move |(&bits, (offset, scale))| Dequant {
+                offset: float(offset),
+                scale: float(scale),
+                bits: u32::from(bits),
+            }))
+    }
+
+    fn block_count(&self) -> u32 {
+        self.frames.div_ceil(self.block_len)
+    }
+
+    /// Reads it all once, so that what is damaged is refused as it is
+    /// parsed and [`poses`](Self::poses) can't fail.
+    fn check(&self) -> Result<(), AnimationError> {
+        self.sources(|_| {})?;
+        if let Some(d) = self.dequants()?.find(|d| d.bits > 32) {
+            return Err(AnimationError::BitWidth(d.bits as u8));
+        }
+        (0..self.block_count()).try_for_each(|b| self.unpack(b, |_, _, _| {}))
+    }
+
+    /// Unpacks block `b`: gives each dynamic value's number, the frame in
+    /// the block and what it is there. (A wavelet's last block is padded
+    /// to its full length.)
+    fn unpack(&self, b: u32, put: impl FnMut(usize, usize, f32)) -> Result<(), AnimationError> {
+        let quant = Reader::at(&self.buffer, self.quant)
+            .take(self.quant_len)
+            .map_err(trunc("quantized blocks"))?;
+        let at = b as usize;
+        match self.blocks {
+            Blocks::Wavelet { table } => {
+                let mut t = Reader::at(&self.buffer, table + 4 * at);
+                let start = t.u32().map_err(trunc("block table"))? as usize;
+                let end = if b + 1 < self.block_count() {
+                    t.u32().map_err(trunc("block table"))? as usize
+                } else {
+                    quant.len()
+                };
+                let block = quant.get(start..end).ok_or(AnimationError::Truncated {
+                    what: "wavelet block",
+                    offset: start,
+                    len: end.saturating_sub(start),
+                })?;
+                self.unpack_wavelet(b, block, put)
+            }
+            Blocks::Delta {
+                preserved,
+                full_len,
+                last_len,
+            } => {
+                let last = b + 1 == self.block_count();
+                let block = Reader::at(quant, at * full_len)
+                    .take(if last { last_len } else { full_len })
+                    .map_err(trunc("delta block"))?;
+                self.unpack_delta(b, block, preserved, put)
+            }
+        }
+    }
+
+    fn unpack_wavelet(
+        &self,
+        b: u32,
+        block: &[u8],
+        mut put: impl FnMut(usize, usize, f32),
+    ) -> Result<(), AnimationError> {
+        let mut bits = Bits { buf: block, bit: 0 };
+        for (k, d) in self.dequants()?.enumerate() {
+            let zero = bits.read(8).ok_or_else(|| bits.short(b))?;
+            let (step, masked) = (d.step(), if zero == 0 { 0.0 } else { d.zero_value() });
+            let mut coef = [masked; 8];
+            for (j, c) in coef.iter_mut().enumerate() {
+                if zero & (1 << j) == 0 {
+                    *c = d.value_by(step, bits.read(d.bits).ok_or_else(|| bits.short(b))?);
                 }
-                Ok(Dequant {
-                    offset: f32::from_bits(off.u32().map_err(trunc("offsets"))?),
-                    scale: f32::from_bits(sc.u32().map_err(trunc("scales"))?),
-                    bits: u32::from(bw),
-                })
+            }
+            bits.align();
+            for (j, v) in inverse_wavelet(coef).into_iter().enumerate() {
+                put(k, j, v);
+            }
+        }
+        bits.end(b)
+    }
+
+    fn unpack_delta(
+        &self,
+        b: u32,
+        block: &[u8],
+        preserved: usize,
+        mut put: impl FnMut(usize, usize, f32),
+    ) -> Result<(), AnimationError> {
+        let count = (self.frames - b * self.block_len).min(self.block_len) as usize;
+        let mut bits = Bits { buf: block, bit: 0 };
+        for (k, d) in self.dequants()?.enumerate() {
+            let step = d.step();
+            // The first `preserved` values are stored as f32, the rest
+            // quantized; the block is then a running sum of them all.
+            let mut x = 0.0f32;
+            for j in 0..count {
+                let v = if j < preserved {
+                    f32::from_bits(bits.read(32).ok_or_else(|| bits.short(b))?)
+                } else {
+                    d.value_by(step, bits.read(d.bits).ok_or_else(|| bits.short(b))?)
+                };
+                x = if j == 0 { v } else { x + v };
+                put(k, j, x);
+            }
+            bits.align();
+        }
+        bits.end(b)
+    }
+
+    /// Every track's transforms at the frames of block `b`, frame-major.
+    fn poses(&self, b: u32) -> Poses {
+        let count = (self.frames - b * self.block_len).min(self.block_len) as usize;
+        // By dynamic value, then frame.
+        let mut values = vec![0.0f32; self.dynamic as usize * count];
+        let tracks = self.tracks as usize;
+        let mut out = vec![Transform::IDENTITY; count * tracks];
+        let read = self.unpack(b, |k, j, x| {
+            // A wavelet's last block goes on past the last frame.
+            if j < count {
+                values[k * count + j] = x;
+            }
+        });
+        let mut t = 0;
+        let read = read.and_then(|()| {
+            self.sources(|track| {
+                for j in 0..count {
+                    out[j * tracks + t] = transform(track, |k| values[k * count + j]);
+                }
+                t += 1;
             })
-            .collect()
+        });
+        // `check` read every block when the clip was parsed.
+        debug_assert!(read.is_ok(), "{read:?}");
+        out.into()
     }
 }
 
-/// Builds transforms from the plan and the dynamic values, stored
-/// DOF-major (`values[dof * frames + frame]`).
-fn assemble(plan: &[[Source; DOFS]], values: &[f32], frames: u32) -> Vec<Transform> {
-    let frames = frames as usize;
-    let mut out = Vec::with_capacity(frames * plan.len());
-    for f in 0..frames {
-        for track in plan {
-            let mut v = [0.0; DOFS];
-            for (v, s) in v.iter_mut().zip(track) {
-                *v = match *s {
-                    Source::Static(x) => x,
-                    Source::Dynamic(k) => values.get(k * frames + f).copied().unwrap_or_default(),
-                };
-            }
-            // A static rotation component of +-2 stands for the value that
-            // makes the quaternion unit length.
-            let marker = (3..7).find(|&k| matches!(track[k], Source::Static(x) if x.abs() == 2.0));
-            if let Some(k) = marker {
-                let rest: f32 = (3..7).filter(|&j| j != k).map(|j| v[j] * v[j]).sum();
-                v[k] = v[k].signum() * (1.0 - rest).max(0.0).sqrt();
-            }
-            out.push(Transform::from_values(&v));
-        }
+/// A track's transform from its value sources, `value` giving the dynamic
+/// ones.
+fn transform(track: &[Source; DOFS], value: impl Fn(usize) -> f32) -> Transform {
+    let mut v = track.map(|s| match s {
+        Source::Static(x) => x,
+        Source::Dynamic(k) => value(k),
+    });
+    // A static rotation component of +-2 stands for the value that makes
+    // the quaternion unit length.
+    let marker = (3..7).find(|&k| matches!(track[k], Source::Static(x) if x.abs() == 2.0));
+    if let Some(k) = marker {
+        let rest: f32 = (3..7).filter(|&j| j != k).map(|j| v[j] * v[j]).sum();
+        v[k] = v[k].signum() * (1.0 - rest).max(0.0).sqrt();
     }
-    out
+    Transform::from_values(&v)
 }
 
 /// A least-significant-bit-first bit reader.
@@ -948,14 +1371,46 @@ struct Bits<'a> {
 }
 
 impl Bits<'_> {
+    /// The next `n` bits, at most 32.
     fn read(&mut self, n: u32) -> Option<u32> {
-        let mut v = 0u64;
-        for i in 0..n {
-            let byte = *self.buf.get(self.bit / 8)?;
-            v |= u64::from((byte >> (self.bit % 8)) & 1) << i;
-            self.bit += 1;
+        let end = self.bit + n as usize;
+        if end > self.buf.len() * 8 {
+            return None;
         }
+        let from = &self.buf[self.bit / 8..];
+        let word = match from.first_chunk::<8>() {
+            Some(w) => u64::from_le_bytes(*w),
+            // The last few bytes, with nothing after them.
+            None => {
+                let mut w = [0; 8];
+                w[..from.len()].copy_from_slice(from);
+                u64::from_le_bytes(w)
+            }
+        };
+        let v = (word >> (self.bit % 8)) & ((1u64 << n) - 1);
+        self.bit = end;
         Some(v as u32)
+    }
+
+    /// The error of block `b` ending too soon.
+    fn short(&self, b: u32) -> AnimationError {
+        AnimationError::BlockSize {
+            block: b,
+            len: self.buf.len(),
+            used: self.bytes_used() + 1,
+        }
+    }
+
+    /// Checks that block `b` was read to its end.
+    fn end(&self, b: u32) -> Result<(), AnimationError> {
+        if self.bytes_used() == self.buf.len() {
+            return Ok(());
+        }
+        Err(AnimationError::BlockSize {
+            block: b,
+            len: self.buf.len(),
+            used: self.bytes_used(),
+        })
     }
 
     fn align(&mut self) {
@@ -1011,11 +1466,11 @@ fn preserved(format: u32) -> u32 {
     (format >> 8) & 0xFF
 }
 
-fn decode_wavelet(
+fn read_wavelet(
     section: &PackSection<'_>,
     clip: u32,
     tracks: u32,
-) -> Result<(u32, Vec<Transform>), AnimationError> {
+) -> Result<Packed, AnimationError> {
     // 0x2C holds the quantization format's largest bit width and preserved
     // value count bytes.
     let [
@@ -1050,75 +1505,26 @@ fn decode_wavelet(
         });
     }
     let buffer = pointed(section, clip, 0x58, buffer_len as usize)?;
-    let c = Compressed {
-        buffer,
+    Ok(Packed {
+        frames,
+        tracks,
+        block_len,
         dynamic,
         offsets: offsets as usize,
         scales: scales as usize,
         bit_widths: bit_widths as usize,
         masks: masks as usize,
         statics: statics as usize,
-    };
-    let plan = c.plan(tracks)?;
-    let dq = c.dequant()?;
-    let q = Reader::at(buffer, quant as usize)
-        .take(quant_len as usize)
-        .map_err(trunc("quantized blocks"))?;
-    let mut t = Reader::at(buffer, table as usize);
-    let starts = (0..blocks)
-        .map(|_| t.u32().map(|v| v as usize))
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(trunc("block table"))?;
-
-    let n = frames as usize;
-    let mut values = vec![0.0; dq.len() * n];
-    for (b, &start) in starts.iter().enumerate() {
-        let end = starts.get(b + 1).copied().unwrap_or(q.len());
-        let block = q.get(start..end).ok_or(AnimationError::Truncated {
-            what: "wavelet block",
-            offset: start,
-            len: end.saturating_sub(start),
-        })?;
-        let mut bits = Bits { buf: block, bit: 0 };
-        let short = |bits: &Bits<'_>| AnimationError::BlockSize {
-            block: b as u32,
-            len: block.len(),
-            used: bits.bytes_used() + 1,
-        };
-        for (k, d) in dq.iter().enumerate() {
-            let zero = bits.read(8).ok_or_else(|| short(&bits))?;
-            let mut coef = [0.0; 8];
-            for (j, c) in coef.iter_mut().enumerate() {
-                *c = if zero & (1 << j) == 0 {
-                    d.value(bits.read(d.bits).ok_or_else(|| short(&bits))?)
-                } else {
-                    d.zero_value()
-                };
-            }
-            bits.align();
-            let first = b * WAVELET_BLOCK as usize;
-            for (j, v) in inverse_wavelet(coef).into_iter().enumerate() {
-                if first + j < n {
-                    values[k * n + first + j] = v;
-                }
-            }
-        }
-        if bits.bytes_used() != block.len() {
-            return Err(AnimationError::BlockSize {
-                block: b as u32,
-                len: block.len(),
-                used: bits.bytes_used(),
-            });
-        }
-    }
-    Ok((frames, assemble(&plan, &values, frames)))
+        quant: quant as usize,
+        quant_len: quant_len as usize,
+        blocks: Blocks::Wavelet {
+            table: table as usize,
+        },
+        buffer: buffer.into(),
+    })
 }
 
-fn decode_delta(
-    section: &PackSection<'_>,
-    clip: u32,
-    tracks: u32,
-) -> Result<(u32, Vec<Transform>), AnimationError> {
+fn read_delta(section: &PackSection<'_>, clip: u32, tracks: u32) -> Result<Packed, AnimationError> {
     let [
         frames,
         block_len,
@@ -1144,63 +1550,25 @@ fn decode_delta(
     let preserved = preserved(format) as usize;
     check_size(frames, tracks)?;
     let buffer = pointed(section, clip, 0x60, buffer_len as usize)?;
-    let c = Compressed {
-        buffer,
+    Ok(Packed {
+        frames,
+        tracks,
+        block_len,
         dynamic,
         offsets: offsets as usize,
         scales: scales as usize,
         bit_widths: bit_widths as usize,
         masks: masks as usize,
         statics: statics as usize,
-    };
-    let plan = c.plan(tracks)?;
-    let dq = c.dequant()?;
-    let q = Reader::at(buffer, quant as usize)
-        .take(quant_len as usize)
-        .map_err(trunc("quantized blocks"))?;
-
-    let n = frames as usize;
-    let blocks = frames.div_ceil(block_len);
-    let mut values = vec![0.0; dq.len() * n];
-    let mut start = 0usize;
-    for b in 0..blocks {
-        let first = (b * block_len) as usize;
-        let count = (n - first).min(block_len as usize);
-        let len = if b + 1 == blocks { last_len } else { full_len } as usize;
-        let block = Reader::at(q, start)
-            .take(len)
-            .map_err(trunc("delta block"))?;
-        start += len;
-        let mut bits = Bits { buf: block, bit: 0 };
-        let short = |bits: &Bits<'_>| AnimationError::BlockSize {
-            block: b,
-            len: block.len(),
-            used: bits.bytes_used() + 1,
-        };
-        for (k, d) in dq.iter().enumerate() {
-            // The first `preserved` values are stored as f32, the rest
-            // quantized; the block is then a running sum of them all.
-            let mut x = 0.0f32;
-            for j in 0..count {
-                let v = if j < preserved {
-                    f32::from_bits(bits.read(32).ok_or_else(|| short(&bits))?)
-                } else {
-                    d.value(bits.read(d.bits).ok_or_else(|| short(&bits))?)
-                };
-                x = if j == 0 { v } else { x + v };
-                values[k * n + first + j] = x;
-            }
-            bits.align();
-        }
-        if bits.bytes_used() != block.len() {
-            return Err(AnimationError::BlockSize {
-                block: b,
-                len: block.len(),
-                used: bits.bytes_used(),
-            });
-        }
-    }
-    Ok((frames, assemble(&plan, &values, frames)))
+        quant: quant as usize,
+        quant_len: quant_len as usize,
+        blocks: Blocks::Delta {
+            preserved,
+            full_len: full_len as usize,
+            last_len: last_len as usize,
+        },
+        buffer: buffer.into(),
+    })
 }
 
 #[cfg(test)]
@@ -1645,6 +2013,208 @@ mod tests {
         assert!(clip.events.is_empty());
     }
 
+    /// The first `n` bits of `buf` from `bit` on, one by one.
+    fn bits_at(buf: &[u8], bit: &mut usize, n: u32) -> u32 {
+        (0..n).fold(0, |v, i| {
+            let b = buf[*bit / 8] >> (*bit % 8) & 1;
+            *bit += 1;
+            v | u32::from(b) << i
+        })
+    }
+
+    /// Every frame of a compressed clip unpacked at once, as the port did
+    /// when it kept clips unpacked: what [`Packed::poses`] is held against.
+    fn whole(p: &Packed) -> Vec<Vec<Transform>> {
+        let u32_at = |at: usize| Reader::at(&p.buffer, at).u32().unwrap();
+        let (n, frames) = (p.dynamic as usize, p.frames as usize);
+        let mut values = vec![vec![0.0f32; frames + 8]; n];
+        for (b, first) in (0..frames).step_by(8).enumerate() {
+            let start = match p.blocks {
+                Blocks::Wavelet { table } => u32_at(table + 4 * b) as usize,
+                Blocks::Delta { full_len, .. } => b * full_len,
+            };
+            let mut bit = (p.quant + start) * 8;
+            for (k, values) in values.iter_mut().enumerate() {
+                let bits = u32::from(p.buffer[p.bit_widths + k]);
+                let offset = f32::from_bits(u32_at(p.offsets + 4 * k));
+                let scale = f32::from_bits(u32_at(p.scales + 4 * k));
+                let bucket = |q: u32| (q as f32 + 0.5) * ((-(bits as f32)).exp2() * scale) + offset;
+                if let Blocks::Wavelet { .. } = p.blocks {
+                    let zero = bits_at(&p.buffer, &mut bit, 8);
+                    let d = Dequant {
+                        offset,
+                        scale,
+                        bits,
+                    };
+                    let coef = std::array::from_fn(|j| match zero >> j & 1 {
+                        0 => bucket(bits_at(&p.buffer, &mut bit, bits)),
+                        _ => d.zero_value(),
+                    });
+                    values[first..first + 8].copy_from_slice(&inverse_wavelet(coef));
+                } else {
+                    let mut x = f32::from_bits(bits_at(&p.buffer, &mut bit, 32));
+                    values[first] = x;
+                    for v in &mut values[first + 1..frames.min(first + 8)] {
+                        x += bucket(bits_at(&p.buffer, &mut bit, bits));
+                        *v = x;
+                    }
+                }
+                bit = bit.next_multiple_of(8);
+            }
+        }
+        let mut out = vec![Vec::new(); frames];
+        p.sources(|track| {
+            for (f, out) in out.iter_mut().enumerate() {
+                out.push(transform(track, |k| values[k][f]));
+            }
+        })
+        .unwrap();
+        out
+    }
+
+    #[test]
+    fn a_packed_clip_poses_as_the_whole_one_unpacked() {
+        for frames in [1, 7, 8, 9, 16, 61] {
+            let src = source(frames);
+            for pack in [src.wavelet(), src.delta()] {
+                let clip = Clip::parse(&asset(pack, 3, false)).unwrap();
+                let Stored::Packed(p) = &clip.keys.stored else {
+                    panic!("unpacked");
+                };
+                let all = whole(p);
+                assert_eq!(all.len(), frames as usize);
+                let flat = Clip {
+                    keys: Keys::new(Stored::Frames(all.concat())),
+                    ..clip.clone()
+                };
+                for f in 0..frames {
+                    assert_eq!(clip.frame(f).unwrap(), all[f as usize], "{frames} {f}");
+                }
+                assert_eq!(clip.frame(frames), None);
+                // Between frames, across blocks and outside, backwards too.
+                let d = clip.header.duration;
+                for i in (0..=150).chain((0..150).rev()) {
+                    let t = d * (i as f32 / 130.0 - 0.05);
+                    assert_eq!(clip.sample(t), flat.sample(t), "{frames} at {t}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_step_is_the_range_by_a_power_of_two() {
+        for bits in 0..=32 {
+            let d = Dequant {
+                offset: 0.0,
+                scale: 0.3,
+                bits,
+            };
+            assert_eq!(d.step(), (-(bits as f32)).exp2() * 0.3);
+        }
+    }
+
+    /// A clip holds its keys as the asset has them, once however many
+    /// skeletons it is bound to; not the poses they unpack to.
+    #[test]
+    fn a_clip_holds_its_keys_packed_and_shares_them() {
+        let src = source(4000);
+        for pack in [src.wavelet(), src.delta()] {
+            let stored = pack.len();
+            let clip = Clip::parse(&asset(pack, 3, false)).unwrap();
+            let unpacked = 4000 * 3 * size_of::<Transform>();
+            for f in (0..4000).step_by(5) {
+                clip.frame(f).unwrap();
+            }
+            let held = clip.keys().heap_bytes() + clip.heap_bytes();
+            assert!(held <= stored + 200, "{held} of {stored} bytes");
+            assert!(held * 3 < unpacked, "{held}, unpacked {unpacked}");
+            assert!(Arc::ptr_eq(clip.keys(), clip.clone().keys()));
+        }
+        // What playing it unpacked is bounded for all clips together.
+        assert!(unpacked_held().1 <= UNPACKED_MOST);
+    }
+
+    /// Each rig (a hero's, a partner's, the people's) parses its clips
+    /// again; those in use are held once all the same, and none after.
+    #[test]
+    fn a_clip_parsed_again_shares_the_keys_held() {
+        // (Of a length no other test has, whose clips would hold them.)
+        let src = source(43);
+        for pack in [src.wavelet(), src.delta(), src.interleaved()] {
+            let (one, other) = (asset(pack.clone(), 3, false), asset(pack, 3, true));
+            let first = Clip::parse(&one).unwrap();
+            let again = Clip::parse(&one).unwrap();
+            assert!(Arc::ptr_eq(first.keys(), again.keys()));
+            assert_eq!(first, again);
+            // The keys only: the rest is each asset's own.
+            let events = Clip::parse(&other).unwrap();
+            assert!(Arc::ptr_eq(first.keys(), events.keys()));
+            assert_ne!(first.events, events.events);
+            let gone = Arc::downgrade(first.keys());
+            drop((first, again, events));
+            assert!(gone.upgrade().is_none());
+        }
+        // Others are not taken for the same.
+        let clip = |n: u32| Clip::parse(&asset(source(n).wavelet(), 3, false)).unwrap();
+        assert!(!Arc::ptr_eq(clip(43).keys(), clip(44).keys()));
+    }
+
+    /// Keys let go of don't pile up in the list of those in use.
+    #[test]
+    fn the_list_of_keys_in_use_stays_small() {
+        let keys = |x: f32| {
+            let mut t = Transform::IDENTITY;
+            t.translation.x = x;
+            Keys::new(Stored::Frames(vec![t]))
+        };
+        let mut known = Known::new();
+        let held: Vec<_> = (0..10).map(|i| keys(i as f32)).collect();
+        for k in &held {
+            known.add(k.stored.content_hash(), k);
+        }
+        for i in 0..5 * Known::ROOM {
+            let k = keys(100.0 + i as f32);
+            known.add(k.stored.content_hash(), &k);
+            assert!(known.keys.as_ref().unwrap().len() <= Known::ROOM);
+        }
+        for k in &held {
+            let found = known.find(k.stored.content_hash(), &k.stored).unwrap();
+            assert!(Arc::ptr_eq(&found, k));
+        }
+        // The same hash alone is not enough.
+        let one = &held[0];
+        assert!(
+            known
+                .find(one.stored.content_hash(), &held[1].stored)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn the_unpacked_blocks_kept_are_bounded_and_the_last_used() {
+        let poses = |x: f32| -> Arc<[Transform]> {
+            let mut t = Transform::IDENTITY;
+            t.translation.x = x;
+            vec![t; 10].into()
+        };
+        let one = size_of_val(&*poses(0.0));
+        let mut store = Unpacked::default();
+        for b in 0..100 {
+            store.keep(1, b, &poses(b as f32), 4 * one);
+            // The first is asked for each time, so it stays.
+            assert_eq!(store.block(1, 0).unwrap()[0].translation.x, 0.0);
+            assert_eq!(store.blocks.len(), (b as usize + 1).min(4));
+            assert_eq!(store.bytes, store.blocks.len() * one);
+        }
+        assert_eq!(store.block(1, 99).unwrap()[0].translation.x, 99.0);
+        assert!(store.block(1, 50).is_none() && store.block(2, 99).is_none());
+        // Kept twice it counts once; one larger than all of it isn't kept.
+        store.keep(1, 99, &poses(99.0), 4 * one);
+        assert_eq!((store.blocks.len(), store.bytes), (4, 4 * one));
+        store.keep(3, 0, &poses(3.0), one - 1);
+        assert!(store.block(3, 0).is_none() && store.blocks.len() == 4);
+    }
+
     #[test]
     fn interleaved_reads_trnm_and_events() {
         let src = source(4);
@@ -1739,7 +2309,7 @@ mod tests {
         assert_eq!(b.bound, 1);
         assert_eq!(b.unbound_tracks, 2);
         let pose = clip.frame(0).unwrap();
-        let world = b.model_matrices(pose);
+        let world = b.model_matrices(&pose);
         // Child: track 1 (scale 2, rotation about Y, translation y 0.3)
         // under the parent at x = 10.
         let origin = |m: &RawMatrix44| [m.m[3][0], m.m[3][1], m.m[3][2]];
@@ -1756,7 +2326,7 @@ mod tests {
         .transform_normal(&pose[1].to_matrix());
         assert!((g[0] - (c[0] + axis.x)).abs() < 1e-5);
         assert!((g[2] - (c[2] + axis.z)).abs() < 1e-5);
-        assert_eq!(b.skin_matrices(pose)[1], world[1]);
+        assert_eq!(b.skin_matrices(&pose)[1], world[1]);
     }
 
     #[test]

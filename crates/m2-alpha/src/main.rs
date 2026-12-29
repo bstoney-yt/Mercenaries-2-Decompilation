@@ -2864,6 +2864,16 @@ fn shop_vendor(vendor: &str) -> (&'static str, &'static str) {
         .unwrap_or(mission::SHOPS[0])
 }
 
+/// Takes the shop key's press: whether it asks for the shop. Not in photo
+/// mode, whose HUD key is the same H by default; the press is forgotten
+/// then. `photo`: photo mode is on; `photo_key`: its key may turn it on,
+/// so a press of that in the same tick counts as on (a slow frame gathers
+/// both). Both keys are the port's own (invented).
+fn shop_key(input: &mut Input, photo: bool, photo_key: bool) -> bool {
+    let photo = photo || (photo_key && input.pressed(Action::PhotoMode));
+    input.take_pressed(Action::Shop) && !photo
+}
+
 /// Opens the vendor's shop as a contact's Shop option does
 /// (`MrxShop.Open`): the scripts fill `Hud.Shop`, whose calls go on to
 /// the game's HUD, and its `MrxGuiSupportShop` puts up the `store` screen
@@ -18031,7 +18041,9 @@ impl Running {
                 self.open_menu();
             }
         }
-        if self.input.take_pressed(Action::Shop) && !self.hud.menu && !store {
+        let photo = self.game.photo.is_some();
+        let photo_key = config.enhanced.photo_mode;
+        if shop_key(&mut self.input, photo, photo_key) && !self.hud.menu && !store {
             self.show_shop(&config.enhanced.shop);
         }
         // The cheat menu: its key (F7) or its code typed in play, by
@@ -18847,6 +18859,44 @@ mod tests {
             ..Intent::default()
         };
         assert!(!step_leaving_use(&mut game, press, 1.0 / 60.0));
+    }
+
+    /// H in photo mode shows the game's HUD and does not open the shop, the
+    /// key's other use. The key events are those the window hands on for a
+    /// key held down: down, the system's repeats, up.
+    #[test]
+    fn h_in_photo_mode_shows_the_hud_and_opens_no_shop() {
+        use m2_math::glam::Vec3;
+        let keys = input::Bindings::default();
+        let mut input = Input::default();
+        let press = |input: &mut Input, key: KeyCode| {
+            input.key(&keys, key, true, false);
+            input.key(&keys, key, true, true);
+            input.key(&keys, key, true, true);
+            input.key(&keys, key, false, false);
+        };
+        let view = FlyCamera::looking_at(Vec3::ZERO, Vec3::Z).view(70.0, 1.0);
+        let mut photo = photo::PhotoMode::enter(&view, 70.0);
+        assert!(photo.hide_hud);
+        for hidden in [false, true] {
+            press(&mut input, KeyCode::KeyH);
+            // In the tick's order: the shop's key first, then photo mode.
+            assert!(!shop_key(&mut input, true, true), "H opened the shop");
+            photo.step(&mut input, photo::Controls::default(), 1.0 / 60.0);
+            assert_eq!(photo.hide_hud, hidden);
+        }
+        // Back in play no press is left over, and H opens the shop again.
+        assert!(!shop_key(&mut input, false, true));
+        press(&mut input, KeyCode::KeyH);
+        assert!(shop_key(&mut input, false, true));
+        // F10 and H gathered by one tick: photo mode comes on with it.
+        press(&mut input, KeyCode::F10);
+        press(&mut input, KeyCode::KeyH);
+        assert!(!shop_key(&mut input, false, true));
+        assert!(input.pressed(Action::PhotoMode) && input.pressed(Action::PhotoHud));
+        // With photo mode not allowed, F10 does nothing to H.
+        press(&mut input, KeyCode::KeyH);
+        assert!(shop_key(&mut input, false, false));
     }
 
     // The HUD after a contract: every other tick, and each tick a key

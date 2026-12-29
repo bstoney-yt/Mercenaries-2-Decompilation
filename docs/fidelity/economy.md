@@ -28,13 +28,13 @@ project's Ghidra database (2026-12-02, tag `economy-2026-12-02`).
   scripts the same events.
 - **The engine side is small.** It is the relation store, the cash and
   fuel counters, the reporter system, the vehicle disguise and one
-  trespass detector. All but the trespass detector are in the port.
-- **Missing in the port: the trespass detector.** Each frame the engine
-  works out which faction zones each player stands in and calls the
-  faction manager's `TresspasserCallback` on every change. The port keeps
-  the callback but never calls it, so Fiona's "you're in their zone"
-  lines never play. The same mask also marks trespassers in the soldiers'
-  percepts. Traced.
+  trespass detector. All are in the port.
+- **The trespass detector.** Each frame the engine works out which
+  faction zones each player stands in and calls the faction manager's
+  `TresspasserCallback` on every change. Ported 2026-12-28, not yet played
+  ([gaps/trespass-detector.md](gaps/trespass-detector.md)). The same mask
+  also marks trespassers in the soldiers' percepts, which is not ported.
+  Traced.
 
 ## Engine services
 
@@ -95,7 +95,7 @@ The functions now have names: `VehDisguise_Tick` 0x82445C38,
 `AiMgr_ResetSenseOfPlayer` 0x822F87C0 and `AiMgr_ForgetWatcher`
 0x822F8A10.
 
-### Faction zones and trespassing (Traced; not ported)
+### Faction zones and trespassing (Traced; the callback ported)
 
 A `FactionZone` entity (component table 0x83653BCC, record: its
 faction's guid) has a volume. When it wakes, `FactionZone_OnActivate`
@@ -119,6 +119,8 @@ local players for the AI. Among other things it does this:
 2. It compares the mask with last frame's. For every bit that changed,
    when a callback is set (0x83134298, from `FactionZone.Init`), it calls
    `callback(player character, entered, faction guid)`.
+   The calls are queued, and made at the start of the frame's script step,
+   the last queued first (0x82309378, 0x8230A4C0).
 3. It keeps the new mask.
 
 Height plays no part: a player flying over a zone is in it.
@@ -136,7 +138,10 @@ What the scripts do with the callback (From samples):
 `MrxFactionManager.HandleTressPasser`, on entering, plays one of the
 faction's `tTresspassVO` lines (Fiona; a generic pair when the faction
 has none) at contract priority. It then plays no other trespass line for
-60 s. Leaving does nothing.
+60 s. Leaving plays nothing. But leaving more than 60 s after the last line
+sets the same "line played" flag with no timer to clear it, so no trespass
+line plays again until the module is loaded anew (corrected 2026-12-28; it
+was written as "leaving does nothing").
 
 The `FactionZone` object script (0x67267CC1) is separate. It uses
 boundary events to tell the HUD (`TrespassStateChange`), and the port
@@ -395,7 +400,7 @@ listed here.
 
 ## Port checklist
 
-1. **Trespass detector** (the gap):
+1. **Trespass detector** (ported 2026-12-28, `trespass.rs`):
    - keep the `FactionZone` volumes awake as rows (box and polygon) with
      one bit per faction;
    - each frame, for each local player, compute the mask with

@@ -58,6 +58,31 @@ fn backend() -> Option<Gpu> {
     }
 }
 
+/// The driver stays loaded when a backend goes: unloading and loading it
+/// again for each test now and then crashed this program.
+#[cfg(windows)]
+#[test]
+fn the_driver_stays_loaded_after_its_backend() {
+    let loaded = || {
+        let pid = format!("PID eq {}", std::process::id());
+        let out = std::process::Command::new("tasklist")
+            .args(["/m", "vulkan-1.dll", "/fi", &pid, "/fo", "csv"])
+            .output()
+            .expect("tasklist runs");
+        String::from_utf8_lossy(&out.stdout).contains("vulkan-1.dll")
+    };
+    let Some(Gpu { backend, _turn }) = backend() else {
+        return;
+    };
+    if !loaded() {
+        eprintln!("skipping: no Vulkan here");
+        return;
+    }
+    // No other test has a backend while this one has the turn.
+    drop(backend);
+    assert!(loaded(), "the driver was unloaded with the backend");
+}
+
 /// A unit quad in the xy plane facing -z (towards a camera at -z looking
 /// along +z), wound clockwise as seen from the camera.
 fn quad(backend: &mut WgpuBackend) -> (VertexBufferHandle, IndexBufferHandle) {

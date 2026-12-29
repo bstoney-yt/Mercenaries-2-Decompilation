@@ -630,6 +630,11 @@ impl Input {
         self.pressed.clear();
     }
 
+    /// Whether a press of `action` waits to be taken; it is left there.
+    pub fn pressed(&self, action: Action) -> bool {
+        self.pressed.contains(&action)
+    }
+
     /// True once per key press.
     pub fn take_pressed(&mut self, action: Action) -> bool {
         self.pressed.remove(&action)

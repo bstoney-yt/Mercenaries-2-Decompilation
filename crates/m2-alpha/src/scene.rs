@@ -3033,11 +3033,19 @@ impl Scene {
             out.push(("the island", w.memory(&mut seen)));
         }
         out.push(("props", self.props.memory(&mut seen)));
+        let (blocks, unpacked) = m2_assets::animation::unpacked_held();
         let mut clips = |name: &str, rigs: &mut dyn Iterator<Item = &Rig>| {
             let mut held = Held::new(name, 0, 0);
-            for rig in rigs.filter(|r| seen.first(&r.clips)) {
+            for rig in rigs {
+                if !seen.first(&rig.clips) {
+                    continue;
+                }
                 held.count += rig.clips.len();
                 let bytes: usize = rig.clips.iter().map(|c| c.clip.heap_bytes()).sum();
+                // Clips bound to another skeleton share their keys.
+                let keys = rig.clips.iter().map(|c| c.clip.keys());
+                let keys = keys.filter(|k| seen.first(k)).map(|k| k.heap_bytes());
+                let bytes = bytes + keys.sum::<usize>();
                 // Beside the clip, a track and a rotation for each node.
                 let nodes = size_of::<Option<usize>>() + size_of::<Quat>();
                 let bound = rig.clips.len() * rig.skeleton.len() * nodes;
@@ -3066,6 +3074,7 @@ impl Scene {
                 &mut kinds.chain(people.npcs.iter().map(|n| &n.rig)),
             ),
             clips("riders'", &mut self.riders.iter().map(|r| &r.rig)),
+            Held::new("blocks unpacked for play", blocks, unpacked as u64),
         ];
         out.push(("animation clips", clips));
         let mut awake = Held::new("models awake", 0, 0);
