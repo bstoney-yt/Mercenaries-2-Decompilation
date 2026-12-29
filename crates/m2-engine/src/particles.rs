@@ -1632,6 +1632,14 @@ impl Particles {
         }
     }
 
+    /// Lets the effects riding on `owner` go: they run out where they are
+    /// (the number is another object's from now on).
+    pub fn let_go(&mut self, owner: u64) {
+        for i in &mut self.instances {
+            i.owner = i.owner.filter(|o| o.0 != owner);
+        }
+    }
+
     /// Keeps `effect` going at `at` for source `key` (a fire, a smoking
     /// wreck): started on the first call, moved to `at` and kept up for
     /// [`HOLD`] more seconds on each later one. A held effect's keyed
@@ -3413,6 +3421,10 @@ mod tests {
         assert!((p.instances[0].at - Vec3::new(11.0, 0.0, 0.0)).length() < 1e-5);
         // An owner no longer known leaves it where it was.
         p.follow(&|_| None);
+        assert!((p.instances[0].at - Vec3::new(11.0, 0.0, 0.0)).length() < 1e-5);
+        // Let go, it stays there though the number is known again.
+        p.let_go(4);
+        p.follow(&|_| Some((Vec3::ZERO, Quat::IDENTITY)));
         assert!((p.instances[0].at - Vec3::new(11.0, 0.0, 0.0)).length() < 1e-5);
     }
 

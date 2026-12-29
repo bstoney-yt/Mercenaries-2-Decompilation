@@ -11103,11 +11103,23 @@ struct LayerVehiclesGone {
     count: usize,
 }
 
+/// A vehicle of the scripts' own (`Pg.Spawn`), its body out, that `c`
+/// removes is gone for good (`Object.Remove`: `Obj_RemoveHibernate`
+/// 0x8225ACB8): no layer brings it again. A layer's keeps its entry, for
+/// the layer may come again with the same guid, and so does one she sits
+/// in (`hers`).
+fn removed_for_good(v: &mut crate::scene::ParkedVehicle, c: &Command, hers: bool) {
+    let own = v.guid.is_some_and(|g| g >= m2_game::api::FIRST_SPAWNED);
+    if matches!(c, Command::Remove(_)) && own && !hers {
+        v.leave();
+    }
+}
+
 /// Detaches the vehicles of the layer whose guids are `entities`: the
 /// scripts' (by guid) and the layers' own (by spot). Each keeps its slot
 /// (the scene's vehicles are kept by index) but loses its body, guid,
-/// spot and crew and is marked [`gone`](crate::scene::ParkedVehicle::gone),
-/// so nothing finds, places or reports it again.
+/// spot and crew ([`leave`](crate::scene::ParkedVehicle::leave)), so
+/// nothing finds, places or reports it again.
 fn layer_vehicles_gone(
     vehicles: &mut [crate::scene::ParkedVehicle],
     driving: Option<usize>,
@@ -11121,13 +11133,10 @@ fn layer_vehicles_gone(
         if !of_layer {
             continue;
         }
-        gone.bodies.extend(v.id.take());
         gone.hers |= driving == Some(i);
-        gone.guids.extend(v.guid.take());
-        gone.guids.extend(v.spot.take().map(|s| s.0));
-        v.gone = true;
-        v.crew.clear();
-        v.loose.clear();
+        gone.guids.extend(v.guid);
+        gone.guids.extend(v.spot.map(|s| s.0));
+        gone.bodies.extend(v.leave());
         gone.count += 1;
     }
     gone
@@ -11789,6 +11798,10 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
                         position
                     );
                 }
+            }
+            if let Some(i) = index(&game.scene.vehicles, guid) {
+                let hers = game.scene.player.as_ref().and_then(|p| p.driving) == Some(i);
+                removed_for_good(&mut game.scene.vehicles[i], c, hers);
             }
             // Gone, or hidden, while she waited to get in: the wait ends
             // on the next step as if it had run out, so she stays out (and
@@ -14011,7 +14024,7 @@ mod tests {
             } = &mut game;
             let physics = &mut scene.world.as_mut().unwrap().physics;
             let vehicles = &mut scene.vehicles;
-            gunships.fly(physics, vehicles, Vec3::ZERO, Vec3::ZERO, || 0.5, DT);
+            gunships.fly(physics, vehicles, Vec3::ZERO, Vec3::ZERO, None, || 0.5, DT);
             physics.step(DT);
             been.push(physics.vehicle_transform(id).unwrap().w_axis.truncate());
             for (by, done) in gunships.take_ended() {
@@ -14413,9 +14426,44 @@ mod tests {
         // Nor are they parked ahead of her as a vehicle of ours would be.
         assert!(!vehicles.iter().any(crate::game::parkable));
         assert!(crate::game::parkable(&parked(None, None)));
+        // Its two slots are empty, for the next that load.
+        assert_eq!(crate::vehicles_there(&vehicles), 2);
         // Nothing of the layer's left to take a second time.
         let again = super::layer_vehicles_gone(&mut vehicles, None, &[0xfa056, 0xfa47a]);
         assert_eq!(again, super::LayerVehiclesGone::default());
+    }
+
+    /// A vehicle the scripts made and then remove leaves an empty slot. A
+    /// layer's keeps its entry, as the layer may bring it again, and so
+    /// does one that only moves.
+    #[test]
+    fn what_the_scripts_made_and_remove_is_gone_for_good() {
+        use crate::scene::tests::parked;
+        let made = m2_game::api::FIRST_SPAWNED + 5;
+        let after = |guid, remove, hers: bool| {
+            let mut backend = m2_render::NullBackend::new();
+            let scene = crate::Scene::new(&mut backend).unwrap();
+            let mut game = Game::new(scene, crate::FlyCamera::looking_at(Vec3::ZERO, Vec3::Z));
+            let m = Mission::new(GameData::default(), "Mattias", [0.0; 3]).unwrap();
+            game.scene.vehicles = vec![parked(None, Some(guid))];
+            let mut p = crate::player::Player::new(0.0, 0.0, 0.0, None);
+            p.driving = hers.then_some(0);
+            game.scene.player = Some(p);
+            let c = match remove {
+                true => Command::Remove(guid),
+                false => Command::Move {
+                    guid,
+                    position: [0.0; 3],
+                },
+            };
+            obey(&mut game, &m, &mut Fleet::default(), &c);
+            let v = &game.scene.vehicles[0];
+            (v.gone, v.guid)
+        };
+        assert_eq!(after(made, true, false), (true, None));
+        assert_eq!(after(made, false, false), (false, Some(made)));
+        assert_eq!(after(made, true, true), (false, Some(made)));
+        assert_eq!(after(0xfa056, true, false), (false, Some(0xfa056)));
     }
 
     #[test]

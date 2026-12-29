@@ -159,6 +159,15 @@ impl Grappler {
         self.line = Line::Idle;
     }
 
+    /// Lets go of the vehicle that was in slot `i`: another has it now.
+    pub fn forget_vehicle(&mut self, i: usize) {
+        if let Line::Flying { vehicle, .. } | Line::Reeling { vehicle, .. } = self.line
+            && vehicle == i
+        {
+            self.release();
+        }
+    }
+
     /// Picks the helicopter she aims at, on foot, between the line's least
     /// and farthest reach; `look` is where the camera looks.
     pub fn aim(&mut self, game: &Game, look: Vec3) {
@@ -427,6 +436,25 @@ pub fn entrance(game: &Game, i: usize) -> Option<Vec3> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The line lets go once another vehicle has its helicopter's slot, not
+    /// for another slot.
+    #[test]
+    fn the_line_lets_go_of_a_slot_another_vehicle_has() {
+        let mut g = Grappler {
+            line: Line::Flying {
+                vehicle: 1,
+                hook: Vec3::ZERO,
+                flown: 0.0,
+                time: 0.0,
+            },
+            ..Default::default()
+        };
+        g.forget_vehicle(0);
+        assert!(g.grappling());
+        g.forget_vehicle(1);
+        assert!(!g.grappling());
+    }
 
     #[test]
     fn she_is_reeled_at_the_reel_speed_and_let_go_short_of_it() {
