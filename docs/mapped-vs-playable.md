@@ -377,7 +377,8 @@ awk -F'\t' '$1 == "none" && $3 > 0' natives.txt
 
 The second line gives 59 `empty`, 756 `function` and 205 `none`. The third
 lists 27 names that scripts call. Taken from it: `Sys.ToStringL` (Lua's own
-`tostring` answers), the eight `Gui._Marker*` (the scripts use the port's
+`tostring` answered then; written since 2026-12-28,
+`crates/m2-game/src/to_string.rs`), the eight `Gui._Marker*` (the scripts use the port's
 `Marker`) and `FactionZone.Init`. That one is written
 (`crates/m2-game/src/ported_init.rs` 45), but a mission puts the game's own zone
 script under the same name (`crates/m2-game/src/mission.rs` 469-471), and without

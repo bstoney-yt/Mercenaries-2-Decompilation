@@ -821,7 +821,7 @@ Sys.SubtitlesEnabled	0x82345B28	lua_Sys_SubtitlesEnabled	implemented	2	2	1
 Sys.Time	0x82345818	lua_Sys_Time	stubbed	0	0	11	0x82345508
 Sys.TimeStampGetElapsed	0x82345438	lua_Sys_TimeStampGetElapsed	implemented	5	4	3	0x821754F0
 Sys.TimeStampMark	0x823453C0	lua_Sys_TimeStampMark	implemented	3	2	2	
-Sys.ToStringL	0x82344170	lua_Sys_ToStringL	stubbed	666	120	15	
+Sys.ToStringL	0x82344170	lua_Sys_ToStringL	implemented	666	120	15	
 Sys.TutorialsEnabled	0x82345B88	lua_Sys_TutorialsEnabled	implemented	6	3	1	
 Sys.WriteToConsole	0x828280B0	(shared empty function)	noop	0	0	0	
 Sys.YAxisInverted	0x82345C50	lua_Sys_YAxisInverted	implemented	1	1	1	

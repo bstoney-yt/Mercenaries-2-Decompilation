@@ -2385,12 +2385,12 @@ impl Mission {
                 if type(t) == "table" then
                   local fields = {}
                   for k, v in pairs(t) do
-                    fields[#fields + 1] = tostring(k) .. "=" .. tostring(v)
+                    fields[#fields + 1] = _tostring(k) .. "=" .. _tostring(v)
                   end
                   table.sort(fields)
                   out[#out + 1] = "script's " .. table.concat(fields, " ")
                 else
-                  out[#out + 1] = "script's entry " .. tostring(t)
+                  out[#out + 1] = "script's entry " .. _tostring(t)
                 end
                 return table.concat(out, "; ")
                 "#,
@@ -2512,7 +2512,7 @@ impl Mission {
                 .ok()
                 .flatten()
         };
-        let cash = get("GetCashQty").unwrap_or(self.world.borrow().cash);
+        let cash = get("GetCashQty").unwrap_or(f64::from(self.world.borrow().cash));
         (cash, get("GetFuelQty").unwrap_or(0.0))
     }
 

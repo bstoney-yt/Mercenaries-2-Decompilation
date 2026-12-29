@@ -2018,13 +2018,21 @@ impl MissionLink {
 
     /// Puts her cash, fuel and support stock back as a save had them:
     /// what she has now is made up to it the scripts' way
-    /// ([`Mission::give_resources`], `MrxPmc.SetSupportQty`).
+    /// ([`Mission::give_resources`], `MrxPmc.SetSupportQty`). An old TOML
+    /// save may hold parts of a dollar or of a unit of fuel: they are cut
+    /// off first, as the engine's whole numbers have none
+    /// ([`m2_game::money`]); cut off the difference, they could leave one
+    /// too many.
     pub fn restore(&mut self, pmc: &crate::save::PmcSave) {
         let State::Running(m) = &mut self.state else {
             return;
         };
         let (cash, fuel) = m.resources();
-        m.give_resources(pmc.cash - cash, pmc.fuel - fuel, "[Generic.Pickups]");
+        m.give_resources(
+            pmc.cash.trunc() - cash,
+            pmc.fuel.trunc() - fuel,
+            "[Generic.Pickups]",
+        );
         for (key, count) in &pmc.stock {
             let code = format!("MrxPmc.SetSupportQty({key:?}, {count})");
             if let Err(e) = m.run(&code, "restore stock") {
@@ -15939,6 +15947,42 @@ mod tests {
             .unwrap();
         all.into_iter()
             .partition(|l| l.starts_with("/string tEquipment"))
+    }
+
+    /// A save from when the port kept money as fractions: the whole part
+    /// comes back, whether she holds less than it or more, and what is saved
+    /// from then on reads back the same.
+    #[test]
+    fn an_old_save_with_parts_of_a_dollar_loads_whole() {
+        use crate::save::SaveGame;
+        for (cash, fuel) in [(10, 20), (900_000, 290)] {
+            let old = SaveGame::from_toml(
+                "version = 1\nhero = \"jennifer\"\n\
+                 [pmc]\ncash = 125000.7\nfuel = 240.6\nstock = []\n",
+            )
+            .unwrap();
+            // The scripts' own way to the engine's cash and fuel.
+            let scripts = format!(
+                "MrxPmc = {{
+                     GetCashQty = function() return Player.GetCash() end,
+                     GetFuelQty = function() return Player.GetFuel() end,
+                     AddCashQty = function(n) Player.SetCash(Player.GetCash() + n) end,
+                     AddFuelQty = function(n) Player.AddFuel(n) end,
+                 }}
+                 Player.SetCash({cash}) Player.SetFuel({fuel})"
+            );
+            let mut game = test_game();
+            let mut link = linked_from(&mut game, None, "", &scripts, Default::default());
+            // As `load_from` does with a save from before the scripts' data.
+            link.restore(old.pmc.as_ref().unwrap());
+            assert_eq!(link.resources(), Some((125_000.0, 240.0)), "from {cash}");
+            let again = SaveGame {
+                pmc: link.pmc_save(),
+                ..SaveGame::of(crate::hero::Hero::Jennifer)
+            };
+            let back = SaveGame::from_record(&again.to_record(1_795_000_000).unwrap()).unwrap();
+            assert_eq!(back.pmc, again.pmc);
+        }
     }
 
     /// Loads a save whose weapon list is `equipment`, through the file's

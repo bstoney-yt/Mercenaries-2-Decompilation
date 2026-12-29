@@ -132,7 +132,7 @@ start porting.
 
 | Native | Handler | Port | Script sites | Engine calls |
 |---|---|---|---|---|
-| `Sys.ToStringL` | 0x82344170 | stubbed | 666 | only binding helpers |
+| `Sys.ToStringL` | 0x82344170 | implemented | 666 | only binding helpers |
 | `Graphics.Atmosphere.SetValue` | 0x82318E40 | implemented | 109 | 0x8224FF18 |
 | `Graphics.Atmosphere.SetColorValue` | 0x82318FA0 | implemented | 78 | 0x82251298 |
 | `Gui._MarkerRemove` | 0x8231BB20 | stubbed | 26 | 0x82382280 |
