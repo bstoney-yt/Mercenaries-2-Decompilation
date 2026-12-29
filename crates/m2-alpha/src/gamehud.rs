@@ -9049,12 +9049,61 @@ mod tests {
     }
 }
 
+/// The thread's end of a [`GameHud::test_shell`].
+#[cfg(test)]
+pub struct TestShell {
+    tx: Sender<Output>,
+    /// Kept, so the HUD's own end stays open.
+    _rx: Receiver<HudState>,
+}
+
+#[cfg(test)]
+impl TestShell {
+    /// A frame with nothing drawn and `shell`'s news.
+    pub fn frame(&self, shell: ShellNews) {
+        let out = Output::Frame {
+            prims: Vec::new(),
+            images: Vec::new(),
+            log: Vec::new(),
+            callbacks: Vec::new(),
+            callback_args: Vec::new(),
+            posts: Vec::new(),
+            choices: Vec::new(),
+            shell: Box::new(shell),
+            pause: Box::default(),
+        };
+        self.tx.send(out).unwrap();
+    }
+
+    /// The scripts could not start, or broke.
+    pub fn fail(&self) {
+        self.tx.send(Output::Failed("made up".into())).unwrap();
+    }
+}
+
+#[cfg(test)]
+impl GameHud {
+    /// A front end still loading, whose thread is the test: what it says
+    /// is heard at the next update.
+    pub fn test_shell() -> (Self, TestShell) {
+        let mut hud = paint_tests::test_hud(Status::Loading, Vec::new());
+        let (tx, state) = channel();
+        let (out, rx) = channel();
+        (hud.tx, hud.rx) = (tx, rx);
+        let end = TestShell {
+            tx: out,
+            _rx: state,
+        };
+        (hud, end)
+    }
+}
+
 #[cfg(test)]
 mod paint_tests {
     use super::*;
 
     /// A HUD with no thread behind it, at `status`, holding `prims`.
-    fn test_hud(status: Status, prims: Vec<Prim>) -> GameHud {
+    pub(super) fn test_hud(status: Status, prims: Vec<Prim>) -> GameHud {
         let (tx, _rx) = channel();
         let (_tx, rx) = channel();
         GameHud {

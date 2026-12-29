@@ -8,10 +8,12 @@
 //! is ([`GameHud::start_shell`]): every key goes to them, the backdrop
 //! movie they ask for plays in their movie widget's box under them, and a
 //! new game they start starts play as the character they chose. Until they
-//! are up (or if they cannot start), the main menu's backdrop loops under
-//! a stand-in prompt, where left and right pick the hero (the shell's own
-//! `shell_mainmenu_<hero>` backdrops, else `shell_mainmenu`) and Enter
-//! starts as them. Play's movies (`01_AOA_J` before the first
+//! are up the screen is black and keys do nothing (what the original shows
+//! there and what it does with a key: `docs/fidelity/gaps/front-end-loading.md`).
+//! Only if they cannot start, or break, the main menu's backdrop loops under
+//! a stand-in prompt (invented), where left and right pick the hero (the
+//! shell's own `shell_mainmenu_<hero>` backdrops, else `shell_mainmenu`)
+//! and Enter starts as them. Play's movies (`01_AOA_J` before the first
 //! contract, `02_AOB_J` after it) come from `WifMissionFlow`'s
 //! `_PlayMovie` through [`MissionLink::take_movie`], with their subtitles
 //! when the scripts ask for them (see [`crate::subtitles`]).
@@ -79,7 +81,9 @@ pub struct Flow {
     /// What they are drawn with: not read yet, or read (None if they could
     /// not be).
     captions: Option<Option<Captions>>,
-    /// The shell's menus, in the front end.
+    /// The shell's menus, in the front end: loading, up or just failed.
+    /// None there: they could not start, and the stand-in is up
+    /// ([`Flow::stand_in`]).
     shell: Option<GameHud>,
     /// Keys for them since the last frame (Flash's codes, down or up).
     shell_keys: Vec<(i32, bool)>,
@@ -231,8 +235,8 @@ impl Flow {
         self.intro_started.take()
     }
 
-    /// Whether the stage is the front end with its menus up (or the
-    /// stand-in), past the boot movies.
+    /// Whether the stage is the front end, past the boot movies: its menus
+    /// up or still loading, or the stand-in.
     pub fn at_front_end(&self) -> bool {
         self.stage == Stage::FrontEnd
     }
@@ -303,6 +307,11 @@ impl Flow {
             return;
         }
         if self.stage == Stage::FrontEnd {
+            if !self.stand_in() {
+                // Still loading: nothing on screen to answer (invented; an
+                // Enter too many at the boot movies started a new game).
+                return;
+            }
             match code {
                 KeyCode::ArrowLeft | KeyCode::KeyA => self.step = -1,
                 KeyCode::ArrowRight | KeyCode::KeyD => self.step = 1,
@@ -335,6 +344,18 @@ impl Flow {
         self.shell.as_ref().is_some_and(GameHud::ready)
     }
 
+    /// The front end's menus could not start: our own prompt stands in.
+    fn stand_in(&self) -> bool {
+        self.stage == Stage::FrontEnd && self.shell.is_none()
+    }
+
+    /// The world's music and sounds hush under a movie or the front end.
+    fn hush(mixer: &mut Mixer) {
+        for c in [m2_engine::Category::Music, m2_engine::Category::World] {
+            mixer.fade(c, 0.0, 0.25);
+        }
+    }
+
     fn open(&mut self, name: &str, mixer: &mut Mixer) -> bool {
         self.movie = None;
         self.backdrop = None;
@@ -343,10 +364,7 @@ impl Flow {
         };
         match Movie::open(ffmpeg, &self.install, name) {
             Ok(m) => {
-                // The world's music and sounds hush under the movie.
-                for c in [m2_engine::Category::Music, m2_engine::Category::World] {
-                    mixer.fade(c, 0.0, 0.25);
-                }
+                Self::hush(mixer);
                 self.movie = Some(m);
                 true
             }
@@ -357,7 +375,7 @@ impl Flow {
         }
     }
 
-    /// Loops the front end's backdrop for the hero up: theirs, else the
+    /// Loops the stand-in's backdrop for the hero up: theirs, else the
     /// shared one.
     fn open_menu(&mut self, mixer: &mut Mixer) {
         let own = format!("{MENU_MOVIE}_{}", self.hero.name().to_ascii_lowercase());
@@ -399,14 +417,20 @@ impl Flow {
                     }
                     self.stage = Stage::FrontEnd;
                     eprintln!("flow: front end");
+                    // Black until the menus are up.
                     self.shell = Some(GameHud::start_shell(&self.install));
-                    self.open_menu(mixer);
+                    Self::hush(mixer);
                 }
             }
             Stage::FrontEnd => {
                 if self.shell.as_ref().is_some_and(GameHud::failed) {
-                    eprintln!("flow: the shell's menus could not start; the stand-in stays");
+                    eprintln!("flow: the shell's menus could not start; the stand-in is up");
                     self.shell = None;
+                    self.attract = false;
+                    self.wake = false;
+                    self.close(mixer);
+                    self.open_menu(mixer);
+                    return;
                 }
                 if let Some(shell) = &mut self.shell
                     && shell.ready()
@@ -480,6 +504,9 @@ impl Flow {
                     {
                         self.close(mixer);
                     }
+                    return;
+                }
+                if !self.stand_in() {
                     return;
                 }
                 if pressed {
@@ -613,7 +640,7 @@ impl Flow {
     }
 
     /// Draws the movie up (letterboxed on black) and, in the front end,
-    /// its prompt.
+    /// its menus (nothing while they load) or the stand-in's prompt.
     pub fn paint(&mut self, ui: &mut egui::Ui) {
         let screen = ui.ctx().content_rect();
         let painter = ui.painter_at(screen);
@@ -716,7 +743,7 @@ impl Flow {
         }
         if shell && let Some(s) = &self.shell {
             s.paint_over(&painter);
-        } else if self.stage == Stage::FrontEnd {
+        } else if self.stand_in() {
             let size = (screen.height() * 0.035).max(14.0);
             painter.text(
                 pos2(screen.center().x, screen.bottom() - screen.height() * 0.18),
@@ -796,6 +823,139 @@ mod tests {
         let install = Install::find(&root).unwrap();
         std::fs::remove_dir_all(&root).unwrap();
         Flow::new(install, false, false, Hero::default(), subtitles)
+    }
+
+    /// A flow at its boot stage with no boot movies left, over a made-up
+    /// install whose menu backdrop opens: a bare Bink header, and this
+    /// test program as the decoder (it refuses the arguments and ends).
+    /// And the install, to remove.
+    fn at_boot(dir: &str) -> (Flow, PathBuf) {
+        let root = std::env::temp_dir().join(format!("m2-flow-{dir}-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("data").join("Movies")).unwrap();
+        std::fs::write(root.join("data").join("vz.wad"), []).unwrap();
+        let mut head = [0u8; 44];
+        head[..4].copy_from_slice(b"BIKi");
+        for (at, v) in [(8, 300u32), (20, 60), (24, 72), (28, 30), (32, 1)] {
+            head[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        std::fs::write(
+            root.join("data/Movies").join(format!("{MENU_MOVIE}.bik")),
+            head,
+        )
+        .unwrap();
+        let install = Install::find(&root).unwrap();
+        let mut f = Flow::new(install, true, false, Hero::Chris, false);
+        f.ffmpeg = Some(std::env::current_exe().unwrap());
+        (f, root)
+    }
+
+    /// Paints a frame: whether all of it is black, and the words on it.
+    fn painted(f: &mut Flow) -> (bool, Vec<String>) {
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(crate::ui::headless_input(1280, 708, 0.0), |ui| f.paint(ui));
+        out.textures_delta.clear();
+        let mut black = true;
+        let mut words = Vec::new();
+        for s in out.shapes {
+            match s.shape {
+                egui::Shape::Noop => {}
+                egui::Shape::Rect(r) if r.fill == Color32::BLACK && r.brush.is_none() => {}
+                egui::Shape::Text(t) => {
+                    black = false;
+                    words.push(t.galley.text().to_owned());
+                }
+                _ => black = false,
+            }
+        }
+        (black, words)
+    }
+
+    const PROMPT: &str = "Left/Right to choose, Enter to start";
+
+    /// Between the boot movies and the title: the menu's backdrop and the
+    /// stand-in's prompt showed there for as long as the menus loaded, and
+    /// an Enter meant for the last boot movie started a new game.
+    #[test]
+    fn nothing_shows_while_the_menus_load() {
+        let mut mixer = Mixer::new(48_000);
+        let (mut f, root) = at_boot("loading");
+        f.tick(None, &mut mixer);
+        assert!(f.at_front_end());
+        assert!(f.movie.is_none(), "no backdrop until the menus ask");
+
+        // The menus take their time: a front end that has said nothing.
+        let (shell, end) = GameHud::test_shell();
+        f.shell = Some(shell);
+        for code in [KeyCode::ArrowRight, KeyCode::Enter, KeyCode::Space] {
+            f.key(code);
+            f.tap();
+            f.tick(None, &mut mixer);
+            assert_eq!(painted(&mut f), (true, vec![]));
+            assert!(f.at_front_end() && f.movie.is_none());
+            assert_eq!((f.hero, f.take_pick()), (Hero::Chris, None));
+        }
+
+        // Up, they have the keys, and the character chosen there starts.
+        end.frame(crate::gamehud::ShellNews::default());
+        assert_eq!(painted(&mut f), (true, vec![]));
+        f.tick(None, &mut mixer);
+        f.key(KeyCode::ArrowRight);
+        assert_eq!(f.shell_keys, [(39, true), (39, false)]);
+        assert!(f.at_front_end() && f.movie.is_none());
+        end.frame(crate::gamehud::ShellNews {
+            new_game: Some("Jen".into()),
+            ..Default::default()
+        });
+        painted(&mut f);
+        f.tick(None, &mut mixer);
+        assert_eq!(f.stage, Stage::Game);
+        assert_eq!(f.take_pick(), Some(Hero::Jennifer));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// With no menus to be had the stand-in still offers the characters,
+    /// whether they never came up or broke later.
+    #[test]
+    fn the_stand_in_offers_the_characters_when_the_menus_fail() {
+        for was_up in [false, true] {
+            let mut mixer = Mixer::new(48_000);
+            let (mut f, root) = at_boot(if was_up { "broke" } else { "failed" });
+            f.tick(None, &mut mixer);
+            let (shell, end) = GameHud::test_shell();
+            f.shell = Some(shell);
+            if was_up {
+                end.frame(crate::gamehud::ShellNews::default());
+                painted(&mut f);
+                f.tick(None, &mut mixer);
+            }
+            end.fail();
+            assert_eq!(painted(&mut f), (true, vec![]));
+            f.tick(None, &mut mixer);
+            let movie = f.movie.as_ref().expect("the stand-in's backdrop");
+            assert!(movie.name == MENU_MOVIE && movie.looping);
+            assert_eq!(painted(&mut f).1, ["<  Chris  >", PROMPT]);
+
+            f.key(KeyCode::ArrowRight);
+            f.tick(None, &mut mixer);
+            let next = f.hero;
+            assert_ne!(next, Hero::Chris);
+            assert_eq!(painted(&mut f).1, [format!("<  {next}  >"), PROMPT.into()]);
+            f.key(KeyCode::Enter);
+            f.tick(None, &mut mixer);
+            assert_eq!((f.stage, f.take_pick()), (Stage::Game, Some(next)));
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    /// The launcher's Play does not wait for the menus.
+    #[test]
+    fn the_launcher_starts_while_the_menus_load() {
+        let mut mixer = Mixer::new(48_000);
+        let (mut f, root) = at_boot("launcher");
+        f.tick(None, &mut mixer);
+        f.start(Start::NewGame, &mut mixer);
+        assert_eq!((f.stage, f.take_pick()), (Stage::Game, Some(Hero::Chris)));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// A line at the bottom a second in.
