@@ -6782,6 +6782,15 @@ impl Combat {
         self.heavy_rounds().next()
     }
 
+    /// One tick of the crews' guns, for `--gunner-wander-check`: where the
+    /// shells, rockets and lobbed rounds they fire leave from, and their
+    /// velocity. None is left to fly on.
+    pub(crate) fn crew_rounds(&mut self, f: &mut Field<'_>, dt: f32) -> Vec<(Vec3, Vec3)> {
+        self.projectiles.clear();
+        self.crews_fire(f, dt);
+        self.heavy_rounds().collect()
+    }
+
     /// The shells, rockets and lobbed rounds in flight: where, and their
     /// velocity.
     pub(crate) fn heavy_rounds(&self) -> impl Iterator<Item = (Vec3, Vec3)> + '_ {
