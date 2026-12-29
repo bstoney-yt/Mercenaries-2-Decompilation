@@ -1327,6 +1327,14 @@ impl PartStates {
     /// puts it, else the usual states. A part whose destroyed start shows
     /// nothing (a gate's leaf, gone to its pieces) is hidden on the
     /// wreck, not left up intact.
+    ///
+    /// Intact, a part whose `InitState` puts it in no other state and that
+    /// has no `PristineState` shows what `InitState` shows. From the 360
+    /// code: an object's machines start in `InitState` (0x8222D850) and run
+    /// its commands on entering it, as any state's (0x82231078, 0x82231380).
+    /// Of the archive's models only the island fortress has such a part that
+    /// shows anything: its core, `cf37044a`, which was never solid, and
+    /// not drawn until another part was hit.
     fn entered(m: &PartMachine, wrecked: bool) -> Option<usize> {
         let state = |name: u32| m.states.iter().position(|s| s.0 == name);
         let started = |k: usize| m.starts[k].and_then(state);
@@ -1335,7 +1343,9 @@ impl PartStates {
                 .or_else(|| state(STATE_WRECKED))
                 .or_else(|| state(STATE_INTACT))
         } else {
-            started(0).or_else(|| state(STATE_INTACT))
+            started(0)
+                .or_else(|| state(STATE_INTACT))
+                .or_else(|| state(STATE_INIT))
         }
     }
 
@@ -2431,6 +2441,46 @@ mod tests {
         assert_eq!(states.hidden(&nodes, false), vec![false, false, true]);
         // Wrecked: the wreck shows and the leaf is gone with it.
         assert_eq!(states.hidden(&nodes, true), vec![false, true, false]);
+    }
+
+    #[test]
+    fn a_part_that_stays_in_its_init_state_shows_what_that_shows() {
+        // As the island fortress: a slice whose `InitState` puts it in
+        // `PristineState`, and a core that stays in its `InitState`,
+        // which shows it.
+        let machine = |node, states, starts| PartMachine {
+            node: Some(node),
+            states,
+            starts,
+            acts: Vec::new(),
+        };
+        let slice = machine(
+            1,
+            vec![
+                (STATE_INIT, vec![]),
+                (STATE_INTACT, vec![(1, true)]),
+                (STATE_WRECKED, vec![(2, true)]),
+            ],
+            [Some(STATE_INTACT), Some(STATE_WRECKED)],
+        );
+        let core = machine(
+            3,
+            vec![
+                (STATE_INIT, vec![(3, true)]),
+                (STATE_WRECKED, vec![(3, true)]),
+            ],
+            [None, Some(STATE_WRECKED)],
+        );
+        let states = PartStates {
+            switchable: vec![1, 2, 3],
+            machines: vec![slice, core],
+            ..Default::default()
+        };
+        let nodes = vec![Node::default(); 4];
+        assert_eq!(states.hidden(&nodes, false), [false, false, true, false]);
+        // The slice fallen, the core still stands.
+        let fallen = states.hidden_parts(&nodes, |k| k == 0);
+        assert_eq!(fallen, [false, true, false, false]);
     }
 
     #[test]
