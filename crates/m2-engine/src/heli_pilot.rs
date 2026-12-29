@@ -739,10 +739,10 @@ impl HeliPilot {
     /// facing its way and not held over the ground (r6 1, r7 0); coming
     /// in, not facing and measured from its winch (r6 0, r7 1,
     /// [`fly_to_from`](Self::fly_to_from)). Its distances across are its
-    /// winch's ([`HeliPilot::winch`]), else its load's. INVENTED for the
-    /// release's 2 m: which position 0x822AFA18 measures there is not
-    /// proven, so a load up to 2 m off the winch may go further than 2 m
-    /// from the point (see the delivery gap note). An unsteady load it holds over the point
+    /// winch's ([`HeliPilot::winch`]), the release's 2 m too (0x822AFA18
+    /// takes both from the mind's +0xB0), so a load up to 2 m off the winch
+    /// may go further than 2 m from the point; with no winch told, its
+    /// load's (invented). An unsteady load it holds over the point
     /// until it is steady, or (invented) until it has held it there,
     /// unsteady, [`UNSTEADY_HOLD`] s in all: the count is kept while it
     /// drifts out of place and back, and starts again with nothing slung.
@@ -1765,9 +1765,9 @@ mod tests {
         }
     }
 
-    // On a cable it lets go by where its winch is, not its load (invented,
-    // the 360's measured point is not proven), and only while the load
-    // hangs steady; unsteady, it holds over the point.
+    // On a cable it lets go by where its winch is, not its load
+    // (0x822AFA18, the mind's +0xB0), and only while the load hangs steady;
+    // unsteady, it holds over the point.
     #[test]
     fn it_brings_its_winch_over_and_holds_an_unsteady_load() {
         let target = Vec3::ZERO;
@@ -1802,7 +1802,7 @@ mod tests {
         );
     }
 
-    // Invented: the load beside the point and the winch over it, as one
+    // The load beside the point and the winch over it, as one
     // VzaCon001 trial dropped it (load 2.2 m across, winch 0.3 m). The load
     // is 1.9 m off the winch, so it hangs steady and is let go.
     #[test]

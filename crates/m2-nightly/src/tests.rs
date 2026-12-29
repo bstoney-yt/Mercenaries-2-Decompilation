@@ -1499,19 +1499,35 @@ fn deliveries_let_go_out_of_the_release_limits_are_hard_failures() {
             .unwrap()
             .contains("58.9 m across, limit 2")
     );
-    // The winch's distance printed after it is not what is judged.
+    // On a cable the 360 judges the winch, and the load by whether it hangs
+    // steady under it (0x822AFA18, 0x822BCDC8): the load may lie further
+    // off, up to 4 m.
+    let careful = |load: f64, winch: f64, after: &str| {
+        delivery_missed(&format!(
+            "delivery: 7 lets go {load:.1} m across from its point (careful, limit 2), its winch {winch:.1} m across{after}"
+        ))
+    };
+    for after in ["", ", its load steady"] {
+        assert_eq!(careful(2.2, 0.2, after), None);
+        assert_eq!(careful(2.7, 1.0, after), None);
+        assert!(
+            careful(1.3, 2.4, after)
+                .unwrap()
+                .contains("its winch 2.4 m")
+        );
+        assert!(
+            careful(518.2, 0.1, after)
+                .unwrap()
+                .contains("its load 518.2 m")
+        );
+    }
+    assert!(careful(1.3, 0.2, ", its load unsteady").is_some());
+    // Lost on the way: no let-go line comes at all.
     assert!(
         delivery_missed(
-            "delivery: 7 lets go 3.4 m across from its point (careful, limit 2), its winch 1.9 m across"
+            "delivery: 7 lost its load off its cable, itself 50.1 m across from its point"
         )
-        .unwrap()
-        .contains("its load 3.4 m across")
-    );
-    assert_eq!(
-        delivery_missed(
-            "delivery: 7 lets go 1.3 m across from its point (careful, limit 2), its winch 2.4 m across"
-        ),
-        None
+        .is_some()
     );
     assert!(delivery_missed("delivery: 7 lets go late, its delivery not done in 180 s").is_some());
 
@@ -1526,7 +1542,7 @@ fn deliveries_let_go_out_of_the_release_limits_are_hard_failures() {
     assert!(
         a.failures[0]
             .detail
-            .starts_with("2 delivery let-go(s) out of the release limits, "),
+            .starts_with("2 delivery load(s) lost or let go out of the release limits, "),
         "{}",
         a.failures[0].detail
     );

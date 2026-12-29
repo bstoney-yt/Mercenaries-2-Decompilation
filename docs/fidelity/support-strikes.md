@@ -237,17 +237,17 @@ think, for a helicopter mind with a goal:
 1. **Blocked** (`Heli_AvoidBlocked` 0x822AE888): if its way is blocked, it
    sidesteps 10 m to the side at 0.8 speed.
 2. **Nothing on the cable** (winch flag 0x40 clear): it flies away 1000 m
-   straight ahead (`Heli_FlyAway` 0x822AF900). The task is done.
+   straight ahead (`Heli_FlyAway` 0x822AF900, which answers 2: the task
+   keeps running).
 3. **Hover drop** (+0x3C clear):
    - farther than its arrival radius (+0x2C0) across the ground: fly to
      the point (`Heli_FlyTo` 0x822D43A8);
-   - within 2 m, with the cable out (flag 4) and the load's hanging
+   - within 2 m, with the load steady (flag 4) and its hanging
      height at or under the point's: press the winch button twice
      (`Heli_PressWinch` 0x822D3238, action 0xB422F25E) to let go, and
-     settle at its cruise height (+0x58). Which position the 2 m is
-     measured from is not recorded (see [the delivery gap note](gaps/helicopter-delivery.md)). The port reads
-     flag 0x04 as the load hanging steady, not the cable out; the two
-     readings are still to be settled;
+     settle at its cruise height (+0x58). The 2 m are the winch's, and
+     flag 4 is the load hanging steady, not the cable out
+     ([note](gaps/delivery-load-lost.md));
    - otherwise hover over the point (`Heli_HoverAt` 0x822D39F0).
 4. **Drop on the move** (+0x3C set, the careless drop):
    - aim at a point ahead: 0.75 × the distance left, at most **50 m**;
