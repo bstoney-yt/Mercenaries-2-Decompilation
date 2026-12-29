@@ -1401,16 +1401,15 @@ pub struct SeatGun {
 /// From the 360 code: in a seat the HUD takes the seat's weapon for the
 /// drawn one, whatever it fires (`EvGuiWeaponEquipped_Test` 0x8234F338,
 /// `Inventory_GetVehicleWeapon` 0x8228EAE8), and counts its clip and those
-/// of the weapons linked to it (0x8234D030). The port's launchers never
-/// run out ([`m2_engine::weapons::counts_rounds`]), so theirs is shown
-/// full: every pod's clip.
+/// of the weapons linked to it (0x8234D030): every pod's clip, counted
+/// down as she fires.
 fn seat_gun(v: &crate::scene::ParkedVehicle, seat: usize, switch: usize) -> Option<SeatGun> {
     let (w, left) = if seat == 0 && switch == 1 && v.spec.cannon() {
         v.machine_gun()?
     } else {
         let m = v.seat_mount(seat, switch)?;
         let full = || m2_engine::weapons::AiClip::size(m);
-        (&m.weapon, v.rounds_of(&m.weapon).unwrap_or_else(full))
+        (&m.weapon, v.rounds_of(m).unwrap_or_else(full))
     };
     Some(SeatGun {
         template: w.template,
@@ -8311,6 +8310,11 @@ mod tests {
         // The machine gun, its 300 rounds; then both pods' 8 rockets each.
         let mg = seat_gun(&heli, 0, 0);
         let pods = seat_gun(&heli, 0, 1);
+        // Three rockets fired leave 13 of the 16 (0x8234D030).
+        let mut used = crate::combat::tests::gunship(0.0);
+        let launcher = used.spec.armed[1].clone();
+        assert!((0..3).all(|_| used.take_round(&launcher)));
+        assert_eq!(seat_gun(&used, 0, 1).map(|g| g.left), Some(13));
         assert_eq!(
             shown(state(mg.clone(), true), CANNON_GUID),
             (by_hash(0x10), "gun 1".to_owned(), 300, -1, 2)
