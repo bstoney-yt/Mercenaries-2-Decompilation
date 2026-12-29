@@ -616,8 +616,6 @@ struct FrameUniforms {
     shadow: [[f32; 16]; shadow::CASCADES],
     /// View depth where each cascade ends (all 0: no shadows).
     shadow_splits: [f32; 4],
-    /// Metres per shadow texel in each cascade.
-    shadow_texels: [f32; 4],
     /// Clip space back to the world.
     inv_view_proj: [f32; 16],
     /// Haze: Rayleigh scattering, the Mie phase function's g; Mie
@@ -2627,11 +2625,7 @@ impl WgpuBackend {
                     depth_write_enabled: Some(true),
                     depth_compare: Some(wgpu::CompareFunction::Less),
                     stencil: Default::default(),
-                    bias: wgpu::DepthBiasState {
-                        constant: 2,
-                        slope_scale: 2.0,
-                        clamp: 0.0,
-                    },
+                    bias: shadow::BIAS,
                 }),
                 multisample: Default::default(),
                 fragment: key.masked.then(|| wgpu::FragmentState {
@@ -3007,7 +3001,6 @@ impl WgpuBackend {
                 c.matrices.map(|m| m.to_cols_array())
             }),
             shadow_splits: cascades.map_or([0.0; 4], |c| c.splits),
-            shadow_texels: cascades.map_or([0.0; 4], |c| c.texels),
             inv_view_proj: (view.projection * view.view).inverse().to_cols_array(),
             rayleigh: l.haze.rayleigh.extend(l.haze.g).to_array(),
             mie: l.haze.mie.extend(l.haze.inscattering).to_array(),
