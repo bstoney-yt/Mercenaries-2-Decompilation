@@ -880,6 +880,31 @@ fn a_retry_that_reloads_behind_the_loading_screen_is_not_failed() {
     );
 }
 
+/// OilCon001 on the 12-28 nightly, the shape of its second Retry: she lies
+/// dead with nothing timed logged, then the cancel, the Retry and the
+/// contract back 16.6 s on, over 30 s after the last timed line. Not a
+/// failed Retry; one that brings nothing back still is, at its own time.
+#[test]
+fn a_retry_after_a_silent_death_is_timed_from_the_cancel() {
+    let log = |back: bool| {
+        let mut s = String::from("autoplay 4.6 s: on contract Some((\"OilCon001\", 49))\n");
+        s += "autoplay 1053.5 s: at [1.0, 2.0, 3.0], on foot\n";
+        s += "autoplay: contract cancelled (1 so far) after 1066.9 s of play: by her death\n";
+        s += "autoplay: she takes Retry on the failed contract's fanfare (HUD call 9, retry 1)\n";
+        s += "autoplay 1069.9 s: on contract None\n";
+        if back {
+            s += "autoplay 1086.5 s: on contract Some((\"OilCon001\", 49))\n";
+        }
+        s + "autoplay 1120.0 s: at [1.0, 2.0, 3.0], on foot\n"
+    };
+    let failed = |back: bool| {
+        let a = analyse(&log(back), &clean(), &th());
+        (a.failures.into_iter()).find(|f| f.kind == Kind::RetryFailed)
+    };
+    assert_eq!(failed(true), None);
+    assert_eq!(failed(false).and_then(|f| f.at), Some(1066.9));
+}
+
 // ---- Contact sheets ----------------------------------------------------------
 
 #[test]

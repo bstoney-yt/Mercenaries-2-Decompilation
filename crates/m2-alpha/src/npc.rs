@@ -11628,6 +11628,19 @@ impl People {
             .collect()
     }
 
+    /// Those coming after her on foot by a role: who, where they are, and
+    /// the role (its `MaxDistance` is where they give up). Not one the
+    /// scripts sent elsewhere meanwhile, whose role stands.
+    pub fn follow_ranges(&self) -> Vec<(u32, Vec3, FollowRole)> {
+        (self.npcs.iter())
+            .filter(|n| n.alive && matches!(n.brain, Brain::Follow { .. }))
+            .filter_map(|n| {
+                let who = n.spawn?;
+                Some((who, n.character.position, *self.roles.get(&who)?))
+            })
+            .collect()
+    }
+
     /// Those following her are put at `at` (a step apart): for the
     /// autoplay's hops, which she makes past what the alpha can't climb
     /// (a test driver's shortcut, logged as one). How many.

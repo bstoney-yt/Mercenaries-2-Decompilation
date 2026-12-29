@@ -741,6 +741,24 @@ const STANDS_ON: f32 = 1.0;
 /// Standing on the last thing to destroy she steps this far (metres,
 /// invented) past its box, to bring it down from there.
 const STEP_OFF: f32 = 6.0;
+/// On foot she waits for one following her whom she has lost before on
+/// this contract, once they fall this share of their role's `MaxDistance`
+/// behind, until they are within the lesser share: past the whole of it
+/// they give up (0x822D12A8). OilCon001 on the 12-28 nightly: she outran
+/// the executive's 30 m five times in 40 s. One never lost is led as
+/// before. The shares are invented; the limit is the role's.
+const LED_WAIT: f32 = 0.6;
+const LED_GO: f32 = 0.4;
+/// One she waits for who comes no nearer for this long (seconds, invented)
+/// is not waited for again until they have caught up.
+const LED_STUCK: f32 = 8.0;
+/// Driving up to one who followed her and was lost, she stops this near
+/// (metres) and gives them this long (seconds), from [`ACTION_GET_OUT`]
+/// on, to follow again before she gets out: `MrxFollow` takes them up
+/// again within 15 m. Both invented.
+const PICK_UP_NEAR: f32 = 10.0;
+const PICK_UP_FOR: f32 = 5.0;
+
 /// One following her left this far behind (metres) this long (seconds)
 /// is brought to her: a test driver's shortcut, logged, for ways the
 /// alpha has no means of (a VIP off a roof, which a player lifts off by
@@ -1541,6 +1559,18 @@ pub struct Autoplay {
     nuke_tried: Vec<Vec3>,
     /// Seconds one following her has been left behind.
     left_behind: f32,
+    /// Those who have followed her on this contract by a role, and those
+    /// of them she has lost: marked for an action, following no more.
+    led: std::collections::HashSet<u32>,
+    lost: std::collections::HashSet<u32>,
+    /// Those waited for in vain ([`LED_STUCK`]).
+    not_coming: std::collections::HashSet<u32>,
+    /// Who she drives up to to pick up, and since when they are within
+    /// [`ACTION_GET_OUT`].
+    pick_up: Option<(u32, f32)>,
+    /// Waiting for one who follows her: the nearest the last of them has
+    /// come, and when ([`Self::waits_for_led`]).
+    led_wait: Option<(f32, f32)>,
     /// When a driven vehicle's fall was last logged, seconds ([`Self::watch_fall`]).
     fall_logged: f32,
     /// The vehicle she drives, since when and when last, seconds
@@ -1754,6 +1784,14 @@ impl Autoplay {
         self.ground(game);
         if let Some(intent) = self.stack(game, marks, dt) {
             return intent;
+        }
+        for (who, ..) in game.scene.people.follow_ranges() {
+            self.led.insert(who);
+        }
+        for m in marks.iter().filter(|m| m.kind == ACTION_KIND) {
+            if self.led.contains(&m.target) && !game.scene.people.follows_her(m.target) {
+                self.lost.insert(m.target);
+            }
         }
         // Those following her who fall behind (on foot, or while she
         // drives): brought to her after a while (a test shortcut).
@@ -2259,7 +2297,29 @@ impl Autoplay {
                 .map(|m| (m.target, m.at)),
             _ => None,
         };
-        if let Some((target, at)) = acting {
+        // Lost on the way and driven up to: they follow again from close by,
+        // into her vehicle. OilCon001 on the 12-28 nightly: she got out
+        // as the executive got in, and went for another vehicle 115 m off.
+        // (Timed from where she got out before, not from where she stops:
+        // something may stop her short.)
+        let lost = acting.filter(|(target, _)| {
+            self.lost.contains(target)
+                && (game.scene.player.as_ref()).is_some_and(|p| p.driving.is_some())
+        });
+        self.pick_up = self
+            .pick_up
+            .filter(|(who, _)| lost.is_some_and(|(target, _)| target == *who));
+        if let Some((target, at)) = lost
+            && self.pick_up.is_none()
+            && (at - game.focus()).with_y(0.0).length() < ACTION_GET_OUT
+        {
+            self.pick_up = Some((target, self.clock));
+        }
+        let picking_up = lost.is_some()
+            && self
+                .pick_up
+                .is_none_or(|(_, t)| self.clock - t <= PICK_UP_FOR);
+        if let Some((target, at)) = acting.filter(|_| !picking_up) {
             // Prompts are taken on foot: driving up to it she gets out
             // (round 30 sat in a tank 6 m from PlayerLocation_PMC for
             // 3700 s).
@@ -2349,6 +2409,7 @@ impl Autoplay {
         }
         match self.goal.clone() {
             None => self.idle(game, dt),
+            Some(Goal::Reach { at, .. }) if picking_up => self.travel(game, at, PICK_UP_NEAR, dt),
             Some(Goal::Reach { at, .. }) if acting.is_some() || close => {
                 self.travel(game, at, ACTION_ARRIVE, dt)
             }
@@ -2594,6 +2655,9 @@ impl Autoplay {
     /// The contract she is on changed: to another (`on`), or to none.
     pub fn contract_changed(&mut self, on: bool) {
         self.contract_since = on.then_some(self.clock);
+        self.led.clear();
+        self.lost.clear();
+        self.not_coming.clear();
     }
 
     /// The goal chosen (`chosen`), put off while [`bounds_to_come`].
@@ -3986,12 +4050,82 @@ impl Autoplay {
         }
     }
 
+    /// Whether she stands to let one following her catch up ([`LED_WAIT`]):
+    /// going somewhere, not in a fight, a race or the water, nor outside
+    /// the regions she is kept in. The seconds she stands count towards no
+    /// hop, nor against the ride she is going for.
+    fn waits_for_led(&mut self, game: &Game, here: Vec3, dt: f32) -> bool {
+        let going = matches!(self.goal, Some(Goal::Reach { .. } | Goal::Board(_)))
+            && !self.racing()
+            && !game.scene.player.as_ref().is_some_and(|p| p.swimming())
+            && (self.keep.is_empty() || within(&self.keep, here));
+        let waiting = self.led_wait.is_some();
+        // Those too far back, and the farthest of them.
+        let mut behind: Vec<u32> = Vec::new();
+        let mut farthest = 0.0f32;
+        for (who, at, role) in game.scene.people.follow_ranges() {
+            let d = (at - here).with_y(0.0).length();
+            // Never nearer than they come by themselves.
+            let go = (role.max_distance * LED_GO).max(role.move_distance + 1.0);
+            let wait = (role.max_distance * LED_WAIT).max(go);
+            if d <= go {
+                self.not_coming.remove(&who);
+            }
+            if d > if waiting { go } else { wait }
+                && self.lost.contains(&who)
+                && !self.not_coming.contains(&who)
+            {
+                behind.push(who);
+                farthest = farthest.max(d);
+            }
+        }
+        if behind.is_empty() || !going {
+            self.led_wait = None;
+            return false;
+        }
+        let (best, since) = match self.led_wait {
+            Some((best, since)) if farthest > best - 1.0 => (best, since),
+            _ => (farthest, self.clock),
+        };
+        if !waiting {
+            eprintln!(
+                "autoplay {:.1} s: waiting for one following her, {farthest:.0} m behind",
+                self.clock
+            );
+        }
+        if self.clock - since > LED_STUCK {
+            eprintln!(
+                "autoplay {:.1} s: {} following her no nearer in {LED_STUCK:.0} s, {farthest:.0} m behind: going on",
+                self.clock,
+                behind.len()
+            );
+            self.not_coming.extend(behind);
+            self.led_wait = None;
+            return false;
+        }
+        self.led_wait = Some((best, since));
+        self.best.1 += dt;
+        if let Some((_, at)) = &mut self.moved {
+            *at += dt;
+        }
+        if let Some((_, _, since)) = &mut self.wander {
+            *since += dt;
+        }
+        if let Some((_, since)) = &mut self.boarding {
+            *since += dt;
+        }
+        true
+    }
+
     /// On foot to within `arrive` of `at` (then round it, as said at
     /// [`CIRCLE_AFTER`]).
     fn walk(&mut self, game: &mut Game, at: Vec3, arrive: f32, dt: f32) -> Intent {
         let Some(here) = game.scene.player.as_ref().map(|p| p.character.position) else {
             return Intent::default();
         };
+        if self.waits_for_led(game, here, dt) {
+            return Intent::default();
+        }
         let at = keep_goal(&self.keep, here, at);
         let d = (at - here).with_y(0.0).length();
         let mut target = self.waypoint(game, None, here, at, RUN);
@@ -9935,6 +10069,35 @@ mod tests {
         game
     }
 
+    /// A vehicle parked at the origin.
+    fn parked(spec: m2_engine::VehicleSpec) -> crate::scene::ParkedVehicle {
+        crate::scene::ParkedVehicle {
+            spec,
+            model: crate::npc::tests::empty_model(),
+            id: None,
+            wrecked: false,
+            guid: Some(0x82),
+            spot: Some((0x82, Vec3::ZERO, 0.0)),
+            crew: Vec::new(),
+            turret: 0.0,
+            hijack_nodes: Vec::new(),
+            door_turns: Vec::new(),
+            gun: 0.0,
+            aims: Vec::new(),
+            rolled: 0.0,
+            fake_wheels: None,
+            fired: 0,
+            mg_fired: 0,
+            mount_fired: Vec::new(),
+            damage: 0.0,
+            hit: 0.0,
+            parts: None,
+            loose: Vec::new(),
+            debris_thrown: false,
+            gone: false,
+        }
+    }
+
     fn stand_at(game: &mut Game, at: Vec3) {
         game.scene.player.as_mut().unwrap().character.position = at;
     }
@@ -10024,6 +10187,192 @@ mod tests {
         assert_eq!(went(-3.0), 8);
     }
 
+    const EXEC: u32 = 7;
+
+    /// Her on foot at the origin, and [`EXEC`] following her as the
+    /// scripts' `MrxFollow` has it: a move from 4 m, given up past 30 m.
+    fn led_game() -> Game {
+        use crate::npc::tests::{ground, kind, spawn};
+        let mut game = on_foot_among(vec![]);
+        let mut physics = ground();
+        let people = &mut game.scene.people;
+        people.kinds.push(kind("vz_hum_soldier", false));
+        let layers = [spawn(EXEC, "VZ Soldier 01", 0.0)];
+        for _ in 0..30 {
+            people.update(&mut physics, &layers, Vec3::ZERO, None, 1.0 / 60.0);
+        }
+        let role = m2_game::follow_role::FollowRole {
+            target: 1,
+            min_distance: 2.0,
+            move_distance: 4.0,
+            max_distance: 30.0,
+            priority: 12.6,
+            idle_priority: -0.9,
+            hard: true,
+        };
+        people.follow(EXEC, Some(4.0), Some(role));
+        assert_eq!(people.follow_ranges().len(), 1);
+        stand_at(&mut game, Vec3::ZERO);
+        put_exec(&mut game, Vec3::ZERO);
+        game
+    }
+
+    /// The bot having lost [`EXEC`] once, who follows her again.
+    fn lost_once(game: &mut Game) -> Autoplay {
+        let mut auto = Autoplay::default();
+        auto.step(game, &[], &[], &[], 1.0 / 60.0);
+        let (_, _, role) = game.scene.people.follow_ranges()[0];
+        game.scene.people.follow(EXEC, None, None);
+        let marks = [marked(EXEC, ACTION_KIND, Vec3::Z * 40.0)];
+        auto.step(game, &marks, &[], &[], 1.0 / 60.0);
+        assert!(auto.lost.contains(&EXEC));
+        game.scene.people.follow(EXEC, Some(4.0), Some(role));
+        auto
+    }
+
+    fn put_exec(game: &mut Game, at: Vec3) {
+        let people = &mut game.scene.people;
+        let i = people.index_of(EXEC).unwrap();
+        people.npcs[i].character.position = at;
+    }
+
+    fn marked(target: u32, kind: &str, at: Vec3) -> Mark {
+        Mark {
+            target,
+            kind: kind.into(),
+            name: "Made-up mark".into(),
+            at,
+            alive: true,
+            mission: None,
+            secondary: false,
+        }
+    }
+
+    /// OilCon001 on the 12-28 nightly, on made-up ground: she covers
+    /// up to 12 m/s and the executive 5.7 (both from its log), and 30 m
+    /// behind he gives up. Having lost him once she waits for him on the way,
+    /// gets there with him
+    /// at no great loss of time, and never hops. The places are moved here
+    /// by the steps' clock. Bot behaviour, not the game's.
+    #[test]
+    fn she_does_not_outrun_one_following_her() {
+        const DT: f32 = 1.0 / 60.0;
+        let place = Vec3::Z * 120.0;
+        let mut game = led_game();
+        let mut auto = lost_once(&mut game);
+        let (mut her, mut him) = (0.0f32, 0.0f32);
+        let mut took = 0.0;
+        while her < place.z - 3.0 {
+            stand_at(&mut game, Vec3::Z * her);
+            put_exec(&mut game, Vec3::Z * him);
+            let steps = game.scene.people.follow_steps(Some((Vec3::Z * her, false)));
+            assert!(steps.is_empty(), "{steps:?} at {her:.0} m");
+            let marks = [marked(0x51, "deliverable", place)];
+            let go = auto.step(&mut game, &marks, &[], &[], DT);
+            if go.movement != Vec2::ZERO {
+                her += 12.0 * DT;
+            }
+            if her - him > 4.0 {
+                him += 5.7 * DT;
+            }
+            took += DT;
+            assert!(took < 25.0, "at {her:.0} m, him at {him:.0} m");
+        }
+        assert!(auto.hops.is_empty());
+    }
+
+    /// Steps till she walks on toward a place 100 m off, with [`EXEC`] 20 m
+    /// behind her and staying there: the seconds she stood.
+    fn stands_for(game: &mut Game, auto: &mut Autoplay) -> f32 {
+        const DT: f32 = 1.0 / 60.0;
+        let marks = [marked(0x51, "deliverable", Vec3::Z * 100.0)];
+        put_exec(game, Vec3::NEG_Z * 20.0);
+        let mut stood = 0.0;
+        while auto.step(game, &marks, &[], &[], DT).movement == Vec2::ZERO {
+            stood += DT;
+            assert!(stood < 60.0, "she stands for good");
+        }
+        stood
+    }
+
+    /// One held up on the way is waited for once, not without end, and
+    /// again once he has caught up.
+    #[test]
+    fn one_who_comes_no_nearer_is_not_waited_for_again() {
+        let mut game = led_game();
+        let mut auto = lost_once(&mut game);
+        let stood = stands_for(&mut game, &mut auto);
+        assert!((stood - LED_STUCK).abs() < 1.0, "{stood}");
+        for _ in 0..60 {
+            assert_eq!(stands_for(&mut game, &mut auto), 0.0);
+        }
+        put_exec(&mut game, Vec3::NEG_Z * 5.0);
+        auto.step(
+            &mut game,
+            &[marked(0x51, "deliverable", Vec3::Z * 100.0)],
+            &[],
+            &[],
+            1.0 / 60.0,
+        );
+        assert!(stands_for(&mut game, &mut auto) > 1.0);
+    }
+
+    /// Not waited for: one she never lost (other contracts' escorts, led as
+    /// before), one whose role lets him farther behind, and one the scripts
+    /// sent along a route, whose role stands but who doesn't come.
+    #[test]
+    fn only_one_lost_before_and_following_is_waited_for() {
+        let mut game = led_game();
+        assert_eq!(stands_for(&mut game, &mut Autoplay::default()), 0.0);
+
+        let mut game = led_game();
+        let mut auto = lost_once(&mut game);
+        let (_, _, mut role) = game.scene.people.follow_ranges()[0];
+        role.max_distance = 50.0;
+        game.scene.people.follow(EXEC, Some(4.0), Some(role));
+        assert_eq!(stands_for(&mut game, &mut auto), 0.0);
+
+        let mut game = led_game();
+        let mut auto = lost_once(&mut game);
+        game.scene.people.walk(EXEC, vec![Vec3::NEG_Z * 20.0]);
+        assert!(game.scene.people.follows_her(EXEC));
+        assert_eq!(stands_for(&mut game, &mut auto), 0.0);
+    }
+
+    /// OilCon001 on the 12-28 nightly, on made-up places: driving back to
+    /// the executive she had lost, she got out 15 m from him, just as he
+    /// followed again and got in. She stays at the wheel for him, for a
+    /// while; for a prompt on anyone else she gets out, as before.
+    #[test]
+    fn she_stays_at_the_wheel_for_one_she_lost() {
+        const DT: f32 = 1.0 / 60.0;
+        let gets_out = |lost: bool, waited: Option<f32>| {
+            let mut game = led_game();
+            let mut auto = Autoplay::default();
+            if lost {
+                auto.step(&mut game, &[], &[], &[], DT);
+            }
+            game.scene.people.follow(EXEC, None, None);
+            let spec = crate::npc::tests::tank(Default::default());
+            game.scene.vehicles.push(parked(spec));
+            game.scene.player.as_mut().unwrap().driving = Some(0);
+            let at = game.focus() + Vec3::Z * 12.0;
+            put_exec(&mut game, at);
+            let marks = [marked(EXEC, ACTION_KIND, at)];
+            auto.step(&mut game, &marks, &[], &[], DT);
+            assert!(matches!(auto.goal, Some(Goal::Reach { target: EXEC, .. })));
+            // Stopped where she is, 12 m off, short of [`PICK_UP_NEAR`].
+            for _ in 0..(waited.unwrap_or(0.0) / DT) as usize {
+                auto.step(&mut game, &marks, &[], &[], DT);
+            }
+            auto.leave
+        };
+        assert!(!gets_out(true, None));
+        assert!(!gets_out(true, Some(PICK_UP_FOR - 1.0)));
+        assert!(gets_out(true, Some(PICK_UP_FOR + 1.0)));
+        assert!(gets_out(false, None));
+    }
+
     /// OilCon052 on the 12-28 nightly, on made-up places: driving, she goes
     /// to the outpost's flag, and by it she gets out, to call its soldiers in
     /// on foot; she sat in the vehicle there for 570 s. Bot behaviour, not
@@ -10041,31 +10390,7 @@ mod tests {
             if let Some(kind) = kind {
                 spec.kind = kind.to_owned();
             }
-            game.scene.vehicles.push(crate::scene::ParkedVehicle {
-                spec,
-                model: crate::npc::tests::empty_model(),
-                id: None,
-                wrecked: false,
-                guid: Some(0x82),
-                spot: Some((0x82, Vec3::ZERO, 0.0)),
-                crew: Vec::new(),
-                turret: 0.0,
-                hijack_nodes: Vec::new(),
-                door_turns: Vec::new(),
-                gun: 0.0,
-                aims: Vec::new(),
-                rolled: 0.0,
-                fake_wheels: None,
-                fired: 0,
-                mg_fired: 0,
-                mount_fired: Vec::new(),
-                damage: 0.0,
-                hit: 0.0,
-                parts: None,
-                loose: Vec::new(),
-                debris_thrown: false,
-                gone: false,
-            });
+            game.scene.vehicles.push(parked(spec));
             let mut p = Player::new(0.0, 0.0, 0.0, None);
             p.driving = driving.then_some(0);
             p.landed = true;
