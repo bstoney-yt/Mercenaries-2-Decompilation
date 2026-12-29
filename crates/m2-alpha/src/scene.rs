@@ -5347,11 +5347,10 @@ impl Scene {
                 None
             };
             model.draw_posed_face(backend, queue, body, &nodes, &skin, None, face)?;
-            // Riding, she has no dark patch, as nobody aboard does
-            // (0x8229B478).
-            if player.driving.is_none() && !player.seated {
-                let at = if fallen { npc::lying_at(&nodes) } else { body };
-                blobs.push((model.hash, model.bounds, at, true));
+            // Riding or limp she has no dark patch, as nobody aboard or
+            // limp does (0x8229B478).
+            if player.driving.is_none() && !player.seated && !fallen {
+                blobs.push((model.hash, model.bounds, body, true));
             }
             // Throwing, the grenade is in her hand until it goes; calling
             // a support strike, the designator is. Her rifle is her own or
@@ -5479,8 +5478,8 @@ impl Scene {
                     (first, 0.0),
                 ));
                 queue.place("person", n.uid, &nodes);
+                // Limp, they have no dark patch (0x82427828, 0x8229B478).
                 model.draw_posed_as(backend, queue, Mat4::IDENTITY, &nodes, &skin, outfit)?;
-                blobs.push((model.hash, model.bounds, npc::lying_at(&nodes), true));
                 continue;
             }
             let (nodes, skin) = n.rig.posed();
@@ -5498,7 +5497,9 @@ impl Scene {
                 }
             }
             model.draw_posed_face(backend, queue, body, &nodes, &skin, outfit, face)?;
-            blobs.push((model.hash, model.bounds, body, true));
+            if !n.rides() {
+                blobs.push((model.hash, model.bounds, body, true));
+            }
             // Only what their template hands them.
             if let Some(w) = self.arsenal.in_persons_hand(n)
                 && let Some(at) =
@@ -5518,7 +5519,7 @@ impl Scene {
             backend.draw_blobs(&boxes)?;
             self.dark_patches = boxes.iter().map(|b| b.to_world.w_axis.truncate()).collect();
         }
-        // Those riding have no dark patch (0x8229B478).
+        // Those riding have no dark patch either (0x8229B478).
         let riders = self.riders.iter();
         let riders = riders.chain(self.dying_riders.iter().map(|d| &d.rider));
         for (i, r) in riders.enumerate() {
@@ -6700,7 +6701,9 @@ pub(crate) mod tests {
     }
     /// The game's dark patches (0x821C4A08): one under each vehicle, its
     /// own record's and as large as its record says of its bounds, and one
-    /// under each person on foot; none under who rides (0x8229B478).
+    /// under each person on foot; none under who rides, sits in a seat
+    /// their spawner gave them (a hull's, a gun's) or lies limp
+    /// (0x8229B478).
     #[test]
     fn a_dark_patch_lies_under_who_stands_and_every_vehicle_but_no_rider() {
         use m2_engine::blob_shadow::BlobShadow;
@@ -6741,8 +6744,8 @@ pub(crate) mod tests {
             .physics
             .vehicle_transform(scene.vehicles[0].id.unwrap())
             .unwrap();
-        scene.world = Some(world);
-        // Someone on foot, and someone aboard.
+        // Someone on foot, someone in a gunner's seat, someone limp and
+        // someone aboard.
         let mut people = People::default();
         people
             .kinds
@@ -6753,6 +6756,24 @@ pub(crate) mod tests {
         n.landed = true;
         let body = n.model_matrix();
         people.npcs.push(n);
+        let other = |x: f32| {
+            let at = Vec3::new(x, 0.0, 6.0);
+            let post = crate::npc::Brain::Post { facing: 0.0 };
+            let mut n = crate::npc::Npc::new(0, &crate::npc::tests::rig(), at, 0.0, post, Some(1));
+            n.landed = true;
+            n
+        };
+        let mut gunner = other(3.0);
+        gunner.seat = Some(m2_engine::spawner_look::Seat {
+            at: gunner.character.position,
+            turn: m2_math::glam::Quat::IDENTITY,
+            progress: 1.0,
+        });
+        let mut limp = other(-3.0);
+        let lies = [limp.model_matrix()];
+        limp.ragdoll = Some(world.physics.add_ragdoll(&[None], &lies, Vec3::ZERO));
+        people.npcs.extend([gunner, limp]);
+        scene.world = Some(world);
         scene.people = people;
         scene.riders.push(crate::hijack::Rider {
             vehicle: 0,

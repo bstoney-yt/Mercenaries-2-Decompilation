@@ -24,7 +24,7 @@ is what Brendan saw is Inferred.
 | | Original | Evidence | Ours, before |
 |---|---|---|---|
 | Dark patch: who has one | Objects whose template has a `BlobShadow` record. In the 360's template database 105 records serve 956 templates: every person (all the same one) and cars, trucks, tanks, bikes, helicopters and trailers | Recovered code: reader 0x823F4680, made by 0x823FCB98, `ModelRenderable_Setup` 0x821C74D0. Recovered data: the 360's records | None drawn |
-| Dark patch: who has none | People riding in or on a vehicle; records with no texture | Recovered: `Rider_SyncInVehicleFlag` 0x8229B478; 0x821C74D0 | None drawn |
+| Dark patch: who has none | Anyone in a seat (they have a parent in the rider links, 0x836540FC): in or on a vehicle, at a placed gun. Anyone whose body is limp. Records with no texture | Recovered: `Rider_SyncInVehicleFlag` 0x8229B478, asked again when they have got on (0x822A0958), got off (0x822A2648), go limp (0x82427828) and get up (0x824279F8); 0x821C74D0 | None drawn |
 | Dark patch: where | A box centred `Translation` from the middle of the foot of the model's bounds, `Scale` metres large. With `ScaleRelativeToBBox` its x and z are shares of the bounds, its height still metres. A `Scale` of next to nothing (squared length under 1e-4) counts as 1, 1, 1 | Recovered: 0x821C4A08, 0x821C74D0, 0x820B7A44 | None drawn |
 | Dark patch: how dark | Whatever of the scene lies in the box keeps 1 - (1 - texture) x 0.6 x (1 - 2h) x 0.7 x `Darkness`, h from -0.5 at the box's foot to 0.5 at its top. Fades from 50 m of view depth to nothing at 200 m | Recovered: `PgBlobShadowFP` | None drawn |
 | Sun shadows' filter, models and ground | Nine texels compared and weighed by where the point lies among them: a box two texels wide | Recovered: `PgDiffFP`, `PgTerrainMeshFP2D`. Texels are read singly, 0x82574920 | Nine blended samples a texel apart: about four texels wide |
@@ -65,7 +65,10 @@ the depth buffer.
   where nothing changes, which fits nothing else; the blend state itself was
   not traced. The original's frame holds display values and ours linear light,
   so ours raises the share kept to the power 2.2.
-- **Inferred:** a limp body's patch lies at its first bone, upright.
+- **Inferred:** someone sitting on a bench or another thing they use has none
+  either. The original seats them the way it seats a rider (0x822D2DD8); that
+  this makes the same link was not followed to its end.
+- **Ours:** someone knocked down whose body has not gone limp keeps the patch.
 - **Inferred:** all four slices take the first slice's bias. Entries two to
   four of both tables were not found in what can be read.
 - **Ours:** records are looked up by model, not by template. In the 360's data
@@ -111,7 +114,10 @@ the depth buffer.
   `the_box_stands_about_the_foot_of_the_model`
   (`crates/m2-engine/src/blob_shadow.rs`).
 - `a_dark_patch_lies_under_who_stands_and_every_vehicle_but_no_rider`
-  (`crates/m2-alpha/src/scene.rs`).
+  (`crates/m2-alpha/src/scene.rs`): someone standing, in a gunner's seat, limp
+  and aboard. Someone using a thing:
+  `called_over_they_walk_sit_the_duration_and_get_up`
+  (`crates/m2-alpha/src/npc.rs`).
 - `boxes_out_of_view_or_past_the_fade_are_left_out`,
   `a_point_is_taken_into_its_box_and_its_depth_along_the_view` and
   `the_shader_is_valid` (`crates/m2-render/src/gpu/blob.rs`).
