@@ -10506,7 +10506,8 @@ fn break_props(game: &mut Game, mission: &Mission) {
     let (mut fires, mut falling) = (Vec::new(), Vec::new());
     for e in dead {
         scene.props.wreck(&mut world.physics, e, blast);
-        fires.extend(scene.props.state_effects(e, m2_engine::StateFx::COLLAPSE));
+        let shows = scene.props.state_effects(e, m2_engine::StateFx::COLLAPSE);
+        fires.push((e, shows));
         if scene.props.broke_apart(e)
             && let Some(at) = scene.props.centre(e)
         {
@@ -10522,7 +10523,9 @@ fn break_props(game: &mut Game, mission: &Mission) {
     // What broke apart shows what its model's `CollapseState` starts
     // (its smoke, the collapse's bits), and is heard coming down as its
     // state's messages say.
-    game.combat.state_shows(fires);
+    for (e, shows) in fires {
+        game.combat.state_shows(Some(e), shows);
+    }
     for (at, template, sent) in falling {
         game.combat.collapse(at, template, &sent);
     }
@@ -11301,16 +11304,23 @@ fn obey(game: &mut Game, mission: &Mission, fleet: &mut Fleet, c: &Command) -> b
             }
         }
         Command::Remove(guid) => {
-            // Her smoke grenade goes with the smoke started on it.
-            if let Some(smoke) = game.combat.marker_gone(*guid)
-                && let Some(p) = game.scene.particles.as_mut()
-            {
-                p.stop(crate::combat::prop_owner(*guid), smoke);
+            // Her smoke grenade goes, and with it, as with any object, the
+            // effects started on it and their fires. From the 360 code:
+            // what is linked to it (0x83656008) sleeps and is destroyed
+            // with it (0x82259B78, 0x82409E30), its effect's record too
+            // (0x82404390), and an effect without one gives off nothing
+            // more (0x8240ADF8, 0x821DBE70).
+            game.combat.marker_gone(*guid);
+            game.combat.object_gone(*guid);
+            game.destruction.object_gone(*guid);
+            let ended = game
+                .scene
+                .particles
+                .as_mut()
+                .map_or(0, |p| p.object_gone(*guid));
+            if ended > 0 {
+                eprintln!("emitter: {guid:#x} is taken away: {ended} of its effects end");
             }
-            // So do the fires of the effects started on it.
-            game.combat
-                .ignitors
-                .stop(crate::combat::prop_owner(*guid), None);
             game.scene.people.priority.remove(guid);
             game.scene
                 .people
@@ -14174,6 +14184,114 @@ mod tests {
             }
             assert_eq!(bursts, u32::from(!removed), "removed: {removed}");
         }
+    }
+
+    /// Taking a prop away ends every effect on it: a script's and its
+    /// model's state's, running or asked for in the same step. Another
+    /// prop's runs on, and so does one on nothing.
+    #[test]
+    fn a_removed_props_effects_end_with_it() {
+        use crate::combat::{FxTemplate, GameFx, prop_owner};
+        const EFFECT: u32 = 7;
+        let mut backend = m2_render::NullBackend::new();
+        let scene = crate::Scene::new(&mut backend).unwrap();
+        let mut game = Game::new(scene, crate::FlyCamera::looking_at(Vec3::ZERO, Vec3::Z));
+        let m = Mission::new(GameData::default(), "Mattias", [0.0; 3]).unwrap();
+        let mut fleet = Fleet::default();
+        let mut t = m2_engine::world::Templates::default();
+        t.names.insert(0x8000_0001, "Smoke Stack".into());
+        let smoke = m2_assets::name_hash("Smoke Stack");
+        game.scene.particles = Some(crate::particles::ParticleDraw::endless(
+            &mut backend,
+            0x8000_0001,
+            EFFECT,
+        ));
+        let ask = |game: &mut Game, guid: u32| {
+            game.combat.game_fx.push(GameFx {
+                template: FxTemplate::Hash(smoke),
+                at: Vec3::ZERO,
+                hold: None,
+                turn: None,
+                owner: Some((prop_owner(guid), Vec3::ZERO, Quat::IDENTITY)),
+                surface: None,
+            });
+            game.combat
+                .state_shows(Some(guid), vec![(smoke, Vec3::ZERO)]);
+        };
+        let run = |game: &mut Game| -> (usize, usize) {
+            let asked = std::mem::take(&mut game.combat.game_fx);
+            let p = game.scene.particles.as_mut().unwrap();
+            p.take(asked, &t);
+            p.step(0.1);
+            (p.near(Vec3::ZERO, 1.0).count(), p.sounding().len())
+        };
+        ask(&mut game, 77);
+        ask(&mut game, 78);
+        game.combat.state_shows(None, vec![(smoke, Vec3::ZERO)]);
+        assert_eq!(run(&mut game), (5, 5));
+        // Asked for and taken away before it is set off.
+        ask(&mut game, 77);
+        obey(&mut game, &m, &mut fleet, &Command::Remove(77));
+        assert_eq!(run(&mut game), (3, 3), "77's run on");
+        obey(&mut game, &m, &mut fleet, &Command::Remove(78));
+        assert_eq!(run(&mut game), (1, 1), "78's run on");
+    }
+
+    /// A barrel shot until it catches alight shows it a step later. Taken
+    /// away in between it shows nothing; another alight with it does.
+    #[test]
+    fn a_prop_removed_as_it_catches_alight_shows_no_fire() {
+        use crate::combat::prop_state_owner;
+        use m2_engine::durability::{BurnDown, Durability, Explosion};
+        use m2_engine::physics::StaticKey;
+        const BARREL: u32 = 0x7e;
+        let mut index = m2_engine::WorldIndex::default();
+        let db = &mut index.template_db;
+        db.durability.insert(
+            BARREL,
+            Durability {
+                health: 50.0,
+                invincible: false,
+                collapse: None,
+                burn: Some(BurnDown {
+                    below: 49.0,
+                    damage: 5.0,
+                    every: 0.5,
+                }),
+            },
+        );
+        db.leavings.spawns.insert(BARREL, vec![10]);
+        db.explosions.insert(
+            10,
+            Explosion {
+                radius: 6.0,
+                damage: 300.0,
+                least: 0.0,
+                force: 500.0,
+                kind: 0,
+            },
+        );
+        let mut backend = m2_render::NullBackend::new();
+        let scene = crate::Scene::new(&mut backend).unwrap();
+        let mut game = Game::new(scene, crate::FlyCamera::looking_at(Vec3::ZERO, Vec3::Z));
+        let m = Mission::new(GameData::default(), "Mattias", [0.0; 3]).unwrap();
+        let mut world = m2_engine::World::by_hand(index).unwrap();
+        for guid in [77, 78] {
+            let props = &mut game.scene.props;
+            let fire = (m2_engine::StateFx::DAMAGE, 7);
+            props.show_effect_for_test(guid, Vec3::ZERO, BARREL, fire);
+            let (key, hit) = (StaticKey::Entity(guid), (2.0, 0, 1.0));
+            let broke = (game.destruction).wear(&mut world, props, None, key, hit, Vec3::ZERO);
+            assert!(!broke);
+        }
+        game.scene.world = Some(world);
+        obey(&mut game, &m, &mut Fleet::default(), &Command::Remove(77));
+        let world = game.scene.world.as_mut().unwrap();
+        (game.destruction).update(world, &mut game.scene.props, &mut game.combat, None);
+        let on: Vec<_> = (game.combat.game_fx.iter())
+            .map(|fx| fx.owner.map(|o| o.0))
+            .collect();
+        assert_eq!(on, [Some(prop_state_owner(78))]);
     }
 
     /// An effect that burns, started on a prop by a script (the oil rig
