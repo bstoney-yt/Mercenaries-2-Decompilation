@@ -54,6 +54,10 @@ const UPRIGHT: f32 = 0.7;
 /// Ground steeper than it takes (or the sea, on foot) costs this many
 /// times as much to cross as flat ground.
 const STEEP: f32 = 20.0;
+/// And a river's bed deeper than [`FORD`], this many times: she swims from
+/// 1.2 m or so on, and the bot then makes for the nearest bank, not along her
+/// way, so steep ground beside the water is better. Invented.
+const IN_RIVER: f32 = 100.0;
 /// A straightened stretch of the way is at most this long, metres.
 const STRETCH: f32 = 80.0;
 /// A boat's rays down start this far over the sea (over rocks standing
@@ -418,7 +422,7 @@ impl Grid<'_> {
     /// Whether ground at height `y` in cell `c` lies in a river or a pool,
     /// deeper than [`FORD`]. PmcCon004's nights of 2026-12-28 and 29: ways
     /// that knew the sea alone led over a river's bed 11 m down, where her
-    /// truck sank, and she climbed out to be led in again.
+    /// truck sank, and on foot she swam, stood up and was led in again.
     fn in_river(&self, c: [usize; 2], y: f32) -> bool {
         let p = self.at(c);
         self.physics
@@ -429,7 +433,8 @@ impl Grid<'_> {
     /// Going from cell `a` onto the next, `b`: what it costs (its length,
     /// more the steeper), and whether it is steeper than it takes (or into
     /// the sea). None where it can't go: up or down a wall, across one, or
-    /// into the sea when it doesn't wade.
+    /// into the sea or a river when it doesn't wade. One in a river already
+    /// may go on in it, to get out.
     fn step(&mut self, a: [usize; 2], b: [usize; 2]) -> Option<(f32, bool)> {
         if let Some(depth) = self.afloat {
             return self.sail(a, b, depth);
@@ -440,8 +445,13 @@ impl Grid<'_> {
         }
         let level = self.height(a).unwrap_or(self.level);
         let (ga, gb) = (self.ground(a, level), self.ground(b, level));
-        let wet = matches!(gb, Ground::At(y, _) if y < self.sea + SHORE || self.in_river(b, y));
-        if wet && !self.wades {
+        let river = |g: Ground, c| matches!(g, Ground::At(y, _) if self.in_river(c, y));
+        let (sea, from_river, river) = (
+            matches!(gb, Ground::At(y, _) if y < self.sea + SHORE),
+            river(ga, a),
+            river(gb, b),
+        );
+        if !self.wades && (sea || (river && !from_river)) {
             return None;
         }
         let (rise, up) = match (ga, gb) {
@@ -452,10 +462,14 @@ impl Grid<'_> {
         if rise > WALL || self.walled(a, b) {
             return None;
         }
-        let steep = wet || rise > self.grade || up < self.flat;
+        let steep = sea || river || rise > self.grade || up < self.flat;
         let (k, tilt) = (rise / self.grade, (1.0 - up) / (1.0 - self.flat));
-        let cost = run * (1.0 + 3.0 * k * k + tilt * tilt) * if steep { STEEP } else { 1.0 };
-        Some((cost, steep))
+        let times = match (river, steep) {
+            (true, _) => IN_RIVER,
+            (_, true) => STEEP,
+            _ => 1.0,
+        };
+        Some((run * (1.0 + 3.0 * k * k + tilt * tilt) * times, steep))
     }
 
     /// [`step`](Self::step) for a boat: over water `depth` deep or more
@@ -683,6 +697,9 @@ fn flat(v: Vec3) -> Vec2 {
 }
 
 #[cfg(test)]
+mod drive_north_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use m2_engine::{CollisionShape, StaticKey};
@@ -753,6 +770,67 @@ mod tests {
         assert!(out.reaches, "{out:?}");
     }
 
+    /// `p` with water over it all, its surface at -1 m, and the sea at -36.
+    fn water(mut p: Physics) -> Physics {
+        p.set_water(-36.0);
+        p.set_inland(std::sync::Arc::new(m2_assets::water::WaterHeights {
+            columns: 2,
+            rows: 2,
+            cell: 256.0,
+            origin: [-128.0, -128.0],
+            heights: vec![-1.0; 4],
+            wet: Vec::new(),
+        }));
+        p
+    }
+
+    /// Boxes to keep a way off the ground's edges, past which nothing is
+    /// loaded.
+    fn edges() -> [(Vec2, Vec2); 2] {
+        [(-400.0, -98.0), (98.0, 400.0)].map(|(a, b)| (Vec2::new(a, -400.0), Vec2::new(b, 400.0)))
+    }
+
+    // A car standing in the river, too far in for one cell to take it out:
+    // out by the bank it is going to, not straight at a goal it can't reach.
+    #[test]
+    fn a_car_in_a_river_gets_out_of_it() {
+        let p = water(island(|_, z| {
+            -(24.0 - (z - 30.0).abs()).clamp(0.0, 10.0) * 0.4
+        }));
+        let to = Vec3::new(0.0, 0.0, 80.0);
+        let route = Route::plan_avoiding(
+            &p,
+            car(22.0),
+            (Vec3::new(0.0, -4.0, 30.0), to),
+            -36.0,
+            &edges(),
+        );
+        assert!(route.reaches, "{route:?}");
+        assert!(route.length() < 60.0, "{route:?}");
+    }
+
+    // Between a river and a bank too steep for her to like: along the bank,
+    // never where she would swim.
+    #[test]
+    fn she_keeps_to_a_steep_bank_beside_a_river() {
+        let p = water(island(|x, z| {
+            if (0.0..=60.0).contains(&z) {
+                (-0.9 * x).clamp(-3.0, 9.0)
+            } else {
+                0.0
+            }
+        }));
+        let walker = Mover {
+            cell: 2.0,
+            wades: true,
+            ..car(40.0)
+        };
+        let (from, to) = (Vec3::new(0.0, 0.0, -20.0), Vec3::new(0.0, 0.0, 80.0));
+        let route = Route::plan_avoiding(&p, walker, (from, to), -36.0, &edges());
+        assert!(route.reaches, "{route:?}");
+        assert!(route.points.iter().all(|q| q.y > -1.0 - FORD), "{route:?}");
+    }
+
     // A river over the sea's level across the straight way, 3 m deep, with a
     // ford 0.3 m deep to the side: a car and she on foot go by the ford, as
     // PmcCon004's truck did not on 2026-12-29 (it sank in 11 m of water).
@@ -762,18 +840,6 @@ mod tests {
     fn a_way_keeps_out_of_a_deep_river() {
         // The bed, on banks a car takes, so that the depth alone stops it.
         let bed = |z: f32| -(12.0 - (z - 30.0).abs()).clamp(0.0, 10.0) * 0.4;
-        let water = |mut p: Physics| {
-            p.set_water(-36.0);
-            p.set_inland(std::sync::Arc::new(m2_assets::water::WaterHeights {
-                columns: 2,
-                rows: 2,
-                cell: 256.0,
-                origin: [-128.0, -128.0],
-                heights: vec![-1.0; 4],
-                wet: Vec::new(),
-            }));
-            p
-        };
         let ford = |x: f32| (40.0..=60.0).contains(&x);
         let p = water(island(
             |x, z| {
@@ -797,13 +863,10 @@ mod tests {
             }
         }
         let p = water(island(|_, z| bed(z)));
-        // Not round it off the ground's edges, where nothing is loaded.
-        let edge = |a: f32, b: f32| (Vec2::new(a, -400.0), Vec2::new(b, 400.0));
-        let edges = [edge(-400.0, -98.0), edge(98.0, 400.0)];
-        let route = Route::plan_avoiding(&p, car(22.0), (from, to), -36.0, &edges);
+        let route = Route::plan_avoiding(&p, car(22.0), (from, to), -36.0, &edges());
         assert!(!route.reaches, "{route:?}");
         assert!(route.points.iter().all(|q| q.z < 30.0), "{route:?}");
-        let swum = Route::plan_avoiding(&p, walker, (from, to), -36.0, &edges);
+        let swum = Route::plan_avoiding(&p, walker, (from, to), -36.0, &edges());
         assert!(swum.reaches, "{swum:?}");
     }
 

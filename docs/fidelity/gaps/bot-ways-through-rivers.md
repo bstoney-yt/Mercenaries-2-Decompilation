@@ -30,21 +30,39 @@ A river's bed over the sea's level was ground to drive or walk on.
   the way from (-2837, -1360) goes through 11.5 m of water at (-2849, -1498).
   Her truck was in the water at (-2852, -1498).
 - **2026-12-28:** on foot from (-2878, -1527) the way was 339 m through the
-  river (the log: 340 m). The log has her back at that spot
-  about every 31 s until the run was stopped. **Inferred:** she swam, climbed
-  out at the same bank and was led in again.
+  river (the log: 340 m). The log has her out of her depth at 1.2 to 1.4 m,
+  swimming, standing up near the same spot and swimming again, until the run
+  was stopped: once she swims, the bot makes for the nearest bank and not along
+  her way (`out_of_water` in `autoplay.rs`).
 
-A vehicle in a river sinks as in the sea. That is the original's rule and was
-already ported: its water queries 0x821D1498 and 0x821D15A0 read the water
-heights at the point (0x821D28D8). It is not changed here.
+A vehicle in a river sinks as in the sea. The game's rule is not changed here;
+it was ported before from the 360's code: a quarter or more of the box under
+water (0x821A7ED0) counts as time in the water (0x821A7608, 0x821A7A90), and
+after the template's delay it sinks. The water's height at a point, a river's
+too, is read by 0x821D15A0 through 0x821D28D8.
 
-**Now:** a river's or pool's bed more than 0.5 m (`FORD`, invented) under its
-surface counts as the sea's does: never driven into, and walked into only where
-there is no other way. From the same places the ways reach (-2995, -1616) dry,
-and the bridge's far end on foot.
+**Now** (these rules and their numbers are the bot's, **invented**):
+
+- a river's or pool's bed more than 0.5 m (`FORD`) under its surface is water;
+- a vehicle on dry ground is never led into it. One already in it is led out;
+- on foot it costs five times as much as steep ground (`IN_RIVER`), so she
+  keeps to a steep bank rather than swim. She swims where nothing else leads on.
+
+No road is cut off by this: of 120,445 points along the roads' paths that lie
+on the 360's ground, none is under a river (recovered data; the paths taken
+straight from point to point).
+
+**Test:** `the_drive_north_gets_past_the_river` reads the 360's `vz.wad`
+(`M2_X360_VZ`), so it is ignored by default. From where the truck set off, the
+ways reach (-2995, -1616) and the bridge's far end in less than 0.5 m of water;
+from where it sank a way leads out and on; and on foot, from the banks of both
+nights, the way never gets as deep as 0.9 m. It has no trees, rocks or other
+objects, and a flat deck stands in for the bridge.
 
 ## Not settled
 
+- **Whether the bot now gets through.** The ways are tested, not the bot
+  driving or walking them.
 - **The LAVIII's fall on 2026-12-28.** It left the ground at about
   (-2921, -1505) doing 18 m/s, while its way led west. **Inferred:** too fast
   for the bend, as the bot only comes off the throttle and does not brake. Not
