@@ -9222,6 +9222,25 @@ impl Physics {
         Some(2.0 * q.y.atan2(q.w))
     }
 
+    /// How far a vehicle's turret and gun on bodies of their own are off
+    /// their hinges, the further of the two, metres; `None` for one without
+    /// (for the checks).
+    pub fn hinges_off(&self, id: VehicleId) -> Option<f32> {
+        let v = self.vehicles.get(id.0).and_then(Option::as_ref)?;
+        let h = v.hinge.as_ref()?;
+        let w = &self.world;
+        let gun = h.gun.as_ref().map(|g| (h.body, g.body));
+        let pairs = std::iter::once((v.controller.chassis, h.body)).chain(gun);
+        pairs
+            .flat_map(|(a, b)| w.impulse_joints.joints_between(a, b))
+            .filter_map(|(_, j)| {
+                let on = |h, at| Some(vec3(w.bodies.get(h)?.position().transform_point(at)));
+                let first = on(j.body1(), j.data.local_anchor1())?;
+                Some(first.distance(on(j.body2(), j.data.local_anchor2())?))
+            })
+            .reduce(f32::max)
+    }
+
     /// An AI pilot's stick messages for a helicopter
     /// ([`crate::heli_pilot::PilotStick`], the 360's lift, yaw, ahead and
     /// sideways), as its pad's would be.

@@ -145,6 +145,7 @@ mod raw;
 mod reinforce;
 mod ride;
 mod ridehijack;
+mod right_tank_check;
 mod roads;
 mod round_check;
 mod route;
@@ -842,6 +843,9 @@ struct Options {
     /// `--sink-jennifer`: `--sink-check` as Xenia's Jennifer run (100 of
     /// 100): the car's put-out must leave her at the health clamp's floor.
     sink_jennifer: bool,
+    /// `--right-tank-check`: an overturned tank turned back up
+    /// ([`right_tank_check`]).
+    right_tank_check: bool,
     /// `--mine-check`: in the mission, the nearest placed mine is blasted
     /// by an RPG and, should it stand, run into by a jeep; logs
     /// `mine-check:` lines ([`mines::MineCheck`]).
@@ -1406,6 +1410,10 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
             "--sink-jennifer" => {
                 o.sink_check = true;
                 o.sink_jennifer = true;
+                o.drive = true;
+            }
+            "--right-tank-check" => {
+                o.right_tank_check = true;
                 o.drive = true;
             }
             "--mine-check" => {
@@ -10463,6 +10471,9 @@ fn drive_for_screenshot(
         impact_check(game, tick);
         return Ok(());
     }
+    if options.right_tank_check {
+        return right_tank(backend, game, fov, aspect, tick);
+    }
     if let Some(hold) = options.ladder_check {
         ladder_check(game, hold, tick);
         return Ok(());
@@ -13135,6 +13146,38 @@ fn roof_check(game: &mut Game, tick: f32) {
             "roof-check: FAIL the {label}: on its roof at {still:?} s, burning (s, health left) {alight:?}, below {below:.0}, wrecked at {gone:?} s"
         ),
     }
+}
+
+/// `--right-tank-check`: the check itself is [`right_tank_check::run`]; here
+/// the island's tanks are parked first when none is loaded, waiting up to
+/// 90 s.
+fn right_tank(
+    backend: &mut WgpuBackend,
+    game: &mut Game,
+    fov: f32,
+    aspect: f32,
+    tick: f32,
+) -> anyhow::Result<()> {
+    if right_tank_check::pick(game).is_none() {
+        let all = game.scene.catalogue.as_ref().map(|c| &c.vehicles);
+        let tanks: Vec<m2_engine::CatalogueEntry> = (all.into_iter().flatten())
+            .filter(|e| e.kind == "tank")
+            .cloned()
+            .collect();
+        eprintln!("right-tank-check: parking {} tanks", tanks.len());
+        if !tanks.is_empty() {
+            game.park_more(tanks);
+            let waited = Instant::now();
+            while right_tank_check::pick(game).is_none()
+                && waited.elapsed() < Duration::from_secs(90)
+            {
+                game.step(Intent::default(), tick);
+                render(backend, game, fov, aspect, None)?;
+            }
+        }
+    }
+    right_tank_check::run(game);
+    Ok(())
 }
 
 /// `--impact-check`: rounds fired straight down at the ground every 4 m
