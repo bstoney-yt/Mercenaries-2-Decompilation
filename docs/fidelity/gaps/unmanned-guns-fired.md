@@ -40,12 +40,35 @@ lived without the empty guns is unknown.
 | Ours, now | An armed seat with none of the vehicle's crew in it does not fire and has no foe | `manned`, `crates/m2-alpha/src/combat.rs` |
 
 Those the scripts seat count too. From the 360 code, `Vehicle.Enter`
-(0x82347558) moves one person into one seat and puts out only who sits there
+(0x82347558) moves one person into one seat and puts out, of the others, only who sits there
 (0x822A03F8). Ours lost that for a vehicle not in play yet: a gunner's seat
 was forgotten, and a driver took the place of the template's whole crew. With
 the new rule their guns would have been silent. Now each waits for the vehicle
 in their own seat and the rest of its crew stays (`Scene::boarded`,
 `seat_boarded`). Whether a contract does this is not known.
+
+- **A helicopter not in play yet:** its passengers and gunners are handled as
+  before this change (they ride unseen). A driver put in one through
+  `seat_aboard` is not: he joins the template's crew where he used to replace
+  it, so the template's gunners stay. That follows the rule of 0x822A03F8.
+- **Someone who changes seats** is put out of their own first (Recovered code:
+  0x822A03F8 calls 0x822A1280 on the newcomer too). Ours left them in both, so
+  that the gun they had left still fired. Now their old seat is emptied, of the
+  same vehicle or another, in play or not (`left` of `Command::EnterVehicle`,
+  `off_seat`).
+- **Someone put out of their seat by another** has no part in it any more
+  (Recovered code, the same functions). In ours the first of two drivers stays
+  aboard, but the seat is the second's: the first getting out does not empty
+  it, and the second getting out does (`Fleet::seat_taken`).
+- **A seat left before the vehicle is in play** comes in empty; the template's
+  own rider does not get it back. Inferred from 0x822A03F8, by which he was
+  put out as the other got in.
+- **Someone with no known seat** (the vehicle is full, or its seats are not
+  known): only one put in as its driver counts as sitting in `seat_driver`
+  (`ScriptWorld::seat_held`, used for getting in and out alike). Anyone else
+  has no seat to empty. Inferred: the original has no such rider. When its
+  search (0x8229C800 for a driver, 0x8229D218 for a passenger) finds no seat
+  of the kind, `Vehicle.Enter` seats nobody (Recovered code).
 
 It is not only the boats: of the 225 crewed and armed templates in the 360
 database, 108 have an armed seat with no rider (many tanks' roof guns).
@@ -90,6 +113,20 @@ database and damage table, read for this note.
   one's key. For the hand grenade she takes less than by the 360's records.
 - **Pursuit** still counts armed seats, manned or not, when it decides how to
   drive (`rider_list`, `crates/m2-alpha/src/pursuers.rs`).
+- **Which seat of a kind.** `Vehicle.Enter` takes the vehicle's first seat of
+  the kind asked for, free or not, and puts out who sits there, unless that
+  one ranks above the newcomer: then nobody is seated (Recovered code:
+  0x82347558, 0x8229C800, 0x8229D218, 0x822A03F8). Ours takes the first free
+  one (`Seats::sit_by_type`, `crates/m2-game/src/vehicle_seats.rs`), so the
+  two differ when the first is taken. Not fixed: the rank is not ported, and
+  every script that seats several people would be touched. With no seat of
+  the kind, ours still lets them ride, in another free seat or unseen.
+- **Two script calls leave the crew as it was**, so a gun can still count as
+  manned after them: `Vehicle.TransferToSeat`, and `Vehicle.Exit` for a rider
+  the vehicle came with, whom the scripts never seated. In the original both
+  leave the old seat empty (Recovered code: 0x822A6FF0, 0x822A7198;
+  0x822A1280). Not fixed. Whether a contract does the second with a gunner is
+  not known; the first is called by one script, 51728909.
 
 ## Checks
 
@@ -97,6 +134,11 @@ database and damage table, read for this note.
   (`crates/m2-alpha/src/combat.rs`), with made-up vehicles.
 - `those_seated_before_a_vehicle_is_in_play_join_its_crew`
   (`crates/m2-alpha/src/mission.rs`), with a made-up boat.
+- `a_driver_joins_the_crew_of_a_helicopter_to_come` and
+  `a_rider_without_a_seat_leaves_the_waiting_driver_his` (the same file).
+- `one_who_changes_seats_is_not_left_in_the_old_one`,
+  `a_crews_own_rider_changes_seats` and
+  `a_driver_put_out_of_his_seat_does_not_take_it_with_him` (the same file).
 - `--crew-gun-check` with the player's own data: the boat with a driver
   alone, the boat with its whole crew and a gun jeep. No empty gun may fire;
   the first must have an empty gun and its driver must fire, and a gunner of

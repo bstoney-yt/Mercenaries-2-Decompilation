@@ -1892,9 +1892,9 @@ pub struct Scene {
     /// riders where its template has none.
     pub mission_crews: std::collections::HashMap<u32, Vec<(String, String)>>,
     /// Whom the scripts seated in a vehicle not theirs in play yet, by its
-    /// guid: (seat, rider template). They join its crew as it comes in
-    /// ([`seat_boarded`]).
-    pub boarded: std::collections::HashMap<u32, Vec<(String, String)>>,
+    /// guid: (seat, rider template, or `None` where one got out again). They
+    /// join its crew as it comes in ([`seat_boarded`]).
+    pub boarded: std::collections::HashMap<u32, Vec<Boarded>>,
     /// The entities whose vehicle the mission scripts have (made, or took
     /// over from the layers): one vehicle per entity, so the layers don't
     /// build these again ([`scripts_find`]).
@@ -2196,16 +2196,21 @@ impl ParkedVehicle {
     }
 }
 
+/// A seat of a vehicle not in play yet, and who the scripts have in it now
+/// ([`Scene::boarded`]).
+pub type Boarded = (String, Option<String>);
+
 /// Seats those the scripts put in a vehicle before it came into play, each
-/// in place of whoever has that seat; the rest of its crew stays. From the
+/// in place of whoever has that seat; the rest of its crew stays. A seat
+/// somebody left again is empty. From the
 /// 360 code: a vehicle's riders are made with it (0x82408C30), and
-/// `Vehicle.Enter` (0x82347558) moves one person into one seat, putting out
-/// only the one who sits there (0x822A03F8).
-pub fn seat_boarded(crew: &mut Vec<(String, String)>, boarded: Option<Vec<(String, String)>>) {
+/// `Vehicle.Enter` (0x82347558) moves one person into one seat, putting out,
+/// of the others, only the one who sits there (0x822A03F8).
+pub fn seat_boarded(crew: &mut Vec<(String, String)>, boarded: Option<Vec<Boarded>>) {
     let hash = |seat: &str| crate::hijack::seat_hash(seat);
     for (seat, who) in boarded.into_iter().flatten() {
         crew.retain(|c| hash(&c.0) != hash(&seat));
-        crew.push((seat, who));
+        crew.extend(who.map(|who| (seat, who)));
     }
 }
 
