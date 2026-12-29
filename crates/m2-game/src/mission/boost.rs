@@ -10,7 +10,8 @@
 //! - The press pushes the boat six times, 0.8 s apart
 //!   (`Object.ApplyPointImpulse`, then `Object.ApplyImpulse` by
 //!   `Object.GetMass`), all in the boat's own space.
-//! - The boost is ready again 8 s after the last push.
+//! - 0.8 s after the last push the boost stops, and 8 s after that it is
+//!   ready again: 12.8 s after the press.
 //!
 //! GurCon003, the boat race, tells the player to use it (`[sfire] Jet
 //! Boost`) and takes that hint down on the same press.

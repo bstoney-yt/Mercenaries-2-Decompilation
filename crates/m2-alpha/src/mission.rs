@@ -61,6 +61,8 @@ use crate::ridehijack::{self, RideHijack};
 use crate::scene::NOT_DRIVABLE;
 use crate::support::{self, FALLBACK_AFTER, Kind};
 
+mod script_buttons;
+
 /// The scripts run ten times a second.
 const STEP: f32 = 0.1;
 /// Seconds after the scripts start from a save that where the story
@@ -2873,14 +2875,6 @@ impl MissionLink {
             RideHijack::press(m, b);
         }
         h.hold(m, held);
-    }
-
-    /// The player pressed the pad's button the scripts call `name`, for
-    /// their `Button` events ([`crate::input::Input::script_button`]).
-    pub fn press_button(&mut self, name: &str) {
-        if let State::Running(m) = &mut self.state {
-            m.press_button(name);
-        }
     }
 
     /// Advances the scripts by `dt` seconds of play: tells them where the

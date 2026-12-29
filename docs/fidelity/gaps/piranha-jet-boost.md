@@ -15,10 +15,22 @@ The race tells the player to use the boat's jet boost. The port had none.
 | Its name is `spyhunter` | Recovered data | it sends its net events under that name, which hashes to 0xF40F3ED3 |
 | It waits for a player at the wheel (seat `d`), then for that player's press of `lbutton` | Recovered data | 0xF40F3ED3, from its listing |
 | `lbutton` is pad code 18, the left bumper | Recovered code | 0x82357328 (the names), 0x82357568 (the test) |
-| The press: a push of 50,000 forward at (0, -0.5, -1.5) in the boat's space, then five of 6, 8, 10, 6 and 4 times its mass, 0.8 s apart; ready again 8 s after | Recovered data | 0xF40F3ED3, from its listing |
+| The press: six pushes in the boat's space, 0.8 s apart (table below) | Recovered data | 0xF40F3ED3, from its listing |
+| 0.8 s after the sixth push the boost stops, and only then an 8 s wait starts: ready again 8.8 s after the last push, 12.8 s after the press | Recovered data | 0xF40F3ED3, from its listing |
 | On the first run GurCon003 shows "[sfire] Jet Boost" half a second after she takes the wheel, until `lbutton` is pressed | Recovered data | 0xE6DA6592, from its listing; the text `GurCon003.Terms.buttontray` |
-| `[sfire]` is drawn as the left bumper on a pad | Recovered data | the HUD movies' text formatter |
+| `[sfire]` stands for the left bumper on a pad | Recovered data, for the layout on foot | the pause screen's pad layout on foot (`tControlMap.human`, `Use_Explosive`), as `pad_picture` in `m2-game` `gui_runtime.rs` records. The boat's layout has no row for that button, and the HUD movies' text formatter does not have the word |
 | The PC version's key for it | **Unknown** | the port uses the key it already has for `[sfire]`: right click or G. Inferred |
+
+The six pushes (0xF40F3ED3, from its listing; `m` is the boat's mass):
+
+| Push | After the press | Up | Forward |
+|---|---|---|---|
+| 1 | at once, at the point (0, -0.5, -1.5) | 0 | 50,000 |
+| 2 | 0.8 s | 10,000 | 6 m |
+| 3 | 1.6 s | 20,000 | 8 m |
+| 4 | 2.4 s | -0.5 m | 10 m |
+| 5 | 3.2 s | -0.5 m | 6 m |
+| 6 | 4.0 s | -0.5 m | 4 m |
 
 In the port `spyhunter` was not in `OBJECT_SCRIPTS`, so it never ran; the
 left bumper did nothing in a boat; and no pad press reached the contract's
@@ -34,8 +46,8 @@ original's. That it stopped anybody from finishing is not shown.
   it is on foot. The pad layout has no row for it there. In a car nothing
   listens for it.
 - A press of `Action::Throw` goes to the scripts as `lbutton`
-  (`Input::script_button`), not with the PDA open or in the free camera.
-  Invented: those two exceptions.
+  (`MissionLink::script_buttons`), not with the PDA open, in a scene of the
+  scripts' or in the free camera. Invented: those three exceptions.
 
 ## Not done
 
@@ -57,14 +69,33 @@ the reading is; no step was played.
 | Markers | The next marker and the finish's come from the scripts through natives the port has | Medium: not looked at on screen |
 | Counter | "Race to the checkpoint (n/21)" counts gates done, so it starts at 0 | High: the script's own |
 | Timer | First run 45 s, +15 s a gate, +12 s from `gate_40` on, where the gates narrow from 30 to 18 m. Later runs are shorter | High |
-| Speed needed | From the gates' places in a straight line and that clock: up to 18 m/s on average. In bot rounds her race boat met one crawling at 1 to 3 m/s at 31 m/s, so it does some 28 m/s without the boost (`standing_ahead`, `autoplay.rs`) | Medium: the real way round the shore is longer |
+| Speed needed | From the gates' places in a straight line and that clock: up to 18 m/s on average. A bot's Piranha was logged at 37 m/s without the boost (#1442) | Medium: the real way round the shore is longer |
 | Losing | Boat destroyed, time out, or the contact or the driver killed: each cancels the contract | High by reading |
 | Retry | Loads the save made at the start ([contract-flow-and-hvt-capture.md](../contract-flow-and-hvt-capture.md)) | Medium: not run |
 
 An older bot pass did all 21 gates in 382 s without the boost
-([BETA_TEST_PLAN.md](../../BETA_TEST_PLAN.md)); two later nightly runs
-failed. The bot hops when it is stuck, so its pass is weak proof for a
+([BETA_TEST_PLAN.md](../../BETA_TEST_PLAN.md)). The bot hops when it is stuck, so its pass is weak proof for a
 player.
+
+## The nightly failures and issue 907
+
+From the issues and pull requests on GitHub, read 2026-12-29. The runs' logs
+were not at hand.
+
+- #907 is no fault of the race. It records slow frames in one night
+  (2026-12-01): over 50 ms a tick for 3 minutes and more, 74 ms at worst.
+  It is still open as performance work, and was not measured again here.
+  Slow frames could still bother a player.
+- #906, the contract cancelled in four nights from 12-01 to 12-16, was
+  closed into #907.
+  - 12-01: the bot was held at place-name regions as if they were the
+    contract's bounds (its triage; #916).
+  - 12-15: after 8 of 21 gates the bot steered straight at the ninth, over
+    the shore, and lost the race. #1442 made the bot go round.
+  - 12-16: cancelled 242.7 s in. The cause is not recorded there: **Unknown**.
+  - The fourth night is not named there.
+- Since #1493 the nightly leaves the timed races to people, so no later
+  night says anything about this one.
 
 ## Play check
 
@@ -72,7 +103,7 @@ Not yet played. Take GurCon003 for the first time and board the Piranha:
 
 1. "Jet Boost" shows with LB on a pad. Note what is drawn for the keys.
 2. LB, or right click or G on the keys: the hint goes and the boat surges
-   for about 4 s. It works again 8 s after that.
+   for about 4 s. It works again about 13 s after the press.
 3. With the PDA open, the same button does not boost.
 4. Finish the 21 gates. Then lose once on time, choose Retry, and boost
    again.
