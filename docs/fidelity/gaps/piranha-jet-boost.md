@@ -17,7 +17,7 @@ The race tells the player to use the boat's jet boost. The port had none.
 | `lbutton` is pad code 18, the left bumper | Recovered code | 0x82357328 (the names), 0x82357568 (the test) |
 | The press: six pushes in the boat's space, 0.8 s apart (table below) | Recovered data | 0xF40F3ED3, from its listing |
 | 0.8 s after the sixth push the boost stops, and only then an 8 s wait starts: ready again 8.8 s after the last push, 12.8 s after the press | Recovered data | 0xF40F3ED3, from its listing |
-| On the first run GurCon003 shows "[sfire] Jet Boost" half a second after she takes the wheel, until `lbutton` is pressed | Recovered data | 0xE6DA6592, from its listing; the text `GurCon003.Terms.buttontray` |
+| On the first run GurCon003 shows "[sfire] Jet Boost" half a second after she takes the wheel, until `lbutton` is pressed or she leaves the wheel. Within 40 m of the sixth gate (`GurCon3_gate_20`) it shows it once more, and takes it down 9 s later | Recovered data | 0xE6DA6592, from its listing; the text `GurCon003.Terms.buttontray` |
 | `[sfire]` stands for the left bumper on a pad | Recovered data, for the layout on foot | the pause screen's pad layout on foot (`tControlMap.human`, `Use_Explosive`), as `pad_picture` in `m2-game` `gui_runtime.rs` records. The boat's layout has no row for that button, and the HUD movies' text formatter does not have the word |
 | The PC version's key for it | **Unknown** | the port uses the key it already has for `[sfire]`: right click or G. Inferred |
 
@@ -33,21 +33,26 @@ The six pushes (0xF40F3ED3, from its listing; `m` is the boat's mass):
 | 6 | 4.0 s | -0.5 m | 4 m |
 
 In the port `spyhunter` was not in `OBJECT_SCRIPTS`, so it never ran; the
-left bumper did nothing in a boat; and no pad press reached the contract's
-scripts. The hint stayed up for as long as she was aboard on the first run,
-and pressing did nothing. No boost also made the race harder than the
-original's. That it stopped anybody from finishing is not shown.
+left bumper did nothing in a boat; and no press, of a key or a button, reached
+the contract's `Button` events. So on the first run pressing did nothing and
+did not take the hint down. By the script it then goes when she leaves the
+wheel, or 9 s after it is shown again at the sixth gate. No boost also made
+the race harder than the original's. That it stopped anybody from finishing is not shown.
 
 ## The change
 
 - `spyhunter` runs (`m2-game` `mission/boost.rs`, `OBJECT_SCRIPTS`). The
   pushes, their times and the wait are the script's own; none is ours.
 - The left bumper is `Action::Throw` in a car or a boat too (`pad.rs`), as
-  it is on foot. The pad layout has no row for it there. In a car nothing
-  listens for it.
+  it is on foot. The pad layout has no row for it there. Of the script
+  listings we have, only this boat's and GurCon003's name `lbutton`.
 - A press of `Action::Throw` goes to the scripts as `lbutton`
-  (`MissionLink::script_buttons`), not with the PDA open, in a scene of the
-  scripts' or in the free camera. Invented: those three exceptions.
+  (`mission::play_tick`), not with the PDA open, in a scene of the
+  scripts' or in the free camera. Invented: those three exceptions. In a
+  scene and in the PDA play still takes the press (`Intent::from_input`), so
+  they are choices and prevent no repeat. The free camera leaves the press
+  waiting; the key that leaves it gives the press to play in the same tick, so
+  the scripts are not told of it then either.
 
 ## Not done
 
@@ -103,7 +108,8 @@ Not yet played. Take GurCon003 for the first time and board the Piranha:
 
 1. "Jet Boost" shows with LB on a pad. Note what is drawn for the keys.
 2. LB, or right click or G on the keys: the hint goes and the boat surges
-   for about 4 s. It works again about 13 s after the press.
+   for about 4 s. It works again about 13 s after the press. The hint comes
+   back for 9 s near the sixth gate; that is the script's own.
 3. With the PDA open, the same button does not boost.
 4. Finish the 21 gates. Then lose once on time, choose Retry, and boost
    again.

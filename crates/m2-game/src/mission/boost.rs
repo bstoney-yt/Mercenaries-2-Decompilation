@@ -13,8 +13,9 @@
 //! - 0.8 s after the last push the boost stops, and 8 s after that it is
 //!   ready again: 12.8 s after the press.
 //!
-//! GurCon003, the boat race, tells the player to use it (`[sfire] Jet
-//! Boost`) and takes that hint down on the same press.
+//! GurCon003, the boat race, tells the player to use it on its first run
+//! (`[sfire] Jet Boost`, once she has the wheel) and takes that hint down
+//! on the same press.
 
 /// `spyhunter`'s module hash.
 pub const SPYHUNTER: u32 = 0xf40f_3ed3;

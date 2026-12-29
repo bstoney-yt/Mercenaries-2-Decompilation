@@ -18174,10 +18174,6 @@ impl Running {
             let (pressed, held) = hijack::pad_buttons(&mut self.input);
             m.hijack_pad(&pressed, &held);
         }
-        // Before play takes the press.
-        if let Some(m) = &mut self.mission {
-            m.script_buttons(&self.game, &self.input);
-        }
         // The grappling hook: on once the scripts allow it (or with
         // `--grapple`); the use key fires it at the helicopter in her
         // sights, or lets go of the line.
@@ -18187,7 +18183,9 @@ impl Running {
             m.set_grappling(self.game.grapple.grappling());
         }
         spans::time("game", || {
-            self.game.tick(
+            mission::play_tick(
+                self.mission.as_mut(),
+                &mut self.game,
                 &mut self.input,
                 &config.camera,
                 self.mouse_look,
