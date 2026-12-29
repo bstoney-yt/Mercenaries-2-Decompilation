@@ -527,7 +527,10 @@ pub fn analyse(log: &str, exit: &Exit, th: &Thresholds) -> Analysis {
             continue;
         }
         if line.starts_with("autoplay: she takes Retry") {
-            retries.push(clock);
+            // The line has no time, and lying dead autoplay prints none
+            // (12-28: nothing for the 13 s before the cancel): not before
+            // the cancel it answers.
+            retries.push(cancels.last().map_or(clock, |c| c.0.max(clock)));
             continue;
         }
         if let Some(what) = delivery_missed(line) {

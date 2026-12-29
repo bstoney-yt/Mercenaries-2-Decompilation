@@ -11569,6 +11569,15 @@ impl People {
             .collect()
     }
 
+    /// Those following her on foot by a role: who, where they are, and
+    /// the role (its `MaxDistance` is where they give up).
+    pub fn follow_ranges(&self) -> Vec<(u32, Vec3, FollowRole)> {
+        self.roles
+            .iter()
+            .filter_map(|(&e, &role)| Some((e, self.place_of(e)?, role)))
+            .collect()
+    }
+
     /// Those following her are put at `at` (a step apart): for the
     /// autoplay's hops, which she makes past what the alpha can't climb
     /// (a test driver's shortcut, logged as one). How many.
