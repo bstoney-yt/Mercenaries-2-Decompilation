@@ -2181,6 +2181,8 @@ pub struct Strike {
     /// ([`crate::destruct::Destruction::wear`]).
     pub round: f32,
     pub kind: u32,
+    /// Whether to her account: not a soldier's or a crew's.
+    pub hers: bool,
 }
 
 /// A round with no blast striking something ([`Combat::round_strikes`]):
@@ -6117,6 +6119,7 @@ impl Combat {
                 key,
                 round: damage,
                 kind: round_kind(ammo.key),
+                hers: true,
             });
         }
         if let Some((d, Some(j))) = hit
@@ -6719,6 +6722,7 @@ impl Combat {
                     key: Some(key),
                     round,
                     kind: round_kind(gun.and_then(|g| g.damage_key)),
+                    hers: false,
                 });
             }
         }
@@ -9803,6 +9807,7 @@ impl Combat {
                     key: struck,
                     round: damage,
                     kind: round_kind(key),
+                    hers: !army,
                 });
             }
         }
@@ -9864,7 +9869,7 @@ impl Combat {
             }
             return;
         }
-        self.rocket_strikes_world(f.physics, (from, dir, d), damage, key);
+        self.rocket_strikes_world(f.physics, (from, dir, d), (damage, army), key);
     }
 
     /// A rocket with a blast that struck the world `d` metres along `dir`
@@ -9881,7 +9886,7 @@ impl Combat {
         &mut self,
         physics: &Physics,
         (from, dir, d): (Vec3, Vec3, f32),
-        damage: f32,
+        (damage, army): (f32, bool),
         key: Option<u32>,
     ) {
         let struck = physics
@@ -9896,6 +9901,7 @@ impl Combat {
             key: struck,
             round: damage,
             kind: key.unwrap_or(0),
+            hers: !army,
         });
     }
 
@@ -10197,6 +10203,7 @@ impl Combat {
                 // that): one of the cell.
                 round: MELEE_ROUND,
                 kind: m2_assets::name_hash("MeleeBash"),
+                hers: true,
             });
         }
     }
@@ -10226,6 +10233,7 @@ impl Combat {
             key,
             round: self.rifle.damage,
             kind: round_kind(self.rifle.ammo.and_then(|a| a.key)),
+            hers: true,
         }
     }
 
@@ -10612,6 +10620,7 @@ impl Combat {
                     key,
                     round: damage,
                     kind: round_kind(shot.ammo.and_then(|a| a.key)),
+                    hers: true,
                 });
             }
             Some(i) => {
@@ -12674,7 +12683,7 @@ pub(crate) mod tests {
         c.rocket_strikes_world(
             &physics,
             (Vec3::new(0.0, 2.0, 1.9), Vec3::X, 9.5),
-            100.0,
+            (100.0, false),
             Some(rocket),
         );
         assert_eq!(c.struck.len(), 1);
@@ -12684,10 +12693,55 @@ pub(crate) mod tests {
         c.rocket_strikes_world(
             &physics,
             (Vec3::new(0.0, 2.0, 30.0), Vec3::X, 9.5),
-            100.0,
+            (100.0, false),
             None,
         );
         assert_eq!(c.struck.len(), 1);
+    }
+
+    // The playtest bot tells its own rounds that strike short from those of
+    // the soldiers about her by this.
+    #[test]
+    fn a_strike_on_the_world_says_whether_it_is_hers() {
+        use m2_engine::physics::CollisionShape;
+        let wall = CollisionShape::cuboid(Vec3::new(5.0, 5.0, 0.5));
+        let mut physics = m2_engine::Physics::new();
+        physics.add_static(StaticKey::Object(1), &wall, Vec3::Z * 10.5, Quat::IDENTITY);
+        physics.step(1.0 / 60.0);
+        let mut field = Field {
+            physics: &mut physics,
+            player: &mut Player::new(60.0, 0.0, 0.0, None),
+            people: &mut People::default(),
+            vehicles: &mut Vec::new(),
+            arsenal: &Arsenal::default(),
+            explosives: &mut [],
+        };
+        let mut combat = Combat::default();
+        let round = super::ArmyRound {
+            from: Vec3::ZERO,
+            spawn: None,
+            shooter: 1,
+            gun: None,
+            at_her: false,
+        };
+        let line = (Vec3::ZERO, Vec3::Z);
+        combat.army_round_lands(&mut field, round, line, Some((10.0, None)), None);
+        for army in [true, false] {
+            let hit = super::DirectHit {
+                from: Vec3::ZERO,
+                dir: Vec3::Z,
+                d: 10.0,
+                who: None,
+                damage: 20.0,
+                key: None,
+                owner: None,
+                army,
+            };
+            combat.round_strikes(&mut field, hit);
+            combat.rocket_strikes(&mut field, hit);
+        }
+        let hers: Vec<_> = combat.struck.iter().map(|s| s.hers).collect();
+        assert_eq!(hers, [false, false, false, true, true]);
     }
 
     // 0x8228B5F0: a person's bump hurts her only when the prop moves at

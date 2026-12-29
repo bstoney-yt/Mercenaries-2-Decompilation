@@ -2439,6 +2439,7 @@ pub(crate) mod tests {
             key: Some(StaticKey::Entity(5)),
             round: 0.0,
             kind: 0,
+            hers: true,
         };
         let mut physics = Physics::new();
         for (health, damage, broken) in [
@@ -3069,6 +3070,7 @@ pub(crate) mod tests {
             key: Some(StaticKey::Entity(3)),
             round: 0.0,
             kind: 0,
+            hers: true,
         };
         // A round chips it; a bash breaks it open.
         assert!(flights.strike(&mut physics, &[hit(34.0)], &[]).is_empty());
@@ -3113,6 +3115,7 @@ pub(crate) mod tests {
             key: None,
             round: 0.0,
             kind: 0,
+            hers: true,
         };
         let missed = flights.strike(&mut physics, &[blow(Vec3::new(4.0, 5.0, 0.0))], &[]);
         assert!(missed.is_empty(), "a blow 4 m off");
@@ -3472,6 +3475,7 @@ pub(crate) mod tests {
             key: Some(StaticKey::Entity(3)),
             round: 0.0,
             kind: 0,
+            hers: true,
         };
         flights.strike(&mut physics, &[blow], &[]);
         let [first, lying] = flights.pickups() else {

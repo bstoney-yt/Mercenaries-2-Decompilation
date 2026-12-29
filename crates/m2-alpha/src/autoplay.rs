@@ -1168,8 +1168,9 @@ fn at_perch(seen: bool, distrusted: bool, spot: Vec3, here: Vec3) -> bool {
 /// no longer trusted (invented).
 const SHORT_GIVE_UP: u32 = 5;
 
-/// How many of `struck` (this step's rounds and blows on the world) landed
-/// short of `target` on her side of it, as seen from `eye`: nearer her
+/// How many of her own of `struck` (this step's rounds and blows on the
+/// world, the soldiers' among them) landed short of `target` on her side
+/// of it, as seen from `eye`: nearer her
 /// than half the way, and more than [`SHOT_SHORT`] from it. Invented: a
 /// strike that near her and that far from it is one of hers that met
 /// something in between. Farther on only what met an object of the island's
@@ -1184,7 +1185,8 @@ fn short_strikes(struck: &[crate::combat::Strike], eye: Vec3, target: Vec3, put_
             let off = s.at - eye;
             let along = off.dot(dir);
             let island = matches!(s.key, Some(StaticKey::Object(_) | StaticKey::Member(..)));
-            s.at.distance(target) > SHOT_SHORT
+            s.hers
+                && s.at.distance(target) > SHOT_SHORT
                 && (off.length() < way * 0.5
                     || (put_up && island && along < way && off.distance(dir * along) < SHOT_LINE))
         })
@@ -1192,8 +1194,9 @@ fn short_strikes(struck: &[crate::combat::Strike], eye: Vec3, target: Vec3, put_
 }
 
 /// How near the line to her target a strike past half way is taken for one
-/// of her rounds (metres; invented).
-const SHOT_LINE: f32 = 1.0;
+/// of her rounds at it (metres; invented). PmcCon034's palm tree took them
+/// 0.1 to 1.2 m off it, by where her eye and her aim may have been.
+const SHOT_LINE: f32 = 2.0;
 
 /// A round of hers that would strike something this much short of the
 /// target (metres) has no clear shot at it (invented: more than a
@@ -5038,7 +5041,7 @@ impl Autoplay {
             self.steady = 0.0;
             if !trusted {
                 // Her aim was clear and they strike short all the same: the
-                // others first. Her time with it still counts.
+                // others first.
                 self.passed.push((target, self.clock + KEEP_PASS));
                 return Intent::default();
             }
@@ -11777,6 +11780,7 @@ mod tests {
             key: None,
             round: 10.0,
             kind: 0,
+            hers: true,
         };
         let eye = Vec3::new(2616.6, 23.8, -981.4);
         let statue = Vec3::new(2687.0, -12.9, -1039.8);
@@ -11799,22 +11803,31 @@ mod tests {
     fn rounds_into_a_palm_past_half_way_strike_short() {
         let eye = Vec3::new(2611.5, 23.7, -988.0);
         let statue = Vec3::new(2658.0, -12.9, -1080.8);
-        let short = |at: Vec3, key, put_up| {
+        let short_by = |hers, at: Vec3, key, put_up| {
             let strike = crate::combat::Strike {
                 at,
                 damage: 90.0,
                 key: Some(key),
                 round: 90.0,
                 kind: 0,
+                hers,
             };
             short_strikes(&[strike], eye, statue, put_up)
         };
+        let short = |at, key, put_up| short_by(true, at, key, put_up);
         let palm = eye.lerp(statue, 0.52);
         let tree = StaticKey::Object(1);
         assert_eq!(short(palm, tree, true), 1);
+        // As far off her line as the run's may have been.
+        let aside = (statue - eye).cross(Vec3::Y).normalize();
+        assert_eq!(short(palm + aside * 1.2, tree, true), 1);
+        // A soldier's, there or right by her.
+        assert_eq!(short_by(false, palm, tree, true), 0);
+        assert_eq!(short_by(false, eye + Vec3::X * 5.0, tree, true), 0);
+        assert_eq!(short(eye + Vec3::X * 5.0, tree, true), 1);
         // Off her line, by the statue, on the ground or another target, or
         // of a target that may be the island's object itself.
-        assert_eq!(short(palm + Vec3::Y * 2.0, tree, true), 0);
+        assert_eq!(short(palm + aside * 3.0, tree, true), 0);
         assert_eq!(short(eye.lerp(statue, 0.99), tree, true), 0);
         assert_eq!(short(palm, StaticKey::Cell(1), true), 0);
         assert_eq!(short(palm, StaticKey::Entity(1), true), 0);
@@ -11926,6 +11939,7 @@ mod tests {
                         key: Some(StaticKey::Object(1)),
                         round: 90.0,
                         kind: hash("Bullet"),
+                        hers: true,
                     });
                 }
                 _ => {}
