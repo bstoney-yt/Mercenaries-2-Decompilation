@@ -1861,6 +1861,18 @@ const MAX_BEND: f32 = 0.9;
 /// last drawn.
 const FACE_KEPT: u64 = 600;
 
+/// Who or what a dark patch ([`m2_engine::blob_shadow`]) lies under.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PatchUnder {
+    Her,
+    /// Anyone else.
+    Person,
+    /// The vehicle at this place in [`Scene::vehicles`].
+    Vehicle(usize),
+    /// A delivery's aircraft or what it carries.
+    Flight,
+}
+
 #[derive(Debug)]
 pub struct Scene {
     /// Photo mode hides her body ([`crate::photo`]); nothing else reads it.
@@ -1980,9 +1992,12 @@ pub struct Scene {
     close_foliage_log: m2_engine::close_foliage::CloseLog,
     /// Names what is drawn as a line from one vehicle to another (#1648).
     line_log: crate::vehicle_lines::LineLog,
-    /// The middle of each dark patch laid under a person or vehicle in the
-    /// last frame drawn, for `--dark-patch-check`.
-    pub dark_patches: Vec<Vec3>,
+    /// Whose the dark patches of the last frame drawn are, for
+    /// `--dark-patch-check`.
+    pub dark_patches: Vec<PatchUnder>,
+    /// One left out of the frame, for `--dark-patch-check` to see what it
+    /// darkens; nothing else sets it.
+    pub without_patch: Option<PatchUnder>,
     /// The mission scripts' deliveries by helicopter.
     pub flights: Flights,
     /// Air strikes' aircraft and ordnance in flight.
@@ -3416,6 +3431,7 @@ impl Scene {
             close_foliage_log: Default::default(),
             line_log: Default::default(),
             dark_patches: Vec::new(),
+            without_patch: None,
             flights: Flights::default(),
             strikes: crate::strikes::Strikes::default(),
             effects,
@@ -5231,8 +5247,8 @@ impl Scene {
         // What is drawn long and thin this frame, for the log (#1648).
         let mut lines: Vec<Line> = Vec::new();
         // The dark patches under what is drawn ([`m2_engine::blob_shadow`]):
-        // its model, its bounds, its place, and whether it is a person.
-        let mut blobs: Vec<(u32, (Vec3, Vec3), Mat4, bool)> = Vec::new();
+        // its model, its bounds, its place, and whose it is.
+        let mut blobs: Vec<(u32, (Vec3, Vec3), Mat4, PatchUnder)> = Vec::new();
         queue.with_places(std::mem::take(&mut self.places), self.repeated_frame);
         // Faces of people not drawn for a while are let go.
         self.frame += 1;
@@ -5386,7 +5402,7 @@ impl Scene {
                 let within = (Vec3::ZERO, reach(&v.spec.rest, v.spec.bounds));
                 lines.extend(pulled("vehicle part", i as u64, at, &nodes, within));
                 v.model.draw_posed(backend, queue, at, &nodes, &[])?;
-                blobs.push((v.model.hash, v.model.bounds, at, false));
+                blobs.push((v.model.hash, v.model.bounds, at, PatchUnder::Vehicle(i)));
                 // Its mounted weapons' own models at their hardpoints, on
                 // its posed nodes, so they turn with its turret and rings
                 // ([`m2_engine::weapons::mount_models`]). The link's own
@@ -5442,7 +5458,7 @@ impl Scene {
             hanging
                 .drawn
                 .into_iter()
-                .map(|(m, b, at)| (m, b, at, false)),
+                .map(|(m, b, at)| (m, b, at, PatchUnder::Flight)),
         );
         for (hook, load, guid) in hanging.cables {
             self.effects.cable(queue, hook, load);
@@ -5460,7 +5476,7 @@ impl Scene {
                 .posed_nodes_aimed(&[], v.rolled, v.turret, v.gun, &v.aims);
             queue.place("hung", i as u64, &[at]);
             v.model.draw_posed(backend, queue, at, &nodes, &[])?;
-            blobs.push((v.model.hash, v.model.bounds, at, false));
+            blobs.push((v.model.hash, v.model.bounds, at, PatchUnder::Vehicle(i)));
         }
         if let Some(player) = &self.player
             && !self.hide_player
@@ -5508,7 +5524,7 @@ impl Scene {
             // Riding or limp she has no dark patch, as nobody aboard or
             // limp does (0x8229B478).
             if player.driving.is_none() && !player.seated && !fallen {
-                blobs.push((model.hash, model.bounds, body, true));
+                blobs.push((model.hash, model.bounds, body, PatchUnder::Her));
             }
             // Throwing, the grenade is in her hand until it goes; calling
             // a support strike, the designator is. Her rifle is her own or
@@ -5607,7 +5623,12 @@ impl Scene {
             let (nodes, skin) = rig.posed();
             queue.place("puppet", 0, &[p.model_matrix()]);
             model.draw_posed(backend, queue, p.model_matrix(), &nodes, &skin)?;
-            blobs.push((model.hash, model.bounds, p.model_matrix(), true));
+            blobs.push((
+                model.hash,
+                model.bounds,
+                p.model_matrix(),
+                PatchUnder::Person,
+            ));
             p.drawn.set(p.drawn.get() + 1);
         }
         for n in &self.people.npcs {
@@ -5656,7 +5677,7 @@ impl Scene {
             }
             model.draw_posed_face(backend, queue, body, &nodes, &skin, outfit, face)?;
             if !n.rides() {
-                blobs.push((model.hash, model.bounds, body, true));
+                blobs.push((model.hash, model.bounds, body, PatchUnder::Person));
             }
             // Only what their template hands them.
             if let Some(w) = self.arsenal.in_persons_hand(n)
@@ -5668,14 +5689,18 @@ impl Scene {
             }
         }
         if let Some(world) = &self.world {
-            let boxes: Vec<_> = blobs
-                .iter()
-                .filter_map(|&(model, bounds, at, person)| {
-                    world.blob_box(model, bounds, at, person)
-                })
-                .collect();
+            let mut boxes = Vec::with_capacity(blobs.len());
+            self.dark_patches.clear();
+            for (model, bounds, at, under) in blobs {
+                let person = matches!(under, PatchUnder::Her | PatchUnder::Person);
+                if self.without_patch != Some(under)
+                    && let Some(b) = world.blob_box(model, bounds, at, person)
+                {
+                    boxes.push(b);
+                    self.dark_patches.push(under);
+                }
+            }
             backend.draw_blobs(&boxes)?;
-            self.dark_patches = boxes.iter().map(|b| b.to_world.w_axis.truncate()).collect();
         }
         // Those riding have no dark patch either (0x8229B478).
         let riders = self.riders.iter();
@@ -7053,7 +7078,15 @@ pub(crate) mod tests {
         assert_eq!(boxes[1].texture, maps[0]);
         let under = boxes[1].to_world.w_axis.truncate();
         assert!(under.abs_diff_eq(body.w_axis.truncate(), 1e-3), "{under}");
-        assert_eq!(scene.dark_patches.len(), 2);
+        use super::PatchUnder::{Person, Vehicle};
+        assert_eq!(scene.dark_patches, [Vehicle(0), Person]);
+        // One can be left out, for the check to compare the picture.
+        backend.end_frame().unwrap();
+        scene.without_patch = Some(Vehicle(0));
+        backend.begin_frame(&view).unwrap();
+        let mut queue = DrawQueue::new();
+        scene.draw(&mut backend, &mut queue, &view, &fight).unwrap();
+        assert_eq!(scene.dark_patches, [Person]);
     }
 
     #[test]
