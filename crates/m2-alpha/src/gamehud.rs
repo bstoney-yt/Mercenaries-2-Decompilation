@@ -1853,6 +1853,19 @@ impl GameHud {
             .count()
     }
 
+    /// The pieces of her GPS route the minimap last drew, from her end:
+    /// all drawn with the path texture but the roads (for
+    /// `--gps-route-check`).
+    pub fn route_pieces(&self) -> Vec<Prim> {
+        let road = minimap::ROAD.map(|v| f32::from(v) / 255.0);
+        let path = Some(name_hash(PATH_TEXTURE));
+        self.prims
+            .iter()
+            .filter(|p| p.texture == path && p.colour != road)
+            .cloned()
+            .collect()
+    }
+
     /// A fanfare's panel is up (for `--fanfare-check`).
     pub fn fanfare_up(&self) -> bool {
         self.ready() && self.fanfare_up

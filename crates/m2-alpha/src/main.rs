@@ -370,6 +370,9 @@ struct Options {
     /// `--gps-check`: her GPS route's lines on the PDA's map
     /// ([`gps_check`]).
     gps_check: bool,
+    /// `--gps-route-check`: how the minimap draws her GPS route
+    /// ([`gps_check::run_look`]).
+    gps_route_check: bool,
     /// `--knockdown-check`: people knocked down out of the game's clips,
     /// offscreen, against their ragdoll's limits ([`knockdown_check`]).
     knockdown_check: bool,
@@ -1220,6 +1223,7 @@ fn parse_args(given: &[String]) -> anyhow::Result<Options> {
             "--sea-check" => o.sea_check = true,
             "--pda-check" => o.pda_check = true,
             "--gps-check" => o.gps_check = true,
+            "--gps-route-check" => o.gps_route_check = true,
             "--knockdown-check" => o.knockdown_check = true,
             "--beam-check" => o.beam_check = true,
             "--round-check" => o.round_check = true,
@@ -2580,6 +2584,12 @@ fn run(
             anyhow::bail!("--gps-check needs the game (--install)");
         };
         errlog::exit(if gps_check::run(install) { 0 } else { 1 });
+    }
+    if options.gps_route_check {
+        let Some(install) = &install else {
+            anyhow::bail!("--gps-route-check needs the game (--install)");
+        };
+        errlog::exit(if gps_check::run_look(install) { 0 } else { 1 });
     }
     if options.spray_check {
         let Some(install) = &install else {

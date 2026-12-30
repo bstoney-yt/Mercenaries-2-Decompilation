@@ -289,6 +289,10 @@ m2-alpha [options]
                          route on the map, on the map opened again and on
                          the minimap, and cleared (a PASS or FAIL line each,
                          then gps-check: PASS or FAIL)
+  --gps-route-check      offscreen, the HUD's scripts only: how the minimap
+                         draws the route on the same road: white, dashed,
+                         moving, from her on (a PASS or FAIL line each, then
+                         gps-route-check: PASS or FAIL)
   --knockdown-check      offscreen, no world: people knocked down out of 60 of
                          the game's clips; 5 s on, every joint within its
                          ragdoll's limits and nobody folded at the waist;
